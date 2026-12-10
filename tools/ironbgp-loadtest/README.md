@@ -24,10 +24,10 @@ hold timer, drives the scenarios below, and measures from two vantage points:
 
 | From outside (black box) | From inside (the daemon's own histograms) |
 |---|---|
-| Control peer: longest silence between daemon messages vs the `hold/3` cadence and the hold time | `pathvectord_state_lock_hold_seconds{kind}` / `_wait_seconds{kind}` |
-| gRPC `list_peers` latency, probed every 100 ms (`--probe-interval-ms 0` disables it) | `pathvectord_event_loop_batch_events` |
-| Peak RSS (`ps`, every 500 ms) | `pathvector_session_event_send_blocked_seconds{peer}` |
-| Daemon WARN/ERROR log lines | `pathvector_session_keepalive_lateness_seconds{peer}` |
+| Control peer: longest silence between daemon messages vs the `hold/3` cadence and the hold time | `ironbgpd_state_lock_hold_seconds{kind}` / `_wait_seconds{kind}` |
+| gRPC `list_peers` latency, probed every 100 ms (`--probe-interval-ms 0` disables it) | `ironbgpd_event_loop_batch_events` |
+| Peak RSS (`ps`, every 500 ms) | `ironbgp_session_event_send_blocked_seconds{peer}` |
+| Daemon WARN/ERROR log lines | `ironbgp_session_keepalive_lateness_seconds{peer}` |
 
 Each scenario is a *window*: `/metrics` is scraped at both ends and the
 histograms are diffed, so every report covers exactly that scenario's work.
@@ -306,7 +306,7 @@ default is the greater of 8 minutes and twice the negotiated `HoldTime` (§6),
 480 s here, and `ironbgpd` has no setting for it. So the step keeps the
 stall far shorter than that and asserts that the session is kept: the daemon
 still reports it Established, its queue backs up
-(`pathvectord_bgp_outbound_queue_full_total` rises), and the others converge on
+(`ironbgpd_bgp_outbound_queue_full_total` rises), and the others converge on
 time. The last round stays when the peer reads again, so the table it must
 reach is not the one it had when it stopped: matching it shows that what was
 owed arrived, withdrawals included, on the same session (the daemon's uptime
@@ -390,7 +390,7 @@ Written to `--out` (default `target/soak/<mode>-<seed>-<time>`):
 | `summary.json`, `summary.md` | verdict; every parameter and the seed; commit and whether the tree was dirty; rustc, OS, CPU, cores, memory, load average; every check and hook; latency percentiles; peak and per-cycle resources; daemon warning and error counts |
 | `resources.csv` | RSS, threads and descriptors once a second |
 | `events.log` | timestamped steps, and the table differences of any that did not converge |
-| `pathvectord-N.log`, `pathvectord.toml` | daemon logs (one per start) and config |
+| `ironbgpd-N.log`, `ironbgpd.toml` | daemon logs (one per start) and config |
 
 ### (a) Runs against today's daemon
 

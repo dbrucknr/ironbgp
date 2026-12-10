@@ -3,7 +3,7 @@
 # Starts gobgpd and ironbgpd on a shared bridge network so BGP runs
 # container-to-container (no macOS Docker Desktop TCP proxy interference).
 #
-# A fixed subnet (172.20.0.0/24) with static IPs lets pathvectord.toml
+# A fixed subnet (172.20.0.0/24) with static IPs lets ironbgpd.toml
 # reference gobgpd by its known IP (172.20.0.10) without DNS lookup.
 # ironbgpd's PeerConfig.address field is Ipv4Addr, so a hostname would
 # not parse.
@@ -24,7 +24,7 @@ services:
       dockerfile: tools/ironbgp-e2e/Dockerfile
       args:
         TARGETARCH: ${ARCH:-arm64}
-    image: pathvector-gobgpd-test:latest
+    image: ironbgp-gobgpd-test:latest
     volumes:
       - ./fixtures/gobgp.toml:/etc/gobgp/gobgpd.conf:ro
     networks:
@@ -37,8 +37,8 @@ services:
       dockerfile: tools/ironbgp-e2e/Dockerfile.ironbgpd
     image: ironbgp-e2e:latest
     volumes:
-      - ./fixtures/pathvectord.toml:/etc/pathvectord.toml:ro
-    command: ["/etc/pathvectord.toml"]
+      - ./fixtures/ironbgpd.toml:/etc/ironbgpd.toml:ro
+    command: ["/etc/ironbgpd.toml"]
     ports:
       # Expose the gRPC management API to the host for manual inspection.
       # HTTP/2 is unaffected by the macOS Docker Desktop TCP proxy.

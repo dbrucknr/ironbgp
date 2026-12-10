@@ -15,11 +15,11 @@ OUT=${1:-$(mktemp -d)}
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
 
-docker run --rm --privileged --name "pathvector-fib-table-lab-$$" \
+docker run --rm --privileged --name "ironbgp-fib-table-lab-$$" \
     -v "$ROOT:/workspace:ro" \
     -v "$OUT:/out" \
-    -v pathvector-fib-table-lab-registry:/usr/local/cargo/registry \
-    -v pathvector-fib-table-lab-target:/target \
+    -v ironbgp-fib-table-lab-registry:/usr/local/cargo/registry \
+    -v ironbgp-fib-table-lab-target:/target \
     -w /workspace \
     -e CARGO_TARGET_DIR=/target \
     -e SCENARIOS \
@@ -28,5 +28,5 @@ docker run --rm --privileged --name "pathvector-fib-table-lab-$$" \
         apt-get update -qq
         apt-get install -y -qq protobuf-compiler iproute2 bird2 procps bsdextrautils >/dev/null
         cargo build -q -p ironbgpd -p ironbgp
-        OUT=/out PATHVECTORD=/target/debug/ironbgpd PATHVECTOR=/target/debug/ironbgp \
+        OUT=/out IRONBGPD=/target/debug/ironbgpd IRONBGP=/target/debug/ironbgp \
             exec crates/ironbgpd/tests/fib_table_next_hop/lab.sh'

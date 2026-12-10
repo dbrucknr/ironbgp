@@ -1569,7 +1569,7 @@ impl<T: BgpTransport> Session<T> {
                      closing the session"
                 );
                 metrics::counter!(
-                    "pathvector_session_send_hold_expired_total",
+                    "ironbgp_session_send_hold_expired_total",
                     "peer" => self.config.peer_addr.ip().to_string()
                 )
                 .increment(1);
@@ -1658,7 +1658,7 @@ impl<T: BgpTransport> Session<T> {
                     "session events are not being consumed; resetting the session"
                 );
                 metrics::counter!(
-                    "pathvector_session_event_backlog_resets_total",
+                    "ironbgp_session_event_backlog_resets_total",
                     "peer" => self.config.peer_addr.ip().to_string()
                 )
                 .increment(1);
@@ -2685,7 +2685,7 @@ impl<T: BgpTransport> Session<T> {
                  restarts until the session is started again (RFC 4486 §4)"
             );
             metrics::counter!(
-                "pathvector_session_automatic_restarts_stopped_total",
+                "ironbgp_session_automatic_restarts_stopped_total",
                 "peer" => self.config.peer_addr.ip().to_string()
             )
             .increment(1);
@@ -2961,13 +2961,13 @@ fn timer_lateness(now: Instant, deadline: Instant) -> std::time::Duration {
     now.saturating_duration_since(deadline)
 }
 
-/// Records `pathvector_session_keepalive_lateness_seconds{peer}`: the gap
+/// Records `ironbgp_session_keepalive_lateness_seconds{peer}`: the gap
 /// between when the keepalive timer was due and when the session loop
 /// actually got to service it. Near zero while the task is being scheduled
 /// normally: the loop waits on nothing that can delay a due timer.
 fn record_keepalive_lateness(peer: IpAddr, deadline: Instant) {
     metrics::histogram!(
-        "pathvector_session_keepalive_lateness_seconds",
+        "ironbgp_session_keepalive_lateness_seconds",
         "peer" => peer.to_string()
     )
     .record(timer_lateness(Instant::now(), deadline).as_secs_f64());
@@ -6308,7 +6308,7 @@ mod instrumentation_tests {
             .into_iter()
             .filter_map(|(key, _unit, _desc, value)| match value {
                 DebugValue::Histogram(samples)
-                    if key.key().name() == "pathvector_session_keepalive_lateness_seconds" =>
+                    if key.key().name() == "ironbgp_session_keepalive_lateness_seconds" =>
                 {
                     Some(samples)
                 }

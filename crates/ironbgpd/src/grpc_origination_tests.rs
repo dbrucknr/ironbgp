@@ -2,7 +2,7 @@
 //! origination inventory and the route watch agree with the table, across
 //! families, replacement, withdrawal and an empty table.
 //!
-//! The expected values come from `proto/pathvector/v1/management.proto`:
+//! The expected values come from `proto/ironbgp/v1/management.proto`:
 //!
 //! - `Route.peer_address`: "\"local\" for routes injected via
 //!   OriginationService"; `Route.peer_type`: "UNSPECIFIED exactly when

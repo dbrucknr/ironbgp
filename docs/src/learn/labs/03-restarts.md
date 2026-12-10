@@ -119,7 +119,7 @@ that (`DEFAULT_DEADLINE_SECS` in `policy.rs`).
 ## Steps
 
 Run from `lab/frr-block`, with `PV_LAB_SPEAKER_IMAGE`, `CLAB_LABDIR_BASE` and
-`PATHVECTOR_ADDRESS` exported as in Lab 1. Destroy any lab still deployed
+`IRONBGP_ADDRESS` exported as in Lab 1. Destroy any lab still deployed
 from Lab 2 first.
 
 ### Step 0: three configuration files
@@ -134,7 +134,7 @@ setting inserted under `[daemon]`, and check each one:
 mkdir -p /tmp/pv-labs
 for mode in withdraw retain; do
   sed "/^\[daemon\]/a shutdown_mode = \"$mode\"" \
-    ../common/speaker/pathvectord-gr.toml > /tmp/pv-labs/$mode.toml
+    ../common/speaker/ironbgpd-gr.toml > /tmp/pv-labs/$mode.toml
 done
 ../../target/debug/ironbgpd check /tmp/pv-labs/withdraw.toml
 ../../target/debug/ironbgpd check /tmp/pv-labs/retain.toml

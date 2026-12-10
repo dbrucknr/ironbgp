@@ -2,7 +2,7 @@
 //! no longer taking commands, and a change that cannot be saved.
 //!
 //! Expected status codes come from the RPC contracts in
-//! `proto/pathvector/v1/management.proto` ("Status codes:" under each RPC).
+//! `proto/ironbgp/v1/management.proto` ("Status codes:" under each RPC).
 //! Where the contract is silent (the daemon's command channel has closed,
 //! for example during shutdown), the expectation comes from
 //! `ENGINEERING_PRINCIPLES.md`: "Distinguish a request being accepted,

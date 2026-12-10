@@ -23,9 +23,9 @@
 //! **Image names**
 //!
 //! `just e2e` builds four images before running the suite:
-//! - `pathvector-gobgpd-test:latest` — GoBGP from `e2e/Dockerfile`
-//! - `pathvector-bird-test:latest`   — BIRD from `e2e/Dockerfile.bird`
-//! - `pathvector-frr-test:latest`    — FRRRouting from `e2e/Dockerfile.frr`
+//! - `ironbgp-gobgpd-test:latest` — GoBGP from `e2e/Dockerfile`
+//! - `ironbgp-bird-test:latest`   — BIRD from `e2e/Dockerfile.bird`
+//! - `ironbgp-frr-test:latest`    — FRRRouting from `e2e/Dockerfile.frr`
 //! - `ironbgp-e2e:latest`         — ironbgpd from `e2e/Dockerfile.ironbgpd`
 
 use std::{
@@ -51,13 +51,13 @@ use testcontainers::{
 // ── Docker image names ────────────────────────────────────────────────────────
 
 /// GoBGP image built by `just e2e` from `e2e/Dockerfile`.
-pub const GOBGPD_IMAGE: &str = "pathvector-gobgpd-test";
+pub const GOBGPD_IMAGE: &str = "ironbgp-gobgpd-test";
 
 /// ironbgpd image built by `just e2e` from `e2e/Dockerfile.ironbgpd`.
-pub const PATHVECTORD_IMAGE: &str = "ironbgp-e2e";
+pub const IRONBGPD_IMAGE: &str = "ironbgp-e2e";
 
-/// The ironbgpd image the harnesses run: [`PATHVECTORD_IMAGE`]`:latest`, or
-/// the `name:tag` that `PATHVECTOR_E2E_DAEMON_IMAGE`
+/// The ironbgpd image the harnesses run: [`IRONBGPD_IMAGE`]`:latest`, or
+/// the `name:tag` that `IRONBGP_E2E_DAEMON_IMAGE`
 /// ([`receiving_next_hop::DAEMON_IMAGE_VARIABLE`]) names, so that a run can
 /// use an image of its own while other runs rebuild the shared tag.
 pub fn ironbgpd_image() -> GenericImage {
@@ -70,7 +70,7 @@ pub fn ironbgpd_image() -> GenericImage {
                 (
                     named
                         .clone()
-                        .unwrap_or_else(|| PATHVECTORD_IMAGE.to_owned()),
+                        .unwrap_or_else(|| IRONBGPD_IMAGE.to_owned()),
                     "latest".to_owned(),
                 )
             },
@@ -80,12 +80,12 @@ pub fn ironbgpd_image() -> GenericImage {
 }
 
 /// The `name:tag` that `docker run` starts for `image`: `image:latest`, except
-/// that [`PATHVECTORD_IMAGE`] is replaced by the image
-/// `PATHVECTOR_E2E_DAEMON_IMAGE` names, as [`ironbgpd_image`] does. Without
+/// that [`IRONBGPD_IMAGE`] is replaced by the image
+/// `IRONBGP_E2E_DAEMON_IMAGE` names, as [`ironbgpd_image`] does. Without
 /// this, the harnesses that start containers with `docker run` ran the shared
 /// `latest` image whatever the variable said.
 fn image_reference(image: &str) -> String {
-    let named = (image == PATHVECTORD_IMAGE)
+    let named = (image == IRONBGPD_IMAGE)
         .then(|| std::env::var(receiving_next_hop::DAEMON_IMAGE_VARIABLE).ok())
         .flatten();
     match named {
@@ -104,42 +104,42 @@ fn image_reference(image: &str) -> String {
 /// Mock RTR server image built by `just e2e` from `e2e/Dockerfile.mock-rtr`,
 /// used by [`RpkiHarness`]. See `src/bin/mock_rtr_server.rs` for the fixed
 /// ROA scenario it serves.
-pub const MOCK_RTR_IMAGE: &str = "pathvector-mock-rtr-test";
+pub const MOCK_RTR_IMAGE: &str = "ironbgp-mock-rtr-test";
 
 /// Mock BGP peer image built by `just e2e` from
 /// `e2e/Dockerfile.mock-bgp-peer`, used by [`RoleHarness`]. See
 /// `src/bin/mock_bgp_peer.rs` for the fixed RFC 9234 leak scenario it sends.
-pub const MOCK_BGP_PEER_IMAGE: &str = "pathvector-mock-bgp-peer-test";
+pub const MOCK_BGP_PEER_IMAGE: &str = "ironbgp-mock-bgp-peer-test";
 
 /// Mock BGP dialer image built by `just e2e` from
 /// `e2e/Dockerfile.mock-bgp-dialer`, used by [`Ipv6AcceptHarness`]. See
 /// `src/bin/mock_bgp_dialer.rs` — the mirror image of `mock_bgp_peer`, dials
 /// out instead of listening.
-pub const MOCK_BGP_DIALER_IMAGE: &str = "pathvector-mock-bgp-dialer-test";
+pub const MOCK_BGP_DIALER_IMAGE: &str = "ironbgp-mock-bgp-dialer-test";
 
 /// Mock adversarial BGP peer image built by `just e2e` from
 /// `e2e/Dockerfile.mock-bgp-fault-peer`, used by [`FaultInjectionHarness`].
 /// See `src/bin/mock_bgp_fault_peer.rs` for the full scenario list — the
 /// scenario to run is selected at container-start time via `.with_cmd(...)`.
-pub const MOCK_BGP_FAULT_PEER_IMAGE: &str = "pathvector-mock-bgp-fault-peer-test";
+pub const MOCK_BGP_FAULT_PEER_IMAGE: &str = "ironbgp-mock-bgp-fault-peer-test";
 
 /// Mock BGP peer image that both listens *and* dials, built by `just e2e`
 /// from `e2e/Dockerfile.mock-bgp-collision-peer`, used by
 /// [`CollisionHarness`]. See `src/bin/mock_bgp_collision_peer.rs` for the
 /// full scenario list.
-pub const MOCK_BGP_COLLISION_PEER_IMAGE: &str = "pathvector-mock-bgp-collision-peer-test";
+pub const MOCK_BGP_COLLISION_PEER_IMAGE: &str = "ironbgp-mock-bgp-collision-peer-test";
 
 /// GracefulRestart-capable BGP peer built by `just e2e-images` from
 /// `e2e/Dockerfile.ironbgpd`'s `mock-bgp-gr-peer` stage, used by
 /// [`SelectionDeferralHarness`].
-pub const MOCK_BGP_GR_PEER_IMAGE: &str = "pathvector-mock-bgp-gr-peer-test";
+pub const MOCK_BGP_GR_PEER_IMAGE: &str = "ironbgp-mock-bgp-gr-peer-test";
 
 /// Unrecognized-transitive-attribute relay pair built by `just e2e-images`
 /// from `e2e/Dockerfile.ironbgpd`'s `mock-bgp-attr-peer` stage, used by
 /// [`UnknownTransitiveAttrHarness`]. See `src/bin/mock_bgp_attr_peer.rs` for
 /// the `source`/`observer` role selected at container-start time via
 /// `.with_cmd([role])`.
-pub const MOCK_BGP_ATTR_PEER_IMAGE: &str = "pathvector-mock-bgp-attr-peer-test";
+pub const MOCK_BGP_ATTR_PEER_IMAGE: &str = "ironbgp-mock-bgp-attr-peer-test";
 
 /// RFC 6793 §4 / RFC 5065 AS4_PATH confederation-stripping relay pair built
 /// by `just e2e-images` from `e2e/Dockerfile.ironbgpd`'s
@@ -147,7 +147,7 @@ pub const MOCK_BGP_ATTR_PEER_IMAGE: &str = "pathvector-mock-bgp-attr-peer-test";
 /// `src/bin/mock_bgp_as4path_peer.rs` for the `confed-source`/
 /// `two-byte-observer` role selected at container-start time via
 /// `.with_cmd([role])`.
-pub const MOCK_BGP_AS4PATH_PEER_IMAGE: &str = "pathvector-mock-bgp-as4path-peer-test";
+pub const MOCK_BGP_AS4PATH_PEER_IMAGE: &str = "ironbgp-mock-bgp-as4path-peer-test";
 
 // ── Fixed container-internal ports ───────────────────────────────────────────
 
@@ -158,17 +158,17 @@ pub const GOBGPD_BGP_PORT: u16 = 179;
 pub const MOCK_RTR_PORT: u16 = 3323;
 
 /// gRPC management port inside the ironbgpd container.
-pub const PATHVECTORD_GRPC_PORT: u16 = 51_200;
+pub const IRONBGPD_GRPC_PORT: u16 = 51_200;
 
 /// Prometheus metrics port inside the ironbgpd container, used by
 /// [`MetricsHarness`]. Distinct from the gRPC port range so both can be
 /// published to the host simultaneously.
-pub const PATHVECTORD_METRICS_PORT: u16 = 51_300;
+pub const IRONBGPD_METRICS_PORT: u16 = 51_300;
 
 /// Health endpoint port inside the ironbgpd container, the image's default
-/// `PATHVECTOR_HEALTH_PORT`, so that [`Harness`]'s containers report healthy
+/// `IRONBGP_HEALTH_PORT`, so that [`Harness`]'s containers report healthy
 /// only once `/readyz` does.
-pub const PATHVECTORD_HEALTH_PORT: u16 = 9180;
+pub const IRONBGPD_HEALTH_PORT: u16 = 9180;
 
 /// The `[daemon]` line every fixture here needs to be reachable from the test
 /// process: the management API listens on loopback by default, and a mapped
@@ -512,7 +512,7 @@ pub fn write_gobgp_config() -> NamedTempFile {
 
 [[peer-groups]]
   [peer-groups.config]
-    peer-group-name = "pathvector-peers"
+    peer-group-name = "ironbgp-peers"
     peer-as         = 65002
   [peer-groups.timers.config]
     hold-time          = 9
@@ -538,12 +538,12 @@ pub fn write_gobgp_config() -> NamedTempFile {
 [[dynamic-neighbors]]
   [dynamic-neighbors.config]
     prefix     = "0.0.0.0/0"
-    peer-group = "pathvector-peers"
+    peer-group = "ironbgp-peers"
 
 [[dynamic-neighbors]]
   [dynamic-neighbors.config]
     prefix     = "::/0"
-    peer-group = "pathvector-peers"
+    peer-group = "ironbgp-peers"
 "#
     )
     .expect("write gobgp config");
@@ -573,7 +573,7 @@ pub fn write_gobgp_config_with_as(as_number: u32) -> NamedTempFile {
 
 [[peer-groups]]
   [peer-groups.config]
-    peer-group-name = "pathvector-peers"
+    peer-group-name = "ironbgp-peers"
     peer-as         = 65002
   [peer-groups.timers.config]
     hold-time          = 9
@@ -599,7 +599,7 @@ pub fn write_gobgp_config_with_as(as_number: u32) -> NamedTempFile {
 [[dynamic-neighbors]]
   [dynamic-neighbors.config]
     prefix     = "0.0.0.0/0"
-    peer-group = "pathvector-peers"
+    peer-group = "ironbgp-peers"
 "#
     )
     .expect("write gobgp config with custom AS");
@@ -633,7 +633,7 @@ pub fn write_gobgp_config_with_restart_time(restart_secs: u16) -> NamedTempFile 
 
 [[peer-groups]]
   [peer-groups.config]
-    peer-group-name = "pathvector-peers"
+    peer-group-name = "ironbgp-peers"
     peer-as         = 65002
   [peer-groups.timers.config]
     hold-time          = 9
@@ -660,7 +660,7 @@ pub fn write_gobgp_config_with_restart_time(restart_secs: u16) -> NamedTempFile 
 [[dynamic-neighbors]]
   [dynamic-neighbors.config]
     prefix     = "0.0.0.0/0"
-    peer-group = "pathvector-peers"
+    peer-group = "ironbgp-peers"
 "#
     )
     .expect("write gobgp config");
@@ -689,7 +689,7 @@ pub fn write_gobgp_config_with_notification_and_restart_time(restart_secs: u16) 
 
 [[peer-groups]]
   [peer-groups.config]
-    peer-group-name = "pathvector-peers"
+    peer-group-name = "ironbgp-peers"
     peer-as         = 65002
   [peer-groups.timers.config]
     hold-time          = 9
@@ -717,7 +717,7 @@ pub fn write_gobgp_config_with_notification_and_restart_time(restart_secs: u16) 
 [[dynamic-neighbors]]
   [dynamic-neighbors.config]
     prefix     = "0.0.0.0/0"
-    peer-group = "pathvector-peers"
+    peer-group = "ironbgp-peers"
 "#
     )
     .expect("write gobgp config");
@@ -739,7 +739,7 @@ fn write_gobgp_source_config() -> NamedTempFile {
 
 [[peer-groups]]
   [peer-groups.config]
-    peer-group-name = "pathvector-peers"
+    peer-group-name = "ironbgp-peers"
     peer-as         = 65002
   [peer-groups.timers.config]
     hold-time          = 9
@@ -750,7 +750,7 @@ fn write_gobgp_source_config() -> NamedTempFile {
 [[dynamic-neighbors]]
   [dynamic-neighbors.config]
     prefix     = "0.0.0.0/0"
-    peer-group = "pathvector-peers"
+    peer-group = "ironbgp-peers"
 "#
     )
     .expect("write gobgp source config");
@@ -773,8 +773,8 @@ fn write_daemon_config(peers: &[(Ipv4Addr, u32)]) -> NamedTempFile {
 local_as  = 65002
 bgp_id    = "10.0.0.2"
 hold_time = 9
-grpc_port = {PATHVECTORD_GRPC_PORT}
-health_port = {PATHVECTORD_HEALTH_PORT}
+grpc_port = {IRONBGPD_GRPC_PORT}
+health_port = {IRONBGPD_HEALTH_PORT}
 {MANAGEMENT_OVER_MAPPED_PORT}
 "#
     )
@@ -817,7 +817,7 @@ fn write_daemon_config_no_hold_time(peers: &[(Ipv4Addr, u32)]) -> NamedTempFile 
 local_as  = 65002
 bgp_id    = "10.0.0.2"
 hold_time = 0
-grpc_port = {PATHVECTORD_GRPC_PORT}
+grpc_port = {IRONBGPD_GRPC_PORT}
 {MANAGEMENT_OVER_MAPPED_PORT}
 "#
     )
@@ -855,9 +855,9 @@ fn write_daemon_config_with_metrics(peers: &[(Ipv4Addr, u32)]) -> NamedTempFile 
 local_as     = 65002
 bgp_id       = "10.0.0.2"
 hold_time    = 9
-grpc_port    = {PATHVECTORD_GRPC_PORT}
+grpc_port    = {IRONBGPD_GRPC_PORT}
 {MANAGEMENT_OVER_MAPPED_PORT}
-metrics_port = {PATHVECTORD_METRICS_PORT}
+metrics_port = {IRONBGPD_METRICS_PORT}
 metrics_address = "0.0.0.0"
 "#
     )
@@ -893,7 +893,7 @@ fn write_daemon_config_rpki(peers: &[(Ipv4Addr, u32)], rpki_host: Ipv4Addr) -> N
 local_as  = 65002
 bgp_id    = "10.0.0.2"
 hold_time = 9
-grpc_port = {PATHVECTORD_GRPC_PORT}
+grpc_port = {IRONBGPD_GRPC_PORT}
 {MANAGEMENT_OVER_MAPPED_PORT}
 
 [daemon.rpki]
@@ -933,7 +933,7 @@ fn write_daemon_config_role(peer_ip: Ipv4Addr, peer_as: u32) -> NamedTempFile {
 local_as  = 65002
 bgp_id    = "10.0.0.2"
 hold_time = 9
-grpc_port = {PATHVECTORD_GRPC_PORT}
+grpc_port = {IRONBGPD_GRPC_PORT}
 {MANAGEMENT_OVER_MAPPED_PORT}
 
 [[peers]]
@@ -965,7 +965,7 @@ fn write_daemon_config_fault_injection(
 local_as  = 65002
 bgp_id    = "10.0.0.2"
 hold_time = 9
-grpc_port = {PATHVECTORD_GRPC_PORT}
+grpc_port = {IRONBGPD_GRPC_PORT}
 {MANAGEMENT_OVER_MAPPED_PORT}
 
 [[peers]]
@@ -1006,7 +1006,7 @@ fn write_daemon_config_fault_injection_confederation_id(
 local_as         = 65002
 bgp_id           = "10.0.0.2"
 hold_time        = 9
-grpc_port        = {PATHVECTORD_GRPC_PORT}
+grpc_port        = {IRONBGPD_GRPC_PORT}
 {MANAGEMENT_OVER_MAPPED_PORT}
 confederation_id = {CONFEDERATION_ID}
 
@@ -1046,7 +1046,7 @@ fn write_daemon_config_fault_injection_confed_member(
 local_as         = 65002
 bgp_id           = "10.0.0.2"
 hold_time        = 9
-grpc_port        = {PATHVECTORD_GRPC_PORT}
+grpc_port        = {IRONBGPD_GRPC_PORT}
 {MANAGEMENT_OVER_MAPPED_PORT}
 confederation_id = {CONFEDERATION_ID}
 
@@ -1088,7 +1088,7 @@ fn write_gobgp_config_confed_control() -> NamedTempFile {
 
 [[peer-groups]]
   [peer-groups.config]
-    peer-group-name = "pathvector-peers"
+    peer-group-name = "ironbgp-peers"
     peer-as         = {CONFEDERATION_ID}
   [peer-groups.timers.config]
     hold-time          = 9
@@ -1111,7 +1111,7 @@ fn write_gobgp_config_confed_control() -> NamedTempFile {
 [[dynamic-neighbors]]
   [dynamic-neighbors.config]
     prefix     = "0.0.0.0/0"
-    peer-group = "pathvector-peers"
+    peer-group = "ironbgp-peers"
 "#
     )
     .expect("write gobgp confed-control config");
@@ -1130,7 +1130,7 @@ local_as   = 65002
 bgp_id     = "10.0.0.2"
 local_ipv6 = "2001:db8::2"
 hold_time  = 9
-grpc_port  = {PATHVECTORD_GRPC_PORT}
+grpc_port  = {IRONBGPD_GRPC_PORT}
 {MANAGEMENT_OVER_MAPPED_PORT}
 "#
     )
@@ -1167,7 +1167,7 @@ fn write_daemon_config_v6_transport(peer: Ipv6Addr, remote_as: u32) -> NamedTemp
 local_as  = 65002
 bgp_id    = "10.0.0.2"
 hold_time = 9
-grpc_port = {PATHVECTORD_GRPC_PORT}
+grpc_port = {IRONBGPD_GRPC_PORT}
 {MANAGEMENT_OVER_MAPPED_PORT}
 
 [[peers]]
@@ -1196,7 +1196,7 @@ fn write_daemon_config_no_policy(peers: &[(Ipv4Addr, u32)]) -> NamedTempFile {
 local_as  = 65002
 bgp_id    = "10.0.0.2"
 hold_time = 9
-grpc_port = {PATHVECTORD_GRPC_PORT}
+grpc_port = {IRONBGPD_GRPC_PORT}
 {MANAGEMENT_OVER_MAPPED_PORT}
 "#
     )
@@ -1231,7 +1231,7 @@ fn write_daemon_config_import_only(peers: &[(Ipv4Addr, u32)]) -> NamedTempFile {
 local_as  = 65002
 bgp_id    = "10.0.0.2"
 hold_time = 9
-grpc_port = {PATHVECTORD_GRPC_PORT}
+grpc_port = {IRONBGPD_GRPC_PORT}
 {MANAGEMENT_OVER_MAPPED_PORT}
 "#
     )
@@ -1273,7 +1273,7 @@ local_as   = 65002
 bgp_id     = "10.0.0.2"
 local_ipv6 = "2001:db8::2"
 hold_time  = 9
-grpc_port  = {PATHVECTORD_GRPC_PORT}
+grpc_port  = {IRONBGPD_GRPC_PORT}
 {MANAGEMENT_OVER_MAPPED_PORT}
 "#
     )
@@ -1320,7 +1320,7 @@ local_as   = 65002
 bgp_id     = "10.0.0.2"
 local_ipv6 = "2001:db8::2"
 hold_time  = 9
-grpc_port  = {PATHVECTORD_GRPC_PORT}
+grpc_port  = {IRONBGPD_GRPC_PORT}
 {MANAGEMENT_OVER_MAPPED_PORT}
 "#
     )
@@ -1431,7 +1431,7 @@ fn write_daemon_config_gr_with(
 local_as              = 65002
 bgp_id                = "10.0.0.2"
 hold_time             = 9
-grpc_port             = {PATHVECTORD_GRPC_PORT}
+grpc_port             = {IRONBGPD_GRPC_PORT}
 {MANAGEMENT_OVER_MAPPED_PORT}
 graceful_restart_time = {restart_time}
 {daemon_lines}"#
@@ -1484,7 +1484,7 @@ local_as              = 65002
 bgp_id                = "10.0.0.2"
 local_ipv6            = "2001:db8::2"
 hold_time             = 9
-grpc_port             = {PATHVECTORD_GRPC_PORT}
+grpc_port             = {IRONBGPD_GRPC_PORT}
 {MANAGEMENT_OVER_MAPPED_PORT}
 graceful_restart_time = {restart_time}
 
@@ -1530,7 +1530,7 @@ pub fn write_daemon_config_fast_retry(
 local_as  = 65002
 bgp_id    = "10.0.0.2"
 hold_time = 9
-grpc_port = {PATHVECTORD_GRPC_PORT}
+grpc_port = {IRONBGPD_GRPC_PORT}
 {MANAGEMENT_OVER_MAPPED_PORT}
 "#
     )
@@ -1576,7 +1576,7 @@ pub fn write_daemon_config_gr_restarting(
 local_as              = 65002
 bgp_id                = "10.0.0.2"
 hold_time             = 9
-grpc_port             = {PATHVECTORD_GRPC_PORT}
+grpc_port             = {IRONBGPD_GRPC_PORT}
 {MANAGEMENT_OVER_MAPPED_PORT}
 graceful_restart_time = {restart_time}
 restarting            = true
@@ -1620,7 +1620,7 @@ pub fn write_daemon_config_md5(peers: &[(Ipv4Addr, u32)], key: &str) -> NamedTem
 local_as  = 65002
 bgp_id    = "10.0.0.2"
 hold_time = 9
-grpc_port = {PATHVECTORD_GRPC_PORT}
+grpc_port = {IRONBGPD_GRPC_PORT}
 {MANAGEMENT_OVER_MAPPED_PORT}
 "#
     )
@@ -1720,7 +1720,7 @@ pub fn docker_start_with_caps(
     }
     args.push(format!("--volume={volume_src}:{volume_dst}"));
     if let Some(host_port) = host_grpc_port {
-        args.push(format!("--publish={host_port}:{PATHVECTORD_GRPC_PORT}"));
+        args.push(format!("--publish={host_port}:{IRONBGPD_GRPC_PORT}"));
     }
     args.push(image_reference(image));
     if let Some(c) = cmd {
@@ -1768,8 +1768,8 @@ pub fn docker_start_with_metrics(
         format!("--name={name}"),
         format!("--network={network}"),
         format!("--volume={volume_src}:{volume_dst}"),
-        format!("--publish={host_grpc_port}:{PATHVECTORD_GRPC_PORT}"),
-        format!("--publish={host_metrics_port}:{PATHVECTORD_METRICS_PORT}"),
+        format!("--publish={host_grpc_port}:{IRONBGPD_GRPC_PORT}"),
+        format!("--publish={host_metrics_port}:{IRONBGPD_METRICS_PORT}"),
         image_reference(image),
         cmd.into(),
     ];
@@ -1822,8 +1822,8 @@ pub fn docker_start_with_net_admin_and_metrics(
         format!("--ip={ip}"),
         "--cap-add=NET_ADMIN".into(),
         format!("--volume={volume_src}:{volume_dst}"),
-        format!("--publish={host_grpc_port}:{PATHVECTORD_GRPC_PORT}"),
-        format!("--publish={host_metrics_port}:{PATHVECTORD_METRICS_PORT}"),
+        format!("--publish={host_grpc_port}:{IRONBGPD_GRPC_PORT}"),
+        format!("--publish={host_metrics_port}:{IRONBGPD_METRICS_PORT}"),
         image_reference(image),
         cmd.into(),
     ];
@@ -1929,7 +1929,7 @@ impl Md5Harness {
     pub async fn new(key: &str) -> Self {
         let test_id = alloc_test_id();
         let grpc_host_port = alloc_grpc_port();
-        let network_name = format!("pathvector-md5-test-{test_id}");
+        let network_name = format!("ironbgp-md5-test-{test_id}");
         let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::MD5);
         let gobgp_ip_str = md5_gobgp_ip(network.subnet());
         let ironbgpd_ip_str = md5_ironbgpd_ip(network.subnet());
@@ -1964,14 +1964,14 @@ impl Md5Harness {
         // TCP_MD5SIG on the outbound socket before connect()).
         let ironbgpd = docker_start(
             &format!("ironbgpd-md5-{test_id}"),
-            PATHVECTORD_IMAGE,
+            IRONBGPD_IMAGE,
             &network_name,
             Some(&ironbgpd_ip_str),
             true,
             &ironbgpd_config_path,
-            "/etc/pathvectord.toml",
+            "/etc/ironbgpd.toml",
             Some(grpc_host_port),
-            Some("/etc/pathvectord.toml"),
+            Some("/etc/ironbgpd.toml"),
         );
 
         let mut client = IronbgpClient::connect(format!("http://127.0.0.1:{grpc_host_port}"))
@@ -2058,7 +2058,7 @@ pub fn write_daemon_config_md5_inbound_only(peer: Ipv4Addr, key: &str) -> NamedT
 local_as  = 65002
 bgp_id    = "10.0.0.2"
 hold_time = 9
-grpc_port = {PATHVECTORD_GRPC_PORT}
+grpc_port = {IRONBGPD_GRPC_PORT}
 {MANAGEMENT_OVER_MAPPED_PORT}
 
 [[peers]]
@@ -2105,7 +2105,7 @@ impl Md5InboundHarness {
     pub fn new(ironbgpd_key: &str, gobgp_key: Option<&str>) -> Self {
         let test_id = alloc_test_id();
         let grpc_host_port = alloc_grpc_port();
-        let network_name = format!("pathvector-md5-inbound-test-{test_id}");
+        let network_name = format!("ironbgp-md5-inbound-test-{test_id}");
         let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::MD5);
         let gobgp_ip_str = md5_gobgp_ip(network.subnet());
         let ironbgpd_ip_str = md5_ironbgpd_ip(network.subnet());
@@ -2118,14 +2118,14 @@ impl Md5InboundHarness {
 
         let ironbgpd = docker_start(
             &format!("ironbgpd-md5-inbound-{test_id}"),
-            PATHVECTORD_IMAGE,
+            IRONBGPD_IMAGE,
             &network_name,
             Some(&ironbgpd_ip_str),
             true,
             &ironbgpd_config_path,
-            "/etc/pathvectord.toml",
+            "/etc/ironbgpd.toml",
             Some(grpc_host_port),
-            Some("/etc/pathvectord.toml"),
+            Some("/etc/ironbgpd.toml"),
         );
         let client = IronbgpClient::connect(format!("http://127.0.0.1:{grpc_host_port}"))
             .expect("connect IronbgpClient for Md5InboundHarness");
@@ -2250,7 +2250,7 @@ impl FibHarness {
         let grpc_host_port = alloc_grpc_port();
         let metrics_host_port = metrics.then(alloc_metrics_port);
         let tag = if metrics { "fib-metrics" } else { "fib" };
-        let network_name = format!("pathvector-{tag}-test-{test_id}");
+        let network_name = format!("ironbgp-{tag}-test-{test_id}");
 
         let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::FIB);
         let gobgp_ip_str = fib_gobgp_ip(network.subnet());
@@ -2307,26 +2307,26 @@ impl FibHarness {
         let ironbgpd = if let Some(metrics_host_port) = metrics_host_port {
             docker_start_with_net_admin_and_metrics(
                 &format!("ironbgpd-{tag}-{test_id}"),
-                PATHVECTORD_IMAGE,
+                IRONBGPD_IMAGE,
                 &network_name,
                 &ironbgpd_ip_str,
                 &ironbgpd_config_path,
-                "/etc/pathvectord.toml",
+                "/etc/ironbgpd.toml",
                 grpc_host_port,
                 metrics_host_port,
-                "/etc/pathvectord.toml",
+                "/etc/ironbgpd.toml",
             )
         } else {
             docker_start(
                 &format!("ironbgpd-{tag}-{test_id}"),
-                PATHVECTORD_IMAGE,
+                IRONBGPD_IMAGE,
                 &network_name,
                 Some(&ironbgpd_ip_str),
                 true,
                 &ironbgpd_config_path,
-                "/etc/pathvectord.toml",
+                "/etc/ironbgpd.toml",
                 Some(grpc_host_port),
-                Some("/etc/pathvectord.toml"),
+                Some("/etc/ironbgpd.toml"),
             )
         };
 
@@ -2356,8 +2356,8 @@ impl FibHarness {
 
     /// Like [`FibHarness::new`] but also publishes ironbgpd's metrics
     /// port, for tests that need to correlate a real kernel FIB write with
-    /// the Prometheus-visible `pathvectord_bgp_fib_*`/
-    /// `pathvectord_bgp_import_policy_rejected_total` metrics in the same
+    /// the Prometheus-visible `ironbgpd_bgp_fib_*`/
+    /// `ironbgpd_bgp_import_policy_rejected_total` metrics in the same
     /// session — `MetricsHarness` has no `CAP_NET_ADMIN`, so it can't observe
     /// real kernel FIB state, and the plain `FibHarness::new` has no
     /// `/metrics` endpoint at all.
@@ -2524,7 +2524,7 @@ impl MetricsHarness {
         let test_id = alloc_test_id();
         let grpc_host_port = alloc_grpc_port();
         let metrics_host_port = alloc_metrics_port();
-        let network_name = format!("pathvector-metrics-test-{test_id}");
+        let network_name = format!("ironbgp-metrics-test-{test_id}");
 
         let network = DockerNetwork::create(network_name.clone());
 
@@ -2553,13 +2553,13 @@ impl MetricsHarness {
 
         let ironbgpd = docker_start_with_metrics(
             &format!("ironbgpd-metrics-{test_id}"),
-            PATHVECTORD_IMAGE,
+            IRONBGPD_IMAGE,
             &network_name,
             &ironbgpd_config_path,
-            "/etc/pathvectord.toml",
+            "/etc/ironbgpd.toml",
             grpc_host_port,
             metrics_host_port,
-            "/etc/pathvectord.toml",
+            "/etc/ironbgpd.toml",
         );
 
         let mut client = IronbgpClient::connect(format!("http://127.0.0.1:{grpc_host_port}"))
@@ -2673,13 +2673,13 @@ impl RpkiHarness {
 
         let ironbgpd = ironbgpd_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
-            .with_cmd(["/etc/pathvectord.toml"])
+            .with_cmd(["/etc/ironbgpd.toml"])
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-rpki-{test_id}"))
-            .with_mapped_port(grpc_host_port, ContainerPort::Tcp(PATHVECTORD_GRPC_PORT))
+            .with_mapped_port(grpc_host_port, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
             .with_mount(Mount::bind_mount(
                 ironbgpd_config_path,
-                "/etc/pathvectord.toml",
+                "/etc/ironbgpd.toml",
             ))
             .start()
             .await
@@ -2749,7 +2749,7 @@ impl RoleHarness {
         let test_id = alloc_test_id();
         let grpc_host_port = alloc_grpc_port();
 
-        let network_name = format!("pathvector-role-test-{test_id}");
+        let network_name = format!("ironbgp-role-test-{test_id}");
         let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::TEN);
 
         let mock_peer = GenericImage::new(MOCK_BGP_PEER_IMAGE, "latest")
@@ -2767,13 +2767,13 @@ impl RoleHarness {
 
         let ironbgpd = ironbgpd_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
-            .with_cmd(["/etc/pathvectord.toml"])
+            .with_cmd(["/etc/ironbgpd.toml"])
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-role-{test_id}"))
-            .with_mapped_port(grpc_host_port, ContainerPort::Tcp(PATHVECTORD_GRPC_PORT))
+            .with_mapped_port(grpc_host_port, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
             .with_mount(Mount::bind_mount(
                 ironbgpd_config_path,
-                "/etc/pathvectord.toml",
+                "/etc/ironbgpd.toml",
             ))
             .start()
             .await
@@ -2888,7 +2888,7 @@ impl FaultInjectionHarness {
         let test_id = alloc_test_id();
         let grpc_host_port = alloc_grpc_port();
 
-        let network_name = format!("pathvector-fault-injection-test-{test_id}");
+        let network_name = format!("ironbgp-fault-injection-test-{test_id}");
         let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::TEN);
 
         let gobgpd_config = make_gobgp_cfg();
@@ -2924,13 +2924,13 @@ impl FaultInjectionHarness {
 
         let ironbgpd = ironbgpd_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
-            .with_cmd(["/etc/pathvectord.toml"])
+            .with_cmd(["/etc/ironbgpd.toml"])
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-fault-injection-{test_id}"))
-            .with_mapped_port(grpc_host_port, ContainerPort::Tcp(PATHVECTORD_GRPC_PORT))
+            .with_mapped_port(grpc_host_port, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
             .with_mount(Mount::bind_mount(
                 ironbgpd_config_path,
-                "/etc/pathvectord.toml",
+                "/etc/ironbgpd.toml",
             ))
             .start()
             .await
@@ -2994,7 +2994,7 @@ impl CollisionHarness {
         let test_id = alloc_test_id();
         let grpc_host_port = alloc_grpc_port();
 
-        let network_name = format!("pathvector-collision-test-{test_id}");
+        let network_name = format!("ironbgp-collision-test-{test_id}");
         let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::TEN);
 
         // Both names are needed before either container starts: the mock's
@@ -3022,13 +3022,13 @@ impl CollisionHarness {
 
         let ironbgpd = ironbgpd_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
-            .with_cmd(["/etc/pathvectord.toml"])
+            .with_cmd(["/etc/ironbgpd.toml"])
             .with_network(&network_name)
             .with_container_name(ironbgpd_name)
-            .with_mapped_port(grpc_host_port, ContainerPort::Tcp(PATHVECTORD_GRPC_PORT))
+            .with_mapped_port(grpc_host_port, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
             .with_mount(Mount::bind_mount(
                 ironbgpd_config_path,
-                "/etc/pathvectord.toml",
+                "/etc/ironbgpd.toml",
             ))
             .start()
             .await
@@ -3914,7 +3914,7 @@ impl Harness {
         // different tests don't interfere.  Use an explicit subnet so that
         // `docker network connect --ip` works (Docker requires a user-configured
         // subnet for static IP assignment).
-        let network_name = format!("pathvector-test-{test_id}");
+        let network_name = format!("ironbgp-test-{test_id}");
         let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::TEN);
 
         // Write gobgpd config.
@@ -3959,13 +3959,13 @@ impl Harness {
         // in port bindings, which the library cannot parse).
         let ironbgpd = ironbgpd_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
-            .with_cmd(["/etc/pathvectord.toml"])
+            .with_cmd(["/etc/ironbgpd.toml"])
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-{test_id}"))
-            .with_mapped_port(grpc_host_port, ContainerPort::Tcp(PATHVECTORD_GRPC_PORT))
+            .with_mapped_port(grpc_host_port, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
             .with_mount(Mount::bind_mount(
                 ironbgpd_config_path,
-                "/etc/pathvectord.toml",
+                "/etc/ironbgpd.toml",
             ))
             .start()
             .await
@@ -4010,7 +4010,7 @@ impl Harness {
         let test_id = alloc_test_id();
         let grpc_host_port = alloc_grpc_port();
 
-        let network_name = format!("pathvector-test-{test_id}");
+        let network_name = format!("ironbgp-test-{test_id}");
         // Use a per-test ULA prefix so parallel tests don't collide.
         let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::ULA);
 
@@ -4045,13 +4045,13 @@ impl Harness {
 
         let ironbgpd = ironbgpd_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
-            .with_cmd(["/etc/pathvectord.toml"])
+            .with_cmd(["/etc/ironbgpd.toml"])
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-v6-{test_id}"))
-            .with_mapped_port(grpc_host_port, ContainerPort::Tcp(PATHVECTORD_GRPC_PORT))
+            .with_mapped_port(grpc_host_port, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
             .with_mount(Mount::bind_mount(
                 ironbgpd_config_path,
-                "/etc/pathvectord.toml",
+                "/etc/ironbgpd.toml",
             ))
             .start()
             .await
@@ -4589,7 +4589,7 @@ impl TwoPeerHarness {
         let test_id = alloc_test_id();
         let grpc_host_port = alloc_grpc_port();
 
-        let network_name = format!("pathvector-test-{test_id}");
+        let network_name = format!("ironbgp-test-{test_id}");
         let network = DockerNetwork::create(network_name.clone());
 
         // ── GoBGP-sink (AS 65001) ─────────────────────────────────────────────
@@ -4636,13 +4636,13 @@ impl TwoPeerHarness {
 
         let ironbgpd = ironbgpd_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
-            .with_cmd(["/etc/pathvectord.toml"])
+            .with_cmd(["/etc/ironbgpd.toml"])
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-{test_id}"))
-            .with_mapped_port(grpc_host_port, ContainerPort::Tcp(PATHVECTORD_GRPC_PORT))
+            .with_mapped_port(grpc_host_port, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
             .with_mount(Mount::bind_mount(
                 daemon_config_path,
-                "/etc/pathvectord.toml",
+                "/etc/ironbgpd.toml",
             ))
             .start()
             .await
@@ -4728,7 +4728,7 @@ fn write_gobgp_ibgp_config(router_id: &str) -> NamedTempFile {
 
 [[peer-groups]]
   [peer-groups.config]
-    peer-group-name = "pathvector-peers"
+    peer-group-name = "ironbgp-peers"
     peer-as         = 65002
   [peer-groups.timers.config]
     hold-time          = 9
@@ -4743,7 +4743,7 @@ fn write_gobgp_ibgp_config(router_id: &str) -> NamedTempFile {
 [[dynamic-neighbors]]
   [dynamic-neighbors.config]
     prefix     = "0.0.0.0/0"
-    peer-group = "pathvector-peers"
+    peer-group = "ironbgp-peers"
 "#
     )
     .expect("write gobgp ibgp config");
@@ -4843,7 +4843,7 @@ impl RrHarness {
         let test_id = alloc_test_id();
         let grpc_host_port = alloc_grpc_port();
 
-        let network_name = format!("pathvector-test-rr-{test_id}");
+        let network_name = format!("ironbgp-test-rr-{test_id}");
         let network = DockerNetwork::create(network_name.clone());
 
         // ── GoBGP-client (iBGP RR client) ────────────────────────────────────
@@ -4886,18 +4886,18 @@ impl RrHarness {
 
         // ── ironbgpd (route reflector) ─────────────────────────────────────
         let daemon_config =
-            write_daemon_config_rr(client_addr, non_client_addr, PATHVECTORD_GRPC_PORT);
+            write_daemon_config_rr(client_addr, non_client_addr, IRONBGPD_GRPC_PORT);
         let daemon_config_path = daemon_config.path().to_str().unwrap().to_owned();
 
         let ironbgpd = ironbgpd_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
-            .with_cmd(["/etc/pathvectord.toml"])
+            .with_cmd(["/etc/ironbgpd.toml"])
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-rr-{test_id}"))
-            .with_mapped_port(grpc_host_port, ContainerPort::Tcp(PATHVECTORD_GRPC_PORT))
+            .with_mapped_port(grpc_host_port, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
             .with_mount(Mount::bind_mount(
                 daemon_config_path,
-                "/etc/pathvectord.toml",
+                "/etc/ironbgpd.toml",
             ))
             .start()
             .await
@@ -5065,7 +5065,7 @@ impl GrIpv6ObserverHarness {
         let test_id = alloc_test_id();
         let grpc_host_port = alloc_grpc_port();
 
-        let network_name = format!("pathvector-gr-v6-obs-test-{test_id}");
+        let network_name = format!("ironbgp-gr-v6-obs-test-{test_id}");
         let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::ULA);
 
         // ── GoBGP-source (GR-capable, will be killed) ────────────────────────
@@ -5130,13 +5130,13 @@ impl GrIpv6ObserverHarness {
 
         let ironbgpd = ironbgpd_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
-            .with_cmd(["/etc/pathvectord.toml"])
+            .with_cmd(["/etc/ironbgpd.toml"])
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-gr-v6-obs-{test_id}"))
-            .with_mapped_port(grpc_host_port, ContainerPort::Tcp(PATHVECTORD_GRPC_PORT))
+            .with_mapped_port(grpc_host_port, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
             .with_mount(Mount::bind_mount(
                 daemon_config_path,
-                "/etc/pathvectord.toml",
+                "/etc/ironbgpd.toml",
             ))
             .start()
             .await
@@ -5243,13 +5243,13 @@ impl Ipv6TransportHarness {
 
         let ironbgpd = ironbgpd_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
-            .with_cmd(["/etc/pathvectord.toml"])
+            .with_cmd(["/etc/ironbgpd.toml"])
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-v6-transport-{test_id}"))
-            .with_mapped_port(grpc_host_port, ContainerPort::Tcp(PATHVECTORD_GRPC_PORT))
+            .with_mapped_port(grpc_host_port, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
             .with_mount(Mount::bind_mount(
                 ironbgpd_config_path,
-                "/etc/pathvectord.toml",
+                "/etc/ironbgpd.toml",
             ))
             .start()
             .await
@@ -5292,7 +5292,7 @@ fn write_daemon_config_v6_accept(peer: Ipv6Addr, remote_as: u32) -> NamedTempFil
 local_as  = 65002
 bgp_id    = "10.0.0.2"
 hold_time = 9
-grpc_port = {PATHVECTORD_GRPC_PORT}
+grpc_port = {IRONBGPD_GRPC_PORT}
 {MANAGEMENT_OVER_MAPPED_PORT}
 
 [[peers]]
@@ -5379,11 +5379,11 @@ impl Ipv6AcceptHarness {
                 "--name",
                 &ironbgpd_name,
                 "-p",
-                &format!("{grpc_host_port}:{PATHVECTORD_GRPC_PORT}"),
+                &format!("{grpc_host_port}:{IRONBGPD_GRPC_PORT}"),
                 "-v",
-                &format!("{ironbgpd_config_path}:/etc/pathvectord.toml"),
-                PATHVECTORD_IMAGE,
-                "/etc/pathvectord.toml",
+                &format!("{ironbgpd_config_path}:/etc/ironbgpd.toml"),
+                IRONBGPD_IMAGE,
+                "/etc/ironbgpd.toml",
             ])
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
@@ -5495,7 +5495,7 @@ impl RrHarness {
         let test_id = alloc_test_id();
         let grpc_host_port = alloc_grpc_port();
 
-        let network_name = format!("pathvector-test-rr-nhs-{test_id}");
+        let network_name = format!("ironbgp-test-rr-nhs-{test_id}");
         let network = DockerNetwork::create(network_name.clone());
 
         let client_config = write_gobgp_ibgp_config("1.0.0.1");
@@ -5535,18 +5535,18 @@ impl RrHarness {
         let non_client_addr = container_network_ip(&non_client_id, &network_name);
 
         let daemon_config =
-            write_daemon_config_rr_nhs(client_addr, non_client_addr, PATHVECTORD_GRPC_PORT);
+            write_daemon_config_rr_nhs(client_addr, non_client_addr, IRONBGPD_GRPC_PORT);
         let daemon_config_path = daemon_config.path().to_str().unwrap().to_owned();
 
         let ironbgpd = ironbgpd_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
-            .with_cmd(["/etc/pathvectord.toml"])
+            .with_cmd(["/etc/ironbgpd.toml"])
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-rr-nhs-{test_id}"))
-            .with_mapped_port(grpc_host_port, ContainerPort::Tcp(PATHVECTORD_GRPC_PORT))
+            .with_mapped_port(grpc_host_port, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
             .with_mount(Mount::bind_mount(
                 daemon_config_path,
-                "/etc/pathvectord.toml",
+                "/etc/ironbgpd.toml",
             ))
             .start()
             .await
@@ -5586,7 +5586,7 @@ impl RrHarness {
 // ── BirdHarness ──────────────────────────────────────────────────────────────
 
 /// BIRD image built by `just e2e-images` from `e2e/Dockerfile.bird`.
-pub const BIRD_IMAGE: &str = "pathvector-bird-test";
+pub const BIRD_IMAGE: &str = "ironbgp-bird-test";
 
 /// Fixed container IPs for the BIRD harness, in the network's subnet
 /// ([`SubnetPool::INTEROP`]). The host numbers are arbitrary.
@@ -5624,7 +5624,7 @@ fn write_daemon_config_bird_with(
 local_as  = 65002
 bgp_id    = "10.0.0.2"
 hold_time = 9
-grpc_port = {PATHVECTORD_GRPC_PORT}
+grpc_port = {IRONBGPD_GRPC_PORT}
 {MANAGEMENT_OVER_MAPPED_PORT}
 {daemon_settings}
 "#
@@ -5912,7 +5912,7 @@ impl BirdHarness {
     ) -> Self {
         let test_id = alloc_test_id();
         let grpc_host_port = alloc_grpc_port();
-        let network_name = format!("pathvector-bird-test-{test_id}");
+        let network_name = format!("ironbgp-bird-test-{test_id}");
 
         // Per-test IPs derived from test_id so concurrent tests get
         // non-overlapping subnets (Docker rejects duplicate subnets).
@@ -5949,14 +5949,14 @@ impl BirdHarness {
         // Start ironbgpd with its fixed IP, mapping gRPC to the host.
         let ironbgpd = docker_start(
             &format!("ironbgpd-bird-{test_id}"),
-            PATHVECTORD_IMAGE,
+            IRONBGPD_IMAGE,
             &network_name,
             Some(&pv_ip_str),
             false,
             &ironbgpd_config_path,
-            "/etc/pathvectord.toml",
+            "/etc/ironbgpd.toml",
             Some(grpc_host_port),
-            Some("/etc/pathvectord.toml"),
+            Some("/etc/ironbgpd.toml"),
         );
 
         let mut client = IronbgpClient::connect(format!("http://127.0.0.1:{grpc_host_port}"))
@@ -5985,7 +5985,7 @@ impl BirdHarness {
 // ── FrrHarness ────────────────────────────────────────────────────────────────
 
 /// FRRouting image built by `just e2e-images` from `e2e/Dockerfile.frr`.
-pub const FRR_IMAGE: &str = "pathvector-frr-test";
+pub const FRR_IMAGE: &str = "ironbgp-frr-test";
 
 /// Fixed container IPs for the FRR harnesses, in the network's subnet
 /// ([`SubnetPool::INTEROP`]).
@@ -6239,7 +6239,7 @@ fn write_daemon_config_frr(peers: &[(Ipv4Addr, u32)]) -> NamedTempFile {
 local_as  = 65002
 bgp_id    = "10.0.0.2"
 hold_time = 9
-grpc_port = {PATHVECTORD_GRPC_PORT}
+grpc_port = {IRONBGPD_GRPC_PORT}
 {MANAGEMENT_OVER_MAPPED_PORT}
 "#
     )
@@ -6323,7 +6323,7 @@ pub fn write_daemon_config_frr_gr_notification(
 local_as              = 65002
 bgp_id                = "10.0.0.2"
 hold_time             = 9
-grpc_port             = {PATHVECTORD_GRPC_PORT}
+grpc_port             = {IRONBGPD_GRPC_PORT}
 {MANAGEMENT_OVER_MAPPED_PORT}
 graceful_restart_time = {restart_time}
 "#
@@ -6359,7 +6359,7 @@ fn write_daemon_config_frr_gr_restarting(
 local_as              = 65002
 bgp_id                = "10.0.0.2"
 hold_time             = 9
-grpc_port             = {PATHVECTORD_GRPC_PORT}
+grpc_port             = {IRONBGPD_GRPC_PORT}
 {MANAGEMENT_OVER_MAPPED_PORT}
 graceful_restart_time = {restart_time}
 restarting            = true
@@ -6427,7 +6427,7 @@ impl FrrHarness {
     pub async fn new_rfc8538_gr(routes: &'static [&'static str], restart_secs: u16) -> Self {
         let test_id = alloc_test_id();
         let grpc_host_port = alloc_grpc_port();
-        let network_name = format!("pathvector-frr-rfc8538-{test_id}");
+        let network_name = format!("ironbgp-frr-rfc8538-{test_id}");
 
         let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::INTEROP);
         let frr_ip_str = frr_peer_ip(network.subnet());
@@ -6459,14 +6459,14 @@ impl FrrHarness {
 
         let ironbgpd = docker_start(
             &format!("ironbgpd-frr-rfc8538-{test_id}"),
-            PATHVECTORD_IMAGE,
+            IRONBGPD_IMAGE,
             &network_name,
             Some(&pv_ip_str),
             false,
             &ironbgpd_config_path,
-            "/etc/pathvectord.toml",
+            "/etc/ironbgpd.toml",
             Some(grpc_host_port),
-            Some("/etc/pathvectord.toml"),
+            Some("/etc/ironbgpd.toml"),
         );
 
         let mut client = IronbgpClient::connect(format!("http://127.0.0.1:{grpc_host_port}"))
@@ -6507,7 +6507,7 @@ impl FrrHarness {
     pub async fn new_gr_restarting(restart_secs: u16) -> Self {
         let test_id = alloc_test_id();
         let grpc_host_port = alloc_grpc_port();
-        let network_name = format!("pathvector-frr-gr-test-{test_id}");
+        let network_name = format!("ironbgp-frr-gr-test-{test_id}");
 
         let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::INTEROP);
         let frr_ip_str = frr_peer_ip(network.subnet());
@@ -6539,14 +6539,14 @@ impl FrrHarness {
 
         let ironbgpd = docker_start(
             &format!("ironbgpd-frr-gr-{test_id}"),
-            PATHVECTORD_IMAGE,
+            IRONBGPD_IMAGE,
             &network_name,
             Some(&pv_ip_str),
             false,
             &ironbgpd_config_path,
-            "/etc/pathvectord.toml",
+            "/etc/ironbgpd.toml",
             Some(grpc_host_port),
-            Some("/etc/pathvectord.toml"),
+            Some("/etc/ironbgpd.toml"),
         );
 
         let mut client = IronbgpClient::connect(format!("http://127.0.0.1:{grpc_host_port}"))
@@ -6585,7 +6585,7 @@ impl FrrHarness {
     pub async fn with_routes(routes: &[&str]) -> Self {
         let test_id = alloc_test_id();
         let grpc_host_port = alloc_grpc_port();
-        let network_name = format!("pathvector-frr-test-{test_id}");
+        let network_name = format!("ironbgp-frr-test-{test_id}");
 
         let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::INTEROP);
         let frr_ip_str = frr_peer_ip(network.subnet());
@@ -6614,14 +6614,14 @@ impl FrrHarness {
 
         let ironbgpd = docker_start(
             &format!("ironbgpd-frr-{test_id}"),
-            PATHVECTORD_IMAGE,
+            IRONBGPD_IMAGE,
             &network_name,
             Some(&pv_ip_str),
             false,
             &ironbgpd_config_path,
-            "/etc/pathvectord.toml",
+            "/etc/ironbgpd.toml",
             Some(grpc_host_port),
-            Some("/etc/pathvectord.toml"),
+            Some("/etc/ironbgpd.toml"),
         );
 
         let mut client = IronbgpClient::connect(format!("http://127.0.0.1:{grpc_host_port}"))
@@ -6672,7 +6672,7 @@ pub fn confederation_external_ip(subnet: Subnet) -> String {
 /// external peers) used throughout [`ConfederationHarness`].
 pub const CONFEDERATION_ID: u32 = 64512;
 /// ironbgpd's private Member-AS Number within the confederation.
-pub const CONFEDERATION_PATHVECTORD_MEMBER_AS: u32 = 65001;
+pub const CONFEDERATION_IRONBGPD_MEMBER_AS: u32 = 65001;
 /// FRR's private Member-AS Number — a fellow confederation Member-AS.
 pub const CONFEDERATION_FRR_MEMBER_AS: u32 = 65002;
 /// The genuinely external GoBGP peer's AS — outside the confederation
@@ -6717,10 +6717,10 @@ frr defaults traditional
 router bgp {CONFEDERATION_FRR_MEMBER_AS}
  bgp router-id 1.0.0.1
  bgp confederation identifier {CONFEDERATION_ID}
- bgp confederation peers {CONFEDERATION_PATHVECTORD_MEMBER_AS}
+ bgp confederation peers {CONFEDERATION_IRONBGPD_MEMBER_AS}
  no bgp ebgp-requires-policy
  no bgp network import-check
- neighbor {ironbgpd_ip} remote-as {CONFEDERATION_PATHVECTORD_MEMBER_AS}
+ neighbor {ironbgpd_ip} remote-as {CONFEDERATION_IRONBGPD_MEMBER_AS}
  neighbor {ironbgpd_ip} passive
  !
  address-family ipv4 unicast
@@ -6763,7 +6763,7 @@ pub fn write_gobgp_config_confederation_external() -> NamedTempFile {
 
 [[peer-groups]]
   [peer-groups.config]
-    peer-group-name = "pathvector-peers"
+    peer-group-name = "ironbgp-peers"
     peer-as         = {CONFEDERATION_ID}
   [peer-groups.timers.config]
     hold-time          = 9
@@ -6778,7 +6778,7 @@ pub fn write_gobgp_config_confederation_external() -> NamedTempFile {
 [[dynamic-neighbors]]
   [dynamic-neighbors.config]
     prefix     = "0.0.0.0/0"
-    peer-group = "pathvector-peers"
+    peer-group = "ironbgp-peers"
 "#
     )
     .expect("write gobgp confederation-external config");
@@ -6786,7 +6786,7 @@ pub fn write_gobgp_config_confederation_external() -> NamedTempFile {
 }
 
 /// Writes an ironbgpd config for [`ConfederationHarness`]: Member-AS
-/// [`CONFEDERATION_PATHVECTORD_MEMBER_AS`], confederation identifier
+/// [`CONFEDERATION_IRONBGPD_MEMBER_AS`], confederation identifier
 /// [`CONFEDERATION_ID`], a `confederation_member = true` peer (FRR) and a
 /// plain eBGP peer (the external GoBGP).
 ///
@@ -6800,10 +6800,10 @@ pub fn write_daemon_config_confederation(frr_ip: Ipv4Addr, external_ip: Ipv4Addr
         f,
         r#"
 [daemon]
-local_as         = {CONFEDERATION_PATHVECTORD_MEMBER_AS}
+local_as         = {CONFEDERATION_IRONBGPD_MEMBER_AS}
 bgp_id           = "10.0.0.2"
 hold_time        = 9
-grpc_port        = {PATHVECTORD_GRPC_PORT}
+grpc_port        = {IRONBGPD_GRPC_PORT}
 {MANAGEMENT_OVER_MAPPED_PORT}
 confederation_id = {CONFEDERATION_ID}
 
@@ -6870,7 +6870,7 @@ pub fn frr_show_route_text(container_id: &str, prefix: &str) -> String {
 /// as an actual confederation Member-AS, not just a pass-through relay.
 ///
 /// Three containers: ironbgpd (Member-AS
-/// [`CONFEDERATION_PATHVECTORD_MEMBER_AS`], confederation identifier
+/// [`CONFEDERATION_IRONBGPD_MEMBER_AS`], confederation identifier
 /// [`CONFEDERATION_ID`]), FRR (Member-AS [`CONFEDERATION_FRR_MEMBER_AS`],
 /// configured as a fellow confederation member via FRR's own `bgp
 /// confederation identifier`/`bgp confederation peers` directives — FRR is
@@ -6919,7 +6919,7 @@ impl ConfederationHarness {
     pub async fn new() -> Self {
         let test_id = alloc_test_id();
         let grpc_host_port = alloc_grpc_port();
-        let network_name = format!("pathvector-confederation-test-{test_id}");
+        let network_name = format!("ironbgp-confederation-test-{test_id}");
 
         let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::CONFEDERATION);
         let frr_ip_str = confederation_frr_ip(network.subnet());
@@ -6969,14 +6969,14 @@ impl ConfederationHarness {
 
         let ironbgpd = docker_start(
             &format!("ironbgpd-confederation-{test_id}"),
-            PATHVECTORD_IMAGE,
+            IRONBGPD_IMAGE,
             &network_name,
             Some(&pv_ip_str),
             false,
             &ironbgpd_config_path,
-            "/etc/pathvectord.toml",
+            "/etc/ironbgpd.toml",
             Some(grpc_host_port),
-            Some("/etc/pathvectord.toml"),
+            Some("/etc/ironbgpd.toml"),
         );
 
         let mut client = IronbgpClient::connect(format!("http://127.0.0.1:{grpc_host_port}"))
@@ -7167,7 +7167,7 @@ fn write_daemon_config_selection_deferral(
 local_as                = 65002
 bgp_id                  = "10.0.0.2"
 hold_time               = 9
-grpc_port               = {PATHVECTORD_GRPC_PORT}
+grpc_port               = {IRONBGPD_GRPC_PORT}
 {MANAGEMENT_OVER_MAPPED_PORT}
 selection_deferral_time = {deferral_secs}
 
@@ -7242,7 +7242,7 @@ impl SelectionDeferralHarness {
 
         let test_id = alloc_test_id();
         let grpc_host_port = alloc_grpc_port();
-        let network_name = format!("pathvector-selection-deferral-test-{test_id}");
+        let network_name = format!("ironbgp-selection-deferral-test-{test_id}");
         let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::TEN);
 
         // ── GR-capable mock source peer ───────────────────────────────────
@@ -7287,13 +7287,13 @@ impl SelectionDeferralHarness {
 
         let ironbgpd = ironbgpd_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
-            .with_cmd(["/etc/pathvectord.toml"])
+            .with_cmd(["/etc/ironbgpd.toml"])
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-selection-deferral-{test_id}"))
-            .with_mapped_port(grpc_host_port, ContainerPort::Tcp(PATHVECTORD_GRPC_PORT))
+            .with_mapped_port(grpc_host_port, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
             .with_mount(Mount::bind_mount(
                 daemon_config_path,
-                "/etc/pathvectord.toml",
+                "/etc/ironbgpd.toml",
             ))
             .start()
             .await
@@ -7395,7 +7395,7 @@ fn write_daemon_config_selection_deferral_two_sources(
 local_as                = 65002
 bgp_id                  = "10.0.0.2"
 hold_time               = 9
-grpc_port               = {PATHVECTORD_GRPC_PORT}
+grpc_port               = {IRONBGPD_GRPC_PORT}
 {MANAGEMENT_OVER_MAPPED_PORT}
 selection_deferral_time = {deferral_secs}
 
@@ -7480,7 +7480,7 @@ impl TwoSourceSelectionDeferralHarness {
 
         let test_id = alloc_test_id();
         let grpc_host_port = alloc_grpc_port();
-        let network_name = format!("pathvector-selection-deferral-2src-test-{test_id}");
+        let network_name = format!("ironbgp-selection-deferral-2src-test-{test_id}");
         let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::TEN);
 
         // ── Two GR-capable mock source peers ──────────────────────────────
@@ -7538,13 +7538,13 @@ impl TwoSourceSelectionDeferralHarness {
 
         let ironbgpd = ironbgpd_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
-            .with_cmd(["/etc/pathvectord.toml"])
+            .with_cmd(["/etc/ironbgpd.toml"])
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-selection-deferral-2src-{test_id}"))
-            .with_mapped_port(grpc_host_port, ContainerPort::Tcp(PATHVECTORD_GRPC_PORT))
+            .with_mapped_port(grpc_host_port, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
             .with_mount(Mount::bind_mount(
                 daemon_config_path,
-                "/etc/pathvectord.toml",
+                "/etc/ironbgpd.toml",
             ))
             .start()
             .await
@@ -7605,7 +7605,7 @@ fn write_daemon_config_unknown_transitive_attr(
 local_as   = 65002
 bgp_id     = "10.0.0.2"
 hold_time  = 9
-grpc_port  = {PATHVECTORD_GRPC_PORT}
+grpc_port  = {IRONBGPD_GRPC_PORT}
 {MANAGEMENT_OVER_MAPPED_PORT}
 
 [[peers]]
@@ -7667,7 +7667,7 @@ impl UnknownTransitiveAttrHarness {
 
         let test_id = alloc_test_id();
         let grpc_host_port = alloc_grpc_port();
-        let network_name = format!("pathvector-unknown-transitive-attr-test-{test_id}");
+        let network_name = format!("ironbgp-unknown-transitive-attr-test-{test_id}");
         let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::TEN);
 
         // ── source mock (injects the unrecognized attributes) ─────────────
@@ -7705,13 +7705,13 @@ impl UnknownTransitiveAttrHarness {
 
         let ironbgpd = ironbgpd_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
-            .with_cmd(["/etc/pathvectord.toml"])
+            .with_cmd(["/etc/ironbgpd.toml"])
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-unknown-transitive-attr-{test_id}"))
-            .with_mapped_port(grpc_host_port, ContainerPort::Tcp(PATHVECTORD_GRPC_PORT))
+            .with_mapped_port(grpc_host_port, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
             .with_mount(Mount::bind_mount(
                 daemon_config_path,
-                "/etc/pathvectord.toml",
+                "/etc/ironbgpd.toml",
             ))
             .start()
             .await
@@ -7766,7 +7766,7 @@ fn write_daemon_config_as4path_confed(
 local_as         = 65002
 bgp_id           = "10.0.0.2"
 hold_time        = 9
-grpc_port        = {PATHVECTORD_GRPC_PORT}
+grpc_port        = {IRONBGPD_GRPC_PORT}
 {MANAGEMENT_OVER_MAPPED_PORT}
 confederation_id = {CONFEDERATION_ID}
 
@@ -7831,7 +7831,7 @@ impl As4PathConfedHarness {
 
         let test_id = alloc_test_id();
         let grpc_host_port = alloc_grpc_port();
-        let network_name = format!("pathvector-as4path-confed-test-{test_id}");
+        let network_name = format!("ironbgp-as4path-confed-test-{test_id}");
         let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::TEN);
 
         // ── confed-source (four-byte-ASN-capable) ─────────────────────────
@@ -7865,13 +7865,13 @@ impl As4PathConfedHarness {
 
         let ironbgpd = ironbgpd_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
-            .with_cmd(["/etc/pathvectord.toml"])
+            .with_cmd(["/etc/ironbgpd.toml"])
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-as4path-confed-{test_id}"))
-            .with_mapped_port(grpc_host_port, ContainerPort::Tcp(PATHVECTORD_GRPC_PORT))
+            .with_mapped_port(grpc_host_port, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
             .with_mount(Mount::bind_mount(
                 daemon_config_path,
-                "/etc/pathvectord.toml",
+                "/etc/ironbgpd.toml",
             ))
             .start()
             .await
@@ -7957,7 +7957,7 @@ impl DynamicPeerHarness {
         let test_id = alloc_test_id();
         let grpc_host_port = alloc_grpc_port();
 
-        let network_name = format!("pathvector-dynamic-test-{test_id}");
+        let network_name = format!("ironbgp-dynamic-test-{test_id}");
         let network = DockerNetwork::create(network_name.clone());
 
         let gobgpd_config = write_gobgp_config();
@@ -7984,13 +7984,13 @@ impl DynamicPeerHarness {
 
         let ironbgpd = ironbgpd_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
-            .with_cmd(["/etc/pathvectord.toml"])
+            .with_cmd(["/etc/ironbgpd.toml"])
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-dynamic-{test_id}"))
-            .with_mapped_port(grpc_host_port, ContainerPort::Tcp(PATHVECTORD_GRPC_PORT))
+            .with_mapped_port(grpc_host_port, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
             .with_mount(Mount::bind_mount(
                 ironbgpd_config_path,
-                "/etc/pathvectord.toml",
+                "/etc/ironbgpd.toml",
             ))
             .start()
             .await
@@ -8175,14 +8175,14 @@ fn start_logged_ironbgpd(
         format!("--name={name}"),
         format!("--network={network}"),
         "--env=RUST_LOG=info".to_owned(),
-        format!("--volume={config_path}:/etc/pathvectord.toml"),
-        format!("--publish={grpc_port}:{PATHVECTORD_GRPC_PORT}"),
+        format!("--volume={config_path}:/etc/ironbgpd.toml"),
+        format!("--publish={grpc_port}:{IRONBGPD_GRPC_PORT}"),
     ];
     if let Some(ip) = ip {
         args.push(format!("--ip={ip}"));
     }
-    args.push(format!("{PATHVECTORD_IMAGE}:latest"));
-    args.push("/etc/pathvectord.toml".to_owned());
+    args.push(format!("{IRONBGPD_IMAGE}:latest"));
+    args.push("/etc/ironbgpd.toml".to_owned());
     let output = Command::new("docker")
         .args(&args)
         .output()
@@ -8317,7 +8317,7 @@ impl GrReconnectHarness {
     pub async fn restartable_frr(preserve_forwarding: bool) -> Self {
         let test_id = alloc_test_id();
         let network = DockerNetwork::create_in(
-            format!("pathvector-gr-reconnect-frr-{test_id}"),
+            format!("ironbgp-gr-reconnect-frr-{test_id}"),
             SubnetPool::INTEROP,
         );
         let frr_ip = frr_peer_ip(network.subnet());
@@ -8355,7 +8355,7 @@ impl GrReconnectHarness {
     fn network() -> (DockerNetwork, u32) {
         let test_id = alloc_test_id();
         let network = DockerNetwork::create_in(
-            format!("pathvector-gr-reconnect-test-{test_id}"),
+            format!("ironbgp-gr-reconnect-test-{test_id}"),
             SubnetPool::TEN,
         );
         (network, test_id)

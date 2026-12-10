@@ -19,7 +19,7 @@ use ironbgp_e2e::{
     CONFEDERATION_EXTERNAL_AS, CONFEDERATION_EXTERNAL_MED_ROUTE,
     CONFEDERATION_EXTERNAL_NO_EXPORT_SUBCONFED_ROUTE, CONFEDERATION_EXTERNAL_ROUTE,
     CONFEDERATION_FRR_MEMBER_AS, CONFEDERATION_FRR_ROUTE, CONFEDERATION_ID,
-    CONFEDERATION_PATHVECTORD_MEMBER_AS, ConfederationHarness, frr_show_route_text, gobgp_rib_text,
+    CONFEDERATION_IRONBGPD_MEMBER_AS, ConfederationHarness, frr_show_route_text, gobgp_rib_text,
     wait_for_frr_rib_entry, wait_for_frr_rib_withdrawn, wait_for_gobgp_rib_entry,
 };
 
@@ -28,7 +28,7 @@ use ironbgp_e2e::{
 /// This is itself part of the interop proof, not just a precondition: the
 /// external GoBGP peer's config expects ironbgpd's OPEN to carry
 /// [`CONFEDERATION_ID`] (RFC 5065 §4), not
-/// [`CONFEDERATION_PATHVECTORD_MEMBER_AS`] — a regression in the public_as
+/// [`CONFEDERATION_IRONBGPD_MEMBER_AS`] — a regression in the public_as
 /// resolution fixed after external review of PR #51 would make this
 /// specific session never establish (GoBGP would reject it as Bad Peer AS),
 /// while the FRR session (which legitimately expects the Member-AS) would
@@ -48,7 +48,7 @@ async fn confederation_sessions_establish_with_correct_visible_as() {
 /// confederation segment stripped and the AS Confederation Identifier
 /// prepended — the external peer must see a route that looks like it came
 /// from an ordinary AS [`CONFEDERATION_ID`], with no trace of the private
-/// Member-AS numbers ([`CONFEDERATION_PATHVECTORD_MEMBER_AS`] or
+/// Member-AS numbers ([`CONFEDERATION_IRONBGPD_MEMBER_AS`] or
 /// [`CONFEDERATION_FRR_MEMBER_AS`]) on either side of the confederation
 /// boundary.
 #[tokio::test]
@@ -70,9 +70,9 @@ async fn route_from_confed_member_relayed_to_external_strips_confed_segments() {
          identifier {CONFEDERATION_ID} in AS_PATH; got:\n{rib}"
     );
     assert!(
-        !rib.contains(&CONFEDERATION_PATHVECTORD_MEMBER_AS.to_string()),
+        !rib.contains(&CONFEDERATION_IRONBGPD_MEMBER_AS.to_string()),
         "external peer must never see ironbgpd's private Member-AS Number \
-         {CONFEDERATION_PATHVECTORD_MEMBER_AS} — confederation segments must be stripped, \
+         {CONFEDERATION_IRONBGPD_MEMBER_AS} — confederation segments must be stripped, \
          not merely relabeled; got:\n{rib}"
     );
     assert!(
@@ -108,12 +108,12 @@ async fn route_from_external_relayed_to_confed_member_prepends_confed_sequence()
     // plain AS_SEQUENCE members. Check both the parenthesized Member-AS and
     // the plain external AS are present, in that relative order (confed
     // segment first, per RFC 5065 §4.1(b)'s "prepends a new path segment").
-    let member_as_pos = route.find(&format!("({CONFEDERATION_PATHVECTORD_MEMBER_AS})"));
+    let member_as_pos = route.find(&format!("({CONFEDERATION_IRONBGPD_MEMBER_AS})"));
     let external_as_pos = route.find(&CONFEDERATION_EXTERNAL_AS.to_string());
     assert!(
         member_as_pos.is_some(),
         "FRR's view of {CONFEDERATION_EXTERNAL_ROUTE} must show ironbgpd's Member-AS \
-         Number {CONFEDERATION_PATHVECTORD_MEMBER_AS} as a confederation segment \
+         Number {CONFEDERATION_IRONBGPD_MEMBER_AS} as a confederation segment \
          (FRR renders these in parentheses); got:\n{route}"
     );
     assert!(
@@ -123,7 +123,7 @@ async fn route_from_external_relayed_to_confed_member_prepends_confed_sequence()
     );
     assert!(
         member_as_pos < external_as_pos,
-        "the confederation segment (Member-AS {CONFEDERATION_PATHVECTORD_MEMBER_AS}) must \
+        "the confederation segment (Member-AS {CONFEDERATION_IRONBGPD_MEMBER_AS}) must \
          be prepended ahead of the external AS_SEQUENCE, per RFC 5065 §4.1(b); got:\n{route}"
     );
     assert!(

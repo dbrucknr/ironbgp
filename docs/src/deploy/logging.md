@@ -117,7 +117,7 @@ these numbers. The journal is slower than a file.
 with a line saying how many. If you send them to the journal, lift the limit
 for the daemon's unit with `LogRateLimitIntervalSec=0` (systemd.exec(5)), and
 size the journal for them; or send standard output to a file
-(`StandardOutput=append:/var/log/pathvectord.log`) and rotate it.
+(`StandardOutput=append:/var/log/ironbgpd.log`) and rotate it.
 
 ## Field names
 
@@ -130,7 +130,7 @@ These names are stable; search and alert on them.
 | `peer_bgp_id` | The peer's BGP Identifier |
 | `local_address` | This side's address on the session's connection |
 | `hold_time` | The negotiated hold time, in seconds |
-| `reason` | Why a session ended: `notification` (received), `notification_sent`, `unclean` (the connection was lost with no NOTIFICATION), `send_hold_timer_expired`, `operator_stop`. The same values as the `reason` label of `pathvectord_bgp_sessions_terminated_total` |
+| `reason` | Why a session ended: `notification` (received), `notification_sent`, `unclean` (the connection was lost with no NOTIFICATION), `send_hold_timer_expired`, `operator_stop`. The same values as the `reason` label of `ironbgpd_bgp_sessions_terminated_total` |
 | `error_code`, `error_subcode` | A NOTIFICATION's code and subcode, as numbers |
 | `notification` | The same, by name: `Cease/Administrative Shutdown` |
 | `routes` | What became of the peer's routes at `session down`: `withdrawn`, or kept as stale for Graceful Restart (`stale_ipv4`, `stale_ipv6`, `stale_ipv4_ipv6`, with `restart_time` in seconds) |
@@ -194,7 +194,7 @@ A unit's logging part:
 
 ```ini
 [Service]
-ExecStart=/usr/local/bin/ironbgpd /etc/pathvectord.toml
+ExecStart=/usr/local/bin/ironbgpd /etc/ironbgpd.toml
 SyslogIdentifier=ironbgpd
 # Only if the per-route lines are on (see Per-route lines above):
 # LogRateLimitIntervalSec=0

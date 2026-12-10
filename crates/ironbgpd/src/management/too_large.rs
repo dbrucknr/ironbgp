@@ -19,7 +19,7 @@ use tower_layer::Layer;
 use tower_service::Service;
 
 /// Counts `OUT_OF_RANGE` answers by method in
-/// `pathvectord_grpc_requests_too_large_total`.
+/// `ironbgpd_grpc_requests_too_large_total`.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct CountTooLarge;
 
@@ -120,7 +120,7 @@ mod tests {
             .into_vec()
             .into_iter()
             .find(|(key, ..)| {
-                key.key().name() == "pathvectord_grpc_requests_too_large_total"
+                key.key().name() == "ironbgpd_grpc_requests_too_large_total"
                     && key
                         .key()
                         .labels()
@@ -131,7 +131,7 @@ mod tests {
 
     #[test]
     fn a_refusal_for_size_is_counted_by_method() {
-        let method = "/pathvector.v1.OriginationService/OriginateRoutes";
+        let method = "/ironbgp.v1.OriginationService/OriginateRoutes";
         assert_eq!(
             counted(Code::OutOfRange, method),
             Some(DebugValue::Counter(1))
@@ -140,7 +140,7 @@ mod tests {
 
     #[test]
     fn other_answers_are_not_counted() {
-        let method = "/pathvector.v1.OriginationService/OriginateRoutes";
+        let method = "/ironbgp.v1.OriginationService/OriginateRoutes";
         for code in [
             Code::Ok,
             Code::InvalidArgument,

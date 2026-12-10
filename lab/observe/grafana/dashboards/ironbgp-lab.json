@@ -366,7 +366,7 @@
     {
       "type": "timeseries",
       "title": "Outbound pending prefixes and oldest pending",
-      "description": "pathvectord_bgp_outbound_pending_prefixes: prefixes owed to an Established session, not yet handed to its UPDATE queue. Right axis: how long the oldest of them has waited.",
+      "description": "ironbgpd_bgp_outbound_pending_prefixes: prefixes owed to an Established session, not yet handed to its UPDATE queue. Right axis: how long the oldest of them has waited.",
       "id": 5,
       "datasource": {
         "type": "prometheus",
@@ -384,7 +384,7 @@
             "type": "prometheus",
             "uid": "pv-observe-prometheus"
           },
-          "expr": "pathvectord_bgp_outbound_pending_prefixes",
+          "expr": "ironbgpd_bgp_outbound_pending_prefixes",
           "legendFormat": "pending {{peer}} {{afi}}",
           "refId": "A",
           "range": true,
@@ -395,7 +395,7 @@
             "type": "prometheus",
             "uid": "pv-observe-prometheus"
           },
-          "expr": "pathvectord_bgp_outbound_oldest_pending_seconds",
+          "expr": "ironbgpd_bgp_outbound_oldest_pending_seconds",
           "legendFormat": "oldest {{peer}} {{afi}}",
           "refId": "B",
           "range": true,
@@ -447,7 +447,7 @@
     {
       "type": "timeseries",
       "title": "UPDATEs per second",
-      "description": "rate over 5 s of pathvectord_bgp_updates_sent_total (End-of-RIB excluded) and updates_received_total, per peer.",
+      "description": "rate over 5 s of ironbgpd_bgp_updates_sent_total (End-of-RIB excluded) and updates_received_total, per peer.",
       "id": 6,
       "datasource": {
         "type": "prometheus",
@@ -465,7 +465,7 @@
             "type": "prometheus",
             "uid": "pv-observe-prometheus"
           },
-          "expr": "sum by (peer) (rate(pathvectord_bgp_updates_sent_total[5s]))",
+          "expr": "sum by (peer) (rate(ironbgpd_bgp_updates_sent_total[5s]))",
           "legendFormat": "sent {{peer}}",
           "refId": "A",
           "range": true,
@@ -476,7 +476,7 @@
             "type": "prometheus",
             "uid": "pv-observe-prometheus"
           },
-          "expr": "sum by (peer) (rate(pathvectord_bgp_updates_received_total[5s]))",
+          "expr": "sum by (peer) (rate(ironbgpd_bgp_updates_received_total[5s]))",
           "legendFormat": "received {{peer}}",
           "refId": "B",
           "range": true,
@@ -511,7 +511,7 @@
     {
       "type": "timeseries",
       "title": "State lock wait, p99 over 10 s, by call site",
-      "description": "pathvectord_state_lock_wait_seconds: time queued for the DaemonState lock.",
+      "description": "ironbgpd_state_lock_wait_seconds: time queued for the DaemonState lock.",
       "id": 7,
       "datasource": {
         "type": "prometheus",
@@ -529,7 +529,7 @@
             "type": "prometheus",
             "uid": "pv-observe-prometheus"
           },
-          "expr": "histogram_quantile(0.99, sum by (le, kind) (rate(pathvectord_state_lock_wait_seconds_bucket[10s]))) > 0",
+          "expr": "histogram_quantile(0.99, sum by (le, kind) (rate(ironbgpd_state_lock_wait_seconds_bucket[10s]))) > 0",
           "legendFormat": "{{kind}}",
           "refId": "A",
           "range": true,
@@ -564,7 +564,7 @@
     {
       "type": "timeseries",
       "title": "State lock hold, p99 over 10 s, by call site",
-      "description": "pathvectord_state_lock_hold_seconds: time the guard was held.",
+      "description": "ironbgpd_state_lock_hold_seconds: time the guard was held.",
       "id": 8,
       "datasource": {
         "type": "prometheus",
@@ -582,7 +582,7 @@
             "type": "prometheus",
             "uid": "pv-observe-prometheus"
           },
-          "expr": "histogram_quantile(0.99, sum by (le, kind) (rate(pathvectord_state_lock_hold_seconds_bucket[10s]))) > 0",
+          "expr": "histogram_quantile(0.99, sum by (le, kind) (rate(ironbgpd_state_lock_hold_seconds_bucket[10s]))) > 0",
           "legendFormat": "{{kind}}",
           "refId": "A",
           "range": true,
@@ -754,7 +754,7 @@
     {
       "type": "timeseries",
       "title": "Routes: originated, advertised",
-      "description": "pathvectord_bgp_originated_routes (Loc-RIB, per family) and adj_rib_out_prefixes (per peer).",
+      "description": "ironbgpd_bgp_originated_routes (Loc-RIB, per family) and adj_rib_out_prefixes (per peer).",
       "id": 11,
       "datasource": {
         "type": "prometheus",
@@ -772,7 +772,7 @@
             "type": "prometheus",
             "uid": "pv-observe-prometheus"
           },
-          "expr": "pathvectord_bgp_originated_routes",
+          "expr": "ironbgpd_bgp_originated_routes",
           "legendFormat": "originated {{afi}}",
           "refId": "A",
           "range": true,
@@ -783,7 +783,7 @@
             "type": "prometheus",
             "uid": "pv-observe-prometheus"
           },
-          "expr": "pathvectord_bgp_adj_rib_out_prefixes",
+          "expr": "ironbgpd_bgp_adj_rib_out_prefixes",
           "legendFormat": "Adj-RIB-Out {{peer}}",
           "refId": "B",
           "range": true,
@@ -893,7 +893,7 @@
     {
       "type": "state-timeline",
       "title": "Session up: ironbgpd's view and the router's (gNMI on-change)",
-      "description": "pathvectord_bgp_session_up, and the router's OpenConfig session-state == ESTABLISHED, pushed on change (last value carried forward).",
+      "description": "ironbgpd_bgp_session_up, and the router's OpenConfig session-state == ESTABLISHED, pushed on change (last value carried forward).",
       "id": 13,
       "datasource": {
         "type": "prometheus",
@@ -911,7 +911,7 @@
             "type": "prometheus",
             "uid": "pv-observe-prometheus"
           },
-          "expr": "pathvectord_bgp_session_up",
+          "expr": "ironbgpd_bgp_session_up",
           "legendFormat": "ironbgpd {{peer}}",
           "refId": "A",
           "range": true,

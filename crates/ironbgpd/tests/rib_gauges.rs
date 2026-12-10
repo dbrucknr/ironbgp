@@ -3,7 +3,7 @@
 //!
 //! In an origination-only deployment the peer sends nothing, so the event
 //! loop never runs a batch for it. The gauges used to be refreshed only at the
-//! end of such a batch, so `pathvectord_bgp_adj_rib_out_prefixes` read 0 while
+//! end of such a batch, so `ironbgpd_bgp_adj_rib_out_prefixes` read 0 while
 //! the peer held every route it had been sent.
 //!
 //! The expected values are this test's own count of the prefixes it
@@ -77,13 +77,13 @@ async fn reported(daemon: &mut Daemon) -> (Option<f64>, Option<f64>, u32) {
     let adj_rib_out = metric_value(
         LOOPBACK,
         daemon.metrics_port,
-        &format!("pathvectord_bgp_adj_rib_out_prefixes{{peer=\"{LOOPBACK}\"}}"),
+        &format!("ironbgpd_bgp_adj_rib_out_prefixes{{peer=\"{LOOPBACK}\"}}"),
     )
     .await;
     let loc_rib = metric_value(
         LOOPBACK,
         daemon.metrics_port,
-        "pathvectord_bgp_loc_rib_prefixes{afi=\"ipv4\"}",
+        "ironbgpd_bgp_loc_rib_prefixes{afi=\"ipv4\"}",
     )
     .await;
     let api = daemon

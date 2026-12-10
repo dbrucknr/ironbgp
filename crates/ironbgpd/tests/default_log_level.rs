@@ -69,7 +69,7 @@ fn run_with(rust_log: RustLog, journal: Journal) -> String {
          bgp_port = {bgp}\nhealth_port = {health}\nfib_install = false\n\
          \n[[peers]]\naddress = \"192.0.2.1\"\nremote_as = 65002\n"
     );
-    fs::write(dir.path().join("pathvectord.toml"), config).unwrap();
+    fs::write(dir.path().join("ironbgpd.toml"), config).unwrap();
     fs::write(
         dir.path().join("dynamic_peers.toml"),
         "version = 1\n[[peers]]\naddress = \"192.0.2.1\"\nremote_as = 64999\n",
@@ -104,7 +104,7 @@ fn start_and_wait(dir: &Path, rust_log: RustLog, journal: Journal) -> String {
         }
     }
     command
-        .arg(dir.join("pathvectord.toml"))
+        .arg(dir.join("ironbgpd.toml"))
         .env("NO_COLOR", "1")
         .stdin(Stdio::null())
         .stdout(stdout)

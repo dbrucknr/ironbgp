@@ -47,7 +47,7 @@ machine:
                         router: FRR, AS 64497
 ```
 
-[`lab/observe/speaker/pathvectord.toml`](https://github.com/dbrucknr/ironbgp/blob/main/lab/observe/speaker/pathvectord.toml)
+[`lab/observe/speaker/ironbgpd.toml`](https://github.com/dbrucknr/ironbgp/blob/main/lab/observe/speaker/ironbgpd.toml)
 is the frr-block speaker configuration plus `metrics_port = 9179` on all
 addresses and gRPC reflection (which lets `grpcurl` call the API without a
 `.proto` file). Its addresses and peer are the same, so it drops into this
@@ -62,8 +62,8 @@ From `lab/frr-block`, with the image and client built as in the
 
 ```sh
 export PV_LAB_SPEAKER_IMAGE=ironbgp-lab:tutorial CLAB_LABDIR_BASE=/tmp
-PV_LAB_SPEAKER_CONF=../observe/speaker/pathvectord.toml containerlab deploy -t topology.clab.yml
-export PATHVECTOR_ADDRESS=http://clab-pv-frr-block-speaker:51200
+PV_LAB_SPEAKER_CONF=../observe/speaker/ironbgpd.toml containerlab deploy -t topology.clab.yml
+export IRONBGP_ADDRESS=http://clab-pv-frr-block-speaker:51200
 ironbgp peer list
 ```
 
@@ -71,12 +71,12 @@ ironbgp peer list
 does it show before you send anything?
 
 ```sh
-curl -s http://clab-pv-frr-block-speaker:9179/metrics | grep -E '^pathvectord_bgp_outbound_(pending_prefixes|oldest_pending_seconds|queue_full_total)'
+curl -s http://clab-pv-frr-block-speaker:9179/metrics | grep -E '^ironbgpd_bgp_outbound_(pending_prefixes|oldest_pending_seconds|queue_full_total)'
 ```
 
 **What you should see:** the peer `198.51.100.1` Established, and the
 outbound gauges at or near zero: nothing is owed to the router yet.
-`pathvectord_bgp_outbound_queue_full_total` may be absent until it first
+`ironbgpd_bgp_outbound_queue_full_total` may be absent until it first
 counts. These series are described in
 [`crates/ironbgpd/src/metrics.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/metrics.rs)
 (the comment block at the top lists every series).
@@ -114,7 +114,7 @@ with the community `64496:666`, so the lab router accepts it. Point it at
 this lab's speaker and load 50,000 routes:
 
 ```sh
-PATHVECTOR_ADDRESS=http://clab-pv-frr-block-speaker:51200 \
+IRONBGP_ADDRESS=http://clab-pv-frr-block-speaker:51200 \
   python3 ../observe/burst.py load --count 50000
 ```
 
@@ -131,7 +131,7 @@ applied the batch, not that any peer has it
 Now watch the queue, every two seconds, while the router catches up:
 
 ```sh
-watch -n 2 "curl -s http://clab-pv-frr-block-speaker:9179/metrics | grep -E '^pathvectord_bgp_(outbound_pending_prefixes|outbound_oldest_pending_seconds|outbound_queue_full_total|updates_sent_total)'"
+watch -n 2 "curl -s http://clab-pv-frr-block-speaker:9179/metrics | grep -E '^ironbgpd_bgp_(outbound_pending_prefixes|outbound_oldest_pending_seconds|outbound_queue_full_total|updates_sent_total)'"
 ```
 
 and, in another terminal, the router's count:
@@ -144,17 +144,17 @@ docker exec clab-pv-frr-block-router vtysh -c "show bgp summary"
 
 **What you should see:**
 
-- `pathvectord_bgp_outbound_pending_prefixes{…afi="ipv4"…}` jumps to tens of
+- `ironbgpd_bgp_outbound_pending_prefixes{…afi="ipv4"…}` jumps to tens of
   thousands, then falls as UPDATEs leave.
-- `pathvectord_bgp_outbound_oldest_pending_seconds` grows: the oldest owed
+- `ironbgpd_bgp_outbound_oldest_pending_seconds` grows: the oldest owed
   prefix has been waiting that long.
-- `pathvectord_bgp_outbound_queue_full_total` rises. Each increment is a
+- `ironbgpd_bgp_outbound_queue_full_total` rises. Each increment is a
   turn of the pump that left work waiting because the session's UPDATE
   channel had no room (`fn pump_peer_within` in
   [`crates/ironbgpd/src/daemon/pump.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/daemon/pump.rs)
   calls `metrics::on_outbound_queue_full` when `room == 0`). The metric's
   own description calls it "back-pressure, not an error".
-- `pathvectord_bgp_updates_sent_total` climbs steadily, and FRR's
+- `ironbgpd_bgp_updates_sent_total` climbs steadily, and FRR's
   `State/PfxRcd` for `198.51.100.2` climbs with it, much more slowly than
   without the rate limit.
 - `ironbgp peer list` still shows the session Established throughout.
@@ -170,7 +170,7 @@ from:
 docker run --rm -i --network clab \
   fullstorydev/grpcurl@sha256:085e183ca334eb4e81ca81ee12cbb2b2737505d1d77f5e33dabc5d066593d998 \
   -plaintext -d '{"peer_address":"198.51.100.1","prefixes":["198.18.195.80/32"]}' \
-  clab-pv-frr-block-speaker:51200 pathvector.v1.OriginationService/GetExportStatus
+  clab-pv-frr-block-speaker:51200 ironbgp.v1.OriginationService/GetExportStatus
 ```
 
 **Predict:** `QUEUED` or `SENT`? If queued, in which queue?
@@ -179,7 +179,7 @@ docker run --rm -i --network clab \
 with a `queue` such as `EXPORT_QUEUE_CHANGES` (changed outside a table walk,
 waiting for room in the session). Once the router has caught up,
 `EXPORT_DELIVERY_SENT`. The enums are documented in
-[`proto/pathvector/v1/management.proto`](https://github.com/dbrucknr/ironbgp/blob/main/proto/pathvector/v1/management.proto)
+[`proto/ironbgp/v1/management.proto`](https://github.com/dbrucknr/ironbgp/blob/main/proto/ironbgp/v1/management.proto)
 (`enum ExportDelivery`, `enum ExportQueue`). Note what `SENT` means there:
 "a local handoff": the UPDATE was given to the session, and may still be in
 its queue or the kernel's send buffer.
@@ -205,7 +205,7 @@ docker exec clab-pv-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.1
 **Predict:** does the single new route wait behind all 50,000 walked
 prefixes?
 
-**What you should see:** `pathvectord_bgp_outbound_walk_prefixes_remaining`
+**What you should see:** `ironbgpd_bgp_outbound_walk_prefixes_remaining`
 appears and falls as the walk proceeds. The single route reaches the router
 well before the walk ends: while a walk and later changes are both pending,
 one UPDATE in four carries the later changes (the "Lanes" section of the
@@ -248,7 +248,7 @@ docker exec clab-pv-frr-block-speaker tc qdisc del dev eth1 root
   A peer that stops reading *entirely* is a different case: ironbgpd
   disconnects it once its TCP has acknowledged no whole message for the
   SendHoldTime (RFC 9687; at least 8 minutes), and reports it as
-  `pathvector_session_send_hold_expired_total`
+  `ironbgp_session_send_hold_expired_total`
   ([ADR-067](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-067--a-message-is-sent-for-the-sendholdtimer-when-the-peers-tcp-has-acknowledged-it)).
 - **A single change does not wait for a whole walk.** It takes turns with
   the walk, one UPDATE in four, but it is a turn, not a priority lane.
@@ -280,7 +280,7 @@ cargo build --release -p ironbgpd -p ironbgp-loadtest
 Remove the routes, then the lab:
 
 ```sh
-PATHVECTOR_ADDRESS=http://clab-pv-frr-block-speaker:51200 \
+IRONBGP_ADDRESS=http://clab-pv-frr-block-speaker:51200 \
   python3 ../observe/burst.py unload --count 50000
 ironbgp route withdraw 203.0.113.10/32
 containerlab destroy -t topology.clab.yml --cleanup

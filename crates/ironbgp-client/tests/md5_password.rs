@@ -92,7 +92,7 @@ proptest! {
 /// The generated server, to read the request exactly as the daemon would.
 mod proto {
     #![allow(clippy::all, clippy::pedantic, unused_qualifications)]
-    tonic::include_proto!("pathvector.v1");
+    tonic::include_proto!("ironbgp.v1");
 }
 
 use proto::peer_service_server::{PeerService, PeerServiceServer};

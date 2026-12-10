@@ -16,10 +16,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build_client(false)
         // AddPeerRequest carries a TCP MD5 password; `src/proto.rs` writes
         // its `Debug` by hand.
-        .skip_debug([".pathvector.v1.AddPeerRequest"])
-        .file_descriptor_set_path(std::path::Path::new(&out_dir).join("pathvector_descriptor.bin"))
+        .skip_debug([".ironbgp.v1.AddPeerRequest"])
+        .file_descriptor_set_path(std::path::Path::new(&out_dir).join("ironbgp_descriptor.bin"))
         .compile_protos(
-            &[proto_root.join("pathvector/v1/management.proto")],
+            &[proto_root.join("ironbgp/v1/management.proto")],
             &[proto_root],
         )?;
 

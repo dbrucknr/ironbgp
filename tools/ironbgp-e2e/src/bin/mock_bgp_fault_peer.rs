@@ -151,7 +151,7 @@ const FAULT_PEER_AS: u16 = 65098;
 /// ironbgpd's own AS in `FaultInjectionHarness`'s config. Kept in sync
 /// manually with `write_daemon_config_fault_injection` in
 /// `tools/ironbgp-e2e/src/lib.rs`.
-const PATHVECTORD_AS: u32 = 65_002;
+const IRONBGPD_AS: u32 = 65_002;
 const FAULT_PEER_BGP_ID: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 98);
 const TEST_PREFIX: &str = "10.99.0.0/24";
 
@@ -207,7 +207,7 @@ async fn handle_connection(stream: TcpStream, scenario: String) {
         "as-loop-replacement" => {
             replacement_update(
                 stream,
-                &[Asn::new(u32::from(FAULT_PEER_AS)), Asn::new(PATHVECTORD_AS)],
+                &[Asn::new(u32::from(FAULT_PEER_AS)), Asn::new(IRONBGPD_AS)],
                 FAULT_PEER_BGP_ID,
             )
             .await;

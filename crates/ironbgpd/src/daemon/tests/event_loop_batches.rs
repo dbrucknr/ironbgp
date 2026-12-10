@@ -252,14 +252,14 @@ async fn coalesced_terminated_zeroes_session_up_and_counts_every_update() {
 
     let p = peer_label(peer_ip);
     assert_eq!(
-        gauge(&snap, "pathvectord_bgp_session_up", p.clone()),
+        gauge(&snap, "ironbgpd_bgp_session_up", p.clone()),
         Some(0.0),
         "a Terminated event coalesced behind others must still mark the session down"
     );
     assert_eq!(
         counter(
             &snap,
-            "pathvectord_bgp_sessions_established_total",
+            "ironbgpd_bgp_sessions_established_total",
             p.clone()
         ),
         Some(1)
@@ -270,13 +270,13 @@ async fn coalesced_terminated_zeroes_session_up_and_counts_every_update() {
     assert_eq!(
         counter(
             &snap,
-            "pathvectord_bgp_sessions_terminated_total",
+            "ironbgpd_bgp_sessions_terminated_total",
             terminated
         ),
         Some(1)
     );
     assert_eq!(
-        counter(&snap, "pathvectord_bgp_updates_received_total", p),
+        counter(&snap, "ironbgpd_bgp_updates_received_total", p),
         Some(3),
         "every UPDATE counts, not just the first of a batch"
     );
@@ -320,31 +320,31 @@ async fn coalesced_established_sets_session_up_and_adj_rib_in_gauge() {
 
     let p = peer_label(peer_ip);
     assert_eq!(
-        gauge(&snap, "pathvectord_bgp_session_up", p.clone()),
+        gauge(&snap, "ironbgpd_bgp_session_up", p.clone()),
         Some(1.0)
     );
     assert_eq!(
         counter(
             &snap,
-            "pathvectord_bgp_sessions_established_total",
+            "ironbgpd_bgp_sessions_established_total",
             p.clone()
         ),
         Some(1)
     );
     assert_eq!(
-        gauge(&snap, "pathvectord_bgp_adj_rib_in_prefixes", p.clone()),
+        gauge(&snap, "ironbgpd_bgp_adj_rib_in_prefixes", p.clone()),
         Some(3.0),
         "Adj-RIB-In gauge must show the count after the last coalesced UPDATE"
     );
     assert_eq!(
-        counter(&snap, "pathvectord_bgp_updates_received_total", p),
+        counter(&snap, "ironbgpd_bgp_updates_received_total", p),
         Some(3)
     );
 }
 
 /// A Terminated that is the *first* event of its batch takes an early
 /// `continue`, which used to skip the RIB-size gauge refresh: after a peer's
-/// routes were flushed, `pathvectord_bgp_loc_rib_prefixes` kept
+/// routes were flushed, `ironbgpd_bgp_loc_rib_prefixes` kept
 /// reporting the pre-teardown size (GH #105).
 #[tokio::test]
 async fn terminated_first_event_refreshes_loc_rib_gauge() {
@@ -387,7 +387,7 @@ async fn terminated_first_event_refreshes_loc_rib_gauge() {
     assert_eq!(
         gauge(
             &snap,
-            "pathvectord_bgp_loc_rib_prefixes",
+            "ironbgpd_bgp_loc_rib_prefixes",
             vec![("afi".to_string(), "ipv4".to_string())]
         ),
         Some(0.0),
@@ -397,7 +397,7 @@ async fn terminated_first_event_refreshes_loc_rib_gauge() {
 
 /// An UPDATE that is the *first* event of its batch and needs a NOTIFICATION
 /// takes an early return, which used to skip the RIB-size gauge refresh, so
-/// `pathvectord_bgp_loc_rib_prefixes` kept its old value until something else
+/// `ironbgpd_bgp_loc_rib_prefixes` kept its old value until something else
 /// refreshed it (GH #172).
 ///
 /// The over-limit UPDATE here empties the Loc-RIB: RFC 4271 §8.2.2 says the
@@ -476,7 +476,7 @@ async fn notification_ending_first_update_refreshes_loc_rib_gauge() {
     assert_eq!(
         gauge(
             &snap,
-            "pathvectord_bgp_loc_rib_prefixes",
+            "ironbgpd_bgp_loc_rib_prefixes",
             vec![("afi".to_string(), "ipv4".to_string())]
         ),
         Some(0.0),
@@ -485,7 +485,7 @@ async fn notification_ending_first_update_refreshes_loc_rib_gauge() {
     assert_eq!(
         gauge(
             &snap,
-            "pathvectord_bgp_loc_rib_prefixes",
+            "ironbgpd_bgp_loc_rib_prefixes",
             vec![("afi".to_string(), "ipv6".to_string())]
         ),
         Some(0.0)
@@ -718,7 +718,7 @@ async fn drain_loop_early_exit_refreshes_loc_rib_gauge() {
     assert_eq!(
         gauge(
             &snap,
-            "pathvectord_bgp_loc_rib_prefixes",
+            "ironbgpd_bgp_loc_rib_prefixes",
             vec![("afi".to_string(), "ipv4".to_string())]
         ),
         Some(0.0),

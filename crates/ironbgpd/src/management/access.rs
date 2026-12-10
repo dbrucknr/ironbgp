@@ -19,43 +19,43 @@ pub(crate) enum RpcAccess {
 pub(crate) const RPC_ACCESS: &[(&str, RpcAccess)] = {
     use RpcAccess::{Read, Write};
     &[
-        ("/pathvector.v1.PeerService/ListPeers", Read),
-        ("/pathvector.v1.PeerService/GetPeer", Read),
-        ("/pathvector.v1.PeerService/WatchPeers", Read),
-        ("/pathvector.v1.PeerService/AddPeer", Write),
-        ("/pathvector.v1.PeerService/RemovePeer", Write),
+        ("/ironbgp.v1.PeerService/ListPeers", Read),
+        ("/ironbgp.v1.PeerService/GetPeer", Read),
+        ("/ironbgp.v1.PeerService/WatchPeers", Read),
+        ("/ironbgp.v1.PeerService/AddPeer", Write),
+        ("/ironbgp.v1.PeerService/RemovePeer", Write),
         // Changes no configuration, but makes the peer re-send its routes.
-        ("/pathvector.v1.PeerService/SoftReset", Write),
+        ("/ironbgp.v1.PeerService/SoftReset", Write),
         // Starts a session that is held down.
-        ("/pathvector.v1.PeerService/StartPeer", Write),
-        ("/pathvector.v1.PeerService/CompleteReplay", Write),
-        ("/pathvector.v1.RibService/GetBestRoute", Read),
-        ("/pathvector.v1.RibService/ListRoutes", Read),
-        ("/pathvector.v1.RibService/ListCandidates", Read),
-        ("/pathvector.v1.RibService/WatchRoutes", Read),
-        ("/pathvector.v1.PolicyService/SetImportDefault", Write),
-        ("/pathvector.v1.PolicyService/SetExportDefault", Write),
-        ("/pathvector.v1.PolicyService/ListStoredPolicies", Read),
+        ("/ironbgp.v1.PeerService/StartPeer", Write),
+        ("/ironbgp.v1.PeerService/CompleteReplay", Write),
+        ("/ironbgp.v1.RibService/GetBestRoute", Read),
+        ("/ironbgp.v1.RibService/ListRoutes", Read),
+        ("/ironbgp.v1.RibService/ListCandidates", Read),
+        ("/ironbgp.v1.RibService/WatchRoutes", Read),
+        ("/ironbgp.v1.PolicyService/SetImportDefault", Write),
+        ("/ironbgp.v1.PolicyService/SetExportDefault", Write),
+        ("/ironbgp.v1.PolicyService/ListStoredPolicies", Read),
         // Forgets a restriction an operator set, so it changes policy.
-        ("/pathvector.v1.PolicyService/ClearStoredPolicy", Write),
-        ("/pathvector.v1.OriginationService/OriginateRoute", Write),
-        ("/pathvector.v1.OriginationService/OriginateRoutes", Write),
+        ("/ironbgp.v1.PolicyService/ClearStoredPolicy", Write),
+        ("/ironbgp.v1.OriginationService/OriginateRoute", Write),
+        ("/ironbgp.v1.OriginationService/OriginateRoutes", Write),
         (
-            "/pathvector.v1.OriginationService/WithdrawOriginatedRoute",
+            "/ironbgp.v1.OriginationService/WithdrawOriginatedRoute",
             Write,
         ),
         (
-            "/pathvector.v1.OriginationService/WithdrawOriginatedRoutes",
+            "/ironbgp.v1.OriginationService/WithdrawOriginatedRoutes",
             Write,
         ),
         (
-            "/pathvector.v1.OriginationService/ListOriginatedRoutes",
+            "/ironbgp.v1.OriginationService/ListOriginatedRoutes",
             Read,
         ),
-        ("/pathvector.v1.OriginationService/GetExportStatus", Read),
-        ("/pathvector.v1.RpkiService/GetRpkiStatus", Read),
-        ("/pathvector.v1.RpkiService/ValidateRoa", Read),
-        ("/pathvector.v1.DaemonService/GetFeatures", Read),
+        ("/ironbgp.v1.OriginationService/GetExportStatus", Read),
+        ("/ironbgp.v1.RpkiService/GetRpkiStatus", Read),
+        ("/ironbgp.v1.RpkiService/ValidateRoa", Read),
+        ("/ironbgp.v1.DaemonService/GetFeatures", Read),
         // Only served when `reflection = true`. Describes the API, not state.
         (
             "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo",
@@ -331,10 +331,10 @@ mod tests {
     #[test]
     fn an_unknown_path_needs_write_access() {
         for path in [
-            "/pathvector.v1.PeerService/Shutdown",
-            "/pathvector.v1.PeerService/listpeers",
-            "/pathvector.v1.PeerService/ListPeers/",
-            "pathvector.v1.PeerService/ListPeers",
+            "/ironbgp.v1.PeerService/Shutdown",
+            "/ironbgp.v1.PeerService/listpeers",
+            "/ironbgp.v1.PeerService/ListPeers/",
+            "ironbgp.v1.PeerService/ListPeers",
             "/",
             "",
         ] {

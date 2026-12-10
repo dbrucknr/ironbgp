@@ -112,10 +112,10 @@ fn entry(a: u32) -> Entry {
 
 // ── gRPC, as bytes ──────────────────────────────────────────────────────────
 
-const ORIGINATE_ROUTES: &str = "/pathvector.v1.OriginationService/OriginateRoutes";
-const WITHDRAW_ROUTES: &str = "/pathvector.v1.OriginationService/WithdrawOriginatedRoutes";
-const ORIGINATE_ROUTE: &str = "/pathvector.v1.OriginationService/OriginateRoute";
-const WITHDRAW_ROUTE: &str = "/pathvector.v1.OriginationService/WithdrawOriginatedRoute";
+const ORIGINATE_ROUTES: &str = "/ironbgp.v1.OriginationService/OriginateRoutes";
+const WITHDRAW_ROUTES: &str = "/ironbgp.v1.OriginationService/WithdrawOriginatedRoutes";
+const ORIGINATE_ROUTE: &str = "/ironbgp.v1.OriginationService/OriginateRoute";
+const WITHDRAW_ROUTE: &str = "/ironbgp.v1.OriginationService/WithdrawOriginatedRoute";
 
 #[derive(Clone, Copy, Default)]
 struct Raw;
@@ -606,8 +606,8 @@ async fn urgent_changes_during_a_large_origination_load() {
                 let pick: Vec<&str> = text
                     .lines()
                     .filter(|l| {
-                        (l.starts_with("pathvectord_bgp_outbound_pending_prefixes")
-                            || l.starts_with("pathvectord_bgp_outbound_oldest_pending_seconds"))
+                        (l.starts_with("ironbgpd_bgp_outbound_pending_prefixes")
+                            || l.starts_with("ironbgpd_bgp_outbound_oldest_pending_seconds"))
                             && l.contains("ipv4")
                     })
                     .map(|l| l.rsplit(' ').next().unwrap_or(""))

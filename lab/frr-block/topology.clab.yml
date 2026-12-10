@@ -31,7 +31,7 @@ topology:
       entrypoint: sh /lab/entrypoint.sh
       binds:
         - ../common/speaker/entrypoint.sh:/lab/entrypoint.sh:ro
-        - ${PV_LAB_SPEAKER_CONF:=../common/speaker/pathvectord.toml}:/lab/pathvectord.toml:ro
+        - ${PV_LAB_SPEAKER_CONF:=../common/speaker/ironbgpd.toml}:/lab/ironbgpd.toml:ro
       env:
         RUST_LOG: ${PV_LAB_RUST_LOG:=ironbgpd=info,ironbgp_session=info}
 

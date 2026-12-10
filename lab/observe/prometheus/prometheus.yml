@@ -17,7 +17,7 @@ storage:
     out_of_order_time_window: 1d
 
 scrape_configs:
-  - job_name: pathvectord
+  - job_name: ironbgpd
     static_configs:
       - targets: ["clab-pv-observe-speaker:9179"]
         labels: {node: speaker}

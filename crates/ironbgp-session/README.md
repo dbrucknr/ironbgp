@@ -291,11 +291,11 @@ One task runs each session, and it waits in exactly one place. Writing, emitting
 
 | Metric | Meaning |
 |---|---|
-| `pathvector_session_event_send_blocked_seconds{peer}` | How long events waited for the consumer; one sample per blocked episode. |
-| `pathvector_session_keepalive_lateness_seconds{peer}` | How far past due the keepalive timer was serviced. |
-| `pathvector_session_send_hold_expired_total{peer}` | Sessions closed by the `SendHoldTimer`. |
-| `pathvector_session_event_backlog_resets_total{peer}` | Sessions reset because their events were not consumed. |
-| `pathvector_session_close_drain_expired_total{peer}` | Retired sessions whose peer had not ended the connection by the close deadline (or, at a daemon stop, by the held deadline): NOTIFICATION delivery not confirmed; what the peer sends after the close has the connection reset (ADR-058, ADR-075). |
+| `ironbgp_session_event_send_blocked_seconds{peer}` | How long events waited for the consumer; one sample per blocked episode. |
+| `ironbgp_session_keepalive_lateness_seconds{peer}` | How far past due the keepalive timer was serviced. |
+| `ironbgp_session_send_hold_expired_total{peer}` | Sessions closed by the `SendHoldTimer`. |
+| `ironbgp_session_event_backlog_resets_total{peer}` | Sessions reset because their events were not consumed. |
+| `ironbgp_session_close_drain_expired_total{peer}` | Retired sessions whose peer had not ended the connection by the close deadline (or, at a daemon stop, by the held deadline): NOTIFICATION delivery not confirmed; what the peer sends after the close has the connection reset (ADR-058, ADR-075). |
 
 ---
 

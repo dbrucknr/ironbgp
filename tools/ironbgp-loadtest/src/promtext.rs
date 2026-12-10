@@ -77,7 +77,7 @@ impl Snapshot {
     }
 
     /// Every histogram series for the metric family `base` (e.g.
-    /// `pathvectord_state_lock_hold_seconds`), grouped by label set.
+    /// `ironbgpd_state_lock_hold_seconds`), grouped by label set.
     #[must_use]
     pub fn histograms(&self, base: &str) -> Vec<Histogram> {
         let bucket_name = format!("{base}_bucket");
@@ -245,29 +245,29 @@ mod tests {
     use super::*;
 
     const SCRAPE_A: &str = r#"
-# TYPE pathvectord_state_lock_hold_seconds histogram
-pathvectord_state_lock_hold_seconds_bucket{kind="event_batch",le="0.001"} 4
-pathvectord_state_lock_hold_seconds_bucket{kind="event_batch",le="0.1"} 5
-pathvectord_state_lock_hold_seconds_bucket{kind="event_batch",le="+Inf"} 5
-pathvectord_state_lock_hold_seconds_sum{kind="event_batch"} 0.05
-pathvectord_state_lock_hold_seconds_count{kind="event_batch"} 5
-# TYPE pathvectord_bgp_adj_rib_in_prefixes gauge
-pathvectord_bgp_adj_rib_in_prefixes{peer="127.0.0.2"} 1234
-pathvectord_bgp_session_up{peer="127.0.0.2"} 1
+# TYPE ironbgpd_state_lock_hold_seconds histogram
+ironbgpd_state_lock_hold_seconds_bucket{kind="event_batch",le="0.001"} 4
+ironbgpd_state_lock_hold_seconds_bucket{kind="event_batch",le="0.1"} 5
+ironbgpd_state_lock_hold_seconds_bucket{kind="event_batch",le="+Inf"} 5
+ironbgpd_state_lock_hold_seconds_sum{kind="event_batch"} 0.05
+ironbgpd_state_lock_hold_seconds_count{kind="event_batch"} 5
+# TYPE ironbgpd_bgp_adj_rib_in_prefixes gauge
+ironbgpd_bgp_adj_rib_in_prefixes{peer="127.0.0.2"} 1234
+ironbgpd_bgp_session_up{peer="127.0.0.2"} 1
 "#;
 
     // Same series later: 3 new samples, one of which landed in (0.1, +Inf].
     const SCRAPE_B: &str = r#"
-pathvectord_state_lock_hold_seconds_bucket{kind="event_batch",le="0.001"} 5
-pathvectord_state_lock_hold_seconds_bucket{kind="event_batch",le="0.1"} 7
-pathvectord_state_lock_hold_seconds_bucket{kind="event_batch",le="+Inf"} 8
-pathvectord_state_lock_hold_seconds_sum{kind="event_batch"} 12.05
-pathvectord_state_lock_hold_seconds_count{kind="event_batch"} 8
-pathvectord_state_lock_hold_seconds_bucket{kind="mrai",le="0.001"} 2
-pathvectord_state_lock_hold_seconds_bucket{kind="mrai",le="0.1"} 2
-pathvectord_state_lock_hold_seconds_bucket{kind="mrai",le="+Inf"} 2
-pathvectord_state_lock_hold_seconds_sum{kind="mrai"} 0.0004
-pathvectord_state_lock_hold_seconds_count{kind="mrai"} 2
+ironbgpd_state_lock_hold_seconds_bucket{kind="event_batch",le="0.001"} 5
+ironbgpd_state_lock_hold_seconds_bucket{kind="event_batch",le="0.1"} 7
+ironbgpd_state_lock_hold_seconds_bucket{kind="event_batch",le="+Inf"} 8
+ironbgpd_state_lock_hold_seconds_sum{kind="event_batch"} 12.05
+ironbgpd_state_lock_hold_seconds_count{kind="event_batch"} 8
+ironbgpd_state_lock_hold_seconds_bucket{kind="mrai",le="0.001"} 2
+ironbgpd_state_lock_hold_seconds_bucket{kind="mrai",le="0.1"} 2
+ironbgpd_state_lock_hold_seconds_bucket{kind="mrai",le="+Inf"} 2
+ironbgpd_state_lock_hold_seconds_sum{kind="mrai"} 0.0004
+ironbgpd_state_lock_hold_seconds_count{kind="mrai"} 2
 "#;
 
     #[test]
@@ -275,14 +275,14 @@ pathvectord_state_lock_hold_seconds_count{kind="mrai"} 2
         let s = Snapshot::parse(SCRAPE_A);
         assert_eq!(
             s.value(
-                "pathvectord_bgp_adj_rib_in_prefixes",
+                "ironbgpd_bgp_adj_rib_in_prefixes",
                 &[("peer", "127.0.0.2")]
             ),
             Some(1234.0)
         );
-        assert_eq!(s.value("pathvectord_bgp_session_up", &[]), Some(1.0));
+        assert_eq!(s.value("ironbgpd_bgp_session_up", &[]), Some(1.0));
         assert_eq!(
-            s.value("pathvectord_bgp_session_up", &[("peer", "9.9.9.9")]),
+            s.value("ironbgpd_bgp_session_up", &[("peer", "9.9.9.9")]),
             None
         );
         assert_eq!(s.value("no_such_metric", &[]), None);
@@ -290,7 +290,7 @@ pathvectord_state_lock_hold_seconds_count{kind="mrai"} 2
 
     #[test]
     fn groups_histogram_buckets_by_label_set_and_sorts_le() {
-        let hs = Snapshot::parse(SCRAPE_A).histograms("pathvectord_state_lock_hold_seconds");
+        let hs = Snapshot::parse(SCRAPE_A).histograms("ironbgpd_state_lock_hold_seconds");
         assert_eq!(hs.len(), 1);
         let h = &hs[0];
         assert_eq!(
@@ -315,7 +315,7 @@ pathvectord_state_lock_hold_seconds_count{kind="mrai"} 2
         let d = histogram_deltas(
             &Snapshot::parse(SCRAPE_A),
             &Snapshot::parse(SCRAPE_B),
-            "pathvectord_state_lock_hold_seconds",
+            "ironbgpd_state_lock_hold_seconds",
         );
         let eb = d
             .iter()
@@ -332,7 +332,7 @@ pathvectord_state_lock_hold_seconds_count{kind="mrai"} 2
         let d = histogram_deltas(
             &Snapshot::parse(SCRAPE_A),
             &Snapshot::parse(SCRAPE_B),
-            "pathvectord_state_lock_hold_seconds",
+            "ironbgpd_state_lock_hold_seconds",
         );
         let m = d
             .iter()
@@ -346,7 +346,7 @@ pathvectord_state_lock_hold_seconds_count{kind="mrai"} 2
     fn unchanged_series_are_omitted() {
         let s = Snapshot::parse(SCRAPE_A);
         assert_eq!(
-            histogram_deltas(&s, &s, "pathvectord_state_lock_hold_seconds").len(),
+            histogram_deltas(&s, &s, "ironbgpd_state_lock_hold_seconds").len(),
             0
         );
     }

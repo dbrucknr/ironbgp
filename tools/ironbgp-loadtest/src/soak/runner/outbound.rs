@@ -107,16 +107,16 @@ pub(super) fn early_slack() -> Duration {
 /// Counters it has not created yet read as 0.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(super) struct Outbound {
-    /// `pathvectord_bgp_outbound_queue_full_total`: times work was left
+    /// `ironbgpd_bgp_outbound_queue_full_total`: times work was left
     /// waiting for room.
     pub queue_full: f64,
-    /// `pathvectord_bgp_outbound_pending_prefixes`, both families.
+    /// `ironbgpd_bgp_outbound_pending_prefixes`, both families.
     pub pending: f64,
-    /// `pathvectord_bgp_outbound_oldest_pending_seconds`, the older family.
+    /// `ironbgpd_bgp_outbound_oldest_pending_seconds`, the older family.
     pub oldest_pending_secs: f64,
-    /// `pathvectord_bgp_sessions_terminated_total{reason="send_hold_timer_expired"}`.
+    /// `ironbgpd_bgp_sessions_terminated_total{reason="send_hold_timer_expired"}`.
     pub send_hold_expired: f64,
-    /// `pathvectord_bgp_initial_export_seconds` samples, both families: one per
+    /// `ironbgpd_bgp_initial_export_seconds` samples, both families: one per
     /// End-of-RIB sent.
     pub initial_exports: f64,
 }
@@ -131,26 +131,26 @@ impl Outbound {
         };
         let families = ["ipv4", "ipv6"];
         Self {
-            queue_full: value("pathvectord_bgp_outbound_queue_full_total", &[]),
+            queue_full: value("ironbgpd_bgp_outbound_queue_full_total", &[]),
             pending: families
                 .iter()
-                .map(|afi| value("pathvectord_bgp_outbound_pending_prefixes", &[("afi", afi)]))
+                .map(|afi| value("ironbgpd_bgp_outbound_pending_prefixes", &[("afi", afi)]))
                 .sum(),
             oldest_pending_secs: families
                 .iter()
                 .map(|afi| {
                     value(
-                        "pathvectord_bgp_outbound_oldest_pending_seconds",
+                        "ironbgpd_bgp_outbound_oldest_pending_seconds",
                         &[("afi", afi)],
                     )
                 })
                 .fold(0.0, f64::max),
             send_hold_expired: value(
-                "pathvectord_bgp_sessions_terminated_total",
+                "ironbgpd_bgp_sessions_terminated_total",
                 &[("reason", "send_hold_timer_expired")],
             ),
             initial_exports: snap
-                .histograms("pathvectord_bgp_initial_export_seconds")
+                .histograms("ironbgpd_bgp_initial_export_seconds")
                 .iter()
                 .filter(|h| h.labels.get("peer").is_some_and(|p| p == peer))
                 .map(|h| h.count)
@@ -379,15 +379,15 @@ mod tests {
     #[test]
     fn metrics_are_read_per_peer_and_absent_ones_are_zero() {
         let snap = Snapshot::parse(
-            "pathvectord_bgp_outbound_queue_full_total{peer=\"127.0.0.6\"} 3\n\
-             pathvectord_bgp_outbound_queue_full_total{peer=\"127.0.0.4\"} 9\n\
-             pathvectord_bgp_outbound_pending_prefixes{peer=\"127.0.0.6\",afi=\"ipv4\"} 120\n\
-             pathvectord_bgp_outbound_pending_prefixes{peer=\"127.0.0.6\",afi=\"ipv6\"} 0\n\
-             pathvectord_bgp_outbound_oldest_pending_seconds{peer=\"127.0.0.6\",afi=\"ipv4\"} 2.5\n\
-             pathvectord_bgp_sessions_terminated_total{peer=\"127.0.0.6\",reason=\"notification_sent\"} 4\n\
-             pathvectord_bgp_initial_export_seconds_bucket{peer=\"127.0.0.6\",afi=\"ipv4\",le=\"+Inf\"} 2\n\
-             pathvectord_bgp_initial_export_seconds_sum{peer=\"127.0.0.6\",afi=\"ipv4\"} 0.2\n\
-             pathvectord_bgp_initial_export_seconds_count{peer=\"127.0.0.6\",afi=\"ipv4\"} 2\n",
+            "ironbgpd_bgp_outbound_queue_full_total{peer=\"127.0.0.6\"} 3\n\
+             ironbgpd_bgp_outbound_queue_full_total{peer=\"127.0.0.4\"} 9\n\
+             ironbgpd_bgp_outbound_pending_prefixes{peer=\"127.0.0.6\",afi=\"ipv4\"} 120\n\
+             ironbgpd_bgp_outbound_pending_prefixes{peer=\"127.0.0.6\",afi=\"ipv6\"} 0\n\
+             ironbgpd_bgp_outbound_oldest_pending_seconds{peer=\"127.0.0.6\",afi=\"ipv4\"} 2.5\n\
+             ironbgpd_bgp_sessions_terminated_total{peer=\"127.0.0.6\",reason=\"notification_sent\"} 4\n\
+             ironbgpd_bgp_initial_export_seconds_bucket{peer=\"127.0.0.6\",afi=\"ipv4\",le=\"+Inf\"} 2\n\
+             ironbgpd_bgp_initial_export_seconds_sum{peer=\"127.0.0.6\",afi=\"ipv4\"} 0.2\n\
+             ironbgpd_bgp_initial_export_seconds_count{peer=\"127.0.0.6\",afi=\"ipv4\"} 2\n",
         );
         let o = Outbound::of(&snap, "127.0.0.6");
         assert_eq!(o.queue_full, 3.0);

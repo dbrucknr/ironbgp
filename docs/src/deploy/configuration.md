@@ -68,7 +68,7 @@ is in
 | Decision | Setting | Default | Why it matters |
 |---|---|---|---|
 | Who we are | `local_as`, `bgp_id` | required | `bgp_id = "0.0.0.0"` is refused. Some peers refuse a loopback identifier |
-| IPv6 next hop | `local_ipv6` | none | Needed for IPv6 routes over an IPv4 session: a session over IPv6 is sent its own local address. Without it, **an IPv4 session is sent no IPv6 route to an eBGP peer**, and `pathvectord_bgp_ipv6_next_hop_missing{peer}` is 1 |
+| IPv6 next hop | `local_ipv6` | none | Needed for IPv6 routes over an IPv4 session: a session over IPv6 is sent its own local address. Without it, **an IPv4 session is sent no IPv6 route to an eBGP peer**, and `ironbgpd_bgp_ipv6_next_hop_missing{peer}` is 1 |
 | What we accept | `import_default` per peer | eBGP `reject`, iBGP `accept` | RFC 8212: an eBGP peer's routes are dropped unless policy accepts them |
 | What we send | `export_default` per peer | eBGP `reject`, iBGP `accept` | RFC 8212: an eBGP peer is sent **nothing** unless policy allows it. The most common reason a new deployment advertises nothing |
 | Next hop of originated routes | `originated_next_hop_v4` / `_v6` per peer | `rewrite` | `rewrite` sends an eBGP peer the session's own address (RFC 4271 §5.1.3); `preserve` sends the next hop the controller asked for ([ADR-018](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-018--originated-routes-ebgp-next-hop-rewriting-stays-the-default-preservation-is-explicit)) |
@@ -139,7 +139,7 @@ address ([Running the daemon and CLI](../commands/daemon-cli.md)).
 ## Check before every start
 
 ```sh
-ironbgpd check /etc/pathvectord/config.toml
+ironbgpd check /etc/ironbgpd/config.toml
 ```
 
 Exit status 0 means the configuration may be started; warnings, if any, are
@@ -161,7 +161,7 @@ The sidecar (`dynamic_peers.toml`) and, by default, the route journal
 (`<config>.fib-journal`) live beside the configuration file, and are replaced
 by writing a new file and renaming it, so it is the **directory** that must be
 writable. If the sidecar cannot be replaced, `check` warns and API changes are
-not saved (`pathvectord_sidecar_write_failures_total`). With
+not saved (`ironbgpd_sidecar_write_failures_total`). With
 `fib_install = true` an unusable journal stops the start; point `fib_journal`
 at a writable path (a tmpfs such as a directory under `/run` is enough), for
 example when the configuration is mounted read-only.

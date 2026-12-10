@@ -18,7 +18,7 @@ Pushing a `v*.*.*` tag triggers two jobs in `.github/workflows/publish.yml`:
 
 **`publish` job** (also runs on every main push)
 - Builds the `ironbgpd` Docker image
-- Pushes it to `ghcr.io/dbrucknr/pathvector` with tags `:v0.1.0`, `:v0.1`, and `:sha-<short>`
+- Pushes it to `ghcr.io/dbrucknr/ironbgp` with tags `:v0.1.0`, `:v0.1`, and `:sha-<short>`
 
 **`release` job** (tag pushes only)
 - Builds static binaries in parallel across 4 targets (~15–20 min total):

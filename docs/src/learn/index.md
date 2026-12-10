@@ -186,7 +186,7 @@ start would decide, without opening a port or touching the kernel
 it on the configuration the containerlab tutorial uses:
 
 ```bash
-target/debug/ironbgpd check lab/common/speaker/pathvectord.toml
+target/debug/ironbgpd check lab/common/speaker/ironbgpd.toml
 echo "exit $?"
 ```
 
@@ -196,7 +196,7 @@ Predict first: how many peers does it report, and what is the exit status?
 <summary>Answer</summary>
 
 ```text
-lab/common/speaker/pathvectord.toml: ok (1 peer, 0 warnings)
+lab/common/speaker/ironbgpd.toml: ok (1 peer, 0 warnings)
 exit 0
 ```
 
@@ -212,7 +212,7 @@ configuration), a 32-bit number written like an IPv4 address. Copy the lab
 configuration, set the identifier to `0.0.0.0`, and check it again:
 
 ```bash
-sed 's/^bgp_id .*$/bgp_id = "0.0.0.0"/' lab/common/speaker/pathvectord.toml > /tmp/zero-id.toml
+sed 's/^bgp_id .*$/bgp_id = "0.0.0.0"/' lab/common/speaker/ironbgpd.toml > /tmp/zero-id.toml
 target/debug/ironbgpd check /tmp/zero-id.toml
 echo "exit $?"
 ```

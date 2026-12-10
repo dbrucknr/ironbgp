@@ -57,4 +57,4 @@ flags are hidden from `--help`):
 | `capacity --expect-extra 1` | Every run, at the deadline |
 | `capacity --change-ghost` | Every run of `change-during-dump` |
 | `soak --fail-fast` against a deliberately broken daemon | At the first failed check |
-| An e2e test run against an older image via `PATHVECTOR_E2E_DAEMON_IMAGE` | Where its changelog says it fails on the old code ([e2e](e2e.md)) |
+| An e2e test run against an older image via `IRONBGP_E2E_DAEMON_IMAGE` | Where its changelog says it fails on the old code ([e2e](e2e.md)) |

@@ -3,8 +3,8 @@
 //! ## Usage
 //!
 //! ```text
-//! # 1. Start ironbgpd with mrt-pathvectord.toml (peer = 127.0.0.1, AS 65001)
-//! ironbgpd tools/ironbgp-e2e/fixtures/mrt-pathvectord.toml &
+//! # 1. Start ironbgpd with mrt-ironbgpd.toml (peer = 127.0.0.1, AS 65001)
+//! ironbgpd tools/ironbgp-e2e/fixtures/mrt-ironbgpd.toml &
 //!
 //! # 2. Run the replayer (accepts .mrt or .mrt.gz)
 //! ironbgp-mrt --mrt /path/to/latest-bview.gz

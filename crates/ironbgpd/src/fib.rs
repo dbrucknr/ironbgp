@@ -29,7 +29,7 @@
 //! kernel refuses the route — leaves no BGP route of this daemon's for its
 //! prefix. It stays in the Loc-RIB and stays advertised: selection has no
 //! feedback from the writer. The count is
-//! `pathvectord_bgp_fib_routes_uninstalled`, each one is logged, and it is tried
+//! `ironbgpd_bgp_fib_routes_uninstalled`, each one is logged, and it is tried
 //! again on the next change of the resolving table.
 //!
 //! # Another source's route
@@ -39,7 +39,7 @@
 //! "whether a BGP route should override a route to the same destination
 //! installed by another source", and the policy is that it does not. A route
 //! another one stands in the way of, at the same prefix, table and metric, is
-//! *blocked*: counted in `pathvectord_bgp_fib_routes_blocked` and among the
+//! *blocked*: counted in `ironbgpd_bgp_fib_routes_blocked` and among the
 //! uninstalled, and tried again on a timer, since the other route going away
 //! need not be seen. It stays selected and advertised: the destination is then
 //! forwarded by that other route.
@@ -52,7 +52,7 @@
 //! first. When the journal fails, the writer task stops writing: the kernel
 //! keeps what it has, what is wanted stays pending (one entry per prefix, the
 //! latest), readiness reports `kernel_fib_journal_unwritable`, and
-//! `pathvectord_bgp_fib_journal_failing` is 1. It tries to rewrite the journal
+//! `ironbgpd_bgp_fib_journal_failing` is 1. It tries to rewrite the journal
 //! on a backoff and, once that succeeds, applies what is pending and resolves
 //! every route again. Nothing but repairing the storage is needed.
 //!
@@ -3278,7 +3278,7 @@ mod tests {
 
     fn fib_gauge<'a>(snap: &'a MetricsSnapshot, afi: &str) -> Option<&'a DebugValue> {
         snap.get(&(
-            "pathvectord_bgp_fib_routes_installed".to_string(),
+            "ironbgpd_bgp_fib_routes_installed".to_string(),
             vec![("afi".to_string(), afi.to_string())],
         ))
     }
@@ -3289,7 +3289,7 @@ mod tests {
         op: &str,
     ) -> Option<&'a DebugValue> {
         snap.get(&(
-            "pathvectord_bgp_fib_write_failures_total".to_string(),
+            "ironbgpd_bgp_fib_write_failures_total".to_string(),
             vec![
                 ("afi".to_string(), afi.to_string()),
                 ("op".to_string(), op.to_string()),

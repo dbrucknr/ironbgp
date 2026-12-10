@@ -48,7 +48,7 @@ counters and sessions are rebuilt from the peers.
 **`AddPeer` and `RemovePeer` are not confirmed.** They answer before the daemon has applied them
 ([#182](https://github.com/dbrucknr/ironbgp/issues/182)). If the sidecar then cannot be
 written, the change is in effect but will be undone by a restart. The only signs are an `ERROR`
-log line naming the peer and the counter `pathvectord_sidecar_write_failures_total`. Alert on that
+log line naming the peer and the counter `ironbgpd_sidecar_write_failures_total`. Alert on that
 counter. Policy changes are different: the call fails if they cannot be saved.
 
 **Removing a peer the config file names does not last, by design.** The config file remains the
@@ -261,10 +261,10 @@ the call, however far behind a slow peer is, so the controller may call `Complet
 its last `OriginateRoutes` returns; changes made after the call may go after End-of-RIB. The timeout is an alert and a deadline
 for starting the sessions within the peers' Restart Time, not a signal that the table is complete.
 
-The daemon logs a warning and counts `pathvectord_replay_timeouts_total`. The gauge
-`pathvectord_sessions_held` is 1 while holding; `pathvectord_replay_incomplete` is 1 from the start
+The daemon logs a warning and counts `ironbgpd_replay_timeouts_total`. The gauge
+`ironbgpd_sessions_held` is 1 while holding; `ironbgpd_replay_incomplete` is 1 from the start
 until `CompleteReplay` (End-of-RIB is withheld while it is), and
-`pathvectord_replay_incomplete_seconds` says for how long. After the timeout `/readyz` reports
+`ironbgpd_replay_incomplete_seconds` says for how long. After the timeout `/readyz` reports
 `replay_incomplete` as degraded until the call. The timeout does not depend on the management
 server.
 
@@ -405,7 +405,7 @@ If it cannot be written, the next start counts as unplanned.
 
 **A record that cannot be removed** does not stop the daemon. The start clears F before any
 OPEN, runs as a cold start, and reports `planned_restart_record_stuck` as degraded on `/readyz`
-and in `pathvectord_health_degraded` for as long as it runs. The detail names the path, the error
+and in `ironbgpd_health_degraded` for as long as it runs. The detail names the path, the error
 and what was done to the record. A record that a start could not remove is evidence for no later
 start, so that start taints it without needing the directory: it rewrites the file in place to
 `state = untrusted`, or failing that sets its modification time to the epoch. Reuse is
@@ -434,16 +434,16 @@ makes the router remove the routes it kept (RFC 4724 §4.2), so blocking can lap
 replay arrives, as in any restart without the setting.
 
 **Where the record goes.** The daemon's user must be able to create and remove files in the
-record's directory. A configuration directory owned by root (often `/etc/pathvectord/`) does not
+record's directory. A configuration directory owned by root (often `/etc/ironbgpd/`) does not
 allow that for a daemon running as another user, so set `planned_restart_record` to a path in a
-directory the daemon owns, such as `/var/lib/pathvectord/planned-restart`. If the directory cannot
+directory the daemon owns, such as `/var/lib/ironbgpd/planned-restart`. If the directory cannot
 be written while the setting is on, the setting cannot work, and the daemon says so when it
 starts rather than after a restart:
 
 - `ironbgpd check` and startup print a warning on the record's path;
 - startup tries the directory (it creates and removes the record's temporary file), logs a WARN
   if that fails, and reports `planned_restart_record_unwritable` as degraded on `/readyz` and in
-  `pathvectord_health_degraded{reason="planned_restart_record_unwritable"}`.
+  `ironbgpd_health_degraded{reason="planned_restart_record_unwritable"}`.
 
 The daemon still starts and stays ready, and behaves as with the setting off. This is a warning
 and not a refusal on purpose. Failing to record only costs the restart gap the setting exists to
@@ -500,7 +500,7 @@ graceful_restart_time       = 300
 replay_timeout              = 60
 shutdown_mode               = "retain"
 forwarding_state_after_crash = true
-# originated_route_store    = "/var/lib/pathvectord/originated"   # default: <config>.originated
+# originated_route_store    = "/var/lib/ironbgpd/originated"   # default: <config>.originated
 ```
 
 With it, every origination and withdrawal the API accepts is appended to the
@@ -576,15 +576,15 @@ base_ipv6 = "accept"
 The state to keep is the **config file and the sidecar**.
 
 ```bash
-ironbgpd sidecar check /etc/pathvector/config.toml
+ironbgpd sidecar check /etc/ironbgp/config.toml
 ```
 
 ```bash
-ironbgpd sidecar export /etc/pathvector/config.toml /var/backups/dynamic_peers.toml
+ironbgpd sidecar export /etc/ironbgp/config.toml /var/backups/dynamic_peers.toml
 ```
 
 ```bash
-ironbgpd sidecar restore /etc/pathvector/config.toml /var/backups/dynamic_peers.toml
+ironbgpd sidecar restore /etc/ironbgp/config.toml /var/backups/dynamic_peers.toml
 ```
 
 - `check` reports the format, the saved peers and the stored policy changes, or why startup would

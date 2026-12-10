@@ -536,7 +536,7 @@ mod tests {
     #[test]
     fn another_file_is_refused_and_left_alone() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("pathvectord.toml");
+        let path = dir.path().join("ironbgpd.toml");
         fs::write(&path, "[daemon]\n").unwrap();
         let error = FibJournal::open(&path, "s").map(|_| ()).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);

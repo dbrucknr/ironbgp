@@ -12,7 +12,7 @@ crate anywhere else (DECISIONS.md ADR-060).
 | I want to add… | Edit these crates |
 |---|---|
 | A new path attribute (AS4_PATH, BGPsec, etc.) | `ironbgp-types` → `ironbgp-session` (codec) → `ironbgp-rib` (RIB storage) → `ironbgpd` (UPDATE handling) |
-| A new gRPC RPC | `proto/pathvector/v1/management.proto` → `crates/ironbgpd/src/grpc.rs` → classify it as read or write in `crates/ironbgpd/src/management/access.rs` → `crates/ironbgp-client/src/client_trait.rs` → `crates/ironbgp/src/` (CLI command) |
+| A new gRPC RPC | `proto/ironbgp/v1/management.proto` → `crates/ironbgpd/src/grpc.rs` → classify it as read or write in `crates/ironbgpd/src/management/access.rs` → `crates/ironbgp-client/src/client_trait.rs` → `crates/ironbgp/src/` (CLI command) |
 | A new policy condition or action | `crates/ironbgp-policy/src/` → update `ironbgpd` if the daemon needs to apply it |
 | A new BGP message type or capability | `crates/ironbgp-session/src/codec/` |
 | A new Linux kernel integration (FIB, syscall) | `crates/ironbgp-sys/src/` → `crates/ironbgpd/src/daemon.rs` |
@@ -165,13 +165,13 @@ where the Docker/compile cost is already being paid.
 - Every crate compiles from scratch under Rosetta 2 x86 emulation (once)
 
 Subsequent runs are fast because two Docker volumes persist between container
-invocations: `pathvector-linux-cargo` holds the crate registry (shared by every
-checkout), and `pathvector-linux-target-<hash>` holds the build output. The
+invocations: `ironbgp-linux-cargo` holds the crate registry (shared by every
+checkout), and `ironbgp-linux-target-<hash>` holds the build output. The
 `<hash>` is the SHA-256 of the checkout's absolute path, so each clone or
 worktree gets its own target volume and parallel worktrees never reuse or
 overwrite each other's builds. A new worktree's first run is therefore a cold
 build. List the volumes with `docker volume ls --filter
-name=pathvector-linux-target-` and remove the ones for worktrees you deleted.
+name=ironbgp-linux-target-` and remove the ones for worktrees you deleted.
 
 **Rule of thumb:** run `just lint-linux` whenever you touch Linux-gated code.
 For all other changes, `just ci` is sufficient.

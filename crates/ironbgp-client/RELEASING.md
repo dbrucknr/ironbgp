@@ -64,7 +64,7 @@ publish new crates is needed, see step 2). For that first release:
    cargo publish --dry-run -p ironbgp-credentials -p ironbgp-client
    ```
 
-   The list must include `proto/pathvector/v1/management.proto`, `build.rs`,
+   The list must include `proto/ironbgp/v1/management.proto`, `build.rs`,
    `README.md`, `CHANGELOG.md` and `LICENSE`, and nothing else outside `src/`
    and `tests/`. Naming both packages in the dry run lets Cargo resolve
    `ironbgp-credentials` from the workspace before it is on crates.io.

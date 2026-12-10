@@ -5,7 +5,7 @@
 #
 # Usage:
 #   cargo build --release -p ironbgpd
-#   ./target/release/ironbgpd tools/ironbgp-e2e/fixtures/mrt-pathvectord.toml &
+#   ./target/release/ironbgpd tools/ironbgp-e2e/fixtures/mrt-ironbgpd.toml &
 #   cargo run --release -p ironbgp-mrt -- --mrt /path/to/dump.mrt
 
 [daemon]

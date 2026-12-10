@@ -37,9 +37,9 @@ topology:
       kind: linux
       image: ${PV_LAB_SPEAKER_IMAGE:=ironbgp-e2e:latest}
       mgmt-ipv4: 198.51.100.2
-      entrypoint: ironbgpd /lab/pathvectord.toml
+      entrypoint: ironbgpd /lab/ironbgpd.toml
       binds:
-        - speaker/bulk.toml:/lab/pathvectord.toml:ro
+        - speaker/bulk.toml:/lab/ironbgpd.toml:ro
       env:
         RUST_LOG: ${PV_LAB_RUST_LOG:=ironbgpd=info,ironbgp_session=info}
 
@@ -47,9 +47,9 @@ topology:
       kind: linux
       image: ${PV_LAB_SPEAKER_IMAGE:=ironbgp-e2e:latest}
       mgmt-ipv4: 198.51.100.3
-      entrypoint: ironbgpd /lab/pathvectord.toml
+      entrypoint: ironbgpd /lab/ironbgpd.toml
       binds:
-        - speaker/urgent.toml:/lab/pathvectord.toml:ro
+        - speaker/urgent.toml:/lab/ironbgpd.toml:ro
       env:
         RUST_LOG: ${PV_LAB_RUST_LOG:=ironbgpd=info,ironbgp_session=info}
 

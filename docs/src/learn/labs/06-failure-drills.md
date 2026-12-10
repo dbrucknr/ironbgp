@@ -58,13 +58,13 @@ Deploy (from `lab/frr-block`):
 
 ```sh
 export PV_LAB_SPEAKER_IMAGE=ironbgp-lab:tutorial CLAB_LABDIR_BASE=/tmp
-PV_LAB_SPEAKER_CONF=../observe/speaker/pathvectord.toml containerlab deploy -t topology.clab.yml
-export PATHVECTOR_ADDRESS=http://clab-pv-frr-block-speaker:51200
+PV_LAB_SPEAKER_CONF=../observe/speaker/ironbgpd.toml containerlab deploy -t topology.clab.yml
+export IRONBGP_ADDRESS=http://clab-pv-frr-block-speaker:51200
 ironbgp peer list
 ```
 
 One metric is the thread through all of these drills:
-`pathvectord_bgp_sessions_terminated_total{peer, reason}`. Its `reason`
+`ironbgpd_bgp_sessions_terminated_total{peer, reason}`. Its `reason`
 label says who ended the session and how (`fn termination_reason_label` in
 [`crates/ironbgpd/src/metrics.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/metrics.rs)):
 
@@ -81,7 +81,7 @@ The reasons are the variants of `enum TerminationReason` in
 Keep a second terminal on it:
 
 ```sh
-watch -n 2 "curl -s http://clab-pv-frr-block-speaker:9179/metrics | grep -E '^pathvectord_bgp_(sessions_terminated_total|session_up)'"
+watch -n 2 "curl -s http://clab-pv-frr-block-speaker:9179/metrics | grep -E '^ironbgpd_bgp_(sessions_terminated_total|session_up)'"
 ```
 
 ## Drill 1: the router hangs up politely
@@ -226,7 +226,7 @@ daemon first with `cargo build -p ironbgpd`.
 
 ```sh
 sed 's/^connect_retry_time = 5$/connect_retry_time = 5\nhold_tme = 30/' \
-  lab/common/speaker/pathvectord.toml > /tmp/typo.toml
+  lab/common/speaker/ironbgpd.toml > /tmp/typo.toml
 target/debug/ironbgpd check /tmp/typo.toml; echo "exit $?"
 ```
 
@@ -251,7 +251,7 @@ Set the identifier to zero and the hold time to 2 seconds:
 ```sh
 sed -e 's/^bgp_id .*$/bgp_id     = "0.0.0.0"/' \
     -e 's/^grpc_port .*$/grpc_port  = 51200\nhold_time  = 2/' \
-  lab/common/speaker/pathvectord.toml > /tmp/two.toml
+  lab/common/speaker/ironbgpd.toml > /tmp/two.toml
 target/debug/ironbgpd check /tmp/two.toml; echo "exit $?"
 ```
 

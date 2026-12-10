@@ -25,7 +25,7 @@
 //!   dashboard                                              Live-updating TUI (press q to quit)
 //! ```
 //!
-//! The `--address` flag and `PATHVECTOR_ADDRESS` environment variable both
+//! The `--address` flag and `IRONBGP_ADDRESS` environment variable both
 //! accept a URI such as `http://127.0.0.1:50051` (the default).
 
 mod cli;

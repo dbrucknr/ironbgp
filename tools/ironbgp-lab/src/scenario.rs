@@ -23,7 +23,7 @@ use crate::router::{BgpRoute, Family, KernelRoute, Observed, Prefix, Receiver, c
 use crate::verdict::{AssertionResult, Failure, Outcome, Report, Verdict};
 
 /// Schema of `results.json`; provisional until #291 settles the record.
-pub const RECORD_SCHEMA: &str = "pathvector-lab.run/0";
+pub const RECORD_SCHEMA: &str = "ironbgp-lab.run/1";
 pub const SCENARIO: &str = "block-unblock";
 pub const SCENARIO_VERSION: u32 = 1;
 

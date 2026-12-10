@@ -1,6 +1,6 @@
 # The flow diagram: where the work is waiting, live
 
-`grafana/dashboards/pathvector-flow.json` ("pathvector lab: flow",
+`grafana/dashboards/ironbgp-flow.json` ("pathvector lab: flow",
 <http://127.0.0.1:3000/d/pv-observe-flow>) draws the chain of
 [the flow model](../../docs/src/how/flow-model.md) as boxes joined by arrows,
 from this lab's metrics, refreshed every second. Each box is a stage, coloured
@@ -77,7 +77,7 @@ lock.
   with nobody waiting is busy, not a blockage: the work that holds it is
   doing its job, and the stage that holds it shows its own saturation (the
   pump's box, during a full send). The box lists the hold, and the pump's
-  share of it (`pathvectord_state_lock_hold_seconds{kind="outbound_pump"}`,
+  share of it (`ironbgpd_state_lock_hold_seconds{kind="outbound_pump"}`,
   the same value as the pump's box), so a high hold is not mistaken for a
   contradiction; the management API box shows the RPCs' share.
 
@@ -86,8 +86,8 @@ Grafana thresholds are "at least", so "more than zero" is written as a step at
 
 ## Map of boxes and arrows to metrics
 
-`up{job="pathvectord"} == 1` appears in queries for counters and histograms
-that ironbgpd creates only on their first event: `or sum(0 * (up{job="pathvectord"} == 1))`
+`up{job="ironbgpd"} == 1` appears in queries for counters and histograms
+that ironbgpd creates only on their first event: `or sum(0 * (up{job="ironbgpd"} == 1))`
 gives 0 while the daemon is scraped and has not seen the event, and nothing
 (grey) while it is not scraped, so a missing series never reads as a healthy
 zero. Socket fractions use the socket's own `Recv-Q` series the same way,
@@ -99,23 +99,23 @@ as "none") stands for a quantile of no samples.
 | `in_wire` | arrow peer router → TCP receive buffer | `sum(rate(pv_lab_tcp_bytes_received_total{node="speaker"}[5s]))` | bytes/s the speaker's kernel received from the router |
 | `rcvbuf_bound` | TCP receive buffer (speaker kernel) | `max(rate(pv_lab_tcp_limited_seconds_total{node="router",by="rwnd_limited"}[5s])) or max(0 * pv_lab_tcp_recv_queue_bytes{node="router"})` | saturation: fraction of the time the router's sending was limited by the speaker's receive window (`ss` `rwnd_limited` on the router's socket). Red: the daemon read the peer too slowly half the time |
 | `rcvbuf_recvq` | TCP receive buffer | `sum(pv_lab_tcp_recv_queue_bytes{node="speaker"})` | text: bytes received, not yet read by the daemon |
-| `session_bound` | session task (read): events [64] + held [64] | `max(rate(pathvector_session_event_send_blocked_seconds_sum[5s])) or sum(0 * (up{job="pathvectord"} == 1))` | saturation: seconds per second a session's events waited for room in its full channel (it stops reading the peer meanwhile). Recorded when a spell ends, so a spell in progress shows only at its end, and a spell longer than 5 s then reads above 100 %. Red: blocked half the time |
-| `session_resets` | session task | `sum(pathvector_session_event_backlog_resets_total) or sum(0 * (up{job="pathvectord"} == 1))` | text: sessions reset because their events were not consumed, since start |
-| `loop_in` | arrow shared event channel → event loop | `sum(rate(pathvectord_event_loop_batch_events_sum[5s]))` | events/s the event loop took from the shared channel (batches cut short by a NOTIFICATION are not recorded) |
-| `lock_waiting` | event loop + state lock | `(sum(rate(pathvectord_state_lock_wait_seconds_sum[5s])) * (sum(rate(pathvectord_state_lock_wait_seconds_count[5s])) - sum(rate(pathvectord_state_lock_wait_seconds_bucket{le="5e-05"}[5s])) > bool 0)) or sum(0 * (up{job="pathvectord"} == 1))` | saturation: seconds per second spent waiting for the state lock, by every call site. The lock admits one writer, so it is at its bound while it is held and someone waits; with one waiter at a time this is the fraction of time that was so, with more it is larger (an upper bound). Counted only when some wait in the window was longer than the lock histograms' first bucket, 50 µs: a shorter one cannot be told from taking a free lock (an idle daemon showed such waits). Recorded when the wait ends. Red: something waited for the lock half the time |
-| `lock_busy` | event loop + state lock | `sum(rate(pathvectord_state_lock_hold_seconds_sum{kind!~"grpc_read.*"}[5s])) or sum(0 * (up{job="pathvectord"} == 1))` | text: fraction of time the lock was held for writing, by any call site |
-| `loop_hold_p99` | event loop + state lock | `histogram_quantile(0.99, sum by (le) (rate(pathvectord_state_lock_hold_seconds_bucket{kind="event_batch"}[5s]))) or sum(0 * (up{job="pathvectord"} == 1)) / 0` | text: p99 of a batch's lock hold, against its 10 ms bound (`MAX_BATCH_HOLD`; the first event and the flush can exceed it) |
-| `grpc_waiting` | management API (gRPC) | `(sum(rate(pathvectord_state_lock_wait_seconds_sum{kind=~"grpc_.*"}[5s])) * (sum(rate(pathvectord_state_lock_wait_seconds_count{kind=~"grpc_.*"}[5s])) - sum(rate(pathvectord_state_lock_wait_seconds_bucket{kind=~"grpc_.*",le="5e-05"}[5s])) > bool 0)) or sum(0 * (up{job="pathvectord"} == 1))` | backlog: mean number of RPCs waiting for the state lock, counted as for `lock_waiting`. Never red: nothing bounds or measures how many may wait; the API's own bounds (4 MiB requests, pages) have no metric when reached |
-| `grpc_holding` | management API | `sum(rate(pathvectord_state_lock_hold_seconds_sum{kind=~"grpc_.*"}[5s])) or sum(0 * (up{job="pathvectord"} == 1))` | text: fraction of time RPCs held the lock (read holds can overlap) |
-| `grpc_in` | arrow management API → state lock | `sum(rate(pathvectord_state_lock_hold_seconds_count{kind=~"grpc_.*"}[5s])) or sum(0 * (up{job="pathvectord"} == 1))` | lock acquisitions per second by RPCs (there is no per-RPC request rate) |
-| `queue_owed` | outbound queue (per peer, family) | `sum(pathvectord_bgp_outbound_pending_prefixes) + sum(pathvectord_bgp_outbound_walk_prefixes_remaining)` | backlog: prefixes owed, pending plus what the table walk has left (an estimate from the table's size). Never red: one entry per prefix, it cannot overflow and makes nothing wait |
-| `queue_pending` | outbound queue | `sum(pathvectord_bgp_outbound_pending_prefixes)` | text: prefixes marked and not yet handed to the UPDATE channel |
-| `queue_walk_left` | outbound queue | `sum(pathvectord_bgp_outbound_walk_prefixes_remaining)` | text: about how many prefixes the walk has left |
-| `queue_oldest` | outbound queue | `max(pathvectord_bgp_outbound_oldest_pending_seconds)` | text: age of the oldest pending prefix |
-| `pump_bound` | pump; also "by pump" in the event loop + state lock box | `sum(rate(pathvectord_state_lock_hold_seconds_sum{kind="outbound_pump"}[5s])) or sum(0 * (up{job="pathvectord"} == 1))` | saturation: fraction of time the pump held the lock. The pump does one pass at a time, so while it works it is at its bound. Red: busy half the time |
-| `pump_hold_p99` | pump | `histogram_quantile(0.99, sum by (le) (rate(pathvectord_state_lock_hold_seconds_bucket{kind="outbound_pump"}[5s]))) or sum(0 * (up{job="pathvectord"} == 1)) / 0` | text: p99 of a pump pass's lock hold, against its 2 ms bound |
-| `pump_out` | arrow pump → UPDATE channel | `sum(rate(pathvectord_bgp_updates_sent_total[5s])) or sum(0 * (up{job="pathvectord"} == 1))` | UPDATEs/s handed to the session's UPDATE channel (End-of-RIB excluded) |
-| `chan_full` | per-peer UPDATE channel [16] | `sum(rate(pathvectord_bgp_outbound_queue_full_total[5s])) or sum(0 * (up{job="pathvectord"} == 1))` | times per second the pump found the channel full and left work owed. Grey at 0 (depth unknown), amber above; never red (see above) |
+| `session_bound` | session task (read): events [64] + held [64] | `max(rate(ironbgp_session_event_send_blocked_seconds_sum[5s])) or sum(0 * (up{job="ironbgpd"} == 1))` | saturation: seconds per second a session's events waited for room in its full channel (it stops reading the peer meanwhile). Recorded when a spell ends, so a spell in progress shows only at its end, and a spell longer than 5 s then reads above 100 %. Red: blocked half the time |
+| `session_resets` | session task | `sum(ironbgp_session_event_backlog_resets_total) or sum(0 * (up{job="ironbgpd"} == 1))` | text: sessions reset because their events were not consumed, since start |
+| `loop_in` | arrow shared event channel → event loop | `sum(rate(ironbgpd_event_loop_batch_events_sum[5s]))` | events/s the event loop took from the shared channel (batches cut short by a NOTIFICATION are not recorded) |
+| `lock_waiting` | event loop + state lock | `(sum(rate(ironbgpd_state_lock_wait_seconds_sum[5s])) * (sum(rate(ironbgpd_state_lock_wait_seconds_count[5s])) - sum(rate(ironbgpd_state_lock_wait_seconds_bucket{le="5e-05"}[5s])) > bool 0)) or sum(0 * (up{job="ironbgpd"} == 1))` | saturation: seconds per second spent waiting for the state lock, by every call site. The lock admits one writer, so it is at its bound while it is held and someone waits; with one waiter at a time this is the fraction of time that was so, with more it is larger (an upper bound). Counted only when some wait in the window was longer than the lock histograms' first bucket, 50 µs: a shorter one cannot be told from taking a free lock (an idle daemon showed such waits). Recorded when the wait ends. Red: something waited for the lock half the time |
+| `lock_busy` | event loop + state lock | `sum(rate(ironbgpd_state_lock_hold_seconds_sum{kind!~"grpc_read.*"}[5s])) or sum(0 * (up{job="ironbgpd"} == 1))` | text: fraction of time the lock was held for writing, by any call site |
+| `loop_hold_p99` | event loop + state lock | `histogram_quantile(0.99, sum by (le) (rate(ironbgpd_state_lock_hold_seconds_bucket{kind="event_batch"}[5s]))) or sum(0 * (up{job="ironbgpd"} == 1)) / 0` | text: p99 of a batch's lock hold, against its 10 ms bound (`MAX_BATCH_HOLD`; the first event and the flush can exceed it) |
+| `grpc_waiting` | management API (gRPC) | `(sum(rate(ironbgpd_state_lock_wait_seconds_sum{kind=~"grpc_.*"}[5s])) * (sum(rate(ironbgpd_state_lock_wait_seconds_count{kind=~"grpc_.*"}[5s])) - sum(rate(ironbgpd_state_lock_wait_seconds_bucket{kind=~"grpc_.*",le="5e-05"}[5s])) > bool 0)) or sum(0 * (up{job="ironbgpd"} == 1))` | backlog: mean number of RPCs waiting for the state lock, counted as for `lock_waiting`. Never red: nothing bounds or measures how many may wait; the API's own bounds (4 MiB requests, pages) have no metric when reached |
+| `grpc_holding` | management API | `sum(rate(ironbgpd_state_lock_hold_seconds_sum{kind=~"grpc_.*"}[5s])) or sum(0 * (up{job="ironbgpd"} == 1))` | text: fraction of time RPCs held the lock (read holds can overlap) |
+| `grpc_in` | arrow management API → state lock | `sum(rate(ironbgpd_state_lock_hold_seconds_count{kind=~"grpc_.*"}[5s])) or sum(0 * (up{job="ironbgpd"} == 1))` | lock acquisitions per second by RPCs (there is no per-RPC request rate) |
+| `queue_owed` | outbound queue (per peer, family) | `sum(ironbgpd_bgp_outbound_pending_prefixes) + sum(ironbgpd_bgp_outbound_walk_prefixes_remaining)` | backlog: prefixes owed, pending plus what the table walk has left (an estimate from the table's size). Never red: one entry per prefix, it cannot overflow and makes nothing wait |
+| `queue_pending` | outbound queue | `sum(ironbgpd_bgp_outbound_pending_prefixes)` | text: prefixes marked and not yet handed to the UPDATE channel |
+| `queue_walk_left` | outbound queue | `sum(ironbgpd_bgp_outbound_walk_prefixes_remaining)` | text: about how many prefixes the walk has left |
+| `queue_oldest` | outbound queue | `max(ironbgpd_bgp_outbound_oldest_pending_seconds)` | text: age of the oldest pending prefix |
+| `pump_bound` | pump; also "by pump" in the event loop + state lock box | `sum(rate(ironbgpd_state_lock_hold_seconds_sum{kind="outbound_pump"}[5s])) or sum(0 * (up{job="ironbgpd"} == 1))` | saturation: fraction of time the pump held the lock. The pump does one pass at a time, so while it works it is at its bound. Red: busy half the time |
+| `pump_hold_p99` | pump | `histogram_quantile(0.99, sum by (le) (rate(ironbgpd_state_lock_hold_seconds_bucket{kind="outbound_pump"}[5s]))) or sum(0 * (up{job="ironbgpd"} == 1)) / 0` | text: p99 of a pump pass's lock hold, against its 2 ms bound |
+| `pump_out` | arrow pump → UPDATE channel | `sum(rate(ironbgpd_bgp_updates_sent_total[5s])) or sum(0 * (up{job="ironbgpd"} == 1))` | UPDATEs/s handed to the session's UPDATE channel (End-of-RIB excluded) |
+| `chan_full` | per-peer UPDATE channel [16] | `sum(rate(ironbgpd_bgp_outbound_queue_full_total[5s])) or sum(0 * (up{job="ironbgpd"} == 1))` | times per second the pump found the channel full and left work owed. Grey at 0 (depth unknown), amber above; never red (see above) |
 | `sndbuf_bound` | session writer + kernel send buffer | `max(avg_over_time((pv_lab_tcp_notsent_bytes{node="speaker"} >= bool 65536)[5s:1s]))` | saturation: fraction of the 1 s samples with at least 64 KiB unsent in the kernel (`TCP_NOTSENT_LOWAT`, `link.rs`): the writer waits for the socket. Red: half the samples |
 | `sndbuf_notsent` | writer + kernel send buffer | `sum(pv_lab_tcp_notsent_bytes{node="speaker"})` | text: bytes written, not yet sent |
 | `sndbuf_sendq` | writer + kernel send buffer | `sum(pv_lab_tcp_send_queue_bytes{node="speaker"})` | text: bytes not yet acknowledged (sent or not) |

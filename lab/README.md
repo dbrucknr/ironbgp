@@ -59,7 +59,7 @@ Files:
 | `frr-block/topology.clab.yml`, `ceos-block/topology.clab.yml` | the topologies; every value can be overridden from the environment |
 | `frr-block/router/frr.conf`, `ceos-block/router/ceos.cfg` | the receiving router |
 | `*/router/controls/` | the router configurations of the negative controls |
-| `common/speaker/` | `pathvectord.toml`, `pathvectord-gr.toml` (the same with Graceful Restart; `PV_LAB_SPEAKER_CONF` selects it), and the entrypoint that addresses `eth1` first |
+| `common/speaker/` | `ironbgpd.toml`, `ironbgpd-gr.toml` (the same with Graceful Restart; `PV_LAB_SPEAKER_CONF` selects it), and the entrypoint that addresses `eth1` first |
 | `common/hosts/probe.py` | sequence-numbered UDP probe sender and sink (also a TCP listener) |
 | `common/hosts/capture.sh` | the capture sidecar |
 
@@ -234,7 +234,7 @@ from any directory in the checkout.
 Each run directory holds `run.json` (commit and dirty flag, host `uname`,
 `uptime` and CPU count, containerlab and Docker versions, the speaker image
 tag and ID, parameters, environment), `images.json` (every node's image
-reference and ID), `results.json` (schema `pathvector-lab.run/0`: every
+reference and ID), `results.json` (schema `ironbgp-lab.run/1`: every
 assertion result with its time and evidence, failures, per-cycle RPC times
 and latencies), `topology/` (the files deployed), `observations/` (the raw
 router output each assertion was decided from), `logs/` (every container),

@@ -29,7 +29,7 @@ use supervision_support::*;
 /// The session's close deadline (`CLOSE_FLUSH_TIMEOUT`, crate-private).
 const CLOSE_DEADLINE: Duration = Duration::from_secs(5);
 
-const EXPIRED: &str = "pathvector_session_close_drain_expired_total";
+const EXPIRED: &str = "ironbgp_session_close_drain_expired_total";
 
 fn deconfigured() -> NotificationMessage {
     NotificationMessage {
@@ -125,7 +125,7 @@ async fn a_drain_ends_when_the_peer_ends_the_connection() {
 }
 
 /// A peer that never ends its side: the drain gives up at the close deadline,
-/// says so in the log and in `pathvector_session_close_drain_expired_total`,
+/// says so in the log and in `ironbgp_session_close_drain_expired_total`,
 /// and drops the connection. Control: a moment before the deadline it is
 /// still draining and nothing has been counted.
 #[tokio::test(flavor = "current_thread", start_paused = true)]

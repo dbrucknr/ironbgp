@@ -28,7 +28,7 @@
 //!   [RFC4271]": deleted, with or without the bit.
 //!
 //! What a test sees of the classification is
-//! `pathvectord_bgp_sessions_terminated_total{reason}`: `notification` for a
+//! `ironbgpd_bgp_sessions_terminated_total{reason}`: `notification` for a
 //! session a received NOTIFICATION ended, `unclean` for a TCP termination.
 //! RFC 4724 §4.2 keeps the routes on a TCP termination too, so retention alone
 //! cannot tell that the NOTIFICATION branch was taken; the counter can
@@ -146,7 +146,7 @@ async fn holds(daemon: &mut Daemon) -> bool {
         .any(|route| route.prefix == *PREFIX)
 }
 
-/// `pathvectord_bgp_sessions_terminated_total` for the peer and `reason`; 0
+/// `ironbgpd_bgp_sessions_terminated_total` for the peer and `reason`; 0
 /// before the first.
 async fn terminations(daemon: &Daemon, reason: &str) -> u64 {
     let text = scrape(LOOPBACK, daemon.metrics_port)
@@ -155,7 +155,7 @@ async fn terminations(daemon: &Daemon, reason: &str) -> u64 {
     let peer = format!("peer=\"{LOOPBACK}\"");
     let reason = format!("reason=\"{reason}\"");
     text.lines()
-        .filter(|line| line.starts_with("pathvectord_bgp_sessions_terminated_total{"))
+        .filter(|line| line.starts_with("ironbgpd_bgp_sessions_terminated_total{"))
         .filter(|line| line.contains(&peer) && line.contains(&reason))
         .map(|line| {
             line.rsplit(' ')

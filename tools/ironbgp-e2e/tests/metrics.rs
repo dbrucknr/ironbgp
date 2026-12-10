@@ -28,14 +28,14 @@ fn basic_originate_params(prefix: &str) -> OriginateRouteParams {
 }
 
 /// After a session reaches Established, `/metrics` must report
-/// `pathvectord_bgp_session_up{peer="..."} 1` — proving
+/// `ironbgpd_bgp_session_up{peer="..."} 1` — proving
 /// `on_session_established` is wired into the real event loop, not just
 /// covered by unit tests.
 #[tokio::test]
 async fn session_up_gauge_reflects_established_session() {
     let h = MetricsHarness::new().await;
 
-    let expected = format!("pathvectord_bgp_session_up{{peer=\"{}\"}} 1", h.gobgp_ip);
+    let expected = format!("ironbgpd_bgp_session_up{{peer=\"{}\"}} 1", h.gobgp_ip);
     wait_for_metric(h.metrics_host_port, &expected, Duration::from_secs(10)).await;
 }
 
@@ -49,12 +49,12 @@ async fn established_counter_and_timestamp_present() {
     let peer_label = format!("peer=\"{}\"", h.gobgp_ip);
 
     assert!(
-        body.contains("pathvectord_bgp_sessions_established_total") && body.contains(&peer_label),
+        body.contains("ironbgpd_bgp_sessions_established_total") && body.contains(&peer_label),
         "established counter missing for peer {}\nfull body:\n{body}",
         h.gobgp_ip
     );
     assert!(
-        body.contains("pathvectord_bgp_session_established_timestamp_seconds"),
+        body.contains("ironbgpd_bgp_session_established_timestamp_seconds"),
         "established timestamp gauge missing\nfull body:\n{body}"
     );
 }
@@ -87,7 +87,7 @@ async fn adj_rib_in_gauge_updates_after_route_announce() {
         .expect("10.200.0.0/24 did not appear in Loc-RIB within 15 s");
 
     let expected_one = format!(
-        "pathvectord_bgp_adj_rib_in_prefixes{{peer=\"{}\"}} 1",
+        "ironbgpd_bgp_adj_rib_in_prefixes{{peer=\"{}\"}} 1",
         h.gobgp_ip
     );
     wait_for_metric(h.metrics_host_port, &expected_one, Duration::from_secs(10)).await;
@@ -95,7 +95,7 @@ async fn adj_rib_in_gauge_updates_after_route_announce() {
     let body = scrape_metrics_text(h.metrics_host_port);
     let peer_label = format!("peer=\"{}\"", h.gobgp_ip);
     assert!(
-        body.contains("pathvectord_bgp_updates_received_total") && body.contains(&peer_label),
+        body.contains("ironbgpd_bgp_updates_received_total") && body.contains(&peer_label),
         "updates_received_total counter missing for peer {}\nfull body:\n{body}",
         h.gobgp_ip
     );
@@ -117,7 +117,7 @@ async fn loc_rib_gauge_reflects_accepted_route() {
 
     wait_for_metric(
         h.metrics_host_port,
-        "pathvectord_bgp_loc_rib_prefixes{afi=\"ipv4\"} 1",
+        "ironbgpd_bgp_loc_rib_prefixes{afi=\"ipv4\"} 1",
         Duration::from_secs(10),
     )
     .await;
@@ -125,7 +125,7 @@ async fn loc_rib_gauge_reflects_accepted_route() {
 
 // ── Originated-routes gauge ──────────────────────────────────────────────────
 
-/// `pathvectord_bgp_originated_routes{afi="ipv4"}` must track the real
+/// `ironbgpd_bgp_originated_routes{afi="ipv4"}` must track the real
 /// self-originated route count as `OriginateRoute`/`WithdrawOriginatedRoute`
 /// gRPC calls land — proving `update_originated_routes` is wired into the
 /// real `origination.rs` call sites, not just correct in isolation (covered
@@ -138,7 +138,7 @@ async fn originated_routes_gauge_tracks_originate_and_withdraw() {
     // absent, per the startup pre-set in `daemon/mod.rs`.
     wait_for_metric(
         h.metrics_host_port,
-        "pathvectord_bgp_originated_routes{afi=\"ipv4\"} 0",
+        "ironbgpd_bgp_originated_routes{afi=\"ipv4\"} 0",
         Duration::from_secs(10),
     )
     .await;
@@ -150,7 +150,7 @@ async fn originated_routes_gauge_tracks_originate_and_withdraw() {
 
     wait_for_metric(
         h.metrics_host_port,
-        "pathvectord_bgp_originated_routes{afi=\"ipv4\"} 1",
+        "ironbgpd_bgp_originated_routes{afi=\"ipv4\"} 1",
         Duration::from_secs(10),
     )
     .await;
@@ -162,7 +162,7 @@ async fn originated_routes_gauge_tracks_originate_and_withdraw() {
 
     wait_for_metric(
         h.metrics_host_port,
-        "pathvectord_bgp_originated_routes{afi=\"ipv4\"} 0",
+        "ironbgpd_bgp_originated_routes{afi=\"ipv4\"} 0",
         Duration::from_secs(10),
     )
     .await;

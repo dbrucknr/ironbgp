@@ -55,7 +55,7 @@ fn dashboards_parse_and_use_the_provisioned_datasource() {
     let uid = provisioned_datasource_uid();
     let all = dashboards();
     assert!(
-        all.iter().any(|(f, _)| f == "pathvector-flow.json"),
+        all.iter().any(|(f, _)| f == "ironbgp-flow.json"),
         "{all:?}"
     );
     let mut uids = BTreeSet::new();
@@ -139,7 +139,7 @@ fn colour_fields(el: &Value, out: &mut BTreeSet<String>) {
 fn flow() -> Value {
     dashboards()
         .into_iter()
-        .find(|(f, _)| f == "pathvector-flow.json")
+        .find(|(f, _)| f == "ironbgp-flow.json")
         .unwrap()
         .1
 }

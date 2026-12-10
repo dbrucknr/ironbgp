@@ -21,7 +21,7 @@ topology:
       entrypoint: sh /lab/entrypoint.sh
       binds:
         - speaker/entrypoint.sh:/lab/entrypoint.sh:ro
-        - speaker/${PV_LAB_CASE:=multihop}.toml:/lab/pathvectord.toml:ro
+        - speaker/${PV_LAB_CASE:=multihop}.toml:/lab/ironbgpd.toml:ro
       env:
         RUST_LOG: ${PV_LAB_RUST_LOG:=ironbgpd=info,ironbgp_session=info}
 

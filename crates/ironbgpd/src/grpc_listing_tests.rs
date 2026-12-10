@@ -223,7 +223,7 @@ async fn writes_during_a_full_originated_listing_do_not_copy_the_rib() {
 // ── A page is read a chunk per hold, whatever `page_size` asks for ─────────
 //
 // The oracle is the number of holds of the read lock the call makes, counted
-// from the lock-hold histogram (`pathvectord_state_lock_hold_seconds`,
+// from the lock-hold histogram (`ironbgpd_state_lock_hold_seconds`,
 // kind `grpc_read`) that the capacity harness and the survey read. Returning
 // `r` routes a chunk per hold takes at least ⌈r / LIST_CHUNK⌉ holds for them;
 // one hold for the whole page takes one.
@@ -246,7 +246,7 @@ fn with_read_holds<T>(f: impl Future<Output = T>) -> (T, usize) {
         .into_iter()
         .filter(|(key, ..)| {
             let key = key.key();
-            key.name() == "pathvectord_state_lock_hold_seconds"
+            key.name() == "ironbgpd_state_lock_hold_seconds"
                 && key
                     .labels()
                     .any(|l| l.key() == "kind" && l.value() == "grpc_read")

@@ -30,7 +30,7 @@ are /32s from --range: by default 198.18.0.0/15 (RFC 2544, benchmarking;
 131,070 routes), or for more a larger range such as 100.64.0.0/10 (RFC 6598,
 shared address space), so nothing here names a real network.
 
-Environment: PATHVECTOR_ADDRESS (default http://clab-pv-observe-speaker:51200),
+Environment: IRONBGP_ADDRESS (default http://clab-pv-observe-speaker:51200),
 PV_OBS_CLI (default `ironbgp`), PV_OBS_PROBE_URL (default
 http://127.0.0.1:9102). Lab only.
 """
@@ -52,7 +52,7 @@ BLOCK_COMMUNITY = "64496:666"
 BLOCK_COMMUNITY_U32 = 64496 << 16 | 666
 NEXT_HOP = {4: "198.51.100.2", 6: "::"}
 
-ADDRESS = os.environ.get("PATHVECTOR_ADDRESS", "http://clab-pv-observe-speaker:51200")
+ADDRESS = os.environ.get("IRONBGP_ADDRESS", "http://clab-pv-observe-speaker:51200")
 CLI = os.environ.get("PV_OBS_CLI", "ironbgp")
 PROBE = os.environ.get("PV_OBS_PROBE_URL", "http://127.0.0.1:9102")
 
@@ -108,7 +108,7 @@ def load(args):
     routes = [{"prefix": p, "next_hop": NEXT_HOP[4], "communities": [BLOCK_COMMUNITY_U32]}
               for p in prefixes(args.count, args.range)]
     t0 = time.time()
-    n, rpcs = batched("pathvector.v1.OriginationService/OriginateRoutes", "routes", routes,
+    n, rpcs = batched("ironbgp.v1.OriginationService/OriginateRoutes", "routes", routes,
                       args.batch)
     print(f"originated {n} routes in {rpcs} requests in {time.time() - t0:.2f}s "
           "(wall, docker run included)")
@@ -116,7 +116,7 @@ def load(args):
 
 def unload(args):
     t0 = time.time()
-    n, rpcs = batched("pathvector.v1.OriginationService/WithdrawOriginatedRoutes", "prefixes",
+    n, rpcs = batched("ironbgp.v1.OriginationService/WithdrawOriginatedRoutes", "prefixes",
                       prefixes(args.count, args.range), args.batch)
     print(f"withdrew {n} routes in {rpcs} requests in {time.time() - t0:.2f}s "
           "(wall, docker run included)")
@@ -127,7 +127,7 @@ class Stop(Exception):
 
 
 def rpc(argv):
-    env = dict(os.environ, PATHVECTOR_ADDRESS=ADDRESS)
+    env = dict(os.environ, IRONBGP_ADDRESS=ADDRESS)
     t0 = time.time()
     try:
         r = subprocess.run([CLI, *argv], capture_output=True, text=True, env=env, timeout=30)

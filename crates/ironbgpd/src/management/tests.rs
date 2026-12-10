@@ -639,45 +639,45 @@ async fn every_raw_mutation(
         };
     }
     call!(
-        "/pathvector.v1.OriginationService/OriginateRoute",
+        "/ironbgp.v1.OriginationService/OriginateRoute",
         originate("192.0.2.0/24")
     );
     call!(
-        "/pathvector.v1.OriginationService/OriginateRoutes",
+        "/ironbgp.v1.OriginationService/OriginateRoutes",
         OriginateRoutesRequest {
             routes: vec![originate("192.0.2.128/25")],
         }
     );
     call!(
-        "/pathvector.v1.PolicyService/SetImportDefault",
+        "/ironbgp.v1.PolicyService/SetImportDefault",
         SetImportDefaultRequest {
             peer_address: PEER_ADDRESS.into(),
             action: PolicyAction::Reject as i32,
         }
     );
     call!(
-        "/pathvector.v1.PolicyService/SetExportDefault",
+        "/ironbgp.v1.PolicyService/SetExportDefault",
         SetExportDefaultRequest {
             peer_address: PEER_ADDRESS.into(),
             action: PolicyAction::Accept as i32,
         }
     );
     call!(
-        "/pathvector.v1.PolicyService/ClearStoredPolicy",
+        "/ironbgp.v1.PolicyService/ClearStoredPolicy",
         ClearStoredPolicyRequest {
             peer_address: PEER_ADDRESS.into(),
             direction: PolicyDirection::Import as i32,
         }
     );
     call!(
-        "/pathvector.v1.PeerService/SoftReset",
+        "/ironbgp.v1.PeerService/SoftReset",
         SoftResetRequest {
             address: PEER_ADDRESS.into(),
             afi_safi: "ipv4".into(),
         }
     );
     call!(
-        "/pathvector.v1.PeerService/StartPeer",
+        "/ironbgp.v1.PeerService/StartPeer",
         StartPeerRequest {
             address: PEER_ADDRESS.into(),
         }
@@ -685,13 +685,13 @@ async fn every_raw_mutation(
     // Not this process's ID: a caller let through is told so, and nothing
     // else in this harness has to answer.
     call!(
-        "/pathvector.v1.PeerService/CompleteReplay",
+        "/ironbgp.v1.PeerService/CompleteReplay",
         CompleteReplayRequest {
             daemon_instance_id: "another process".into(),
         }
     );
     call!(
-        "/pathvector.v1.PeerService/AddPeer",
+        "/ironbgp.v1.PeerService/AddPeer",
         AddPeerRequest {
             address: "10.0.0.9".into(),
             remote_as: 65009,
@@ -699,19 +699,19 @@ async fn every_raw_mutation(
         }
     );
     call!(
-        "/pathvector.v1.PeerService/RemovePeer",
+        "/ironbgp.v1.PeerService/RemovePeer",
         RemovePeerRequest {
             address: PEER_ADDRESS.into(),
         }
     );
     call!(
-        "/pathvector.v1.OriginationService/WithdrawOriginatedRoutes",
+        "/ironbgp.v1.OriginationService/WithdrawOriginatedRoutes",
         WithdrawOriginatedRoutesRequest {
             prefixes: vec![ORIGINATED.into()],
         }
     );
     call!(
-        "/pathvector.v1.OriginationService/WithdrawOriginatedRoute",
+        "/ironbgp.v1.OriginationService/WithdrawOriginatedRoute",
         WithdrawOriginatedRouteRequest {
             prefix: ORIGINATED.into(),
         }
@@ -777,7 +777,7 @@ async fn an_unclassified_method_is_refused_to_a_read_only_client() {
     let daemon = Daemon::mutual_tls(&pki);
     let status = raw_call(
         channel(&daemon.url, &pki, Some(&pki.viewer)),
-        "/pathvector.v1.PeerService/NotYetWritten",
+        "/ironbgp.v1.PeerService/NotYetWritten",
         (),
     )
     .await
@@ -1025,7 +1025,7 @@ fn gate_cost() {
     for _ in 0..rounds {
         let identities = super::gate::certificate_identities(std::hint::black_box(&der));
         let access = required_access(std::hint::black_box(
-            "/pathvector.v1.OriginationService/OriginateRoute",
+            "/ironbgp.v1.OriginationService/OriginateRoute",
         ));
         policy.authorize(&identities, access).unwrap();
     }

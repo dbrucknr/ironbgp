@@ -138,20 +138,20 @@ impl Ctx {
         self.bounded("get_peer", c.get_peer(addr)).await
     }
 
-    /// Cross-checks the `pathvectord_bgp_session_up` gauge against reality.
+    /// Cross-checks the `ironbgpd_bgp_session_up` gauge against reality.
     /// Returns a `METRIC DISCREPANCY` note if it disagrees with `expect_up`.
     /// Guards against GH #105: the gauge used to stay stale when the
     /// Established/Terminated event was coalesced into a batch.
     async fn session_up_cross_check(&self, i: usize, expect_up: bool) -> Res<Vec<String>> {
         let ip = self.loader_ip(i);
         let (_, snap) = self.monitor.scrape().await.map_err(|e| e.to_string())?;
-        let got = snap.value("pathvectord_bgp_session_up", &[("peer", &ip)]);
+        let got = snap.value("ironbgpd_bgp_session_up", &[("peer", &ip)]);
         let want = if expect_up { 1.0 } else { 0.0 };
         Ok(if got == Some(want) {
             Vec::new()
         } else {
             vec![format!(
-                "METRIC DISCREPANCY loader{i}: pathvectord_bgp_session_up is {got:?} but the session is {}",
+                "METRIC DISCREPANCY loader{i}: ironbgpd_bgp_session_up is {got:?} but the session is {}",
                 if expect_up { "up" } else { "down" }
             )]
         })
@@ -182,7 +182,7 @@ impl Ctx {
     /// unlike gauges that some code paths update before the work happens.
     async fn wait_daemon_quiet(&self, since: &Snapshot, quiet: Duration) -> Res<()> {
         let total = |s: &Snapshot| -> f64 {
-            s.histograms("pathvectord_state_lock_hold_seconds")
+            s.histograms("ironbgpd_state_lock_hold_seconds")
                 .iter()
                 .filter(|h| h.labels.get("kind").is_none_or(|k| k != "mrai"))
                 .map(|h| h.count)
@@ -253,14 +253,14 @@ impl Ctx {
                 let ip = l.addr.to_string();
                 format!(
                     "adj_in[{ip}]={} adj_out[{ip}]={}",
-                    fmt(snap.value("pathvectord_bgp_adj_rib_in_prefixes", &[("peer", &ip)])),
-                    fmt(snap.value("pathvectord_bgp_adj_rib_out_prefixes", &[("peer", &ip)])),
+                    fmt(snap.value("ironbgpd_bgp_adj_rib_in_prefixes", &[("peer", &ip)])),
+                    fmt(snap.value("ironbgpd_bgp_adj_rib_out_prefixes", &[("peer", &ip)])),
                 )
             })
             .collect();
         parts.push(format!(
             "loc_rib_v4={}",
-            fmt(snap.value("pathvectord_bgp_loc_rib_prefixes", &[("afi", "ipv4")]))
+            fmt(snap.value("ironbgpd_bgp_loc_rib_prefixes", &[("afi", "ipv4")]))
         ));
         parts.push(self.probe_summary());
         parts.join(", ")
@@ -348,11 +348,11 @@ impl Ctx {
                 notification: stats.notification(),
             },
             mgmt: lat,
-            lock_hold: d("pathvectord_state_lock_hold_seconds"),
-            lock_wait: d("pathvectord_state_lock_wait_seconds"),
-            batch_events: d("pathvectord_event_loop_batch_events").into_iter().next(),
-            send_blocked: d("pathvector_session_event_send_blocked_seconds"),
-            keepalive_lateness: d("pathvector_session_keepalive_lateness_seconds"),
+            lock_hold: d("ironbgpd_state_lock_hold_seconds"),
+            lock_wait: d("ironbgpd_state_lock_wait_seconds"),
+            batch_events: d("ironbgpd_event_loop_batch_events").into_iter().next(),
+            send_blocked: d("ironbgp_session_event_send_blocked_seconds"),
+            keepalive_lateness: d("ironbgp_session_keepalive_lateness_seconds"),
             peak_rss_kb: self.monitor.peak_rss_kb(w.t0, t1),
             cpu_secs: w.cpu0.zip(self.monitor.cpu_secs()).map(|(a, b)| b - a),
             notes,
@@ -409,7 +409,7 @@ pub async fn converge(ctx: &mut Ctx) -> Res<WindowReport> {
     for i in 0..ctx.loaders.len() {
         let ip = ctx.loader_ip(i);
         let kept_i = u64::from(ctx.peer_state(i).await?.prefixes_received);
-        let gauge = snap.value("pathvectord_bgp_adj_rib_in_prefixes", &[("peer", &ip)]);
+        let gauge = snap.value("ironbgpd_bgp_adj_rib_in_prefixes", &[("peer", &ip)]);
         notes.push(format!(
             "loader{i}: daemon holds {kept_i} of {} prefixes sent ({} not accepted)",
             ctx.expected_prefixes,
@@ -418,7 +418,7 @@ pub async fn converge(ctx: &mut Ctx) -> Res<WindowReport> {
         #[allow(clippy::cast_precision_loss)]
         if gauge.is_some_and(|g| (g - kept_i as f64).abs() > 0.5) {
             notes.push(format!(
-                "METRIC DISCREPANCY loader{i}: pathvectord_bgp_adj_rib_in_prefixes says {} but the daemon's own state says {kept_i}                  (gauge only refreshed for the first event of each coalesced batch)",
+                "METRIC DISCREPANCY loader{i}: ironbgpd_bgp_adj_rib_in_prefixes says {} but the daemon's own state says {kept_i}                  (gauge only refreshed for the first event of each coalesced batch)",
                 gauge.unwrap_or(0.0)
             ));
         }

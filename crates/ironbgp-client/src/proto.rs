@@ -2,7 +2,7 @@
 // Clippy lints are suppressed — this module is controlled by tonic_prost_build.
 #![allow(clippy::all, clippy::pedantic, clippy::nursery)]
 
-tonic::include_proto!("pathvector.v1");
+tonic::include_proto!("ironbgp.v1");
 
 /// Hand-written because `build.rs` turns off the derived `Debug`, which would
 /// print `md5_password`. The destructuring makes a new proto field a compile

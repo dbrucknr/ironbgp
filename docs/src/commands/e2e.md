@@ -33,20 +33,20 @@ failures. `just e2e` rebuilds for you; a bare `cargo nextest run` does not.
 `ironbgp-e2e:latest` is shared by every checkout on the machine: another
 worktree's `just e2e-images` replaces it under your run. For a result you will
 cite, or when several worktrees run e2e at once, build a uniquely tagged image
-and point the harness at it with `PATHVECTOR_E2E_DAEMON_IMAGE` (`name:tag`):
+and point the harness at it with `IRONBGP_E2E_DAEMON_IMAGE` (`name:tag`):
 
 ```sh
 tag="ironbgp-e2e-$(git rev-parse --short HEAD):latest"
 docker build --target ironbgpd -f tools/ironbgp-e2e/Dockerfile.ironbgpd -t "$tag" .
 docker image inspect --format '{{.Id}}' "$tag"      # record the image digest with the result
-PATHVECTOR_E2E_DAEMON_IMAGE="$tag" NEXTEST_RETRIES=0 \
+IRONBGP_E2E_DAEMON_IMAGE="$tag" NEXTEST_RETRIES=0 \
   cargo nextest run -p ironbgp-e2e --test originated_next_hop_receivers --no-fail-fast
 ```
 
 The variable replaces only the ironbgpd image, for harnesses started
 through testcontainers and through `docker run` alike; the peer images
-(`pathvector-gobgpd-test`, `pathvector-bird-test`, `pathvector-frr-test`, the
-`pathvector-mock-*-test` images) still come from `just e2e-images`.
+(`ironbgp-gobgpd-test`, `ironbgp-bird-test`, `ironbgp-frr-test`, the
+`ironbgp-mock-*-test` images) still come from `just e2e-images`.
 
 The same variable runs a new test against an older daemon, which is how a
 negative control is shown: build `main` (or the commit before a fix) into its

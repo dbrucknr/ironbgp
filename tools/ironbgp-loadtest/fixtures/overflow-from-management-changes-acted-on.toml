@@ -2,7 +2,7 @@
 hook = "overflow-from-management-changes-acted-on"
 issue = "#281"
 summary = "A peer stops reading while only the management API changes originated routes: 40 rounds of 100 large routes, each round withdrawing the one before, and no BGP message from anyone. It reads again well inside its SendHoldTime (480 s). The last round stays, so the table it must end with is not the one it had when it stopped. The harness first waits 46 s so that the daemon holds nothing back under MRAI."
-expected = "PR #379: a full queue never ends a session, and what is owed is not lost. The session stays up throughout, with no NOTIFICATION; the daemon's queue for the peer backs up (pathvectord_bgp_outbound_queue_full_total rises). Once it reads again it reaches the exact current table, withdrawals included, on the same session, and the daemon then reports nothing pending for it."
+expected = "PR #379: a full queue never ends a session, and what is owed is not lost. The session stays up throughout, with no NOTIFICATION; the daemon's queue for the peer backs up (ironbgpd_bgp_outbound_queue_full_total rises). Once it reads again it reaches the exact current table, withdrawals included, on the same session, and the daemon then reports nothing pending for it."
 observed = "At 4c20663, main just before PR #379: the session ended during a stall of well under a second, far short of its SendHoldTime, with NOTIFICATION 6/8 (Cease, Out of Resources) read. In this hook's earlier form, at 2c7709a before #297, the session instead stayed up with a stale route until one unrelated UPDATE reset it."
 daemon_config = """
 [daemon]

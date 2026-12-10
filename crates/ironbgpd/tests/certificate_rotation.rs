@@ -54,7 +54,7 @@ impl Daemon {
             .map(|n| format!("\"dns:{n}\""))
             .collect();
         self.write(
-            "pathvectord.toml",
+            "ironbgpd.toml",
             &format!(
                 r#"
 [daemon]
@@ -96,11 +96,11 @@ write_clients = [{names}]
     fn restart(&mut self) {
         const ATTEMPTS: usize = 3;
         self.stop();
-        let log = self.dir.path().join("pathvectord.log");
+        let log = self.dir.path().join("ironbgpd.log");
         for attempt in 1..=ATTEMPTS {
             let out = std::fs::File::create(&log).expect("daemon log");
             let process = Command::new(env!("CARGO_BIN_EXE_ironbgpd"))
-                .arg(self.dir.path().join("pathvectord.toml"))
+                .arg(self.dir.path().join("ironbgpd.toml"))
                 .env("RUST_LOG", "info")
                 .stdout(out.try_clone().expect("daemon log"))
                 .stderr(out)
@@ -133,7 +133,7 @@ write_clients = [{names}]
                 exited.contains("Address already in use") && attempt < ATTEMPTS,
                 "ironbgpd exited (start {attempt}):\n{exited}"
             );
-            let config = self.dir.path().join("pathvectord.toml");
+            let config = self.dir.path().join("ironbgpd.toml");
             let text = std::fs::read_to_string(&config).expect("config");
             let old = format!("grpc_port = {}\n", self.port);
             assert!(text.contains(&old), "{text}");

@@ -79,14 +79,14 @@ will the lab have? (Count the nodes in `lab/frr-block/topology.clab.yml`.)
 cd lab/frr-block
 export PV_LAB_SPEAKER_IMAGE=ironbgp-lab:tutorial CLAB_LABDIR_BASE=/tmp
 containerlab deploy -t topology.clab.yml
-export PATHVECTOR_ADDRESS=http://clab-pv-frr-block-speaker:51200
+export IRONBGP_ADDRESS=http://clab-pv-frr-block-speaker:51200
 ```
 
 **What you should see:** a table of six containers, all `running`:
 `capture`, `fibmon`, `router`, `sink`, `source` and `speaker`, each named
-`clab-pv-frr-block-<node>`. `PATHVECTOR_ADDRESS` points the `ironbgp`
+`clab-pv-frr-block-<node>`. `IRONBGP_ADDRESS` points the `ironbgp`
 client at the speaker's management API (port 51200 is `grpc_port` in
-[`lab/common/speaker/pathvectord.toml`](https://github.com/dbrucknr/ironbgp/blob/main/lab/common/speaker/pathvectord.toml)).
+[`lab/common/speaker/ironbgpd.toml`](https://github.com/dbrucknr/ironbgp/blob/main/lab/common/speaker/ironbgpd.toml)).
 
 The speaker container's entrypoint,
 [`lab/common/speaker/entrypoint.sh`](https://github.com/dbrucknr/ironbgp/blob/main/lab/common/speaker/entrypoint.sh),

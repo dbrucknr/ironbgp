@@ -132,7 +132,7 @@ impl DaemonState {
     /// has no IPv6 address of ours (an IPv4 session and no `[daemon]
     /// local_ipv6`, or a link-local session address) is sent no IPv6 route
     /// that needs our address as its next hop: that is logged at WARN and
-    /// shown by `pathvectord_bgp_ipv6_next_hop_missing{peer}`, so it is never
+    /// shown by `ironbgpd_bgp_ipv6_next_hop_missing{peer}`, so it is never
     /// silent. The gauge falls back to 0 when the session ends.
     pub(crate) fn report_own_next_hops(&self, peer: IpAddr, ipv6_unicast: bool) {
         let missing_v6 = ipv6_unicast && self.rib.own_next_hop_v6(&peer).is_none();

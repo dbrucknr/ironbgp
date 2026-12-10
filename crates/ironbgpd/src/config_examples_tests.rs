@@ -334,8 +334,8 @@ fn every_example_configuration_in_the_repository_loads() {
 
     for path in [
         "config.toml",
-        "tools/ironbgp-e2e/fixtures/pathvectord.toml",
-        "tools/ironbgp-e2e/fixtures/mrt-pathvectord.toml",
+        "tools/ironbgp-e2e/fixtures/ironbgpd.toml",
+        "tools/ironbgp-e2e/fixtures/mrt-ironbgpd.toml",
     ] {
         let text = read(path);
         // The whole file, with its line numbers on failure.

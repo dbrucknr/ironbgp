@@ -50,7 +50,7 @@ fn peer(octet: u8, remote_as: u32) -> PeerConfig {
 /// and the capturing test sees no output. In the child, nothing else
 /// runs.
 fn in_own_process(name: &str, body: impl FnOnce()) {
-    const CHILD: &str = "PATHVECTORD_ISOLATED_TEST";
+    const CHILD: &str = "IRONBGPD_ISOLATED_TEST";
     let module = module_path!();
     let module = module.split_once("::").map_or(module, |(_, m)| m);
     let test = format!("{module}::{name}");
@@ -243,8 +243,8 @@ async fn a_failed_write_is_an_error() {
 fn the_sidecar_is_beside_the_config_file() {
     for (config, sidecar) in [
         (
-            "/etc/pathvector/config.toml",
-            "/etc/pathvector/dynamic_peers.toml",
+            "/etc/ironbgp/config.toml",
+            "/etc/ironbgp/dynamic_peers.toml",
         ),
         ("config.toml", "dynamic_peers.toml"),
     ] {

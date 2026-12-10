@@ -131,7 +131,7 @@ async fn stderr_logger(
 #[tokio::main]
 #[allow(clippy::too_many_lines)]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let cfg_path = std::env::temp_dir().join("pathvectord-stress.toml");
+    let cfg_path = std::env::temp_dir().join("ironbgpd-stress.toml");
     std::fs::write(&cfg_path, CONFIG)?;
 
     let bin = workspace_bin("ironbgpd")?;

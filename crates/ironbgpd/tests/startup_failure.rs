@@ -39,7 +39,7 @@ fn answers_ready(port: u16) -> bool {
 /// Runs the daemon on `config` and returns its exit code, failing if it keeps
 /// running or ever reports ready on `health_port`.
 fn exit_code(dir: &Path, config: &str, health_port: Option<u16>) -> Option<i32> {
-    let path = dir.join("pathvectord.toml");
+    let path = dir.join("ironbgpd.toml");
     std::fs::write(&path, config).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_ironbgpd"))
         .arg(&path)
@@ -183,7 +183,7 @@ fn an_unwritable_route_journal_stops_startup_before_any_session() {
     let dir = tempfile::tempdir().unwrap();
     let (peer, port) = taken_port();
     peer.set_nonblocking(true).unwrap();
-    let path = dir.path().join("pathvectord.toml");
+    let path = dir.path().join("ironbgpd.toml");
     std::fs::write(&path, journal_config(dir.path(), port, free_ports(), "")).unwrap();
 
     let out = Command::new(env!("CARGO_BIN_EXE_ironbgpd"))
@@ -215,8 +215,8 @@ fn without_route_installation_no_journal_is_needed() {
     const ATTEMPTS: usize = 3;
     let dir = tempfile::tempdir().unwrap();
     let (_peer, port) = taken_port();
-    let path = dir.path().join("pathvectord.toml");
-    let log = dir.path().join("pathvectord.log");
+    let path = dir.path().join("ironbgpd.toml");
+    let log = dir.path().join("ironbgpd.log");
     for attempt in 1..=ATTEMPTS {
         let ports @ [_, _, health] = free_ports();
         let config = journal_config(dir.path(), port, ports, "fib_install = false");

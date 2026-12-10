@@ -26,7 +26,7 @@ gets its own target volume. Details and the lints that usually bite:
 [CONTRIBUTING.md, The macOS / Linux clippy split](https://github.com/dbrucknr/ironbgp/blob/main/CONTRIBUTING.md#the-macos--linux-clippy-split).
 
 ```sh
-docker volume ls --filter name=pathvector-linux-target-   # one per checkout; remove stale ones
+docker volume ls --filter name=ironbgp-linux-target-   # one per checkout; remove stale ones
 ```
 
 ## Format

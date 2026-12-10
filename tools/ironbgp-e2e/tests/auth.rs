@@ -32,7 +32,7 @@ use std::{net::IpAddr, time::Duration};
 
 use ironbgp_client::{DaemonClient, types::SessionState};
 use ironbgp_e2e::{
-    DockerNetwork, GOBGPD_IMAGE, Md5Harness, Md5InboundHarness, PATHVECTORD_IMAGE, alloc_grpc_port,
+    DockerNetwork, GOBGPD_IMAGE, Md5Harness, Md5InboundHarness, IRONBGPD_IMAGE, alloc_grpc_port,
     alloc_test_id, docker_start, wait_container_healthy, wait_for_established,
     write_daemon_config_md5, write_gobgp_config,
 };
@@ -82,7 +82,7 @@ async fn md5_key_mismatch_session_never_establishes() {
     }
     let test_id = alloc_test_id();
     let grpc_host_port = alloc_grpc_port();
-    let network_name = format!("pathvector-md5-mismatch-test-{test_id}");
+    let network_name = format!("ironbgp-md5-mismatch-test-{test_id}");
 
     // Isolated network — no subnet override needed; dynamic IPs are fine here
     // because GoBGP uses dynamic neighbors (no need to pre-configure a peer IP).
@@ -123,19 +123,19 @@ async fn md5_key_mismatch_session_never_establishes() {
     // ironbgpd configured with an MD5 key — GoBGP has none.
     // ironbgpd's kernel will sign the SYN with MD5; GoBGP's kernel will
     // drop it because no key is configured for ironbgpd's source IP.
-    let ironbgpd_config = write_daemon_config_md5(&[(gobgpd_ip, 65001)], "pathvector-only-key");
+    let ironbgpd_config = write_daemon_config_md5(&[(gobgpd_ip, 65001)], "ironbgp-only-key");
     let ironbgpd_config_path = ironbgpd_config.path().to_str().unwrap().to_owned();
 
     let _ironbgpd = docker_start(
         &format!("ironbgpd-mismatch-{test_id}"),
-        PATHVECTORD_IMAGE,
+        IRONBGPD_IMAGE,
         &network_name,
         None, // Auto-assigned IP; GoBGP uses dynamic neighbors.
         true, // CAP_NET_ADMIN required for setsockopt(TCP_MD5SIG).
         &ironbgpd_config_path,
-        "/etc/pathvectord.toml",
+        "/etc/ironbgpd.toml",
         Some(grpc_host_port),
-        Some("/etc/pathvectord.toml"),
+        Some("/etc/ironbgpd.toml"),
     );
 
     let mut client =
@@ -183,7 +183,7 @@ async fn md5_inbound_unsigned_peer_never_establishes() {
     if skip_without_native_linux_md5("md5_inbound_unsigned_peer_never_establishes") {
         return;
     }
-    let mut h = Md5InboundHarness::new("pathvector-only-key", None);
+    let mut h = Md5InboundHarness::new("ironbgp-only-key", None);
     let result = wait_for_established(&mut h.client, h.gobgp_ip, Duration::from_secs(15)).await;
     assert!(
         result.is_err(),
@@ -198,7 +198,7 @@ async fn md5_inbound_wrong_key_never_establishes() {
     if skip_without_native_linux_md5("md5_inbound_wrong_key_never_establishes") {
         return;
     }
-    let mut h = Md5InboundHarness::new("pathvector-key", Some("a-different-key"));
+    let mut h = Md5InboundHarness::new("ironbgp-key", Some("a-different-key"));
     let result = wait_for_established(&mut h.client, h.gobgp_ip, Duration::from_secs(15)).await;
     assert!(
         result.is_err(),

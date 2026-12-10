@@ -292,12 +292,12 @@ async fn idle_session_behind_a_closed_window_is_closed_after_send_hold_time() {
 /// the peer's TCP takes about 60 of them, one a second, before its window is
 /// zero; then `SendHoldTime` runs. A measurement more than a check: it takes
 /// over a minute, and the fast test above covers the same path. Set
-/// `PATHVECTOR_IDLE_ZERO_WINDOW_LIMIT_SECS` to wait longer (to measure an
+/// `IRONBGP_IDLE_ZERO_WINDOW_LIMIT_SECS` to wait longer (to measure an
 /// unfixed build).
 #[tokio::test]
 #[ignore = "a measurement: takes over a minute"]
 async fn keepalive_only_session_behind_a_closed_window_is_closed() {
-    let limit = std::env::var("PATHVECTOR_IDLE_ZERO_WINDOW_LIMIT_SECS")
+    let limit = std::env::var("IRONBGP_IDLE_ZERO_WINDOW_LIMIT_SECS")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(120);
@@ -418,12 +418,12 @@ async fn slow_peer_that_keeps_reading_is_not_disconnected() {
 /// reads `r` bytes a second completes a message of `L` bytes about every
 /// `L / r` seconds, so with 4 KB UPDATEs and a 4 s `SendHoldTime` the
 /// predicted boundary is about 1 KB/s. Prints, for each read rate in
-/// `PATHVECTOR_SLOW_READ_RATES` (bytes per second, comma separated), whether
+/// `IRONBGP_SLOW_READ_RATES` (bytes per second, comma separated), whether
 /// and when the session closed within ten `SendHoldTime`s.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "a measurement: prints the slow-reader boundary"]
 async fn slow_reader_boundary() {
-    let rates: Vec<usize> = std::env::var("PATHVECTOR_SLOW_READ_RATES")
+    let rates: Vec<usize> = std::env::var("IRONBGP_SLOW_READ_RATES")
         .unwrap_or_else(|_| "8192,4096,2048,1536,1024,768,512,256".into())
         .split(',')
         .map(|r| r.trim().parse().unwrap())

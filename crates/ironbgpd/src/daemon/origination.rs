@@ -276,7 +276,7 @@ mod tests {
 
     fn originated_routes_gauge<'a>(snap: &'a MetricsSnapshot, afi: &str) -> Option<&'a DebugValue> {
         snap.get(&(
-            "pathvectord_bgp_originated_routes".to_string(),
+            "ironbgpd_bgp_originated_routes".to_string(),
             vec![("afi".to_string(), afi.to_string())],
         ))
     }

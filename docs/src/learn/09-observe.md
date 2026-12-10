@@ -125,16 +125,16 @@ to learn first, with the function that sets each:
 
 | Metric | Set by | Read it as |
 |---|---|---|
-| `pathvectord_health_ready` | `fn publish_health` | 1 while `/readyz` would say 200 |
-| `pathvectord_health_unmet_requirement{reason}`, `pathvectord_health_degraded{reason}` | `fn publish_health` | 1 while that red / amber light is on |
-| `pathvectord_bgp_session_up{peer}` | `fn on_session_established`, `fn on_session_terminated` | 1 while the session is Established |
-| `pathvectord_bgp_sessions_terminated_total{peer,reason}` | `fn on_session_terminated` | how sessions ended; `reason` is one of `unclean`, `notification`, `notification_sent`, `operator_stop`, `send_hold_timer_expired` (`fn termination_reason_label`) |
-| `pathvectord_bgp_originated_routes{afi}` | `fn update_originated_routes` | routes the API has asked this daemon to originate |
-| `pathvectord_bgp_loc_rib_prefixes{afi}` | `fn set_loc_rib_sizes` | best routes held, per address family |
-| `pathvectord_bgp_adj_rib_out_prefixes{peer}` | `fn set_adj_rib_out` | routes in that peer's outbox |
-| `pathvectord_bgp_outbound_pending_prefixes`, `pathvectord_bgp_outbound_oldest_pending_seconds` | `fn set_outbound_pending` | routes owed to a peer and not yet queued, and how long the oldest has waited |
-| `pathvectord_sessions_held`, `pathvectord_replay_incomplete` | `fn set_sessions_held`, `fn set_replay_incomplete` | the replay hold is on; `CompleteReplay` has not come yet. Both exist only when `replay_timeout` is set |
-| `pathvector_session_close_drain_expired_total` | the session crate | a stop wrote its NOTIFICATION but could not confirm the peer read it (chapter 7) |
+| `ironbgpd_health_ready` | `fn publish_health` | 1 while `/readyz` would say 200 |
+| `ironbgpd_health_unmet_requirement{reason}`, `ironbgpd_health_degraded{reason}` | `fn publish_health` | 1 while that red / amber light is on |
+| `ironbgpd_bgp_session_up{peer}` | `fn on_session_established`, `fn on_session_terminated` | 1 while the session is Established |
+| `ironbgpd_bgp_sessions_terminated_total{peer,reason}` | `fn on_session_terminated` | how sessions ended; `reason` is one of `unclean`, `notification`, `notification_sent`, `operator_stop`, `send_hold_timer_expired` (`fn termination_reason_label`) |
+| `ironbgpd_bgp_originated_routes{afi}` | `fn update_originated_routes` | routes the API has asked this daemon to originate |
+| `ironbgpd_bgp_loc_rib_prefixes{afi}` | `fn set_loc_rib_sizes` | best routes held, per address family |
+| `ironbgpd_bgp_adj_rib_out_prefixes{peer}` | `fn set_adj_rib_out` | routes in that peer's outbox |
+| `ironbgpd_bgp_outbound_pending_prefixes`, `ironbgpd_bgp_outbound_oldest_pending_seconds` | `fn set_outbound_pending` | routes owed to a peer and not yet queued, and how long the oldest has waited |
+| `ironbgpd_sessions_held`, `ironbgpd_replay_incomplete` | `fn set_sessions_held`, `fn set_replay_incomplete` | the replay hold is on; `CompleteReplay` has not come yet. Both exist only when `replay_timeout` is set |
+| `ironbgp_session_close_drain_expired_total` | the session crate | a stop wrote its NOTIFICATION but could not confirm the peer read it (chapter 7) |
 
 `on_session_terminated` also zeroes the peer's Adj-RIB-In and Adj-RIB-Out
 gauges, so a down session does not show yesterday's counts. The full list
@@ -177,7 +177,7 @@ crashed, was killed, or lost a required task.
 ## The CLI: look out of the window
 
 `ironbgp` talks to the daemon's gRPC management API, at
-`http://127.0.0.1:50051` unless `--address` or `PATHVECTOR_ADDRESS` says
+`http://127.0.0.1:50051` unless `--address` or `IRONBGP_ADDRESS` says
 otherwise. Its commands, from `ironbgp --help`:
 
 ```text
@@ -219,16 +219,16 @@ The ones you will use most:
 |---|---|---|
 | `/livez` refuses or the process is gone | your service manager's record of the exit status; the last log lines | 1 = a failure or an incomplete stop; 3 = a `withdraw` stop that could not confirm a peer read its NOTIFICATION ([chapter 7](07-restart.md)) |
 | `/readyz` is 503 | the `not_ready` list in its JSON | [reason codes](../deploy/health.md#reason-codes-you-are-most-likely-to-see) |
-| Ready, but no route reaches the router | `ironbgp peer list`: is the session `Established`? | `pathvectord_sessions_held`: is the daemon waiting for `CompleteReplay`? |
+| Ready, but no route reaches the router | `ironbgp peer list`: is the session `Established`? | `ironbgpd_sessions_held`: is the daemon waiting for `CompleteReplay`? |
 | Session Established, `ADV` is 0 | export policy (`export_default`; eBGP rejects by default, RFC 8212) | [chapter 5](05-outbound.md) |
 | `ADV` counts the route, the router doesn't have it | the **router**: its import policy and its own counters | [tutorial: Deny the route with policy](../tutorials/containerlab/index.md#deny-the-route-with-policy) |
-| A peer flaps | `pathvectord_bgp_sessions_terminated_total` by `reason`; `session down` log lines | [Troubleshooting](../deploy/troubleshooting.md) |
-| Routes owed to a peer pile up | `pathvectord_bgp_outbound_oldest_pending_seconds` | [the flow model](../how/flow-model.md#how-to-find-a-blockage) |
+| A peer flaps | `ironbgpd_bgp_sessions_terminated_total` by `reason`; `session down` log lines | [Troubleshooting](../deploy/troubleshooting.md) |
+| Routes owed to a peer pile up | `ironbgpd_bgp_outbound_oldest_pending_seconds` | [the flow model](../how/flow-model.md#how-to-find-a-blockage) |
 
 ## Exercises
 
 These run on your own machine, with no router. Make a scratch directory and
-put this file in it as `pathvectord.toml`. The peer address is a
+put this file in it as `ironbgpd.toml`. The peer address is a
 documentation address that will never answer, so the session stays down: that
 is the point.
 
@@ -255,8 +255,8 @@ Check the file, then start the daemon in one terminal (from the repository
 root, or adjust the paths):
 
 ```sh
-./target/debug/ironbgpd check pathvectord.toml
-NO_COLOR=1 RUST_LOG=info ./target/debug/ironbgpd pathvectord.toml
+./target/debug/ironbgpd check ironbgpd.toml
+NO_COLOR=1 RUST_LOG=info ./target/debug/ironbgpd ironbgpd.toml
 ```
 
 **Predict:** the peer can never connect. What will `/readyz` say? What will
@@ -265,31 +265,31 @@ NO_COLOR=1 RUST_LOG=info ./target/debug/ironbgpd pathvectord.toml
 ```sh
 curl -s http://127.0.0.1:9180/readyz; echo
 ./target/debug/ironbgp peer list
-curl -s http://127.0.0.1:9179/metrics | grep -E '^pathvectord_(health_ready|bgp_session_up)'
+curl -s http://127.0.0.1:9179/metrics | grep -E '^ironbgpd_(health_ready|bgp_session_up)'
 ```
 
 <details><summary>Answer</summary>
 
-`check` prints `pathvectord.toml: ok (1 peer, 0 warnings)`. Then:
+`check` prints `ironbgpd.toml: ok (1 peer, 0 warnings)`. Then:
 
 ```text
 {"status":"ok","live":true,"ready":true,"failed":[],"not_ready":[],"degraded":[]}
 ADDRESS           REMOTE-AS  TYPE  STATE          UPTIME   RCV  ACC  ADV
 192.0.2.2             64497  —     Idle                —     0    0    0
-pathvectord_health_ready 1
-pathvectord_bgp_session_up{peer="192.0.2.2"} 0
+ironbgpd_health_ready 1
+ironbgpd_bgp_session_up{peer="192.0.2.2"} 0
 ```
 
 Ready, with its only session down. That is by design: `fn report` in
 `supervision/health.rs` has no input about peers. If you alerted only on
 `/readyz`, you would never learn the session is down; alert on
-`pathvectord_bgp_session_up == 0` as well.
+`ironbgpd_bgp_session_up == 0` as well.
 
 The same holds while the daemon waits for a controller. Add
 `replay_timeout = 30` under `[daemon]` and start it again: the log says
 `holding BGP sessions: none is dialled or accepted until CompleteReplay or
 the replay timeout`, `/readyz` still answers `"status":"ok"`, and the metrics
-show `pathvectord_sessions_held 1` and `pathvectord_replay_incomplete 1`.
+show `ironbgpd_sessions_held 1` and `ironbgpd_replay_incomplete 1`.
 
 </details>
 
@@ -299,7 +299,7 @@ With the daemon still running, originate a route and read two gauges:
 
 ```sh
 ./target/debug/ironbgp route originate 203.0.113.10/32 --next-hop 192.0.2.1 --community 64496:666
-curl -s http://127.0.0.1:9179/metrics | grep -E '^pathvectord_bgp_(originated_routes|adj_rib_out_prefixes)'
+curl -s http://127.0.0.1:9179/metrics | grep -E '^ironbgpd_bgp_(originated_routes|adj_rib_out_prefixes)'
 ```
 
 **Predict** each value before you run it.
@@ -310,9 +310,9 @@ curl -s http://127.0.0.1:9179/metrics | grep -E '^pathvectord_bgp_(originated_ro
 Originated with next hop 192.0.2.1.
   no established peer has the route yet
 note: ephemeral, lost when ironbgpd restarts
-pathvectord_bgp_originated_routes{afi="ipv4"} 1
-pathvectord_bgp_originated_routes{afi="ipv6"} 0
-pathvectord_bgp_adj_rib_out_prefixes{peer="192.0.2.2"} 0
+ironbgpd_bgp_originated_routes{afi="ipv4"} 1
+ironbgpd_bgp_originated_routes{afi="ipv6"} 0
+ironbgpd_bgp_adj_rib_out_prefixes{peer="192.0.2.2"} 0
 ```
 
 The daemon accepted the route (`originated_routes` is 1, and it is in the

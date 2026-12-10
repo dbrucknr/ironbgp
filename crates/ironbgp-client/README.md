@@ -19,7 +19,7 @@ Changes between versions, and how to upgrade from 0.1, are in
 
 ## What does this crate do?
 
-`ironbgpd` exposes five gRPC services in `proto/pathvector/v1/management.proto`:
+`ironbgpd` exposes five gRPC services in `proto/ironbgp/v1/management.proto`:
 `PeerService`, `RibService`, `PolicyService`, `OriginationService` and `RpkiService`.
 There is no separate watch service: `WatchPeers` and `WatchRoutes` are streaming calls of
 the Peer and RIB services. This crate wraps those services in a typed, async Rust API so you never have to write Protobuf

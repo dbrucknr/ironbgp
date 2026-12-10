@@ -29,7 +29,7 @@ community, discard next hop) plus a gNMI server.
 
 | Source | How | Rate | Why |
 |---|---|---|---|
-| ironbgpd's own metrics (`pathvectord_*`) | Prometheus scrape | 1 s | aggregates (gauges, counters, histograms) need no timestamps of their own; no daemon change |
+| ironbgpd's own metrics (`ironbgpd_*`) | Prometheus scrape | 1 s | aggregates (gauges, counters, histograms) need no timestamps of their own; no daemon change |
 | ironbgpd process, threads, BGP socket; host CPU/load/memory | `hosts/procmon.py` sidecar in the speaker's netns, scraped | 1 s | see [Why a sidecar](#why-a-sidecar-and-not-node-exporter) |
 | EOS agents (Bgp-main, IpRib, FibServices, KernelFib, Sysdb) at 1 s; router's BGP socket | the same script in the router's netns (`routermon`), scraped | 1 s | EOS refreshes its own process telemetry only every 30 s |
 | block and unblock latency | `ironbgp-lab probe-exporter` on the host, from the sender's and sink's logs, scraped | 1 s | judged as a run's report judges them, on the same clock and timeline |
@@ -303,7 +303,7 @@ The snapshot keeps the gNMI samples with the router's timestamps.
 
 ## The dashboards
 
-**The flow diagram**, `grafana/dashboards/pathvector-flow.json`
+**The flow diagram**, `grafana/dashboards/ironbgp-flow.json`
 (<http://127.0.0.1:3000/d/pv-observe-flow>), draws the chain of stages of
 [the flow model](../../docs/src/how/flow-model.md) live, each stage coloured by
 how long it was at its bound and each arrow labelled with its rate.
@@ -313,7 +313,7 @@ and arrow to its metric and query. `tools/ironbgp-lab/tests/observe_dashboards.r
 datasource, that the canvas reads only fields its own queries produce, and
 that FLOW-DIAGRAM.md lists each of those queries verbatim.
 
-**Daemon, host and router**, `grafana/dashboards/pathvector-lab.json`, provisioned read-only with the
+**Daemon, host and router**, `grafana/dashboards/ironbgp-lab.json`, provisioned read-only with the
 Prometheus datasource (`grafana/provisioning/`). Every panel has a
 description in Grafana; in short:
 
@@ -321,12 +321,12 @@ description in Grafana; in short:
 |---|---|---|
 | Block and unblock latency, p50/p99 over 30 s | the latency histograms; dots are each cycle's latest value | probe exporter |
 | Cycles and failures in the time range | blocks marked, marks judged unresolved, control probes lost, target probes delivered after a block (probe.rs `block_window`), late receipts, late marks, marks pending, the sink log's lag, exporter not ready, marks.log read failures, log read failures, marks not kept, bad log lines, HTTP errors (all but the first must be 0, or near it) | probe exporter |
-| Outbound pending prefixes and oldest pending | `pathvectord_bgp_outbound_pending_prefixes`, `..._oldest_pending_seconds` | ironbgpd |
-| UPDATEs per second | rate of `pathvectord_bgp_updates_{sent,received}_total` | ironbgpd |
-| State lock wait / hold, p99 by call site | `pathvectord_state_lock_{wait,hold}_seconds` | ironbgpd |
+| Outbound pending prefixes and oldest pending | `ironbgpd_bgp_outbound_pending_prefixes`, `..._oldest_pending_seconds` | ironbgpd |
+| UPDATEs per second | rate of `ironbgpd_bgp_updates_{sent,received}_total` | ironbgpd |
+| State lock wait / hold, p99 by call site | `ironbgpd_state_lock_{wait,hold}_seconds` | ironbgpd |
 | ironbgpd CPU and RSS | user/system CPU (cores), resident set | procmon |
 | ironbgpd CPU by thread name | per-thread CPU, summed by name | procmon |
-| Routes: originated, advertised | `pathvectord_bgp_originated_routes`, `..._adj_rib_out_prefixes` | ironbgpd |
+| Routes: originated, advertised | `ironbgpd_bgp_originated_routes`, `..._adj_rib_out_prefixes` | ironbgpd |
 | BGP socket queues (both ends) | Send-Q, notsent, Recv-Q of the session's socket at the speaker and at the router | procmon, routermon |
 | Session up | ironbgpd's `session_up` and the router's session-state == Established | ironbgpd, gNMI |
 | Router: prefixes from the speaker | received, pre-policy, installed per family | gNMI on-change |
@@ -377,7 +377,7 @@ p99: it is the largest of the 40.
   router-side signals.
 - Only cEOS: there is no FRR variant (FRR has no gNMI server; its telemetry
   would be a different collector).
-- `pathvectord_bgp_adj_rib_out_prefixes` stayed 0 while 3000 originated
+- `ironbgpd_bgp_adj_rib_out_prefixes` stayed 0 while 3000 originated
   routes were advertised to the router (the router counted 3000 received):
   the gauge appears to be refreshed only on paths that originating over gRPC
   does not take. Recorded here; the daemon is unchanged by this lab.

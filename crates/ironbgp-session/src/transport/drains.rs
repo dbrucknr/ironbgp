@@ -169,7 +169,7 @@ async fn drain<T: BgpTransport>(
              whatever the peer sends after the close has it reset"
         );
         metrics::counter!(
-            "pathvector_session_close_drain_expired_total",
+            "ironbgp_session_close_drain_expired_total",
             "peer" => peer.ip().to_string()
         )
         .increment(1);

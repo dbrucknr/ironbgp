@@ -24,7 +24,7 @@ pub const ATTEMPTS: u32 = 32;
 /// Sets the first subnet tried, as an index into the pool, instead of a
 /// random one. For tests of this module, which make several processes start
 /// from the same subnet.
-pub const START_VARIABLE: &str = "PATHVECTOR_E2E_SUBNET_START";
+pub const START_VARIABLE: &str = "IRONBGP_E2E_SUBNET_START";
 
 /// A set of subnets that test networks are created on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -52,7 +52,7 @@ pub(super) fn bird_gr_lines(args: &Args, i: usize) -> String {
 fn holds_of(text: &str, kind: &str) -> f64 {
     super::prom_value(
         &parse_prom(text),
-        "pathvectord_state_lock_hold_seconds_count",
+        "ironbgpd_state_lock_hold_seconds_count",
         &[("kind", kind)],
     )
     .unwrap_or(0.0)

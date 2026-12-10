@@ -686,7 +686,7 @@ bridge directly, which is what allows the handshake to complete on macOS.
   ┌── Docker bridge network (per-test) ──────────────────▼──▼────┐
   │                                                               │
   │  gobgpd container              ironbgpd container             │
-  │  image: pathvector-gobgpd-test image: ironbgp-e2e             │
+  │  image: ironbgp-gobgpd-test image: ironbgp-e2e             │
   │                                                               │
   │    ◄────── BGP session (port 179, container-to-container) ──► │
   │                                                               │
@@ -696,16 +696,16 @@ bridge directly, which is what allows the handshake to complete on macOS.
 Each `Harness::new()` creates a fresh `docker network create` with a unique name, removed
 on `Drop`, giving complete isolation between tests. The harness calls `docker inspect`
 to obtain the `gobgpd` container's bridge IP (required because `PeerConfig.address` is
-`Ipv4Addr`, not a hostname), then writes a per-test `pathvectord.toml` bind-mounted into
+`Ipv4Addr`, not a hostname), then writes a per-test `ironbgpd.toml` bind-mounted into
 the `ironbgpd` container. Routes are injected via `docker exec <id> gobgp global rib add`.
 
 ### Docker images
 
 | Image | Built from | Purpose |
 |---|---|---|
-| `pathvector-gobgpd-test:latest` | `tools/ironbgp-e2e/Dockerfile` | GoBGP 4.12.0 on Alpine; includes `gobgp` CLI |
-| `pathvector-bird-test:latest` | `tools/ironbgp-e2e/Dockerfile.bird` | BIRD 3.4.1, built from the release tarball; includes `birdc` |
-| `pathvector-frr-test:latest` | `tools/ironbgp-e2e/Dockerfile.frr` | FRR 10.7.1, FRR's official image with `bgpd` enabled; includes `vtysh` |
+| `ironbgp-gobgpd-test:latest` | `tools/ironbgp-e2e/Dockerfile` | GoBGP 4.12.0 on Alpine; includes `gobgp` CLI |
+| `ironbgp-bird-test:latest` | `tools/ironbgp-e2e/Dockerfile.bird` | BIRD 3.4.1, built from the release tarball; includes `birdc` |
+| `ironbgp-frr-test:latest` | `tools/ironbgp-e2e/Dockerfile.frr` | FRR 10.7.1, FRR's official image with `bgpd` enabled; includes `vtysh` |
 | `ironbgp-e2e:latest` | `tools/ironbgp-e2e/Dockerfile.ironbgpd` | Multi-stage Rust build; debian:bookworm-slim runtime |
 
 All are Linux/arm64 on Apple Silicon and Linux/amd64 on x86 CI runners. The GoBGP
@@ -836,7 +836,7 @@ ironbgpd and three routers of one kind share a subnet; one router preserves orig
 hops, one rewrites, one becomes a peer only later (`ironbgp_e2e::receiving_next_hop`). Each
 check reads the `NEXT_HOP` from the router's own BGP table, and asks the router's log whether a
 withheld prefix was ever received. Results are recorded in `PRODUCTION_READINESS.md`. Set
-`PATHVECTOR_E2E_DAEMON_IMAGE` to run them against another ironbgpd image.
+`IRONBGP_E2E_DAEMON_IMAGE` to run them against another ironbgpd image.
 
 | Test | Rule | What it proves |
 |---|---|---|

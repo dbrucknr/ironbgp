@@ -76,31 +76,31 @@ name every peer: firewall any wider address
 ([Where `/metrics` listens](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#where-metrics-listens)).
 
 ```sh
-curl -s http://127.0.0.1:9179/metrics | grep '^pathvectord_'
+curl -s http://127.0.0.1:9179/metrics | grep '^ironbgpd_'
 ```
 
 The ones to graph first:
 
 | Metric | Labels | Read it as |
 |---|---|---|
-| `pathvectord_health_ready` | — | 1 while `/readyz` would answer 200 |
-| `pathvectord_health_unmet_requirement` | `reason` | 1 while that requirement is unmet |
-| `pathvectord_health_degraded` | `reason` | 1 while that optional impairment holds |
-| `pathvectord_bgp_session_up` | `peer` | 1 while Established |
-| `pathvectord_bgp_sessions_terminated_total` | `peer`, `reason` | why sessions ended: `unclean`, `notification` (the peer sent one), `notification_sent`, `operator_stop`, `send_hold_timer_expired` |
-| `pathvectord_bgp_adj_rib_in_prefixes` / `_adj_rib_out_prefixes` | `peer` | routes received from / sent to each peer |
-| `pathvectord_bgp_loc_rib_prefixes`, `pathvectord_bgp_originated_routes` | `afi` | best routes; routes this daemon originates |
-| `pathvectord_bgp_outbound_pending_prefixes`, `pathvectord_bgp_outbound_oldest_pending_seconds` | `peer`, `afi` | routes owed to a peer and not yet queued, and how long the oldest has waited |
-| `pathvectord_bgp_initial_export_seconds` | `peer`, `afi` | Established to [End-of-RIB](../glossary.md#end-of-rib) sent: how long a full send took |
-| `pathvectord_bgp_fib_routes_installed`, `_uninstalled`, `_blocked` | `afi` | kernel state; uninstalled routes are still advertised |
-| `pathvectord_bgp_fib_journal_failing` | — | 1 while the journal cannot be written |
-| `pathvectord_bgp_fib_write_failures_total` | `afi`, `op` | kernel writes that failed |
-| `pathvectord_sessions_held`, `pathvectord_replay_timeouts_total` | — | the replay hold is on; the hold ended by timeout instead of `CompleteReplay` |
-| `pathvectord_replay_incomplete`, `pathvectord_replay_incomplete_seconds` | — | 1 until the controller calls `CompleteReplay`, and for how long: [End-of-RIB](../glossary.md#end-of-rib) is withheld meanwhile, also after the timeout has started the sessions |
-| `pathvectord_sidecar_write_failures_total` | — | API changes in effect but not saved |
-| `pathvectord_rpki_answer_records`, `pathvectord_rpki_answer_records_limit` | — | the most records one RTR answer has carried since start, and the most it may (`max_answer_records`); past it an answer is refused |
-| `pathvectord_task_failures_total` | `task` | long-lived tasks lost |
-| `pathvectord_state_lock_hold_seconds`, `pathvectord_state_lock_wait_seconds` | `kind` | histograms of how long the routing state was held and waited for |
+| `ironbgpd_health_ready` | — | 1 while `/readyz` would answer 200 |
+| `ironbgpd_health_unmet_requirement` | `reason` | 1 while that requirement is unmet |
+| `ironbgpd_health_degraded` | `reason` | 1 while that optional impairment holds |
+| `ironbgpd_bgp_session_up` | `peer` | 1 while Established |
+| `ironbgpd_bgp_sessions_terminated_total` | `peer`, `reason` | why sessions ended: `unclean`, `notification` (the peer sent one), `notification_sent`, `operator_stop`, `send_hold_timer_expired` |
+| `ironbgpd_bgp_adj_rib_in_prefixes` / `_adj_rib_out_prefixes` | `peer` | routes received from / sent to each peer |
+| `ironbgpd_bgp_loc_rib_prefixes`, `ironbgpd_bgp_originated_routes` | `afi` | best routes; routes this daemon originates |
+| `ironbgpd_bgp_outbound_pending_prefixes`, `ironbgpd_bgp_outbound_oldest_pending_seconds` | `peer`, `afi` | routes owed to a peer and not yet queued, and how long the oldest has waited |
+| `ironbgpd_bgp_initial_export_seconds` | `peer`, `afi` | Established to [End-of-RIB](../glossary.md#end-of-rib) sent: how long a full send took |
+| `ironbgpd_bgp_fib_routes_installed`, `_uninstalled`, `_blocked` | `afi` | kernel state; uninstalled routes are still advertised |
+| `ironbgpd_bgp_fib_journal_failing` | — | 1 while the journal cannot be written |
+| `ironbgpd_bgp_fib_write_failures_total` | `afi`, `op` | kernel writes that failed |
+| `ironbgpd_sessions_held`, `ironbgpd_replay_timeouts_total` | — | the replay hold is on; the hold ended by timeout instead of `CompleteReplay` |
+| `ironbgpd_replay_incomplete`, `ironbgpd_replay_incomplete_seconds` | — | 1 until the controller calls `CompleteReplay`, and for how long: [End-of-RIB](../glossary.md#end-of-rib) is withheld meanwhile, also after the timeout has started the sessions |
+| `ironbgpd_sidecar_write_failures_total` | — | API changes in effect but not saved |
+| `ironbgpd_rpki_answer_records`, `ironbgpd_rpki_answer_records_limit` | — | the most records one RTR answer has carried since start, and the most it may (`max_answer_records`); past it an answer is refused |
+| `ironbgpd_task_failures_total` | `task` | long-lived tasks lost |
+| `ironbgpd_state_lock_hold_seconds`, `ironbgpd_state_lock_wait_seconds` | `kind` | histograms of how long the routing state was held and waited for |
 
 A peer's series exist from the moment it is configured (the session gauges
 start at zero), and are zeroed, not removed, when a peer is removed.
@@ -109,40 +109,40 @@ start at zero), and are zeroed, not removed, when a peer is removed.
 
 ```promql
 # Not ready (page)
-pathvectord_health_ready == 0
+ironbgpd_health_ready == 0
 
 # Which requirement, and which impairment
-pathvectord_health_unmet_requirement == 1
-pathvectord_health_degraded == 1
+ironbgpd_health_unmet_requirement == 1
+ironbgpd_health_degraded == 1
 
 # A session is down
-pathvectord_bgp_session_up == 0
+ironbgpd_bgp_session_up == 0
 
 # Sessions flapping
-increase(pathvectord_bgp_sessions_terminated_total[15m]) > 3
+increase(ironbgpd_bgp_sessions_terminated_total[15m]) > 3
 
 # The kernel is frozen: changes cannot be recorded (treat as a forwarding fault)
-pathvectord_bgp_fib_journal_failing == 1
+ironbgpd_bgp_fib_journal_failing == 1
 
 # Kernel writes failing
-rate(pathvectord_bgp_fib_write_failures_total[5m]) > 0
+rate(ironbgpd_bgp_fib_write_failures_total[5m]) > 0
 
 # A peer is owed routes that have waited too long
-pathvectord_bgp_outbound_oldest_pending_seconds > 5
+ironbgpd_bgp_outbound_oldest_pending_seconds > 5
 
 # Sessions started without the controller's replay
-increase(pathvectord_replay_timeouts_total[1h]) > 0
+increase(ironbgpd_replay_timeouts_total[1h]) > 0
 
 # End-of-RIB still withheld long after the sessions started: the controller
 # has not called CompleteReplay (peers keep stale routes until it does)
-pathvectord_replay_incomplete == 1 and pathvectord_sessions_held == 0
+ironbgpd_replay_incomplete == 1 and ironbgpd_sessions_held == 0
 
 # API changes not saved: a restart would undo them
-increase(pathvectord_sidecar_write_failures_total[1h]) > 0
+increase(ironbgpd_sidecar_write_failures_total[1h]) > 0
 
 # The RTR cache's answers have come within a quarter of max_answer_records:
 # raise it before one is refused (ADR-077)
-pathvectord_rpki_answer_records / pathvectord_rpki_answer_records_limit >= 0.75
+ironbgpd_rpki_answer_records / ironbgpd_rpki_answer_records_limit >= 0.75
 ```
 
 The thresholds are starting points, not tested recommendations. Also alert on
@@ -197,7 +197,7 @@ once it has read the NOTIFICATION, until 250 ms before `shutdown_deadline`. A
 peer that has not by then may not have read it, and a Graceful Restart peer that
 sees the connection reset instead keeps our routes as stale until its restart
 timer ends. The daemon logs `close drain expired, NOTIFICATION delivery not
-confirmed` and counts `pathvector_session_close_drain_expired_total`. A router
+confirmed` and counts `ironbgp_session_close_drain_expired_total`. A router
 busy with a large table can take seconds to read a Cease: give it a
 `shutdown_deadline` that covers it, and keep the service manager's stop timeout
 (systemd `TimeoutStopSec`, a container runtime's stop timeout) above that.

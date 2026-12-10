@@ -1565,7 +1565,7 @@ pub(super) fn process_update(
     // `rejected` counts announcements dropped *before* classification (an
     // `IngressDrop`). `import_v4` counts classification outcomes; only its
     // `rejected` (import policy) feeds
-    // `pathvectord_bgp_import_policy_rejected_total` — an authorized or denied
+    // `ironbgpd_bgp_import_policy_rejected_total` — an authorized or denied
     // BLACKHOLE request is never an import-policy rejection. The log line
     // reports the sum of the ingress and policy rejections.
     let mut rejected = 0usize;

@@ -499,14 +499,14 @@ impl Harness {
         (state.session_state, state.prefixes_advertised)
     }
 
-    /// `pathvectord_bgp_sessions_terminated_total` for `peer`, by reason.
+    /// `ironbgpd_bgp_sessions_terminated_total` for `peer`, by reason.
     fn terminated(&self, peer: IpAddr) -> Vec<(String, u64)> {
-        self.counters("pathvectord_bgp_sessions_terminated_total", peer)
+        self.counters("ironbgpd_bgp_sessions_terminated_total", peer)
     }
 
-    /// `pathvectord_bgp_sessions_established_total` for `peer`.
+    /// `ironbgpd_bgp_sessions_established_total` for `peer`.
     fn established(&self, peer: IpAddr) -> u64 {
-        self.counters("pathvectord_bgp_sessions_established_total", peer)
+        self.counters("ironbgpd_bgp_sessions_established_total", peer)
             .iter()
             .map(|(_, n)| n)
             .sum()

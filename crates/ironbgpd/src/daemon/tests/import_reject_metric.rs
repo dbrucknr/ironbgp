@@ -1,10 +1,10 @@
 use super::*;
 
-// ── pathvectord_bgp_import_policy_rejected_total (Gap 3) ─────────────────
+// ── ironbgpd_bgp_import_policy_rejected_total (Gap 3) ─────────────────
 
 fn import_reject_counter<'a>(snap: &'a MetricsSnapshot, peer_ip: &str) -> Option<&'a DebugValue> {
     snap.get(&(
-        "pathvectord_bgp_import_policy_rejected_total".to_string(),
+        "ironbgpd_bgp_import_policy_rejected_total".to_string(),
         vec![("peer".to_string(), peer_ip.to_string())],
     ))
 }
