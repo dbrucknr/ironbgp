@@ -18,7 +18,7 @@ edit-url-template = "https://github.com/dbrucknr/ironbgp/edit/main/docs/{path}"
 no-section-label = true
 # Published at https://dbrucknr.github.io/ironbgp/ (docs-pages.yml). The
 # 404 page needs the prefix to load its styles and scripts.
-site-url = "/pathvector/"
+site-url = "/ironbgp/"
 
 [output.html.search]
 enable = true
