@@ -39,7 +39,7 @@ The pages in this part:
 | Page | Covers |
 |---|---|
 | [Configuration](configuration.md) | The settings to decide, a checked example, management-API security, saved state |
-| [Health and monitoring](health.md) | `/livez`, `/readyz` and their reason codes, metrics, alerts, stopping |
+| [Health and monitoring](health.md) | `/livez`, `/readyz` and their reason codes, metrics, alerts, logs, stopping |
 | [Troubleshooting](troubleshooting.md) | Symptom → how to confirm → cause → fix, for the failures seen so far |
 
 ## Requirements
@@ -106,6 +106,14 @@ The soak harness records descriptor counts over time and fails a run whose
 count grows ([tools/pathvector-loadtest/README.md](https://github.com/dbrucknr/pathvector/blob/main/tools/pathvector-loadtest/README.md)).
 The usual default limit (1024) leaves room for a handful of peers; raise it
 if you expect many peers or management clients.
+
+### Logs
+
+The daemon logs to standard output. With `RUST_LOG` unset it logs WARN and
+above; `RUST_LOG=info` adds session and lifecycle lines, at a volume that can
+grow with the routing table. Capture standard output (the journal, or the
+container runtime's log driver) and rotate it. Details:
+[Health and monitoring, Logs](health.md#logs).
 
 ### Memory and CPU
 

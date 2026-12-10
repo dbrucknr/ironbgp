@@ -46,7 +46,7 @@ means the router installed the route, and only the router can tell you that.
         │                                               │
  CLI  ──┼─▶ :50051 gRPC            (asks the daemon)    │  "look out of
         │                                               │   the window"
- stderr ◀─ log lines, filtered by RUST_LOG              │  "trip recorder"
+ stdout ◀─ log lines, filtered by RUST_LOG              │  "trip recorder"
         └───────────────────────────────────────────────┘
                               │ BGP
                               ▼
@@ -150,9 +150,10 @@ a peer's outbox. Neither proves the router installed anything.
 
 pathvectord logs with the `tracing` crate. `fn main` in
 [`crates/pathvectord/src/main.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/main.rs)
-installs a subscriber filtered by `EnvFilter::from_default_env()`, so the
-`RUST_LOG` environment variable chooses what is printed, and **with
-`RUST_LOG` unset you see only errors**. Use `RUST_LOG=info` in practice;
+installs a subscriber that writes to standard output, filtered by
+`fn log_filter`. The `RUST_LOG` environment variable chooses what is printed;
+**with `RUST_LOG` unset you see warnings and errors** (ADR-078), so the lines
+below marked `info` need `RUST_LOG=info`.
 `RUST_LOG=pathvectord=debug,pathvector_session=info` narrows by module. Set
 `NO_COLOR=1` to drop the colour codes when you send the log to a file.
 

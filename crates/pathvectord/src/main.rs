@@ -37,7 +37,7 @@ const USAGE: &str = "usage: pathvectord <config.toml>\n       \
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_env_filter(log_filter())
         .init();
 
     #[cfg(feature = "dhat-heap")]
@@ -113,6 +113,20 @@ async fn main() {
         }
         daemon::Exit::Stopped(stopped) => std::process::exit(stopped.exit_code()),
     }
+}
+
+/// What the daemon logs: `RUST_LOG` when it names at least one valid
+/// directive, otherwise WARN and above (ADR-078).
+///
+/// WARN rather than INFO because some INFO lines are written once per
+/// received UPDATE or per single-route management call, so their number grows
+/// with the table and with the peer's or the controller's choices. Every WARN
+/// line asks an operator to act or check something, so none is hidden by
+/// default (issue #489).
+fn log_filter() -> tracing_subscriber::EnvFilter {
+    tracing_subscriber::EnvFilter::builder()
+        .with_default_directive(tracing_subscriber::filter::LevelFilter::WARN.into())
+        .from_env_lossy()
 }
 
 /// `pathvectord check <config>`: what a start would decide, without starting.

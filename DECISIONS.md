@@ -4699,3 +4699,59 @@ announced.
   `largest_answer_records` follows completed and refused answers). `pathvectord`:
   `daemon::tests::rpki_rov` (the gauges carry the status, and are absent without RPKI) and
   `grpc::tests::get_rpki_status_reports_the_answer_size_and_its_bound`.
+
+## ADR-078 — With `RUST_LOG` unset the daemon logs WARN and above
+
+**Date:** 2026-12-09
+**Status:** Accepted (issue #489).
+
+### Context
+
+`fn main` filtered the log with `EnvFilter::from_default_env()`. With `RUST_LOG` unset or
+empty that filter enables ERROR only, so every WARN line was discarded unless the operator
+set `RUST_LOG`. Several of those lines are the signal the design records point operators to:
+an unconfirmed NOTIFICATION delivery at a `withdraw` stop (ADR-075), a peer that has no IPv6
+next hop (ADR-076), an RTR answer near `max_answer_records` (ADR-077), close-drain expiry,
+and configuration warnings at a start. `pathvectord check` printed its warnings, but a start
+of the same file did not.
+
+The default could be INFO or WARN. The INFO lines are of two kinds:
+
+- once per event an operator wants to see: startup, listeners, `daemon ready`, a session
+  established or terminated, Graceful Restart and replay transitions, a stop;
+- once per message or call: a line per received UPDATE (`crates/pathvectord/src/daemon/route.rs`,
+  with its accepted, rejected and withdrawn counts) and a line per single-route
+  `OriginateRoute` and `WithdrawOriginatedRoute` call (`crates/pathvectord/src/grpc.rs`).
+
+The second kind grows with the table and with choices the daemon does not make. A peer that
+sends a 3-million-route table one route per UPDATE writes 3 million lines; the same table
+packed into full UPDATEs writes thousands. A controller that originates or replays a table
+one route per call writes a line per route; one that uses the batch calls writes a line per
+batch. These counts come from the code, not from a run at that size.
+
+### Decision
+
+With `RUST_LOG` unset, empty, or holding no valid directive, the filter is WARN
+(`fn log_filter` in `crates/pathvectord/src/main.rs`). A `RUST_LOG` that names at least one
+directive replaces the default, as before: `RUST_LOG=info` adds INFO, `RUST_LOG=error`
+narrows to errors, and a per-crate filter logs only that crate.
+
+WARN rather than INFO because a default must hold at any table size and with any peer or
+controller, and an unbounded line count is not safe to turn on without the operator
+choosing it. A WARN line is meant to name something to act on or check. The lifecycle INFO lines
+stay one setting away, and the deploy docs say what that setting costs.
+
+### Consequences
+
+- A start's configuration warnings, and every operational WARN, are logged with no
+  configuration. Lifecycle lines such as `daemon ready` and `pathvectord stopped` need
+  `RUST_LOG=info`; health and metrics report the same states without logs.
+- Some WARN lines are also once per route, but only while something fails for each route:
+  a kernel install refused for every route (no `CAP_NET_ADMIN`) logs a line per route. That
+  volume follows a fault, which also shows in `pathvectord_bgp_fib_write_failures_total`
+  and as `kernel_fib_routes_not_applied` in `/readyz`.
+- Moving the per-message INFO lines to DEBUG would make INFO safe as a default. That is the
+  level rule issue #258 asks for ("no INFO-or-above logs per route") and is left to it.
+- Tests: `crates/pathvectord/tests/default_log_level.rs` runs the binary with `RUST_LOG`
+  removed and empty (a configuration warning is logged at WARN and an INFO line is not),
+  and with `RUST_LOG=error` and `RUST_LOG=info` (each overrides the default).

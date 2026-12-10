@@ -68,9 +68,12 @@ RUST_LOG=info ./target/release/pathvectord config.toml
 RUST_LOG=info cargo run -p pathvectord -- config.toml
 ```
 
-Log levels: `error`, `warn`, `info`, `debug`, `trace`. Use `info` in production — it
-shows session lifecycle events and UPDATE processing counts. Use `debug` for per-attribute
-parsing detail.
+Log levels: `error`, `warn`, `info`, `debug`, `trace`. With `RUST_LOG` unset or
+empty the daemon logs `warn` and above (ADR-078); a `RUST_LOG` that names a directive
+replaces that default. `info` adds session lifecycle events and UPDATE processing
+counts: one line per received UPDATE message and per single-route management call, so
+budget for that volume before turning it on in production. Use `debug` for
+per-attribute parsing detail.
 
 When a peer ends a session with a shutdown message (RFC 9003), also inside a Hard Reset,
 it is logged at `info` as `the peer sent a shutdown communication`, with the peer and

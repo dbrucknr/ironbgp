@@ -150,6 +150,30 @@ the process exiting (from your supervisor), since a required task's loss ends
 it. More queries:
 [Useful PromQL queries](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/README.md#useful-promql-queries).
 
+## Logs
+
+The daemon writes its log to standard output, one line per event. With
+`RUST_LOG` unset or empty it logs **WARN and above**: the lines that ask
+you to act or check something (an unconfirmed NOTIFICATION delivery at a
+`withdraw` stop, a peer with no IPv6 next hop, an RTR answer near
+`max_answer_records`, a configuration warning) and every error. Until
+issue #489 the default was ERROR only, and those warnings were lost unless
+`RUST_LOG` was set.
+
+`RUST_LOG` replaces the default when it names at least one directive:
+`RUST_LOG=info` adds session, startup and stop lines, and
+`RUST_LOG=info,pathvectord=debug` more. A per-crate filter such as
+`pathvectord=info` logs only that crate, at that level and above.
+
+The default is not INFO because some INFO lines are written once per
+received UPDATE message and once per single-route management call, so their
+number grows with the routing table and with what the peer and the controller
+send: a full table received as one route per UPDATE is a line per route. Turn
+INFO on where that volume is affordable, and send the log somewhere that
+rotates it. A run of failed kernel installs (for example without
+`CAP_NET_ADMIN`) is logged at WARN once per route. The decision is
+[ADR-078](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-078--with-rust_log-unset-the-daemon-logs-warn-and-above).
+
 ## Stopping
 
 SIGTERM and SIGINT are the same request; a second one ends the daemon at once
