@@ -149,6 +149,12 @@ true:
   than the claim.
 - `CompleteReplay` drops the stale part of the file
   (`fn OriginatedStore::replay_completed`).
+- A file this process began, because it found none or could not believe
+  the one there, holds none of the routes a peer may still retain from
+  before. Its header says *unconfirmed* until every configured peer has had
+  a session with this process, begun with F = 0, which has the peer remove
+  what it retained (RFC 4724 §4.2); then `fn OriginatedStore::confirm`
+  marks it confirmed. A start that finds it unconfirmed claims F = 0 (#501).
 
 ## ironbgpd as the receiving side
 

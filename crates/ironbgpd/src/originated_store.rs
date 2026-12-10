@@ -81,10 +81,10 @@ use crate::owner_only_file::{Disk, OsDisk, OwnerOnlyFile, parent_dir};
 pub(crate) const MAGIC: &[u8; 14] = b"IRONBGP-ORIG\x00\x02";
 
 /// Where the belief byte is: right after [`MAGIC`].
-const BELIEF_AT: u64 = MAGIC.len() as u64;
+const BELIEF_AT: usize = MAGIC.len();
 
 /// The header's length, and where the first record starts.
-pub(crate) const HEADER_LEN: u64 = BELIEF_AT + 1;
+pub(crate) const HEADER_LEN: usize = BELIEF_AT + 1;
 
 /// The belief byte of a file a peer may still hold more than (#501).
 const UNCONFIRMED: u8 = 0;
@@ -92,8 +92,8 @@ const UNCONFIRMED: u8 = 0;
 const CONFIRMED: u8 = 1;
 
 /// A whole header.
-pub(crate) fn header(confirmed: bool) -> [u8; HEADER_LEN as usize] {
-    let mut header = [0; HEADER_LEN as usize];
+pub(crate) fn header(confirmed: bool) -> [u8; HEADER_LEN] {
+    let mut header = [0; HEADER_LEN];
     header[..MAGIC.len()].copy_from_slice(MAGIC);
     header[MAGIC.len()] = if confirmed { CONFIRMED } else { UNCONFIRMED };
     header
@@ -316,7 +316,7 @@ fn scan(
     mut each: impl FnMut(&Read),
 ) -> io::Result<Result<Contents, Damage>> {
     let mut reader = io::BufReader::with_capacity(1 << 20, reader);
-    let mut header = [0; HEADER_LEN as usize];
+    let mut header = [0; HEADER_LEN];
     if read_full(&mut reader, &mut header)? != header.len() || &header[..MAGIC.len()] != MAGIC {
         return Ok(Err(Damage::Header));
     }
@@ -327,7 +327,7 @@ fn scan(
     };
     let mut contents = Contents {
         confirmed,
-        end: HEADER_LEN,
+        end: HEADER_LEN as u64,
         ..Contents::default()
     };
     let mut buf = Vec::new();
@@ -581,6 +581,7 @@ fn open_regular(path: &Path, write: bool) -> io::Result<fs::File> {
 }
 
 /// The open file and what is known about it.
+#[allow(clippy::struct_excessive_bools)] // independent facts about one file
 struct Writer {
     file: fs::File,
     /// Bytes in the file, every one of them flushed.
@@ -952,12 +953,12 @@ fn confirm_header(file: &fs::File) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileExt as _;
-        file.write_all_at(&[CONFIRMED], BELIEF_AT)?;
+        file.write_all_at(&[CONFIRMED], BELIEF_AT as u64)?;
     }
     #[cfg(not(unix))]
     {
         let mut file = file;
-        file.seek(SeekFrom::Start(BELIEF_AT))?;
+        file.seek(SeekFrom::Start(BELIEF_AT as u64))?;
         file.write_all(&[CONFIRMED])?;
     }
     file.sync_data()
@@ -1005,7 +1006,7 @@ fn set_aside(path: &Path, disk: &dyn Disk) -> Result<PathBuf, io::Error> {
 fn start_file(path: &Path, disk: &Arc<dyn Disk>) -> io::Result<Writer> {
     OwnerOnlyFile::on(path.to_owned(), Arc::clone(disk)).create(&header(false))?;
     let file = open_regular(path, true)?;
-    let len = HEADER_LEN;
+    let len = HEADER_LEN as u64;
     Ok(Writer {
         file,
         len,
@@ -1137,7 +1138,7 @@ fn swap_in(
         let mut tail = Vec::new();
         (&mut from).take(old.len - len).read_to_end(&mut tail)?;
         if old.confirmed {
-            temp.seek(SeekFrom::Start(BELIEF_AT))?;
+            temp.seek(SeekFrom::Start(BELIEF_AT as u64))?;
             temp.write_all(&[CONFIRMED])?;
         }
         temp.seek(SeekFrom::End(0))?;

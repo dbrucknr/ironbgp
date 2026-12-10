@@ -79,7 +79,7 @@ async fn persist(store: &OriginatedStore, f: impl FnOnce(&mut Changes)) {
 fn fold(path: &Path) -> (BTreeMap<String, Vec<u8>>, BTreeMap<String, Vec<u8>>) {
     let bytes = std::fs::read(path).unwrap();
     assert_eq!(&bytes[..MAGIC.len()], MAGIC);
-    let mut at = HEADER_LEN as usize;
+    let mut at = HEADER_LEN;
     let mut records = Vec::new();
     while at < bytes.len() {
         let kind = bytes[at];
@@ -999,7 +999,7 @@ async fn compaction_keeps_what_the_header_says() {
             .await;
             store.compact(drop_stale).await;
             assert_eq!(
-                std::fs::read(&path).unwrap()[..HEADER_LEN as usize],
+                std::fs::read(&path).unwrap()[..HEADER_LEN],
                 header(confirmed),
                 "confirmed {confirmed}, drop_stale {drop_stale}"
             );
@@ -1043,7 +1043,7 @@ async fn a_confirmation_during_a_compaction_is_kept() {
     release.send(()).unwrap();
     compaction.await.unwrap();
     assert_eq!(
-        std::fs::read(&path).unwrap()[..HEADER_LEN as usize],
+        std::fs::read(&path).unwrap()[..HEADER_LEN],
         header(true),
         "the compacted file lost the confirmation"
     );

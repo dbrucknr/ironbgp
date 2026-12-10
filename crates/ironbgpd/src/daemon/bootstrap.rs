@@ -444,10 +444,10 @@ async fn set_up_originated_store(cfg: &mut config::Config, health: &Health) {
             withdrawals = contents.withdrawals,
             earlier_starts = contents.marks,
             "the originated-route store was begun by a start that did not believe the store \
-             before it, and that start ended before every configured peer had a session with \
-             it: a peer may still hold routes the store does not, so this start clears the \
-             Forwarding State bit, and peers remove the routes they kept when the sessions \
-             return"
+             before it, and was never confirmed (not every configured peer had a session with \
+             that process whose first OPEN cleared the Forwarding State bit): a peer may still \
+             hold routes the store does not, so this start clears the Forwarding State bit, and \
+             peers remove the routes they kept when the sessions return"
         ),
         Opened::Missing => tracing::warn!(
             path = %path.display(),
