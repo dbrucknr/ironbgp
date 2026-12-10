@@ -171,6 +171,8 @@ impl DaemonState {
         // release — unlike ordinary disconnect-with-reconnect-expected
         // (`on_terminated`), this peer has left the configured set entirely.
         self.recompute_selection_deferral();
+        // Nor can it keep the originated-route store unconfirmed (#501).
+        self.confirm_store_if_every_peer_was_told();
         true
     }
 
@@ -260,7 +262,9 @@ impl DaemonState {
     ///
     /// A peer being removed is not waited for; nor can a peer this process
     /// was never configured with be. Either keeps what it retained for no
-    /// longer than the Restart Time it was given (RFC 4724 §4.2).
+    /// longer than the Restart Time it was given (RFC 4724 §4.2). So this is
+    /// checked again when a peer leaves the awaited set (`RemovePeer`, and
+    /// the removal at `Retired`), not only when one is Established.
     pub(super) fn confirm_store_if_every_peer_was_told(&mut self) {
         if !self.store_awaits_confirmation {
             return;
@@ -1061,8 +1065,14 @@ pub(super) async fn run_command_processor<H, F, P>(
                 // after this, that event completes the removal.
                 let marked = {
                     let mut s = crate::lock_timing::write_timed(&state, "peer_remove").await;
-                    (s.adj_ribs_in.contains_key(&peer_ip) && s.pending_removal.insert(peer_ip))
-                        .then(|| stop_senders.lock().unwrap().get(&peer_ip).cloned())
+                    let marked =
+                        s.adj_ribs_in.contains_key(&peer_ip) && s.pending_removal.insert(peer_ip);
+                    if marked {
+                        // The peer is no longer waited for: it may have been
+                        // the last that kept the store unconfirmed (#501).
+                        s.confirm_store_if_every_peer_was_told();
+                    }
+                    marked.then(|| stop_senders.lock().unwrap().get(&peer_ip).cloned())
                 };
 
                 let Some(stop_tx) = marked else {

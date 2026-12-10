@@ -124,3 +124,19 @@ async fn a_peer_being_removed_is_not_waited_for() {
     assert!(!state.store_awaits_confirmation);
     confirmed(&store).await;
 }
+
+/// Codex review of #504: peer 0 established, then peer 1, which never had a
+/// session, is removed. The remaining peers have all been told F = 0, so the
+/// removal itself confirms the store; nothing else would until peer 0
+/// reconnected. Here the removal at `Retired` (`remove_peer`); the
+/// `RemovePeer` command is in `replay_tests`.
+#[tokio::test]
+async fn removing_the_last_peer_not_told_confirms_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut state, store) = daemon(2, &dir);
+    establish(&mut state, 0);
+    assert!(state.store_awaits_confirmation, "peer 1 not yet told");
+    assert!(state.remove_peer(peer(1)));
+    assert!(!state.store_awaits_confirmation);
+    confirmed(&store).await;
+}

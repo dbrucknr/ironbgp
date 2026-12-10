@@ -4498,7 +4498,9 @@ one crash start with F = 0 after a planned restart that began a new store.
 - A configured peer that never comes up keeps the store unconfirmed for the process's life.
 - Peers this process is not configured with, or one removed before its session came up, are
   not waited for: this process cannot tell them anything. Each removes what it retained once
-  the Restart Time it was given passes without a session (§4.2).
+  the Restart Time it was given passes without a session (§4.2). So the check runs again
+  when a peer leaves the set (`RemovePeer`, and the removal at `Retired`), not only at
+  Established (Codex review of #504).
 - A confirmation that cannot be written fails the store, as a failed append does (decision 2).
   The byte is rewritten in place, so a crash leaves either value; unconfirmed costs only
   F = 0.
@@ -4519,13 +4521,17 @@ one crash start with F = 0 after a planned restart that began a new store.
   `compaction_keeps_what_the_header_says`, `a_confirmation_during_a_compaction_is_kept`, the
   new header bytes, and version 1 and other belief bytes refused as damage.
 - `daemon::store_confirmation_tests`: one peer of two does not confirm and the second does; a
-  start whose first OPENs set F does not confirm; a peer being removed is not waited for.
+  start whose first OPENs set F does not confirm; a peer being removed is not waited for;
+  removing the last peer not yet told confirms the store, at `Retired`
+  (`removing_the_last_peer_not_told_confirms_the_store`) and at `RemovePeer`
+  (`replay_tests::remove_peer_of_the_last_peer_not_told_confirms_the_store`).
 - Negative controls, each run and each failing as expected: the belief byte ignored at start
   (7 fail, both regression tests among them); a session with F = 1 confirming too
   (`a_store_begun_at_a_planned_restart_is_not_confirmed_by_a_session_with_f_1` fails); any
   one peer confirming
   (`the_store_is_confirmed_once_every_configured_peer_has_had_a_session` fails); compaction
-  dropping the confirmation (4 fail); `confirm` writing nothing (14 fail).
+  dropping the confirmation (4 fail); `confirm` writing nothing (14 fail); no check at
+  `RemovePeer` (its test fails); no check at the removal at `Retired` (its test fails).
 
 ---
 

@@ -367,3 +367,40 @@ async fn complete_replay_drops_the_stale_store_records_with_the_caller_gone() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
+
+/// Codex review of #504: `RemovePeer` for the last peer that kept the
+/// originated-route store unconfirmed confirms it at once, without waiting
+/// for the removed session's `Retired` (the recording session here never
+/// sends one) or for another session (#501).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remove_peer_of_the_last_peer_not_told_confirms_the_store() {
+    use crate::originated_store::OriginatedStore;
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = OriginatedStore::open(&dir.path().join("store"), Arc::new(|_| {}));
+    let store = store.unwrap();
+    let daemon = Daemon::start(0, &[A, B]).await;
+    {
+        let mut s = daemon.state.write().await;
+        s.originated_store = Some(store.clone());
+        s.store_awaits_confirmation = true;
+        s.on_established(
+            ip(A),
+            "10.0.2.1".parse().unwrap(),
+            ironbgp_types::PeerType::External,
+            65002,
+            90,
+            &[],
+            None,
+        );
+        assert!(s.store_awaits_confirmation, "B not yet told");
+    }
+    daemon.send(DaemonCommand::RemovePeer(ip(B))).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while store.is_confirmed().await != Some(true) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "RemovePeer of the last peer not told left the store unconfirmed"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
