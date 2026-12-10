@@ -12,7 +12,7 @@ Each entry is written after the fact so the rationale doesn't rot in git commit 
 
 ### Context
 
-The policy engine (`pathvector-policy`) evaluates a sequence of Terms against a mutable
+The policy engine (`ironbgp-policy`) evaluates a sequence of Terms against a mutable
 route. Terms consist of heterogeneous Conditions and Actions. The two dispatch options were:
 
 - **Static (generics / enum dispatch):** `Term<C, A>` where `C` and `A` are concrete types;
@@ -168,7 +168,7 @@ Keeping originated routes in the same `LocRib` best-path pipeline:
 
 ### Context
 
-All hot-path functions in `pathvectord` (`propagate_prefix`, `handle_update`,
+All hot-path functions in `ironbgpd` (`propagate_prefix`, `handle_update`,
 `flush_updates`, `prepare_outbound`) could have been written as trait methods with dynamic
 dispatch or as generic functions monomorphized at compile time.
 
@@ -182,7 +182,7 @@ objects in the BGP event loop.
 The implementation is dual-stack (IPv4 and IPv6). Generics were introduced when IPv6 support
 was added — `LocRib<A>`, `AdjRibIn<A>`, `AdjRibOut<A>` are all generic over `IpAddress`.
 The outbound pipeline has parallel `propagate_prefix` / `propagate_prefix_v6` functions in
-`crates/pathvectord/src/outbound.rs` rather than a single generic function, because the wire format
+`crates/ironbgpd/src/outbound.rs` rather than a single generic function, because the wire format
 differs substantially (MP_REACH_NLRI vs traditional NLRI fields) and the additional
 abstraction would obscure the protocol differences without simplifying the code.
 
@@ -225,7 +225,7 @@ advertised.
 ### Consequences
 
 - A configuration with its own `fib_table` needs one line added before an upgrade
-  (`crates/pathvectord/README.md`, "Upgrading a configuration with its own `fib_table`").
+  (`crates/ironbgpd/README.md`, "Upgrading a configuration with its own `fib_table`").
 - Reading RFC 4271's one Routing Table (§3.2) as one of several Linux tables is an
   interpretation.
 
@@ -324,8 +324,8 @@ interpretation. `PRODUCTION_READINESS.md`, PR-12, sets them out.
 
 ### Consequences
 
-- The failure is visible (`pathvectord_bgp_fib_routes_uninstalled`,
-  `pathvectord_bgp_fib_routes_blocked`, the log, and `/readyz` with
+- The failure is visible (`ironbgpd_bgp_fib_routes_uninstalled`,
+  `ironbgpd_bgp_fib_routes_blocked`, the log, and `/readyz` with
   `fib_required = true`), but none of these withdraws anything from a peer.
 - PR-12's exit criteria remain open.
 
@@ -379,7 +379,7 @@ open.
 - Each row awaits explicit acceptance, or a change of behaviour.
 - Resolution has other documented limits that neither this record nor ADR-007 decides:
   policy routing rules are not followed, only one table is looked at (issue #186), and a
-  default route resolves (`crates/pathvectord/README.md`, "Kernel routing tables").
+  default route resolves (`crates/ironbgpd/README.md`, "Kernel routing tables").
 
 
 ---
@@ -391,7 +391,7 @@ open.
 
 ### Context
 
-`pathvector-bmp` rebuilds each monitored peer's RIB from Route Monitoring
+`ironbgp-bmp` rebuilds each monitored peer's RIB from Route Monitoring
 (RFC 7854 §5). Some UPDATEs cannot be read in full: one that does not decode,
 one that carries another BGP message type, or one with an error that RFC 7606
 answers with a session reset (§3(g), a repeated `MP_REACH_NLRI` or
@@ -436,9 +436,9 @@ view had become unreliable.
 - A view is either known to match the router's reports, or says why it may
   not; consumers should check `out_of_sync` before presenting a view as
   current.
-- Verified by the `out_of_sync` tests in `crates/pathvector-bmp/tests/monitor.rs`;
+- Verified by the `out_of_sync` tests in `crates/ironbgp-bmp/tests/monitor.rs`;
   the rest of the station's RFC-required behaviour and local policies are in
-  `crates/pathvector-bmp/RFC.md`, "Required by an RFC, and local policy".
+  `crates/ironbgp-bmp/RFC.md`, "Required by an RFC, and local policy".
 
 ---
 
@@ -477,7 +477,7 @@ listens: this is operational policy.
 ### Consequences
 
 - Breaking for deployments scraped from another host or through a published container
-  port: they must set `metrics_address` (`crates/pathvectord/README.md`, "Where `/metrics`
+  port: they must set `metrics_address` (`crates/ironbgpd/README.md`, "Where `/metrics`
   listens"). The e2e harness sets `0.0.0.0` for its Docker bridge.
 - `0.0.0.0` covers IPv4 only; whether `::` also accepts IPv4 depends on the platform.
 
@@ -558,8 +558,8 @@ dynamic config" to be rejected.
 ### Decision
 
 1. **One validator.** `Config::validate()` (pure) and `check_paths` (behind the `Host`
-   port) in `crates/pathvectord/src/validation/`, driven by `preflight::prepare`, which both
-   `pathvectord <config>` and `pathvectord check <config>` call. `AddPeer` calls the
+   port) in `crates/ironbgpd/src/validation/`, driven by `preflight::prepare`, which both
+   `ironbgpd <config>` and `ironbgpd check <config>` call. `AddPeer` calls the
    per-peer part (`validate_peer`) with the daemon's AS, confederation and MD5 policy.
 2. **A peer in the file and the sidecar stays one peer and a warning.**
    `persistence::restore` merges the two before validation, the file's entry wins, and
@@ -590,7 +590,7 @@ applying; if the peer is later removed from the file, the saved entry takes effe
 This is a local rule about which source owns a peer across restarts, not a duplicate
 policy any RFC prescribes.
 
-Point 4: `Md5Password` (`pathvector-credentials`) cannot hold an invalid key and never
+Point 4: `Md5Password` (`ironbgp-credentials`) cannot hold an invalid key and never
 shows the secret in `Debug` or in its errors. It is shared by the configuration, the
 sidecar, the CLI and gRPC. Checking it in `validate()` instead would mean carrying an
 unchecked secret through runtime state and the sidecar format, which costs more than one
@@ -676,7 +676,7 @@ handshake to clear retained state at once.
 - `SessionTerminated` means what its documentation says ("after being Established").
   Handshake attempts do not count as session losses in metrics. Diagnostics for failed
   attempts, if needed, must come from somewhere else and must not reintroduce this event.
-- Tests: `pathvectord` `daemon::gr_handshake_failure_tests` and `pathvector-session`
+- Tests: `ironbgpd` `daemon::gr_handshake_failure_tests` and `ironbgp-session`
   `fsm::tests::no_failure_before_established_reports_a_terminated_session`.
 
 ---
@@ -894,7 +894,7 @@ the controller signals that its replay is complete, or the timeout passes.
    - For #278 this is acceptable only where the deployment's permitted stale-block
      duration covers that retention window. Where immediate removal is required, the
      operator flushes or disables the neighbour with the receiving router's own management
-     and verifies its RIB and FIB; changing pathvectord's configuration or closing TCP
+     and verifies its RIB and FIB; changing ironbgpd's configuration or closing TCP
      cannot provide that. #283 measures the removed-peer case. If such a requirement
      arises, a future issue should specify **bounded, receiver-observed revocation**, not
      assume that sending a Cease is a complete solution.
@@ -915,11 +915,11 @@ Clauses re-read from the RFC texts on 2026-12-02:
 - RFC 4724 §4.2, Procedures for the Receiving Speaker: "If the session does not get
   re-established within the "Restart Time" that the peer advertised previously, the
   Receiving Speaker MUST delete all the stale routes from the peer that it is retaining."
-  In this scenario pathvectord is the Restarting Speaker and the downstream router is the
-  Receiving Speaker, so the governing value is **the Restart Time pathvectord advertised
+  In this scenario ironbgpd is the Restarting Speaker and the downstream router is the
+  Receiving Speaker, so the governing value is **the Restart Time ironbgpd advertised
   before it restarted** (`graceful_restart_time` of the previous run), not the Restart Time
   the downstream router advertises; that one governs the opposite direction. Example: if
-  pathvectord advertised 30 s and the router advertised 120 s, a 60 s hold outlasts the
+  ironbgpd advertised 30 s and the router advertised 120 s, a 60 s hold outlasts the
   router's retention even though it is under 120 s. The budget is downtime before the
   process starts, plus the hold, plus reconnection, all within that previously advertised
   value and any lower limit the receiving router applies locally. Holding sessions does not
@@ -934,9 +934,9 @@ Clauses re-read from the RFC texts on 2026-12-02:
   from the peer. Once the End-of-RIB marker for an address family is received from the
   peer, it MUST immediately remove any routes from the peer that are still marked as
   stale", subject to the receiver's stale timer (next bullet). After a process restart
-  pathvectord's first OPEN to each peer has the bit clear (decision 6), so in this ADR's
+  ironbgpd's first OPEN to each peer has the bit clear (decision 6), so in this ADR's
   scenario a receiver following §4.2 keeps stale routes until the earliest of the session
-  returning, the Restart Time pathvectord advertised running out, or a receiver-side limit.
+  returning, the Restart Time ironbgpd advertised running out, or a receiver-side limit.
   A session that drops and returns within one process may carry the bit set, and then
   retention can outlast the Restart Time until updates, End-of-RIB or the stale timer end
   it.
@@ -979,10 +979,10 @@ Clauses re-read from the RFC texts on 2026-12-02:
   evidence from #283 and #285.
 - Accepted limitation (decision 8, from the comment on #282 and the PR #329 review): a
   peer removed while sessions are held receives no NOTIFICATION. If it retained our
-  routes, the peer may keep them until the Restart Time pathvectord advertised before the
+  routes, the peer may keep them until the Restart Time ironbgpd advertised before the
   restart expires, or an applicable receiver-side retention limit removes them earlier.
   The removal is not observed by that peer; this is documented rather than remedied.
-- To do: document that `replay_timeout` is budgeted against the Restart Time pathvectord
+- To do: document that `replay_timeout` is budgeted against the Restart Time ironbgpd
   itself advertised before the restart (`graceful_restart_time`), less downtime and
   reconnection time, and against any lower limit at the receiving routers.
 
@@ -1033,7 +1033,7 @@ panicked without Docker's message, and nextest's e2e retries reported it as flak
 
 ### Decision
 
-One module, `tools/pathvector-e2e/src/subnet.rs`, owns allocation. A subnet is reserved by
+One module, `tools/ironbgp-e2e/src/subnet.rs`, owns allocation. A subnet is reserved by
 creating the network on it (`DockerNetwork::create_in`). Docker refuses a subnet that
 overlaps another network's, whichever process or run created that one, so its refusal is
 the cross-process lock and nothing is held in memory. Only that refusal ("Pool overlaps
@@ -1106,7 +1106,7 @@ jitter item in `TODO.md`.
 - A peer that answers every OPEN with Administrative Shutdown stops being dialled after
   10 tries until `StartPeer`; `automatic_retry_limit = 0` disables the bound.
 - The session-level stop is visible only as an error log and
-  `pathvector_session_automatic_restarts_stopped_total`, not in `ListPeers`.
+  `ironbgp_session_automatic_restarts_stopped_total`, not in `ListPeers`.
 
 ---
 
@@ -1187,7 +1187,7 @@ cannot pass sat ahead of it:
 
 **Decision.**
 - The kernel may hold at most 64 KiB of unsent data on a BGP connection
-  (`TCP_NOTSENT_LOWAT`, Linux; `pathvector-session` `link::NOTSENT_LOWAT`).
+  (`TCP_NOTSENT_LOWAT`, Linux; `ironbgp-session` `link::NOTSENT_LOWAT`).
 - The session's UPDATE queue is 16 deep (`UPDATE_CHANNEL`). A wait for room asks for half
   of it.
 - Nagle's algorithm is off (`TCP_NODELAY`). The session batches its own writes, and with
@@ -1285,7 +1285,7 @@ The two RFCs pull in different directions when a message is configured:
 
 - `shutdown_message` now means the reason sent when the daemon stops (the coordinated
   shutdown, ADR-017). The README, `PeerConfig` docs, both `management.proto` copies and the
-  `pathvector-client` docs say so.
+  `ironbgp-client` docs say so.
 - An operator who wants to tell a peer why it is being removed has to do so out of band.
   Should that be needed, a per-call reason on `RemovePeer` would have to choose option 2
   for that call; nothing asks for it yet.
@@ -1313,7 +1313,7 @@ built one by one from management requests, so nothing shared them.
    `rare` before inserting it into the Loc-RIB. Every origination passes through them,
    whatever the caller (`OriginateRoute`, `OriginateRoutes`, tests), so the gRPC layer keeps
    only parsing. Received routes are not interned.
-2. **What.** A `RareAttrsInterner` (`pathvector-rib`), a hash set of `Arc<RareAttrs>`, owned
+2. **What.** A `RareAttrsInterner` (`ironbgp-rib`), a hash set of `Arc<RareAttrs>`, owned
    by `DaemonState` and shared by both families (no `RareAttrs` field depends on the
    family). It is not in `RibSnapshot`, which readers clone: a clone would hold a second
    reference to every entry.
@@ -1380,7 +1380,7 @@ NOTIFICATION message". For that peer `retain` was no gentler than `withdraw`.
 
 ### Decision
 
-1. `pathvector-session` gets `SessionCommand::StopForRestart(notification)`. By the OPENs of
+1. `ironbgp-session` gets `SessionCommand::StopForRestart(notification)`. By the OPENs of
    the last session to reach Established (as for `HardStop`; RFC 8538 §2), it either sends the
    NOTIFICATION as given or, where Graceful Restart was negotiated and "N" was not exchanged,
    closes the TCP connection **without any NOTIFICATION** (`FsmInput::CloseWithoutNotification`).
@@ -1477,7 +1477,7 @@ implementation's behaviour, and nothing here or in the operator documentation re
      R is unaffected: R says the speaker restarted, F says forwarding was preserved, and a
      cleanup failure only removes the evidence for the second. The start reports
      `planned_restart_record_stuck` as degraded for its whole life, on `/readyz` and in
-     `pathvectord_health_degraded{reason}`, with the path, the removal error and the taint
+     `ironbgpd_health_degraded{reason}`, with the path, the removal error and the taint
      (below) in the detail and in a structured error log line.
 
      Refusing to start was rejected. It turns a cleanup failure into withdrawing everything
@@ -1528,12 +1528,12 @@ implementation's behaviour, and nothing here or in the operator documentation re
      backdates only through such a descriptor, never through the name. A symlink, a directory or
      anything else that is not a regular file is not a record: it is left untouched, F = 0, and
      the start reports `planned_restart_record_not_a_file`, degraded, whatever the setting.
-     `pathvectord check` warns on a record path that is a symlink. The stop's write and the
+     `ironbgpd check` warns on a record path that is a symlink. The stop's write and the
      startup probe already never follow one: they unlink the temporary name, create it with
      `O_EXCL`, and rename over the record's name.
 
    Errors fall to the old behaviour, F = 0, except in the accepted limitation below.
-3. **Validation refuses the setting** (`pathvectord check` and startup alike, ADR-015) unless
+3. **Validation refuses the setting** (`ironbgpd check` and startup alike, ADR-015) unless
    all of the following hold, with one error for each that does not:
    - `graceful_restart_time > 0`, or no family is listed and there is no bit to set;
    - `replay_timeout > 0`, so that End-of-RIB follows the controller's replay (below);
@@ -1587,7 +1587,7 @@ implementation's behaviour, and nothing here or in the operator documentation re
 
 **Why an origination-only speaker with `fib_install = false` may set the bit.** §3 speaks of "the
 forwarding state for routes that were advertised". For a router that is its own FIB: the entries
-that carry traffic for those routes through it. pathvectord with `fib_install = false` programs
+that carry traffic for those routes through it. ironbgpd with `fib_install = false` programs
 no forwarding state at all. The host's forwarding table is not written by BGP, so a restart of
 the daemon neither removes nor changes anything in it, and the traffic for the advertised blocks
 is forwarded (or discarded) by the router and by whatever the next hops name, none of which
@@ -1716,9 +1716,9 @@ Accepted by the owner. It is recorded here and as an operational boundary in
 - Open questions for the owner and the router's operators: should a crash also set the bit; does
   the router honour F (flushing at F = 0); its local restart-time cap and stale timer and when
   each starts; whether the advertised next hops forward without this host.
-- Evidence: `crates/pathvectord/tests/forwarding_state_after_restart.rs` (the bit on the wire after a
+- Evidence: `crates/ironbgpd/tests/forwarding_state_after_restart.rs` (the bit on the wire after a
   planned stop, a crash, a crash after a planned restart, and with the setting off; End-of-RIB
-  after exactly the replayed set); `tools/pathvector-e2e/tests/forwarding_state_bird.rs` (BIRD
+  after exactly the replayed set); `tools/ironbgp-e2e/tests/forwarding_state_bird.rs` (BIRD
   receives F set after a planned restart with the setting, keeps the blocks and ends the restart
   at End-of-RIB; it receives F clear without the setting or after a crash and ends the restart at
   establishment, before End-of-RIB; the withdrawn block goes by End-of-RIB); unit tests for the
@@ -1819,7 +1819,7 @@ RFC 8210 and RFC 6810 set no time limit on a response. The deadlines below are t
 ### Consequences
 
 - A cache that takes more than 60 s to produce the first PDU of an answer, or pauses that long
-  inside one, needs a larger `response_timeout`. `pathvectord` does not expose either timeout; it
+  inside one, needs a larger `response_timeout`. `ironbgpd` does not expose either timeout; it
   uses the defaults. No live validator was run against this change.
 - There is no limit on the total length of an answer. A cache that keeps sending distinct records
   and never sends End of Data is not stopped by these deadlines. (ADR-077 bounds the records an
@@ -1889,14 +1889,14 @@ reuses a path that is already tested.
 ### Context
 
 Codecov reported one number for the whole workspace. Adding the soak harness and the
-head-to-head benchmark tooling to `pathvector-loadtest` lowered it from about 98% to about
+head-to-head benchmark tooling to `ironbgp-loadtest` lowered it from about 98% to about
 92%, although coverage of the daemon and its libraries did not drop (about 97%). The
 coverage job also ran only on `main`, so a PR showed no coverage of the lines it changed.
 
 ### Decision
 
 1. `codecov.yml` defines two components: **product** (the daemon, the CLI and the library
-   crates) and **tooling** (`pathvector-e2e`, `-fuzz`, `-loadtest`, `-mrt`, `-stress`).
+   crates) and **tooling** (`ironbgp-e2e`, `-fuzz`, `-loadtest`, `-mrt`, `-stress`).
    Tooling coverage is still uploaded and shown; it is not ignored.
 2. The headline `codecov/project` status covers product paths only. A separate
    `codecov/project/tooling` status is informational. The README badge still shows the
@@ -2004,10 +2004,10 @@ associated with this connection".
    once the cap is reached, and never in a loop.
 
 5. **Reporting.** The existing machinery, unchanged in shape: the death is counted in
-   `pathvectord_task_failures_total{task="peer_session"}`, the peer is listed in the
+   `ironbgpd_task_failures_total{task="peer_session"}`, the peer is listed in the
    degraded reason `peer_session_task_dead` (`/readyz` stays ready; the reason is
    optional) until its replacement is Established or the peer is removed, and each
-   replacement is counted in `pathvectord_task_restarts_total{task="peer_session"}`.
+   replacement is counted in `ironbgpd_task_restarts_total{task="peer_session"}`.
    Each death is logged at error level with its count in the run and the delay.
 
 Rejected:
@@ -2213,13 +2213,13 @@ tree bitmap without path compression, beside the candidate hash map and the orde
 set of prefixes that resumable walks use (ADR-022). A /128 with its own interface ID
 built a chain of 16–20 single-child nodes. Measured on the structure alone: 143 bytes
 a prefix for IPv4, 2,850 for the capacity harness's IPv6 mix (75% /128s each in its
-own /64, 22% /64s, 3% /48s) and 5,100–5,500 for random /128s. pathvectord held 9.5 GiB
+own /64, 22% /64s, 3% /48s) and 5,100–5,500 for random /128s. ironbgpd held 9.5 GiB
 at 3M originated IPv6 routes against 1.5 GiB for IPv4, so IPv6 could not be offered
 at the same scale.
 
 The tree's one capability that the hash map and ordered set lack is longest-prefix
 match. `LocRib::longest_match` had no caller outside tests and a benchmark: the daemon
-resolves next hops through the kernel's table (`pathvector-sys`), not the Loc-RIB, and
+resolves next hops through the kernel's table (`ironbgp-sys`), not the Loc-RIB, and
 the next-hop dependency tracking of #421 indexes prefixes by next hop, not by covering
 prefix.
 
@@ -2257,7 +2257,7 @@ Rejected:
 
 ### Consequences
 
-- At 20,000 prefixes (dhat, requested bytes, `crates/pathvector-rib/tests/memory_per_prefix.rs`),
+- At 20,000 prefixes (dhat, requested bytes, `crates/ironbgp-rib/tests/memory_per_prefix.rs`),
   Loc-RIB state is 113 bytes a prefix for IPv4 (230 before), 161 for the IPv6 mix
   (2,968) and 154 for random /128s (5,630). The test holds it to 200 / 250 and fails
   on the tree.
@@ -2265,8 +2265,8 @@ Rejected:
   at 1M and 3M.
 - `longest_match` is O(address width) rather than O(stride depth). A caller that
   forwards through the Loc-RIB at a high rate would need its own structure.
-- `pathvector-rib` no longer depends on `routemap` (`pathvector-policy` and
-  `pathvector-rpki` still do).
+- `ironbgp-rib` no longer depends on `routemap` (`ironbgp-policy` and
+  `ironbgp-rpki` still do).
 
 ---
 
@@ -2277,7 +2277,7 @@ Rejected:
 
 ### Context
 
-pathvectord treated IPv4 unicast as negotiated with every peer. A peer whose OPEN listed
+ironbgpd treated IPv4 unicast as negotiated with every peer. A peer whose OPEN listed
 only `<AFI=2, SAFI=1>` (a BIRD receiver with an `ipv6` channel only) was walked the IPv4
 table, sent IPv4 changes, and sent the IPv4 End-of-RIB, a 23-octet UPDATE, which was seen
 on the wire. IPv6 had been gated on the peer's capability (`ipv6_capable_peers`) all
@@ -2364,7 +2364,7 @@ Rejected:
 Issue #438: only `[daemon.management]` and `[daemon.management.tls]` refused an
 unknown key. The top level, `[daemon]`, `[daemon.rpki]` and `[[peers]]` dropped one,
 so `max_prefixes = 10` (the real keys are `max_prefixes_v4` and `max_prefixes_v6`)
-left a peer with no prefix limit and `pathvectord check` reported `ok`. A safety
+left a peer with no prefix limit and `ironbgpd check` reported `ok`. A safety
 setting that is silently off is worse than a start that does not happen.
 
 The dynamic-peer sidecar (`persistence/format.rs`, #295) already refused an unknown
@@ -2395,7 +2395,7 @@ setting.
    them, losing a setting the operator made over gRPC with no error. Refusing makes a
    rollback across a format change visible at `check`, and the operator decides.
 4. **Rollback across a new key is refused, not degraded.** An earlier binary refuses a
-   file with a key it does not know. Run `pathvectord check` with the binary being
+   file with a key it does not know. Run `ironbgpd check` with the binary being
    rolled back to; it names the key to remove. This is preferred to starting without a
    setting the operator wrote down.
 
@@ -2418,7 +2418,7 @@ setting.
 
 ### Context
 
-ADR-055 gated what pathvectord *sends* on the families a session negotiated, and left
+ADR-055 gated what ironbgpd *sends* on the families a session negotiated, and left
 inbound unchanged: IPv4 NLRI from a peer without IPv4 unicast, and IPv6 NLRI from a peer
 without IPv6 unicast, were applied like any other. Its End-of-RIB branches likewise
 recorded the marker, pruned that family's stale routes (RFC 4724 §4.2) and recomputed
@@ -2482,7 +2482,7 @@ Other implementations disagree:
    `ipv6_capable_peers`. Our OPEN lists only `<1, 1>` and `<2, 1>`, so every other family
    is never negotiated. Both sets are rebuilt at each `on_established` and cleared at
    `on_terminated`, so no permission survives a reconnect.
-3. **Malformed input keeps its own handling.** `pathvector-session` decides RFC 7606 /
+3. **Malformed input keeps its own handling.** `ironbgp-session` decides RFC 7606 /
    RFC 4760 errors (duplicate MP attribute §3(g), bad NLRI §5.3, next-hop length §7.11)
    with no knowledge of negotiation, before the daemon sees the UPDATE. The daemon's own
    RFC 7606 checks in `process_update` (§3(d) missing mandatory attributes, §5.2 missing
@@ -2490,7 +2490,7 @@ Other implementations disagree:
    (`WireShape`), so discarding a family neither hides a required reset nor turns a
    treat-as-withdraw into a reset. A family not being negotiated is never itself a reason
    for treat-as-withdraw or a reset.
-4. **Observable.** `pathvectord_bgp_unnegotiated_family_discarded_total{peer, family,
+4. **Observable.** `ironbgpd_bgp_unnegotiated_family_discarded_total{peer, family,
    kind}` counts one per discarded part (field, MP attribute or End-of-RIB). `family` is
    one of `ipv4_unicast`, `ipv6_unicast`, `ipv4_multicast`, `ipv6_multicast`, `other`, and
    `kind` one of `announcement`, `withdrawal`, `end_of_rib`, so a peer cannot create a
@@ -2564,7 +2564,7 @@ restart time, the opposite of the intent.
    ends its sending direction, and reports `Retired` at once, as before: it sends
    nothing more, takes no command, and cannot revive the removed peer. Its
    connection is not closed then.
-2. **The drain has an owner: `CloseDrains`** (`pathvector-session`, a
+2. **The drain has an owner: `CloseDrains`** (`ironbgp-session`, a
    `tokio_util` `TaskTracker`), given to every session in
    `SessionConfig::close_drains`. Before it emits `Retired`, the session hands
    over the connection, which is read and discarded until the peer ends it,
@@ -2575,7 +2575,7 @@ restart time, the opposite of the intent.
    its connection.
 3. **An expiry is observable.** The session logs "close drain expired,
    NOTIFICATION delivery not confirmed" and counts
-   `pathvector_session_close_drain_expired_total{peer}`.
+   `ironbgp_session_close_drain_expired_total{peer}`.
 4. **The daemon owns one `CloseDrains`** (`DaemonState::close_drains`), shared by
    every session it spawns (`SpawnConfig`, `peer_session`). A removed peer's drain
    outlives its registry entry and is still tracked. Shutdown, after collecting
@@ -2651,7 +2651,7 @@ two toward a confederation member on the way out.
    `SessionEstablished` (`SessionInfo::peer_type`), and the transport hands it to the
    codec there (`BgpReader::set_peer_type`), next to the ASN width. Applying the rule in
    the FSM after decoding was rejected: the decoder records a policy for each error,
-   and the transport logs it and `pathvector-bmp` reports it, so it would have been
+   and the transport logs it and `ironbgp-bmp` reports it, so it would have been
    wrong wherever it was read before the FSM corrected it.
 2. **A confederation member is internal for LOCAL_PREF and external for ORIGINATOR_ID
    and CLUSTER_LIST** (`is_external_neighbor_for` in `update.rs`). It matches what the
@@ -2675,7 +2675,7 @@ two toward a confederation member on the way out.
 
 - An eBGP peer's malformed LOCAL_PREF no longer withdraws its route; an iBGP peer's
   malformed ORIGINATOR_ID or CLUSTER_LIST, or an empty CLUSTER_LIST, does.
-- Every caller of `decode_with_limit_and_caps` states a peer type. `pathvector-bmp`
+- Every caller of `decode_with_limit_and_caps` states a peer type. `ironbgp-bmp`
   passes the monitored peer's (internal when the two OPENs carry the same AS).
 - If RFC 5065 or a later RFC says a confederation member is internal for route
   reflection, item 2 and the daemon's issue #69 rule change together.
@@ -2700,14 +2700,14 @@ report, had to know the lists.
 
 ### Decision
 
-- `crates/` holds what ships: `pathvector` (CLI), `pathvectord`, `pathvector-bmp`,
-  `pathvector-client`, `pathvector-credentials`, `pathvector-policy`, `pathvector-rib`,
-  `pathvector-rpki`, `pathvector-session`, `pathvector-sys`, `pathvector-types`.
-- `tools/` holds test and development tooling: `pathvector-e2e`, `pathvector-fuzz`,
-  `pathvector-lab`, `pathvector-loadtest`, `pathvector-mrt`, `pathvector-stress`.
+- `crates/` holds what ships: `ironbgp` (CLI), `ironbgpd`, `ironbgp-bmp`,
+  `ironbgp-client`, `ironbgp-credentials`, `ironbgp-policy`, `ironbgp-rib`,
+  `ironbgp-rpki`, `ironbgp-session`, `ironbgp-sys`, `ironbgp-types`.
+- `tools/` holds test and development tooling: `ironbgp-e2e`, `ironbgp-fuzz`,
+  `ironbgp-lab`, `ironbgp-loadtest`, `ironbgp-mrt`, `ironbgp-stress`.
 - `proto/`, `lab/`, `docs/`, `scripts/` and the root documents stay where they were.
 - The root `Cargo.toml` lists the members as `crates/*` and `tools/*`, excluding
-  `tools/pathvector-fuzz`, which stays its own workspace with its own `Cargo.lock`.
+  `tools/ironbgp-fuzz`, which stays its own workspace with its own `Cargo.lock`.
 - `codecov.yml`'s product and tooling lists are `crates/**` and `tools/**`.
   `scripts/check-codecov-paths.py` still fails CI for a crate covered by neither list
   or both; with directory lists that means a crate outside `crates/` and `tools/`,
@@ -2725,7 +2725,7 @@ report, had to know the lists.
 
 ### Consequences
 
-- Links to the old paths on GitHub (`blob/main/pathvectord/...`) break; GitHub does
+- Links to the old paths on GitHub (`blob/main/ironbgpd/...`) break; GitHub does
   not redirect moved files. Accepted: the repository's own links were updated, and
   history (`git log --follow`) follows the moves, which were committed as renames
   with no content change.
@@ -2757,7 +2757,7 @@ loops on a batch that keeps succeeding, and one that gives up believes routes ar
 missing that are advertised.
 
 Measured on `main` before this change, with tonic's generic client at its default
-4 MiB receive limit (`crates/pathvectord/tests/originate_response_bound.rs`): 50,000
+4 MiB receive limit (`crates/ironbgpd/tests/originate_response_bound.rs`): 50,000
 /32s (a 1.3 MB request) to four established peers drew a 5,900,306-byte response, the
 client got `OUT_OF_RANGE`, and `ListOriginatedRoutes` held all 50,000 routes. A
 request of exactly 4 MiB drew 6,214,155 bytes with one peer and 17,035,080 with four.
@@ -2782,9 +2782,9 @@ documented error, and shows when it is hit.
    The proto documents the status for every RPC, and the daemon returns `OUT_OF_RANGE`
    for nothing else.
 3. **The refusal is counted.** A server layer (`management::CountTooLarge`) counts
-   `OUT_OF_RANGE` answers in `pathvectord_grpc_requests_too_large_total{method}` and
+   `OUT_OF_RANGE` answers in `ironbgpd_grpc_requests_too_large_total{method}` and
    logs a warning.
-4. **`pathvector-client`'s `OriginateRoutesOutcome` loses `results`** (and
+4. **`ironbgp-client`'s `OriginateRoutesOutcome` loses `results`** (and
    `OriginatedPrefix` goes): a field that is always empty would read as "no peer has
    this route". The client docs say `OUT_OF_RANGE`, which is what tonic returns for a
    size refusal at either end, where they said `RESOURCE_EXHAUSTED`.
@@ -2834,7 +2834,7 @@ documented error, and shows when it is hit.
 - A client that read `results` from `OriginateRoutes` gets an empty list. One that
   compared each peer's next hop with the one it asked for must read
   `ListOriginatedRoutes` instead, or ask for `NEXT_HOP_REQUIREMENT_EXACT`. Nothing in
-  this repository read it but `pathvector-client`, which no longer exposes it.
+  this repository read it but `ironbgp-client`, which no longer exposes it.
 - A request over 4 MiB is refused for every RPC, as before, but now with a documented
   status and a metric.
 - `tests/originate_response_bound.rs` drives the bound from both sides with 1 and 4
@@ -2932,8 +2932,8 @@ performance, never correctness").
    what the controller does send is advertised as usual. Blocks are therefore not lifted by
    this speaker; obsolete ones (withdrawn while the daemon was down, and not sent again)
    linger up to the router's stale timer. The state is loud: a WARN at the timeout,
-   `pathvectord_replay_timeouts_total`, `pathvectord_replay_incomplete` = 1 with
-   `pathvectord_replay_incomplete_seconds` growing, and `replay_incomplete` as a degraded
+   `ironbgpd_replay_timeouts_total`, `ironbgpd_replay_incomplete` = 1 with
+   `ironbgpd_replay_incomplete_seconds` growing, and `replay_incomplete` as a degraded
    reason on `/readyz`. It stays ready: readiness must not wait for the controller, or a
    controller that waits for readiness never replays. The operator's ways out: have the
    controller call `CompleteReplay` (any gRPC client can, with the instance id from
@@ -3019,12 +3019,12 @@ Clauses re-read from rfc-editor.org on 2026-12-06. RFC 4724 is updated only by R
 - `replay_timeout` is now an alert and a session-start deadline, never a correctness switch
   for End-of-RIB. It still has to be shorter than the router's remaining Restart Time;
   validation and the startup warning are unchanged.
-- Evidence: `crates/pathvectord/tests/forwarding_state_after_restart.rs`
+- Evidence: `crates/ironbgpd/tests/forwarding_state_after_restart.rs`
   (`a_planned_restart_whose_replay_outlasts_the_timeout_withholds_end_of_rib`, F = 1);
-  `crates/pathvectord/tests/replay_gate.rs` (`a_partial_replay_waits_for_the_timeout`;
+  `crates/ironbgpd/tests/replay_gate.rs` (`a_partial_replay_waits_for_the_timeout`;
   `a_replay_slower_than_the_timeout_gets_its_end_of_rib_from_complete_replay`, 2,000 routes
   replayed in batches paced to outlast the timeout; `without_complete_replay_end_of_rib_is_never_sent`);
-  `crates/pathvectord/src/daemon/replay_end_of_rib_tests.rs`; `replay_tests.rs` (a day past
+  `crates/ironbgpd/src/daemon/replay_end_of_rib_tests.rs`; `replay_tests.rs` (a day past
   the timeout on a paused clock); the gate and queue unit tests. The ordering of decision 3:
   `replay_gate.rs` `end_of_rib_follows_every_route_accepted_before_complete_replay` (20,000
   large routes in both families, `CompleteReplay` right after the last `OriginateRoutes`,
@@ -3117,7 +3117,7 @@ longer refused for not pairing with the connection that is gone.
 
 ### Consequences
 
-- `crates/pathvector-session/src/transport/candidate_idle_tests.rs` covers the decode-error
+- `crates/ironbgp-session/src/transport/candidate_idle_tests.rs` covers the decode-error
   path in both orders, a candidate that cannot complete, a held-down session, and a
   simultaneous dial on reconnect with each identifier ordering. Negative controls switch on
   the old half-open adoption (`Mutant::HalfOpenAdoptionInIdle`) and the missing
@@ -3190,10 +3190,10 @@ of 100 ms.
    nothing is stored per batch, and after a restart the controller replays its desired
    state before `CompleteReplay`. A replayed batch is applied in holds like any other;
    the replay hold and End-of-RIB (ADR-019, #282) are unchanged.
-7. **Metrics.** Each hold is one sample of `pathvectord_state_lock_hold_seconds{kind}`
+7. **Metrics.** Each hold is one sample of `ironbgpd_state_lock_hold_seconds{kind}`
    (`grpc_originate_batch`, `grpc_withdraw_batch`, and the read holds of the check,
    `grpc_originate_batch_check`), so the histogram's count is the number of holds and
-   each sample its duration. `pathvectord_state_lock_wait_seconds{kind="grpc_originate"}`
+   each sample its duration. `ironbgpd_state_lock_wait_seconds{kind="grpc_originate"}`
    is what a single change waited. No new metric.
 8. **A refusal fits in its trailer.** A refused request is answered with a status
    whose message is at most 1 KiB (`grpc_batch::MESSAGE_BYTES`): for a refusal over
@@ -3418,16 +3418,16 @@ the changelog and the README. A `traceroute` counts the hops.
   makes such a session fail to establish.
 - **Fragments.** RFC 5082 §5.4: non-initial fragments carry no TCP header and cannot be
   classified. The kernel checks the reassembled datagram's TTL; nothing more is done.
-- **Other platforms.** Only Linux has an adapter for the minimum (`pathvector-sys`,
+- **Other platforms.** Only Linux has an adapter for the minimum (`ironbgp-sys`,
   `min_ttl`). The outbound TTL uses portable `IP_TTL` / `IPV6_UNICAST_HOPS` and works
   everywhere.
 
 ### Evidence
 
-- `pathvector-sys` `min_ttl`: the minimum set is the minimum the kernel reports, both
+- `ironbgp-sys` `min_ttl`: the minimum set is the minimum the kernel reports, both
   families, ends of the range; a TTL set to 255 and restored reads back as a fresh
   socket's.
-- `pathvector-session` `transport::ttl_tests`, on loopback where a packet arrives with
+- `ironbgp-session` `transport::ttl_tests`, on loopback where a packet arrives with
   the TTL it was sent with, so a client's own `IP_TTL` stands in for distance and no
   privilege is needed:
   - read back with `getsockopt`: the dialled socket, and the accepted socket (through a
@@ -3443,8 +3443,8 @@ the changelog and the README. A `traceroute` counts the hops.
     accepts the GTSM dial.
 - `transport::listener` tests: the listening socket, and its replacement after a key
   change, send at 255; a client requiring 255 completes its handshake with it.
-- `pathvectord`: `peer_session` gives each peer type its TTL; validation and
-  `pathvectord check` refuse each invalid combination with a message naming the key
+- `ironbgpd`: `peer_session` gives each peer type its TTL; validation and
+  `ironbgpd check` refuse each invalid combination with a message naming the key
   (`validation/tests.rs`, `tests/check_command.rs`).
 - Against a router, `lab/ceos-multihop` (Arista cEOS 4.32.0F two IP hops away
   through a Linux router, IPv4 and IPv6, image built from this change), judged by
@@ -3709,7 +3709,7 @@ carries no new data, so its acknowledgement does not move `snd_una`.
 - Tests: `tests/send_hold_zero_window.rs` (real TCP; the idle test fails without the fix,
   never closing in 30 s), unit tests of the session's looks with a mock that acknowledges
   on command, a property of the sink's accounting against a model, and
-  `pathvector-sys::send_queue`'s own tests on a real socket.
+  `ironbgp-sys::send_queue`'s own tests on a real socket.
 
 ---
 
@@ -3908,7 +3908,7 @@ host, is the measured result.
 
 ### Context
 
-`pathvector_client::types::Prefix` checked that its text was CIDR but kept the text as
+`ironbgp_client::types::Prefix` checked that its text was CIDR but kept the text as
 given, and its `Eq`, `Hash` and `Ord` compared that text. `10.0.0.1/8` and `10.0.0.0/8`
 were different prefixes, and so were `2001:DB8::/32` and `2001:db8::/32`. A controller
 that keeps its desired set as `Prefix` values and compares it with what the daemon
@@ -3928,7 +3928,7 @@ with NLRI whose lengths overrun the field. A prefix is therefore a length and th
 it covers, and the daemon already treats it so: `OriginateRoute` with `10.1.2.3/8` and
 with `10.200.0.1/8` makes one route, listed as `10.0.0.0/8`
 (`issue_71_originate_with_host_bits_is_one_canonical_destination` in
-`crates/pathvectord/src/grpc.rs`). An IPv6 address has many spellings (RFC 4291 §2.2);
+`crates/ironbgpd/src/grpc.rs`). An IPv6 address has many spellings (RFC 4291 §2.2);
 RFC 5952 §4 gives the one systems "SHOULD" generate (lowercase, no leading zeros, the
 longest run of zero fields as `::`, never for a single field), and Rust's
 `Ipv6Addr` `Display` writes it.
@@ -3948,7 +3948,7 @@ longest run of zero fields as `::`, never for a single field), and Rust's
    prefix is not.
 4. **`Prefix::network()`** returns the network address. `address()`, which returned
    the address with its host bits as given, is deprecated and now returns the same.
-5. This ships in `pathvector-client` 0.2.0, a breaking release.
+5. This ships in `ironbgp-client` 0.2.0, a breaking release.
 
 ### Rationale
 
@@ -3971,7 +3971,7 @@ longest run of zero fields as `::`, never for a single field), and Rust's
   `(network(), length())` for that.
 - The CLI's dashboard keys its route table by `(network(), length())` alone, as the
   text no longer distinguishes spellings.
-- Tests: `crates/pathvector-client/src/prefix.rs` (`ipv4_host_bits_are_cleared`,
+- Tests: `crates/ironbgp-client/src/prefix.rs` (`ipv4_host_bits_are_cleared`,
   `ipv6_spellings_are_one_prefix`, `equal_prefixes_hash_alike`,
   `different_destinations_differ`), with expected values worked out from the RFCs, not
   from the code. Removing the masking or the respelling, or comparing strings as text,
@@ -4031,7 +4031,7 @@ Three causes, each found by timing the piece:
 ### Decision
 
 1. **Tables that grow to the size of the table grow a segment at a time**
-   (`pathvector_rib::growing`). `GrowingTable` is an extendible hash table: a directory
+   (`ironbgp_rib::growing`). `GrowingTable` is an extendible hash table: a directory
    of `2^depth` slots, each naming a segment, each segment a `hashbrown` table of at
    most `SEGMENT_BUCKETS` (1,024) buckets. Hash bits 32 and up choose the
    slot. A full segment at its largest is split in two on its next bit, into two new
@@ -4074,7 +4074,7 @@ Three causes, each found by timing the piece:
    `pump_all` already did. Marking is not paced: it is one entry per decision the batch
    made, which the batch's events bound.
 
-4. **The allocator purges on its own threads.** `pathvectord` builds `tikv-jemallocator`
+4. **The allocator purges on its own threads.** `ironbgpd` builds `tikv-jemallocator`
    with `background_threads`. Segments are allocated and freed as tables grow, and
    without it jemalloc returned freed pages to the kernel inline, in whichever hold
    allocated next: up to 28.5 ms of system time in one hold (Evidence).
@@ -4096,7 +4096,7 @@ Three causes, each found by timing the piece:
 
 ### Evidence
 
-**Model of the RIBs** (`pathvector-rib/src/size_model_tests.rs`): 3 seeds × 120,000
+**Model of the RIBs** (`ironbgp-rib/src/size_model_tests.rs`): 3 seeds × 120,000
 steps of announcements, withdrawals and session ends (with the teardown's list of the
 peer's prefixes cut short at random) on a table that grows through eight segments' worth
 of prefixes, checked against RFC 4271 §9.1.2 computed from a model of each peer's
@@ -4140,7 +4140,7 @@ interleaved series of this change (jemalloc's defaults) had, at 8 receivers only
 pump holds of up to 28.5 ms and `grow` batch holds of up to 49.6 ms (76.6 ms in an
 earlier run), against 2.4 ms on `main`. The hold trace now records the holding thread's
 `getrusage(RUSAGE_THREAD)` counters and the segments it grew or split
-(`pathvector_rib::growing::stats`). Every hold over 5 ms was kernel time without page
+(`ironbgp_rib::growing::stats`). Every hold over 5 ms was kernel time without page
 faults: a 15.3 ms pump hold was 14.0 ms system and 1.3 ms user, 0 minor faults, 24
 splits taking 14.8 ms; a 14.1 ms batch hold 14.0 ms system, 6 splits taking 13.2 ms; and
 a 7.9 ms hold was all system time with one 5 µs split, so it is not the work of moving
@@ -4219,7 +4219,7 @@ bit (§3) or the Restarting Speaker's procedures (§4.1), which are what this de
   be sent."
 
 For a router, the forwarding state of the routes it advertised is its FIB: packets keep
-flowing along it while BGP restarts. pathvectord with `fib_install = false` forwards nothing.
+flowing along it while BGP restarts. ironbgpd with `fib_install = false` forwards nothing.
 The routes it advertises name a next hop elsewhere (the router's discard route, or the next
 hop the controller chose), and the forwarding they direct happens at the router; this
 process's restart does not touch it. What the process does hold is the **set of routes it
@@ -4365,7 +4365,7 @@ true; it covers more than the router kept.
   inside the router's Restart Time. Measured below.
 - Compaction holds, transiently, one map entry per prefix in the file.
 - Not done: the `.corrupt` copy is overwritten by the next damaged store; the store has no
-  `pathvectord check` path warning yet beyond what startup reports.
+  `ironbgpd check` path warning yet beyond what startup reports.
 
 **Measured** (`originated_store_tests::store_at_table_size`, release build, this
 workstation's NVMe disk; ignored test, run by hand):
@@ -4435,10 +4435,10 @@ An IOS-XR lab run (a Graceful Restart helper without "N", about 2.9M IPv4 routes
 session) stopped the daemon in `withdraw` mode three times. Once, the router kept our routes
 as stale until its restart timer ran out instead of removing them at the stop. The daemon had
 written its Cease, logged "close drain expired, NOTIFICATION delivery not confirmed", counted
-`pathvector_session_close_drain_expired_total`, and exited 0.
+`ironbgp_session_close_drain_expired_total`, and exited 0.
 
 What the connection does, read from the code and checked over loopback TCP
-(`pathvector-session/tests/close_drain_no_reset.rs`):
+(`ironbgp-session/tests/close_drain_no_reset.rs`):
 
 - A retired session writes the NOTIFICATION, ends its sending direction (a FIN) and hands
   the connection to `CloseDrains`. The drain reads and discards whatever arrives
@@ -4556,7 +4556,7 @@ The clauses, read from the RFC text:
 - RFC 8950 §4: "A BGP speaker MUST only advertise the IPv4 or VPN-IPv4 NLRI with an IPv6 next
   hop to a BGP peer if the BGP speaker has first ascertained via the BGP Capability
   Advertisement that the BGP peer supports the Extended Next Hop Encoding capability for the
-  relevant AFI/SAFI pair." pathvectord does not advertise or negotiate that capability, so an
+  relevant AFI/SAFI pair." ironbgpd does not advertise or negotiate that capability, so an
   IPv4 route always carries an IPv4 next hop.
 
 ### Decision
@@ -4579,7 +4579,7 @@ The clauses, read from the RFC text:
    their own: those over IPv4, and those whose local address is link-local.
 4. **No IPv6 next hop is never silent.** When a session comes up having negotiated IPv6
    unicast and neither address exists, the daemon logs a WARN that names the peer and
-   `local_ipv6`, and sets `pathvectord_bgp_ipv6_next_hop_missing{peer}` to 1 until the session
+   `local_ipv6`, and sets `ironbgpd_bgp_ipv6_next_hop_missing{peer}` to 1 until the session
    ends. The routes concerned are withheld as before (an `MP_REACH_NLRI` with `::` is not a
    valid next hop, RFC 4271 §6.3), and `GetExportStatus` reports each one as withheld for want
    of a local IPv6 address. Not chosen: refusing to start. The daemon offers IPv6 unicast to
@@ -4644,7 +4644,7 @@ announced.
    1.9 times today's global table, so about 450 MB for a full load in flight at the bound) limits the records one answer stages: the distinct records of
    a full (Reset Query) load, or the distinct records an incremental (Serial Query) update
    mentions. It counts what occupies memory, not PDUs: a record repeated in an update is staged
-   once. `[daemon.rpki] max_answer_records` sets it in `pathvectord`.
+   once. `[daemon.rpki] max_answer_records` sets it in `ironbgpd`.
 2. **Invariant.** Once a PDU has been judged, a transfer in flight holds at most
    `max_answer_records` staged records. The record that would make it one more is staged,
    found to be over, and dropped with the transfer at once, so the memory of an answer is
@@ -4656,7 +4656,7 @@ announced.
    they were, so refusing a transfer never extends how long the old data is trusted (it expires
    at the deadline its own End of Data set, RFC 8210 §6). The next connection, after the Retry
    Interval, asks again from the same serial. `status().last_error` names the bound, and
-   `pathvectord`'s `RpkiCacheDisconnected` health condition reports it.
+   `ironbgpd`'s `RpkiCacheDisconnected` health condition reports it.
 4. **Why that is safe.** The client behaves as it does for a cache it cannot reach: it keeps
    validating with the last completed data until that data expires, then every route is
    `NotFound` (ROV fails open, as already documented for expiry). It never publishes a partial
@@ -4676,9 +4676,9 @@ announced.
    holds the most records one answer has staged since the client started: each completed
    answer, and an unfinished one at the warning and at its refusal (bound + 1), so a cache
    whose table jumps past the bound in one answer is still seen. It never falls; with
-   `status().max_answer_records` it says how close the cache has come. `pathvectord`
-   publishes both as gauges, `pathvectord_rpki_answer_records` and
-   `pathvectord_rpki_answer_records_limit`, each heartbeat, so alerting needs no logs (an
+   `status().max_answer_records` it says how close the cache has come. `ironbgpd`
+   publishes both as gauges, `ironbgpd_rpki_answer_records` and
+   `ironbgpd_rpki_answer_records_limit`, each heartbeat, so alerting needs no logs (an
    answer that crosses the warning and never completes sends no change notification, which
    is why the heartbeat publishes them). `GetRpkiStatus` carries them as
    `largest_answer_records` and `max_answer_records`, new fields 8 and 9, which older clients
@@ -4696,7 +4696,7 @@ announced.
   data stays and still expires at its own deadline; an answer of exactly the bound commits;
   a record repeated in an update counts once; an answer that reaches three quarters of the
   bound warns once, the next such answer warns again, and one just below it does not;
-  `largest_answer_records` follows completed and refused answers). `pathvectord`:
+  `largest_answer_records` follows completed and refused answers). `ironbgpd`:
   `daemon::tests::rpki_rov` (the gauges carry the status, and are absent without RPKI) and
   `grpc::tests::get_rpki_status_reports_the_answer_size_and_its_bound`.
 
@@ -4712,16 +4712,16 @@ empty that filter enables ERROR only, so every WARN line was discarded unless th
 set `RUST_LOG`. Several of those lines are the signal the design records point operators to:
 an unconfirmed NOTIFICATION delivery at a `withdraw` stop (ADR-075), a peer that has no IPv6
 next hop (ADR-076), an RTR answer near `max_answer_records` (ADR-077), close-drain expiry,
-and configuration warnings at a start. `pathvectord check` printed its warnings, but a start
+and configuration warnings at a start. `ironbgpd check` printed its warnings, but a start
 of the same file did not.
 
 The default could be INFO or WARN. The INFO lines are of two kinds:
 
 - once per event an operator wants to see: startup, listeners, `daemon ready`, a session
   established or terminated, Graceful Restart and replay transitions, a stop;
-- once per message or call: a line per received UPDATE (`crates/pathvectord/src/daemon/route.rs`,
+- once per message or call: a line per received UPDATE (`crates/ironbgpd/src/daemon/route.rs`,
   with its accepted, rejected and withdrawn counts) and a line per single-route
-  `OriginateRoute` and `WithdrawOriginatedRoute` call (`crates/pathvectord/src/grpc.rs`).
+  `OriginateRoute` and `WithdrawOriginatedRoute` call (`crates/ironbgpd/src/grpc.rs`).
 
 The second kind grows with the table and with choices the daemon does not make. A peer that
 sends a 3-million-route table one route per UPDATE writes 3 million lines; the same table
@@ -4732,7 +4732,7 @@ batch. These counts come from the code, not from a run at that size.
 ### Decision
 
 With `RUST_LOG` unset, empty, or holding no valid directive, the filter is WARN
-(`fn log_filter` in `crates/pathvectord/src/main.rs`). A `RUST_LOG` that names at least one
+(`fn log_filter` in `crates/ironbgpd/src/main.rs`). A `RUST_LOG` that names at least one
 directive replaces the default, as before: `RUST_LOG=info` adds INFO, `RUST_LOG=error`
 narrows to errors, and a per-crate filter logs only that crate.
 
@@ -4744,15 +4744,15 @@ stay one setting away, and the deploy docs say what that setting costs.
 ### Consequences
 
 - A start's configuration warnings, and every operational WARN, are logged with no
-  configuration. Lifecycle lines such as `daemon ready` and `pathvectord stopped` need
+  configuration. Lifecycle lines such as `daemon ready` and `ironbgpd stopped` need
   `RUST_LOG=info`; health and metrics report the same states without logs.
 - Some WARN lines are also once per route, but only while something fails for each route:
   a kernel install refused for every route (no `CAP_NET_ADMIN`) logs a line per route. That
-  volume follows a fault, which also shows in `pathvectord_bgp_fib_write_failures_total`
+  volume follows a fault, which also shows in `ironbgpd_bgp_fib_write_failures_total`
   and as `kernel_fib_routes_not_applied` in `/readyz`.
 - Moving the per-message INFO lines to DEBUG would make INFO safe as a default. That is the
   level rule issue #258 asks for ("no INFO-or-above logs per route") and is left to it.
-- Tests: `crates/pathvectord/tests/default_log_level.rs` runs the binary with `RUST_LOG`
+- Tests: `crates/ironbgpd/tests/default_log_level.rs` runs the binary with `RUST_LOG`
   removed and empty (a configuration warning is logged at WARN and an INFO line is not),
   and with `RUST_LOG=error` and `RUST_LOG=info` (each overrides the default).
 
@@ -4767,7 +4767,7 @@ ADR-078 made WARN the default because some INFO lines were written once per rece
 UPDATE or once per management call, and left the level rule to issue #258. The speaker this
 daemon is to replace logs, at its default level, each session coming up and going down with
 the NOTIFICATION that ended it, and operators send that log to syslog. With ADR-078's
-default, pathvectord logged neither a session coming up nor one ended by the peer's Cease,
+default, ironbgpd logged neither a session coming up nor one ended by the peer's Cease,
 and a session refused before Established (a Bad Peer AS, an unsupported capability) left
 nothing in the log at any level but DEBUG. Nothing tied a line from a session's task to
 its peer except a `peer` field that each line had to remember to add.
@@ -4781,14 +4781,14 @@ what peers and controllers send. The per-UPDATE summary (`daemon/route.rs`) and 
 `OriginateRoute`, `OriginateRoutes`, `WithdrawOriginatedRoute` and
 `WithdrawOriginatedRoutes` lines (`grpc.rs`) move from INFO to DEBUG.
 
-**Session lines**, on the target `pathvectord::session`
-(`pathvector_session::transport::SESSION_LOG_TARGET`):
+**Session lines**, on the target `ironbgpd::session`
+(`ironbgp_session::transport::SESSION_LOG_TARGET`):
 
 - `session established`, INFO, with `peer`, `peer_as`, `peer_bgp_id`, `local_address`,
   `hold_time`, `peer_type`.
 - `session down`, one per Established session that ends (it replaces the two
   `session terminated` lines), with `peer`, `peer_as`, `reason` (the label of
-  `pathvectord_bgp_sessions_terminated_total`), the NOTIFICATION's `error_code`,
+  `ironbgpd_bgp_sessions_terminated_total`), the NOTIFICATION's `error_code`,
   `error_subcode` and `notification` (its names), and `routes` (`withdrawn`, or the families
   kept stale for Graceful Restart with `restart_time`). INFO when the daemon was asked to
   stop the session (`operator_stop`), WARN for any other end: the session went down
@@ -4806,12 +4806,12 @@ The names come from RFC 4271 §4.5 ("If no appropriate Error Subcode is defined,
 error registries; a value with no registered name is `Unknown`.
 
 **Span.** Each session task runs in a span `session{peer, peer_as}`
-(`pathvector_session::transport::session_span`), at ERROR level so that any filter that
+(`ironbgp_session::transport::session_span`), at ERROR level so that any filter that
 logs a line enables it: a disabled span adds nothing to the lines inside it, and the default
 filter is WARN.
 
 **Default filter.** With `RUST_LOG` unset, empty or naming no valid directive, the filter is
-`warn,pathvectord::session=info`. The session lines are one per session event, so their
+`warn,ironbgpd::session=info`. The session lines are one per session event, so their
 number follows the peers' sessions, not the table, which is the condition ADR-078 set for
 a default. A `RUST_LOG` that names a directive still replaces the default whole.
 
@@ -4828,7 +4828,7 @@ to the owner.
 - `RUST_LOG=info` no longer writes a line per UPDATE or per origination call.
 - The `peer` field stays on lines written outside a session task (the event loop's,
   the API's); the span covers lines from inside it.
-- Tests: `transport/tests/session_log.rs` (pathvector-session) checks the NOTIFICATION lines'
+- Tests: `transport/tests/session_log.rs` (ironbgp-session) checks the NOTIFICATION lines'
   levels, fields and span for a received Cease, a sent Bad Peer AS and a sent
   administrative Cease, that every line from a session task is in its span, and that the
   span is at ERROR. `message::notification::tests` checks every (code, subcode) pair's name
@@ -4857,14 +4857,14 @@ colour escapes into the journal.
 
 ### Decision
 
-**Per-route lines.** On the target `pathvectord::route`, at DEBUG: `route originated`
+**Per-route lines.** On the target `ironbgpd::route`, at DEBUG: `route originated`
 (`prefix`, `next_hop`, `afi`) and `route withdrawn` (`prefix`, `afi`), one per route an
 origination call applies. They are written after the call has applied its routes, with the
 state lock released, and for a batch on the blocking pool, where the batch was parsed
 (ADR-064). A call checks once whether the target is enabled at DEBUG; when it is not, it
 copies nothing and writes nothing per route. The lines are DEBUG, not INFO on their own
 target, so that `RUST_LOG=info` stays bounded. They can be turned on alone with
-`RUST_LOG=warn,pathvectord::session=info,pathvectord::route=debug`.
+`RUST_LOG=warn,ironbgpd::session=info,ironbgpd::route=debug`.
 
 **Summary.** `originated routes changed`, INFO, on the same target. It gives the routes
 originated and the originated routes withdrawn in each family since the last summary, the
@@ -4873,7 +4873,7 @@ heartbeat, at most once per `SUMMARY_INTERVAL` (10 s) and only after a change. S
 is bounded by time: at most 8,640 lines a day, whatever the table size and however the
 controller batches. The interval sets only how fresh the summary is; the counts are kept
 whole between summaries, so every change is in exactly one. The default filter becomes
-`warn,pathvectord::session=info,pathvectord::route=info`.
+`warn,ironbgpd::session=info,ironbgpd::route=info`.
 
 **Syslog: through the journal, with priorities.** When standard output is the stream
 `JOURNAL_STREAM` names (its device and inode, compared as systemd.exec(5) asks), each line
@@ -4918,8 +4918,8 @@ priority.
 
 ### Context
 
-The name `pathvector` is already used by an established, unrelated BGP project
-(`natesales/pathvector`, pathvector.io), which automates BGP configuration for BIRD.
+The name `ironbgp` is already used by an established, unrelated BGP project
+(`natesales/ironbgp`, ironbgp.io), which automates BGP configuration for BIRD.
 Anyone searching for this project finds that one first, and the two are easily confused.
 Nothing is deployed yet, so no dashboards, configurations or scripts depend on the
 current names: the rename will never be cheaper than now.
@@ -4949,12 +4949,12 @@ the matching domains were unregistered. That check was a search, not legal clear
 ### Consequences
 
 - The GitHub repository is renamed by the owner. GitHub redirects the old URLs and
-  remotes, provided no new repository named `pathvector` is created on the account.
+  remotes, provided no new repository named `ironbgp` is created on the account.
 - The rename is done in stages, each its own PR: crates and programs; wire and
   operator-facing names (gRPC package, metric prefix, config and environment names,
   container image); documentation and the book. Each stage says what an existing
   user must change.
-- `pathvector-client` is already published on crates.io and cannot be renamed. An
+- `ironbgp-client` is already published on crates.io and cannot be renamed. An
   `ironbgp-client` crate is published, and the old crate gets a final release whose
   README points to it.
 - History, closed issues and earlier ADRs keep the old name; they are not rewritten.
@@ -4975,7 +4975,7 @@ session, in the set of later changes (`FamilyQueue::changes`), which is sent old
 first. A peer that reads slower than the daemon applies a batch leaves a backlog there,
 and a single change made meanwhile was marked behind all of it.
 
-Measured at the peer (`crates/pathvectord/tests/urgent_during_batch.rs`: one eBGP peer
+Measured at the peer (`crates/ironbgpd/tests/urgent_during_batch.rs`: one eBGP peer
 in the test process that parses each UPDATE as it reads it; 2.9M IPv4 /32s in
 `OriginateRoutes` batches of 100,000, then withdrawn in batches; a block/unblock pair
 started every 20 ms throughout; release build, loopback, 3 interleaved runs):

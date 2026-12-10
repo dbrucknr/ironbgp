@@ -1,4 +1,4 @@
-## 2026-12-08 (pathvectord: opt-in Forwarding State bit after a crash, backed by a durable originated-route store — ADR-073, issue #282)
+## 2026-12-08 (ironbgpd: opt-in Forwarding State bit after a crash, backed by a durable originated-route store — ADR-073, issue #282)
 
 After a crash the first OPEN had the Forwarding State bit clear, so a Graceful
 Restart router removed every block it had kept for us as the session returned

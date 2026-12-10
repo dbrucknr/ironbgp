@@ -1,6 +1,6 @@
-//! Safe wrappers over OS-level socket APIs required by pathvector.
+//! Safe wrappers over OS-level socket APIs required by ironbgp.
 //!
-//! All unsafe code in the pathvector workspace lives here. Every other crate
+//! All unsafe code in the ironbgp workspace lives here. Every other crate
 //! maintains `unsafe_code = "forbid"` and calls this crate's safe public
 //! functions instead.
 //!

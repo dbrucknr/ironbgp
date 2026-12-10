@@ -10,7 +10,7 @@ merges. Corrected, each with its source; no operator value changed (all stay `un
   ADR-018 was not implemented. The per-peer export status of ADR-018 item 6 (#359) and a
   run against a receiving router (#280) are still missing, and the profile says so.
 - `management_exposure`: `/metrics` binds `metrics_address`, loopback by default (#307,
-  closed; ADR-013; `pathvectord/tests/metrics_bind.rs`), not every interface.
+  closed; ADR-013; `ironbgpd/tests/metrics_bind.rs`), not every interface.
 - Decisions table, `receivers` and the speaker-internal-fault row: PR #375 has merged, and
   the outbound fix is PR #379, open; the overflow reset is still current behaviour on `main`.
 - `router_software`: the e2e peers are FRR 10.7.1 (pinned by digest), BIRD 3.4.1 and

@@ -1,4 +1,4 @@
-## 2026-12-08 (pathvectord: no hold grows a table of the table's size; teardown and flush bounded — ADR-071)
+## 2026-12-08 (ironbgpd: no hold grows a table of the table's size; teardown and flush bounded — ADR-071)
 
 A hash table that ran out of room moved every entry into a new one in the
 insert that found it full. At 3M routes that was a 62 ms hold for the

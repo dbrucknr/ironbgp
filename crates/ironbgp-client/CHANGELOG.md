@@ -11,8 +11,8 @@ detect.
 
 ### Breaking changes
 
-- **The crate is renamed** from `pathvector-client` (ADR-081): depend on
-  `ironbgp-client` and import `ironbgp_client`. `PathvectorClient` is now
+- **The crate is renamed** from `ironbgp-client` (ADR-081): depend on
+  `ironbgp-client` and import `ironbgp_client`. `IronbgpClient` is now
   `IronbgpClient`; the old name remains as a deprecated type alias.
 - **`DaemonClient` has new required methods**: `originated_routes`,
   `originated_routes_page`, `complete_replay` (ADR-062), `get_export_status`

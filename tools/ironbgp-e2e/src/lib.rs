@@ -1,4 +1,4 @@
-//! Test harness for pathvector end-to-end tests.
+//! Test harness for ironbgp end-to-end tests.
 //!
 //! Each test creates a [`Harness`], which:
 //!

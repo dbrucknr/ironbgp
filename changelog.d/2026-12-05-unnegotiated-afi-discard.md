@@ -1,6 +1,6 @@
-## 2026-12-05 (pathvectord: routes of an address family the session did not negotiate are discarded and counted — ADR-057)
+## 2026-12-05 (ironbgpd: routes of an address family the session did not negotiate are discarded and counted — ADR-057)
 
-pathvectord applied every IPv4 and IPv6 unicast route it received, whatever the
+ironbgpd applied every IPv4 and IPv6 unicast route it received, whatever the
 session had negotiated: an IPv6-only session's classic IPv4 NLRI, or an IPv4-only
 session's `MP_REACH_NLRI` for IPv6, reached the Adj-RIB-In, the Loc-RIB, the FIB
 and other peers. An End-of-RIB of a family that was not negotiated was recorded and
@@ -16,7 +16,7 @@ capability still negotiates IPv4 unicast (ADR-055). No session is reset and noth
 treated as withdrawn for this; malformed UPDATEs keep their RFC 7606 / RFC 4760
 handling, which is judged on the UPDATE as received.
 
-New metric `pathvectord_bgp_unnegotiated_family_discarded_total{peer, family, kind}`,
+New metric `ironbgpd_bgp_unnegotiated_family_discarded_total{peer, family, kind}`,
 with closed label sets (`family`: `ipv4_unicast`, `ipv6_unicast`, `ipv4_multicast`,
 `ipv6_multicast`, `other`; `kind`: `announcement`, `withdrawal`, `end_of_rib`). A
 warning is logged at a session's first discard of each family, then at most one

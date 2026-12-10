@@ -1,4 +1,4 @@
-## 2026-12-03 (pathvector-rib, pathvectord: share the exported AS_PATH and pre-size the Adj-RIB-Out — issue #281)
+## 2026-12-03 (ironbgp-rib, ironbgpd: share the exported AS_PATH and pre-size the Adj-RIB-Out — issue #281)
 
 **Shared `AS_PATH`.** `AdjRibOut::insert` stored a separate copy of the
 exported `AS_PATH` for every route. That came to about 184 B per route per
@@ -18,7 +18,7 @@ session's tables are freed, so the initial dump does not grow the hash table
 step by step.
 
 **Results.** At 3M routes with 4,096-octet messages
-(`pathvector-stress/results/2026-12-03-adj-rib-out-aspath.md`):
+(`ironbgp-stress/results/2026-12-03-adj-rib-out-aspath.md`):
 
 - with 1 receiver, steady RSS falls from 2,745 to 2,190 MiB, and the run's
   peak, including a session reset, from 3,302 to 2,246 MiB;

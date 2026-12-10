@@ -2,7 +2,7 @@
 
 ## Motivation
 
-pathvector is a BGP control-plane implementation. Control-plane work is inherently
+ironbgp is a BGP control-plane implementation. Control-plane work is inherently
 low-throughput compared to data-plane forwarding, but predictable latency still matters:
 a slow decision process delays convergence, and a slow outbound pipeline delays
 advertisement to peers. We want concrete numbers on M2 Max hardware to answer three

@@ -1,7 +1,7 @@
-# Testing in pathvector
+# Testing in ironbgp
 
 This document describes the testing philosophy, patterns, and tooling used across the
-pathvector workspace. It covers all seven test layers — unit, doc, property-based, fuzz,
+ironbgp workspace. It covers all seven test layers — unit, doc, property-based, fuzz,
 snapshot, end-to-end, and dependency-inversion — and is intended as a reference for
 contributors.
 
@@ -44,7 +44,7 @@ We strive for transparency and aim for perfection in terms of system reliability
 
 BGP is a protocol where bugs have real consequences. A routing loop, a missed community
 strip, or an incorrect best-path decision can cause traffic to be misdirected or dropped
-at internet scale. Testing in pathvector reflects that seriousness:
+at internet scale. Testing in ironbgp reflects that seriousness:
 
 - **Tests are not an afterthought.** Every public function has at least one unit test.
   Every module maintains close to 100% line coverage.

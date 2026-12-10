@@ -1,4 +1,4 @@
-## 2026-12-06 (pathvector-session: a collision candidate completes its handshake when the session's connection fails — issue #165)
+## 2026-12-06 (ironbgp-session: a collision candidate completes its handshake when the session's connection fails — issue #165)
 
 A staged RFC 4271 §6.8 collision candidate whose OPEN was already validated was
 installed on a session that had just fallen to Idle (a decode error, #397; a

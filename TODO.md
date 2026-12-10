@@ -2287,7 +2287,7 @@ Tested via `test_on_fib_change_withdraws_when_next_hop_goes_down`,
 **Remaining seams** — `ironbgpd` still depends concretely on `AdjRibIn`, `AdjRibOut`,
 and `Policy<Route<Ipv4Addr>>` at the `DaemonState` level. Full inversion (allowing
 third-party RIB or policy implementations) would require `impl RibStore` + `impl PolicyEngine`
-traits in a new thin `pathvector-core` crate, or accepting upward dependency in
+traits in a new thin `ironbgp-core` crate, or accepting upward dependency in
 `ironbgp-rib`/`ironbgp-policy`. Deferred until the embedding use-case becomes concrete.
 
 ### Multi-path (ECMP)

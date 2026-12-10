@@ -1,4 +1,4 @@
-## 2026-12-07 (pathvectord: pump holds end within their time; a dump's UPDATEs go out full — ADR-068)
+## 2026-12-07 (ironbgpd: pump holds end within their time; a dump's UPDATEs go out full — ADR-068)
 
 In a release build the pump's lock holds ran past their 2 ms budget (p99
 2.06–2.15 ms, 1.8–5.1 % of holds past 2.05 ms): the clock was read every 64

@@ -48,7 +48,7 @@
     {
       "type": "timeseries",
       "title": "Block and unblock latency (probe), p50 and p99 over 30 s",
-      "description": "From the probe logs (ironbgp-lab probe-exporter), judged as a run's report judges them (probe.rs block_window and unblock_window), once each window is final. Block: send time of the first lost target probe minus the block RPC time (an upper bound on when the block took effect). Unblock: receive time of the first target probe delivered after the withdraw RPC, in send order, minus its time. Both include the pathvector client's start-up (burst.py prints it as rpc_p50). Dots: each cycle's latest value.",
+      "description": "From the probe logs (ironbgp-lab probe-exporter), judged as a run's report judges them (probe.rs block_window and unblock_window), once each window is final. Block: send time of the first lost target probe minus the block RPC time (an upper bound on when the block took effect). Unblock: receive time of the first target probe delivered after the withdraw RPC, in send order, minus its time. Both include the ironbgp client's start-up (burst.py prints it as rpc_p50). Dots: each cycle's latest value.",
       "id": 2,
       "datasource": {
         "type": "prometheus",

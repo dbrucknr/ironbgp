@@ -6,28 +6,28 @@
 
 **TL;DR**
 
-1. Eleven short chapters take you from "what is BGP?" to running pathvector against a real router.
+1. Eleven short chapters take you from "what is BGP?" to running ironbgp against a real router.
 2. Each chapter tells a story with one picture, then points at the exact file and function that does the work.
 3. Every chapter ends with exercises you run or predict, and three checks that tell you whether it stuck.
 
 **What you'll be able to do after this**
 
-- Choose the route through the course that fits you: running pathvector, or changing it.
+- Choose the route through the course that fits you: running ironbgp, or changing it.
 - Find each part of the daemon on a one-page map, and know which chapter explains it.
 - Build the two binaries and run your first command against a configuration file.
 
 ## Who this course is for
 
-The course is for anyone new to pathvector: an operator who will run it, a new
+The course is for anyone new to ironbgp: an operator who will run it, a new
 contributor who will change it, or an engineer who is at home with software
 but has not worked with [BGP](../glossary.md#bgp), the protocol routers use to
 tell each other which addresses they can reach. No networking background is
 assumed. Every term is defined the first time it is used and links to the
 [glossary](../glossary.md).
 
-The rest of this book already explains BGP and pathvector's design, in
-[BGP for pathvector operators](../bgp/index.md) and
-[How pathvector works](../how/index.md). This course does not repeat those
+The rest of this book already explains BGP and ironbgp's design, in
+[BGP for ironbgp operators](../bgp/index.md) and
+[How ironbgp works](../how/index.md). This course does not repeat those
 pages. It is a guided path through them and through the code, in an order
 that builds up one idea at a time, with something to do at each step.
 
@@ -67,7 +67,7 @@ are here to do.
 | [10. Capstone lab](10-capstone.md) | ✓ | ✓ |
 
 - **Operator route** (about two hours, plus the lab): enough to run
-  pathvector, tell a healthy daemon from a sick one, and restart it without
+  ironbgp, tell a healthy daemon from a sick one, and restart it without
   surprising the router it talks to. "Skim" means read the TL;DR, the
   picture and the checks.
 - **Contributor route** (about three hours, plus the lab): every chapter in
@@ -117,9 +117,9 @@ meeting them all once:
 ## The map
 
 This is the whole daemon on one page, with the chapter that explains each
-part. A [peer](../glossary.md#peer) is a router pathvector has a BGP session
+part. A [peer](../glossary.md#peer) is a router ironbgp has a BGP session
 with; a [controller](../glossary.md#controller) is a separate program that
-tells pathvector, through its management API, which routes to announce.
+tells ironbgp, through its management API, which routes to announce.
 
 ```text
                    controller or the `ironbgp` CLI            (ch 6, ch 9)
@@ -159,7 +159,7 @@ Where these live in the code:
 | The command-line client | [`crates/ironbgp`](https://github.com/dbrucknr/ironbgp/tree/main/crates/ironbgp) |
 
 [Crate map](../how/crates.md) has one line per crate, and
-[How pathvector works](../how/index.md) shows the same daemon from the
+[How ironbgp works](../how/index.md) shows the same daemon from the
 inside.
 
 ## Getting set up
@@ -270,7 +270,7 @@ have `--help`.
 
 ## Go deeper
 
-- [What pathvector does, in plain language](../start/index.md): the problem
-  pathvector solves, with no networking background needed.
-- [How pathvector works](../how/index.md) and the [crate map](../how/crates.md).
+- [What ironbgp does, in plain language](../start/index.md): the problem
+  ironbgp solves, with no networking background needed.
+- [How ironbgp works](../how/index.md) and the [crate map](../how/crates.md).
 - [Glossary](../glossary.md): every term this course uses.

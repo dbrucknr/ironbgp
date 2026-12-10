@@ -1,7 +1,7 @@
-## 2026-12-09 (docs: "Learn pathvector", a guided course)
+## 2026-12-09 (docs: "Learn ironbgp", a guided course)
 
 A new part of the handbook, placed after "Start here": eleven short chapters
-that lead a newcomer from what BGP is to running pathvectord against FRR in
+that lead a newcomer from what BGP is to running ironbgpd against FRR in
 the containerlab tutorial. Each chapter opens with a TL;DR and its goals,
 tours the code that implements each behaviour (file and function named, RFC
 section cited), and ends with exercises and three self-checks. Chapter 0

@@ -1,4 +1,4 @@
-# Topologies: pathvector with other routers
+# Topologies: ironbgp with other routers
 
 > **You'll need to know:** [session](../glossary.md#session),
 > [eBGP and iBGP](../glossary.md#ebgp-and-ibgp), and
@@ -200,7 +200,7 @@ and the [capacity reports](../gen/results/index.md) describe the set-up.
 `lab/frr-block` and `lab/ceos-block`: ironbgpd on one eBGP session to a
 receiving router that turns routes carrying a block community into discard
 routes, with hosts on either side of the router to send traffic through it.
-[Tutorial: BGP with pathvector in containerlab](../tutorials/containerlab/index.md)
+[Tutorial: BGP with ironbgp in containerlab](../tutorials/containerlab/index.md)
 walks through it by hand. `just lab` runs the automated scenario, which
 blocks and unblocks a target and judges the result from the router's BGP
 table, its kernel FIB and the traffic; `just lab-controls` shows that each of

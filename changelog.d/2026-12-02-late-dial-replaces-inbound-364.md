@@ -1,4 +1,4 @@
-## 2026-12-02 (pathvector-session: a late outbound dial no longer replaces an adopted inbound connection, and collision candidates get our OPEN — issues #364, #366)
+## 2026-12-02 (ironbgp-session: a late outbound dial no longer replaces an adopted inbound connection, and collision candidates get our OPEN — issues #364, #366)
 
 In Connect the session dials the peer. If the peer's own connection arrived
 first, the session adopted it, sent its OPEN on it and moved to OpenSent, but
@@ -28,7 +28,7 @@ higher, and an inbound candidate wins when the peer's is higher, as before.
 
 Every §6.8 collision candidate, inbound or our own late dial, is now sent our
 OPEN as soon as it is staged (issue #366). Candidates used to stay silent until
-adopted. Two pathvector speakers that each held the other's connection as a
+adopted. Two ironbgp speakers that each held the other's connection as a
 candidate then waited on each other until the 240 s OpenSent hold timer
 expired. That happened when both adopted the inbound connection first, or both
 adopted their own dial first. RFC 4271 §8.2.1 instantiates a state machine "for

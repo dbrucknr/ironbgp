@@ -1,4 +1,4 @@
-## 2026-12-02 (pathvectord: coordinated shutdown on SIGINT and SIGTERM, and no session before every listener is bound — issue #233)
+## 2026-12-02 (ironbgpd: coordinated shutdown on SIGINT and SIGTERM, and no session before every listener is bound — issue #233)
 
 A stop used to be abrupt: nothing handled SIGINT or SIGTERM, peers saw the TCP
 connection die, and kernel routes stayed behind. And the configured peers were dialled
@@ -23,24 +23,24 @@ before it could be handed its NOTIFICATION, whatever that task reported; a secon
 ends it at once with 1. A daemon that loses a task it cannot run without, SIGKILL and a crash are
 still abrupt.
 
-`pathvector-session`: `SessionEvent::Retired` now carries a `NotificationDelivery`
+`ironbgp-session`: `SessionEvent::Retired` now carries a `NotificationDelivery`
 (`NotOwed`, `Written` or `NotWritten`) for the NOTIFICATION last asked of the session, and is
 emitted only after the closing connection has written it or given up.
 
 Startup now starts no session until the management server, the health listener and a BGP
 listener are bound, so a failed start dials nobody.
 
-Documented in `pathvectord/README.md` ("Stopping pathvectord"), `ARCHITECTURE.md`
+Documented in `ironbgpd/README.md` ("Stopping ironbgpd"), `ARCHITECTURE.md`
 ("Shutdown") and `PRODUCTION_READINESS.md` (PR-3). Tests: `shutdown::*`,
 `daemon::supervision_tests` (the sequence over mock sessions and a recording kernel,
 including a session that never closes and a second signal), `fib::tests::finishing`,
-and the real-process `pathvectord/tests/shutdown.rs` (idle, mid-convergence, a Graceful
+and the real-process `ironbgpd/tests/shutdown.rs` (idle, mid-convergence, a Graceful
 Restart stale-route window, the replay hold, SIGINT, and the N-bit shapes) and
 `tests/startup_failure.rs` (nothing dialled when a port is taken). Kernel route removal on
 a real kernel is not covered by a real-process test: it needs `CAP_NET_ADMIN`, which
 those tests refuse to run with.
 
-`pathvector-e2e`: `wait_for_gobgp_rib_withdrawn` (and `_v6`) no longer take a failed
+`ironbgp-e2e`: `wait_for_gobgp_rib_withdrawn` (and `_v6`) no longer take a failed
 `docker exec`, a failed `gobgp` run or unreadable output for a withdrawn route. They read
 `gobgp global rib -j` and count the prefix absent only from a successful observation
 (`gobgp_rib_holds`), and fail at once otherwise. `wait_for_gobgp_rib_withdrawn_by` takes a

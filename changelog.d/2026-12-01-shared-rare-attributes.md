@@ -1,4 +1,4 @@
-## 2026-12-01 (pathvector-rib, pathvectord: routes share their rare attributes)
+## 2026-12-01 (ironbgp-rib, ironbgpd: routes share their rare attributes)
 
 A heap profile of a one-peer full-table load (1.13M routes) found about
 half the heap in each route's `RareAttrs` (communities, large and extended

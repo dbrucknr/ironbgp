@@ -1,7 +1,7 @@
 # 1. BGP in one sitting
 
 > **You'll need to know:** nothing about networking.
-> [What pathvector does, in plain language](../start/index.md) is a useful
+> [What ironbgp does, in plain language](../start/index.md) is a useful
 > five-minute warm-up, and every unfamiliar word links to the
 > [glossary](../glossary.md).
 
@@ -9,13 +9,13 @@
 
 - The internet is many separately run networks; BGP is how they tell each other which addresses they can reach.
 - Two BGP speakers hold a long-lived conversation (a session) and exchange UPDATE messages: "to reach these addresses, go via me".
-- Each route carries path attributes (where it came from, who to send traffic to, how preferred it is), and pathvector models every one as a Rust type.
+- Each route carries path attributes (where it came from, who to send traffic to, how preferred it is), and ironbgp models every one as a Rust type.
 
 **What you'll be able to do after this**
 
 - Explain what problem BGP solves, using the words AS, prefix, route, session and UPDATE correctly.
 - Name the common path attributes and say what each is for.
-- Find where pathvector represents an UPDATE and its attributes in the code.
+- Find where ironbgp represents an UPDATE and its attributes in the code.
 
 ## The picture: road signs
 
@@ -117,7 +117,7 @@ An UPDATE has three parts (RFC 4271 §4.3):
 3. **[NLRI](../glossary.md#nlri)** (Network Layer Reachability Information):
    the prefixes being announced with those attributes.
 
-pathvector decodes this into `UpdateMessage` in
+ironbgp decodes this into `UpdateMessage` in
 [`crates/ironbgp-session/src/message/update.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgp-session/src/message/update.rs),
 with three fields that match the wire layout: `withdrawn`, `attributes` and
 `announced`.
@@ -133,7 +133,7 @@ Two facts about UPDATEs are easy to miss:
 
 - **One set of attributes per message.** Every prefix announced in one
   UPDATE shares one attribute set, so a speaker packs prefixes with identical
-  attributes together. Chapter 5 shows pathvector doing that.
+  attributes together. Chapter 5 shows ironbgp doing that.
 - **A new announcement replaces the old one.** Announcing a prefix the
   sender already announced replaces the earlier route; there is no separate
   "modify". RFC 4271 §3.1 lists "a replacement route with the same NLRI" as
@@ -145,11 +145,11 @@ Two facts about UPDATEs are easy to miss:
 
 `enum PathAttribute` in
 [update.rs](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgp-session/src/message/update.rs)
-lists every attribute pathvector decodes, each with its type code. The value
+lists every attribute ironbgp decodes, each with its type code. The value
 types it uses live in the `ironbgp-types` crate. The attributes you will
 meet in this course:
 
-| Attribute (code) | What it says | pathvector type |
+| Attribute (code) | What it says | ironbgp type |
 |---|---|---|
 | ORIGIN (1) | How the route entered BGP: IGP, EGP or INCOMPLETE | `enum Origin` in [`crates/ironbgp-types/src/attr.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgp-types/src/attr.rs) |
 | [AS_PATH](../glossary.md#as_path) (2) | The ASes the route has passed through, nearest first | `struct AsPath` in [`crates/ironbgp-types/src/aspath.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgp-types/src/aspath.rs) |
@@ -163,11 +163,11 @@ A few of these deserve one more sentence each, because later chapters lean on
 them.
 
 **AS_PATH is the loop detector.** Each time a route crosses into another AS,
-the sender adds its own AS number to the front. pathvector does this in
+the sender adds its own AS number to the front. ironbgp does this in
 `fn prepare_outbound` in
 [`crates/ironbgp-rib/src/outbound.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgp-rib/src/outbound.rs)
 (`prepend(Asn::new(public_as))` for an external peer). A speaker that finds
-its own AS in a received path knows the route has looped. pathvector checks
+its own AS in a received path knows the route has looped. ironbgp checks
 that in `fn check_as_path` on `IngressGate` in
 [`crates/ironbgpd/src/daemon/ingress.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/daemon/ingress.rs):
 such a route is kept in the peer's inbox but is not eligible to be chosen
@@ -192,7 +192,7 @@ covers the rules.
 **Unknown attributes are kept, not dropped, when they are transitive.** An
 attribute marked *optional transitive* that a speaker does not understand is
 still passed on; *optional non-transitive* ones are dropped (RFC 4271 §5).
-pathvector keeps the raw bytes of an unrecognised optional transitive
+ironbgp keeps the raw bytes of an unrecognised optional transitive
 attribute in `struct UnknownAttribute` (`attr.rs`); its doc comment notes that
 it is never built for a non-transitive one.
 
@@ -202,7 +202,7 @@ What happens when an UPDATE is broken? The original rule (RFC 4271 §6.3) was
 "send a NOTIFICATION and close the session", which throws away every route on
 it. RFC 7606 revised that: most attribute errors now make the receiver treat
 the UPDATE's routes as withdrawn ("treat-as-withdraw") or drop the one bad
-attribute, and keep the session up. pathvector applies that revision in the
+attribute, and keep the session up. ironbgp applies that revision in the
 session's state machine, `FsmInput::MalformedUpdate` in
 [`crates/ironbgp-session/src/fsm/mod.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgp-session/src/fsm/mod.rs),
 and only once the session is Established. Chapter 3 follows a received route
@@ -289,11 +289,11 @@ tests run with `--bin ironbgpd`, not `--lib`.)
   each other's routes", and name the feature that changes that.
 - Name the three parts of an UPDATE and say where IPv6 routes go instead.
 - Say which attribute detects loops, which never leaves the AS, and where in
-  pathvector each rule is enforced.
+  ironbgp each rule is enforced.
 
 ## Go deeper
 
-- [BGP for pathvector operators](../bgp/index.md) and
+- [BGP for ironbgp operators](../bgp/index.md) and
   [Sessions and UPDATEs](../bgp/sessions-and-updates.md): the same ground,
   with the precise RFC rules.
 - [Communities and BLACKHOLE](../bgp/communities.md).

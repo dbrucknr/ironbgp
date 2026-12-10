@@ -1,12 +1,12 @@
 # ironbgp-policy
 
-BGP route policy engine for the [pathvector](https://github.com/dbrucknr/ironbgp) ecosystem.
+BGP route policy engine for the [ironbgp](https://github.com/dbrucknr/ironbgp) ecosystem.
 
 ---
 
 ## What is a BGP route policy?
 
-Every route entering or leaving a BGP router runs through a *policy* — a program that inspects the route's attributes and decides what to do with it. In Junos these are called policy-statements; in IOS they are route-maps. In pathvector they are [`Policy`] values made up of [`Term`]s.
+Every route entering or leaving a BGP router runs through a *policy* — a program that inspects the route's attributes and decides what to do with it. In Junos these are called policy-statements; in IOS they are route-maps. In ironbgp they are [`Policy`] values made up of [`Term`]s.
 
 A policy is an ordered list of terms. Each term has two parts:
 

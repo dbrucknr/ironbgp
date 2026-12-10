@@ -87,7 +87,7 @@ that. It defines three reactions, and the decoder tags each broken attribute
 with one of them (`AttributeErrorPolicy` in
 [`crates/ironbgp-session/src/message/update.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgp-session/src/message/update.rs)):
 
-| Reaction | What it does (RFC 7606 §2) | Example in pathvector |
+| Reaction | What it does (RFC 7606 §2) | Example in ironbgp |
 |---|---|---|
 | [Attribute discard](../glossary.md#attribute-discard) | drop the bad attribute, keep processing the UPDATE | AS 0 in AGGREGATOR (RFC 7607 §2), `as_rules.rs` |
 | [Treat-as-withdraw](../glossary.md#treat-as-withdraw) | handle every route the UPDATE announces "as though all contained routes had been withdrawn" | AS 0 or an AS_SET in AS_PATH (RFC 7607, RFC 9774) |
@@ -190,7 +190,7 @@ peer with no candidate in the master tray.
 > **Subtle, and worth saying out loud.** The Adj-RIB-In is described as "what
 > the peer sent", but it is what the peer sent *after* the receive-side rules
 > above. An eBGP route is stored with no LOCAL_PREF, because the attribute was
-> ignored on arrival. This matters if you compare pathvector's stored routes
+> ignored on arrival. This matters if you compare ironbgp's stored routes
 > with a packet capture.
 
 **Max-prefix** runs after the UPDATE is applied, in `apply_update`: if the
@@ -393,7 +393,7 @@ peer sets `import_default = "reject"`, and it has no terms, so every route
 would land in the inbox (`RCV` would rise) but none would become a candidate,
 let alone a best path (`ACC` would stay 0). Without that line the result would be the same for this eBGP
 peer: the RFC 8212 default is `Reject`. FRR's `PV-IN-V4` route-map is the
-router's own import policy, with the same shape as pathvector's: an ordered
+router's own import policy, with the same shape as ironbgp's: an ordered
 list where the first matching entry decides (`permit 10`, then `deny 100` as
 the catch-all).
 
@@ -403,7 +403,7 @@ the catch-all).
 
 - Draw the five steps from socket to Loc-RIB and name one function at each (`BgpCodec::decode`, `UpdateRecovery::classify`, `forward_events`, `process_update`, `import_announcement`, `LocRib::insert`).
 - Explain, with RFC 4271 §9, why a *rejected* replacement route must still remove the peer's older route, and point to the type that makes forgetting this a compile warning.
-- Given an error (missing ORIGIN, AS_SET, duplicate MP_REACH_NLRI, AS loop), say whether pathvector discards the attribute, treats the routes as withdrawn, marks them ineligible, or resets the session.
+- Given an error (missing ORIGIN, AS_SET, duplicate MP_REACH_NLRI, AS loop), say whether ironbgp discards the attribute, treats the routes as withdrawn, marks them ineligible, or resets the session.
 
 ## Go deeper
 

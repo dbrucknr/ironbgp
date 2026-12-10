@@ -1,6 +1,6 @@
 # Engineering principles
 
-Pathvector earns confidence through explicit contracts, predictable recovery,
+ironbgp earns confidence through explicit contracts, predictable recovery,
 and independently checked evidence. These principles guide implementation and
 review; they do not certify a release or deployment. Deployment gates and their
 evidence belong in [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md).

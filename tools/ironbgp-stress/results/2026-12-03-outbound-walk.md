@@ -34,10 +34,10 @@ walk's cursor (see [What the comparison found](#what-the-comparison-found)).
 ## Command (per build, scale and run)
 
 ```
-flock -o <bench lock> ./target/release/capacity --daemons pathvectord --scales <N> \
+flock -o <bench lock> ./target/release/capacity --daemons ironbgpd --scales <N> \
   --receivers 1 --runs 1 --phases advertise,change-during-dump,reset,burst,replay \
   --bursts 100000 --burst-reps 2 --burst-scales <N> --replay-scales <N> \
-  --pathvectord-bin <A or B binary> --work-dir <dir>
+  --ironbgpd-bin <A or B binary> --work-dir <dir>
 ```
 
 The harness defaults also apply:
@@ -53,7 +53,7 @@ Each cell is the median [min–max] (n = runs). The last column says whether
 A's and B's ranges overlap; where they do, the comparison is inconclusive.
 
 Lock figures are bucket upper bounds of the daemon's
-`pathvectord_state_lock_{hold,wait}_seconds` histograms, over the phase's
+`ironbgpd_state_lock_{hold,wait}_seconds` histograms, over the phase's
 window, across every lock kind:
 
 - "advertise max hold": the longest hold during the initial dump;

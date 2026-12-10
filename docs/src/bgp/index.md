@@ -1,4 +1,4 @@
-# BGP for pathvector operators
+# BGP for ironbgp operators
 
 > **You'll need to know:** nothing yet. If networking is new to you, start with
 > [Start here](../start/index.md) and keep the [glossary](../glossary.md) open.
@@ -7,12 +7,12 @@ The Internet is made of tens of thousands of separately run networks. Each one i
 an [Autonomous System (AS)](../glossary.md#autonomous-system-as).
 [BGP](../glossary.md#bgp) is the language their [routers](../glossary.md#router)
 use to tell each other which blocks of addresses ([prefixes](../glossary.md#prefix))
-they can deliver traffic to, and by which path. pathvector is a program that
+they can deliver traffic to, and by which path. ironbgp is a program that
 speaks BGP: it keeps conversations ([sessions](../glossary.md#session)) with
 routers, learns and announces [routes](../glossary.md#route), and picks the best
 one for each prefix.
 
-This chapter explains only the parts of BGP that pathvector relies on, in the
+This chapter explains only the parts of BGP that ironbgp relies on, in the
 order you meet them when you run it. Every page has three layers:
 
 1. a plain-language summary;
@@ -35,7 +35,7 @@ requires of the code. Where an RFC later changed an earlier one, the page says s
 | [RPKI and origin validation](rpki.md) | Checking that a prefix's origin AS is authorised | Outline |
 | [Communities and BLACKHOLE](communities.md) | Tags on routes, the well-known ones, and RFC 7999 BLACKHOLE | Outline |
 
-## Where each concept lives in pathvector
+## Where each concept lives in ironbgp
 
 | Concept | Crate | Configuration | Compliance table |
 |---|---|---|---|

@@ -79,7 +79,7 @@ and `SpeakerAsn`, the non-zero AS number a BGP speaker may claim or accept.
 offending messages can be decoded and inspected. The rule is enforced by
 `ironbgp-session` (receive) and `ironbgpd` (receive gate, send). RFC 9774 §3
 makes both rules a default — "Unless explicitly configured by a network operator to do
-otherwise" — and pathvector has no such override, so they always apply.  
+otherwise" — and ironbgp has no such override, so they always apply.  
 **Datatracker:** https://datatracker.ietf.org/doc/html/rfc9774
 
 | Requirement | File | Status | Verified by |
@@ -161,7 +161,7 @@ halves of this work.
 | Well-known community NO_ADVERTISE (0xFFFFFF02) — value + `is_no_advertise()` predicate | `src/community.rs` | ✅ | `test_community_well_known_no_advertise` |
 | Well-known community NO_EXPORT_SUBCONFED (0xFFFFFF03) — value + predicate | `src/community.rs` | ✅ | `test_community_well_known_no_export_subconfed` |
 | Operator-assigned values do not collide with well-known range | `src/community.rs` | ✅ | `test_community_operator_not_well_known` |
-| `is_well_known()` = membership of the reserved `0xFFFF0000`–`0xFFFFFFFF` range only. It is `true` for values the IANA registry lists as unassigned and for assigned values pathvector does not act on (e.g. `GRACEFUL_SHUTDOWN`, `NOPEER`); the other reserved range, `0x00000000`–`0x0000FFFF`, is not covered | `src/community.rs` | ⚠️ | `prop_community_is_well_known_iff_high_is_ffff` (proves the range test, nothing more) |
+| `is_well_known()` = membership of the reserved `0xFFFF0000`–`0xFFFFFFFF` range only. It is `true` for values the IANA registry lists as unassigned and for assigned values ironbgp does not act on (e.g. `GRACEFUL_SHUTDOWN`, `NOPEER`); the other reserved range, `0x00000000`–`0x0000FFFF`, is not covered | `src/community.rs` | ⚠️ | `prop_community_is_well_known_iff_high_is_ffff` (proves the range test, nothing more) |
 | **RFC 1997's mandated behavior** for these three values — "MUST NOT be advertised outside a BGP confederation boundary" (NO_EXPORT), "MUST NOT be advertised to other BGP peers" (NO_ADVERTISE), "MUST NOT be advertised to external BGP peers" (NO_EXPORT_SUBCONFED) | `crates/ironbgpd/src/outbound.rs`, `crates/ironbgp-rib/src/outbound.rs` | ✅ | Fixed 2026-07-30 (`fix/rfc1997-well-known-community-enforcement`). `ironbgp_rib::outbound::is_export_suppressed()` gates `propagate_prefix`/`propagate_prefix_v6` in `ironbgpd`; see that crate's `RFC.md` for the full writeup. |
 
 **Resolved gap (found 2026-07-16 by `RFC_AUDIT.md`, fixed 2026-07-30):** this

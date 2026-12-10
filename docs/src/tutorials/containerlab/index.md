@@ -1,4 +1,4 @@
-# Tutorial: BGP with pathvector in containerlab
+# Tutorial: BGP with ironbgp in containerlab
 
 > **You'll need to know:** nothing about BGP. Words in links are explained in
 > the [glossary](../../glossary.md), and the

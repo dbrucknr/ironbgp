@@ -1,4 +1,4 @@
-## 2026-12-03 (pathvector-session, pathvectord: automatic restarts wait on a damped IdleHoldTimer, bounded per RFC 4486 §4, and `StartPeer` — issues #108, #225)
+## 2026-12-03 (ironbgp-session, ironbgpd: automatic restarts wait on a damped IdleHoldTimer, bounded per RFC 4486 §4, and `StartPeer` — issues #108, #225)
 
 A session that ended without being stopped waited the ConnectRetry interval
 (120 s by default) in Idle before dialling again, refusing the peer's own
@@ -26,7 +26,7 @@ daemon applies the same bound to `max_prefixes_restart` restarts: after 10 in a
 row, the next time over the limit latches the peer.
 
 New per-peer settings: `idle_hold_time` (1), `max_idle_hold_time` (60) and
-`automatic_retry_limit` (10; `0` for no bound). `pathvectord check` refuses a
+`automatic_retry_limit` (10; `0` for no bound). `ironbgpd check` refuses a
 zero, an inverted pair, and an `idle_hold_time` that is not under
 `graceful_restart_time` (RFC 4724 §4.2). New write RPC `StartPeer`: the
 "administrative intervention" that starts a held-down session and releases a

@@ -1,4 +1,4 @@
-## 2026-12-03 (pathvectord: split the UPDATE packer from the sender — issue #281, part 1)
+## 2026-12-03 (ironbgpd: split the UPDATE packer from the sender — issue #281, part 1)
 
 Internal refactor with no change in behaviour. `flush_updates` and
 `flush_updates_v6` now drain a lazy packer (`UpdatePackerV4` /

@@ -41,7 +41,7 @@
     {
       "type": "canvas",
       "title": "Flow: where the work is waiting (live)",
-      "description": "The flow model's chain (docs: How pathvector works > The flow model), drawn live. Each box is a stage, coloured by the fraction of the last 5 s it spent at its bound (saturation boxes) or by whether it holds work (backlog boxes); grey boxes and dashed arrows have no metric today. Each arrow is coloured blue when work moved through it in the last 5 s and labelled with its rate. The blockage is the last red box going downstream. lab/observe/FLOW-DIAGRAM.md gives each value's metric, query and threshold.",
+      "description": "The flow model's chain (docs: How ironbgp works > The flow model), drawn live. Each box is a stage, coloured by the fraction of the last 5 s it spent at its bound (saturation boxes) or by whether it holds work (backlog boxes); grey boxes and dashed arrows have no metric today. Each arrow is coloured blue when work moved through it in the last 5 s and labelled with its rate. The blockage is the last red box going downstream. lab/observe/FLOW-DIAGRAM.md gives each value's metric, query and threshold.",
       "datasource": {
         "type": "prometheus",
         "uid": "pv-observe-prometheus"

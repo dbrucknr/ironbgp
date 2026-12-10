@@ -1,6 +1,6 @@
-## 2026-12-01 (pathvector-loadtest: `equivalence`, evidence that a change does not alter behaviour)
+## 2026-12-01 (ironbgp-loadtest: `equivalence`, evidence that a change does not alter behaviour)
 
-New binary and `just equivalence <dump> [ref]`. It builds pathvectord at a
+New binary and `just equivalence <dump> [ref]`. It builds ironbgpd at a
 git ref (default `main`) and from the working tree, replays the same
 workload into each, and requires identical state after every phase: loaders
 send different collector peers' views of an MRT dump one after another; one
@@ -18,7 +18,7 @@ with ORIGIN preference reversed is reported `DIFFERENT`. On a RIPE RIS dump
 (4 loaders, 1.13M prefixes each, about 1.1M Loc-RIB routes per phase) this
 branch's daemon is identical to `main`'s in every phase.
 
-Supporting changes: `pathvector_mrt::mrt::parse_views` / `read_mrt_views`
+Supporting changes: `ironbgp_mrt::mrt::parse_views` / `read_mrt_views`
 return each prefix's first N RIB entries (one per collector peer);
 `PeerHandle::connect_capturing` keeps every UPDATE a simulated peer receives;
 `observed::ObservedRib` rebuilds a peer's routes from them.

@@ -1,4 +1,4 @@
-## 2026-12-04 (pathvectord: WatchRoutes keeps a learned best route through origination and withdrawal; originated IPv6 tests — issue #120)
+## 2026-12-04 (ironbgpd: WatchRoutes keeps a learned best route through origination and withdrawal; originated IPv6 tests — issue #120)
 
 `OriginateRoutes` sent a ROUTE_EVENT_ANNOUNCED for each originated route, and
 `WithdrawOriginatedRoutes` sent a ROUTE_EVENT_WITHDRAWN for each prefix, without

@@ -264,7 +264,7 @@ the next session starts from a fresh table walk.
 ## Step 5: a new neighbour gets the whole table (the paced walk)
 
 When a session reaches Established, the peer has been sent nothing, so every
-prefix in the Loc-RIB must be judged for it. pathvector does not copy the
+prefix in the Loc-RIB must be judged for it. ironbgp does not copy the
 table to do this. It starts a **[table walk](../glossary.md#table-walk)**: a
 cursor that visits prefixes in address order, a few at a time, under bounded
 holds of the state lock

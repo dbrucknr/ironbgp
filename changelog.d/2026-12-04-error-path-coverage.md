@@ -4,7 +4,7 @@ No behaviour changes; these tests check failure handling the earlier suite
 never reached. Each states the RFC clause or contract its expectation comes
 from, and a deliberate break of the code under test makes it fail.
 
-**pathvector-session.** A collision candidate that sends a NOTIFICATION or
+**ironbgp-session.** A collision candidate that sends a NOTIFICATION or
 closes before its OPEN, sends something other than an OPEN (FSM Error, RFC
 6608 §4), or sends a bad marker (RFC 4271 §6.1) is closed while the existing
 connection stays up. A further connection while one is staged is closed
@@ -17,7 +17,7 @@ For the TCP MD5 listener: refusal messages, a best-effort deferred key the
 host cannot enforce, and a queued connection from an unchanged peer kept
 across a socket replacement.
 
-**pathvectord.** For the management API: AddPeer refuses a port above 65535
+**ironbgpd.** For the management API: AddPeer refuses a port above 65535
 and passes an explicit REJECT default through. AddPeer, RemovePeer and
 CompleteReplay fail instead of answering OK when the daemon's command channel
 has closed or the reply is dropped. SoftReset is refused when there is no
@@ -31,12 +31,12 @@ For UPDATE handling: an MP_UNREACH_NLRI for IPv4 multicast leaves the IPv4
 unicast route (RFC 4760 §4). An AS_CONFED segment from an external peer
 withdraws its IPv6 route (RFC 5065 §5, RFC 7606 §3(e)).
 
-**pathvector-bmp.** A Peer Up whose OPENs are not OPENs, cannot be read, or
+**ironbgp-bmp.** A Peer Up whose OPENs are not OPENs, cannot be read, or
 have a BGP length under 19 is refused, and so is a Route Monitoring message
 with no UPDATE. A Peer Down with unreadable reason-6 TLVs or an unassigned
 reason is still a Peer Down. A gauge of the wrong width is not read.
 Undefined mirroring codes are kept as sent.
 
-**pathvector-client and the CLI.** `DaemonClient::originated_routes` reads
+**ironbgp-client and the CLI.** `DaemonClient::originated_routes` reads
 every page of one daemon process. `pv route originate --exact-next-hop` asks
 for `NEXT_HOP_REQUIREMENT_EXACT`.

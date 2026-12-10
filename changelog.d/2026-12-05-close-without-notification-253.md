@@ -1,4 +1,4 @@
-## 2026-12-05 (pathvector-session: a closing session's NOTIFICATION is no longer lost to a reset, and a KEEPALIVE already received restarts the HoldTimer — #253)
+## 2026-12-05 (ironbgp-session: a closing session's NOTIFICATION is no longer lost to a reset, and a KEEPALIVE already received restarts the HoldTimer — #253)
 
 Two defects, found together as the cause of
 `no_gap_reaches_the_hold_time_during_a_long_dump` failing under load with

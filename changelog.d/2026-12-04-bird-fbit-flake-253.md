@@ -1,4 +1,4 @@
-## 2026-12-04 (pathvector-e2e: the BIRD Forwarding State tests assert the bit BIRD received — #253)
+## 2026-12-04 (ironbgp-e2e: the BIRD Forwarding State tests assert the bit BIRD received — #253)
 
 `without_the_setting_a_planned_restart_flushes_at_bird` and
 `with_the_setting_a_crash_still_flushes_at_bird` failed intermittently in CI. Each required BIRD to

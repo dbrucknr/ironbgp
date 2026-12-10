@@ -1,4 +1,4 @@
-# 10. Capstone lab: pathvector against a real router
+# 10. Capstone lab: ironbgp against a real router
 
 > **You'll need to know:** the whole course, especially
 > [restart and persistence](07-restart.md) and
@@ -381,7 +381,7 @@ verdict is taken.
 
 ## Go deeper
 
-- [Tutorial: BGP with pathvector in containerlab](../tutorials/containerlab/index.md):
+- [Tutorial: BGP with ironbgp in containerlab](../tutorials/containerlab/index.md):
   every step of the lab, with recorded output.
 - [Graceful Restart and End-of-RIB](../bgp/graceful-restart.md): the rules.
 - [Restart and persistence](../how/restart.md) and

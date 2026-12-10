@@ -1,6 +1,6 @@
 ## 2026-11-28 (client: TCP MD5 password no longer printed by Debug, breaking API change — issue #118)
 
-**Breaking (pre-1.0):** `pathvector_client::types::AddPeerParams::md5_password`
+**Breaking (pre-1.0):** `ironbgp_client::types::AddPeerParams::md5_password`
 is now `Option<Md5Password>`, not `Option<String>`. Build one with
 `Md5Password::new("…")?` or `"…".parse()?`; read it back with
 `expose_secret()`. Consequences:
@@ -14,12 +14,12 @@ is now `Option<Md5Password>`, not `Option<String>`. Build one with
 
 `AddPeerParams` derived `Debug` over a `String`, so `{:?}` printed the TCP MD5
 key. The generated `AddPeerRequest` did too, on both sides of the gRPC API.
-Both now redact it. `pathvector peer add --md5-password` parses into the same
+Both now redact it. `ironbgp peer add --md5-password` parses into the same
 type and no error it reports quotes the value.
 
-`Md5Password` lives in a new leaf crate, `pathvector-credentials`, with no
-required dependencies. The daemon's own copy is gone: `pathvectord`,
-`pathvector-client` and `pathvector-sys` share one definition and one 80-byte
+`Md5Password` lives in a new leaf crate, `ironbgp-credentials`, with no
+required dependencies. The daemon's own copy is gone: `ironbgpd`,
+`ironbgp-client` and `ironbgp-sys` share one definition and one 80-byte
 limit (Linux `TCP_MD5SIG_MAXKEYLEN`; RFC 2385 §4.5 asks for at least that).
 Deserializing a password from JSON no longer lets the parser quote a
 non-string value in its error.

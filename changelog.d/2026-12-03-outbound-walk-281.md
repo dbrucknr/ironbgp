@@ -1,4 +1,4 @@
-## 2026-12-03 (pathvectord, pathvector-rib: paced table walks with bounded state-lock holds — issue #281, part 3)
+## 2026-12-03 (ironbgpd, ironbgp-rib: paced table walks with bounded state-lock holds — issue #281, part 3)
 
 **What was wrong.** A session's initial update, an export-policy change and a
 ROUTE-REFRESH each evaluated export policy for the whole table in one pass
@@ -40,8 +40,8 @@ or unblock made at that moment waited for the whole pass.
 
 **New metrics:**
 
-- `pathvectord_bgp_outbound_walk_prefixes_walked{peer,afi}`
-- `pathvectord_bgp_outbound_walk_prefixes_remaining{peer,afi}`
+- `ironbgpd_bgp_outbound_walk_prefixes_walked{peer,afi}`
+- `ironbgpd_bgp_outbound_walk_prefixes_remaining{peer,afi}`
 
 Also:
 
@@ -71,7 +71,7 @@ Also:
   served during a walk, at room sizes that are multiples of the share cycle.
 
 **Capacity.** Against #379 on the same host (3 interleaved runs per build;
-see `pathvector-stress/results/2026-12-03-outbound-walk.md`), at 3M routes:
+see `ironbgp-stress/results/2026-12-03-outbound-walk.md`), at 3M routes:
 
 - the longest state-lock hold during a dump fell from up to 5 s to 4 ms or
   less;

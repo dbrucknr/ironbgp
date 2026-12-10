@@ -1,4 +1,4 @@
-## 2026-12-07 (pathvector-session, pathvector-sys: the Send Hold Timer counts what the peer acknowledged — issue #204)
+## 2026-12-07 (ironbgp-session, ironbgp-sys: the Send Hold Timer counts what the peer acknowledged — issue #204)
 
 **Behaviour change, Linux: a peer that stops reading is now closed within 9/8 of
 the `SendHoldTime` of the last message its TCP took, even on an idle session.**
@@ -32,5 +32,5 @@ Tests: `tests/send_hold_zero_window.rs` drives a real peer that stops reading
 (fails without the fix) and a slow reader that must stay up, judged by the
 peer's own record of when its TCP took each message; unit tests of the session's
 looks against a mock that acknowledges on command; a property of the sink's
-accounting against a model; `pathvector-sys::send_queue` on real sockets. Each
+accounting against a model; `ironbgp-sys::send_queue` on real sockets. Each
 verdict was checked against a mutant.

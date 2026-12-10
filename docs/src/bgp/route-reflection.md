@@ -41,6 +41,6 @@ Already verified against the RFC text, to be expanded:
 - RFC 4456 §10: a reflector "SHOULD NOT modify the following path attributes:
   NEXT_HOP, AS_PATH, LOCAL_PREF, and MED."
 - RFC 7606 §7.9, §7.10: error handling for ORIGINATOR_ID and CLUSTER_LIST. From
-  an external neighbor (and, in pathvector, a confederation member: ADR-059) the
+  an external neighbor (and, in ironbgp, a confederation member: ADR-059) the
   attribute is discarded; a malformed one from an internal neighbor withdraws the
   route, and an empty CLUSTER_LIST is malformed (#406).

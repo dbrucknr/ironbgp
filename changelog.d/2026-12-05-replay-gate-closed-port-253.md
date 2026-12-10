@@ -1,4 +1,4 @@
-## 2026-12-05 (pathvectord tests: the "closed" peer port in `a_held_peer_that_dials_in_is_refused` stays closed — #253)
+## 2026-12-05 (ironbgpd tests: the "closed" peer port in `a_held_peer_that_dials_in_is_refused` stays closed — #253)
 
 The test failed once in the `coverage` job with "expected an OPEN from the
 daemon". Its peer's port came from `free_port()`, which releases the port

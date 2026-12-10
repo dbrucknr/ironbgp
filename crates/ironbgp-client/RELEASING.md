@@ -11,16 +11,16 @@ this is the case: `ironbgp-credentials` 0.1.0 has never been published.
 
 ## The crate's earlier name
 
-Until ADR-081 this crate was called `pathvector-client`, and version 0.1.0 is
+Until ADR-081 this crate was called `ironbgp-client`, and version 0.1.0 is
 on crates.io under that name. crates.io cannot rename a crate, so the first
 release as `ironbgp-client` publishes a new crate name (an API token allowed to
 publish new crates is needed, see step 2). For that first release:
 
 - `cargo semver-checks --baseline-version` finds no earlier `ironbgp-client`
-  on crates.io. Compare the public API with `pathvector-client` 0.1.0 by hand,
+  on crates.io. Compare the public API with `ironbgp-client` 0.1.0 by hand,
   and list the differences in the crate changelog. The client type is now
-  `IronbgpClient`; `PathvectorClient` is kept as a deprecated alias.
-- After it is published, release `pathvector-client` one last time with a
+  `IronbgpClient`; `IronbgpClient` is kept as a deprecated alias.
+- After it is published, release `ironbgp-client` one last time with a
   README that points to `ironbgp-client`, as ADR-081 says. That release cannot
   be built from this workspace, where the package no longer exists: build it
   from a commit before the rename, changing only its version and README.

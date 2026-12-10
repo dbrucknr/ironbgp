@@ -1,6 +1,6 @@
 ## 2026-12-01 (build: heap and CPU profiling support)
 
-`cargo build --release -p pathvectord --features dhat-heap` swaps jemalloc for
+`cargo build --release -p ironbgpd --features dhat-heap` swaps jemalloc for
 dhat's tracking allocator and writes `dhat-heap.json` on SIGINT or SIGTERM
 (the daemon otherwise has no signal handling, so the profile would never be
 written). It is many times slower and never for production.

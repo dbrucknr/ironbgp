@@ -967,7 +967,7 @@ will do. With OpenSSL:
 ```bash
 # The management CA. Keep ca.key off the router.
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 \
-  -subj "/CN=pathvector management CA" -keyout ca.key -out ca.pem
+  -subj "/CN=ironbgp management CA" -keyout ca.key -out ca.pem
 
 # issue <file name> <serverAuth|clientAuth> <subjectAltName>
 issue() {
@@ -1066,11 +1066,11 @@ Mutual TLS is not a reason to leave the port open to every host. Allow
 `grpc_port` from management hosts only; with nftables:
 
 ```bash
-nft add table inet pathvector
-nft add chain inet pathvector input '{ type filter hook input priority 0; policy accept; }'
-nft add rule inet pathvector input iif lo accept
-nft add rule inet pathvector input tcp dport 50051 ip saddr 192.0.2.0/28 accept
-nft add rule inet pathvector input tcp dport 50051 drop
+nft add table inet ironbgp
+nft add chain inet ironbgp input '{ type filter hook input priority 0; policy accept; }'
+nft add rule inet ironbgp input iif lo accept
+nft add rule inet ironbgp input tcp dport 50051 ip saddr 192.0.2.0/28 accept
+nft add rule inet ironbgp input tcp dport 50051 drop
 ```
 
 or with ufw (whose default incoming policy already denies other sources):
@@ -1713,7 +1713,7 @@ protocol static announce {
     route 192.168.100.0/24 blackhole;
 }
 
-protocol bgp pathvector {
+protocol bgp ironbgp {
     local as 65001;
     neighbor 127.0.0.1 as 65002;
     passive;
@@ -1728,7 +1728,7 @@ protocol bgp pathvector {
 sudo bird -c bird.conf -f
 # Then in another terminal:
 sudo birdc show protocols
-sudo birdc show route protocol pathvector
+sudo birdc show route protocol ironbgp
 ```
 
 ---

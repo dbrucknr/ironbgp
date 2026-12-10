@@ -237,7 +237,7 @@ tag and ID, parameters, environment), `images.json` (every node's image
 reference and ID), `results.json` (schema `ironbgp-lab.run/1`: every
 assertion result with its time and evidence, failures, per-cycle RPC times
 and latencies; runs from before the rename wrote the same record as
-`pathvector-lab.run/0`), `topology/` (the files deployed), `observations/` (the raw
+`ironbgp-lab.run/0`), `topology/` (the files deployed), `observations/` (the raw
 router output each assertion was decided from), `logs/` (every container),
 `router/` (running config, BGP and route tables, version), `probes/` (sender
 and sink logs), `captures/` and the containerlab deploy and destroy output.
@@ -248,7 +248,7 @@ The record schema is provisional until [#291].
 
 The lab's types (`Family`, `Prefix`, `BgpRoute`, `KernelRoute`) are its own
 on purpose, not `ironbgp-types`' or `ironbgp-client`'s: the router's
-view is parsed and represented independently of pathvector's code, so a bug in
+view is parsed and represented independently of ironbgp's code, so a bug in
 its prefix, `AS_PATH` or community handling cannot sit on both sides of a
 comparison, and the daemon is reached only through `ironbgp-client`, as a
 controller reaches it.

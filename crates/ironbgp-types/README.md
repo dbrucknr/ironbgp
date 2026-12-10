@@ -1,8 +1,8 @@
 # ironbgp-types
 
-Core BGP types for the [pathvector](https://github.com/dbrucknr/ironbgp) ecosystem.
+Core BGP types for the [ironbgp](https://github.com/dbrucknr/ironbgp) ecosystem.
 
-This crate defines the fundamental data structures that all other pathvector crates build on. It is intended to be a stable foundation — if a concept exists in BGP, its canonical Rust representation lives here. Its one dependency is [`ipnetx`](https://crates.io/crates/ipnetx), whose `IpPrefix` and `IpAddress` types it re-exports because `Nlri` is built on them; it depends on no other pathvector crate.
+This crate defines the fundamental data structures that all other ironbgp crates build on. It is intended to be a stable foundation — if a concept exists in BGP, its canonical Rust representation lives here. Its one dependency is [`ipnetx`](https://crates.io/crates/ipnetx), whose `IpPrefix` and `IpAddress` types it re-exports because `Nlri` is built on them; it depends on no other ironbgp crate.
 
 ### Representations, not validators
 
@@ -90,7 +90,7 @@ An AS path is not a flat list — it is composed of typed **segments**:
 | `AS_CONFED_SEQUENCE` | Ordered list within a BGP confederation ([RFC 5065](https://www.rfc-editor.org/rfc/rfc5065)) |
 | `AS_CONFED_SET` | Unordered group within a confederation |
 
-**Representable is not permitted.** [RFC 9774 §3](https://www.rfc-editor.org/rfc/rfc9774#section-3) deprecates both set types: "unless explicitly configured by a network operator to do otherwise", a speaker must not advertise them, and must treat a received one as a withdrawal. pathvector offers no such override, so the default always applies. [RFC 7607](https://www.rfc-editor.org/rfc/rfc7607) likewise prohibits AS 0. This crate still represents all of them, so historical data and offending messages can be inspected (`AsPath::contains_as_set` finds sets); `ironbgp-session` and `ironbgpd` enforce the rules on live sessions. Where an AS number identifies a speaker, use `SpeakerAsn`, which cannot be 0.
+**Representable is not permitted.** [RFC 9774 §3](https://www.rfc-editor.org/rfc/rfc9774#section-3) deprecates both set types: "unless explicitly configured by a network operator to do otherwise", a speaker must not advertise them, and must treat a received one as a withdrawal. ironbgp offers no such override, so the default always applies. [RFC 7607](https://www.rfc-editor.org/rfc/rfc7607) likewise prohibits AS 0. This crate still represents all of them, so historical data and offending messages can be inspected (`AsPath::contains_as_set` finds sets); `ironbgp-session` and `ironbgpd` enforce the rules on live sessions. Where an AS number identifies a speaker, use `SpeakerAsn`, which cannot be 0.
 
 **Path length** is computed per segment type, not per raw ASN:
 - `AS_SEQUENCE` — each ASN counts as 1
@@ -161,7 +161,7 @@ The constants this crate names, with the rule [RFC 1997](https://www.rfc-editor.
 
 The types only name these values; the export rules are enforced by `ironbgp_rib::outbound::is_export_suppressed` and `ironbgpd`.
 
-`Community::is_well_known()` is a range test — it returns `true` for every value whose high half is `0xFFFF`. That range also holds values the [IANA registry](https://www.iana.org/assignments/bgp-well-known-communities) lists as unassigned and assigned values (such as `GRACEFUL_SHUTDOWN` or `NOPEER`) that pathvector gives no special treatment, so `true` does not mean the value has a behavior here. It also does not cover the reserved low range `0x0000xxxx`.
+`Community::is_well_known()` is a range test — it returns `true` for every value whose high half is `0xFFFF`. That range also holds values the [IANA registry](https://www.iana.org/assignments/bgp-well-known-communities) lists as unassigned and assigned values (such as `GRACEFUL_SHUTDOWN` or `NOPEER`) that ironbgp gives no special treatment, so `true` does not mean the value has a behavior here. It also does not cover the reserved low range `0x0000xxxx`.
 
 **Large community ([RFC 8092](https://www.rfc-editor.org/rfc/rfc8092))** — three `u32` fields: `global-administrator:local-data-1:local-data-2`. Designed specifically for 4-byte ASN operators who cannot fit their ASN into a standard community's 16-bit field.
 

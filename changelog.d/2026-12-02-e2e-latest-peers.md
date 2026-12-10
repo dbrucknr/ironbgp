@@ -1,4 +1,4 @@
-## 2026-12-02 (pathvector-e2e: peers updated to GoBGP 4.12.0, BIRD 3.4.1, FRR 10.7.1)
+## 2026-12-02 (ironbgp-e2e: peers updated to GoBGP 4.12.0, BIRD 3.4.1, FRR 10.7.1)
 
 - The e2e suite now runs against GoBGP 4.12.0 (was 4.6.0), BIRD 3.4.1 (was
   Debian bookworm's BIRD 2.0.12) and FRR 10.7.1 (was Debian bookworm's

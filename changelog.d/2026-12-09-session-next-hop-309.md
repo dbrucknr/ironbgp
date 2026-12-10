@@ -1,4 +1,4 @@
-## 2026-12-09 (pathvectord: an IPv6 next hop of ours is the session's own address; a session with none is reported — issue #309, ADR-076)
+## 2026-12-09 (ironbgpd: an IPv6 next hop of ours is the session's own address; a session with none is reported — issue #309, ADR-076)
 
 Where the daemon sends its own address as an IPv6 next hop (toward an eBGP
 peer, under `next_hop_self`, and for a route originated with `""` or `::`),
@@ -17,7 +17,7 @@ own local address instead of `local_ipv6`.
 
 A session that negotiates IPv6 unicast with neither address was sent no IPv6
 route that needed one, silently. It now logs a WARN when it comes up and sets
-the new gauge `pathvectord_bgp_ipv6_next_hop_missing{peer}` to 1 until it
+the new gauge `ironbgpd_bgp_ipv6_next_hop_missing{peer}` to 1 until it
 ends. One rule (`RibSnapshot::own_next_hop_v4`/`_v6`) now serves every send
 path, the `EXACT` next-hop check and the export readback.
 

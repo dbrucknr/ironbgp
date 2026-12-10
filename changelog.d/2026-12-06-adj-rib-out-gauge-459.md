@@ -1,13 +1,13 @@
-## 2026-12-06 (pathvectord: RIB size gauges follow every change, including gRPC origination — issue #459)
+## 2026-12-06 (ironbgpd: RIB size gauges follow every change, including gRPC origination — issue #459)
 
-`pathvectord_bgp_adj_rib_out_prefixes` and `pathvectord_bgp_loc_rib_prefixes`
+`ironbgpd_bgp_adj_rib_out_prefixes` and `ironbgpd_bgp_loc_rib_prefixes`
 were refreshed only by the event loop: at the end of a batch of session
 events, and by two timers. Routes originated or withdrawn over the management
 API never refreshed them, so on an origination-only speaker, whose peer sends
 nothing, the Adj-RIB-Out gauge read 0 while the peer held every route. The
 outbound pump's paced table walk did not refresh it either: after a 20,000
 route initial walk the gauge read 1,092.
-`pathvectord_bgp_adj_rib_in_prefixes` had the same shape on the RFC 8538
+`ironbgpd_bgp_adj_rib_in_prefixes` had the same shape on the RFC 8538
 stale timer, and the Loc-RIB gauge on a Graceful Restart Restart Time
 deadline.
 

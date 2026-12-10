@@ -11,7 +11,7 @@ it:
   throughout), designed overflow, and "a size may affect performance, never
   correctness". It also asks that capacity be explainable from the narrowest
   stage.
-- A new book page, *How pathvector works → The flow model*, draws the inbound,
+- A new book page, *How ironbgp works → The flow model*, draws the inbound,
   management, outbound and watch pipes. It gives every stage's bound, its
   behaviour at that bound, its rate and backlog metrics, the measured figures
   that exist and the known gaps, and how to find a blockage from the metrics.
@@ -22,5 +22,5 @@ it:
   that a lagging watcher loses no events; its stream ends with `DATA_LOSS`
   (#462). The metrics catalog in `metrics.rs` no longer describes a session
   task as "parked" on a full event channel. It now lists the six metrics it
-  was missing, including `pathvector_session_event_backlog_resets_total`.
+  was missing, including `ironbgp_session_event_backlog_resets_total`.
 - `TODO.md` lists the audit's smaller follow-ups.

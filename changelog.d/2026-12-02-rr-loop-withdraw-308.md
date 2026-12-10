@@ -1,4 +1,4 @@
-## 2026-12-02 (pathvectord: a route-reflection loop withdraws the route it replaces — issue #308)
+## 2026-12-02 (ironbgpd: a route-reflection loop withdraws the route it replaces — issue #308)
 
 When a reflector received an UPDATE from an iBGP peer whose ORIGINATOR_ID was
 its own BGP Identifier, or whose CLUSTER_LIST held its CLUSTER_ID, it dropped

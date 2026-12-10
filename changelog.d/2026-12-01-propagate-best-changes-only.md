@@ -1,4 +1,4 @@
-## 2026-12-01 (pathvectord: an UPDATE propagates only the prefixes whose best route changed)
+## 2026-12-01 (ironbgpd: an UPDATE propagates only the prefixes whose best route changed)
 
 `on_route_update` handed every prefix named in the UPDATE to
 `propagate_to_all_peers`, which made an Adj-RIB-Out decision for each

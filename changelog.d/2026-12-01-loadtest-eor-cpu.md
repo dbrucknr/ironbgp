@@ -1,4 +1,4 @@
-## 2026-12-01 (pathvector-loadtest: End-of-RIB completion, daemon CPU, kernel install off)
+## 2026-12-01 (ironbgp-loadtest: End-of-RIB completion, daemon CPU, kernel install off)
 
 `converge` waited for the Loc-RIB gauge to stop changing for 1.5 s, and
 `reconverge` for the write-lock counters to go quiet. Both now send the IPv4

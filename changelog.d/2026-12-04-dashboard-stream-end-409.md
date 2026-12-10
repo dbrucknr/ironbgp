@@ -1,4 +1,4 @@
-## 2026-12-04 (pathvector: the dashboard stops showing Live when a watch stream ends — issue #409)
+## 2026-12-04 (ironbgp: the dashboard stops showing Live when a watch stream ends — issue #409)
 
 When the `WatchPeers` or `WatchRoutes` stream ended without an error, the
 dashboard's event loop ignored the end and the status bar kept showing

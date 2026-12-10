@@ -20,11 +20,11 @@ followed:
 - A TCP failure with no NOTIFICATION retains routes as before.
 - Operator stop, peer removal and the maximum-prefix Cease flush as before. They still send a plain
   Cease rather than a Hard Reset (`TODO.md`).
-- `pathvectord_bgp_sessions_terminated_total` has a new `reason="notification_sent"`. Losses
+- `ironbgpd_bgp_sessions_terminated_total` has a new `reason="notification_sent"`. Losses
   previously counted as `unclean` (Hold Timer expiry, header and FSM errors) or `operator_stop`
   (UPDATE errors, automatic resets) are now counted there.
 
-**Breaking API change (`pathvector-session`)**
+**Breaking API change (`ironbgp-session`)**
 
 - New variant `TerminationReason::NotificationSent(NotificationMessage)`. `Unclean` now means no
   NOTIFICATION in either direction; `OperatorStop` now means `Stop`, `Notification` or `Retire`.

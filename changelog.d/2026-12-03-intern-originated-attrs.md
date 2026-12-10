@@ -1,9 +1,9 @@
-## 2026-12-03 (pathvectord, pathvector-rib: originated routes share equal attribute sets — ADR-025, related to #281)
+## 2026-12-03 (ironbgpd, ironbgp-rib: originated routes share equal attribute sets — ADR-025, related to #281)
 
 Every originated route had its own copy of its communities and other rare
 attributes, about 208 bytes per route, even when all of them were equal: about
 595 MiB at 3M routes. `DaemonState` now interns them through a new
-`RareAttrsInterner` (`pathvector-rib`), so originated routes with equal
+`RareAttrsInterner` (`ironbgp-rib`), so originated routes with equal
 attributes share one allocation. `RareAttrs` derives `Eq` and `Hash`
 (`UnknownAttribute` gains `Hash`), so only routes equal in every field share
 one. Unused sets are swept after origination and withdrawal batches, so the

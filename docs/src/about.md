@@ -26,7 +26,7 @@ above and runs every check.
 Facts live in one place. Pages are of two kinds:
 
 - **Written pages** explain, guide and link: Start here, the glossary, the BGP
-  chapter, How pathvector works, the developer and deployment guides, the
+  chapter, How ironbgp works, the developer and deployment guides, the
   command reference. They link to the repository's own documents for
   configuration, architecture, decisions, readiness and test strategy instead
   of copying them.

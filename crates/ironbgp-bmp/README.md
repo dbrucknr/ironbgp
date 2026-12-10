@@ -1,7 +1,7 @@
 # ironbgp-bmp
 
 A BGP Monitoring Protocol (BMP, [RFC 7854](https://www.rfc-editor.org/rfc/rfc7854))
-monitoring station for the pathvector ecosystem.
+monitoring station for the ironbgp ecosystem.
 
 A router connects to the station and streams its BGP state; the station decodes
 the stream and rebuilds, for every monitored peer, the RIBs the router reports:

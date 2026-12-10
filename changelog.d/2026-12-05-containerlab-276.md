@@ -1,8 +1,8 @@
-## 2026-12-05 (pathvector-lab, lab/: containerlab harness and one block-and-unblock cycle — #276, #277)
+## 2026-12-05 (ironbgp-lab, lab/: containerlab harness and one block-and-unblock cycle — #276, #277)
 
-A new `pathvector-lab` crate and `lab/` topologies judge `pathvectord` from
+A new `ironbgp-lab` crate and `lab/` topologies judge `ironbgpd` from
 outside, by what a receiving router holds and by whether packets arrive.
-`lab/frr-block` puts `pathvectord` on one eBGP session (IPv4 and IPv6 unicast)
+`lab/frr-block` puts `ironbgpd` on one eBGP session (IPv4 and IPv6 unicast)
 to an FRR 10.7.1 router, with a probe source and a sink on either side of the
 router and two sidecars in its network namespace: a timestamped kernel route
 monitor and packet captures of the speaker and destination links.

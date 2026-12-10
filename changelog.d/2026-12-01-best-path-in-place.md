@@ -1,4 +1,4 @@
-## 2026-12-01 (pathvector-rib: best-path selection compares candidates in place)
+## 2026-12-01 (ironbgp-rib: best-path selection compares candidates in place)
 
 `LocRib::recompute_best` runs on every insert and withdrawal. It copied each
 of the prefix's k candidate routes, `RareAttrs` box and community lists

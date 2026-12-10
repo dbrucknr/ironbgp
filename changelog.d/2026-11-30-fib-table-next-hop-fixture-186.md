@@ -1,6 +1,6 @@
 ## 2026-11-30 (tests: next-hop resolution with a non-default `fib_table` — issue #186)
 
-Added `pathvectord/tests/fib_table_next_hop/`, which runs the daemon between BIRD
+Added `ironbgpd/tests/fib_table_next_hop/`, which runs the daemon between BIRD
 peers in separate network namespaces and records what is selected, advertised and
 installed with `fib_table` at its default, an empty table, a table holding covering
 routes, and 0. No daemon behaviour changes.

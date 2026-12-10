@@ -1,4 +1,4 @@
-## 2026-12-04 (pathvector-rib, pathvectord: IPv6 routes cost what IPv4 routes do — capacity envelope #286)
+## 2026-12-04 (ironbgp-rib, ironbgpd: IPv6 routes cost what IPv4 routes do — capacity envelope #286)
 
 The Loc-RIB kept each prefix's winner in a stride-4 prefix tree without path
 compression. A /128 with its own interface ID built a chain of 16–20
@@ -35,7 +35,7 @@ Also: on Graceful Restart re-establishment, a peer's old IPv6 Adj-RIB-Out is
 now freed off the state lock, as IPv4's already was (about 250 ms at 3M
 routes).
 
-Tests: `pathvector-rib/tests/memory_per_prefix.rs` holds Loc-RIB state to
+Tests: `ironbgp-rib/tests/memory_per_prefix.rs` holds Loc-RIB state to
 200 / 250 bytes a prefix and the Adj-RIB-Out below a keyed map, counted with
 dhat, and fails on the previous code; `best_table` unit tests cover the
 winner index across removals; `daemon::retire_on_establish_tests` show the old

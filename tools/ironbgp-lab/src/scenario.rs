@@ -23,7 +23,7 @@ use crate::router::{BgpRoute, Family, KernelRoute, Observed, Prefix, Receiver, c
 use crate::verdict::{AssertionResult, Failure, Outcome, Report, Verdict};
 
 /// Schema of `results.json`; provisional until #291 settles the record. Runs from
-/// before the rename (ADR-081) wrote `pathvector-lab.run/0`, the same record under
+/// before the rename (ADR-081) wrote `ironbgp-lab.run/0`, the same record under
 /// the old name; nothing that reads `results.json` checks the id, so those still load.
 pub const RECORD_SCHEMA: &str = "ironbgp-lab.run/1";
 pub const SCENARIO: &str = "block-unblock";

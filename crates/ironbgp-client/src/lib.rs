@@ -113,10 +113,6 @@ pub struct IronbgpClient {
     daemon: DaemonServiceClient<Channel>,
 }
 
-/// The client's name before the project was renamed (ADR-081).
-#[deprecated(since = "0.2.0", note = "renamed to `IronbgpClient`")]
-pub type PathvectorClient = IronbgpClient;
-
 impl IronbgpClient {
     /// Connect to an `ironbgpd` daemon in plaintext.
     ///

@@ -1,4 +1,4 @@
-## 2026-12-02 (pathvector-session, pathvectord: a failed handshake keeps routes retained for Graceful Restart — issue #218)
+## 2026-12-02 (ironbgp-session, ironbgpd: a failed handshake keeps routes retained for Graceful Restart — issue #218)
 
 While a Graceful Restart peer's routes were retained, a new connection that
 reached OpenConfirm and then got a NOTIFICATION or lost TCP flushed them. The
@@ -18,10 +18,10 @@ Established also ends routing state kept from an earlier session; keeping it is
 this implementation's interpretation (ADR-016), and the Restart Time and stale
 timer still bound the routes.
 
-* `pathvector-session`: OpenConfirm no longer emits `SessionTerminated` on a
+* `ironbgp-session`: OpenConfirm no longer emits `SessionTerminated` on a
   NOTIFICATION or TCP failure, matching its other failures, OpenSent, Connect
   and Active, and the event's documented meaning ("after being Established").
-* `pathvectord`: a `Terminated` that arrives while a restart window is open and
+* `ironbgpd`: a `Terminated` that arrives while a restart window is open and
   no session has been Established since is ignored.
 
 Tests: `daemon::gr_handshake_failure_tests` runs a real session and the event

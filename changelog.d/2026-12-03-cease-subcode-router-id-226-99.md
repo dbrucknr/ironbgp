@@ -1,4 +1,4 @@
-## 2026-12-03 (pathvectord, pathvector-session: Peer De-configured on removal and the RFC 6286 BGP Identifier rules — issues #226, #99, #367)
+## 2026-12-03 (ironbgpd, ironbgp-session: Peer De-configured on removal and the RFC 6286 BGP Identifier rules — issues #226, #99, #367)
 
 `RemovePeer` sent Cease / Administrative Shutdown (6/2), plain or inside a Hard
 Reset. RFC 4486 §4 says a speaker that de-configures a peer "SHOULD send ...

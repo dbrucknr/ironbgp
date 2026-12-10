@@ -1,4 +1,4 @@
-## 2026-12-09 (pathvector-session, pathvectord: a withdraw stop waits for its peers until just before the deadline, and exits 3 when one may not have read its Cease — ADR-075, follows #344)
+## 2026-12-09 (ironbgp-session, ironbgpd: a withdraw stop waits for its peers until just before the deadline, and exits 3 when one may not have read its Cease — ADR-075, follows #344)
 
 In an IOS-XR lab run at about 2.9M routes, one `withdraw` stop in three left the router
 holding our routes as stale until its restart timer ended. The daemon had written the Cease
@@ -15,14 +15,14 @@ side is no slower and none takes longer than the deadline. At expiry the connect
 once more before it is closed, so that the close itself is not a reset. A `withdraw` stop that
 did everything else but has a peer that had not ended its side exits **3**; `1` still takes
 precedence, and `retain` stops are unaffected. The WARN lines and
-`pathvector_session_close_drain_expired_total` stay. Removing a peer at runtime keeps the 5 s
+`ironbgp_session_close_drain_expired_total` stay. Removing a peer at runtime keeps the 5 s
 close deadline. The exit status is proposed, pending the owner's veto: one match arm reverts it.
 
 `shutdown_deadline` is now the setting for a slow peer; keep `TimeoutStopSec` (or a container
 runtime's stop timeout) above it. The time the target router takes at full table is an open
 gate in PRODUCTION_READINESS.md.
 
-Tests: `pathvector-session` `close_drain_no_reset` (a KEEPALIVE during the drain is read and
+Tests: `ironbgp-session` `close_drain_no_reset` (a KEEPALIVE during the drain is read and
 acknowledged and the close sends no reset; control: data after a drain gave up is reset);
 `shutdown_drain_tests` (the held deadline, past the close deadline, the counter, a drain
 expired before the stop not counted); `coordinator` and `bootstrap::exit_code_tests`;

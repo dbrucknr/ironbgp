@@ -1,4 +1,4 @@
-## 2026-12-04 (pathvector-loadtest: stalled-peer checks follow the no-reset outbound contract — #281)
+## 2026-12-04 (ironbgp-loadtest: stalled-peer checks follow the no-reset outbound contract — #281)
 
 PR #379 (#281 part 2) removed the reset of a peer whose outbound queue is full:
 the work now waits for room, and only the RFC 9687 `SendHoldTimer` closes a peer
@@ -10,7 +10,7 @@ Revised from that contract and RFC 9687 §4.3, §5, §6, §7 and §9:
 - `slow-peer-cut-off-others-unaffected` becomes
   `slow-peer-held-others-unaffected`: during a stall far shorter than the
   `SendHoldTime`, the session is kept, the queue backs up
-  (`pathvectord_bgp_outbound_queue_full_total`), and the others converge on
+  (`ironbgpd_bgp_outbound_queue_full_total`), and the others converge on
   time. `slow-peer-recovers` now requires the current table, withdrawals
   included, on the same session, and nothing left pending.
 - `overflow-from-management-changes-acted-on` now requires that what a stalled

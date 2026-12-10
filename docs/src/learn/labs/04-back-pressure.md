@@ -37,7 +37,7 @@ lab's configuration so that its metrics endpoint is reachable from your
 machine:
 
 ```text
-   your shell ── curl :9179/metrics ──┐   ┌── grpcurl / pathvector :51200
+   your shell ── curl :9179/metrics ──┐   ┌── grpcurl / ironbgp :51200
                                       ▼   ▼
                         speaker: ironbgpd, AS 64496
                           eth1 198.51.100.2

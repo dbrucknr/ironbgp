@@ -14,7 +14,7 @@ A BGP implementation in Rust. Usable as a standalone daemon or embedded directly
 into an application. It is under active development; see
 [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md) before deploying it.
 
-**Documentation: the [pathvector handbook](https://dbrucknr.github.io/ironbgp/)**: what pathvector does
+**Documentation: the [ironbgp handbook](https://dbrucknr.github.io/ironbgp/)**: what ironbgp does
 (no networking background assumed), BGP for operators, how it works, developer
 and deployment guides, and the reference: commands, the gRPC API, RFC
 compliance and measured performance. Its source is [`docs/`](docs/src/index.md).
@@ -69,14 +69,14 @@ Compose example with GoBGP.
 
 | I want to… | Read |
 |---|---|
-| Understand what pathvector does, from scratch | [Start here](https://dbrucknr.github.io/ironbgp/start/index.html) |
-| See what it is for and the status of each crate | [What pathvector is for](https://dbrucknr.github.io/ironbgp/overview/features.html) |
-| Learn the BGP it implements | [BGP for pathvector operators](https://dbrucknr.github.io/ironbgp/bgp/index.html) |
+| Understand what ironbgp does, from scratch | [Start here](https://dbrucknr.github.io/ironbgp/start/index.html) |
+| See what it is for and the status of each crate | [What ironbgp is for](https://dbrucknr.github.io/ironbgp/overview/features.html) |
+| Learn the BGP it implements | [BGP for ironbgp operators](https://dbrucknr.github.io/ironbgp/bgp/index.html) |
 | Find a command | [Command cheat sheet](https://dbrucknr.github.io/ironbgp/commands/index.html) |
 | Call the management API | [Management API](https://dbrucknr.github.io/ironbgp/dev/api.html), [reference](https://dbrucknr.github.io/ironbgp/gen/api.html) |
 | Check RFC compliance | [RFC compliance](https://dbrucknr.github.io/ironbgp/gen/rfc/index.html), [RFC_REQUIREMENTS.md](RFC_REQUIREMENTS.md) |
 | See measured performance and comparisons | [Performance and comparisons](https://dbrucknr.github.io/ironbgp/performance/index.html) |
-| Deploy it | [Deploying pathvector](https://dbrucknr.github.io/ironbgp/deploy/index.html), [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md), [PILOT_RUNBOOK.md](PILOT_RUNBOOK.md) |
+| Deploy it | [Deploying ironbgp](https://dbrucknr.github.io/ironbgp/deploy/index.html), [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md), [PILOT_RUNBOOK.md](PILOT_RUNBOOK.md) |
 | Understand the design | [ARCHITECTURE.md](ARCHITECTURE.md), [DECISIONS.md](DECISIONS.md) |
 | Contribute | [CONTRIBUTING.md](CONTRIBUTING.md), [TESTING.md](TESTING.md), [ENGINEERING_PRINCIPLES.md](ENGINEERING_PRINCIPLES.md) |
 

@@ -1,7 +1,7 @@
 # 2026-12-04: IPv4 and IPv6 at 1M and 3M routes, one receiver, on `main` after #429
 
 A fresh capacity measurement of `main` in the deployment shape: one
-pathvectord originating 1M or 3M routes through its API and sending them over
+ironbgpd originating 1M or 3M routes through its API and sending them over
 eBGP to one receiver, with changes made during and after a full send. Both
 address families, 3 interleaved runs per point. As a baseline, `main` at
 `d06ba43` (after #411, before #424, #427 and #429) ran once per point.
@@ -32,9 +32,9 @@ and scenarios `R-main` and `R-base`. These are the first IPv6 rows.
 | | |
 |---|---|
 | Date | 2026-12-04, 20:36–21:01 local time, 16 runs |
-| pathvectord commit | **main**: `3197a95032c130d7bf07805e1b6807f5cb4e32c2` (`main`, #429 merged). **base**: `d06ba43f53b392f214a822712f48964b02b947f3` (`main` after #394; includes #411, not #424, #427 or #429) |
+| ironbgpd commit | **main**: `3197a95032c130d7bf07805e1b6807f5cb4e32c2` (`main`, #429 merged). **base**: `d06ba43f53b392f214a822712f48964b02b947f3` (`main` after #394; includes #411, not #424, #427 or #429) |
 | Harness commit | `capacity` built from `3197a95`, used for both builds. The harness prints "with uncommitted changes" because this PR's documentation edits were in the work tree when it ran. No source file was changed, and the binaries were built before the edits |
-| pathvectord build | release profile, jemalloc, rustc 1.99.0 (b940084d7 2026-09-28). Each binary was copied aside before the matrix, so a rebuild could not change it mid-run |
+| ironbgpd build | release profile, jemalloc, rustc 1.99.0 (b940084d7 2026-09-28). Each binary was copied aside before the matrix, so a rebuild could not change it mid-run |
 | BIRD (receiver) | 3.4.1, image `h2h-bird:3.4.1` (ID `c03955b37e2b`) |
 | Packet capture | tcpdump in `nicolaka/netshoot:v0.17` (ID `7c6d613e96cb`), host network, on `lo` |
 | CPU | 13th Gen Intel Core i9-13900K, 32 threads; governor `performance`, EPP `performance` (printed by the harness) |
@@ -51,11 +51,11 @@ passed; none was discarded.
 ### Command (per build, family, scale and run)
 
 ```
-flock -o <bench lock> ./capacity --daemons pathvectord --family <ipv4|ipv6> \
+flock -o <bench lock> ./capacity --daemons ironbgpd --family <ipv4|ipv6> \
   --scales <N> --receivers 1 --runs 1 \
   --phases advertise,change-during-dump,reset,burst,replay --change-after 100 \
   --bursts 100000 --burst-reps 2 --burst-scales <N> --replay-scales <N> \
-  --timeout-secs 900 --pathvectord-bin <binary> --work-dir <dir>
+  --timeout-secs 900 --ironbgpd-bin <binary> --work-dir <dir>
 ```
 
 The harness defaults also apply:
@@ -77,7 +77,7 @@ The harness defaults also apply:
   - bytes per route: (RSS − the empty process's RSS) / N;
   - reset and replay times;
   - lock figures, which are bucket upper bounds of
-    `pathvectord_state_lock_{hold,wait}_seconds` over the advertise window and
+    `ironbgpd_state_lock_{hold,wait}_seconds` over the advertise window and
     the change-during-dump window;
   - API latency of each change.
 - **From a packet capture** (tcpdump on loopback). This is the method of #411
@@ -319,7 +319,7 @@ block now arrives in 67 ms (p50) and 286 ms (p99) at 3M. #411 measured the
 pre-#411 code on the wire at 508 ms (p50) and 3,947 ms (p99).
 
 **Against 2026-12-02.** That run could not send a full table: every
-pathvectord dump above about 208,000 routes reset the session (#281). Every
+ironbgpd dump above about 208,000 routes reset the session (#281). Every
 1M and 3M dump here passed, in both families.
 
 ## What missed

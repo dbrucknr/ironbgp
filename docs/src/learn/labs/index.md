@@ -1,4 +1,4 @@
-# Labs: pathvector with a real router
+# Labs: ironbgp with a real router
 
 > **You'll need to know:** [chapter 0](../index.md) of the course, and a Linux
 > machine with Docker and [containerlab](https://containerlab.dev), set up as
@@ -19,7 +19,7 @@
 
 ## Why labs
 
-Reading the code tells you what pathvector should do. A lab shows you what a
+Reading the code tells you what ironbgp should do. A lab shows you what a
 router actually sees. Each lab here is small and self-contained, starts from
 the same topology, and ends by cleaning up after itself, so you can do them
 in any order once you have done Lab 1.

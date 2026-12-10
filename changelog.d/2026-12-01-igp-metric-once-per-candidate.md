@@ -1,4 +1,4 @@
-## 2026-12-01 (pathvector-rib: best-path selection asks for each IGP metric once)
+## 2026-12-01 (ironbgp-rib: best-path selection asks for each IGP metric once)
 
 `prefer`, the pairwise comparison behind best-path selection, asked the
 next-hop oracle for both routes' IGP metric (RFC 4271 §9.1.2.2 step (e))

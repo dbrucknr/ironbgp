@@ -1,10 +1,10 @@
-# The pathvector handbook. Build with `just docs-build` (scripts/gen-docs.py,
+# The ironbgp handbook. Build with `just docs-build` (scripts/gen-docs.py,
 # then `mdbook build docs`, then scripts/check-docs.py); preview with
 # `just docs-serve`. Pages under src/gen/ are rendered from repository files by
 # scripts/gen-docs.py and are not committed. See docs/src/about.md.
 
 [book]
-title = "pathvector handbook"
+title = "ironbgp handbook"
 description = "ironbgp, a BGP implementation in Rust: concepts, guides and reference"
 language = "en"
 src = "src"

@@ -1,4 +1,4 @@
-## 2026-12-03 (pathvectord, pathvector-session: paced outbound delivery; a full queue no longer resets a session — issues #281, #373)
+## 2026-12-03 (ironbgpd, ironbgp-session: paced outbound delivery; a full queue no longer resets a session — issues #281, #373)
 
 **What was wrong.** Each UPDATE for a peer was built when the change happened
 and put on a 256-message channel with `try_send`. If it did not fit, the
@@ -50,10 +50,10 @@ paced walk is later work.
 
 **New metrics:**
 
-- `pathvectord_bgp_outbound_pending_prefixes{peer,afi}`
-- `pathvectord_bgp_outbound_oldest_pending_seconds{peer,afi}`
-- `pathvectord_bgp_outbound_queue_full_total{peer}`
-- `pathvectord_bgp_initial_export_seconds{peer,afi}` (Established to
+- `ironbgpd_bgp_outbound_pending_prefixes{peer,afi}`
+- `ironbgpd_bgp_outbound_oldest_pending_seconds{peer,afi}`
+- `ironbgpd_bgp_outbound_queue_full_total{peer}`
+- `ironbgpd_bgp_initial_export_seconds{peer,afi}` (Established to
   End-of-RIB)
 
 **Tests.**

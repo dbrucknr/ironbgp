@@ -1,10 +1,10 @@
-# How pathvector works
+# How ironbgp works
 
 > **You'll need to know:** [Start here](../start/index.md) and the
 > [glossary](../glossary.md) terms [RIB](../glossary.md#rib),
 > [session](../glossary.md#session) and [UPDATE](../glossary.md#update).
 
-**In short.** pathvector is a set of Rust crates. The protocol pieces (types,
+**In short.** ironbgp is a set of Rust crates. The protocol pieces (types,
 policy, the routing tables, the BGP session) are libraries with no daemon
 logic in them; `ironbgpd` wires them together with a management API, the
 Linux kernel and supervision; `ironbgp` is a command-line client. One event
@@ -68,5 +68,5 @@ BGP crate: it treats the daemon's answers as untrusted input.
 | [Crate map](crates.md) | Complete | One line per crate, with READMEs and RFC tables |
 | [Receiving routes](inbound.md) | Stub | An UPDATE from a peer through decoding, the FSM, import policy and best path |
 | [The flow model](flow-model.md) | First version | Every queue between a peer, a controller and the routing state: its bound, what happens at the bound, and the metrics that show where work is backing up |
-| [Restart and persistence](restart.md) | Stub | What survives a restart, the replay hold, Graceful Restart from pathvector's side |
+| [Restart and persistence](restart.md) | Stub | What survives a restart, the replay hold, Graceful Restart from ironbgp's side |
 | [Supervision, health and shutdown](supervision.md) | Stub | Task ownership, liveness and readiness, the coordinated shutdown |

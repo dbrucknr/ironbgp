@@ -1,6 +1,6 @@
 # ironbgp-rpki
 
-RPKI Route Origin Validation (ROV) support for the pathvector ecosystem: an RTR
+RPKI Route Origin Validation (ROV) support for the ironbgp ecosystem: an RTR
 (RPKI-to-Router Protocol) client that connects to an external RPKI validator and
 maintains a live ROA validity cache.
 
@@ -55,7 +55,7 @@ That protocol is **RTR (RPKI-to-Router Protocol)** — the subject of this crate
 `ironbgp-rpki` implements the RTR client side: it connects to a validator over TCP
 (RFC 8210, with automatic fallback to the older RFC 6810), stays connected, and keeps
 an in-memory cache of every published ROA up to date in real time. Any part of
-pathvector (or your own code, if you use this crate standalone) can then ask "is this
+ironbgp (or your own code, if you use this crate standalone) can then ask "is this
 `(prefix, origin AS)` combination `Valid`, `Invalid`, or `NotFound`?" without touching
 the network — the answer comes straight out of the local cache. This mirrors exactly
 how BIRD, FRR, and GoBGP handle RPKI: the validator does the cryptography, the router

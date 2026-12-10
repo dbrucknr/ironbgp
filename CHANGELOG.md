@@ -4,7 +4,7 @@ All completed implementation items, extracted from TODO.md and organized by comp
 
 ---
 
-## 2026-11-27 (pathvectord: removing a peer tears it down once)
+## 2026-11-27 (ironbgpd: removing a peer tears it down once)
 
 Removing an Established peer ran the session teardown twice: on its `Terminated` and again on its
 `Retired`. The routes were withdrawn correctly, but the second run walked every best route in the
@@ -42,7 +42,7 @@ that were persisted and loaded again at a restart already had the term.
 
 ---
 
-## 2026-11-27 (pathvectord: an export-default change keeps the session's `NEXT_HOP` — issue #179)
+## 2026-11-27 (ironbgpd: an export-default change keeps the session's `NEXT_HOP` — issue #179)
 
 `SetExportDefault` re-advertised IPv4 routes to eBGP and `next_hop_self` peers with the router ID
 as `NEXT_HOP`, even when the default did not change. A peer that cannot reach the router ID on
@@ -73,7 +73,7 @@ Tests: `daemon/policy.rs` (eBGP, and iBGP with `next_hop_self`).
 
 ---
 
-## 2026-11-26 (pathvectord: `daemon/mod.rs` split into smaller modules)
+## 2026-11-26 (ironbgpd: `daemon/mod.rs` split into smaller modules)
 
 A structural change with no intended change in behaviour. `daemon/mod.rs` had grown to about
 21,700 lines, most of them inline tests.
@@ -83,7 +83,7 @@ A structural change with no intended change in behaviour. `daemon/mod.rs` had gr
 - Production code moved to `bootstrap`, `command`, `peering`, `state`, `rib_snapshot`,
   `rpki_feed` and `event_loop`. The module docs in `daemon/mod.rs` say which layer each is in.
 - Log events from the moved code carry the new module path as their target. A filter on
-  `pathvectord::daemon` still matches them.
+  `ironbgpd::daemon` still matches them.
 
 ---
 
@@ -130,10 +130,10 @@ of a batch the peer is taking slowly; part of a message does not count (`transpo
   ported to the split transport ports.
 - Dropping a session handle now ends its task. It used to spin on the closed command channel.
 - UPDATEs and ROUTE-REFRESH are sent only in Established, as the API documented.
-- `pathvector_session_event_send_blocked_seconds` now measures how long events waited, per blocked
+- `ironbgp_session_event_send_blocked_seconds` now measures how long events waited, per blocked
   episode; the session is no longer parked for that time.
 
-**Breaking API changes (`pathvector-session`)**
+**Breaking API changes (`ironbgp-session`)**
 
 - `BgpTransport` is now `into_split()` into a `BgpReader` and a `BgpWriter` (`queue` without waiting,
   cancel-safe `flush` that resolves as messages complete, with a `MessagesWritten` count).
@@ -141,14 +141,14 @@ of a batch the peer is taking slowly; part of a message does not count (`transpo
 - New variants: `FsmInput::SendHoldTimerExpired`, `FsmOutput::{Start,Stop}SendHoldTimer`,
   `NotificationError::SendHoldTimerExpired`, `TerminationReason::SendHoldTimerExpired`.
 
-New metrics: `pathvector_session_send_hold_expired_total`,
-`pathvector_session_event_backlog_resets_total`.
+New metrics: `ironbgp_session_send_hold_expired_total`,
+`ironbgp_session_event_backlog_resets_total`.
 
 **Measurements**
 
 Taken before the per-message flush reporting above was added, and not repeated.
 
-`pathvector-loadtest`, one loader with a 1,133,510-prefix RIPE RIS table plus a 9 s control peer,
+`ironbgp-loadtest`, one loader with a 1,133,510-prefix RIPE RIS table plus a 9 s control peer,
 loopback, release build, Apple M2 Max; base is the commit this change sits on. One loader only, so
 this is not PR-1's two-full-table-peer run.
 
@@ -172,7 +172,7 @@ not arise in these loopback runs, so they are shown by tests, not by these numbe
 
 ---
 
-## 2026-11-25 (pathvectord: route-reflector non-client split-horizon on every send path)
+## 2026-11-25 (ironbgpd: route-reflector non-client split-horizon on every send path)
 
 On a route reflector, a route from a non-client iBGP peer goes to clients only (RFC 4456 §6).
 Only incremental propagation and the opening table dump applied that rule (issue #168):
@@ -196,7 +196,7 @@ Graceful Restart capability.
 
 ---
 
-## 2026-11-25 (pathvectord: a route reflector no longer resets the session on an iBGP withdrawal)
+## 2026-11-25 (ironbgpd: a route reflector no longer resets the session on an iBGP withdrawal)
 
 A route reflector added `ORIGINATOR_ID` and `CLUSTER_LIST` to each UPDATE it *received* from an
 iBGP peer. A withdraw-only UPDATE then looked like one with attributes but no reachable NLRI, so
@@ -211,14 +211,14 @@ families were affected, so the session dropped the first time an iBGP neighbour 
   `Internal` routes against `ConfedMember` ones.
 - The fallback that used this speaker's own BGP Identifier as `ORIGINATOR_ID` is gone. A route
   whose source's identifier is unknown (not reachable on an Established session) is not reflected.
-- API change in `pathvector-rib`: `AdjRibOut::new_reflecting` now takes the reflector's
+- API change in `ironbgp-rib`: `AdjRibOut::new_reflecting` now takes the reflector's
   `CLUSTER_ID`, and `AdjRibOut::cluster_id` returns it.
 - Tests: `daemon/rr_reflection_tests.rs`, including one through `run_event_loop`. The test of the
   removed fallback was deleted.
 
 ---
 
-## 2026-11-25 (pathvector-rpki: Error Reports for undecodable RTR PDUs)
+## 2026-11-25 (ironbgp-rpki: Error Reports for undecodable RTR PDUs)
 
 An unknown PDU type, an unknown protocol version or a wrong Length ended the RTR session
 without telling the cache why. Each is now answered as RFC 8210 §§7 and 12 require before
@@ -284,7 +284,7 @@ variant.
 
 ---
 
-## 2026-11-25 (pathvectord: IPv6 announcements are split at the maximum message size — issue #178)
+## 2026-11-25 (ironbgpd: IPv6 announcements are split at the maximum message size — issue #178)
 
 IPv6 prefixes with equal attributes and next hop were all packed into one `MP_REACH_NLRI`. At
 about 570 /48s that passed 4096 octets (RFC 4271 §4.1), and a large enough group also passed
@@ -329,7 +329,7 @@ PRs into conflict and resolving it re-ran CI. Replaying 42 recent sync merges, 2
 
 ---
 
-## 2026-11-25 (pathvector-policy: prefix matching with per-entry length windows — part of issue #84)
+## 2026-11-25 (ironbgp-policy: prefix matching with per-entry length windows — part of issue #84)
 
 `PrefixListCondition` answers an address-coverage question through an `IpSet`, which merges
 adjacent ranges and carries no prefix length, so it cannot express exact, or-longer or
@@ -364,7 +364,7 @@ bounded-length matching.
 
 ---
 
-## 2026-11-25 (pathvector-rib: one destination, one key — issue #71)
+## 2026-11-25 (ironbgp-rib: one destination, one key — issue #71)
 
 RFC 4271 §4.3 says of the bits that pad a prefix to an octet boundary that "the value of
 [the] trailing bits is irrelevant" (RFC 4760 §5 repeats it for the multiprotocol
@@ -376,19 +376,19 @@ entries that never competed in best-path selection. The session decoders mask, s
 ingestion was not affected, but the management API was: `OriginateRoute` parses the
 operator's prefix unmasked.
 
-- `pathvector-rib`: new crate-private `CanonicalNlri` whose only constructor masks. Every
+- `ironbgp-rib`: new crate-private `CanonicalNlri` whose only constructor masks. Every
   RIB map and `BestTable` is declared in terms of it, so a non-canonical key cannot be
   stored. It implements neither `Borrow<Nlri>` nor `Deref`, so a map cannot be probed with
   a raw `Nlri`. Public signatures are unchanged. (`ipnetx` 0.3.0 provides
   `IpPrefix::masked`, used underneath, but no canonical-prefix type.)
-- `pathvectord`: `originate_routes` / `withdraw_originated_routes` (IPv4 and IPv6) mask at
+- `ironbgpd`: `originate_routes` / `withdraw_originated_routes` (IPv4 and IPv6) mask at
   the boundary, so `originated_routes`, route events and UPDATEs carry one spelling.
   `GetBestRoute` and `ListCandidates` label results with the stored NLRI.
 - Behavior change: `Route::nlri`, iterator keys and `BestPathChange` prefixes are always
   canonical, whatever was supplied.
 - Docs: `LocRib`'s rustdoc had been attached to the `RibView` trait declared below it; the
   trait now sits above.
-- Proof: `pathvector-rib/tests/canonical_prefix.rs` — the reported reproductions, host-bit
+- Proof: `ironbgp-rib/tests/canonical_prefix.rs` — the reported reproductions, host-bit
   variants at non-octet-aligned lengths (including /0, /31) through every entry point in
   both families, and properties comparing the hash-keyed and prefix-tree views with an
   independently masked model after every step of random operation sequences. 16 of its 17
@@ -435,7 +435,7 @@ operator's prefix unmasked.
 
 ## 2026-11-25 (a session the daemon resets reconnects; a prefix limit keeps it down unless told to restart)
 
-`pathvectord` reset sessions with `SessionCommand::Stop` and `SessionCommand::Notification`, both of
+`ironbgpd` reset sessions with `SessionCommand::Stop` and `SessionCommand::Notification`, both of
 which the session treats as an operator stop: it goes to Idle with no ConnectRetry timer, and the
 daemon only sends `Start` when a peer is added. That is right for some of the daemon's resets and
 wrong for others. A reset for a full outbound UPDATE channel (whose log line said the session would
@@ -481,14 +481,14 @@ connections for this peer."
 
 **Tests**
 
-`pathvectord/src/daemon/session_restart_tests.rs` runs a real session against the event loop and
-command processor. `pathvector-session/tests/stop_and_restart.rs` covers the session commands.
+`ironbgpd/src/daemon/session_restart_tests.rs` runs a real session against the event loop and
+command processor. `ironbgp-session/tests/stop_and_restart.rs` covers the session commands.
 `event_loop_idle_hold_blocks_reconnect` had been passing for the wrong reason: its fixture dropped
 the update receiver, so the `Stop` it saw was the stalled-peer one.
 
 ---
 
-## 2026-11-25 (pathvectord: UPDATEs from a refused reconnect no longer reach the RIB)
+## 2026-11-25 (ironbgpd: UPDATEs from a refused reconnect no longer reach the RIB)
 
 When a peer reconnected during its max-prefix idle-hold, `run_event_loop` skipped
 `on_established` and sent `SessionCommand::Stop`, but an UPDATE already queued behind the
@@ -511,7 +511,7 @@ idle-hold deadline out and drew a second Cease.
 
 ---
 
-## 2026-11-25 (pathvectord: a batch that ends in a NOTIFICATION no longer drops the idle-hold Stop)
+## 2026-11-25 (ironbgpd: a batch that ends in a NOTIFICATION no longer drops the idle-hold Stop)
 
 `run_event_loop`'s drain loop had two exits with two hand-written send sequences. When a coalesced
 UPDATE needed a NOTIFICATION, the early exit never sent the `SessionCommand::Stop` owed to a peer
@@ -523,7 +523,7 @@ registered that session, but nothing told it to close.
   state write lock is released.
 - The early exit also skipped `update_rib_sizes`, so the Loc-RIB and Adj-RIB-Out gauges missed
   changes made by events coalesced ahead of the failing UPDATE until a later batch refreshed them.
-  It now refreshes them. `pathvectord_event_loop_batch_events` is still not recorded on that exit.
+  It now refreshes them. `ironbgpd_event_loop_batch_events` is still not recorded on that exit.
 - Tests: `idle_hold_reconnect_is_stopped_when_batch_ends_in_notification`,
   `early_exit_idle_hold_stop_is_sent_without_the_state_lock`,
   `drain_loop_early_exit_refreshes_loc_rib_gauge`. All three failed on the old code.
@@ -546,12 +546,12 @@ registered that session, but nothing told it to close.
   offending attribute stays in `update.attributes` when the action is treat-as-withdraw.
 - By RFC 7606 §5.2, an UPDATE with such a path and **no reachable NLRI** (a withdrawal
   that still carries path attributes) now resets the session.
-- Replaying real routing tables (`pathvector-mrt`) installs fewer routes: those that carry
+- Replaying real routing tables (`ironbgp-mrt`) installs fewer routes: those that carry
   a set are withdrawn.
 
 ### Fixes
 
-- #109 (`pathvector-types`): the AS4_PATH result kept confederation segments (RFC 6793
+- #109 (`ironbgp-types`): the AS4_PATH result kept confederation segments (RFC 6793
   §4.2.2). The rule now lives in the new `As4Path` type, whose only constructor excludes
   them and yields nothing when no non-mappable ASN remains. The daemon builders already
   stripped them; they and the session encoder now use the same constructor.
@@ -565,13 +565,13 @@ registered that session, but nothing told it to close.
 
 ### Structure
 
-- `pathvector-session/src/message/as_rules.rs`: the receive rules, one pure step of
+- `ironbgp-session/src/message/as_rules.rs`: the receive rules, one pure step of
   attribute decoding, before the AS4 merge.
-- `pathvectord/src/egress.rs`: the send rules, pure, the counterpart of `daemon/ingress.rs`.
+- `ironbgpd/src/egress.rs`: the send rules, pure, the counterpart of `daemon/ingress.rs`.
 
 ### Performance
 
-UPDATE decode, `cargo bench -p pathvector-session --bench codec -- decode`, Apple M2 Max,
+UPDATE decode, `cargo bench -p ironbgp-session --bench codec -- decode`, Apple M2 Max,
 release. Before = `385fdd4`, after = this change; five alternating runs, median (best in
 brackets). Other work was running on the machine.
 
@@ -590,7 +590,7 @@ The cost is per UPDATE, not per prefix. A first version of the checks cost about
 
 ---
 
-## 2026-11-25 (pathvectord: a coalesced session teardown refreshes the capability set — issue #148)
+## 2026-11-25 (ironbgpd: a coalesced session teardown refreshes the capability set — issue #148)
 
 `run_event_loop` had two hand-written copies of `SessionEvent::Terminated` handling. Only the one
 for the first event of a batch sent `SessionCommand::SetCapabilities`. With `restarting = true`, a
@@ -611,7 +611,7 @@ restarted, and a peer that receives F = 0 MUST delete the stale routes it retain
 
 ---
 
-## 2026-11-25 (pathvector-rpki: partial RTR PDUs and prefix tuple bounds — issues #89, #91)
+## 2026-11-25 (ironbgp-rpki: partial RTR PDUs and prefix tuple bounds — issues #89, #91)
 
 **#89 — a refresh could lose the bytes of a partly received PDU.** The idle loop races the
 socket read against the RFC 8210 §6 refresh timer. The read kept its header and body in
@@ -657,12 +657,12 @@ notification; median of 301 / 201 / 101 runs):
 | 10 000 | 11.4 ms | 2.28 ms | 5.0× faster; the new bounds check is not visible |
 
 Median of five alternated before/after rounds; reproduce with
-`cargo test --release -p pathvector-rpki -- --ignored --nocapture sync_cost`.
+`cargo test --release -p ironbgp-rpki -- --ignored --nocapture sync_cost`.
 `validate_v4` / `validate_v6` are unchanged.
 
 ---
 
-## 2026-11-24 (pathvectord: list_peers / get_peer no longer scan the Loc-RIB — issue #106)
+## 2026-11-24 (ironbgpd: list_peers / get_peer no longer scan the Loc-RIB — issue #106)
 
 `build_peer_state` counted `prefixes_accepted` by walking every best route once per
 configured peer, and the peer handlers did it on a cloned `Arc<RibSnapshot>`. So each
@@ -671,10 +671,10 @@ configured peer, and the peer handlers did it on a cloned `Arc<RibSnapshot>`. So
 the PR #114 harness that was `list_peers` p50 ~230 ms, write-lock holds up to 500 ms and an
 extra RIB copy in RSS (1.24 → 1.9 GiB) while a management client polled at 10 Hz.
 
-- `pathvector-rib`: new private `BestTable` owns the best-path winner map **and** a per-peer win
+- `ironbgp-rib`: new private `BestTable` owns the best-path winner map **and** a per-peer win
   count. Its single mutator updates both, so the counts cannot drift; `LocRib::best_win_count(peer)`
   is O(1). `LocRib::best_win_counts_consistent()` is the O(table) audit used by tests.
-- `pathvectord`: new read port `daemon/peer_stats.rs` (`RibSnapshot::peer_rib_stats` →
+- `ironbgpd`: new read port `daemon/peer_stats.rs` (`RibSnapshot::peer_rib_stats` →
   `PeerRibStats`, with a saturating `PrefixCount` newtype for the `u32` wire fields). `list_peers`,
   `get_peer` and `watch_peers` (initial state and each `Changed` refresh) read it under the
   `DaemonState` read guard and take **no** `Arc<RibSnapshot>` clone, so they cannot force a
@@ -738,7 +738,7 @@ extra RIB copy in RSS (1.24 → 1.9 GiB) while a management client polled at 10 
 
 ---
 
-## 2026-11-24 (pathvectord: authorize BLACKHOLE and re-import retained routes through one pipeline — issues #81, #82)
+## 2026-11-24 (ironbgpd: authorize BLACKHOLE and re-import retained routes through one pipeline — issues #81, #82)
 
 Both issues share one root cause: the daemon had no single import classification path.
 `handle_update` looked for the BLACKHOLE community before import policy and programmed a
@@ -791,13 +791,13 @@ announcements carrying the BLACKHOLE community".
   exception, leak, revocation, multi-peer, GR lifecycle, config → agreement, model property
   tests: never unicast, book == authorized stored requests, fresh import == arrival, idempotent),
   unit tests for `BlackholeScope`, `BlackholeAgreement`, `BlackholeBook`. e2e: BLACKHOLE tests
-  in `pathvector-e2e/tests/fib.rs` now configure the agreement and gain denied / out-of-scope /
+  in `ironbgp-e2e/tests/fib.rs` now configure the agreement and gain denied / out-of-scope /
   IPv4 `/32` / IPv6 `/128` cases (Docker + Linux kernel; compiled, not run on macOS).
-- Docs: `pathvectord/RFC.md` (RFC 7999, RFC 4724), `RFC_AUDIT.md`, `pathvectord/README.md`.
+- Docs: `ironbgpd/RFC.md` (RFC 7999, RFC 4724), `RFC_AUDIT.md`, `ironbgpd/README.md`.
 
 ---
 
-## 2026-11-24 (pathvector-session: malformed-UPDATE recovery goes through the FSM — issue #98)
+## 2026-11-24 (ironbgp-session: malformed-UPDATE recovery goes through the FSM — issue #98)
 
 `handle_primary_message` handed a `BgpMessage::MalformedUpdate` straight to
 `handle_malformed_update`, which applied RFC 7606 recovery itself and sent
@@ -842,7 +842,7 @@ exact outputs and normal-UPDATE parity in `src/fsm/update_error_tests.rs`; real 
 real-`BgpCodec` tests in `tests/malformed_update_fsm.rs` — raw payload bytes in OpenSent and
 OpenConfirm (exact NOTIFICATION incl. the RFC 6608 type octet off the wire, connection closed, no session event), Established
 discard/withdraw/reset (exact NOTIFICATION Data, `Terminated(OperatorStop)`, reconnect on a new
-connection) and HoldTimer restart. Not done: a Docker/pathvectord scenario (the e2e images are
+connection) and HoldTimer restart. Not done: a Docker/ironbgpd scenario (the e2e images are
 shared tags; building them from this branch would replace other work's images) — the daemon-side
 defenses behind the session boundary are unchanged and not re-exercised end to end. Pre-existing,
 unchanged and noted for follow-up: an FSM-error teardown before Established leaves the peer in
@@ -850,7 +850,7 @@ Idle with no ConnectRetryTimer (same as any other OpenSent/OpenConfirm protocol 
 
 ---
 
-## 2026-11-24 (pathvectord: withdraw the older route when a replacement is dropped before import policy — issue #138)
+## 2026-11-24 (ironbgpd: withdraw the older route when a replacement is dropped before import policy — issue #138)
 
 Same bug shape as #80 (PR #131), for announcements that never reach import policy.
 `handle_update` dropped an AS_PATH loop (local AS or Confederation Identifier), AS 0, an
@@ -900,15 +900,15 @@ sole best replaced, takeover, no earlier route, mixed UPDATEs, re-evaluation, BL
 IPv4 and IPv6, every drop reason — plus a model property test; unit tests in
 `daemon/ingress.rs`; e2e `as_loop_replacement_withdraws_the_older_route_session_stays_up`
 and `invalid_next_hop_replacement_withdraws_the_older_route_session_stays_up`. See
-`pathvectord/RFC.md`. Still open: the session-side AS 0 checks (#111), a *non-dropped*
+`ironbgpd/RFC.md`. Still open: the session-side AS 0 checks (#111), a *non-dropped*
 replacement does not retire an older BLACKHOLE route, and raw BLACKHOLE routes can still
 reach selection through GR stale marking and re-evaluation (#82).
 
 ---
 
-## 2026-11-24 (pathvector-rpki: Cache Reset, negotiated version/session, atomic publication, cache expiry)
+## 2026-11-24 (ironbgp-rpki: Cache Reset, negotiated version/session, atomic publication, cache expiry)
 
-Four P1 defects in the RTR client (`pathvector-rpki`), fixed together because they share
+Four P1 defects in the RTR client (`ironbgp-rpki`), fixed together because they share
 the sync state machine. Expected behaviour was derived from RFC 8210 §§4–8, 12 (read
 from the RFC Editor text) with RFC 6810 and the 8210bis draft checked for amendments;
 none of the four clauses is changed by them.
@@ -954,7 +954,7 @@ issues): #89, #91, #92, #93, #94.
 
 ## 2026-11-24 (RFC 6793: AS_PATH and AGGREGATOR used four-octet ASNs on every session)
 
-**Bug (issue #95).** `pathvector-session` read and wrote every ASN in `AS_PATH` as four
+**Bug (issue #95).** `ironbgp-session` read and wrote every ASN in `AS_PATH` as four
 octets, whatever the peer negotiated; `AGGREGATOR` was width-aware on decode only. A valid
 UPDATE from a peer without the four-octet AS capability — `AS_PATH` value `02 01 fd ea`,
 AS_SEQUENCE of AS 65002 — was rejected as a truncated segment and its NLRI withdrawn, and
@@ -984,7 +984,7 @@ negotiated capabilities). The codec then implements RFC 6793 in full:
 - RFC 7606 §7.2: a zero-length `AS_PATH` segment is now treat-as-withdraw (it was accepted);
   segments over 255 ASNs are split on encode instead of wrapping the one-octet count.
 
-`pathvectord` now also builds the `AS4_AGGREGATOR` for a non-mappable aggregator and omits
+`ironbgpd` now also builds the `AS4_AGGREGATOR` for a non-mappable aggregator and omits
 `AS4_PATH` when the only four-byte ASN sits in a confed segment (§4.2.2 "MUST NOT send"),
 so UPDATE packing sees the true attribute sizes. `BgpCodec::set_four_byte_asn(bool)` and
 `BgpTransport::set_four_byte_asn` became `set_asn_width(AsnWidth)`;
@@ -1011,7 +1011,7 @@ the AS width), #97 (outbound size/length overflow — the segment split here rem
 `run_event_loop` coalesces every event already queued behind the first into one
 write-lock hold, but called its metrics hooks only for the first. The drain
 loop handled Established, Terminated and RouteUpdate events without them, so
-under load `pathvectord_bgp_session_up` could stay at 1 for a peer that was
+under load `ironbgpd_bgp_session_up` could stay at 1 for a peer that was
 gone, `sessions_established_total` / `sessions_terminated_total` /
 `updates_received_total` undercounted, and `adj_rib_in_prefixes` was stale
 (read 785,254 against a true 1,133,510).
@@ -1020,13 +1020,13 @@ gone, `sessions_established_total` / `sessions_terminated_total` /
   hooks as the first-event arm, in the same order (Terminated records the
   reason before `on_terminated` consumes it).
 - The first-event Terminated arm `continue`s before the end-of-batch gauge
-  refresh, so `pathvectord_bgp_loc_rib_prefixes` stayed at its pre-teardown
+  refresh, so `ironbgpd_bgp_loc_rib_prefixes` stayed at its pre-teardown
   value; it now refreshes the RIB-size gauges before returning.
 - Three regression tests drive queued events through `run_event_loop` with a
   recording metrics recorder; each was confirmed to fail on the old code for
   the reported reason (`session_up` stuck at 1, no series for a coalesced
   Established, no Loc-RIB gauge after a first-event teardown).
-- End to end: five full-table `pathvector-loadtest` runs (converge, churn,
+- End to end: five full-table `ironbgp-loadtest` runs (converge, churn,
   teardown, reconverge; 1,133,510 prefixes) show no `METRIC DISCREPANCY`, where
   every convergence previously did and ~3 in 10 teardown checks hit the stuck
   `session_up`. The harness's teardown and reconverge scenarios now cross-check
@@ -1039,16 +1039,16 @@ sends `SessionCommand::SetCapabilities` (the RFC 4724 §3 R-bit refresh the
 first-event arm performs). Two hand-copied versions of the per-event handling
 will keep drifting; that is a protocol-behaviour question, tracked separately.
 
-## 2026-11-23 (PR-1 load harness `pathvector-loadtest` + first full-table measurements)
+## 2026-11-23 (PR-1 load harness `ironbgp-loadtest` + first full-table measurements)
 
-New crate `pathvector-loadtest` (binary `loadtest`, `just loadtest`): spawns a
-real `pathvectord`, connects N loader peers that each announce a full MRT table
+New crate `ironbgp-loadtest` (binary `loadtest`, `just loadtest`): spawns a
+real `ironbgpd`, connects N loader peers that each announce a full MRT table
 plus one quiet control peer with a 9 s hold timer, and runs `idle`, `converge`,
 `cow`, `teardown`, `reconverge` and `export` scenarios. Each reports the control
 peer's longest keepalive silence, gRPC `list_peers` latency, peak RSS and the
 daemon's own lock-hold / event-batch / session-blocked histograms, diffed over
-exactly that scenario's window. See `pathvector-loadtest/README.md`.
-`pathvector-mrt` became lib + bin so the UPDATE builder
+exactly that scenario's window. See `ironbgp-loadtest/README.md`.
+`ironbgp-mrt` became lib + bin so the UPDATE builder
 (`build_update_messages`, `build_withdraw_messages`) is shared.
 
 **First measurements** — one loader announcing a 1,133,510-prefix RIPE RIS
@@ -1080,7 +1080,7 @@ stayed at 3.0–3.2 s in every window; it never approached the 9 s hold time.
   `on_session_terminated` only for the first event of each coalesced batch;
   its drain loop handles the same events without them. Observed: the
   Adj-RIB-In gauge reads 785,254 when the daemon holds 1,133,510, and a
-  coalesced Terminated left `pathvectord_bgp_session_up{peer}` at **1** for a
+  coalesced Terminated left `ironbgpd_bgp_session_up{peer}` at **1** for a
   peer the daemon's own log and gRPC state showed as down.
 - **Reconnect delay after an Established session ends.** The FSM goes to
   `Idle` and ignores inbound connections until its ConnectRetry timer fires
@@ -1109,25 +1109,25 @@ First step of `PRODUCTION_READINESS.md` PR-1: make the stalls measurable before
 changing the architecture. New Prometheus histograms (real buckets, 100 µs–30 s,
 so `histogram_quantile()` works):
 
-- `pathvectord_state_lock_wait_seconds{kind}` / `pathvectord_state_lock_hold_seconds{kind}` —
+- `ironbgpd_state_lock_wait_seconds{kind}` / `ironbgpd_state_lock_hold_seconds{kind}` —
   every steady-state write-lock acquisition on `DaemonState` (event loop,
   RPKI install/re-evaluation, FIB change, GR deadline, selection deferral,
   max-prefix idle, MRAI, and the mutating gRPC handlers) via the new
   `lock_timing::write_timed` guard. `kind` is the call site, never peer-derived.
   The single startup acquisition that wires the FIB writer and route oracles
   before any session exists is deliberately not timed.
-- `pathvectord_event_loop_batch_events` — events coalesced under one
+- `ironbgpd_event_loop_batch_events` — events coalesced under one
   `event_batch` hold (the drain loop is currently uncapped).
-- `pathvector_session_event_send_blocked_seconds{peer}` — time a session task
+- `ironbgp_session_event_send_blocked_seconds{peer}` — time a session task
   was parked on a full event channel. That task also owns the hold/keepalive
   timers, so this is the direct backpressure path from a slow daemon loop to
   missed KEEPALIVEs. Fast path is a `try_send`; only genuinely blocked sends
   are timed.
-- `pathvector_session_keepalive_lateness_seconds{peer}` — how far past due the
+- `ironbgp_session_keepalive_lateness_seconds{peer}` — how far past due the
   keepalive timer was serviced (also exposes starvation by the `biased;`
   `select!` ordering, independent of the daemon loop).
 
-`pathvector-session` gains a dependency on the `metrics` facade crate (a no-op
+`ironbgp-session` gains a dependency on the `metrics` facade crate (a no-op
 unless the embedding application installs a recorder). Not yet done: the
 two-full-table-peers + control-peer load run that PR-1's exit criteria require.
 
@@ -1177,7 +1177,7 @@ be advertised at the end of MinRouteAdvertisementIntervalTimer". The IPv6 path
 applied no MRAI at all, although the clause is per destination and RFC 4760 does
 not exempt MP_REACH_NLRI.
 
-**Fix** (`pathvectord/src/daemon/route.rs`, `pathvectord/src/outbound.rs`). A new
+**Fix** (`ironbgpd/src/daemon/route.rs`, `ironbgpd/src/outbound.rs`). A new
 generic `MraiTracker<A>` replaces the `mrai_last_sent`/`mrai_pending` maps, with
 one instance per address family. `MraiTracker::gate` wraps each destination's
 Adj-RIB-Out diff. When an announcement inside the interval is held back, the
@@ -1185,7 +1185,7 @@ gate restores the Adj-RIB-Out entry the peer actually has, so the release at
 expiry diffs against that entry and sends the last route selected. Withdrawals
 still bypass MRAI and cancel any held-back announcement. This deliberate
 deviation from RFC 4271 follows RFC 1771 §9.2.3.1's "to avoid long-lived black
-holes" exemption and is now cited in `pathvectord/RFC.md`. A family-agnostic
+holes" exemption and is now cited in `ironbgpd/RFC.md`. A family-agnostic
 `OutboundDecision` trait lets one gate serve `PrefixDecision` and
 `PrefixDecisionV6`.
 
@@ -1200,7 +1200,7 @@ before the fix. The tautological `mrai_*` unit tests in `daemon/mod.rs` (one
 asserted only that an enum it had just built matched itself) were replaced by
 tracker unit tests, including real per-destination readiness coverage.
 
-`pathvectord/RFC.md` §9.2.1.1 was rewritten. iBGP moves from ❌ to ✅: the RFC
+`ironbgpd/RFC.md` §9.2.1.1 was rewritten. iBGP moves from ❌ to ✅: the RFC
 offers "SHOULD NOT apply to routes sent to internal peers" as a compliant option,
 and the old row misread the 5 s §10 default as a SHOULD. The section also lists
 the paths that still bypass the gate: session termination, graceful restart,
@@ -1219,7 +1219,7 @@ service" and §9.1.2 only considers "routes that are eligible". Both address
 families, and therefore ROV-Invalid (RFC 6811) and OTC-leak (RFC 9234 §5)
 replacements too, were affected.
 
-Import is now one generic path, `pathvectord/src/daemon/import.rs`:
+Import is now one generic path, `ironbgpd/src/daemon/import.rs`:
 `ImportDecision::{Accepted(Route), Rejected}` (`#[must_use]`) is the Phase 1
 result, and its only consumer, `apply`, inserts an accepted route or withdraws
 the peer's candidate. `import_announcement` serves both `handle_update`
@@ -1227,7 +1227,7 @@ branches; `reapply_import_policy` is now generic and replaces the v4/v6 copies,
 so arrival and re-evaluation apply identical decisions. Per accepted route the
 cost is unchanged; a rejected route costs one extra Loc-RIB lookup.
 
-Regression tests: `pathvectord::daemon::import_reject_tests` (FIB, peers,
+Regression tests: `ironbgpd::daemon::import_reject_tests` (FIB, peers,
 Adj-RIB-In and candidate set for sole-best, takeover, no-churn, rejected →
 accepted, ROV and OTC cases, both families) and the model property test
 `prop_loc_rib_candidates_are_latest_accepted_advertisement_per_peer`.
@@ -1237,9 +1237,9 @@ fixed afterwards by issue #138, above.
 
 ---
 
-## 2026-11-23 (pathvector-rib, pathvectord: RFC 4456 §9 reflected-route tie-breakers — issue #69)
+## 2026-11-23 (ironbgp-rib, ironbgpd: RFC 4456 §9 reflected-route tie-breakers — issue #69)
 
-### [pathvector-rib] ORIGINATOR_ID and CLUSTER_LIST now take part in selection
+### [ironbgp-rib] ORIGINATOR_ID and CLUSTER_LIST now take part in selection
 
 `best_path::prefer` compared the advertising peer's BGP Identifier at RFC 4271
 §9.1.2.2 (f) and then the peer address. It ignored the ORIGINATOR_ID and
@@ -1263,7 +1263,7 @@ with an absent list counting as zero.
   iteration-order-dependent winner. The test asserting the skip was rewritten
   as `test_select_best_known_bgp_identifier_beats_unknown`.
 
-### [pathvectord] Ingestion stores the attributes selection now depends on
+### [ironbgpd] Ingestion stores the attributes selection now depends on
 
 - The IPv6 path parsed ORIGINATOR_ID and CLUSTER_LIST but never stored them. A
   route reflector therefore re-advertised IPv6 routes without the attributes it
@@ -1277,7 +1277,7 @@ with an absent list counting as zero.
 
 ### Tests
 
-- `pathvector-rib` `best_path::reflection_tests`: both issue acceptance cases;
+- `ironbgp-rib` `best_path::reflection_tests`: both issue acceptance cases;
   absent CLUSTER_LIST = 0; (f) before CLUSTER_LIST before (g); direct versus
   reflected; ORIGINATOR_ID without a known peer identifier; unknown identifiers;
   earlier steps still dominate. Proptests: an RFC reference model, and a strict
@@ -1285,7 +1285,7 @@ with an absent list counting as zero.
   mixes known/unknown identifiers and RR attributes, and its saved seed is the
   pre-fix cycle. `route::tests` covers `EffectiveRouterId` ordering and
   substitution.
-- `pathvectord` `daemon/rr_tie_break_tests.rs`, through real UPDATE ingestion:
+- `ironbgpd` `daemon/rr_tie_break_tests.rs`, through real UPDATE ingestion:
   IPv4 and IPv6 selection, attribute discard from External and ConfedMember
   peers (both families, plus selection), and RR reflection of IPv6 routes with
   ORIGINATOR_ID and CLUSTER_LIST.
@@ -1303,9 +1303,9 @@ built only once every earlier step has tied, without allocation.
 
 ---
 
-## 2026-11-23 (pathvector-rib, pathvectord: conventional Graceful Restart keeps ordinary route preference — issue #68)
+## 2026-11-23 (ironbgp-rib, ironbgpd: conventional Graceful Restart keeps ordinary route preference — issue #68)
 
-### [pathvector-rib] Stale routes are no longer depreferenced
+### [ironbgp-rib] Stale routes are no longer depreferenced
 
 `best_path::prefer` ranked any fresh route above any Graceful-Restart-stale
 route before every other criterion, so a peer restart could move selection
@@ -1334,7 +1334,7 @@ for a speaker that advertised the LLGR Capability (§4.3).
 
 ### Tests
 
-- `pathvector-rib`: `conventional_gr_stale_route_keeps_its_higher_local_pref_preference`
+- `ironbgp-rib`: `conventional_gr_stale_route_keeps_its_higher_local_pref_preference`
   (the issue's acceptance case), `..._with_lower_local_pref_still_loses`,
   `..._wins_on_every_later_decision_step`, `conventional_gr_staleness_is_not_a_tie_breaker`
   (§9.1.2.2 (f) and (g)); proptests `prop_conventional_gr_staleness_never_changes_the_winner`,
@@ -1342,7 +1342,7 @@ for a speaker that advertised the LLGR Capability (§4.3).
   `prop_prefer_is_a_strict_total_order` (irreflexive, asymmetric, total,
   transitive over every triple of 3–6 candidates, staleness mixed in);
   `test_prepare_outbound_never_carries_staleness`; `AdjRibIn` mark/replace tests.
-- `pathvectord`: new `daemon/gr_preference_tests.rs` — iBGP LOCAL_PREF-300
+- `ironbgpd`: new `daemon/gr_preference_tests.rs` — iBGP LOCAL_PREF-300
   route retained over a fresh LOCAL_PREF-100 one (Loc-RIB and FIB), no UPDATE
   on stale marking (with and without an alternative, IPv4 and IPv6), fallback
   to the fresh route on Restart Time expiry, replacement on re-announcement
@@ -1388,7 +1388,7 @@ on the insert path. Regression tests: RIB unit tests (both families), a
 `BestTransition` truth table, `prop_loc_rib_change_stream_replays_to_best_table`
 (change stream replayed onto an empty map equals `best_routes()` after every
 insert / withdraw / peer-down / reachability operation), and
-`pathvectord::daemon::last_feasible_tests` (FIB `Withdrawn`, WITHDRAWN ROUTES /
+`ironbgpd::daemon::last_feasible_tests` (FIB `Withdrawn`, WITHDRAWN ROUTES /
 MP_UNREACH_NLRI to peers, Adj-RIB-In retention, both families).
 
 ---
@@ -1398,11 +1398,11 @@ MP_UNREACH_NLRI to peers, Adj-RIB-In retention, both families).
 `run_bgp_listener` received the TCP MD5 key map as `_md5_passwords` and never used it, and
 its comment claimed the listener used "the keys that were active at bind time". No key was
 ever installed on the listening socket, for static or dynamic peers, so a configured
-`md5_password` protected only the connections pathvectord dialled. An unsigned connection
+`md5_password` protected only the connections ironbgpd dialled. An unsigned connection
 from the peer's address was accepted and handed to the session. RFC 5925 §8: required
 TCP MD5 "must be added to all outgoing segments and validated on all incoming segments".
 
-**New in `pathvector-session`: `transport::listener`.**
+**New in `ironbgp-session`: `transport::listener`.**
 
 - `ListenerKeys` is the table of inbound keys and their state on the listening sockets
   (`set_peer`, `remove_peer`, `admission`, `is_current`, `configured`), over the
@@ -1428,7 +1428,7 @@ TCP MD5 "must be added to all outgoing segments and validated on all incoming se
 - **Accepted connections carry a stamp.** `BgpListener::accept` returns an `Inbound` with
   an `AuthStamp`; `ListenerKeys::is_current` is false once the peer's key has been set
   since. The listener re-checks connections it buffered while replacing the socket, and
-  pathvectord re-checks after looking up the session (`route_inbound`), so a connection
+  ironbgpd re-checks after looking up the session (`route_inbound`), so a connection
   accepted unkeyed just before `AddPeer` never reaches the new session.
 - Whether a socket replacement is needed is a per-family counter, so screening a
   connection costs O(1) in the number of configured keys.
@@ -1436,7 +1436,7 @@ TCP MD5 "must be added to all outgoing segments and validated on all incoming se
   inbound connections (the kernel would not have checked them) and is reported to the
   caller. `best-effort` admits them unauthenticated with a warning.
 
-**`pathvectord`.** Static peers' keys are recorded by `build_daemon` and installed by each
+**`ironbgpd`.** Static peers' keys are recorded by `build_daemon` and installed by each
 listener before it listens. `AddPeer` installs the key before the peer is added to
 `incoming_senders`; `RemovePeer` removes the peer from `incoming_senders`, then removes the
 key. Inbound connections are routed only if still current after the session lookup, and
@@ -1457,12 +1457,12 @@ remove, socket replacement (the replacement's keys go on before `listen()`), sta
 buffered and routed connections (the three review regressions), the unsettled counter,
 and the refusal paths, each run on every platform. Mutating the listener to admit
 everything, to settle without replacing the socket, to skip the buffered or routed
-re-check, or to miscount, or the daemon to skip the key on `AddPeer`, fails them. `pathvector-session/tests/listener_md5_loopback.rs` and
-pathvectord's `daemon::listener_md5_tests` open real loopback connections and observe the
+re-check, or to miscount, or the daemon to skip the key on `AddPeer`, fails them. `ironbgp-session/tests/listener_md5_loopback.rs` and
+ironbgpd's `daemon::listener_md5_tests` open real loopback connections and observe the
 client's handshake and whether the connection reaches the session, for static, added,
 rotated and removed keys. They fail rather than skip under `CI` on Linux, and on hosts
 without TCP MD5 they check the fail-closed path live instead. Three CI-only e2e tests in
-`pathvector-e2e/tests/auth.rs` have GoBGP dial pathvectord while pathvectord's own dial
+`ironbgp-e2e/tests/auth.rs` have GoBGP dial ironbgpd while ironbgpd's own dial
 goes to a dead port, so only the listener can bring the session up: matching key
 establishes; unsigned (the #66 bug: it used to establish) and wrong key never do.
 
@@ -1471,7 +1471,7 @@ which said `ENOPROTOOPT` was treated as success.
 
 ## 2026-11-23 (issue #59: the FIB snapshot recovers from netlink loss)
 
-`pathvector-sys`'s `KernelFib` ignored `NLMSG_OVERRUN` (how `netlink-proto` reports
+`ironbgp-sys`'s `KernelFib` ignored `NLMSG_OVERRUN` (how `netlink-proto` reports
 `ENOBUFS`), treated the end of its notification stream as success, ran its netlink
 connection as a detached task, and accepted any dump whose reply stream ended, including
 one cut short by a closed connection. netlink(7) is explicit that the kernel drops
@@ -1497,7 +1497,7 @@ cooperatively, so sustained route churn cannot starve them. New public API: `Sna
 `DegradedCause`, `FibStatus`, `ResyncBackoff`, `DumpTimeout`, `KernelFib::builder`
 (backoff, dump deadline, `SO_RCVBUF`), `KernelFib::status`, `KernelOracle::health` / `status`. Lookups while
 degraded answer from the last snapshot (stale but flagged). `KernelFib::spawn` now
-returns only if the first netlink socket cannot be opened; `pathvectord` logs that, the
+returns only if the first netlink socket cannot be opened; `ironbgpd` logs that, the
 status present when its logger starts, every health transition, and reminders during a
 long outage. Proof: 26 supervisor tests against a scripted fake kernel that
 models the congestion bit, a proptest model check (Ready always means the snapshot equals
@@ -1506,7 +1506,7 @@ test that forces `ENOBUFS` and checks agreement with a fresh dump.
 
 ## 2026-11-23 (issue #58: TCP MD5 never reports an unenforced key as enabled)
 
-`pathvector-sys::apply_tcp_md5sig` returned `Ok(())` when the kernel rejected
+`ironbgp-sys::apply_tcp_md5sig` returned `Ok(())` when the kernel rejected
 `TCP_MD5SIG` with `ENOPROTOOPT`/`EOPNOTSUPP` and on every non-Linux build, so callers
 could not tell an enforced key from no key at all, and the warning its docs promised was
 never logged. It also accepted an empty password, which Linux reads as "delete this
@@ -1518,26 +1518,26 @@ without MD5.
 
 **Breaking API changes.**
 
-- `pathvector-sys`: `apply_tcp_md5sig` is replaced by
+- `ironbgp-sys`: `apply_tcp_md5sig` is replaced by
   `install_tcp_md5_key(BorrowedFd, IpAddr, &TcpMd5Key) -> Result<(), TcpMd5Error>` and a
   separately named `remove_tcp_md5_key`. `TcpMd5Key` (1–80 bytes, `Debug`-redacted) makes
   empty and over-length keys unrepresentable. `TcpMd5Error::Unsupported(TcpMd5Unsupported)`
   (`Kernel { errno }`, `Platform`, `Ipv6Peer`) is distinct from `TcpMd5Error::Os`. The
   `TcpMd5Port` trait / `KernelTcpMd5` adapter let callers test their policy with a fake.
-- `pathvector-session`: `SessionConfig::md5_password: Option<String>` is now
+- `ironbgp-session`: `SessionConfig::md5_password: Option<String>` is now
   `tcp_md5: Option<TcpMd5Auth>` (key + `Md5Enforcement`). New module
   `transport::tcp_md5` holds the policy: `protect_socket` returns
   `Md5Protection::{Enforced, Unenforced(reason)}`, and under `Md5Enforcement::Required`
   (the default) an unenforceable key fails the connect before the SYN is sent
   (RFC 5925 §8). The `apply_tcp_md5sig` re-export is gone.
-- `pathvectord`: `md5_password` is validated when the config or sidecar is parsed
+- `ironbgpd`: `md5_password` is validated when the config or sidecar is parsed
   (empty or over 80 bytes is an error; gRPC `AddPeer` returns `INVALID_ARGUMENT` for
   over 80 bytes). New `[daemon] tcp_md5_enforcement = "required" | "best-effort"`
   (default `"required"`): `"best-effort"` is the explicit development opt-in, logged at
   startup and on every unauthenticated connection attempt. An unparseable dynamic-peer
   sidecar is now logged instead of being silently ignored.
-- `pathvector-client` rejects `AddPeerParams { md5_password: Some("") }` with
-  `INVALID_ARGUMENT` before sending; `pathvector peer add --md5-password ""` is a CLI
+- `ironbgp-client` rejects `AddPeerParams { md5_password: Some("") }` with
+  `INVALID_ARGUMENT` before sending; `ironbgp peer add --md5-password ""` is a CLI
   error.
 
 **Behaviour change.** A peer with `md5_password` on a host that cannot enforce it (Docker
@@ -1547,7 +1547,7 @@ Desktop, macOS, IPv6 peer) no longer connects unless `tcp_md5_enforcement =
 **Proof.** Key, errno-classification and platform unit tests; session policy tests with a
 fake port, including "no SYN reaches the peer when a required key is unenforceable";
 daemon wiring tests for static and dynamic peers; config, gRPC, client and CLI rejection
-tests; and `pathvector-sys/tests/tcp_md5_loopback.rs`, which opens real loopback
+tests; and `ironbgp-sys/tests/tcp_md5_loopback.rs`, which opens real loopback
 connections to show that matching keys connect while unsigned, wrong-key and
 unexpectedly signed SYNs are dropped, that re-installing rotates the key, and that
 removal stops enforcement. Those live tests fail rather than skip when `CI` is set.
@@ -1567,7 +1567,7 @@ Not in scope: inbound listener keys (#66), exact UAPI struct layout (#60), IPv6 
 
 ## 2026-11-23 (issue #57: negative kernel routes decide reachability)
 
-`pathvector-sys`'s FIB snapshot ignored every non-unicast route for reachability, so with a unicast
+`ironbgp-sys`'s FIB snapshot ignored every non-unicast route for reachability, so with a unicast
 default route and a more-specific `blackhole`, `unreachable`, `prohibit` or `throw`
 route the oracle fell back to the default and reported the destination reachable, and
 BGP could pick a next hop the kernel deliberately cannot forward to. Confirmed on a live
@@ -1652,7 +1652,7 @@ the previous commit.
 
 ## 2026-11-23 (issue #56: FIB snapshot keeps every route for a prefix)
 
-`pathvector-sys`'s `FibSnapshot` identified kernel routes by prefix alone. Adding a
+`ironbgp-sys`'s `FibSnapshot` identified kernel routes by prefix alone. Adding a
 metric-100 route after a metric-10 route for the same prefix overwrote the snapshot
 entry with metric 100; deleting either route removed the prefix even though the other
 was still in the kernel; and a dump that listed both could select metric 100. Confirmed
@@ -1677,7 +1677,7 @@ live-kernel tests run in a network namespace in CI.
 Round-2 review response (below) replaced `restart_time_zero_peer_blocks_release_until_its_own_eor_arrives`'s
 fixed mock-EOR sleep with a real control-socket signal, and its doc
 comment claimed this made the test's sequencing "fully deterministic."
-Re-review found that claim too strong: pathvectord's own
+Re-review found that claim too strong: ironbgpd's own
 `Selection_Deferral_Timer` is a second, independent clock anchored at
 daemon *process* startup (`daemon/deferral.rs::new`), running the entire
 time the harness spends starting three containers and performing two
@@ -1720,7 +1720,7 @@ point, not a longer wall-clock guess): `mock_bgp_gr_peer.rs`'s
 signal (`tokio::sync::Notify`, fed by a small control-port listener on
 `EOR_RELEASE_CONTROL_PORT` = 1790) instead of a fixed sleep. The test calls
 `SelectionDeferralHarness::release_delayed_eor()` — added to
-`pathvector-e2e/src/lib.rs` — only after its own negative ("not yet
+`ironbgp-e2e/src/lib.rs` — only after its own negative ("not yet
 released") check has already run, so the mock is deterministically
 guaranteed to still be blocked at that point; there is no wall-clock
 window to lose a race against at all.
@@ -1752,9 +1752,9 @@ External code review of PR #52 (the round-2 e2e coverage gaps below) found
 a broken Docs CI job plus three real coverage/robustness issues in that
 same PR's new tests. All four addressed before merge.
 
-### [pathvector-e2e] Docs CI failure: broken intra-doc links from a `bin` target to the lib crate
+### [ironbgp-e2e] Docs CI failure: broken intra-doc links from a `bin` target to the lib crate
 
-`mock_bgp_fault_peer.rs` (a `[[bin]]` target in the `pathvector-e2e`
+`mock_bgp_fault_peer.rs` (a `[[bin]]` target in the `ironbgp-e2e`
 package) had three doc comments referencing `[`FaultInjectionHarness::*`]`
 — a type defined in the package's own `lib.rs`. Rustdoc's intra-doc-link
 resolution operates per compilation unit; a bin target doesn't
@@ -1763,20 +1763,20 @@ resolution unless explicitly `use`d, so `cargo doc --workspace --no-deps`
 (the CI `Docs` job, `-D warnings`) failed with three `unresolved link`
 errors. Fixed by rendering the three references as plain inline code
 (no link brackets) instead of intra-doc links — matches Codex's suggested
-resolution; no other doc comments in the `pathvector-e2e` bin targets had
+resolution; no other doc comments in the `ironbgp-e2e` bin targets had
 the same issue.
 
-### [pathvector-e2e] Unknown-transitive-attribute test's "Partial bit clear on the wire" claim was never actually true
+### [ironbgp-e2e] Unknown-transitive-attribute test's "Partial bit clear on the wire" claim was never actually true
 
 `mock_bgp_attr_peer.rs`'s `source` role built its UPDATE through
-`pathvector_session`'s typed `BgpMessage`/`PathAttribute` encoder, which
+`ironbgp_session`'s typed `BgpMessage`/`PathAttribute` encoder, which
 unconditionally ORs the Partial bit into any Optional+Transitive
 `PathAttribute::Unknown` on encode (RFC 4271 §5's forwarding rule, applied
 indiscriminately by that shared encoder regardless of whether the caller
 is originating or relaying). That means `source`'s own wire bytes already
-had Partial=1 before pathvectord ever received them — the test proved
+had Partial=1 before ironbgpd ever received them — the test proved
 storage/relay/value-preservation and that the *observer* sees Partial set,
-but never proved pathvectord itself performs the clear-to-set transition,
+but never proved ironbgpd itself performs the clear-to-set transition,
 since the source could not produce a genuinely Partial-clear instance
 through that encoder in the first place.
 
@@ -1787,11 +1787,11 @@ purpose-built byte sequence), so the unknown-transitive attribute's
 Partial bit is genuinely clear on the wire the source sends. The
 observer's decode-side assertions are unchanged.
 
-### [pathvector-e2e] AS4_PATH confederation-stripping test overclaimed genuine two-byte wire interop
+### [ironbgp-e2e] AS4_PATH confederation-stripping test overclaimed genuine two-byte wire interop
 
 The `two-byte-observer` role name and doc comments in
 `mock_bgp_as4path_peer.rs`/`as4path_confed.rs` implied the test proved
-interop with a real two-octet-per-ASN peer. Review found pathvectord's
+interop with a real two-octet-per-ASN peer. Review found ironbgpd's
 AS_PATH encoder (`encode_as_path_segments`) always writes 4 bytes per ASN
 regardless of capability negotiation — encode-side capability downgrade
 is implemented for AGGREGATOR only (a separate, already-tracked open gap;
@@ -1810,13 +1810,13 @@ non-negotiation, and the confed-segment inclusion/exclusion split between
 AS_PATH and AS4_PATH is correct. Real two-byte-only wire interop remains
 an explicitly open gap.
 
-### [pathvector-e2e] Selection Deferral e2e tests had a wall-clock race against real harness startup overhead
+### [ironbgp-e2e] Selection Deferral e2e tests had a wall-clock race against real harness startup overhead
 
 Both Selection Deferral e2e tests' "route not yet released to the
 observer" snapshot assertion runs after 3-4 containers have started,
 passed healthchecks, and 2-3 BGP sessions have reached Established — but
 the Selection_Deferral_Timer's deadline is `daemon_start + DEFERRAL_SECS`
-(`daemon_start` captured at pathvectord *process* startup, not at session
+(`daemon_start` captured at ironbgpd *process* startup, not at session
 Established; see `daemon/deferral.rs::new`). At the original
 `DEFERRAL_SECS = 8`, a slow/loaded CI runner could exhaust that margin
 before the snapshot check runs, turning it into a real (not spurious)
@@ -1833,11 +1833,11 @@ implemented here, given the scope of adding a new gRPC surface.
 
 ## 2026-08-05 (round 2: additional e2e coverage gaps, Codex follow-up review)
 
-### [pathvector-e2e] PR #48's "exact NOTIFICATION" claim had no Docker-level proof, only a single-process real-TCP test
+### [ironbgp-e2e] PR #48's "exact NOTIFICATION" claim had no Docker-level proof, only a single-process real-TCP test
 
 The lowest-priority of the round-2 follow-ups per Codex's own ranking
 ("its marginal value is lower than the three gaps above"), but still real
-coverage this project lacked: `pathvector-session`'s own RFC 4271 §6.3
+coverage this project lacked: `ironbgp-session`'s own RFC 4271 §6.3
 "Unrecognized Well-known Attribute" coverage
 (`test_raw_unrecognized_well_known_attribute_sends_real_notification_bytes`)
 proves the real wire codec on both ends, but as a raw-loopback-TCP test
@@ -1849,19 +1849,19 @@ Added an `unrecognized-well-known-attribute` scenario to
 carrying the mandatory well-known attributes plus one
 `PathAttribute::Unknown` with the Optional bit clear) and
 `unrecognized_well_known_attribute_resets_session`
-(`pathvector-e2e/tests/fault_injection.rs`), which asserts, via the fault
+(`ironbgp-e2e/tests/fault_injection.rs`), which asserts, via the fault
 peer's `SCENARIO_OUTCOME:` log line, both the exact `NotificationError`
 variant and the exact Data field bytes (type, length, value) — plus that
 `FaultInjectionHarness`'s paired GoBGP control peer stays Established
 throughout.
 
 Real-teeth verified: temporarily disabled the `flags & FLAG_OPTIONAL == 0`
-check in `pathvector-session`'s `update.rs` decoder, confirmed the test
+check in `ironbgp-session`'s `update.rs` decoder, confirmed the test
 failed (NOTIFICATION never arrived, `wait_for_docker_log` timed out after
 15s), reverted (clean no-op diff) and reconfirmed passing. Full
 `fault_injection` suite (20/20) regression-clean.
 
-### [pathvector-e2e] Selection Deferral wait-set must cover the full configured peer set, not just one peer's EOR
+### [ironbgp-e2e] Selection Deferral wait-set must cover the full configured peer set, not just one peer's EOR
 
 A follow-up Codex review of the PR #50 gap closure (below) pointed out that
 the single-source `SelectionDeferralHarness` cannot distinguish "the
@@ -1875,10 +1875,10 @@ doc comment), but nothing had proven this at the real-session level.
 
 Added an `eor-immediately` scenario to `mock_bgp_gr_peer.rs` (sends its EOR
 the instant the handshake completes, no route announced) and a
-`TwoSourceSelectionDeferralHarness` (`pathvector-e2e/src/lib.rs`) running
+`TwoSourceSelectionDeferralHarness` (`ironbgp-e2e/src/lib.rs`) running
 two independent GR-capable mock peers plus a plain GoBGP observer. New test
 `fast_eor_from_one_source_does_not_release_wait_set_for_the_other`
-(`pathvector-e2e/tests/selection_deferral.rs`): one source sends its EOR
+(`ironbgp-e2e/tests/selection_deferral.rs`): one source sends its EOR
 immediately, the other (`withhold-eor`) never does; asserts the observer
 does not receive the route right after the fast EOR, and only receives it
 once the Selection_Deferral_Timer itself expires.
@@ -1890,7 +1890,7 @@ diagnostic (route present at the observer immediately after the fast EOR,
 well before the timer deadline), reverted (`git diff --stat` confirmed a
 clean no-op diff) and reran green.
 
-### [pathvector-e2e] PR #49 unrecognized-transitive-attribute relay had no full-pipeline e2e coverage
+### [ironbgp-e2e] PR #49 unrecognized-transitive-attribute relay had no full-pipeline e2e coverage
 
 Codex's review of PR #49 found the existing coverage for RFC 4271 §5's
 unrecognized-transitive-attribute handling — accept, store, and re-forward
@@ -1903,54 +1903,54 @@ Added a new mock binary, `mock_bgp_attr_peer.rs`, playing either a `source`
 role (injects an unrecognized Optional+Transitive attribute with the
 Partial bit deliberately clear, plus an unrecognized Optional-only
 non-transitive attribute as a negative control) or an `observer` role
-(decodes pathvectord's re-advertised UPDATE with the real wire codec and
+(decodes ironbgpd's re-advertised UPDATE with the real wire codec and
 logs a `SCENARIO_OUTCOME:` line). New `UnknownTransitiveAttrHarness`
-(`pathvector-e2e/src/lib.rs`) and test
+(`ironbgp-e2e/src/lib.rs`) and test
 `unknown_transitive_attribute_relayed_with_partial_bit_set`
-(`pathvector-e2e/tests/unknown_transitive_attribute.rs`) assert the
+(`ironbgp-e2e/tests/unknown_transitive_attribute.rs`) assert the
 transitive attribute survives with its value unchanged and the Partial bit
 now set, while the non-transitive one never reaches the observer.
 
 Real-teeth verified in two independent places: (1) temporarily disabled
-`pathvector-session`'s Partial-bit-setting logic on re-encode — confirmed
+`ironbgp-session`'s Partial-bit-setting logic on re-encode — confirmed
 the test failed with `partial_bit_set=false`; (2) temporarily widened
-`pathvectord`'s attribute-storage guard to also store non-transitive
+`ironbgpd`'s attribute-storage guard to also store non-transitive
 unknown attributes — confirmed the test failed with
 `nontransitive_present=true`. Both reverted (clean no-op diffs) and
 reconfirmed passing.
 
-### [pathvector-e2e] RFC 5065 §5 condition 2 (confed-member peer, wrong-first-segment AS_PATH) had no e2e coverage
+### [ironbgp-e2e] RFC 5065 §5 condition 2 (confed-member peer, wrong-first-segment AS_PATH) had no e2e coverage
 
 The RFC 5065 confederation-member support PR added e2e coverage for §5
 condition 1 (an ordinary `External` peer sending a confederation segment),
-but condition 2 — a peer pathvectord is actually configured to treat as a
+but condition 2 — a peer ironbgpd is actually configured to treat as a
 fellow confederation Member-AS, whose AS_PATH doesn't lead with
 `AS_CONFED_SEQUENCE` — had none.
 
 Added two `mock_bgp_fault_peer.rs` scenarios
 (`rfc5065-confed-member-wrong-first-segment-with-nlri`/`-no-nlri`, mirroring
 condition 1's pair) and `FaultInjectionHarness::new_confed_member`, which
-configures pathvectord with a `confederation_id` and marks the fault peer
+configures ironbgpd with a `confederation_id` and marks the fault peer
 `confederation_member = true` so it's genuinely classified as
 `PeerType::ConfedMember`. Also added `write_gobgp_config_confed_control`:
-once `confederation_id` is set, pathvectord presents that value — not its
+once `confederation_id` is set, ironbgpd presents that value — not its
 private Member-AS number — toward peers it classifies as `External` (RFC
 5065 §4.1(c)), so the plain control peer's GoBGP config needs a matching
-`peer-as` or it rejects pathvectord's OPEN with Bad Peer AS. Diagnosed via
+`peer-as` or it rejects ironbgpd's OPEN with Bad Peer AS. Diagnosed via
 a temporary `RUST_LOG=debug` container env var before finding the real
-cause (not a pathvectord bug — a test-harness config mismatch).
+cause (not a ironbgpd bug — a test-harness config mismatch).
 
 Real-teeth verified: disabled the `malformed_from_confed_member` check in
 `daemon/route.rs`, confirmed both new tests failed for the right reason,
 reverted (clean no-op diff) and reconfirmed passing. Full `fault_injection`
 suite (18/18) regression-clean.
 
-### [pathvector-e2e] RFC 5065 §5 no-NLRI session-reset tests only asserted "left Established"
+### [ironbgp-e2e] RFC 5065 §5 no-NLRI session-reset tests only asserted "left Established"
 
 Codex noted `rfc5065_confed_segment_no_nlri_resets_session` and its
 condition-2 sibling (above) only checked that the session left
 `Established`, which would also false-pass on an unrelated disconnect
-(e.g. a hold-timer race) — not proof pathvectord actually sent the
+(e.g. a hold-timer race) — not proof ironbgpd actually sent the
 `MalformedAsPath` NOTIFICATION RFC 7606 §5.2 requires.
 
 Both `mock_bgp_fault_peer.rs` no-NLRI scenarios now log a
@@ -1964,9 +1964,9 @@ Real-teeth verified: temporarily swapped the session-reset NOTIFICATION in
 confirmed both tests failed waiting for the expected log line, reverted
 (clean no-op diff) and reconfirmed passing.
 
-### [pathvector-e2e] RFC 6793 §4 / RFC 5065 §5.3 AS4_PATH confederation-stripping had no wire-level proof
+### [ironbgp-e2e] RFC 6793 §4 / RFC 5065 §5.3 AS4_PATH confederation-stripping had no wire-level proof
 
-`pathvectord/src/outbound.rs`'s `as4.strip_confed_segments()` call (RFC 6793
+`ironbgpd/src/outbound.rs`'s `as4.strip_confed_segments()` call (RFC 6793
 §§3, 4.2.2: confed segments "MUST NOT be included" in AS4_PATH) had unit
 coverage only. Nothing proved the real wire codec on both ends produces the
 expected shape: a confed segment surviving the downgraded wire AS_PATH
@@ -1976,17 +1976,17 @@ toward a fellow `ConfedMember` peer (RFC 5065 §5.3 — the opposite of the
 Added `mock_bgp_as4path_peer.rs` (a `confed-source` role advertising
 `FourByteAsn` that sends an UPDATE with AS_PATH = `[AS_CONFED_SEQUENCE,
 4-byte ASN]`; a `two-byte-observer` role that deliberately omits
-`FourByteAsn` so pathvectord downgrades that specific session, then decodes
+`FourByteAsn` so ironbgpd downgrades that specific session, then decodes
 the real wire bytes it receives) and `As4PathConfedHarness` — both mock
-peers configured as fellow confederation Member-AS peers on pathvectord's
+peers configured as fellow confederation Member-AS peers on ironbgpd's
 side. New test
 `as4_path_excludes_confed_segment_while_wire_as_path_keeps_it`
-(`pathvector-e2e/tests/as4path_confed.rs`).
+(`ironbgp-e2e/tests/as4path_confed.rs`).
 
 Real-teeth verified: temporarily removed the `strip_confed_segments()`
 call, confirmed the test failed with `as4_path_excludes_confed_segments=false`,
 reverted (clean no-op diff) and reconfirmed passing. Also caught and fixed
-an overly-strict assertion of my own during development: pathvectord's
+an overly-strict assertion of my own during development: ironbgpd's
 `prepend_confed()` extends the existing leading `AS_CONFED_SEQUENCE` with
 its own Member-AS number rather than appending a new segment, so the
 source's own AS is not necessarily the *first* ASN in that segment — only
@@ -1994,14 +1994,14 @@ still present within it.
 
 **Scope correction (PR #52 code review):** the write-up above and the
 `two-byte-observer` role name overclaimed genuine two-octet-per-ASN wire
-interop. Review found that pathvectord's AS_PATH encoder
+interop. Review found that ironbgpd's AS_PATH encoder
 (`encode_as_path_segments`) always writes 4 bytes per ASN regardless of
 capability negotiation — encode-side capability downgrade is implemented
 for AGGREGATOR only, a separate, still-open gap (see `TODO.md`'s "No e2e
 test for AS_TRANS wire encoding against a real 2-byte-only peer" item).
 The observer's own `BgpCodec` is also never switched into a genuine 2-byte
 decode mode, so it parses the (still 4-byte-wide) wire bytes correctly by
-construction. What the test validly proves: pathvectord's *logical*
+construction. What the test validly proves: ironbgpd's *logical*
 decision to substitute AS_TRANS and split AS4_PATH out is triggered
 correctly by the peer not negotiating `FourByteAsn`, and the confed-segment
 inclusion/exclusion split between AS_PATH and AS4_PATH is correct. Real
@@ -2009,7 +2009,7 @@ two-byte-only wire interop remains open. Doc comments in
 `mock_bgp_as4path_peer.rs`, `as4path_confed.rs`, and this file's `RFC.md`
 table row were corrected to state this scope precisely.
 
-### [pathvector-e2e] Confederation-identifier loop detection had no e2e coverage
+### [ironbgp-e2e] Confederation-identifier loop detection had no e2e coverage
 
 `daemon/route.rs`'s `has_loop` check — extending RFC 4271 §9.1.2 loop
 detection to also match the confederation identifier, not just `local_as`
@@ -2021,7 +2021,7 @@ confederation identifier) and `FaultInjectionHarness::new_with_confederation_id`
 (confederation_id set on the daemon, fault peer stays `External` — the
 check applies to AS_PATH content regardless of peer type). New test
 `confederation_id_in_as_path_is_treated_as_loop_and_dropped` asserts the
-route never reaches pathvectord's own Loc-RIB while the session stays
+route never reaches ironbgpd's own Loc-RIB while the session stays
 Established throughout.
 
 Real-teeth verified: disabled the confederation-ID half of `has_loop`,
@@ -2030,7 +2030,7 @@ visibly containing the confederation identifier), reverted (clean no-op
 diff) and reconfirmed passing. Full `fault_injection` suite (19/19)
 regression-clean.
 
-### [pathvector-e2e] Confederation withdrawal propagation had no e2e coverage
+### [ironbgp-e2e] Confederation withdrawal propagation had no e2e coverage
 
 The existing `ConfederationHarness` tests verify announcements and AS_PATH
 transforms crossing both confederation boundaries, but never withdrawal
@@ -2043,7 +2043,7 @@ Added `ConfederationHarness::external_withdraw()` and a new
 polling shape). New test
 `withdrawal_from_external_peer_propagates_to_confed_member`: the genuinely
 external GoBGP peer withdraws its route after it has already reached FRR
-(the fellow Member-AS) via pathvectord; asserts the route disappears from
+(the fellow Member-AS) via ironbgpd; asserts the route disappears from
 FRR's own RIB.
 
 Real-teeth verified: temporarily changed `propagate_prefix`'s
@@ -2054,7 +2054,7 @@ test failed (timed out waiting for FRR to drop the route), reverted (clean
 no-op diff) and reconfirmed passing. Full `confederation` suite (4/4)
 regression-clean.
 
-### [pathvector-e2e] Confederation-specific attribute exceptions (LOCAL_PREF/NEXT_HOP/MED/NO_EXPORT_SUBCONFED) had no e2e coverage
+### [ironbgp-e2e] Confederation-specific attribute exceptions (LOCAL_PREF/NEXT_HOP/MED/NO_EXPORT_SUBCONFED) had no e2e coverage
 
 The `ConfederationHarness` suite proved AS_PATH transforms and withdrawal
 propagation but never exercised the four attribute-handling exceptions
@@ -2068,10 +2068,10 @@ Extended `route_from_external_relayed_to_confed_member_prepends_confed_sequence`
 with a NEXT_HOP assertion, and added `local_pref_survives_relay_from_confed_member`,
 `med_is_preserved_when_relayed_to_confed_member`, and
 `no_export_subconfed_suppresses_advertisement_to_confed_member`
-(`pathvector-e2e/tests/confederation.rs`), backed by two new
+(`ironbgp-e2e/tests/confederation.rs`), backed by two new
 `ConfederationHarness` methods (`external_announce_with_med`,
 `external_announce_no_export_subconfed`) and two new well-known-prefix
-constants in `pathvector-e2e/src/lib.rs`.
+constants in `ironbgp-e2e/src/lib.rs`.
 
 Real-teeth verified independently for all four: LOCAL_PREF by narrowing
 `daemon/route.rs`'s accept guard back to `Internal`-only; NEXT_HOP by
@@ -2089,7 +2089,7 @@ corrected assertion. Full `confederation` suite (7/7) regression-clean.
 
 ## 2026-08-05 (e2e/integration test gaps identified by Codex review of PR #48 and PR #50)
 
-### [pathvector-session] PR #48 (docs-only) — one test's "real NOTIFICATION bytes on the wire" claim was inaccurate
+### [ironbgp-session] PR #48 (docs-only) — one test's "real NOTIFICATION bytes on the wire" claim was inaccurate
 
 Review of PR #48 found that `test_unrecognized_well_known_attribute_sends_correct_notification_and_terminates`
 uses `MockTransport` and injects a pre-decoded `MalformedUpdate` directly —
@@ -2099,7 +2099,7 @@ exercises the actual byte-level decoder that classifies a raw attribute as
 wire encoding.
 
 Added `test_raw_unrecognized_well_known_attribute_sends_real_notification_bytes`
-to `pathvector-session/tests/transport.rs`: a hand-rolled raw UPDATE frame
+to `ironbgp-session/tests/transport.rs`: a hand-rolled raw UPDATE frame
 (Optional bit clear, Transitive bit set, unrecognized type code — RFC 4271
 §4.3) goes in over a real loopback TCP socket, decoded by the real
 `BgpCodec`, and the NOTIFICATION that comes back out is itself decoded by
@@ -2113,7 +2113,7 @@ attribute silently fell through as `Unknown`, no NOTIFICATION sent),
 restored and reran green. Full transport integration suite (19 tests)
 passes.
 
-### [pathvector-e2e] PR #50 — RFC 4724 §4.1 Selection_Deferral_Timer had no real end-to-end coverage
+### [ironbgp-e2e] PR #50 — RFC 4724 §4.1 Selection_Deferral_Timer had no real end-to-end coverage
 
 Review of PR #50 found that its four "integration" tests all operate
 directly on `DaemonState`, bypassing TOML config parsing, real OPEN
@@ -2129,13 +2129,13 @@ established pattern), with two scenarios: `withhold-eor` (advertises GR
 with a nonzero `restart_time`, announces a route, then never sends EOR) and
 `restart-time-zero-delayed-eor` (advertises GR with `restart_time == 0` —
 RFC 4724 §3's EOR-only mode — announces the same route, then sends EOR
-after a fixed delay). `SelectionDeferralHarness` (pathvectord + this mock
+after a fixed delay). `SelectionDeferralHarness` (ironbgpd + this mock
 as the GR-capable "source" + a plain GoBGP "observer") and
-`pathvector-e2e/tests/selection_deferral.rs`'s two tests validate the full
+`ironbgp-e2e/tests/selection_deferral.rs`'s two tests validate the full
 path Codex asked for:
 
 - `route_withheld_from_observer_until_deferral_timer_expires`: the route
-  reaches pathvectord's own Loc-RIB immediately (deferral is scoped to
+  reaches ironbgpd's own Loc-RIB immediately (deferral is scoped to
   outbound advertisement only) but is withheld from the observer until the
   Selection_Deferral_Timer force-releases and flushes it.
 - `restart_time_zero_peer_blocks_release_until_its_own_eor_arrives`: a
@@ -2160,7 +2160,7 @@ green.
 
 ## 2026-08-05 (RFC 5065: 4 blocking fixes from external code review of PR #51)
 
-### [pathvectord, pathvector-session] External code review found four real gaps in the RFC 5065 Member-AS work below — all four confirmed against directly-fetched RFC text and fixed
+### [ironbgpd, ironbgp-session] External code review found four real gaps in the RFC 5065 Member-AS work below — all four confirmed against directly-fetched RFC text and fixed
 
 An external review of PR #51 (RFC 5065 full Member-AS support, entry
 below) identified four blocking issues. Each was independently re-verified
@@ -2176,7 +2176,7 @@ word for it) before fixing:
    confederation." The original work applied this only to AS_PATH
    generation, missing the session's own `my_as` field and `FourByteAsn`
    capability. Added `FsmConfig.public_as`/`SessionConfig.public_as`
-   (`pathvector-session`) and `effective_session_as` (`pathvectord`),
+   (`ironbgp-session`) and `effective_session_as` (`ironbgpd`),
    threaded through every session-spawn site (static startup, dynamic
    `AddPeer`) and the reconnect capability-refresh path.
 
@@ -2231,10 +2231,10 @@ existing test suite's expectations from session-reset to treat-as-withdraw
 (the tests' own prior assertions were the thing proven wrong, not new
 code) plus one new explicit empty-AS_PATH regression test.
 
-See `pathvector-session/RFC.md` and `pathvectord/RFC.md`'s RFC 5065
+See `ironbgp-session/RFC.md` and `ironbgpd/RFC.md`'s RFC 5065
 sections for the full corrected requirement tables.
 
-### [pathvectord] Follow-up review pass: RFC 5065 §5 treat-as-withdraw was a silent no-op on UPDATEs with no reachable NLRI
+### [ironbgpd] Follow-up review pass: RFC 5065 §5 treat-as-withdraw was a silent no-op on UPDATEs with no reachable NLRI
 
 A second review pass on the fixes above found one remaining gap in the
 treat-as-withdraw fix (finding #2): when an UPDATE carrying a malformed
@@ -2259,11 +2259,11 @@ and reran green). Added regression tests for both RFC 5065 §5 conditions
 with no reachable NLRI, including the empty-`ConfedMember`-path case.
 
 Full workspace re-verified after this fix: `cargo build --workspace`,
-`cargo clippy -p pathvectord --all-targets -- -D warnings`, `cargo fmt
+`cargo clippy -p ironbgpd --all-targets -- -D warnings`, `cargo fmt
 --all -- --check`, `cargo nextest run --workspace --exclude
-pathvector-e2e` — 1967/1967 passing.
+ironbgp-e2e` — 1967/1967 passing.
 
-### [pathvector-e2e] Real end-to-end coverage for RFC 5065: a 3-node confederation interop harness and two new fault-injection scenarios
+### [ironbgp-e2e] Real end-to-end coverage for RFC 5065: a 3-node confederation interop harness and two new fault-injection scenarios
 
 Everything above (both the original RFC 5065 Member-AS work and the
 review-driven fixes) was verified at the unit level only — hand-built
@@ -2273,19 +2273,19 @@ explicitly after PR #51 merged (user-prioritized: real confederation
 interop first, then the two RFC 5065 §5 error-handling scenarios fitted
 into the existing fault-injection harness).
 
-**`ConfederationHarness`** (`pathvector-e2e/src/lib.rs`) stands up
-pathvectord as a real confederation Member-AS (local_as 65001,
+**`ConfederationHarness`** (`ironbgp-e2e/src/lib.rs`) stands up
+ironbgpd as a real confederation Member-AS (local_as 65001,
 confederation_id 64512) against two real peers: FRR configured as a
 fellow Member-AS via FRR's own `bgp confederation identifier`/`bgp
 confederation peers` directives (FRR is confederation-aware — a plain
 eBGP speaker would originate routes with an ordinary AS_SEQUENCE, not
 the AS_CONFED_SEQUENCE RFC 5065 §5 requires from a fellow Member-AS
 peer), and a genuinely external GoBGP peer whose config expects the
-confederation identifier in pathvectord's OPEN rather than the private
+confederation identifier in ironbgpd's OPEN rather than the private
 Member-AS — itself part of the interop proof, since a `public_as`
 regression would make that specific session fail to establish (Bad Peer
 AS) while the FRR session still came up fine.
-`pathvector-e2e/tests/confederation.rs`'s three tests confirm both
+`ironbgp-e2e/tests/confederation.rs`'s three tests confirm both
 sessions establish with the correct visible AS, a route originated by
 FRR crosses to the external peer with confederation segments fully
 stripped (checked against real `gobgp global rib` output — AS_PATH
@@ -2305,20 +2305,20 @@ hand-rolling needed, unlike the invalid-ORIGIN-byte scenarios elsewhere
 in the file.
 
 Real-teeth verified end to end: temporarily disabled
-`strip_confed_segments()` in `pathvector-rib`'s `prepare_outbound`,
-rebuilt the pathvectord Docker image, confirmed the route-crossing test
+`strip_confed_segments()` in `ironbgp-rib`'s `prepare_outbound`,
+rebuilt the ironbgpd Docker image, confirmed the route-crossing test
 failed (the malformed export never even reached the external GoBGP
 peer — GoBGP itself refuses to accept it), restored and reran green;
 the two fault-injection scenarios were verified the same way against
 `daemon/route.rs`'s RFC 5065 §5 check (temporarily forced to its old
-no-op branch). Full `pathvector-e2e` suite (129 tests, all harnesses)
+no-op branch). Full `ironbgp-e2e` suite (129 tests, all harnesses)
 passes with no regressions from the `lib.rs` additions.
 
 ---
 
 ## 2026-08-04 (RFC 5065: full BGP Confederation Member-AS support)
 
-### [pathvector-types, pathvector-rib, pathvector-session, pathvectord, pathvector-client] Originate/relay as a confederation Member-AS, not just pass-through interop
+### [ironbgp-types, ironbgp-rib, ironbgp-session, ironbgpd, ironbgp-client] Originate/relay as a confederation Member-AS, not just pass-through interop
 
 Prior to this work, RFC 5065 support was pass-through/interop only —
 correctly stripping confederation segments from routes relayed from
@@ -2355,9 +2355,9 @@ confederation-ID-aware loop detection, and two new RFC 5065 §5
 malformed-AS_PATH session-reset checks.
 
 **Critical finding caught during planning:** `PeerType` is classified in
-two independent places workspace-wide — `pathvectord`'s `config_peer_type`
+two independent places workspace-wide — `ironbgpd`'s `config_peer_type`
 (authoritative only for the pre-Established/post-disconnect windows) and
-`pathvector-session`'s FSM (`Fsm::build_session_info`, authoritative for
+`ironbgp-session`'s FSM (`Fsm::build_session_info`, authoritative for
 every live Established session). A design extending only
 `config_peer_type` would have shipped a daemon that silently
 misclassifies every live confederation-member session as plain
@@ -2377,10 +2377,10 @@ Real-teeth verified throughout: the FSM classification fix, the
 confederation-ID loop-detection extension, and both RFC 5065 §5
 malformed-AS_PATH checks were each reverted, confirmed to fail for the
 right reason, then restored and reran green against the full test suite
-(pathvector-session: 343 tests; pathvectord: 726 tests).
+(ironbgp-session: 343 tests; ironbgpd: 726 tests).
 
-See `pathvector-types/RFC.md`, `pathvector-rib/RFC.md`,
-`pathvector-session/RFC.md`, and `pathvectord/RFC.md`'s RFC 5065 sections
+See `ironbgp-types/RFC.md`, `ironbgp-rib/RFC.md`,
+`ironbgp-session/RFC.md`, and `ironbgpd/RFC.md`'s RFC 5065 sections
 for the full requirement-by-requirement writeup, and `TODO.md` item #128
 for the closure note.
 
@@ -2388,7 +2388,7 @@ for the closure note.
 
 ## 2026-08-04 (RFC 4724 §4.1 Restarting-Speaker Selection_Deferral_Timer)
 
-### [pathvectord] No deferral of our own outbound route advertisement after a daemon restart
+### [ironbgpd] No deferral of our own outbound route advertisement after a daemon restart
 
 RFC 4724 §4.1: a Restarting Speaker "MUST defer route selection for an
 address family" until it either receives End-of-RIB from all GR-capable
@@ -2414,7 +2414,7 @@ nonzero — deliberately not gated behind the pre-existing `restarting` flag
 (which only controls the R-bit), since incomplete peer state on startup is
 a risk regardless of whether the restart was planned.
 
-New `SelectionDeferral` struct (`pathvectord/src/daemon/deferral.rs`)
+New `SelectionDeferral` struct (`ironbgpd/src/daemon/deferral.rs`)
 tracks a one-way per-family (v4/v6) latch. `recompute()` implements the
 wait-set: a family blocks release for every peer in the **full configured
 peer set** that is either not yet established, or established-and-GR-capable-
@@ -2463,9 +2463,9 @@ test failed; both restored and reconfirmed passing. The
 `force_release`/`recompute_selection_deferral` ordering bug was caught the
 same way, just not injected deliberately — the first version of the test
 suite found it on its own. Full workspace build/test (713 passing in
-`pathvectord`), `cargo fmt`, and `cargo clippy -D warnings` clean.
+`ironbgpd`), `cargo fmt`, and `cargo clippy -D warnings` clean.
 
-### [pathvectord] Follow-up: EOR-only (`restart_time = 0`) GR peers were wrongly excluded from the deferral wait-set
+### [ironbgpd] Follow-up: EOR-only (`restart_time = 0`) GR peers were wrongly excluded from the deferral wait-set
 
 A Codex review on the PR carrying the above feature caught a real
 RFC-compliance bug before merge: RFC 4724 §3 explicitly recommends
@@ -2502,14 +2502,14 @@ New test `eor_only_gr_peer_keeps_gate_closed_until_its_eor`
 EOR arrives. Real-teeth verified: reintroduced the `restart_time > 0`
 collapse in `extract_gr_capability()`, confirmed the new test failed with
 exactly the diagnostic the review predicted, then restored and reconfirmed
-passing. Full `pathvectord` test suite (717 passing), `cargo fmt`, and
+passing. Full `ironbgpd` test suite (717 passing), `cargo fmt`, and
 `cargo clippy -D warnings` clean.
 
 ---
 
 ## 2026-08-04 (RFC 4271 §6.3: revert treat-as-withdraw back to session-reset)
 
-### [pathvector-session] Restored RFC-4271-literal session-reset for unrecognized well-known attribute
+### [ironbgp-session] Restored RFC-4271-literal session-reset for unrecognized well-known attribute
 
 A code review (Codex) on the branch carrying yesterday's treat-as-withdraw
 revision (below) flagged it as a compliance regression before it merged.
@@ -2525,8 +2525,8 @@ stricter than what's convenient.
 
 Restored `AttributeErrorPolicy::SessionReset { error, data }` and the
 exact decode/transport-layer behavior from the original 2026-07-31 fix by
-checking out that commit's version of `pathvector-session/src/message/update.rs`
-and `pathvector-session/src/transport/mod.rs`, rather than reimplementing
+checking out that commit's version of `ironbgp-session/src/message/update.rs`
+and `ironbgp-session/src/transport/mod.rs`, rather than reimplementing
 from scratch — guarantees an exact match rather than a close
 approximation. All three original tests are back:
 `test_unrecognized_well_known_attribute_is_session_reset`,
@@ -2535,12 +2535,12 @@ approximation. All three original tests are back:
 
 Real-teeth re-verified: reintroduced yesterday's treat-as-withdraw policy,
 confirmed the two decode-level tests failed for the right reason, restored
-and reconfirmed passing. Full `pathvector-session` test suite (341 unit +
+and reconfirmed passing. Full `ironbgp-session` test suite (341 unit +
 18 integration + 2 doctests) green.
 
 ## 2026-08-03 (RFC 4271 §6.3 policy revision: session-reset → treat-as-withdraw)
 
-### [pathvector-session] Unrecognized well-known attribute now treat-as-withdraw, matching real-world practice instead of the literal RFC 4271 text
+### [ironbgp-session] Unrecognized well-known attribute now treat-as-withdraw, matching real-world practice instead of the literal RFC 4271 text
 
 The 2026-07-31 fix for this clause implemented RFC 4271 §6.3 literally:
 an unrecognized attribute with the Optional bit clear triggers
@@ -2581,13 +2581,13 @@ build/test, `cargo fmt`, and `cargo clippy` clean.
 
 ## 2026-08-03 (RFC 4271 §5 unrecognized-transitive-attribute storage)
 
-### [pathvector-types, pathvector-rib, pathvectord] Unrecognized transitive optional attributes couldn't survive a relay through this router
+### [ironbgp-types, ironbgp-rib, ironbgpd] Unrecognized transitive optional attributes couldn't survive a relay through this router
 
 RFC 4271 §5: "Paths with unrecognized transitive optional attributes
 SHOULD be accepted [and] passed... to other BGP peers with the Partial
 bit... set to 1. Unrecognized non-transitive optional attributes MUST be
 quietly ignored and not passed along." `Route`/`RareAttrs`
-(`pathvector-rib`) had no field of any kind for an opaque/unrecognized
+(`ironbgp-rib`) had no field of any kind for an opaque/unrecognized
 attribute, so any unrecognized attribute — transitive or not — was
 unconditionally dropped the moment a route was accepted into the RIB.
 This was a real transit-correctness concern: any future/foreign BGP path
@@ -2600,14 +2600,14 @@ opaque bytes in its extended-attribute system and re-exports transitive
 ones with the Partial bit set — confirming this really was "just" a
 data-model gap, not a deeper architectural problem.
 
-Added `pathvector_types::UnknownAttribute { type_code: u8, value: Vec<u8> }`
-rather than having `pathvector-rib` depend on `pathvector-session`'s
+Added `ironbgp_types::UnknownAttribute { type_code: u8, value: Vec<u8> }`
+rather than having `ironbgp-rib` depend on `ironbgp-session`'s
 wire-level `PathAttribute` type directly — both crates already depend on
-`pathvector-types`, so this avoids a new dependency edge between
+`ironbgp-types`, so this avoids a new dependency edge between
 siblings. Only the type code and raw value bytes are stored: only the
 Optional=1,Transitive=1 combination is ever stored (matching RFC 4271
 §5's own text), and re-encoding always emits that flag combination
-unconditionally — `pathvector-session`'s own encoder then sets the
+unconditionally — `ironbgp-session`'s own encoder then sets the
 Partial bit for exactly that combination, correctly ignoring whatever
 the incoming Partial bit was (forwarding an attribute we didn't
 originate/verify always requires Partial=1).
@@ -2636,7 +2636,7 @@ build/test, `cargo fmt`, and `cargo clippy` clean.
 
 ## 2026-08-03 (RFC 4271 §4.1 trailing-padding rejection)
 
-### [pathvector-session] OPEN and ROUTE_REFRESH silently accepted trailing padding within the declared header Length
+### [ironbgp-session] OPEN and ROUTE_REFRESH silently accepted trailing padding within the declared header Length
 
 RFC 4271 §4.1: "'padding' of extra data after the message is not allowed.
 Therefore, the Length field MUST have the smallest value required, given
@@ -2672,7 +2672,7 @@ audit found in RFC 4271 §4 — the section is now fully ✅.
 
 ## 2026-07-31 (RFC 4271 §6.2/§6.3 unrecognized-parameter/attribute rejection)
 
-### [pathvector-session] Unrecognized OPEN optional parameter types and unrecognized well-known UPDATE attributes were silently accepted instead of rejected
+### [ironbgp-session] Unrecognized OPEN optional parameter types and unrecognized well-known UPDATE attributes were silently accepted instead of rejected
 
 Two shovel-ready gaps left over from the original systematic clause audit
 (`RFC_AUDIT.md`, item #14 in TODO.md), both about a well-formed message
@@ -2724,7 +2724,7 @@ restored.
 
 ## 2026-07-31 (RFC 7606 §7.7 AGGREGATOR capability-dependent length)
 
-### [pathvector-session] AGGREGATOR decode always expected 8 bytes, ignoring whether the 4-octet AS number capability was actually negotiated
+### [ironbgp-session] AGGREGATOR decode always expected 8 bytes, ignoring whether the 4-octet AS number capability was actually negotiated
 
 RFC 7606 §7.7 requires AGGREGATOR's expected length to depend on whether
 RFC 6793's 4-octet AS number capability was negotiated bilaterally with
@@ -2744,7 +2744,7 @@ original deferral: `decode_attr_value` → `decode_path_attributes` →
 `UpdateMessage::decode` → a new `BgpMessage::decode_with_limit_and_caps`
 (`pub(crate)`), while leaving the widely-used `BgpMessage::decode`/
 `decode_with_limit` entry points unchanged (defaulting to `true`,
-preserving ~18 existing call sites across `pathvector-mrt`, benches, and
+preserving ~18 existing call sites across `ironbgp-mrt`, benches, and
 proptests with no session context). `BgpCodec` gained a
 `four_byte_asn_negotiated` field and `set_four_byte_asn()` setter
 mirroring the existing RFC 8654 `set_extended_message()` pattern; the
@@ -2782,12 +2782,12 @@ confirmed the "not negotiated" integration test failed, then restored.
 
 ## 2026-07-30 (RFC 5492 Unsupported Capability NOTIFICATION Data field)
 
-### [pathvector-session] NOTIFICATION Data field for a rejected capability encoded only the code, not the full TLV
+### [ironbgp-session] NOTIFICATION Data field for a rejected capability encoded only the code, not the full TLV
 
 RFC 5492 §5 requires each capability in an Unsupported Capability
 NOTIFICATION's Data field to be "encoded in the same way as it would be
 encoded in the OPEN message" — the full `code(1) + length(1) + value`
-TLV. `encode_unsupported_capabilities` (`pathvector-session/src/fsm/mod.rs`)
+TLV. `encode_unsupported_capabilities` (`ironbgp-session/src/fsm/mod.rs`)
 instead built `[code, 0x00]` placeholder pairs, deliberately omitting the
 value. Diagnostic-quality impact only — a peer could see *that* a
 capability was rejected and its code, but not *which variant* (e.g. which
@@ -2808,26 +2808,26 @@ one. Real-teeth verified: confirmed the new test failed against the
 pre-fix code (`[1, 0]` vs expected `[1, 4, 0, 2, 0, 1]`), confirmed it
 passed after the fix, then reverted just the encoder function and
 confirmed the identical failure reappeared before restoring. Full
-`cargo test -p pathvector-session` (329 unit + 16 integration + 2
+`cargo test -p ironbgp-session` (329 unit + 16 integration + 2
 doctests) and clippy clean.
 
 ---
 
 ## 2026-07-30 (RFC 1997 well-known community enforcement)
 
-### [pathvector-rib, pathvectord] NO_EXPORT/NO_ADVERTISE/NO_EXPORT_SUBCONFED were defined and decodable but never enforced in outbound propagation
+### [ironbgp-rib, ironbgpd] NO_EXPORT/NO_ADVERTISE/NO_EXPORT_SUBCONFED were defined and decodable but never enforced in outbound propagation
 
 `RFC_AUDIT.md`'s "audit-the-audit" pass (2026-07-16) had flagged this as
 overclaiming: `Community::is_no_export()`/`is_no_advertise()`/
 `is_no_export_subconfed()` existed and were correctly tested at the type
 level, but grepping the entire outbound propagation path
-(`propagate_prefix`/`propagate_prefix_v6` in `pathvectord/src/outbound.rs`,
-`prepare_outbound`/`AdjRibOut::insert` in `pathvector-rib`) turned up no
+(`propagate_prefix`/`propagate_prefix_v6` in `ironbgpd/src/outbound.rs`,
+`prepare_outbound`/`AdjRibOut::insert` in `ironbgp-rib`) turned up no
 call to any of them — a route tagged `NO_EXPORT` or `NO_ADVERTISE`
 propagated exactly like an untagged route. Fixed as PR 10 of the RFC audit
 roadmap (`fix/rfc1997-well-known-community-enforcement`, GH PR #42).
 
-Added `pathvector_rib::outbound::is_export_suppressed()`, gating both
+Added `ironbgp_rib::outbound::is_export_suppressed()`, gating both
 `propagate_prefix` and `propagate_prefix_v6` immediately after the export
 policy evaluates a route as `Accept` — a suppressed route is withdrawn or
 left alone exactly like a rejecting policy would, reusing the existing
@@ -2862,7 +2862,7 @@ toward well-known communities (implementations diverge — some strip them,
 some preserve specific ones) MUST be documented and MUST NOT change once a
 community becomes newly well-known. Documented `SetCommunities::apply()`'s
 existing behavior (replaces the entire list unconditionally, matching the
-Junos/Huawei/Brocade model) in `pathvector-policy/RFC.md`. Added 2 new
+Junos/Huawei/Brocade model) in `ironbgp-policy/RFC.md`. Added 2 new
 tests proving the suppression check's ordering is intentional, not an
 implicit accident: a `NO_ADVERTISE` added by policy suppresses even when
 absent from Loc-RIB, and a `NO_EXPORT` removed by policy lifts suppression
@@ -2877,7 +2877,7 @@ the pre-existing `test_set_communities` only used ordinary values, so a
 future well-known-preserving special case in `SetCommunities::apply()`
 could pass every cited test while violating RFC 8642. Added
 `test_set_communities_replaces_well_known_communities`
-(`pathvector-policy/src/action.rs`), starting with `NO_EXPORT`/
+(`ironbgp-policy/src/action.rs`), starting with `NO_EXPORT`/
 `NO_ADVERTISE` present and asserting `set` replaces them too. Real-teeth
 verified: temporarily patched `SetCommunities::apply()` to preserve
 well-known communities across `set`, confirmed the new test failed while
@@ -2887,7 +2887,7 @@ the ordinary one stayed green, then restored.
 
 ## 2026-07-20 (RFC 7606 §5.2 missing-NLRI session reset — 3-layer fix)
 
-### [pathvectord, pathvector-session] An UPDATE with attributes but no reachable NLRI was silently accepted instead of resetting the session
+### [ironbgpd, ironbgp-session] An UPDATE with attributes but no reachable NLRI was silently accepted instead of resetting the session
 
 A Codex review of already-merged PR #31 (the RFC 7606 §3(d) missing-mandatory-
 attribute fix, below) found a gap: `handle_update`'s mandatory-attribute check
@@ -2903,13 +2903,13 @@ resolve via treat-as-withdraw per §3(d) — must instead reset the session.
 Fixing this correctly took four rounds, each surfacing a deeper layer of the
 same underlying gap (`fix/rfc7606-missing-nlri-session-reset`, PR #41):
 
-1. **Daemon layer** (`pathvectord/src/daemon/route.rs`): added the §5.2
+1. **Daemon layer** (`ironbgpd/src/daemon/route.rs`): added the §5.2
    escalation — an UPDATE with no reachable NLRI but an attribute other than
    MP_UNREACH_NLRI, plus a missing ORIGIN/AS_PATH, now returns a
    `MissingWellKnownAttribute` NOTIFICATION and resets the session. The two
    legitimate NLRI-less encodings (a fully empty legacy End-of-RIB, an
    MP_UNREACH_NLRI-only End-of-RIB) remain unaffected.
-2. **Transport layer** (`pathvector-session/src/transport/mod.rs`): the same
+2. **Transport layer** (`ironbgp-session/src/transport/mod.rs`): the same
    escalation was missing in `handle_malformed_update`, where a *decode-time*
    attribute error (e.g. a malformed NEXT_HOP, not merely an absent one) on an
    NLRI-less message was forwarded as an ordinary treat-as-withdraw before the
@@ -2937,7 +2937,7 @@ Docker and fuzz) green on the final commit.
 
 ## 2026-07-20 (RFC 4271 §6.8 collision-identity validation — 4-round fix)
 
-### [pathvector-session] Reversed-pair identity, OpenSent deferral, staging-context preservation, and operator-teardown eviction
+### [ironbgp-session] Reversed-pair identity, OpenSent deferral, staging-context preservation, and operator-teardown eviction
 
 Codex's review of already-merged PR #30 (the collision-resolution inversion
 fix, below) surfaced that the fix's `ConnectionOrigin`-only tracking wasn't
@@ -2984,7 +2984,7 @@ on the final commit.
 
 ## 2026-07-19 (RFC 6811 origin-ASN confederation-segment derivation)
 
-### [pathvector-types, pathvector-policy, pathvectord] `AsPath::origin_as()` now applies RFC 6811 §2's confederation-segment substitution rule, and fixes a ROV bypass for terminal `AS_SET` paths
+### [ironbgp-types, ironbgp-policy, ironbgpd] `AsPath::origin_as()` now applies RFC 6811 §2's confederation-segment substitution rule, and fixes a ROV bypass for terminal `AS_SET` paths
 
 `fix/rfc6811-origin-as-confederation-segments` (PR #39). RFC 6811 §2 defines a
 specific three-way rule for the ASN used in Route Origin Validation lookups:
@@ -2998,7 +2998,7 @@ against the VRP database in a confederation deployment, flipping a
 Valid/Invalid/NotFound verdict incorrectly. Fixed by matching directly on the
 path's final segment instead of searching backward; `origin_as()` now takes
 `local_as: Asn`, threaded through its one production caller
-(`RoaValidityCondition`) from `pathvectord`'s daemon state. Two tests that had
+(`RoaValidityCondition`) from `ironbgpd`'s daemon state. Two tests that had
 actively codified the old (wrong) backward-search behavior as correct were
 rewritten with RFC-derived expectations, real-teeth verified against the
 pre-fix code.
@@ -3018,7 +3018,7 @@ also gained an explicit `asn != 0` guard mirroring the RFC pseudo-code's own
 check. Two new tests prove both the covered (`Invalid`) and uncovered
 (`NotFound`) cases, real-teeth verified against the pre-fix short-circuit.
 
-### [pathvector-rpki] RTR Error Code 2 ("No Data Available") no longer torn down like the 8 genuinely fatal error codes — took four Codex-review rounds to get right
+### [ironbgp-rpki] RTR Error Code 2 ("No Data Available") no longer torn down like the 8 genuinely fatal error codes — took four Codex-review rounds to get right
 
 `fix/rfc8210-error-code-2-no-data-available` (PR #38). RFC 8210 §12 marks
 Error Code 2 as the one *non-fatal* RTR error — a transient "cache still
@@ -3045,7 +3045,7 @@ regression test real-teeth verified against the specific bug it closed.
 
 ## 2026-07-18 (RFC 4271 best-path tie-break, LOCAL_PREF eBGP filtering, GR/Role capability duplicates)
 
-### [pathvector-rib, pathvectord] Best-path tie-break steps (f) BGP Identifier and (g) peer address were conflated into one peer-IP-only comparison
+### [ironbgp-rib, ironbgpd] Best-path tie-break steps (f) BGP Identifier and (g) peer address were conflated into one peer-IP-only comparison
 
 `fix/rfc4271-bestpath-tiebreak-f-g` (PR #37). RFC 4271 §9.1.2.2's final two
 tie-break criteria are two *distinct* values — a router's BGP Identifier is
@@ -3057,14 +3057,14 @@ BGP-Identifier ordering and peer-IP ordering disagreed. Added
 existing per-peer BGP-ID tracking (already maintained for ORIGINATOR_ID
 fallback), and a real step (f) comparing it ahead of the renamed step (g)
 peer-IP fallback (used when either side's Identifier is unknown, e.g. locally
-originated routes). Also corrected a mislabeled `pathvector-rib/RFC.md` row
+originated routes). Also corrected a mislabeled `ironbgp-rib/RFC.md` row
 that had claimed a peer-IP test was proving BGP-Identifier comparison — split
 into two accurate rows. Real-teeth verified at both the isolated-comparator
 level (unit + proptest) and the daemon-wiring level (a dedicated test proving
 `handle_update` actually threads the established peer's BGP ID onto the
 route, not just that the comparator works on hand-built fixtures).
 
-### [pathvectord] LOCAL_PREF received from an eBGP peer is no longer honored — the audit's highest-severity RFC 4271 finding
+### [ironbgpd] LOCAL_PREF received from an eBGP peer is no longer honored — the audit's highest-severity RFC 4271 finding
 
 `fix/rfc4271-local-pref-ebgp-ignore` (PR #35). RFC 4271 §5.1.5 requires
 LOCAL_PREF from an external peer to be ignored — specifically so an eBGP peer
@@ -3078,11 +3078,11 @@ substituted. Three new tests prove the gate itself (both directions) and the
 actual security property end-to-end (a bogus-LOCAL_PREF, longer-AS_PATH eBGP
 route no longer beats a shorter-AS_PATH one once the bogus value can't
 short-circuit the comparison). Also proven over a real wire-level session via
-`pathvector-e2e`'s `mock_bgp_fault_peer`. The RFC's confederation exception to
+`ironbgp-e2e`'s `mock_bgp_fault_peer`. The RFC's confederation exception to
 this rule is deliberately not handled — this daemon has no confederation-aware
 peer classification yet, tracked as its own larger initiative.
 
-### [pathvector-session] Duplicate GracefulRestart capability instances used first-nonzero, not last; peer-side duplicate/conflicting Role Capabilities went undetected
+### [ironbgp-session] Duplicate GracefulRestart capability instances used first-nonzero, not last; peer-side duplicate/conflicting Role Capabilities went undetected
 
 `fix/rfc4724-rfc9234-capability-duplicates` (PR #36). Two instances of the
 same "first-wins instead of RFC-mandated last-wins" bug shape, found in the
@@ -3106,7 +3106,7 @@ unfixed code with clear diagnostics before the fix landed.
 
 ## 2026-07-17 (RFC 7606 attribute-flags/OTC/truncation cluster)
 
-### [pathvector-session] Attribute Flags conflicts were never checked; a malformed OTC evaded RFC 9234 leak detection; five fixed-length attributes silently truncated instead of erroring
+### [ironbgp-session] Attribute Flags conflicts were never checked; a malformed OTC evaded RFC 9234 leak detection; five fixed-length attributes silently truncated instead of erroring
 
 `fix/rfc7606-attribute-flags-cluster` (PR #34), closing out several related
 findings from the same audit pass:
@@ -3131,17 +3131,17 @@ findings from the same audit pass:
 All fixed by moving OTC into the `TreatAsWithdraw` policy arm and correcting
 the five truncation checks to exact-length. Real-teeth verified individually
 per attribute; also proven over a real wire-level session via
-`pathvector-e2e`'s `mock_bgp_fault_peer` (`malformed-otc` scenario).
+`ironbgp-e2e`'s `mock_bgp_fault_peer` (`malformed-otc` scenario).
 AGGREGATOR's own length-vs-negotiated-4-octet-ASN-capability gap was
 deliberately deferred as its own follow-up ("PR 4b" in the roadmap).
 
-### [pathvector-e2e] Satisfy `clippy::similar_names` in test helpers without an `-A` override
+### [ironbgp-e2e] Satisfy `clippy::similar_names` in test helpers without an `-A` override
 
 `fix/clippy-similar-names-e2e` (PR #33). Housekeeping: renamed several
-similarly-named IP/ID test-helper bindings in `pathvector-e2e/src/lib.rs` so
+similarly-named IP/ID test-helper bindings in `ironbgp-e2e/src/lib.rs` so
 the lint passes on its own merits rather than being suppressed.
 
-### [pathvector-session] Duplicate MP_REACH_NLRI/MP_UNREACH_NLRI now correctly forces a session reset; every other duplicated attribute is silently normalized, not withdrawn
+### [ironbgp-session] Duplicate MP_REACH_NLRI/MP_UNREACH_NLRI now correctly forces a session reset; every other duplicated attribute is silently normalized, not withdrawn
 
 `fix/rfc7606-duplicate-attribute-handling` (PR #32). RFC 7606 §3(g)/(h)
 requires two different, opposite-direction behaviors for a duplicated
@@ -3169,14 +3169,14 @@ ordinary protocol error a peer might recover from) — fixed by adding a new,
 narrowly-scoped `FsmInput::ProtocolErrorNotificationToSend` per RFC 4271
 §8.2.2 Event 28, identical to `NotificationToSend` plus the retry timer. All
 three rounds real-teeth verified; also proven over a real wire-level session
-via `pathvector-e2e`'s `mock_bgp_fault_peer` (`duplicate-mp-reach` scenario),
+via `ironbgp-e2e`'s `mock_bgp_fault_peer` (`duplicate-mp-reach` scenario),
 whose own e2e test needed two further fixes (a keepalive loop so the
 session's own hold timer couldn't confound the assertion, and an
 Established-confirmation wait) before it was a reliable real-teeth signal.
 
 ## 2026-07-16/17 (RFC 4271 §6.8 collision resolution, RFC 4724 GR override, RFC 7606 missing-mandatory-attribute)
 
-### [pathvector-session] BGP connection-collision resolution had its BGP-ID comparison backwards; RFC 4724 GR restart wasn't recognized during collision; both missing the RFC-required NOTIFICATION
+### [ironbgp-session] BGP connection-collision resolution had its BGP-ID comparison backwards; RFC 4724 GR restart wasn't recognized during collision; both missing the RFC-required NOTIFICATION
 
 `fix/rfc4271-collision-resolution` (PR #30). `handle_incoming_connection`'s
 collision comparison (`should_close_outbound = local_bgp_id > peer_id`) was
@@ -3206,7 +3206,7 @@ fails before restoring. (This area went on to need a further four rounds of
 identity-validation hardening after a later Codex review — see the
 2026-07-20 entry above.)
 
-### [pathvectord] A missing well-known mandatory attribute (ORIGIN/AS_PATH/NEXT_HOP) was tearing down the whole session instead of withdrawing just that route
+### [ironbgpd] A missing well-known mandatory attribute (ORIGIN/AS_PATH/NEXT_HOP) was tearing down the whole session instead of withdrawing just that route
 
 `fix/rfc7606-missing-mandatory-attribute` (PR #31) — the highest-priority
 finding of the whole audit pass, since it's triggerable by an entirely
@@ -3219,7 +3219,7 @@ by withdrawing the affected route (Adj-RIB-In and LocRib, both IPv4 and the
 initially-uncovered IPv6/MP_REACH_NLRI path) instead of returning a
 NOTIFICATION; every sibling test asserting the old session-reset behavior was
 rewritten, not just the misleadingly-named one that first surfaced the gap.
-Proven at the wire level via `pathvector-e2e`'s `mock_bgp_fault_peer`
+Proven at the wire level via `ironbgp-e2e`'s `mock_bgp_fault_peer`
 (`missing-origin` scenario), real-teeth verified by reverting the fix,
 rebuilding the actual Docker image, and confirming the test fails first.
 (This area went on to need a further four rounds of missing-NLRI hardening
@@ -3227,14 +3227,14 @@ after a later Codex review — see the 2026-07-20 entry above.)
 
 ## 2026-07-16 (adversarial input / fault-injection testing)
 
-### [pathvector-session, pathvector-e2e] Close the chaos/adversarial testing gap, fix two real bugs found along the way
+### [ironbgp-session, ironbgp-e2e] Close the chaos/adversarial testing gap, fix two real bugs found along the way
 
 TODO.md's Tier 3 item 11 ("Adversarial input / NOTIFICATION path testing") was
 blocked on RFC 7606, which shipped earlier. With that prerequisite in place,
-added `pathvector-e2e/tests/fault_injection.rs`: 6 scenarios driven by a new
+added `ironbgp-e2e/tests/fault_injection.rs`: 6 scenarios driven by a new
 adversarial test double, `mock_bgp_fault_peer` (see
-`pathvector-e2e/src/bin/mock_bgp_fault_peer.rs`), against a real running
-pathvectord — corrupted BGP header (bad marker/length/type), truncated bytes
+`ironbgp-e2e/src/bin/mock_bgp_fault_peer.rs`), against a real running
+ironbgpd — corrupted BGP header (bad marker/length/type), truncated bytes
 during the OPEN exchange (both held-open and closed-immediately variants), a
 malformed UPDATE (invalid ORIGIN, RFC 7606 treat-as-withdraw), and a
 mid-session TCP reset via `disconnect_gobgp`/`reconnect_gobgp`. Every scenario
@@ -3243,7 +3243,7 @@ a fault on one connection can't wedge the rest of the daemon (each peer's
 session runs on its own independent `tokio::spawn`ed task).
 
 Writing these tests surfaced two real, previously-unnoticed bugs in
-`pathvector-session`, not just gaps in test coverage:
+`ironbgp-session`, not just gaps in test coverage:
 
 - **RFC 4271 §6.1 non-compliance.** A corrupted header (bad marker, bad
   length, or an unrecognized message type) was silently dropping the TCP
@@ -3261,7 +3261,7 @@ Writing these tests surfaced two real, previously-unnoticed bugs in
   omitted `FsmOutput::StartConnectRetryTimer` from their output list — present
   in the sibling `TcpFailed`/NOTIFICATION-received arms, but missing here. A
   `docker network disconnect` produces no TCP-level error (no RST, no read
-  failure — packets just stop being delivered), so pathvectord only notices
+  failure — packets just stop being delivered), so ironbgpd only notices
   via hold-timer expiry, not a socket error. That left the session stuck in
   `Idle` forever, with zero further connection attempts — confirmed directly
   via `ss -tn` inside the container showing no outbound activity at all,
@@ -3272,41 +3272,41 @@ Writing these tests surfaced two real, previously-unnoticed bugs in
   e2e `mid_session_tcp_reset_recovers_cleanly` test exercises the real-world
   path end-to-end.
 
-See `pathvector-session/RFC.md`'s new RFC 4271 §6.1 section and the updated
+See `ironbgp-session/RFC.md`'s new RFC 4271 §6.1 section and the updated
 §8 FSM table for the exact requirements and verifying tests.
 
 ---
 
 ## 2026-07-06 (metrics: FIB write failures, originated-route count, import-policy rejects)
 
-### [pathvectord] Close three more Prometheus observability gaps surfaced by BlockingArbiter-RS
+### [ironbgpd] Close three more Prometheus observability gaps surfaced by BlockingArbiter-RS
 
 Reviewing the 2026-07-05 metrics work raised a broader question: does
-pathvectord's `/metrics` endpoint actually expose the daemon's inner
+ironbgpd's `/metrics` endpoint actually expose the daemon's inner
 RIB/FIB/policy state, not just per-peer session status? A grep for every
 `crate::metrics::` call site showed three whole subsystems had zero
 instrumentation — confirmed against a real downstream consumer,
 BlockingArbiter-RS, whose own TODO documents a live gap this closes: its
-`desired_bgp_delta` health check has no way to cross-check pathvectord's
+`desired_bgp_delta` health check has no way to cross-check ironbgpd's
 actual reported state against its own internal bookkeeping.
 
 - **No visibility into kernel FIB write outcomes.** `fib::process_batch`
   logged a `tracing::warn!` on a failed kernel write but exposed nothing to
   Prometheus — an operator had to grep daemon logs to notice the kernel was
-  rejecting routes. Added `pathvectord_bgp_fib_write_failures_total{afi, op}`
+  rejecting routes. Added `ironbgpd_bgp_fib_write_failures_total{afi, op}`
   (`op` ∈ `install`/`blackhole`/`withdraw`/`withdraw_blackhole`) and
-  `pathvectord_bgp_fib_routes_installed{afi}`, the ground-truth counterpart to
+  `ironbgpd_bgp_fib_routes_installed{afi}`, the ground-truth counterpart to
   `loc_rib_prefixes{afi}` — persistent divergence between the two is itself a
   signal that the kernel isn't converging with Loc-RIB. The gauge only moves
   on a successful write; a failure leaves it untouched and increments the
   counter instead, so the two never move together.
 - **No visibility into self-originated route count.** Origination bypasses
-  import policy by design, but pathvectord never exposed how many routes it
-  currently self-originates. Added `pathvectord_bgp_originated_routes{afi}`,
+  import policy by design, but ironbgpd never exposed how many routes it
+  currently self-originates. Added `ironbgpd_bgp_originated_routes{afi}`,
   set from `rib.originated_routes.len()`/`originated_routes_v6.len()` after
   every origination/withdrawal batch, and pre-set to `(0, 0)` at startup.
 - **No visibility into import-policy rejections.** Added
-  `pathvectord_bgp_import_policy_rejected_total{peer}`, incremented only for
+  `ironbgpd_bgp_import_policy_rejected_total{peer}`, incremented only for
   routes where `Policy::evaluate` returns `Decision::Reject`/`Decision::Next`.
   Deliberately excludes RFC 7999 BLACKHOLE-community routes (diverted to a
   kernel null route before policy ever runs) and RFC 4271 transport-level
@@ -3336,9 +3336,9 @@ periodic netlink route-table diff pass).
 
 ## 2026-07-05 (metrics: fix stale adj_rib_out, add updates_sent counter, pre-register peers)
 
-### [pathvectord] Close three Prometheus observability gaps surfaced by real downstream usage
+### [ironbgpd] Close three Prometheus observability gaps surfaced by real downstream usage
 
-Found using pathvectord from BlockingArbiter-RS (a project consuming the daemon's
+Found using ironbgpd from BlockingArbiter-RS (a project consuming the daemon's
 published Docker image): Grafana panels showed nothing for a peer until route churn
 happened to touch it, and there was no way to graph outbound UPDATE activity at all.
 
@@ -3349,10 +3349,10 @@ happened to touch it, and there was no way to graph outbound UPDATE activity at 
   immediately after `on_established` (`daemon/mod.rs`), which is safe because
   `on_established` already calls `sync_advertised(peer_ip)` synchronously after the
   full-table dump and EOR send completes.
-- **No outbound UPDATE counter.** `pathvectord_bgp_updates_received_total{peer}`
+- **No outbound UPDATE counter.** `ironbgpd_bgp_updates_received_total{peer}`
   existed but had no outbound counterpart — `adj_rib_out_prefixes` is a point-in-time
   gauge, so a withdraw immediately followed by a re-announce was invisible as churn.
-  Added `pathvectord_bgp_updates_sent_total{peer}`, incremented once per real UPDATE
+  Added `ironbgpd_bgp_updates_sent_total{peer}`, incremented once per real UPDATE
   message (not once per `flush_updates`/`flush_updates_v6` call — a batch that splits
   into several wire messages increments once per message, verified by a dedicated
   test that counts actual channel sends and asserts the counter matches).
@@ -3365,7 +3365,7 @@ happened to touch it, and there was no way to graph outbound UPDATE activity at 
   statically-configured peer at startup (after the metrics endpoint installs) and
   from the dynamic-peer `AddPeer` handler, before that peer's session task is
   spawned.
-- **No Loc-RIB size at all until the first peer event.** `pathvectord_bgp_loc_rib_prefixes{afi}`
+- **No Loc-RIB size at all until the first peer event.** `ironbgpd_bgp_loc_rib_prefixes{afi}`
   (a global, non-per-peer gauge) is only set by `update_rib_sizes`, which is only
   called from event-driven sites (post-Established, post-flush) — a daemon with
   zero established peers showed no Loc-RIB size at all, not a real `0`. Fixed by
@@ -3379,7 +3379,7 @@ happened to touch it, and there was no way to graph outbound UPDATE activity at 
 ### [ci] `cross`'s aarch64-musl release build was compiling against a stale `protoc`
 
 The `v0.1.0` release run's `aarch64-unknown-linux-musl` job failed at
-`pathvectord`'s build script with `protoc failed: ... Explicit 'optional'
+`ironbgpd`'s build script with `protoc failed: ... Explicit 'optional'
 labels are disallowed in the Proto3 syntax` — not a defect in
 `management.proto` (its `optional` fields are deliberate; prost maps them to
 `Option<T>` for real presence-tracking on fields like `local_pref`/`med`/
@@ -3395,7 +3395,7 @@ Fixed by pinning a specific upstream protoc release (v35.1) downloaded
 directly in the `pre-build` hook instead of relying on the container's apt
 package. Verified the actual root cause directly: running protoc v35.1
 against `management.proto` compiles cleanly with zero errors (confirmed
-locally via `PROTOC=<v35.1 binary> cargo build --release -p pathvectord`).
+locally via `PROTOC=<v35.1 binary> cargo build --release -p ironbgpd`).
 A full local `cross build --target aarch64-unknown-linux-musl` could not be
 reproduced end-to-end on Apple Silicon — `cross`'s base image for that
 target has no `arm64` manifest variant, an unrelated limitation of running
@@ -3406,34 +3406,34 @@ runs on an x86_64 GitHub runner where that image resolves natively).
 
 ## 2026-07-05 (e2e CI: fix flaky port race, cut Docker build time ~4x)
 
-### [pathvector-e2e] [ci] Two CI reliability/speed fixes surfaced by the IPv6 migration's CI run
+### [ironbgp-e2e] [ci] Two CI reliability/speed fixes surfaced by the IPv6 migration's CI run
 
 - **Flaky port allocation.** `alloc_free_port()` (used by every harness to
-  pick a host port for pathvectord's mapped gRPC port) asks the OS for a
+  pick a host port for ironbgpd's mapped gRPC port) asks the OS for a
   free ephemeral port, then releases it before Docker actually binds the
   same port number — a documented, accepted TOCTOU race. Under CI's 4-way
   test parallelism the gap between "OS says this port is free" and "Docker
   binds it" (which can span an entire peer container's startup + healthcheck
   wait) occasionally lets two tests get handed the same port, failing one
   with "port is already allocated". Added `.config/nextest.toml` with a
-  `package(pathvector-e2e)`-scoped retry override (2 retries) so this class
+  `package(ironbgp-e2e)`-scoped retry override (2 retries) so this class
   of transient infra flake self-heals; every other crate stays at 0 retries
   so a real regression still fails immediately.
-- **Redundant Docker compiles.** `Dockerfile.pathvectord`,
+- **Redundant Docker compiles.** `Dockerfile.ironbgpd`,
   `Dockerfile.mock-rtr`, `Dockerfile.mock-bgp-peer`, and
   `Dockerfile.mock-bgp-dialer` each independently ran their own
   `cargo build -p X` against the full ~15-crate workspace from a cold
   `rust:1.88-slim-bookworm` base — up to 4x redundant compilation of the
   same dependency graph, since three of the four binaries live in
-  `pathvector-e2e` itself. Merged into one `Dockerfile.pathvectord` with a
+  `ironbgp-e2e` itself. Merged into one `Dockerfile.ironbgpd` with a
   shared `builder` stage that compiles all four binaries in a single
   `cargo build` invocation, plus four thin named final stages
-  (`pathvectord`, `mock-rtr`, `mock-bgp-peer`, `mock-bgp-dialer`) each
+  (`ironbgpd`, `mock-rtr`, `mock-bgp-peer`, `mock-bgp-dialer`) each
   copying their own binary out. `docker build` with no `--target` still
-  resolves to the `pathvectord` stage (used unchanged by
+  resolves to the `ironbgpd` stage (used unchanged by
   `.github/workflows/publish.yml`'s release build); the three mock images
   now require an explicit `--target`. Local verification: first image
-  (`pathvectord`) built in ~45s (full compile); the three mock images that
+  (`ironbgpd`) built in ~45s (full compile); the three mock images that
   follow it built in ~1.3–1.5s each (reusing the cached builder layer)
   instead of a full recompile — confirmed all four resulting images are
   functionally correct by re-running `rpki.rs`, `role.rs`, and
@@ -3444,25 +3444,25 @@ runs on an x86_64 GitHub runner where that image resolves natively).
 
 ## 2026-07-05 (IPv6 migration: close remaining confidence gaps)
 
-### [pathvectord] [pathvector-e2e] Prove the IPv6 peer-identity migration end to end, not just by absence of a `V4`/`V6` branch
+### [ironbgpd] [ironbgp-e2e] Prove the IPv6 peer-identity migration end to end, not just by absence of a `V4`/`V6` branch
 
 The IPv6 BGP transport migration below shipped with every e2e test still
-configuring the peer as passive (pathvectord always dials), so the daemon's
+configuring the peer as passive (ironbgpd always dials), so the daemon's
 listener had only ever accepted IPv4-sourced connections in practice, and no
 test constructed a peer whose *identity* was a genuine `Ipv6Addr` rather than
 an `Ipv4Addr`-shaped literal typed `IpAddr`. This closes both gaps, plus two
 smaller ones surfaced by the same review.
 
-- **Accept path**: new `pathvector-e2e/src/bin/mock_bgp_dialer.rs` and
-  `Ipv6AcceptHarness` configure pathvectord's own outbound dial to an
+- **Accept path**: new `ironbgp-e2e/src/bin/mock_bgp_dialer.rs` and
+  `Ipv6AcceptHarness` configure ironbgpd's own outbound dial to an
   unreachable port while the dialer's inbound connection uses a
   `docker run --ip6`-assigned static address, so the only way the session in
-  `pathvector-e2e/tests/ipv6_accept.rs`
+  `ironbgp-e2e/tests/ipv6_accept.rs`
   (`session_establishes_over_ipv6_accept_path`) can reach Established is
-  through pathvectord's listener accepting a real inbound IPv6 connection —
+  through ironbgpd's listener accepting a real inbound IPv6 connection —
   the dial path is structurally disabled, not just unused.
 - **v6-identified peer**: `test_ipv6_peer_identity` in
-  `pathvectord/src/daemon/mod.rs` drives a peer keyed by a real `Ipv6Addr`
+  `ironbgpd/src/daemon/mod.rs` drives a peer keyed by a real `Ipv6Addr`
   through route acceptance/propagation, export-policy enforcement, and
   RFC 4724 GR stale-route retention on unclean termination — the combination
   no prior test exercised.
@@ -3471,7 +3471,7 @@ smaller ones surfaced by the same review.
   `self.rib.local_bgp_id` (`peer_ip` could now be IPv6, which isn't a valid
   4-byte BGP Identifier). `test_rr_originator_id_falls_back_to_local_bgp_id_when_peer_bgp_id_unknown`
   proves this directly.
-- **Flakiness / regressions**: the full `pathvector-e2e` suite (20 test
+- **Flakiness / regressions**: the full `ironbgp-e2e` suite (20 test
   files) re-run clean (0 failures), and both new IPv6 e2e tests were run 4
   times each with no failures, beyond the single pass each got when the
   gap analysis first landed.
@@ -3484,7 +3484,7 @@ test before the fix was restored and re-verified passing.
 
 ## 2026-07-05 (native IPv6 BGP transport)
 
-### [pathvectord] Peers can now be configured with an IPv6 transport address
+### [ironbgpd] Peers can now be configured with an IPv6 transport address
 
 Closes the `TODO.md` "IPv6 BGP transport" gap — distinct from IPv6 *NLRI*
 (MP_REACH_NLRI over an IPv4 session), which already worked. `PeerConfig`,
@@ -3503,26 +3503,26 @@ correctly end to end.
 the BGP Identifier is always 4 bytes regardless of transport family, per
 RFC 4271/6286.
 
-New e2e test `pathvector-e2e/tests/ipv6_transport.rs`
-(`session_establishes_over_ipv6_transport`): pathvectord dials a GoBGP peer
+New e2e test `ironbgp-e2e/tests/ipv6_transport.rs`
+(`session_establishes_over_ipv6_transport`): ironbgpd dials a GoBGP peer
 at its routable (global-scope ULA) IPv6 address on a Docker `--ipv6` bridge
 network and reaches Established over a real IPv6 TCP connection — the first
 e2e test in this project where the BGP session's own transport is IPv6, not
 just its NLRI payload. `get_peer`/`list_peers` correctly report the peer's
 address back as IPv6.
 
-Not in scope: MD5 authentication for IPv6 peers (`pathvector-sys`'s
+Not in scope: MD5 authentication for IPv6 peers (`ironbgp-sys`'s
 `TcpMd5Sig` is `sockaddr_in`-based; tracked separately in `TODO.md`).
 
 ---
 
-## 2026-07-04 (pathvectord event-loop proptest)
+## 2026-07-04 (ironbgpd event-loop proptest)
 
-### [pathvectord] Close the "event-loop transitions have no proptests" gap
+### [ironbgpd] Close the "event-loop transitions have no proptests" gap
 
-`TODO.md`'s testing-strategy notes flagged that `pathvectord`'s `DaemonState`
+`TODO.md`'s testing-strategy notes flagged that `ironbgpd`'s `DaemonState`
 update/withdraw/originate methods had no property tests, unlike
-`pathvector-rib`/`pathvector-session`/`pathvector-policy`, which all do.
+`ironbgp-rib`/`ironbgp-session`/`ironbgp-policy`, which all do.
 
 Added `rib_consistency_prop_tests::prop_adj_rib_out_always_subset_of_loc_rib`
 (`daemon/mod.rs`): drives a random sequence of up to 30 operations (peer
@@ -3531,7 +3531,7 @@ announce/withdraw over both IPv4 and IPv6, local originate/withdraw) against a
 each peer's `AdjRibOut` (v4 and v6) is currently advertising is also present in
 `LocRib`. `AdjRibOut` only ever holds routes derived from `LocRib`'s best path,
 so this invariant must hold continuously — a violation means a peer is being
-told about a route pathvectord itself no longer considers valid.
+told about a route ironbgpd itself no longer considers valid.
 
 Verified the test has real teeth (not vacuously passing) by temporarily
 disabling the `propagate_to_all_peers` call in `on_route_update` and
@@ -3547,7 +3547,7 @@ reproduction, then restoring the real code and confirming it passes again.
 CI runs (nextest + doctests + clippy + fmt + doc + MSRV + e2e Docker builds) were
 taking 10-15+ minutes per push, driven mostly by the `Test`/`Lint`/`MSRV` jobs'
 final link step and the e2e job's three Rust-compiling Docker image builds
-(`pathvectord`, `mock_rtr_server`, `mock_bgp_peer`). Added `mold` (installed via
+(`ironbgpd`, `mock_rtr_server`, `mock_bgp_peer`). Added `mold` (installed via
 apt) as the linker for those jobs and Docker builds — Linux-only, via a
 job-scoped `RUSTFLAGS` env var in `ci.yml` and `ENV RUSTFLAGS` in each affected
 Dockerfile's builder stage. No committed `.cargo/config.toml`, so this has zero
@@ -3566,7 +3566,7 @@ pre-mold `main` CI run:
   rebuild — expected, since changing `RUSTFLAGS` invalidates that cache).
 - e2e job's three Docker image builds: ~15-17% faster, consistent across
   the cold-rebuild run (~83s saved combined).
-- e2e job's own `pathvector-e2e` compile (before the Docker-based tests run):
+- e2e job's own `ironbgp-e2e` compile (before the Docker-based tests run):
   reproduced consistently across both runs (193s, 195s) vs. 361s pre-mold —
   a real, repeatable win, not noise (testcontainers is a heavy compile-time
   dependency here per `CONTRIBUTING.md`).
@@ -3580,24 +3580,24 @@ pre-mold `main` CI run:
 
 ## 2026-07-04 (IPv6 GR e2e coverage + two incidental fixes)
 
-### [pathvector-e2e] Add missing IPv6 e2e coverage for GR deadline expiry and export-policy reject
+### [ironbgp-e2e] Add missing IPv6 e2e coverage for GR deadline expiry and export-policy reject
 
 The previous entry's fix (`on_gr_deadline_expired` IPv6 re-propagation) and the
 export-policy IPv6 gap fix (2026-07-02) both shipped without an e2e test proving
 they work over a real BGP session. Added `GrIpv6ObserverHarness`
-(`pathvector-e2e/src/lib.rs`) — a three-container topology (GoBGP-source,
-GoBGP-observer, pathvectord) — and two new tests:
+(`ironbgp-e2e/src/lib.rs`) — a three-container topology (GoBGP-source,
+GoBGP-observer, ironbgpd) — and two new tests:
 `gr_deadline_expiry_sends_v6_withdrawal_to_observer`
 (`tests/graceful_restart_ipv6.rs`) and
 `export_default_reject_blocks_ipv6_propagation_to_peer` (`tests/policy.rs`).
 
 GoBGP-observer uses a distinct AS (65003) rather than reusing GoBGP-source's AS
 65001 — sharing an AS was tried first and produced a confusing failure where
-pathvectord correctly re-advertised the route but GoBGP-observer's own AS_PATH
+ironbgpd correctly re-advertised the route but GoBGP-observer's own AS_PATH
 loop-prevention silently discarded it on receipt, since the AS_PATH already
 contained 65001 from the originating hop (RFC 4271 §9.1.2 working as designed).
 
-### [pathvectord] Fix `prefixes_advertised` staleness after IPv6-only propagation
+### [ironbgpd] Fix `prefixes_advertised` staleness after IPv6-only propagation
 
 Found while instrumenting the above e2e test: `propagate_to_all_peers_v6` never
 called `sync_advertised` itself, relying on `propagate_to_all_peers` (the v4
@@ -3608,16 +3608,16 @@ happened to resync it. Fixed by adding the same sync loop to
 `propagate_to_all_peers_v6`; regression test
 `test_v6_only_propagation_syncs_prefixes_advertised`.
 
-### [pathvector-e2e, pathvector-stress] Fix `cargo test`/`cargo nextest run` hanging on non-test-harness binaries
+### [ironbgp-e2e, ironbgp-stress] Fix `cargo test`/`cargo nextest run` hanging on non-test-harness binaries
 
-`mock_rtr_server`, `mock_bgp_peer` (`pathvector-e2e`), and `stress`
-(`pathvector-stress`) are long-lived servers / load generators, not test
+`mock_rtr_server`, `mock_bgp_peer` (`ironbgp-e2e`), and `stress`
+(`ironbgp-stress`) are long-lived servers / load generators, not test
 harnesses. Without an explicit `test = false`, Cargo treats every `[[bin]]`
 (including auto-discovered `src/bin/*.rs` targets) as testable by default and
 invokes the compiled binary with `--list --format terse` during test discovery.
 None of these three understand that flag — their real `main` just runs
 unconditionally, hanging the whole `nextest run`/`nextest list` phase
-indefinitely with no error output. `pathvector` and `pathvector-mrt`'s bin
+indefinitely with no error output. `ironbgp` and `ironbgp-mrt`'s bin
 targets were left untouched — both have real `#[test]`s compiled through the
 same harness and correctly handle `--list` today.
 
@@ -3625,7 +3625,7 @@ same harness and correctly handle `--list` today.
 
 ## 2026-07-03 (GR deadline IPv6 re-propagation)
 
-### [pathvectord] `on_gr_deadline_expired` now re-propagates IPv6 withdrawals to other peers
+### [ironbgpd] `on_gr_deadline_expired` now re-propagates IPv6 withdrawals to other peers
 
 Found while closing the IPv6 export-policy gap (previous entry): when a GR-capable
 peer's restart window expires without re-establishment, `on_gr_deadline_expired`
@@ -3649,7 +3649,7 @@ test `deadline_expiry_propagates_withdrawal_to_observer`.
 
 ## 2026-07-02 (IPv6 export policy)
 
-### [pathvectord] Close the IPv6 export-policy gap — `propagate_prefix_v6` now evaluates export policy
+### [ironbgpd] Close the IPv6 export-policy gap — `propagate_prefix_v6` now evaluates export policy
 
 Found during a follow-up bug/confidence pass on the RFC 9234 branch: `propagate_prefix_v6`
 (`src/outbound.rs`) never consulted any export policy at all, unlike the IPv4 path
@@ -3677,7 +3677,7 @@ catch a future maintainer forgetting to keep the two maps in sync.
 
 ## 2026-07-02 (RFC 9234 bug audit)
 
-### [pathvector-policy, pathvectord] Fix two real bugs found during a dedicated bug/confidence audit
+### [ironbgp-policy, ironbgpd] Fix two real bugs found during a dedicated bug/confidence audit
 
 Prompted by "do you have high confidence this is correct, and what about performance" —
 a deliberate audit pass looking specifically for bugs, not just missing test coverage.
@@ -3690,7 +3690,7 @@ before fixing: an RFC 9234 OTC leak-detection term count dropped from 1 to 0 aft
 single `set_import_default` call, no warning, no error. This also silently disabled the
 pre-existing RFC 6811 ROV reject term via the same code path — not unique to RFC 9234.
 Fixed by adding `Policy::set_default` (changes only the default action, in
-`pathvector-policy/src/term.rs`) and using it in both handlers instead of `Policy::new`.
+`ironbgp-policy/src/term.rs`) and using it in both handlers instead of `Policy::new`.
 
 **Bug 2 — no eBGP guard on Role/OTC.** RFC 9234 is eBGP-only by definition, and the
 original implementation plan's own Non-goals section called for guarding Role/OTC
@@ -3700,13 +3700,13 @@ Confirmed via direct code inspection: no `is_ebgp` check existed anywhere near t
 `Capability::Role` sent in OPEN to an internal router and OTC leak-detection applied to
 iBGP-learned routes, which could incorrectly reject a route that legitimately carries
 OTC from its original eBGP ingestion elsewhere in the network. Fixed with a new
-`effective_role()` helper (`pathvectord/src/daemon/mod.rs`) that returns `None` — with a
+`effective_role()` helper (`ironbgpd/src/daemon/mod.rs`) that returns `None` — with a
 one-time `tracing::warn!` — when `role` is configured on a peer where
 `remote_as == local_as`; wired into every call site that previously read `peer.role`
 directly (`DaemonState::new`, `add_peer`, `build_daemon`'s static-peer spawn loop, and
 the dynamic `AddPeer` command handler).
 
-**Performance:** re-benchmarked `pathvector-rib`'s full suite (`select_best`,
+**Performance:** re-benchmarked `ironbgp-rib`'s full suite (`select_best`,
 `loc_rib_insert`, `outbound_pipeline`) against a clean `main` checkout in an isolated
 `git worktree` — all within ~1-2% of `main` (noise), no regression. Matches the
 architectural expectation that OTC storage (lazily allocated on `RareAttrs`) adds only
@@ -3716,14 +3716,14 @@ O(1) checks on the hot path.
 
 ## 2026-07-02 (RFC 9234 correctness reflection)
 
-### [pathvectord] Close test-coverage gaps found during a post-implementation review
+### [ironbgpd] Close test-coverage gaps found during a post-implementation review
 
 Prompted by a deliberate "did we actually prove this correct" pass on the RFC 9234
 work above, rather than new feature scope. Independently re-checked the OTC
 ingress/egress role mapping against the RFC 9234 datatracker text directly (not
 from memory of the feature's own earlier development) — confirmed correct,
 including the Peer role's simultaneous ingress-attach/egress-attach/egress-block
-handling. Ran the grown `pathvector-fuzz` targets (`session_framing`,
+handling. Ran the grown `ironbgp-fuzz` targets (`session_framing`,
 `session_message`) for 60s each, ~10M executions apiece, no crashes — called for
 in the original plan but never actually executed until now.
 
@@ -3750,7 +3750,7 @@ correct in isolation.
 
 ## 2026-07-02 (RFC 9234)
 
-### [pathvector-types, pathvector-session, pathvector-rib, pathvector-policy, pathvectord] RFC 9234 — BGP Role + `ONLY_TO_CUSTOMER` route-leak prevention
+### [ironbgp-types, ironbgp-session, ironbgp-rib, ironbgp-policy, ironbgpd] RFC 9234 — BGP Role + `ONLY_TO_CUSTOMER` route-leak prevention
 
 Closes `TODO.md`'s last remaining Tier-1 ("blocks operating safely on the internet")
 item. Route leaks — a customer re-advertising a provider's route to another
@@ -3761,12 +3761,12 @@ mechanically: each eBGP session gets an explicit configured role (Provider / Cus
 prevents a leaked route from ever being re-advertised somewhere it shouldn't go — no
 manual filter-list maintenance required.
 
-Added a shared `Role` enum to `pathvector-types`. `pathvector-session` gained the BGP
+Added a shared `Role` enum to `ironbgp-types`. `ironbgp-session` gained the BGP
 Role capability (code 9), role-pair correctness validation during OPEN exchange
 (NOTIFICATION subcode 11 on an incompatible pair; RFC 9234's own non-strict default —
 absence of Role on either side is not a mismatch), and the OTC path attribute (type
-35, optional+transitive). `pathvector-rib` gained lazily-allocated OTC storage on
-`Route<A>`. `pathvector-policy` gained `OtcLeakCondition` (ingress leak detection),
+35, optional+transitive). `ironbgp-rib` gained lazily-allocated OTC storage on
+`Route<A>`. `ironbgp-policy` gained `OtcLeakCondition` (ingress leak detection),
 `OtcPropagationCondition` (egress block), and `SetOtc` (attach-if-absent, shared
 between the ingress and egress call sites) — all keyed off `session_role`, the role
 *we* play on a given session (RFC 9234's own rule text is phrased in terms of the
@@ -3775,16 +3775,16 @@ explicitly, since getting this backwards silently inverts the whole mechanism �
 caught and fixed during this feature's own development, before it reached daemon
 wiring).
 
-`pathvectord` gained `PeerConfig.role`, threaded the configured Role into each
+`ironbgpd` gained `PeerConfig.role`, threaded the configured Role into each
 session's OPEN capabilities (rebuilt per-session-spawn, including on reconnect — the
 same lesson learned from the GR R-bit lifetime bug), and installs the OTC policy terms
 into every peer's import/export policy for both static and dynamically-added peers.
 Configured and negotiated Role are exposed via `PeerState.configured_role`/
-`negotiated_role` over gRPC and in `pathvector peer get`'s detail output.
+`negotiated_role` over gRPC and in `ironbgp peer get`'s detail output.
 
-**Real e2e proof, not just unit tests:** a new `pathvector-e2e/tests/role.rs` proves
+**Real e2e proof, not just unit tests:** a new `ironbgp-e2e/tests/role.rs` proves
 the full pipeline over an actual BGP session using a small custom mock BGP peer
-(`pathvector-e2e/src/bin/mock_bgp_peer.rs`) rather than a real router — FRR 8.4.4 (the
+(`ironbgp-e2e/src/bin/mock_bgp_peer.rs`) rather than a real router — FRR 8.4.4 (the
 version pinned in `Dockerfile.frr`) does fully support RFC 9234, but a well-behaved,
 RFC-9234-conformant router will never produce a genuine leak by construction: role-pair
 validation at OPEN time makes it structurally impossible for two correctly configured
@@ -3802,20 +3802,20 @@ IPv6 until that gap closes.
 
 ## 2026-07-02 (Phase 2)
 
-### [pathvector-policy, pathvector-rpki, pathvectord] RPKI Phase 2 — automatic route filtering on ROA validity
+### [ironbgp-policy, ironbgp-rpki, ironbgpd] RPKI Phase 2 — automatic route filtering on ROA validity
 
 Phase 1 (see below) shipped a read-only RTR client and ROA cache; this closes the
-`TODO.md`-tracked follow-up by making pathvectord actually reject invalid routes,
+`TODO.md`-tracked follow-up by making ironbgpd actually reject invalid routes,
 matching RFC 7115 / BIRD / FRR default convention.
 
-Added `RoaValidityCondition<A>` to `pathvector-policy` — an RFC 6811 `Condition<R>` that
+Added `RoaValidityCondition<A>` to `ironbgp-policy` — an RFC 6811 `Condition<R>` that
 captures an `RtrHandle` at construction and matches routes whose ROA validity equals a
 target state. Address-family dispatch (`validate_v4` vs `validate_v6`) is bridged
 through a small sealed `RoaLookup` trait so the condition stays one generic `impl`
 (mirroring `PrefixListCondition`'s existing style) rather than two impls that would risk
 coherence-checker overlap.
 
-`pathvectord` wires a "reject `Invalid`" term into every configured peer's IPv4 and IPv6
+`ironbgpd` wires a "reject `Invalid`" term into every configured peer's IPv4 and IPv6
 import policy via a new `DaemonState::install_rpki_import_terms`, called once right
 after the RTR client spawns (not threaded through `DaemonState::new`, to avoid touching
 its ~30 existing test call sites). Gated by a new `[daemon.rpki].reject_invalid` config
@@ -3823,17 +3823,17 @@ field, default `true`; set to `false` for RPKI monitoring-only mode. `Valid` and
 `NotFound` routes are unaffected — they fall through to each peer's existing default
 action exactly as before this change.
 
-Also added a `test-util` Cargo feature to `pathvector-rpki` exposing
+Also added a `test-util` Cargo feature to `ironbgp-rpki` exposing
 `RtrHandle::for_testing(v4, v6)` — builds a handle with deterministic pre-seeded ROA
-data, so both `pathvector-policy` and `pathvectord` get fast, network-free ROV tests
+data, so both `ironbgp-policy` and `ironbgpd` get fast, network-free ROV tests
 instead of needing a mock RTR server.
 
 ## 2026-07-02
 
-### [pathvectord, pathvector-rpki] Real-world RPKI smoke test against Routinator — found and fixed a wrong default port
+### [ironbgpd, ironbgp-rpki] Real-world RPKI smoke test against Routinator — found and fixed a wrong default port
 
 Every RPKI test up to this point ran against a hand-rolled mock RTR server. Ran
-`pathvectord` against a real `nlnetlabs/routinator` Docker container with a fully-synced
+`ironbgpd` against a real `nlnetlabs/routinator` Docker container with a fully-synced
 live RPKI table (~970k VRPs, all five RIRs) to validate the whole stack end-to-end —
 config → RTR client → ROA cache → gRPC → CLI — against real protocol behavior and real
 data, not synthetic fixtures.
@@ -3849,16 +3849,16 @@ unallocated) → `NOTFOUND`. Also confirmed the IPv6 "exceeds ROA max-length" ca
 **Bug found:** `RpkiConfig::port`'s documented default of `8323` was wrong — that's
 Routinator's *HTTP* status/metrics port, not its RTR port. The default `--rtr` port is
 `3323`. Confirmed directly against the published Docker image's exposed ports and default
-`CMD`. Fixed the default in both `pathvectord::config::default_rtr_port` and
-`pathvector_rpki::RtrConfig::default()`, plus doc comments in both crates.
+`CMD`. Fixed the default in both `ironbgpd::config::default_rtr_port` and
+`ironbgp_rpki::RtrConfig::default()`, plus doc comments in both crates.
 
-**Also added:** an "RPKI Route Origin Validation" section to `pathvectord/README.md`
+**Also added:** an "RPKI Route Origin Validation" section to `ironbgpd/README.md`
 (previously undocumented — the feature had shipped without a README section), using the
 real numbers from this smoke test as the worked example rather than placeholder values.
 
 ## 2026-07-01
 
-### [pathvector-rpki] RTR client hardening — three gaps found and closed via RFC re-review
+### [ironbgp-rpki] RTR client hardening — three gaps found and closed via RFC re-review
 
 After Phase 1 shipped, a deliberate re-verification pass against the actual RFC 8210 §5
 text (not memory) confirmed every fixed-size PDU wire format byte-for-byte, and found
@@ -3892,22 +3892,22 @@ verified twice: once passing against the fix, once failing when the correspondin
 temporarily reverted — confirming each test actually exercises the behavior it claims to,
 not a false-positive pass. 65 tests total (up from 60), zero clippy warnings.
 
-### [pathvector-rpki, pathvectord, pathvector-client, pathvector] RPKI Route Origin Validation — Phase 1 (RTR client, read-only)
+### [ironbgp-rpki, ironbgpd, ironbgp-client, ironbgp] RPKI Route Origin Validation — Phase 1 (RTR client, read-only)
 
-New `pathvector-rpki` crate implementing the RTR (RPKI-to-Router) protocol client
+New `ironbgp-rpki` crate implementing the RTR (RPKI-to-Router) protocol client
 per RFC 8210 (v1, primary) with RFC 6810 (v0) automatic fallback, and an RFC 6811 §2
 ROA validity cache. Connects to an external validator (Routinator, rpki-client,
 OctoRPKI, Cloudflare gortr) — no RPKI repository sync or certificate crypto
 validation is done in-process.
 
-Deliberately scoped narrow for this phase: no `pathvector-policy` condition, no
+Deliberately scoped narrow for this phase: no `ironbgp-policy` condition, no
 `Route<A>` changes, no automatic route filtering. Proves out the hardest new
 protocol code (RTR session handling, ROA table correctness) before wiring it into
 route-acceptance decisions — see TODO.md for the tracked Phase 2 follow-up.
 
-**`pathvector-rpki` internals:**
+**`ironbgp-rpki` internals:**
 - `pdu.rs` — RTR PDU codec (all RFC 8210 §5 PDU types), `Cursor`/`Writer`
-  bounds-checked framing mirroring `pathvector-session`'s BGP codec.
+  bounds-checked framing mirroring `ironbgp-session`'s BGP codec.
 - `table.rs` — ROA cache built on `routemap::RouteMap` (an existing sibling-project
   crate). Composes `RouteMap`'s single-winner LPM primitives into RFC 6811's "any
   covering ROA" semantics via a fast `NotFound` short-circuit + ancestor-prefix walk.
@@ -3921,9 +3921,9 @@ route-acceptance decisions — see TODO.md for the tracked Phase 2 follow-up.
   (stale data survives — a blackhole operator's ROV decisions are better served by
   stale-but-recent data than no data), and session-ID-mismatch detection.
 - `error.rs` — manual `Display`/`Error` impls (no `thiserror` — matches the
-  workspace convention already set by `pathvector-session`).
+  workspace convention already set by `ironbgp-session`).
 
-**`pathvectord` wiring:** new `[daemon.rpki]` config table (`host`, `port`; defaults
+**`ironbgpd` wiring:** new `[daemon.rpki]` config table (`host`, `port`; defaults
 to Routinator's conventional 8323) and `DaemonState.rpki: Option<RtrHandle>`. Spawned
 in `run_with` right after the metrics-install block, following the same
 graceful-degradation philosophy as the FIB writer and Prometheus exporter:
@@ -3932,35 +3932,35 @@ surface later via `RtrStatus.connected == false`, which is why the gRPC/CLI stat
 surface matters.
 
 **gRPC surface:** new read-only `RpkiService` (`GetRpkiStatus`, `ValidateRoa`) added
-to `proto/pathvector/v1/management.proto` (and its manually-synced copy in
-`pathvector-client/proto/` — no symlink exists between the two, confirmed before
+to `proto/ironbgp/v1/management.proto` (and its manually-synced copy in
+`ironbgp-client/proto/` — no symlink exists between the two, confirmed before
 editing). `ValidateRoa` reuses the existing `Nlri<Ipv4Addr>`/`Nlri<Ipv6Addr>` CIDR
 parsing rather than introducing a new helper.
 
-**`pathvector-client` + CLI:** new `types::RoaValidity` / `types::RpkiStatus` domain
+**`ironbgp-client` + CLI:** new `types::RoaValidity` / `types::RpkiStatus` domain
 types, `DaemonClient::get_rpki_status()` / `validate_roa()` trait methods (implemented
-for the real gRPC client and every test double), and new `pathvector rpki status` /
-`pathvector rpki validate <prefix> <asn>` CLI subcommands.
+for the real gRPC client and every test double), and new `ironbgp rpki status` /
+`ironbgp rpki validate <prefix> <asn>` CLI subcommands.
 
-**Test coverage:** 60 tests in `pathvector-rpki` (PDU codec round-trips + proptests,
+**Test coverage:** 60 tests in `ironbgp-rpki` (PDU codec round-trips + proptests,
 ROA table unit + differential proptest, mock-server client integration tests), 9 new
-`pathvectord` tests (2 daemon wiring, 7 gRPC handler), 9 new `pathvector-client` tests
-(conversion edge cases), 9 new `pathvector` CLI tests (dispatch + output smoke tests).
+`ironbgpd` tests (2 daemon wiring, 7 gRPC handler), 9 new `ironbgp-client` tests
+(conversion edge cases), 9 new `ironbgp` CLI tests (dispatch + output smoke tests).
 Zero clippy warnings workspace-wide.
 
-### [pathvectord] Prometheus metrics endpoint
+### [ironbgpd] Prometheus metrics endpoint
 
 **`/metrics` HTTP endpoint** — new `metrics_port: Option<u16>` field in `[daemon]` config.
-When set, pathvectord serves Prometheus text-format metrics on `0.0.0.0:<metrics_port>`.
-Omitted by default (no behavior change for existing deployments). New `pathvectord/src/metrics.rs`
+When set, ironbgpd serves Prometheus text-format metrics on `0.0.0.0:<metrics_port>`.
+Omitted by default (no behavior change for existing deployments). New `ironbgpd/src/metrics.rs`
 module owns all instrumentation.
 
 **Metrics exposed:**
-- Gauges: `pathvectord_bgp_session_up{peer}`, `pathvectord_bgp_session_established_timestamp_seconds{peer}`,
-  `pathvectord_bgp_adj_rib_in_prefixes{peer}`, `pathvectord_bgp_adj_rib_out_prefixes{peer}`,
-  `pathvectord_bgp_loc_rib_prefixes{afi}`
-- Counters: `pathvectord_bgp_sessions_established_total{peer}`,
-  `pathvectord_bgp_sessions_terminated_total{peer,reason}`, `pathvectord_bgp_updates_received_total{peer}`
+- Gauges: `ironbgpd_bgp_session_up{peer}`, `ironbgpd_bgp_session_established_timestamp_seconds{peer}`,
+  `ironbgpd_bgp_adj_rib_in_prefixes{peer}`, `ironbgpd_bgp_adj_rib_out_prefixes{peer}`,
+  `ironbgpd_bgp_loc_rib_prefixes{afi}`
+- Counters: `ironbgpd_bgp_sessions_established_total{peer}`,
+  `ironbgpd_bgp_sessions_terminated_total{peer,reason}`, `ironbgpd_bgp_updates_received_total{peer}`
 
 Hooked into the real event loop at three sites in `daemon/mod.rs`: session established/terminated,
 route update processing, and post-`flush_pending()` RIB size updates.
@@ -3971,10 +3971,10 @@ running BGP sessions normally — matches the existing FIB-writer failure patter
 rather than being a hard dependency.
 
 **Test coverage:**
-- 5 unit tests in `pathvectord/src/metrics.rs` using `metrics-util`'s `DebuggingRecorder` +
+- 5 unit tests in `ironbgpd/src/metrics.rs` using `metrics-util`'s `DebuggingRecorder` +
   `metrics::with_local_recorder` to assert on emitted values/labels in isolation.
-- 4 e2e tests in `pathvector-e2e/tests/metrics.rs` (new `MetricsHarness`) that stand up a real
-  pathvectord + GoBGP session and scrape the actual HTTP endpoint — proving the event-loop hooks
+- 4 e2e tests in `ironbgp-e2e/tests/metrics.rs` (new `MetricsHarness`) that stand up a real
+  ironbgpd + GoBGP session and scrape the actual HTTP endpoint — proving the event-loop hooks
   are correctly wired, not just correct in isolation.
 
   Running these against real containers caught two real issues in the first drafts, both in the
@@ -3983,7 +3983,7 @@ rather than being a hard dependency.
   assertion was wrong; (2) a follow-up "series must not exist at all before any route arrives"
   assertion — meant to fix (1) — was itself a race: GoBGP's e2e config
   (`write_gobgp_config`) always enables RFC 4724 graceful-restart, so it sends an End-of-RIB
-  marker (an empty UPDATE) immediately after `Established`, independent of whether pathvectord
+  marker (an empty UPDATE) immediately after `Established`, independent of whether ironbgpd
   negotiates GR. That EOR flows through `on_route_update` in the real event loop and
   unconditionally materializes `adj_rib_in_prefixes{peer}` at `0` — before the test's real route
   announcement. This raced against the test's baseline check and flaked under GitHub Actions'
@@ -3995,13 +3995,13 @@ but never removed on `RemovePeer`. Non-issue for static peer sets; unbounded gro
 deployments with frequent dynamic peer churn via the gRPC API.
 
 **Documentation** — full metrics reference, sample scrape output, Prometheus scrape config,
-and PromQL query examples added to `pathvectord/README.md` Observability section.
+and PromQL query examples added to `ironbgpd/README.md` Observability section.
 
 ---
 
 ## 2026-06-24
 
-### [pathvector-session, pathvectord] RFC 8538 — NOTIFICATION support for BGP Graceful Restart
+### [ironbgp-session, ironbgpd] RFC 8538 — NOTIFICATION support for BGP Graceful Restart
 
 Full implementation of RFC 8538 (extends RFC 4724 GR with NOTIFICATION-triggered restarts).
 N-bit set in the GracefulRestart capability when GR is enabled locally; peer's N-bit tracked
@@ -4014,19 +4014,19 @@ state, per §5.
 GoBGP (validates the §5 Hard Reset bypass path — GoBGP 4.6.0 sends `CEASE/HardReset` on all
 shutdowns) and one against FRR (validates the §4 positive path — FRR sends non-HardReset
 `CEASE/AdministrativeShutdown` on `docker stop`, confirming the GR window opens and expires
-correctly). See `pathvectord/RFC.md` for the full clause-by-clause status.
+correctly). See `ironbgpd/RFC.md` for the full clause-by-clause status.
 
 ---
 
 ## 2026-06-22
 
-### [pathvector-session, pathvector-rib, pathvectord] RFC 4724 Graceful Restart — Phase 1 (Helper) + Phase 2 (Speaker)
+### [ironbgp-session, ironbgp-rib, ironbgpd] RFC 4724 Graceful Restart — Phase 1 (Helper) + Phase 2 (Speaker)
 
-**Phase 1 — Helper role:** pathvectord advertises `restart_time` and marks IPv4/IPv6 unicast
+**Phase 1 — Helper role:** ironbgpd advertises `restart_time` and marks IPv4/IPv6 unicast
 families `forwarding_preserved` in its GracefulRestart capability when `graceful_restart_time`
-is configured, so upstream peers hold pathvectord's routes across a restart.
+is configured, so upstream peers hold ironbgpd's routes across a restart.
 
-**Phase 2 — Speaker role:** pathvectord holds a peer's routes as stale (not withdrawn) when
+**Phase 2 — Speaker role:** ironbgpd holds a peer's routes as stale (not withdrawn) when
 that peer's session terminates uncleanly and the peer had advertised GracefulRestart with
 `restart_time > 0`. A deadline timer (wired into the main event loop's `tokio::select!`) flushes
 stale routes if the peer does not re-establish within the window; routes not re-announced by
@@ -4049,13 +4049,13 @@ the deadline is refreshed and routes are not double-flushed on a second unclean 
 `gr_clean_termination_during_window_flushes_immediately` confirms a NOTIFICATION received inside
 a GR window overrides the window and flushes immediately.
 
-See `pathvectord/RFC.md` for clause-by-clause RFC 4724 status.
+See `ironbgpd/RFC.md` for clause-by-clause RFC 4724 status.
 
 ---
 
 ## 2026-06-21
 
-### [pathvectord] End-of-RIB marker — full RFC 4724 §2/§3 implementation (send + receive)
+### [ironbgpd] End-of-RIB marker — full RFC 4724 §2/§3 implementation (send + receive)
 
 **Send side** — after each full-table dump on session establishment, `on_established` now sends:
 - An **IPv4 EOR** — a minimum-length UPDATE (empty withdrawn, empty attributes, empty announced) — to all peers
@@ -4069,12 +4069,12 @@ EOR is skipped (and the session is stalled) if the channel is full during the du
 
 Detected EOR markers are recorded per-peer in `RibSnapshot` (`eor_received` / `eor_received_v6` `HashSet`s) and exposed via two new `PeerState` fields in the management API: `eor_ipv4_received` and `eor_ipv6_received`. State is cleared on session termination and re-establishment.
 
-**GracefulRestart capability (RFC 4724 §3)** — pathvectord now advertises `Capability::GracefulRestart { restart_flags: 0, restart_time: 0, families: [] }` in OPEN messages. Without this, peers such as GoBGP 4.6.0 withhold EOR markers (they only send EOR when graceful restart is bilaterally negotiated). `build_local_capabilities(local_as)` was extracted to consolidate the two previously divergent capability lists (static-config peers and gRPC `AddPeer` peers) into a single source of truth; this also fixed a pre-existing bug where the dynamic-peer path was missing `RouteRefresh`.
+**GracefulRestart capability (RFC 4724 §3)** — ironbgpd now advertises `Capability::GracefulRestart { restart_flags: 0, restart_time: 0, families: [] }` in OPEN messages. Without this, peers such as GoBGP 4.6.0 withhold EOR markers (they only send EOR when graceful restart is bilaterally negotiated). `build_local_capabilities(local_as)` was extracted to consolidate the two previously divergent capability lists (static-config peers and gRPC `AddPeer` peers) into a single source of truth; this also fixed a pre-existing bug where the dynamic-peer path was missing `RouteRefresh`.
 
-**Wire encoding** — confirmed: IPv4 EOR encodes to exactly 23 bytes (RFC 4271 §4.3 minimum UPDATE length); IPv6 EOR survives codec roundtrip. Four wire-level tests added to `pathvector-session`.
+**Wire encoding** — confirmed: IPv4 EOR encodes to exactly 23 bytes (RFC 4271 §4.3 minimum UPDATE length); IPv6 EOR survives codec roundtrip. Four wire-level tests added to `ironbgp-session`.
 
 **Test coverage:**
-- 9 unit tests in `pathvectord`: `test_ipv4_eor_received_is_recorded`, `test_ipv6_eor_received_is_recorded`, `test_ipv4_eor_does_not_insert_route`, `test_eor_state_cleared_on_termination`, `test_update_with_attributes_is_not_eor`, `test_eor_state_cleared_on_re_establish`, plus 3 stall-path tests
+- 9 unit tests in `ironbgpd`: `test_ipv4_eor_received_is_recorded`, `test_ipv6_eor_received_is_recorded`, `test_ipv4_eor_does_not_insert_route`, `test_eor_state_cleared_on_termination`, `test_update_with_attributes_is_not_eor`, `test_eor_state_cleared_on_re_establish`, plus 3 stall-path tests
 - 4 e2e tests against GoBGP 4.6.0: `eor_on_empty_rib_does_not_cause_session_reset`, `eor_after_full_table_dump_does_not_cause_session_reset`, `eor_ipv4_received_from_gobgp_is_recorded`, `eor_ipv4_received_persists_after_route_churn`
 
 **Deferred:** Stale-route timer (RFC 4724 §4.2) and FSM-level graceful restart restart-state signaling.
@@ -4083,7 +4083,7 @@ Detected EOR markers are recorded per-peer in `RibSnapshot` (`eor_received` / `e
 
 ## 2026-06-20
 
-### [pathvectord] Cross-UPDATE NLRI coalescing in outbound pipeline
+### [ironbgpd] Cross-UPDATE NLRI coalescing in outbound pipeline
 
 Implements RFC 4271 §9.2: "the speaker SHOULD try to combine as many feasible routes as
 possible in the UPDATE messages."
@@ -4119,9 +4119,9 @@ route updates and packs NLRIs sharing the same attribute set into single UPDATE 
 All 443 existing tests updated to call `flush_pending()` where they previously relied on
 immediate channel writes.
 
-### [pathvector-mrt] Convergence detection via snapshot polling instead of watch_routes quiescence
+### [ironbgp-mrt] Convergence detection via snapshot polling instead of watch_routes quiescence
 
-`pathvector-mrt` now polls snapshots every 50ms and declares convergence based on
+`ironbgp-mrt` now polls snapshots every 50ms and declares convergence based on
 time-since-last-change rather than two identical consecutive counts. The `watch_routes`
 delta-stream approach was attempted first but the broadcast channel drops slow consumers at
 1M+ event/s flood rates during MRT replay. The 50ms-interval snapshot approach gives adequate
@@ -4131,16 +4131,16 @@ accuracy (~200ms window) without the reconnect-on-lag problem.
 
 ## 2026-06-19 (continued, 3)
 
-### [pathvectord, pathvector-e2e] `next_hop_self` e2e test + `peer_bgp_ids` race window fix
+### [ironbgpd, ironbgp-e2e] `next_hop_self` e2e test + `peer_bgp_ids` race window fix
 
 **`next_hop_self` e2e test** — `rr_next_hop_self_rewrites_reflected_next_hop` added to
-`pathvector-e2e/tests/route_reflector.rs`. Spins up the three-container RR topology with
+`ironbgp-e2e/tests/route_reflector.rs`. Spins up the three-container RR topology with
 `next_hop_self = true` on both peers, announces a route from the client with an
 unreachable next-hop (`192.0.2.1`), then verifies via `gobgp global rib` that the
-non-client received pathvectord's bridge address as NEXT_HOP — confirming the rewrite
-happened at the wire level. `get_gobgp_next_hop` added to `pathvector-e2e/src/lib.rs`.
+non-client received ironbgpd's bridge address as NEXT_HOP — confirming the rewrite
+happened at the wire level. `get_gobgp_next_hop` added to `ironbgp-e2e/src/lib.rs`.
 `RrHarness::new_with_next_hop_self` added for the NHS topology.
-`RrHarness.pathvectord_addr` exposed so tests can assert the exact expected NEXT_HOP.
+`RrHarness.ironbgpd_addr` exposed so tests can assert the exact expected NEXT_HOP.
 
 **`peer_bgp_ids` race window closed** — `on_established` now accepts
 `peer_bgp_id: Ipv4Addr` as an explicit parameter and inserts it into
@@ -4152,13 +4152,13 @@ injection code (which falls back to `peer_ip`) could have observed an absent ent
 
 ## 2026-06-19 (continued, 2)
 
-### [pathvectord, pathvector-rib] `next_hop_self` + `best_peer()` double-call fix
+### [ironbgpd, ironbgp-rib] `next_hop_self` + `best_peer()` double-call fix
 
 **`next_hop_self`** — forces NEXT_HOP to the local router address on iBGP
 re-advertisements. Required when the route reflector is an eBGP border router and
 clients can't reach the original eBGP next-hop directly.
 
-- `PeerConfig::next_hop_self: bool` field added (`pathvectord/src/config.rs`)
+- `PeerConfig::next_hop_self: bool` field added (`ironbgpd/src/config.rs`)
 - `RibSnapshot::next_hop_self_peers: HashSet<Ipv4Addr>` populated at startup and
   maintained through `add_peer` / `remove_peer`
 - `prepare_outbound` and `prepare_outbound_v6` now accept `next_hop_self: bool`; for
@@ -4170,7 +4170,7 @@ clients can't reach the original eBGP next-hop directly.
 - Unit test: `test_propagate_to_all_peers_next_hop_self_rewrites_ibgp_next_hop`
   (builds a full `DaemonState`, inserts an eBGP-learned route, and verifies the iBGP
   UPDATE carries the session local address rather than the original next-hop)
-- 4 lower-level tests in `pathvector-rib/src/outbound.rs` covering all four cases
+- 4 lower-level tests in `ironbgp-rib/src/outbound.rs` covering all four cases
   (IPv4/IPv6 × `next_hop_self` true/false)
 
 **`best_peer()` double-call eliminated** — `propagate_prefix` and `propagate_prefix_v6`
@@ -4184,7 +4184,7 @@ top of each function and reused, eliminating the duplication.
 
 ## 2026-06-19 (continued)
 
-### [pathvectord, pathvector-e2e] Route reflector gap fixes and e2e validation
+### [ironbgpd, ironbgp-e2e] Route reflector gap fixes and e2e validation
 
 **`reapply_import_policy_v6`** — `set_import_default` previously only re-evaluated
 the IPv4 Adj-RIB-In on policy reload. IPv6 routes were silently left under the old
@@ -4193,15 +4193,15 @@ the IPv4 function); `set_import_default` now calls both. Two new unit tests:
 `test_reapply_v6_accepts_previously_rejected_route`,
 `test_reapply_v6_rejects_previously_accepted_route`.
 
-**`RrHarness` — e2e route reflection tests** — `pathvector-e2e` gains a three-container
-RR topology: GoBGP-client (`is_rr_client = true`, AS 65002 iBGP), pathvectord (RR,
+**`RrHarness` — e2e route reflection tests** — `ironbgp-e2e` gains a three-container
+RR topology: GoBGP-client (`is_rr_client = true`, AS 65002 iBGP), ironbgpd (RR,
 AS 65002), GoBGP-non-client (plain iBGP, AS 65002). Three tests in
-`pathvector-e2e/tests/route_reflector.rs`, all confirmed passing against Docker:
+`ironbgp-e2e/tests/route_reflector.rs`, all confirmed passing against Docker:
 - `rr_client_route_reflected_to_non_client` — client route crosses iBGP split-horizon
   via reflection (the core RFC 4456 §8 invariant)
 - `rr_non_client_route_reflected_to_client` — non-client → client path
-- `rr_client_route_visible_in_pathvectord_rib` — reflected route appears in
-  pathvectord's own Loc-RIB via gRPC
+- `rr_client_route_visible_in_ironbgpd_rib` — reflected route appears in
+  ironbgpd's own Loc-RIB via gRPC
 
 **`cluster_id` documentation** — `DaemonConfig::cluster_id` doc comment expanded with
 an explicit multi-cluster warning: distinct `cluster_id` values required per cluster;
@@ -4212,7 +4212,7 @@ to fire incorrectly.
 
 ## 2026-06-19
 
-### [pathvectord, pathvector-rib] RFC 4456 §8 — BGP Route Reflection (full compliance)
+### [ironbgpd, ironbgp-rib] RFC 4456 §8 — BGP Route Reflection (full compliance)
 
 Full implementation of RFC 4456 §8 route reflector semantics, covering inbound
 attribute injection, loop detection, split-horizon enforcement, and IPv4/IPv6 parity.
@@ -4258,42 +4258,42 @@ they can never have divergent `reflects()` state. All four construction sites us
   the policy-reload cycle intact.
 
 **RFC_REQUIREMENTS.md** — RFC 4456 updated from `⚠️` to `✅`; owner updated to
-include `pathvectord` alongside `pathvector-rib`.
+include `ironbgpd` alongside `ironbgp-rib`.
 
 ---
 
 ## 2026-06-18 (continued)
 
-### [pathvector-session / pathvectord] Per-peer hold timer, RFC 9003 shutdown message, RFC 7313 codec, ROUTE-REFRESH trigger
+### [ironbgp-session / ironbgpd] Per-peer hold timer, RFC 9003 shutdown message, RFC 7313 codec, ROUTE-REFRESH trigger
 
-Four small-to-medium protocol features added across `pathvector-session` and `pathvectord`.
+Four small-to-medium protocol features added across `ironbgp-session` and `ironbgpd`.
 
 **Per-peer hold timer** — `PeerConfig.hold_time: Option<u16>` added. `build_daemon` and the `AddPeer`
 command processor fall back to `DaemonConfig.hold_time` when the per-peer value is absent, preserving
 existing behaviour for all peers that do not override it.
 
 **RFC 9003 — Extended admin shutdown communication** — `encode_shutdown_message` /
-`decode_shutdown_message` added to `pathvector-session::message::notification`. Wire format: 1-byte
-length prefix + UTF-8 string, max 128 bytes, in the CEASE NOTIFICATION `data` field. `pathvectord`
+`decode_shutdown_message` added to `ironbgp-session::message::notification`. Wire format: 1-byte
+length prefix + UTF-8 string, max 128 bytes, in the CEASE NOTIFICATION `data` field. `ironbgpd`
 reads `shutdown_message: Option<String>` from `PeerConfig`; `RemovePeer` sends
 `Cease/AdministrativeShutdown` with the encoded payload instead of a bare `Stop` command when a
 reason is configured. 6 new unit tests (round-trip, truncation, empty-data, length-overrun,
 NOTIFICATION integration).
 
 **RFC 7313 — Enhanced Route Refresh codec** — `RouteRefreshSubtype` enum added to
-`pathvector-session::message::route_refresh`. The previously reserved byte in the 4-byte ROUTE-REFRESH
+`ironbgp-session::message::route_refresh`. The previously reserved byte in the 4-byte ROUTE-REFRESH
 wire format is now decoded as `Refresh` (0), `BeginRefresh` (1), `EndRefresh` (2), or `Unknown(u8)`.
 `RouteRefreshMessage::new(afi_safi)` constructor added (subtype defaults to `Refresh`). Encode/decode
 updated; all existing callers migrated; 4 new codec tests added.
 
 **Outbound ROUTE-REFRESH trigger / `SoftReset` gRPC RPC** — `SessionCommand::RouteRefresh(RouteRefreshMessage)`
-variant added to `pathvector-session::transport`. `SessionHandle::send_route_refresh` trait method
+variant added to `ironbgp-session::transport`. `SessionHandle::send_route_refresh` trait method
 wired through `SpawnedSessionHandle` → command channel → session actor. `SoftReset` RPC added to
 `PeerService` proto; `PeerServiceImpl::soft_reset` resolves the peer's session actor by IP, parses the
-AFI/SAFI from the request, and sends a `RouteRefresh` command. `pathvector-client/tests/integration.rs`
+AFI/SAFI from the request, and sends a `RouteRefresh` command. `ironbgp-client/tests/integration.rs`
 updated with the new trait method on all mock implementations.
 
-### [pathvectord] Dynamic peer loose-end fixes — broadcast safety, race-safety tests, restart persistence
+### [ironbgpd] Dynamic peer loose-end fixes — broadcast safety, race-safety tests, restart persistence
 
 Three correctness and operational gaps closed after the initial audit pass.
 
@@ -4323,9 +4323,9 @@ remove-unknown is a no-op, full-field round-trip. Two `run_with_tests` integrati
 tests prove the restart path: sidecar peer gets a spawned session; static-config
 duplicate is not spawned twice.
 
-### [pathvector-rib] Criterion benchmark baseline — M2 Max
+### [ironbgp-rib] Criterion benchmark baseline — M2 Max
 
-Three benchmark targets added to `pathvector-rib/benches/`, establishing the
+Three benchmark targets added to `ironbgp-rib/benches/`, establishing the
 performance baseline for the RIB and outbound pipeline on Apple M2 Max, 96 GB RAM.
 
 **`select_best`** — RFC 4271 §9.1 best-path decision across N candidates:
@@ -4352,11 +4352,11 @@ community vec allocation accounts for the ~2× dense overhead.
 
 ## 2026-06-18
 
-### [pathvectord, pathvector-client, pathvector] Dynamic peer robustness — correctness audit fixes
+### [ironbgpd, ironbgp-client, ironbgp] Dynamic peer robustness — correctness audit fixes
 
 Six issues identified in a post-implementation audit of the `AddPeer`/`RemovePeer`
 feature. All protocol-observable issues are resolved; two operational limitations
-remain documented in `pathvectord/README.md`.
+remain documented in `ironbgpd/README.md`.
 
 **`FAILED_PRECONDITION` guard for mid-teardown AddPeer (gap 1):** `grpc.rs` `add_peer`
 handler now reads `pending_removal` before sending the `DaemonCommand`. Returns
@@ -4390,7 +4390,7 @@ before they cause cascading hold-timer failures.
 structured logs rather than silently breaking `AddPeer`/`RemovePeer`.
 
 **`DynamicPeerHarness` + `wait_for_peer_absent` (gap 4 verification):** New e2e test
-harness starts `pathvectord` with zero static peers. Four e2e tests: dynamic add
+harness starts `ironbgpd` with zero static peers. Four e2e tests: dynamic add
 establishes session, idempotent add is a no-op, remove withdraws routes and removes
 peer, add/remove cycle. `wait_for_peer_absent` polls `list_peers` until the target IP
 disappears.
@@ -4398,13 +4398,13 @@ disappears.
 **Remaining open gaps:** dynamic peers don't survive daemon restart (gap 2); MD5
 passwords on dynamically-added peers don't protect inbound connections because the
 listener socket is bound once at startup (gap 3). Both are documented in
-`pathvectord/README.md`.
+`ironbgpd/README.md`.
 
 ---
 
 ## 2026-06-17
 
-### [pathvectord, pathvector-client] Dynamic peer reconfiguration — AddPeer / RemovePeer gRPC RPCs
+### [ironbgpd, ironbgp-client] Dynamic peer reconfiguration — AddPeer / RemovePeer gRPC RPCs
 
 Runtime peer management without daemon restart. Operators can now add and remove BGP
 peers over the gRPC management API while other sessions remain unaffected.
@@ -4434,7 +4434,7 @@ dropped), the command processor synthesizes `SessionEvent::Terminated` directly 
 an unknown peer returns `NOT_FOUND`.
 
 **Client:** `AddPeerParams` type + `add_peer` / `remove_peer` on the `DaemonClient`
-trait; `PathvectorClient` implementation; `MockDaemonClient` stubs.
+trait; `IronbgpClient` implementation; `MockDaemonClient` stubs.
 
 Tests added: `add_peer_inserts_all_state_maps`, `add_peer_is_idempotent`,
 `remove_peer_clears_all_state_maps`, `remove_peer_returns_false_when_not_found`,
@@ -4446,7 +4446,7 @@ Tests added: `add_peer_inserts_all_state_maps`, `add_peer_is_idempotent`,
 `test_remove_peer_invalid_address`, `test_remove_peer_not_found`,
 `test_remove_peer_sends_command_when_peer_exists`.
 
-### [pathvector-rib] RFC-correct same-AS MED comparison in best-path selection
+### [ironbgp-rib] RFC-correct same-AS MED comparison in best-path selection
 
 RFC 4271 §9.1.2.2 requires MED to be compared only between routes from the same neighboring
 AS. The prior implementation compared MED globally, and a partial pairwise fix was
@@ -4460,12 +4460,12 @@ Correct algorithm (`select_best_with_oracle`):
 3. Compare group winners — different neighboring ASes, so `prefer()` skips MED, guaranteeing
    a total order.
 
-`AsPath::neighboring_as()` added to `pathvector-types`. Tests: `test_med_ignored_for_different_neighboring_as`,
+`AsPath::neighboring_as()` added to `ironbgp-types`. Tests: `test_med_ignored_for_different_neighboring_as`,
 `test_med_compared_within_same_neighboring_as`. Proptest: `prop_med_winner_is_insertion_order_independent`
 tries all six insertion orders of a 3-route cross-AS scenario and verifies the same peer
 wins every time — this test would have directly caught the non-transitivity bug.
 
-### [pathvector-rib, pathvectord] RIB memory optimisation — 57% reduction at 500k routes
+### [ironbgp-rib, ironbgpd] RIB memory optimisation — 57% reduction at 500k routes
 
 Six-commit series reducing per-route memory from ~2.6 KB to ~0.57 KB at 500k routes:
 
@@ -4494,24 +4494,24 @@ Six-commit series reducing per-route memory from ~2.6 KB to ~0.57 KB at 500k rou
    40 B heap allocations at scale. 500k: 486 MB → 461 MB.
 
 6. **Extended phases** — stress harness extended from 3 phases (10k/100k/500k) to 6
-   (10k/100k/250k/500k/750k/900k). At 900k routes: pathvectord 515 MB vs GoBGP 792 MB
+   (10k/100k/250k/500k/750k/900k). At 900k routes: ironbgpd 515 MB vs GoBGP 792 MB
    (35% less); convergence 0.26 s vs 0.56 s (2.2× faster). Per-route cost: 0.57 KB
-   (pathvectord) vs 0.88 KB (GoBGP).
+   (ironbgpd) vs 0.88 KB (GoBGP).
 
-### [pathvector-stress] GoBGP 1:1 synthetic benchmark harness
+### [ironbgp-stress] GoBGP 1:1 synthetic benchmark harness
 
-New `pathvector-stress` workspace crate runs both daemons on the same host with identical
+New `ironbgp-stress` workspace crate runs both daemons on the same host with identical
 workloads and prints side-by-side convergence time and peak RSS. GoBGP bench phase spawns
 `gobgpd`, calls `StartBgp`, injects routes via `AddPathStream` gRPC, then reads RSS via
 `ps`. `just stress` (debug) / `just stress-release` (optimised, numbers worth recording).
-Includes `pathvector-stress/README.md` with prerequisites, port assignments, and baseline
+Includes `ironbgp-stress/README.md` with prerequisites, port assignments, and baseline
 numbers.
 
-### [pathvector-mrt] MRT TABLE_DUMP_V2 replay against live pathvectord
+### [ironbgp-mrt] MRT TABLE_DUMP_V2 replay against live ironbgpd
 
-New `pathvector-mrt` binary replays real internet routing table dumps:
+New `ironbgp-mrt` binary replays real internet routing table dumps:
 - Parses MRT TABLE_DUMP_V2 format (RFC 6396); handles `.mrt` and `.mrt.gz` via `flate2`.
-- Opens a real TCP BGP session to pathvectord (OPEN → KEEPALIVE → Established).
+- Opens a real TCP BGP session to ironbgpd (OPEN → KEEPALIVE → Established).
 - Batches NLRIs with identical attribute bytes into single UPDATE messages up to the
   RFC 4271 4096-byte limit — matching real peer behaviour.
 - Polls `watch_routes` gRPC stream until prefix count stabilises; reports convergence time
@@ -4521,7 +4521,7 @@ New `pathvector-mrt` binary replays real internet routing table dumps:
 
 `just mrt ./latest-bview.gz` recipe added. Parser and speaker have 7 unit tests.
 
-### [pathvectord, pathvector-client] Cursor-based pagination for `ListRoutes`
+### [ironbgpd, ironbgp-client] Cursor-based pagination for `ListRoutes`
 
 `ListRoutesRequest` gains `page_size` and `page_token` fields. `page_size=0` (default)
 returns all routes for backward compatibility; non-zero enables cursor-based pagination
@@ -4529,7 +4529,7 @@ sorted by prefix string. `DaemonClient::list_all_routes` issues paginated reques
 loop (`PAGE_SIZE=5000`) to work around the 4 MB tonic limit. Test:
 `test_list_routes_pagination_returns_all_routes_across_pages`.
 
-### [pathvectord] gRPC correctness — `originate_route` validation and upsert semantics
+### [ironbgpd] gRPC correctness — `originate_route` validation and upsert semantics
 
 `parse_originate_request` now rejects `next_hop = 0.0.0.0` with `INVALID_ARGUMENT` — an
 unspecified address is never a valid BGP forwarding next-hop (RFC 4271 §5.1.3). Test:
@@ -4538,27 +4538,27 @@ unspecified address is never a valid BGP forwarding next-hop (RFC 4271 §5.1.3).
 Upsert semantics documented in proto: re-originating the same prefix silently replaces the
 previous route (HashMap::insert). Test: `test_originate_route_upsert_replaces_previous_route`.
 
-### [pathvectord] Documentation — per-crate READMEs overhaul
+### [ironbgpd] Documentation — per-crate READMEs overhaul
 
 Full documentation pass producing first-class per-crate READMEs for all 9 crates.
-`pathvectord/README.md` absorbs `DAEMON.md` + `LOCAL_INTEROP.md` with field-by-field config
+`ironbgpd/README.md` absorbs `DAEMON.md` + `LOCAL_INTEROP.md` with field-by-field config
 explanations and GoBGP/BIRD interop guide. Adds "Behavior on restart" section documenting
 `RTPROT_BGP` stale-route cleanup. `docs/` mdBook and `CLI.md`, `DAEMON.md`, `PERFORMANCE.md`,
 `LOCAL_INTEROP.md` removed; `book.toml` removed. `CONTRIBUTING.md` gains "Which crate do I
-edit?" routing table. `e2e/` renamed to `pathvector-e2e/`, `fuzz/` to `pathvector-fuzz/`.
+edit?" routing table. `e2e/` renamed to `ironbgp-e2e/`, `fuzz/` to `ironbgp-fuzz/`.
 
-### [pathvector-rib] Memory optimization — `rib-memory-opt` branch
+### [ironbgp-rib] Memory optimization — `rib-memory-opt` branch
 
 Stress benchmark (release profile, Apple M2 Max, synthetic uniform routes):
 
-| Table size | pathvectord RSS | GoBGP RSS | Ratio |
+| Table size | ironbgpd RSS | GoBGP RSS | Ratio |
 |---|---|---|---|
-| 10k  | 11.8 MB  | 51.7 MB  | pathvector 4.4× less |
-| 100k | 66.8 MB  | 133.2 MB | pathvector 2.0× less |
+| 10k  | 11.8 MB  | 51.7 MB  | ironbgp 4.4× less |
+| 100k | 66.8 MB  | 133.2 MB | ironbgp 2.0× less |
 | 500k | 461.2 MB | 465.4 MB | ~equal |
-| 900k | 515.2 MB | 792.4 MB | pathvector 35% less |
+| 900k | 515.2 MB | 792.4 MB | ironbgp 35% less |
 
-Per-route at 900k: **0.57 KB/route** (pathvectord) vs **0.88 KB/route** (GoBGP). The RSS
+Per-route at 900k: **0.57 KB/route** (ironbgpd) vs **0.88 KB/route** (GoBGP). The RSS
 plateau between 500k–900k (+54 MB for 400k additional routes) confirms attribute interning /
 Arc-sharing is effective — real internet routes converge onto a small set of shared
 attribute sets as the table grows. No further memory audit planned unless profiling on a
@@ -4566,13 +4566,13 @@ real multi-peer internet table (not synthetic) reveals a regression.
 
 ## 2026-06-16
 
-### [pathvectord] RFC 4271 correctness audit — fixes (A, B, H, J)
+### [ironbgpd] RFC 4271 correctness audit — fixes (A, B, H, J)
 
-**A — AS_PATH loop detection** (`pathvectord/src/daemon.rs`)
+**A — AS_PATH loop detection** (`ironbgpd/src/daemon.rs`)
 `handle_update` checks `as_path.contains(local_as)` and silently drops announcements
 (not withdrawals), matching RFC 4271 §6.3 SHOULD. Tests: `test_as_path_loop_detection_*` (4 tests).
 
-**B — Mandatory attribute presence** (`pathvectord/src/daemon.rs`)
+**B — Mandatory attribute presence** (`ironbgpd/src/daemon.rs`)
 `handle_update` now detects absent ORIGIN/AS_PATH/NEXT_HOP and returns a `NotificationMessage`
 with `error = UpdateMessage(MissingWellKnownAttribute)` and `data = [attr_type]` (RFC 4271
 §6.3 MUST). The full message is threaded through the event loop →
@@ -4582,7 +4582,7 @@ with `error = UpdateMessage(MissingWellKnownAttribute)` and `data = [attr_type]`
 `all_mandatory_attributes_present_no_notification`,
 `malformed_update_missing_origin_sends_notification_to_session`.
 
-**H — MRAI** (`pathvectord/src/daemon.rs`)
+**H — MRAI** (`ironbgpd/src/daemon.rs`)
 eBGP MRAI (30 s window) implemented via per-NLRI per-peer `mrai_last_sent` / `mrai_pending`
 maps in `DaemonState`. Suppression converts `PrefixDecision::Announce` → `NoChange` after
 `propagate_prefix` updates AdjRibOut (RIB is always correct; only wire transmission is
@@ -4591,7 +4591,7 @@ deferred). A half-MRAI flush timer calls `flush_mrai_pending` on elapsed NLRIs u
 `mrai_passes_after_window_elapsed`, `has_mrai_pending_*` (2), `flush_mrai_pending_clears_elapsed_pending`,
 `mrai_withdrawal_bypasses_suppression`. iBGP MRAI (RFC 4271 SHOULD ≥5 s) deferred.
 
-**J — AS_TRANS / AS4_PATH for 2-byte-only peers (RFC 6793)** (`pathvectord/src/outbound.rs`)
+**J — AS_TRANS / AS4_PATH for 2-byte-only peers (RFC 6793)** (`ironbgpd/src/outbound.rs`)
 `route_to_attributes` accepts `peer_four_byte: bool`. When `false`,
 `AsPath::downgrade_for_two_byte_peer()` substitutes 4-byte ASNs with AS_TRANS (23456) in the
 wire AS_PATH and appends AS4_PATH (type 17, flags 0xC0 optional+transitive) last per RFC 6793
@@ -4601,27 +4601,27 @@ wire AS_PATH and appends AS4_PATH (type 17, flags 0xC0 optional+transitive) last
 `as4_path_is_last_attribute_for_two_byte_peer`,
 `all_four_byte_asns_to_two_byte_peer_full_trans_substitution`.
 
-### [pathvectord] RFC 4271 correctness audit — fixes (C, D, F, G, K)
+### [ironbgpd] RFC 4271 correctness audit — fixes (C, D, F, G, K)
 
-**C — NEXT_HOP validation** (`pathvectord/src/daemon.rs`)
+**C — NEXT_HOP validation** (`ironbgpd/src/daemon.rs`)
 `is_valid_next_hop_v4` rejects 0.0.0.0, loopback, multicast (224.0.0.0/4), and broadcast.
 Own-address check deferred (FIB oracle reachability gates this anyway).
 Tests: `test_invalid_next_hop_*` (3) + `test_valid_next_hop_is_accepted`.
 
-**D — BGP Identifier validation** (`pathvector-session/src/fsm/mod.rs`)
+**D — BGP Identifier validation** (`ironbgp-session/src/fsm/mod.rs`)
 `validate_open` rejects loopback, multicast, and broadcast BGP IDs in addition to 0.0.0.0.
 Tests: `test_multicast_bgp_id_rejected`, `test_broadcast_bgp_id_rejected`.
 
-**F — ORIGINATOR_ID and CLUSTER_LIST stripping for eBGP** (`pathvectord/src/outbound.rs`)
+**F — ORIGINATOR_ID and CLUSTER_LIST stripping for eBGP** (`ironbgpd/src/outbound.rs`)
 `route_to_attributes` strips both when `peer_type == External` (RFC 4456 §8 MUST).
 Tests: `test_route_to_attributes_ebgp_strips_originator_id_and_cluster_list`,
 `test_route_to_attributes_ibgp_preserves_rr_attributes`.
 
-**G — MED stripping for eBGP** (`pathvectord/src/outbound.rs`)
+**G — MED stripping for eBGP** (`ironbgpd/src/outbound.rs`)
 `route_to_attributes` strips MED when `peer_type == External` (RFC 4271 §5.1.4 SHOULD NOT).
 Tests: `test_route_to_attributes_ebgp_strips_med`, `test_route_to_attributes_ibgp_preserves_med`.
 
-**K — IPv6 routes gated on Multi-Protocol capability** (`pathvectord/src/daemon.rs`)
+**K — IPv6 routes gated on Multi-Protocol capability** (`ironbgpd/src/daemon.rs`)
 `on_established` gates IPv6 full-table dump and `propagate_to_all_peers_v6` on
 `peer_capabilities.contains(MultiProtocol(IPV6_UNICAST))`.
 Tests: `test_ipv6_route_not_propagated_to_non_ipv6_capable_peer`,
@@ -4634,16 +4634,16 @@ calls in production code are true invariants protected by prior validation guard
 ### [cross-cutting] Test coverage expansion (98.0% workspace)
 
 Workspace unit test count increased from ~320 to 376. Key additions:
-- `pathvectord/src/fib.rs`: `FibWrite` trait + `MockFibWriter`, `FibManager::new()` spawn
+- `ironbgpd/src/fib.rs`: `FibWrite` trait + `MockFibWriter`, `FibManager::new()` spawn
   loop, `DaemonOracle` V6WithLinkLocal branch, V6 error path via `failing_v6()`
-- `pathvectord/src/grpc.rs`: `route_v6_to_proto` V4/V6WithLinkLocal/aggregator branches,
+- `ironbgpd/src/grpc.rs`: `route_v6_to_proto` V4/V6WithLinkLocal/aggregator branches,
   `parse_nlri_v6` error, `originate_route_v6` Incomplete origin, peer-filter mismatch branches
-- `pathvectord/src/outbound.rs`: `propagate_prefix`/`_v6` split-horizon and iBGP filtered
+- `ironbgpd/src/outbound.rs`: `propagate_prefix`/`_v6` split-horizon and iBGP filtered
   paths, batch-overflow flush tests (fixed 1 000 → 1 500 NLRI threshold), `AtomicAggregate`
   and `AS4_PATH` v6 attr tests
-- `pathvector-sys/src/fib/stub.rs`: UFCS tests for all four `FibWrite` trait impl bodies
+- `ironbgp-sys/src/fib/stub.rs`: UFCS tests for all four `FibWrite` trait impl bodies
 
-### [pathvectord] macOS interop fix — DaemonOracle gated on Linux
+### [ironbgpd] macOS interop fix — DaemonOracle gated on Linux
 
 `KernelFib` on macOS is a no-op stub with an always-empty `FibSnapshot`. Without this fix
 `DaemonOracle` marked every peer-learned next-hop unreachable, so `select_best_with_oracle`
@@ -4657,7 +4657,7 @@ non-Linux the default `AlwaysReachable` oracle remains in place. No behavioural 
 
 ## 2026-06-15
 
-### [pathvector-rib, pathvectord] DaemonOracle wired into best-path selection (Gap 2)
+### [ironbgp-rib, ironbgpd] DaemonOracle wired into best-path selection (Gap 2)
 `DaemonOracle` (wrapping `KernelOracle` → live `FibSnapshot`) is now the oracle used for
 all LocRib operations. `DaemonState` holds `oracle_v4/v6: Arc<dyn NextHopOracle + Send + Sync>`,
 initialized to `AlwaysReachable` and replaced by `set_oracles()` in `run_with()` before the
@@ -4666,7 +4666,7 @@ receive `Arc::clone(&self.oracle_v4/v6)`. `select_best_with_oracle` filters unre
 next-hops (step 1) and uses `igp_metric` for the step-8 tiebreaker. RFC 4271 §9.1 steps 1
 and 8 are fully live at runtime.
 
-### [pathvector-sys, pathvectord] Stale BGP route cleanup on restart (Gap 4)
+### [ironbgp-sys, ironbgpd] Stale BGP route cleanup on restart (Gap 4)
 `KernelFib::stale_bgp_routes()` dumps all `RTPROT_BGP` routes from the kernel table at daemon
 startup. `withdraw_stale_bgp_routes` (extracted `pub(crate) async fn` in `daemon.rs`) iterates
 the results and issues `RTM_DELROUTE` via `FibWriter` before the BGP event loop begins. At
@@ -4675,14 +4675,14 @@ convergence signaling is needed. Matches BIRD's `krt` protocol startup behaviour
 unit tests cover the empty-list no-op and absent-route (ESRCH-suppressed) paths; full
 integration coverage deferred to Gap 8 e2e test.
 
-### [pathvector-sys, pathvectord] BGP route feedback loop fix (Gaps 3 & 7 follow-up)
+### [ironbgp-sys, ironbgpd] BGP route feedback loop fix (Gaps 3 & 7 follow-up)
 `RTPROT_BGP` routes excluded from `FibSnapshot` (`parse_v4`/`parse_v6` return `None` for BGP
 protocol). `apply_new`/`apply_del` return `bool`; `change_tx` fires only on actual snapshot
 changes. `fib_change_rx` wired into `run_event_loop` via `watch::Receiver<()>`. `on_fib_change`
 on `DaemonState` calls `recompute_all` over both RIBs, pushes diffs to `FibManager`, propagates
 changed prefixes to peers. Completes the IGP-change → BGP-reconvergence path.
 
-### [pathvector-rib, pathvectord] LocRib pure data structure + recompute_all (Gaps 2 & 3)
+### [ironbgp-rib, ironbgpd] LocRib pure data structure + recompute_all (Gaps 2 & 3)
 `LocRib` oracle parameter removed from construction; `recompute_best` now takes
 `oracle: &dyn NextHopOracle` directly. `recompute_all` iterates all candidates, snapshots
 before/after, returns only actual `BestPathChange` entries. `rib_recompute_all_v4/v6` wrappers
@@ -4694,14 +4694,14 @@ on `DaemonState` handle the `Arc::clone` indirection.
 BIRD 2 interoperability is fully implemented. `e2e/Dockerfile.bird`, `e2e/fixtures/bird.conf`,
 and `BirdHarness` in `e2e/src/lib.rs` are all in place. Eight e2e tests pass against BIRD:
 
-- `bird_static_route_appears_in_pathvectord_rib`
-- `bird_multiple_static_routes_appear_in_pathvectord_rib`
-- `pathvectord_originated_route_reaches_bird`
-- `pathvectord_ebgp_next_hop_is_session_local_addr_not_router_id`
+- `bird_static_route_appears_in_ironbgpd_rib`
+- `bird_multiple_static_routes_appear_in_ironbgpd_rib`
+- `ironbgpd_originated_route_reaches_bird`
+- `ironbgpd_ebgp_next_hop_is_session_local_addr_not_router_id`
 - `bird_route_has_correct_peer_address`
 - (additional session + route lifecycle tests)
 
-This work also surfaced and fixed RFC 4271 §5.1.3 bug: pathvectord was advertising the
+This work also surfaced and fixed RFC 4271 §5.1.3 bug: ironbgpd was advertising the
 BGP router ID (`bgp_id`) as the eBGP NEXT_HOP instead of the TCP session's local interface
 address. BIRD rejected the routes; GoBGP silently accepted them. Fix: the TCP
 `local_addr()` is now threaded through `Session<T>` → `SessionInfo` → `on_established`
@@ -4711,7 +4711,7 @@ address. BIRD rejected the routes; GoBGP silently accepted them. Fix: the TCP
 FRR interoperability is fully implemented. 8 tests pass across `frr_session.rs` and
 `frr_routes.rs` (session, peer state, list_peers, route inbound, multiple routes,
 route outbound, NEXT_HOP §5.1.3, peer address attribution). FRR confirmed that
-pathvectord's NEXT_HOP rewrite is correct end-to-end with a second strict peer.
+ironbgpd's NEXT_HOP rewrite is correct end-to-end with a second strict peer.
 
 **FRR config gotchas (recorded for future test work):**
 - `no bgp network import-check`: FRR 8.x will not advertise `network` statements
@@ -4727,8 +4727,8 @@ pathvectord's NEXT_HOP rewrite is correct end-to-end with a second strict peer.
   container CMD must keep PID 1 alive (`|| sleep infinity`) to prevent Docker
   from killing the daemons when the init script exits.
 
-### [pathvector-rib] Criterion benchmark suite
-`pathvector-rib` has three criterion benchmark groups (`select_best`, `loc_rib_insert`,
+### [ironbgp-rib] Criterion benchmark suite
+`ironbgp-rib` has three criterion benchmark groups (`select_best`, `loc_rib_insert`,
 `outbound_pipeline`). Baseline on M2 Max:
 
 | Benchmark | Small | Medium | Large |
@@ -4738,11 +4738,11 @@ pathvectord's NEXT_HOP rewrite is correct end-to-end with a second strict peer.
 | `outbound_pipeline` (minimal) | 242 ns (1 peer) | 1.61 µs (10) | 8.59 µs (50) |
 | `outbound_pipeline` (dense) | 387 ns (1 peer) | 2.64 µs (10) | 14.4 µs (50) |
 
-Run with `cargo bench -p pathvector-rib`. HTML reports in `target/criterion/`.
+Run with `cargo bench -p ironbgp-rib`. HTML reports in `target/criterion/`.
 
-### [pathvector-rib] Route reflector support (RFC 4456)
+### [ironbgp-rib] Route reflector support (RFC 4456)
 Full RFC 4456 route reflector implementation:
-- `ORIGINATOR_ID` (type 9) and `CLUSTER_LIST` (type 10) codec in `pathvector-session`
+- `ORIGINATOR_ID` (type 9) and `CLUSTER_LIST` (type 10) codec in `ironbgp-session`
 - `Route<A>` carries both fields through the RIB
 - `is_rr_client = true` in peer config + optional `cluster_id` in daemon config
 - Inbound: loop detection, ORIGINATOR_ID set on first reflection, CLUSTER_LIST prepend
@@ -4750,20 +4750,20 @@ Full RFC 4456 route reflector implementation:
 - Split-horizon: client→client, client↔non-client reflect; non-client→non-client blocked
 - 6 new unit tests covering all split-horizon cases and attribute encoding
 
-### [pathvectord / pathvector-sys] FIB integration — IPv6 write path
+### [ironbgpd / ironbgp-sys] FIB integration — IPv6 write path
 `FibWriter` has `install_v6` / `withdraw_v6`. `FibManager` has `apply_v6`.
 `handle_update` returns `(Vec<BestPathChange<Ipv4Addr>>, Vec<BestPathChange<Ipv6Addr>>)`
 and dispatches both families; `on_terminated` and `originate_routes_v6` likewise.
 
-### [pathvectord / pathvector-sys] FIB — RTM_DELROUTE ESRCH silenced
+### [ironbgpd / ironbgp-sys] FIB — RTM_DELROUTE ESRCH silenced
 `withdraw_route_v4` and `withdraw_route_v6` both treat `NetlinkError` with code `-3`
 (ESRCH) as `Ok(())`.
 
-### [pathvectord / pathvector-sys] FIB — fib_table and fib_metric configurable
+### [ironbgpd / ironbgp-sys] FIB — fib_table and fib_metric configurable
 `DaemonConfig` has `fib_table: u32` (default 254) and `fib_metric: u32` (default 20);
 both are threaded through to `FibWriter::new` and `KernelFib::new`.
 
-### [pathvectord] FIB integration — unit tests for FibManager
+### [ironbgpd] FIB integration — unit tests for FibManager
 10 unit tests cover `apply_v4` (announced/withdrawn/unchanged/no-next-hop), `apply_v6`
 (announced/withdrawn/unchanged), and all three `DaemonOracle` `NextHop` variants.
 Tests use `FibManager::from_sender` (module-private) to construct without spawning.
@@ -4772,7 +4772,7 @@ Tests use `FibManager::from_sender` (module-private) to construct without spawni
 
 ## 2026-06-13
 
-### [pathvector-session] MD5 authentication (RFC 2385)
+### [ironbgp-session] MD5 authentication (RFC 2385)
 `md5_password: Option<String>` TOML field → `SessionConfig` → `apply_tcp_md5sig`
 (Linux `setsockopt TCP_MD5SIG`) on the outbound `TcpSocket` before `connect()` and on
 the BGP listener socket after `bind()`. No-op with `warn!` on non-Linux (macOS dev).
@@ -4780,9 +4780,9 @@ IPv6 peer MD5 deferred.
 
 ### [docs] MD5 interop and testing documentation
 Added MD5 interop recipe to `LOCAL_INTEROP.md` and refreshed `TESTING.md` with MD5
-safety section, `pathvector-sys` proptest table, and full 41-test e2e scenario table.
+safety section, `ironbgp-sys` proptest table, and full 41-test e2e scenario table.
 
-### [pathvectord] on_route_update / set_import_default RouteEvents emission
+### [ironbgpd] on_route_update / set_import_default RouteEvents emission
 Routes that change best-path during `on_route_update` or `set_import_default` now emit
 `RouteEvent`s to the broadcast channel so the dashboard and watch subscribers see live
 updates without a reconnect.
@@ -4791,7 +4791,7 @@ updates without a reconnect.
 
 ## 2026-06-12
 
-### [pathvectord] IPv6 RIB — dual-stack
+### [ironbgpd] IPv6 RIB — dual-stack
 Full dual-stack BGP. Inbound: parallel `LocRib<Ipv6Addr>` / `AdjRibIn<Ipv6Addr>`
 tables in `DaemonState`; `handle_update` routes `AfiSafi::IPV6_UNICAST`
 MP_REACH_NLRI and MP_UNREACH_NLRI to them; `sync_received` counts both AFIs;
@@ -4810,7 +4810,7 @@ Tests: 10 new unit tests covering announce, withdraw, AdjRibIn storage, mixed
 v4+v6 UPDATE, eBGP next-hop rewrite, eBGP suppression without `local_ipv6`,
 withdraw-on-disappear, full-table dump on Established, end-to-end propagation.
 
-### [pathvectord] IPv6 import policy (RFC 8212 parity)
+### [ironbgpd] IPv6 import policy (RFC 8212 parity)
 `import_policies_v6: HashMap<Ipv4Addr, Policy<Route<Ipv6Addr>>>` added to
 `DaemonState`, initialized with the same `DefaultAction` as `import_policies`
 (Reject for eBGP, Accept for iBGP per RFC 8212). `handle_update` applies BLACKHOLE
@@ -4821,16 +4821,16 @@ rejected and stored in AdjRibIn for soft-reconfig.
 ### [e2e] IPv6 interoperability (GoBGP)
 Three new e2e tests confirm the full IPv6 wire path against GoBGP 4.6.0:
 - `routes.rs::announced_v6_route_appears_in_rib` — GoBGP announces `2001:db8::/32` via
-  MP_REACH_NLRI; pathvectord installs it; `get_best_route` returns it with correct attributes
+  MP_REACH_NLRI; ironbgpd installs it; `get_best_route` returns it with correct attributes
 - `routes.rs::withdrawn_v6_route_removed_from_rib` — GoBGP withdraws via MP_UNREACH_NLRI;
-  pathvectord removes it from LocRib_v6
-- `outbound.rs::originated_v6_route_propagates_to_gobgp` — pathvectord originates
+  ironbgpd removes it from LocRib_v6
+- `outbound.rs::originated_v6_route_propagates_to_gobgp` — ironbgpd originates
   `2001:db8:1::/48`; GoBGP receives it via MP_REACH_NLRI with NEXT_HOP = `2001:db8::2`
   (eBGP rewrite from `local_ipv6`)
 Also fixed: `get_best_route` gRPC handler now queries `loc_rib_v6` for IPv6 prefixes;
 `originate_route`/`originate_routes` dispatch to `originate_route_v6` for IPv6 prefixes.
 
-### [pathvectord] Split main.rs into daemon.rs + outbound.rs
+### [ironbgpd] Split main.rs into daemon.rs + outbound.rs
 The 5865-line file was split into three modules:
 - `src/main.rs` (31 lines) — binary entry point only
 - `src/daemon.rs` (5240 lines) — `DaemonState`, `RibSnapshot`, `handle_update`,
@@ -4839,30 +4839,30 @@ The 5865-line file was split into three modules:
   `flush_updates*`, `route_*_to_attributes*`) + their unit and property tests
 All 214 unit tests pass; `cargo clippy -D warnings` is clean.
 
-### [pathvector-rib / pathvectord] RibView seam
-`pathvector-rib` now exports a `RibView<A>` trait with a single
+### [ironbgp-rib / ironbgpd] RibView seam
+`ironbgp-rib` now exports a `RibView<A>` trait with a single
 `best(&self, nlri) -> Option<&Route<A>>` method. `LocRib<A>` implements it.
-`propagate_prefix` in `pathvectord` is now generic over `impl RibView<Ipv4Addr>` instead
+`propagate_prefix` in `ironbgpd` is now generic over `impl RibView<Ipv4Addr>` instead
 of taking `&LocRib<Ipv4Addr>` directly. A `StubRibView(Option<Route<Ipv4Addr>>)` test
-double in `pathvectord`'s test module (3 tests) demonstrates that the Update-Send Process
+double in `ironbgpd`'s test module (3 tests) demonstrates that the Update-Send Process
 can be driven with injected best routes — no RIB construction or peer setup required.
 
-### [pathvector-rib / pathvectord] Outbound NLRI batching proptest coverage
+### [ironbgp-rib / ironbgpd] Outbound NLRI batching proptest coverage
 Four proptests covering `flush_updates` (IPv4) and `flush_updates_v6` (IPv6) in
 `outbound::prop_tests`:
 `prop_flush_updates_no_message_exceeds_max_len`, `prop_flush_updates_all_announces_sent`,
 `prop_flush_updates_all_withdrawals_sent`, `prop_flush_updates_v6_no_message_exceeds_max_len`.
 
-### [pathvector-client] Streaming mock clients
+### [ironbgp-client] Streaming mock clients
 `MockDaemonClient::peer/route_events` queues implemented; `watch_routes` and `watch_peers`
 return configurable event streams for test use. `BoxStream<T>` type alias exported from
-`pathvector-client`.
+`ironbgp-client`.
 
 ---
 
 ## 2026-06-11
 
-### [pathvector] Dashboard — replace polling with streaming
+### [ironbgp] Dashboard — replace polling with streaming
 `run_dashboard` now subscribes to `WatchPeers` and `WatchRoutes` streaming RPCs before
 entering raw mode. A `spawn_blocking` thread bridges crossterm's blocking keyboard poll
 into the async `tokio::select!` loop alongside `peer_stream.next()` and
@@ -4871,7 +4871,7 @@ pure state-mutation methods that upsert / remove entries in-place. The status ba
 `● Live` (green) instead of a stale timestamp; connection errors replace the live
 indicator with the error string. `MockDaemonClient` grows `watch_routes`/`watch_peers`
 impls returning empty streams. 15 unit tests cover all event variants and error paths.
-`BoxStream<T>` type alias exported from `pathvector-client` allows naming the stream type
+`BoxStream<T>` type alias exported from `ironbgp-client` allows naming the stream type
 in bindings, struct fields, and `dyn` contexts. `DaemonClient` trait extended with
 `watch_routes` and `watch_peers`.
 
@@ -4880,16 +4880,16 @@ failures (one from each stream) overwrites the first error. In practice both str
 together ("daemon down") so the second message is equally informative. Fix requires UI
 layout decision; deferred.
 
-### [pathvectord] Connection collision detection
+### [ironbgpd] Connection collision detection
 `FsmInput::CollisionDetected` resets the FSM to Active without emitting
 `SessionTerminated` (no RIB churn). The transport layer compares `local_bgp_id` vs
 `peer_bgp_id` (from the stored peer OPEN) and either adopts the incoming stream or drops
-it. `pathvectord` spawns a `TcpListener` on `bgp_port` (default 179, configurable) and
+it. `ironbgpd` spawns a `TcpListener` on `bgp_port` (default 179, configurable) and
 routes accepted connections to per-peer sessions via `SessionCommand::IncomingConnection`.
 Tests: `test_collision_detected_in_open_sent/open_confirm_resets_to_active`,
 `test_collision_local_wins_adopts_incoming`, `test_collision_peer_wins_keeps_outbound`.
 
-### [pathvectord] RibSnapshot split — eliminate gRPC/event-loop read contention
+### [ironbgpd] RibSnapshot split — eliminate gRPC/event-loop read contention
 `DaemonState` now holds `rib: Arc<RibSnapshot>`. gRPC handlers call `snapshot()` to clone
 the `Arc` (O(1) atomic increment) and release the outer lock before iterating. The event
 loop mutates via `Arc::make_mut` — zero-cost when refcount is 1, copy-on-write only when
@@ -4910,7 +4910,7 @@ peer-learned routes, and no-op withdrawal of unknown prefix.
 
 ## 2026-06-10
 
-### [pathvector-session] RFC 7606 — Revised UPDATE error handling
+### [ironbgp-session] RFC 7606 — Revised UPDATE error handling
 `UpdateDecodeOutcome::Partial` replaces the flat `Err(CodecError)` path for
 per-attribute errors. `BgpMessage::MalformedUpdate` carries the cleaned UPDATE
 plus per-attribute `AttributeDecodeError` entries. The transport layer applies
@@ -4923,17 +4923,17 @@ decoded MP_REACH_NLRI prefixes into proper withdrawals. The session stays up in
 all cases; malformed-attribute events are `tracing::warn!`-logged with type code,
 detail, and RFC 7606 policy. See RFC_REQUIREMENTS.md §RFC 7606 for full coverage.
 
-### [pathvector-session] ROUTE-REFRESH receive guard
+### [ironbgp-session] ROUTE-REFRESH receive guard
 ROUTE-REFRESH received in `Established` is now gated on capability negotiation.
 If both sides advertised `RouteRefresh` during OPEN, the message is accepted
 (session stays up; full re-advertisement is deferred as a future item).
 If not negotiated, the FSM sends FSM Error subcode 3 and tears down the
-session. The send direction is a no-op because pathvector never initiates
+session. The send direction is a no-op because ironbgp never initiates
 ROUTE-REFRESH today.
 Tests: `test_route_refresh_with_capability_is_accepted`,
 `test_route_refresh_without_capability_sends_fsm_error_subcode_3`.
 
-### [pathvector-session] FSM error subcodes 1/2/3
+### [ironbgp-session] FSM error subcodes 1/2/3
 Added `FsmErrorOpenSent`, `FsmErrorOpenConfirm`, `FsmErrorEstablished` variants
 to `NotificationError` (wire: code 5, subcodes 1/2/3). The three `_ => vec![]`
 wildcards in `on_open_sent`, `on_open_confirm`, and `on_established` now each
@@ -4943,7 +4943,7 @@ Tests: `test_unexpected_message_in_open_sent_sends_fsm_error_subcode_1`,
 `test_unexpected_message_in_open_confirm_sends_fsm_error_subcode_2`,
 `test_unexpected_message_in_established_sends_fsm_error_subcode_3`.
 
-### [pathvector-session] RFC 8654 Extended Message
+### [ironbgp-session] RFC 8654 Extended Message
 `BgpCodec` is now stateful; `set_extended_message(true)` raises the frame limit to
 65535 bytes after both peers negotiate `Capability::ExtendedMessage` (code 6).
 `MAX_LEN`/`MAX_LEN_EXTENDED` are the single source of truth shared between the
@@ -4952,37 +4952,37 @@ limit control. Two proptests cover large-message roundtrip and rejection without
 negotiation. The transport `execute` loop calls `set_extended_message` in the
 `SessionEstablished` arm.
 
-### [pathvector-session] RFC 6286 AS-wide unique BGP ID
+### [ironbgp-session] RFC 6286 AS-wide unique BGP ID
 `validate_open` rejects iBGP peers that present the same BGP ID as the local speaker
 with `NOTIFICATION(BadBgpIdentifier)`; eBGP peers are exempt per the RFC. Two unit
 tests cover the accept/reject paths.
 
-### [pathvector-session] RFC 5492 Unsupported Capability
+### [ironbgp-session] RFC 5492 Unsupported Capability
 `required_capabilities: Vec<Capability>` added to `FsmConfig`/`SessionConfig`.
 `validate_open` emits `NOTIFICATION(UnsupportedCapability)` with capability codes
 encoded in the data field when a required capability is absent. Retry after stripping
 rejected capabilities is deferred.
 
-### [pathvectord] BLACKHOLE community discard action (RFC 7999)
+### [ironbgpd] BLACKHOLE community discard action (RFC 7999)
 `handle_update` now checks `raw.communities.iter().any(|c| c.is_blackhole())` before
 the import-policy step. BLACKHOLE-tagged routes are stored in `AdjRibIn`
 (soft-reconfig visibility) but never installed in `LocRib` or advertised outbound.
 Three unit tests cover: not-installed, stored-in-AdjRibIn, and non-BLACKHOLE routes
 unaffected.
 
-### [pathvector-client] Route origination API
+### [ironbgp-client] Route origination API
 `originate_route`, `originate_routes`, `withdraw_originated_route`,
 `withdraw_originated_routes`, `list_originated_routes` added to `DaemonClient` trait
-and implemented on `PathvectorClient`. `OriginateRouteParams` domain type in
+and implemented on `IronbgpClient`. `OriginateRouteParams` domain type in
 `types.rs`; `From` impl in `convert.rs`.
 
-### [pathvector-client] Streaming watch RPCs
-`watch_routes(peer: Option<&str>)` and `watch_peers()` as methods on `PathvectorClient`
+### [ironbgp-client] Streaming watch RPCs
+`watch_routes(peer: Option<&str>)` and `watch_peers()` as methods on `IronbgpClient`
 returning `impl Stream<Item = Result<RouteEvent/PeerEvent, ClientError>>`. Not included
 in `DaemonClient` trait (stream types are too complex to mock generically).
 `RouteEvent`, `RouteEventType`, `PeerEvent`, `PeerEventType` domain types added.
 
-### [pathvector-client] Route.peer_address Optional
+### [ironbgp-client] Route.peer_address Optional
 Changed from `IpAddr` to `Option<IpAddr>`; `None` means locally originated route.
 `convert.rs` maps proto `"local"` string → `None`; output rendering shows `"local"` for
 CLI/dashboard.
@@ -4993,8 +4993,8 @@ grpc origination handlers, watch stream deadlock fix (drop sender before polling
 lib.rs watch conversion closures, transport retry/ExtendedMessage/MpReachNlri paths.
 All clippy `-D warnings` errors resolved.
 
-### [pathvectord] Route origination gRPC service and streaming RPCs
-`OriginationService` is live on `pathvectord` with five RPCs: `OriginateRoute`,
+### [ironbgpd] Route origination gRPC service and streaming RPCs
+`OriginationService` is live on `ironbgpd` with five RPCs: `OriginateRoute`,
 `OriginateRoutes` (batch), `WithdrawOriginatedRoute`, `WithdrawOriginatedRoutes` (batch),
 and `ListOriginatedRoutes`. Routes are injected directly into `LocRib` under the synthetic
 `LOCAL_ORIGIN_PEER` (`0.0.0.0`) key, bypassing import policy; export policy still applies
@@ -5010,13 +5010,13 @@ capacity 1024; slow subscribers receive `RecvError::Lagged` and must reconnect.
 
 ## 2026-06-09
 
-### [pathvectord] Advertise MultiProtocol(IPv4_UNICAST) capability
+### [ironbgpd] Advertise MultiProtocol(IPv4_UNICAST) capability
 Added `Capability::MultiProtocol(AfiSafi::IPV4_UNICAST)` to the session config.
 Brings the OPEN into RFC 4760 compliance and causes GoBGP to send IPv4 routes via
 MP_REACH_NLRI, exercising the MP code path against a real peer for the first time.
 Also the mandatory first step before advertising IPv6 capability.
 
-### [pathvectord] Soft reconfiguration → export propagation
+### [ironbgpd] Soft reconfiguration → export propagation
 Added `DaemonState::set_import_default` and `set_export_default` methods that update the
 relevant policy, call `reapply_import_policy`, and immediately propagate any Loc-RIB
 changes to all established peers via `propagate_prefix`. Exposed as `SetImportDefault` /
@@ -5025,25 +5025,25 @@ confirm the full chain (`e2e/tests/policy.rs`:
 `soft_reconfig_import_accept_installs_route`,
 `soft_reconfig_export_accept_propagates_to_sink`).
 
-### [pathvector] CLI tool (pathvector crate)
-Implemented as `pathvector/` workspace member. Subcommands: `peer list`, `peer get`,
+### [ironbgp] CLI tool (ironbgp crate)
+Implemented as `ironbgp/` workspace member. Subcommands: `peer list`, `peer get`,
 `route list [--peer]`, `route best`, `route candidates`, `policy set-import`,
 `policy set-export`, `route originate`, `route withdraw`, `route list-originated`,
 `watch routes [--peer]`, `watch peers`, and `dashboard` (live ratatui TUI). Global
-`--address` flag + `PATHVECTOR_ADDRESS` env var select the daemon endpoint. `watch routes`
+`--address` flag + `IRONBGP_ADDRESS` env var select the daemon endpoint. `watch routes`
 and `watch peers` stream events to stdout until Ctrl-C using `tokio::select!` on the
 stream and `tokio::signal::ctrl_c()`.
 
-### [pathvectord] gRPC management API
+### [ironbgpd] gRPC management API
 `PeerService`, `RibService`, and `PolicyService` are live. Proto schema at
-`proto/pathvector/v1/management.proto`. See DAEMON.md for the full operational guide
-and `grpcurl` examples; see CLI.md for the `pathvector` CLI reference.
+`proto/ironbgp/v1/management.proto`. See DAEMON.md for the full operational guide
+and `grpcurl` examples; see CLI.md for the `ironbgp` CLI reference.
 
 ### [e2e] End-to-end test suite (Phase 5)
-Both gobgpd and pathvectord run as Linux containers on an isolated Docker bridge network
+Both gobgpd and ironbgpd run as Linux containers on an isolated Docker bridge network
 per test. BGP (port 179) is container-to-container — the macOS Docker Desktop TCP proxy
-never touches it. Only pathvectord's gRPC port is mapped to the host for
-`PathvectorClient`.
+never touches it. Only ironbgpd's gRPC port is mapped to the host for
+`IronbgpClient`.
 
 20 tests passing across 4 files:
 - `routes.rs` (6), `session.rs` (6), `outbound.rs` (4), `policy.rs` (4)
@@ -5053,16 +5053,16 @@ Outbound advertisement tests: `TwoPeerHarness` in `e2e/src/lib.rs`; four tests i
 and management-API visibility.
 
 Import/export-policy reject tests (RFC 8212): `Harness::new_rfc8212()` configures
-pathvectord with no policy on the peer; `TwoPeerHarness::new_no_export_policy()`
+ironbgpd with no policy on the peer; `TwoPeerHarness::new_no_export_policy()`
 configures import-accept + no export. Four tests in `e2e/tests/policy.rs` prove both
 directions.
 
 ### [e2e] GitHub Actions e2e workflow
 Separate `e2e` job in `.github/workflows/ci.yml` on `ubuntu-latest` (Docker
 pre-installed). Uses `docker/setup-buildx-action` + `docker/build-push-action` with
-`type=gha` layer caching (separate scopes for `gobgpd` and `pathvectord` images).
+`type=gha` layer caching (separate scopes for `gobgpd` and `ironbgpd` images).
 GoBGP image is a cache hit on repeat runs. `test` and `msrv` jobs now pass
-`--exclude pathvector-e2e` so the crate is not exercised without its required images.
+`--exclude ironbgp-e2e` so the crate is not exercised without its required images.
 A `.githooks/pre-push` hook (installed via `just install-hooks`) runs `just e2e`
 locally before each push.
 
@@ -5075,14 +5075,14 @@ method). The session re-establishes and `on_established` performs a fresh full-t
 dump from a clean `AdjRibOut`, restoring a consistent peer view. Overflow is logged
 at `ERROR`.
 
-### [pathvectord] Docker image
-`e2e/Dockerfile.pathvectord` is a multi-stage build: `rust:1.88-slim-bookworm` builder
+### [ironbgpd] Docker image
+`e2e/Dockerfile.ironbgpd` is a multi-stage build: `rust:1.88-slim-bookworm` builder
 (with `protobuf-compiler`), `debian:bookworm-slim` runtime (with `netcat-openbsd` for
 HEALTHCHECK). Config file is bind-mounted at container start. gRPC port 51200 is
 exposed and mapped dynamically by testcontainers. Built via `just e2e-images`.
 
-### [pathvector-rib] best-path proptests (Phase 2)
-Step-by-step isolation proptests in `pathvector-rib/src/best_path.rs::prop_tests`:
+### [ironbgp-rib] best-path proptests (Phase 2)
+Step-by-step isolation proptests in `ironbgp-rib/src/best_path.rs::prop_tests`:
 - `prop_select_best_winner_has_highest_local_pref` — winner LP ≥ all others (step 2)
 - `prop_select_best_missing_local_pref_treated_as_100` — None → 100 default (step 2)
 - `prop_select_best_winner_has_shortest_as_path` — winner len ≤ all others (step 4)
@@ -5098,18 +5098,18 @@ Step-by-step isolation proptests in `pathvector-rib/src/best_path.rs::prop_tests
 
 ## 2026-06-08
 
-### [pathvectord] gRPC server reflection
+### [ironbgpd] gRPC server reflection
 `tonic-reflection` registered at startup. `grpcurl` now works without `--proto` flags;
 `grpcurl -plaintext localhost:50051 list` discovers all services at runtime.
 
-### [pathvectord] IPv4 MP_REACH_NLRI / MP_UNREACH_NLRI handling
+### [ironbgpd] IPv4 MP_REACH_NLRI / MP_UNREACH_NLRI handling
 `handle_update` now processes `MP_UNREACH_NLRI` and `MP_REACH_NLRI` attributes for
 AFI/SAFI=IPv4 unicast. Peers that send IPv4 withdrawals or announcements via the
 multiprotocol attributes instead of the traditional fields are handled correctly.
 Non-IPv4 AFI/SAFIs are logged at DEBUG and skipped.
 
-### [pathvector-client] Self-contained gRPC client library
-`PathvectorClient::connect(addr)` — lazy channel construction; no async required.
+### [ironbgp-client] Self-contained gRPC client library
+`IronbgpClient::connect(addr)` — lazy channel construction; no async required.
 `list_peers()`, `get_peer(addr)`, `get_best_route(prefix)`, `list_routes(peer_filter)`,
 `list_candidates(prefix)`. `TryFrom` conversion layer with explicit error variants:
 `InvalidAddress`, `UnknownEnumValue`, `BadExtendedCommunityLen`. Three error types:
@@ -5125,7 +5125,7 @@ Download of relevant RFCs, requirement extraction, and compliance checking again
 module. `RFC_REQUIREMENTS.md` tracks every implemented RFC, its requirements, owning
 module, implementation status, and verified-by test citations.
 
-### [pathvector-session] Message codec and FSM
+### [ironbgp-session] Message codec and FSM
 - Message codec: OPEN, UPDATE, KEEPALIVE, NOTIFICATION, ROUTE-REFRESH
 - NLRI parser: variable-length prefix encoding for IPv4 and IPv6
 - MP_REACH_NLRI / MP_UNREACH_NLRI for multiprotocol routes
@@ -5141,33 +5141,33 @@ module, implementation status, and verified-by test citations.
   `loop` with a lowest-priority arm that writes outbound UPDATEs directly to the TCP
   framer inline; write failures return `TcpFailed` to the FSM for clean recovery.
 
-### [pathvector-session] Panic safety in build_session_info
+### [ironbgp-session] Panic safety in build_session_info
 `build_session_info` now returns `Option<SessionInfo>`. The `on_open_confirm`
 Keepalive arm uses `let...else`: on `None` it logs `tracing::error!`, resets the FSM
 to Idle, and returns `[StopHoldTimer, StopKeepaliveTimer, CloseTcpConnection]` — the
 same clean teardown as a normal failure, without panicking or leaving stale routes.
 Covered by `test_keepalive_in_open_confirm_with_missing_peer_open_resets_to_idle`.
 
-### [pathvector-session] Transport layer mocking via BgpTransport trait
+### [ironbgp-session] Transport layer mocking via BgpTransport trait
 `BgpTransport` is a public trait (RPITIT + `+ Send` bounds) in `transport/mod.rs`.
 `FramedBgpTransport` is the production impl wrapping `FramedRead`/`FramedWrite` over
 TCP. `Session<T: BgpTransport>` is generic; `spawn()` stays non-generic.
 `spawn_with<T: BgpTransport>` injects a pre-built transport (ungated — no
 `#[cfg(test)]`) so production integrations can supply their own I/O layer.
 
-### [pathvector-session] Hold timer expiry — active FSM enforcement
+### [ironbgp-session] Hold timer expiry — active FSM enforcement
 The hold timer is fully implemented and wired. `wait_for_input` fires
 `HoldTimerExpired` when `hold_deadline` elapses; `on_established` sends
 `NOTIFICATION(HoldTimerExpired)`, stops timers, closes TCP, and emits
 `SessionTerminated`. KEEPALIVE and UPDATE receipt call `reset_hold_if_active()`.
 
-### [pathvector-session] Codec proptests (Phase 1)
+### [ironbgp-session] Codec proptests (Phase 1)
 All four message types (OPEN, UPDATE, NOTIFICATION, KEEPALIVE, ROUTE-REFRESH) have
 round-trip proptests at both the `BgpMessage::encode/decode` layer and the `BgpCodec`
 framing layer. Full capabilities, path attributes, and all `NotificationError`
 sub-families are exercised. `prop_decode_never_panics` covers both layers.
 
-### [pathvector-policy] Policy semantics proptests (Phase 3)
+### [ironbgp-policy] Policy semantics proptests (Phase 3)
 - `prop_policy_evaluation_is_deterministic`: same route state evaluated twice always
   produces the same decision.
 - `prop_first_match_wins_accept_blocks_later_reject`: a route matched by term N
@@ -5175,7 +5175,7 @@ sub-families are exercised. `prop_decode_never_panics` covers both layers.
 Also covers 8 action invariants (PrependAsPath, Add/Remove/SetCommunities,
 SetLocalPref, AnyCondition, ActionSequence).
 
-### [pathvectord] TOML config, session spawning, RIB integration, structured logging
+### [ironbgpd] TOML config, session spawning, RIB integration, structured logging
 - TOML configuration: `local_as`, `bgp_id`, `hold_time`, per-peer `address`/`port`/`remote_as`
 - Session spawning: one `transport::spawn()` task per configured peer, events multiplexed
   into a single channel
@@ -5185,7 +5185,7 @@ SetLocalPref, AnyCondition, ActionSequence).
 - **GoBGP interoperability validated (2026-05-31)**
 - **Outbound advertisement path (2026-06-01)**
 
-### [pathvectord] Import policy + AdjRibIn + RFC 8212 defaults
+### [ironbgpd] Import policy + AdjRibIn + RFC 8212 defaults
 `handle_update` evaluates a `Policy<Route<Ipv4Addr>>` per route before `LocRib::insert`;
 routes that return `Reject` are dropped. Per-peer default action (`import_default =
 "accept"` / `"reject"`) is configurable in TOML; eBGP peers default to `"reject"` (RFC
@@ -5193,18 +5193,18 @@ routes that return `Reject` are dropped. Per-peer default action (`import_defaul
 at startup and wired through `handle_update`. `reapply_import_policy` re-evaluates all
 stored raw routes against a new policy.
 
-### [pathvectord] Panic safety in main event loop
+### [ironbgpd] Panic safety in main event loop
 All `expect()` calls in `run()` replaced with `let...else` + `tracing::error!` +
 `continue`. Unknown peer IPs now log an error and skip the event rather than panicking
 the daemon.
 
-### [pathvector-rib] Longest-prefix-match queries
+### [ironbgp-rib] Longest-prefix-match queries
 `LocRib::best` now uses `RouteMap<A, (PeerId, Route<A>)>` (routemap 0.1.2) instead of
 `HashMap`. `LocRib::longest_match(addr: A)` exposes O(log n) LPM for forwarding lookups.
 Exact-prefix queries (`best`, `best_peer`) use the new `RouteMap::get` added in
 routemap 0.1.2.
 
-### [pathvectord] Outbound advertisement path (full BGP speaker)
+### [ironbgpd] Outbound advertisement path (full BGP speaker)
 - `ExportDefault` config enum and per-peer `export_default` field
 - Per-peer export policies evaluated via `propagate_prefix` before `AdjRibOut` insertion
 - `prepare_outbound` applies eBGP attribute transforms: prepend local AS to `AS_PATH`,
@@ -5240,7 +5240,7 @@ Seed corpus pre-populates valid KEEPALIVE, OPEN, NOTIFICATION, UPDATE, and ROUTE
 examples. Both targets compile clean under nightly and ran ~3M executions / 16 seconds
 with zero panics on first smoke run.
 
-### [pathvectord] FIB integration — partial (KernelFib, FibWriter, FibManager, DaemonOracle)
+### [ironbgpd] FIB integration — partial (KernelFib, FibWriter, FibManager, DaemonOracle)
 `KernelFib` (passive FIB tracker), `KernelOracle`, `FibWriter`
 (`RTM_NEWROUTE` / `RTM_DELROUTE`), `DaemonOracle` (`NextHopOracle` impl),
 `FibManager` (async write queue). `BestPathChange<Ipv4Addr>` is dispatched from

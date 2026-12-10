@@ -1,7 +1,7 @@
 ## `just ci` runs the fuzz lockfile check and the e2e lint; `just stress-tests` added
 
 - `just ci` now also runs `fuzz-lockfile` (CI's "Fuzz lockfile is current" step) and
-  `lint-e2e` (CI's "Lint pathvector-e2e" step). A stale `pathvector-fuzz/Cargo.lock`
+  `lint-e2e` (CI's "Lint ironbgp-e2e" step). A stale `ironbgp-fuzz/Cargo.lock`
   previously passed `just ci` and failed CI. The recipe's comment no longer claims
   "green here = green on push"; it names the jobs it covers and the ones it leaves out
   (e2e, fuzz smoke, coverage).

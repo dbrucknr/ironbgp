@@ -16,7 +16,7 @@ probe stream and the router's gNMI telemetry.
             ▲ tails run/sent.log, run/recv.log  │
             │ (bind mount of source and sink)  grafana  127.0.0.1:3000 (anonymous, read-only)
 
- burst.py (on the host) ── pathvector client ──► speaker gRPC :51200   (block / unblock)
+ burst.py (on the host) ── ironbgp client ──► speaker gRPC :51200   (block / unblock)
                         └─ POST /mark ─────────► probe exporter        (when each RPC was asked for)
 ```
 

@@ -1,6 +1,6 @@
 # The flow model: stages, bounds and backpressure
 
-> **You'll need to know:** [How pathvector works](index.md), and the terms
+> **You'll need to know:** [How ironbgp works](index.md), and the terms
 > [session](../glossary.md#session), [UPDATE](../glossary.md#update),
 > [Adj-RIB-Out](../glossary.md#adj-rib-out), [KEEPALIVE](../glossary.md#keepalive)
 > and [controller](../glossary.md#controller).

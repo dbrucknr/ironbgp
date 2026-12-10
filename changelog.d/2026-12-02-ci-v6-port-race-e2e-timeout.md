@@ -1,4 +1,4 @@
-## 2026-12-02 (pathvectord tests, CI: IPv6 port race in supervision tests; e2e job time limit)
+## 2026-12-02 (ironbgpd tests, CI: IPv6 port race in supervision tests; e2e job time limit)
 
 Three supervision tests held a port on IPv6 by taking one the system had
 chosen free on IPv4 and binding `[::]` to the same number. Another test can
@@ -9,6 +9,6 @@ use` (`a_port_taken_before_the_daemon_binds_it_is_replaced`, MSRV job on
 IPv6 bind fails (`taken_dual_port`).
 
 The End-to-end (Docker) job's limit goes from 20 to 30 minutes. A change to
-`Cargo.lock` invalidates the cached dependency layer of the `pathvectord`
+`Cargo.lock` invalidates the cached dependency layer of the `ironbgpd`
 image, which then builds in about 11.5 minutes instead of 6; on #326 every
 e2e test passed, but the job was cancelled 31 seconds past the limit.

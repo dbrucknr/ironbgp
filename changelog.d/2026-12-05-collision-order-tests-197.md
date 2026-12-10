@@ -1,4 +1,4 @@
-## 2026-12-05 (pathvector-session: deterministic collision-order tests — issue #197)
+## 2026-12-05 (ironbgp-session: deterministic collision-order tests — issue #197)
 
 #365 made a staged collision candidate adoptable whether its OPEN is read
 before or after the primary connection fails (RFC 4271 §8.2.2, `OpenSent`,
@@ -13,8 +13,8 @@ OPEN; the OPEN-first test closes the primary only after the candidate was
 validated in `OpenSent`, and the failure-first test sends the candidate's OPEN
 only after the session reported `Active`. Neither waits for a fixed time.
 
-The crate gains a test-only `mutants` module, as `pathvector-rib` and
-`pathvectord` have. Three committed negative controls switch on
+The crate gains a test-only `mutants` module, as `ironbgp-rib` and
+`ironbgpd` have. Three committed negative controls switch on
 `CandidatePairedWithFailedPrimary` (the check before #365) or
 `CandidateNotAdoptedAfterPrimaryFails` and show the candidate is then closed
 with Cease / Connection Rejected instead of adopted.

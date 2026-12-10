@@ -1,4 +1,4 @@
-# pathvector task runner — install just with `cargo install just`
+# ironbgp task runner — install just with `cargo install just`
 # Usage: just <recipe>   |   just --list
 
 # cargo-fuzz hardcodes Command::new("cargo") — it never reads the CARGO env
