@@ -669,31 +669,37 @@ pub fn session_span(config: &SessionConfig) -> tracing::Span {
 }
 
 /// Whether sending `n` is the end of a session this side was asked to stop,
-/// or that stops in the ordinary course of things (a collision, a Hard Reset
-/// that wraps one of these), rather than an error or a limit.
+/// or that stops in the ordinary course of things (a collision), rather than
+/// an error or a limit. A Hard Reset is judged by the NOTIFICATION it carries
+/// (RFC 8538 §3.1: its data is that message's code, subcode and data).
 fn administrative(n: &NotificationMessage) -> bool {
-    matches!(
-        n.error,
+    match n.error {
+        NotificationError::Cease(CeaseError::HardReset) => match n.data.as_slice() {
+            [code, subcode, ..] => administrative(&NotificationMessage {
+                error: NotificationError::from_codes(*code, *subcode),
+                data: Vec::new(),
+            }),
+            _ => false,
+        },
         NotificationError::Cease(
             CeaseError::AdministrativeShutdown
-                | CeaseError::PeerDeconfigured
-                | CeaseError::AdministrativeReset
-                | CeaseError::OtherConfigurationChange
-                | CeaseError::ConnectionCollisionResolution
-                | CeaseError::HardReset
-        )
-    )
+            | CeaseError::PeerDeconfigured
+            | CeaseError::AdministrativeReset
+            | CeaseError::OtherConfigurationChange
+            | CeaseError::ConnectionCollisionResolution,
+        ) => true,
+        _ => false,
+    }
 }
 
 /// Logs a NOTIFICATION this side sends: INFO for an administrative Cease,
 /// WARN for everything else, which reports an error or a limit (ADR-079).
-fn log_notification_sent(peer: IpAddr, n: &NotificationMessage, state: crate::fsm::State) {
+fn log_notification_sent(peer: IpAddr, n: &NotificationMessage) {
     let (error_code, error_subcode) = n.error.codes();
     if administrative(n) {
         tracing::info!(
             target: SESSION_LOG_TARGET,
             %peer,
-            fsm_state = ?state,
             error_code,
             error_subcode,
             notification = format_args!("{}/{}", n.error.code_name(), n.error.subcode_name()),
@@ -703,7 +709,6 @@ fn log_notification_sent(peer: IpAddr, n: &NotificationMessage, state: crate::fs
         tracing::warn!(
             target: SESSION_LOG_TARGET,
             %peer,
-            fsm_state = ?state,
             error_code,
             error_subcode,
             notification = format_args!("{}/{}", n.error.code_name(), n.error.subcode_name()),
@@ -1386,7 +1391,7 @@ impl<T: BgpTransport> Session<T> {
             return true;
         };
         if let BgpMessage::Notification(n) = &msg {
-            log_notification_sent(self.config.peer_addr.ip(), n, self.fsm.state());
+            log_notification_sent(self.config.peer_addr.ip(), n);
         }
         let queued = link.out.queue(msg);
         if let Err(e) = &queued {

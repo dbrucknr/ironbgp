@@ -4793,9 +4793,10 @@ what peers and controllers send. The per-UPDATE summary (`daemon/route.rs`) and 
   kept stale for Graceful Restart with `restart_time`). INFO when the daemon was asked to
   stop the session (`operator_stop`), WARN for any other end: the session went down
   without anyone here asking.
-- `NOTIFICATION received`, WARN, and `NOTIFICATION sent`, WARN for an error or a limit and
-  INFO for an administrative Cease (subcodes 2, 3, 4, 6, 7 and 9), with `fsm_state` and the
-  same code fields. Written by the session task in every state, so a session that never
+- `NOTIFICATION received`, WARN, with `fsm_state`, and `NOTIFICATION sent`, WARN for an
+  error or a limit and INFO for an administrative Cease (subcodes 2, 3, 4, 6 and 7, or a
+  Hard Reset, subcode 9, that carries one of them: RFC 8538 §3.1), with the same code
+  fields. Written by the session task in every state, so a session that never
   reaches Established is reported too.
 
 The names come from RFC 4271 §4.5 ("If no appropriate Error Subcode is defined, then a zero
