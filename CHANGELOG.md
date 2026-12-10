@@ -1938,7 +1938,7 @@ private Member-AS number — toward peers it classifies as `External` (RFC
 5065 §4.1(c)), so the plain control peer's GoBGP config needs a matching
 `peer-as` or it rejects ironbgpd's OPEN with Bad Peer AS. Diagnosed via
 a temporary `RUST_LOG=debug` container env var before finding the real
-cause (not a ironbgpd bug — a test-harness config mismatch).
+cause (not an ironbgpd bug — a test-harness config mismatch).
 
 Real-teeth verified: disabled the `malformed_from_confed_member` check in
 `daemon/route.rs`, confirmed both new tests failed for the right reason,

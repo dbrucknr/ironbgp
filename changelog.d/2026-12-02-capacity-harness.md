@@ -7,7 +7,7 @@ to the receivers, bursts on the full table, a session reset with the other
 peer checked for disturbance, and (ironbgpd) restart and replay through
 `CompleteReplay`. Every verdict is read from the receivers' own tables; a
 count that does not reach its target, an unexpected session drop or low host
-memory fails the run. First results: a ironbgpd table dump that needs more
+memory fails the run. First results: an ironbgpd table dump that needs more
 than 256 UPDATEs resets the session (issue #281), which with 4,096-byte
 messages is any table above about 208,000 such routes.
 

@@ -122,7 +122,7 @@ A planned restart (`planned`, `planned-slow`) is ironbgpd's contract
 (ADR-027), and so is a crash with `forwarding_state_after_crash`
 (`sigkill-retain`, ADR-073): the run **fails** if the table was short at any poll or any route
 of T was installed again. For the other scenarios, what XR did is recorded
-against what RFC 4724 predicts; it is the finding, not a ironbgp failure.
+against what RFC 4724 predicts; it is the finding, not an ironbgp failure.
 Every run fails if the router does not converge on exactly the desired set,
 or gets no End-of-RIB, or if a poller failed or stopped before the end of
 the settling interval.
