@@ -43,7 +43,7 @@
 //!   one, whole. A crash in an append leaves a torn last record, which was
 //!   never flushed and so never applied; the next start cuts it off.
 //!
-//! **The format.** An 8-byte header, [`MAGIC`], then records:
+//! **The format.** A 14-byte header, [`MAGIC`], then records:
 //!
 //! ```text
 //! kind u8 | family u8 | prefix length u8 | address (4 or 16 bytes, none for a mark)
@@ -67,7 +67,7 @@ use tokio::sync::{Mutex, MutexGuard};
 use crate::owner_only_file::{Disk, OsDisk, OwnerOnlyFile, parent_dir};
 
 /// The first bytes of every store file, version 1.
-pub(crate) const MAGIC: &[u8; 8] = b"PVORIG\x00\x01";
+pub(crate) const MAGIC: &[u8; 14] = b"IRONBGP-ORIG\x00\x01";
 
 /// The largest payload a record may claim: anything larger is damage, not a
 /// route. A route's encoding is bounded by the request it came in, which is
@@ -284,12 +284,12 @@ fn scan(
     mut each: impl FnMut(&Read),
 ) -> io::Result<Result<Contents, Damage>> {
     let mut reader = io::BufReader::with_capacity(1 << 20, reader);
-    let mut header = [0; 8];
-    if read_full(&mut reader, &mut header)? != 8 || &header != MAGIC {
+    let mut header = [0; MAGIC.len()];
+    if read_full(&mut reader, &mut header)? != MAGIC.len() || &header != MAGIC {
         return Ok(Err(Damage::Header));
     }
     let mut contents = Contents {
-        end: 8,
+        end: MAGIC.len() as u64,
         ..Contents::default()
     };
     let mut buf = Vec::new();
