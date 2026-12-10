@@ -7,6 +7,7 @@ mod grpc;
 mod lock_timing;
 #[cfg(test)]
 mod log_capture;
+mod log_output;
 mod management;
 mod metrics;
 mod metrics_endpoint;
@@ -18,6 +19,7 @@ mod persistence;
 mod planned_restart;
 mod preflight;
 mod proto;
+mod route_log;
 mod shutdown;
 mod supervision;
 mod validation;
@@ -38,8 +40,11 @@ const USAGE: &str = "usage: pathvectord <config.toml>\n       \
 
 #[tokio::main]
 async fn main() {
+    let journal = log_output::stdout_is_the_journal();
     tracing_subscriber::fmt()
         .with_env_filter(log_filter())
+        .with_ansi(log_output::colour(journal))
+        .event_format(log_output::PriorityPrefix::new(journal))
         .init();
 
     #[cfg(feature = "dhat-heap")]
@@ -118,11 +123,13 @@ async fn main() {
 }
 
 /// The filter with `RUST_LOG` unset, empty, or naming no valid directive:
-/// WARN and above, and the session lifecycle lines at INFO (ADR-078, ADR-079).
-const DEFAULT_LOG_FILTER: &str = "warn,pathvectord::session=info";
+/// WARN and above, the session lines at INFO (ADR-078, ADR-079), and the
+/// originated-route summary at INFO, at most one line per
+/// `route_log::SUMMARY_INTERVAL` (ADR-080). The per-route lines are DEBUG.
+const DEFAULT_LOG_FILTER: &str = "warn,pathvectord::session=info,pathvectord::route=info";
 
 /// What the daemon logs: `RUST_LOG` when it names at least one valid
-/// directive, otherwise [`DEFAULT_LOG_FILTER`] (ADR-078, ADR-079).
+/// directive, otherwise [`DEFAULT_LOG_FILTER`] (ADR-078, ADR-079, ADR-080).
 ///
 /// WARN rather than INFO because an INFO line may be written per received
 /// UPDATE in older versions, or per management call, and the default must hold
@@ -236,11 +243,20 @@ mod log_filter_tests {
         for rust_log in [None, Some(""), Some(" , "), Some("=-=")] {
             assert_eq!(
                 passed(rust_log),
-                ["error", "warn", "session info", "session crate warn",],
+                [
+                    "error",
+                    "warn",
+                    "session info",
+                    "session crate warn",
+                    "route info",
+                ],
                 "RUST_LOG={rust_log:?}"
             );
         }
-        assert_eq!(DEFAULT_LOG_FILTER, "warn,pathvectord::session=info");
+        assert_eq!(
+            DEFAULT_LOG_FILTER,
+            "warn,pathvectord::session=info,pathvectord::route=info"
+        );
     }
 
     /// A `RUST_LOG` that names a directive replaces the default whole.

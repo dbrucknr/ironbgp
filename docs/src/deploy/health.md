@@ -153,9 +153,10 @@ it. More queries:
 ## Logs
 
 The daemon writes its log to standard output, one line per event. With
-`RUST_LOG` unset or empty it logs **WARN and above, and the session lines**
+`RUST_LOG` unset or empty it logs **WARN and above, the session lines**
 (each session established or ended, each NOTIFICATION sent or received, at
-INFO or WARN): the lines that ask you to act or check something (an
+INFO or WARN) **and a summary of what the API changed in the originated
+routes** (at most one INFO line every 10 s): the lines that ask you to act or check something (an
 unconfirmed NOTIFICATION delivery at a `withdraw` stop, a peer with no IPv6
 next hop, an RTR answer near `max_answer_records`, a configuration warning),
 every error, and what your sessions are doing. Until issue #489 the default
@@ -168,7 +169,9 @@ was ERROR only, and those warnings were lost unless `RUST_LOG` was set.
 
 No INFO line is written per route, per received UPDATE or per management
 call (issue #258), so `RUST_LOG=info` is safe at any table size. DEBUG is not:
-it writes a line per UPDATE and per origination call. A run of failed kernel
+it writes a line per UPDATE, per origination call and per route originated or
+withdrawn. Under systemd the log reaches syslog through the journal, each line
+with its level as its priority. A run of failed kernel
 installs (for example without `CAP_NET_ADMIN`) is logged at WARN once per
 route. Levels, field names and filter recipes: [Logging](logging.md). The
 decisions are

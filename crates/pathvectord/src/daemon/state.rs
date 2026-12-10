@@ -63,6 +63,9 @@ pub(crate) struct DaemonState {
     /// readers clone: the interner frees a set once it holds the only
     /// reference, and a clone would hold another.
     pub(crate) originated_attrs: RareAttrsInterner,
+    /// What the API changed in the originated routes since the last summary
+    /// line (ADR-080).
+    pub(crate) route_activity: crate::route_log::RouteActivity,
     pub(crate) import_policies: HashMap<IpAddr, Policy<Route<Ipv4Addr>>>,
     pub(crate) import_policies_v6: HashMap<IpAddr, Policy<Route<Ipv6Addr>>>,
     pub(crate) export_policies: HashMap<IpAddr, Policy<Route<Ipv4Addr>>>,
@@ -496,6 +499,7 @@ impl DaemonState {
         Self {
             rib,
             originated_attrs: RareAttrsInterner::new(),
+            route_activity: crate::route_log::RouteActivity::default(),
             import_policies,
             import_policies_v6,
             export_policies,
