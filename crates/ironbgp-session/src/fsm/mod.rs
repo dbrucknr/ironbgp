@@ -84,7 +84,17 @@ use crate::message::{
 const AS_TRANS: u16 = 23456;
 /// Hold timer value while waiting for the peer's OPEN after sending ours.
 const OPEN_HOLD_TIMER: Duration = Duration::from_secs(240);
-/// Default connect-retry interval (RFC 4271 §10).
+/// The interval the FSM puts in [`FsmOutput::StartConnectRetryTimer`]: RFC
+/// 4271 §10's suggested 120 s.
+///
+/// **Not the interval the session waits.** The transport ignores this value
+/// and arms the timer with
+/// [`SessionConfig::connect_retry_time`](crate::transport::SessionConfig)
+/// (the peer's `connect_retry_time`, by default
+/// [`DEFAULT_CONNECT_RETRY_TIME`](crate::transport::DEFAULT_CONNECT_RETRY_TIME),
+/// also 120 s), never less than
+/// [`MIN_CONNECT_RETRY_TIME`](crate::transport::MIN_CONNECT_RETRY_TIME).
+/// The two agree only by default (issue #490).
 const CONNECT_RETRY_INTERVAL: Duration = Duration::from_secs(120);
 
 // ── Configuration ─────────────────────────────────────────────────────────────
@@ -339,7 +349,11 @@ pub enum FsmOutput {
     CloseTcpConnection,
     /// Transmit a BGP message to the peer.
     SendMessage(BgpMessage),
-    /// (Re)start the connect-retry timer with the given interval.
+    /// (Re)start the connect-retry timer. The interval carried is always the
+    /// FSM's 120 s constant, and the transport does not use it: it waits
+    /// [`SessionConfig::connect_retry_time`](crate::transport::SessionConfig),
+    /// never less than
+    /// [`MIN_CONNECT_RETRY_TIME`](crate::transport::MIN_CONNECT_RETRY_TIME).
     StartConnectRetryTimer(Duration),
     /// Cancel the connect-retry timer.
     StopConnectRetryTimer,

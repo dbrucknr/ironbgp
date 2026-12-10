@@ -44,6 +44,18 @@ per hold of the lock, so a single change made meanwhile waits for one hold,
 not the whole batch; other readers can see part of a batch until it is done
 ([ADR-064](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-064--a-management-batch-is-applied-in-bounded-holds-in-request-order-and-is-not-atomic)).
 
+**With `forwarding_state_after_crash` on**, one more step comes first: the
+change is appended to the originated-route store and flushed to disk
+(`fdatasync`) before the route is applied (`journal.persist` in
+`grpc.rs`; `crates/ironbgpd/src/originated_store.rs`). A withdrawal is
+written after it is applied. Either way the store never holds less than the
+Loc-RIB, so it can serve as evidence, after a crash, of what peers could have
+been sent. A failed write does not refuse the change: the store is
+invalidated and the next start does not claim preserved forwarding state
+([ADR-073](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-073--opt-in-forwarding-state-bit-after-a-crash-on-the-evidence-of-a-durable-originated-route-store);
+[Restart and persistence](restart.md)). Without the setting there is no
+store and no disk write.
+
 ### 2. Into the Loc-RIB
 
 `DaemonState::originate_routes` (`crates/ironbgpd/src/daemon/origination.rs`)
@@ -71,8 +83,16 @@ peer's configuration accepts. The full sequence is ARCHITECTURE.md's
 
 ### 4. On the wire
 
-Pending changes are packed into UPDATE messages and handed to the peer's
-session task over a bounded queue. The session task encodes them
+Pending changes wait in the daemon, in the peer's outbound queue
+(`crates/ironbgpd/src/daemon/outbound_queue.rs`), and are packed into UPDATE
+messages and handed to the peer's session task over a queue of 16 UPDATEs
+(`UPDATE_CHANNEL`, `crates/ironbgp-session/src/transport/mod.rs`). The queue
+is kept that small on purpose: it is first in, first out, so a change made
+during a table dump waits behind everything already in it, and the rest of
+the dump waits in the daemon, where later changes take turns with it. A full
+queue is back-pressure, not an error: the daemon waits for room and counts
+it in `ironbgpd_bgp_outbound_queue_full_total`
+([The flow model](flow-model.md)). The session task encodes them
 (`ironbgp-session`) and writes them to the TCP connection, interleaved with
 KEEPALIVEs and timers. When a peer has just connected, the whole table is sent
 as a paced walk in prefix order with bounded lock holds
@@ -98,10 +118,14 @@ the same prefix remains, peers are sent that one instead.
 
 ### What is not kept
 
-Originated routes are held in memory only: the API answers
-`persistence: EPHEMERAL`, and a daemon restart loses them. A controller replays
-them after a restart, and `replay_timeout` can hold sessions until it has
+Originated routes live in memory: the API answers `persistence: EPHEMERAL`,
+and a daemon restart starts with an empty table. A controller replays them
+after a restart, and `replay_timeout` can hold sessions until it has
 ([crates/ironbgpd/PERSISTENCE.md](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/PERSISTENCE.md#reconciling-originated-routes)).
+The originated-route store above does not change this: a start reads it only
+as evidence for the Graceful Restart Forwarding State bit, and never puts its
+routes back in the table or sends them to a peer
+([Restart and persistence](restart.md)).
 
 ## The precise rules
 

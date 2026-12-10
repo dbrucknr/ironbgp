@@ -4304,7 +4304,7 @@ mod tests {
     /// with valid `ORIGIN`/`AS_PATH` but a malformed `NEXT_HOP` (§3(e)'s
     /// treat-as-withdraw policy) and no reachable NLRI at all must reset
     /// the session — not be silently forwarded as an ordinary
-    /// treat-as-withdraw. `ironbgpd::handle_update`'s missing-mandatory-
+    /// treat-as-withdraw. ironbgpd's `process_update`'s missing-mandatory-
     /// attribute check (added for the original PR #31/#41 gap) only
     /// inspects the *already-transformed* message, and `make_treat_as_withdraw`
     /// strips `ORIGIN`/`AS_PATH`/`NEXT_HOP` unconditionally — so a decode-time
