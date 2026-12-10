@@ -51,6 +51,15 @@ fn open(path: &Path) -> (Option<OriginatedStore>, Opened) {
     OriginatedStore::open(path, Reported::default().hook())
 }
 
+/// A store as a process keeps it once every configured peer has had a
+/// session whose first OPEN cleared F (#501): opened, then confirmed. What a
+/// test of anything else starts from, so that the next start may believe it.
+async fn open_confirmed(path: &Path) -> (Option<OriginatedStore>, Opened) {
+    let (store, opened) = open(path);
+    store.as_ref().expect("a store").confirm().await;
+    (store, opened)
+}
+
 fn intact(opened: &Opened) -> Contents {
     match opened {
         Opened::Intact(contents) => *contents,
@@ -70,7 +79,7 @@ async fn persist(store: &OriginatedStore, f: impl FnOnce(&mut Changes)) {
 fn fold(path: &Path) -> (BTreeMap<String, Vec<u8>>, BTreeMap<String, Vec<u8>>) {
     let bytes = std::fs::read(path).unwrap();
     assert_eq!(&bytes[..MAGIC.len()], MAGIC);
-    let mut at = MAGIC.len();
+    let mut at = HEADER_LEN;
     let mut records = Vec::new();
     while at < bytes.len() {
         let kind = bytes[at];
@@ -129,9 +138,13 @@ async fn a_first_start_finds_nothing_and_starts_a_store() {
     assert!(matches!(opened, Opened::Missing), "{opened:?}");
     assert!(!opened.preserved(), "nothing preserved: F = 0");
     assert!(store.is_some());
-    assert_eq!(std::fs::read(&path).unwrap(), MAGIC);
-    // The header bytes are the on-disk format: name, then version 1.
-    assert_eq!(MAGIC, b"IRONBGP-ORIG\x00\x01");
+    // The header bytes are the on-disk format: name, version 2, and the
+    // belief byte, unconfirmed: nothing was believed before this file (#501).
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        b"IRONBGP-ORIG\x00\x02\x00",
+        "a new store is unconfirmed"
+    );
 }
 
 /// The branch F = 1 rests on: every change written before the stop is read
@@ -140,7 +153,7 @@ async fn a_first_start_finds_nothing_and_starts_a_store() {
 async fn a_start_after_a_crash_reads_back_every_change_and_marks_them_stale() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("store");
-    let (store, _) = open(&path);
+    let (store, _) = open_confirmed(&path).await;
     let store = store.unwrap();
     persist(&store, |c| {
         c.originate(v4("192.0.2.0/24"), &payload("192.0.2.0/24", 1));
@@ -182,7 +195,7 @@ async fn a_start_after_a_crash_reads_back_every_change_and_marks_them_stale() {
 async fn a_record_torn_by_a_crash_is_cut_off_and_the_rest_believed() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("store");
-    let (store, _) = open(&path);
+    let (store, _) = open_confirmed(&path).await;
     persist(store.as_ref().unwrap(), |c| {
         c.originate(v4("198.51.100.0/24"), &payload("198.51.100.0/24", 7));
     })
@@ -215,7 +228,7 @@ async fn a_record_torn_by_a_crash_is_cut_off_and_the_rest_believed() {
 async fn a_damaged_record_is_not_believed_and_is_set_aside() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("store");
-    let (store, _) = open(&path);
+    let (store, _) = open_confirmed(&path).await;
     persist(store.as_ref().unwrap(), |c| {
         c.originate(v4("192.0.2.0/24"), &payload("192.0.2.0/24", 1));
         c.originate(v4("198.51.100.0/24"), &payload("198.51.100.0/24", 2));
@@ -237,18 +250,22 @@ async fn a_damaged_record_is_not_believed_and_is_set_aside() {
     assert!(!opened.preserved(), "F = 0");
     assert_eq!(std::fs::read(corrupt_path(&path)).unwrap(), bytes, "kept");
     assert!(store.is_some(), "a new store is started");
-    assert_eq!(std::fs::read(&path).unwrap(), MAGIC);
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        header(false),
+        "unconfirmed: a peer may hold routes the damaged one held (#501)"
+    );
 }
 
 #[test]
 fn every_kind_of_damage_is_refused() {
     let dir = tempfile::tempdir().unwrap();
-    let mut good = MAGIC.to_vec();
+    let mut good = header(true).to_vec();
     let mut changes = Changes::default();
     changes.originate(v4("192.0.2.0/24"), &payload("192.0.2.0/24", 1));
     good.extend_from_slice(changes.bytes());
     let record = |kind: u8, family: u8, len: u8, addr: &[u8], payload: &[u8]| {
-        let mut out = MAGIC.to_vec();
+        let mut out = header(true).to_vec();
         let start = out.len();
         out.extend_from_slice(&[kind, family, len]);
         out.extend_from_slice(addr);
@@ -262,7 +279,9 @@ fn every_kind_of_damage_is_refused() {
     let cases: Vec<(&str, Vec<u8>)> = vec![
         ("empty", Vec::new()),
         ("short header", MAGIC[..5].to_vec()),
-        ("other header", b"IRONBGP-ORIG\x00\x02".to_vec()),
+        ("magic alone", MAGIC.to_vec()),
+        ("version 1", b"IRONBGP-ORIG\x00\x01\x01".to_vec()),
+        ("other belief byte", b"IRONBGP-ORIG\x00\x02\x02".to_vec()),
         ("unknown kind", record(9, 4, 24, &[192, 0, 2, 0], &[])),
         ("unknown family", record(1, 5, 24, &[192, 0, 2, 0], &route)),
         ("prefix too long", record(1, 4, 33, &[192, 0, 2, 0], &route)),
@@ -304,7 +323,7 @@ async fn an_unreadable_store_gives_f_0_and_is_invalidated() {
     use std::os::unix::fs::PermissionsExt as _;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("store");
-    let (store, _) = open(&path);
+    let (store, _) = open_confirmed(&path).await;
     persist(store.as_ref().unwrap(), |c| {
         c.originate(v4("192.0.2.0/24"), &payload("192.0.2.0/24", 1));
     })
@@ -328,7 +347,11 @@ async fn an_unreadable_store_gives_f_0_and_is_invalidated() {
     }
     assert!(!opened.preserved(), "F = 0");
     assert!(store.is_some(), "a new one is started in its place");
-    assert_eq!(std::fs::read(&path).unwrap(), MAGIC);
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        header(false),
+        "unconfirmed: a peer may hold routes the unreadable one held (#501)"
+    );
 }
 
 /// A symlink at the path is never followed: its target is left alone.
@@ -337,7 +360,7 @@ async fn an_unreadable_store_gives_f_0_and_is_invalidated() {
 fn a_symlink_is_not_a_store_and_its_target_is_untouched() {
     let dir = tempfile::tempdir().unwrap();
     let target = dir.path().join("elsewhere");
-    let mut good = MAGIC.to_vec();
+    let mut good = header(true).to_vec();
     let mut changes = Changes::default();
     changes.originate(v4("192.0.2.0/24"), &payload("192.0.2.0/24", 1));
     good.extend_from_slice(changes.bytes());
@@ -363,6 +386,7 @@ async fn a_full_disk_while_persisting_invalidates_the_store() {
     let reported = Reported::default();
     let (store, _) = OriginatedStore::open(&path, reported.hook());
     let store = store.unwrap();
+    store.confirm().await;
     persist(&store, |c| {
         c.originate(v4("192.0.2.0/24"), &payload("192.0.2.0/24", 1));
     })
@@ -405,6 +429,7 @@ async fn without_the_full_disk_the_store_is_believed() {
     let reported = Reported::default();
     let (store, _) = OriginatedStore::open(&path, reported.hook());
     let store = store.unwrap();
+    store.confirm().await;
     for prefix in ["192.0.2.0/24", "198.51.100.0/24"] {
         persist(&store, |c| c.originate(v4(prefix), &payload(prefix, 1))).await;
     }
@@ -423,7 +448,7 @@ fn a_store_that_cannot_be_removed_is_emptied() {
     let sub = dir.path().join("ro");
     std::fs::create_dir(&sub).unwrap();
     let path = sub.join("store");
-    let mut good = MAGIC.to_vec();
+    let mut good = header(true).to_vec();
     let mut changes = Changes::default();
     changes.originate(v4("192.0.2.0/24"), &payload("192.0.2.0/24", 1));
     good.extend_from_slice(changes.bytes());
@@ -461,8 +486,8 @@ fn a_store_that_cannot_be_removed_is_emptied() {
 fn invalidating_removes_the_store_and_any_compaction_left_over() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("store");
-    std::fs::write(&path, MAGIC).unwrap();
-    std::fs::write(compacting_path(&path), MAGIC).unwrap();
+    std::fs::write(&path, header(true)).unwrap();
+    std::fs::write(compacting_path(&path), header(true)).unwrap();
     assert!(matches!(invalidate(&path), Invalidation::Removed));
     assert!(!path.exists());
     assert!(!compacting_path(&path).exists());
@@ -475,7 +500,7 @@ fn invalidating_removes_the_store_and_any_compaction_left_over() {
 async fn a_crash_during_compaction_leaves_the_old_store_whole() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("store");
-    let (store, _) = open(&path);
+    let (store, _) = open_confirmed(&path).await;
     let store = store.unwrap();
     for (i, prefix) in ["192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24"]
         .iter()
@@ -538,7 +563,7 @@ async fn compaction_with(
 ) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("store");
-    let (store, _) = open(&path);
+    let (store, _) = open_confirmed(&path).await;
     persist(store.as_ref().unwrap(), |c| {
         c.originate(v4("192.0.2.0/24"), &payload("192.0.2.0/24", 1));
         c.originate(v4("192.0.2.0/24"), &payload("192.0.2.0/24", 2));
@@ -604,7 +629,7 @@ async fn compaction_keeps_the_last_state_of_each_prefix() {
     let mut model: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut stale_model: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     for round in 0..3 {
-        let (store, _) = open(&path);
+        let (store, _) = open_confirmed(&path).await;
         let store = store.unwrap();
         if round > 0 {
             // The start made everything before it stale.
@@ -645,7 +670,7 @@ async fn compaction_keeps_the_last_state_of_each_prefix() {
         // That `open` appended a mark; the next round's open appends another.
     }
     // `CompleteReplay` in a fourth process: only what it wrote stays.
-    let (store, _) = open(&path);
+    let (store, _) = open_confirmed(&path).await;
     let store = store.unwrap();
     stale_model.extend(std::mem::take(&mut model));
     stale_model.extend(std::mem::take(&mut model));
@@ -668,13 +693,13 @@ async fn compaction_keeps_the_last_state_of_each_prefix() {
 async fn compaction_without_complete_replay_keeps_the_stale_part() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("store");
-    let (store, _) = open(&path);
+    let (store, _) = open_confirmed(&path).await;
     persist(store.as_ref().unwrap(), |c| {
         c.originate(v4("192.0.2.0/24"), &payload("192.0.2.0/24", 1));
     })
     .await;
     drop(store);
-    let (store, _) = open(&path);
+    let (store, _) = open_confirmed(&path).await;
     store.as_ref().unwrap().compact(false).await;
     let (stale, current) = fold(&path);
     assert_eq!(stale.len(), 1);
@@ -687,7 +712,7 @@ async fn compaction_without_complete_replay_keeps_the_stale_part() {
 async fn changes_during_a_compaction_are_kept() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("store");
-    let (store, _) = open(&path);
+    let (store, _) = open_confirmed(&path).await;
     let store = store.unwrap();
     let mut model = BTreeMap::new();
     for i in 0..2_000u32 {
@@ -725,7 +750,7 @@ async fn changes_during_a_compaction_are_kept() {
 async fn a_cancelled_write_finishes_and_the_next_change_is_recorded() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("store");
-    let (store, _) = open(&path);
+    let (store, _) = open_confirmed(&path).await;
     let store = store.unwrap();
     // Poll a write once and drop it while its blocking part runs. The first
     // poll almost always finds that part still running; try until it does.
@@ -831,7 +856,7 @@ impl Disk for Gate {
 async fn complete_replay_during_a_compaction_still_drops_the_stale_part() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("store");
-    let (store, _) = open(&path);
+    let (store, _) = open_confirmed(&path).await;
     persist(store.as_ref().unwrap(), |c| {
         c.originate(v4("192.0.2.0/24"), &payload("192.0.2.0/24", 1));
     })
@@ -873,6 +898,160 @@ async fn complete_replay_during_a_compaction_still_drops_the_stale_part() {
     );
 }
 
+/// Issue #501. A start that did not believe what was at the path (here,
+/// damage) begins a new store, and a peer may still retain the routes the
+/// damaged one held: the new one holds none of them. A later start must not
+/// believe it (F = 0) until it is confirmed, whatever it holds, however
+/// intact. RFC 4724 §3: F says "whether the forwarding state ... has indeed
+/// been preserved during the previous BGP restart"; ADR-073: anything less
+/// than every route a peer could have been sent, read back, is not.
+#[tokio::test]
+async fn a_store_begun_after_damage_is_not_believed_until_it_is_confirmed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store");
+    let (store, _) = open_confirmed(&path).await;
+    persist(store.as_ref().unwrap(), |c| {
+        c.originate(v4("192.0.2.0/24"), &payload("192.0.2.0/24", 1));
+    })
+    .await;
+    drop(store);
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[20] ^= 0x40;
+    std::fs::write(&path, &bytes).unwrap();
+
+    // The start that finds the damage, then dies with its new store.
+    let (store, opened) = open(&path);
+    assert!(matches!(opened, Opened::Corrupt { .. }), "{opened:?}");
+    persist(store.as_ref().unwrap(), |c| {
+        c.originate(v4("198.51.100.0/24"), &payload("198.51.100.0/24", 2));
+    })
+    .await;
+    drop(store);
+
+    // The next start reads it whole, and does not believe it.
+    let (store, opened) = open(&path);
+    let Opened::Unconfirmed(contents) = opened else {
+        panic!("expected an unconfirmed store, got {opened:?}");
+    };
+    assert!(!opened.preserved(), "#501: F = 0");
+    assert_eq!(contents.originations, 1, "kept, stale");
+    let store = store.unwrap();
+    assert_eq!(store.is_confirmed().await, Some(false), "still unconfirmed");
+    drop(store);
+    // Nor does the one after: a start that did not believe it never
+    // confirms it by itself.
+    let (store, opened) = open(&path);
+    assert!(matches!(opened, Opened::Unconfirmed(_)), "{opened:?}");
+
+    // Confirmed (every peer told F = 0): the next start believes it.
+    let store = store.unwrap();
+    store.confirm().await;
+    assert_eq!(store.is_confirmed().await, Some(true));
+    drop(store);
+    let (_, opened) = open(&path);
+    assert!(opened.preserved(), "confirmed: {opened:?}");
+    assert_eq!(intact(&opened).originations, 1);
+}
+
+/// A first start's store is no more believed than one begun after damage:
+/// a store can be lost, and a peer may then hold routes from before it.
+#[tokio::test]
+async fn a_first_store_is_not_believed_until_it_is_confirmed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store");
+    let (store, opened) = open(&path);
+    assert!(matches!(opened, Opened::Missing), "{opened:?}");
+    persist(store.as_ref().unwrap(), |c| {
+        c.originate(v4("192.0.2.0/24"), &payload("192.0.2.0/24", 1));
+    })
+    .await;
+    drop(store);
+    let (_, opened) = open(&path);
+    assert!(matches!(opened, Opened::Unconfirmed(_)), "{opened:?}");
+    assert!(!opened.preserved());
+}
+
+/// A confirmed store stays confirmed through the next start that believes
+/// it, and through compaction with and without the stale part; an
+/// unconfirmed one stays unconfirmed through compaction.
+#[tokio::test]
+async fn compaction_keeps_what_the_header_says() {
+    for confirmed in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store");
+        let (store, _) = if confirmed {
+            open_confirmed(&path).await
+        } else {
+            open(&path)
+        };
+        persist(store.as_ref().unwrap(), |c| {
+            c.originate(v4("192.0.2.0/24"), &payload("192.0.2.0/24", 1));
+        })
+        .await;
+        drop(store);
+        let (store, opened) = open(&path);
+        assert_eq!(opened.preserved(), confirmed, "{opened:?}");
+        let store = store.unwrap();
+        for drop_stale in [false, true] {
+            persist(&store, |c| {
+                c.originate(v4("198.51.100.0/24"), &payload("198.51.100.0/24", 2));
+            })
+            .await;
+            store.compact(drop_stale).await;
+            assert_eq!(
+                std::fs::read(&path).unwrap()[..HEADER_LEN],
+                header(confirmed),
+                "confirmed {confirmed}, drop_stale {drop_stale}"
+            );
+        }
+        drop(store);
+        let (_, opened) = open(&path);
+        assert_eq!(opened.preserved(), confirmed, "{opened:?}");
+    }
+}
+
+/// A confirmation while a compaction is writing its copy (which it begins
+/// unconfirmed) is carried into the file the compaction renames into place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_confirmation_during_a_compaction_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store");
+    let (store, _) = open(&path);
+    persist(store.as_ref().unwrap(), |c| {
+        c.originate(v4("192.0.2.0/24"), &payload("192.0.2.0/24", 1));
+    })
+    .await;
+    drop(store);
+    let (entered_tx, entered) = std::sync::mpsc::sync_channel(1);
+    let (release, release_rx) = std::sync::mpsc::channel();
+    let gate = Arc::new(Gate {
+        armed: std::sync::atomic::AtomicBool::new(true),
+        entered: entered_tx,
+        release: StdMutex::new(release_rx),
+    });
+    let (store, opened) = OriginatedStore::open_on(&path, gate, Reported::default().hook());
+    assert!(matches!(opened, Opened::Unconfirmed(_)), "{opened:?}");
+    let store = store.unwrap();
+    let compaction = tokio::spawn({
+        let store = store.clone();
+        async move { store.compact(false).await }
+    });
+    tokio::task::spawn_blocking(move || entered.recv().unwrap())
+        .await
+        .unwrap();
+    store.confirm().await;
+    release.send(()).unwrap();
+    compaction.await.unwrap();
+    assert_eq!(
+        std::fs::read(&path).unwrap()[..HEADER_LEN],
+        header(true),
+        "the compacted file lost the confirmation"
+    );
+    drop(store);
+    let (_, opened) = open(&path);
+    assert!(opened.preserved(), "{opened:?}");
+}
+
 /// What the store costs at the deployment's size: 2.9M IPv4 routes written in
 /// batches of 10,000 (as a controller replays), read back by a start, and
 /// compacted by `CompleteReplay`. Prints the figures; asserts only that the
@@ -886,7 +1065,7 @@ async fn store_at_table_size() {
     const BATCH: u32 = 10_000;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("store");
-    let (store, _) = open(&path);
+    let (store, _) = open_confirmed(&path).await;
     let store = store.unwrap();
     let route = |i: u32| {
         let prefix = format!("{}.{}.{}.0/24", 1 + i / 65_536, (i / 256) % 256, i % 256);

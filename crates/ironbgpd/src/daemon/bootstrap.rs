@@ -30,7 +30,7 @@ use super::{
     },
     deferral::SelectionDeferral,
     event_loop::{forward_events, run_event_loop_quiescable},
-    gr_local::{LocalRestartBits, SessionHistory},
+    gr_local::{ForwardingState, LocalRestartBits, SessionHistory},
     peer::{bind_bgp_listener, run_command_processor, serve_bgp_listener},
     peering::policy_defaults,
     rpki_feed::install_rpki,
@@ -437,6 +437,17 @@ async fn set_up_originated_store(cfg: &mut config::Config, health: &Health) {
             "the originated-route store was read intact: the routes the previous process \
              originated are kept as stale forwarding state until CompleteReplay, and the first \
              OPEN to each peer sets the Forwarding State bit"
+        ),
+        Opened::Unconfirmed(contents) => tracing::warn!(
+            path = %path.display(),
+            originations = contents.originations,
+            withdrawals = contents.withdrawals,
+            earlier_starts = contents.marks,
+            "the originated-route store was begun by a start that did not believe the store \
+             before it, and was never confirmed (not every configured peer had a session with \
+             that process whose first OPEN cleared the Forwarding State bit): a peer may still \
+             hold routes the store does not, so this start clears the Forwarding State bit, and \
+             peers remove the routes they kept when the sessions return"
         ),
         Opened::Missing => tracing::warn!(
             path = %path.display(),
@@ -1338,6 +1349,12 @@ where
     state
         .originated_store
         .clone_from(&cfg.originated_store.store);
+    // A store this start did not believe is confirmed once every peer has
+    // been told F = 0; with F = 1 on another account (ADR-027), a peer keeps
+    // routes the store does not hold, and it is not (#501).
+    state.store_awaits_confirmation = state.originated_store.is_some()
+        && !cfg.originated_store.preserved
+        && spawn_config.first_open_forwarding == ForwardingState::NotPreserved;
     if let Some(path) = &cfg.sidecar_path {
         state.sidecar = Some(DynamicPeerStore::new(path.clone()));
         state.peer_persistence =
