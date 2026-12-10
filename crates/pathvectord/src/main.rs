@@ -5,6 +5,8 @@ mod egress;
 mod fib;
 mod grpc;
 mod lock_timing;
+#[cfg(test)]
+mod log_capture;
 mod management;
 mod metrics;
 mod metrics_endpoint;
@@ -115,18 +117,38 @@ async fn main() {
     }
 }
 
+/// The filter with `RUST_LOG` unset, empty, or naming no valid directive:
+/// WARN and above, and the session lifecycle lines at INFO (ADR-078, ADR-079).
+const DEFAULT_LOG_FILTER: &str = "warn,pathvectord::session=info";
+
 /// What the daemon logs: `RUST_LOG` when it names at least one valid
-/// directive, otherwise WARN and above (ADR-078).
+/// directive, otherwise [`DEFAULT_LOG_FILTER`] (ADR-078, ADR-079).
 ///
-/// WARN rather than INFO because some INFO lines are written once per
-/// received UPDATE or per single-route management call, so their number grows
-/// with the table and with the peer's or the controller's choices. Every WARN
-/// line asks an operator to act or check something, so none is hidden by
-/// default (issue #489).
+/// WARN rather than INFO because an INFO line may be written per received
+/// UPDATE in older versions, or per management call, and the default must hold
+/// at any table size (issue #489). The session lines are the exception: one
+/// per session established, ended, or NOTIFICATION, so their number follows
+/// the peers' sessions, not the table (issue #258).
 fn log_filter() -> tracing_subscriber::EnvFilter {
-    tracing_subscriber::EnvFilter::builder()
-        .with_default_directive(tracing_subscriber::filter::LevelFilter::WARN.into())
-        .from_env_lossy()
+    log_filter_for(std::env::var("RUST_LOG").ok().as_deref())
+}
+
+fn log_filter_for(rust_log: Option<&str>) -> tracing_subscriber::EnvFilter {
+    use tracing_subscriber::filter::Directive;
+    let names_a_directive = rust_log.is_some_and(|value| {
+        value
+            .split(',')
+            .map(str::trim)
+            .any(|d| !d.is_empty() && d.parse::<Directive>().is_ok())
+    });
+    match rust_log {
+        // Invalid directives beside a valid one are reported and skipped, as
+        // `from_env_lossy` did.
+        Some(value) if names_a_directive => {
+            tracing_subscriber::EnvFilter::builder().parse_lossy(value)
+        }
+        _ => tracing_subscriber::EnvFilter::new(DEFAULT_LOG_FILTER),
+    }
 }
 
 /// `pathvectord check <config>`: what a start would decide, without starting.
@@ -181,4 +203,93 @@ fn write_heap_profile_on_signal() {
         drop(profiler);
         std::process::exit(0);
     });
+}
+
+#[cfg(test)]
+mod log_filter_tests {
+    //! ADR-078 and ADR-079: what the filter lets through, judged on lines of
+    //! each kind the daemon writes, not on how the filter is built.
+
+    use super::{DEFAULT_LOG_FILTER, log_filter_for};
+    use crate::log_capture::capture;
+    use pathvector_session::transport::SESSION_LOG_TARGET;
+
+    /// Logs one line of each kind and returns the messages that got through.
+    fn passed(rust_log: Option<&str>) -> Vec<String> {
+        let (captured, _guard) = capture(log_filter_for(rust_log));
+        tracing::error!(target: "pathvectord::daemon", "error");
+        tracing::warn!(target: "pathvectord::daemon", "warn");
+        tracing::info!(target: "pathvectord::daemon", "info");
+        tracing::info!(target: SESSION_LOG_TARGET, "session info");
+        tracing::debug!(target: SESSION_LOG_TARGET, "session debug");
+        tracing::warn!(target: "pathvector_session::transport", "session crate warn");
+        tracing::info!(target: "pathvector_session::transport", "session crate info");
+        tracing::info!(target: "pathvectord::route", "route info");
+        tracing::debug!(target: "pathvectord::route", "route debug");
+        captured.lines().into_iter().map(|l| l.message).collect()
+    }
+
+    /// Unset, empty, or nothing valid: WARN and above, and the session lines
+    /// at INFO. Nothing else at INFO (ADR-078's verdict still holds for it).
+    #[test]
+    fn the_default_is_warn_and_session_lines_at_info() {
+        for rust_log in [None, Some(""), Some(" , "), Some("=-=")] {
+            assert_eq!(
+                passed(rust_log),
+                ["error", "warn", "session info", "session crate warn",],
+                "RUST_LOG={rust_log:?}"
+            );
+        }
+        assert_eq!(DEFAULT_LOG_FILTER, "warn,pathvectord::session=info");
+    }
+
+    /// A `RUST_LOG` that names a directive replaces the default whole.
+    #[test]
+    fn rust_log_replaces_the_default() {
+        assert_eq!(passed(Some("error")), ["error"]);
+        assert_eq!(
+            passed(Some("info")),
+            [
+                "error",
+                "warn",
+                "info",
+                "session info",
+                "session crate warn",
+                "session crate info",
+                "route info",
+            ]
+        );
+        // Per-route lines alone, on top of the default.
+        assert_eq!(
+            passed(Some(
+                "warn,pathvectord::session=info,pathvectord::route=debug"
+            )),
+            [
+                "error",
+                "warn",
+                "session info",
+                "session crate warn",
+                "route info",
+                "route debug",
+            ]
+        );
+        // An invalid directive beside a valid one is skipped.
+        assert_eq!(passed(Some("error,=-=")), ["error"]);
+    }
+
+    /// The session span is at ERROR so that the default filter enables it,
+    /// and the WARN lines inside it carry the peer (ADR-079).
+    #[test]
+    fn the_default_keeps_the_session_span_on_warn_lines() {
+        let (captured, _guard) = capture(log_filter_for(None));
+        let span = tracing::error_span!("session", peer = "192.0.2.1");
+        span.in_scope(|| tracing::warn!(target: "pathvector_session::transport", "inside"));
+        let line = captured.one("inside");
+        assert_eq!(line.spans.len(), 1, "{line:?}");
+        assert_eq!(line.spans[0].0, "session");
+        assert_eq!(
+            line.spans[0].1.get("peer").map(String::as_str),
+            Some("192.0.2.1")
+        );
+    }
 }

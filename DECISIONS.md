@@ -4756,6 +4756,87 @@ stay one setting away, and the deploy docs say what that setting costs.
   removed and empty (a configuration warning is logged at WARN and an INFO line is not),
   and with `RUST_LOG=error` and `RUST_LOG=info` (each overrides the default).
 
+## ADR-079 — Logging conventions; session lines on by default; nothing per route or per message above DEBUG
+
+**Date:** 2026-12-10
+**Status:** Accepted (issue #258).
+
+### Context
+
+ADR-078 made WARN the default because some INFO lines were written once per received
+UPDATE or once per management call, and left the level rule to issue #258. The speaker this
+daemon is to replace logs, at its default level, each session coming up and going down with
+the NOTIFICATION that ended it, and operators send that log to syslog. With ADR-078's
+default, pathvectord logged neither a session coming up nor one ended by the peer's Cease,
+and a session refused before Established (a Bad Peer AS, an unsupported capability) left
+nothing in the log at any level but DEBUG. Nothing tied a line from a session's task to
+its peer except a `peer` field that each line had to remember to add.
+
+### Decision
+
+**Levels.** ERROR: the daemon cannot do something it must. WARN: something to look at. INFO:
+a change an operator follows, at most once per event; never once per route, per UPDATE or
+per management call. DEBUG and TRACE: detail whose volume may grow with the table and with
+what peers and controllers send. The per-UPDATE summary (`daemon/route.rs`) and the
+`OriginateRoute`, `OriginateRoutes`, `WithdrawOriginatedRoute` and
+`WithdrawOriginatedRoutes` lines (`grpc.rs`) move from INFO to DEBUG.
+
+**Session lines**, on the target `pathvectord::session`
+(`pathvector_session::transport::SESSION_LOG_TARGET`):
+
+- `session established`, INFO, with `peer`, `peer_as`, `peer_bgp_id`, `local_address`,
+  `hold_time`, `peer_type`.
+- `session down`, one per Established session that ends (it replaces the two
+  `session terminated` lines), with `peer`, `peer_as`, `reason` (the label of
+  `pathvectord_bgp_sessions_terminated_total`), the NOTIFICATION's `error_code`,
+  `error_subcode` and `notification` (its names), and `routes` (`withdrawn`, or the families
+  kept stale for Graceful Restart with `restart_time`). INFO when the daemon was asked to
+  stop the session (`operator_stop`), WARN for any other end: the session went down
+  without anyone here asking.
+- `NOTIFICATION received`, WARN, with `fsm_state`, and `NOTIFICATION sent`, WARN for an
+  error or a limit and INFO for an administrative Cease (subcodes 2, 3, 4, 6 and 7, or a
+  Hard Reset, subcode 9, that carries one of them: RFC 8538 §3.1), with the same code
+  fields. Written by the session task in every state, so a session that never
+  reaches Established is reported too. A collision candidate's NOTIFICATIONs (RFC 4271
+  §6.8) are logged the same way, with `connection="collision_candidate"` and no
+  `fsm_state`: the candidate has no FSM of its own.
+
+The names come from RFC 4271 §4.5 ("If no appropriate Error Subcode is defined, then a zero
+(Unspecific) value is used"), RFC 4486 §3, RFC 6608, RFC 7313, RFC 9687 and the IANA BGP
+error registries; a value with no registered name is `Unknown`.
+
+**Span.** Each session task runs in a span `session{peer, peer_as}`
+(`pathvector_session::transport::session_span`), at ERROR level so that any filter that
+logs a line enables it: a disabled span adds nothing to the lines inside it, and the default
+filter is WARN.
+
+**Default filter.** With `RUST_LOG` unset, empty or naming no valid directive, the filter is
+`warn,pathvectord::session=info`. The session lines are one per session event, so their
+number follows the peers' sessions, not the table, which is the condition ADR-078 set for
+a default. A `RUST_LOG` that names a directive still replaces the default whole.
+
+The rest of INFO stays off by default. After the moves above it is also safe at any table
+size, and `RUST_LOG=info` turns it on; making it the default would add startup, stop and
+Graceful Restart lines that the session lines, health and metrics already cover, and is left
+to the owner.
+
+### Consequences
+
+- An operator sees each session come up, go down and why, and each refused OPEN, with no
+  configuration. A peer that keeps refusing the session logs one `NOTIFICATION received`
+  per attempt, as often as the IdleHoldTimer allows (1 s, doubling to 60 s by default).
+- `RUST_LOG=info` no longer writes a line per UPDATE or per origination call.
+- The `peer` field stays on lines written outside a session task (the event loop's,
+  the API's); the span covers lines from inside it.
+- Tests: `transport/tests/session_log.rs` (pathvector-session) checks the NOTIFICATION lines'
+  levels, fields and span for a received Cease, a sent Bad Peer AS and a sent
+  administrative Cease, that every line from a session task is in its span, and that the
+  span is at ERROR. `message::notification::tests` checks every (code, subcode) pair's name
+  against the IANA registries, copied into the test. `daemon/session_log_tests.rs` checks
+  `session established` and `session down` for each kind of end. `log_filter_tests` in
+  `main.rs` checks what the default and several `RUST_LOG` values let through, and
+  `tests/default_log_level.rs` still holds unchanged.
+
 ## ADR-081 — The project will be renamed `ironbgp`
 
 **Date:** 2026-12-10

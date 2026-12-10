@@ -65,6 +65,7 @@
 - [Deploying pathvector](deploy/index.md)
   - [Configuration](deploy/configuration.md)
   - [Health and monitoring](deploy/health.md)
+  - [Logging](deploy/logging.md)
   - [Troubleshooting](deploy/troubleshooting.md)
 
 # Reference

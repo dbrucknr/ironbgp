@@ -5,6 +5,7 @@ use super::replay;
 use super::startup_gate::ReplayOutcome;
 #[allow(clippy::wildcard_imports)]
 use super::*;
+use pathvector_session::transport::SESSION_LOG_TARGET;
 
 impl DaemonState {
     pub(crate) fn add_peer(
@@ -474,9 +475,13 @@ impl DaemonState {
             peer: None, // gRPC handler builds PeerState from snapshot
         });
 
+        // The session-up line (ADR-079).
         tracing::info!(
+            target: SESSION_LOG_TARGET,
             peer = %peer_ip,
-            remote_as = peer_as,
+            peer_as,
+            peer_bgp_id = %peer_bgp_id,
+            local_address = local_addr.map(tracing::field::display),
             hold_time,
             peer_type = %peer_type,
             rib_prefixes,
@@ -698,14 +703,15 @@ impl DaemonState {
             // A TCP termination (RFC 4724 §4.2) and a NOTIFICATION with the
             // "N" bit (RFC 8538 §4) both lead here; `reason` says which, with
             // the label `pathvectord_bgp_sessions_terminated_total` uses.
-            tracing::info!(
-                peer = %peer_ip,
-                reason = crate::metrics::termination_reason_label(&reason),
-                restart_time = gr_restart_time,
-                gr_v4,
-                gr_v6,
-                "session terminated — entering GR helper mode, \
-                 stale routes deleted unless the peer reconnects within {gr_restart_time} s"
+            super::session_log::session_down(
+                peer_ip,
+                self.rib.peer_remote_as.get(&peer_ip).copied(),
+                &reason,
+                super::session_log::RoutesKept::Stale {
+                    restart_time: gr_restart_time,
+                    ipv4: gr_v4,
+                    ipv6: gr_v6,
+                },
             );
 
             // RFC 4724 §4.2 MUST: mark retained routes as stale. Staleness
@@ -792,10 +798,11 @@ impl DaemonState {
             });
         }
 
-        tracing::info!(
-            peer = %peer_ip,
-            rib_size = self.rib.loc_rib.len(),
-            "session terminated"
+        super::session_log::session_down(
+            peer_ip,
+            self.rib.peer_remote_as.get(&peer_ip).copied(),
+            &reason,
+            super::session_log::RoutesKept::None,
         );
     }
 }

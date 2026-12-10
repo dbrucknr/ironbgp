@@ -102,9 +102,9 @@ peer list` shows `Idle` briefly, as in the
 [tutorial](../../tutorials/containerlab/index.md#reset-the-session), then
 `Established` again within seconds: the lab sets `connect_retry_time = 5`
 and FRR's `timers connect 5`. The speaker's log (`docker logs
-clab-pv-frr-block-speaker`) has a `session terminated` line from
-`fn on_terminated` in
-[`crates/pathvectord/src/daemon/peer.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/peer.rs),
+clab-pv-frr-block-speaker`) has a `NOTIFICATION received` line with
+`notification=Cease/Administrative Reset` and a `session down` line from
+[`crates/pathvectord/src/daemon/session_log.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/session_log.rs),
 then `session established`.
 
 ### 1b. A shutdown with a reason

@@ -163,8 +163,9 @@ Lines worth recognising, and where each is written:
 |---|---|
 | `daemon ready` | `crates/pathvectord/src/supervision/mod.rs` |
 | `holding BGP sessions: none is dialled or accepted until CompleteReplay …` | `crates/pathvectord/src/daemon/replay.rs` |
-| `session established` with `peer`, `remote_as`, `hold_time` | `fn on_established`, `crates/pathvectord/src/daemon/peer.rs` |
-| `session terminated` with `peer`, `rib_size` | `fn on_terminated`, same file |
+| `session established` with `peer`, `peer_as`, `hold_time` (logged by default) | `fn on_established`, `crates/pathvectord/src/daemon/peer.rs` |
+| `session down` with `peer`, `reason`, `notification`, `routes` (`warn` unless the daemon was asked to stop it; logged by default) | `fn session_down`, `crates/pathvectord/src/daemon/session_log.rs` |
+| `NOTIFICATION received` / `NOTIFICATION sent` with `notification` (`warn`, or `info` for an administrative Cease sent; logged by default) | `crates/pathvector-session/src/transport/mod.rs` |
 | `stop requested: shutting down` with `signal`, `mode`, `deadline_secs` | `crates/pathvectord/src/daemon/bootstrap.rs` |
 | `pathvectord stopped` (exit 0), `… Exit status 3` (`error`), `pathvectord stopped without finishing within the deadline` (`error`, exit 1) | `fn exit_code`, `crates/pathvectord/src/daemon/bootstrap.rs` |
 
@@ -221,7 +222,7 @@ The ones you will use most:
 | Ready, but no route reaches the router | `pathvector peer list`: is the session `Established`? | `pathvectord_sessions_held`: is the daemon waiting for `CompleteReplay`? |
 | Session Established, `ADV` is 0 | export policy (`export_default`; eBGP rejects by default, RFC 8212) | [chapter 5](05-outbound.md) |
 | `ADV` counts the route, the router doesn't have it | the **router**: its import policy and its own counters | [tutorial: Deny the route with policy](../tutorials/containerlab/index.md#deny-the-route-with-policy) |
-| A peer flaps | `pathvectord_bgp_sessions_terminated_total` by `reason`; `session terminated` log lines | [Troubleshooting](../deploy/troubleshooting.md) |
+| A peer flaps | `pathvectord_bgp_sessions_terminated_total` by `reason`; `session down` log lines | [Troubleshooting](../deploy/troubleshooting.md) |
 | Routes owed to a peer pile up | `pathvectord_bgp_outbound_oldest_pending_seconds` | [the flow model](../how/flow-model.md#how-to-find-a-blockage) |
 
 ## Exercises
