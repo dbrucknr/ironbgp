@@ -17,9 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use ironbgp_rib::{AdjRibIn, PeerId};
-use ironbgp_session::message::{
-    AsnWidth, BgpMessage, Capability, MAX_LEN_EXTENDED, OpenMessage,
-};
+use ironbgp_session::message::{AsnWidth, BgpMessage, Capability, MAX_LEN_EXTENDED, OpenMessage};
 use ironbgp_types::{Afi, AfiSafi, PeerType as BgpPeerType, Safi};
 
 use crate::message::{

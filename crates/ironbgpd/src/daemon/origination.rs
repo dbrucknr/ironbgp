@@ -162,9 +162,9 @@ impl DaemonState {
 mod tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
     use ironbgp_rib::BestPathChange;
     use ironbgp_types::{AsPath, NextHop, Nlri, Origin};
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 
     use super::*;
     use crate::daemon::tests::{make_state, with_recording_fib};

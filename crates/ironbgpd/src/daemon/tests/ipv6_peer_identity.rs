@@ -15,9 +15,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use ironbgp_session::message::{
-    Capability, GracefulRestartFamily, PathAttribute, UpdateMessage,
-};
+use ironbgp_session::message::{Capability, GracefulRestartFamily, PathAttribute, UpdateMessage};
 use ironbgp_session::transport::TerminationReason;
 use ironbgp_types::{AfiSafi, AsPath, Asn, Nlri, Origin, PeerType};
 

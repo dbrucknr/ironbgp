@@ -54,8 +54,7 @@ impl Pki {
             identity.certificate.clone(),
             identity.private_key.clone(),
         );
-        IronbgpClient::connect_tls(format!("https://127.0.0.1:{port}"), &tls)
-            .expect("connect_tls")
+        IronbgpClient::connect_tls(format!("https://127.0.0.1:{port}"), &tls).expect("connect_tls")
     }
 }
 
@@ -294,8 +293,8 @@ async fn unauthorized_callers_cannot_change_routing() {
         .expect("the daemon names itself");
 
     // No certificate and no TLS.
-    let mut plaintext = IronbgpClient::connect(format!("http://127.0.0.1:{}", h.port))
-        .expect("plaintext client");
+    let mut plaintext =
+        IronbgpClient::connect(format!("http://127.0.0.1:{}", h.port)).expect("plaintext client");
     assert!(
         plaintext.list_peers().await.is_err(),
         "plaintext was served"
@@ -379,8 +378,8 @@ async fn unauthorized_callers_cannot_change_routing() {
 async fn the_default_listener_is_not_reachable_from_outside() {
     let pki = Pki::new();
     let h = Setup::start("", &pki);
-    let mut client = IronbgpClient::connect(format!("http://127.0.0.1:{}", h.port))
-        .expect("plaintext client");
+    let mut client =
+        IronbgpClient::connect(format!("http://127.0.0.1:{}", h.port)).expect("plaintext client");
 
     let listed = tokio::time::timeout(Duration::from_secs(10), client.list_peers())
         .await

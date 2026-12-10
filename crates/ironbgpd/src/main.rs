@@ -277,9 +277,7 @@ mod log_filter_tests {
         );
         // Per-route lines alone, on top of the default.
         assert_eq!(
-            passed(Some(
-                "warn,ironbgpd::session=info,ironbgpd::route=debug"
-            )),
+            passed(Some("warn,ironbgpd::session=info,ironbgpd::route=debug")),
             [
                 "error",
                 "warn",

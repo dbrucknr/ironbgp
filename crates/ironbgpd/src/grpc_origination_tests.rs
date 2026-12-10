@@ -343,9 +343,7 @@ async fn an_originated_ipv6_route_that_loses_best_path_does_not_hide_the_winner(
             ironbgp_types::Origin::Igp,
             ironbgp_types::AsPath::new(),
         )
-        .next_hop(ironbgp_types::NextHop::V6(
-            "2001:db8::77".parse().unwrap(),
-        ))
+        .next_hop(ironbgp_types::NextHop::V6("2001:db8::77".parse().unwrap()))
         .local_pref(ironbgp_types::LocalPref::new(1000))
         .build();
         s.rib_insert_v6(peer, learned);
@@ -455,9 +453,7 @@ async fn withdrawing_what_was_not_originated_tells_a_watch_nothing() {
             ironbgp_types::Origin::Igp,
             ironbgp_types::AsPath::new(),
         )
-        .next_hop(ironbgp_types::NextHop::V6(
-            "2001:db8::77".parse().unwrap(),
-        ))
+        .next_hop(ironbgp_types::NextHop::V6("2001:db8::77".parse().unwrap()))
         .build();
         s.rib_insert_v6(PeerId::from(PEER.parse::<IpAddr>().unwrap()), learned);
     }

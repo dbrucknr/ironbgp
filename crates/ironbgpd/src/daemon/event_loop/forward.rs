@@ -26,9 +26,7 @@ pub(in crate::daemon) async fn forward_events<H: SessionHandle>(
         let _ = event_tx
             .send((
                 peer_ip,
-                SessionEvent::Retired(
-                    ironbgp_session::transport::NotificationDelivery::NotWritten,
-                ),
+                SessionEvent::Retired(ironbgp_session::transport::NotificationDelivery::NotWritten),
             ))
             .await;
     }

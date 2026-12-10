@@ -125,9 +125,7 @@ impl GracefulRestartState {
 /// order; propagating in address order keeps the Loc-RIB and Adj-RIB-Out
 /// lookups that follow cache-friendly (measured: ~25 % faster stale marking at
 /// 60 000 prefixes than propagating in hash order).
-pub(super) fn sorted_nlris<A: ironbgp_types::IpAddress>(
-    adj_rib_in: &AdjRibIn<A>,
-) -> Vec<Nlri<A>> {
+pub(super) fn sorted_nlris<A: ironbgp_types::IpAddress>(adj_rib_in: &AdjRibIn<A>) -> Vec<Nlri<A>> {
     let mut nlris: Vec<Nlri<A>> = adj_rib_in.routes().map(|(n, _)| *n).collect();
     nlris.sort_unstable();
     nlris

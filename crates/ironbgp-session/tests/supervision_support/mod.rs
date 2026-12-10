@@ -13,9 +13,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
 use ironbgp_session::framing::FramingError;
-use ironbgp_session::message::{
-    BgpMessage, Capability, OpenMessage, PathAttribute, UpdateMessage,
-};
+use ironbgp_session::message::{BgpMessage, Capability, OpenMessage, PathAttribute, UpdateMessage};
 use ironbgp_session::transport::{
     BgpReader, BgpTransport, BgpWriter, DEFAULT_CONNECT_RETRY_TIME, MessagesWritten, SessionConfig,
     SessionEvent, SessionHandle, SpawnedSessionHandle, spawn_with,

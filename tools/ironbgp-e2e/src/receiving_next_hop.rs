@@ -231,13 +231,7 @@ impl Receiver {
         let text = exec(
             &self.id,
             &[
-                "birdc",
-                "show",
-                "route",
-                prefix,
-                "protocol",
-                "ironbgpd",
-                "all",
+                "birdc", "show", "route", prefix, "protocol", "ironbgpd", "all",
             ],
         );
         if text.contains("Network not found") {

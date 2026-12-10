@@ -24,9 +24,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::time::{Duration, Instant};
 
 use ironbgp_rib::RouteBuilder;
-use ironbgp_session::message::{
-    Capability, GracefulRestartFamily, PathAttribute, UpdateMessage,
-};
+use ironbgp_session::message::{Capability, GracefulRestartFamily, PathAttribute, UpdateMessage};
 use ironbgp_session::transport::TerminationReason;
 use ironbgp_types::{AfiSafi, AsPath, Asn, NextHop, Nlri, Origin, PeerType};
 

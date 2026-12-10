@@ -205,10 +205,8 @@ async fn connection_replacing_an_established_session_claims_preserved_forwarding
             .unwrap();
         // The session waits for the newcomer's OPEN before answering.
         let (read, write) = peer.unwrap().into_split();
-        let mut writer = tokio_util::codec::FramedWrite::new(
-            write,
-            ironbgp_session::framing::BgpCodec::new(),
-        );
+        let mut writer =
+            tokio_util::codec::FramedWrite::new(write, ironbgp_session::framing::BgpCodec::new());
         futures::SinkExt::send(&mut writer, peer_open())
             .await
             .unwrap();

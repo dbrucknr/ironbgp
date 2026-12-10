@@ -456,10 +456,7 @@ async fn sigterm_shutdown_has_a_gr_helper_drop_our_routes_at_once() {
         .args(["stop", "--time=10", &h.ironbgpd_id])
         .status()
         .expect("docker stop ironbgpd");
-    assert!(
-        stopped.success(),
-        "docker stop ironbgpd failed: {stopped}"
-    );
+    assert!(stopped.success(), "docker stop ironbgpd failed: {stopped}");
 
     // Half the 30 s restart window from the SIGTERM: GoBGP's stale-route
     // timer cannot explain it, only the NOTIFICATION. GoBGP must stay
@@ -505,9 +502,7 @@ async fn no_gr_gobgp_withdraws_routes_immediately_on_session_loss() {
     // Without GR, GoBGP must withdraw the route within a few seconds.
     wait_for_gobgp_rib_withdrawn(&h.gobgpd_id, "192.0.2.0/24", Duration::from_secs(15))
         .await
-        .expect(
-            "GoBGP must withdraw 192.0.2.0/24 immediately when ironbgpd has no GR configured",
-        );
+        .expect("GoBGP must withdraw 192.0.2.0/24 immediately when ironbgpd has no GR configured");
 }
 
 /// RFC 4724 §3 — When `restarting = true` is set, ironbgpd sends R=1 in OPEN.

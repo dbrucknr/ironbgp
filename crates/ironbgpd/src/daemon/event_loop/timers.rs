@@ -171,9 +171,8 @@ mod tests {
         );
         state.route_activity.originated(false, 7);
         let state = Arc::new(RwLock::new(state));
-        let (captured, _guard) = capture(tracing_subscriber::EnvFilter::new(
-            "ironbgpd::route=info",
-        ));
+        let (captured, _guard) =
+            capture(tracing_subscriber::EnvFilter::new("ironbgpd::route=info"));
 
         super::on_heartbeat(&state).await;
         super::on_heartbeat(&state).await;

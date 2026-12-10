@@ -37,9 +37,7 @@ pub(crate) mod tests {
         >,
         /// Queued batches for `watch_routes`. Each `watch_routes` call drains one batch.
         pub route_events: std::collections::VecDeque<
-            Vec<
-                Result<ironbgp_client::types::RouteEvent, ironbgp_client::error::ClientError>,
-            >,
+            Vec<Result<ironbgp_client::types::RouteEvent, ironbgp_client::error::ClientError>>,
         >,
         /// Every `originate_route` request, shared so a test can read it after
         /// the mock has been moved into `run_with`.
@@ -87,23 +85,19 @@ pub(crate) mod tests {
         async fn get_peer(
             &mut self,
             _address: std::net::IpAddr,
-        ) -> Result<ironbgp_client::types::PeerState, ironbgp_client::error::ClientError>
-        {
+        ) -> Result<ironbgp_client::types::PeerState, ironbgp_client::error::ClientError> {
             if let Some(e) = self.check_error() {
                 return Err(e);
             }
             self.peers.first().cloned().ok_or_else(|| {
-                ironbgp_client::error::ClientError::Rpc(tonic::Status::not_found(
-                    "peer not found",
-                ))
+                ironbgp_client::error::ClientError::Rpc(tonic::Status::not_found("peer not found"))
             })
         }
 
         async fn list_routes(
             &mut self,
             _peer: Option<std::net::IpAddr>,
-        ) -> Result<Vec<ironbgp_client::types::Route>, ironbgp_client::error::ClientError>
-        {
+        ) -> Result<Vec<ironbgp_client::types::Route>, ironbgp_client::error::ClientError> {
             if let Some(e) = self.check_error() {
                 return Err(e);
             }
@@ -124,8 +118,7 @@ pub(crate) mod tests {
         async fn list_candidates(
             &mut self,
             _prefix: &str,
-        ) -> Result<Vec<ironbgp_client::types::Route>, ironbgp_client::error::ClientError>
-        {
+        ) -> Result<Vec<ironbgp_client::types::Route>, ironbgp_client::error::ClientError> {
             if let Some(e) = self.check_error() {
                 return Err(e);
             }
@@ -158,10 +151,8 @@ pub(crate) mod tests {
 
         async fn list_stored_policies(
             &mut self,
-        ) -> Result<
-            Vec<ironbgp_client::types::StoredPolicy>,
-            ironbgp_client::error::ClientError,
-        > {
+        ) -> Result<Vec<ironbgp_client::types::StoredPolicy>, ironbgp_client::error::ClientError>
+        {
             if let Some(e) = self.check_error() {
                 return Err(e);
             }
@@ -189,10 +180,8 @@ pub(crate) mod tests {
         async fn originate_route(
             &mut self,
             params: ironbgp_client::types::OriginateRouteParams,
-        ) -> Result<
-            Vec<ironbgp_client::types::AdvertisedNextHop>,
-            ironbgp_client::error::ClientError,
-        > {
+        ) -> Result<Vec<ironbgp_client::types::AdvertisedNextHop>, ironbgp_client::error::ClientError>
+        {
             self.originate_calls.lock().unwrap().push(params);
             if let Some(e) = self.check_error() {
                 return Err(e);
@@ -203,10 +192,8 @@ pub(crate) mod tests {
         async fn originate_routes(
             &mut self,
             routes: Vec<ironbgp_client::types::OriginateRouteParams>,
-        ) -> Result<
-            ironbgp_client::types::OriginateRoutesOutcome,
-            ironbgp_client::error::ClientError,
-        > {
+        ) -> Result<ironbgp_client::types::OriginateRoutesOutcome, ironbgp_client::error::ClientError>
+        {
             if let Some(e) = self.check_error() {
                 return Err(e);
             }
@@ -284,8 +271,7 @@ pub(crate) mod tests {
 
         async fn list_originated_routes(
             &mut self,
-        ) -> Result<Vec<ironbgp_client::types::Route>, ironbgp_client::error::ClientError>
-        {
+        ) -> Result<Vec<ironbgp_client::types::Route>, ironbgp_client::error::ClientError> {
             if let Some(e) = self.check_error() {
                 return Err(e);
             }
@@ -295,8 +281,7 @@ pub(crate) mod tests {
         async fn list_all_routes(
             &mut self,
             _peer: Option<std::net::IpAddr>,
-        ) -> Result<Vec<ironbgp_client::types::Route>, ironbgp_client::error::ClientError>
-        {
+        ) -> Result<Vec<ironbgp_client::types::Route>, ironbgp_client::error::ClientError> {
             if let Some(e) = self.check_error() {
                 return Err(e);
             }
@@ -367,8 +352,7 @@ pub(crate) mod tests {
 
         async fn get_rpki_status(
             &mut self,
-        ) -> Result<ironbgp_client::types::RpkiStatus, ironbgp_client::error::ClientError>
-        {
+        ) -> Result<ironbgp_client::types::RpkiStatus, ironbgp_client::error::ClientError> {
             if let Some(e) = self.check_error() {
                 return Err(e);
             }

@@ -31,9 +31,7 @@ use std::{
 };
 
 use futures::{StreamExt as _, stream::FuturesUnordered};
-use ironbgp_session::transport::{
-    CloseDrains, NotificationDelivery, SessionCommand, SessionEvent,
-};
+use ironbgp_session::transport::{CloseDrains, NotificationDelivery, SessionCommand, SessionEvent};
 use tokio::{
     sync::{RwLock, mpsc, oneshot},
     time::{Instant, timeout_at},

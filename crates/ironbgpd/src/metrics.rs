@@ -120,10 +120,10 @@
 
 use std::net::{IpAddr, SocketAddr};
 
+use ironbgp_session::transport::TerminationReason;
 use metrics_exporter_prometheus::{
     BuildError, ExporterFuture, Matcher, PrometheusBuilder, PrometheusRecorder,
 };
-use ironbgp_session::transport::TerminationReason;
 
 use crate::metrics_endpoint::MetricsEndpoint;
 use crate::supervision::{

@@ -1286,9 +1286,7 @@ mod tests {
 
     use ironbgp_policy::DefaultAction;
     use ironbgp_rib::BestPathChange;
-    use ironbgp_session::message::{
-        Capability, MpReachNlri, PathAttribute, Prefix, UpdateMessage,
-    };
+    use ironbgp_session::message::{Capability, MpReachNlri, PathAttribute, Prefix, UpdateMessage};
     use ironbgp_session::transport::TerminationReason;
     use ironbgp_types::{AfiSafi, AsPath, Asn, NextHop, Nlri, Origin, PeerType};
 

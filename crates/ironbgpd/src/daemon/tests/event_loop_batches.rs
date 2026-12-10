@@ -9,9 +9,7 @@ use std::{
 
 use ironbgp_rib::oracle::NextHopOracle;
 use ironbgp_session::fsm::SessionInfo;
-use ironbgp_session::message::{
-    Capability, GracefulRestartFamily, PathAttribute, UpdateMessage,
-};
+use ironbgp_session::message::{Capability, GracefulRestartFamily, PathAttribute, UpdateMessage};
 use ironbgp_session::transport::{SessionCommand, SessionEvent, TerminationReason};
 use ironbgp_types::{AfiSafi, AsPath, Asn, NextHop, Nlri, Origin, PeerType};
 use tokio::sync::mpsc;
@@ -241,9 +239,7 @@ async fn coalesced_terminated_zeroes_session_up_and_counts_every_update() {
     event_tx
         .send((
             peer_ip,
-            SessionEvent::Terminated(
-                ironbgp_session::transport::TerminationReason::OperatorStop,
-            ),
+            SessionEvent::Terminated(ironbgp_session::transport::TerminationReason::OperatorStop),
         ))
         .await
         .unwrap();

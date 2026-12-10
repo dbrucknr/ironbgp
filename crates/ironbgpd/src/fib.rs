@@ -1965,10 +1965,10 @@ mod tests {
         time::Duration,
     };
 
-    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
     use ironbgp_rib::{BestPathChange, RouteBuilder};
     use ironbgp_sys::FibWrite;
     use ironbgp_types::{AsPath, NextHop, Nlri, Origin};
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 
     use ironbgp_sys::fib::ImmediateNextHop;
 

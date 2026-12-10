@@ -296,8 +296,7 @@ mod tests {
             None
         }
         fn as_path(&self) -> &ironbgp_types::AsPath {
-            static EMPTY: std::sync::OnceLock<ironbgp_types::AsPath> =
-                std::sync::OnceLock::new();
+            static EMPTY: std::sync::OnceLock<ironbgp_types::AsPath> = std::sync::OnceLock::new();
             EMPTY.get_or_init(ironbgp_types::AsPath::new)
         }
         fn communities(&self) -> &[ironbgp_types::Community] {
@@ -372,9 +371,7 @@ mod tests {
         route.set_origin(ironbgp_types::Origin::Egp);
         route.set_local_pref(Some(ironbgp_types::LocalPref::new(100)));
         route.set_med(Some(ironbgp_types::Med::new(50)));
-        route.set_as_path(ironbgp_types::AsPath::from_sequence(vec![Asn::new(
-            65001,
-        )]));
+        route.set_as_path(ironbgp_types::AsPath::from_sequence(vec![Asn::new(65001)]));
         route.set_communities(vec![ironbgp_types::Community::from_parts(65001, 1)]);
         route.set_large_communities(vec![ironbgp_types::LargeCommunity::new(65001, 1, 1)]);
         route.set_extended_communities(vec![]);

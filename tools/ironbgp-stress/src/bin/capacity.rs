@@ -5210,12 +5210,8 @@ mod tests {
                 "{report}"
             );
             assert!(report.contains(&format!("- ironbgpd {label} 1000 run 1: boom")));
-            assert!(report.contains(&format!(
-                "| ironbgpd | {label} | 1000 | originate.wall_s |"
-            )));
-            assert!(report.contains(&format!(
-                "ironbgpd\t{label}\t1000\t1\toriginate.wall_s\t"
-            )));
+            assert!(report.contains(&format!("| ironbgpd | {label} | 1000 | originate.wall_s |")));
+            assert!(report.contains(&format!("ironbgpd\t{label}\t1000\t1\toriginate.wall_s\t")));
             let csv = report
                 .split("## CSV fields")
                 .nth(1)

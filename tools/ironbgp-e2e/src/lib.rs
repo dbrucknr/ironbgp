@@ -2274,11 +2274,8 @@ impl FibHarness {
                 .map(|p| format!("\"{p}\""))
                 .collect::<Vec<_>>()
                 .join(", ");
-            writeln!(
-                ironbgpd_config,
-                "blackhole_authorized_prefixes = [{list}]"
-            )
-            .expect("write blackhole_authorized_prefixes");
+            writeln!(ironbgpd_config, "blackhole_authorized_prefixes = [{list}]")
+                .expect("write blackhole_authorized_prefixes");
         }
         if !settings.is_empty() {
             let path = ironbgpd_config.path();
@@ -4909,9 +4906,8 @@ impl RrHarness {
         let ironbgpd_id = ironbgpd.id().to_owned();
         let ironbgpd_addr = container_network_ip(&ironbgpd_id, &network_name);
 
-        let mut management =
-            IronbgpClient::connect(format!("http://127.0.0.1:{grpc_host_port}"))
-                .expect("connect IronbgpClient");
+        let mut management = IronbgpClient::connect(format!("http://127.0.0.1:{grpc_host_port}"))
+            .expect("connect IronbgpClient");
 
         wait_for_established(&mut management, client_addr, Duration::from_secs(30))
             .await
@@ -5559,9 +5555,8 @@ impl RrHarness {
         let ironbgpd_id = ironbgpd.id().to_owned();
         let ironbgpd_addr = container_network_ip(&ironbgpd_id, &network_name);
 
-        let mut management =
-            IronbgpClient::connect(format!("http://127.0.0.1:{grpc_host_port}"))
-                .expect("connect IronbgpClient");
+        let mut management = IronbgpClient::connect(format!("http://127.0.0.1:{grpc_host_port}"))
+            .expect("connect IronbgpClient");
 
         wait_for_established(&mut management, client_addr, Duration::from_secs(30))
             .await
@@ -7602,8 +7597,7 @@ fn write_daemon_config_unknown_transitive_attr(
     observer_ip: Ipv4Addr,
     observer_as: u32,
 ) -> NamedTempFile {
-    let mut f =
-        NamedTempFile::new().expect("create temp ironbgpd unknown-transitive-attr config");
+    let mut f = NamedTempFile::new().expect("create temp ironbgpd unknown-transitive-attr config");
     write!(
         f,
         r#"
@@ -8489,14 +8483,9 @@ impl GrReconnectHarness {
     ///
     /// Panics if that is not logged within 30 s.
     pub async fn wait_for_session_loss(&self) {
-        wait_for_log_lines(
-            &self.ironbgpd_id,
-            GR_HELPER_LOG,
-            1,
-            Duration::from_secs(30),
-        )
-        .await
-        .expect("ironbgpd did not lose the session into GR helper mode");
+        wait_for_log_lines(&self.ironbgpd_id, GR_HELPER_LOG, 1, Duration::from_secs(30))
+            .await
+            .expect("ironbgpd did not lose the session into GR helper mode");
     }
 
     /// Waits until the session has been established a second time, and returns

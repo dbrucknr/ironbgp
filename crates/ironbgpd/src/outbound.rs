@@ -2507,14 +2507,10 @@ mod v6_tests {
     fn test_route_v6_to_attributes_with_atomic_aggregate() {
         use ironbgp_rib::RouteBuilder;
         let n = nlri6("2001:db8::/32");
-        let route = RouteBuilder::new(
-            n,
-            ironbgp_types::Origin::Igp,
-            ironbgp_types::AsPath::new(),
-        )
-        .atomic_aggregate()
-        .next_hop(NextHop::V6("2001:db8::1".parse().unwrap()))
-        .build();
+        let route = RouteBuilder::new(n, ironbgp_types::Origin::Igp, ironbgp_types::AsPath::new())
+            .atomic_aggregate()
+            .next_hop(NextHop::V6("2001:db8::1".parse().unwrap()))
+            .build();
         let (attrs, _) = route_v6_to_attributes(&route, PeerType::Internal, true);
         assert!(
             attrs
@@ -4841,8 +4837,7 @@ mod propagate_tests {
         let mut loc_rib: LocRib<Ipv4Addr> = LocRib::new();
         loc_rib.insert(src, route_v4(n), &ironbgp_rib::oracle::AlwaysReachable);
 
-        let mut policy: Policy<ironbgp_rib::Route<Ipv4Addr>> =
-            Policy::new(DefaultAction::Accept);
+        let mut policy: Policy<ironbgp_rib::Route<Ipv4Addr>> = Policy::new(DefaultAction::Accept);
         policy.add_term(Term::new(
             AnyCondition,
             ActionSequence::new()
@@ -4888,8 +4883,7 @@ mod propagate_tests {
             &ironbgp_rib::oracle::AlwaysReachable,
         );
 
-        let mut policy: Policy<ironbgp_rib::Route<Ipv4Addr>> =
-            Policy::new(DefaultAction::Accept);
+        let mut policy: Policy<ironbgp_rib::Route<Ipv4Addr>> = Policy::new(DefaultAction::Accept);
         policy.add_term(Term::new(
             AnyCondition,
             ActionSequence::new()

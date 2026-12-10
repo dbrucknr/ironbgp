@@ -82,9 +82,7 @@ async fn main() {
         .expect("usage: mock_bgp_collision_peer <ironbgpd-dial-target> <scenario>");
 
     let listener = TcpListener::bind("0.0.0.0:179").await.expect("bind :179");
-    println!(
-        "mock_bgp_collision_peer ({scenario}) listening on :179, will dial {ironbgpd_target}"
-    );
+    println!("mock_bgp_collision_peer ({scenario}) listening on :179, will dial {ironbgpd_target}");
 
     // Connection #1 must be ironbgpd's own outbound dial to this mock —
     // but Docker's own HEALTHCHECK (`nc -z 127.0.0.1 179`) also connects to
@@ -251,10 +249,7 @@ async fn collision_scenario(
 /// produced — ironbgpd's own TCP stack sees nothing wrong), and dials a
 /// fresh connection #2, again advertising GracefulRestart. Per the fix,
 /// ironbgpd must silently adopt connection #2 with no NOTIFICATION.
-async fn gr_established_override(
-    mut framed1: Framed<TcpStream, BgpCodec>,
-    ironbgpd_target: &str,
-) {
+async fn gr_established_override(mut framed1: Framed<TcpStream, BgpCodec>, ironbgpd_target: &str) {
     // RFC 4724 §3: the family list (not just the bare capability) is what
     // tells the receiving speaker which AFI/SAFIs it should actually retain
     // routes for — an empty list means "GR-negotiated but nothing declared

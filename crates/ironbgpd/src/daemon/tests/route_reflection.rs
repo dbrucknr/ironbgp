@@ -497,9 +497,7 @@ fn route_v6_ibgp(prefix: &str) -> Route<Ipv6Addr> {
     use ironbgp_types::{AsPath, Origin};
     // A received route always has a next hop (RFC 4760 §3).
     RouteBuilder::new(nlri_v6_rr(prefix), Origin::Igp, AsPath::new())
-        .next_hop(ironbgp_types::NextHop::V6(
-            "2001:db8::1".parse().unwrap(),
-        ))
+        .next_hop(ironbgp_types::NextHop::V6("2001:db8::1".parse().unwrap()))
         .peer_type(PeerType::Internal)
         .build()
 }

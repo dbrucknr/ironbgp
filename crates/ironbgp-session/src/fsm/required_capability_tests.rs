@@ -255,10 +255,7 @@ fn family() -> impl Strategy<Value = (u16, u8)> {
 }
 
 fn afi_safi((afi, safi): (u16, u8)) -> AfiSafi {
-    AfiSafi::new(
-        ironbgp_types::Afi::new(afi),
-        ironbgp_types::Safi::new(safi),
-    )
+    AfiSafi::new(ironbgp_types::Afi::new(afi), ironbgp_types::Safi::new(safi))
 }
 
 proptest! {

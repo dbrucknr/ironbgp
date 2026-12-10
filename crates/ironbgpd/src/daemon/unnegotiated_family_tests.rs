@@ -48,12 +48,12 @@
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 use ironbgp_session::message::{
     BgpMessage, Capability, NotificationError, NotificationMessage, UpdateMessage, UpdateMsgError,
 };
 use ironbgp_session::transport::TerminationReason;
 use ironbgp_types::{AfiSafi, Nlri, PeerType};
+use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 
 use super::DaemonState;
 use super::handle_session_terminated;

@@ -28,8 +28,7 @@ struct MockSessionHandle {
 
 /// What `set_reconnect_capabilities` was given, and whether `start` had
 /// already run by then.
-type ReconnectCapabilities =
-    Arc<Mutex<Option<(Vec<ironbgp_session::message::Capability>, bool)>>>;
+type ReconnectCapabilities = Arc<Mutex<Option<(Vec<ironbgp_session::message::Capability>, bool)>>>;
 
 impl SessionHandle for MockSessionHandle {
     async fn start(&self) {

@@ -34,16 +34,14 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
 use ironbgp_client::types::{Origin as ApiOrigin, OriginateRouteParams, SessionState};
 use ironbgp_client::{DaemonClient, IronbgpClient};
-use ironbgp_session::message::{
-    BgpMessage, Capability, OpenMessage, PathAttribute, UpdateMessage,
-};
+use ironbgp_session::message::{BgpMessage, Capability, OpenMessage, PathAttribute, UpdateMessage};
 use ironbgp_session::transport::{
     self, SessionCommand, SessionConfig, SessionEvent, SpawnedSessionHandle, TerminationReason,
 };
 use ironbgp_types::{AsPath, Asn, Community, Nlri, Origin, PeerType};
+use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
 use tokio::net::TcpListener;
 use tokio::sync::{RwLock, mpsc};
 

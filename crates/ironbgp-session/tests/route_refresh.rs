@@ -75,10 +75,7 @@ async fn next_event(handle: &mut impl SessionHandle) -> SessionEvent {
         .expect("session exited")
 }
 
-async fn established() -> (
-    ironbgp_session::transport::SpawnedSessionHandle,
-    TcpStream,
-) {
+async fn established() -> (ironbgp_session::transport::SpawnedSessionHandle, TcpStream) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let mut handle = spawn(config(addr));

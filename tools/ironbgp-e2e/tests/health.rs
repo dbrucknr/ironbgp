@@ -105,10 +105,7 @@ fn any_health_address_is_asked_where_it_listens() {
         wait_container_healthy(&ironbgpd.0, Duration::from_secs(30));
 
         // The premise: healthy was decided by /readyz on this listener.
-        let health = exec(
-            &ironbgpd.0,
-            "ss -Hltn \"sport = :$PATHVECTOR_HEALTH_PORT\"",
-        );
+        let health = exec(&ironbgpd.0, "ss -Hltn \"sport = :$PATHVECTOR_HEALTH_PORT\"");
         assert!(
             health.contains(&format!("{listens}:{PATHVECTORD_HEALTH_PORT} ")),
             "health_address {address}: {health:?}"
@@ -155,9 +152,6 @@ fn without_a_health_listener_any_management_address_is_healthy() {
         "{grpc:?}"
     );
     assert!(!grpc.contains("127.0.0.1:"), "{grpc:?}");
-    let health = exec(
-        &ironbgpd.0,
-        "ss -Hltn \"sport = :$PATHVECTOR_HEALTH_PORT\"",
-    );
+    let health = exec(&ironbgpd.0, "ss -Hltn \"sport = :$PATHVECTOR_HEALTH_PORT\"");
     assert!(health.trim().is_empty(), "{health:?}");
 }

@@ -109,9 +109,7 @@ fn over_limit(family: Family) -> UpdateMessage {
                 if let PathAttribute::MpReachNlri(reach) = attr {
                     reach
                         .prefixes
-                        .push(ironbgp_session::message::Prefix::V6(p6(
-                            "2001:db8:2::/48",
-                        )));
+                        .push(ironbgp_session::message::Prefix::V6(p6("2001:db8:2::/48")));
                 }
             }
             msg

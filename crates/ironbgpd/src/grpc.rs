@@ -1774,11 +1774,7 @@ async fn refuse_unmet_in_holds(
 
 /// Adds what is wrong with `route`, if it requires its next hop and some
 /// established peer would be sent another.
-fn unmet_v4(
-    state: &DaemonState,
-    route: &ironbgp_rib::Route<Ipv4Addr>,
-    problems: &mut Vec<String>,
-) {
+fn unmet_v4(state: &DaemonState, route: &ironbgp_rib::Route<Ipv4Addr>, problems: &mut Vec<String>) {
     if !route.next_hop_required() {
         return;
     }
@@ -1794,11 +1790,7 @@ fn unmet_v4(
 }
 
 /// [`unmet_v4`] for an IPv6 route.
-fn unmet_v6(
-    state: &DaemonState,
-    route: &ironbgp_rib::Route<Ipv6Addr>,
-    problems: &mut Vec<String>,
-) {
+fn unmet_v6(state: &DaemonState, route: &ironbgp_rib::Route<Ipv6Addr>, problems: &mut Vec<String>) {
     if !route.next_hop_required() {
         return;
     }
@@ -2810,10 +2802,7 @@ mod tests {
         Arc::new(RwLock::new(make_state(local_as, peers)))
     }
 
-    fn route_igp(
-        n: ironbgp_types::Nlri<Ipv4Addr>,
-        pt: PeerType,
-    ) -> ironbgp_rib::Route<Ipv4Addr> {
+    fn route_igp(n: ironbgp_types::Nlri<Ipv4Addr>, pt: PeerType) -> ironbgp_rib::Route<Ipv4Addr> {
         RouteBuilder::new(n, Origin::Igp, AsPath::from_sequence(vec![Asn::new(65002)]))
             .next_hop(NextHop::V4("10.0.0.1".parse().unwrap()))
             .peer_type(pt)

@@ -282,11 +282,7 @@ async fn an_internal_peers_malformed_local_pref_withdraws_the_route() {
 }
 
 /// Waits until the daemon holds `prefix` with this MED, and returns it.
-async fn wait_for_med(
-    daemon: &mut Daemon,
-    prefix: &str,
-    med: u32,
-) -> ironbgp_client::types::Route {
+async fn wait_for_med(daemon: &mut Daemon, prefix: &str, med: u32) -> ironbgp_client::types::Route {
     let deadline = Instant::now() + TIMEOUT;
     loop {
         let candidates = daemon.client.list_candidates(prefix).await.unwrap();

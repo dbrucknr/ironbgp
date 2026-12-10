@@ -468,14 +468,7 @@ mod tests {
 
     #[test]
     fn peer_add_minimal_parses() {
-        let cli = Cli::parse_from([
-            "ironbgp",
-            "peer",
-            "add",
-            "10.0.0.3",
-            "--remote-as",
-            "65003",
-        ]);
+        let cli = Cli::parse_from(["ironbgp", "peer", "add", "10.0.0.3", "--remote-as", "65003"]);
         if let Commands::Peer {
             command:
                 PeerCommands::Add {
@@ -681,14 +674,7 @@ mod tests {
         for (args, daemon) in [
             // Without a global --address: the default endpoint.
             (
-                vec![
-                    "ironbgp",
-                    "peer",
-                    "add",
-                    "10.0.0.3",
-                    "--remote-as",
-                    "65003",
-                ],
+                vec!["ironbgp", "peer", "add", "10.0.0.3", "--remote-as", "65003"],
                 "http://127.0.0.1:50051",
             ),
             // Before the subcommand, where the README puts it.
@@ -736,25 +722,11 @@ mod tests {
                 "http://127.0.0.1:50051",
             ),
             (
-                vec![
-                    "ironbgp",
-                    "--address",
-                    DAEMON,
-                    "peer",
-                    "remove",
-                    "10.0.0.9",
-                ],
+                vec!["ironbgp", "--address", DAEMON, "peer", "remove", "10.0.0.9"],
                 DAEMON,
             ),
             (
-                vec![
-                    "ironbgp",
-                    "peer",
-                    "remove",
-                    "10.0.0.9",
-                    "--address",
-                    DAEMON,
-                ],
+                vec!["ironbgp", "peer", "remove", "10.0.0.9", "--address", DAEMON],
                 DAEMON,
             ),
         ] {
@@ -810,8 +782,8 @@ mod tests {
             "[::1]:50051",
             "daemon",
         ] {
-            let err = Cli::try_parse_from(["ironbgp", "--address", bad, "peer", "list"])
-                .expect_err(bad);
+            let err =
+                Cli::try_parse_from(["ironbgp", "--address", bad, "peer", "list"]).expect_err(bad);
             assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation, "{bad}");
         }
         for good in [

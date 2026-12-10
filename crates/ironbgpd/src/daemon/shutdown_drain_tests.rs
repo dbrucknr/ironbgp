@@ -30,7 +30,6 @@ use std::{
 };
 
 use futures::StreamExt;
-use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
 use ironbgp_session::{
     framing::{BgpCodec, FramingError},
     message::{
@@ -43,6 +42,7 @@ use ironbgp_session::{
     },
 };
 use ironbgp_types::{AfiSafi, AsPath, Asn, Nlri, Origin};
+use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
 use tokio::{
     io::AsyncWriteExt,
     net::TcpSocket,

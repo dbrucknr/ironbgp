@@ -143,13 +143,7 @@ fn docker(args: &[&str]) {
 fn bird_blocks(bird: &str) -> Option<BTreeSet<String>> {
     let out = Command::new("docker")
         .args([
-            "exec",
-            bird,
-            "birdc",
-            "show",
-            "route",
-            "protocol",
-            "ironbgpd",
+            "exec", bird, "birdc", "show", "route", "protocol", "ironbgpd",
         ])
         .output()
         .ok()?;
@@ -311,12 +305,8 @@ fn established_again(lines: &[&str]) -> Option<usize> {
 /// gap" or as either order.
 fn window(log: &str) -> Result<(), &'static str> {
     let lines: Vec<&str> = log.lines().collect();
-    let detected = find(
-        &lines,
-        0,
-        &["ironbgpd: Neighbor graceful restart detected"],
-    )
-    .ok_or("BIRD detecting the restart")?;
+    let detected = find(&lines, 0, &["ironbgpd: Neighbor graceful restart detected"])
+        .ok_or("BIRD detecting the restart")?;
     find(&lines, detected, &["ironbgpd: BGP session closed"])
         .ok_or("the session closing after BIRD detected the restart")?;
     let established = established_again(&lines).ok_or("the session established again")?;

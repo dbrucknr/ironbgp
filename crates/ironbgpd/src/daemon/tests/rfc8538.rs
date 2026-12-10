@@ -96,9 +96,9 @@ fn announce(prefixes: &[&str]) -> UpdateMessage {
         withdrawn: vec![],
         attributes: vec![
             ironbgp_session::message::PathAttribute::Origin(Origin::Igp),
-            ironbgp_session::message::PathAttribute::AsPath(AsPath::from_sequence(vec![
-                Asn::new(PEER_AS),
-            ])),
+            ironbgp_session::message::PathAttribute::AsPath(AsPath::from_sequence(vec![Asn::new(
+                PEER_AS,
+            )])),
             ironbgp_session::message::PathAttribute::NextHop(PEER_IP),
         ],
         announced: prefixes.iter().map(|s| nlri(s)).collect(),

@@ -30,10 +30,10 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
-use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
 use ironbgp_rib::{PeerId, RouteBuilder};
 use ironbgp_session::message::{Capability, PathAttribute, Prefix, UpdateMessage};
 use ironbgp_types::{AfiSafi, AsPath, Asn, NextHop, Nlri, Origin, PeerType};
+use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
 use tokio::sync::RwLock;
 use tonic::Request;
 

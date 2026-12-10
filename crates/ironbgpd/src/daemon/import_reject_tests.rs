@@ -42,9 +42,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use ironbgp_policy::{CommunityCondition, DefaultAction, Policy, Reject, Term};
 use ironbgp_rib::oracle::AlwaysReachable;
 use ironbgp_rib::{AdjRibIn, BestPathChange, LocRib, PeerId, Route};
-use ironbgp_session::message::{
-    MpReachNlri, MpUnreachNlri, PathAttribute, Prefix, UpdateMessage,
-};
+use ironbgp_session::message::{MpReachNlri, MpUnreachNlri, PathAttribute, Prefix, UpdateMessage};
 use ironbgp_types::{AfiSafi, AsPath, Asn, Community, NextHop, Nlri, Origin, PeerType, Role};
 use proptest::prelude::*;
 

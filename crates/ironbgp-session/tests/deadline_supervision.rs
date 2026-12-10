@@ -408,9 +408,7 @@ async fn permanent_consumer_stall_ends_in_a_bounded_overload_reset() {
     assert!(peer.sent().iter().any(|s| matches!(
         &s.msg,
         BgpMessage::Notification(NotificationMessage {
-            error: NotificationError::Cease(
-                ironbgp_session::message::CeaseError::OutOfResources
-            ),
+            error: NotificationError::Cease(ironbgp_session::message::CeaseError::OutOfResources),
             ..
         })
     )));

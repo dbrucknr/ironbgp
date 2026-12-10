@@ -80,11 +80,7 @@ struct Args {
     runs: u32,
 
     /// Comma-separated daemons: ironbgpd,bird,frr,gobgp
-    #[arg(
-        long,
-        default_value = "ironbgpd,bird,frr,gobgp",
-        value_delimiter = ','
-    )]
+    #[arg(long, default_value = "ironbgpd,bird,frr,gobgp", value_delimiter = ',')]
     daemons: Vec<String>,
 
     #[arg(long, default_value = "target/release/ironbgpd")]
@@ -898,8 +894,7 @@ async fn connect_retry(i: usize, bgp: SocketAddr) -> Res<PeerHandle> {
 /// How many of the peers' sentinel routes the daemon's table holds.
 async fn sentinels_present(kind: Kind, peers: usize) -> Res<usize> {
     if kind == Kind::Ironbgpd {
-        let mut c =
-            IronbgpClient::connect("http://127.0.0.1:51200").map_err(|e| e.to_string())?;
+        let mut c = IronbgpClient::connect("http://127.0.0.1:51200").map_err(|e| e.to_string())?;
         let mut n = 0;
         for i in 0..peers {
             if bounded(c.get_best_route(&format!("{}/32", sentinel(i))))

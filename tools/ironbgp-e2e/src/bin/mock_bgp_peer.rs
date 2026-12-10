@@ -30,9 +30,7 @@ use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
 use ironbgp_session::framing::BgpCodec;
-use ironbgp_session::message::{
-    BgpMessage, Capability, OpenMessage, PathAttribute, UpdateMessage,
-};
+use ironbgp_session::message::{BgpMessage, Capability, OpenMessage, PathAttribute, UpdateMessage};
 use ironbgp_types::{AfiSafi, AsPath, Asn, Origin};
 use tokio::net::TcpListener;
 use tokio_util::codec::Framed;

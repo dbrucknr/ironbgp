@@ -149,10 +149,7 @@ async fn each_route_originated_or_withdrawn_is_one_debug_line() {
 /// The default filter and `RUST_LOG=info` write no per-route line.
 #[tokio::test(flavor = "current_thread")]
 async fn without_debug_on_the_route_target_no_route_line_is_written() {
-    for filter in [
-        "warn,ironbgpd::session=info,ironbgpd::route=info",
-        "info",
-    ] {
+    for filter in ["warn,ironbgpd::session=info,ironbgpd::route=info", "info"] {
         let state = state();
         let service = OriginationServiceImpl::new(Arc::clone(&state));
         let (captured, _guard) = capture(EnvFilter::new(filter));
