@@ -1346,3 +1346,116 @@ async fn the_latency_check_fails_when_changes_ahead_wait_for_the_walk() {
         "the check missed a block that waited for the walk"
     );
 }
+
+// ── (i) A single change during a batch's backlog (ADR-082) ───────────────
+
+/// What a peer that stopped reading during a large batch saw once it read
+/// again: how many UPDATEs it read before a single block, and before a
+/// single unblock, both made after the batch was applied (`OriginateRoute`
+/// and `WithdrawOriginatedRoute` call `originate_route` and
+/// `withdraw_originated_route`).
+struct Backlog {
+    batch: u32,
+    /// UPDATEs read until the block was there, and until the unblocked
+    /// prefix was gone.
+    block_after: u32,
+    unblock_after: u32,
+}
+
+async fn single_changes_during_a_batch_backlog() -> Backlog {
+    // Twice the usual dump, so that what the connection's buffers hold
+    // (up to a few megabytes, depending on the host) is well under half.
+    const BATCH: u32 = 2 * LONG_DUMP;
+    let daemon = Daemon::start(&[FIRST_PEER], |_| {}).await;
+    // Announced, and at the peer, before the batch: the single unblock.
+    let held = prefix(BATCH);
+    daemon.originate(&BTreeMap::from([(held, 5)])).await;
+    let mut peer = daemon.accept(0).await;
+    // RFC 4271 §4.4: a peer that sends nothing during a long read is rightly
+    // closed (#253).
+    let _alive = peer.keep_alive();
+    peer.read_initial_update().await;
+    assert_eq!(peer.table, BTreeMap::from([(held, 5)]));
+
+    // The batch, one request, while the peer does not read: its UPDATEs
+    // fill the session's queue and the connection, and the rest stays owed
+    // in the daemon.
+    let batch = distinct_routes(BATCH);
+    daemon.originate_large(&batch).await;
+    drop(daemon.while_owed(FIRST_PEER, prefix(BATCH - 1)).await);
+
+    // Single changes, as the management API makes them.
+    let block = prefix(BATCH + 1);
+    {
+        let mut state = daemon.state.write().await;
+        state.originate_route(route(block, 7));
+        state.withdraw_originated_route(held);
+    }
+
+    let (mut read, mut block_after, mut unblock_after) = (0_u32, None, None);
+    while block_after.is_none() || unblock_after.is_none() {
+        peer.next_update().await;
+        read += 1;
+        if block_after.is_none() && peer.table.contains_key(&block) {
+            block_after = Some(read);
+        }
+        if unblock_after.is_none() && !peer.table.contains_key(&held) {
+            unblock_after = Some(read);
+        }
+    }
+    // Nothing lost or reordered for any prefix: the peer ends with the
+    // batch and the block, without the unblocked prefix, each sent once.
+    let mut expected = batch;
+    expected.insert(block, 7);
+    peer.read_until(&expected).await;
+    peer.read_until_quiet(Duration::from_millis(500)).await;
+    assert_eq!(peer.table, expected);
+    assert_eq!(times_announced(&peer, block), 1);
+    Backlog {
+        batch: BATCH,
+        block_after: block_after.unwrap(),
+        unblock_after: unblock_after.unwrap(),
+    }
+}
+
+/// #281: a single change made while a large batch is still owed to a peer
+/// that reads slower than the batch was applied goes ahead of the batch's
+/// backlog, not behind it. It waits only for what is already in the
+/// session's queue and the connection; on `main` before ADR-082 it waited
+/// for the whole batch. Counted in UPDATEs read, not in time (TESTING_LESSONS
+/// 5, 13).
+#[tokio::test]
+async fn a_single_change_during_a_batch_backlog_goes_ahead_of_it() {
+    let seen = single_changes_during_a_batch_backlog().await;
+    eprintln!(
+        "block after {} and unblock after {} UPDATEs, of a {}-route batch",
+        seen.block_after, seen.unblock_after, seen.batch
+    );
+    for (what, after) in [("block", seen.block_after), ("unblock", seen.unblock_after)] {
+        assert!(
+            after < seen.batch / 2,
+            "the {what} was UPDATE {after} after it was made, behind a {}-route batch",
+            seen.batch
+        );
+    }
+}
+
+/// Negative control: with single changes left in their place behind the
+/// batch, both wait for nearly all of it, and the check above fails.
+#[tokio::test]
+async fn the_backlog_check_fails_when_single_changes_wait_behind_the_batch() {
+    let _on = super::mutants::activate(super::mutants::Mutant::SingleChangesNotAhead);
+    let seen = single_changes_during_a_batch_backlog().await;
+    eprintln!(
+        "not ahead: block after {} and unblock after {} UPDATEs, of a {}-route batch",
+        seen.block_after, seen.unblock_after, seen.batch
+    );
+    assert!(
+        seen.block_after >= seen.batch / 2,
+        "the check missed a block behind the batch"
+    );
+    assert!(
+        seen.unblock_after >= seen.batch / 2,
+        "the check missed an unblock behind the batch"
+    );
+}

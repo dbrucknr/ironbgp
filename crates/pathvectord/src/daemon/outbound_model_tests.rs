@@ -98,6 +98,12 @@ enum Step {
     /// Originate prefix `.0`, as version `.1`: a new route or a replacement.
     Announce(u8, u32),
     Withdraw(u8),
+    /// As `Announce` and `Withdraw`, through the single-change path
+    /// (`OriginateRoute`, `WithdrawOriginatedRoute`), which puts what is owed
+    /// for the prefix ahead of the other later changes (ADR-082). The oracle
+    /// is the same: only the order between prefixes may differ.
+    SingleAnnounce(u8, u32),
+    SingleWithdraw(u8),
     /// The peer reads up to this many messages, and the event loop is told
     /// there is room.
     Room(usize),
@@ -115,6 +121,8 @@ fn step() -> impl Strategy<Value = Step> {
     prop_oneof![
         4 => (0..PREFIXES, 1..1000u32).prop_map(|(i, m)| Step::Announce(i, m)),
         2 => (0..PREFIXES).prop_map(Step::Withdraw),
+        2 => (0..PREFIXES, 1..1000u32).prop_map(|(i, m)| Step::SingleAnnounce(i, m)),
+        1 => (0..PREFIXES).prop_map(Step::SingleWithdraw),
         5 => (0..=QUEUE).prop_map(Step::Room),
         1 => Just(Step::Refresh),
         1 => Just(Step::Heartbeat),
@@ -432,6 +440,17 @@ impl World {
             Step::Withdraw(i) => {
                 self.change(prefix(i), false);
                 self.state.withdraw_originated_routes(&[prefix(i)]);
+                self.originated.remove(&prefix(i));
+            }
+            Step::SingleAnnounce(i, med) => {
+                self.change(prefix(i), self.exporting);
+                self.known.insert(prefix(i));
+                self.state.originate_route(route(i, med));
+                self.originated.insert(prefix(i), med);
+            }
+            Step::SingleWithdraw(i) => {
+                self.change(prefix(i), false);
+                self.state.withdraw_originated_route(prefix(i));
                 self.originated.remove(&prefix(i));
             }
             Step::Room(n) => {

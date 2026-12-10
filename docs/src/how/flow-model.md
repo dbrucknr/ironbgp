@@ -204,7 +204,11 @@ Work of different urgency should not wait in one queue. Today:
   not for the batch
   ([ADR-064](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-064--a-management-batch-is-applied-in-bounded-holds-in-request-order-and-is-not-atomic)).
   That is turn-taking on one lock, not a priority lane: a single change still
-  waits for the hold under way, whatever its kind.
+  waits for the hold under way, whatever its kind. Once applied, a single
+  change (`OriginateRoute`, `WithdrawOriginatedRoute`) goes ahead of the later
+  changes a session still owes, so it does not wait behind a batch's backlog
+  for a peer that reads slower than the batch was applied
+  ([ADR-082](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-082--a-single-change-goes-ahead-of-the-later-changes-a-session-still-owes)).
 - **Not separated.** The shared event channel carries every session's control
   events and UPDATEs in one queue. A management write waits for the lock
   behind whatever holds it (the event loop row says which holds are not yet
@@ -212,7 +216,10 @@ Work of different urgency should not wait in one queue. Today:
   UPDATE channel and the kernel buffer are first in, first out. A priority lane
   for live changes there was considered and not taken, because it would need
   to track what is in flight to keep each prefix's changes in order (ADR-022's
-  amendment).
+  amendment). The lane of ADR-082 is in the daemon's pending set instead,
+  which holds prefixes, not versions of them, so a single change still waits
+  for those two (16 UPDATEs and 64 KiB) and for the peer's own receive
+  buffer.
 
 ## How to find a blockage
 

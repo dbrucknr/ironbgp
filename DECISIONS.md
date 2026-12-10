@@ -4958,3 +4958,99 @@ the matching domains were unregistered. That check was a search, not legal clear
   `ironbgp-client` crate is published, and the old crate gets a final release whose
   README points to it.
 - History, closed issues and earlier ADRs keep the old name; they are not rewritten.
+
+---
+
+## ADR-082 — A single change goes ahead of the later changes a session still owes
+
+**Date:** 2026-12-10
+**Status:** Accepted (issue #281)
+
+### Context
+
+ADR-064 bounds how long a single `OriginateRoute` or `WithdrawOriginatedRoute` waits for
+the state lock while a large batch is applied: one hold. That is the time until the
+change is applied, not until it reaches the peer. A batch's routes are marked, per
+session, in the set of later changes (`FamilyQueue::changes`), which is sent oldest
+first. A peer that reads slower than the daemon applies a batch leaves a backlog there,
+and a single change made meanwhile was marked behind all of it.
+
+Measured at the peer (`crates/pathvectord/tests/urgent_during_batch.rs`: one eBGP peer
+in the test process that parses each UPDATE as it reads it; 2.9M IPv4 /32s in
+`OriginateRoutes` batches of 100,000, then withdrawn in batches; a block/unblock pair
+started every 20 ms throughout; release build, loopback, 3 interleaved runs):
+
+- A peer that reads as fast as it can keeps up with the batches: a block made during
+  the load reached it in 7–11 ms at p99, about the API call's own time. The bound that
+  decides here is ADR-064's; with the batch applied in one hold instead, p99 was
+  1.1–3.7 s.
+- A peer that takes in 1 MB/s (the 2.9M routes in about 13 s), with a 128 KiB receive
+  buffer: the daemon's backlog of later changes reached 1.6–1.8M prefixes, the oldest
+  8–9 s old. A block made during the load reached the peer after 3.3–3.5 s (p50) and
+  6.6–6.9 s (p99); during the withdrawal, 8.4–8.5 s (p99). The provisional target
+  during a full send is 500 ms at p99.
+
+The send path builds each UPDATE from the Adj-RIB-Out when it sends it, and holds each
+prefix pending at most once (ADR-022). So the order in which pending prefixes go
+decides nothing about what a peer ends up holding. RFC 4271 §9.2 says only that "All
+newly installed routes and all newly unfeasible routes for which there is no
+replacement route SHALL be advertised to its peers by means of an UPDATE message"; it
+does not order the UPDATEs of different prefixes, and §3.1's replacement rule is per
+prefix. MRAI (§9.2.1.1) is applied before a prefix is marked, so going ahead does not
+bypass it. What may not happen is a prefix's older state reaching the peer
+after its newer one, and the pending set cannot do that: it holds the prefix, not a
+version of it.
+
+### Decision
+
+- A single change through the management API puts whatever each session still owes
+  for its prefix ahead of the session's other later changes
+  (`DaemonState::put_single_change_ahead`, `DirtySet::put_ahead`). It goes in the next
+  later-change UPDATE, after only the single changes put ahead before it.
+- A prefix put ahead keeps its sequence number, and its place in the set's age. The
+  replay barrier (ADR-062) and the oldest-pending metric read it where it was first
+  marked, so neither End-of-RIB nor the metric can go early because of it.
+- A prefix already sent (nothing pending) is left alone, and so is one a walk has
+  pending: walked prefixes have their own turns (ADR-022), and a change during a dump
+  already does not wait for the walk.
+- Batches (`OriginateRoutes`, `WithdrawOriginatedRoutes`) are not put ahead: they are
+  the bulk work the single changes should not wait behind.
+
+### Alternatives not taken
+
+- **A priority lane in the session's UPDATE queue or the socket.** Both carry built
+  UPDATEs, so a later version of a prefix could overtake an earlier one there; that is
+  why ADR-022's amendment did not add one. The daemon's pending set has no versions,
+  so the lane goes there. What a change still waits for is bounded by the session's
+  queue (16 UPDATEs) and the kernel's unsent data (64 KiB), as before, and then by the
+  peer's own receive buffer.
+- **Push back on the batch call until the peer has taken it.** It would bound the
+  backlog, but a controller's batch would then take as long as the slowest peer, and
+  single changes would still queue behind what is in flight.
+- **Deciding urgency by the size of the request.** A single-route `OriginateRoutes` is
+  still a batch call; the API already names the single-change methods, so the urgent
+  lane follows the method.
+
+### Consequences
+
+- Measured after, same method, interleaved with `main` (3 runs each). With the 1 MB/s
+  peer, a block made during the load reached it after 275–303 ms (p50) and 376–389 ms
+  (p99, longest 404 ms); during the withdrawal, 445–451 ms (p99); unblocks the same.
+  That is about what the session's queue, the 64 KiB of unsent data and the peer's
+  128 KiB buffer hold at 1 MB/s; the backlog in the daemon no longer counts. At 2 MB/s,
+  p99 fell from 285–339 ms to 173 ms during the load and from 1.58–1.67 s to 221–227 ms
+  during the withdrawal (2 runs each). With a peer that keeps up, and in steady state
+  (p99 under 1 ms), nothing changed. The whole table reached the peer in the same time.
+- Single changes can delay the batch's routes, by one UPDATE each. They cannot starve
+  them unless single changes arrive faster than the session sends UPDATEs, which one
+  write-lock hold per change rules out in practice.
+- A batch call still returns before its routes reach a slow peer: the backlog is
+  bounded by the table (each prefix once), not pushed back to the controller.
+- Tests: `a_single_change_during_a_batch_backlog_goes_ahead_of_it` (a 6,000-route
+  batch to a peer that stopped reading; the block and unblock arrive within 18 UPDATEs,
+  against about 6,000 before), with the negative control
+  `the_backlog_check_fails_when_single_changes_wait_behind_the_batch`
+  (`Mutant::SingleChangesNotAhead`); `DirtySet` unit tests for the order, the kept
+  sequence number, the horizon and the lane's bound; and single-change steps in the
+  outbound model proptest, against the same RFC 4271 §3.1 oracle (a `put_ahead` that
+  loses the prefix fails it).

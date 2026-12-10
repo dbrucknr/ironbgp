@@ -521,6 +521,9 @@ pub(crate) struct Entry {
     /// the peer (RFC 4271 §3.1), whereas failing to withdraw one it holds
     /// leaves a stale route.
     pub(crate) was_advertised: bool,
+    /// Put ahead of the rest ([`DirtySet::put_ahead`]): it is offered from
+    /// `ahead`, and skipped in `order`.
+    ahead: bool,
 }
 
 /// The prefixes of one family whose state at the peer may differ from the
@@ -530,6 +533,13 @@ pub(crate) struct DirtySet<A: IpAddress> {
     /// Prefixes in the order first marked. An item whose entry is gone, or has
     /// another `seq`, is stale and skipped.
     order: VecDeque<(u64, Nlri<A>)>,
+    /// Prefixes put ahead of the order ([`put_ahead`](Self::put_ahead)), in
+    /// the order they were put there: offered before anything in `order`.
+    /// An item whose entry is gone, has another `seq` or is not `ahead` is
+    /// stale and skipped. Each keeps its `seq`, and its item in `order`, so
+    /// what reads the age of the set (`oldest_seq`, the replay barrier) sees
+    /// it where it was first marked.
+    ahead: VecDeque<(u64, Nlri<A>)>,
     entries: pathvector_rib::growing::GrowingMap<Nlri<A>, Entry>,
     next_seq: u64,
     /// When marks were made: the first `seq` of each batch, and its time. For
@@ -545,6 +555,7 @@ impl<A: IpAddress> Default for DirtySet<A> {
     fn default() -> Self {
         Self {
             order: VecDeque::new(),
+            ahead: VecDeque::new(),
             entries: pathvector_rib::growing::GrowingMap::new(),
             next_seq: 0,
             marked_at: VecDeque::new(),
@@ -583,6 +594,7 @@ impl<A: IpAddress> DirtySet<A> {
             Entry {
                 seq,
                 was_advertised,
+                ahead: false,
             },
         );
         self.order.push_back((seq, nlri));
@@ -591,6 +603,31 @@ impl<A: IpAddress> DirtySet<A> {
         {
             self.peak_order = self.peak_order.max(self.order.len());
         }
+    }
+
+    /// Moves `nlri`, if it is pending, ahead of every prefix not put ahead:
+    /// it is offered next, after only what was put ahead before it. Its
+    /// `seq` and `was_advertised` do not change. A prefix not pending is left
+    /// alone: it has been sent, or none is owed.
+    ///
+    /// Each prefix is pending once, and its UPDATE is built from the
+    /// Adj-RIB-Out when it is sent, so sending it earlier sends the same
+    /// state, the latest; what changes is only the order between prefixes.
+    /// RFC 4271 §9.2 requires that "All newly installed routes and all newly
+    /// unfeasible routes for which there is no replacement route SHALL be
+    /// advertised to its peers by means of an UPDATE message", and nothing in
+    /// it orders the UPDATEs of different prefixes; §3.1's replacement rule
+    /// is per prefix. MRAI (§9.2.1.1) is applied before a prefix is marked,
+    /// so going ahead does not bypass it.
+    pub(crate) fn put_ahead(&mut self, nlri: &Nlri<A>) {
+        let Some(entry) = self.entries.get_mut(nlri) else {
+            return;
+        };
+        if entry.ahead {
+            return;
+        }
+        entry.ahead = true;
+        self.ahead.push_back((entry.seq, *nlri));
     }
 
     /// Takes `nlri` out: its UPDATE was accepted, or none is owed.
@@ -611,6 +648,7 @@ impl<A: IpAddress> DirtySet<A> {
     fn release(&mut self) {
         const KEEP: usize = 1024;
         self.order.clear();
+        self.ahead.clear();
         self.marked_at.clear();
         if self.entries.capacity() > KEEP {
             self.entries = pathvector_rib::growing::GrowingMap::new();
@@ -647,8 +685,21 @@ impl<A: IpAddress> DirtySet<A> {
         self.entries.get(nlri).is_some_and(|e| e.seq == seq)
     }
 
+    /// Whether `(seq, nlri)` is a live item of `ahead`.
+    fn is_ahead(&self, seq: u64, nlri: &Nlri<A>) -> bool {
+        self.entries
+            .get(nlri)
+            .is_some_and(|e| e.seq == seq && e.ahead)
+    }
+
     /// Drops stale items from the front of the order.
     fn trim_front(&mut self) {
+        while let Some(&(seq, nlri)) = self.ahead.front() {
+            if self.is_ahead(seq, &nlri) {
+                break;
+            }
+            self.ahead.pop_front();
+        }
         while let Some(&(seq, nlri)) = self.order.front() {
             if self.is_live(seq, &nlri) {
                 break;
@@ -715,15 +766,28 @@ impl<A: IpAddress> DirtySet<A> {
     ) -> impl Iterator<Item = (Nlri<A>, Entry)> + '_ {
         self.trim_front();
         let entries = &self.entries;
-        self.order
+        let before_horizon = move |&&(seq, _): &&(u64, Nlri<A>)| before.is_none_or(|b| seq < b);
+        let ahead = self
+            .ahead
             .iter()
-            .take_while(move |&&(seq, _)| before.is_none_or(|before| seq < before))
+            .filter(before_horizon)
             .filter_map(move |&(seq, nlri)| {
                 entries
                     .get(&nlri)
-                    .filter(|e| e.seq == seq)
+                    .filter(|e| e.seq == seq && e.ahead)
                     .map(|&e| (nlri, e))
-            })
+            });
+        let rest = self
+            .order
+            .iter()
+            .take_while(before_horizon)
+            .filter_map(move |&(seq, nlri)| {
+                entries
+                    .get(&nlri)
+                    .filter(|e| e.seq == seq && !e.ahead)
+                    .map(|&e| (nlri, e))
+            });
+        ahead.chain(rest)
     }
 
     /// Up to `n` pending prefixes, oldest first, with their entries, of those
@@ -740,6 +804,11 @@ impl<A: IpAddress> DirtySet<A> {
             let entries = &self.entries;
             self.order
                 .retain(|&(seq, nlri)| entries.get(&nlri).is_some_and(|e| e.seq == seq));
+        }
+        if self.ahead.len() > 2 * self.entries.len() + 64 {
+            let entries = &self.entries;
+            self.ahead
+                .retain(|&(seq, nlri)| entries.get(&nlri).is_some_and(|e| e.seq == seq && e.ahead));
         }
     }
 
@@ -1045,6 +1114,19 @@ impl<A: IpAddress> FamilyQueue<A> {
             }
         }
         self.changes.mark(nlri, was_advertised);
+    }
+
+    /// Puts `nlri`, if it is pending as a later change, ahead of the other
+    /// later changes ([`DirtySet::put_ahead`]): a single change made through
+    /// the management API, which should not wait behind a batch's backlog
+    /// (ADR-082). One a walk has pending stays there: walked prefixes are
+    /// served in their own turns.
+    pub(crate) fn put_change_ahead(&mut self, nlri: Nlri<A>) {
+        #[cfg(test)]
+        if super::mutants::active(super::mutants::Mutant::SingleChangesNotAhead) {
+            return;
+        }
+        self.changes.put_ahead(&nlri.masked());
     }
 
     /// The initial walk has reached `nlri`, which was changed while it was
@@ -1446,6 +1528,89 @@ mod tests {
 
     fn p(i: u8) -> Nlri<Ipv4Addr> {
         Nlri::new(Ipv4Addr::new(10, i, 0, 0), 16).unwrap()
+    }
+
+    fn names<A: IpAddress>(window: Vec<(Nlri<A>, Entry)>) -> Vec<Nlri<A>> {
+        window.into_iter().map(|(n, _)| n).collect()
+    }
+
+    /// ADR-082: a prefix put ahead is offered before every prefix not put
+    /// ahead, in the order the prefixes were put ahead, each once; its `seq`
+    /// and `was_advertised` stay as they were, so the age of the set
+    /// (`oldest_seq`, which the replay barrier reads) is unchanged.
+    #[test]
+    fn a_prefix_put_ahead_goes_first_and_keeps_its_place_in_age() {
+        let mut set = DirtySet::default();
+        for i in 1..=5 {
+            set.mark(p(i), i % 2 == 0);
+        }
+        let seq4 = set.seq_of(&p(4));
+        set.put_ahead(&p(4));
+        set.put_ahead(&p(2));
+        set.put_ahead(&p(4)); // again: no second place
+        set.put_ahead(&p(9)); // not pending: nothing
+        assert_eq!(
+            names(set.window(10)),
+            vec![p(4), p(2), p(1), p(3), p(5)],
+            "ahead first, in the order put ahead; then the rest in mark order"
+        );
+        assert_eq!(set.len(), 5);
+        assert_eq!(set.seq_of(&p(4)), seq4);
+        assert_eq!(set.entry(&p(4)).map(|e| e.was_advertised), Some(true));
+        assert_eq!(set.oldest_seq(), set.seq_of(&p(1)));
+        // Marked again while ahead: it stays where it is.
+        set.mark(p(2), false);
+        assert_eq!(names(set.window(2)), vec![p(4), p(2)]);
+    }
+
+    /// A prefix put ahead and sent, then marked again, is an ordinary later
+    /// change: it goes to the back. Sending the rest leaves nothing behind.
+    #[test]
+    fn a_prefix_put_ahead_and_sent_is_ordinary_when_marked_again() {
+        let mut set = DirtySet::default();
+        for i in 1..=3 {
+            set.mark(p(i), true);
+        }
+        set.put_ahead(&p(3));
+        assert_eq!(set.remove(&p(3)).map(|e| e.was_advertised), Some(true));
+        assert_eq!(names(set.window(10)), vec![p(1), p(2)]);
+        set.mark(p(3), false);
+        assert_eq!(names(set.window(10)), vec![p(1), p(2), p(3)]);
+        for i in 1..=3 {
+            set.remove(&p(i));
+        }
+        assert!(set.is_empty());
+        assert_eq!(set.window(10), vec![]);
+        assert_eq!(set.oldest_seq(), None);
+    }
+
+    /// A horizon (`pending_before`) bounds what is put ahead too: nothing
+    /// marked after it is offered, wherever it stands.
+    #[test]
+    fn a_horizon_holds_back_a_prefix_put_ahead_after_it() {
+        let mut set = DirtySet::default();
+        set.mark(p(1), true);
+        let horizon = set.next_seq();
+        set.mark(p(2), true);
+        set.put_ahead(&p(2));
+        assert_eq!(names(set.window_before(10, Some(horizon))), vec![p(1)]);
+        assert_eq!(names(set.window(10)), vec![p(2), p(1)]);
+    }
+
+    /// Many puts ahead of prefixes then sent leave the lane within a constant
+    /// factor of what is pending.
+    #[test]
+    fn the_ahead_lane_stays_bounded_by_what_is_pending() {
+        let mut set = DirtySet::default();
+        set.mark(p(0), true);
+        for round in 0..10_000_u32 {
+            let n = p(u8::try_from(round % 200).unwrap() + 1);
+            set.mark(n, true);
+            set.put_ahead(&n);
+            set.remove(&n);
+        }
+        assert!(set.ahead.len() <= 2 * set.len() + 64, "{}", set.ahead.len());
+        assert_eq!(names(set.window(10)), vec![p(0)]);
     }
 
     #[test]

@@ -81,7 +81,7 @@
 //! and `send_decisions`), the initial walk and deferral release
 //! (`dump_family_v4/v6`), export policy changes, and ROUTE-REFRESH.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -293,6 +293,32 @@ impl DaemonState {
         queue.v6.changes.begin_batch(now);
         for nlri in decisions_v6.iter().filter_map(OutboundDecision::nlri) {
             queue.v6.mark_change(nlri);
+        }
+    }
+
+    /// A single change through the management API (`OriginateRoute`,
+    /// `WithdrawOriginatedRoute`) to `nlris`: whatever each session still
+    /// owes for them goes ahead of the later changes already pending there,
+    /// such as the rest of a large batch (ADR-082). Called in the hold that
+    /// made the change, after its decisions were buffered, so marking the
+    /// buffers here is what the next pump would have done first.
+    pub(crate) fn put_single_change_ahead(
+        &mut self,
+        nlris: &[Nlri<Ipv4Addr>],
+        nlris_v6: &[Nlri<Ipv6Addr>],
+    ) {
+        let peers: Vec<IpAddr> = self.outbound.keys().copied().collect();
+        for peer_ip in peers {
+            self.mark_buffered(peer_ip);
+            let Some(queue) = self.outbound.get_mut(&peer_ip) else {
+                continue;
+            };
+            for nlri in nlris {
+                queue.v4.put_change_ahead(*nlri);
+            }
+            for nlri in nlris_v6 {
+                queue.v6.put_change_ahead(*nlri);
+            }
         }
     }
 
