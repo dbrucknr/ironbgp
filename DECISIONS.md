@@ -5163,4 +5163,29 @@ would need.
 - The existing tests that observed route events through the broadcast now read them
   from a subscriber that has read its snapshot (`subscribe_synced`), so they go through
   the same code a stream does.
-- Cost, measured: see the PR for #462 (release build, one host, no lab).
+- Cost, measured with `measure_*` in `grpc_watch_tests.rs` (`#[ignore]`; release
+  build; one i9-13900K host, the test pinned to 8 cores at idle priority; in process, no
+  gRPC transport; IPv4 /32s originated locally; two runs each, which agreed within a few
+  per cent):
+
+  | | 100k routes | 1M routes |
+  |---|---|---|
+  | Before: the snapshot built per subscriber before its first event | 69–70 ms, +60 MiB resident | 746–759 ms, +459–463 MiB |
+  | Now: the snapshot streamed to a reader that keeps up | 47 ms | 671–704 ms (1.4M events/s) |
+  | Now: a subscriber at rest (the prefixes its client holds) | +2.4–2.5 MiB | +12.6 MiB |
+  | Now: every route owed to a subscriber that stopped reading | +5.9 MiB more | +66.4–66.6 MiB more |
+  | Now: sending those owed routes | 54 ms | 0.90–0.92 s |
+  | One hold changing every route: no subscriber / one subscriber | 38 / 48 ms | 542–567 / 733 ms |
+  | Before: building and broadcasting an event for every route, as the writer paid it | | 472–474 ms |
+  | One change to a subscriber that keeps up, write to event | p50 2.0 µs, p99 4.3 µs | p50 2.3 µs, p99 5.4–6.1 µs |
+
+  So a subscriber's memory is at most about 80 B per prefix (held plus owed) where the
+  old snapshot took about 480 B per route until it was sent, and it is bounded. The
+  writer pays about 0.19 µs per changed prefix per subscriber, under the write lock,
+  where it paid about 0.47 µs per prefix once whatever the number of subscribers: less
+  with one or two subscribers, more with three or more. Management batches are applied in
+  holds of at most 4,096 entries or 2 ms (ADR-064), and the marks are made inside the
+  timed part, so a subscriber makes such a hold apply fewer entries, not last longer: up
+  to about 0.8 ms of a full hold's 4,096 entries. Many subscribers would need a cheaper
+  mark (one shared change log the subscribers read from); none is planned until a
+  deployment has them.

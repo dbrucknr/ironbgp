@@ -652,6 +652,38 @@ async fn measure_the_old_materialised_snapshot() {
         started.elapsed(),
         rss_mib() - before
     );
+    drop(events);
+
+    // What the writer paid per changed prefix while anyone subscribed: an
+    // event built and broadcast (`emit_route_events` before #462).
+    let (tx, _rx) = tokio::sync::broadcast::channel(1024);
+    let s = state.read().await;
+    let started = std::time::Instant::now();
+    for i in 0..n {
+        let nlri = v4(i);
+        let route = s.rib.loc_rib.best(&nlri).unwrap();
+        let peer = s.rib.loc_rib.best_peer(&nlri).unwrap();
+        let _ = tx.send(proto::RouteEvent {
+            r#type: RouteEventType::Announced as i32,
+            route: Some(super::route_to_proto(peer, nlri, route)),
+            withdrawn_prefix: None,
+        });
+    }
+    println!(
+        "MEASURE routes={n} old broadcast of every route, as the writer paid it: {:?}",
+        started.elapsed()
+    );
+}
+
+/// The next event, discarded but for its type: no client table is kept, so
+/// the resident set measures the daemon's side.
+async fn next_kind(stream: &mut super::RouteEventStream) -> RouteEventType {
+    let e = tokio::time::timeout(STALL, stream.next())
+        .await
+        .expect("the stream stalled")
+        .expect("the stream ended")
+        .unwrap();
+    RouteEventType::try_from(e.r#type).unwrap()
 }
 
 /// A subscriber now: the snapshot streamed, then its state at rest; then
@@ -672,17 +704,15 @@ async fn measure_a_subscriber() {
 
     let before = rss_mib();
     let mut stream = watch(&state).await;
-    let mut client = Client::default();
     let started = std::time::Instant::now();
-    while !client.end_initial {
-        client.read_one(&mut stream).await;
-    }
+    while next_kind(&mut stream).await != RouteEventType::EndInitial {}
     let snapshot = started.elapsed();
     let after_snapshot = rss_mib();
     println!(
         "MEASURE routes={n} snapshot streamed in {snapshot:?} ({:.0} events/s); \
-         subscriber at rest +{:.1} MiB resident",
+         subscriber at rest: {} prefixes held, +{:.1} MiB resident",
         f64::from(n) / snapshot.as_secs_f64(),
+        state.read().await.route_watchers.held(),
         after_snapshot - before
     );
 
@@ -701,10 +731,8 @@ async fn measure_a_subscriber() {
     );
 
     let started = std::time::Instant::now();
-    let mut read = 0_u32;
-    while read < n {
-        client.read_one(&mut stream).await;
-        read += 1;
+    for _ in 0..n {
+        assert_eq!(next_kind(&mut stream).await, RouteEventType::Announced);
     }
     println!(
         "MEASURE routes={n} the {n} pending sent in {:?}",
@@ -716,7 +744,7 @@ async fn measure_a_subscriber() {
     for k in 0..1_000 {
         let started = std::time::Instant::now();
         state.write().await.originate_route(route_v4(k, 3 + k));
-        client.read_one(&mut stream).await;
+        assert_eq!(next_kind(&mut stream).await, RouteEventType::Announced);
         samples.push(started.elapsed());
     }
     samples.sort();
