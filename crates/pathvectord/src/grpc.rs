@@ -2069,8 +2069,8 @@ impl OriginationServiceImpl {
         }
         drop(journal);
         if crate::route_log::lines_enabled() {
-            crate::route_log::withdrawn(false, v4.map(|n| n.masked()));
-            crate::route_log::withdrawn(true, v6.map(|n| n.masked()));
+            crate::route_log::withdrawn(false, v4.map(pathvector_types::Nlri::masked));
+            crate::route_log::withdrawn(true, v6.map(pathvector_types::Nlri::masked));
         }
         Ok(Response::new(WithdrawOriginatedRouteResponse {
             persistence: proto_persistence(Persistence::Ephemeral),

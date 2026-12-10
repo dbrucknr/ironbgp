@@ -197,7 +197,11 @@ fn the_summary_is_at_most_once_per_interval_and_counts_each_change_once() {
     let (captured, _guard) = capture(EnvFilter::new("pathvectord::route=info"));
 
     activity.originated(false, 3);
-    activity.summarize(t0 + SUMMARY_INTERVAL - Duration::from_millis(1), 3, 0);
+    activity.summarize(
+        t0 + SUMMARY_INTERVAL.saturating_sub(Duration::from_millis(1)),
+        3,
+        0,
+    );
     assert!(captured.lines().is_empty(), "a summary before the interval");
 
     activity.summarize(t0 + SUMMARY_INTERVAL, 3, 0);
@@ -255,7 +259,7 @@ async fn per_route_lines_cost_at_a_full_table() {
             .event_format(crate::log_output::PriorityPrefix::new(false))
             .with_writer(std::sync::Mutex::new(std::io::BufWriter::new(file)))
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let guard = tracing::subscriber::set_default(subscriber);
 
         let state = state();
         let service = OriginationServiceImpl::new(Arc::clone(&state));
@@ -291,7 +295,7 @@ async fn per_route_lines_cost_at_a_full_table() {
             );
         }
         let emitted = emitting.elapsed();
-        drop(_guard);
+        drop(guard);
         let bytes = std::fs::metadata(&path).unwrap().len();
         println!(
             "per-route lines {}: {ROUTES} routes in batches of {BATCH}: {:.2} s; \
