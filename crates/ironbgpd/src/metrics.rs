@@ -76,7 +76,9 @@
 //
 //   Counters
 //     ironbgpd_bgp_sessions_established_total{peer}
-//     ironbgpd_bgp_sessions_terminated_total{peer, reason}       — reason: clean|notification|operator_stop|unclean
+//     ironbgpd_bgp_sessions_terminated_total{peer, reason}       — reason: unclean|notification|notification_sent|
+//                                                                      operator_stop|send_hold_timer_expired
+//                                                                      (`termination_reason_label`)
 //     ironbgpd_bgp_updates_received_total{peer}
 //     ironbgpd_bgp_updates_sent_total{peer}                       — UPDATEs handed to the session, End-of-RIB excluded:
 //                                                                      the send progress of a dump

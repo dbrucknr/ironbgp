@@ -51,6 +51,7 @@ the next start removes them). Run it under systemd with
 
 | Code | Kind | What it means | Where to look |
 |---|---|---|---|
+| `starting` | not ready | startup has not finished, or the event loop has not yet run | expected for a moment at every start |
 | `shutting_down` | not ready | SIGTERM/SIGINT received | expected during a stop |
 | `event_loop_unresponsive` | not ready | the event loop made no progress for 10 s (busy or stuck); the daemon stays live so that sessions are not dropped | lock-hold metrics below |
 | `kernel_fib_journal_unwritable` | not ready (with `fib_install`) | kernel route changes cannot be recorded, so none are made: **the kernel is frozen** | [Troubleshooting](troubleshooting.md#fib-errors) |
@@ -59,10 +60,13 @@ the next start removes them). Run it under systemd with
 | `kernel_fib_unavailable` | degraded | `fib_required = false` and the route writer could not be opened | |
 | `rpki_data_unavailable` | not ready when RPKI rejects invalid routes | no usable validation data | |
 | `rpki_cache_disconnected` | degraded | the RTR cache is unreachable; data is kept while still usable | |
+| `rpki_client_stopped`, `rpki_reevaluation_stopped` | degraded (the process exits instead when RPKI rejects invalid routes) | the RTR client, or the task that re-evaluates imported routes after an RPKI change, has ended | |
 | `bgp_listener_ipv4_down` / `bgp_listener_ipv6_down` | degraded | one of the two BGP listeners is gone | |
 | `peer_session_task_dead` | degraded | a peer's session task died and is being replaced after a backoff (ADR-032) | |
 | `metrics_exporter_down` | degraded | `/metrics` is gone | |
 | `planned_restart_record_unwritable`, `_stuck`, `_not_a_file`, `_not_durable` | degraded | the planned-restart record of ADR-027 could not be used, so this start cleared the Forwarding State bit | [Troubleshooting](troubleshooting.md#degraded-start-after-a-planned-restart) |
+| `replay_incomplete` | degraded | the replay timeout started the sessions and the controller has not called `CompleteReplay` since: [End-of-RIB](../glossary.md#end-of-rib) is withheld (ADR-062) | [Restart and persistence](../how/restart.md) |
+| `originated_store_corrupt`, `originated_store_unusable`, `originated_store_failed` | degraded | with `forwarding_state_after_crash`, the originated-route store was damaged, could not be read or removed, or a write to it failed; this start (or, for `_failed`, the next) clears the Forwarding State bit (ADR-073) | [Restart and persistence](../how/restart.md) |
 
 Startup failures (exit 1, never ready) are coded
 `management_server_bind_failed`, `health_listener_bind_failed`,
@@ -100,12 +104,24 @@ The ones to graph first:
 | `ironbgpd_sessions_held`, `ironbgpd_replay_timeouts_total` | — | the replay hold is on; the hold ended by timeout instead of `CompleteReplay` |
 | `ironbgpd_replay_incomplete`, `ironbgpd_replay_incomplete_seconds` | — | 1 until the controller calls `CompleteReplay`, and for how long: [End-of-RIB](../glossary.md#end-of-rib) is withheld meanwhile, also after the timeout has started the sessions |
 | `ironbgpd_sidecar_write_failures_total` | — | API changes in effect but not saved |
+| `ironbgpd_bgp_ipv6_next_hop_missing` | `peer` | 1 while a session that negotiated IPv6 unicast has no IPv6 next hop of ours to be sent (no global session address and no `local_ipv6`, ADR-076): IPv6 routes that need one are not sent to it |
 | `ironbgpd_rpki_answer_records`, `ironbgpd_rpki_answer_records_limit` | — | the most records one RTR answer has carried since start, and the most it may (`max_answer_records`); past it an answer is refused |
 | `ironbgpd_task_failures_total` | `task` | long-lived tasks lost |
 | `ironbgpd_state_lock_hold_seconds`, `ironbgpd_state_lock_wait_seconds` | `kind` | histograms of how long the routing state was held and waited for |
 
-A peer's series exist from the moment it is configured (the session gauges
-start at zero), and are zeroed, not removed, when a peer is removed.
+Not every series exists from the start:
+
+- A configured peer has `ironbgpd_bgp_session_up`, `_adj_rib_in_prefixes`
+  and `_adj_rib_out_prefixes` at zero from the moment it is configured. Its
+  other series (terminations, UPDATE counts, outbound backlog,
+  `ironbgpd_bgp_ipv6_next_hop_missing`, …) appear with the first event that
+  sets them. Per-peer series are zeroed, not removed, when a peer is removed.
+- `ironbgpd_sessions_held`, `ironbgpd_replay_incomplete` and
+  `ironbgpd_replay_incomplete_seconds` exist only when `replay_timeout` is
+  set; without it there is no hold and no series. An alert on them is silent,
+  not firing, on a daemon without the hold.
+- `ironbgpd_health_degraded` and `ironbgpd_health_unmet_requirement` have a
+  series for every condition from the start.
 
 ### Alerts to start from
 

@@ -30,7 +30,7 @@ requires of the code. Where an RFC later changed an earlier one, the page says s
 |---|---|---|
 | [Sessions and UPDATEs](sessions-and-updates.md) | How two speakers start talking, keep the session alive, report errors, and exchange routes | Complete |
 | [Choosing the best path](best-path.md) | How one route is chosen per prefix | Outline |
-| [Graceful Restart and End-of-RIB](graceful-restart.md) | Keeping routes while a speaker restarts; the R, F and N bits | Outline |
+| [Graceful Restart and End-of-RIB](graceful-restart.md) | Keeping routes while a speaker restarts; the R, F and N bits; Hard Reset | Complete |
 | [Route reflection](route-reflection.md) | Passing routes between internal peers without a full mesh | Outline |
 | [RPKI and origin validation](rpki.md) | Checking that a prefix's origin AS is authorised | Outline |
 | [Communities and BLACKHOLE](communities.md) | Tags on routes, the well-known ones, and RFC 7999 BLACKHOLE | Outline |

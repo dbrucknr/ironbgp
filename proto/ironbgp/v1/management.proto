@@ -789,7 +789,11 @@ message OriginateRouteRequest {
 }
 
 message OriginateRouteResponse {
-  /// Always EPHEMERAL.
+  /// Always EPHEMERAL: the route is not in the table after a restart, and the
+  /// controller must originate it again. This holds with
+  /// forwarding_state_after_crash too: its originated-route store is read at
+  /// start only as evidence for the Graceful Restart F bit, never put back in
+  /// the table or advertised (ADR-073 decision 5).
   Persistence persistence = 1;
   /// The next hop in each peer's Adj-RIB-Out entry for the prefix as this
   /// call returns: an observation, not a delivery receipt, and possibly a
@@ -923,8 +927,12 @@ enum ExportSuppression {
   EXPORT_SUPPRESSION_PEERS_OWN_ADDRESS = 4;
   /// An IPv6 route with no next hop to send.
   EXPORT_SUPPRESSION_NO_NEXT_HOP       = 5;
-  /// An IPv6 route toward an eBGP peer, and the daemon has no local_ipv6 to
-  /// send as its next hop.
+  /// An IPv6 route toward an eBGP peer, and the daemon has no IPv6 address of
+  /// its own to send this peer as the next hop (ADR-076): the session's local
+  /// address when the session runs over IPv6 and that address is global (not
+  /// link-local), otherwise local_ipv6. So a session over IPv4, or with a
+  /// link-local local address, needs local_ipv6. The gauge
+  /// ironbgpd_bgp_ipv6_next_hop_missing{peer} is 1 while such a session is up.
   EXPORT_SUPPRESSION_NO_LOCAL_IPV6     = 6;
   /// The selected route was learned from this peer.
   EXPORT_SUPPRESSION_SOURCE_PEER       = 7;

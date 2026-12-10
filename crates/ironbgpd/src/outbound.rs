@@ -645,9 +645,12 @@ pub(crate) fn export_verdict_v6(
     let Some(best) = loc_rib.best(&nlri) else {
         return Verdict::Withheld(WithheldBy::NoRoute);
     };
-    // For eBGP with no local IPv6 address configured, we can't rewrite the
-    // next-hop, so don't announce. A route originated here that keeps its
-    // next hop toward this peer is not rewritten, so needs no local address.
+    // `local_ipv6` here is the peer's own-next-hop address
+    // (`RibSnapshot::own_next_hop_v6`, ADR-076): the session's global IPv6
+    // address, else `[daemon] local_ipv6`. For eBGP without one we can't
+    // rewrite the next-hop, so don't announce. A route originated here that
+    // keeps its next hop toward this peer is not rewritten, so needs no local
+    // address.
     let can_announce = peer_type != PeerType::External
         || local_ipv6.is_some()
         || (treatment.keeps_next_hop(best.peer_type) && best.next_hop.is_some());
