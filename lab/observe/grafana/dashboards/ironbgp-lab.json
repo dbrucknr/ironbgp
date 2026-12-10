@@ -1,9 +1,9 @@
 {
   "uid": "pv-observe",
-  "title": "pathvector lab: daemon, host and router",
+  "title": "ironbgp lab: daemon, host and router",
   "description": "lab/observe: ironbgpd (pull, 1 s), probe latencies, host, and the router (gNMI push).",
   "tags": [
-    "pathvector",
+    "ironbgp",
     "lab"
   ],
   "timezone": "utc",

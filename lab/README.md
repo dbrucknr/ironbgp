@@ -236,7 +236,8 @@ Each run directory holds `run.json` (commit and dirty flag, host `uname`,
 tag and ID, parameters, environment), `images.json` (every node's image
 reference and ID), `results.json` (schema `ironbgp-lab.run/1`: every
 assertion result with its time and evidence, failures, per-cycle RPC times
-and latencies), `topology/` (the files deployed), `observations/` (the raw
+and latencies; runs from before the rename wrote the same record as
+`pathvector-lab.run/0`), `topology/` (the files deployed), `observations/` (the raw
 router output each assertion was decided from), `logs/` (every container),
 `router/` (running config, BGP and route tables, version), `probes/` (sender
 and sink logs), `captures/` and the containerlab deploy and destroy output.

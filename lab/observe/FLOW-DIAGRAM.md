@@ -1,6 +1,6 @@
 # The flow diagram: where the work is waiting, live
 
-`grafana/dashboards/ironbgp-flow.json` ("pathvector lab: flow",
+`grafana/dashboards/ironbgp-flow.json` ("ironbgp lab: flow",
 <http://127.0.0.1:3000/d/pv-observe-flow>) draws the chain of
 [the flow model](../../docs/src/how/flow-model.md) as boxes joined by arrows,
 from this lab's metrics, refreshed every second. Each box is a stage, coloured

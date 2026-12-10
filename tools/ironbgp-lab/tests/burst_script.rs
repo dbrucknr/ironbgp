@@ -58,7 +58,7 @@ fn refusing_exporter() -> String {
 /// A fake `ironbgp` client: appends its arguments to `calls`; fails a
 /// withdraw when `fail_withdraw`.
 fn fake_cli(dir: &Path, fail_withdraw: bool) -> PathBuf {
-    let cli = dir.join("pathvector");
+    let cli = dir.join("ironbgp");
     let calls = dir.join("calls");
     let fail = if fail_withdraw {
         r#"case "$2" in withdraw) echo "speaker unreachable" >&2; exit 1;; esac"#

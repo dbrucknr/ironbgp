@@ -1,9 +1,9 @@
 {
   "uid": "pv-observe-flow",
-  "title": "pathvector lab: flow",
+  "title": "ironbgp lab: flow",
   "description": "lab/observe: the flow model's stages, live (FLOW-DIAGRAM.md).",
   "tags": [
-    "pathvector",
+    "ironbgp",
     "lab"
   ],
   "timezone": "utc",

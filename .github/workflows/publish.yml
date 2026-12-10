@@ -62,7 +62,7 @@ jobs:
             type=sha,prefix=sha-,format=short
           labels: |
             org.opencontainers.image.title=ironbgpd
-            org.opencontainers.image.description=BGP daemon — pathvector project (alpha)
+            org.opencontainers.image.description=BGP daemon — ironbgp project (alpha)
             org.opencontainers.image.licenses=MIT
 
       # Reuse the Dockerfile that the e2e job already validates, but swap in a

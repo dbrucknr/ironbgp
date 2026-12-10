@@ -249,7 +249,7 @@ def rpc(name, argv):
     r = subprocess.run([CLI, "--address", API[name], *argv], capture_output=True, text=True,
                        timeout=30)
     if r.returncode != 0:
-        raise Stop(f"{name}: pathvector {' '.join(argv)}: {r.stderr.strip()}")
+        raise Stop(f"{name}: {CLI} {' '.join(argv)}: {r.stderr.strip()}")
     return t, now() - t
 
 
