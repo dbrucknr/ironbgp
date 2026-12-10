@@ -263,11 +263,7 @@ pub fn set_sessions_held(held: bool) {
 /// Whether the daemon is waiting for `CompleteReplay`, and for how long
 /// (`None` once it came). While it waits, End-of-RIB is withheld (ADR-062).
 pub fn set_replay_incomplete(waited: Option<std::time::Duration>) {
-    metrics::gauge!("ironbgpd_replay_incomplete").set(if waited.is_some() {
-        1.0_f64
-    } else {
-        0.0
-    });
+    metrics::gauge!("ironbgpd_replay_incomplete").set(if waited.is_some() { 1.0_f64 } else { 0.0 });
     metrics::gauge!("ironbgpd_replay_incomplete_seconds")
         .set(waited.map_or(0.0, |d| d.as_secs_f64()));
 }
@@ -304,8 +300,7 @@ pub fn on_sidecar_write_failure() {
 }
 
 pub fn on_update_sent(peer: IpAddr) {
-    metrics::counter!("ironbgpd_bgp_updates_sent_total", "peer" => peer.to_string())
-        .increment(1);
+    metrics::counter!("ironbgpd_bgp_updates_sent_total", "peer" => peer.to_string()).increment(1);
 }
 
 /// What `peer`'s session is still owed in `afi`: `pending` prefixes, the
@@ -358,8 +353,7 @@ pub fn on_initial_export_complete(peer: IpAddr, afi: &'static str, elapsed: std:
 
 pub fn on_session_established(peer: IpAddr) {
     let p = peer.to_string();
-    metrics::counter!("ironbgpd_bgp_sessions_established_total", "peer" => p.clone())
-        .increment(1);
+    metrics::counter!("ironbgpd_bgp_sessions_established_total", "peer" => p.clone()).increment(1);
     metrics::gauge!("ironbgpd_bgp_session_up", "peer" => p.clone()).set(1.0_f64);
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -712,10 +706,7 @@ mod tests {
                 ("reason".to_string(), expected_label.to_string()),
             ];
             assert_eq!(
-                snap.get(&(
-                    "ironbgpd_bgp_sessions_terminated_total".to_string(),
-                    labels
-                )),
+                snap.get(&("ironbgpd_bgp_sessions_terminated_total".to_string(), labels)),
                 Some(&DebugValue::Counter(1)),
                 "reason={expected_label}"
             );

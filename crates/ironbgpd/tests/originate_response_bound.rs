@@ -561,16 +561,8 @@ async fn single_changes_during(batch: Batch) -> DuringBatch {
             "ironbgpd_state_lock_hold_seconds",
             "grpc_originate_batch",
         ),
-        single_waits: lock_histogram(
-            &text,
-            "ironbgpd_state_lock_wait_seconds",
-            "grpc_originate",
-        ),
-        single_holds: lock_histogram(
-            &text,
-            "ironbgpd_state_lock_hold_seconds",
-            "grpc_originate",
-        ),
+        single_waits: lock_histogram(&text, "ironbgpd_state_lock_wait_seconds", "grpc_originate"),
+        single_holds: lock_histogram(&text, "ironbgpd_state_lock_hold_seconds", "grpc_originate"),
     }
 }
 

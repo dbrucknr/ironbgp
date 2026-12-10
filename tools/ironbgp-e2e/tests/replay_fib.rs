@@ -36,9 +36,8 @@ use ironbgp_client::{
     types::{Origin, OriginateRouteParams, ReplayOutcome},
 };
 use ironbgp_e2e::{
-    ContainerGuard, DockerNetwork, GOBGPD_IMAGE, IRONBGPD_GRPC_PORT, IRONBGPD_IMAGE,
-    SubnetPool, alloc_grpc_port, alloc_test_id, docker_output, docker_start,
-    wait_container_healthy,
+    ContainerGuard, DockerNetwork, GOBGPD_IMAGE, IRONBGPD_GRPC_PORT, IRONBGPD_IMAGE, SubnetPool,
+    alloc_grpc_port, alloc_test_id, docker_output, docker_start, wait_container_healthy,
 };
 use serde_json::Value;
 use tempfile::NamedTempFile;

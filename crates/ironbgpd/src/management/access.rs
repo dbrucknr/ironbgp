@@ -48,10 +48,7 @@ pub(crate) const RPC_ACCESS: &[(&str, RpcAccess)] = {
             "/ironbgp.v1.OriginationService/WithdrawOriginatedRoutes",
             Write,
         ),
-        (
-            "/ironbgp.v1.OriginationService/ListOriginatedRoutes",
-            Read,
-        ),
+        ("/ironbgp.v1.OriginationService/ListOriginatedRoutes", Read),
         ("/ironbgp.v1.OriginationService/GetExportStatus", Read),
         ("/ironbgp.v1.RpkiService/GetRpkiStatus", Read),
         ("/ironbgp.v1.RpkiService/ValidateRoa", Read),

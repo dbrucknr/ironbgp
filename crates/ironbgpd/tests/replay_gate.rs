@@ -193,10 +193,7 @@ async fn a_partial_replay_waits_for_the_timeout() {
     peer.assert_not_dialled().await;
     let held = scrape(metrics_port).await;
     assert!(held.contains("ironbgpd_sessions_held 1"), "{held}");
-    assert!(
-        held.contains("ironbgpd_replay_timeouts_total 0"),
-        "{held}"
-    );
+    assert!(held.contains("ironbgpd_replay_timeouts_total 0"), "{held}");
 
     let dialled = peer.dialled().await;
     assert!(

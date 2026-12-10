@@ -44,8 +44,8 @@ use ironbgp_client::{
 use tempfile::NamedTempFile;
 
 use crate::{
-    BIRD_IMAGE, ContainerGuard, DockerNetwork, FRR_IMAGE, MANAGEMENT_OVER_MAPPED_PORT,
-    IRONBGPD_GRPC_PORT, IRONBGPD_IMAGE, Subnet, SubnetPool, alloc_grpc_port, alloc_test_id,
+    BIRD_IMAGE, ContainerGuard, DockerNetwork, FRR_IMAGE, IRONBGPD_GRPC_PORT, IRONBGPD_IMAGE,
+    MANAGEMENT_OVER_MAPPED_PORT, Subnet, SubnetPool, alloc_grpc_port, alloc_test_id,
     wait_container_healthy, wait_for_established,
 };
 

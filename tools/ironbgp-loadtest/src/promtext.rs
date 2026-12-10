@@ -274,10 +274,7 @@ ironbgpd_state_lock_hold_seconds_count{kind="mrai"} 2
     fn parses_gauges_with_label_subset_match() {
         let s = Snapshot::parse(SCRAPE_A);
         assert_eq!(
-            s.value(
-                "ironbgpd_bgp_adj_rib_in_prefixes",
-                &[("peer", "127.0.0.2")]
-            ),
+            s.value("ironbgpd_bgp_adj_rib_in_prefixes", &[("peer", "127.0.0.2")]),
             Some(1234.0)
         );
         assert_eq!(s.value("ironbgpd_bgp_session_up", &[]), Some(1.0));

@@ -38,10 +38,7 @@ async fn container_health_follows_readyz() {
     assert!(readyz.contains(r#""ready":true"#), "{readyz}");
 
     // The probe the HEALTHCHECK uses to choose between /readyz and gRPC.
-    let listening = exec(
-        &h.ironbgpd_id,
-        "ss -Hltn \"sport = :$IRONBGP_HEALTH_PORT\"",
-    );
+    let listening = exec(&h.ironbgpd_id, "ss -Hltn \"sport = :$IRONBGP_HEALTH_PORT\"");
     assert!(
         listening.contains(&format!("127.0.0.1:{IRONBGPD_HEALTH_PORT}")),
         "health listener not seen on loopback: {listening:?}"

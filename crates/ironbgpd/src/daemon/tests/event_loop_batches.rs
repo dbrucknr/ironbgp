@@ -257,22 +257,14 @@ async fn coalesced_terminated_zeroes_session_up_and_counts_every_update() {
         "a Terminated event coalesced behind others must still mark the session down"
     );
     assert_eq!(
-        counter(
-            &snap,
-            "ironbgpd_bgp_sessions_established_total",
-            p.clone()
-        ),
+        counter(&snap, "ironbgpd_bgp_sessions_established_total", p.clone()),
         Some(1)
     );
     let mut terminated = p.clone();
     terminated.push(("reason".to_string(), "operator_stop".to_string()));
     terminated.sort();
     assert_eq!(
-        counter(
-            &snap,
-            "ironbgpd_bgp_sessions_terminated_total",
-            terminated
-        ),
+        counter(&snap, "ironbgpd_bgp_sessions_terminated_total", terminated),
         Some(1)
     );
     assert_eq!(
@@ -324,11 +316,7 @@ async fn coalesced_established_sets_session_up_and_adj_rib_in_gauge() {
         Some(1.0)
     );
     assert_eq!(
-        counter(
-            &snap,
-            "ironbgpd_bgp_sessions_established_total",
-            p.clone()
-        ),
+        counter(&snap, "ironbgpd_bgp_sessions_established_total", p.clone()),
         Some(1)
     );
     assert_eq!(

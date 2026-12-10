@@ -54,10 +54,7 @@ fn panels(dash: &Value) -> Vec<&Value> {
 fn dashboards_parse_and_use_the_provisioned_datasource() {
     let uid = provisioned_datasource_uid();
     let all = dashboards();
-    assert!(
-        all.iter().any(|(f, _)| f == "ironbgp-flow.json"),
-        "{all:?}"
-    );
+    assert!(all.iter().any(|(f, _)| f == "ironbgp-flow.json"), "{all:?}");
     let mut uids = BTreeSet::new();
     for (file, dash) in &all {
         let duid = dash["uid"]

@@ -68,9 +68,7 @@ pub fn ironbgpd_image() -> GenericImage {
         .map_or_else(
             || {
                 (
-                    named
-                        .clone()
-                        .unwrap_or_else(|| IRONBGPD_IMAGE.to_owned()),
+                    named.clone().unwrap_or_else(|| IRONBGPD_IMAGE.to_owned()),
                     "latest".to_owned(),
                 )
             },
@@ -4640,10 +4638,7 @@ impl TwoPeerHarness {
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-{test_id}"))
             .with_mapped_port(grpc_host_port, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
-            .with_mount(Mount::bind_mount(
-                daemon_config_path,
-                "/etc/ironbgpd.toml",
-            ))
+            .with_mount(Mount::bind_mount(daemon_config_path, "/etc/ironbgpd.toml"))
             .start()
             .await
             .expect("start ironbgpd container");
@@ -4895,10 +4890,7 @@ impl RrHarness {
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-rr-{test_id}"))
             .with_mapped_port(grpc_host_port, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
-            .with_mount(Mount::bind_mount(
-                daemon_config_path,
-                "/etc/ironbgpd.toml",
-            ))
+            .with_mount(Mount::bind_mount(daemon_config_path, "/etc/ironbgpd.toml"))
             .start()
             .await
             .expect("start ironbgpd rr container");
@@ -5134,10 +5126,7 @@ impl GrIpv6ObserverHarness {
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-gr-v6-obs-{test_id}"))
             .with_mapped_port(grpc_host_port, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
-            .with_mount(Mount::bind_mount(
-                daemon_config_path,
-                "/etc/ironbgpd.toml",
-            ))
+            .with_mount(Mount::bind_mount(daemon_config_path, "/etc/ironbgpd.toml"))
             .start()
             .await
             .expect("start ironbgpd gr-v6-observer container");
@@ -5544,10 +5533,7 @@ impl RrHarness {
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-rr-nhs-{test_id}"))
             .with_mapped_port(grpc_host_port, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
-            .with_mount(Mount::bind_mount(
-                daemon_config_path,
-                "/etc/ironbgpd.toml",
-            ))
+            .with_mount(Mount::bind_mount(daemon_config_path, "/etc/ironbgpd.toml"))
             .start()
             .await
             .expect("start ironbgpd rr-nhs container");
@@ -7291,10 +7277,7 @@ impl SelectionDeferralHarness {
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-selection-deferral-{test_id}"))
             .with_mapped_port(grpc_host_port, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
-            .with_mount(Mount::bind_mount(
-                daemon_config_path,
-                "/etc/ironbgpd.toml",
-            ))
+            .with_mount(Mount::bind_mount(daemon_config_path, "/etc/ironbgpd.toml"))
             .start()
             .await
             .expect("start ironbgpd container");
@@ -7542,10 +7525,7 @@ impl TwoSourceSelectionDeferralHarness {
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-selection-deferral-2src-{test_id}"))
             .with_mapped_port(grpc_host_port, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
-            .with_mount(Mount::bind_mount(
-                daemon_config_path,
-                "/etc/ironbgpd.toml",
-            ))
+            .with_mount(Mount::bind_mount(daemon_config_path, "/etc/ironbgpd.toml"))
             .start()
             .await
             .expect("start ironbgpd container");
@@ -7709,10 +7689,7 @@ impl UnknownTransitiveAttrHarness {
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-unknown-transitive-attr-{test_id}"))
             .with_mapped_port(grpc_host_port, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
-            .with_mount(Mount::bind_mount(
-                daemon_config_path,
-                "/etc/ironbgpd.toml",
-            ))
+            .with_mount(Mount::bind_mount(daemon_config_path, "/etc/ironbgpd.toml"))
             .start()
             .await
             .expect("start ironbgpd container");
@@ -7869,10 +7846,7 @@ impl As4PathConfedHarness {
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-as4path-confed-{test_id}"))
             .with_mapped_port(grpc_host_port, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
-            .with_mount(Mount::bind_mount(
-                daemon_config_path,
-                "/etc/ironbgpd.toml",
-            ))
+            .with_mount(Mount::bind_mount(daemon_config_path, "/etc/ironbgpd.toml"))
             .start()
             .await
             .expect("start ironbgpd container");

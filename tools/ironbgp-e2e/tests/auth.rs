@@ -32,7 +32,7 @@ use std::{net::IpAddr, time::Duration};
 
 use ironbgp_client::{DaemonClient, types::SessionState};
 use ironbgp_e2e::{
-    DockerNetwork, GOBGPD_IMAGE, Md5Harness, Md5InboundHarness, IRONBGPD_IMAGE, alloc_grpc_port,
+    DockerNetwork, GOBGPD_IMAGE, IRONBGPD_IMAGE, Md5Harness, Md5InboundHarness, alloc_grpc_port,
     alloc_test_id, docker_start, wait_container_healthy, wait_for_established,
     write_daemon_config_md5, write_gobgp_config,
 };

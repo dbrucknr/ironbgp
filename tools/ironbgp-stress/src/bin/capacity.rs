@@ -1214,10 +1214,7 @@ async fn dut_table_size(dut: &mut DutHandle) -> Res<u64> {
             let m = scrape_metrics().await?;
             metric(
                 &m,
-                &format!(
-                    "ironbgpd_bgp_originated_routes{{afi=\"{}\"}}",
-                    afi_label()
-                ),
+                &format!("ironbgpd_bgp_originated_routes{{afi=\"{}\"}}", afi_label()),
             )
             .map(|v| v as u64)
             .ok_or_else(|| "no originated_routes metric".into())

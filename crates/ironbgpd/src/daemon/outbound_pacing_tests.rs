@@ -1146,10 +1146,7 @@ async fn large_dump_or_its_start(start_only: bool) -> Option<LargeDump> {
 
     // Wall-clock times, from the lock's metrics, for the record: they
     // include time the OS kept a thread off the CPU, so no check uses them.
-    let wall = samples_by_kind(
-        snapshotter.snapshot(),
-        "ironbgpd_state_lock_hold_seconds",
-    );
+    let wall = samples_by_kind(snapshotter.snapshot(), "ironbgpd_state_lock_hold_seconds");
     eprintln!(
         "wall-clock holds per kind (count, max s, total s): {:?}",
         wall.iter()
