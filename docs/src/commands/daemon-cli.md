@@ -17,7 +17,7 @@ This page only lists the invocations.
 |---|---|
 | `cargo build --release -p pathvectord` | Builds `target/release/pathvectord` |
 | `pathvectord check config.toml` | Reads and decides everything a start would, binds and writes nothing. Exit 0: may start (warnings on stderr); exit 1: may not, every error listed. Use in CI and before a deployment |
-| `RUST_LOG=info pathvectord config.toml` | Runs the daemon. `RUST_LOG` takes `error`, `warn`, `info`, `debug`, `trace` or per-module filters such as `pathvectord=debug,pathvector_session=debug` |
+| `RUST_LOG=info pathvectord config.toml` | Runs the daemon. `RUST_LOG` takes `error`, `warn`, `info`, `debug`, `trace` or per-module filters such as `pathvectord=debug,pathvector_session=debug`; unset, the daemon logs `warn` and above ([Logs](../deploy/health.md#logs)) |
 | `RUST_LOG=info cargo run -p pathvectord -- config.toml` | The same without a separate build step |
 | `pathvectord sidecar check config.toml` | Checks the saved-state sidecar that belongs to `config.toml` |
 | `pathvectord sidecar export config.toml <backup-file>` | Backs up the dynamic peers and stored policy |
