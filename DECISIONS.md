@@ -2752,7 +2752,7 @@ route with what every peer had for it in its Adj-RIB-Out (`OriginatedRouteResult
 the prefix and one `AdvertisedNextHop` per peer). The response grew with routes times
 peers and was built after the commit; the request was taken up to tonic's default
 4 MiB. A client then saw an error for a batch that had been applied
-([#461](https://github.com/dbrucknr/pathvector/issues/461)): a controller that retries
+([#461](https://github.com/dbrucknr/ironbgp/issues/461)): a controller that retries
 loops on a batch that keeps succeeding, and one that gives up believes routes are
 missing that are advertised.
 
@@ -2826,7 +2826,7 @@ documented error, and shows when it is hit.
   `ListStoredPolicies`) and the RPKI reads change nothing, so a response over a
   client's limit fails a read, not a write. `ListOriginatedRoutes` pages by bytes;
   `ListRoutes` pages by count, and a page size of 0 is the whole table
-  ([#115](https://github.com/dbrucknr/pathvector/issues/115)).
+  ([#115](https://github.com/dbrucknr/ironbgp/issues/115)).
 - **Watch streams** send one event per message.
 
 ### Consequences
@@ -4910,3 +4910,51 @@ priority.
   output (ERROR `<3>`, WARN `<4>`, INFO `<6>` at the start of the line) and naming another
   stream (no prefix). The cost was measured by `per_route_lines_cost_at_a_full_table`
   (ignored, run by hand).
+
+## ADR-081 — The project will be renamed `ironbgp`
+
+**Date:** 2026-12-10
+**Status:** Accepted. The rename itself is not done yet; this records the name and the plan.
+
+### Context
+
+The name `pathvector` is already used by an established, unrelated BGP project
+(`natesales/pathvector`, pathvector.io), which automates BGP configuration for BIRD.
+Anyone searching for this project finds that one first, and the two are easily confused.
+Nothing is deployed yet, so no dashboards, configurations or scripts depend on the
+current names: the rename will never be cheaper than now.
+
+Candidates considered, and why they were not chosen:
+
+- **RFC-numbered names (`rs4271`, `bgp4271`).** Numbers are accepted practice in crate
+  names, but the Rust API Guidelines (C-CASE) advise against an `rs`/`rust` prefix or
+  suffix, and "RS" usually means *route server* (RFC 7947) to BGP operators. `bgp4271`
+  is clear but plain, and the project implements far more than RFC 4271.
+- **Plain words (`reach`, `origin`, `forge`, `oxide`, `anvil`, `ingot`, `rivet`, and
+  others).** Taken on crates.io or heavily used by well-known projects. `origin` also
+  collides with git's default remote; `forge` names code-hosting sites, and
+  `forgebgp` invites "forged routes", the term for a BGP hijack.
+- **Steel names (`stahl`, `inox`, `edelstahl`).** `stahl` and `inox` have existing
+  trademarks in software classes; `edelstahl` is clear of conflicts but hard to spell
+  for English speakers.
+
+### Decision
+
+The project, its crates and its programs will be named `ironbgp`: the daemon
+`ironbgpd`, the CLI `ironbgp`, crates `ironbgp-*`. "BGP" says what it is; "iron" nods
+to Rust (rust is iron oxide). At the time of the decision the name was unused on
+crates.io and GitHub, no software project or trademark by that name was found, and
+the matching domains were unregistered. That check was a search, not legal clearance.
+
+### Consequences
+
+- The GitHub repository is renamed by the owner. GitHub redirects the old URLs and
+  remotes, provided no new repository named `pathvector` is created on the account.
+- The rename is done in stages, each its own PR: crates and programs; wire and
+  operator-facing names (gRPC package, metric prefix, config and environment names,
+  container image); documentation and the book. Each stage says what an existing
+  user must change.
+- `pathvector-client` is already published on crates.io and cannot be renamed. An
+  `ironbgp-client` crate is published, and the old crate gets a final release whose
+  README points to it.
+- History, closed issues and earlier ADRs keep the old name; they are not rewritten.

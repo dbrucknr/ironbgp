@@ -23,7 +23,7 @@ heavy dependency the other jobs do not need.
 
 The first run is slow (image pull and a cold build); each checkout or worktree
 gets its own target volume. Details and the lints that usually bite:
-[CONTRIBUTING.md, The macOS / Linux clippy split](https://github.com/dbrucknr/pathvector/blob/main/CONTRIBUTING.md#the-macos--linux-clippy-split).
+[CONTRIBUTING.md, The macOS / Linux clippy split](https://github.com/dbrucknr/ironbgp/blob/main/CONTRIBUTING.md#the-macos--linux-clippy-split).
 
 ```sh
 docker volume ls --filter name=pathvector-linux-target-   # one per checkout; remove stale ones

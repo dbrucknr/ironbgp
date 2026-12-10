@@ -138,7 +138,7 @@ collide, and writes its evidence to `$PV_LAB_OUT/<name>` (default
 `$TMPDIR/pathvector-lab/<name>`); a directory inside the repository is
 refused. The exit status is 0 only for a pass.
 
-The handbook's [containerlab tutorial](https://dbrucknr.github.io/pathvector/tutorials/containerlab/index.html)
+The handbook's [containerlab tutorial](https://dbrucknr.github.io/ironbgp/tutorials/containerlab/index.html)
 walks through this lab by hand, command by command.
 
 Deploy, test and cleanup are one command because teardown must not depend on
@@ -265,9 +265,9 @@ forwarding is not the Linux kernel of its container (XRd's data plane may
 not be) needs its own `kernel_routes` and its own timestamped route log in
 place of the `fibmon` sidecar; the traffic oracle stays the same.
 
-[#276]: https://github.com/dbrucknr/pathvector/issues/276
-[#277]: https://github.com/dbrucknr/pathvector/issues/277
-[#279]: https://github.com/dbrucknr/pathvector/issues/279
-[#291]: https://github.com/dbrucknr/pathvector/issues/291
+[#276]: https://github.com/dbrucknr/ironbgp/issues/276
+[#277]: https://github.com/dbrucknr/ironbgp/issues/277
+[#279]: https://github.com/dbrucknr/ironbgp/issues/279
+[#291]: https://github.com/dbrucknr/ironbgp/issues/291
 [RFC 5635]: https://www.rfc-editor.org/rfc/rfc5635.html
 [RFC 7999]: https://www.rfc-editor.org/rfc/rfc7999.html

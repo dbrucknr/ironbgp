@@ -21,7 +21,7 @@ order you meet them when you run it. Every page has three layers:
    comes from. If you already know BGP, skip straight to this layer.
 
 The precise rules are written from the RFC text itself, not from memory, as
-[AGENTS.md](https://github.com/dbrucknr/pathvector/blob/main/AGENTS.md#rfc-governed-behavior-implementation-and-testing-discipline)
+[AGENTS.md](https://github.com/dbrucknr/ironbgp/blob/main/AGENTS.md#rfc-governed-behavior-implementation-and-testing-discipline)
 requires of the code. Where an RFC later changed an earlier one, the page says so.
 
 ## Pages
@@ -48,6 +48,6 @@ requires of the code. Where an RFC later changed an earlier one, the page says s
 | BGP Monitoring Protocol | `pathvector-bmp` | — | [pathvector-bmp](../gen/rfc/pathvector-bmp.md) |
 
 The configuration fields are described in
-[crates/pathvectord/README.md, Configuration](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/README.md#configuration).
+[crates/pathvectord/README.md, Configuration](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/README.md#configuration).
 The status of every RFC the project implements is in the
 [RFC requirements index](../gen/rfc/index.md).

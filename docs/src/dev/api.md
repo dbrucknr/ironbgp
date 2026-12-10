@@ -6,7 +6,7 @@
 
 **In short.** Everything you can do to a running pathvectord goes through one
 gRPC API, defined in
-[`proto/pathvector/v1/management.proto`](https://github.com/dbrucknr/pathvector/blob/main/proto/pathvector/v1/management.proto).
+[`proto/pathvector/v1/management.proto`](https://github.com/dbrucknr/ironbgp/blob/main/proto/pathvector/v1/management.proto).
 The `pathvector` CLI, the TUI dashboard and the Rust client
 (`pathvector-client`) all use it; so does a controller. The
 [API reference](../gen/api.md) is generated from that file each time the book
@@ -26,7 +26,7 @@ is built, so it always matches.
 By default the API listens on `127.0.0.1:50051` without authentication: any
 local process can change routing. For anything else use mutual TLS, which also
 gives read-only and read-write client roles:
-[Securing the management API](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/README.md#securing-the-management-api).
+[Securing the management API](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/README.md#securing-the-management-api).
 
 ## Worked example: block one address and undo it
 
@@ -56,7 +56,7 @@ first half, so `64496:666` is 64496 × 65536 + 666 = 4226810522
 says the route is `EPHEMERAL` (lost at a restart) and, per established peer,
 which next hop that peer is sent. Towards an eBGP peer that is by default the
 session's own address, not `192.0.2.254`
-([ADR-018](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-018--originated-routes-ebgp-next-hop-rewriting-stays-the-default-preservation-is-explicit));
+([ADR-018](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-018--originated-routes-ebgp-next-hop-rewriting-stays-the-default-preservation-is-explicit));
 add `--exact-next-hop` (`"next_hop_requirement": "NEXT_HOP_REQUIREMENT_EXACT"`)
 to fail instead of sending anything else.
 
@@ -130,11 +130,11 @@ installed the route is checked at the router. The answer's `scope` names the
 session and configuration it describes; pass its generations back as
 `expect_session_generation` and `expect_config_generation` to have a later
 call fail, rather than describe a session that has since reset. After a daemon restart it replays its routes;
-see [Reconciling originated routes](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/PERSISTENCE.md#reconciling-originated-routes).
+see [Reconciling originated routes](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/PERSISTENCE.md#reconciling-originated-routes).
 
 ## More
 
 - Every CLI command: [Running the daemon and CLI](../commands/daemon-cli.md#pathvector-cli).
 - More `grpcurl` examples and per-field notes:
-  [gRPC management API](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/README.md#grpc-management-api).
-- From Rust: [pathvector-client](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-client/README.md).
+  [gRPC management API](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/README.md#grpc-management-api).
+- From Rust: [pathvector-client](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-client/README.md).

@@ -1,6 +1,6 @@
 ## 2026-12-02 (pathvector-session, pathvectord: answer a peer's ROUTE-REFRESH — issue #301)
 
-Issue [#301](https://github.com/dbrucknr/pathvector/issues/301). `pathvectord` advertised the Route
+Issue [#301](https://github.com/dbrucknr/ironbgp/issues/301). `pathvectord` advertised the Route
 Refresh capability but sent nothing when a peer asked for its routes again. RFC 2918 §4: "the BGP
 speaker shall re-advertise to that peer the Adj-RIB-Out of the <AFI, SAFI> carried in the message,
 based on its outbound route filtering policy", and a request for a family "that the speaker didn't

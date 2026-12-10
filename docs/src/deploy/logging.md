@@ -6,11 +6,11 @@
 The daemon writes its log to standard output, one line per event. This page
 says which events are logged at which level, the names of the fields they
 carry, how to choose what is logged, and what that costs. The decisions are
-[ADR-078](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-078--with-rust_log-unset-the-daemon-logs-warn-and-above)
+[ADR-078](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-078--with-rust_log-unset-the-daemon-logs-warn-and-above)
 ,
-[ADR-079](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-079--logging-conventions-session-lines-on-by-default-nothing-per-route-or-per-message-above-debug)
+[ADR-079](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-079--logging-conventions-session-lines-on-by-default-nothing-per-route-or-per-message-above-debug)
 and
-[ADR-080](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-080--per-route-lines-at-debug-a-timed-summary-at-info-syslog-through-the-journal).
+[ADR-080](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-080--per-route-lines-at-debug-a-timed-summary-at-info-syslog-through-the-journal).
 
 ## What is logged by default
 

@@ -1,6 +1,6 @@
 # Welcome
 
-This is the handbook for [pathvector](https://github.com/dbrucknr/pathvector),
+This is the handbook for [pathvector](https://github.com/dbrucknr/ironbgp),
 a BGP implementation in Rust. It is written for two kinds of reader: someone
 new to routing who wants to understand what pathvector does, and someone who
 works with BGP or on pathvector and needs a command, an API call or an RFC
@@ -38,14 +38,14 @@ first. Pages that are still outlines say so at the top.
 
 ## Maintainers: coming back after a while?
 
-1. Read the [changelog fragments](https://github.com/dbrucknr/pathvector/tree/main/changelog.d)
+1. Read the [changelog fragments](https://github.com/dbrucknr/ironbgp/tree/main/changelog.d)
    added since you left (newest names sort last), then
-   [`CHANGELOG.md`](https://github.com/dbrucknr/pathvector/blob/main/CHANGELOG.md)
+   [`CHANGELOG.md`](https://github.com/dbrucknr/ironbgp/blob/main/CHANGELOG.md)
    for anything already collected.
-2. Check the [current assessment](https://github.com/dbrucknr/pathvector/blob/main/PRODUCTION_READINESS.md#current-assessment)
+2. Check the [current assessment](https://github.com/dbrucknr/ironbgp/blob/main/PRODUCTION_READINESS.md#current-assessment)
    and the blocking gates in `PRODUCTION_READINESS.md`.
 3. Skim the newest ADRs at the end of
-   [`DECISIONS.md`](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md).
+   [`DECISIONS.md`](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md).
 4. Look at open issues and pull requests:
 
    ```sh
@@ -69,8 +69,8 @@ first. Pages that are still outlines say so at the top.
 
 ## Rules that apply to every change
 
-- Read [`ENGINEERING_PRINCIPLES.md`](https://github.com/dbrucknr/pathvector/blob/main/ENGINEERING_PRINCIPLES.md)
-  and [`AGENTS.md`](https://github.com/dbrucknr/pathvector/blob/main/AGENTS.md)
+- Read [`ENGINEERING_PRINCIPLES.md`](https://github.com/dbrucknr/ironbgp/blob/main/ENGINEERING_PRINCIPLES.md)
+  and [`AGENTS.md`](https://github.com/dbrucknr/ironbgp/blob/main/AGENTS.md)
   before planning a change. Protocol behaviour is implemented and tested from a
   fresh read of the RFC text, not from memory.
 - Changelog entries go in `changelog.d/`, never directly in `CHANGELOG.md`.

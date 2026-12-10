@@ -27,7 +27,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "docs" / "src"
 GEN = SRC / "gen"
-GITHUB = "https://github.com/dbrucknr/pathvector"
+GITHUB = "https://github.com/dbrucknr/ironbgp"
 LINK = re.compile(r"(\]\()([^)\s]+)(\))")
 
 

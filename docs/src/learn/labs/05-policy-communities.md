@@ -56,7 +56,7 @@ speaker configuration so that `grpcurl` can ask the daemon about a prefix:
 ```
 
 The router's policy is in
-[`lab/frr-block/router/frr.conf`](https://github.com/dbrucknr/pathvector/blob/main/lab/frr-block/router/frr.conf)
+[`lab/frr-block/router/frr.conf`](https://github.com/dbrucknr/ironbgp/blob/main/lab/frr-block/router/frr.conf)
 (between the `block-policy` anchors). A **route-map** is FRR's name for an
 ordered list of policy rules, each `permit` or `deny`, matched top to
 bottom; a **community-list** is a named set of communities a route-map can
@@ -91,7 +91,7 @@ docker exec clab-pv-frr-block-router ip route show exact 203.0.113.10/32
 replaced the one pathvectord sent), and a `blackhole` kernel route. The
 community went out exactly as given: the request's communities become the
 route's COMMUNITIES attribute (`fn parse_originate_request` in
-[`crates/pathvectord/src/grpc.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/grpc.rs)).
+[`crates/pathvectord/src/grpc.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/grpc.rs)).
 
 Withdraw it before the next step:
 
@@ -148,15 +148,15 @@ into its own table but never sent it. RFC 1997 says routes carrying
 NO_EXPORT "MUST NOT be advertised outside a BGP confederation boundary",
 and the router is an [eBGP](../../glossary.md#ebgp-and-ibgp) peer. The
 check is `fn is_export_suppressed` in
-[`crates/pathvector-rib/src/outbound.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-rib/src/outbound.rs),
+[`crates/pathvector-rib/src/outbound.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-rib/src/outbound.rs),
 applied in `fn finish_export` in
-[`crates/pathvectord/src/outbound.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/outbound.rs)
+[`crates/pathvectord/src/outbound.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/outbound.rs)
 after the export policy, "regardless of what the export policy decided".
 The CLI line comes from `fn originated_lines` in
-[`crates/pathvector/src/output.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector/src/output.rs):
+[`crates/pathvector/src/output.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector/src/output.rs):
 the daemon lists the peers whose [Adj-RIB-Out](../../glossary.md#adj-rib-out)
 holds the prefix (`fn advertised_next_hops_v4` in
-[`crates/pathvectord/src/daemon/advertised_next_hop.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/daemon/advertised_next_hop.rs)),
+[`crates/pathvectord/src/daemon/advertised_next_hop.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/advertised_next_hop.rs)),
 and here there are none.
 
 Ask the daemon why:
@@ -173,7 +173,7 @@ and `"suppression": "EXPORT_SUPPRESSION_EXPORT_POLICY"`, which the API
 defines as "The peer's export policy rejects it, a well-known community
 forbids it (RFC 1997), or it may not be sent to this peer at all"
 (`enum ExportSuppression` in
-[`proto/pathvector/v1/management.proto`](https://github.com/dbrucknr/pathvector/blob/main/proto/pathvector/v1/management.proto)).
+[`proto/pathvector/v1/management.proto`](https://github.com/dbrucknr/ironbgp/blob/main/proto/pathvector/v1/management.proto)).
 
 Compare with step 2: there the sender's view (`ADV 1`) said "in the outbox",
 the router's `Inbound filtered` count showed it arrived, and only the router
@@ -224,7 +224,7 @@ receiver "SHOULD add the NO_ADVERTISE or NO_EXPORT community" to a
 BLACKHOLE route so it does not spread. pathvectord answers the refresh with
 a table walk for that peer (`EXPORT_WALK_REFRESH` in the API; the handler
 is in
-[`crates/pathvectord/src/daemon/route_refresh.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/daemon/route_refresh.rs)).
+[`crates/pathvectord/src/daemon/route_refresh.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/route_refresh.rs)).
 
 ### 5. pathvectord's own export policy
 
@@ -259,10 +259,10 @@ The route returns.
 
 A limitation to know: pathvectord's configuration has no per-community
 policy terms of its own. The policy engine supports first-match terms
-([`crates/pathvector-policy/src/term.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-policy/src/term.rs),
+([`crates/pathvector-policy/src/term.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-policy/src/term.rs),
 `struct Policy`), but the daemon installs only its built-in terms (for
 example RFC 9234 route-leak prevention, in
-[`crates/pathvectord/src/daemon/peering.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/daemon/peering.rs))
+[`crates/pathvectord/src/daemon/peering.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/peering.rs))
 and the per-peer default actions, set by `import_default`,
 `import_default_v6` and `export_default` in the configuration or by
 `pathvector policy`.
@@ -281,19 +281,19 @@ and the per-peer default actions, set by `import_default`,
 
 ## The automated versions
 
-- [`tools/pathvector-e2e/tests/policy.rs`](https://github.com/dbrucknr/pathvector/blob/main/tools/pathvector-e2e/tests/policy.rs):
+- [`tools/pathvector-e2e/tests/policy.rs`](https://github.com/dbrucknr/ironbgp/blob/main/tools/pathvector-e2e/tests/policy.rs):
   `no_export_policy_suppresses_advertisement_to_peer`,
   `soft_reconfig_export_accept_propagates_to_sink` and their neighbours run
   the export-default and soft-reconfiguration cases against real daemons.
 - The unit test
   `test_propagate_prefix_no_export_suppresses_ebgp_but_allows_ibgp` in
-  [`crates/pathvectord/src/outbound.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/outbound.rs)
+  [`crates/pathvectord/src/outbound.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/outbound.rs)
   proves the NO_EXPORT rule for both kinds of peer. Run it with
   `cargo test -p pathvectord test_propagate_prefix_no_export_suppresses_ebgp_but_allows_ibgp`.
 - `just lab-controls` runs the lab with the router's import policy replaced
-  by [`router/controls/deny-import.conf`](https://github.com/dbrucknr/pathvector/blob/main/lab/frr-block/router/controls/deny-import.conf),
+  by [`router/controls/deny-import.conf`](https://github.com/dbrucknr/ironbgp/blob/main/lab/frr-block/router/controls/deny-import.conf),
   and checks that the harness notices the block did not happen
-  ([lab/README.md](https://github.com/dbrucknr/pathvector/blob/main/lab/README.md)).
+  ([lab/README.md](https://github.com/dbrucknr/ironbgp/blob/main/lab/README.md)).
 
 ## Cleanup
 

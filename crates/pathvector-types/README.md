@@ -1,6 +1,6 @@
 # pathvector-types
 
-Core BGP types for the [pathvector](https://github.com/dbrucknr/pathvector) ecosystem.
+Core BGP types for the [pathvector](https://github.com/dbrucknr/ironbgp) ecosystem.
 
 This crate defines the fundamental data structures that all other pathvector crates build on. It is intended to be a stable foundation — if a concept exists in BGP, its canonical Rust representation lives here. Its one dependency is [`ipnetx`](https://crates.io/crates/ipnetx), whose `IpPrefix` and `IpAddress` types it re-exports because `Nlri` is built on them; it depends on no other pathvector crate.
 

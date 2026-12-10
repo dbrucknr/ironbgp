@@ -61,7 +61,7 @@ separate questions a supervisor asks a service. *Liveness* asks "should this
 process be restarted?"; *readiness* asks "should work be sent to it?".
 
 The health record lives in
-[`crates/pathvectord/src/supervision/health.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/supervision/health.rs).
+[`crates/pathvectord/src/supervision/health.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/supervision/health.rs).
 `fn report` builds the answer every time it is asked:
 
 - **live** is true while no failure has been recorded. A failure is
@@ -76,7 +76,7 @@ The health record lives in
   ready.
 
 The HTTP side is
-[`crates/pathvectord/src/supervision/http.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/supervision/http.rs),
+[`crates/pathvectord/src/supervision/http.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/supervision/http.rs),
 `fn response`: only `GET` and `HEAD` of `/livez` and `/readyz` are served.
 `/livez` answers 200 when `live`, `/readyz` answers 200 when `ready`, and
 both answer 503 otherwise, with the same JSON body. Reading the record never
@@ -88,12 +88,12 @@ Which conditions are *required* depends on the configuration
 `fib_required = true`, RPKI only with `reject_invalid = true`. What happens
 when a long-lived task ends is decided in one place,
 `fn policy` in
-[`crates/pathvectord/src/supervision/mod.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/supervision/mod.rs):
+[`crates/pathvectord/src/supervision/mod.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/supervision/mod.rs):
 losing the event loop, the command processor, the management API, the
 kernel route writer, the health listener or the last BGP listener ends the
 process; losing the metrics exporter or a peer's session task only degrades
 it (a dead session task is replaced after a backoff,
-[ADR-032](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-032--a-dead-session-task-is-a-lost-connection-and-is-replaced-after-a-backoff)).
+[ADR-032](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-032--a-dead-session-task-is-a-lost-connection-and-is-replaced-after-a-backoff)).
 
 **What ready does not mean.** The module comment of `health.rs` is explicit:
 "Readiness says nothing about peers being Established, or about any
@@ -116,10 +116,10 @@ fetching them over HTTP ("scraping").
 
 The endpoint is off unless `metrics_port` is set, and binds `127.0.0.1` by
 default (`fn metrics_endpoint` and `fn announce` in
-[`crates/pathvectord/src/metrics_endpoint.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/metrics_endpoint.rs);
+[`crates/pathvectord/src/metrics_endpoint.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/metrics_endpoint.rs);
 it logs a warning when it is bound to anything else, since the series name
 every peer). The exporter is installed by `fn install` in
-[`crates/pathvectord/src/metrics.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/metrics.rs),
+[`crates/pathvectord/src/metrics.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/metrics.rs),
 and every series is written by a small function in the same file. The ones
 to learn first, with the function that sets each:
 
@@ -140,7 +140,7 @@ to learn first, with the function that sets each:
 gauges, so a down session does not show yesterday's counts. The full list
 and starter alerts are in [Health and monitoring](../deploy/health.md#metrics)
 and the
-[metrics reference](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/README.md#metrics-reference).
+[metrics reference](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/README.md#metrics-reference).
 
 Note the gap between two of these gauges. `originated_routes` counts what
 the daemon *accepted* from the API. `adj_rib_out_prefixes` counts what is in
@@ -149,7 +149,7 @@ a peer's outbox. Neither proves the router installed anything.
 ## Logs: the trip recorder
 
 pathvectord logs with the `tracing` crate. `fn main` in
-[`crates/pathvectord/src/main.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/main.rs)
+[`crates/pathvectord/src/main.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/main.rs)
 installs a subscriber that writes to standard output, filtered by
 `fn log_filter`. The `RUST_LOG` environment variable chooses what is printed;
 **with `RUST_LOG` unset you see warnings and errors** (ADR-078), so the lines
@@ -196,11 +196,11 @@ The ones you will use most:
 - `pathvector peer list`: one line per peer. `RCV` is routes received
   from the peer; `ACC` is Loc-RIB prefixes whose best path is from this peer
   (not "accepted by import policy": `prefixes_accepted` in
-  [`crates/pathvectord/src/grpc.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/grpc.rs)
+  [`crates/pathvectord/src/grpc.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/grpc.rs)
   is the best-path win count); `ADV` is the peer's Adj-RIB-Out, routes
   selected to send, which can include some not yet handed to the session
   (`fn print_peer_table` in
-  [`crates/pathvector/src/output.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector/src/output.rs)).
+  [`crates/pathvector/src/output.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector/src/output.rs)).
 - `pathvector peer get <address>`: one peer in detail.
 - `pathvector route list-originated`: the routes this daemon originates. It
   also prints `daemon instance: <id>` on standard error, an identifier that
@@ -210,7 +210,7 @@ The ones you will use most:
 - `pathvector watch routes` and `pathvector watch peers`: a snapshot
   (`CURRENT` lines), an `END_INITIAL` marker, then live changes until Ctrl-C
   (`enum WatchCommands` in
-  [`crates/pathvector/src/cli.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector/src/cli.rs)).
+  [`crates/pathvector/src/cli.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector/src/cli.rs)).
 - `pathvector dashboard`: the same, as a full-screen view; `q` quits.
 
 ## Symptom → where to look
@@ -375,7 +375,7 @@ INFO pathvectord::daemon::bootstrap: pathvectord stopped signal=SIGINT sessions=
 
 The session counts as `clean` even though it never connected: `struct
 Closed` in
-[`crates/pathvectord/src/shutdown/coordinator.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/shutdown/coordinator.rs)
+[`crates/pathvectord/src/shutdown/coordinator.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/shutdown/coordinator.rs)
 counts a session that "had no connection to write it to" as clean. The
 status comes from `fn exit_code` in `daemon/bootstrap.rs`: 0 when
 `report.complete()`, 3 for a complete `withdraw` stop with an unconfirmed
