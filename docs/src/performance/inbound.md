@@ -1,6 +1,6 @@
 # Full-table inbound processing: real internet table
 
-Moved here from the root README. How fast pathvectord takes in a real internet
+Moved here from the root README. How fast ironbgpd takes in a real internet
 table from one or several peers.
 
 *Before* is `main` at `1873641`. *After* is the result of
@@ -61,10 +61,10 @@ behind the figures above, so you can check them or rerun them:
 - **We don't wait for the route count to settle.** Earlier versions waited until
   the route count stopped changing, which streamed the whole table back on each
   poll. That made the measurement mostly measure itself.
-- **A run that loses routes fails.** `pathvector-mrt` predicts which prefixes an RFC-conforming
+- **A run that loses routes fails.** `ironbgp-mrt` predicts which prefixes an RFC-conforming
   receiver must keep out of its Loc-RIB: AS_SET (RFC 9774), BLACKHOLE without
   an agreement (RFC 7999), RFC 7606 treat-as-withdraw, and others; see
-  [`expect.rs`](https://github.com/dbrucknr/ironbgp/blob/main/tools/pathvector-mrt/src/expect.rs). It then compares the daemon's
+  [`expect.rs`](https://github.com/dbrucknr/ironbgp/blob/main/tools/ironbgp-mrt/src/expect.rs). It then compares the daemon's
   Loc-RIB against that prediction prefix by prefix and exits non-zero on any
   difference. A faster run that dropped or wrongly kept routes is not
   recorded.

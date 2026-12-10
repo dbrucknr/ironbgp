@@ -1,4 +1,4 @@
-# pathvectord in the ceos-multihop lab, case `gtsm`: RFC 5082 GTSM for a
+# ironbgpd in the ceos-multihop lab, case `gtsm`: RFC 5082 GTSM for a
 # peer two hops away. The session sends at TTL 255 and accepts 254 and above
 # (RFC 5082 Appendix A's multi-hop form).
 

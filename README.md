@@ -42,25 +42,25 @@ export_default = "accept"   # opt in: advertise our routes to this peer
 
 ```bash
 # Build and run the daemon
-cargo build --release -p pathvectord
-./target/release/pathvectord config.toml
+cargo build --release -p ironbgpd
+./target/release/ironbgpd config.toml
 
 # In another terminal — inspect peers and routes
-cargo run -p pathvector -- peer list
-cargo run -p pathvector -- route list
-cargo run -p pathvector -- dashboard        # live ratatui TUI
+cargo run -p ironbgp -- peer list
+cargo run -p ironbgp -- route list
+cargo run -p ironbgp -- dashboard        # live ratatui TUI
 ```
 
 > **⚠️ Security:** the gRPC management API listens on `127.0.0.1` only, without
 > authentication: any local process that can connect can add/remove peers and
 > originate/withdraw routes. To reach it from another host, configure mutual TLS
 > as described in
-> [Securing the management API](crates/pathvectord/README.md#securing-the-management-api).
+> [Securing the management API](crates/ironbgpd/README.md#securing-the-management-api).
 > See [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md) before any real deployment.
 
 More: [Starting the daemon](https://dbrucknr.github.io/ironbgp/dev/daemon.html),
-[the configuration reference](crates/pathvectord/README.md#configuration), and
-[pathvectord with other routers](https://dbrucknr.github.io/ironbgp/topologies/index.html), including a Docker
+[the configuration reference](crates/ironbgpd/README.md#configuration), and
+[ironbgpd with other routers](https://dbrucknr.github.io/ironbgp/topologies/index.html), including a Docker
 Compose example with GoBGP.
 
 ---

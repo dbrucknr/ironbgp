@@ -6,9 +6,9 @@
 > need a Linux machine with Docker, and to be at ease in a terminal.
 
 **In short.** You will build a small network on your own machine:
-`pathvectord`, a router, and two hosts that send traffic through the router.
-pathvectord and the router form a BGP [session](../../glossary.md#session).
-You will tell pathvectord to announce a route, see the router learn it, and
+`ironbgpd`, a router, and two hosts that send traffic through the router.
+ironbgpd and the router form a BGP [session](../../glossary.md#session).
+You will tell ironbgpd to announce a route, see the router learn it, and
 watch it drop traffic to one address and let it through again. Then you will
 break things on purpose and see what each failure looks like. Every command
 on this page was run against the lab in the repository, and the output shown
@@ -31,7 +31,7 @@ so what you do by hand here is what the harness checks on every run.
 ```text
               your shell ── gRPC (management network) ──┐
                                                          ▼
-                                    speaker: pathvectord, AS 64496
+                                    speaker: ironbgpd, AS 64496
                                       eth1 198.51.100.2   2001:db8:100::2
                                          │  one eBGP session,
                                          │  IPv4 and IPv6 routes
@@ -41,7 +41,7 @@ so what you do by hand here is what the harness checks on every run.
  2001:db8:300::2        2001:db8:300::1                   2001:db8:200::1        2001:db8:200::10, ::11
 ```
 
-- **speaker** runs pathvectord. It announces routes; it does not forward
+- **speaker** runs ironbgpd. It announces routes; it does not forward
   traffic.
 - **router** runs [FRR](https://frrouting.org), an open-source router. It
   learns routes from the speaker over BGP and forwards traffic between the
@@ -70,7 +70,7 @@ You need:
   binary setuid root and creates a `clab_admins` group; add yourself to it
   (`sudo usermod -aG clab_admins $USER`, then log in again) and you can run
   `containerlab` without `sudo`. Every command below ran that way.
-- **Rust** and **`protoc`** 3 or later, to build the `pathvector`
+- **Rust** and **`protoc`** 3 or later, to build the `ironbgp`
   command-line client. Its build compiles the API's `.proto` files, so it
   needs the Protocol Buffers compiler on the host (`apt install
   protobuf-compiler`; see the [README](https://github.com/dbrucknr/ironbgp#readme)).
@@ -86,15 +86,15 @@ $ protoc --version
 libprotoc 3.21.12
 ```
 
-Build the pathvectord image and the client, from the repository root:
+Build the ironbgpd image and the client, from the repository root:
 
 ```sh
-docker build --target pathvectord -f tools/pathvector-e2e/Dockerfile.pathvectord -t pathvector-lab:tutorial .
-cargo build -p pathvector
+docker build --target ironbgpd -f tools/ironbgp-e2e/Dockerfile.ironbgpd -t ironbgp-lab:tutorial .
+cargo build -p ironbgp
 export PATH="$PWD/target/debug:$PATH"
 ```
 
-The first `docker build` compiles pathvectord and takes several minutes. The
+The first `docker build` compiles ironbgpd and takes several minutes. The
 FRR image (pinned by digest in the topology) and the host image
 (`nicolaka/netshoot`) are pulled by containerlab when you deploy.
 
@@ -119,7 +119,7 @@ Line by line:
   built: set `PV_LAB_SPEAKER_IMAGE` to its tag.
 - **`entrypoint`** and **`binds`** for the speaker: containerlab attaches
   `eth1` only after the container has started, so a small script waits for
-  it, gives it its addresses, and then starts pathvectord with the bound
+  it, gives it its addresses, and then starts ironbgpd with the bound
   configuration file.
 - **`binds`** for the router put FRR's configuration files in place.
   **`sysctls`** turn on forwarding, so the router routes between its links.
@@ -130,7 +130,7 @@ Line by line:
 - **`links`** are the virtual cables. `speaker:eth1` to `router:eth1` is the
   BGP link; the other two carry the test traffic.
 
-pathvectord's configuration:
+ironbgpd's configuration:
 
 ```toml
 {{#include ../../../../lab/common/speaker/pathvectord.toml}}
@@ -138,7 +138,7 @@ pathvectord's configuration:
 
 It has one [peer](../../glossary.md#peer), the router, and no
 [routes](../../glossary.md#route) of its own yet. The management API, which
-the `pathvector` client talks to, listens on the lab's management network
+the `ironbgp` client talks to, listens on the lab's management network
 without authentication: fine for a lab on your machine, never for anything
 else ([Starting the daemon](../../dev/daemon.md) has the secure set-up).
 
@@ -147,7 +147,7 @@ the repository:
 
 ```console
 $ cd lab/frr-block
-$ export PV_LAB_SPEAKER_IMAGE=pathvector-lab:tutorial CLAB_LABDIR_BASE=/tmp
+$ export PV_LAB_SPEAKER_IMAGE=ironbgp-lab:tutorial CLAB_LABDIR_BASE=/tmp
 $ containerlab deploy -t topology.clab.yml
 ...
 09:54:27 INFO Adding host entries path=/etc/hosts
@@ -249,21 +249,21 @@ BGP neighbor is 198.51.100.2, remote AS 64496, local AS 64497, external link
 - **Capabilities** "advertised and received" were offered by both sides, so
   both use them: four-byte AS numbers, both IPv4 and IPv6 routes on the one
   session, and so on.
-- **Hold time** is the lower of the two offers: pathvectord offered 90
+- **Hold time** is the lower of the two offers: ironbgpd offered 90
   seconds, FRR 180. If either side hears nothing for 90 seconds it closes the
   session; [KEEPALIVE](../../glossary.md#keepalive) messages every 30 seconds
   prevent that ([hold time](../../glossary.md#hold-time)).
-- **Graceful Restart** is advertised by pathvectord, but with a restart time
-  of 0: the router should not keep pathvectord's routes if the session drops.
+- **Graceful Restart** is advertised by ironbgpd, but with a restart time
+  of 0: the router should not keep ironbgpd's routes if the session drops.
   [Section 7](#7-break-things-on-purpose) changes that.
 - **End-of-RIB** in each family marks the end of the initial table exchange
   ([End-of-RIB](../../glossary.md#end-of-rib)). Each side's two UPDATEs are
   those markers: neither had routes to send.
 
-Now pathvectord's view of the same session:
+Now ironbgpd's view of the same session:
 
 ```console
-$ pathvector peer list
+$ ironbgp peer list
 ADDRESS           REMOTE-AS  TYPE  STATE          UPTIME   RCV  ACC  ADV
 198.51.100.1          64497  eBGP  Established  00:00:12     0    0    0
 ```
@@ -274,9 +274,9 @@ advertised. Its log says the same, and is often the quickest place to look:
 ```console
 $ docker logs clab-pv-frr-block-speaker
 ...
-INFO pathvectord::daemon::peer: session established peer=198.51.100.1 remote_as=64497 hold_time=90 peer_type=ebgp rib_prefixes=0
-INFO pathvectord::daemon::route: received IPv4 End-of-RIB marker (RFC 4724 §2) peer=198.51.100.1
-INFO pathvectord::daemon::route: received IPv6 unicast End-of-RIB marker (RFC 4724 §2) peer=198.51.100.1
+INFO ironbgpd::daemon::peer: session established peer=198.51.100.1 remote_as=64497 hold_time=90 peer_type=ebgp rib_prefixes=0
+INFO ironbgpd::daemon::route: received IPv4 End-of-RIB marker (RFC 4724 §2) peer=198.51.100.1
+INFO ironbgpd::daemon::route: received IPv6 unicast End-of-RIB marker (RFC 4724 §2) peer=198.51.100.1
 ```
 
 ## 5. Exchange routes
@@ -292,27 +292,27 @@ the receiver's policy can act on). A
 [What an UPDATE carries](../../bgp/sessions-and-updates.md#what-an-update-carries)
 has the detail.
 
-pathvectord does not invent routes. A controller, or you with the client,
+ironbgpd does not invent routes. A controller, or you with the client,
 tells it to originate one. Announce a host route for the target in each
 family, with the community `64496:666`:
 
 ```console
-$ pathvector route originate 203.0.113.10/32 --next-hop 198.51.100.2 --community 64496:666
+$ ironbgp route originate 203.0.113.10/32 --next-hop 198.51.100.2 --community 64496:666
 Originated with next hop 198.51.100.2.
   peer 198.51.100.1 is sent next hop 198.51.100.2
-note: ephemeral, lost when pathvectord restarts
-$ pathvector route originate 2001:db8:200::10/128 --next-hop :: --community 64496:666
+note: ephemeral, lost when ironbgpd restarts
+$ ironbgp route originate 2001:db8:200::10/128 --next-hop :: --community 64496:666
 Originated with next hop ::.
   peer 198.51.100.1 is sent next hop 2001:db8:100::2
-note: ephemeral, lost when pathvectord restarts
-$ pathvector route list-originated
+note: ephemeral, lost when ironbgpd restarts
+$ ironbgp route list-originated
 PREFIX               PEER             NEXT-HOP         AS-PATH              ORIGIN  MED
 203.0.113.10/32      local            198.51.100.2     —                    IGP     —
 2001:db8:200::10/128 local            —                —                    IGP     —
 ```
 
-For IPv6, `--next-hop ::` means "pathvectord itself", which is sent as its
-`local_ipv6` address. "Ephemeral" means the route lives in pathvectord's
+For IPv6, `--next-hop ::` means "ironbgpd itself", which is sent as its
+`local_ipv6` address. "Ephemeral" means the route lives in ironbgpd's
 memory only: restart it and the route is gone until the controller sends it
 again.
 
@@ -330,11 +330,11 @@ Paths: (1 available, best #1, table default)
       Last update: Sat Dec  5 14:54:53 2026
 ```
 
-- `64496` is the AS_PATH: pathvectord added its own AS when it sent the
+- `64496` is the AS_PATH: ironbgpd added its own AS when it sent the
   route to an eBGP peer.
 - `from 198.51.100.2` is the speaker; the route is `valid` and `best`, so
   FRR uses it.
-- The next hop is `192.0.2.1`, not the `198.51.100.2` pathvectord sent. FRR's
+- The next hop is `192.0.2.1`, not the `198.51.100.2` ironbgpd sent. FRR's
   import policy replaced it, because of the community. That is the subject of
   the next section.
 
@@ -361,8 +361,8 @@ blackhole 2001:db8:200::10 dev lo proto bgp metric 20 pref medium
 Withdraw both routes, and they disappear from FRR's table and the kernel:
 
 ```console
-$ pathvector route withdraw 203.0.113.10/32
-$ pathvector route withdraw 2001:db8:200::10/128
+$ ironbgp route withdraw 203.0.113.10/32
+$ ironbgp route withdraw 2001:db8:200::10/128
 $ docker exec clab-pv-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
 % Network not in table
 $ docker exec clab-pv-frr-block-router ip route show exact 203.0.113.10/32
@@ -407,8 +407,8 @@ here.
 Block, test, unblock, test:
 
 ```console
-$ pathvector route originate 203.0.113.10/32 --next-hop 198.51.100.2 --community 64496:666
-$ pathvector route originate 2001:db8:200::10/128 --next-hop :: --community 64496:666
+$ ironbgp route originate 203.0.113.10/32 --next-hop 198.51.100.2 --community 64496:666
+$ ironbgp route originate 2001:db8:200::10/128 --next-hop :: --community 64496:666
 $ docker exec clab-pv-frr-block-source ping -c 3 -i 0.2 -W 1 203.0.113.10
 3 packets transmitted, 0 received, 100% packet loss, time 412ms
 $ docker exec clab-pv-frr-block-source ping -c 3 -i 0.2 -W 1 2001:db8:200::10
@@ -424,15 +424,15 @@ whatever its protocol.
 Unblock:
 
 ```console
-$ pathvector route withdraw 203.0.113.10/32
-$ pathvector route withdraw 2001:db8:200::10/128
+$ ironbgp route withdraw 203.0.113.10/32
+$ ironbgp route withdraw 2001:db8:200::10/128
 $ docker exec clab-pv-frr-block-source ping -c 3 -i 0.2 -W 1 203.0.113.10
 3 packets transmitted, 3 received, 0% packet loss, time 415ms
 ```
 
 How fast? The harness measures it: from the moment the request is sent to
-pathvectord to the kernel route event, FRR took about 63 ms in this lab,
-almost all of it inside FRR (pathvectord had the UPDATE on the wire within
+ironbgpd to the kernel route event, FRR took about 63 ms in this lab,
+almost all of it inside FRR (ironbgpd had the UPDATE on the wire within
 about 2 ms). The automated run, which does the same with timed probe traffic
 and fails if anything is off, is one command from the repository root:
 `just lab`.
@@ -447,8 +447,8 @@ originated and the session Established.
 Originate the target *without* the community:
 
 ```console
-$ pathvector route originate 203.0.113.10/32 --next-hop 198.51.100.2
-$ pathvector peer list
+$ ironbgp route originate 203.0.113.10/32 --next-hop 198.51.100.2
+$ ironbgp peer list
 ADDRESS           REMOTE-AS  TYPE  STATE          UPTIME   RCV  ACC  ADV
 198.51.100.1          64497  eBGP  Established  00:00:22     0    0    1
 $ docker exec clab-pv-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
@@ -457,10 +457,10 @@ $ docker exec clab-pv-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2
     Inbound filtered: 1
 $ docker exec clab-pv-frr-block-source ping -c 2 -i 0.2 -W 1 203.0.113.10
 2 packets transmitted, 2 received, 0% packet loss, time 204ms
-$ pathvector route withdraw 203.0.113.10/32
+$ ironbgp route withdraw 203.0.113.10/32
 ```
 
-pathvectord advertised the route (`ADV 1`); FRR received it and its import
+ironbgpd advertised the route (`ADV 1`); FRR received it and its import
 policy filtered it out, so nothing is blocked. The sender's view alone would
 have told you the block worked. Always check the receiving router.
 
@@ -473,15 +473,15 @@ the target blocked. First `clear bgp`, which makes FRR send a NOTIFICATION
 and start again:
 
 ```console
-$ pathvector route originate 203.0.113.10/32 --next-hop 198.51.100.2 --community 64496:666
+$ ironbgp route originate 203.0.113.10/32 --next-hop 198.51.100.2 --community 64496:666
 $ docker exec clab-pv-frr-block-router vtysh -c "clear bgp 198.51.100.2"
-$ pathvector peer list
+$ ironbgp peer list
 ADDRESS           REMOTE-AS  TYPE  STATE          UPTIME   RCV  ACC  ADV
 198.51.100.1          64497  —     Idle                —     0    0    0
 ```
 
 A few seconds later it is Established again and the route is back:
-pathvectord still holds it, and sends it again on the new session. The
+ironbgpd still holds it, and sends it again on the new session. The
 router's kernel table shows what happened in between (last lines):
 
 ```console
@@ -514,7 +514,7 @@ removes every route it learned over it, unless both sides agreed otherwise.
 [Graceful Restart](../../glossary.md#graceful-restart) (RFC 4724) is that
 agreement: when the connection dies, the router keeps the peer's routes,
 marked *stale*, for the restart time the peer announced, and clears them
-only if the peer does not come back and send them again. pathvectord
+only if the peer does not come back and send them again. ironbgpd
 announced a restart time of 0 above. The lab has a second speaker
 configuration that differs only in this:
 
@@ -536,7 +536,7 @@ $ docker exec clab-pv-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2
 Block the target and kill the connection again:
 
 ```console
-$ pathvector route originate 203.0.113.10/32 --next-hop 198.51.100.2 --community 64496:666
+$ ironbgp route originate 203.0.113.10/32 --next-hop 198.51.100.2 --community 64496:666
 $ docker exec clab-pv-frr-block-speaker ss -K -tn state established '( sport = :179 or dport = :179 )'
 Recv-Q Send-Q Local Address:Port Peer Address:Port Process
 0      0       198.51.100.2:179  198.51.100.1:52396
@@ -555,7 +555,7 @@ blackhole 203.0.113.10 proto bgp metric 20
 ```
 
 The session is down, the route is kept as `(stale)`, and the block is still
-in the kernel. pathvectord reconnects within seconds, sends the route and an
+in the kernel. ironbgpd reconnects within seconds, sends the route and an
 End-of-RIB, and FRR clears the stale mark:
 
 ```console
@@ -569,7 +569,7 @@ $ docker logs clab-pv-frr-block-fibmon | grep 203.0.113
 
 One kernel event, no deletion: the target stayed blocked throughout. The
 "F bit" (forwarding state preserved, one per address family) is set because
-this is the same pathvectord process that had the session before.
+this is the same ironbgpd process that had the session before.
 
 What Graceful Restart does not cover:
 
@@ -604,7 +604,7 @@ What Graceful Restart does not cover:
   $ PV_LAB_SPEAKER_CONF=../common/speaker/pathvectord-gr.toml containerlab start -t topology.clab.yml --node speaker
   ```
 
-- **A restarted pathvectord starts empty.** Originated routes are ephemeral;
+- **A restarted ironbgpd starts empty.** Originated routes are ephemeral;
   the controller must send them again. The daemon's `replay_timeout` and
   `forwarding_state_after_restart` settings, described in
   [Restart and persistence](../../how/restart.md), are how a planned restart
@@ -622,7 +622,7 @@ $ docker exec clab-pv-frr-block-router vtysh -c 'conf t' -c 'router bgp 64497' -
 $ docker exec clab-pv-frr-block-router vtysh -c "show bgp summary" | grep -A1 "^Neighbor"
 Neighbor        V         AS   MsgRcvd   MsgSent   TblVer  InQ OutQ  Up/Down State/PfxRcd   PfxSnt Desc
 198.51.100.2    4      64499        15        19        0    0    0 00:00:17       Active        0 N/A
-$ pathvector peer list
+$ ironbgp peer list
 ADDRESS           REMOTE-AS  TYPE  STATE          UPTIME   RCV  ACC  ADV
 198.51.100.1          64497  —     Idle                —     0    0    0
 ```
@@ -651,7 +651,7 @@ Router identifier 198.51.100.1, local AS number 64497
   Neighbor     V AS           MsgRcvd   MsgSent  InQ OutQ  Up/Down State   PfxRcd PfxAcc
   198.51.100.2 4 64496              4         5    0    0 00:00:05 Estab   0      0
 $ export PATHVECTOR_ADDRESS=http://clab-pv-ceos-block-speaker:51200
-$ pathvector route originate 203.0.113.10/32 --next-hop 198.51.100.2 --community 64496:666
+$ ironbgp route originate 203.0.113.10/32 --next-hop 198.51.100.2 --community 64496:666
 $ docker exec clab-pv-ceos-block-router Cli -c "show ip bgp 203.0.113.10/32"
 BGP routing table entry for 203.0.113.10/32
  Paths: 1 available
@@ -687,7 +687,7 @@ Linux, Cisco XRd, BIRD) are not in the lab yet.
 ### Watch it live
 
 `lab/observe` is this cEOS lab with Prometheus, Grafana and gnmic beside it:
-pathvectord's metrics scraped every second, its process and BGP socket from
+ironbgpd's metrics scraped every second, its process and BGP socket from
 `/proc` and `ss`, block and unblock latency judged live from the probe logs
 as the automated run judges them, and the router's
 BGP state and prefix counts pushed over gNMI as they change, all on one
@@ -716,11 +716,11 @@ $ docker ps -aq --filter label=containerlab | wc -l
 Problems met while building this lab, and what they looked like:
 
 - **`State/PfxRcd` says `Idle` or `Active`.** Right after deploying, wait a
-  few seconds: pathvectord retries every 5 seconds in this lab. If it stays,
+  few seconds: ironbgpd retries every 5 seconds in this lab. If it stays,
   check `show bgp neighbors 198.51.100.2` for `Last reset`, and compare the AS
   numbers and addresses in both configurations
   ([A session that never comes up](#a-session-that-never-comes-up)).
-- **The route is not in FRR's table, although `pathvector peer list` shows it
+- **The route is not in FRR's table, although `ironbgp peer list` shows it
   advertised.** The router's import policy rejected it: here, a missing
   community. `Inbound filtered` in `show bgp neighbors` counts them.
 - **The route is in FRR's BGP table but not `best`, or not in the kernel.**
@@ -728,7 +728,7 @@ Problems met while building this lab, and what they looked like:
   address makes the route resolve through itself, which FRR refuses; point
   it at the discard address. FRR also needs `disable-connected-check` when
   the next hop is not on the link to the peer.
-- **IPv6 routes do not reach the router.** Over an IPv4 session, pathvectord
+- **IPv6 routes do not reach the router.** Over an IPv4 session, ironbgpd
   needs `local_ipv6` to have a next hop to send with IPv6 routes to an eBGP
   peer; it logs a WARN when such a session comes up without one.
 - **A `clab-pv-frr-block/` directory appears in the repository.**
@@ -749,7 +749,7 @@ Problems met while building this lab, and what they looked like:
 - [lab/README.md](https://github.com/dbrucknr/ironbgp/blob/main/lab/README.md):
   the automated harness, what each run asserts, its negative controls and
   its evidence.
-- [Topologies](../../topologies/index.md): the other ways to run pathvectord
+- [Topologies](../../topologies/index.md): the other ways to run ironbgpd
   against other routers.
 - [Sessions and UPDATEs](../../bgp/sessions-and-updates.md) and
   [Communities and BLACKHOLE](../../bgp/communities.md): the protocol behind

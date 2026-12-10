@@ -6,8 +6,8 @@
 
 **In short.** pathvector is a set of Rust crates. The protocol pieces (types,
 policy, the routing tables, the BGP session) are libraries with no daemon
-logic in them; `pathvectord` wires them together with a management API, the
-Linux kernel and supervision; `pathvector` is a command-line client. One event
+logic in them; `ironbgpd` wires them together with a management API, the
+Linux kernel and supervision; `ironbgp` is a command-line client. One event
 loop owns the routing state; each BGP session runs in its own task.
 
 The detailed, code-level description is
@@ -21,30 +21,30 @@ This chapter is a guided path through them.
 Compile-time dependencies (an arrow points from a crate to one that uses it):
 
 ```text
-pathvector-types ──▶ pathvector-policy ──▶ pathvector-rib ──┐
-       │                                                     ├──▶ pathvectord
-       └───────────▶ pathvector-session ─────────────────────┘        ▲
+ironbgp-types ─────▶ ironbgp-policy ─────▶ ironbgp-rib ─────┐
+       │                                                     ├──▶ ironbgpd
+       └───────────▶ ironbgp-session ────────────────────────┘        ▲
                                                                        │
-pathvector-sys (kernel: rtnetlink FIB, TCP MD5) ───────────────────────┤
-pathvector-rpki (RTR client) ──────────────────────────────────────────┘
+ironbgp-sys (kernel: rtnetlink FIB, TCP MD5) ──────────────────────────┤
+ironbgp-rpki (RTR client) ─────────────────────────────────────────────┘
 
-pathvector-credentials ──▶ pathvector-sys, pathvector-client, pathvectord
+ironbgp-credentials ──▶ ironbgp-sys, ironbgp-client, ironbgpd
 
-pathvectord ◀── gRPC at run time ──▶ pathvector-client ──▶ pathvector (CLI)
+ironbgpd ◀── gRPC at run time ──▶ ironbgp-client ──▶ ironbgp (CLI)
 
-pathvector-bmp: a BMP station built on pathvector-session's codec and
-                pathvector-rib's Adj-RIB-In; nothing depends on it
+ironbgp-bmp: a BMP station built on ironbgp-session's codec and
+                ironbgp-rib's Adj-RIB-In; nothing depends on it
 ```
 
 [Crate map](crates.md) has one line per crate; ARCHITECTURE.md's
 [Crate dependency graph](https://github.com/dbrucknr/ironbgp/blob/main/ARCHITECTURE.md#crate-dependency-graph)
-is the authoritative version. `pathvector-client` deliberately depends on no
+is the authoritative version. `ironbgp-client` deliberately depends on no
 BGP crate: it treats the daemon's answers as untrusted input.
 
-## Inside pathvectord
+## Inside ironbgpd
 
 ```text
-          ┌──────────── pathvectord process ─────────────────────────────┐
+          ┌──────────── ironbgpd process ────────────────────────────────┐
  gRPC ───▶│ management API (tonic) ──┐                                   │
           │                          ▼                                   │
           │            DaemonState (RIBs, policies, peers)               │

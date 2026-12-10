@@ -1,0 +1,5 @@
+---
+source: crates/ironbgp/src/dashboard.rs
+expression: output
+---
+" error: connection refused | not updating | q: quit                             "

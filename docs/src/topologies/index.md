@@ -4,7 +4,7 @@
 > [eBGP and iBGP](../glossary.md#ebgp-and-ibgp), and
 > [Starting the daemon](../dev/daemon.md).
 
-**In short.** To see pathvectord exchange routes you need something to peer
+**In short.** To see ironbgpd exchange routes you need something to peer
 with. The repository already sets up several small networks, from a single
 GoBGP on your laptop's loopback to dozens of containers running BIRD, FRR,
 GoBGP and purpose-built mock peers. This page lists them, smallest first, with
@@ -14,7 +14,7 @@ the command that starts each one.
 |---|---|---|---|
 | [Local interop](#local-interop-without-docker) | one GoBGP | no | `just gobgp-up`, `just dev` |
 | [Compose lab](#the-e2e-compose-lab) | one GoBGP | yes | `just e2e-up` |
-| [pathvectord and GoBGP in Docker Compose](#pathvectord-and-gobgp-in-docker-compose) | one GoBGP | yes | `docker compose up` |
+| [ironbgpd and GoBGP in Docker Compose](#ironbgpd-and-gobgp-in-docker-compose) | one GoBGP | yes | `docker compose up` |
 | [End-to-end suite](#the-end-to-end-suite) | GoBGP, BIRD, FRR, mock peers | yes | `just e2e` |
 | [Load and soak](#load-and-soak-loopback-peers) | simulated peers | no | `just loadtest`, `just soak` |
 | [Comparison harnesses](#comparison-harnesses-host-network) | BIRD, FRR, GoBGP | yes | `just headtohead`, `just capacity` |
@@ -23,7 +23,7 @@ the command that starts each one.
 ## Local interop, without Docker
 
 ```text
- GoBGP (AS 65001)                         pathvectord (AS 65002)
+ GoBGP (AS 65001)                         ironbgpd (AS 65002)
  127.0.0.2, dials out ──── eBGP ────▶ 127.0.0.1:1180   gRPC 127.0.0.1:50052
 ```
 
@@ -34,25 +34,25 @@ own address as next hop, RFC 4271 §5.1.3). On macOS add the address first:
 
 ```bash
 just gobgp-up            # terminal 1: gobgpd -f gobgp.toml
-just dev                 # terminal 2: pathvectord with debug logging
+just dev                 # terminal 2: ironbgpd with debug logging
 just pv peer list        # terminal 3: the CLI against port 50052
 just exchange            # scripted announce/withdraw exchange
 ```
 
 The longer walkthrough is
-[Local interop with GoBGP](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/README.md#local-interop-with-gobgp).
+[Local interop with GoBGP](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#local-interop-with-gobgp).
 
 ## The e2e compose lab
 
 ```text
  bridge 172.20.0.0/24
  ┌──────────────────────┐   eBGP   ┌───────────────────────────┐
- │ gobgpd  172.20.0.10  │◀────────▶│ pathvectord  172.20.0.11  │──▶ host 127.0.0.1:51200 (gRPC)
+ │ gobgpd  172.20.0.10  │◀────────▶│ ironbgpd     172.20.0.11  │──▶ host 127.0.0.1:51200 (gRPC)
  └──────────────────────┘          └───────────────────────────┘
 ```
 
-`tools/pathvector-e2e/docker-compose.yml`, with configurations in
-`tools/pathvector-e2e/fixtures/`. For poking at a session by hand; the automated
+`tools/ironbgp-e2e/docker-compose.yml`, with configurations in
+`tools/ironbgp-e2e/fixtures/`. For poking at a session by hand; the automated
 suite does not use it.
 
 ```bash
@@ -61,7 +61,7 @@ just e2e-logs   # follow both logs
 just e2e-down   # stop and remove
 ```
 
-## pathvectord and GoBGP in Docker Compose
+## ironbgpd and GoBGP in Docker Compose
 
 A self-contained example using the published image. Save this as
 `Dockerfile.gobgp`:
@@ -85,7 +85,7 @@ emulation, which works but is slower.
 
 ```yaml
 services:
-  pathvectord:
+  ironbgpd:
     image: ghcr.io/dbrucknr/pathvector:latest
     volumes:
       - ./config.toml:/etc/pathvectord/config.toml:ro
@@ -111,7 +111,7 @@ services:
         ipv4_address: 172.30.0.10
 
 # Fixed addresses, because both configurations name their peer by IP address:
-# pathvectord does not resolve host names, and exits with "invalid IP address
+# ironbgpd does not resolve host names, and exits with "invalid IP address
 # syntax" if given one.
 networks:
   bgp:
@@ -130,13 +130,13 @@ networks:
 
 [[neighbors]]
   [neighbors.config]
-    neighbor-address = "172.30.0.11"   # pathvectord's fixed address
+    neighbor-address = "172.30.0.11"   # ironbgpd's fixed address
     peer-as          = 65002
   [neighbors.transport.config]
     passive-mode = true
 ```
 
-`config.toml` for pathvectord:
+`config.toml` for ironbgpd:
 
 ```toml
 [daemon]
@@ -145,7 +145,7 @@ bgp_id    = "10.0.0.2"
 grpc_port = 51200
 # Needed for the published port: the default is loopback inside the container.
 # Unauthenticated, so for a throwaway lab only; otherwise use mutual TLS
-# (crates/pathvectord/README.md, "Securing the management API").
+# (crates/ironbgpd/README.md, "Securing the management API").
 management = { address = "0.0.0.0", allow_insecure = true }
 
 [[peers]]
@@ -156,8 +156,8 @@ export_default = "accept"
 ```
 
 `NET_ADMIN` is only needed for kernel route installation; omit it when
-pathvectord only collects routes or applies policy. Then
-`cargo run -q -p pathvector -- --address http://127.0.0.1:51200 peer list`.
+ironbgpd only collects routes or applies policy. Then
+`cargo run -q -p ironbgp -- --address http://127.0.0.1:51200 peer list`.
 
 ## The end-to-end suite
 
@@ -166,38 +166,38 @@ containers it needs, and removes them, so tests run concurrently. Peers
 include GoBGP 4.12.0, BIRD, FRR, a mock RTR cache, and mock BGP peers built
 for one behaviour each (a dialer, a fault injector, a collision peer, a
 Graceful Restart peer, attribute and AS4_PATH senders). The test files in
-`tools/pathvector-e2e/tests/` are named for what they cover (`bird_session.rs`,
+`tools/ironbgp-e2e/tests/` are named for what they cover (`bird_session.rs`,
 `frr_routes.rs`, `route_reflector.rs`, `graceful_restart_reconnect.rs`, …).
 Commands: [End-to-end tests](../commands/e2e.md); what each file proves:
 [TESTING.md](https://github.com/dbrucknr/ironbgp/blob/main/TESTING.md#end-to-end-tests).
 
 ## Load and soak: loopback peers
 
-No containers. The harnesses in `pathvector-loadtest` simulate peers from
+No containers. The harnesses in `ironbgp-loadtest` simulate peers from
 their own addresses on loopback (`127.0.0.2` upwards; on Linux all of
 `127.0.0.0/8` is loopback, macOS needs aliases). `soak`, for example, runs
 two eBGP sources, eBGP and iBGP observers, a slow reader, a faulty source and
-one-shot error peers against one pathvectord, plus a simulated controller.
-See [tools/pathvector-loadtest/README.md](https://github.com/dbrucknr/ironbgp/blob/main/tools/pathvector-loadtest/README.md)
+one-shot error peers against one ironbgpd, plus a simulated controller.
+See [tools/ironbgp-loadtest/README.md](https://github.com/dbrucknr/ironbgp/blob/main/tools/ironbgp-loadtest/README.md)
 and [Benchmarks and harnesses](../commands/benchmarks.md).
 
 ## Comparison harnesses: host network
 
 `headtohead` and `capacity` run BIRD 3.4.1, FRR 10.7.1 and GoBGP 4.12.0 in
-containers with host networking, and pathvectord natively, so all sessions run
+containers with host networking, and ironbgpd natively, so all sessions run
 over loopback on one machine. Linux only.
-[HEADTOHEAD.md](https://github.com/dbrucknr/ironbgp/blob/main/tools/pathvector-loadtest/HEADTOHEAD.md#method)
+[HEADTOHEAD.md](https://github.com/dbrucknr/ironbgp/blob/main/tools/ironbgp-loadtest/HEADTOHEAD.md#method)
 and the [capacity reports](../gen/results/index.md) describe the set-up.
 
 ## containerlab
 
 ```text
-                      speaker: pathvectord, AS 64496
+                      speaker: ironbgpd, AS 64496
                          │ eBGP, IPv4 + IPv6
  source ── router: FRR or cEOS, AS 64497 ── sink (target and control addresses)
 ```
 
-`lab/frr-block` and `lab/ceos-block`: pathvectord on one eBGP session to a
+`lab/frr-block` and `lab/ceos-block`: ironbgpd on one eBGP session to a
 receiving router that turns routes carrying a block community into discard
 routes, with hosts on either side of the router to send traffic through it.
 [Tutorial: BGP with pathvector in containerlab](../tutorials/containerlab/index.md)

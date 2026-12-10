@@ -1,6 +1,6 @@
-# xrd: pathvectord against Cisco XRd vRouter
+# xrd: ironbgpd against Cisco XRd vRouter
 
-Issue #287. pathvectord originates a full IPv4 table to Cisco XRd vRouter
+Issue #287. ironbgpd originates a full IPv4 table to Cisco XRd vRouter
 (IOS XR in a container), and the lab measures the router's side: how long XR
 takes to absorb the table into BGP, its RIB and its FIB (CEF), how long an
 urgent single route takes to be installed while it does, whether a second
@@ -11,13 +11,13 @@ What this shows and does not show is in [Scope](#scope). What it found is in
 [Results](#results); the figures are not published, so measure your own.
 
 ```text
- host: measure.py ── pathvector CLI, grpcurl ──► bulk, urgent  :51200 (gRPC)
+ host: measure.py ── ironbgp CLI, grpcurl ──► bulk, urgent  :51200 (gRPC)
                   └─ docker exec xr_cli ───────► router         (CLI)
                   └─ /sys/fs/cgroup, /proc ────► router         (CPU, memory)
 
  management network pv-xrd-mgmt, 198.51.100.0/24 (RFC 5737)
-   bulk    198.51.100.2   AS 64496  pathvectord: the table, and urgent routes on the same session
-   urgent  198.51.100.3   AS 64496  pathvectord: urgent routes only, on a second session
+   bulk    198.51.100.2   AS 64496  ironbgpd: the table, and urgent routes on the same session
+   urgent  198.51.100.3   AS 64496  ironbgpd: urgent routes only, on a second session
    router  198.51.100.10  AS 64497  XRd vRouter, MgmtEth0/RP0/CPU0/0
    prometheus 198.51.100.20, 127.0.0.1:9090   both daemons' /metrics and procmon sidecars
 ```
@@ -210,13 +210,13 @@ the host does not use, or the measurement shares them.
 ## Running it
 
 ```sh
-# pathvectord, release build: a debug daemon's timings describe the build.
-docker build --target pathvectord -f tools/pathvector-e2e/Dockerfile.pathvectord \
-    --build-arg CARGO_PROFILE=release -t pathvector-lab:xrd .
-cargo build --release -p pathvector          # the CLI measure.py drives blocks with
+# ironbgpd, release build: a debug daemon's timings describe the build.
+docker build --target ironbgpd -f tools/ironbgp-e2e/Dockerfile.ironbgpd \
+    --build-arg CARGO_PROFILE=release -t ironbgp-lab:xrd .
+cargo build --release -p ironbgp          # the CLI measure.py drives blocks with
 
 cd lab/xrd
-export PV_LAB_SPEAKER_IMAGE=pathvector-lab:xrd
+export PV_LAB_SPEAKER_IMAGE=ironbgp-lab:xrd
 export PV_LAB_ROUTER_IMAGE=<the XRd vRouter tag you loaded>
 export CLAB_LABDIR_BASE=/tmp                 # containerlab's lab directory
 containerlab deploy -t topology.clab.yml
@@ -234,7 +234,7 @@ docker exec clab-pv-xrd-router /pkg/bin/xr_cli "show bgp ipv4 unicast summary"
 Measure, in increasing table size (the table on `bulk` only grows):
 
 ```sh
-export PV_XRD_CLI=$(git rev-parse --show-toplevel)/target/release/pathvector
+export PV_XRD_CLI=$(git rev-parse --show-toplevel)/target/release/ironbgp
 ./measure.py idle --n 40 --out <dir>/idle               # urgent routes, no table load
 ./measure.py absorb --count 100000 --out <dir>/100k
 ./measure.py absorb --count 1000000 --out <dir>/1m
@@ -266,7 +266,7 @@ for the run.
 3. Starts the session (`no shutdown`) and, from then until the router has
    absorbed the table, originates an urgent /32 every 0.25 s, alternately on
    `bulk` (the table's session) and on `urgent` (a second session to the same
-   router, from a second pathvectord).
+   router, from a second ironbgpd).
 4. Polls the router (`show bgp ipv4 unicast summary`, `show route ipv4
    summary`, `show cef ipv4 summary`) until BGP, the RIB
    and CEF each hold the table, and samples the router container's cgroup
@@ -285,7 +285,7 @@ for the run.
    until the table is complete on every layer, then stops. An idle run is
    judged once every layer holds what it held before the blocks plus every
    block sent. `test_measure.py` checks these on synthetic polls (`cargo
-   test -p pathvector-lab --test xrd_measure`); it fails if every route is
+   test -p ironbgp-lab --test xrd_measure`); it fails if every route is
    counted as a table route, if a poll is judged while urgent routes arrive
    during it, if any rejected poll moves a lower bound, or if an idle run
    is judged when its layers merely agree.
@@ -313,9 +313,9 @@ session's up time and the last sampled table route's CEF time count as
 "during the absorb": a route on `bulk` sent before the session was up waited
 for the session, not the table.
 
-The latency includes pathvectord's side: the CLI's RPC, the daemon queueing
+The latency includes ironbgpd's side: the CLI's RPC, the daemon queueing
 the route behind its own table walk to `bulk` (ADR-022), and the wire. On
-the `urgent` session pathvectord has nothing else to send, so the difference
+the `urgent` session ironbgpd has nothing else to send, so the difference
 between the two sessions is where the table's queue is.
 
 Every verdict comes from the router. A count that never reaches its target, a
@@ -390,6 +390,6 @@ did not test), or sending them first.
 - The table is /32s in one range with one set of attributes, so XR packs
   many prefixes in each UPDATE. A table with varied attributes would take
   more UPDATEs and more of XR's time.
-- The urgent routes' latency includes pathvectord and the CLI. It is
+- The urgent routes' latency includes ironbgpd and the CLI. It is
   end-to-end from the RPC, not XR alone.
 - XRd's socket buffer warnings (above) were not acted on.

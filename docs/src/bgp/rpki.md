@@ -19,12 +19,12 @@ NotFound.
   origin AS is read from AS_PATH; the three states with a worked example using
   documentation prefixes and ASNs; serial numbers, Serial Notify, and the
   refresh, retry and expire intervals.
-- Outline, pathvectord: `[daemon.rpki]` (`host`, `port`), and `reject_invalid`
+- Outline, ironbgpd: `[daemon.rpki]` (`host`, `port`), and `reject_invalid`
   (default `true`: Invalid routes are rejected on import; `false` monitors
-  only), fail-open before the first sync, `pathvector rpki status` and
-  `pathvector rpki validate`. Source:
-  [crates/pathvectord/README.md, RPKI Route Origin Validation](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/README.md#rpki-route-origin-validation)
-  and the [pathvector-rpki compliance table](../gen/rfc/pathvector-rpki.md).
+  only), fail-open before the first sync, `ironbgp rpki status` and
+  `ironbgp rpki validate`. Source:
+  [crates/ironbgpd/README.md, RPKI Route Origin Validation](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#rpki-route-origin-validation)
+  and the [ironbgp-rpki compliance table](../gen/rfc/ironbgp-rpki.md).
 
 ## The precise rules
 

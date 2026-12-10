@@ -1,7 +1,7 @@
-# Block-and-unblock lab: pathvectord originates block routes to an FRR router
+# Block-and-unblock lab: ironbgpd originates block routes to an FRR router
 # over one eBGP session; two traffic hosts sit on either side of the router.
 #
-#   speaker (pathvectord, AS 64496)
+#   speaker (ironbgpd, AS 64496)
 #      | eth1  198.51.100.2/24   2001:db8:100::2/64
 #      |
 #      | eth1  198.51.100.1/24   2001:db8:100::1/64
@@ -16,7 +16,7 @@
 # of the speaker link (eth1) and the destination link (eth3).
 #
 # Every value comes from the environment so that the runner
-# (`cargo run -p pathvector-lab`) can give each run a unique name and a pinned
+# (`cargo run -p ironbgp-lab`) can give each run a unique name and a pinned
 # image. Defaults let the file be deployed by hand; see ../README.md.
 # Addresses are documentation ranges (RFC 5737, RFC 3849) and AS numbers are
 # from RFC 5398; deployment values never belong here.
@@ -27,13 +27,13 @@ topology:
   nodes:
     speaker:
       kind: linux
-      image: ${PV_LAB_SPEAKER_IMAGE:=pathvector-e2e:latest}
+      image: ${PV_LAB_SPEAKER_IMAGE:=ironbgp-e2e:latest}
       entrypoint: sh /lab/entrypoint.sh
       binds:
         - ../common/speaker/entrypoint.sh:/lab/entrypoint.sh:ro
         - ${PV_LAB_SPEAKER_CONF:=../common/speaker/pathvectord.toml}:/lab/pathvectord.toml:ro
       env:
-        RUST_LOG: ${PV_LAB_RUST_LOG:=pathvectord=info,pathvector_session=info}
+        RUST_LOG: ${PV_LAB_RUST_LOG:=ironbgpd=info,ironbgp_session=info}
 
     router:
       kind: linux

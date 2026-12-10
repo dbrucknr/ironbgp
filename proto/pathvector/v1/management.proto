@@ -148,13 +148,13 @@ message AdvertisedNextHop {
   string next_hop = 2;
 }
 
-/// What a pathvectord restart does to the change a mutating RPC makes.
+/// What an ironbgpd restart does to the change a mutating RPC makes.
 ///
 /// This is the class of the change, not a confirmation that anything has been
-/// written. See crates/pathvectord/PERSISTENCE.md.
+/// written. See crates/ironbgpd/PERSISTENCE.md.
 enum Persistence {
   PERSISTENCE_UNSPECIFIED = 0;
-  /// Lost when pathvectord restarts. The caller must make the change again.
+  /// Lost when ironbgpd restarts. The caller must make the change again.
   PERSISTENCE_EPHEMERAL = 1;
   /// Saved in the sidecar and applied again at startup.
   ///
@@ -307,7 +307,7 @@ message PeerState {
   ///
   /// This is the peer's estimate of how long it takes to re-establish the
   /// session after it restarts (RFC 4724 §3). When it is non-zero and the
-  /// session ends in a way that allows graceful restart, pathvectord keeps the
+  /// session ends in a way that allows graceful restart, ironbgpd keeps the
   /// peer's routes, marked stale, and deletes them if the session is not
   /// re-established within this time (RFC 4724 §4.2). It is a reconnection
   /// deadline, not the most a route can stay stale: once the session is back,

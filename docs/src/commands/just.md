@@ -14,7 +14,7 @@ commands, which the pages in this chapter quote exactly.
 |---|---|
 | `just ci` | `check-test-bins`, `test`, `lint`, `lint-linux`, `fmt-check`, `doc`, `msrv`, in that order. Not e2e |
 | `just check-test-bins` | `./scripts/check-test-bins.sh` |
-| `just test` | `cargo nextest run --workspace --exclude pathvector-e2e`, then the doctests |
+| `just test` | `cargo nextest run --workspace --exclude ironbgp-e2e`, then the doctests |
 | `just msrv` | The same on Rust 1.88, in `target/msrv` |
 | `just lint` | CI's workspace clippy command |
 | `just lint-linux` | That clippy in a `linux/amd64` `rust:1.88-slim` container |
@@ -28,16 +28,16 @@ commands, which the pages in this chapter quote exactly.
 
 | Recipe | Runs |
 |---|---|
-| `just e2e` | `e2e-images`, the `pathvector-e2e` clippy, then the suite with 8 threads |
-| `just e2e-images` | Builds the GoBGP, pathvectord, BIRD, FRR and every mock-peer image |
-| `just e2e-up` / `just e2e-logs` / `just e2e-down` | The `tools/pathvector-e2e/docker-compose.yml` environment |
+| `just e2e` | `e2e-images`, the `ironbgp-e2e` clippy, then the suite with 8 threads |
+| `just e2e-images` | Builds the GoBGP, ironbgpd, BIRD, FRR and every mock-peer image |
+| `just e2e-up` / `just e2e-logs` / `just e2e-down` | The `tools/ironbgp-e2e/docker-compose.yml` environment |
 
 ## Local interop
 
 | Recipe | Runs |
 |---|---|
 | `just gobgp-up` | `gobgpd -f gobgp.toml` |
-| `just dev` | pathvectord on `config.toml` with debug logging |
+| `just dev` | ironbgpd on `config.toml` with debug logging |
 | `just pv <args>` | The CLI against the `just dev` daemon (`http://127.0.0.1:50052`) |
 | `just dashboard` | The TUI against the same daemon |
 | `just exchange` | `./scripts/exchange.sh`, a scripted exchange once both are up |
@@ -49,7 +49,7 @@ commands, which the pages in this chapter quote exactly.
 | `just capacity <args>` | Release build, then `./target/release/capacity <args>` |
 | `just headtohead-images` | Builds the BIRD and GoBGP images and pulls FRR for `headtohead` and `capacity` |
 | `just headtohead <mrt> <args>` | Those images, a release build, then `./target/release/headtohead --mrt <mrt> <args>` |
-| `just mrt <mrt> [runs]` | Release build, pathvectord on port 1179, the MRT replayer; with `runs` > 1, median, minimum and maximum |
+| `just mrt <mrt> [runs]` | Release build, ironbgpd on port 1179, the MRT replayer; with `runs` > 1, median, minimum and maximum |
 | `just loadtest <mrt> <args>` | Release build, then `./target/release/loadtest --mrt <mrt> <args>` |
 | `just equivalence <mrt> [ref] <args>` | Builds `ref` (default `main`) in a temporary worktree and this tree, then compares them |
 | `just soak <args>` | Release build, then `./target/release/soak <args>` (smoke by default) |

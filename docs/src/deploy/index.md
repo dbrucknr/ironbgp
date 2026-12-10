@@ -4,7 +4,7 @@
 > is and how to start the daemon ([Start here](../start/index.md),
 > [Running the daemon and CLI](../commands/daemon-cli.md)).
 
-`pathvectord` is one process that keeps BGP sessions with routers, holds the
+`ironbgpd` is one process that keeps BGP sessions with routers, holds the
 [routes](../glossary.md#route) it learns or [originates](../glossary.md#origination),
 and can write them into the Linux kernel's routing table (the
 [FIB](../glossary.md#fib)). To deploy it you need a Linux host with a couple of
@@ -12,10 +12,10 @@ privileges, a few open ports, and enough memory for the table. This page lists
 those requirements; the next pages cover configuration, monitoring and fixing
 problems.
 
-This part is for whoever runs `pathvectord` on a real host: what the host needs,
+This part is for whoever runs `ironbgpd` on a real host: what the host needs,
 which settings matter, how to tell whether the daemon is healthy, and what to
 do when it is not. It summarises and links; the configuration reference is
-[crates/pathvectord/README.md](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/README.md),
+[crates/ironbgpd/README.md](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md),
 and that file wins if the two ever disagree.
 
 Building and starting the daemon on a development machine is covered on
@@ -29,7 +29,7 @@ Before a deployment:
   first.
 - [PILOT_RUNBOOK.md](https://github.com/dbrucknr/ironbgp/blob/main/PILOT_RUNBOOK.md)
   is the go/no-go list, configuration review, rollout, rollback and planned
-  restart procedure for running pathvectord beside an existing daemon.
+  restart procedure for running ironbgpd beside an existing daemon.
 - [ROUTE_ORIGINATION_PROFILE.md](https://github.com/dbrucknr/ironbgp/blob/main/ROUTE_ORIGINATION_PROFILE.md)
   describes the route-origination deployment the project is preparing for,
   its failure policy and its latency targets.
@@ -49,7 +49,7 @@ The pages in this part:
 | | Linux | Other platforms (e.g. macOS) |
 |---|---|---|
 | BGP sessions, RIB, policy, management API | yes | yes |
-| Installing routes in the kernel (rtnetlink) | yes: `fib_table`, `next_hop_table`, the [route journal](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/README.md#the-route-journal) | no. `fib_required = true` makes startup fail there |
+| Installing routes in the kernel (rtnetlink) | yes: `fib_table`, `next_hop_table`, the [route journal](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#the-route-journal) | no. `fib_required = true` makes startup fail there |
 | TCP MD5 (RFC 2385) | yes, IPv4 peers, with a kernel built with `CONFIG_TCP_MD5SIG` | no |
 
 A peer with `md5_password` on a host that cannot enforce it (no
@@ -57,16 +57,16 @@ A peer with `md5_password` on a host that cannot enforce it (no
 (`tcp_md5_enforcement = "required"`); `"best-effort"` connects
 unauthenticated with a warning. Docker Desktop's LinuxKit kernel is one such
 host. Details:
-[TCP MD5 authentication](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/README.md#tcp-md5-authentication-rfc-2385).
+[TCP MD5 authentication](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#tcp-md5-authentication-rfc-2385).
 
 Even with `fib_install = false`, an originated route's [next hop](../glossary.md#next-hop) must resolve
 in the host's routing table (`next_hop_table`), or the route is held but not
-advertised ([Kernel routing tables](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/README.md#kernel-routing-tables)).
+advertised ([Kernel routing tables](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#kernel-routing-tables)).
 
 ### Building
 
 Rust 1.88 or later and `protoc` 3 or later to build from source
-([Prerequisites](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/README.md#prerequisites)).
+([Prerequisites](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#prerequisites)).
 Release binaries and the `ghcr.io/dbrucknr/pathvector` container image are
 built by `.github/workflows/publish.yml`
 ([RELEASING.md](https://github.com/dbrucknr/ironbgp/blob/main/RELEASING.md)).
@@ -79,9 +79,9 @@ built by `.github/workflows/publish.yml`
 | Writing kernel routes (`fib_install = true`, the default, on Linux) | `CAP_NET_ADMIN` | every install fails (EPERM), and each is logged; with `fib_required = true` the daemon is not ready |
 | TCP MD5 | none | — |
 
-The container image runs `pathvectord` as its entrypoint; add `NET_ADMIN`
+The container image runs `ironbgpd` as its entrypoint; add `NET_ADMIN`
 (`cap_add`) only when it should install kernel routes.
-[Topologies](../topologies/index.md#pathvectord-and-gobgp-in-docker-compose)
+[Topologies](../topologies/index.md#ironbgpd-and-gobgp-in-docker-compose)
 has a Compose example.
 
 ### Ports
@@ -103,7 +103,7 @@ connection collision), the BGP, management, health and metrics listeners,
 one connection per management client and per `Watch*` stream, the RTR
 connection, netlink sockets for the kernel, and the journal and sidecar files.
 The soak harness records descriptor counts over time and fails a run whose
-count grows ([tools/pathvector-loadtest/README.md](https://github.com/dbrucknr/ironbgp/blob/main/tools/pathvector-loadtest/README.md)).
+count grows ([tools/ironbgp-loadtest/README.md](https://github.com/dbrucknr/ironbgp/blob/main/tools/ironbgp-loadtest/README.md)).
 The usual default limit (1024) leaves room for a handful of peers; raise it
 if you expect many peers or management clients.
 
@@ -120,8 +120,8 @@ runtime's log driver) and rotate it. Details: [Logging](logging.md).
 
 The only figures to size from are recorded results, each tied to a commit,
 host and workload. The current ones are in
-[2026-12-04-capacity-ipv4-ipv6.md](https://github.com/dbrucknr/ironbgp/blob/main/tools/pathvector-stress/results/2026-12-04-capacity-ipv4-ipv6.md):
-pathvectord at commit `3197a95`, release build with jemalloc, on a 13th Gen
+[2026-12-04-capacity-ipv4-ipv6.md](https://github.com/dbrucknr/ironbgp/blob/main/tools/ironbgp-stress/results/2026-12-04-capacity-ipv4-ipv6.md):
+ironbgpd at commit `3197a95`, release build with jemalloc, on a 13th Gen
 Intel Core i9-13900K (32 threads, governor `performance`) with 125.6 GiB of
 RAM, originating routes through its API and sending them to **one** BIRD
 receiver over loopback. Steady-state memory after the table was sent, median
@@ -140,6 +140,6 @@ synthetic prefix mix; more receiving peers, more distinct attributes, or
 routes learned from peers (Adj-RIB-In) cost more and have not been measured
 in this shape. Leave headroom for the peak during the first send, which the
 same file reports. Per-run CPU time (`originate_cpu_s`, `dump_cpu_s`) is in
-[capacity.csv](https://github.com/dbrucknr/ironbgp/blob/main/tools/pathvector-stress/results/capacity.csv),
+[capacity.csv](https://github.com/dbrucknr/ironbgp/blob/main/tools/ironbgp-stress/results/capacity.csv),
 rows dated 2026-12-04 with scenario `R-main`. For everything measured and not
 yet measured, see [Performance results](../performance/index.md).

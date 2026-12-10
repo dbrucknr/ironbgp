@@ -15,13 +15,13 @@ topology:
   nodes:
     speaker:
       kind: linux
-      image: ${PV_LAB_SPEAKER_IMAGE:=pathvector-e2e:latest}
+      image: ${PV_LAB_SPEAKER_IMAGE:=ironbgp-e2e:latest}
       entrypoint: sh /lab/entrypoint.sh
       binds:
         - ../common/speaker/entrypoint.sh:/lab/entrypoint.sh:ro
         - ${PV_LAB_SPEAKER_CONF:=../common/speaker/pathvectord.toml}:/lab/pathvectord.toml:ro
       env:
-        RUST_LOG: ${PV_LAB_RUST_LOG:=pathvectord=info,pathvector_session=info}
+        RUST_LOG: ${PV_LAB_RUST_LOG:=ironbgpd=info,ironbgp_session=info}
 
     router:
       kind: arista_ceos

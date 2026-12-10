@@ -2,7 +2,7 @@
 # Keeps a run's data after the lab is destroyed: a Prometheus TSDB snapshot
 # (every series, as Prometheus stores it), the gnmic event log, the speaker's
 # log, and the probe logs (run/: sent.log, recv.log, marks.log, which
-# `pathvector-lab probe-judge --dir DIR/probe` judges offline), copied into
+# `ironbgp-lab probe-judge --dir DIR/probe` judges offline), copied into
 # DIR. Run it before `containerlab destroy`.
 #
 #     lab/observe/export.sh DIR

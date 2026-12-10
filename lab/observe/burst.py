@@ -6,9 +6,9 @@
     burst.py unload --count 3000        withdraw them again
     burst.py cycles --n 50 --hold 0.5 --gap 0.5 [--dst 203.0.113.10]
 
-`cycles` blocks and unblocks one target with the `pathvector` client: before
+`cycles` blocks and unblocks one target with the `ironbgp` client: before
 each RPC it takes the host time, and after the RPC returns it marks that time
-on the probe exporter (POST /mark, `pathvector-lab probe-exporter` on the
+on the probe exporter (POST /mark, `ironbgp-lab probe-exporter` on the
 host), which judges the probe logs into block and unblock latencies. At the
 end it waits until every mark it made is judged (each window is final
 --settle seconds after it closes; README.md), then prints the cycles' own
@@ -21,7 +21,7 @@ route so the lab is not left blocked, and exits 1.
 
 `load` and `unload` send OriginateRoutes / WithdrawOriginatedRoutes RPCs of
 --batch routes each (default 10,000) with grpcurl (pinned image, gRPC
-reflection on the speaker). pathvectord refuses a request over its 4 MiB
+reflection on the speaker). ironbgpd refuses a request over its 4 MiB
 decode limit before applying any of it; a refused batch is split in two and
 each half sent, so any --batch is correct and only the number of RPCs
 changes. The routes carry the lab block community 64496:666, so the router
@@ -31,7 +31,7 @@ are /32s from --range: by default 198.18.0.0/15 (RFC 2544, benchmarking;
 shared address space), so nothing here names a real network.
 
 Environment: PATHVECTOR_ADDRESS (default http://clab-pv-observe-speaker:51200),
-PV_OBS_CLI (default `pathvector`), PV_OBS_PROBE_URL (default
+PV_OBS_CLI (default `ironbgp`), PV_OBS_PROBE_URL (default
 http://127.0.0.1:9102). Lab only.
 """
 
@@ -53,11 +53,11 @@ BLOCK_COMMUNITY_U32 = 64496 << 16 | 666
 NEXT_HOP = {4: "198.51.100.2", 6: "::"}
 
 ADDRESS = os.environ.get("PATHVECTOR_ADDRESS", "http://clab-pv-observe-speaker:51200")
-CLI = os.environ.get("PV_OBS_CLI", "pathvector")
+CLI = os.environ.get("PV_OBS_CLI", "ironbgp")
 PROBE = os.environ.get("PV_OBS_PROBE_URL", "http://127.0.0.1:9102")
 
 
-# What pathvectord answers a request over its decode limit (tonic's default,
+# What ironbgpd answers a request over its decode limit (tonic's default,
 # 4 MiB). Such a request is refused before anything in it is applied.
 TOO_LARGE = "decoded message length too large"
 

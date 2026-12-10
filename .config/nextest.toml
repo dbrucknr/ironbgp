@@ -1,14 +1,14 @@
 [profile.default]
 # Keep the default at 0 retries workspace-wide — a flaky unit/proptest result
 # almost always means a real bug (e.g. a race in daemon logic), and silently
-# retrying it would hide that. Only pathvector-e2e gets retries below.
+# retrying it would hide that. Only ironbgp-e2e gets retries below.
 retries = 0
 
 [[profile.default.overrides]]
-# pathvector-e2e's harnesses pre-allocate a host port by binding to port 0,
+# ironbgp-e2e's harnesses pre-allocate a host port by binding to port 0,
 # reading it back, then releasing it before Docker binds the *same* port
 # number for real (see `alloc_free_port`'s doc comment in
-# tools/pathvector-e2e/src/lib.rs). That TOCTOU window can span an entire peer
+# tools/ironbgp-e2e/src/lib.rs). That TOCTOU window can span an entire peer
 # container's startup + healthcheck wait, so under CI's multi-threaded e2e
 # run (many containers starting concurrently) two tests occasionally get
 # handed the same just-freed port, and Docker's `start container` call fails
@@ -18,5 +18,5 @@ retries = 0
 # The retries are for that port race only: a Docker network's subnet is
 # allocated collision-free inside the harness (DECISIONS.md, ADR-021), and a
 # failure to create one is not a reason to retry.
-filter = "package(pathvector-e2e)"
+filter = "package(ironbgp-e2e)"
 retries = 2

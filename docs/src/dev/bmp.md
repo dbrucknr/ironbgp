@@ -4,14 +4,14 @@
 > [Adj-RIB-In](../glossary.md#adj-rib-in), [Adj-RIB-Out](../glossary.md#adj-rib-out),
 > [Loc-RIB](../glossary.md#loc-rib).
 
-**In short.** `pathvector-bmp` is a library for the *receiving* end of BMP: a
+**In short.** `ironbgp-bmp` is a library for the *receiving* end of BMP: a
 router connects to it and streams what its BGP sessions carry, and the station
 rebuilds per-peer views of the router's tables. It never sends anything to a
-router, and pathvectord itself does not send BMP.
+router, and ironbgpd itself does not send BMP.
 
-The crate's [README](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-bmp/README.md)
+The crate's [README](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgp-bmp/README.md)
 is the authoritative description; its clause-by-clause compliance table is
-rendered at [RFC compliance: pathvector-bmp](../gen/rfc/pathvector-bmp.md).
+rendered at [RFC compliance: ironbgp-bmp](../gen/rfc/ironbgp-bmp.md).
 
 ## What it supports
 
@@ -28,7 +28,7 @@ rendered at [RFC compliance: pathvector-bmp](../gen/rfc/pathvector-bmp.md).
   when an UPDATE could not be read in full.
 
 Tested by unit and message tests, a replay of a GoBGP 4.12.0 capture
-(`crates/pathvector-bmp/tests/interop_gobgp.rs`) and the `bmp_stream` fuzz target
+(`crates/ironbgp-bmp/tests/interop_gobgp.rs`) and the `bmp_stream` fuzz target
 ([Fuzzing and coverage](../commands/fuzz-coverage.md)).
 
 ## What it does not do (yet)
@@ -39,7 +39,7 @@ Tested by unit and message tests, a replay of a GoBGP 4.12.0 capture
 | The station only listens; it cannot connect out to a router that waits for the station | [#332](https://github.com/dbrucknr/ironbgp/issues/332) |
 | Empty mandatory attributes in a pre-policy Adj-RIB-Out are not treated as self-originated (RFC 8671 §5.2) | [#333](https://github.com/dbrucknr/ironbgp/issues/333) |
 | Interop is tested against GoBGP only, not FRR | [#334](https://github.com/dbrucknr/ironbgp/issues/334) |
-| pathvectord cannot send BMP to a station (the router side) | [#335](https://github.com/dbrucknr/ironbgp/issues/335) |
+| ironbgpd cannot send BMP to a station (the router side) | [#335](https://github.com/dbrucknr/ironbgp/issues/335) |
 
 The views are decoded, not byte-exact: UPDATEs go through the session codec,
 which applies RFC 7606 error handling before a route is stored. State lasts as
@@ -48,7 +48,7 @@ long as the router's BMP session.
 ## Try it
 
 ```bash
-cargo run -p pathvector-bmp --example bmp_station -- 0.0.0.0:11019
+cargo run -p ironbgp-bmp --example bmp_station -- 0.0.0.0:11019
 ```
 
 Then point a router's BMP configuration at that address and port. The example

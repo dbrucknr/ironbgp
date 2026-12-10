@@ -83,7 +83,7 @@ flags. Decide which fields the property you are checking depends on:
   `Route::advertises_same`).
 - **Internal RIB or best-path behaviour.** Keep whole-struct equality: those
   fields matter there. `received_at` and the peer identifier break ties in
-  `crates/pathvector-rib/src/best_path.rs`, so wire equality could hide a wrong
+  `crates/ironbgp-rib/src/best_path.rs`, so wire equality could hide a wrong
   winner. Instead, make fields that vary between runs deterministic (for
   example, pin `received_at`).
 
@@ -91,7 +91,7 @@ flags. Decide which fields the property you are checking depends on:
 the daemon's Adj-RIB-Out "unchanged" check, the property was "would the peer
 see a change", so whole-struct equality was wrong, and the daemon resent
 unchanged routes (#440; fixed with `Route::advertises_same`). In
-`pathvector-rib`'s `canonical_prefix` test, whole-route comparison was right,
+`ironbgp-rib`'s `canonical_prefix` test, whole-route comparison was right,
 but the routes it built took `received_at` from the clock, so the test failed
 whenever it crossed a second boundary. #445 pins `received_at` and keeps the
 whole-route comparison.
@@ -139,7 +139,7 @@ another socket, in this process or another, to take it.
 
 **What happened.** `replay_gate`'s "closed" port came from `free_port()`,
 which releases the port at once. Another daemon's gRPC, metrics or health
-port could bind it. pathvectord then dialled it, read an HTTP reply as a BGP
+port could bind it. ironbgpd then dialled it, read an HTTP reply as a BGP
 header, and correctly went to Idle, so the test's inbound connection was
 refused. `ClosedPort` now holds the port on Linux. macOS drops, rather than
 refuses, connections to a held port, so it falls back to a released port
@@ -220,7 +220,7 @@ writing it again. If a second implementation must exist, a differential test
 has to keep the two equal for as long as both exist, and it must compare every
 output the second one reports.
 
-**What happened.** `tools/pathvector-lab`'s `probe::block_window` already
+**What happened.** `tools/ironbgp-lab`'s `probe::block_window` already
 defined the block verdict. The live exporter in #458 reimplemented it in
 Python. Review found five inference bugs, and every one was in the
 reimplementation: late receipts after the unblock were never counted; a probe
@@ -230,7 +230,7 @@ unresolved although the window had found its first loss. A differential test
 that judges thousands of seeded random streams with both implementations
 found hundreds of mismatches in earlier versions. It compared window counts,
 not latencies, so it passed the fifth bug. The redesign removed the second
-implementation. The live exporter is now Rust in `tools/pathvector-lab`, built
+implementation. The live exporter is now Rust in `tools/ironbgp-lab`, built
 on `probe.rs`'s own join and window logic. The Python exporter and its
 differential test were deleted, and replay tests check the live results
 against the offline report.

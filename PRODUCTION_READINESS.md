@@ -1,6 +1,6 @@
 # Production readiness
 
-This document defines what "production ready" means for `pathvectord`. It is a
+This document defines what "production ready" means for `ironbgpd`. It is a
 deployment gate, not a second protocol backlog:
 
 - [`RFC_REQUIREMENTS.md`](RFC_REQUIREMENTS.md) tracks protocol coverage.
@@ -14,7 +14,7 @@ unsafe to expose because its management API is unauthenticated, a background
 task can die silently, or a full-table operation can delay KEEPALIVEs for every
 peer.
 
-> **⚠️ Known security exposure — read before deploying.** `pathvectord`'s gRPC
+> **⚠️ Known security exposure — read before deploying.** `ironbgpd`'s gRPC
 > management API listens on `127.0.0.1` by default, in plaintext and without
 > authentication: any local user or process that can connect has full control of
 > routing. A non-loopback address needs mutual TLS, with writes limited to listed
@@ -23,14 +23,14 @@ peer.
 > Prometheus `/metrics` endpoint, when enabled, listens on loopback by default
 > (`metrics_address`); it has no authentication, so restrict any wider address
 > with a firewall. See
-> [Securing the management API](crates/pathvectord/README.md#securing-the-management-api)
+> [Securing the management API](crates/ironbgpd/README.md#securing-the-management-api)
 > and [PR-2](#pr-2-secure-the-management-plane) below.
 
 ---
 
 ## Current assessment
 
-`pathvectord` is a strong production candidate for controlled deployments and
+`ironbgpd` is a strong production candidate for controlled deployments and
 redundant pilots. It is not yet ready to be the sole BGP speaker on a
 high-consequence, full-table internet edge.
 
@@ -82,7 +82,7 @@ before a high-consequence deployment.
 **Status:** Open; underlying architecture and several hot paths are already
 tracked in [`TODO.md`](TODO.md). Lock-hold, event-batch, session-send-blocked
 and keepalive-lateness histograms landed 2026-11-23, along with the
-`pathvector-loadtest` harness and first single-loader full-table measurements
+`ironbgp-loadtest` harness and first single-loader full-table measurements
 (see CHANGELOG.md: a full-table peer teardown holds the write lock for
 1.1–1.5 s; the same runs found that a `list_peers` call made the daemon clone
 the RIB under it, since fixed in GH #106).
@@ -148,7 +148,7 @@ What is shown, with peer-observed checks:
   Each check has a negative control (a stale snapshot, a one-pass mark, a
   change left to the walk);
 - by the capacity harness, A/B against #379 on the same host
-  ([results](tools/pathvector-stress/results/2026-12-03-outbound-walk.md)): 3
+  ([results](tools/ironbgp-stress/results/2026-12-03-outbound-walk.md)): 3
   interleaved runs per build at 220k, 1M and 3M, with 4,096-octet messages
   and one BIRD receiver. At 3M:
   - the longest state-lock hold during a dump fell from ≤ 5 s to ≤ 4 ms;
@@ -160,7 +160,7 @@ What is shown, with peer-observed checks:
 - by the capacity harness on `main` at `3197a95`, after #411 (session queue
   16, `TCP_NOTSENT_LOWAT` 64 KiB, `TCP_NODELAY`) and #429 (Loc-RIB and
   Adj-RIB-Out memory)
-  ([results](tools/pathvector-stress/results/2026-12-04-capacity-ipv4-ipv6.md)):
+  ([results](tools/ironbgp-stress/results/2026-12-04-capacity-ipv4-ipv6.md)):
   IPv4 and IPv6 at 1M and 3M, one BIRD receiver, 3 interleaved runs,
   block latency read from a packet capture. At 3M:
   - steady RSS 1,102 MiB (IPv4) and 1,285 MiB (IPv6), against 1,462 and
@@ -185,7 +185,7 @@ What is shown, with peer-observed checks:
   releases, and Graceful Restart, which may avoid the resend.
 
 A single change during a large origination load, judged at the peer (#281,
-ADR-064, ADR-082; `crates/pathvectord/tests/urgent_during_batch.rs`, release
+ADR-064, ADR-082; `crates/ironbgpd/tests/urgent_during_batch.rs`, release
 build, loopback, one eBGP peer in the test process, 2.9M /32s in
 `OriginateRoutes` batches of 100,000 and then withdrawn in batches, 3
 interleaved runs):
@@ -201,7 +201,7 @@ interleaved runs):
 
 Re-evaluation after a kernel routing-table change (#421, ADR-034) re-runs
 selection only for the prefixes whose next hop resolves differently, 4,096
-prefixes or 2 ms per hold. With pathvectord in an unprivileged network
+prefixes or 2 ms per hold. With ironbgpd in an unprivileged network
 namespace at 3M originated routes, 2 interleaved runs per build:
 
 - a kernel change no next hop resolves through, or one that re-resolves the
@@ -279,12 +279,12 @@ KEEPALIVEs or not (ADR-067, #204). On macOS a written message still counts.
 - mutual TLS with read and write access granted separately by client
   certificate name, anything unlisted denied;
 - reflection off unless `reflection = true`;
-- negative tests over real sockets (`crates/pathvectord/src/management/tests.rs`) and
-  against a container (`tools/pathvector-e2e/tests/management_security.rs`);
+- negative tests over real sockets (`crates/ironbgpd/src/management/tests.rs`) and
+  against a container (`tools/ironbgp-e2e/tests/management_security.rs`);
 - the certificate-rotation procedures followed against the daemon binary
-  (`crates/pathvectord/tests/certificate_rotation.rs`);
+  (`crates/ironbgpd/tests/certificate_rotation.rs`);
 - firewall, certificate-rotation and upgrade procedures in
-  [crates/pathvectord/README.md](crates/pathvectord/README.md#securing-the-management-api).
+  [crates/ironbgpd/README.md](crates/ironbgpd/README.md#securing-the-management-api).
 
 **Accepted limits**, which a deployment must plan around:
 
@@ -317,8 +317,8 @@ KEEPALIVEs or not (ADR-067, #204). On macOS a written message still counts.
 **Status:** Implemented in issue #233 (PR pending review); see the exit criteria below
 for what is covered and what is not.
 
-SIGINT and SIGTERM stop the daemon in an orderly sequence (`crates/pathvectord/README.md`,
-"Stopping pathvectord"): management changes are refused, every session gets
+SIGINT and SIGTERM stop the daemon in an orderly sequence (`crates/ironbgpd/README.md`,
+"Stopping ironbgpd"): management changes are refused, every session gets
 Cease / Administrative Shutdown (RFC 4486 §4, with the RFC 9003 reason), outbound and
 inbound work not yet done is discarded, kernel routes are withdrawn or retained by
 `shutdown_mode`, and the process exits 0 inside `shutdown_deadline` (default 5 s), or 1 if
@@ -338,7 +338,7 @@ it could not, or 3 if a `withdraw` stop could not confirm that a peer read its N
   started, so nobody is dialled, until the management server, health listener and a
   BGP listener are bound.)
 - [x] Add real-process tests for SIGTERM during idle operation, convergence, and an
-  active GR window (`crates/pathvectord/tests/shutdown.rs`). They run on macOS and Linux
+  active GR window (`crates/ironbgpd/tests/shutdown.rs`). They run on macOS and Linux
   without `CAP_NET_ADMIN`, so that **kernel routes being removed is proved only
   in-process**, against a recording kernel (`daemon/supervision_tests.rs`,
   `fib.rs`'s `finishing` tests).
@@ -366,9 +366,9 @@ SIGHUP is not handled.
 
 ### PR-4: Add one authoritative startup configuration validation boundary
 
-**Status:** Implemented (issue #234): `pathvectord check <config>` and every start run
+**Status:** Implemented (issue #234): `ironbgpd check <config>` and every start run
 one validator, `Config::validate()` plus the filesystem checks in
-`crates/pathvectord/src/validation/`, before anything is bound, spawned or written; `AddPeer`
+`crates/ironbgpd/src/validation/`, before anything is bound, spawned or written; `AddPeer`
 runs the same peer rules. One criterion is met differently: a peer named in both the
 file and the sidecar stays a warning (the file wins, as documented), not an error;
 DECISIONS.md, ADR-015. Not currently tracked as a production gate.
@@ -391,7 +391,7 @@ state while more than one session is spawned.
 - Return all actionable validation errors together where practical.
 - Use the same validators for TOML startup and gRPC mutations so the two paths
   cannot drift.
-- Add a `pathvectord check <config>` or equivalent dry-run command suitable for
+- Add an `ironbgpd check <config>` or equivalent dry-run command suitable for
   CI and pre-deployment checks.
 
 ### PR-5: Supervise required background tasks and expose meaningful readiness
@@ -445,7 +445,7 @@ IOS-XR: there is no production hook to inject the failure.
 ### PR-6: Produce sustained-churn and soak evidence
 
 **Status:** Open. A first-stage harness exists
-([`pathvector-loadtest`, `soak`](tools/pathvector-loadtest/README.md#churn-and-soak-harness-soak),
+([`ironbgp-loadtest`, `soak`](tools/ironbgp-loadtest/README.md#churn-and-soak-harness-soak),
 issue #236): a seeded multi-peer workload judged by what the peers receive.
 Its passing runs are not readiness evidence.
 
@@ -457,7 +457,7 @@ Its passing runs are not readiness evidence.
 | **Release gate:** uninterrupted soak of at least 24 hours, and a longer one, run by hand on a dedicated machine, results retained | **outstanding** |
 
 No CI workflow runs the harness yet (one with a pull-request smoke run and
-manual runs, no schedule, is proposed in `tools/pathvector-loadtest/ci/`).
+manual runs, no schedule, is proposed in `tools/ironbgp-loadtest/ci/`).
 RIB/FIB divergence (#240) and task and readiness assertions (#235) are not yet
 covered.
 
@@ -524,7 +524,7 @@ advertising the daemon as a general replacement for mature routing suites.
 
 **Status:** open. The persistence contract is implemented; restart preservation of
 originated routes is not, and is not claimed.
-[`crates/pathvectord/PERSISTENCE.md`](crates/pathvectord/PERSISTENCE.md) holds the matrix for
+[`crates/ironbgpd/PERSISTENCE.md`](crates/ironbgpd/PERSISTENCE.md) holds the matrix for
 every mutating RPC, the stored-policy rules, the controller reconcile loop and the
 backup and restore commands.
 
@@ -537,7 +537,7 @@ BGP sessions are held at startup until the controller calls `CompleteReplay`,
 or the timeout starts them; End-of-RIB waits for `CompleteReplay` either way
 (ADR-062), so a slow replay is not swept at a Graceful Restart peer that kept
 our routes. This
-[preserves no forwarding state](crates/pathvectord/PERSISTENCE.md#holding-sessions-until-the-controller-has-replayed).
+[preserves no forwarding state](crates/ironbgpd/PERSISTENCE.md#holding-sessions-until-the-controller-has-replayed).
 Removing a peer the config file names stays ephemeral, by decision.
 
 **Exit criteria:** document a persistence matrix for every mutating RPC; make
@@ -649,7 +649,7 @@ The following should remain visible without becoming universal release blockers:
 - ECMP/multipath ([#247](https://github.com/dbrucknr/ironbgp/issues/247));
 - dynamic neighbors and peer groups;
 - AS-path regular-expression policy;
-- BMP: the `pathvector-bmp` monitoring station is a receiver for IPv4/IPv6
+- BMP: the `ironbgp-bmp` monitoring station is a receiver for IPv4/IPv6
   unicast only. It refuses Route Monitoring that uses ADD-PATH
   ([#330](https://github.com/dbrucknr/ironbgp/issues/330),
   [#331](https://github.com/dbrucknr/ironbgp/issues/331)), so GoBGP's Loc-RIB
@@ -657,7 +657,7 @@ The following should remain visible without becoming universal release blockers:
   ([#332](https://github.com/dbrucknr/ironbgp/issues/332)); its interop
   evidence is one GoBGP capture
   ([#334](https://github.com/dbrucknr/ironbgp/issues/334) for FRR); a view
-  that may be stale is marked, not repaired (DECISIONS.md ADR-010). `pathvectord`
+  that may be stale is marked, not repaired (DECISIONS.md ADR-010). `ironbgpd`
   does not send BMP ([#335](https://github.com/dbrucknr/ironbgp/issues/335));
 - full confederation-member operation;
 - live interop evidence for legacy two-byte-only peers (RFC 6793 wire handling is
@@ -705,17 +705,17 @@ implemented the behaviour; this records what two receiving implementations store
 
 | Item | Evidence |
 |---|---|
-| Revision tested | pathvectord built from `f587ff90ad29f174c1da09c2220f9c585939353b` (`main`; the PR that adds this entry changes no daemon code), debug profile, image `pathvector-e2e-nh280:latest` = `sha256:8a9735e93d3a912e81db6997136240ed6f91e2d324e545ac54c1eab22e479377`, selected with `PATHVECTOR_E2E_DAEMON_IMAGE` |
+| Revision tested | ironbgpd built from `f587ff90ad29f174c1da09c2220f9c585939353b` (`main`; the PR that adds this entry changes no daemon code), debug profile, image `ironbgp-e2e-nh280:latest` = `sha256:8a9735e93d3a912e81db6997136240ed6f91e2d324e545ac54c1eab22e479377`, selected with `PATHVECTOR_E2E_DAEMON_IMAGE` |
 | Receivers | FRR: `pathvector-frr-test` (`sha256:76f66e79a156…`) from `quay.io/frrouting/frr:10.7.1@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2`; runtime `FRRouting 10.7.1_git`. BIRD: `pathvector-bird-test` (`sha256:612e7a2d5888…`), built from the `bird-3.4.1` release tarball; runtime `BIRD version 3.4.1` |
 | Host | Linux 7.2.15 x86_64, Docker 29.10.1 |
-| Topology | Per test, one Docker bridge with pathvectord (AS 64512) at host `0x20` and three routers of one implementation: *preserving* (AS 64601, `0x10`), *rewriting* (AS 64602, `0x11`), *late* (AS 64603, `0x12`, peered only by `AddPeer` during the test). `0x30` is assigned to nothing and is the requested third-party next hop. IPv4: a `172.31.X.0/24` subnet (`.16`, `.17`, `.18`, `.32`, `.48`) and IPv4 sessions. IPv6: an `fd00:X::/48` subnet (`::10` … `::30`) and IPv6 sessions; `local_ipv6` is pathvectord's own address there. All sessions single-hop eBGP, receivers passive; each session carries only its own family. The next hops are the shared subnet's addresses, as RFC 4271 §5.1.3's third-party form needs; the prefixes are RFC 5737 / RFC 3849 documentation prefixes |
-| Configuration | pathvectord: preserving peer `originated_next_hop_v4` (or `_v6`) `= "preserve"`, `export_default = "accept"`; rewriting peer default rewrite, `export_default` `"accept"` or, for the EXACT-success cases, `"reject"` until `SetExportDefault` admits it; late peer `AddPeer` with rewrite and export accepted. FRR: `no bgp ebgp-requires-policy`, `no bgp default ipv4-unicast`, one address family activated, `debug bgp updates in`. BIRD: `import all; export none;`, `debug { routes }`. Code: `tools/pathvector-e2e/src/receiving_next_hop.rs` |
-| How observed | `NEXT_HOP` from the receiver's own BGP table: `vtysh -c "show bgp ipv4\|ipv6 unicast <prefix> json"` (`paths[].nexthops[]`) and `birdc show route <prefix> protocol pathvectord all` (`bgp_next_hop`). "Never received" from the receiver's debug log of every received prefix, checked to contain the routes that did arrive |
-| Command | `PATHVECTOR_E2E_DAEMON_IMAGE=pathvector-e2e-nh280:latest NEXTEST_RETRIES=0 cargo nextest run -p pathvector-e2e --test originated_next_hop_receivers --no-fail-fast`: 12/12 passed in each of 3 runs, no retries; the 6 IPv6 tests also 5 more times, 6/6 each |
+| Topology | Per test, one Docker bridge with ironbgpd (AS 64512) at host `0x20` and three routers of one implementation: *preserving* (AS 64601, `0x10`), *rewriting* (AS 64602, `0x11`), *late* (AS 64603, `0x12`, peered only by `AddPeer` during the test). `0x30` is assigned to nothing and is the requested third-party next hop. IPv4: a `172.31.X.0/24` subnet (`.16`, `.17`, `.18`, `.32`, `.48`) and IPv4 sessions. IPv6: an `fd00:X::/48` subnet (`::10` … `::30`) and IPv6 sessions; `local_ipv6` is ironbgpd's own address there. All sessions single-hop eBGP, receivers passive; each session carries only its own family. The next hops are the shared subnet's addresses, as RFC 4271 §5.1.3's third-party form needs; the prefixes are RFC 5737 / RFC 3849 documentation prefixes |
+| Configuration | ironbgpd: preserving peer `originated_next_hop_v4` (or `_v6`) `= "preserve"`, `export_default = "accept"`; rewriting peer default rewrite, `export_default` `"accept"` or, for the EXACT-success cases, `"reject"` until `SetExportDefault` admits it; late peer `AddPeer` with rewrite and export accepted. FRR: `no bgp ebgp-requires-policy`, `no bgp default ipv4-unicast`, one address family activated, `debug bgp updates in`. BIRD: `import all; export none;`, `debug { routes }`. Code: `tools/ironbgp-e2e/src/receiving_next_hop.rs` |
+| How observed | `NEXT_HOP` from the receiver's own BGP table: `vtysh -c "show bgp ipv4\|ipv6 unicast <prefix> json"` (`paths[].nexthops[]`) and `birdc show route <prefix> protocol ironbgpd all` (`bgp_next_hop`). "Never received" from the receiver's debug log of every received prefix, checked to contain the routes that did arrive |
+| Command | `PATHVECTOR_E2E_DAEMON_IMAGE=ironbgp-e2e-nh280:latest NEXTEST_RETRIES=0 cargo nextest run -p ironbgp-e2e --test originated_next_hop_receivers --no-fail-fast`: 12/12 passed in each of 3 runs, no retries; the 6 IPv6 tests also 5 more times, 6/6 each |
 
 | Checklist item | Expected (source) | Observed, FRR and BIRD, IPv4 and IPv6 | Result |
 |---|---|---|---|
-| Default eBGP rewrite | Rewriting router holds pathvectord's session address, `local_ipv6` for IPv6, not the requested one (checklist; RFC 4271 §5.1.3 default "SHOULD use the IP address of the interface that the speaker uses to establish the BGP connection"; RFC 4760 §3) | `0x20` (e.g. `172.31.72.32`, `fd00:9ed3::20`) | Pass, all four |
+| Default eBGP rewrite | Rewriting router holds ironbgpd's session address, `local_ipv6` for IPv6, not the requested one (checklist; RFC 4271 §5.1.3 default "SHOULD use the IP address of the interface that the speaker uses to establish the BGP connection"; RFC 4760 §3) | `0x20` (e.g. `172.31.72.32`, `fd00:9ed3::20`) | Pass, all four |
 | Configured preservation | Preserving router holds the requested next hop (checklist; a configured deviation from the §5.1.3 default, ADR-018) | `0x30` (e.g. `172.31.72.48`, `fd00:9ed3::30`) | Pass, all four |
 | EXACT refusal | `FAILED_PRECONDITION`; no router holds or ever received the route; `ListOriginatedRoutes` omits it (checklist) | `FAILED_PRECONDITION` naming the rewriting peer and the address it would get; not listed; absent from both routers' tables and logs while routes originated after it arrived | Pass, all four |
 | EXACT preservation | Succeeds; the preserving router holds exactly the requested next hop (checklist) | Succeeds; `0x30`; listed with `next_hop_required` | Pass, all four |
@@ -743,7 +743,7 @@ Qualifications:
   does not ask for it and the tests do not assert it: tracked in
   [#384](https://github.com/dbrucknr/ironbgp/issues/384).
 - Without a harness wait, 5 of 8 IPv6 runs had one FRR session that did not establish: FRR resets
-  an IPv6 session that arrives before its interface has a link-local address, and pathvectord redials only after
+  an IPv6 session that arrives before its interface has a link-local address, and ironbgpd redials only after
   ConnectRetry (120 s). The harness now waits for the routers' link-local addresses; the counts
   above are with that wait.
 - Not covered: iBGP peers, `next_hop_self`, multihop sessions, IPv4 routes over IPv6 transport
@@ -757,18 +757,18 @@ Qualifications:
 |---|---|
 | Reviewed revision | `71e5fc690a5a871784382d6b6c800da3485bf419` (the PR head when reviewed) |
 | Peers and inputs | GoBGP 4.12.0: release tarball `gobgp_4.12.0_linux_${TARGETARCH}` on `alpine:3.19@sha256:6baf43584bcb78f2e5847d1de515f23499913ac9f12bdf834811a3145eb11ca1`, not checksum-verified. BIRD 3.4.1: built from `bird-3.4.1.tar.gz` from `bird.nic.cz`, not checksum-verified. FRR 10.7.1: `quay.io/frrouting/frr:10.7.1@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2`. Runtime versions: `gobgpd version 4.12.0`, `BIRD version 3.4.1`, `FRRouting 10.7.1_git (e7ec2a3a979c)` |
-| Command | `cargo nextest run -p pathvector-e2e --test-threads 8` (`just e2e`), with nextest's 2 e2e retries (`.config/nextest.toml`) |
+| Command | `cargo nextest run -p ironbgp-e2e --test-threads 8` (`just e2e`), with nextest's 2 e2e retries (`.config/nextest.toml`) |
 | CI | [Run 46960182718](https://github.com/dbrucknr/ironbgp/actions/runs/46960182718) for `71e5fc6`, `ubuntu-26.04` x86_64, Docker 29.4.2: 168/168 passed, 1 flaky (see the subnet qualification below) |
 | Local | Linux x86_64, run twice by the author: 167/168 before the BIRD 3 next-hop parser fix, then 168/168 with 1 test passing on retry. linux/arm64: images built and runtime versions checked by the reviewer; the full suite was not run there |
-| CI evidence versus manual capture | CI shows that the suite's assertions hold against these images. It records no packets. These came from separate by-hand captures, which CI does not repeat: FRR 10.7.1 sends **no** NOTIFICATION on `docker stop`, only a TCP FIN (N bit exchanged, restart time 10 s); and FRR 10.7.1's OPEN shows GR flags `0xc0` (R, N) with IPv4 unicast F=0. The pathvectord log line "session terminated uncleanly" is also written for a notification-triggered GR window, so it does not tell the two apart; the capture does. (Since #360 the line reads "session terminated — entering GR helper mode" with a `reason` field.) |
-| RFC 8538 §4 (was a gap) | The non-Hard-Reset NOTIFICATION path now runs through the real binary against a scripted wire peer: `crates/pathvectord/tests/gr_notification.rs` (#360). A Graceful Cease with "N" both ways is counted `reason="notification"`, the route is kept, and it is removed no earlier than the peer's Restart Time after the NOTIFICATION; without the peer's "N", and on a Hard Reset, it is removed at once; a TCP termination is counted `unclean`. Still no container peer sends such a NOTIFICATION, so there is no interoperability evidence for this clause |
+| CI evidence versus manual capture | CI shows that the suite's assertions hold against these images. It records no packets. These came from separate by-hand captures, which CI does not repeat: FRR 10.7.1 sends **no** NOTIFICATION on `docker stop`, only a TCP FIN (N bit exchanged, restart time 10 s); and FRR 10.7.1's OPEN shows GR flags `0xc0` (R, N) with IPv4 unicast F=0. The ironbgpd log line "session terminated uncleanly" is also written for a notification-triggered GR window, so it does not tell the two apart; the capture does. (Since #360 the line reads "session terminated — entering GR helper mode" with a `reason` field.) |
+| RFC 8538 §4 (was a gap) | The non-Hard-Reset NOTIFICATION path now runs through the real binary against a scripted wire peer: `crates/ironbgpd/tests/gr_notification.rs` (#360). A Graceful Cease with "N" both ways is counted `reason="notification"`, the route is kept, and it is removed no earlier than the peer's Restart Time after the NOTIFICATION; without the peer's "N", and on a Hard Reset, it is removed at once; a TCP termination is counted `unclean`. Still no container peer sends such a NOTIFICATION, so there is no interoperability evidence for this clause |
 | Qualification: subnet clash | In both runs of the final code, one test failed its first attempt at `docker network create --subnet` and passed on retry: `bird_peer_state_fields_correct` (`172.31.211.0/24`) in CI, and an FRR GR reconnect test (`172.31.191.0/24`) locally. Per-test subnets can collide across concurrent test processes, and retries hide it. Treat a pass that needed a retry as qualified until [#361](https://github.com/dbrucknr/ironbgp/issues/361) is fixed |
 
 Earlier by-hand observations keep their original peer versions until repeated:
-the Forwarding State bit table in [`crates/pathvectord/RFC.md`](crates/pathvectord/RFC.md)
+the Forwarding State bit table in [`crates/ironbgpd/RFC.md`](crates/ironbgpd/RFC.md)
 (GoBGP 4.6.0, FRR 8.4.4, BIRD 2.0.12, observed 2026-11-28),
-[`crates/pathvectord/PERSISTENCE.md`](crates/pathvectord/PERSISTENCE.md), and
-[`crates/pathvectord/tests/fib_table_next_hop/`](crates/pathvectord/tests/fib_table_next_hop/README.md).
+[`crates/ironbgpd/PERSISTENCE.md`](crates/ironbgpd/PERSISTENCE.md), and
+[`crates/ironbgpd/tests/fib_table_next_hop/`](crates/ironbgpd/tests/fib_table_next_hop/README.md).
 
 No single percentage or test count makes the daemon production ready. Readiness
 is the combination of protocol evidence, a bounded supported envelope, secure

@@ -1,0 +1,55 @@
+[package]
+name = "ironbgp-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys      = "0.4"
+ironbgp-session = { path = "../../crates/ironbgp-session" }
+ironbgp-types   = { path = "../../crates/ironbgp-types" }
+ironbgp-rpki    = { path = "../../crates/ironbgp-rpki", features = ["test-util"] }
+ironbgp-bmp     = { path = "../../crates/ironbgp-bmp" }
+ironbgp-client  = { path = "../../crates/ironbgp-client" }
+bytes              = "1"
+tokio-util         = { version = "0.7", features = ["codec"] }
+
+# session codec targets
+[[bin]]
+name = "session_framing"
+path = "fuzz_targets/session_framing.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "session_message"
+path = "fuzz_targets/session_message.rs"
+test = false
+doc = false
+
+# RTR PDU codec target
+[[bin]]
+name = "rtr_pdu"
+path = "fuzz_targets/rtr_pdu.rs"
+test = false
+doc = false
+
+# BMP stream target (framing, message decode, monitor)
+[[bin]]
+name = "bmp_stream"
+path = "fuzz_targets/bmp_stream.rs"
+test = false
+doc = false
+
+# ironbgp-client response conversion target (daemon responses are untrusted)
+[[bin]]
+name = "client_convert"
+path = "fuzz_targets/client_convert.rs"
+test = false
+doc = false
+
+# Fuzz crates must not be part of the workspace.
+[workspace]

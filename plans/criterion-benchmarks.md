@@ -18,46 +18,46 @@ All results reported with three sizes and a Takeaway column (established convent
 
 | Crate | Benchmark | Sizes | What to measure |
 |---|---|---|---|
-| `pathvector-types` | `as_path_prepend` | 0 / 10 / 100 hops | Cost of prepend as path grows |
-| `pathvector-types` | `community_match` | 1 / 10 / 100 communities | Set lookup cost |
-| `pathvector-policy` | `policy_evaluate` | 1 / 10 / 50 terms | Term evaluation per route |
-| `pathvector-rib` | `select_best` | 2 / 10 / 100 candidates | Decision process cost |
-| `pathvector-rib` | `loc_rib_insert` | 1k / 10k / 100k routes | Insert + best-path recompute |
-| `pathvector-rib` | `loc_rib_lpm` | 10k routes, random addrs | Longest-prefix-match cost |
-| `pathvector-rib` | `outbound_pipeline` | 1 / 10 / 50 peers | `prepare_outbound` × N peers |
-| `pathvector-session` | `codec_decode_update` | 1 / 100 / 1k NLRIs | Decode throughput |
-| `pathvector-session` | `codec_encode_update` | 1 / 100 / 1k NLRIs | Encode throughput |
-| `pathvector-session` | `codec_roundtrip` | all 5 message types | End-to-end encode→decode |
+| `ironbgp-types` | `as_path_prepend` | 0 / 10 / 100 hops | Cost of prepend as path grows |
+| `ironbgp-types` | `community_match` | 1 / 10 / 100 communities | Set lookup cost |
+| `ironbgp-policy` | `policy_evaluate` | 1 / 10 / 50 terms | Term evaluation per route |
+| `ironbgp-rib` | `select_best` | 2 / 10 / 100 candidates | Decision process cost |
+| `ironbgp-rib` | `loc_rib_insert` | 1k / 10k / 100k routes | Insert + best-path recompute |
+| `ironbgp-rib` | `loc_rib_lpm` | 10k routes, random addrs | Longest-prefix-match cost |
+| `ironbgp-rib` | `outbound_pipeline` | 1 / 10 / 50 peers | `prepare_outbound` × N peers |
+| `ironbgp-session` | `codec_decode_update` | 1 / 100 / 1k NLRIs | Decode throughput |
+| `ironbgp-session` | `codec_encode_update` | 1 / 100 / 1k NLRIs | Encode throughput |
+| `ironbgp-session` | `codec_roundtrip` | all 5 message types | End-to-end encode→decode |
 
 ## Files to create / modify
 
 | Action | Path |
 |---|---|
 | Edit | `Cargo.toml` (workspace) — add `criterion = { version = "0.8", features = ["html_reports"] }` to `[workspace.dependencies]` |
-| Edit | `crates/pathvector-types/Cargo.toml` — add `criterion` dev-dep + `[[bench]]` targets |
-| Edit | `crates/pathvector-policy/Cargo.toml` — add `criterion` dev-dep + `[[bench]]` target |
-| Edit | `crates/pathvector-rib/Cargo.toml` — add `criterion` dev-dep + `[[bench]]` targets |
-| Edit | `crates/pathvector-session/Cargo.toml` — add `criterion` dev-dep + `[[bench]]` targets |
-| Create | `crates/pathvector-types/benches/as_path_prepend.rs` |
-| Create | `crates/pathvector-types/benches/community_match.rs` |
-| Create | `crates/pathvector-policy/benches/policy_evaluate.rs` |
-| Create | `crates/pathvector-rib/benches/select_best.rs` |
-| Create | `crates/pathvector-rib/benches/loc_rib_insert.rs` |
-| Create | `crates/pathvector-rib/benches/outbound_pipeline.rs` |
-| Create | `crates/pathvector-session/benches/codec_decode_update.rs` |
-| Create | `crates/pathvector-session/benches/codec_encode_update.rs` |
-| Create | `crates/pathvector-session/benches/codec_roundtrip.rs` |
+| Edit | `crates/ironbgp-types/Cargo.toml` — add `criterion` dev-dep + `[[bench]]` targets |
+| Edit | `crates/ironbgp-policy/Cargo.toml` — add `criterion` dev-dep + `[[bench]]` target |
+| Edit | `crates/ironbgp-rib/Cargo.toml` — add `criterion` dev-dep + `[[bench]]` targets |
+| Edit | `crates/ironbgp-session/Cargo.toml` — add `criterion` dev-dep + `[[bench]]` targets |
+| Create | `crates/ironbgp-types/benches/as_path_prepend.rs` |
+| Create | `crates/ironbgp-types/benches/community_match.rs` |
+| Create | `crates/ironbgp-policy/benches/policy_evaluate.rs` |
+| Create | `crates/ironbgp-rib/benches/select_best.rs` |
+| Create | `crates/ironbgp-rib/benches/loc_rib_insert.rs` |
+| Create | `crates/ironbgp-rib/benches/outbound_pipeline.rs` |
+| Create | `crates/ironbgp-session/benches/codec_decode_update.rs` |
+| Create | `crates/ironbgp-session/benches/codec_encode_update.rs` |
+| Create | `crates/ironbgp-session/benches/codec_roundtrip.rs` |
 | Edit | `Justfile` — add `bench: cargo bench --workspace` recipe |
 
 ## `prepare_outbound` migration
 
-`prepare_outbound` currently lives in `crates/pathvectord/src/main.rs` as a private function.
-The `outbound_pipeline` benchmark needs to call it from `pathvector-rib`. Move it to
-`crates/pathvector-rib/src/outbound.rs` as `pub fn prepare_outbound(...)` — it uses only
-`pathvector-rib` and `pathvector-types` types, so no daemon deps are introduced.
+`prepare_outbound` currently lives in `crates/ironbgpd/src/main.rs` as a private function.
+The `outbound_pipeline` benchmark needs to call it from `ironbgp-rib`. Move it to
+`crates/ironbgp-rib/src/outbound.rs` as `pub fn prepare_outbound(...)` — it uses only
+`ironbgp-rib` and `ironbgp-types` types, so no daemon deps are introduced.
 
-Update `pathvectord` to import it as `use pathvector_rib::outbound::prepare_outbound`.
-Add `pub mod outbound;` to `crates/pathvector-rib/src/lib.rs`.
+Update `ironbgpd` to import it as `use ironbgp_rib::outbound::prepare_outbound`.
+Add `pub mod outbound;` to `crates/ironbgp-rib/src/lib.rs`.
 
 ## Shared fixture pattern
 
@@ -84,10 +84,10 @@ compares criterion baselines and integrates cleanly into a GitHub Actions step.
 ## Order of execution
 
 1. Add `criterion` to workspace `Cargo.toml`
-2. Move `prepare_outbound` to `crates/pathvector-rib/src/outbound.rs`
-3. Write `pathvector-rib` benches first (highest value, most coverage)
-4. Write `pathvector-session` codec benches
-5. Write `pathvector-types` and `pathvector-policy` benches
+2. Move `prepare_outbound` to `crates/ironbgp-rib/src/outbound.rs`
+3. Write `ironbgp-rib` benches first (highest value, most coverage)
+4. Write `ironbgp-session` codec benches
+5. Write `ironbgp-types` and `ironbgp-policy` benches
 6. `cargo bench` smoke run; fix compilation errors
 7. Commit with baseline numbers in the commit message
 

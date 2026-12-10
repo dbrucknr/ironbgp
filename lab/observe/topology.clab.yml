@@ -2,11 +2,11 @@
 # with an observability stack beside it, so that a scenario can be watched on
 # one timeline while it runs and kept afterwards. See README.md.
 #
-#   pathvectord /metrics     --pull 1 s-->  prometheus  <--remote write--  gnmic  <--gNMI push--  router
+#   ironbgpd /metrics     --pull 1 s-->  prometheus  <--remote write--  gnmic  <--gNMI push--  router
 #   procmon (speaker netns)  --pull 1 s-->      |
 #   probe exporter (host)    --pull 1 s-->      +--> grafana (127.0.0.1:3000)
 #
-# The probe exporter (pathvector-lab probe-exporter) runs on the host. It
+# The probe exporter (ironbgp-lab probe-exporter) runs on the host. It
 # reads the source's and the sink's logs from run/ (a bind mount of both),
 # so the sender's timeline reaches it out of band, not through the probed
 # path. Create run/ before deploying (README.md).
@@ -19,23 +19,23 @@ topology:
   nodes:
     speaker:
       kind: linux
-      image: ${PV_LAB_SPEAKER_IMAGE:=pathvector-e2e:latest}
+      image: ${PV_LAB_SPEAKER_IMAGE:=ironbgp-e2e:latest}
       entrypoint: sh /lab/entrypoint.sh
       binds:
         - ../common/speaker/entrypoint.sh:/lab/entrypoint.sh:ro
         - ${PV_LAB_SPEAKER_CONF:=speaker/pathvectord.toml}:/lab/pathvectord.toml:ro
       env:
-        RUST_LOG: ${PV_LAB_RUST_LOG:=pathvectord=info,pathvector_session=info}
+        RUST_LOG: ${PV_LAB_RUST_LOG:=ironbgpd=info,ironbgp_session=info}
 
-    # pathvectord's process, threads and BGP socket, and the host's CPU and
+    # ironbgpd's process, threads and BGP socket, and the host's CPU and
     # load, as Prometheus text on :9101 of the speaker's address. It shares the
     # speaker's network namespace (for `ss`) and reads the host's /proc (for
-    # the pathvectord process, which it finds by name and network namespace).
+    # the ironbgpd process, which it finds by name and network namespace).
     procmon:
       kind: linux
       image: ${PV_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}
       network-mode: container:speaker
-      cmd: python3 /lab/procmon.py --port 9101 --bgp-port 179 --comm pathvectord
+      cmd: python3 /lab/procmon.py --port 9101 --bgp-port 179 --comm ironbgpd
       binds:
         - hosts/procmon.py:/lab/procmon.py:ro
         - /proc:/host/proc:ro

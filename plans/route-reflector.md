@@ -11,7 +11,7 @@ immediately on session establishment.
 
 ### Gap 1 — Split-horizon not applied during initial dump (HIGH)
 
-**File:** `crates/pathvectord/src/daemon.rs`, `on_established`  
+**File:** `crates/ironbgpd/src/daemon.rs`, `on_established`  
 **RFC:** 4456 §8
 
 When a new peer reaches Established, `on_established` sends the full Loc-RIB
@@ -36,7 +36,7 @@ RR reflecting path, not just for iBGP-learned routes.
 
 ### Gap 3 — IPv6 AdjRibOut not RR-aware (MEDIUM)
 
-**File:** `crates/pathvectord/src/daemon.rs`
+**File:** `crates/ironbgpd/src/daemon.rs`
 
 `on_established` and `on_terminated` reset IPv6 `AdjRibOut` without calling
 `new_reflecting`. `propagate_to_all_peers_v6` has no RR split-horizon logic.

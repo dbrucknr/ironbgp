@@ -1,0 +1,66 @@
+[package]
+name    = "ironbgp-e2e"
+version = "0.1.0"
+edition.workspace   = true
+rust-version.workspace = true
+license.workspace   = true
+authors.workspace   = true
+repository.workspace = true
+# Never publish — this crate is a test harness only.
+publish = false
+
+[dependencies]
+ironbgp-client  = { workspace = true, features = ["test-util"] }
+ironbgp-session = { workspace = true }
+ironbgp-types   = { workspace = true }
+tokio              = { workspace = true, features = ["io-util", "process"] }
+tokio-stream       = { workspace = true }
+tokio-util         = { workspace = true }
+futures            = { workspace = true }
+tempfile           = "3"
+testcontainers     = "0.28"
+serde_json         = "1"
+tonic              = { workspace = true }
+
+# Both binaries run as long-lived servers inside test-fixture Docker
+# containers (see Dockerfile.mock-rtr / Dockerfile.mock-bgp-peer) — they are
+# not test harnesses. Without `test = false`, `cargo test`/`cargo nextest run`
+# treat them as testable targets and invoke the compiled binary with
+# `--list --format terse`; since neither binary understands those args, its
+# real `main` just starts the server loop and blocks forever waiting for a
+# connection, hanging the entire nextest discovery phase.
+[[bin]]
+name = "mock_rtr_server"
+test = false
+
+[[bin]]
+name = "mock_bgp_peer"
+test = false
+
+[[bin]]
+name = "mock_bgp_dialer"
+test = false
+
+[[bin]]
+name = "mock_bgp_fault_peer"
+test = false
+
+[[bin]]
+name = "mock_bgp_collision_peer"
+test = false
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all          = { level = "warn", priority = -1 }
+pedantic     = { level = "warn", priority = -1 }
+# Pedantic lints added in Rust 1.99 that fire on idiomatic code:
+#  - assert_is_empty: `assert_eq!(x, [])` often needs a type-annotated cast
+#    (e.g. `[] as [(Ipv4Addr, u8); 0]`) to compile, which is worse than
+#    `assert!(x.is_empty())`.
+#  - unused_async_trait_impl: test mocks and platform stubs must keep
+#    `async fn` to match the trait signature.
+assert_is_empty          = "allow"
+unused_async_trait_impl  = "allow"
+doc_markdown = "allow"

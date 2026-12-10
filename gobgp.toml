@@ -1,7 +1,7 @@
 [global.config]
 as = 65001
 router-id = "1.0.0.1"
-# No BGP listener: GoBGP dials pathvectord, from the address below.
+# No BGP listener: GoBGP dials ironbgpd, from the address below.
 port = -1
 
 [[neighbors]]

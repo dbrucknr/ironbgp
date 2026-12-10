@@ -1,11 +1,11 @@
 # Performance History
 
-All benchmarks run on M2 Max (Apple Silicon). pathvectord is a release build.
+All benchmarks run on M2 Max (Apple Silicon). ironbgpd is a release build.
 GoBGP version: whatever is in `$PATH` at `/Users/dbrucknr/go/bin/gobgpd`.
 Harness: `./target/release/stress` (synthetic gRPC load, single peer, no TCP session).
 
 Numbers are peak RSS from the stress harness `500k` phase unless noted.
-Run-to-run variance on GoBGP is ~15 MB; pathvectord ~5 MB.
+Run-to-run variance on GoBGP is ~15 MB; ironbgpd ~5 MB.
 
 ---
 
@@ -13,7 +13,7 @@ Run-to-run variance on GoBGP is ~15 MB; pathvectord ~5 MB.
 
 Branch: `main` before `rib-memory-opt`
 
-| Phase | pathvectord | GoBGP |
+| Phase | ironbgpd | GoBGP |
 |---|---|---|
 | 500k memory | ~1,400 MB | ~450 MB |
 | 500k speed | — | — |
@@ -28,7 +28,7 @@ into best.
 
 `git: rib-memory-opt` (first perf commit)
 
-| Phase | pathvectord | GoBGP | pv/go |
+| Phase | ironbgpd | GoBGP | pv/go |
 |---|---|---|---|
 | 10k memory | — | — | — |
 | 100k memory | — | — | — |
@@ -48,7 +48,7 @@ Changes:
 
 `git: 165ca49`
 
-| Phase | pathvectord | GoBGP | pv/go |
+| Phase | ironbgpd | GoBGP | pv/go |
 |---|---|---|---|
 | 10k memory | 13.7 MB | 52.3 MB | 0.26× |
 | 100k memory | 74.8 MB | 122.8 MB | 0.61× |
@@ -69,7 +69,7 @@ Changes:
 
 `git: (latest on rib-memory-opt)`
 
-| Phase | pathvectord | GoBGP | pv/go |
+| Phase | ironbgpd | GoBGP | pv/go |
 |---|---|---|---|
 | 10k memory | 12.4 MB | 51.8 MB | 0.24× |
 | 100k memory | 71.3 MB | 131.5 MB | 0.54× |
@@ -108,7 +108,7 @@ unchanged in stress test (originated routes bypass AdjRibIn).
 
 `git: (latest)`
 
-| Phase | pathvectord | GoBGP | pv/go |
+| Phase | ironbgpd | GoBGP | pv/go |
 |---|---|---|---|
 | 10k memory | 12.7 MB | 50.7 MB | 0.25× |
 | 100k memory | 67.8 MB | 130.8 MB | 0.52× |
@@ -152,7 +152,7 @@ Result: −25 MB at 500k, now within noise of GoBGP (461.6 vs 455.5 MB).
 struct. The compiler already applies repr(Rust) field reordering. Reducing further
 requires changing `NextHop` to store only the address type matching the route's address
 family (`Option<A>` instead of `Option<NextHop>`) — a type-system change to
-pathvector-types, saves ~8 bytes/route at the cost of API complexity.
+ironbgp-types, saves ~8 bytes/route at the cost of API complexity.
 
 ---
 
@@ -162,7 +162,7 @@ pathvector-types, saves ~8 bytes/route at the cost of API complexity.
 
 `git: (latest)`
 
-| Phase | pathvectord | GoBGP | pv/go memory |
+| Phase | ironbgpd | GoBGP | pv/go memory |
 |---|---|---|---|
 | 10k | 12.7 MB | 51.4 MB | **0.25×** |
 | 100k | 67.8 MB | 127.8 MB | **0.53×** |
@@ -171,14 +171,14 @@ pathvector-types, saves ~8 bytes/route at the cost of API complexity.
 | 750k | 495.2 MB | 626.8 MB | **0.79×** |
 | 900k | 515.5 MB | 759.8 MB | **0.68×** |
 
-Speed (all phases): pathvectord ~2× faster than GoBGP.
+Speed (all phases): ironbgpd ~2× faster than GoBGP.
 
 Note: phases are cumulative — each phase adds routes on top of the prior one.
 Times for 750k/900k reflect the *incremental* batch, not a full cold start.
-At 900k pathvectord uses 244 MB less than GoBGP; Go GC overhead compounds at scale.
+At 900k ironbgpd uses 244 MB less than GoBGP; Go GC overhead compounds at scale.
 
 Crossover point: ~500k routes where per-route cost overtakes Go runtime overhead.
-Below 250k pathvectord uses less; above 500k pathvectord uses significantly less.
+Below 250k ironbgpd uses less; above 500k ironbgpd uses significantly less.
 
 ---
 
@@ -187,6 +187,6 @@ Below 250k pathvectord uses less; above 500k pathvectord uses significantly less
 | Candidate | Expected saving | Complexity |
 |---|---|---|
 | Pre-size LocRib maps with `with_capacity` (config hint) | Reduce resize allocations | Low |
-| Route next_hop as `Option<A>` (family-typed) | 8 bytes/route, 4 MB at 500k | Requires type change in pathvector-types |
+| Route next_hop as `Option<A>` (family-typed) | 8 bytes/route, 4 MB at 500k | Requires type change in ironbgp-types |
 | AsPath interning across peers (intern table in daemon) | Depends on AS path diversity | Medium |
 | `Option<LocalPref>` / `Option<Med>` → NonZero sentinel | 4 bytes/field saved, 2 MB each | Requires type change |

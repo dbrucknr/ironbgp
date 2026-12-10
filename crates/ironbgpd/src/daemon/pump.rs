@@ -1,0 +1,1072 @@
+//! Sends each Established session what its [`PeerQueue`] owes, as fast as the
+//! session's UPDATE queue takes it, in bounded holds of the state lock (#281).
+//!
+//! The pump runs under the state lock, never waits, and spawns nothing:
+//!
+//! - it marks what the coalescing buffers hold for the session, then puts as
+//!   many UPDATEs on the session's queue as there is room for, building each
+//!   from the Adj-RIB-Out at that moment (see `outbound_queue`);
+//! - it steps the session's walks (`walk.rs`) only to keep what they have
+//!   pending up to what their next share of the room can carry (a few
+//!   UPDATEs' worth), so a walk advances as fast as the peer reads, and no
+//!   faster, and a hold spends its budget sending as well as walking. With
+//!   anything pending to send, a step gets at most half of what is left of the
+//!   hold, and a later-change turn that is owed goes before any step: a step
+//!   can visit only prefixes it need not send (export-rejected, or unchanged
+//!   on re-evaluation), and must not take every hold until the walk ends;
+//! - walked prefixes and later changes take turns: every [`WALK_RUN`] UPDATEs
+//!   of walked prefixes, of either family, are followed by one of later
+//!   changes, so neither waits for the other to run out. Each End-of-RIB goes
+//!   the moment the last prefix of its initial walk is accepted, before
+//!   anything else. Within each kind of turn the families take turns
+//!   ([`PeerQueue::next_first`]);
+//! - it stops once its hold has done what [`HoldLimits`](super::outbound_queue::HoldLimits) allows (a time and
+//!   a prefix count), or the session's queue is full. If work is left, it asks
+//!   the event loop, through [`RoomRequests`], to wait for room
+//!   ([`RoomRequest::wait`], at once if there is room already) and pump again,
+//!   in a hold of its own: anyone waiting for the lock gets it in between.
+//!   The event loop owns those waits, so they end with it (shutdown discards
+//!   pending work, ADR-017), and a wait for a session that has ended resolves
+//!   at once and is ignored ([`DaemonState::on_room`]);
+//! - the event loop's heartbeat pumps every session with work left, so a lost
+//!   wake-up delays sending by at most a heartbeat.
+//!
+//! # The flush rule (ADR-068)
+//!
+//! An UPDATE is *open* when its group (the withdrawals, or the announcements
+//! with one set of attributes) ran out of prefixes while a prefix of the
+//! family's longest length would still have fitted (one the group filled
+//! exactly is full, not open). Every UPDATE goes as soon as it is built,
+//! except one: an open UPDATE of walked prefixes is held back, its prefixes
+//! left pending at the front of `walked`, when all of these hold:
+//!
+//! 1. it is the last UPDATE of its window;
+//! 2. the family's walk is under way and what it marks next can join the
+//!    window (End-of-RIB holds none of `walked` back:
+//!    `FamilyQueue::walk_feeds_window`);
+//! 3. it does not carry the oldest pending prefix of the window.
+//!
+//! And a window of walked prefixes too small to fill one UPDATE, at the size
+//! of the last full one, is not started once the pump has sent an UPDATE of
+//! the family's walked prefixes: it is left to the next pump.
+//!
+//! So later changes are never held back: each goes in the next later-change
+//! turn, full or not. Nor is the last of an initial update before its
+//! End-of-RIB (2), nor anything once its walk has ended. (3) keeps every
+//! window that sends anything sending its oldest prefix, so a held-back
+//! prefix waits only until the prefixes ahead of it have gone, in practice
+//! the next pump's first UPDATE; and every pump of walked prefixes sends at
+//! least one UPDATE. A prefix held back is pending, unsent, as any other:
+//! the replay barrier (ADR-062) and End-of-RIB wait for it as they would.
+//!
+//! The windows of walked prefixes are rounded down to whole UPDATEs at the
+//! size of the last full one, so with one set of attributes they pack into
+//! full UPDATEs and little is built only to be held back: a window ends short
+//! where the guess is wrong (the first, or where prefix lengths or attributes
+//! change), or where the hold's time cuts it short. The size is a guess for
+//! performance only (`FamilyQueue::prefixes_per_update`). Held back is built
+//! twice: 1.0–1.6 % of prefixes in release dumps of 1M–3M routes.
+//!
+//! The walk, likewise, marks no more than its hold can then send in whole
+//! UPDATEs, and waits for the next hold once that is not one more: a prefix
+//! marked in one hold and sent in a later one has its Adj-RIB-Out entry out of
+//! the cache by then (13 % more time building decisions at 3M routes to 8
+//! peers, ADR-068).
+//!
+//! A full queue never ends a session. A peer that stops reading is closed by
+//! the RFC 9687 `SendHoldTimer`, in the session.
+//!
+//! Every producer marks work or starts a walk, then pumps: the coalescing
+//! flush ([`DaemonState::flush_pending`](super::DaemonState::flush_pending)
+//! and `send_decisions`), the initial walk and deferral release
+//! (`dump_family_v4/v6`), export policy changes, and ROUTE-REFRESH.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Mutex;
+use std::time::Instant;
+
+use ironbgp_rib::{AdjRibOut, Route};
+use ironbgp_session::message::{MAX_LEN, UpdateMessage};
+use ironbgp_types::{Nlri, PeerType};
+use tokio::sync::{Notify, mpsc, mpsc::error::TrySendError};
+
+use super::DaemonState;
+use super::outbound_queue::{
+    EndOfRib, FamilyQueue, HoldBudget, HoldUnit, PeerQueue, WALK_RUN, Work, hold_work,
+};
+use crate::outbound::{
+    Grouping, GroupingV4, GroupingV6, OutboundDecision, PackedUpdate, PrefixDecision,
+    PrefixDecisionV6, UPDATE_FIXED_OVERHEAD, UpdatePacker, eor_ipv4, eor_ipv6,
+};
+
+/// How many free slots a wait for room asks for (or half the queue, if that
+/// is fewer), so that each wake-up sends a batch rather than one UPDATE.
+pub(crate) const LOW_WATER: usize = 64;
+
+/// A session whose queue filled with work still owed.
+pub(crate) struct RoomRequest {
+    pub(crate) peer: IpAddr,
+    pub(crate) generation: u64,
+    pub(crate) sender: mpsc::Sender<UpdateMessage>,
+}
+
+impl RoomRequest {
+    /// Resolves once [`LOW_WATER`] slots, or half the queue if that is fewer,
+    /// are free (at once, if they are already), or the session's queue has
+    /// closed. Half, so that a pump refills the queue before it runs dry.
+    /// The slots are released before it returns: they are for the pump.
+    pub(crate) async fn wait(self) -> (IpAddr, u64) {
+        let slots = LOW_WATER.min(self.sender.max_capacity() / 2).max(1);
+        drop(self.sender.reserve_many(slots).await);
+        (self.peer, self.generation)
+    }
+}
+
+/// Room requests, from whichever pump found a queue full (the event loop, or a
+/// management request under the state lock) to the event loop.
+#[derive(Default)]
+pub(crate) struct RoomRequests {
+    wanted: Mutex<Vec<RoomRequest>>,
+    notify: Notify,
+}
+
+impl RoomRequests {
+    fn push(&self, request: RoomRequest) {
+        self.wanted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(request);
+        self.notify.notify_one();
+    }
+
+    /// Every request made since the last call.
+    pub(crate) fn take(&self) -> Vec<RoomRequest> {
+        std::mem::take(
+            &mut *self
+                .wanted
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    /// Resolves when a request may have been made. Holds one wake-up, so a
+    /// request made while nothing waits is not missed.
+    pub(crate) async fn requested(&self) {
+        self.notify.notified().await;
+    }
+}
+
+/// The UPDATE queue a configured peer has before its first session is
+/// Established: closed, so nothing can be queued on it. Each Established
+/// session brings its own (`DaemonState::adopt_update_queue`).
+pub(crate) fn no_session_queue() -> mpsc::Sender<UpdateMessage> {
+    mpsc::channel(1).0
+}
+
+/// The session's queue closed: the session is over.
+struct SessionGone;
+
+/// What one family's pump did.
+#[derive(Default)]
+struct Pumped {
+    /// A route did not fit one UPDATE and was taken out of the Adj-RIB-Out.
+    withheld: bool,
+    /// UPDATEs of prefixes sent (End-of-RIB not counted).
+    sent: usize,
+}
+
+/// Where one pump (one hold, for one session) is with one family's walked
+/// prefixes, for the flush rule (see the module documentation).
+#[derive(Default, Clone, Copy)]
+struct WalkPacking {
+    /// An UPDATE of the family's walked prefixes has gone in this pump.
+    sent: bool,
+    /// The family's walked prefixes are done for this pump: what is left of
+    /// the hold cannot fill an UPDATE of them.
+    done: bool,
+}
+
+/// How a family's decisions are made and packed.
+struct Family<D: OutboundDecision, P> {
+    afi: &'static str,
+    announce: fn(Route<D::Addr>) -> D,
+    withdraw: fn(Nlri<D::Addr>) -> D,
+    pack: P,
+    end_of_rib: fn() -> UpdateMessage,
+}
+
+/// How one turn of a pump ended.
+enum Turn {
+    /// Something was sent, or a walk advanced: go round again.
+    More,
+    /// Nothing more for now: no room, the hold's budget spent, or no work.
+    Stop,
+    Gone,
+}
+
+impl DaemonState {
+    /// Starts the outbound state of `peer_ip`'s newly Established session,
+    /// dropping any left from an earlier one.
+    pub(super) fn start_peer_queue(&mut self, peer_ip: IpAddr) {
+        self.outbound_generation += 1;
+        let mut queue = PeerQueue::new(self.outbound_generation, Instant::now());
+        // ADR-062: End-of-RIB waits for `CompleteReplay` on every session
+        // that starts before it, the timeout's included.
+        let awaiting_replay = self.startup_gate.withholds_end_of_rib();
+        queue.v4.awaiting_replay = awaiting_replay;
+        queue.v6.awaiting_replay = awaiting_replay;
+        self.outbound.insert(peer_ip, queue);
+        crate::metrics::clear_outbound(peer_ip);
+    }
+
+    /// The controller has declared its replay complete (ADR-062): every
+    /// End-of-RIB that was withheld goes once what its initial walk marked,
+    /// and every change accepted before this call, has been sent; sessions
+    /// established from now on are not held back.
+    ///
+    /// What the coalescing buffers hold is marked first, so the barrier
+    /// covers it. A route held back by MRAI (RFC 4271 §9.2.1.1) needs no
+    /// barrier: it is held only when the same destination was announced to
+    /// the session less than an interval ago, so the peer already holds it
+    /// from this session (not stale), or that announcement is itself pending
+    /// before the barrier.
+    pub(super) fn release_end_of_rib(&mut self) {
+        debug_assert!(!self.startup_gate.withholds_end_of_rib());
+        let peers: Vec<IpAddr> = self.outbound.keys().copied().collect();
+        for peer in peers {
+            self.mark_buffered(peer);
+            if let Some(queue) = self.outbound.get_mut(&peer) {
+                queue.v4.release_end_of_rib();
+                queue.v6.release_end_of_rib();
+            }
+        }
+        self.pump_all();
+    }
+
+    /// Drops the outbound state of `peer_ip`'s session, which has ended. It
+    /// can hold an entry for every prefix of the table, so it is freed off
+    /// the lock.
+    pub(super) fn end_peer_queue(&mut self, peer_ip: IpAddr) {
+        if let Some(queue) = self.outbound.remove(&peer_ip) {
+            super::peering::retire_off_lock(queue);
+            crate::metrics::clear_outbound(peer_ip);
+        }
+    }
+
+    /// The outbound state of `peer_ip`'s Established session, or `None` if it
+    /// has none (not Established, or its queue closed). Made on first use for
+    /// a session registered without [`on_established`](Self::on_established),
+    /// as some tests do.
+    pub(super) fn peer_queue(&mut self, peer_ip: IpAddr) -> Option<&mut PeerQueue> {
+        if !self.outbound.contains_key(&peer_ip) {
+            if !self.rib.peer_types.contains_key(&peer_ip)
+                || !self.update_senders.contains_key(&peer_ip)
+            {
+                return None;
+            }
+            self.start_peer_queue(peer_ip);
+        }
+        self.outbound.get_mut(&peer_ip).filter(|q| !q.closed)
+    }
+
+    /// Marks what `peer_ip`'s coalescing buffers hold as owed to its session.
+    /// The decisions have already been applied to the peer's Adj-RIB-Out;
+    /// only their prefixes matter here. Called by the pump before anything
+    /// else, so the walk's cursor has not moved since they were made.
+    fn mark_buffered(&mut self, peer_ip: IpAddr) {
+        let decisions = self.pending_decisions.remove(&peer_ip).unwrap_or_default();
+        let decisions_v6 = self
+            .pending_decisions_v6
+            .remove(&peer_ip)
+            .unwrap_or_default();
+        if decisions.is_empty() && decisions_v6.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let Some(queue) = self.peer_queue(peer_ip) else {
+            return;
+        };
+        queue.v4.changes.begin_batch(now);
+        for nlri in decisions.iter().filter_map(OutboundDecision::nlri) {
+            queue.v4.mark_change(nlri);
+        }
+        queue.v6.changes.begin_batch(now);
+        for nlri in decisions_v6.iter().filter_map(OutboundDecision::nlri) {
+            queue.v6.mark_change(nlri);
+        }
+    }
+
+    /// A single change through the management API (`OriginateRoute`,
+    /// `WithdrawOriginatedRoute`) to `nlris`: whatever each session still
+    /// owes for them goes ahead of the later changes already pending there,
+    /// such as the rest of a large batch (ADR-082). Called in the hold that
+    /// made the change, after its decisions were buffered, so marking the
+    /// buffers here is what the next pump would have done first.
+    pub(crate) fn put_single_change_ahead(
+        &mut self,
+        nlris: &[Nlri<Ipv4Addr>],
+        nlris_v6: &[Nlri<Ipv6Addr>],
+    ) {
+        let peers: Vec<IpAddr> = self.outbound.keys().copied().collect();
+        for peer_ip in peers {
+            self.mark_buffered(peer_ip);
+            let Some(queue) = self.outbound.get_mut(&peer_ip) else {
+                continue;
+            };
+            for nlri in nlris {
+                queue.v4.put_change_ahead(*nlri);
+            }
+            for nlri in nlris_v6 {
+                queue.v6.put_change_ahead(*nlri);
+            }
+        }
+    }
+
+    /// Whether any session has work owed.
+    pub(crate) fn has_outbound_work(&self) -> bool {
+        self.outbound.values().any(PeerQueue::has_work)
+    }
+
+    /// Pumps every session with work owed, within one hold's budget: the
+    /// heartbeat's fallback for a wake-up that never came. A session the
+    /// budget does not reach is given a turn of its own.
+    pub(crate) fn pump_all(&mut self) {
+        let peers: Vec<IpAddr> = self
+            .outbound
+            .iter()
+            .filter(|(_, q)| q.has_work())
+            .map(|(&peer, _)| peer)
+            .collect();
+        let mut budget = HoldBudget::new(self.hold_limits);
+        for peer in peers {
+            if budget.spent() {
+                self.ask_for_turn(peer, false);
+            } else {
+                self.pump_peer_within(peer, &mut budget);
+            }
+        }
+    }
+
+    /// Marks the decisions buffered for each of `peers` and pumps them within
+    /// one hold's budget between them: an event batch's flush. A session the
+    /// budget does not reach is given a turn of its own; so a flush pumps for
+    /// one budget, not one per session (ADR-071). Marking is not paced: it is
+    /// one entry per decision the batch made, which its events bound.
+    pub(crate) fn pump_buffered(&mut self, peers: impl IntoIterator<Item = IpAddr>) {
+        let mut budget = HoldBudget::new(self.hold_limits);
+        for peer in peers {
+            self.mark_buffered(peer);
+            #[cfg(test)]
+            let shared = !super::mutants::active(super::mutants::Mutant::FlushBudgetPerPeer);
+            #[cfg(not(test))]
+            let shared = true;
+            if !shared {
+                budget = HoldBudget::new(self.hold_limits);
+            }
+            if budget.spent() {
+                self.ask_for_turn(peer, false);
+            } else {
+                self.pump_peer_within(peer, &mut budget);
+            }
+        }
+    }
+
+    /// The wait for room in `peer_ip`'s queue, made for session `generation`,
+    /// is over. Ignored if that session has since ended: the session now
+    /// Established has its own state and its own waits.
+    pub(crate) fn on_room(&mut self, peer_ip: IpAddr, generation: u64) {
+        match self.outbound.get_mut(&peer_ip) {
+            Some(queue) if queue.generation == generation => {
+                queue.waiting = false;
+                self.pump_peer(peer_ip);
+            }
+            _ => {}
+        }
+    }
+
+    /// Publishes every session's pending counts, oldest pending age and walk
+    /// progress.
+    pub(crate) fn publish_outbound_metrics(&mut self) {
+        let now = Instant::now();
+        let tables = (self.rib.loc_rib.best_len(), self.rib.loc_rib_v6.best_len());
+        for (&peer, queue) in &mut self.outbound {
+            publish(peer, queue, tables, now);
+        }
+    }
+
+    /// Sends `peer_ip` as much of what it is owed as its queue has room for,
+    /// within one hold's budget. See the module documentation.
+    pub(crate) fn pump_peer(&mut self, peer_ip: IpAddr) {
+        let mut budget = HoldBudget::new(self.hold_limits);
+        self.pump_peer_within(peer_ip, &mut budget);
+    }
+
+    /// [`pump_peer`](Self::pump_peer), within what is left of `budget`.
+    pub(crate) fn pump_peer_within(&mut self, peer_ip: IpAddr, budget: &mut HoldBudget) {
+        self.mark_buffered(peer_ip);
+        let Some(sender) = self.update_senders.get(&peer_ip).cloned() else {
+            return;
+        };
+        if !self.outbound.get(&peer_ip).is_some_and(PeerQueue::has_work) {
+            return;
+        }
+        // Until a full UPDATE has gone, the session's windows are sized for
+        // what fits in one at the longest NLRI: never more than the truth
+        // for the shortest attributes, so a window of that many is not cut
+        // into a full UPDATE and an almost full one that waits.
+        let max_len = self
+            .negotiated_max_len
+            .get(&peer_ip)
+            .copied()
+            .unwrap_or(MAX_LEN);
+        if let Some(queue) = self.outbound.get_mut(&peer_ip) {
+            let room_for_nlri = max_len.saturating_sub(UPDATE_FIXED_OVERHEAD);
+            for (per_update, longest_nlri) in [
+                (&mut queue.v4.prefixes_per_update, 5),
+                (&mut queue.v6.prefixes_per_update, 17),
+            ] {
+                if *per_update == 0 {
+                    *per_update = (room_for_nlri / longest_nlri).max(1);
+                }
+            }
+        }
+        let mut room = sender.capacity();
+        let mut withheld = false;
+        let mut walked = false;
+        let mut packing = [WalkPacking::default(); 2];
+        let gone = loop {
+            match self.pump_turn(
+                peer_ip,
+                &sender,
+                &mut room,
+                budget,
+                &mut withheld,
+                &mut walked,
+                &mut packing,
+            ) {
+                Turn::More => {}
+                Turn::Stop => break false,
+                Turn::Gone => break true,
+            }
+        };
+
+        let tables = (self.rib.loc_rib.best_len(), self.rib.loc_rib_v6.best_len());
+        let Some(queue) = self.outbound.get_mut(&peer_ip) else {
+            return;
+        };
+        if gone {
+            // Its `Terminated` is on the way; the next session starts over.
+            queue.close();
+        } else if queue.has_work() && !queue.waiting {
+            if room == 0 {
+                crate::metrics::on_outbound_queue_full(peer_ip);
+            }
+            self.ask_for_turn(peer_ip, true);
+        }
+        if let Some(queue) = self.outbound.get_mut(&peer_ip) {
+            publish(peer_ip, queue, tables, Instant::now());
+        }
+        if withheld || walked {
+            self.sync_advertised(peer_ip);
+        }
+    }
+
+    /// Asks the event loop to pump `peer_ip` again once its queue has room
+    /// (at once, if it has already), unless a wait is registered.
+    fn ask_for_turn(&mut self, peer_ip: IpAddr, known_to_have_work: bool) {
+        let (Some(queue), Some(sender)) = (
+            self.outbound.get_mut(&peer_ip),
+            self.update_senders.get(&peer_ip),
+        ) else {
+            return;
+        };
+        if queue.waiting || !(known_to_have_work || queue.has_work()) {
+            return;
+        }
+        queue.waiting = true;
+        self.room.push(RoomRequest {
+            peer: peer_ip,
+            generation: queue.generation,
+            sender: sender.clone(),
+        });
+    }
+
+    /// One turn of the pump: each End-of-RIB that is ready; walk steps, to
+    /// keep enough pending for the room there is, unless a later-change turn
+    /// is owed; then one share of the session's queue for walked prefixes or
+    /// for later changes.
+    #[allow(clippy::too_many_arguments)]
+    fn pump_turn(
+        &mut self,
+        peer_ip: IpAddr,
+        sender: &mpsc::Sender<UpdateMessage>,
+        room: &mut usize,
+        budget: &mut HoldBudget,
+        withheld: &mut bool,
+        walked: &mut bool,
+        packing: &mut [WalkPacking; 2],
+    ) -> Turn {
+        // RFC 4724 §4: an End-of-RIB whose initial update is out goes before
+        // anything else (a limit of 0 sends only that).
+        for v6 in [false, true] {
+            match self.pump_family(peer_ip, v6, sender, room, budget, Work::Walk, 0, packing) {
+                Ok(pumped) => *withheld |= pumped.withheld,
+                Err(SessionGone) => return Turn::Gone,
+            }
+        }
+        if *room == 0 || budget.spent() {
+            return Turn::Stop;
+        }
+
+        // A later-change turn that is owed during a walk (the walks have had
+        // their run) goes before the walks are stepped.
+        let later_owed = self.outbound.get(&peer_ip).is_some_and(|queue| {
+            (queue.v4.walk.is_some() || queue.v6.walk.is_some())
+                && (queue.v4.has(Work::Later) || queue.v6.has(Work::Later))
+                && queue.walk_run >= WALK_RUN
+        });
+        // Starved: a step that spends the hold leaves nothing for sending.
+        #[cfg(test)]
+        let starved = super::mutants::active(super::mutants::Mutant::WalkStepsStarveSending);
+        #[cfg(not(test))]
+        let starved = false;
+        let later_owed = later_owed && !starved;
+
+        // Keep each walk's pending prefixes up to what its next share of the
+        // room can carry.
+        let mut stepped_any = false;
+        for v6 in [false, true] {
+            if later_owed {
+                break;
+            }
+            let Some(queue) = self.outbound.get(&peer_ip) else {
+                return Turn::Stop;
+            };
+            let (walking, pending, per_update, fills) = if v6 {
+                let f = &queue.v6;
+                let fills = f.walk_feeds_window();
+                (
+                    f.walk.is_some(),
+                    f.walked.len(),
+                    f.prefixes_per_update,
+                    fills,
+                )
+            } else {
+                let f = &queue.v4;
+                let fills = f.walk_feeds_window();
+                (
+                    f.walk.is_some(),
+                    f.walked.len(),
+                    f.prefixes_per_update,
+                    fills,
+                )
+            };
+            // One share's worth: the walk's next turn, not the whole room,
+            // so that a hold spends its budget sending as well as walking,
+            // and later changes get their turn in it.
+            let mut want = (*room).min(WALK_RUN).saturating_mul(per_update).max(1);
+            // Under the flush rule, no more than this hold can send in whole
+            // UPDATEs: `s` sent after `s - pending` visited fits the hold's
+            // `left` units when `s <= (left + pending) / 2`. What is marked
+            // past that waits for the next hold, its Adj-RIB-Out entries no
+            // longer in the cache, and every decision built from a cold entry
+            // costs more: measured at 3M routes to 8 peers, 13 % more time
+            // building decisions (ADR-068).
+            #[cfg(test)]
+            let fills =
+                fills && !super::mutants::active(super::mutants::Mutant::WalkPastWholeUpdates);
+            if fills && per_update > 0 && !flush_every_update() {
+                let whole = (budget.left().saturating_add(pending) / 2) / per_update * per_update;
+                if whole > pending {
+                    want = want.min(whole);
+                } else if packing[usize::from(v6)].sent {
+                    // This hold cannot send another whole UPDATE after
+                    // walking, and has sent one: the walk waits for the next.
+                    // (Before it has sent one the walk steps as usual, so a
+                    // hold always makes progress, whatever the UPDATE size.)
+                    want = 0;
+                }
+            }
+            if !walking || pending >= want || packing[usize::from(v6)].done {
+                continue;
+            }
+            // With anything pending to send, the step gets half of what is
+            // left of the hold, so that this turn still sends: a step that
+            // visits only prefixes it need not send would otherwise spend
+            // every hold until the walk ends, and what is pending would wait.
+            // (Not walked prefixes the flush rule has done with for this
+            // pump: they wait for the next.)
+            let sendable = self.outbound.get(&peer_ip).is_some_and(|q| {
+                (q.v4.has(Work::Walk) && !packing[0].done)
+                    || (q.v6.has(Work::Walk) && !packing[1].done)
+                    || q.v4.has(Work::Later)
+                    || q.v6.has(Work::Later)
+            });
+            let mut part = if sendable && !starved {
+                Some(budget.half())
+            } else {
+                None
+            };
+            let taken = part.as_ref().map_or(0, HoldBudget::left);
+            let step_budget = part.as_mut().unwrap_or(budget);
+            let stepped = if v6 {
+                self.walk_step_v6(peer_ip, want, step_budget)
+            } else {
+                self.walk_step_v4(peer_ip, want, step_budget)
+            };
+            if let Some(part) = &part {
+                budget.absorb(part, taken);
+            }
+            *walked |= stepped.visited > 0;
+            stepped_any |= stepped.visited > 0;
+            if stepped.finished {
+                // Its End-of-RIB, if it was the initial walk, goes first.
+                return Turn::More;
+            }
+            if budget.spent() {
+                return Turn::Stop;
+            }
+        }
+
+        let Some(queue) = self.outbound.get_mut(&peer_ip) else {
+            return Turn::Stop;
+        };
+        // What can be sent now, not what is pending: walked prefixes that
+        // must wait for End-of-RIB are not walk work yet. Choosing walk work
+        // for them would send nothing, and the turn would end with the later
+        // changes End-of-RIB waits for still unsent, every turn (ADR-062).
+        // Walked prefixes the flush rule is done with for this pump are not
+        // walk work now, so later changes are not kept waiting behind them.
+        let walk = (queue.v4.can_send(Work::Walk) && !packing[0].done)
+            || (queue.v6.can_send(Work::Walk) && !packing[1].done);
+        let later = queue.v4.can_send(Work::Later) || queue.v6.can_send(Work::Later);
+        if !later {
+            queue.walk_run = WALK_RUN;
+        }
+        let (work, limit) = match (walk, later) {
+            (false, false) => {
+                // A walk that has just marked nothing it can send yet goes
+                // round again; one that has visited the whole table has
+                // ended, and one not stepped this turn waits for the next
+                // pump.
+                let walking = queue.v4.walk.is_some() || queue.v6.walk.is_some();
+                return if walking && stepped_any {
+                    Turn::More
+                } else {
+                    Turn::Stop
+                };
+            }
+            (true, false) => (Work::Walk, usize::MAX),
+            // An owed turn, taken before the walks were stepped: one
+            // UPDATE, as below, so that the families keep taking turns.
+            (false, true) if later_owed => (Work::Later, 1),
+            (false, true) => (Work::Later, usize::MAX),
+            (true, true) if queue.walk_run < WALK_RUN => (Work::Walk, WALK_RUN - queue.walk_run),
+            (true, true) => (Work::Later, 1),
+        };
+        let first_v6 = queue.v6_first(work);
+        let mut sent = 0;
+        let mut last_v6 = None;
+        let done_before = packing.map(|p| p.done);
+        for v6 in [first_v6, !first_v6] {
+            if sent >= limit || *room == 0 || budget.spent() {
+                break;
+            }
+            match self.pump_family(
+                peer_ip,
+                v6,
+                sender,
+                room,
+                budget,
+                work,
+                limit - sent,
+                packing,
+            ) {
+                Ok(pumped) => {
+                    *withheld |= pumped.withheld;
+                    if pumped.sent > 0 {
+                        sent += pumped.sent;
+                        last_v6 = Some(v6);
+                    }
+                }
+                Err(SessionGone) => return Turn::Gone,
+            }
+        }
+        if let Some(queue) = self.outbound.get_mut(&peer_ip) {
+            queue.next_first(work, last_v6);
+            queue.walk_run = match work {
+                Work::Walk => queue.walk_run.saturating_add(sent),
+                Work::Later => 0,
+            };
+        }
+        // A family the flush rule has just done with goes round once more,
+        // so that later changes still get this pump.
+        let newly_done = packing.map(|p| p.done) != done_before;
+        if sent == 0 && !newly_done {
+            Turn::Stop
+        } else {
+            Turn::More
+        }
+    }
+
+    /// Sends up to `limit` UPDATEs of one family's `work` (see
+    /// [`pump_family`]).
+    #[allow(clippy::too_many_arguments)]
+    fn pump_family(
+        &mut self,
+        peer_ip: IpAddr,
+        v6: bool,
+        sender: &mpsc::Sender<UpdateMessage>,
+        room: &mut usize,
+        budget: &mut HoldBudget,
+        work: Work,
+        limit: usize,
+        packing: &mut [WalkPacking; 2],
+    ) -> Result<Pumped, SessionGone> {
+        let peer_type = self
+            .rib
+            .peer_types
+            .get(&peer_ip)
+            .copied()
+            .unwrap_or(PeerType::External);
+        let max_len = self
+            .negotiated_max_len
+            .get(&peer_ip)
+            .copied()
+            .unwrap_or(MAX_LEN);
+        let four_byte = self.four_byte_peers.contains(&peer_ip);
+        let Some(queue) = self.outbound.get_mut(&peer_ip) else {
+            return Ok(Pumped::default());
+        };
+        let established_at = queue.established_at;
+        let packing = &mut packing[usize::from(v6)];
+        if v6 {
+            let Some(adj) = self.adj_ribs_out_v6.get_mut(&peer_ip) else {
+                return Ok(Pumped::default());
+            };
+            let family = Family::<PrefixDecisionV6, _> {
+                afi: "ipv6",
+                announce: PrefixDecisionV6::Announce,
+                withdraw: PrefixDecisionV6::Withdraw,
+                pack: || GroupingV6::new(peer_ip, max_len, peer_type, four_byte),
+                end_of_rib: eor_ipv6,
+            };
+            pump_family(
+                peer_ip,
+                &family,
+                &mut queue.v6,
+                adj,
+                sender,
+                room,
+                budget,
+                established_at,
+                work,
+                limit,
+                packing,
+            )
+        } else {
+            let Some(adj) = self.adj_ribs_out.get_mut(&peer_ip) else {
+                return Ok(Pumped::default());
+            };
+            let family = Family::<PrefixDecision, _> {
+                afi: "ipv4",
+                announce: PrefixDecision::Announce,
+                withdraw: PrefixDecision::Withdraw,
+                pack: || GroupingV4::new(peer_ip, max_len, peer_type, four_byte),
+                end_of_rib: eor_ipv4,
+            };
+            pump_family(
+                peer_ip,
+                &family,
+                &mut queue.v4,
+                adj,
+                sender,
+                room,
+                budget,
+                established_at,
+                work,
+                limit,
+                packing,
+            )
+        }
+    }
+}
+
+/// Sends up to `limit` UPDATEs of one family's `work`, while there is `room`
+/// and `budget`, building them from the Adj-RIB-Out at that moment. Before
+/// each, if the family's initial update is out, its End-of-RIB (not counted
+/// in `limit`, nor in `budget`): RFC 4724 §4, "The End-of-RIB marker MUST be
+/// sent ... once it completes the initial routing update". So it follows the
+/// last UPDATE of the initial walk at once, ahead of the family's later
+/// changes.
+///
+/// Each decision is built and grouped in one paced step, so a reading of the
+/// clock covers both (ADR-068); the UPDATEs are then taken one at a time.
+/// Walked prefixes follow the flush rule (module documentation).
+#[allow(clippy::too_many_arguments)]
+fn pump_family<D, G, Gr, P>(
+    peer_ip: IpAddr,
+    family: &Family<D, P>,
+    queue: &mut FamilyQueue<D::Addr>,
+    adj: &mut AdjRibOut<D::Addr>,
+    sender: &mpsc::Sender<UpdateMessage>,
+    room: &mut usize,
+    budget: &mut HoldBudget,
+    established_at: Instant,
+    work: Work,
+    limit: usize,
+    packing: &mut WalkPacking,
+) -> Result<Pumped, SessionGone>
+where
+    D: OutboundDecision,
+    Gr: Grouping<Decision = D, Group = G>,
+    P: Fn() -> Gr,
+    UpdatePacker<D, G>: Iterator<Item = PackedUpdate<D::Addr>>,
+{
+    let mut pumped = Pumped::default();
+    // The most prefixes a full UPDATE carried: the next windows' unit; and
+    // every prefix sent, for the density when none was full.
+    let mut most_full = 0_usize;
+    let mut prefixes = 0_usize;
+    // Enough prefixes to fill what may be sent at the last pump's packing
+    // density, doubled each time a window leaves room: the prefixes left
+    // unsent in a window are at most what was sent, so the work stays
+    // proportional to what goes out. Never more than the hold has left.
+    let mut window = limit
+        .min(*room)
+        .saturating_mul(queue.prefixes_per_update)
+        .max(1);
+    while *room > 0 {
+        // RFC 4724 §2, §4: once, as soon as the initial update is out.
+        if queue.end_of_rib_ready() {
+            match sender.try_send((family.end_of_rib)()) {
+                Ok(()) => {
+                    *room -= 1;
+                    queue.end_of_rib = EndOfRib::Sent;
+                    crate::metrics::on_initial_export_complete(
+                        peer_ip,
+                        family.afi,
+                        established_at.elapsed(),
+                    );
+                }
+                Err(TrySendError::Full(_)) => *room = 0,
+                Err(TrySendError::Closed(_)) => return Err(SessionGone),
+            }
+            continue;
+        }
+        if pumped.sent >= limit || budget.spent() {
+            break;
+        }
+        // The flush rule applies to walked prefixes while what the walk marks
+        // next can join them; never to later changes.
+        let fill = work == Work::Walk && queue.walk_feeds_window() && !flush_every_update();
+        if fill && packing.done {
+            break;
+        }
+        let mut n = window.min(budget.left()).max(1);
+        if fill {
+            // Whole UPDATEs' worth, at the last full UPDATE's size. Less
+            // than one, of what the hold can take or of what is pending, is
+            // left to the next pump, once this one has sent an UPDATE of
+            // walked prefixes (so every pump sends one).
+            let unit = queue.prefixes_per_update;
+            if packing.sent && n.min(queue.walked.len()) < unit {
+                packing.done = true;
+                break;
+            }
+            if n >= unit {
+                n -= n % unit;
+            }
+        }
+        // Read one pending prefix at a time inside the paced loop below: each
+        // is a lookup in a table-sized set, a cache miss at 1M prefixes, so a
+        // window read whole before the first clock reading ran unpaced
+        // (ADR-068).
+        let mut batch = queue.pending_of(work).take(n).peekable();
+        if batch.peek().is_none() {
+            break;
+        }
+        #[cfg(test)]
+        let timed = !super::mutants::active(super::mutants::Mutant::DecisionsUntimed);
+        #[cfg(not(test))]
+        let timed = true;
+        #[cfg(test)]
+        let unpaced = super::mutants::active(super::mutants::Mutant::GroupingUnpaced);
+        #[cfg(not(test))]
+        let unpaced = false;
+        let mut grouping = (family.pack)();
+        let mut ungrouped = Vec::new();
+        // The oldest pending prefix of the window with something to send:
+        // the flush rule never holds it back.
+        let mut oldest = None;
+        let mut built = 0_usize;
+        let mut never_held = Vec::new();
+        for (nlri, entry) in batch {
+            // Building a decision (a lookup in a table-sized Adj-RIB-Out and
+            // a route copy) and grouping it (encoding its attributes) is
+            // most of an UPDATE's cost, so each is one unit of the hold's
+            // work: what is left of the window stays pending for the next
+            // hold.
+            if timed && built > 0 && budget.pace(1) {
+                break;
+            }
+            let decision = match adj.get(&nlri) {
+                Some(route) => (family.announce)(route.clone()),
+                None if entry.was_advertised => (family.withdraw)(nlri),
+                // Never held, and not to be: nothing to say.
+                None => {
+                    never_held.push(nlri);
+                    budget.spend(1);
+                    continue;
+                }
+            };
+            hold_work(HoldUnit::Decided, 1);
+            oldest.get_or_insert(nlri);
+            built += 1;
+            if unpaced {
+                ungrouped.push(decision);
+            } else {
+                hold_work(HoldUnit::Grouped, 1);
+                grouping.push(decision);
+            }
+        }
+        for nlri in &never_held {
+            queue.remove(nlri);
+        }
+        for decision in ungrouped {
+            hold_work(HoldUnit::Grouped, 1);
+            grouping.push(decision);
+        }
+        let mut held_back = false;
+        if built > 0 {
+            let mut packer = grouping.finish();
+            while let Some(PackedUpdate {
+                message,
+                prefixes: carried,
+                open,
+            }) = packer.next()
+            {
+                // The flush rule: the window's last UPDATE, with room for
+                // more, waits at the front of `walked` for the prefixes the
+                // walk marks next, unless it carries the oldest. An earlier
+                // UPDATE carried that, so this window has sent one; the turn
+                // ends, and the next steps the walk before it packs again.
+                if fill
+                    && open
+                    && packer.is_done()
+                    && oldest.is_some_and(|oldest| !carried.contains(&oldest))
+                {
+                    #[cfg(test)]
+                    if super::mutants::active(super::mutants::Mutant::HeldBackLost) {
+                        for nlri in &carried {
+                            queue.remove(nlri);
+                        }
+                    }
+                    #[cfg(test)]
+                    super::outbound_queue::hold_trace::held_back(carried.len());
+                    held_back = true;
+                    break;
+                }
+                // RFC 4724 §4: End-of-RIB, once ready, is the next UPDATE
+                // (the loop above sends it before anything else).
+                #[cfg(test)]
+                if queue.end_of_rib_ready() {
+                    queue.end_of_rib_overtaken = true;
+                }
+                hold_work(HoldUnit::Sent, 1);
+                match sender.try_send(message) {
+                    Ok(()) => {
+                        for nlri in &carried {
+                            queue.remove(nlri);
+                        }
+                        *room -= 1;
+                        pumped.sent += 1;
+                        prefixes += carried.len();
+                        if !open {
+                            most_full = most_full.max(carried.len());
+                        }
+                        if work == Work::Walk {
+                            packing.sent = true;
+                        }
+                        budget.spend(carried.len());
+                        crate::metrics::on_update_sent(peer_ip);
+                    }
+                    // Room was taken since it was counted (a wait for room
+                    // holds slots while it gathers them).
+                    Err(TrySendError::Full(_)) => *room = 0,
+                    Err(TrySendError::Closed(_)) => return Err(SessionGone),
+                }
+                if *room == 0 || pumped.sent >= limit || budget.spent() {
+                    break;
+                }
+            }
+            // RFC 4271 §9.2, RFC 8654 §4: a route too large for one UPDATE is
+            // not advertised. Out of the Adj-RIB-Out, so the prefix (still
+            // pending unless its withdrawal went out) is withdrawn if the peer
+            // holds it, or dropped.
+            for nlri in packer.into_withheld().0 {
+                adj.withdraw(&nlri);
+                pumped.withheld = true;
+            }
+        }
+        if held_back {
+            break;
+        }
+        window = window.saturating_mul(2);
+    }
+    // With no full UPDATE of walked prefixes (every route its own
+    // attributes), what was sent is the best guess there is. Not from later
+    // changes alone: each goes as it comes, in an UPDATE of its own, and says
+    // nothing of how many fit.
+    if most_full > 0 {
+        queue.prefixes_per_update = most_full;
+    } else if work == Work::Walk
+        && let Some(density) = prefixes.checked_div(pumped.sent)
+    {
+        queue.prefixes_per_update = density.max(1);
+    }
+
+    Ok(pumped)
+}
+
+/// `Mutant::OpenUpdatesFlushed` (test builds only): no flush rule.
+fn flush_every_update() -> bool {
+    #[cfg(test)]
+    return super::mutants::active(super::mutants::Mutant::OpenUpdatesFlushed);
+    #[cfg(not(test))]
+    false
+}
+
+/// Publishes `queue`'s pending counts, oldest pending age and walk progress.
+/// `tables` is the size of each family's Loc-RIB, from which what a walk has
+/// left is estimated.
+fn publish(peer: IpAddr, queue: &mut PeerQueue, tables: (usize, usize), now: Instant) {
+    let age = |at: Option<Instant>| at.map_or(0.0, |at| now.duration_since(at).as_secs_f64());
+    let oldest = |a: Option<Instant>, b: Option<Instant>| match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    let v4_age = age(oldest(
+        queue.v4.walked.oldest_marked_at(),
+        queue.v4.changes.oldest_marked_at(),
+    ));
+    let v6_age = age(oldest(
+        queue.v6.walked.oldest_marked_at(),
+        queue.v6.changes.oldest_marked_at(),
+    ));
+    crate::metrics::set_outbound_pending(peer, "ipv4", queue.v4.pending(), v4_age);
+    crate::metrics::set_outbound_pending(peer, "ipv6", queue.v6.pending(), v6_age);
+    let (walked, left) = progress(queue.v4.walk, tables.0);
+    crate::metrics::set_outbound_walk(peer, "ipv4", walked, left);
+    let (walked, left) = progress(queue.v6.walk, tables.1);
+    crate::metrics::set_outbound_walk(peer, "ipv6", walked, left);
+}
+
+/// Prefixes a walk has visited and, estimated from the size of the table
+/// now, has left (both 0 with no walk).
+fn progress<A: ironbgp_types::IpAddress>(
+    walk: Option<super::outbound_queue::TableWalk<A>>,
+    table: usize,
+) -> (usize, usize) {
+    walk.map_or((0, 0), |w| (w.walked, table.saturating_sub(w.walked)))
+}

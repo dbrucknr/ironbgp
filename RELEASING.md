@@ -17,7 +17,7 @@ That's it. GitHub Actions handles everything else automatically.
 Pushing a `v*.*.*` tag triggers two jobs in `.github/workflows/publish.yml`:
 
 **`publish` job** (also runs on every main push)
-- Builds the `pathvectord` Docker image
+- Builds the `ironbgpd` Docker image
 - Pushes it to `ghcr.io/dbrucknr/pathvector` with tags `:v0.1.0`, `:v0.1`, and `:sha-<short>`
 
 **`release` job** (tag pushes only)
@@ -25,12 +25,12 @@ Pushing a `v*.*.*` tag triggers two jobs in `.github/workflows/publish.yml`:
 
   | Archive | What it is |
   |---|---|
-  | `pathvectord-v0.1.0-x86_64-unknown-linux-musl.tar.gz` | Daemon, Linux x86_64, fully static |
-  | `pathvectord-v0.1.0-aarch64-unknown-linux-musl.tar.gz` | Daemon, Linux arm64, fully static |
-  | `pathvector-v0.1.0-x86_64-unknown-linux-musl.tar.gz` | CLI, Linux x86_64, fully static |
-  | `pathvector-v0.1.0-aarch64-unknown-linux-musl.tar.gz` | CLI, Linux arm64, fully static |
-  | `pathvector-v0.1.0-aarch64-apple-darwin.tar.gz` | CLI, macOS Apple Silicon |
-  | `pathvector-v0.1.0-x86_64-apple-darwin.tar.gz` | CLI, macOS Intel |
+  | `ironbgpd-v0.1.0-x86_64-unknown-linux-musl.tar.gz` | Daemon, Linux x86_64, fully static |
+  | `ironbgpd-v0.1.0-aarch64-unknown-linux-musl.tar.gz` | Daemon, Linux arm64, fully static |
+  | `ironbgp-v0.1.0-x86_64-unknown-linux-musl.tar.gz` | CLI, Linux x86_64, fully static |
+  | `ironbgp-v0.1.0-aarch64-unknown-linux-musl.tar.gz` | CLI, Linux arm64, fully static |
+  | `ironbgp-v0.1.0-aarch64-apple-darwin.tar.gz` | CLI, macOS Apple Silicon |
+  | `ironbgp-v0.1.0-x86_64-apple-darwin.tar.gz` | CLI, macOS Intel |
 
 - Creates a GitHub Release at `github.com/dbrucknr/ironbgp/releases/tag/v0.1.0`
 - Attaches all 6 archives as downloadable assets
@@ -85,10 +85,10 @@ The existing GitHub Release (if partially created) will be overwritten.
 
 ```bash
 # On a Linux x86_64 server:
-curl -L https://github.com/dbrucknr/ironbgp/releases/latest/download/pathvectord-v0.1.0-x86_64-unknown-linux-musl.tar.gz \
+curl -L https://github.com/dbrucknr/ironbgp/releases/latest/download/ironbgpd-v0.1.0-x86_64-unknown-linux-musl.tar.gz \
   | tar xz
-sudo mv pathvectord /usr/local/bin/
+sudo mv ironbgpd /usr/local/bin/
 
 # Verify:
-pathvectord --version
+ironbgpd --version
 ```

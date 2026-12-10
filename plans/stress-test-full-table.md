@@ -11,11 +11,11 @@ numbers measured against a buggy implementation are noise.
 
 ### Stage 1 — Synthetic load via gRPC (no Docker, runnable today)
 
-Drive `originate_route` at scale through `PathvectorClient` to shake out panics,
+Drive `originate_route` at scale through `IronbgpClient` to shake out panics,
 OOMs, and incorrect best-path results before touching real BGP wire traffic.
 
 **Target sizes:** 10k → 100k → 500k prefixes  
-**Metric:** does pathvectord stay up, memory stable, route count matches injected count?
+**Metric:** does ironbgpd stay up, memory stable, route count matches injected count?
 
 Open questions to resolve here:
 - **`list_routes` hits the 4 MB gRPC message limit at ~26k routes** (confirmed
@@ -43,9 +43,9 @@ diversity, communities, AGGREGATOR attributes, and malformed-but-tolerated paths
 
 **Docker composition:**
 ```
-exabgp  ──BGP──►  pathvectord
+exabgp  ──BGP──►  ironbgpd
 ```
-Poll pathvectord gRPC until prefix count stabilises (no change for 5s).
+Poll ironbgpd gRPC until prefix count stabilises (no change for 5s).
 
 **Metrics:**
 - Time to convergence (session Established → RIB stable)
@@ -136,27 +136,27 @@ is primarily route attribute storage — full clones per route vs GoBGP's intern
 
 ## Stage 1b — GoBGP 1:1 comparison (2026-06-17, M2 Max, release binary)
 
-Same harness, same batch size (500), same host.  GoBGP 4.5.0 vs pathvectord.
+Same harness, same batch size (500), same host.  GoBGP 4.5.0 vs ironbgpd.
 Route injection via each daemon's native gRPC API: `AddPathStream` (GoBGP) vs
-`originate_routes` (pathvectord).
+`originate_routes` (ironbgpd).
 
 ### Convergence time
 
-| Phase | pathvectord | GoBGP 4.5.0 | Ratio (pv/go) |
+| Phase | ironbgpd | GoBGP 4.5.0 | Ratio (pv/go) |
 |---|---|---|---|
 | 10k  | 0.03 s | 0.05 s | 0.48× |
 | 100k | 0.21 s | 0.38 s | 0.54× |
 | 500k | 0.85 s | 1.62 s | 0.52× |
 
-**Takeaway:** pathvectord converges roughly **2× faster** than GoBGP at all
+**Takeaway:** ironbgpd converges roughly **2× faster** than GoBGP at all
 three sizes.  This reflects the gRPC overhead difference between the two
 implementations, not just BGP processing — the API encoding (strongly-typed
-oneofs in GoBGP v4 vs. repeated messages in pathvector-client) may contribute.
+oneofs in GoBGP v4 vs. repeated messages in ironbgp-client) may contribute.
 Worth profiling to separate RIB insertion cost from transport overhead.
 
 ### Peak RSS (pre-optimization, main branch)
 
-| Phase | pathvectord | GoBGP 4.5.0 |
+| Phase | ironbgpd | GoBGP 4.5.0 |
 |---|---|---|
 | 10k  | 33.9 MB  | 50.7 MB  |
 | 100k | 265.1 MB | 121.3 MB |

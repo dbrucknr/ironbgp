@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Simulated BGP exchange for local interop testing.
 #
-# Requires gobgpd and pathvectord already running (macOS: first
-# `sudo ifconfig lo0 alias 127.0.0.2 up`, see crates/pathvectord/README.md):
+# Requires gobgpd and ironbgpd already running (macOS: first
+# `sudo ifconfig lo0 alias 127.0.0.2 up`, see crates/ironbgpd/README.md):
 #   just gobgp-up   (terminal 1)
 #   just dev        (terminal 2)
 #
@@ -10,7 +10,7 @@
 #   or:  just exchange
 set -euo pipefail
 
-PV="cargo run --quiet -p pathvector -- --address http://127.0.0.1:50052"
+PV="cargo run --quiet -p ironbgp -- --address http://127.0.0.1:50052"
 GOBGP="gobgp"
 
 log() { echo "[$(date +%T)] $*"; }
@@ -28,7 +28,7 @@ wait_established() {
             return 0
         fi
         if [ "$elapsed" -ge "$timeout" ]; then
-            log "ERROR: session did not reach Established within ${timeout}s — is pathvectord running?"
+            log "ERROR: session did not reach Established within ${timeout}s — is ironbgpd running?"
             exit 1
         fi
         sleep 1
@@ -45,33 +45,33 @@ $GOBGP global rib add 172.16.0.0/12  nexthop 10.0.0.1 origin igp
 $GOBGP global rib add 192.168.0.0/16 nexthop 10.0.0.1 origin egp
 sleep 1
 
-log "pathvectord Loc-RIB after GoBGP announcements:"
+log "ironbgpd Loc-RIB after GoBGP announcements:"
 $PV route list
 
-# ── Phase 2: pathvectord originates its own prefixes ─────────────────────────
+# ── Phase 2: ironbgpd originates its own prefixes ─────────────────────────
 
-log "pathvectord: originating prefixes..."
+log "ironbgpd: originating prefixes..."
 $PV route originate 203.0.113.0/24  --next-hop 10.0.0.2
 $PV route originate 198.51.100.0/24 --next-hop 10.0.0.2 --med 100
 sleep 1
 
-log "GoBGP RIB after pathvectord originations:"
+log "GoBGP RIB after ironbgpd originations:"
 $GOBGP global rib
 
 # ── Phase 3: policy change — flip peer to reject-import ──────────────────────
 
-log "pathvectord: switching GoBGP peer to reject-import (RFC 8212 default)..."
+log "ironbgpd: switching GoBGP peer to reject-import (RFC 8212 default)..."
 $PV policy set-import 127.0.0.2 reject
 sleep 1
 
-log "pathvectord Loc-RIB after policy change (GoBGP routes should be gone):"
+log "ironbgpd Loc-RIB after policy change (GoBGP routes should be gone):"
 $PV route list
 
-log "pathvectord: restoring accept-import..."
+log "ironbgpd: restoring accept-import..."
 $PV policy set-import 127.0.0.2 accept
 sleep 1
 
-log "pathvectord Loc-RIB after policy restore:"
+log "ironbgpd Loc-RIB after policy restore:"
 $PV route list
 
 # ── Phase 4: withdrawals ──────────────────────────────────────────────────────
@@ -81,15 +81,15 @@ $GOBGP global rib del 10.0.0.0/8
 $GOBGP global rib del 172.16.0.0/12
 sleep 1
 
-log "pathvectord: withdrawing originated prefixes..."
+log "ironbgpd: withdrawing originated prefixes..."
 $PV route withdraw 203.0.113.0/24
 $PV route withdraw 198.51.100.0/24
 sleep 1
 
-log "Final state — pathvectord Loc-RIB (expect only 192.168.0.0/16):"
+log "Final state — ironbgpd Loc-RIB (expect only 192.168.0.0/16):"
 $PV route list
 
-log "Final state — GoBGP RIB (expect empty — pathvectord prefixes withdrawn):"
+log "Final state — GoBGP RIB (expect empty — ironbgpd prefixes withdrawn):"
 $GOBGP global rib
 
 log "Exchange complete."

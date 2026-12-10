@@ -1,4 +1,4 @@
-# Prometheus for the xrd lab: both pathvectord daemons and their procmon
+# Prometheus for the xrd lab: both ironbgpd daemons and their procmon
 # sidecars, at 1 s. The router is measured by measure.py (CLI and cgroup),
 # not scraped.
 global:

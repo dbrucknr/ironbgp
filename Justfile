@@ -16,7 +16,7 @@ cargo-fuzz-bin := `which cargo-fuzz`
 default:
     @just --list
 
-# ── Local interop (GoBGP + pathvectord, no Docker) ────────────────────────────
+# ── Local interop (GoBGP + ironbgpd, no Docker) ────────────────────────────
 
 # Start GoBGP for local interop testing (non-privileged ports).
 # Reads gobgp.toml from the workspace root. GoBGP uses 127.0.0.2, which macOS
@@ -24,18 +24,18 @@ default:
 gobgp-up:
     gobgpd -f gobgp.toml
 
-# Start pathvectord against the local interop config (config.toml).
+# Start ironbgpd against the local interop config (config.toml).
 dev:
-    RUST_LOG=pathvectord=debug,pathvector_session=debug cargo run -p pathvectord -- config.toml
+    RUST_LOG=ironbgpd=debug,ironbgp_session=debug cargo run -p ironbgpd -- config.toml
 
 # Open the live TUI dashboard pointed at the local dev daemon.
 dashboard:
-    cargo run -p pathvector -- --address http://127.0.0.1:50052 dashboard
+    cargo run -p ironbgp -- --address http://127.0.0.1:50052 dashboard
 
-# Run any pathvector CLI command against the local dev daemon.
+# Run any ironbgp CLI command against the local dev daemon.
 # Usage: just pv route list   |   just pv peer list   |   just pv watch routes
 pv *args:
-    cargo run -q -p pathvector -- --address http://127.0.0.1:50052 {{args}}
+    cargo run -q -p ironbgp -- --address http://127.0.0.1:50052 {{args}}
 
 # Run the simulated BGP exchange (gobgp-up + dev must already be running).
 exchange:
@@ -48,17 +48,17 @@ exchange:
 # Run the checks CI's Test, Lint, Docs and MSRV jobs run
 ci: check-test-bins check-codecov-paths test lint lint-e2e lint-linux fmt-check fuzz-lockfile doc msrv
 
-# `pathvector-fuzz` has its own Cargo.lock; a dependency change elsewhere in
+# `ironbgp-fuzz` has its own Cargo.lock; a dependency change elsewhere in
 # the workspace can leave it stale, which only this check notices.
 # CI's "Fuzz lockfile is current" step
 fuzz-lockfile:
-    cargo metadata --locked --format-version 1 --manifest-path tools/pathvector-fuzz/Cargo.toml > /dev/null
+    cargo metadata --locked --format-version 1 --manifest-path tools/ironbgp-fuzz/Cargo.toml > /dev/null
 
 # Part of CI's End-to-end job. Compiles the e2e crate without running it, so
 # it needs no Docker.
-# CI's "Lint pathvector-e2e" step
+# CI's "Lint ironbgp-e2e" step
 lint-e2e:
-    cargo clippy -p pathvector-e2e --all-targets -- -D warnings
+    cargo clippy -p ironbgp-e2e --all-targets -- -D warnings
 
 # Flushes out timing-dependent tests before they reach CI: the flakes found
 # so far only showed under load or on slow runners.
@@ -68,7 +68,7 @@ stress-tests filter count='50' load='':
     #!/usr/bin/env bash
     set -euo pipefail
     # Build first: compiling with every core busy takes far longer.
-    cargo nextest run --workspace --exclude pathvector-e2e --no-run
+    cargo nextest run --workspace --exclude ironbgp-e2e --no-run
     pids=()
     if [ -n "{{load}}" ]; then
         # nproc is GNU coreutils (Linux); macOS has sysctl. Refuse rather than
@@ -83,7 +83,7 @@ stress-tests filter count='50' load='':
         trap 'kill "${pids[@]}" 2>/dev/null || true' EXIT
     fi
     uptime
-    cargo nextest run --workspace --exclude pathvector-e2e --no-fail-fast \
+    cargo nextest run --workspace --exclude ironbgp-e2e --no-fail-fast \
         -E '{{filter}}' --stress-count {{count}}
     uptime
 
@@ -94,8 +94,8 @@ stress-tests filter count='50' load='':
 # during discovery; if the binary's real `main` doesn't understand that flag
 # and does real work unconditionally (spawns a server, connects somewhere,
 # runs a workload), the whole test run hangs indefinitely with no error
-# output. This bit `pathvector-stress`'s `stress` binary and
-# `pathvector-e2e`'s `mock_rtr_server`/`mock_bgp_peer` (see CHANGELOG.md
+# output. This bit `ironbgp-stress`'s `stress` binary and
+# `ironbgp-e2e`'s `mock_rtr_server`/`mock_bgp_peer` (see CHANGELOG.md
 # 2026-07-04) before `test = false` was added to each. Runs in seconds —
 # purely `cargo metadata` + a grep, no compilation.
 #
@@ -115,10 +115,10 @@ check-codecov-paths:
 # nextest runs each test in its own process for much better parallelism than
 # the built-in harness, but it does not support doctests, so those still run
 # as a second, separate step. Requires cargo-nextest — see CONTRIBUTING.md.
-# Run the full test suite (excludes pathvector-e2e, which requires Docker images)
+# Run the full test suite (excludes ironbgp-e2e, which requires Docker images)
 test:
-    cargo nextest run --workspace --exclude pathvector-e2e
-    cargo test --workspace --exclude pathvector-e2e --doc
+    cargo nextest run --workspace --exclude ironbgp-e2e
+    cargo test --workspace --exclude ironbgp-e2e --doc
 
 # Uses a separate target dir (target/msrv) so this never shares build
 # artifacts with `just test`'s stable-toolchain target/debug — cargo's
@@ -129,8 +129,8 @@ test:
 # incremental, matching `just test`'s speed instead of always paying ~19 min.
 # Test against the minimum supported Rust version (mirrors the msrv CI job)
 msrv:
-    CARGO_TARGET_DIR=target/msrv rustup run 1.88 cargo nextest run --workspace --exclude pathvector-e2e
-    CARGO_TARGET_DIR=target/msrv rustup run 1.88 cargo test --workspace --exclude pathvector-e2e --doc
+    CARGO_TARGET_DIR=target/msrv rustup run 1.88 cargo nextest run --workspace --exclude ironbgp-e2e
+    CARGO_TARGET_DIR=target/msrv rustup run 1.88 cargo test --workspace --exclude ironbgp-e2e --doc
 
 # Configure git to use the committed hooks in .githooks/.
 # Run once after cloning: just install-hooks
@@ -140,12 +140,12 @@ install-hooks:
     @echo "Skip with: git push --no-verify"
 
 # Clippy across all targets (warnings promoted to errors, matching CI)
-# pathvector-e2e is excluded here (matching test/msrv) since it pulls in
+# ironbgp-e2e is excluded here (matching test/msrv) since it pulls in
 # testcontainers, a heavy compile-time dependency, for no benefit -- e2e code
 # still gets linted, just as part of `just e2e` below where the Docker/compile
 # cost is already being paid.
 lint:
-    cargo clippy --workspace --exclude pathvector-e2e --all-targets -- -D warnings -A clippy::similar_names
+    cargo clippy --workspace --exclude ironbgp-e2e --all-targets -- -D warnings -A clippy::similar_names
 
 # Run clippy inside a Linux container — catches #[cfg(target_os = "linux")]
 # warnings invisible on macOS. Requires Docker.
@@ -178,7 +178,7 @@ lint-linux:
         rust:1.88-slim \
         sh -c "apt-get update -qq && apt-get install -y -qq protobuf-compiler make >/dev/null \
             && rustup component add clippy 2>/dev/null \
-            && cargo clippy --workspace --exclude pathvector-e2e --all-targets -- -D warnings \
+            && cargo clippy --workspace --exclude ironbgp-e2e --all-targets -- -D warnings \
                 -A clippy::similar_names"
 
 # Verify rustfmt formatting (does not modify files)
@@ -218,22 +218,22 @@ _build-gobgpd-image:
     docker build \
         --build-arg TARGETARCH="${ARCH}" \
         --build-arg GOBGP_VERSION={{gobgp-version}} \
-        -f tools/pathvector-e2e/Dockerfile \
+        -f tools/ironbgp-e2e/Dockerfile \
         -t pathvector-gobgpd-test:latest \
         .
 
-# Build the pathvectord test image (multi-stage Rust build inside Docker).
+# Build the ironbgpd test image (multi-stage Rust build inside Docker).
 # Shares its builder stage with the three mock-* images below (all four
-# binaries are compiled in one `cargo build` — see Dockerfile.pathvectord's
+# binaries are compiled in one `cargo build` — see Dockerfile.ironbgpd's
 # header comment), so build this one first for the others to reuse its cache.
-_build-pathvectord-image:
+_build-ironbgpd-image:
     #!/usr/bin/env bash
     set -euo pipefail
-    echo "Building pathvector-e2e:latest..."
+    echo "Building ironbgp-e2e:latest..."
     docker build \
-        --target pathvectord \
-        -f tools/pathvector-e2e/Dockerfile.pathvectord \
-        -t pathvector-e2e:latest \
+        --target ironbgpd \
+        -f tools/ironbgp-e2e/Dockerfile.ironbgpd \
+        -t ironbgp-e2e:latest \
         .
 
 # Build the BIRD test image (BIRD 3, built from the release tarball).
@@ -242,21 +242,21 @@ _build-bird-image:
     set -euo pipefail
     echo "Building pathvector-bird-test:latest..."
     docker build \
-        -f tools/pathvector-e2e/Dockerfile.bird \
+        -f tools/ironbgp-e2e/Dockerfile.bird \
         -t pathvector-bird-test:latest \
-        tools/pathvector-e2e/
+        tools/ironbgp-e2e/
 
 _build-frr-image:
     #!/usr/bin/env bash
     set -euo pipefail
     echo "Building pathvector-frr-test:latest..."
     docker build \
-        -f tools/pathvector-e2e/Dockerfile.frr \
+        -f tools/ironbgp-e2e/Dockerfile.frr \
         -t pathvector-frr-test:latest \
-        tools/pathvector-e2e/
+        tools/ironbgp-e2e/
 
-# Build the mock RTR server test image — shares Dockerfile.pathvectord's
-# builder stage, so this reuses the compile from _build-pathvectord-image
+# Build the mock RTR server test image — shares Dockerfile.ironbgpd's
+# builder stage, so this reuses the compile from _build-ironbgpd-image
 # almost for free instead of recompiling the workspace.
 _build-mock-rtr-image:
     #!/usr/bin/env bash
@@ -264,11 +264,11 @@ _build-mock-rtr-image:
     echo "Building pathvector-mock-rtr-test:latest..."
     docker build \
         --target mock-rtr \
-        -f tools/pathvector-e2e/Dockerfile.pathvectord \
+        -f tools/ironbgp-e2e/Dockerfile.ironbgpd \
         -t pathvector-mock-rtr-test:latest \
         .
 
-# Build the mock BGP peer test image — shares Dockerfile.pathvectord's
+# Build the mock BGP peer test image — shares Dockerfile.ironbgpd's
 # builder stage (see _build-mock-rtr-image).
 _build-mock-bgp-peer-image:
     #!/usr/bin/env bash
@@ -276,11 +276,11 @@ _build-mock-bgp-peer-image:
     echo "Building pathvector-mock-bgp-peer-test:latest..."
     docker build \
         --target mock-bgp-peer \
-        -f tools/pathvector-e2e/Dockerfile.pathvectord \
+        -f tools/ironbgp-e2e/Dockerfile.ironbgpd \
         -t pathvector-mock-bgp-peer-test:latest \
         .
 
-# Build the mock BGP dialer test image — shares Dockerfile.pathvectord's
+# Build the mock BGP dialer test image — shares Dockerfile.ironbgpd's
 # builder stage (see _build-mock-rtr-image).
 _build-mock-bgp-dialer-image:
     #!/usr/bin/env bash
@@ -288,11 +288,11 @@ _build-mock-bgp-dialer-image:
     echo "Building pathvector-mock-bgp-dialer-test:latest..."
     docker build \
         --target mock-bgp-dialer \
-        -f tools/pathvector-e2e/Dockerfile.pathvectord \
+        -f tools/ironbgp-e2e/Dockerfile.ironbgpd \
         -t pathvector-mock-bgp-dialer-test:latest \
         .
 
-# Build the mock BGP fault-peer test image — shares Dockerfile.pathvectord's
+# Build the mock BGP fault-peer test image — shares Dockerfile.ironbgpd's
 # builder stage (see _build-mock-rtr-image).
 _build-mock-bgp-fault-peer-image:
     #!/usr/bin/env bash
@@ -300,11 +300,11 @@ _build-mock-bgp-fault-peer-image:
     echo "Building pathvector-mock-bgp-fault-peer-test:latest..."
     docker build \
         --target mock-bgp-fault-peer \
-        -f tools/pathvector-e2e/Dockerfile.pathvectord \
+        -f tools/ironbgp-e2e/Dockerfile.ironbgpd \
         -t pathvector-mock-bgp-fault-peer-test:latest \
         .
 
-# Build the mock BGP collision-peer test image — shares Dockerfile.pathvectord's
+# Build the mock BGP collision-peer test image — shares Dockerfile.ironbgpd's
 # builder stage (see _build-mock-rtr-image).
 _build-mock-bgp-collision-peer-image:
     #!/usr/bin/env bash
@@ -312,11 +312,11 @@ _build-mock-bgp-collision-peer-image:
     echo "Building pathvector-mock-bgp-collision-peer-test:latest..."
     docker build \
         --target mock-bgp-collision-peer \
-        -f tools/pathvector-e2e/Dockerfile.pathvectord \
+        -f tools/ironbgp-e2e/Dockerfile.ironbgpd \
         -t pathvector-mock-bgp-collision-peer-test:latest \
         .
 
-# Build the mock BGP GR-peer test image — shares Dockerfile.pathvectord's
+# Build the mock BGP GR-peer test image — shares Dockerfile.ironbgpd's
 # builder stage (see _build-mock-rtr-image).
 _build-mock-bgp-gr-peer-image:
     #!/usr/bin/env bash
@@ -324,11 +324,11 @@ _build-mock-bgp-gr-peer-image:
     echo "Building pathvector-mock-bgp-gr-peer-test:latest..."
     docker build \
         --target mock-bgp-gr-peer \
-        -f tools/pathvector-e2e/Dockerfile.pathvectord \
+        -f tools/ironbgp-e2e/Dockerfile.ironbgpd \
         -t pathvector-mock-bgp-gr-peer-test:latest \
         .
 
-# Build the mock BGP attr-peer test image — shares Dockerfile.pathvectord's
+# Build the mock BGP attr-peer test image — shares Dockerfile.ironbgpd's
 # builder stage (see _build-mock-rtr-image).
 _build-mock-bgp-attr-peer-image:
     #!/usr/bin/env bash
@@ -336,11 +336,11 @@ _build-mock-bgp-attr-peer-image:
     echo "Building pathvector-mock-bgp-attr-peer-test:latest..."
     docker build \
         --target mock-bgp-attr-peer \
-        -f tools/pathvector-e2e/Dockerfile.pathvectord \
+        -f tools/ironbgp-e2e/Dockerfile.ironbgpd \
         -t pathvector-mock-bgp-attr-peer-test:latest \
         .
 
-# Build the mock BGP AS4_PATH-peer test image — shares Dockerfile.pathvectord's
+# Build the mock BGP AS4_PATH-peer test image — shares Dockerfile.ironbgpd's
 # builder stage (see _build-mock-rtr-image).
 _build-mock-bgp-as4path-peer-image:
     #!/usr/bin/env bash
@@ -348,18 +348,18 @@ _build-mock-bgp-as4path-peer-image:
     echo "Building pathvector-mock-bgp-as4path-peer-test:latest..."
     docker build \
         --target mock-bgp-as4path-peer \
-        -f tools/pathvector-e2e/Dockerfile.pathvectord \
+        -f tools/ironbgp-e2e/Dockerfile.ironbgpd \
         -t pathvector-mock-bgp-as4path-peer-test:latest \
         .
 
 # Build all test images (idempotent — Docker layer cache keeps rebuilds fast).
-e2e-images: _build-gobgpd-image _build-pathvectord-image _build-bird-image _build-frr-image _build-mock-rtr-image _build-mock-bgp-peer-image _build-mock-bgp-dialer-image _build-mock-bgp-fault-peer-image _build-mock-bgp-collision-peer-image _build-mock-bgp-gr-peer-image _build-mock-bgp-attr-peer-image _build-mock-bgp-as4path-peer-image
+e2e-images: _build-gobgpd-image _build-ironbgpd-image _build-bird-image _build-frr-image _build-mock-rtr-image _build-mock-bgp-peer-image _build-mock-bgp-dialer-image _build-mock-bgp-fault-peer-image _build-mock-bgp-collision-peer-image _build-mock-bgp-gr-peer-image _build-mock-bgp-attr-peer-image _build-mock-bgp-as4path-peer-image
 
 # Run end-to-end tests.
-# Both gobgpd and pathvectord run as Docker containers on an isolated bridge
+# Both gobgpd and ironbgpd run as Docker containers on an isolated bridge
 # network per test.  BGP is container-to-container — the macOS Docker Desktop
-# TCP proxy never touches it.  Only pathvectord's gRPC port is mapped to the
-# host (for PathvectorClient), and HTTP/2 is unaffected by the proxy.
+# TCP proxy never touches it.  Only ironbgpd's gRPC port is mapped to the
+# host (for IronbgpClient), and HTTP/2 is unaffected by the proxy.
 #
 # Each test allocates its own bridge network name and host ports
 # (alloc_grpc_port/alloc_metrics_port), so tests are safe to run concurrently —
@@ -368,77 +368,77 @@ e2e-images: _build-gobgpd-image _build-pathvectord-image _build-bird-image _buil
 # limits make runs flaky. Requires cargo-nextest — see CONTRIBUTING.md.
 # Run end-to-end tests against Docker containers (requires Docker + cargo-nextest)
 e2e: e2e-images
-    cargo clippy -p pathvector-e2e --all-targets -- -D warnings
-    cargo nextest run -p pathvector-e2e --test-threads 8
+    cargo clippy -p ironbgp-e2e --all-targets -- -D warnings
+    cargo nextest run -p ironbgp-e2e --test-threads 8
 
 # Start the compose dev environment (manual inspection / debugging).
 e2e-up:
     #!/usr/bin/env bash
     set -euo pipefail
     ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/') \
-        docker compose -f tools/pathvector-e2e/docker-compose.yml up --build -d
+        docker compose -f tools/ironbgp-e2e/docker-compose.yml up --build -d
 
 # Stop and remove the compose dev environment.
 e2e-down:
-    docker compose -f tools/pathvector-e2e/docker-compose.yml down
+    docker compose -f tools/ironbgp-e2e/docker-compose.yml down
 
 # Stream logs from the compose dev environment.
 e2e-logs:
-    docker compose -f tools/pathvector-e2e/docker-compose.yml logs -f
+    docker compose -f tools/ironbgp-e2e/docker-compose.yml logs -f
 
 # ── Lab (containerlab) ────────────────────────────────────────────────────────
 
-# Build a uniquely tagged pathvectord image for the lab, then deploy, run the
+# Build a uniquely tagged ironbgpd image for the lab, then deploy, run the
 # block-and-unblock scenario, collect evidence and destroy the lab. Needs
 # Linux, Docker and containerlab (root or the clab_admins group). Evidence
-# goes to $PV_LAB_OUT (default $TMPDIR/pathvector-lab). See lab/README.md.
+# goes to $PV_LAB_OUT (default $TMPDIR/ironbgp-lab). See lab/README.md.
 # Usage: just lab   |   just lab --cycles 10   |   just lab --control no-discard
 #        just lab --router ceos --router-image ceos:4.32.0F
 lab *args:
     #!/usr/bin/env bash
     set -euo pipefail
-    tag="pathvector-lab:$(git rev-parse --short HEAD)$(git diff --quiet HEAD || echo -dirty)-$(date +%s)"
-    docker build --target pathvectord -f tools/pathvector-e2e/Dockerfile.pathvectord -t "$tag" .
-    cargo run -q -p pathvector-lab -- run --speaker-image "$tag" {{args}}
+    tag="ironbgp-lab:$(git rev-parse --short HEAD)$(git diff --quiet HEAD || echo -dirty)-$(date +%s)"
+    docker build --target ironbgpd -f tools/ironbgp-e2e/Dockerfile.ironbgpd -t "$tag" .
+    cargo run -q -p ironbgp-lab -- run --speaker-image "$tag" {{args}}
 
 # A passing run, then every negative control and harness fault; each must fail
 # on its named assertion. Usage: just lab-controls [--router ceos ...]
 lab-controls *args:
     #!/usr/bin/env bash
     set -euo pipefail
-    tag="pathvector-lab:$(git rev-parse --short HEAD)$(git diff --quiet HEAD || echo -dirty)-$(date +%s)"
-    docker build --target pathvectord -f tools/pathvector-e2e/Dockerfile.pathvectord -t "$tag" .
-    cargo run -q -p pathvector-lab -- controls --speaker-image "$tag" {{args}}
+    tag="ironbgp-lab:$(git rev-parse --short HEAD)$(git diff --quiet HEAD || echo -dirty)-$(date +%s)"
+    docker build --target ironbgpd -f tools/ironbgp-e2e/Dockerfile.ironbgpd -t "$tag" .
+    cargo run -q -p ironbgp-lab -- controls --speaker-image "$tag" {{args}}
 
 # ── Stress ────────────────────────────────────────────────────────────────────
 
 # Run the full-table stress harness (Stage 1 — no Docker required).
-# Builds pathvectord and the stress binary in debug mode, then runs all phases:
-#   - pathvectord: originate 10k / 100k / 500k routes, measure time + RSS
+# Builds ironbgpd and the stress binary in debug mode, then runs all phases:
+#   - ironbgpd: originate 10k / 100k / 500k routes, measure time + RSS
 #   - withdrawal: withdraw all 500k, check RSS reclamation
 #   - churn: 5× announce/withdraw cycles of 10k routes, check for RSS growth
 #   - GoBGP 1:1 comparison: same phases against gobgpd via AddPathStream
 #
 # Prerequisites: protoc on PATH (brew install protobuf).
 # GoBGP comparison also requires: gobgpd 4.x on PATH or in $GOPATH/bin.
-# See tools/pathvector-stress/README.md for full documentation.
+# See tools/ironbgp-stress/README.md for full documentation.
 stress:
-    cargo build -p pathvectord -p pathvector-stress
-    cargo run -p pathvector-stress --bin stress
+    cargo build -p ironbgpd -p ironbgp-stress
+    cargo run -p ironbgp-stress --bin stress
 
 # Same as `stress` but with release builds — use this for numbers worth recording.
 stress-release:
-    cargo build --release -p pathvectord -p pathvector-stress
+    cargo build --release -p ironbgpd -p ironbgp-stress
     ./target/release/stress
 
 # ── MRT replay ───────────────────────────────────────────────────────────────
 
-# Replay an MRT TABLE_DUMP_V2 file against a running pathvectord (Stage 2 benchmark).
+# Replay an MRT TABLE_DUMP_V2 file against a running ironbgpd (Stage 2 benchmark).
 #
 # Requires an MRT file (RouteViews or RIPE RIS RIB dump).  Download one with:
 #   curl -O https://data.ris.ripe.net/rrc00/latest-bview.gz
 #
-# Starts pathvectord on port 1179 (non-privileged) and the MRT replayer, then
+# Starts ironbgpd on port 1179 (non-privileged) and the MRT replayer, then
 # prints the time until the daemon has processed the table (End-of-RIB),
 # accepted vs RFC-expected rejected counts, and daemon memory.
 #
@@ -453,20 +453,20 @@ mrt mrt_file='' runs='1':
         echo "Usage: just mrt ./latest-bview.gz [runs]"
         exit 1
     fi
-    cargo build --release -p pathvectord -p pathvector-mrt
-    # Kill any leftover pathvectord holding port 1179 or 51200 from a previous run.
-    pkill -x pathvectord 2>/dev/null || true
+    cargo build --release -p ironbgpd -p ironbgp-mrt
+    # Kill any leftover ironbgpd holding port 1179 or 51200 from a previous run.
+    pkill -x ironbgpd 2>/dev/null || true
     sleep 0.3
     PVDPID=
     trap '[ -n "$PVDPID" ] && kill $PVDPID 2>/dev/null || true' EXIT
     times=(); rss=()
     for i in $(seq {{runs}}); do
         [ {{runs}} -gt 1 ] && echo "━━ run $i of {{runs}} ━━"
-        echo "Starting pathvectord on port 1179..."
-        ./target/release/pathvectord tools/pathvector-e2e/fixtures/mrt-pathvectord.toml &
+        echo "Starting ironbgpd on port 1179..."
+        ./target/release/ironbgpd tools/ironbgp-e2e/fixtures/mrt-pathvectord.toml &
         PVDPID=$!
         # The replayer waits for the daemon's gRPC and BGP listeners itself.
-        out=$(./target/release/pathvector-mrt --mrt "{{mrt_file}}" --peer 127.0.0.1:1179 \
+        out=$(./target/release/ironbgp-mrt --mrt "{{mrt_file}}" --peer 127.0.0.1:1179 \
             --daemon-pid "$PVDPID" | tee /dev/stderr)
         kill $PVDPID; wait $PVDPID 2>/dev/null || true; PVDPID=
         times+=("$(awk '/Processed:/ { sub("s", "", $2); print $2 }' <<<"$out")")
@@ -486,11 +486,11 @@ mrt mrt_file='' runs='1':
     fi
 
 # PR-1 control-plane stall harness: N full-table loaders + a control peer with
-# a short hold timer against a real pathvectord, measuring lock-hold times,
+# a short hold timer against a real ironbgpd, measuring lock-hold times,
 # keepalive spacing and gRPC latency per scenario.
 #
 # Needs distinct loopback source addresses — on macOS add aliases first (see
-# tools/pathvector-loadtest/README.md). Extra arguments pass through, e.g.:
+# tools/ironbgp-loadtest/README.md). Extra arguments pass through, e.g.:
 #   just loadtest ./latest-bview.gz --limit 20000 --scenarios converge,teardown
 loadtest mrt_file='' *args:
     #!/usr/bin/env bash
@@ -499,15 +499,15 @@ loadtest mrt_file='' *args:
         echo "Usage: just loadtest ./latest-bview.gz [loadtest options…]"
         exit 1
     fi
-    cargo build --release -p pathvectord -p pathvector-loadtest
+    cargo build --release -p ironbgpd -p ironbgp-loadtest
     ./target/release/loadtest --mrt "{{mrt_file}}" {{args}}
 
 # For changes that should not alter behaviour (performance work, refactors).
-# Builds pathvectord at `ref` in a temporary worktree and from this tree,
+# Builds ironbgpd at `ref` in a temporary worktree and from this tree,
 # replays the same multi-peer workload from an MRT dump into each (every loader
 # replays a different collector peer's view, then a peer drops and returns,
 # withdraws, and replaces its routes), and requires identical Loc-RIB and peer
-# counters after every phase. See tools/pathvector-loadtest/src/bin/equivalence.rs.
+# counters after every phase. See tools/ironbgp-loadtest/src/bin/equivalence.rs.
 # Extra arguments pass through, e.g. to also compare what a peer is sent:
 #   just equivalence ./latest-bview.gz main --limit 300 --observer
 #
@@ -523,26 +523,26 @@ equivalence mrt_file='' ref='main' *args:
     git worktree remove --force "$src" 2>/dev/null || true
     git worktree add --detach "$src" "{{ref}}"
     trap 'git worktree remove --force "$src" 2>/dev/null || true' EXIT
-    (cd "$src" && CARGO_TARGET_DIR="$PWD/../baseline-target" cargo build --release -p pathvectord)
-    cargo build --release -p pathvectord -p pathvector-loadtest
+    (cd "$src" && CARGO_TARGET_DIR="$PWD/../baseline-target" cargo build --release -p ironbgpd)
+    cargo build --release -p ironbgpd -p ironbgp-loadtest
     ./target/release/equivalence --mrt "{{mrt_file}}" \
-        --baseline-bin target/equivalence/baseline-target/release/pathvectord \
-        --candidate-bin target/release/pathvectord {{args}}
+        --baseline-bin target/equivalence/baseline-target/release/ironbgpd \
+        --candidate-bin target/release/ironbgpd {{args}}
 
 # The current releases, not the e2e suite's Debian packages.
 #
 # Build the BIRD, FRR and GoBGP images the head-to-head benchmark runs
 headtohead-images:
     docker build -t h2h-bird:3.4.1 --build-arg BIRD_VERSION=3.4.1 \
-        -f tools/pathvector-loadtest/headtohead/Dockerfile.bird tools/pathvector-loadtest/headtohead
+        -f tools/ironbgp-loadtest/headtohead/Dockerfile.bird tools/ironbgp-loadtest/headtohead
     docker pull quay.io/frrouting/frr:10.7.1
     docker build -t h2h-gobgp:4.12.0 --build-arg GOBGP_VERSION=4.12.0 \
-        -f tools/pathvector-e2e/Dockerfile tools/pathvector-e2e
+        -f tools/ironbgp-e2e/Dockerfile tools/ironbgp-e2e
 
-# Linux and Docker. Method and results: tools/pathvector-loadtest/HEADTOHEAD.md.
+# Linux and Docker. Method and results: tools/ironbgp-loadtest/HEADTOHEAD.md.
 # Extra arguments pass through, e.g. `--peers 1 --runs 1`.
 #
-# Same full-table workload against pathvectord, BIRD, FRR and GoBGP
+# Same full-table workload against ironbgpd, BIRD, FRR and GoBGP
 headtohead mrt_file='' *args: headtohead-images
     #!/usr/bin/env bash
     set -euo pipefail
@@ -550,54 +550,54 @@ headtohead mrt_file='' *args: headtohead-images
         echo "Usage: just headtohead ./latest-bview.gz [headtohead options…]"
         exit 1
     fi
-    cargo build --release -p pathvectord -p pathvector-loadtest
+    cargo build --release -p ironbgpd -p ironbgp-loadtest
     ./target/release/headtohead --mrt "{{mrt_file}}" {{args}}
 
-# A seeded, synthetic multi-peer workload against a real pathvectord, judged by
+# A seeded, synthetic multi-peer workload against a real ironbgpd, judged by
 # what the peers receive. Needs 127.0.0.2-9 (Linux has them; on macOS see
-# tools/pathvector-loadtest/README.md). Smoke by default; arguments pass through:
+# tools/ironbgp-loadtest/README.md). Smoke by default; arguments pass through:
 #   just soak --mode long --duration-secs 86400 --strict-xfail
 # PR-6 churn and soak harness (smoke by default)
 soak *args:
-    cargo build --release -p pathvectord -p pathvector-loadtest
+    cargo build --release -p ironbgpd -p ironbgp-loadtest
     ./target/release/soak {{args}}
 
 # ── Fuzz ──────────────────────────────────────────────────────────────────────
 
 # Compile all fuzz targets (no fuzzing — fast compile check)
 fuzz-build:
-    PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} build --fuzz-dir tools/pathvector-fuzz
+    PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} build --fuzz-dir tools/ironbgp-fuzz
 
 # Smoke-run every target for 60 s each — used by CI.
 # Corpus dirs aren't committed (see .gitignore) — cargo-fuzz errors if the
 # target directory doesn't exist, so create it on a fresh clone / cache miss.
 fuzz-smoke: fuzz-build
-    mkdir -p tools/pathvector-fuzz/corpus/session_framing tools/pathvector-fuzz/corpus/session_message tools/pathvector-fuzz/corpus/rtr_pdu tools/pathvector-fuzz/corpus/bmp_stream tools/pathvector-fuzz/corpus/client_convert
-    PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir tools/pathvector-fuzz session_framing tools/pathvector-fuzz/corpus/session_framing -- -max_total_time=60
-    PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir tools/pathvector-fuzz session_message tools/pathvector-fuzz/corpus/session_message -- -max_total_time=60
-    PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir tools/pathvector-fuzz rtr_pdu tools/pathvector-fuzz/corpus/rtr_pdu -- -max_total_time=60
-    PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir tools/pathvector-fuzz bmp_stream tools/pathvector-fuzz/corpus/bmp_stream -- -max_total_time=60
-    PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir tools/pathvector-fuzz client_convert tools/pathvector-fuzz/corpus/client_convert -- -max_total_time=60
+    mkdir -p tools/ironbgp-fuzz/corpus/session_framing tools/ironbgp-fuzz/corpus/session_message tools/ironbgp-fuzz/corpus/rtr_pdu tools/ironbgp-fuzz/corpus/bmp_stream tools/ironbgp-fuzz/corpus/client_convert
+    PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir tools/ironbgp-fuzz session_framing tools/ironbgp-fuzz/corpus/session_framing -- -max_total_time=60
+    PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir tools/ironbgp-fuzz session_message tools/ironbgp-fuzz/corpus/session_message -- -max_total_time=60
+    PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir tools/ironbgp-fuzz rtr_pdu tools/ironbgp-fuzz/corpus/rtr_pdu -- -max_total_time=60
+    PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir tools/ironbgp-fuzz bmp_stream tools/ironbgp-fuzz/corpus/bmp_stream -- -max_total_time=60
+    PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir tools/ironbgp-fuzz client_convert tools/ironbgp-fuzz/corpus/client_convert -- -max_total_time=60
 
 # Extended fuzzing of the framing decode path — runs until Ctrl-C, grows corpus
-fuzz-framing corpus="tools/pathvector-fuzz/corpus/session_framing":
+fuzz-framing corpus="tools/ironbgp-fuzz/corpus/session_framing":
     mkdir -p {{corpus}}
-    PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir tools/pathvector-fuzz session_framing {{corpus}}
+    PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir tools/ironbgp-fuzz session_framing {{corpus}}
 
 # Extended fuzzing of the message decode path — runs until Ctrl-C, grows corpus
-fuzz-message corpus="tools/pathvector-fuzz/corpus/session_message":
+fuzz-message corpus="tools/ironbgp-fuzz/corpus/session_message":
     mkdir -p {{corpus}}
-    PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir tools/pathvector-fuzz session_message {{corpus}}
+    PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir tools/ironbgp-fuzz session_message {{corpus}}
 
 # Extended fuzzing of the RTR PDU decode path — runs until Ctrl-C, grows corpus
-fuzz-rtr-pdu corpus="tools/pathvector-fuzz/corpus/rtr_pdu":
+fuzz-rtr-pdu corpus="tools/ironbgp-fuzz/corpus/rtr_pdu":
     mkdir -p {{corpus}}
-    PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir tools/pathvector-fuzz rtr_pdu {{corpus}}
+    PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir tools/ironbgp-fuzz rtr_pdu {{corpus}}
 
-# Origination capacity: pathvectord vs GoBGP originating up to millions of
+# Origination capacity: ironbgpd vs GoBGP originating up to millions of
 # prefixes through their APIs and advertising them to BIRD receivers (Docker).
-# See tools/pathvector-stress/README.md. Extra arguments go to the harness, e.g.
+# See tools/ironbgp-stress/README.md. Extra arguments go to the harness, e.g.
 #   just capacity --scales 3000000 --receivers 1 --extended-messages
 capacity *ARGS:
-    cargo build --release -p pathvectord -p pathvector-stress
+    cargo build --release -p ironbgpd -p ironbgp-stress
     ./target/release/capacity {{ARGS}}

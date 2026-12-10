@@ -4,7 +4,7 @@ lab.
 
     python3 lab/xrd-restart/test_restart.py
 
-Run by `cargo test -p pathvector-lab --test xrd_restart`. PV_XRD_RESTART names
+Run by `cargo test -p ironbgp-lab --test xrd_restart`. PV_XRD_RESTART names
 another restart.py to test (a mutant, for the negative control).
 
 The expected results come from the definitions in restart.py's docstring

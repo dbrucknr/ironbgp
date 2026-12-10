@@ -6,7 +6,7 @@ tooling". The lists are directories: shipped crates live in crates/, test and
 development tooling in tools/ (DECISIONS.md ADR-060). Each crate must fall
 under exactly one list: a crate in neither is counted in the overall total but
 in no component, which is how the README badge drifted down unnoticed when
-pathvector-lab was added. So every crate must live under crates/ or tools/.
+ironbgp-lab was added. So every crate must live under crates/ or tools/.
 """
 import re
 import sys

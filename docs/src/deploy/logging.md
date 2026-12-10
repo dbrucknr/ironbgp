@@ -22,7 +22,7 @@ With `RUST_LOG` unset or empty, the daemon logs:
 - the **originated-route summary** at INFO: at most one line every 10 s,
   only when the API changed the originated routes.
 
-That is the filter `warn,pathvectord::session=info,pathvectord::route=info`.
+That is the filter `warn,ironbgpd::session=info,ironbgpd::route=info`.
 Its volume follows the number of sessions and how often they change, and
 the clock; not the size of the routing table. Other INFO lines (startup,
 `daemon ready`, the stop) need `RUST_LOG=info`. The line for each route
@@ -45,7 +45,7 @@ summary and the five origination calls' lines.
 
 ## The session lines
 
-All on the target `pathvectord::session`.
+All on the target `ironbgpd::session`.
 
 | Message | Level | When |
 |---|---|---|
@@ -67,8 +67,8 @@ have no `connection` field.
 A session that ends after a NOTIFICATION logs both lines:
 
 ```text
-WARN session{peer=192.0.2.1 peer_as=64496}: pathvectord::session: NOTIFICATION received peer=192.0.2.1 fsm_state=Established error_code=6 error_subcode=2 notification=Cease/Administrative Shutdown
-WARN pathvectord::session: session down peer=192.0.2.1 peer_as=64496 reason="notification" error_code=6 error_subcode=2 notification=Cease/Administrative Shutdown routes="withdrawn"
+WARN session{peer=192.0.2.1 peer_as=64496}: ironbgpd::session: NOTIFICATION received peer=192.0.2.1 fsm_state=Established error_code=6 error_subcode=2 notification=Cease/Administrative Shutdown
+WARN ironbgpd::session: session down peer=192.0.2.1 peer_as=64496 reason="notification" error_code=6 error_subcode=2 notification=Cease/Administrative Shutdown routes="withdrawn"
 ```
 
 `notification` is the code and subcode by their registered names (RFC 4271
@@ -79,7 +79,7 @@ own line, escaped.
 ## Per-route lines
 
 The origination API can log each route it originates or withdraws, as the
-replaced speaker did. On the target `pathvectord::route`:
+replaced speaker did. On the target `ironbgpd::route`:
 
 | Message | Level | Fields |
 |---|---|---|
@@ -95,7 +95,7 @@ from the originated-route store at a start.
 To turn on the per-route lines and nothing else:
 
 ```text
-RUST_LOG=warn,pathvectord::session=info,pathvectord::route=debug
+RUST_LOG=warn,ironbgpd::session=info,ironbgpd::route=debug
 ```
 
 Each line is written after its call has applied the route, off the state
@@ -145,7 +145,7 @@ with the peer's `peer` and `peer_as`, so it can be told apart from another
 session's, whatever its level:
 
 ```text
-WARN session{peer=192.0.2.1 peer_as=64496}: pathvector_session::transport: error reading from the peer ...
+WARN session{peer=192.0.2.1 peer_as=64496}: ironbgp_session::transport: error reading from the peer ...
 ```
 
 The span is created at ERROR level so that every filter that logs anything
@@ -160,14 +160,14 @@ A directive is a level, or a target and a level.
 | `RUST_LOG` | Logs |
 |---|---|
 | unset or empty | WARN and above, the session lines and the route summary (the default) |
-| `warn,pathvectord::session=info,pathvectord::route=debug` | The default, and a line per route originated or withdrawn |
+| `warn,ironbgpd::session=info,ironbgpd::route=debug` | The default, and a line per route originated or withdrawn |
 | `info` | Every INFO line too: startup, stop, Graceful Restart, API peer and policy changes. Safe at any table size; no per-route line |
-| `warn,pathvectord=debug` | DEBUG from the daemon: a line per received UPDATE, per origination call and per route |
-| `info,pathvectord=debug,pathvector_session=debug` | What [Troubleshooting](troubleshooting.md) asks for |
+| `warn,ironbgpd=debug` | DEBUG from the daemon: a line per received UPDATE, per origination call and per route |
+| `info,ironbgpd=debug,ironbgp_session=debug` | What [Troubleshooting](troubleshooting.md) asks for |
 | `error` | Errors only, not even the session lines |
 
-A target matches every target that starts with it: `pathvectord` includes
-`pathvectord::session`.
+A target matches every target that starts with it: `ironbgpd` includes
+`ironbgpd::session`.
 
 ## Syslog
 
@@ -175,13 +175,13 @@ Run the daemon under systemd and let the journal carry its log to syslog.
 That needs no setting in the daemon and nothing to install.
 
 - Standard output goes to the journal by default (`StandardOutput=journal`).
-  Set `SyslogIdentifier=pathvectord` in the unit so syslog shows that name.
+  Set `SyslogIdentifier=ironbgpd` in the unit so syslog shows that name.
 - The daemon knows its standard output is the journal from `JOURNAL_STREAM`,
   which systemd sets (systemd.exec(5)). It then starts each line with the
   syslog severity of its level, `<3>` ERROR, `<4>` WARN, `<6>` INFO, `<7>`
   DEBUG and TRACE (RFC 5424 §6.2.1). journald reads that prefix as the line's
   priority and removes it (`SyslogLevelPrefix=`, on by default), so a WARN
-  line reaches syslog as `warning`, not as `info`. `journalctl -u pathvectord
+  line reaches syslog as `warning`, not as `info`. `journalctl -u ironbgpd
   -p warning` shows only WARN and ERROR.
 - From the journal, the syslog daemon takes the lines: rsyslog with its
   `imjournal` module, or journald with `ForwardToSyslog=yes`
@@ -194,8 +194,8 @@ A unit's logging part:
 
 ```ini
 [Service]
-ExecStart=/usr/local/bin/pathvectord /etc/pathvectord.toml
-SyslogIdentifier=pathvectord
+ExecStart=/usr/local/bin/ironbgpd /etc/pathvectord.toml
+SyslogIdentifier=ironbgpd
 # Only if the per-route lines are on (see Per-route lines above):
 # LogRateLimitIntervalSec=0
 ```

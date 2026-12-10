@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Processes, threads and BGP sockets of one lab node, and the host, for Prometheus.
 
-    procmon.py --port 9101 --comm pathvectord --bgp-port 179
+    procmon.py --port 9101 --comm ironbgpd --bgp-port 179
     procmon.py --port 50001 --comm Bgp-main --comm IpRib ... --bgp-port 179
 
 Runs in a node's network namespace (containerlab `network-mode:

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measures how XRd absorbs a full table from pathvectord, and how long an
+"""Measures how XRd absorbs a full table from ironbgpd, and how long an
 urgent block takes to be installed meanwhile. Runs on the host, against the
 deployed xrd lab (README.md).
 
@@ -31,7 +31,7 @@ deployed xrd lab (README.md).
    the host time just before its RPC was sent. Then it withdraws the blocks
    and checks the router no longer holds them.
 
-The verdicts come from the router alone: pathvectord's RPC is the driver and
+The verdicts come from the router alone: ironbgpd's RPC is the driver and
 its view counts for nothing. A block the router does not hold, a count that
 never reaches its target, or a CLI answer that does not parse stops the run
 with the reason and exit status 1; it is never reported as a latency.
@@ -59,10 +59,10 @@ API = {name: f"http://{addr}:51200" for name, addr in NEIGHBORS.items()}
 METRICS = {name: f"http://{addr}:9179/metrics" for name, addr in NEIGHBORS.items()}
 BLOCK_RANGE = {"bulk": "198.18.0.0/16", "urgent": "198.19.0.0/16"}
 COMMUNITY = "64496:666"
-CLI = os.environ.get("PV_XRD_CLI", "pathvector")
+CLI = os.environ.get("PV_XRD_CLI", "ironbgp")
 
 # burst.py (the observe lab's loader) does the batched OriginateRoutes RPCs,
-# splitting any request pathvectord refuses as too large.
+# splitting any request ironbgpd refuses as too large.
 os.environ.setdefault("PATHVECTOR_ADDRESS", API["bulk"])
 os.environ.setdefault("PV_OBS_MGMT_NET", "pv-xrd-mgmt")
 sys.dont_write_bytecode = True  # no __pycache__ in the checkout
@@ -234,7 +234,7 @@ def block_times(prefix, year, keep):
 
 
 def originated(name):
-    """pathvectord's own count of originated routes (a precondition, not a
+    """ironbgpd's own count of originated routes (a precondition, not a
     verdict)."""
     import urllib.request
     with urllib.request.urlopen(METRICS[name], timeout=5) as r:

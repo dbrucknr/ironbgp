@@ -63,11 +63,11 @@ RFC 4271 §9.1; its result goes into the [Loc-RIB](#loc-rib).
 Border Gateway Protocol, the protocol routers use to tell each other which
 addresses they can reach. Version 4 is defined by RFC 4271. A program that
 speaks it is a "BGP speaker" (RFC 4271 §1.1). pathvector is a BGP speaker;
-its daemon is `pathvectord`.
+its daemon is `ironbgpd`.
 
 ## BGP Identifier
 
-A 32-bit, non-zero number that names a BGP speaker, usually written like an IPv4 address (`bgp_id` in pathvectord's configuration). It is carried in [OPEN](#open), decides which connection survives when two speakers connect to each other at once, and is a late tie-breaker in [best-path](#best-path) selection, lowest winning (RFC 6286; RFC 4271 §9.1.2.2 (f)).
+A 32-bit, non-zero number that names a BGP speaker, usually written like an IPv4 address (`bgp_id` in ironbgpd's configuration). It is carried in [OPEN](#open), decides which connection survives when two speakers connect to each other at once, and is a late tie-breaker in [best-path](#best-path) selection, lowest winning (RFC 6286; RFC 4271 §9.1.2.2 (f)).
 
 ## BLACKHOLE
 
@@ -81,7 +81,7 @@ ignoring it, is a choice that is made by each operator."
 
 BGP Monitoring Protocol (RFC 7854): a router sends a copy of what its BGP
 sessions carry to a monitoring station. "BMP is not suitable for use as a
-routing protocol." `pathvector-bmp` is a station; see [BMP](dev/bmp.md).
+routing protocol." `ironbgp-bmp` is a station; see [BMP](dev/bmp.md).
 
 ## Bound
 
@@ -108,15 +108,15 @@ are 12-octet values.
 
 ## Controller
 
-In this book: the program that tells pathvectord which routes to originate,
+In this book: the program that tells ironbgpd which routes to originate,
 through its gRPC [management API](dev/api.md). In a blocking deployment it is
 the system that decides which addresses to block. It is not part of
 pathvector.
 
 ## Daemon
 
-A program that runs in the background as a service. `pathvectord` is
-pathvector's BGP daemon; `pathvector` is the command-line tool that talks to
+A program that runs in the background as a service. `ironbgpd` is
+pathvector's BGP daemon; `ironbgp` is the command-line tool that talks to
 it.
 
 ## Discard route
@@ -144,13 +144,13 @@ other address families, an UPDATE containing only an empty MP_UNREACH_NLRI.
 
 ## Export policy
 
-The rules that decide which routes a [peer](#peer) may be sent, and may change them on the way out. When no rule matches, pathvectord rejects for eBGP peers and accepts for iBGP peers, unless the peer's `export_default` says otherwise (RFC 8212).
+The rules that decide which routes a [peer](#peer) may be sent, and may change them on the way out. When no rule matches, ironbgpd rejects for eBGP peers and accepts for iBGP peers, unless the peer's `export_default` says otherwise (RFC 8212).
 
 ## FIB
 
 Forwarding Information Base: the table a router actually uses to forward
-packets, built from the routes it has chosen. On Linux, pathvectord can install
-its chosen routes into a kernel routing table (`pathvector-sys`, rtnetlink).
+packets, built from the routes it has chosen. On Linux, ironbgpd can install
+its chosen routes into a kernel routing table (`ironbgp-sys`, rtnetlink).
 
 ## Finite state machine (FSM)
 
@@ -171,7 +171,7 @@ RFC 4724 §3; RFC 8538 extends it. See the [BGP chapter](bgp/index.md).
 
 ## gRPC
 
-The remote-procedure-call protocol pathvectord's management API uses. Its calls and messages are defined in [`proto/pathvector/v1/management.proto`](https://github.com/dbrucknr/ironbgp/blob/main/proto/pathvector/v1/management.proto).
+The remote-procedure-call protocol ironbgpd's management API uses. Its calls and messages are defined in [`proto/pathvector/v1/management.proto`](https://github.com/dbrucknr/ironbgp/blob/main/proto/pathvector/v1/management.proto).
 
 ## Hard Reset
 
@@ -191,7 +191,7 @@ Hold Timer to expire."
 
 ## Liveness and readiness
 
-Two separate health questions a supervisor asks a service. Liveness: is the process working at all, or should it be restarted? Readiness: should work be sent to it now? pathvectord answers them at `/livez` and `/readyz`; being ready says nothing about whether any BGP peer is up. See [Health and monitoring](deploy/health.md).
+Two separate health questions a supervisor asks a service. Liveness: is the process working at all, or should it be restarted? Readiness: should work be sent to it now? ironbgpd answers them at `/livez` and `/readyz`; being ready says nothing about whether any BGP peer is up. See [Health and monitoring](deploy/health.md).
 
 ## LOCAL_PREF
 
@@ -216,7 +216,7 @@ MULTI_EXIT_DISC, an optional [path attribute](#path-attribute) (type 4). A neigh
 
 ## MRAI
 
-Minimum Route Advertisement Interval: the shortest time between two announcements of the same prefix to the same peer (RFC 4271 §9.2.1.1). pathvectord applies 30 seconds to eBGP peers only, and never delays a [withdrawal](#withdrawal).
+Minimum Route Advertisement Interval: the shortest time between two announcements of the same prefix to the same peer (RFC 4271 §9.2.1.1). ironbgpd applies 30 seconds to eBGP peers only, and never delays a [withdrawal](#withdrawal).
 
 ## Next hop
 
@@ -256,7 +256,7 @@ A mandatory [path attribute](#path-attribute) saying how the route first entered
 ## Origination
 
 Announcing a route that this speaker itself creates, rather than one learned
-from a peer. pathvectord originates the routes a [controller](#controller)
+from a peer. ironbgpd originates the routes a [controller](#controller)
 asks for through `OriginationService`; they appear in its Loc-RIB with the
 peer `local`.
 
@@ -279,15 +279,15 @@ A block of IP addresses written as an address and a length, such as
 
 ## Prometheus metrics
 
-Named numbers, optionally with labels (such as `peer="192.0.2.2"`), published as text over HTTP in the format of Prometheus, a widely used monitoring system that collects them by fetching ("scraping") the endpoint. pathvectord serves them at `/metrics` when `metrics_port` is set.
+Named numbers, optionally with labels (such as `peer="192.0.2.2"`), published as text over HTTP in the format of Prometheus, a widely used monitoring system that collects them by fetching ("scraping") the endpoint. ironbgpd serves them at `/metrics` when `metrics_port` is set.
 
 ## Replay
 
-After pathvectord restarts, a [controller](#controller) sends its whole set of originated routes again, because pathvectord does not restore them itself. The `CompleteReplay` call tells the daemon the replay is complete.
+After ironbgpd restarts, a [controller](#controller) sends its whole set of originated routes again, because ironbgpd does not restore them itself. The `CompleteReplay` call tells the daemon the replay is complete.
 
 ## Restart Time
 
-The number of seconds, stated in a speaker's [Graceful Restart](#graceful-restart) capability, for which its peer may keep its routes after the session drops (RFC 4724 §3). In pathvectord it is `[daemon] graceful_restart_time`, capped at 4095, the largest value the field can hold.
+The number of seconds, stated in a speaker's [Graceful Restart](#graceful-restart) capability, for which its peer may keep its routes after the session drops (RFC 4724 §3). In ironbgpd it is `[daemon] graceful_restart_time`, capped at 4095, the largest value the field can hold.
 
 ## RIB
 
@@ -313,9 +313,9 @@ destinations." In BGP the destinations are one [prefix](#prefix).
 A message (ROUTE-REFRESH, RFC 2918) asking a peer to send its routes for one
 [address family](#address-family) again, without resetting the session. A
 router uses it to apply a changed import policy to routes it has already
-filtered. pathvectord answers one with a [table walk](#table-walk) for that
+filtered. ironbgpd answers one with a [table walk](#table-walk) for that
 peer (`fn on_route_refresh` in
-[`crates/pathvectord/src/daemon/route_refresh.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/route_refresh.rs)).
+[`crates/ironbgpd/src/daemon/route_refresh.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/daemon/route_refresh.rs)).
 
 ## Route reflector
 
@@ -339,7 +339,7 @@ Valid, Invalid and NotFound.
 
 The RPKI-to-Router protocol (RFC 8210, version 1; RFC 6810, version 0), by
 which a router fetches validated RPKI data from a trusted cache.
-`pathvector-rpki` implements the router side.
+`ironbgp-rpki` implements the router side.
 
 ## Session
 
@@ -354,7 +354,7 @@ A route a router keeps from a peer whose session ended, under [Graceful Restart]
 
 ## Table walk
 
-How pathvectord sends a whole table to a peer: a cursor visits the [Loc-RIB](#loc-rib)'s prefixes in order, a few at a time, instead of copying the table ([ADR-022](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-022--whole-table-outbound-work-is-a-paced-walk-in-prefix-order-with-bounded-lock-holds)). It is used when a session comes up, when an export policy changes, and for ROUTE-REFRESH.
+How ironbgpd sends a whole table to a peer: a cursor visits the [Loc-RIB](#loc-rib)'s prefixes in order, a few at a time, instead of copying the table ([ADR-022](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-022--whole-table-outbound-work-is-a-paced-walk-in-prefix-order-with-bounded-lock-holds)). It is used when a session comes up, when an export policy changes, and for ROUTE-REFRESH.
 
 ## Treat-as-withdraw
 

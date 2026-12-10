@@ -24,10 +24,10 @@ peers. It keeps everything it hears, then picks one
 - Outline: pathvector's own numbering of these steps and its two additions that
   are not RFC 4271 steps (locally originated routes first; older eBGP route
   preferred), from the
-  [pathvector-rib compliance table](../gen/rfc/pathvector-rib.md).
-- Outline: how pathvectord resolves next hops through the kernel routing table
+  [ironbgp-rib compliance table](../gen/rfc/ironbgp-rib.md).
+- Outline: how ironbgpd resolves next hops through the kernel routing table
   (`next_hop_table`), linking
-  [crates/pathvectord/README.md, Kernel routing tables](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/README.md#kernel-routing-tables).
+  [crates/ironbgpd/README.md, Kernel routing tables](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#kernel-routing-tables).
 
 ## The precise rules
 

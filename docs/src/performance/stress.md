@@ -20,7 +20,7 @@ convergence.
 Each step adds only the routes needed to reach the next table size, so compare
 times against the number of routes added, not the table size.
 
-| Table size afterwards | Routes added | pathvectord | GoBGP | Ratio |
+| Table size afterwards | Routes added | ironbgpd | GoBGP | Ratio |
 |---|---|---|---|---|
 | 10k  | 10k  | 0.03 s | 0.05 s | **1.7× faster** |
 | 100k | 90k  | 0.16 s | 0.36 s | **2.3× faster** |
@@ -33,7 +33,7 @@ times against the number of routes added, not the table size.
 
 RSS (resident set size) is the physical RAM the process actually occupies at a given moment.
 
-| Table size | pathvectord | GoBGP | Ratio |
+| Table size | ironbgpd | GoBGP | Ratio |
 |---|---|---|---|
 | 10k  | 15.6 MB  | 51.1 MB  | **3.3× less** |
 | 100k | 48.8 MB  | 122.0 MB | **2.5× less** |
@@ -42,7 +42,7 @@ RSS (resident set size) is the physical RAM the process actually occupies at a g
 | 750k | 313.5 MB | 691.0 MB | **2.2× less** |
 | 900k | 334.2 MB | 823.6 MB | **2.5× less** |
 
-Per-route cost at 900k: 0.37 KB (pathvectord) vs 0.91 KB (GoBGP). Because every
+Per-route cost at 900k: 0.37 KB (ironbgpd) vs 0.91 KB (GoBGP). Because every
 synthetic route has identical attributes, this is a best case for attribute
 interning; a real table will cost more per route.
 
@@ -55,7 +55,7 @@ just stress-release  # optimized build — numbers worth recording
 
 ## Allocator
 
-`pathvectord` and all criterion bench binaries use [jemalloc](https://github.com/jemalloc/jemalloc)
+`ironbgpd` and all criterion bench binaries use [jemalloc](https://github.com/jemalloc/jemalloc)
 as the global allocator via [`tikv-jemallocator`](https://crates.io/crates/tikv-jemallocator).
 
 BGP control-plane work is allocation-heavy: every route update clones AS paths, community

@@ -3,7 +3,7 @@
 
     python3 lab/xrd/test_measure.py
 
-Run by `cargo test -p pathvector-lab --test xrd_measure`. PV_XRD_MEASURE
+Run by `cargo test -p ironbgp-lab --test xrd_measure`. PV_XRD_MEASURE
 names another measure.py to test (a mutant, for the negative control).
 
 The router's counts include the urgent routes as well as the table: `bulk`'s

@@ -1,7 +1,7 @@
 {
   "uid": "pv-observe",
   "title": "pathvector lab: daemon, host and router",
-  "description": "lab/observe: pathvectord (pull, 1 s), probe latencies, host, and the router (gNMI push).",
+  "description": "lab/observe: ironbgpd (pull, 1 s), probe latencies, host, and the router (gNMI push).",
   "tags": [
     "pathvector",
     "lab"
@@ -48,7 +48,7 @@
     {
       "type": "timeseries",
       "title": "Block and unblock latency (probe), p50 and p99 over 30 s",
-      "description": "From the probe logs (pathvector-lab probe-exporter), judged as a run's report judges them (probe.rs block_window and unblock_window), once each window is final. Block: send time of the first lost target probe minus the block RPC time (an upper bound on when the block took effect). Unblock: receive time of the first target probe delivered after the withdraw RPC, in send order, minus its time. Both include the pathvector client's start-up (burst.py prints it as rpc_p50). Dots: each cycle's latest value.",
+      "description": "From the probe logs (ironbgp-lab probe-exporter), judged as a run's report judges them (probe.rs block_window and unblock_window), once each window is final. Block: send time of the first lost target probe minus the block RPC time (an upper bound on when the block took effect). Unblock: receive time of the first target probe delivered after the withdraw RPC, in send order, minus its time. Both include the pathvector client's start-up (burst.py prints it as rpc_p50). Dots: each cycle's latest value.",
       "id": 2,
       "datasource": {
         "type": "prometheus",
@@ -352,7 +352,7 @@
     },
     {
       "type": "row",
-      "title": "pathvectord (scraped at 1 s)",
+      "title": "ironbgpd (scraped at 1 s)",
       "id": 4,
       "collapsed": false,
       "gridPos": {
@@ -616,7 +616,7 @@
     },
     {
       "type": "timeseries",
-      "title": "pathvectord CPU (cores) and RSS",
+      "title": "ironbgpd CPU (cores) and RSS",
       "description": "From /proc of the host (procmon sidecar): user and system CPU over 5 s; resident set size on the right axis.",
       "id": 9,
       "datasource": {
@@ -635,7 +635,7 @@
             "type": "prometheus",
             "uid": "pv-observe-prometheus"
           },
-          "expr": "sum by (mode) (rate(pv_lab_process_cpu_seconds_total{comm=\"pathvectord\"}[5s]))",
+          "expr": "sum by (mode) (rate(pv_lab_process_cpu_seconds_total{comm=\"ironbgpd\"}[5s]))",
           "legendFormat": "cpu {{mode}}",
           "refId": "A",
           "range": true,
@@ -646,7 +646,7 @@
             "type": "prometheus",
             "uid": "pv-observe-prometheus"
           },
-          "expr": "pv_lab_process_resident_bytes{comm=\"pathvectord\"}",
+          "expr": "pv_lab_process_resident_bytes{comm=\"ironbgpd\"}",
           "legendFormat": "RSS",
           "refId": "B",
           "range": true,
@@ -697,7 +697,7 @@
     },
     {
       "type": "timeseries",
-      "title": "pathvectord CPU by thread name (cores)",
+      "title": "ironbgpd CPU by thread name (cores)",
       "description": "Per-thread CPU over 5 s, summed by thread name (the tokio workers share one).",
       "id": 10,
       "datasource": {
@@ -716,7 +716,7 @@
             "type": "prometheus",
             "uid": "pv-observe-prometheus"
           },
-          "expr": "sum by (thread) (rate(pv_lab_thread_cpu_seconds_total{comm=\"pathvectord\"}[5s])) > 0",
+          "expr": "sum by (thread) (rate(pv_lab_thread_cpu_seconds_total{comm=\"ironbgpd\"}[5s])) > 0",
           "legendFormat": "{{thread}}",
           "refId": "A",
           "range": true,
@@ -892,7 +892,7 @@
     },
     {
       "type": "state-timeline",
-      "title": "Session up: pathvectord's view and the router's (gNMI on-change)",
+      "title": "Session up: ironbgpd's view and the router's (gNMI on-change)",
       "description": "pathvectord_bgp_session_up, and the router's OpenConfig session-state == ESTABLISHED, pushed on change (last value carried forward).",
       "id": 13,
       "datasource": {
@@ -912,7 +912,7 @@
             "uid": "pv-observe-prometheus"
           },
           "expr": "pathvectord_bgp_session_up",
-          "legendFormat": "pathvectord {{peer}}",
+          "legendFormat": "ironbgpd {{peer}}",
           "refId": "A",
           "range": true,
           "instant": false

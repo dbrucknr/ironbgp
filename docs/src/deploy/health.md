@@ -4,7 +4,7 @@
 > [FIB](../glossary.md#fib) are, and the [configuration](configuration.md) settings
 > `health_port` and `metrics_port`.
 
-`pathvectord` answers two HTTP questions: "is the process alive?" (`/livez`)
+`ironbgpd` answers two HTTP questions: "is the process alive?" (`/livez`)
 and "is it doing its job?" (`/readyz`), each with a list of reasons when the
 answer is no. It also publishes Prometheus metrics for sessions, routes and
 the kernel. Point your supervisor at the first, your load balancer or
@@ -13,7 +13,7 @@ orchestrator at the second, and your alerting at the third.
 The authoritative lists are
 [ARCHITECTURE.md, Supervision and health](https://github.com/dbrucknr/ironbgp/blob/main/ARCHITECTURE.md#supervision-and-health)
 (every reason code) and
-[crates/pathvectord/README.md, Metrics reference](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/README.md#metrics-reference).
+[crates/ironbgpd/README.md, Metrics reference](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#metrics-reference).
 
 ## Liveness and readiness
 
@@ -40,7 +40,7 @@ are stable; `detail` is for people.
 **Ready does not mean any peer is Established**, nor that the controller has
 replayed its originated routes. Watch sessions with metrics (below), and
 replay with the `replay_timeout` hold
-([PERSISTENCE.md](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/PERSISTENCE.md#holding-sessions-until-the-controller-has-replayed)).
+([PERSISTENCE.md](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/PERSISTENCE.md#holding-sessions-until-the-controller-has-replayed)).
 
 **Nothing restarts the daemon but you.** A lost required task ends the process
 with status 1, abruptly (no NOTIFICATION; installed kernel routes stay until
@@ -73,7 +73,7 @@ Startup failures (exit 1, never ready) are coded
 Enable with `metrics_port` (conventionally `9179`). It binds
 `metrics_address`, loopback by default, has no authentication, and its series
 name every peer: firewall any wider address
-([Where `/metrics` listens](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/README.md#where-metrics-listens)).
+([Where `/metrics` listens](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#where-metrics-listens)).
 
 ```sh
 curl -s http://127.0.0.1:9179/metrics | grep '^pathvectord_'
@@ -148,7 +148,7 @@ pathvectord_rpki_answer_records / pathvectord_rpki_answer_records_limit >= 0.75
 The thresholds are starting points, not tested recommendations. Also alert on
 the process exiting (from your supervisor), since a required task's loss ends
 it. More queries:
-[Useful PromQL queries](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/README.md#useful-promql-queries).
+[Useful PromQL queries](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#useful-promql-queries).
 
 ## Logs
 
@@ -164,8 +164,8 @@ was ERROR only, and those warnings were lost unless `RUST_LOG` was set.
 
 `RUST_LOG` replaces the default when it names at least one directive:
 `RUST_LOG=info` adds startup, stop and Graceful Restart lines, and
-`RUST_LOG=info,pathvectord=debug` more. A per-crate filter such as
-`pathvectord=info` logs only that crate, at that level and above.
+`RUST_LOG=info,ironbgpd=debug` more. A per-crate filter such as
+`ironbgpd=info` logs only that crate, at that level and above.
 
 No INFO line is written per route, per received UPDATE or per management
 call (issue #258), so `RUST_LOG=info` is safe at any table size. DEBUG is not:
@@ -211,6 +211,6 @@ busy with a large table can take seconds to read a Cease: give it a
 The full sequence, the
 NOTIFICATION each kind of peer gets, and what a stop does not cover (SIGKILL,
 a crash, a lost task):
-[Stopping pathvectord](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/README.md#stopping-pathvectord).
+[Stopping ironbgpd](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#stopping-ironbgpd).
 Planned restarts and upgrades:
 [PILOT_RUNBOOK.md, Planned restart and upgrade](https://github.com/dbrucknr/ironbgp/blob/main/PILOT_RUNBOOK.md#5-planned-restart-and-upgrade).

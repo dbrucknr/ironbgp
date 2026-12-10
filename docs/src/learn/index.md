@@ -122,10 +122,10 @@ with; a [controller](../glossary.md#controller) is a separate program that
 tells pathvector, through its management API, which routes to announce.
 
 ```text
-                   controller or the `pathvector` CLI            (ch 6, ch 9)
+                   controller or the `ironbgp` CLI            (ch 6, ch 9)
                                    │ gRPC management API
                                    ▼
- ┌─────────────────────────── pathvectord ───────────────────────────────────┐
+ ┌─────────────────────────── ironbgpd ──────────────────────────────────────┐
  │                                                                           │
  │  management API ──▶ originated routes ──┐       metrics, health, logs     │
  │  (ch 6)              (ch 6, ch 7)       │       (ch 9)                    │
@@ -150,13 +150,13 @@ Where these live in the code:
 
 | Part | Crate or file |
 |---|---|
-| Entry point: reads the configuration, then runs the daemon | [`crates/pathvectord/src/main.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/main.rs), `fn main` |
-| The routing state the event loop owns | [`crates/pathvectord/src/daemon/state.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/state.rs), `struct DaemonState` |
-| The event loop that applies session events to it | [`crates/pathvectord/src/daemon/event_loop/mod.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/event_loop/mod.rs), `fn run_event_loop` |
-| Sessions, the FSM and the message codec | [`crates/pathvector-session`](https://github.com/dbrucknr/ironbgp/tree/main/crates/pathvector-session) |
-| The RIBs and best-path selection | [`crates/pathvector-rib`](https://github.com/dbrucknr/ironbgp/tree/main/crates/pathvector-rib) |
-| Import and export policy | [`crates/pathvector-policy`](https://github.com/dbrucknr/ironbgp/tree/main/crates/pathvector-policy) |
-| The command-line client | [`crates/pathvector`](https://github.com/dbrucknr/ironbgp/tree/main/crates/pathvector) |
+| Entry point: reads the configuration, then runs the daemon | [`crates/ironbgpd/src/main.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/main.rs), `fn main` |
+| The routing state the event loop owns | [`crates/ironbgpd/src/daemon/state.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/daemon/state.rs), `struct DaemonState` |
+| The event loop that applies session events to it | [`crates/ironbgpd/src/daemon/event_loop/mod.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/daemon/event_loop/mod.rs), `fn run_event_loop` |
+| Sessions, the FSM and the message codec | [`crates/ironbgp-session`](https://github.com/dbrucknr/ironbgp/tree/main/crates/ironbgp-session) |
+| The RIBs and best-path selection | [`crates/ironbgp-rib`](https://github.com/dbrucknr/ironbgp/tree/main/crates/ironbgp-rib) |
+| Import and export policy | [`crates/ironbgp-policy`](https://github.com/dbrucknr/ironbgp/tree/main/crates/ironbgp-policy) |
+| The command-line client | [`crates/ironbgp`](https://github.com/dbrucknr/ironbgp/tree/main/crates/ironbgp) |
 
 [Crate map](../how/crates.md) has one line per crate, and
 [How pathvector works](../how/index.md) shows the same daemon from the
@@ -168,25 +168,25 @@ From a checkout of the repository, build the daemon and the command-line
 client. This takes a few minutes the first time:
 
 ```bash
-cargo build -p pathvectord -p pathvector
+cargo build -p ironbgpd -p ironbgp
 ```
 
-The binaries are `target/debug/pathvectord` (the daemon) and
-`target/debug/pathvector` (the client). You need a Rust toolchain; the
+The binaries are `target/debug/ironbgpd` (the daemon) and
+`target/debug/ironbgp` (the client). You need a Rust toolchain; the
 [developer guide](../dev/daemon.md) has the details.
 
 ## Exercises
 
 ### Exercise 0.1: check a configuration without starting anything
 
-`pathvectord check <file>` reads a configuration and reports what a real
+`ironbgpd check <file>` reads a configuration and reports what a real
 start would decide, without opening a port or touching the kernel
-([`crates/pathvectord/src/main.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/main.rs),
+([`crates/ironbgpd/src/main.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/main.rs),
 `fn check`, which calls the same `preflight::prepare` as a real start). Run
 it on the configuration the containerlab tutorial uses:
 
 ```bash
-target/debug/pathvectord check lab/common/speaker/pathvectord.toml
+target/debug/ironbgpd check lab/common/speaker/pathvectord.toml
 echo "exit $?"
 ```
 
@@ -213,7 +213,7 @@ configuration, set the identifier to `0.0.0.0`, and check it again:
 
 ```bash
 sed 's/^bgp_id .*$/bgp_id = "0.0.0.0"/' lab/common/speaker/pathvectord.toml > /tmp/zero-id.toml
-target/debug/pathvectord check /tmp/zero-id.toml
+target/debug/ironbgpd check /tmp/zero-id.toml
 echo "exit $?"
 ```
 
@@ -229,20 +229,20 @@ exit 1
 ```
 
 The check is `fn check_bgp_id` in
-[`crates/pathvectord/src/validation/daemon.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/validation/daemon.rs).
+[`crates/ironbgpd/src/validation/daemon.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/validation/daemon.rs).
 RFC 6286 §2.1 says the identifier is "a 4-octet, unsigned, non-zero
 integer"; it relaxed RFC 4271's rule that it be an IP address, so zero is the
 only value refused. Try `local_as = 0` too: it is refused with RFC 7607 §2
 (`enum Unusable` in
-[`crates/pathvectord/src/validation/asn.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/validation/asn.rs)).
+[`crates/ironbgpd/src/validation/asn.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/validation/asn.rs)).
 
 </details>
 
 ### Exercise 0.3: the daemon has no `--help`
 
-Predict what `target/debug/pathvectord --help` prints. Then read the top of
+Predict what `target/debug/ironbgpd --help` prints. Then read the top of
 `fn main` in
-[`crates/pathvectord/src/main.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/main.rs)
+[`crates/ironbgpd/src/main.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/main.rs)
 and run it.
 
 <details>
@@ -252,11 +252,11 @@ and run it.
 failed to read --help: No such file or directory (os error 2)
 ```
 
-with exit status 1. `pathvectord` takes exactly one of `<config.toml>`,
+with exit status 1. `ironbgpd` takes exactly one of `<config.toml>`,
 `check <config.toml>` or `sidecar …` (the `USAGE` constant in `main.rs`).
 Anything that is not `check` or `sidecar` is treated as the path of a
 configuration file, so `--help` is a file name that does not exist. Running
-it with no argument at all prints the usage. The client, `pathvector`, does
+it with no argument at all prints the usage. The client, `ironbgp`, does
 have `--help`.
 
 </details>
@@ -266,7 +266,7 @@ have `--help`.
 - Say which route through the course fits you, and name the chapters on it.
 - Point on the map to where a route from a controller enters the daemon, and
   where it leaves for the router.
-- Run `pathvectord check` on a configuration and explain its exit status.
+- Run `ironbgpd check` on a configuration and explain its exit status.
 
 ## Go deeper
 

@@ -17,13 +17,13 @@ topology:
   nodes:
     speaker:
       kind: linux
-      image: ${PV_LAB_SPEAKER_IMAGE:=pathvector-e2e:latest}
+      image: ${PV_LAB_SPEAKER_IMAGE:=ironbgp-e2e:latest}
       entrypoint: sh /lab/entrypoint.sh
       binds:
         - speaker/entrypoint.sh:/lab/entrypoint.sh:ro
         - speaker/${PV_LAB_CASE:=multihop}.toml:/lab/pathvectord.toml:ro
       env:
-        RUST_LOG: ${PV_LAB_RUST_LOG:=pathvectord=info,pathvector_session=info}
+        RUST_LOG: ${PV_LAB_RUST_LOG:=ironbgpd=info,ironbgp_session=info}
 
     mid:
       kind: linux

@@ -1,8 +1,8 @@
 # Lab
 
-containerlab topologies that judge `pathvectord` from outside: by what a
+containerlab topologies that judge `ironbgpd` from outside: by what a
 receiving router holds and by whether packets arrive (#276, #277). The
-testcontainers suite in `pathvector-e2e` is unchanged; this adds routed
+testcontainers suite in `ironbgp-e2e` is unchanged; this adds routed
 topologies with traffic.
 
 Nothing here proves anything about hardware forwarding, scale, or a
@@ -21,7 +21,7 @@ same session and on a second one, and what the router costs, use
 [`xrd/`](xrd/README.md). Its README covers getting XRd and setting up the host
 (hugepages, inotify, CPUs).
 
-For what XRd does with pathvectord's routes when pathvectord stops (SIGTERM,
+For what XRd does with ironbgpd's routes when ironbgpd stops (SIGTERM,
 SIGKILL, a planned restart with the Forwarding State bit, a controller slower
 than the replay timeout) or the router resets the session (#283), use
 [`xrd-restart/`](xrd-restart/README.md).
@@ -33,7 +33,7 @@ The two are the same lab with a different receiving router: FRR 10.7.1
 addresses, probes and sidecars are identical.
 
 ```text
-                runner (host) --gRPC--> speaker: pathvectord, AS 64496
+                runner (host) --gRPC--> speaker: ironbgpd, AS 64496
                                           | eth1 198.51.100.2/24, 2001:db8:100::2/64
                                           |   one eBGP session, IPv4 + IPv6 unicast
                                           | eth1 198.51.100.1/24, 2001:db8:100::1/64
@@ -67,7 +67,7 @@ cEOS is not redistributable. Import your own image (`docker import
 cEOS-lab-<version>.tar.xz ceos:<version>`) and pass its tag with
 `--router-image`; the run records the image ID. The runner refuses to run
 cEOS without `--router-image`, and stops before deploying if that image, or
-the pathvectord image, is not available locally. The `ceos:4.32.0F` default
+the ironbgpd image, is not available locally. The `ceos:4.32.0F` default
 in the topology is only the tag the import command above gives that version,
 for deploying by hand.
 
@@ -75,8 +75,8 @@ Every other image is pinned by digest, and the digests are multi-platform
 indexes: FRR (`linux/amd64`, `arm64`, `ppc64le`, `s390x`) and
 `nicolaka/netshoot` (`linux/amd64`, `arm64`). containerlab pulls them on
 the first deploy.
-`tools/pathvector-lab/tests/portable.rs` (part of `cargo test`) fails if a file
-under `lab/` or `tools/pathvector-lab/` names a host path, or if a topology
+`tools/ironbgp-lab/tests/portable.rs` (part of `cargo test`) fails if a file
+under `lab/` or `tools/ironbgp-lab/` names a host path, or if a topology
 deploys an image that is neither pinned by digest nor supplied by the user.
 
 ### How the router turns a route into a block
@@ -111,14 +111,14 @@ Requirements: Linux, Docker, containerlab run as root or as a member of the
 Each run records the versions it ran with in `run.json`. macOS needs a Linux
 VM; not tried.
 
-From a fresh clone nothing else is needed: `just lab` builds the pathvectord
+From a fresh clone nothing else is needed: `just lab` builds the ironbgpd
 image, containerlab pulls the pinned images, and evidence goes to the
 system's temporary directory unless `--out` or `PV_LAB_OUT` says otherwise.
 The runner finds the topology from the repository root, so it can be started
 from any directory in the checkout.
 
 ```sh
-just lab            # build a uniquely tagged pathvectord image, one run
+just lab            # build a uniquely tagged ironbgpd image, one run
 just lab-controls   # the same image: a passing run, then every control
 just lab --router ceos --router-image ceos:4.32.0F --cycles 10
 ```
@@ -126,16 +126,16 @@ just lab --router ceos --router-image ceos:4.32.0F --cycles 10
 Or by hand, after building an image:
 
 ```sh
-docker build --target pathvectord -f tools/pathvector-e2e/Dockerfile.pathvectord \
-    -t pathvector-lab:$(git rev-parse --short HEAD)-$(date +%s) .
-cargo run -p pathvector-lab -- run --speaker-image <that tag> [--cycles 10]
-cargo run -p pathvector-lab -- run --speaker-image <that tag> --control no-discard
-cargo run -p pathvector-lab -- controls --speaker-image <that tag>
+docker build --target ironbgpd -f tools/ironbgp-e2e/Dockerfile.ironbgpd \
+    -t ironbgp-lab:$(git rev-parse --short HEAD)-$(date +%s) .
+cargo run -p ironbgp-lab -- run --speaker-image <that tag> [--cycles 10]
+cargo run -p ironbgp-lab -- run --speaker-image <that tag> --control no-discard
+cargo run -p ironbgp-lab -- controls --speaker-image <that tag>
 ```
 
 Every run gets a unique lab name (`pvl-<time>-<pid>`), so runs do not
 collide, and writes its evidence to `$PV_LAB_OUT/<name>` (default
-`$TMPDIR/pathvector-lab/<name>`); a directory inside the repository is
+`$TMPDIR/ironbgp-lab/<name>`); a directory inside the repository is
 refused. The exit status is 0 only for a pass.
 
 The handbook's [containerlab tutorial](https://dbrucknr.github.io/ironbgp/tutorials/containerlab/index.html)
@@ -163,11 +163,11 @@ stays open for that; the record format is to be agreed with [#291].
 
 The scenario declares every assertion before it starts. A run passes only if
 each declared assertion produced at least one result and every result passed
-(`tools/pathvector-lab/src/verdict.rs`). A missing observation, a timeout, output
+(`tools/ironbgp-lab/src/verdict.rs`). A missing observation, a timeout, output
 that does not parse, a helper that dies, an empty capture, or a failed
 collection or teardown is a failure with a reason, never a pass.
 
-Oracles are the receiving router and the traffic. `pathvectord`'s API is only
+Oracles are the receiving router and the traffic. `ironbgpd`'s API is only
 the driver; its own RIB and logs count for nothing.
 
 | Assertion | Read from |
@@ -202,13 +202,13 @@ containers share the host clock.
 
 ## Negative controls
 
-`pathvector-lab controls` runs a passing baseline, then each of these. Each
+`ironbgp-lab controls` runs a passing baseline, then each of these. Each
 must fail, and on the named assertion: failing for some other reason would not
 show that the oracle for that defect works. The named assertion must have run
 and failed; a result that is missing (because the deploy or an earlier step
 broke) does not count, and fails the sweep with the reason. The one exception
 is `skip-assertion`, whose run must show its target missing and nothing else
-(`judge_case` in `tools/pathvector-lab/src/scenario.rs`).
+(`judge_case` in `tools/ironbgp-lab/src/scenario.rs`).
 
 | Control | Defect | Must fail on |
 |---|---|---|
@@ -246,13 +246,13 @@ The record schema is provisional until [#291].
 ## Adding a router
 
 The lab's types (`Family`, `Prefix`, `BgpRoute`, `KernelRoute`) are its own
-on purpose, not `pathvector-types`' or `pathvector-client`'s: the router's
+on purpose, not `ironbgp-types`' or `ironbgp-client`'s: the router's
 view is parsed and represented independently of pathvector's code, so a bug in
 its prefix, `AS_PATH` or community handling cannot sit on both sides of a
-comparison, and the daemon is reached only through `pathvector-client`, as a
+comparison, and the daemon is reached only through `ironbgp-client`, as a
 controller reaches it.
 
-The scenario only sees the `Receiver` trait (`tools/pathvector-lab/src/router.rs`):
+The scenario only sees the `Receiver` trait (`tools/ironbgp-lab/src/router.rs`):
 session state per family, the BGP route for a prefix, kernel routes for a
 prefix, version and diagnostics. `frr.rs` and `ceos.rs` are the two adapters.
 A new router is a topology directory with the same node names and addresses,

@@ -1,4 +1,4 @@
-# pathvectord in the frr-block lab. Lab values only: RFC 5398 AS numbers,
+# ironbgpd in the frr-block lab. Lab values only: RFC 5398 AS numbers,
 # RFC 5737 and RFC 3849 addresses.
 
 [daemon]

@@ -1,5 +1,0 @@
----
-source: crates/pathvector/src/dashboard.rs
-expression: output
----
-" Daemon: http://127.0.0.1:50051 | ○ route stream ended | q: quit                "

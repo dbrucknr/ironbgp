@@ -9,10 +9,10 @@ pull request; a local stable newer than that can report lints CI does not.
 
 | Command | Where CI runs it |
 |---|---|
-| `cargo clippy --workspace --exclude pathvector-e2e --all-targets -- -D warnings -A clippy::similar_names` | Lint job. Same as `just lint` |
-| `cargo clippy -p pathvector-e2e --all-targets -- -D warnings` | e2e job, after the images are built. Also the first step of `just e2e` |
+| `cargo clippy --workspace --exclude ironbgp-e2e --all-targets -- -D warnings -A clippy::similar_names` | Lint job. Same as `just lint` |
+| `cargo clippy -p ironbgp-e2e --all-targets -- -D warnings` | e2e job, after the images are built. Also the first step of `just e2e` |
 
-`pathvector-e2e` is linted separately because it pulls in `testcontainers`, a
+`ironbgp-e2e` is linted separately because it pulls in `testcontainers`, a
 heavy dependency the other jobs do not need.
 
 ## Linux-only code on macOS
@@ -44,17 +44,17 @@ docker volume ls --filter name=pathvector-linux-target-   # one per checkout; re
 
 ## Lockfile of the fuzz crate
 
-`pathvector-fuzz` is outside the workspace, so no other pull-request job reads
+`ironbgp-fuzz` is outside the workspace, so no other pull-request job reads
 its lockfile. The Lint job fails when it no longer matches the manifests
 (dependency resolution only, no compilation):
 
 ```sh
-cargo metadata --locked --format-version 1 --manifest-path tools/pathvector-fuzz/Cargo.toml > /dev/null
+cargo metadata --locked --format-version 1 --manifest-path tools/ironbgp-fuzz/Cargo.toml > /dev/null
 ```
 
 If it fails, run the same command without `--locked`, or `cargo update
---manifest-path tools/pathvector-fuzz/Cargo.toml -p <crate>` for a targeted change,
-and commit `tools/pathvector-fuzz/Cargo.lock`.
+--manifest-path tools/ironbgp-fuzz/Cargo.toml -p <crate>` for a targeted change,
+and commit `tools/ironbgp-fuzz/Cargo.lock`.
 
 ## This book
 

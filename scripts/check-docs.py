@@ -57,7 +57,7 @@ PROTO_TYPE = re.compile(r"^\s*(?:message|enum)\s+(\w+)", re.M)
 DECIMAL = re.compile(r"(?<![\w.])\d+\.\d+(?![\w.])")
 # The page whose own figures must come from the result files, and those files.
 PERFORMANCE_PAGE = BOOK / "performance" / "index.md"
-RESULT_SOURCES = ["tools/pathvector-stress/results", "tools/pathvector-loadtest/HEADTOHEAD.md"]
+RESULT_SOURCES = ["tools/ironbgp-stress/results", "tools/ironbgp-loadtest/HEADTOHEAD.md"]
 
 
 def slugify(heading: str) -> str:
@@ -141,7 +141,7 @@ def generated_checks(pages, included_in) -> list:
         if not any(h == name or h.endswith("." + name) for h in headings):
             errors.append(f"gen/api.md has no heading for {name}")
 
-    capacity_csv = ROOT / "tools" / "pathvector-stress" / "results" / "capacity.csv"
+    capacity_csv = ROOT / "tools" / "ironbgp-stress" / "results" / "capacity.csv"
     with capacity_csv.open(encoding="utf-8", newline="") as f:
         csv_rows = sum(1 for _ in csv.reader(f)) - 1
     capacity = GEN / "capacity.md"
@@ -231,12 +231,12 @@ def lab_build_checks() -> list:
     """The observe lab measures the daemon, so its image must be a release
     build: the Dockerfile defaults to debug, and a debug daemon's pump and lock
     figures describe the build, not the daemon. Every documented build of the
-    pathvectord stage in its README must ask for the release profile."""
+    ironbgpd stage in its README must ask for the release profile."""
     readme = ROOT / "lab/observe/README.md"
     text = readme.read_text(encoding="utf-8").replace("\\\n", " ")
-    builds = [line for line in text.splitlines() if "docker build" in line and "pathvectord" in line]
+    builds = [line for line in text.splitlines() if "docker build" in line and "ironbgpd" in line]
     if not builds:
-        return [f"{readme.relative_to(ROOT)}: no `docker build` of pathvectord found"]
+        return [f"{readme.relative_to(ROOT)}: no `docker build` of ironbgpd found"]
     return [
         f"{readme.relative_to(ROOT)}: `{line.strip()}` lacks --build-arg CARGO_PROFILE=release"
         for line in builds

@@ -6,7 +6,7 @@
 members = ["crates/*", "tools/*"]
 # cargo-fuzz crates must not be part of the workspace; it has its own
 # Cargo.lock (checked by CI's "Fuzz lockfile is current" step).
-exclude = ["tools/pathvector-fuzz"]
+exclude = ["tools/ironbgp-fuzz"]
 resolver = "3"
 
 [workspace.package]
@@ -20,15 +20,15 @@ keywords = ["bgp", "routing", "networking"]
 
 [workspace.dependencies]
 # Internal crates
-pathvector-credentials = { path = "crates/pathvector-credentials", version = "0.1.0" }
-pathvector-sys     = { path = "crates/pathvector-sys",     version = "0.1.0" }
-pathvector-types   = { path = "crates/pathvector-types",   version = "0.1.0" }
-pathvector-policy  = { path = "crates/pathvector-policy",  version = "0.1.0" }
-pathvector-rib     = { path = "crates/pathvector-rib",     version = "0.1.0" }
-pathvector-session = { path = "crates/pathvector-session", version = "0.1.0" }
-pathvector-bmp     = { path = "crates/pathvector-bmp",     version = "0.1.0" }
-pathvector-rpki    = { path = "crates/pathvector-rpki",    version = "0.1.0" }
-pathvector-client  = { path = "crates/pathvector-client",  version = "0.2.0" }
+ironbgp-credentials = { path = "crates/ironbgp-credentials", version = "0.1.0" }
+ironbgp-sys     = { path = "crates/ironbgp-sys",     version = "0.1.0" }
+ironbgp-types   = { path = "crates/ironbgp-types",   version = "0.1.0" }
+ironbgp-policy  = { path = "crates/ironbgp-policy",  version = "0.1.0" }
+ironbgp-rib     = { path = "crates/ironbgp-rib",     version = "0.1.0" }
+ironbgp-session = { path = "crates/ironbgp-session", version = "0.1.0" }
+ironbgp-bmp     = { path = "crates/ironbgp-bmp",     version = "0.1.0" }
+ironbgp-rpki    = { path = "crates/ironbgp-rpki",    version = "0.1.0" }
+ironbgp-client  = { path = "crates/ironbgp-client",  version = "0.2.0" }
 
 # External dependencies
 clap       = { version = "4", features = ["derive", "env"] }

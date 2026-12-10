@@ -17,12 +17,12 @@ network to throw away traffic to that prefix, usually to absorb an attack.
 - Outline: the `AS:value` notation (e.g. `64496:666`); the well-known
   NO_EXPORT, NO_ADVERTISE and NO_EXPORT_SUBCONFED; large communities
   (`64496:1:2`); attaching communities to an originated route with
-  `pathvector route originate … --community 64496:666`.
+  `ironbgp route originate … --community 64496:666`.
 - Outline: BLACKHOLE needs an agreement per session and an authorised prefix;
-  pathvectord's `blackhole_authorized_prefixes` is that agreement, and an honoured
+  ironbgpd's `blackhole_authorized_prefixes` is that agreement, and an honoured
   request becomes a kernel null route and is never exported. Source:
-  [crates/pathvectord/README.md, BLACKHOLE routes (RFC 7999)](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/README.md#blackhole-routes-rfc-7999)
-  and the [pathvectord compliance table](../gen/rfc/pathvectord.md).
+  [crates/ironbgpd/README.md, BLACKHOLE routes (RFC 7999)](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#blackhole-routes-rfc-7999)
+  and the [ironbgpd compliance table](../gen/rfc/ironbgpd.md).
 
 ## The precise rules
 

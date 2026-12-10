@@ -1,4 +1,4 @@
-# pathvectord in the ceos-multihop lab, case `multihop`: the router is two
+# ironbgpd in the ceos-multihop lab, case `multihop`: the router is two
 # hops away, so the session sends at TTL 2. Lab values only: RFC 5398 AS
 # numbers, RFC 5737 and RFC 3849 addresses.
 

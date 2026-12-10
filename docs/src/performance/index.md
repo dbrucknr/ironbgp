@@ -5,7 +5,7 @@
 > receiving peer are ([Start here](../start/index.md)). Commands to rerun every
 > figure: [Benchmarks and harnesses](../commands/benchmarks.md).
 
-**In short.** On one machine, over loopback, to one receiving router, pathvectord
+**In short.** On one machine, over loopback, to one receiving router, ironbgpd
 has been measured originating 1M and 3M IPv4 or IPv6 routes and sending them as
 a full table, while a controller blocked and unblocked single prefixes. Several
 things a production deployment depends on have **not** been measured yet; they
@@ -43,7 +43,7 @@ The full `capacity.csv`, grouped by date, commit and machine, is rendered on
 [Capacity data](../gen/capacity.md). The earliest rows (2026-12-02) include
 GoBGP 4.12 as a second origination daemon, with the caveats in
 [that report](../gen/results/2026-12-02-capacity-3m.md); the later rows compare
-pathvectord builds with each other.
+ironbgpd builds with each other.
 
 ### Inbound against BIRD, FRR and GoBGP
 
@@ -57,7 +57,7 @@ Caveats, as recorded with the results:
 
 {{#include ../gen/extract/headtohead-caveats.md}}
 
-More: [Full-table inbound processing](inbound.md) (pathvectord before and after
+More: [Full-table inbound processing](inbound.md) (ironbgpd before and after
 its route-storage rework) and the older [synthetic stress test](stress.md).
 
 ## Not yet measured
@@ -88,7 +88,7 @@ How to reproduce each kind of figure:
 | Origination, memory, send times, block latency | `just headtohead-images`, then `just capacity …` with the command in the report's Method section | [2026-12-04 report, Method](../gen/results/2026-12-04-capacity-ipv4-ipv6.md#method); wire latencies also need a packet capture, described there |
 | Inbound head-to-head | `just headtohead ./latest-bview.gz --peers 1,4,8 --runs 3` | [HEADTOHEAD.md, Method](../gen/results/headtohead.md#method) |
 | Inbound, one peer and several | `just mrt <dump> 5`, `just loadtest <dump> --loaders 8 --scenarios converge --probe-interval-ms 0` | [Full-table inbound processing](inbound.md#how-we-measure) |
-| Behaviour unchanged by a performance change | `just equivalence <dump> main` | [tools/pathvector-loadtest/README.md](https://github.com/dbrucknr/ironbgp/blob/main/tools/pathvector-loadtest/README.md#equivalence-does-a-change-alter-behaviour) |
+| Behaviour unchanged by a performance change | `just equivalence <dump> main` | [tools/ironbgp-loadtest/README.md](https://github.com/dbrucknr/ironbgp/blob/main/tools/ironbgp-loadtest/README.md#equivalence-does-a-change-alter-behaviour) |
 
 To add a result: follow [Adding a run](../gen/results/index.md#adding-a-run).
 The dated report and the new `capacity.csv` rows appear in this book on the next
@@ -99,5 +99,5 @@ build.
 - [Results index](../gen/results/index.md) and every dated report under it
 - [Capacity data](../gen/capacity.md)
 - [Head-to-head (inbound)](../gen/results/headtohead.md)
-- Historical: [pathvector-stress baseline](https://github.com/dbrucknr/ironbgp/blob/main/tools/pathvector-stress/README.md#baseline-results-2026-06-17-apple-m2-max-release-binary),
+- Historical: [ironbgp-stress baseline](https://github.com/dbrucknr/ironbgp/blob/main/tools/ironbgp-stress/README.md#baseline-results-2026-06-17-apple-m2-max-release-binary),
   [plans/performance-history.md](https://github.com/dbrucknr/ironbgp/blob/main/plans/performance-history.md)

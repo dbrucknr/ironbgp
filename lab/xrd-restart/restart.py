@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Restarts pathvectord, or resets its session from the router, and judges
+"""Restarts ironbgpd, or resets its session from the router, and judges
 what XRd did with its routes: from the router's counts, its RIB and CEF
 timestamps, its log and its BGP trace. Runs on the host, against the deployed
 xrd-restart lab (README.md). Issue #283.
@@ -27,7 +27,7 @@ The verdicts come from the router alone:
 - **End-of-RIB:** when XR received it, against when the controller called
   CompleteReplay.
 
-A planned restart (pathvectord's contract, ADR-027), or a crash with
+A planned restart (ironbgpd's contract, ADR-027), or a crash with
 forwarding_state_after_crash (ADR-073), fails the run if the
 table was short or any route of T was installed again. Otherwise retention
 is recorded against the RFC's prediction, not judged: the router's
@@ -100,9 +100,9 @@ CONFIGS = {
 #                    exchanged, and XR does not send it)
 #   flushed-at-up    retained while down, removed when the session returns
 #                    with the Forwarding State bit clear (RFC 4724 section 4.2)
-# hard: the prediction is pathvectord's contract (ADR-027, ADR-073), so a run that
+# hard: the prediction is ironbgpd's contract (ADR-027, ADR-073), so a run that
 # does not keep the table fails. Elsewhere the router's behaviour is recorded
-# against the prediction: it is the finding, not a pathvectord failure.
+# against the prediction: it is the finding, not an ironbgpd failure.
 SCENARIOS = {
     "sigterm-withdraw": {"config": "withdraw", "event": "TERM", "pace": "normal",
                          "predict": "flushed-at-stop"},
@@ -122,7 +122,7 @@ SCENARIOS = {
                      "hard": True},
     # XR resets the session: with a NOTIFICATION (Cease, Administrative
     # Reset), or, with `graceful`, by closing it as a restart would.
-    # pathvectord, still running, reopens with F = 1 (RFC 8538 section 4).
+    # ironbgpd, still running, reopens with F = 1 (RFC 8538 section 4).
     "clear": {"config": "retain-f", "event": "clear", "pace": "none",
               "predict": "flushed-at-stop"},
     "clear-graceful": {"config": "retain-f", "event": "clear-graceful", "pace": "none",
@@ -255,14 +255,14 @@ def speaker_running():
 
 
 def stop_speaker(signal):
-    """Sends `signal` to pathvectord (the container's process 1) and waits
+    """Sends `signal` to ironbgpd (the container's process 1) and waits
     until it has exited. Returns (signal time, exit seen)."""
     t = now()
     subprocess.run(["docker", "kill", "-s", signal, SPEAKER], capture_output=True, check=True)
     end = time.monotonic() + 30
     while speaker_running():
         if time.monotonic() > end:
-            raise Stop(f"pathvectord did not exit within 30 s of SIG{signal}")
+            raise Stop(f"ironbgpd did not exit within 30 s of SIG{signal}")
         time.sleep(0.02)
     return t, now()
 
