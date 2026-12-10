@@ -2002,6 +2002,10 @@ Do **not** rely on graceful restart to carry your routes across a restart of iro
 - Its first OPEN to each peer therefore has the F bit clear. A peer keeps your routes while
   ironbgpd is down (up to the restart time). When the session re-establishes, a peer that
   follows RFC 4724 removes them at once, and learns them again as ironbgpd advertises them.
+  Two opt-in settings, for `fib_install = false` only, set the F bit on evidence instead:
+  `forwarding_state_after_restart` after a planned stop and `forwarding_state_after_crash`
+  after any restart that read the originated-route store intact (see
+  [PERSISTENCE.md](PERSISTENCE.md#setting-the-f-bit-after-a-planned-restart-opt-in)).
 
 With `selection_deferral_time` set, that last gap lasts until ironbgpd's deferred
 advertisement. [`replay_timeout`](PERSISTENCE.md#holding-sessions-until-the-controller-has-replayed)
@@ -2012,8 +2016,8 @@ routes originated over gRPC must also be re-added after a restart. See
 [PERSISTENCE.md](PERSISTENCE.md#graceful-restart-does-not-preserve-originated-routes) for what
 two implementations were seen to do, and a proposed design.
 
-Keeping the kernel routes across a restart, which would allow the F bit, is not implemented
-(see `TODO.md`).
+Keeping the kernel routes across a restart, which would allow the F bit with
+`fib_install = true`, is not implemented (see `TODO.md`).
 
 ### When a peer's session is lost
 

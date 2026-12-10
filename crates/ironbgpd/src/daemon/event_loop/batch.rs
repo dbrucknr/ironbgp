@@ -107,12 +107,13 @@ pub(in crate::daemon) async fn on_session_events(
         SessionEvent::RouteUpdate(msg) => {
             let notify_err = s.on_route_update(peer_ip, msg);
             crate::metrics::on_route_update(peer_ip);
-            // handle_update returns Some(NotificationMessage) only for
+            // on_route_update returns Some(NotificationMessage) for a
+            // max-prefix Cease (RFC 4486 §4), and otherwise only for
             // conditions RFC 7606 still classifies as session-reset-worthy
             // (e.g. duplicate MP_REACH/MP_UNREACH_NLRI — Malformed Attribute
             // List). A missing well-known mandatory attribute is normally
             // NOT one of them: RFC 7606 §3(d) requires treat-as-withdraw
-            // instead, and handle_update returns None for that case. The
+            // instead, and process_update returns None for that case. The
             // exception is RFC 7606 §5.2 "Missing NLRI": an UPDATE with path
             // attributes other than MP_UNREACH_NLRI but no reachable NLRI at
             // all can't be confidently treated-as-withdraw (there's nothing
