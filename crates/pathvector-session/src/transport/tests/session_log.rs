@@ -262,3 +262,157 @@ fn a_hard_reset_is_judged_by_the_notification_it_carries() {
         data: vec![],
     }));
 }
+
+/// Codex review of #492: a collision candidate (RFC 4271 §6.8) that answers
+/// our OPEN with a NOTIFICATION is logged as the session's own connection
+/// would be, at WARN, marked as the candidate's. Of RFC 4271 §8.2.2
+/// `OpenSent`'s replies, a version error (Event 24) sends nothing, and any
+/// other NOTIFICATION (Event 25) gets FSM Error, RFC 6608 §4 subcode 1
+/// ("Receive Unexpected Message in `OpenSent` State"), itself an error, so
+/// WARN. WARN is shown by the daemon's default filter, which enables
+/// `pathvectord::session` at INFO (ADR-079); the capture here is at WARN.
+#[tokio::test]
+async fn a_collision_candidates_notifications_are_logged_at_warn() {
+    let cases = [
+        (
+            NotificationMessage {
+                error: NotificationError::OpenMessage(OpenMsgError::UnsupportedVersionNumber),
+                data: vec![0, 3],
+            },
+            "notification=OPEN Message Error/Unsupported Version Number",
+            None,
+        ),
+        (
+            NotificationMessage {
+                error: NotificationError::Cease(CeaseError::ConnectionRejected),
+                data: vec![],
+            },
+            "notification=Cease/Connection Rejected",
+            Some(
+                "notification=Finite State Machine Error/Receive Unexpected Message in OpenSent State",
+            ),
+        ),
+    ];
+    for (received, received_name, reply_name) in cases {
+        let buffer = Buffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(buffer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let (handle, _existing_peer) = spawn_to_open_confirm(Ipv4Addr::new(10, 0, 0, 2)).await;
+        let (incoming, mut candidate_peer) = candidate_pair().await;
+        handle
+            .incoming_sender()
+            .send(SessionCommand::IncomingConnection(incoming))
+            .await
+            .unwrap();
+        expect_our_open_on_candidate(&mut candidate_peer).await;
+        candidate_peer
+            .send(BgpMessage::Notification(received))
+            .await
+            .unwrap();
+        // The candidate is closed once both lines are written.
+        let rest = tokio::time::timeout(Duration::from_secs(1), async {
+            while candidate_peer.recv().await.is_some() {}
+        })
+        .await;
+        assert!(rest.is_ok(), "the candidate was never closed");
+
+        let line = buffer.line("NOTIFICATION received");
+        assert!(line.contains(" WARN "), "{line}");
+        assert!(line.contains(SESSION_LOG_TARGET), "{line}");
+        assert!(line.contains("session{peer=127.0.0.1"), "{line}");
+        assert!(
+            line.contains("connection=\"collision_candidate\""),
+            "{line}"
+        );
+        assert!(line.contains(received_name), "{line}");
+        assert!(
+            !line.contains("fsm_state"),
+            "the session's state is not the candidate's: {line}"
+        );
+        match reply_name {
+            Some(reply_name) => {
+                let line = buffer.line("NOTIFICATION sent");
+                assert!(line.contains(" WARN "), "{line}");
+                assert!(
+                    line.contains("connection=\"collision_candidate\""),
+                    "{line}"
+                );
+                assert!(line.contains(reply_name), "{line}");
+            }
+            None => assert!(
+                !buffer.text().contains("NOTIFICATION sent"),
+                "RFC 4271 §8.2.2 Event 24 sends nothing:\n{}",
+                buffer.text()
+            ),
+        }
+        drop(handle);
+    }
+}
+
+/// The session's own lines have no `connection` field: it marks a candidate's.
+#[tokio::test(flavor = "current_thread")]
+async fn the_sessions_own_notification_lines_have_no_connection_field() {
+    let (buffer, _guard) = capture();
+    let (mock, mut peer) = MockTransport::pair();
+    let mut handle = spawn_with(config(), mock);
+    handle.start().await;
+    complete_handshake(&mut handle, &mut peer, peer_open_from(64496)).await;
+    peer.recv_tx
+        .send(Ok(BgpMessage::Notification(NotificationMessage {
+            error: NotificationError::HoldTimerExpired,
+            data: vec![],
+        })))
+        .unwrap();
+    let _ = expect_terminated(&mut handle, Duration::from_secs(1)).await;
+    let line = buffer.line("NOTIFICATION received");
+    assert!(!line.contains("connection="), "{line}");
+    assert!(line.contains("fsm_state=Established"), "{line}");
+}
+
+/// A candidate whose OPEN fails validation is answered on that connection
+/// (RFC 4271 §6.2: "If the Autonomous System field of the OPEN message is
+/// unacceptable, then the Error Subcode MUST be set to Bad Peer AS"), and
+/// that NOTIFICATION is logged as the candidate's, at WARN. The test
+/// configuration expects AS 65002; the candidate says 64511.
+#[tokio::test]
+async fn a_rejected_candidates_open_error_is_logged_at_warn() {
+    let buffer = Buffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(buffer.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let (handle, _existing_peer) = spawn_to_open_confirm(Ipv4Addr::new(10, 0, 0, 2)).await;
+    let (incoming, mut candidate_peer) = candidate_pair().await;
+    handle
+        .incoming_sender()
+        .send(SessionCommand::IncomingConnection(incoming))
+        .await
+        .unwrap();
+    expect_our_open_on_candidate(&mut candidate_peer).await;
+    candidate_peer.send(peer_open_from(64511)).await.unwrap();
+    expect_candidate_closed_with(
+        &mut candidate_peer,
+        NotificationError::OpenMessage(OpenMsgError::BadPeerAs),
+    )
+    .await;
+
+    let line = buffer.line("NOTIFICATION sent");
+    assert!(line.contains(" WARN "), "{line}");
+    assert!(
+        line.contains("connection=\"collision_candidate\""),
+        "{line}"
+    );
+    assert!(
+        line.contains("notification=OPEN Message Error/Bad Peer AS"),
+        "{line}"
+    );
+    drop(handle);
+}

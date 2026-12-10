@@ -12,7 +12,8 @@ Established (Bad Peer AS, an unsupported capability) left no line above DEBUG.
   IANA registries), and what became of the peer's routes. `session down` replaces the two
   `session terminated` lines.
 - `NOTIFICATION received` (WARN) and `NOTIFICATION sent` (WARN, INFO for an administrative
-  Cease), in every session state.
+  Cease), in every session state, and on a collision candidate's connection
+  (`connection="collision_candidate"`).
 - Every line from a session's task is in a span `session{peer, peer_as}`.
 - The default filter is `warn,pathvectord::session=info`. `RUST_LOG` still replaces it.
 - No INFO line is written per route, per UPDATE or per management call: the per-UPDATE

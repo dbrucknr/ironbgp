@@ -4797,7 +4797,9 @@ what peers and controllers send. The per-UPDATE summary (`daemon/route.rs`) and 
   error or a limit and INFO for an administrative Cease (subcodes 2, 3, 4, 6 and 7, or a
   Hard Reset, subcode 9, that carries one of them: RFC 8538 §3.1), with the same code
   fields. Written by the session task in every state, so a session that never
-  reaches Established is reported too.
+  reaches Established is reported too. A collision candidate's NOTIFICATIONs (RFC 4271
+  §6.8) are logged the same way, with `connection="collision_candidate"` and no
+  `fsm_state`: the candidate has no FSM of its own.
 
 The names come from RFC 4271 §4.5 ("If no appropriate Error Subcode is defined, then a zero
 (Unspecific) value is used"), RFC 4486 §3, RFC 6608, RFC 7313, RFC 9687 and the IANA BGP
