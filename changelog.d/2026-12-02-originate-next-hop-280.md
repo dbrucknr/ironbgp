@@ -56,7 +56,7 @@ The default is unchanged. Now:
 
 **Migration (`ironbgp-client`, source-breaking).** The new error variant, the changed
 origination return types and the new request fields are one coordinated breaking change to the
-client API; `ironbgp-client` 0.1.0 is published on crates.io, so this ships as **0.2.0**, not a
+client API; the client's 0.1.0 is published on crates.io, so this ships as **0.2.0**, not a
 0.1.x patch.
 
 - `ClientError` gains `Unsupported(&'static str)`. An exhaustive `match` on `ClientError` needs a

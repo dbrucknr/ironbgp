@@ -4914,13 +4914,13 @@ priority.
 ## ADR-081 — The project will be renamed `ironbgp`
 
 **Date:** 2026-12-10
-**Status:** Accepted. The rename itself is not done yet; this records the name and the plan.
+**Status:** Accepted. Done in three stages on 2026-12-10.
 
 ### Context
 
-The name `ironbgp` is already used by an established, unrelated BGP project
-(`natesales/ironbgp`, ironbgp.io), which automates BGP configuration for BIRD.
-Anyone searching for this project finds that one first, and the two are easily confused.
+An established, unrelated open-source BGP project already uses the project's previous
+name. Anyone searching for this project finds that one first, and the two are easily
+confused.
 Nothing is deployed yet, so no dashboards, configurations or scripts depend on the
 current names: the rename will never be cheaper than now.
 
@@ -4949,15 +4949,17 @@ the matching domains were unregistered. That check was a search, not legal clear
 ### Consequences
 
 - The GitHub repository is renamed by the owner. GitHub redirects the old URLs and
-  remotes, provided no new repository named `ironbgp` is created on the account.
+  remotes, provided no new repository with the previous name is created on the account.
 - The rename is done in stages, each its own PR: crates and programs; wire and
   operator-facing names (gRPC package, metric prefix, config and environment names,
   container image); documentation and the book. Each stage says what an existing
   user must change.
-- `ironbgp-client` is already published on crates.io and cannot be renamed. An
-  `ironbgp-client` crate is published, and the old crate gets a final release whose
-  README points to it.
-- History, closed issues and earlier ADRs keep the old name; they are not rewritten.
+- The client library is published on crates.io under the previous name, which crates.io
+  cannot rename. `ironbgp-client` is published as a new crate.
+- Nothing was deployed or released under the previous name, so the repository keeps no
+  reference to it: the third stage rewrote the changelog, earlier ADRs, results files
+  and the lab's abbreviations as well (owner decision, 2026-12-10). Only git history
+  and closed issues and pull requests still carry it.
 
 ---
 
