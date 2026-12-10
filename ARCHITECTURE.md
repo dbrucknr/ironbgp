@@ -40,7 +40,9 @@ depend on the client without pulling in the full BGP implementation.
 
 ## Inbound route path
 
-How a BGP UPDATE from a remote peer reaches the Loc-RIB:
+How a BGP UPDATE from a remote peer reaches the Loc-RIB, the FIB and the
+other peers. Paths are as of this writing; the function names are the ones to
+search for.
 
 ```
 Peer TCP socket (port 179)
@@ -48,52 +50,87 @@ Peer TCP socket (port 179)
   ▼
 FramedBgpTransport                     crates/ironbgp-session/src/transport/link.rs
   │  FramedRead<OwnedReadHalf, BgpCodec>
-  │  → BgpCodec::decode()              crates/ironbgp-session/src/framing/
+  │  → BgpCodec::decode()              crates/ironbgp-session/src/framing/mod.rs
   │    strips 16-byte marker, validates length and type field
   │  → BgpMessage::decode()            crates/ironbgp-session/src/message/
-  │    parses OPEN / UPDATE / KEEPALIVE / NOTIFICATION / ROUTE-REFRESH
+  │    parses OPEN / UPDATE / KEEPALIVE / NOTIFICATION / ROUTE-REFRESH;
+  │    RFC 7606 attribute errors become treat-as-withdraw or attribute
+  │    discard here, session resets only where RFC 7606 still requires one
   │
   ▼
-Session<FramedBgpTransport>::run()     crates/ironbgp-session/src/transport/mod.rs
-  │  Converts BgpMessage to FsmInput
+Session<T>::run()                      crates/ironbgp-session/src/transport/mod.rs
+  │  The per-peer session task. Turns each message into an FsmInput.
   │
   ▼
-Fsm::process(FsmInput)                crates/ironbgp-session/src/fsm/mod.rs
+Fsm::process(FsmInput)                 crates/ironbgp-session/src/fsm/mod.rs
   │  Pure state machine — no I/O.
-  │  Returns Vec<FsmOutput>; callers execute each output (send a message,
-  │  start/stop a timer, emit a SessionEvent).
+  │  Returns Vec<FsmOutput>; the session task executes each output (send a
+  │  message, start/stop a timer, emit a SessionEvent).
   │  On UPDATE in Established: FsmOutput::RouteUpdate(UpdateMessage)
   │
   ▼
-SessionEvent::RouteUpdate(msg)         crates/ironbgp-session/src/transport/mod.rs
-  │  Emitted by the per-peer session task
-  │  via SessionHandle::next_event()
+SessionEvent::RouteUpdate(msg)         crates/ironbgp-session/src/transport/outbox.rs
+  │  Into the session's event channel (64). When it is full the events are
+  │  held in order and the session stops reading the peer (TCP back-pressure);
+  │  64 held events reset the session (Cease / Out of Resources).
   │
   ▼
-per-peer forwarding task (ironbgpd) crates/ironbgpd/src/daemon/bootstrap.rs  build_daemon()
-  │  tokio::spawn per configured peer
+forward_events()                       crates/ironbgpd/src/daemon/event_loop/forward.rs
+  │  One task per session, spawned where the session is (daemon/bootstrap.rs
+  │  for configured peers, daemon/peer.rs for AddPeer and replacements).
   │  event_tx.send((peer_addr, event))
   │
   ▼
-event_rx.recv()  ←──────────────────── single mpsc channel; all peers multiplex in
+event_rx  ←──────────────────────────── single mpsc channel (256); all peers multiplex in
+  │
+  ▼
+run_event_loop_quiescable()            crates/ironbgpd/src/daemon/event_loop/mod.rs
+  │  Takes one event plus what is queued behind it, under the state's write
+  │  lock for at most MAX_BATCH_HOLD (10 ms) of further events
+  │  (event_loop/batch.rs), then one flush.
   │
   ▼
 DaemonState::on_route_update()         crates/ironbgpd/src/daemon/route.rs
+  │  Ignored unless the session is Established and not closing.
+  │  → apply_update()
+  │    ├─ families the session did not negotiate: discarded and counted (ADR-057)
+  │    ├─ End-of-RIB (RFC 4724 §2): sweep this peer's stale routes, return
+  │    ├─ route-reflection loop check (RFC 4456 §8, iBGP only)
+  │    ├─ Graceful Restart: re-announced prefixes are no longer stale
+  │    │
+  │    ├─ process_update()             crates/ironbgpd/src/daemon/route.rs
+  │    │    IPv4 and IPv6 unicast, traditional fields and MP_REACH/MP_UNREACH
+  │    │    ├─ each withdrawal: withdraw_route()       daemon/import.rs
+  │    │    │    AdjRibIn::withdraw, LocRib::withdraw  crates/ironbgp-rib/src/
+  │    │    └─ each announcement:
+  │    │         IngressGate (AS loop, own NEXT_HOP)    daemon/ingress.rs
+  │    │         import_announcement()                 daemon/import.rs
+  │    │           AdjRibIn::insert(raw)   pre-policy, for soft reconfiguration
+  │    │           ImportPipeline::classify(): BLACKHOLE agreement (RFC 7999)
+  │    │             or the peer's import policy (Policy::evaluate,
+  │    │             crates/ironbgp-policy/src/term.rs; RFC 8212 default for
+  │    │             eBGP; RPKI origin validation is part of it)
+  │    │           ImportDecision::apply() → LocRib::insert / withdraw
+  │    │             → best_path::select_best_among()   crates/ironbgp-rib/src/best_path.rs
+  │    │
+  │    ├─ max-prefix check (RFC 4486 §4): over the limit → Cease and every
+  │    │    route of the connection deleted (delete_over_limit_connection)
+  │    ├─ program_fib_v4 / _v6: best-path changes and RFC 7999 null routes
+  │    └─ propagate_to_all_peers(_v6): each changed prefix toward every
+  │         established peer (see Outbound route path)
   │
   ▼
-handle_update(peer_id, msg, ...)
-  ├─ for each withdrawn NLRI:
-  │    AdjRibIn::withdraw(nlri)         crates/ironbgp-rib/src/adj_rib_in.rs
-  │    LocRib::withdraw(peer, nlri)     crates/ironbgp-rib/src/loc_rib.rs
-  │
-  └─ for each announced NLRI:
-       AdjRibIn::insert(raw_route)      pre-policy store for soft reconfig
-       import_policy.evaluate(&mut r)  crates/ironbgp-policy/src/lib.rs
-       if Accept:
-         LocRib::insert(peer, route)   crates/ironbgp-rib/src/loc_rib.rs
-           → best_path::select_best()  crates/ironbgp-rib/src/best_path.rs
-             RFC 4271 §9.1 decision steps 2,4,5,6,7,10
+A NOTIFICATION, if one is returned, is sent to the session, which closes.
 ```
+
+`select_best_among` applies the decision process in this order (the table
+and the clause behind each step are in `best_path.rs`): `NEXT_HOP`
+resolvable (RFC 4271 §9.1.2); highest `LOCAL_PREF`; shortest AS path; lowest
+`ORIGIN`; lowest `MED` among routes from the same neighbouring AS; locally
+originated, then eBGP, then iBGP and confederation peers; lowest IGP cost to
+the next hop; oldest eBGP route (not an RFC step); lowest BGP Identifier or
+`ORIGINATOR_ID`; shortest `CLUSTER_LIST`; lowest peer address. A route kept
+stale for Graceful Restart competes on its attributes like any other.
 
 ---
 
@@ -160,7 +197,7 @@ Four `SessionEvent` variants drive all daemon state changes:
 |---|---|---|
 | `Established(SessionInfo)` | FSM reaches Established after KEEPALIVE exchange | `on_established` — records peer type, resets `AdjRibOut`, performs full-table dump to new peer |
 | `Terminated` | TCP close, NOTIFICATION received, hold timer expired | `on_terminated` — clears `AdjRibIn`, withdraws peer's routes from `LocRib`, propagates best-path changes to other established peers |
-| `RouteUpdate(UpdateMessage)` | UPDATE received in Established state | `on_route_update` — calls `handle_update`, propagates affected NLRIs to all peers |
+| `RouteUpdate(UpdateMessage)` | UPDATE received in Established state | `on_route_update` — `apply_update` → `process_update`; programs the FIB and propagates the prefixes whose best path changed to all peers |
 | `Retired` | The session acted on `SessionCommand::Retire`; its last event. The forwarding task adds it for a session task that died | `handle_session_retired` — completes a `RemovePeer`; the address stays taken until then |
 
 `RemovePeer` stops the session and then retires it. Retiring ends the session task, which closes

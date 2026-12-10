@@ -311,8 +311,11 @@ PREFIX               PEER             NEXT-HOP         AS-PATH              ORIG
 2001:db8:200::10/128 local            —                —                    IGP     —
 ```
 
-For IPv6, `--next-hop ::` means "ironbgpd itself", which is sent as its
-`local_ipv6` address. "Ephemeral" means the route lives in ironbgpd's
+For IPv6, `--next-hop ::` means "ironbgpd itself". Each peer is sent
+ironbgpd's own address on that session when the session runs over IPv6 (and
+the address is not link-local); otherwise, as here, where the session runs
+over IPv4, it is sent the `local_ipv6` address
+([ADR-076](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-076--our-own-next-hop-is-the-sessions-local-address-in-the-routes-family-local_ipv6-and-the-router-id-are-fallbacks-and-a-missing-ipv6-next-hop-is-reported)). "Ephemeral" means the route lives in ironbgpd's
 memory only: restart it and the route is gone until the controller sends it
 again.
 
@@ -728,9 +731,11 @@ Problems met while building this lab, and what they looked like:
   address makes the route resolve through itself, which FRR refuses; point
   it at the discard address. FRR also needs `disable-connected-check` when
   the next hop is not on the link to the peer.
-- **IPv6 routes do not reach the router.** Over an IPv4 session, ironbgpd
-  needs `local_ipv6` to have a next hop to send with IPv6 routes to an eBGP
-  peer; it logs a WARN when such a session comes up without one.
+- **IPv6 routes do not reach the router.** Over an IPv4 session (or one
+  whose local IPv6 address is link-local), ironbgpd needs `local_ipv6` to
+  have a next hop to send with IPv6 routes to an eBGP peer; it logs a WARN
+  and sets `ironbgpd_bgp_ipv6_next_hop_missing{peer}` to 1 when such a
+  session comes up without one.
 - **A `clab-ironbgp-frr-block/` directory appears in the repository.**
   containerlab writes its working files beside the topology unless
   `CLAB_LABDIR_BASE` is set. The repository ignores it; delete it after

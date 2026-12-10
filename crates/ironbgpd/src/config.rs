@@ -343,7 +343,9 @@ pub struct DaemonConfig {
     /// set afterwards. So a lost session does not flap our routes at the peer,
     /// but a restart of ironbgpd does: the peer removes them when the new
     /// session establishes and learns them again. After a planned restart,
-    /// `forwarding_state_after_restart` sets it on the first OPEN too.
+    /// `forwarding_state_after_restart` sets it on the first OPEN too, and
+    /// after any restart that read the originated-route store intact, so does
+    /// `forwarding_state_after_crash`.
     ///
     /// Set to `0` (the default) to list no address family.  Peers
     /// will still receive the GracefulRestart capability (required for EOR
@@ -620,11 +622,23 @@ pub struct DaemonConfig {
     ///   are told to drop ours too.
     /// - `"retain"`: for a planned restart. The routes stay, so traffic keeps
     ///   being forwarded while the daemon is down, and a peer that negotiated
-    ///   RFC 8538 keeps ours. The next start removes what is left.
+    ///   Graceful Restart keeps ours, with or without RFC 8538. The next start
+    ///   removes what is left.
     ///
-    /// Every established peer is sent a Cease NOTIFICATION, "Administrative
-    /// Shutdown" (RFC 4486 §4), in either mode. See the README for what a
-    /// peer does with it.
+    /// What each established peer is sent depends on the mode and on what its
+    /// last session negotiated (ADR-026, `shutdown::policy`):
+    ///
+    /// - `withdraw`: a Cease NOTIFICATION, "Administrative Shutdown" (RFC 4486
+    ///   §4), inside a Hard Reset (RFC 8538 §3.1) where both sides set the
+    ///   "N" bit, so the peer drops our routes.
+    /// - `retain`: the same Cease, not as a Hard Reset, where "N" was
+    ///   exchanged (the peer keeps our routes, RFC 8538 §4); **no
+    ///   NOTIFICATION**, only the TCP connection closed, to a Graceful Restart
+    ///   peer without "N", because a NOTIFICATION would make it drop them
+    ///   (RFC 4724 §4); and the Cease to a peer without Graceful Restart.
+    ///
+    /// The handbook's "Graceful Restart and End-of-RIB" page has the full
+    /// table.
     ///
     /// ```toml
     /// [daemon]

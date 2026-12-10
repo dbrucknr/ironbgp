@@ -11,9 +11,9 @@
 //    and Loc-RIB — the same reconciliation an import-policy rejection uses
 //    (issue #80).
 // 3. Side effects (FIB, outbound UPDATEs) stay with the caller of
-//    `handle_update`.
+//    `process_update`.
 //
-// Both arrival (`handle_update`) and soft reconfiguration
+// Both arrival (`process_update`) and soft reconfiguration
 // (`reapply_import_policy`) ask the same gate, so a route is judged the same
 // way however it reaches the Loc-RIB.
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -139,7 +139,7 @@ impl IngressGate {
     }
 
     /// Checks an AS_PATH. Shared by every NLRI of an UPDATE, so
-    /// `handle_update` evaluates it once per UPDATE. AS 0 and set segments
+    /// `process_update` evaluates it once per UPDATE. AS 0 and set segments
     /// take precedence over a loop: theirs is the stronger
     /// (treat-as-withdraw) verdict.
     pub(crate) fn check_as_path(&self, as_path: &AsPath) -> Option<IngressDrop> {

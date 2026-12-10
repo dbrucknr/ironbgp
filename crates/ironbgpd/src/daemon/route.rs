@@ -1,4 +1,4 @@
-// daemon/route.rs — Route processing: import/export, propagation, MRAI, handle_update.
+// daemon/route.rs — Route processing: import/export, propagation, MRAI, process_update.
 #[allow(clippy::wildcard_imports)]
 use super::*;
 use crate::outbound::{DecisionKind, OutboundDecision};
@@ -268,7 +268,7 @@ impl DaemonState {
             .unwrap_or(&no_agreement);
 
         // IPv6 AdjRibIn may not exist for all peers (e.g. if capability was not
-        // advertised); use a temporary empty table in that case so handle_update
+        // advertised); use a temporary empty table in that case so process_update
         // can take ownership without a conditional.
         let mut scratch_v6 = AdjRibIn::new(peer_id);
         let adj_rib_in_v6 = self
@@ -331,15 +331,18 @@ impl DaemonState {
             wire,
         );
 
-        // RFC 4486 §4 — Maximum Prefix limit.
+        // RFC 4486 §4 — Maximum Prefix limit, per family.
         //
-        // Per-AFI max-prefix enforcement (RFC 4486 §4).
-        //
-        // Checked after handle_update so AdjRibIn reflects the routes just
-        // accepted. Either limit firing causes an immediate CEASE and the
-        // deletion of the connection's routes, before any of this UPDATE reaches
-        // the FIB or another peer. Checks are independent — IPv4 and IPv6 each
-        // have their own configured limit.
+        // Checked after `process_update`, so the Adj-RIB-In holds the routes
+        // just accepted. Either limit firing causes an immediate CEASE and the
+        // deletion of every route of the connection
+        // (`delete_over_limit_connection`), which is reconciled with what this
+        // UPDATE did before anything is programmed or propagated. So what the
+        // UPDATE announced never reaches the FIB or another peer. Its
+        // withdrawals do take effect: those routes are gone either way, and
+        // the other peers and the FIB are told, as for the rest of the
+        // connection's routes. IPv4 and IPv6 each have their own limit,
+        // checked independently.
         let exceed_v4 = self
             .peer_max_prefixes_v4
             .get(&peer_ip)
@@ -1093,8 +1096,10 @@ pub(super) fn process_update(
 
     // ── Single pass over path attributes ─────────────────────────────────
     // Extracts scalar attributes shared by all announced NLRIs, and collects
-    // IPv4 NLRIs from MP_REACH_NLRI / MP_UNREACH_NLRI (RFC 4760). Non-IPv4
-    // AFI/SAFIs are logged and skipped; the daemon is IPv4-only for now.
+    // the IPv4 and IPv6 unicast NLRIs carried in MP_REACH_NLRI /
+    // MP_UNREACH_NLRI (RFC 4760). Any other AFI/SAFI is logged at debug and
+    // skipped (`apply_update` has already discarded a family the session did
+    // not negotiate, ADR-057).
     let mut has_origin = false;
     let mut has_as_path = false;
     let mut origin = Origin::Incomplete;

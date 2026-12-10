@@ -9,8 +9,8 @@
 ## How it works (planned)
 
 - Framing and decoding: the `ironbgp-session` codec and RFC 7606 treat-as-withdraw (see [Sessions and UPDATEs](../bgp/sessions-and-updates.md)).
-- The FSM turning a message into a route update; the per-peer session task and the single event channel.
-- `handle_update`: Adj-RIB-In, import policy (RFC 8212 default for eBGP), Loc-RIB and best path (RFC 4271 §9.1).
+- The FSM turning a message into a route update; the per-peer session task, the per-session forwarder (`forward_events`, `daemon/event_loop/forward.rs`) and the single event channel.
+- `on_route_update` → `apply_update` → `process_update` (`crates/ironbgpd/src/daemon/route.rs`): the ingress gate (`daemon/ingress.rs`), Adj-RIB-In, import policy (`ImportPipeline` in `daemon/import.rs`; RFC 8212 default for eBGP), Loc-RIB and best path (`select_best_among`, RFC 4271 §9.1).
 - Batching session events under bounded lock holds (ARCHITECTURE.md, Management plane; #107).
 - Propagation of the resulting best-path changes (back to [A route's lifecycle](route-lifecycle.md), steps 3 and 4).
 
