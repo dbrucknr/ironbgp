@@ -58,6 +58,12 @@ The NOTIFICATION lines cover sessions that never reach Established: a peer that
 refuses our OPEN with `OPEN Message Error/Bad Peer AS` logs a
 `NOTIFICATION received` line on each attempt, and no `session down`.
 
+They also cover a collision candidate: a second connection from the peer
+(RFC 4271 §6.8) that is staged beside the session's own until one of them is
+chosen. Its NOTIFICATION lines have the same levels and names, with
+`connection="collision_candidate"` and no `fsm_state`; the session's own lines
+have no `connection` field.
+
 A session that ends after a NOTIFICATION logs both lines:
 
 ```text
@@ -128,7 +134,8 @@ These names are stable; search and alert on them.
 | `error_code`, `error_subcode` | A NOTIFICATION's code and subcode, as numbers |
 | `notification` | The same, by name: `Cease/Administrative Shutdown` |
 | `routes` | What became of the peer's routes at `session down`: `withdrawn`, or kept as stale for Graceful Restart (`stale_ipv4`, `stale_ipv6`, `stale_ipv4_ipv6`, with `restart_time` in seconds) |
-| `fsm_state` | The session's state when a NOTIFICATION was received |
+| `fsm_state` | The session's state when a NOTIFICATION was received on its own connection |
+| `connection` | `collision_candidate` on a NOTIFICATION line about a collision candidate; absent for the session's own connection |
 | `prefix`, `next_hop`, `afi` | A route: its prefix, next hop and address family (`ipv4`, `ipv6`) |
 
 ## The session span

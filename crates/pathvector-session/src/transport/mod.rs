@@ -694,12 +694,14 @@ fn administrative(n: &NotificationMessage) -> bool {
 
 /// Logs a NOTIFICATION this side sends: INFO for an administrative Cease,
 /// WARN for everything else, which reports an error or a limit (ADR-079).
-fn log_notification_sent(peer: IpAddr, n: &NotificationMessage) {
+fn log_notification_sent(peer: IpAddr, n: &NotificationMessage, on: Connection) {
     let (error_code, error_subcode) = n.error.codes();
+    let connection = on.field();
     if administrative(n) {
         tracing::info!(
             target: SESSION_LOG_TARGET,
             %peer,
+            connection,
             error_code,
             error_subcode,
             notification = format_args!("{}/{}", n.error.code_name(), n.error.subcode_name()),
@@ -709,6 +711,7 @@ fn log_notification_sent(peer: IpAddr, n: &NotificationMessage) {
         tracing::warn!(
             target: SESSION_LOG_TARGET,
             %peer,
+            connection,
             error_code,
             error_subcode,
             notification = format_args!("{}/{}", n.error.code_name(), n.error.subcode_name()),
@@ -718,18 +721,43 @@ fn log_notification_sent(peer: IpAddr, n: &NotificationMessage) {
 }
 
 /// Logs a NOTIFICATION the peer sent, at WARN: the peer has closed the
-/// connection, whatever its reason (ADR-079).
-fn log_notification_received(peer: IpAddr, n: &NotificationMessage, state: crate::fsm::State) {
+/// connection, whatever its reason (ADR-079). `fsm_state` is the session's
+/// state, so only for the session's own connection.
+fn log_notification_received(peer: IpAddr, n: &NotificationMessage, on: Connection) {
     let (error_code, error_subcode) = n.error.codes();
+    let fsm_state = match on {
+        Connection::Session(state) => Some(tracing::field::debug(state)),
+        Connection::CollisionCandidate => None,
+    };
     tracing::warn!(
         target: SESSION_LOG_TARGET,
         %peer,
-        fsm_state = ?state,
+        connection = on.field(),
+        fsm_state,
         error_code,
         error_subcode,
         notification = format_args!("{}/{}", n.error.code_name(), n.error.subcode_name()),
         "NOTIFICATION received"
     );
+}
+
+/// Which connection a NOTIFICATION line is about: the session's own, in the
+/// given FSM state, or a collision candidate (RFC 4271 §6.8) staged beside it,
+/// which has no FSM of its own. A candidate's lines say so with
+/// `connection="collision_candidate"`; the session's have no such field.
+#[derive(Clone, Copy)]
+enum Connection {
+    Session(crate::fsm::State),
+    CollisionCandidate,
+}
+
+impl Connection {
+    fn field(self) -> Option<&'static str> {
+        match self {
+            Connection::Session(_) => None,
+            Connection::CollisionCandidate => Some("collision_candidate"),
+        }
+    }
 }
 
 /// Test-only variant of [`spawn`] that overrides
@@ -778,10 +806,11 @@ fn spawn_with_collision_timeout(
     config: SessionConfig,
     collision_candidate_open_timeout: Duration,
 ) -> SpawnedSessionHandle {
+    let span = session_span(&config);
     let (mut session, handle) = Session::<FramedBgpTransport>::new(config);
     session.connect_factory = Some(Box::new(FramedBgpTransport::from_stream));
     session.collision_candidate_open_timeout = collision_candidate_open_timeout;
-    tokio::spawn(session.run());
+    tokio::spawn(session.run().instrument(span));
     handle
 }
 
@@ -1391,7 +1420,11 @@ impl<T: BgpTransport> Session<T> {
             return true;
         };
         if let BgpMessage::Notification(n) = &msg {
-            log_notification_sent(self.config.peer_addr.ip(), n);
+            log_notification_sent(
+                self.config.peer_addr.ip(),
+                n,
+                Connection::Session(self.fsm.state()),
+            );
         }
         let queued = link.out.queue(msg);
         if let Err(e) = &queued {
@@ -1972,14 +2005,44 @@ impl<T: BgpTransport> Session<T> {
         );
     }
 
-    /// Notes the NOTIFICATION with which the peer closes a collision candidate.
+    /// Notes the NOTIFICATION with which the peer closes a collision candidate:
+    /// the same line as the session's own connection (ADR-079), marked as the
+    /// candidate's.
     fn log_candidate_notification(&self, notification: &NotificationMessage) {
+        log_notification_received(
+            self.config.peer_addr.ip(),
+            notification,
+            Connection::CollisionCandidate,
+        );
         log_shutdown_communication(self.config.peer_addr, notification);
         tracing::debug!(
             peer = %self.config.peer_addr,
             notification = ?notification,
             "collision candidate closed with a NOTIFICATION; dropping it"
         );
+    }
+
+    /// Answers a candidate whose OPEN failed validation with `notification`
+    /// and drops it. A fresh connection has an empty send buffer; if it still
+    /// cannot take the NOTIFICATION at once, it is dropped without waiting.
+    fn reject_candidate_open(
+        &self,
+        mut candidate: CollisionCandidate<T>,
+        notification: NotificationMessage,
+    ) {
+        log_notification_sent(
+            self.config.peer_addr.ip(),
+            &notification,
+            Connection::CollisionCandidate,
+        );
+        if candidate
+            .link
+            .out
+            .queue(BgpMessage::Notification(notification))
+            .is_ok()
+        {
+            let _ = candidate.link.out.try_flush();
+        }
     }
 
     /// Handles the first message read from a staged collision candidate
@@ -2071,20 +2134,7 @@ impl<T: BgpTransport> Session<T> {
                 "rejecting collision candidate: OPEN failed validation; \
                  existing connection (if any) left undisturbed"
             );
-            // A fresh connection has an empty send buffer; if it still cannot
-            // take the NOTIFICATION at once, drop it without waiting.
-            if candidate
-                .link
-                .out
-                .queue(BgpMessage::Notification(NotificationMessage {
-                    error,
-                    data,
-                }))
-                .is_ok()
-            {
-                let _ = candidate.link.out.try_flush();
-            }
-            drop(candidate);
+            self.reject_candidate_open(candidate, NotificationMessage { error, data });
             return;
         }
 
@@ -2650,7 +2700,11 @@ impl<T: BgpTransport> Session<T> {
     ) -> FsmInput {
         match msg {
             Some(Ok(BgpMessage::Notification(n))) => {
-                log_notification_received(self.config.peer_addr.ip(), &n, self.fsm.state());
+                log_notification_received(
+                    self.config.peer_addr.ip(),
+                    &n,
+                    Connection::Session(self.fsm.state()),
+                );
                 log_shutdown_communication(self.config.peer_addr, &n);
                 FsmInput::MessageReceived(BgpMessage::Notification(n))
             }
@@ -2766,6 +2820,11 @@ impl<T: BgpTransport> Session<T> {
         if candidate.sent_open.is_none() {
             return;
         }
+        log_notification_sent(
+            self.config.peer_addr.ip(),
+            &notification,
+            Connection::CollisionCandidate,
+        );
         let mut link = candidate.link;
         if link
             .out
