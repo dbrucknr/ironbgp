@@ -59,7 +59,7 @@ use tokio::sync::{RwLock, mpsc};
 
 use crate::outbound::{PrefixDecision, PrefixDecisionV6, propagate_prefix, propagate_prefix_v6};
 use crate::persistence::{DynamicPeerStore, report_unsaved_change};
-use crate::{config, grpc, proto};
+use crate::{config, proto};
 
 // Production modules. The layer each belongs to is in the table above.
 mod advertised_next_hop;
@@ -97,6 +97,7 @@ mod replay;
 mod rib_snapshot;
 mod route;
 mod route_refresh;
+pub(crate) mod route_watch;
 mod rpki_feed;
 mod session_log;
 mod session_restarts;

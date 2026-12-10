@@ -58,13 +58,6 @@ fn state() -> Arc<RwLock<DaemonState>> {
 /// No limit on the writes `writes_during` makes.
 const UNBOUNDED: u32 = u32::MAX;
 
-/// The most writes a watch test makes. Each write is one event on the
-/// daemon's route broadcast (capacity 1024, `DaemonState::new`), and the
-/// test reads none of them until the snapshot is done. More than 1024
-/// unread events correctly end the stream with "fell behind" (`DataLoss`),
-/// which a loaded runner reached in 27 of 30 runs.
-const WATCH_WRITES: u32 = 512;
-
 /// Writes made while `listing` runs (at most `limit`), and how many of them
 /// copied the RIB.
 /// The writer runs on another worker thread, as a block's RPC would, and
@@ -167,37 +160,49 @@ async fn writes_during_a_paged_route_listing_do_not_copy_the_rib() {
     assert_eq!(copies, 0, "{copies} of {writes} writes copied the RIB");
 }
 
+async fn next(stream: &mut super::RouteEventStream) -> proto::RouteEvent {
+    tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+        .await
+        .expect("the stream stalled")
+        .expect("the stream ended")
+        .unwrap()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn writes_during_a_watch_snapshot_do_not_copy_the_rib() {
     let state = state();
     let svc = RibServiceImpl {
         state: Arc::clone(&state),
     };
-    let watch = svc.watch_routes(Request::new(WatchRoutesRequest {
-        peer_address: String::new(),
-    }));
+    let mut stream = svc
+        .watch_routes(Request::new(WatchRoutesRequest {
+            peer_address: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut held = HashSet::new();
+    // The snapshot is read as the stream is (ADR-083): the writes go in
+    // while it is read, however many (#462).
+    let snapshot = async {
+        loop {
+            let e = next(&mut stream).await;
+            if e.r#type == proto::RouteEventType::EndInitial as i32 {
+                break;
+            }
+            held.insert(e.route.unwrap().prefix);
+        }
+    };
 
-    let (stream, writes, copies) = writes_during(&state, watch, WATCH_WRITES).await;
+    let ((), writes, copies) = writes_during(&state, snapshot, UNBOUNDED).await;
 
     assert!(writes > 0, "no write ran during the snapshot");
     assert_eq!(copies, 0, "{copies} of {writes} writes copied the RIB");
     // The initial table, then the writes made while it was read: a
     // subscriber applying them in order ends with every route.
-    let mut stream = stream.unwrap().into_inner();
-    let mut held = HashSet::new();
-    let mut initial_done = false;
     let wanted = ROUTES as usize + writes as usize;
-    while !(initial_done && held.len() >= wanted) {
-        let e = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
-            .await
-            .expect("the stream stalled")
-            .expect("the stream ended")
-            .unwrap();
-        if e.r#type == proto::RouteEventType::EndInitial as i32 {
-            initial_done = true;
-            continue;
-        }
-        held.insert(e.route.unwrap().prefix);
+    while held.len() < wanted {
+        held.insert(next(&mut stream).await.route.unwrap().prefix);
     }
 }
 

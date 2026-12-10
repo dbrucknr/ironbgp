@@ -37,6 +37,10 @@
 //                                                                      handed to its UPDATE queue (#281)
 //     ironbgpd_bgp_outbound_oldest_pending_seconds{peer, afi}     — how long the oldest of them has waited (0 if none);
 //                                                                      refreshed at each pump and heartbeat
+//     ironbgpd_watch_routes_pending_prefixes                     — prefixes changed and not yet sent to `WatchRoutes`
+//                                                                      subscribers, summed over them (ADR-083): the backlog
+//                                                                      of slow watch clients. Each is bounded by twice the
+//                                                                      table, however fast it changes
 //     ironbgpd_bgp_outbound_walk_prefixes_walked{peer, afi}       — prefixes the session's current pass over the table
 //                                                                      (initial update, refresh, re-evaluation) has visited
 //     ironbgpd_bgp_outbound_walk_prefixes_remaining{peer, afi}    — about how many it has left (table size now less
@@ -93,6 +97,9 @@
 //                                                                      (`grpc::MAX_REQUEST_BYTES`, ADR-061); method is the
 //                                                                      RPC's path, e.g. /ironbgp.v1.OriginationService/
 //                                                                      OriginateRoutes. No series until one is refused
+//     ironbgpd_watch_lagged_total{stream}                        — watch streams ended with DATA_LOSS for falling behind;
+//                                                                      stream: peers (`WatchPeers`, 1024 events). `WatchRoutes`
+//                                                                      does not lag (ADR-083). No series until one does
 //     ironbgpd_replay_timeouts_total                             — replay holds ended by `replay_timeout` rather than
 //                                                                      `CompleteReplay`: sessions started, End-of-RIB withheld
 //     ironbgp_session_event_backlog_resets_total{peer}           — sessions reset (Cease / Out of Resources) because their
@@ -301,6 +308,26 @@ pub fn on_sidecar_write_failure() {
 
 pub fn on_update_sent(peer: IpAddr) {
     metrics::counter!("ironbgpd_bgp_updates_sent_total", "peer" => peer.to_string()).increment(1);
+}
+
+/// A `WatchRoutes` subscriber's pending prefixes went from `before` to
+/// `after` (ADR-083).
+#[allow(clippy::cast_precision_loss)]
+pub fn add_watch_routes_pending(before: usize, after: usize) {
+    if before == after {
+        return;
+    }
+    let gauge = metrics::gauge!("ironbgpd_watch_routes_pending_prefixes");
+    if after > before {
+        gauge.increment((after - before) as f64);
+    } else {
+        gauge.decrement((before - after) as f64);
+    }
+}
+
+/// A watch stream ended with `DATA_LOSS` for falling behind.
+pub fn on_watch_lagged(stream: &'static str) {
+    metrics::counter!("ironbgpd_watch_lagged_total", "stream" => stream).increment(1);
 }
 
 /// What `peer`'s session is still owed in `afi`: `pending` prefixes, the

@@ -248,14 +248,16 @@ pub(crate) struct DaemonState {
     /// RFC 4486 §4: consecutive restarts after a max-prefix CEASE, and their
     /// bound.
     pub(crate) prefix_restarts: super::prefix_restarts::PrefixRestarts,
-    /// Broadcast channel for Loc-RIB events (announced / withdrawn).
-    ///
-    /// `WatchRoutes` gRPC handlers subscribe at call time. Slow subscribers
-    /// receive `RecvError::Lagged` and must reconnect for a fresh snapshot.
-    pub(crate) route_tx: broadcast::Sender<proto::RouteEvent>,
+    /// `WatchRoutes` subscribers: each Loc-RIB change marks its prefixes
+    /// for each of them, and each is sent the prefixes' state when it has
+    /// read what came before (`route_watch`, #462, ADR-083). A slow
+    /// subscriber is never disconnected and slows no one else.
+    pub(crate) route_watchers: super::route_watch::RouteWatchers,
     /// Broadcast channel for peer session state changes.
     ///
-    /// `WatchPeers` gRPC handlers subscribe at call time.
+    /// `WatchPeers` gRPC handlers subscribe at call time. One that falls
+    /// more than 1024 events behind ends with `DATA_LOSS` and must
+    /// reconnect for a fresh snapshot (`ironbgpd_watch_lagged_total`).
     pub(crate) peer_tx: broadcast::Sender<proto::PeerEvent>,
     /// Which peer changes are saved across a restart.
     pub(crate) peer_persistence: PeerPersistence,
@@ -452,13 +454,12 @@ impl DaemonState {
             })
             .collect();
 
-        // Capacity of 1024 events each. A subscriber that falls more than 1024
-        // events behind sees `RecvError::Lagged`, and its `WatchRoutes` or
-        // `WatchPeers` stream ends with DATA_LOSS ("watch stream fell behind");
-        // the client must reconnect for a fresh snapshot. The skipped events
-        // are lost to that stream, and under sustained churn a watcher may
-        // never catch up (#462).
-        let (route_tx, _) = broadcast::channel(1024);
+        // `WatchPeers`: 1024 events. A subscriber that falls more than 1024
+        // events behind sees `RecvError::Lagged`, and its stream ends with
+        // DATA_LOSS ("watch stream fell behind"), counted in
+        // `ironbgpd_watch_lagged_total{stream="peers"}`; the client must
+        // reconnect for a fresh snapshot, which is O(peers). (`WatchRoutes`
+        // has no such bound: `route_watch`.)
         let (peer_tx, _) = broadcast::channel(1024);
 
         let rib = Arc::new(RibSnapshot {
@@ -552,7 +553,7 @@ impl DaemonState {
             max_prefix_idle: HashMap::new(),
             max_prefix_latched: HashSet::new(),
             prefix_restarts: super::prefix_restarts::PrefixRestarts::new(peers),
-            route_tx,
+            route_watchers: super::route_watch::RouteWatchers::default(),
             peer_tx,
             peer_persistence: PeerPersistence::default(),
             sidecar: None,

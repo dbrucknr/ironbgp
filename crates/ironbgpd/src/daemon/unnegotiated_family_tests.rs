@@ -259,7 +259,7 @@ impl Seen {
 
 /// Sends `msgs` from A and observes the outcome.
 fn send(fx: &mut Fixture, msgs: Vec<UpdateMessage>) -> Seen {
-    let mut events = fx.state.route_tx.subscribe();
+    let events = fx.state.route_watchers.subscribe_synced(&fx.state.rib);
     let mut notification = None;
     let snap = capture(|| {
         for m in msgs {
@@ -270,10 +270,7 @@ fn send(fx: &mut Fixture, msgs: Vec<UpdateMessage>) -> Seen {
     });
     expire_mrai(&mut fx.state);
     let to_b = sent_to(&mut fx.state, &mut fx.rx, PEER_B);
-    let mut watch_events = 0;
-    while events.try_recv().is_ok() {
-        watch_events += 1;
-    }
+    let watch_events = events.drain(&fx.state.rib).len();
     Seen {
         v4_in_adj_rib_in: fx.state.adj_ribs_in.get(&A).is_some_and(|r| !r.is_empty()),
         v4_in_loc_rib: fx.state.rib.loc_rib.best(&v4_nlri()).is_some(),

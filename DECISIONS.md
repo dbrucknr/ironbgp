@@ -2086,6 +2086,8 @@ in the deployment profile, a block.
   the live stream that follows `EndInitial`. A subscriber that applies events in order ends
   with the current table, as before. Its initial snapshot may already include some of those
   changes, so the same change can be reported twice.
+  (Superseded by ADR-083: the snapshot now leaves out prefixes changed since the
+  subscription, which follow `EndInitial` with their state then, once each.)
 * A paged `ListRoutes` call reads every key to sort by prefix string, then converts its page
   a chunk per hold. A route removed in between is left out of the page.
 * Other users of `snapshot()` that keep the clone only while the read guard is held (route
@@ -5054,3 +5056,111 @@ version of it.
   sequence number, the horizon and the lane's bound; and single-change steps in the
   outbound model proptest, against the same RFC 4271 §3.1 oracle (a `put_ahead` that
   loses the prefix fails it).
+
+---
+
+## ADR-083 — A `WatchRoutes` subscriber is owed prefixes, not events, and is never cut off for being slow
+
+**Date:** 2026-12-10
+**Status:** Accepted (issue #462). Amends ADR-033's consequence for `WatchRoutes`.
+
+### Context
+
+`WatchRoutes` subscribed to a broadcast channel of 1,024 route events, built the whole
+snapshot as events (every route, in memory, per subscriber), and then streamed it at the
+client's pace. More than 1,024 changes before the client had read the snapshot, or at any
+time later, ended the stream with `DATA_LOSS`. Under churn above about 1,024 changes per
+snapshot time a watcher never converged: it reconnected, built another whole-table
+snapshot, fell behind again. The only test stayed under the bound on purpose.
+
+The bound decided correctness, which "A size may affect performance, never correctness"
+in `ENGINEERING_PRINCIPLES.md` rules out. No value of it is right: the churn a watcher
+sees during a 3M-route snapshot depends on the client and the network, not the daemon.
+
+The outbound queue (#281, ADR-022) already solves the same problem for peers: it owes
+each peer prefixes, not messages, each pending once however often it changes, and builds
+each UPDATE from the table when it is sent.
+
+### Decision
+
+1. **Per subscriber and family, a set of prefixes owed and the set the client holds**
+   (`daemon/route_watch.rs`). Every Loc-RIB change marks its prefixes for every
+   subscriber under the write lock, in place of the broadcast; the outbound queue's
+   `DirtySet` keeps the owed prefixes, once each, in the order first marked. The stream
+   sends each one as the Loc-RIB has it when it gets there, under a read lock, a chunk
+   (`LIST_CHUNK`, 2,048) per hold: `ANNOUNCED` with the route, or `WITHDRAWN` if the
+   client holds the prefix, or nothing. A prefix that is neither in the table nor held by
+   the client is dropped when marked: what came and went unseen costs nothing.
+2. **The snapshot is a walk with a cursor**, a chunk per read hold, each chunk sent
+   before the next is read: no copy of the table (the flow principle's "stream, don't
+   materialise"). The subscription is made, and the walk's end fixed at the last prefix
+   of each family, in one read hold before it starts. The walk sends as `CURRENT` only
+   prefixes not owed, that is unchanged since the subscription; changed ones are sent
+   after `END_INITIAL`. It never passes the end, so prefixes added ahead of it cannot keep
+   it going.
+3. **No lag, so no `DATA_LOSS`, for `WatchRoutes`.** A slow client slows only its own
+   stream; the event loop's cost per change and subscriber is a hash lookup and an
+   insert, with no proto built under the write lock (the old broadcast built one event
+   per prefix whenever anyone subscribed). A stream ends when the client goes or the
+   daemon's state is dropped (its waiting stream is woken).
+4. **Memory is bounded by the table, not by the churn.** Per family the client holds at
+   most the largest the Loc-RIB has been since the subscription, and the owed set at
+   most the table plus what the client holds: at most twice that size. The argument is in
+   the module documentation; in brief, the walk sends only prefixes in the table at the
+   subscription, and a prefix first marked at time *t* is sent after everything marked
+   before *t*, so every prefix the client then holds was in the table at *t*.
+5. **Observable.** `ironbgpd_watch_routes_pending_prefixes`: prefixes owed, over all
+   route subscribers. `WatchPeers` keeps its 1,024-event broadcast (a peer change is a few
+   events per session event, and its snapshot is one event per peer, so a reconnect is
+   cheap); its `DATA_LOSS` endings are now counted in
+   `ironbgpd_watch_lagged_total{stream="peers"}`.
+
+### The wire contract
+
+The messages and their types are unchanged; what a client may assume about the deltas
+changes, and the API documentation (`WatchRoutes` in `management.proto`, the
+`ironbgp-client` README and `watch_routes`) says so:
+
+- **Coalesced.** Several changes to a prefix while the client is behind arrive as one
+  event with the latest state. A prefix announced and withdrawn while the client was
+  behind is not reported. Before, every change was an event, until the stream was cut
+  off.
+- **Order.** Per prefix, events follow the changes, and the last is the state now.
+  Between prefixes, the order the prefixes were first changed since last sent, the
+  families taking turns. Before, the order of the changes.
+- **`WITHDRAWN` only for a prefix the stream gave the client.** Before, every
+  withdrawal was reported.
+- **A prefix changed during the snapshot** comes after `END_INITIAL` as `ANNOUNCED` (or
+  not at all), not as `CURRENT`. Before, it could come as both.
+- **The peer filter** still applies to the snapshot only, as documented.
+
+A client that builds a table from the stream, the use the API documents, is unaffected
+except that it now converges. A client that wanted each change as a log record was
+never served (the stream ended on lag) and is not now; `TODO.md` records what resuming
+would need.
+
+### Consequences
+
+- Tests (`grpc_watch_tests.rs`), each against a model of the table the test keeps from
+  its own writes, never read from the daemon, and a sentinel write per family that
+  marks when the client has caught up:
+  - `a_watcher_converges_after_churn_past_the_old_buffer_during_its_snapshot`: 8,192
+    changes (eight times the old buffer) while the snapshot of 7,000 routes is mostly
+    unread. On `main` before this change it fails: `DATA_LOSS` after the 7,001st event.
+  - `a_slow_watcher_converges_after_sustained_churn`: 40,000 changes, the client
+    reading one event per four, behind through the snapshot and after it. Also fails on
+    `main` with `DATA_LOSS`.
+  - `a_watcher_behind_holds_memory_bounded_by_the_table`: after every write hold, the
+    held and owed sets against the bound above, while the table turns over the worst way
+    for the walk (withdrawals behind its cursor, additions ahead of it) and a thousand
+    prefixes a round come and go unseen.
+  - `a_waiting_stream_ends_when_the_daemon_stops`, `a_dropped_stream_leaves_no_subscriber`.
+  - Negative controls (`Mutant::…`): `WatchSkipsReplay` (owed prefixes dropped
+    unsent; the client never catches up), `WatchKeepsUnseen` (a prefix that came and went
+    is kept; owed grows past table plus held), `WatchWalkSendsPending` (the walk sends
+    changed prefixes; the client holds more than the table ever did),
+    `WatchNotWokenAtShutdown` (the stream waits forever).
+- The existing tests that observed route events through the broadcast now read them
+  from a subscriber that has read its snapshot (`subscribe_synced`), so they go through
+  the same code a stream does.
+- Cost, measured: see the PR for #462 (release build, one host, no lab).

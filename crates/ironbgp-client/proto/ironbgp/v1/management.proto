@@ -499,9 +499,21 @@ service RibService {
   ///   INVALID_ARGUMENT — prefix is not valid CIDR notation
   rpc ListCandidates(ListCandidatesRequest) returns (ListRoutesResponse);
 
-  /// Streams Loc-RIB changes. Sends all current best routes first
+  /// Streams Loc-RIB changes. Sends the current best routes first
   /// (ROUTE_EVENT_CURRENT per prefix, then ROUTE_EVENT_END_INITIAL), then
-  /// streams live ROUTE_EVENT_ANNOUNCED / ROUTE_EVENT_WITHDRAWN deltas.
+  /// ROUTE_EVENT_ANNOUNCED / ROUTE_EVENT_WITHDRAWN deltas for as long as the
+  /// client reads. A client that applies the events in order holds the table
+  /// once it has read what was owed, however fast the table changes; a slow
+  /// client is never cut off for being slow (ADR-083):
+  ///   - Each event gives a prefix's state as the table had it when the
+  ///     event was sent. Changes made while the client was behind are
+  ///     coalesced: per prefix, the client gets the latest, not each one.
+  ///   - Per prefix, events follow the order of the changes. Between
+  ///     prefixes, they go in the order the prefixes were first changed;
+  ///     the address families take turns.
+  ///   - A prefix changed during the snapshot is sent after END_INITIAL,
+  ///     not as CURRENT. WITHDRAWN is sent only for a prefix the stream gave
+  ///     the client; one that came and went unseen is not reported.
   /// If peer_address is set, only routes from that peer are included in the
   /// snapshot; all deltas are delivered regardless (client-side filtering).
   rpc WatchRoutes(WatchRoutesRequest) returns (stream RouteEvent);

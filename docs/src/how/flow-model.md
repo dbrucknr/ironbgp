@@ -43,8 +43,9 @@ capacities.
                                               └─────┬──────────┬─────────┘
                                                     │          │ WATCH
                                          OUTBOUND   │          ▼
-                                                    │   broadcast [1024 events]
-                                                    │          │
+                                                    │   per watcher: prefixes owed,
+                                                    │   once each (peers: broadcast
+                                                    │   [1024 events])
                                                     │          ▼
                                                     │   WatchRoutes / WatchPeers
                                                     │   stream ─▶ gRPC client
@@ -99,7 +100,8 @@ its own yet.
 | Per-peer UPDATE channel (`UPDATE_CHANNEL`, `transport/mod.rs`) | 16 UPDATEs | Wait (the pump row) | None | None | Unmeasured | One FIFO: a change waits behind the UPDATEs already in it ([ADR-022](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#amendment-2026-12-04-what-may-wait-ahead-of-a-change-outside-the-daemon)) |
 | Session task, writing, and kernel send buffer (`transport/schedule.rs`, `transport/link.rs`) | 8 KiB encoded per write batch; at most 64 KiB unsent in the kernel (`TCP_NOTSENT_LOWAT`, Linux) | Wait for the peer to read. A peer whose TCP acknowledges no whole message for the SendHoldTime (at least 8 minutes, RFC 9687) is disconnected within 9/8 of it; on Linux a KEEPALIVE that only reached the local socket does not count ([ADR-067](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-067--a-message-is-sent-for-the-sendholdtimer-when-the-peers-tcp-has-acknowledged-it)) | `ironbgpd_bgp_updates_sent_total{peer}` | None in the daemon (the socket's `Send-Q` and unsent bytes, from `ss`); `ironbgp_session_send_hold_expired_total{peer}` | 3M IPv4 routes, Established to End-of-RIB on the wire: 2.86 s median. A block reached the wire in 286 ms p99 during a full 3M send, and in 0.53 ms p99 in steady state at 1M | |
 | Peer router | Its own receive buffer and processing | Its TCP window closes, and the wait comes back up this chain | Outside the daemon | Outside the daemon | Re-sending 3M routes to one BIRD receiver that has cleared its table takes 3.06–3.37 s with about 8 changes made during each re-send, about as long as a first send. With the capacity harness's default change load (about 60 block and unblock calls a second, 16 in flight, each polled on BIRD's CLI every millisecond until seen) it takes 11.6–12.5 s, and the pump holds the lock only 28–29 % of that time: the receiver is the narrow stage, busy with the harness's extra work. The 11.3–11.8 s in [ADR-022's amendment](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#amendment-2026-12-04-what-may-wait-ahead-of-a-change-outside-the-daemon) were measured that way ([measured](#measured-2026-12-06)) | |
-| Watch streams (`daemon/state.rs`, `grpc.rs`) | Broadcast of 1,024 events per stream type | Drop and end: a subscriber that falls behind gets `DATA_LOSS` and must reconnect for a fresh snapshot. It never slows the daemon | None | None | Unmeasured | Under sustained churn a watcher may never converge, and the only test stays under the bound ([#462](https://github.com/dbrucknr/ironbgp/issues/462)) |
+| Route watchers (`daemon/route_watch.rs`, `grpc.rs`) | Per subscriber, one entry per prefix owed and per prefix its client holds: never more than twice the largest the table has been; the snapshot is a walk with a cursor, not a copy | Nothing to overflow: a prefix changed again before it is sent is still one entry, sent as it then is. A slow client slows only itself and catches up (ADR-083) | None | `ironbgpd_watch_routes_pending_prefixes` | See ADR-083 | |
+| Peer watchers (`daemon/state.rs`, `grpc.rs`) | Broadcast of 1,024 events | Drop and end: a subscriber that falls behind gets `DATA_LOSS` and must reconnect for a fresh snapshot (one event per peer). It never slows the daemon | None | `ironbgpd_watch_lagged_total{stream="peers"}` | Unmeasured | |
 
 The 2026-12-04 figures are from one host, on loopback, with one receiver;
 their run context is on the [results page](../gen/results/2026-12-04-capacity-ipv4-ipv6.md).
@@ -257,9 +259,10 @@ growing; the stage below that one is the narrow one.
 - **A management call is slow.** `ironbgpd_state_lock_wait_seconds{kind="grpc_*"}`
   shows the wait for the lock; the `kind` of the long holds shows what was
   ahead of it.
-- **A watch stream ends with `DATA_LOSS`.** More than 1,024 events happened
-  while the client was behind, often during its initial snapshot
-  ([#462](https://github.com/dbrucknr/ironbgp/issues/462)).
+- **A `WatchPeers` stream ends with `DATA_LOSS`.** More than 1,024 peer events
+  happened while the client was behind (`ironbgpd_watch_lagged_total`).
+  `WatchRoutes` does not end this way: a slow route watcher shows as
+  `ironbgpd_watch_routes_pending_prefixes`, and catches up as it reads.
 
 The lab observability stack (`lab/observe`) puts these metrics on one timeline
 with the socket queues and the router's own state. It also draws this page's

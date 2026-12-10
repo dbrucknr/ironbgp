@@ -177,16 +177,19 @@ payload: a `Route`, the withdrawn `Prefix`, or a `PeerState`.
 - **The peer filter applies to the snapshot only.** `watch_routes(Some(peer))` limits the
   `Current` events to routes that peer won (`"local"` selects originated routes); the
   live deltas after `EndInitial` are for every peer. Filter them yourself.
-- **Deltas can repeat the snapshot.** The daemon subscribes to changes before it takes
-  the snapshot, so a change made in between appears in both.
+- **Deltas are the latest state, not every change** (ADR-083). A prefix that changed
+  several times while you were behind arrives once, as it is now; one that came and went
+  is not reported. Per prefix the order holds; between prefixes it is the order they
+  were first changed. A prefix changed during the snapshot comes after `EndInitial`.
 - **The first error ends the stream.** A view that has missed a change is wrong from
   then on, so nothing follows an error. Discard the view, open a new stream and rebuild it
   from the new snapshot. The error is a `ClientError::Rpc` from the daemon or the
   connection, or a `ClientError::Convert` for a message that breaks the schema's rules
   (a missing or extra payload, a prefix that is not CIDR, an unknown enum value).
-- **A slow reader is cut off.** The daemon keeps the last 1024 changes for its
-  subscribers. A reader that falls further behind gets one `ClientError::Rpc` with code
-  `DATA_LOSS`.
+- **A slow reader is not cut off by `watch_routes`.** It catches up with the table as it
+  reads: the daemon keeps, per subscriber, which prefixes it owes, never more than twice
+  the table. `watch_peers` keeps the last 1024 changes; a reader that falls further
+  behind gets one `ClientError::Rpc` with code `DATA_LOSS`.
 - **A stream is not a durable log.** It cannot be resumed: after a reconnect or a daemon
   restart, start again from the new snapshot. `watch_peers` behaves the same way.
 
