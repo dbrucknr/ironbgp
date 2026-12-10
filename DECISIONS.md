@@ -4920,8 +4920,7 @@ priority.
 
 An established, unrelated open-source BGP project already uses the project's previous
 name. Anyone searching for this project finds that one first, and the two are easily
-confused.
-Nothing is deployed yet, so no dashboards, configurations or scripts depend on the
+confused. Nothing is deployed yet, so no dashboards, configurations or scripts depend on the
 current names: the rename will never be cheaper than now.
 
 Candidates considered, and why they were not chosen:
@@ -4954,12 +4953,11 @@ the matching domains were unregistered. That check was a search, not legal clear
   operator-facing names (gRPC package, metric prefix, config and environment names,
   container image); documentation and the book. Each stage says what an existing
   user must change.
-- The client library is published on crates.io under the previous name, which crates.io
-  cannot rename. `ironbgp-client` is published as a new crate.
-- Nothing was deployed or released under the previous name, so the repository keeps no
-  reference to it: the third stage rewrote the changelog, earlier ADRs, results files
-  and the lab's abbreviations as well (owner decision, 2026-12-10). Only git history
-  and closed issues and pull requests still carry it.
+- Nothing was deployed under the previous name, so the repository keeps no reference
+  to it: the third stage rewrote the changelog, earlier ADRs, results files, the lab's
+  abbreviations and the on-disk headers of the FIB journal and the originated-route
+  store as well, with no compatibility for files in the old format (owner decision,
+  2026-12-10). Only git history and closed issues and pull requests still carry it.
 
 ---
 
