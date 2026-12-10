@@ -1,6 +1,6 @@
 # Plans
 
-Planned initiatives for the pathvector project. Each file covers motivation,
+Planned initiatives for the ironbgp project. Each file covers motivation,
 approach, files to modify, and success criteria. Items in TODO.md describe
 *what* is deferred; plans here describe *how* to execute on them.
 

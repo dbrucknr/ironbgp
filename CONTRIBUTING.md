@@ -1,4 +1,4 @@
-# Contributing to pathvector
+# Contributing to ironbgp
 
 ---
 

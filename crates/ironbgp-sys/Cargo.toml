@@ -25,7 +25,7 @@ tokio    = { workspace = true, features = ["io-util", "test-util"] }
 
 # This crate's sole purpose is to encapsulate unsafe OS-level syscalls and
 # expose a safe public API. It deliberately does NOT inherit the workspace
-# `unsafe_code = "forbid"` lint — that rule applies to all other pathvector
+# `unsafe_code = "forbid"` lint — that rule applies to all other ironbgp
 # crates, which call this crate's safe functions without writing any unsafe
 # themselves.
 [lints.rust]

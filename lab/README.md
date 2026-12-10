@@ -59,7 +59,7 @@ Files:
 | `frr-block/topology.clab.yml`, `ceos-block/topology.clab.yml` | the topologies; every value can be overridden from the environment |
 | `frr-block/router/frr.conf`, `ceos-block/router/ceos.cfg` | the receiving router |
 | `*/router/controls/` | the router configurations of the negative controls |
-| `common/speaker/` | `ironbgpd.toml`, `ironbgpd-gr.toml` (the same with Graceful Restart; `PV_LAB_SPEAKER_CONF` selects it), and the entrypoint that addresses `eth1` first |
+| `common/speaker/` | `ironbgpd.toml`, `ironbgpd-gr.toml` (the same with Graceful Restart; `IRONBGP_LAB_SPEAKER_CONF` selects it), and the entrypoint that addresses `eth1` first |
 | `common/hosts/probe.py` | sequence-numbered UDP probe sender and sink (also a TCP listener) |
 | `common/hosts/capture.sh` | the capture sidecar |
 
@@ -113,7 +113,7 @@ VM; not tried.
 
 From a fresh clone nothing else is needed: `just lab` builds the ironbgpd
 image, containerlab pulls the pinned images, and evidence goes to the
-system's temporary directory unless `--out` or `PV_LAB_OUT` says otherwise.
+system's temporary directory unless `--out` or `IRONBGP_LAB_OUT` says otherwise.
 The runner finds the topology from the repository root, so it can be started
 from any directory in the checkout.
 
@@ -133,8 +133,8 @@ cargo run -p ironbgp-lab -- run --speaker-image <that tag> --control no-discard
 cargo run -p ironbgp-lab -- controls --speaker-image <that tag>
 ```
 
-Every run gets a unique lab name (`pvl-<time>-<pid>`), so runs do not
-collide, and writes its evidence to `$PV_LAB_OUT/<name>` (default
+Every run gets a unique lab name (`ironbgp-lab-<time>-<pid>`), so runs do not
+collide, and writes its evidence to `$IRONBGP_LAB_OUT/<name>` (default
 `$TMPDIR/ironbgp-lab/<name>`); a directory inside the repository is
 refused. The exit status is 0 only for a pass.
 
@@ -146,9 +146,9 @@ the operator remembering it. To deploy by hand for debugging:
 
 ```sh
 cd lab/frr-block
-PV_LAB_NAME=dbg PV_LAB_SPEAKER_IMAGE=<tag> CLAB_LABDIR_BASE=/tmp containerlab deploy -t topology.clab.yml
+IRONBGP_LAB_NAME=dbg IRONBGP_LAB_SPEAKER_IMAGE=<tag> CLAB_LABDIR_BASE=/tmp containerlab deploy -t topology.clab.yml
 # ...
-PV_LAB_NAME=dbg CLAB_LABDIR_BASE=/tmp containerlab destroy -t topology.clab.yml --cleanup
+IRONBGP_LAB_NAME=dbg CLAB_LABDIR_BASE=/tmp containerlab destroy -t topology.clab.yml --cleanup
 ```
 
 ### CI
@@ -236,8 +236,8 @@ Each run directory holds `run.json` (commit and dirty flag, host `uname`,
 tag and ID, parameters, environment), `images.json` (every node's image
 reference and ID), `results.json` (schema `ironbgp-lab.run/1`: every
 assertion result with its time and evidence, failures, per-cycle RPC times
-and latencies; runs from before the rename wrote the same record as
-`pathvector-lab.run/0`), `topology/` (the files deployed), `observations/` (the raw
+and latencies; runs from before the rename in ADR-081 wrote the same
+record as version 0 under the previous name), `topology/` (the files deployed), `observations/` (the raw
 router output each assertion was decided from), `logs/` (every container),
 `router/` (running config, BGP and route tables, version), `probes/` (sender
 and sink logs), `captures/` and the containerlab deploy and destroy output.
@@ -248,7 +248,7 @@ The record schema is provisional until [#291].
 
 The lab's types (`Family`, `Prefix`, `BgpRoute`, `KernelRoute`) are its own
 on purpose, not `ironbgp-types`' or `ironbgp-client`'s: the router's
-view is parsed and represented independently of pathvector's code, so a bug in
+view is parsed and represented independently of ironbgp's code, so a bug in
 its prefix, `AS_PATH` or community handling cannot sit on both sides of a
 comparison, and the daemon is reached only through `ironbgp-client`, as a
 controller reaches it.

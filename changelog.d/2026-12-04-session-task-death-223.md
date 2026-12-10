@@ -1,4 +1,4 @@
-## 2026-12-04 (pathvectord: replace a peer's session task that dies — issue #223, ADR-032)
+## 2026-12-04 (ironbgpd: replace a peer's session task that dies — issue #223, ADR-032)
 
 A session task that panicked, or ended without being retired, while its peer stayed
 configured was only reported (`peer_session_task_dead`). The peer kept every route it
@@ -18,8 +18,8 @@ started while the startup gate or a maximum-prefix hold-down holds the peer.
 
 The peer stays in the degraded reason `peer_session_task_dead` until the replacement is
 Established or the peer is removed. Deaths are counted in
-`pathvectord_task_failures_total{task="peer_session"}` and replacements in the new
-`pathvectord_task_restarts_total{task="peer_session"}`.
+`ironbgpd_task_failures_total{task="peer_session"}` and replacements in the new
+`ironbgpd_task_restarts_total{task="peer_session"}`.
 
 Tests: `daemon/session_task_death_tests.rs` runs real session tasks over loopback TCP,
 injecting a panic into the session task through its transport, and reads what peers are

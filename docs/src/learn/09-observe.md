@@ -33,7 +33,7 @@ Think of the daemon as a car and of its observability as the dashboard.
 - **The CLI** is looking out of the window: you ask the daemon directly what
   it holds.
 
-None of these tells you whether the car arrived. For pathvector, "arrived"
+None of these tells you whether the car arrived. For ironbgp, "arrived"
 means the router installed the route, and only the router can tell you that.
 
 ```text
@@ -402,5 +402,5 @@ real router, where the modes differ.
 - [Supervision, health and shutdown](../how/supervision.md): the task model.
 - [The flow model](../how/flow-model.md): which gauge to read for a
   blockage.
-- [Tutorial: BGP with pathvector in containerlab](../tutorials/containerlab/index.md):
+- [Tutorial: BGP with ironbgp in containerlab](../tutorials/containerlab/index.md):
   the router's side of the same story.

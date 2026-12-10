@@ -1,4 +1,4 @@
-## 2026-12-02 (pathvector-mrt: the exact check compares destinations, not raw prefix bytes)
+## 2026-12-02 (ironbgp-mrt: the exact check compares destinations, not raw prefix bytes)
 
 Follow-up review of #324: the prefix-by-prefix check keyed each dump entry by
 its raw prefix bytes, while the daemon reports the network address. RFC 6396

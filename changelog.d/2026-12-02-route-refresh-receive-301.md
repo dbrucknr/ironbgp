@@ -1,6 +1,6 @@
-## 2026-12-02 (pathvector-session, pathvectord: answer a peer's ROUTE-REFRESH — issue #301)
+## 2026-12-02 (ironbgp-session, ironbgpd: answer a peer's ROUTE-REFRESH — issue #301)
 
-Issue [#301](https://github.com/dbrucknr/ironbgp/issues/301). `pathvectord` advertised the Route
+Issue [#301](https://github.com/dbrucknr/ironbgp/issues/301). `ironbgpd` advertised the Route
 Refresh capability but sent nothing when a peer asked for its routes again. RFC 2918 §4: "the BGP
 speaker shall re-advertise to that peer the Adj-RIB-Out of the <AFI, SAFI> carried in the message,
 based on its outbound route filtering policy", and a request for a family "that the speaker didn't
@@ -18,7 +18,7 @@ our OPEN advertised the capability, as RFC 2918 §4 conditions sending on "recei
 Capability from its peer"; it used to require the peer's capability too and answered with an FSM
 Error otherwise.
 
-Tests: `pathvector-session` `fsm/route_refresh_tests.rs` and `tests/route_refresh.rs` (raw frames
-over TCP); `pathvectord` `daemon/route_refresh_tests.rs`, which checks the UPDATEs the peer is sent,
+Tests: `ironbgp-session` `fsm/route_refresh_tests.rs` and `tests/route_refresh.rs` (raw frames
+over TCP); `ironbgpd` `daemon/route_refresh_tests.rs`, which checks the UPDATEs the peer is sent,
 export-policy filtering, unnegotiated and unadvertised families, deferral and closing sessions, and
 that an oversized refresh stalls and resets the peer like a dump. Not verified against a live peer.

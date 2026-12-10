@@ -1,4 +1,4 @@
-## 2026-11-28 (pathvectord: make the dynamic-peer sidecar readable by its owner only)
+## 2026-11-28 (ironbgpd: make the dynamic-peer sidecar readable by its owner only)
 
 `dynamic_peers.toml` holds TCP MD5 passwords in clear text, but it was written
 with the process umask, typically `0644`, so any local user could read them. On

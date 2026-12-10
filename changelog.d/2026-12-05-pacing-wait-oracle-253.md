@@ -1,4 +1,4 @@
-## 2026-12-05 (pathvectord tests: the large-dump lock test bounds work and waits, not wall-clock time — issue #253)
+## 2026-12-05 (ironbgpd tests: the large-dump lock test bounds work and waits, not wall-clock time — issue #253)
 
 `no_hold_of_the_state_lock_during_a_large_dump_outlasts_its_bound` failed
 on `main` after #440 ("a management write waited 0.0434 s; bound 0.042 s").

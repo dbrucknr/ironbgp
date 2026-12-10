@@ -16,7 +16,7 @@ Working on several things at once? Give each its own worktree, created beside
 the repository rather than inside it:
 
 ```sh
-git worktree add -b <topic> ../pathvector-<topic> origin/main
+git worktree add -b <topic> ../ironbgp-<topic> origin/main
 ```
 
 Each worktree has its own `target/` (a cold first build) and its own
@@ -142,7 +142,7 @@ run you checked.
 ## 9. Tidy up
 
 When a pull request closes an issue, also close or update the issues it makes
-obsolete. Remove the worktree (`git worktree remove ../pathvector-<topic>`) and
+obsolete. Remove the worktree (`git worktree remove ../ironbgp-<topic>`) and
 any uniquely tagged images (`docker rmi <tag>`).
 
 ## Issues: when to open one

@@ -4,13 +4,13 @@
 
 # Start here
 
-- [What pathvector does, in plain language](start/index.md)
-- [What pathvector is for](overview/features.md)
+- [What ironbgp does, in plain language](start/index.md)
+- [What ironbgp is for](overview/features.md)
 - [Glossary](glossary.md)
 
-# Learn pathvector: a guided course
+# Learn ironbgp: a guided course
 
-- [Learn pathvector: a guided course](learn/index.md)
+- [Learn ironbgp: a guided course](learn/index.md)
   - [1. BGP in one sitting](learn/01-bgp.md)
   - [2. The session](learn/02-session.md)
   - [3. A route's journey in](learn/03-inbound.md)
@@ -21,7 +21,7 @@
   - [8. Safety rails and limits](learn/08-limits.md)
   - [9. Watching it run](learn/09-observe.md)
   - [10. Capstone lab](learn/10-capstone.md)
-- [Labs: pathvector with a real router](learn/labs/index.md)
+- [Labs: ironbgp with a real router](learn/labs/index.md)
   - [Lab 1: Hello BGP](learn/labs/01-hello-bgp.md)
   - [Lab 2: Originate and withdraw](learn/labs/02-originate-withdraw.md)
   - [Lab 3: Restarts](learn/labs/03-restarts.md)
@@ -29,9 +29,9 @@
   - [Lab 5: Policy and communities](learn/labs/05-policy-communities.md)
   - [Lab 6: Failure drills](learn/labs/06-failure-drills.md)
 
-# BGP for pathvector operators
+# BGP for ironbgp operators
 
-- [BGP for pathvector operators](bgp/index.md)
+- [BGP for ironbgp operators](bgp/index.md)
   - [Sessions and UPDATEs](bgp/sessions-and-updates.md)
   - [Choosing the best path](bgp/best-path.md)
   - [Graceful Restart and End-of-RIB](bgp/graceful-restart.md)
@@ -39,9 +39,9 @@
   - [RPKI and origin validation](bgp/rpki.md)
   - [Communities and BLACKHOLE](bgp/communities.md)
 
-# How pathvector works
+# How ironbgp works
 
-- [How pathvector works](how/index.md)
+- [How ironbgp works](how/index.md)
   - [A route's lifecycle](how/route-lifecycle.md)
   - [Crate map](how/crates.md)
   - [Receiving routes](how/inbound.md)
@@ -52,17 +52,17 @@
 # Developer guide
 
 - [Starting the daemon](dev/daemon.md)
-- [Topologies: pathvector with other routers](topologies/index.md)
-  - [Tutorial: BGP with pathvector in containerlab](tutorials/containerlab/index.md)
+- [Topologies: ironbgp with other routers](topologies/index.md)
+  - [Tutorial: BGP with ironbgp in containerlab](tutorials/containerlab/index.md)
 - [Testing](dev/testing.md)
 - [The management API](dev/api.md)
 - [BMP: the monitoring station](dev/bmp.md)
 - [Maintainer workflow](workflow.md)
 - [Where things live](catch-up/where-things-live.md)
 
-# Deploying pathvector
+# Deploying ironbgp
 
-- [Deploying pathvector](deploy/index.md)
+- [Deploying ironbgp](deploy/index.md)
   - [Configuration](deploy/configuration.md)
   - [Health and monitoring](deploy/health.md)
   - [Logging](deploy/logging.md)

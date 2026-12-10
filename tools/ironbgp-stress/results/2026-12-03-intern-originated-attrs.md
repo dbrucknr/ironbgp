@@ -11,9 +11,9 @@ scenarios `P1-*`.
 | | |
 |---|---|
 | Date | 2026-12-03 (logs in UTC, 2026-12-04 00:23–01:03) |
-| pathvectord, main | `5e34e4fc13d9ee37a4ed1c5a444c5dff7173b610` (`main` when the branch started) |
-| pathvectord, branch | `5a990d8` (`claude/mem-intern-origination`: `5e34e4f` + the interning commit). The PR head `7ef5c57` also merges a later `main` (#383, restart timing), which does not touch origination or memory; it was not measured |
-| Harness | `capacity` built at `5a990d8` (harness unchanged from `main`). The `Run context:` line printed `7ef5c57`, the checkout it ran in; the daemon was chosen with `--pathvectord-bin` |
+| ironbgpd, main | `5e34e4fc13d9ee37a4ed1c5a444c5dff7173b610` (`main` when the branch started) |
+| ironbgpd, branch | `5a990d8` (`claude/mem-intern-origination`: `5e34e4f` + the interning commit). The PR head `7ef5c57` also merges a later `main` (#383, restart timing), which does not touch origination or memory; it was not measured |
+| Harness | `capacity` built at `5a990d8` (harness unchanged from `main`). The `Run context:` line printed `7ef5c57`, the checkout it ran in; the daemon was chosen with `--ironbgpd-bin` |
 | Build | release profile, jemalloc, no features, rustc 1.99.0 (b940084d7 2026-09-28) |
 | GoBGP | not used |
 | BIRD (receiver) | 3.4.1, image `h2h-bird:3.4.1` |
@@ -30,8 +30,8 @@ Main and branch runs were interleaved: main r1, branch r1, main r2, branch r2, f
 3M and then at 1M. There were 2 runs per point, and the medians are means of 2.
 
 ```bash
-capacity --daemons pathvectord --scales <3000000|1000000> --runs 1 --receivers 1 \
-  --phases advertise,reset --pause-secs 5 --work-dir <dir> --pathvectord-bin <main|branch binary>
+capacity --daemons ironbgpd --scales <3000000|1000000> --runs 1 --receivers 1 \
+  --phases advertise,reset --pause-secs 5 --work-dir <dir> --ironbgpd-bin <main|branch binary>
 ```
 
 ## Results (RSS in MiB, `VmRSS`; run 1 / run 2)

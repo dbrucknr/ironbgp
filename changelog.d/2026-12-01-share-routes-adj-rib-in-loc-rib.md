@@ -1,4 +1,4 @@
-## 2026-12-01 (pathvector-rib, pathvectord: one stored route for both the Adj-RIB-In and the Loc-RIB)
+## 2026-12-01 (ironbgp-rib, ironbgpd: one stored route for both the Adj-RIB-In and the Loc-RIB)
 
 Every accepted route was stored twice: the Adj-RIB-In kept the route as
 received and the Loc-RIB a copy made for import policy, equal to it whenever

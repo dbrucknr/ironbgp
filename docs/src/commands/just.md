@@ -38,7 +38,7 @@ commands, which the pages in this chapter quote exactly.
 |---|---|
 | `just gobgp-up` | `gobgpd -f gobgp.toml` |
 | `just dev` | ironbgpd on `config.toml` with debug logging |
-| `just pv <args>` | The CLI against the `just dev` daemon (`http://127.0.0.1:50052`) |
+| `just ironbgp <args>` | The CLI against the `just dev` daemon (`http://127.0.0.1:50052`) |
 | `just dashboard` | The TUI against the same daemon |
 | `just exchange` | `./scripts/exchange.sh`, a scripted exchange once both are up |
 

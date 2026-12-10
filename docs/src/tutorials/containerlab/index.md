@@ -1,4 +1,4 @@
-# Tutorial: BGP with pathvector in containerlab
+# Tutorial: BGP with ironbgp in containerlab
 
 > **You'll need to know:** nothing about BGP. Words in links are explained in
 > the [glossary](../../glossary.md), and the
@@ -109,14 +109,14 @@ This is the whole topology file:
 Line by line:
 
 - **`name`** names the lab; every container is called `clab-<name>-<node>`,
-  so the router is `clab-pv-frr-block-router`. The `${VAR:=default}` form
+  so the router is `clab-ironbgp-frr-block-router`. The `${VAR:=default}` form
   reads an environment variable and falls back to the default; the automated
   harness uses it to give every run a unique name.
 - **`kind: linux`** is a plain container. containerlab has kinds for vendor
   routers too (`arista_ceos` in [section 8](#8-swap-the-router)), which know
   how to boot and configure them.
 - **`image`** is the container image. The speaker image is the one you just
-  built: set `PV_LAB_SPEAKER_IMAGE` to its tag.
+  built: set `IRONBGP_LAB_SPEAKER_IMAGE` to its tag.
 - **`entrypoint`** and **`binds`** for the speaker: containerlab attaches
   `eth1` only after the container has started, so a small script waits for
   it, gives it its addresses, and then starts ironbgpd with the bound
@@ -147,42 +147,42 @@ the repository:
 
 ```console
 $ cd lab/frr-block
-$ export PV_LAB_SPEAKER_IMAGE=ironbgp-lab:tutorial CLAB_LABDIR_BASE=/tmp
+$ export IRONBGP_LAB_SPEAKER_IMAGE=ironbgp-lab:tutorial CLAB_LABDIR_BASE=/tmp
 $ containerlab deploy -t topology.clab.yml
 ...
 09:54:27 INFO Adding host entries path=/etc/hosts
 ╭───────────────────────────┬──────────────────────────────┬─────────┬───────────────────╮
 │            Name           │          Kind/Image          │  State  │   IPv4/6 Address  │
 ├───────────────────────────┼──────────────────────────────┼─────────┼───────────────────┤
-│ clab-pv-frr-block-capture │ linux                        │ running │ N/A               │
-│ clab-pv-frr-block-fibmon  │ linux                        │ running │ N/A               │
-│ clab-pv-frr-block-router  │ linux                        │ running │ 172.20.20.4       │
-│ clab-pv-frr-block-sink    │ linux                        │ running │ 172.20.20.5       │
-│ clab-pv-frr-block-source  │ linux                        │ running │ 172.20.20.2       │
-│ clab-pv-frr-block-speaker │ linux                        │ running │ 172.20.20.3       │
+│ clab-ironbgp-frr-block-capture │ linux                        │ running │ N/A               │
+│ clab-ironbgp-frr-block-fibmon  │ linux                        │ running │ N/A               │
+│ clab-ironbgp-frr-block-router  │ linux                        │ running │ 172.20.20.4       │
+│ clab-ironbgp-frr-block-sink    │ linux                        │ running │ 172.20.20.5       │
+│ clab-ironbgp-frr-block-source  │ linux                        │ running │ 172.20.20.2       │
+│ clab-ironbgp-frr-block-speaker │ linux                        │ running │ 172.20.20.3       │
 ╰───────────────────────────┴──────────────────────────────┴─────────┴───────────────────╯
 ```
 
 The table is trimmed (it also lists images and IPv6 addresses). The
 `172.20.20.x` addresses are on containerlab's management network, which only
 your machine can reach; containerlab also adds the container names to
-`/etc/hosts`, so `clab-pv-frr-block-speaker` resolves. Point the client at
+`/etc/hosts`, so `clab-ironbgp-frr-block-speaker` resolves. Point the client at
 the speaker's API:
 
 ```sh
-export IRONBGP_ADDRESS=http://clab-pv-frr-block-speaker:51200
+export IRONBGP_ADDRESS=http://clab-ironbgp-frr-block-speaker:51200
 ```
 
 Before any BGP, check that traffic flows. Each container is reachable with
 `docker exec`:
 
 ```console
-$ docker exec clab-pv-frr-block-source ping -c 3 -i 0.2 203.0.113.10
+$ docker exec clab-ironbgp-frr-block-source ping -c 3 -i 0.2 203.0.113.10
 64 bytes from 203.0.113.10: icmp_seq=1 ttl=63 time=0.113 ms
 64 bytes from 203.0.113.10: icmp_seq=2 ttl=63 time=0.061 ms
 64 bytes from 203.0.113.10: icmp_seq=3 ttl=63 time=0.054 ms
 3 packets transmitted, 3 received, 0% packet loss, time 414ms
-$ docker exec clab-pv-frr-block-source ping -c 3 -i 0.2 2001:db8:200::10
+$ docker exec clab-ironbgp-frr-block-source ping -c 3 -i 0.2 2001:db8:200::10
 3 packets transmitted, 3 received, 0% packet loss, time 415ms
 ```
 
@@ -201,7 +201,7 @@ explains the steps.
 Ask FRR. `vtysh` is its command-line shell:
 
 ```console
-$ docker exec clab-pv-frr-block-router vtysh -c "show bgp summary"
+$ docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp summary"
 
 IPv4 Unicast Summary:
 BGP router identifier 198.51.100.1, local AS number 64497 VRF default vrf-id 0
@@ -222,7 +222,7 @@ seconds after deploying if you see `Idle`.
 The details, trimmed to what the OPEN messages negotiated:
 
 ```console
-$ docker exec clab-pv-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2"
+$ docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2"
 BGP neighbor is 198.51.100.2, remote AS 64496, local AS 64497, external link
   BGP version 4, remote router ID 198.51.100.2, local router ID 198.51.100.1
   BGP state = Established, up for 00:00:09
@@ -272,7 +272,7 @@ ADDRESS           REMOTE-AS  TYPE  STATE          UPTIME   RCV  ACC  ADV
 advertised. Its log says the same, and is often the quickest place to look:
 
 ```console
-$ docker logs clab-pv-frr-block-speaker
+$ docker logs clab-ironbgp-frr-block-speaker
 ...
 INFO ironbgpd::daemon::peer: session established peer=198.51.100.1 remote_as=64497 hold_time=90 peer_type=ebgp rib_prefixes=0
 INFO ironbgpd::daemon::route: received IPv4 End-of-RIB marker (RFC 4724 §2) peer=198.51.100.1
@@ -319,7 +319,7 @@ again.
 FRR's BGP table now holds the route:
 
 ```console
-$ docker exec clab-pv-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
+$ docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
 BGP routing table entry for 203.0.113.10/32, version 1
 Paths: (1 available, best #1, table default)
   Not advertised to any peer
@@ -343,7 +343,7 @@ A router acts on routes through its forwarding table
 it installed in the Linux kernel, which does the actual forwarding:
 
 ```console
-$ docker exec clab-pv-frr-block-router vtysh -c "show ip route 203.0.113.10/32"
+$ docker exec clab-ironbgp-frr-block-router vtysh -c "show ip route 203.0.113.10/32"
 Routing entry for 203.0.113.10/32
   Known via "bgp", distance 20, metric 0, best
   Last update 00:00:02 ago
@@ -352,9 +352,9 @@ Routing entry for 203.0.113.10/32
     192.0.2.1 (recursive), weight 1
   *   unreachable (blackhole), weight 1
 
-$ docker exec clab-pv-frr-block-router ip route show exact 203.0.113.10/32
+$ docker exec clab-ironbgp-frr-block-router ip route show exact 203.0.113.10/32
 blackhole 203.0.113.10 proto bgp metric 20
-$ docker exec clab-pv-frr-block-router ip -6 route show exact 2001:db8:200::10/128
+$ docker exec clab-ironbgp-frr-block-router ip -6 route show exact 2001:db8:200::10/128
 blackhole 2001:db8:200::10 dev lo proto bgp metric 20 pref medium
 ```
 
@@ -363,16 +363,16 @@ Withdraw both routes, and they disappear from FRR's table and the kernel:
 ```console
 $ ironbgp route withdraw 203.0.113.10/32
 $ ironbgp route withdraw 2001:db8:200::10/128
-$ docker exec clab-pv-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
+$ docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
 % Network not in table
-$ docker exec clab-pv-frr-block-router ip route show exact 203.0.113.10/32
+$ docker exec clab-ironbgp-frr-block-router ip route show exact 203.0.113.10/32
 $
 ```
 
 `fibmon` recorded each change to the router's kernel table, with the time:
 
 ```console
-$ docker logs clab-pv-frr-block-fibmon | grep 203.0.113
+$ docker logs clab-ironbgp-frr-block-fibmon | grep 203.0.113
 [2026-12-05T14:54:53.906388] blackhole 203.0.113.10 proto bgp metric 20
 [2026-12-05T14:55:07.344589] Deleted blackhole 203.0.113.10 proto bgp metric 20
 ```
@@ -388,7 +388,7 @@ dropped. Here is why, from FRR's configuration:
 
 1. A static route sends the address `192.0.2.1` to `blackhole`: a
    [discard route](../../glossary.md#discard-route).
-2. The import policy (`route-map PV-IN-V4`) accepts a route from the speaker
+2. The import policy (`route-map IRONBGP-IN-V4`) accepts a route from the speaker
    only if it carries the community `64496:666`, and rewrites its next hop to
    `192.0.2.1`. Anything else from the speaker is denied.
 3. FRR resolves the next hop `192.0.2.1` through the static route, so the
@@ -409,11 +409,11 @@ Block, test, unblock, test:
 ```console
 $ ironbgp route originate 203.0.113.10/32 --next-hop 198.51.100.2 --community 64496:666
 $ ironbgp route originate 2001:db8:200::10/128 --next-hop :: --community 64496:666
-$ docker exec clab-pv-frr-block-source ping -c 3 -i 0.2 -W 1 203.0.113.10
+$ docker exec clab-ironbgp-frr-block-source ping -c 3 -i 0.2 -W 1 203.0.113.10
 3 packets transmitted, 0 received, 100% packet loss, time 412ms
-$ docker exec clab-pv-frr-block-source ping -c 3 -i 0.2 -W 1 2001:db8:200::10
+$ docker exec clab-ironbgp-frr-block-source ping -c 3 -i 0.2 -W 1 2001:db8:200::10
 3 packets transmitted, 0 received, 100% packet loss, time 409ms
-$ docker exec clab-pv-frr-block-source ping -c 3 -i 0.2 -W 1 203.0.113.11
+$ docker exec clab-ironbgp-frr-block-source ping -c 3 -i 0.2 -W 1 203.0.113.11
 3 packets transmitted, 3 received, 0% packet loss, time 412ms
 ```
 
@@ -426,7 +426,7 @@ Unblock:
 ```console
 $ ironbgp route withdraw 203.0.113.10/32
 $ ironbgp route withdraw 2001:db8:200::10/128
-$ docker exec clab-pv-frr-block-source ping -c 3 -i 0.2 -W 1 203.0.113.10
+$ docker exec clab-ironbgp-frr-block-source ping -c 3 -i 0.2 -W 1 203.0.113.10
 3 packets transmitted, 3 received, 0% packet loss, time 415ms
 ```
 
@@ -451,11 +451,11 @@ $ ironbgp route originate 203.0.113.10/32 --next-hop 198.51.100.2
 $ ironbgp peer list
 ADDRESS           REMOTE-AS  TYPE  STATE          UPTIME   RCV  ACC  ADV
 198.51.100.1          64497  eBGP  Established  00:00:22     0    0    1
-$ docker exec clab-pv-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
+$ docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
 % Network not in table
-$ docker exec clab-pv-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2" | grep "Inbound filtered"
+$ docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2" | grep "Inbound filtered"
     Inbound filtered: 1
-$ docker exec clab-pv-frr-block-source ping -c 2 -i 0.2 -W 1 203.0.113.10
+$ docker exec clab-ironbgp-frr-block-source ping -c 2 -i 0.2 -W 1 203.0.113.10
 2 packets transmitted, 2 received, 0% packet loss, time 204ms
 $ ironbgp route withdraw 203.0.113.10/32
 ```
@@ -474,7 +474,7 @@ and start again:
 
 ```console
 $ ironbgp route originate 203.0.113.10/32 --next-hop 198.51.100.2 --community 64496:666
-$ docker exec clab-pv-frr-block-router vtysh -c "clear bgp 198.51.100.2"
+$ docker exec clab-ironbgp-frr-block-router vtysh -c "clear bgp 198.51.100.2"
 $ ironbgp peer list
 ADDRESS           REMOTE-AS  TYPE  STATE          UPTIME   RCV  ACC  ADV
 198.51.100.1          64497  —     Idle                —     0    0    0
@@ -485,7 +485,7 @@ ironbgpd still holds it, and sends it again on the new session. The
 router's kernel table shows what happened in between (last lines):
 
 ```console
-$ docker logs clab-pv-frr-block-fibmon | grep 203.0.113
+$ docker logs clab-ironbgp-frr-block-fibmon | grep 203.0.113
 [2026-12-05T15:02:44.102351] blackhole 203.0.113.10 proto bgp metric 20
 [2026-12-05T15:02:45.144541] Deleted blackhole 203.0.113.10 proto bgp metric 20
 [2026-12-05T15:02:46.136452] blackhole 203.0.113.10 proto bgp metric 20
@@ -495,12 +495,12 @@ For a second the target was reachable. Now kill the TCP connection instead,
 with no NOTIFICATION: `ss -K` closes the speaker's BGP socket and prints it.
 
 ```console
-$ docker exec clab-pv-frr-block-speaker ss -K -tn state established '( sport = :179 or dport = :179 )'
+$ docker exec clab-ironbgp-frr-block-speaker ss -K -tn state established '( sport = :179 or dport = :179 )'
 Recv-Q Send-Q Local Address:Port  Peer Address:PortProcess
 0      0       198.51.100.2:58216 198.51.100.1:179
-$ docker exec clab-pv-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2" | grep "Last reset"
+$ docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2" | grep "Last reset"
   Last reset 00:00:08,  Peer closed the session (n/a)
-$ docker logs clab-pv-frr-block-fibmon | grep 203.0.113
+$ docker logs clab-ironbgp-frr-block-fibmon | grep 203.0.113
 ...
 [2026-12-05T15:02:53.212347] Deleted blackhole 203.0.113.10 proto bgp metric 20
 [2026-12-05T15:02:55.205595] blackhole 203.0.113.10 proto bgp metric 20
@@ -526,8 +526,8 @@ Redeploy with it (from `lab/frr-block`):
 
 ```console
 $ containerlab destroy -t topology.clab.yml --cleanup
-$ PV_LAB_SPEAKER_CONF=../common/speaker/ironbgpd-gr.toml containerlab deploy -t topology.clab.yml
-$ docker exec clab-pv-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2" | grep -E "BGP state|Remote GR|Received Restart"
+$ IRONBGP_LAB_SPEAKER_CONF=../common/speaker/ironbgpd-gr.toml containerlab deploy -t topology.clab.yml
+$ docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2" | grep -E "BGP state|Remote GR|Received Restart"
   BGP state = Established, up for 00:00:04
     Remote GR Mode: Restart
       Received Restart Time(sec): 120
@@ -537,10 +537,10 @@ Block the target and kill the connection again:
 
 ```console
 $ ironbgp route originate 203.0.113.10/32 --next-hop 198.51.100.2 --community 64496:666
-$ docker exec clab-pv-frr-block-speaker ss -K -tn state established '( sport = :179 or dport = :179 )'
+$ docker exec clab-ironbgp-frr-block-speaker ss -K -tn state established '( sport = :179 or dport = :179 )'
 Recv-Q Send-Q Local Address:Port Peer Address:Port Process
 0      0       198.51.100.2:179  198.51.100.1:52396
-$ docker exec clab-pv-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
+$ docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
 BGP routing table entry for 203.0.113.10/32, version 1
 Paths: (1 available, best #1, table default)
   Not advertised to any peer
@@ -550,7 +550,7 @@ Paths: (1 available, best #1, table default)
       Community: 64496:666
       Last update: Sat Dec  5 15:03:10 2026
       Time until Graceful Restart stale route deleted: 119
-$ docker exec clab-pv-frr-block-router ip route show exact 203.0.113.10/32
+$ docker exec clab-ironbgp-frr-block-router ip route show exact 203.0.113.10/32
 blackhole 203.0.113.10 proto bgp metric 20
 ```
 
@@ -559,11 +559,11 @@ in the kernel. ironbgpd reconnects within seconds, sends the route and an
 End-of-RIB, and FRR clears the stale mark:
 
 ```console
-$ docker exec clab-pv-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2" | grep -E "Last reset|F bit"
+$ docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2" | grep -E "Last reset|F bit"
       F bit: True
       F bit: True
   Last reset 00:00:09,  NSF peer closed the session (n/a)
-$ docker logs clab-pv-frr-block-fibmon | grep 203.0.113
+$ docker logs clab-ironbgp-frr-block-fibmon | grep 203.0.113
 [2026-12-05T15:03:10.889185] blackhole 203.0.113.10 proto bgp metric 20
 ```
 
@@ -578,13 +578,13 @@ What Graceful Restart does not cover:
   brings it back.
 
   ```console
-  $ docker exec clab-pv-frr-block-router vtysh -c "clear bgp 198.51.100.2"
-  $ docker exec clab-pv-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
+  $ docker exec clab-ironbgp-frr-block-router vtysh -c "clear bgp 198.51.100.2"
+  $ docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
   ...
     64496, (removed)
       192.0.2.1 (inaccessible, import-check enabled) from 198.51.100.2 (198.51.100.2)
         Origin IGP, invalid, external, best (First path received)
-  $ docker logs clab-pv-frr-block-fibmon | grep 203.0.113
+  $ docker logs clab-ironbgp-frr-block-fibmon | grep 203.0.113
   [2026-12-05T15:03:10.889185] blackhole 203.0.113.10 proto bgp metric 20
   [2026-12-05T15:03:20.085245] Deleted blackhole 203.0.113.10 proto bgp metric 20
   [2026-12-05T15:03:22.077559] blackhole 203.0.113.10 proto bgp metric 20
@@ -596,12 +596,12 @@ What Graceful Restart does not cover:
   the route at once, Graceful Restart or not:
 
   ```console
-  $ PV_LAB_SPEAKER_CONF=../common/speaker/ironbgpd-gr.toml containerlab stop -t topology.clab.yml --node speaker
-  $ docker exec clab-pv-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2" | grep "Last reset"
+  $ IRONBGP_LAB_SPEAKER_CONF=../common/speaker/ironbgpd-gr.toml containerlab stop -t topology.clab.yml --node speaker
+  $ docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2" | grep "Last reset"
     Last reset 00:00:02,  Interface down (n/a)
-  $ docker exec clab-pv-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
+  $ docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
   % Network not in table
-  $ PV_LAB_SPEAKER_CONF=../common/speaker/ironbgpd-gr.toml containerlab start -t topology.clab.yml --node speaker
+  $ IRONBGP_LAB_SPEAKER_CONF=../common/speaker/ironbgpd-gr.toml containerlab start -t topology.clab.yml --node speaker
   ```
 
 - **A restarted ironbgpd starts empty.** Originated routes are ephemeral;
@@ -618,8 +618,8 @@ rules.
 Tell FRR to expect another AS, as a typo in either configuration would:
 
 ```console
-$ docker exec clab-pv-frr-block-router vtysh -c 'conf t' -c 'router bgp 64497' -c 'neighbor 198.51.100.2 remote-as 64499'
-$ docker exec clab-pv-frr-block-router vtysh -c "show bgp summary" | grep -A1 "^Neighbor"
+$ docker exec clab-ironbgp-frr-block-router vtysh -c 'conf t' -c 'router bgp 64497' -c 'neighbor 198.51.100.2 remote-as 64499'
+$ docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp summary" | grep -A1 "^Neighbor"
 Neighbor        V         AS   MsgRcvd   MsgSent   TblVer  InQ OutQ  Up/Down State/PfxRcd   PfxSnt Desc
 198.51.100.2    4      64499        15        19        0    0    0 00:00:17       Active        0 N/A
 $ ironbgp peer list
@@ -645,14 +645,14 @@ Destroy the FRR lab first, then deploy this one:
 $ containerlab destroy -t topology.clab.yml --cleanup
 $ cd ../ceos-block
 $ containerlab deploy -t topology.clab.yml
-$ docker exec clab-pv-ceos-block-router Cli -c "show ip bgp summary"
+$ docker exec clab-ironbgp-ceos-block-router Cli -c "show ip bgp summary"
 BGP summary information for VRF default
 Router identifier 198.51.100.1, local AS number 64497
   Neighbor     V AS           MsgRcvd   MsgSent  InQ OutQ  Up/Down State   PfxRcd PfxAcc
   198.51.100.2 4 64496              4         5    0    0 00:00:05 Estab   0      0
-$ export IRONBGP_ADDRESS=http://clab-pv-ceos-block-speaker:51200
+$ export IRONBGP_ADDRESS=http://clab-ironbgp-ceos-block-speaker:51200
 $ ironbgp route originate 203.0.113.10/32 --next-hop 198.51.100.2 --community 64496:666
-$ docker exec clab-pv-ceos-block-router Cli -c "show ip bgp 203.0.113.10/32"
+$ docker exec clab-ironbgp-ceos-block-router Cli -c "show ip bgp 203.0.113.10/32"
 BGP routing table entry for 203.0.113.10/32
  Paths: 1 available
   64496
@@ -660,12 +660,12 @@ BGP routing table entry for 203.0.113.10/32
       Origin IGP, metric 0, localpref 100, IGP metric 0, weight 0, tag 0
       Received 00:00:01 ago, valid, external, best
       Community: 64496:666
-$ docker exec clab-pv-ceos-block-router Cli -c "show ip route 203.0.113.10/32"
+$ docker exec clab-ironbgp-ceos-block-router Cli -c "show ip route 203.0.113.10/32"
  B E      203.0.113.10/32
            directly connected, Null0
-$ docker exec clab-pv-ceos-block-router ip route show exact 203.0.113.10/32
+$ docker exec clab-ironbgp-ceos-block-router ip route show exact 203.0.113.10/32
 blackhole 203.0.113.10 proto gated scope nowhere
-$ docker exec clab-pv-ceos-block-source ping -c 3 -i 0.2 -W 1 203.0.113.10
+$ docker exec clab-ironbgp-ceos-block-source ping -c 3 -i 0.2 -W 1 203.0.113.10
 3 packets transmitted, 0 received, 100% packet loss, time 411ms
 ```
 
@@ -701,8 +701,8 @@ From the lab's directory:
 
 ```console
 $ containerlab destroy -t topology.clab.yml --cleanup
-09:59:17 INFO Destroying lab name=pv-ceos-block
-09:59:17 INFO Removed container name=clab-pv-ceos-block-capture
+09:59:17 INFO Destroying lab name=ironbgp-ceos-block
+09:59:17 INFO Removed container name=clab-ironbgp-ceos-block-capture
 ...
 09:59:18 INFO Removing host entries path=/etc/hosts
 $ docker ps -aq --filter label=containerlab | wc -l
@@ -731,7 +731,7 @@ Problems met while building this lab, and what they looked like:
 - **IPv6 routes do not reach the router.** Over an IPv4 session, ironbgpd
   needs `local_ipv6` to have a next hop to send with IPv6 routes to an eBGP
   peer; it logs a WARN when such a session comes up without one.
-- **A `clab-pv-frr-block/` directory appears in the repository.**
+- **A `clab-ironbgp-frr-block/` directory appears in the repository.**
   containerlab writes its working files beside the topology unless
   `CLAB_LABDIR_BASE` is set. The repository ignores it; delete it after
   destroying.

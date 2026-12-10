@@ -65,7 +65,7 @@ Lab 1 with its cleanup's `withdraw` but not its `destroy`. Run from
 Will a ping from the source to the target get through?
 
 ```sh
-docker exec clab-pv-frr-block-source ping -c 3 -i 0.2 203.0.113.10
+docker exec clab-ironbgp-frr-block-source ping -c 3 -i 0.2 203.0.113.10
 ```
 
 **What you should see:** `3 packets transmitted, 3 received, 0% packet
@@ -124,10 +124,10 @@ table (what actually forwards packets, the [FIB](../../glossary.md#fib)).
 Will the route be in all three? What next hop will the kernel use?
 
 ```sh
-docker exec clab-pv-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
-docker exec clab-pv-frr-block-router vtysh -c "show ip route 203.0.113.10/32"
-docker exec clab-pv-frr-block-router ip route show exact 203.0.113.10/32
-docker exec clab-pv-frr-block-router ip -6 route show exact 2001:db8:200::10/128
+docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
+docker exec clab-ironbgp-frr-block-router vtysh -c "show ip route 203.0.113.10/32"
+docker exec clab-ironbgp-frr-block-router ip route show exact 203.0.113.10/32
+docker exec clab-ironbgp-frr-block-router ip -6 route show exact 2001:db8:200::10/128
 ```
 
 **What you should see:** the BGP entry from Lab 1 (AS_PATH `64496`,
@@ -155,9 +155,9 @@ black hole filtering (RFC 5635), explained in
 link. Which pings succeed now?
 
 ```sh
-docker exec clab-pv-frr-block-source ping -c 3 -i 0.2 -W 1 203.0.113.10
-docker exec clab-pv-frr-block-source ping -c 3 -i 0.2 -W 1 2001:db8:200::10
-docker exec clab-pv-frr-block-source ping -c 3 -i 0.2 -W 1 203.0.113.11
+docker exec clab-ironbgp-frr-block-source ping -c 3 -i 0.2 -W 1 203.0.113.10
+docker exec clab-ironbgp-frr-block-source ping -c 3 -i 0.2 -W 1 2001:db8:200::10
+docker exec clab-ironbgp-frr-block-source ping -c 3 -i 0.2 -W 1 203.0.113.11
 ```
 
 **What you should see:** 100% loss to both targets, 0% loss to the control.
@@ -174,10 +174,10 @@ How many lines for `203.0.113` will `fibmon` have logged in total?
 ```sh
 ironbgp route withdraw 203.0.113.10/32
 ironbgp route withdraw 2001:db8:200::10/128
-docker exec clab-pv-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
-docker exec clab-pv-frr-block-router ip route show exact 203.0.113.10/32
-docker logs clab-pv-frr-block-fibmon | grep 203.0.113
-docker exec clab-pv-frr-block-source ping -c 3 -i 0.2 -W 1 203.0.113.10
+docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
+docker exec clab-ironbgp-frr-block-router ip route show exact 203.0.113.10/32
+docker logs clab-ironbgp-frr-block-fibmon | grep 203.0.113
+docker exec clab-ironbgp-frr-block-source ping -c 3 -i 0.2 -W 1 203.0.113.10
 ```
 
 **What you should see:** `% Network not in table`; no kernel route (the
@@ -200,8 +200,8 @@ ironbgpd say it advertised the route? Will the router have it?
 ```sh
 ironbgp route originate 203.0.113.10/32 --next-hop 198.51.100.2
 ironbgp peer list
-docker exec clab-pv-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
-docker exec clab-pv-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2" | grep "Inbound filtered"
+docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
+docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2" | grep "Inbound filtered"
 ironbgp route withdraw 203.0.113.10/32
 ```
 

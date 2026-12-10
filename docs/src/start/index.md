@@ -1,4 +1,4 @@
-# What pathvector does, in plain language
+# What ironbgp does, in plain language
 
 > **You'll need to know:** nothing. This page assumes no networking
 > background. Words in links are explained in the [glossary](../glossary.md).
@@ -36,7 +36,7 @@ more depth.
 
 A program does not have to be a physical router to take part. Anything that
 speaks BGP can open a session with a router and tell it about routes. That is
-what pathvector is.
+what ironbgp is.
 
 ## Why blocking by route works
 
@@ -63,9 +63,9 @@ Blocking by *source* address is a different technique: it needs the router to
 check where packets come from (unicast reverse path forwarding, RFC 5635 §4),
 and it drops all traffic to and from that address.
 
-## What pathvector does
+## What ironbgp does
 
-pathvector is a BGP implementation written in Rust. Its daemon,
+ironbgp is a BGP implementation written in Rust. Its daemon,
 `ironbgpd`, keeps BGP sessions with routers and offers a management API.
 In the deployment this project is preparing for, a separate
 [controller](../glossary.md#controller) decides which addresses to block and
@@ -79,7 +79,7 @@ route.
   decides what to block          speaks BGP                forwards traffic
  ┌────────────────────┐  gRPC   ┌─────────────┐   BGP    ┌──────────────────┐
  │     controller     │ ──────▶ │ ironbgpd    │ ───────▶ │      router      │
- │  (not pathvector)  │  API    │             │ UPDATEs  │  installs routes │
+ │  (not ironbgp)  │  API    │             │ UPDATEs  │  installs routes │
  └────────────────────┘         └─────────────┘          │  in its FIB      │
                                                          └────────┬─────────┘
                                                                   │
@@ -87,20 +87,20 @@ route.
           traffic to other addresses ───────────────────────────▶ forwarded
 ```
 
-pathvector can do more than this one job: it can also receive routes from
+ironbgp can do more than this one job: it can also receive routes from
 peers, choose best paths, install routes into a Linux routing table, check
 routes against [RPKI](../glossary.md#rpki), and act as a
-[BMP](../glossary.md#bmp) monitoring station. [What pathvector is
+[BMP](../glossary.md#bmp) monitoring station. [What ironbgp is
 for](../overview/features.md) lists the uses and their status.
 
 ## Where to go next
 
 | If you want to… | Read |
 |---|---|
-| Learn pathvector step by step, with exercises | [Learn pathvector: a guided course](../learn/index.md) |
+| Learn ironbgp step by step, with exercises | [Learn ironbgp: a guided course](../learn/index.md) |
 | Understand BGP sessions and messages | [Sessions and UPDATEs](../bgp/sessions-and-updates.md) |
-| See how a route moves through pathvector | [A route's lifecycle](../how/route-lifecycle.md) |
+| See how a route moves through ironbgp | [A route's lifecycle](../how/route-lifecycle.md) |
 | Run it on your machine | [Starting the daemon](../dev/daemon.md) |
 | Try it against other routers in containers | [Topologies](../topologies/index.md) |
-| Deploy it | [Deploying pathvector](../deploy/index.md) |
+| Deploy it | [Deploying ironbgp](../deploy/index.md) |
 | Look up a command, API call or RFC | the [Reference](../commands/index.md) chapters |

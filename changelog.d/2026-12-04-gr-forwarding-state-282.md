@@ -1,4 +1,4 @@
-## 2026-12-04 (pathvectord: opt-in Forwarding State bit after a planned restart — issue #282, ADR-027)
+## 2026-12-04 (ironbgpd: opt-in Forwarding State bit after a planned restart — issue #282, ADR-027)
 
 After a restart the first OPEN had the Graceful Restart Forwarding State (F) bit clear, so a
 router following RFC 4724 §4.2 removed the blocks it had kept for us as the session returned: at
@@ -19,7 +19,7 @@ the record in place so that a later start does not reuse it. If neither removal 
 (a read-only filesystem), the reason says "NOT tainted" and an operator must delete the record:
 ADR-027 records this as an accepted limitation. Nothing at the record's path is followed. A
 symlink or other non-file is not a record: it is left untouched and reported
-(`planned_restart_record_not_a_file`), and `pathvectord check` warns on it. A removal is flushed
+(`planned_restart_record_not_a_file`), and `ironbgpd check` warns on it. A removal is flushed
 to disk before the record is believed (`planned_restart_record_not_durable` if that fails). A record older than the Restart Time is
 not believed. The record's path and its temporary file may not be the configuration file, the
 sidecar or the FIB journal, whatever the setting, compared on resolved paths.
@@ -30,10 +30,10 @@ down lingers until End-of-RIB.
 
 Validation refuses the setting unless `graceful_restart_time > 0`, `replay_timeout > 0` and below
 the advertised Restart Time, `fib_install = false` and `shutdown_mode = "retain"`, one error
-each. `pathvector-stress` `capacity` gains `--daemon-setting` for extra `[daemon]` lines.
+each. `ironbgp-stress` `capacity` gains `--daemon-setting` for extra `[daemon]` lines.
 
-Tests: `pathvectord/tests/forwarding_state_after_restart.rs` (the bit on the wire after a planned
+Tests: `ironbgpd/tests/forwarding_state_after_restart.rs` (the bit on the wire after a planned
 stop, a crash, a crash after a planned restart and with the setting off; End-of-RIB after exactly
-the replayed set); `pathvector-e2e/tests/forwarding_state_bird.rs` (BIRD 3.4.1 keeps the blocks
+the replayed set); `ironbgp-e2e/tests/forwarding_state_bird.rs` (BIRD 3.4.1 keeps the blocks
 throughout with the setting, flushes them without it or after a crash, and drops the block
 withdrawn while down by End-of-RIB); unit tests for the capability bytes and each refusal.

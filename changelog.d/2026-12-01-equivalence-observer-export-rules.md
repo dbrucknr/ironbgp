@@ -1,4 +1,4 @@
-## 2026-12-01 (pathvector-loadtest: the equivalence observer expects only exportable routes)
+## 2026-12-01 (ironbgp-loadtest: the equivalence observer expects only exportable routes)
 
 Review of #324: `equivalence --observer` required the observer, an external
 peer with an accepting export policy, to hold every Loc-RIB prefix. RFC 1997

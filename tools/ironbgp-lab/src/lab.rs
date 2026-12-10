@@ -17,7 +17,7 @@ pub struct Lab {
     pub name: String,
     /// The topology file; its binds are relative to its directory.
     pub topology: PathBuf,
-    /// Environment the topology file reads (`PV_LAB_*`, `CLAB_LABDIR_BASE`).
+    /// Environment the topology file reads (`IRONBGP_LAB_*`, `CLAB_LABDIR_BASE`).
     pub env: Vec<(String, String)>,
     deploy_attempted: bool,
     destroyed: bool,

@@ -79,25 +79,25 @@ def process(pid, comm, out):
     p = f'comm="{esc(comm)}",pid="{pid}"'
     _, f = stat_fields(f"{HOST_PROC}/{pid}/stat")
     # Fields after ')': state=0 ... utime=11 stime=12 num_threads=17 rss=21.
-    out.append(f'pv_lab_process_cpu_seconds_total{{{p},mode="user"}} {int(f[11]) / TICK}')
-    out.append(f'pv_lab_process_cpu_seconds_total{{{p},mode="system"}} {int(f[12]) / TICK}')
-    out.append(f"pv_lab_process_threads{{{p}}} {f[17]}")
-    out.append(f"pv_lab_process_resident_bytes{{{p}}} {int(f[21]) * PAGE}")
+    out.append(f'ironbgp_lab_process_cpu_seconds_total{{{p},mode="user"}} {int(f[11]) / TICK}')
+    out.append(f'ironbgp_lab_process_cpu_seconds_total{{{p},mode="system"}} {int(f[12]) / TICK}')
+    out.append(f"ironbgp_lab_process_threads{{{p}}} {f[17]}")
+    out.append(f"ironbgp_lab_process_resident_bytes{{{p}}} {int(f[21]) * PAGE}")
     with open(f"{HOST_PROC}/{pid}/status") as fh:
         for line in fh:
             k, _, v = line.partition(":")
             v = v.split()
             if k == "VmHWM":
-                out.append(f"pv_lab_process_resident_peak_bytes{{{p}}} {int(v[0]) * 1024}")
+                out.append(f"ironbgp_lab_process_resident_peak_bytes{{{p}}} {int(v[0]) * 1024}")
             elif k == "VmSize":
-                out.append(f"pv_lab_process_virtual_bytes{{{p}}} {int(v[0]) * 1024}")
+                out.append(f"ironbgp_lab_process_virtual_bytes{{{p}}} {int(v[0]) * 1024}")
             elif k == "voluntary_ctxt_switches":
-                out.append(f'pv_lab_process_context_switches_total{{{p},kind="voluntary"}} {v[0]}')
+                out.append(f'ironbgp_lab_process_context_switches_total{{{p},kind="voluntary"}} {v[0]}')
             elif k == "nonvoluntary_ctxt_switches":
-                out.append(f'pv_lab_process_context_switches_total{{{p},kind="nonvoluntary"}} {v[0]}')
+                out.append(f'ironbgp_lab_process_context_switches_total{{{p},kind="nonvoluntary"}} {v[0]}')
     try:
         fds = len(os.listdir(f"{HOST_PROC}/{pid}/fd"))
-        out.append(f"pv_lab_process_open_fds{{{p}}} {fds}")
+        out.append(f"ironbgp_lab_process_open_fds{{{p}}} {fds}")
     except OSError:
         pass
     for tid in sorted(os.listdir(f"{HOST_PROC}/{pid}/task"), key=int):
@@ -106,18 +106,18 @@ def process(pid, comm, out):
         except OSError:
             continue  # the thread exited
         lab = f'{p},tid="{tid}",thread="{esc(name)}"'
-        out.append(f'pv_lab_thread_cpu_seconds_total{{{lab},mode="user"}} {int(tf[11]) / TICK}')
-        out.append(f'pv_lab_thread_cpu_seconds_total{{{lab},mode="system"}} {int(tf[12]) / TICK}')
+        out.append(f'ironbgp_lab_thread_cpu_seconds_total{{{lab},mode="user"}} {int(tf[11]) / TICK}')
+        out.append(f'ironbgp_lab_thread_cpu_seconds_total{{{lab},mode="system"}} {int(tf[12]) / TICK}')
 
 
 SKMEM = {"r": "rmem_alloc", "rb": "rcvbuf", "t": "wmem_alloc", "tb": "sndbuf",
          "f": "fwd_alloc", "w": "wmem_queued", "o": "optmem", "bl": "backlog", "d": "drops"}
 TCPINFO = {
-    "rtt": None, "cwnd": "pv_lab_tcp_cwnd_segments", "unacked": "pv_lab_tcp_unacked_segments",
-    "retrans": None, "bytes_sent": "pv_lab_tcp_bytes_sent_total",
-    "bytes_acked": "pv_lab_tcp_bytes_acked_total", "bytes_received": "pv_lab_tcp_bytes_received_total",
-    "notsent": "pv_lab_tcp_notsent_bytes", "segs_out": "pv_lab_tcp_segments_out_total",
-    "segs_in": "pv_lab_tcp_segments_in_total", "busy": None, "rwnd_limited": None,
+    "rtt": None, "cwnd": "ironbgp_lab_tcp_cwnd_segments", "unacked": "ironbgp_lab_tcp_unacked_segments",
+    "retrans": None, "bytes_sent": "ironbgp_lab_tcp_bytes_sent_total",
+    "bytes_acked": "ironbgp_lab_tcp_bytes_acked_total", "bytes_received": "ironbgp_lab_tcp_bytes_received_total",
+    "notsent": "ironbgp_lab_tcp_notsent_bytes", "segs_out": "ironbgp_lab_tcp_segments_out_total",
+    "segs_in": "ironbgp_lab_tcp_segments_in_total", "busy": None, "rwnd_limited": None,
     "sndbuf_limited": None,
 }
 
@@ -141,33 +141,33 @@ def sockets(port, out):
     for s in socks:
         # Recv-Q Send-Q Local:Port Peer:Port ...
         lab = f'local="{esc(s[2])}",peer="{esc(s[3])}"'
-        out.append(f"pv_lab_tcp_recv_queue_bytes{{{lab}}} {s[0]}")
-        out.append(f"pv_lab_tcp_send_queue_bytes{{{lab}}} {s[1]}")
+        out.append(f"ironbgp_lab_tcp_recv_queue_bytes{{{lab}}} {s[0]}")
+        out.append(f"ironbgp_lab_tcp_send_queue_bytes{{{lab}}} {s[1]}")
         # ss prints notsent only when it is not 0.
         if not any(tok.startswith("notsent:") for tok in s[4:]):
-            out.append(f"pv_lab_tcp_notsent_bytes{{{lab}}} 0")
+            out.append(f"ironbgp_lab_tcp_notsent_bytes{{{lab}}} 0")
         for tok in s[4:]:
             m = re.match(r"skmem:\((.*)\)", tok)
             if m:
                 for kv in m.group(1).split(","):
                     k = re.match(r"([a-z]+)(\d+)", kv)
                     if k and k.group(1) in SKMEM:
-                        out.append(f'pv_lab_tcp_skmem_bytes{{{lab},field="{SKMEM[k.group(1)]}"}} {k.group(2)}')
+                        out.append(f'ironbgp_lab_tcp_skmem_bytes{{{lab},field="{SKMEM[k.group(1)]}"}} {k.group(2)}')
                 continue
             k, sep, v = tok.partition(":")
             if not sep or k not in TCPINFO:
                 continue
             if k == "rtt":
                 rtt, _, var = v.partition("/")
-                out.append(f"pv_lab_tcp_rtt_seconds{{{lab}}} {float(rtt) / 1000}")
-                out.append(f"pv_lab_tcp_rttvar_seconds{{{lab}}} {float(var or 0) / 1000}")
+                out.append(f"ironbgp_lab_tcp_rtt_seconds{{{lab}}} {float(rtt) / 1000}")
+                out.append(f"ironbgp_lab_tcp_rttvar_seconds{{{lab}}} {float(var or 0) / 1000}")
             elif k == "retrans":
                 cur_r, _, total = v.partition("/")
-                out.append(f"pv_lab_tcp_retrans_segments_total{{{lab}}} {total or cur_r}")
+                out.append(f"ironbgp_lab_tcp_retrans_segments_total{{{lab}}} {total or cur_r}")
             elif k in ("busy", "rwnd_limited", "sndbuf_limited"):
                 ms = re.match(r"(\d+)ms", v)
                 if ms:
-                    out.append(f'pv_lab_tcp_limited_seconds_total{{{lab},by="{k}"}} {int(ms.group(1)) / 1000}')
+                    out.append(f'ironbgp_lab_tcp_limited_seconds_total{{{lab},by="{k}"}} {int(ms.group(1)) / 1000}')
             elif re.fullmatch(r"\d+", v):
                 out.append(f"{TCPINFO[k]}{{{lab}}} {v}")
     return len(socks)
@@ -178,18 +178,18 @@ def host(out):
         cpu = f.readline().split()
     modes = ["user", "nice", "system", "idle", "iowait", "irq", "softirq", "steal"]
     for mode, v in zip(modes, cpu[1:]):
-        out.append(f'pv_lab_host_cpu_seconds_total{{mode="{mode}"}} {int(v) / TICK}')
-    out.append(f"pv_lab_host_cpus {os.cpu_count()}")
+        out.append(f'ironbgp_lab_host_cpu_seconds_total{{mode="{mode}"}} {int(v) / TICK}')
+    out.append(f"ironbgp_lab_host_cpus {os.cpu_count()}")
     with open("/proc/loadavg") as f:
         l1, l5, l15 = f.read().split()[:3]
-    out.append(f'pv_lab_host_load{{window="1m"}} {l1}')
-    out.append(f'pv_lab_host_load{{window="5m"}} {l5}')
-    out.append(f'pv_lab_host_load{{window="15m"}} {l15}')
+    out.append(f'ironbgp_lab_host_load{{window="1m"}} {l1}')
+    out.append(f'ironbgp_lab_host_load{{window="5m"}} {l5}')
+    out.append(f'ironbgp_lab_host_load{{window="15m"}} {l15}')
     with open("/proc/meminfo") as f:
         for line in f:
             k, _, v = line.partition(":")
             if k in ("MemTotal", "MemAvailable"):
-                out.append(f'pv_lab_host_memory_bytes{{kind="{k}"}} {int(v.split()[0]) * 1024}')
+                out.append(f'ironbgp_lab_host_memory_bytes{{kind="{k}"}} {int(v.split()[0]) * 1024}')
 
 
 def scrape(args):
@@ -197,13 +197,13 @@ def scrape(args):
     pids = find_pids(set(args.comm))
     for comm in args.comm:
         n = sum(1 for c in pids.values() if c == comm)
-        out.append(f'pv_lab_process_found{{comm="{esc(comm)}"}} {n}')
+        out.append(f'ironbgp_lab_process_found{{comm="{esc(comm)}"}} {n}')
     for pid, comm in sorted(pids.items()):
         try:
             process(pid, comm, out)
         except OSError:
             pass  # exited mid-scrape
-    out.append(f"pv_lab_tcp_sockets {sockets(args.bgp_port, out)}")
+    out.append(f"ironbgp_lab_tcp_sockets {sockets(args.bgp_port, out)}")
     host(out)
     # Each metric's series together, as the exposition format wants.
     out.sort(key=lambda line: re.split(r"[{ ]", line, maxsplit=1)[0])

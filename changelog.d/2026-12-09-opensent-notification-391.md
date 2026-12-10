@@ -1,4 +1,4 @@
-## 2026-12-09 (pathvector-session: a NOTIFICATION received in OpenSent is answered with an FSM Error — issue #391)
+## 2026-12-09 (ironbgp-session: a NOTIFICATION received in OpenSent is answered with an FSM Error — issue #391)
 
 RFC 4271 §8.2.2 tells two received NOTIFICATIONs apart in OpenSent. A
 version error (Event 24, `NotifMsgVerErr`) drops the connection and goes

@@ -15,7 +15,7 @@ What this shows and does not show is in [Scope](#scope). What it found is in
                   └─ docker exec xr_cli ───────► router         (CLI)
                   └─ /sys/fs/cgroup, /proc ────► router         (CPU, memory)
 
- management network pv-xrd-mgmt, 198.51.100.0/24 (RFC 5737)
+ management network ironbgp-xrd-mgmt, 198.51.100.0/24 (RFC 5737)
    bulk    198.51.100.2   AS 64496  ironbgpd: the table, and urgent routes on the same session
    urgent  198.51.100.3   AS 64496  ironbgpd: urgent routes only, on a second session
    router  198.51.100.10  AS 64497  XRd vRouter, MgmtEth0/RP0/CPU0/0
@@ -98,7 +98,7 @@ user obtains it themselves:
    docker load -i <image>      # prints e.g. "Loaded image: ios-xr/xrd-vrouter:25.2.21"
    ```
 
-The lab takes the tag from `PV_LAB_ROUTER_IMAGE`. There is no default: the
+The lab takes the tag from `IRONBGP_LAB_ROUTER_IMAGE`. There is no default: the
 lab does not name an image it does not ship.
 
 ### Host settings
@@ -108,7 +108,7 @@ Tested on Linux 7.2 (x86-64, 32 logical CPUs, 125 GiB of RAM), Docker
 
 | Setting | Needed | Check | Expect |
 |---|---|---|---|
-| 2 MiB hugepages | 3 GiB free for each vRouter (its data plane's default; `PV_XRD_HUGEPAGE_MB`, at least 1024) | `grep HugePages_ /proc/meminfo` | `HugePages_Total: 1536`, and `HugePages_Free: 1536` before the lab starts |
+| 2 MiB hugepages | 3 GiB free for each vRouter (its data plane's default; `IRONBGP_XRD_HUGEPAGE_MB`, at least 1024) | `grep HugePages_ /proc/meminfo` | `HugePages_Total: 1536`, and `HugePages_Free: 1536` before the lab starts |
 | `fs.inotify.max_user_instances` | 64000 (`host-check`: enough for 16 XRd) | `sysctl fs.inotify.max_user_instances` | `= 64000` |
 | `fs.inotify.max_user_watches` | `host-check` counts about 4,000 per XRd | `sysctl fs.inotify.max_user_watches` | here `1048576`, the distribution's default |
 | hyperthreaded CPUs | the CPUs given to XRd must be hyperthread sibling pairs (see [CPU](#cpu)) | `cat /sys/devices/system/cpu/cpu0/topology/thread_siblings_list` | two CPUs, e.g. `0-1` |
@@ -138,7 +138,7 @@ the kernel command line).
 What happens when one is missing:
 
 Every start-up check that fails ends the same way: `docker logs
-clab-pv-xrd-router` shows an `[ERROR  ]` line with the reason, then "XRd hit
+clab-ironbgp-xrd-router` shows an `[ERROR  ]` line with the reason, then "XRd hit
 a critical error during initialization and has aborted launch", and the
 container exits with status 1. Seen on this host:
 
@@ -151,7 +151,7 @@ container exits with status 1. Seen on this host:
   (above).
 
 Not reproduced here, but checked by XRd's start-up the same way: no
-hugepages, or fewer free than `PV_XRD_HUGEPAGE_MB`. inotify limits that are
+hugepages, or fewer free than `IRONBGP_XRD_HUGEPAGE_MB`. inotify limits that are
 too low are not checked at start-up; Cisco's `host-check` and containerlab's
 XRd page both ask for them to be raised.
 
@@ -196,9 +196,9 @@ needs. Three results are expected and do not matter here:
 
 ### CPU
 
-The container gets the CPUs in `PV_XRD_CPUSET` (default `0-7`, containerlab's
+The container gets the CPUs in `IRONBGP_XRD_CPUSET` (default `0-7`, containerlab's
 `cpu-set`), and XR divides them itself between its control plane, its data plane's main
-thread and its packet threads; `docker exec clab-pv-xrd-router python3
+thread and its packet threads; `docker exec clab-ironbgp-xrd-router python3
 /opt/cisco/xrd-python/show_status.py` shows how. The data plane busy-polls
 the CPUs it takes, even with no data port, so they show as fully used.
 
@@ -216,8 +216,8 @@ docker build --target ironbgpd -f tools/ironbgp-e2e/Dockerfile.ironbgpd \
 cargo build --release -p ironbgp          # the CLI measure.py drives blocks with
 
 cd lab/xrd
-export PV_LAB_SPEAKER_IMAGE=ironbgp-lab:xrd
-export PV_LAB_ROUTER_IMAGE=<the XRd vRouter tag you loaded>
+export IRONBGP_LAB_SPEAKER_IMAGE=ironbgp-lab:xrd
+export IRONBGP_LAB_ROUTER_IMAGE=<the XRd vRouter tag you loaded>
 export CLAB_LABDIR_BASE=/tmp                 # containerlab's lab directory
 containerlab deploy -t topology.clab.yml
 ```
@@ -227,14 +227,14 @@ its carrier delay has passed once its configuration is applied, then both
 sessions establish. Check from the host:
 
 ```sh
-docker exec clab-pv-xrd-router /pkg/bin/xr_cli "show bgp ipv4 unicast summary"
+docker exec clab-ironbgp-xrd-router /pkg/bin/xr_cli "show bgp ipv4 unicast summary"
 # 198.51.100.2 and 198.51.100.3 with a prefix count (0) in the last column
 ```
 
 Measure, in increasing table size (the table on `bulk` only grows):
 
 ```sh
-export PV_XRD_CLI=$(git rev-parse --show-toplevel)/target/release/ironbgp
+export IRONBGP_XRD_CLI=$(git rev-parse --show-toplevel)/target/release/ironbgp
 ./measure.py idle --n 40 --out <dir>/idle               # urgent routes, no table load
 ./measure.py absorb --count 100000 --out <dir>/100k
 ./measure.py absorb --count 1000000 --out <dir>/1m

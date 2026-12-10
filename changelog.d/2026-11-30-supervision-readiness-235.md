@@ -1,4 +1,4 @@
-## 2026-11-30 (pathvectord: supervise background tasks, expose liveness and readiness — issue #235)
+## 2026-11-30 (ironbgpd: supervise background tasks, expose liveness and readiness — issue #235)
 
 Most long-lived tasks were spawned and forgotten, so the daemon could run on without
 them and still pass its container health check, which only opened the gRPC port. With
@@ -23,17 +23,17 @@ is issue #223.
 New `[daemon]` settings: `fib_required` (default `false`) for deployments that forward
 through the installed routes, and `health_port` with `health_address` (loopback by
 default), which serve `/livez` and `/readyz` with a JSON body. Readiness does not require
-Established peers. New metrics: `pathvectord_health_ready`,
-`pathvectord_health_degraded{reason}`, `pathvectord_health_unmet_requirement{reason}` and
-`pathvectord_task_failures_total{task}`. The metrics exporter is built with
+Established peers. New metrics: `ironbgpd_health_ready`,
+`ironbgpd_health_degraded{reason}`, `ironbgpd_health_unmet_requirement{reason}` and
+`ironbgpd_task_failures_total{task}`. The metrics exporter is built with
 `PrometheusBuilder::build()` so that its task can be watched.
 
 The container `HEALTHCHECK` asks `/readyz` when a health listener is on port 9180
-(`PATHVECTOR_HEALTH_PORT`), at the address it is bound to, and otherwise asks whether something listens on gRPC port
+(`IRONBGP_HEALTH_PORT`), at the address it is bound to, and otherwise asks whether something listens on gRPC port
 51200. The latter no longer connects to 127.0.0.1, so a container whose
 `[daemon.management] address` does not include it is not reported unhealthy.
 
 Tests: `daemon/supervision_tests.rs` (the real composition root, including ending each
 watched task of a running daemon), `supervision/` unit tests (a return and a panic of
 every watched task), `tests/startup_failure.rs` (exit status of the real binary) and
-`pathvector-e2e/tests/health.rs`.
+`ironbgp-e2e/tests/health.rs`.

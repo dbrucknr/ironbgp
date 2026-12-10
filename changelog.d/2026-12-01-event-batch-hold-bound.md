@@ -1,4 +1,4 @@
-## 2026-12-01 (pathvectord: bound how long one event batch holds the write lock — PR-1)
+## 2026-12-01 (ironbgpd: bound how long one event batch holds the write lock — PR-1)
 
 The event loop takes the state write lock for one session event, then keeps
 draining queued events into the same batch until the channel is empty. With

@@ -1,4 +1,4 @@
-## 2026-12-05 (pathvectord, pathvector-session tests: wait for what is checked, not for a fixed time — issue #253)
+## 2026-12-05 (ironbgpd, ironbgp-session tests: wait for what is checked, not for a fixed time — issue #253)
 
 Several tests slept for a fixed time and then checked a result. On a loaded
 machine a fixed wait can end before the code under test has acted. A check
@@ -43,7 +43,7 @@ depends on.
     close that comes earlier than the SendHoldTime by more than the
     watcher's observation delay (a 5 ms poll, plus any scheduling delay)
     fails it.
-- `pathvector-rib` `canonical_prefix` tests: compared whole routes, including
+- `ironbgp-rib` `canonical_prefix` tests: compared whole routes, including
   `received_at`, which the builder stamps with the current second.
   - **The failure.** An expected route built just after a second boundary
     differed from the one in the RIB. `loc_rib_ipv4_default_route` failed

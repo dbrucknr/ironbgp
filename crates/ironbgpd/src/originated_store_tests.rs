@@ -69,8 +69,8 @@ async fn persist(store: &OriginatedStore, f: impl FnOnce(&mut Changes)) {
 /// Records before the last mark are reported apart.
 fn fold(path: &Path) -> (BTreeMap<String, Vec<u8>>, BTreeMap<String, Vec<u8>>) {
     let bytes = std::fs::read(path).unwrap();
-    assert_eq!(&bytes[..8], MAGIC);
-    let mut at = 8;
+    assert_eq!(&bytes[..MAGIC.len()], MAGIC);
+    let mut at = MAGIC.len();
     let mut records = Vec::new();
     while at < bytes.len() {
         let kind = bytes[at];
@@ -130,6 +130,8 @@ async fn a_first_start_finds_nothing_and_starts_a_store() {
     assert!(!opened.preserved(), "nothing preserved: F = 0");
     assert!(store.is_some());
     assert_eq!(std::fs::read(&path).unwrap(), MAGIC);
+    // The header bytes are the on-disk format: name, then version 1.
+    assert_eq!(MAGIC, b"IRONBGP-ORIG\x00\x01");
 }
 
 /// The branch F = 1 rests on: every change written before the stop is read
@@ -260,7 +262,7 @@ fn every_kind_of_damage_is_refused() {
     let cases: Vec<(&str, Vec<u8>)> = vec![
         ("empty", Vec::new()),
         ("short header", MAGIC[..5].to_vec()),
-        ("other header", b"PVORIG\x00\x02".to_vec()),
+        ("other header", b"IRONBGP-ORIG\x00\x02".to_vec()),
         ("unknown kind", record(9, 4, 24, &[192, 0, 2, 0], &[])),
         ("unknown family", record(1, 5, 24, &[192, 0, 2, 0], &route)),
         ("prefix too long", record(1, 4, 33, &[192, 0, 2, 0], &route)),

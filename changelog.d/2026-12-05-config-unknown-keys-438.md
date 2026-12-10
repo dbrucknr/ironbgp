@@ -1,23 +1,23 @@
-## 2026-12-05 (pathvectord: an unknown key in the configuration is an error — issue #438)
+## 2026-12-05 (ironbgpd: an unknown key in the configuration is an error — issue #438)
 
 **Breaking change.** A configuration that started before can now be refused. Until now
 only `[daemon.management]` and `[daemon.management.tls]` refused a key they do not define.
 The top level, `[daemon]`, `[daemon.rpki]` and `[[peers]]` read the file as if the key
 were not there, so a misspelt setting was silently left at its default and
-`pathvectord check` said `ok`. The worst case was a prefix limit: there is no
+`ironbgpd check` said `ok`. The worst case was a prefix limit: there is no
 `max_prefixes` key, only `max_prefixes_v4` and `max_prefixes_v6`, and a `config.rs` doc
 comment still showed `max_prefixes = 500000`. A peer configured from it had no limit.
 
-Every table now refuses an unknown key, at startup and in `pathvectord check`, with exit
+Every table now refuses an unknown key, at startup and in `ironbgpd check`, with exit
 status `1` and nothing bound or written. The error names the key, its table and its line:
 
 ```text
-failed to parse config pathvectord.toml: unknown field `max_prefixes` in [[peers]], expected one of `address`, `port`, … (line 11)
+failed to parse config ironbgpd.toml: unknown field `max_prefixes` in [[peers]], expected one of `address`, `port`, … (line 11)
 ```
 
 The table is found by parsing the file, so a key in an inline table (`management = { … }`)
 or written as a dotted key is named with its own table, and the name is printed from a
-fixed list of the tables pathvectord defines, never copied from the file: a line inside a
+fixed list of the tables ironbgpd defines, never copied from the file: a line inside a
 multiline `md5_password` that looks like a table header cannot appear in the message (PR
 #441 review). As before, decoding stops at the first such error, so a file with several
 misspellings shows them one at a time. No value is quoted, so a misspelt `md5_password`
@@ -28,9 +28,9 @@ No key has ever been renamed, so no old spelling is kept as an alias. The dynami
 sidecar already refused unknown keys and keeps doing so; DECISIONS.md, ADR-056, records
 both rules and why.
 
-**What to do when upgrading.** Run `pathvectord check <config>` with the new binary before
+**What to do when upgrading.** Run `ironbgpd check <config>` with the new binary before
 restarting. If it reports an unknown key, correct its spelling from the `expected one of`
-list or the field tables in `pathvectord/README.md`, or delete it: before this release the
+list or the field tables in `ironbgpd/README.md`, or delete it: before this release the
 key had no effect.
 
 Tests: `config::examples_tests` refuses a misspelling in each table kind, with its table

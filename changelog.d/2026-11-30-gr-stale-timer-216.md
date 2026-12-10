@@ -1,4 +1,4 @@
-## 2026-11-30 (pathvectord: the RFC 8538 stale timer — issue #216)
+## 2026-11-30 (ironbgpd: the RFC 8538 stale timer — issue #216)
 
 **Behaviour change.** A route kept by Graceful Restart is now removed once it
 has been stale for 180 seconds, by default. Before, only the peer's Restart Time

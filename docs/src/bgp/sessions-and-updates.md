@@ -1,6 +1,6 @@
 # Sessions and UPDATEs
 
-> **You'll need to know:** [BGP for pathvector operators](index.md), and the
+> **You'll need to know:** [BGP for ironbgp operators](index.md), and the
 > glossary entries for [BGP](../glossary.md#bgp), [prefix](../glossary.md#prefix)
 > and [Autonomous System](../glossary.md#autonomous-system-as).
 
@@ -60,10 +60,10 @@ one may survive; the one started by the speaker with the higher BGP Identifier
   keepalives at all"; any other value must be at least 3 seconds.
 - **BGP Identifier.**
 - **Capabilities.** A list of optional features. A feature is used only if
-  *both* sides listed it. The ones pathvector relies on most:
+  *both* sides listed it. The ones ironbgp relies on most:
   - *Multiprotocol* (one entry per address family, e.g. IPv4 unicast, IPv6
     unicast): without it for a family, routes of that family are not exchanged.
-    pathvector discards, and counts, any route, withdrawal or End-of-RIB a peer
+    ironbgp discards, and counts, any route, withdrawal or End-of-RIB a peer
     sends for a family the session did not negotiate, and applies the rest of
     the UPDATE ([ADR-057](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md)).
   - *Four-octet AS numbers*: AS numbers above 65535.
@@ -125,7 +125,7 @@ The attributes you will meet most often:
 "Optional transitive" attributes that a speaker does not understand are still
 passed on; "optional non-transitive" ones are dropped.
 
-### In pathvector
+### In ironbgp
 
 - Peers are configured under `[[peers]]` (`address`, `remote_as`, `port`); the
   daemon's own AS, identifier and proposed hold time are `local_as`, `bgp_id`

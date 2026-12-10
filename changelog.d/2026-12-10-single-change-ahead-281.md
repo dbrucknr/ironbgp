@@ -1,11 +1,11 @@
-## 2026-12-10 (pathvectord: a single change goes ahead of a batch's backlog to each peer — ADR-082, #281)
+## 2026-12-10 (ironbgpd: a single change goes ahead of a batch's backlog to each peer — ADR-082, #281)
 
 ADR-064 bounded how long a single `OriginateRoute` or `WithdrawOriginatedRoute` waits for
 the state lock during a large batch, but not how long it waits to reach a peer. A batch's
 routes are owed to each session oldest first, so with a peer that reads slower than the
 daemon applies batches, a block made during the load was sent after the whole backlog.
 Measured at the peer (a new `#[ignore]` measurement,
-`crates/pathvectord/tests/urgent_during_batch.rs`, release build, loopback, 3
+`crates/ironbgpd/tests/urgent_during_batch.rs`, release build, loopback, 3
 interleaved runs): 2.9M /32s in batches of 100,000 to a peer reading 1 MB/s, a block
 reached it after 6.6–6.9 s at p99 (8.4–8.5 s during the withdrawal), against the
 provisional 500 ms target.

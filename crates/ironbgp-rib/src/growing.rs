@@ -628,7 +628,7 @@ mod tests {
         assert!(caught);
     }
 
-    /// The longest single insert while filling a table of `PV_GROWING_N`
+    /// The longest single insert while filling a table of `IRONBGP_GROWING_N`
     /// (default 3M) entries of a route's size, for this map and for
     /// `hashbrown`'s own: what one operation can cost a lock hold. A
     /// measurement (it depends on the machine), so ignored; run it with
@@ -638,7 +638,7 @@ mod tests {
     #[ignore = "a measurement, not a check"]
     fn growing_longest_insert() {
         use std::time::{Duration, Instant};
-        let n: u64 = std::env::var("PV_GROWING_N")
+        let n: u64 = std::env::var("IRONBGP_GROWING_N")
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(3_000_000);

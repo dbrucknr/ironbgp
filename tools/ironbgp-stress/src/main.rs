@@ -62,7 +62,7 @@ address   = "192.0.2.1"
 remote_as = 65002
 "#;
 
-struct PvPhaseResult {
+struct IronbgpPhaseResult {
     label: &'static str,
     elapsed_secs: f64,
     peak_rss: String,
@@ -175,7 +175,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("{}", "-".repeat(80));
 
     let mut total_originated: u32 = 0;
-    let mut pv_phase_results: Vec<PvPhaseResult> = Vec::with_capacity(PHASES.len());
+    let mut ironbgp_phase_results: Vec<IronbgpPhaseResult> = Vec::with_capacity(PHASES.len());
 
     for &(target, label) in PHASES {
         // Seed peak with the current RSS so the sampler's fetch_max is accurate.
@@ -227,7 +227,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             warn_count.load(Ordering::Relaxed),
         );
 
-        pv_phase_results.push(PvPhaseResult {
+        ironbgp_phase_results.push(IronbgpPhaseResult {
             label,
             elapsed_secs,
             peak_rss: fmt_kb(phase_peak),
@@ -380,19 +380,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("── Side-by-side: time to add routes ────────────────────────────────");
     println!(
         "{:<8}  {:>14}  {:>14}  {:>10}",
-        "Phase", "ironbgpd", "GoBGP", "Ratio (pv/go)",
+        "Phase", "ironbgpd", "GoBGP", "Ratio (ironbgpd/gobgp)",
     );
     println!("{}", "-".repeat(55));
-    for (pv, go) in pv_phase_results.iter().zip(gobgp_results.iter()) {
+    for (ironbgp, go) in ironbgp_phase_results.iter().zip(gobgp_results.iter()) {
         #[allow(clippy::cast_precision_loss)]
         let ratio = if go.elapsed_secs > 0.0 {
-            pv.elapsed_secs / go.elapsed_secs
+            ironbgp.elapsed_secs / go.elapsed_secs
         } else {
             f64::NAN
         };
         println!(
             "{:<8}  {:>11.2} s  {:>11.2} s  {:>10.2}×",
-            pv.label, pv.elapsed_secs, go.elapsed_secs, ratio,
+            ironbgp.label, ironbgp.elapsed_secs, go.elapsed_secs, ratio,
         );
     }
 
@@ -400,8 +400,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("── Side-by-side: peak RSS ───────────────────────────────────────────");
     println!("{:<8}  {:>14}  {:>14}", "Phase", "ironbgpd", "GoBGP");
     println!("{}", "-".repeat(40));
-    for (pv, go) in pv_phase_results.iter().zip(gobgp_results.iter()) {
-        println!("{:<8}  {:>14}  {:>14}", pv.label, pv.peak_rss, go.peak_rss);
+    for (ironbgp, go) in ironbgp_phase_results.iter().zip(gobgp_results.iter()) {
+        println!(
+            "{:<8}  {:>14}  {:>14}",
+            ironbgp.label, ironbgp.peak_rss, go.peak_rss
+        );
     }
 
     Ok(())

@@ -1,4 +1,4 @@
-## 2026-11-27 (pathvectord: delete still-stale routes on a consecutive restart without the N bit)
+## 2026-11-27 (ironbgpd: delete still-stale routes on a consecutive restart without the N bit)
 
 Issue [#181](https://github.com/dbrucknr/ironbgp/issues/181). RFC 4724 §4.2, as replaced by
 RFC 8538 §4.1: "If the "N" bit has not been exchanged with the peer, then to deal with possible

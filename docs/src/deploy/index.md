@@ -1,4 +1,4 @@
-# Deploying pathvector
+# Deploying ironbgp
 
 > **You'll need to know:** what a [BGP](../glossary.md#bgp) [session](../glossary.md#session)
 > is and how to start the daemon ([Start here](../start/index.md),

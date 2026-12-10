@@ -1,4 +1,4 @@
-## 2026-11-28 (pathvector-session: intermittent timer-scheduler test)
+## 2026-11-28 (ironbgp-session: intermittent timer-scheduler test)
 
 `every_overdue_timer_is_serviced_within_a_bounded_number_of_turns` failed now
 and then, on any branch. It allowed `2 * Timer::ALL.len()` calls, one too few:

@@ -9,21 +9,15 @@ trigger, so pushing one starts no workflow.
 first whenever its version in the workspace is not on crates.io yet. For 0.2.0
 this is the case: `ironbgp-credentials` 0.1.0 has never been published.
 
-## The crate's earlier name
+## The first release
 
-Until ADR-081 this crate was called `pathvector-client`, and version 0.1.0 is
-on crates.io under that name. crates.io cannot rename a crate, so the first
-release as `ironbgp-client` publishes a new crate name (an API token allowed to
-publish new crates is needed, see step 2). For that first release:
+No version of `ironbgp-client` is on crates.io yet, so for the first release:
 
-- `cargo semver-checks --baseline-version` finds no earlier `ironbgp-client`
-  on crates.io. Compare the public API with `pathvector-client` 0.1.0 by hand,
-  and list the differences in the crate changelog. The client type is now
-  `IronbgpClient`; `PathvectorClient` is kept as a deprecated alias.
-- After it is published, release `pathvector-client` one last time with a
-  README that points to `ironbgp-client`, as ADR-081 says. That release cannot
-  be built from this workspace, where the package no longer exists: build it
-  from a commit before the rename, changing only its version and README.
+- `cargo semver-checks --baseline-version` has nothing to compare with. Compare
+  the public API with the 0.1.0 API by hand, and list the differences in the
+  crate changelog.
+- Publishing a new crate name needs an API token allowed to publish new
+  crates (step 2).
 
 ## 1. Prepare the release pull request
 

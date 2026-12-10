@@ -38,7 +38,7 @@ use ironbgp_sys::{
 };
 
 /// What every journal of this format begins with.
-const MAGIC: &str = "pathvector-fib-journal 1";
+const MAGIC: &str = "ironbgp-fib-journal 1";
 
 /// Rewrite once the file has this many lines and four times what it holds.
 const COMPACT_AFTER: usize = 10_000;
@@ -521,6 +521,18 @@ mod tests {
         drop(journal);
         let (_, left) = FibJournal::open(&path, "other ns").unwrap();
         assert!(left.is_empty());
+    }
+
+    /// The header is the on-disk format: the format name and version, then the
+    /// scope the routes belong to.
+    #[test]
+    fn the_file_begins_with_the_format_header_and_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal");
+        let (journal, _) = open(&path);
+        journal.record(&[null("192.0.2.0")], &[]).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().next(), Some("ironbgp-fib-journal 1 boot ns"));
     }
 
     #[test]

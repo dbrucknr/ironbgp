@@ -1,6 +1,6 @@
 # ironbgp-sys
 
-Linux kernel integration for the pathvector BGP stack: kernel FIB (routing table) access
+Linux kernel integration for the ironbgp BGP stack: kernel FIB (routing table) access
 via rtnetlink, and TCP MD5SIG socket option for RFC 2385 BGP session authentication.
 
 This is the **only crate in the workspace that contains `unsafe` code**. All other crates

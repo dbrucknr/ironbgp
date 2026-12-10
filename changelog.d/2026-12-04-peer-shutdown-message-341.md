@@ -1,10 +1,10 @@
-## 2026-12-04 (pathvectord: a peer's `shutdown_message` is checked like the daemon's — issue #341)
+## 2026-12-04 (ironbgpd: a peer's `shutdown_message` is checked like the daemon's — issue #341)
 
 `[[peers]] shutdown_message` was a plain string. One longer than 128 bytes was
 cut to the whole characters that fit when it was sent, and one with a control
-character went on the wire as it was; `pathvectord check` only warned about
+character went on the wire as it was; `ironbgpd check` only warned about
 the length. It is now the same `ShutdownMessage` type as `[daemon]
-shutdown_message`, so a start and `pathvectord check` refuse, with the line,
+shutdown_message`, so a start and `ironbgpd check` refuse, with the line,
 a value over 128 UTF-8 octets (RFC 9003 §3: "SHOULD NOT be longer than 128
 octets" toward a peer not known to support it; §2 counts octets) or with a
 control character (RFC 9003 §6: a crafted message could appear as additional

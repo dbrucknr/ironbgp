@@ -156,8 +156,8 @@
         "commAttriSentToNbr":"standardAndextendedAndlarge",
         "inboundPathPolicyConfig":true,
         "outboundPathPolicyConfig":true,
-        "routeMapForIncomingAdvertisements":"PV-IN-V4",
-        "routeMapForOutgoingAdvertisements":"PV-OUT",
+        "routeMapForIncomingAdvertisements":"IRONBGP-IN-V4",
+        "routeMapForOutgoingAdvertisements":"IRONBGP-OUT",
         "acceptedPrefixCounter":0,
         "sentPrefixCounter":0,
         "receivedPrefixDup":0
@@ -169,8 +169,8 @@
         "commAttriSentToNbr":"standardAndextendedAndlarge",
         "inboundPathPolicyConfig":true,
         "outboundPathPolicyConfig":true,
-        "routeMapForIncomingAdvertisements":"PV-IN-V6",
-        "routeMapForOutgoingAdvertisements":"PV-OUT",
+        "routeMapForIncomingAdvertisements":"IRONBGP-IN-V6",
+        "routeMapForOutgoingAdvertisements":"IRONBGP-OUT",
         "acceptedPrefixCounter":0,
         "sentPrefixCounter":0,
         "receivedPrefixDup":0

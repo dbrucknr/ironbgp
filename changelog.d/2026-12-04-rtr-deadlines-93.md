@@ -1,4 +1,4 @@
-## 2026-12-04 (pathvector-rpki: deadlines on a silent RTR cache, Retry Interval kept across reconnects — issue #93)
+## 2026-12-04 (ironbgp-rpki: deadlines on a silent RTR cache, Retry Interval kept across reconnects — issue #93)
 
 A connection attempt that never completed, a query that was never answered and an answer that
 stopped part way through were waited on forever. The client now allows 30 s to connect and 60 s

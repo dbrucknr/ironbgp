@@ -62,7 +62,7 @@ RFC 4271 §9.1; its result goes into the [Loc-RIB](#loc-rib).
 
 Border Gateway Protocol, the protocol routers use to tell each other which
 addresses they can reach. Version 4 is defined by RFC 4271. A program that
-speaks it is a "BGP speaker" (RFC 4271 §1.1). pathvector is a BGP speaker;
+speaks it is a "BGP speaker" (RFC 4271 §1.1). ironbgp is a BGP speaker;
 its daemon is `ironbgpd`.
 
 ## BGP Identifier
@@ -85,7 +85,7 @@ routing protocol." `ironbgp-bmp` is a station; see [BMP](dev/bmp.md).
 
 ## Bound
 
-A fixed limit in the code: a queue capacity, batch size, timeout, retry count or message size. In pathvector every bound states the invariant it protects and what happens when it is reached; a bound may affect performance, never correctness ([engineering principles](https://github.com/dbrucknr/ironbgp/blob/main/ENGINEERING_PRINCIPLES.md#let-work-flow-through-bounded-stages)).
+A fixed limit in the code: a queue capacity, batch size, timeout, retry count or message size. In ironbgp every bound states the invariant it protects and what happens when it is reached; a bound may affect performance, never correctness ([engineering principles](https://github.com/dbrucknr/ironbgp/blob/main/ENGINEERING_PRINCIPLES.md#let-work-flow-through-bounded-stages)).
 
 ## Capability
 
@@ -111,12 +111,12 @@ are 12-octet values.
 In this book: the program that tells ironbgpd which routes to originate,
 through its gRPC [management API](dev/api.md). In a blocking deployment it is
 the system that decides which addresses to block. It is not part of
-pathvector.
+ironbgp.
 
 ## Daemon
 
 A program that runs in the background as a service. `ironbgpd` is
-pathvector's BGP daemon; `ironbgp` is the command-line tool that talks to
+ironbgp's BGP daemon; `ironbgp` is the command-line tool that talks to
 it.
 
 ## Discard route
@@ -132,7 +132,7 @@ A BGP session between routers in different [autonomous
 systems](#autonomous-system-as) is external BGP (eBGP); one between routers in
 the same AS is internal BGP (iBGP) (RFC 4271 §1.1). Several rules differ
 between them, for example how [AS_PATH](#as_path) and [next hop](#next-hop) are
-updated. pathvector rejects routes from and to eBGP peers unless policy accepts
+updated. ironbgp rejects routes from and to eBGP peers unless policy accepts
 them (RFC 8212).
 
 ## End-of-RIB
@@ -195,7 +195,7 @@ Two separate health questions a supervisor asks a service. Liveness: is the proc
 
 ## LOCAL_PREF
 
-A [path attribute](#path-attribute) (type 5) giving how strongly this [AS](#autonomous-system-as) prefers a route; higher wins. It is exchanged only between speakers inside one AS: it is not sent to eBGP peers, and one received from an eBGP peer is ignored (RFC 4271 §5.1.5). pathvector treats a missing value as 100 in best-path selection.
+A [path attribute](#path-attribute) (type 5) giving how strongly this [AS](#autonomous-system-as) prefers a route; higher wins. It is exchanged only between speakers inside one AS: it is not sent to eBGP peers, and one received from an eBGP peer is ignored (RFC 4271 §5.1.5). ironbgp treats a missing value as 100 in best-path selection.
 
 ## Longest-prefix match
 

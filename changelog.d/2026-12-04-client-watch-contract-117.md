@@ -1,12 +1,12 @@
 ## The client rejects responses that break the schema (#117)
 
-`pathvector-client` used to accept watch events with a missing or extra
+`ironbgp-client` used to accept watch events with a missing or extra
 payload, any string as a prefix, an `UNSPECIFIED` ROA state as `NotFound` and
 an unknown peer type as no peer type. Each is now a `ClientError::Convert`, as
 is a `RouteResponse` whose `found` disagrees with its `route`, and a watch
 stream ends after its first error.
 
-Breaking changes to `pathvector-client`:
+Breaking changes to `ironbgp-client`:
 
 - `RouteEvent` and `PeerEvent` are enums whose variants carry their payloads.
   `RouteEventType` and `PeerEventType` are gone.

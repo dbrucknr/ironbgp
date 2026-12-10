@@ -15,7 +15,7 @@ also in [`capacity.csv`](capacity.csv), with `date` 2026-12-03.
 | Date | 2026-12-03 local (2026-12-04 00:25–01:05 UTC) |
 | `main` daemon | `5e34e4fc13d9ee37a4ed1c5a444c5dff7173b610` |
 | Branch daemon | `5ce03ff` (`5e34e4f` plus this change only) |
-| Harness | the `capacity` binary from `a20100b` (the branch merged with `main` at `642c6ae`; the harness is unchanged from `5e34e4f`), used for both daemons with `--pathvectord-bin` |
+| Harness | the `capacity` binary from `a20100b` (the branch merged with `main` at `642c6ae`; the harness is unchanged from `5e34e4f`), used for both daemons with `--ironbgpd-bin` |
 | Build | release profile, jemalloc, rustc 1.99.0 (b940084d7 2026-09-28), no features |
 | BIRD (receivers) | 3.4.1, image `h2h-bird:3.4.1` |
 | CPU | Intel Core i9-13900K, 32 threads; governor `performance` |
@@ -31,8 +31,8 @@ attribute set, and 10,000 routes per `OriginateRoutes` call. Phases:
 `originate`, `advertise` and `reset`. Each invocation ran one run:
 
 ```bash
-cargo build --release -p pathvectord -p pathvector-stress
-./target/release/capacity --daemons pathvectord --pathvectord-bin <main|branch binary> \
+cargo build --release -p ironbgpd -p ironbgp-stress
+./target/release/capacity --daemons ironbgpd --ironbgpd-bin <main|branch binary> \
   --receivers <1|2> --scales 3000000 --runs 1 --phases advertise,reset --pause-secs 5 \
   --work-dir <dir>
 ```

@@ -1,4 +1,4 @@
-## 2026-12-01 (pathvector-mrt: the RFC check is exact, fails the run, and timing excludes building)
+## 2026-12-01 (ironbgp-mrt: the RFC check is exact, fails the run, and timing excludes building)
 
 Three findings from review of #324, in the tool added earlier on this branch:
 

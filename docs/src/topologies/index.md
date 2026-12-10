@@ -1,4 +1,4 @@
-# Topologies: pathvector with other routers
+# Topologies: ironbgp with other routers
 
 > **You'll need to know:** [session](../glossary.md#session),
 > [eBGP and iBGP](../glossary.md#ebgp-and-ibgp), and
@@ -35,7 +35,7 @@ own address as next hop, RFC 4271 §5.1.3). On macOS add the address first:
 ```bash
 just gobgp-up            # terminal 1: gobgpd -f gobgp.toml
 just dev                 # terminal 2: ironbgpd with debug logging
-just pv peer list        # terminal 3: the CLI against port 50052
+just ironbgp peer list        # terminal 3: the CLI against port 50052
 just exchange            # scripted announce/withdraw exchange
 ```
 
@@ -200,7 +200,7 @@ and the [capacity reports](../gen/results/index.md) describe the set-up.
 `lab/frr-block` and `lab/ceos-block`: ironbgpd on one eBGP session to a
 receiving router that turns routes carrying a block community into discard
 routes, with hosts on either side of the router to send traffic through it.
-[Tutorial: BGP with pathvector in containerlab](../tutorials/containerlab/index.md)
+[Tutorial: BGP with ironbgp in containerlab](../tutorials/containerlab/index.md)
 walks through it by hand. `just lab` runs the automated scenario, which
 blocks and unblocks a target and judges the result from the router's BGP
 table, its kernel FIB and the traffic; `just lab-controls` shows that each of

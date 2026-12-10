@@ -1,6 +1,6 @@
 # ironbgp-rib
 
-BGP Routing Information Base for the [pathvector](https://github.com/dbrucknr/ironbgp) ecosystem.
+BGP Routing Information Base for the [ironbgp](https://github.com/dbrucknr/ironbgp) ecosystem.
 
 ---
 

@@ -2172,7 +2172,7 @@ mod reflection_tests {
     /// is unknown is not transitive: with a = 1.1.1.1 on .3, b = unknown on
     /// .2, c = 1.1.1.2 on .1 it gives a ≻ c by (f), c ≻ b and b ≻ a by (g) —
     /// a cycle, so `max_by` returns an iteration-order-dependent winner.
-    /// pathvector instead ranks an unknown identifier after every known one
+    /// ironbgp instead ranks an unknown identifier after every known one
     /// (a route never wins (f) on missing data), which makes (f) a total
     /// order: a ≻ c ≻ b.
     #[test]
@@ -2223,7 +2223,7 @@ mod reflection_tests {
         /// of `prefer`. For two routes tied through (e):
         ///   (f)  identifier = `ORIGINATOR_ID` if carried, else the peer's BGP
         ///        Identifier (RFC 4456 §9); lower wins; unknown ranks last
-        ///        (pathvector's documented missing-identifier policy);
+        ///        (ironbgp's documented missing-identifier policy);
         ///   (f') shorter `CLUSTER_LIST`, absent = 0 (RFC 4456 §9);
         ///   (g)  lower peer address (RFC 4271 §9.1.2.2).
         /// Identifier values are drawn from a tiny range so every step is

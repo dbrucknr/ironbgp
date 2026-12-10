@@ -49,7 +49,7 @@ speaker configuration so that `grpcurl` can ask the daemon about a prefix:
                             │  eBGP
                          eth1 198.51.100.1
                        router: FRR, AS 64497
-                         route-map PV-IN-V4 (import policy, steps 1, 2 and 4):
+                         route-map IRONBGP-IN-V4 (import policy, steps 1, 2 and 4):
                            permit 10  community 64496:666 → next hop 192.0.2.1
                            deny  100  everything else
                          ip route 192.0.2.1/32 blackhole
@@ -67,9 +67,9 @@ match.
 Deploy (from `lab/frr-block`):
 
 ```sh
-export PV_LAB_SPEAKER_IMAGE=ironbgp-lab:tutorial CLAB_LABDIR_BASE=/tmp
-PV_LAB_SPEAKER_CONF=../observe/speaker/ironbgpd.toml containerlab deploy -t topology.clab.yml
-export IRONBGP_ADDRESS=http://clab-pv-frr-block-speaker:51200
+export IRONBGP_LAB_SPEAKER_IMAGE=ironbgp-lab:tutorial CLAB_LABDIR_BASE=/tmp
+IRONBGP_LAB_SPEAKER_CONF=../observe/speaker/ironbgpd.toml containerlab deploy -t topology.clab.yml
+export IRONBGP_ADDRESS=http://clab-ironbgp-frr-block-speaker:51200
 ironbgp peer list
 ```
 
@@ -79,8 +79,8 @@ Wait for `Established`.
 
 ```sh
 ironbgp route originate 203.0.113.10/32 --next-hop 198.51.100.2 --community 64496:666
-docker exec clab-pv-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
-docker exec clab-pv-frr-block-router ip route show exact 203.0.113.10/32
+docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
+docker exec clab-ironbgp-frr-block-router ip route show exact 203.0.113.10/32
 ```
 
 **Predict:** is the route in FRR's table, and with which next hop?
@@ -108,8 +108,8 @@ Originate the same address with BLACKHOLE and a second, informational label
 ironbgp route originate 203.0.113.10/32 --next-hop 198.51.100.2 \
   --community 65535:666 --community 64496:100
 ironbgp peer list
-docker exec clab-pv-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
-docker exec clab-pv-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2" | grep "Inbound filtered"
+docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
+docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2" | grep "Inbound filtered"
 ```
 
 **Predict:** does ironbgpd send it? Does FRR keep it?
@@ -117,7 +117,7 @@ docker exec clab-pv-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2" 
 **What you should see:** ironbgpd selected it for the router (`ADV 1` in
 `ironbgp peer list`, which counts the peer's Adj-RIB-Out): nothing in ironbgpd's export path treats
 BLACKHOLE specially. FRR answers `% Network not in table` and its
-`Inbound filtered` count rises: route-map `PV-IN-V4` permits only
+`Inbound filtered` count rises: route-map `IRONBGP-IN-V4` permits only
 `64496:666`, and its `deny 100` drops everything else. The label is there;
 this router's policy does not read it. That is what RFC 7999 §3.1 asks of a
 network not using it: "The community SHOULD be ignored, if it is received
@@ -165,7 +165,7 @@ Ask the daemon why:
 docker run --rm -i --network clab \
   fullstorydev/grpcurl@sha256:085e183ca334eb4e81ca81ee12cbb2b2737505d1d77f5e33dabc5d066593d998 \
   -plaintext -d '{"peer_address":"198.51.100.1","prefixes":["203.0.113.11/32"]}' \
-  clab-pv-frr-block-speaker:51200 ironbgp.v1.OriginationService/GetExportStatus
+  clab-ironbgp-frr-block-speaker:51200 ironbgp.v1.OriginationService/GetExportStatus
 ```
 
 **What you should see:** `"eligibility": "EXPORT_ELIGIBILITY_SUPPRESSED"`
@@ -190,11 +190,11 @@ Add a rule to the router's import policy that treats BLACKHOLE like the lab
 label. The route from step 2 is still originated.
 
 ```sh
-docker exec clab-pv-frr-block-router vtysh \
+docker exec clab-ironbgp-frr-block-router vtysh \
   -c 'conf t' \
-  -c 'bgp community-list standard PV-RFC7999 seq 5 permit 65535:666' \
-  -c 'route-map PV-IN-V4 permit 20' \
-  -c 'match community PV-RFC7999' \
+  -c 'bgp community-list standard IRONBGP-RFC7999 seq 5 permit 65535:666' \
+  -c 'route-map IRONBGP-IN-V4 permit 20' \
+  -c 'match community IRONBGP-RFC7999' \
   -c 'set ip next-hop 192.0.2.1'
 ```
 
@@ -210,9 +210,9 @@ that asks a peer to re-send its routes without resetting the session
 `Route refresh: advertised and received`):
 
 ```sh
-docker exec clab-pv-frr-block-router vtysh -c "clear bgp ipv4 unicast 198.51.100.2 soft in"
-docker exec clab-pv-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
-docker exec clab-pv-frr-block-router ip route show exact 203.0.113.10/32
+docker exec clab-ironbgp-frr-block-router vtysh -c "clear bgp ipv4 unicast 198.51.100.2 soft in"
+docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
+docker exec clab-ironbgp-frr-block-router ip route show exact 203.0.113.10/32
 ironbgp peer list
 ```
 
@@ -236,7 +236,7 @@ peer's export reject everything by default. Change it at run time:
 ```sh
 ironbgp policy set-export 198.51.100.1 reject
 ironbgp policy list
-docker exec clab-pv-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
+docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
 ```
 
 **Predict:** does the session reset? What happens to the route on the
@@ -252,7 +252,7 @@ restarts**, so put it back:
 
 ```sh
 ironbgp policy clear 198.51.100.1 export
-docker exec clab-pv-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
+docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
 ```
 
 The route returns.

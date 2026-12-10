@@ -1,4 +1,4 @@
-## 2026-12-09 (pathvectord: with `RUST_LOG` unset the daemon logs WARN and above — issue #489, ADR-078)
+## 2026-12-09 (ironbgpd: with `RUST_LOG` unset the daemon logs WARN and above — issue #489, ADR-078)
 
 The daemon built its log filter with `EnvFilter::from_default_env()`, which
 enables ERROR only when `RUST_LOG` is unset or empty. Every WARN an operator

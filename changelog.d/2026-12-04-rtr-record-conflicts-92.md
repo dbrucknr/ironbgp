@@ -1,4 +1,4 @@
-## 2026-12-04 (pathvector-rpki: report duplicate announcements and unknown withdrawals — issue #92)
+## 2026-12-04 (ironbgp-rpki: report duplicate announcements and unknown withdrawals — issue #92)
 
 An RTR cache that announced a record the router already held, or withdrew one it did not hold,
 was silently tolerated. RFC 8210 §5.6 says the router SHOULD raise Duplicate Announcement

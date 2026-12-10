@@ -8,41 +8,41 @@
 #   router  198.51.100.10 AS 64497  XRd vRouter, Graceful Restart helper
 #
 # XRd is licensed by Cisco and is not redistributable. There is no default
-# image: set PV_LAB_ROUTER_IMAGE to the tag you loaded (../xrd/README.md,
+# image: set IRONBGP_LAB_ROUTER_IMAGE to the tag you loaded (../xrd/README.md,
 # "Getting XRd").
 #
 # The speaker's configuration directory is a host directory that restart.py
-# writes (PV_XRD_RESTART_STATE): scenarios differ in shutdown_mode and the
+# writes (IRONBGP_XRD_RESTART_STATE): scenarios differ in shutdown_mode and the
 # Forwarding State setting, and the planned-restart record (ADR-027) is
 # written beside the configuration, so it outlives the container's process.
 #
 # The lab name is fixed: restart.py addresses nodes by their container names.
-name: pv-xrd-restart
+name: ironbgp-xrd-restart
 
 mgmt:
-  network: pv-xrd-restart-mgmt
+  network: ironbgp-xrd-restart-mgmt
   ipv4-subnet: 198.51.100.0/24
 
 topology:
   nodes:
     speaker:
       kind: linux
-      image: ${PV_LAB_SPEAKER_IMAGE:=ironbgp-e2e:latest}
+      image: ${IRONBGP_LAB_SPEAKER_IMAGE:=ironbgp-e2e:latest}
       mgmt-ipv4: 198.51.100.2
       entrypoint: ironbgpd /lab/ironbgpd.toml
       binds:
-        - ${PV_XRD_RESTART_STATE:=/tmp/pv-xrd-restart}/speaker:/lab
+        - ${IRONBGP_XRD_RESTART_STATE:=/tmp/ironbgp-xrd-restart}/speaker:/lab
       env:
-        RUST_LOG: ${PV_LAB_RUST_LOG:=ironbgpd=info,ironbgp_session=info}
+        RUST_LOG: ${IRONBGP_LAB_RUST_LOG:=ironbgpd=info,ironbgp_session=info}
 
     router:
       kind: cisco_xrd
-      image: ${PV_LAB_ROUTER_IMAGE}
+      image: ${IRONBGP_LAB_ROUTER_IMAGE}
       mgmt-ipv4: 198.51.100.10
       startup-config: router/xrd.cfg
       # As in ../xrd/topology.clab.yml: hyperthread sibling pairs only.
-      cpu-set: ${PV_XRD_CPUSET:=0-7}
+      cpu-set: ${IRONBGP_XRD_CPUSET:=0-7}
       env:
         XR_INTERFACES: ""
         XR_MGMT_INTERFACES: linux:eth0,chksum,snoop_v4
-        XR_VROUTER_DP_HUGEPAGE_MB: ${PV_XRD_HUGEPAGE_MB:=3072}
+        XR_VROUTER_DP_HUGEPAGE_MB: ${IRONBGP_XRD_HUGEPAGE_MB:=3072}

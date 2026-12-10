@@ -278,7 +278,7 @@ one configured peer that does not exist (`192.0.2.2` is a documentation
 address).
 
 ```sh
-mkdir -p /tmp/pv-course && cd /tmp/pv-course
+mkdir -p /tmp/ironbgp-course && cd /tmp/ironbgp-course
 cat > course.toml <<'EOF'
 [daemon]
 local_as    = 64496
@@ -387,7 +387,7 @@ community the router's import policy requires:
 ```sh
 ironbgp route originate 203.0.113.10/32 --next-hop 198.51.100.2
 ironbgp peer list
-docker exec clab-pv-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
+docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
 ```
 
 **Predict** the `ADV` column, and FRR's answer. Withdraw it afterwards.

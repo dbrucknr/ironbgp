@@ -1,6 +1,6 @@
 # Architecture
 
-A guide to how the pathvector crates compose at runtime. Intended for contributors
+A guide to how the ironbgp crates compose at runtime. Intended for contributors
 who want to understand how a BGP message travels from a peer's TCP socket into the
 RIB, and how a route change travels back out to all established peers.
 

@@ -1,4 +1,4 @@
-## 2026-12-04 (pathvector-session: messages that do not decode get their NOTIFICATION — issue #101)
+## 2026-12-04 (ironbgp-session: messages that do not decode get their NOTIFICATION — issue #101)
 
 Only a bad header and an unrecognized OPEN optional parameter drew a
 NOTIFICATION. An OPEN with another version, a malformed capability, or an

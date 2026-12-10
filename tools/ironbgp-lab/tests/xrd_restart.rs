@@ -13,7 +13,7 @@ fn xrd_restart_verdicts() {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lab/xrd-restart/test_restart.py");
     let out = Command::new("python3")
         .arg(&script)
-        .env_remove("PV_XRD_RESTART")
+        .env_remove("IRONBGP_XRD_RESTART")
         .output()
         .expect("python3");
     let text = format!(

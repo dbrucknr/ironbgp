@@ -411,14 +411,14 @@ mod tests {
         writable: true,
     };
 
-    const JOURNAL: &str = "/var/lib/pv/journal";
+    const JOURNAL: &str = "/var/lib/ironbgp/journal";
 
     fn run(fake: &Fake, journal: Option<&str>) -> Report {
         let mut report = Report::default();
         check_paths(
             &Paths {
-                config_file: Path::new("/etc/pv/config.toml"),
-                sidecar: Replaced::sidecar(Path::new("/etc/pv/dynamic_peers.toml")),
+                config_file: Path::new("/etc/ironbgp/config.toml"),
+                sidecar: Replaced::sidecar(Path::new("/etc/ironbgp/dynamic_peers.toml")),
                 fib_journal: journal.map(|j| Replaced::fib_journal(Path::new(j))),
                 planned_restart_record: None,
                 forwarding_state_after_restart: false,
@@ -430,12 +430,12 @@ mod tests {
     }
 
     fn base() -> Fake {
-        Fake::default().with("/etc/pv", DIR_OK)
+        Fake::default().with("/etc/ironbgp", DIR_OK)
     }
 
     #[test]
     fn a_journal_that_can_be_created_or_replaced_is_fine() {
-        let fake = base().with("/var/lib/pv", DIR_OK);
+        let fake = base().with("/var/lib/ironbgp", DIR_OK);
         assert!(run(&fake, Some(JOURNAL)).issues().next().is_none());
         let existing = fake.with(JOURNAL, FILE_OK);
         assert!(run(&existing, Some(JOURNAL)).issues().next().is_none());
@@ -446,7 +446,7 @@ mod tests {
     #[test]
     fn a_read_only_journal_in_a_writable_directory_is_fine() {
         let fake = base()
-            .with("/var/lib/pv", DIR_OK)
+            .with("/var/lib/ironbgp", DIR_OK)
             .with(JOURNAL, FILE_READ_ONLY);
         let report = run(&fake, Some(JOURNAL));
         assert!(report.issues().next().is_none(), "{report}");
@@ -458,40 +458,42 @@ mod tests {
             // Appendable, but the replacement cannot be created beside it.
             (
                 base()
-                    .with("/var/lib/pv", DIR_READ_ONLY)
+                    .with("/var/lib/ironbgp", DIR_READ_ONLY)
                     .with(JOURNAL, FILE_OK),
-                "/var/lib/pv is not writable",
+                "/var/lib/ironbgp is not writable",
             ),
             (
                 base()
-                    .with("/var/lib/pv", DIR_OK)
+                    .with("/var/lib/ironbgp", DIR_OK)
                     .with(JOURNAL, FILE_WRITE_ONLY),
                 "cannot be read",
             ),
             (
-                base().with("/var/lib/pv", DIR_OK).with(JOURNAL, DIR_OK),
+                base()
+                    .with("/var/lib/ironbgp", DIR_OK)
+                    .with(JOURNAL, DIR_OK),
                 "is not a file",
             ),
-            (base(), "the directory /var/lib/pv does not exist"),
+            (base(), "the directory /var/lib/ironbgp does not exist"),
             (
-                base().with("/var/lib/pv", DIR_READ_ONLY),
-                "/var/lib/pv is not writable",
+                base().with("/var/lib/ironbgp", DIR_READ_ONLY),
+                "/var/lib/ironbgp is not writable",
             ),
             (
-                base().with("/var/lib/pv", FILE_OK),
-                "/var/lib/pv is not a directory",
+                base().with("/var/lib/ironbgp", FILE_OK),
+                "/var/lib/ironbgp is not a directory",
             ),
             // `rewrite` truncates a leftover `.new`, so it must be writable.
             (
                 base()
-                    .with("/var/lib/pv", DIR_OK)
-                    .with("/var/lib/pv/journal.new", FILE_READ_ONLY),
+                    .with("/var/lib/ironbgp", DIR_OK)
+                    .with("/var/lib/ironbgp/journal.new", FILE_READ_ONLY),
                 "journal.new, left by an interrupted write, is not writable",
             ),
             (
                 base()
-                    .with("/var/lib/pv", DIR_OK)
-                    .with("/var/lib/pv/journal.new", DIR_OK),
+                    .with("/var/lib/ironbgp", DIR_OK)
+                    .with("/var/lib/ironbgp/journal.new", DIR_OK),
                 "journal.new is in the way",
             ),
         ];
@@ -506,8 +508,8 @@ mod tests {
     #[test]
     fn a_writable_leftover_journal_replacement_is_fine() {
         let fake = base()
-            .with("/var/lib/pv", DIR_OK)
-            .with("/var/lib/pv/journal.new", FILE_OK);
+            .with("/var/lib/ironbgp", DIR_OK)
+            .with("/var/lib/ironbgp/journal.new", FILE_OK);
         assert!(run(&fake, Some(JOURNAL)).is_valid());
     }
 
@@ -518,7 +520,10 @@ mod tests {
 
     #[test]
     fn the_journal_may_not_be_another_file_of_the_daemon() {
-        for shared in ["/etc/pv/config.toml", "/etc/pv/dynamic_peers.toml"] {
+        for shared in [
+            "/etc/ironbgp/config.toml",
+            "/etc/ironbgp/dynamic_peers.toml",
+        ] {
             let report = run(&base(), Some(shared));
             assert!(
                 report
@@ -530,10 +535,10 @@ mod tests {
         }
     }
 
-    const RECORD: &str = "/etc/pv/config.toml.planned-restart";
+    const RECORD: &str = "/etc/ironbgp/config.toml.planned-restart";
 
     fn run_record(fake: &Fake, record: &str, journal: Option<&str>) -> Report {
-        run_record_with(fake, "/etc/pv/config.toml", record, journal, true)
+        run_record_with(fake, "/etc/ironbgp/config.toml", record, journal, true)
     }
 
     fn run_record_with(
@@ -547,7 +552,7 @@ mod tests {
         check_paths(
             &Paths {
                 config_file: Path::new(config),
-                sidecar: Replaced::sidecar(Path::new("/etc/pv/dynamic_peers.toml")),
+                sidecar: Replaced::sidecar(Path::new("/etc/ironbgp/dynamic_peers.toml")),
                 fib_journal: journal.map(|j| Replaced::fib_journal(Path::new(j))),
                 planned_restart_record: Some(Replaced::planned_restart_record(Path::new(record))),
                 forwarding_state_after_restart: setting,
@@ -571,14 +576,23 @@ mod tests {
     /// only worth a warning with the setting on.
     #[test]
     fn a_colliding_record_is_refused_with_the_setting_off_too() {
-        let fake = base().with("/var/lib/pv", DIR_OK);
-        for shared in ["/etc/pv/config.toml", "/etc/pv/dynamic_peers.toml", JOURNAL] {
-            let report =
-                run_record_with(&fake, "/etc/pv/config.toml", shared, Some(JOURNAL), false);
+        let fake = base().with("/var/lib/ironbgp", DIR_OK);
+        for shared in [
+            "/etc/ironbgp/config.toml",
+            "/etc/ironbgp/dynamic_peers.toml",
+            JOURNAL,
+        ] {
+            let report = run_record_with(
+                &fake,
+                "/etc/ironbgp/config.toml",
+                shared,
+                Some(JOURNAL),
+                false,
+            );
             assert!(!record_errors(&report).is_empty(), "{shared}: {report}");
         }
-        let unwritable = Fake::default().with("/etc/pv", DIR_READ_ONLY);
-        let report = run_record_with(&unwritable, "/etc/pv/config.toml", RECORD, None, false);
+        let unwritable = Fake::default().with("/etc/ironbgp", DIR_READ_ONLY);
+        let report = run_record_with(&unwritable, "/etc/ironbgp/config.toml", RECORD, None, false);
         assert!(record_warnings(&report).is_empty(), "{report}");
     }
 
@@ -586,17 +600,25 @@ mod tests {
     /// not be another one either (Codex on #394).
     #[test]
     fn a_record_whose_temporary_file_is_another_file_is_refused() {
-        let fake = base().with("/var/lib/pv", DIR_OK);
+        let fake = base().with("/var/lib/ironbgp", DIR_OK);
         let cases = [
             // The configuration file itself.
-            ("/etc/pv/pv.tmp", "/etc/pv/pv.record", None),
+            (
+                "/etc/ironbgp/ironbgp.tmp",
+                "/etc/ironbgp/ironbgp.record",
+                None,
+            ),
             // The sidecar's own temporary file.
-            ("/etc/pv/config.toml", "/etc/pv/dynamic_peers.record", None),
+            (
+                "/etc/ironbgp/config.toml",
+                "/etc/ironbgp/dynamic_peers.record",
+                None,
+            ),
             // The FIB journal.
             (
-                "/etc/pv/config.toml",
-                "/var/lib/pv/j.record",
-                Some("/var/lib/pv/j.tmp"),
+                "/etc/ironbgp/config.toml",
+                "/var/lib/ironbgp/j.record",
+                Some("/var/lib/ironbgp/j.tmp"),
             ),
         ];
         for (config, record, journal) in cases {
@@ -659,8 +681,8 @@ mod tests {
     #[test]
     fn a_record_in_a_writable_directory_is_fine() {
         assert!(run_record(&base(), RECORD, None).issues().next().is_none());
-        let elsewhere = base().with("/var/lib/pv", DIR_OK);
-        let report = run_record(&elsewhere, "/var/lib/pv/planned-restart", None);
+        let elsewhere = base().with("/var/lib/ironbgp", DIR_OK);
+        let report = run_record(&elsewhere, "/var/lib/ironbgp/planned-restart", None);
         assert!(report.issues().next().is_none(), "{report}");
     }
 
@@ -670,10 +692,10 @@ mod tests {
     #[test]
     fn a_record_that_cannot_be_written_is_a_warning_naming_the_way_out() {
         let cases = [
-            (Fake::default().with("/etc/pv", DIR_READ_ONLY), RECORD),
+            (Fake::default().with("/etc/ironbgp", DIR_READ_ONLY), RECORD),
             (base(), "/nonexistent/planned-restart"),
             (base().with(RECORD, DIR_OK), RECORD),
-            (base().with("/etc/pv/config.toml.tmp", DIR_OK), RECORD),
+            (base().with("/etc/ironbgp/config.toml.tmp", DIR_OK), RECORD),
         ];
         for (fake, record) in cases {
             let report = run_record(&fake, record, None);
@@ -692,8 +714,12 @@ mod tests {
     /// Every start removes the record, so it must not be another file.
     #[test]
     fn a_record_sharing_another_files_path_is_refused() {
-        let fake = base().with("/var/lib/pv", DIR_OK);
-        for shared in ["/etc/pv/config.toml", "/etc/pv/dynamic_peers.toml", JOURNAL] {
+        let fake = base().with("/var/lib/ironbgp", DIR_OK);
+        for shared in [
+            "/etc/ironbgp/config.toml",
+            "/etc/ironbgp/dynamic_peers.toml",
+            JOURNAL,
+        ] {
             let report = run_record(&fake, shared, Some(JOURNAL));
             assert!(
                 report
@@ -708,12 +734,12 @@ mod tests {
     #[test]
     fn a_sidecar_that_cannot_be_saved_is_only_a_warning() {
         let cases = [
-            Fake::default().with("/etc/pv", DIR_READ_ONLY),
+            Fake::default().with("/etc/ironbgp", DIR_READ_ONLY),
             // Appendable is not enough: the replacement is made beside it.
             Fake::default()
-                .with("/etc/pv", DIR_READ_ONLY)
-                .with("/etc/pv/dynamic_peers.toml", FILE_OK),
-            base().with("/etc/pv/dynamic_peers.tmp", DIR_OK),
+                .with("/etc/ironbgp", DIR_READ_ONLY)
+                .with("/etc/ironbgp/dynamic_peers.toml", FILE_OK),
+            base().with("/etc/ironbgp/dynamic_peers.tmp", DIR_OK),
         ];
         for fake in cases {
             let report = run(&fake, None);
@@ -728,15 +754,15 @@ mod tests {
     #[test]
     fn a_read_only_sidecar_or_leftover_in_a_writable_directory_can_be_saved() {
         let fake = base()
-            .with("/etc/pv/dynamic_peers.toml", FILE_READ_ONLY)
-            .with("/etc/pv/dynamic_peers.tmp", FILE_READ_ONLY);
+            .with("/etc/ironbgp/dynamic_peers.toml", FILE_READ_ONLY)
+            .with("/etc/ironbgp/dynamic_peers.tmp", FILE_READ_ONLY);
         let report = run(&fake, None);
         assert!(report.issues().next().is_none(), "{report}");
     }
 
     #[test]
     fn a_sidecar_that_is_a_directory_is_an_error() {
-        let fake = base().with("/etc/pv/dynamic_peers.toml", DIR_OK);
+        let fake = base().with("/etc/ironbgp/dynamic_peers.toml", DIR_OK);
         assert!(!run(&fake, None).is_valid());
     }
 

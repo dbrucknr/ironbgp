@@ -15,17 +15,17 @@
 #         prom/prometheus tsdb dump-openmetrics /p > "$DIR/series.om"
 set -eu
 dir=${1:?usage: export.sh DIR}
-prom=${PV_OBS_PROMETHEUS_URL:-http://127.0.0.1:9090}
+prom=${IRONBGP_OBS_PROMETHEUS_URL:-http://127.0.0.1:9090}
 mkdir -p "$dir"
 # Bounded: curl has no timeout of its own.
 name=$(curl -fsS --connect-timeout 5 --max-time 120 -X POST "$prom/api/v1/admin/tsdb/snapshot" |
     sed -n 's/.*"name":"\([^"]*\)".*/\1/p')
 [ -n "$name" ] || { echo "export.sh: no snapshot name from $prom" >&2; exit 1; }
-docker cp "clab-pv-observe-prometheus:/prometheus/snapshots/$name" "$dir/prometheus"
+docker cp "clab-ironbgp-observe-prometheus:/prometheus/snapshots/$name" "$dir/prometheus"
 # promtool's dump wants a WAL directory, which a snapshot does not have.
 mkdir -p "$dir/prometheus/wal"
-docker logs clab-pv-observe-gnmic > "$dir/gnmic-events.json" 2>&1
-docker logs clab-pv-observe-speaker > "$dir/speaker.log" 2>&1
+docker logs clab-ironbgp-observe-gnmic > "$dir/gnmic-events.json" 2>&1
+docker logs clab-ironbgp-observe-speaker > "$dir/speaker.log" 2>&1
 mkdir -p "$dir/probe"
 # The logs may still grow: a copy is a snapshot, which probe-judge judges as
 # far as it is final (as the exporter would then). The sink's log is copied

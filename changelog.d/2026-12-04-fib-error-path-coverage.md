@@ -7,7 +7,7 @@ the documented writer contract (`adopt_record`, `process_batch`,
 §3, or netlink(7). A deliberate break of the code under test makes each one
 fail.
 
-**pathvectord.** Startup refuses to install routes it has no journal for. A
+**ironbgpd.** Startup refuses to install routes it has no journal for. A
 write that cannot be recorded holds back the rest of its batch, and the held
 writes are applied once the journal recovers. A journal failure during
 re-resolution or cleanup freezes the writer. At shutdown, `retain` counts
@@ -16,7 +16,7 @@ nothing and counts the failures. An unreachable next hop is not resolvable,
 a link-local next hop resolves without a route, and an unspecified global
 address installs through its link-local.
 
-**pathvector-sys.** An IPv6 install with an IPv4 gateway is `InvalidInput`
+**ironbgp-sys.** An IPv6 install with an IPv4 gateway is `InvalidInput`
 and sends nothing. ACK and `NLMSG_NOOP` messages inside a dump are skipped,
 and non-route multicast messages are ignored. A BGP default route reads as
 the zero prefix. IPv6 routes that cannot be represented, routes of another

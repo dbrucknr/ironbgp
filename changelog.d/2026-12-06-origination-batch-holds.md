@@ -1,4 +1,4 @@
-## 2026-12-06 (pathvectord: an origination batch is applied in bounded holds, so a single change is not held up by it — ADR-064, part of #281)
+## 2026-12-06 (ironbgpd: an origination batch is applied in bounded holds, so a single change is not held up by it — ADR-064, part of #281)
 
 `OriginateRoutes` and `WithdrawOriginatedRoutes` applied a whole batch, up to
 4 MiB of entries (about 144,000 routes), in one hold of the state lock. A
@@ -31,7 +31,7 @@ during a batch of the largest size in a release build, 28 ms during one of
   worker. For a 4 MiB batch in a debug build that is some 600 ms of CPU. On a
   worker, that time could hold up a single change on the same worker before
   it ever asked for the lock.
-- Each hold is one sample of `pathvectord_state_lock_hold_seconds{kind}`
+- Each hold is one sample of `ironbgpd_state_lock_hold_seconds{kind}`
   (`grpc_originate_batch`, `grpc_withdraw_batch`, `grpc_originate_batch_check`).
 - Tests:
   - The largest batch, and one a quarter of its size, with every hold traced.

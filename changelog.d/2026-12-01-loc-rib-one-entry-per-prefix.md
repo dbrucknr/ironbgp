@@ -1,4 +1,4 @@
-## 2026-12-01 (pathvector-rib: Loc-RIB keeps one table entry per prefix)
+## 2026-12-01 (ironbgp-rib: Loc-RIB keeps one table entry per prefix)
 
 The Loc-RIB kept two hash tables: every candidate route keyed by
 `(prefix, peer)` (112 bytes a slot), and a peer index from prefix to the

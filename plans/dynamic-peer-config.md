@@ -13,7 +13,7 @@ TODO.md under "Dynamic peer reconfiguration".
 ironbgpd currently reads its configuration once at startup. Adding, removing, or
 modifying a peer requires a full daemon restart — which drops all sessions, flushes
 the Loc-RIB, and causes a reconvergence event visible to every connected peer. This
-is the primary operational gap separating pathvector from a production-grade
+is the primary operational gap separating ironbgp from a production-grade
 replacement for GoBGP or BIRD.
 
 ## Approach: gRPC-driven live config
@@ -51,7 +51,7 @@ message RemovePeerResponse {
 
 | File | Change |
 |---|---|
-| `proto/pathvector.proto` | Add `AddPeer`, `RemovePeer`, `UpdatePeer` RPCs + messages |
+| `proto/ironbgp.proto` | Add `AddPeer`, `RemovePeer`, `UpdatePeer` RPCs + messages |
 | `crates/ironbgpd/src/grpc.rs` | Implement the three handlers |
 | `crates/ironbgpd/src/daemon.rs` | `DaemonState::add_peer()`, `remove_peer()`, `update_peer()` — spawn/stop sessions at runtime |
 | `crates/ironbgp-client/src/lib.rs` | Expose typed wrappers for the new RPCs |

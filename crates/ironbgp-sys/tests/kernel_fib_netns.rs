@@ -11,7 +11,7 @@
 //!   loss and resynchronizes until it agrees with a fresh dump.
 //!
 //! The tests run in parallel in one namespace, so each uses its own prefixes
-//! and interfaces (prefixed `pvtest`), and none adds a real default route.
+//! and interfaces (prefixed `ironbgptest`), and none adds a real default route.
 //!
 //! These tests add and delete real routes, so they are `#[ignore]`d and must
 //! run inside a **disposable network namespace** with `CAP_NET_ADMIN`:
@@ -65,7 +65,7 @@ use netlink_packet_route::{
 use rtnetlink::{Handle, LinkDummy, RouteMessageBuilder};
 
 /// Every interface these tests create starts with this.
-const OWN_LINK_PREFIX: &str = "pvtest";
+const OWN_LINK_PREFIX: &str = "ironbgptest";
 
 fn connect() -> Handle {
     let (conn, handle, _) = rtnetlink::new_connection().expect("netlink socket");
@@ -250,7 +250,7 @@ fn count_v6(s: &FibSnapshot, dst: Ipv6Addr) -> usize {
 #[ignore = "needs CAP_NET_ADMIN in a disposable network namespace; see module docs"]
 async fn ipv4_incremental_updates_keep_both_priorities() {
     let handle = connect();
-    let oif = dummy(&handle, "pvtest56a").await;
+    let oif = dummy(&handle, "ironbgptest56a").await;
     let (snap, task) = start_fib().await;
     let dst: Ipv4Addr = "198.51.100.0".parse().unwrap();
     let probe: Ipv4Addr = "198.51.100.7".parse().unwrap();
@@ -289,7 +289,7 @@ async fn ipv4_incremental_updates_keep_both_priorities() {
 #[ignore = "needs CAP_NET_ADMIN in a disposable network namespace; see module docs"]
 async fn ipv6_incremental_updates_keep_both_priorities() {
     let handle = connect();
-    let oif = dummy(&handle, "pvtest56b").await;
+    let oif = dummy(&handle, "ironbgptest56b").await;
     let (snap, task) = start_fib().await;
     let dst: Ipv6Addr = "2001:db8:56::".parse().unwrap();
     let probe: Ipv6Addr = "2001:db8:56::7".parse().unwrap();
@@ -326,7 +326,7 @@ async fn ipv6_incremental_updates_keep_both_priorities() {
 #[ignore = "needs CAP_NET_ADMIN in a disposable network namespace; see module docs"]
 async fn initial_dump_keeps_both_priorities() {
     let handle = connect();
-    let oif = dummy(&handle, "pvtest56c").await;
+    let oif = dummy(&handle, "ironbgptest56c").await;
     let dst4: Ipv4Addr = "203.0.113.0".parse().unwrap();
     let dst6: Ipv6Addr = "2001:db8:57::".parse().unwrap();
     // The kernel orders these by priority whatever the insertion order.
@@ -428,7 +428,7 @@ async fn mixed_protocol_ipv6_ecmp_leaves_nothing_after_both_deletes() {
     // reports a set under one route's protocol, so the BGP leg must not be
     // taken for static by incremental events, and its delete must apply.
     let handle = connect();
-    let oif = dummy(&handle, "pvtest56d").await;
+    let oif = dummy(&handle, "ironbgptest56d").await;
     let dump_dst: Ipv6Addr = "2001:db8:99::".parse().unwrap();
     let live_dst: Ipv6Addr = "2001:db8:9a::".parse().unwrap();
     let append = NLM_F_CREATE | NLM_F_APPEND;
@@ -493,7 +493,7 @@ async fn replacing_a_leading_bgp_alias_keeps_the_static_alias() {
     // Slot order [BGP, static] (BGP prepended with NLM_F_CREATE only). An
     // NLM_F_REPLACE of BGP replaces `fa_first`, the BGP alias.
     let handle = connect();
-    let oif = dummy(&handle, "pvtest56e").await;
+    let oif = dummy(&handle, "ironbgptest56e").await;
     handle
         .address()
         .add(oif, "192.0.2.100".parse().unwrap(), 24)
@@ -570,7 +570,7 @@ async fn dumped_static_ecmp_set_keeps_the_surviving_sibling() {
     // fib6_dump_node dumps the set once and skips the second sibling, so its
     // protocol is never reported. It must still count once the first goes.
     let handle = connect();
-    let oif = dummy(&handle, "pvtest56f").await;
+    let oif = dummy(&handle, "ironbgptest56f").await;
     let dst: Ipv6Addr = "2001:db8:200::".parse().unwrap();
     let probe: Ipv6Addr = "2001:db8:200::1".parse().unwrap();
     ecmp_pair(
@@ -625,7 +625,7 @@ async fn bgp_first_mixed_set_dumps_identically_to_an_all_bgp_set() {
     // static+BGP set and an all-BGP set produce the same dump message, so
     // the static sibling cannot be told apart and is inferred to be BGP.
     let handle = connect();
-    let oif = dummy(&handle, "pvtest56g").await;
+    let oif = dummy(&handle, "ironbgptest56g").await;
     let mixed: Ipv6Addr = "2001:db8:202::".parse().unwrap();
     let all_bgp: Ipv6Addr = "2001:db8:206::".parse().unwrap();
     ecmp_pair(
@@ -667,7 +667,7 @@ async fn all_bgp_ecmp_set_is_not_igp_reachability_live_or_after_a_dump() {
     // Review round 3: an all-BGP ECMP set gives no IGP path, whether learned
     // from events or from a restart's dump.
     let handle = connect();
-    let oif = dummy(&handle, "pvtest56h").await;
+    let oif = dummy(&handle, "ironbgptest56h").await;
     let dst: Ipv6Addr = "2001:db8:207::".parse().unwrap();
     let probe: Ipv6Addr = "2001:db8:207::1".parse().unwrap();
     let (live, live_task) = start_fib().await;
@@ -959,7 +959,7 @@ async fn negative_lifecycle(handle: &Handle, oif: u32, plan: &Plan) {
 #[ignore = "needs CAP_NET_ADMIN in a disposable network namespace; see module docs"]
 async fn ipv4_negative_routes_beneath_a_covering_route_agree_with_the_kernel() {
     let handle = connect();
-    let oif = dummy(&handle, "pvtest57a").await;
+    let oif = dummy(&handle, "ironbgptest57a").await;
     let plan = Plan {
         covering: "100.64.0.0".parse().unwrap(),
         covering_len: 10,
@@ -976,7 +976,7 @@ async fn ipv4_negative_routes_beneath_a_covering_route_agree_with_the_kernel() {
 #[ignore = "needs CAP_NET_ADMIN in a disposable network namespace; see module docs"]
 async fn ipv6_negative_routes_beneath_a_covering_route_agree_with_the_kernel() {
     let handle = connect();
-    let oif = dummy(&handle, "pvtest57b").await;
+    let oif = dummy(&handle, "ironbgptest57b").await;
     let plan = Plan {
         covering: "fd57::".parse().unwrap(),
         covering_len: 16,
@@ -1000,7 +1000,7 @@ async fn ipv6_negative_routes_beneath_a_covering_route_agree_with_the_kernel() {
 #[ignore = "needs CAP_NET_ADMIN in a disposable network namespace; see module docs"]
 async fn initial_dump_of_negative_routes_agrees_with_the_kernel() {
     let handle = connect();
-    let oif = dummy(&handle, "pvtest57c").await;
+    let oif = dummy(&handle, "ironbgptest57c").await;
     let ip = |s: &str| s.parse::<IpAddr>().unwrap();
     add_unicast(&handle, ip("172.16.0.0"), 15, oif, 0).await;
     add_unicast(&handle, ip("fd58::"), 16, oif, 1024).await;
@@ -1080,7 +1080,7 @@ fn with_pref(mut msg: RouteMessage, pref: RoutePreference) -> RouteMessage {
 #[ignore = "needs CAP_NET_ADMIN in a disposable network namespace; see module docs"]
 async fn ipv6_route_preference_between_negative_and_unicast_agrees_with_the_kernel() {
     let handle = connect();
-    let oif = dummy(&handle, "pvtest57d").await;
+    let oif = dummy(&handle, "ironbgptest57d").await;
     let (snap, task) = start_fib().await;
     let ip6 = |s: &str| s.parse::<Ipv6Addr>().unwrap();
     let ip = |s: &str| s.parse::<IpAddr>().unwrap();
@@ -1162,7 +1162,7 @@ async fn ipv6_route_preference_between_negative_and_unicast_agrees_with_the_kern
 #[ignore = "needs CAP_NET_ADMIN in a disposable network namespace; see module docs"]
 async fn negative_route_over_link_local_space_agrees_with_the_kernel() {
     let handle = connect();
-    let _oif = dummy(&handle, "pvtest57e").await;
+    let _oif = dummy(&handle, "ironbgptest57e").await;
     let (snap, task) = start_fib().await;
     let net: IpAddr = "fe80:57::".parse().unwrap();
     let probe: IpAddr = "fe80:57::1".parse().unwrap();
@@ -1196,7 +1196,7 @@ async fn bgp_first_mixed_set_returns_the_static_path_once_the_bgp_route_goes() {
     // is inferred to be BGP. Once the BGP route is deleted the kernel
     // describes the static route on its own, and a re-read must find it.
     let handle = connect();
-    let oif = dummy(&handle, "pvtest56i").await;
+    let oif = dummy(&handle, "ironbgptest56i").await;
     let dst: Ipv6Addr = "2001:db8:220::".parse().unwrap();
     let probe: Ipv6Addr = "2001:db8:220::1".parse().unwrap();
     ecmp_pair(
@@ -1234,7 +1234,7 @@ async fn static_first_mixed_set_stops_counting_the_bgp_route_once_the_static_rou
     // The mirror image: the BGP route is inferred to be static and counts
     // until a re-read after the static route's delete describes it as BGP.
     let handle = connect();
-    let oif = dummy(&handle, "pvtest56j").await;
+    let oif = dummy(&handle, "ironbgptest56j").await;
     let dst: Ipv6Addr = "2001:db8:223::".parse().unwrap();
     let probe: Ipv6Addr = "2001:db8:223::1".parse().unwrap();
     ecmp_pair(
@@ -1293,7 +1293,7 @@ fn routes_in_10_59(s: &FibSnapshot) -> Vec<ironbgp_sys::fib::KernelRouteV4> {
 async fn notifications_lost_to_enobufs_are_recovered_by_a_resync() {
     const ROUTES: u16 = 1000;
     let handle = connect();
-    let oif = dummy(&handle, "pvtest59a").await;
+    let oif = dummy(&handle, "ironbgptest59a").await;
     let backoff =
         ResyncBackoff::new(Duration::from_millis(20), Duration::from_millis(500)).unwrap();
     let (snap, mut status, task) = start_built_fib(
@@ -1404,7 +1404,7 @@ async fn ipv4_writes_do_not_depend_on_the_route_type_present() {
     let handle = connect();
     let writer = writer_with_gateway(
         &handle,
-        "pvtest266a",
+        "ironbgptest266a",
         "10.66.1.1".parse().unwrap(),
         "fd66:1::1".parse().unwrap(),
     )
@@ -1450,7 +1450,7 @@ async fn ipv6_writes_do_not_depend_on_the_route_type_present() {
     let handle = connect();
     let writer = writer_with_gateway(
         &handle,
-        "pvtest266b",
+        "ironbgptest266b",
         "10.66.2.1".parse().unwrap(),
         "fd66:2::1".parse().unwrap(),
     )
@@ -1526,7 +1526,7 @@ async fn routes_an_earlier_writer_recorded_are_removed_exactly() {
     let record = Arc::new(Record::default());
     let earlier = writer_with_gateway(
         &handle,
-        "pvtest61a",
+        "ironbgptest61a",
         "10.66.61.1".parse().unwrap(),
         "fd66:61::1".parse().unwrap(),
     )
@@ -1622,7 +1622,7 @@ async fn a_stop_between_the_record_and_the_kernel_leaves_nothing_behind() {
     drop(
         writer_with_gateway(
             &handle,
-            "pvtestownD",
+            "ironbgptestownD",
             "10.67.43.1".parse().unwrap(),
             "fd67:43::1".parse().unwrap(),
         )
@@ -1725,7 +1725,7 @@ async fn the_writers_own_route_is_changed_in_place() {
     let handle = connect();
     let writer = writer_with_gateway(
         &handle,
-        "pvtestownC",
+        "ironbgptestownC",
         "10.67.42.1".parse().unwrap(),
         "fd67:42::1".parse().unwrap(),
     )
@@ -1839,7 +1839,7 @@ async fn route_v4(handle: &Handle, network: Ipv4Addr, gateway: IpAddr, oif: u32,
 #[allow(clippy::too_many_lines)] // one table, built once and probed case by case
 async fn a_resolved_next_hop_can_be_installed() {
     let handle = connect();
-    let link = "pvtest299a";
+    let link = "ironbgptest299a";
     // The link and its addresses; the writer it returns is for the main table.
     drop(
         writer_with_gateway(
@@ -2184,13 +2184,13 @@ async fn another_sources_route_survives(link: &str, protocol: RouteProtocol, net
 #[tokio::test]
 #[ignore = "needs CAP_NET_ADMIN in a disposable network namespace; see module docs"]
 async fn a_static_route_survives_the_writer() {
-    another_sources_route_survives("pvtestownA", RouteProtocol::Static, 40).await;
+    another_sources_route_survives("ironbgptestownA", RouteProtocol::Static, 40).await;
 }
 
 #[tokio::test]
 #[ignore = "needs CAP_NET_ADMIN in a disposable network namespace; see module docs"]
 async fn another_bgp_speakers_route_survives_the_writer() {
-    another_sources_route_survives("pvtestownB", RouteProtocol::Bgp, 41).await;
+    another_sources_route_survives("ironbgptestownB", RouteProtocol::Bgp, 41).await;
 }
 
 // ── Issue #300: a table of one's own to install into ────────────────────────

@@ -74,10 +74,10 @@ Reflection is off by default, so give `grpcurl` the schema, from the
 repository root:
 
 ```sh
-pvgrpc() { grpcurl -plaintext -import-path proto -proto ironbgp/v1/management.proto "$@"; }
-pvgrpc 127.0.0.1:50051 list
-pvgrpc 127.0.0.1:50051 ironbgp.v1.PeerService/ListPeers
-pvgrpc -d '{"prefix": "198.51.100.0/24"}' 127.0.0.1:50051 ironbgp.v1.RibService/GetBestRoute
+ironbgp_grpc() { grpcurl -plaintext -import-path proto -proto ironbgp/v1/management.proto "$@"; }
+ironbgp_grpc 127.0.0.1:50051 list
+ironbgp_grpc 127.0.0.1:50051 ironbgp.v1.PeerService/ListPeers
+ironbgp_grpc -d '{"prefix": "198.51.100.0/24"}' 127.0.0.1:50051 ironbgp.v1.RibService/GetBestRoute
 ```
 
 More examples, and the mutual-TLS flags, are under "gRPC management API" in

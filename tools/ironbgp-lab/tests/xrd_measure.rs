@@ -11,7 +11,7 @@ fn xrd_measure_milestones() {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lab/xrd/test_measure.py");
     let out = Command::new("python3")
         .arg(&script)
-        .env_remove("PV_XRD_MEASURE")
+        .env_remove("IRONBGP_XRD_MEASURE")
         .output()
         .expect("python3");
     let text = format!(

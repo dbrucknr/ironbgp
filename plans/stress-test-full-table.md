@@ -2,7 +2,7 @@
 
 ## Motivation
 
-pathvector has not been tested beyond a handful of routes. Before any performance
+ironbgp has not been tested beyond a handful of routes. Before any performance
 comparison with GoBGP or BIRD is meaningful, we need to verify correctness and
 stability under a realistic internet-scale load (~950k IPv4 prefixes). Performance
 numbers measured against a buggy implementation are noise.
@@ -60,7 +60,7 @@ Poll ironbgpd gRPC until prefix count stabilises (no change for 5s).
 - NLRI batching (Performance concern #2) not required for correctness but will
   affect convergence time numbers
 
-### Stage 3 — Comparative benchmark (pathvector vs GoBGP vs BIRD)
+### Stage 3 — Comparative benchmark (ironbgp vs GoBGP vs BIRD)
 
 Run the same Stage 2 scenario against GoBGP 4.x and BIRD 2.x on identical
 hardware with equivalent config (one eBGP peer, accept-all import policy).
@@ -94,7 +94,7 @@ comparison.
 
 - Stage 1: zero panics, zero OOM, route count exact at 500k
 - Stage 2: convergence completes, no hold-timer expiry, prefix count matches MRT
-- Stage 3: pathvector convergence time and RSS within 2× of GoBGP (acceptable gap
+- Stage 3: ironbgp convergence time and RSS within 2× of GoBGP (acceptable gap
   for a first implementation; identify root causes if larger)
 
 ## Stage 1d — Arc<AsPath> interning (2026-06-17, M2 Max, release binary, branch rib-memory-opt)
@@ -142,7 +142,7 @@ Route injection via each daemon's native gRPC API: `AddPathStream` (GoBGP) vs
 
 ### Convergence time
 
-| Phase | ironbgpd | GoBGP 4.5.0 | Ratio (pv/go) |
+| Phase | ironbgpd | GoBGP 4.5.0 | Ratio (ironbgpd/gobgp) |
 |---|---|---|---|
 | 10k  | 0.03 s | 0.05 s | 0.48× |
 | 100k | 0.21 s | 0.38 s | 0.54× |

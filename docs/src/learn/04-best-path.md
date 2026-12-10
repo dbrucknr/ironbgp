@@ -6,15 +6,15 @@
 
 **TL;DR**
 
-1. For each prefix, every peer can offer one candidate route; pathvector picks exactly one, the best path.
+1. For each prefix, every peer can offer one candidate route; ironbgp picks exactly one, the best path.
 2. It walks a fixed tie-break ladder (RFC 4271 §9.1.2.2, plus RFC 4456 and two local additions) and stops at the first rung that separates the candidates.
 3. The ladder must give the same answer whatever order the candidates arrive in; two of its trickiest rules exist only to guarantee that.
 
 **What you'll be able to do after this**
 
-- Recite the ladder in pathvector's order and name the RFC clause behind each rung.
+- Recite the ladder in ironbgp's order and name the RFC clause behind each rung.
 - Work out the winner among a handful of candidates by hand, and check yourself against the unit tests.
-- Name the two rungs that are pathvector's own choices rather than RFC steps, and the known gaps.
+- Name the two rungs that are ironbgp's own choices rather than RFC steps, and the known gaps.
 - Explain why MED is compared only within one neighbouring AS, and why that forces a grouped algorithm.
 
 ## The picture: the tie-break ladder
@@ -44,7 +44,7 @@ ladder is never consulted.
    one winner, recorded in the Loc-RIB
 ```
 
-The odd numbering (no 3 between 2 and 4; "3/7" after 6) is pathvector's own,
+The odd numbering (no 3 between 2 and 4; "3/7" after 6) is ironbgp's own,
 kept stable so that code comments, tests and the
 [ironbgp-rib compliance table](../gen/rfc/ironbgp-rib.md) all agree.
 What counts is the *order*, and RFC 4271 §9.1.2.2 is explicit: "The criteria
@@ -84,7 +84,7 @@ it takes no part in this selection. Two details:
 
 - A route with no next hop at all is never checked. Peer-learned routes always
   have one (chapter 3), so this only matters to embedded users of the crate.
-- This applies to routes pathvector originates too. An originated IPv4 route's
+- This applies to routes ironbgp originates too. An originated IPv4 route's
   next hop must be reachable in the kernel table the oracle reads, or the route
   is not selected, and so not advertised.
 
@@ -113,7 +113,7 @@ neighbouring network about which of its entry points it prefers; comparing
 MEDs from two different networks would compare two unrelated scales.
 
 **Rung 3/7: where the route came from.** eBGP beats iBGP (§9.1.2.2 (d)), and a
-confederation member counts as iBGP (RFC 5065 §5.3). pathvector adds one thing
+confederation member counts as iBGP (RFC 5065 §5.3). ironbgp adds one thing
 the RFC does not have: a **locally originated** route beats both
 (`fn peer_type_rank`: Local 2, External 1, Internal and ConfedMember 0). In
 practice an originated route has usually won already at rung 4, because its
@@ -261,7 +261,7 @@ lower address.
 **Read** `fn test_select_best_prefers_older_ebgp_route`. The older route comes
 from peer 2 (the higher address); the newer one from peer 1.
 
-**Predict** which wins under pathvector, and which would win under strict
+**Predict** which wins under ironbgp, and which would win under strict
 RFC 4271 ordering, (a) through (g) only.
 
 **Check.**
@@ -273,10 +273,10 @@ test best_path::tests::test_select_best_prefers_older_ebgp_route ... ok
 
 <details><summary>Answer</summary>
 
-pathvector picks peer 2, the older route, at rung 9. Strict RFC 4271 ordering
+ironbgp picks peer 2, the older route, at rung 9. Strict RFC 4271 ordering
 has no age step: with no BGP Identifiers known, (g) would pick peer 1, the
 lower address. This is a documented, still-open deviation (see `TODO.md`).
-When you explain pathvector's selection to someone who knows the RFC, say so
+When you explain ironbgp's selection to someone who knows the RFC, say so
 up front.
 
 </details>
@@ -326,7 +326,7 @@ and which peer is the best? Then predict what FRR's `show bgp ipv4 unicast
 ```console
 $ ironbgp route candidates 203.0.113.10/32
 $ ironbgp route best 203.0.113.10/32
-$ docker exec clab-pv-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
+$ docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
 $ ironbgp route withdraw 203.0.113.10/32
 ```
 
@@ -343,7 +343,7 @@ too, and reports the reason in its own words.
 
 ## You've got it if you can…
 
-- List the rungs in pathvector's order, mark the two that are not RFC 4271 steps (locally originated first; oldest eBGP route), and give the RFC clause for each of the others.
+- List the rungs in ironbgp's order, mark the two that are not RFC 4271 steps (locally originated first; oldest eBGP route), and give the RFC clause for each of the others.
 - Pick the winner of the worked example and of exercise 4.3 without looking, and explain why C's MED of 0 did not help it.
 - Explain to a reviewer why `select_best_among` groups by neighbouring AS before comparing, and why rung 8 is decided for the whole set.
 

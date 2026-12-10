@@ -1,4 +1,4 @@
-## 2026-12-01 (pathvectord: building UPDATEs for a full-table dump is linear, not quadratic)
+## 2026-12-01 (ironbgpd: building UPDATEs for a full-table dump is linear, not quadratic)
 
 `flush_updates` (and `flush_updates_v6`) group the routes of a batch by
 encoded path attributes so that routes sharing them share an UPDATE. Each

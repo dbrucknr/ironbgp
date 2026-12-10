@@ -53,18 +53,18 @@ import time
 from datetime import datetime, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ROUTER = "clab-pv-xrd-router"
+ROUTER = "clab-ironbgp-xrd-router"
 NEIGHBORS = {"bulk": "198.51.100.2", "urgent": "198.51.100.3"}
 API = {name: f"http://{addr}:51200" for name, addr in NEIGHBORS.items()}
 METRICS = {name: f"http://{addr}:9179/metrics" for name, addr in NEIGHBORS.items()}
 BLOCK_RANGE = {"bulk": "198.18.0.0/16", "urgent": "198.19.0.0/16"}
 COMMUNITY = "64496:666"
-CLI = os.environ.get("PV_XRD_CLI", "ironbgp")
+CLI = os.environ.get("IRONBGP_XRD_CLI", "ironbgp")
 
 # burst.py (the observe lab's loader) does the batched OriginateRoutes RPCs,
 # splitting any request ironbgpd refuses as too large.
 os.environ.setdefault("IRONBGP_ADDRESS", API["bulk"])
-os.environ.setdefault("PV_OBS_MGMT_NET", "pv-xrd-mgmt")
+os.environ.setdefault("IRONBGP_OBS_MGMT_NET", "ironbgp-xrd-mgmt")
 sys.dont_write_bytecode = True  # no __pycache__ in the checkout
 _spec = importlib.util.spec_from_file_location("burst", os.path.join(HERE, "../observe/burst.py"))
 burst = importlib.util.module_from_spec(_spec)

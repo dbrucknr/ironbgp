@@ -1,4 +1,4 @@
-## 2026-12-01 (pathvector-mrt: exact completion time via End-of-RIB, RFC-checked drop counts)
+## 2026-12-01 (ironbgp-mrt: exact completion time via End-of-RIB, RFC-checked drop counts)
 
 `just mrt` used to call the RIB converged once a full `watch_routes` snapshot
 had stopped changing for 200 ms. Each snapshot streamed the whole table back
@@ -15,7 +15,7 @@ moment the whole table has been applied, to within `--poll-ms`. The report
 splits send time, processed time, and drain lag.
 
 It also predicts which routes a conforming receiver must keep out of its
-Loc-RIB, each rule from an RFC clause (`pathvector-mrt/src/expect.rs`: RFC 7606
+Loc-RIB, each rule from an RFC clause (`ironbgp-mrt/src/expect.rs`: RFC 7606
 §3(d), §7.2, §7.3, §7.8; RFC 5065 §5; RFC 7607 §2; RFC 9774 §3; RFC 4271
 §6.3, §9.1.2; RFC 7999 §3.3), and compares the daemon's Adj-RIB-In and Loc-RIB
 counts against it. On a current RIS dump the 296 routes left out are exactly

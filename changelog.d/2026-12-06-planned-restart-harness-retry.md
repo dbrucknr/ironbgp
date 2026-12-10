@@ -1,4 +1,4 @@
-## 2026-12-06 (pathvectord tests: keep the planned-restart record across a harness port retry — issue #455)
+## 2026-12-06 (ironbgpd tests: keep the planned-restart record across a harness port retry — issue #455)
 
 The planned-restart tests in `forwarding_state_after_restart.rs` sometimes
 saw F = 0 where they expected F = 1 (about 3% of iterations when the whole

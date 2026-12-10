@@ -13,7 +13,7 @@ with an earlier one on the same terms.
 Runs so far:
 
 - [2026-12-02-capacity-3m.md](2026-12-02-capacity-3m.md): 100k–4M routes,
-  pathvectord against GoBGP 4.12, 1 and 2 BIRD receivers.
+  ironbgpd against GoBGP 4.12, 1 and 2 BIRD receivers.
 - [2026-12-03-adj-rib-out-aspath.md](2026-12-03-adj-rib-out-aspath.md): 3M
   routes, 1 and 2 receivers, memory of `main` against the shared exported
   `AS_PATH` and pre-sized Adj-RIB-Out.
@@ -47,7 +47,7 @@ repository is public.
 A number without its context can't be compared. Each report states, and
 writes "not recorded" for anything it lacks:
 
-- the pathvectord commit the daemon was built from, and the harness commit if
+- the ironbgpd commit the daemon was built from, and the harness commit if
   it differs, with any uncommitted changes;
 - the build: profile, allocator, features (e.g. `dhat-heap`), rustc version;
 - the GoBGP and BIRD versions (image tags);
@@ -81,7 +81,7 @@ measured.
 |---|---|
 | `date`, `daemon_commit`, `harness_commit`, `host` | Run context; the report has the rest |
 | `scenario` | The matrix label used in the run's report |
-| `tool` | `pathvectord` or `gobgp` |
+| `tool` | `ironbgpd` or `gobgp` |
 | `routes`, `peers`, `extended_messages`, `sessions_first`, `runs` | Settings |
 | `originate_wall_s`, `originate_cpu_s` | API start until the daemon's own table holds N; daemon CPU |
 | `rss_originated_mib`, `bytes_per_route_originated` | After origination; bytes per route exclude the empty-process baseline |
@@ -90,7 +90,7 @@ measured.
 | `rss_after_dump_mib`, `peak_after_dump_mib`, `final_peak_mib` | RSS and peak after the dump; peak of the last process at the end of the run |
 | `reset_s` | Receiver 0 restarts its session: new Established until N |
 | `burst100k_announce_s`, `burst100k_withdraw_s` | On the full table, first API call until every receiver reflects 100k extra routes |
-| `replay_until_full_s`, `replay_short_s`, `replay_min_count` | pathvectord restart: process start until every receiver is full; how long a receiver held fewer than N (worst receiver); its lowest count |
+| `replay_until_full_s`, `replay_short_s`, `replay_min_count` | ironbgpd restart: process start until every receiver is full; how long a receiver held fewer than N (worst receiver); its lowest count |
 | `outcome` | `pass`, `fail`, `partial` (some phases failed) or `control-ok` (a negative control failed as required) |
 | `notes` | Why a row failed, with its issue |
 | `chg_mid_count`, `chg_after_count` | change-during-dump: block and unblock calls made mid-dump and after the dump, summed over runs |

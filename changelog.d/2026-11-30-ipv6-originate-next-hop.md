@@ -1,4 +1,4 @@
-## 2026-11-30 (pathvectord: `OriginateRoute` honours `next_hop` for IPv6 prefixes — related to issue #280)
+## 2026-11-30 (ironbgpd: `OriginateRoute` honours `next_hop` for IPv6 prefixes — related to issue #280)
 
 `OriginateRoute` and `OriginateRoutes` never read `next_hop` for an IPv6 prefix.
 Any string was accepted, the route had no next hop so next-hop resolution was

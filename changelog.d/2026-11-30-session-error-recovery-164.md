@@ -11,12 +11,12 @@ leaves this to local policy). The NOTIFICATIONs are unchanged (§6.2, RFC 6608
 §4). `ManualStop` and `SessionCommand::Notification` still keep the session down
 and cancel a pending retry. One rejection is still not retried: a peer lacking a
 required capability (RFC 5492 §3, "SHOULD NOT be re-established
-automatically"). `pathvectord` requires none.
+automatically"). `ironbgpd` requires none.
 
 The interval now has a floor of one second (`MIN_CONNECT_RETRY_TIME`). With
 `connect_retry_time = 0`, a peer answering every OPEN with a bad header or a
 NOTIFICATION was dialled several thousand times a second. There is still no
 backoff or retry limit (issue #225).
 
-Tests: `pathvector-session/tests/error_recovery.rs`,
-`pathvector-session/src/fsm/restart_tests.rs`.
+Tests: `ironbgp-session/tests/error_recovery.rs`,
+`ironbgp-session/src/fsm/restart_tests.rs`.

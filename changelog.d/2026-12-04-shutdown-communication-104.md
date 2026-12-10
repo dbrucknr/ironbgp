@@ -1,4 +1,4 @@
-## 2026-12-04 (pathvector-session: a peer's shutdown communication is checked and logged — issue #104)
+## 2026-12-04 (ironbgp-session: a peer's shutdown communication is checked and logged — issue #104)
 
 The reason a peer gives when it ends a session (RFC 9003) was never logged,
 and `decode_shutdown_message` accepted a Length longer than the data.

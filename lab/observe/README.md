@@ -16,7 +16,7 @@ probe stream and the router's gNMI telemetry.
             ▲ tails run/sent.log, run/recv.log  │
             │ (bind mount of source and sink)  grafana  127.0.0.1:3000 (anonymous, read-only)
 
- burst.py (on the host) ── pathvector client ──► speaker gRPC :51200   (block / unblock)
+ burst.py (on the host) ── ironbgp client ──► speaker gRPC :51200   (block / unblock)
                         └─ POST /mark ─────────► probe exporter        (when each RPC was asked for)
 ```
 
@@ -60,14 +60,14 @@ unless shown otherwise.
 | `afi-safis/afi-safi[afi-safi-name=IPV4_UNICAST\|IPV6_UNICAST]/state/prefixes` (`received`, `received-pre-policy`, `installed`, `sent`) | ON_CHANGE | 0 → 3000 on load, 3000 → 0 at the shutdown, 0 → 3000 after it, 3000 → 0 on unload; no updates in between. **EOS refreshes these counters about every 2 s**: a single route that stayed 6 s showed as 0 → 1 → 0, each about 2 s after its RPC, but 50 block/unblock cycles of 0.5 s each produced no update at all |
 | `/system/processes/process/state/{name,cpu-usage-user,cpu-usage-system,cpu-utilization,memory-usage}` | SAMPLE 1 s | gnmic receives one sample a second, but EOS changes the values (and their timestamps) only every 30 s; gnmic re-stamps them with the receive time (`event-override-ts`) so Prometheus keeps them |
 
-How to check it yourself: `docker logs -f clab-pv-observe-gnmic` prints every
+How to check it yourself: `docker logs -f clab-ironbgp-observe-gnmic` prints every
 on-change update as it arrives (the process samples are not printed). With
 the lab idle it prints nothing; shut the neighbor on the router and the
 session-state and prefix updates appear:
 
 ```sh
-docker exec clab-pv-observe-router Cli -p 15 -c $'configure\nrouter bgp 64497\nneighbor 198.51.100.2 shutdown\nend'
-docker exec clab-pv-observe-router Cli -p 15 -c $'configure\nrouter bgp 64497\nno neighbor 198.51.100.2 shutdown\nend'
+docker exec clab-ironbgp-observe-router Cli -p 15 -c $'configure\nrouter bgp 64497\nneighbor 198.51.100.2 shutdown\nend'
+docker exec clab-ironbgp-observe-router Cli -p 15 -c $'configure\nrouter bgp 64497\nno neighbor 198.51.100.2 shutdown\nend'
 ```
 
 Things learnt about cEOS 4.32.0F's telemetry on the way:
@@ -116,13 +116,13 @@ uses for a run's report, and reports exactly what `block_window` and
 - **block**: send time of the first target probe of `[block, unblock)`, in
   send order, never received, minus the block RPC time (`effective_within`,
   an upper bound on when the block took effect). Every probe of the window
-  delivered after it counts in `pv_lab_probe_delivered_after_block`.
+  delivered after it counts in `ironbgp_lab_probe_delivered_after_block`.
 - **unblock**: receive time of the first target probe of `[unblock, next
   block)`, in send order, that was received, minus the RPC time
   (`restored_within`).
 
 Resolution is one probe tick: 2 ms at the default 500 probes/s
-(`PV_OBS_PROBE_RATE`). Both include the `ironbgp` client's own start (a
+(`IRONBGP_OBS_PROBE_RATE`). Both include the `ironbgp` client's own start (a
 process per RPC; `burst.py` prints it as `rpc_p50`). Control probes lost are
 counted once the control's path has delivered one (must stay 0).
 
@@ -131,7 +131,7 @@ When a result is final is a property of the logs, not a tuned value
 
 - A probe's fate is final once the sink's log has reached its send time plus
   `--settle`. A receipt later than that is not applied, and is counted in
-  `pv_lab_probe_late_receipts_total`.
+  `ironbgp_lab_probe_late_receipts_total`.
 - Live results equal what `ironbgp-lab probe-judge` says for the same
   logs, at any point. Each rule above is one function that both call. The
   windows are judged by the report's code (`probe::block_window` and
@@ -142,13 +142,13 @@ When a result is final is a property of the logs, not a tuned value
   every probe before it are final. If the next block is not marked yet, that
   probe must also be `--settle` behind the sink's log.
 - A mark must be posted within `--settle` of its `t`. A later one is refused
-  (HTTP 409) and counted in `pv_lab_probe_late_marks_total`.
+  (HTTP 409) and counted in `ironbgp_lab_probe_late_marks_total`.
 - Nothing is guessed. If a log stops growing, results wait:
-  `pv_lab_probe_pending` counts the marks not judged yet, and
-  `pv_lab_probe_log_lag_seconds` shows how far behind each log is. A sink
+  `ironbgp_lab_probe_pending` counts the marks not judged yet, and
+  `ironbgp_lab_probe_log_lag_seconds` shows how far behind each log is. A sink
   receipt waits until the sender's log reaches its time
-  (`pv_lab_probe_held_receipts`). A held record that is rejected when its turn
-  comes is skipped and counted (`pv_lab_probe_log_errors_total`); the
+  (`ironbgp_lab_probe_held_receipts`). A held record that is rejected when its turn
+  comes is skipped and counted (`ironbgp_lab_probe_log_errors_total`); the
   receipts behind it are applied, as probe-judge applies them (one function,
   `live::drain_held`, for both).
 - What the exporter holds does not grow with a window's length. Each open
@@ -162,7 +162,7 @@ When a result is final is a property of the logs, not a tuned value
 
 - A mark is accepted only once it is written and synced to `run/marks.log`.
   If the write fails, the mark is refused (HTTP 500), not applied, and
-  counted in `pv_lab_probe_mark_persist_failures_total`.
+  counted in `ironbgp_lab_probe_mark_persist_failures_total`.
 - A mark is accepted only for the run `sent.log` holds at that moment,
   checked against the file before and after the write. Before the sender's
   first line, or after a redeploy the exporter has not read yet, the answer is
@@ -176,14 +176,14 @@ When a result is final is a property of the logs, not a tuned value
 - Errors are not defaulted away. A run is judged only once its marks are
   replayed. If `marks.log` exists but cannot be read, holds a line that is not
   a mark, or holds a mark that cannot be replayed (a destination no longer a
-  target), the run is not judged. `pv_lab_probe_ready` is 0, and
-  `pv_lab_probe_marks_read_failures_total` counts the failures. `/cycles` and
+  target), the run is not judged. `ironbgp_lab_probe_ready` is 0, and
+  `ironbgp_lab_probe_marks_read_failures_total` counts the failures. `/cycles` and
   `/mark` answer HTTP 503 with the reason, which is also written to stderr.
   The read is retried every poll, so fixing the file recovers without a
   restart. A log that cannot be read is retried every poll with nothing of it
-  consumed (`pv_lab_probe_log_read_failures_total{log}`); results wait.
-  Malformed log lines (`pv_lab_probe_log_errors_total`) and failed HTTP
-  connections (`pv_lab_probe_http_errors_total`) are counted. All of these
+  consumed (`ironbgp_lab_probe_log_read_failures_total{log}`); results wait.
+  Malformed log lines (`ironbgp_lab_probe_log_errors_total`) and failed HTTP
+  connections (`ironbgp_lab_probe_http_errors_total`) are counted. All of these
   are on the dashboard and must stay 0.
 
 Restarting the exporter re-reads both logs and the current run's marks, and
@@ -220,7 +220,7 @@ cargo test -p ironbgp-lab --test live_replay
 
 Requirements: those of the [containerlab tutorial](../../docs/src/tutorials/containerlab/index.md),
 a cEOS-lab image you imported yourself (`docker import cEOS-lab-4.32.0F.tar.xz
-ceos:4.32.0F`), the `ironbgp` client on `PATH` (or `PV_OBS_CLI`), and
+ceos:4.32.0F`), the `ironbgp` client on `PATH` (or `IRONBGP_OBS_CLI`), and
 Python 3 on the host. All other images are pinned by digest and pulled on the
 first deploy: Prometheus 3.8.0, Grafana 12.3.0, gnmic 0.42.1, netshoot, and
 grpcurl 1.9.3 for `burst.py load`.
@@ -231,7 +231,7 @@ docker build --target ironbgpd -f tools/ironbgp-e2e/Dockerfile.ironbgpd \
 cargo build --release -p ironbgp-lab
 cd lab/observe
 mkdir -p run                          # the probe logs; create it as yourself
-export PV_LAB_SPEAKER_IMAGE=ironbgp-lab:observe CLAB_LABDIR_BASE=/tmp
+export IRONBGP_LAB_SPEAKER_IMAGE=ironbgp-lab:observe CLAB_LABDIR_BASE=/tmp
 containerlab deploy -t topology.clab.yml
 ../../target/release/ironbgp-lab probe-exporter --dir run \
     --listen 127.0.0.1:9102 --listen 172.20.20.1:9102 \
@@ -304,7 +304,7 @@ The snapshot keeps the gNMI samples with the router's timestamps.
 ## The dashboards
 
 **The flow diagram**, `grafana/dashboards/ironbgp-flow.json`
-(<http://127.0.0.1:3000/d/pv-observe-flow>), draws the chain of stages of
+(<http://127.0.0.1:3000/d/ironbgp-observe-flow>), draws the chain of stages of
 [the flow model](../../docs/src/how/flow-model.md) live, each stage coloured by
 how long it was at its bound and each arrow labelled with its rate.
 [FLOW-DIAGRAM.md](FLOW-DIAGRAM.md) explains the colours and maps every box
@@ -381,5 +381,5 @@ p99: it is the largest of the 40.
   routes were advertised to the router (the router counted 3000 received):
   the gauge appears to be refreshed only on paths that originating over gRPC
   does not take. Recorded here; the daemon is unchanged by this lab.
-- The lab name is fixed (`pv-observe`), because the Prometheus and gnmic
+- The lab name is fixed (`ironbgp-observe`), because the Prometheus and gnmic
   configurations address the nodes by container name.

@@ -21,7 +21,7 @@ peers. It keeps everything it hears, then picks one
   cannot be reached, own AS in the path) drop out; ties are broken by AS_PATH
   length, ORIGIN, MED within one neighbouring AS, eBGP over iBGP, interior cost
   to the next hop, lowest BGP Identifier, lowest peer address.
-- Outline: pathvector's own numbering of these steps and its two additions that
+- Outline: ironbgp's own numbering of these steps and its two additions that
   are not RFC 4271 steps (locally originated routes first; older eBGP route
   preferred), from the
   [ironbgp-rib compliance table](../gen/rfc/ironbgp-rib.md).
@@ -53,4 +53,4 @@ Already verified against the RFC text, to be expanded:
 - Amendments to cite: RFC 4456 §9 (ORIGINATOR_ID as the identifier in (f), and
   shorter CLUSTER_LIST between (f) and (g)); RFC 8212 §3 (eBGP routes without an
   import policy are not eligible); RFC 5065 §5.3 (confederations); RFC 5004 (the
-  route-age step pathvector deviates on, #73).
+  route-age step ironbgp deviates on, #73).

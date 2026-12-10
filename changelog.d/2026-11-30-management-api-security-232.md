@@ -1,4 +1,4 @@
-## 2026-11-30 (pathvectord: securing the management API — issue #232)
+## 2026-11-30 (ironbgpd: securing the management API — issue #232)
 
 **Breaking change to the default exposure.** The gRPC management API listened on
 `0.0.0.0` in plaintext with reflection on and no authentication, so any host
@@ -14,7 +14,7 @@ originate or withdraw routes.
   other certificate is denied every call. Every RPC is classified as read or
   write, a test fails when one is not, and an unclassified one needs write
   access.
-* `pathvector-client` gains `ClientTls` and `PathvectorClient::connect_tls`
+* `ironbgp-client` gains `ClientTls` and `IronbgpClient::connect_tls`
   (`connect` is unchanged), `ConnectError::Tls`, and a `test-util` feature that
   generates test certificates. The CLI and dashboard gain `--tls-ca`,
   `--tls-cert`, `--tls-key` and `--tls-server-name`.
@@ -26,12 +26,12 @@ used reflection need `reflection = true` or the `.proto` file. Clients on the
 same host need no change. Certificates and client lists are read only at
 startup, so rotating them takes a restart, which drops every BGP session (a
 client certificate renewed under the same name and CA needs none). See "Securing the management API" in
-`pathvectord/README.md`.
+`ironbgpd/README.md`.
 
-Tests: `pathvectord/src/management/` runs the server over real sockets and
+Tests: `ironbgpd/src/management/` runs the server over real sockets and
 checks that read-only, unlisted, wrong-CA, certificate-less and plaintext
-callers leave routing state unchanged; `pathvector-e2e/tests/management_security.rs`
+callers leave routing state unchanged; `ironbgp-e2e/tests/management_security.rs`
 does the same against a container, observing the BGP peer;
-`pathvectord/tests/certificate_rotation.rs` follows the documented rotation
+`ironbgpd/tests/certificate_rotation.rs` follows the documented rotation
 procedures against the daemon binary. The Prometheus
 endpoint is unchanged and still listens on `0.0.0.0`.

@@ -87,7 +87,7 @@ import policy, runs its own best-path selection and, if the route wins,
 installs it in its FIB. What it then does with the traffic depends on the
 route's next hop and the router's configuration, for example a
 [discard route](../glossary.md#discard-route). None of this is under
-pathvector's control.
+ironbgp's control.
 
 ### Withdrawing
 
@@ -105,12 +105,12 @@ them after a restart, and `replay_timeout` can hold sessions until it has
 
 ## The precise rules
 
-- Next hop toward eBGP peers: RFC 4271 §5.1.3, and pathvector's default and
+- Next hop toward eBGP peers: RFC 4271 §5.1.3, and ironbgp's default and
   opt-in preservation in ADR-018 and `peer add --originated-next-hop-v4/-v6`.
 - AS_PATH on advertisement: RFC 4271 §5.1.2. Decision process: RFC 4271 §9.1.
 - Default export rejection for eBGP: RFC 8212.
 - End-of-RIB: RFC 4724 §2.
-- How pathvector meets each clause, with tests: the
+- How ironbgp meets each clause, with tests: the
   [RFC compliance tables](../gen/rfc/index.md), especially
   [ironbgpd](../gen/rfc/ironbgpd.md) and
   [ironbgp-rib](../gen/rfc/ironbgp-rib.md).

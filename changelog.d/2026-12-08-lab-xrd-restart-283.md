@@ -1,6 +1,6 @@
 ## 2026-12-08 (lab: restarts and session resets judged at Cisco XRd — issue #283)
 
-`lab/xrd-restart` stops and starts pathvectord against XRd vRouter with
+`lab/xrd-restart` stops and starts ironbgpd against XRd vRouter with
 Graceful Restart on both sides (SIGTERM with `shutdown_mode` `withdraw` and
 `retain`, SIGKILL, a planned restart with `forwarding_state_after_restart`,
 and a controller slower than `replay_timeout` after a crash and after a
@@ -15,7 +15,7 @@ ending with exactly the desired set. XR's BGP trace records when it marked
 the routes stale and how many it purged. Five negative controls (a short
 replay, an obsolete block replayed, no `CompleteReplay`, one route flapped,
 a tenth of the table withdrawn for 5 s) each stop the run on the check they
-break; `test_restart.py` (`cargo test -p pathvector-lab --test xrd_restart`)
+break; `test_restart.py` (`cargo test -p ironbgp-lab --test xrd_restart`)
 checks the verdict logic.
 
 Findings on XRd vRouter 25.2 at 100k, 1M and 2.9M routes, all matching

@@ -1,4 +1,4 @@
-## 2026-12-04 (pathvector-stress results: IPv4 and IPv6 capacity on `main` after #429; stale documentation fixed)
+## 2026-12-04 (ironbgp-stress results: IPv4 and IPv6 capacity on `main` after #429; stale documentation fixed)
 
 A fresh `capacity` run of `main` at `3197a95`: IPv4 and IPv6, 1M and 3M
 originated routes, one BIRD receiver on loopback, 3 interleaved runs per point.
@@ -17,16 +17,16 @@ At 3M:
 
 A steady-state unblock can still take up to about 150 ms; the cause is not
 identified. The report is
-`pathvector-stress/results/2026-12-04-capacity-ipv4-ipv6.md`, and the rows are
+`ironbgp-stress/results/2026-12-04-capacity-ipv4-ipv6.md`, and the rows are
 in `capacity.csv`. These are the first IPv6 rows.
 
 Documentation that contradicted `main` was corrected:
 
 - The session's outbound queue is 16 UPDATEs since #411, not 256. Fixed in
   `PRODUCTION_READINESS.md`, `ROUTE_ORIGINATION_PROFILE.md`,
-  `pathvectord/README.md`, `pathvector-session/README.md` and
-  `pathvector-loadtest/README.md`.
-- `README.md` and `pathvector-loadtest/HEADTOHEAD.md` no longer say the daemon
+  `ironbgpd/README.md`, `ironbgp-session/README.md` and
+  `ironbgp-loadtest/README.md`.
+- `README.md` and `ironbgp-loadtest/HEADTOHEAD.md` no longer say the daemon
   cannot send a full table. It can since #379, #386 and #411. The
   "not production-qualified" caveats stay.
 - `PRODUCTION_READINESS.md` and `TODO.md` no longer describe the initial dump

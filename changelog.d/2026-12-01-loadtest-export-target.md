@@ -1,4 +1,4 @@
-## 2026-12-01 (pathvector-loadtest: the export scenario dumps to a peer that needs the table)
+## 2026-12-01 (ironbgp-loadtest: the export scenario dumps to a peer that needs the table)
 
 `export` flipped loader 1's export policy to accept and expected its
 Adj-RIB-Out to fill with the Loc-RIB. A peer is never sent the prefixes it

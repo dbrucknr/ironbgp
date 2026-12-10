@@ -6,7 +6,7 @@
 # by remote write (not scraped: an on-change update keeps the router's
 # timestamp, and a change shorter than a scrape interval is still two
 # samples). The on-change ones also go to stdout as events, so
-# `docker logs clab-pv-observe-gnmic` shows exactly what the router sent, and
+# `docker logs clab-ironbgp-observe-gnmic` shows exactly what the router sent, and
 # when.
 
 # containerlab's cEOS defaults (see ../router/ceos.cfg). Lab only.
@@ -16,7 +16,7 @@ insecure: true
 encoding: json
 
 targets:
-  clab-pv-observe-router:6030: {}
+  clab-ironbgp-observe-router:6030: {}
 
 subscriptions:
   # FSM state of every BGP neighbor, and how often it has reached Established.
@@ -84,7 +84,7 @@ processors:
 outputs:
   prom:
     type: prometheus_write
-    url: http://clab-pv-observe-prometheus:9090/api/v1/write
+    url: http://clab-ironbgp-observe-prometheus:9090/api/v1/write
     interval: 1s
     buffer-size: 10000
     max-time-series-per-write: 1000
@@ -93,7 +93,7 @@ outputs:
     event-processors: [leaf-names, fsm-number]
   prom-sampled:
     type: prometheus_write
-    url: http://clab-pv-observe-prometheus:9090/api/v1/write
+    url: http://clab-ironbgp-observe-prometheus:9090/api/v1/write
     interval: 1s
     buffer-size: 10000
     max-time-series-per-write: 1000

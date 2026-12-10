@@ -1,4 +1,4 @@
-## 2026-12-04 (pathvectord: a session loss re-sends only what changed, with each peer's next-hop setting — issue #405)
+## 2026-12-04 (ironbgpd: a session loss re-sends only what changed, with each peer's next-hop setting — issue #405)
 
 When a session ended, the daemon re-evaluated every IPv4 prefix in the
 Loc-RIB for every other peer, treating each peer as if it rewrote the next

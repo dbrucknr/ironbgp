@@ -264,7 +264,7 @@ the next session starts from a fresh table walk.
 ## Step 5: a new neighbour gets the whole table (the paced walk)
 
 When a session reaches Established, the peer has been sent nothing, so every
-prefix in the Loc-RIB must be judged for it. pathvector does not copy the
+prefix in the Loc-RIB must be judged for it. ironbgp does not copy the
 table to do this. It starts a **[table walk](../glossary.md#table-walk)**: a
 cursor that visits prefixes in address order, a few at a time, under bounded
 holds of the state lock
@@ -360,14 +360,14 @@ blocking route from section 5 of the tutorial:
 
 ```sh
 ironbgp route originate 203.0.113.10/32 --next-hop 198.51.100.2 --community 64496:666
-docker exec clab-pv-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
+docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
 ```
 
 Then **predict** what FRR shows after you run:
 
 ```sh
 ironbgp policy set-export 198.51.100.1 reject
-docker exec clab-pv-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
+docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
 ```
 
 Clean up afterwards with `ironbgp policy clear 198.51.100.1 export` (the

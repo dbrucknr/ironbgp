@@ -446,11 +446,12 @@ async fn wait_for_window(bird: &str, since: &str) -> String {
 async fn restart(setting: bool, stop: Stop) -> Observed {
     let test_id = alloc_test_id();
     let grpc_port = alloc_grpc_port();
-    let network = DockerNetwork::create_in(format!("pv-fstate-{test_id}"), SubnetPool::INTEROP);
+    let network =
+        DockerNetwork::create_in(format!("ironbgp-fstate-{test_id}"), SubnetPool::INTEROP);
     let bird_addr = bird_ip(network.subnet());
-    let pv_addr = bird_ironbgpd_ip(network.subnet());
+    let ironbgp_addr = bird_ironbgpd_ip(network.subnet());
 
-    let bird_cfg = bird_config(&pv_addr);
+    let bird_cfg = bird_config(&ironbgp_addr);
     let bird = docker_start(
         &format!("bird-fstate-{test_id}"),
         BIRD_IMAGE,
@@ -464,8 +465,8 @@ async fn restart(setting: bool, stop: Stop) -> Observed {
     );
     wait_container_healthy(&bird.0, Duration::from_secs(30));
 
-    let pv_cfg = daemon_config(&bird_addr, setting);
-    let pv = start_daemon(test_id, &network, &pv_addr, &pv_cfg, grpc_port);
+    let ironbgp_cfg = daemon_config(&bird_addr, setting);
+    let ironbgp = start_daemon(test_id, &network, &ironbgp_addr, &ironbgp_cfg, grpc_port);
 
     let bird_peer: Ipv4Addr = bird_addr.parse().unwrap();
     let mut client = connect(grpc_port).await;
@@ -482,11 +483,11 @@ async fn restart(setting: bool, stop: Stop) -> Observed {
     let sampler = spawn_sampler(bird.0.clone(), stopped, Arc::clone(&done));
 
     match stop {
-        Stop::Planned => docker(&["stop", "-t", "10", &pv.0]),
-        Stop::Crash => docker(&["kill", &pv.0]),
+        Stop::Planned => docker(&["stop", "-t", "10", &ironbgp.0]),
+        Stop::Crash => docker(&["kill", &ironbgp.0]),
     }
     tokio::time::sleep(DOWN).await;
-    docker(&["start", &pv.0]);
+    docker(&["start", &ironbgp.0]);
     let mut client = connect(grpc_port).await;
     // The controller replays what it still wants: not the withdrawn block.
     replay(&mut client, &KEPT).await;
@@ -507,7 +508,7 @@ async fn restart(setting: bool, stop: Stop) -> Observed {
     done.store(true, Ordering::Relaxed);
     let readings = sampler.join().unwrap();
 
-    drop((pv, bird, network));
+    drop((ironbgp, bird, network));
     let observed = Observed {
         samples: readings,
         log,

@@ -10,7 +10,7 @@
 //! `Afi` and `Nlri` or `ironbgp-client`'s `Prefix`. The lab is an
 //! independent oracle (`ENGINEERING_PRINCIPLES.md`: derive expected results
 //! independently of the implementation): it parses and represents the
-//! *router's* view with its own code, so a bug in pathvector's prefix,
+//! *router's* view with its own code, so a bug in ironbgp's prefix,
 //! `AS_PATH` or community handling cannot sit on both sides of a comparison.
 //! It talks to the daemon only through `ironbgp-client`, as a controller
 //! does. [`Family`] and [`Prefix`] are minimal value types for prefixes of

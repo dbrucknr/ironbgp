@@ -15,7 +15,7 @@ directional.
   one-octet lengths would wrap. An over-long NOTIFICATION is cut to fit
   (RFC 8654 §5). OPEN and KEEPALIVE over 4096 octets are refused on receipt.
 
-**Breaking, `pathvector-session`:** `BgpCodec::set_extended_message` is replaced
+**Breaking, `ironbgp-session`:** `BgpCodec::set_extended_message` is replaced
 by `set_receive_limit` and `set_send_limit`, and `BgpReader::set_extended_message`
 by `set_receive_limit`; `BgpWriter` gains `set_send_limit`. New:
 `MessageSizeLimit`, `EncodeError`, `BgpMessage::encode_within`.

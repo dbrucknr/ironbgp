@@ -152,7 +152,7 @@ impl Community {
     /// This is range membership, not recognition. The IANA "BGP Well-known
     /// Communities" registry lists unassigned values in this range, and
     /// assigned ones (for example `GRACEFUL_SHUTDOWN`, `NOPEER`) that
-    /// pathvector gives no special treatment. Only the named constants on
+    /// ironbgp gives no special treatment. Only the named constants on
     /// this type have behavior elsewhere in the workspace. The other
     /// reserved range, `0x0000xxxx`, is not included.
     ///

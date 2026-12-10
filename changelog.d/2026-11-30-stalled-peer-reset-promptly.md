@@ -1,4 +1,4 @@
-## 2026-11-30 (pathvectord: a peer whose outbound channel overflows is reset at once — related to issue #281)
+## 2026-11-30 (ironbgpd: a peer whose outbound channel overflows is reset at once — related to issue #281)
 
 An UPDATE that does not fit a peer's outbound channel is dropped and the peer is
 marked stalled, to be reset so that it is sent the table again. Only the event
@@ -19,7 +19,7 @@ channel holds now resets the peer straight away instead of leaving it with part
 of the table. Issue #281 covers that overflow, including a table too large to be
 dumped again; this change does not fix it.
 
-The recovery deadline and what to watch are in `pathvectord/README.md`,
+The recovery deadline and what to watch are in `ironbgpd/README.md`,
 "Outbound queue overflow and recovery".
 
 Tests: `daemon::stalled_peer_tests` drives the gRPC API with two real sessions,

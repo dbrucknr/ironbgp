@@ -1,4 +1,4 @@
-## 2026-12-05 (pathvector-rib, pathvectord: a route repeated by its peer in a later second is not advertised again)
+## 2026-12-05 (ironbgp-rib, ironbgpd: a route repeated by its peer in a later second is not advertised again)
 
 When a peer sent a route again with the same attributes, the daemon
 re-advertised it to every other peer if the repeat arrived in a later

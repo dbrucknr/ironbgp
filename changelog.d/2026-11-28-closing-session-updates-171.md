@@ -1,4 +1,4 @@
-## 2026-11-28 (pathvectord: nothing more is accepted from a session the daemon is ending — issue #171)
+## 2026-11-28 (ironbgpd: nothing more is accepted from a session the daemon is ending — issue #171)
 
 After an UPDATE exceeded a peer's prefix limit, the daemon sent the Cease but kept the peer
 registered until its `Terminated` event. UPDATEs the session had already queued still changed the

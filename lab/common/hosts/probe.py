@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sequence-numbered UDP probe stream for the pathvector lab.
+"""Sequence-numbered UDP probe stream for the ironbgp lab.
 
     probe.py send --rate 50 --port 9000 DST [DST ...]
     probe.py sink --port 9000 --tcp-port 9001

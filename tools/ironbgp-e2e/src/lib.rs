@@ -1,4 +1,4 @@
-//! Test harness for pathvector end-to-end tests.
+//! Test harness for ironbgp end-to-end tests.
 //!
 //! Each test creates a [`Harness`], which:
 //!
@@ -5869,7 +5869,7 @@ impl BirdHarness {
     /// e2e-images`), or the BGP session does not reach `Established` within 30 s.
     pub async fn with_routes(routes: &[&str]) -> Self {
         Self::with_bird_config(
-            |pv_ip| write_bird_config(routes, pv_ip),
+            |ironbgp_ip| write_bird_config(routes, ironbgp_ip),
             write_daemon_config_bird,
         )
         .await
@@ -5904,11 +5904,11 @@ impl BirdHarness {
         // non-overlapping subnets (Docker rejects duplicate subnets).
         let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::INTEROP);
         let bird_ip_str = bird_ip(network.subnet());
-        let pv_ip_str = bird_ironbgpd_ip(network.subnet());
+        let ironbgp_ip_str = bird_ironbgpd_ip(network.subnet());
 
         // Write BIRD config — ironbgpd's IP is known (fixed) before either
-        // container starts, so we can set `neighbor <pv_ip>` now.
-        let bird_config = bird_config(&pv_ip_str);
+        // container starts, so we can set `neighbor <ironbgp_ip>` now.
+        let bird_config = bird_config(&ironbgp_ip_str);
         let bird_config_path = bird_config.path().to_str().unwrap().to_owned();
 
         // Start BIRD with its fixed IP and the config mounted.
@@ -5928,7 +5928,7 @@ impl BirdHarness {
         wait_container_healthy(&bird.0, Duration::from_secs(30));
 
         // Write ironbgpd config referencing BIRD's per-test IP.
-        // bgp_id = pv_ip so the eBGP NEXT_HOP is directly reachable from BIRD.
+        // bgp_id = ironbgp_ip so the eBGP NEXT_HOP is directly reachable from BIRD.
         let ironbgpd_config = daemon_config(&[(bird_ip_str.parse().unwrap(), 65001)]);
         let ironbgpd_config_path = ironbgpd_config.path().to_str().unwrap().to_owned();
 
@@ -5937,7 +5937,7 @@ impl BirdHarness {
             &format!("ironbgpd-bird-{test_id}"),
             IRONBGPD_IMAGE,
             &network_name,
-            Some(&pv_ip_str),
+            Some(&ironbgp_ip_str),
             false,
             &ironbgpd_config_path,
             "/etc/ironbgpd.toml",
@@ -5962,7 +5962,7 @@ impl BirdHarness {
             client,
             bird_id: container_id,
             bird_ip,
-            ironbgpd_ip: pv_ip_str.parse().unwrap(),
+            ironbgpd_ip: ironbgp_ip_str.parse().unwrap(),
             _network: network,
         }
     }
@@ -6417,9 +6417,9 @@ impl FrrHarness {
 
         let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::INTEROP);
         let frr_ip_str = frr_peer_ip(network.subnet());
-        let pv_ip_str = frr_ironbgpd_ip(network.subnet());
+        let ironbgp_ip_str = frr_ironbgpd_ip(network.subnet());
 
-        let frr_config = write_frr_config_gr_notification(routes, &pv_ip_str, restart_secs);
+        let frr_config = write_frr_config_gr_notification(routes, &ironbgp_ip_str, restart_secs);
         let frr_config_path = frr_config.path().to_str().unwrap().to_owned();
 
         let frr = docker_start_with_caps(
@@ -6447,7 +6447,7 @@ impl FrrHarness {
             &format!("ironbgpd-frr-rfc8538-{test_id}"),
             IRONBGPD_IMAGE,
             &network_name,
-            Some(&pv_ip_str),
+            Some(&ironbgp_ip_str),
             false,
             &ironbgpd_config_path,
             "/etc/ironbgpd.toml",
@@ -6464,7 +6464,7 @@ impl FrrHarness {
             .expect("BGP session with FRR (RFC 8538) did not reach Established within 30 s");
 
         let frr_container_id = frr.0.clone();
-        let pv_container_id = ironbgpd.0.clone();
+        let ironbgp_container_id = ironbgpd.0.clone();
         FrrHarness {
             _frr: frr,
             _ironbgpd: ironbgpd,
@@ -6472,9 +6472,9 @@ impl FrrHarness {
             _ironbgpd_config: ironbgpd_config,
             client,
             frr_id: frr_container_id,
-            ironbgpd_id: pv_container_id,
+            ironbgpd_id: ironbgp_container_id,
             frr_ip,
-            ironbgpd_ip: pv_ip_str.parse().unwrap(),
+            ironbgpd_ip: ironbgp_ip_str.parse().unwrap(),
             _network: network,
         }
     }
@@ -6497,9 +6497,9 @@ impl FrrHarness {
 
         let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::INTEROP);
         let frr_ip_str = frr_peer_ip(network.subnet());
-        let pv_ip_str = frr_ironbgpd_ip(network.subnet());
+        let ironbgp_ip_str = frr_ironbgpd_ip(network.subnet());
 
-        let frr_config = write_frr_config_gr(&pv_ip_str);
+        let frr_config = write_frr_config_gr(&ironbgp_ip_str);
         let frr_config_path = frr_config.path().to_str().unwrap().to_owned();
 
         let frr = docker_start_with_caps(
@@ -6527,7 +6527,7 @@ impl FrrHarness {
             &format!("ironbgpd-frr-gr-{test_id}"),
             IRONBGPD_IMAGE,
             &network_name,
-            Some(&pv_ip_str),
+            Some(&ironbgp_ip_str),
             false,
             &ironbgpd_config_path,
             "/etc/ironbgpd.toml",
@@ -6544,7 +6544,7 @@ impl FrrHarness {
             .expect("BGP session with FRR (GR restarting) did not reach Established within 30 s");
 
         let frr_container_id = frr.0.clone();
-        let pv_container_id = ironbgpd.0.clone();
+        let ironbgp_container_id = ironbgpd.0.clone();
         FrrHarness {
             _frr: frr,
             _ironbgpd: ironbgpd,
@@ -6552,9 +6552,9 @@ impl FrrHarness {
             _ironbgpd_config: ironbgpd_config,
             client,
             frr_id: frr_container_id,
-            ironbgpd_id: pv_container_id,
+            ironbgpd_id: ironbgp_container_id,
             frr_ip,
-            ironbgpd_ip: pv_ip_str.parse().unwrap(),
+            ironbgpd_ip: ironbgp_ip_str.parse().unwrap(),
             _network: network,
         }
     }
@@ -6575,9 +6575,9 @@ impl FrrHarness {
 
         let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::INTEROP);
         let frr_ip_str = frr_peer_ip(network.subnet());
-        let pv_ip_str = frr_ironbgpd_ip(network.subnet());
+        let ironbgp_ip_str = frr_ironbgpd_ip(network.subnet());
 
-        let frr_config = write_frr_config(routes, &pv_ip_str);
+        let frr_config = write_frr_config(routes, &ironbgp_ip_str);
         let frr_config_path = frr_config.path().to_str().unwrap().to_owned();
 
         let frr = docker_start_with_caps(
@@ -6602,7 +6602,7 @@ impl FrrHarness {
             &format!("ironbgpd-frr-{test_id}"),
             IRONBGPD_IMAGE,
             &network_name,
-            Some(&pv_ip_str),
+            Some(&ironbgp_ip_str),
             false,
             &ironbgpd_config_path,
             "/etc/ironbgpd.toml",
@@ -6619,7 +6619,7 @@ impl FrrHarness {
             .expect("BGP session with FRR did not reach Established within 30 s");
 
         let frr_container_id = frr.0.clone();
-        let pv_container_id = ironbgpd.0.clone();
+        let ironbgp_container_id = ironbgpd.0.clone();
         FrrHarness {
             _frr: frr,
             _ironbgpd: ironbgpd,
@@ -6627,9 +6627,9 @@ impl FrrHarness {
             _ironbgpd_config: ironbgpd_config,
             client,
             frr_id: frr_container_id,
-            ironbgpd_id: pv_container_id,
+            ironbgpd_id: ironbgp_container_id,
             frr_ip,
-            ironbgpd_ip: pv_ip_str.parse().unwrap(),
+            ironbgpd_ip: ironbgp_ip_str.parse().unwrap(),
             _network: network,
         }
     }
@@ -6909,11 +6909,11 @@ impl ConfederationHarness {
 
         let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::CONFEDERATION);
         let frr_ip_str = confederation_frr_ip(network.subnet());
-        let pv_ip_str = confederation_ironbgpd_ip(network.subnet());
+        let ironbgp_ip_str = confederation_ironbgpd_ip(network.subnet());
         let external_ip_str = confederation_external_ip(network.subnet());
 
         // ── FRR (fellow Member-AS) ────────────────────────────────────────
-        let frr_config = write_frr_config_confederation(&pv_ip_str);
+        let frr_config = write_frr_config_confederation(&ironbgp_ip_str);
         let frr_config_path = frr_config.path().to_str().unwrap().to_owned();
 
         let frr = docker_start_with_caps(
@@ -6957,7 +6957,7 @@ impl ConfederationHarness {
             &format!("ironbgpd-confederation-{test_id}"),
             IRONBGPD_IMAGE,
             &network_name,
-            Some(&pv_ip_str),
+            Some(&ironbgp_ip_str),
             false,
             &ironbgpd_config_path,
             "/etc/ironbgpd.toml",

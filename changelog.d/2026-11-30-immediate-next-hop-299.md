@@ -16,7 +16,7 @@ Behaviour changes on Linux:
   routing change makes it best.
 - A route that cannot be installed leaves no BGP route for its prefix. It stays
   advertised ([#317](https://github.com/dbrucknr/ironbgp/issues/317), open), is counted in the new
-  `pathvectord_bgp_fib_routes_uninstalled` gauge, and is retried when the resolving table
+  `ironbgpd_bgp_fib_routes_uninstalled` gauge, and is retried when the resolving table
   changes.
 
 Not covered: next hops behind routes that use nexthop objects ([#186](https://github.com/dbrucknr/ironbgp/issues/186)), link-local next
@@ -28,12 +28,12 @@ what an originated route's next hop means ([#280](https://github.com/dbrucknr/ir
 
 **Upgrade action needed:** routes left by an earlier version are not on record, so they stay
 and block installation of their prefixes. Remove them before starting this version (see
-`pathvectord/README.md`, "Routes the daemon did not add").
+`ironbgpd/README.md`, "Routes the daemon did not add").
 
 It used to replace a static, IGP or other speaker's route with the same prefix, table and
 metric, delete it on withdrawal, and remove every `proto bgp` route at startup. It now does
 none of these. A blocked route is not installed, stays advertised ([#317](https://github.com/dbrucknr/ironbgp/issues/317)), is counted in
-`pathvectord_bgp_fib_routes_blocked` and installs once the other route has gone. What is the
+`ironbgpd_bgp_fib_routes_blocked` and installs once the other route has gone. What is the
 daemon's own is recorded in `[daemon] fib_journal` (default `<config file>.fib-journal`),
 which should be writable (issue #61). A route of its own that it cannot delete stays on
 record and is retried, including both routes of a replacement that failed halfway.
@@ -48,7 +48,7 @@ file's directory is read-only. Set `fib_journal` to a writable path, or the new
 No kernel route is changed unless the change is first synced to the journal. If it stops
 being writable while running, the kernel table is left as it is (withdrawals included),
 `/readyz` fails with `kernel_fib_journal_unwritable`,
-`pathvectord_bgp_fib_journal_failing` is 1, and the daemon rewrites the journal on a backoff
+`ironbgpd_bgp_fib_journal_failing` is 1, and the daemon rewrites the journal on a backoff
 and then applies what waited.
 
 A route covering its own next hop that only a default route resolves is not selected; the

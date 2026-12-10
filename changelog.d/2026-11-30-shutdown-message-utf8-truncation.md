@@ -1,4 +1,4 @@
-## 2026-11-30 (pathvector-session: shutdown message truncation keeps valid UTF-8)
+## 2026-11-30 (ironbgp-session: shutdown message truncation keeps valid UTF-8)
 
 `encode_shutdown_message` cut a long `shutdown_message` at exactly 128 octets,
 even in the middle of a multi-byte character, so the Shutdown Communication

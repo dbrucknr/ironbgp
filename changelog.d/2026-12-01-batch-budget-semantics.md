@@ -1,4 +1,4 @@
-## 2026-12-01 (pathvectord: MAX_BATCH_HOLD documented as a coalescing budget; batch boundaries tested)
+## 2026-12-01 (ironbgpd: MAX_BATCH_HOLD documented as a coalescing budget; batch boundaries tested)
 
 Review of #324. `MAX_BATCH_HOLD` limits how long a batch keeps taking
 further queued events, not how long the write lock is held: the batch's

@@ -6,21 +6,21 @@ global:
   scrape_timeout: 900ms
   evaluation_interval: 1s
   external_labels:
-    lab: pv-xrd
+    lab: ironbgp-xrd
 
 scrape_configs:
   - job_name: ironbgpd
     static_configs:
-      - targets: ["clab-pv-xrd-bulk:9179"]
+      - targets: ["clab-ironbgp-xrd-bulk:9179"]
         labels: {node: bulk}
-      - targets: ["clab-pv-xrd-urgent:9179"]
+      - targets: ["clab-ironbgp-xrd-urgent:9179"]
         labels: {node: urgent}
 
   - job_name: procmon
     static_configs:
-      - targets: ["clab-pv-xrd-bulk:9101"]
+      - targets: ["clab-ironbgp-xrd-bulk:9101"]
         labels: {node: bulk}
-      - targets: ["clab-pv-xrd-urgent:9101"]
+      - targets: ["clab-ironbgp-xrd-urgent:9101"]
         labels: {node: urgent}
 
   - job_name: prometheus

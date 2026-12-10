@@ -1,4 +1,4 @@
-## 2026-12-01 (pathvector-rib: best-path documentation cites the clauses it implements)
+## 2026-12-01 (ironbgp-rib: best-path documentation cites the clauses it implements)
 
 Documentation only; selection is unchanged.
 

@@ -1,23 +1,23 @@
 # Welcome
 
-This is the handbook for [pathvector](https://github.com/dbrucknr/ironbgp),
+This is the handbook for [ironbgp](https://github.com/dbrucknr/ironbgp),
 a BGP implementation in Rust. It is written for two kinds of reader: someone
-new to routing who wants to understand what pathvector does, and someone who
-works with BGP or on pathvector and needs a command, an API call or an RFC
+new to routing who wants to understand what ironbgp does, and someone who
+works with BGP or on ironbgp and needs a command, an API call or an RFC
 clause. The documents in the repository stay authoritative; this book links to
 them, and the pages marked *rendered* are built from them each time the book is
 built.
 
 ## Two ways in
 
-**New to pathvector?** Take [Learn pathvector: a guided
+**New to ironbgp?** Take [Learn ironbgp: a guided
 course](learn/index.md). Eleven short chapters, each with exercises, lead from
-"what is BGP?" to running pathvector against a router. It has an operator
-route (to run pathvector) and a contributor route (to change it), and assumes
+"what is BGP?" to running ironbgp against a router. It has an operator
+route (to run ironbgp) and a contributor route (to change it), and assumes
 no networking background.
 
 **New to routing?** Start with
-[What pathvector does, in plain language](start/index.md). It assumes no
+[What ironbgp does, in plain language](start/index.md). It assumes no
 networking background. Then read the [BGP chapter](bgp/index.md) and
 [A route's lifecycle](how/route-lifecycle.md). Unfamiliar words link to the
 [glossary](glossary.md).
@@ -29,9 +29,9 @@ networking background. Then read the [BGP chapter](bgp/index.md) and
 | A command | [Command cheat sheet](commands/index.md) |
 | The gRPC API | [Management API reference](gen/api.md) (rendered) and [worked examples](dev/api.md) |
 | RFC compliance, clause by clause | [RFC compliance](gen/rfc/index.md) (rendered) |
-| Configuration and operations | [Deploying pathvector](deploy/index.md) |
+| Configuration and operations | [Deploying ironbgp](deploy/index.md) |
 | Measured performance | [Performance and comparisons](performance/index.md) |
-| How the crates fit together | [How pathvector works](how/index.md) |
+| How the crates fit together | [How ironbgp works](how/index.md) |
 
 Every chapter opens with a **You'll need to know** line listing what to read
 first. Pages that are still outlines say so at the top.

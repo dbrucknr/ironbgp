@@ -142,7 +142,7 @@ impl RouterKind {
 #[derive(Args, Clone)]
 struct Common {
     /// The ironbgpd image to test, uniquely tagged (see the Justfile).
-    #[arg(long, env = "PV_LAB_SPEAKER_IMAGE")]
+    #[arg(long, env = "IRONBGP_LAB_SPEAKER_IMAGE")]
     speaker_image: String,
     /// The receiving router.
     #[arg(long, value_enum, default_value = "frr")]
@@ -152,13 +152,13 @@ struct Common {
     lab_dir: Option<PathBuf>,
     /// The router image, when the topology's default is not wanted (cEOS:
     /// the tag of your imported image).
-    #[arg(long, env = "PV_LAB_ROUTER_IMAGE")]
+    #[arg(long, env = "IRONBGP_LAB_ROUTER_IMAGE")]
     router_image: Option<String>,
     /// Seconds to wait for the router to report the session Established.
     #[arg(long)]
     session_timeout: Option<f64>,
     /// Where run directories are created; must be outside the repository.
-    #[arg(long, env = "PV_LAB_OUT")]
+    #[arg(long, env = "IRONBGP_LAB_OUT")]
     out: Option<PathBuf>,
     /// Block-and-unblock cycles per family.
     #[arg(long, default_value_t = 1)]
@@ -277,7 +277,7 @@ async fn one_run(
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|e| format!("clock before the epoch: {e}"))?
         .as_secs();
-    let name = format!("pvl-{stamp}-{}{tag}", std::process::id());
+    let name = format!("ironbgp-lab-{stamp}-{}{tag}", std::process::id());
     let out = common
         .out
         .clone()
@@ -300,9 +300,9 @@ async fn one_run(
     }
 
     let mut env = vec![
-        ("PV_LAB_NAME".to_owned(), name.clone()),
+        ("IRONBGP_LAB_NAME".to_owned(), name.clone()),
         (
-            "PV_LAB_SPEAKER_IMAGE".to_owned(),
+            "IRONBGP_LAB_SPEAKER_IMAGE".to_owned(),
             common.speaker_image.clone(),
         ),
         (
@@ -317,10 +317,10 @@ async fn one_run(
                 lab_dir.display()
             ));
         }
-        env.push(("PV_LAB_ROUTER_CONF".to_owned(), conf.to_owned()));
+        env.push(("IRONBGP_LAB_ROUTER_CONF".to_owned(), conf.to_owned()));
     }
     if let Some(image) = &common.router_image {
-        env.push(("PV_LAB_ROUTER_IMAGE".to_owned(), image.clone()));
+        env.push(("IRONBGP_LAB_ROUTER_IMAGE".to_owned(), image.clone()));
     }
     let mut params = Params {
         cycles: common.cycles,

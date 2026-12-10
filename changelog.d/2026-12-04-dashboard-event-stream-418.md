@@ -1,4 +1,4 @@
-## 2026-12-04 (pathvector: the dashboard exits on `q` and redraws at most 30 times a second — issue #418)
+## 2026-12-04 (ironbgp: the dashboard exits on `q` and redraws at most 30 times a second — issue #418)
 
 After `q` the dashboard restored the terminal but the process ran on until a
 key and Enter were typed. The keyboard was read on a `spawn_blocking` thread
@@ -16,7 +16,7 @@ after an idle spell is drawn at once. Routes are kept in a map keyed by
 prefix, listed IPv4 before IPv6, each by numeric address and then length, and
 only the rows that fit are built.
 
-`pathvector-client`'s `test-util` feature gains `test_server`, a management
+`ironbgp-client`'s `test-util` feature gains `test_server`, a management
 server whose watch streams stay open and empty.
 
 Tests: an integration test runs the dashboard in a pseudo-terminal against

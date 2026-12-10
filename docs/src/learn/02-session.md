@@ -6,7 +6,7 @@
 **TL;DR**
 
 - A session is a phone call: dial, say hello (OPEN), confirm (KEEPALIVE), then talk until someone hangs up.
-- pathvector's state machine is pure code with no sockets or clocks; a transport task feeds it events and carries out what it returns.
+- ironbgp's state machine is pure code with no sockets or clocks; a transport task feeds it events and carries out what it returns.
 - A call ends politely (a NOTIFICATION saying why) or because the line goes dead (TCP failure or the hold timer); either way the routes heard on it are forgotten unless Graceful Restart says otherwise.
 
 **What you'll be able to do after this**
@@ -54,7 +54,7 @@ Estab.  │◀════════ UPDATEs, KEEPALIVEs every 30 s ═══�
 
 The rules for each step are a [finite state machine (FSM)](../glossary.md#finite-state-machine-fsm):
 a fixed set of states, and for each state, what each event does. RFC 4271 §8
-defines six states. pathvector has the same six, in `enum State` in
+defines six states. ironbgp has the same six, in `enum State` in
 [`crates/ironbgp-session/src/fsm/mod.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgp-session/src/fsm/mod.rs):
 
 ```text
@@ -201,7 +201,7 @@ IPv4 unicast is negotiated with it (`fn negotiates_ipv4_unicast` in `capabilitie
 
 ## "Still there?": the timers
 
-| Timer | Value in pathvector | What it does |
+| Timer | Value in ironbgp | What it does |
 |---|---|---|
 | Hold timer | The smaller of the two proposals, or 0 if either proposed 0 (end of `fn validate_open`). Our proposal is `hold_time`, default 90 s (`fn default_hold_time` in `crates/ironbgpd/src/config.rs`) | If nothing arrives for this long, send NOTIFICATION code 4, Hold Timer Expired, and hang up |
 | Keepalive timer | A third of the hold time (`fn keepalive_interval`), as RFC 4271 §4.4 suggests | Send a KEEPALIVE |
@@ -228,7 +228,7 @@ the timer from postponing expiry forever.
 ## Hanging up: NOTIFICATION
 
 A NOTIFICATION carries an error code, a subcode and optional data, and the
-connection closes right after it (RFC 4271 §4.5). pathvector's codes are
+connection closes right after it (RFC 4271 §4.5). ironbgp's codes are
 `enum NotificationError` in
 [`crates/ironbgp-session/src/message/notification.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgp-session/src/message/notification.rs)
 (`fn as_codes` gives the numbers):
@@ -270,7 +270,7 @@ Who hung up matters later, for Graceful Restart. The transport records it as
 There is also a deliberate *silent* hang-up: `FsmInput::CloseWithoutNotification`
 closes TCP with no NOTIFICATION at all. RFC 4724 §4 has a Graceful Restart
 peer flush our routes on any NOTIFICATION but keep them when the line
-goes dead, so for a planned restart this is how pathvector asks the peer to
+goes dead, so for a planned restart this is how ironbgp asks the peer to
 hold its routes (`fn stop_for_restart`, `SessionCommand::StopForRestart`).
 Chapter 7 covers it.
 
@@ -288,7 +288,7 @@ capability.
 If both speakers dial each other at the same moment, two TCP connections
 form, and only one may survive. RFC 4271 §6.8: keep the connection "initiated
 by the BGP speaker with the higher-valued BGP Identifier"; RFC 6286 §2.3 adds
-that equal identifiers are broken by the larger AS number. pathvector's rule is
+that equal identifiers are broken by the larger AS number. ironbgp's rule is
 `fn candidate_wins_collision` in `transport/mod.rs`, which compares
 `(identifier, AS)` pairs. The loser is closed with Cease subcode 7.
 
@@ -386,7 +386,7 @@ This needs the [containerlab tutorial](../tutorials/containerlab/index.md)
 lab deployed (section 3 of the tutorial).
 
 ```console
-$ docker exec clab-pv-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2"
+$ docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2"
 ```
 
 **Predict** before running it: ironbgpd proposes the default hold time and

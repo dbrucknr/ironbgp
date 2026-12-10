@@ -1,4 +1,4 @@
-## 2026-12-05 (pathvector-session, pathvectord: a retired session's NOTIFICATION survives a peer that keeps sending — #344, ADR-058)
+## 2026-12-05 (ironbgp-session, ironbgpd: a retired session's NOTIFICATION survives a peer that keeps sending — #344, ADR-058)
 
 PR #446 stopped an in-session close from resetting the connection, but
 retirement (peer removal, configuration change, daemon shutdown) still
@@ -16,7 +16,7 @@ written. Its connection now goes to a `CloseDrains`
 until the close deadline (`CLOSE_FLUSH_TIMEOUT` from the close, writing
 included). An expiry is logged ("close drain expired, NOTIFICATION
 delivery not confirmed") and counted in
-`pathvector_session_close_drain_expired_total{peer}`. The daemon shares
+`ironbgp_session_close_drain_expired_total{peer}`. The daemon shares
 one `CloseDrains` among its sessions, so a removed peer's drain stays
 tracked. Shutdown waits for all drains at once, within the existing
 sessions' budget, and reports those still running as

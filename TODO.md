@@ -2287,7 +2287,7 @@ Tested via `test_on_fib_change_withdraws_when_next_hop_goes_down`,
 **Remaining seams** — `ironbgpd` still depends concretely on `AdjRibIn`, `AdjRibOut`,
 and `Policy<Route<Ipv4Addr>>` at the `DaemonState` level. Full inversion (allowing
 third-party RIB or policy implementations) would require `impl RibStore` + `impl PolicyEngine`
-traits in a new thin `pathvector-core` crate, or accepting upward dependency in
+traits in a new thin `ironbgp-core` crate, or accepting upward dependency in
 `ironbgp-rib`/`ironbgp-policy`. Deferred until the embedding use-case becomes concrete.
 
 ### Multi-path (ECMP)
@@ -2449,7 +2449,7 @@ What remains as optional future work:
   - `AddPeerRequest` and the sidecar do not carry `ebgp_multihop` or `ttl_security_hops`, so a dynamic peer gets the defaults (TTL 1 for eBGP, no GTSM). Add both when a dynamic multihop or GTSM peer is needed
   - On a connection the peer opens, GTSM starts when the session takes the connection: the handshake and anything before it are not checked. `TCP_SAVE_SYN` on the listener would let the session check the SYN's TTL after `accept()`; a minimum on the listening socket would work when every peer of the family uses GTSM with the same hops
   - No connected check for single-hop eBGP: TTL 1 alone makes a farther peer fail, without a log line that says why
-- Metric for unauthenticated MD5 connects — under `tcp_md5_enforcement = "best-effort"` an unenforced connect is logged (`warn!`) and returned as `Md5Protection::Unenforced`, but not counted; a `ironbgpd_bgp_tcp_md5_unenforced_total{peer,reason}` counter would make it alertable (issue #58 follow-up)
+- Metric for unauthenticated MD5 connects — under `tcp_md5_enforcement = "best-effort"` an unenforced connect is logged (`warn!`) and returned as `Md5Protection::Unenforced`, but not counted; an `ironbgpd_bgp_tcp_md5_unenforced_total{peer,reason}` counter would make it alertable (issue #58 follow-up)
 
 RFC 8538 (2026-06-24), RFC 4724 Phase 1+2 (2026-06-22), RFC 7313 (2026-06-18), RFC 9003
 (2026-06-18), per-peer hold timer (2026-06-18), outbound ROUTE-REFRESH trigger

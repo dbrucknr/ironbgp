@@ -1,4 +1,4 @@
-## 2026-11-28 (pathvectord: the UPDATE that exceeds the prefix limit no longer leaves routes behind)
+## 2026-11-28 (ironbgpd: the UPDATE that exceeds the prefix limit no longer leaves routes behind)
 
 The daemon sent the maximum-prefix Cease before the FIB was programmed or anything was propagated,
 and teardown withdraws only what is still in the Loc-RIB. A prefix that the exceeding UPDATE also
@@ -24,7 +24,7 @@ both speakers retain routes (RFC 8538 §4). The peer's bit now counts even when 
 0. Without the bit the NOTIFICATION is unchanged, and either form keeps the session down in the same
 way. Operator stop and peer removal still send a plain Cease (issue #217).
 
-`pathvector-session` adds `NotificationMessage::into_hard_reset`.
+`ironbgp-session` adds `NotificationMessage::into_hard_reset`.
 
 Tests: `max_prefix_hard_reset_tests`, the Hard Reset cases in `session_restart_tests`,
 `max_prefix_teardown_tests` (IPv4, IPv6, blackholes, other peers, and

@@ -1,4 +1,4 @@
-## 2026-12-01 (pathvectord: build route events only when someone is watching)
+## 2026-12-01 (ironbgpd: build route events only when someone is watching)
 
 Every Loc-RIB change converted the new best route to its protobuf form and
 sent it on the `watch_routes` broadcast channel, under the state write lock,

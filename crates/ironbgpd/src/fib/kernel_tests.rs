@@ -33,7 +33,7 @@ const SLOT: InstallSlot = InstallSlot {
 
 const TABLE: u32 = 254;
 const METRIC: u32 = 20;
-const LINK: &str = "pvtest266";
+const LINK: &str = "ironbgptest266";
 
 fn ip(args: &[&str]) -> String {
     let out = Command::new("ip").args(args).output().expect("run ip");
@@ -51,7 +51,7 @@ fn setup() {
     for line in ip(&["-o", "link", "show", "up"]).lines() {
         let name = line.split(": ").nth(1).unwrap_or_default();
         assert!(
-            name == "lo" || name.starts_with("pvtest"),
+            name == "lo" || name.starts_with("ironbgptest"),
             "refusing to modify routes: interface {name:?} is up; run in a \
              disposable network namespace"
         );

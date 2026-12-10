@@ -1,4 +1,4 @@
-## 2026-11-30 (pathvectord: a peer is no longer sent its own address as the next hop of an originated route)
+## 2026-11-30 (ironbgpd: a peer is no longer sent its own address as the next hop of an originated route)
 
 RFC 4271 §5.1.3: "A route originated by a BGP speaker SHALL NOT be advertised to
 a peer using an address of that peer as NEXT_HOP." There was no such check, for

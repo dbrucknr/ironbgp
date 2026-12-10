@@ -1,4 +1,4 @@
-## 2026-12-01 (pathvector-rib: an unknown IGP cost skips step (e) for every contender, not pairwise — issue #72)
+## 2026-12-01 (ironbgp-rib: an unknown IGP cost skips step (e) for every contender, not pairwise — issue #72)
 
 Behaviour change, RFC 4271 §9.1.2.2 (e): "If the NEXT_HOP hop for a route is
 reachable, but no cost can be determined, then this step should be skipped

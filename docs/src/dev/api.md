@@ -35,7 +35,7 @@ is `cargo run -q -p ironbgp --`. `grpcurl` needs the schema, because
 reflection is off:
 
 ```sh
-pvgrpc() { grpcurl -plaintext -import-path proto -proto ironbgp/v1/management.proto "$@"; }
+ironbgp_grpc() { grpcurl -plaintext -import-path proto -proto ironbgp/v1/management.proto "$@"; }
 ```
 
 **1. Originate the route.** `198.51.100.7/32`, next hop `192.0.2.254`, tagged
@@ -46,7 +46,7 @@ ironbgp route originate 198.51.100.7/32 --next-hop 192.0.2.254 --community 64496
 ```
 
 ```sh
-pvgrpc -d '{"prefix": "198.51.100.7/32", "next_hop": "192.0.2.254", "communities": [4226810522]}' \
+ironbgp_grpc -d '{"prefix": "198.51.100.7/32", "next_hop": "192.0.2.254", "communities": [4226810522]}' \
   127.0.0.1:50051 ironbgp.v1.OriginationService/OriginateRoute
 ```
 
@@ -67,7 +67,7 @@ ironbgp route best 198.51.100.7/32
 ```
 
 ```sh
-pvgrpc -d '{"prefix": "198.51.100.7/32"}' 127.0.0.1:50051 ironbgp.v1.RibService/GetBestRoute
+ironbgp_grpc -d '{"prefix": "198.51.100.7/32"}' 127.0.0.1:50051 ironbgp.v1.RibService/GetBestRoute
 ```
 
 Originated routes show the peer `local`. A learned route for the same prefix
@@ -80,7 +80,7 @@ ironbgp watch routes
 ```
 
 ```sh
-pvgrpc 127.0.0.1:50051 ironbgp.v1.RibService/WatchRoutes
+ironbgp_grpc 127.0.0.1:50051 ironbgp.v1.RibService/WatchRoutes
 ```
 
 The stream sends the current table, an `END_INITIAL` marker, then each change.
@@ -95,7 +95,7 @@ ironbgp route withdraw 198.51.100.7/32
 ```
 
 ```sh
-pvgrpc -d '{"prefix": "198.51.100.7/32"}' \
+ironbgp_grpc -d '{"prefix": "198.51.100.7/32"}' \
   127.0.0.1:50051 ironbgp.v1.OriginationService/WithdrawOriginatedRoute
 ```
 

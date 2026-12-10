@@ -1,4 +1,4 @@
-## 2026-12-02 (pathvectord: the whole configuration is validated before anything starts, and `pathvectord check` — issue #234)
+## 2026-12-02 (ironbgpd: the whole configuration is validated before anything starts, and `ironbgpd check` — issue #234)
 
 A configuration got no comprehensive check before the daemon bound sockets and spawned
 sessions. Two peers with one address started two sessions over shared per-peer state;
@@ -12,11 +12,11 @@ returns every problem together. The sidecar's peers are merged in first, so the 
 run, and an error on a saved peer names the sidecar. `AddPeer` runs the same per-peer
 rules, so a peer cannot be added that the file would be refused for.
 
-`pathvectord check <config>` runs exactly that, changes nothing (the sidecar's
-permissions included), and exits 0 or 1. `pathvectord <config>` runs it as its first
+`ironbgpd check <config>` runs exactly that, changes nothing (the sidecar's
+permissions included), and exits 0 or 1. `ironbgpd <config>` runs it as its first
 step and prints the same message.
 
-Refused (RFC clauses in `pathvectord/README.md`, "Checking a configuration"): AS 0
+Refused (RFC clauses in `ironbgpd/README.md`, "Checking a configuration"): AS 0
 (RFC 7607) and AS_TRANS (RFC 6793) as any identity; BGP Identifier 0.0.0.0 (RFC 6286
 §2.1); hold time 1 or 2 (RFC 4271 §4.2); `connect_retry_time = 0`; a repeated peer
 address; an address no peer can have; peer `port = 0`; `role` on an iBGP peer

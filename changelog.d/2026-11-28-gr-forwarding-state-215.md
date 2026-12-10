@@ -1,4 +1,4 @@
-## 2026-11-28 (pathvectord: remove stale routes the new session does not preserve — issue #215)
+## 2026-11-28 (ironbgpd: remove stale routes the new session does not preserve — issue #215)
 
 Issue [#215](https://github.com/dbrucknr/ironbgp/issues/215). RFC 4724 §4.2: once the session is
 re-established, if the Forwarding State bit for an address family is not set in the newly received

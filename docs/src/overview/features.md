@@ -1,10 +1,10 @@
-# What pathvector is for
+# What ironbgp is for
 
 > **You'll need to know:** [Start here](../start/index.md); the
 > [glossary](../glossary.md) for [BGP](../glossary.md#bgp),
 > [BMP](../glossary.md#bmp) and [RPKI](../glossary.md#rpki).
 
-**In short.** pathvector is a BGP implementation in Rust, under active
+**In short.** ironbgp is a BGP implementation in Rust, under active
 development. You can run it as a daemon (`ironbgpd`) or link its crates into
 your own program. The first deployment it is being prepared for is
 route origination: a controller asks it to announce routes to a router. It is
@@ -16,7 +16,7 @@ says what has and has not been shown.
 | Use | What you run | Read |
 |---|---|---|
 | **Route origination**: a controller adds and removes routes, ironbgpd announces them | `ironbgpd` and its gRPC API | [Start here](../start/index.md), [Management API](../dev/api.md), [ROUTE_ORIGINATION_PROFILE.md](https://github.com/dbrucknr/ironbgp/blob/main/ROUTE_ORIGINATION_PROFILE.md) |
-| **BGP daemon** on a Linux server: peer with routers, choose best paths, install them in the kernel | `ironbgpd` | [Deploying pathvector](../deploy/index.md) |
+| **BGP daemon** on a Linux server: peer with routers, choose best paths, install them in the kernel | `ironbgpd` | [Deploying ironbgp](../deploy/index.md) |
 | **Embedded BGP speaker**, for example a load balancer announcing service addresses | `ironbgp-session` and `ironbgp-types` as libraries | [ironbgp-session](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgp-session/README.md) |
 | **BGP monitoring**: receive a router's BMP stream without taking part in routing | `ironbgp-bmp` as a library | [BMP](../dev/bmp.md) |
 | **Policy testing**: unit-test route policies before deploying them | `ironbgp-policy` as a library | [ironbgp-policy](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgp-policy/README.md) |
@@ -46,8 +46,8 @@ capture. It has not yet been tested against the target router software
 
 ## Foundations
 
-pathvector builds on two separately published crates, which have
-no dependency on pathvector:
+ironbgp builds on two separately published crates, which have
+no dependency on ironbgp:
 
 - [`ipnetx`](https://crates.io/crates/ipnetx): set algebra on IP address
   space (union, intersection, difference).
