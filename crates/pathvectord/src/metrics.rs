@@ -574,7 +574,7 @@ pub fn on_fib_write(afi: &'static str, op: FibOp, success: bool) {
 /// routes total did I not use."
 ///
 /// `count` is a batch total (matches the granularity of the existing
-/// `tracing::info!(accepted, rejected, ...)` line these call sites already
+/// `tracing::debug!(accepted, rejected, ...)` line these call sites already
 /// compute) and combines v4+v6 into one series, matching
 /// `adj_rib_in_prefixes{peer}`'s convention. A `count` of `0` is a no-op — it
 /// does not create a zero-delta series, matching `on_update_sent`'s "only

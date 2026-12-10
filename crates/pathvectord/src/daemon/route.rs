@@ -1784,7 +1784,8 @@ pub(super) fn process_update(
              (RFC 7999 §3.3)"
         );
     }
-    tracing::info!(
+    // One per UPDATE: DEBUG, never INFO (ADR-079).
+    tracing::debug!(
         peer = %peer,
         withdrawn = withdrawn_count,
         mp_withdrawn = mp_withdrawn_count,

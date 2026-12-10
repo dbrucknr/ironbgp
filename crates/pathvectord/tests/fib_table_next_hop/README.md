@@ -1,9 +1,9 @@
 # Next-hop resolution, `fib_table` and `next_hop_table`
 
 Regression fixture for issues
-[#186](https://github.com/dbrucknr/pathvector/issues/186),
-[#299](https://github.com/dbrucknr/pathvector/issues/299) and
-[#300](https://github.com/dbrucknr/pathvector/issues/300).
+[#186](https://github.com/dbrucknr/ironbgp/issues/186),
+[#299](https://github.com/dbrucknr/ironbgp/issues/299) and
+[#300](https://github.com/dbrucknr/ironbgp/issues/300).
 
 ## The workload that failed
 
@@ -104,7 +104,7 @@ daemon. A failure exits 2.
 - In `default`, the daemon is killed, static routes and another speaker's route are added
   at its metric, and it is started again: those survive, its own routes are removed and
   reinstalled, the blocked prefixes stay advertised (as the daemon does now; whether it
-  should is open, [#317](https://github.com/dbrucknr/pathvector/issues/317)), and they install once the static routes are removed.
+  should is open, [#317](https://github.com/dbrucknr/ironbgp/issues/317)), and they install once the static routes are removed.
 - Then a read-only filesystem is mounted over the journal's directory: `/readyz` is 503
   naming it, the kernel table does not change although the resolving routes move, and after
   unmounting, what waited is applied. Finally an unusable journal stops startup.
@@ -137,7 +137,7 @@ agreed semantics and the RFC first, compare, and only then update the file.
 Open gaps:
 
 - IPv4 originated routes are installed only after a routing change makes them best, not
-  when originated ([#280](https://github.com/dbrucknr/pathvector/issues/280)).
+  when originated ([#280](https://github.com/dbrucknr/ironbgp/issues/280)).
 
-Not covered: `ip rule` chains, VRF devices, ECMP ([#247](https://github.com/dbrucknr/pathvector/issues/247)), nexthop objects
-([#186](https://github.com/dbrucknr/pathvector/issues/186)), and kernels other than the one recorded in `baseline.tsv`.
+Not covered: `ip rule` chains, VRF devices, ECMP ([#247](https://github.com/dbrucknr/ironbgp/issues/247)), nexthop objects
+([#186](https://github.com/dbrucknr/ironbgp/issues/186)), and kernels other than the one recorded in `baseline.tsv`.

@@ -2,7 +2,7 @@
 
 The book is built with [mdBook](https://rust-lang.github.io/mdBook/) from
 `docs/` (`docs/book.toml`, pages in `docs/src/`). It is static HTML, published
-at <https://dbrucknr.github.io/pathvector/> on every merge to `main` that
+at <https://dbrucknr.github.io/ironbgp/> on every merge to `main` that
 changes it.
 
 ## Viewing and building
@@ -46,7 +46,7 @@ CI step changes, change this book in the same pull request.
 | Check | Catches |
 |---|---|
 | `mdbook build docs` with `mdbook-linkcheck2` | A link to a book page that does not exist |
-| `scripts/check-docs.py`: links | A link to `github.com/dbrucknr/pathvector/blob/main/<path>` or `tree/main/<path>` whose file is not in the repository, or whose `#anchor` is not a heading of that file; a link between book pages whose `#anchor` is not a heading there |
+| `scripts/check-docs.py`: links | A link to `github.com/dbrucknr/ironbgp/blob/main/<path>` or `tree/main/<path>` whose file is not in the repository, or whose `#anchor` is not a heading of that file; a link between book pages whose `#anchor` is not a heading there |
 | `scripts/check-docs.py`: commands | A `just <recipe>` the `Justfile` does not define; a single-line `cargo` command in `ci.yml` the book does not quote verbatim |
 | `scripts/check-docs.py`: rendered pages | A page missing from `SUMMARY.md`; a crate `RFC.md` without its page; an API reference without a row for every `rpc` or a heading for every message and enum; a capacity page whose row count differs from `capacity.csv` |
 | `scripts/check-docs.py`: built site | A relative link or asset in `docs/book/html` that does not resolve to a file, or a `#fragment` with no matching id (mdBook renders a chapter's `README.md` as `index.html` but links to it as `README.html`, so chapter pages are named `index.md`) |

@@ -63,9 +63,9 @@ The controlled route origination profile has no stated parameters of its own yet
 (families, enforcement, session, scale, block lifecycle, failure policy, latency targets), with
 what this repository already knows about each. Its pass/fail limits come from that profile, not
 from this table; readiness work for it is tracked in
-[#275](https://github.com/dbrucknr/pathvector/issues/275). The pilot procedure for it, with
+[#275](https://github.com/dbrucknr/ironbgp/issues/275). The pilot procedure for it, with
 a rollback to the incumbent speaker that has **not yet been rehearsed**, is
-[`PILOT_RUNBOOK.md`](PILOT_RUNBOOK.md) ([#288](https://github.com/dbrucknr/pathvector/issues/288)).
+[`PILOT_RUNBOOK.md`](PILOT_RUNBOOK.md) ([#288](https://github.com/dbrucknr/ironbgp/issues/288)).
 
 "Suitable" here is not a warranty. Operators must still validate their exact
 peer mix, policy, kernel, route scale, and failure model.
@@ -479,11 +479,11 @@ appear after hours or days.
 
 ### PR-12: Do not advertise what the host does not forward
 
-**Status:** Open, [#317](https://github.com/dbrucknr/pathvector/issues/317). Selection decides what is advertised, and the result
+**Status:** Open, [#317](https://github.com/dbrucknr/ironbgp/issues/317). Selection decides what is advertised, and the result
 of the kernel write is not fed back: a selected route that the kernel does not hold
 is still advertised. That happens when `NEXT_HOP` stops resolving at write time, the
 kernel refuses the write (a link-local next hop with no interface,
-[#62](https://github.com/dbrucknr/pathvector/issues/62); one behind a nexthop object, [#186](https://github.com/dbrucknr/pathvector/issues/186)), another source's route holds
+[#62](https://github.com/dbrucknr/ironbgp/issues/62); one behind a nexthop object, [#186](https://github.com/dbrucknr/ironbgp/issues/186)), another source's route holds
 the prefix, or the route journal cannot be written.
 
 [RFC 4271 §9.1.3](https://www.rfc-editor.org/rfc/rfc4271.html#section-9.1.3) says
@@ -502,7 +502,7 @@ acceptable for a deployment. The failure is visible
 (`pathvectord_bgp_fib_routes_uninstalled`, `..._blocked`, the log, and `/readyz`
 with `fib_required = true`), but none of these withdraws anything from a peer.
 
-Separately, [#318](https://github.com/dbrucknr/pathvector/issues/318): an IPv4 `NEXT_HOP` equal to another of the host's own
+Separately, [#318](https://github.com/dbrucknr/ironbgp/issues/318): an IPv4 `NEXT_HOP` equal to another of the host's own
 addresses is installed with the host as its gateway, which
 RFC 4271 §5.1.3 prohibits.
 
@@ -587,7 +587,7 @@ named and reported as such.
     when `planned_restart_record_stuck` says "NOT tainted") **needs an operator
     to act**; nothing automatic covers it.
 - `AddPeer` and `RemovePeer` answer before the sidecar is written
-  ([#182](https://github.com/dbrucknr/pathvector/issues/182)).
+  ([#182](https://github.com/dbrucknr/ironbgp/issues/182)).
 - Rolling back to an earlier release drops stored policy (see PR-8).
 - Production-shaped evidence: no restart drill under load, no power-loss test, no
   supported originated table size, and FRR and hardware peers not observed.
@@ -646,19 +646,19 @@ which capability negotiation failures are retried versus terminal.
 The following should remain visible without becoming universal release blockers:
 
 - IPv6 TCP MD5 support;
-- ECMP/multipath ([#247](https://github.com/dbrucknr/pathvector/issues/247));
+- ECMP/multipath ([#247](https://github.com/dbrucknr/ironbgp/issues/247));
 - dynamic neighbors and peer groups;
 - AS-path regular-expression policy;
 - BMP: the `pathvector-bmp` monitoring station is a receiver for IPv4/IPv6
   unicast only. It refuses Route Monitoring that uses ADD-PATH
-  ([#330](https://github.com/dbrucknr/pathvector/issues/330),
-  [#331](https://github.com/dbrucknr/pathvector/issues/331)), so GoBGP's Loc-RIB
+  ([#330](https://github.com/dbrucknr/ironbgp/issues/330),
+  [#331](https://github.com/dbrucknr/ironbgp/issues/331)), so GoBGP's Loc-RIB
   is not shown; it only listens and does not connect out to routers
-  ([#332](https://github.com/dbrucknr/pathvector/issues/332)); its interop
+  ([#332](https://github.com/dbrucknr/ironbgp/issues/332)); its interop
   evidence is one GoBGP capture
-  ([#334](https://github.com/dbrucknr/pathvector/issues/334) for FRR); a view
+  ([#334](https://github.com/dbrucknr/ironbgp/issues/334) for FRR); a view
   that may be stale is marked, not repaired (DECISIONS.md ADR-010). `pathvectord`
-  does not send BMP ([#335](https://github.com/dbrucknr/pathvector/issues/335));
+  does not send BMP ([#335](https://github.com/dbrucknr/ironbgp/issues/335));
 - full confederation-member operation;
 - live interop evidence for legacy two-byte-only peers (RFC 6793 wire handling is
   implemented and tested against hand-derived bytes, but never run against a real OLD speaker);
@@ -697,8 +697,8 @@ qualification. Add newer entries above older ones, and keep older ones with the
 versions they were observed with.
 
 **Originated-route NEXT_HOP at receiving FRR 10.7.1 and BIRD 3.4.1, IPv4 and IPv6 (2026-12-03,
-acceptance gate of [#280](https://github.com/dbrucknr/pathvector/issues/280), PR
-[#385](https://github.com/dbrucknr/pathvector/pull/385))**
+acceptance gate of [#280](https://github.com/dbrucknr/ironbgp/issues/280), PR
+[#385](https://github.com/dbrucknr/ironbgp/pull/385))**
 
 The receiving-router checks that #280's acceptance comment requires before it closes. #352
 implemented the behaviour; this records what two receiving implementations stored.
@@ -741,28 +741,28 @@ Qualifications:
   included in the Next Hop field if and only if the BGP speaker shares a common subnet with the
   entity identified by the global IPv6 address ... and the peer", which holds here. The checklist
   does not ask for it and the tests do not assert it: tracked in
-  [#384](https://github.com/dbrucknr/pathvector/issues/384).
+  [#384](https://github.com/dbrucknr/ironbgp/issues/384).
 - Without a harness wait, 5 of 8 IPv6 runs had one FRR session that did not establish: FRR resets
   an IPv6 session that arrives before its interface has a link-local address, and pathvectord redials only after
   ConnectRetry (120 s). The harness now waits for the routers' link-local addresses; the counts
   above are with that wait.
 - Not covered: iBGP peers, `next_hop_self`, multihop sessions, IPv4 routes over IPv6 transport
-  ([#309](https://github.com/dbrucknr/pathvector/issues/309)), other receiver versions, and
-  per-peer readback ([#359](https://github.com/dbrucknr/pathvector/issues/359)).
+  ([#309](https://github.com/dbrucknr/ironbgp/issues/309)), other receiver versions, and
+  per-peer readback ([#359](https://github.com/dbrucknr/ironbgp/issues/359)).
 
 **e2e peers GoBGP 4.12.0, BIRD 3.4.1, FRR 10.7.1 (2026-12-02, PR
-[#328](https://github.com/dbrucknr/pathvector/pull/328))**
+[#328](https://github.com/dbrucknr/ironbgp/pull/328))**
 
 | Item | Evidence |
 |---|---|
 | Reviewed revision | `71e5fc690a5a871784382d6b6c800da3485bf419` (the PR head when reviewed) |
 | Peers and inputs | GoBGP 4.12.0: release tarball `gobgp_4.12.0_linux_${TARGETARCH}` on `alpine:3.19@sha256:6baf43584bcb78f2e5847d1de515f23499913ac9f12bdf834811a3145eb11ca1`, not checksum-verified. BIRD 3.4.1: built from `bird-3.4.1.tar.gz` from `bird.nic.cz`, not checksum-verified. FRR 10.7.1: `quay.io/frrouting/frr:10.7.1@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2`. Runtime versions: `gobgpd version 4.12.0`, `BIRD version 3.4.1`, `FRRouting 10.7.1_git (e7ec2a3a979c)` |
 | Command | `cargo nextest run -p pathvector-e2e --test-threads 8` (`just e2e`), with nextest's 2 e2e retries (`.config/nextest.toml`) |
-| CI | [Run 46960182718](https://github.com/dbrucknr/pathvector/actions/runs/46960182718) for `71e5fc6`, `ubuntu-26.04` x86_64, Docker 29.4.2: 168/168 passed, 1 flaky (see the subnet qualification below) |
+| CI | [Run 46960182718](https://github.com/dbrucknr/ironbgp/actions/runs/46960182718) for `71e5fc6`, `ubuntu-26.04` x86_64, Docker 29.4.2: 168/168 passed, 1 flaky (see the subnet qualification below) |
 | Local | Linux x86_64, run twice by the author: 167/168 before the BIRD 3 next-hop parser fix, then 168/168 with 1 test passing on retry. linux/arm64: images built and runtime versions checked by the reviewer; the full suite was not run there |
 | CI evidence versus manual capture | CI shows that the suite's assertions hold against these images. It records no packets. These came from separate by-hand captures, which CI does not repeat: FRR 10.7.1 sends **no** NOTIFICATION on `docker stop`, only a TCP FIN (N bit exchanged, restart time 10 s); and FRR 10.7.1's OPEN shows GR flags `0xc0` (R, N) with IPv4 unicast F=0. The pathvectord log line "session terminated uncleanly" is also written for a notification-triggered GR window, so it does not tell the two apart; the capture does. (Since #360 the line reads "session terminated — entering GR helper mode" with a `reason` field.) |
 | RFC 8538 §4 (was a gap) | The non-Hard-Reset NOTIFICATION path now runs through the real binary against a scripted wire peer: `crates/pathvectord/tests/gr_notification.rs` (#360). A Graceful Cease with "N" both ways is counted `reason="notification"`, the route is kept, and it is removed no earlier than the peer's Restart Time after the NOTIFICATION; without the peer's "N", and on a Hard Reset, it is removed at once; a TCP termination is counted `unclean`. Still no container peer sends such a NOTIFICATION, so there is no interoperability evidence for this clause |
-| Qualification: subnet clash | In both runs of the final code, one test failed its first attempt at `docker network create --subnet` and passed on retry: `bird_peer_state_fields_correct` (`172.31.211.0/24`) in CI, and an FRR GR reconnect test (`172.31.191.0/24`) locally. Per-test subnets can collide across concurrent test processes, and retries hide it. Treat a pass that needed a retry as qualified until [#361](https://github.com/dbrucknr/pathvector/issues/361) is fixed |
+| Qualification: subnet clash | In both runs of the final code, one test failed its first attempt at `docker network create --subnet` and passed on retry: `bird_peer_state_fields_correct` (`172.31.211.0/24`) in CI, and an FRR GR reconnect test (`172.31.191.0/24`) locally. Per-test subnets can collide across concurrent test processes, and retries hide it. Treat a pass that needed a retry as qualified until [#361](https://github.com/dbrucknr/ironbgp/issues/361) is fixed |
 
 Earlier by-hand observations keep their original peer versions until repeated:
 the Forwarding State bit table in [`crates/pathvectord/RFC.md`](crates/pathvectord/RFC.md)

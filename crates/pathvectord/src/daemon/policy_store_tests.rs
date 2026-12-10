@@ -1,6 +1,6 @@
 //! Acknowledged policy changes are on disk before they are acknowledged, in
 //! force from the start after a restart, and not applied when they cannot be
-//! saved (<https://github.com/dbrucknr/pathvector/issues/237>).
+//! saved (<https://github.com/dbrucknr/ironbgp/issues/237>).
 
 use std::sync::Arc;
 

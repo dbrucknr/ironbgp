@@ -2752,7 +2752,7 @@ route with what every peer had for it in its Adj-RIB-Out (`OriginatedRouteResult
 the prefix and one `AdvertisedNextHop` per peer). The response grew with routes times
 peers and was built after the commit; the request was taken up to tonic's default
 4 MiB. A client then saw an error for a batch that had been applied
-([#461](https://github.com/dbrucknr/pathvector/issues/461)): a controller that retries
+([#461](https://github.com/dbrucknr/ironbgp/issues/461)): a controller that retries
 loops on a batch that keeps succeeding, and one that gives up believes routes are
 missing that are advertised.
 
@@ -2826,7 +2826,7 @@ documented error, and shows when it is hit.
   `ListStoredPolicies`) and the RPKI reads change nothing, so a response over a
   client's limit fails a read, not a write. `ListOriginatedRoutes` pages by bytes;
   `ListRoutes` pages by count, and a page size of 0 is the whole table
-  ([#115](https://github.com/dbrucknr/pathvector/issues/115)).
+  ([#115](https://github.com/dbrucknr/ironbgp/issues/115)).
 - **Watch streams** send one event per message.
 
 ### Consequences
@@ -4755,6 +4755,209 @@ stay one setting away, and the deploy docs say what that setting costs.
 - Tests: `crates/pathvectord/tests/default_log_level.rs` runs the binary with `RUST_LOG`
   removed and empty (a configuration warning is logged at WARN and an INFO line is not),
   and with `RUST_LOG=error` and `RUST_LOG=info` (each overrides the default).
+
+## ADR-079 — Logging conventions; session lines on by default; nothing per route or per message above DEBUG
+
+**Date:** 2026-12-10
+**Status:** Accepted (issue #258).
+
+### Context
+
+ADR-078 made WARN the default because some INFO lines were written once per received
+UPDATE or once per management call, and left the level rule to issue #258. The speaker this
+daemon is to replace logs, at its default level, each session coming up and going down with
+the NOTIFICATION that ended it, and operators send that log to syslog. With ADR-078's
+default, pathvectord logged neither a session coming up nor one ended by the peer's Cease,
+and a session refused before Established (a Bad Peer AS, an unsupported capability) left
+nothing in the log at any level but DEBUG. Nothing tied a line from a session's task to
+its peer except a `peer` field that each line had to remember to add.
+
+### Decision
+
+**Levels.** ERROR: the daemon cannot do something it must. WARN: something to look at. INFO:
+a change an operator follows, at most once per event; never once per route, per UPDATE or
+per management call. DEBUG and TRACE: detail whose volume may grow with the table and with
+what peers and controllers send. The per-UPDATE summary (`daemon/route.rs`) and the
+`OriginateRoute`, `OriginateRoutes`, `WithdrawOriginatedRoute` and
+`WithdrawOriginatedRoutes` lines (`grpc.rs`) move from INFO to DEBUG.
+
+**Session lines**, on the target `pathvectord::session`
+(`pathvector_session::transport::SESSION_LOG_TARGET`):
+
+- `session established`, INFO, with `peer`, `peer_as`, `peer_bgp_id`, `local_address`,
+  `hold_time`, `peer_type`.
+- `session down`, one per Established session that ends (it replaces the two
+  `session terminated` lines), with `peer`, `peer_as`, `reason` (the label of
+  `pathvectord_bgp_sessions_terminated_total`), the NOTIFICATION's `error_code`,
+  `error_subcode` and `notification` (its names), and `routes` (`withdrawn`, or the families
+  kept stale for Graceful Restart with `restart_time`). INFO when the daemon was asked to
+  stop the session (`operator_stop`), WARN for any other end: the session went down
+  without anyone here asking.
+- `NOTIFICATION received`, WARN, with `fsm_state`, and `NOTIFICATION sent`, WARN for an
+  error or a limit and INFO for an administrative Cease (subcodes 2, 3, 4, 6 and 7, or a
+  Hard Reset, subcode 9, that carries one of them: RFC 8538 §3.1), with the same code
+  fields. Written by the session task in every state, so a session that never
+  reaches Established is reported too. A collision candidate's NOTIFICATIONs (RFC 4271
+  §6.8) are logged the same way, with `connection="collision_candidate"` and no
+  `fsm_state`: the candidate has no FSM of its own.
+
+The names come from RFC 4271 §4.5 ("If no appropriate Error Subcode is defined, then a zero
+(Unspecific) value is used"), RFC 4486 §3, RFC 6608, RFC 7313, RFC 9687 and the IANA BGP
+error registries; a value with no registered name is `Unknown`.
+
+**Span.** Each session task runs in a span `session{peer, peer_as}`
+(`pathvector_session::transport::session_span`), at ERROR level so that any filter that
+logs a line enables it: a disabled span adds nothing to the lines inside it, and the default
+filter is WARN.
+
+**Default filter.** With `RUST_LOG` unset, empty or naming no valid directive, the filter is
+`warn,pathvectord::session=info`. The session lines are one per session event, so their
+number follows the peers' sessions, not the table, which is the condition ADR-078 set for
+a default. A `RUST_LOG` that names a directive still replaces the default whole.
+
+The rest of INFO stays off by default. After the moves above it is also safe at any table
+size, and `RUST_LOG=info` turns it on; making it the default would add startup, stop and
+Graceful Restart lines that the session lines, health and metrics already cover, and is left
+to the owner.
+
+### Consequences
+
+- An operator sees each session come up, go down and why, and each refused OPEN, with no
+  configuration. A peer that keeps refusing the session logs one `NOTIFICATION received`
+  per attempt, as often as the IdleHoldTimer allows (1 s, doubling to 60 s by default).
+- `RUST_LOG=info` no longer writes a line per UPDATE or per origination call.
+- The `peer` field stays on lines written outside a session task (the event loop's,
+  the API's); the span covers lines from inside it.
+- Tests: `transport/tests/session_log.rs` (pathvector-session) checks the NOTIFICATION lines'
+  levels, fields and span for a received Cease, a sent Bad Peer AS and a sent
+  administrative Cease, that every line from a session task is in its span, and that the
+  span is at ERROR. `message::notification::tests` checks every (code, subcode) pair's name
+  against the IANA registries, copied into the test. `daemon/session_log_tests.rs` checks
+  `session established` and `session down` for each kind of end. `log_filter_tests` in
+  `main.rs` checks what the default and several `RUST_LOG` values let through, and
+  `tests/default_log_level.rs` still holds unchanged.
+
+## ADR-080 — Per-route lines at DEBUG, a timed summary at INFO; syslog through the journal
+
+**Date:** 2026-12-10
+**Status:** Accepted (issue #258).
+
+### Context
+
+The speaker this daemon replaces logs a line for each route its controller adds or
+withdraws, and operators send its log to syslog. ADR-079 keeps INFO free of anything written
+per route, per message or per call, because the first deployment originates about
+2.9 million routes and a default must hold at any table size. Two questions were left: how
+an operator gets the per-route lines when they want them, and how the log reaches syslog
+with its levels intact. Under systemd the daemon's standard output goes to the journal,
+which gives every line of a stream the same priority (`SyslogLevel=`, `info`) unless the
+line starts with a `<N>` prefix (systemd.exec(5), `SyslogLevelPrefix=`, on by default). So
+before this change a WARN line reached syslog as `info`. The `fmt` layer also wrote ANSI
+colour escapes into the journal.
+
+### Decision
+
+**Per-route lines.** On the target `pathvectord::route`, at DEBUG: `route originated`
+(`prefix`, `next_hop`, `afi`) and `route withdrawn` (`prefix`, `afi`), one per route an
+origination call applies. They are written after the call has applied its routes, with the
+state lock released, and for a batch on the blocking pool, where the batch was parsed
+(ADR-064). A call checks once whether the target is enabled at DEBUG; when it is not, it
+copies nothing and writes nothing per route. The lines are DEBUG, not INFO on their own
+target, so that `RUST_LOG=info` stays bounded. They can be turned on alone with
+`RUST_LOG=warn,pathvectord::session=info,pathvectord::route=debug`.
+
+**Summary.** `originated routes changed`, INFO, on the same target. It gives the routes
+originated and the originated routes withdrawn in each family since the last summary, the
+totals, and the seconds since the last summary. It is written from the event loop's
+heartbeat, at most once per `SUMMARY_INTERVAL` (10 s) and only after a change. So its number
+is bounded by time: at most 8,640 lines a day, whatever the table size and however the
+controller batches. The interval sets only how fresh the summary is; the counts are kept
+whole between summaries, so every change is in exactly one. The default filter becomes
+`warn,pathvectord::session=info,pathvectord::route=info`.
+
+**Syslog: through the journal, with priorities.** When standard output is the stream
+`JOURNAL_STREAM` names (its device and inode, compared as systemd.exec(5) asks), each line
+starts with the RFC 5424 §6.2.1 severity of its level: ERROR `<3>`, WARN `<4>`, INFO `<6>`,
+DEBUG and TRACE `<7>`. journald takes that as the line's priority and removes it; rsyslog
+(`imjournal`) or journald's `ForwardToSyslog=` passes it on. Colour is written only to a
+terminal without `NO_COLOR`.
+
+No syslog output of the daemon's own (RFC 5424 to `/dev/log` or over the network). The
+journal already gives priority, identifier, rotation and forwarding. A second path would
+add its own failure modes (a blocked or lost socket, message size, its own rate limit) and
+a dependency. In a container the runtime's log driver does the same job, without per-line
+priority.
+
+### Consequences
+
+- An operator who wants the replaced speaker's per-route lines sets one directive. With it
+  on, a full table writes one line per route. Measured at 2.9M IPv4 routes in
+  batches of 100,000 (release build, written to a file, one run): the load went from 3.18 s
+  to 5.35 s, and the log was 719 MB. With the lines off, the check whether they are on cost
+  nothing measurable.
+- journald drops a service's lines beyond 10,000 in 30 s by default (journald.conf(5),
+  `RateLimitIntervalSec=`, `RateLimitBurst=`), so per-route lines sent to the journal need
+  `LogRateLimitIntervalSec=0` in the unit, or standard output sent to a file. The book's
+  Logging page says so.
+- A `route withdrawn` line is written for every prefix a withdrawal names; the summary counts
+  only routes that were originated.
+- Tests: `grpc_route_log_tests.rs` checks one DEBUG line per route for each of the four
+  calls, with the canonical prefix; none under the default filter or `info`; and the
+  summary's counts, its interval, and that each change is counted once.
+  `event_loop/timers.rs` checks that the heartbeat writes the summary when it is due.
+  `log_output.rs` checks the prefixes, and `JOURNAL_STREAM` matching.
+  `tests/default_log_level.rs` runs the binary with `JOURNAL_STREAM` naming its standard
+  output (ERROR `<3>`, WARN `<4>`, INFO `<6>` at the start of the line) and naming another
+  stream (no prefix). The cost was measured by `per_route_lines_cost_at_a_full_table`
+  (ignored, run by hand).
+
+## ADR-081 — The project will be renamed `ironbgp`
+
+**Date:** 2026-12-10
+**Status:** Accepted. The rename itself is not done yet; this records the name and the plan.
+
+### Context
+
+The name `pathvector` is already used by an established, unrelated BGP project
+(`natesales/pathvector`, pathvector.io), which automates BGP configuration for BIRD.
+Anyone searching for this project finds that one first, and the two are easily confused.
+Nothing is deployed yet, so no dashboards, configurations or scripts depend on the
+current names: the rename will never be cheaper than now.
+
+Candidates considered, and why they were not chosen:
+
+- **RFC-numbered names (`rs4271`, `bgp4271`).** Numbers are accepted practice in crate
+  names, but the Rust API Guidelines (C-CASE) advise against an `rs`/`rust` prefix or
+  suffix, and "RS" usually means *route server* (RFC 7947) to BGP operators. `bgp4271`
+  is clear but plain, and the project implements far more than RFC 4271.
+- **Plain words (`reach`, `origin`, `forge`, `oxide`, `anvil`, `ingot`, `rivet`, and
+  others).** Taken on crates.io or heavily used by well-known projects. `origin` also
+  collides with git's default remote; `forge` names code-hosting sites, and
+  `forgebgp` invites "forged routes", the term for a BGP hijack.
+- **Steel names (`stahl`, `inox`, `edelstahl`).** `stahl` and `inox` have existing
+  trademarks in software classes; `edelstahl` is clear of conflicts but hard to spell
+  for English speakers.
+
+### Decision
+
+The project, its crates and its programs will be named `ironbgp`: the daemon
+`ironbgpd`, the CLI `ironbgp`, crates `ironbgp-*`. "BGP" says what it is; "iron" nods
+to Rust (rust is iron oxide). At the time of the decision the name was unused on
+crates.io and GitHub, no software project or trademark by that name was found, and
+the matching domains were unregistered. That check was a search, not legal clearance.
+
+### Consequences
+
+- The GitHub repository is renamed by the owner. GitHub redirects the old URLs and
+  remotes, provided no new repository named `pathvector` is created on the account.
+- The rename is done in stages, each its own PR: crates and programs; wire and
+  operator-facing names (gRPC package, metric prefix, config and environment names,
+  container image); documentation and the book. Each stage says what an existing
+  user must change.
+- `pathvector-client` is already published on crates.io and cannot be renamed. An
+  `ironbgp-client` crate is published, and the old crate gets a final release whose
+  README points to it.
+- History, closed issues and earlier ADRs keep the old name; they are not rewritten.
 
 ---
 

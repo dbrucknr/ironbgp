@@ -9,19 +9,19 @@ address families, 3 interleaved runs per point. As a baseline, `main` at
 Changes since the last recorded runs
 ([2026-12-03](2026-12-03-outbound-walk.md), at `12ddd3c`):
 
-- [#386](https://github.com/dbrucknr/pathvector/pull/386): the paced table walk
+- [#386](https://github.com/dbrucknr/ironbgp/pull/386): the paced table walk
   (the 2026-12-03 run measured this PR's branch);
-- [#411](https://github.com/dbrucknr/pathvector/pull/411): session queue 16
+- [#411](https://github.com/dbrucknr/ironbgp/pull/411): session queue 16
   deep, `TCP_NOTSENT_LOWAT` 64 KiB, `TCP_NODELAY`;
-- [#412](https://github.com/dbrucknr/pathvector/pull/412): a teardown
+- [#412](https://github.com/dbrucknr/ironbgp/pull/412): a teardown
   re-propagates only what changed;
-- [#424](https://github.com/dbrucknr/pathvector/pull/424): chunked listings,
+- [#424](https://github.com/dbrucknr/ironbgp/pull/424): chunked listings,
   GR expiry;
-- [#427](https://github.com/dbrucknr/pathvector/pull/427): re-resolution after
+- [#427](https://github.com/dbrucknr/ironbgp/pull/427): re-resolution after
   a kernel route change;
-- [#425](https://github.com/dbrucknr/pathvector/pull/425): `capacity --family
+- [#425](https://github.com/dbrucknr/ironbgp/pull/425): `capacity --family
   ipv6`;
-- [#429](https://github.com/dbrucknr/pathvector/pull/429): Loc-RIB and
+- [#429](https://github.com/dbrucknr/ironbgp/pull/429): Loc-RIB and
   Adj-RIB-Out memory.
 
 The rows are also in [`capacity.csv`](capacity.csv), with `date` 2026-12-04

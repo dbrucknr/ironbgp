@@ -7,7 +7,7 @@
 separate workspace; its targets are `session_framing`, `session_message`,
 `rtr_pdu`, `bmp_stream` and `client_convert`. The `Justfile` puts the nightly
 `cargo` first on `PATH`, which is the only way to make `cargo-fuzz` use it on a
-Homebrew install ([TESTING.md, Fuzz testing](https://github.com/dbrucknr/pathvector/blob/main/TESTING.md#fuzz-testing)).
+Homebrew install ([TESTING.md, Fuzz testing](https://github.com/dbrucknr/ironbgp/blob/main/TESTING.md#fuzz-testing)).
 
 | Command | What it does / when |
 |---|---|
@@ -46,7 +46,7 @@ PATH="$(rustup which --toolchain nightly cargo | xargs dirname):$PATH" \
 
 The repository has no `cargo-mutants` configuration and no recipe or CI job
 for it. Mutation evidence is produced by hand, as
-[ENGINEERING_PRINCIPLES.md](https://github.com/dbrucknr/pathvector/blob/main/ENGINEERING_PRINCIPLES.md#validate-the-tests-and-their-oracles)
+[ENGINEERING_PRINCIPLES.md](https://github.com/dbrucknr/ironbgp/blob/main/ENGINEERING_PRINCIPLES.md#validate-the-tests-and-their-oracles)
 asks: break the code on purpose, show the test fails, and say so in the pull
 request or changelog fragment ("two mutants fail it: …"). Several harnesses
 have a built-in negative control for the same purpose (the two `capacity`

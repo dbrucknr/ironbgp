@@ -98,6 +98,7 @@ mod rib_snapshot;
 mod route;
 mod route_refresh;
 mod rpki_feed;
+mod session_log;
 mod session_restarts;
 mod shutdown;
 mod stale_timer;
@@ -151,6 +152,8 @@ mod unnegotiated_family_tests;
 #[cfg(test)]
 mod origination_interning_tests;
 // Issue #160: session loss must withdraw or replace routes in both families.
+#[cfg(test)]
+mod session_log_tests;
 #[cfg(test)]
 mod session_loss_tests;
 // Issue #178: UPDATEs stay within the negotiated maximum message size.

@@ -73,7 +73,7 @@ Three details of the deal decide everything below.
 ## What pathvectord puts in its OPEN
 
 `fn build_local_capabilities` in
-[`crates/pathvectord/src/daemon/capabilities.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/daemon/capabilities.rs)
+[`crates/pathvectord/src/daemon/capabilities.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/capabilities.rs)
 builds the capability. With `graceful_restart_time = 0` (the default) it
 sends the capability with no address families and no flags: peers still send
 End-of-RIB, but keep nothing for pathvectord when the session drops. With a
@@ -83,7 +83,7 @@ window is open, and clamps the time to 4095 seconds, the largest the 12-bit
 field holds.
 
 The F bit is chosen in
-[`crates/pathvectord/src/daemon/gr_local.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/daemon/gr_local.rs):
+[`crates/pathvectord/src/daemon/gr_local.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/gr_local.rs):
 
 - `fn LocalRestartBits::for_open`: a peer this process has **already** had an
   Established session with gets F = 1 and R = 0 (`RE_ESTABLISHING`). The
@@ -93,19 +93,19 @@ The F bit is chosen in
   - `forwarding_state_after_restart` **and** the previous process stopped for
     a planned restart. The stopping process writes a record file
     (`fn record` in
-    [`crates/pathvectord/src/planned_restart.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/planned_restart.rs));
+    [`crates/pathvectord/src/planned_restart.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/planned_restart.rs));
     every start removes it before any session (`fn take`) and believes it only
     if it says `state = planned` and is younger than the Restart Time
-    ([ADR-027](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-027--opt-in-forwarding-state-bit-after-a-planned-restart)).
+    ([ADR-027](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-027--opt-in-forwarding-state-bit-after-a-planned-restart)).
   - `forwarding_state_after_crash` **and** this start read the
     originated-route store intact (next section,
-    [ADR-073](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-073--opt-in-forwarding-state-bit-after-a-crash-on-the-evidence-of-a-durable-originated-route-store)).
+    [ADR-073](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-073--opt-in-forwarding-state-bit-after-a-crash-on-the-evidence-of-a-durable-originated-route-store)).
 
 Both settings are off by default, and validation refuses either one unless
 `graceful_restart_time > 0`, `replay_timeout` is above zero and below the
 Restart Time, `fib_install = false` and `shutdown_mode = "retain"`
 (`fn check_forwarding_state_for` in
-[`crates/pathvectord/src/validation/daemon.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/validation/daemon.rs)).
+[`crates/pathvectord/src/validation/daemon.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/validation/daemon.rs)).
 The rule
 behind the default is RFC 4724 §4.1: the F bit "can be set only if the
 forwarding state has indeed been preserved for that address family during
@@ -124,13 +124,13 @@ Originated routes are **ephemeral**. `OriginateRoute` answers with
 `persistence = EPHEMERAL`, and a restarted daemon originates nothing until
 the controller sends its routes again. The full list of what survives is the
 persistence matrix in
-[`crates/pathvectord/PERSISTENCE.md`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/PERSISTENCE.md#persistence-matrix):
+[`crates/pathvectord/PERSISTENCE.md`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/PERSISTENCE.md#persistence-matrix):
 dynamic peers and stored policy changes survive; originated routes, received
 routes, counters and a maximum-prefix hold-down do not.
 
 With `forwarding_state_after_crash` on, pathvectord also keeps an
 append-only file of every origination and withdrawal
-([`crates/pathvectord/src/originated_store.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/originated_store.rs)).
+([`crates/pathvectord/src/originated_store.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/originated_store.rs)).
 It is never read back into the RIB and never advertised. Its only job is to
 prove, at the next start, that the set of routes the previous process
 originated is known in full, which is what "forwarding state preserved"
@@ -154,22 +154,22 @@ true:
 
 The same rules run the other way for routes pathvectord *learns* from a
 peer that restarts. The code is in
-[`crates/pathvectord/src/daemon/gr.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/daemon/gr.rs)
+[`crates/pathvectord/src/daemon/gr.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/gr.rs)
 and
-[`gr_rules.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/daemon/gr_rules.rs):
+[`gr_rules.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/gr_rules.rs):
 
 | Event | What pathvectord does | Code |
 |---|---|---|
-| A Graceful Restart peer's connection ends without a NOTIFICATION (or with one, when N was exchanged and it was not a Hard Reset) | Marks the peer's routes stale and re-runs them through import policy, so a stale route is still filtered like a fresh one; routes already stale from an earlier restart are deleted first when N was not exchanged | `fn DaemonState::on_terminated` in [`peer.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/daemon/peer.rs), `fn mark_stale_and_repropagate`, `fn delete_still_stale_routes` |
+| A Graceful Restart peer's connection ends without a NOTIFICATION (or with one, when N was exchanged and it was not a Hard Reset) | Marks the peer's routes stale and re-runs them through import policy, so a stale route is still filtered like a fresh one; routes already stale from an earlier restart are deleted first when N was not exchanged | `fn DaemonState::on_terminated` in [`peer.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/peer.rs), `fn mark_stale_and_repropagate`, `fn delete_still_stale_routes` |
 | The peer comes back | Keeps a family's stale routes only if the **new** OPEN lists the family with F set; otherwise removes them at once (RFC 4724 §4.2) | `fn stale_routes_on_reestablishment` |
-| End-of-RIB arrives | Withdraws every route still stale for that family | `fn apply_update` in [`route.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/daemon/route.rs) |
+| End-of-RIB arrives | Withdraws every route still stale for that family | `fn apply_update` in [`route.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/route.rs) |
 | The peer never sends End-of-RIB | The per-peer `stale_route_time` (default 180 s, `0` disables) removes routes stale for that long, session up or not (RFC 8538 §4.1, which made this timer mandatory) | `fn on_stale_timer` |
-| The session is not back within the peer's Restart Time | Deletes all its stale routes | `fn on_gr_deadline` in [`event_loop/timers.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/daemon/event_loop/timers.rs), via `fn GracefulRestartState::drain_expired` |
+| The session is not back within the peer's Restart Time | Deletes all its stale routes | `fn on_gr_deadline` in [`event_loop/timers.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/event_loop/timers.rs), via `fn GracefulRestartState::drain_expired` |
 
 ## Stopping: `withdraw` or `retain`
 
 When pathvectord is asked to stop (SIGTERM or SIGINT), `fn shut_down` in
-[`crates/pathvectord/src/shutdown/coordinator.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/shutdown/coordinator.rs)
+[`crates/pathvectord/src/shutdown/coordinator.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/shutdown/coordinator.rs)
 runs four steps inside `[daemon] shutdown_deadline` (default 5 s, at most
 300):
 
@@ -184,11 +184,11 @@ runs four steps inside `[daemon] shutdown_deadline` (default 5 s, at most
 
 Step 3 sends what `[daemon] shutdown_mode` asks for. `fn closing_commands`
 in
-[`crates/pathvectord/src/shutdown/policy.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/shutdown/policy.rs)
+[`crates/pathvectord/src/shutdown/policy.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/shutdown/policy.rs)
 turns the mode into a session command, and the session decides from the
 OPENs it exchanged (`fn Fsm::stop_for_restart` and
 `fn Fsm::hard_reset_if_negotiated` in
-[`crates/pathvector-session/src/fsm/mod.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-session/src/fsm/mod.rs)).
+[`crates/pathvector-session/src/fsm/mod.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-session/src/fsm/mod.rs)).
 A [Cease](../glossary.md#cease) is the NOTIFICATION code meaning "I am
 ending this on purpose"; here its subcode is Administrative Shutdown
 (RFC 4486 §4).
@@ -216,21 +216,21 @@ ends its sending direction with a TCP FIN (TCP's "I have nothing more to
 send") and hands the connection to a drain, which reads and discards
 whatever arrives until the peer sends its own FIN (`fn discard_until_closed`
 in
-[`crates/pathvector-session/src/transport/link.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-session/src/transport/link.rs)).
+[`crates/pathvector-session/src/transport/link.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-session/src/transport/link.rs)).
 A peer that ends its side has read the Cease.
 
 If the drain closes first while the peer is still sending, Linux answers
 with a TCP reset, and the peer may throw away a Cease it had not yet read.
 A Graceful Restart router then sees a dead line, not a polite goodbye, and
 keeps our routes as stale until its timer ends. So
-[ADR-075](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-075--a-stop-gives-its-peers-until-just-before-the-deadline-to-end-their-side-and-a-withdraw-stop-that-cannot-confirm-one-exits-3)
+[ADR-075](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-075--a-stop-gives-its-peers-until-just-before-the-deadline-to-end-their-side-and-a-withdraw-stop-that-cannot-confirm-one-exits-3)
 gives the drains all of the stop's time: `fn shut_down` holds every drain to
 `shutdown_deadline` minus 250 ms (`GRACE`), never less than the sessions'
 half (`fn CloseDrains::hold_until` in
-[`crates/pathvector-session/src/transport/drains.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-session/src/transport/drains.rs)).
+[`crates/pathvector-session/src/transport/drains.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-session/src/transport/drains.rs)).
 
 `fn Stopped::exit_code` in
-[`crates/pathvectord/src/daemon/bootstrap.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/daemon/bootstrap.rs)
+[`crates/pathvectord/src/daemon/bootstrap.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/bootstrap.rs)
 then picks the exit status:
 
 | Status | Meaning |
@@ -368,13 +368,13 @@ being removed and re-installed about two seconds later.
 - [Graceful Restart and End-of-RIB](../bgp/graceful-restart.md): the RFC
   clauses, quoted.
 - [Restart and persistence](../how/restart.md) and
-  [`PERSISTENCE.md`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/PERSISTENCE.md):
+  [`PERSISTENCE.md`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/PERSISTENCE.md):
   the persistence matrix, the replay hold and the sidecar.
 - [Supervision, health and shutdown](../how/supervision.md).
 - [The containerlab tutorial](../tutorials/containerlab/index.md), "Keep
   routes across a reset".
 - ADRs:
-  [ADR-027](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-027--opt-in-forwarding-state-bit-after-a-planned-restart),
-  [ADR-062](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-062--end-of-rib-waits-for-completereplay-the-replay-timeout-only-starts-the-sessions),
-  [ADR-073](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-073--opt-in-forwarding-state-bit-after-a-crash-on-the-evidence-of-a-durable-originated-route-store),
-  [ADR-075](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-075--a-stop-gives-its-peers-until-just-before-the-deadline-to-end-their-side-and-a-withdraw-stop-that-cannot-confirm-one-exits-3).
+  [ADR-027](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-027--opt-in-forwarding-state-bit-after-a-planned-restart),
+  [ADR-062](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-062--end-of-rib-waits-for-completereplay-the-replay-timeout-only-starts-the-sessions),
+  [ADR-073](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-073--opt-in-forwarding-state-bit-after-a-crash-on-the-evidence-of-a-durable-originated-route-store),
+  [ADR-075](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-075--a-stop-gives-its-peers-until-just-before-the-deadline-to-end-their-side-and-a-withdraw-stop-that-cannot-confirm-one-exits-3).

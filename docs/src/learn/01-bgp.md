@@ -99,7 +99,7 @@ A session uses five message types, defined in
 
 Every message starts with the same 19-byte header: 16 bytes of `0xFF`, a
 2-byte length and a 1-byte type (RFC 4271 §4.1; `MARKER` and `HEADER_LEN` in
-[header.rs](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-session/src/message/header.rs)).
+[header.rs](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-session/src/message/header.rs)).
 A message is at most 4,096 bytes (`MAX_LEN`), or 65,535 (`MAX_LEN_EXTENDED`)
 for messages other than OPEN and KEEPALIVE sent to a receiver that advertised
 Extended Messages (RFC 8654; `Capability::ExtendedMessage`). Chapter 2 is the
@@ -118,7 +118,7 @@ An UPDATE has three parts (RFC 4271 §4.3):
    the prefixes being announced with those attributes.
 
 pathvector decodes this into `UpdateMessage` in
-[`crates/pathvector-session/src/message/update.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-session/src/message/update.rs),
+[`crates/pathvector-session/src/message/update.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-session/src/message/update.rs),
 with three fields that match the wire layout: `withdrawn`, `attributes` and
 `announced`.
 
@@ -144,19 +144,19 @@ Two facts about UPDATEs are easy to miss:
 ## Path attributes: what is written on the sign
 
 `enum PathAttribute` in
-[update.rs](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-session/src/message/update.rs)
+[update.rs](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-session/src/message/update.rs)
 lists every attribute pathvector decodes, each with its type code. The value
 types it uses live in the `pathvector-types` crate. The attributes you will
 meet in this course:
 
 | Attribute (code) | What it says | pathvector type |
 |---|---|---|
-| ORIGIN (1) | How the route entered BGP: IGP, EGP or INCOMPLETE | `enum Origin` in [`crates/pathvector-types/src/attr.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-types/src/attr.rs) |
-| [AS_PATH](../glossary.md#as_path) (2) | The ASes the route has passed through, nearest first | `struct AsPath` in [`crates/pathvector-types/src/aspath.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-types/src/aspath.rs) |
+| ORIGIN (1) | How the route entered BGP: IGP, EGP or INCOMPLETE | `enum Origin` in [`crates/pathvector-types/src/attr.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-types/src/attr.rs) |
+| [AS_PATH](../glossary.md#as_path) (2) | The ASes the route has passed through, nearest first | `struct AsPath` in [`crates/pathvector-types/src/aspath.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-types/src/aspath.rs) |
 | NEXT_HOP (3) | The IPv4 address to send traffic to | `PathAttribute::NextHop(Ipv4Addr)`; the IPv4/IPv6 `enum NextHop` in `attr.rs` |
 | MULTI_EXIT_DISC, or [MED](../glossary.md#med) (4) | A hint to a neighbouring AS about which of several links into this AS to prefer; lower wins | `struct Med` in `attr.rs` |
 | [LOCAL_PREF](../glossary.md#local_pref) (5) | How much *this* AS prefers the route; higher wins. Only exchanged inside an AS | `struct LocalPref` in `attr.rs` |
-| [COMMUNITIES](../glossary.md#community) (8) | Sticky labels, 32 bits each, often written `64496:100` (RFC 1997) | `struct Community` in [`crates/pathvector-types/src/community.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-types/src/community.rs) |
+| [COMMUNITIES](../glossary.md#community) (8) | Sticky labels, 32 bits each, often written `64496:100` (RFC 1997) | `struct Community` in [`crates/pathvector-types/src/community.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-types/src/community.rs) |
 | MP_REACH_NLRI (14) / MP_UNREACH_NLRI (15) | Announcements and withdrawals for IPv6 and other families, with their own next hop | `MpReachNlri`, `MpUnreachNlri` in `update.rs` |
 
 A few of these deserve one more sentence each, because later chapters lean on
@@ -165,11 +165,11 @@ them.
 **AS_PATH is the loop detector.** Each time a route crosses into another AS,
 the sender adds its own AS number to the front. pathvector does this in
 `fn prepare_outbound` in
-[`crates/pathvector-rib/src/outbound.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-rib/src/outbound.rs)
+[`crates/pathvector-rib/src/outbound.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-rib/src/outbound.rs)
 (`prepend(Asn::new(public_as))` for an external peer). A speaker that finds
 its own AS in a received path knows the route has looped. pathvector checks
 that in `fn check_as_path` on `IngressGate` in
-[`crates/pathvectord/src/daemon/ingress.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/daemon/ingress.rs):
+[`crates/pathvectord/src/daemon/ingress.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/ingress.rs):
 such a route is kept in the peer's inbox but is not eligible to be chosen
 (`IngressDrop::AsLoop`, disposition `Ineligible`, RFC 4271 §9.1.2). The length
 of the path is also an early rung on the best-path ladder (chapter 4).
@@ -204,7 +204,7 @@ it. RFC 7606 revised that: most attribute errors now make the receiver treat
 the UPDATE's routes as withdrawn ("treat-as-withdraw") or drop the one bad
 attribute, and keep the session up. pathvector applies that revision in the
 session's state machine, `FsmInput::MalformedUpdate` in
-[`crates/pathvector-session/src/fsm/mod.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-session/src/fsm/mod.rs),
+[`crates/pathvector-session/src/fsm/mod.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-session/src/fsm/mod.rs),
 and only once the session is Established. Chapter 3 follows a received route
 in detail.
 
@@ -237,7 +237,7 @@ contains `Community`).
 ### Exercise 2: a sign crosses a border
 
 Read `fn prepare_outbound` in
-[`crates/pathvector-rib/src/outbound.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-rib/src/outbound.rs).
+[`crates/pathvector-rib/src/outbound.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-rib/src/outbound.rs).
 
 **Predict:** pathvectord in AS 64496 (no confederation) originates
 `198.51.100.0/24` with an empty AS_PATH and a LOCAL_PREF of 200, and exports
@@ -259,7 +259,7 @@ treatment keeps (`keeps_next_hop`).
 ### Exercise 3: spot the loop
 
 Read `fn check_as_path` and `fn disposition` on `IngressDrop` in
-[`crates/pathvectord/src/daemon/ingress.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/daemon/ingress.rs).
+[`crates/pathvectord/src/daemon/ingress.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/ingress.rs).
 
 **Predict:** pathvectord is AS 64496. A peer announces a route whose AS_PATH
 is `64497 64496`. Is it dropped, withdrawn, or kept? What if the path were

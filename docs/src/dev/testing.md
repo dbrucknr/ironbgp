@@ -8,9 +8,9 @@
 suite (`just e2e`) runs pathvectord against real BGP daemons in containers.
 Fuzzing, coverage, soak and the performance harnesses are separate commands.
 How to choose which test to write, and what each layer proves, is
-[TESTING.md](https://github.com/dbrucknr/pathvector/blob/main/TESTING.md); the
+[TESTING.md](https://github.com/dbrucknr/ironbgp/blob/main/TESTING.md); the
 testing rules (independent oracles, negative controls) are in
-[ENGINEERING_PRINCIPLES.md](https://github.com/dbrucknr/pathvector/blob/main/ENGINEERING_PRINCIPLES.md).
+[ENGINEERING_PRINCIPLES.md](https://github.com/dbrucknr/ironbgp/blob/main/ENGINEERING_PRINCIPLES.md).
 
 ## The layers
 
@@ -49,11 +49,11 @@ observer peer's table, built from the UPDATEs it read off the wire, against
 the workload's own model. Each known failing workload is kept as a fixture in
 `tools/pathvector-loadtest/fixtures/` that `--reproduce` re-runs alone. What it does
 not yet cover (IPv6, Graceful Restart, route reflection and more) is listed in
-its [README](https://github.com/dbrucknr/pathvector/blob/main/tools/pathvector-loadtest/README.md#not-covered). Presets and flags:
+its [README](https://github.com/dbrucknr/ironbgp/blob/main/tools/pathvector-loadtest/README.md#not-covered). Presets and flags:
 [Churn and soak](../commands/benchmarks.md#churn-and-soak-soak). No
 deployment-scale soak has been run yet
-([#236](https://github.com/dbrucknr/pathvector/issues/236),
-[#286](https://github.com/dbrucknr/pathvector/issues/286)).
+([#236](https://github.com/dbrucknr/ironbgp/issues/236),
+[#286](https://github.com/dbrucknr/ironbgp/issues/286)).
 
 ## Coverage
 
@@ -63,17 +63,17 @@ CI's `coverage` job runs on every pull request and push to `main`:
 cargo llvm-cov --workspace --exclude pathvector-e2e --exclude pathvector-stress --exclude pathvector-mrt --lcov --output-path lcov.info
 ```
 
-and uploads `lcov.info` to [Codecov](https://codecov.io/gh/dbrucknr/pathvector).
+and uploads `lcov.info` to [Codecov](https://codecov.io/gh/dbrucknr/ironbgp).
 The repository's `codecov.yml` splits the report into two components, the
 daemon and libraries (product) and the test tooling (harnesses, fuzz targets,
 the MRT replayer), so tooling coverage stays visible without moving the
 headline status. Patch coverage (the lines a pull request changes) is shown on
 every pull request and never fails it. The README badge shows the product
-component; the [components page](https://app.codecov.io/gh/dbrucknr/pathvector/components)
+component; the [components page](https://app.codecov.io/gh/dbrucknr/ironbgp/components)
 shows both. A new crate must be added to exactly one of the two path lists in
 `codecov.yml`; `scripts/check-codecov-paths.py` (`just check-codecov-paths`,
 run in CI's test job) fails otherwise. Why:
-[ADR-031](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-031--coverage-reports-the-product-and-the-test-tooling-separately).
+[ADR-031](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-031--coverage-reports-the-product-and-the-test-tooling-separately).
 
 Locally (`cargo install cargo-llvm-cov` once):
 

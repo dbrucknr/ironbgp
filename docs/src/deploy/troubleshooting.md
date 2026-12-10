@@ -8,11 +8,12 @@ Each entry below starts from what you see, says how to confirm it with a log
 line, a metric or a command, then gives the cause and the fix. The log
 messages are quoted from the code, so you can search for them. Start with
 `pathvector peer list`, `curl -s http://127.0.0.1:9180/readyz` and the
-daemon's log at `RUST_LOG=info`.
+daemon's log: by default it has every warning and each session's ups,
+downs and NOTIFICATIONs ([Logging](logging.md)).
 
 For more detail on sessions and connections, run with
 `RUST_LOG=info,pathvectord=debug,pathvector_session=debug`. The log levels are described in
-[Building and running](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/README.md#building-and-running).
+[Building and running](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/README.md#building-and-running).
 
 ## A session won't establish
 
@@ -20,26 +21,26 @@ For more detail on sessions and connections, run with
 
 | Confirm | Cause | Fix |
 |---|---|---|
-| `pathvectord_bgp_sessions_terminated_total{reason="notification"}` rises: the peer is refusing our OPEN | Usually a mismatch: the AS we send is not the one the router expects (OPEN error Bad Peer AS), or a capability one side requires and the other lacks (Unsupported Capability) or an incompatible BGP Role | Compare both ends: our `local_as`/`remote_as` against the router's, the capabilities it requires, and `role` |
-| `reason="notification_sent"`: we refuse the peer's OPEN | We check the peer's OPEN: AS must equal `remote_as`, AS 0 is Bad Peer AS (RFC 7607), a zero BGP Identifier, or an iBGP peer with our own `bgp_id`, is Bad BGP Identifier (RFC 6286 §2.2), and a hold time of 1 or 2 is unacceptable (RFC 4271 §6.2) | Fix the value on whichever side is wrong |
+| Log: `NOTIFICATION received` with `notification=OPEN Message Error/...` (logged by default, once per attempt): the peer is refusing our OPEN | Usually a mismatch: the AS we send is not the one the router expects (OPEN error Bad Peer AS), or a capability one side requires and the other lacks (Unsupported Capability) or an incompatible BGP Role | Compare both ends: our `local_as`/`remote_as` against the router's, the capabilities it requires, and `role` |
+| Log: `NOTIFICATION sent` with `notification=OPEN Message Error/...`: we refuse the peer's OPEN | We check the peer's OPEN: AS must equal `remote_as`, AS 0 is Bad Peer AS (RFC 7607), a zero BGP Identifier, or an iBGP peer with our own `bgp_id`, is Bad BGP Identifier (RFC 6286 §2.2), and a hold time of 1 or 2 is unacceptable (RFC 4271 §6.2) | Fix the value on whichever side is wrong |
 | Log: `refusing to connect to <peer>: TCP MD5 is required but cannot be enforced: <reason>` | `md5_password` is set and this host cannot enforce TCP MD5 (kernel without `CONFIG_TCP_MD5SIG`, not Linux, or an IPv6 peer), with `tcp_md5_enforcement = "required"` | Run on a kernel with TCP MD5, or remove the password on both ends. `"best-effort"` connects unauthenticated, which defeats the purpose |
 | Log: `TCP MD5 key setup failed` | The kernel refused the key | The error is in the line |
 | Nothing at all on the router, no inbound attempt in our debug log | The connection never arrives: firewall, wrong `port`, or our listener is not on 179 (`bgp_port`, which needs `CAP_NET_BIND_SERVICE`) | Check reachability both ways. `BGP listener failed; dial-only for this address family` at startup means we can only dial |
-| eBGP peer more than one router hop away: our dials time out, and the router's connections never get our OPEN | Since #338 an eBGP session sends at TTL 1 unless told otherwise, so its packets die at the first router | Set `ebgp_multihop` to the number of hops (`traceroute` to the peer counts them), or `ttl_security_hops` if the router uses GTSM ([Session TTL](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/README.md#session-ttl-ebgp-multihop-and-gtsm)) |
+| eBGP peer more than one router hop away: our dials time out, and the router's connections never get our OPEN | Since #338 an eBGP session sends at TTL 1 unless told otherwise, so its packets die at the first router | Set `ebgp_multihop` to the number of hops (`traceroute` to the peer counts them), or `ttl_security_hops` if the router uses GTSM ([Session TTL](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/README.md#session-ttl-ebgp-multihop-and-gtsm)) |
 | With `ttl_security_hops`: the TCP connection opens but nothing more happens, and `TCPMinTTLDrop` in `/proc/net/netstat` rises | The router's packets arrive below `256 − ttl_security_hops`: it is farther away than configured, or it does not send at 255 (GTSM not configured on its side) | Configure GTSM on both ends with the same hop count |
 | Log: `not connecting: the session's TTL could not be set`, or `rejecting incoming connection: the session's TTL could not be set on it` | The kernel refused `IP_TTL` or `IP_MINTTL` | The error is in the line |
 | Debug log: `rejected inbound BGP connection from unknown peer` | A router connects from an address no `[[peers]]` entry has | Configure the peer by the address the router connects from |
 | Log: `rejecting inbound BGP connection: …` | An inbound connection was refused, for the reason given (for example its TCP MD5 key) | Read the reason |
 | Log mentions `BGP collision` | Both sides dialled at once; RFC 4271 §6.8 keeps one connection. Normal and transient | Only a problem if it repeats; then compare `bgp_id` on both ends |
 | Log: `max-prefix: no max_prefixes_restart configured, so the session stays down until StartPeer, …`, or `held down after max-prefix — rejecting session` | The peer sent more prefixes than `max_prefixes_v4`/`_v6` allow, and the session is held down | Find out why it sent them. Then `StartPeer` (gRPC) or restart the daemon ([Configuration](configuration.md#a-prefix-limit-on-peers-you-dont-expect-routes-from)) |
-| Log: `the peer keeps refusing the session with a Cease; no more automatic restarts until the session is started again (RFC 4486 §4)` | The router refused the session with a Cease `automatic_retry_limit` times in a row (for example it was administratively shut down) | Once the router accepts again, `StartPeer`. Consider `automatic_retry_limit` for planned maintenance windows ([Automatic restarts](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/README.md#automatic-restarts)) |
+| Log: `the peer keeps refusing the session with a Cease; no more automatic restarts until the session is started again (RFC 4486 §4)` | The router refused the session with a Cease `automatic_retry_limit` times in a row (for example it was administratively shut down) | Once the router accepts again, `StartPeer`. Consider `automatic_retry_limit` for planned maintenance windows ([Automatic restarts](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/README.md#automatic-restarts)) |
 | Log: `holding BGP sessions: none is dialled or accepted until CompleteReplay or the replay timeout`; `pathvectord_sessions_held` is 1 | `replay_timeout` is set and the controller has not called `CompleteReplay` yet | Expected after a start. If the controller never calls it, sessions start at the timeout with `replay timeout passed without CompleteReplay: starting BGP sessions with the routes originated so far; End-of-RIB is withheld until CompleteReplay` |
-| `/readyz` degraded with `replay_incomplete`; `pathvectord_replay_incomplete` is 1 and `pathvectord_sessions_held` is 0 | The replay timeout started the sessions and the controller has not called `CompleteReplay` since. No End-of-RIB is sent until it does, so a [Graceful Restart](../glossary.md#graceful-restart) peer keeps what it retained, stale, up to its own stale timer ([ADR-062](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md)) | Find out why the controller has not completed its replay (`pathvectord_replay_incomplete_seconds` says how long it has been). Once it has sent its whole set, call `CompleteReplay`. With no controller at all, set `replay_timeout = 0` |
+| `/readyz` degraded with `replay_incomplete`; `pathvectord_replay_incomplete` is 1 and `pathvectord_sessions_held` is 0 | The replay timeout started the sessions and the controller has not called `CompleteReplay` since. No End-of-RIB is sent until it does, so a [Graceful Restart](../glossary.md#graceful-restart) peer keeps what it retained, stale, up to its own stale timer ([ADR-062](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md)) | Find out why the controller has not completed its replay (`pathvectord_replay_incomplete_seconds` says how long it has been). Once it has sent its whole set, call `CompleteReplay`. With no controller at all, set `replay_timeout = 0` |
 | `reason="send_hold_timer_expired"`; log `Send Hold Timer Expired: no BGP message could be sent to the peer; closing the session` | The peer's TCP took no whole message for the SendHoldTime, at least 8 minutes (RFC 9687; on Linux a message counts once the peer's TCP has acknowledged it, ADR-067) | Look at the peer, not this daemon |
 
 The full list of what each session end means is in the
 `pathvectord_bgp_sessions_terminated_total` row of the
-[Metrics reference](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/README.md#metrics-reference).
+[Metrics reference](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/README.md#metrics-reference).
 
 ## Routes are not reaching the peer
 
@@ -50,13 +51,13 @@ The session is Established, but the router lacks routes: `ADV` in
 | Confirm | Cause | Fix |
 |---|---|---|
 | `ADV` is 0 for an eBGP peer | `export_default` is `reject`, the RFC 8212 default for eBGP: nothing is sent unless policy allows it | `export_default = "accept"` (or `pathvector policy set-export <peer> accept`, which is saved and overrides the file across restarts) |
-| `pathvector route list-originated` shows the route; `pathvector route best <prefix>` does not, or names another peer | The originated route is held but not selected. Its next hop must resolve in `next_hop_table`; one that does not resolve is not advertised | Give the host a route to the next hop (connected, static or default). A `blackhole` route covering the next hop makes it unresolvable ([Kernel routing tables](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/README.md#kernel-routing-tables)) |
-| Log: `route not selected: installed, it would take over the resolution of its own next hop` | The route would resolve its own next hop: a self-recursive route, excluded from selection ([ADR-007](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-007--self-recursive-routes-are-excluded-from-selection)) | Originate it with a next hop outside the prefix, or install routes in a `fib_table` apart from `next_hop_table` |
-| The router has the route but with our address as next hop, not the one the controller gave | `originated_next_hop_v4`/`_v6 = "rewrite"`, the default: an eBGP peer is sent the session's own address (RFC 4271 §5.1.3). `route originate` prints the peers that are sent something else | Set the peer to `"preserve"` if it should receive the requested next hop ([ADR-018](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-018--originated-routes-ebgp-next-hop-rewriting-stays-the-default-preservation-is-explicit)) |
+| `pathvector route list-originated` shows the route; `pathvector route best <prefix>` does not, or names another peer | The originated route is held but not selected. Its next hop must resolve in `next_hop_table`; one that does not resolve is not advertised | Give the host a route to the next hop (connected, static or default). A `blackhole` route covering the next hop makes it unresolvable ([Kernel routing tables](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/README.md#kernel-routing-tables)) |
+| Log: `route not selected: installed, it would take over the resolution of its own next hop` | The route would resolve its own next hop: a self-recursive route, excluded from selection ([ADR-007](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-007--self-recursive-routes-are-excluded-from-selection)) | Originate it with a next hop outside the prefix, or install routes in a `fib_table` apart from `next_hop_table` |
+| The router has the route but with our address as next hop, not the one the controller gave | `originated_next_hop_v4`/`_v6 = "rewrite"`, the default: an eBGP peer is sent the session's own address (RFC 4271 §5.1.3). `route originate` prints the peers that are sent something else | Set the peer to `"preserve"` if it should receive the requested next hop ([ADR-018](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-018--originated-routes-ebgp-next-hop-rewriting-stays-the-default-preservation-is-explicit)) |
 | `OriginateRoute` fails with `FAILED_PRECONDITION` | `--exact-next-hop` (in the API, `next_hop_requirement = NEXT_HOP_REQUIREMENT_EXACT`) was asked for, and some established peer would be sent a different next hop; nothing was originated | As above: `"preserve"` toward that peer, or drop the exact requirement |
 | IPv6 routes reach iBGP but not eBGP peers | The session runs over IPv4 and `local_ipv6` is unset, so it has no IPv6 next hop (a WARN at session up; `pathvectord_bgp_ipv6_next_hop_missing{peer}` is 1) | Set `local_ipv6`, or peer over IPv6 |
 | Routes arrive, but slowly; `pathvectord_bgp_outbound_oldest_pending_seconds` and `_pending_prefixes` stay high | The peer is being sent a full table, or is reading slowly. A full send is paced; changes made during it wait behind it | Compare `pathvectord_bgp_initial_export_seconds` with the [recorded results](../performance/index.md); look at the peer's read rate |
-| The routes vanished after a daemon restart | Originated routes are **not persisted**; the controller must replay them | Make the controller replay after every start, ideally with `replay_timeout` so peers are not sent an empty table first ([PERSISTENCE.md](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/PERSISTENCE.md#reconciling-originated-routes)) |
+| The routes vanished after a daemon restart | Originated routes are **not persisted**; the controller must replay them | Make the controller replay after every start, ideally with `replay_timeout` so peers are not sent an empty table first ([PERSISTENCE.md](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/PERSISTENCE.md#reconciling-originated-routes)) |
 
 ## FIB errors
 
@@ -64,13 +65,13 @@ Only with `fib_install = true` on Linux.
 
 | Confirm | Cause | Fix |
 |---|---|---|
-| `pathvectord_bgp_fib_write_failures_total` rising; log `not installed, though selected and advertised: <error>` | The kernel refused the write. `EPERM` means the daemon lacks `CAP_NET_ADMIN` | Grant `CAP_NET_ADMIN`, or set `fib_install = false` if this host should not forward on the routes. The route is still advertised meanwhile ([#317](https://github.com/dbrucknr/pathvector/issues/317)) |
-| `pathvectord_bgp_fib_routes_blocked` > 0; `/readyz` lists `kernel_fib_routes_not_applied` | Another route (static, IGP, connected, another speaker's) has the same prefix in the table; the daemon never replaces a route it did not add | Remove the other route if it should not be there; the BGP route is installed within 30 s after it goes ([Routes the daemon did not add](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/README.md#routes-the-daemon-did-not-add)) |
+| `pathvectord_bgp_fib_write_failures_total` rising; log `not installed, though selected and advertised: <error>` | The kernel refused the write. `EPERM` means the daemon lacks `CAP_NET_ADMIN` | Grant `CAP_NET_ADMIN`, or set `fib_install = false` if this host should not forward on the routes. The route is still advertised meanwhile ([#317](https://github.com/dbrucknr/ironbgp/issues/317)) |
+| `pathvectord_bgp_fib_routes_blocked` > 0; `/readyz` lists `kernel_fib_routes_not_applied` | Another route (static, IGP, connected, another speaker's) has the same prefix in the table; the daemon never replaces a route it did not add | Remove the other route if it should not be there; the BGP route is installed within 30 s after it goes ([Routes the daemon did not add](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/README.md#routes-the-daemon-did-not-add)) |
 | Log: `next hop does not resolve apart from this route; not installed` | The route's next hop resolves only through the route itself | As for self-recursive routes above |
-| `/readyz` 503 with `kernel_fib_journal_unwritable`; `pathvectord_bgp_fib_journal_failing` is 1 | The route journal cannot be written, so **no kernel route is changed at all**, withdrawals included | Repair the storage; recovery needs no restart (the log says `the kernel route journal can be written again; applying what waited`). Treat it as a forwarding fault and move traffic away if it persists ([The route journal](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/README.md#the-route-journal)) |
+| `/readyz` 503 with `kernel_fib_journal_unwritable`; `pathvectord_bgp_fib_journal_failing` is 1 | The route journal cannot be written, so **no kernel route is changed at all**, withdrawals included | Repair the storage; recovery needs no restart (the log says `the kernel route journal can be written again; applying what waited`). Treat it as a forwarding fault and move traffic away if it persists ([The route journal](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/README.md#the-route-journal)) |
 | Exit 1 at startup: `cannot use the kernel route journal <path>: …` | The journal's directory is not writable (for example a read-only configuration mount) | Set `fib_journal` to a writable path (a tmpfs is enough), or `fib_install = false` |
 | Startup log: `FIB integration unavailable: <error> — running without kernel route install`; `/readyz` degraded with `kernel_fib_unavailable` | The route writer could not be opened and `fib_required = false` | Fix the error; set `fib_required = true` where forwarding depends on these routes, so the daemon is not ready instead |
-| Startup log: `the table holds BGP routes this daemon has no record of adding; they are left alone, …` | Routes from a version without the journal, or from another speaker | See "Upgrading from a version without the journal" in [The route journal](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/README.md#the-route-journal) |
+| Startup log: `the table holds BGP routes this daemon has no record of adding; they are left alone, …` | Routes from a version without the journal, or from another speaker | See "Upgrading from a version without the journal" in [The route journal](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/README.md#the-route-journal) |
 
 ## A stop exits 3, or the router keeps our routes after a stop
 
@@ -79,13 +80,13 @@ our routes as stale after the stop.
 
 | Confirm | Cause | Fix |
 |---|---|---|
-| Exit status 3; log `close drain expired, NOTIFICATION delivery not confirmed: the peer did not end the connection` for the peer, and `pathvectord stopped, but NOTIFICATION delivery not confirmed` | The peer had not ended its side of the connection by 250 ms before `shutdown_deadline`, so it may not have read the Cease. If it sends anything after the daemon closes, the connection is reset and its TCP discards the unread Cease; a Graceful Restart peer then keeps our routes as stale until its restart timer ends (RFC 4724 §4.2). A router busy reading a large table can take seconds to reach the Cease | Check the router for our routes; they go when its restart or stale timer ends, or clear the neighbour there. Raise `shutdown_deadline` above the time the router takes, and the service manager's stop timeout above that ([Stopping pathvectord](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/README.md#stopping-pathvectord), ADR-075) |
+| Exit status 3; log `close drain expired, NOTIFICATION delivery not confirmed: the peer did not end the connection` for the peer, and `pathvectord stopped, but NOTIFICATION delivery not confirmed` | The peer had not ended its side of the connection by 250 ms before `shutdown_deadline`, so it may not have read the Cease. If it sends anything after the daemon closes, the connection is reset and its TCP discards the unread Cease; a Graceful Restart peer then keeps our routes as stale until its restart timer ends (RFC 4724 §4.2). A router busy reading a large table can take seconds to reach the Cease | Check the router for our routes; they go when its restart or stale timer ends, or clear the neighbour there. Raise `shutdown_deadline` above the time the router takes, and the service manager's stop timeout above that ([Stopping pathvectord](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/README.md#stopping-pathvectord), ADR-075) |
 | Exit status 1 | Something was not done: the log line at `ERROR` says which | See the line |
 
 ## Degraded start after a planned restart
 
 Only with `forwarding_state_after_restart = true`
-([ADR-027](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-027--opt-in-forwarding-state-bit-after-a-planned-restart)).
+([ADR-027](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-027--opt-in-forwarding-state-bit-after-a-planned-restart)).
 In every case below **this start cleared the Forwarding State bit**, so a
 [Graceful Restart](../glossary.md#graceful-restart) peer removes the routes it
 kept for us when the session returns, before the replay arrives. The daemon
@@ -99,7 +100,7 @@ still starts and is ready; `/readyz` reports `degraded`.
 | `planned_restart_record_not_durable` | `the planned-restart record was removed but its directory could not be flushed, …` | Check the filesystem holding the record |
 
 With `forwarding_state_after_crash = true`
-([ADR-073](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md)), the
+([ADR-073](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md)), the
 same holds for the originated-route store: each reason below means **the next
 start, or this one, clears the Forwarding State bit**.
 
@@ -115,7 +116,7 @@ originated-route store`, a warning, not a degraded reason.
 On the stop side, `cannot record the planned restart: the next start clears
 the Forwarding State bit, …` means the record was never written. The
 procedure and its limits:
-[PILOT_RUNBOOK.md, Planned restart and upgrade](https://github.com/dbrucknr/pathvector/blob/main/PILOT_RUNBOOK.md#5-planned-restart-and-upgrade).
+[PILOT_RUNBOOK.md, Planned restart and upgrade](https://github.com/dbrucknr/ironbgp/blob/main/PILOT_RUNBOOK.md#5-planned-restart-and-upgrade).
 
 ## A watch stream ends with "fell behind"
 
@@ -132,14 +133,14 @@ Fix: open a new stream and rebuild the view from its snapshot (the `Current`
 events up to `EndInitial`); never patch the old view. A stream is not a
 durable log and cannot be resumed. To make it rarer, read the stream without
 blocking on other work. Details:
-[crates/pathvector-client/README.md](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-client/README.md).
+[crates/pathvector-client/README.md](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-client/README.md).
 
 ## Still stuck
 
 - Readiness reasons and their meaning:
-  [ARCHITECTURE.md, Supervision and health](https://github.com/dbrucknr/pathvector/blob/main/ARCHITECTURE.md#supervision-and-health).
+  [ARCHITECTURE.md, Supervision and health](https://github.com/dbrucknr/ironbgp/blob/main/ARCHITECTURE.md#supervision-and-health).
 - Known gaps that may be what you are seeing:
-  [PRODUCTION_READINESS.md](https://github.com/dbrucknr/pathvector/blob/main/PRODUCTION_READINESS.md)
-  and the [open issues](https://github.com/dbrucknr/pathvector/issues).
+  [PRODUCTION_READINESS.md](https://github.com/dbrucknr/ironbgp/blob/main/PRODUCTION_READINESS.md)
+  and the [open issues](https://github.com/dbrucknr/ironbgp/issues).
 - Rolling back to the previous daemon:
-  [PILOT_RUNBOOK.md, Rollback](https://github.com/dbrucknr/pathvector/blob/main/PILOT_RUNBOOK.md#4-rollback-to-the-incumbent-daemon).
+  [PILOT_RUNBOOK.md, Rollback](https://github.com/dbrucknr/ironbgp/blob/main/PILOT_RUNBOOK.md#4-rollback-to-the-incumbent-daemon).

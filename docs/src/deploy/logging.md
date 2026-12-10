@@ -1,0 +1,209 @@
+# Logging
+
+> **You'll need to know:** what a [session](../glossary.md#session) and a
+> [NOTIFICATION](../glossary.md#notification) are.
+
+The daemon writes its log to standard output, one line per event. This page
+says which events are logged at which level, the names of the fields they
+carry, how to choose what is logged, and what that costs. The decisions are
+[ADR-078](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-078--with-rust_log-unset-the-daemon-logs-warn-and-above)
+,
+[ADR-079](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-079--logging-conventions-session-lines-on-by-default-nothing-per-route-or-per-message-above-debug)
+and
+[ADR-080](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-080--per-route-lines-at-debug-a-timed-summary-at-info-syslog-through-the-journal).
+
+## What is logged by default
+
+With `RUST_LOG` unset or empty, the daemon logs:
+
+- every **WARN** and **ERROR** line,
+- the **session lines** at INFO: each session established, each session that
+  ends, and each NOTIFICATION sent or received, and
+- the **originated-route summary** at INFO: at most one line every 10 s,
+  only when the API changed the originated routes.
+
+That is the filter `warn,pathvectord::session=info,pathvectord::route=info`.
+Its volume follows the number of sessions and how often they change, and
+the clock; not the size of the routing table. Other INFO lines (startup,
+`daemon ready`, the stop) need `RUST_LOG=info`. The line for each route
+originated or withdrawn is DEBUG: see [Per-route lines](#per-route-lines).
+
+## Levels
+
+| Level | What it is for | How many |
+|---|---|---|
+| ERROR | The daemon cannot do something it must: a lost required task, a kernel route journal it cannot write | One per fault |
+| WARN | Something to look at: a session that ended without anyone here asking for it, a NOTIFICATION for an error, refused input, a limit near or reached | One per event; some once per route while a fault lasts (a kernel install refused for each route) |
+| INFO | Something that changed and that an operator follows: a session up or ended on request, startup and stop, Graceful Restart transitions, a peer or policy change through the API | One per event, **never one per route, per UPDATE or per API call** |
+| DEBUG | Detail for diagnosis: one line per received UPDATE, per origination call, per route originated or withdrawn | Grows with the table and with what the peer and the controller send |
+| TRACE | Wire-level detail | |
+
+The rule that keeps INFO safe at any table size: a line that would be written
+once per route, per UPDATE message or per management call is DEBUG or below.
+Issue #258 moved the last INFO lines of that kind to DEBUG: the per-UPDATE
+summary and the five origination calls' lines.
+
+## The session lines
+
+All on the target `pathvectord::session`.
+
+| Message | Level | When |
+|---|---|---|
+| `session established` | INFO | A session reaches Established |
+| `session down` | INFO when this daemon was asked to stop it (`reason=operator_stop`); WARN otherwise | An Established session ends |
+| `NOTIFICATION received` | WARN | The peer sent a NOTIFICATION, in any state |
+| `NOTIFICATION sent` | INFO for an administrative Cease (Administrative Shutdown or Reset, Peer De-configured, Other Configuration Change, Connection Collision Resolution, or a Hard Reset that carries one of these); WARN for every other code | This daemon sends a NOTIFICATION, in any state |
+
+The NOTIFICATION lines cover sessions that never reach Established: a peer that
+refuses our OPEN with `OPEN Message Error/Bad Peer AS` logs a
+`NOTIFICATION received` line on each attempt, and no `session down`.
+
+They also cover a collision candidate: a second connection from the peer
+(RFC 4271 §6.8) that is staged beside the session's own until one of them is
+chosen. Its NOTIFICATION lines have the same levels and names, with
+`connection="collision_candidate"` and no `fsm_state`; the session's own lines
+have no `connection` field.
+
+A session that ends after a NOTIFICATION logs both lines:
+
+```text
+WARN session{peer=192.0.2.1 peer_as=64496}: pathvectord::session: NOTIFICATION received peer=192.0.2.1 fsm_state=Established error_code=6 error_subcode=2 notification=Cease/Administrative Shutdown
+WARN pathvectord::session: session down peer=192.0.2.1 peer_as=64496 reason="notification" error_code=6 error_subcode=2 notification=Cease/Administrative Shutdown routes="withdrawn"
+```
+
+`notification` is the code and subcode by their registered names (RFC 4271
+§4.5, RFC 4486 §3 and the IANA registries); a value with no name is
+`Unknown`. A Shutdown Communication (RFC 9003) the peer sent is logged on its
+own line, escaped.
+
+## Per-route lines
+
+The origination API can log each route it originates or withdraws, as the
+replaced speaker did. On the target `pathvectord::route`:
+
+| Message | Level | Fields |
+|---|---|---|
+| `route originated` | DEBUG | `prefix` (as the table holds it, host bits cleared), `next_hop`, `afi` (`ipv4` or `ipv6`) |
+| `route withdrawn` | DEBUG | `prefix`, `afi`. Logged for every prefix a withdrawal names, also one that was not originated |
+| `originated routes changed` | INFO | `originated_ipv4`, `originated_ipv6` (routes originated, new or replaced), `withdrawn_ipv4`, `withdrawn_ipv6` (originated routes withdrawn), `total_ipv4`, `total_ipv6` (originated now), `seconds` since the previous summary |
+
+The summary is written at most once every 10 s, and only when something
+changed, so at most 8,640 lines a day whatever the controller does. Every
+change is counted in exactly one summary. It includes the routes restored
+from the originated-route store at a start.
+
+To turn on the per-route lines and nothing else:
+
+```text
+RUST_LOG=warn,pathvectord::session=info,pathvectord::route=debug
+```
+
+Each line is written after its call has applied the route, off the state
+lock. A batch call checks once whether the lines are on; when they are off it
+copies and writes nothing per route.
+
+**What they cost.** Measured on a full table of 2.9 million IPv4 routes
+originated in batches of 100,000, release build, written to a file:
+with the lines off the load took 3.18 s; with them on, 5.35 s. The lines
+added 2.2 s, about 0.75 µs a route, and 719 MB of log, about 250 bytes a
+line. Writing the 2.9 million lines alone took 2.6 s. With the lines off,
+checking whether they are on costs nothing measurable. That was one run on one
+machine (an i9-13900K desktop, pinned to 6 cores); expect the same order of magnitude, not
+these numbers. The journal is slower than a file.
+
+**What they do to the journal.** journald drops a service's lines beyond
+`RateLimitBurst=` (10,000) in `RateLimitIntervalSec=` (30 s) by default
+(journald.conf(5)): a full table's per-route lines would be mostly dropped,
+with a line saying how many. If you send them to the journal, lift the limit
+for the daemon's unit with `LogRateLimitIntervalSec=0` (systemd.exec(5)), and
+size the journal for them; or send standard output to a file
+(`StandardOutput=append:/var/log/pathvectord.log`) and rotate it.
+
+## Field names
+
+These names are stable; search and alert on them.
+
+| Field | Meaning |
+|---|---|
+| `peer` | The peer's address |
+| `peer_as` | The peer's AS: configured (`session` span, `session down`) or from its OPEN (`session established`) |
+| `peer_bgp_id` | The peer's BGP Identifier |
+| `local_address` | This side's address on the session's connection |
+| `hold_time` | The negotiated hold time, in seconds |
+| `reason` | Why a session ended: `notification` (received), `notification_sent`, `unclean` (the connection was lost with no NOTIFICATION), `send_hold_timer_expired`, `operator_stop`. The same values as the `reason` label of `pathvectord_bgp_sessions_terminated_total` |
+| `error_code`, `error_subcode` | A NOTIFICATION's code and subcode, as numbers |
+| `notification` | The same, by name: `Cease/Administrative Shutdown` |
+| `routes` | What became of the peer's routes at `session down`: `withdrawn`, or kept as stale for Graceful Restart (`stale_ipv4`, `stale_ipv6`, `stale_ipv4_ipv6`, with `restart_time` in seconds) |
+| `fsm_state` | The session's state when a NOTIFICATION was received on its own connection |
+| `connection` | `collision_candidate` on a NOTIFICATION line about a collision candidate; absent for the session's own connection |
+| `prefix`, `next_hop`, `afi` | A route: its prefix, next hop and address family (`ipv4`, `ipv6`) |
+
+## The session span
+
+Every line from a session's task is logged inside a span named `session`
+with the peer's `peer` and `peer_as`, so it can be told apart from another
+session's, whatever its level:
+
+```text
+WARN session{peer=192.0.2.1 peer_as=64496}: pathvector_session::transport: error reading from the peer ...
+```
+
+The span is created at ERROR level so that every filter that logs anything
+enables it. Lines the daemon writes about a peer outside its session task
+(`session down`, a route rejected on import) carry a `peer` field instead.
+
+## Choosing what is logged
+
+`RUST_LOG` replaces the default when it names at least one valid directive.
+A directive is a level, or a target and a level.
+
+| `RUST_LOG` | Logs |
+|---|---|
+| unset or empty | WARN and above, the session lines and the route summary (the default) |
+| `warn,pathvectord::session=info,pathvectord::route=debug` | The default, and a line per route originated or withdrawn |
+| `info` | Every INFO line too: startup, stop, Graceful Restart, API peer and policy changes. Safe at any table size; no per-route line |
+| `warn,pathvectord=debug` | DEBUG from the daemon: a line per received UPDATE, per origination call and per route |
+| `info,pathvectord=debug,pathvector_session=debug` | What [Troubleshooting](troubleshooting.md) asks for |
+| `error` | Errors only, not even the session lines |
+
+A target matches every target that starts with it: `pathvectord` includes
+`pathvectord::session`.
+
+## Syslog
+
+Run the daemon under systemd and let the journal carry its log to syslog.
+That needs no setting in the daemon and nothing to install.
+
+- Standard output goes to the journal by default (`StandardOutput=journal`).
+  Set `SyslogIdentifier=pathvectord` in the unit so syslog shows that name.
+- The daemon knows its standard output is the journal from `JOURNAL_STREAM`,
+  which systemd sets (systemd.exec(5)). It then starts each line with the
+  syslog severity of its level, `<3>` ERROR, `<4>` WARN, `<6>` INFO, `<7>`
+  DEBUG and TRACE (RFC 5424 §6.2.1). journald reads that prefix as the line's
+  priority and removes it (`SyslogLevelPrefix=`, on by default), so a WARN
+  line reaches syslog as `warning`, not as `info`. `journalctl -u pathvectord
+  -p warning` shows only WARN and ERROR.
+- From the journal, the syslog daemon takes the lines: rsyslog with its
+  `imjournal` module, or journald with `ForwardToSyslog=yes`
+  (journald.conf(5)). Which one your distribution uses is its default; check
+  it once.
+- Colour escapes are written only to a terminal, never to the journal or a
+  file.
+
+A unit's logging part:
+
+```ini
+[Service]
+ExecStart=/usr/local/bin/pathvectord /etc/pathvectord.toml
+SyslogIdentifier=pathvectord
+# Only if the per-route lines are on (see Per-route lines above):
+# LogRateLimitIntervalSec=0
+```
+
+In a container, use the runtime's log driver (Docker's `--log-driver=syslog`
+or `journald`). There the daemon writes no priority prefix, so every line
+has the driver's one priority; the level is still in the line's text.
+
+The daemon has no syslog output of its own (RFC 5424 over a socket). It would
+duplicate what the journal does, and add its own failure modes: a blocked or
+lost socket, and a second rate limit. The decision is ADR-080.

@@ -65,7 +65,7 @@ one may survive; the one started by the speaker with the higher BGP Identifier
     unicast): without it for a family, routes of that family are not exchanged.
     pathvector discards, and counts, any route, withdrawal or End-of-RIB a peer
     sends for a family the session did not negotiate, and applies the rest of
-    the UPDATE ([ADR-057](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md)).
+    the UPDATE ([ADR-057](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md)).
   - *Four-octet AS numbers*: AS numbers above 65535.
   - *Extended Messages*: messages up to 65,535 octets instead of 4,096.
   - *Graceful Restart*: see [Graceful Restart](graceful-restart.md).
@@ -130,7 +130,7 @@ passed on; "optional non-transitive" ones are dropped.
 - Peers are configured under `[[peers]]` (`address`, `remote_as`, `port`); the
   daemon's own AS, identifier and proposed hold time are `local_as`, `bgp_id`
   and `hold_time` (default 90) under `[daemon]`. See
-  [crates/pathvectord/README.md, Configuration](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/README.md#configuration).
+  [crates/pathvectord/README.md, Configuration](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/README.md#configuration).
 - `pathvector peer list` shows each peer's FSM state; `pathvector watch peers`
   streams changes. `pathvectord check` refuses a `hold_time` of 1 or 2.
 - After a session ends or fails, pathvectord waits `idle_hold_time` (default
@@ -247,7 +247,7 @@ speaker SHOULD use the IP address of the interface that the speaker uses to
 establish the BGP connection to peer X". Also: "A route originated by a BGP
 speaker SHALL NOT be advertised to a peer using an address of that peer as
 NEXT_HOP." pathvectord's handling of the next hop of routes it originates is
-ADR-018 in [DECISIONS.md](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-018--originated-routes-ebgp-next-hop-rewriting-stays-the-default-preservation-is-explicit).
+ADR-018 in [DECISIONS.md](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-018--originated-routes-ebgp-next-hop-rewriting-stays-the-default-preservation-is-explicit).
 
 ### Other address families: RFC 4760
 
@@ -282,7 +282,7 @@ amends RFC 4271 §6.3:
 RFC 4760 §7 says an incorrect MP_REACH_NLRI or MP_UNREACH_NLRI requires deleting
 that family's routes from the neighbour, and the speaker "MAY terminate the BGP
 session". pathvectord resets the session in that case: ADR-030 in
-[DECISIONS.md](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-030--an-incorrect-multiprotocol-attribute-resets-the-session).
+[DECISIONS.md](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-030--an-incorrect-multiprotocol-attribute-resets-the-session).
 An unrecognised *well-known* attribute is not amended by RFC 7606 and remains a
 session reset under RFC 4271 §6.3.
 

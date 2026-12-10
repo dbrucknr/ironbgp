@@ -114,6 +114,32 @@ impl NotificationError {
         }
     }
 
+    /// The (Error Code, Error Subcode) pair this error is sent as.
+    #[must_use]
+    pub fn codes(&self) -> (u8, u8) {
+        self.as_codes()
+    }
+
+    /// The registered name of the Error Code (RFC 4271 §4.5, and the IANA "BGP
+    /// Error (Notification) Codes" registry for codes added later), or
+    /// `"Unknown"`. Written to the log, so that an operator need not decode
+    /// the numbers.
+    #[must_use]
+    pub fn code_name(&self) -> &'static str {
+        code_name(self.as_codes().0)
+    }
+
+    /// The registered name of the Error Subcode under this Error Code, or
+    /// `"Unknown"`. A code with no subcodes of its own (Hold Timer Expired,
+    /// Send Hold Timer Expired) names subcode 0 `"Unspecific"`: RFC 4271 §4.5,
+    /// "If no appropriate Error Subcode is defined, then a zero (Unspecific)
+    /// value is used".
+    #[must_use]
+    pub fn subcode_name(&self) -> &'static str {
+        let (code, subcode) = self.as_codes();
+        subcode_name(code, subcode)
+    }
+
     pub(super) fn as_codes(&self) -> (u8, u8) {
         match self {
             Self::MessageHeader(s) => (1, s.as_u8()),
@@ -128,6 +154,67 @@ impl NotificationError {
             Self::SendHoldTimerExpired => (8, 0),
             Self::Unknown { code, subcode } => (*code, *subcode),
         }
+    }
+}
+
+/// Error Code names: RFC 4271 §4.5 for 1 to 6, RFC 7313 for 7, RFC 9687 for 8.
+fn code_name(code: u8) -> &'static str {
+    match code {
+        1 => "Message Header Error",
+        2 => "OPEN Message Error",
+        3 => "UPDATE Message Error",
+        4 => "Hold Timer Expired",
+        5 => "Finite State Machine Error",
+        6 => "Cease",
+        7 => "ROUTE-REFRESH Message Error",
+        8 => "Send Hold Timer Expired",
+        _ => "Unknown",
+    }
+}
+
+/// Error Subcode names, by code: RFC 4271 §4.5 (codes 1 to 3, and "zero
+/// (Unspecific)"), RFC 5492 (OPEN 7), RFC 9234 (OPEN 11), RFC 6608 (code 5),
+/// RFC 4486 §3 with RFC 8538 and RFC 9384 (code 6), RFC 7313 (code 7). Values
+/// the IANA registries mark deprecated or reserved are `"Unknown"`.
+fn subcode_name(code: u8, subcode: u8) -> &'static str {
+    match (code, subcode) {
+        (1..=4 | 8, 0) => "Unspecific",
+        (1, 1) => "Connection Not Synchronized",
+        (1, 2) => "Bad Message Length",
+        (1, 3) => "Bad Message Type",
+        (2, 1) => "Unsupported Version Number",
+        (2, 2) => "Bad Peer AS",
+        (2, 3) => "Bad BGP Identifier",
+        (2, 4) => "Unsupported Optional Parameter",
+        (2, 6) => "Unacceptable Hold Time",
+        (2, 7) => "Unsupported Capability",
+        (2, 11) => "Role Mismatch",
+        (3, 1) => "Malformed Attribute List",
+        (3, 2) => "Unrecognized Well-known Attribute",
+        (3, 3) => "Missing Well-known Attribute",
+        (3, 4) => "Attribute Flags Error",
+        (3, 5) => "Attribute Length Error",
+        (3, 6) => "Invalid ORIGIN Attribute",
+        (3, 8) => "Invalid NEXT_HOP Attribute",
+        (3, 9) => "Optional Attribute Error",
+        (3, 10) => "Invalid Network Field",
+        (3, 11) => "Malformed AS_PATH",
+        (5, 0) => "Unspecified Error",
+        (5, 1) => "Receive Unexpected Message in OpenSent State",
+        (5, 2) => "Receive Unexpected Message in OpenConfirm State",
+        (5, 3) => "Receive Unexpected Message in Established State",
+        (6, 1) => "Maximum Number of Prefixes Reached",
+        (6, 2) => "Administrative Shutdown",
+        (6, 3) => "Peer De-configured",
+        (6, 4) => "Administrative Reset",
+        (6, 5) => "Connection Rejected",
+        (6, 6) => "Other Configuration Change",
+        (6, 7) => "Connection Collision Resolution",
+        (6, 8) => "Out of Resources",
+        (6, 9) => "Hard Reset",
+        (6, 10) => "BFD Down",
+        (7, 1) => "Invalid Message Length",
+        _ => "Unknown",
     }
 }
 
@@ -569,6 +656,120 @@ mod tests {
                 data: vec![],
             };
             assert_eq!(roundtrip(&msg), msg);
+        }
+    }
+
+    // ── Names for the log ─────────────────────────────────────────────────────
+
+    /// The IANA "BGP Error (Notification) Codes" registry and its subcode
+    /// registries, copied from
+    /// <https://www.iana.org/assignments/bgp-parameters/bgp-parameters.txt>
+    /// (2026-12-10) and not from the code under test. "Reserved",
+    /// "Deprecated" and "Unassigned" values are left out: they are named
+    /// "Unknown". Code 9 (Loss of LSDB Synchronization, RFC 9815) is BGP-LS,
+    /// which this daemon does not speak, and is left out too.
+    const IANA_CODES: &[(u8, &str)] = &[
+        (1, "Message Header Error"),
+        (2, "OPEN Message Error"),
+        (3, "UPDATE Message Error"),
+        (4, "Hold Timer Expired"),
+        (5, "Finite State Machine Error"),
+        (6, "Cease"),
+        (7, "ROUTE-REFRESH Message Error"),
+        (8, "Send Hold Timer Expired"),
+    ];
+    const IANA_SUBCODES: &[(u8, u8, &str)] = &[
+        // Message Header Error subcodes
+        (1, 0, "Unspecific"),
+        (1, 1, "Connection Not Synchronized"),
+        (1, 2, "Bad Message Length"),
+        (1, 3, "Bad Message Type"),
+        // OPEN Message Error subcodes (5, 8, 9 and 10 deprecated)
+        (2, 0, "Unspecific"),
+        (2, 1, "Unsupported Version Number"),
+        (2, 2, "Bad Peer AS"),
+        (2, 3, "Bad BGP Identifier"),
+        (2, 4, "Unsupported Optional Parameter"),
+        (2, 6, "Unacceptable Hold Time"),
+        (2, 7, "Unsupported Capability"),
+        (2, 11, "Role Mismatch"),
+        // UPDATE Message Error subcodes (7 deprecated)
+        (3, 0, "Unspecific"),
+        (3, 1, "Malformed Attribute List"),
+        (3, 2, "Unrecognized Well-known Attribute"),
+        (3, 3, "Missing Well-known Attribute"),
+        (3, 4, "Attribute Flags Error"),
+        (3, 5, "Attribute Length Error"),
+        (3, 6, "Invalid ORIGIN Attribute"),
+        (3, 8, "Invalid NEXT_HOP Attribute"),
+        (3, 9, "Optional Attribute Error"),
+        (3, 10, "Invalid Network Field"),
+        (3, 11, "Malformed AS_PATH"),
+        // RFC 4271 §4.5: codes without subcodes use "zero (Unspecific)".
+        (4, 0, "Unspecific"),
+        (8, 0, "Unspecific"),
+        // BGP Finite State Machine Error Subcodes
+        (5, 0, "Unspecified Error"),
+        (5, 1, "Receive Unexpected Message in OpenSent State"),
+        (5, 2, "Receive Unexpected Message in OpenConfirm State"),
+        (5, 3, "Receive Unexpected Message in Established State"),
+        // BGP Cease NOTIFICATION message subcodes (0 reserved)
+        (6, 1, "Maximum Number of Prefixes Reached"),
+        (6, 2, "Administrative Shutdown"),
+        (6, 3, "Peer De-configured"),
+        (6, 4, "Administrative Reset"),
+        (6, 5, "Connection Rejected"),
+        (6, 6, "Other Configuration Change"),
+        (6, 7, "Connection Collision Resolution"),
+        (6, 8, "Out of Resources"),
+        (6, 9, "Hard Reset"),
+        (6, 10, "BFD Down"),
+        // BGP ROUTE-REFRESH Message Error subcodes (0 reserved)
+        (7, 1, "Invalid Message Length"),
+    ];
+
+    /// Every (code, subcode) pair, against the registries above: a listed
+    /// pair has its registered name and every other pair is "Unknown".
+    #[test]
+    fn every_code_and_subcode_is_named_as_the_registry_names_it() {
+        for code in 0..=u8::MAX {
+            let expected = IANA_CODES
+                .iter()
+                .find(|(c, _)| *c == code)
+                .map_or("Unknown", |(_, name)| name);
+            assert_eq!(code_name(code), expected, "code {code}");
+            for subcode in 0..=u8::MAX {
+                let expected = IANA_SUBCODES
+                    .iter()
+                    .find(|(c, s, _)| (*c, *s) == (code, subcode))
+                    .map_or("Unknown", |(_, _, name)| name);
+                assert_eq!(
+                    subcode_name(code, subcode),
+                    expected,
+                    "code {code} subcode {subcode}"
+                );
+            }
+        }
+    }
+
+    /// The names through the decoded error: what a received NOTIFICATION is
+    /// logged as.
+    #[test]
+    fn a_decoded_notification_is_named_by_its_wire_codes() {
+        let cases = [
+            ((6, 2), "Cease", "Administrative Shutdown"),
+            ((2, 2), "OPEN Message Error", "Bad Peer AS"),
+            ((4, 0), "Hold Timer Expired", "Unspecific"),
+            ((6, 9), "Cease", "Hard Reset"),
+            ((3, 11), "UPDATE Message Error", "Malformed AS_PATH"),
+            ((6, 77), "Cease", "Unknown"),
+            ((42, 7), "Unknown", "Unknown"),
+        ];
+        for ((code, subcode), code_name, subcode_name) in cases {
+            let error = NotificationError::from_codes(code, subcode);
+            assert_eq!(error.codes(), (code, subcode));
+            assert_eq!(error.code_name(), code_name, "{code}/{subcode}");
+            assert_eq!(error.subcode_name(), subcode_name, "{code}/{subcode}");
         }
     }
 

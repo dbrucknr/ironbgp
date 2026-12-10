@@ -9,7 +9,7 @@ router connects to it and streams what its BGP sessions carry, and the station
 rebuilds per-peer views of the router's tables. It never sends anything to a
 router, and pathvectord itself does not send BMP.
 
-The crate's [README](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-bmp/README.md)
+The crate's [README](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-bmp/README.md)
 is the authoritative description; its clause-by-clause compliance table is
 rendered at [RFC compliance: pathvector-bmp](../gen/rfc/pathvector-bmp.md).
 
@@ -35,11 +35,11 @@ Tested by unit and message tests, a replay of a GoBGP 4.12.0 capture
 
 | Gap | Issue |
 |---|---|
-| Route Monitoring that uses ADD-PATH is refused (`Anomaly::AddPathUnsupported`), not applied; GoBGP's Loc-RIB stream is one such case | [#331](https://github.com/dbrucknr/pathvector/issues/331) |
-| The station only listens; it cannot connect out to a router that waits for the station | [#332](https://github.com/dbrucknr/pathvector/issues/332) |
-| Empty mandatory attributes in a pre-policy Adj-RIB-Out are not treated as self-originated (RFC 8671 §5.2) | [#333](https://github.com/dbrucknr/pathvector/issues/333) |
-| Interop is tested against GoBGP only, not FRR | [#334](https://github.com/dbrucknr/pathvector/issues/334) |
-| pathvectord cannot send BMP to a station (the router side) | [#335](https://github.com/dbrucknr/pathvector/issues/335) |
+| Route Monitoring that uses ADD-PATH is refused (`Anomaly::AddPathUnsupported`), not applied; GoBGP's Loc-RIB stream is one such case | [#331](https://github.com/dbrucknr/ironbgp/issues/331) |
+| The station only listens; it cannot connect out to a router that waits for the station | [#332](https://github.com/dbrucknr/ironbgp/issues/332) |
+| Empty mandatory attributes in a pre-policy Adj-RIB-Out are not treated as self-originated (RFC 8671 §5.2) | [#333](https://github.com/dbrucknr/ironbgp/issues/333) |
+| Interop is tested against GoBGP only, not FRR | [#334](https://github.com/dbrucknr/ironbgp/issues/334) |
+| pathvectord cannot send BMP to a station (the router side) | [#335](https://github.com/dbrucknr/ironbgp/issues/335) |
 
 The views are decoded, not byte-exact: UPDATEs go through the session codec,
 which applies RFC 7606 error handling before a route is stored. State lasts as

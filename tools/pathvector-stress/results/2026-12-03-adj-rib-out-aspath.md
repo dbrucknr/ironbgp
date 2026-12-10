@@ -2,7 +2,7 @@
 
 Memory of `main` against the change that shares the exported `AS_PATH` inside
 the Adj-RIB-Out and pre-sizes it for the initial dump (P2 and P9 of the 3M
-memory profile, [#281](https://github.com/dbrucknr/pathvector/issues/281)).
+memory profile, [#281](https://github.com/dbrucknr/ironbgp/issues/281)).
 It answers one question: how much do steady-state and peak RSS drop at 3M
 routes with 1 and 2 receivers? Medians of 2 runs, range in `[min–max]`. The
 runs were interleaved: main, branch, main, branch, and so on. The rows are

@@ -109,7 +109,7 @@ A project that pinned a commit, for example
 
 ```toml
 [dependencies]
-pathvector-client = { git = "https://github.com/dbrucknr/pathvector", rev = "0123abc" }
+pathvector-client = { git = "https://github.com/dbrucknr/ironbgp", rev = "0123abc" }
 ```
 
 switches to the release with:

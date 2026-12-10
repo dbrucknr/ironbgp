@@ -15,6 +15,6 @@
 
 ## Sources
 
-- [ARCHITECTURE.md, Supervision and health](https://github.com/dbrucknr/pathvector/blob/main/ARCHITECTURE.md#supervision-and-health)
-- [ARCHITECTURE.md, Shutdown](https://github.com/dbrucknr/pathvector/blob/main/ARCHITECTURE.md#shutdown)
-- [DECISIONS.md (ADR-032)](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md)
+- [ARCHITECTURE.md, Supervision and health](https://github.com/dbrucknr/ironbgp/blob/main/ARCHITECTURE.md#supervision-and-health)
+- [ARCHITECTURE.md, Shutdown](https://github.com/dbrucknr/ironbgp/blob/main/ARCHITECTURE.md#shutdown)
+- [DECISIONS.md (ADR-032)](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md)
