@@ -599,17 +599,17 @@ async fn start(args: &Args, kind: Kind, peers: usize, dir: &Path) -> Res<()> {
                     loader_as(i)
                 );
             }
-            std::fs::write(dir.join("pathvectord.toml"), s).map_err(|e| e.to_string())?;
+            std::fs::write(dir.join("ironbgpd.toml"), s).map_err(|e| e.to_string())?;
             let log = std::fs::File::create(dir.join("daemon.log")).map_err(|e| e.to_string())?;
             let child = std::process::Command::new(&args.ironbgpd_bin)
-                .arg(abs.join("pathvectord.toml"))
+                .arg(abs.join("ironbgpd.toml"))
                 .stdout(Stdio::from(log.try_clone().map_err(|e| e.to_string())?))
                 .stderr(Stdio::from(log))
                 .spawn()
                 .map_err(|e| format!("ironbgpd: {e}"))?;
             // Kept so `wait_pid` measures this process and `stop` can kill
             // *and reap* it.
-            *PATHVECTORD.lock().expect("lock") = Some(child);
+            *IRONBGPD.lock().expect("lock") = Some(child);
             Ok(())
         }
         Kind::Bird => {
@@ -705,7 +705,7 @@ async fn start(args: &Args, kind: Kind, peers: usize, dir: &Path) -> Res<()> {
 }
 
 /// The ironbgpd this harness started, if it is running.
-static PATHVECTORD: std::sync::Mutex<Option<std::process::Child>> = std::sync::Mutex::new(None);
+static IRONBGPD: std::sync::Mutex<Option<std::process::Child>> = std::sync::Mutex::new(None);
 
 /// Kills what this run started: the ironbgpd child (killed and reaped),
 /// or the container (`docker rm -f` returns once it is gone). Fails if the
@@ -713,7 +713,7 @@ static PATHVECTORD: std::sync::Mutex<Option<std::process::Child>> = std::sync::M
 /// waiting on a Docker that has stopped answering.
 async fn stop(kind: Kind) -> Res<()> {
     if kind == Kind::Ironbgpd {
-        let child = PATHVECTORD.lock().expect("lock").take();
+        let child = IRONBGPD.lock().expect("lock").take();
         if let Some(mut child) = child {
             let _ = child.kill();
             let _ = child.wait();
@@ -756,7 +756,7 @@ async fn remove_container(mut cmd: Command, limit: Duration) -> Res<()> {
 /// Never a same-named process elsewhere on the host.
 async fn wait_pid(kind: Kind, name: &str) -> Res<u32> {
     if kind == Kind::Ironbgpd {
-        let pid = PATHVECTORD
+        let pid = IRONBGPD
             .lock()
             .expect("lock")
             .as_ref()
@@ -846,7 +846,7 @@ async fn wait_ready(kind: Kind) -> Res<()> {
         sleep(Duration::from_millis(100)).await;
     }
     let exited = kind == Kind::Ironbgpd
-        && PATHVECTORD
+        && IRONBGPD
             .lock()
             .expect("lock")
             .as_mut()

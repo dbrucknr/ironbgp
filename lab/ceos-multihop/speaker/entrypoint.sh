@@ -11,4 +11,4 @@ ip -6 addr add 2001:db8:100::2/64 dev eth1 nodad
 ip link set eth1 up
 ip route add 203.0.113.0/24 via 198.51.100.1
 ip -6 route add 2001:db8:400::/64 via 2001:db8:100::1
-exec ironbgpd /lab/pathvectord.toml
+exec ironbgpd /lab/ironbgpd.toml

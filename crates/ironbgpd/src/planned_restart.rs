@@ -350,8 +350,8 @@ mod tests {
     #[test]
     fn the_record_is_beside_the_config_file() {
         assert_eq!(
-            beside_config(Path::new("/etc/pathvectord.toml")),
-            PathBuf::from("/etc/pathvectord.toml.planned-restart")
+            beside_config(Path::new("/etc/ironbgpd.toml")),
+            PathBuf::from("/etc/ironbgpd.toml.planned-restart")
         );
     }
 
@@ -369,7 +369,7 @@ mod tests {
     #[test]
     fn a_record_is_used_by_one_start_only() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("pathvectord.toml.planned-restart");
+        let path = dir.path().join("ironbgpd.toml.planned-restart");
         record(&path).unwrap();
         assert!(path.exists());
         assert_eq!(take(&path, HOUR).previous_stop(), PreviousStop::Planned);
@@ -380,7 +380,7 @@ mod tests {
     #[test]
     fn the_probe_leaves_nothing_behind() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("pathvectord.toml.planned-restart");
+        let path = dir.path().join("ironbgpd.toml.planned-restart");
         probe(&path).unwrap();
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
@@ -413,7 +413,7 @@ mod tests {
     #[test]
     fn a_directory_is_not_a_record_and_is_left_alone() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("pathvectord.toml.planned-restart");
+        let path = dir.path().join("ironbgpd.toml.planned-restart");
         std::fs::create_dir(&path).unwrap();
         let before = std::fs::metadata(&path).unwrap().modified().unwrap();
         let taken = take(&path, HOUR);
@@ -437,7 +437,7 @@ mod tests {
     #[test]
     fn a_record_without_the_planned_line_is_not_believed() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("pathvectord.toml.planned-restart");
+        let path = dir.path().join("ironbgpd.toml.planned-restart");
         for text in [
             "",
             "# a comment\n",
@@ -498,7 +498,7 @@ mod tests {
     #[test]
     fn the_removal_is_flushed_before_the_record_is_believed() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("pathvectord.toml.planned-restart");
+        let path = dir.path().join("ironbgpd.toml.planned-restart");
         record(&path).unwrap();
         let disk = flushes(&path, false);
         let taken = take_on(&path, HOUR, &disk);
@@ -514,7 +514,7 @@ mod tests {
     #[test]
     fn a_removal_that_cannot_be_flushed_is_not_believed() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("pathvectord.toml.planned-restart");
+        let path = dir.path().join("ironbgpd.toml.planned-restart");
         record(&path).unwrap();
         let taken = take_on(&path, HOUR, &flushes(&path, true));
         assert!(matches!(taken, Taken::NotDurable { .. }), "{taken:?}");
@@ -596,7 +596,7 @@ mod tests {
     #[test]
     fn a_stuck_record_is_rewritten_so_no_later_start_believes_it() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("pathvectord.toml.planned-restart");
+        let path = dir.path().join("ironbgpd.toml.planned-restart");
         record(&path).unwrap();
         set_mode(dir.path(), 0o500);
         if std::fs::remove_file(&path).is_ok() {
@@ -628,7 +628,7 @@ mod tests {
     #[test]
     fn a_stuck_read_only_record_is_backdated_instead() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("pathvectord.toml.planned-restart");
+        let path = dir.path().join("ironbgpd.toml.planned-restart");
         record(&path).unwrap();
         set_mode(&path, 0o400);
         set_mode(dir.path(), 0o500);
@@ -662,7 +662,7 @@ mod tests {
     #[test]
     fn a_record_older_than_the_restart_time_is_not_believed_but_is_removed() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("pathvectord.toml.planned-restart");
+        let path = dir.path().join("ironbgpd.toml.planned-restart");
         record(&path).unwrap();
         let written = std::time::SystemTime::now() - Duration::from_secs(301);
         std::fs::File::options()
@@ -689,7 +689,7 @@ mod tests {
     #[test]
     fn a_record_from_the_future_is_not_believed() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("pathvectord.toml.planned-restart");
+        let path = dir.path().join("ironbgpd.toml.planned-restart");
         record(&path).unwrap();
         let written = std::time::SystemTime::now() + Duration::from_secs(3600);
         std::fs::File::options()

@@ -10,7 +10,7 @@
 //! 1. `originate` — the whole set through the API, no session up.
 //! 2. `advertise` — both receivers start; time from Established until each
 //!    holds exactly N routes.
-//!    The lock window: `pathvectord_state_lock_{hold,wait}_seconds` scraped
+//!    The lock window: `ironbgpd_state_lock_{hold,wait}_seconds` scraped
 //!    just before the receivers start and once every receiver is full; the
 //!    difference, per lock kind, is reported as count, sum and bucket bounds.
 //! 3. `change-during-dump` (ironbgpd only) — `--change-dumps` times,
@@ -1000,7 +1000,7 @@ fn gobgp_config() -> String {
 async fn start_dut(args: &Args, dut: Dut, dir: &Path, log_name: &str) -> Res<DutHandle> {
     match dut {
         Dut::Ironbgpd => {
-            let conf = dir.join("pathvectord.toml");
+            let conf = dir.join("ironbgpd.toml");
             std::fs::write(&conf, ironbgpd_config(&args.daemon_setting))
                 .map_err(|e| e.to_string())?;
             let log = std::fs::File::create(dir.join(log_name)).map_err(|e| e.to_string())?;
@@ -1214,10 +1214,7 @@ async fn dut_table_size(dut: &mut DutHandle) -> Res<u64> {
             let m = scrape_metrics().await?;
             metric(
                 &m,
-                &format!(
-                    "pathvectord_bgp_originated_routes{{afi=\"{}\"}}",
-                    afi_label()
-                ),
+                &format!("ironbgpd_bgp_originated_routes{{afi=\"{}\"}}", afi_label()),
             )
             .map(|v| v as u64)
             .ok_or_else(|| "no originated_routes metric".into())
@@ -1296,7 +1293,7 @@ async fn updates_sent(dut: &mut DutHandle, i: usize) -> Option<u64> {
             metric(
                 &m,
                 &format!(
-                    "pathvectord_bgp_updates_sent_total{{peer=\"{}\"}}",
+                    "ironbgpd_bgp_updates_sent_total{{peer=\"{}\"}}",
                     receiver_addr(i)
                 ),
             )
@@ -2352,7 +2349,7 @@ async fn complete_replay_unbounded() -> Res<()> {
     non_camel_case_types
 )]
 mod pv_proto {
-    include!(concat!(env!("OUT_DIR"), "/pathvector.v1.rs"));
+    include!(concat!(env!("OUT_DIR"), "/ironbgp.v1.rs"));
 }
 
 #[allow(clippy::too_many_arguments, clippy::cast_precision_loss)]
@@ -2461,7 +2458,7 @@ async fn replay(
 // CLI socket polls exactly the prefixes in flight (`show route <p>/32`, tens of
 // microseconds each), so a change is timed to a few milliseconds. Whether the
 // dump was still running when a change was made is read from the daemon's
-// End-of-RIB histogram (`pathvectord_bgp_initial_export_seconds`), scraped
+// End-of-RIB histogram (`ironbgpd_bgp_initial_export_seconds`), scraped
 // every few milliseconds; those are the daemon's own account, used only to
 // classify changes, never for a verdict.
 
@@ -2885,7 +2882,7 @@ fn eor_counts(text: &str) -> Vec<f64> {
         .map(|&i| {
             prom_value(
                 &s,
-                "pathvectord_bgp_initial_export_seconds_count",
+                "ironbgpd_bgp_initial_export_seconds_count",
                 &[
                     ("peer", &receiver_addr(i).to_string()),
                     ("afi", afi_label()),
@@ -2903,7 +2900,7 @@ fn sessions_up(text: &str) -> Vec<bool> {
         .map(|&i| {
             prom_value(
                 &s,
-                "pathvectord_bgp_session_up",
+                "ironbgpd_bgp_session_up",
                 &[("peer", &receiver_addr(i).to_string())],
             ) == Some(1.0)
         })
@@ -3485,7 +3482,7 @@ async fn change_during_dump(
                 let sum = |s: &[PromSample]| {
                     prom_value(
                         s,
-                        "pathvectord_bgp_initial_export_seconds_sum",
+                        "ironbgpd_bgp_initial_export_seconds_sum",
                         &[("peer", &peer), ("afi", afi_label())],
                     )
                     .unwrap_or(0.0)
@@ -3814,8 +3811,8 @@ fn hist_add(a: &Hist, b: &Hist) -> Hist {
     }
 }
 
-const LOCK_HOLD: &str = "pathvectord_state_lock_hold_seconds";
-const LOCK_WAIT: &str = "pathvectord_state_lock_wait_seconds";
+const LOCK_HOLD: &str = "ironbgpd_state_lock_hold_seconds";
+const LOCK_WAIT: &str = "ironbgpd_state_lock_wait_seconds";
 
 /// Lock histograms observed in a window, by (`hold` or `wait`, kind).
 type LockHists = BTreeMap<(String, String), Hist>;

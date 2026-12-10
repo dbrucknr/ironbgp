@@ -37,7 +37,7 @@ crates/ironbgpd/tests/fib_table_next_hop/run.sh
 there. On a Linux host with BIRD 2 and iproute2, `lab.sh` also runs directly:
 
 ```bash
-sudo PATHVECTORD=target/debug/ironbgpd PATHVECTOR=target/debug/ironbgp crates/ironbgpd/tests/fib_table_next_hop/lab.sh
+sudo IRONBGPD=target/debug/ironbgpd IRONBGP=target/debug/ironbgp crates/ironbgpd/tests/fib_table_next_hop/lab.sh
 ```
 
 It creates its own network namespaces, so no route is added to the host's tables.

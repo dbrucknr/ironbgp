@@ -82,7 +82,7 @@ behind the figures above, so you can check them or rerun them:
 - **Memory** is the daemon's resident set size, read from the OS. The
   multi-peer figure is the peak during the scenario.
 - **Write-lock holds** come from the daemon's own
-  `pathvectord_state_lock_hold_seconds` histogram. "≤ 50 ms" means every hold
+  `ironbgpd_state_lock_hold_seconds` histogram. "≤ 50 ms" means every hold
   fell in the 50 ms bucket. It is an upper bound, not an exact maximum.
 
 ## What these numbers do not show

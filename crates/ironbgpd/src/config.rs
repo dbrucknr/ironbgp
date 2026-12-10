@@ -204,7 +204,7 @@ pub struct DaemonConfig {
     /// address (RFC 4271 §5.1.3, RFC 4760 §3) and any other session this one.
     /// While it is absent, a session over IPv4 that negotiates IPv6 unicast is
     /// sent none of those routes; the daemon logs a WARN when such a session
-    /// comes up and sets `pathvectord_bgp_ipv6_next_hop_missing{peer}`. Set
+    /// comes up and sets `ironbgpd_bgp_ipv6_next_hop_missing{peer}`. Set
     /// it to send IPv6 routes over IPv4 sessions.
     ///
     /// ```toml
@@ -312,7 +312,7 @@ pub struct DaemonConfig {
     /// [daemon]
     /// local_as    = 65001
     /// bgp_id      = "10.0.0.1"
-    /// fib_journal = "/var/lib/pathvectord/fib-journal"
+    /// fib_journal = "/var/lib/ironbgpd/fib-journal"
     /// ```
     #[serde(default)]
     pub fib_journal: Option<PathBuf>,
@@ -496,7 +496,7 @@ pub struct DaemonConfig {
     /// local_as                       = 65001
     /// bgp_id                         = "10.0.0.1"
     /// forwarding_state_after_restart = true
-    /// planned_restart_record         = "/var/lib/pathvectord/planned-restart"
+    /// planned_restart_record         = "/var/lib/ironbgpd/planned-restart"
     /// ```
     #[serde(default)]
     pub planned_restart_record: Option<PathBuf>,
@@ -552,7 +552,7 @@ pub struct DaemonConfig {
     /// ```toml
     /// [daemon]
     /// forwarding_state_after_crash = true
-    /// originated_route_store       = "/var/lib/pathvectord/originated"
+    /// originated_route_store       = "/var/lib/ironbgpd/originated"
     /// ```
     #[serde(default)]
     pub originated_route_store: Option<PathBuf>,

@@ -32,12 +32,12 @@ pub enum OriginArg {
 pub struct Cli {
     /// Daemon gRPC endpoint URI.
     ///
-    /// Overrides the `PATHVECTOR_ADDRESS` environment variable.
+    /// Overrides the `IRONBGP_ADDRESS` environment variable.
     /// Defaults to `http://127.0.0.1:50051`.
     #[arg(
         long,
         global = true,
-        env = "PATHVECTOR_ADDRESS",
+        env = "IRONBGP_ADDRESS",
         default_value = "http://127.0.0.1:50051",
         value_name = "URL",
         value_parser = parse_daemon_url
@@ -49,15 +49,15 @@ pub struct Cli {
     /// With `--tls-cert` and `--tls-key`, connects with mutual TLS, for a
     /// daemon with `[daemon.management.tls]`; `--address` must then be an
     /// `https://` URL.
-    #[arg(long, global = true, env = "PATHVECTOR_TLS_CA", value_name = "FILE")]
+    #[arg(long, global = true, env = "IRONBGP_TLS_CA", value_name = "FILE")]
     pub tls_ca: Option<PathBuf>,
 
     /// Client certificate (PEM).
-    #[arg(long, global = true, env = "PATHVECTOR_TLS_CERT", value_name = "FILE")]
+    #[arg(long, global = true, env = "IRONBGP_TLS_CERT", value_name = "FILE")]
     pub tls_cert: Option<PathBuf>,
 
     /// Private key (PEM) for `--tls-cert`.
-    #[arg(long, global = true, env = "PATHVECTOR_TLS_KEY", value_name = "FILE")]
+    #[arg(long, global = true, env = "IRONBGP_TLS_KEY", value_name = "FILE")]
     pub tls_key: Option<PathBuf>,
 
     /// Name to expect in the daemon's certificate, if not the host in
@@ -65,7 +65,7 @@ pub struct Cli {
     #[arg(
         long,
         global = true,
-        env = "PATHVECTOR_TLS_SERVER_NAME",
+        env = "IRONBGP_TLS_SERVER_NAME",
         value_name = "NAME"
     )]
     pub tls_server_name: Option<String>,

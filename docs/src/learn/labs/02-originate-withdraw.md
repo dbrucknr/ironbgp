@@ -57,7 +57,7 @@ The sink has two addresses per family. `.10` / `::10` is the target; `.11` /
 
 Start from a deployed lab with nothing originated: Lab 1 up to step 5, or
 Lab 1 with its cleanup's `withdraw` but not its `destroy`. Run from
-`lab/frr-block` with `PATHVECTOR_ADDRESS` set as in Lab 1.
+`lab/frr-block` with `IRONBGP_ADDRESS` set as in Lab 1.
 
 ### Step 1: traffic flows before any route
 
@@ -76,7 +76,7 @@ loss`, with `ttl=63`: the packet crossed one router.
 **Predict:** for IPv6 you will pass `--next-hop ::`, which means "ironbgpd
 itself". Which IPv6 address will ironbgpd actually send as the
 [next hop](../../glossary.md#next-hop)? (Look at `local_ipv6` in
-[`lab/common/speaker/pathvectord.toml`](https://github.com/dbrucknr/ironbgp/blob/main/lab/common/speaker/pathvectord.toml);
+[`lab/common/speaker/ironbgpd.toml`](https://github.com/dbrucknr/ironbgp/blob/main/lab/common/speaker/ironbgpd.toml);
 the session itself runs over IPv4.)
 
 ```sh

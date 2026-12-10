@@ -2,7 +2,7 @@
 // module is controlled by tonic_prost_build — we cannot fix what it emits.
 #![allow(clippy::all, clippy::pedantic, clippy::nursery)]
 
-tonic::include_proto!("pathvector.v1");
+tonic::include_proto!("ironbgp.v1");
 
 /// Hand-written because `build.rs` turns off the derived `Debug`, which would
 /// print `md5_password`. The destructuring makes a new proto field a compile
@@ -43,7 +43,7 @@ impl std::fmt::Debug for AddPeerRequest {
 /// can discover all services and their schemas without needing `--proto`
 /// flags.
 pub(crate) const FILE_DESCRIPTOR_SET: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/pathvector_descriptor.bin"));
+    include_bytes!(concat!(env!("OUT_DIR"), "/ironbgp_descriptor.bin"));
 
 #[cfg(test)]
 mod tests {

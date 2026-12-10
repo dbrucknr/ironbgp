@@ -51,7 +51,7 @@
 //! ```
 //!
 //! An origination's payload is the route as `ListOriginatedRoutes` returns it
-//! (`pathvector.v1.Route`, protobuf). A withdrawal and a mark have none.
+//! (`ironbgp.v1.Route`, protobuf). A withdrawal and a mark have none.
 
 use std::{
     fs,

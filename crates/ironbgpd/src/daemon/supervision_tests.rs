@@ -991,9 +991,9 @@ async fn losing_both_listeners_at_run_time_is_fatal() {
 // and when that process finds a port taken it says so and exits, and another
 // is started.
 
-const FRESH_PROCESS: &str = "PATHVECTORD_TEST_FRESH_PROCESS";
+const FRESH_PROCESS: &str = "IRONBGPD_TEST_FRESH_PROCESS";
 /// A management port for the first process to find taken, to test the retry.
-const TAKEN_MANAGEMENT_PORT: &str = "PATHVECTORD_TEST_TAKEN_MANAGEMENT_PORT";
+const TAKEN_MANAGEMENT_PORT: &str = "IRONBGPD_TEST_TAKEN_MANAGEMENT_PORT";
 const PORT_CONFLICT: &str = "PORT_CONFLICT";
 const METRICS_TEST: &str =
     "daemon::supervision_tests::losing_a_running_metrics_exporter_is_degraded";

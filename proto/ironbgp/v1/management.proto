@@ -1,13 +1,13 @@
 syntax = "proto3";
 
-package pathvector.v1;
+package ironbgp.v1;
 
 // Message sizes, for every RPC of every service below:
 //
 //   - The daemon takes a request of at most 4 MiB encoded (4,194,304 bytes,
 //     gRPC's usual default). A larger one is refused with OUT_OF_RANGE before
 //     the method runs, so nothing is applied, and is counted in
-//     pathvectord_grpc_requests_too_large_total{method}. Split the batch.
+//     ironbgpd_grpc_requests_too_large_total{method}. Split the batch.
 //     The daemon returns OUT_OF_RANGE for nothing else.
 //   - A response the client finds larger than its own receive limit also
 //     fails with OUT_OF_RANGE, at the client. No RPC that changes state has a
@@ -161,7 +161,7 @@ enum Persistence {
   /// For a policy change the response is sent after the sidecar is written, so
   /// this confirms it. For AddPeer and RemovePeer it is not a confirmation:
   /// the response is sent before the sidecar is written, and a write that fails
-  /// is only logged and counted (pathvectord_sidecar_write_failures_total).
+  /// is only logged and counted (ironbgpd_sidecar_write_failures_total).
   PERSISTENCE_DURABLE = 2;
   /// The RPC changes no state, so there is nothing to keep.
   PERSISTENCE_NONE = 3;

@@ -29,7 +29,7 @@ topology:
       kind: linux
       image: ${PV_LAB_SPEAKER_IMAGE:=ironbgp-e2e:latest}
       mgmt-ipv4: 198.51.100.2
-      entrypoint: ironbgpd /lab/pathvectord.toml
+      entrypoint: ironbgpd /lab/ironbgpd.toml
       binds:
         - ${PV_XRD_RESTART_STATE:=/tmp/pv-xrd-restart}/speaker:/lab
       env:

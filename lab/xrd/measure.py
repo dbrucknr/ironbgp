@@ -63,7 +63,7 @@ CLI = os.environ.get("PV_XRD_CLI", "ironbgp")
 
 # burst.py (the observe lab's loader) does the batched OriginateRoutes RPCs,
 # splitting any request ironbgpd refuses as too large.
-os.environ.setdefault("PATHVECTOR_ADDRESS", API["bulk"])
+os.environ.setdefault("IRONBGP_ADDRESS", API["bulk"])
 os.environ.setdefault("PV_OBS_MGMT_NET", "pv-xrd-mgmt")
 sys.dont_write_bytecode = True  # no __pycache__ in the checkout
 _spec = importlib.util.spec_from_file_location("burst", os.path.join(HERE, "../observe/burst.py"))
@@ -239,9 +239,9 @@ def originated(name):
     import urllib.request
     with urllib.request.urlopen(METRICS[name], timeout=5) as r:
         for line in r.read().decode().splitlines():
-            if line.startswith('pathvectord_bgp_originated_routes{afi="ipv4"}'):
+            if line.startswith('ironbgpd_bgp_originated_routes{afi="ipv4"}'):
                 return int(float(line.split()[-1]))
-    raise Stop(f"{name}: no pathvectord_bgp_originated_routes")
+    raise Stop(f"{name}: no ironbgpd_bgp_originated_routes")
 
 
 def rpc(name, argv):
@@ -249,7 +249,7 @@ def rpc(name, argv):
     r = subprocess.run([CLI, "--address", API[name], *argv], capture_output=True, text=True,
                        timeout=30)
     if r.returncode != 0:
-        raise Stop(f"{name}: pathvector {' '.join(argv)}: {r.stderr.strip()}")
+        raise Stop(f"{name}: {CLI} {' '.join(argv)}: {r.stderr.strip()}")
     return t, now() - t
 
 
@@ -288,7 +288,7 @@ def top_up(count, within):
              "communities": [burst.BLOCK_COMMUNITY_U32]} for i in range(have, count)]
     if todo:
         t = now()
-        n, rpcs = burst.batched("pathvector.v1.OriginationService/OriginateRoutes", "routes",
+        n, rpcs = burst.batched("ironbgp.v1.OriginationService/OriginateRoutes", "routes",
                                 todo, 10000)
         print(f"bulk: originated {n} more routes ({rpcs} requests, {now() - t:.1f} s)",
               file=sys.stderr)

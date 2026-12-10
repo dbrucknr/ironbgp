@@ -120,7 +120,7 @@ remote_as = 65001
 |---|---|---|---|
 | `local_as` | `u32` | **required** | This router's AS number |
 | `bgp_id` | `IPv4` | **required** | Router-ID in dotted-decimal. Only `0.0.0.0` is refused: RFC 6286 §2.1 makes the BGP Identifier a non-zero 32-bit value, no longer necessarily a host address. Some implementations nonetheless refuse a loopback identifier from a peer (GoBGP did in interoperability testing), so use a non-loopback value when peering with them |
-| `local_ipv6` | IPv6 address | — | This router's IPv6 address for sessions that have none of their own: a session over IPv4, or one whose local address is link-local. Where the daemon sends its own address as an IPv6 next hop (every IPv6 route to an eBGP peer, `next_hop_self`, a route originated with next hop `""` / `::`), a session over IPv6 is sent its own local address and every other session `local_ipv6` (RFC 4271 §5.1.3, RFC 4760 §3, ADR-076). **Without it a session over IPv4 that negotiates IPv6 unicast is sent no IPv6 route that needs our address** (one already sent is withdrawn): the daemon logs a WARN when the session comes up and sets `pathvectord_bgp_ipv6_next_hop_missing{peer}` to 1. IPv6 routes are still received, and iBGP peers are sent them with the next hop unchanged |
+| `local_ipv6` | IPv6 address | — | This router's IPv6 address for sessions that have none of their own: a session over IPv4, or one whose local address is link-local. Where the daemon sends its own address as an IPv6 next hop (every IPv6 route to an eBGP peer, `next_hop_self`, a route originated with next hop `""` / `::`), a session over IPv6 is sent its own local address and every other session `local_ipv6` (RFC 4271 §5.1.3, RFC 4760 §3, ADR-076). **Without it a session over IPv4 that negotiates IPv6 unicast is sent no IPv6 route that needs our address** (one already sent is withdrawn): the daemon logs a WARN when the session comes up and sets `ironbgpd_bgp_ipv6_next_hop_missing{peer}` to 1. IPv6 routes are still received, and iBGP peers are sent them with the next hop unchanged |
 | `cluster_id` | `u32` | `bgp_id` as a 32-bit number | Route Reflector CLUSTER_ID (RFC 4456), used only when some peer has `is_rr_client = true`. Prepended to `CLUSTER_LIST` on reflected routes; a route from an iBGP peer whose `CLUSTER_LIST` already contains it is treated as withdrawn (RFC 4456 §8). **Reflectors of different clusters in one AS need distinct values**: a reflector drops routes that passed through another cluster with the same ID. Redundant reflectors of one cluster share it |
 | `hold_time` | `u16` | `90` | Proposed hold timer in seconds. Negotiated down to the peer's value if lower. `0` or at least `3` (RFC 4271 §4.2); `1` and `2` are refused |
 | `grpc_port` | `u16` | `50051` | TCP port for the gRPC management API |
@@ -199,7 +199,7 @@ longer than 80 bytes. Every table refuses an unknown key, so a misspelt setting 
 error rather than a setting left at its default: `max_prefix = 10` under `[[peers]]` gives
 
 ```text
-failed to parse config pathvectord.toml: unknown field `max_prefix` in [[peers]], expected one of `address`, … (line 11)
+failed to parse config ironbgpd.toml: unknown field `max_prefix` in [[peers]], expected one of `address`, … (line 11)
 ```
 
 and the error names the key, its table and its line. The table, inline tables and dotted
@@ -285,7 +285,7 @@ What resolves a next hop, in `next_hop_table`:
 
 A route whose `NEXT_HOP` does not resolve is not selected, installed or advertised. One
 that resolves but cannot be installed stays advertised (open, [#317](https://github.com/dbrucknr/ironbgp/issues/317)) and is
-counted in `pathvectord_bgp_fib_routes_uninstalled`.
+counted in `ironbgpd_bgp_fib_routes_uninstalled`.
 
 #### Upgrading a configuration with its own `fib_table`
 
@@ -293,7 +293,7 @@ Earlier versions resolved next hops against `fib_table` itself. A configuration 
 `fib_table` other than `254` or `0` now stops at startup, before touching anything:
 
 ```text
-invalid config /etc/pathvectord.toml: [daemon] fib_table = 100 also needs next_hop_table, the table next hops are resolved against (until now it was fib_table itself). Add one of: next_hop_table = 254 to resolve them with the main table and keep installing into table 100; next_hop_table = 100 to keep resolving them with table 100 alone; next_hop_table = 0 to compare all tables.
+invalid config /etc/ironbgpd.toml: [daemon] fib_table = 100 also needs next_hop_table, the table next hops are resolved against (until now it was fib_table itself). Add one of: next_hop_table = 254 to resolve them with the main table and keep installing into table 100; next_hop_table = 100 to keep resolving them with table 100 alone; next_hop_table = 0 to compare all tables.
 ```
 
 1. Before upgrading, find configurations that set `fib_table`.
@@ -317,7 +317,7 @@ A BGP route that another route stands in the way of:
 - stays selected and **advertised**, since the destination is still forwarded, by the other
   route. If that route discards traffic (`blackhole`, `unreachable`), peers are drawing
   traffic that is dropped. Whether it should stay advertised is open ([#317](https://github.com/dbrucknr/ironbgp/issues/317));
-- counts in `pathvectord_bgp_fib_routes_blocked` (and `..._uninstalled`);
+- counts in `ironbgpd_bgp_fib_routes_blocked` (and `..._uninstalled`);
 - is installed once the other route has gone, within 30 seconds, without a restart.
 
 A blocked route is a route not applied to the kernel for
@@ -346,7 +346,7 @@ daemon exits with status 1 before dialling any peer if the journal cannot be rea
 rewritten, or the file at that path is not a journal (it is left as it is) or is damaged:
 
 ```text
-cannot use the kernel route journal /etc/pathvectord.toml.fib-journal: Read-only file system (os error 30). No route is installed that cannot be recorded. Make its directory writable, set [daemon] fib_journal to a writable path (a tmpfs is enough), or set [daemon] fib_install = false to run without installing routes
+cannot use the kernel route journal /etc/ironbgpd.toml.fib-journal: Read-only file system (os error 30). No route is installed that cannot be recorded. Make its directory writable, set [daemon] fib_journal to a writable path (a tmpfs is enough), or set [daemon] fib_install = false to run without installing routes
 ```
 
 `fib_install = false` runs the control plane alone: next hops are still resolved against the
@@ -359,7 +359,7 @@ kernel table, nothing is written to it and no journal is needed.
 | Kernel | **left exactly as it is**: nothing is added, changed **or withdrawn**. Routes withdrawn by BGP meanwhile keep forwarding |
 | BGP | sessions, selection and advertisement carry on |
 | Readiness | `/readyz` is 503 with `kernel_fib_journal_unwritable` and the error, whatever `fib_required` is |
-| Signals | an error in the log; `pathvectord_bgp_fib_journal_failing` is 1 |
+| Signals | an error in the log; `ironbgpd_bgp_fib_journal_failing` is 1 |
 | Wanted state | kept, the latest for each prefix |
 
 **Recovery** needs no restart: repair the storage. The daemon tries to write a whole new
@@ -510,7 +510,7 @@ nothing: run it under systemd (`Restart=on-failure`), a container restart policy
 like.
 
 **Container image.** Its `HEALTHCHECK` asks `/readyz` on port `9180`
-(`PATHVECTOR_HEALTH_PORT`), so set `health_port = 9180`. It asks at the address the
+(`IRONBGP_HEALTH_PORT`), so set `health_port = 9180`. It asks at the address the
 health listener is bound to, so `health_address` may be any address of the container; a
 wildcard (`0.0.0.0`, `::`) is asked over loopback. With no health listener on that port,
 the check only asks whether something listens on gRPC port `51200`, on any
@@ -590,7 +590,7 @@ closed while the peer can still send is reset by the first thing the peer sends 
 Graceful Restart peer that loses the Cease that way keeps our routes as stale until its
 restart timer ends (RFC 4724 §4.2), instead of removing them. A peer that has not ended its
 side by then is logged at `WARN` (`close drain expired, NOTIFICATION delivery not confirmed`)
-and counted (`pathvector_session_close_drain_expired_total{peer}`). A router busy with a
+and counted (`ironbgp_session_close_drain_expired_total{peer}`). A router busy with a
 large table can take seconds to read a Cease: give it a `shutdown_deadline` that covers it.
 
 **Exit status.**
@@ -653,34 +653,34 @@ on another host needs `metrics_address` set (see [Where `/metrics` listens](#whe
 
 | Metric | Type | Labels | Description |
 |---|---|---|---|
-| `pathvectord_bgp_session_up` | Gauge | `peer` | `1` while the session is Established; `0` otherwise |
-| `pathvectord_bgp_session_established_timestamp_seconds` | Gauge | `peer` | Unix timestamp of the most recent session establishment |
-| `pathvectord_bgp_adj_rib_in_prefixes` | Gauge | `peer` | Routes received from this peer (Adj-RIB-In size, pre-policy) |
-| `pathvectord_bgp_adj_rib_out_prefixes` | Gauge | `peer` | Routes currently advertised to this peer (Adj-RIB-Out size) |
-| `pathvectord_bgp_loc_rib_prefixes` | Gauge | `afi` | Best-path routes in Loc-RIB (`afi=ipv4` or `afi=ipv6`) |
-| `pathvectord_bgp_sessions_established_total` | Counter | `peer` | Number of times this peer reached Established |
-| `pathvectord_bgp_sessions_terminated_total` | Counter | `peer`, `reason` | Session terminations by cause: `unclean` (the TCP session ended with no NOTIFICATION either way), `notification` (the peer sent one), `notification_sent` (this speaker sent one and the session will retry: Hold Timer expiry, a detected error, an automatic reset), `operator_stop`, `send_hold_timer_expired` (RFC 9687: nothing could be sent to the peer) |
-| `pathvectord_bgp_updates_received_total` | Counter | `peer` | BGP UPDATE messages received from this peer |
-| `pathvectord_bgp_updates_sent_total` | Counter | `peer` | BGP UPDATE messages sent to this peer |
-| `pathvectord_bgp_originated_routes` | Gauge | `afi` | Routes this daemon self-originates (bypasses import policy; `afi=ipv4` or `afi=ipv6`) |
-| `pathvectord_bgp_fib_routes_installed` | Gauge | `afi` | Routes currently installed in the kernel FIB, per successful install/withdraw outcome |
-| `pathvectord_bgp_fib_routes_uninstalled` | Gauge | `afi` | Selected unicast routes the kernel does not hold: `NEXT_HOP` did not resolve, or the install was refused. They are still advertised ([#317](https://github.com/dbrucknr/ironbgp/issues/317), open); each is logged and retried when the resolving table changes |
-| `pathvectord_bgp_fib_journal_failing` | Gauge | | 1 while no kernel route is changed because the change cannot be recorded |
-| `pathvectord_bgp_fib_routes_blocked` | Gauge | `afi` | Of the uninstalled, routes another source's route stands in the way of. Retried until it has gone |
-| `pathvectord_bgp_fib_write_failures_total` | Counter | `afi`, `op` | Kernel FIB write failures, by operation (`install`, `blackhole`, `withdraw`, `withdraw_blackhole`) |
-| `pathvectord_bgp_import_policy_rejected_total` | Counter | `peer` | Routes rejected by import policy (`Decision::Reject`/`Next`); excludes RFC 7999 BLACKHOLE routes and transport-level drops |
-| `pathvectord_bgp_unnegotiated_family_discarded_total` | Counter | `peer`, `family`, `kind` | Parts of received UPDATEs discarded because the session did not negotiate their address family (ADR-057): one per NLRI or Withdrawn Routes field, `MP_REACH_NLRI`, `MP_UNREACH_NLRI` or End-of-RIB. `family`: `ipv4_unicast`, `ipv6_unicast`, `ipv4_multicast`, `ipv6_multicast`, `other`; `kind`: `announcement`, `withdrawal`, `end_of_rib`. No series until the first discard |
-| `pathvectord_sessions_held` | Gauge | — | `1` while BGP sessions are held for a controller's replay (`replay_timeout`). No series when that is off |
-| `pathvectord_replay_timeouts_total` | Counter | — | Held sessions were started because no `CompleteReplay` came in time. Their End-of-RIB still waits for it |
-| `pathvectord_replay_incomplete` | Gauge | — | `1` from the start until the controller calls `CompleteReplay`: End-of-RIB is withheld while it is `1`, also after the timeout has started the sessions (ADR-062). No series when `replay_timeout` is off |
-| `pathvectord_replay_incomplete_seconds` | Gauge | — | How long the daemon has waited for `CompleteReplay`, from the start of the hold; `0` once it came. Refreshed each heartbeat |
-| `pathvectord_rpki_answer_records` | Gauge | — | The most records one answer from the RTR cache has staged since the daemon started: each completed answer, and an unfinished one when it reached three quarters of `max_answer_records` or was refused (the bound + 1). Never falls; refreshed each heartbeat. No series without `[daemon.rpki]` (ADR-077) |
-| `pathvectord_rpki_answer_records_limit` | Gauge | — | `[daemon.rpki] max_answer_records`: past it an answer is refused |
-| `pathvectord_sidecar_write_failures_total` | Counter | — | `AddPeer` / `RemovePeer` changes that are in effect but could not be saved, so a restart undoes them. See [PERSISTENCE.md](PERSISTENCE.md) |
-| `pathvectord_health_ready` | Gauge | — | `1` while `/readyz` would answer 200 |
-| `pathvectord_health_degraded` | Gauge | `reason` | `1` while that optional impairment holds |
-| `pathvectord_health_unmet_requirement` | Gauge | `reason` | `1` while that requirement is unmet, so the daemon is not ready |
-| `pathvectord_task_failures_total` | Counter | `task` | Long-lived tasks lost, including failures to bind. Nothing is restarted, so there is no restart counter. A required task's loss ends the process, so alert on the exit status as well |
+| `ironbgpd_bgp_session_up` | Gauge | `peer` | `1` while the session is Established; `0` otherwise |
+| `ironbgpd_bgp_session_established_timestamp_seconds` | Gauge | `peer` | Unix timestamp of the most recent session establishment |
+| `ironbgpd_bgp_adj_rib_in_prefixes` | Gauge | `peer` | Routes received from this peer (Adj-RIB-In size, pre-policy) |
+| `ironbgpd_bgp_adj_rib_out_prefixes` | Gauge | `peer` | Routes currently advertised to this peer (Adj-RIB-Out size) |
+| `ironbgpd_bgp_loc_rib_prefixes` | Gauge | `afi` | Best-path routes in Loc-RIB (`afi=ipv4` or `afi=ipv6`) |
+| `ironbgpd_bgp_sessions_established_total` | Counter | `peer` | Number of times this peer reached Established |
+| `ironbgpd_bgp_sessions_terminated_total` | Counter | `peer`, `reason` | Session terminations by cause: `unclean` (the TCP session ended with no NOTIFICATION either way), `notification` (the peer sent one), `notification_sent` (this speaker sent one and the session will retry: Hold Timer expiry, a detected error, an automatic reset), `operator_stop`, `send_hold_timer_expired` (RFC 9687: nothing could be sent to the peer) |
+| `ironbgpd_bgp_updates_received_total` | Counter | `peer` | BGP UPDATE messages received from this peer |
+| `ironbgpd_bgp_updates_sent_total` | Counter | `peer` | BGP UPDATE messages sent to this peer |
+| `ironbgpd_bgp_originated_routes` | Gauge | `afi` | Routes this daemon self-originates (bypasses import policy; `afi=ipv4` or `afi=ipv6`) |
+| `ironbgpd_bgp_fib_routes_installed` | Gauge | `afi` | Routes currently installed in the kernel FIB, per successful install/withdraw outcome |
+| `ironbgpd_bgp_fib_routes_uninstalled` | Gauge | `afi` | Selected unicast routes the kernel does not hold: `NEXT_HOP` did not resolve, or the install was refused. They are still advertised ([#317](https://github.com/dbrucknr/ironbgp/issues/317), open); each is logged and retried when the resolving table changes |
+| `ironbgpd_bgp_fib_journal_failing` | Gauge | | 1 while no kernel route is changed because the change cannot be recorded |
+| `ironbgpd_bgp_fib_routes_blocked` | Gauge | `afi` | Of the uninstalled, routes another source's route stands in the way of. Retried until it has gone |
+| `ironbgpd_bgp_fib_write_failures_total` | Counter | `afi`, `op` | Kernel FIB write failures, by operation (`install`, `blackhole`, `withdraw`, `withdraw_blackhole`) |
+| `ironbgpd_bgp_import_policy_rejected_total` | Counter | `peer` | Routes rejected by import policy (`Decision::Reject`/`Next`); excludes RFC 7999 BLACKHOLE routes and transport-level drops |
+| `ironbgpd_bgp_unnegotiated_family_discarded_total` | Counter | `peer`, `family`, `kind` | Parts of received UPDATEs discarded because the session did not negotiate their address family (ADR-057): one per NLRI or Withdrawn Routes field, `MP_REACH_NLRI`, `MP_UNREACH_NLRI` or End-of-RIB. `family`: `ipv4_unicast`, `ipv6_unicast`, `ipv4_multicast`, `ipv6_multicast`, `other`; `kind`: `announcement`, `withdrawal`, `end_of_rib`. No series until the first discard |
+| `ironbgpd_sessions_held` | Gauge | — | `1` while BGP sessions are held for a controller's replay (`replay_timeout`). No series when that is off |
+| `ironbgpd_replay_timeouts_total` | Counter | — | Held sessions were started because no `CompleteReplay` came in time. Their End-of-RIB still waits for it |
+| `ironbgpd_replay_incomplete` | Gauge | — | `1` from the start until the controller calls `CompleteReplay`: End-of-RIB is withheld while it is `1`, also after the timeout has started the sessions (ADR-062). No series when `replay_timeout` is off |
+| `ironbgpd_replay_incomplete_seconds` | Gauge | — | How long the daemon has waited for `CompleteReplay`, from the start of the hold; `0` once it came. Refreshed each heartbeat |
+| `ironbgpd_rpki_answer_records` | Gauge | — | The most records one answer from the RTR cache has staged since the daemon started: each completed answer, and an unfinished one when it reached three quarters of `max_answer_records` or was refused (the bound + 1). Never falls; refreshed each heartbeat. No series without `[daemon.rpki]` (ADR-077) |
+| `ironbgpd_rpki_answer_records_limit` | Gauge | — | `[daemon.rpki] max_answer_records`: past it an answer is refused |
+| `ironbgpd_sidecar_write_failures_total` | Counter | — | `AddPeer` / `RemovePeer` changes that are in effect but could not be saved, so a restart undoes them. See [PERSISTENCE.md](PERSISTENCE.md) |
+| `ironbgpd_health_ready` | Gauge | — | `1` while `/readyz` would answer 200 |
+| `ironbgpd_health_degraded` | Gauge | `reason` | `1` while that optional impairment holds |
+| `ironbgpd_health_unmet_requirement` | Gauge | `reason` | `1` while that requirement is unmet, so the daemon is not ready |
+| `ironbgpd_task_failures_total` | Counter | `task` | Long-lived tasks lost, including failures to bind. Nothing is restarted, so there is no restart counter. A required task's loss ends the process, so alert on the exit status as well |
 
 ### Quick check
 
@@ -691,48 +691,48 @@ curl -s http://localhost:9179/metrics | grep ironbgpd
 Sample output with one peer established and 4 routes received:
 
 ```
-# HELP pathvectord_bgp_session_up 1 while the session is Established
-# TYPE pathvectord_bgp_session_up gauge
-pathvectord_bgp_session_up{peer="10.0.0.1"} 1
+# HELP ironbgpd_bgp_session_up 1 while the session is Established
+# TYPE ironbgpd_bgp_session_up gauge
+ironbgpd_bgp_session_up{peer="10.0.0.1"} 1
 
-# TYPE pathvectord_bgp_session_established_timestamp_seconds gauge
-pathvectord_bgp_session_established_timestamp_seconds{peer="10.0.0.1"} 1751234567.123
+# TYPE ironbgpd_bgp_session_established_timestamp_seconds gauge
+ironbgpd_bgp_session_established_timestamp_seconds{peer="10.0.0.1"} 1751234567.123
 
-# TYPE pathvectord_bgp_adj_rib_in_prefixes gauge
-pathvectord_bgp_adj_rib_in_prefixes{peer="10.0.0.1"} 4
+# TYPE ironbgpd_bgp_adj_rib_in_prefixes gauge
+ironbgpd_bgp_adj_rib_in_prefixes{peer="10.0.0.1"} 4
 
-# TYPE pathvectord_bgp_adj_rib_out_prefixes gauge
-pathvectord_bgp_adj_rib_out_prefixes{peer="10.0.0.1"} 2
+# TYPE ironbgpd_bgp_adj_rib_out_prefixes gauge
+ironbgpd_bgp_adj_rib_out_prefixes{peer="10.0.0.1"} 2
 
-# TYPE pathvectord_bgp_loc_rib_prefixes gauge
-pathvectord_bgp_loc_rib_prefixes{afi="ipv4"} 4
-pathvectord_bgp_loc_rib_prefixes{afi="ipv6"} 0
+# TYPE ironbgpd_bgp_loc_rib_prefixes gauge
+ironbgpd_bgp_loc_rib_prefixes{afi="ipv4"} 4
+ironbgpd_bgp_loc_rib_prefixes{afi="ipv6"} 0
 
-# TYPE pathvectord_bgp_sessions_established_total counter
-pathvectord_bgp_sessions_established_total{peer="10.0.0.1"} 1
+# TYPE ironbgpd_bgp_sessions_established_total counter
+ironbgpd_bgp_sessions_established_total{peer="10.0.0.1"} 1
 
-# TYPE pathvectord_bgp_sessions_terminated_total counter
-pathvectord_bgp_sessions_terminated_total{peer="10.0.0.1",reason="unclean"} 0
+# TYPE ironbgpd_bgp_sessions_terminated_total counter
+ironbgpd_bgp_sessions_terminated_total{peer="10.0.0.1",reason="unclean"} 0
 
-# TYPE pathvectord_bgp_updates_received_total counter
-pathvectord_bgp_updates_received_total{peer="10.0.0.1"} 4
+# TYPE ironbgpd_bgp_updates_received_total counter
+ironbgpd_bgp_updates_received_total{peer="10.0.0.1"} 4
 
-# TYPE pathvectord_bgp_updates_sent_total counter
-pathvectord_bgp_updates_sent_total{peer="10.0.0.1"} 1
+# TYPE ironbgpd_bgp_updates_sent_total counter
+ironbgpd_bgp_updates_sent_total{peer="10.0.0.1"} 1
 
-# TYPE pathvectord_bgp_originated_routes gauge
-pathvectord_bgp_originated_routes{afi="ipv4"} 0
-pathvectord_bgp_originated_routes{afi="ipv6"} 0
+# TYPE ironbgpd_bgp_originated_routes gauge
+ironbgpd_bgp_originated_routes{afi="ipv4"} 0
+ironbgpd_bgp_originated_routes{afi="ipv6"} 0
 
-# TYPE pathvectord_bgp_fib_routes_installed gauge
-pathvectord_bgp_fib_routes_installed{afi="ipv4"} 4
-pathvectord_bgp_fib_routes_installed{afi="ipv6"} 0
+# TYPE ironbgpd_bgp_fib_routes_installed gauge
+ironbgpd_bgp_fib_routes_installed{afi="ipv4"} 4
+ironbgpd_bgp_fib_routes_installed{afi="ipv6"} 0
 
-# TYPE pathvectord_bgp_fib_write_failures_total counter
-pathvectord_bgp_fib_write_failures_total{afi="ipv4",op="install"} 0
+# TYPE ironbgpd_bgp_fib_write_failures_total counter
+ironbgpd_bgp_fib_write_failures_total{afi="ipv4",op="install"} 0
 
-# TYPE pathvectord_bgp_import_policy_rejected_total counter
-pathvectord_bgp_import_policy_rejected_total{peer="10.0.0.1"} 0
+# TYPE ironbgpd_bgp_import_policy_rejected_total counter
+ironbgpd_bgp_import_policy_rejected_total{peer="10.0.0.1"} 0
 ```
 
 ### Prometheus scrape config
@@ -740,7 +740,7 @@ pathvectord_bgp_import_policy_rejected_total{peer="10.0.0.1"} 0
 ```yaml
 # prometheus.yml
 scrape_configs:
-  - job_name: pathvectord
+  - job_name: ironbgpd
     static_configs:
       - targets: ["localhost:9179"]
 ```
@@ -749,35 +749,35 @@ scrape_configs:
 
 ```promql
 # Is the daemon impaired, and how?
-pathvectord_health_degraded == 1
+ironbgpd_health_degraded == 1
 
 # Why is it not ready?
-pathvectord_health_unmet_requirement == 1
+ironbgpd_health_unmet_requirement == 1
 
 # Is any BGP session down?
-pathvectord_bgp_session_up == 0
+ironbgpd_bgp_session_up == 0
 
 # How long has each session been up? (seconds)
-time() - pathvectord_bgp_session_established_timestamp_seconds
+time() - ironbgpd_bgp_session_established_timestamp_seconds
 
 # Session flap rate over the last hour
-rate(pathvectord_bgp_sessions_terminated_total[1h])
+rate(ironbgpd_bgp_sessions_terminated_total[1h])
 
 # Routes accepted vs. advertised per peer
-pathvectord_bgp_adj_rib_in_prefixes
-pathvectord_bgp_adj_rib_out_prefixes
+ironbgpd_bgp_adj_rib_in_prefixes
+ironbgpd_bgp_adj_rib_out_prefixes
 
 # Total routes in Loc-RIB
-sum(pathvectord_bgp_loc_rib_prefixes)
+sum(ironbgpd_bgp_loc_rib_prefixes)
 
 # Kernel FIB diverging from Loc-RIB (installed routes should track loc_rib size)
-pathvectord_bgp_fib_routes_installed - on(afi) pathvectord_bgp_loc_rib_prefixes
+ironbgpd_bgp_fib_routes_installed - on(afi) ironbgpd_bgp_loc_rib_prefixes
 
 # FIB write failure rate, by operation
-rate(pathvectord_bgp_fib_write_failures_total[5m])
+rate(ironbgpd_bgp_fib_write_failures_total[5m])
 
 # Is import policy rejecting more than expected for a peer?
-rate(pathvectord_bgp_import_policy_rejected_total[5m])
+rate(ironbgpd_bgp_import_policy_rejected_total[5m])
 ```
 
 ### Where `/metrics` listens
@@ -864,8 +864,8 @@ reject_invalid = false  # monitoring only — default is true
 cache may carry before its End of Data. An answer past it is refused: the session is
 dropped, nothing of it is used, and the data from the last completed sync stays until it
 expires (ADR-077). Raise it if the cache's table outgrows it. An answer that reaches three
-quarters of it logs a WARN once, and `pathvectord_rpki_answer_records` against
-`pathvectord_rpki_answer_records_limit` shows how close the cache has come; alert at 0.75.
+quarters of it logs a WARN once, and `ironbgpd_rpki_answer_records` against
+`ironbgpd_rpki_answer_records_limit` shows how close the cache has come; alert at 0.75.
 
 Connection failures are logged and retried in the background; they never prevent the
 daemon from starting or block BGP session processing. Routes accepted before the RTR
@@ -990,8 +990,8 @@ ironbgp --address https://192.0.2.10:50051 \
   --tls-ca ca.pem --tls-cert operator.pem --tls-key operator.key peer list
 ```
 
-The same settings can come from `PATHVECTOR_ADDRESS`, `PATHVECTOR_TLS_CA`,
-`PATHVECTOR_TLS_CERT` and `PATHVECTOR_TLS_KEY`. Rust clients use
+The same settings can come from `IRONBGP_ADDRESS`, `IRONBGP_TLS_CA`,
+`IRONBGP_TLS_CERT` and `IRONBGP_TLS_KEY`. Rust clients use
 `IronbgpClient::connect_tls`.
 
 #### Rotating certificates
@@ -1104,19 +1104,19 @@ The management API used to listen on `0.0.0.0` with reflection on. Now:
 
 | Service | Methods |
 |---|---|
-| `pathvector.v1.PeerService` | `ListPeers`, `GetPeer`, `WatchPeers` (stream), `AddPeer`, `RemovePeer`, `SoftReset`, `StartPeer`, `CompleteReplay` |
-| `pathvector.v1.RibService` | `GetBestRoute`, `ListRoutes`, `ListCandidates`, `WatchRoutes` (stream) |
-| `pathvector.v1.PolicyService` | `SetImportDefault`, `SetExportDefault`, `ListStoredPolicies`, `ClearStoredPolicy` |
-| `pathvector.v1.OriginationService` | `OriginateRoute`, `OriginateRoutes`, `WithdrawOriginatedRoute`, `WithdrawOriginatedRoutes`, `ListOriginatedRoutes`, `GetExportStatus` |
-| `pathvector.v1.RpkiService` | `GetRpkiStatus`, `ValidateRoa` |
-| `pathvector.v1.DaemonService` | `GetFeatures` (read-only: which request behaviours this daemon implements, so a client need not send a field an older daemon would silently ignore) |
+| `ironbgp.v1.PeerService` | `ListPeers`, `GetPeer`, `WatchPeers` (stream), `AddPeer`, `RemovePeer`, `SoftReset`, `StartPeer`, `CompleteReplay` |
+| `ironbgp.v1.RibService` | `GetBestRoute`, `ListRoutes`, `ListCandidates`, `WatchRoutes` (stream) |
+| `ironbgp.v1.PolicyService` | `SetImportDefault`, `SetExportDefault`, `ListStoredPolicies`, `ClearStoredPolicy` |
+| `ironbgp.v1.OriginationService` | `OriginateRoute`, `OriginateRoutes`, `WithdrawOriginatedRoute`, `WithdrawOriginatedRoutes`, `ListOriginatedRoutes`, `GetExportStatus` |
+| `ironbgp.v1.RpkiService` | `GetRpkiStatus`, `ValidateRoa` |
+| `ironbgp.v1.DaemonService` | `GetFeatures` (read-only: which request behaviours this daemon implements, so a client need not send a field an older daemon would silently ignore) |
 
 There is no separate watch service: the two streams belong to `PeerService` and
-`RibService` (see [`proto/pathvector/v1/management.proto`](../../proto/pathvector/v1/management.proto)).
+`RibService` (see [`proto/ironbgp/v1/management.proto`](../../proto/ironbgp/v1/management.proto)).
 
 **Message size.** Every RPC takes a request of at most 4 MiB encoded. A larger
 one is refused with `OUT_OF_RANGE` before the method runs, so nothing is
-applied, and is counted in `pathvectord_grpc_requests_too_large_total{method}`:
+applied, and is counted in `ironbgpd_grpc_requests_too_large_total{method}`:
 split the batch. The daemon returns `OUT_OF_RANGE` for nothing else. An RPC
 that changes state answers in a few bytes whatever the size of the request
 (`OriginateRoute` lists one next hop per peer), so an accepted request is
@@ -1250,7 +1250,7 @@ unaffected. Only the address the session is with is recognised, so a peer's addr
 family or on another interface is sent as given. Routes learned from peers are
 not covered by this rule.
 
-Full schema: [`proto/pathvector/v1/management.proto`](../../proto/pathvector/v1/management.proto)
+Full schema: [`proto/ironbgp/v1/management.proto`](../../proto/ironbgp/v1/management.proto)
 
 **Restarts:** dynamic peers and policy changes are saved; originated routes are not. Every
 mutating response says which in its `persistence` field. A policy change is saved before the call
@@ -1272,9 +1272,9 @@ Reflection is off by default, so give `grpcurl` the schema. From the repository
 root:
 
 ```bash
-pvgrpc() { grpcurl -plaintext -import-path proto -proto pathvector/v1/management.proto "$@"; }
+pvgrpc() { grpcurl -plaintext -import-path proto -proto ironbgp/v1/management.proto "$@"; }
 pvgrpc 127.0.0.1:50051 list
-pvgrpc 127.0.0.1:50051 describe pathvector.v1.PeerService
+pvgrpc 127.0.0.1:50051 describe ironbgp.v1.PeerService
 ```
 
 For a daemon with mutual TLS, replace `-plaintext` with
@@ -1285,34 +1285,34 @@ For a daemon with mutual TLS, replace `-plaintext` with
 
 ```bash
 # List all configured peers
-pvgrpc 127.0.0.1:50051 pathvector.v1.PeerService/ListPeers
+pvgrpc 127.0.0.1:50051 ironbgp.v1.PeerService/ListPeers
 
 # Get a single peer
 pvgrpc -d '{"address": "10.0.0.1"}' \
-  127.0.0.1:50051 pathvector.v1.PeerService/GetPeer
+  127.0.0.1:50051 ironbgp.v1.PeerService/GetPeer
 
 # Get the best route for a prefix
 pvgrpc -d '{"prefix": "192.168.100.0/24"}' \
-  127.0.0.1:50051 pathvector.v1.RibService/GetBestRoute
+  127.0.0.1:50051 ironbgp.v1.RibService/GetBestRoute
 
 # List all best routes in Loc-RIB
-pvgrpc 127.0.0.1:50051 pathvector.v1.RibService/ListRoutes
+pvgrpc 127.0.0.1:50051 ironbgp.v1.RibService/ListRoutes
 
 # List best routes from a specific peer
 pvgrpc -d '{"peer_address": "10.0.0.1"}' \
-  127.0.0.1:50051 pathvector.v1.RibService/ListRoutes
+  127.0.0.1:50051 ironbgp.v1.RibService/ListRoutes
 
 # All candidates for a prefix (every peer, not just the best)
 pvgrpc -d '{"prefix": "192.168.100.0/24"}' \
-  127.0.0.1:50051 pathvector.v1.RibService/ListCandidates
+  127.0.0.1:50051 ironbgp.v1.RibService/ListCandidates
 
 # Change import policy at runtime (no session teardown)
 pvgrpc -d '{"peer_address": "10.0.0.1", "action": "POLICY_ACTION_ACCEPT"}' \
-  127.0.0.1:50051 pathvector.v1.PolicyService/SetImportDefault
+  127.0.0.1:50051 ironbgp.v1.PolicyService/SetImportDefault
 
 # Originate a route from ironbgpd
 pvgrpc -d '{"prefix": "203.0.113.0/24", "next_hop": "10.0.0.2"}' \
-  127.0.0.1:50051 pathvector.v1.OriginationService/OriginateRoute
+  127.0.0.1:50051 ironbgp.v1.OriginationService/OriginateRoute
 
 # Add a peer at runtime (no daemon restart)
 pvgrpc -d '{
@@ -1321,11 +1321,11 @@ pvgrpc -d '{
   "port": 179,
   "import_default": "POLICY_ACTION_ACCEPT",
   "export_default": "POLICY_ACTION_ACCEPT"
-}' 127.0.0.1:50051 pathvector.v1.PeerService/AddPeer
+}' 127.0.0.1:50051 ironbgp.v1.PeerService/AddPeer
 
 # Remove a peer at runtime — withdraws all its routes from the Loc-RIB
 pvgrpc -d '{"address": "10.0.0.3"}' \
-  127.0.0.1:50051 pathvector.v1.PeerService/RemovePeer
+  127.0.0.1:50051 ironbgp.v1.PeerService/RemovePeer
 ```
 
 #### Dynamic peer management
@@ -1939,7 +1939,7 @@ recommends:
   again).
 
 Past the bound the session stays down, neither dialling nor accepting, and an error is logged
-(`pathvector_session_automatic_restarts_stopped_total` counts the first case). `StartPeer` starts
+(`ironbgp_session_automatic_restarts_stopped_total` counts the first case). `StartPeer` starts
 it again with its settings unchanged, as does restarting the daemon. `automatic_retry_limit = 0`
 retries without bound.
 
@@ -2135,14 +2135,14 @@ that were not sent again.
 
 | Signal | What it shows |
 |---|---|
-| `pathvectord_bgp_outbound_pending_prefixes{peer,afi}` | Prefixes owed to the session that it has not yet been sent. Returns to 0 after each change. |
-| `pathvectord_bgp_outbound_oldest_pending_seconds{peer,afi}` | Age of the oldest of them: a leading indicator of delivery delay. |
-| `pathvectord_bgp_outbound_queue_full_total{peer}` | Times a pump found the session's queue full and waited for room. |
-| `pathvectord_bgp_outbound_walk_prefixes_walked{peer,afi}`, `..._remaining{peer,afi}` | Progress of a whole-table walk under way. |
-| `pathvectord_bgp_initial_export_seconds{peer,afi}` | Established to End-of-RIB, per session. |
-| `pathvectord_state_lock_hold_seconds{kind}`, `pathvectord_state_lock_wait_seconds{kind}` | How long each kind of work held, or waited for, the daemon's state lock (`outbound_pump`, `event_batch`, `grpc_*`, ...). An `OriginateRoutes` or `WithdrawOriginatedRoutes` batch is one sample per hold (`grpc_originate_batch`, `grpc_withdraw_batch`, and `grpc_originate_batch_check` for its read holds), each at most 4,096 entries or 2 ms of work (ADR-064). |
-| `pathvectord_bgp_sessions_terminated_total{peer,reason}` | Sessions ended, by reason; a SendHoldTimer close is `reason="send_hold_timer_expired"`. |
-| `pathvectord_bgp_session_up`, `GetPeer` / `ListPeers` / `WatchPeers` | Session state; compare `uptime_seconds` rather than the state alone, as a poller can miss a short outage. |
+| `ironbgpd_bgp_outbound_pending_prefixes{peer,afi}` | Prefixes owed to the session that it has not yet been sent. Returns to 0 after each change. |
+| `ironbgpd_bgp_outbound_oldest_pending_seconds{peer,afi}` | Age of the oldest of them: a leading indicator of delivery delay. |
+| `ironbgpd_bgp_outbound_queue_full_total{peer}` | Times a pump found the session's queue full and waited for room. |
+| `ironbgpd_bgp_outbound_walk_prefixes_walked{peer,afi}`, `..._remaining{peer,afi}` | Progress of a whole-table walk under way. |
+| `ironbgpd_bgp_initial_export_seconds{peer,afi}` | Established to End-of-RIB, per session. |
+| `ironbgpd_state_lock_hold_seconds{kind}`, `ironbgpd_state_lock_wait_seconds{kind}` | How long each kind of work held, or waited for, the daemon's state lock (`outbound_pump`, `event_batch`, `grpc_*`, ...). An `OriginateRoutes` or `WithdrawOriginatedRoutes` batch is one sample per hold (`grpc_originate_batch`, `grpc_withdraw_batch`, and `grpc_originate_batch_check` for its read holds), each at most 4,096 entries or 2 ms of work (ADR-064). |
+| `ironbgpd_bgp_sessions_terminated_total{peer,reason}` | Sessions ended, by reason; a SendHoldTimer close is `reason="send_hold_timer_expired"`. |
+| `ironbgpd_bgp_session_up`, `GetPeer` / `ListPeers` / `WatchPeers` | Session state; compare `uptime_seconds` rather than the state alone, as a poller can miss a short outage. |
 
 `prefixes_advertised` counts what ironbgpd has put in the peer's Adj-RIB-Out,
 including what is still waiting to be sent.
@@ -2158,7 +2158,7 @@ including what is still waiting to be sent.
 | GoBGP floods NOTIFICATIONs on startup | GoBGP without `passive-mode = true` dials itself | Add `passive-mode = true` to the GoBGP neighbor transport config |
 | Peer stuck in Active after start | ironbgpd started before the peer was listening | Wait for the `connect_retry_time` timer (120 s by default), lower it, or restart ironbgpd after the peer is up |
 | Peer stuck in Idle, log says the peer "keeps refusing the session" | The peer sent `automatic_retry_limit` Ceases in a row (RFC 4486 §4) | Fix the peer, then call `StartPeer` |
-| `unknown service pathvector.v1.PeerService` | CLI is hitting GoBGP's gRPC (port 50051) | Pass `--address http://127.0.0.1:50052` |
+| `unknown service ironbgp.v1.PeerService` | CLI is hitting GoBGP's gRPC (port 50051) | Pass `--address http://127.0.0.1:50052` |
 | `tcp connect error` from a remote host | The management API listens on loopback by default | See [Securing the management API](#securing-the-management-api) |
 | `invalid [daemon.management]` at startup | A non-loopback address without mutual TLS, or an unusable certificate, key or list | Follow the message |
 | `PERMISSION_DENIED` | The client certificate's name is not listed, or only in `read_clients` | Check the daemon's `management request denied` log line |

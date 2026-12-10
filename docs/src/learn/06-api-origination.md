@@ -53,7 +53,7 @@ yesterday's signs that was not re-sent comes down at once.
 ## The four calls a blocking controller uses
 
 All four are defined in
-[`proto/pathvector/v1/management.proto`](https://github.com/dbrucknr/ironbgp/blob/main/proto/pathvector/v1/management.proto)
+[`proto/ironbgp/v1/management.proto`](https://github.com/dbrucknr/ironbgp/blob/main/proto/ironbgp/v1/management.proto)
 and handled in
 [`crates/ironbgpd/src/grpc.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/grpc.rs).
 **[gRPC](../glossary.md#grpc)** is the remote-procedure-call protocol the
@@ -216,7 +216,7 @@ were replaying; replay again". Repeating the call is safe; the outcome
 **A controller that never calls it** gets defined, loud behaviour: no End-of-RIB
 from that process, routes the router kept linger until the router's own stale
 timer (RFC 8538 §4.1), a warning at the timeout,
-`pathvectord_replay_incomplete` = 1, and `replay_incomplete` as a degraded
+`ironbgpd_replay_incomplete` = 1, and `replay_incomplete` as a degraded
 reason on `/readyz`. Readiness does not wait for the controller, or a
 controller that waits for readiness would never replay.
 
@@ -294,7 +294,7 @@ export_default = "accept"
 EOF
 ironbgpd check course.toml
 RUST_LOG=info ironbgpd course.toml          # leave running; new terminal for the rest
-export PATHVECTOR_ADDRESS=http://127.0.0.1:15051
+export IRONBGP_ADDRESS=http://127.0.0.1:15051
 ```
 
 (From a checkout, `ironbgpd` is `target/debug/ironbgpd` after
@@ -337,7 +337,7 @@ the peer in, and what do the replay metrics read?
 
 ```sh
 ironbgp peer list
-curl -s http://127.0.0.1:19091/metrics | grep -E '^pathvectord_(sessions_held|replay_incomplete)'
+curl -s http://127.0.0.1:19091/metrics | grep -E '^ironbgpd_(sessions_held|replay_incomplete)'
 ironbgp route originate 198.51.100.7/32 --next-hop 192.0.2.254
 ironbgp route list-originated
 ```
@@ -348,8 +348,8 @@ The log has `holding BGP sessions: none is dialled or accepted until
 CompleteReplay or the replay timeout; End-of-RIB waits for CompleteReplay`,
 with `timeout_secs=600` and a `daemon_instance_id`, written by `begin_holding`
 in `daemon/replay.rs`. The peer is `Idle`: a held session never got its start
-event. The metrics read `pathvectord_sessions_held 1`,
-`pathvectord_replay_incomplete 1`, and `pathvectord_replay_incomplete_seconds`
+event. The metrics read `ironbgpd_sessions_held 1`,
+`ironbgpd_replay_incomplete 1`, and `ironbgpd_replay_incomplete_seconds`
 counting up. Origination works while held (that is the point: the controller
 replays now). `list-originated` ends with `daemon instance: <id>`, the same ID
 as in the log, and the one `CompleteReplay` needs. Restart the daemon and the

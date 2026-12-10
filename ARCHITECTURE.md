@@ -224,7 +224,7 @@ of it release. What keeps both waits short is that every hold is bounded:
 
 A listing grows and sends its response outside the lock, so a slow client
 reading a long stream does not hold it. The daemon's
-`pathvectord_state_lock_hold_seconds` and `pathvectord_state_lock_wait_seconds`
+`ironbgpd_state_lock_hold_seconds` and `ironbgpd_state_lock_wait_seconds`
 histograms measure both sides per lock kind.
 
 ---

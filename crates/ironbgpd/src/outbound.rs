@@ -2205,7 +2205,7 @@ mod flush_updates_tests {
                 .into_vec()
                 .into_iter()
                 .find_map(|(key, _, _, value)| {
-                    (key.key().name() == "pathvectord_bgp_updates_sent_total").then_some(value)
+                    (key.key().name() == "ironbgpd_bgp_updates_sent_total").then_some(value)
                 });
         assert_eq!(
             sent_total,

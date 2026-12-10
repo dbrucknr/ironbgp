@@ -73,7 +73,7 @@ const READ_PACE: Duration = Duration::from_millis(10);
 /// The session's close deadline (`CLOSE_FLUSH_TIMEOUT`).
 const CLOSE_DEADLINE: Duration = Duration::from_secs(5);
 const REASON: &str = "maintenance window 02:00";
-const EXPIRED: &str = "pathvector_session_close_drain_expired_total";
+const EXPIRED: &str = "ironbgp_session_close_drain_expired_total";
 
 /// The part of `deadline` the drains are held to: all of it less the grace.
 fn drains_share(deadline: ShutdownDeadline) -> Duration {
@@ -507,7 +507,7 @@ async fn held_sessions(
 /// longer (ADR-075). That is past both the sessions' share (2.5 s) and each
 /// drain's own close deadline (5 s from its close), which the held deadline
 /// replaces; one after another they would take 4 x 4.75 s. Each expiry is
-/// logged and counted (`pathvector_session_close_drain_expired_total`), the
+/// logged and counted (`ironbgp_session_close_drain_expired_total`), the
 /// stop reports them as `unconfirmed`, and the stop is still complete (every
 /// NOTIFICATION was written) but an unconfirmed withdrawal: exit status 3.
 #[tokio::test(flavor = "current_thread", start_paused = true)]

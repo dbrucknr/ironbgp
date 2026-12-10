@@ -313,7 +313,7 @@ fn gauge(metrics: &Snapshotter, peer: IpAddr) -> Option<f64> {
                 .any(|l| l.key() == "peer" && l.value() == peer.to_string());
             match value {
                 DebugValue::Gauge(g)
-                    if key.name() == "pathvectord_bgp_ipv6_next_hop_missing" && is_peer =>
+                    if key.name() == "ironbgpd_bgp_ipv6_next_hop_missing" && is_peer =>
                 {
                     Some(g.into_inner())
                 }

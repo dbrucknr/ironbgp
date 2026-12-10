@@ -20,10 +20,10 @@ use ironbgp_client::{
     },
 };
 use ironbgp_e2e::{
-    ContainerGuard, DockerNetwork, GOBGPD_IMAGE, PATHVECTORD_GRPC_PORT, PATHVECTORD_IMAGE,
-    SubnetPool, alloc_grpc_port, alloc_test_id, container_network_ip, docker_start,
-    wait_container_healthy, wait_for_established, wait_for_gobgp_rib_entry,
-    wait_for_gobgp_rib_withdrawn, write_gobgp_config,
+    ContainerGuard, DockerNetwork, GOBGPD_IMAGE, IRONBGPD_GRPC_PORT, IRONBGPD_IMAGE, SubnetPool,
+    alloc_grpc_port, alloc_test_id, container_network_ip, docker_start, wait_container_healthy,
+    wait_for_established, wait_for_gobgp_rib_entry, wait_for_gobgp_rib_withdrawn,
+    write_gobgp_config,
 };
 use tempfile::{NamedTempFile, TempDir};
 
@@ -75,7 +75,7 @@ impl Setup {
     fn start(management: &str, pki: &Pki) -> Self {
         let test_id = alloc_test_id();
         let port = alloc_grpc_port();
-        let network_name = format!("pathvector-mgmt-test-{test_id}");
+        let network_name = format!("ironbgp-mgmt-test-{test_id}");
         let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::TEN);
 
         let gobgpd_config = write_gobgp_config();
@@ -103,14 +103,14 @@ impl Setup {
         write("server.pem", &pki.server.certificate);
         write("server.key", &pki.server.private_key);
         write(
-            "pathvectord.toml",
+            "ironbgpd.toml",
             &format!(
                 r#"
 [daemon]
 local_as  = 65002
 bgp_id    = "10.0.0.2"
 hold_time = 9
-grpc_port = {PATHVECTORD_GRPC_PORT}
+grpc_port = {IRONBGPD_GRPC_PORT}
 {management}
 
 [[peers]]
@@ -124,14 +124,14 @@ export_default = "accept"
 
         let ironbgpd = docker_start(
             &format!("ironbgpd-mgmt-{test_id}"),
-            PATHVECTORD_IMAGE,
+            IRONBGPD_IMAGE,
             &network_name,
             None,
             false,
             config_dir.path().to_str().expect("UTF-8 path"),
-            "/etc/pathvector",
+            "/etc/ironbgp",
             Some(port),
-            Some("/etc/pathvector/pathvectord.toml"),
+            Some("/etc/ironbgp/ironbgpd.toml"),
         );
         wait_container_healthy(&ironbgpd.0, Duration::from_secs(30));
 

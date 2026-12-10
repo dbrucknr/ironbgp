@@ -171,7 +171,7 @@ RFC 4724 §3; RFC 8538 extends it. See the [BGP chapter](bgp/index.md).
 
 ## gRPC
 
-The remote-procedure-call protocol ironbgpd's management API uses. Its calls and messages are defined in [`proto/pathvector/v1/management.proto`](https://github.com/dbrucknr/ironbgp/blob/main/proto/pathvector/v1/management.proto).
+The remote-procedure-call protocol ironbgpd's management API uses. Its calls and messages are defined in [`proto/ironbgp/v1/management.proto`](https://github.com/dbrucknr/ironbgp/blob/main/proto/ironbgp/v1/management.proto).
 
 ## Hard Reset
 

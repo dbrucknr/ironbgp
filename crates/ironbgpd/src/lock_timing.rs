@@ -7,8 +7,8 @@
 // write lock is held, broken down by *what* held it. This module wraps
 // `tokio::sync::RwLock::write()` so every instrumented acquisition records:
 //
-//   pathvectord_state_lock_wait_seconds{kind}  — time spent queued for the lock
-//   pathvectord_state_lock_hold_seconds{kind}  — time the guard was alive
+//   ironbgpd_state_lock_wait_seconds{kind}  — time spent queued for the lock
+//   ironbgpd_state_lock_hold_seconds{kind}  — time the guard was alive
 //
 // `kind` is a small, fixed set of `&'static str` call-site names (never
 // peer-derived), so cardinality is bounded by the number of instrumented
@@ -48,7 +48,7 @@ impl<'a, T> TimedWriteGuard<'a, T> {
         kind: &'static str,
         waited: Duration,
     ) -> Self {
-        metrics::histogram!("pathvectord_state_lock_wait_seconds", "kind" => kind)
+        metrics::histogram!("ironbgpd_state_lock_wait_seconds", "kind" => kind)
             .record(waited.as_secs_f64());
         Self {
             guard,
@@ -79,7 +79,7 @@ impl<T> Drop for TimedWriteGuard<'_, T> {
         if let Some(start) = self.traced.take() {
             trace::end(start, self.kind, self.acquired);
         }
-        metrics::histogram!("pathvectord_state_lock_hold_seconds", "kind" => self.kind)
+        metrics::histogram!("ironbgpd_state_lock_hold_seconds", "kind" => self.kind)
             .record(self.acquired.elapsed().as_secs_f64());
     }
 }
@@ -129,7 +129,7 @@ impl<T> Drop for TimedReadGuard<'_, T> {
         if let Some(start) = self.traced.take() {
             trace::end(start, self.kind, self.acquired);
         }
-        metrics::histogram!("pathvectord_state_lock_hold_seconds", "kind" => self.kind)
+        metrics::histogram!("ironbgpd_state_lock_hold_seconds", "kind" => self.kind)
             .record(self.acquired.elapsed().as_secs_f64());
     }
 }
@@ -142,7 +142,7 @@ pub(crate) async fn read_timed<'a, T>(
 ) -> TimedReadGuard<'a, T> {
     let start = Instant::now();
     let guard = lock.read().await;
-    metrics::histogram!("pathvectord_state_lock_wait_seconds", "kind" => kind)
+    metrics::histogram!("ironbgpd_state_lock_wait_seconds", "kind" => kind)
         .record(start.elapsed().as_secs_f64());
     TimedReadGuard {
         guard,
@@ -467,7 +467,7 @@ mod tests {
 
         let waits = histogram_samples(
             &snap[&(
-                "pathvectord_state_lock_wait_seconds".to_string(),
+                "ironbgpd_state_lock_wait_seconds".to_string(),
                 kind_label("unit"),
             )],
         );
@@ -476,7 +476,7 @@ mod tests {
 
         let holds = histogram_samples(
             &snap[&(
-                "pathvectord_state_lock_hold_seconds".to_string(),
+                "ironbgpd_state_lock_hold_seconds".to_string(),
                 kind_label("unit"),
             )],
         );
@@ -500,7 +500,7 @@ mod tests {
             .snapshot()
             .into_vec()
             .iter()
-            .any(|(k, ..)| k.key().name() == "pathvectord_state_lock_hold_seconds");
+            .any(|(k, ..)| k.key().name() == "ironbgpd_state_lock_hold_seconds");
         assert!(!has_hold, "hold sample emitted before drop");
         drop(guard_slot);
     }
@@ -534,10 +534,10 @@ mod tests {
         });
         let key = |name: &str| (name.to_string(), kind_label("reader"));
         assert_eq!(
-            histogram_samples(&snap[&key("pathvectord_state_lock_wait_seconds")]).len(),
+            histogram_samples(&snap[&key("ironbgpd_state_lock_wait_seconds")]).len(),
             1
         );
-        let holds = histogram_samples(&snap[&key("pathvectord_state_lock_hold_seconds")]);
+        let holds = histogram_samples(&snap[&key("ironbgpd_state_lock_hold_seconds")]);
         assert!(holds.len() == 1 && holds[0] >= 0.005, "{holds:?}");
     }
 

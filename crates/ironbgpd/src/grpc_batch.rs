@@ -220,7 +220,7 @@ pub(crate) async fn off_the_runtime_logging(log: impl FnOnce() + Send + 'static)
 const STEP: usize = TIME_CHECK;
 
 /// Applies `total` entries in holds of `state`'s write lock, recorded as
-/// `kind` (`pathvectord_state_lock_hold_seconds{kind}`, one sample per hold).
+/// `kind` (`ironbgpd_state_lock_hold_seconds{kind}`, one sample per hold).
 /// `apply(state, n)` applies the next `n` entries, in request order; it is
 /// called with runs of at most [`STEP`], at least one per hold, so a batch
 /// always progresses.

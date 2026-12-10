@@ -26,10 +26,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .join("proto");
     tonic_prost_build::configure()
         .build_server(false)
-        .compile_protos(
-            &[pv_proto.join("pathvector/v1/management.proto")],
-            &[pv_proto],
-        )?;
+        .compile_protos(&[pv_proto.join("ironbgp/v1/management.proto")], &[pv_proto])?;
 
     Ok(())
 }

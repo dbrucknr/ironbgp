@@ -68,8 +68,8 @@ Deploy (from `lab/frr-block`):
 
 ```sh
 export PV_LAB_SPEAKER_IMAGE=ironbgp-lab:tutorial CLAB_LABDIR_BASE=/tmp
-PV_LAB_SPEAKER_CONF=../observe/speaker/pathvectord.toml containerlab deploy -t topology.clab.yml
-export PATHVECTOR_ADDRESS=http://clab-pv-frr-block-speaker:51200
+PV_LAB_SPEAKER_CONF=../observe/speaker/ironbgpd.toml containerlab deploy -t topology.clab.yml
+export IRONBGP_ADDRESS=http://clab-pv-frr-block-speaker:51200
 ironbgp peer list
 ```
 
@@ -165,7 +165,7 @@ Ask the daemon why:
 docker run --rm -i --network clab \
   fullstorydev/grpcurl@sha256:085e183ca334eb4e81ca81ee12cbb2b2737505d1d77f5e33dabc5d066593d998 \
   -plaintext -d '{"peer_address":"198.51.100.1","prefixes":["203.0.113.11/32"]}' \
-  clab-pv-frr-block-speaker:51200 pathvector.v1.OriginationService/GetExportStatus
+  clab-pv-frr-block-speaker:51200 ironbgp.v1.OriginationService/GetExportStatus
 ```
 
 **What you should see:** `"eligibility": "EXPORT_ELIGIBILITY_SUPPRESSED"`
@@ -173,7 +173,7 @@ and `"suppression": "EXPORT_SUPPRESSION_EXPORT_POLICY"`, which the API
 defines as "The peer's export policy rejects it, a well-known community
 forbids it (RFC 1997), or it may not be sent to this peer at all"
 (`enum ExportSuppression` in
-[`proto/pathvector/v1/management.proto`](https://github.com/dbrucknr/ironbgp/blob/main/proto/pathvector/v1/management.proto)).
+[`proto/ironbgp/v1/management.proto`](https://github.com/dbrucknr/ironbgp/blob/main/proto/ironbgp/v1/management.proto)).
 
 Compare with step 2: there the sender's view (`ADV 1`) said "in the outbox",
 the router's `Inbound filtered` count showed it arrived, and only the router

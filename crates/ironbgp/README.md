@@ -25,11 +25,11 @@ cargo run -p ironbgp -- <SUBCOMMAND>
 
 | Flag | Env var | Default | Description |
 |---|---|---|---|
-| `--address <URL>` | `PATHVECTOR_ADDRESS` | `http://127.0.0.1:50051` | Daemon gRPC endpoint |
-| `--tls-ca <FILE>` | `PATHVECTOR_TLS_CA` | — | CA that signed the daemon's certificate |
-| `--tls-cert <FILE>` | `PATHVECTOR_TLS_CERT` | — | Client certificate |
-| `--tls-key <FILE>` | `PATHVECTOR_TLS_KEY` | — | Private key for `--tls-cert` |
-| `--tls-server-name <NAME>` | `PATHVECTOR_TLS_SERVER_NAME` | host in `--address` | Name expected in the daemon's certificate |
+| `--address <URL>` | `IRONBGP_ADDRESS` | `http://127.0.0.1:50051` | Daemon gRPC endpoint |
+| `--tls-ca <FILE>` | `IRONBGP_TLS_CA` | — | CA that signed the daemon's certificate |
+| `--tls-cert <FILE>` | `IRONBGP_TLS_CERT` | — | Client certificate |
+| `--tls-key <FILE>` | `IRONBGP_TLS_KEY` | — | Private key for `--tls-cert` |
+| `--tls-server-name <NAME>` | `IRONBGP_TLS_SERVER_NAME` | host in `--address` | Name expected in the daemon's certificate |
 
 ```bash
 # A remote daemon needs mutual TLS
@@ -37,16 +37,16 @@ ironbgp --address https://10.0.0.2:50051 \
   --tls-ca ca.pem --tls-cert operator.pem --tls-key operator.key peer list
 
 # Or set once in the environment
-export PATHVECTOR_ADDRESS=https://10.0.0.2:50051
-export PATHVECTOR_TLS_CA=ca.pem
-export PATHVECTOR_TLS_CERT=operator.pem
-export PATHVECTOR_TLS_KEY=operator.key
+export IRONBGP_ADDRESS=https://10.0.0.2:50051
+export IRONBGP_TLS_CA=ca.pem
+export IRONBGP_TLS_CERT=operator.pem
+export IRONBGP_TLS_KEY=operator.key
 ironbgp peer list
 ironbgp route list
 ```
 
 The `--tls-ca`, `--tls-cert` and `--tls-key` flags go together and need an `https://`
-address. The daemon's gRPC port is configured via `grpc_port` in `pathvectord.toml`
+address. The daemon's gRPC port is configured via `grpc_port` in `ironbgpd.toml`
 (default `50051`), and by default it listens on `127.0.0.1` only — see
 [Securing the management API](../ironbgpd/README.md#securing-the-management-api).
 See [crates/ironbgpd/README.md](../ironbgpd/README.md) for the full daemon configuration reference.

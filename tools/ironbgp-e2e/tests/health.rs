@@ -11,7 +11,7 @@ use std::{
 };
 
 use ironbgp_e2e::{
-    ContainerGuard, Harness, PATHVECTORD_GRPC_PORT, PATHVECTORD_HEALTH_PORT, PATHVECTORD_IMAGE,
+    ContainerGuard, Harness, IRONBGPD_GRPC_PORT, IRONBGPD_HEALTH_PORT, IRONBGPD_IMAGE,
     alloc_test_id, docker_start, wait_container_healthy,
 };
 use tempfile::NamedTempFile;
@@ -31,19 +31,16 @@ async fn container_health_follows_readyz() {
     let readyz = exec(
         &h.ironbgpd_id,
         &format!(
-            "printf 'GET /readyz HTTP/1.0\\r\\n\\r\\n' | nc -w 2 127.0.0.1 {PATHVECTORD_HEALTH_PORT}"
+            "printf 'GET /readyz HTTP/1.0\\r\\n\\r\\n' | nc -w 2 127.0.0.1 {IRONBGPD_HEALTH_PORT}"
         ),
     );
     assert!(readyz.starts_with("HTTP/1.1 200 "), "{readyz}");
     assert!(readyz.contains(r#""ready":true"#), "{readyz}");
 
     // The probe the HEALTHCHECK uses to choose between /readyz and gRPC.
-    let listening = exec(
-        &h.ironbgpd_id,
-        "ss -Hltn \"sport = :$PATHVECTOR_HEALTH_PORT\"",
-    );
+    let listening = exec(&h.ironbgpd_id, "ss -Hltn \"sport = :$IRONBGP_HEALTH_PORT\"");
     assert!(
-        listening.contains(&format!("127.0.0.1:{PATHVECTORD_HEALTH_PORT}")),
+        listening.contains(&format!("127.0.0.1:{IRONBGPD_HEALTH_PORT}")),
         "health listener not seen on loopback: {listening:?}"
     );
     wait_container_healthy(&h.ironbgpd_id, Duration::from_secs(30));
@@ -69,7 +66,7 @@ fn lone_daemon(daemon: &str) -> (ContainerGuard, NamedTempFile) {
 [daemon]
 local_as   = 65002
 bgp_id     = "10.0.0.2"
-grpc_port  = {PATHVECTORD_GRPC_PORT}
+grpc_port  = {IRONBGPD_GRPC_PORT}
 {daemon}
 "#
         ),
@@ -77,14 +74,14 @@ grpc_port  = {PATHVECTORD_GRPC_PORT}
     .expect("write config");
     let container = docker_start(
         &format!("ironbgpd-health-{}", alloc_test_id()),
-        PATHVECTORD_IMAGE,
+        IRONBGPD_IMAGE,
         "none",
         None,
         false,
         config.path().to_str().expect("UTF-8 path"),
-        "/etc/pathvectord.toml",
+        "/etc/ironbgpd.toml",
         None,
-        Some("/etc/pathvectord.toml"),
+        Some("/etc/ironbgpd.toml"),
     );
     (container, config)
 }
@@ -100,14 +97,14 @@ fn any_health_address_is_asked_where_it_listens() {
         ("::", "*"),
     ] {
         let (ironbgpd, _config) = lone_daemon(&format!(
-            "health_port = {PATHVECTORD_HEALTH_PORT}\nhealth_address = \"{address}\""
+            "health_port = {IRONBGPD_HEALTH_PORT}\nhealth_address = \"{address}\""
         ));
         wait_container_healthy(&ironbgpd.0, Duration::from_secs(30));
 
         // The premise: healthy was decided by /readyz on this listener.
-        let health = exec(&ironbgpd.0, "ss -Hltn \"sport = :$PATHVECTOR_HEALTH_PORT\"");
+        let health = exec(&ironbgpd.0, "ss -Hltn \"sport = :$IRONBGP_HEALTH_PORT\"");
         assert!(
-            health.contains(&format!("{listens}:{PATHVECTORD_HEALTH_PORT} ")),
+            health.contains(&format!("{listens}:{IRONBGPD_HEALTH_PORT} ")),
             "health_address {address}: {health:?}"
         );
     }
@@ -119,7 +116,7 @@ fn any_health_address_is_asked_where_it_listens() {
 fn a_daemon_that_is_not_ready_is_unhealthy_on_any_health_address() {
     // RPKI rejection (the default) with no cache to load from: never ready.
     let (ironbgpd, _config) = lone_daemon(&format!(
-        "health_port = {PATHVECTORD_HEALTH_PORT}\nhealth_address = \"127.0.0.2\"\n\
+        "health_port = {IRONBGPD_HEALTH_PORT}\nhealth_address = \"127.0.0.2\"\n\
          [daemon.rpki]\nhost = \"127.0.0.1\"\nport = 1"
     ));
     // The image allows 30 failed checks, one a second, before it gives up.
@@ -145,13 +142,13 @@ fn without_a_health_listener_any_management_address_is_healthy() {
     // The premise: nothing on 127.0.0.1, and no health listener to ask.
     let grpc = exec(
         &ironbgpd.0,
-        &format!("ss -Hltn \"sport = :{PATHVECTORD_GRPC_PORT}\""),
+        &format!("ss -Hltn \"sport = :{IRONBGPD_GRPC_PORT}\""),
     );
     assert!(
-        grpc.contains(&format!("127.0.0.2:{PATHVECTORD_GRPC_PORT}")),
+        grpc.contains(&format!("127.0.0.2:{IRONBGPD_GRPC_PORT}")),
         "{grpc:?}"
     );
     assert!(!grpc.contains("127.0.0.1:"), "{grpc:?}");
-    let health = exec(&ironbgpd.0, "ss -Hltn \"sport = :$PATHVECTOR_HEALTH_PORT\"");
+    let health = exec(&ironbgpd.0, "ss -Hltn \"sport = :$IRONBGP_HEALTH_PORT\"");
     assert!(health.trim().is_empty(), "{health:?}");
 }

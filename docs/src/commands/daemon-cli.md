@@ -40,9 +40,9 @@ Both are off unless configured, and bind loopback by default.
 ## ironbgp (CLI)
 
 Global options go before or after the subcommand: `--address <URL>` (env
-`PATHVECTOR_ADDRESS`, default `http://127.0.0.1:50051`), and for a daemon with
-mutual TLS `--tls-ca`, `--tls-cert`, `--tls-key` (env `PATHVECTOR_TLS_CA`,
-`PATHVECTOR_TLS_CERT`, `PATHVECTOR_TLS_KEY`) with an `https://` address, plus
+`IRONBGP_ADDRESS`, default `http://127.0.0.1:50051`), and for a daemon with
+mutual TLS `--tls-ca`, `--tls-cert`, `--tls-key` (env `IRONBGP_TLS_CA`,
+`IRONBGP_TLS_CERT`, `IRONBGP_TLS_KEY`) with an `https://` address, plus
 `--tls-server-name` when the certificate's name differs from the host.
 From a checkout, prefix each command with `cargo run -q -p ironbgp --`.
 
@@ -74,19 +74,19 @@ Reflection is off by default, so give `grpcurl` the schema, from the
 repository root:
 
 ```sh
-pvgrpc() { grpcurl -plaintext -import-path proto -proto pathvector/v1/management.proto "$@"; }
+pvgrpc() { grpcurl -plaintext -import-path proto -proto ironbgp/v1/management.proto "$@"; }
 pvgrpc 127.0.0.1:50051 list
-pvgrpc 127.0.0.1:50051 pathvector.v1.PeerService/ListPeers
-pvgrpc -d '{"prefix": "198.51.100.0/24"}' 127.0.0.1:50051 pathvector.v1.RibService/GetBestRoute
+pvgrpc 127.0.0.1:50051 ironbgp.v1.PeerService/ListPeers
+pvgrpc -d '{"prefix": "198.51.100.0/24"}' 127.0.0.1:50051 ironbgp.v1.RibService/GetBestRoute
 ```
 
 More examples, and the mutual-TLS flags, are under "gRPC management API" in
-crates/ironbgpd/README.md. The schema is `proto/pathvector/v1/management.proto`.
+crates/ironbgpd/README.md. The schema is `proto/ironbgp/v1/management.proto`.
 
 ## Container image
 
 ```sh
-docker pull ghcr.io/dbrucknr/pathvector:latest
+docker pull ghcr.io/dbrucknr/ironbgp:latest
 ```
 
 Published on every push to `main` and on `v*.*.*` tags; a Compose example with

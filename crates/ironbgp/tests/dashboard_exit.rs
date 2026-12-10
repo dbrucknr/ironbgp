@@ -45,10 +45,10 @@ fn run_and_quit(address: &str) {
     let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_ironbgp"));
     command.args(["--address", address, "dashboard"]);
     for tls in [
-        "PATHVECTOR_TLS_CA",
-        "PATHVECTOR_TLS_CERT",
-        "PATHVECTOR_TLS_KEY",
-        "PATHVECTOR_TLS_SERVER_NAME",
+        "IRONBGP_TLS_CA",
+        "IRONBGP_TLS_CERT",
+        "IRONBGP_TLS_KEY",
+        "IRONBGP_TLS_SERVER_NAME",
     ] {
         command.env_remove(tls);
     }

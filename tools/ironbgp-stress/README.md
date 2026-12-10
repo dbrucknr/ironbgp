@@ -205,7 +205,7 @@ protocol on a second BIRD CLI socket (bind-mounted from a short temporary
 directory), waits until it is down and empty, and re-enables it. Once every
 receiver's CLI shows its session Established, a block/unblock pair starts every `--change-interval-ms` (default 20), at most
 `--change-concurrency` (16) in flight and `--change-max` (1000) per dump, until
-`pathvectord_bgp_initial_export_seconds` shows End-of-RIB sent to every
+`ironbgpd_bgp_initial_export_seconds` shows End-of-RIB sent to every
 receiver; `--change-after` (10) pairs follow as an after-dump control. A pair
 blocks a /32 from 100.64.0.0/10 with `OriginateRoute` (the attributes of the
 base set), waits until every receiver shows it, unblocks it with
@@ -238,7 +238,7 @@ sent but still awaited, so every run must fail at the deadline.
 ### State lock
 
 For ironbgpd the report also gives, per run, the
-`pathvectord_state_lock_hold_seconds` and `pathvectord_state_lock_wait_seconds`
+`ironbgpd_state_lock_hold_seconds` and `ironbgpd_state_lock_wait_seconds`
 histograms per lock kind over two windows, each the difference of two
 `/metrics` scrapes so origination is left out: `advertise` (just before the
 receivers start until every receiver is full) and `change-during-dump` (every

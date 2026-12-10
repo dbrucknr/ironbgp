@@ -12,8 +12,8 @@
 # touches the tables of the namespace it is started from.
 #
 # Environment:
-#   PATHVECTORD  daemon binary   (default: ironbgpd on PATH)
-#   PATHVECTOR   CLI binary      (default: ironbgp on PATH)
+#   IRONBGPD  daemon binary   (default: ironbgpd on PATH)
+#   IRONBGP   CLI binary      (default: ironbgp on PATH)
 #   OUT          results folder  (default: a new temporary folder)
 #   SCENARIOS    subset to run   (default: all of them, see ALL_SCENARIOS)
 #
@@ -23,8 +23,8 @@
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
-PATHVECTORD=${PATHVECTORD:-ironbgpd}
-PATHVECTOR=${PATHVECTOR:-ironbgp}
+IRONBGPD=${IRONBGPD:-ironbgpd}
+IRONBGP=${IRONBGP:-ironbgp}
 OUT=${OUT:-$(mktemp -d)}
 ALL_SCENARIOS="default split empty covering all defaultroute refused"
 SCENARIOS=${SCENARIOS:-$ALL_SCENARIOS}
@@ -60,7 +60,7 @@ fail() {
 }
 
 dut() { ip netns exec "$DUT" "$@"; }
-cli() { dut "$PATHVECTOR" "$@"; }
+cli() { dut "$IRONBGP" "$@"; }
 birdctl() { ip netns exec "$1" birdc -s "$WORK/$1.ctl" "${@:2}"; }
 
 # ── Next-hop classes ─────────────────────────────────────────────────────────
@@ -287,7 +287,7 @@ EOF
 
 dut_config() { # fib_table [next_hop_table]
     mkdir -p "$WORK/journal"
-    cat >"$WORK/pathvectord.toml" <<EOF
+    cat >"$WORK/ironbgpd.toml" <<EOF
 [daemon]
 health_port = 9100
 fib_journal = "$WORK/journal/routes"
@@ -311,7 +311,7 @@ export_default = "reject"'
 import_default_v6 = "reject"
 export_default = "accept"'
         fi
-        cat >>"$WORK/pathvectord.toml" <<EOF
+        cat >>"$WORK/ironbgpd.toml" <<EOF
 
 [[peers]]
 address = "10.$link.0.2"
@@ -319,7 +319,7 @@ remote_as = $asn
 $direction
 EOF
     done
-    cat >>"$WORK/pathvectord.toml" <<EOF
+    cat >>"$WORK/ironbgpd.toml" <<EOF
 
 [[peers]]
 address = "fd00:1::2"
@@ -492,8 +492,8 @@ check_gateways() {
 }
 
 start_daemon() {
-    RUST_LOG=info ip netns exec "$DUT" "$PATHVECTORD" "$WORK/pathvectord.toml" \
-        >>"$WORK/pathvectord.log" 2>&1 &
+    RUST_LOG=info ip netns exec "$DUT" "$IRONBGPD" "$WORK/ironbgpd.toml" \
+        >>"$WORK/ironbgpd.log" 2>&1 &
     DAEMON=$!
 }
 
@@ -536,7 +536,7 @@ check_ownership() {
     wait_established || return
     sleep 5
 
-    grep -q 'removed the routes a previous run left behind' "$WORK/pathvectord.log" ||
+    grep -q 'removed the routes a previous run left behind' "$WORK/ironbgpd.log" ||
         fail "restart: nothing recorded was removed"
     expect_holders 4 "$other" "bgp 10.2.0.2" "another speaker's route" 2
     expect_holders 4 "$taken4" "static 10.2.0.2" "static route" 2
@@ -591,7 +591,7 @@ check_journal() {
     expect_via 4 "$p4" "10.1.0.2 link1" "kernel unchanged while unrecordable"
     expect_via 6 "$p6" "fd00:1::2 link1" "kernel unchanged while unrecordable"
     grep -q 'No kernel route is changed until the journal can be written' \
-        "$WORK/pathvectord.log" || fail "journal unwritable: not reported in the log"
+        "$WORK/ironbgpd.log" || fail "journal unwritable: not reported in the log"
 
     nsenter -t "$DAEMON" -m umount "$WORK/journal"
     expect_ready 200 "journal writable again"
@@ -610,8 +610,8 @@ check_unwritable_journal() {
     kill "$DAEMON"
     wait "$DAEMON" 2>/dev/null || true
     sed 's|^fib_journal = .*|fib_journal = "/proc/no-journal-here"|' \
-        "$WORK/pathvectord.toml" >"$WORK/unwritable.toml"
-    ip netns exec "$DUT" timeout 20 "$PATHVECTORD" "$WORK/unwritable.toml" \
+        "$WORK/ironbgpd.toml" >"$WORK/unwritable.toml"
+    ip netns exec "$DUT" timeout 20 "$IRONBGPD" "$WORK/unwritable.toml" \
         >"$WORK/unwritable.log" 2>&1 || status=$?
     [[ $status == 1 ]] || fail "unwritable journal: exit status $status, expected 1"
     grep -q 'cannot use the kernel route journal /proc/no-journal-here' \
@@ -675,10 +675,10 @@ dynamic_checks() { # scenario
 check_refused() {
     local status=0
     dut_config 100
-    ip netns exec "$DUT" timeout 20 "$PATHVECTORD" "$WORK/pathvectord.toml" \
-        >"$WORK/pathvectord.log" 2>&1 || status=$?
+    ip netns exec "$DUT" timeout 20 "$IRONBGPD" "$WORK/ironbgpd.toml" \
+        >"$WORK/ironbgpd.log" 2>&1 || status=$?
     [[ $status == 1 ]] || fail "refused: exit status $status, expected 1"
-    grep -q 'next_hop_table = 254' "$WORK/pathvectord.log" ||
+    grep -q 'next_hop_table = 254' "$WORK/ironbgpd.log" ||
         fail "refused: the message does not name the setting to add"
 }
 
@@ -703,7 +703,7 @@ run_scenario() { # name
     if [[ $scenario == refused ]]; then
         check_refused
         mkdir -p "$OUT/$scenario"
-        cp "$WORK"/pathvectord.log "$WORK"/pathvectord.toml "$OUT/$scenario/"
+        cp "$WORK"/ironbgpd.log "$WORK"/ironbgpd.toml "$OUT/$scenario/"
         return
     fi
     source_config "$SRC_E" ebgp 65002 1

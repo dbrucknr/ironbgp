@@ -22,7 +22,7 @@
 //! router holds now ([`Receiver::received`]) and whether it was ever sent a
 //! prefix at all ([`Receiver::ever_received`]).
 //!
-//! ironbgpd runs from [`PATHVECTORD_IMAGE`], or from the image named by
+//! ironbgpd runs from [`IRONBGPD_IMAGE`], or from the image named by
 //! [`DAEMON_IMAGE_VARIABLE`], so that a recorded run can name the exact image
 //! it used while other runs rebuild the shared tag.
 
@@ -44,14 +44,14 @@ use ironbgp_client::{
 use tempfile::NamedTempFile;
 
 use crate::{
-    BIRD_IMAGE, ContainerGuard, DockerNetwork, FRR_IMAGE, MANAGEMENT_OVER_MAPPED_PORT,
-    PATHVECTORD_GRPC_PORT, PATHVECTORD_IMAGE, Subnet, SubnetPool, alloc_grpc_port, alloc_test_id,
+    BIRD_IMAGE, ContainerGuard, DockerNetwork, FRR_IMAGE, IRONBGPD_GRPC_PORT, IRONBGPD_IMAGE,
+    MANAGEMENT_OVER_MAPPED_PORT, Subnet, SubnetPool, alloc_grpc_port, alloc_test_id,
     wait_container_healthy, wait_for_established,
 };
 
 /// Names the ironbgpd image (`name` or `name:tag`) to run instead of
-/// [`PATHVECTORD_IMAGE`].
-pub const DAEMON_IMAGE_VARIABLE: &str = "PATHVECTOR_E2E_DAEMON_IMAGE";
+/// [`IRONBGPD_IMAGE`].
+pub const DAEMON_IMAGE_VARIABLE: &str = "IRONBGP_E2E_DAEMON_IMAGE";
 
 /// ironbgpd's AS.
 pub const DAEMON_AS: u32 = 64512;
@@ -359,7 +359,7 @@ impl NextHopHarness {
         with_late_router: bool,
     ) -> Self {
         let test_id = alloc_test_id();
-        let network_name = format!("pathvector-next-hop-{test_id}");
+        let network_name = format!("ironbgp-next-hop-{test_id}");
         let network = DockerNetwork::create_in(network_name, family.pool());
         let subnet = network.subnet();
         let daemon = family.host(subnet, DAEMON_HOST);
@@ -381,7 +381,7 @@ impl NextHopHarness {
         let config = daemon_config(family, daemon, &preserving, &rewriting_router, rewriting);
         let grpc_port = alloc_grpc_port();
         let daemon_image = std::env::var(DAEMON_IMAGE_VARIABLE)
-            .unwrap_or_else(|_| format!("{PATHVECTORD_IMAGE}:latest"));
+            .unwrap_or_else(|_| format!("{IRONBGPD_IMAGE}:latest"));
         let container = run(&RunSpec {
             name: &format!("ironbgpd-next-hop-{test_id}"),
             image: &daemon_image,
@@ -389,9 +389,9 @@ impl NextHopHarness {
             address: daemon,
             privileged: false,
             config: &config,
-            mount_at: "/etc/pathvectord.toml",
+            mount_at: "/etc/ironbgpd.toml",
             publish: Some(grpc_port),
-            argument: Some("/etc/pathvectord.toml"),
+            argument: Some("/etc/ironbgpd.toml"),
             log: true,
         });
         let mut client = IronbgpClient::connect(format!("http://127.0.0.1:{grpc_port}"))
@@ -595,7 +595,7 @@ fn daemon_config(
 local_as  = {DAEMON_AS}
 bgp_id    = "192.0.2.254"
 hold_time = 9
-grpc_port = {PATHVECTORD_GRPC_PORT}
+grpc_port = {IRONBGPD_GRPC_PORT}
 {MANAGEMENT_OVER_MAPPED_PORT}
 {local_ipv6}
 
@@ -655,7 +655,7 @@ fn run(spec: &RunSpec<'_>) -> ContainerGuard {
         args.push("--env=RUST_LOG=info".to_owned());
     }
     if let Some(port) = spec.publish {
-        args.push(format!("--publish={port}:{PATHVECTORD_GRPC_PORT}"));
+        args.push(format!("--publish={port}:{IRONBGPD_GRPC_PORT}"));
     }
     args.push(spec.image.to_owned());
     args.extend(spec.argument.map(str::to_owned));

@@ -86,10 +86,10 @@ emulation, which works but is slower.
 ```yaml
 services:
   ironbgpd:
-    image: ghcr.io/dbrucknr/pathvector:latest
+    image: ghcr.io/dbrucknr/ironbgp:latest
     volumes:
-      - ./config.toml:/etc/pathvectord/config.toml:ro
-    command: ["/etc/pathvectord/config.toml"]
+      - ./config.toml:/etc/ironbgpd/config.toml:ro
+    command: ["/etc/ironbgpd/config.toml"]
     ports:
       - "127.0.0.1:51200:51200"   # gRPC management API, host loopback only
     cap_add:

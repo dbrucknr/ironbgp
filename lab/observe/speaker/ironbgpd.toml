@@ -1,4 +1,4 @@
-# ironbgpd in the observe lab: lab/common/speaker/pathvectord.toml plus a
+# ironbgpd in the observe lab: lab/common/speaker/ironbgpd.toml plus a
 # Prometheus scrape endpoint and gRPC reflection. Lab values only: RFC 5398 AS
 # numbers, RFC 5737 and RFC 3849 addresses.
 

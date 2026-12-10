@@ -16,7 +16,7 @@ use ironbgp_e2e::{DockerNetwork, SubnetPool, alloc_test_id, subnet};
 /// A file, not the child's stdout: libtest decorates what a test prints (with
 /// one test thread its default format puts `test allocating_process ... ` on
 /// the same line), so a parser of that output depends on libtest's format.
-const OUT: &str = "PATHVECTOR_E2E_SUBNET_OUT";
+const OUT: &str = "IRONBGP_E2E_SUBNET_OUT";
 /// What a child also prints before its subnet, for its log.
 const SUBNET: &str = "SUBNET ";
 /// How long the parent waits for every child's subnet, and then for the
@@ -40,7 +40,7 @@ fn allocating_process() {
     let Some(out) = std::env::var_os(OUT) else {
         return;
     };
-    let name = format!("pathvector-subnet-test-{}", alloc_test_id());
+    let name = format!("ironbgp-subnet-test-{}", alloc_test_id());
     let network = DockerNetwork::create_in(name, SubnetPool::FIB);
     let cidr = network.subnet().cidr();
     println!("{SUBNET}{cidr}");
@@ -238,7 +238,7 @@ fn a_child_with_one_test_thread_still_reports_its_subnet() {
 /// is always started on a candidate that a blocking network holds.
 #[test]
 fn a_subnet_is_held_until_its_network_is_removed() {
-    let name = |what: &str| format!("pathvector-subnet-{what}-{}", alloc_test_id());
+    let name = |what: &str| format!("ironbgp-subnet-{what}-{}", alloc_test_id());
     let pool = SubnetPool::ULA;
     let index = |network: &DockerNetwork| pool.index_of(network.subnet()).unwrap();
 

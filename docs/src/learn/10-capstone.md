@@ -66,15 +66,15 @@ tests that in a different lab, described at the end.
 
 From `lab/frr-block`, with the image variables the tutorial's section 3 sets,
 deploy with the lab's Graceful Restart configuration
-([`lab/common/speaker/pathvectord-gr.toml`](https://github.com/dbrucknr/ironbgp/blob/main/lab/common/speaker/pathvectord-gr.toml)),
+([`lab/common/speaker/ironbgpd-gr.toml`](https://github.com/dbrucknr/ironbgp/blob/main/lab/common/speaker/ironbgpd-gr.toml)),
 point the client at the speaker, and originate the target with the lab's
 block community:
 
 ```sh
 cd lab/frr-block
 export PV_LAB_SPEAKER_IMAGE=ironbgp-lab:tutorial CLAB_LABDIR_BASE=/tmp
-PV_LAB_SPEAKER_CONF=../common/speaker/pathvectord-gr.toml containerlab deploy -t topology.clab.yml
-export PATHVECTOR_ADDRESS=http://clab-pv-frr-block-speaker:51200
+PV_LAB_SPEAKER_CONF=../common/speaker/ironbgpd-gr.toml containerlab deploy -t topology.clab.yml
+export IRONBGP_ADDRESS=http://clab-pv-frr-block-speaker:51200
 ironbgp peer list
 ironbgp route originate 203.0.113.10/32 --next-hop 198.51.100.2 --community 64496:666
 ```
@@ -217,7 +217,7 @@ check it with the `ironbgpd` you built, and redeploy with it:
 
 ```sh
 containerlab destroy -t topology.clab.yml --cleanup
-cp ../common/speaker/pathvectord-gr.toml /tmp/pv-retain.toml
+cp ../common/speaker/ironbgpd-gr.toml /tmp/pv-retain.toml
 sed -i 's/^graceful_restart_time = 120$/&\nshutdown_mode = "retain"/' /tmp/pv-retain.toml
 ../../target/debug/ironbgpd check /tmp/pv-retain.toml
 PV_LAB_SPEAKER_CONF=/tmp/pv-retain.toml containerlab deploy -t topology.clab.yml
@@ -283,7 +283,7 @@ target, then kill ironbgpd with SIGKILL, which no process can catch:
 
 ```sh
 containerlab destroy -t topology.clab.yml --cleanup
-PV_LAB_SPEAKER_CONF=../common/speaker/pathvectord-gr.toml containerlab deploy -t topology.clab.yml
+PV_LAB_SPEAKER_CONF=../common/speaker/ironbgpd-gr.toml containerlab deploy -t topology.clab.yml
 ironbgp route originate 203.0.113.10/32 --next-hop 198.51.100.2 --community 64496:666
 docker kill -s KILL clab-pv-frr-block-speaker
 docker logs clab-pv-frr-block-speaker 2>&1 | tail -3
@@ -323,11 +323,11 @@ pair of commands and ask it again:
 
 ```sh
 containerlab destroy -t topology.clab.yml --cleanup
-PV_LAB_SPEAKER_CONF=../common/speaker/pathvectord-gr.toml containerlab deploy -t topology.clab.yml
+PV_LAB_SPEAKER_CONF=../common/speaker/ironbgpd-gr.toml containerlab deploy -t topology.clab.yml
 ironbgp route originate 203.0.113.10/32 --next-hop 198.51.100.2 --community 64496:666
 ironbgp route list-originated
-PV_LAB_SPEAKER_CONF=../common/speaker/pathvectord-gr.toml containerlab stop -t topology.clab.yml --node speaker
-PV_LAB_SPEAKER_CONF=../common/speaker/pathvectord-gr.toml containerlab start -t topology.clab.yml --node speaker
+PV_LAB_SPEAKER_CONF=../common/speaker/ironbgpd-gr.toml containerlab stop -t topology.clab.yml --node speaker
+PV_LAB_SPEAKER_CONF=../common/speaker/ironbgpd-gr.toml containerlab start -t topology.clab.yml --node speaker
 ironbgp route list-originated
 docker exec clab-pv-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
 ```

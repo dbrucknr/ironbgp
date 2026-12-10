@@ -206,11 +206,11 @@ costs the router one TCP connection and one OPEN a minute.
   implementation would stop re-trying any BGP connections until some administrative
   intervention". The pilot trades that SHOULD for not needing an operator to restore blocks
   after router maintenance.
-- **Pair it with a session-down alert** (`pathvectord_bgp_session_up == 0` for longer than a
+- **Pair it with a session-down alert** (`ironbgpd_bgp_session_up == 0` for longer than a
   maintenance window; see [Alerts](#alerts)): without the bound, nothing else stops a peer that
   refuses for ever from going unnoticed.
 - **Alternative:** keep the default `10` and alert on
-  `increase(pathvector_session_automatic_restarts_stopped_total[10m]) > 0`, then call `StartPeer`
+  `increase(ironbgp_session_automatic_restarts_stopped_total[10m]) > 0`, then call `StartPeer`
   once the router accepts sessions again. The metric is emitted when the bound is reached
   (*source*, `start_idle_hold_timer` in `crates/ironbgp-session/src/transport/mod.rs`); a stopped
   peer is **not** shown as such in `ListPeers` or `WatchPeers` (`TODO.md`), so the alert is the
@@ -319,9 +319,9 @@ The owner of each phase is the operator. This repository has no owner to name.
 
 ### Checks, each phase
 
-**Sessions.** `pathvectord_bgp_session_up{peer}` is `1`; `GetPeer`/`ListPeers` show
+**Sessions.** `ironbgpd_bgp_session_up{peer}` is `1`; `GetPeer`/`ListPeers` show
 `Established` with a rising `uptime_seconds`. Compare uptime or
-`pathvectord_bgp_sessions_established_total`, not state alone: a poll can miss a short outage
+`ironbgpd_bgp_sessions_established_total`, not state alone: a poll can miss a short outage
 ([README](crates/ironbgpd/README.md#what-to-watch)).
 
 **Inventory, three ways.** Compare prefix, next hop and every community:
@@ -332,21 +332,21 @@ The owner of each phase is the operator. This repository has no owner to name.
 2. The same desired set against the incumbent's RIB.
 3. What the router holds from each neighbour. This is the only one that shows delivery: a
    successful call and the inventory are "not evidence that a peer has the routes" (*source*,
-   `PERSISTENCE.md`), and `pathvectord_bgp_adj_rib_out_prefixes` counts what was put in the
+   `PERSISTENCE.md`), and `ironbgpd_bgp_adj_rib_out_prefixes` counts what was put in the
    Adj-RIB-Out, not what was sent.
 
-`pathvectord_bgp_originated_routes{afi}` should equal the desired count per family. `/readyz`
+`ironbgpd_bgp_originated_routes{afi}` should equal the desired count per family. `/readyz`
 does **not** wait for sessions or the replay ([README](crates/ironbgpd/README.md#health-and-supervision)),
 so it is not a delivery check.
 
-**Readiness and health.** `/readyz` 200; `pathvectord_health_ready == 1`;
-`pathvectord_health_unmet_requirement` and `pathvectord_health_degraded` say why when not.
+**Readiness and health.** `/readyz` 200; `ironbgpd_health_ready == 1`;
+`ironbgpd_health_unmet_requirement` and `ironbgpd_health_degraded` say why when not.
 
 **With [PR #379]** (merged 2026-12-03), if the piloted build contains it:
-`pathvectord_bgp_outbound_pending_prefixes{peer,afi}` and
-`pathvectord_bgp_outbound_oldest_pending_seconds{peer,afi}` return to 0 after each change;
-`pathvectord_bgp_initial_export_seconds{peer,afi}` gives Established-to-End-of-RIB per session;
-`pathvectord_bgp_outbound_queue_full_total{peer}` counts waits for room. **In a build before PR #379**, the
+`ironbgpd_bgp_outbound_pending_prefixes{peer,afi}` and
+`ironbgpd_bgp_outbound_oldest_pending_seconds{peer,afi}` return to 0 after each change;
+`ironbgpd_bgp_initial_export_seconds{peer,afi}` gives Established-to-End-of-RIB per session;
+`ironbgpd_bgp_outbound_queue_full_total{peer}` counts waits for room. **In a build before PR #379**, the
 only overflow-specific signal is the log line `closing session: outbound UPDATE channel
 overflowed`, with `sessions_terminated_total{reason="notification_sent"}`.
 
@@ -356,15 +356,15 @@ The categories are [#288]'s. Thresholds are operator values.
 
 | Category | Signal | Source |
 |---|---|---|
-| Session state | `pathvectord_bgp_session_up == 0`; `increase(pathvectord_bgp_sessions_terminated_total[10m]) > 0` by `reason`; the same on the router for both neighbours | [Metrics reference](crates/ironbgpd/README.md#metrics-reference) |
-| Inventory difference | The controller's reconcile pass finds work to do on more than one pass in a row, or the three-way comparison above differs; `pathvectord_bgp_originated_routes` differs from the desired count | the controller; not an `ironbgpd` metric |
-| Replay | `pathvectord_sessions_held == 1` longer than expected; `increase(pathvectord_replay_timeouts_total[1h]) > 0`; `pathvectord_replay_incomplete == 1` with `pathvectord_sessions_held == 0` (End-of-RIB withheld: `/readyz` degraded `replay_incomplete`) | [`PERSISTENCE.md`](crates/ironbgpd/PERSISTENCE.md#holding-sessions-until-the-controller-has-replayed) |
+| Session state | `ironbgpd_bgp_session_up == 0`; `increase(ironbgpd_bgp_sessions_terminated_total[10m]) > 0` by `reason`; the same on the router for both neighbours | [Metrics reference](crates/ironbgpd/README.md#metrics-reference) |
+| Inventory difference | The controller's reconcile pass finds work to do on more than one pass in a row, or the three-way comparison above differs; `ironbgpd_bgp_originated_routes` differs from the desired count | the controller; not an `ironbgpd` metric |
+| Replay | `ironbgpd_sessions_held == 1` longer than expected; `increase(ironbgpd_replay_timeouts_total[1h]) > 0`; `ironbgpd_replay_incomplete == 1` with `ironbgpd_sessions_held == 0` (End-of-RIB withheld: `/readyz` degraded `replay_incomplete`) | [`PERSISTENCE.md`](crates/ironbgpd/PERSISTENCE.md#holding-sessions-until-the-controller-has-replayed) |
 | Enforcement latency | Probe-measured time from RPC to traffic dropped (and restored) against `block_latency` / `unblock_latency`. `ironbgpd` has no metric for it. With #379 (merged): `outbound_oldest_pending_seconds` as a leading indicator | profile; [#277] |
 | Memory | Host or cgroup RSS of the process. `ironbgpd` exports no process-memory metric (*source*, metric names in `crates/ironbgpd/src/metrics.rs`) | the host |
-| Task health | `increase(pathvectord_task_failures_total[10m]) > 0`; `pathvectord_health_ready == 0`; the process exit status (a lost required task ends the process) | [Health and supervision](crates/ironbgpd/README.md#health-and-supervision) |
-| Event loop | `pathvectord_state_lock_hold_seconds`, `pathvectord_event_loop_batch_events`, `pathvector_session_keepalive_lateness_seconds` | PR-1 |
-| Kernel (with `fib_install = true`) | `pathvectord_bgp_fib_journal_failing == 1`; `pathvectord_bgp_fib_routes_uninstalled > 0`; `increase(pathvectord_bgp_fib_write_failures_total[10m]) > 0` | PR-12 |
-| Persistence | `increase(pathvectord_sidecar_write_failures_total[1h]) > 0` (dynamic peers) | [`PERSISTENCE.md`](crates/ironbgpd/PERSISTENCE.md) |
+| Task health | `increase(ironbgpd_task_failures_total[10m]) > 0`; `ironbgpd_health_ready == 0`; the process exit status (a lost required task ends the process) | [Health and supervision](crates/ironbgpd/README.md#health-and-supervision) |
+| Event loop | `ironbgpd_state_lock_hold_seconds`, `ironbgpd_event_loop_batch_events`, `ironbgp_session_keepalive_lateness_seconds` | PR-1 |
+| Kernel (with `fib_install = true`) | `ironbgpd_bgp_fib_journal_failing == 1`; `ironbgpd_bgp_fib_routes_uninstalled > 0`; `increase(ironbgpd_bgp_fib_write_failures_total[10m]) > 0` | PR-12 |
+| Persistence | `increase(ironbgpd_sidecar_write_failures_total[1h]) > 0` (dynamic peers) | [`PERSISTENCE.md`](crates/ironbgpd/PERSISTENCE.md) |
 
 ---
 
@@ -487,13 +487,13 @@ stale timer ([RFC 8538] §4.1) ends retention whatever happens. So, comfortably:
 **Where the record goes.** The stop writes the planned-restart record and the next start removes
 it, so its directory must be writable by the daemon's user. With the configuration in a
 root-owned directory and the daemon running as another user, set
-`planned_restart_record = "/var/lib/pathvectord/planned-restart"` (or any directory the daemon
+`planned_restart_record = "/var/lib/ironbgpd/planned-restart"` (or any directory the daemon
 owns). Otherwise the setting cannot work. Before relying on it, check all of these:
 
 - `ironbgpd check` prints no warning for "the planned-restart record";
 - the startup log has no `the planned-restart record cannot be written` WARN;
 - `/readyz` does not list `planned_restart_record_unwritable`
-  (`pathvectord_health_degraded{reason="planned_restart_record_unwritable"}` is 0).
+  (`ironbgpd_health_degraded{reason="planned_restart_record_unwritable"}` is 0).
 
 After a planned restart, the start logs `the previous process stopped for a planned restart`.
 A start that finds a record it cannot remove still starts, with the F bit clear. It reports

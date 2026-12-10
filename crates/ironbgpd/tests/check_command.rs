@@ -27,12 +27,12 @@ struct Site {
 impl Site {
     fn new(config: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("pathvectord.toml"), config).unwrap();
+        fs::write(dir.path().join("ironbgpd.toml"), config).unwrap();
         Self { dir }
     }
 
     fn config(&self) -> PathBuf {
-        self.dir.path().join("pathvectord.toml")
+        self.dir.path().join("ironbgpd.toml")
     }
 
     fn with_sidecar(self, text: &str) -> Self {
@@ -482,7 +482,7 @@ fn check_wants_exactly_one_file() {
     assert_eq!(none.status.code(), Some(1));
     assert!(stderr(&none).contains("usage:"));
     let missing = Command::new(env!("CARGO_BIN_EXE_ironbgpd"))
-        .args(["check", "/nonexistent/pathvectord.toml"])
+        .args(["check", "/nonexistent/ironbgpd.toml"])
         .output()
         .unwrap();
     assert_eq!(missing.status.code(), Some(1));

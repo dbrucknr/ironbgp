@@ -3,10 +3,10 @@ name: Publish
 # Pushes an ironbgpd image to GHCR on every merge to main and on semver tags.
 #
 # Tags produced:
-#   ghcr.io/dbrucknr/pathvector:latest        — every main push
-#   ghcr.io/dbrucknr/pathvector:v1.2.3        — on tag v1.2.3
-#   ghcr.io/dbrucknr/pathvector:v1.2          — on tag v1.2.3 (minor alias)
-#   ghcr.io/dbrucknr/pathvector:sha-<short>   — every push (immutable reference)
+#   ghcr.io/dbrucknr/ironbgp:latest        — every main push
+#   ghcr.io/dbrucknr/ironbgp:v1.2.3        — on tag v1.2.3
+#   ghcr.io/dbrucknr/ironbgp:v1.2          — on tag v1.2.3 (minor alias)
+#   ghcr.io/dbrucknr/ironbgp:sha-<short>   — every push (immutable reference)
 #
 # The image is built for linux/amd64 (GitHub-hosted runners) only. Multi-arch
 # (linux/arm64) can be added later with QEMU once the project stabilises.
@@ -28,7 +28,7 @@ permissions:
 
 env:
   REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository_owner }}/pathvector
+  IMAGE_NAME: ${{ github.repository_owner }}/ironbgp
 
 jobs:
   publish:
@@ -62,7 +62,7 @@ jobs:
             type=sha,prefix=sha-,format=short
           labels: |
             org.opencontainers.image.title=ironbgpd
-            org.opencontainers.image.description=BGP daemon — pathvector project (alpha)
+            org.opencontainers.image.description=BGP daemon — ironbgp project (alpha)
             org.opencontainers.image.licenses=MIT
 
       # Reuse the Dockerfile that the e2e job already validates, but swap in a

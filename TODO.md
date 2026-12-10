@@ -57,9 +57,9 @@ reasons. See `crates/ironbgpd/README.md` Observability section for the full metr
 reference. Three real-world usage gaps closed 2026-07-05 (found via
 BlockingArbiter-RS's Grafana dashboard, see CHANGELOG.md): a configured-but-never-
 established peer now gets zeroed gauges at startup/`AddPeer` instead of no series at
-all (`register_peer`); `pathvectord_bgp_updates_sent_total{peer}` now exists as the
+all (`register_peer`); `ironbgpd_bgp_updates_sent_total{peer}` now exists as the
 outbound counterpart to `updates_received_total`; and the global
-`pathvectord_bgp_loc_rib_prefixes{afi}` gauges are now pre-set to 0 at startup
+`ironbgpd_bgp_loc_rib_prefixes{afi}` gauges are now pre-set to 0 at startup
 instead of only appearing once the first peer establishes or flushes a route.
 Three further gaps — FIB write-failure visibility, self-originated route count,
 and import-policy-reject visibility — were closed 2026-07-06 (see CHANGELOG.md),
@@ -75,7 +75,7 @@ follow-ups from that work:
   plus `PrefixDecision`/`PrefixDecisionV6`'s 3 variants not yet distinguishing
   "policy rejected" from other withdraw causes (e.g. split-horizon).
 - **No granular import-policy-reject reason label.**
-  `pathvectord_bgp_import_policy_rejected_total{peer}` cannot currently carry a
+  `ironbgpd_bgp_import_policy_rejected_total{peer}` cannot currently carry a
   `reason` label (e.g. `rpki_invalid`, `otc_leak`) because
   `ironbgp_policy::Decision` is a bare 3-variant enum with no information
   about which `Term`/`Condition` fired — would need a larger change to
@@ -2433,7 +2433,7 @@ What remains as optional future work:
 - Timer jitter (RFC 4271 §10 SHOULD): multiply the KeepaliveTimer and ConnectRetryTimer by a fresh random factor in 0.75–1.0 each time they are set (issue #102 audit)
 - ~~A staged collision candidate that is waiting when the primary connection ends in Idle is installed as the session's connection although the FSM ignores `TcpConnected` there.~~ Fixed 2026-12-06 (#165): it completes its own handshake when an automatic restart is pending, and is refused with Cease / Connection Rejected when the session is held down, rather than always dropped (ADR-063 says why)
 - Untested: `close_candidate` keeps the closing slot for a connection still flushing the caller's NOTIFICATION (`farewell == Pending`) and resets the candidate instead, so `Retired` cannot report a candidate's flush as that NOTIFICATION's delivery. Reaching it needs a restart and a §6.8 collision inside the 5 s close-flush window (`CLOSE_FLUSH_TIMEOUT`); a test would have to hold both connections' send buffers full (added in the #349 sync with #365)
-- A session stopped by the RFC 4486 §4 bound on consecutive refused restarts (ADR-023) is not shown as such in `ListPeers`/`WatchPeers`; only an error log and `pathvector_session_automatic_restarts_stopped_total` show it
+- A session stopped by the RFC 4486 §4 bound on consecutive refused restarts (ADR-023) is not shown as such in `ListPeers`/`WatchPeers`; only an error log and `ironbgp_session_automatic_restarts_stopped_total` show it
 - The maximum-prefix restart count (`automatic_retry_limit`) starts again only when a session ends for another reason or on `StartPeer`, not after a long stable session
 - `ironbgpd` has no `send_hold_time` setting; sessions use the RFC 9687 default. RFC 9687 §6 allows a per-peer value, and `SendHoldTime::from_secs` already validates one
 - RFC 9687 has not been exercised against GoBGP, FRR or BIRD
@@ -2449,7 +2449,7 @@ What remains as optional future work:
   - `AddPeerRequest` and the sidecar do not carry `ebgp_multihop` or `ttl_security_hops`, so a dynamic peer gets the defaults (TTL 1 for eBGP, no GTSM). Add both when a dynamic multihop or GTSM peer is needed
   - On a connection the peer opens, GTSM starts when the session takes the connection: the handshake and anything before it are not checked. `TCP_SAVE_SYN` on the listener would let the session check the SYN's TTL after `accept()`; a minimum on the listening socket would work when every peer of the family uses GTSM with the same hops
   - No connected check for single-hop eBGP: TTL 1 alone makes a farther peer fail, without a log line that says why
-- Metric for unauthenticated MD5 connects — under `tcp_md5_enforcement = "best-effort"` an unenforced connect is logged (`warn!`) and returned as `Md5Protection::Unenforced`, but not counted; a `pathvectord_bgp_tcp_md5_unenforced_total{peer,reason}` counter would make it alertable (issue #58 follow-up)
+- Metric for unauthenticated MD5 connects — under `tcp_md5_enforcement = "best-effort"` an unenforced connect is logged (`warn!`) and returned as `Md5Protection::Unenforced`, but not counted; a `ironbgpd_bgp_tcp_md5_unenforced_total{peer,reason}` counter would make it alertable (issue #58 follow-up)
 
 RFC 8538 (2026-06-24), RFC 4724 Phase 1+2 (2026-06-22), RFC 7313 (2026-06-18), RFC 9003
 (2026-06-18), per-peer hold timer (2026-06-18), outbound ROUTE-REFRESH trigger
@@ -2517,7 +2517,7 @@ issues: #461, #462, and comments on #281, #282 and #115.
   visible once the log is full.
 - **Export the shared session-event channel's depth.** The channel of 256 that
   every session's forwarder feeds (`daemon/bootstrap.rs`) has no metric, so
-  when sessions report `pathvector_session_event_send_blocked_seconds`, nothing
+  when sessions report `ironbgp_session_event_send_blocked_seconds`, nothing
   shows how full the shared channel was. A gauge of the receiver's `len()`,
   sampled by the event loop, would do.
 - **Metrics the flow diagram draws grey.** `lab/observe/FLOW-DIAGRAM.md` draws
@@ -2671,7 +2671,7 @@ export-policy-aware, gated on `ipv6_capable_peers`.
   `DaemonCommand` + `run_command_processor` pattern introduced for `AddPeer`/`RemovePeer`.
 
 - **Config-file watch + partial reload** — inotify/kqueue watcher re-reads
-  `pathvectord.toml` on change, diffs against running state, and drives
+  `ironbgpd.toml` on change, diffs against running state, and drives
   `AddPeer` / `RemovePeer` / `UpdatePeer` commands. Thin wrapper around the gRPC
   command path; `UpdatePeer` is the prerequisite.
 

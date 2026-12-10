@@ -51,7 +51,7 @@ fn cli_binary() -> &'static PathBuf {
 /// Where on the command line the daemon's endpoint is given.
 #[derive(Clone, Copy, Debug)]
 enum Endpoint {
-    /// `PATHVECTOR_ADDRESS`.
+    /// `IRONBGP_ADDRESS`.
     Environment,
     /// `ironbgp --address URL peer ...`
     BeforeSubcommand,
@@ -68,10 +68,10 @@ const ENDPOINTS: [Endpoint; 3] = [
 /// Runs `ironbgp <args>` with the daemon's endpoint `url` given as `how`.
 fn ironbgp(how: Endpoint, url: &str, args: &[&str]) -> Output {
     let mut command = Command::new(cli_binary());
-    command.env_remove("PATHVECTOR_ADDRESS");
+    command.env_remove("IRONBGP_ADDRESS");
     match how {
         Endpoint::Environment => {
-            command.env("PATHVECTOR_ADDRESS", url).args(args);
+            command.env("IRONBGP_ADDRESS", url).args(args);
         }
         Endpoint::BeforeSubcommand => {
             command.args(["--address", url]).args(args);

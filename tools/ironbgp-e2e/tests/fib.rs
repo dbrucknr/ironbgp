@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use ironbgp_client::DaemonClient;
 use ironbgp_e2e::{
-    FibHarness, PATHVECTORD_HEALTH_PORT, assert_no_kernel_route_family, docker_output,
+    FibHarness, IRONBGPD_HEALTH_PORT, assert_no_kernel_route_family, docker_output,
     scrape_metrics_text, wait_for_kernel_blackhole_route, wait_for_kernel_blackhole_route_family,
     wait_for_kernel_blackhole_route_withdrawn, wait_for_kernel_route,
     wait_for_kernel_route_absent_family, wait_for_kernel_route_withdrawn, wait_for_metric,
@@ -282,7 +282,7 @@ async fn authorized_ipv6_host_blackhole_is_installed_withdrawn_and_scoped() {
 
 // ── FIB Prometheus metrics ────────────────────────────────────────────────────
 
-/// `pathvectord_bgp_fib_routes_installed{afi="ipv4"}` must increment after a
+/// `ironbgpd_bgp_fib_routes_installed{afi="ipv4"}` must increment after a
 /// real netlink install and decrement after a real netlink withdraw — proving
 /// `on_fib_write` is wired into `fib::process_batch`'s real success arms, not
 /// just correct in isolation (covered by `fib.rs`'s own unit tests against a
@@ -296,7 +296,7 @@ async fn fib_routes_installed_gauge_tracks_real_kernel_install_and_withdraw() {
 
     wait_for_metric(
         metrics_port,
-        "pathvectord_bgp_fib_routes_installed{afi=\"ipv4\"} 0",
+        "ironbgpd_bgp_fib_routes_installed{afi=\"ipv4\"} 0",
         Duration::from_secs(10),
     )
     .await;
@@ -311,7 +311,7 @@ async fn fib_routes_installed_gauge_tracks_real_kernel_install_and_withdraw() {
 
     wait_for_metric(
         metrics_port,
-        "pathvectord_bgp_fib_routes_installed{afi=\"ipv4\"} 1",
+        "ironbgpd_bgp_fib_routes_installed{afi=\"ipv4\"} 1",
         Duration::from_secs(10),
     )
     .await;
@@ -324,14 +324,14 @@ async fn fib_routes_installed_gauge_tracks_real_kernel_install_and_withdraw() {
 
     wait_for_metric(
         metrics_port,
-        "pathvectord_bgp_fib_routes_installed{afi=\"ipv4\"} 0",
+        "ironbgpd_bgp_fib_routes_installed{afi=\"ipv4\"} 0",
         Duration::from_secs(10),
     )
     .await;
 }
 
 /// A BLACKHOLE route's kernel null-route install must also count toward
-/// `pathvectord_bgp_fib_routes_installed{afi="ipv4"}` — it is still a real FIB
+/// `ironbgpd_bgp_fib_routes_installed{afi="ipv4"}` — it is still a real FIB
 /// entry (`RTN_BLACKHOLE`), just not a unicast one.
 #[tokio::test]
 async fn fib_routes_installed_gauge_counts_real_blackhole_install() {
@@ -348,14 +348,14 @@ async fn fib_routes_installed_gauge_counts_real_blackhole_install() {
 
     wait_for_metric(
         metrics_port,
-        "pathvectord_bgp_fib_routes_installed{afi=\"ipv4\"} 1",
+        "ironbgpd_bgp_fib_routes_installed{afi=\"ipv4\"} 1",
         Duration::from_secs(10),
     )
     .await;
 }
 
 /// No FIB write failures are expected on the happy path — the
-/// `pathvectord_bgp_fib_write_failures_total` series must not appear at all
+/// `ironbgpd_bgp_fib_write_failures_total` series must not appear at all
 /// when every real netlink write has succeeded, matching `on_fib_write`'s
 /// documented "never move both" invariant (gauge moves on success, counter on
 /// failure, never both).
@@ -374,14 +374,14 @@ async fn fib_write_failures_counter_absent_on_healthy_install() {
 
     let body = scrape_metrics_text(metrics_port);
     assert!(
-        !body.contains("pathvectord_bgp_fib_write_failures_total"),
+        !body.contains("ironbgpd_bgp_fib_write_failures_total"),
         "fib_write_failures_total must not appear when every netlink write succeeded\nfull body:\n{body}"
     );
 }
 
 // ── Import-policy-reject counter (real BGP session) ───────────────────────────
 
-/// `pathvectord_bgp_import_policy_rejected_total{peer}` must increment when a
+/// `ironbgpd_bgp_import_policy_rejected_total{peer}` must increment when a
 /// real UPDATE hits `handle_update`'s actual `Decision::Reject` arm, but must
 /// NOT increment for a real RFC 7999 BLACKHOLE UPDATE received under the same
 /// reject-all policy — proving the distinction holds over a real BGP session,
@@ -417,7 +417,7 @@ async fn import_reject_counter_increments_on_real_reject_but_not_blackhole() {
 
     wait_for_metric(
         metrics_port,
-        &format!("pathvectord_bgp_import_policy_rejected_total{{peer=\"{peer_ip}\"}} 1"),
+        &format!("ironbgpd_bgp_import_policy_rejected_total{{peer=\"{peer_ip}\"}} 1"),
         Duration::from_secs(10),
     )
     .await;
@@ -428,7 +428,7 @@ async fn import_reject_counter_increments_on_real_reject_but_not_blackhole() {
 /// The whole answer to `GET /readyz`, asked inside the daemon's container.
 fn readyz(container: &str) -> String {
     let ask = format!(
-        "printf 'GET /readyz HTTP/1.0\\r\\n\\r\\n' | nc -w 2 127.0.0.1 {PATHVECTORD_HEALTH_PORT}"
+        "printf 'GET /readyz HTTP/1.0\\r\\n\\r\\n' | nc -w 2 127.0.0.1 {IRONBGPD_HEALTH_PORT}"
     );
     docker_output(container, &["sh", "-c", &ask])
 }

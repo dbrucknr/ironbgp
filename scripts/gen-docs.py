@@ -9,7 +9,7 @@ lists. Run it before `mdbook build docs` (`just docs-build` and CI do):
 - gen/results/*.md   tools/ironbgp-stress/results/*.md, tools/ironbgp-loadtest/HEADTOHEAD.md,
                      and extracts of their "Headline" / "Results" sections
 - gen/capacity.md    tables of tools/ironbgp-stress/results/capacity.csv
-- gen/api.md         the gRPC reference, parsed from proto/pathvector/v1/*.proto
+- gen/api.md         the gRPC reference, parsed from proto/ironbgp/v1/*.proto
 
 Relative links in a rendered file are rewritten: to the generated page when
 the target is rendered too, otherwise to the file on GitHub. A link whose
@@ -302,7 +302,7 @@ def type_link(t, known):
         return "map<" + ", ".join(type_link(x, known) for x in inner) + ">"
     if t in SCALARS:
         return f"`{t}`"
-    short = t.split("pathvector.v1.")[-1]
+    short = t.split("ironbgp.v1.")[-1]
     if short in known:
         return f"[`{short}`](#{anchor(short)})"
     return f"`{t}`"

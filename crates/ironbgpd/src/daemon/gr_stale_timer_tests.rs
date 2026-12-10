@@ -654,13 +654,13 @@ impl Gauges {
 
     fn adj_rib_in_a(&self) -> Option<f64> {
         self.get(
-            "pathvectord_bgp_adj_rib_in_prefixes",
+            "ironbgpd_bgp_adj_rib_in_prefixes",
             ("peer", &a().to_string()),
         )
     }
 
     fn loc_rib_v4(&self) -> Option<f64> {
-        self.get("pathvectord_bgp_loc_rib_prefixes", ("afi", "ipv4"))
+        self.get("ironbgpd_bgp_loc_rib_prefixes", ("afi", "ipv4"))
     }
 }
 

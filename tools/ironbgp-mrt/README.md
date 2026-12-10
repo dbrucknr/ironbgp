@@ -62,7 +62,7 @@ Or manually:
 
 ```bash
 # 1. Start ironbgpd with the MRT config
-ironbgpd tools/ironbgp-e2e/fixtures/mrt-pathvectord.toml &
+ironbgpd tools/ironbgp-e2e/fixtures/mrt-ironbgpd.toml &
 
 # 2. Run the replayer
 cargo run -p ironbgp-mrt --release -- --mrt ./latest-bview.gz

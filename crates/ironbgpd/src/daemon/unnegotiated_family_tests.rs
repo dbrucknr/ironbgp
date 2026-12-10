@@ -323,7 +323,7 @@ fn capture(f: impl FnOnce()) -> Snapshot {
         .collect()
 }
 
-const METRIC: &str = "pathvectord_bgp_unnegotiated_family_discarded_total";
+const METRIC: &str = "ironbgpd_bgp_unnegotiated_family_discarded_total";
 
 fn counted(snap: &Snapshot, peer: IpAddr) -> Vec<((String, String), u64)> {
     let peer = peer.to_string();

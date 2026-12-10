@@ -133,7 +133,7 @@ Line by line:
 ironbgpd's configuration:
 
 ```toml
-{{#include ../../../../lab/common/speaker/pathvectord.toml}}
+{{#include ../../../../lab/common/speaker/ironbgpd.toml}}
 ```
 
 It has one [peer](../../glossary.md#peer), the router, and no
@@ -170,7 +170,7 @@ your machine can reach; containerlab also adds the container names to
 the speaker's API:
 
 ```sh
-export PATHVECTOR_ADDRESS=http://clab-pv-frr-block-speaker:51200
+export IRONBGP_ADDRESS=http://clab-pv-frr-block-speaker:51200
 ```
 
 Before any BGP, check that traffic flows. Each container is reachable with
@@ -519,14 +519,14 @@ announced a restart time of 0 above. The lab has a second speaker
 configuration that differs only in this:
 
 ```toml
-{{#include ../../../../lab/common/speaker/pathvectord-gr.toml:graceful-restart}}
+{{#include ../../../../lab/common/speaker/ironbgpd-gr.toml:graceful-restart}}
 ```
 
 Redeploy with it (from `lab/frr-block`):
 
 ```console
 $ containerlab destroy -t topology.clab.yml --cleanup
-$ PV_LAB_SPEAKER_CONF=../common/speaker/pathvectord-gr.toml containerlab deploy -t topology.clab.yml
+$ PV_LAB_SPEAKER_CONF=../common/speaker/ironbgpd-gr.toml containerlab deploy -t topology.clab.yml
 $ docker exec clab-pv-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2" | grep -E "BGP state|Remote GR|Received Restart"
   BGP state = Established, up for 00:00:04
     Remote GR Mode: Restart
@@ -596,12 +596,12 @@ What Graceful Restart does not cover:
   the route at once, Graceful Restart or not:
 
   ```console
-  $ PV_LAB_SPEAKER_CONF=../common/speaker/pathvectord-gr.toml containerlab stop -t topology.clab.yml --node speaker
+  $ PV_LAB_SPEAKER_CONF=../common/speaker/ironbgpd-gr.toml containerlab stop -t topology.clab.yml --node speaker
   $ docker exec clab-pv-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2" | grep "Last reset"
     Last reset 00:00:02,  Interface down (n/a)
   $ docker exec clab-pv-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
   % Network not in table
-  $ PV_LAB_SPEAKER_CONF=../common/speaker/pathvectord-gr.toml containerlab start -t topology.clab.yml --node speaker
+  $ PV_LAB_SPEAKER_CONF=../common/speaker/ironbgpd-gr.toml containerlab start -t topology.clab.yml --node speaker
   ```
 
 - **A restarted ironbgpd starts empty.** Originated routes are ephemeral;
@@ -650,7 +650,7 @@ BGP summary information for VRF default
 Router identifier 198.51.100.1, local AS number 64497
   Neighbor     V AS           MsgRcvd   MsgSent  InQ OutQ  Up/Down State   PfxRcd PfxAcc
   198.51.100.2 4 64496              4         5    0    0 00:00:05 Estab   0      0
-$ export PATHVECTOR_ADDRESS=http://clab-pv-ceos-block-speaker:51200
+$ export IRONBGP_ADDRESS=http://clab-pv-ceos-block-speaker:51200
 $ ironbgp route originate 203.0.113.10/32 --next-hop 198.51.100.2 --community 64496:666
 $ docker exec clab-pv-ceos-block-router Cli -c "show ip bgp 203.0.113.10/32"
 BGP routing table entry for 203.0.113.10/32

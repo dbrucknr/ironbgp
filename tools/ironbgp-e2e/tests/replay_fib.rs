@@ -36,9 +36,8 @@ use ironbgp_client::{
     types::{Origin, OriginateRouteParams, ReplayOutcome},
 };
 use ironbgp_e2e::{
-    ContainerGuard, DockerNetwork, GOBGPD_IMAGE, PATHVECTORD_GRPC_PORT, PATHVECTORD_IMAGE,
-    SubnetPool, alloc_grpc_port, alloc_test_id, docker_output, docker_start,
-    wait_container_healthy,
+    ContainerGuard, DockerNetwork, GOBGPD_IMAGE, IRONBGPD_GRPC_PORT, IRONBGPD_IMAGE, SubnetPool,
+    alloc_grpc_port, alloc_test_id, docker_output, docker_start, wait_container_healthy,
 };
 use serde_json::Value;
 use tempfile::NamedTempFile;
@@ -135,7 +134,7 @@ export_default     = "accept"
 local_as              = {AS}
 bgp_id                = "10.0.0.2"
 hold_time             = 9
-grpc_port             = {PATHVECTORD_GRPC_PORT}
+grpc_port             = {IRONBGPD_GRPC_PORT}
 management            = {{ address = "0.0.0.0", allow_insecure = true }}
 graceful_restart_time = 120
 replay_timeout        = 600
@@ -152,7 +151,7 @@ impl Site {
     /// would reach them at once.
     fn start() -> Self {
         let id = alloc_test_id();
-        let network_name = format!("pathvector-replay-fib-{id}");
+        let network_name = format!("ironbgp-replay-fib-{id}");
         let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::TEN);
         let ip = |host: u8| network.subnet().host_str(host);
         let (daemon_ip, dialled_ip, dialling_ip) = (ip(2), ip(3), ip(4));
@@ -186,14 +185,14 @@ impl Site {
         // them.
         let daemon = docker_start(
             &format!("ironbgpd-replay-fib-{id}"),
-            PATHVECTORD_IMAGE,
+            IRONBGPD_IMAGE,
             &network_name,
             Some(&daemon_ip),
             true,
             &path(2),
-            "/etc/pathvectord.toml",
+            "/etc/ironbgpd.toml",
             Some(grpc_port),
-            Some("/etc/pathvectord.toml"),
+            Some("/etc/ironbgpd.toml"),
         );
         let client = IronbgpClient::connect(format!("http://127.0.0.1:{grpc_port}"))
             .expect("connect the client");

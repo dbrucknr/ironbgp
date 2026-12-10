@@ -702,7 +702,7 @@ impl DaemonState {
             self.gr.deadlines.insert(peer_ip, deadline);
             // A TCP termination (RFC 4724 §4.2) and a NOTIFICATION with the
             // "N" bit (RFC 8538 §4) both lead here; `reason` says which, with
-            // the label `pathvectord_bgp_sessions_terminated_total` uses.
+            // the label `ironbgpd_bgp_sessions_terminated_total` uses.
             super::session_log::session_down(
                 peer_ip,
                 self.rib.peer_remote_as.get(&peer_ip).copied(),

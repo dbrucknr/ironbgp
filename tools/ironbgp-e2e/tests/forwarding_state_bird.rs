@@ -57,7 +57,7 @@ use ironbgp_client::{
     types::{Origin, OriginateRouteParams, ReplayOutcome},
 };
 use ironbgp_e2e::{
-    BIRD_IMAGE, ContainerGuard, DockerNetwork, PATHVECTORD_GRPC_PORT, SubnetPool, alloc_grpc_port,
+    BIRD_IMAGE, ContainerGuard, DockerNetwork, IRONBGPD_GRPC_PORT, SubnetPool, alloc_grpc_port,
     alloc_test_id, bird_ip, bird_ironbgpd_ip, docker_start,
     receiving_next_hop::DAEMON_IMAGE_VARIABLE, wait_container_healthy, wait_for_established,
 };
@@ -70,7 +70,7 @@ const RESTART_TIME: u16 = 120;
 /// How long the daemon stays down.
 const DOWN: Duration = Duration::from_secs(2);
 
-/// The ironbgpd image: `PATHVECTOR_E2E_DAEMON_IMAGE` (`name:tag`), else
+/// The ironbgpd image: `IRONBGP_E2E_DAEMON_IMAGE` (`name:tag`), else
 /// `ironbgp-e2e:latest`.
 fn daemon_image() -> String {
     std::env::var(DAEMON_IMAGE_VARIABLE).unwrap_or_else(|_| "ironbgp-e2e:latest".to_owned())
@@ -109,7 +109,7 @@ fn daemon_config(bird_ip: &str, setting: bool) -> NamedTempFile {
 local_as  = 65002
 bgp_id    = "10.0.0.2"
 hold_time = 9
-grpc_port = {PATHVECTORD_GRPC_PORT}
+grpc_port = {IRONBGPD_GRPC_PORT}
 management = {{ address = "0.0.0.0", allow_insecure = true }}
 fib_install = false
 graceful_restart_time = {RESTART_TIME}
@@ -543,12 +543,12 @@ fn start_daemon(
             &format!("--network={}", network.name()),
             &format!("--ip={address}"),
             &format!(
-                "--volume={}:/etc/pathvectord.toml",
+                "--volume={}:/etc/ironbgpd.toml",
                 cfg.path().to_str().unwrap()
             ),
-            &format!("--publish={grpc_port}:{PATHVECTORD_GRPC_PORT}"),
+            &format!("--publish={grpc_port}:{IRONBGPD_GRPC_PORT}"),
             &daemon_image(),
-            "/etc/pathvectord.toml",
+            "/etc/ironbgpd.toml",
         ])
         .output()
         .unwrap();

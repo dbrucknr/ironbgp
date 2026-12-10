@@ -36,7 +36,7 @@ use tokio::net::TcpListener;
 /// gRPC implementations share: the limit of a client that changed nothing.
 const DEFAULT_LIMIT: usize = 4 * 1024 * 1024;
 
-const ORIGINATE_ROUTES: &str = "/pathvector.v1.OriginationService/OriginateRoutes";
+const ORIGINATE_ROUTES: &str = "/ironbgp.v1.OriginationService/OriginateRoutes";
 
 // ── The messages, from management.proto ─────────────────────────────────────
 
@@ -306,11 +306,11 @@ async fn metrics_text(daemon: &Daemon) -> String {
     text
 }
 
-/// The value of `pathvectord_grpc_requests_too_large_total` for `method`, 0
+/// The value of `ironbgpd_grpc_requests_too_large_total` for `method`, 0
 /// while it has no series.
 async fn too_large(daemon: &Daemon, method: &str) -> u64 {
     let text = metrics_text(daemon).await;
-    let series = format!("pathvectord_grpc_requests_too_large_total{{method=\"{method}\"}} ");
+    let series = format!("ironbgpd_grpc_requests_too_large_total{{method=\"{method}\"}} ");
     text.lines()
         .find_map(|line| line.strip_prefix(&series))
         .map_or(0, |value| value.trim().parse().unwrap())
@@ -426,7 +426,7 @@ async fn the_request_limit_holds_with_four_peers() {
 
 // ── A single change during a batch (#281) ───────────────────────────────────
 
-const ORIGINATE_ROUTE: &str = "/pathvector.v1.OriginationService/OriginateRoute";
+const ORIGINATE_ROUTE: &str = "/ironbgp.v1.OriginationService/OriginateRoute";
 
 /// The most entries of a batch one hold of the state lock applies
 /// (`outbound_queue::HOLD_PREFIXES`, ADR-064). A hold also ends after 2 ms,
@@ -558,19 +558,11 @@ async fn single_changes_during(batch: Batch) -> DuringBatch {
         singles,
         batch_holds: lock_histogram(
             &text,
-            "pathvectord_state_lock_hold_seconds",
+            "ironbgpd_state_lock_hold_seconds",
             "grpc_originate_batch",
         ),
-        single_waits: lock_histogram(
-            &text,
-            "pathvectord_state_lock_wait_seconds",
-            "grpc_originate",
-        ),
-        single_holds: lock_histogram(
-            &text,
-            "pathvectord_state_lock_hold_seconds",
-            "grpc_originate",
-        ),
+        single_waits: lock_histogram(&text, "ironbgpd_state_lock_wait_seconds", "grpc_originate"),
+        single_holds: lock_histogram(&text, "ironbgpd_state_lock_hold_seconds", "grpc_originate"),
     }
 }
 

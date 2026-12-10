@@ -252,7 +252,7 @@ impl<A: IpAddress> RibEffects<A> {
 
 /// Counts for one batch of import decisions — feeds the `processed UPDATE` /
 /// `soft reconfig complete` log lines and
-/// `pathvectord_bgp_import_policy_rejected_total`.
+/// `ironbgpd_bgp_import_policy_rejected_total`.
 ///
 /// `rejected` counts import-policy and ingress rejections only; blackhole
 /// requests are tallied apart (`blackholed`, `blackhole_denied`) so a denied

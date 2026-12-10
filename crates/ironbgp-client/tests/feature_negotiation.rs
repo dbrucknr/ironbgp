@@ -27,7 +27,7 @@ use tonic::{Code, Request, Response, Status};
 
 mod proto {
     #![allow(clippy::all, unused_qualifications)]
-    tonic::include_proto!("pathvector.v1");
+    tonic::include_proto!("ironbgp.v1");
 }
 
 use proto::{

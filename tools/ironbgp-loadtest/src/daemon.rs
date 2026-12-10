@@ -45,7 +45,7 @@ impl Daemon {
     ///
     /// Fails if the files cannot be written or the process cannot start.
     pub fn spawn(bin: &Path, topo: &Topology, dir: &Path, rust_log: &str) -> io::Result<Self> {
-        Self::spawn_with_config(bin, &topo.daemon_toml(), dir, "pathvectord.log", rust_log)
+        Self::spawn_with_config(bin, &topo.daemon_toml(), dir, "ironbgpd.log", rust_log)
     }
 
     /// [`spawn`](Self::spawn) with the config given as text and the log file
@@ -62,7 +62,7 @@ impl Daemon {
         rust_log: &str,
     ) -> io::Result<Self> {
         std::fs::create_dir_all(dir)?;
-        let cfg_path = dir.join("pathvectord.toml");
+        let cfg_path = dir.join("ironbgpd.toml");
         std::fs::write(&cfg_path, config)?;
         let log_path = dir.join(log_name);
         let log = std::fs::File::create(&log_path)?;

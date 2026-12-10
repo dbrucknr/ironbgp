@@ -367,16 +367,16 @@ it, and would reject it again through `ImportPipeline::classify_gated`.
 ### Exercise 3.4 (lab): why the speaker learns nothing
 
 Needs the [containerlab tutorial](../tutorials/containerlab/index.md) lab
-deployed, with `PATHVECTOR_ADDRESS` set as in its step 3.
+deployed, with `IRONBGP_ADDRESS` set as in its step 3.
 
 **Predict.** In `ironbgp peer list`, the `RCV` column counts routes in the
 peer's Adj-RIB-In (before policy) and `ACC` counts this peer's routes that are
 currently the best path in the Loc-RIB (`prefixes_received` and
 `prefixes_accepted` in
-[`proto/pathvector/v1/management.proto`](https://github.com/dbrucknr/ironbgp/blob/main/proto/pathvector/v1/management.proto)). With the lab
+[`proto/ironbgp/v1/management.proto`](https://github.com/dbrucknr/ironbgp/blob/main/proto/ironbgp/v1/management.proto)). With the lab
 as shipped, what are they for the router `198.51.100.1`? Name *two*
 independent reasons. Hints: `lab/frr-block/router/frr.conf` (look for
-`PV-OUT`) and `lab/common/speaker/pathvectord.toml`.
+`PV-OUT`) and `lab/common/speaker/ironbgpd.toml`.
 
 **Check.**
 

@@ -192,11 +192,8 @@ async fn a_partial_replay_waits_for_the_timeout() {
     originate(&mut daemon, &ROUTES[..1]).await;
     peer.assert_not_dialled().await;
     let held = scrape(metrics_port).await;
-    assert!(held.contains("pathvectord_sessions_held 1"), "{held}");
-    assert!(
-        held.contains("pathvectord_replay_timeouts_total 0"),
-        "{held}"
-    );
+    assert!(held.contains("ironbgpd_sessions_held 1"), "{held}");
+    assert!(held.contains("ironbgpd_replay_timeouts_total 0"), "{held}");
 
     let dialled = peer.dialled().await;
     assert!(
@@ -213,12 +210,12 @@ async fn a_partial_replay_waits_for_the_timeout() {
     assert_eq!(seen.end_of_rib, [], "End-of-RIB before CompleteReplay");
 
     let after = scrape(metrics_port).await;
-    assert!(after.contains("pathvectord_sessions_held 0"), "{after}");
+    assert!(after.contains("ironbgpd_sessions_held 0"), "{after}");
     assert!(
-        after.contains("pathvectord_replay_timeouts_total 1"),
+        after.contains("ironbgpd_replay_timeouts_total 1"),
         "{after}"
     );
-    assert!(after.contains("pathvectord_replay_incomplete 1"), "{after}");
+    assert!(after.contains("ironbgpd_replay_incomplete 1"), "{after}");
     assert!(
         daemon
             .log_text()
@@ -238,7 +235,7 @@ async fn a_partial_replay_waits_for_the_timeout() {
     assert_eq!(seen.announced, set(&ROUTES), "the whole table");
     assert_eq!(seen.withdrawn, set(&[]), "nothing replayed was withdrawn");
     let done = scrape(metrics_port).await;
-    assert!(done.contains("pathvectord_replay_incomplete 0"), "{done}");
+    assert!(done.contains("ironbgpd_replay_incomplete 0"), "{done}");
     assert_eq!(complete(&mut daemon).await, ReplayOutcome::TimedOut);
     assert_eq!(
         session.observe(QUIET).await.end_of_rib,
@@ -295,7 +292,7 @@ async fn a_replay_slower_than_the_timeout_gets_its_end_of_rib_from_complete_repl
     assert_eq!(seen.withdrawn, Announced::new(), "nothing withdrawn");
     let waiting = scrape(daemon.metrics_port).await;
     assert!(
-        waiting.contains("pathvectord_replay_incomplete 1"),
+        waiting.contains("ironbgpd_replay_incomplete 1"),
         "{waiting}"
     );
 
@@ -490,18 +487,18 @@ async fn without_complete_replay_end_of_rib_is_never_sent() {
 
     let metrics = scrape(daemon.metrics_port).await;
     assert!(
-        metrics.contains("pathvectord_replay_incomplete 1"),
+        metrics.contains("ironbgpd_replay_incomplete 1"),
         "{metrics}"
     );
     let waited: f64 = metrics
         .lines()
-        .find_map(|l| l.strip_prefix("pathvectord_replay_incomplete_seconds "))
+        .find_map(|l| l.strip_prefix("ironbgpd_replay_incomplete_seconds "))
         .expect("the age of the wait is published")
         .parse()
         .unwrap();
     assert!(waited >= 3.0, "waited {waited} s");
     assert!(
-        metrics.contains("pathvectord_health_degraded{reason=\"replay_incomplete\"} 1"),
+        metrics.contains("ironbgpd_health_degraded{reason=\"replay_incomplete\"} 1"),
         "{metrics}"
     );
     let readyz = get(daemon.health_port, "/readyz").await;

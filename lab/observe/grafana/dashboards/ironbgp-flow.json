@@ -1,9 +1,9 @@
 {
   "uid": "pv-observe-flow",
-  "title": "pathvector lab: flow",
+  "title": "ironbgp lab: flow",
   "description": "lab/observe: the flow model's stages, live (FLOW-DIAGRAM.md).",
   "tags": [
-    "pathvector",
+    "ironbgp",
     "lab"
   ],
   "timezone": "utc",
@@ -96,7 +96,7 @@
             "uid": "pv-observe-prometheus"
           },
           "refId": "session_bound",
-          "expr": "max(rate(pathvector_session_event_send_blocked_seconds_sum[5s])) or sum(0 * (up{job=\"pathvectord\"} == 1))",
+          "expr": "max(rate(ironbgp_session_event_send_blocked_seconds_sum[5s])) or sum(0 * (up{job=\"ironbgpd\"} == 1))",
           "legendFormat": "session_bound",
           "instant": true,
           "range": false,
@@ -108,7 +108,7 @@
             "uid": "pv-observe-prometheus"
           },
           "refId": "session_resets",
-          "expr": "sum(pathvector_session_event_backlog_resets_total) or sum(0 * (up{job=\"pathvectord\"} == 1))",
+          "expr": "sum(ironbgp_session_event_backlog_resets_total) or sum(0 * (up{job=\"ironbgpd\"} == 1))",
           "legendFormat": "session_resets",
           "instant": true,
           "range": false,
@@ -120,7 +120,7 @@
             "uid": "pv-observe-prometheus"
           },
           "refId": "loop_in",
-          "expr": "sum(rate(pathvectord_event_loop_batch_events_sum[5s]))",
+          "expr": "sum(rate(ironbgpd_event_loop_batch_events_sum[5s]))",
           "legendFormat": "loop_in",
           "instant": true,
           "range": false,
@@ -132,7 +132,7 @@
             "uid": "pv-observe-prometheus"
           },
           "refId": "lock_waiting",
-          "expr": "(sum(rate(pathvectord_state_lock_wait_seconds_sum[5s])) * (sum(rate(pathvectord_state_lock_wait_seconds_count[5s])) - sum(rate(pathvectord_state_lock_wait_seconds_bucket{le=\"5e-05\"}[5s])) > bool 0)) or sum(0 * (up{job=\"pathvectord\"} == 1))",
+          "expr": "(sum(rate(ironbgpd_state_lock_wait_seconds_sum[5s])) * (sum(rate(ironbgpd_state_lock_wait_seconds_count[5s])) - sum(rate(ironbgpd_state_lock_wait_seconds_bucket{le=\"5e-05\"}[5s])) > bool 0)) or sum(0 * (up{job=\"ironbgpd\"} == 1))",
           "legendFormat": "lock_waiting",
           "instant": true,
           "range": false,
@@ -144,7 +144,7 @@
             "uid": "pv-observe-prometheus"
           },
           "refId": "lock_busy",
-          "expr": "sum(rate(pathvectord_state_lock_hold_seconds_sum{kind!~\"grpc_read.*\"}[5s])) or sum(0 * (up{job=\"pathvectord\"} == 1))",
+          "expr": "sum(rate(ironbgpd_state_lock_hold_seconds_sum{kind!~\"grpc_read.*\"}[5s])) or sum(0 * (up{job=\"ironbgpd\"} == 1))",
           "legendFormat": "lock_busy",
           "instant": true,
           "range": false,
@@ -156,7 +156,7 @@
             "uid": "pv-observe-prometheus"
           },
           "refId": "loop_hold_p99",
-          "expr": "histogram_quantile(0.99, sum by (le) (rate(pathvectord_state_lock_hold_seconds_bucket{kind=\"event_batch\"}[5s]))) or sum(0 * (up{job=\"pathvectord\"} == 1)) / 0",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(ironbgpd_state_lock_hold_seconds_bucket{kind=\"event_batch\"}[5s]))) or sum(0 * (up{job=\"ironbgpd\"} == 1)) / 0",
           "legendFormat": "loop_hold_p99",
           "instant": true,
           "range": false,
@@ -168,7 +168,7 @@
             "uid": "pv-observe-prometheus"
           },
           "refId": "grpc_waiting",
-          "expr": "(sum(rate(pathvectord_state_lock_wait_seconds_sum{kind=~\"grpc_.*\"}[5s])) * (sum(rate(pathvectord_state_lock_wait_seconds_count{kind=~\"grpc_.*\"}[5s])) - sum(rate(pathvectord_state_lock_wait_seconds_bucket{kind=~\"grpc_.*\",le=\"5e-05\"}[5s])) > bool 0)) or sum(0 * (up{job=\"pathvectord\"} == 1))",
+          "expr": "(sum(rate(ironbgpd_state_lock_wait_seconds_sum{kind=~\"grpc_.*\"}[5s])) * (sum(rate(ironbgpd_state_lock_wait_seconds_count{kind=~\"grpc_.*\"}[5s])) - sum(rate(ironbgpd_state_lock_wait_seconds_bucket{kind=~\"grpc_.*\",le=\"5e-05\"}[5s])) > bool 0)) or sum(0 * (up{job=\"ironbgpd\"} == 1))",
           "legendFormat": "grpc_waiting",
           "instant": true,
           "range": false,
@@ -180,7 +180,7 @@
             "uid": "pv-observe-prometheus"
           },
           "refId": "grpc_holding",
-          "expr": "sum(rate(pathvectord_state_lock_hold_seconds_sum{kind=~\"grpc_.*\"}[5s])) or sum(0 * (up{job=\"pathvectord\"} == 1))",
+          "expr": "sum(rate(ironbgpd_state_lock_hold_seconds_sum{kind=~\"grpc_.*\"}[5s])) or sum(0 * (up{job=\"ironbgpd\"} == 1))",
           "legendFormat": "grpc_holding",
           "instant": true,
           "range": false,
@@ -192,7 +192,7 @@
             "uid": "pv-observe-prometheus"
           },
           "refId": "grpc_in",
-          "expr": "sum(rate(pathvectord_state_lock_hold_seconds_count{kind=~\"grpc_.*\"}[5s])) or sum(0 * (up{job=\"pathvectord\"} == 1))",
+          "expr": "sum(rate(ironbgpd_state_lock_hold_seconds_count{kind=~\"grpc_.*\"}[5s])) or sum(0 * (up{job=\"ironbgpd\"} == 1))",
           "legendFormat": "grpc_in",
           "instant": true,
           "range": false,
@@ -204,7 +204,7 @@
             "uid": "pv-observe-prometheus"
           },
           "refId": "queue_owed",
-          "expr": "sum(pathvectord_bgp_outbound_pending_prefixes) + sum(pathvectord_bgp_outbound_walk_prefixes_remaining)",
+          "expr": "sum(ironbgpd_bgp_outbound_pending_prefixes) + sum(ironbgpd_bgp_outbound_walk_prefixes_remaining)",
           "legendFormat": "queue_owed",
           "instant": true,
           "range": false,
@@ -216,7 +216,7 @@
             "uid": "pv-observe-prometheus"
           },
           "refId": "queue_pending",
-          "expr": "sum(pathvectord_bgp_outbound_pending_prefixes)",
+          "expr": "sum(ironbgpd_bgp_outbound_pending_prefixes)",
           "legendFormat": "queue_pending",
           "instant": true,
           "range": false,
@@ -228,7 +228,7 @@
             "uid": "pv-observe-prometheus"
           },
           "refId": "queue_walk_left",
-          "expr": "sum(pathvectord_bgp_outbound_walk_prefixes_remaining)",
+          "expr": "sum(ironbgpd_bgp_outbound_walk_prefixes_remaining)",
           "legendFormat": "queue_walk_left",
           "instant": true,
           "range": false,
@@ -240,7 +240,7 @@
             "uid": "pv-observe-prometheus"
           },
           "refId": "queue_oldest",
-          "expr": "max(pathvectord_bgp_outbound_oldest_pending_seconds)",
+          "expr": "max(ironbgpd_bgp_outbound_oldest_pending_seconds)",
           "legendFormat": "queue_oldest",
           "instant": true,
           "range": false,
@@ -252,7 +252,7 @@
             "uid": "pv-observe-prometheus"
           },
           "refId": "pump_bound",
-          "expr": "sum(rate(pathvectord_state_lock_hold_seconds_sum{kind=\"outbound_pump\"}[5s])) or sum(0 * (up{job=\"pathvectord\"} == 1))",
+          "expr": "sum(rate(ironbgpd_state_lock_hold_seconds_sum{kind=\"outbound_pump\"}[5s])) or sum(0 * (up{job=\"ironbgpd\"} == 1))",
           "legendFormat": "pump_bound",
           "instant": true,
           "range": false,
@@ -264,7 +264,7 @@
             "uid": "pv-observe-prometheus"
           },
           "refId": "pump_hold_p99",
-          "expr": "histogram_quantile(0.99, sum by (le) (rate(pathvectord_state_lock_hold_seconds_bucket{kind=\"outbound_pump\"}[5s]))) or sum(0 * (up{job=\"pathvectord\"} == 1)) / 0",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(ironbgpd_state_lock_hold_seconds_bucket{kind=\"outbound_pump\"}[5s]))) or sum(0 * (up{job=\"ironbgpd\"} == 1)) / 0",
           "legendFormat": "pump_hold_p99",
           "instant": true,
           "range": false,
@@ -276,7 +276,7 @@
             "uid": "pv-observe-prometheus"
           },
           "refId": "pump_out",
-          "expr": "sum(rate(pathvectord_bgp_updates_sent_total[5s])) or sum(0 * (up{job=\"pathvectord\"} == 1))",
+          "expr": "sum(rate(ironbgpd_bgp_updates_sent_total[5s])) or sum(0 * (up{job=\"ironbgpd\"} == 1))",
           "legendFormat": "pump_out",
           "instant": true,
           "range": false,
@@ -288,7 +288,7 @@
             "uid": "pv-observe-prometheus"
           },
           "refId": "chan_full",
-          "expr": "sum(rate(pathvectord_bgp_outbound_queue_full_total[5s])) or sum(0 * (up{job=\"pathvectord\"} == 1))",
+          "expr": "sum(rate(ironbgpd_bgp_outbound_queue_full_total[5s])) or sum(0 * (up{job=\"ironbgpd\"} == 1))",
           "legendFormat": "chan_full",
           "instant": true,
           "range": false,
@@ -5304,7 +5304,7 @@
             "uid": "pv-observe-prometheus"
           },
           "refId": "session_bound",
-          "expr": "max(rate(pathvector_session_event_send_blocked_seconds_sum[5s])) or sum(0 * (up{job=\"pathvectord\"} == 1))",
+          "expr": "max(rate(ironbgp_session_event_send_blocked_seconds_sum[5s])) or sum(0 * (up{job=\"ironbgpd\"} == 1))",
           "legendFormat": "session_bound",
           "range": true,
           "instant": false
@@ -5315,7 +5315,7 @@
             "uid": "pv-observe-prometheus"
           },
           "refId": "lock_waiting",
-          "expr": "(sum(rate(pathvectord_state_lock_wait_seconds_sum[5s])) * (sum(rate(pathvectord_state_lock_wait_seconds_count[5s])) - sum(rate(pathvectord_state_lock_wait_seconds_bucket{le=\"5e-05\"}[5s])) > bool 0)) or sum(0 * (up{job=\"pathvectord\"} == 1))",
+          "expr": "(sum(rate(ironbgpd_state_lock_wait_seconds_sum[5s])) * (sum(rate(ironbgpd_state_lock_wait_seconds_count[5s])) - sum(rate(ironbgpd_state_lock_wait_seconds_bucket{le=\"5e-05\"}[5s])) > bool 0)) or sum(0 * (up{job=\"ironbgpd\"} == 1))",
           "legendFormat": "lock_waiting",
           "range": true,
           "instant": false
@@ -5326,7 +5326,7 @@
             "uid": "pv-observe-prometheus"
           },
           "refId": "pump_bound",
-          "expr": "sum(rate(pathvectord_state_lock_hold_seconds_sum{kind=\"outbound_pump\"}[5s])) or sum(0 * (up{job=\"pathvectord\"} == 1))",
+          "expr": "sum(rate(ironbgpd_state_lock_hold_seconds_sum{kind=\"outbound_pump\"}[5s])) or sum(0 * (up{job=\"ironbgpd\"} == 1))",
           "legendFormat": "pump_bound",
           "range": true,
           "instant": false
@@ -5420,7 +5420,7 @@
             "uid": "pv-observe-prometheus"
           },
           "refId": "loop_in",
-          "expr": "sum(rate(pathvectord_event_loop_batch_events_sum[5s]))",
+          "expr": "sum(rate(ironbgpd_event_loop_batch_events_sum[5s]))",
           "legendFormat": "loop_in",
           "range": true,
           "instant": false
@@ -5431,7 +5431,7 @@
             "uid": "pv-observe-prometheus"
           },
           "refId": "grpc_in",
-          "expr": "sum(rate(pathvectord_state_lock_hold_seconds_count{kind=~\"grpc_.*\"}[5s])) or sum(0 * (up{job=\"pathvectord\"} == 1))",
+          "expr": "sum(rate(ironbgpd_state_lock_hold_seconds_count{kind=~\"grpc_.*\"}[5s])) or sum(0 * (up{job=\"ironbgpd\"} == 1))",
           "legendFormat": "grpc_in",
           "range": true,
           "instant": false
@@ -5442,7 +5442,7 @@
             "uid": "pv-observe-prometheus"
           },
           "refId": "pump_out",
-          "expr": "sum(rate(pathvectord_bgp_updates_sent_total[5s])) or sum(0 * (up{job=\"pathvectord\"} == 1))",
+          "expr": "sum(rate(ironbgpd_bgp_updates_sent_total[5s])) or sum(0 * (up{job=\"ironbgpd\"} == 1))",
           "legendFormat": "pump_out",
           "range": true,
           "instant": false
@@ -5453,7 +5453,7 @@
             "uid": "pv-observe-prometheus"
           },
           "refId": "queue_owed",
-          "expr": "sum(pathvectord_bgp_outbound_pending_prefixes) + sum(pathvectord_bgp_outbound_walk_prefixes_remaining)",
+          "expr": "sum(ironbgpd_bgp_outbound_pending_prefixes) + sum(ironbgpd_bgp_outbound_walk_prefixes_remaining)",
           "legendFormat": "queue_owed",
           "range": true,
           "instant": false

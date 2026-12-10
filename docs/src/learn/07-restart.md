@@ -326,7 +326,7 @@ from the `StopOutcome::Abandoned` arm of `exit_code`.
 
 *Needs the [containerlab tutorial](../tutorials/containerlab/index.md) lab
 running with the Graceful Restart speaker configuration
-(`PV_LAB_SPEAKER_CONF=../common/speaker/pathvectord-gr.toml`), as in its
+(`PV_LAB_SPEAKER_CONF=../common/speaker/ironbgpd-gr.toml`), as in its
 "Keep routes across a reset" step.*
 
 Originate the block, then kill the TCP connection without a NOTIFICATION:

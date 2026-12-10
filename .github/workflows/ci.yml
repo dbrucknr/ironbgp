@@ -201,7 +201,7 @@ jobs:
           context: .
           file: tools/ironbgp-e2e/Dockerfile
           load: true
-          tags: pathvector-gobgpd-test:latest
+          tags: ironbgp-gobgpd-test:latest
           build-args: |
             TARGETARCH=amd64
             GOBGP_VERSION=4.12.0
@@ -230,7 +230,7 @@ jobs:
           context: .
           file: tools/ironbgp-e2e/Dockerfile.bird
           load: true
-          tags: pathvector-bird-test:latest
+          tags: ironbgp-bird-test:latest
           cache-from: type=gha,scope=bird
           cache-to: type=gha,mode=max,scope=bird
 
@@ -240,7 +240,7 @@ jobs:
           context: .
           file: tools/ironbgp-e2e/Dockerfile.frr
           load: true
-          tags: pathvector-frr-test:latest
+          tags: ironbgp-frr-test:latest
           cache-from: type=gha,scope=frr
           cache-to: type=gha,mode=max,scope=frr
 
@@ -251,7 +251,7 @@ jobs:
           file: tools/ironbgp-e2e/Dockerfile.ironbgpd
           target: mock-rtr
           load: true
-          tags: pathvector-mock-rtr-test:latest
+          tags: ironbgp-mock-rtr-test:latest
           cache-from: type=gha,scope=e2e-rust
           cache-to: type=gha,mode=max,scope=e2e-rust
 
@@ -262,7 +262,7 @@ jobs:
           file: tools/ironbgp-e2e/Dockerfile.ironbgpd
           target: mock-bgp-peer
           load: true
-          tags: pathvector-mock-bgp-peer-test:latest
+          tags: ironbgp-mock-bgp-peer-test:latest
           cache-from: type=gha,scope=e2e-rust
           cache-to: type=gha,mode=max,scope=e2e-rust
 
@@ -273,7 +273,7 @@ jobs:
           file: tools/ironbgp-e2e/Dockerfile.ironbgpd
           target: mock-bgp-dialer
           load: true
-          tags: pathvector-mock-bgp-dialer-test:latest
+          tags: ironbgp-mock-bgp-dialer-test:latest
           cache-from: type=gha,scope=e2e-rust
           cache-to: type=gha,mode=max,scope=e2e-rust
 
@@ -284,7 +284,7 @@ jobs:
           file: tools/ironbgp-e2e/Dockerfile.ironbgpd
           target: mock-bgp-fault-peer
           load: true
-          tags: pathvector-mock-bgp-fault-peer-test:latest
+          tags: ironbgp-mock-bgp-fault-peer-test:latest
           cache-from: type=gha,scope=e2e-rust
           cache-to: type=gha,mode=max,scope=e2e-rust
 
@@ -295,7 +295,7 @@ jobs:
           file: tools/ironbgp-e2e/Dockerfile.ironbgpd
           target: mock-bgp-collision-peer
           load: true
-          tags: pathvector-mock-bgp-collision-peer-test:latest
+          tags: ironbgp-mock-bgp-collision-peer-test:latest
           cache-from: type=gha,scope=e2e-rust
           cache-to: type=gha,mode=max,scope=e2e-rust
 
@@ -306,7 +306,7 @@ jobs:
           file: tools/ironbgp-e2e/Dockerfile.ironbgpd
           target: mock-bgp-gr-peer
           load: true
-          tags: pathvector-mock-bgp-gr-peer-test:latest
+          tags: ironbgp-mock-bgp-gr-peer-test:latest
           cache-from: type=gha,scope=e2e-rust
           cache-to: type=gha,mode=max,scope=e2e-rust
 
@@ -317,7 +317,7 @@ jobs:
           file: tools/ironbgp-e2e/Dockerfile.ironbgpd
           target: mock-bgp-attr-peer
           load: true
-          tags: pathvector-mock-bgp-attr-peer-test:latest
+          tags: ironbgp-mock-bgp-attr-peer-test:latest
           cache-from: type=gha,scope=e2e-rust
           cache-to: type=gha,mode=max,scope=e2e-rust
 
@@ -328,7 +328,7 @@ jobs:
           file: tools/ironbgp-e2e/Dockerfile.ironbgpd
           target: mock-bgp-as4path-peer
           load: true
-          tags: pathvector-mock-bgp-as4path-peer-test:latest
+          tags: ironbgp-mock-bgp-as4path-peer-test:latest
           cache-from: type=gha,scope=e2e-rust
           cache-to: type=gha,mode=max,scope=e2e-rust
 

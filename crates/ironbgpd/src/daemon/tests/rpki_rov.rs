@@ -598,11 +598,11 @@ fn rpki_answer_size_gauges_follow_the_client_status() {
     ));
     let snap = capture(|| state.publish_rpki_answer_records());
     assert_eq!(
-        gauge_value(&snap, "pathvectord_rpki_answer_records"),
+        gauge_value(&snap, "ironbgpd_rpki_answer_records"),
         Some(3.0)
     );
     assert_eq!(
-        gauge_value(&snap, "pathvectord_rpki_answer_records_limit"),
+        gauge_value(&snap, "ironbgpd_rpki_answer_records_limit"),
         Some(2_000_000.0)
     );
 }
@@ -613,9 +613,9 @@ fn rpki_answer_size_gauges_follow_the_client_status() {
 fn rpki_answer_size_gauges_are_absent_without_rpki() {
     let (state, _) = make_state(65001, &[]);
     let snap = capture(|| state.publish_rpki_answer_records());
-    assert_eq!(gauge_value(&snap, "pathvectord_rpki_answer_records"), None);
+    assert_eq!(gauge_value(&snap, "ironbgpd_rpki_answer_records"), None);
     assert_eq!(
-        gauge_value(&snap, "pathvectord_rpki_answer_records_limit"),
+        gauge_value(&snap, "ironbgpd_rpki_answer_records_limit"),
         None
     );
 }

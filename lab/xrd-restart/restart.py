@@ -68,7 +68,7 @@ WORKERS = 8
 # the count polls, XR's timestamps. Its module globals name its own lab's
 # containers; they are set to this lab's below.
 sys.dont_write_bytecode = True
-os.environ.setdefault("PATHVECTOR_ADDRESS", f"http://{API}")
+os.environ.setdefault("IRONBGP_ADDRESS", f"http://{API}")
 os.environ.setdefault("PV_OBS_MGMT_NET", "pv-xrd-restart-mgmt")
 _spec = importlib.util.spec_from_file_location("measure", os.path.join(HERE, "../xrd/measure.py"))
 measure = importlib.util.module_from_spec(_spec)
@@ -169,7 +169,7 @@ def grpc(method, request, timeout=300):
 
 def instance_id():
     try:
-        r = grpc("pathvector.v1.OriginationService/ListOriginatedRoutes", {"page_size": 1},
+        r = grpc("ironbgp.v1.OriginationService/ListOriginatedRoutes", {"page_size": 1},
                  timeout=10)
     except (Stop, subprocess.TimeoutExpired):
         return None
@@ -196,18 +196,18 @@ def _batches(method, key, items):
 
 
 def originate(prefixes):
-    _batches("pathvector.v1.OriginationService/OriginateRoutes", "routes",
+    _batches("ironbgp.v1.OriginationService/OriginateRoutes", "routes",
              [{"prefix": p, "next_hop": NEIGHBOR, "communities": [COMMUNITY_U32]}
               for p in prefixes])
 
 
 def withdraw(prefixes):
-    _batches("pathvector.v1.OriginationService/WithdrawOriginatedRoutes", "prefixes",
+    _batches("ironbgp.v1.OriginationService/WithdrawOriginatedRoutes", "prefixes",
              list(prefixes))
 
 
 def complete_replay(iid):
-    return grpc("pathvector.v1.PeerService/CompleteReplay",
+    return grpc("ironbgp.v1.PeerService/CompleteReplay",
                 {"daemon_instance_id": iid}).get("outcome")
 
 
@@ -215,9 +215,9 @@ def originated():
     import urllib.request
     with urllib.request.urlopen(f"http://{NEIGHBOR}:9179/metrics", timeout=5) as r:
         for line in r.read().decode().splitlines():
-            if line.startswith('pathvectord_bgp_originated_routes{afi="ipv4"}'):
+            if line.startswith('ironbgpd_bgp_originated_routes{afi="ipv4"}'):
                 return int(float(line.split()[-1]))
-    raise Stop("speaker: no pathvectord_bgp_originated_routes")
+    raise Stop("speaker: no ironbgpd_bgp_originated_routes")
 
 
 def config_text(name):
@@ -268,7 +268,7 @@ def stop_speaker(signal):
 
 
 def start_speaker():
-    with open(os.path.join(STATE, "speaker", "pathvectord.toml")) as f:
+    with open(os.path.join(STATE, "speaker", "ironbgpd.toml")) as f:
         text = f.read()
     t = now()
     subprocess.run(["docker", "start", SPEAKER], capture_output=True, check=True)
@@ -580,7 +580,7 @@ def prepare(sc, n, log, timeout):
     set before the event (T + O), and the router to holding exactly that."""
     T = table(n)
     want_cfg = config_text(sc["config"])
-    cfg_path = os.path.join(STATE, "speaker", "pathvectord.toml")
+    cfg_path = os.path.join(STATE, "speaker", "ironbgpd.toml")
     if running_config() != want_cfg:
         log(f"prepare: restart the speaker with configuration {sc['config']!r}")
         with open(cfg_path, "w") as f:

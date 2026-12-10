@@ -351,7 +351,7 @@ routes stale (e2e `retain_shutdown_*`; the target router is not); removal of ker
 is not yet proved on a real kernel (#342). Unread data at close no longer turns the
 NOTIFICATION into a RST (#344, ADR-058): a retired session's connection is drained until the
 peer ends it, all at once and within the sessions' budget, and a drain that runs out of time
-is reported (`unconfirmed`, `pathvector_session_close_drain_expired_total`). An IOS-XR lab run
+is reported (`unconfirmed`, `ironbgp_session_close_drain_expired_total`). An IOS-XR lab run
 at about 2.9M routes showed a drain expiring at the old bound (half the deadline, 2.5 s): the
 router kept our routes as stale after a `withdraw` stop. Since ADR-075 the drains run until
 250 ms before `shutdown_deadline`, and a `withdraw` stop with an expired drain exits 3.
@@ -499,7 +499,7 @@ a route "SHALL NOT be installed in the Adj-Rib-Out" unless its destination and
 
 The open issue records the gap. It does not establish that the behaviour is
 acceptable for a deployment. The failure is visible
-(`pathvectord_bgp_fib_routes_uninstalled`, `..._blocked`, the log, and `/readyz`
+(`ironbgpd_bgp_fib_routes_uninstalled`, `..._blocked`, the log, and `/readyz`
 with `fib_required = true`), but none of these withdraws anything from a peer.
 
 Separately, [#318](https://github.com/dbrucknr/ironbgp/issues/318): an IPv4 `NEXT_HOP` equal to another of the host's own
@@ -705,13 +705,13 @@ implemented the behaviour; this records what two receiving implementations store
 
 | Item | Evidence |
 |---|---|
-| Revision tested | ironbgpd built from `f587ff90ad29f174c1da09c2220f9c585939353b` (`main`; the PR that adds this entry changes no daemon code), debug profile, image `ironbgp-e2e-nh280:latest` = `sha256:8a9735e93d3a912e81db6997136240ed6f91e2d324e545ac54c1eab22e479377`, selected with `PATHVECTOR_E2E_DAEMON_IMAGE` |
-| Receivers | FRR: `pathvector-frr-test` (`sha256:76f66e79a156…`) from `quay.io/frrouting/frr:10.7.1@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2`; runtime `FRRouting 10.7.1_git`. BIRD: `pathvector-bird-test` (`sha256:612e7a2d5888…`), built from the `bird-3.4.1` release tarball; runtime `BIRD version 3.4.1` |
+| Revision tested | ironbgpd built from `f587ff90ad29f174c1da09c2220f9c585939353b` (`main`; the PR that adds this entry changes no daemon code), debug profile, image `ironbgp-e2e-nh280:latest` = `sha256:8a9735e93d3a912e81db6997136240ed6f91e2d324e545ac54c1eab22e479377`, selected with `IRONBGP_E2E_DAEMON_IMAGE` |
+| Receivers | FRR: `ironbgp-frr-test` (`sha256:76f66e79a156…`) from `quay.io/frrouting/frr:10.7.1@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2`; runtime `FRRouting 10.7.1_git`. BIRD: `ironbgp-bird-test` (`sha256:612e7a2d5888…`), built from the `bird-3.4.1` release tarball; runtime `BIRD version 3.4.1` |
 | Host | Linux 7.2.15 x86_64, Docker 29.10.1 |
 | Topology | Per test, one Docker bridge with ironbgpd (AS 64512) at host `0x20` and three routers of one implementation: *preserving* (AS 64601, `0x10`), *rewriting* (AS 64602, `0x11`), *late* (AS 64603, `0x12`, peered only by `AddPeer` during the test). `0x30` is assigned to nothing and is the requested third-party next hop. IPv4: a `172.31.X.0/24` subnet (`.16`, `.17`, `.18`, `.32`, `.48`) and IPv4 sessions. IPv6: an `fd00:X::/48` subnet (`::10` … `::30`) and IPv6 sessions; `local_ipv6` is ironbgpd's own address there. All sessions single-hop eBGP, receivers passive; each session carries only its own family. The next hops are the shared subnet's addresses, as RFC 4271 §5.1.3's third-party form needs; the prefixes are RFC 5737 / RFC 3849 documentation prefixes |
 | Configuration | ironbgpd: preserving peer `originated_next_hop_v4` (or `_v6`) `= "preserve"`, `export_default = "accept"`; rewriting peer default rewrite, `export_default` `"accept"` or, for the EXACT-success cases, `"reject"` until `SetExportDefault` admits it; late peer `AddPeer` with rewrite and export accepted. FRR: `no bgp ebgp-requires-policy`, `no bgp default ipv4-unicast`, one address family activated, `debug bgp updates in`. BIRD: `import all; export none;`, `debug { routes }`. Code: `tools/ironbgp-e2e/src/receiving_next_hop.rs` |
 | How observed | `NEXT_HOP` from the receiver's own BGP table: `vtysh -c "show bgp ipv4\|ipv6 unicast <prefix> json"` (`paths[].nexthops[]`) and `birdc show route <prefix> protocol ironbgpd all` (`bgp_next_hop`). "Never received" from the receiver's debug log of every received prefix, checked to contain the routes that did arrive |
-| Command | `PATHVECTOR_E2E_DAEMON_IMAGE=ironbgp-e2e-nh280:latest NEXTEST_RETRIES=0 cargo nextest run -p ironbgp-e2e --test originated_next_hop_receivers --no-fail-fast`: 12/12 passed in each of 3 runs, no retries; the 6 IPv6 tests also 5 more times, 6/6 each |
+| Command | `IRONBGP_E2E_DAEMON_IMAGE=ironbgp-e2e-nh280:latest NEXTEST_RETRIES=0 cargo nextest run -p ironbgp-e2e --test originated_next_hop_receivers --no-fail-fast`: 12/12 passed in each of 3 runs, no retries; the 6 IPv6 tests also 5 more times, 6/6 each |
 
 | Checklist item | Expected (source) | Observed, FRR and BIRD, IPv4 and IPv6 | Result |
 |---|---|---|---|

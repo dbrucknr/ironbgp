@@ -151,16 +151,16 @@ lint:
 # warnings invisible on macOS. Requires Docker.
 #
 # Two named volumes are kept across runs:
-#   pathvector-linux-cargo         — crate registry (downloaded once, shared;
-#                                    Cargo locks it, so concurrent runs are safe)
-#   pathvector-linux-target-<hash> — compiled artifacts (incremental builds,
-#                                    Linux FS), one per checkout
+#   ironbgp-linux-cargo         — crate registry (downloaded once, shared;
+#                                 Cargo locks it, so concurrent runs are safe)
+#   ironbgp-linux-target-<hash> — compiled artifacts (incremental builds,
+#                                 Linux FS), one per checkout
 #
 # The target volume is keyed by a SHA-256 of this checkout's absolute path.
 # Every checkout is mounted at the same /workspace, so a shared target volume
 # would let parallel worktrees reuse or clobber each other's builds. Each
 # worktree's first run is therefore a cold build. `docker volume ls --filter
-# name=pathvector-linux-target-` lists them; remove ones you no longer need.
+# name=ironbgp-linux-target-` lists them; remove ones you no longer need.
 #
 # Source is mounted read-only; CARGO_TARGET_DIR redirects build output to the
 # named volume, keeping Docker Desktop's slow macOS-FS I/O out of the hot path.
@@ -171,8 +171,8 @@ lint-linux:
     docker run --rm \
         --platform linux/amd64 \
         -v "{{justfile_directory()}}:/workspace:ro" \
-        -v pathvector-linux-cargo:/usr/local/cargo/registry \
-        -v "pathvector-linux-target-{{sha256(justfile_directory())}}:/target" \
+        -v ironbgp-linux-cargo:/usr/local/cargo/registry \
+        -v "ironbgp-linux-target-{{sha256(justfile_directory())}}:/target" \
         -w /workspace \
         -e CARGO_TARGET_DIR=/target \
         rust:1.88-slim \
@@ -214,12 +214,12 @@ _build-gobgpd-image:
     #!/usr/bin/env bash
     set -euo pipefail
     ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
-    echo "Building pathvector-gobgpd-test:latest (linux/${ARCH})..."
+    echo "Building ironbgp-gobgpd-test:latest (linux/${ARCH})..."
     docker build \
         --build-arg TARGETARCH="${ARCH}" \
         --build-arg GOBGP_VERSION={{gobgp-version}} \
         -f tools/ironbgp-e2e/Dockerfile \
-        -t pathvector-gobgpd-test:latest \
+        -t ironbgp-gobgpd-test:latest \
         .
 
 # Build the ironbgpd test image (multi-stage Rust build inside Docker).
@@ -240,19 +240,19 @@ _build-ironbgpd-image:
 _build-bird-image:
     #!/usr/bin/env bash
     set -euo pipefail
-    echo "Building pathvector-bird-test:latest..."
+    echo "Building ironbgp-bird-test:latest..."
     docker build \
         -f tools/ironbgp-e2e/Dockerfile.bird \
-        -t pathvector-bird-test:latest \
+        -t ironbgp-bird-test:latest \
         tools/ironbgp-e2e/
 
 _build-frr-image:
     #!/usr/bin/env bash
     set -euo pipefail
-    echo "Building pathvector-frr-test:latest..."
+    echo "Building ironbgp-frr-test:latest..."
     docker build \
         -f tools/ironbgp-e2e/Dockerfile.frr \
-        -t pathvector-frr-test:latest \
+        -t ironbgp-frr-test:latest \
         tools/ironbgp-e2e/
 
 # Build the mock RTR server test image — shares Dockerfile.ironbgpd's
@@ -261,11 +261,11 @@ _build-frr-image:
 _build-mock-rtr-image:
     #!/usr/bin/env bash
     set -euo pipefail
-    echo "Building pathvector-mock-rtr-test:latest..."
+    echo "Building ironbgp-mock-rtr-test:latest..."
     docker build \
         --target mock-rtr \
         -f tools/ironbgp-e2e/Dockerfile.ironbgpd \
-        -t pathvector-mock-rtr-test:latest \
+        -t ironbgp-mock-rtr-test:latest \
         .
 
 # Build the mock BGP peer test image — shares Dockerfile.ironbgpd's
@@ -273,11 +273,11 @@ _build-mock-rtr-image:
 _build-mock-bgp-peer-image:
     #!/usr/bin/env bash
     set -euo pipefail
-    echo "Building pathvector-mock-bgp-peer-test:latest..."
+    echo "Building ironbgp-mock-bgp-peer-test:latest..."
     docker build \
         --target mock-bgp-peer \
         -f tools/ironbgp-e2e/Dockerfile.ironbgpd \
-        -t pathvector-mock-bgp-peer-test:latest \
+        -t ironbgp-mock-bgp-peer-test:latest \
         .
 
 # Build the mock BGP dialer test image — shares Dockerfile.ironbgpd's
@@ -285,11 +285,11 @@ _build-mock-bgp-peer-image:
 _build-mock-bgp-dialer-image:
     #!/usr/bin/env bash
     set -euo pipefail
-    echo "Building pathvector-mock-bgp-dialer-test:latest..."
+    echo "Building ironbgp-mock-bgp-dialer-test:latest..."
     docker build \
         --target mock-bgp-dialer \
         -f tools/ironbgp-e2e/Dockerfile.ironbgpd \
-        -t pathvector-mock-bgp-dialer-test:latest \
+        -t ironbgp-mock-bgp-dialer-test:latest \
         .
 
 # Build the mock BGP fault-peer test image — shares Dockerfile.ironbgpd's
@@ -297,11 +297,11 @@ _build-mock-bgp-dialer-image:
 _build-mock-bgp-fault-peer-image:
     #!/usr/bin/env bash
     set -euo pipefail
-    echo "Building pathvector-mock-bgp-fault-peer-test:latest..."
+    echo "Building ironbgp-mock-bgp-fault-peer-test:latest..."
     docker build \
         --target mock-bgp-fault-peer \
         -f tools/ironbgp-e2e/Dockerfile.ironbgpd \
-        -t pathvector-mock-bgp-fault-peer-test:latest \
+        -t ironbgp-mock-bgp-fault-peer-test:latest \
         .
 
 # Build the mock BGP collision-peer test image — shares Dockerfile.ironbgpd's
@@ -309,11 +309,11 @@ _build-mock-bgp-fault-peer-image:
 _build-mock-bgp-collision-peer-image:
     #!/usr/bin/env bash
     set -euo pipefail
-    echo "Building pathvector-mock-bgp-collision-peer-test:latest..."
+    echo "Building ironbgp-mock-bgp-collision-peer-test:latest..."
     docker build \
         --target mock-bgp-collision-peer \
         -f tools/ironbgp-e2e/Dockerfile.ironbgpd \
-        -t pathvector-mock-bgp-collision-peer-test:latest \
+        -t ironbgp-mock-bgp-collision-peer-test:latest \
         .
 
 # Build the mock BGP GR-peer test image — shares Dockerfile.ironbgpd's
@@ -321,11 +321,11 @@ _build-mock-bgp-collision-peer-image:
 _build-mock-bgp-gr-peer-image:
     #!/usr/bin/env bash
     set -euo pipefail
-    echo "Building pathvector-mock-bgp-gr-peer-test:latest..."
+    echo "Building ironbgp-mock-bgp-gr-peer-test:latest..."
     docker build \
         --target mock-bgp-gr-peer \
         -f tools/ironbgp-e2e/Dockerfile.ironbgpd \
-        -t pathvector-mock-bgp-gr-peer-test:latest \
+        -t ironbgp-mock-bgp-gr-peer-test:latest \
         .
 
 # Build the mock BGP attr-peer test image — shares Dockerfile.ironbgpd's
@@ -333,11 +333,11 @@ _build-mock-bgp-gr-peer-image:
 _build-mock-bgp-attr-peer-image:
     #!/usr/bin/env bash
     set -euo pipefail
-    echo "Building pathvector-mock-bgp-attr-peer-test:latest..."
+    echo "Building ironbgp-mock-bgp-attr-peer-test:latest..."
     docker build \
         --target mock-bgp-attr-peer \
         -f tools/ironbgp-e2e/Dockerfile.ironbgpd \
-        -t pathvector-mock-bgp-attr-peer-test:latest \
+        -t ironbgp-mock-bgp-attr-peer-test:latest \
         .
 
 # Build the mock BGP AS4_PATH-peer test image — shares Dockerfile.ironbgpd's
@@ -345,11 +345,11 @@ _build-mock-bgp-attr-peer-image:
 _build-mock-bgp-as4path-peer-image:
     #!/usr/bin/env bash
     set -euo pipefail
-    echo "Building pathvector-mock-bgp-as4path-peer-test:latest..."
+    echo "Building ironbgp-mock-bgp-as4path-peer-test:latest..."
     docker build \
         --target mock-bgp-as4path-peer \
         -f tools/ironbgp-e2e/Dockerfile.ironbgpd \
-        -t pathvector-mock-bgp-as4path-peer-test:latest \
+        -t ironbgp-mock-bgp-as4path-peer-test:latest \
         .
 
 # Build all test images (idempotent — Docker layer cache keeps rebuilds fast).
@@ -463,7 +463,7 @@ mrt mrt_file='' runs='1':
     for i in $(seq {{runs}}); do
         [ {{runs}} -gt 1 ] && echo "━━ run $i of {{runs}} ━━"
         echo "Starting ironbgpd on port 1179..."
-        ./target/release/ironbgpd tools/ironbgp-e2e/fixtures/mrt-pathvectord.toml &
+        ./target/release/ironbgpd tools/ironbgp-e2e/fixtures/mrt-ironbgpd.toml &
         PVDPID=$!
         # The replayer waits for the daemon's gRPC and BGP listeners itself.
         out=$(./target/release/ironbgp-mrt --mrt "{{mrt_file}}" --peer 127.0.0.1:1179 \

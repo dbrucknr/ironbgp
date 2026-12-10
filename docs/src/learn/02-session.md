@@ -334,7 +334,7 @@ The lab's speaker configuration is a real, valid file. Make a copy with
 
 ```console
 $ T=$(mktemp -d)
-$ sed 's/^bgp_id .*/&\nhold_time  = 2/' lab/common/speaker/pathvectord.toml > "$T/hold2.toml"
+$ sed 's/^bgp_id .*/&\nhold_time  = 2/' lab/common/speaker/ironbgpd.toml > "$T/hold2.toml"
 $ cargo run -q -p ironbgpd -- check "$T/hold2.toml"; echo "exit $?"
 ```
 

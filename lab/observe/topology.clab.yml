@@ -23,7 +23,7 @@ topology:
       entrypoint: sh /lab/entrypoint.sh
       binds:
         - ../common/speaker/entrypoint.sh:/lab/entrypoint.sh:ro
-        - ${PV_LAB_SPEAKER_CONF:=speaker/pathvectord.toml}:/lab/pathvectord.toml:ro
+        - ${PV_LAB_SPEAKER_CONF:=speaker/ironbgpd.toml}:/lab/ironbgpd.toml:ro
       env:
         RUST_LOG: ${PV_LAB_RUST_LOG:=ironbgpd=info,ironbgp_session=info}
 
@@ -116,7 +116,7 @@ topology:
         # default (admin/admin), lab only. Published on loopback only.
         GF_AUTH_ANONYMOUS_ENABLED: "true"
         GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
-        GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/pathvector-lab.json
+        GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/ironbgp-lab.json
         GF_DASHBOARDS_MIN_REFRESH_INTERVAL: 1s
         GF_ANALYTICS_REPORTING_ENABLED: "false"
         GF_ANALYTICS_CHECK_FOR_UPDATES: "false"

@@ -7,7 +7,7 @@ use std::process::Command;
 fn a_config_without_next_hop_table_is_refused_with_the_choices() {
     let dir = std::env::temp_dir().join(format!("ironbgpd-nht-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("pathvectord.toml");
+    let path = dir.join("ironbgpd.toml");
     std::fs::write(
         &path,
         "[daemon]\nlocal_as = 65001\nbgp_id = \"10.0.0.1\"\nfib_table = 100\n",

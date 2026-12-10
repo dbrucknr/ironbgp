@@ -95,13 +95,13 @@ impl Outbox {
         }
     }
 
-    /// Records `pathvector_session_event_send_blocked_seconds{peer}`: how long
+    /// Records `ironbgp_session_event_send_blocked_seconds{peer}`: how long
     /// events waited for the consumer. One sample per episode, from the first
     /// event that found the channel full until the backlog was empty again.
     fn record_unblocked(&mut self) {
         if let Some(since) = self.blocked_since.take() {
             metrics::histogram!(
-                "pathvector_session_event_send_blocked_seconds",
+                "ironbgp_session_event_send_blocked_seconds",
                 "peer" => self.peer.to_string()
             )
             .record(since.elapsed().as_secs_f64());
@@ -121,7 +121,7 @@ mod tests {
     use crate::transport::TerminationReason;
 
     const PEER: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
-    const METRIC: &str = "pathvector_session_event_send_blocked_seconds";
+    const METRIC: &str = "ironbgp_session_event_send_blocked_seconds";
 
     fn event(reason: TerminationReason) -> SessionEvent {
         SessionEvent::Terminated(reason)

@@ -6,7 +6,7 @@
 
 **In short.** Everything you can do to a running ironbgpd goes through one
 gRPC API, defined in
-[`proto/pathvector/v1/management.proto`](https://github.com/dbrucknr/ironbgp/blob/main/proto/pathvector/v1/management.proto).
+[`proto/ironbgp/v1/management.proto`](https://github.com/dbrucknr/ironbgp/blob/main/proto/ironbgp/v1/management.proto).
 The `ironbgp` CLI, the TUI dashboard and the Rust client
 (`ironbgp-client`) all use it; so does a controller. The
 [API reference](../gen/api.md) is generated from that file each time the book
@@ -35,7 +35,7 @@ is `cargo run -q -p ironbgp --`. `grpcurl` needs the schema, because
 reflection is off:
 
 ```sh
-pvgrpc() { grpcurl -plaintext -import-path proto -proto pathvector/v1/management.proto "$@"; }
+pvgrpc() { grpcurl -plaintext -import-path proto -proto ironbgp/v1/management.proto "$@"; }
 ```
 
 **1. Originate the route.** `198.51.100.7/32`, next hop `192.0.2.254`, tagged
@@ -47,7 +47,7 @@ ironbgp route originate 198.51.100.7/32 --next-hop 192.0.2.254 --community 64496
 
 ```sh
 pvgrpc -d '{"prefix": "198.51.100.7/32", "next_hop": "192.0.2.254", "communities": [4226810522]}' \
-  127.0.0.1:50051 pathvector.v1.OriginationService/OriginateRoute
+  127.0.0.1:50051 ironbgp.v1.OriginationService/OriginateRoute
 ```
 
 On the wire a standard community is one 32-bit number: the high 16 bits are the
@@ -67,7 +67,7 @@ ironbgp route best 198.51.100.7/32
 ```
 
 ```sh
-pvgrpc -d '{"prefix": "198.51.100.7/32"}' 127.0.0.1:50051 pathvector.v1.RibService/GetBestRoute
+pvgrpc -d '{"prefix": "198.51.100.7/32"}' 127.0.0.1:50051 ironbgp.v1.RibService/GetBestRoute
 ```
 
 Originated routes show the peer `local`. A learned route for the same prefix
@@ -80,7 +80,7 @@ ironbgp watch routes
 ```
 
 ```sh
-pvgrpc 127.0.0.1:50051 pathvector.v1.RibService/WatchRoutes
+pvgrpc 127.0.0.1:50051 ironbgp.v1.RibService/WatchRoutes
 ```
 
 The stream sends the current table, an `END_INITIAL` marker, then each change.
@@ -96,7 +96,7 @@ ironbgp route withdraw 198.51.100.7/32
 
 ```sh
 pvgrpc -d '{"prefix": "198.51.100.7/32"}' \
-  127.0.0.1:50051 pathvector.v1.OriginationService/WithdrawOriginatedRoute
+  127.0.0.1:50051 ironbgp.v1.OriginationService/WithdrawOriginatedRoute
 ```
 
 Withdrawing a prefix that was not originated does nothing and is not an error.
@@ -115,7 +115,7 @@ answers with the count only, whatever the batch or the number of peers.
 
 ```sh
 grpcurl -plaintext -d '{"peer_address":"192.0.2.10","prefixes":["203.0.113.7/32"]}' \
-  127.0.0.1:50051 pathvector.v1.OriginationService/GetExportStatus
+  127.0.0.1:50051 ironbgp.v1.OriginationService/GetExportStatus
 ```
 
 Each status has two separate parts. *Eligibility* says whether the peer is to

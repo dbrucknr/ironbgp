@@ -72,7 +72,7 @@ impl Task {
         Self::PeerSession,
     ];
 
-    /// The `task` label of `pathvectord_task_failures_total`.
+    /// The `task` label of `ironbgpd_task_failures_total`.
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::EventLoop => "event_loop",
@@ -531,7 +531,7 @@ mod tests {
             .into_vec()
             .into_iter()
             .any(|(key, _, _, value)| {
-                key.key().name() == "pathvectord_task_failures_total"
+                key.key().name() == "ironbgpd_task_failures_total"
                     && key.key().labels().any(|l| l.value() == "fib_writer")
                     && value == DebugValue::Counter(1)
             });

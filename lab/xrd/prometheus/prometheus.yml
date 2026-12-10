@@ -9,7 +9,7 @@ global:
     lab: pv-xrd
 
 scrape_configs:
-  - job_name: pathvectord
+  - job_name: ironbgpd
     static_configs:
       - targets: ["clab-pv-xrd-bulk:9179"]
         labels: {node: bulk}

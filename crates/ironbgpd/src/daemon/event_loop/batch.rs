@@ -232,7 +232,7 @@ async fn drain_and_flush(
     // After an early exit the channel may not be empty, so the
     // batch size is not recorded.
     if notification.is_none() {
-        metrics::histogram!("pathvectord_event_loop_batch_events").record(f64::from(batch_events));
+        metrics::histogram!("ironbgpd_event_loop_batch_events").record(f64::from(batch_events));
     }
     // Flush all accumulated outbound decisions. On the early exit
     // this keeps other peers from starving behind the teardown.

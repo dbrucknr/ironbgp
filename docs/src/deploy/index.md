@@ -67,7 +67,7 @@ advertised ([Kernel routing tables](https://github.com/dbrucknr/ironbgp/blob/mai
 
 Rust 1.88 or later and `protoc` 3 or later to build from source
 ([Prerequisites](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#prerequisites)).
-Release binaries and the `ghcr.io/dbrucknr/pathvector` container image are
+Release binaries and the `ghcr.io/dbrucknr/ironbgp` container image are
 built by `.github/workflows/publish.yml`
 ([RELEASING.md](https://github.com/dbrucknr/ironbgp/blob/main/RELEASING.md)).
 

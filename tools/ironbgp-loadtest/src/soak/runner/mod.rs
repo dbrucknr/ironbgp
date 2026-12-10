@@ -239,7 +239,7 @@ impl Launch for Soak {
             daemon.shutdown().await;
         }
         let kept = format!(
-            "pathvectord-{}-setup-attempt-{attempt}.log",
+            "ironbgpd-{}-setup-attempt-{attempt}.log",
             self.daemon_starts
         );
         std::fs::rename(self.dir.join(self.daemon_log_name()), self.dir.join(&kept))
@@ -511,7 +511,7 @@ impl Soak {
     // ── Daemon lifecycle ─────────────────────────────────────────────────────
 
     fn daemon_log_name(&self) -> String {
-        format!("pathvectord-{}.log", self.daemon_starts)
+        format!("ironbgpd-{}.log", self.daemon_starts)
     }
 
     async fn start_daemon(&mut self) -> Res {

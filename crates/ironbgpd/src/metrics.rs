@@ -4,47 +4,47 @@
 // (loopback unless configured; see `metrics_endpoint`):
 //
 //   Gauges
-//     pathvectord_bgp_session_up{peer}                              — 1 while established
-//     pathvectord_bgp_session_established_timestamp_seconds{peer}   — Unix timestamp of last establishment
-//     pathvectord_bgp_adj_rib_in_prefixes{peer}                     — routes received from peer
-//     pathvectord_bgp_adj_rib_out_prefixes{peer}                    — routes advertised to peer
-//     pathvectord_bgp_loc_rib_prefixes{afi}                         — best-path routes in Loc-RIB
-//     pathvectord_bgp_originated_routes{afi}                        — self-originated routes present in Loc-RIB
-//     pathvectord_bgp_fib_routes_installed{afi}                     — routes currently installed in the kernel FIB
-//     pathvectord_bgp_fib_routes_uninstalled{afi}                   — selected routes the kernel does not hold
-//     pathvectord_bgp_fib_routes_blocked{afi}                       — of those, ones another source's route stands in the way of
-//     pathvectord_bgp_fib_journal_failing                           — 1 while the route journal cannot be written
-//     pathvectord_sessions_held                                     — 1 while BGP sessions are held for the controller's replay
+//     ironbgpd_bgp_session_up{peer}                              — 1 while established
+//     ironbgpd_bgp_session_established_timestamp_seconds{peer}   — Unix timestamp of last establishment
+//     ironbgpd_bgp_adj_rib_in_prefixes{peer}                     — routes received from peer
+//     ironbgpd_bgp_adj_rib_out_prefixes{peer}                    — routes advertised to peer
+//     ironbgpd_bgp_loc_rib_prefixes{afi}                         — best-path routes in Loc-RIB
+//     ironbgpd_bgp_originated_routes{afi}                        — self-originated routes present in Loc-RIB
+//     ironbgpd_bgp_fib_routes_installed{afi}                     — routes currently installed in the kernel FIB
+//     ironbgpd_bgp_fib_routes_uninstalled{afi}                   — selected routes the kernel does not hold
+//     ironbgpd_bgp_fib_routes_blocked{afi}                       — of those, ones another source's route stands in the way of
+//     ironbgpd_bgp_fib_journal_failing                           — 1 while the route journal cannot be written
+//     ironbgpd_sessions_held                                     — 1 while BGP sessions are held for the controller's replay
 //                                                                      (no series when `replay_timeout` is off)
-//     pathvectord_replay_incomplete                                 — 1 from the start of the hold until `CompleteReplay`: while
+//     ironbgpd_replay_incomplete                                 — 1 from the start of the hold until `CompleteReplay`: while
 //                                                                      it is 1, End-of-RIB is withheld (ADR-062). With
 //                                                                      sessions_held 0, the replay timeout started the sessions
 //                                                                      and the daemon is still waiting (no series when
 //                                                                      `replay_timeout` is off)
-//     pathvectord_replay_incomplete_seconds                         — how long it has waited for `CompleteReplay`, from the start
+//     ironbgpd_replay_incomplete_seconds                         — how long it has waited for `CompleteReplay`, from the start
 //                                                                      of the hold; 0 once it came. Refreshed each heartbeat
-//     pathvectord_bgp_ipv6_next_hop_missing{peer}                    — 1 while the session is established with IPv6 unicast and
+//     ironbgpd_bgp_ipv6_next_hop_missing{peer}                    — 1 while the session is established with IPv6 unicast and
 //                                                                      this daemon has no IPv6 next hop to give the peer
 //                                                                      (ADR-076): IPv6 routes that need one are not sent to it
-//     pathvectord_rpki_answer_records                               — the most records one answer from the RTR cache has
+//     ironbgpd_rpki_answer_records                               — the most records one answer from the RTR cache has
 //                                                                      staged since the daemon started (ADR-077): completed
 //                                                                      answers, and an unfinished one when it crossed three
 //                                                                      quarters of the limit or was refused. Refreshed each
 //                                                                      heartbeat; no series without `[daemon.rpki]`
-//     pathvectord_rpki_answer_records_limit                         — `[daemon.rpki] max_answer_records`, the most one answer
+//     ironbgpd_rpki_answer_records_limit                         — `[daemon.rpki] max_answer_records`, the most one answer
 //                                                                      may carry. Alert on answer_records / limit >= 0.75
-//     pathvectord_bgp_outbound_pending_prefixes{peer, afi}           — prefixes owed to the Established session, not yet
+//     ironbgpd_bgp_outbound_pending_prefixes{peer, afi}           — prefixes owed to the Established session, not yet
 //                                                                      handed to its UPDATE queue (#281)
-//     pathvectord_bgp_outbound_oldest_pending_seconds{peer, afi}     — how long the oldest of them has waited (0 if none);
+//     ironbgpd_bgp_outbound_oldest_pending_seconds{peer, afi}     — how long the oldest of them has waited (0 if none);
 //                                                                      refreshed at each pump and heartbeat
-//     pathvectord_bgp_outbound_walk_prefixes_walked{peer, afi}       — prefixes the session's current pass over the table
+//     ironbgpd_bgp_outbound_walk_prefixes_walked{peer, afi}       — prefixes the session's current pass over the table
 //                                                                      (initial update, refresh, re-evaluation) has visited
-//     pathvectord_bgp_outbound_walk_prefixes_remaining{peer, afi}    — about how many it has left (table size now less
+//     ironbgpd_bgp_outbound_walk_prefixes_remaining{peer, afi}    — about how many it has left (table size now less
 //                                                                      visited); both 0 while no pass is under way
 //
 //   Histograms (control-plane stall instrumentation — PRODUCTION_READINESS.md PR-1)
-//     pathvectord_state_lock_wait_seconds{kind}                     — time queued for the DaemonState lock
-//     pathvectord_state_lock_hold_seconds{kind}                     — time the guard was held; kind names the call site
+//     ironbgpd_state_lock_wait_seconds{kind}                     — time queued for the DaemonState lock
+//     ironbgpd_state_lock_hold_seconds{kind}                     — time the guard was held; kind names the call site
 //                                                                      (event_batch|rpki_reeval|rpki_install|fib_change|fib_recompute|gr_deadline|
 //                                                                       selection_deferral|max_prefix_idle|mrai|outbound_pump|
 //                                                                       outbound_heartbeat|grpc_* writes|grpc_read_* reads);
@@ -53,54 +53,54 @@
 //                                                                      (grpc_originate_batch, grpc_withdraw_batch, and
 //                                                                      grpc_originate_batch_check reads; ADR-064), so the
 //                                                                      count is its holds and each sample one hold's time
-//     pathvectord_event_loop_batch_events                           — events coalesced under one `event_batch` lock hold
-//     pathvector_session_event_send_blocked_seconds{peer}           — how long a session's events waited for room in its full
+//     ironbgpd_event_loop_batch_events                           — events coalesced under one `event_batch` lock hold
+//     ironbgp_session_event_send_blocked_seconds{peer}           — how long a session's events waited for room in its full
 //                                                                      event channel. The task is not parked: it holds the events,
 //                                                                      stops reading the peer and keeps its timers (KEEPALIVEs
 //                                                                      continue). One sample per episode (count = times blocked;
 //                                                                      absent while never blocked)
-//     pathvector_session_keepalive_lateness_seconds{peer}           — how long past due the keepalive timer was serviced
-//     pathvectord_bgp_initial_export_seconds{peer, afi}              — Established to End-of-RIB sent: the initial dump
+//     ironbgp_session_keepalive_lateness_seconds{peer}           — how long past due the keepalive timer was serviced
+//     ironbgpd_bgp_initial_export_seconds{peer, afi}              — Established to End-of-RIB sent: the initial dump
 //                                                                      (RFC 4724 §2), deferral included (§4.1)
 //
 //   Health (see `supervision`)
-//     pathvectord_health_ready                       — gauge, 1 while `/readyz` would pass
-//     pathvectord_health_degraded{reason}            — gauge, 1 while that optional impairment holds
-//     pathvectord_health_unmet_requirement{reason}   — gauge, 1 while that requirement is unmet (not ready)
-//     pathvectord_task_failures_total{task}          — counter, long-lived tasks lost
-//     pathvectord_task_restarts_total{task}          — counter, lost tasks replaced (only peer_session: ADR-032)
+//     ironbgpd_health_ready                       — gauge, 1 while `/readyz` would pass
+//     ironbgpd_health_degraded{reason}            — gauge, 1 while that optional impairment holds
+//     ironbgpd_health_unmet_requirement{reason}   — gauge, 1 while that requirement is unmet (not ready)
+//     ironbgpd_task_failures_total{task}          — counter, long-lived tasks lost
+//     ironbgpd_task_restarts_total{task}          — counter, lost tasks replaced (only peer_session: ADR-032)
 //
 //   Counters
-//     pathvectord_bgp_sessions_established_total{peer}
-//     pathvectord_bgp_sessions_terminated_total{peer, reason}       — reason: clean|notification|operator_stop|unclean
-//     pathvectord_bgp_updates_received_total{peer}
-//     pathvectord_bgp_updates_sent_total{peer}                       — UPDATEs handed to the session, End-of-RIB excluded:
+//     ironbgpd_bgp_sessions_established_total{peer}
+//     ironbgpd_bgp_sessions_terminated_total{peer, reason}       — reason: clean|notification|operator_stop|unclean
+//     ironbgpd_bgp_updates_received_total{peer}
+//     ironbgpd_bgp_updates_sent_total{peer}                       — UPDATEs handed to the session, End-of-RIB excluded:
 //                                                                      the send progress of a dump
-//     pathvectord_bgp_outbound_queue_full_total{peer}                — times work was left waiting for room in the session's
+//     ironbgpd_bgp_outbound_queue_full_total{peer}                — times work was left waiting for room in the session's
 //                                                                      UPDATE queue (back-pressure, not an error)
-//     pathvectord_bgp_fib_write_failures_total{afi, op}             — op: install|blackhole|withdraw|withdraw_blackhole
-//     pathvectord_bgp_import_policy_rejected_total{peer}            — routes rejected by import policy (excludes RFC 7999 BLACKHOLE)
-//     pathvectord_bgp_unnegotiated_family_discarded_total{peer, family, kind}
+//     ironbgpd_bgp_fib_write_failures_total{afi, op}             — op: install|blackhole|withdraw|withdraw_blackhole
+//     ironbgpd_bgp_import_policy_rejected_total{peer}            — routes rejected by import policy (excludes RFC 7999 BLACKHOLE)
+//     ironbgpd_bgp_unnegotiated_family_discarded_total{peer, family, kind}
 //                                                                    — parts of received UPDATEs discarded because their
 //                                                                      address family was not negotiated (ADR-057): one per
 //                                                                      NLRI/Withdrawn Routes field, MP_REACH_NLRI,
 //                                                                      MP_UNREACH_NLRI or End-of-RIB. family: ipv4_unicast|
 //                                                                      ipv6_unicast|ipv4_multicast|ipv6_multicast|other;
 //                                                                      kind: announcement|withdrawal|end_of_rib
-//     pathvectord_sidecar_write_failures_total                      — AddPeer/RemovePeer changes that were not saved
-//     pathvectord_grpc_requests_too_large_total{method}             — management requests refused, before the method ran,
+//     ironbgpd_sidecar_write_failures_total                      — AddPeer/RemovePeer changes that were not saved
+//     ironbgpd_grpc_requests_too_large_total{method}             — management requests refused, before the method ran,
 //                                                                      for being over the 4 MiB request limit
 //                                                                      (`grpc::MAX_REQUEST_BYTES`, ADR-061); method is the
-//                                                                      RPC's path, e.g. /pathvector.v1.OriginationService/
+//                                                                      RPC's path, e.g. /ironbgp.v1.OriginationService/
 //                                                                      OriginateRoutes. No series until one is refused
-//     pathvectord_replay_timeouts_total                             — replay holds ended by `replay_timeout` rather than
+//     ironbgpd_replay_timeouts_total                             — replay holds ended by `replay_timeout` rather than
 //                                                                      `CompleteReplay`: sessions started, End-of-RIB withheld
-//     pathvector_session_event_backlog_resets_total{peer}           — sessions reset (Cease / Out of Resources) because their
+//     ironbgp_session_event_backlog_resets_total{peer}           — sessions reset (Cease / Out of Resources) because their
 //                                                                      events were not being consumed (64 held)
-//     pathvector_session_send_hold_expired_total{peer}              — sessions closed by the RFC 9687 SendHoldTimer
-//     pathvector_session_close_drain_expired_total{peer}            — retired sessions whose peer had not ended the connection
+//     ironbgp_session_send_hold_expired_total{peer}              — sessions closed by the RFC 9687 SendHoldTimer
+//     ironbgp_session_close_drain_expired_total{peer}            — retired sessions whose peer had not ended the connection
 //                                                                      by the close deadline (ADR-058)
-//     pathvector_session_automatic_restarts_stopped_total{peer}     — sessions left down by the RFC 4486 §4 bound on automatic
+//     ironbgp_session_automatic_restarts_stopped_total{peer}     — sessions left down by the RFC 4486 §4 bound on automatic
 //                                                                      restarts (ADR-023)
 //
 // Cardinality note: series are keyed by peer IP and are never removed, only
@@ -187,20 +187,20 @@ fn build(bind: SocketAddr) -> Result<(PrometheusRecorder, ExporterFuture), Build
         // hold) to 30 s (far past any BGP hold time).
         .set_buckets_for_metric(Matcher::Suffix("_seconds".to_string()), LATENCY_BUCKETS)?
         .set_buckets_for_metric(
-            Matcher::Full("pathvectord_event_loop_batch_events".to_string()),
+            Matcher::Full("ironbgpd_event_loop_batch_events".to_string()),
             BATCH_BUCKETS,
         )?
         // A full match wins over the `_seconds` suffix above.
         .set_buckets_for_metric(
-            Matcher::Full("pathvectord_bgp_initial_export_seconds".to_string()),
+            Matcher::Full("ironbgpd_bgp_initial_export_seconds".to_string()),
             EXPORT_BUCKETS,
         )?
         .set_buckets_for_metric(
-            Matcher::Full("pathvectord_state_lock_hold_seconds".to_string()),
+            Matcher::Full("ironbgpd_state_lock_hold_seconds".to_string()),
             LOCK_BUCKETS,
         )?
         .set_buckets_for_metric(
-            Matcher::Full("pathvectord_state_lock_wait_seconds".to_string()),
+            Matcher::Full("ironbgpd_state_lock_wait_seconds".to_string()),
             LOCK_BUCKETS,
         )?
         .build()
@@ -210,32 +210,32 @@ fn build(bind: SocketAddr) -> Result<(PrometheusRecorder, ExporterFuture), Build
 /// the first failure.
 pub fn init_task_failures() {
     for task in Task::ALL {
-        metrics::counter!("pathvectord_task_failures_total", "task" => task.label()).increment(0);
+        metrics::counter!("ironbgpd_task_failures_total", "task" => task.label()).increment(0);
     }
-    metrics::counter!("pathvectord_task_restarts_total", "task" => Task::PeerSession.label())
+    metrics::counter!("ironbgpd_task_restarts_total", "task" => Task::PeerSession.label())
         .increment(0);
 }
 
 /// Counts the loss of a long-lived task.
 pub fn on_task_failure(task: Task) {
-    metrics::counter!("pathvectord_task_failures_total", "task" => task.label()).increment(1);
+    metrics::counter!("ironbgpd_task_failures_total", "task" => task.label()).increment(1);
 }
 
 /// Counts the replacement of a lost task.
 pub fn on_task_restart(task: Task) {
-    metrics::counter!("pathvectord_task_restarts_total", "task" => task.label()).increment(1);
+    metrics::counter!("ironbgpd_task_restarts_total", "task" => task.label()).increment(1);
 }
 
 /// Sets the health gauges from `report`.
 pub fn publish_health(report: &Report) {
-    metrics::gauge!("pathvectord_health_ready").set(f64::from(u8::from(report.ready)));
+    metrics::gauge!("ironbgpd_health_ready").set(f64::from(u8::from(report.ready)));
     for condition in Condition::ALL {
         let reason = condition.code();
         let holds =
             |reasons: &[Reason]| f64::from(u8::from(reasons.iter().any(|r| r.reason == reason)));
-        metrics::gauge!("pathvectord_health_degraded", "reason" => reason)
+        metrics::gauge!("ironbgpd_health_degraded", "reason" => reason)
             .set(holds(&report.degraded));
-        metrics::gauge!("pathvectord_health_unmet_requirement", "reason" => reason)
+        metrics::gauge!("ironbgpd_health_unmet_requirement", "reason" => reason)
             .set(holds(&report.not_ready));
     }
 }
@@ -249,26 +249,22 @@ pub fn publish_health(report: &Report) {
 /// that could have already set `session_up` to a nonzero value).
 pub fn register_peer(peer: IpAddr) {
     let p = peer.to_string();
-    metrics::gauge!("pathvectord_bgp_session_up", "peer" => p.clone()).set(0.0_f64);
-    metrics::gauge!("pathvectord_bgp_adj_rib_in_prefixes", "peer" => p.clone()).set(0.0_f64);
-    metrics::gauge!("pathvectord_bgp_adj_rib_out_prefixes", "peer" => p).set(0.0_f64);
+    metrics::gauge!("ironbgpd_bgp_session_up", "peer" => p.clone()).set(0.0_f64);
+    metrics::gauge!("ironbgpd_bgp_adj_rib_in_prefixes", "peer" => p.clone()).set(0.0_f64);
+    metrics::gauge!("ironbgpd_bgp_adj_rib_out_prefixes", "peer" => p).set(0.0_f64);
 }
 
 /// Whether BGP sessions are being held until the controller has replayed
 /// (`[daemon] replay_timeout`). No series when that is off.
 pub fn set_sessions_held(held: bool) {
-    metrics::gauge!("pathvectord_sessions_held").set(if held { 1.0_f64 } else { 0.0 });
+    metrics::gauge!("ironbgpd_sessions_held").set(if held { 1.0_f64 } else { 0.0 });
 }
 
 /// Whether the daemon is waiting for `CompleteReplay`, and for how long
 /// (`None` once it came). While it waits, End-of-RIB is withheld (ADR-062).
 pub fn set_replay_incomplete(waited: Option<std::time::Duration>) {
-    metrics::gauge!("pathvectord_replay_incomplete").set(if waited.is_some() {
-        1.0_f64
-    } else {
-        0.0
-    });
-    metrics::gauge!("pathvectord_replay_incomplete_seconds")
+    metrics::gauge!("ironbgpd_replay_incomplete").set(if waited.is_some() { 1.0_f64 } else { 0.0 });
+    metrics::gauge!("ironbgpd_replay_incomplete_seconds")
         .set(waited.map_or(0.0, |d| d.as_secs_f64()));
 }
 
@@ -276,36 +272,35 @@ pub fn set_replay_incomplete(waited: Option<std::time::Duration>) {
 /// on one (ADR-077). Published by the heartbeat from the client's status.
 #[allow(clippy::cast_precision_loss)]
 pub fn set_rpki_answer_records(largest: usize, limit: usize) {
-    metrics::gauge!("pathvectord_rpki_answer_records").set(largest as f64);
-    metrics::gauge!("pathvectord_rpki_answer_records_limit").set(limit as f64);
+    metrics::gauge!("ironbgpd_rpki_answer_records").set(largest as f64);
+    metrics::gauge!("ironbgpd_rpki_answer_records_limit").set(limit as f64);
 }
 
 /// Publishes the replay-timeout counter before it has anything to count.
 pub fn register_replay_timeouts() {
-    metrics::counter!("pathvectord_replay_timeouts_total").increment(0);
+    metrics::counter!("ironbgpd_replay_timeouts_total").increment(0);
 }
 
 /// Held sessions were started because no `CompleteReplay` came in time. Their
 /// End-of-RIB still waits for it.
 pub fn on_replay_timeout() {
-    metrics::counter!("pathvectord_replay_timeouts_total").increment(1);
+    metrics::counter!("ironbgpd_replay_timeouts_total").increment(1);
 }
 
 /// A management request was refused before its method ran, for being larger
 /// than the daemon takes. `method` is the RPC's path.
 pub fn on_grpc_request_too_large(method: &str) {
-    metrics::counter!("pathvectord_grpc_requests_too_large_total", "method" => method.to_owned())
+    metrics::counter!("ironbgpd_grpc_requests_too_large_total", "method" => method.to_owned())
         .increment(1);
 }
 
 /// A dynamic-peer change is in effect but could not be saved.
 pub fn on_sidecar_write_failure() {
-    metrics::counter!("pathvectord_sidecar_write_failures_total").increment(1);
+    metrics::counter!("ironbgpd_sidecar_write_failures_total").increment(1);
 }
 
 pub fn on_update_sent(peer: IpAddr) {
-    metrics::counter!("pathvectord_bgp_updates_sent_total", "peer" => peer.to_string())
-        .increment(1);
+    metrics::counter!("ironbgpd_bgp_updates_sent_total", "peer" => peer.to_string()).increment(1);
 }
 
 /// What `peer`'s session is still owed in `afi`: `pending` prefixes, the
@@ -313,9 +308,9 @@ pub fn on_update_sent(peer: IpAddr) {
 #[allow(clippy::cast_precision_loss)]
 pub fn set_outbound_pending(peer: IpAddr, afi: &'static str, pending: usize, oldest_seconds: f64) {
     let p = peer.to_string();
-    metrics::gauge!("pathvectord_bgp_outbound_pending_prefixes", "peer" => p.clone(), "afi" => afi)
+    metrics::gauge!("ironbgpd_bgp_outbound_pending_prefixes", "peer" => p.clone(), "afi" => afi)
         .set(pending as f64);
-    metrics::gauge!("pathvectord_bgp_outbound_oldest_pending_seconds", "peer" => p, "afi" => afi)
+    metrics::gauge!("ironbgpd_bgp_outbound_oldest_pending_seconds", "peer" => p, "afi" => afi)
         .set(oldest_seconds);
 }
 
@@ -325,9 +320,9 @@ pub fn set_outbound_pending(peer: IpAddr, afi: &'static str, pending: usize, old
 #[allow(clippy::cast_precision_loss)]
 pub fn set_outbound_walk(peer: IpAddr, afi: &'static str, walked: usize, remaining: usize) {
     let p = peer.to_string();
-    metrics::gauge!("pathvectord_bgp_outbound_walk_prefixes_walked", "peer" => p.clone(), "afi" => afi)
+    metrics::gauge!("ironbgpd_bgp_outbound_walk_prefixes_walked", "peer" => p.clone(), "afi" => afi)
         .set(walked as f64);
-    metrics::gauge!("pathvectord_bgp_outbound_walk_prefixes_remaining", "peer" => p, "afi" => afi)
+    metrics::gauge!("ironbgpd_bgp_outbound_walk_prefixes_remaining", "peer" => p, "afi" => afi)
         .set(remaining as f64);
 }
 
@@ -341,7 +336,7 @@ pub fn clear_outbound(peer: IpAddr) {
 
 /// Work for `peer` was left waiting for room in its session's UPDATE queue.
 pub fn on_outbound_queue_full(peer: IpAddr) {
-    metrics::counter!("pathvectord_bgp_outbound_queue_full_total", "peer" => peer.to_string())
+    metrics::counter!("ironbgpd_bgp_outbound_queue_full_total", "peer" => peer.to_string())
         .increment(1);
 }
 
@@ -349,7 +344,7 @@ pub fn on_outbound_queue_full(peer: IpAddr) {
 /// Established.
 pub fn on_initial_export_complete(peer: IpAddr, afi: &'static str, elapsed: std::time::Duration) {
     metrics::histogram!(
-        "pathvectord_bgp_initial_export_seconds",
+        "ironbgpd_bgp_initial_export_seconds",
         "peer" => peer.to_string(),
         "afi" => afi
     )
@@ -358,15 +353,14 @@ pub fn on_initial_export_complete(peer: IpAddr, afi: &'static str, elapsed: std:
 
 pub fn on_session_established(peer: IpAddr) {
     let p = peer.to_string();
-    metrics::counter!("pathvectord_bgp_sessions_established_total", "peer" => p.clone())
-        .increment(1);
-    metrics::gauge!("pathvectord_bgp_session_up", "peer" => p.clone()).set(1.0_f64);
+    metrics::counter!("ironbgpd_bgp_sessions_established_total", "peer" => p.clone()).increment(1);
+    metrics::gauge!("ironbgpd_bgp_session_up", "peer" => p.clone()).set(1.0_f64);
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs_f64();
     metrics::gauge!(
-        "pathvectord_bgp_session_established_timestamp_seconds",
+        "ironbgpd_bgp_session_established_timestamp_seconds",
         "peer" => p
     )
     .set(ts);
@@ -375,11 +369,11 @@ pub fn on_session_established(peer: IpAddr) {
 /// Whether `peer`'s established session negotiated IPv6 unicast without an
 /// IPv6 next hop of ours to send it (ADR-076).
 pub fn set_ipv6_next_hop_missing(peer: IpAddr, missing: bool) {
-    metrics::gauge!("pathvectord_bgp_ipv6_next_hop_missing", "peer" => peer.to_string())
+    metrics::gauge!("ironbgpd_bgp_ipv6_next_hop_missing", "peer" => peer.to_string())
         .set(if missing { 1.0_f64 } else { 0.0 });
 }
 
-/// The `reason` label of `pathvectord_bgp_sessions_terminated_total`, which
+/// The `reason` label of `ironbgpd_bgp_sessions_terminated_total`, which
 /// logs that report a session's end also use.
 #[must_use]
 pub fn termination_reason_label(reason: &TerminationReason) -> &'static str {
@@ -397,20 +391,20 @@ pub fn on_session_terminated(peer: IpAddr, reason: &TerminationReason) {
     let p = peer.to_string();
     let reason_label = termination_reason_label(reason);
     metrics::counter!(
-        "pathvectord_bgp_sessions_terminated_total",
+        "ironbgpd_bgp_sessions_terminated_total",
         "peer" => p.clone(),
         "reason" => reason_label
     )
     .increment(1);
-    metrics::gauge!("pathvectord_bgp_session_up", "peer" => p.clone()).set(0.0_f64);
+    metrics::gauge!("ironbgpd_bgp_session_up", "peer" => p.clone()).set(0.0_f64);
     // Zero out per-peer RIB gauges so they don't show stale values.
-    metrics::gauge!("pathvectord_bgp_adj_rib_in_prefixes", "peer" => p.clone()).set(0.0_f64);
-    metrics::gauge!("pathvectord_bgp_adj_rib_out_prefixes", "peer" => p).set(0.0_f64);
+    metrics::gauge!("ironbgpd_bgp_adj_rib_in_prefixes", "peer" => p.clone()).set(0.0_f64);
+    metrics::gauge!("ironbgpd_bgp_adj_rib_out_prefixes", "peer" => p).set(0.0_f64);
     set_ipv6_next_hop_missing(peer, false);
 }
 
 pub fn on_route_update(peer: IpAddr) {
-    metrics::counter!("pathvectord_bgp_updates_received_total", "peer" => peer.to_string())
+    metrics::counter!("ironbgpd_bgp_updates_received_total", "peer" => peer.to_string())
         .increment(1);
 }
 
@@ -427,7 +421,7 @@ pub fn on_route_update(peer: IpAddr) {
 /// management API reports is derived, so the two cannot disagree.
 #[allow(clippy::cast_precision_loss)]
 pub fn set_adj_rib_in(peer: IpAddr, prefixes: usize) {
-    metrics::gauge!("pathvectord_bgp_adj_rib_in_prefixes", "peer" => peer.to_string())
+    metrics::gauge!("ironbgpd_bgp_adj_rib_in_prefixes", "peer" => peer.to_string())
         .set(prefixes as f64);
 }
 
@@ -435,7 +429,7 @@ pub fn set_adj_rib_in(peer: IpAddr, prefixes: usize) {
 /// `DaemonState::sync_advertised`, as [`set_adj_rib_in`].
 #[allow(clippy::cast_precision_loss)]
 pub fn set_adj_rib_out(peer: IpAddr, prefixes: usize) {
-    metrics::gauge!("pathvectord_bgp_adj_rib_out_prefixes", "peer" => peer.to_string())
+    metrics::gauge!("ironbgpd_bgp_adj_rib_out_prefixes", "peer" => peer.to_string())
         .set(prefixes as f64);
 }
 
@@ -444,8 +438,8 @@ pub fn set_adj_rib_out(peer: IpAddr, prefixes: usize) {
 /// startup.
 #[allow(clippy::cast_precision_loss)]
 pub fn set_loc_rib_sizes(loc_rib_v4: usize, loc_rib_v6: usize) {
-    metrics::gauge!("pathvectord_bgp_loc_rib_prefixes", "afi" => "ipv4").set(loc_rib_v4 as f64);
-    metrics::gauge!("pathvectord_bgp_loc_rib_prefixes", "afi" => "ipv6").set(loc_rib_v6 as f64);
+    metrics::gauge!("ironbgpd_bgp_loc_rib_prefixes", "afi" => "ipv4").set(loc_rib_v4 as f64);
+    metrics::gauge!("ironbgpd_bgp_loc_rib_prefixes", "afi" => "ipv6").set(loc_rib_v6 as f64);
 }
 
 /// Update the self-originated route count after an origination or withdrawal
@@ -457,13 +451,13 @@ pub fn set_loc_rib_sizes(loc_rib_v4: usize, loc_rib_v6: usize) {
 /// originated nothing shows a real `0`, not a missing series.
 #[allow(clippy::cast_precision_loss)]
 pub fn update_originated_routes(originated_v4: usize, originated_v6: usize) {
-    metrics::gauge!("pathvectord_bgp_originated_routes", "afi" => "ipv4").set(originated_v4 as f64);
-    metrics::gauge!("pathvectord_bgp_originated_routes", "afi" => "ipv6").set(originated_v6 as f64);
+    metrics::gauge!("ironbgpd_bgp_originated_routes", "afi" => "ipv4").set(originated_v4 as f64);
+    metrics::gauge!("ironbgpd_bgp_originated_routes", "afi" => "ipv6").set(originated_v6 as f64);
 }
 
 /// Kernel FIB write operation, used only to label
-/// `pathvectord_bgp_fib_write_failures_total` and to select the sign of the
-/// `pathvectord_bgp_fib_routes_installed` adjustment in `on_fib_write`.
+/// `ironbgpd_bgp_fib_write_failures_total` and to select the sign of the
+/// `ironbgpd_bgp_fib_routes_installed` adjustment in `on_fib_write`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FibOp {
     Install,
@@ -497,7 +491,7 @@ impl FibOp {
     }
 }
 
-/// Pre-set `pathvectord_bgp_fib_routes_installed{afi}` to `0` at daemon
+/// Pre-set `ironbgpd_bgp_fib_routes_installed{afi}` to `0` at daemon
 /// startup, matching `set_loc_rib_sizes`/`update_originated_routes`'s "always a
 /// real zero, never a missing series" convention — otherwise the gauge stays
 /// entirely absent until the first successful `on_fib_write` call, which is
@@ -507,8 +501,8 @@ impl FibOp {
 /// not reconcile against any kernel FIB state a prior ironbgpd process may
 /// have left behind (see TODO.md's documented external-reconciliation gap).
 pub fn init_fib_routes_installed() {
-    metrics::gauge!("pathvectord_bgp_fib_routes_installed", "afi" => "ipv4").set(0.0);
-    metrics::gauge!("pathvectord_bgp_fib_routes_installed", "afi" => "ipv6").set(0.0);
+    metrics::gauge!("ironbgpd_bgp_fib_routes_installed", "afi" => "ipv4").set(0.0);
+    metrics::gauge!("ironbgpd_bgp_fib_routes_installed", "afi" => "ipv6").set(0.0);
     set_fib_routes_uninstalled("ipv4", 0);
     set_fib_routes_uninstalled("ipv6", 0);
     set_fib_routes_blocked("ipv4", 0);
@@ -516,46 +510,46 @@ pub fn init_fib_routes_installed() {
     set_fib_journal_failing(false);
 }
 
-/// Set `pathvectord_bgp_fib_journal_failing`: 1 while kernel routes are not
+/// Set `ironbgpd_bgp_fib_journal_failing`: 1 while kernel routes are not
 /// being changed because the change cannot be recorded.
 pub fn set_fib_journal_failing(failing: bool) {
-    metrics::gauge!("pathvectord_bgp_fib_journal_failing").set(f64::from(u8::from(failing)));
+    metrics::gauge!("ironbgpd_bgp_fib_journal_failing").set(f64::from(u8::from(failing)));
 }
 
-/// Set `pathvectord_bgp_fib_routes_blocked{afi}`: routes not installed because
+/// Set `ironbgpd_bgp_fib_routes_blocked{afi}`: routes not installed because
 /// another route holds their prefix at `fib_metric`.
 #[allow(clippy::cast_precision_loss)]
 pub fn set_fib_routes_blocked(afi: &'static str, count: usize) {
-    metrics::gauge!("pathvectord_bgp_fib_routes_blocked", "afi" => afi).set(count as f64);
+    metrics::gauge!("ironbgpd_bgp_fib_routes_blocked", "afi" => afi).set(count as f64);
 }
 
-/// Set `pathvectord_bgp_fib_routes_uninstalled{afi}`: unicast routes the
+/// Set `ironbgpd_bgp_fib_routes_uninstalled{afi}`: unicast routes the
 /// decision process selected that the kernel does not hold, because their
 /// `NEXT_HOP` did not resolve or the kernel refused them.
 #[allow(clippy::cast_precision_loss)]
 pub fn set_fib_routes_uninstalled(afi: &'static str, count: usize) {
-    metrics::gauge!("pathvectord_bgp_fib_routes_uninstalled", "afi" => afi).set(count as f64);
+    metrics::gauge!("ironbgpd_bgp_fib_routes_uninstalled", "afi" => afi).set(count as f64);
 }
 
 /// Records the outcome of one kernel FIB write from `fib::process_batch`.
 ///
-/// On success, adjusts `pathvectord_bgp_fib_routes_installed{afi}` by +1
+/// On success, adjusts `ironbgpd_bgp_fib_routes_installed{afi}` by +1
 /// (install/blackhole) or -1 (withdraw/withdraw_blackhole) — this gauge
 /// tracks actual kernel FIB state, as opposed to `loc_rib_prefixes`, which
 /// tracks intended state; persistent divergence between the two is itself a
 /// meaningful signal (the kernel is not converging with Loc-RIB). On failure,
-/// increments `pathvectord_bgp_fib_write_failures_total{afi, op}` and leaves
+/// increments `ironbgpd_bgp_fib_write_failures_total{afi, op}` and leaves
 /// the gauge untouched — nothing actually changed in the kernel.
 #[allow(clippy::cast_precision_loss)]
 pub fn on_fib_write(afi: &'static str, op: FibOp, success: bool) {
     if success {
         let delta = op.gauge_delta();
         if delta != 0.0 {
-            metrics::gauge!("pathvectord_bgp_fib_routes_installed", "afi" => afi).increment(delta);
+            metrics::gauge!("ironbgpd_bgp_fib_routes_installed", "afi" => afi).increment(delta);
         }
     } else {
         metrics::counter!(
-            "pathvectord_bgp_fib_write_failures_total",
+            "ironbgpd_bgp_fib_write_failures_total",
             "afi" => afi,
             "op" => op.label()
         )
@@ -563,7 +557,7 @@ pub fn on_fib_write(afi: &'static str, op: FibOp, success: bool) {
     }
 }
 
-/// Increment `pathvectord_bgp_import_policy_rejected_total{peer}` by `count`
+/// Increment `ironbgpd_bgp_import_policy_rejected_total{peer}` by `count`
 /// routes rejected by import policy (`Decision::Reject`/`Decision::Next`) in
 /// one batch.
 ///
@@ -583,17 +577,17 @@ pub fn on_import_reject(peer: IpAddr, count: usize) {
     if count == 0 {
         return;
     }
-    metrics::counter!("pathvectord_bgp_import_policy_rejected_total", "peer" => peer.to_string())
+    metrics::counter!("ironbgpd_bgp_import_policy_rejected_total", "peer" => peer.to_string())
         .increment(count as u64);
 }
 
-/// Increment `pathvectord_bgp_unnegotiated_family_discarded_total` for one
+/// Increment `ironbgpd_bgp_unnegotiated_family_discarded_total` for one
 /// discarded part of an UPDATE (ADR-057). `family` and `kind` come from closed
 /// sets (`family_gate::FamilyLabel`, `family_gate::Kind`), so a peer cannot
 /// create a series per AFI/SAFI pair.
 pub fn on_unnegotiated_discard(peer: IpAddr, family: &'static str, kind: &'static str) {
     metrics::counter!(
-        "pathvectord_bgp_unnegotiated_family_discarded_total",
+        "ironbgpd_bgp_unnegotiated_family_discarded_total",
         "peer" => peer.to_string(),
         "family" => family,
         "kind" => kind
@@ -641,18 +635,18 @@ mod tests {
 
         let labels = vec![("peer".to_string(), "10.0.0.1".to_string())];
         assert_eq!(
-            snap.get(&("pathvectord_bgp_session_up".to_string(), labels.clone())),
+            snap.get(&("ironbgpd_bgp_session_up".to_string(), labels.clone())),
             Some(&DebugValue::Gauge(1.0.into()))
         );
         assert_eq!(
             snap.get(&(
-                "pathvectord_bgp_sessions_established_total".to_string(),
+                "ironbgpd_bgp_sessions_established_total".to_string(),
                 labels.clone()
             )),
             Some(&DebugValue::Counter(1))
         );
         assert!(snap.contains_key(&(
-            "pathvectord_bgp_session_established_timestamp_seconds".to_string(),
+            "ironbgpd_bgp_session_established_timestamp_seconds".to_string(),
             labels
         )));
     }
@@ -668,20 +662,20 @@ mod tests {
 
         let labels = vec![("peer".to_string(), "10.0.0.1".to_string())];
         assert_eq!(
-            snap.get(&("pathvectord_bgp_session_up".to_string(), labels.clone())),
+            snap.get(&("ironbgpd_bgp_session_up".to_string(), labels.clone())),
             Some(&DebugValue::Gauge(0.0.into())),
             "session_up must be reset to 0 on termination"
         );
         assert_eq!(
             snap.get(&(
-                "pathvectord_bgp_adj_rib_in_prefixes".to_string(),
+                "ironbgpd_bgp_adj_rib_in_prefixes".to_string(),
                 labels.clone()
             )),
             Some(&DebugValue::Gauge(0.0.into())),
             "adj_rib_in must be zeroed so stale route counts don't linger"
         );
         assert_eq!(
-            snap.get(&("pathvectord_bgp_adj_rib_out_prefixes".to_string(), labels)),
+            snap.get(&("ironbgpd_bgp_adj_rib_out_prefixes".to_string(), labels)),
             Some(&DebugValue::Gauge(0.0.into())),
             "adj_rib_out must be zeroed so stale route counts don't linger"
         );
@@ -712,10 +706,7 @@ mod tests {
                 ("reason".to_string(), expected_label.to_string()),
             ];
             assert_eq!(
-                snap.get(&(
-                    "pathvectord_bgp_sessions_terminated_total".to_string(),
-                    labels
-                )),
+                snap.get(&("ironbgpd_bgp_sessions_terminated_total".to_string(), labels)),
                 Some(&DebugValue::Counter(1)),
                 "reason={expected_label}"
             );
@@ -734,14 +725,14 @@ mod tests {
         let labels = vec![("peer".to_string(), "10.0.0.2".to_string())];
         assert_eq!(
             snap.get(&(
-                "pathvectord_bgp_updates_received_total".to_string(),
+                "ironbgpd_bgp_updates_received_total".to_string(),
                 labels.clone()
             )),
             Some(&DebugValue::Counter(2)),
             "counter increments once per call"
         );
         assert_eq!(
-            snap.get(&("pathvectord_bgp_adj_rib_in_prefixes".to_string(), labels)),
+            snap.get(&("ironbgpd_bgp_adj_rib_in_prefixes".to_string(), labels)),
             Some(&DebugValue::Gauge(5.0.into())),
             "gauge reflects the most recent value, not a sum"
         );
@@ -757,28 +748,28 @@ mod tests {
 
         assert_eq!(
             snap.get(&(
-                "pathvectord_bgp_loc_rib_prefixes".to_string(),
+                "ironbgpd_bgp_loc_rib_prefixes".to_string(),
                 vec![("afi".to_string(), "ipv4".to_string())]
             )),
             Some(&DebugValue::Gauge(10.0.into()))
         );
         assert_eq!(
             snap.get(&(
-                "pathvectord_bgp_loc_rib_prefixes".to_string(),
+                "ironbgpd_bgp_loc_rib_prefixes".to_string(),
                 vec![("afi".to_string(), "ipv6".to_string())]
             )),
             Some(&DebugValue::Gauge(2.0.into()))
         );
         assert_eq!(
             snap.get(&(
-                "pathvectord_bgp_adj_rib_out_prefixes".to_string(),
+                "ironbgpd_bgp_adj_rib_out_prefixes".to_string(),
                 vec![("peer".to_string(), "10.0.0.1".to_string())]
             )),
             Some(&DebugValue::Gauge(7.0.into()))
         );
         assert_eq!(
             snap.get(&(
-                "pathvectord_bgp_adj_rib_out_prefixes".to_string(),
+                "ironbgpd_bgp_adj_rib_out_prefixes".to_string(),
                 vec![("peer".to_string(), "10.0.0.2".to_string())]
             )),
             Some(&DebugValue::Gauge(0.0.into())),
@@ -793,19 +784,19 @@ mod tests {
 
         let labels = vec![("peer".to_string(), "10.0.0.3".to_string())];
         assert_eq!(
-            snap.get(&("pathvectord_bgp_session_up".to_string(), labels.clone())),
+            snap.get(&("ironbgpd_bgp_session_up".to_string(), labels.clone())),
             Some(&DebugValue::Gauge(0.0.into())),
             "a configured-but-never-established peer must show as down, not be absent"
         );
         assert_eq!(
             snap.get(&(
-                "pathvectord_bgp_adj_rib_in_prefixes".to_string(),
+                "ironbgpd_bgp_adj_rib_in_prefixes".to_string(),
                 labels.clone()
             )),
             Some(&DebugValue::Gauge(0.0.into()))
         );
         assert_eq!(
-            snap.get(&("pathvectord_bgp_adj_rib_out_prefixes".to_string(), labels)),
+            snap.get(&("ironbgpd_bgp_adj_rib_out_prefixes".to_string(), labels)),
             Some(&DebugValue::Gauge(0.0.into()))
         );
     }
@@ -820,7 +811,7 @@ mod tests {
 
         let labels = vec![("peer".to_string(), "10.0.0.4".to_string())];
         assert_eq!(
-            snap.get(&("pathvectord_bgp_updates_sent_total".to_string(), labels)),
+            snap.get(&("ironbgpd_bgp_updates_sent_total".to_string(), labels)),
             Some(&DebugValue::Counter(3))
         );
     }
@@ -831,14 +822,14 @@ mod tests {
 
         assert_eq!(
             snap.get(&(
-                "pathvectord_bgp_originated_routes".to_string(),
+                "ironbgpd_bgp_originated_routes".to_string(),
                 vec![("afi".to_string(), "ipv4".to_string())]
             )),
             Some(&DebugValue::Gauge(3.0.into()))
         );
         assert_eq!(
             snap.get(&(
-                "pathvectord_bgp_originated_routes".to_string(),
+                "ironbgpd_bgp_originated_routes".to_string(),
                 vec![("afi".to_string(), "ipv6".to_string())]
             )),
             Some(&DebugValue::Gauge(1.0.into()))
@@ -853,7 +844,7 @@ mod tests {
         });
         assert_eq!(
             snap.get(&(
-                "pathvectord_bgp_originated_routes".to_string(),
+                "ironbgpd_bgp_originated_routes".to_string(),
                 vec![("afi".to_string(), "ipv4".to_string())]
             )),
             Some(&DebugValue::Gauge(2.0.into())),
@@ -867,7 +858,7 @@ mod tests {
         for afi in ["ipv4", "ipv6"] {
             assert_eq!(
                 snap.get(&(
-                    "pathvectord_bgp_fib_routes_installed".to_string(),
+                    "ironbgpd_bgp_fib_routes_installed".to_string(),
                     vec![("afi".to_string(), afi.to_string())]
                 )),
                 Some(&DebugValue::Gauge(0.0.into())),
@@ -884,7 +875,7 @@ mod tests {
         });
         assert_eq!(
             snap.get(&(
-                "pathvectord_bgp_fib_routes_installed".to_string(),
+                "ironbgpd_bgp_fib_routes_installed".to_string(),
                 vec![("afi".to_string(), "ipv4".to_string())]
             )),
             Some(&DebugValue::Gauge(1.0.into())),
@@ -897,14 +888,14 @@ mod tests {
         let snap = capture(|| on_fib_write("ipv4", FibOp::Install, true));
         assert_eq!(
             snap.get(&(
-                "pathvectord_bgp_fib_routes_installed".to_string(),
+                "ironbgpd_bgp_fib_routes_installed".to_string(),
                 vec![("afi".to_string(), "ipv4".to_string())]
             )),
             Some(&DebugValue::Gauge(1.0.into()))
         );
         assert!(
             !snap.contains_key(&(
-                "pathvectord_bgp_fib_write_failures_total".to_string(),
+                "ironbgpd_bgp_fib_write_failures_total".to_string(),
                 vec![
                     ("afi".to_string(), "ipv4".to_string()),
                     ("op".to_string(), "install".to_string())
@@ -919,7 +910,7 @@ mod tests {
         let snap = capture(|| on_fib_write("ipv6", FibOp::Withdraw, false));
         assert_eq!(
             snap.get(&(
-                "pathvectord_bgp_fib_write_failures_total".to_string(),
+                "ironbgpd_bgp_fib_write_failures_total".to_string(),
                 vec![
                     ("afi".to_string(), "ipv6".to_string()),
                     ("op".to_string(), "withdraw".to_string())
@@ -929,7 +920,7 @@ mod tests {
         );
         assert!(
             !snap.contains_key(&(
-                "pathvectord_bgp_fib_routes_installed".to_string(),
+                "ironbgpd_bgp_fib_routes_installed".to_string(),
                 vec![("afi".to_string(), "ipv6".to_string())]
             )),
             "a failure must not move the routes-installed gauge — nothing changed in the kernel"
@@ -945,7 +936,7 @@ mod tests {
         });
         assert_eq!(
             snap.get(&(
-                "pathvectord_bgp_fib_routes_installed".to_string(),
+                "ironbgpd_bgp_fib_routes_installed".to_string(),
                 vec![("afi".to_string(), "ipv4".to_string())]
             )),
             Some(&DebugValue::Gauge(1.0.into())),
@@ -958,7 +949,7 @@ mod tests {
         let snap = capture(|| on_fib_write("ipv4", FibOp::Blackhole, false));
         assert_eq!(
             snap.get(&(
-                "pathvectord_bgp_fib_write_failures_total".to_string(),
+                "ironbgpd_bgp_fib_write_failures_total".to_string(),
                 vec![
                     ("afi".to_string(), "ipv4".to_string()),
                     ("op".to_string(), "blackhole".to_string())
@@ -973,7 +964,7 @@ mod tests {
         let snap = capture(|| on_fib_write("ipv6", FibOp::WithdrawBlackhole, false));
         assert_eq!(
             snap.get(&(
-                "pathvectord_bgp_fib_write_failures_total".to_string(),
+                "ironbgpd_bgp_fib_write_failures_total".to_string(),
                 vec![
                     ("afi".to_string(), "ipv6".to_string()),
                     ("op".to_string(), "withdraw_blackhole".to_string())
@@ -989,7 +980,7 @@ mod tests {
         let labels = vec![("peer".to_string(), "10.0.0.1".to_string())];
         assert_eq!(
             snap.get(&(
-                "pathvectord_bgp_import_policy_rejected_total".to_string(),
+                "ironbgpd_bgp_import_policy_rejected_total".to_string(),
                 labels
             )),
             Some(&DebugValue::Counter(3))
@@ -1005,7 +996,7 @@ mod tests {
         let labels = vec![("peer".to_string(), "10.0.0.1".to_string())];
         assert_eq!(
             snap.get(&(
-                "pathvectord_bgp_import_policy_rejected_total".to_string(),
+                "ironbgpd_bgp_import_policy_rejected_total".to_string(),
                 labels
             )),
             Some(&DebugValue::Counter(7)),
@@ -1019,7 +1010,7 @@ mod tests {
         let labels = vec![("peer".to_string(), "10.0.0.1".to_string())];
         assert!(
             !snap.contains_key(&(
-                "pathvectord_bgp_import_policy_rejected_total".to_string(),
+                "ironbgpd_bgp_import_policy_rejected_total".to_string(),
                 labels
             )),
             "a batch that rejected nothing must not create a zero-delta series"
