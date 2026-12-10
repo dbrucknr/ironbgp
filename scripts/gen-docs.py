@@ -6,9 +6,9 @@ derived pages into docs/src/gen/ (ignored by git), which docs/src/SUMMARY.md
 lists. Run it before `mdbook build docs` (`just docs-build` and CI do):
 
 - gen/rfc/*.md       RFC_REQUIREMENTS.md, every crates/<crate>/RFC.md, RFC_AUDIT.md
-- gen/results/*.md   tools/pathvector-stress/results/*.md, tools/pathvector-loadtest/HEADTOHEAD.md,
+- gen/results/*.md   tools/ironbgp-stress/results/*.md, tools/ironbgp-loadtest/HEADTOHEAD.md,
                      and extracts of their "Headline" / "Results" sections
-- gen/capacity.md    tables of tools/pathvector-stress/results/capacity.csv
+- gen/capacity.md    tables of tools/ironbgp-stress/results/capacity.csv
 - gen/api.md         the gRPC reference, parsed from proto/pathvector/v1/*.proto
 
 Relative links in a rendered file are rewritten: to the generated page when
@@ -38,11 +38,11 @@ def rendered_sources():
     for rfc in sorted(ROOT.glob("crates/*/RFC.md")):
         pages[rfc.relative_to(ROOT).as_posix()] = f"gen/rfc/{rfc.parent.name}.md"
     pages["RFC_AUDIT.md"] = "gen/rfc/audit.md"
-    pages["tools/pathvector-stress/results/README.md"] = "gen/results/index.md"
-    for report in sorted((ROOT / "tools" / "pathvector-stress" / "results").glob("2*.md")):
-        pages[f"tools/pathvector-stress/results/{report.name}"] = f"gen/results/{report.name}"
-    pages["tools/pathvector-loadtest/HEADTOHEAD.md"] = "gen/results/headtohead.md"
-    pages["tools/pathvector-stress/results/capacity.csv"] = "gen/capacity.md"
+    pages["tools/ironbgp-stress/results/README.md"] = "gen/results/index.md"
+    for report in sorted((ROOT / "tools" / "ironbgp-stress" / "results").glob("2*.md")):
+        pages[f"tools/ironbgp-stress/results/{report.name}"] = f"gen/results/{report.name}"
+    pages["tools/ironbgp-loadtest/HEADTOHEAD.md"] = "gen/results/headtohead.md"
+    pages["tools/ironbgp-stress/results/capacity.csv"] = "gen/capacity.md"
     return pages
 
 
@@ -136,9 +136,9 @@ def render_extracts(pages):
     """Sections that the performance page includes. Links are rewritten for
     docs/src/performance/index.md, the page that includes them."""
     extracts = [
-        ("tools/pathvector-stress/results/2026-12-04-capacity-ipv4-ipv6.md", "Headline", "gen/extract/capacity-2026-12-04-headline.md"),
-        ("tools/pathvector-loadtest/HEADTOHEAD.md", "Results", "gen/extract/headtohead-results.md"),
-        ("tools/pathvector-loadtest/HEADTOHEAD.md", "Caveats", "gen/extract/headtohead-caveats.md"),
+        ("tools/ironbgp-stress/results/2026-12-04-capacity-ipv4-ipv6.md", "Headline", "gen/extract/capacity-2026-12-04-headline.md"),
+        ("tools/ironbgp-loadtest/HEADTOHEAD.md", "Results", "gen/extract/headtohead-results.md"),
+        ("tools/ironbgp-loadtest/HEADTOHEAD.md", "Caveats", "gen/extract/headtohead-caveats.md"),
     ]
     for source, heading, out in extracts:
         body = section((ROOT / source).read_text(encoding="utf-8"), heading)
@@ -170,13 +170,13 @@ CAPACITY_COLUMNS = [
 
 
 def render_capacity():
-    source = "tools/pathvector-stress/results/capacity.csv"
+    source = "tools/ironbgp-stress/results/capacity.csv"
     with open(ROOT / source, newline="", encoding="utf-8") as f:
         rows = list(csv.DictReader(f))
     missing = [c for c, _ in CAPACITY_COLUMNS if c not in rows[0]]
     if missing:
         sys.exit(f"{source} lacks columns {missing}")
-    reports = sorted(p.name for p in (ROOT / "tools" / "pathvector-stress" / "results").glob("2*.md"))
+    reports = sorted(p.name for p in (ROOT / "tools" / "ironbgp-stress" / "results").glob("2*.md"))
     groups = OrderedDict()
     for row in rows:
         key = (row["date"], row["daemon_commit"], row["harness_commit"], row["host"])

@@ -2,12 +2,12 @@
 
 > **You'll need to know:** [the session](02-session.md) and
 > [originating routes through the API](06-api-origination.md). You need a built
-> `pathvectord` and `pathvector` (`cargo build -p pathvectord -p pathvector`)
+> `ironbgpd` and `ironbgp` (`cargo build -p ironbgpd -p ironbgp`)
 > and `curl`. No router is needed.
 
 **TL;DR**
 
-- pathvectord answers three questions: is it alive (`/livez`), should it be trusted with work (`/readyz`), and what is it doing (`/metrics`, logs, the CLI).
+- ironbgpd answers three questions: is it alive (`/livez`), should it be trusted with work (`/readyz`), and what is it doing (`/metrics`, logs, the CLI).
 - "Ready" means the daemon itself is working. It does **not** mean any peer is up, or that a controller has replayed its routes.
 - Check the router as well: the sender's view proves what was sent, never what the receiver accepted.
 
@@ -15,7 +15,7 @@
 
 - Start a daemon on your own machine with no router, and read its health, metrics and log.
 - Say exactly what `/livez`, `/readyz` and each common metric establish, and what they do not.
-- Use the `pathvector` CLI to see peers and routes, and stream changes as they happen.
+- Use the `ironbgp` CLI to see peers and routes, and stream changes as they happen.
 - Go from a symptom ("the router doesn't have my route") to the place to look.
 
 ## The picture: the dashboard of a car
@@ -37,7 +37,7 @@ None of these tells you whether the car arrived. For pathvector, "arrived"
 means the router installed the route, and only the router can tell you that.
 
 ```text
-                         pathvectord
+                         ironbgpd
         ┌───────────────────────────────────────────────┐
         │                                               │
  curl ──┼─▶ :9180 /livez /readyz   (health record)      │  "engine running?
@@ -61,7 +61,7 @@ separate questions a supervisor asks a service. *Liveness* asks "should this
 process be restarted?"; *readiness* asks "should work be sent to it?".
 
 The health record lives in
-[`crates/pathvectord/src/supervision/health.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/supervision/health.rs).
+[`crates/ironbgpd/src/supervision/health.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/supervision/health.rs).
 `fn report` builds the answer every time it is asked:
 
 - **live** is true while no failure has been recorded. A failure is
@@ -76,7 +76,7 @@ The health record lives in
   ready.
 
 The HTTP side is
-[`crates/pathvectord/src/supervision/http.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/supervision/http.rs),
+[`crates/ironbgpd/src/supervision/http.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/supervision/http.rs),
 `fn response`: only `GET` and `HEAD` of `/livez` and `/readyz` are served.
 `/livez` answers 200 when `live`, `/readyz` answers 200 when `ready`, and
 both answer 503 otherwise, with the same JSON body. Reading the record never
@@ -88,7 +88,7 @@ Which conditions are *required* depends on the configuration
 `fib_required = true`, RPKI only with `reject_invalid = true`. What happens
 when a long-lived task ends is decided in one place,
 `fn policy` in
-[`crates/pathvectord/src/supervision/mod.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/supervision/mod.rs):
+[`crates/ironbgpd/src/supervision/mod.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/supervision/mod.rs):
 losing the event loop, the command processor, the management API, the
 kernel route writer, the health listener or the last BGP listener ends the
 process; losing the metrics exporter or a peer's session task only degrades
@@ -102,7 +102,7 @@ every session down is ready. A daemon holding its sessions while it waits
 for a controller's replay (chapter 6) is ready too. To watch those, use the
 metrics below.
 
-> **Subtle:** nothing inside pathvectord restarts pathvectord. A fatal
+> **Subtle:** nothing inside ironbgpd restarts ironbgpd. A fatal
 > failure ends the process with status 1; your service manager (systemd
 > `Restart=on-failure`, a container restart policy) must start it again
 > ([Health and monitoring](../deploy/health.md#liveness-and-readiness)).
@@ -116,10 +116,10 @@ fetching them over HTTP ("scraping").
 
 The endpoint is off unless `metrics_port` is set, and binds `127.0.0.1` by
 default (`fn metrics_endpoint` and `fn announce` in
-[`crates/pathvectord/src/metrics_endpoint.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/metrics_endpoint.rs);
+[`crates/ironbgpd/src/metrics_endpoint.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/metrics_endpoint.rs);
 it logs a warning when it is bound to anything else, since the series name
 every peer). The exporter is installed by `fn install` in
-[`crates/pathvectord/src/metrics.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/metrics.rs),
+[`crates/ironbgpd/src/metrics.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/metrics.rs),
 and every series is written by a small function in the same file. The ones
 to learn first, with the function that sets each:
 
@@ -140,7 +140,7 @@ to learn first, with the function that sets each:
 gauges, so a down session does not show yesterday's counts. The full list
 and starter alerts are in [Health and monitoring](../deploy/health.md#metrics)
 and the
-[metrics reference](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/README.md#metrics-reference).
+[metrics reference](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#metrics-reference).
 
 Note the gap between two of these gauges. `originated_routes` counts what
 the daemon *accepted* from the API. `adj_rib_out_prefixes` counts what is in
@@ -148,26 +148,26 @@ a peer's outbox. Neither proves the router installed anything.
 
 ## Logs: the trip recorder
 
-pathvectord logs with the `tracing` crate. `fn main` in
-[`crates/pathvectord/src/main.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/main.rs)
+ironbgpd logs with the `tracing` crate. `fn main` in
+[`crates/ironbgpd/src/main.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/main.rs)
 installs a subscriber that writes to standard output, filtered by
 `fn log_filter`. The `RUST_LOG` environment variable chooses what is printed;
 **with `RUST_LOG` unset you see warnings and errors** (ADR-078), so the lines
 below marked `info` need `RUST_LOG=info`.
-`RUST_LOG=pathvectord=debug,pathvector_session=info` narrows by module. Set
+`RUST_LOG=ironbgpd=debug,ironbgp_session=info` narrows by module. Set
 `NO_COLOR=1` to drop the colour codes when you send the log to a file.
 
 Lines worth recognising, and where each is written:
 
 | Log message (`info` unless noted) | Written by |
 |---|---|
-| `daemon ready` | `crates/pathvectord/src/supervision/mod.rs` |
-| `holding BGP sessions: none is dialled or accepted until CompleteReplay …` | `crates/pathvectord/src/daemon/replay.rs` |
-| `session established` with `peer`, `peer_as`, `hold_time` (logged by default) | `fn on_established`, `crates/pathvectord/src/daemon/peer.rs` |
-| `session down` with `peer`, `reason`, `notification`, `routes` (`warn` unless the daemon was asked to stop it; logged by default) | `fn session_down`, `crates/pathvectord/src/daemon/session_log.rs` |
-| `NOTIFICATION received` / `NOTIFICATION sent` with `notification` (`warn`, or `info` for an administrative Cease sent; logged by default) | `crates/pathvector-session/src/transport/mod.rs` |
-| `stop requested: shutting down` with `signal`, `mode`, `deadline_secs` | `crates/pathvectord/src/daemon/bootstrap.rs` |
-| `pathvectord stopped` (exit 0), `… Exit status 3` (`error`), `pathvectord stopped without finishing within the deadline` (`error`, exit 1) | `fn exit_code`, `crates/pathvectord/src/daemon/bootstrap.rs` |
+| `daemon ready` | `crates/ironbgpd/src/supervision/mod.rs` |
+| `holding BGP sessions: none is dialled or accepted until CompleteReplay …` | `crates/ironbgpd/src/daemon/replay.rs` |
+| `session established` with `peer`, `peer_as`, `hold_time` (logged by default) | `fn on_established`, `crates/ironbgpd/src/daemon/peer.rs` |
+| `session down` with `peer`, `reason`, `notification`, `routes` (`warn` unless the daemon was asked to stop it; logged by default) | `fn session_down`, `crates/ironbgpd/src/daemon/session_log.rs` |
+| `NOTIFICATION received` / `NOTIFICATION sent` with `notification` (`warn`, or `info` for an administrative Cease sent; logged by default) | `crates/ironbgp-session/src/transport/mod.rs` |
+| `stop requested: shutting down` with `signal`, `mode`, `deadline_secs` | `crates/ironbgpd/src/daemon/bootstrap.rs` |
+| `ironbgpd stopped` (exit 0), `… Exit status 3` (`error`), `ironbgpd stopped without finishing within the deadline` (`error`, exit 1) | `fn exit_code`, `crates/ironbgpd/src/daemon/bootstrap.rs` |
 
 The last row is worth memorising. A stop always ends with one of those
 lines, and the line names the shutdown mode and what happened to sessions
@@ -176,9 +176,9 @@ crashed, was killed, or lost a required task.
 
 ## The CLI: look out of the window
 
-`pathvector` talks to the daemon's gRPC management API, at
+`ironbgp` talks to the daemon's gRPC management API, at
 `http://127.0.0.1:50051` unless `--address` or `PATHVECTOR_ADDRESS` says
-otherwise. Its commands, from `pathvector --help`:
+otherwise. Its commands, from `ironbgp --help`:
 
 ```text
 Commands:
@@ -193,25 +193,25 @@ Commands:
 
 The ones you will use most:
 
-- `pathvector peer list`: one line per peer. `RCV` is routes received
+- `ironbgp peer list`: one line per peer. `RCV` is routes received
   from the peer; `ACC` is Loc-RIB prefixes whose best path is from this peer
   (not "accepted by import policy": `prefixes_accepted` in
-  [`crates/pathvectord/src/grpc.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/grpc.rs)
+  [`crates/ironbgpd/src/grpc.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/grpc.rs)
   is the best-path win count); `ADV` is the peer's Adj-RIB-Out, routes
   selected to send, which can include some not yet handed to the session
   (`fn print_peer_table` in
-  [`crates/pathvector/src/output.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector/src/output.rs)).
-- `pathvector peer get <address>`: one peer in detail.
-- `pathvector route list-originated`: the routes this daemon originates. It
+  [`crates/ironbgp/src/output.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgp/src/output.rs)).
+- `ironbgp peer get <address>`: one peer in detail.
+- `ironbgp route list-originated`: the routes this daemon originates. It
   also prints `daemon instance: <id>` on standard error, an identifier that
   changes each time the daemon starts, which is how a controller can tell
   that it is talking to a new process that has forgotten its routes
-  (`crates/pathvector/src/main.rs`).
-- `pathvector watch routes` and `pathvector watch peers`: a snapshot
+  (`crates/ironbgp/src/main.rs`).
+- `ironbgp watch routes` and `ironbgp watch peers`: a snapshot
   (`CURRENT` lines), an `END_INITIAL` marker, then live changes until Ctrl-C
   (`enum WatchCommands` in
-  [`crates/pathvector/src/cli.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector/src/cli.rs)).
-- `pathvector dashboard`: the same, as a full-screen view; `q` quits.
+  [`crates/ironbgp/src/cli.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgp/src/cli.rs)).
+- `ironbgp dashboard`: the same, as a full-screen view; `q` quits.
 
 ## Symptom → where to look
 
@@ -219,7 +219,7 @@ The ones you will use most:
 |---|---|---|
 | `/livez` refuses or the process is gone | your service manager's record of the exit status; the last log lines | 1 = a failure or an incomplete stop; 3 = a `withdraw` stop that could not confirm a peer read its NOTIFICATION ([chapter 7](07-restart.md)) |
 | `/readyz` is 503 | the `not_ready` list in its JSON | [reason codes](../deploy/health.md#reason-codes-you-are-most-likely-to-see) |
-| Ready, but no route reaches the router | `pathvector peer list`: is the session `Established`? | `pathvectord_sessions_held`: is the daemon waiting for `CompleteReplay`? |
+| Ready, but no route reaches the router | `ironbgp peer list`: is the session `Established`? | `pathvectord_sessions_held`: is the daemon waiting for `CompleteReplay`? |
 | Session Established, `ADV` is 0 | export policy (`export_default`; eBGP rejects by default, RFC 8212) | [chapter 5](05-outbound.md) |
 | `ADV` counts the route, the router doesn't have it | the **router**: its import policy and its own counters | [tutorial: Deny the route with policy](../tutorials/containerlab/index.md#deny-the-route-with-policy) |
 | A peer flaps | `pathvectord_bgp_sessions_terminated_total` by `reason`; `session down` log lines | [Troubleshooting](../deploy/troubleshooting.md) |
@@ -255,16 +255,16 @@ Check the file, then start the daemon in one terminal (from the repository
 root, or adjust the paths):
 
 ```sh
-./target/debug/pathvectord check pathvectord.toml
-NO_COLOR=1 RUST_LOG=info ./target/debug/pathvectord pathvectord.toml
+./target/debug/ironbgpd check pathvectord.toml
+NO_COLOR=1 RUST_LOG=info ./target/debug/ironbgpd pathvectord.toml
 ```
 
 **Predict:** the peer can never connect. What will `/readyz` say? What will
-`pathvector peer list` show? Then check, in a second terminal:
+`ironbgp peer list` show? Then check, in a second terminal:
 
 ```sh
 curl -s http://127.0.0.1:9180/readyz; echo
-./target/debug/pathvector peer list
+./target/debug/ironbgp peer list
 curl -s http://127.0.0.1:9179/metrics | grep -E '^pathvectord_(health_ready|bgp_session_up)'
 ```
 
@@ -298,7 +298,7 @@ show `pathvectord_sessions_held 1` and `pathvectord_replay_incomplete 1`.
 With the daemon still running, originate a route and read two gauges:
 
 ```sh
-./target/debug/pathvector route originate 203.0.113.10/32 --next-hop 192.0.2.1 --community 64496:666
+./target/debug/ironbgp route originate 203.0.113.10/32 --next-hop 192.0.2.1 --community 64496:666
 curl -s http://127.0.0.1:9179/metrics | grep -E '^pathvectord_bgp_(originated_routes|adj_rib_out_prefixes)'
 ```
 
@@ -309,7 +309,7 @@ curl -s http://127.0.0.1:9179/metrics | grep -E '^pathvectord_bgp_(originated_ro
 ```text
 Originated with next hop 192.0.2.1.
   no established peer has the route yet
-note: ephemeral, lost when pathvectord restarts
+note: ephemeral, lost when ironbgpd restarts
 pathvectord_bgp_originated_routes{afi="ipv4"} 1
 pathvectord_bgp_originated_routes{afi="ipv6"} 0
 pathvectord_bgp_adj_rib_out_prefixes{peer="192.0.2.2"} 0
@@ -328,8 +328,8 @@ router" (chapter 6 makes this precise).
 In a second terminal, start a stream, then withdraw the route from a third:
 
 ```sh
-./target/debug/pathvector watch routes          # terminal 2; Ctrl-C to stop
-./target/debug/pathvector route withdraw 203.0.113.10/32   # terminal 3
+./target/debug/ironbgp watch routes          # terminal 2; Ctrl-C to stop
+./target/debug/ironbgp route withdraw 203.0.113.10/32   # terminal 3
 ```
 
 **Predict** what terminal 2 prints, in order. Then look at the daemon's log
@@ -348,8 +348,8 @@ The snapshot first (`CURRENT`, the route originated in exercise 2), the
 at `info`:
 
 ```text
-INFO pathvectord::grpc: OriginateRoute prefix=203.0.113.10/32
-INFO pathvectord::grpc: WithdrawOriginatedRoute prefix=203.0.113.10/32
+INFO ironbgpd::grpc: OriginateRoute prefix=203.0.113.10/32
+INFO ironbgpd::grpc: WithdrawOriginatedRoute prefix=203.0.113.10/32
 ```
 
 </details>
@@ -364,9 +364,9 @@ start and stop it again, and predict what changes.
 <details><summary>Answer</summary>
 
 ```text
-INFO pathvectord::daemon::bootstrap: stop requested: shutting down signal=SIGINT mode=withdraw deadline_secs=5
-INFO pathvectord::daemon::shutdown: closing BGP sessions sessions=1 mode=withdraw
-INFO pathvectord::daemon::bootstrap: pathvectord stopped signal=SIGINT sessions=Some(Closed { clean: 1, undelivered: 0, outstanding: 0, unconfirmed: 0 }) kernel=Some(Withdrawn { removed: 0, failed: 0 })
+INFO ironbgpd::daemon::bootstrap: stop requested: shutting down signal=SIGINT mode=withdraw deadline_secs=5
+INFO ironbgpd::daemon::shutdown: closing BGP sessions sessions=1 mode=withdraw
+INFO ironbgpd::daemon::bootstrap: ironbgpd stopped signal=SIGINT sessions=Some(Closed { clean: 1, undelivered: 0, outstanding: 0, unconfirmed: 0 }) kernel=Some(Withdrawn { removed: 0, failed: 0 })
 ```
 
 (the line also carries `elapsed_ms`), and `echo $?` prints `0`. With
@@ -375,7 +375,7 @@ INFO pathvectord::daemon::bootstrap: pathvectord stopped signal=SIGINT sessions=
 
 The session counts as `clean` even though it never connected: `struct
 Closed` in
-[`crates/pathvectord/src/shutdown/coordinator.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/shutdown/coordinator.rs)
+[`crates/ironbgpd/src/shutdown/coordinator.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/shutdown/coordinator.rs)
 counts a session that "had no connection to write it to" as clean. The
 status comes from `fn exit_code` in `daemon/bootstrap.rs`: 0 when
 `report.complete()`, 3 for a complete `withdraw` stop with an unconfirmed
@@ -387,7 +387,7 @@ real router, where the modes differ.
 
 ## You've got it if you can…
 
-- Explain why a pathvectord with every session down still answers `/readyz`
+- Explain why an ironbgpd with every session down still answers `/readyz`
   with 200, and name the metric you would alert on instead.
 - Name the three log lines a stop can end with, and the exit status each
   goes with.

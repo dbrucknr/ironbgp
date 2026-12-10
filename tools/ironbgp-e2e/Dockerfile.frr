@@ -1,0 +1,29 @@
+# FRRouting image for ironbgp-e2e interoperability tests.
+#
+# FRR is the most widely deployed open-source BGP implementation (Cloudflare,
+# Meta, major IXPs). It enforces RFC 4271 more strictly than GoBGP and
+# exercises NEXT_HOP validation, attribute error handling, and AS_PATH
+# enforcement that GoBGP silently accepts.
+#
+# Built on FRR's official image so the version is pinned to a current release
+# (Debian bookworm ships 8.4). Override FRR_VERSION to test another release.
+# The image is multi-arch (amd64 and arm64 among others).
+#
+# Only bgpd is enabled; zebra, which bgpd needs, always runs.
+# Config is mounted at /etc/frr/frr.conf by the test harness.
+# vtysh connects to bgpd's Unix socket for RIB inspection.
+
+ARG FRR_VERSION=10.7.1
+FROM quay.io/frrouting/frr:${FRR_VERSION}
+
+RUN sed -i -e 's/^bgpd=no/bgpd=yes/' /etc/frr/daemons
+
+# 179 — BGP (container-to-container, never mapped to host)
+EXPOSE 179
+
+# vtysh -c "show bgp summary" exits 0 once bgpd is running and has a peer table.
+HEALTHCHECK --interval=1s --timeout=3s --retries=60 \
+    CMD vtysh -c "show bgp summary" >/dev/null 2>&1 || exit 1
+
+# The base image's entrypoint (tini running /usr/lib/frr/docker-start) starts
+# watchfrr, which starts the daemons enabled above and stays in the foreground.

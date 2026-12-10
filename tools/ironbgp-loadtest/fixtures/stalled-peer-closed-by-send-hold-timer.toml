@@ -1,0 +1,124 @@
+# Re-run: soak --reproduce tools/ironbgp-loadtest/fixtures/stalled-peer-closed-by-send-hold-timer.toml
+hook = "stalled-peer-closed-by-send-hold-timer"
+issue = "#281"
+summary = "A peer stops reading for good while the management API keeps changing originated routes, a round of 100 large routes every 10 s for the other observers. The daemon's SendHoldTime is the RFC 9687 default, 480 s here, since every HoldTime is 9 s. Once its session has ended the peer reconnects."
+expected = "RFC 9687 and PR #379: the session stays Established until its SendHoldTime runs out (not earlier than 480 s less one KEEPALIVE interval after the peer stopped reading, not later than 30 s past 480 s after its queue backed up; the harness gives up 30 s past 480 s after the peer stopped reading if its queue is never seen backed up), then ends, the peer seeing the TCP connection itself close (end-of-file or a reset on its socket, recorded no more than 10 s after the first recorded sign of the end: the daemon no longer reporting it Established, or a NOTIFICATION read, whichever came first; a NOTIFICATION read on a connection left open does not count): with NOTIFICATION 8/0 if one is read (§4.3, §5, §6: optional), never Cease / Out of Resources. The daemon logs an error naming Send Hold Timer Expired (§5: MUST) and reports it as the reason (§7; sessions_terminated_total reason=send_hold_timer_expired). The other observers receive every change meanwhile and keep their sessions, and the peer, once reconnected, receives the current table."
+observed = "At 4c20663, main just before PR #379: the session ended 91 s after the peer stopped reading, once its queue filled, with NOTIFICATION 6/8 (Cease, Out of Resources) read, not at its SendHoldTime of 480 s; no Send Hold Timer Expired was logged or reported."
+daemon_config = """
+[daemon]
+local_as = 64500
+bgp_id = "10.255.255.1"
+bgp_port = {bgp_port}
+grpc_port = {grpc_port}
+metrics_port = {metrics_port}
+health_port = {health_port}
+
+[daemon.rpki]
+host = "127.0.0.1"
+port = {rtr_port}
+reject_invalid = true
+
+[[peers]]
+address = "127.0.0.2"
+port = 1
+remote_as = 64501
+hold_time = 9
+connect_retry_time = 2
+import_default = "accept"
+export_default = "reject"
+
+[[peers]]
+address = "127.0.0.3"
+port = 1
+remote_as = 64502
+hold_time = 9
+connect_retry_time = 2
+import_default = "accept"
+export_default = "reject"
+
+[[peers]]
+address = "127.0.0.4"
+port = 1
+remote_as = 64510
+hold_time = 9
+connect_retry_time = 2
+import_default = "reject"
+export_default = "accept"
+
+[[peers]]
+address = "127.0.0.5"
+port = 1
+remote_as = 64500
+hold_time = 9
+connect_retry_time = 2
+import_default = "reject"
+export_default = "accept"
+
+[[peers]]
+address = "127.0.0.6"
+port = 1
+remote_as = 64511
+hold_time = 9
+connect_retry_time = 2
+import_default = "reject"
+export_default = "accept"
+
+[[peers]]
+address = "127.0.0.7"
+port = 1
+remote_as = 64503
+hold_time = 9
+connect_retry_time = 2
+import_default = "accept"
+export_default = "reject"
+
+[[peers]]
+address = "127.0.0.8"
+port = 1
+remote_as = 64504
+hold_time = 9
+connect_retry_time = 2
+import_default = "accept"
+export_default = "reject"
+
+[[peers]]
+address = "127.0.0.9"
+port = 1
+remote_as = 64505
+hold_time = 9
+connect_retry_time = 2
+import_default = "accept"
+export_default = "reject"
+"""
+
+[reproduced]
+date = "2026-12-03"
+platform = "Linux 7.2.15 x86_64 (32 threads, 125 GiB), a host shared with other builds and benchmarks"
+daemon_commit = "4c20663"
+
+[workload]
+mode = "reproduce"
+seed = 236
+cycles = 6
+duration_secs = 0
+controller_routes = 300
+source_routes = 200
+rpki_routes = 50
+churn_percent = 10
+slow_every = 100
+burst_routes = 100
+burst_large_communities = 200
+burst_max_rounds = 100
+converge_deadline_secs = 30
+late_bound_ms = 10000
+silence_bound_ms = 6000
+max_rss_mb = 512
+max_rss_growth_mb = 64
+max_fd_growth = 4
+max_thread_growth = 4
+rpc_batch = 500
+probe_rounds = 40
+probe_window_ms = 5000
+distinct_batch = 1000
+dump_attempts = 3
+hook_recovery_secs = 15

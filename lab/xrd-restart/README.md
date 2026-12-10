@@ -1,8 +1,8 @@
-# xrd-restart: pathvectord restarts, judged at Cisco XRd
+# xrd-restart: ironbgpd restarts, judged at Cisco XRd
 
-Issue #283. pathvectord originates a table to Cisco XRd vRouter with
+Issue #283. ironbgpd originates a table to Cisco XRd vRouter with
 Graceful Restart (RFC 4724) on both sides. `restart.py` stops and starts
-pathvectord in each way an operator or a fault can, or resets the session
+ironbgpd in each way an operator or a fault can, or resets the session
 from the router, and judges what XR did with the routes: whether it kept or
 removed them, when, for how long they were missing from its RIB and CEF,
 when it received End-of-RIB, and whether any route was removed and
@@ -14,7 +14,7 @@ inotify, CPUs) and why the session runs over XR's management interface are
 in that README; read it first.
 
 ```text
- host: restart.py ── grpcurl (the controller) ──► speaker 198.51.100.2  AS 64496  pathvectord
+ host: restart.py ── grpcurl (the controller) ──► speaker 198.51.100.2  AS 64496  ironbgpd
                   ├─ docker kill / start ─────────► speaker
                   └─ docker exec xr_cli ──────────► router  198.51.100.10 AS 64497  XRd vRouter
  management network pv-xrd-restart-mgmt, 198.51.100.0/24 (RFC 5737)
@@ -118,7 +118,7 @@ End-of-RIB always waits for it (ADR-062). The speaker is down for 3 s
 - **End-of-RIB.** XR's trace time for `EOR rx-ed`, which must come after
   `CompleteReplay`.
 
-A planned restart (`planned`, `planned-slow`) is pathvectord's contract
+A planned restart (`planned`, `planned-slow`) is ironbgpd's contract
 (ADR-027), and so is a crash with `forwarding_state_after_crash`
 (`sigkill-retain`, ADR-073): the run **fails** if the table was short at any poll or any route
 of T was installed again. For the other scenarios, what XR did is recorded
@@ -138,23 +138,23 @@ control.
 |---|---|---|
 | `short-replay` | the controller leaves 1,000 routes of T out of the replay | "routes missing" (End-of-RIB sweeps them; the router never holds the desired set) |
 | `keep-obsolete` | the controller replays O too | "obsolete routes still held" |
-| `no-complete` | the controller never calls `CompleteReplay`, so pathvectord sends no End-of-RIB (ADR-062) | "no End-of-RIB at the router" |
+| `no-complete` | the controller never calls `CompleteReplay`, so ironbgpd sends no End-of-RIB (ADR-062) | "no End-of-RIB at the router" |
 | `flap` | one route of T, not one of the 200 sampled, is withdrawn after the session is back and originated again 2 s later | "installed again": only the census can see it |
 | `dip` | the same with a tenth of T, for 5 s | "table short at the router": the count polls |
 
 `test_restart.py` checks the verdict logic (shortfall bounds, kept against
 flushed, the census, which log and trace lines are this neighbour's) on
-synthetic router answers: `cargo test -p pathvector-lab --test xrd_restart`.
+synthetic router answers: `cargo test -p ironbgp-lab --test xrd_restart`.
 
 ## Running it
 
 As in [`../xrd`](../xrd/README.md#running-it): a release image of
-pathvectord, and grpcurl on the host (1.9.3 was used; `PV_GRPCURL` names it
+ironbgpd, and grpcurl on the host (1.9.3 was used; `PV_GRPCURL` names it
 if it is not on `PATH`). Only one XRd vRouter fits in the hugepages
 `../xrd` sets up, so take down the xrd lab first.
 
 ```sh
-export PV_LAB_SPEAKER_IMAGE=pathvector-lab:xrd
+export PV_LAB_SPEAKER_IMAGE=ironbgp-lab:xrd
 export PV_LAB_ROUTER_IMAGE=<the XRd vRouter tag you loaded>
 export PV_XRD_RESTART_STATE=/tmp/pv-xrd-restart     # the speaker's config dir
 mkdir -p $PV_XRD_RESTART_STATE/speaker
@@ -176,18 +176,18 @@ containerlab destroy -t topology.clab.yml --cleanup
 
 Re-read from <https://www.rfc-editor.org/rfc/rfc4724.txt> on 2026-12-08.
 RFC 4724 is updated only by RFC 8538, which changes §4.2 only where the "N"
-bit was exchanged; XR does not send it (pathvectord logs "Graceful Restart
+bit was exchanged; XR does not send it (ironbgpd logs "Graceful Restart
 without the "N" bit" for this peer).
 
 - §4: "the normal BGP procedures MUST be followed when the TCP session
   terminates due to the sending or receiving of a BGP NOTIFICATION
-  message." So `sigterm-withdraw` (pathvectord sends Cease) and `clear`
+  message." So `sigterm-withdraw` (ironbgpd sends Cease) and `clear`
   (XR sends Cease) remove the routes when the session ends:
   **flushed at the stop**.
 - §4.2: "When the Receiving Speaker detects termination of the TCP session
   for a BGP session with a peer that has advertised the Graceful Restart
   Capability, it MUST retain the routes received from the peer ... and MUST
-  mark them as stale routing information." pathvectord's `retain` stop to
+  mark them as stale routing information." ironbgpd's `retain` stop to
   a peer without "N" closes the connection with no NOTIFICATION; SIGKILL
   does too. So every other scenario keeps the routes while the speaker is
   down.
@@ -205,7 +205,7 @@ without the "N" bit" for this peer).
   family is received from the peer, it MUST immediately remove any routes
   from the peer that are still marked as stale for that address family."
   With F = 1 (`planned`, `planned-slow`, and `clear-graceful`, whose OPEN
-  comes from the same pathvectord process), the table is **kept**, and only
+  comes from the same ironbgpd process), the table is **kept**, and only
   O is removed, at End-of-RIB.
 - §4.1: "If one wants to apply graceful restart only when the restart is
   planned ... one way to accomplish this would be to set the Forwarding
@@ -262,11 +262,11 @@ only the paths still stale then ("prefixes from nbr ..., purged N"). Every
 path the replay has already re-sent by then has been replaced and survives.
 `clear bgp` (with a Cease) purges every path at the drop; `clear bgp ...
 graceful` sends no NOTIFICATION and is handled as a graceful restart, and
-pathvectord, which has not restarted, reopens with F = 1.
+ironbgpd, which has not restarted, reopens with F = 1.
 
 **"The whole replay arrives as the session opens."** An earlier test saw
 no loss after a crash with F = 0 at 100,000 routes and suspected this.
-It is right in part: pathvectord holds the session until the replay is in
+It is right in part: ironbgpd holds the session until the replay is in
 (ADR-062), so updates start the moment the session is up. But XR's F = 0
 removal is not immediate: it is the deferred walk above, and it races the
 replay. At 100k the replay reached XR before the walk for all of the table, its

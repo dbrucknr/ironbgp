@@ -4,11 +4,11 @@
 > [origination](../glossary.md#origination), [Loc-RIB](../glossary.md#loc-rib);
 > a running daemon ([Starting the daemon](daemon.md)).
 
-**In short.** Everything you can do to a running pathvectord goes through one
+**In short.** Everything you can do to a running ironbgpd goes through one
 gRPC API, defined in
 [`proto/pathvector/v1/management.proto`](https://github.com/dbrucknr/ironbgp/blob/main/proto/pathvector/v1/management.proto).
-The `pathvector` CLI, the TUI dashboard and the Rust client
-(`pathvector-client`) all use it; so does a controller. The
+The `ironbgp` CLI, the TUI dashboard and the Rust client
+(`ironbgp-client`) all use it; so does a controller. The
 [API reference](../gen/api.md) is generated from that file each time the book
 is built, so it always matches.
 
@@ -26,12 +26,12 @@ is built, so it always matches.
 By default the API listens on `127.0.0.1:50051` without authentication: any
 local process can change routing. For anything else use mutual TLS, which also
 gives read-only and read-write client roles:
-[Securing the management API](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/README.md#securing-the-management-api).
+[Securing the management API](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#securing-the-management-api).
 
 ## Worked example: block one address and undo it
 
-The CLI and `grpcurl` forms of the same steps. From a checkout, `pathvector`
-is `cargo run -q -p pathvector --`. `grpcurl` needs the schema, because
+The CLI and `grpcurl` forms of the same steps. From a checkout, `ironbgp`
+is `cargo run -q -p ironbgp --`. `grpcurl` needs the schema, because
 reflection is off:
 
 ```sh
@@ -42,7 +42,7 @@ pvgrpc() { grpcurl -plaintext -import-path proto -proto pathvector/v1/management
 with community `64496:666`.
 
 ```sh
-pathvector route originate 198.51.100.7/32 --next-hop 192.0.2.254 --community 64496:666
+ironbgp route originate 198.51.100.7/32 --next-hop 192.0.2.254 --community 64496:666
 ```
 
 ```sh
@@ -63,7 +63,7 @@ to fail instead of sending anything else.
 **2. Check it is the best route.**
 
 ```sh
-pathvector route best 198.51.100.7/32
+ironbgp route best 198.51.100.7/32
 ```
 
 ```sh
@@ -76,7 +76,7 @@ can win best-path selection instead; `route candidates` shows both.
 **3. Watch changes as they happen** (in another terminal):
 
 ```sh
-pathvector watch routes
+ironbgp watch routes
 ```
 
 ```sh
@@ -91,7 +91,7 @@ behind; reconnect and start again
 **4. Withdraw it.**
 
 ```sh
-pathvector route withdraw 198.51.100.7/32
+ironbgp route withdraw 198.51.100.7/32
 ```
 
 ```sh
@@ -130,11 +130,11 @@ installed the route is checked at the router. The answer's `scope` names the
 session and configuration it describes; pass its generations back as
 `expect_session_generation` and `expect_config_generation` to have a later
 call fail, rather than describe a session that has since reset. After a daemon restart it replays its routes;
-see [Reconciling originated routes](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/PERSISTENCE.md#reconciling-originated-routes).
+see [Reconciling originated routes](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/PERSISTENCE.md#reconciling-originated-routes).
 
 ## More
 
-- Every CLI command: [Running the daemon and CLI](../commands/daemon-cli.md#pathvector-cli).
+- Every CLI command: [Running the daemon and CLI](../commands/daemon-cli.md#ironbgp-cli).
 - More `grpcurl` examples and per-field notes:
-  [gRPC management API](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/README.md#grpc-management-api).
-- From Rust: [pathvector-client](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-client/README.md).
+  [gRPC management API](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#grpc-management-api).
+- From Rust: [ironbgp-client](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgp-client/README.md).

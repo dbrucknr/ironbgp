@@ -39,15 +39,15 @@ requires of the code. Where an RFC later changed an earlier one, the page says s
 
 | Concept | Crate | Configuration | Compliance table |
 |---|---|---|---|
-| Sessions, the state machine, message encoding | `pathvector-session` | `[[peers]]` `address`, `remote_as`, `port`; `[daemon]` `hold_time`, `bgp_id` | [pathvector-session](../gen/rfc/pathvector-session.md) |
-| Path attributes and their types | `pathvector-types` | — | [pathvector-types](../gen/rfc/pathvector-types.md) |
-| Import and export policy | `pathvector-policy` | `import_default`, `export_default` | [pathvector-policy](../gen/rfc/pathvector-policy.md) |
-| Adj-RIB-In, Loc-RIB, Adj-RIB-Out, best path | `pathvector-rib` | — | [pathvector-rib](../gen/rfc/pathvector-rib.md) |
-| Graceful Restart, route reflection, BLACKHOLE, the kernel routing table | `pathvectord` | `graceful_restart_time`, `is_rr_client`, `cluster_id`, `blackhole_authorized_prefixes`, `fib_install` | [pathvectord](../gen/rfc/pathvectord.md) |
-| RPKI origin validation | `pathvector-rpki` | `[daemon.rpki]` | [pathvector-rpki](../gen/rfc/pathvector-rpki.md) |
-| BGP Monitoring Protocol | `pathvector-bmp` | — | [pathvector-bmp](../gen/rfc/pathvector-bmp.md) |
+| Sessions, the state machine, message encoding | `ironbgp-session` | `[[peers]]` `address`, `remote_as`, `port`; `[daemon]` `hold_time`, `bgp_id` | [ironbgp-session](../gen/rfc/ironbgp-session.md) |
+| Path attributes and their types | `ironbgp-types` | — | [ironbgp-types](../gen/rfc/ironbgp-types.md) |
+| Import and export policy | `ironbgp-policy` | `import_default`, `export_default` | [ironbgp-policy](../gen/rfc/ironbgp-policy.md) |
+| Adj-RIB-In, Loc-RIB, Adj-RIB-Out, best path | `ironbgp-rib` | — | [ironbgp-rib](../gen/rfc/ironbgp-rib.md) |
+| Graceful Restart, route reflection, BLACKHOLE, the kernel routing table | `ironbgpd` | `graceful_restart_time`, `is_rr_client`, `cluster_id`, `blackhole_authorized_prefixes`, `fib_install` | [ironbgpd](../gen/rfc/ironbgpd.md) |
+| RPKI origin validation | `ironbgp-rpki` | `[daemon.rpki]` | [ironbgp-rpki](../gen/rfc/ironbgp-rpki.md) |
+| BGP Monitoring Protocol | `ironbgp-bmp` | — | [ironbgp-bmp](../gen/rfc/ironbgp-bmp.md) |
 
 The configuration fields are described in
-[crates/pathvectord/README.md, Configuration](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/README.md#configuration).
+[crates/ironbgpd/README.md, Configuration](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#configuration).
 The status of every RFC the project implements is in the
 [RFC requirements index](../gen/rfc/index.md).

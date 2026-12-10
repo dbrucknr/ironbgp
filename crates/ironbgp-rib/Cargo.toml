@@ -1,0 +1,53 @@
+[package]
+name = "ironbgp-rib"
+version = "0.1.0"
+description = "BGP Routing Information Base: Adj-RIB-In, Loc-RIB, Adj-RIB-Out, and best-path selection"
+readme = "README.md"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+categories.workspace = true
+keywords.workspace = true
+
+[dependencies]
+ironbgp-types  = { workspace = true }
+ironbgp-policy = { workspace = true }
+ipnetx            = { workspace = true }
+ahash             = { workspace = true }
+hashbrown         = { workspace = true }
+
+[dev-dependencies]
+criterion         = { workspace = true }
+proptest          = { workspace = true }
+routemap          = { workspace = true }
+dhat              = "0.3"
+tikv-jemallocator = { workspace = true }
+
+[[bench]]
+name    = "select_best"
+harness = false
+
+[[bench]]
+name    = "loc_rib_insert"
+harness = false
+
+[[bench]]
+name    = "loc_rib_insert_steady"
+harness = false
+
+[[bench]]
+name    = "outbound_pipeline"
+harness = false
+
+[[bench]]
+name    = "peer_win_count"
+harness = false
+
+[[bench]]
+name    = "prefix_keyed_ops"
+harness = false
+
+[lints]
+workspace = true

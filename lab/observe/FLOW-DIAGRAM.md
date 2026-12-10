@@ -87,7 +87,7 @@ Grafana thresholds are "at least", so "more than zero" is written as a step at
 ## Map of boxes and arrows to metrics
 
 `up{job="pathvectord"} == 1` appears in queries for counters and histograms
-that pathvectord creates only on their first event: `or sum(0 * (up{job="pathvectord"} == 1))`
+that ironbgpd creates only on their first event: `or sum(0 * (up{job="pathvectord"} == 1))`
 gives 0 while the daemon is scraped and has not seen the event, and nothing
 (grey) while it is not scraped, so a missing series never reads as a healthy
 zero. Socket fractions use the socket's own `Recv-Q` series the same way,
@@ -160,7 +160,7 @@ Drawn grey or dashed. Each would need a daemon metric (later, small PRs; see
 
 ## How it was checked
 
-**These runs, and the image at the top, used a debug build of pathvectord.**
+**These runs, and the image at the top, used a debug build of ironbgpd.**
 The lab's build command then left out `--build-arg CARGO_PROFILE=release`, so
 the Dockerfile's debug default was used (a 240 MB binary; release is about
 20 MB). The table below shows that the diagram's queries and thresholds
@@ -190,7 +190,7 @@ during the resend. The renderer times out on a dashboard that refreshes every
 second; give it `&refresh=5s` in the URL.
 
 The probe exporter judged all 340 marks of the day's runs exactly as
-`pathvector-lab probe-judge` judged the same logs afterwards (same marks, no
+`ironbgp-lab probe-judge` judged the same logs afterwards (same marks, no
 latency differing), with no control probe lost and every health counter at 0.
 The blocks it left unresolved were made while the session was down (the
 target's route was gone already), as they should be.

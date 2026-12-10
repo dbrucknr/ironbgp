@@ -15,8 +15,8 @@
 
 ## Goal
 
-Announce a route in each address family through the `pathvector`
-command-line client, follow it from pathvectord's API to the router's BGP
+Announce a route in each address family through the `ironbgp`
+command-line client, follow it from ironbgpd's API to the router's BGP
 table, its routing table and its Linux kernel, see it stop traffic to one
 address, and take it away again. About 15 minutes on a deployed lab.
 
@@ -24,10 +24,10 @@ address, and take it away again. About 15 minutes on a deployed lab.
 
 An [UPDATE](../../glossary.md#update) is a road sign: "to reach
 `203.0.113.10`, go via me". [Originating](../../glossary.md#origination) a
-route means pathvectord puts up a sign of its own, rather than passing on one
+route means ironbgpd puts up a sign of its own, rather than passing on one
 it was given. A [withdrawal](../../glossary.md#withdrawal) takes the sign
 down. The sign also carries a sticky label, the
-[community](../../glossary.md#community) `64496:666`. pathvectord does not
+[community](../../glossary.md#community) `64496:666`. ironbgpd does not
 know what the label means; the router's policy does, and in this lab it
 means "send this traffic nowhere".
 
@@ -36,9 +36,9 @@ means "send this traffic nowhere".
 The whole lab this time, because the traffic hosts matter:
 
 ```text
-                your shell ── pathvector CLI ── gRPC ──┐
+                your shell ── ironbgp CLI ───── gRPC ──┐
                                                        ▼
-                                  speaker: pathvectord, AS 64496
+                                  speaker: ironbgpd, AS 64496
                                     eth1 198.51.100.2   2001:db8:100::2
                                        │  eBGP session
                                     eth1 198.51.100.1   2001:db8:100::1
@@ -73,16 +73,16 @@ loss`, with `ttl=63`: the packet crossed one router.
 
 ### Step 2: originate in both families
 
-**Predict:** for IPv6 you will pass `--next-hop ::`, which means "pathvectord
-itself". Which IPv6 address will pathvectord actually send as the
+**Predict:** for IPv6 you will pass `--next-hop ::`, which means "ironbgpd
+itself". Which IPv6 address will ironbgpd actually send as the
 [next hop](../../glossary.md#next-hop)? (Look at `local_ipv6` in
 [`lab/common/speaker/pathvectord.toml`](https://github.com/dbrucknr/ironbgp/blob/main/lab/common/speaker/pathvectord.toml);
 the session itself runs over IPv4.)
 
 ```sh
-pathvector route originate 203.0.113.10/32 --next-hop 198.51.100.2 --community 64496:666
-pathvector route originate 2001:db8:200::10/128 --next-hop :: --community 64496:666
-pathvector route list-originated
+ironbgp route originate 203.0.113.10/32 --next-hop 198.51.100.2 --community 64496:666
+ironbgp route originate 2001:db8:200::10/128 --next-hop :: --community 64496:666
+ironbgp route list-originated
 ```
 
 **What you should see:**
@@ -90,29 +90,29 @@ pathvector route list-originated
 ```text
 Originated with next hop 198.51.100.2.
   peer 198.51.100.1 is sent next hop 198.51.100.2
-note: ephemeral, lost when pathvectord restarts
+note: ephemeral, lost when ironbgpd restarts
 Originated with next hop ::.
   peer 198.51.100.1 is sent next hop 2001:db8:100::2
-note: ephemeral, lost when pathvectord restarts
+note: ephemeral, lost when ironbgpd restarts
 PREFIX               PEER             NEXT-HOP         AS-PATH              ORIGIN  MED
 203.0.113.10/32      local            198.51.100.2     —                    IGP     —
 2001:db8:200::10/128 local            —                —                    IGP     —
 ```
 
-- The IPv6 route is sent with `2001:db8:100::2`. pathvectord's own next hop
+- The IPv6 route is sent with `2001:db8:100::2`. ironbgpd's own next hop
   is the session's local address in the route's family; this session has
   only an IPv4 address, so it falls back to `local_ipv6`
   ([ADR-076](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-076--our-own-next-hop-is-the-sessions-local-address-in-the-routes-family-local_ipv6-and-the-router-id-are-fallbacks-and-a-missing-ipv6-next-hop-is-reported)).
-- **Ephemeral** means the route lives only in pathvectord's memory
+- **Ephemeral** means the route lives only in ironbgpd's memory
   (the `EPHEMERAL` note in
-  [`crates/pathvector/src/main.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector/src/main.rs)).
+  [`crates/ironbgp/src/main.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgp/src/main.rs)).
   Lab 3 shows what that means for a restart.
 - The CLI calls the `OriginateRoute` RPC; the daemon's handler is
   `fn originate_route` in
-  [`crates/pathvectord/src/grpc.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/grpc.rs),
+  [`crates/ironbgpd/src/grpc.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/grpc.rs),
   which puts the route into the [Loc-RIB](../../glossary.md#loc-rib) through
   `fn originate_route` / `fn originate_route_v6` in
-  [`crates/pathvectord/src/daemon/origination.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/origination.rs).
+  [`crates/ironbgpd/src/daemon/origination.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/daemon/origination.rs).
   From there it goes out to each peer as [chapter 5](../05-outbound.md)
   describes.
 
@@ -172,8 +172,8 @@ the other addresses alone.
 How many lines for `203.0.113` will `fibmon` have logged in total?
 
 ```sh
-pathvector route withdraw 203.0.113.10/32
-pathvector route withdraw 2001:db8:200::10/128
+ironbgp route withdraw 203.0.113.10/32
+ironbgp route withdraw 2001:db8:200::10/128
 docker exec clab-pv-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
 docker exec clab-pv-frr-block-router ip route show exact 203.0.113.10/32
 docker logs clab-pv-frr-block-fibmon | grep 203.0.113
@@ -186,31 +186,31 @@ command prints nothing); two `fibmon` lines for this round, one adding the
 timestamp; and the ping gets through again. If you also did Lab 1's step 6
 on this deployment, `fibmon` shows that round's pair too.
 
-`pathvector route withdraw` calls `fn withdraw_originated_route` in
-[`crates/pathvectord/src/grpc.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/grpc.rs),
+`ironbgp route withdraw` calls `fn withdraw_originated_route` in
+[`crates/ironbgpd/src/grpc.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/grpc.rs),
 which removes the route from the Loc-RIB (`fn withdraw_originated_route` in
-[`crates/pathvectord/src/daemon/origination.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/origination.rs));
+[`crates/ironbgpd/src/daemon/origination.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/daemon/origination.rs));
 each peer that had been sent it is then sent a withdrawal.
 
 ### Step 6: what does "advertised" prove?
 
 **Predict:** originate the target again, but *without* the community. Will
-pathvectord say it advertised the route? Will the router have it?
+ironbgpd say it advertised the route? Will the router have it?
 
 ```sh
-pathvector route originate 203.0.113.10/32 --next-hop 198.51.100.2
-pathvector peer list
+ironbgp route originate 203.0.113.10/32 --next-hop 198.51.100.2
+ironbgp peer list
 docker exec clab-pv-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
 docker exec clab-pv-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2" | grep "Inbound filtered"
-pathvector route withdraw 203.0.113.10/32
+ironbgp route withdraw 203.0.113.10/32
 ```
 
-**What you should see:** `ADV 1` in `pathvector peer list`, but `% Network
+**What you should see:** `ADV 1` in `ironbgp peer list`, but `% Network
 not in table` at the router, and `Inbound filtered: 1`. The router received
-the route, so pathvectord did send it, and the router's import policy threw
-it away. (`ADV` on its own only says the route is in pathvectord's outbox for
+the route, so ironbgpd did send it, and the router's import policy threw
+it away. (`ADV` on its own only says the route is in ironbgpd's outbox for
 that peer, the Adj-RIB-Out (`fn sync_advertised` in
-[`crates/pathvectord/src/daemon/peer.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/peer.rs));
+[`crates/ironbgpd/src/daemon/peer.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/daemon/peer.rs));
 it can rise before the UPDATE is handed to the session. `Inbound filtered`
 is what proves it arrived.) The
 sender's view alone would have told you the block worked.
@@ -220,7 +220,7 @@ sender's view alone would have told you the block worked.
 ## What it teaches
 
 - Originating a route is a management request; what happens to it at the
-  router is decided by the router's policy, not by pathvectord.
+  router is decided by the router's policy, not by ironbgpd.
 - A route has to reach three places at the router (BGP table, routing table,
   kernel) before it affects traffic. Check the one that matters for your
   question: here, the kernel and the pings.
@@ -234,6 +234,6 @@ Make sure nothing is left originated, then destroy the lab unless you are
 going on to Lab 3 (which redeploys with a different configuration anyway):
 
 ```sh
-pathvector route list-originated
+ironbgp route list-originated
 containerlab destroy -t topology.clab.yml --cleanup
 ```

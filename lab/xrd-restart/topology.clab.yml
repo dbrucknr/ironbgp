@@ -1,10 +1,10 @@
-# pathvectord restarts judged at Cisco XRd vRouter (issue #283). See README.md.
+# ironbgpd restarts judged at Cisco XRd vRouter (issue #283). See README.md.
 #
 # The xrd lab's router (../xrd), with Graceful Restart on, and one speaker.
 # XRd vRouter takes no veth as a data port, so the session runs over XR's
 # management interface, MgmtEth0/RP0/CPU0/0, as in ../xrd:
 #
-#   speaker 198.51.100.2  AS 64496  pathvectord, stopped and started by restart.py
+#   speaker 198.51.100.2  AS 64496  ironbgpd, stopped and started by restart.py
 #   router  198.51.100.10 AS 64497  XRd vRouter, Graceful Restart helper
 #
 # XRd is licensed by Cisco and is not redistributable. There is no default
@@ -27,13 +27,13 @@ topology:
   nodes:
     speaker:
       kind: linux
-      image: ${PV_LAB_SPEAKER_IMAGE:=pathvector-e2e:latest}
+      image: ${PV_LAB_SPEAKER_IMAGE:=ironbgp-e2e:latest}
       mgmt-ipv4: 198.51.100.2
-      entrypoint: pathvectord /lab/pathvectord.toml
+      entrypoint: ironbgpd /lab/pathvectord.toml
       binds:
         - ${PV_XRD_RESTART_STATE:=/tmp/pv-xrd-restart}/speaker:/lab
       env:
-        RUST_LOG: ${PV_LAB_RUST_LOG:=pathvectord=info,pathvector_session=info}
+        RUST_LOG: ${PV_LAB_RUST_LOG:=ironbgpd=info,ironbgp_session=info}
 
     router:
       kind: cisco_xrd

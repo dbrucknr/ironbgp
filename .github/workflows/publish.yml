@@ -1,6 +1,6 @@
 name: Publish
 
-# Pushes a pathvectord image to GHCR on every merge to main and on semver tags.
+# Pushes an ironbgpd image to GHCR on every merge to main and on semver tags.
 #
 # Tags produced:
 #   ghcr.io/dbrucknr/pathvector:latest        — every main push
@@ -32,7 +32,7 @@ env:
 
 jobs:
   publish:
-    name: Build & push pathvectord
+    name: Build & push ironbgpd
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -61,28 +61,28 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=sha,prefix=sha-,format=short
           labels: |
-            org.opencontainers.image.title=pathvectord
+            org.opencontainers.image.title=ironbgpd
             org.opencontainers.image.description=BGP daemon — pathvector project (alpha)
             org.opencontainers.image.licenses=MIT
 
       # Reuse the Dockerfile that the e2e job already validates, but swap in a
       # --release build so the published image has optimised code. This file
-      # also has mock-* stages used only by e2e; target: pathvectord pins
+      # also has mock-* stages used only by e2e; target: ironbgpd pins
       # this build to the real daemon image regardless of how those stages
       # are ordered or renamed in the future.
       - name: Build and push
         uses: docker/build-push-action@v7
         with:
           context: .
-          file: tools/pathvector-e2e/Dockerfile.pathvectord
-          target: pathvectord
+          file: tools/ironbgp-e2e/Dockerfile.ironbgpd
+          target: ironbgpd
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             CARGO_PROFILE=release
-          cache-from: type=gha,scope=publish-pathvectord
-          cache-to: type=gha,mode=max,scope=publish-pathvectord
+          cache-from: type=gha,scope=publish-ironbgpd
+          cache-to: type=gha,mode=max,scope=publish-ironbgpd
           platforms: linux/amd64
 
   # ── Binary releases ──────────────────────────────────────────────────────────
@@ -161,34 +161,34 @@ jobs:
         if: matrix.os == 'macos-latest'
         run: brew install protobuf
 
-      # ── Build pathvectord (Linux targets only) ────────────────────────────────
-      - name: Build pathvectord
+      # ── Build ironbgpd (Linux targets only) ────────────────────────────────
+      - name: Build ironbgpd
         if: matrix.daemon
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
         run: |
           if [ "${{ matrix.use_cross }}" = "true" ]; then
-            cross build --release --target ${{ matrix.target }} -p pathvectord
+            cross build --release --target ${{ matrix.target }} -p ironbgpd
           else
-            cargo build --release --target ${{ matrix.target }} -p pathvectord
+            cargo build --release --target ${{ matrix.target }} -p ironbgpd
           fi
 
-      # ── Build pathvector CLI (all targets) ───────────────────────────────────
-      - name: Build pathvector CLI
+      # ── Build ironbgp CLI (all targets) ───────────────────────────────────
+      - name: Build ironbgp CLI
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
         run: |
           if [ "${{ matrix.use_cross }}" = "true" ]; then
-            cross build --release --target ${{ matrix.target }} -p pathvector
+            cross build --release --target ${{ matrix.target }} -p ironbgp
           else
-            cargo build --release --target ${{ matrix.target }} -p pathvector
+            cargo build --release --target ${{ matrix.target }} -p ironbgp
           fi
 
       # ── Package into .tar.gz archives ────────────────────────────────────────
       # Naming convention: {binary}-{tag}-{target}.tar.gz
       # Each archive contains a single binary at the top level so the install UX is:
-      #   tar xz pathvectord-v0.1.0-x86_64-unknown-linux-musl.tar.gz
-      #   sudo mv pathvectord /usr/local/bin/
+      #   tar xz ironbgpd-v0.1.0-x86_64-unknown-linux-musl.tar.gz
+      #   sudo mv ironbgpd /usr/local/bin/
       - name: Package
         shell: bash
         run: |
@@ -197,22 +197,22 @@ jobs:
           BIN_DIR="target/${TARGET}/release"
 
           if [ "${{ matrix.daemon }}" = "true" ]; then
-            tar -czf "pathvectord-${TAG}-${TARGET}.tar.gz" -C "${BIN_DIR}" pathvectord
+            tar -czf "ironbgpd-${TAG}-${TARGET}.tar.gz" -C "${BIN_DIR}" ironbgpd
           fi
-          tar -czf "pathvector-${TAG}-${TARGET}.tar.gz" -C "${BIN_DIR}" pathvector
+          tar -czf "ironbgp-${TAG}-${TARGET}.tar.gz" -C "${BIN_DIR}" ironbgp
 
       # ── Upload to GitHub Release ──────────────────────────────────────────────
       # softprops/action-gh-release creates the release if it doesn't exist and
       # appends files — concurrent matrix jobs all upload to the same release safely.
-      - name: Upload pathvectord binary
+      - name: Upload ironbgpd binary
         if: matrix.daemon
         uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
-          files: pathvectord-${{ github.ref_name }}-${{ matrix.target }}.tar.gz
+          files: ironbgpd-${{ github.ref_name }}-${{ matrix.target }}.tar.gz
 
-      - name: Upload pathvector CLI binary
+      - name: Upload ironbgp CLI binary
         uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
-          files: pathvector-${{ github.ref_name }}-${{ matrix.target }}.tar.gz
+          files: ironbgp-${{ github.ref_name }}-${{ matrix.target }}.tar.gz

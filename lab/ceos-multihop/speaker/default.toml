@@ -1,4 +1,4 @@
-# pathvectord in the ceos-multihop lab, case `default` (a negative control):
+# ironbgpd in the ceos-multihop lab, case `default` (a negative control):
 # `multihop.toml` without `ebgp_multihop`. An eBGP session sends at TTL 1 by
 # default (ADR-065), so its packets die at `mid` and the session must not
 # come up, though the router is set for multihop.

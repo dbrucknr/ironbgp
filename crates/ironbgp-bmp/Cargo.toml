@@ -1,0 +1,27 @@
+[package]
+name = "ironbgp-bmp"
+version = "0.1.0"
+description = "BGP Monitoring Protocol (BMP) receiver: RFC 7854 Route Monitoring, Stats Reports, Peer Up/Down"
+readme = "README.md"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+categories.workspace = true
+keywords.workspace = true
+
+[dependencies]
+ironbgp-types   = { workspace = true }
+ironbgp-rib     = { workspace = true }
+ironbgp-session = { workspace = true }
+bytes      = { workspace = true }
+futures    = { workspace = true }
+tokio      = { workspace = true }
+tokio-util = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util"] }
+
+[lints]
+workspace = true

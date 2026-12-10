@@ -11,13 +11,13 @@ crate anywhere else (DECISIONS.md ADR-060).
 
 | I want to add… | Edit these crates |
 |---|---|
-| A new path attribute (AS4_PATH, BGPsec, etc.) | `pathvector-types` → `pathvector-session` (codec) → `pathvector-rib` (RIB storage) → `pathvectord` (UPDATE handling) |
-| A new gRPC RPC | `proto/pathvector/v1/management.proto` → `crates/pathvectord/src/grpc.rs` → classify it as read or write in `crates/pathvectord/src/management/access.rs` → `crates/pathvector-client/src/client_trait.rs` → `crates/pathvector/src/` (CLI command) |
-| A new policy condition or action | `crates/pathvector-policy/src/` → update `pathvectord` if the daemon needs to apply it |
-| A new BGP message type or capability | `crates/pathvector-session/src/codec/` |
-| A new Linux kernel integration (FIB, syscall) | `crates/pathvector-sys/src/` → `crates/pathvectord/src/daemon.rs` |
-| A new CLI subcommand | `crates/pathvector/src/` (uses `DaemonClient` trait; add mock test in same file) |
-| A new daemon config field | `crates/pathvectord/src/config.rs` → `crates/pathvectord/README.md` (document it) |
+| A new path attribute (AS4_PATH, BGPsec, etc.) | `ironbgp-types` → `ironbgp-session` (codec) → `ironbgp-rib` (RIB storage) → `ironbgpd` (UPDATE handling) |
+| A new gRPC RPC | `proto/pathvector/v1/management.proto` → `crates/ironbgpd/src/grpc.rs` → classify it as read or write in `crates/ironbgpd/src/management/access.rs` → `crates/ironbgp-client/src/client_trait.rs` → `crates/ironbgp/src/` (CLI command) |
+| A new policy condition or action | `crates/ironbgp-policy/src/` → update `ironbgpd` if the daemon needs to apply it |
+| A new BGP message type or capability | `crates/ironbgp-session/src/codec/` |
+| A new Linux kernel integration (FIB, syscall) | `crates/ironbgp-sys/src/` → `crates/ironbgpd/src/daemon.rs` |
+| A new CLI subcommand | `crates/ironbgp/src/` (uses `DaemonClient` trait; add mock test in same file) |
+| A new daemon config field | `crates/ironbgpd/src/config.rs` → `crates/ironbgpd/README.md` (document it) |
 
 ---
 
@@ -56,13 +56,13 @@ just lint-linux  # Run clippy inside a Linux/amd64 container (see below)
 
 ```
 just check-test-bins   # cargo metadata + jq — no compilation, seconds
-cargo nextest run --workspace --exclude pathvector-e2e
-cargo test --workspace --exclude pathvector-e2e --doc
-cargo clippy --workspace --exclude pathvector-e2e --all-targets -- -D warnings
+cargo nextest run --workspace --exclude ironbgp-e2e
+cargo test --workspace --exclude ironbgp-e2e --doc
+cargo clippy --workspace --exclude ironbgp-e2e --all-targets -- -D warnings
 cargo fmt --check
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
-CARGO_TARGET_DIR=target/msrv rustup run 1.88 cargo nextest run --workspace --exclude pathvector-e2e
-CARGO_TARGET_DIR=target/msrv rustup run 1.88 cargo test --workspace --exclude pathvector-e2e --doc
+CARGO_TARGET_DIR=target/msrv rustup run 1.88 cargo nextest run --workspace --exclude ironbgp-e2e
+CARGO_TARGET_DIR=target/msrv rustup run 1.88 cargo test --workspace --exclude ironbgp-e2e --doc
 ```
 
 This catches the vast majority of issues before pushing. Run it before every
@@ -77,7 +77,7 @@ hung `cargo nextest run` indefinitely with no error output.
 
 **GitHub Actions uses `mold` as the linker; local dev doesn't.** The `Test`/
 `Lint`/`MSRV` jobs and the e2e job's three Rust-compiling Docker images
-(`pathvectord`, `mock_rtr_server`, `mock_bgp_peer`) set `RUSTFLAGS=-C
+(`ironbgpd`, `mock_rtr_server`, `mock_bgp_peer`) set `RUSTFLAGS=-C
 link-arg=-fuse-ld=mold` and install `mold` via apt — Linux-only, and only
 inside CI/those Dockerfiles. There's no committed `.cargo/config.toml`, so
 this has zero effect on `just ci` or any other local build regardless of
@@ -123,7 +123,7 @@ option would be dropping them, and we're not doing that.
 
 **`just e2e` runs at `--test-threads 8` locally**, higher than CI's `4`,
 because each e2e test already allocates its own isolated Docker bridge
-network and host ports (see `tools/pathvector-e2e/src/lib.rs`), so concurrent runs
+network and host ports (see `tools/ironbgp-e2e/src/lib.rs`), so concurrent runs
 are safe by construction — the number is a hardware-appropriate guess, not a
 correctness requirement. Lower it if Docker Desktop's resource limits make
 local e2e runs flaky.
@@ -142,8 +142,8 @@ compiles and any lint violations become CI failures.
 ### When this bites you
 
 Any time you touch:
-- `crates/pathvector-sys/src/tcp/linux.rs` and `crates/pathvector-sys/tests/tcp_md5_loopback.rs` — the Linux `TCP_MD5SIG` adapter and its live tests
-- `crates/pathvector-sys/src/fib/linux.rs` — the netlink FIB backend
+- `crates/ironbgp-sys/src/tcp/linux.rs` and `crates/ironbgp-sys/tests/tcp_md5_loopback.rs` — the Linux `TCP_MD5SIG` adapter and its live tests
+- `crates/ironbgp-sys/src/fib/linux.rs` — the netlink FIB backend
 - Any new `#[cfg(target_os = "linux")]` code you add
 
 ### How to catch it before pushing
@@ -152,12 +152,12 @@ Any time you touch:
 just lint-linux
 ```
 
-This runs `cargo clippy --workspace --exclude pathvector-e2e --all-targets -- -D warnings` inside a
+This runs `cargo clippy --workspace --exclude ironbgp-e2e --all-targets -- -D warnings` inside a
 `rust:1.88-slim` (the MSRV) Docker container pinned to `linux/amd64`. CI lints
-with a newer pinned toolchain, so code must pass both. `pathvector-e2e` is excluded here for the same reason it's excluded
+with a newer pinned toolchain, so code must pass both. `ironbgp-e2e` is excluded here for the same reason it's excluded
 from `just test`/`just msrv`: it pulls in `testcontainers`, a heavy
 compile-time dependency, for no benefit in this recipe. It's still linted —
-`just e2e` runs `cargo clippy -p pathvector-e2e` before the test suite,
+`just e2e` runs `cargo clippy -p ironbgp-e2e` before the test suite,
 where the Docker/compile cost is already being paid.
 
 **First run is slow.** On an M2 Mac, the initial compile takes 15–30 minutes:
@@ -192,7 +192,7 @@ These are the ones that have bitten us. All are in pedantic and invisible on mac
 
 ## End-to-end tests
 
-The e2e suite runs `pathvectord` and GoBGP as Docker containers. See
+The e2e suite runs `ironbgpd` and GoBGP as Docker containers. See
 [TESTING.md](TESTING.md) for full details.
 
 ```sh
@@ -200,23 +200,23 @@ just e2e          # Build both images and run all 41 e2e tests
 just e2e-images   # Build images only (skips tests)
 ```
 
-**After changing `pathvectord` source, always rebuild the image before running
+**After changing `ironbgpd` source, always rebuild the image before running
 e2e tests.** `just e2e` does this automatically. Running `cargo test -p
-pathvector-e2e` directly against a stale image is the most common source of
+ironbgp-e2e` directly against a stale image is the most common source of
 confusing e2e failures — the old binary silently ignores new TOML fields added
 with `#[serde(default)]`.
 
-**If a test topology has pathvectord re-advertise a route between two GoBGP
+**If a test topology has ironbgpd re-advertise a route between two GoBGP
 (or BIRD/FRR) peers, give them distinct ASes.** Reusing one peer's AS for
-another looks harmless — pathvectord only cares about peer IP, not AS — but
+another looks harmless — ironbgpd only cares about peer IP, not AS — but
 the *receiving* peer runs its own independent BGP implementation with its own
-AS_PATH loop-prevention (RFC 4271 §9.1.2): once pathvectord prepends its own
+AS_PATH loop-prevention (RFC 4271 §9.1.2): once ironbgpd prepends its own
 AS and re-advertises, the AS_PATH already contains the originating peer's AS.
 If the receiving peer happens to share that same AS, it silently discards the
 route as a routing loop. This looks exactly like an export-policy bug from
-pathvectord's side (the route is correctly queued and sent) and cost real
+ironbgpd's side (the route is correctly queued and sent) and cost real
 debugging time in `GrIpv6ObserverHarness`
-(`tools/pathvector-e2e/src/lib.rs`) before the cause was found — give every peer in
+(`tools/ironbgp-e2e/src/lib.rs`) before the cause was found — give every peer in
 a multi-peer topology its own AS unless the test specifically needs to share
 one.
 

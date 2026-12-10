@@ -48,16 +48,16 @@ jobs:
       # (product or tooling), or the coverage badge silently counts it: every
       # crate must live under crates/ (shipped) or tools/ (tooling).
       - run: ./scripts/check-codecov-paths.py
-      # pathvector-e2e requires pre-built Docker images and runs in its own job.
+      # ironbgp-e2e requires pre-built Docker images and runs in its own job.
       # nextest doesn't support doctests, so those run as a separate step.
-      - run: cargo nextest run --workspace --exclude pathvector-e2e
-      - run: cargo test --workspace --exclude pathvector-e2e --doc
+      - run: cargo nextest run --workspace --exclude ironbgp-e2e
+      - run: cargo test --workspace --exclude ironbgp-e2e --doc
       # Live-kernel FIB tests (issue #56). They add and delete real routes, so
       # they run as root inside a throwaway network namespace, never in the
       # runner's own. Only the test binary runs under sudo, not cargo.
       - name: Kernel FIB tests (network namespace)
         run: |
-          bin=$(cargo test -p pathvector-sys --test kernel_fib_netns --no-run --message-format=json \
+          bin=$(cargo test -p ironbgp-sys --test kernel_fib_netns --no-run --message-format=json \
             | jq -r 'select(.target.name == "kernel_fib_netns" and .executable != null) | .executable')
           sudo unshare --net -- "$bin" --ignored
 
@@ -80,17 +80,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install protoc and mold
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler mold
-      # pathvector-e2e is excluded here (matching the test/msrv jobs) since it
+      # ironbgp-e2e is excluded here (matching the test/msrv jobs) since it
       # pulls in testcontainers for no benefit -- it's linted in the e2e job
       # instead, where the Docker/compile cost is already being paid.
-      - run: cargo clippy --workspace --exclude pathvector-e2e --all-targets -- -D warnings -A clippy::similar_names
+      - run: cargo clippy --workspace --exclude ironbgp-e2e --all-targets -- -D warnings -A clippy::similar_names
       - run: cargo fmt --check
-      # pathvector-fuzz is outside the workspace, so no PR job reads its
+      # ironbgp-fuzz is outside the workspace, so no PR job reads its
       # lockfile, and the fuzz job (main only) rewrites it silently. Fail here
       # when it no longer matches the manifests (issue #193). Dependency
       # resolution only, no compilation.
       - name: Fuzz lockfile is current
-        run: cargo metadata --locked --format-version 1 --manifest-path tools/pathvector-fuzz/Cargo.toml > /dev/null
+        run: cargo metadata --locked --format-version 1 --manifest-path tools/ironbgp-fuzz/Cargo.toml > /dev/null
 
   # ── MSRV ────────────────────────────────────────────────────────────────────
   msrv:
@@ -109,10 +109,10 @@ jobs:
       - name: Install protoc and mold
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler mold
       - uses: taiki-e/install-action@cargo-nextest
-      # pathvector-e2e requires pre-built Docker images and runs in its own job.
+      # ironbgp-e2e requires pre-built Docker images and runs in its own job.
       # nextest doesn't support doctests, so those run as a separate step.
-      - run: cargo nextest run --workspace --exclude pathvector-e2e
-      - run: cargo test --workspace --exclude pathvector-e2e --doc
+      - run: cargo nextest run --workspace --exclude ironbgp-e2e
+      - run: cargo test --workspace --exclude ironbgp-e2e --doc
 
   # ── Docs ────────────────────────────────────────────────────────────────────
   docs:
@@ -154,12 +154,12 @@ jobs:
 
   # ── End-to-end ──────────────────────────────────────────────────────────────
   #
-  # Runs both gobgpd and pathvectord as Docker containers on a per-test bridge
-  # network.  BGP peering is container-to-container; only pathvectord's gRPC
+  # Runs both gobgpd and ironbgpd as Docker containers on a per-test bridge
+  # network.  BGP peering is container-to-container; only ironbgpd's gRPC
   # port is mapped to the host.  ubuntu-latest runners have Docker pre-installed.
   #
   # Docker layer caching via type=gha keeps the GoBGP image build near-instant
-  # on repeat runs (the binary is a fixed download).  The pathvectord image
+  # on repeat runs (the binary is a fixed download).  The ironbgpd image
   # caches its Rust dependency layer separately from the source layer so only
   # the final compile step is invalidated when source changes.
   e2e:
@@ -170,7 +170,7 @@ jobs:
     # re-sync pushes cheap.
     runs-on: ubuntu-latest
     # 30, not 20: a change to Cargo.lock invalidates the cached dependency
-    # layer of the pathvectord image, which then builds in ~11.5 min instead
+    # layer of the ironbgpd image, which then builds in ~11.5 min instead
     # of ~6, and the job (tests ~5.5 min, setup and post steps ~3) ran past
     # 20 (#326).
     timeout-minutes: 30
@@ -199,7 +199,7 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
-          file: tools/pathvector-e2e/Dockerfile
+          file: tools/ironbgp-e2e/Dockerfile
           load: true
           tags: pathvector-gobgpd-test:latest
           build-args: |
@@ -208,19 +208,19 @@ jobs:
           cache-from: type=gha,scope=gobgpd
           cache-to: type=gha,mode=max,scope=gobgpd
 
-      # pathvectord and the three mock-* images below all share one builder
-      # stage in Dockerfile.pathvectord (compiles all four binaries in a
+      # ironbgpd and the three mock-* images below all share one builder
+      # stage in Dockerfile.ironbgpd (compiles all four binaries in a
       # single `cargo build`), so they use the same cache scope — building
       # this one first means the mock-* builds reuse its compiled layers
       # almost for free instead of each recompiling the ~15-crate workspace.
-      - name: Build pathvectord image
+      - name: Build ironbgpd image
         uses: docker/build-push-action@v7
         with:
           context: .
-          file: tools/pathvector-e2e/Dockerfile.pathvectord
-          target: pathvectord
+          file: tools/ironbgp-e2e/Dockerfile.ironbgpd
+          target: ironbgpd
           load: true
-          tags: pathvector-e2e:latest
+          tags: ironbgp-e2e:latest
           cache-from: type=gha,scope=e2e-rust
           cache-to: type=gha,mode=max,scope=e2e-rust
 
@@ -228,7 +228,7 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
-          file: tools/pathvector-e2e/Dockerfile.bird
+          file: tools/ironbgp-e2e/Dockerfile.bird
           load: true
           tags: pathvector-bird-test:latest
           cache-from: type=gha,scope=bird
@@ -238,7 +238,7 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
-          file: tools/pathvector-e2e/Dockerfile.frr
+          file: tools/ironbgp-e2e/Dockerfile.frr
           load: true
           tags: pathvector-frr-test:latest
           cache-from: type=gha,scope=frr
@@ -248,7 +248,7 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
-          file: tools/pathvector-e2e/Dockerfile.pathvectord
+          file: tools/ironbgp-e2e/Dockerfile.ironbgpd
           target: mock-rtr
           load: true
           tags: pathvector-mock-rtr-test:latest
@@ -259,7 +259,7 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
-          file: tools/pathvector-e2e/Dockerfile.pathvectord
+          file: tools/ironbgp-e2e/Dockerfile.ironbgpd
           target: mock-bgp-peer
           load: true
           tags: pathvector-mock-bgp-peer-test:latest
@@ -270,7 +270,7 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
-          file: tools/pathvector-e2e/Dockerfile.pathvectord
+          file: tools/ironbgp-e2e/Dockerfile.ironbgpd
           target: mock-bgp-dialer
           load: true
           tags: pathvector-mock-bgp-dialer-test:latest
@@ -281,7 +281,7 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
-          file: tools/pathvector-e2e/Dockerfile.pathvectord
+          file: tools/ironbgp-e2e/Dockerfile.ironbgpd
           target: mock-bgp-fault-peer
           load: true
           tags: pathvector-mock-bgp-fault-peer-test:latest
@@ -292,7 +292,7 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
-          file: tools/pathvector-e2e/Dockerfile.pathvectord
+          file: tools/ironbgp-e2e/Dockerfile.ironbgpd
           target: mock-bgp-collision-peer
           load: true
           tags: pathvector-mock-bgp-collision-peer-test:latest
@@ -303,7 +303,7 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
-          file: tools/pathvector-e2e/Dockerfile.pathvectord
+          file: tools/ironbgp-e2e/Dockerfile.ironbgpd
           target: mock-bgp-gr-peer
           load: true
           tags: pathvector-mock-bgp-gr-peer-test:latest
@@ -314,7 +314,7 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
-          file: tools/pathvector-e2e/Dockerfile.pathvectord
+          file: tools/ironbgp-e2e/Dockerfile.ironbgpd
           target: mock-bgp-attr-peer
           load: true
           tags: pathvector-mock-bgp-attr-peer-test:latest
@@ -325,18 +325,18 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
-          file: tools/pathvector-e2e/Dockerfile.pathvectord
+          file: tools/ironbgp-e2e/Dockerfile.ironbgpd
           target: mock-bgp-as4path-peer
           load: true
           tags: pathvector-mock-bgp-as4path-peer-test:latest
           cache-from: type=gha,scope=e2e-rust
           cache-to: type=gha,mode=max,scope=e2e-rust
 
-      - name: Lint pathvector-e2e
-        run: cargo clippy -p pathvector-e2e --all-targets -- -D warnings
+      - name: Lint ironbgp-e2e
+        run: cargo clippy -p ironbgp-e2e --all-targets -- -D warnings
 
       - name: Run e2e tests
-        run: cargo nextest run -p pathvector-e2e --test-threads 4
+        run: cargo nextest run -p ironbgp-e2e --test-threads 4
 
   # ── Fuzz ────────────────────────────────────────────────────────────────────
   fuzz:
@@ -358,7 +358,7 @@ jobs:
       - name: Install just
         uses: extractions/setup-just@v2
 
-      # The client_convert target builds pathvector-client, whose build
+      # The client_convert target builds ironbgp-client, whose build
       # script compiles the management proto.
       - name: Install protoc
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
@@ -375,7 +375,7 @@ jobs:
       - name: Cache fuzz corpus
         uses: actions/cache@v4
         with:
-          path: tools/pathvector-fuzz/corpus
+          path: tools/ironbgp-fuzz/corpus
           key: fuzz-corpus-${{ github.run_id }}
           restore-keys: |
             fuzz-corpus-
@@ -389,7 +389,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: fuzz-crashes
-          path: tools/pathvector-fuzz/artifacts/
+          path: tools/ironbgp-fuzz/artifacts/
           if-no-files-found: ignore
 
   coverage:
@@ -405,7 +405,7 @@ jobs:
       - name: Install protoc
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - name: Generate coverage report
-        run: cargo llvm-cov --workspace --exclude pathvector-e2e --exclude pathvector-stress --exclude pathvector-mrt --lcov --output-path lcov.info
+        run: cargo llvm-cov --workspace --exclude ironbgp-e2e --exclude ironbgp-stress --exclude ironbgp-mrt --lcov --output-path lcov.info
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v5
         with:

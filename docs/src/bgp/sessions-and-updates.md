@@ -130,16 +130,16 @@ passed on; "optional non-transitive" ones are dropped.
 - Peers are configured under `[[peers]]` (`address`, `remote_as`, `port`); the
   daemon's own AS, identifier and proposed hold time are `local_as`, `bgp_id`
   and `hold_time` (default 90) under `[daemon]`. See
-  [crates/pathvectord/README.md, Configuration](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/README.md#configuration).
-- `pathvector peer list` shows each peer's FSM state; `pathvector watch peers`
-  streams changes. `pathvectord check` refuses a `hold_time` of 1 or 2.
-- After a session ends or fails, pathvectord waits `idle_hold_time` (default
+  [crates/ironbgpd/README.md, Configuration](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#configuration).
+- `ironbgp peer list` shows each peer's FSM state; `ironbgp watch peers`
+  streams changes. `ironbgpd check` refuses a `hold_time` of 1 or 2.
+- After a session ends or fails, ironbgpd waits `idle_hold_time` (default
   1 s, growing up to `max_idle_hold_time`) before trying again.
 - On an eBGP session with no policy configured, nothing is accepted or sent:
   `import_default` and `export_default` default to `reject` for eBGP and
   `accept` for iBGP (RFC 8212, below).
 - Which clauses are implemented, and the tests that prove them, are in the
-  [pathvector-session compliance table](../gen/rfc/pathvector-session.md).
+  [ironbgp-session compliance table](../gen/rfc/ironbgp-session.md).
 
 ## The precise rules
 
@@ -246,7 +246,7 @@ peer "MUST be ignored" (same exception).
 speaker SHOULD use the IP address of the interface that the speaker uses to
 establish the BGP connection to peer X". Also: "A route originated by a BGP
 speaker SHALL NOT be advertised to a peer using an address of that peer as
-NEXT_HOP." pathvectord's handling of the next hop of routes it originates is
+NEXT_HOP." ironbgpd's handling of the next hop of routes it originates is
 ADR-018 in [DECISIONS.md](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-018--originated-routes-ebgp-next-hop-rewriting-stays-the-default-preservation-is-explicit).
 
 ### Other address families: RFC 4760
@@ -281,7 +281,7 @@ amends RFC 4271 §6.3:
 
 RFC 4760 §7 says an incorrect MP_REACH_NLRI or MP_UNREACH_NLRI requires deleting
 that family's routes from the neighbour, and the speaker "MAY terminate the BGP
-session". pathvectord resets the session in that case: ADR-030 in
+session". ironbgpd resets the session in that case: ADR-030 in
 [DECISIONS.md](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-030--an-incorrect-multiprotocol-attribute-resets-the-session).
 An unrecognised *well-known* attribute is not amended by RFC 7606 and remains a
 session reset under RFC 4271 §6.3.

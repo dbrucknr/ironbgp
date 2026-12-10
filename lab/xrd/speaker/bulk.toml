@@ -1,4 +1,4 @@
-# pathvectord `bulk` in the xrd lab: originates the full table, and urgent
+# ironbgpd `bulk` in the xrd lab: originates the full table, and urgent
 # blocks on the same session. Lab values only: RFC 5398 AS numbers, RFC 5737
 # addresses. The router is on the same network (XR's management interface),
 # so the session is single-hop.

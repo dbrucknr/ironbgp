@@ -1,4 +1,4 @@
-# pathvectord against Cisco XRd vRouter (issue #287). See README.md.
+# ironbgpd against Cisco XRd vRouter (issue #287). See README.md.
 #
 # XRd vRouter takes its data-plane ports only as PCI devices bound to
 # vfio-pci or uio (it refuses `linux:` interfaces), so a veth link from
@@ -9,9 +9,9 @@
 # management network, addressed from RFC 5737's 198.51.100.0/24, and the
 # speakers are directly connected to the router (no ebgp_multihop):
 #
-#   bulk   198.51.100.2  AS 64496  pathvectord: the full table, and urgent
+#   bulk   198.51.100.2  AS 64496  ironbgpd: the full table, and urgent
 #                                  blocks on the same session
-#   urgent 198.51.100.3  AS 64496  pathvectord: urgent blocks only, on a
+#   urgent 198.51.100.3  AS 64496  ironbgpd: urgent blocks only, on a
 #                                  second, separate session
 #   router 198.51.100.10 AS 64497  XRd vRouter
 #   bulkmon, urgentmon             procmon.py in each speaker's netns
@@ -35,23 +35,23 @@ topology:
   nodes:
     bulk:
       kind: linux
-      image: ${PV_LAB_SPEAKER_IMAGE:=pathvector-e2e:latest}
+      image: ${PV_LAB_SPEAKER_IMAGE:=ironbgp-e2e:latest}
       mgmt-ipv4: 198.51.100.2
-      entrypoint: pathvectord /lab/pathvectord.toml
+      entrypoint: ironbgpd /lab/pathvectord.toml
       binds:
         - speaker/bulk.toml:/lab/pathvectord.toml:ro
       env:
-        RUST_LOG: ${PV_LAB_RUST_LOG:=pathvectord=info,pathvector_session=info}
+        RUST_LOG: ${PV_LAB_RUST_LOG:=ironbgpd=info,ironbgp_session=info}
 
     urgent:
       kind: linux
-      image: ${PV_LAB_SPEAKER_IMAGE:=pathvector-e2e:latest}
+      image: ${PV_LAB_SPEAKER_IMAGE:=ironbgp-e2e:latest}
       mgmt-ipv4: 198.51.100.3
-      entrypoint: pathvectord /lab/pathvectord.toml
+      entrypoint: ironbgpd /lab/pathvectord.toml
       binds:
         - speaker/urgent.toml:/lab/pathvectord.toml:ro
       env:
-        RUST_LOG: ${PV_LAB_RUST_LOG:=pathvectord=info,pathvector_session=info}
+        RUST_LOG: ${PV_LAB_RUST_LOG:=ironbgpd=info,ironbgp_session=info}
 
     router:
       kind: cisco_xrd
@@ -79,7 +79,7 @@ topology:
       kind: linux
       image: ${PV_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}
       network-mode: container:bulk
-      cmd: python3 /lab/procmon.py --port 9101 --bgp-port 179 --comm pathvectord
+      cmd: python3 /lab/procmon.py --port 9101 --bgp-port 179 --comm ironbgpd
       binds:
         - ../observe/hosts/procmon.py:/lab/procmon.py:ro
         - /proc:/host/proc:ro
@@ -88,7 +88,7 @@ topology:
       kind: linux
       image: ${PV_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}
       network-mode: container:urgent
-      cmd: python3 /lab/procmon.py --port 9101 --bgp-port 179 --comm pathvectord
+      cmd: python3 /lab/procmon.py --port 9101 --bgp-port 179 --comm ironbgpd
       binds:
         - ../observe/hosts/procmon.py:/lab/procmon.py:ro
         - /proc:/host/proc:ro

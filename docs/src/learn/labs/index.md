@@ -6,13 +6,13 @@
 
 **TL;DR**
 
-1. Six small labs, each built on the containerlab lab in `lab/frr-block`: pathvectord and one FRR router.
+1. Six small labs, each built on the containerlab lab in `lab/frr-block`: ironbgpd and one FRR router.
 2. They climb from "watch a session come up" to back-pressure and failure drills.
 3. Each one: predict what will happen, run the command, compare.
 
 **What you'll be able to do after this**
 
-- Bring up pathvectord next to a real router and read what each side reports.
+- Bring up ironbgpd next to a real router and read what each side reports.
 - Cause the events the course chapters describe (a withdrawal, a restart, a
   slow link, a dead link) and recognise them from the outside.
 - Tear the lab down cleanly.
@@ -28,7 +28,7 @@ in any order once you have done Lab 1.
 
 | Lab | What you do | Course chapters it exercises |
 |---|---|---|
-| [1. Hello BGP](01-hello-bgp.md) | Bring up pathvectord and one FRR router; watch the session come up and one route appear | [1](../01-bgp.md), [2](../02-session.md) |
+| [1. Hello BGP](01-hello-bgp.md) | Bring up ironbgpd and one FRR router; watch the session come up and one route appear | [1](../01-bgp.md), [2](../02-session.md) |
 | [2. Originate and withdraw](02-originate-withdraw.md) | Announce and withdraw a route through the CLI or API; watch the router's table change | [5](../05-outbound.md), [6](../06-api-origination.md) |
 | [3. Restarts](03-restarts.md) | Stop with `withdraw`, with `retain`, and with SIGKILL; watch stale routes, End-of-RIB and exit codes | [7](../07-restart.md) |
 | [4. Back-pressure](04-back-pressure.md) | Slow the link with `tc netem`; watch the flow-model metrics | [8](../08-limits.md), [9](../09-observe.md) |
@@ -59,5 +59,5 @@ extra.
 ## Public-safe values
 
 Every address and AS number in the labs is reserved for documentation
-(RFC 5737, RFC 3849, RFC 5398): pathvectord is AS 64496 and the router is
+(RFC 5737, RFC 3849, RFC 5398): ironbgpd is AS 64496 and the router is
 AS 64497. Nothing here can clash with a real network.

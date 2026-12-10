@@ -1,4 +1,4 @@
-# pathvectord in the ceos-multihop lab, case `half`: the control for the
+# ironbgpd in the ceos-multihop lab, case `half`: the control for the
 # runner's per-family judgment. Multihop for the IPv4 peer only; the IPv6 peer
 # keeps the eBGP default (TTL 1), which dies at `mid`. The router must report
 # IPv4 Established and IPv6 never: a runner that only checked "both

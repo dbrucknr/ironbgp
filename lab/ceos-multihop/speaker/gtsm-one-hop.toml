@@ -1,4 +1,4 @@
-# pathvectord in the ceos-multihop lab, case `gtsm-one-hop` (a negative
+# ironbgpd in the ceos-multihop lab, case `gtsm-one-hop` (a negative
 # control): `gtsm.toml` with `ttl_security_hops = 1`. The speaker now accepts
 # only TTL 255, but the router's packets arrive at 254 after `mid`, so the
 # speaker's kernel drops them and the session must not come up.

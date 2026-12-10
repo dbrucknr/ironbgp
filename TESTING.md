@@ -11,20 +11,20 @@ contributors.
 
 ```
 New pure function with a correctness invariant that should hold
-for all inputs?                                 → proptest (pathvector-types, pathvector-policy, pathvector-rib)
+for all inputs?                                 → proptest (ironbgp-types, ironbgp-policy, ironbgp-rib)
 
-New codec encode/decode path (BGP messages)?    → fuzz target in tools/pathvector-fuzz/
-                                                  + unit test in pathvector-session
+New codec encode/decode path (BGP messages)?    → fuzz target in tools/ironbgp-fuzz/
+                                                  + unit test in ironbgp-session
 
 New CLI command output format?                  → snapshot test (ratatui TestBackend + insta)
 
-New gRPC handler or end-to-end behaviour?       → pathvector-e2e test (Docker + GoBGP)
+New gRPC handler or end-to-end behaviour?       → ironbgp-e2e test (Docker + GoBGP)
 
-New DaemonClient method or CLI command?         → unit test via MockDaemonClient in crates/pathvector/src/client_trait.rs
+New DaemonClient method or CLI command?         → unit test via MockDaemonClient in crates/ironbgp/src/client_trait.rs
                                                   (no network, no daemon — just inject mock)
 
 New Linux kernel integration?                   → unit test the validation layer cross-platform,
-                                                  Linux syscall test in pathvector-sys under
+                                                  Linux syscall test in ironbgp-sys under
                                                   #[cfg(target_os = "linux")]
 
 Everything else?                                → unit test in a #[cfg(test)] mod tests block
@@ -64,7 +64,7 @@ at internet scale. Testing in pathvector reflects that seriousness:
   stored golden snapshots. Any change to screen layout or text is caught immediately,
   and intentional changes are reviewed and accepted before they become the new baseline.
 - **Protocol behaviour is validated against real peers.** The Docker-based e2e suite
-  runs `pathvectord` and GoBGP as containers on an isolated bridge network and asserts
+  runs `ironbgpd` and GoBGP as containers on an isolated bridge network and asserts
   on the full session and route lifecycle.
 - **I/O is inverted out of business logic.** The `DaemonClient` trait separates gRPC
   I/O from command dispatch. Every CLI subcommand is unit-tested using `MockDaemonClient`
@@ -102,8 +102,8 @@ code it tests. Tests are named `test_{type}_{behaviour}`, e.g. `test_asn_is_priv
 `test_aspath_prepend_to_set_creates_new_segment`.
 
 ```sh
-cargo test -p pathvector-types
-cargo test -p pathvector-policy
+cargo test -p ironbgp-types
+cargo test -p ironbgp-policy
 cargo test                        # all crates in the workspace
 ```
 
@@ -119,7 +119,7 @@ looks like anything but a collision. In order of preference:
 1. Hand over a socket that is already bound, or have the code under test bind
    port 0 itself and ask it where it listens (`bind_bgp_listener(.., 0)`, then
    `local_addr()`).
-2. For the real binary, `Site::start` in `crates/pathvectord/tests/common/mod.rs`
+2. For the real binary, `Site::start` in `crates/ironbgpd/tests/common/mod.rs`
    chooses the management port itself, and with `choose_bgp_port`,
    `choose_metrics_port` or `choose_health_port` those too (`start_unattended`
    for a daemon the test does not call). When the daemon's log says it could not
@@ -138,7 +138,7 @@ refuses, a connection to a port that is bound and not listening (seen
 2026-12-02), so holding the socket there would not make it refuse.
 `harness.rs::a_closed_port_stays_closed` checks what each platform
 guarantees.
-`crates/pathvectord/tests/port_retry.rs` and
+`crates/ironbgpd/tests/port_retry.rs` and
 `a_port_taken_before_the_daemon_binds_it_is_replaced` prove the retries by
 offering ports that are held.
 
@@ -152,7 +152,7 @@ run as doc tests. The `#![doc = include_str!("../README.md")]` pattern in each c
 the same compilation check.
 
 Where a doc example requires a concrete route type that is not publicly exported (e.g.
-in `pathvector-policy`), the example is marked `ignore` with a comment explaining why.
+in `ironbgp-policy`), the example is marked `ignore` with a comment explaining why.
 
 ---
 
@@ -164,7 +164,7 @@ For behaviour that should hold across all possible inputs we use
 in `lib.rs`. Proptest generates 256 random cases per invariant by default, shrinking
 failing cases to the smallest reproducing input automatically.
 
-### `pathvector-types`
+### `ironbgp-types`
 
 | Invariant | Why it matters |
 |---|---|
@@ -190,7 +190,7 @@ failing cases to the smallest reproducing input automatically.
 | `LocalPref` ordering matches underlying `u32` | Best-path selection (higher wins) must sort correctly |
 | `Med` ordering matches underlying `u32` | Best-path selection (lower wins) must sort correctly |
 
-### `pathvector-session`
+### `ironbgp-session`
 
 | Invariant | Why it matters |
 |---|---|
@@ -198,7 +198,7 @@ failing cases to the smallest reproducing input automatically.
 | `prop_decode_never_panics` over arbitrary byte inputs | Codec must not panic regardless of peer input |
 | Out-of-range length fields produce errors, not panics | Malformed framing must be rejected cleanly |
 
-### `pathvector-policy`
+### `ironbgp-policy`
 
 | Invariant | Why it matters |
 |---|---|
@@ -219,7 +219,7 @@ failing cases to the smallest reproducing input automatically.
 | `prop_first_match_wins_accept_blocks_later_reject` | A matched Accept never passes to a later Reject term |
 | `prop_prefix_match_condition_v4_is_any_of_its_entries` / `_v6_` | The condition is the union of its entries, in any order |
 
-### `pathvector-rib`
+### `ironbgp-rib`
 
 | Invariant | Why it matters |
 |---|---|
@@ -239,9 +239,9 @@ failing cases to the smallest reproducing input automatically.
 | `AdjRibOut::insert` → `get` roundtrips exactly | Lossy insert sends a different UPDATE than export policy produced |
 | `AdjRibOut::withdraw` → `get` returns `None` | Stale entry suppresses the WITHDRAW the peer must receive |
 
-### `pathvector-sys`
+### `ironbgp-sys`
 
-`pathvector-sys` is the sole crate in the workspace permitted to write `unsafe` code. The
+`ironbgp-sys` is the sole crate in the workspace permitted to write `unsafe` code. The
 TCP MD5 unsafe lives in one place — `set_md5sig_v4` in `src/tcp/linux.rs` — making it easy
 to audit. The property tests cover the `TcpMd5Key` validation boundary, which is
 cross-platform (they pass on macOS and Linux alike).
@@ -255,7 +255,7 @@ cross-platform (they pass on macOS and Linux alike).
 
 The FIB snapshot mirrors kernel routes under their full Linux identity, not just
 their prefix, and uses negative routes (blackhole, unreachable, prohibit, throw) for
-reachability. The domain tests in `crates/pathvector-sys/src/fib/route/tests.rs` run on every
+reachability. The domain tests in `crates/ironbgp-sys/src/fib/route/tests.rs` run on every
 platform and compare the mirror against a model of the kernel's slot lists written
 directly from `fib_table_insert` / `fib_table_delete` and `fib6_add_rt2node` / `fib6_del`,
 and against a reference lookup written from the kernel's lookup rule:
@@ -271,7 +271,7 @@ and against a reference lookup written from the kernel's lookup rule:
 The netlink adapter's tests (`linux.rs`, Linux only) cover decoding (route type and
 `RTA_PREF` included), the tracking rule (negative routes tracked; BGP and `local`-type
 routes not), `NLM_F_REPLACE` / `NLM_F_APPEND` handling and IPv6 ECMP sibling messages. Live-kernel tests in
-`crates/pathvector-sys/tests/kernel_fib_netns.rs` add and delete real routes with metrics 10
+`crates/ironbgp-sys/tests/kernel_fib_netns.rs` add and delete real routes with metrics 10
 and 100 in both orders, for both families, incrementally and through the initial dump.
 They also cover a static and a BGP route in one IPv6 ECMP set, an all-static ECMP set
 learned from the initial dump (which reports a set only once), an all-BGP ECMP set
@@ -305,7 +305,7 @@ parallel in one namespace, so each uses its own prefixes and interfaces (prefixe
 
 The supervisor that keeps the snapshot in step with the kernel is platform-independent
 and talks to the kernel through a port (`RouteSource` / `RouteFeed`), so
-`crates/pathvector-sys/src/fib/supervisor/tests.rs` drives it on every platform with a scripted
+`crates/ironbgp-sys/src/fib/supervisor/tests.rs` drives it on every platform with a scripted
 fake kernel under paused tokio time (every backoff is exact). The fake reproduces how
 each fault surfaces according to netlink(7), `net/netlink/af_netlink.c` and
 `netlink-proto` 0.12: a full buffer starts a congestion episode with one `Overrun` and
@@ -349,19 +349,19 @@ routes survive every write, that the writer's own route changes in place, and th
 recorded routes are removed (#61). `fib::owned::tests` checks the same rules on every platform
 over a model of the three kernel operations, including a stop after every operation and a
 ledger that fails at random. The kernel tests also stop the writer between the record and the
-kernel. `pathvectord`'s `fib::journal` tests cover unwritable storage, failed writes, a removed
+kernel. `ironbgpd`'s `fib::journal` tests cover unwritable storage, failed writes, a removed
 or damaged file; `tests/startup_failure.rs` (Linux) that the daemon does not start, or dial,
 without a usable journal. For #300 the kernel tests check that the BGP routes listed at
 startup are those of the table installed into.
 
-`crates/pathvectord/src/fib/kernel_tests.rs` runs the asynchronous writer itself (`FibManager` over
+`crates/ironbgpd/src/fib/kernel_tests.rs` runs the asynchronous writer itself (`FibManager` over
 `FibWriter`) and reads the table with `ip route`: every pair of operations from every starting
 state, written one at a time and coalesced, for both families; and that a route is installed
 behind a gateway and follows it when it moves, goes and returns (#299). **CI does not run these**; they
 need `iproute2` and `--test-threads=1` in a disposable namespace:
 
 ```bash
-cargo test -p pathvectord fib::kernel_tests --no-run   # prints the binary path
+cargo test -p ironbgpd fib::kernel_tests --no-run   # prints the binary path
 sudo unshare --net -- sh -c 'ip link set lo up; <binary> fib::kernel_tests --ignored --test-threads=1'
 ```
 
@@ -372,7 +372,7 @@ They are `#[ignore]`d because they need `CAP_NET_ADMIN` in a throwaway network
 namespace; CI runs them with `sudo unshare --net`. Locally on Linux:
 
 ```bash
-cargo test -p pathvector-sys --test kernel_fib_netns --no-run   # prints the binary path
+cargo test -p ironbgp-sys --test kernel_fib_netns --no-run   # prints the binary path
 sudo unshare --net -- <binary> --ignored
 ```
 
@@ -381,12 +381,12 @@ or from macOS via Docker:
 ```bash
 docker run --rm --network none --cap-add NET_ADMIN \
   --sysctl net.ipv6.conf.all.disable_ipv6=0 -v "$PWD":/src -w /src rust:1.88 \
-  cargo test -p pathvector-sys --test kernel_fib_netns -- --ignored
+  cargo test -p ironbgp-sys --test kernel_fib_netns -- --ignored
 ```
 
 ### Next-hop resolution: `fib_table` and `next_hop_table`
 
-[`crates/pathvectord/tests/fib_table_next_hop/`](crates/pathvectord/tests/fib_table_next_hop/README.md)
+[`crates/ironbgpd/tests/fib_table_next_hop/`](crates/ironbgpd/tests/fib_table_next_hop/README.md)
 runs the real daemon between BIRD peers in separate network namespaces and records what
 is selected, advertised and installed for each setting of the two tables (issues #186
 and #300), and checks the installed gateway (#299) and that a kill and restart touches only
@@ -395,18 +395,18 @@ the daemon's own routes, that a journal made unwritable freezes the kernel table
 not part of CI:
 
 ```bash
-crates/pathvectord/tests/fib_table_next_hop/run.sh
+crates/ironbgpd/tests/fib_table_next_hop/run.sh
 ```
 
 Its baseline records expected behaviour, including open gaps; read its README before
 updating a row.
 
-`pathvectord`'s kernel tests and this lab are the end-to-end evidence for the writer and
+`ironbgpd`'s kernel tests and this lab are the end-to-end evidence for the writer and
 are run by hand.
 
 ### Tests with the real daemon: a second loopback address
 
-The tests in `crates/pathvectord/tests/` that exchange originated routes put the peer at
+The tests in `crates/ironbgpd/tests/` that exchange originated routes put the peer at
 `127.0.0.2`, because a peer is never sent its own address as next hop (RFC 4271
 §5.1.3) and a peer at `127.0.0.1` would share the daemon's. Linux has the
 address already. On macOS add it first, and again after each restart of the
@@ -423,7 +423,7 @@ connection the peer dials has two addresses.
 The GoBGP tests are ignored by default and need `gobgpd` and `gobgp`:
 
 ```bash
-cargo test -p pathvectord --test gr_restart_gobgp -- --ignored
+cargo test -p ironbgpd --test gr_restart_gobgp -- --ignored
 ```
 
 ---
@@ -446,14 +446,14 @@ so that is what the fuzz targets exercise.
 |---|---|
 | `session_framing` | Feeds raw `&[u8]` into `BgpCodec::decode`. If the framing layer accepts a frame, the round-trip encode → decode is also exercised. |
 | `session_message` | Patches the 2-byte length field to match input length, then calls `BgpMessage::decode` directly. Drives body-parsing for all five message types regardless of framing. |
-| `client_convert` | Decodes the bytes as every daemon response `pathvector-client` converts and runs each conversion (`pathvector_client::fuzzing`). A faulty or compromised daemon is untrusted input to the client. Beyond not panicking, an accepted value must be declared in the `.proto` schema and map to the variant of the same name, an extended community must be 8 octets (RFC 4360 §2) and arrive unchanged, and an address must be the one `str::parse` reads from the wire string. |
+| `client_convert` | Decodes the bytes as every daemon response `ironbgp-client` converts and runs each conversion (`ironbgp_client::fuzzing`). A faulty or compromised daemon is untrusted input to the client. Beyond not panicking, an accepted value must be declared in the `.proto` schema and map to the variant of the same name, an extended community must be 8 octets (RFC 4360 §2) and arrive unchanged, and an address must be the one `str::parse` reads from the wire string. |
 
-`rtr_pdu` (RTR PDUs, `pathvector-rpki`) and `bmp_stream` (a BMP byte stream,
-framed and applied as the station does, `pathvector-bmp`) cover the other two
+`rtr_pdu` (RTR PDUs, `ironbgp-rpki`) and `bmp_stream` (a BMP byte stream,
+framed and applied as the station does, `ironbgp-bmp`) cover the other two
 decoders that read bytes from another system.
 
-Targets live in `tools/pathvector-fuzz/fuzz_targets/`. The seed corpus committed in
-`tools/pathvector-fuzz/corpus/session_framing/` and `tools/pathvector-fuzz/corpus/session_message/`
+Targets live in `tools/ironbgp-fuzz/fuzz_targets/`. The seed corpus committed in
+`tools/ironbgp-fuzz/corpus/session_framing/` and `tools/ironbgp-fuzz/corpus/session_message/`
 pre-populates one valid example of each message type so the fuzzer starts from
 real message boundaries rather than discovering the `0xFF × 16` marker pattern
 from scratch.
@@ -485,33 +485,33 @@ Install `just` once: `cargo install just`. Then from the workspace root:
 | `just fuzz-message` | Extended run of `session_message` — runs until Ctrl-C |
 | `just fuzz-rtr-pdu` | Extended run of `rtr_pdu` — runs until Ctrl-C |
 
-The fuzzer saves new interesting inputs to `tools/pathvector-fuzz/corpus/<target>/`.
+The fuzzer saves new interesting inputs to `tools/ironbgp-fuzz/corpus/<target>/`.
 Apart from the seed files, the corpus is not committed (see `.gitignore`); CI
 caches it between runs of the fuzz job instead.
 
 **Reproducing a crash:** inputs are saved to
-`tools/pathvector-fuzz/artifacts/<target>/crash-<hash>`, and CI uploads that directory
+`tools/ironbgp-fuzz/artifacts/<target>/crash-<hash>`, and CI uploads that directory
 as the `fuzz-crashes` artifact. The `fuzz-*` recipes cannot take the file (they
 `mkdir -p` their argument), so run `cargo fuzz` with nightly first on `PATH`:
 
 ```sh
 PATH="$(rustup which --toolchain nightly cargo | xargs dirname):$PATH" \
-  cargo fuzz run --fuzz-dir tools/pathvector-fuzz session_framing \
-  tools/pathvector-fuzz/artifacts/session_framing/crash-<hash>
+  cargo fuzz run --fuzz-dir tools/ironbgp-fuzz session_framing \
+  tools/ironbgp-fuzz/artifacts/session_framing/crash-<hash>
 ```
 
 ### Editor support (Zed)
 
 The fuzz crate declares its own `[workspace]` (required by `cargo fuzz`) so rust-analyzer
 does not index it by default. To have rust-analyzer index it, add
-`"rust-analyzer.linkedProjects": ["tools/pathvector-fuzz/Cargo.toml"]` (with the workspace's
+`"rust-analyzer.linkedProjects": ["tools/ironbgp-fuzz/Cargo.toml"]` (with the workspace's
 own `Cargo.toml`) to your editor's settings.
 
 ---
 
 ## Snapshot tests
 
-The TUI dashboard (`crates/pathvector/src/dashboard.rs`) renders peers and routes into a
+The TUI dashboard (`crates/ironbgp/src/dashboard.rs`) renders peers and routes into a
 ratatui widget tree. Snapshot testing locks the exact text output of each render
 function to a golden file. If a commit accidentally changes column widths, truncates
 values, or drops a row, the test fails immediately — before the change ships.
@@ -519,7 +519,7 @@ values, or drops a row, the test fails immediately — before the change ships.
 ### How it works
 
 [`insta`](https://crates.io/crates/insta) stores golden files in
-`crates/pathvector/src/snapshots/`. Each test renders a private widget function into a
+`crates/ironbgp/src/snapshots/`. Each test renders a private widget function into a
 `ratatui::backend::TestBackend` (an in-memory, headless terminal buffer), converts
 the buffer to a string via `TestBackend`'s `Display` impl, and asserts it matches
 the stored snapshot:
@@ -565,8 +565,8 @@ covered by targeted `assert!` tests on the span content and style, not snapshots
 
 When you intentionally change the dashboard layout:
 
-1. Run `cargo test -p pathvector` — failing tests produce `.snap.new` files alongside
-   the existing `.snap` files in `crates/pathvector/src/snapshots/`.
+1. Run `cargo test -p ironbgp` — failing tests produce `.snap.new` files alongside
+   the existing `.snap` files in `crates/ironbgp/src/snapshots/`.
 2. Inspect the diff to confirm the change is intentional.
 3. Accept: `cargo insta review` (interactive) or rename `.snap.new` → `.snap` manually.
 4. Commit both the code change and the updated `.snap` files together.
@@ -587,9 +587,9 @@ Never accept a snapshot change you haven't read. The diff is the contract.
 
 ## Dependency inversion
 
-The `DaemonClient` trait in `pathvector-client` is the seam between I/O and logic.
+The `DaemonClient` trait in `ironbgp-client` is the seam between I/O and logic.
 Any code that calls the daemon accepts `impl DaemonClient` instead of the concrete
-`PathvectorClient`, which lets tests inject a `MockDaemonClient` without any network
+`IronbgpClient`, which lets tests inject a `MockDaemonClient` without any network
 or process dependency.
 
 ### Pattern
@@ -598,7 +598,7 @@ or process dependency.
 // Production
 async fn run() -> Result<(), CliError> {
     let args = Cli::parse();
-    run_with(args, |addr| PathvectorClient::connect(addr).map_err(CliError::from)).await
+    run_with(args, |addr| IronbgpClient::connect(addr).map_err(CliError::from)).await
 }
 
 // Testable core
@@ -616,7 +616,7 @@ async fn run_cmd(args: &[&str], mock: MockDaemonClient) -> Result<(), CliError> 
 
 ### MockDaemonClient
 
-`MockDaemonClient` lives in `crates/pathvector/src/client_trait.rs` under `#[cfg(test)]`.
+`MockDaemonClient` lives in `crates/ironbgp/src/client_trait.rs` under `#[cfg(test)]`.
 It stores canned responses for every `DaemonClient` method and records calls for
 later inspection:
 
@@ -655,9 +655,9 @@ Unit tests and property tests verify *internal consistency* — roundtrips, inva
 and RFC-cited edge cases. They cannot catch interoperability bugs: if both sides of a
 `tests/transport.rs` session share the same codec bug, they will silently agree.
 
-The `pathvector-e2e` crate closes this gap by running `pathvectord` and GoBGP as Docker
+The `ironbgp-e2e` crate closes this gap by running `ironbgpd` and GoBGP as Docker
 containers on an isolated bridge network, then asserting on the full session and route
-lifecycle through the `PathvectorClient` management API.
+lifecycle through the `IronbgpClient` management API.
 
 ### Why Docker for both daemons
 
@@ -674,9 +674,9 @@ bridge directly, which is what allows the handshake to complete on macOS.
   ┌──────────────────────────────────────────────────────────────┐
   │  Test process (host)                                          │
   │                                                               │
-  │  pathvector-e2e crate                                         │
+  │  ironbgp-e2e crate                                            │
   │    │                                                          │
-  │    ├── PathvectorClient ─── gRPC (HTTP/2) ──────────────┐    │
+  │    ├── IronbgpClient ────── gRPC (HTTP/2) ──────────────┐    │
   │    │     localhost:<dynamic host port>                   │    │
   │    │                                                     │    │
   │    └── testcontainers-rs ── docker exec (gobgp CLI) ─┐  │    │
@@ -685,8 +685,8 @@ bridge directly, which is what allows the handshake to complete on macOS.
                                                           │  │
   ┌── Docker bridge network (per-test) ──────────────────▼──▼────┐
   │                                                               │
-  │  gobgpd container              pathvectord container          │
-  │  image: pathvector-gobgpd-test image: pathvector-e2e          │
+  │  gobgpd container              ironbgpd container             │
+  │  image: pathvector-gobgpd-test image: ironbgp-e2e             │
   │                                                               │
   │    ◄────── BGP session (port 179, container-to-container) ──► │
   │                                                               │
@@ -697,16 +697,16 @@ Each `Harness::new()` creates a fresh `docker network create` with a unique name
 on `Drop`, giving complete isolation between tests. The harness calls `docker inspect`
 to obtain the `gobgpd` container's bridge IP (required because `PeerConfig.address` is
 `Ipv4Addr`, not a hostname), then writes a per-test `pathvectord.toml` bind-mounted into
-the `pathvectord` container. Routes are injected via `docker exec <id> gobgp global rib add`.
+the `ironbgpd` container. Routes are injected via `docker exec <id> gobgp global rib add`.
 
 ### Docker images
 
 | Image | Built from | Purpose |
 |---|---|---|
-| `pathvector-gobgpd-test:latest` | `tools/pathvector-e2e/Dockerfile` | GoBGP 4.12.0 on Alpine; includes `gobgp` CLI |
-| `pathvector-bird-test:latest` | `tools/pathvector-e2e/Dockerfile.bird` | BIRD 3.4.1, built from the release tarball; includes `birdc` |
-| `pathvector-frr-test:latest` | `tools/pathvector-e2e/Dockerfile.frr` | FRR 10.7.1, FRR's official image with `bgpd` enabled; includes `vtysh` |
-| `pathvector-e2e:latest` | `tools/pathvector-e2e/Dockerfile.pathvectord` | Multi-stage Rust build; debian:bookworm-slim runtime |
+| `pathvector-gobgpd-test:latest` | `tools/ironbgp-e2e/Dockerfile` | GoBGP 4.12.0 on Alpine; includes `gobgp` CLI |
+| `pathvector-bird-test:latest` | `tools/ironbgp-e2e/Dockerfile.bird` | BIRD 3.4.1, built from the release tarball; includes `birdc` |
+| `pathvector-frr-test:latest` | `tools/ironbgp-e2e/Dockerfile.frr` | FRR 10.7.1, FRR's official image with `bgpd` enabled; includes `vtysh` |
+| `ironbgp-e2e:latest` | `tools/ironbgp-e2e/Dockerfile.ironbgpd` | Multi-stage Rust build; debian:bookworm-slim runtime |
 
 All are Linux/arm64 on Apple Silicon and Linux/amd64 on x86 CI runners. The GoBGP
 version is pinned in the `Justfile` (`gobgp-version := "4.12.0"`) and in
@@ -714,7 +714,7 @@ version is pinned in the `Justfile` (`gobgp-version := "4.12.0"`) and in
 `FRR_VERSION` build arguments in their Dockerfiles; override one to run the suite
 against another release.
 
-> **After changing pathvectord source code, always rebuild the image before running
+> **After changing ironbgpd source code, always rebuild the image before running
 > e2e tests.** The image embeds the compiled binary; `just e2e` does this automatically.
 > Running tests against a stale image is the most common source of confusing failures —
 > a `serde(default)` field added to config will be silently ignored by an old binary.
@@ -732,13 +732,13 @@ To run a single test:
 
 ```sh
 just e2e-images
-cargo test -p pathvector-e2e -- --test-threads=1 announced_route_appears_in_rib
+cargo test -p ironbgp-e2e -- --test-threads=1 announced_route_appears_in_rib
 ```
 
 To start the compose environment for manual inspection:
 
 ```sh
-just e2e-up    # start gobgpd + pathvectord in the background
+just e2e-up    # start gobgpd + ironbgpd in the background
 just e2e-logs  # stream logs
 just e2e-down  # stop and clean up
 ```
@@ -787,19 +787,19 @@ just e2e-down  # stop and clean up
 |---|---|---|
 | `md5_matching_key_session_establishes` | RFC 2385 §2.0 | Matching `md5_password` on both sides → BGP session reaches Established; **CI-only** |
 | `md5_key_mismatch_session_never_establishes` | RFC 2385 §2.0 | Mismatched keys → session cannot establish; **CI-only** |
-| `md5_inbound_matching_key_session_establishes` | RFC 2385 §2.0, RFC 5925 §8 | GoBGP dials pathvectord's listener with the shared key while pathvectord's own dial goes nowhere → Established, so the inbound path works with MD5 (issue #66); **CI-only** |
+| `md5_inbound_matching_key_session_establishes` | RFC 2385 §2.0, RFC 5925 §8 | GoBGP dials ironbgpd's listener with the shared key while ironbgpd's own dial goes nowhere → Established, so the inbound path works with MD5 (issue #66); **CI-only** |
 | `md5_inbound_unsigned_peer_never_establishes` | RFC 2385 §2.0, RFC 5925 §8 | GoBGP dials without a key → the listener's kernel drops the SYN and the session never establishes. Before #66 this established unauthenticated; **CI-only** |
 | `md5_inbound_wrong_key_never_establishes` | RFC 2385 §2.0 | GoBGP dials with the wrong key → never establishes; **CI-only** |
 
 > **CI-only gate on all MD5 tests.** TCP MD5SIG is enforced by the Linux kernel. Docker
 > Desktop on macOS runs a `LinuxKit` kernel built with `# CONFIG_TCP_MD5SIG is not set`,
-> where `setsockopt(TCP_MD5SIG)` fails with `ENOPROTOOPT`. Since issue #58, pathvectord
+> where `setsockopt(TCP_MD5SIG)` fails with `ENOPROTOOPT`. Since issue #58, ironbgpd
 > reports that as "cannot enforce" and, with the default `tcp_md5_enforcement =
 > "required"`, refuses to connect — so the positive test cannot establish there, and the
 > negative one would pass for the wrong reason. Both are gated on the `CI` environment
 > variable, which GitHub Actions sets on native Linux runners where TCP MD5 is compiled in.
 > Kernel-level enforcement itself is also proven without Docker by
-> `crates/pathvector-sys/tests/tcp_md5_loopback.rs` (below).
+> `crates/ironbgp-sys/tests/tcp_md5_loopback.rs` (below).
 
 #### Outbound propagation (`outbound.rs`)
 
@@ -808,7 +808,7 @@ just e2e-down  # stop and clean up
 | `announced_route_propagates_to_sink` | RFC 4271 §9.2 | Route accepted from source → re-advertised to sink peer |
 | `multiple_routes_all_propagate_to_sink` | RFC 4271 §9.2 | Multiple prefixes each forwarded |
 | `withdrawn_route_removed_from_sink` | RFC 4271 §9.3 | Withdrawal from source → WITHDRAW sent to sink |
-| `source_route_visible_in_pathvectord_rib` | RFC 4271 §9.2 | Intermediate Loc-RIB correctly populated in two-peer topology |
+| `source_route_visible_in_ironbgpd_rib` | RFC 4271 §9.2 | Intermediate Loc-RIB correctly populated in two-peer topology |
 | `originated_v6_route_propagates_to_gobgp` | RFC 4760 | IPv6 origination → MP_REACH_NLRI forwarded to GoBGP |
 
 #### Origination (`origination.rs`)
@@ -832,17 +832,17 @@ just e2e-down  # stop and clean up
 #### Originated next hop at receiving routers (`originated_next_hop_receivers.rs`)
 
 The acceptance checks of #280, each run against FRR and BIRD, IPv4 and IPv6 (12 tests). One
-pathvectord and three routers of one kind share a subnet; one router preserves originated next
-hops, one rewrites, one becomes a peer only later (`pathvector_e2e::receiving_next_hop`). Each
+ironbgpd and three routers of one kind share a subnet; one router preserves originated next
+hops, one rewrites, one becomes a peer only later (`ironbgp_e2e::receiving_next_hop`). Each
 check reads the `NEXT_HOP` from the router's own BGP table, and asks the router's log whether a
 withheld prefix was ever received. Results are recorded in `PRODUCTION_READINESS.md`. Set
-`PATHVECTOR_E2E_DAEMON_IMAGE` to run them against another pathvectord image.
+`PATHVECTOR_E2E_DAEMON_IMAGE` to run them against another ironbgpd image.
 
 | Test | Rule | What it proves |
 |---|---|---|
-| `*_rewrite_preserve_and_refusal` | RFC 4271 §5.1.3, RFC 4760 §3, RFC 2545 §3 | An exact request a rewriting peer would get with another next hop fails with `FAILED_PRECONDITION`, is not listed and reaches no router. A default request reaches the rewriting router with pathvectord's session address (`local_ipv6` for IPv6) and the preserving router with the requested address. A request naming the preserving router's own address reaches it with pathvectord's address |
+| `*_rewrite_preserve_and_refusal` | RFC 4271 §5.1.3, RFC 4760 §3, RFC 2545 §3 | An exact request a rewriting peer would get with another next hop fails with `FAILED_PRECONDITION`, is not listed and reaches no router. A default request reaches the rewriting router with ironbgpd's session address (`local_ipv6` for IPv6) and the preserving router with the requested address. A request naming the preserving router's own address reaches it with ironbgpd's address |
 | `*_exact_preservation_and_own_address` | RFC 4271 §5.1.3 (`SHALL NOT`) | An exact request naming the only admitted peer's own address is refused and reaches nothing; an exact request for another address succeeds and the preserving router holds exactly it |
-| `*_exact_withheld_after_later_export_and_session` | ADR-018; RFC 4271 §5.1.3 | After an exact route is accepted, an export change and a later session that would send it with pathvectord's address never deliver it, while routes originated before and after the changes do. The preserving router keeps the exact next hop |
+| `*_exact_withheld_after_later_export_and_session` | ADR-018; RFC 4271 §5.1.3 | After an exact route is accepted, an export change and a later session that would send it with ironbgpd's address never deliver it, while routes originated before and after the changes do. The preserving router keeps the exact next hop |
 
 #### Next-hop eligibility and blocked routes (`next_hop_eligibility.rs`, `fib.rs`)
 
@@ -853,7 +853,7 @@ Both run the daemon with `CAP_NET_ADMIN` and add routes inside its container.
 | `an_originated_route_that_would_resolve_itself_is_not_advertised` | RFC 4271 §9.1.2, §9.1.2.1 | Originating it succeeds and it stays listed, but it is not selected and the peer is not sent it, while routes with the same next hop are. IPv4 only: an IPv6 request's next hop is not used |
 | `an_originated_route_installed_beside_the_resolving_table_is_advertised` | RFC 4271 §3.2, §9.1.2 (applying them to two Linux tables is an interpretation) | With `fib_table` apart from `next_hop_table`, the same origination is selected, advertised and listed |
 | `kernel_route_changes_withdraw_and_resend_the_routes_whose_next_hop_they_touch` | RFC 4271 §9.1.2, §9.1.2.1; ADR-034 | A route added and removed elsewhere leaves the originated route at the peer; a more specific blackhole over its next hop, and the removal of the route resolving it, withdraw it; undoing either sends it again. Run against an image whose next-hop token never changes, it fails (negative control, #421) |
-| `a_blocked_route_fails_readyz_until_the_other_route_is_gone` | `crates/pathvectord/README.md`, "Routes the daemon did not add"; RFC 4271 §3.2 | A learned route held off by another source's route makes `/readyz` 503 (`kernel_fib_routes_not_applied`) and leaves that route alone; once it is removed the BGP route installs and `/readyz` recovers in the same process |
+| `a_blocked_route_fails_readyz_until_the_other_route_is_gone` | `crates/ironbgpd/README.md`, "Routes the daemon did not add"; RFC 4271 §3.2 | A learned route held off by another source's route makes `/readyz` 503 (`kernel_fib_routes_not_applied`) and leaves that route alone; once it is removed the BGP route installs and `/readyz` recovers in the same process |
 
 #### Replay hold with kernel installs (`replay_fib.rs`)
 
@@ -862,7 +862,7 @@ GoBGP peers: one the daemon has to dial and one that dials it.
 
 | Test | Rule | What it proves |
 |---|---|---|
-| `held_replay_follows_the_kernel_and_a_learned_route_uses_the_current_next_hop` | RFC 4271 §8.2.2, §9.1.2, §9.1.2.1; `crates/pathvectord/README.md`, "Kernel routing tables" | While held, neither peer receives a BGP message. Next-hop changes made during the hold decide what is sent: at End-of-RIB each peer holds exactly the replayed routes that resolve then. A route learned afterwards is installed into table 100 alone, by the gateway and interface that resolve its next hop then, not those at startup. Asserts nothing about originated routes in the kernel (#280) |
+| `held_replay_follows_the_kernel_and_a_learned_route_uses_the_current_next_hop` | RFC 4271 §8.2.2, §9.1.2, §9.1.2.1; `crates/ironbgpd/README.md`, "Kernel routing tables" | While held, neither peer receives a BGP message. Next-hop changes made during the hold decide what is sent: at End-of-RIB each peer holds exactly the replayed routes that resolve then. A route learned afterwards is installed into table 100 alone, by the gateway and interface that resolve its next hop then, not those at startup. Asserts nothing about originated routes in the kernel (#280) |
 
 ### Protocol validation notes
 
@@ -877,7 +877,7 @@ are worth recording even though the Docker suite now handles automated testing.
 
 ---
 
-## TCP MD5 authentication safety (`pathvector-sys`)
+## TCP MD5 authentication safety (`ironbgp-sys`)
 
 RFC 2385 (TCP MD5) is a security feature. We hold it to a higher standard than ordinary
 protocol code: the same bug that accepts a wrong key — or reports a key as installed when
@@ -887,10 +887,10 @@ session's enforcement policy.
 
 ### Isolation
 
-All `unsafe` code in the workspace lives in `pathvector-sys` and nowhere else. Every
-other crate, including `pathvectord`, inherits `unsafe_code = "forbid"` from the
+All `unsafe` code in the workspace lives in `ironbgp-sys` and nowhere else. Every
+other crate, including `ironbgpd`, inherits `unsafe_code = "forbid"` from the
 workspace `Cargo.toml`. For TCP MD5 the unsafe surface is one ~60-line function,
-`set_md5sig_v4` in `crates/pathvector-sys/src/tcp/linux.rs`. It takes the socket as a
+`set_md5sig_v4` in `crates/ironbgp-sys/src/tcp/linux.rs`. It takes the socket as a
 `BorrowedFd`, so an invalid descriptor cannot be passed in.
 
 The kernel struct (`tcp_md5sig`) is defined locally as `#[repr(C)] struct TcpMd5Sig`
@@ -923,12 +923,12 @@ UAPI exactly.
 | Config / sidecar | A corrupt, newer, empty or partly invalid sidecar is refused, stops the start and is never overwritten | `damaged_text_is_refused`, `damaged_policy_entries_are_refused`, `a_newer_version_is_refused_as_newer`, `one_invalid_entry_refuses_the_sidecar`, `an_unusable_sidecar_is_never_overwritten`, `a_damaged_or_newer_sidecar_stops_the_start` |
 | Config / sidecar | The unversioned format loads and is migrated by the next write; earlier readers still find the peers; a new peer field forces a version decision | `the_unversioned_format_is_read`, `the_next_write_migrates_an_unversioned_sidecar`, `a_reader_that_predates_versions_still_finds_the_peers`, `a_new_peer_field_needs_a_new_format_version` |
 | Config / sidecar | Writes flush the file, rename, then flush the directory; a failed or interrupted write leaves what was saved; one writer at a time | `replace_flushes_the_contents_then_renames_then_flushes_the_directory`, `a_failure_before_the_rename_leaves_the_old_file_and_no_tmp`, `an_interrupted_write_keeps_the_previous_peers`, `a_failed_write_leaves_what_was_saved`, `there_is_one_writer_at_a_time` |
-| Config / sidecar | `pathvectord sidecar check` / `export` / `restore` | `persistence::cli::tests`, `an_exported_backup_restores_the_dynamic_peers` |
+| Config / sidecar | `ironbgpd sidecar check` / `export` / `restore` | `persistence::cli::tests`, `an_exported_backup_restores_the_dynamic_peers` |
 | Stored policy | Saved before acknowledged; reject wins when the definition changed, per family; failed writes change nothing; cleared and removed with a dynamic peer; kept for a config-file peer | `persistence::policy::tests`, `daemon::policy_store::tests`, `an_acknowledged_restriction_survives_a_restart`, `a_restriction_that_cannot_be_saved_fails_the_call`, `a_config_file_restriction_added_later_wins_over_a_stored_permission` |
-| Restart (real binary) | Each row of the matrix in `crates/pathvectord/PERSISTENCE.md`: peers, policy, originated routes and instance ID, max-prefix latch | `crates/pathvectord/tests/restart.rs` |
-| Reconcile (real binary) | The level-triggered loop, judged by what a peer receives: replacement, withdrawal, missed changes, a lost response, a restart mid-pass, an inventory over 4 MiB | `crates/pathvectord/tests/reconcile.rs` |
-| Inventory | Both families, as originated, paged; a restart between pages restarts the listing | `the_inventory_returns_originated_routes_faithfully_in_pages`, `crates/pathvector-client/tests/originated_pages.rs` |
-| Restart at a GR peer (needs `gobgpd`; ignored by default, not run in CI) | Retention while down, removal on return, partial and full replay, Restart Time expiry | `crates/pathvectord/tests/gr_restart_gobgp.rs` |
+| Restart (real binary) | Each row of the matrix in `crates/ironbgpd/PERSISTENCE.md`: peers, policy, originated routes and instance ID, max-prefix latch | `crates/ironbgpd/tests/restart.rs` |
+| Reconcile (real binary) | The level-triggered loop, judged by what a peer receives: replacement, withdrawal, missed changes, a lost response, a restart mid-pass, an inventory over 4 MiB | `crates/ironbgpd/tests/reconcile.rs` |
+| Inventory | Both families, as originated, paged; a restart between pages restarts the listing | `the_inventory_returns_originated_routes_faithfully_in_pages`, `crates/ironbgp-client/tests/originated_pages.rs` |
+| Restart at a GR peer (needs `gobgpd`; ignored by default, not run in CI) | Retention while down, removal on return, partial and full replay, Restart Time expiry | `crates/ironbgpd/tests/gr_restart_gobgp.rs` |
 | Daemon wiring | Key and policy reach static and dynamic sessions | `build_daemon_md5_password_reaches_session_config`, `build_daemon_best_effort_md5_reaches_session_config`, `add_peer_wires_md5_key_and_enforcement_into_session_config` |
 | Listener (fake port) | Keys installed before `listen()`; per address family; add / rotate / remove on the live socket; same key again is a no-op | `key_configured_before_bind_is_installed_before_listen`, `listener_installs_only_its_own_family`, `rotation_installs_the_new_key_and_replaces_the_socket`, `removing_an_installed_key_takes_it_off_the_socket`, `setting_the_same_key_again_is_a_no_op` |
 | Listener (fake port) | Connection queued before a key change is closed, not handed over; a key installed while listening makes the listener replace its socket, with every key installed before the new `listen()`; the per-family unsettled counter matches a scan through every transition | `connection_queued_before_a_new_key_is_rejected`, `key_change_replaces_the_socket_with_keys_installed_before_listen`, `unsettled_count_follows_every_transition` |
@@ -938,10 +938,10 @@ UAPI exactly.
 | Listener live (host without MD5) | Required key → handshake completes but the connection is closed, never handed over | `required_key_on_a_host_without_md5_rejects_the_peer` |
 | Daemon listener wiring | `AddPeer` installs the key before inbound is routed; `RemovePeer` removes it; unenforceable key keeps inbound away from the session; static and dynamic peers live | `add_peer_installs_listener_key_before_routing_inbound`, `remove_peer_removes_the_listener_key`, `add_peer_with_unenforceable_required_key_refuses_inbound`, `static_peer_inbound_requires_the_key`, `dynamic_peer_inbound_requires_the_key_until_removed` |
 | E2E interop (CI) | Matching keys → Established against GoBGP; mismatch never establishes | `md5_matching_key_session_establishes`, `md5_key_mismatch_session_never_establishes` |
-| E2E interop, inbound only (CI) | GoBGP dialing pathvectord's listener: matching key establishes; unsigned or wrong key never does | `md5_inbound_matching_key_session_establishes`, `md5_inbound_unsigned_peer_never_establishes`, `md5_inbound_wrong_key_never_establishes` |
+| E2E interop, inbound only (CI) | GoBGP dialing ironbgpd's listener: matching key establishes; unsigned or wrong key never does | `md5_inbound_matching_key_session_establishes`, `md5_inbound_unsigned_peer_never_establishes`, `md5_inbound_wrong_key_never_establishes` |
 
-The live-kernel tests are in `crates/pathvector-sys/tests/tcp_md5_loopback.rs`,
-`crates/pathvector-session/tests/listener_md5_loopback.rs` and pathvectord's
+The live-kernel tests are in `crates/ironbgp-sys/tests/tcp_md5_loopback.rs`,
+`crates/ironbgp-session/tests/listener_md5_loopback.rs` and ironbgpd's
 `daemon::listener_md5_tests`, and run over loopback with no privileges. On a kernel without `CONFIG_TCP_MD5SIG` they check the
 `Unsupported` report and skip; when `CI` is set they fail instead, so CI cannot pass
 without proving enforcement.
@@ -969,24 +969,24 @@ cargo install cargo-llvm-cov
 cargo llvm-cov --workspace
 
 # Identify uncovered lines in a specific crate
-cargo llvm-cov -p pathvector-policy --show-missing-lines
+cargo llvm-cov -p ironbgp-policy --show-missing-lines
 ```
 
 **Current coverage (approximate, measured on M2 Max):**
 
 | Crate | Lines |
 |---|---|
-| `pathvector-types` | ≈ 95% |
-| `pathvector-session` | ≈ 90% |
-| `pathvector-policy` | ≈ 95% |
-| `pathvector-rib` | ≈ 90% |
-| `pathvector-sys` | ≈ 85% |
-| `pathvector-client` | ≈ 75% |
-| `pathvector` (CLI) | ≈ 80% |
+| `ironbgp-types` | ≈ 95% |
+| `ironbgp-session` | ≈ 90% |
+| `ironbgp-policy` | ≈ 95% |
+| `ironbgp-rib` | ≈ 90% |
+| `ironbgp-sys` | ≈ 85% |
+| `ironbgp-client` | ≈ 75% |
+| `ironbgp` (CLI) | ≈ 80% |
 
 **Deliberately uncovered:**
-- `crates/pathvectord/src/main.rs` — binary entry point; cannot call `main` in unit tests.
-- `crates/pathvector/src/main.rs::main` — same reason; the `run_with` core is covered.
+- `crates/ironbgpd/src/main.rs` — binary entry point; cannot call `main` in unit tests.
+- `crates/ironbgp/src/main.rs::main` — same reason; the `run_with` core is covered.
 - `dashboard::run_dashboard` — requires a real crossterm terminal; covered indirectly
   by `DashboardState::refresh` and snapshot tests of the render functions.
 - Doc examples marked `ignore` — require a concrete route type not available in doc-test scope.
@@ -1002,10 +1002,10 @@ cargo llvm-cov -p pathvector-policy --show-missing-lines
 - **Newtypes** prevent mixing conceptually distinct `u32` values. `Asn`, `LocalPref`,
   `Med`, and `Community` are all newtypes — you cannot pass a `Med` where an `Asn` is
   expected.
-- **Sealed traits** (`IpAddress` in `ipnetx`, `EvaluateTerm` in `pathvector-policy`)
+- **Sealed traits** (`IpAddress` in `ipnetx`, `EvaluateTerm` in `ironbgp-policy`)
   prevent external code from implementing internal interfaces.
 - **`unsafe_code = "forbid"`** is enforced at the workspace level. The single exception
-  is `pathvector-sys`, which overrides to `"allow"` and is the designated home for all
+  is `ironbgp-sys`, which overrides to `"allow"` and is the designated home for all
   unsafe code in the workspace. No other crate may write `unsafe`.
 
 ### BGP protocol correctness

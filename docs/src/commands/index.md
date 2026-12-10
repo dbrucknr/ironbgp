@@ -13,17 +13,17 @@ taken from the `Justfile`, `.github/workflows/ci.yml` or a binary's own
 | `just test` | Workspace tests through nextest, then doctests. The fast inner loop |
 | `cargo nextest run -p <crate> <substring>` | Only the tests of one crate whose name contains `<substring>` |
 | `cargo nextest run -p <crate> -E 'test(<name>)'` | Tests matched by a nextest filterset |
-| `cargo test --workspace --exclude pathvector-e2e --doc` | Doctests (nextest cannot run them) |
-| `cargo clippy --workspace --exclude pathvector-e2e --all-targets -- -D warnings -A clippy::similar_names` | Clippy exactly as CI's Lint job runs it |
+| `cargo test --workspace --exclude ironbgp-e2e --doc` | Doctests (nextest cannot run them) |
+| `cargo clippy --workspace --exclude ironbgp-e2e --all-targets -- -D warnings -A clippy::similar_names` | Clippy exactly as CI's Lint job runs it |
 | `cargo fmt --check` | Formatting check, as CI runs it (`cargo fmt` fixes it) |
-| `just e2e` | Build every test image, lint `pathvector-e2e`, run the Docker suite |
+| `just e2e` | Build every test image, lint `ironbgp-e2e`, run the Docker suite |
 
 ## Before a pull request touches…
 
 | You changed | Also run |
 |---|---|
 | `#[cfg(target_os = "linux")]` code, on macOS | `just lint-linux` |
-| `tools/pathvector-fuzz/Cargo.toml` or a dependency it uses | `cargo metadata --locked --format-version 1 --manifest-path tools/pathvector-fuzz/Cargo.toml > /dev/null` |
+| `tools/ironbgp-fuzz/Cargo.toml` or a dependency it uses | `cargo metadata --locked --format-version 1 --manifest-path tools/ironbgp-fuzz/Cargo.toml > /dev/null` |
 | A decode path | `just fuzz-smoke` (nightly) |
 | Daemon behaviour seen by peers | `just e2e`, or one e2e test against an image of your own ([e2e](e2e.md)) |
 | Performance-sensitive code | `just equivalence <mrt> main`, then the relevant [harness](benchmarks.md) |
@@ -34,10 +34,10 @@ taken from the `Justfile`, `.github/workflows/ci.yml` or a binary's own
 
 | Command | What it does |
 |---|---|
-| `cargo build --release -p pathvectord` | Release daemon at `target/release/pathvectord` |
-| `pathvectord check config.toml` | Validate a configuration without starting anything (exit 0 = may start) |
-| `RUST_LOG=info ./target/release/pathvectord config.toml` | Run the daemon |
-| `cargo run -p pathvector -- peer list` | CLI against the default `http://127.0.0.1:50051` |
+| `cargo build --release -p ironbgpd` | Release daemon at `target/release/ironbgpd` |
+| `ironbgpd check config.toml` | Validate a configuration without starting anything (exit 0 = may start) |
+| `RUST_LOG=info ./target/release/ironbgpd config.toml` | Run the daemon |
+| `cargo run -p ironbgp -- peer list` | CLI against the default `http://127.0.0.1:50051` |
 | `just dev` / `just pv route list` / `just dashboard` | Local interop daemon (`config.toml`, gRPC on 50052) and the CLI pointed at it |
 | `curl -s http://127.0.0.1:9180/readyz` | Readiness, when `health_port = 9180` |
 | `curl -s http://127.0.0.1:9179/metrics` | Prometheus metrics, when `metrics_port = 9179` |
@@ -46,10 +46,10 @@ taken from the `Justfile`, `.github/workflows/ci.yml` or a binary's own
 
 | Command | What it does |
 |---|---|
-| `cargo bench -p pathvector-rib --bench select_best` | One criterion micro-benchmark |
+| `cargo bench -p ironbgp-rib --bench select_best` | One criterion micro-benchmark |
 | `just capacity --scales 3000000 --receivers 1 --extended-messages` | Origination capacity against BIRD receivers (Linux, Docker) |
-| `just capacity --family ipv6 --daemons pathvectord` | The same with IPv6 routes |
-| `just headtohead ./latest-bview.gz` | Full-table workload against pathvectord, BIRD, FRR and GoBGP |
+| `just capacity --family ipv6 --daemons ironbgpd` | The same with IPv6 routes |
+| `just headtohead ./latest-bview.gz` | Full-table workload against ironbgpd, BIRD, FRR and GoBGP |
 | `just mrt ./latest-bview.gz 5` | Inbound full-table replay, median of 5 fresh daemons |
 
 ## Landing a change

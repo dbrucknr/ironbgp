@@ -1,0 +1,60 @@
+[package]
+name         = "ironbgp-loadtest"
+version      = "0.1.0"
+description  = "Multi-peer load and soak harnesses for ironbgpd (PRODUCTION_READINESS.md PR-1, PR-6)"
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+authors.workspace      = true
+repository.workspace   = true
+publish = false
+
+[lib]
+name = "ironbgp_loadtest"
+path = "src/lib.rs"
+
+[[bin]]
+name = "loadtest"
+path = "src/main.rs"
+# Not a test harness: `main` unconditionally spawns a real ironbgpd child
+# and runs the workload. All unit-testable logic lives in the library crate so
+# `cargo test` still covers it; see scripts/check-test-bins.sh for why this
+# bin must say `test = false`.
+test = false
+
+[[bin]]
+name = "equivalence"
+path = "src/bin/equivalence.rs"
+# Spawns real ironbgpd children, like `loadtest`; see above.
+test = false
+
+[[bin]]
+name = "headtohead"
+path = "src/bin/headtohead.rs"
+# Its main starts real daemons (ironbgpd and BIRD, FRR, GoBGP containers);
+# its unit tests (the report, process lookup) start none.
+
+# The churn and soak harness (PR-6). Same reason for `test = false`.
+[[bin]]
+name = "soak"
+path = "src/bin/soak.rs"
+test = false
+
+[dependencies]
+ironbgp-mrt     = { path = "../ironbgp-mrt" }
+ironbgp-client  = { workspace = true }
+ironbgp-session = { workspace = true }
+ironbgp-types   = { workspace = true }
+clap    = { workspace = true }
+futures = { workspace = true }
+serde      = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml       = "1"
+tokio   = { workspace = true, features = ["process", "io-util", "fs", "signal"] }
+
+[dev-dependencies]
+# The mock RTR cache is checked against the daemon's own RTR client.
+ironbgp-rpki = { workspace = true }
+
+[lints]
+workspace = true

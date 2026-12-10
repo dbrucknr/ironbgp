@@ -12,9 +12,9 @@
 **What you'll be able to do after this**
 
 - Tell the story of a session from Idle to Established, naming the message that moves it each step.
-- Say what an OPEN carries, which capabilities pathvectord offers, and how the hold time is agreed.
+- Say what an OPEN carries, which capabilities ironbgpd offers, and how the hold time is agreed.
 - Read a NOTIFICATION's code and subcode and say who sent it and why.
-- Find each of these in `crates/pathvector-session` and run the tests that check them.
+- Find each of these in `crates/ironbgp-session` and run the tests that check them.
 
 ## The picture: a phone call
 
@@ -55,7 +55,7 @@ Estab.  │◀════════ UPDATEs, KEEPALIVEs every 30 s ═══�
 The rules for each step are a [finite state machine (FSM)](../glossary.md#finite-state-machine-fsm):
 a fixed set of states, and for each state, what each event does. RFC 4271 §8
 defines six states. pathvector has the same six, in `enum State` in
-[`crates/pathvector-session/src/fsm/mod.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-session/src/fsm/mod.rs):
+[`crates/ironbgp-session/src/fsm/mod.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgp-session/src/fsm/mod.rs):
 
 ```text
                   ManualStart, or the IdleHoldTimer expires
@@ -130,7 +130,7 @@ and performs no I/O".
 ```
 
 The transport task, in
-[`crates/pathvector-session/src/transport/mod.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-session/src/transport/mod.rs),
+[`crates/ironbgp-session/src/transport/mod.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgp-session/src/transport/mod.rs),
 owns the socket and the clocks. Its `fn execute` walks the returned actions in
 order: `SendMessage` writes, `StartHoldTimer` arms a deadline, and
 `SessionEstablished` sets up the session's own outbound UPDATE queue and
@@ -139,10 +139,10 @@ test can drive it through any sequence of events in microseconds with no
 network, which is how the hundreds of tests under `fsm/` work.
 
 The bytes on the wire are split into messages by `BgpCodec` in
-[`crates/pathvector-session/src/framing/mod.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-session/src/framing/mod.rs),
+[`crates/ironbgp-session/src/framing/mod.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgp-session/src/framing/mod.rs),
 using the length field of each 19-byte header, and decoded into `enum
 BgpMessage` in
-[`crates/pathvector-session/src/message/mod.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-session/src/message/mod.rs).
+[`crates/ironbgp-session/src/message/mod.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgp-session/src/message/mod.rs).
 
 ## The hello: OPEN and capabilities
 
@@ -160,8 +160,8 @@ BGP Identifier, and our capabilities. Three fields need explaining.
 - **[Capabilities](../glossary.md#capability)** are optional features. A
   feature is used only when both sides list it (RFC 5492).
 
-pathvectord's own list is built in `fn build_local_capabilities` in
-[`crates/pathvectord/src/daemon/capabilities.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/capabilities.rs),
+ironbgpd's own list is built in `fn build_local_capabilities` in
+[`crates/ironbgpd/src/daemon/capabilities.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/daemon/capabilities.rs),
 the same for every peer:
 
 | Capability (code) | What it means | Notes from the code |
@@ -194,7 +194,7 @@ restarts_after_rejecting_open` encodes exactly that one exception.
 
 Not every capability problem rejects the session. If the peer advertises at
 least one Multiprotocol capability but not IPv4 unicast, the session still
-comes up, and pathvectord does not exchange IPv4 routes on it. A peer that
+comes up, and ironbgpd does not exchange IPv4 routes on it. A peer that
 advertises no Multiprotocol capability at all is a plain BGP-4 speaker, and
 IPv4 unicast is negotiated with it (`fn negotiates_ipv4_unicast` in `capabilities.rs`,
 [ADR-055](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-055--ipv4-unicast-is-negotiated-per-session-an-open-with-no-multiprotocol-capability-negotiates-it)).
@@ -203,7 +203,7 @@ IPv4 unicast is negotiated with it (`fn negotiates_ipv4_unicast` in `capabilitie
 
 | Timer | Value in pathvector | What it does |
 |---|---|---|
-| Hold timer | The smaller of the two proposals, or 0 if either proposed 0 (end of `fn validate_open`). Our proposal is `hold_time`, default 90 s (`fn default_hold_time` in `crates/pathvectord/src/config.rs`) | If nothing arrives for this long, send NOTIFICATION code 4, Hold Timer Expired, and hang up |
+| Hold timer | The smaller of the two proposals, or 0 if either proposed 0 (end of `fn validate_open`). Our proposal is `hold_time`, default 90 s (`fn default_hold_time` in `crates/ironbgpd/src/config.rs`) | If nothing arrives for this long, send NOTIFICATION code 4, Hold Timer Expired, and hang up |
 | Keepalive timer | A third of the hold time (`fn keepalive_interval`), as RFC 4271 §4.4 suggests | Send a KEEPALIVE |
 | Connect-retry timer | `connect_retry_time`, default 120 s (`DEFAULT_CONNECT_RETRY_TIME`), never below 1 s (`MIN_CONNECT_RETRY_TIME`) | Paces dialling in Connect and Active |
 | Idle hold timer | 1 s, doubling for a peer that keeps failing, up to 60 s (`IdleHoldPolicy`, `fsm/idle_hold.rs`) | How long to stay in Idle before an automatic retry |
@@ -211,8 +211,8 @@ IPv4 unicast is negotiated with it (`fn negotiates_ipv4_unicast` in `capabilitie
 
 A hold time of 0 turns off both the hold and keepalive timers (`fn
 push_timer_actions`): a legal choice, but then only TCP notices a dead peer.
-pathvectord refuses to *configure* 1 or 2 (`fn check_hold_time` in
-[`crates/pathvectord/src/validation/daemon.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/validation/daemon.rs)),
+ironbgpd refuses to *configure* 1 or 2 (`fn check_hold_time` in
+[`crates/ironbgpd/src/validation/daemon.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/validation/daemon.rs)),
 because RFC 4271 §4.2 says the hold time "MUST be either zero or at least
 three seconds".
 
@@ -221,7 +221,7 @@ find its hold timer overdue while the peer's KEEPALIVE is already sitting
 unread in the socket. So before declaring the peer dead, the transport lets a
 bounded number of already-received messages be read first (`struct
 HoldGrace` in
-[`crates/pathvector-session/src/transport/schedule.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-session/src/transport/schedule.rs),
+[`crates/ironbgp-session/src/transport/schedule.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgp-session/src/transport/schedule.rs),
 issue #253). The bound stops a peer that only sends messages that don't reset
 the timer from postponing expiry forever.
 
@@ -230,7 +230,7 @@ the timer from postponing expiry forever.
 A NOTIFICATION carries an error code, a subcode and optional data, and the
 connection closes right after it (RFC 4271 §4.5). pathvector's codes are
 `enum NotificationError` in
-[`crates/pathvector-session/src/message/notification.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-session/src/message/notification.rs)
+[`crates/ironbgp-session/src/message/notification.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgp-session/src/message/notification.rs)
 (`fn as_codes` gives the numbers):
 
 | Code | Name | Typical cause |
@@ -244,16 +244,16 @@ connection closes right after it (RFC 4271 §4.5). pathvector's codes are
 | 8 | Send Hold Timer Expired | We could not send for the send hold time (RFC 9687) |
 
 Cease is the polite hang-up. Its subcodes (RFC 4486, `enum CeaseError`) say
-why. The ones pathvectord itself sends:
+why. The ones ironbgpd itself sends:
 
 - **2, Administrative Shutdown**: an operator stopped the session
   (`FsmInput::ManualStop`). It may carry a short human-readable reason
   (RFC 9003, `encode_shutdown_message`).
 - **3, Peer De-configured**: the peer was removed (`fn run_command_processor`
-  in [`crates/pathvectord/src/daemon/peer.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/peer.rs)).
+  in [`crates/ironbgpd/src/daemon/peer.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/daemon/peer.rs)).
 - **1, Maximum Number of Prefixes Reached**: the peer sent more routes than
   its configured limit
-  ([`crates/pathvectord/src/daemon/max_prefix_cease.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/max_prefix_cease.rs)).
+  ([`crates/ironbgpd/src/daemon/max_prefix_cease.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/daemon/max_prefix_cease.rs)).
 - **7, Connection Collision Resolution**: closing the losing call of a
   collision (below).
 - **9, [Hard Reset](../glossary.md#hard-reset)** (RFC 8538): a wrapper that
@@ -309,7 +309,7 @@ Two details that are easy to get wrong, and that the code handles explicitly
 Run three state-machine tests:
 
 ```console
-$ cargo test -p pathvector-session --lib -- fsm::tests::test_hold_time_negotiated_to_minimum fsm::tests::test_keepalive_interval_is_third_of_hold_time fsm::tests::test_unacceptable_hold_time_sends_notification
+$ cargo test -p ironbgp-session --lib -- fsm::tests::test_hold_time_negotiated_to_minimum fsm::tests::test_keepalive_interval_is_third_of_hold_time fsm::tests::test_unacceptable_hold_time_sends_notification
 ```
 
 **Predict first**, then read the three tests in `fsm/mod.rs`. Our test config
@@ -335,7 +335,7 @@ The lab's speaker configuration is a real, valid file. Make a copy with
 ```console
 $ T=$(mktemp -d)
 $ sed 's/^bgp_id .*/&\nhold_time  = 2/' lab/common/speaker/pathvectord.toml > "$T/hold2.toml"
-$ cargo run -q -p pathvectord -- check "$T/hold2.toml"; echo "exit $?"
+$ cargo run -q -p ironbgpd -- check "$T/hold2.toml"; echo "exit $?"
 ```
 
 **Predict:** does `check` accept it? What about `hold_time = 0` and
@@ -389,10 +389,10 @@ lab deployed (section 3 of the tutorial).
 $ docker exec clab-pv-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2"
 ```
 
-**Predict** before running it: pathvectord proposes the default hold time and
+**Predict** before running it: ironbgpd proposes the default hold time and
 the router (FRR) is configured with 180 seconds. What hold time and keepalive
 interval will FRR report? Which capabilities will say "advertised and
-received"? What Graceful Restart timer will FRR say pathvectord sent?
+received"? What Graceful Restart timer will FRR say ironbgpd sent?
 
 <details>
 <summary>Answer</summary>
@@ -402,7 +402,7 @@ third of it. "Advertised and received" for 4 Byte AS, Extended Message, Route
 refresh, Address Family IPv4 Unicast and IPv6 Unicast, and Graceful Restart:
 exactly the list `build_local_capabilities` sends (no Role, since the lab
 configures none). "Remote Restart timer is 0 seconds": the lab leaves
-`graceful_restart_time` at 0, so pathvectord advertises the capability with
+`graceful_restart_time` at 0, so ironbgpd advertises the capability with
 no families and asks the router to keep nothing. Section 4 of the tutorial
 shows the full output.
 
@@ -415,13 +415,13 @@ shows the full output.
 - Explain why the FSM returns a list of actions instead of writing to the
   socket, and name the function that carries them out.
 - Given a NOTIFICATION of code 6, subcode 9, explain what it means, what is
-  inside it, and when pathvectord sends one.
+  inside it, and when ironbgpd sends one.
 
 ## Go deeper
 
 - [Sessions and UPDATEs](../bgp/sessions-and-updates.md#how-it-works): the
   protocol rules in full, with the clause-by-clause tables.
-- [pathvector-session compliance table](../gen/rfc/pathvector-session.md):
+- [ironbgp-session compliance table](../gen/rfc/ironbgp-session.md):
   every RFC clause and the test that proves it.
 - [Graceful Restart and End-of-RIB](../bgp/graceful-restart.md), ahead of
   chapter 7.

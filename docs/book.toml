@@ -5,7 +5,7 @@
 
 [book]
 title = "pathvector handbook"
-description = "pathvector, a BGP implementation in Rust: concepts, guides and reference"
+description = "ironbgp, a BGP implementation in Rust: concepts, guides and reference"
 language = "en"
 src = "src"
 

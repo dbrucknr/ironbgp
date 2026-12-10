@@ -66,19 +66,19 @@ and it drops all traffic to and from that address.
 ## What pathvector does
 
 pathvector is a BGP implementation written in Rust. Its daemon,
-`pathvectord`, keeps BGP sessions with routers and offers a management API.
+`ironbgpd`, keeps BGP sessions with routers and offers a management API.
 In the deployment this project is preparing for, a separate
 [controller](../glossary.md#controller) decides which addresses to block and
-asks pathvectord, through that API, to
-[originate](../glossary.md#origination) a route for each one. pathvectord
+asks ironbgpd, through that API, to
+[originate](../glossary.md#origination) a route for each one. ironbgpd
 sends those routes to the router over BGP; the router installs them and drops
-the traffic. When the controller removes a block, pathvectord withdraws the
+the traffic. When the controller removes a block, ironbgpd withdraws the
 route.
 
 ```text
   decides what to block          speaks BGP                forwards traffic
  ┌────────────────────┐  gRPC   ┌─────────────┐   BGP    ┌──────────────────┐
- │     controller     │ ──────▶ │ pathvectord │ ───────▶ │      router      │
+ │     controller     │ ──────▶ │ ironbgpd    │ ───────▶ │      router      │
  │  (not pathvector)  │  API    │             │ UPDATEs  │  installs routes │
  └────────────────────┘         └─────────────┘          │  in its FIB      │
                                                          └────────┬─────────┘

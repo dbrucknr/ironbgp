@@ -1,0 +1,80 @@
+[package]
+name = "ironbgp-client"
+version = "0.2.0"
+description = "gRPC client library for the ironbgp BGP daemon management API"
+readme = "README.md"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+authors = ["Derek Bruckner"]
+repository = "https://github.com/dbrucknr/ironbgp"
+documentation = "https://docs.rs/ironbgp-client"
+homepage = "https://github.com/dbrucknr/ironbgp/tree/main/crates/ironbgp-client"
+categories = ["network-programming"]
+keywords = ["bgp", "routing", "networking", "grpc"]
+include = [
+    "src/**/*",
+    "proto/**/*",
+    "tests/**/*",
+    "build.rs",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE",
+]
+
+[dependencies]
+bytes        = "1"
+futures      = "0.3"
+prost        = "0.14"
+prost-types  = "0.14"
+tonic        = { version = "0.14", features = ["transport", "tls-aws-lc"] }
+tonic-prost  = "0.14"
+tokio        = { version = "1", features = ["net", "time", "sync", "rt-multi-thread", "macros"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+serde        = { version = "1", features = ["derive"], optional = true }
+# Only for the `test-util` feature: throwaway certificates for tests.
+rcgen        = { version = "0.14", default-features = false, features = ["crypto", "pem", "aws_lc_rs"], optional = true }
+# A leaf crate with no required dependencies; shared with the daemon.
+ironbgp-credentials = { path = "../ironbgp-credentials", version = "0.1.0" }
+
+[build-dependencies]
+tonic-prost-build = "0.14"
+
+[dev-dependencies]
+proptest = "1"
+serde_json = "1"
+# Turns on the optional `serde` feature for this crate's own tests. No other
+# workspace member enables it, so without this the serde tests (the TCP MD5
+# password policy among them) would not run in `cargo test --workspace`.
+ironbgp-client = { path = ".", features = ["serde", "test-util"] }
+
+[features]
+serde = ["dep:serde", "ironbgp-credentials/serde"]
+# Certificate generation for tests of the management API's mutual TLS. Not for
+# production use.
+test-util = ["dep:rcgen"]
+
+# docs.rs documents the optional serde support and the test utilities too.
+[package.metadata.docs.rs]
+all-features = true
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all          = { level = "warn", priority = -1 }
+pedantic     = { level = "warn", priority = -1 }
+# Pedantic lints added in Rust 1.99 that fire on idiomatic code:
+#  - assert_is_empty: `assert_eq!(x, [])` often needs a type-annotated cast
+#    (e.g. `[] as [(Ipv4Addr, u8); 0]`) to compile, which is worse than
+#    `assert!(x.is_empty())`.
+#  - unused_async_trait_impl: test mocks and platform stubs must keep
+#    `async fn` to match the trait signature.
+assert_is_empty          = "allow"
+unused_async_trait_impl  = "allow"
+# Suppress lints that fire in prost/tonic generated code included via OUT_DIR.
+# clippy uses physical file spans so crate-level allow is the only reliable fix.
+doc_markdown               = "allow"
+trivially_copy_pass_by_ref = "allow"
+default_trait_access       = "allow"
+too_many_lines             = "allow"

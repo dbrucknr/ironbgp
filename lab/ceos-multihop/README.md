@@ -19,7 +19,7 @@ speaker 198.51.100.2/24  --eth1--  mid  --eth2--  router (cEOS) 203.0.113.1/24
 | `half` | `ebgp_multihop = 2` on the IPv4 peer only | `ebgp-multihop 2` | IPv4 Established, IPv6 never | control for the runner: a one-family success must not be judged `down` |
 
 ```sh
-lab/ceos-multihop/run.sh <pathvectord image> <cEOS image> [<evidence dir>]
+lab/ceos-multihop/run.sh <ironbgpd image> <cEOS image> [<evidence dir>]
 ```
 
 builds nothing: give it an image built as in [`../README.md`](../README.md). It

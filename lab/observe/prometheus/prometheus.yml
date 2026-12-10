@@ -29,7 +29,7 @@ scrape_configs:
       - targets: ["clab-pv-observe-router:50001"]
         labels: {node: router}
 
-  # pathvector-lab probe-exporter, on the host: the management network's
+  # ironbgp-lab probe-exporter, on the host: the management network's
   # gateway (containerlab's default 172.20.20.0/24).
   - job_name: probe
     static_configs:

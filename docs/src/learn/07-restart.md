@@ -8,23 +8,23 @@
 
 **TL;DR**
 
-1. Graceful Restart lets a router keep pathvectord's routes, marked stale, while pathvectord is away; End-of-RIB says "everything is re-sent".
-2. pathvectord keeps no originated routes across its own restart: the controller replays them, and two opt-in settings decide whether the router may keep its copy meanwhile.
+1. Graceful Restart lets a router keep ironbgpd's routes, marked stale, while ironbgpd is away; End-of-RIB says "everything is re-sent".
+2. ironbgpd keeps no originated routes across its own restart: the controller replays them, and two opt-in settings decide whether the router may keep its copy meanwhile.
 3. `shutdown_mode` chooses what a stop tells the router: `withdraw` takes the signs down, `retain` leaves them up; a `withdraw` stop that cannot confirm the router heard exits with status 3.
 
 **What you'll be able to do after this**
 
-- Say what a router does with pathvectord's routes when the session drops, when it comes back, and when End-of-RIB arrives, citing RFC 4724 §4.2.
-- Predict the Forwarding State bit of pathvectord's first OPEN after a start, from its configuration and how the previous process stopped.
+- Say what a router does with ironbgpd's routes when the session drops, when it comes back, and when End-of-RIB arrives, citing RFC 4724 §4.2.
+- Predict the Forwarding State bit of ironbgpd's first OPEN after a start, from its configuration and how the previous process stopped.
 - Predict what each `shutdown_mode` sends to each kind of peer, and the exit status of the stop.
 - Find the code for each of these decisions.
 
 ## The picture: keep the lights on while I reboot
 
-Think of the routes pathvectord sends as road signs it has asked the router
+Think of the routes ironbgpd sends as road signs it has asked the router
 to put up ("to reach 203.0.113.10, go via me"). Without any agreement, when
 the phone call between them (the [session](../glossary.md#session)) ends,
-the router takes every one of pathvectord's signs down at once.
+the router takes every one of ironbgpd's signs down at once.
 
 [Graceful Restart](../glossary.md#graceful-restart) (RFC 4724) is a deal
 struck at the start of the call: "if I drop off, keep the lights on, and keep
@@ -37,7 +37,7 @@ marker, an UPDATE with nothing in it. When it arrives, any sign still marked
 stale was not re-sent, so the router takes it down.
 
 ```text
-  pathvectord                                         router (Graceful Restart helper)
+  ironbgpd                                         router (Graceful Restart helper)
   ───────────                                         ───────────────────────────────
   session up, signs sent ────── UPDATEs ───────────▶  signs up
         ✕ process stops / connection dies             keeps signs, marks them STALE
@@ -53,7 +53,7 @@ Three details of the deal decide everything below.
 
 - **The Restart Time.** In its OPEN, each side states how many seconds the
   other may keep its routes after the connection drops. The
-  [Restart Time](../glossary.md#restart-time) is pathvectord's
+  [Restart Time](../glossary.md#restart-time) is ironbgpd's
   `[daemon] graceful_restart_time`. RFC 4724 §4.2: "If the session does not
   get re-established within the "Restart Time" that the peer advertised
   previously, the Receiving Speaker MUST delete all the stale routes".
@@ -70,20 +70,20 @@ Three details of the deal decide everything below.
   9 wrapping the real reason) drops them; any other NOTIFICATION keeps them
   stale.
 
-## What pathvectord puts in its OPEN
+## What ironbgpd puts in its OPEN
 
 `fn build_local_capabilities` in
-[`crates/pathvectord/src/daemon/capabilities.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/capabilities.rs)
+[`crates/ironbgpd/src/daemon/capabilities.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/daemon/capabilities.rs)
 builds the capability. With `graceful_restart_time = 0` (the default) it
 sends the capability with no address families and no flags: peers still send
-End-of-RIB, but keep nothing for pathvectord when the session drops. With a
+End-of-RIB, but keep nothing for ironbgpd when the session drops. With a
 non-zero value it lists IPv4 and IPv6 unicast, always sets the N bit, sets
 the R ("I have restarted") bit only when `restarting = true` and the restart
 window is open, and clamps the time to 4095 seconds, the largest the 12-bit
 field holds.
 
 The F bit is chosen in
-[`crates/pathvectord/src/daemon/gr_local.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/gr_local.rs):
+[`crates/ironbgpd/src/daemon/gr_local.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/daemon/gr_local.rs):
 
 - `fn LocalRestartBits::for_open`: a peer this process has **already** had an
   Established session with gets F = 1 and R = 0 (`RE_ESTABLISHING`). The
@@ -93,7 +93,7 @@ The F bit is chosen in
   - `forwarding_state_after_restart` **and** the previous process stopped for
     a planned restart. The stopping process writes a record file
     (`fn record` in
-    [`crates/pathvectord/src/planned_restart.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/planned_restart.rs));
+    [`crates/ironbgpd/src/planned_restart.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/planned_restart.rs));
     every start removes it before any session (`fn take`) and believes it only
     if it says `state = planned` and is younger than the Restart Time
     ([ADR-027](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-027--opt-in-forwarding-state-bit-after-a-planned-restart)).
@@ -105,7 +105,7 @@ Both settings are off by default, and validation refuses either one unless
 `graceful_restart_time > 0`, `replay_timeout` is above zero and below the
 Restart Time, `fib_install = false` and `shutdown_mode = "retain"`
 (`fn check_forwarding_state_for` in
-[`crates/pathvectord/src/validation/daemon.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/validation/daemon.rs)).
+[`crates/ironbgpd/src/validation/daemon.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/validation/daemon.rs)).
 The rule
 behind the default is RFC 4724 §4.1: the F bit "can be set only if the
 forwarding state has indeed been preserved for that address family during
@@ -124,13 +124,13 @@ Originated routes are **ephemeral**. `OriginateRoute` answers with
 `persistence = EPHEMERAL`, and a restarted daemon originates nothing until
 the controller sends its routes again. The full list of what survives is the
 persistence matrix in
-[`crates/pathvectord/PERSISTENCE.md`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/PERSISTENCE.md#persistence-matrix):
+[`crates/ironbgpd/PERSISTENCE.md`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/PERSISTENCE.md#persistence-matrix):
 dynamic peers and stored policy changes survive; originated routes, received
 routes, counters and a maximum-prefix hold-down do not.
 
-With `forwarding_state_after_crash` on, pathvectord also keeps an
+With `forwarding_state_after_crash` on, ironbgpd also keeps an
 append-only file of every origination and withdrawal
-([`crates/pathvectord/src/originated_store.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/originated_store.rs)).
+([`crates/ironbgpd/src/originated_store.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/originated_store.rs)).
 It is never read back into the RIB and never advertised. Its only job is to
 prove, at the next start, that the set of routes the previous process
 originated is known in full, which is what "forwarding state preserved"
@@ -150,26 +150,26 @@ true:
 - `CompleteReplay` drops the stale part of the file
   (`fn OriginatedStore::replay_completed`).
 
-## pathvectord as the receiving side
+## ironbgpd as the receiving side
 
-The same rules run the other way for routes pathvectord *learns* from a
+The same rules run the other way for routes ironbgpd *learns* from a
 peer that restarts. The code is in
-[`crates/pathvectord/src/daemon/gr.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/gr.rs)
+[`crates/ironbgpd/src/daemon/gr.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/daemon/gr.rs)
 and
-[`gr_rules.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/gr_rules.rs):
+[`gr_rules.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/daemon/gr_rules.rs):
 
-| Event | What pathvectord does | Code |
+| Event | What ironbgpd does | Code |
 |---|---|---|
-| A Graceful Restart peer's connection ends without a NOTIFICATION (or with one, when N was exchanged and it was not a Hard Reset) | Marks the peer's routes stale and re-runs them through import policy, so a stale route is still filtered like a fresh one; routes already stale from an earlier restart are deleted first when N was not exchanged | `fn DaemonState::on_terminated` in [`peer.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/peer.rs), `fn mark_stale_and_repropagate`, `fn delete_still_stale_routes` |
+| A Graceful Restart peer's connection ends without a NOTIFICATION (or with one, when N was exchanged and it was not a Hard Reset) | Marks the peer's routes stale and re-runs them through import policy, so a stale route is still filtered like a fresh one; routes already stale from an earlier restart are deleted first when N was not exchanged | `fn DaemonState::on_terminated` in [`peer.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/daemon/peer.rs), `fn mark_stale_and_repropagate`, `fn delete_still_stale_routes` |
 | The peer comes back | Keeps a family's stale routes only if the **new** OPEN lists the family with F set; otherwise removes them at once (RFC 4724 §4.2) | `fn stale_routes_on_reestablishment` |
-| End-of-RIB arrives | Withdraws every route still stale for that family | `fn apply_update` in [`route.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/route.rs) |
+| End-of-RIB arrives | Withdraws every route still stale for that family | `fn apply_update` in [`route.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/daemon/route.rs) |
 | The peer never sends End-of-RIB | The per-peer `stale_route_time` (default 180 s, `0` disables) removes routes stale for that long, session up or not (RFC 8538 §4.1, which made this timer mandatory) | `fn on_stale_timer` |
-| The session is not back within the peer's Restart Time | Deletes all its stale routes | `fn on_gr_deadline` in [`event_loop/timers.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/event_loop/timers.rs), via `fn GracefulRestartState::drain_expired` |
+| The session is not back within the peer's Restart Time | Deletes all its stale routes | `fn on_gr_deadline` in [`event_loop/timers.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/daemon/event_loop/timers.rs), via `fn GracefulRestartState::drain_expired` |
 
 ## Stopping: `withdraw` or `retain`
 
-When pathvectord is asked to stop (SIGTERM or SIGINT), `fn shut_down` in
-[`crates/pathvectord/src/shutdown/coordinator.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/shutdown/coordinator.rs)
+When ironbgpd is asked to stop (SIGTERM or SIGINT), `fn shut_down` in
+[`crates/ironbgpd/src/shutdown/coordinator.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/shutdown/coordinator.rs)
 runs four steps inside `[daemon] shutdown_deadline` (default 5 s, at most
 300):
 
@@ -184,11 +184,11 @@ runs four steps inside `[daemon] shutdown_deadline` (default 5 s, at most
 
 Step 3 sends what `[daemon] shutdown_mode` asks for. `fn closing_commands`
 in
-[`crates/pathvectord/src/shutdown/policy.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/shutdown/policy.rs)
+[`crates/ironbgpd/src/shutdown/policy.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/shutdown/policy.rs)
 turns the mode into a session command, and the session decides from the
 OPENs it exchanged (`fn Fsm::stop_for_restart` and
 `fn Fsm::hard_reset_if_negotiated` in
-[`crates/pathvector-session/src/fsm/mod.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-session/src/fsm/mod.rs)).
+[`crates/ironbgp-session/src/fsm/mod.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgp-session/src/fsm/mod.rs)).
 A [Cease](../glossary.md#cease) is the NOTIFICATION code meaning "I am
 ending this on purpose"; here its subcode is Administrative Shutdown
 (RFC 4486 §4).
@@ -199,13 +199,13 @@ ending this on purpose"; here its subcode is Administrative Shutdown
 | `retain`: leave them up and ask the neighbour to hold them | plain Cease: keeps them stale | **no NOTIFICATION**, the connection is just closed: keeps them stale | Cease: drops our routes (it never agreed to keep any) |
 
 The middle cell of `retain` is the surprising one. Without N, any
-NOTIFICATION would make the router drop the routes, so pathvectord closes
+NOTIFICATION would make the router drop the routes, so ironbgpd closes
 the connection without one; RFC 4724 §4.2 has the router retain routes when
 it "detects termination of the TCP session". "Graceful Restart peer" here
 means our OPEN listed families (`graceful_restart_time > 0`) and the peer's
 carried the capability.
 
-`withdraw` also removes the routes pathvectord installed in the local kernel;
+`withdraw` also removes the routes ironbgpd installed in the local kernel;
 `retain` leaves them, and the next start removes what is left.
 
 ### The close drain and exit status 3
@@ -216,7 +216,7 @@ ends its sending direction with a TCP FIN (TCP's "I have nothing more to
 send") and hands the connection to a drain, which reads and discards
 whatever arrives until the peer sends its own FIN (`fn discard_until_closed`
 in
-[`crates/pathvector-session/src/transport/link.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-session/src/transport/link.rs)).
+[`crates/ironbgp-session/src/transport/link.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgp-session/src/transport/link.rs)).
 A peer that ends its side has read the Cease.
 
 If the drain closes first while the peer is still sending, Linux answers
@@ -227,10 +227,10 @@ keeps our routes as stale until its timer ends. So
 gives the drains all of the stop's time: `fn shut_down` holds every drain to
 `shutdown_deadline` minus 250 ms (`GRACE`), never less than the sessions'
 half (`fn CloseDrains::hold_until` in
-[`crates/pathvector-session/src/transport/drains.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-session/src/transport/drains.rs)).
+[`crates/ironbgp-session/src/transport/drains.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgp-session/src/transport/drains.rs)).
 
 `fn Stopped::exit_code` in
-[`crates/pathvectord/src/daemon/bootstrap.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/bootstrap.rs)
+[`crates/ironbgpd/src/daemon/bootstrap.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/daemon/bootstrap.rs)
 then picks the exit status:
 
 | Status | Meaning |
@@ -253,7 +253,7 @@ to end its side after a Cease (ADR-075, Consequences;
 
 ### 1. Predict the F bit
 
-Read `fn first_open_forwarding` in `crates/pathvectord/src/daemon/gr_local.rs`.
+Read `fn first_open_forwarding` in `crates/ironbgpd/src/daemon/gr_local.rs`.
 For each case, predict F on the first OPEN to a peer: (a) both settings off,
 after a planned `retain` stop; (b) `forwarding_state_after_restart` on, after
 a SIGKILL; (c) `forwarding_state_after_crash` on, after a SIGKILL, store
@@ -261,7 +261,7 @@ intact; (d) the same process, after the session dropped and came back. Then
 run the tests that pin it:
 
 ```console
-$ CARGO_BUILD_JOBS=4 chrt --idle 0 nice -n 19 cargo test -p pathvectord --bin pathvectord first_open_forwarding
+$ CARGO_BUILD_JOBS=4 chrt --idle 0 nice -n 19 cargo test -p ironbgpd --bin ironbgpd first_open_forwarding
 ```
 
 <details><summary>Answer</summary>
@@ -279,13 +279,13 @@ and `spawn_config_first_open_forwarding_reaches_the_first_open_only` as `ok`
 
 ### 2. What does `retain` send?
 
-Read the table at the top of `crates/pathvectord/src/shutdown/policy.rs`.
+Read the table at the top of `crates/ironbgpd/src/shutdown/policy.rs`.
 Predict what a peer that negotiated Graceful Restart **without** the N bit
-receives when pathvectord stops in `retain` mode, and why. Then check the
+receives when ironbgpd stops in `retain` mode, and why. Then check the
 command the daemon passes to the session:
 
 ```console
-$ CARGO_BUILD_JOBS=4 chrt --idle 0 nice -n 19 cargo test -p pathvectord --bin pathvectord withdraw_asks_for_a_hard_reset_and_retain_for_a_restart
+$ CARGO_BUILD_JOBS=4 chrt --idle 0 nice -n 19 cargo test -p ironbgpd --bin ironbgpd withdraw_asks_for_a_hard_reset_and_retain_for_a_restart
 ```
 
 <details><summary>Answer</summary>
@@ -308,7 +308,7 @@ second SIGTERM during the stop. Check against `fn Stopped::exit_code` and its
 tests:
 
 ```console
-$ CARGO_BUILD_JOBS=4 chrt --idle 0 nice -n 19 cargo test -p pathvectord --bin pathvectord exit_code_tests
+$ CARGO_BUILD_JOBS=4 chrt --idle 0 nice -n 19 cargo test -p ironbgpd --bin ironbgpd exit_code_tests
 ```
 
 <details><summary>Answer</summary>
@@ -332,7 +332,7 @@ running with the Graceful Restart speaker configuration
 Originate the block, then kill the TCP connection without a NOTIFICATION:
 
 ```console
-$ pathvector route originate 203.0.113.10/32 --next-hop 198.51.100.2 --community 64496:666
+$ ironbgp route originate 203.0.113.10/32 --next-hop 198.51.100.2 --community 64496:666
 $ docker exec clab-pv-frr-block-speaker ss -K -tn state established '( sport = :179 or dport = :179 )'
 $ docker exec clab-pv-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
 ```
@@ -345,7 +345,7 @@ and does the route ever leave the router's kernel table
 <details><summary>Answer</summary>
 
 The route is still there, marked `(stale)`, with a countdown from the
-120-second Restart Time. When pathvectord reconnects, FRR shows `F bit: True`
+120-second Restart Time. When ironbgpd reconnects, FRR shows `F bit: True`
 for both families, because the same process had the session before
 (`RE_ESTABLISHING`). The kernel log shows a single install and no deletion:
 the block held throughout. Try `vtysh -c "clear bgp 198.51.100.2"` next: FRR
@@ -356,10 +356,10 @@ being removed and re-installed about two seconds later.
 
 ## You've got it if you can…
 
-- Explain why pathvectord's first OPEN after a start says F = 0 by default,
+- Explain why ironbgpd's first OPEN after a start says F = 0 by default,
   and name the two settings and the evidence each needs to say F = 1.
 - Say, for each `shutdown_mode` and kind of peer, whether the router keeps
-  pathvectord's routes after a stop, and what is on the wire.
+  ironbgpd's routes after a stop, and what is on the wire.
 - Explain what exit status 3 means, why waiting for the peer's FIN matters,
   and which setting bounds that wait.
 
@@ -368,7 +368,7 @@ being removed and re-installed about two seconds later.
 - [Graceful Restart and End-of-RIB](../bgp/graceful-restart.md): the RFC
   clauses, quoted.
 - [Restart and persistence](../how/restart.md) and
-  [`PERSISTENCE.md`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/PERSISTENCE.md):
+  [`PERSISTENCE.md`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/PERSISTENCE.md):
   the persistence matrix, the replay hold and the sidecar.
 - [Supervision, health and shutdown](../how/supervision.md).
 - [The containerlab tutorial](../tutorials/containerlab/index.md), "Keep

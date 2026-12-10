@@ -1,15 +1,15 @@
 # Observe lab: daemon, host and router on one timeline
 
-The [`ceos-block`](../README.md) lab (pathvectord, an Arista cEOS router, a
+The [`ceos-block`](../README.md) lab (ironbgpd, an Arista cEOS router, a
 probe source and sink) with an observability stack beside it, so that while a
-scenario runs you can watch pathvectord, the host and the router on one live
-timeline in Grafana, and keep the data afterwards. Nothing in pathvectord
+scenario runs you can watch ironbgpd, the host and the router on one live
+timeline in Grafana, and keep the data afterwards. Nothing in ironbgpd
 changes: it is observed through its Prometheus endpoint, `/proc`, `ss`, the
 probe stream and the router's gNMI telemetry.
 
 ```text
                          pull, 1 s                          push (gNMI)
- speaker  pathvectord /metrics :9179  ────┐       ┌──── gnmic ◄──── router (cEOS) gNMI :6030
+ speaker  ironbgpd /metrics :9179     ────┐       ┌──── gnmic ◄──── router (cEOS) gNMI :6030
           procmon   (speaker netns) :9101 ┤       │ remote write       ON_CHANGE: BGP state, prefix counts
  router   routermon (router netns) :50001 ┼──► prometheus ◄─┘        SAMPLE 1 s: EOS agents' CPU, memory
  host     probe-exporter :9102  ──────────┘   127.0.0.1:9090
@@ -29,10 +29,10 @@ community, discard next hop) plus a gNMI server.
 
 | Source | How | Rate | Why |
 |---|---|---|---|
-| pathvectord's own metrics (`pathvectord_*`) | Prometheus scrape | 1 s | aggregates (gauges, counters, histograms) need no timestamps of their own; no daemon change |
-| pathvectord process, threads, BGP socket; host CPU/load/memory | `hosts/procmon.py` sidecar in the speaker's netns, scraped | 1 s | see [Why a sidecar](#why-a-sidecar-and-not-node-exporter) |
+| ironbgpd's own metrics (`pathvectord_*`) | Prometheus scrape | 1 s | aggregates (gauges, counters, histograms) need no timestamps of their own; no daemon change |
+| ironbgpd process, threads, BGP socket; host CPU/load/memory | `hosts/procmon.py` sidecar in the speaker's netns, scraped | 1 s | see [Why a sidecar](#why-a-sidecar-and-not-node-exporter) |
 | EOS agents (Bgp-main, IpRib, FibServices, KernelFib, Sysdb) at 1 s; router's BGP socket | the same script in the router's netns (`routermon`), scraped | 1 s | EOS refreshes its own process telemetry only every 30 s |
-| block and unblock latency | `pathvector-lab probe-exporter` on the host, from the sender's and sink's logs, scraped | 1 s | judged as a run's report judges them, on the same clock and timeline |
+| block and unblock latency | `ironbgp-lab probe-exporter` on the host, from the sender's and sink's logs, scraped | 1 s | judged as a run's report judges them, on the same clock and timeline |
 | router BGP state and prefix counts | gNMI ON_CHANGE, gnmic → Prometheus remote write | as it changes | push, with the router's own timestamp |
 | router agents' CPU and memory | gNMI SAMPLE 1 s, gnmic → remote write | 1 s (values refresh every 30 s) | these leaves do not support on-change usefully |
 
@@ -102,13 +102,13 @@ The source sends a target and a control probe to each family every tick
 (`probe.py send`, unchanged, from `../common/hosts`). Both the sender and the
 sink log every datagram: the sender each one it sent (dst, seq, send time),
 the sink each one it received. Both logs go to `run/` (a bind mount into the
-source and the sink), and `pathvector-lab probe-exporter` reads them there on
+source and the sink), and `ironbgp-lab probe-exporter` reads them there on
 the host. So the sender's timeline reaches the exporter out of band, never
 through the path being blocked, and nothing about it is inferred from the
 probes that arrive. `burst.py` marks the time of each block and unblock RPC
 (`POST /mark`).
 
-The exporter is `tools/pathvector-lab`'s own judgement, made live
+The exporter is `tools/ironbgp-lab`'s own judgement, made live
 (`src/live.rs`). It joins the logs with `probe::Join`, the code `probe::parse`
 uses for a run's report, and reports exactly what `block_window` and
 `unblock_window` return for each window:
@@ -122,7 +122,7 @@ uses for a run's report, and reports exactly what `block_window` and
   (`restored_within`).
 
 Resolution is one probe tick: 2 ms at the default 500 probes/s
-(`PV_OBS_PROBE_RATE`). Both include the `pathvector` client's own start (a
+(`PV_OBS_PROBE_RATE`). Both include the `ironbgp` client's own start (a
 process per RPC; `burst.py` prints it as `rpc_p50`). Control probes lost are
 counted once the control's path has delivered one (must stay 0).
 
@@ -132,7 +132,7 @@ When a result is final is a property of the logs, not a tuned value
 - A probe's fate is final once the sink's log has reached its send time plus
   `--settle`. A receipt later than that is not applied, and is counted in
   `pv_lab_probe_late_receipts_total`.
-- Live results equal what `pathvector-lab probe-judge` says for the same
+- Live results equal what `ironbgp-lab probe-judge` says for the same
   logs, at any point. Each rule above is one function that both call. The
   windows are judged by the report's code (`probe::block_window` and
   `unblock_window`). On a copy of logs still being written, probe-judge
@@ -189,11 +189,11 @@ When a result is final is a property of the logs, not a tuned value
 Restarting the exporter re-reads both logs and the current run's marks, and
 judges the run again from the start. `marks.log` keeps earlier runs' marks,
 and they are never judged against a later run. Tests in
-`tools/pathvector-lab/tests/exporter_process.rs` run the exporter as a
+`tools/ironbgp-lab/tests/exporter_process.rs` run the exporter as a
 process across a redeploy, on a `marks.log` it cannot read, replay or write,
 on a `sent.log` it cannot read, and on malformed requests.
 
-Replay tests in `tools/pathvector-lab/tests/live_replay.rs` feed probe logs
+Replay tests in `tools/ironbgp-lab/tests/live_replay.rs` feed probe logs
 through the live judgement. Each requires the result to equal the report's for
 the same logs. The streams include the shapes that broke the earlier,
 inferring exporter:
@@ -213,27 +213,27 @@ restores (bounded state and per-poll work, judged as probe-judge judges them
 after most of their probes are forgotten), and 300 seeded random streams. They run in `cargo test` (CI's Test job):
 
 ```sh
-cargo test -p pathvector-lab --test live_replay
+cargo test -p ironbgp-lab --test live_replay
 ```
 
 ## Running it
 
 Requirements: those of the [containerlab tutorial](../../docs/src/tutorials/containerlab/index.md),
 a cEOS-lab image you imported yourself (`docker import cEOS-lab-4.32.0F.tar.xz
-ceos:4.32.0F`), the `pathvector` client on `PATH` (or `PV_OBS_CLI`), and
+ceos:4.32.0F`), the `ironbgp` client on `PATH` (or `PV_OBS_CLI`), and
 Python 3 on the host. All other images are pinned by digest and pulled on the
 first deploy: Prometheus 3.8.0, Grafana 12.3.0, gnmic 0.42.1, netshoot, and
 grpcurl 1.9.3 for `burst.py load`.
 
 ```sh
-docker build --target pathvectord -f tools/pathvector-e2e/Dockerfile.pathvectord \
-    --build-arg CARGO_PROFILE=release -t pathvector-lab:observe .
-cargo build --release -p pathvector-lab
+docker build --target ironbgpd -f tools/ironbgp-e2e/Dockerfile.ironbgpd \
+    --build-arg CARGO_PROFILE=release -t ironbgp-lab:observe .
+cargo build --release -p ironbgp-lab
 cd lab/observe
 mkdir -p run                          # the probe logs; create it as yourself
-export PV_LAB_SPEAKER_IMAGE=pathvector-lab:observe CLAB_LABDIR_BASE=/tmp
+export PV_LAB_SPEAKER_IMAGE=ironbgp-lab:observe CLAB_LABDIR_BASE=/tmp
 containerlab deploy -t topology.clab.yml
-../../target/release/pathvector-lab probe-exporter --dir run \
+../../target/release/ironbgp-lab probe-exporter --dir run \
     --listen 127.0.0.1:9102 --listen 172.20.20.1:9102 \
     --pair 203.0.113.10=203.0.113.11 --pair 2001:db8:200::10=2001:db8:200::11 &
 ```
@@ -266,12 +266,12 @@ Drive it:
 ```
 
 `load` and `unload` send `--batch` routes per request (default 10,000).
-pathvectord refuses a request over its 4 MiB decode limit before applying any
+ironbgpd refuses a request over its 4 MiB decode limit before applying any
 of it (one request of 131,070 routes is about 5.4 MB), so `burst.py` splits a
 refused request in two and sends both halves: every route is sent once, in
 order, whatever the batch size. The router accepts any number of routes from
 the speaker (`maximum-routes 0`); with EOS's default of 12,000 it would end the
-session. `tools/pathvector-lab/tests/burst_script.rs` checks the batching
+session. `tools/ironbgp-lab/tests/burst_script.rs` checks the batching
 against a fake `docker` that refuses large requests.
 
 `cycles` never waits without bound. A mark the exporter keeps answering 503
@@ -279,7 +279,7 @@ against a fake `docker` that refuses large requests.
 (default 3 × `--settle`, which should match the exporter's). Any failure
 (an RPC, a refused mark, the exporter unreachable, Ctrl-C) prints the reason,
 withdraws the target's route so the lab is not left blocked (or says that
-it could not), and exits 1. `tools/pathvector-lab/tests/burst_script.rs`
+it could not), and exits 1. `tools/ironbgp-lab/tests/burst_script.rs`
 runs it against an exporter that refuses every mark.
 
 ### Keeping the data
@@ -292,7 +292,7 @@ containerlab destroy -t topology.clab.yml --cleanup
 kill %1                               # the probe exporter
 ```
 
-`pathvector-lab probe-judge --dir /path/to/run-dir/probe` judges the exported
+`ironbgp-lab probe-judge --dir /path/to/run-dir/probe` judges the exported
 probe logs and marks offline, by the exporter's rules. Give it the exporter's
 `--settle` if that was not the default (5 s).
 
@@ -308,7 +308,7 @@ The snapshot keeps the gNMI samples with the router's timestamps.
 [the flow model](../../docs/src/how/flow-model.md) live, each stage coloured by
 how long it was at its bound and each arrow labelled with its rate.
 [FLOW-DIAGRAM.md](FLOW-DIAGRAM.md) explains the colours and maps every box
-and arrow to its metric and query. `tools/pathvector-lab/tests/observe_dashboards.rs`
+and arrow to its metric and query. `tools/ironbgp-lab/tests/observe_dashboards.rs`
 (CI's Test job) checks that every dashboard parses and uses the provisioned
 datasource, that the canvas reads only fields its own queries produce, and
 that FLOW-DIAGRAM.md lists each of those queries verbatim.
@@ -321,14 +321,14 @@ description in Grafana; in short:
 |---|---|---|
 | Block and unblock latency, p50/p99 over 30 s | the latency histograms; dots are each cycle's latest value | probe exporter |
 | Cycles and failures in the time range | blocks marked, marks judged unresolved, control probes lost, target probes delivered after a block (probe.rs `block_window`), late receipts, late marks, marks pending, the sink log's lag, exporter not ready, marks.log read failures, log read failures, marks not kept, bad log lines, HTTP errors (all but the first must be 0, or near it) | probe exporter |
-| Outbound pending prefixes and oldest pending | `pathvectord_bgp_outbound_pending_prefixes`, `..._oldest_pending_seconds` | pathvectord |
-| UPDATEs per second | rate of `pathvectord_bgp_updates_{sent,received}_total` | pathvectord |
-| State lock wait / hold, p99 by call site | `pathvectord_state_lock_{wait,hold}_seconds` | pathvectord |
-| pathvectord CPU and RSS | user/system CPU (cores), resident set | procmon |
-| pathvectord CPU by thread name | per-thread CPU, summed by name | procmon |
-| Routes: originated, advertised | `pathvectord_bgp_originated_routes`, `..._adj_rib_out_prefixes` | pathvectord |
+| Outbound pending prefixes and oldest pending | `pathvectord_bgp_outbound_pending_prefixes`, `..._oldest_pending_seconds` | ironbgpd |
+| UPDATEs per second | rate of `pathvectord_bgp_updates_{sent,received}_total` | ironbgpd |
+| State lock wait / hold, p99 by call site | `pathvectord_state_lock_{wait,hold}_seconds` | ironbgpd |
+| ironbgpd CPU and RSS | user/system CPU (cores), resident set | procmon |
+| ironbgpd CPU by thread name | per-thread CPU, summed by name | procmon |
+| Routes: originated, advertised | `pathvectord_bgp_originated_routes`, `..._adj_rib_out_prefixes` | ironbgpd |
 | BGP socket queues (both ends) | Send-Q, notsent, Recv-Q of the session's socket at the speaker and at the router | procmon, routermon |
-| Session up | pathvectord's `session_up` and the router's session-state == Established | pathvectord, gNMI |
+| Session up | ironbgpd's `session_up` and the router's session-state == Established | ironbgpd, gNMI |
 | Router: prefixes from the speaker | received, pre-policy, installed per family | gNMI on-change |
 | Router: BGP FSM state | session-state as FSM number, established-transitions | gNMI on-change |
 | Router agents: CPU / memory (gNMI) | EOS agents' CPU (cores) and memory, 30 s refresh | gNMI sample |
@@ -342,14 +342,14 @@ First evidence, 2026-12-06, cEOS 4.32.0F, x86-64 host with 32 CPUs shared
 with other work (1-minute load given per run). Each run: `load --count 3000`,
 `cycles --n 40 --hold 0.3 --gap 0.3`, `unload`, about 27.5 s. "scrape" is the
 lab as it is; "none" is the same with the Prometheus container stopped, so
-nothing scrapes pathvectord or the sidecars. pathvectord's CPU is the change
+nothing scrapes ironbgpd or the sidecars. ironbgpd's CPU is the change
 in utime + stime of its process over the run (10 ms ticks); latencies are
 from the probe exporter's per-cycle results (the Python exporter this lab
 had then, which inferred the timeline from the probes that arrived; these
 cycles had no loss at a window's edge, which is where it was wrong). Runs
 alternated.
 
-| Run | Mode | Load 1m | pathvectord CPU | CPU % of a core | block p50 | block p99 | unblock p99 |
+| Run | Mode | Load 1m | ironbgpd CPU | CPU % of a core | block p50 | block p99 | unblock p99 |
 |---|---|---|---|---|---|---|---|
 | 0 | scrape | 1.09 | 0.30 s | 1.09 | 8.70 ms | 10.04 ms | 11.02 ms |
 | 1 | none | 6.50 | 0.29 s | 1.03 | 9.18 ms | 21.51 ms | 19.51 ms |
@@ -358,7 +358,7 @@ alternated.
 | 4 | scrape | 2.60 | 0.32 s | 1.16 | 8.99 ms | 10.13 ms | 10.53 ms |
 | 5 | none | 1.42 | 0.26 s | 0.95 | 8.58 ms | 10.79 ms | 10.46 ms |
 
-Scraping at 1 s costs pathvectord about 0.04 s of CPU per 27.5 s run (1.12 %
+Scraping at 1 s costs ironbgpd about 0.04 s of CPU per 27.5 s run (1.12 %
 against 0.99 % of a core on average): about 1.5 ms of CPU per scrape, near the
 10 ms tick resolution of three runs, so a bound rather than a precise figure.
 Block latency shows no effect: p50 8.7-9.0 ms either way, p99 10.0-10.5 ms
@@ -369,7 +369,7 @@ p99: it is the largest of the 40.
 
 ## Known gaps
 
-- pathvectord's gRPC event streams (`WatchPeers`, `WatchRoutes`) are not on
+- ironbgpd's gRPC event streams (`WatchPeers`, `WatchRoutes`) are not on
   the timeline yet; they would add per-event daemon timestamps.
 - The router-side prefix counters refresh about every 2 s on cEOS, so they
   show sustained changes, not sub-second blocks; the probe and the

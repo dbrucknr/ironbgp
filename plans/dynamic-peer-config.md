@@ -10,7 +10,7 @@ TODO.md under "Dynamic peer reconfiguration".
 
 ## Motivation (original)
 
-pathvectord currently reads its configuration once at startup. Adding, removing, or
+ironbgpd currently reads its configuration once at startup. Adding, removing, or
 modifying a peer requires a full daemon restart — which drops all sessions, flushes
 the Loc-RIB, and causes a reconvergence event visible to every connected peer. This
 is the primary operational gap separating pathvector from a production-grade
@@ -52,10 +52,10 @@ message RemovePeerResponse {
 | File | Change |
 |---|---|
 | `proto/pathvector.proto` | Add `AddPeer`, `RemovePeer`, `UpdatePeer` RPCs + messages |
-| `crates/pathvectord/src/grpc.rs` | Implement the three handlers |
-| `crates/pathvectord/src/daemon.rs` | `DaemonState::add_peer()`, `remove_peer()`, `update_peer()` — spawn/stop sessions at runtime |
-| `crates/pathvector-client/src/lib.rs` | Expose typed wrappers for the new RPCs |
-| `crates/pathvector/src/main.rs` | Add `peer add`, `peer remove` CLI subcommands |
+| `crates/ironbgpd/src/grpc.rs` | Implement the three handlers |
+| `crates/ironbgpd/src/daemon.rs` | `DaemonState::add_peer()`, `remove_peer()`, `update_peer()` — spawn/stop sessions at runtime |
+| `crates/ironbgp-client/src/lib.rs` | Expose typed wrappers for the new RPCs |
+| `crates/ironbgp/src/main.rs` | Add `peer add`, `peer remove` CLI subcommands |
 
 ## `DaemonState` changes
 
@@ -90,11 +90,11 @@ by value this refactor is a prerequisite for the dynamic config work.
 1. Refactor session spawn path to be callable at runtime
 2. Add `DaemonState::add_peer` / `remove_peer`
 3. Add proto RPCs + `grpc.rs` handlers
-4. Add `pathvector-client` wrappers
+4. Add `ironbgp-client` wrappers
 5. Add CLI `peer add` / `peer remove` subcommands
 6. Write tests
 
 ## Related TODO entries
 
-- TODO.md §pathvectord: "Dynamic peer reconfiguration (runtime config)"
-- TODO.md §pathvectord: "Peer groups" (can share the same RPC layer)
+- TODO.md §ironbgpd: "Dynamic peer reconfiguration (runtime config)"
+- TODO.md §ironbgpd: "Peer groups" (can share the same RPC layer)

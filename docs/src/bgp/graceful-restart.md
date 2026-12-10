@@ -12,7 +12,7 @@ a peer keep using those routes for a while, marked stale, until the speaker is
 back and has sent them again. [End-of-RIB](../glossary.md#end-of-rib) is the
 message that says "that was everything".
 
-- Outline: why pathvectord's originated routes are *not* carried across its own
+- Outline: why ironbgpd's originated routes are *not* carried across its own
   restart by Graceful Restart alone, and what the controller must do instead.
 
 ## How it works
@@ -20,12 +20,12 @@ message that says "that was everything".
 - Outline: the capability's Restart Time; the R bit ("I have restarted, don't
   wait for my End-of-RIB"); the per-family F bit ("I kept forwarding"); the N bit
   and Hard Reset (RFC 8538); what the receiving peer does with stale routes.
-- Outline, pathvectord: `graceful_restart_time`, `restarting` (R bit),
+- Outline, ironbgpd: `graceful_restart_time`, `restarting` (R bit),
   `shutdown_mode` (`withdraw` or `retain`), `replay_timeout` and
   `CompleteReplay`, the opt-in `forwarding_state_after_restart` (ADR-027), and the
   opt-in `forwarding_state_after_crash` with its originated-route store (ADR-073).
-  Link [crates/pathvectord/PERSISTENCE.md, Graceful Restart does not preserve originated routes](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/PERSISTENCE.md#graceful-restart-does-not-preserve-originated-routes),
-  [Setting the F bit after a planned restart](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/PERSISTENCE.md#setting-the-f-bit-after-a-planned-restart-opt-in)
+  Link [crates/ironbgpd/PERSISTENCE.md, Graceful Restart does not preserve originated routes](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/PERSISTENCE.md#graceful-restart-does-not-preserve-originated-routes),
+  [Setting the F bit after a planned restart](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/PERSISTENCE.md#setting-the-f-bit-after-a-planned-restart-opt-in)
   and [ADR-027](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-027--opt-in-forwarding-state-bit-after-a-planned-restart).
 
 ## The precise rules

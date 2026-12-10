@@ -46,12 +46,12 @@ ladder is never consulted.
 
 The odd numbering (no 3 between 2 and 4; "3/7" after 6) is pathvector's own,
 kept stable so that code comments, tests and the
-[pathvector-rib compliance table](../gen/rfc/pathvector-rib.md) all agree.
+[ironbgp-rib compliance table](../gen/rfc/ironbgp-rib.md) all agree.
 What counts is the *order*, and RFC 4271 §9.1.2.2 is explicit: "The criteria
 MUST be applied in the order specified."
 
 All of this lives in one file,
-[`crates/pathvector-rib/src/best_path.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-rib/src/best_path.rs).
+[`crates/ironbgp-rib/src/best_path.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgp-rib/src/best_path.rs).
 Its doc comment on `fn select_best` has the same table with a source for each
 rung.
 
@@ -59,18 +59,18 @@ rung.
 
 The Loc-RIB keeps, per prefix, one candidate per peer. Every change
 (`LocRib::insert`, `withdraw`, `withdraw_peer`, `recompute_all` in
-[`crates/pathvector-rib/src/loc_rib.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-rib/src/loc_rib.rs))
+[`crates/ironbgp-rib/src/loc_rib.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgp-rib/src/loc_rib.rs))
 re-runs selection for the affected prefixes through `fn select_best_among`,
 and returns a `BestPathChange` per prefix: `Announced` (a new or replaced
 best), `Withdrawn` (no usable candidate left) or `Unchanged`. Selection is a pure
 function of the candidates and a *next-hop oracle*: the object that answers
 "can this next hop be reached, and at what cost?"
 
-- In pathvectord on Linux the oracle is `DaemonOracle` in
-  [`crates/pathvectord/src/fib.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/fib.rs),
+- In ironbgpd on Linux the oracle is `DaemonOracle` in
+  [`crates/ironbgpd/src/fib.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/fib.rs),
   backed by a live copy of the kernel routing table, wired in by
   `fn open_kernel_fib` in
-  [`crates/pathvectord/src/daemon/bootstrap.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/bootstrap.rs).
+  [`crates/ironbgpd/src/daemon/bootstrap.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/daemon/bootstrap.rs).
 - Elsewhere, and in `fn select_best` (used by many tests), it is
   `AlwaysReachable`: every next hop resolves and rung 8 is skipped.
 
@@ -97,7 +97,7 @@ only gets a value other than 100 if import policy sets one.
 **Rung 4: AS_PATH length**, shortest wins (§9.1.2.2 (a)). The
 [AS_PATH](../glossary.md#as_path) is the list of ASes the route has passed
 through. `AsPath::path_length` in
-[`crates/pathvector-types/src/aspath.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-types/src/aspath.rs)
+[`crates/ironbgp-types/src/aspath.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgp-types/src/aspath.rs)
 counts an AS_SET as 1 "no matter how many ASes are in the set" (the RFC's
 words) and confederation segments as 0 (RFC 5065 §5.3).
 
@@ -144,7 +144,7 @@ in its OPEN. RFC 4456 §9 amends this rung for
 [route reflection](../glossary.md#route-reflector): if the route carries an
 ORIGINATOR_ID, that is used instead. A route whose identifier is unknown ranks
 *after* every known one (`EffectiveRouterId` in
-[`crates/pathvector-rib/src/route.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-rib/src/route.rs)),
+[`crates/ironbgp-rib/src/route.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgp-rib/src/route.rs)),
 rather than skipping the rung, because skipping would make the ordering
 non-transitive.
 
@@ -167,7 +167,7 @@ never have the same address, so this rung always decides.
   `best_path.rs` pin this down. Chapter 7 covers Graceful Restart.
 - **AS loops** and other validity checks. Those are the caller's job, done
   before a route becomes a candidate; the
-  [caller contract](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-rib/README.md#caller-contract)
+  [caller contract](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgp-rib/README.md#caller-contract)
   lists them.
 
 ## Why MED makes this hard: the grouped algorithm
@@ -230,7 +230,7 @@ head:
 ### Exercise 4.1: MED across two networks
 
 **Read** `fn test_med_ignored_for_different_neighboring_as` in
-[`best_path.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-rib/src/best_path.rs).
+[`best_path.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgp-rib/src/best_path.rs).
 Peer 1 sends a route via AS 65001 with MED 500; peer 2 sends one via AS 65002
 with MED 1. Everything else is equal and neither route has a known BGP
 Identifier.
@@ -240,7 +240,7 @@ Identifier.
 **Check.**
 
 ```console
-$ CARGO_BUILD_JOBS=4 cargo test -p pathvector-rib --lib -- test_med_ignored_for_different_neighboring_as
+$ CARGO_BUILD_JOBS=4 cargo test -p ironbgp-rib --lib -- test_med_ignored_for_different_neighboring_as
 test best_path::tests::test_med_ignored_for_different_neighboring_as ... ok
 ```
 
@@ -267,7 +267,7 @@ RFC 4271 ordering, (a) through (g) only.
 **Check.**
 
 ```console
-$ CARGO_BUILD_JOBS=4 cargo test -p pathvector-rib --lib -- test_select_best_prefers_older_ebgp_route
+$ CARGO_BUILD_JOBS=4 cargo test -p ironbgp-rib --lib -- test_select_best_prefers_older_ebgp_route
 test best_path::tests::test_select_best_prefers_older_ebgp_route ... ok
 ```
 
@@ -294,7 +294,7 @@ that involve B. Compare A with C, C with B and B with A: what goes wrong?
 **Check.**
 
 ```console
-$ CARGO_BUILD_JOBS=4 cargo test -p pathvector-rib --lib -- issue_72_acceptance
+$ CARGO_BUILD_JOBS=4 cargo test -p ironbgp-rib --lib -- issue_72_acceptance
 test best_path::cost_step_tests::issue_72_acceptance_selects_c_in_every_order_and_grouping ... ok
 ```
 
@@ -316,18 +316,18 @@ Needs the [containerlab tutorial](../tutorials/containerlab/index.md) lab
 deployed, with `PATHVECTOR_ADDRESS` set as in its step 3.
 
 **Predict.** After
-`pathvector route originate 203.0.113.10/32 --next-hop 198.51.100.2 --community 64496:666`,
-how many candidates does `pathvector route candidates 203.0.113.10/32` list,
+`ironbgp route originate 203.0.113.10/32 --next-hop 198.51.100.2 --community 64496:666`,
+how many candidates does `ironbgp route candidates 203.0.113.10/32` list,
 and which peer is the best? Then predict what FRR's `show bgp ipv4 unicast
 203.0.113.10/32` says about *why* FRR chose its best path.
 
 **Check.**
 
 ```console
-$ pathvector route candidates 203.0.113.10/32
-$ pathvector route best 203.0.113.10/32
+$ ironbgp route candidates 203.0.113.10/32
+$ ironbgp route best 203.0.113.10/32
 $ docker exec clab-pv-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
-$ pathvector route withdraw 203.0.113.10/32
+$ ironbgp route withdraw 203.0.113.10/32
 ```
 
 <details><summary>Answer</summary>
@@ -350,6 +350,6 @@ too, and reports the reason in its own words.
 ## Go deeper
 
 - [Choosing the best path](../bgp/best-path.md), the BGP-level view.
-- The [pathvector-rib compliance table](../gen/rfc/pathvector-rib.md) and the crate [README](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-rib/README.md#best-path-selection).
+- The [ironbgp-rib compliance table](../gen/rfc/ironbgp-rib.md) and the crate [README](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgp-rib/README.md#best-path-selection).
 - [Route reflection](../bgp/route-reflection.md) for ORIGINATOR_ID and CLUSTER_LIST.
 - [A route's lifecycle](../how/route-lifecycle.md) for what happens after a best path changes.

@@ -22,7 +22,7 @@ set -euo pipefail
 
 speaker_image=${1:?speaker image}
 router_image=${2:?cEOS image}
-out=${3:-${TMPDIR:-/tmp}/pathvector-lab/ceos-multihop-$(date +%s)}
+out=${3:-${TMPDIR:-/tmp}/ironbgp-lab/ceos-multihop-$(date +%s)}
 here=$(cd "$(dirname "$0")" && pwd)
 # How long a session may take to come up; a control waits as long.
 wait_up=${PV_LAB_WAIT:-180}

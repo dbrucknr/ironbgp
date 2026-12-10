@@ -1773,6 +1773,269 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae80fa62df12b1ac0623f7e50136cccba1e7e90edf36f0ebee7bd6227744bcfd"
 
 [[package]]
+name = "ironbgp"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "crossterm 0.28.1",
+ "futures",
+ "insta",
+ "ironbgp-client",
+ "portable-pty",
+ "ratatui",
+ "tempfile",
+ "tokio",
+ "tonic",
+]
+
+[[package]]
+name = "ironbgp-bmp"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "futures",
+ "ironbgp-rib",
+ "ironbgp-session",
+ "ironbgp-types",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "ironbgp-client"
+version = "0.2.0"
+dependencies = [
+ "bytes",
+ "futures",
+ "ironbgp-client",
+ "ironbgp-credentials",
+ "proptest",
+ "prost",
+ "prost-types",
+ "rcgen",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+]
+
+[[package]]
+name = "ironbgp-credentials"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
+name = "ironbgp-e2e"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "ironbgp-client",
+ "ironbgp-session",
+ "ironbgp-types",
+ "serde_json",
+ "tempfile",
+ "testcontainers",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tonic",
+]
+
+[[package]]
+name = "ironbgp-lab"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "ironbgp-client",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "ironbgp-loadtest"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "futures",
+ "ironbgp-client",
+ "ironbgp-mrt",
+ "ironbgp-rpki",
+ "ironbgp-session",
+ "ironbgp-types",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
+]
+
+[[package]]
+name = "ironbgp-mrt"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "flate2",
+ "futures",
+ "ironbgp-client",
+ "ironbgp-session",
+ "ironbgp-types",
+ "tokio",
+]
+
+[[package]]
+name = "ironbgp-policy"
+version = "0.1.0"
+dependencies = [
+ "ipnetx",
+ "ironbgp-rpki",
+ "ironbgp-types",
+ "proptest",
+ "routemap",
+]
+
+[[package]]
+name = "ironbgp-rib"
+version = "0.1.0"
+dependencies = [
+ "ahash",
+ "criterion",
+ "dhat",
+ "hashbrown 0.17.1",
+ "ipnetx",
+ "ironbgp-policy",
+ "ironbgp-types",
+ "proptest",
+ "routemap",
+ "tikv-jemallocator",
+]
+
+[[package]]
+name = "ironbgp-rpki"
+version = "0.1.0"
+dependencies = [
+ "ipnetx",
+ "ironbgp-types",
+ "proptest",
+ "routemap",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "ironbgp-session"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "criterion",
+ "futures",
+ "ironbgp-sys",
+ "ironbgp-types",
+ "metrics",
+ "metrics-util",
+ "proptest",
+ "socket2",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "ironbgp-stress"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "ironbgp-client",
+ "prost",
+ "prost-types",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+]
+
+[[package]]
+name = "ironbgp-sys"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "ironbgp-credentials",
+ "libc",
+ "linux-raw-sys 0.12.1",
+ "netlink-packet-core",
+ "netlink-packet-route",
+ "proptest",
+ "rtnetlink",
+ "smallvec",
+ "socket2",
+ "tokio",
+]
+
+[[package]]
+name = "ironbgp-types"
+version = "0.1.0"
+dependencies = [
+ "ipnetx",
+ "proptest",
+]
+
+[[package]]
+name = "ironbgpd"
+version = "0.1.0"
+dependencies = [
+ "async-stream",
+ "crc32fast",
+ "dhat",
+ "futures",
+ "http",
+ "ironbgp-client",
+ "ironbgp-credentials",
+ "ironbgp-policy",
+ "ironbgp-rib",
+ "ironbgp-rpki",
+ "ironbgp-session",
+ "ironbgp-sys",
+ "ironbgp-types",
+ "libc",
+ "metrics",
+ "metrics-exporter-prometheus",
+ "metrics-util",
+ "nix 0.31.3",
+ "proptest",
+ "prost",
+ "prost-types",
+ "rustls",
+ "rustls-webpki",
+ "serde",
+ "serde_json",
+ "socket2",
+ "tempfile",
+ "tikv-jemallocator",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "toml",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+ "tonic-reflection",
+ "tower-layer",
+ "tower-service",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "is_terminal_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2452,269 +2715,6 @@ name = "paste"
 version = "1.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
-
-[[package]]
-name = "pathvector"
-version = "0.1.0"
-dependencies = [
- "clap",
- "crossterm 0.28.1",
- "futures",
- "insta",
- "pathvector-client",
- "portable-pty",
- "ratatui",
- "tempfile",
- "tokio",
- "tonic",
-]
-
-[[package]]
-name = "pathvector-bmp"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "futures",
- "pathvector-rib",
- "pathvector-session",
- "pathvector-types",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
-name = "pathvector-client"
-version = "0.2.0"
-dependencies = [
- "bytes",
- "futures",
- "pathvector-client",
- "pathvector-credentials",
- "proptest",
- "prost",
- "prost-types",
- "rcgen",
- "serde",
- "serde_json",
- "tokio",
- "tokio-stream",
- "tonic",
- "tonic-prost",
- "tonic-prost-build",
-]
-
-[[package]]
-name = "pathvector-credentials"
-version = "0.1.0"
-dependencies = [
- "proptest",
- "serde",
- "serde_json",
- "toml",
-]
-
-[[package]]
-name = "pathvector-e2e"
-version = "0.1.0"
-dependencies = [
- "futures",
- "pathvector-client",
- "pathvector-session",
- "pathvector-types",
- "serde_json",
- "tempfile",
- "testcontainers",
- "tokio",
- "tokio-stream",
- "tokio-util",
- "tonic",
-]
-
-[[package]]
-name = "pathvector-lab"
-version = "0.1.0"
-dependencies = [
- "clap",
- "pathvector-client",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "pathvector-loadtest"
-version = "0.1.0"
-dependencies = [
- "clap",
- "futures",
- "pathvector-client",
- "pathvector-mrt",
- "pathvector-rpki",
- "pathvector-session",
- "pathvector-types",
- "serde",
- "serde_json",
- "tokio",
- "toml",
-]
-
-[[package]]
-name = "pathvector-mrt"
-version = "0.1.0"
-dependencies = [
- "clap",
- "flate2",
- "futures",
- "pathvector-client",
- "pathvector-session",
- "pathvector-types",
- "tokio",
-]
-
-[[package]]
-name = "pathvector-policy"
-version = "0.1.0"
-dependencies = [
- "ipnetx",
- "pathvector-rpki",
- "pathvector-types",
- "proptest",
- "routemap",
-]
-
-[[package]]
-name = "pathvector-rib"
-version = "0.1.0"
-dependencies = [
- "ahash",
- "criterion",
- "dhat",
- "hashbrown 0.17.1",
- "ipnetx",
- "pathvector-policy",
- "pathvector-types",
- "proptest",
- "routemap",
- "tikv-jemallocator",
-]
-
-[[package]]
-name = "pathvector-rpki"
-version = "0.1.0"
-dependencies = [
- "ipnetx",
- "pathvector-types",
- "proptest",
- "routemap",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "pathvector-session"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "criterion",
- "futures",
- "metrics",
- "metrics-util",
- "pathvector-sys",
- "pathvector-types",
- "proptest",
- "socket2",
- "tokio",
- "tokio-util",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "pathvector-stress"
-version = "0.1.0"
-dependencies = [
- "clap",
- "pathvector-client",
- "prost",
- "prost-types",
- "tokio",
- "tokio-stream",
- "tonic",
- "tonic-prost",
- "tonic-prost-build",
-]
-
-[[package]]
-name = "pathvector-sys"
-version = "0.1.0"
-dependencies = [
- "futures",
- "libc",
- "linux-raw-sys 0.12.1",
- "netlink-packet-core",
- "netlink-packet-route",
- "pathvector-credentials",
- "proptest",
- "rtnetlink",
- "smallvec",
- "socket2",
- "tokio",
-]
-
-[[package]]
-name = "pathvector-types"
-version = "0.1.0"
-dependencies = [
- "ipnetx",
- "proptest",
-]
-
-[[package]]
-name = "pathvectord"
-version = "0.1.0"
-dependencies = [
- "async-stream",
- "crc32fast",
- "dhat",
- "futures",
- "http",
- "libc",
- "metrics",
- "metrics-exporter-prometheus",
- "metrics-util",
- "nix 0.31.3",
- "pathvector-client",
- "pathvector-credentials",
- "pathvector-policy",
- "pathvector-rib",
- "pathvector-rpki",
- "pathvector-session",
- "pathvector-sys",
- "pathvector-types",
- "proptest",
- "prost",
- "prost-types",
- "rustls",
- "rustls-webpki",
- "serde",
- "serde_json",
- "socket2",
- "tempfile",
- "tikv-jemallocator",
- "tokio",
- "tokio-stream",
- "tokio-util",
- "toml",
- "tonic",
- "tonic-prost",
- "tonic-prost-build",
- "tonic-reflection",
- "tower-layer",
- "tower-service",
- "tracing",
- "tracing-subscriber",
-]
 
 [[package]]
 name = "pem"

@@ -6,8 +6,8 @@
 # `--list --format terse` during discovery; if the binary's real `main`
 # doesn't understand that flag and does real work unconditionally (spawns a
 # server, connects somewhere, runs a workload), the whole test run hangs
-# indefinitely with no error output. This bit `pathvector-stress`'s `stress`
-# binary and `pathvector-e2e`'s `mock_rtr_server`/`mock_bgp_peer` (see
+# indefinitely with no error output. This bit `ironbgp-stress`'s `stress`
+# binary and `ironbgp-e2e`'s `mock_rtr_server`/`mock_bgp_peer` (see
 # CHANGELOG.md 2026-07-04) before `test = false` was added to each.
 #
 # Invoked directly (not via `just check-test-bins`) from CI's test job:
