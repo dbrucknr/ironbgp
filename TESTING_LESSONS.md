@@ -386,3 +386,24 @@ side after the 5 s close deadline but inside a 10 s stop.
 **Check.** For a wait bounded by a configured value: is something else (a constant, a
 second timer, a caller's timeout) also bounding it? Is there a test where the configured
 value is the larger?
+
+## 18. A harness retry must leave no trace the test can see
+
+**The rule.** When a harness repeats a step that failed for its own reasons (a
+port taken by another process), put back everything the failed attempt
+changed before repeating it. Otherwise the retry is a different test, and it
+fails only when a collision happens, which is under load.
+
+**What happened.** A daemon start that finds its management port taken has
+already read its state files. #455 found that such an attempt used up the
+planned-restart record. The same was true of the originated-route store
+(ADR-073): a failed first start began a new store, and the retry read it
+intact and set the Forwarding State bit that the test expected clear. Every
+test in `forwarding_state_after_crash.rs` that begins with a first start
+could fail this way. It failed 2 of 60 runs beside another test process, and
+never when run alone. `StoreBeforeStart` now puts the store back, and two
+tests force the collision by offering a held port (#500).
+
+**Check.** What does the step the harness retries read or change on disk
+before it fails? Does a test force the retry (`Site::offer_first` with a held
+port) and check that the outcome is the one without it?

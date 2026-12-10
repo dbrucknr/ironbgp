@@ -196,6 +196,27 @@ impl Site {
         })
     }
 
+    /// Where the daemon keeps its originated-route store (ADR-073):
+    /// `[daemon] originated_route_store`, or the configuration file's path
+    /// with `.originated` appended. A relative path is the daemon's working
+    /// directory's, which is this process's.
+    pub fn originated_store(&self) -> PathBuf {
+        let set = toml::from_str::<toml::Table>(&format!("[daemon]\n{}", self.daemon_lines))
+            .ok()
+            .and_then(|table| {
+                table
+                    .get("daemon")?
+                    .get("originated_route_store")?
+                    .as_str()
+                    .map(PathBuf::from)
+            });
+        set.unwrap_or_else(|| {
+            let mut path = self.config().into_os_string();
+            path.push(".originated");
+            path.into()
+        })
+    }
+
     pub fn sidecar(&self) -> PathBuf {
         self.dir.path().join("dynamic_peers.toml")
     }
@@ -273,6 +294,7 @@ impl Site {
         let mut conflicts = Vec::new();
         for attempt in 1..=START_ATTEMPTS {
             let record = RecordBeforeStart::take(self.planned_restart_record());
+            let store = StoreBeforeStart::take(&self.originated_store());
             match self.try_start(call_api).await {
                 Ok(daemon) => return daemon,
                 Err(conflict) => {
@@ -286,6 +308,7 @@ impl Site {
                     {
                         record.put_back();
                     }
+                    store.put_back();
                 }
             }
         }
@@ -518,6 +541,95 @@ impl RecordBeforeStart {
             "put back the planned-restart record {} that start used up",
             self.path.display()
         );
+    }
+}
+
+/// The originated-route store as it was before one start, for the harness to
+/// put back if it gives up on that start because a port it chose was taken.
+///
+/// The daemon reads the store before it binds its management port, and acts
+/// on what it finds (ADR-073): it continues an intact store with a mark,
+/// moves a damaged one to `<path>.corrupt`, invalidates one it cannot read,
+/// and begins a new one in place of all but the first. A start that then
+/// cannot bind a port has left a store for the next attempt that is not the
+/// one the test arranged: after a first start, or a damaged or unreadable
+/// store, the retry would read the new store intact and set the Forwarding
+/// State bit. Putting the store back as it was makes the retry the start the
+/// test asked for, as [`RecordBeforeStart`] does for the planned-restart
+/// record. (A `.corrupt` file the attempt left is replaced by the retry's,
+/// which holds the same bytes.)
+///
+/// Only a regular file, or its absence, is kept. Anything else at the path
+/// (a directory, a symlink) is not this harness's to keep, and is left alone.
+pub struct StoreBeforeStart {
+    path: PathBuf,
+    was: Was,
+}
+
+enum Was {
+    Absent,
+    File(Vec<u8>, std::fs::Permissions),
+    NotOurs,
+}
+
+impl StoreBeforeStart {
+    pub fn take(path: &Path) -> Self {
+        let was = match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Was::Absent,
+            Ok(meta) if meta.file_type().is_file() => {
+                Was::File(read_owned(path, &meta), meta.permissions())
+            }
+            _ => Was::NotOurs,
+        };
+        Self {
+            path: path.to_owned(),
+            was,
+        }
+    }
+
+    /// Puts the store back as it was. Called only once the daemon that acted
+    /// on it has exited.
+    pub fn put_back(self) {
+        if matches!(self.was, Was::NotOurs) {
+            return;
+        }
+        match std::fs::symlink_metadata(&self.path) {
+            Ok(meta) if meta.file_type().is_file() => std::fs::remove_file(&self.path).unwrap(),
+            Ok(_) => return,
+            Err(_) => {}
+        }
+        if let Was::File(contents, permissions) = self.was {
+            std::fs::write(&self.path, contents).unwrap();
+            std::fs::set_permissions(&self.path, permissions).unwrap();
+        }
+        eprintln!(
+            "put back {} as it was before that start",
+            self.path.display()
+        );
+    }
+}
+
+/// The contents of the regular file at `path`, which this process owns. One
+/// a test made unreadable (mode 000) is read with its owner's read bit set
+/// for the moment, then given its mode back.
+fn read_owned(path: &Path, meta: &std::fs::Metadata) -> Vec<u8> {
+    match std::fs::read(path) {
+        Ok(contents) => contents,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = meta.permissions().mode();
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode | 0o400))
+                    .unwrap();
+                let contents = std::fs::read(path).unwrap();
+                std::fs::set_permissions(path, meta.permissions()).unwrap();
+                contents
+            }
+            #[cfg(not(unix))]
+            panic!("cannot read {}: {e}", path.display());
+        }
+        Err(e) => panic!("cannot read {}: {e}", path.display()),
     }
 }
 

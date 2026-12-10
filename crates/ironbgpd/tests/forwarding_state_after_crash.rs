@@ -52,12 +52,10 @@ fn site(peer: &RoutePeer, setting: bool) -> Site {
     site
 }
 
-/// Where the daemon keeps the store by default: the configuration file's path
-/// with `.originated` appended.
+/// Where the daemon keeps the store: by default the configuration file's
+/// path with `.originated` appended.
 fn store(site: &Site) -> std::path::PathBuf {
-    let mut path = site.config().into_os_string();
-    path.push(".originated");
-    path.into()
+    site.originated_store()
 }
 
 fn corrupt(site: &Site) -> std::path::PathBuf {
@@ -209,15 +207,13 @@ async fn a_damaged_store_claims_nothing() {
         bytes,
         "kept aside as it was"
     );
-    // A harness retry after a port conflict would see the fresh store the
-    // first attempt started, and report nothing; the attempt that came up
-    // reports only what it found.
-    if daemon.log_text().contains("originated_store_corrupt") {
-        let health = readyz_with(daemon.health_port, "originated_store_corrupt")
-            .await
-            .expect("reported on /readyz");
-        assert!(health.starts_with("HTTP/1.1 200"), "degraded: {health}");
-    }
+    // A harness retry after a port conflict finds the damaged store too: the
+    // harness puts back what the failed attempt moved aside
+    // (`StoreBeforeStart`).
+    let health = readyz_with(daemon.health_port, "originated_store_corrupt")
+        .await
+        .expect("reported on /readyz");
+    assert!(health.starts_with("HTTP/1.1 200"), "degraded: {health}");
 }
 
 /// A planned restart (SIGTERM, `retain`) with only the crash setting on: the
@@ -300,6 +296,66 @@ async fn consecutive_crashes_each_claim_preserved_forwarding() {
     let mut session = replay_and_accept(&mut daemon, &peer, &KEPT[..1]).await;
     assert_eq!(session.forwarding_state_bits(), [true, true]);
     assert_eq!(session.initial_update().await, set(&KEPT[..1]));
+}
+
+/// Makes the next start's first attempt find its management port taken, as
+/// another process can at any time: the port is held on loopback and offered
+/// to the harness first. Returns the holder, to be kept for the start.
+fn take_the_next_management_port(site: &Site) -> std::net::TcpListener {
+    let held = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    site.offer_first([held.local_addr().unwrap().port()]);
+    held
+}
+
+/// A harness retry on other ports, after a first start that could not bind
+/// its management port, is still a first start: there was no previous
+/// process, so nothing was preserved (RFC 4724 §4.1) and F = 0. The failed
+/// attempt began a store before it gave up; unless the harness puts back what
+/// was at the path (`StoreBeforeStart`), the retry reads that store intact
+/// and claims preserved forwarding.
+#[tokio::test]
+async fn a_first_start_claims_nothing_after_a_harness_port_retry() {
+    let peer = RoutePeer::bind().await;
+    let site = site(&peer, true);
+    let _held = take_the_next_management_port(&site);
+    let mut daemon = site.start().await;
+    assert!(
+        daemon
+            .log_text()
+            .contains("there is no originated-route store"),
+        "the start that came up found no store:\n{}",
+        daemon.log_text()
+    );
+    let session = replay_and_accept(&mut daemon, &peer, &KEPT).await;
+    assert_eq!(
+        session.forwarding_state_bits(),
+        [false, false],
+        "RFC 4724 §4.1: a first start, a harness port retry notwithstanding"
+    );
+}
+
+/// The same for a damaged store: the start that comes up after a harness
+/// retry finds the damage, not the new store the failed attempt began.
+#[tokio::test]
+async fn a_damaged_store_claims_nothing_after_a_harness_port_retry() {
+    let peer = RoutePeer::bind().await;
+    let mut site = site(&peer, true);
+    site.choose_health_port = true;
+    run_then_crash(&site, &peer).await;
+    let mut bytes = std::fs::read(store(&site)).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 0x20;
+    std::fs::write(store(&site), &bytes).unwrap();
+
+    let _held = take_the_next_management_port(&site);
+    let mut daemon = site.start().await;
+    let session = replay_and_accept(&mut daemon, &peer, &KEPT).await;
+    assert_eq!(session.forwarding_state_bits(), [false, false]);
+    assert_eq!(std::fs::read(corrupt(&site)).unwrap(), bytes);
+    let health = readyz_with(daemon.health_port, "originated_store_corrupt")
+        .await
+        .expect("reported on /readyz by the start that came up");
+    assert!(health.starts_with("HTTP/1.1 200"), "degraded: {health}");
 }
 
 /// `/readyz`'s status line and body, or `None` if nothing answered.
