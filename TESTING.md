@@ -142,6 +142,12 @@ guarantees.
 `a_port_taken_before_the_daemon_binds_it_is_replaced` prove the retries by
 offering ports that are held.
 
+A retry has to be the start the test asked for. The daemon acts on files
+before it binds its management port, so a failed attempt can change what the
+next one finds. `Site::start` puts back the planned-restart record
+(`RecordBeforeStart`, #455) and the originated-route store
+(`StoreBeforeStart`) as they were before the attempt. A new file of that kind needs the same.
+
 ---
 
 ## Doc tests
