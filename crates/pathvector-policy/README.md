@@ -1,6 +1,6 @@
 # pathvector-policy
 
-BGP route policy engine for the [pathvector](https://github.com/dbrucknr/pathvector) ecosystem.
+BGP route policy engine for the [pathvector](https://github.com/dbrucknr/ironbgp) ecosystem.
 
 ---
 

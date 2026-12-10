@@ -14,7 +14,7 @@ edition = "2024"
 rust-version = "1.88"
 license = "MIT"
 authors = ["Derek Bruckner"]
-repository = "https://github.com/dbrucknr/pathvector"
+repository = "https://github.com/dbrucknr/ironbgp"
 categories = ["network-programming"]
 keywords = ["bgp", "routing", "networking"]
 

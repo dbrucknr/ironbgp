@@ -16,4 +16,4 @@
 
 ## Sources
 
-- [ARCHITECTURE.md, Inbound route path](https://github.com/dbrucknr/pathvector/blob/main/ARCHITECTURE.md#inbound-route-path)
+- [ARCHITECTURE.md, Inbound route path](https://github.com/dbrucknr/ironbgp/blob/main/ARCHITECTURE.md#inbound-route-path)

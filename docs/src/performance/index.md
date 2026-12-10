@@ -67,17 +67,17 @@ figures above.
 
 | Not measured | Why it matters | Where it is tracked |
 |---|---|---|
-| **Sustained change rate.** Millions of individual changes per second, or any sustained rate above the cadence above | A controller that changes many prefixes continuously needs a per-change rate, not a bulk load time | A planned limits sweep; see [PRODUCTION_READINESS.md](https://github.com/dbrucknr/pathvector/blob/main/PRODUCTION_READINESS.md) |
+| **Sustained change rate.** Millions of individual changes per second, or any sustained rate above the cadence above | A controller that changes many prefixes continuously needs a per-change rate, not a bulk load time | A planned limits sweep; see [PRODUCTION_READINESS.md](https://github.com/dbrucknr/ironbgp/blob/main/PRODUCTION_READINESS.md) |
 | **More than one receiving peer at scale** | The 2026-12-04 runs used one receiver; the two-receiver rows in earlier runs predate the current outbound path | [capacity.csv](../gen/capacity.md) (`Receivers` column) |
-| **Real router hardware** | The receiver was BIRD on the same host; the target router software may accept routes at a different pace. [`lab/xrd`](https://github.com/dbrucknr/pathvector/blob/main/lab/xrd/README.md#results) measures Cisco XRd vRouter's control plane for anyone with an XRd licence (figures not published); on the release tested, routes sent during a full-table load reached its FIB only after the whole table | [#287](https://github.com/dbrucknr/pathvector/issues/287) |
+| **Real router hardware** | The receiver was BIRD on the same host; the target router software may accept routes at a different pace. [`lab/xrd`](https://github.com/dbrucknr/ironbgp/blob/main/lab/xrd/README.md#results) measures Cisco XRd vRouter's control plane for anyone with an XRd licence (figures not published); on the release tested, routes sent during a full-table load reached its FIB only after the whole table | [#287](https://github.com/dbrucknr/ironbgp/issues/287) |
 | **Network delay and loss** | Loopback has none | The 2026-12-04 report's caveats |
-| **Soak** (hours to days) | The runs lasted about two minutes each | [#236](https://github.com/dbrucknr/pathvector/issues/236), [#286](https://github.com/dbrucknr/pathvector/issues/286); harness: `just soak` |
+| **Soak** (hours to days) | The runs lasted about two minutes each | [#236](https://github.com/dbrucknr/ironbgp/issues/236), [#286](https://github.com/dbrucknr/ironbgp/issues/286); harness: `just soak` |
 | **Outbound head-to-head** against BIRD, FRR and GoBGP with the current code | HEADTOHEAD.md measures inbound only | [HEADTOHEAD.md](../gen/results/headtohead.md) |
 
 Whether the measured envelope is enough for a deployment is decided in
-[PRODUCTION_READINESS.md](https://github.com/dbrucknr/pathvector/blob/main/PRODUCTION_READINESS.md);
+[PRODUCTION_READINESS.md](https://github.com/dbrucknr/ironbgp/blob/main/PRODUCTION_READINESS.md);
 the latency targets come from
-[ROUTE_ORIGINATION_PROFILE.md](https://github.com/dbrucknr/pathvector/blob/main/ROUTE_ORIGINATION_PROFILE.md#latency-targets).
+[ROUTE_ORIGINATION_PROFILE.md](https://github.com/dbrucknr/ironbgp/blob/main/ROUTE_ORIGINATION_PROFILE.md#latency-targets).
 
 ## Method
 
@@ -88,7 +88,7 @@ How to reproduce each kind of figure:
 | Origination, memory, send times, block latency | `just headtohead-images`, then `just capacity …` with the command in the report's Method section | [2026-12-04 report, Method](../gen/results/2026-12-04-capacity-ipv4-ipv6.md#method); wire latencies also need a packet capture, described there |
 | Inbound head-to-head | `just headtohead ./latest-bview.gz --peers 1,4,8 --runs 3` | [HEADTOHEAD.md, Method](../gen/results/headtohead.md#method) |
 | Inbound, one peer and several | `just mrt <dump> 5`, `just loadtest <dump> --loaders 8 --scenarios converge --probe-interval-ms 0` | [Full-table inbound processing](inbound.md#how-we-measure) |
-| Behaviour unchanged by a performance change | `just equivalence <dump> main` | [tools/pathvector-loadtest/README.md](https://github.com/dbrucknr/pathvector/blob/main/tools/pathvector-loadtest/README.md#equivalence-does-a-change-alter-behaviour) |
+| Behaviour unchanged by a performance change | `just equivalence <dump> main` | [tools/pathvector-loadtest/README.md](https://github.com/dbrucknr/ironbgp/blob/main/tools/pathvector-loadtest/README.md#equivalence-does-a-change-alter-behaviour) |
 
 To add a result: follow [Adding a run](../gen/results/index.md#adding-a-run).
 The dated report and the new `capacity.csv` rows appear in this book on the next
@@ -99,5 +99,5 @@ build.
 - [Results index](../gen/results/index.md) and every dated report under it
 - [Capacity data](../gen/capacity.md)
 - [Head-to-head (inbound)](../gen/results/headtohead.md)
-- Historical: [pathvector-stress baseline](https://github.com/dbrucknr/pathvector/blob/main/tools/pathvector-stress/README.md#baseline-results-2026-06-17-apple-m2-max-release-binary),
-  [plans/performance-history.md](https://github.com/dbrucknr/pathvector/blob/main/plans/performance-history.md)
+- Historical: [pathvector-stress baseline](https://github.com/dbrucknr/ironbgp/blob/main/tools/pathvector-stress/README.md#baseline-results-2026-06-17-apple-m2-max-release-binary),
+  [plans/performance-history.md](https://github.com/dbrucknr/ironbgp/blob/main/plans/performance-history.md)

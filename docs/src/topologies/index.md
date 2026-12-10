@@ -40,7 +40,7 @@ just exchange            # scripted announce/withdraw exchange
 ```
 
 The longer walkthrough is
-[Local interop with GoBGP](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/README.md#local-interop-with-gobgp).
+[Local interop with GoBGP](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/README.md#local-interop-with-gobgp).
 
 ## The e2e compose lab
 
@@ -169,7 +169,7 @@ Graceful Restart peer, attribute and AS4_PATH senders). The test files in
 `tools/pathvector-e2e/tests/` are named for what they cover (`bird_session.rs`,
 `frr_routes.rs`, `route_reflector.rs`, `graceful_restart_reconnect.rs`, …).
 Commands: [End-to-end tests](../commands/e2e.md); what each file proves:
-[TESTING.md](https://github.com/dbrucknr/pathvector/blob/main/TESTING.md#end-to-end-tests).
+[TESTING.md](https://github.com/dbrucknr/ironbgp/blob/main/TESTING.md#end-to-end-tests).
 
 ## Load and soak: loopback peers
 
@@ -178,7 +178,7 @@ their own addresses on loopback (`127.0.0.2` upwards; on Linux all of
 `127.0.0.0/8` is loopback, macOS needs aliases). `soak`, for example, runs
 two eBGP sources, eBGP and iBGP observers, a slow reader, a faulty source and
 one-shot error peers against one pathvectord, plus a simulated controller.
-See [tools/pathvector-loadtest/README.md](https://github.com/dbrucknr/pathvector/blob/main/tools/pathvector-loadtest/README.md)
+See [tools/pathvector-loadtest/README.md](https://github.com/dbrucknr/ironbgp/blob/main/tools/pathvector-loadtest/README.md)
 and [Benchmarks and harnesses](../commands/benchmarks.md).
 
 ## Comparison harnesses: host network
@@ -186,7 +186,7 @@ and [Benchmarks and harnesses](../commands/benchmarks.md).
 `headtohead` and `capacity` run BIRD 3.4.1, FRR 10.7.1 and GoBGP 4.12.0 in
 containers with host networking, and pathvectord natively, so all sessions run
 over loopback on one machine. Linux only.
-[HEADTOHEAD.md](https://github.com/dbrucknr/pathvector/blob/main/tools/pathvector-loadtest/HEADTOHEAD.md#method)
+[HEADTOHEAD.md](https://github.com/dbrucknr/ironbgp/blob/main/tools/pathvector-loadtest/HEADTOHEAD.md#method)
 and the [capacity reports](../gen/results/index.md) describe the set-up.
 
 ## containerlab
@@ -206,7 +206,7 @@ blocks and unblocks a target and judges the result from the router's BGP
 table, its kernel FIB and the traffic; `just lab-controls` shows that each of
 those checks can fail. Not in CI yet. What a run asserts, its negative
 controls and its evidence:
-[lab/README.md](https://github.com/dbrucknr/pathvector/blob/main/lab/README.md).
+[lab/README.md](https://github.com/dbrucknr/ironbgp/blob/main/lab/README.md).
 
 ```bash
 just lab                     # FRR, one block-and-unblock cycle

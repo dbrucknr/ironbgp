@@ -8,7 +8,7 @@
 > [containerlab tutorial](../../tutorials/containerlab/index.md), sections 5
 > and 6, whose output was recorded from real runs of this lab; the automated
 > harness (`just lab`, described in
-> [lab/README.md](https://github.com/dbrucknr/pathvector/blob/main/lab/README.md))
+> [lab/README.md](https://github.com/dbrucknr/ironbgp/blob/main/lab/README.md))
 > checks the same block and unblock on every run. This page arranges them as
 > predict-then-observe steps; it has not itself been run end to end as
 > written.
@@ -76,7 +76,7 @@ loss`, with `ttl=63`: the packet crossed one router.
 **Predict:** for IPv6 you will pass `--next-hop ::`, which means "pathvectord
 itself". Which IPv6 address will pathvectord actually send as the
 [next hop](../../glossary.md#next-hop)? (Look at `local_ipv6` in
-[`lab/common/speaker/pathvectord.toml`](https://github.com/dbrucknr/pathvector/blob/main/lab/common/speaker/pathvectord.toml);
+[`lab/common/speaker/pathvectord.toml`](https://github.com/dbrucknr/ironbgp/blob/main/lab/common/speaker/pathvectord.toml);
 the session itself runs over IPv4.)
 
 ```sh
@@ -102,17 +102,17 @@ PREFIX               PEER             NEXT-HOP         AS-PATH              ORIG
 - The IPv6 route is sent with `2001:db8:100::2`. pathvectord's own next hop
   is the session's local address in the route's family; this session has
   only an IPv4 address, so it falls back to `local_ipv6`
-  ([ADR-076](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-076--our-own-next-hop-is-the-sessions-local-address-in-the-routes-family-local_ipv6-and-the-router-id-are-fallbacks-and-a-missing-ipv6-next-hop-is-reported)).
+  ([ADR-076](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-076--our-own-next-hop-is-the-sessions-local-address-in-the-routes-family-local_ipv6-and-the-router-id-are-fallbacks-and-a-missing-ipv6-next-hop-is-reported)).
 - **Ephemeral** means the route lives only in pathvectord's memory
   (the `EPHEMERAL` note in
-  [`crates/pathvector/src/main.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector/src/main.rs)).
+  [`crates/pathvector/src/main.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector/src/main.rs)).
   Lab 3 shows what that means for a restart.
 - The CLI calls the `OriginateRoute` RPC; the daemon's handler is
   `fn originate_route` in
-  [`crates/pathvectord/src/grpc.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/grpc.rs),
+  [`crates/pathvectord/src/grpc.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/grpc.rs),
   which puts the route into the [Loc-RIB](../../glossary.md#loc-rib) through
   `fn originate_route` / `fn originate_route_v6` in
-  [`crates/pathvectord/src/daemon/origination.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/daemon/origination.rs).
+  [`crates/pathvectord/src/daemon/origination.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/origination.rs).
   From there it goes out to each peer as [chapter 5](../05-outbound.md)
   describes.
 
@@ -141,7 +141,7 @@ blackhole 2001:db8:200::10 dev lo proto bgp metric 20 pref medium
 ```
 
 The router's import policy in
-[`lab/frr-block/router/frr.conf`](https://github.com/dbrucknr/pathvector/blob/main/lab/frr-block/router/frr.conf)
+[`lab/frr-block/router/frr.conf`](https://github.com/dbrucknr/ironbgp/blob/main/lab/frr-block/router/frr.conf)
 accepts a route from the speaker only if it carries `64496:666`, and sets its
 next hop to `192.0.2.1` (IPv4) or `2001:db8:ffff::1` (IPv6). A static route
 sends those addresses to a blackhole, a
@@ -187,9 +187,9 @@ timestamp; and the ping gets through again. If you also did Lab 1's step 6
 on this deployment, `fibmon` shows that round's pair too.
 
 `pathvector route withdraw` calls `fn withdraw_originated_route` in
-[`crates/pathvectord/src/grpc.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/grpc.rs),
+[`crates/pathvectord/src/grpc.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/grpc.rs),
 which removes the route from the Loc-RIB (`fn withdraw_originated_route` in
-[`crates/pathvectord/src/daemon/origination.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/daemon/origination.rs));
+[`crates/pathvectord/src/daemon/origination.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/origination.rs));
 each peer that had been sent it is then sent a withdrawal.
 
 ### Step 6: what does "advertised" prove?
@@ -210,7 +210,7 @@ not in table` at the router, and `Inbound filtered: 1`. The router received
 the route, so pathvectord did send it, and the router's import policy threw
 it away. (`ADV` on its own only says the route is in pathvectord's outbox for
 that peer, the Adj-RIB-Out (`fn sync_advertised` in
-[`crates/pathvectord/src/daemon/peer.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/daemon/peer.rs));
+[`crates/pathvectord/src/daemon/peer.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/peer.rs));
 it can rise before the UPDATE is handed to the session. `Inbound filtered`
 is what proves it arrived.) The
 sender's view alone would have told you the block worked.

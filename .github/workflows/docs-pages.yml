@@ -1,7 +1,7 @@
 name: Docs (GitHub Pages)
 
 # Builds the handbook (docs/, mdBook) and deploys it to GitHub Pages, at
-# https://dbrucknr.github.io/pathvector/ (Settings → Pages → Source: GitHub
+# https://dbrucknr.github.io/ironbgp/ (Settings → Pages → Source: GitHub
 # Actions).
 #
 # Runs on every push to main that changes the book or a file it renders

@@ -2,11 +2,11 @@
 
 The configuration reference (every `[daemon]` and `[[peers]]` field), health,
 shutdown, metrics, management-API security and gRPC examples are in
-[crates/pathvectord/README.md](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/README.md).
+[crates/pathvectord/README.md](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/README.md).
 What survives a restart, the sidecar, and how a controller replays its routes
-are in [crates/pathvectord/PERSISTENCE.md](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/PERSISTENCE.md).
+are in [crates/pathvectord/PERSISTENCE.md](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/PERSISTENCE.md).
 Every CLI command, with sample output, is in
-[crates/pathvector/README.md](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector/README.md).
+[crates/pathvector/README.md](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector/README.md).
 This page only lists the invocations.
 
 ## pathvectord
@@ -91,4 +91,4 @@ docker pull ghcr.io/dbrucknr/pathvector:latest
 
 Published on every push to `main` and on `v*.*.*` tags; a Compose example with
 GoBGP is in [Topologies](../topologies/index.md#pathvectord-and-gobgp-in-docker-compose).
-Releases: [RELEASING.md](https://github.com/dbrucknr/pathvector/blob/main/RELEASING.md).
+Releases: [RELEASING.md](https://github.com/dbrucknr/ironbgp/blob/main/RELEASING.md).

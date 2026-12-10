@@ -5,7 +5,7 @@ mdBook's link checker (mdbook-linkcheck2) covers links between book pages
 but not their #anchors. This covers that, and what the checker cannot see
 because the book links to repository files on GitHub instead of copying them:
 
-1. Every link to https://github.com/dbrucknr/pathvector/{blob,tree}/main/<path>
+1. Every link to https://github.com/dbrucknr/ironbgp/{blob,tree}/main/<path>
    names a path that exists in this checkout, and an #anchor on a Markdown
    file names one of its headings (GitHub's heading slugs). An #anchor on a
    link between book pages names a heading of that page (mdBook's ids are
@@ -40,7 +40,7 @@ from urllib.parse import unquote
 ROOT = Path(__file__).resolve().parent.parent
 BOOK = ROOT / "docs" / "src"
 REPO_LINK = re.compile(
-    r"https://github\.com/dbrucknr/pathvector/(?:blob|tree)/main/([^\s)#>\"']*)(?:#([^\s)>\"']*))?"
+    r"https://github\.com/dbrucknr/ironbgp/(?:blob|tree)/main/([^\s)#>\"']*)(?:#([^\s)>\"']*))?"
 )
 # A link between book pages: `](page.md)`, `](page.md#anchor)` or `](#anchor)`.
 BOOK_LINK = re.compile(r"\]\((?![a-z]+:)([^)\s#]*\.md)?(?:#([^)\s]+))?\)")

@@ -267,7 +267,7 @@ The daemon adds no `ip rule`; add the rule that makes the kernel consult table 1
 What resolves a next hop, in `next_hop_table`:
 
 - Connected, static and IGP routes do; policy routing rules are not followed, and only
-  that one table is looked at ([#186](https://github.com/dbrucknr/pathvector/issues/186)).
+  that one table is looked at ([#186](https://github.com/dbrucknr/ironbgp/issues/186)).
 - A route installed by BGP, this daemon's or another speaker's, never does.
 - A `blackhole`, `unreachable`, `prohibit` or `throw` route makes what it covers
   unresolvable, even beneath a covering unicast route.
@@ -280,7 +280,7 @@ What resolves a next hop, in `next_hop_table`:
   is `0`): installed elsewhere, a route cannot affect resolution and is selected.
 
 A route whose `NEXT_HOP` does not resolve is not selected, installed or advertised. One
-that resolves but cannot be installed stays advertised (open, [#317](https://github.com/dbrucknr/pathvector/issues/317)) and is
+that resolves but cannot be installed stays advertised (open, [#317](https://github.com/dbrucknr/ironbgp/issues/317)) and is
 counted in `pathvectord_bgp_fib_routes_uninstalled`.
 
 #### Upgrading a configuration with its own `fib_table`
@@ -312,7 +312,7 @@ A BGP route that another route stands in the way of:
 - is **not installed**, and is logged;
 - stays selected and **advertised**, since the destination is still forwarded, by the other
   route. If that route discards traffic (`blackhole`, `unreachable`), peers are drawing
-  traffic that is dropped. Whether it should stay advertised is open ([#317](https://github.com/dbrucknr/pathvector/issues/317));
+  traffic that is dropped. Whether it should stay advertised is open ([#317](https://github.com/dbrucknr/ironbgp/issues/317));
 - counts in `pathvectord_bgp_fib_routes_blocked` (and `..._uninstalled`);
 - is installed once the other route has gone, within 30 seconds, without a restart.
 
@@ -614,12 +614,12 @@ close.
 
 **What this does not cover.** A daemon that exits because a task it cannot run without is lost
 (see [Health and supervision](#health-and-supervision)) stops at once, without a NOTIFICATION,
-and leaves its kernel routes for the next start ([#343](https://github.com/dbrucknr/pathvector/issues/343)). So do SIGKILL and a crash. SIGHUP is not handled.
+and leaves its kernel routes for the next start ([#343](https://github.com/dbrucknr/ironbgp/issues/343)). So do SIGKILL and a crash. SIGHUP is not handled.
 
 What a peer keeps across a `retain` stop is kept only until the new process's session comes up:
 its first OPEN has the Forwarding State bit clear, so a peer following RFC 4724 §4.2 removes the
 stale routes then, before the replay arrives
-([#282](https://github.com/dbrucknr/pathvector/issues/282)); see
+([#282](https://github.com/dbrucknr/ironbgp/issues/282)); see
 [`PERSISTENCE.md`](PERSISTENCE.md#graceful-restart-does-not-preserve-originated-routes).
 
 ---
@@ -660,7 +660,7 @@ on another host needs `metrics_address` set (see [Where `/metrics` listens](#whe
 | `pathvectord_bgp_updates_sent_total` | Counter | `peer` | BGP UPDATE messages sent to this peer |
 | `pathvectord_bgp_originated_routes` | Gauge | `afi` | Routes this daemon self-originates (bypasses import policy; `afi=ipv4` or `afi=ipv6`) |
 | `pathvectord_bgp_fib_routes_installed` | Gauge | `afi` | Routes currently installed in the kernel FIB, per successful install/withdraw outcome |
-| `pathvectord_bgp_fib_routes_uninstalled` | Gauge | `afi` | Selected unicast routes the kernel does not hold: `NEXT_HOP` did not resolve, or the install was refused. They are still advertised ([#317](https://github.com/dbrucknr/pathvector/issues/317), open); each is logged and retried when the resolving table changes |
+| `pathvectord_bgp_fib_routes_uninstalled` | Gauge | `afi` | Selected unicast routes the kernel does not hold: `NEXT_HOP` did not resolve, or the install was refused. They are still advertised ([#317](https://github.com/dbrucknr/ironbgp/issues/317), open); each is logged and retried when the resolving table changes |
 | `pathvectord_bgp_fib_journal_failing` | Gauge | | 1 while no kernel route is changed because the change cannot be recorded |
 | `pathvectord_bgp_fib_routes_blocked` | Gauge | `afi` | Of the uninstalled, routes another source's route stands in the way of. Retried until it has gone |
 | `pathvectord_bgp_fib_write_failures_total` | Counter | `afi`, `op` | Kernel FIB write failures, by operation (`install`, `blackhole`, `withdraw`, `withdraw_blackhole`) |
@@ -1131,9 +1131,9 @@ given to `OriginateRoute` is what this speaker holds the route with. What a peer
 receives depends on the peer and on one per-peer, per-family setting, so **a
 successful call does not by itself mean a peer was sent `next_hop`**
 (ADR-018 in [DECISIONS.md](../../DECISIONS.md);
-[#280](https://github.com/dbrucknr/pathvector/issues/280)). What each peer is
+[#280](https://github.com/dbrucknr/ironbgp/issues/280)). What each peer is
 to hold, and how far the daemon has got with it, is read back per peer with
-`GetExportStatus` (ADR-066, [#359](https://github.com/dbrucknr/pathvector/issues/359);
+`GetExportStatus` (ADR-066, [#359](https://github.com/dbrucknr/ironbgp/issues/359);
 see [Per-peer export readback](#per-peer-export-readback)).
 
 | Peer | `originated_next_hop_v4/_v6 = "rewrite"` (default) | `"preserve"` |
@@ -1147,7 +1147,7 @@ see [Per-peer export readback](#per-peer-export-readback)).
   deviation, **not something RFC 4271 authorises on its own**: §5.1.3 allows a
   third-party next hop toward an eBGP peer only if that peer "shares a common
   subnet with this address", and pathvectord does not know the peers' subnets, so
-  it does not check ([#351](https://github.com/dbrucknr/pathvector/issues/351)).
+  it does not check ([#351](https://github.com/dbrucknr/ironbgp/issues/351)).
   Setting it is the operator saying so. Preserving the next
   hop of a route *learned* from an eBGP peer is separate and not covered by this
   setting.
@@ -1186,7 +1186,7 @@ see [Per-peer export readback](#per-peer-export-readback)).
   each peer's entry for the prefix. `OriginateRoutes` returns the count only
   (ADR-061: a per-prefix, per-peer list grew with the batch and could pass the
   client's message limit after the batch was applied,
-  [#461](https://github.com/dbrucknr/pathvector/issues/461));
+  [#461](https://github.com/dbrucknr/ironbgp/issues/461));
   `ListOriginatedRoutes` and `pathvector route list-originated` show it as it is
   now, and whether the route is exact. It is diagnostic state, not a delivery
   receipt: the entry is for whichever path is selected toward that peer, which
@@ -1350,7 +1350,7 @@ in progress; poll `ListPeers` until the peer disappears before retrying.
 config file, and loaded again at startup; `RemovePeer` takes them out of it. A peer that is
 also in the config file uses the config file's entry, so removing such a peer lasts only until
 the next restart. The response is sent before the file is written
-([#182](https://github.com/dbrucknr/pathvector/issues/182)). See
+([#182](https://github.com/dbrucknr/ironbgp/issues/182)). See
 [PERSISTENCE.md](PERSISTENCE.md#the-sidecar) for the format and when startup
 refuses the file. The file holds any `md5_password` in clear text; see the sidecar notes under
 [TCP MD5 authentication](#tcp-md5-authentication-rfc-2385).
@@ -2094,10 +2094,10 @@ Peers added over gRPC (`AddPeer`) have the default; `AddPeer` does not carry the
 ## Outbound queue overflow and recovery
 
 Each Established session has its own queue of 16 outgoing UPDATE messages (256 before
-[#411](https://github.com/dbrucknr/pathvector/pull/411), which also bounds the
+[#411](https://github.com/dbrucknr/ironbgp/pull/411), which also bounds the
 connection's unsent data to 64 KiB with `TCP_NOTSENT_LOWAT`). A full
 queue does not reset the session (it did before
-[#379](https://github.com/dbrucknr/pathvector/pull/379)). The daemon keeps, per session
+[#379](https://github.com/dbrucknr/ironbgp/pull/379)). The daemon keeps, per session
 and address family, the prefixes the peer is owed, and builds each UPDATE from the
 Adj-RIB-Out when there is room for it, so the peer is always sent the current
 route. A peer that reads slowly gets its changes late, never stale, and other peers
@@ -2106,7 +2106,7 @@ are not affected.
 A whole-table send (the initial update, an export-policy change, a ROUTE-REFRESH)
 walks the table in prefix order, a few UPDATEs ahead of what the peer has taken.
 Each hold of the daemon's state lock is bounded to 4,096 prefixes or 2 ms
-([#281](https://github.com/dbrucknr/pathvector/issues/281), ADR-022 in
+([#281](https://github.com/dbrucknr/ironbgp/issues/281), ADR-022 in
 [`DECISIONS.md`](../../DECISIONS.md)). A change made during a dump is sent within a few
 UPDATEs, without waiting for the dump: walked prefixes and changes take turns, three
 UPDATEs to one. End-of-RIB follows the last prefix of the initial update.
@@ -2120,7 +2120,7 @@ changed, whether or not the peers have been sent the change.
 | Situation | What bounds it |
 |---|---|
 | The queue is full | Nothing is dropped. The session's work waits for room and resumes when the peer reads. |
-| A peer that reads nothing | The RFC 9687 SendHoldTimer closes the session after "the greater of: 8 minutes or 2 times the negotiated HoldTime". This is the only rule that closes a stuck peer's session. It is not configurable ([#205](https://github.com/dbrucknr/pathvector/issues/205)). |
+| A peer that reads nothing | The RFC 9687 SendHoldTimer closes the session after "the greater of: 8 minutes or 2 times the negotiated HoldTime". This is the only rule that closes a stuck peer's session. It is not configurable ([#205](https://github.com/dbrucknr/ironbgp/issues/205)). |
 | After that close | pathvectord reconnects after the peer's `idle_hold_time`, **1 s by default**, doubling up to `max_idle_hold_time` (60 s) while sessions keep ending within a minute of each other. Connections from the peer are refused until then. If the dial then fails, the next waits `connect_retry_time` (120 s by default) unless the peer connects first. The new session receives the whole table again. |
 
 A peer that negotiated Graceful Restart with the RFC 8538 "N" bit may keep the old

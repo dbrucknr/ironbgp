@@ -89,7 +89,7 @@ A structural change with no intended change in behaviour. `daemon/mod.rs` had gr
 
 ## 2026-11-25 (session timers survive load and backpressure; RFC 9687 Send Hold Timer)
 
-Issue [#102](https://github.com/dbrucknr/pathvector/issues/102). The session loop's `biased;`
+Issue [#102](https://github.com/dbrucknr/ironbgp/issues/102). The session loop's `biased;`
 `select!` polled commands and inbound messages ahead of the timers, and awaited socket writes and
 event-channel sends inline. Reproduced before the fix:
 
@@ -126,7 +126,7 @@ of a batch the peer is taking slowly; part of a message does not count (`transpo
   are held.
 - Sending an UPDATE now restarts the KeepaliveTimer (RFC 4271 §8.2.2).
 - A NOTIFICATION that cannot be written no longer loses the `Terminated` event. This was also fixed
-  on `main` first, by [#167](https://github.com/dbrucknr/pathvector/pull/167); its tests are kept,
+  on `main` first, by [#167](https://github.com/dbrucknr/ironbgp/pull/167); its tests are kept,
   ported to the split transport ports.
 - Dropping a session handle now ends its task. It used to spin on the closed command channel.
 - UPDATEs and ROUTE-REFRESH are sent only in Established, as the API documented.

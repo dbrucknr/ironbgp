@@ -11,9 +11,9 @@ Linux kernel and supervision; `pathvector` is a command-line client. One event
 loop owns the routing state; each BGP session runs in its own task.
 
 The detailed, code-level description is
-[ARCHITECTURE.md](https://github.com/dbrucknr/pathvector/blob/main/ARCHITECTURE.md),
+[ARCHITECTURE.md](https://github.com/dbrucknr/ironbgp/blob/main/ARCHITECTURE.md),
 and the reasons behind each design choice are the ADRs in
-[DECISIONS.md](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md).
+[DECISIONS.md](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md).
 This chapter is a guided path through them.
 
 ## The crates
@@ -37,7 +37,7 @@ pathvector-bmp: a BMP station built on pathvector-session's codec and
 ```
 
 [Crate map](crates.md) has one line per crate; ARCHITECTURE.md's
-[Crate dependency graph](https://github.com/dbrucknr/pathvector/blob/main/ARCHITECTURE.md#crate-dependency-graph)
+[Crate dependency graph](https://github.com/dbrucknr/ironbgp/blob/main/ARCHITECTURE.md#crate-dependency-graph)
 is the authoritative version. `pathvector-client` deliberately depends on no
 BGP crate: it treats the daemon's answers as untrusted input.
 

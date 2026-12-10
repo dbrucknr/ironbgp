@@ -4,17 +4,17 @@
 
 ---
 
-[![CI](https://github.com/dbrucknr/pathvector/actions/workflows/ci.yml/badge.svg)](https://github.com/dbrucknr/pathvector/actions/workflows/ci.yml)
-[![Publish](https://github.com/dbrucknr/pathvector/actions/workflows/publish.yml/badge.svg)](https://github.com/dbrucknr/pathvector/actions/workflows/publish.yml)
+[![CI](https://github.com/dbrucknr/ironbgp/actions/workflows/ci.yml/badge.svg)](https://github.com/dbrucknr/ironbgp/actions/workflows/ci.yml)
+[![Publish](https://github.com/dbrucknr/ironbgp/actions/workflows/publish.yml/badge.svg)](https://github.com/dbrucknr/ironbgp/actions/workflows/publish.yml)
 [![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![coverage: daemon and libraries](https://codecov.io/gh/dbrucknr/pathvector/graph/badge.svg?component=product)](https://app.codecov.io/gh/dbrucknr/pathvector/components)
+[![coverage: daemon and libraries](https://codecov.io/gh/dbrucknr/ironbgp/graph/badge.svg?component=product)](https://app.codecov.io/gh/dbrucknr/ironbgp/components)
 
 A BGP implementation in Rust. Usable as a standalone daemon or embedded directly
 into an application. It is under active development; see
 [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md) before deploying it.
 
-**Documentation: the [pathvector handbook](https://dbrucknr.github.io/pathvector/)**: what pathvector does
+**Documentation: the [pathvector handbook](https://dbrucknr.github.io/ironbgp/)**: what pathvector does
 (no networking background assumed), BGP for operators, how it works, developer
 and deployment guides, and the reference: commands, the gRPC API, RFC
 compliance and measured performance. Its source is [`docs/`](docs/src/index.md).
@@ -58,9 +58,9 @@ cargo run -p pathvector -- dashboard        # live ratatui TUI
 > [Securing the management API](crates/pathvectord/README.md#securing-the-management-api).
 > See [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md) before any real deployment.
 
-More: [Starting the daemon](https://dbrucknr.github.io/pathvector/dev/daemon.html),
+More: [Starting the daemon](https://dbrucknr.github.io/ironbgp/dev/daemon.html),
 [the configuration reference](crates/pathvectord/README.md#configuration), and
-[pathvectord with other routers](https://dbrucknr.github.io/pathvector/topologies/index.html), including a Docker
+[pathvectord with other routers](https://dbrucknr.github.io/ironbgp/topologies/index.html), including a Docker
 Compose example with GoBGP.
 
 ---
@@ -69,14 +69,14 @@ Compose example with GoBGP.
 
 | I want to… | Read |
 |---|---|
-| Understand what pathvector does, from scratch | [Start here](https://dbrucknr.github.io/pathvector/start/index.html) |
-| See what it is for and the status of each crate | [What pathvector is for](https://dbrucknr.github.io/pathvector/overview/features.html) |
-| Learn the BGP it implements | [BGP for pathvector operators](https://dbrucknr.github.io/pathvector/bgp/index.html) |
-| Find a command | [Command cheat sheet](https://dbrucknr.github.io/pathvector/commands/index.html) |
-| Call the management API | [Management API](https://dbrucknr.github.io/pathvector/dev/api.html), [reference](https://dbrucknr.github.io/pathvector/gen/api.html) |
-| Check RFC compliance | [RFC compliance](https://dbrucknr.github.io/pathvector/gen/rfc/index.html), [RFC_REQUIREMENTS.md](RFC_REQUIREMENTS.md) |
-| See measured performance and comparisons | [Performance and comparisons](https://dbrucknr.github.io/pathvector/performance/index.html) |
-| Deploy it | [Deploying pathvector](https://dbrucknr.github.io/pathvector/deploy/index.html), [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md), [PILOT_RUNBOOK.md](PILOT_RUNBOOK.md) |
+| Understand what pathvector does, from scratch | [Start here](https://dbrucknr.github.io/ironbgp/start/index.html) |
+| See what it is for and the status of each crate | [What pathvector is for](https://dbrucknr.github.io/ironbgp/overview/features.html) |
+| Learn the BGP it implements | [BGP for pathvector operators](https://dbrucknr.github.io/ironbgp/bgp/index.html) |
+| Find a command | [Command cheat sheet](https://dbrucknr.github.io/ironbgp/commands/index.html) |
+| Call the management API | [Management API](https://dbrucknr.github.io/ironbgp/dev/api.html), [reference](https://dbrucknr.github.io/ironbgp/gen/api.html) |
+| Check RFC compliance | [RFC compliance](https://dbrucknr.github.io/ironbgp/gen/rfc/index.html), [RFC_REQUIREMENTS.md](RFC_REQUIREMENTS.md) |
+| See measured performance and comparisons | [Performance and comparisons](https://dbrucknr.github.io/ironbgp/performance/index.html) |
+| Deploy it | [Deploying pathvector](https://dbrucknr.github.io/ironbgp/deploy/index.html), [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md), [PILOT_RUNBOOK.md](PILOT_RUNBOOK.md) |
 | Understand the design | [ARCHITECTURE.md](ARCHITECTURE.md), [DECISIONS.md](DECISIONS.md) |
 | Contribute | [CONTRIBUTING.md](CONTRIBUTING.md), [TESTING.md](TESTING.md), [ENGINEERING_PRINCIPLES.md](ENGINEERING_PRINCIPLES.md) |
 

@@ -62,23 +62,23 @@ hallway.
 Whatever changed the Loc-RIB (a route learned from a peer, an API
 [origination](../glossary.md#origination), a withdrawal) ends by calling
 `DaemonState::propagate_to_all_peers` (IPv6: `propagate_to_all_peers_v6`) in
-[`crates/pathvectord/src/daemon/route.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/daemon/route.rs)
+[`crates/pathvectord/src/daemon/route.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/route.rs)
 with the list of prefixes that changed. For origination you can see this in
 `DaemonState::originate_routes` in
-[`crates/pathvectord/src/daemon/origination.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/daemon/origination.rs):
+[`crates/pathvectord/src/daemon/origination.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/origination.rs):
 insert into the Loc-RIB, report to `WatchRoutes`, `propagate_to_all_peers`,
 then `flush_pending`.
 
 `propagate_to_all_peers` loops over the Established peers that negotiated IPv4
 unicast (RFC 4760 §8;
-[ADR-055](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-055--ipv4-unicast-is-negotiated-per-session-an-open-with-no-multiprotocol-capability-negotiates-it)).
+[ADR-055](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-055--ipv4-unicast-is-negotiated-per-session-an-open-with-no-multiprotocol-capability-negotiates-it)).
 A peer whose session is down has no outbox being filled at all: its routes are
 worked out afresh when its session comes up (step 5).
 
 ## Step 2: the clerk's checklist, in order
 
 The clerk is `propagate_prefix` in
-[`crates/pathvectord/src/outbound.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/outbound.rs).
+[`crates/pathvectord/src/outbound.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/outbound.rs).
 It asks `export_verdict_v4` for a **verdict** (send this route, or withhold it
 and why), then `apply_verdict` changes the Adj-RIB-Out and reports what
 changed. The checks live in `verdict_for` and `finish_export`, and run in this
@@ -101,12 +101,12 @@ to put in the next hop, the route is withheld (`NoLocalIpv6`, in
 The same verdict function feeds both the send path and the per-peer export
 readback (`GetExportStatus`, chapter 6), so the reason you read back is the
 reason the code used
-([ADR-066](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-066--per-peer-export-readback-is-derived-from-the-send-path-and-never-claims-more-than-a-local-handoff)).
+([ADR-066](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-066--per-peer-export-readback-is-derived-from-the-send-path-and-never-claims-more-than-a-local-handoff)).
 
 ### The per-peer transform
 
 Before export policy sees the route, `prepare_outbound`
-([`crates/pathvector-rib/src/outbound.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-rib/src/outbound.rs))
+([`crates/pathvector-rib/src/outbound.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-rib/src/outbound.rs))
 rewrites a copy of it for the peer type. The Loc-RIB's own copy is never
 touched. Toward an **eBGP** peer it:
 
@@ -116,7 +116,7 @@ touched. Toward an **eBGP** peer it:
 - sets the [next hop](../glossary.md#next-hop) to **our own address** on that
   session (RFC 4271 §5.1.3), unless the route was originated here and the
   peer is configured to keep originated next hops
-  ([ADR-018](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-018--originated-routes-ebgp-next-hop-rewriting-stays-the-default-preservation-is-explicit));
+  ([ADR-018](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-018--originated-routes-ebgp-next-hop-rewriting-stays-the-default-preservation-is-explicit));
 - drops LOCAL_PREF, which must not be sent to an eBGP peer (RFC 4271 §5.1.5).
 
 Toward an **iBGP** peer the route goes unchanged unless `next_hop_self` is set.
@@ -131,7 +131,7 @@ An **[export policy](../glossary.md#export-policy)** is the list of rules that
 decides which routes a peer may be sent, and may edit them on the way. It is
 evaluated by `Policy::evaluate` in `finish_export`. Its default, when no rule
 matches, comes from `resolve_export_default` in
-[`crates/pathvectord/src/daemon/peering.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/daemon/peering.rs):
+[`crates/pathvectord/src/daemon/peering.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/peering.rs):
 **reject for eBGP peers, accept for iBGP peers**, unless the peer's
 `export_default` says otherwise. That is RFC 8212 §3, which amends RFC 4271
 §9.1.3: "Routes SHALL NOT be added to an Adj-RIB-Out associated with an EBGP
@@ -156,7 +156,7 @@ in `outbound.rs` pins this down.
 Two more rules that no policy can override, in `finish_export`:
 
 - `permitted_on_wire` asks `egress::check_as_path`
-  ([`crates/pathvectord/src/egress.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/egress.rs))
+  ([`crates/pathvectord/src/egress.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/egress.rs))
   to refuse an AS_PATH holding AS 0 (RFC 7607 §2) or an AS_SET (RFC 9774 §3).
 - `keep_peer_out_of_next_hop`: a route we originated must not be sent to a
   peer with that peer's own address as next hop (RFC 4271 §5.1.3, "SHALL NOT");
@@ -165,7 +165,7 @@ Two more rules that no policy can override, in `finish_export`:
 ### Comparing with the outbox
 
 `apply_verdict` then touches the Adj-RIB-Out
-([`crates/pathvector-rib/src/adj_rib_out.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-rib/src/adj_rib_out.rs)):
+([`crates/pathvector-rib/src/adj_rib_out.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-rib/src/adj_rib_out.rs)):
 
 - **Send** → `AdjRibOut::insert`. If the previous entry advertises the same
   thing (`Route::advertises_same`), the result is `NoChange`; otherwise
@@ -185,7 +185,7 @@ For eBGP peers only, each announcement then passes the
 the shortest time between two announcements of the same prefix to the same
 peer, RFC 4271 §9.2.1.1). `MraiTracker::gate` in `daemon/route.rs` holds back
 a second announcement of the same prefix within 30 seconds (`MRAI` in
-[`crates/pathvectord/src/daemon/mod.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/daemon/mod.rs))
+[`crates/pathvectord/src/daemon/mod.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/mod.rs))
 and sends the latest one when the interval ends. **Withdrawals are never held
 back:** delaying a takedown would keep a sign up that should be gone.
 
@@ -206,7 +206,7 @@ share every [path attribute](../glossary.md#path-attribute). So
 The `UpdatePacker` then emits **withdrawals first**, then one group at a time,
 starting a new UPDATE whenever the next prefix would not fit the size limit.
 The limit is the peer's: `MessageSizeLimit::advertised_by` in
-[`crates/pathvector-session/src/message/size.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-session/src/message/size.rs)
+[`crates/pathvector-session/src/message/size.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-session/src/message/size.rs)
 gives 4,096 octets (RFC 4271 §4), or 65,535 if the peer advertised the
 Extended Message capability (RFC 8654). It is recorded per session in
 `negotiated_max_len` when the session is Established
@@ -231,25 +231,25 @@ from drowning, explained in full in
 every stage:
 
 - **What is owed.** A `PeerQueue`
-  ([`crates/pathvectord/src/daemon/outbound_queue.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/daemon/outbound_queue.rs))
+  ([`crates/pathvectord/src/daemon/outbound_queue.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/outbound_queue.rs))
   lists the *prefixes* whose state at the peer may differ from the outbox,
   each once, however often it changes before it is sent. It stores prefixes,
   not messages.
 - **Built at send time.** The pump (`pump_peer` in
-  [`crates/pathvectord/src/daemon/pump.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/daemon/pump.rs))
+  [`crates/pathvectord/src/daemon/pump.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/pump.rs))
   builds each UPDATE from the Adj-RIB-Out *as it is when the message is
   handed over*. A prefix that changed three times while waiting goes out once,
   with its latest value.
 - **The trolley.** Each session has an UPDATE queue of `UPDATE_CHANNEL` = 16
   messages
-  ([`crates/pathvector-session/src/transport/mod.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-session/src/transport/mod.rs)).
+  ([`crates/pathvector-session/src/transport/mod.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-session/src/transport/mod.rs)).
   The pump uses `try_send`: if the queue is full it stops, keeps everything
   still pending, and asks the event loop to wake it when there is room
   (`RoomRequest`, `LOW_WATER`). A prefix leaves the pending set only once the
   queue has *accepted* the UPDATE that carries it.
 - **The kernel.** The session task writes to TCP, and the kernel is asked to
   hold at most 64 KiB of unsent data (`NOTSENT_LOWAT` in
-  [`crates/pathvector-session/src/transport/link.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-session/src/transport/link.rs)).
+  [`crates/pathvector-session/src/transport/link.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-session/src/transport/link.rs)).
 
 Why so small? So the backlog stays in the daemon, where an urgent change can
 **take turns** with a big table dump, instead of in a first-in-first-out
@@ -257,7 +257,7 @@ queue it cannot pass. The comment on `UPDATE_CHANNEL` records the reasoning.
 
 A full queue never ends a session. A peer that stops reading altogether is
 closed by the session's `SendHoldTimer` (RFC 9687), in
-[`crates/pathvector-session/src/fsm/send_hold.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-session/src/fsm/send_hold.rs).
+[`crates/pathvector-session/src/fsm/send_hold.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-session/src/fsm/send_hold.rs).
 A *closed* queue means the session is over: its pending work is dropped, and
 the next session starts from a fresh table walk.
 
@@ -268,9 +268,9 @@ prefix in the Loc-RIB must be judged for it. pathvector does not copy the
 table to do this. It starts a **[table walk](../glossary.md#table-walk)**: a
 cursor that visits prefixes in address order, a few at a time, under bounded
 holds of the state lock
-([ADR-022](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-022--whole-table-outbound-work-is-a-paced-walk-in-prefix-order-with-bounded-lock-holds),
+([ADR-022](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-022--whole-table-outbound-work-is-a-paced-walk-in-prefix-order-with-bounded-lock-holds),
 code in
-[`crates/pathvectord/src/daemon/walk.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/daemon/walk.rs)).
+[`crates/pathvectord/src/daemon/walk.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/walk.rs)).
 Each visit runs the same `propagate_prefix` as step 2, so there is one rule
 book, not two.
 
@@ -296,7 +296,7 @@ see; what happens after the socket is chapter 6's subject.
 ### Exercise 1: read the checklist
 
 Open `verdict_for` and `finish_export` in
-[`crates/pathvectord/src/outbound.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/outbound.rs).
+[`crates/pathvectord/src/outbound.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/outbound.rs).
 **Predict:** an eBGP peer is configured with no `export_default` and no export
 policy terms. A route is originated with community `64496:666`. Which
 `WithheldBy` reason applies, and what will that peer's outbox hold?
@@ -400,4 +400,4 @@ announces the route again.
 - [The flow model](../how/flow-model.md): every stage, bound and metric between the Loc-RIB and the socket.
 - [Communities and BLACKHOLE](../bgp/communities.md) and [Route reflection](../bgp/route-reflection.md).
 - [Sessions and UPDATEs](../bgp/sessions-and-updates.md#what-an-update-carries): what is inside an UPDATE.
-- ARCHITECTURE.md, [Outbound route path](https://github.com/dbrucknr/pathvector/blob/main/ARCHITECTURE.md#outbound-route-path).
+- ARCHITECTURE.md, [Outbound route path](https://github.com/dbrucknr/ironbgp/blob/main/ARCHITECTURE.md#outbound-route-path).

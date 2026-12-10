@@ -2,7 +2,7 @@
 
 Recorded runs of the [`capacity` harness](../README.md#capacity-origination-capacity-with-receiving-peers),
 kept so that a later run (for example after a fix to
-[#281](https://github.com/dbrucknr/pathvector/issues/281)) can be compared
+[#281](https://github.com/dbrucknr/ironbgp/issues/281)) can be compared
 with an earlier one on the same terms.
 
 | File | Contents |

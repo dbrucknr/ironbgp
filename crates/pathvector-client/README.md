@@ -13,7 +13,7 @@ pathvector-client = "0.2"
 
 Building needs `protoc` (see [Limits and requirements](#limits-and-requirements)).
 Changes between versions, and how to upgrade from 0.1, are in
-[CHANGELOG.md](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-client/CHANGELOG.md).
+[CHANGELOG.md](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-client/CHANGELOG.md).
 
 ---
 
@@ -60,7 +60,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ### Mutual TLS
 
 A daemon listening beyond loopback normally requires a client certificate (see
-[Securing the management API](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/README.md#securing-the-management-api)):
+[Securing the management API](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/README.md#securing-the-management-api)):
 
 ```rust,no_run
 use pathvector_client::{ClientTls, PathvectorClient};
@@ -277,12 +277,12 @@ the daemon (`DaemonService.GetFeatures`) whether it implements it: an older daem
 field and report success, so the client returns `ClientError::Unsupported` and sends nothing. `AddPeerParams::originated_next_hop_v4` / `_v6` (`OriginatedNextHop`) set what a peer is
 sent for an originated route; `PeerState` reports them, and `Route::advertised_next_hops` and
 `Route::next_hop_required` are filled by `originated_routes()`. See
-[the daemon README](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/README.md#services).
+[the daemon README](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/README.md#services).
 
 **Originated routes do not survive a daemon restart**, and a call that times out may or may not
 have taken effect. Keep them right with a loop that compares `originated_routes()` with what you
 want, as in
-[reconciling originated routes](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/PERSISTENCE.md#reconciling-originated-routes).
+[reconciling originated routes](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/PERSISTENCE.md#reconciling-originated-routes).
 `daemon_instance_id` is different after every restart.
 
 ### Reading a large originated table
@@ -512,7 +512,7 @@ connection failure (the gRPC channel is lazy).
   response over the client's limit also fails with `OUT_OF_RANGE`, not
   `RESOURCE_EXHAUSTED`: only read-only listings can be that large, so it changes
   nothing. `list_routes(peer)` asks for the whole table in one response, which fails
-  that way for a large table ([#115](https://github.com/dbrucknr/pathvector/issues/115));
+  that way for a large table ([#115](https://github.com/dbrucknr/ironbgp/issues/115));
   `list_all_routes` asks for 5000 routes at a time. Each stream event is a separate
   message.
 - **Pages are not a snapshot.** `list_all_routes` reads each page from the table as it is
