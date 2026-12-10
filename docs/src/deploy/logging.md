@@ -52,7 +52,7 @@ All on the target `pathvectord::session`.
 | `session established` | INFO | A session reaches Established |
 | `session down` | INFO when this daemon was asked to stop it (`reason=operator_stop`); WARN otherwise | An Established session ends |
 | `NOTIFICATION received` | WARN | The peer sent a NOTIFICATION, in any state |
-| `NOTIFICATION sent` | INFO for an administrative Cease (Administrative Shutdown or Reset, Peer De-configured, Other Configuration Change, Connection Collision Resolution, Hard Reset); WARN for every other code | This daemon sends a NOTIFICATION, in any state |
+| `NOTIFICATION sent` | INFO for an administrative Cease (Administrative Shutdown or Reset, Peer De-configured, Other Configuration Change, Connection Collision Resolution, or a Hard Reset that carries one of these); WARN for every other code | This daemon sends a NOTIFICATION, in any state |
 
 The NOTIFICATION lines cover sessions that never reach Established: a peer that
 refuses our OPEN with `OPEN Message Error/Bad Peer AS` logs a
@@ -128,7 +128,7 @@ These names are stable; search and alert on them.
 | `error_code`, `error_subcode` | A NOTIFICATION's code and subcode, as numbers |
 | `notification` | The same, by name: `Cease/Administrative Shutdown` |
 | `routes` | What became of the peer's routes at `session down`: `withdrawn`, or kept as stale for Graceful Restart (`stale_ipv4`, `stale_ipv6`, `stale_ipv4_ipv6`, with `restart_time` in seconds) |
-| `fsm_state` | The session's state when a NOTIFICATION was sent or received |
+| `fsm_state` | The session's state when a NOTIFICATION was received |
 | `prefix`, `next_hop`, `afi` | A route: its prefix, next hop and address family (`ipv4`, `ipv6`) |
 
 ## The session span

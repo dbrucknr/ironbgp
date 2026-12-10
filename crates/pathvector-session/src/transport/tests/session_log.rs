@@ -231,3 +231,34 @@ fn the_session_span_is_at_error_level() {
     assert_eq!(*metadata.level(), tracing::Level::ERROR);
     assert_eq!(metadata.name(), "session");
 }
+
+/// RFC 8538 §3.1: a Hard Reset's data is the code, subcode and data of the
+/// NOTIFICATION it replaces. It is as administrative as that one: a stop
+/// asked for is INFO, a limit (Maximum Number of Prefixes Reached, RFC 4486
+/// §4) or an error is WARN, and one that carries nothing is WARN.
+#[test]
+fn a_hard_reset_is_judged_by_the_notification_it_carries() {
+    let carrying = |error: NotificationError| {
+        NotificationMessage {
+            error,
+            data: vec![],
+        }
+        .into_hard_reset()
+    };
+    assert!(crate::transport::administrative(&carrying(
+        NotificationError::Cease(CeaseError::AdministrativeShutdown)
+    )));
+    assert!(crate::transport::administrative(&carrying(
+        NotificationError::Cease(CeaseError::PeerDeconfigured)
+    )));
+    assert!(!crate::transport::administrative(&carrying(
+        NotificationError::Cease(CeaseError::MaximumNumberOfPrefixesReached)
+    )));
+    assert!(!crate::transport::administrative(&carrying(
+        NotificationError::HoldTimerExpired
+    )));
+    assert!(!crate::transport::administrative(&NotificationMessage {
+        error: NotificationError::Cease(CeaseError::HardReset),
+        data: vec![],
+    }));
+}
