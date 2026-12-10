@@ -8381,7 +8381,7 @@ impl GrReconnectHarness {
             config.path().to_str().expect("UTF-8 path"),
             grpc_port,
         );
-        let ironbgpd_id = ironbgpd.0.clone();
+        let daemon_id = ironbgpd.0.clone();
         containers.push(ironbgpd);
         configs.push(config);
 
@@ -8398,7 +8398,7 @@ impl GrReconnectHarness {
             peer,
             peer_id,
             speaker_id,
-            ironbgpd_id,
+            ironbgpd_id: daemon_id,
             _network: network,
         }
     }
