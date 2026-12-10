@@ -1,6 +1,6 @@
 ## 2026-11-28 (pathvectord: claim preserved forwarding only when it was — issue #221)
 
-Issue [#221](https://github.com/dbrucknr/pathvector/issues/221). RFC 4724 §4.1: unless configuration allows otherwise, the Forwarding State (F) bit "can be set only
+Issue [#221](https://github.com/dbrucknr/ironbgp/issues/221). RFC 4724 §4.1: unless configuration allows otherwise, the Forwarding State (F) bit "can be set only
 if the forwarding state has indeed been preserved". With the default `restarting = false`, a freshly
 started pathvectord set it after removing its kernel routes at startup, so a peer kept forwarding
 towards an empty table until End-of-RIB.

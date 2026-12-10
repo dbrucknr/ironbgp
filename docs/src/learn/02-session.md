@@ -55,7 +55,7 @@ Estab.  │◀════════ UPDATEs, KEEPALIVEs every 30 s ═══�
 The rules for each step are a [finite state machine (FSM)](../glossary.md#finite-state-machine-fsm):
 a fixed set of states, and for each state, what each event does. RFC 4271 §8
 defines six states. pathvector has the same six, in `enum State` in
-[`crates/pathvector-session/src/fsm/mod.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-session/src/fsm/mod.rs):
+[`crates/pathvector-session/src/fsm/mod.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-session/src/fsm/mod.rs):
 
 ```text
                   ManualStart, or the IdleHoldTimer expires
@@ -130,7 +130,7 @@ and performs no I/O".
 ```
 
 The transport task, in
-[`crates/pathvector-session/src/transport/mod.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-session/src/transport/mod.rs),
+[`crates/pathvector-session/src/transport/mod.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-session/src/transport/mod.rs),
 owns the socket and the clocks. Its `fn execute` walks the returned actions in
 order: `SendMessage` writes, `StartHoldTimer` arms a deadline, and
 `SessionEstablished` sets up the session's own outbound UPDATE queue and
@@ -139,10 +139,10 @@ test can drive it through any sequence of events in microseconds with no
 network, which is how the hundreds of tests under `fsm/` work.
 
 The bytes on the wire are split into messages by `BgpCodec` in
-[`crates/pathvector-session/src/framing/mod.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-session/src/framing/mod.rs),
+[`crates/pathvector-session/src/framing/mod.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-session/src/framing/mod.rs),
 using the length field of each 19-byte header, and decoded into `enum
 BgpMessage` in
-[`crates/pathvector-session/src/message/mod.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-session/src/message/mod.rs).
+[`crates/pathvector-session/src/message/mod.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-session/src/message/mod.rs).
 
 ## The hello: OPEN and capabilities
 
@@ -161,7 +161,7 @@ BGP Identifier, and our capabilities. Three fields need explaining.
   feature is used only when both sides list it (RFC 5492).
 
 pathvectord's own list is built in `fn build_local_capabilities` in
-[`crates/pathvectord/src/daemon/capabilities.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/daemon/capabilities.rs),
+[`crates/pathvectord/src/daemon/capabilities.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/capabilities.rs),
 the same for every peer:
 
 | Capability (code) | What it means | Notes from the code |
@@ -197,7 +197,7 @@ least one Multiprotocol capability but not IPv4 unicast, the session still
 comes up, and pathvectord does not exchange IPv4 routes on it. A peer that
 advertises no Multiprotocol capability at all is a plain BGP-4 speaker, and
 IPv4 unicast is negotiated with it (`fn negotiates_ipv4_unicast` in `capabilities.rs`,
-[ADR-055](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-055--ipv4-unicast-is-negotiated-per-session-an-open-with-no-multiprotocol-capability-negotiates-it)).
+[ADR-055](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-055--ipv4-unicast-is-negotiated-per-session-an-open-with-no-multiprotocol-capability-negotiates-it)).
 
 ## "Still there?": the timers
 
@@ -212,7 +212,7 @@ IPv4 unicast is negotiated with it (`fn negotiates_ipv4_unicast` in `capabilitie
 A hold time of 0 turns off both the hold and keepalive timers (`fn
 push_timer_actions`): a legal choice, but then only TCP notices a dead peer.
 pathvectord refuses to *configure* 1 or 2 (`fn check_hold_time` in
-[`crates/pathvectord/src/validation/daemon.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/validation/daemon.rs)),
+[`crates/pathvectord/src/validation/daemon.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/validation/daemon.rs)),
 because RFC 4271 §4.2 says the hold time "MUST be either zero or at least
 three seconds".
 
@@ -221,7 +221,7 @@ find its hold timer overdue while the peer's KEEPALIVE is already sitting
 unread in the socket. So before declaring the peer dead, the transport lets a
 bounded number of already-received messages be read first (`struct
 HoldGrace` in
-[`crates/pathvector-session/src/transport/schedule.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-session/src/transport/schedule.rs),
+[`crates/pathvector-session/src/transport/schedule.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-session/src/transport/schedule.rs),
 issue #253). The bound stops a peer that only sends messages that don't reset
 the timer from postponing expiry forever.
 
@@ -230,7 +230,7 @@ the timer from postponing expiry forever.
 A NOTIFICATION carries an error code, a subcode and optional data, and the
 connection closes right after it (RFC 4271 §4.5). pathvector's codes are
 `enum NotificationError` in
-[`crates/pathvector-session/src/message/notification.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-session/src/message/notification.rs)
+[`crates/pathvector-session/src/message/notification.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-session/src/message/notification.rs)
 (`fn as_codes` gives the numbers):
 
 | Code | Name | Typical cause |
@@ -250,10 +250,10 @@ why. The ones pathvectord itself sends:
   (`FsmInput::ManualStop`). It may carry a short human-readable reason
   (RFC 9003, `encode_shutdown_message`).
 - **3, Peer De-configured**: the peer was removed (`fn run_command_processor`
-  in [`crates/pathvectord/src/daemon/peer.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/daemon/peer.rs)).
+  in [`crates/pathvectord/src/daemon/peer.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/peer.rs)).
 - **1, Maximum Number of Prefixes Reached**: the peer sent more routes than
   its configured limit
-  ([`crates/pathvectord/src/daemon/max_prefix_cease.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/daemon/max_prefix_cease.rs)).
+  ([`crates/pathvectord/src/daemon/max_prefix_cease.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/max_prefix_cease.rs)).
 - **7, Connection Collision Resolution**: closing the losing call of a
   collision (below).
 - **9, [Hard Reset](../glossary.md#hard-reset)** (RFC 8538): a wrapper that

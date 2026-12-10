@@ -43,7 +43,7 @@ The default is unchanged. Now:
   entry can be a better learned path, or an earlier advertisement while MRAI holds a newer one
   back). Documented in the proto, the client and the READMEs; the per-peer eligible / queued / sent
   / suppressed status that ADR-018 item 6 asks for is **not implemented**; it is tracked in
-  [#359](https://github.com/dbrucknr/pathvector/issues/359), and ADR-018 is partially implemented
+  [#359](https://github.com/dbrucknr/ironbgp/issues/359), and ADR-018 is partially implemented
   until then.
 - IPv6: the requested next hop is honoured toward iBGP and confederation peers and toward eBGP
   peers set to preserve; an IPv6 exact request must name an address.
@@ -84,7 +84,7 @@ is the originated route sent, exactly, to compatible peers and withheld from a r
 `pathvectord/tests/originated_next_hop.rs`, which asserts the NEXT_HOP a mock peer receives from the
 real daemon for eBGP (preserve; the SHALL NOT case; an exact request) and iBGP. `RFC_AUDIT.md`'s
 row recording the unconditional rewrite as a deliberate default is updated. Not done: the shared-
-subnet condition is not enforced (the daemon does not know its peers' subnets, [#351](https://github.com/dbrucknr/pathvector/issues/351));
-the per-peer readback of ADR-018 item 6 ([#359](https://github.com/dbrucknr/pathvector/issues/359));
+subnet condition is not enforced (the daemon does not know its peers' subnets, [#351](https://github.com/dbrucknr/ironbgp/issues/351));
+the per-peer readback of ADR-018 item 6 ([#359](https://github.com/dbrucknr/ironbgp/issues/359));
 and IPv4 and IPv6 runs against an established receiving router (FRR, BIRD), recorded in
 `PRODUCTION_READINESS.md`. #280 stays open until those are recorded.

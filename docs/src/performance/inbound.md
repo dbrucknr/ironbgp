@@ -4,7 +4,7 @@ Moved here from the root README. How fast pathvectord takes in a real internet
 table from one or several peers.
 
 *Before* is `main` at `1873641`. *After* is the result of
-[PR #324](https://github.com/dbrucknr/pathvector/pull/324), which reworked route
+[PR #324](https://github.com/dbrucknr/ironbgp/pull/324), which reworked route
 storage and the inbound path. Setup:
 
 - Intel i9-13900K (32 threads), Linux, release build, `fib_install = false`.
@@ -41,7 +41,7 @@ At 8 loaders, daemon CPU time per prefix fell from 6.2 µs to 2.9 µs.
 The lock-hold column applies to this scenario only; it is not a bound. A single large
 event still holds the write lock for its whole duration. Tearing down a full-table peer
 takes about 2.3 s, for example. That work is tracked as PR-1 in
-[PRODUCTION_READINESS.md](https://github.com/dbrucknr/pathvector/blob/main/PRODUCTION_READINESS.md).
+[PRODUCTION_READINESS.md](https://github.com/dbrucknr/ironbgp/blob/main/PRODUCTION_READINESS.md).
 
 ## How we measure
 
@@ -64,7 +64,7 @@ behind the figures above, so you can check them or rerun them:
 - **A run that loses routes fails.** `pathvector-mrt` predicts which prefixes an RFC-conforming
   receiver must keep out of its Loc-RIB: AS_SET (RFC 9774), BLACKHOLE without
   an agreement (RFC 7999), RFC 7606 treat-as-withdraw, and others; see
-  [`expect.rs`](https://github.com/dbrucknr/pathvector/blob/main/tools/pathvector-mrt/src/expect.rs). It then compares the daemon's
+  [`expect.rs`](https://github.com/dbrucknr/ironbgp/blob/main/tools/pathvector-mrt/src/expect.rs). It then compares the daemon's
   Loc-RIB against that prediction prefix by prefix and exits non-zero on any
   difference. A faster run that dropped or wrongly kept routes is not
   recorded.

@@ -1,6 +1,6 @@
 # 2026-12-03: #281 part 3 (paced table walk) against #379, at 220k, 1M and 3M routes
 
-An A/B comparison for [#281](https://github.com/dbrucknr/pathvector/issues/281)
+An A/B comparison for [#281](https://github.com/dbrucknr/ironbgp/issues/281)
 part 3. Both builds ran in the same session on the same host, with the same
 harness binary.
 

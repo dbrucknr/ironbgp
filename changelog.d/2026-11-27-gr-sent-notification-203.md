@@ -1,6 +1,6 @@
 ## 2026-11-27 (Graceful Restart: a sent NOTIFICATION no longer retains routes without the N bit)
 
-Issue [#203](https://github.com/dbrucknr/pathvector/issues/203). RFC 4724 §4 keeps the normal BGP
+Issue [#203](https://github.com/dbrucknr/ironbgp/issues/203). RFC 4724 §4 keeps the normal BGP
 procedures for a session that ends "due to the sending or receiving of a BGP NOTIFICATION message";
 RFC 8538 §4 changes that only for speakers that exchanged the "N" bit. Only the receiving half was
 followed:

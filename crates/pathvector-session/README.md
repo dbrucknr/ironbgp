@@ -1,6 +1,6 @@
 # pathvector-session
 
-BGP session management for the [pathvector](https://github.com/dbrucknr/pathvector) ecosystem.
+BGP session management for the [pathvector](https://github.com/dbrucknr/ironbgp) ecosystem.
 
 This crate implements the session layer of a BGP router: the TCP transport, the BGP Finite State Machine, and the codec that encodes and decodes every BGP message type. It sits between the network and `pathvector-rib`, transforming raw TCP bytes into decoded route objects on the way in, and encoded UPDATE messages on the way out.
 

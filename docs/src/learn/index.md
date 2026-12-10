@@ -72,9 +72,9 @@ are here to do.
   picture and the checks.
 - **Contributor route** (about three hours, plus the lab): every chapter in
   order, with the code tours. Before your first change, also read the
-  project's [engineering principles](https://github.com/dbrucknr/pathvector/blob/main/ENGINEERING_PRINCIPLES.md),
-  the [testing lessons](https://github.com/dbrucknr/pathvector/blob/main/TESTING_LESSONS.md)
-  and the [contributing guide](https://github.com/dbrucknr/pathvector/blob/main/CONTRIBUTING.md).
+  project's [engineering principles](https://github.com/dbrucknr/ironbgp/blob/main/ENGINEERING_PRINCIPLES.md),
+  the [testing lessons](https://github.com/dbrucknr/ironbgp/blob/main/TESTING_LESSONS.md)
+  and the [contributing guide](https://github.com/dbrucknr/ironbgp/blob/main/CONTRIBUTING.md).
 
 ## How each chapter works
 
@@ -150,13 +150,13 @@ Where these live in the code:
 
 | Part | Crate or file |
 |---|---|
-| Entry point: reads the configuration, then runs the daemon | [`crates/pathvectord/src/main.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/main.rs), `fn main` |
-| The routing state the event loop owns | [`crates/pathvectord/src/daemon/state.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/daemon/state.rs), `struct DaemonState` |
-| The event loop that applies session events to it | [`crates/pathvectord/src/daemon/event_loop/mod.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/daemon/event_loop/mod.rs), `fn run_event_loop` |
-| Sessions, the FSM and the message codec | [`crates/pathvector-session`](https://github.com/dbrucknr/pathvector/tree/main/crates/pathvector-session) |
-| The RIBs and best-path selection | [`crates/pathvector-rib`](https://github.com/dbrucknr/pathvector/tree/main/crates/pathvector-rib) |
-| Import and export policy | [`crates/pathvector-policy`](https://github.com/dbrucknr/pathvector/tree/main/crates/pathvector-policy) |
-| The command-line client | [`crates/pathvector`](https://github.com/dbrucknr/pathvector/tree/main/crates/pathvector) |
+| Entry point: reads the configuration, then runs the daemon | [`crates/pathvectord/src/main.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/main.rs), `fn main` |
+| The routing state the event loop owns | [`crates/pathvectord/src/daemon/state.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/state.rs), `struct DaemonState` |
+| The event loop that applies session events to it | [`crates/pathvectord/src/daemon/event_loop/mod.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/event_loop/mod.rs), `fn run_event_loop` |
+| Sessions, the FSM and the message codec | [`crates/pathvector-session`](https://github.com/dbrucknr/ironbgp/tree/main/crates/pathvector-session) |
+| The RIBs and best-path selection | [`crates/pathvector-rib`](https://github.com/dbrucknr/ironbgp/tree/main/crates/pathvector-rib) |
+| Import and export policy | [`crates/pathvector-policy`](https://github.com/dbrucknr/ironbgp/tree/main/crates/pathvector-policy) |
+| The command-line client | [`crates/pathvector`](https://github.com/dbrucknr/ironbgp/tree/main/crates/pathvector) |
 
 [Crate map](../how/crates.md) has one line per crate, and
 [How pathvector works](../how/index.md) shows the same daemon from the
@@ -181,7 +181,7 @@ The binaries are `target/debug/pathvectord` (the daemon) and
 
 `pathvectord check <file>` reads a configuration and reports what a real
 start would decide, without opening a port or touching the kernel
-([`crates/pathvectord/src/main.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/main.rs),
+([`crates/pathvectord/src/main.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/main.rs),
 `fn check`, which calls the same `preflight::prepare` as a real start). Run
 it on the configuration the containerlab tutorial uses:
 
@@ -229,12 +229,12 @@ exit 1
 ```
 
 The check is `fn check_bgp_id` in
-[`crates/pathvectord/src/validation/daemon.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/validation/daemon.rs).
+[`crates/pathvectord/src/validation/daemon.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/validation/daemon.rs).
 RFC 6286 §2.1 says the identifier is "a 4-octet, unsigned, non-zero
 integer"; it relaxed RFC 4271's rule that it be an IP address, so zero is the
 only value refused. Try `local_as = 0` too: it is refused with RFC 7607 §2
 (`enum Unusable` in
-[`crates/pathvectord/src/validation/asn.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/validation/asn.rs)).
+[`crates/pathvectord/src/validation/asn.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/validation/asn.rs)).
 
 </details>
 
@@ -242,7 +242,7 @@ only value refused. Try `local_as = 0` too: it is refused with RFC 7607 §2
 
 Predict what `target/debug/pathvectord --help` prints. Then read the top of
 `fn main` in
-[`crates/pathvectord/src/main.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/main.rs)
+[`crates/pathvectord/src/main.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/main.rs)
 and run it.
 
 <details>

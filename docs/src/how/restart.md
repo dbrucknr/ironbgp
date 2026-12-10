@@ -16,5 +16,5 @@
 
 ## Sources
 
-- [crates/pathvectord/PERSISTENCE.md](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/PERSISTENCE.md)
-- [DECISIONS.md (ADR-019, ADR-027)](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md)
+- [crates/pathvectord/PERSISTENCE.md](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/PERSISTENCE.md)
+- [DECISIONS.md (ADR-019, ADR-027)](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md)

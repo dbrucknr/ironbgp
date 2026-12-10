@@ -85,7 +85,7 @@ routing protocol." `pathvector-bmp` is a station; see [BMP](dev/bmp.md).
 
 ## Bound
 
-A fixed limit in the code: a queue capacity, batch size, timeout, retry count or message size. In pathvector every bound states the invariant it protects and what happens when it is reached; a bound may affect performance, never correctness ([engineering principles](https://github.com/dbrucknr/pathvector/blob/main/ENGINEERING_PRINCIPLES.md#let-work-flow-through-bounded-stages)).
+A fixed limit in the code: a queue capacity, batch size, timeout, retry count or message size. In pathvector every bound states the invariant it protects and what happens when it is reached; a bound may affect performance, never correctness ([engineering principles](https://github.com/dbrucknr/ironbgp/blob/main/ENGINEERING_PRINCIPLES.md#let-work-flow-through-bounded-stages)).
 
 ## Capability
 
@@ -171,7 +171,7 @@ RFC 4724 §3; RFC 8538 extends it. See the [BGP chapter](bgp/index.md).
 
 ## gRPC
 
-The remote-procedure-call protocol pathvectord's management API uses. Its calls and messages are defined in [`proto/pathvector/v1/management.proto`](https://github.com/dbrucknr/pathvector/blob/main/proto/pathvector/v1/management.proto).
+The remote-procedure-call protocol pathvectord's management API uses. Its calls and messages are defined in [`proto/pathvector/v1/management.proto`](https://github.com/dbrucknr/ironbgp/blob/main/proto/pathvector/v1/management.proto).
 
 ## Hard Reset
 
@@ -315,7 +315,7 @@ A message (ROUTE-REFRESH, RFC 2918) asking a peer to send its routes for one
 router uses it to apply a changed import policy to routes it has already
 filtered. pathvectord answers one with a [table walk](#table-walk) for that
 peer (`fn on_route_refresh` in
-[`crates/pathvectord/src/daemon/route_refresh.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/daemon/route_refresh.rs)).
+[`crates/pathvectord/src/daemon/route_refresh.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/route_refresh.rs)).
 
 ## Route reflector
 
@@ -354,7 +354,7 @@ A route a router keeps from a peer whose session ended, under [Graceful Restart]
 
 ## Table walk
 
-How pathvectord sends a whole table to a peer: a cursor visits the [Loc-RIB](#loc-rib)'s prefixes in order, a few at a time, instead of copying the table ([ADR-022](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-022--whole-table-outbound-work-is-a-paced-walk-in-prefix-order-with-bounded-lock-holds)). It is used when a session comes up, when an export policy changes, and for ROUTE-REFRESH.
+How pathvectord sends a whole table to a peer: a cursor visits the [Loc-RIB](#loc-rib)'s prefixes in order, a few at a time, instead of copying the table ([ADR-022](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-022--whole-table-outbound-work-is-a-paced-walk-in-prefix-order-with-bounded-lock-holds)). It is used when a session comes up, when an export policy changes, and for ROUTE-REFRESH.
 
 ## Treat-as-withdraw
 

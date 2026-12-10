@@ -37,22 +37,22 @@ over gRPC (`crates/pathvectord/src/grpc.rs`, `originate_route`). The request is 
 and validated, then the handler takes the daemon state's write lock. If the
 caller asked for an exact next hop that some established peer would not be
 sent, the call fails with `FAILED_PRECONDITION` and nothing is originated
-([ADR-018](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-018--originated-routes-ebgp-next-hop-rewriting-stays-the-default-preservation-is-explicit)).
+([ADR-018](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-018--originated-routes-ebgp-next-hop-rewriting-stays-the-default-preservation-is-explicit)).
 A batch is refused all or nothing: every entry is checked before any is
 applied. It is then applied in request order, at most 4,096 entries or 2 ms
 per hold of the lock, so a single change made meanwhile waits for one hold,
 not the whole batch; other readers can see part of a batch until it is done
-([ADR-064](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-064--a-management-batch-is-applied-in-bounded-holds-in-request-order-and-is-not-atomic)).
+([ADR-064](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-064--a-management-batch-is-applied-in-bounded-holds-in-request-order-and-is-not-atomic)).
 
 ### 2. Into the Loc-RIB
 
 `DaemonState::originate_routes` (`crates/pathvectord/src/daemon/origination.rs`)
 inserts the route into the Loc-RIB under a reserved peer identity for local
-routes ([ADR-003](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-003--local_origin_peer-sentinel-for-originated-routes)),
+routes ([ADR-003](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-003--local_origin_peer-sentinel-for-originated-routes)),
 so it competes in the same [best-path](../glossary.md#best-path) selection as
 routes learned from peers. Originated routes skip import policy. Routes with
 equal attributes share one stored copy
-([ADR-025](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-025--originated-routes-share-one-attribute-set-per-distinct-value)).
+([ADR-025](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-025--originated-routes-share-one-attribute-set-per-distinct-value)).
 `WatchRoutes` subscribers are told what the table now holds for the prefix,
 which may be a learned route if that one wins.
 
@@ -67,7 +67,7 @@ Only a change produces a message: an announcement if the route is accepted and
 new or different, a withdrawal if it was sent before and is now rejected or
 gone. Export policy for eBGP peers rejects by default (RFC 8212) unless the
 peer's configuration accepts. The full sequence is ARCHITECTURE.md's
-[Outbound route path](https://github.com/dbrucknr/pathvector/blob/main/ARCHITECTURE.md#outbound-route-path).
+[Outbound route path](https://github.com/dbrucknr/ironbgp/blob/main/ARCHITECTURE.md#outbound-route-path).
 
 ### 4. On the wire
 
@@ -76,7 +76,7 @@ session task over a bounded queue. The session task encodes them
 (`pathvector-session`) and writes them to the TCP connection, interleaved with
 KEEPALIVEs and timers. When a peer has just connected, the whole table is sent
 as a paced walk in prefix order with bounded lock holds
-([ADR-022](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-022--whole-table-outbound-work-is-a-paced-walk-in-prefix-order-with-bounded-lock-holds)),
+([ADR-022](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-022--whole-table-outbound-work-is-a-paced-walk-in-prefix-order-with-bounded-lock-holds)),
 followed by [End-of-RIB](../glossary.md#end-of-rib); a change made during that
 walk is still sent.
 
@@ -101,7 +101,7 @@ the same prefix remains, peers are sent that one instead.
 Originated routes are held in memory only: the API answers
 `persistence: EPHEMERAL`, and a daemon restart loses them. A controller replays
 them after a restart, and `replay_timeout` can hold sessions until it has
-([crates/pathvectord/PERSISTENCE.md](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/PERSISTENCE.md#reconciling-originated-routes)).
+([crates/pathvectord/PERSISTENCE.md](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/PERSISTENCE.md#reconciling-originated-routes)).
 
 ## The precise rules
 

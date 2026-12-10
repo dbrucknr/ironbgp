@@ -66,7 +66,7 @@ pathvector peer list
 One metric is the thread through all of these drills:
 `pathvectord_bgp_sessions_terminated_total{peer, reason}`. Its `reason`
 label says who ended the session and how (`fn termination_reason_label` in
-[`crates/pathvectord/src/metrics.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/metrics.rs)):
+[`crates/pathvectord/src/metrics.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/metrics.rs)):
 
 | `reason` | Meaning |
 |---|---|
@@ -77,7 +77,7 @@ label says who ended the session and how (`fn termination_reason_label` in
 | `send_hold_timer_expired` | the peer stopped reading for the SendHoldTime (RFC 9687) |
 
 The reasons are the variants of `enum TerminationReason` in
-[`crates/pathvector-session/src/transport/mod.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-session/src/transport/mod.rs).
+[`crates/pathvector-session/src/transport/mod.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-session/src/transport/mod.rs).
 Keep a second terminal on it:
 
 ```sh
@@ -104,7 +104,7 @@ peer list` shows `Idle` briefly, as in the
 and FRR's `timers connect 5`. The speaker's log (`docker logs
 clab-pv-frr-block-speaker`) has a `session terminated` line from
 `fn on_terminated` in
-[`crates/pathvectord/src/daemon/peer.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/daemon/peer.rs),
+[`crates/pathvectord/src/daemon/peer.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/peer.rs),
 then `session established`.
 
 ### 1b. A shutdown with a reason
@@ -127,7 +127,7 @@ itself this time?
 **What you should see:** an INFO line `the peer sent a shutdown
 communication` with `communication="lab maintenance drill"`, written by
 `fn log_shutdown_communication` in
-[`crates/pathvector-session/src/transport/shutdown_log.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-session/src/transport/shutdown_log.rs).
+[`crates/pathvector-session/src/transport/shutdown_log.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-session/src/transport/shutdown_log.rs).
 The text is logged escaped, because RFC 9003 §6 warns that a peer's text
 could be shaped to look like extra log lines. The session does **not**
 come back: FRR keeps the neighbor administratively down and refuses its
@@ -146,8 +146,8 @@ it is not sent when a peer is removed, which sends Cease / Peer
 De-configured instead, because RFC 9003 §2 allows a message only with
 Administrative Shutdown or Administrative Reset (the field's documentation
 in `struct PeerConfig` in
-[`crates/pathvectord/src/config.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/config.rs),
-and [ADR-024](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-024--removepeer-sends-cease--peer-de-configured-without-the-shutdown-message)).
+[`crates/pathvectord/src/config.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/config.rs),
+and [ADR-024](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-024--removepeer-sends-cease--peer-de-configured-without-the-shutdown-message)).
 
 ## Drill 2: the line goes dead
 
@@ -178,7 +178,7 @@ and what `reason` does it record?
   reports no error: its KEEPALIVEs leave and are lost, and TCP keeps
   retransmitting quietly. The hold time negotiated in this lab is 90
   seconds (pathvectord's default, `fn default_hold_time` in
-  [`crates/pathvectord/src/config.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/config.rs),
+  [`crates/pathvectord/src/config.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/config.rs),
   against FRR's 180; the lower wins, RFC 4271 §4.2). The timer restarts on
   every message received, and FRR was sending a KEEPALIVE every 30
   seconds, so the session ends **between 60 and 90 seconds** after the
@@ -186,7 +186,7 @@ and what `reason` does it record?
 - When it fires, pathvectord's FSM sends a NOTIFICATION with error code 4,
   Hold Timer Expired (RFC 4271 §6.5), closes the connection and goes to
   `Idle` (the `FsmInput::HoldTimerExpired` arm of `fn on_established` in
-  [`crates/pathvector-session/src/fsm/mod.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-session/src/fsm/mod.rs)).
+  [`crates/pathvector-session/src/fsm/mod.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-session/src/fsm/mod.rs)).
   The NOTIFICATION goes nowhere, but it is sent, so the metric records
   `reason="notification_sent"`, not `unclean`.
 - After that, pathvectord retries every 5 seconds and the state cycles
@@ -218,7 +218,7 @@ test fsm::tests::test_hold_timer_expired_in_established ... ok
 This drill runs on a checkout, with no lab. `pathvectord check <file>`
 decides what a start would decide, without starting
 (`fn check` in
-[`crates/pathvectord/src/main.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/main.rs),
+[`crates/pathvectord/src/main.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/main.rs),
 which calls the same `preflight::prepare` as a real start). Build the
 daemon first with `cargo build -p pathvectord`.
 
@@ -241,7 +241,7 @@ exit 1
 
 Refused. The configuration types are declared with
 `#[serde(deny_unknown_fields)]` (for example `struct PeerConfig` in
-[`crates/pathvectord/src/config.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/config.rs)),
+[`crates/pathvectord/src/config.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/config.rs)),
 so a typo cannot silently leave a setting at its default.
 
 ### 3b. Two rule violations at once
@@ -267,13 +267,13 @@ exit 1
 ```
 
 Both. There are two stages, and `enum Refused` in
-[`crates/pathvectord/src/preflight.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/preflight.rs)
+[`crates/pathvectord/src/preflight.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/preflight.rs)
 names them: a file that does not parse (`Unparseable`) stops at the first
 problem, because nothing else can be known about it; a file that parses but
 breaks the rules (`Invalid`) is checked completely and every error is
 reported together. The two rules are `fn check_bgp_id` and
 `fn check_hold_time` in
-[`crates/pathvectord/src/validation/daemon.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/validation/daemon.rs).
+[`crates/pathvectord/src/validation/daemon.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/validation/daemon.rs).
 
 ### 3c. The same refusal inside the lab
 
@@ -291,7 +291,7 @@ considers invalid?
 
 **What you should see:** the speaker container has exited with status 1,
 and its log holds the same two errors. `fn main` in
-[`crates/pathvectord/src/main.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/main.rs)
+[`crates/pathvectord/src/main.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/main.rs)
 runs the check before anything with a side effect ("nothing is bound,
 spawned or written until the whole configuration … has been found
 acceptable"), so the router never sees a connection: FRR shows the
@@ -312,13 +312,13 @@ neighbor `Active` or `Idle`.
 
 ## The automated versions
 
-- [`recovery-after-rejected-open.toml`](https://github.com/dbrucknr/pathvector/blob/main/tools/pathvector-loadtest/fixtures/recovery-after-rejected-open.toml)
+- [`recovery-after-rejected-open.toml`](https://github.com/dbrucknr/ironbgp/blob/main/tools/pathvector-loadtest/fixtures/recovery-after-rejected-open.toml)
   and
-  [`recovery-after-fsm-error.toml`](https://github.com/dbrucknr/pathvector/blob/main/tools/pathvector-loadtest/fixtures/recovery-after-fsm-error.toml):
+  [`recovery-after-fsm-error.toml`](https://github.com/dbrucknr/ironbgp/blob/main/tools/pathvector-loadtest/fixtures/recovery-after-fsm-error.toml):
   a peer that is refused (an OPEN with the wrong AS) or commits an FSM
   error, then reconnects correctly; the session must recover within 15
   seconds without help.
-- [`tools/pathvector-e2e/tests/fault_injection.rs`](https://github.com/dbrucknr/pathvector/blob/main/tools/pathvector-e2e/tests/fault_injection.rs):
+- [`tools/pathvector-e2e/tests/fault_injection.rs`](https://github.com/dbrucknr/ironbgp/blob/main/tools/pathvector-e2e/tests/fault_injection.rs):
   a purpose-built faulty peer sends bad markers, lengths and types,
   truncated messages, malformed attributes and a mid-session TCP reset
   (`mid_session_tcp_reset_recovers_cleanly`), and each test checks the
@@ -326,10 +326,10 @@ neighbor `Active` or `Idle`.
 - `just lab-controls` runs the lab's negative controls, including
   `no-session` (the router expects another AS, so the session never comes
   up), and checks that the harness fails on the right assertion
-  ([lab/README.md](https://github.com/dbrucknr/pathvector/blob/main/lab/README.md)).
+  ([lab/README.md](https://github.com/dbrucknr/ironbgp/blob/main/lab/README.md)).
 
 **Optional extra.** `lab/xrd-restart` runs restart drills against Cisco
-XRd ([its README](https://github.com/dbrucknr/pathvector/blob/main/lab/xrd-restart/README.md)).
+XRd ([its README](https://github.com/dbrucknr/ironbgp/blob/main/lab/xrd-restart/README.md)).
 The XRd image is proprietary and not redistributable: you need your own
 licensed copy, and nothing in this lab depends on it.
 

@@ -47,7 +47,7 @@ machine:
                         router: FRR, AS 64497
 ```
 
-[`lab/observe/speaker/pathvectord.toml`](https://github.com/dbrucknr/pathvector/blob/main/lab/observe/speaker/pathvectord.toml)
+[`lab/observe/speaker/pathvectord.toml`](https://github.com/dbrucknr/ironbgp/blob/main/lab/observe/speaker/pathvectord.toml)
 is the frr-block speaker configuration plus `metrics_port = 9179` on all
 addresses and gRPC reflection (which lets `grpcurl` call the API without a
 `.proto` file). Its addresses and peer are the same, so it drops into this
@@ -78,7 +78,7 @@ curl -s http://clab-pv-frr-block-speaker:9179/metrics | grep -E '^pathvectord_bg
 outbound gauges at or near zero: nothing is owed to the router yet.
 `pathvectord_bgp_outbound_queue_full_total` may be absent until it first
 counts. These series are described in
-[`crates/pathvectord/src/metrics.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/metrics.rs)
+[`crates/pathvectord/src/metrics.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/metrics.rs)
 (the comment block at the top lists every series).
 
 ### 2. Slow the link
@@ -86,7 +86,7 @@ counts. These series are described in
 `tc` is Linux's traffic-control tool, and `netem` ("network emulator") is a
 part of it that adds delay, loss or a rate limit to everything sent out of
 an interface. The speaker image installs `iproute2`, which provides `tc`
-([`tools/pathvector-e2e/Dockerfile.pathvectord`](https://github.com/dbrucknr/pathvector/blob/main/tools/pathvector-e2e/Dockerfile.pathvectord),
+([`tools/pathvector-e2e/Dockerfile.pathvectord`](https://github.com/dbrucknr/ironbgp/blob/main/tools/pathvector-e2e/Dockerfile.pathvectord),
 the `pathvectord` stage). Add 100 ms of delay and a 256 kbit/s limit to what
 the speaker sends to the router:
 
@@ -106,7 +106,7 @@ the note at the end.
 
 ### 3. Send a large table across the slow link
 
-[`lab/observe/burst.py`](https://github.com/dbrucknr/pathvector/blob/main/lab/observe/burst.py)
+[`lab/observe/burst.py`](https://github.com/dbrucknr/ironbgp/blob/main/lab/observe/burst.py)
 loads many routes through `OriginateRoutes`, the batch API call, using a
 pinned `grpcurl` container on containerlab's management network. Each route
 is a `/32` from `198.18.0.0/15` (a range reserved for benchmarking, RFC 2544)
@@ -151,7 +151,7 @@ docker exec clab-pv-frr-block-router vtysh -c "show bgp summary"
 - `pathvectord_bgp_outbound_queue_full_total` rises. Each increment is a
   turn of the pump that left work waiting because the session's UPDATE
   channel had no room (`fn pump_peer_within` in
-  [`crates/pathvectord/src/daemon/pump.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/daemon/pump.rs)
+  [`crates/pathvectord/src/daemon/pump.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/pump.rs)
   calls `metrics::on_outbound_queue_full` when `room == 0`). The metric's
   own description calls it "back-pressure, not an error".
 - `pathvectord_bgp_updates_sent_total` climbs steadily, and FRR's
@@ -179,7 +179,7 @@ docker run --rm -i --network clab \
 with a `queue` such as `EXPORT_QUEUE_CHANGES` (changed outside a table walk,
 waiting for room in the session). Once the router has caught up,
 `EXPORT_DELIVERY_SENT`. The enums are documented in
-[`proto/pathvector/v1/management.proto`](https://github.com/dbrucknr/pathvector/blob/main/proto/pathvector/v1/management.proto)
+[`proto/pathvector/v1/management.proto`](https://github.com/dbrucknr/ironbgp/blob/main/proto/pathvector/v1/management.proto)
 (`enum ExportDelivery`, `enum ExportQueue`). Note what `SENT` means there:
 "a local handoff": the UPDATE was given to the session, and may still be in
 its queue or the kernel's send buffer.
@@ -188,7 +188,7 @@ its queue or the kernel's send buffer.
 
 Ask FRR to reset the session. When it comes back, pathvectord sends the
 whole table again as a paced *table walk* (a cursor moving through the
-table in prefix order, [ADR-022](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-022--whole-table-outbound-work-is-a-paced-walk-in-prefix-order-with-bounded-lock-holds)):
+table in prefix order, [ADR-022](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-022--whole-table-outbound-work-is-a-paced-walk-in-prefix-order-with-bounded-lock-holds)):
 
 ```sh
 docker exec clab-pv-frr-block-router vtysh -c "clear bgp 198.51.100.2"
@@ -229,19 +229,19 @@ docker exec clab-pv-frr-block-speaker tc qdisc del dev eth1 root
 - **Every belt has a fixed size, and a full one makes the previous one
   wait.** The session's UPDATE channel holds 16 UPDATEs
   (`UPDATE_CHANNEL` in
-  [`crates/pathvector-session/src/transport/mod.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-session/src/transport/mod.rs)).
+  [`crates/pathvector-session/src/transport/mod.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-session/src/transport/mod.rs)).
   The kernel holds at most 64 KiB not yet sent (`NOTSENT_LOWAT`, set with
   `TCP_NOTSENT_LOWAT` in
-  [`crates/pathvector-session/src/transport/link.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-session/src/transport/link.rs)).
+  [`crates/pathvector-session/src/transport/link.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-session/src/transport/link.rs)).
   When both are full the pump stops and the prefix stays owed; it resumes
   when 64 slots, or half the channel if that is fewer, are free
   (`LOW_WATER` in
-  [`crates/pathvectord/src/daemon/pump.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/daemon/pump.rs)).
+  [`crates/pathvectord/src/daemon/pump.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/pump.rs)).
 - **The outbound queue cannot overflow.** It holds one entry per prefix, so a
   prefix changed twice before it is sent is still one entry, sent as it then
-  is ([`crates/pathvectord/src/daemon/outbound_queue.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/daemon/outbound_queue.rs)).
+  is ([`crates/pathvectord/src/daemon/outbound_queue.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/outbound_queue.rs)).
   This is the "sizes never decide correctness" rule from
-  [ENGINEERING_PRINCIPLES.md](https://github.com/dbrucknr/pathvector/blob/main/ENGINEERING_PRINCIPLES.md#let-work-flow-through-bounded-stages):
+  [ENGINEERING_PRINCIPLES.md](https://github.com/dbrucknr/ironbgp/blob/main/ENGINEERING_PRINCIPLES.md#let-work-flow-through-bounded-stages):
   a smaller channel would make the send slower, never wrong.
 - **The session stays up while it waits.** The short kernel buffer means a
   KEEPALIVE written behind queued UPDATEs waits for at most 64 KiB to drain.
@@ -249,20 +249,20 @@ docker exec clab-pv-frr-block-speaker tc qdisc del dev eth1 root
   disconnects it once its TCP has acknowledged no whole message for the
   SendHoldTime (RFC 9687; at least 8 minutes), and reports it as
   `pathvector_session_send_hold_expired_total`
-  ([ADR-067](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-067--a-message-is-sent-for-the-sendholdtimer-when-the-peers-tcp-has-acknowledged-it)).
+  ([ADR-067](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-067--a-message-is-sent-for-the-sendholdtimer-when-the-peers-tcp-has-acknowledged-it)).
 - **A single change does not wait for a whole walk.** It takes turns with
   the walk, one UPDATE in four, but it is a turn, not a priority lane.
 
 ## The automated versions
 
 - The loadtest fixture
-  [`table-dump-larger-than-update-channel.toml`](https://github.com/dbrucknr/pathvector/blob/main/tools/pathvector-loadtest/fixtures/table-dump-larger-than-update-channel.toml)
+  [`table-dump-larger-than-update-channel.toml`](https://github.com/dbrucknr/ironbgp/blob/main/tools/pathvector-loadtest/fixtures/table-dump-larger-than-update-channel.toml)
   checks that a table larger than the UPDATE channel reaches a reconnecting
   peer whole, with the queue seen full at least once.
-- [`stalled-peer-closed-by-send-hold-timer.toml`](https://github.com/dbrucknr/pathvector/blob/main/tools/pathvector-loadtest/fixtures/stalled-peer-closed-by-send-hold-timer.toml)
+- [`stalled-peer-closed-by-send-hold-timer.toml`](https://github.com/dbrucknr/ironbgp/blob/main/tools/pathvector-loadtest/fixtures/stalled-peer-closed-by-send-hold-timer.toml)
   is the extreme of this lab: a peer that stops reading for good, closed by
   the SendHoldTimer and not earlier.
-- [`lab/observe`](https://github.com/dbrucknr/pathvector/blob/main/lab/observe/README.md)
+- [`lab/observe`](https://github.com/dbrucknr/ironbgp/blob/main/lab/observe/README.md)
   draws the same metrics live in Grafana, with the router's own state beside
   them.
 
@@ -273,7 +273,7 @@ cargo build --release -p pathvectord -p pathvector-loadtest
 ./target/release/soak --reproduce tools/pathvector-loadtest/fixtures/table-dump-larger-than-update-channel.toml
 ```
 
-([fixtures README](https://github.com/dbrucknr/pathvector/blob/main/tools/pathvector-loadtest/fixtures/README.md)).
+([fixtures README](https://github.com/dbrucknr/ironbgp/blob/main/tools/pathvector-loadtest/fixtures/README.md)).
 
 ## Cleanup
 
@@ -291,6 +291,6 @@ Destroying the lab removes the `netem` qdisc with the container.
 **If `tc` was refused.** containerlab normally starts `linux` nodes with the
 privileges that let the entrypoint script add addresses, which is the same
 `NET_ADMIN` capability `tc` needs; the speaker's
-[`entrypoint.sh`](https://github.com/dbrucknr/pathvector/blob/main/lab/common/speaker/entrypoint.sh)
+[`entrypoint.sh`](https://github.com/dbrucknr/ironbgp/blob/main/lab/common/speaker/entrypoint.sh)
 already runs `ip addr add`. If your host has no `sch_netem` module, load it
 on the host with `sudo modprobe sch_netem`.

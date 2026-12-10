@@ -73,7 +73,7 @@ cargo run -p pathvector-mrt --release -- --mrt ./latest-bview.gz
 ## Output
 
 This example shows the report format, from an earlier build. For current figures
-and how they were measured, see [Performance and comparisons](https://dbrucknr.github.io/pathvector/performance/index.html) in the handbook.
+and how they were measured, see [Performance and comparisons](https://dbrucknr.github.io/ironbgp/performance/index.html) in the handbook.
 
 ```
 Parsing MRT dump: ./latest-bview.gz

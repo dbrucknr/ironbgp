@@ -178,7 +178,7 @@ A deliberately broken build (ORIGIN preference reversed) is reported as
 
 ## Churn and soak harness (`soak`)
 
-The first stage of [issue #236](https://github.com/dbrucknr/pathvector/issues/236),
+The first stage of [issue #236](https://github.com/dbrucknr/ironbgp/issues/236),
 for gate **PR-6** in [`PRODUCTION_READINESS.md`](../../PRODUCTION_READINESS.md).
 
 **A passing smoke or bounded run is not readiness evidence.** The states are
@@ -213,11 +213,11 @@ decoder cannot hide.
 | `observer-ebgp`, `observer-ibgp` | `.4`, `.5` | receive only |
 | `slow-peer` | `.6` | eBGP observer that stops reading |
 | `faulty-source` | `.7` | announces, then sends malformed messages |
-| `rejected-open`, `fsm-error` | `.8`, `.9` | one-shot [#164](https://github.com/dbrucknr/pathvector/issues/164) hooks |
+| `rejected-open`, `fsm-error` | `.8`, `.9` | one-shot [#164](https://github.com/dbrucknr/ironbgp/issues/164) hooks |
 
 A **generic external controller** keeps a desired set of originated routes. It
 is level-triggered, following the reconcile workflow of
-[#237](https://github.com/dbrucknr/pathvector/issues/237#issuecomment-7285308580):
+[#237](https://github.com/dbrucknr/ironbgp/issues/237#issuecomment-7285308580):
 read the inventory, compare every prefix and every attribute a request can set,
 originate what is missing or different, withdraw what is extra, then read again.
 It remembers nothing about what it sent and assumes it is the only writer. The
@@ -284,7 +284,7 @@ therefore not waited for: it becomes an obligation with its own deadline.
 Withdrawals, first advertisements and everything toward internal peers are held
 to the ordinary bounds. What `pathvectord` re-sends when a session is lost, and
 in a table dump, skips the interval
-([#180](https://github.com/dbrucknr/pathvector/issues/180)): a held-back value
+([#180](https://github.com/dbrucknr/ironbgp/issues/180)): a held-back value
 can then arrive early. The harness bounds only how late it is, so it does not
 judge this.
 
@@ -546,14 +546,14 @@ from before those changes fails.
 
 | Hook | Issue | What passing shows |
 |---|---|---|
-| `recovery-after-rejected-open` | [#164](https://github.com/dbrucknr/pathvector/issues/164) | after a NOTIFICATION for a wrong AS, a corrected OPEN from the same peer establishes within 15 s |
+| `recovery-after-rejected-open` | [#164](https://github.com/dbrucknr/ironbgp/issues/164) | after a NOTIFICATION for a wrong AS, a corrected OPEN from the same peer establishes within 15 s |
 | `recovery-after-fsm-error` | #164 | the same after a second OPEN in Established. Inbound connections only: what the daemon dials is not watched |
-| `overflow-from-management-changes-acted-on` | [#281](https://github.com/dbrucknr/pathvector/issues/281) (PR #379); first #297 | a peer stops reading while only the management API changes routes, for far less than its `SendHoldTime`, then reads again. Its session stays up with no NOTIFICATION, its queue backs up, and it reaches the exact current table, withdrawals included, on the same session; the daemon then reports nothing pending for it. Until #379 this hook required the opposite, that the session end |
+| `overflow-from-management-changes-acted-on` | [#281](https://github.com/dbrucknr/ironbgp/issues/281) (PR #379); first #297 | a peer stops reading while only the management API changes routes, for far less than its `SendHoldTime`, then reads again. Its session stays up with no NOTIFICATION, its queue backs up, and it reaches the exact current table, withdrawals included, on the same session; the daemon then reports nothing pending for it. Until #379 this hook required the opposite, that the session end |
 | `batch-larger-than-update-channel` | #281 (PR #379) | one originate batch of 1000 routes with distinct attributes, more UPDATEs than a session's queue holds, reaches every reading observer on the session it already had; some queue is full meanwhile, which shows the batch exceeded it |
 | `table-dump-larger-than-update-channel` | #281 (PR #379) | with 1000 distinct attribute sets in the table, each of 3 new sessions receives the whole table and stays up; its queue is full meanwhile |
 | `stalled-peer-closed-by-send-hold-timer` | #281 (PR #379), RFC 9687 | a peer that stops reading for good stays Established until its `SendHoldTime` (480 s here) runs out, then is closed, as the peer itself sees once it reads again (end-of-file or a reset on its socket, recorded within 10 s of the first recorded sign of the end; a NOTIFICATION on a connection left open fails): NOTIFICATION 8/0 if one is read, never Cease / Out of Resources; an error naming Send Hold Timer Expired is logged and the reason reported. The others receive every change meanwhile, and the peer, reconnected, the current table. It adds about 8.5 minutes to every full run |
-| `restart-keeps-acknowledged-restriction` | [#237](https://github.com/dbrucknr/pathvector/issues/237) | an acknowledged import rejection still holds after the daemon is killed and started again. Failed writes and a changed config file are not covered |
-| `empty-fib-table-advertises-nothing` (`--reproduce` only) | [#300](https://github.com/dbrucknr/pathvector/issues/300) | with routes installed into a table of their own and next hops resolved with `next_hop_table`, observers receive every route and `ListOriginatedRoutes` lists every origination. Installation into that table is not checked |
+| `restart-keeps-acknowledged-restriction` | [#237](https://github.com/dbrucknr/ironbgp/issues/237) | an acknowledged import rejection still holds after the daemon is killed and started again. Failed writes and a changed config file are not covered |
+| `empty-fib-table-advertises-nothing` (`--reproduce` only) | [#300](https://github.com/dbrucknr/ironbgp/issues/300) | with routes installed into a table of their own and next hops resolved with `next_hop_table`, observers receive every route and `ListOriginatedRoutes` lists every origination. Installation into that table is not checked |
 
 **How each was confirmed before it was required.** At harness `f4032c17`
 (source tree `aa4e83a`), against a daemon with the sources of `main` at
@@ -626,12 +626,12 @@ None of these passes silently: each is reported as `XFAIL` (failed as expected),
 
 | Hook | Waits on | Today | To promote |
 |---|---|---|---|
-| `readiness-endpoints` | [#235](https://github.com/dbrucknr/pathvector/issues/235) | `XPASS` since #294, which shows only that `/readyz` answers | assert `/livez` and `/readyz` JSON through each step, including degraded on RPKI loss and non-zero exit on Failed |
+| `readiness-endpoints` | [#235](https://github.com/dbrucknr/ironbgp/issues/235) | `XPASS` since #294, which shows only that `/readyz` answers | assert `/livez` and `/readyz` JSON through each step, including degraded on RPKI loss and non-zero exit on Failed |
 | `task-metrics` | #235 | `XPASS` since #294, which shows only that a task series exists | assert no task failure over the run |
-| `restart-detection-by-instance-id` | [#237](https://github.com/dbrucknr/pathvector/issues/237) | `SKIPPED`: the daemon has an instance ID since #295, which the harness does not read; it restarts the daemon and then runs the ordinary reconcile | detect the restart by instance ID, and start a pass again if it changes during one |
-| `secure-management-connection` | [#232](https://github.com/dbrucknr/pathvector/issues/232) | `SKIPPED`: the daemon has mutual TLS since #293; the harness connects over loopback plaintext only | add mutual TLS in `connect_management` and run once with it |
-| `rib-fib-divergence` | [#240](https://github.com/dbrucknr/pathvector/issues/240), Linux | `SKIPPED`: no kernel table is read | in a network namespace with `CAP_NET_ADMIN`, compare the kernel table with the expected set |
-| `local-pref-toward-internal-peers` | [#231](https://github.com/dbrucknr/pathvector/issues/231) | `XFAIL`: no `LOCAL_PREF` unless one was set (RFC 4271 §5.1.5; recorded in `RFC_AUDIT.md`) | require it |
+| `restart-detection-by-instance-id` | [#237](https://github.com/dbrucknr/ironbgp/issues/237) | `SKIPPED`: the daemon has an instance ID since #295, which the harness does not read; it restarts the daemon and then runs the ordinary reconcile | detect the restart by instance ID, and start a pass again if it changes during one |
+| `secure-management-connection` | [#232](https://github.com/dbrucknr/ironbgp/issues/232) | `SKIPPED`: the daemon has mutual TLS since #293; the harness connects over loopback plaintext only | add mutual TLS in `connect_management` and run once with it |
+| `rib-fib-divergence` | [#240](https://github.com/dbrucknr/ironbgp/issues/240), Linux | `SKIPPED`: no kernel table is read | in a network namespace with `CAP_NET_ADMIN`, compare the kernel table with the expected set |
+| `local-pref-toward-internal-peers` | [#231](https://github.com/dbrucknr/ironbgp/issues/231) | `XFAIL`: no `LOCAL_PREF` unless one was set (RFC 4271 §5.1.5; recorded in `RFC_AUDIT.md`) | require it |
 
 The **fixtures** in [`fixtures/`](fixtures/README.md) preserve each failing
 workload (parameters, seed, topology, config, expected, observed, issue and
@@ -648,7 +648,7 @@ decide when routes arrive. #281 stays open for part 3, a paced dump walk.
 
 The expected `NEXT_HOP` toward external peers is the daemon's own address, the
 RFC 4271 §5.1.3 default, also for originated routes. If
-[#280](https://github.com/dbrucknr/pathvector/issues/280) changes that, change
+[#280](https://github.com/dbrucknr/ironbgp/issues/280) changes that, change
 `workload::expected`.
 
 **Next hops and `fib_table`** (fixed by #304). Next hops used to be resolved
@@ -695,7 +695,7 @@ check `slow-peer-held-others-unaffected` replaces.
 PR #379 bounded the queue differently from the reset these checks were written
 for, and they were revised with it: a stalled peer's session must now be kept
 until its `SendHoldTime`, and closed then. If
-[#280](https://github.com/dbrucknr/pathvector/issues/280) changes the next hop
+[#280](https://github.com/dbrucknr/ironbgp/issues/280) changes the next hop
 sent to external peers, change `workload::expected`.
 
 ### (c) Release gate: the uninterrupted soak

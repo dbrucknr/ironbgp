@@ -24,7 +24,7 @@
 > **Every exercise in this chapter is a lab exercise.** Each needs the
 > containerlab tutorial's lab deployed on your machine, and changes it. Run
 > them in order. The commands come from the tutorial and the files in
-> [`lab/`](https://github.com/dbrucknr/pathvector/blob/main/lab/README.md);
+> [`lab/`](https://github.com/dbrucknr/ironbgp/blob/main/lab/README.md);
 > the outputs quoted are the ones the tutorial recorded, and the rest are
 > predictions for you to check.
 
@@ -66,7 +66,7 @@ tests that in a different lab, described at the end.
 
 From `lab/frr-block`, with the image variables the tutorial's section 3 sets,
 deploy with the lab's Graceful Restart configuration
-([`lab/common/speaker/pathvectord-gr.toml`](https://github.com/dbrucknr/pathvector/blob/main/lab/common/speaker/pathvectord-gr.toml)),
+([`lab/common/speaker/pathvectord-gr.toml`](https://github.com/dbrucknr/ironbgp/blob/main/lab/common/speaker/pathvectord-gr.toml)),
 point the client at the speaker, and originate the target with the lab's
 block community:
 
@@ -99,7 +99,7 @@ docker exec clab-pv-frr-block-source ping -c 3 -i 0.2 -W 1 203.0.113.11
    file. pathvectord lists IPv4 and IPv6 unicast in its Graceful Restart
    capability only when that time is above 0, and sets the RFC 8538 "N" bit
    with it (`fn build_local_capabilities` in
-   [`crates/pathvectord/src/daemon/capabilities.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/daemon/capabilities.rs)).
+   [`crates/pathvectord/src/daemon/capabilities.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/capabilities.rs)).
 2. `blackhole 203.0.113.10 proto bgp metric 20`. The ping to `.10` loses
    every packet; the ping to `.11` gets every reply. FRR's import policy
    accepts the route only because of the community and points it at its
@@ -156,7 +156,7 @@ daemon.
 ## Lab 3: stop pathvectord in `withdraw` mode
 
 `withdraw` is the default `shutdown_mode` (`enum ShutdownMode` in
-[`crates/pathvectord/src/shutdown/policy.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/shutdown/policy.rs)),
+[`crates/pathvectord/src/shutdown/policy.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/shutdown/policy.rs)),
 so the Graceful Restart file you deployed already uses it. Send pathvectord
 SIGTERM. It is the container's main process (the entrypoint ends with
 `exec pathvectord`), so `docker kill -s TERM` delivers the signal to it
@@ -176,7 +176,7 @@ down".
 <details><summary>Answer</summary>
 
 What the code says will happen, step by step (`fn shut_down` in
-[`crates/pathvectord/src/shutdown/coordinator.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/shutdown/coordinator.rs)):
+[`crates/pathvectord/src/shutdown/coordinator.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/shutdown/coordinator.rs)):
 
 1. The daemon refuses API changes and marks itself not ready
    (`shutting_down`).
@@ -184,18 +184,18 @@ What the code says will happen, step by step (`fn shut_down` in
    "Administrative Shutdown" (`fn closing_commands` in `shutdown/policy.rs`).
    If both sides set the "N" bit on the last session, the session wraps that
    Cease in a Hard Reset (`fn hard_reset_if_negotiated` in
-   [`crates/pathvector-session/src/fsm/mod.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvector-session/src/fsm/mod.rs)),
+   [`crates/pathvector-session/src/fsm/mod.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvector-session/src/fsm/mod.rs)),
    which tells the router to drop our routes even though it is a Graceful
    Restart helper (RFC 8538 §3.1).
 3. The daemon then keeps reading the closed connection until FRR ends its
    side, until 250 ms before the 5-second deadline
-   ([ADR-075](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-075--a-stop-gives-its-peers-until-just-before-the-deadline-to-end-their-side-and-a-withdraw-stop-that-cannot-confirm-one-exits-3)).
+   ([ADR-075](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-075--a-stop-gives-its-peers-until-just-before-the-deadline-to-end-their-side-and-a-withdraw-stop-that-cannot-confirm-one-exits-3)).
    This is what makes it likely that FRR read the NOTIFICATION before the
    container, and the cable, went away.
 4. The last log line is `pathvectord stopped signal=SIGTERM … mode=withdraw`
    (the `mode` is on the `stop requested` line just above it), and the exit
    status is 0 (`fn exit_code` in
-   [`crates/pathvectord/src/daemon/bootstrap.rs`](https://github.com/dbrucknr/pathvector/blob/main/crates/pathvectord/src/daemon/bootstrap.rs)).
+   [`crates/pathvectord/src/daemon/bootstrap.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/pathvectord/src/daemon/bootstrap.rs)).
 
 So FRR's "Last reset" should name a NOTIFICATION received from the speaker
 (Cease; a Hard Reset if "N" was exchanged), in FRR's own wording, and the
@@ -261,7 +261,7 @@ Graceful Restart without the "N" bit, so the peer keeps our routes as stale
 (RFC 4724 §4.2)` (`crates/pathvector-session/src/transport/mod.rs`; the
 lab's `RUST_LOG` includes `pathvector_session=info`). No such line means the
 first row. The design record is
-[ADR-026](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-026--a-retain-shutdown-closes-a-graceful-restart-peer-without-n-with-no-notification).
+[ADR-026](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-026--a-retain-shutdown-closes-a-graceful-restart-peer-without-n-with-no-notification).
 
 The last line is `pathvectord stopped …` with `kernel=Some(Retained { routes:
 0, unapplied: 0 })` (the lab speaker has `fib_install = false`, so it holds
@@ -310,7 +310,7 @@ Nothing was saved: the route was in memory only ("ephemeral", as the CLI
 says). After a crash, a controller must originate everything again. Chapter
 7 covers the opt-in settings that change what the *next* start tells the
 router (`forwarding_state_after_restart`, `forwarding_state_after_crash`,
-[ADR-073](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-073--opt-in-forwarding-state-bit-after-a-crash-on-the-evidence-of-a-durable-originated-route-store)).
+[ADR-073](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-073--opt-in-forwarding-state-bit-after-a-crash-on-the-evidence-of-a-durable-originated-route-store)).
 
 </details>
 
@@ -344,7 +344,7 @@ route returns only when you (as the controller) originate it again. In a
 deployment, `replay_timeout` holds the sessions until the controller has
 replayed and called `CompleteReplay`, so the router is not first told about
 an empty table (chapter 6,
-[ADR-062](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-062--end-of-rib-waits-for-completereplay-the-replay-timeout-only-starts-the-sessions)).
+[ADR-062](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-062--end-of-rib-waits-for-completereplay-the-replay-timeout-only-starts-the-sessions)).
 
 </details>
 
@@ -359,7 +359,7 @@ rm -f /tmp/pv-retain.toml
 
 ## Where the project tests what this lab cannot
 
-[`lab/xrd-restart`](https://github.com/dbrucknr/pathvector/blob/main/lab/xrd-restart/README.md)
+[`lab/xrd-restart`](https://github.com/dbrucknr/ironbgp/blob/main/lab/xrd-restart/README.md)
 runs the session over a management network that survives the speaker's
 restart, against a commercial router image you must obtain separately. Its
 `restart.py` stops pathvectord with SIGTERM in each mode, with SIGKILL, and

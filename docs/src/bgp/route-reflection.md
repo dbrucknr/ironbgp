@@ -21,7 +21,7 @@ those routes on, so the others only need a session with it.
   reflectors sharing a CLUSTER_ID; attributes a reflector must leave alone.
 - Outline, pathvectord: `is_rr_client` on an iBGP peer, `cluster_id` (default:
   `bgp_id`), and ADR-014 (a reflection loop is withdrawn) in
-  [DECISIONS.md](https://github.com/dbrucknr/pathvector/blob/main/DECISIONS.md#adr-014--a-route-reflection-loop-is-withdrawn-an-as_path-loop-is-stored-ineligible).
+  [DECISIONS.md](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-014--a-route-reflection-loop-is-withdrawn-an-as_path-loop-is-stored-ineligible).
 
 ## The precise rules
 

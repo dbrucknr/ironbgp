@@ -46,7 +46,7 @@ Not RPCs, but runtime state an operator may rely on: a peer held down by a maxim
 counters and sessions are rebuilt from the peers.
 
 **`AddPeer` and `RemovePeer` are not confirmed.** They answer before the daemon has applied them
-([#182](https://github.com/dbrucknr/pathvector/issues/182)). If the sidecar then cannot be
+([#182](https://github.com/dbrucknr/ironbgp/issues/182)). If the sidecar then cannot be
 written, the change is in effect but will be undone by a restart. The only signs are an `ERROR`
 log line naming the peer and the counter `pathvectord_sidecar_write_failures_total`. Alert on that
 counter. Policy changes are different: the call fails if they cannot be saved.
@@ -70,7 +70,7 @@ and are in force before any session starts.
 - **The listing never shows half a change.** `ListStoredPolicies` waits for a write in progress,
   then lists what the sidecar holds and the daemon uses; a write that fails changes neither. It can
   therefore take as long as the writes ahead of it. `RemovePeer` answers before it is applied
-  ([#182](https://github.com/dbrucknr/pathvector/issues/182)), so a dynamic peer's entries leave
+  ([#182](https://github.com/dbrucknr/ironbgp/issues/182)), so a dynamic peer's entries leave
   the listing only once its removal has been saved, which can be after `ListPeers` has stopped
   showing the peer: poll the listing itself.
 - **A stored change overrides the peer's definition**: its entry in the config file or, for a peer

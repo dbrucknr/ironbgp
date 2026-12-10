@@ -2,9 +2,9 @@
 
 Tool setup (Rust, the 1.88 toolchain, `protoc`, `just`, `cargo-nextest`,
 Docker, `jq`) is listed in
-[CONTRIBUTING.md, Prerequisites](https://github.com/dbrucknr/pathvector/blob/main/CONTRIBUTING.md#prerequisites).
+[CONTRIBUTING.md, Prerequisites](https://github.com/dbrucknr/ironbgp/blob/main/CONTRIBUTING.md#prerequisites).
 The testing philosophy, the seven test layers, and which kind of test to write
-are in [TESTING.md](https://github.com/dbrucknr/pathvector/blob/main/TESTING.md).
+are in [TESTING.md](https://github.com/dbrucknr/ironbgp/blob/main/TESTING.md).
 
 ## Build
 
@@ -20,7 +20,7 @@ are in [TESTING.md](https://github.com/dbrucknr/pathvector/blob/main/TESTING.md)
 
 nextest runs each test in its own process and does not run doctests, so every
 full run is two commands. Why nextest, and why doctests are kept, is in
-[CONTRIBUTING.md, Why cargo-nextest](https://github.com/dbrucknr/pathvector/blob/main/CONTRIBUTING.md#why-cargo-nextest).
+[CONTRIBUTING.md, Why cargo-nextest](https://github.com/dbrucknr/ironbgp/blob/main/CONTRIBUTING.md#why-cargo-nextest).
 
 | Command | What it does / when |
 |---|---|

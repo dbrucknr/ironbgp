@@ -13,10 +13,10 @@ src = "src"
 create-missing = false
 
 [output.html]
-git-repository-url = "https://github.com/dbrucknr/pathvector"
-edit-url-template = "https://github.com/dbrucknr/pathvector/edit/main/docs/{path}"
+git-repository-url = "https://github.com/dbrucknr/ironbgp"
+edit-url-template = "https://github.com/dbrucknr/ironbgp/edit/main/docs/{path}"
 no-section-label = true
-# Published at https://dbrucknr.github.io/pathvector/ (docs-pages.yml). The
+# Published at https://dbrucknr.github.io/ironbgp/ (docs-pages.yml). The
 # 404 page needs the prefix to load its styles and scripts.
 site-url = "/pathvector/"
 
