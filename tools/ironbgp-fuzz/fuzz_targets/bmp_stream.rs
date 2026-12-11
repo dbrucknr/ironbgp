@@ -1,4 +1,5 @@
 #![no_main]
+#![forbid(unsafe_code)]
 
 // A BMP byte stream from an untrusted router: framed by `BmpCodec`, each
 // frame decoded and applied by `RouterMonitor`, exactly as the station does.

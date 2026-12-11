@@ -20,6 +20,8 @@ commands, which the pages in this chapter quote exactly.
 | `just lint-linux` | That clippy in a `linux/amd64` `rust:1.88-slim` container |
 | `just fmt-check` | `cargo fmt --check` |
 | `just doc` | `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` |
+| `just deny` | `cargo deny --locked check`, for the workspace and the fuzz crate (CI's Supply chain job; needs cargo-deny) |
+| `just semver` | `cargo semver-checks` on the crates published on crates.io (CI's Semver job; needs cargo-semver-checks) |
 | `just docs-build` | `./scripts/gen-docs.py`, `mdbook build docs`, then `./scripts/check-docs.py` (this book) |
 | `just docs-serve` | `./scripts/gen-docs.py`, then `mdbook serve docs --open` |
 | `just install-hooks` | Points `core.hooksPath` at `.githooks/`, whose pre-push hook runs `just e2e` (skip with `git push --no-verify`) |

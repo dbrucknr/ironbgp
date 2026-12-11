@@ -8,6 +8,8 @@
 //!
 //! See `tools/ironbgp-loadtest/README.md`.
 
+#![forbid(unsafe_code)]
+
 use std::{
     path::PathBuf,
     process::ExitCode,

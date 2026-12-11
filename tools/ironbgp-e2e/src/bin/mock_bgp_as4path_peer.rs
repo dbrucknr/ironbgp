@@ -47,6 +47,8 @@
 //! The source role is built with `ironbgp_session`'s own `BgpMessage`
 //! encoder; only the observer's receive side parses raw bytes (see above).
 
+#![forbid(unsafe_code)]
+
 use std::net::Ipv4Addr;
 use std::time::Duration;
 

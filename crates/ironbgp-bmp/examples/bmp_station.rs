@@ -5,6 +5,8 @@
 //! cargo run -p ironbgp-bmp --example bmp_station -- 0.0.0.0:11019
 //! ```
 
+#![forbid(unsafe_code)]
+
 use std::time::Duration;
 
 use ironbgp_bmp::{Event, Station, StationConfig, StationEvent};

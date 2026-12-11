@@ -1,4 +1,5 @@
 #![no_main]
+#![forbid(unsafe_code)]
 
 // The originated-route store as a start finds it (ADR-073, #501): any bytes at
 // the store's path, opened by the daemon's own `OriginatedStore::open`

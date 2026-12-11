@@ -28,6 +28,8 @@
 //! already held — a duplicate announcement or the withdrawal of an unknown record — is
 //! refused the same way, with Error Report 7 or 6 (§§5.6, 12).
 
+#![forbid(unsafe_code)]
+
 mod cache;
 mod client;
 mod deadline;

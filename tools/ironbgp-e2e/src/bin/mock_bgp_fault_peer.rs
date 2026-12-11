@@ -133,6 +133,8 @@
 //!   §3(e) makes that treat-as-withdraw, so the first route must be removed
 //!   and the session must stay up (issue #138).
 
+#![forbid(unsafe_code)]
+
 use std::net::Ipv4Addr;
 use std::time::Duration;
 

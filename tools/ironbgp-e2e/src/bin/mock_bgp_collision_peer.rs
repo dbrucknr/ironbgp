@@ -43,6 +43,8 @@
 //! `main`); connection #2 is always this mock dialing back into
 //! ironbgpd's listener.
 
+#![forbid(unsafe_code)]
+
 use std::net::Ipv4Addr;
 use std::time::Duration;
 

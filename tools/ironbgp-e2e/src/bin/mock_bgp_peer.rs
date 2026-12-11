@@ -25,6 +25,8 @@
 //! tests, proptests, and fuzz targets) — so reusing the crate is the right
 //! call, not circular.
 
+#![forbid(unsafe_code)]
+
 use std::net::Ipv4Addr;
 use std::time::Duration;
 
