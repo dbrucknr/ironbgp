@@ -564,7 +564,9 @@ named and reported as such.
   the routes was decided on 2026-12-08: opt-in, below.
 - **#282, after a crash (ADR-073).** The opt-in `forwarding_state_after_crash`
   claims preserved forwarding after any restart, on the evidence of a durable
-  originated-route store read back intact before any session; default off.
+  originated-route store read back intact before any session; default off. A
+  store a start began without believing its predecessor is believed only once
+  every configured peer has had a session with that process (#501).
   Shown at a loopback peer (`tests/forwarding_state_after_crash.rs`) and at
   XRd (`lab/xrd-restart`, `sigkill-retain`). **Gate before the pilot relies
   on it:** confirm the target router's stale timer (RFC 8538 §4.1), which is

@@ -20,6 +20,15 @@
 //!   replay is absent from what precedes End-of-RIB, and the peer's sweep is
 //!   what withdraws it.
 //!
+//! - RFC 4724 §3: F says whether the forwarding state "has indeed been
+//!   preserved during the previous BGP restart", and §4.2 has a peer that
+//!   is sent F = 0 "immediately remove all the stale routes from the peer
+//!   that it is retaining". A store begun by a start that did not believe
+//!   its predecessor holds none of the predecessor's routes, which a peer
+//!   still retains until it is sent F = 0: no later start may believe that
+//!   store until every peer has had a session with the process that began
+//!   it (#501).
+//!
 //! What a real Graceful Restart peer does with the bit is in
 //! `tools/ironbgp-e2e/tests/forwarding_state_bird.rs` (BIRD, planned
 //! restart; the bit means the same after a crash) and, against IOS-XR, the
@@ -101,7 +110,29 @@ async fn run_then_crash(site: &Site, peer: &RoutePeer) {
     for prefix in all {
         assert!(holds(site, prefix), "{prefix} is in the store");
     }
+    // The only peer was told F = 0: it retains nothing from before this
+    // process, and the next start may believe the store.
+    wait_for_confirmation(&daemon).await;
     daemon.kill();
+}
+
+/// Waits until `daemon` says its store is confirmed: every configured peer
+/// has had a session whose first OPEN cleared F (#501). Written in the
+/// background after the session is Established, so a test that crashes the
+/// daemon next waits for it.
+async fn wait_for_confirmation(daemon: &Daemon) {
+    let deadline = tokio::time::Instant::now() + TIMEOUT;
+    while !daemon
+        .log_text()
+        .contains("the originated-route store is confirmed")
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the store was never confirmed:\n{}",
+            daemon.log_text()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
 }
 
 /// Whether the store's bytes hold `prefix`, as the route payload spells it.
@@ -227,6 +258,7 @@ async fn a_planned_restart_is_covered_by_the_store_too() {
     let all = [KEPT[0], KEPT[1], WITHDRAWN_WHILE_DOWN];
     let mut session = replay_and_accept(&mut daemon, &peer, &all).await;
     assert_eq!(session.initial_update().await, set(&all));
+    wait_for_confirmation(&daemon).await;
     daemon.signal("TERM");
     let status = daemon.exit_status(TIMEOUT).await;
     assert!(status.success(), "{status}:\n{}", daemon.log_text());
@@ -356,6 +388,199 @@ async fn a_damaged_store_claims_nothing_after_a_harness_port_retry() {
         .await
         .expect("reported on /readyz by the start that came up");
     assert!(health.starts_with("HTTP/1.1 200"), "degraded: {health}");
+}
+
+/// Damages the store the last process left, as a crash can.
+fn damage(site: &Site) {
+    let mut bytes = std::fs::read(store(site)).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 0x20;
+    std::fs::write(store(site), &bytes).unwrap();
+}
+
+/// One start that sets up the store and then dies: its management port is
+/// held by another socket, and the daemon exits when it cannot bind it, after
+/// the store is set up. Started by hand: `Site::start` would retry on other
+/// ports and put back the store this start leaves (`StoreBeforeStart`).
+async fn a_start_that_dies_at_its_management_port(site: &Site) {
+    let held = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    site.write_config(held.local_addr().unwrap().port());
+    let log = site.dir.path().join("dies.log");
+    let out = std::fs::File::create(&log).unwrap();
+    let mut child = site
+        .command()
+        .stdout(out.try_clone().unwrap())
+        .stderr(out)
+        .spawn()
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + TIMEOUT;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            child.kill().unwrap();
+            panic!("the start with a held management port kept running");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert!(!status.success(), "{status}:\n{text}");
+    assert!(text.contains("management_server_bind_failed"), "{text}");
+    assert!(
+        text.contains("the originated-route store is damaged"),
+        "the start that died found the damage:\n{text}"
+    );
+    drop(held);
+}
+
+/// Issue #501, a start that dies at a port. A crash leaves a damaged store;
+/// the next start sets it aside, begins a new one and dies before any
+/// session. The peer still retains the first process's routes, which the new
+/// store does not hold: the start after must not claim they were preserved
+/// (RFC 4724 §3, §4.1; ADR-073). Fails before the fix: the new store was
+/// read intact and F was 1.
+#[tokio::test]
+async fn a_store_begun_by_a_start_that_died_at_a_port_claims_nothing() {
+    let peer = RoutePeer::bind().await;
+    let site = site(&peer, true);
+    run_then_crash(&site, &peer).await;
+    damage(&site);
+
+    a_start_that_dies_at_its_management_port(&site).await;
+    assert!(corrupt(&site).exists(), "the damaged store was set aside");
+    assert!(store(&site).exists(), "and a new one begun");
+
+    let mut daemon = site.start().await;
+    let session = replay_and_accept(&mut daemon, &peer, &KEPT).await;
+    assert_eq!(
+        session.forwarding_state_bits(),
+        [false, false],
+        "RFC 4724 §4.1: the first process's routes, which the peer retains, were not \
+         preserved"
+    );
+    let log = daemon.log_text();
+    assert!(log.contains("did not believe the store before it"), "{log}");
+}
+
+/// Issue #501, the same with SIGKILL, after `CompleteReplay` and after the
+/// daemon dialled the peer, but before any session: a completed replay says
+/// nothing about what the peer retains. Fails before the fix.
+#[tokio::test]
+async fn a_store_begun_by_a_start_killed_before_any_session_claims_nothing() {
+    let peer = RoutePeer::bind().await;
+    let site = site(&peer, true);
+    run_then_crash(&site, &peer).await;
+    damage(&site);
+
+    let mut daemon = site.start().await;
+    assert!(
+        daemon
+            .log_text()
+            .contains("the originated-route store is damaged"),
+        "{}",
+        daemon.log_text()
+    );
+    daemon
+        .client
+        .originate_routes(KEPT.iter().map(|p| route(p)).collect())
+        .await
+        .unwrap();
+    let (instance, _) = daemon.originated().await;
+    assert_eq!(
+        daemon.client.complete_replay(&instance).await.unwrap(),
+        ReplayOutcome::Released
+    );
+    // The daemon dials; the peer answers nothing, so no session.
+    let dialled = peer.dialled().await;
+    daemon.kill();
+    drop(dialled);
+
+    let mut daemon = site.start().await;
+    let session = replay_and_accept(&mut daemon, &peer, &KEPT).await;
+    assert_eq!(
+        session.forwarding_state_bits(),
+        [false, false],
+        "RFC 4724 §4.1: the first process's routes, which the peer retains, were not \
+         preserved"
+    );
+}
+
+/// Issue #501, the other side: once the start that began the new store has
+/// had a session with its only peer, begun with F = 0, the peer retains
+/// nothing from before it (RFC 4724 §4.2), and the store holds every route it
+/// originated. A crash then is like any other with an intact store: F = 1.
+#[tokio::test]
+async fn a_store_begun_after_damage_is_believed_once_the_peer_was_told() {
+    let peer = RoutePeer::bind().await;
+    let site = site(&peer, true);
+    run_then_crash(&site, &peer).await;
+    damage(&site);
+
+    let mut daemon = site.start().await;
+    let all = [KEPT[0], KEPT[1], WITHDRAWN_WHILE_DOWN];
+    let mut session = replay_and_accept(&mut daemon, &peer, &all).await;
+    assert_eq!(session.forwarding_state_bits(), [false, false]);
+    assert_eq!(session.initial_update().await, set(&all));
+    wait_for_confirmation(&daemon).await;
+    daemon.kill();
+
+    let mut daemon = site.start().await;
+    let mut session = replay_and_accept(&mut daemon, &peer, &KEPT).await;
+    assert_eq!(session.forwarding_state_bits(), [true, true]);
+    assert_eq!(session.initial_update().await, set(&KEPT));
+}
+
+/// Issue #501, a store begun after damage at a planned restart, whose first
+/// OPEN claimed F = 1 on that account (`forwarding_state_after_restart`,
+/// ADR-027). The peer kept the routes it retained, so the session tells it
+/// nothing, and the store is never confirmed: the crash after has F = 0.
+#[tokio::test]
+async fn a_store_begun_at_a_planned_restart_is_not_confirmed_by_a_session_with_f_1() {
+    let peer = RoutePeer::bind().await;
+    let mut site = site(&peer, true);
+    site.daemon_lines
+        .push_str("forwarding_state_after_restart = true\n");
+    let mut daemon = site.start().await;
+    let all = [KEPT[0], KEPT[1], WITHDRAWN_WHILE_DOWN];
+    let mut session = replay_and_accept(&mut daemon, &peer, &all).await;
+    assert_eq!(
+        session.forwarding_state_bits(),
+        [false, false],
+        "first start"
+    );
+    assert_eq!(session.initial_update().await, set(&all));
+    wait_for_confirmation(&daemon).await;
+    daemon.signal("TERM");
+    let status = daemon.exit_status(TIMEOUT).await;
+    assert!(status.success(), "{status}:\n{}", daemon.log_text());
+    assert!(site.planned_restart_record().exists());
+    damage(&site);
+
+    let mut daemon = site.start().await;
+    let mut session = replay_and_accept(&mut daemon, &peer, &KEPT).await;
+    assert_eq!(
+        session.forwarding_state_bits(),
+        [true, true],
+        "ADR-027: a planned restart"
+    );
+    assert_eq!(session.initial_update().await, set(&KEPT));
+    assert!(
+        !daemon
+            .log_text()
+            .contains("the originated-route store is confirmed"),
+        "{}",
+        daemon.log_text()
+    );
+    daemon.kill();
+
+    let mut daemon = site.start().await;
+    let session = replay_and_accept(&mut daemon, &peer, &KEPT).await;
+    assert_eq!(
+        session.forwarding_state_bits(),
+        [false, false],
+        "the peer may retain routes of the process before the planned restart"
+    );
 }
 
 /// `/readyz`'s status line and body, or `None` if nothing answered.

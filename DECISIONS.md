@@ -4184,6 +4184,9 @@ seventeen tables can split several.
 **Date:** 2026-12-08
 **Status:** Accepted (issue #282, the owner's decision of 2026-12-08). Partially amends
 ADR-019 decisions 1, 5 and 6; ADR-027 and ADR-062 are unchanged.
+*Amended 2026-12-10 (#501):* a store begun by a start that did not believe its predecessor
+is believed only once confirmed; see "Amendment: a new store is confirmed before it is
+believed" at the end.
 
 ### Context
 
@@ -4421,6 +4424,116 @@ it is not in the pump's holds (ADR-022/071). The target disk is not this one.
   shortfall, nothing installed again) and removed the withdrawn block at End-of-RIB. The
   same session's `sigkill` with F = 0 lost most of the largest table. One software release
   of the target router's OS, not the target router.
+
+### Amendment: a new store is confirmed before it is believed (2026-12-10, #501)
+
+**Defect.** Decision 2 begins a new, empty store whenever a start finds none, or one it cannot
+believe (damaged, unreadable, invalidated). Nothing stopped a later start from believing that
+new store. Process A crashes and leaves a damaged store; B sets it aside, begins a new one and
+dies before any session (a port in use, a crash loop, SIGKILL); C reads B's store intact and
+sends F = 1. The peer never had a session with B. It still retains A's routes as stale, and
+B's store holds none of them. C's claim says A's forwarding state was preserved, which by
+the definition above it was not. Decision 2's "whenever a start ends without a writer" rule
+could not cover this: B ended with a writer, and nothing runs at SIGKILL. Found while fixing
+the harness defect of #500.
+
+**Clauses**, re-read from <https://www.rfc-editor.org/rfc/rfc4724.txt> on 2026-12-10, with
+RFC 8538, its only update, checked for changes to them (none: RFC 8538 §4 concerns a session
+re-established after a Hard Reset, and its change to §4.2 concerns consecutive restarts at
+the receiver, without "N"):
+
+- §3: F indicates "whether the forwarding state for routes that were advertised with the given
+  AFI and SAFI has indeed been preserved during the previous BGP restart."
+- §4.1: F "can be set only if the forwarding state has indeed been preserved for that address
+  family during the restart."
+- §4.2: "Once the session is re-established, if the "Forwarding State" bit for a specific
+  address family is not set in the newly received Graceful Restart Capability ... the
+  Receiving Speaker MUST immediately remove all the stale routes from the peer that it is
+  retaining for that address family."
+
+The "previous BGP restart" is the peer's: from its side, A to C is one restart, because it
+never had a session with B. So a store can support the claim only if it holds every route
+a peer may still retain from us. A store begun without believing its predecessor does not
+hold the predecessor's routes. It holds every route any peer may retain from us only once no
+peer retains a route from before this process.
+
+**Decision.**
+
+1. The store's header carries a **belief byte** (format version 2, `IRONBGP-ORIG\0\2` and
+   the byte; version 1 had none, and no store was ever deployed, so a version 1 file is
+   damage and there is no compatibility code). A store begun by a start (decision 2: no store,
+   damaged, unreadable, not a file, invalidated) is **unconfirmed**. A store read intact keeps
+   the byte it has; compaction copies it.
+2. A start that reads an intact but unconfirmed store does not believe it (F = 0, WARN
+   `did not believe the store before it`). It keeps it, unconfirmed, with a mark, as for an
+   intact one.
+3. The store is **confirmed** (the byte rewritten in place and flushed; INFO `the
+   originated-route store is confirmed`) once every peer configured in this process has had an
+   Established session with it, provided every first OPEN this process sends clears F. Per
+   §4.2 each such peer removed whatever it retained when it received that OPEN, and
+   Established means it answered the OPEN. From then on no peer retains a route from before
+   this process, and the store holds every route this process originated (decision 2), which
+   is the definition of *preserved* above.
+4. When this start's first OPENs set F on another account (a planned restart,
+   `forwarding_state_after_restart`, ADR-027), sessions confirm nothing. The peer kept what it
+   retained, which the new store does not hold. The store stays unconfirmed for the process's
+   life, and the next start after a crash sends F = 0.
+
+**Rejected: confirming at `CompleteReplay`** (proposed in #501). A completed replay says what
+this process originates. It says nothing about what a peer retains. Sessions are held until
+`CompleteReplay` (ADR-062), so a process killed just after it has had no session at all, and
+the peer still retains the predecessor's routes
+(`a_store_begun_by_a_start_killed_before_any_session_claims_nothing`).
+
+**Rejected: confirming at our End-of-RIB.** That would also cover decision 4's planned restart:
+End-of-RIB has the peer remove what is still stale (§4.2). But this process sees only that the
+End-of-RIB was queued to the session, not that the peer received it. A crash right after
+would leave a confirmed store and a peer that still retains the routes. The gain is small:
+one crash start with F = 0 after a planned restart that began a new store.
+
+**Costs and limits.**
+
+- One F = 0 start more than before, in two cases. After a planned restart (with
+  `forwarding_state_after_restart`) that began a new store, the next crash sends F = 0
+  (decision 4). And while a store is unconfirmed, a crash sends F = 0: this is the point of
+  the change.
+- A configured peer that never comes up keeps the store unconfirmed for the process's life.
+- Peers this process is not configured with, or one removed before its session came up, are
+  not waited for: this process cannot tell them anything. Each removes what it retained once
+  the Restart Time it was given passes without a session (§4.2). So the check runs again
+  when a peer leaves the set (`RemovePeer`, and the removal at `Retired`), not only at
+  Established (Codex review of #504).
+- A confirmation that cannot be written fails the store, as a failed append does (decision 2).
+  The byte is rewritten in place, so a crash leaves either value; unconfirmed costs only
+  F = 0.
+
+**Evidence.**
+
+- `tests/forwarding_state_after_crash.rs`, against the binary with a peer on loopback:
+  `a_store_begun_by_a_start_that_died_at_a_port_claims_nothing` (the management port held
+  by another socket; the start is run by hand so that the harness's retry does not put the
+  store back) and `a_store_begun_by_a_start_killed_before_any_session_claims_nothing`
+  (SIGKILL after `CompleteReplay` and the daemon's dial). Run against `origin/main`
+  (47aaa161), both fail with F = `[true, true]`. Also
+  `a_store_begun_after_damage_is_believed_once_the_peer_was_told` (F = 1 after a crash once
+  confirmed) and `a_store_begun_at_a_planned_restart_is_not_confirmed_by_a_session_with_f_1`.
+  The tests that crash a first process now wait until its store is confirmed.
+- `originated_store_tests`: `a_store_begun_after_damage_is_not_believed_until_it_is_confirmed`,
+  `a_first_store_is_not_believed_until_it_is_confirmed`,
+  `compaction_keeps_what_the_header_says`, `a_confirmation_during_a_compaction_is_kept`, the
+  new header bytes, and version 1 and other belief bytes refused as damage.
+- `daemon::store_confirmation_tests`: one peer of two does not confirm and the second does; a
+  start whose first OPENs set F does not confirm; a peer being removed is not waited for;
+  removing the last peer not yet told confirms the store, at `Retired`
+  (`removing_the_last_peer_not_told_confirms_the_store`) and at `RemovePeer`
+  (`replay_tests::remove_peer_of_the_last_peer_not_told_confirms_the_store`).
+- Negative controls, each run and each failing as expected: the belief byte ignored at start
+  (7 fail, both regression tests among them); a session with F = 1 confirming too
+  (`a_store_begun_at_a_planned_restart_is_not_confirmed_by_a_session_with_f_1` fails); any
+  one peer confirming
+  (`the_store_is_confirmed_once_every_configured_peer_has_had_a_session` fails); compaction
+  dropping the confirmation (4 fail); `confirm` writing nothing (14 fail); no check at
+  `RemovePeer` (its test fails); no check at the removal at `Retired` (its test fails).
 
 ---
 

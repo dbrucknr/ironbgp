@@ -10,7 +10,7 @@
 //! the routes it originated is the set of routes the receiving router forwards
 //! along. This file is that set, kept durably, so that a start after a crash
 //! still holds it, marked stale, before any session opens. Only a start that
-//! read the whole file intact sets the F bit.
+//! read the whole file intact, and confirmed (below), sets the F bit.
 //!
 //! **What it is not.** The routes are not originated again from it, and no
 //! peer is sent them: "prior to route selection, the speaker has no routes to
@@ -31,6 +31,15 @@
 //! - A file that is missing, damaged, unreadable or not a regular file gives
 //!   F = 0. A damaged one is moved aside to `<path>.corrupt` and a new one is
 //!   started; one that cannot be read is made unbelievable (below).
+//! - **A file is believed only once it covers what a peer may hold** (#501).
+//!   A file begun by a start that did not believe its predecessor holds none
+//!   of the predecessor's routes, which a peer may still retain from it. Its
+//!   header says *unconfirmed* until every configured peer has had a session
+//!   with this process whose first OPEN cleared F, so that the peer removed
+//!   what it retained (RFC 4724 §4.2); then
+//!   [`confirm`](OriginatedStore::confirm) rewrites it as *confirmed*. A start
+//!   that reads an unconfirmed file whole gives F = 0, as for a missing one,
+//!   and keeps it unconfirmed.
 //! - A write that fails (a full disk, say) does not stop the change: blocks
 //!   matter more than the claim. The file can no longer prove anything, so it
 //!   is **invalidated** (removed, or failing that truncated to nothing, which
@@ -43,7 +52,8 @@
 //!   one, whole. A crash in an append leaves a torn last record, which was
 //!   never flushed and so never applied; the next start cuts it off.
 //!
-//! **The format.** A 14-byte header, [`MAGIC`], then records:
+//! **The format.** A 15-byte header, [`MAGIC`] (14 bytes) and a belief byte
+//! (0 unconfirmed, 1 confirmed; anything else is damage), then records:
 //!
 //! ```text
 //! kind u8 | family u8 | prefix length u8 | address (4 or 16 bytes, none for a mark)
@@ -66,8 +76,28 @@ use tokio::sync::{Mutex, MutexGuard};
 
 use crate::owner_only_file::{Disk, OsDisk, OwnerOnlyFile, parent_dir};
 
-/// The first bytes of every store file, version 1.
-pub(crate) const MAGIC: &[u8; 14] = b"IRONBGP-ORIG\x00\x01";
+/// The first bytes of every store file, version 2. Version 1 had no belief
+/// byte; none was ever deployed, and a version 1 file is damage.
+pub(crate) const MAGIC: &[u8; 14] = b"IRONBGP-ORIG\x00\x02";
+
+/// Where the belief byte is: right after [`MAGIC`].
+const BELIEF_AT: usize = MAGIC.len();
+
+/// The header's length, and where the first record starts.
+pub(crate) const HEADER_LEN: usize = BELIEF_AT + 1;
+
+/// The belief byte of a file a peer may still hold more than (#501).
+const UNCONFIRMED: u8 = 0;
+/// The belief byte of a file that covers what any peer may hold.
+const CONFIRMED: u8 = 1;
+
+/// A whole header.
+pub(crate) fn header(confirmed: bool) -> [u8; HEADER_LEN] {
+    let mut header = [0; HEADER_LEN];
+    header[..MAGIC.len()].copy_from_slice(MAGIC);
+    header[MAGIC.len()] = if confirmed { CONFIRMED } else { UNCONFIRMED };
+    header
+}
 
 /// The largest payload a record may claim: anything larger is damage, not a
 /// route. A route's encoding is bounded by the request it came in, which is
@@ -268,6 +298,8 @@ impl std::fmt::Display for Damage {
 /// What a whole read of a file found.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Contents {
+    /// The header says confirmed: the file covers what any peer may hold.
+    pub(crate) confirmed: bool,
     pub(crate) originations: u64,
     pub(crate) withdrawals: u64,
     pub(crate) marks: u64,
@@ -284,12 +316,18 @@ fn scan(
     mut each: impl FnMut(&Read),
 ) -> io::Result<Result<Contents, Damage>> {
     let mut reader = io::BufReader::with_capacity(1 << 20, reader);
-    let mut header = [0; MAGIC.len()];
-    if read_full(&mut reader, &mut header)? != MAGIC.len() || &header != MAGIC {
+    let mut header = [0; HEADER_LEN];
+    if read_full(&mut reader, &mut header)? != header.len() || &header[..MAGIC.len()] != MAGIC {
         return Ok(Err(Damage::Header));
     }
+    let confirmed = match header[MAGIC.len()] {
+        CONFIRMED => true,
+        UNCONFIRMED => false,
+        _ => return Ok(Err(Damage::Header)),
+    };
     let mut contents = Contents {
-        end: MAGIC.len() as u64,
+        confirmed,
+        end: HEADER_LEN as u64,
         ..Contents::default()
     };
     let mut buf = Vec::new();
@@ -426,8 +464,13 @@ fn read_full(reader: &mut impl io::Read, buf: &mut [u8]) -> io::Result<usize> {
 /// first OPEN to each peer set the F bit.
 #[derive(Debug)]
 pub(crate) enum Opened {
-    /// Read whole and intact: the previous processes' state is kept, stale.
+    /// Read whole and intact, and confirmed: the previous processes' state
+    /// is kept, stale.
     Intact(Contents),
+    /// Read whole and intact, but begun by a start that did not believe its
+    /// predecessor, and never confirmed: a peer may still hold routes it
+    /// does not (#501). Kept, stale, and still unconfirmed.
+    Unconfirmed(Contents),
     /// Nothing there: a first start, or the file was lost. A new one was
     /// started.
     Missing,
@@ -538,6 +581,7 @@ fn open_regular(path: &Path, write: bool) -> io::Result<fs::File> {
 }
 
 /// The open file and what is known about it.
+#[allow(clippy::struct_excessive_bools)] // independent facts about one file
 struct Writer {
     file: fs::File,
     /// Bytes in the file, every one of them flushed.
@@ -550,6 +594,8 @@ struct Writer {
     compacting: bool,
     /// `CompleteReplay` came during a compaction that keeps the stale part.
     drop_owed: bool,
+    /// The header says confirmed (#501).
+    confirmed: bool,
 }
 
 /// Where the writer is. A write runs on a blocking thread that owns the
@@ -633,7 +679,8 @@ impl OriginatedStore {
                 invalidated: invalidate_on(path, &*disk),
             },
             Ok(_) => match read_and_trim(path) {
-                Ok(Ok(contents)) => Opened::Intact(contents),
+                Ok(Ok(contents)) if contents.confirmed => Opened::Intact(contents),
+                Ok(Ok(contents)) => Opened::Unconfirmed(contents),
                 Ok(Err(damage)) => Opened::Corrupt {
                     damage,
                     aside: set_aside(path, &*disk),
@@ -645,7 +692,9 @@ impl OriginatedStore {
             },
         };
         let writer = match &opened {
-            Opened::Intact(contents) => continue_file(path, contents),
+            Opened::Intact(contents) | Opened::Unconfirmed(contents) => {
+                continue_file(path, contents)
+            }
             Opened::Missing | Opened::Corrupt { .. } => start_file(path, &disk),
             Opened::Unusable { invalidated, .. } if invalidated.succeeded() => {
                 start_file(path, &disk)
@@ -731,6 +780,43 @@ impl OriginatedStore {
             other => *slot = other,
         }
         self.settle(slot).await
+    }
+
+    /// Every peer configured has had a session with this process whose first
+    /// OPEN cleared the Forwarding State bit, so no peer retains a route
+    /// from before this process (RFC 4724 §4.2: on F = 0 the Receiving
+    /// Speaker "MUST immediately remove all the stale routes from the peer
+    /// that it is retaining"). The file now covers what any peer may hold:
+    /// its header is rewritten as confirmed, and flushed (#501).
+    ///
+    /// A write that fails fails the store, as an append's does. Does nothing
+    /// to a store already confirmed or off.
+    pub(crate) async fn confirm(&self) {
+        let mut slot = self.writer.lock().await;
+        match self.settle(&mut slot).await {
+            Some(writer) if !writer.confirmed => {}
+            _ => return,
+        }
+        let confirmed = self.run_blocking(&mut slot, |mut writer| {
+            confirm_header(&writer.file)?;
+            writer.confirmed = true;
+            Ok(writer)
+        });
+        if confirmed.await.is_some() {
+            tracing::info!(
+                path = %self.path.display(),
+                "every configured peer has had a session whose first OPEN cleared the \
+                 Forwarding State bit: the originated-route store is confirmed, and a start \
+                 after a crash may believe it"
+            );
+        }
+    }
+
+    /// Whether the header says confirmed. `None` if the store is off.
+    #[cfg(test)]
+    pub(crate) async fn is_confirmed(&self) -> Option<bool> {
+        let mut slot = self.writer.lock().await;
+        self.settle(&mut slot).await.map(|w| w.confirmed)
     }
 
     /// `CompleteReplay`: the stale records are no longer this speaker's
@@ -861,6 +947,23 @@ impl OriginatedStore {
     }
 }
 
+/// Rewrites the belief byte as confirmed and flushes it. One byte, so a
+/// crash leaves it either way; unconfirmed only costs F = 0.
+fn confirm_header(file: &fs::File) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt as _;
+        file.write_all_at(&[CONFIRMED], BELIEF_AT as u64)?;
+    }
+    #[cfg(not(unix))]
+    {
+        let mut file = file;
+        file.seek(SeekFrom::Start(BELIEF_AT as u64))?;
+        file.write_all(&[CONFIRMED])?;
+    }
+    file.sync_data()
+}
+
 fn append(writer: &mut Writer, bytes: &[u8]) -> io::Result<()> {
     writer.file.seek(SeekFrom::Start(writer.len))?;
     writer.file.write_all(bytes)?;
@@ -898,11 +1001,12 @@ fn set_aside(path: &Path, disk: &dyn Disk) -> Result<PathBuf, io::Error> {
     Ok(aside)
 }
 
-/// A new, empty store.
+/// A new, empty store, unconfirmed: this start did not believe what was
+/// there before it, so a peer may hold routes it never will (#501).
 fn start_file(path: &Path, disk: &Arc<dyn Disk>) -> io::Result<Writer> {
-    OwnerOnlyFile::on(path.to_owned(), Arc::clone(disk)).create(MAGIC)?;
+    OwnerOnlyFile::on(path.to_owned(), Arc::clone(disk)).create(&header(false))?;
     let file = open_regular(path, true)?;
-    let len = MAGIC.len() as u64;
+    let len = HEADER_LEN as u64;
     Ok(Writer {
         file,
         len,
@@ -910,10 +1014,12 @@ fn start_file(path: &Path, disk: &Arc<dyn Disk>) -> io::Result<Writer> {
         stale: false,
         compacting: false,
         drop_owed: false,
+        confirmed: false,
     })
 }
 
-/// The file read intact: keep it, and mark where this process begins.
+/// The file read intact: keep it, and mark where this process begins. It
+/// stays as confirmed, or not, as it was.
 fn continue_file(path: &Path, contents: &Contents) -> io::Result<Writer> {
     let file = open_regular(path, true)?;
     let mut writer = Writer {
@@ -923,6 +1029,7 @@ fn continue_file(path: &Path, contents: &Contents) -> io::Result<Writer> {
         stale: true,
         compacting: false,
         drop_owed: false,
+        confirmed: contents.confirmed,
     };
     append(&mut writer, &mark())?;
     Ok(writer)
@@ -967,7 +1074,9 @@ fn write_compacted(
     let _ = fs::remove_file(&temp_path);
     let mut temp = create_owner_only_rw(&temp_path)?;
     let mut out = io::BufWriter::with_capacity(1 << 20, &mut temp);
-    out.write_all(MAGIC)?;
+    // Unconfirmed until the swap, which copies the old file's belief under
+    // the lock: a confirmation may come meanwhile.
+    out.write_all(&header(false))?;
     // The stale part ends at the last mark. A file that keeps it keeps the
     // mark, even with nothing on one side of it.
     let keep_mark = last_mark.is_some() && !drop_stale;
@@ -1028,6 +1137,10 @@ fn swap_in(
         from.seek(SeekFrom::Start(len))?;
         let mut tail = Vec::new();
         (&mut from).take(old.len - len).read_to_end(&mut tail)?;
+        if old.confirmed {
+            temp.seek(SeekFrom::Start(BELIEF_AT as u64))?;
+            temp.write_all(&[CONFIRMED])?;
+        }
         temp.seek(SeekFrom::End(0))?;
         temp.write_all(&tail)?;
         disk.sync_file(&temp)?;
@@ -1057,6 +1170,7 @@ fn swap_in(
         compacting: false,
         // A `CompleteReplay` that came during this compaction is still owed.
         drop_owed: old.drop_owed,
+        confirmed: old.confirmed,
     })
 }
 

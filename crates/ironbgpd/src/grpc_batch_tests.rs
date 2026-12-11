@@ -899,6 +899,9 @@ async fn a_withdrawal_cut_off_before_it_is_applied_leaves_the_route_in_the_store
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("store");
         let (store, _) = OriginatedStore::open(&path, Arc::new(|_| {}));
+        // Confirmed, as by sessions whose first OPEN cleared F (#501), so
+        // that the next start may believe it.
+        store.as_ref().unwrap().confirm().await;
         let state = state();
         let svc = OriginationServiceImpl {
             state: Arc::clone(&state),

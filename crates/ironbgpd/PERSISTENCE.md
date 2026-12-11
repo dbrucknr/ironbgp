@@ -506,9 +506,20 @@ forwarding_state_after_crash = true
 With it, every origination and withdrawal the API accepts is appended to the
 **originated-route store** and flushed to disk: an origination before it is applied, a
 withdrawal after, so the store never lacks a route the daemon originates. A start reads the store
-before any session; if every record is intact, the first OPEN to each peer sets F for IPv4 and
-IPv6 unicast, whether the previous process was stopped or killed. That is the evidence RFC 4724
-§4.1 asks for: the routes this speaker had originated, all of them, survived the restart.
+before any session; if every record is intact and the store is confirmed (below), the first
+OPEN to each peer sets F for IPv4 and IPv6 unicast, whether the previous process was stopped or
+killed. That is the evidence RFC 4724 §4.1 asks for: the routes this speaker had originated, all
+of them, survived the restart.
+
+**A new store is confirmed before it is believed** (#501). A start that finds no store, or one
+it cannot believe, begins a new one, which holds none of the routes a peer may still retain from
+an earlier process. The new store is marked unconfirmed, and becomes confirmed once every
+configured peer has had a session with this process: its first OPEN cleared F, so the peer
+removed what it retained (RFC 4724 §4.2). Log: INFO `the originated-route store is confirmed`.
+Until then, a crash or a start that fails (a port in use, say) leaves a store the next start
+does not believe. A session whose first OPEN set F because of a planned restart
+(`forwarding_state_after_restart`) tells the peer nothing, and does not confirm it. A configured
+peer that never comes up keeps it unconfirmed for the life of the process.
 
 What it does **not** do: the stored routes are not originated again and are not sent to any
 peer. The controller replays as always (the table is empty to it, `daemon_instance_id` changes,
@@ -519,7 +530,8 @@ the router's stale timer if `CompleteReplay` never comes.
 
 | At start | F | Log, `/readyz` |
 |---|---|---|
-| Store read intact (a torn last record, an append a crash cut short, is dropped) | 1 | INFO `read intact` |
+| Store read intact and confirmed (a torn last record, an append a crash cut short, is dropped) | 1 | INFO `read intact` |
+| Store read intact, not confirmed: the start that began it ended before every peer had a session | 0 | WARN `did not believe the store before it` |
 | No store (first start, or one removed) | 0 | WARN `there is no originated-route store` |
 | A record damaged | 0 | ERROR; `originated_store_corrupt`; the file is kept at `<path>.corrupt` |
 | Unreadable, or not a regular file (a symlink is not followed) | 0 | ERROR; `originated_store_unusable` |

@@ -111,7 +111,13 @@ start, or this one, clears the Forwarding State bit**.
 | `originated_store_failed` | `a write to the originated-route store failed: …` | Free space or repair the disk; the store comes back at the next start (which clears F once) |
 
 The first start with the setting has no store and logs `there is no
-originated-route store`, a warning, not a degraded reason.
+originated-route store`, a warning, not a degraded reason. A store begun by
+such a start, or after one of the reasons above, is believed only once every
+configured peer has had a session with the process that began it (INFO `the
+originated-route store is confirmed`). A start that finds it before then
+logs a warning, `… did not believe the store before it …`, and clears the
+Forwarding State bit; no action is needed. A configured peer that never comes
+up keeps the store unconfirmed (#501).
 
 On the stop side, `cannot record the planned restart: the next start clears
 the Forwarding State bit, …` means the record was never written. The

@@ -266,6 +266,11 @@ pub(crate) struct DaemonState {
     /// The originated-route store (ADR-073): every change to the originated
     /// routes is written to it before it is applied. `None` keeps none.
     pub(crate) originated_store: Option<crate::originated_store::OriginatedStore>,
+    /// The store was begun, or kept, unconfirmed by this start, and every
+    /// first OPEN this process sends clears F: it is confirmed once every
+    /// configured peer has had a session with this process (#501). Cleared
+    /// when that is asked for.
+    pub(crate) store_awaits_confirmation: bool,
     /// Peers' definitions and the stored policy changes.
     pub(crate) policy_ledger: PolicyLedger,
     /// This process, for clients that must notice a restart.
@@ -558,6 +563,7 @@ impl DaemonState {
             peer_persistence: PeerPersistence::default(),
             sidecar: None,
             originated_store: None,
+            store_awaits_confirmation: false,
             policy_ledger,
             instance_id: DaemonInstanceId::generate(),
             fib_manager: None,
