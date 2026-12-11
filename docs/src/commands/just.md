@@ -60,5 +60,6 @@ commands, which the pages in this chapter quote exactly.
 | Recipe | Runs |
 |---|---|
 | `just fuzz-build` | Compiles every fuzz target |
+| `just kani` | `cargo kani -p ironbgp-types -p ironbgp-session`: the Kani proofs (needs Kani 0.68.0) |
 | `just fuzz-smoke` | Every target for 60 s (CI) |
 | `just fuzz-framing` / `just fuzz-message` / `just fuzz-rtr-pdu` | One target until Ctrl-C; an optional argument names the corpus directory |

@@ -81,6 +81,7 @@ at internet scale. Testing in ironbgp reflects that seriousness:
 | Doc tests | All `# Examples` blocks compiled and executed | `cargo test` |
 | Property tests | Invariants over thousands of random inputs | `cargo test prop_` |
 | Fuzz targets | Arbitrary bytes into the codec — no panics ever | `just fuzz-smoke` |
+| Model checking (Kani) | Prefix arithmetic, IPv4 NLRI, AS number width and attribute headers, proved for every input in bounds; see [Kani proofs](#kani-proofs) | `just kani` |
 | Snapshot tests | TUI render output locked to golden `.snap` files | `cargo test` |
 | End-to-end tests | Full session + route lifecycle against real GoBGP | `just e2e` |
 | Lab (containerlab) | Block and unblock judged at a receiving router (FRR, cEOS) and by traffic, with negative controls; see [`lab/README.md`](lab/README.md) | `just lab`, `just lab-controls` |
@@ -528,6 +529,46 @@ does not index it by default. To have rust-analyzer index it, add
 own `Cargo.toml`) to your editor's settings.
 
 ---
+
+## Kani proofs
+
+Fuzzing and proptest try many inputs; a [Kani](https://model-checking.github.io/kani/)
+proof covers every input within its bounds. Kani is used where the input space
+is small enough to close and a single wrong case matters: an off-by-one at one
+prefix length, or at one value length. The harnesses are behind `#[cfg(kani)]`
+and run with `just kani` (about 2 minutes) and in CI's Kani job
+(DECISIONS.md ADR-086).
+
+| Harness | Proves, for every input in bounds | Bounds |
+|---|---|---|
+| `nlri_v4_length_masking_and_containment` (`ironbgp-types`) | `Nlri::new` accepts a length exactly when it is ≤ 32; `masked` clears exactly the bits past it, and is idempotent; `contains` agrees with the netmask on every address; default and host routes | every `u32` address, length byte and probe address |
+| `nlri_v6_length_masking_and_containment` | The same with 128 | every `u128` address, length byte and probe address |
+| `nlri_v4_overlap` | `overlaps` holds exactly when two prefixes agree on the shorter one's bits, and is symmetric | every pair of IPv4 prefixes |
+| `ipv4_nlri_decodes_and_encodes_as_rfc4271_4_3` (`ironbgp-session`) | The decoder never panics, accepts exactly a length ≤ 32 with its `ceil(len/8)` octets present, consumes exactly those, clears the trailing bits; encoding gives back the same octets | every buffer of up to 6 octets |
+| `as_numbers_take_the_session_width_and_as_trans_rfc6793` | A one-AS `AS_SEQUENCE` encodes at the session's width and decodes to the AS, or to `AS_TRANS` when it is not mappable on a two-octet session | every `u32` AS, both widths |
+| `attribute_header_flags_and_length_rfc4271_4_3` | The flags sent keep Optional and Transitive, set Partial only for optional transitive, set Extended Length exactly when the value is over 255 octets, clear the unused bits; the length field matches and reads back | every flags octet and type code; value lengths 0, 1, 255, 256 |
+
+The expected values are written in each harness from the RFC text or from a
+plain integer netmask, never by calling the code under test. Each harness also
+has `kani::cover!` checks that its interesting cases (host bits set, a
+non-mappable AS, Extended Length set without being received) are reachable.
+
+Each proof was checked against a mutant that it fails on. Four of these
+mutants pass every test in the crate they are in, so these proofs are not just
+repeating checks that already existed:
+
+| Mutant | Caught by | Crate's own tests |
+|---|---|---|
+| `Nlri::masked` returns `self` | both `masking_and_containment` proofs | — |
+| `Nlri::contains` wrong only for `/1` prefixes and for the network address itself | `nlri_v4_length_masking_and_containment` | pass (`ironbgp-types`, `-session`, `-rib`) |
+| `overlaps` checks one direction only | `nlri_v4_overlap` | — |
+| NLRI decode keeps the trailing bits (IPv4 and IPv6) | `ipv4_nlri_decodes...` | pass (`ironbgp-session`) |
+| IPv4 NLRI length check `> 33` instead of `> 32` | `ipv4_nlri_decodes...` (slice index panic) | — |
+| two-octet AS truncated instead of `AS_TRANS` | `as_numbers_take...` | — |
+| Extended Length used only above 256 octets | `attribute_header...` | pass (`ironbgp-session`) |
+| unused flag bits copied through | `attribute_header...` | one test fails |
+
+A "—" means that mutant was not run against the crate's tests.
 
 ## Snapshot tests
 

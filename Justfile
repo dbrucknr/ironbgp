@@ -562,6 +562,15 @@ soak *args:
     cargo build --release -p ironbgpd -p ironbgp-loadtest
     ./target/release/soak {{args}}
 
+# ── Kani ──────────────────────────────────────────────────────────────────────
+
+# Needs Kani 0.68.0: `cargo install --locked kani-verifier --version 0.68.0`,
+# then `cargo kani setup` (downloads its own nightly toolchain and CBMC).
+# The proofs are behind #[cfg(kani)]; DECISIONS.md ADR-086. About 2 minutes.
+# Model-check the prefix, AS number and attribute header proofs (CI's Kani job)
+kani:
+    cargo kani -p ironbgp-types -p ironbgp-session
+
 # ── Fuzz ──────────────────────────────────────────────────────────────────────
 
 # Compile all fuzz targets (no fuzzing — fast compile check)

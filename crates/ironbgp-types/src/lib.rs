@@ -23,3 +23,6 @@ pub use ipnetx::prefix::IpPrefix;
 
 #[cfg(test)]
 mod prop_tests;
+
+#[cfg(kani)]
+mod kani_proofs;
