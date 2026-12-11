@@ -2551,6 +2551,16 @@ issues: #461, #462, and comments on #281, #282 and #115.
 
 ### API ergonomics
 
+**Filtered `ListOriginatedRoutes`** — the call takes only `page_size` and
+`page_token`, so a controller that must find the originated routes inside one
+address range (for example, to withdraw everything covered by a newly exempt
+range before anything else) has to page through the whole table: ~7–8 s at
+2.9M routes. A `prefix` filter (routes equal to, covered by, or covering a
+given prefix, still paged) would make that a bounded read. Design questions:
+which match modes; whether the filter walks a prefix trie or the whole table
+under the hold budget (ADR-071); and that paging stays consistent with
+concurrent writes as it is today.
+
 **Bare IP address as host route in gRPC prefix fields** — the gRPC API currently
 requires explicit CIDR notation for all prefix fields (e.g. `192.0.2.1/32`). Submitting
 a bare IP address (`192.0.2.1`) returns `invalid_argument: 'x' is not valid CIDR
