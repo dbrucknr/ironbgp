@@ -141,7 +141,7 @@ jobs:
       # musl-tools provides the musl-gcc wrapper; protobuf-compiler provides protoc.
       - name: Install musl toolchain + protoc (Linux, native)
         if: matrix.os == 'ubuntu-latest' && !matrix.use_cross
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools protobuf-compiler
+        run: .github/scripts/apt-install.sh --no-install-recommends musl-tools protobuf-compiler
 
       # ── Linux: aarch64-musl via cross ────────────────────────────────────────
       # taiki-e/install-action downloads a pre-built cross binary — much faster

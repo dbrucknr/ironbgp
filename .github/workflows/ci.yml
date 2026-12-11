@@ -33,7 +33,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install protoc and mold
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler mold
+        run: .github/scripts/apt-install.sh protobuf-compiler mold
       - uses: taiki-e/install-action@cargo-nextest
       # Cheap (cargo metadata + jq, no compilation) — catches a [[bin]] target
       # that Cargo treats as testable but isn't a real test harness before it
@@ -79,7 +79,7 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - name: Install protoc and mold
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler mold
+        run: .github/scripts/apt-install.sh protobuf-compiler mold
       # ironbgp-e2e is excluded here (matching the test/msrv jobs) since it
       # pulls in testcontainers for no benefit -- it's linted in the e2e job
       # instead, where the Docker/compile cost is already being paid.
@@ -130,7 +130,7 @@ jobs:
         with:
           key: semver
       - name: Install protoc
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+        run: .github/scripts/apt-install.sh protobuf-compiler
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-semver-checks@0.52.0
@@ -169,7 +169,7 @@ jobs:
         with:
           key: msrv
       - name: Install protoc and mold
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler mold
+        run: .github/scripts/apt-install.sh protobuf-compiler mold
       - uses: taiki-e/install-action@cargo-nextest
       # ironbgp-e2e requires pre-built Docker images and runs in its own job.
       # nextest doesn't support doctests, so those run as a separate step.
@@ -188,7 +188,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.99.0
       - uses: Swatinem/rust-cache@v2
       - name: Install protoc
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+        run: .github/scripts/apt-install.sh protobuf-compiler
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
   # ── Book ────────────────────────────────────────────────────────────────────
@@ -250,7 +250,7 @@ jobs:
           key: e2e
 
       - name: Install protoc
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+        run: .github/scripts/apt-install.sh protobuf-compiler
 
       - uses: taiki-e/install-action@cargo-nextest
 
@@ -424,7 +424,7 @@ jobs:
       # script compiles the management proto, and the fuzz crate's own
       # build.rs compiles it for originated_store.
       - name: Install protoc
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+        run: .github/scripts/apt-install.sh protobuf-compiler
 
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --locked
@@ -466,7 +466,7 @@ jobs:
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@cargo-llvm-cov
       - name: Install protoc
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+        run: .github/scripts/apt-install.sh protobuf-compiler
       - name: Generate coverage report
         run: cargo llvm-cov --workspace --exclude ironbgp-e2e --exclude ironbgp-stress --exclude ironbgp-mrt --lcov --output-path lcov.info
       - name: Upload coverage to Codecov
