@@ -911,7 +911,7 @@ where
                 break;
             }
             let decision = match adj.get(&nlri) {
-                Some(route) => (family.announce)(route.clone()),
+                Some(route) => (family.announce)(route),
                 None if entry.was_advertised => (family.withdraw)(nlri),
                 // Never held, and not to be: nothing to say.
                 None => {

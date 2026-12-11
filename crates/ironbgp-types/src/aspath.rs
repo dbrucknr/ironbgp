@@ -29,7 +29,7 @@
 /// - `Sequence` — contributes one per ASN in the segment
 /// - `Set` — contributes exactly 1, regardless of size
 /// - `ConfedSequence` / `ConfedSet` — contribute 0 (confederation hops are internal)
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum AsPathSegment {
     /// An ordered list of ASNs. Each router prepends its own ASN here as a
     /// route travels across the internet.
@@ -180,7 +180,7 @@ impl std::fmt::Display for AsPathSegment {
 /// // Loop detection: AS 65002 would reject this route
 /// assert!(path.contains(Asn::new(65002)));
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct AsPath {
     segments: Vec<AsPathSegment>,
 }

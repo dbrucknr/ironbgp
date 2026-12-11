@@ -75,6 +75,10 @@ pub struct GrowingTable<T> {
     depth: u32,
     segments: Vec<Segment<T>>,
     len: usize,
+    /// Test builds: never split, so the table grows as one `hashbrown`
+    /// table (see [`one_table`](Self::one_table)).
+    #[cfg(test)]
+    one_table: bool,
 }
 
 #[derive(Clone)]
@@ -113,6 +117,18 @@ impl<T> GrowingTable<T> {
                 pattern: 0,
             }],
             len: 0,
+            #[cfg(test)]
+            one_table: false,
+        }
+    }
+
+    /// Test builds, for negative controls: a table that never splits, as
+    /// `Mutant::GrowAllAtOnce` makes every table, but only this one.
+    #[cfg(test)]
+    pub(crate) fn one_table() -> Self {
+        Self {
+            one_table: true,
+            ..Self::new()
         }
     }
 
@@ -203,6 +219,8 @@ impl<T> GrowingTable<T> {
             // room), or as deep as the directory goes: `hashbrown` grows or
             // rebuilds it, moving at most its entries.
             let small = table.num_buckets() < split_at();
+            #[cfg(test)]
+            let small = small || self.one_table;
             let mostly_deleted = table.len() <= SEGMENT_ENTRIES / 2;
             if small || mostly_deleted || segment.depth >= MAX_DEPTH {
                 #[cfg(test)]

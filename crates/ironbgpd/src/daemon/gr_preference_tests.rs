@@ -272,7 +272,6 @@ fn conventional_gr_stale_marking_does_not_readvertise_when_an_alternative_exists
     let (mut state, mut rxs) = setup(&["10.0.0.0/8"]);
     let before = state.adj_ribs_out[&IpAddr::V4(OBSERVER)]
         .get(&prefix)
-        .cloned()
         .expect("observer was sent A's route");
 
     state.on_terminated(IpAddr::V4(PEER_A), TerminationReason::Unclean, true);
@@ -285,7 +284,7 @@ fn conventional_gr_stale_marking_does_not_readvertise_when_an_alternative_exists
     );
     assert_eq!(
         state.adj_ribs_out[&IpAddr::V4(OBSERVER)].get(&prefix),
-        Some(&before),
+        Some(before),
         "Adj-RIB-Out still holds exactly what was advertised"
     );
 }
