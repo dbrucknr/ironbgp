@@ -359,7 +359,8 @@ jobs:
         uses: extractions/setup-just@v2
 
       # The client_convert target builds ironbgp-client, whose build
-      # script compiles the management proto.
+      # script compiles the management proto, and the fuzz crate's own
+      # build.rs compiles it for originated_store.
       - name: Install protoc
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 

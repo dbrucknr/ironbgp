@@ -383,7 +383,14 @@ fn decode(line: &str) -> Option<OwnedRoute> {
     let table = words.next()?.parse().ok()?;
     let metric = words.next()?.parse().ok()?;
     let destination: IpAddr = words.next()?.parse().ok()?;
-    let prefix_len = words.next()?.parse().ok()?;
+    let prefix_len: u8 = words.next()?.parse().ok()?;
+    // Only a route the kernel held was written, so a length its family does
+    // not allow is damage, not a route to remove: removing it would fail at
+    // every start, and it would stay owed for good.
+    let longest = if destination.is_ipv4() { 32 } else { 128 };
+    if prefix_len > longest {
+        return None;
+    }
     let forwarding = match words.next()? {
         "blackhole" => Forwarding::Blackhole,
         "via" => Forwarding::Via(ImmediateNextHop {
@@ -566,6 +573,33 @@ mod tests {
             replay(&damaged, &header).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    /// A line naming a prefix longer than its family allows names no route a
+    /// kernel held, so no start wrote it: damage, refused like any other, and
+    /// the file left as it is. Found by the `fib_journal` fuzz target.
+    #[test]
+    fn a_prefix_longer_than_its_family_allows_is_damage() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal");
+        let header = format!("{MAGIC} boot ns");
+        for line in [
+            "+ 100 20 192.0.2.0 33 blackhole",
+            "+ 100 20 2001:db8:: 129 via fe80::1 3 1",
+            "- 100 20 192.0.2.0 255 blackhole",
+        ] {
+            let text = format!("{header}\n+ 100 20 198.51.100.0 24 blackhole\n{line}\n");
+            fs::write(&path, &text).unwrap();
+            let error = FibJournal::open(&path, "boot ns").map(|_| ()).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{line}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), text, "{line}");
+        }
+        // The longest each family allows is still a route.
+        let text = format!(
+            "{header}\n+ 100 20 192.0.2.1 32 blackhole\n+ 100 20 2001:db8::1 128 blackhole\n"
+        );
+        fs::write(&path, &text).unwrap();
+        assert_eq!(open(&path).1.len(), 2);
     }
 
     #[test]

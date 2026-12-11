@@ -442,9 +442,11 @@ implementation would produce — never cause a panic or memory error. These are
 complementary: property tests are RFC conformance evidence; fuzz targets are the
 panic-safety story for the external attack surface.
 
-The only code reachable from an untrusted remote peer is the session codec decode path.
-Every byte received over TCP passes through `BgpCodec::decode` → `BgpMessage::decode`,
-so that is what the fuzz targets exercise.
+Every byte received from a peer over TCP passes through `BgpCodec::decode` →
+`BgpMessage::decode`, so most targets exercise that path. Where a property can be
+derived from an RFC or the design record, a target checks it with an oracle of
+its own, written from the clause rather than from the code: a target that only
+proves "no panic" would pass a decoder that accepts the wrong thing.
 
 ### Targets
 
@@ -452,17 +454,29 @@ so that is what the fuzz targets exercise.
 |---|---|
 | `session_framing` | Feeds raw `&[u8]` into `BgpCodec::decode`. If the framing layer accepts a frame, the round-trip encode → decode is also exercised. |
 | `session_message` | Patches the 2-byte length field to match input length, then calls `BgpMessage::decode` directly. Drives body-parsing for all five message types regardless of framing. |
+| `update_rfc7606` | An UPDATE body, decoded at both ASN widths and from internal, external and confederation neighbors. An oracle that frames the raw bytes itself judges each result against RFC 7606 §3(b), (c), (g), (h), (i), (j), §4, §5.2, §5.3 and §7 (and RFC 8092, RFC 9234 §5, RFC 4271 §6.3): which inputs must fail to decode, the least approach each malformed attribute requires, which attributes must not be kept, and when recovery must reset the session. A clean UPDATE must encode to attribute flags RFC 4271 §4.3 allows and decode again to the same UPDATE. |
+| `open_negotiation` | An OPEN, received in OpenSent by a session whose configuration the first byte picks, then a KEEPALIVE. The OPEN must round-trip; the session must refuse Hold Time 1 or 2 (RFC 4271 §6.2), a zero or (internal) own BGP Identifier (RFC 6286 §2.2), AS 0 (RFC 7607 §2), the wrong peer AS, and differing Role capabilities or, with a local Role, a peer Role that does not correspond (RFC 9234 §4.2), with an OPEN Message Error; and an OPEN that breaks none of these must establish with the negotiated Hold Time, the peer AS of RFC 6793 §4.1 and the right ASN width. |
+| `originated_store` | Any bytes at the originated-route store's path, opened by the daemon's own `OriginatedStore::open` (ADR-073, #501). An oracle reads the documented format; the start must agree with it: a torn last record cut off, any other damage set aside byte for byte and a new unconfirmed file begun, never a damaged file half believed; the belief byte kept; a mark appended; and the next start reading what this one left. A flag byte makes the harness rewrite record checksums, so mutation reaches past them. |
+| `fib_journal` | Any bytes at the kernel route journal's path, opened by the daemon's own `FibJournal::open` (issue #61). A refused journal is left byte for byte; an accepted one returns what a model of its `+`/`~`/`-` lines holds, is rewritten to hold exactly that, and reopens the same. |
+| `prefix_text` | CIDR text as every gRPC prefix field reads it (`Nlri<A>: FromStr`). Accepted text must be an address the standard library reads and a length the family allows; such text with a plain decimal length must be accepted; and what is accepted must print as text read back as the same prefix. |
 | `client_convert` | Decodes the bytes as every daemon response `ironbgp-client` converts and runs each conversion (`ironbgp_client::fuzzing`). A faulty or compromised daemon is untrusted input to the client. Beyond not panicking, an accepted value must be declared in the `.proto` schema and map to the variant of the same name, an extended community must be 8 octets (RFC 4360 §2) and arrive unchanged, and an address must be the one `str::parse` reads from the wire string. |
 
 `rtr_pdu` (RTR PDUs, `ironbgp-rpki`) and `bmp_stream` (a BMP byte stream,
 framed and applied as the station does, `ironbgp-bmp`) cover the other two
 decoders that read bytes from another system.
 
+`originated_store` and `fib_journal` compile daemon modules by `#[path]`, since
+`ironbgpd` is a binary crate and cannot be a dependency; the fuzz crate's
+`build.rs` generates the management protobuf types those modules use, as the
+daemon's does, so it needs `protoc`.
+
 Targets live in `tools/ironbgp-fuzz/fuzz_targets/`. The seed corpus committed in
 `tools/ironbgp-fuzz/corpus/session_framing/` and `tools/ironbgp-fuzz/corpus/session_message/`
 pre-populates one valid example of each message type so the fuzzer starts from
 real message boundaries rather than discovering the `0xFF × 16` marker pattern
-from scratch.
+from scratch. `corpus/originated_store/` and `corpus/fib_journal/` hold valid
+stores and journals for the same reason: a record checksum or a route line is
+hard to find by mutation alone.
 
 ### Nightly requirement and the macOS PATH issue
 
