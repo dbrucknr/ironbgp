@@ -8,8 +8,15 @@
 # main (run 48878101762) and Test on #514. Our packages come from the Ubuntu
 # archive, so the third-party sources are removed first.
 set -euo pipefail
-sudo find /etc/apt/sources.list.d -type f \( -name '*.list' -o -name '*.sources' \) \
-  -exec grep -lE 'packages\.microsoft\.com|ppa\.launchpadcontent\.net|download\.docker\.com' {} + \
-  | xargs -r sudo rm -f
+shopt -s nullglob
+for f in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+  # grep exits 1 when nothing matches (keep the file) and 2 on a real error.
+  if grep -qE 'packages\.microsoft\.com|ppa\.launchpadcontent\.net|download\.docker\.com' "$f"; then
+    sudo rm -f "$f"
+  else
+    rc=$?
+    [ "$rc" -eq 1 ] || exit "$rc"
+  fi
+done
 sudo apt-get update
 sudo apt-get install -y --no-install-recommends "$@"
