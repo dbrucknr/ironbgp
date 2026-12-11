@@ -5509,3 +5509,64 @@ for `TCP_MD5SIG` only.
   `// SAFETY:` comment in `ironbgp-sys` fails the build or clippy; an `unsafe` block in
   `ironbgp-types` with its manifest lint set to `allow` still fails on the crate-root
   `forbid`.
+
+---
+
+## ADR-086 — Small wire encodings and prefix arithmetic are proved with Kani
+
+**Date:** 2026-12-11
+**Status:** Accepted
+
+### Context
+
+Proptest and fuzzing try many inputs from a large space and pass if none of them fails.
+Some functions here have a space small enough to cover completely, where one wrong case
+is a real defect: a prefix length, a value length on one side of the one-octet limit, an
+AS number on one side of 65535. A sample can miss such a case: a mutant of
+`Nlri::contains` that is wrong only for `/1` prefixes passes all 1,365 tests of
+`ironbgp-types`, `ironbgp-session` and `ironbgp-rib`. Mutants that keep an NLRI's
+trailing bits on decode, or use the Extended Length bit only above 256 octets, pass all
+876 tests of `ironbgp-session`.
+
+### Decision
+
+Six [Kani](https://model-checking.github.io/kani/) harnesses, behind `#[cfg(kani)]`, prove
+these properties for every input in their bounds:
+
+- `ironbgp-types` (`src/kani_proofs.rs`): prefix length validation, masking, containment
+  and the default and host routes, for IPv4 and IPv6. Overlap for IPv4.
+- `ironbgp-session` (`src/message/update_proofs.rs`): IPv4 NLRI decoding and encoding
+  (RFC 4271 §4.3) over every buffer of up to six octets; AS numbers at both session widths,
+  `AS_TRANS` included (RFC 6793 §4.2.2); the attribute header's flags and length field
+  (RFC 4271 §4.3, §5) for every flags octet, at value lengths 0, 1, 255 and 256.
+
+Expected values are written in each harness from the RFC text or a plain integer netmask,
+never from the code under test. Each harness has `kani::cover!` checks that its
+interesting cases are reachable. Each harness also has a negative control: a mutant it
+fails on (TESTING.md, "Kani proofs").
+
+`just kani` and CI's Kani job run `cargo kani -p ironbgp-types -p ironbgp-session` with
+Kani pinned to 0.68.0. That takes about 2 minutes of build and verification, so the job
+runs on every pull request. `cfg(kani)` is declared in the workspace's `check-cfg`, so
+other builds don't warn about it.
+
+### Options considered
+
+- **More harnesses** (AS path reconstruction, RFC 7606 attribute classification, the
+  whole UPDATE decoder). Their inputs are sequences, so a proof would bound their length
+  and become a large sample, which is what proptest and fuzzing already do, but slower.
+- **IPv6 NLRI decoding and IPv6 overlap.** These are the same code as IPv4 at width 16.
+  The IPv6 masking proof covers the arithmetic the two share.
+- **Larger value lengths for the attribute header.** Lengths 0, 1, 255 and 256 are
+  either side of the only boundary the encoder has. Every length up to 65535 would make
+  the proof build a 64 KiB vector for no new branch.
+
+### Consequences
+
+- A change to these functions that breaks the property fails CI with the failing
+  assertion. `cargo kani -Z concrete-playback --concrete-playback=print --harness <name>` gives an input
+  that breaks it.
+- The proofs depend on `ipnetx`'s implementation as well as this project's. An
+  `ipnetx` update that changed its masking would fail them.
+- Kani builds with its own pinned nightly. Bumping Kani is a deliberate change, like
+  bumping the clippy toolchain.

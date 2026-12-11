@@ -61,6 +61,8 @@ metrics-exporter-prometheus = "0.16"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+# `cfg(kani)` gates the Kani proofs (`just kani`, DECISIONS.md ADR-086).
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 
 [workspace.lints.clippy]
 all      = { level = "warn", priority = -1 }
