@@ -126,6 +126,14 @@ struct Expect {
     classic_nlri: bool,
     /// Type codes framed, first instance only, in order.
     framed: Vec<u8>,
+    /// The Withdrawn Routes and NLRI fields as this file reads them:
+    /// (network address with trailing bits cleared, length). RFC 4271 §4.3:
+    /// "the value of trailing bits is irrelevant".
+    withdrawn: Vec<(u32, u8)>,
+    announced: Vec<(u32, u8)>,
+    /// The first instance of each attribute whose value this file can state
+    /// exactly: (type code, value), for a clean decode to hold.
+    values: Vec<(u8, Vec<u8>)>,
 }
 
 impl Expect {
@@ -150,6 +158,20 @@ fn prefixes_v4_ok(mut field: &[u8]) -> bool {
         field = &rest[octets..];
     }
     true
+}
+
+/// The prefixes of a field `prefixes_v4_ok` accepted.
+fn prefixes_v4(mut field: &[u8]) -> Vec<(u32, u8)> {
+    let mut out = Vec::new();
+    while let Some((&len, rest)) = field.split_first() {
+        let octets = usize::from(len).div_ceil(8);
+        let mut addr = [0u8; 4];
+        addr[..octets].copy_from_slice(&rest[..octets]);
+        let keep = u32::MAX.checked_shl(32 - u32::from(len)).unwrap_or(0);
+        out.push((u32::from_be_bytes(addr) & keep, len));
+        field = &rest[octets..];
+    }
+    out
 }
 
 fn is_nonzero_multiple(len: usize, of: usize) -> bool {
@@ -185,6 +207,8 @@ fn oracle(body: &[u8], width: AsnWidth, peer: PeerType) -> Expect {
         return e;
     }
     e.classic_nlri = !nlri.is_empty();
+    e.withdrawn = prefixes_v4(withdrawn);
+    e.announced = prefixes_v4(nlri);
 
     // Frame the attributes (RFC 4271 §4.3), first instance of each type.
     let mut first: BTreeMap<u8, Attr<'_>> = BTreeMap::new();
@@ -233,6 +257,25 @@ fn oracle(body: &[u8], width: AsnWidth, peer: PeerType) -> Expect {
     for a in first.values() {
         let t = a.type_code;
         let len = a.value.len();
+        // Values a clean decode must hold as sent: flags as specified (or an
+        // unrecognised optional attribute) and the length §7 requires.
+        let exact = match specified_flags(t) {
+            None => a.flags & 0x80 != 0,
+            Some((o, tr)) => {
+                (a.flags & 0x80 != 0) == o
+                    && (a.flags & 0x40 != 0) == tr
+                    && match t {
+                        ORIGIN => len == 1 && a.value[0] <= 2,
+                        NEXT_HOP | MED | OTC => len == 4,
+                        LOCAL_PREF | ORIGINATOR_ID => len == 4 && !external_for(t, peer),
+                        COMMUNITY => is_nonzero_multiple(len, 4),
+                        _ => false,
+                    }
+            }
+        };
+        if exact {
+            e.values.push((t, a.value.to_vec()));
+        }
         let Some((optional, transitive)) = specified_flags(t) else {
             if a.flags & 0x80 == 0 {
                 e.need(
@@ -477,6 +520,29 @@ fn check(body: &[u8], width: AsnWidth, peer: PeerType) {
         ctx()
     );
 
+    // The prefixes are the ones sent, in order (RFC 4271 §4.3).
+    let as_pairs = |v: &[ironbgp_types::Nlri<std::net::Ipv4Addr>]| -> Vec<(u32, u8)> {
+        v.iter()
+            .map(|n| {
+                let len = n.prefix_len();
+                let keep = u32::MAX.checked_shl(32 - u32::from(len)).unwrap_or(0);
+                (u32::from(n.prefix().ip()) & keep, len)
+            })
+            .collect()
+    };
+    assert_eq!(
+        as_pairs(&update.withdrawn),
+        e.withdrawn,
+        "withdrawn; {}",
+        ctx()
+    );
+    assert_eq!(
+        as_pairs(&update.announced),
+        e.announced,
+        "announced; {}",
+        ctx()
+    );
+
     if let Some(m) = malformed {
         let errors_only_discard = !m.session_reset && !m.treat_as_withdraw;
         let reachable = e.classic_nlri
@@ -510,6 +576,39 @@ fn check(body: &[u8], width: AsnWidth, peer: PeerType) {
             );
         }
         return;
+    }
+
+    // Clean: every value the oracle could state is held as sent.
+    for (t, value) in &e.values {
+        let held: Option<Vec<u8>> = update.attributes.iter().find_map(|a| match (a, *t) {
+            (PathAttribute::Origin(o), ORIGIN) => Some(vec![o.as_u8()]),
+            (PathAttribute::NextHop(ip), NEXT_HOP) => Some(ip.octets().to_vec()),
+            (PathAttribute::Med(v), MED) | (PathAttribute::LocalPref(v), LOCAL_PREF) => {
+                Some(v.to_be_bytes().to_vec())
+            }
+            (PathAttribute::OriginatorId(ip), ORIGINATOR_ID) => Some(ip.octets().to_vec()),
+            (PathAttribute::OnlyToCustomer(asn), OTC) => {
+                Some(u32::from(*asn).to_be_bytes().to_vec())
+            }
+            (PathAttribute::Communities(cs), COMMUNITY) => Some(
+                cs.iter()
+                    .flat_map(|c| u32::from(*c).to_be_bytes())
+                    .collect(),
+            ),
+            (
+                PathAttribute::Unknown {
+                    type_code, value, ..
+                },
+                t,
+            ) if *type_code == t => Some(value.clone()),
+            _ => None,
+        });
+        assert_eq!(
+            held.as_ref(),
+            Some(value),
+            "attribute {t} as sent; {}",
+            ctx()
+        );
     }
 
     // Clean: the encoding decodes again to the same UPDATE.

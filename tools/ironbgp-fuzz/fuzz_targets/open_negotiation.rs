@@ -55,6 +55,48 @@ fn notifications(outputs: &[FsmOutput]) -> Vec<(u8, u8)> {
         .collect()
 }
 
+/// The capability codes of RFC 5492 §4 and the registry, as this file reads
+/// them; not the session crate's mapping.
+fn code(c: &Capability) -> u8 {
+    match c {
+        Capability::MultiProtocol(_) => 1,
+        Capability::RouteRefresh => 2,
+        Capability::ExtendedMessage => 6,
+        Capability::Role(_) => 9,
+        Capability::GracefulRestart { .. } => 64,
+        Capability::FourByteAsn(_) => 65,
+        Capability::Unknown { code, .. } => *code,
+    }
+}
+
+/// The capabilities in the Optional Parameters (RFC 4271 §4.2, RFC 5492 §4),
+/// each (code, value), in order. `None` for the extended form of RFC 9072,
+/// which this file does not frame, or a framing it cannot follow.
+fn sent_capabilities(mut field: &[u8]) -> Option<Vec<(u8, &[u8])>> {
+    let (&len, rest) = field.split_first()?;
+    if len == 255 && rest.first() == Some(&255) {
+        return None;
+    }
+    field = rest.get(..usize::from(len))?;
+    let mut caps = Vec::new();
+    while let [kind, plen, rest @ ..] = field {
+        let value = rest.get(..usize::from(*plen))?;
+        field = &rest[usize::from(*plen)..];
+        if *kind != 2 {
+            continue;
+        }
+        let mut v = value;
+        while let [code, clen, rest @ ..] = v {
+            caps.push((*code, rest.get(..usize::from(*clen))?));
+            v = &rest[usize::from(*clen)..];
+        }
+        if !v.is_empty() {
+            return None;
+        }
+    }
+    Some(caps)
+}
+
 fuzz_target!(|data: &[u8]| {
     let Some((&choice, body)) = data.split_first() else {
         return;
@@ -72,6 +114,56 @@ fuzz_target!(|data: &[u8]| {
     let Ok(BgpMessage::Open(open)) = BgpMessage::decode_with_limit(&buf, MAX_LEN) else {
         return;
     };
+
+    // RFC 4271 §4.2: the fixed fields are what the peer sent.
+    assert_eq!(open.version, body[0], "Version");
+    assert_eq!(open.my_as, u16::from_be_bytes([body[1], body[2]]), "My AS");
+    assert_eq!(
+        open.hold_time,
+        u16::from_be_bytes([body[3], body[4]]),
+        "Hold Time"
+    );
+    assert_eq!(
+        open.bgp_id,
+        Ipv4Addr::new(body[5], body[6], body[7], body[8]),
+        "BGP Identifier"
+    );
+    // RFC 5492 §4: the capabilities are the ones the peer sent, in order.
+    if let Some(sent) = sent_capabilities(&body[9..]) {
+        let codes: Vec<u8> = open.capabilities.iter().map(code).collect();
+        let want: Vec<u8> = sent.iter().map(|(c, _)| *c).collect();
+        assert_eq!(codes, want, "capability codes; {open:?}");
+        // A value of the length its RFC gives is held exactly. (A known
+        // capability of another length is read leniently: RFC 5492 names no
+        // error for it, so this file does not judge it.)
+        for (cap, (c, value)) in open.capabilities.iter().zip(&sent) {
+            let held: Option<Vec<u8>> = match cap {
+                Capability::FourByteAsn(asn) if value.len() == 4 => {
+                    Some(asn.to_be_bytes().to_vec())
+                }
+                // RFC 9234 §4.1, Table 1.
+                Capability::Role(role) if value.len() == 1 => Some(vec![match role {
+                    Role::Provider => 0,
+                    Role::RouteServer => 1,
+                    Role::RsClient => 2,
+                    Role::Customer => 3,
+                    Role::Peer => 4,
+                }]),
+                Capability::RouteRefresh | Capability::ExtendedMessage if value.is_empty() => {
+                    Some(Vec::new())
+                }
+                Capability::Unknown { value: held, .. }
+                    if !matches!(c, 1 | 2 | 6 | 64 | 65) && (*c != 9 || value.len() == 1) =>
+                {
+                    Some(held.clone())
+                }
+                _ => None,
+            };
+            if let Some(held) = held {
+                assert_eq!(held, *value, "capability {c} value; {open:?}");
+            }
+        }
+    }
 
     // RFC 5492 §4 and RFC 4271 §4.2: what we decoded is what the peer sent,
     // so our encoding of it decodes to the same OPEN.
