@@ -318,10 +318,12 @@ fn approach_of(m: &MalformedUpdate) -> Approach {
     }
 }
 
-/// The attributes in type order, with the two flag bits an encoding may
-/// legitimately change cleared from unrecognised ones: Extended Length, which
-/// describes the length field written (RFC 4271 §4.3), and Partial, which a
-/// speaker passing an optional transitive attribute on sets (RFC 4271 §5).
+/// The attributes in type order, with only Optional and Transitive kept of
+/// an unrecognised attribute's flags: an encoding may legitimately change the
+/// rest. Extended Length describes the length field written and the low four
+/// bits are unused, "zero when sent" (RFC 4271 §4.3); Partial is set by a
+/// speaker passing an optional transitive attribute on (§5) and must be 0 on
+/// any other (§4.3).
 fn by_type(u: &UpdateMessage) -> Vec<PathAttribute> {
     let mut attrs: Vec<PathAttribute> = u
         .attributes
@@ -333,7 +335,7 @@ fn by_type(u: &UpdateMessage) -> Vec<PathAttribute> {
                 type_code,
                 value,
             } => PathAttribute::Unknown {
-                flags: flags & !0x30,
+                flags: flags & 0xc0,
                 type_code,
                 value,
             },
