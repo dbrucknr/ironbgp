@@ -19,4 +19,4 @@ for f in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
   fi
 done
 sudo apt-get update
-sudo apt-get install -y --no-install-recommends "$@"
+sudo apt-get install -y "$@"
