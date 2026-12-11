@@ -5412,7 +5412,9 @@ RFC 8212 changes §9.1.3 (above); none changes §3.2 or §9.2's resend and MRAI 
   129. Exported tables are rarely like that: routes from one UPDATE share their
   attributes and arrive in the same second.
 - `insert` hashes the set once and looks it up; `get` copies the set's fields. Both are
-  constant time. CPU time to send 2.9M routes is reported with the change.
+  constant time. Measured at 2.9M originated routes and one FRR peer (#506): steady RSS
+  1,126 → 834 MiB, the Adj-RIB-Out 356 → 68 MiB in a heap profile, a second peer 380 →
+  96 MiB, and CPU time to send the table unchanged within the noise.
 - Tests: `routes_with_differing_attributes_stay_distinct` (one variant per field of
   `Route`; control: a key that ignores the MED), `the_attribute_sets_shrink_with_the_routes`
   (a model of inserts, replacements, withdrawals and split-horizon evictions; control: sets
