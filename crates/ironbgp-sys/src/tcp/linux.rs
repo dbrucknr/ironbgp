@@ -32,7 +32,14 @@ const _: () = {
     assert!(offset_of!(tcp_md5sig, tcpm_keylen) == 130);
     assert!(offset_of!(tcp_md5sig, tcpm_ifindex) == 132);
     assert!(offset_of!(tcp_md5sig, tcpm_key) == 136);
+    assert!(mem::size_of::<tcp_md5sig>() == MD5SIG_OPTLEN as usize);
+    // `md5sig_v4` copies a `sockaddr_in` into the start of `tcpm_addr`.
+    assert!(mem::size_of::<libc::sockaddr_in>() <= offset_of!(tcp_md5sig, tcpm_flags));
 };
+
+/// The option length passed with `TCP_MD5SIG`: the size of the struct, which
+/// the assertions above hold to the header's 216 bytes.
+const MD5SIG_OPTLEN: libc::socklen_t = 216;
 
 /// The `TCP_MD5SIG` argument that sets `key` for `peer`, or deletes the
 /// peer's key if `key` is empty.
@@ -60,8 +67,9 @@ fn md5sig_v4(peer: Ipv4Addr, key: &[u8]) -> tcp_md5sig {
         sin_zero: [0; 8],
     };
     // SAFETY: the address storage is 128 bytes, large enough to hold
-    // sockaddr_in. Only sizeof(sockaddr_in) bytes are copied into its start;
-    // the rest stays zeroed.
+    // sockaddr_in (asserted at compile time above). Only sizeof(sockaddr_in)
+    // bytes are copied into its start; the rest stays zeroed. Source and
+    // destination are distinct locals, so they do not overlap.
     unsafe {
         std::ptr::copy_nonoverlapping(
             std::ptr::addr_of!(addr_in).cast::<u8>(),
@@ -82,18 +90,17 @@ fn md5sig_v4(peer: Ipv4Addr, key: &[u8]) -> tcp_md5sig {
 pub(super) fn set_md5sig_v4(socket: BorrowedFd<'_>, peer: Ipv4Addr, key: &[u8]) -> io::Result<()> {
     let sig = md5sig_v4(peer, key);
 
-    // tcp_md5sig is 216 bytes, which fits in socklen_t (u32).
-    #[allow(clippy::cast_possible_truncation)]
-    let len = mem::size_of::<tcp_md5sig>() as libc::socklen_t;
-    // SAFETY: `socket` is a live descriptor for the duration of the borrow,
-    // `sig` is fully initialised, and `len` is its exact size.
+    // SAFETY: `socket` is a live descriptor for the duration of the borrow.
+    // The kernel copies `MD5SIG_OPTLEN` bytes from the pointer, which points
+    // at `sig`: fully initialised (zeroed whole, then written) and exactly
+    // that size (asserted at compile time above).
     let ret = unsafe {
         libc::setsockopt(
             socket.as_raw_fd(),
             libc::IPPROTO_TCP,
             libc::TCP_MD5SIG,
             std::ptr::addr_of!(sig).cast::<libc::c_void>(),
-            len,
+            MD5SIG_OPTLEN,
         )
     };
 

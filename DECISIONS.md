@@ -5428,6 +5428,90 @@ RFC 8212 changes §9.1.3 (above); none changes §3.2 or §9.2's resend and MRAI 
 
 ---
 
+## ADR-085 — Dependencies are checked by cargo-deny, and published APIs by cargo-semver-checks, on every pull request
+
+**Date:** 2026-12-11
+**Status:** Accepted
+
+### Context
+
+The repository is public, two of its crates are on crates.io (`ironbgp-client` 0.2.0,
+`ironbgp-credentials` 0.1.0), and the daemon links some 300 third-party crates. Nothing
+checked them: the first `cargo deny check` found nine RustSec advisories and a yanked
+version in the workspace lockfile, among them an `h2` denial of service reachable through
+the daemon's gRPC server (RUSTSEC-2026-0258) and an unsound `tokio` constructor
+(RUSTSEC-2026-0386). A break in a published crate's API was found only if someone ran
+`cargo semver-checks` by hand at release (`crates/ironbgp-client/RELEASING.md`).
+
+`unsafe_code = "forbid"` was set in the manifests, but `ironbgp-sys` shows that a manifest
+can opt out, and the sizes `ironbgp-sys` passes to `setsockopt` and `ioctl` were asserted
+for `TCP_MD5SIG` only.
+
+### Decision
+
+- **`cargo-deny`** runs in CI's Supply chain job against `deny.toml`, for the workspace
+  and for the fuzz crate's own lockfile, with every feature and target:
+  - *Advisories.* Vulnerable, unsound, yanked and unmaintained crates fail. An advisory is
+    ignored only in `deny.toml`, with a reason and a condition for removing it. Two are
+    ignored: `paste` (RUSTSEC-2024-0436, a build-time proc-macro under
+    `netlink-packet-core`) and `astral-tokio-tar` (RUSTSEC-2026-0440, under
+    `testcontainers`, test harness only). Both are "unmaintained" notices with no fixed
+    release and no vulnerability.
+  - *Licences.* The allow-list is what the tree used on 2026-12-11, all permissive. A new
+    licence fails, and allowing it is an owner decision. NCSA is allowed for
+    `libfuzzer-sys` alone (the fuzz crate, which ships nowhere).
+  - *Sources.* crates.io only.
+  - *Bans.* Duplicate versions warn; wildcard requirements fail.
+
+  It reads the advisory database when it runs, so a new advisory fails every branch until
+  it is dealt with. That is the intent: an advisory is about code already on `main`.
+  cargo-deny covers cargo-audit's checks, so cargo-audit is not added.
+- **`cargo-semver-checks`** runs in CI's Semver job on every pull request, for the crates
+  on crates.io against their latest published versions. Without `--release-type`, it
+  reads the release type from the crate's version: unchanged or a patch bump must not
+  break anything, so a break fails until the same pull request bumps the crate to the
+  next breaking version (0.2 → 0.3). A crate joins the list when it is first published.
+- **Tool versions are pinned** (cargo-deny 0.22.3, cargo-semver-checks 0.52.0) and
+  installed as prebuilt binaries by `taiki-e/install-action`, which verifies checksums.
+  Bump them deliberately, as the toolchain is bumped.
+- **`unsafe`** is forbidden in source as well as in the manifests: every crate root,
+  binary, example, bench, fuzz target and build script outside `ironbgp-sys` starts with
+  `#![forbid(unsafe_code)]` (test files rely on the manifest lint). `ironbgp-sys` denies
+  `unsafe_op_in_unsafe_fn` and `clippy::undocumented_unsafe_blocks`, and every size it
+  passes to the kernel is a compile-time assertion: `TCP_MD5SIG`'s 216 bytes and the
+  `sockaddr_in` copied into it, and the 4-byte `int` that `IP_MINTTL`,
+  `IPV6_MINHOPCOUNT` and `SIOCOUTQ` read or write. `IP_MINTTL` is the reason the last
+  matters: `do_ip_setsockopt` accepts a shorter length and reads one byte, so a wrong
+  length would set a different minimum instead of failing.
+
+### Options considered
+
+- **Semver checks only on release paths** (a label, or the publish step). Cheaper, but a
+  break would be found at release, after the pull request that made it, by whoever
+  releases. The job takes about a minute; two small crates.
+- **cargo-audit as well, or instead.** It checks advisories only; cargo-deny reads the
+  same database and adds licences and sources.
+- **Advisories as a warning on pull requests.** Keeps unrelated pull requests green when
+  an advisory is published, but a warning on every run is soon ignored.
+
+### Consequences
+
+- A new RustSec advisory, a yanked crate or a new licence in the tree turns CI red on
+  every open branch until a pull request updates the lockfile or `deny.toml`.
+- A pull request that breaks `ironbgp-client`'s or `ironbgp-credentials`' public API
+  must bump that crate's version, which then is unreleased until the next release.
+- `cargo-semver-checks` sees removed and renamed items and changed signatures; it does not
+  see changed behaviour or every changed type. The crate's `RELEASING.md` still asks for a
+  review by hand.
+- Negative controls (PR description): removing `Prefix::address` from `ironbgp-client`
+  fails the Semver job; removing an `ignore` entry, a licence from the allow-list, or
+  updating nothing fails cargo-deny; changing an asserted size, an assertion's value or a
+  `// SAFETY:` comment in `ironbgp-sys` fails the build or clippy; an `unsafe` block in
+  `ironbgp-types` with its manifest lint set to `allow` still fails on the crate-root
+  `forbid`.
+
+---
+
 ## ADR-086 — Small wire encodings and prefix arithmetic are proved with Kani
 
 **Date:** 2026-12-11

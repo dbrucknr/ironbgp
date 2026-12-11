@@ -1,4 +1,5 @@
 #![no_main]
+#![forbid(unsafe_code)]
 
 // An UPDATE body from an untrusted peer, decoded at every negotiated ASN width
 // and for every kind of neighbor, as the session does. Each result is judged

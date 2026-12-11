@@ -28,6 +28,8 @@ taken from the `Justfile`, `.github/workflows/ci.yml` or a binary's own
 | Daemon behaviour seen by peers | `just e2e`, or one e2e test against an image of your own ([e2e](e2e.md)) |
 | Performance-sensitive code | `just equivalence <mrt> main`, then the relevant [harness](benchmarks.md) |
 | Rustdoc | `just doc` |
+| `Cargo.toml` or a lockfile | `just deny` ([licences, advisories](lint.md#supply-chain-and-api-compatibility)) |
+| The public API of `ironbgp-client` or `ironbgp-credentials` | `just semver` |
 | This book | `just docs-build` and `./scripts/check-docs.py` |
 
 ## Running things

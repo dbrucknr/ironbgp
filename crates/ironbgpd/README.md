@@ -151,7 +151,7 @@ remote_as = 65001
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `address` | `IPv4` | **required** | Peer's IP address |
+| `address` | IP address | **required** | Peer's IPv4 or IPv6 address. Its family is the session's transport; which address families are exchanged is negotiated separately (RFC 4760) |
 | `remote_as` | `u32` | **required** | Expected remote AS number |
 | `port` | `u16` | `179` | TCP port to connect to |
 | `import_default` | `"accept"` \| `"reject"` | eBGP: `"reject"`, iBGP: `"accept"` | What to do with routes that don't match any import policy term. eBGP defaults to reject per RFC 8212 |
@@ -680,7 +680,8 @@ on another host needs `metrics_address` set (see [Where `/metrics` listens](#whe
 | `ironbgpd_health_ready` | Gauge | — | `1` while `/readyz` would answer 200 |
 | `ironbgpd_health_degraded` | Gauge | `reason` | `1` while that optional impairment holds |
 | `ironbgpd_health_unmet_requirement` | Gauge | `reason` | `1` while that requirement is unmet, so the daemon is not ready |
-| `ironbgpd_task_failures_total` | Counter | `task` | Long-lived tasks lost, including failures to bind. Nothing is restarted, so there is no restart counter. A required task's loss ends the process, so alert on the exit status as well |
+| `ironbgpd_task_failures_total` | Counter | `task` | Long-lived tasks lost, including failures to bind. A required task's loss ends the process, so alert on the exit status as well |
+| `ironbgpd_task_restarts_total` | Counter | `task` | Lost tasks replaced. Only a peer's session task is replaced, after a backoff (`task="peer_session"`, ADR-032); nothing else is restarted |
 
 ### Quick check
 
@@ -1337,7 +1338,7 @@ daemon. Other sessions are never interrupted.
 
 | Field | Required | Description |
 |---|---|---|
-| `address` | ✓ | IPv4 address of the new peer |
+| `address` | ✓ | IPv4 or IPv6 address of the new peer |
 | `remote_as` | ✓ | Remote AS number. AS 0 and AS 23456 (AS_TRANS) are rejected. AS 0 is also refused in the config file (`local_as`, `confederation_id`, `remote_as`). |
 | `port` | — | TCP port; defaults to 179 |
 | `import_default` | — | `POLICY_ACTION_ACCEPT` or `POLICY_ACTION_REJECT`; defaults to RFC 8212 (reject for eBGP, accept for iBGP) |

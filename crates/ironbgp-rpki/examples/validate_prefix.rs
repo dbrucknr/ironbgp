@@ -15,6 +15,8 @@
 //! `--rtr` port). Without one, this will print `NotFound` for every query —
 //! the client never blocks on connection failure, it just has no data yet.
 
+#![forbid(unsafe_code)]
+
 use std::net::Ipv4Addr;
 
 use ironbgp_rpki::{RoaValidity, RtrClient, RtrConfig};

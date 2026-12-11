@@ -19,6 +19,10 @@ into an application. It is under active development; see
 and deployment guides, and the reference: commands, the gRPC API, RFC
 compliance and measured performance. Its source is [`docs/`](docs/src/index.md).
 
+**Deploying it? Start with the [operator's guide](https://dbrucknr.github.io/ironbgp/operator-guide.html)**
+([source](docs/src/operator-guide.md)): from an empty host to a running, monitored daemon announcing
+routes to a router, and what to do when something goes wrong.
+
 ---
 
 ## Quick start
@@ -76,7 +80,7 @@ Compose example with GoBGP.
 | Call the management API | [Management API](https://dbrucknr.github.io/ironbgp/dev/api.html), [reference](https://dbrucknr.github.io/ironbgp/gen/api.html) |
 | Check RFC compliance | [RFC compliance](https://dbrucknr.github.io/ironbgp/gen/rfc/index.html), [RFC_REQUIREMENTS.md](RFC_REQUIREMENTS.md) |
 | See measured performance and comparisons | [Performance and comparisons](https://dbrucknr.github.io/ironbgp/performance/index.html) |
-| Deploy it | [Deploying ironbgp](https://dbrucknr.github.io/ironbgp/deploy/index.html), [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md), [PILOT_RUNBOOK.md](PILOT_RUNBOOK.md) |
+| Deploy it | [Operator's guide](https://dbrucknr.github.io/ironbgp/operator-guide.html), [Deploying ironbgp](https://dbrucknr.github.io/ironbgp/deploy/index.html), [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md), [PILOT_RUNBOOK.md](PILOT_RUNBOOK.md) |
 | Understand the design | [ARCHITECTURE.md](ARCHITECTURE.md), [DECISIONS.md](DECISIONS.md) |
 | Contribute | [CONTRIBUTING.md](CONTRIBUTING.md), [TESTING.md](TESTING.md), [ENGINEERING_PRINCIPLES.md](ENGINEERING_PRINCIPLES.md) |
 

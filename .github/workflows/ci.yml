@@ -92,6 +92,50 @@ jobs:
       - name: Fuzz lockfile is current
         run: cargo metadata --locked --format-version 1 --manifest-path tools/ironbgp-fuzz/Cargo.toml > /dev/null
 
+  # ── Supply chain ────────────────────────────────────────────────────────────
+  # cargo-deny against deny.toml, for the workspace and for the fuzz crate's
+  # own lockfile: RustSec advisories (vulnerable, unsound, yanked and
+  # unmaintained crates), licences, sources, and duplicate versions as
+  # warnings (DECISIONS.md ADR-085). It reads the advisory database when it
+  # runs, so an advisory published today fails the next run of every branch
+  # until the lockfile is updated or deny.toml records why it does not apply.
+  # Dependency resolution only, no compilation. The binary is a pinned
+  # prebuilt release (install-action checks its checksum).
+  supply-chain:
+    name: Supply chain (cargo-deny)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.22.3
+      - run: cargo deny --locked check
+      - run: cargo deny --locked --manifest-path tools/ironbgp-fuzz/Cargo.toml check
+
+  # ── Semver ──────────────────────────────────────────────────────────────────
+  # The crates published on crates.io (ironbgp-client, ironbgp-credentials)
+  # against their latest published versions. A breaking change to either
+  # fails unless the same pull request bumps that crate's version to a
+  # breaking one (0.2 → 0.3), so a break is decided where it is made, not
+  # found at release time (ADR-085). Runs on every PR: about a minute with a
+  # warm cache. Add a crate to the list when it is first published.
+  semver:
+    name: Semver (published crates)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: semver
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-semver-checks@0.52.0
+      - run: cargo semver-checks -p ironbgp-client -p ironbgp-credentials
+
   # ── Kani ────────────────────────────────────────────────────────────────────
   # Model-checks the #[cfg(kani)] proofs in ironbgp-types and ironbgp-session
   # over every input in their bounds: prefix length, masking, containment and

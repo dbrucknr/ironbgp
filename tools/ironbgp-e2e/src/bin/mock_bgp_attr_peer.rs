@@ -37,6 +37,8 @@
 //! external code review (PR #52) after the original version of this file
 //! shipped with exactly that false-positive.
 
+#![forbid(unsafe_code)]
+
 use std::net::Ipv4Addr;
 use std::time::Duration;
 

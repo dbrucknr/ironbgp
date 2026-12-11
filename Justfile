@@ -54,6 +54,18 @@ ci: check-test-bins check-codecov-paths test lint lint-e2e lint-linux fmt-check 
 fuzz-lockfile:
     cargo metadata --locked --format-version 1 --manifest-path tools/ironbgp-fuzz/Cargo.toml > /dev/null
 
+# Needs cargo-deny 0.22.3 (`cargo install cargo-deny --version 0.22.3 --locked`).
+# Policy in deny.toml; DECISIONS.md ADR-085.
+# CI's Supply chain job: advisories, licences, sources, duplicates
+deny:
+    cargo deny --locked check
+    cargo deny --locked --manifest-path tools/ironbgp-fuzz/Cargo.toml check
+
+# Needs cargo-semver-checks 0.52.0 and network access to crates.io.
+# CI's Semver job: published crates against their latest crates.io versions
+semver:
+    cargo semver-checks -p ironbgp-client -p ironbgp-credentials
+
 # Part of CI's End-to-end job. Compiles the e2e crate without running it, so
 # it needs no Docker.
 # CI's "Lint ironbgp-e2e" step

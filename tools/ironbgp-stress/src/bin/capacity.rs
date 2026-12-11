@@ -58,6 +58,7 @@
 //! judged by when each reading was taken.
 
 #![allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // Prometheus values arrive as floats.
+#![forbid(unsafe_code)]
 
 use std::{
     collections::BTreeMap,

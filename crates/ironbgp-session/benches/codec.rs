@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 use std::net::Ipv4Addr;
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};

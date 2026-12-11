@@ -1,4 +1,5 @@
 #![no_main]
+#![forbid(unsafe_code)]
 
 // Daemon responses are untrusted input to ironbgp-client. The entry point
 // decodes the bytes as every response message the client converts and checks

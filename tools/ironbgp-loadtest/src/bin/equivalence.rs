@@ -48,6 +48,8 @@
 //! sent after the phase's UPDATEs: one peer's UPDATEs are applied in order,
 //! so once the sentinel is in the Loc-RIB, everything before it has been.
 
+#![forbid(unsafe_code)]
+
 use std::{
     collections::BTreeSet,
     net::{IpAddr, Ipv4Addr, SocketAddr},

@@ -86,7 +86,7 @@ emulation, which works but is slower.
 ```yaml
 services:
   ironbgpd:
-    image: ghcr.io/dbrucknr/ironbgp:latest
+    image: ghcr.io/dbrucknr/ironbgp:main
     volumes:
       - ./config.toml:/etc/ironbgpd/config.toml:ro
     command: ["/etc/ironbgpd/config.toml"]

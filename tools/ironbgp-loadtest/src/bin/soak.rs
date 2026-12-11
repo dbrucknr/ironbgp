@@ -1,6 +1,8 @@
 //! `soak` — seeded multi-peer churn and soak run against a real `ironbgpd`.
 //! See "Churn and soak harness" in `tools/ironbgp-loadtest/README.md`.
 
+#![forbid(unsafe_code)]
+
 use std::{
     path::PathBuf,
     process::ExitCode,
