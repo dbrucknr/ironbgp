@@ -204,9 +204,9 @@ fn step<A: IpAddress>(
             budget.spend(1);
             continue;
         }
-        let held = walk.mode != WalkMode::Initial && adj.get(&nlri).is_some();
+        let held = walk.mode != WalkMode::Initial && adj.contains(&nlri);
         let kind = evaluate(nlri, adj);
-        if visit_owes(walk.mode, held, kind, adj.get(&nlri).is_some()) {
+        if visit_owes(walk.mode, held, kind, adj.contains(&nlri)) {
             queue.mark_walked(nlri, held);
         }
         walk.cursor = Some(nlri);

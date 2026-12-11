@@ -381,7 +381,7 @@ fn adj_rib_out_treats_variants_as_one_destination<A: IpAddress>(
     assert_eq!(table.len(), 1);
 
     for form in [canonical, variant_a, variant_b] {
-        assert_eq!(table.get(&form), Some(&route(canonical, 200)), "{form}");
+        assert_eq!(table.get(&form), Some(route(canonical, 200)), "{form}");
     }
     let stored: Vec<_> = table.routes().map(|(n, r)| (*n, r.nlri)).collect();
     assert_eq!(stored, vec![(canonical, canonical)]);
@@ -732,14 +732,17 @@ fn run_adj_ribs<A: IpAddress>(universe: Universe, ops: &[AdjOp]) -> Result<(), T
         prop_assert_eq!(inbound.len(), model.len());
         prop_assert_eq!(outbound.len(), model.len());
         for routes in [
-            inbound.routes().collect::<Vec<_>>(),
+            inbound
+                .routes()
+                .map(|(n, r)| (n, r.clone()))
+                .collect::<Vec<_>>(),
             outbound.routes().collect::<Vec<_>>(),
         ] {
             let mut seen = BTreeMap::new();
             for (nlri, r) in routes {
                 assert_canonical(*nlri);
                 prop_assert_eq!(*nlri, r.nlri);
-                seen.insert(dest(*nlri), lp_of(r));
+                seen.insert(dest(*nlri), lp_of(&r));
             }
             prop_assert_eq!(&seen, &model);
         }

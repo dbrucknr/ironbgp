@@ -5302,3 +5302,126 @@ would need.
   to about 0.8 ms of a full hold's 4,096 entries. Many subscribers would need a cheaper
   mark (one shared change log the subscribers read from); none is planned until a
   deployment has them.
+
+---
+
+## ADR-084 — An Adj-RIB-Out stores each prefix as its NLRI and a pointer to a shared attribute set
+
+**Date:** 2026-12-11
+**Status:** Accepted (issue #506, step 1). Step 2, the Loc-RIB, is separate.
+
+### Context
+
+A heap profile at 2.9M originated routes with one eBGP peer (#281) found the peer's
+Adj-RIB-Out the largest single cost: 356 MiB, 129 bytes a route. It stored every route by
+value, 88 bytes for IPv4 (96 for IPv6), in a table with spare capacity. Every route in
+that deployment carries one attribute set; the `AS_PATH` and the rare attributes were
+already shared (`Arc`), but the rest of the route was copied into every entry, and every
+further peer costs the same again.
+
+RFC 4271 §3.2 leaves the storage open:
+
+> c) Adj-RIBs-Out: The Adj-RIBs-Out stores information the local BGP speaker selected
+> for advertisement to its peers. The routing information stored in the Adj-RIBs-Out
+> will be carried in the local BGP speaker's UPDATE messages and advertised to its peers.
+>
+> Although the conceptual model distinguishes between Adj-RIBs-In, Loc-RIB, and
+> Adj-RIBs-Out, this neither implies nor requires that an implementation must maintain
+> three separate copies of the routing information. The choice of implementation (for
+> example, 3 copies of the information vs 1 copy with pointers) is not constrained by the
+> protocol.
+
+### Decision
+
+1. **What is stored.** Each entry of `AdjRibOut`'s table is the prefix's canonical NLRI
+   and an `Arc` to an attribute set: 16 bytes for IPv4, 32 for IPv6. A set is every field
+   of `Route` except the NLRI, attributes and local bookkeeping alike (`received_at`,
+   `peer_bgp_id`, `peer_type`, `staleness`), so a route read back equals, field for field,
+   the route stored. The split destructures `Route`, so a new field must be placed before
+   the crate compiles.
+2. **Sharing.** Each `AdjRibOut` interns its sets in a hash table of its own, a
+   `GrowingTable` like the routes' own table (ADR-071), so that no insert moves more than
+   a segment of sets when it grows: with as many distinct sets as routes, a plain
+   `hashbrown` table would rehash every set inside one insert, and the walk, which checks
+   its hold budget only between prefixes, could not yield during it. Two routes
+   share a set only when their sets are equal in every field (derived `Eq` and `Hash`;
+   `AsPath` gains `Hash`). A full table exported with one attribute set holds one set;
+   `received_at` is in the set, so originations spread over a few seconds hold one set per
+   second, still a handful.
+3. **Ownership and freeing.** The table counts the stored routes that use each set: one
+   more when a route is stored, one fewer when a route leaves by withdrawal, replacement or
+   iBGP split-horizon eviction. A set whose count reaches zero is removed at once. So the
+   sets held are exactly those some stored route uses, never more than the routes stored,
+   and nothing a peer sends can grow the table past its own Adj-RIB-Out. The counts are the
+   table's own, not the `Arc`'s strong count: a set's `Arc` never leaves the table (every
+   read returns a copy), and a cloned table keeps counts of its own. A replacement interns
+   the new set before releasing the old, so storing a route again over itself (the MRAI
+   hold-down restores what was sent, `daemon/route.rs`) keeps its set.
+4. **API.** `get` returns an owned `Route` (a copy of the set's fields and two reference
+   counts), `routes` yields `(&Nlri, Route)`, and `contains` answers presence without a
+   copy. `insert` and `withdraw` return the replaced or removed route as before.
+   `attribute_sets` reports how many sets are held.
+
+### What does not change
+
+- **Adj-RIB-Out semantics (RFC 4271 §3.2).** What is stored for a prefix, and read back,
+  is the route the export selected, every field equal. Only the storage changes.
+- **Phase 3 (§9.1.3).** "All routes in the Loc-RIB are processed into Adj-RIBs-Out
+  according to configured policy. This policy MAY exclude a route in the Loc-RIB from being
+  installed in a particular Adj-RIB-Out. [...] If a route in Loc-RIB is excluded from a
+  particular Adj-RIB-Out, the previously advertised route in that Adj-RIB-Out MUST be
+  withdrawn from service by means of an UPDATE message (see 9.2)." Export policy, the
+  verdict and the withdrawal of an excluded route are decided before `insert`, as before.
+  RFC 8212 adds to this section ("Routes SHALL NOT be added to an Adj-RIB-Out associated
+  with an EBGP peer if no explicit Export Policy has been applied"), which is also decided
+  before `insert`.
+- **Not resending the same route (§9.2).** "A BGP speaker SHOULD NOT advertise a given
+  feasible BGP route from its Adj-RIB-Out if it would produce an UPDATE message containing
+  the same BGP route as was previously advertised." The route `insert` returns as replaced
+  is the stored route exactly, and `Route::advertises_same` compares it as before.
+- **UPDATE packing.** The pump builds each UPDATE from route copies and groups prefixes by
+  their encoded attribute bytes (`GroupingV4`, `GroupingV6`), never by pointer, so which
+  routes share a set cannot change what is sent or how it is packed.
+- **MRAI (§9.2.1.1).** "Two UPDATE messages sent by a BGP speaker to a peer that advertise
+  feasible routes and/or withdrawal of unfeasible routes to some common set of
+  destinations MUST be separated by at least MinRouteAdvertisementIntervalTimer." The
+  per-prefix timestamps and the hold-down are outside the Adj-RIB-Out; the hold-down's
+  snapshot of what was sent is an owned copy, as `cloned()` gave before, and stored back
+  unchanged.
+
+RFC 4271's amendments were checked for these clauses: of the RFCs that update it, only
+RFC 8212 changes §9.1.3 (above); none changes §3.2 or §9.2's resend and MRAI rules.
+
+### Options considered
+
+- **Share sets across peers** (one interner for every Adj-RIB-Out, or with the Loc-RIB).
+  Saves one set per peer, a few hundred bytes; the per-peer table keeps ownership and
+  freeing local to one structure. Sharing with the Loc-RIB is step 2 of #506.
+- **Leave the never-encoded bookkeeping out of the set.** More sharing when routes differ
+  only in `received_at`, but `get` would no longer return the route stored, and tests and
+  readers (the export read-back, the GR tests) compare whole routes. Not worth it while
+  sets are few.
+- **Free by `Arc::strong_count`, or by a periodic sweep** (as ADR-025's interner). The
+  explicit count frees at the moment the last user goes, costs no sweep, and is not misled
+  by a clone of the table.
+
+### Consequences
+
+- At 2.9M routes with one attribute set, an Adj-RIB-Out costs about 24 bytes a route
+  (the entry and the table's spare capacity) instead of about 129: some 290 MiB less with
+  one peer, and the same for each further peer. `memory_per_prefix` holds it to 40 bytes
+  (IPv4) and 76 (IPv6) a prefix at one attribute set.
+- Every route distinct costs more than before: an entry, a set of 104 bytes with its
+  reference counts, and an entry in the interning table, about 150 bytes a route against
+  129. Exported tables are rarely like that: routes from one UPDATE share their
+  attributes and arrive in the same second.
+- `insert` hashes the set once and looks it up; `get` copies the set's fields. Both are
+  constant time. Measured at 2.9M originated routes and one FRR peer (#506): steady RSS
+  1,126 → 834 MiB, the Adj-RIB-Out 356 → 68 MiB in a heap profile, a second peer 380 →
+  96 MiB, and CPU time to send the table unchanged within the noise.
+- Tests: `routes_with_differing_attributes_stay_distinct` (one variant per field of
+  `Route`; control: a key that ignores the MED), `the_attribute_sets_shrink_with_the_routes`
+  (a model of inserts, replacements, withdrawals and split-horizon evictions; control: sets
+  never freed), `no_insert_moves_more_than_a_segment_of_sets` (16 segments of distinct
+  sets; control: the sets in one `hashbrown` table), `every_way_out_frees_the_set`, `storing_a_route_over_itself_keeps_its_set`,
+  `a_cloned_table_counts_its_own_routes`, and the budget in `memory_per_prefix`.

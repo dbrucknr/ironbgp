@@ -14,13 +14,16 @@
 //! is counted is the Loc-RIB's own state: the candidate map, each prefix's
 //! candidate list, and the ordered set of prefixes with a winner.
 //!
-//! An Adj-RIB-Out stores each route by value, keyed by the route's own NLRI.
-//! It used to be a map from NLRI to route, which held every prefix twice; it
-//! is checked against a map of that shape, filled with the same routes.
+//! An Adj-RIB-Out stores each prefix once, as the NLRI and a pointer to an
+//! attribute set shared by every route with equal attributes (ADR-084). It
+//! used to be a map from NLRI to route, which held every prefix twice, and
+//! then a table of routes by value; it is checked against both, filled with
+//! the same routes, which here share one attribute set.
 //!
 //! Negative controls: the old structure, a `RouteMap` of winners, measured
-//! the same way, exceeds the IPv6 budget tenfold; and an extra allocation per
-//! prefix made inside the window is counted.
+//! the same way, exceeds the IPv6 budget tenfold; routes stored by value
+//! exceed the Adj-RIB-Out's budget; and an extra allocation per prefix made
+//! inside the window is counted.
 
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
@@ -196,6 +199,15 @@ fn loc_rib_bytes_per_prefix_stay_within_budget() {
         "IPv4: Adj-RIB-Out {new:.1}, keyed map {old:.1}"
     );
 
+    // One attribute set (ADR-084): a prefix costs its entry, the NLRI and a
+    // pointer to the shared set, not a route. An entry is 16 bytes for IPv4
+    // and 32 for IPv6, plus a control byte, in a table between 1.14 and 2.3
+    // times its length (as above): at most 39 and 76 bytes a prefix. A route
+    // stored by value (88 bytes for IPv4) cannot meet either.
+    one_attribute_set_within("IPv4", &v4, 40.0);
+    one_attribute_set_within("IPv6 mix", &mix, 76.0);
+    one_attribute_set_within("IPv6 random", &random, 76.0);
+
     // Negative control: one more allocation per prefix, made while the
     // Loc-RIB is built, is counted.
     let plain = bytes_per_prefix(n, || loc_rib(&random));
@@ -208,4 +220,22 @@ fn loc_rib_bytes_per_prefix_stay_within_budget() {
         "plain {plain:.1}, padded {padded:.1}"
     );
     assert!(padded > BUDGET_V6);
+}
+
+/// An Adj-RIB-Out of `routes`, which share one attribute set, within
+/// `budget` bytes a prefix; and, as a negative control, the same routes
+/// stored by value beyond it.
+fn one_attribute_set_within<A: IpAddress>(name: &str, routes: &[Arc<Route<A>>], budget: f64) {
+    let n = routes.len();
+    let shared = bytes_per_prefix(n, || adj_rib_out(routes));
+    println!("Adj-RIB-Out, one attribute set, {name}: {shared:.1} bytes a prefix");
+    assert!(
+        shared <= budget,
+        "{name}: Adj-RIB-Out {shared:.1} bytes a prefix > {budget}"
+    );
+    let by_value = bytes_per_prefix(n, || old_adj_rib_out(routes));
+    assert!(
+        by_value > budget,
+        "{name}: routes by value measured {by_value:.1}; the count is not seeing them"
+    );
 }

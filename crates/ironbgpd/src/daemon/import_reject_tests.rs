@@ -282,7 +282,7 @@ fn rejected_replacement_promotes_other_peers_route_v4() {
         "B must receive C's path as a replacement at MRAI expiry, got {to_b:?}"
     );
     assert_eq!(
-        as_path_of(state.adj_ribs_out[&IpAddr::V4(PEER_B)].get(&n4())),
+        as_path_of(state.adj_ribs_out[&IpAddr::V4(PEER_B)].get(&n4()).as_ref()),
         Some(AsPath::from_sequence(vec![
             Asn::new(LOCAL_AS),
             Asn::new(AS_C),
