@@ -136,6 +136,7 @@ def render_extracts(pages):
     """Sections that the performance page includes. Links are rewritten for
     docs/src/performance/index.md, the page that includes them."""
     extracts = [
+        ("tools/ironbgp-stress/results/2026-12-11-remeasure.md", "Headline", "gen/extract/capacity-2026-12-11-headline.md"),
         ("tools/ironbgp-stress/results/2026-12-04-capacity-ipv4-ipv6.md", "Headline", "gen/extract/capacity-2026-12-04-headline.md"),
         ("tools/ironbgp-loadtest/HEADTOHEAD.md", "Results", "gen/extract/headtohead-results.md"),
         ("tools/ironbgp-loadtest/HEADTOHEAD.md", "Caveats", "gen/extract/headtohead-caveats.md"),
