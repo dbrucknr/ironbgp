@@ -3,7 +3,7 @@ name: Publish
 # Pushes an ironbgpd image to GHCR on every merge to main and on semver tags.
 #
 # Tags produced:
-#   ghcr.io/dbrucknr/ironbgp:latest        — every main push
+#   ghcr.io/dbrucknr/ironbgp:main          — every main push (type=ref,event=branch; not :latest)
 #   ghcr.io/dbrucknr/ironbgp:v1.2.3        — on tag v1.2.3
 #   ghcr.io/dbrucknr/ironbgp:v1.2          — on tag v1.2.3 (minor alias)
 #   ghcr.io/dbrucknr/ironbgp:sha-<short>   — every push (immutable reference)

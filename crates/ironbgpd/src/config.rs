@@ -1047,8 +1047,8 @@ pub struct PeerConfig {
     /// `CONFIG_TCP_MD5SIG`, a non-Linux build, or an IPv6 peer), the session
     /// does not connect unless `[daemon] tcp_md5_enforcement = "best-effort"`.
     ///
-    /// Currently applied to outbound connections only; inbound listener keys
-    /// are tracked in issue #66.
+    /// Applied to outbound connections and, for the peer's address, to the
+    /// BGP listening socket, so a connection the peer opens is protected too.
     ///
     /// ```toml
     /// [[peers]]

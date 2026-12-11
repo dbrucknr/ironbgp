@@ -8,7 +8,16 @@ clause. The documents in the repository stay authoritative; this book links to
 them, and the pages marked *rendered* are built from them each time the book is
 built.
 
-## Two ways in
+## Running ironbgp?
+
+**Start with the [Operator's guide](operator-guide.md).** One chapter takes a
+network engineer who has never seen ironbgp from an empty host to a running,
+monitored daemon announcing routes to a router: install, a complete annotated
+configuration, security, the systemd unit, verifying at the router, the API a
+controller uses, metrics and alerts, restarts and upgrades, troubleshooting,
+and the known limits.
+
+## Other ways in
 
 **New to ironbgp?** Take [Learn ironbgp: a guided
 course](learn/index.md). Eleven short chapters, each with exercises, lead from
@@ -29,7 +38,7 @@ networking background. Then read the [BGP chapter](bgp/index.md) and
 | A command | [Command cheat sheet](commands/index.md) |
 | The gRPC API | [Management API reference](gen/api.md) (rendered) and [worked examples](dev/api.md) |
 | RFC compliance, clause by clause | [RFC compliance](gen/rfc/index.md) (rendered) |
-| Configuration and operations | [Deploying ironbgp](deploy/index.md) |
+| Configuration and operations | [Operator's guide](operator-guide.md), then [Deploying ironbgp](deploy/index.md) |
 | Measured performance | [Performance and comparisons](performance/index.md) |
 | How the crates fit together | [How ironbgp works](how/index.md) |
 
