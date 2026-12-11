@@ -4,6 +4,8 @@
 //!
 //! Requires `protoc` on `PATH`, as the daemon's build does.
 
+#![forbid(unsafe_code)]
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let manifest = std::env::var("CARGO_MANIFEST_DIR")?;
     let out_dir = std::env::var("OUT_DIR")?;

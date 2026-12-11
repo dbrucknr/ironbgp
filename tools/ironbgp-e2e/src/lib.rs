@@ -28,6 +28,8 @@
 //! - `ironbgp-frr-test:latest`    — FRRRouting from `e2e/Dockerfile.frr`
 //! - `ironbgp-e2e:latest`         — ironbgpd from `e2e/Dockerfile.ironbgpd`
 
+#![forbid(unsafe_code)]
+
 use std::{
     io::Write as _,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},

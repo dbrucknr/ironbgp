@@ -38,6 +38,8 @@
 //! `--gobgp-image`; ironbgpd runs from `--ironbgpd-bin`. Linux only
 //! (host networking, `/proc`).
 
+#![forbid(unsafe_code)]
+
 use std::{
     collections::BTreeSet,
     fmt::Write as _,

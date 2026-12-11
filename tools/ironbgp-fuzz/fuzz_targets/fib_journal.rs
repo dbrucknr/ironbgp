@@ -1,4 +1,5 @@
 #![no_main]
+#![forbid(unsafe_code)]
 
 // The kernel route journal as a start finds it (issue #61): any bytes at the
 // journal's path, opened by the daemon's own `FibJournal::open`

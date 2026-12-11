@@ -15,6 +15,15 @@
 //! - [`send_queue`] — the bytes written to a TCP socket that the peer has not
 //!   acknowledged yet (`SIOCOUTQ`), on Linux.
 //! - [`fib`] — kernel FIB integration via Linux netlink (`RTM_NEWROUTE` / `RTM_DELROUTE`)
+//!
+//! # Unsafe code
+//!
+//! Every `unsafe` block carries a `// SAFETY:` comment saying why it is sound
+//! (`clippy::undocumented_unsafe_blocks`, denied below), and every size or
+//! length the kernel relies on is asserted at compile time beside the block.
+
+#![deny(unsafe_op_in_unsafe_fn)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 pub mod fib;
 pub mod min_ttl;

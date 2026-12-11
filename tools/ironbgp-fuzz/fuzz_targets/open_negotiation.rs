@@ -1,4 +1,5 @@
 #![no_main]
+#![forbid(unsafe_code)]
 
 // An OPEN from an untrusted peer, received by a session in OpenSent whose own
 // configuration the first input byte chooses, then the peer's KEEPALIVE.

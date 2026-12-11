@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 mod gobgp_bench;
 
 use std::{

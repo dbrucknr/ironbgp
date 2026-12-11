@@ -41,6 +41,8 @@ follow the RFC discipline in [AGENTS.md](AGENTS.md).
 | cargo-nextest | `cargo install cargo-nextest --locked` | Required for `just test`, `just msrv`, `just e2e` — see below |
 | Docker | [Docker Desktop](https://www.docker.com/products/docker-desktop/) | Required for `just e2e` and `just lint-linux` |
 | jq | `brew install jq` | Required for `just check-test-bins` (part of `just ci`) |
+| cargo-deny | `cargo install cargo-deny --version 0.22.3 --locked` | Required for `just deny` (CI's Supply chain job) |
+| cargo-semver-checks | `cargo install cargo-semver-checks --version 0.52.0 --locked` | Required for `just semver` (CI's Semver job) |
 
 ---
 
@@ -50,6 +52,8 @@ follow the RFC discipline in [AGENTS.md](AGENTS.md).
 just ci          # Run everything CI runs (except e2e): tests, lint, fmt, docs, MSRV
 just e2e         # Run the Docker-based end-to-end suite (requires Docker)
 just lint-linux  # Run clippy inside a Linux/amd64 container (see below)
+just deny        # After a dependency change: advisories, licences, sources (deny.toml)
+just semver      # After a change to ironbgp-client's or ironbgp-credentials' public API
 ```
 
 ### What `just ci` runs

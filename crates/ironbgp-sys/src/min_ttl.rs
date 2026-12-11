@@ -208,6 +208,19 @@ fn linux_option(family: IpFamily) -> (libc::c_int, libc::c_int) {
     }
 }
 
+/// The option length passed with an `int` option.
+///
+/// The kernel reads `IP_MINTTL` and `IPV6_MINHOPCOUNT` as a C `int`. For
+/// `IP_MINTTL`, a shorter length is not refused: `do_ip_setsockopt` reads one
+/// byte instead (`else if (optlen >= sizeof(char))`), so a wrong length would
+/// set a different minimum rather than fail. The value passed is a `c_int`,
+/// and this asserts at compile time that it is exactly the length given.
+#[cfg(target_os = "linux")]
+const INT_OPTLEN: libc::socklen_t = {
+    assert!(std::mem::size_of::<libc::c_int>() == 4);
+    4
+};
+
 #[cfg(target_os = "linux")]
 fn linux_setsockopt_int(
     socket: BorrowedFd<'_>,
@@ -216,19 +229,17 @@ fn linux_setsockopt_int(
     value: libc::c_int,
 ) -> io::Result<()> {
     use std::os::fd::AsRawFd;
-    // An int always fits in socklen_t.
-    #[allow(clippy::cast_possible_truncation)]
-    let len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-    // SAFETY: `socket` is a live descriptor for the duration of the borrow,
-    // and the option value is a fully initialised `int` of exactly `len`
-    // bytes.
+    // SAFETY: `socket` is a live descriptor for the duration of the borrow.
+    // The kernel reads at most `INT_OPTLEN` bytes from the pointer, which
+    // points at `value`, a fully initialised `c_int` of exactly that size
+    // (asserted at compile time with `INT_OPTLEN`).
     let ret = unsafe {
         libc::setsockopt(
             socket.as_raw_fd(),
             level,
             name,
             std::ptr::addr_of!(value).cast::<libc::c_void>(),
-            len,
+            INT_OPTLEN,
         )
     };
     if ret == 0 {
@@ -246,10 +257,12 @@ fn linux_getsockopt_int(
 ) -> io::Result<libc::c_int> {
     use std::os::fd::AsRawFd;
     let mut value: libc::c_int = 0;
-    #[allow(clippy::cast_possible_truncation)]
-    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-    // SAFETY: `socket` is live for the borrow; `value` and `len` are valid,
-    // writable, and `len` is the size of `value`.
+    let mut len = INT_OPTLEN;
+    // SAFETY: `socket` is live for the borrow. `value` and `len` are valid
+    // and writable for the call. The kernel writes at most `len` bytes
+    // through the value pointer, and `len` is the size of `value`
+    // (`INT_OPTLEN`); it writes a `socklen_t` through the length pointer,
+    // which points at one.
     let ret = unsafe {
         libc::getsockopt(
             socket.as_raw_fd(),

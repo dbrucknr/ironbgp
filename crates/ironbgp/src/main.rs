@@ -28,6 +28,8 @@
 //! The `--address` flag and `IRONBGP_ADDRESS` environment variable both
 //! accept a URI such as `http://127.0.0.1:50051` (the default).
 
+#![forbid(unsafe_code)]
+
 mod cli;
 mod client_trait;
 mod connection;

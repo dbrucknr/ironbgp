@@ -4,6 +4,8 @@
 //! See `lab/README.md` for the topology, how to run it and what each
 //! assertion means.
 
+#![forbid(unsafe_code)]
+
 pub mod ceos;
 pub mod evidence;
 pub mod exec;

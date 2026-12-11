@@ -485,5 +485,9 @@ assert_eq!(msg.announced, vec![nlri("10.0.0.0/8")]);
   actually changes (by comparing against what is in `AdjRibOut`). It is safe to call
   for any NLRI at any time without producing spurious wire messages.
 
-- **All `unsafe_code = "forbid"` workspace-wide.** Set at the workspace level in
-  `Cargo.toml`; no crate can opt out.
+- **`unsafe` lives in `ironbgp-sys` alone.** Every other crate root, and every
+  binary, fuzz target and build script, starts with `#![forbid(unsafe_code)]`,
+  in addition to `unsafe_code = "forbid"` in the manifests, so a manifest edit
+  cannot let `unsafe` in. `ironbgp-sys` denies `unsafe_op_in_unsafe_fn` and
+  `clippy::undocumented_unsafe_blocks`, and asserts at compile time every size
+  it passes to the kernel (ADR-085).

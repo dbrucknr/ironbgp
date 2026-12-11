@@ -3,6 +3,8 @@
 //! Requires `protoc` on `PATH`.  On macOS: `brew install protobuf`.
 //! On Debian/Ubuntu: `apt install -y protobuf-compiler`.
 
+#![forbid(unsafe_code)]
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let manifest = std::env::var("CARGO_MANIFEST_DIR")?;
     let out_dir = std::env::var("OUT_DIR")?;

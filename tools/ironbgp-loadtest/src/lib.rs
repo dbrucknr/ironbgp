@@ -12,6 +12,7 @@
 // Scenario and helper errors are human-readable strings shown straight to the
 // operator; there is no error taxonomy worth a `# Errors` section on each.
 #![allow(clippy::missing_errors_doc)]
+#![forbid(unsafe_code)]
 
 pub mod config;
 pub mod daemon;

@@ -2,6 +2,8 @@
 //! construction, shared by the `ironbgp-mrt` replay binary and the
 //! `ironbgp-loadtest` harness.
 
+#![forbid(unsafe_code)]
+
 use std::path::Path;
 
 pub mod expect;
