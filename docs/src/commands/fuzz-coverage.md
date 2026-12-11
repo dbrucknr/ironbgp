@@ -34,6 +34,27 @@ PATH="$(rustup which --toolchain nightly cargo | xargs dirname):$PATH" \
   tools/ironbgp-fuzz/artifacts/session_framing/crash-<hash>
 ```
 
+## Model checking (Kani)
+
+[Kani](https://model-checking.github.io/kani/) proves a property for every
+input in a harness's bounds, where a fuzz target or a proptest property tries
+a sample. The harnesses are behind `#[cfg(kani)]`, so no other build sees
+them: `crates/ironbgp-types/src/kani_proofs.rs` (prefix length, masking,
+containment, overlap) and `crates/ironbgp-session/src/message/update_proofs.rs`
+(IPv4 NLRI decode and encode, AS numbers at both widths, the attribute header).
+Why these, and their bounds: [ADR-086](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-086--small-wire-encodings-and-prefix-arithmetic-are-proved-with-kani).
+
+| Command | What it does / when |
+|---|---|
+| `cargo install --locked kani-verifier --version 0.68.0` then `cargo kani setup` | Once. Setup downloads Kani's own nightly toolchain and CBMC |
+| `just kani` | `cargo kani -p ironbgp-types -p ironbgp-session`: every harness, about 2 minutes. CI's Kani job runs the same |
+| `cargo kani -p ironbgp-session --harness ipv4_nlri` | The harnesses whose names contain `ipv4_nlri` |
+
+A failed proof prints the failing assertion and `VERIFICATION:- FAILED`;
+`cargo kani -Z concrete-playback --concrete-playback=print --harness <name>` prints the input that
+breaks it as a unit test. Each harness has `kani::cover!` checks that show its
+interesting cases are reachable, so a proof cannot pass by excluding them.
+
 ## Coverage
 
 `cargo install cargo-llvm-cov` once.

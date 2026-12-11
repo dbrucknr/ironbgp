@@ -2962,6 +2962,12 @@ mod tests {
     }
 }
 
+// Kani proofs of the NLRI, AS number and attribute header encodings
+// (`just kani`).
+#[cfg(kani)]
+#[path = "update_proofs.rs"]
+mod proofs;
+
 // ── RFC 7606 property tests ───────────────────────────────────────────────────
 
 #[cfg(test)]

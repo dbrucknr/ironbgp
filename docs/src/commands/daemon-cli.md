@@ -86,9 +86,11 @@ crates/ironbgpd/README.md. The schema is `proto/ironbgp/v1/management.proto`.
 ## Container image
 
 ```sh
-docker pull ghcr.io/dbrucknr/ironbgp:latest
+docker pull ghcr.io/dbrucknr/ironbgp:main
 ```
 
-Published on every push to `main` and on `v*.*.*` tags; a Compose example with
+Every push to `main` publishes `:main` and an immutable `:sha-<commit>`, not
+`:latest`; `v*.*.*` tags publish version tags
+([RELEASING.md](https://github.com/dbrucknr/ironbgp/blob/main/RELEASING.md)). A Compose example with
 GoBGP is in [Topologies](../topologies/index.md#ironbgpd-and-gobgp-in-docker-compose).
 Releases: [RELEASING.md](https://github.com/dbrucknr/ironbgp/blob/main/RELEASING.md).

@@ -4,6 +4,8 @@
 //!
 //! Exit status: 0 when the run (or every control) passed, 1 otherwise.
 
+#![forbid(unsafe_code)]
+
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 

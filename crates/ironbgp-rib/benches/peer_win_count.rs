@@ -7,6 +7,8 @@
 //! - `clone` — `LocRib::clone`, the deep copy `Arc::make_mut` performs on the
 //!   event loop when a reader holds the snapshot.
 
+#![forbid(unsafe_code)]
+
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 

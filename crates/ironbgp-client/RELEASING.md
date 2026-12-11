@@ -42,7 +42,9 @@ No version of `ironbgp-client` is on crates.io yet, so for the first release:
    ```
 
    `--release-type patch` makes it report every breaking change; without it, a
-   0.x minor bump skips the checks. It does not see changed field types,
+   0.x minor bump skips the checks. CI's Semver job runs the check without it on
+   every pull request, so a break made since the last release has already
+   bumped the version or failed there (ADR-085). It does not see changed field types,
    changed return types or changed behavior: compare the public API by hand
    as well.
 4. **Write the crate changelog**: a section in

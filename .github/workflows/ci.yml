@@ -33,7 +33,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install protoc and mold
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler mold
+        run: .github/scripts/apt-install.sh protobuf-compiler mold
       - uses: taiki-e/install-action@cargo-nextest
       # Cheap (cargo metadata + jq, no compilation) — catches a [[bin]] target
       # that Cargo treats as testable but isn't a real test harness before it
@@ -79,7 +79,7 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - name: Install protoc and mold
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler mold
+        run: .github/scripts/apt-install.sh protobuf-compiler mold
       # ironbgp-e2e is excluded here (matching the test/msrv jobs) since it
       # pulls in testcontainers for no benefit -- it's linted in the e2e job
       # instead, where the Docker/compile cost is already being paid.
@@ -91,6 +91,68 @@ jobs:
       # resolution only, no compilation.
       - name: Fuzz lockfile is current
         run: cargo metadata --locked --format-version 1 --manifest-path tools/ironbgp-fuzz/Cargo.toml > /dev/null
+
+  # ── Supply chain ────────────────────────────────────────────────────────────
+  # cargo-deny against deny.toml, for the workspace and for the fuzz crate's
+  # own lockfile: RustSec advisories (vulnerable, unsound, yanked and
+  # unmaintained crates), licences, sources, and duplicate versions as
+  # warnings (DECISIONS.md ADR-085). It reads the advisory database when it
+  # runs, so an advisory published today fails the next run of every branch
+  # until the lockfile is updated or deny.toml records why it does not apply.
+  # Dependency resolution only, no compilation. The binary is a pinned
+  # prebuilt release (install-action checks its checksum).
+  supply-chain:
+    name: Supply chain (cargo-deny)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.22.3
+      - run: cargo deny --locked check
+      - run: cargo deny --locked --manifest-path tools/ironbgp-fuzz/Cargo.toml check
+
+  # ── Semver ──────────────────────────────────────────────────────────────────
+  # The crates published on crates.io (ironbgp-client, ironbgp-credentials)
+  # against their latest published versions. A breaking change to either
+  # fails unless the same pull request bumps that crate's version to a
+  # breaking one (0.2 → 0.3), so a break is decided where it is made, not
+  # found at release time (ADR-085). Runs on every PR: about a minute with a
+  # warm cache. Add a crate to the list when it is first published.
+  semver:
+    name: Semver (published crates)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: semver
+      - name: Install protoc
+        run: .github/scripts/apt-install.sh protobuf-compiler
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-semver-checks@0.52.0
+      - run: cargo semver-checks -p ironbgp-client -p ironbgp-credentials
+
+  # ── Kani ────────────────────────────────────────────────────────────────────
+  # Model-checks the #[cfg(kani)] proofs in ironbgp-types and ironbgp-session
+  # over every input in their bounds: prefix length, masking, containment and
+  # overlap; IPv4 NLRI decoding and encoding; AS numbers at both widths; the
+  # attribute header's flags and length (DECISIONS.md ADR-086). About 2
+  # minutes of build and verification, plus installing Kani; the version is
+  # pinned. Same command as `just kani`.
+  kani:
+    name: Kani proofs
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: model-checking/kani-github-action@v1.1
+        with:
+          kani-version: '0.68.0'
+          args: -p ironbgp-types -p ironbgp-session
 
   # ── MSRV ────────────────────────────────────────────────────────────────────
   msrv:
@@ -107,7 +169,7 @@ jobs:
         with:
           key: msrv
       - name: Install protoc and mold
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler mold
+        run: .github/scripts/apt-install.sh protobuf-compiler mold
       - uses: taiki-e/install-action@cargo-nextest
       # ironbgp-e2e requires pre-built Docker images and runs in its own job.
       # nextest doesn't support doctests, so those run as a separate step.
@@ -126,7 +188,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.99.0
       - uses: Swatinem/rust-cache@v2
       - name: Install protoc
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+        run: .github/scripts/apt-install.sh protobuf-compiler
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
   # ── Book ────────────────────────────────────────────────────────────────────
@@ -188,7 +250,7 @@ jobs:
           key: e2e
 
       - name: Install protoc
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+        run: .github/scripts/apt-install.sh protobuf-compiler
 
       - uses: taiki-e/install-action@cargo-nextest
 
@@ -362,7 +424,7 @@ jobs:
       # script compiles the management proto, and the fuzz crate's own
       # build.rs compiles it for originated_store.
       - name: Install protoc
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+        run: .github/scripts/apt-install.sh protobuf-compiler
 
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --locked
@@ -404,7 +466,7 @@ jobs:
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@cargo-llvm-cov
       - name: Install protoc
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+        run: .github/scripts/apt-install.sh protobuf-compiler
       - name: Generate coverage report
         run: cargo llvm-cov --workspace --exclude ironbgp-e2e --exclude ironbgp-stress --exclude ironbgp-mrt --lcov --output-path lcov.info
       - name: Upload coverage to Codecov

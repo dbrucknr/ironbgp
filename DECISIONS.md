@@ -5425,3 +5425,148 @@ RFC 8212 changes §9.1.3 (above); none changes §3.2 or §9.2's resend and MRAI 
   never freed), `no_insert_moves_more_than_a_segment_of_sets` (16 segments of distinct
   sets; control: the sets in one `hashbrown` table), `every_way_out_frees_the_set`, `storing_a_route_over_itself_keeps_its_set`,
   `a_cloned_table_counts_its_own_routes`, and the budget in `memory_per_prefix`.
+
+---
+
+## ADR-085 — Dependencies are checked by cargo-deny, and published APIs by cargo-semver-checks, on every pull request
+
+**Date:** 2026-12-11
+**Status:** Accepted
+
+### Context
+
+The repository is public, two of its crates are on crates.io (`ironbgp-client` 0.2.0,
+`ironbgp-credentials` 0.1.0), and the daemon links some 300 third-party crates. Nothing
+checked them: the first `cargo deny check` found nine RustSec advisories and a yanked
+version in the workspace lockfile, among them an `h2` denial of service reachable through
+the daemon's gRPC server (RUSTSEC-2026-0258) and an unsound `tokio` constructor
+(RUSTSEC-2026-0386). A break in a published crate's API was found only if someone ran
+`cargo semver-checks` by hand at release (`crates/ironbgp-client/RELEASING.md`).
+
+`unsafe_code = "forbid"` was set in the manifests, but `ironbgp-sys` shows that a manifest
+can opt out, and the sizes `ironbgp-sys` passes to `setsockopt` and `ioctl` were asserted
+for `TCP_MD5SIG` only.
+
+### Decision
+
+- **`cargo-deny`** runs in CI's Supply chain job against `deny.toml`, for the workspace
+  and for the fuzz crate's own lockfile, with every feature and target:
+  - *Advisories.* Vulnerable, unsound, yanked and unmaintained crates fail. An advisory is
+    ignored only in `deny.toml`, with a reason and a condition for removing it. Two are
+    ignored: `paste` (RUSTSEC-2024-0436, a build-time proc-macro under
+    `netlink-packet-core`) and `astral-tokio-tar` (RUSTSEC-2026-0440, under
+    `testcontainers`, test harness only). Both are "unmaintained" notices with no fixed
+    release and no vulnerability.
+  - *Licences.* The allow-list is what the tree used on 2026-12-11, all permissive. A new
+    licence fails, and allowing it is an owner decision. NCSA is allowed for
+    `libfuzzer-sys` alone (the fuzz crate, which ships nowhere).
+  - *Sources.* crates.io only.
+  - *Bans.* Duplicate versions warn; wildcard requirements fail.
+
+  It reads the advisory database when it runs, so a new advisory fails every branch until
+  it is dealt with. That is the intent: an advisory is about code already on `main`.
+  cargo-deny covers cargo-audit's checks, so cargo-audit is not added.
+- **`cargo-semver-checks`** runs in CI's Semver job on every pull request, for the crates
+  on crates.io against their latest published versions. Without `--release-type`, it
+  reads the release type from the crate's version: unchanged or a patch bump must not
+  break anything, so a break fails until the same pull request bumps the crate to the
+  next breaking version (0.2 → 0.3). A crate joins the list when it is first published.
+- **Tool versions are pinned** (cargo-deny 0.22.3, cargo-semver-checks 0.52.0) and
+  installed as prebuilt binaries by `taiki-e/install-action`, which verifies checksums.
+  Bump them deliberately, as the toolchain is bumped.
+- **`unsafe`** is forbidden in source as well as in the manifests: every crate root,
+  binary, example, bench, fuzz target and build script outside `ironbgp-sys` starts with
+  `#![forbid(unsafe_code)]` (test files rely on the manifest lint). `ironbgp-sys` denies
+  `unsafe_op_in_unsafe_fn` and `clippy::undocumented_unsafe_blocks`, and every size it
+  passes to the kernel is a compile-time assertion: `TCP_MD5SIG`'s 216 bytes and the
+  `sockaddr_in` copied into it, and the 4-byte `int` that `IP_MINTTL`,
+  `IPV6_MINHOPCOUNT` and `SIOCOUTQ` read or write. `IP_MINTTL` is the reason the last
+  matters: `do_ip_setsockopt` accepts a shorter length and reads one byte, so a wrong
+  length would set a different minimum instead of failing.
+
+### Options considered
+
+- **Semver checks only on release paths** (a label, or the publish step). Cheaper, but a
+  break would be found at release, after the pull request that made it, by whoever
+  releases. The job takes about a minute; two small crates.
+- **cargo-audit as well, or instead.** It checks advisories only; cargo-deny reads the
+  same database and adds licences and sources.
+- **Advisories as a warning on pull requests.** Keeps unrelated pull requests green when
+  an advisory is published, but a warning on every run is soon ignored.
+
+### Consequences
+
+- A new RustSec advisory, a yanked crate or a new licence in the tree turns CI red on
+  every open branch until a pull request updates the lockfile or `deny.toml`.
+- A pull request that breaks `ironbgp-client`'s or `ironbgp-credentials`' public API
+  must bump that crate's version, which then is unreleased until the next release.
+- `cargo-semver-checks` sees removed and renamed items and changed signatures; it does not
+  see changed behaviour or every changed type. The crate's `RELEASING.md` still asks for a
+  review by hand.
+- Negative controls (PR description): removing `Prefix::address` from `ironbgp-client`
+  fails the Semver job; removing an `ignore` entry, a licence from the allow-list, or
+  updating nothing fails cargo-deny; changing an asserted size, an assertion's value or a
+  `// SAFETY:` comment in `ironbgp-sys` fails the build or clippy; an `unsafe` block in
+  `ironbgp-types` with its manifest lint set to `allow` still fails on the crate-root
+  `forbid`.
+
+---
+
+## ADR-086 — Small wire encodings and prefix arithmetic are proved with Kani
+
+**Date:** 2026-12-11
+**Status:** Accepted
+
+### Context
+
+Proptest and fuzzing try many inputs from a large space and pass if none of them fails.
+Some functions here have a space small enough to cover completely, where one wrong case
+is a real defect: a prefix length, a value length on one side of the one-octet limit, an
+AS number on one side of 65535. A sample can miss such a case: a mutant of
+`Nlri::contains` that is wrong only for `/1` prefixes passes all 1,365 tests of
+`ironbgp-types`, `ironbgp-session` and `ironbgp-rib`. Mutants that keep an NLRI's
+trailing bits on decode, or use the Extended Length bit only above 256 octets, pass all
+876 tests of `ironbgp-session`.
+
+### Decision
+
+Six [Kani](https://model-checking.github.io/kani/) harnesses, behind `#[cfg(kani)]`, prove
+these properties for every input in their bounds:
+
+- `ironbgp-types` (`src/kani_proofs.rs`): prefix length validation, masking, containment
+  and the default and host routes, for IPv4 and IPv6. Overlap for IPv4.
+- `ironbgp-session` (`src/message/update_proofs.rs`): IPv4 NLRI decoding and encoding
+  (RFC 4271 §4.3) over every buffer of up to six octets; AS numbers at both session widths,
+  `AS_TRANS` included (RFC 6793 §4.2.2); the attribute header's flags and length field
+  (RFC 4271 §4.3, §5) for every flags octet, at value lengths 0, 1, 255 and 256.
+
+Expected values are written in each harness from the RFC text or a plain integer netmask,
+never from the code under test. Each harness has `kani::cover!` checks that its
+interesting cases are reachable. Each harness also has a negative control: a mutant it
+fails on (TESTING.md, "Kani proofs").
+
+`just kani` and CI's Kani job run `cargo kani -p ironbgp-types -p ironbgp-session` with
+Kani pinned to 0.68.0. That takes about 2 minutes of build and verification, so the job
+runs on every pull request. `cfg(kani)` is declared in the workspace's `check-cfg`, so
+other builds don't warn about it.
+
+### Options considered
+
+- **More harnesses** (AS path reconstruction, RFC 7606 attribute classification, the
+  whole UPDATE decoder). Their inputs are sequences, so a proof would bound their length
+  and become a large sample, which is what proptest and fuzzing already do, but slower.
+- **IPv6 NLRI decoding and IPv6 overlap.** These are the same code as IPv4 at width 16.
+  The IPv6 masking proof covers the arithmetic the two share.
+- **Larger value lengths for the attribute header.** Lengths 0, 1, 255 and 256 are
+  either side of the only boundary the encoder has. Every length up to 65535 would make
+  the proof build a 64 KiB vector for no new branch.
+
+### Consequences
+
+- A change to these functions that breaks the property fails CI with the failing
+  assertion. `cargo kani -Z concrete-playback --concrete-playback=print --harness <name>` gives an input
+  that breaks it.
+- The proofs depend on `ipnetx`'s implementation as well as this project's. An
+  `ipnetx` update that changed its masking would fail them.
+- Kani builds with its own pinned nightly. Bumping Kani is a deliberate change, like
+  bumping the clippy toolchain.

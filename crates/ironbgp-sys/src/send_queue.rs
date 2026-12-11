@@ -45,10 +45,15 @@ pub fn unacknowledged_bytes(socket: BorrowedFd<'_>) -> io::Result<usize> {
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
+        // `tcp_ioctl` stores the count in a kernel `int`, which
+        // `sock_ioctl_out` copies to the pointer: four bytes. `value` must be
+        // at least that large.
+        const _: () = assert!(std::mem::size_of::<libc::c_int>() == 4);
         let mut value: libc::c_int = 0;
         // SAFETY: `socket` is a live descriptor for the duration of the
-        // borrow, and SIOCOUTQ writes exactly one `int` through the pointer,
-        // which points at a writable `int`.
+        // borrow, and SIOCOUTQ writes exactly one `int` (4 bytes, asserted
+        // above) through the pointer, which points at `value`, a writable
+        // `c_int`.
         let ret = unsafe { libc::ioctl(socket.as_raw_fd(), libc::TIOCOUTQ, &raw mut value) };
         if ret != 0 {
             return Err(io::Error::last_os_error());

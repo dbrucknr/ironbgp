@@ -1,0 +1,89 @@
+# cargo-deny policy for the workspace and for tools/ironbgp-fuzz, which has its
+# own Cargo.lock. CI runs `cargo deny check` against both manifests (the
+# `Supply chain` job in .github/workflows/ci.yml); `just deny` runs the same
+# locally. DECISIONS.md ADR-085 records why each section is set as it is.
+
+[graph]
+# Every target and every feature, so a dependency used only on macOS, only by
+# a test or only behind a feature (`test-util`) is checked too.
+all-features = true
+
+[output]
+feature-depth = 1
+
+# ── Advisories (RustSec) ─────────────────────────────────────────────────────
+# A vulnerability, an unsound crate, a yanked version, or an "unmaintained"
+# notice for a crate this tree reaches fails the check. A notice is ignored
+# only with an entry below that says why it does not apply, or what replaces
+# the crate and when.
+[advisories]
+db-urls = ["https://github.com/rustsec/advisory-db"]
+yanked = "deny"
+unmaintained = "all"
+ignore = [
+    # `paste` (a proc-macro, run at build time only) is unmaintained, with no
+    # replacement release: netlink-packet-core 0.8, which ironbgp-sys uses for
+    # the kernel FIB, depends on it, and so does its latest release. The notice
+    # reports no vulnerability. Revisit when netlink-packet-core drops it.
+    { id = "RUSTSEC-2024-0436", reason = "build-time proc-macro via netlink-packet-core; no maintained alternative upstream; no vulnerability reported" },
+    # `astral-tokio-tar` is unmaintained. Only testcontainers (latest, 0.28)
+    # uses it, and only tools/ironbgp-e2e uses testcontainers: it builds
+    # Docker contexts in the test harness and is in no shipped binary.
+    # Revisit when testcontainers moves off it.
+    { id = "RUSTSEC-2026-0440", reason = "test harness only (testcontainers in ironbgp-e2e); no replacement release; no vulnerability reported" },
+]
+
+# ── Licences ─────────────────────────────────────────────────────────────────
+# The allow-list is what the tree uses today (`cargo deny list -l license`,
+# 2026-12-11), all of it permissive. A crate that needs a licence not listed
+# fails the check, and adding one is an owner decision. No copyleft licence is
+# allowed: the one in the tree today, LGPL-2.1-or-later on `r-efi`, is one
+# choice of `MIT OR Apache-2.0 OR LGPL-2.1-or-later`, so the crate is used
+# under MIT or Apache-2.0.
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "ISC",
+    "MIT-0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.93
+# One list serves both lockfiles, and the fuzz crate's tree uses fewer
+# licences than the workspace's.
+unused-allowed-license = "allow"
+# The workspace's own crates are MIT (Cargo.toml) and are checked like any
+# other crate, published or not.
+private = { ignore = false }
+# libfuzzer-sys bundles LLVM's libFuzzer, under NCSA (a permissive,
+# BSD-style licence). Only the fuzz crate uses it, and it ships nowhere, so
+# NCSA is allowed for that crate alone rather than for the tree.
+exceptions = [
+    { crate = "libfuzzer-sys", allow = ["NCSA"] },
+]
+
+# ── Bans ─────────────────────────────────────────────────────────────────────
+# Two versions of one crate cost build time and binary size, not correctness,
+# so they warn rather than fail. Wildcard requirements fail, except on path
+# dependencies inside the workspace.
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+
+# ── Sources ──────────────────────────────────────────────────────────────────
+# crates.io only. A git or other-registry dependency fails until it is listed
+# here with a reason.
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

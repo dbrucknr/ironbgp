@@ -38,6 +38,8 @@
 //! Only IPv4 unicast is replayed; the IPv6 prefixes the dump holds are
 //! counted and reported as skipped.
 
+#![forbid(unsafe_code)]
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,

@@ -18,6 +18,8 @@
 //! actually RFC 8210-conformant than one that could share a latent bug with
 //! the code under test.
 
+#![forbid(unsafe_code)]
+
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 

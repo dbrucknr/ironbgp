@@ -8,6 +8,10 @@
 - [What ironbgp is for](overview/features.md)
 - [Glossary](glossary.md)
 
+# Run ironbgp
+
+- [Operator's guide: from nothing to a running daemon](operator-guide.md)
+
 # Learn ironbgp: a guided course
 
 - [Learn ironbgp: a guided course](learn/index.md)

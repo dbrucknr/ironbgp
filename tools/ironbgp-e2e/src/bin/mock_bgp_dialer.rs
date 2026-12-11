@@ -17,6 +17,8 @@
 //! connection — and therefore ironbgpd's accept path — is the only way
 //! the session can reach Established.
 
+#![forbid(unsafe_code)]
+
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 

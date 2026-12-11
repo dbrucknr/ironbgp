@@ -54,6 +54,18 @@ ci: check-test-bins check-codecov-paths test lint lint-e2e lint-linux fmt-check 
 fuzz-lockfile:
     cargo metadata --locked --format-version 1 --manifest-path tools/ironbgp-fuzz/Cargo.toml > /dev/null
 
+# Needs cargo-deny 0.22.3 (`cargo install cargo-deny --version 0.22.3 --locked`).
+# Policy in deny.toml; DECISIONS.md ADR-085.
+# CI's Supply chain job: advisories, licences, sources, duplicates
+deny:
+    cargo deny --locked check
+    cargo deny --locked --manifest-path tools/ironbgp-fuzz/Cargo.toml check
+
+# Needs cargo-semver-checks 0.52.0 and network access to crates.io.
+# CI's Semver job: published crates against their latest crates.io versions
+semver:
+    cargo semver-checks -p ironbgp-client -p ironbgp-credentials
+
 # Part of CI's End-to-end job. Compiles the e2e crate without running it, so
 # it needs no Docker.
 # CI's "Lint ironbgp-e2e" step
@@ -561,6 +573,15 @@ headtohead mrt_file='' *args: headtohead-images
 soak *args:
     cargo build --release -p ironbgpd -p ironbgp-loadtest
     ./target/release/soak {{args}}
+
+# ── Kani ──────────────────────────────────────────────────────────────────────
+
+# Needs Kani 0.68.0: `cargo install --locked kani-verifier --version 0.68.0`,
+# then `cargo kani setup` (downloads its own nightly toolchain and CBMC).
+# The proofs are behind #[cfg(kani)]; DECISIONS.md ADR-086. About 2 minutes.
+# Model-check the prefix, AS number and attribute header proofs (CI's Kani job)
+kani:
+    cargo kani -p ironbgp-types -p ironbgp-session
 
 # ── Fuzz ──────────────────────────────────────────────────────────────────────
 

@@ -1,4 +1,5 @@
 #![no_main]
+#![forbid(unsafe_code)]
 
 // A prefix in CIDR text from an untrusted management client: every prefix
 // field of the gRPC API (OriginateRoute, WithdrawRoute, GetBestRoute, ...) is

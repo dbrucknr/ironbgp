@@ -59,6 +59,8 @@
 //! precedent (the thing under test here is ironbgpd's daemon-level
 //! deferral logic, not `ironbgp-session`'s own codec).
 
+#![forbid(unsafe_code)]
+
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Duration;

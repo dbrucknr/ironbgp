@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let manifest = std::env::var("CARGO_MANIFEST_DIR")?;
     // GoBGP v4 protos import each other as "api/<name>.proto", so the include
