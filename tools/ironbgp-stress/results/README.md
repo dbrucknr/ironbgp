@@ -27,6 +27,11 @@ Runs so far:
   after #429, IPv4 and IPv6 at 1M and 3M routes, 1 BIRD receiver, 3
   interleaved runs, block latency measured on the wire; a pre-#429 baseline
   once per point.
+- [2026-12-11-remeasure.md](2026-12-11-remeasure.md): `main` at `c6866d0`
+  (after #504, #505, #507 and #510), repeating the 2026-12-04 one-receiver
+  matrix, 2026-12-02 matrix A at 1M and 3M, and 2.9M routes with 1 and 2
+  receivers; with the inbound head-to-head and a same-session comparison of
+  ironbgpd builds. Measured on threads 0–15 of a shared host.
 
 ## Adding a run
 

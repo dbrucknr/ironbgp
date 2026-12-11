@@ -94,6 +94,7 @@
   - [Synthetic stress test and allocator](performance/stress.md)
   - [Capacity data](gen/capacity.md)
   - [Recorded results](gen/results/index.md)
+    - [2026-12-11: re-measurement on current main](gen/results/2026-12-11-remeasure.md)
     - [2026-12-04: IPv4 and IPv6, 1M and 3M](gen/results/2026-12-04-capacity-ipv4-ipv6.md)
     - [2026-12-03: paced table walk](gen/results/2026-12-03-outbound-walk.md)
     - [2026-12-03: interned originated attributes](gen/results/2026-12-03-intern-originated-attrs.md)

@@ -5,9 +5,9 @@
 > receiving peer are ([Start here](../start/index.md)). Commands to rerun every
 > figure: [Benchmarks and harnesses](../commands/benchmarks.md).
 
-**In short.** On one machine, over loopback, to one receiving router, ironbgpd
-has been measured originating 1M and 3M IPv4 or IPv6 routes and sending them as
-a full table, while a controller blocked and unblocked single prefixes. Several
+**In short.** On one machine, over loopback, to one or two receiving routers,
+ironbgpd has been measured originating 1M to 3M IPv4 or IPv6 routes and sending
+them as a full table, while a controller blocked and unblocked single prefixes. Several
 things a production deployment depends on have **not** been measured yet; they
 are listed below, and nothing on this page should be read as covering them.
 
@@ -16,6 +16,17 @@ built, and each comes with its commit, machine, method and date. The tables
 below are copied by the build, not by hand.
 
 ## Measured
+
+### Re-measured on current `main` (2026-12-11)
+
+From [the 2026-12-11 report](../gen/results/2026-12-11-remeasure.md):
+`main` at `c6866d0`, the same harnesses, receivers and settings as the earlier
+reports, on the same machine, but confined to its 16 P-core threads on a host
+shared with other work. Each "before" is the latest published figure for the
+same scenario. That report also lists what got worse and what could not be
+compared.
+
+{{#include ../gen/extract/capacity-2026-12-11-headline.md}}
 
 ### Origination and sending a full table (2026-12-04)
 
@@ -47,9 +58,10 @@ ironbgpd builds with each other.
 
 ### Inbound against BIRD, FRR and GoBGP
 
-From [HEADTOHEAD.md](../gen/results/headtohead.md), measured 2026-12-02 on the
-same machine: the same full-table workload taken **in** from 1, 4 and 8 peers.
-It does not measure sending.
+From [HEADTOHEAD.md](../gen/results/headtohead.md), measured 2026-12-11 on the
+same machine (first measured 2026-12-02; those results are kept there): the
+same full-table workload taken **in** from 1, 4 and 8 peers. It does not
+measure sending.
 
 {{#include ../gen/extract/headtohead-results.md}}
 
@@ -68,7 +80,7 @@ figures above.
 | Not measured | Why it matters | Where it is tracked |
 |---|---|---|
 | **Sustained change rate.** Millions of individual changes per second, or any sustained rate above the cadence above | A controller that changes many prefixes continuously needs a per-change rate, not a bulk load time | A planned limits sweep; see [PRODUCTION_READINESS.md](https://github.com/dbrucknr/ironbgp/blob/main/PRODUCTION_READINESS.md) |
-| **More than one receiving peer at scale** | The 2026-12-04 runs used one receiver; the two-receiver rows in earlier runs predate the current outbound path | [capacity.csv](../gen/capacity.md) (`Receivers` column) |
+| **More than two receiving peers at scale** | Two receivers were measured at 1M, 2.9M and 3M on 2026-12-11; more were not, and receivers that drain at different speeds were not | [capacity.csv](../gen/capacity.md) (`Receivers` column) |
 | **Real router hardware** | The receiver was BIRD on the same host; the target router software may accept routes at a different pace. [`lab/xrd`](https://github.com/dbrucknr/ironbgp/blob/main/lab/xrd/README.md#results) measures Cisco XRd vRouter's control plane for anyone with an XRd licence (figures not published); on the release tested, routes sent during a full-table load reached its FIB only after the whole table | [#287](https://github.com/dbrucknr/ironbgp/issues/287) |
 | **Network delay and loss** | Loopback has none | The 2026-12-04 report's caveats |
 | **Soak** (hours to days) | The runs lasted about two minutes each | [#236](https://github.com/dbrucknr/ironbgp/issues/236), [#286](https://github.com/dbrucknr/ironbgp/issues/286); harness: `just soak` |

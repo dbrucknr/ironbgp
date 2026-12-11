@@ -1,10 +1,134 @@
 # Head-to-head: ironbgpd, BIRD, FRR and GoBGP on a real table
 
-Measured 2026-12-02 with `just headtohead` (`src/bin/headtohead.rs`). One
+Measured 2026-12-11 with `just headtohead` (`src/bin/headtohead.rs`), and
+first on 2026-12-02 ([earlier results](#earlier-results-2026-12-02)). One
 machine, inbound only: how fast each daemon takes in full tables from 1, 4 and
 8 eBGP peers, and what that costs in memory and CPU.
 
 ## Findings
+
+From the 2026-12-11 runs, ironbgpd at `c6866d0`:
+
+- **One peer: ironbgpd converges fastest.** 1.28 s for one collector peer's
+  full table against BIRD's 1.62 s, GoBGP's 3.17 s and FRR's 6.65 s.
+- **Four peers: GoBGP and ironbgpd are close.** 8.68 s and 9.16 s; BIRD
+  takes 11.4 s. GoBGP spends 87 s of CPU on it, ironbgpd 12.6 s.
+- **Eight peers: GoBGP converges fastest, by using many cores.** 19.7 s
+  against ironbgpd's 29.2 s and BIRD's 33.2 s, with 213 s of CPU and 7.1 GB of
+  memory. BIRD's runs spread widely (26.4–49.3 s); in the quieter of the two
+  sessions BIRD (26.6 s) and ironbgpd (27.2 s) were level.
+- **ironbgpd uses the least CPU at every size**: 1.4 s, 12.6 s and 36.9 s for
+  1, 4 and 8 peers, against BIRD's 1.9 / 15.3 / 45.0 s.
+- **BIRD 3 uses the least memory at four and eight peers** (843 MiB and
+  1.44 GB, against ironbgpd's 1.22 and 2.36 GB). At one peer the two are
+  level: 400 MiB for BIRD, 414 MiB for ironbgpd.
+- **ironbgpd takes routes in more slowly than it did on 2026-12-02 when
+  several peers send at once.** In a same-session comparison with the build
+  the earlier results used (`a42b6ba`, interleaved, 3 runs each), ironbgpd at
+  `c6866d0` needed 24 % more CPU at four peers (13.5 s against 10.9 s) and
+  23 % more at eight (36.1 s against 29.3 s), and converged 29 % and 27 %
+  later. One peer is unchanged (1.18 s against 1.11 s, overlapping ranges) and
+  uses 14 % less memory (406 MiB against 471). Two builds in between put the
+  increase in several steps rather than one change: see
+  [the 2026-12-11 report](../ironbgp-stress/results/2026-12-11-remeasure.md#inbound-head-to-head).
+  The cause is not identified.
+- **The other daemons' figures moved too, with no change to them.** The same
+  images ran on the same host, but with the measurement confined to 16
+  hardware threads and under more load from the host's other work (see
+  Caveats). Compare daemons within one date, not across dates.
+
+The comparison covers taking routes in. It does not measure advertising them.
+The `capacity` harness measures sending originated routes
+([`tools/ironbgp-stress/results/`](../ironbgp-stress/results/README.md)).
+
+## Results
+
+2026-12-11. Medians of 6 runs in two sessions of 3 (range in brackets);
+"Runs" counts the runs a median covers when one failed (see below). Every run
+started with the CPU cooled (see Method). "Converge" is from the first UPDATE
+written until a poll of the daemon's own table shows every peer's sentinel
+route. Memory is the BGP process's peak resident set (`VmHWM`); CPU is its
+user plus system time during the run.
+
+| Peers | Daemon | Converge | Peak RSS | CPU | Runs |
+|---|---|---|---|---|---|
+| 1 | **ironbgpd** `c6866d0` | **1.28 s** (1.14–1.45) | 414 MiB | **1.4 s** | 6 |
+| 1 | BIRD 3.4.1 | 1.62 s (1.40–1.91) | **400 MiB** | 1.9 s | 6 |
+| 1 | FRR 10.7.1, input-queue-limit 1000000 | 6.65 s (6.60–6.65) | 1,034 MiB | 6.9 s | 3 |
+| 1 | GoBGP 4.12.0 | 3.17 s (3.02–4.10) | 1,013 MiB | 17.9 s | 6 |
+| 4 | ironbgpd `c6866d0` | 9.16 s (8.63–12.14) | 1,220 MiB | **12.6 s** | 6 |
+| 4 | BIRD 3.4.1 | 11.36 s (10.22–21.22) | **843 MiB** | 15.3 s | 6 |
+| 4 | FRR 10.7.1, input-queue-limit 1000000 | 18.3 s (18.3–18.8) | 2,307 MiB | 18.4 s | 3 |
+| 4 | **GoBGP 4.12.0** | **8.68 s** (8.52–10.76) | 3,677 MiB | 87.2 s | 5 |
+| 8 | ironbgpd `c6866d0` | 29.2 s (26.2–34.1) | 2,360 MiB | **36.9 s** | 5 |
+| 8 | BIRD 3.4.1 | 33.2 s (26.4–49.3) | **1,444 MiB** | 45.0 s | 6 |
+| 8 | FRR 10.7.1, input-queue-limit 1000000 | 38.5 s (37.8–38.8) | 3,989 MiB | 38.8 s | 3 |
+| 8 | **GoBGP 4.12.0** | **19.7 s** (17.6–23.0) | 7,052 MiB | 213.1 s | 6 |
+
+FRR ran in one session of 3 runs, after the other two (1-minute load average
+2.8–4.7), with its input-queue limit raised. FRR at its defaults was not
+re-measured; on 2026-12-02 it took 35.6, 45.9 and 63.2 s
+([earlier results](HEADTOHEAD.md#results-2026-12-02)), held up by its read flow control.
+FRR's zebra peaked at 8 MiB in every run (BGP routes are not passed to it) and
+is not included.
+
+The two sessions differed in host load. The first ran with a 1-minute load
+average of 8–16 from other work on the host's other cores, the second at 4–8.
+Medians by session, first / second: ironbgpd 1.40 / 1.16 s, 9.98 / 8.98 s and
+34.1 / 27.2 s; BIRD 1.70 / 1.41 s, 12.23 / 10.37 s and 41.1 / 26.6 s; GoBGP
+3.36 / 3.06 s, 10.76 / 8.62 s and 21.3 / 19.3 s. Pooling both was decided
+before the second session ran.
+
+Two runs failed in the first session, both before the daemon started: the
+harness found the listening address still in use 15 s after the previous run
+(GoBGP at four peers, run 3, and ironbgpd at eight peers, run 1, the run after
+it). The harness's own check did its job; what held the port was not
+identified.
+
+**ironbgpd against its earlier build, same session.** The 2026-12-02 build
+(`a42b6ba`, with the harness of that commit, which differs from today's only
+in names) and `c6866d0`, interleaved, 3 runs each, ironbgpd only:
+
+| Peers | Build | Converge | Peak RSS | CPU |
+|---|---|---|---|---|
+| 1 | `a42b6ba` (2026-12-02) | 1.11 s (1.05–1.44) | 471 MiB | 1.2 s |
+| 1 | `c6866d0` (2026-12-11) | 1.18 s (1.10–1.27) | 406 MiB | 1.3 s |
+| 4 | `a42b6ba` | 7.73 s (7.52–11.79) | 1,218 MiB | 10.9 s |
+| 4 | `c6866d0` | 9.96 s (9.69–10.20) | 1,221 MiB | 13.5 s |
+| 8 | `a42b6ba` | 22.38 s (22.20–22.49) | 2,257 MiB | 29.3 s |
+| 8 | `c6866d0` | 28.43 s (25.05–28.54) | 2,364 MiB | 36.1 s |
+
+The `a42b6ba` build reproduces its published figures here (1.15 s, 8.09 s and
+22.1 s on 2026-12-02), so the host setting of this session did not slow
+ironbgpd; the newer build did.
+
+### Prefixes and best routes
+
+Peers send 1,097,777, 4,337,441 and 8,632,596 prefixes in total for 1, 4 and 8
+peers. The counts below were the same on 2026-12-02 and 2026-12-11. The
+daemons do not keep identical tables, because they apply different RFC rules
+to the same input. With one peer:
+
+| | Best routes, 1 peer | BLACKHOLE without agreement (4 routes) |
+|---|---|---|
+| ironbgpd | 1,097,774 | not accepted (RFC 7999 §3.3) |
+| BIRD 3.4.1 | 1,097,779 | accepted |
+| FRR 10.7.1 | 1,097,778 | accepted |
+| GoBGP 4.12.0 | 1,097,778 | accepted |
+
+Each count includes one sentinel per peer; BIRD's also includes the host's
+default route, which it learns from the kernel to resolve next hops. This
+peer's table has no `AS_SET` routes (which ironbgpd, BIRD and FRR withdraw,
+RFC 9774 §3); other peers' tables have a few. The differences are under
+0.01 % of the table and do not affect the timings materially.
+
+## Earlier results (2026-12-02)
+
+Measured 2026-12-02 with ironbgpd at `a42b6ba`, on the same machine with the
+harness unpinned (all 32 hardware threads) and the host otherwise idle. Kept
+for comparison; the [current results](#results) supersede them.
+
+### Findings (2026-12-02)
 
 - **One peer: ironbgpd converges fastest.** 1.15 s for one collector peer's
   full table against BIRD's 1.49 s, GoBGP's 3.01 s and FRR's 6.50 s (35.6 s at
@@ -37,7 +161,7 @@ When these runs were made ironbgpd could not send a full table to a peer
 re-run to compare outbound. The `capacity` harness measures sending originated
 routes ([`tools/ironbgp-stress/results/`](../ironbgp-stress/results/README.md)).
 
-## Results
+### Results (2026-12-02)
 
 Medians of 3 runs (range in brackets); every requested run completed, and
 every run started with the CPU cooled (see Method). "Converge" is from the
@@ -65,25 +189,6 @@ its user plus system time during the run.
 
 FRR's zebra peaked at 7–8 MiB in every run (BGP routes are not passed to it,
 see below) and is not included.
-
-### Prefixes and best routes
-
-Peers send 1,097,777, 4,337,441 and 8,632,596 prefixes in total for 1, 4 and 8
-peers. The daemons do not keep identical tables, because they apply different
-RFC rules to the same input. With one peer:
-
-| | Best routes, 1 peer | BLACKHOLE without agreement (4 routes) |
-|---|---|---|
-| ironbgpd | 1,097,774 | not accepted (RFC 7999 §3.3) |
-| BIRD 3.4.1 | 1,097,779 | accepted |
-| FRR 10.7.1 | 1,097,778 | accepted |
-| GoBGP 4.12.0 | 1,097,778 | accepted |
-
-Each count includes one sentinel per peer; BIRD's also includes the host's
-default route, which it learns from the kernel to resolve next hops. This
-peer's table has no `AS_SET` routes (which ironbgpd, BIRD and FRR withdraw,
-RFC 9774 §3); other peers' tables have a few. The differences are under
-0.01 % of the table and do not affect the timings materially.
 
 ## Method
 
@@ -152,13 +257,26 @@ each case (`bird`, `bgpd`, `gobgpd`, `ironbgpd`), so the container adds
 nothing to them. The process is the one the run started — the spawned
 ironbgpd, or the named process descended from the run's container — never a
 same-named process elsewhere on the host. ironbgpd is this repository at
-`a42b6ba` (release build, jemalloc).
+`c6866d0` for the 2026-12-11 results and `a42b6ba` for the 2026-12-02 ones
+(release build, jemalloc, rustc 1.99.0).
+
+**Placement (2026-12-11).** The host is shared with other work, which runs on
+hardware threads 16–31 (the E-cores). The harness, ironbgpd and every
+container were confined to threads 0–15 (the eight P-cores with their
+hyperthreads): the harness and ironbgpd with `taskset -c 0-15`, the containers
+with `docker run --cpuset-cpus=0-15`, added by a wrapper on `PATH`, so the
+harness itself was unchanged. Each session held the lab's benchmark lock, so
+no other measurement overlapped it. The 2026-12-02 runs used all 32 threads
+on an otherwise idle host.
 
 **Versions.** The current releases on 2026-12-01: BIRD 3.4.1 built from the
 release tarball (`headtohead/Dockerfile.bird`, default options), FRR 10.7.1
 from FRR's own image `quay.io/frrouting/frr:10.7.1`, GoBGP 4.12.0 release
 binary (`tools/ironbgp-e2e/Dockerfile` with `GOBGP_VERSION=4.12.0`). The e2e
-suite's images are older Debian packages and were not used.
+suite's images are older Debian packages and were not used. The same versions
+ran on 2026-12-11; the BIRD and GoBGP images were rebuilt from the same
+Dockerfiles that day (image IDs `7b360ba902fa` and `34e6ed8c7f8b`), and FRR's
+image is the same (`e995beaa50fd`).
 
 ## Caveats
 
@@ -168,12 +286,22 @@ suite's images are older Debian packages and were not used.
   that are slower to take routes in may be faster at other work (outbound
   dumps, FIB programming, policy).
 - ironbgpd's event loop runs on one core; BIRD 3 and GoBGP spread work
-  across threads (GoBGP averaged about 15 cores at eight peers). On a machine
+  across threads (GoBGP averaged about 11 of the 16 threads it was given at
+  eight peers on 2026-12-11, and about 15 of 32 on 2026-12-02). On a machine
   with fewer cores, GoBGP's lead at eight peers would shrink.
+- **The two dates are not measured alike.** On 2026-12-11 the daemons had 16
+  hardware threads, not 32, and the host carried other work on its remaining
+  cores (1-minute load average 2.8–16 during the runs, against an idle host on
+  2026-12-02). That other work shares the CPU's power budget, caches and
+  memory bandwidth. BIRD and GoBGP did not change between the dates, yet their
+  medians moved by up to a few seconds and their ranges widened, most at
+  eight peers. ironbgpd's own comparison is made within one session for this
+  reason (above).
 - The CPU ran at its `performance` setting. Under a power-saving or balanced
   profile ironbgpd is much slower (above, and issue #357); BIRD is not, and
   GoBGP less so (4.05 s against 3.01 s at one peer). On such a machine the
-  one-peer ranking changes: BIRD 1.41 s, ironbgpd 2.81 s.
+  one-peer ranking changes: BIRD 1.41 s, ironbgpd 2.81 s. These figures are
+  from 2026-12-02 and were not re-measured.
 - FRR's default result is real out-of-the-box behaviour, but the stall is in
   its read flow control, not its route processing; the tuned rows show the
   latter. Other FRR settings were not explored.

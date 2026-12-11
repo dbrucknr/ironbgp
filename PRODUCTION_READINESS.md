@@ -174,6 +174,22 @@ What is shown, with peer-observed checks:
   Not covered: real network delay, the target router (#287), more than one
   receiver, and duration (#236, #286). A steady-state unblock can still take
   up to about 150 ms, cause not identified.
+- re-measured on `main` at `c6866d0`, after #504, #505, #507 and #510
+  ([results](tools/ironbgp-stress/results/2026-12-11-remeasure.md)): the same
+  matrix and method, on 16 threads of a host shared with other work, 3 runs
+  per point. At 3M with one receiver:
+  - steady RSS 853 MiB (IPv4) and 1,080 MiB (IPv6);
+  - originate → End-of-RIB 6.7 s (IPv4) and 7.1 s (IPv6);
+  - a block made during a full send reached the wire in 268 ms (IPv4) and
+    182 ms (IPv6) at p99; in steady state in under 1 ms (p99). Both targets
+    were met in every run, but the median during a full send rose (IPv4 3M
+    67 → 83 ms), on a busier host.
+
+  With two receivers, a 3M table reached both in 6.3 s, at 941 MiB, and a
+  second receiver cost 85 MiB at 2.9M. Taking routes in from 4 and 8 peers
+  costs 23–24 % more CPU than on 2026-12-02 (cause not identified). One
+  receiver reset its session during an IPv6 3M dump without a NOTIFICATION
+  (1 run of 12, cause not identified).
 - by [`lab/xrd`](lab/xrd/README.md#results) (#287), against Cisco XRd vRouter
   in a container, control plane only (no data port), release build. The
   figures are not published; the lab reproduces them for anyone with an XRd
