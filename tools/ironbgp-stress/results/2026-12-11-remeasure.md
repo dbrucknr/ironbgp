@@ -39,7 +39,7 @@ Before is the latest published figure for the same scenario; after is
 | 2 receivers, IPv4, 3M | Table sent to both | failed (2026-12-02, #281) | **6.34 s** [6.04–6.64] |
 | 2 receivers, IPv4, 3M | RSS after the dump | 2,705 MiB (2026-12-03) | **941 MiB** [941–941] |
 | 2.9M, 1 receiver | RSS after the dump | no earlier row | 838 MiB [832–841] |
-| 2.9M, 2 receivers | RSS after the dump | no earlier row | 923 MiB [922–927]: the second receiver costs 85 MiB |
+| 2.9M, 2 receivers | RSS after the dump | no earlier row | 923 MiB [922–927]; the second receiver costs 85 MiB |
 | Inbound, 8 peers (same session) | ironbgpd CPU | 29.3 s (`a42b6ba`) | **36.1 s** [32.4–36.3], 23 % more |
 | Inbound, 8 peers (same session) | ironbgpd converge | 22.4 s (`a42b6ba`) | 28.4 s [25.1–28.5] |
 
