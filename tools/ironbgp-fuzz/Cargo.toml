@@ -14,8 +14,24 @@ ironbgp-types   = { path = "../../crates/ironbgp-types" }
 ironbgp-rpki    = { path = "../../crates/ironbgp-rpki", features = ["test-util"] }
 ironbgp-bmp     = { path = "../../crates/ironbgp-bmp" }
 ironbgp-client  = { path = "../../crates/ironbgp-client" }
+ironbgp-sys     = { path = "../../crates/ironbgp-sys" }
 bytes              = "1"
 tokio-util         = { version = "0.7", features = ["codec"] }
+
+# Daemon modules compiled by path (`originated_store`, `fib_journal`): what
+# they and the generated management types use. ironbgpd is a binary crate, so
+# it cannot be a dependency; see build.rs.
+crc32fast          = "1"
+libc               = "0.2"
+prost              = "0.14"
+prost-types        = "0.14"
+tokio              = { version = "1", features = ["sync", "rt"] }
+tonic              = "0.14"
+tonic-prost        = "0.14"
+tracing            = "0.1"
+
+[build-dependencies]
+tonic-prost-build  = "0.14"
 
 # session codec targets
 [[bin]]
@@ -48,6 +64,41 @@ doc = false
 [[bin]]
 name = "client_convert"
 path = "fuzz_targets/client_convert.rs"
+test = false
+doc = false
+
+# UPDATE decoding and RFC 7606 recovery, judged by an independent oracle
+[[bin]]
+name = "update_rfc7606"
+path = "fuzz_targets/update_rfc7606.rs"
+test = false
+doc = false
+
+# OPEN decoding and the session's verdict on it (RFC 4271, 6286, 6793, 7607)
+[[bin]]
+name = "open_negotiation"
+path = "fuzz_targets/open_negotiation.rs"
+test = false
+doc = false
+
+# The originated-route store as a start reads it (ADR-073, #501)
+[[bin]]
+name = "originated_store"
+path = "fuzz_targets/originated_store.rs"
+test = false
+doc = false
+
+# The kernel route journal as a start reads it (issue #61)
+[[bin]]
+name = "fib_journal"
+path = "fuzz_targets/fib_journal.rs"
+test = false
+doc = false
+
+# CIDR text from management clients, as every gRPC prefix field reads it
+[[bin]]
+name = "prefix_text"
+path = "fuzz_targets/prefix_text.rs"
 test = false
 doc = false
 

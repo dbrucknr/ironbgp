@@ -201,6 +201,9 @@ const FLAG_OPTIONAL: u8 = 0x80;
 const FLAG_TRANSITIVE: u8 = 0x40;
 const FLAG_PARTIAL: u8 = 0x20;
 const FLAG_EXT_LEN: u8 = 0x10;
+/// RFC 4271 §4.3: "The lower-order four bits of the Attribute Flags octet
+/// are unused. They MUST be zero when sent and MUST be ignored when received."
+const FLAGS_UNUSED: u8 = 0x0f;
 
 // Well-known mandatory (non-optional, transitive)
 const FLAGS_WKM: u8 = FLAG_TRANSITIVE;
@@ -1171,8 +1174,21 @@ fn append_missing_as4_attributes(out: &mut Writer, attrs: &[PathAttribute]) {
 /// Write one complete path attribute (flags + type + length + value) into `w`.
 fn encode_one_path_attr(w: &mut Writer, attr: &PathAttribute, asn_width: AsnWidth) {
     let (flags, type_code, value) = encode_attr_value(attr, asn_width);
+    // The flags written describe what is written (RFC 4271 §4.3), never what
+    // an unrecognised attribute was received with. The Extended Length bit
+    // says how wide the length field written next is: a peer may set it on a
+    // short value, and copying it over a one-octet length corrupts the
+    // attribute list for the receiver (RFC 7606 §4). "The lower-order four
+    // bits ... MUST be zero when sent", and "for optional non-transitive
+    // attributes, the Partial bit MUST be set to 0".
     let ext_len = value.len() > 255;
-    let flags = if ext_len { flags | FLAG_EXT_LEN } else { flags };
+    let mut flags = flags & !(FLAG_EXT_LEN | FLAGS_UNUSED);
+    if ext_len {
+        flags |= FLAG_EXT_LEN;
+    }
+    if flags & FLAGS_OT != FLAGS_OT {
+        flags &= !FLAG_PARTIAL;
+    }
     w.put_u8(flags);
     w.put_u8(type_code);
     if ext_len {

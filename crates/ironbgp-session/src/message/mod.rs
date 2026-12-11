@@ -5,6 +5,8 @@ mod asn_width;
 #[cfg(test)]
 mod asn_width_tests;
 mod attr_frame;
+#[cfg(test)]
+mod attribute_flags_encode_tests;
 mod decode_failure;
 mod error;
 mod header;

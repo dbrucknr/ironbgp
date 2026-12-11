@@ -21,7 +21,8 @@ pub enum Role {
     Provider = 0,
     /// We operate a route server (typically at an IXP).
     RouteServer = 1,
-    /// The peer is a route server client of ours.
+    /// We are a route server client: the peer is the route server (RFC 9234
+    /// §4.1, Table 1 names each role "for the local AS").
     RsClient = 2,
     /// The peer provides transit to us.
     Customer = 3,

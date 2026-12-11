@@ -5,7 +5,9 @@
 `cargo fuzz` needs a nightly toolchain (`rustup toolchain install nightly`) and
 `cargo install cargo-fuzz --locked`. The fuzz crate is `tools/ironbgp-fuzz/`, a
 separate workspace; its targets are `session_framing`, `session_message`,
-`rtr_pdu`, `bmp_stream` and `client_convert`. The `Justfile` puts the nightly
+`update_rfc7606`, `open_negotiation`, `rtr_pdu`, `bmp_stream`,
+`client_convert`, `prefix_text`, `originated_store` and `fib_journal` (what
+each checks: [TESTING.md, Targets](https://github.com/dbrucknr/ironbgp/blob/main/TESTING.md#targets)). The `Justfile` puts the nightly
 `cargo` first on `PATH`, which is the only way to make `cargo-fuzz` use it on a
 Homebrew install ([TESTING.md, Fuzz testing](https://github.com/dbrucknr/ironbgp/blob/main/TESTING.md#fuzz-testing)).
 
@@ -19,8 +21,8 @@ Homebrew install ([TESTING.md, Fuzz testing](https://github.com/dbrucknr/ironbgp
 | `cargo fuzz list --fuzz-dir tools/ironbgp-fuzz` | List the targets |
 | `cargo metadata --locked --format-version 1 --manifest-path tools/ironbgp-fuzz/Cargo.toml > /dev/null` | The Lint job's check that the fuzz lockfile is current |
 
-`bmp_stream` and `client_convert` have no long-running recipe; run them the way
-`fuzz-smoke` does, without `-max_total_time`. A crash input lands under
+`bmp_stream`, `client_convert` and the five newer targets have no
+long-running recipe; run them the way `fuzz-smoke` does, without `-max_total_time`. A crash input lands under
 `tools/ironbgp-fuzz/artifacts/<target>/`; CI uploads that directory as the
 `fuzz-crashes` artifact when the job fails. To reproduce one, give the file to
 `cargo fuzz run` with the nightly `cargo` first on `PATH` (the `fuzz-*`
