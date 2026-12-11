@@ -254,7 +254,8 @@ impl<A: IpAddress> AdjRibOut<A> {
     /// set loses a user, and is freed if that was the last.
     fn release(&mut self, stored: Stored<A>) -> Route<A> {
         let route = stored.route();
-        self.sets.release(&stored.attrs);
+        let Stored { attrs, .. } = stored;
+        self.sets.release(&attrs);
         route
     }
 
@@ -956,6 +957,9 @@ mod tests {
         route
     }
 
+    /// A change to one field of a route.
+    type Change = fn(&mut Route<Ipv4Addr>);
+
     /// One variant of [`base_route`] per field of [`Route`] but the NLRI,
     /// each differing from it in that field alone. The destructuring makes a
     /// new field of `Route` a compile error here until it has a variant.
@@ -973,7 +977,6 @@ mod tests {
             rare: _,
             staleness: _,
         } = base_route(prefix);
-        type Change = fn(&mut Route<Ipv4Addr>);
         let changes: [(&str, Change); 11] = [
             ("origin", |r| r.origin = Origin::Incomplete),
             ("as_path", |r| {
