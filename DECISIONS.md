@@ -5339,7 +5339,11 @@ RFC 4271 §3.2 leaves the storage open:
    `peer_bgp_id`, `peer_type`, `staleness`), so a route read back equals, field for field,
    the route stored. The split destructures `Route`, so a new field must be placed before
    the crate compiles.
-2. **Sharing.** Each `AdjRibOut` interns its sets in a hash table of its own. Two routes
+2. **Sharing.** Each `AdjRibOut` interns its sets in a hash table of its own, a
+   `GrowingTable` like the routes' own table (ADR-071), so that no insert moves more than
+   a segment of sets when it grows: with as many distinct sets as routes, a plain
+   `hashbrown` table would rehash every set inside one insert, and the walk, which checks
+   its hold budget only between prefixes, could not yield during it. Two routes
    share a set only when their sets are equal in every field (derived `Eq` and `Hash`;
    `AsPath` gains `Hash`). A full table exported with one attribute set holds one set;
    `received_at` is in the set, so originations spread over a few seconds hold one set per
@@ -5418,5 +5422,6 @@ RFC 8212 changes §9.1.3 (above); none changes §3.2 or §9.2's resend and MRAI 
 - Tests: `routes_with_differing_attributes_stay_distinct` (one variant per field of
   `Route`; control: a key that ignores the MED), `the_attribute_sets_shrink_with_the_routes`
   (a model of inserts, replacements, withdrawals and split-horizon evictions; control: sets
-  never freed), `every_way_out_frees_the_set`, `storing_a_route_over_itself_keeps_its_set`,
+  never freed), `no_insert_moves_more_than_a_segment_of_sets` (16 segments of distinct
+  sets; control: the sets in one `hashbrown` table), `every_way_out_frees_the_set`, `storing_a_route_over_itself_keeps_its_set`,
   `a_cloned_table_counts_its_own_routes`, and the budget in `memory_per_prefix`.

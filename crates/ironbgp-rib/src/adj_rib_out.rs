@@ -1,6 +1,5 @@
 use std::{net::Ipv4Addr, sync::Arc};
 
-use hashbrown::HashTable;
 use ipnetx::interfaces::IpAddress;
 use ironbgp_types::{AsPath, AsPathSegment, LocalPref, Med, NextHop, Nlri, Origin, PeerType};
 
@@ -454,12 +453,33 @@ struct Set {
 /// uses. The counts are the table's own, not the `Arc`'s: a set's `Arc`
 /// never leaves the table (a route read out is a copy of its fields), and a
 /// cloned table keeps its own counts.
-#[derive(Clone, Default)]
+///
+/// A [`GrowingTable`], like the routes' own table, so that no insert moves
+/// more than a segment of sets when the table grows (ADR-071): a table with
+/// as many sets as routes costs a lock hold no more than one with one set.
+#[derive(Clone)]
 struct AttrSets {
-    sets: HashTable<Set>,
+    sets: GrowingTable<Set>,
     /// Non-cryptographic: a peer can choose attributes but not see the seed,
     /// and a set's cost is bounded by the routes that use it.
     hasher: ahash::RandomState,
+}
+
+impl Default for AttrSets {
+    fn default() -> Self {
+        #[cfg(test)]
+        let sets = if active(Mutant::AttrSetsInOneTable) {
+            GrowingTable::one_table()
+        } else {
+            GrowingTable::new()
+        };
+        #[cfg(not(test))]
+        let sets = GrowingTable::new();
+        Self {
+            sets,
+            hasher: ahash::RandomState::new(),
+        }
+    }
 }
 
 impl AttrSets {
@@ -482,7 +502,7 @@ impl AttrSets {
             return Arc::clone(&set.shared);
         }
         let shared = Arc::new(Shared { attrs, hash });
-        self.sets.insert_unique(
+        self.sets.insert_new(
             hash,
             Set {
                 shared: Arc::clone(&shared),
@@ -496,19 +516,20 @@ impl AttrSets {
     /// Counts `shared` as used by one route fewer, and frees it if no stored
     /// route uses it now.
     fn release(&mut self, shared: &Arc<Shared>) {
-        let found = self
-            .sets
-            .find_entry(shared.hash, |set| Arc::ptr_eq(&set.shared, shared));
+        let is_it = |set: &Set| Arc::ptr_eq(&set.shared, shared);
+        let found = self.sets.find_mut(shared.hash, is_it);
         // Every stored route's set was interned and is held until its last
         // user is released.
-        debug_assert!(found.is_ok(), "a stored route's attribute set is not held");
-        let Ok(mut entry) = found else {
+        debug_assert!(
+            found.is_some(),
+            "a stored route's attribute set is not held"
+        );
+        let Some(set) = found else {
             return;
         };
-        let set = entry.get_mut();
         set.users -= 1;
         if set.users == 0 && !active(Mutant::AttrSetsNeverFreed) {
-            entry.remove();
+            self.sets.remove(shared.hash, is_it);
         }
     }
 }
@@ -1281,6 +1302,52 @@ mod tests {
         rib.withdraw(&nlri("10.0.0.0/8"));
         rib.withdraw(&nlri("10.1.0.0/16"));
         assert_eq!(rib.attribute_sets(), 0);
+    }
+
+    /// Fills a table with `n` routes whose attribute sets all differ (each
+    /// its own MED), the worst case for the set table, and returns the most
+    /// entries one `insert` moved, over both of the table's growing tables
+    /// (ADR-071's count, `growing::moved`).
+    fn most_moved_by_one_insert(n: usize) -> usize {
+        use crate::growing::moved;
+        let mut rib: AdjRibOut<Ipv4Addr> = AdjRibOut::new(ebgp_peer(), PeerType::External);
+        let _ = moved::take_most();
+        for i in 0..u32::try_from(n).unwrap() {
+            let mut route = base_route("10.0.0.0/8");
+            route.nlri = Nlri::new(Ipv4Addr::from(0x0a00_0000 + i), 32).unwrap();
+            route.med = Some(Med::new(i));
+            moved::begin();
+            rib.insert(route);
+        }
+        assert_eq!(rib.attribute_sets(), n);
+        moved::take_most()
+    }
+
+    /// Distinct sets: 16 segments of them.
+    const MANY_SETS: usize = 16 * crate::growing::SEGMENT_ENTRIES;
+
+    /// The set table grows a segment at a time, as the routes' table does
+    /// (ADR-071, ADR-084): with as many distinct sets as routes, no insert
+    /// moves more than a segment of each, whatever the size of the table.
+    #[test]
+    fn no_insert_moves_more_than_a_segment_of_sets() {
+        let most = most_moved_by_one_insert(MANY_SETS);
+        assert!(
+            most <= 2 * crate::growing::SEGMENT_ENTRIES,
+            "one insert moved {most} entries"
+        );
+    }
+
+    /// Negative control: the sets in one `hashbrown` table, which moves every
+    /// set when it grows, and the check above sees it.
+    #[test]
+    fn sets_in_one_table_are_caught() {
+        let _m = activate(Mutant::AttrSetsInOneTable);
+        let most = most_moved_by_one_insert(MANY_SETS);
+        assert!(
+            most > 2 * crate::growing::SEGMENT_ENTRIES,
+            "one insert moved only {most} entries"
+        );
     }
 
     // ── RFC 5065: ConfedMember is neither Internal nor External ──────────────

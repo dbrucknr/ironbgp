@@ -31,6 +31,9 @@ pub(crate) enum Mutant {
     /// An Adj-RIB-Out keeps an attribute set once no stored route uses it
     /// (ADR-084).
     AttrSetsNeverFreed,
+    /// An Adj-RIB-Out's attribute sets are kept in one `hashbrown` table,
+    /// which moves every set when it grows (ADR-084, ADR-071).
+    AttrSetsInOneTable,
 }
 
 #[cfg(test)]
