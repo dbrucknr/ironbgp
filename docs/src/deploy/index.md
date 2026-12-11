@@ -12,6 +12,10 @@ privileges, a few open ports, and enough memory for the table. This page lists
 those requirements; the next pages cover configuration, monitoring and fixing
 problems.
 
+**New to ironbgp? Read the [Operator's guide](../operator-guide.md) first.**
+It walks through a whole deployment in order; the pages in this part are the
+detail it links to.
+
 This part is for whoever runs `ironbgpd` on a real host: what the host needs,
 which settings matter, how to tell whether the daemon is healthy, and what to
 do when it is not. It summarises and links; the configuration reference is
@@ -68,7 +72,9 @@ advertised ([Kernel routing tables](https://github.com/dbrucknr/ironbgp/blob/mai
 Rust 1.88 or later and `protoc` 3 or later to build from source
 ([Prerequisites](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#prerequisites)).
 Release binaries and the `ghcr.io/dbrucknr/ironbgp` container image are
-built by `.github/workflows/publish.yml`
+built by `.github/workflows/publish.yml`. The only release so far, v0.1.0,
+predates the rename and carries the old program names; build from source, or
+use the image's `:main` or `:sha-<commit>` tag
 ([RELEASING.md](https://github.com/dbrucknr/ironbgp/blob/main/RELEASING.md)).
 
 ### Privileges

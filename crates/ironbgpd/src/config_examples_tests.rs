@@ -392,6 +392,8 @@ fn every_example_configuration_in_the_repository_loads() {
         "crates/ironbgpd/README.md",
         "crates/ironbgpd/tests/fib_table_next_hop/README.md",
         "crates/ironbgpd/src/config.rs",
+        "docs/src/operator-guide.md",
+        "docs/src/deploy/configuration.md",
     ] {
         let blocks = toml_blocks(
             &read(path),

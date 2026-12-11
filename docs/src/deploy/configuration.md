@@ -12,7 +12,9 @@ anything.
 
 Every field, its default and its rules are in
 [crates/ironbgpd/README.md, Configuration](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#configuration).
-This page is the short list of what to decide for a deployment. The pilot's
+This page is the short list of what to decide for a deployment; the
+[Operator's guide](../operator-guide.md#3-configure) walks through a complete,
+annotated configuration for the origination profile. The pilot's
 own walk through each setting, with the question to ask for each, is
 [PILOT_RUNBOOK.md, Configuration review](https://github.com/dbrucknr/ironbgp/blob/main/PILOT_RUNBOOK.md#2-configuration-review).
 
@@ -98,12 +100,11 @@ family tears the session down) and about `max_prefixes_restart` without a
 limit. **There is no combined `max_prefixes` field**: use the two per-family
 fields.
 
-**Check spelling carefully.** `ironbgpd check` accepted a file with an
-unknown key in `[[peers]]` (a misspelt `max_prefixes` among them) without an
-error or a warning when this page was written, so a typo silently leaves the
-limit off. Unknown keys are refused only in `[daemon.management]` and
-`[daemon.management.tls]`. Confirm a limit is in force by reading the file
-back, or by testing it in a lab.
+**A misspelt key is refused.** Every table refuses a key it does not define,
+so `ironbgpd check` and a start stop with the key's name, its table and its
+line, for example
+``failed to parse config ironbgpd.toml: unknown field `max_prefix` in [[peers]], expected one of …``,
+instead of leaving the limit off.
 
 ## Management API
 
