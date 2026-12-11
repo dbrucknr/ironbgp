@@ -816,7 +816,7 @@ impl<A: IpAddress> MraiTracker<A> {
         // it needs a snapshot of what the peer currently holds.
         let sent = self
             .in_window(peer, &nlri, now)
-            .then(|| adj_rib_out.get(&nlri).cloned());
+            .then(|| adj_rib_out.get(&nlri));
         let decision = propagate(adj_rib_out);
         match decision.kind() {
             DecisionKind::Announce => {

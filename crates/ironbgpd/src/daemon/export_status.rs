@@ -387,8 +387,8 @@ fn status<A: IpAddress>(
     #[cfg(test)]
     let verdict = match verdict {
         Verdict::Withheld(_) if mutant(Mutant::ReadbackIgnoresSuppression) => {
-            match adj.get(&nlri).or_else(|| view.loc_rib.best(&nlri)) {
-                Some(route) => Verdict::Send(route.clone()),
+            match adj.get(&nlri).or_else(|| view.loc_rib.best(&nlri).cloned()) {
+                Some(route) => Verdict::Send(route),
                 None => verdict,
             }
         }
@@ -426,7 +426,7 @@ fn status<A: IpAddress>(
         #[cfg(test)]
         if mutant(Mutant::ReadbackIgnoresSession) {
             // The defect: a peer with no session read from its Adj-RIB-Out.
-            out.delivery = if adj.get(&nlri).is_some() {
+            out.delivery = if adj.contains(&nlri) {
                 D::Sent
             } else {
                 D::NotAdvertised
@@ -443,6 +443,7 @@ fn status<A: IpAddress>(
         return out;
     }
     let held = adj.get(&nlri);
+    let held = held.as_ref();
     out.outbound_next_hop = held
         .map(|r| opt_next_hop_text(r.next_hop))
         .unwrap_or_default();

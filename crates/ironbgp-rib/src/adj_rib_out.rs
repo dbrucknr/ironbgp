@@ -1,9 +1,16 @@
-use std::sync::Arc;
+use std::{net::Ipv4Addr, sync::Arc};
 
+use hashbrown::HashTable;
 use ipnetx::interfaces::IpAddress;
-use ironbgp_types::{AsPath, AsPathSegment, Nlri, PeerType};
+use ironbgp_types::{AsPath, AsPathSegment, LocalPref, Med, NextHop, Nlri, Origin, PeerType};
 
-use crate::{canonical::CanonicalNlri, growing::GrowingTable, peer::PeerId, route::Route};
+use crate::{
+    canonical::CanonicalNlri,
+    growing::GrowingTable,
+    mutants::{Mutant, active},
+    peer::PeerId,
+    route::{RareAttrs, Route, Staleness},
+};
 
 /// Outcome of [`AdjRibOut::insert`].
 ///
@@ -67,6 +74,21 @@ pub enum InsertOutcome<A: IpAddress> {
 /// so a later change to one route's path (`Arc::make_mut`, or a new `Arc`)
 /// leaves the others as they were.
 ///
+/// # Shared attribute sets
+///
+/// A stored route is its NLRI and a pointer to its attribute set: every
+/// field of [`Route`] but the NLRI, attributes and bookkeeping alike. Routes
+/// whose sets are equal in every field share one allocation, so a full table
+/// exported with one attribute set costs a pointer per prefix, not a copy of
+/// the route (ADR-084). The table counts the routes that use each set and
+/// frees a set when the last of them is replaced or withdrawn:
+/// [`attribute_sets`](Self::attribute_sets) is never more than
+/// [`len`](Self::len). Like the shared `AS_PATH`s, the sharing changes
+/// storage only: [`get`](Self::get) returns the route as it was stored, every
+/// field equal, and a set is never shared by routes that differ in any field.
+/// A set is the table's own; a route read out of it is a copy, and changing
+/// that copy changes nothing stored.
+///
 /// # Examples
 ///
 /// ```
@@ -92,6 +114,9 @@ pub struct AdjRibOut<A: IpAddress> {
     /// enforced the correct split-horizon at the propagation level.
     cluster_id: Option<u32>,
     routes: RouteTable<A>,
+    /// The attribute sets the stored routes use, each once (see [shared
+    /// attribute sets](AdjRibOut#shared-attribute-sets)).
+    sets: AttrSets,
     /// The `AS_PATH` stored by the last [`insert`](AdjRibOut::insert), shared
     /// with the next route whose path is equal (see [shared
     /// `AS_PATH`s](AdjRibOut#shared-as_paths)).
@@ -107,6 +132,7 @@ impl<A: IpAddress> AdjRibOut<A> {
             peer_type,
             cluster_id: None,
             routes: RouteTable::default(),
+            sets: AttrSets::default(),
             last_as_path: None,
         }
     }
@@ -127,6 +153,7 @@ impl<A: IpAddress> AdjRibOut<A> {
             peer_type,
             cluster_id: Some(cluster_id),
             routes: RouteTable::default(),
+            sets: AttrSets::default(),
             last_as_path: None,
         }
     }
@@ -195,7 +222,7 @@ impl<A: IpAddress> AdjRibOut<A> {
         let key = CanonicalNlri::new(route.nlri);
         route.nlri = key.nlri();
         if self.filters(&route) {
-            return InsertOutcome::Filtered(self.routes.remove(key));
+            return InsertOutcome::Filtered(self.remove(key));
         }
 
         if self.peer_type == PeerType::External
@@ -209,7 +236,26 @@ impl<A: IpAddress> AdjRibOut<A> {
         }
         self.share_as_path(&mut route.as_path);
 
-        InsertOutcome::Accepted(self.routes.insert(route))
+        let (nlri, attrs) = Attrs::split(route);
+        // Interned before the replaced route is released, so a route stored
+        // again with the same attributes never frees the set it keeps.
+        let attrs = self.sets.intern(attrs);
+        let replaced = self.routes.insert(Stored { nlri, attrs });
+        InsertOutcome::Accepted(replaced.map(|stored| self.release(stored)))
+    }
+
+    /// Removes the route stored under `key` and returns it, if present.
+    fn remove(&mut self, key: CanonicalNlri<A>) -> Option<Route<A>> {
+        let stored = self.routes.remove(key)?;
+        Some(self.release(stored))
+    }
+
+    /// The route `stored` holds, once it has left the table: its attribute
+    /// set loses a user, and is freed if that was the last.
+    fn release(&mut self, stored: Stored<A>) -> Route<A> {
+        let route = stored.route();
+        self.sets.release(&stored.attrs);
+        route
     }
 
     /// Replaces `path` with the last stored `AS_PATH` if the two are equal,
@@ -231,18 +277,43 @@ impl<A: IpAddress> AdjRibOut<A> {
     /// A `Some` return value means a WITHDRAW message should be sent to the
     /// peer.
     pub fn withdraw(&mut self, nlri: &Nlri<A>) -> Option<Route<A>> {
-        self.routes.remove(CanonicalNlri::new(*nlri))
+        self.remove(CanonicalNlri::new(*nlri))
     }
 
     /// Returns the route currently advertised for `nlri`, if any.
+    ///
+    /// A copy: the stored route is a prefix and a shared attribute set (see
+    /// [shared attribute sets](AdjRibOut#shared-attribute-sets)), and the
+    /// copy is built from them. It costs a copy of the set's fields and a
+    /// reference count on each of its `AS_PATH` and rare attributes.
     #[must_use]
-    pub fn get(&self, nlri: &Nlri<A>) -> Option<&Route<A>> {
-        self.routes.get(CanonicalNlri::new(*nlri))
+    pub fn get(&self, nlri: &Nlri<A>) -> Option<Route<A>> {
+        self.routes
+            .get(CanonicalNlri::new(*nlri))
+            .map(Stored::route)
     }
 
-    /// Iterates over all `(prefix, route)` pairs being advertised to this peer.
-    pub fn routes(&self) -> impl Iterator<Item = (&Nlri<A>, &Route<A>)> {
-        self.routes.table.iter().map(|route| (&route.nlri, route))
+    /// Whether a route is stored for `nlri`.
+    #[must_use]
+    pub fn contains(&self, nlri: &Nlri<A>) -> bool {
+        self.routes.get(CanonicalNlri::new(*nlri)).is_some()
+    }
+
+    /// Iterates over all `(prefix, route)` pairs being advertised to this
+    /// peer, each route a copy as from [`get`](Self::get).
+    pub fn routes(&self) -> impl Iterator<Item = (&Nlri<A>, Route<A>)> {
+        self.routes
+            .table
+            .iter()
+            .map(|stored| (&stored.nlri, stored.route()))
+    }
+
+    /// The number of distinct attribute sets the stored routes use: at most
+    /// [`len`](Self::len), and one for a table exported with one attribute
+    /// set (see [shared attribute sets](AdjRibOut#shared-attribute-sets)).
+    #[must_use]
+    pub fn attribute_sets(&self) -> usize {
+        self.sets.sets.len()
     }
 
     /// Returns the number of prefixes currently being advertised.
@@ -258,18 +329,214 @@ impl<A: IpAddress> AdjRibOut<A> {
     }
 }
 
-/// Routes keyed by their own NLRI, which [`AdjRibOut::insert`] has made
-/// canonical.
+/// Everything a stored route holds but its NLRI: its attributes and its
+/// bookkeeping. Routes with equal sets share one (see [shared attribute
+/// sets](AdjRibOut#shared-attribute-sets)).
+///
+/// Equality is `Route`'s, field by field, less the NLRI: sharing a set
+/// between two routes never changes what either reads back.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Attrs {
+    origin: Origin,
+    as_path: Arc<AsPath>,
+    next_hop: Option<NextHop>,
+    local_pref: Option<LocalPref>,
+    med: Option<Med>,
+    peer_type: PeerType,
+    received_at: u32,
+    peer_bgp_id: Option<Ipv4Addr>,
+    rare: Option<Arc<RareAttrs>>,
+    staleness: Staleness,
+}
+
+impl Attrs {
+    /// `route`'s NLRI and the rest of it.
+    fn split<A: IpAddress>(route: Route<A>) -> (Nlri<A>, Self) {
+        // Destructured so that a new field of `Route` must be placed here.
+        let Route {
+            nlri,
+            origin,
+            as_path,
+            next_hop,
+            local_pref,
+            med,
+            peer_type,
+            received_at,
+            peer_bgp_id,
+            rare,
+            staleness,
+        } = route;
+        let attrs = Self {
+            origin,
+            as_path,
+            next_hop,
+            local_pref,
+            med,
+            peer_type,
+            received_at,
+            peer_bgp_id,
+            rare,
+            staleness,
+        };
+        (nlri, attrs)
+    }
+
+    /// The route for `nlri` with these attributes: what [`split`](Self::split)
+    /// took apart.
+    fn route<A: IpAddress>(&self, nlri: Nlri<A>) -> Route<A> {
+        let Self {
+            origin,
+            as_path,
+            next_hop,
+            local_pref,
+            med,
+            peer_type,
+            received_at,
+            peer_bgp_id,
+            rare,
+            staleness,
+        } = self;
+        Route {
+            nlri,
+            origin: *origin,
+            as_path: Arc::clone(as_path),
+            next_hop: *next_hop,
+            local_pref: *local_pref,
+            med: *med,
+            peer_type: *peer_type,
+            received_at: *received_at,
+            peer_bgp_id: *peer_bgp_id,
+            rare: rare.clone(),
+            staleness: *staleness,
+        }
+    }
+
+    /// Whether `self` and `other` may share one set: equal in every field.
+    fn same(&self, other: &Self) -> bool {
+        if active(Mutant::InternKeyIgnoresMed) {
+            return self.without_med() == other.without_med();
+        }
+        self == other
+    }
+
+    /// For [`Mutant::InternKeyIgnoresMed`]: the set with no MED.
+    fn without_med(&self) -> Self {
+        Self {
+            med: None,
+            ..self.clone()
+        }
+    }
+}
+
+/// An attribute set as the routes using it point to it, with its hash, so
+/// that releasing it finds its entry without hashing the set again.
+#[derive(Debug)]
+struct Shared {
+    attrs: Attrs,
+    hash: u64,
+}
+
+/// One entry of [`AttrSets`]: a set and how many stored routes use it.
+#[derive(Debug, Clone)]
+struct Set {
+    shared: Arc<Shared>,
+    users: usize,
+}
+
+/// The attribute sets an [`AdjRibOut`]'s routes use, each once, with a
+/// count of the routes that use it.
+///
+/// Every stored route counts once toward its set: [`intern`](Self::intern)
+/// counts a route stored and [`release`](Self::release) one that leaves the
+/// table, by replacement or withdrawal. A set whose count reaches zero is
+/// removed at once, so the sets held are exactly those some stored route
+/// uses. The counts are the table's own, not the `Arc`'s: a set's `Arc`
+/// never leaves the table (a route read out is a copy of its fields), and a
+/// cloned table keeps its own counts.
+#[derive(Clone, Default)]
+struct AttrSets {
+    sets: HashTable<Set>,
+    /// Non-cryptographic: a peer can choose attributes but not see the seed,
+    /// and a set's cost is bounded by the routes that use it.
+    hasher: ahash::RandomState,
+}
+
+impl AttrSets {
+    fn hash(&self, attrs: &Attrs) -> u64 {
+        if active(Mutant::InternKeyIgnoresMed) {
+            return self.hasher.hash_one(attrs.without_med());
+        }
+        self.hasher.hash_one(attrs)
+    }
+
+    /// The shared set equal to `attrs`, made if none is held, counted as one
+    /// more stored route's.
+    fn intern(&mut self, attrs: Attrs) -> Arc<Shared> {
+        let hash = self.hash(&attrs);
+        if let Some(set) = self
+            .sets
+            .find_mut(hash, |set| set.shared.attrs.same(&attrs))
+        {
+            set.users += 1;
+            return Arc::clone(&set.shared);
+        }
+        let shared = Arc::new(Shared { attrs, hash });
+        self.sets.insert_unique(
+            hash,
+            Set {
+                shared: Arc::clone(&shared),
+                users: 1,
+            },
+            |set| set.shared.hash,
+        );
+        shared
+    }
+
+    /// Counts `shared` as used by one route fewer, and frees it if no stored
+    /// route uses it now.
+    fn release(&mut self, shared: &Arc<Shared>) {
+        let found = self
+            .sets
+            .find_entry(shared.hash, |set| Arc::ptr_eq(&set.shared, shared));
+        // Every stored route's set was interned and is held until its last
+        // user is released.
+        debug_assert!(found.is_ok(), "a stored route's attribute set is not held");
+        let Ok(mut entry) = found else {
+            return;
+        };
+        let set = entry.get_mut();
+        set.users -= 1;
+        if set.users == 0 && !active(Mutant::AttrSetsNeverFreed) {
+            entry.remove();
+        }
+    }
+}
+
+/// A stored route: its NLRI, canonical, and its shared attribute set.
+#[derive(Clone)]
+struct Stored<A: IpAddress> {
+    nlri: Nlri<A>,
+    attrs: Arc<Shared>,
+}
+
+impl<A: IpAddress> Stored<A> {
+    fn route(&self) -> Route<A> {
+        self.attrs.attrs.route(self.nlri)
+    }
+}
+
+/// Stored routes keyed by their own NLRI, which [`AdjRibOut::insert`] has
+/// made canonical.
 ///
 /// A map from [`CanonicalNlri`] to [`Route`] held every prefix twice, once as
-/// the key and once in the route: 24 of the 120 bytes of an IPv6 bucket, 8
-/// of IPv4's 96. Here the route is the key.
+/// the key and once in the route. Here the stored route is the key and a
+/// pointer to its attribute set: 16 bytes an entry for IPv4, 32 for IPv6.
 ///
 /// A [`GrowingTable`], so that no insert moves the whole table when it grows
 /// (ADR-071).
 #[derive(Clone)]
 struct RouteTable<A: IpAddress> {
-    table: GrowingTable<Route<A>>,
+    table: GrowingTable<Stored<A>>,
     /// Non-cryptographic, as the maps of the other RIBs: the keys are not
     /// chosen by an attacker who can see the seed.
     hasher: ahash::RandomState,
@@ -285,29 +552,29 @@ impl<A: IpAddress> Default for RouteTable<A> {
 }
 
 impl<A: IpAddress> RouteTable<A> {
-    fn get(&self, key: CanonicalNlri<A>) -> Option<&Route<A>> {
+    fn get(&self, key: CanonicalNlri<A>) -> Option<&Stored<A>> {
         let hash = self.hasher.hash_one(key.as_nlri());
-        self.table.find(hash, |route| route.nlri == key.nlri())
+        self.table.find(hash, |stored| stored.nlri == key.nlri())
     }
 
-    /// Stores `route` under its NLRI, which must be canonical, and returns
-    /// the route it replaces.
-    fn insert(&mut self, route: Route<A>) -> Option<Route<A>> {
-        debug_assert_eq!(route.nlri, CanonicalNlri::new(route.nlri).nlri());
+    /// Stores `stored` under its NLRI, which must be canonical, and returns
+    /// the entry it replaces.
+    fn insert(&mut self, stored: Stored<A>) -> Option<Stored<A>> {
+        debug_assert_eq!(stored.nlri, CanonicalNlri::new(stored.nlri).nlri());
         let Self { table, hasher } = self;
-        let nlri = route.nlri;
+        let nlri = stored.nlri;
         let hash = hasher.hash_one(nlri);
         table.insert(
             hash,
-            |stored| stored.nlri == nlri,
-            route,
-            |stored| hasher.hash_one(stored.nlri),
+            |entry| entry.nlri == nlri,
+            stored,
+            |entry| hasher.hash_one(entry.nlri),
         )
     }
 
-    fn remove(&mut self, key: CanonicalNlri<A>) -> Option<Route<A>> {
+    fn remove(&mut self, key: CanonicalNlri<A>) -> Option<Stored<A>> {
         let hash = self.hasher.hash_one(key.as_nlri());
-        self.table.remove(hash, |route| route.nlri == key.nlri())
+        self.table.remove(hash, |stored| stored.nlri == key.nlri())
     }
 }
 
@@ -663,6 +930,354 @@ mod tests {
         rib.insert(copy);
         assert_eq!(path_of(&rib, "10.0.0.0/8").path_length(), 2);
         assert_eq!(*path_of(&rib, "10.1.0.0/16"), path);
+    }
+
+    // ── shared attribute sets (ADR-084) ──────────────────────────────────────
+
+    use crate::mutants::activate;
+    use ironbgp_types::{Community, Med, NextHop};
+
+    /// The route every variant below differs from in one field: every field
+    /// that can be set is set, and each to a value of its own.
+    fn base_route(prefix: &str) -> Route<Ipv4Addr> {
+        let mut route = RouteBuilder::new(
+            nlri(prefix),
+            Origin::Igp,
+            AsPath::from_sequence(vec![Asn::new(64496)]),
+        )
+        .next_hop(NextHop::V4(Ipv4Addr::new(192, 0, 2, 1)))
+        .local_pref(LocalPref::new(100))
+        .med(Med::new(10))
+        .community(Community::from_parts(64496, 666))
+        .peer_type(PeerType::External)
+        .peer_bgp_id(Ipv4Addr::new(192, 0, 2, 9))
+        .build();
+        route.received_at = 1_000;
+        route
+    }
+
+    /// One variant of [`base_route`] per field of [`Route`] but the NLRI,
+    /// each differing from it in that field alone. The destructuring makes a
+    /// new field of `Route` a compile error here until it has a variant.
+    fn variants(prefix: &str) -> Vec<(&'static str, Route<Ipv4Addr>)> {
+        let Route {
+            nlri: _,
+            origin: _,
+            as_path: _,
+            next_hop: _,
+            local_pref: _,
+            med: _,
+            peer_type: _,
+            received_at: _,
+            peer_bgp_id: _,
+            rare: _,
+            staleness: _,
+        } = base_route(prefix);
+        type Change = fn(&mut Route<Ipv4Addr>);
+        let changes: [(&str, Change); 11] = [
+            ("origin", |r| r.origin = Origin::Incomplete),
+            ("as_path", |r| {
+                r.as_path = Arc::new(AsPath::from_sequence(vec![Asn::new(64497)]));
+            }),
+            ("next_hop", |r| {
+                r.next_hop = Some(NextHop::V4(Ipv4Addr::new(192, 0, 2, 2)));
+            }),
+            ("local_pref", |r| r.local_pref = Some(LocalPref::new(200))),
+            ("med", |r| r.med = Some(Med::new(20))),
+            ("peer_type", |r| r.peer_type = PeerType::Internal),
+            ("received_at", |r| r.received_at += 1),
+            ("peer_bgp_id", |r| {
+                r.peer_bgp_id = Some(Ipv4Addr::new(192, 0, 2, 10));
+            }),
+            ("rare", |r| {
+                r.rare_mut()
+                    .communities
+                    .push(Community::from_parts(64496, 667));
+            }),
+            // `None` and the defaults compare unequal as `Route`s, so they
+            // are kept apart, and each reads back as stored.
+            ("rare, defaults", |r| r.rare = Some(Arc::default())),
+            ("staleness", |r| r.staleness = Staleness::GrStale),
+        ];
+        changes
+            .into_iter()
+            .map(|(field, change)| {
+                let mut route = base_route(prefix);
+                change(&mut route);
+                assert_ne!(route, base_route(prefix), "{field}: no change");
+                (field, route)
+            })
+            .collect()
+    }
+
+    /// Stores, for each variant, the base route and the variant under
+    /// prefixes of their own, interleaved, then reads every prefix back.
+    /// `Err` names the field whose variant did not read back as stored.
+    ///
+    /// The oracle is RFC 4271 §3.2: the Adj-RIB-Out "stores information the
+    /// local BGP speaker selected for advertisement to its peers", and "the
+    /// choice of implementation (for example, 3 copies of the information vs
+    /// 1 copy with pointers) is not constrained by the protocol". So each
+    /// prefix reads back exactly the route stored for it, whatever is shared.
+    fn differing_routes_read_back_as_stored() -> Result<(), String> {
+        let mut rib: AdjRibOut<Ipv4Addr> = AdjRibOut::new(ebgp_peer(), PeerType::External);
+        let mut stored = Vec::new();
+        for (i, (field, variant)) in variants("10.0.0.0/8").into_iter().enumerate() {
+            let a = nlri(&format!("10.{i}.0.0/16"));
+            let b = nlri(&format!("10.{i}.1.0/24"));
+            let mut base = base_route("10.0.0.0/8");
+            base.nlri = a;
+            let mut variant = variant;
+            variant.nlri = b;
+            rib.insert(base.clone());
+            rib.insert(variant.clone());
+            stored.push((field, base));
+            stored.push((field, variant));
+        }
+        for (field, route) in &stored {
+            match rib.get(&route.nlri) {
+                Some(got) if got == *route => {}
+                got => {
+                    return Err(format!(
+                        "{field}: {} reads back {got:?}, stored {route:?}",
+                        route.nlri
+                    ));
+                }
+            }
+        }
+        // One set for the base, one for each variant.
+        let want = stored.len() / 2 + 1;
+        if rib.attribute_sets() != want {
+            return Err(format!(
+                "{} attribute sets for {want} distinct routes",
+                rib.attribute_sets()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Routes that differ in any one field keep their own attribute set, and
+    /// each prefix reads back exactly what was stored (RFC 4271 §3.2).
+    #[test]
+    fn routes_with_differing_attributes_stay_distinct() {
+        differing_routes_read_back_as_stored().unwrap();
+    }
+
+    /// Negative control: a key that ignores the MED shares one set between
+    /// routes that differ only in MED, and the check sees it, by name.
+    #[test]
+    fn a_key_that_ignores_one_attribute_is_caught() {
+        let _m = activate(Mutant::InternKeyIgnoresMed);
+        let err = differing_routes_read_back_as_stored().unwrap_err();
+        assert!(err.starts_with("med: "), "{err}");
+    }
+
+    /// Routes whose attributes are equal but separately allocated, as
+    /// export builds them one by one, share one set.
+    #[test]
+    fn equal_attribute_sets_are_stored_once() {
+        let mut rib: AdjRibOut<Ipv4Addr> = AdjRibOut::new(ebgp_peer(), PeerType::External);
+        for i in 0..1_000_u32 {
+            let mut route = base_route("10.0.0.0/8");
+            route.nlri = Nlri::new(Ipv4Addr::from(0x0a00_0000 + (i << 8)), 24).unwrap();
+            rib.insert(route);
+        }
+        assert_eq!(rib.len(), 1_000);
+        assert_eq!(rib.attribute_sets(), 1);
+    }
+
+    /// A deterministic generator, so a failure names its seed and step.
+    struct XorShift(u64);
+
+    impl XorShift {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % n
+        }
+    }
+
+    /// Distinct routes in `routes`, as `Route`'s `==` tells them apart, less
+    /// the NLRI: the attribute sets a table holding them needs.
+    fn distinct_sets<'a>(routes: impl Iterator<Item = &'a Route<Ipv4Addr>>) -> usize {
+        let mut seen: Vec<Route<Ipv4Addr>> = Vec::new();
+        for route in routes {
+            let mut key = route.clone();
+            key.nlri = nlri("0.0.0.0/0");
+            if !seen.contains(&key) {
+                seen.push(key);
+            }
+        }
+        seen.len()
+    }
+
+    /// Inserts, replacements, withdrawals and iBGP split-horizon evictions at
+    /// random against a model of what each prefix holds. After every step the
+    /// table holds exactly one set for each distinct route its prefixes hold,
+    /// and every prefix reads back the model's route; at the end, with every
+    /// prefix withdrawn, it holds none. `Err` names the seed and the step.
+    fn sets_follow_the_routes(seed: u64) -> Result<(), String> {
+        let mut rng = XorShift(seed | 1);
+        // An iBGP peer, so that an iBGP-learned route evicts what is stored
+        // (RFC 4271 §9.2) and the eviction path is driven too.
+        let mut rib: AdjRibOut<Ipv4Addr> = AdjRibOut::new(ibgp_peer(), PeerType::Internal);
+        let mut model: std::collections::HashMap<Nlri<Ipv4Addr>, Route<Ipv4Addr>> =
+            std::collections::HashMap::new();
+        let variants = variants("10.0.0.0/8");
+        let prefix = |i: u64| {
+            Nlri::new(
+                Ipv4Addr::from(0x0a00_0000 + (u32::try_from(i).unwrap() << 8)),
+                24,
+            )
+            .unwrap()
+        };
+        for step in 0..20_000 {
+            let at = |what: String| format!("seed {seed} step {step}: {what}");
+            let n = prefix(rng.below(64));
+            match rng.below(10) {
+                0..6 => {
+                    // One of a few sets: the base, or a variant.
+                    let pick = rng.below(variants.len() as u64 + 1);
+                    let mut route = match usize::try_from(pick).unwrap().checked_sub(1) {
+                        Some(v) => variants[v].1.clone(),
+                        None => base_route("10.0.0.0/8"),
+                    };
+                    route.nlri = n;
+                    // The `peer_type` variant is iBGP-learned, so filtered here.
+                    if rib.filters(&route) {
+                        model.remove(&n);
+                    } else {
+                        model.insert(n, route.clone());
+                    }
+                    rib.insert(route);
+                }
+                6..9 => {
+                    let got = rib.withdraw(&n);
+                    if got != model.remove(&n) {
+                        return Err(at(format!("withdrawing {n} returned {got:?}")));
+                    }
+                }
+                _ => {
+                    // The route stored again, as the MRAI hold-down restores
+                    // what was sent.
+                    if let Some(route) = rib.get(&n) {
+                        rib.insert(route);
+                    }
+                }
+            }
+            let want = distinct_sets(model.values());
+            if rib.attribute_sets() != want {
+                return Err(at(format!(
+                    "{} attribute sets, {want} distinct routes stored",
+                    rib.attribute_sets()
+                )));
+            }
+            if step % 1_000 == 0 {
+                for (n, route) in &model {
+                    if rib.get(n).as_ref() != Some(route) {
+                        return Err(at(format!("{n} does not read back as stored")));
+                    }
+                }
+            }
+        }
+        for n in model.keys() {
+            rib.withdraw(n);
+        }
+        if !rib.is_empty() || rib.attribute_sets() != 0 {
+            return Err(format!(
+                "seed {seed}: {} routes and {} attribute sets left once every prefix was withdrawn",
+                rib.len(),
+                rib.attribute_sets()
+            ));
+        }
+        Ok(())
+    }
+
+    /// An attribute set no stored route uses is freed: the sets held follow
+    /// the routes stored, through every way a route leaves the table, and
+    /// none is left once every route is withdrawn.
+    #[test]
+    fn the_attribute_sets_shrink_with_the_routes() {
+        for seed in [1, 2, 3] {
+            sets_follow_the_routes(seed).unwrap();
+        }
+    }
+
+    /// Negative control: a table that never frees a set keeps more sets than
+    /// its routes use, and the check sees it.
+    #[test]
+    fn a_set_never_freed_is_caught() {
+        let _m = activate(Mutant::AttrSetsNeverFreed);
+        let err = sets_follow_the_routes(1).unwrap_err();
+        assert!(err.contains("attribute sets"), "{err}");
+    }
+
+    /// Each way a route leaves the table frees a set it alone used:
+    /// withdrawal, replacement by a route with other attributes, and eviction
+    /// by iBGP split horizon (RFC 4271 §9.2).
+    #[test]
+    fn every_way_out_frees_the_set() {
+        let mut rib: AdjRibOut<Ipv4Addr> = AdjRibOut::new(ibgp_peer(), PeerType::Internal);
+        let n = nlri("10.0.0.0/8");
+        let mut other = base_route("10.0.0.0/8");
+        other.med = Some(Med::new(99));
+
+        rib.insert(base_route("10.0.0.0/8"));
+        assert_eq!(rib.attribute_sets(), 1);
+        rib.withdraw(&n);
+        assert_eq!(rib.attribute_sets(), 0, "withdrawal");
+
+        rib.insert(base_route("10.0.0.0/8"));
+        rib.insert(other.clone());
+        assert_eq!(rib.attribute_sets(), 1, "replacement");
+        assert_eq!(rib.get(&n), Some(other));
+
+        let mut internal = base_route("10.0.0.0/8");
+        internal.peer_type = PeerType::Internal;
+        assert!(matches!(
+            rib.insert(internal),
+            InsertOutcome::Filtered(Some(_))
+        ));
+        assert!(rib.is_empty());
+        assert_eq!(rib.attribute_sets(), 0, "split-horizon eviction");
+    }
+
+    /// A route stored again over itself, as the MRAI hold-down restores what
+    /// was sent, returns itself as the route replaced, reads back as stored,
+    /// and leaves one set.
+    #[test]
+    fn storing_a_route_over_itself_keeps_its_set() {
+        let mut rib: AdjRibOut<Ipv4Addr> = AdjRibOut::new(ebgp_peer(), PeerType::External);
+        let n = nlri("10.0.0.0/8");
+        rib.insert(base_route("10.0.0.0/8"));
+        let route = rib.get(&n).unwrap();
+        match rib.insert(route.clone()) {
+            InsertOutcome::Accepted(Some(old)) => assert_eq!(old, route),
+            other => panic!("expected a replacement, got {other:?}"),
+        }
+        assert_eq!(rib.get(&n), Some(route));
+        assert_eq!(rib.attribute_sets(), 1);
+    }
+
+    /// A cloned table keeps its own counts: emptying the clone frees its sets
+    /// and leaves the original's routes and sets as they were.
+    #[test]
+    fn a_cloned_table_counts_its_own_routes() {
+        let mut rib: AdjRibOut<Ipv4Addr> = AdjRibOut::new(ebgp_peer(), PeerType::External);
+        rib.insert(base_route("10.0.0.0/8"));
+        rib.insert(base_route("10.1.0.0/16"));
+        let mut copy = rib.clone();
+        copy.withdraw(&nlri("10.0.0.0/8"));
+        copy.withdraw(&nlri("10.1.0.0/16"));
+        assert_eq!(copy.attribute_sets(), 0);
+        assert_eq!(rib.attribute_sets(), 1);
+        let mut want = base_route("10.0.0.0/8");
+        want.nlri = nlri("10.0.0.0/8");
+        assert_eq!(rib.get(&nlri("10.0.0.0/8")), Some(want));
+        rib.withdraw(&nlri("10.0.0.0/8"));
+        rib.withdraw(&nlri("10.1.0.0/16"));
+        assert_eq!(rib.attribute_sets(), 0);
     }
 
     // ── RFC 5065: ConfedMember is neither Internal nor External ──────────────

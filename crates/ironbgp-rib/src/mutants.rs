@@ -25,6 +25,12 @@ pub(crate) enum Mutant {
     /// `LocRib::withdraw_peer_from` looks only at the prefixes it is told,
     /// and never at every prefix (ADR-071).
     WithdrawPeerTrustsLikely,
+    /// An Adj-RIB-Out's attribute sets are matched ignoring the MED, so
+    /// routes that differ only in MED share one set (ADR-084).
+    InternKeyIgnoresMed,
+    /// An Adj-RIB-Out keeps an attribute set once no stored route uses it
+    /// (ADR-084).
+    AttrSetsNeverFreed,
 }
 
 #[cfg(test)]

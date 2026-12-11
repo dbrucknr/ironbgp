@@ -843,7 +843,7 @@ proptest! {
         let mut rib: AdjRibOut<Ipv4Addr> = AdjRibOut::new(peer, PeerType::External);
         let nlri = route.nlri;
         rib.insert(route.clone());
-        prop_assert_eq!(rib.get(&nlri), Some(&route));
+        prop_assert_eq!(rib.get(&nlri), Some(route));
     }
 
     /// After `withdraw`, `get()` returns None for that prefix.
