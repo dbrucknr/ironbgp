@@ -133,6 +133,8 @@ to learn first, with the function that sets each:
 | `ironbgpd_bgp_loc_rib_prefixes{afi}` | `fn set_loc_rib_sizes` | best routes held, per address family |
 | `ironbgpd_bgp_adj_rib_out_prefixes{peer}` | `fn set_adj_rib_out` | routes in that peer's outbox |
 | `ironbgpd_bgp_outbound_pending_prefixes`, `ironbgpd_bgp_outbound_oldest_pending_seconds` | `fn set_outbound_pending` | routes owed to a peer and not yet queued, and how long the oldest has waited |
+| `ironbgpd_watch_routes_pending_prefixes` | `fn add_watch_routes_pending` | prefixes changed and not yet sent to `WatchRoutes` clients, over all of them: how far behind slow watchers are |
+| `ironbgpd_watch_lagged_total{stream}` | `fn on_watch_lagged` | `WatchPeers` streams ended with `DATA_LOSS` for falling more than 1,024 events behind |
 | `ironbgpd_sessions_held`, `ironbgpd_replay_incomplete` | `fn set_sessions_held`, `fn set_replay_incomplete` | the replay hold is on; `CompleteReplay` has not come yet. Both exist only when `replay_timeout` is set |
 | `ironbgp_session_close_drain_expired_total` | the session crate | a stop wrote its NOTIFICATION but could not confirm the peer read it (chapter 7) |
 

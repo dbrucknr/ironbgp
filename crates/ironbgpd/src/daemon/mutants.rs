@@ -48,6 +48,20 @@ pub(crate) enum Mutant {
     /// `WatchRoutes`, every prefix of the Loc-RIB, as it did before #107,
     /// instead of only those whose best route it changed.
     WholeTableOnExpiry,
+    /// A `WatchRoutes` subscriber's pending prefixes are taken out unsent
+    /// (#462): what changed during or after the snapshot never reaches the
+    /// client.
+    WatchSkipsReplay,
+    /// A `WatchRoutes` subscriber keeps a prefix that was announced and
+    /// withdrawn without the client being told, until its turn comes:
+    /// memory grows with the churn instead of the table.
+    WatchKeepsUnseen,
+    /// A `WatchRoutes` subscriber waiting for a change is not woken when the
+    /// daemon's state goes: its stream never ends.
+    WatchNotWokenAtShutdown,
+    /// A `WatchRoutes` snapshot walk sends a prefix changed since the
+    /// subscription too, instead of leaving it to the pending prefixes.
+    WatchWalkSendsPending,
     /// A whole-table gRPC listing holds a clone of the RIB snapshot from its
     /// start to its end, as before #107: a write meanwhile copies the RIB.
     ListingHoldsSnapshot,

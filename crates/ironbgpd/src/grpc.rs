@@ -648,6 +648,7 @@ impl PeerService for PeerServiceImpl {
                         yield Ok(event);
                     }
                     Err(_lagged) => {
+                        crate::metrics::on_watch_lagged("peers");
                         yield Err(Status::data_loss(
                             "watch stream fell behind; reconnect to receive a fresh snapshot",
                         ));
@@ -1136,50 +1137,60 @@ impl RibService for RibServiceImpl {
             Some(PeerId::from(addr))
         };
 
-        // Subscribe BEFORE snapshot to avoid gap between snapshot and first delta.
-        let rx = crate::lock_timing::read_timed(&self.state, "grpc_read")
-            .await
-            .route_tx
-            .subscribe();
-
-        // The current table, a chunk at a time (`best_routes_chunked`). A
-        // change made while it is read is also in the live stream, which was
-        // subscribed to first and is replayed after it, so a subscriber that
-        // applies events in order ends with the table as it is.
-        let keep = |peer: PeerId| peer_filter.is_none_or(|f| f == peer);
-        let current = |route| RouteEvent {
-            r#type: RouteEventType::Current as i32,
-            route: Some(route),
-            withdrawn_prefix: None,
+        // Subscribe before the walk reads anything, so that every change from
+        // here on is marked for this subscriber.
+        let (watch, mut walk) = {
+            let guard = crate::lock_timing::read_timed(&self.state, "grpc_read").await;
+            (
+                guard.route_watchers.subscribe(),
+                crate::daemon::route_watch::Walk::new(&guard.rib),
+            )
         };
-        let mut events: Vec<RouteEvent> = best_routes_chunked(
-            &self.state,
-            LIST_CHUNK,
-            |peer, nlri, route| keep(peer).then(|| current(route_to_proto(peer, nlri, route))),
-            |peer, nlri, route| keep(peer).then(|| current(route_v6_to_proto(peer, nlri, route))),
-        )
-        .await;
-        events.push(RouteEvent {
-            r#type: RouteEventType::EndInitial as i32,
-            route: None,
-            withdrawn_prefix: None,
-        });
-        let snapshot = events;
+        // A Weak, as `watch_peers` holds: the stream must not keep the
+        // daemon's state alive. Once it is gone the stream ends.
+        let state = Arc::downgrade(&self.state);
+        let keep = move |peer: PeerId| peer_filter.is_none_or(|f| f == peer);
 
+        // The current table, walked a chunk per read hold, each chunk sent
+        // before the next is read: no copy of the table (ADR-033). Then the
+        // prefixes changed since the subscription, as the table has them
+        // when they are sent, for as long as the client reads (ADR-083).
         let stream = async_stream::stream! {
-            for event in snapshot {
-                yield Ok(event);
+            loop {
+                let Some(state) = state.upgrade() else { return };
+                let mut chunk = Vec::new();
+                let more = {
+                    let guard = crate::lock_timing::read_timed(&state, "grpc_read").await;
+                    watch.walk(&guard.rib, &mut walk, LIST_CHUNK, keep, &mut chunk)
+                };
+                drop(state);
+                for event in chunk {
+                    yield Ok(event);
+                }
+                if !more {
+                    break;
+                }
+                // A chunk the filter emptied yields nothing above.
+                tokio::task::yield_now().await;
             }
-            let mut live = BroadcastStream::new(rx);
-            while let Some(item) = live.next().await {
-                match item {
-                    Ok(event) => yield Ok(event),
-                    Err(_lagged) => {
-                        yield Err(Status::data_loss(
-                            "watch stream fell behind; reconnect to receive a fresh snapshot",
-                        ));
-                        break;
-                    }
+            yield Ok(RouteEvent {
+                r#type: RouteEventType::EndInitial as i32,
+                route: None,
+                withdrawn_prefix: None,
+            });
+            loop {
+                let Some(state) = state.upgrade() else { return };
+                let events = {
+                    let guard = crate::lock_timing::read_timed(&state, "grpc_read").await;
+                    watch.take(&guard.rib, LIST_CHUNK)
+                };
+                drop(state);
+                if events.is_empty() {
+                    watch.changed().await;
+                    continue;
+                }
+                for event in events {
+                    yield Ok(event);
                 }
             }
         };
@@ -2691,6 +2702,10 @@ mod listing_tests;
 mod export_status_tests;
 
 #[cfg(test)]
+#[path = "grpc_watch_tests.rs"]
+mod watch_tests;
+
+#[cfg(test)]
 mod tests {
     use std::collections::HashMap;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -2796,6 +2811,33 @@ mod tests {
 
     fn peer(ip: &str) -> PeerId {
         PeerId::from(ip.parse::<Ipv4Addr>().unwrap())
+    }
+
+    /// A `WatchRoutes` subscriber that has read its snapshot, read as a
+    /// queue: what the changes since report, in the order it is sent.
+    struct RouteTap {
+        watch: Arc<crate::daemon::route_watch::RouteWatch>,
+        state: Arc<RwLock<DaemonState>>,
+        queue: std::collections::VecDeque<proto::RouteEvent>,
+    }
+
+    impl RouteTap {
+        async fn new(state: &Arc<RwLock<DaemonState>>) -> Self {
+            let s = state.read().await;
+            Self {
+                watch: s.route_watchers.subscribe_synced(&s.rib),
+                state: Arc::clone(state),
+                queue: std::collections::VecDeque::new(),
+            }
+        }
+
+        fn try_recv(&mut self) -> Result<proto::RouteEvent, &'static str> {
+            if self.queue.is_empty() {
+                let s = self.state.try_read().expect("the state is not locked");
+                self.queue.extend(self.watch.drain(&s.rib));
+            }
+            self.queue.pop_front().ok_or("nothing pending")
+        }
     }
 
     fn arc_state(local_as: u32, peers: &[(Ipv4Addr, u32)]) -> Arc<RwLock<DaemonState>> {
@@ -5114,7 +5156,6 @@ mod tests {
             }))
             .await
             .unwrap();
-        drop(svc);
         let mut stream = resp.into_inner();
 
         // Only the EndInitial marker must arrive — no Current events for any route.
@@ -5321,7 +5362,6 @@ mod tests {
             }))
             .await
             .unwrap();
-        drop(svc);
         let mut stream = resp.into_inner();
 
         let current = stream.next().await.unwrap().unwrap();
@@ -5369,19 +5409,14 @@ mod tests {
     async fn test_originate_route_event_carries_route_payload() {
         let state = arc_state(65001, &[]);
         // Subscribe before originating so we catch the event.
-        let mut rx = state.read().await.route_tx.subscribe();
+        let mut rx = RouteTap::new(&state).await;
         let svc = OriginationServiceImpl::new(Arc::clone(&state));
 
         svc.originate_route(Request::new(minimal_originate_req()))
             .await
             .expect("originate_route");
 
-        let event = tokio::time::timeout(tokio::time::Duration::from_millis(100), async {
-            rx.recv().await
-        })
-        .await
-        .expect("timed out waiting for RouteEvent")
-        .expect("channel closed");
+        let event = rx.try_recv().expect("an Announced RouteEvent");
 
         assert_eq!(event.r#type, proto::RouteEventType::Announced as i32);
         let route = event
@@ -5657,11 +5692,12 @@ mod tests {
             }))
             .await
             .expect("watch_routes");
-        drop(svc);
         let mut stream = resp.into_inner();
         // No routes → only EndInitial
         let ev = stream.next().await.unwrap().unwrap();
         assert_eq!(ev.r#type, proto::RouteEventType::EndInitial as i32);
+        // The daemon's state goes: the stream ends.
+        drop(svc);
         assert!(stream.next().await.is_none());
     }
 
@@ -5690,10 +5726,11 @@ mod tests {
             }))
             .await
             .expect("watch_routes local");
-        drop(svc);
         let mut stream = resp.into_inner();
         let ev = stream.next().await.unwrap().unwrap();
         assert_eq!(ev.r#type, proto::RouteEventType::EndInitial as i32);
+        // The daemon's state goes: the stream ends.
+        drop(svc);
         assert!(stream.next().await.is_none());
     }
 
@@ -5724,7 +5761,6 @@ mod tests {
             }))
             .await
             .expect("watch_routes with routes");
-        drop(svc);
         let mut stream = resp.into_inner();
 
         let current = stream.next().await.unwrap().unwrap();
@@ -5733,6 +5769,8 @@ mod tests {
 
         let end = stream.next().await.unwrap().unwrap();
         assert_eq!(end.r#type, proto::RouteEventType::EndInitial as i32);
+        // The daemon's state goes: the stream ends.
+        drop(svc);
         assert!(stream.next().await.is_none());
     }
 
@@ -5749,7 +5787,7 @@ mod tests {
         let peer_ip: Ipv4Addr = "127.0.0.1".parse().unwrap();
         let state = arc_state(65002, &[(peer_ip, 65001)]);
 
-        let mut route_rx = state.read().await.route_tx.subscribe();
+        let mut route_rx = RouteTap::new(&state).await;
 
         let mut s = state.write().await;
         s.on_established(
@@ -5835,7 +5873,7 @@ mod tests {
         // Subscribe after the announce so the channel only sees the withdraw.
         // No tasks are running between the drop above and here, so no events
         // can be lost.
-        let mut route_rx = state.read().await.route_tx.subscribe();
+        let mut route_rx = RouteTap::new(&state).await;
 
         {
             let mut s = state.write().await;
@@ -5947,7 +5985,7 @@ mod tests {
         }
 
         // Subscribe after the initial announce so we only see the policy events.
-        let mut route_rx = state.read().await.route_tx.subscribe();
+        let mut route_rx = RouteTap::new(&state).await;
 
         let svc = PolicyServiceImpl {
             state: Arc::clone(&state),
@@ -6066,7 +6104,7 @@ mod tests {
         }
 
         // Subscribe after the announce; the channel only sees the withdraw events.
-        let mut route_rx = state.read().await.route_tx.subscribe();
+        let mut route_rx = RouteTap::new(&state).await;
 
         {
             let mut s = state.write().await;

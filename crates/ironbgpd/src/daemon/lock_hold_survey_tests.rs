@@ -195,18 +195,11 @@ fn lock_hold_survey_originated() {
     );
     settle(&mut state, &mut rx);
 
-    let mut events = state.route_tx.subscribe();
+    let events = state.route_watchers.subscribe_synced(&state.rib);
     timed("GR Restart Time expiry of A (gr_deadline)", n, || {
         state.on_gr_deadline_expired(a());
     });
-    let mut emitted = 0_u64;
-    loop {
-        match events.try_recv() {
-            Ok(_) => emitted += 1,
-            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(skipped)) => emitted += skipped,
-            Err(_) => break,
-        }
-    }
+    let emitted = events.pending();
     println!("SURVEY n={n} route events from the expiry: {emitted}");
     let started = Instant::now();
     settle(&mut state, &mut rx);

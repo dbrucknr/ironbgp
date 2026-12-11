@@ -568,72 +568,17 @@ impl DaemonState {
         self.mrai.has_pending() || self.mrai_v6.has_pending()
     }
 
-    /// Emits a `RouteEvent` for each NLRI in `affected` based on the current
-    /// Loc-RIB state: `Announced` when a best route exists, `Withdrawn` when
-    /// the prefix has been removed.
+    /// Reports `affected` to every `WatchRoutes` subscriber
+    /// ([`RouteWatchers::mark_v4`](super::route_watch::RouteWatchers::mark_v4)):
+    /// each is sent the prefixes' state as the Loc-RIB has it when it gets
+    /// to them, `Announced` with the best route or `Withdrawn`.
     pub(super) fn emit_route_events(&self, affected: &[Nlri<Ipv4Addr>]) {
-        // Building an event converts the route to its proto form; with no
-        // `watch_routes` subscriber every one would be discarded. Subscribing
-        // takes the state lock, which the caller holds, so none can appear
-        // between this check and the sends below.
-        if self.route_tx.receiver_count() == 0 {
-            return;
-        }
-        for &nlri in affected {
-            let event = match self.rib.loc_rib.best(&nlri) {
-                Some(route) => {
-                    let peer_id = self
-                        .rib
-                        .loc_rib
-                        .best_peer(&nlri)
-                        .unwrap_or_else(|| PeerId::from(Ipv4Addr::UNSPECIFIED));
-                    proto::RouteEvent {
-                        r#type: proto::RouteEventType::Announced as i32,
-                        route: Some(grpc::route_to_proto(peer_id, nlri, route)),
-                        withdrawn_prefix: None,
-                    }
-                }
-                None => proto::RouteEvent {
-                    r#type: proto::RouteEventType::Withdrawn as i32,
-                    route: None,
-                    withdrawn_prefix: Some(nlri.to_string()),
-                },
-            };
-            let _ = self.route_tx.send(event);
-        }
+        self.route_watchers.mark_v4(&self.rib, affected);
     }
 
     /// IPv6 counterpart of [`emit_route_events`](Self::emit_route_events).
     pub(super) fn emit_route_events_v6(&self, affected: &[Nlri<Ipv6Addr>]) {
-        // Building an event converts the route to its proto form; with no
-        // `watch_routes` subscriber every one would be discarded. Subscribing
-        // takes the state lock, which the caller holds, so none can appear
-        // between this check and the sends below.
-        if self.route_tx.receiver_count() == 0 {
-            return;
-        }
-        for &nlri in affected {
-            let event = match self.rib.loc_rib_v6.best(&nlri) {
-                Some(route) => {
-                    let peer_id = self
-                        .rib
-                        .loc_rib_v6
-                        .best_peer(&nlri)
-                        .unwrap_or_else(|| PeerId::from(Ipv4Addr::UNSPECIFIED));
-                    proto::RouteEvent {
-                        r#type: proto::RouteEventType::Announced as i32,
-                        route: Some(grpc::route_v6_to_proto(peer_id, nlri, route)),
-                        withdrawn_prefix: None,
-                    }
-                }
-                None => proto::RouteEvent {
-                    r#type: proto::RouteEventType::Withdrawn as i32,
-                    route: None,
-                    withdrawn_prefix: Some(nlri.to_string()),
-                },
-            };
-            let _ = self.route_tx.send(event);
-        }
+        self.route_watchers.mark_v6(&self.rib, affected);
     }
 
     pub(super) fn propagate_to_all_peers_v6(&mut self, nlris: &[Nlri<Ipv6Addr>]) {

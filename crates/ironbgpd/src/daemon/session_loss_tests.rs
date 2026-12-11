@@ -37,7 +37,6 @@ use ironbgp_session::message::{
 };
 use ironbgp_session::transport::TerminationReason;
 use ironbgp_types::{AfiSafi, AsPath, Asn, NextHop, Nlri, Origin, PeerType};
-use tokio::sync::broadcast;
 
 use super::last_feasible_tests::{
     AS_A, AS_C, FixedOracle, LOCAL_AS, PEER_A, PEER_B, PEER_C, RESOLVABLE_V4, RESOLVABLE_V6,
@@ -127,11 +126,12 @@ fn advertised_path(msgs: &[UpdateMessage]) -> Vec<u32> {
 
 /// Every queued `RouteEvent` for `prefix`, as `(type, winning peer address)`.
 fn route_events(
-    events: &mut broadcast::Receiver<proto::RouteEvent>,
+    events: Vec<proto::RouteEvent>,
     prefix: Nlri<Ipv6Addr>,
 ) -> Vec<(proto::RouteEventType, String)> {
     let wanted = prefix.to_string();
-    std::iter::from_fn(|| events.try_recv().ok())
+    events
+        .into_iter()
         .filter_map(|e| {
             let kind = proto::RouteEventType::try_from(e.r#type).unwrap();
             match (&e.route, &e.withdrawn_prefix) {
@@ -232,7 +232,7 @@ fn session_loss_sends_no_v6_update_to_a_v4_only_peer() {
 #[test]
 fn remove_peer_withdraws_v6() {
     let (mut state, mut rx) = seeded(false);
-    let mut events = state.route_tx.subscribe();
+    let events = state.route_watchers.subscribe_synced(&state.rib);
     state.pending_removal.insert(IpAddr::V4(PEER_A));
 
     handle_session_terminated(
@@ -242,27 +242,36 @@ fn remove_peer_withdraws_v6() {
     );
 
     assert!(withdraws_v6(&sent_to(&mut state, &mut rx, PEER_B)));
-    assert_eq!(route_events(&mut events, n6()), withdrawn_event());
+    assert_eq!(
+        route_events(events.drain(&state.rib), n6()),
+        withdrawn_event()
+    );
 }
 
 #[test]
 fn session_loss_emits_v6_withdrawn_route_event() {
     let (mut state, _rx) = seeded(false);
-    let mut events = state.route_tx.subscribe();
+    let events = state.route_watchers.subscribe_synced(&state.rib);
 
     state.on_terminated(IpAddr::V4(PEER_A), TerminationReason::Unclean, true);
 
-    assert_eq!(route_events(&mut events, n6()), withdrawn_event());
+    assert_eq!(
+        route_events(events.drain(&state.rib), n6()),
+        withdrawn_event()
+    );
 }
 
 #[test]
 fn session_loss_emits_v6_announced_route_event_for_the_replacement() {
     let (mut state, _rx) = seeded(true);
-    let mut events = state.route_tx.subscribe();
+    let events = state.route_watchers.subscribe_synced(&state.rib);
 
     state.on_terminated(IpAddr::V4(PEER_A), TerminationReason::Unclean, true);
 
-    assert_eq!(route_events(&mut events, n6()), announced_event(PEER_C));
+    assert_eq!(
+        route_events(events.drain(&state.rib), n6()),
+        announced_event(PEER_C)
+    );
 }
 
 /// A prefix the lost peer never supplied has not changed, so nothing is said
@@ -273,7 +282,7 @@ fn session_loss_leaves_other_peers_v6_routes_alone() {
     let (mut state, mut rx) = seeded(false);
     feed(&mut state, PEER_C, announce(other_n6(), &[AS_C]));
     drain(&mut state, &mut rx);
-    let mut events = state.route_tx.subscribe();
+    let events = state.route_watchers.subscribe_synced(&state.rib);
 
     state.on_terminated(IpAddr::V4(PEER_A), TerminationReason::Unclean, true);
 
@@ -287,7 +296,7 @@ fn session_loss_leaves_other_peers_v6_routes_alone() {
             }
         }
     }
-    assert_eq!(route_events(&mut events, other_n6()), []);
+    assert_eq!(route_events(events.drain(&state.rib), other_n6()), []);
 }
 
 // ── Session loss against buffered and reflected routes ──────────────────────
@@ -449,12 +458,15 @@ fn seeded_gr(families: &[AfiSafi], alternative: bool) -> (DaemonState, Receivers
 #[test]
 fn gr_uncovered_v6_flush_emits_withdrawn_route_event() {
     let (mut state, mut rx) = seeded_gr(&[AfiSafi::IPV4_UNICAST], false);
-    let mut events = state.route_tx.subscribe();
+    let events = state.route_watchers.subscribe_synced(&state.rib);
 
     state.on_terminated(IpAddr::V4(PEER_A), TerminationReason::Unclean, true);
 
     assert!(withdraws_v6(&sent_to(&mut state, &mut rx, PEER_B)));
-    assert_eq!(route_events(&mut events, n6()), withdrawn_event());
+    assert_eq!(
+        route_events(events.drain(&state.rib), n6()),
+        withdrawn_event()
+    );
 }
 
 /// Entering GR helper mode re-evaluates the retained routes and reports them to
@@ -462,12 +474,15 @@ fn gr_uncovered_v6_flush_emits_withdrawn_route_event() {
 #[test]
 fn gr_stale_marking_emits_v6_route_event() {
     let (mut state, _rx) = seeded_gr(&[AfiSafi::IPV6_UNICAST], false);
-    let mut events = state.route_tx.subscribe();
+    let events = state.route_watchers.subscribe_synced(&state.rib);
 
     state.on_terminated(IpAddr::V4(PEER_A), TerminationReason::Unclean, true);
 
     assert_eq!(state.rib.loc_rib_v6.len(), 1);
-    assert_eq!(route_events(&mut events, n6()), announced_event(PEER_A));
+    assert_eq!(
+        route_events(events.drain(&state.rib), n6()),
+        announced_event(PEER_A)
+    );
 }
 
 #[test]
@@ -475,12 +490,15 @@ fn gr_deadline_expiry_withdraws_v6_and_emits_route_event() {
     let (mut state, mut rx) = seeded_gr(&[AfiSafi::IPV6_UNICAST], false);
     state.on_terminated(IpAddr::V4(PEER_A), TerminationReason::Unclean, true);
     drain(&mut state, &mut rx);
-    let mut events = state.route_tx.subscribe();
+    let events = state.route_watchers.subscribe_synced(&state.rib);
 
     state.on_gr_deadline_expired(IpAddr::V4(PEER_A));
 
     assert!(withdraws_v6(&sent_to(&mut state, &mut rx, PEER_B)));
-    assert_eq!(route_events(&mut events, n6()), withdrawn_event());
+    assert_eq!(
+        route_events(events.drain(&state.rib), n6()),
+        withdrawn_event()
+    );
 }
 
 #[test]
@@ -488,13 +506,16 @@ fn gr_deadline_expiry_replaces_v6_and_emits_route_event() {
     let (mut state, mut rx) = seeded_gr(&[AfiSafi::IPV6_UNICAST], true);
     state.on_terminated(IpAddr::V4(PEER_A), TerminationReason::Unclean, true);
     drain(&mut state, &mut rx);
-    let mut events = state.route_tx.subscribe();
+    let events = state.route_watchers.subscribe_synced(&state.rib);
 
     state.on_gr_deadline_expired(IpAddr::V4(PEER_A));
 
     let to_b = sent_to(&mut state, &mut rx, PEER_B);
     assert_eq!(advertised_path(&to_b), [LOCAL_AS, AS_C, 65300, 65301]);
-    assert_eq!(route_events(&mut events, n6()), announced_event(PEER_C));
+    assert_eq!(
+        route_events(events.drain(&state.rib), n6()),
+        announced_event(PEER_C)
+    );
 }
 
 /// RFC 4724 §4.2: stale routes not refreshed before the End-of-RIB marker are
@@ -505,12 +526,15 @@ fn gr_end_of_rib_prune_of_v6_emits_withdrawn_route_event() {
     state.on_terminated(IpAddr::V4(PEER_A), TerminationReason::Unclean, true);
     establish_a_with_gr(&mut state, &[AfiSafi::IPV6_UNICAST]);
     drain(&mut state, &mut rx);
-    let mut events = state.route_tx.subscribe();
+    let events = state.route_watchers.subscribe_synced(&state.rib);
 
     feed(&mut state, PEER_A, end_of_rib_v6());
 
     assert!(withdraws_v6(&sent_to(&mut state, &mut rx, PEER_B)));
-    assert_eq!(route_events(&mut events, n6()), withdrawn_event());
+    assert_eq!(
+        route_events(events.drain(&state.rib), n6()),
+        withdrawn_event()
+    );
 }
 
 // ── What a session loss says about other peers' IPv4 routes (#405, #107) ────
@@ -519,10 +543,9 @@ fn other_n4() -> Nlri<std::net::Ipv4Addr> {
     "172.16.0.0/12".parse().unwrap()
 }
 
-fn v4_route_events(
-    events: &mut broadcast::Receiver<proto::RouteEvent>,
-) -> Vec<(proto::RouteEventType, String)> {
-    std::iter::from_fn(|| events.try_recv().ok())
+fn v4_route_events(events: Vec<proto::RouteEvent>) -> Vec<(proto::RouteEventType, String)> {
+    events
+        .into_iter()
         .map(|e| {
             let kind = proto::RouteEventType::try_from(e.r#type).unwrap();
             let prefix = e
@@ -547,12 +570,12 @@ fn session_loss_emits_route_events_only_for_changed_v4_prefixes() {
     other.announced = vec![other_n4()];
     feed(&mut state, PEER_C, other);
     drain(&mut state, &mut rx);
-    let mut events = state.route_tx.subscribe();
+    let events = state.route_watchers.subscribe_synced(&state.rib);
 
     state.on_terminated(IpAddr::V4(PEER_A), TerminationReason::Unclean, true);
 
     assert_eq!(
-        v4_route_events(&mut events),
+        v4_route_events(events.drain(&state.rib)),
         [(proto::RouteEventType::Withdrawn, n4().to_string())]
     );
     for msg in sent_to(&mut state, &mut rx, PEER_B) {
@@ -590,9 +613,9 @@ fn expiring_a() -> (DaemonState, Receivers) {
 
 /// The `RouteEvent`s A's Restart Time expiry emits, as `(type, prefix)`.
 fn expiry_events(state: &mut DaemonState) -> Vec<(proto::RouteEventType, String)> {
-    let mut events = state.route_tx.subscribe();
+    let events = state.route_watchers.subscribe_synced(&state.rib);
     state.on_gr_deadline_expired(IpAddr::V4(PEER_A));
-    v4_route_events(&mut events)
+    v4_route_events(events.drain(&state.rib))
 }
 
 /// A `watch_routes` subscriber hears that A's two stale routes were

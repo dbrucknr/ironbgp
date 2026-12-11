@@ -95,6 +95,8 @@ The ones to graph first:
 | `ironbgpd_bgp_adj_rib_in_prefixes` / `_adj_rib_out_prefixes` | `peer` | routes received from / sent to each peer |
 | `ironbgpd_bgp_loc_rib_prefixes`, `ironbgpd_bgp_originated_routes` | `afi` | best routes; routes this daemon originates |
 | `ironbgpd_bgp_outbound_pending_prefixes`, `ironbgpd_bgp_outbound_oldest_pending_seconds` | `peer`, `afi` | routes owed to a peer and not yet queued, and how long the oldest has waited |
+| `ironbgpd_watch_routes_pending_prefixes` | — | prefixes changed and not yet sent to `WatchRoutes` clients: how far behind slow watchers are |
+| `ironbgpd_watch_lagged_total` | `stream` | `WatchPeers` streams ended with `DATA_LOSS` for falling behind |
 | `ironbgpd_bgp_initial_export_seconds` | `peer`, `afi` | Established to [End-of-RIB](../glossary.md#end-of-rib) sent: how long a full send took |
 | `ironbgpd_bgp_fib_routes_installed`, `_uninstalled`, `_blocked` | `afi` | kernel state; uninstalled routes are still advertised |
 | `ironbgpd_bgp_fib_journal_failing` | — | 1 while the journal cannot be written |

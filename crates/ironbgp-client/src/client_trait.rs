@@ -326,11 +326,14 @@ pub trait DaemonClient {
     /// filter the initial snapshot to routes that peer won. The live deltas
     /// are not filtered.
     ///
+    /// The deltas give each changed prefix's state as it is when sent:
+    /// changes made while the reader was behind are coalesced, and a slow
+    /// reader is not cut off for being slow (the daemon's ADR-083).
+    ///
     /// The first error ends the stream, since a view built from it would be
     /// wrong from then on; open a new stream for a fresh snapshot. The stream
-    /// cannot be resumed. The errors are [`ClientError::Rpc`] (`DATA_LOSS`
-    /// when the reader fell too far behind) and [`ClientError::Convert`] for a
-    /// message that breaks the schema's rules.
+    /// cannot be resumed. The errors are [`ClientError::Rpc`] and
+    /// [`ClientError::Convert`] for a message that breaks the schema's rules.
     fn watch_routes(
         &mut self,
         peer: Option<&str>,

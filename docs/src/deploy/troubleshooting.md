@@ -126,14 +126,19 @@ procedure and its limits:
 
 ## A watch stream ends with "fell behind"
 
-A client of `WatchRoutes` or `WatchPeers` (or `ironbgp watch …`) gets the
-error `watch stream fell behind; reconnect to receive a fresh snapshot` with
-gRPC status `DATA_LOSS`, and the stream ends.
+A client of `WatchPeers` (or `ironbgp watch peers`) gets the error
+`watch stream fell behind; reconnect to receive a fresh snapshot` with gRPC
+status `DATA_LOSS`, and the stream ends. `ironbgpd_watch_lagged_total{stream="peers"}`
+counts these.
 
-The daemon keeps the last 1024 changes for its watchers. A reader that falls
-further behind would have a wrong view from then on, so the stream is ended
-rather than continued with a gap. This is expected under a burst of changes
-(a full table arriving, a peer going down) with a slow reader.
+The daemon keeps the last 1024 peer changes for its watchers. A reader that
+falls further behind would have a wrong view from then on, so the stream is
+ended rather than continued with a gap.
+
+`WatchRoutes` does not end this way: a slow reader is sent each changed
+prefix as it is when the reader gets to it, and catches up
+([ADR-083](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-083--a-watchroutes-subscriber-is-owed-prefixes-not-events-and-is-never-cut-off-for-being-slow)).
+How far behind route watchers are is `ironbgpd_watch_routes_pending_prefixes`.
 
 Fix: open a new stream and rebuild the view from its snapshot (the `Current`
 events up to `EndInitial`); never patch the old view. A stream is not a

@@ -153,8 +153,10 @@ Drawn grey or dashed. Each would need a daemon metric (later, small PRs; see
 - **UPDATE channel → session writer**: UPDATEs or bytes written.
 - **Management API**: requests per second by RPC, and refusals at its bounds
   (4 MiB decode limit).
-- **Watch streams [1024] and the arrow into them**: events published,
-  subscribers' lag, and `DATA_LOSS` endings.
+- **Watch streams and the arrow into them**: events published. (The backlog
+  of route watchers, `ironbgpd_watch_routes_pending_prefixes`, and
+  `WatchPeers` [1024] `DATA_LOSS` endings, `ironbgpd_watch_lagged_total`,
+  are now exported, ADR-083.)
 - **State lock waits in progress**: a wait is recorded when it ends, so the
   lock box shows a long wait only once it is over.
 

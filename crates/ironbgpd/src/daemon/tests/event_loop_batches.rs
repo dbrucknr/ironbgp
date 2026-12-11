@@ -2353,12 +2353,12 @@ async fn run_events(
 #[tokio::test]
 async fn removing_an_established_peer_tears_it_down_once() {
     let (state, _rxs, stop_senders) = make_state(&[(REMOVED, 65099), (BYSTANDER, 65099)], 8);
-    let mut route_rx = {
+    let route_rx = {
         let mut s = state.write().await;
         establish_and_announce(&mut s, REMOVED, &[], "198.51.100.0/24");
         establish_and_announce(&mut s, BYSTANDER, &[], "192.0.2.0/24");
         s.pending_removal.insert(REMOVED);
-        s.route_tx.subscribe()
+        s.route_watchers.subscribe_synced(&s.rib)
     };
 
     run_events(
@@ -2372,10 +2372,7 @@ async fn removing_an_established_peer_tears_it_down_once() {
     )
     .await;
 
-    let mut events = vec![];
-    while let Ok(event) = route_rx.try_recv() {
-        events.push(event);
-    }
+    let events = route_rx.drain(&state.read().await.rib);
     // The removed peer's route is withdrawn, once. The other peer's route
     // did not change, so nothing is said about it (RFC 4271 §9.2, #405).
     let withdrawn: Vec<_> = events

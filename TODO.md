@@ -2478,22 +2478,15 @@ Resolved 2026-11-23 (issue #66), see CHANGELOG.md. The premise was wrong: Linux 
 `TCP_MD5SIG` on a listening socket at any time, so no rebind is needed. The real gap was
 wider: the listener installed no keys at all, for static peers either.
 
-### watch_routes broadcast channel — guaranteed delivery
+### watch_routes — resume across a reconnect
 
-The `watch_routes` gRPC stream is backed by a broadcast channel. Slow consumers that
-fall behind the channel buffer are disconnected with a "watch stream fell behind; reconnect"
-error. The BGP control plane is unaffected — this is management-API only — but it means
-`watch_routes` cannot be used for guaranteed-delivery use cases (audit logs, secondary RIB
-sync, compliance recording).
-
-If guaranteed delivery is needed: replace the broadcast channel with a persistent queue
-(e.g. bounded mpsc with back-pressure) and a snapshot + delta replay protocol so reconnecting
-clients can resume from a known position. Alternatively, document the limitation clearly
-and recommend clients use the snapshot endpoint (`list_routes`) for durable reads.
-
-A watcher that falls behind during its initial snapshot may never converge under
-sustained churn; that defect is tracked in
-[#462](https://github.com/dbrucknr/ironbgp/issues/462).
+Since ADR-083 (#462) a `watch_routes` subscriber is never cut off for being slow and
+converges to the table at any rate of change, so it can keep a secondary copy of the
+Loc-RIB in sync. It is still not a log: changes are coalesced to the latest state per
+prefix, and a stream cannot be resumed after a reconnect or a daemon restart; the client
+starts again from a new snapshot. If resuming without a full snapshot is ever needed, it
+needs a sequence number per change and a bounded record of what changed since, with a
+defined fallback to a snapshot when the record does not reach back far enough.
 
 ### Bounds and flow — follow-ups from the 2026-12-06 bounds audit
 
@@ -2538,7 +2531,8 @@ issues: #461, #462, and comments on #281, #282 and #115.
   - UPDATEs or bytes the session writer wrote to the socket;
   - management API requests per RPC, and requests refused at the 4 MiB
     decode limit;
-  - watch streams: events published, a subscriber's lag, `DATA_LOSS` endings;
+  - watch streams: events published (the route watchers' backlog and
+    `WatchPeers`' `DATA_LOSS` endings are exported since ADR-083);
   - state lock waits in progress (a wait is recorded only when it ends).
 - **Find out whether the rtnetlink notification channel can grow without
   bound.** `ironbgp-sys` `fib/linux.rs` receives kernel route notifications
