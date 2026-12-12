@@ -8,5 +8,5 @@ default subscriber of the thread that reaches the span first, and the control
 test in the same binary has none. The test now installs a global subscriber,
 which every test in the binary sets up first. It also makes another thread reach
 the span first on purpose; with the old thread-local subscriber that fails 20
-runs in 20, and with the fix there were 0 failures in 4000 runs. Lesson 19 in
+runs in 20, and with the fix there were 0 failures in 4000 runs. Lesson 20 in
 `TESTING_LESSONS.md`.

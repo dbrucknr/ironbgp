@@ -408,7 +408,27 @@ tests force the collision by offering a held port (#500).
 before it fails? Does a test force the retry (`Site::offer_first` with a held
 port) and check that the outcome is the one without it?
 
-## 19. A thread-local log subscriber sees only callsites its thread reached first
+## 19. Test a bound with every lock that stands in front of it
+
+**The rule.** A latency bound on a lock ("waits for one hold") holds only if
+nothing the caller takes *before* that lock is held longer. Run the bound's
+test in each configuration that adds such a step, and count the waits at the
+step the caller queues on first.
+
+**What happened.** ADR-064 bounded a single change behind a batch to one hold
+of the state lock, and its test ran with `store: None`. ADR-073 later put the
+originated-route store's journal in front of the state lock, and a batch held
+it for all of its holds. With the store on (the pilot's configuration) a single
+change waited for the whole batch, 386 ms against 3 ms, and the state lock's
+own trace showed no wait at all, because the change queued on the journal
+first. The audit of 2026-12-12 found it (#523). The test now also runs with
+the store, and counts the batch holds between the change's place in the
+journal's queue and its grant.
+
+**Check.** What does the caller take before the lock the test traces? Is the
+test run with each setting that adds one?
+
+## 20. A thread-local log subscriber sees only callsites its thread reached first
 
 **The rule.** A test that asserts on log output must not depend on a
 `tracing` subscriber set with `set_default` (thread-local) when other tests
