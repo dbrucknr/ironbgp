@@ -57,6 +57,11 @@
 //                                                                      (grpc_originate_batch, grpc_withdraw_batch, and
 //                                                                      grpc_originate_batch_check reads; ADR-064), so the
 //                                                                      count is its holds and each sample one hold's time
+//     ironbgpd_originated_store_journal_wait_seconds{kind}       — with the originated-route store on, how long a single
+//                                                                      change waited for the store's journal before it was
+//                                                                      written (kind: grpc_originate|grpc_withdraw). A batch
+//                                                                      holds the journal one hold at a time, so this is at
+//                                                                      most one batch hold and its store write (#523)
 //     ironbgpd_event_loop_batch_events                           — events coalesced under one `event_batch` lock hold
 //     ironbgp_session_event_send_blocked_seconds{peer}           — how long a session's events waited for room in its full
 //                                                                      event channel. The task is not parked: it holds the events,
@@ -93,7 +98,17 @@
 //                                                                      MP_UNREACH_NLRI or End-of-RIB. family: ipv4_unicast|
 //                                                                      ipv6_unicast|ipv4_multicast|ipv6_multicast|other;
 //                                                                      kind: announcement|withdrawal|end_of_rib
+//     ironbgpd_bgp_gr_stale_routes_removed_total{peer, family, reason}
+//                                                                    — Graceful Restart stale routes deleted because the peer
+//                                                                      did not refresh them: reason end_of_rib (RFC 4724 §4.2,
+//                                                                      still stale at the family's End-of-RIB) or stale_timer
+//                                                                      (RFC 8538 §4.1). family: ipv4_unicast|ipv6_unicast.
+//                                                                      No series until a route is removed
 //     ironbgpd_sidecar_write_failures_total                      — AddPeer/RemovePeer changes that were not saved
+//     ironbgpd_single_change_waited_past_one_hold_total{kind}    — single changes that waited for the originated-route
+//                                                                      store's journal through more than one hold of a batch,
+//                                                                      which the design rules out (#523); each is also logged
+//                                                                      at WARN. No series until one does
 //     ironbgpd_grpc_requests_too_large_total{method}             — management requests refused, before the method ran,
 //                                                                      for being over the 4 MiB request limit
 //                                                                      (`grpc::MAX_REQUEST_BYTES`, ADR-061); method is the
@@ -666,6 +681,23 @@ pub fn on_unnegotiated_discard(peer: IpAddr, family: &'static str, kind: &'stati
         "kind" => kind
     )
     .increment(1);
+}
+
+/// Add `count` to `ironbgpd_bgp_gr_stale_routes_removed_total`: Graceful
+/// Restart stale routes of `peer` deleted because the peer did not refresh
+/// them. `family` and `reason` come from closed sets (`ipv4_unicast` /
+/// `ipv6_unicast`; `end_of_rib` / `stale_timer`). A `count` of `0` is a no-op.
+pub fn on_gr_stale_removed(peer: IpAddr, family: &'static str, reason: &'static str, count: usize) {
+    if count == 0 {
+        return;
+    }
+    metrics::counter!(
+        "ironbgpd_bgp_gr_stale_routes_removed_total",
+        "peer" => peer.to_string(),
+        "family" => family,
+        "reason" => reason
+    )
+    .increment(count as u64);
 }
 
 #[cfg(test)]
