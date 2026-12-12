@@ -58,7 +58,7 @@ use futures::{SinkExt, StreamExt};
 use ironbgp_session::framing::BgpCodec;
 use ironbgp_session::message::{BgpMessage, Capability, OpenMessage, PathAttribute};
 use ironbgp_types::AfiSafi;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::codec::Framed;
 
@@ -177,13 +177,33 @@ where
     }
 }
 
-async fn hold_forever(mut framed: Framed<TcpStream, BgpCodec>) {
+/// Holds the session open until it ends: every message ironbgpd sends is read
+/// and handed to `on_message`, and KEEPALIVEs go out on `schedule`, which no
+/// received message moves. Returns what ended it: `None` for a closed
+/// connection or a KEEPALIVE that could not be sent, `Some(error)` for a
+/// message that did not decode.
+async fn hold_open<S, E>(
+    framed: &mut S,
+    schedule: &mut tokio::time::Interval,
+    mut on_message: impl FnMut(&BgpMessage),
+) -> Option<E>
+where
+    S: futures::Stream<Item = Result<BgpMessage, E>> + futures::Sink<BgpMessage> + Unpin,
+{
     loop {
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        if framed.send(BgpMessage::Keepalive).await.is_err() {
-            return;
+        match next_keeping_alive(framed, schedule).await? {
+            Ok(message) => on_message(&message),
+            Err(error) => return Some(error),
         }
     }
+}
+
+/// Holds an observer's session open once its outcome is printed.
+async fn hold_forever(
+    mut framed: Framed<TcpStream, BgpCodec>,
+    mut schedule: tokio::time::Interval,
+) {
+    hold_open(&mut framed, &mut schedule, |_| {}).await;
 }
 
 async fn source(stream: TcpStream) {
@@ -199,8 +219,12 @@ async fn source(stream: TcpStream) {
     // originate a Partial-clear instance to relay in the first place). Hand-
     // rolling the raw frame is required, mirroring
     // `mock_bgp_fault_peer.rs`'s `attribute_flags_conflict_frame()` pattern.
-    let mut stream = framed.into_inner();
-    if stream
+    // Written straight to the socket, beside the codec: the codec has
+    // nothing buffered to send once the handshake is done.
+    let mut framed = framed;
+    let mut schedule = keepalive_schedule();
+    if framed
+        .get_mut()
         .write_all(&unknown_transitive_partial_clear_frame())
         .await
         .is_err()
@@ -212,36 +236,13 @@ async fn source(stream: TcpStream) {
          {UNKNOWN_TRANSITIVE_TYPE}, Partial bit genuinely clear on the wire) and \
          unknown-non-transitive (type {UNKNOWN_NONTRANSITIVE_TYPE}) attributes"
     );
-
-    let mut buf = [0u8; 256];
-    loop {
-        tokio::select! {
-            () = tokio::time::sleep(Duration::from_secs(3)) => {
-                if stream.write_all(&keepalive_frame()).await.is_err() {
-                    return;
-                }
-            }
-            n = stream.read(&mut buf) => {
-                if matches!(n, Ok(0) | Err(_)) {
-                    return;
-                }
-            }
-        }
-    }
+    hold_open(&mut framed, &mut schedule, |_| {}).await;
 }
 
 /// Marker + length + type — RFC 4271 §4.1.
 const HEADER_LEN: u16 = 19;
 const MARKER_VALID: [u8; 16] = [0xFF; 16];
 const MSG_TYPE_UPDATE: u8 = 2;
-const MSG_TYPE_KEEPALIVE: u8 = 4;
-
-fn keepalive_frame() -> Vec<u8> {
-    let mut frame = MARKER_VALID.to_vec();
-    frame.extend_from_slice(&HEADER_LEN.to_be_bytes());
-    frame.push(MSG_TYPE_KEEPALIVE);
-    frame
-}
 
 /// Hand-rolled UPDATE for [`TEST_PREFIX`] carrying well-formed mandatory
 /// attributes plus the two unrecognized-attribute test cases, with the
@@ -337,7 +338,7 @@ async fn observer(stream: TcpStream) {
                      nontransitive_present={nontransitive_present}"
                 );
 
-                hold_forever(framed).await;
+                hold_forever(framed, schedule).await;
                 return;
             }
             Some(Ok(_)) => {}
@@ -409,26 +410,14 @@ async fn unimplemented_family_source(stream: TcpStream) {
         }
     }
     println!("sent the EVPN UPDATEs, then {LATER_PREFIX}");
-    loop {
-        tokio::select! {
-            () = tokio::time::sleep(Duration::from_secs(3)) => {
-                if framed.send(BgpMessage::Keepalive).await.is_err() {
-                    println!("SOURCE_CLOSED: keepalive failed");
-                    return;
-                }
-            }
-            message = framed.next() => match message {
-                Some(Ok(BgpMessage::Notification(n))) => {
-                    println!("SOURCE_NOTIFICATION: {n:?}");
-                }
-                Some(Ok(_)) => {}
-                other => {
-                    println!("SOURCE_CLOSED: {other:?}");
-                    return;
-                }
-            },
+    let mut schedule = keepalive_schedule();
+    let ended = hold_open(&mut framed, &mut schedule, |message| {
+        if let BgpMessage::Notification(n) = message {
+            println!("SOURCE_NOTIFICATION: {n:?}");
         }
-    }
+    })
+    .await;
+    println!("SOURCE_CLOSED: {ended:?}");
 }
 
 async fn unimplemented_family_observer(stream: TcpStream) {
@@ -450,7 +439,7 @@ async fn unimplemented_family_observer(stream: TcpStream) {
         }
     }
     println!("SCENARIO_OUTCOME: unimplemented_family mixed_prefix={mixed} later_prefix={later}");
-    hold_forever(framed).await;
+    hold_forever(framed, schedule).await;
 }
 
 #[cfg(test)]
@@ -516,8 +505,14 @@ mod tests {
             let message = next_keeping_alive(&mut peer, &mut schedule).await;
             assert!(matches!(message, Some(Ok(BgpMessage::Keepalive))));
         }
+        assert_keepalives_kept_up(&peer.sent, start);
+    }
+
+    /// Checks that `sent` holds a KEEPALIVE at least every
+    /// [`KEEPALIVE_INTERVAL`] from `start` until now.
+    fn assert_keepalives_kept_up(sent: &[tokio::time::Instant], start: tokio::time::Instant) {
         let mut last = start;
-        for at in &peer.sent {
+        for at in sent {
             assert!(
                 *at - last <= KEEPALIVE_INTERVAL,
                 "a gap of {:?}",
@@ -527,14 +522,53 @@ mod tests {
         }
         assert!(
             tokio::time::Instant::now() - last <= KEEPALIVE_INTERVAL,
-            "sent {} KEEPALIVEs in 60 s, the last at {:?}",
-            peer.sent.len(),
+            "sent {} KEEPALIVEs, the last at {:?}",
+            sent.len(),
             last - start
         );
-        assert!(
-            peer.sent.len() >= 19,
-            "{} KEEPALIVEs in 60 s",
-            peer.sent.len()
-        );
+        assert!(sent.len() >= 19, "{} KEEPALIVEs in 60 s", sent.len());
+    }
+
+    /// [`hold_open`] is the loop every role holds its session in (both
+    /// sources, and both observers through [`hold_forever`]). With the
+    /// daemon sending every 2.9 s for 60 s it must still send a KEEPALIVE at
+    /// least every 3 s, hand every received message to the caller, and
+    /// return `None` when the daemon closes the connection.
+    #[tokio::test(start_paused = true)]
+    async fn hold_open_keeps_alive_under_a_chatty_peer_and_ends_on_close() {
+        let (tx, incoming) = futures::channel::mpsc::unbounded();
+        let mut peer = Peer {
+            incoming,
+            sent: Vec::new(),
+        };
+        let start = tokio::time::Instant::now();
+        let sender = tokio::spawn(async move {
+            let mut sent = 0;
+            while start.elapsed() < Duration::from_secs(60) {
+                tokio::time::sleep(Duration::from_millis(2900)).await;
+                tx.unbounded_send(Ok(BgpMessage::Keepalive)).unwrap();
+                sent += 1;
+            }
+            sent
+        });
+        let mut schedule = keepalive_schedule();
+        let mut received = 0;
+        let ended = hold_open(&mut peer, &mut schedule, |_| received += 1).await;
+        assert_eq!(ended, None);
+        assert_eq!(received, sender.await.unwrap());
+        assert_keepalives_kept_up(&peer.sent, start);
+    }
+
+    /// A message that fails to decode ends [`hold_open`] with its error.
+    #[tokio::test(start_paused = true)]
+    async fn hold_open_returns_a_decode_error() {
+        let (tx, incoming) = futures::channel::mpsc::unbounded();
+        let mut peer = Peer {
+            incoming,
+            sent: Vec::new(),
+        };
+        tx.unbounded_send(Err(())).unwrap();
+        let mut schedule = keepalive_schedule();
+        assert_eq!(hold_open(&mut peer, &mut schedule, |_| {}).await, Some(()));
     }
 }
