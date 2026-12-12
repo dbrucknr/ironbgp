@@ -55,6 +55,7 @@ use testcontainers::{
 };
 
 pub use images::{e2e_image, image_reference};
+pub use keepalive::keepalive_every;
 
 // ── Docker image names ────────────────────────────────────────────────────────
 
@@ -237,6 +238,7 @@ pub fn daemon_binary() -> PathBuf {
 // ── Docker network management ─────────────────────────────────────────────────
 
 pub mod images;
+pub mod keepalive;
 pub mod receiving_next_hop;
 pub mod subnet;
 

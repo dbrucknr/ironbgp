@@ -49,6 +49,7 @@
 
 #![forbid(unsafe_code)]
 
+use ironbgp_e2e::keepalive_every;
 use std::net::Ipv4Addr;
 use std::time::Duration;
 
@@ -175,10 +176,7 @@ async fn two_byte_observer(stream: TcpStream) {
     let parts = framed.into_parts();
     let mut stream = parts.io;
     let mut buf: Vec<u8> = parts.read_buf.to_vec();
-    let mut keepalive = tokio::time::interval_at(
-        tokio::time::Instant::now() + Duration::from_secs(3),
-        Duration::from_secs(3),
-    );
+    let mut keepalive = keepalive_every(Duration::from_secs(3));
 
     loop {
         let (msg_type, body) = read_raw_message(&mut stream, &mut buf, &mut keepalive).await;

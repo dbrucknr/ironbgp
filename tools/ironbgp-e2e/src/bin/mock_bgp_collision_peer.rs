@@ -45,6 +45,7 @@
 
 #![forbid(unsafe_code)]
 
+use ironbgp_e2e::keepalive_every;
 use std::net::Ipv4Addr;
 use std::time::Duration;
 
@@ -386,13 +387,4 @@ async fn hold_open(mut framed: Framed<TcpStream, BgpCodec>) {
             }
         }
     }
-}
-
-/// A KEEPALIVE timer whose first tick is one `period` from now. Unlike a
-/// `sleep` created inside a `select!` loop, it is not restarted by each
-/// message received.
-fn keepalive_every(period: Duration) -> tokio::time::Interval {
-    let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    interval
 }
