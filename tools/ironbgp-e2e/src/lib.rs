@@ -7339,6 +7339,12 @@ pub struct ConfederationRoleHarness {
     pub frr_external_id: String,
     /// Container ID of the external GoBGP (no Role).
     pub external_id: String,
+    /// The FRR member's address.
+    pub frr_ip: IpAddr,
+    /// The external GoBGP's address.
+    pub external_ip: IpAddr,
+    /// ironbgpd's address, as its peers see it.
+    pub ironbgpd_ip: IpAddr,
     _network: DockerNetwork,
 }
 
@@ -7434,6 +7440,9 @@ impl ConfederationRoleHarness {
             frr_id: frr.0.clone(),
             frr_external_id: frr_external.0.clone(),
             external_id: external.0.clone(),
+            frr_ip: IpAddr::V4(frr_ip),
+            external_ip: IpAddr::V4(external_ip),
+            ironbgpd_ip: IpAddr::V4(ironbgp_ip_str.parse().unwrap()),
             _frr: frr,
             _frr_external: frr_external,
             _external: external,
@@ -7447,6 +7456,120 @@ impl ConfederationRoleHarness {
             client,
             _network: network,
         }
+    }
+}
+
+/// Resets GoBGP's session with `neighbor` (`gobgp neighbor <addr> reset`):
+/// GoBGP sends a Cease and connects again.
+///
+/// # Panics
+///
+/// Panics if the command cannot be run or fails.
+pub fn gobgp_reset_neighbor(container_id: &str, neighbor: IpAddr) {
+    let out = Command::new("docker")
+        .args([
+            "exec",
+            container_id,
+            "gobgp",
+            "neighbor",
+            &neighbor.to_string(),
+            "reset",
+        ])
+        .output()
+        .expect("docker exec gobgp neighbor reset");
+    assert!(
+        out.status.success(),
+        "gobgp neighbor {neighbor} reset failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Evidence that ironbgpd's sessions with some peers stayed up, without a
+/// reset, from [`begin`](Self::begin) to [`check`](Self::check): a test that
+/// judges a route's absence needs it, because a dropped session also removes
+/// routes (TESTING_LESSONS.md lesson 2).
+///
+/// The oracle is ironbgpd's `uptime_seconds`, whole seconds since the session
+/// reached Established. A session that stayed up gains at least the whole
+/// seconds that passed between the last reading in `begin` and the first in
+/// `check`. One that was re-established in between restarted from zero, and
+/// gains less, provided it had been up long enough at `begin` (`begin` waits
+/// for [`SessionContinuity::MIN_UPTIME`]).
+pub struct SessionContinuity {
+    began: tokio::time::Instant,
+    uptimes: Vec<(IpAddr, u64)>,
+}
+
+impl SessionContinuity {
+    /// The uptime each session must have at `begin`, so that a reset after it
+    /// shows as a smaller uptime at `check`.
+    pub const MIN_UPTIME: u64 = 3;
+
+    /// Records each peer's uptime once its session is Established and has
+    /// been up for [`MIN_UPTIME`](Self::MIN_UPTIME).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(String)` if a session is not there within `timeout`.
+    pub async fn begin(
+        client: &mut IronbgpClient,
+        peers: &[IpAddr],
+        timeout: Duration,
+    ) -> Result<Self, String> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut uptimes = Vec::new();
+        for &peer in peers {
+            loop {
+                let state = client
+                    .get_peer(peer)
+                    .await
+                    .map_err(|e| format!("{peer}: {e}"))?;
+                if state.session_state == SessionState::Established
+                    && state.uptime_seconds >= Self::MIN_UPTIME
+                {
+                    uptimes.push((peer, state.uptime_seconds));
+                    break;
+                }
+                if tokio::time::Instant::now() > deadline {
+                    return Err(format!(
+                        "session with {peer} not up for {}s: {state:?}",
+                        Self::MIN_UPTIME
+                    ));
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+        Ok(Self {
+            began: tokio::time::Instant::now(),
+            uptimes,
+        })
+    }
+
+    /// Checks that every session is still Established and was not reset
+    /// since [`begin`](Self::begin).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(String)` naming the first session that is down, or whose
+    /// uptime shows a reset.
+    pub async fn check(&self, client: &mut IronbgpClient) -> Result<(), String> {
+        let elapsed = self.began.elapsed().as_secs();
+        for &(peer, before) in &self.uptimes {
+            let state = client
+                .get_peer(peer)
+                .await
+                .map_err(|e| format!("{peer}: {e}"))?;
+            if state.session_state != SessionState::Established {
+                return Err(format!("session with {peer} is down: {state:?}"));
+            }
+            if state.uptime_seconds < before + elapsed {
+                return Err(format!(
+                    "session with {peer} was reset: uptime {}s, was {before}s {elapsed}s ago",
+                    state.uptime_seconds
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
