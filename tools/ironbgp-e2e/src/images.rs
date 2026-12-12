@@ -354,7 +354,9 @@ mod tests {
                 }
                 let text = std::fs::read_to_string(&path).expect("read a source file");
                 found.extend(
-                    hardcoded_tags(&text).map(|line| format!("{}: {line}", path.display())),
+                    hardcoded_tags(&text)
+                        .chain(bare_image_arguments(&text))
+                        .map(|line| format!("{}: {line}", path.display())),
                 );
             }
         }
@@ -370,6 +372,44 @@ mod tests {
             .map(str::trim)
             .filter(|line| !line.starts_with("//"))
             .filter(|line| line.contains("\"latest\"") || line.contains(":latest"))
+    }
+
+    /// The lines of `text` that pass an image constant straight to a
+    /// `Command`'s `.args([…])`: Docker reads a bare name as `name:latest`.
+    /// The `docker_start*` helpers take a constant and resolve it themselves.
+    fn bare_image_arguments(text: &str) -> impl Iterator<Item = &str> {
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        let mut found = Vec::new();
+        for (i, line) in lines.iter().enumerate() {
+            let Some(name) = line.strip_suffix(',') else {
+                continue;
+            };
+            if !(name.ends_with("_IMAGE")
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+            {
+                continue;
+            }
+            let opener = lines[..i]
+                .iter()
+                .rev()
+                .find(|l| l.ends_with('(') || l.ends_with(".args(["));
+            if opener.is_some_and(|l| l.ends_with(".args([")) {
+                found.push(*line);
+            }
+        }
+        found.into_iter()
+    }
+
+    /// The pre-fix `Ipv6AcceptHarness` passed `MOCK_BGP_DIALER_IMAGE` to
+    /// `docker run` as is.
+    #[test]
+    fn the_bare_argument_check_sees_the_old_docker_run() {
+        let old = "Command::new(\"docker\")\n    .args([\n        \"run\",\n        &dialer_name,\n        MOCK_BGP_DIALER_IMAGE,\n        &dial_target,\n    ])";
+        assert_eq!(bare_image_arguments(old).count(), 1);
+        let helper = "let bird = docker_start(\n    &name,\n    BIRD_IMAGE,\n    &network,\n)";
+        assert_eq!(bare_image_arguments(helper).count(), 0);
     }
 
     #[test]

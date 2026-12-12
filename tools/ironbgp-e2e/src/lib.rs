@@ -5343,7 +5343,7 @@ impl Ipv6AcceptHarness {
                 &format!("{grpc_host_port}:{IRONBGPD_GRPC_PORT}"),
                 "-v",
                 &format!("{ironbgpd_config_path}:/etc/ironbgpd.toml"),
-                IRONBGPD_IMAGE,
+                &image_reference(IRONBGPD_IMAGE),
                 "/etc/ironbgpd.toml",
             ])
             .stdout(Stdio::null())
@@ -5364,7 +5364,7 @@ impl Ipv6AcceptHarness {
                 &dialer_addr.to_string(),
                 "--name",
                 &dialer_name,
-                MOCK_BGP_DIALER_IMAGE,
+                &image_reference(MOCK_BGP_DIALER_IMAGE),
                 &dial_target,
             ])
             .stdout(Stdio::null())
