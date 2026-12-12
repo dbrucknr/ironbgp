@@ -433,8 +433,10 @@ test run with each setting that adds one?
 **The rule.** A test that asserts on log output must not depend on a
 `tracing` subscriber set with `set_default` (thread-local) when other tests
 in the same process can reach the same spans or events. Put such a test in a
-binary of its own with one test, or install one global subscriber that every
-test in the binary sets up first, before anything logs.
+binary of its own with one test, or install a global subscriber first. In a
+binary of many tests, that is `log_capture::guard_interest` (ironbgpd): a
+global subscriber that logs nothing but answers "sometimes" for every
+callsite, so each line is decided by the current thread's subscriber.
 
 **What happened.** `tracing` caches, per process, whether any subscriber wants
 a callsite, decided when the callsite is first reached. While only one
@@ -449,10 +451,14 @@ under nextest, which runs each test in a process of its own. The test file
 already followed `send_hold_log.rs`'s "one test per binary" rule until the
 control test was added beside it. It now installs a global subscriber, and
 it makes another thread reach the span first on purpose: with
-`set_default`, that fails 20 runs in 20 (#541).
+`set_default`, that fails 20 runs in 20. The ironbgpd unit-test binary had
+the same exposure in `log_capture::capture` and its other `set_default`
+sites; a forced-ordering test there loses the line entirely without the
+guard (#541).
 
 **Check.** Does the binary hold another test that logs, or that reaches the
-same spans, while this one captures with `set_default`? Does the test force
-the order that breaks it (another thread reaching the callsite first),
-rather than waiting for the scheduler to find it?
+same spans or events, while this one captures with `set_default`? Which
+callsites do the assertions depend on: an event's own fields, or a span's?
+Does the test force the order that breaks it (another thread reaching the
+callsite first), rather than waiting for the scheduler to find it?
 
