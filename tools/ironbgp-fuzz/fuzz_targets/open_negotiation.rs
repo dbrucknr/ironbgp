@@ -290,15 +290,27 @@ fuzz_target!(|data: &[u8]| {
     if claims_zero {
         must_refuse.push("RFC 7607 §2: peer AS zero");
     }
-    let mut roles: Vec<_> = open
+    // Every Role capability received counts, by its wire value: RFC 9234
+    // §4.1 assigns 0-4, and a value outside Table 2 (5-255, which decodes
+    // as an unknown capability) cannot correspond to any local Role.
+    // A code-9 capability of any length but 1 is malformed, carries no
+    // Role, and is not judged here.
+    let mut roles: Vec<u8> = open
         .capabilities
         .iter()
         .filter_map(|c| match c {
-            Capability::Role(role) => Some(*role),
+            Capability::Role(role) => Some(match role {
+                Role::Provider => 0,
+                Role::RouteServer => 1,
+                Role::RsClient => 2,
+                Role::Customer => 3,
+                Role::Peer => 4,
+            }),
+            Capability::Unknown { code: 9, value } if value.len() == 1 => Some(value[0]),
             _ => None,
         })
         .collect();
-    roles.sort_by_key(|r| format!("{r:?}"));
+    roles.sort_unstable();
     roles.dedup();
     if roles.len() > 1 {
         must_refuse.push("RFC 9234 §4.2: Role capabilities that differ");
@@ -306,14 +318,16 @@ fuzz_target!(|data: &[u8]| {
     // RFC 9234 §4.2, Table 2: "If the BGP Role Capability is advertised, and
     // one is also received from the peer, the Roles MUST correspond". The
     // capability is for eBGP sessions; an internal one is not judged.
-    let corresponds = |ours: Role, theirs: Role| {
+    // Table 2 by wire value: Provider 0 - Customer 3, RS 1 - RS-Client 2,
+    // Peer 4 - Peer 4.
+    let corresponds = |ours: Role, theirs: u8| {
         matches!(
             (ours, theirs),
-            (Role::Provider, Role::Customer)
-                | (Role::Customer, Role::Provider)
-                | (Role::RouteServer, Role::RsClient)
-                | (Role::RsClient, Role::RouteServer)
-                | (Role::Peer, Role::Peer)
+            (Role::Provider, 3)
+                | (Role::Customer, 0)
+                | (Role::RouteServer, 2)
+                | (Role::RsClient, 1)
+                | (Role::Peer, 4)
         )
     };
     let role_judged = peer_as.is_some() && !internal;
