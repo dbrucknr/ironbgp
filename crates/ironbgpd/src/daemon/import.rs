@@ -396,6 +396,7 @@ pub(super) fn retire_routes<A: IpAddress>(
 /// state however it got there. Idempotent: re-running with nothing changed
 /// yields only `Unchanged` best-path changes and no blackhole changes
 /// (property-tested).
+#[cfg(test)]
 pub(crate) fn reapply_import_policy<A: ScopeFamily>(
     peer: PeerId,
     adj_rib_in: &AdjRibIn<A>,
@@ -405,10 +406,40 @@ pub(crate) fn reapply_import_policy<A: ScopeFamily>(
     gate: &IngressGate,
     oracle: &dyn NextHopOracle,
 ) -> RibEffects<A> {
+    reapply_import_policy_except(
+        peer,
+        adj_rib_in,
+        loc_rib,
+        book,
+        pipeline,
+        gate,
+        oracle,
+        &|_| false,
+    )
+}
+
+/// [`reapply_import_policy`], leaving alone the prefixes `held` names: those
+/// whose route selection is still deferred (RFC 4724 §4.1, ADR-088). No peer
+/// route of theirs is in the Loc-RIB or the book, and their selection, when
+/// it comes, judges the Adj-RIB-In as it is then.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reapply_import_policy_except<A: ScopeFamily>(
+    peer: PeerId,
+    adj_rib_in: &AdjRibIn<A>,
+    loc_rib: &mut LocRib<A>,
+    book: &mut BlackholeBook<A>,
+    pipeline: &ImportPipeline<'_, A>,
+    gate: &IngressGate,
+    oracle: &dyn NextHopOracle,
+    held: &dyn Fn(&Nlri<A>) -> bool,
+) -> RibEffects<A> {
     let mut tally = ImportTally::default();
     let mut effects = RibEffects::default();
     effects.best.reserve(adj_rib_in.len());
     for (nlri, raw) in adj_rib_in.shared_routes() {
+        if held(nlri) {
+            continue;
+        }
         let mut decision = pipeline.classify_gated(gate, raw);
         decision.share_if_unchanged(raw);
         tally.record(&decision);

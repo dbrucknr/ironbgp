@@ -1,32 +1,82 @@
 // daemon/deferral.rs — RFC 4724 §4.1 Restarting-Speaker Selection_Deferral_Timer.
 #[allow(clippy::wildcard_imports)]
 use super::*;
+use std::collections::BTreeSet;
 use std::time::Duration;
 
-/// Tracks outbound-advertisement deferral for the Restarting-Speaker role
-/// (RFC 4724 §4.1), independently per address family.
+/// The most pending prefixes one [`DaemonState::step_selection`] selects.
+/// Each costs one import per peer that holds a route for it, and one FIB
+/// change.
+pub(crate) const SELECTION_STEP_PREFIXES: usize = 4096;
+
+/// How long one [`DaemonState::step_selection`] selects before it stops,
+/// checked every 64 prefixes: the hold of the state lock that ADR-022 sets
+/// for whole-table work.
+pub(crate) const SELECTION_STEP_TIME: Duration = Duration::from_millis(2);
+
+/// The RFC 4724 §4.1 Restarting-Speaker deferral of route selection,
+/// independently per address family (ADR-088, which supersedes the
+/// export-only design this type had before #546).
 ///
-/// Scoped to **outbound advertisement only** — Loc-RIB/FIB computation is
-/// unaffected — matching how BIRD implements graceful restart recovery
-/// (`nest/proto.c`: "deferring export of routes to protocols until routing
-/// tables are refilled") rather than the RFC's literal "defer route
-/// selection" text. See `daemon/config.rs`'s `selection_deferral_time` doc
-/// comment for the full rationale.
+/// RFC 4724 §4.1: the Restarting Speaker "MUST defer route selection for an
+/// address family until it either (a) receives the End-of-RIB marker from
+/// all its peers (excluding the ones with the "Restart State" bit set in the
+/// received capability and excluding the ones that do not advertise the
+/// graceful restart capability) or (b) the Selection_Deferral_Timer referred
+/// to below has expired. It is noted that prior to route selection, the
+/// speaker has no routes to advertise to its peers and no routes to update
+/// the forwarding state."
 ///
-/// Each family releases — permanently, a one-way latch — as soon as either
-/// (a) [`recompute`](Self::recompute) finds every configured, GR-capable,
-/// non-restarting peer has sent that family's End-of-RIB marker, or (b)
-/// [`force_release`](Self::force_release) is called (the
-/// Selection_Deferral_Timer expiry path). Once released, a family never
-/// re-defers even if a peer later disconnects.
+/// Each family moves through three [`Phase`]s, one way:
+///
+/// - [`Phase::Deferred`]: what peers send goes into their Adj-RIBs-In only.
+///   No peer route reaches the Loc-RIB, the FIB or another peer; the
+///   prefixes touched are recorded as *pending* selection. Locally originated
+///   routes enter the Loc-RIB at once, but are not programmed or advertised
+///   either: their prefixes are pending too when there is a FIB to program.
+/// - [`Phase::Selecting`]: the gate has released (path (a) or (b)). The
+///   daemon selects the pending prefixes in prefix order, a bounded step per
+///   hold of the state lock ([`DaemonState::step_selection`]), and programs
+///   each prefix's result as it is selected. A prefix not pending is handled
+///   as usual. Advertisement still waits.
+/// - [`Phase::Released`]: nothing is pending. Every established peer is sent
+///   the family's table and its End-of-RIB, and the family is handled as
+///   usual from then on. It never defers again, even if a peer later
+///   disconnects.
 pub(crate) struct SelectionDeferral {
     /// `None` when there is no timer to wait for: the feature is disabled,
     /// or the timer has yet to be started (see [`held`](Self::held)).
     deadline: Option<Instant>,
     /// How long the timer runs, for [`start_timer`](Self::start_timer).
     duration: Duration,
-    v4_released: bool,
-    v6_released: bool,
+    v4: Phase,
+    v6: Phase,
+    /// The IPv4 prefixes whose selection is still owed: every prefix a peer
+    /// announced or withdrew while the family was deferred, and every
+    /// locally originated prefix whose forwarding was held back. Bounded by
+    /// the prefixes of the Adj-RIBs-In (each bounded by its peer's
+    /// `max_prefixes`) and of the originated table. Empty once released.
+    pending_v4: BTreeSet<Nlri<Ipv4Addr>>,
+    /// IPv6 counterpart of `pending_v4`.
+    pending_v6: BTreeSet<Nlri<Ipv6Addr>>,
+    /// The most prefixes one [`DaemonState::step_selection`] selects:
+    /// [`SELECTION_STEP_PREFIXES`], or less in tests, which show that the
+    /// result does not depend on it.
+    step_prefixes: usize,
+}
+
+/// Where one address family stands in the restarting speaker's deferral of
+/// route selection. See [`SelectionDeferral`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Phase {
+    /// Waiting for End-of-RIB or the timer: no selection of peers' routes,
+    /// no forwarding change, no advertisement.
+    Deferred,
+    /// Released; the pending prefixes are being selected. No advertisement
+    /// yet.
+    Selecting,
+    /// Selected and advertised as usual.
+    Released,
 }
 
 impl SelectionDeferral {
@@ -53,15 +103,18 @@ impl SelectionDeferral {
         Self {
             deadline: None,
             duration: Duration::from_secs(u64::from(deferral_secs)),
-            v4_released: false,
-            v6_released: false,
+            v4: Phase::Deferred,
+            v6: Phase::Deferred,
+            pending_v4: BTreeSet::new(),
+            pending_v6: BTreeSet::new(),
+            step_prefixes: SELECTION_STEP_PREFIXES,
         }
     }
 
     /// Starts the timer, if there is still something to defer and it is not
     /// running.
     pub(crate) fn start_timer(&mut self, now: Instant) {
-        if !(self.v4_released && self.v6_released) {
+        if self.v4 == Phase::Deferred || self.v6 == Phase::Deferred {
             self.deadline.get_or_insert(now + self.duration);
         }
     }
@@ -72,19 +125,21 @@ impl SelectionDeferral {
         Self {
             deadline: None,
             duration: Duration::ZERO,
-            v4_released: true,
-            v6_released: true,
+            v4: Phase::Released,
+            v6: Phase::Released,
+            pending_v4: BTreeSet::new(),
+            pending_v6: BTreeSet::new(),
+            step_prefixes: SELECTION_STEP_PREFIXES,
         }
     }
 
     /// Deadline to sleep until, or `None` when there is nothing left to wait
-    /// for (either both families already released, or the feature is
-    /// disabled).
+    /// for (no family still deferred, or the feature is disabled).
     pub(crate) fn pending_deadline(&self) -> Option<Instant> {
-        if self.v4_released && self.v6_released {
-            None
-        } else {
+        if self.v4 == Phase::Deferred || self.v6 == Phase::Deferred {
             self.deadline
+        } else {
+            None
         }
     }
 
@@ -115,11 +170,12 @@ impl SelectionDeferral {
     /// family", and a peer that does not exchange the family (RFC 4760 §8)
     /// has no End-of-RIB to send for it (#426).
     ///
-    /// Idempotent and one-way: a family already released is left untouched
+    /// Idempotent and one-way: a family no longer deferred is left untouched
     /// and always contributes `false` to the returned tuple, regardless of
     /// what the current inputs would otherwise imply.
     ///
-    /// Returns `(v4 newly released this call, v6 newly released this call)`.
+    /// Returns `(v4 newly released this call, v6 newly released this call)`:
+    /// a released family is [`Phase::Selecting`].
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn recompute(
         &mut self,
@@ -132,12 +188,13 @@ impl SelectionDeferral {
         eor_received: &HashSet<IpAddr>,
         eor_received_v6: &HashSet<IpAddr>,
     ) -> (bool, bool) {
-        if self.v4_released && self.v6_released {
+        if self.v4 != Phase::Deferred && self.v6 != Phase::Deferred {
             return (false, false);
         }
 
-        let mut v4_blocked = self.v4_released; // already released ⇒ never "newly" blocks
-        let mut v6_blocked = self.v6_released;
+        // Already released ⇒ never "newly" blocks.
+        let mut v4_blocked = self.v4 != Phase::Deferred;
+        let mut v6_blocked = self.v6 != Phase::Deferred;
 
         for peer_ip in configured_peers {
             if !v4_blocked
@@ -175,13 +232,13 @@ impl SelectionDeferral {
             }
         }
 
-        let v4_transitioned = !self.v4_released && !v4_blocked;
-        let v6_transitioned = !self.v6_released && !v6_blocked;
+        let v4_transitioned = self.v4 == Phase::Deferred && !v4_blocked;
+        let v6_transitioned = self.v6 == Phase::Deferred && !v6_blocked;
         if v4_transitioned {
-            self.v4_released = true;
+            self.v4 = Phase::Selecting;
         }
         if v6_transitioned {
-            self.v6_released = true;
+            self.v6 = Phase::Selecting;
         }
         (v4_transitioned, v6_transitioned)
     }
@@ -189,22 +246,183 @@ impl SelectionDeferral {
     /// Unconditional release — RFC 4724 §4.1 path (b), the
     /// Selection_Deferral_Timer expiry. Overrides an unsatisfied wait-set.
     ///
-    /// Returns which families newly transitioned (already-released families
-    /// contribute `false`).
+    /// Returns which families newly transitioned to [`Phase::Selecting`]
+    /// (families no longer deferred contribute `false`).
     pub(crate) fn force_release(&mut self) -> (bool, bool) {
-        let v4_transitioned = !self.v4_released;
-        let v6_transitioned = !self.v6_released;
-        self.v4_released = true;
-        self.v6_released = true;
+        let v4_transitioned = self.v4 == Phase::Deferred;
+        let v6_transitioned = self.v6 == Phase::Deferred;
+        if v4_transitioned {
+            self.v4 = Phase::Selecting;
+        }
+        if v6_transitioned {
+            self.v6 = Phase::Selecting;
+        }
         (v4_transitioned, v6_transitioned)
     }
 
+    /// Whether IPv4 advertisement is still held: the family is deferred, or
+    /// its pending prefixes are still being selected.
     pub(crate) fn v4_deferred(&self) -> bool {
-        !self.v4_released
+        self.v4 != Phase::Released
     }
 
+    /// IPv6 counterpart of [`v4_deferred`](Self::v4_deferred).
     pub(crate) fn v6_deferred(&self) -> bool {
-        !self.v6_released
+        self.v6 != Phase::Released
+    }
+
+    /// Where IPv4 unicast stands.
+    pub(crate) fn v4_phase(&self) -> Phase {
+        self.v4
+    }
+
+    /// Where IPv6 unicast stands.
+    pub(crate) fn v6_phase(&self) -> Phase {
+        self.v6
+    }
+
+    /// Whether IPv4 selection of `nlri` is still owed.
+    pub(crate) fn v4_pending(&self, nlri: &Nlri<Ipv4Addr>) -> bool {
+        self.pending_v4.contains(nlri)
+    }
+
+    /// Whether IPv6 selection of `nlri` is still owed.
+    pub(crate) fn v6_pending(&self, nlri: &Nlri<Ipv6Addr>) -> bool {
+        self.pending_v6.contains(nlri)
+    }
+
+    /// How many prefixes of each family still await selection.
+    pub(crate) fn pending_len(&self) -> (usize, usize) {
+        (self.pending_v4.len(), self.pending_v6.len())
+    }
+
+    /// Records `nlris` as awaiting IPv4 selection. Only while the family is
+    /// deferred: once it is selecting, nothing new becomes pending, so a
+    /// prefix the walk has selected is never held back again.
+    pub(crate) fn defer_v4(&mut self, nlris: impl IntoIterator<Item = Nlri<Ipv4Addr>>) {
+        if self.v4 == Phase::Deferred {
+            self.pending_v4.extend(nlris);
+        }
+    }
+
+    /// IPv6 counterpart of [`defer_v4`](Self::defer_v4).
+    pub(crate) fn defer_v6(&mut self, nlris: impl IntoIterator<Item = Nlri<Ipv6Addr>>) {
+        if self.v6 == Phase::Deferred {
+            self.pending_v6.extend(nlris);
+        }
+    }
+
+    /// Takes `nlri` out of the IPv4 pending set, returning whether it was
+    /// there. Only while selecting: a deferred family keeps its pending set
+    /// whole until it is released.
+    pub(crate) fn take_v4(&mut self, nlri: &Nlri<Ipv4Addr>) -> bool {
+        self.v4 == Phase::Selecting && self.pending_v4.remove(nlri)
+    }
+
+    /// IPv6 counterpart of [`take_v4`](Self::take_v4).
+    pub(crate) fn take_v6(&mut self, nlri: &Nlri<Ipv6Addr>) -> bool {
+        self.v6 == Phase::Selecting && self.pending_v6.remove(nlri)
+    }
+
+    /// The next IPv4 prefix to select, in prefix order, taken out of the
+    /// pending set. `None` unless selecting.
+    pub(crate) fn next_v4(&mut self) -> Option<Nlri<Ipv4Addr>> {
+        if self.v4 == Phase::Selecting {
+            self.pending_v4.pop_first()
+        } else {
+            None
+        }
+    }
+
+    /// IPv6 counterpart of [`next_v4`](Self::next_v4).
+    pub(crate) fn next_v6(&mut self) -> Option<Nlri<Ipv6Addr>> {
+        if self.v6 == Phase::Selecting {
+            self.pending_v6.pop_first()
+        } else {
+            None
+        }
+    }
+
+    /// Ends IPv4's selection if nothing is pending, returning whether it did:
+    /// the family is then [`Phase::Released`].
+    pub(crate) fn finish_v4(&mut self) -> bool {
+        let done = self.v4 == Phase::Selecting && self.pending_v4.is_empty();
+        if done {
+            self.v4 = Phase::Released;
+        }
+        done
+    }
+
+    /// IPv6 counterpart of [`finish_v4`](Self::finish_v4).
+    pub(crate) fn finish_v6(&mut self) -> bool {
+        let done = self.v6 == Phase::Selecting && self.pending_v6.is_empty();
+        if done {
+            self.v6 = Phase::Released;
+        }
+        done
+    }
+
+    /// What of IPv4 `effects` may reach the FIB now (RFC 4724 §4.1: "prior
+    /// to route selection, the speaker has no routes [...] to update the
+    /// forwarding state"). While the family is deferred, nothing: the
+    /// prefixes are recorded as pending, and selected and programmed once it
+    /// is released. While it is selecting, everything but the prefixes still
+    /// pending, which their selection programs. Once released, everything.
+    pub(crate) fn hold_fib_v4(&mut self, effects: RibEffects<Ipv4Addr>) -> RibEffects<Ipv4Addr> {
+        hold_fib(self.v4, &mut self.pending_v4, effects)
+    }
+
+    /// IPv6 counterpart of [`hold_fib_v4`](Self::hold_fib_v4).
+    pub(crate) fn hold_fib_v6(&mut self, effects: RibEffects<Ipv6Addr>) -> RibEffects<Ipv6Addr> {
+        hold_fib(self.v6, &mut self.pending_v6, effects)
+    }
+
+    /// The most prefixes one [`DaemonState::step_selection`] selects.
+    pub(crate) fn step_prefixes(&self) -> usize {
+        self.step_prefixes
+    }
+
+    /// Sets [`step_prefixes`](Self::step_prefixes), at least 1.
+    #[cfg(test)]
+    pub(crate) fn set_step_prefixes(&mut self, n: usize) {
+        self.step_prefixes = n.max(1);
+    }
+
+    /// Whether either family is selecting: [`DaemonState::step_selection`]
+    /// has work.
+    pub(crate) fn selecting(&self) -> bool {
+        self.v4 == Phase::Selecting || self.v6 == Phase::Selecting
+    }
+}
+
+/// [`SelectionDeferral::hold_fib_v4`] for either family.
+fn hold_fib<A: ironbgp_types::IpAddress + Ord>(
+    phase: Phase,
+    pending: &mut BTreeSet<Nlri<A>>,
+    mut effects: RibEffects<A>,
+) -> RibEffects<A> {
+    #[cfg(test)]
+    if super::mutants::active(super::mutants::Mutant::ForwardingNotHeld) {
+        return effects;
+    }
+    let nlri_of = |change: &BestPathChange<A>| match change {
+        BestPathChange::Announced(n, _) | BestPathChange::Withdrawn(n) => Some(*n),
+        BestPathChange::Unchanged => None,
+    };
+    match phase {
+        Phase::Released => effects,
+        Phase::Deferred => {
+            pending.extend(effects.best.iter().filter_map(nlri_of));
+            pending.extend(effects.blackhole.iter().map(BlackholeChange::nlri));
+            RibEffects::default()
+        }
+        Phase::Selecting => {
+            effects
+                .best
+                .retain(|c| nlri_of(c).is_some_and(|n| !pending.contains(&n)));
+            effects.blackhole.retain(|c| !pending.contains(&c.nlri()));
+            effects
+        }
     }
 }
 
@@ -257,10 +475,10 @@ fn family_blocks(
 impl DaemonState {
     /// Recomputes the RFC 4724 §4.1 selection-deferral gate after any event
     /// that could satisfy it (EOR receipt, peer establishment, permanent
-    /// peer removal). For each family that newly releases, immediately
-    /// catches up every currently-established peer with a full-table dump
-    /// and EOR for that family — the dump `on_established` would have done
-    /// at connect time had the family not been deferred then.
+    /// peer removal). A family that releases starts selecting its pending
+    /// prefixes ([`step_selection`](Self::step_selection)); once they are
+    /// all selected, every established peer is sent the family's table and
+    /// End-of-RIB.
     pub(super) fn recompute_selection_deferral(&mut self) {
         let configured: Vec<IpAddr> = self.rib.peer_remote_as.keys().copied().collect();
         let (v4_released, v6_released) = self.selection_deferral.recompute(
@@ -273,28 +491,245 @@ impl DaemonState {
             &self.rib.eor_received,
             &self.rib.eor_received_v6,
         );
-        self.catch_up_released_families(v4_released, v6_released);
+        self.begin_selection(v4_released, v6_released);
     }
 
     /// The Selection_Deferral_Timer expiry path (RFC 4724 §4.1 path (b)):
-    /// unconditionally releases both families and runs the same gate-open
-    /// catch-up as [`recompute_selection_deferral`](Self::recompute_selection_deferral).
+    /// unconditionally releases both families, as
+    /// [`recompute_selection_deferral`](Self::recompute_selection_deferral)
+    /// does for the families whose End-of-RIBs are in.
     ///
     /// Deliberately separate from calling `force_release()` followed by
-    /// `recompute_selection_deferral()`: `force_release` already flips both
-    /// released flags, so a subsequent `recompute()` call would see nothing
-    /// left to transition and skip the catch-up entirely. Driving the
-    /// catch-up directly off `force_release`'s own return value avoids that
-    /// trap.
+    /// `recompute_selection_deferral()`: `force_release` already moves both
+    /// families on, so a subsequent `recompute()` call would see nothing
+    /// left to transition and skip the selection entirely. Driving it
+    /// directly off `force_release`'s own return value avoids that trap.
     pub(super) fn force_release_selection_deferral(&mut self) {
         let (v4_released, v6_released) = self.selection_deferral.force_release();
-        self.catch_up_released_families(v4_released, v6_released);
+        self.begin_selection(v4_released, v6_released);
     }
 
-    /// Runs the RFC 4724 §2 gate-open catch-up (full dump + EOR) for each
-    /// family that just transitioned from deferred to released, across
-    /// every currently-established peer. No-op for a family that didn't
-    /// transition this call (already released, or still deferred).
+    /// Starts selecting each family that just released, with a first step
+    /// in this hold. A family with nothing pending is released at once.
+    fn begin_selection(&mut self, v4_released: bool, v6_released: bool) {
+        if !v4_released && !v6_released {
+            return;
+        }
+        let (pending_v4, pending_v6) = self.selection_deferral.pending_len();
+        if v4_released {
+            tracing::info!(
+                pending = pending_v4,
+                "RFC 4724 §4.1: IPv4 selection-deferral gate opened — selecting the \
+                 deferred prefixes"
+            );
+        }
+        if v6_released {
+            tracing::info!(
+                pending = pending_v6,
+                "RFC 4724 §4.1: IPv6 selection-deferral gate opened — selecting the \
+                 deferred prefixes"
+            );
+        }
+        self.step_selection();
+    }
+
+    /// Whether a released family still has prefixes to select: the event
+    /// loop runs [`step_selection`](Self::step_selection) until it does not.
+    pub(crate) fn selection_owed(&self) -> bool {
+        self.selection_deferral.selecting()
+    }
+
+    /// Selects at most [`SELECTION_STEP_PREFIXES`] pending prefixes (see
+    /// [`SelectionDeferral::step_prefixes`]), or for
+    /// [`SELECTION_STEP_TIME`], in prefix order, IPv4 first: one hold's work
+    /// (RFC 4724 §4.1: route selection once the gate releases). A family
+    /// with nothing left pending is released: every established peer is
+    /// sent its table and End-of-RIB.
+    ///
+    /// Each prefix is selected from every Adj-RIB-In as it is when the step
+    /// reaches it, and its forwarding is programmed in the same hold
+    /// ([`select_pending_v4`](Self::select_pending_v4)). Nothing is
+    /// collected for the whole table: the work of a step is bounded, and the
+    /// state it leaves between steps is consistent (a prefix is either still
+    /// pending, and untouched by any peer route, or selected and handled as
+    /// usual).
+    pub(crate) fn step_selection(&mut self) {
+        if !self.selection_deferral.selecting() {
+            return;
+        }
+        let started = Instant::now();
+        #[cfg(test)]
+        let unbounded = super::mutants::active(super::mutants::Mutant::SelectionInOneHold);
+        #[cfg(not(test))]
+        let unbounded = false;
+        let limit = self.selection_deferral.step_prefixes();
+        let mut run = 0_usize;
+        let mut more = || {
+            if !unbounded
+                && (run >= limit
+                    || (run > 0
+                        && run.is_multiple_of(64)
+                        && started.elapsed() >= SELECTION_STEP_TIME))
+            {
+                return false;
+            }
+            run += 1;
+            true
+        };
+        let mut selected_v4 = Vec::new();
+        while more() {
+            let Some(nlri) = self.selection_deferral.next_v4() else {
+                break;
+            };
+            self.select_pending_v4(nlri);
+            selected_v4.push(nlri);
+        }
+        let mut selected_v6 = Vec::new();
+        while more() {
+            let Some(nlri) = self.selection_deferral.next_v6() else {
+                break;
+            };
+            self.select_pending_v6(nlri);
+            selected_v6.push(nlri);
+        }
+        if !selected_v4.is_empty() {
+            self.emit_route_events(&selected_v4);
+        }
+        if !selected_v6.is_empty() {
+            self.emit_route_events_v6(&selected_v6);
+        }
+        let v4_done = self.selection_deferral.finish_v4();
+        let v6_done = self.selection_deferral.finish_v6();
+        self.catch_up_released_families(v4_done, v6_done);
+    }
+
+    /// Selects now the prefixes among `v4` and `v6` that are still pending,
+    /// so that what follows (an UPDATE that names them) applies to them as to
+    /// any selected prefix. No-op unless a family is selecting.
+    pub(super) fn select_pending_among(&mut self, v4: &[Nlri<Ipv4Addr>], v6: &[Nlri<Ipv6Addr>]) {
+        for nlri in v4 {
+            if self.selection_deferral.take_v4(nlri) {
+                self.select_pending_v4(*nlri);
+            }
+        }
+        for nlri in v6 {
+            if self.selection_deferral.take_v6(nlri) {
+                self.select_pending_v6(*nlri);
+            }
+        }
+    }
+
+    /// Selects one IPv4 prefix taken out of the pending set: imports every
+    /// peer's Adj-RIB-In route for it through the same pipeline an arriving
+    /// UPDATE uses ([`ImportPipeline::classify_gated`]), then programs the
+    /// result into the FIB.
+    ///
+    /// While the prefix was pending no peer route for it reached the
+    /// Loc-RIB, the null-route book or the FIB, so the import starts from no
+    /// peer candidate, and the FIB is given the prefix's selected state
+    /// rather than a change to it.
+    fn select_pending_v4(&mut self, nlri: Nlri<Ipv4Addr>) {
+        let holders: Vec<IpAddr> = self
+            .adj_ribs_in
+            .iter()
+            .filter(|(_, adj)| adj.get(&nlri).is_some())
+            .map(|(ip, _)| *ip)
+            .collect();
+        let oracle = Arc::clone(&self.oracle_v4);
+        let no_agreement = PeerBlackhole::denied();
+        for peer_ip in holders {
+            let gate = self.ingress_gate(peer_ip);
+            let (Some(policy), Some(raw)) = (
+                self.import_policies.get(&peer_ip),
+                self.adj_ribs_in
+                    .get(&peer_ip)
+                    .and_then(|adj| adj.get_shared(&nlri)),
+            ) else {
+                continue;
+            };
+            let blackhole = self
+                .blackhole_sessions
+                .get(&peer_ip)
+                .unwrap_or(&no_agreement);
+            let pipeline = ImportPipeline {
+                policy,
+                blackhole: &blackhole.v4,
+            };
+            let mut decision = pipeline.classify_gated(&gate, raw);
+            decision.share_if_unchanged(raw);
+            let _ = decision.apply(
+                PeerId::from(peer_ip),
+                &nlri,
+                &mut Arc::make_mut(&mut self.rib).loc_rib,
+                &mut self.blackholes.v4,
+                &*oracle,
+            );
+        }
+        let mut effects = RibEffects::default();
+        if let Some(best) = self.rib.loc_rib.best(&nlri) {
+            effects
+                .best
+                .push(BestPathChange::Announced(nlri, best.clone()));
+        }
+        if self.blackholes.v4.is_blackholed(&nlri) {
+            effects.blackhole.push(BlackholeChange::Install(nlri));
+        }
+        self.program_fib_v4(effects);
+    }
+
+    /// IPv6 counterpart of [`select_pending_v4`](Self::select_pending_v4).
+    fn select_pending_v6(&mut self, nlri: Nlri<Ipv6Addr>) {
+        let holders: Vec<IpAddr> = self
+            .adj_ribs_in_v6
+            .iter()
+            .filter(|(_, adj)| adj.get(&nlri).is_some())
+            .map(|(ip, _)| *ip)
+            .collect();
+        let oracle = Arc::clone(&self.oracle_v6);
+        let no_agreement = PeerBlackhole::denied();
+        for peer_ip in holders {
+            let gate = self.ingress_gate(peer_ip);
+            let (Some(policy), Some(raw)) = (
+                self.import_policies_v6.get(&peer_ip),
+                self.adj_ribs_in_v6
+                    .get(&peer_ip)
+                    .and_then(|adj| adj.get_shared(&nlri)),
+            ) else {
+                continue;
+            };
+            let blackhole = self
+                .blackhole_sessions
+                .get(&peer_ip)
+                .unwrap_or(&no_agreement);
+            let pipeline = ImportPipeline {
+                policy,
+                blackhole: &blackhole.v6,
+            };
+            let mut decision = pipeline.classify_gated(&gate, raw);
+            decision.share_if_unchanged(raw);
+            let _ = decision.apply(
+                PeerId::from(peer_ip),
+                &nlri,
+                &mut Arc::make_mut(&mut self.rib).loc_rib_v6,
+                &mut self.blackholes.v6,
+                &*oracle,
+            );
+        }
+        let mut effects = RibEffects::default();
+        if let Some(best) = self.rib.loc_rib_v6.best(&nlri) {
+            effects
+                .best
+                .push(BestPathChange::Announced(nlri, best.clone()));
+        }
+        if self.blackholes.v6.is_blackholed(&nlri) {
+            effects.blackhole.push(BlackholeChange::Install(nlri));
+        }
+        self.program_fib_v6(effects);
+    }
+
+    /// Sends the family's table and End-of-RIB (RFC 4724 §2) to every
+    /// currently established peer, for each family that was just released.
+    /// No-op for a family that was not.
     fn catch_up_released_families(&mut self, v4_released: bool, v6_released: bool) {
         if !v4_released && !v6_released {
             return;
@@ -302,8 +737,7 @@ impl DaemonState {
         let established: Vec<IpAddr> = self.rib.peer_types.keys().copied().collect();
         if v4_released {
             tracing::info!(
-                "RFC 4724 §4.1: IPv4 selection-deferral gate opened — \
-                 catching up established peers"
+                "RFC 4724 §4.1: IPv4 selection complete — catching up established peers"
             );
             for peer_ip in &established {
                 self.dump_family_v4(*peer_ip);
@@ -311,8 +745,7 @@ impl DaemonState {
         }
         if v6_released {
             tracing::info!(
-                "RFC 4724 §4.1: IPv6 selection-deferral gate opened — \
-                 catching up established peers"
+                "RFC 4724 §4.1: IPv6 selection complete — catching up established peers"
             );
             for peer_ip in &established {
                 self.dump_family_v6(*peer_ip);
@@ -327,7 +760,7 @@ impl DaemonState {
     /// room frees. End-of-RIB follows the walk's last prefix.
     ///
     /// Shared by `on_established` (dump at connect time, when not deferred)
-    /// and `recompute_selection_deferral`'s gate-open catch-up. The two call
+    /// and the catch-up once a deferred family is released. The two call
     /// sites are temporally exclusive by construction: a peer present in
     /// `peer_types` during the deferral window can only have gotten there by
     /// connecting during it, so it is dumped by exactly one of the two
@@ -373,6 +806,14 @@ impl DaemonState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whether each family has left [`Phase::Deferred`]: the gate released.
+    fn released(sd: &SelectionDeferral) -> (bool, bool) {
+        (
+            sd.v4_phase() != Phase::Deferred,
+            sd.v6_phase() != Phase::Deferred,
+        )
+    }
 
     fn peer(n: u8) -> IpAddr {
         IpAddr::V4(Ipv4Addr::new(10, 0, 0, n))
@@ -423,8 +864,7 @@ mod tests {
         let mut sd = SelectionDeferral::new(Instant::now(), 120);
         let fx = Fixture::empty();
         assert_eq!(fx.recompute(&mut sd), (true, true));
-        assert!(!sd.v4_deferred());
-        assert!(!sd.v6_deferred());
+        assert_eq!(released(&sd), (true, true));
     }
 
     #[test]
@@ -486,8 +926,7 @@ mod tests {
 
         fx.eor_received.insert(peer(1));
         assert_eq!(fx.recompute(&mut sd), (true, false));
-        assert!(!sd.v4_deferred());
-        assert!(sd.v6_deferred());
+        assert_eq!(released(&sd), (true, false));
     }
 
     #[test]
@@ -544,8 +983,7 @@ mod tests {
         fx.configured.push(peer(1)); // never established, would block forever
         assert_eq!(fx.recompute(&mut sd), (false, false));
         assert_eq!(sd.force_release(), (true, true));
-        assert!(!sd.v4_deferred());
-        assert!(!sd.v6_deferred());
+        assert_eq!(released(&sd), (true, true));
     }
 
     #[test]
@@ -559,8 +997,7 @@ mod tests {
         let mut fx_blocking = Fixture::empty();
         fx_blocking.configured.push(peer(99));
         assert_eq!(fx_blocking.recompute(&mut sd), (false, false));
-        assert!(!sd.v4_deferred());
-        assert!(!sd.v6_deferred());
+        assert_eq!(released(&sd), (true, true));
     }
 
     #[test]
@@ -600,6 +1037,80 @@ mod tests {
         assert_eq!(
             deferral.pending_deadline(),
             Some(now + Duration::from_secs(10))
+        );
+    }
+
+    fn n4(s: &str) -> Nlri<Ipv4Addr> {
+        s.parse().unwrap()
+    }
+
+    fn announced(n: Nlri<Ipv4Addr>) -> BestPathChange<Ipv4Addr> {
+        BestPathChange::Announced(
+            n,
+            RouteBuilder::new(n, Origin::Igp, AsPath::new()).build(),
+        )
+    }
+
+    /// A prefix becomes pending only while the family is deferred: once it is
+    /// selecting, a prefix the walk has passed is never held back again.
+    #[test]
+    fn pending_is_recorded_only_while_deferred() {
+        let mut sd = SelectionDeferral::new(Instant::now(), 120);
+        sd.defer_v4([n4("192.0.2.0/24")]);
+        assert!(!sd.take_v4(&n4("192.0.2.0/24")), "nothing taken while deferred");
+        assert_eq!(sd.next_v4(), None, "nothing walked while deferred");
+        sd.force_release();
+        sd.defer_v4([n4("198.51.100.0/24")]);
+        assert_eq!(sd.pending_len(), (1, 0));
+        assert!(!sd.finish_v4(), "not released with a prefix pending");
+        assert!(sd.take_v4(&n4("192.0.2.0/24")));
+        assert!(sd.finish_v4());
+        assert!(!sd.v4_deferred());
+    }
+
+    /// RFC 4724 §4.1: "no routes to update the forwarding state" before
+    /// selection. Deferred: nothing reaches the FIB, and the prefixes are
+    /// remembered. Selecting: only what is still pending is held. Released:
+    /// everything passes.
+    #[test]
+    fn the_fib_gate_follows_the_phase() {
+        let a = n4("192.0.2.0/24");
+        let b = n4("198.51.100.0/24");
+        let effects = || RibEffects {
+            best: vec![announced(a), BestPathChange::Withdrawn(b)],
+            blackhole: vec![BlackholeChange::Install(b)],
+        };
+        let mut sd = SelectionDeferral::new(Instant::now(), 120);
+        let held = sd.hold_fib_v4(effects());
+        assert!(held.best.is_empty() && held.blackhole.is_empty());
+        assert_eq!(sd.pending_len(), (2, 0));
+
+        sd.force_release();
+        assert!(sd.take_v4(&a));
+        let passed = sd.hold_fib_v4(effects());
+        assert_eq!(passed.best, vec![announced(a)]);
+        assert!(passed.blackhole.is_empty(), "b is still pending");
+
+        assert!(sd.take_v4(&b));
+        assert!(sd.finish_v4());
+        let passed = sd.hold_fib_v4(effects());
+        assert_eq!(passed.best.len(), 2);
+        assert_eq!(passed.blackhole.len(), 1);
+    }
+
+    /// The walk takes pending prefixes in prefix order, and the timer has
+    /// nothing to wait for once no family is deferred.
+    #[test]
+    fn selection_walks_in_prefix_order_and_stops_the_timer() {
+        let mut sd = SelectionDeferral::new(Instant::now(), 120);
+        sd.defer_v4([n4("198.51.100.0/24"), n4("192.0.2.0/24"), n4("192.0.2.0/25")]);
+        sd.force_release();
+        assert_eq!(sd.pending_deadline(), None);
+        assert!(sd.selecting());
+        let order: Vec<_> = std::iter::from_fn(|| sd.next_v4()).collect();
+        assert_eq!(
+            order,
+            vec![n4("192.0.2.0/24"), n4("192.0.2.0/25"), n4("198.51.100.0/24")]
         );
     }
 

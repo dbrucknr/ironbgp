@@ -269,6 +269,27 @@ impl DaemonState {
             }
         }
 
+        let affected_v6 = update_nlris_v6(&msg);
+
+        // RFC 4724 §4.1 (ADR-088). While a family's selection is deferred,
+        // this UPDATE changes only the peer's Adj-RIB-In for it: below, the
+        // family's Loc-RIB and null-route book are replaced by empty stand-ins
+        // whose changes are discarded, and the UPDATE's prefixes become
+        // pending selection. While a family is selecting, a prefix of this
+        // UPDATE still pending is selected first, so the UPDATE applies to it
+        // as to any selected prefix.
+        self.select_pending_among(&affected, &affected_v6);
+        #[cfg(test)]
+        let not_deferred = super::mutants::active(super::mutants::Mutant::SelectionNotDeferred);
+        #[cfg(not(test))]
+        let not_deferred = false;
+        let defer_v4 =
+            !not_deferred && self.selection_deferral.v4_phase() == deferral::Phase::Deferred;
+        let defer_v6 =
+            !not_deferred && self.selection_deferral.v6_phase() == deferral::Phase::Deferred;
+        let mut stand_in_v4 = LocRib::new();
+        let mut stand_in_v6 = LocRib::new();
+
         let Some(policy) = self.import_policies.get(&peer_ip) else {
             tracing::error!(peer = %peer_ip, "import_policies missing peer — skipping RouteUpdate");
             return None;
@@ -307,14 +328,25 @@ impl DaemonState {
             IpAddr::V6(_) => None,
         });
         let local_v6_addr = self.rib.local_ipv6;
+        // Taken last: nothing returns between here and their return.
+        let live_book_v4 = defer_v4.then(|| std::mem::take(&mut self.blackholes.v4));
+        let live_book_v6 = defer_v6.then(|| std::mem::take(&mut self.blackholes.v6));
         let rib = Arc::make_mut(&mut self.rib);
-        let result = process_update(
+        let mut result = process_update(
             peer_id,
             msg,
             adj_rib_in,
-            &mut rib.loc_rib,
+            if defer_v4 {
+                &mut stand_in_v4
+            } else {
+                &mut rib.loc_rib
+            },
             adj_rib_in_v6,
-            &mut rib.loc_rib_v6,
+            if defer_v6 {
+                &mut stand_in_v6
+            } else {
+                &mut rib.loc_rib_v6
+            },
             policy,
             policy_v6,
             peer_type,
@@ -329,6 +361,16 @@ impl DaemonState {
             &mut self.blackholes,
             wire,
         );
+        if let Some(book) = live_book_v4 {
+            self.blackholes.v4 = book;
+            result.v4 = RibEffects::default();
+            self.selection_deferral.defer_v4(affected.iter().copied());
+        }
+        if let Some(book) = live_book_v6 {
+            self.blackholes.v6 = book;
+            result.v6 = RibEffects::default();
+            self.selection_deferral.defer_v6(affected_v6.iter().copied());
+        }
 
         // RFC 4486 §4 — Maximum Prefix limit, per family.
         //
@@ -970,6 +1012,30 @@ fn best_changed<A: IpAddress>(effects: &RibEffects<A>) -> Vec<Nlri<A>> {
             BestPathChange::Unchanged => None,
         })
         .collect()
+}
+
+/// The IPv6 unicast prefixes an UPDATE announces or withdraws, in its
+/// `MP_REACH_NLRI` and `MP_UNREACH_NLRI` (RFC 4760).
+fn update_nlris_v6(msg: &UpdateMessage) -> Vec<Nlri<Ipv6Addr>> {
+    let mut nlris = Vec::new();
+    for attr in &msg.attributes {
+        let prefixes = match attr {
+            PathAttribute::MpReachNlri(MpReachNlri {
+                afi_safi, prefixes, ..
+            })
+            | PathAttribute::MpUnreachNlri(MpUnreachNlri { afi_safi, prefixes })
+                if *afi_safi == AfiSafi::IPV6_UNICAST =>
+            {
+                prefixes
+            }
+            _ => continue,
+        };
+        nlris.extend(prefixes.iter().filter_map(|p| match p {
+            Prefix::V6(nlri) => Some(*nlri),
+            Prefix::V4(_) => None,
+        }));
+    }
+    nlris
 }
 
 pub(super) struct UpdateResult {

@@ -402,3 +402,122 @@ async fn held_sessions_do_not_extend_the_restart_time() {
     assert_eq!(complete_replay(&mut daemon).await, ReplayOutcome::Released);
     until("the routes, anew", || gobgp.rib() == set(&ROUTES)).await;
 }
+
+// ── RFC 4724 §4.1: the restarting speaker defers route selection (#546) ──────
+//
+// "Once the session between the Restarting Speaker and the Receiving Speaker
+// is re-established, the Restarting Speaker will receive and process BGP
+// messages from its peers. However, it MUST defer route selection for an
+// address family until it either (a) receives the End-of-RIB marker from all
+// its peers [...] or (b) the Selection_Deferral_Timer referred to below has
+// expired." (ADR-088.)
+
+/// What `GoBGP` announces to the daemon: not one of [`ROUTES`].
+const LEARNED: &str = "198.51.100.64/26";
+
+impl GoBgp {
+    /// Puts [`LEARNED`] in `GoBGP`'s table, to be sent to the daemon when the
+    /// session comes up.
+    async fn announce_learned(&self) {
+        until("GoBGP's API", || {
+            self.query(&["global", "rib", "add", "-a", "ipv4", LEARNED]);
+            self.query(&["global", "rib", "-a", "ipv4"]).contains(LEARNED)
+        })
+        .await;
+    }
+}
+
+/// The daemon's peer `GoBGP`, accepting what it is sent, and the daemon
+/// deferring selection for `deferral` seconds; `blocker` adds a configured
+/// peer that never connects, so only the timer releases the gate.
+fn deferring_site(gobgp: &GoBgp, deferral: u16, blocker: bool) -> Site {
+    let mut site = gobgp.site();
+    site.peers = site
+        .peers
+        .replace("export_default", "import_default = \"accept\"\nexport_default");
+    if blocker {
+        site.peers
+            .push_str("[[peers]]\naddress = \"192.0.2.9\"\nremote_as = 65009\n");
+    }
+    site.daemon_lines = format!("selection_deferral_time = {deferral}\n");
+    site
+}
+
+/// Whether the daemon's Loc-RIB has selected [`LEARNED`].
+async fn selected(daemon: &mut Daemon) -> bool {
+    daemon
+        .client
+        .list_routes(None)
+        .await
+        .unwrap()
+        .iter()
+        .any(|r| r.prefix.to_string() == LEARNED)
+}
+
+/// `GoBGP`'s route and End-of-RIB have arrived (the daemon counts the route
+/// in `GoBGP`'s Adj-RIB-In and has the End-of-RIB), and the gate is held by a
+/// configured peer that never connects: the route is not selected until the
+/// Selection_Deferral_Timer expires, then it is.
+#[tokio::test]
+#[ignore = "needs gobgpd and gobgp"]
+async fn a_learned_route_is_selected_only_when_the_deferral_timer_expires() {
+    let gobgp = GoBgp::start();
+    gobgp.announce_learned().await;
+    let deferral = 15;
+    let site = deferring_site(&gobgp, deferral, true);
+    let started = Instant::now();
+    let mut daemon = site.start().await;
+    until("the session", || gobgp.established()).await;
+
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let peer = daemon.client.get_peer(ROUTE_PEER).await.unwrap();
+        if peer.prefixes_received == 1 && peer.eor_ipv4_received {
+            break;
+        }
+        assert!(Instant::now() < deadline, "GoBGP's route and End-of-RIB");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(u64::from(deferral)),
+        "precondition: observed before the timer could have expired"
+    );
+    assert!(
+        !selected(&mut daemon).await,
+        "selected before the Selection_Deferral_Timer expired"
+    );
+
+    let deadline = Instant::now() + TIMEOUT;
+    while !selected(&mut daemon).await {
+        assert!(Instant::now() < deadline, "never selected");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        started.elapsed() >= Duration::from_secs(u64::from(deferral)),
+        "selected after {:?}, before the {deferral} s timer",
+        started.elapsed()
+    );
+}
+
+/// With `GoBGP` the only peer, its End-of-RIB releases the gate: the route is
+/// selected well before the timer.
+#[tokio::test]
+#[ignore = "needs gobgpd and gobgp"]
+async fn a_learned_route_is_selected_at_the_peers_end_of_rib() {
+    let gobgp = GoBgp::start();
+    gobgp.announce_learned().await;
+    let deferral = 120;
+    let site = deferring_site(&gobgp, deferral, false);
+    let started = Instant::now();
+    let mut daemon = site.start().await;
+    until("the session", || gobgp.established()).await;
+
+    let deadline = Instant::now() + TIMEOUT;
+    while !selected(&mut daemon).await {
+        assert!(Instant::now() < deadline, "never selected");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(started.elapsed() < Duration::from_secs(u64::from(deferral)));
+    let peer = daemon.client.get_peer(ROUTE_PEER).await.unwrap();
+    assert!(peer.eor_ipv4_received, "selected only after End-of-RIB");
+}

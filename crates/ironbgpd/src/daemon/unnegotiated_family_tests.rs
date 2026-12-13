@@ -713,7 +713,7 @@ fn an_update_emptied_by_the_discard_is_not_an_end_of_rib() {
 /// selection deferral (RFC 4724 §4.1), with A's IPv4 route held stale
 /// (§4.2). Returns, after the empty `MP_UNREACH_NLRI` <1, 1> and then after
 /// the minimum-length UPDATE: (`eor_received` holds A, the stale route is
-/// still selected, IPv4 still deferred).
+/// still in A's Adj-RIB-In, IPv4 still deferred).
 fn mp_unreach_ipv4_then_minimum_length_update() -> [(bool, bool, bool); 2] {
     let (mut state, _rx) = make_state(LOCAL_AS, &[(A, AS_A), (IpAddr::V4(PEER_B), AS_B)]);
     state.set_oracles(FixedOracle, FixedOracle);
@@ -755,7 +755,9 @@ fn mp_unreach_ipv4_then_minimum_length_update() -> [(bool, bool, bool); 2] {
     let observe = |state: &DaemonState| {
         (
             state.rib.eor_received.contains(&A),
-            state.rib.loc_rib.best(&v4_nlri()).is_some(),
+            // RFC 4724 §4.1: nothing is selected while deferred, so the
+            // stale route is looked for where it is kept (ADR-088).
+            state.adj_ribs_in[&A].get(&v4_nlri()).is_some(),
             state.selection_deferral.v4_deferred(),
         )
     };

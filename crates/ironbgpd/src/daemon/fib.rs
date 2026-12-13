@@ -84,7 +84,15 @@ pub(super) fn changed_nlris<A: IpAddress>(changes: &[BestPathChange<A>]) -> Vec<
 
 impl DaemonState {
     /// Programs one IPv4 batch of RIB effects into the FIB port, if there is one.
-    pub(super) fn program_fib_v4(&self, effects: RibEffects<Ipv4Addr>) {
+    ///
+    /// While IPv4 selection is deferred (RFC 4724 §4.1, ADR-088), the
+    /// changes are held back: see
+    /// [`SelectionDeferral::hold_fib_v4`](super::deferral::SelectionDeferral::hold_fib_v4).
+    pub(super) fn program_fib_v4(&mut self, effects: RibEffects<Ipv4Addr>) {
+        if self.fib_manager.is_none() {
+            return;
+        }
+        let effects = self.selection_deferral.hold_fib_v4(effects);
         if let Some(fm) = &self.fib_manager {
             program_effects(
                 effects,
@@ -105,7 +113,13 @@ impl DaemonState {
     /// advertise, and its next hop is not an instruction to this host's
     /// forwarding table. When one becomes best, the kernel route for the prefix
     /// is removed.
-    pub(super) fn program_fib_v6(&self, effects: RibEffects<Ipv6Addr>) {
+    ///
+    /// Held back while IPv6 selection is deferred, as for IPv4.
+    pub(super) fn program_fib_v6(&mut self, effects: RibEffects<Ipv6Addr>) {
+        if self.fib_manager.is_none() {
+            return;
+        }
+        let effects = self.selection_deferral.hold_fib_v6(effects);
         if let Some(fm) = &self.fib_manager {
             program_effects(
                 effects,

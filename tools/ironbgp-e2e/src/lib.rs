@@ -3529,6 +3529,36 @@ pub async fn wait_for_established(
     }
 }
 
+/// Polls until ironbgpd counts at least `count` routes in `peer`'s
+/// Adj-RIB-In: what it has received, whether or not it has selected them
+/// (RFC 4724 §4.1 defers selection, not receipt).
+///
+/// # Errors
+///
+/// Returns `Err(String)` if `timeout` expires first.
+pub async fn wait_for_received(
+    client: &mut IronbgpClient,
+    peer: impl Into<IpAddr>,
+    count: u32,
+    timeout: Duration,
+) -> Result<(), String> {
+    let peer: IpAddr = peer.into();
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if let Ok(p) = client.get_peer(peer).await
+            && p.prefixes_received >= count
+        {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() > deadline {
+            return Err(format!(
+                "timed out waiting for {count} route(s) received from {peer}"
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
 /// Polls until the best route for `prefix` is present, then returns it.
 ///
 /// Callers that treat a timeout as a test failure should call `.expect("…")`
@@ -7649,6 +7679,8 @@ pub struct SelectionDeferralHarness {
     pub client: IronbgpClient,
     /// Container ID of the GR-capable mock source peer.
     pub source_id: String,
+    /// IP of the source peer as seen by ironbgpd.
+    pub source_addr: Ipv4Addr,
     /// Container ID of the plain GoBGP observer peer.
     pub observer_id: String,
     /// IP of the observer container as seen by ironbgpd — use with
@@ -7752,6 +7784,7 @@ impl SelectionDeferralHarness {
             _daemon_config: daemon_config,
             client,
             source_id,
+            source_addr,
             observer_id,
             observer_addr,
             ironbgpd_id,
@@ -7884,6 +7917,10 @@ pub struct TwoSourceSelectionDeferralHarness {
     _observer_config: NamedTempFile,
     _daemon_config: NamedTempFile,
     pub client: IronbgpClient,
+    /// IP of the first source peer as seen by ironbgpd.
+    pub source_first_addr: Ipv4Addr,
+    /// IP of the second source peer as seen by ironbgpd.
+    pub source_second_addr: Ipv4Addr,
     /// IP of the observer container as seen by ironbgpd — use with
     /// `wait_for_gobgp_rib_entry`/`gobgp_rib_text`.
     pub observer_addr: Ipv4Addr,
@@ -8000,6 +8037,8 @@ impl TwoSourceSelectionDeferralHarness {
             _observer_config: observer_config,
             _daemon_config: daemon_config,
             client,
+            source_first_addr,
+            source_second_addr,
             observer_addr,
             observer_id,
             _network: network,
