@@ -218,11 +218,16 @@ interleaved runs):
   `forwarding_state_after_crash` on (the pilot's setting) a single change
   waited for every hold of a batch until #523; it now waits for one hold and
   that hold's store write, shown in process by count and against the binary by
-  `ironbgpd_single_change_waited_past_one_hold_total`. The figures above have
-  not been re-measured with the store on, and the batch now flushes the store
-  once per hold rather than once per batch: re-run `urgent_during_batch.rs`
-  and the origination capacity benchmark with the store on, on the target
-  disk.
+  `ironbgpd_single_change_waited_past_one_hold_total`. Measured with the store
+  on (2026-12-13, NVMe, release build, 2.9M /32s in batches of 100,000): a
+  block during the load reached the peer in 28 ms at p99, but a flush per hold
+  made loading take 53.1 s with a change pair every 20 ms (22.2 s at one a
+  second; 5.9 s with the store off). The store now flushes by group commit
+  (#548, ADR-088): one flush covers every write made before it began, and a
+  batch writes its entries ahead, so it makes a few flushes rather than one per
+  hold (counted in process: 58 flushes for 2,436 holds at 2.9M). **Open:**
+  re-run that measurement (`urgent_during_batch.rs` with the store on) to show
+  the load time and that the 28 ms p99 holds, and run it on the target disk.
 
 Re-evaluation after a kernel routing-table change (#421, ADR-034) re-runs
 selection only for the prefixes whose next hop resolves differently, 4,096

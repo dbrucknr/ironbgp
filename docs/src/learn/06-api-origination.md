@@ -87,7 +87,7 @@ Read `originate_routes_unbounded` top to bottom. It does, in order:
    `NEXT_HOP_REQUIREMENT_EXACT` that some Established peer would be sent with a
    different next hop refuses the whole batch with `FAILED_PRECONDITION`
    ([ADR-018](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-018--originated-routes-ebgp-next-hop-rewriting-stays-the-default-preservation-is-explicit)).
-3. **Write the originated-route store, if it is on** (`journal.persist`). Only
+3. **Write the originated-route store, if it is on** (`journal.write`). Only
    with `forwarding_state_after_crash`; see "Persistence" below.
 4. **Apply in bounded holds of the state lock** (`batch::apply_in_holds`,
    [ADR-064](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-064--a-management-batch-is-applied-in-bounded-holds-in-request-order-and-is-not-atomic)).
@@ -96,11 +96,13 @@ Read `originate_routes_unbounded` top to bottom. It does, in order:
    after `HOLD_PREFIXES` (4,096) entries or `HOLD_TIME` (2 ms), both in
    [`crates/ironbgpd/src/daemon/outbound_queue.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/daemon/outbound_queue.rs),
    so a single urgent block sent meanwhile waits for one hold, not the batch.
-   With `forwarding_state_after_crash` on, each hold's entries are also written
-   to the originated-route store, and flushed, before that hold applies them
-   (`batch::apply_journalled`): the batch holds the store's lock for one hold at
-   a time, so the block waits for one hold and its store write
-   ([#523](https://github.com/dbrucknr/ironbgp/issues/523)).
+   With `forwarding_state_after_crash` on, every entry is first written to the
+   originated-route store, and each hold applies only entries that a finished
+   flush already covers (`batch::apply_journalled`). One flush covers every
+   write made before it began, so a batch makes a few flushes, not one per hold
+   (group commit, [#548](https://github.com/dbrucknr/ironbgp/issues/548),
+   ADR-088). The batch holds the store's lock only while it writes, so the
+   block still waits for at most one hold.
 5. **Answer with the count and `persistence: EPHEMERAL`**, a few bytes whatever
    the batch size
    ([ADR-061](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-061--a-request-that-changes-state-is-answered-within-the-limit-it-was-sent-under)).
