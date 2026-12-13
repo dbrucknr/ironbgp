@@ -4327,6 +4327,7 @@ seventeen tables can split several.
 **Date:** 2026-12-08
 **Status:** Accepted (issue #282, the owner's decision of 2026-12-08). Partially amends
 ADR-019 decisions 1, 5 and 6; ADR-027 and ADR-062 are unchanged.
+*Amendment proposed 2026-12-13:* the controller's complete replay as the evidence; see the end.
 *Amended 2026-12-10 (#501):* a store begun by a start that did not believe its predecessor
 is believed only once confirmed; see "Amendment: a new store is confirmed before it is
 believed" at the end.
@@ -4686,6 +4687,63 @@ one crash start with F = 0 after a planned restart that began a new store.
   (`the_store_is_confirmed_once_every_configured_peer_has_had_a_session` fails); compaction
   dropping the confirmation (4 fail); `confirm` writing nothing (14 fail); no check at
   `RemovePeer` (its test fails); no check at the removal at `Retired` (its test fails).
+
+### Amendment (proposed 2026-12-13): the controller's complete replay as the evidence, not a store of our own
+
+**Status:** Proposed. This needs the owner's decision. Until it is accepted, decisions 1–7 above stand.
+
+**Why reconsider.** This decision gives the daemon its own durable copy of the routes it
+originated, so that it can show F = 1 is justified after a crash. Since then, the store has
+needed #501 (confirmation before belief), #523 and #536 (sync per hold), #548 (group commit,
+ADR-088) and #563 (a power cut reads as damage). Each was hard to get right, because the store
+holds a second durable copy of state that another process already owns. When ironbgpd
+originates routes for a controller, the controller is their source of truth, as a
+configuration file is for a daemon that originates static routes. No widely used BGP daemon
+keeps its originated routes on disk:
+- they recover their routes from their configuration, from their peers, or from whatever program drives their API;
+- where they justify F at all, it is by a forwarding table that survived outside the daemon, or by configuration.
+
+**What F = 1 must guarantee to the peer.** A peer that keeps our routes when it sees F = 1
+(RFC 4724 §4.2) relies on two things:
+- we send the complete current set before End-of-RIB;
+- at End-of-RIB it can drop whatever we did not refresh.
+
+ADR-062 already makes End-of-RIB wait for `CompleteReplay`. The store shows what the *previous*
+process originated. The peer's outcome depends on the *current* set being complete, and the
+controller's replay provides that.
+
+**Proposal.**
+1. `CompleteReplayRequest` gains `bool from_durable_source`. With it, the controller states
+   that the routes it replayed are its complete set, read from its own stable storage.
+2. Another value of `forwarding_state_after_crash` (for example `"controller"`). After a crash,
+   the first OPEN to each peer sets F for IPv4 and IPv6 unicast only if:
+   - `CompleteReplay` arrived with `from_durable_source = true` before any session was opened, which needs `replay_timeout > 0`; and
+   - the process had not released its sessions on the replay timeout.
+
+   Otherwise F = 0, as without the setting. The rest of ADR-073 is unchanged: R, re-established sessions, `fib_install = false`, End-of-RIB after `CompleteReplay`, and the stale-timer bound on a block withdrawn during the outage.
+3. The store stays available, opt-in, for deployments whose controller has no durable copy.
+   Whether to keep it at all is a separate decision, to be taken once the controller-based
+   path has been tested.
+
+**Basis in RFC 4724.** For a speaker that installs nothing in a FIB, this ADR defines
+"preserved" as the speaker holding its originated set before any session. Under this
+amendment the set is held: it was replayed in full, from durable storage, before the first
+OPEN. What changes is where the durable copy lives. §4.1's "Unless allowed via configuration"
+covers the configuration step, and the controller's per-restart statement is the evidence the
+owner's constraint asks for.
+
+**Costs and risks.**
+- The claim rests on the controller's statement, which this process cannot check.
+- A controller that sets the flag without a durable, complete set makes F = 1 untrue. The peer
+  then keeps routes we did not refresh only until End-of-RIB, which is the same bound as a
+  damaged store would give.
+- It adds to the management API (the request field) and to the controller's contract.
+
+**To be done if accepted:**
+- implementation, with tests for: timeout release (F = 0), the flag absent (F = 0), the flag set
+  (F = 1), a crash during replay, and a second crash before `CompleteReplay`;
+- a negative control that sets F without the flag;
+- an XRd restart scenario run with the controller in the loop.
 
 ---
 
