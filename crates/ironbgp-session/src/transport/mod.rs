@@ -32,7 +32,10 @@ mod shutdown_log;
 mod sink;
 pub mod tcp_md5;
 pub mod ttl;
+// Every test that drives the kernel's TTL options is Linux-only; elsewhere the
+// shared helpers are unused (#519).
 #[cfg(test)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 mod ttl_tests;
 
 use std::future::Future;

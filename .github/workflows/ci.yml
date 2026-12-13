@@ -92,6 +92,29 @@ jobs:
       - name: Fuzz lockfile is current
         run: cargo metadata --locked --format-version 1 --manifest-path tools/ironbgp-fuzz/Cargo.toml > /dev/null
 
+  # ── macOS type-check ────────────────────────────────────────────────────────
+  # Every other job runs on Linux, so a Linux-only item used without a `cfg`
+  # gate (issue #519: `getrusage(RUSAGE_THREAD)`) broke the macOS test build
+  # unnoticed. This checks the workspace's tests for aarch64-apple-darwin from
+  # Linux, with warnings denied; nothing is linked (see the script). Pinned
+  # like the lint job, since warnings fail it.
+  macos-check:
+    name: macOS type-check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.99.0
+        with:
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-check
+      - name: Install protoc
+        run: .github/scripts/apt-install.sh protobuf-compiler
+      - run: scripts/check-macos-tests.sh aarch64-apple-darwin
+        env:
+          RUSTFLAGS: -D warnings
+
   # ── Supply chain ────────────────────────────────────────────────────────────
   # cargo-deny against deny.toml, for the workspace and for the fuzz crate's
   # own lockfile: RustSec advisories (vulnerable, unsound, yanked and

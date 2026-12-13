@@ -207,8 +207,9 @@ pub(crate) mod trace {
 
     /// The holding thread's counters over a hold: user and system CPU time,
     /// minor page faults, voluntary and involuntary context switches
-    /// (`getrusage(RUSAGE_THREAD)`), and the segments of growing tables it
-    /// grew or split and the time that took (`ironbgp_rib::growing::stats`).
+    /// (`getrusage(RUSAGE_THREAD)`, Linux only: zero elsewhere, which has no
+    /// per-thread `getrusage`), and the segments of growing tables it grew or
+    /// split and the time that took (`ironbgp_rib::growing::stats`).
     #[derive(Debug, Clone, Copy, Default)]
     pub(crate) struct Usage {
         pub(crate) user: Duration,
@@ -222,6 +223,7 @@ pub(crate) mod trace {
         pub(crate) split_time: Duration,
     }
 
+    #[cfg(target_os = "linux")]
     fn timeval(t: nix::sys::time::TimeVal) -> Duration {
         use nix::sys::time::TimeValLike;
         Duration::from_micros(u64::try_from(t.num_microseconds()).unwrap_or(0))
@@ -229,8 +231,8 @@ pub(crate) mod trace {
 
     impl Usage {
         fn now() -> Self {
-            use nix::sys::resource::{UsageWho, getrusage};
             let (grows, grow_time, splits, split_time) = ironbgp_rib::growing::stats::totals();
+            #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
             let mut usage = Self {
                 grows,
                 grow_time,
@@ -238,7 +240,12 @@ pub(crate) mod trace {
                 split_time,
                 ..Self::default()
             };
-            if let Ok(r) = getrusage(UsageWho::RUSAGE_THREAD) {
+            // `RUSAGE_THREAD` is Linux-only (#519); elsewhere the per-thread
+            // counters stay zero, as `blocked` is `None` without schedstat.
+            #[cfg(target_os = "linux")]
+            if let Ok(r) =
+                nix::sys::resource::getrusage(nix::sys::resource::UsageWho::RUSAGE_THREAD)
+            {
                 usage.user = timeval(r.user_time());
                 usage.system = timeval(r.system_time());
                 usage.minor_faults = r.minor_page_faults();
