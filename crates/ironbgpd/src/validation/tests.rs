@@ -570,13 +570,23 @@ fn limits_that_do_nothing_or_everything_are_warnings() {
 
 #[test]
 fn an_rpki_server_needs_a_host_and_a_port() {
-    assert_one_error("[daemon.rpki]\nhost = \"\"", &[], "host");
     assert_one_error(
-        "[daemon.rpki]\nhost = \"rtr.example\"\nport = 0",
+        "[daemon.rpki]\nhost = \"\"\nreject_invalid = false",
+        &[],
+        "host",
+    );
+    assert_one_error(
+        "[daemon.rpki]\nhost = \"rtr.example\"\nport = 0\nreject_invalid = false",
         &[],
         "port",
     );
-    assert!(errors("[daemon.rpki]\nhost = \"rtr.example\"", &[]).is_empty());
+    assert!(
+        errors(
+            "[daemon.rpki]\nhost = \"rtr.example\"\nreject_invalid = true",
+            &[]
+        )
+        .is_empty()
+    );
 }
 
 // ── the rules a request to add a peer runs ──────────────────────────────────

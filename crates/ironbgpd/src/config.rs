@@ -567,13 +567,14 @@ pub struct DaemonConfig {
     /// starting or processing BGP sessions. Omit this table to disable RPKI
     /// support (the default).
     ///
-    /// Phase 1: read-only cache queryable via gRPC/CLI. Does not affect
-    /// route acceptance or best-path selection.
+    /// What the daemon does with a route's validation state is the
+    /// operator's choice, and `reject_invalid` must state it (RFC 8481 §5).
     ///
     /// ```toml
     /// [daemon.rpki]
     /// host = "127.0.0.1"
     /// port = 3323
+    /// reject_invalid = false
     /// ```
     #[serde(default)]
     pub rpki: Option<RpkiConfig>,
@@ -735,8 +736,11 @@ fn default_management_address() -> IpAddr {
 }
 
 /// RTR server connection settings for RPKI Route Origin Validation.
+///
+/// Read through [`RpkiConfigFile`], which refuses a table without
+/// `reject_invalid`.
 #[derive(Deserialize, Clone)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "RpkiConfigFile")]
 pub struct RpkiConfig {
     pub host: String,
     /// TCP port of the RTR server. Defaults to `3323`, Routinator's default
@@ -749,12 +753,15 @@ pub struct RpkiConfig {
     /// Reject routes whose RFC 6811 validity is `Invalid` — a covering ROA
     /// exists but names a different origin AS, or the announcement is more
     /// specific than the ROA's max length allows. `Valid` and `NotFound`
-    /// routes are unaffected. Matches RFC 7115 / BIRD / FRR default
-    /// convention. Applied to every configured peer's import policy, IPv4
-    /// and IPv6. Set to `false` to run RPKI in monitoring-only mode (cache
-    /// still queryable via `ironbgp rpki status`/`validate`, but nothing
-    /// is filtered).
-    #[serde(default = "default_true")]
+    /// routes are unaffected. Applied to every peer's import policy, IPv4
+    /// and IPv6, including peers added at run time. `false` runs RPKI in
+    /// monitoring-only mode (the cache is still queryable via
+    /// `ironbgp rpki status`/`validate`, but nothing is filtered).
+    ///
+    /// Required: RFC 8481 §5 says "Absent specific operator configuration,
+    /// policy MUST NOT be applied", and configuring a cache is not choosing
+    /// a policy. It defaulted to `true` before #550; it has no default now,
+    /// so that no existing file silently changes what it filters.
     pub reject_invalid: bool,
     /// The most records one answer from the cache may carry before its End of
     /// Data. An answer past it is refused: the session is dropped, nothing of
@@ -765,6 +772,40 @@ pub struct RpkiConfig {
     /// raise it if the cache's table outgrows it. Must be at least 1.
     #[serde(default = "default_max_answer_records")]
     pub max_answer_records: NonZeroUsize,
+}
+
+/// `[daemon.rpki]` as written in the file: [`RpkiConfig`] with
+/// `reject_invalid` still optional, so that its absence gets an error that
+/// says what to set and why, rather than serde's bare "missing field".
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RpkiConfigFile {
+    host: String,
+    #[serde(default = "default_rtr_port")]
+    port: u16,
+    reject_invalid: Option<bool>,
+    #[serde(default = "default_max_answer_records")]
+    max_answer_records: NonZeroUsize,
+}
+
+/// The error for a `[daemon.rpki]` table without `reject_invalid`.
+pub const REJECT_INVALID_REQUIRED: &str = "[daemon.rpki] needs `reject_invalid`: set it to true to \
+     reject routes whose RPKI validation state is Invalid, or to false to validate and report \
+     without filtering. RFC 8481 §5: \"Absent specific operator configuration, policy MUST NOT \
+     be applied\", so configuring a cache does not choose one (before #550, a missing setting \
+     meant true)";
+
+impl TryFrom<RpkiConfigFile> for RpkiConfig {
+    type Error = &'static str;
+
+    fn try_from(file: RpkiConfigFile) -> Result<Self, Self::Error> {
+        Ok(Self {
+            host: file.host,
+            port: file.port,
+            reject_invalid: file.reject_invalid.ok_or(REJECT_INVALID_REQUIRED)?,
+            max_answer_records: file.max_answer_records,
+        })
+    }
 }
 
 fn default_max_answer_records() -> NonZeroUsize {
@@ -1602,14 +1643,58 @@ mod tests {
         toml::from_str::<Config>(&toml).map(|cfg| cfg.daemon)
     }
 
+    proptest::proptest! {
+        /// Issue #550, RFC 8481 §5: whatever else a `[daemon.rpki]` table
+        /// holds, and in whatever order, it reads only when it sets
+        /// `reject_invalid`, and then to exactly the value written.
+        #[test]
+        fn rpki_reads_only_with_reject_invalid_and_keeps_its_value(
+            reject_invalid in proptest::option::of(proptest::bool::ANY),
+            port in proptest::option::of(1u16..),
+            max_answer_records in proptest::option::of(1usize..10_000_000),
+            reversed in proptest::bool::ANY,
+        ) {
+            let mut lines = vec!["host = \"192.0.2.1\"".to_owned()];
+            if let Some(port) = port {
+                lines.push(format!("port = {port}"));
+            }
+            if let Some(value) = reject_invalid {
+                lines.push(format!("reject_invalid = {value}"));
+            }
+            if let Some(records) = max_answer_records {
+                lines.push(format!("max_answer_records = {records}"));
+            }
+            if reversed {
+                lines.reverse();
+            }
+            let read = daemon(&format!("[daemon.rpki]\n{}\n", lines.join("\n")));
+            match reject_invalid {
+                None => {
+                    let err = read.err().expect("refused without reject_invalid");
+                    proptest::prop_assert!(
+                        err.message().contains(REJECT_INVALID_REQUIRED),
+                        "{}", err.message()
+                    );
+                }
+                Some(value) => {
+                    let rpki = read.expect("an explicit setting reads").rpki.unwrap();
+                    proptest::prop_assert_eq!(rpki.reject_invalid, value);
+                    proptest::prop_assert_eq!(rpki.port, port.unwrap_or(3323));
+                }
+            }
+        }
+    }
+
     /// Issue #413: the RTR answer bound defaults to the library's, can be
     /// raised, and 0 (which would refuse every answer) is refused when the file
     /// is read.
     #[test]
     fn rpki_answer_bound_defaults_and_refuses_zero() {
         let rpki = |extra: &str| {
-            daemon(&format!("[daemon.rpki]\nhost = \"192.0.2.1\"\n{extra}"))
-                .map(|d| d.rpki.unwrap().max_answer_records.get())
+            daemon(&format!(
+                "[daemon.rpki]\nhost = \"192.0.2.1\"\nreject_invalid = false\n{extra}"
+            ))
+            .map(|d| d.rpki.unwrap().max_answer_records.get())
         };
         assert_eq!(
             rpki("").unwrap(),

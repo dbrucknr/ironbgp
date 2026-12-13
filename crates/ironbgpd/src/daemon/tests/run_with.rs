@@ -18,7 +18,7 @@ use crate::daemon::*;
 ///
 /// Events are injected through a channel whose sender is held by
 /// [`MockPeer`]; `start()` records that it was called via an `AtomicBool`.
-struct MockSessionHandle {
+pub(super) struct MockSessionHandle {
     event_rx: mpsc::Receiver<SessionEvent>,
     update_tx: mpsc::Sender<UpdateMessage>,
     stop_tx: mpsc::Sender<SessionCommand>,
@@ -63,14 +63,14 @@ impl SessionHandle for MockSessionHandle {
 }
 
 /// Test-side view of a spawned mock session.
-struct MockPeer {
+pub(super) struct MockPeer {
     /// Send events into the forwarding task that `build_daemon` spawned.
     event_tx: mpsc::Sender<SessionEvent>,
 }
 
 /// Returns a `spawn_fn` compatible with [`build_daemon`] together with a
 /// shared list that is appended to on each invocation.
-fn make_mock_spawn() -> (
+pub(super) fn make_mock_spawn() -> (
     impl Fn(SessionConfig) -> MockSessionHandle,
     Arc<Mutex<Vec<MockPeer>>>,
 ) {

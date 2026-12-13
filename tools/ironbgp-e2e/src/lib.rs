@@ -881,9 +881,9 @@ export_default = "accept"
 }
 
 /// Writes an ironbgpd config with `[daemon.rpki]` pointed at `rpki_host`
-/// (the mock RTR server's container IP), for [`RpkiHarness`]. `reject_invalid`
-/// defaults to `true` — exactly the behavior under test. Otherwise identical
-/// to [`write_daemon_config`].
+/// (the mock RTR server's container IP), for [`RpkiHarness`], with
+/// `reject_invalid = true`, the behavior under test. Otherwise identical to
+/// [`write_daemon_config`].
 fn write_daemon_config_rpki(peers: &[(Ipv4Addr, u32)], rpki_host: Ipv4Addr) -> NamedTempFile {
     let mut f = NamedTempFile::new().expect("create temp ironbgpd config");
     write!(
@@ -899,6 +899,7 @@ grpc_port = {IRONBGPD_GRPC_PORT}
 [daemon.rpki]
 host = "{rpki_host}"
 port = {MOCK_RTR_PORT}
+reject_invalid = true
 "#
     )
     .expect("write ironbgpd config header");
@@ -2600,7 +2601,7 @@ impl MetricsHarness {
 }
 
 /// Stands up GoBGP + a mock RTR server + ironbgpd (`[daemon.rpki]`
-/// configured, default `reject_invalid = true`) and waits for both the BGP
+/// configured with `reject_invalid = true`) and waits for both the BGP
 /// session and the RTR sync to complete.
 ///
 /// The mock RTR server ([`MOCK_RTR_IMAGE`], built from
