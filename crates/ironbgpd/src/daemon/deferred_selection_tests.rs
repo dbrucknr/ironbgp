@@ -238,7 +238,7 @@ fn advertised(msgs: &[UpdateMessage], table: &mut BTreeMap<Nlri<Ipv4Addr>, usize
 
 /// The peer `state` selected for `prefix`, if any.
 fn selected(state: &DaemonState, prefix: &str) -> Option<IpAddr> {
-    state.rib.loc_rib.best_peer(&p4(prefix)).map(|p| p.ip())
+    state.rib.loc_rib.best_peer(&p4(prefix)).map(PeerId::ip)
 }
 
 /// Runs the selection a release owes to the end, as the event loop does.
@@ -262,18 +262,27 @@ fn check_route_waits_for_release(release: impl Fn(&mut DaemonState)) -> Result<(
     state.on_route_update(ip(PEER_A), announce(AS_A, "198.51.100.0/24", 1));
     state.on_route_update(ip(PEER_C), eor_v4());
 
-    if state.adj_ribs_in[&ip(PEER_A)].get(&p4("198.51.100.0/24")).is_none() {
+    if state.adj_ribs_in[&ip(PEER_A)]
+        .get(&p4("198.51.100.0/24"))
+        .is_none()
+    {
         return Err("the route is not in A's Adj-RIB-In".into());
     }
     if let Some(peer) = selected(&state, "198.51.100.0/24") {
         return Err(format!("selected {peer} before release"));
     }
     if !fib.v4_changes().is_empty() {
-        return Err(format!("FIB programmed before release: {:?}", fib.v4_changes()));
+        return Err(format!(
+            "FIB programmed before release: {:?}",
+            fib.v4_changes()
+        ));
     }
     let to_b = sent(&mut state, &mut rx, PEER_B);
     if !to_b.is_empty() {
-        return Err(format!("B was sent {} UPDATE(s) before release", to_b.len()));
+        return Err(format!(
+            "B was sent {} UPDATE(s) before release",
+            to_b.len()
+        ));
     }
 
     release(&mut state);
@@ -371,7 +380,11 @@ fn competing_routes_are_selected_once_and_programmed_once() {
 
     assert_eq!(selected(&state, "198.51.100.0/24"), Some(ip(PEER_C)));
     let changes = fib.v4_changes();
-    assert_eq!(changes.len(), 1, "one FIB change for the prefix: {changes:?}");
+    assert_eq!(
+        changes.len(),
+        1,
+        "one FIB change for the prefix: {changes:?}"
+    );
     assert!(matches!(&changes[0], BestPathChange::Announced(n, r)
         if *n == p4("198.51.100.0/24") && r.as_path.neighboring_as() == Some(Asn::new(AS_C))));
 }
@@ -424,7 +437,10 @@ fn check_originated_route_waits_for_release() -> Result<(), String> {
         return Err("the originated route is not in the Loc-RIB".into());
     }
     if !fib.v4_changes().is_empty() {
-        return Err(format!("FIB programmed before release: {:?}", fib.v4_changes()));
+        return Err(format!(
+            "FIB programmed before release: {:?}",
+            fib.v4_changes()
+        ));
     }
     if !sent(&mut state, &mut rx, PEER_B).is_empty() {
         return Err("B was sent the originated route before release".into());
@@ -436,7 +452,11 @@ fn check_originated_route_waits_for_release() -> Result<(), String> {
     if !eor || held.keys().copied().collect::<Vec<_>>() != vec![p4("203.0.113.0/24")] {
         return Err(format!("B after release: {held:?}"));
     }
-    if fib.v4_changes().iter().any(|c| matches!(c, BestPathChange::Withdrawn(n) if *n == p4("203.0.113.128/25"))) {
+    if fib
+        .v4_changes()
+        .iter()
+        .any(|c| matches!(c, BestPathChange::Withdrawn(n) if *n == p4("203.0.113.128/25")))
+    {
         return Err("FIB told to remove a route it was never given".into());
     }
     Ok(())
@@ -475,7 +495,10 @@ fn a_route_withdrawn_during_deferral_never_reaches_the_fib() {
     assert_eq!(touched, vec![p4("198.51.100.128/25")]);
     let mut held = BTreeMap::new();
     assert!(advertised(&sent(&mut state, &mut rx, PEER_B), &mut held));
-    assert_eq!(held.keys().copied().collect::<Vec<_>>(), vec![p4("198.51.100.128/25")]);
+    assert_eq!(
+        held.keys().copied().collect::<Vec<_>>(),
+        vec![p4("198.51.100.128/25")]
+    );
 }
 
 /// The peer goes away cleanly before its End-of-RIB: its routes leave its
@@ -513,7 +536,9 @@ fn a_peer_that_restarts_during_deferral_has_only_its_refreshed_routes_selected()
     state.on_route_update(ip(PEER_A), announce(AS_A, "198.51.100.128/25", 1));
     state.on_terminated(ip(PEER_A), TerminationReason::Unclean, false);
     assert!(
-        state.adj_ribs_in[&ip(PEER_A)].get(&p4("198.51.100.0/24")).is_some(),
+        state.adj_ribs_in[&ip(PEER_A)]
+            .get(&p4("198.51.100.0/24"))
+            .is_some(),
         "precondition: A's routes are retained"
     );
     establish(&mut state, PEER_A, AS_A, &gr_caps());
@@ -538,7 +563,10 @@ fn a_peer_that_restarts_during_deferral_has_only_its_refreshed_routes_selected()
     );
     let mut held = BTreeMap::new();
     assert!(advertised(&sent(&mut state, &mut rx, PEER_B), &mut held));
-    assert_eq!(held.keys().copied().collect::<Vec<_>>(), vec![p4("198.51.100.128/25")]);
+    assert_eq!(
+        held.keys().copied().collect::<Vec<_>>(),
+        vec![p4("198.51.100.128/25")]
+    );
 }
 
 /// This daemon restarts a second time before it has selected anything: the
@@ -616,7 +644,10 @@ fn check_bounded_release() -> Result<(), String> {
         state.on_route_update(ip(PEER_A), msg);
     }
     if state.selection_deferral.pending_len().0 != n as usize {
-        return Err(format!("{:?} pending", state.selection_deferral.pending_len()));
+        return Err(format!(
+            "{:?} pending",
+            state.selection_deferral.pending_len()
+        ));
     }
     state.on_route_update(ip(PEER_A), eor_v4());
     state.on_route_update(ip(PEER_C), eor_v4());
@@ -717,12 +748,23 @@ async fn the_event_loop_finishes_a_release_larger_than_one_hold() {
 #[derive(Debug, Clone)]
 enum Event {
     /// A GR peer (0 = A, 1 = C) announces prefix `p` with path variant `v`.
-    Announce { peer: usize, p: usize, v: usize },
-    Withdraw { peer: usize, p: usize },
-    EndOfRib { peer: usize },
+    Announce {
+        peer: usize,
+        p: usize,
+        v: usize,
+    },
+    Withdraw {
+        peer: usize,
+        p: usize,
+    },
+    EndOfRib {
+        peer: usize,
+    },
     /// The peer's session ends cleanly; it re-establishes before its next
     /// event.
-    Drop { peer: usize },
+    Drop {
+        peer: usize,
+    },
     Timer,
     /// One bounded step of a release, as the event loop takes.
     Step,
@@ -861,7 +903,10 @@ fn check_model(events: &[Event], step: usize) -> Result<(), String> {
         return Err(format!("FIB {got_fib:?}, model {want_fib:?}"));
     }
     // B is sent our path: our AS prepended to the winner's.
-    let want_b: BTreeMap<_, _> = expected.iter().map(|(n, &(_, len))| (*n, len + 1)).collect();
+    let want_b: BTreeMap<_, _> = expected
+        .iter()
+        .map(|(n, &(_, len))| (*n, len + 1))
+        .collect();
     if held_by_b != want_b {
         return Err(format!("B holds {held_by_b:?}, model {want_b:?}"));
     }
@@ -887,7 +932,11 @@ proptest! {
 #[test]
 fn negative_control_the_model_fails_when_selection_is_not_deferred() {
     let _on = activate(Mutant::SelectionNotDeferred);
-    let events = [Event::Announce { peer: 0, p: 0, v: 0 }];
+    let events = [Event::Announce {
+        peer: 0,
+        p: 0,
+        v: 0,
+    }];
     let err = check_model(&events, 1).unwrap_err();
     assert!(err.contains("while deferred"), "{err}");
 }

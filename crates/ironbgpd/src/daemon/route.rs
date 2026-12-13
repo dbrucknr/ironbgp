@@ -369,7 +369,8 @@ impl DaemonState {
         if let Some(book) = live_book_v6 {
             self.blackholes.v6 = book;
             result.v6 = RibEffects::default();
-            self.selection_deferral.defer_v6(affected_v6.iter().copied());
+            self.selection_deferral
+                .defer_v6(affected_v6.iter().copied());
         }
 
         // RFC 4486 §4 — Maximum Prefix limit, per family.

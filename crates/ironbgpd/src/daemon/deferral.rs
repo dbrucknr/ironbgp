@@ -1045,10 +1045,7 @@ mod tests {
     }
 
     fn announced(n: Nlri<Ipv4Addr>) -> BestPathChange<Ipv4Addr> {
-        BestPathChange::Announced(
-            n,
-            RouteBuilder::new(n, Origin::Igp, AsPath::new()).build(),
-        )
+        BestPathChange::Announced(n, RouteBuilder::new(n, Origin::Igp, AsPath::new()).build())
     }
 
     /// A prefix becomes pending only while the family is deferred: once it is
@@ -1057,7 +1054,10 @@ mod tests {
     fn pending_is_recorded_only_while_deferred() {
         let mut sd = SelectionDeferral::new(Instant::now(), 120);
         sd.defer_v4([n4("192.0.2.0/24")]);
-        assert!(!sd.take_v4(&n4("192.0.2.0/24")), "nothing taken while deferred");
+        assert!(
+            !sd.take_v4(&n4("192.0.2.0/24")),
+            "nothing taken while deferred"
+        );
         assert_eq!(sd.next_v4(), None, "nothing walked while deferred");
         sd.force_release();
         sd.defer_v4([n4("198.51.100.0/24")]);
@@ -1103,14 +1103,22 @@ mod tests {
     #[test]
     fn selection_walks_in_prefix_order_and_stops_the_timer() {
         let mut sd = SelectionDeferral::new(Instant::now(), 120);
-        sd.defer_v4([n4("198.51.100.0/24"), n4("192.0.2.0/24"), n4("192.0.2.0/25")]);
+        sd.defer_v4([
+            n4("198.51.100.0/24"),
+            n4("192.0.2.0/24"),
+            n4("192.0.2.0/25"),
+        ]);
         sd.force_release();
         assert_eq!(sd.pending_deadline(), None);
         assert!(sd.selecting());
         let order: Vec<_> = std::iter::from_fn(|| sd.next_v4()).collect();
         assert_eq!(
             order,
-            vec![n4("192.0.2.0/24"), n4("192.0.2.0/25"), n4("198.51.100.0/24")]
+            vec![
+                n4("192.0.2.0/24"),
+                n4("192.0.2.0/25"),
+                n4("198.51.100.0/24")
+            ]
         );
     }
 

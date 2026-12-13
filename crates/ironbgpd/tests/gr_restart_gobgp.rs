@@ -66,6 +66,12 @@ impl GoBgp {
     }
 
     fn start() -> Self {
+        Self::start_with("")
+    }
+
+    /// [`GoBgp::start`], with `policy` appended to the config: the
+    /// `apply-policy` of the one neighbor, then any top-level tables.
+    fn start_with(policy: &str) -> Self {
         // Without the address `GoBGP` would only fail to connect, and the test
         // time out.
         std::net::TcpListener::bind((ROUTE_PEER, 0)).unwrap_or_else(|e| {
@@ -100,7 +106,7 @@ impl GoBgp {
                  [neighbors.config]\nneighbor-address = \"127.0.0.1\"\npeer-as = 65001\n\
                  [neighbors.transport.config]\n{transport}\
                  [neighbors.graceful-restart.config]\nenabled = true\nrestart-time = 120\n\
-                 {families}"
+                 {families}{policy}"
             ),
         )
         .unwrap();
@@ -415,13 +421,24 @@ async fn held_sessions_do_not_extend_the_restart_time() {
 /// What `GoBGP` announces to the daemon: not one of [`ROUTES`].
 const LEARNED: &str = "198.51.100.64/26";
 
+/// `GoBGP` would send its own address, 127.0.0.2, as NEXT_HOP, which the
+/// daemon rejects (RFC 1122 §3.2.1.3: the loopback network "MUST NOT appear
+/// outside a host"); this export policy sends a documentation address.
+const LEARNED_NEXT_HOP_POLICY: &str = "[neighbors.apply-policy.config]\n\
+     export-policy-list = [\"next-hop\"]\ndefault-export-policy = \"accept-route\"\n\
+     [[policy-definitions]]\nname = \"next-hop\"\n\
+     [[policy-definitions.statements]]\nname = \"next-hop\"\n\
+     [policy-definitions.statements.actions]\nroute-disposition = \"accept-route\"\n\
+     [policy-definitions.statements.actions.bgp-actions]\nset-next-hop = \"192.0.2.77\"\n";
+
 impl GoBgp {
     /// Puts [`LEARNED`] in `GoBGP`'s table, to be sent to the daemon when the
     /// session comes up.
     async fn announce_learned(&self) {
         until("GoBGP's API", || {
             self.query(&["global", "rib", "add", "-a", "ipv4", LEARNED]);
-            self.query(&["global", "rib", "-a", "ipv4"]).contains(LEARNED)
+            self.query(&["global", "rib", "-a", "ipv4"])
+                .contains(LEARNED)
         })
         .await;
     }
@@ -432,9 +449,10 @@ impl GoBgp {
 /// peer that never connects, so only the timer releases the gate.
 fn deferring_site(gobgp: &GoBgp, deferral: u16, blocker: bool) -> Site {
     let mut site = gobgp.site();
-    site.peers = site
-        .peers
-        .replace("export_default", "import_default = \"accept\"\nexport_default");
+    site.peers = site.peers.replace(
+        "export_default",
+        "import_default = \"accept\"\nexport_default",
+    );
     if blocker {
         site.peers
             .push_str("[[peers]]\naddress = \"192.0.2.9\"\nremote_as = 65009\n");
@@ -451,7 +469,7 @@ async fn selected(daemon: &mut Daemon) -> bool {
         .await
         .unwrap()
         .iter()
-        .any(|r| r.prefix.to_string() == LEARNED)
+        .any(|r| r.prefix == LEARNED)
 }
 
 /// `GoBGP`'s route and End-of-RIB have arrived (the daemon counts the route
@@ -461,7 +479,7 @@ async fn selected(daemon: &mut Daemon) -> bool {
 #[tokio::test]
 #[ignore = "needs gobgpd and gobgp"]
 async fn a_learned_route_is_selected_only_when_the_deferral_timer_expires() {
-    let gobgp = GoBgp::start();
+    let gobgp = GoBgp::start_with(LEARNED_NEXT_HOP_POLICY);
     gobgp.announce_learned().await;
     let deferral = 15;
     let site = deferring_site(&gobgp, deferral, true);
@@ -475,7 +493,11 @@ async fn a_learned_route_is_selected_only_when_the_deferral_timer_expires() {
         if peer.prefixes_received == 1 && peer.eor_ipv4_received {
             break;
         }
-        assert!(Instant::now() < deadline, "GoBGP's route and End-of-RIB");
+        assert!(
+            Instant::now() < deadline,
+            "GoBGP's route and End-of-RIB: {peer:?}\nGoBGP sent:\n{}",
+            gobgp.query(&["neighbor", "127.0.0.1", "adj-out", "-a", "ipv4"])
+        );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(
@@ -504,7 +526,7 @@ async fn a_learned_route_is_selected_only_when_the_deferral_timer_expires() {
 #[tokio::test]
 #[ignore = "needs gobgpd and gobgp"]
 async fn a_learned_route_is_selected_at_the_peers_end_of_rib() {
-    let gobgp = GoBgp::start();
+    let gobgp = GoBgp::start_with(LEARNED_NEXT_HOP_POLICY);
     gobgp.announce_learned().await;
     let deferral = 120;
     let site = deferring_site(&gobgp, deferral, false);
