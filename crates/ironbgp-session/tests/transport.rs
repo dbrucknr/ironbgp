@@ -1418,6 +1418,15 @@ async fn required_md5_failure_is_logged_by_running_session() {
     let buf = Buf::default();
     // Thread-local default: the current-thread test runtime runs the session
     // and its connect task on this thread.
+    //
+    // A thread-local subscriber misses a callsite that another thread, with
+    // no subscriber, reaches first (TESTING_LESSONS.md lesson 20). That cannot
+    // happen to what this test asserts on: the peer and reason are fields of
+    // the refusal event itself (`tcp_md5::protect_socket`), and no other test
+    // in this binary configures a required MD5 key, so no other thread
+    // reaches that event. The `session` span, which every test here reaches,
+    // carries nothing asserted on; the step below reaches it from another
+    // thread first, as a parallel test may, to show that.
     let _guard = tracing::subscriber::set_default(
         tracing_subscriber::fmt()
             .with_writer(buf.clone())
@@ -1427,6 +1436,10 @@ async fn required_md5_failure_is_logged_by_running_session() {
 
     let mut cfg = local_config("[2001:db8::1]:179".parse().unwrap());
     cfg.tcp_md5 = Some(TcpMd5Auth::required("k".parse().unwrap()));
+    let other = local_config("[2001:db8::1]:179".parse().unwrap());
+    std::thread::spawn(move || drop(ironbgp_session::transport::session_span(&other)))
+        .join()
+        .unwrap();
     let handle = spawn(cfg);
     handle.start().await;
 

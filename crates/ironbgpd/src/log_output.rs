@@ -129,6 +129,7 @@ mod tests {
 
     /// What the daemon's formatter writes for one line at each level.
     fn written(prefix: bool) -> Vec<String> {
+        crate::log_capture::guard_interest();
         let buffer = Buffer::default();
         let subscriber = tracing_subscriber::fmt()
             .with_writer(buffer.clone())
