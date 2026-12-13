@@ -385,19 +385,24 @@ pub struct DaemonConfig {
     /// ```
     #[serde(default)]
     pub restarting: bool,
-    /// RFC 4724 §4.1: how long (in seconds) to defer outbound route
-    /// advertisement after this daemon starts, giving peers time to
-    /// re-send their full routing tables before we propagate anything
-    /// based on a possibly-incomplete view.
+    /// RFC 4724 §4.1 Selection_Deferral_Timer: how long (in seconds) after
+    /// this daemon starts to defer route selection, giving peers time to
+    /// re-send their full routing tables before we select, forward or
+    /// advertise anything based on a possibly-incomplete view.
     ///
-    /// Applies the "Restarting Speaker" deferral to **outbound
-    /// advertisement only** — Loc-RIB/FIB computation stays immediate, as
-    /// today. This matches how BIRD implements graceful restart recovery
-    /// (deferring export while tables repopulate normally), rather than
-    /// the RFC's literal text of deferring route selection itself.
+    /// RFC 4724 §4.1: the Restarting Speaker "MUST defer route selection for
+    /// an address family until it either (a) receives the End-of-RIB marker
+    /// from all its peers [...] or (b) the Selection_Deferral_Timer [...] has
+    /// expired." While a family is deferred (ADR-089), what peers send goes
+    /// into their Adj-RIBs-In only: it is not selected into the Loc-RIB,
+    /// programmed into the FIB or advertised. Locally originated routes enter
+    /// the Loc-RIB but are neither programmed nor advertised. At release the
+    /// family is selected in bounded steps, the FIB follows each step, and
+    /// then every peer is sent the table and End-of-RIB. (Before #546 only
+    /// advertisement was deferred, after BIRD; ADR-089 retires that.)
     ///
-    /// While deferred, each address family (IPv4 unicast, IPv6 unicast)
-    /// independently releases as soon as either (a) every currently- or
+    /// Each address family (IPv4 unicast, IPv6 unicast) releases
+    /// independently as soon as either (a) every currently- or
     /// eventually-established peer that advertises the GracefulRestart
     /// capability (and isn't itself restarting) has sent its End-of-RIB
     /// marker for that family, or (b) this timer expires — whichever
@@ -409,8 +414,8 @@ pub struct DaemonConfig {
     /// protects against advertising based on incomplete peer state
     /// regardless of whether this restart was planned.
     ///
-    /// Set to `0` (the default) to disable — outbound advertisement is
-    /// never deferred.
+    /// Set to `0` (the default) to disable — selection, forwarding and
+    /// advertisement are never deferred.
     ///
     /// ```toml
     /// [daemon]

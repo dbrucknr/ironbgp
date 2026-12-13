@@ -1,4 +1,5 @@
 // daemon/policy.rs — Import/export default policy management.
+use super::deferral::Phase;
 use super::outbound_queue::WalkMode;
 #[allow(clippy::wildcard_imports)]
 use super::*;
@@ -98,7 +99,13 @@ impl DaemonState {
         // Clone the oracle Arc so the borrow checker sees `oracle_v4` and
         // `rib` as independent fields of `self`.
         let oracle = Arc::clone(&self.oracle_v4);
-        Some(reapply_import_policy(
+        // RFC 4724 §4.1 (ADR-089): a prefix whose selection is deferred keeps
+        // its peers' routes out of the Loc-RIB until it is selected.
+        let deferral = &self.selection_deferral;
+        let held = |nlri: &Nlri<Ipv4Addr>| {
+            deferral.v4_phase() == Phase::Deferred || deferral.v4_pending(nlri)
+        };
+        Some(reapply_import_policy_except(
             PeerId::from(peer_ip),
             adj_rib_in,
             &mut Arc::make_mut(&mut self.rib).loc_rib,
@@ -106,6 +113,7 @@ impl DaemonState {
             &pipeline,
             gate,
             &*oracle,
+            &held,
         ))
     }
 
@@ -127,7 +135,11 @@ impl DaemonState {
             blackhole: &blackhole.v6,
         };
         let oracle = Arc::clone(&self.oracle_v6);
-        Some(reapply_import_policy(
+        let deferral = &self.selection_deferral;
+        let held = |nlri: &Nlri<Ipv6Addr>| {
+            deferral.v6_phase() == Phase::Deferred || deferral.v6_pending(nlri)
+        };
+        Some(reapply_import_policy_except(
             PeerId::from(peer_ip),
             adj_rib_in,
             &mut Arc::make_mut(&mut self.rib).loc_rib_v6,
@@ -135,6 +147,7 @@ impl DaemonState {
             &pipeline,
             gate,
             &*oracle,
+            &held,
         ))
     }
 

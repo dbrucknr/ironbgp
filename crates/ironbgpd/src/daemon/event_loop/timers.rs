@@ -65,6 +65,18 @@ pub(super) async fn on_selection_deferral_expired(state: &Arc<RwLock<DaemonState
     s.flush_pending();
 }
 
+/// One more bounded step of the route selection a released family owes
+/// (RFC 4724 §4.1, ADR-089).
+pub(super) async fn on_selection_step(state: &Arc<RwLock<DaemonState>>) {
+    {
+        let mut s = crate::lock_timing::write_timed(state, "selection_step").await;
+        s.step_selection();
+        s.flush_pending();
+    }
+    // Each step is ready at once: let the rest of the runtime in between.
+    tokio::task::yield_now().await;
+}
+
 /// A max-prefix idle-hold expired (RFC 4271 §8.1.3 `IdleHoldTimer_Expires`).
 pub(in crate::daemon) async fn on_max_prefix_idle_expired(
     state: &Arc<RwLock<DaemonState>>,

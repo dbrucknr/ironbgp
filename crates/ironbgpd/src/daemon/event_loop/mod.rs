@@ -211,6 +211,18 @@ pub(crate) async fn run_event_loop_quiescable(
                 }
             } => timers::on_selection_deferral_expired(&state).await,
 
+            // RFC 4724 §4.1 — a released family's deferred route selection,
+            // one bounded hold at a time (ADR-089). Ready at once while owed,
+            // like the re-runs above; dormant otherwise. The release itself
+            // happens under an event or the timer above, which take the
+            // first step.
+            () = async {
+                let owed = state.read().await.selection_owed();
+                if !owed {
+                    std::future::pending::<()>().await;
+                }
+            } => timers::on_selection_step(&state).await,
+
             // Max-prefix idle-hold expiry timer.  When no
             // idle-hold is active, `pending()` keeps this branch dormant.
             //
