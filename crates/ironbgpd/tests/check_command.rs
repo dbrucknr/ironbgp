@@ -353,6 +353,44 @@ fn a_peers_shutdown_message_that_rfc_9003_rules_out_is_refused_by_both() {
     );
 }
 
+/// Issue #550, RFC 8481 §5: "Absent specific operator configuration, policy
+/// MUST NOT be applied." A `[daemon.rpki]` table that does not say whether to
+/// reject Invalid routes is refused by `check` and by a start, which say
+/// what to set and why; either explicit value is accepted.
+#[test]
+fn a_cache_without_reject_invalid_is_refused_by_both() {
+    let file = |setting: &str| {
+        format!(
+            "{BASE}{}\n[daemon.rpki]\nhost = \"127.0.0.1\"\nport = 1\n{setting}",
+            ports()
+        )
+    };
+    let expected = "[daemon.rpki] needs `reject_invalid`: set it to true";
+    let site = Site::new(&file(""));
+    let before = site.files();
+    let checked = site.check();
+    assert_eq!(checked.status.code(), Some(1), "{}", stderr(&checked));
+    let err = stderr(&checked);
+    assert!(err.contains(expected), "{err}");
+    assert!(err.contains("RFC 8481 §5"), "{err}");
+    let started = site
+        .start(Duration::from_secs(30))
+        .expect("a refused start must exit, not run");
+    assert_eq!(started.status.code(), Some(1));
+    assert_eq!(stderr(&started), err, "check and start disagree");
+    assert_eq!(before, site.files(), "a file was written");
+
+    for setting in ["reject_invalid = true", "reject_invalid = false"] {
+        let output = Site::new(&file(setting)).check();
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{setting}: {}",
+            stderr(&output)
+        );
+    }
+}
+
 /// PERSISTENCE.md: where the file and the sidecar both name a peer, the file
 /// wins. It is not an error, and `check` says so.
 #[test]
@@ -395,7 +433,7 @@ fn a_misspelt_key_in_any_table_is_refused_by_both() {
             "[daemon.management.tls]",
         ),
         (
-            "[daemon.rpki]\nhost = \"127.0.0.1\"\n",
+            "[daemon.rpki]\nhost = \"127.0.0.1\"\nreject_invalid = false\n",
             "rejectinvalid = false",
             "[daemon.rpki]",
         ),

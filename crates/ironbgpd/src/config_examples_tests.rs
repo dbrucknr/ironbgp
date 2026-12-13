@@ -28,7 +28,7 @@ const TABLES: &[(&str, &str, &str)] = &[
     ),
     (
         "[daemon.rpki]",
-        "[daemon.rpki]\nhost = \"127.0.0.1\"\n",
+        "[daemon.rpki]\nhost = \"127.0.0.1\"\nreject_invalid = false\n",
         "port",
     ),
     (
