@@ -75,6 +75,15 @@ pub(crate) enum Mutant {
     /// An inbound connection whose TCP MD5 key changed while it was being
     /// accepted is routed to the session anyway (no `is_current` re-check).
     StaleInboundRouted,
+    /// A management batch panics in its first hold, after its first run is
+    /// applied (#528): the state is left half-changed.
+    BatchPanicsAfterARun,
+    /// A policy change panics after the policy ledger has changed, before
+    /// the peer's defaults follow (#528).
+    PolicyChangePanics,
+    /// The management server's catch-panic layer lets a panic through, as
+    /// before #528: a panicking handler unwinds only its connection's task.
+    PanicsUncaught,
     /// Routes of IPv4 unicast are applied whether or not the session
     /// negotiated it (ADR-057), as before.
     Ipv4GateOff,
@@ -135,6 +144,12 @@ pub(crate) enum Mutant {
     /// later changes already pending: it waits behind a batch's backlog, as
     /// before ADR-082.
     SingleChangesNotAhead,
+    /// End-of-RIB removes every route held stale at re-establishment, as
+    /// before the fix for MP_REACH_NLRI refreshes: a refreshed route goes too.
+    EndOfRibIgnoresRefresh,
+    /// Stale routes removed at End-of-RIB or by the stale timer are not
+    /// counted in `ironbgpd_bgp_gr_stale_routes_removed_total`.
+    StaleRemovalUncounted,
     /// A management batch holds the originated-route store's journal from
     /// before its first hold until after its last, as before #523: a single
     /// change waits for the whole batch.
