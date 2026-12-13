@@ -194,7 +194,7 @@ status.
 **Phase 1** shipped RTR session management, the ROA validity cache, and a read-only way
 to inspect it (`ironbgp rpki status`/`validate`), deliberately without touching route
 acceptance. **Phase 2** added the policy integration: `ironbgpd`'s
-`[daemon.rpki].reject_invalid` (default `true`) controls whether `Invalid` routes are
+`[daemon.rpki].reject_invalid` (required: RFC 8481 §5) controls whether `Invalid` routes are
 actually rejected, or whether RPKI runs in monitoring-only mode. See
 `crates/ironbgpd/README.md`'s "Local RPKI interop with Routinator" section for a full
 walkthrough, including how to verify a hijacked/misoriginated route actually gets
