@@ -106,6 +106,22 @@ fn image_reference(image: &str) -> String {
 /// ROA scenario it serves.
 pub const MOCK_RTR_IMAGE: &str = "ironbgp-mock-rtr-test";
 
+/// Names the mock RTR server image as `name:tag`, as
+/// `IRONBGP_E2E_DAEMON_IMAGE` does for ironbgpd, so that a run can use an
+/// image of its own. Unset: [`MOCK_RTR_IMAGE`]`:latest`.
+pub const MOCK_RTR_IMAGE_VARIABLE: &str = "IRONBGP_E2E_MOCK_RTR_IMAGE";
+
+fn mock_rtr_image() -> GenericImage {
+    match std::env::var(MOCK_RTR_IMAGE_VARIABLE)
+        .ok()
+        .as_deref()
+        .and_then(|image| image.rsplit_once(':'))
+    {
+        Some((name, tag)) => GenericImage::new(name, tag),
+        None => GenericImage::new(MOCK_RTR_IMAGE, "latest"),
+    }
+}
+
 /// Mock BGP peer image built by `just e2e` from
 /// `e2e/Dockerfile.mock-bgp-peer`, used by [`RoleHarness`]. See
 /// `src/bin/mock_bgp_peer.rs` for the fixed RFC 9234 leak scenario it sends.
@@ -881,10 +897,14 @@ export_default = "accept"
 }
 
 /// Writes an ironbgpd config with `[daemon.rpki]` pointed at `rpki_host`
-/// (the mock RTR server's container IP), for [`RpkiHarness`], with
-/// `reject_invalid = true`, the behavior under test. Otherwise identical to
-/// [`write_daemon_config`].
-fn write_daemon_config_rpki(peers: &[(Ipv4Addr, u32)], rpki_host: Ipv4Addr) -> NamedTempFile {
+/// (the mock RTR server's container IP), for [`RpkiHarness`], with the
+/// policy settings `rov` (for example `reject_invalid = true`). Otherwise
+/// identical to [`write_daemon_config`].
+fn write_daemon_config_rpki(
+    peers: &[(Ipv4Addr, u32)],
+    rpki_host: Ipv4Addr,
+    rov: &str,
+) -> NamedTempFile {
     let mut f = NamedTempFile::new().expect("create temp ironbgpd config");
     write!(
         f,
@@ -899,7 +919,7 @@ grpc_port = {IRONBGPD_GRPC_PORT}
 [daemon.rpki]
 host = "{rpki_host}"
 port = {MOCK_RTR_PORT}
-reject_invalid = true
+{rov}
 "#
     )
     .expect("write ironbgpd config header");
@@ -2630,12 +2650,24 @@ pub struct RpkiHarness {
 }
 
 impl RpkiHarness {
+    /// With `reject_invalid = true`: Invalid routes rejected on import.
+    ///
     /// # Panics
     ///
     /// Panics if any container fails to start, the BGP session doesn't
     /// reach `Established` within 30s, or the RTR sync doesn't complete
     /// within 15s.
     pub async fn new() -> Self {
+        Self::with_policy("reject_invalid = true").await
+    }
+
+    /// With `rov`, the `[daemon.rpki]` policy lines (`reject_invalid`, and
+    /// `reject_invalid_on_export` if wanted).
+    ///
+    /// # Panics
+    ///
+    /// As [`RpkiHarness::new`].
+    pub async fn with_policy(rov: &str) -> Self {
         let test_id = alloc_test_id();
         let grpc_host_port = alloc_grpc_port();
 
@@ -2659,7 +2691,7 @@ impl RpkiHarness {
         let gobgpd_id = gobgpd.id().to_owned();
         let gobgpd_addr = container_network_ip(&gobgpd_id, &network_name);
 
-        let mock_rtr = GenericImage::new(MOCK_RTR_IMAGE, "latest")
+        let mock_rtr = mock_rtr_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
             .with_network(&network_name)
             .with_container_name(format!("mock-rtr-{test_id}"))
@@ -2669,7 +2701,7 @@ impl RpkiHarness {
         let mock_rtr_id = mock_rtr.id().to_owned();
         let mock_rtr_addr = container_network_ip(&mock_rtr_id, &network_name);
 
-        let ironbgpd_config = write_daemon_config_rpki(&[(gobgpd_addr, 65001)], mock_rtr_addr);
+        let ironbgpd_config = write_daemon_config_rpki(&[(gobgpd_addr, 65001)], mock_rtr_addr, rov);
         let ironbgpd_config_path = ironbgpd_config.path().to_str().unwrap().to_owned();
 
         let ironbgpd = ironbgpd_image()

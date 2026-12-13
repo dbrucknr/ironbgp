@@ -124,6 +124,23 @@ import policy (`DaemonState::install_rpki_import_terms`, gated by
 ancestor walk collapse to a single trie traversal; tracked in `TODO.md` as a
 non-blocking optimization, not a correctness gap.
 
+## RFC 8893 — Egress Origin Validation
+
+**Owns:** Nothing in this crate; validity comes from `RoaTable::validate`.
+**Boundary:** `ironbgpd` appends the reject-Invalid term to every peer's export
+policies (`DaemonState::install_rpki_export_terms`, `peering::install_rov_export_term`),
+gated by `[daemon.rpki].reject_invalid_on_export` (default `false`, RFC 8481 §5), and
+re-judges exports when the VRPs change (`rpki_feed::reevaluate_rov`). ADR-088.
+**Datatracker:** https://datatracker.ietf.org/doc/html/rfc8893
+
+| Requirement | File | Status | Verified by |
+|---|---|---|---|
+| §3: the same validation primitive on egress as on ingress, for every route sent, learned or locally originated, IPv4 and IPv6 | `crates/ironbgpd/src/daemon/state.rs`, `crates/ironbgpd/src/daemon/peering.rs`, `crates/ironbgpd/src/daemon/peer.rs` | ✅ | `ironbgpd`: `egress_validation_withholds_invalid_routes_learned_and_originated_in_both_families` (with a run without the term as control), `the_egress_check_fails_when_the_term_is_not_installed`, `a_peer_added_at_run_time_gets_egress_validation`, `egress_validation_is_installed_only_when_configured`; e2e `egress_validation_withholds_invalid_originated_routes` with control `without_egress_validation_every_originated_route_is_announced` |
+| §1, §3: the "effective origin AS", "as it will (or would) be announced to the peer": AS prepended toward an external peer, confederation segments removed at the confederation's edge; a confederation-final or empty path validated against the confederation identifier (ADR-088) | `crates/ironbgpd/src/daemon/peering.rs` (`install_rov_export_term`, after `prepare_outbound` in `finish_export`) | ✅ | `egress_validation_judges_the_origin_a_confederation_sends`; proptest `a_peer_holds_a_route_unless_it_is_invalid_for_the_origin_it_would_be_sent` against an independent model of the outbound path and RFC 6811 §2 |
+| §4: applied "after any existing non-validating outbound policies" | `crates/ironbgpd/src/daemon/peering.rs` | ✅ | The term is appended last; `egress_validation_is_installed_only_when_configured` checks one term is added to each family's export policy |
+| RFC 6811 §4 / RFC 8893 §3: a VRP change re-judges what was sent — withdrawn when it becomes Invalid, announced when it stops being Invalid | `crates/ironbgpd/src/daemon/rpki_feed.rs`, `crates/ironbgpd/src/daemon/policy.rs` (`reevaluate_all_exports`) | ✅ | `egress_validation_follows_vrp_changes_with_withdrawals_and_announcements` (on the wire) |
+| §4 SHOULD: "list announcements that were not sent to a peer, e.g., because they were marked Invalid" | `crates/ironbgpd/src/daemon/export_status.rs` | ⚠️ | The per-peer export readback lists a withheld route, with the reason `EXPORT_POLICY`; no reason specific to validation |
+
 **Bug fixed 2026-07-02:** `ironbgpd::set_import_default` (the gRPC-triggered
 `PolicyService` handler) used to fully replace the peer's `Policy`
 (`Policy::new(action)`), silently discarding the installed ROV reject term along

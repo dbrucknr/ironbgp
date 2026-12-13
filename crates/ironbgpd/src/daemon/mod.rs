@@ -329,7 +329,7 @@ use route::MraiTracker;
 #[cfg(test)]
 use route::handle_update;
 #[cfg(test)]
-use rpki_feed::install_rpki;
+use rpki_feed::{RovPolicy, install_rpki};
 #[cfg(test)]
 use tests::must_v4;
 #[cfg(test)]

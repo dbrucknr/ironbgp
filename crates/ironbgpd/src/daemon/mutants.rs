@@ -163,6 +163,9 @@ pub(crate) enum Mutant {
     /// A removed peer's Adj-RIB gauge handles are kept (#522): a peer added
     /// again writes through the handles of the peer it replaced.
     RibGaugesKeptOnRemoval,
+    /// `reject_invalid_on_export` installs no export term: egress origin
+    /// validation is configured but never applied (RFC 8893).
+    NoEgressRovTerm,
 }
 
 thread_local! {

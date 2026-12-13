@@ -231,7 +231,7 @@ async fn rpki_reactive_task_reevaluates_on_cache_change() {
     let (state, ..) = build_daemon(&cfg, spawn_fn).await;
 
     let rtr = ironbgp_rpki::for_testing(std::iter::empty(), std::iter::empty());
-    install_rpki(rtr.clone(), true, &state).await;
+    install_rpki(rtr.clone(), RovPolicy::import(true), &state).await;
 
     let nlri: ironbgp_types::Nlri<Ipv4Addr> = "10.0.0.0/8".parse().unwrap();
     {
@@ -339,7 +339,7 @@ async fn install_rpki_catches_up_when_first_sync_precedes_subscribe() {
         [(Ipv4Addr::new(10, 0, 0, 0), 8, 8, 99999)],
         std::iter::empty(),
     );
-    install_rpki(rtr, true, &state).await;
+    install_rpki(rtr, RovPolicy::import(true), &state).await;
 
     assert!(
         state.read().await.rib.loc_rib.best(&nlri).is_none(),

@@ -235,20 +235,31 @@ impl DaemonState {
             .unwrap()
             .set_default(actions.ipv6.into());
         self.bump_export_config(peer_ip);
+        if self.request_export_reevaluation(peer_ip) {
+            self.pump_peer(peer_ip);
+            self.sync_advertised(peer_ip);
+        }
+    }
 
+    /// Asks for every route `peer_ip` was, or could be, sent to be judged
+    /// again, after its export policy changed or something a term of it
+    /// reads did (the VRPs, for RFC 8893 egress validation): a
+    /// re-evaluation walk per family (#281, see `outbound_queue`), which
+    /// sends what now differs as it reaches each prefix; during another
+    /// pass, a follow-up pass once it ends. A family still deferred (RFC 4724
+    /// §4.1) has sent nothing; its gate-open walk applies the new policy.
+    ///
+    /// Returns `false` for a peer not established, which needs nothing: its
+    /// next session's table dump judges under the policy then in force. The
+    /// caller pumps.
+    fn request_export_reevaluation(&mut self, peer_ip: IpAddr) -> bool {
         if !self.rib.peer_types.contains_key(&peer_ip) {
             tracing::debug!(
                 peer = %peer_ip,
-                "set_export_default: peer not established — new policy applies on reconnect"
+                "export re-evaluation: peer not established — new policy applies on reconnect"
             );
-            return;
+            return false;
         }
-
-        // A re-evaluation walk per family (#281, see `outbound_queue`): each
-        // prefix is evaluated under the new policy as the walk reaches it,
-        // and what changes is sent. During another pass, a follow-up pass
-        // once it ends. A family still deferred (RFC 4724 §4.1) has sent
-        // nothing; its gate-open walk applies the new policy.
         let (end, end_v6) = (
             self.rib.loc_rib.last_best_prefix(),
             self.rib.loc_rib_v6.last_best_prefix(),
@@ -265,8 +276,29 @@ impl DaemonState {
         {
             queue.v6.request_walk(WalkMode::Reevaluate, end_v6);
         }
-        self.pump_peer(peer_ip);
-        self.sync_advertised(peer_ip);
+        true
+    }
+
+    /// RFC 8893 egress validation after the VRPs changed: every peer's
+    /// exports are judged again, so a route the new VRPs make Invalid is
+    /// withdrawn from a peer that holds it, and one they no longer make
+    /// Invalid is sent. Readbacks in progress restart, as after a policy
+    /// change. The walks are paced (ADR-022); this hold pumps the sessions
+    /// within one hold's budget between them (ADR-071).
+    pub(super) fn reevaluate_all_exports(&mut self) {
+        let mut peers: Vec<IpAddr> = self.export_policies.keys().copied().collect();
+        peers.sort_unstable();
+        let mut established = Vec::with_capacity(peers.len());
+        for peer_ip in peers {
+            self.bump_export_config(peer_ip);
+            if self.request_export_reevaluation(peer_ip) {
+                established.push(peer_ip);
+            }
+        }
+        self.pump_buffered(established.iter().copied());
+        for peer_ip in established {
+            self.sync_advertised(peer_ip);
+        }
     }
 }
 

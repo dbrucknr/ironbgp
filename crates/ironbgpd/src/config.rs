@@ -569,12 +569,14 @@ pub struct DaemonConfig {
     ///
     /// What the daemon does with a route's validation state is the
     /// operator's choice, and `reject_invalid` must state it (RFC 8481 §5).
+    /// `reject_invalid_on_export` adds validation on the way out (RFC 8893).
     ///
     /// ```toml
     /// [daemon.rpki]
     /// host = "127.0.0.1"
     /// port = 3323
     /// reject_invalid = false
+    /// reject_invalid_on_export = true
     /// ```
     #[serde(default)]
     pub rpki: Option<RpkiConfig>,
@@ -763,6 +765,17 @@ pub struct RpkiConfig {
     /// a policy. It defaulted to `true` before #550; it has no default now,
     /// so that no existing file silently changes what it filters.
     pub reject_invalid: bool,
+    /// Withhold from every peer, in both families, a route whose RFC 6811
+    /// validity is `Invalid` for the origin AS it would be announced with:
+    /// the origin after this daemon's outbound changes to the AS_PATH (the
+    /// AS prepended toward an external peer, confederation segments removed
+    /// at the edge of the confederation), read after the peer's export
+    /// policy (RFC 8893 §3–§4). Covers learned and locally originated
+    /// routes; a route already sent is withdrawn when the VRPs make it
+    /// Invalid, and sent again when they no longer do. Defaults to `false`
+    /// (RFC 8481 §5: no policy unless the operator configures one). See
+    /// ADR-088.
+    pub reject_invalid_on_export: bool,
     /// The most records one answer from the cache may carry before its End of
     /// Data. An answer past it is refused: the session is dropped, nothing of
     /// that answer is used, and the data from the last completed sync stays
@@ -784,6 +797,8 @@ pub struct RpkiConfigFile {
     #[serde(default = "default_rtr_port")]
     port: u16,
     reject_invalid: Option<bool>,
+    #[serde(default)]
+    reject_invalid_on_export: bool,
     #[serde(default = "default_max_answer_records")]
     max_answer_records: NonZeroUsize,
 }
@@ -803,6 +818,7 @@ impl TryFrom<RpkiConfigFile> for RpkiConfig {
             host: file.host,
             port: file.port,
             reject_invalid: file.reject_invalid.ok_or(REJECT_INVALID_REQUIRED)?,
+            reject_invalid_on_export: file.reject_invalid_on_export,
             max_answer_records: file.max_answer_records,
         })
     }

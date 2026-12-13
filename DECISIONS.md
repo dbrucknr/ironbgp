@@ -5773,3 +5773,71 @@ on a session task's panic, which ADR-032 recovers from.
   named and counted; without the layer it goes unnoticed; a child process exits 1
   with the ERROR line), `daemon/policy_cancel_tests.rs` (a policy change's panic is
   reported, also after its caller has gone), and `management/catch_panic.rs`.
+
+## ADR-088 — Egress origin validation is one global switch, applied after export policy
+
+**Date:** 2026-12-13
+**Status:** Accepted
+
+### Context
+
+The daemon validated routes only on import (`[daemon.rpki] reject_invalid`,
+RFC 6811), so a locally originated route, and a learned route whose origin our
+outbound changes alter, reached peers whatever the VRPs said (issue #552).
+RFC 8893 §3: implementations "MUST provide the same policy configuration
+primitives for decisions based on the validation state available for use in
+ingress, redistribution, and egress policies", and on egress the validation
+state "MUST be determined using the effective origin AS of the route as it will
+(or would) be announced to the peer". §1: "Any AS_PATH modifications resulting
+in effective origin AS change MUST be taken into account." §4: "It SHOULD be
+possible to specify a selective origin validation policy to be applied after any
+existing non-validating outbound policies." RFC 8481 §5 (unchanged by RFC 9324):
+"Absent specific operator configuration, policy MUST NOT be applied."
+
+### Decision
+
+- `[daemon.rpki] reject_invalid_on_export` (default `false`) withholds from every
+  peer, in both families, a route that is `Invalid` for the origin it would be
+  sent with. It is global, like `reject_invalid`: the per-peer policy settings
+  are only the RFC 8212 default actions, and a per-peer switch would need the
+  peer config, `AddPeer`'s message and the policy ledger to carry it. A peer
+  added at run time gets the term too.
+- It is a policy term (`peering::install_rov_export_term`) appended last to each
+  peer's export policies, after the RFC 9234 terms, so it reads what the
+  non-validating policy leaves (§4). `finish_export` evaluates export policy on
+  the route `prepare_outbound` has already rewritten, so the AS_PATH the term
+  reads is the one on the wire: toward an external peer, confederation segments
+  removed and our public AS prepended; toward a member, our member AS prepended
+  in an AS_CONFED_SEQUENCE; toward an internal peer, unchanged.
+- Where that path still names no AS of ours (an originated route toward an
+  internal or member peer, or a path whose final segment is a confederation
+  segment), RFC 6811 §2's "the BGP speaker's own AS number" is `public_as`: the
+  Confederation Identifier in a confederation, else `local_as`. That is the
+  origin the route carries when it leaves the confederation, which is what a
+  ROA names. RFC 8481 §4 allows the AS to be configurable when ambiguous; it is
+  not configurable here.
+- A VRP change re-judges every peer's exports: export readback generations are
+  bumped, and a paced `Reevaluate` walk (ADR-022) runs per established peer and
+  family, pumped within one hold's budget (ADR-071). The walk sends a withdrawal
+  for a route now Invalid and an announcement for one no longer Invalid. Import
+  is re-evaluated first, so the export walk sees the new Loc-RIB.
+- A withheld route reads back as `EXPORT_POLICY`, the reason for any route a
+  peer's export policy refuses.
+
+### Consequences
+
+- Off by default, nothing changes for an existing file.
+- One full-table walk per peer per VRP change while the switch is on. With a
+  large originated table and a cache that changes often, that is real work;
+  narrowing it to the prefixes a VRP change covers needs the RTR client to
+  report its deltas (not built).
+- RFC 8893 §4's SHOULD to "list announcements that were not sent to a peer,
+  e.g., because they were marked Invalid" is met in part: the export readback
+  lists them, with the reason `EXPORT_POLICY` rather than `Invalid`.
+- The own AS for a confederation-final path is not configurable (RFC 8481 §4).
+- Tests: `daemon/tests/rpki_egress.rs` (both families, learned and originated,
+  confederation, VRP changes withdrawing and re-announcing, a peer added at run
+  time, installation only when configured, and a property against an independent
+  model of the outbound path and RFC 6811 §2); `tools/ironbgp-e2e/tests/rpki_egress.rs`
+  (over a real session with the mock RTR server, with a control without the
+  switch).
