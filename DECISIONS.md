@@ -4329,7 +4329,7 @@ seventeen tables can split several.
 **Date:** 2026-12-08
 **Status:** Accepted (issue #282, the owner's decision of 2026-12-08). Partially amends
 ADR-019 decisions 1, 5 and 6; ADR-027 and ADR-062 are unchanged.
-*Amendment proposed 2026-12-13:* what F = 1 after a crash must establish, and retiring the store; see the end.
+*Amended 2026-12-13:* what F = 1 after a crash must establish, and retiring the store (option 2, F = 1 by configuration); see the end.
 *Amended 2026-12-10 (#501):* a store begun by a start that did not believe its predecessor
 is believed only once confirmed; see "Amendment: a new store is confirmed before it is
 believed" at the end. *Amended 2026-12-13 (#548):* records are flushed by group commit, and
@@ -4692,9 +4692,10 @@ one crash start with F = 0 after a planned restart that began a new store.
   dropping the confirmation (4 fail); `confirm` writing nothing (14 fail); no check at
   `RemovePeer` (its test fails); no check at the removal at `Retired` (its test fails).
 
-### Amendment (proposed 2026-12-13): what F = 1 after a crash must establish, and retiring the store
+### Amendment (2026-12-13): what F = 1 after a crash must establish, and retiring the store
 
-**Status:** Proposed. This needs the owner's decision. Until it is accepted, decisions 1–7 above stand.
+**Status:** Accepted 2026-12-13: option 2. The first deployment runs a single speaker. Until
+the store is removed (see "Proposal"), decisions 1–7 above still describe the code.
 
 **The question.** What fact must this process establish before it sets F = 1 after a crash?
 And why would storing every originated route establish that fact? Until there is a convincing
@@ -4749,15 +4750,13 @@ contract, not build it into its recovery mechanism.
    recommended for the reasons above.
 
 **Proposal.** Retire the originated-route store.
-- Choose option 1 or option 2 for the first deployment, as an owner decision that depends on
-  whether it has, or can have, two speakers.
-- If option 2 is chosen, implement it and run it in the restart lab before the store is
-  removed.
+- The owner chose option 2 for the first deployment, which runs a single speaker.
+- Implement option 2 and run it in the restart lab before the store is removed (#569).
 - Then remove the store, `forwarding_state_after_crash`'s store mode and its settings, with a
-  changelog entry flagged as breaking. #563 and further work on the store stop now. #561 may
-  still merge, because it is complete and an improvement for as long as the store exists.
+  changelog entry flagged as breaking. #563 and further work on the store stop now. #561 (group
+  commit) merged, because it improves the store for as long as it exists.
 
-**To be done if option 2 is accepted:**
+**To be done for option 2:**
 - Tests: F = 1 after a crash only with the setting and a replay before any session; F = 0 on
   release by timeout; End-of-RIB never sent without `CompleteReplay`.
 - A negative control that sends End-of-RIB on timeout.
