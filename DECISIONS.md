@@ -4327,7 +4327,7 @@ seventeen tables can split several.
 **Date:** 2026-12-08
 **Status:** Accepted (issue #282, the owner's decision of 2026-12-08). Partially amends
 ADR-019 decisions 1, 5 and 6; ADR-027 and ADR-062 are unchanged.
-*Amendment proposed 2026-12-13:* the controller's complete replay as the evidence; see the end.
+*Amendment proposed 2026-12-13:* what F = 1 after a crash must establish, and retiring the store; see the end.
 *Amended 2026-12-10 (#501):* a store begun by a start that did not believe its predecessor
 is believed only once confirmed; see "Amendment: a new store is confirmed before it is
 believed" at the end.
@@ -4688,62 +4688,76 @@ one crash start with F = 0 after a planned restart that began a new store.
   dropping the confirmation (4 fail); `confirm` writing nothing (14 fail); no check at
   `RemovePeer` (its test fails); no check at the removal at `Retired` (its test fails).
 
-### Amendment (proposed 2026-12-13): the controller's complete replay as the evidence, not a store of our own
+### Amendment (proposed 2026-12-13): what F = 1 after a crash must establish, and retiring the store
 
 **Status:** Proposed. This needs the owner's decision. Until it is accepted, decisions 1–7 above stand.
 
-**Why reconsider.** This decision gives the daemon its own durable copy of the routes it
-originated, so that it can show F = 1 is justified after a crash. Since then, the store has
-needed #501 (confirmation before belief), #523 and #536 (sync per hold), #548 (group commit,
-ADR-088) and #563 (a power cut reads as damage). Each was hard to get right, because the store
-holds a second durable copy of state that another process already owns. When ironbgpd
-originates routes for a controller, the controller is their source of truth, as a
-configuration file is for a daemon that originates static routes. No widely used BGP daemon
-keeps its originated routes on disk:
-- they recover their routes from their configuration, from their peers, or from whatever program drives their API;
-- where they justify F at all, it is by a forwarding table that survived outside the daemon, or by configuration.
+**The question.** What fact must this process establish before it sets F = 1 after a crash?
+And why would storing every originated route establish that fact? Until there is a convincing
+answer, the store does not earn its cost. It has so far needed #501, #523, #536, #548
+(ADR-088) and #563, and it brings ordering, cancellation, corruption, compaction,
+confirmation and disk-flush concerns into origination.
 
-**What F = 1 must guarantee to the peer.** A peer that keeps our routes when it sees F = 1
+**What the store does.** It journals originated routes to disk, but it does not restore them
+into the RIB and does not advertise them. The controller still replays its desired state. The
+only thing the store produces is permission to set F = 1. It is a durable copy of route state
+kept to justify one protocol claim.
+
+**What a peer relies on when it sees F = 1.** A Graceful Restart peer that keeps our routes
 (RFC 4724 §4.2) relies on two things:
-- we send the complete current set before End-of-RIB;
-- at End-of-RIB it can drop whatever we did not refresh.
+1. Before End-of-RIB, we send the complete current set. Anything we did not refresh is then
+   removed (§4.2).
+2. If End-of-RIB never comes, its stale timer removes the retained routes. That timer is
+   mandatory (RFC 8538 §4.1).
 
-ADR-062 already makes End-of-RIB wait for `CompleteReplay`. The store shows what the *previous*
-process originated. The peer's outcome depends on the *current* set being complete, and the
-controller's replay provides that.
+This process already guarantees both without the store. ADR-062 holds End-of-RIB until the
+controller's `CompleteReplay`, and never sends it otherwise. The stale timer belongs to the
+peer. The store proves something else: what the *previous* process had originated. The peer
+already holds exactly that set. So the store establishes a fact that nothing downstream
+depends on.
 
-**Proposal.**
-1. `CompleteReplayRequest` gains `bool from_durable_source`. With it, the controller states
-   that the routes it replayed are its complete set, read from its own stable storage.
-2. Another value of `forwarding_state_after_crash` (for example `"controller"`). After a crash,
-   the first OPEN to each peer sets F for IPv4 and IPv6 unicast only if:
-   - `CompleteReplay` arrived with `from_durable_source = true` before any session was opened, which needs `replay_timeout > 0`; and
-   - the process had not released its sessions on the replay timeout.
+**The definition above.** Decision 1 makes "preserved" mean the originated set was read back
+intact. That is an interpretation chosen for a speaker that forwards nothing; RFC 4724 does
+not require it. §4.1 also allows the claim "via configuration".
 
-   Otherwise F = 0, as without the setting. The rest of ADR-073 is unchanged: R, re-established sessions, `fib_install = false`, End-of-RIB after `CompleteReplay`, and the stale-timer bound on a block withdrawn during the outage.
-3. The store stays available, opt-in, for deployments whose controller has no durable copy.
-   Whether to keep it at all is a separate decision, to be taken once the controller-based
-   path has been tested.
+**Application policy inside the mechanism.** The store's failure rule puts accepting a change
+ahead of keeping the claim true ("Alternatives rejected", refusing a change). That suits one
+application. A general BGP speaker should expose such a trade-off as an explicit operating
+contract, not build it into its recovery mechanism.
 
-**Basis in RFC 4724.** For a speaker that installs nothing in a FIB, this ADR defines
-"preserved" as the speaker holding its originated set before any session. Under this
-amendment the set is held: it was replayed in full, from durable storage, before the first
-OPEN. What changes is where the durable copy lives. §4.1's "Unless allowed via configuration"
-covers the configuration step, and the controller's per-restart statement is the evidence the
-owner's constraint asks for.
+**Options.**
+1. **Redundant speakers (preferred for availability).** The controller keeps the durable
+   desired state, origination stays ephemeral, and two speakers advertise the same routes to
+   the router. If one process crashes, the other's routes keep the forwarding in place, so no
+   F-bit argument is needed. F after a crash stays 0, and the replay gap of a single speaker is
+   accepted explicitly.
+2. **One speaker, F = 1 by explicit configuration.** If continuity across a single speaker's
+   crash is required, the smallest defensible mechanism is a configured claim (§4.1 "Unless
+   allowed via configuration"), with ADR-062 and the peer's stale timer as its stated basis.
+   - It applies only with `replay_timeout > 0`.
+   - The worst case is the same as with an intact store today: routes withdrawn during the
+     outage stay at the peer until End-of-RIB, or until the stale timer if the controller
+     never completes its replay.
+   - The controller's statement that its replay was complete and from durable storage (a
+     `CompleteReplay` flag) can be an additional condition, not the foundation.
+   - The configuration documents both points.
+3. **Keep the store.** This is the current state. It is listed for completeness, and is not
+   recommended for the reasons above.
 
-**Costs and risks.**
-- The claim rests on the controller's statement, which this process cannot check.
-- A controller that sets the flag without a durable, complete set makes F = 1 untrue. The peer
-  then keeps routes we did not refresh only until End-of-RIB, which is the same bound as a
-  damaged store would give.
-- It adds to the management API (the request field) and to the controller's contract.
+**Proposal.** Retire the originated-route store.
+- Choose option 1 or option 2 for the first deployment, as an owner decision that depends on
+  whether it has, or can have, two speakers.
+- If option 2 is chosen, implement it and run it in the restart lab before the store is
+  removed.
+- Then remove the store, `forwarding_state_after_crash`'s store mode and its settings, with a
+  changelog entry flagged as breaking. #563 and further work on the store stop now. #561 may
+  still merge, because it is complete and an improvement for as long as the store exists.
 
-**To be done if accepted:**
-- implementation, with tests for: timeout release (F = 0), the flag absent (F = 0), the flag set
-  (F = 1), a crash during replay, and a second crash before `CompleteReplay`;
-- a negative control that sets F without the flag;
-- an XRd restart scenario run with the controller in the loop.
+**To be done if option 2 is accepted:**
+- Tests: F = 1 after a crash only with the setting and a replay before any session; F = 0 on
+  release by timeout; End-of-RIB never sent without `CompleteReplay`.
+- A negative control that sends End-of-RIB on timeout.
+- The XRd restart scenario run with SIGKILL, showing that no block is lifted at the router.
 
 ---
 
