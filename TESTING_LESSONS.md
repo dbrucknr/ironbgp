@@ -484,7 +484,6 @@ builds an image under another tag.
 have rebuilt any image the test starts, mock peers included, between the build
 and the run?
 
-
 ## 22. A mutant is seen only on the thread that activated it
 
 **What happened.** `daemon::mutants` keeps the active mutant in a thread

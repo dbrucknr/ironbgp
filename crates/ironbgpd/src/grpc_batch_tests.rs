@@ -2718,3 +2718,89 @@ proptest! {
         prop_assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }
+
+/// A power cut part way through a load, and what the next start makes of
+/// it. A first batch is answered (on disk); a second is written ahead while
+/// every flush is held, so the file has a tail no flush covered. The start
+/// reads three things a power cut can leave (ADR-073, ADR-088):
+///
+/// - the file as far as the last flush: believed (F = 1), with exactly the
+///   acknowledged routes;
+/// - that and part of the tail, cut inside a record: the torn record is cut
+///   off and the rest believed (F = 1), every acknowledged route included;
+/// - the whole tail, but with a hole in it (pages of the unflushed tail that
+///   never reached the disk read as zeros): damage, so F = 0 and the store
+///   is set aside. This is ADR-073's rule ("a whole record that is wrong
+///   anywhere is damage"); recovering such a tail is #548's follow-up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_power_cut_during_a_load_starts_with_what_was_flushed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, platter, store, _) = platter_store(&dir);
+    // Confirmed, as by sessions whose first OPEN cleared F (#501).
+    store.confirm().await;
+    let state = state();
+    stored(&state, &store, batch::Holds::default())
+        .originate_routes(Request::new(OriginateRoutesRequest {
+            routes: (0..50).map(|i| route(i, 1)).collect(),
+        }))
+        .await
+        .unwrap();
+    let acknowledged = rib_routes(&state).await;
+    platter.hold();
+    let before = *store.flush.waiters.borrow();
+    let second = {
+        let service = stored(
+            &state,
+            &store,
+            batch::Holds {
+                limits: limits(5),
+                ..batch::Holds::default()
+            },
+        );
+        tokio::spawn(async move {
+            service
+                .originate_routes(Request::new(OriginateRoutesRequest {
+                    routes: (50..120).map(|i| route(i, 2)).collect(),
+                }))
+                .await
+                .map(drop)
+        })
+    };
+    until_waiting(&store, before, 1, &[&second]).await;
+    let bytes = std::fs::read(&path).unwrap();
+    let synced = platter.synced();
+    assert!(
+        bytes.len() > synced + 1024,
+        "precondition: an unflushed tail ({} bytes after {synced})",
+        bytes.len() - synced
+    );
+    let start = |name: &str, image: &[u8]| {
+        let copy = dir.path().join(name);
+        std::fs::write(&copy, image).unwrap();
+        let (_, opened) = OriginatedStore::open(&copy, Arc::new(|_| {}));
+        (copy, opened)
+    };
+
+    let (copy, opened) = start("at-the-flush", &bytes[..synced]);
+    assert!(opened.preserved(), "cut at the last flush: {opened:?}");
+    assert_eq!(replayed(&copy), acknowledged);
+
+    let (copy, opened) = start("torn", &bytes[..synced + (bytes.len() - synced) / 2 + 1]);
+    assert!(opened.preserved(), "cut inside the tail: {opened:?}");
+    let replay = replayed(&copy);
+    assert!(
+        acknowledged.iter().all(|(p, m)| replay.get(p) == Some(m)),
+        "an acknowledged route lost"
+    );
+
+    let mut holed = bytes.clone();
+    holed[synced..synced + 512].fill(0);
+    let (_, opened) = start("holed", &holed);
+    assert!(
+        matches!(opened, Opened::Corrupt { .. }) && !opened.preserved(),
+        "a hole in the unflushed tail is damage today: {opened:?}"
+    );
+
+    platter.let_go();
+    second.await.unwrap().unwrap();
+}

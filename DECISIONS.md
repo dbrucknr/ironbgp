@@ -5906,7 +5906,12 @@ write that entry again and wait for one more flush.
 - A power cut can leave records written and not flushed with holes in them. A start reads
   that as damage and sets F = 0 (ADR-073: "a whole record that is wrong anywhere is
   damage"). Before, the window was one hold's run; now it is whatever one flush covers. It
-  never makes a start believe less than was acknowledged.
+  never makes a start believe less than was acknowledged
+  (`a_power_cut_during_a_load_starts_with_what_was_flushed`: a cut at the last flush or
+  inside a record gives F = 1 with every acknowledged route; a hole in the unflushed tail
+  gives F = 0). Telling such a tail from real damage, and cutting it off as a write-ahead
+  log does, needs the start to know where the last flush ended; that is a follow-up, not
+  part of this decision.
 - Each batch of originations with the store on keeps its prefixes and a sorted copy (some
   24 bytes an entry) while it runs, built off the async workers. A hold checks for dirty
   entries and, when another request has pending entries, looks each applied prefix up in
