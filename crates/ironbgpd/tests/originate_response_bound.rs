@@ -503,6 +503,20 @@ struct DuringBatch {
     /// (`ironbgpd_single_change_waited_past_one_hold_total`).
     journal_waits: (u64, f64),
     past_one_hold: u64,
+    /// With the store: flushes finished (`ironbgpd_originated_store_syncs_total`),
+    /// and the count and sum of `ironbgpd_originated_store_writes_per_sync`
+    /// (ADR-088).
+    syncs: u64,
+    writes_per_sync: (u64, f64),
+}
+
+/// The value of the sample named exactly `name` (with its labels, if any).
+fn sample(text: &str, name: &str) -> Option<f64> {
+    text.lines().find_map(|l| {
+        l.strip_prefix(name)
+            .and_then(|v| v.strip_prefix(' '))
+            .map(|v| v.trim().parse().unwrap())
+    })
 }
 
 /// A client on its own connection.
@@ -600,6 +614,13 @@ async fn single_changes_during(batch: Batch, store: bool) -> DuringBatch {
                 )
             })
             .map_or(0, |v| v.trim().parse().unwrap()),
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        syncs: sample(&text, "ironbgpd_originated_store_syncs_total").unwrap_or(0.0) as u64,
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        writes_per_sync: (
+            sample(&text, "ironbgpd_originated_store_writes_per_sync_count").unwrap_or(0.0) as u64,
+            sample(&text, "ironbgpd_originated_store_writes_per_sync_sum").unwrap_or(0.0),
+        ),
     }
 }
 
@@ -667,7 +688,7 @@ async fn with_the_store_a_single_change_does_not_wait_for_a_batch_of_the_largest
         eprintln!(
             "store on, {} routes ({size} bytes): batch {:?} in {} holds (longest <= {} s); {} \
              single changes during it, longest {longest:?}; their journal waits <= {} s, \
-             lock waits <= {} s; waited past one hold: {}",
+             lock waits <= {} s; waited past one hold: {}; {} flushes covering {} writes",
             run.routes,
             run.batch,
             run.batch_holds.0,
@@ -676,6 +697,8 @@ async fn with_the_store_a_single_change_does_not_wait_for_a_batch_of_the_largest
             run.journal_waits.1,
             run.single_waits.1,
             run.past_one_hold,
+            run.syncs,
+            run.writes_per_sync.1,
         );
         let at_least = run.routes.div_ceil(HOLD_ENTRIES) as u64;
         assert!(
@@ -696,6 +719,23 @@ async fn with_the_store_a_single_change_does_not_wait_for_a_batch_of_the_largest
         assert_eq!(
             run.past_one_hold, 0,
             "a single change waited for the store's journal through more than one batch hold"
+        );
+        // ADR-088: the flushes are counted, each with the writes it covered,
+        // and each covered at least one. The flushing thread records the two
+        // one after the other, so a scrape between them is off by one.
+        assert!(run.syncs > 0, "no flush was counted");
+        assert!(
+            run.writes_per_sync.0.abs_diff(run.syncs) <= 1,
+            "one writes-per-sync sample per flush: {} for {}",
+            run.writes_per_sync.0,
+            run.syncs
+        );
+        #[allow(clippy::cast_precision_loss)]
+        let samples = run.writes_per_sync.0 as f64;
+        assert!(
+            run.writes_per_sync.1 + 1.0 >= samples,
+            "a flush covered no write: {:?}",
+            run.writes_per_sync
         );
     }
 }

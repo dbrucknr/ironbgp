@@ -45,6 +45,7 @@
 
 #![forbid(unsafe_code)]
 
+use ironbgp_e2e::keepalive_every;
 use std::net::Ipv4Addr;
 use std::time::Duration;
 
@@ -368,9 +369,12 @@ async fn gr_established_override(mut framed1: Framed<TcpStream, BgpCodec>, ironb
 /// Hold a completed connection open with periodic keepalives, so the test
 /// has time to observe the final state via gRPC without racing a teardown.
 async fn hold_open(mut framed: Framed<TcpStream, BgpCodec>) {
+    // An interval, not a sleep re-armed on every message: ironbgpd's own
+    // KEEPALIVEs would otherwise keep resetting it, and this side would never send.
+    let mut keepalive = keepalive_every(Duration::from_secs(3));
     loop {
         tokio::select! {
-            () = tokio::time::sleep(Duration::from_secs(3)) => {
+            _ = keepalive.tick() => {
                 if framed.send(BgpMessage::Keepalive).await.is_err() {
                     return;
                 }

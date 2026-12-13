@@ -1,5 +1,5 @@
 //! RFC 8893 egress origin validation (`[daemon.rpki] reject_invalid_on_export`,
-//! issue #552, ADR-088).
+//! issue #552, ADR-090).
 //!
 //! Expectations from the RFC text, not from the code:
 //!
@@ -26,7 +26,7 @@
 //! confederation member our Member-AS Number is prepended in an
 //! `AS_CONFED_SEQUENCE`; toward an internal peer the path is unchanged. The
 //! origin is then read by RFC 6811 §2. Where it is "the BGP speaker's own AS"
-//! (an empty path, or one ending in a confederation segment), ADR-088 uses
+//! (an empty path, or one ending in a confederation segment), ADR-090 uses
 //! the AS the route carries when it leaves us.
 //!
 //! The ASNs are documentation ASNs (RFC 5398), and the prefixes documentation
@@ -290,7 +290,7 @@ fn path_toward(kind: PeerType, path: &[Seg], confederation: bool) -> Vec<Seg> {
     }
 }
 
-/// RFC 6811 §2, Route Origin ASN, with ADR-088's own AS. (A final `AS_SET`,
+/// RFC 6811 §2, Route Origin ASN, with ADR-090's own AS. (A final `AS_SET`,
 /// whose origin is "NONE", is never imported: RFC 9774 §3.)
 fn origin_of(path: &[Seg], confederation: bool) -> Option<u32> {
     let own = if confederation { CONFED_ID } else { LOCAL };
@@ -480,7 +480,7 @@ fn the_egress_check_fails_when_the_term_is_not_installed() {
 /// with the Member-AS Number would get both backwards. A route a member
 /// originated (a path of one `AS_CONFED_SEQUENCE`) leaves with the
 /// identifier as its origin too. Toward the member and the internal peer,
-/// whose paths still end in no AS of ours, ADR-088's own AS is the
+/// whose paths still end in no AS of ours, ADR-090's own AS is the
 /// identifier. Both families.
 #[test]
 fn egress_validation_judges_the_origin_a_confederation_sends() {

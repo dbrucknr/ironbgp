@@ -318,7 +318,7 @@ pub(super) fn install_rov_import_term<A>(
 /// "effective origin AS" (RFC 8893 §1, §3). Where that path still has no
 /// AS of its own (an originated route toward an internal or confederation
 /// peer), RFC 6811 §2 substitutes `public_as`: the AS the route will carry
-/// when it leaves us, the Confederation Identifier for a member (ADR-088).
+/// when it leaves us, the Confederation Identifier for a member (ADR-090).
 pub(super) fn install_rov_export_term<A>(
     policy: &mut Policy<Route<A>>,
     rtr: &RtrHandle,

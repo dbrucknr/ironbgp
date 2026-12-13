@@ -878,7 +878,7 @@ internal or member peer, where the path names no AS of ours yet, it is that same
 applies to every peer, in both families, including peers added at run time. When the VRPs
 change, every peer's exports are judged again: a route that becomes `Invalid` is withdrawn
 and one that stops being `Invalid` is sent. A withheld route reads back as
-`EXPORT_POLICY` in the [per-peer export readback](#per-peer-export-readback). See ADR-088.
+`EXPORT_POLICY` in the [per-peer export readback](#per-peer-export-readback). See ADR-090.
 
 ```toml
 [daemon.rpki]

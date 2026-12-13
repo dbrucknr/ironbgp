@@ -774,7 +774,7 @@ pub struct RpkiConfig {
     /// routes; a route already sent is withdrawn when the VRPs make it
     /// Invalid, and sent again when they no longer do. Defaults to `false`
     /// (RFC 8481 §5: no policy unless the operator configures one). See
-    /// ADR-088.
+    /// ADR-090.
     pub reject_invalid_on_export: bool,
     /// The most records one answer from the cache may carry before its End of
     /// Data. An answer past it is refused: the session is dropped, nothing of

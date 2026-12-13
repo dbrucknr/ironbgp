@@ -162,7 +162,7 @@ impl Stopped {
 
 /// What the configuration makes necessary for readiness. RPKI data is
 /// required when either direction filters on it: without data every route
-/// reads `NotFound` and passes (ADR-088).
+/// reads `NotFound` and passes (ADR-090).
 pub(super) fn requirements(cfg: &config::Config) -> Requirements {
     let need = |required| {
         if required {
