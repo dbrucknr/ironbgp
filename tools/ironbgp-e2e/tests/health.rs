@@ -114,10 +114,10 @@ fn any_health_address_is_asked_where_it_listens() {
 /// the health listener and fell back would call this daemon healthy.
 #[test]
 fn a_daemon_that_is_not_ready_is_unhealthy_on_any_health_address() {
-    // RPKI rejection (the default) with no cache to load from: never ready.
+    // RPKI rejection with no cache to load from: never ready.
     let (ironbgpd, _config) = lone_daemon(&format!(
         "health_port = {IRONBGPD_HEALTH_PORT}\nhealth_address = \"127.0.0.2\"\n\
-         [daemon.rpki]\nhost = \"127.0.0.1\"\nport = 1"
+         [daemon.rpki]\nhost = \"127.0.0.1\"\nport = 1\nreject_invalid = true"
     ));
     // The image allows 30 failed checks, one a second, before it gives up.
     let deadline = Instant::now() + Duration::from_secs(120);
