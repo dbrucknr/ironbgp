@@ -175,7 +175,8 @@ in `ironbgpd`'s outbound pipeline (see above).
 
 **Owns:** The `ExtendedCommunity` type (8-byte typed value), type byte layout, and Route
 Target / Route Origin subtype constructors.  
-**Boundary:** Wire encoding in `ironbgp-session`.  
+**Boundary:** Wire encoding in `ironbgp-session`. The §6 propagation rule in `ironbgpd`'s
+outbound pipeline.  
 **Datatracker:** https://datatracker.ietf.org/doc/html/rfc4360
 
 | Requirement | File | Status | Verified by |
@@ -186,6 +187,7 @@ Target / Route Origin subtype constructors.
 | §2 / RFC 7153 §1: regular types have no sub-type and a 7-byte value; extended types have a sub-type and a 6-byte value | `src/community.rs` | ⚠️ | All 8 bytes are stored losslessly (`test_extended_community_bytes_roundtrip`), but `type_low()` and `value()` assume the extended layout; there is no class-aware accessor. |
 | Route Target subtype (type 0x00/0x01/0x02, subtype 0x02) byte layout | `src/community.rs` | ✅ | `test_extended_community_route_target_as2`, `test_extended_community_route_target_as4` |
 | Route Origin subtype byte layout | `src/community.rs` | ✅ | `test_extended_community_route_origin_as2` |
+| §6: a non-transitive extended community "SHOULD be removed" before the route crosses an AS boundary, and "SHOULD NOT be removed" across a confederation boundary. Removed toward `External` peers, including from a confederation member to a peer outside the confederation; kept toward `ConfedMember` and iBGP peers. Applied after export policy, when the wire attributes are built; an empty result leaves the attribute off | `crates/ironbgpd/src/egress.rs` (`advertisable_extended_communities`), `crates/ironbgpd/src/outbound.rs` | ✅ | Fixed 2026-12-13 (issue #549); before then every extended community went to every peer. `outbound_extended_community_tests.rs`: `non_transitive_extended_communities_stop_at_an_as_boundary_on_the_wire`, `the_mixed_set_reaches_an_external_peer_as_these_octets`, `a_non_transitive_community_added_by_export_policy_is_removed_too`, `only_transitive_extended_communities_leave_the_as` (proptest) |
 
 ---
 
