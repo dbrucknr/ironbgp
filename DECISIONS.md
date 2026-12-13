@@ -50,7 +50,10 @@ needs to be configurable (from config files, from gRPC) without recompilation.
 ## ADR-002 — RibSnapshot: `Arc::make_mut` copy-on-write for gRPC/event-loop isolation
 
 **Date:** 2026-06-11  
-**Status:** Accepted (with known follow-on, see ADR-002b)
+**Status:** Accepted (with known follow-on, see ADR-002b). *Superseded in part:* management
+reads no longer iterate a held snapshot without a lock but walk the RIB in chunks under the
+read lock (ADR-033), and `WatchRoutes` events are no longer each carried by the broadcast
+channel (ADR-083). The copy-on-write `RibSnapshot` itself stands.
 
 ### Context
 
@@ -1354,6 +1357,8 @@ built one by one from management requests, so nothing shared them.
   policy) copies them as before. The interner's own reference only means that a copy that
   would otherwise have been made in place is now made by `Arc::make_mut`.
 - Persistence and replay are unchanged: originated routes are ephemeral and never stored.
+  (Superseded in part by ADR-073: with `forwarding_state_after_crash` on they are stored, as
+  evidence for the F bit, and still never restored.)
 
 ### Open question: received routes
 
@@ -3218,7 +3223,10 @@ of 100 ms.
 6. **Persistence and replay.** Originated routes are ephemeral (`Persistence::Ephemeral`):
    nothing is stored per batch, and after a restart the controller replays its desired
    state before `CompleteReplay`. A replayed batch is applied in holds like any other;
-   the replay hold and End-of-RIB (ADR-019, #282) are unchanged.
+   the replay hold and End-of-RIB (ADR-019, #282) are unchanged. *Later:* with
+   `forwarding_state_after_crash` on, ADR-073 writes every accepted change to the
+   originated-route store, one hold at a time (amendment below). That store is evidence
+   for the F bit only; nothing is originated from it after a restart.
 7. **Metrics.** Each hold is one sample of `ironbgpd_state_lock_hold_seconds{kind}`
    (`grpc_originate_batch`, `grpc_withdraw_batch`, and the read holds of the check,
    `grpc_originate_batch_check`), so the histogram's count is the number of holds and
@@ -4596,8 +4604,12 @@ the receiver, without "N"):
   retaining for that address family."
 
 The "previous BGP restart" is the peer's: from its side, A to C is one restart, because it
-never had a session with B. So a store can support the claim only if it holds every route
-a peer may still retain from us. A store begun without believing its predecessor does not
+never had a session with B. So a store begun without believing its predecessor can support
+the claim only if it holds every route a peer may still retain from us. (This is not a rule
+for a store read intact: decision 2 drops its stale part at `CompleteReplay` on purpose, as
+§4.1 has stale information removed once the replay is done. Stored routes decide only the F
+bit, `Opened::preserved()` being true only for a store read intact, and are never
+advertised, so a peer sees the same with or without the stale part.) Such a store does not
 hold the predecessor's routes. It holds every route any peer may retain from us only once no
 peer retains a route from before this process.
 

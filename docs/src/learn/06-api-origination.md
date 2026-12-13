@@ -109,7 +109,9 @@ Read `originate_routes_unbounded` top to bottom. It does, in order:
 
 So **a successful answer means every entry was accepted and applied in this
 daemon's memory**: the Loc-RIB holds it, and each Established peer's
-Adj-RIB-Out has been updated. The proto comment on `OriginateRoute` says it
+Adj-RIB-Out has been updated, except where MRAI holds back a replacement (the
+Adj-RIB-Out keeps what the peer was last sent until the interval ends) or Graceful
+Restart selection deferral has not yet released the family. The proto comment on `OriginateRoute` says it
 plainly: "Success acknowledges local acceptance only ... It does not mean any
 peer has received or installed it." A session that is down, export policy, an
 unresolved next hop, a better competing route or MRAI can each keep a peer
