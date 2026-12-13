@@ -301,6 +301,7 @@ mod tests {
         socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap()
     }
 
+    #[cfg(target_os = "linux")]
     fn v6() -> socket2::Socket {
         socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, None).unwrap()
     }
