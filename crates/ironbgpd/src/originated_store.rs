@@ -840,16 +840,18 @@ fn flush_loop(failer: &Failer) {
             state.writes_flushed = state.writes_flushed.max(writes);
             covered
         };
-        flush.durable.send_modify(|d| d.upto = d.upto.max(upto));
-        metrics::counter!("ironbgpd_originated_store_syncs_total").increment(1);
-        #[allow(clippy::cast_precision_loss, reason = "a count of writes")]
-        metrics::histogram!("ironbgpd_originated_store_writes_per_sync").record(covered as f64);
+        // Recorded before the waiters are woken, so a test that reads it
+        // after its write is answered sees this flush.
         #[cfg(test)]
         flush
             .flushed
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(covered);
+        flush.durable.send_modify(|d| d.upto = d.upto.max(upto));
+        metrics::counter!("ironbgpd_originated_store_syncs_total").increment(1);
+        #[allow(clippy::cast_precision_loss, reason = "a count of writes")]
+        metrics::histogram!("ironbgpd_originated_store_writes_per_sync").record(covered as f64);
     }
 }
 
