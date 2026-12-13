@@ -660,6 +660,8 @@ impl std::fmt::Display for Failed {
     }
 }
 
+/// Reports a failure. Runs under the store's flush lock, before any request
+/// that sees the failure is answered, so it must not use the store.
 pub(crate) type OnFailure = Arc<dyn Fn(&Failed) + Send + Sync>;
 
 /// Group commit (ADR-088, #548): what has been written to the file, what a
@@ -776,26 +778,28 @@ struct Failer {
 }
 
 impl Failer {
-    /// The file can prove nothing any more: it is invalidated, then every
-    /// waiter is let go (each applies its change, as for a failed write), and
-    /// the failure reported. Invalidated under the flush lock, so that a
-    /// compaction cannot rename a new file over the path meanwhile. Only the
-    /// first failure does anything.
+    /// The file can prove nothing any more: it is invalidated, the failure
+    /// reported, and only then is every waiter let go (each applies its
+    /// change, as for a failed write). All of it under the flush lock: a
+    /// compaction cannot rename a new file over the path meanwhile, and
+    /// nothing that sees the failure (a waiter let go, a writer that finds
+    /// the store failed, a second failure) can answer a request before the
+    /// report is made, as a failed write never could. Only the first failure
+    /// does anything.
     fn fail(&self, error: io::Error) {
-        let failed = {
-            let mut state = self.flush.lock();
-            if state.failed {
-                return;
-            }
-            state.failed = true;
-            Failed {
-                error,
-                invalidated: invalidate_on(&self.path, &*self.disk),
-            }
+        let mut state = self.flush.lock();
+        if state.failed {
+            return;
+        }
+        state.failed = true;
+        let failed = Failed {
+            error,
+            invalidated: invalidate_on(&self.path, &*self.disk),
         };
-        self.flush.durable.send_modify(|d| d.off = true);
-        self.flush.wake.notify_all();
         (self.on_failure)(&failed);
+        self.flush.durable.send_modify(|d| d.off = true);
+        drop(state);
+        self.flush.wake.notify_all();
     }
 }
 
@@ -918,7 +922,7 @@ impl Owner {
     }
 }
 
-/// `keys` sorted, each with its entry: what [`Pending::register`] takes to
+/// `keys` sorted, each with its entry: what [`PendingEntries::register`] takes to
 /// find a prefix's entries. Built off the async workers for a batch.
 pub(crate) fn index(keys: &[Key]) -> Arc<[(Key, u32)]> {
     let mut index: Vec<(Key, u32)> = keys

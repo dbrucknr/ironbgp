@@ -96,7 +96,7 @@ impl Default for Holds {
     }
 }
 
-/// Test only: a batch paused between two holds; see [`Holds::between`].
+/// Test only: a batch paused between two holds; see `Holds::between`.
 #[cfg(test)]
 pub(crate) struct Between {
     /// Entries applied so far, from the first in request order.
@@ -597,7 +597,7 @@ async fn withdrawals(
     stopped.map_or(Ok(()), Err)
 }
 
-/// Test only: the pause after a hold that leaves work ([`Holds::between`]).
+/// Test only: the pause after a hold that leaves work (`Holds::between`).
 #[cfg_attr(not(test), allow(clippy::unused_async))]
 async fn between(holds: &Holds, applied: usize) {
     #[cfg(test)]

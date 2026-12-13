@@ -2003,6 +2003,9 @@ struct Platter {
     fail_at: std::sync::atomic::AtomicU64,
     /// Each flush takes at least this long, as a disk's does.
     pause: std::sync::Mutex<Duration>,
+    /// Reporting a failure takes this long, as a hook that logs and
+    /// degrades readiness may.
+    report_pause: std::sync::Mutex<Duration>,
 }
 
 impl Platter {
@@ -2069,7 +2072,9 @@ fn platter_store(
     let reported = Arc::new(std::sync::Mutex::new(Vec::new()));
     let hook = {
         let reported = Arc::clone(&reported);
+        let platter = Arc::clone(&platter);
         Arc::new(move |failed: &crate::originated_store::Failed| {
+            std::thread::sleep(*platter.report_pause.lock().unwrap());
             reported.lock().unwrap().push(failed.to_string());
         })
     };
@@ -2488,6 +2493,10 @@ async fn failed_flush_case(fail_at: u64) -> Vec<String> {
     let dir = tempfile::tempdir().unwrap();
     let (path, platter, store, reported) = platter_store(&dir);
     platter.fail_at.store(fail_at, Ordering::SeqCst);
+    // A slow report: whatever a change can see of the failure once it goes
+    // on must already include the report (it once came after, which CI's
+    // slower coverage build caught).
+    *platter.report_pause.lock().unwrap() = Duration::from_millis(200);
     let state = state();
     let plain = stored(&state, &store, batch::Holds::default());
     // The first flush covers this origination; the second this batch's.
