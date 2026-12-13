@@ -36,7 +36,8 @@ use super::{
     outbound_queue::{HoldLimits, PeerQueue},
     peering::{
         base_export_policy, config_peer_type, effective_role, import_policy_pair,
-        install_rov_import_term, make_adj_ribs_out_pair, peer_blackhole, policy_defaults,
+        install_rov_export_term, install_rov_import_term, make_adj_ribs_out_pair, peer_blackhole,
+        policy_defaults,
     },
     pump::RoomRequests,
     route::MraiTracker,
@@ -293,6 +294,10 @@ pub(crate) struct DaemonState {
     /// (`reject_invalid = true`), so `add_peer` gives a new peer the same term.
     /// `None` in monitoring-only mode, even though `rpki` is set then.
     pub(super) rov_reject: Option<ironbgp_rpki::RtrHandle>,
+    /// Set when export policy withholds RPKI-Invalid routes
+    /// (`reject_invalid_on_export = true`, RFC 8893), so `add_peer` gives a
+    /// new peer the same term. `None` otherwise.
+    pub(super) rov_reject_export: Option<ironbgp_rpki::RtrHandle>,
     /// RFC 7999 §3.3: each session's BLACKHOLE agreement and authorized prefix
     /// scope. A peer without an entry, or whose entry is denied (the default),
     /// has every BLACKHOLE-tagged announcement refused with no FIB effect.
@@ -588,6 +593,7 @@ impl DaemonState {
             fib_manager: None,
             rpki: None,
             rov_reject: None,
+            rov_reject_export: None,
             blackhole_sessions,
             blackholes: BlackholeBooks::default(),
             oracle_v4: Arc::new(AlwaysReachable),
@@ -620,5 +626,24 @@ impl DaemonState {
             install_rov_import_term(policy, rtr, local_as);
         }
         self.rov_reject = Some(rtr.clone());
+    }
+
+    /// Turns on RFC 8893 egress origin validation: appends the term that
+    /// withholds Invalid routes to every configured peer's IPv4 and IPv6
+    /// export policy, after the terms already there, and records `rtr` so
+    /// peers added later get it too.
+    pub(crate) fn install_rpki_export_terms(&mut self, rtr: &ironbgp_rpki::RtrHandle) {
+        let public_as = self.rib.public_as();
+        for policy in self.export_policies.values_mut() {
+            install_rov_export_term(policy, rtr, public_as);
+        }
+        for policy in self.export_policies_v6.values_mut() {
+            install_rov_export_term(policy, rtr, public_as);
+        }
+        let peers: Vec<IpAddr> = self.export_policies.keys().copied().collect();
+        for peer in peers {
+            self.bump_export_config(peer);
+        }
+        self.rov_reject_export = Some(rtr.clone());
     }
 }

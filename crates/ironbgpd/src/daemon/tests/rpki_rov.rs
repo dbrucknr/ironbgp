@@ -372,7 +372,7 @@ async fn daemon_with_rpki(
 ) -> Arc<RwLock<DaemonState>> {
     let (state, _) = make_state(65001, &[(STARTUP_PEER, 65002)]);
     let state = Arc::new(RwLock::new(state));
-    install_rpki(rtr.clone(), reject_invalid, &state).await;
+    install_rpki(rtr.clone(), RovPolicy::import(reject_invalid), &state).await;
     state
 }
 
@@ -554,7 +554,7 @@ async fn runtime_and_startup_peers_get_the_same_import_terms() {
             vec![],
         );
         let state = Arc::new(RwLock::new(state));
-        install_rpki(rtr.clone(), true, &state).await;
+        install_rpki(rtr.clone(), RovPolicy::import(true), &state).await;
         let mut state = state.write().await;
         let (tx, _runtime_rx) = mpsc::channel(64);
         assert!(state.add_peer(&runtime_config, tx));

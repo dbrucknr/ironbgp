@@ -502,8 +502,8 @@ What the configuration requires:
 |---|---|
 | `fib_required = true` | Kernel integration must work. Otherwise its failures are reported as degraded |
 | `fib_install = true` (default, Linux) | Not ready while the [route journal](#the-route-journal) cannot be written, whatever `fib_required` is |
-| `[daemon.rpki] reject_invalid = true` | Not ready until validation data is loaded, and again if it expires or is flushed. A disconnect with data still usable is degraded |
-| `[daemon.rpki] reject_invalid = false` | RPKI failures are reported as degraded |
+| `[daemon.rpki] reject_invalid = true` or `reject_invalid_on_export = true` | Not ready until validation data is loaded, and again if it expires or is flushed. A disconnect with data still usable is degraded |
+| `[daemon.rpki]`, both `false` | RPKI failures are reported as degraded |
 
 The failure policy and every reason code are in
 [`ARCHITECTURE.md`](../../ARCHITECTURE.md#supervision-and-health). The daemon restarts
@@ -866,6 +866,26 @@ via `ironbgp rpki status`/`validate`, but nothing is filtered):
 host = "127.0.0.1"
 port = 3323
 reject_invalid = false  # monitoring only
+```
+
+`reject_invalid_on_export` (default `false`) validates on the way out (RFC 8893): a route
+is not sent to a peer when it is `Invalid` for the origin AS it would be announced with.
+That covers locally originated routes, which import validation never sees, and learned
+routes whose origin our outbound changes alter. The origin is read from the AS_PATH as the
+peer will receive it, after the peer's export policy: toward an external peer it is our AS
+(the confederation identifier in a confederation) for an originated route; toward an
+internal or member peer, where the path names no AS of ours yet, it is that same AS. It
+applies to every peer, in both families, including peers added at run time. When the VRPs
+change, every peer's exports are judged again: a route that becomes `Invalid` is withdrawn
+and one that stops being `Invalid` is sent. A withheld route reads back as
+`EXPORT_POLICY` in the [per-peer export readback](#per-peer-export-readback). See ADR-090.
+
+```toml
+[daemon.rpki]
+host = "127.0.0.1"
+port = 3323
+reject_invalid = true
+reject_invalid_on_export = true
 ```
 
 `max_answer_records` (default `2000000`) bounds how many records one answer from the

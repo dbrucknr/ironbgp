@@ -35,6 +35,7 @@ mod rfc8538;
 mod rib_consistency_props;
 mod rib_gauge_handles;
 mod route_reflection;
+mod rpki_egress;
 mod rpki_rov;
 mod run_with;
 mod selection_deferral_timer;

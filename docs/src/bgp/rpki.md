@@ -21,7 +21,9 @@ NotFound.
   refresh, retry and expire intervals.
 - Outline, ironbgpd: `[daemon.rpki]` (`host`, `port`), and `reject_invalid`
   (required, RFC 8481 §5: `true` rejects Invalid routes on import; `false`
-  monitors only), fail-open before the first sync, `ironbgp rpki status` and
+  monitors only), `reject_invalid_on_export` (RFC 8893, default `false`:
+  validation of the origin a route is sent with, re-judged when the VRPs
+  change), fail-open before the first sync, `ironbgp rpki status` and
   `ironbgp rpki validate`. Source:
   [crates/ironbgpd/README.md, RPKI Route Origin Validation](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#rpki-route-origin-validation)
   and the [ironbgp-rpki compliance table](../gen/rfc/ironbgp-rpki.md).

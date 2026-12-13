@@ -853,10 +853,14 @@ export_default = "accept"
 }
 
 /// Writes an ironbgpd config with `[daemon.rpki]` pointed at `rpki_host`
-/// (the mock RTR server's container IP), for [`RpkiHarness`], with
-/// `reject_invalid = true`, the behavior under test. Otherwise identical to
-/// [`write_daemon_config`].
-fn write_daemon_config_rpki(peers: &[(Ipv4Addr, u32)], rpki_host: Ipv4Addr) -> NamedTempFile {
+/// (the mock RTR server's container IP), for [`RpkiHarness`], with the
+/// policy settings `rov` (for example `reject_invalid = true`). Otherwise
+/// identical to [`write_daemon_config`].
+fn write_daemon_config_rpki(
+    peers: &[(Ipv4Addr, u32)],
+    rpki_host: Ipv4Addr,
+    rov: &str,
+) -> NamedTempFile {
     let mut f = NamedTempFile::new().expect("create temp ironbgpd config");
     write!(
         f,
@@ -871,7 +875,7 @@ grpc_port = {IRONBGPD_GRPC_PORT}
 [daemon.rpki]
 host = "{rpki_host}"
 port = {MOCK_RTR_PORT}
-reject_invalid = true
+{rov}
 "#
     )
     .expect("write ironbgpd config header");
@@ -2602,12 +2606,24 @@ pub struct RpkiHarness {
 }
 
 impl RpkiHarness {
+    /// With `reject_invalid = true`: Invalid routes rejected on import.
+    ///
     /// # Panics
     ///
     /// Panics if any container fails to start, the BGP session doesn't
     /// reach `Established` within 30s, or the RTR sync doesn't complete
     /// within 15s.
     pub async fn new() -> Self {
+        Self::with_policy("reject_invalid = true").await
+    }
+
+    /// With `rov`, the `[daemon.rpki]` policy lines (`reject_invalid`, and
+    /// `reject_invalid_on_export` if wanted).
+    ///
+    /// # Panics
+    ///
+    /// As [`RpkiHarness::new`].
+    pub async fn with_policy(rov: &str) -> Self {
         let test_id = alloc_test_id();
         let grpc_host_port = alloc_grpc_port();
 
@@ -2641,7 +2657,7 @@ impl RpkiHarness {
         let mock_rtr_id = mock_rtr.id().to_owned();
         let mock_rtr_addr = container_network_ip(&mock_rtr_id, &network_name);
 
-        let ironbgpd_config = write_daemon_config_rpki(&[(gobgpd_addr, 65001)], mock_rtr_addr);
+        let ironbgpd_config = write_daemon_config_rpki(&[(gobgpd_addr, 65001)], mock_rtr_addr, rov);
         let ironbgpd_config_path = ironbgpd_config.path().to_str().unwrap().to_owned();
 
         let ironbgpd = ironbgpd_image()

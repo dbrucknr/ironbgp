@@ -33,7 +33,7 @@ use super::{
     gr_local::{ForwardingState, LocalRestartBits, SessionHistory},
     peer::{bind_bgp_listener, run_command_processor, serve_bgp_listener},
     peering::policy_defaults,
-    rpki_feed::install_rpki,
+    rpki_feed::{RovPolicy, install_rpki},
     shutdown::{DaemonSessions, KernelRoutes},
     startup_gate::StartupGate,
 };
@@ -160,8 +160,10 @@ impl Stopped {
     }
 }
 
-/// What the configuration makes necessary for readiness.
-fn requirements(cfg: &config::Config) -> Requirements {
+/// What the configuration makes necessary for readiness. RPKI data is
+/// required when either direction filters on it: without data every route
+/// reads `NotFound` and passes (ADR-090).
+pub(super) fn requirements(cfg: &config::Config) -> Requirements {
     let need = |required| {
         if required {
             Need::Required
@@ -171,7 +173,12 @@ fn requirements(cfg: &config::Config) -> Requirements {
     };
     Requirements {
         fib: need(cfg.daemon.fib_required),
-        rpki: need(cfg.daemon.rpki.as_ref().is_some_and(|r| r.reject_invalid)),
+        rpki: need(
+            cfg.daemon
+                .rpki
+                .as_ref()
+                .is_some_and(|r| r.reject_invalid || r.reject_invalid_on_export),
+        ),
     }
 }
 
@@ -1109,8 +1116,9 @@ async fn start_rpki(
 }
 
 /// Wires a started RTR client into the daemon as `rpki_cfg` says: its health
-/// probes, its supervision, and the reject-Invalid import term only when the
-/// operator set `reject_invalid = true` (RFC 8481 §5).
+/// probes, its supervision, and the validation-based terms the operator set
+/// (RFC 8481 §5): reject-Invalid on import with `reject_invalid = true`, on
+/// export with `reject_invalid_on_export = true` (RFC 8893).
 ///
 /// Split from [`start_rpki`] so that a test can hand it a client with known
 /// VRPs and a configuration read from TOML, and see what startup does.
@@ -1143,13 +1151,14 @@ pub(super) async fn attach_rpki(
             })
         },
     );
-    if let Some(reeval) = install_rpki(handle, rpki_cfg.reject_invalid, state).await {
+    if let Some(reeval) = install_rpki(handle, RovPolicy::of(rpki_cfg), state).await {
         supervisor.watch(Task::RpkiReevaluation, reeval);
     }
     tracing::info!(
         host = %rpki_cfg.host,
         port = rpki_cfg.port,
         reject_invalid = rpki_cfg.reject_invalid,
+        reject_invalid_on_export = rpki_cfg.reject_invalid_on_export,
         "RPKI RTR client started"
     );
 }

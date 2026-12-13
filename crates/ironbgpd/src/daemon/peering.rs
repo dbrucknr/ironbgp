@@ -306,6 +306,38 @@ pub(super) fn install_rov_import_term<A>(
     ));
 }
 
+/// The RFC 8893 egress origin validation term
+/// (`[daemon.rpki] reject_invalid_on_export`): withholds a route whose
+/// validity is `Invalid`.
+///
+/// Appended after every other export term, so it reads the route the
+/// peer's export policy leaves (RFC 8893 §4: "after any existing
+/// non-validating outbound policies"). `finish_export` evaluates export
+/// policy on the route `prepare_outbound` has already changed, so the AS_PATH
+/// it validates is the one the peer will be sent, and its origin is the
+/// "effective origin AS" (RFC 8893 §1, §3). Where that path still has no
+/// AS of its own (an originated route toward an internal or confederation
+/// peer), RFC 6811 §2 substitutes `public_as`: the AS the route will carry
+/// when it leaves us, the Confederation Identifier for a member (ADR-090).
+pub(super) fn install_rov_export_term<A>(
+    policy: &mut Policy<Route<A>>,
+    rtr: &RtrHandle,
+    public_as: Asn,
+) where
+    A: IpAddress,
+    Route<A>: BgpRoute,
+    RoaValidityCondition<A>: Condition<Route<A>> + 'static,
+{
+    #[cfg(test)]
+    if super::mutants::active(super::mutants::Mutant::NoEgressRovTerm) {
+        return;
+    }
+    policy.add_term(Term::new(
+        RoaValidityCondition::<A>::new(rtr.clone(), RoaValidity::Invalid, public_as),
+        Reject,
+    ));
+}
+
 /// A peer's IPv4 and IPv6 import policies: the RFC 8212 default for its type,
 /// the RFC 9234 ingress terms when it has a role, and the RFC 6811
 /// reject-Invalid term when `rov` is set.
