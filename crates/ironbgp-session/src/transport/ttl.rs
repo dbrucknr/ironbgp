@@ -237,6 +237,7 @@ mod tests {
         assert_eq!(SessionTtl::default(), SessionTtl::OsDefault);
     }
 
+    #[cfg(target_os = "linux")]
     fn v4() -> std::net::TcpListener {
         std::net::TcpListener::bind("127.0.0.1:0").unwrap()
     }
