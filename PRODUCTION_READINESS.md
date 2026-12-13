@@ -423,8 +423,10 @@ state while more than one session is spawned.
 
 **Status:** Detection and reporting implemented 2026-11-30 (issue #235); the
 gate stays open. Failures are classified as startup failure, task termination or
-backend failure, readiness follows what the configuration requires, and every
-long-lived task is watched. The policy is in
+backend failure, readiness follows what the configuration requires, and the
+long-lived tasks are watched, including a panic in a management handler (#528).
+Not yet watched: the per-session event forwarders, originated-store compaction
+and store confirmation (#532). The policy is in
 [`ARCHITECTURE.md`](ARCHITECTURE.md#supervision-and-health).
 
 A dead peer session task is recovered (issue #223, ADR-032, 2026-12-04): it is
@@ -462,7 +464,10 @@ state.
   logs, but is not reported as down.
 - Configuration is validated before startup (PR-4, issue #234), but the validator
   covers only what the file and the sidecar say, not the host (kernel support, bind
-  privileges). Corrupt durable state is issue #237.
+  privileges). Damaged durable state is refused, not used: a corrupt or newer
+  sidecar stops the start (PR-7), a damaged originated-route store is set aside
+  and a new one begun (ADR-073), and a damaged FIB route journal stops the start
+  when routes are installed.
 - Exiting because a required task was lost is abrupt: no NOTIFICATION is sent. A stop on
   SIGINT or SIGTERM is coordinated (PR-3).
 
@@ -567,7 +572,8 @@ backup and restore commands.
 Dynamic peers and policy changes are saved in a versioned sidecar that is written
 atomically and flushed, and that stops the start when it is corrupt or newer than
 the daemon. A policy change is saved before the call succeeds. Originated routes
-are not saved; `ListOriginatedRoutes` returns them for both families so that a
+are not restored (with `forwarding_state_after_crash` they are saved, as evidence
+for the F bit only: ADR-073); `ListOriginatedRoutes` returns them for both families so that a
 controller can reconcile them. Optionally (`replay_timeout`, off by default),
 BGP sessions are held at startup until the controller calls `CompleteReplay`,
 or the timeout starts them; End-of-RIB waits for `CompleteReplay` either way
