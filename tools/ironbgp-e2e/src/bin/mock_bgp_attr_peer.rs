@@ -26,6 +26,18 @@
 //!   whether its value round-tripped unchanged; and for
 //!   [`UNKNOWN_NONTRANSITIVE_TYPE`]: whether it is (wrongly) present at all.
 //!
+//! Two more roles exercise a family ironbgpd does not implement (issue #525,
+//! RFC 4760 §7, ADR-057):
+//!
+//! - `unimplemented-family-source` — sends, in order: an L2VPN EVPN (AFI 25,
+//!   SAFI 70) `MP_REACH_NLRI` beside classic NLRI for [`MIXED_PREFIX`]; the
+//!   same attribute alone with ORIGIN and AS_PATH (the usual shape); classic
+//!   NLRI for [`LATER_PREFIX`]. Prints `SOURCE_NOTIFICATION:` for any
+//!   NOTIFICATION it receives.
+//! - `unimplemented-family-observer` — waits until ironbgpd has advertised
+//!   both prefixes and prints `SCENARIO_OUTCOME: unimplemented_family
+//!   mixed_prefix=… later_prefix=…`.
+//!
 //! `source`'s UPDATE is hand-rolled raw bytes, not built through
 //! `ironbgp_session`'s typed `BgpMessage`/`PathAttribute` encoder —
 //! that encoder unconditionally ORs the Partial bit into any
@@ -46,7 +58,7 @@ use futures::{SinkExt, StreamExt};
 use ironbgp_session::framing::BgpCodec;
 use ironbgp_session::message::{BgpMessage, Capability, OpenMessage, PathAttribute};
 use ironbgp_types::AfiSafi;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::codec::Framed;
 
@@ -88,6 +100,8 @@ async fn handle_connection(stream: TcpStream, role: String) {
     match role.as_str() {
         "source" => source(stream).await,
         "observer" => observer(stream).await,
+        "unimplemented-family-source" => unimplemented_family_source(stream).await,
+        "unimplemented-family-observer" => unimplemented_family_observer(stream).await,
         other => panic!("unknown role: {other}"),
     }
 }
@@ -124,13 +138,72 @@ async fn do_handshake(stream: TcpStream) -> Framed<TcpStream, BgpCodec> {
     framed
 }
 
-async fn hold_forever(mut framed: Framed<TcpStream, BgpCodec>) {
+/// How often an observer sends a KEEPALIVE: a third of the hold time this
+/// mock advertises (RFC 4271 §4.4).
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(3);
+
+/// The KEEPALIVE schedule of one session, kept for the session's whole life:
+/// receiving a message does not move it, so a peer that sends more often than
+/// [`KEEPALIVE_INTERVAL`] cannot postpone this side's KEEPALIVEs.
+fn keepalive_schedule() -> tokio::time::Interval {
+    let mut tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + KEEPALIVE_INTERVAL,
+        KEEPALIVE_INTERVAL,
+    );
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tick
+}
+
+/// The next message from ironbgpd, sending a KEEPALIVE whenever `schedule`
+/// is due while it waits, so a slow route never lets ironbgpd's hold timer
+/// expire this session. A KEEPALIVE that cannot be sent ends the wait as a
+/// closed connection.
+async fn next_keeping_alive<S, E>(
+    framed: &mut S,
+    schedule: &mut tokio::time::Interval,
+) -> Option<Result<BgpMessage, E>>
+where
+    S: futures::Stream<Item = Result<BgpMessage, E>> + futures::Sink<BgpMessage> + Unpin,
+{
     loop {
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        if framed.send(BgpMessage::Keepalive).await.is_err() {
-            return;
+        tokio::select! {
+            message = framed.next() => return message,
+            _ = schedule.tick() => {
+                if framed.send(BgpMessage::Keepalive).await.is_err() {
+                    return None;
+                }
+            }
         }
     }
+}
+
+/// Holds the session open until it ends: every message ironbgpd sends is read
+/// and handed to `on_message`, and KEEPALIVEs go out on `schedule`, which no
+/// received message moves. Returns what ended it: `None` for a closed
+/// connection or a KEEPALIVE that could not be sent, `Some(error)` for a
+/// message that did not decode.
+async fn hold_open<S, E>(
+    framed: &mut S,
+    schedule: &mut tokio::time::Interval,
+    mut on_message: impl FnMut(&BgpMessage),
+) -> Option<E>
+where
+    S: futures::Stream<Item = Result<BgpMessage, E>> + futures::Sink<BgpMessage> + Unpin,
+{
+    loop {
+        match next_keeping_alive(framed, schedule).await? {
+            Ok(message) => on_message(&message),
+            Err(error) => return Some(error),
+        }
+    }
+}
+
+/// Holds an observer's session open once its outcome is printed.
+async fn hold_forever(
+    mut framed: Framed<TcpStream, BgpCodec>,
+    mut schedule: tokio::time::Interval,
+) {
+    hold_open(&mut framed, &mut schedule, |_| {}).await;
 }
 
 async fn source(stream: TcpStream) {
@@ -146,8 +219,12 @@ async fn source(stream: TcpStream) {
     // originate a Partial-clear instance to relay in the first place). Hand-
     // rolling the raw frame is required, mirroring
     // `mock_bgp_fault_peer.rs`'s `attribute_flags_conflict_frame()` pattern.
-    let mut stream = framed.into_inner();
-    if stream
+    // Written straight to the socket, beside the codec: the codec has
+    // nothing buffered to send once the handshake is done.
+    let mut framed = framed;
+    let mut schedule = keepalive_schedule();
+    if framed
+        .get_mut()
         .write_all(&unknown_transitive_partial_clear_frame())
         .await
         .is_err()
@@ -159,36 +236,13 @@ async fn source(stream: TcpStream) {
          {UNKNOWN_TRANSITIVE_TYPE}, Partial bit genuinely clear on the wire) and \
          unknown-non-transitive (type {UNKNOWN_NONTRANSITIVE_TYPE}) attributes"
     );
-
-    let mut buf = [0u8; 256];
-    loop {
-        tokio::select! {
-            () = tokio::time::sleep(Duration::from_secs(3)) => {
-                if stream.write_all(&keepalive_frame()).await.is_err() {
-                    return;
-                }
-            }
-            n = stream.read(&mut buf) => {
-                if matches!(n, Ok(0) | Err(_)) {
-                    return;
-                }
-            }
-        }
-    }
+    hold_open(&mut framed, &mut schedule, |_| {}).await;
 }
 
 /// Marker + length + type — RFC 4271 §4.1.
 const HEADER_LEN: u16 = 19;
 const MARKER_VALID: [u8; 16] = [0xFF; 16];
 const MSG_TYPE_UPDATE: u8 = 2;
-const MSG_TYPE_KEEPALIVE: u8 = 4;
-
-fn keepalive_frame() -> Vec<u8> {
-    let mut frame = MARKER_VALID.to_vec();
-    frame.extend_from_slice(&HEADER_LEN.to_be_bytes());
-    frame.push(MSG_TYPE_KEEPALIVE);
-    frame
-}
 
 /// Hand-rolled UPDATE for [`TEST_PREFIX`] carrying well-formed mandatory
 /// attributes plus the two unrecognized-attribute test cases, with the
@@ -240,9 +294,10 @@ fn unknown_transitive_partial_clear_frame() -> Vec<u8> {
 
 async fn observer(stream: TcpStream) {
     let mut framed = do_handshake(stream).await;
+    let mut schedule = keepalive_schedule();
 
     loop {
-        match framed.next().await {
+        match next_keeping_alive(&mut framed, &mut schedule).await {
             Some(Ok(BgpMessage::Update(update))) => {
                 if !update
                     .announced
@@ -283,11 +338,237 @@ async fn observer(stream: TcpStream) {
                      nontransitive_present={nontransitive_present}"
                 );
 
-                hold_forever(framed).await;
+                hold_forever(framed, schedule).await;
                 return;
             }
             Some(Ok(_)) => {}
             other => panic!("connection closed unexpectedly while waiting for UPDATE: {other:?}"),
         }
+    }
+}
+
+// ── A family ironbgpd does not implement (issue #525) ──────────────────────
+
+/// Announced beside the EVPN attribute: must reach the observer.
+const MIXED_PREFIX: &str = "10.161.0.0/24";
+/// Announced after the EVPN-only UPDATE: reaches the observer only if that
+/// UPDATE did not reset the session.
+const LATER_PREFIX: &str = "10.162.0.0/24";
+
+/// L2VPN EVPN `MP_REACH_NLRI` (RFC 4760 §3, RFC 7432 §7.3): AFI 25, SAFI 70,
+/// a 4-octet next hop, Reserved, one route type 3 (RD 0:64496:1, Ethernet
+/// Tag 0, originating router 192.0.2.1). Optional, non-transitive.
+fn evpn_mp_reach() -> Vec<u8> {
+    let mut value = vec![0, 25, 70, 4];
+    value.extend_from_slice(&MOCK_BGP_ID.octets());
+    value.push(0);
+    value.extend_from_slice(&[3, 17, 0, 0, 0xFB, 0xF0, 0, 0, 0, 1]);
+    value.extend_from_slice(&[0, 0, 0, 0, 32, 192, 0, 2, 1]);
+    let mut attr = vec![0x80, 14, u8::try_from(value.len()).unwrap()];
+    attr.extend_from_slice(&value);
+    attr
+}
+
+/// An UPDATE with ORIGIN, AS_PATH, `extra` attributes and, if `prefix` is
+/// given, NEXT_HOP and that /24 as classic NLRI.
+fn update_frame(extra: &[u8], prefix: Option<&str>) -> Vec<u8> {
+    let mut attrs = extra.to_vec();
+    attrs.extend_from_slice(&[0x40, 1, 1, 0]); // ORIGIN = IGP
+    attrs.extend_from_slice(&[0x40, 2, 6, 2, 1]);
+    attrs.extend_from_slice(&u32::from(MOCK_AS).to_be_bytes());
+    let mut nlri = Vec::new();
+    if let Some(prefix) = prefix {
+        attrs.extend_from_slice(&[0x40, 3, 4]);
+        attrs.extend_from_slice(&MOCK_BGP_ID.octets());
+        let addr: Ipv4Addr = prefix.split('/').next().unwrap().parse().unwrap();
+        nlri.push(24);
+        nlri.extend_from_slice(&addr.octets()[..3]);
+    }
+    let mut body = vec![0u8, 0];
+    body.extend_from_slice(&u16::try_from(attrs.len()).unwrap().to_be_bytes());
+    body.extend_from_slice(&attrs);
+    body.extend_from_slice(&nlri);
+    let mut frame = MARKER_VALID.to_vec();
+    let total_len = HEADER_LEN + u16::try_from(body.len()).unwrap();
+    frame.extend_from_slice(&total_len.to_be_bytes());
+    frame.push(MSG_TYPE_UPDATE);
+    frame.extend_from_slice(&body);
+    frame
+}
+
+async fn unimplemented_family_source(stream: TcpStream) {
+    let mut framed = do_handshake(stream).await;
+    let updates = [
+        update_frame(&evpn_mp_reach(), Some(MIXED_PREFIX)),
+        update_frame(&evpn_mp_reach(), None),
+        update_frame(&[], Some(LATER_PREFIX)),
+    ];
+    for frame in &updates {
+        if framed.get_mut().write_all(frame).await.is_err() {
+            println!("SOURCE_CLOSED: while sending");
+            return;
+        }
+    }
+    println!("sent the EVPN UPDATEs, then {LATER_PREFIX}");
+    let mut schedule = keepalive_schedule();
+    let ended = hold_open(&mut framed, &mut schedule, |message| {
+        if let BgpMessage::Notification(n) = message {
+            println!("SOURCE_NOTIFICATION: {n:?}");
+        }
+    })
+    .await;
+    println!("SOURCE_CLOSED: {ended:?}");
+}
+
+async fn unimplemented_family_observer(stream: TcpStream) {
+    let mut framed = do_handshake(stream).await;
+    let mut schedule = keepalive_schedule();
+    let mut mixed = false;
+    let mut later = false;
+    while !(mixed && later) {
+        match next_keeping_alive(&mut framed, &mut schedule).await {
+            Some(Ok(BgpMessage::Update(update))) => {
+                for nlri in &update.announced {
+                    let text = nlri.to_string();
+                    mixed |= text == MIXED_PREFIX;
+                    later |= text == LATER_PREFIX;
+                }
+            }
+            Some(Ok(_)) => {}
+            other => panic!("connection closed while waiting for UPDATEs: {other:?}"),
+        }
+    }
+    println!("SCENARIO_OUTCOME: unimplemented_family mixed_prefix={mixed} later_prefix={later}");
+    hold_forever(framed, schedule).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use super::*;
+
+    /// A peer for [`next_keeping_alive`]: yields the messages of `incoming`
+    /// and records when each message is sent to it.
+    struct Peer {
+        incoming: futures::channel::mpsc::UnboundedReceiver<Result<BgpMessage, ()>>,
+        sent: Vec<tokio::time::Instant>,
+    }
+
+    impl futures::Stream for Peer {
+        type Item = Result<BgpMessage, ()>;
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Pin::new(&mut self.incoming).poll_next(cx)
+        }
+    }
+
+    impl futures::Sink<BgpMessage> for Peer {
+        type Error = ();
+        fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), ()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn start_send(mut self: Pin<&mut Self>, _: BgpMessage) -> Result<(), ()> {
+            self.sent.push(tokio::time::Instant::now());
+            Ok(())
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), ()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), ()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A peer that sends a message every 2.9 s, more often than
+    /// [`KEEPALIVE_INTERVAL`], must not postpone the observer's KEEPALIVEs:
+    /// over 60 s of waiting, the observer sends one at least every 3 s.
+    /// With a fresh timer per wait (the bug Codex found) it sends none.
+    #[tokio::test(start_paused = true)]
+    async fn a_chatty_peer_does_not_postpone_keepalives() {
+        let (tx, incoming) = futures::channel::mpsc::unbounded();
+        let mut peer = Peer {
+            incoming,
+            sent: Vec::new(),
+        };
+        let start = tokio::time::Instant::now();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(2900)).await;
+                if tx.unbounded_send(Ok(BgpMessage::Keepalive)).is_err() {
+                    return;
+                }
+            }
+        });
+        let mut schedule = keepalive_schedule();
+        while start.elapsed() < Duration::from_secs(60) {
+            let message = next_keeping_alive(&mut peer, &mut schedule).await;
+            assert!(matches!(message, Some(Ok(BgpMessage::Keepalive))));
+        }
+        assert_keepalives_kept_up(&peer.sent, start);
+    }
+
+    /// Checks that `sent` holds a KEEPALIVE at least every
+    /// [`KEEPALIVE_INTERVAL`] from `start` until now.
+    fn assert_keepalives_kept_up(sent: &[tokio::time::Instant], start: tokio::time::Instant) {
+        let mut last = start;
+        for at in sent {
+            assert!(
+                *at - last <= KEEPALIVE_INTERVAL,
+                "a gap of {:?}",
+                *at - last
+            );
+            last = *at;
+        }
+        assert!(
+            tokio::time::Instant::now() - last <= KEEPALIVE_INTERVAL,
+            "sent {} KEEPALIVEs, the last at {:?}",
+            sent.len(),
+            last - start
+        );
+        assert!(sent.len() >= 19, "{} KEEPALIVEs in 60 s", sent.len());
+    }
+
+    /// [`hold_open`] is the loop every role holds its session in (both
+    /// sources, and both observers through [`hold_forever`]). With the
+    /// daemon sending every 2.9 s for 60 s it must still send a KEEPALIVE at
+    /// least every 3 s, hand every received message to the caller, and
+    /// return `None` when the daemon closes the connection.
+    #[tokio::test(start_paused = true)]
+    async fn hold_open_keeps_alive_under_a_chatty_peer_and_ends_on_close() {
+        let (tx, incoming) = futures::channel::mpsc::unbounded();
+        let mut peer = Peer {
+            incoming,
+            sent: Vec::new(),
+        };
+        let start = tokio::time::Instant::now();
+        let sender = tokio::spawn(async move {
+            let mut sent = 0;
+            while start.elapsed() < Duration::from_secs(60) {
+                tokio::time::sleep(Duration::from_millis(2900)).await;
+                tx.unbounded_send(Ok(BgpMessage::Keepalive)).unwrap();
+                sent += 1;
+            }
+            sent
+        });
+        let mut schedule = keepalive_schedule();
+        let mut received = 0;
+        let ended = hold_open(&mut peer, &mut schedule, |_| received += 1).await;
+        assert_eq!(ended, None);
+        assert_eq!(received, sender.await.unwrap());
+        assert_keepalives_kept_up(&peer.sent, start);
+    }
+
+    /// A message that fails to decode ends [`hold_open`] with its error.
+    #[tokio::test(start_paused = true)]
+    async fn hold_open_returns_a_decode_error() {
+        let (tx, incoming) = futures::channel::mpsc::unbounded();
+        let mut peer = Peer {
+            incoming,
+            sent: Vec::new(),
+        };
+        tx.unbounded_send(Err(())).unwrap();
+        let mut schedule = keepalive_schedule();
+        assert_eq!(hold_open(&mut peer, &mut schedule, |_| {}).await, Some(()));
     }
 }

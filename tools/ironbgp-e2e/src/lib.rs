@@ -7599,6 +7599,8 @@ pub struct UnknownTransitiveAttrHarness {
     _ironbgpd: ContainerAsync<GenericImage>,
     _daemon_config: NamedTempFile,
     pub client: IronbgpClient,
+    /// Container ID of the source mock.
+    pub source_id: String,
     /// Container ID of the observer mock — pass to `wait_for_docker_log`.
     pub observer_id: String,
     _network: DockerNetwork,
@@ -7613,6 +7615,16 @@ impl UnknownTransitiveAttrHarness {
     /// Panics if any container fails to start, or either session doesn't
     /// reach `Established` within 30s.
     pub async fn new() -> Self {
+        Self::with_roles("source", "observer").await
+    }
+
+    /// The same three containers, with the mocks playing `source_role` and
+    /// `observer_role` (see `src/bin/mock_bgp_attr_peer.rs`).
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::new`].
+    pub async fn with_roles(source_role: &str, observer_role: &str) -> Self {
         // Both mock instances advertise AS 65001 regardless of role —
         // mock_bgp_attr_peer.rs's MOCK_AS is a fixed const, not
         // parameterized by the CLI role argument.
@@ -7627,7 +7639,7 @@ impl UnknownTransitiveAttrHarness {
         // ── source mock (injects the unrecognized attributes) ─────────────
         let source = e2e_image(MOCK_BGP_ATTR_PEER_IMAGE)
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
-            .with_cmd(["source"])
+            .with_cmd([source_role])
             .with_network(&network_name)
             .with_container_name(format!("mock-bgp-attr-peer-source-{test_id}"))
             .start()
@@ -7639,7 +7651,7 @@ impl UnknownTransitiveAttrHarness {
         // ── observer mock (decodes ironbgpd's re-advertised UPDATE) ────
         let observer = e2e_image(MOCK_BGP_ATTR_PEER_IMAGE)
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
-            .with_cmd(["observer"])
+            .with_cmd([observer_role])
             .with_network(&network_name)
             .with_container_name(format!("mock-bgp-attr-peer-observer-{test_id}"))
             .start()
@@ -7684,6 +7696,7 @@ impl UnknownTransitiveAttrHarness {
             _ironbgpd: ironbgpd,
             _daemon_config: daemon_config,
             client,
+            source_id,
             observer_id,
             _network: network,
         }

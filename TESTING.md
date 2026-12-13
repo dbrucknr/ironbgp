@@ -776,7 +776,7 @@ harness both read it, so `IRONBGP_E2E_IMAGE_TAG=lane-x just e2e-images` builds
 the images that a test run with `IRONBGP_E2E_IMAGE_TAG=lane-x` starts. Use a tag
 of your own whenever another checkout may run e2e on the same Docker host: the
 `latest` tags are shared, and a rebuild from another branch makes your run test
-that branch's binary (TESTING_LESSONS.md, entry 20). Each image also has a
+that branch's binary (TESTING_LESSONS.md, entry 21). Each image also has a
 variable of its own (`IRONBGP_E2E_DAEMON_IMAGE`, `IRONBGP_E2E_MOCK_BGP_ATTR_PEER_IMAGE`,
 … listed in `tools/ironbgp-e2e/src/images.rs`). Each test logs the image ID it
 resolved for every image (`ironbgp-e2e: image <name:tag> is sha256:…`), and

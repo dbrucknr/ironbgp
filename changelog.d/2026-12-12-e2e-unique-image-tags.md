@@ -19,7 +19,7 @@ builds it ran.
 Unit tests check the resolution rule, that no harness names a tag of its own
 (a source scan), and that the Justfile builds every listed image under the
 shared tag; each check has a control that makes it fail. TESTING_LESSONS.md
-entry 20 records the lesson.
+entry 21 records the lesson.
 
 The mock peers also kept their sessions alive unreliably. Most sent
 KEEPALIVEs from a `sleep` created inside a `select!` loop, so every message
