@@ -21,19 +21,29 @@
 //!
 //! **The rules:**
 //!
-//! - Every accepted change is written and flushed (`Journal::persist`) under
-//!   the [`Journal`], held from before the change is written until after it
-//!   is applied, so the file's order is the order changes were applied in. An
-//!   origination is written **before** it is applied, a withdrawal **after**.
-//!   So the file holds every route a peer could have been sent, and possibly
-//!   changes that were requested and never applied (cut off by a stop or a
-//!   caller that went away). A superset of what was advertised keeps the claim
-//!   true.
-//! - A batch takes the journal for one hold of the state lock at a time, and
-//!   writes only what that hold applies (`grpc_batch::apply_journalled`), so
-//!   a single change waits for one hold of a batch, not for the batch
-//!   (ADR-064). [`journal_for_single`](OriginatedStore::journal_for_single)
-//!   counts the batch holds a single change waited through.
+//! - Every accepted change is written under the [`Journal`], in the order
+//!   changes are applied, prefix by prefix. An origination is written
+//!   **before** it is applied, and applied only once a flush (`fdatasync`)
+//!   that covers it has finished; a withdrawal is applied, then written. No
+//!   change is answered before a flush covers its record. So the file holds
+//!   every route a peer could have been sent, and possibly changes that were
+//!   requested and never applied (cut off by a stop or a caller that went
+//!   away). A superset of what was advertised keeps the claim true.
+//! - **Group commit** (ADR-088, #548). Writes do not flush. One thread
+//!   flushes the file in a loop: each `fdatasync` covers every record written
+//!   before it began, and the next begins as soon as one ends, if anything
+//!   was written meanwhile. Whoever needs a record on disk waits for the
+//!   flush that covers it ([`OriginatedStore::durable`]). A failed flush
+//!   fails the store, as a failed write does.
+//! - **Written ahead, applied in lock order.** An origination written and not
+//!   yet applied is *pending* ([`Pending`]). A batch writes all its
+//!   originations first, a chunk per turn at the journal, and applies them in
+//!   holds as flushes cover them, so one flush serves many holds. A change to
+//!   a prefix applied while an earlier-written origination of it is pending
+//!   makes that origination *dirty*: it is written again before it is
+//!   applied, so the file's last record for a prefix is always the change the
+//!   RIB applied last. A single change waits for one hold of a batch, as
+//!   before (ADR-064).
 //! - A start that reads the file intact appends a [`Kind::Mark`]: everything
 //!   before the last mark is the previous processes' state, stale.
 //! - A file that is missing, damaged, unreadable or not a regular file gives
@@ -58,7 +68,9 @@
 //! - The file is compacted by writing a new one beside it and renaming it over
 //!   the old ([`compact`](OriginatedStore::compact)): a crash leaves the old
 //!   one, whole. A crash in an append leaves a torn last record, which was
-//!   never flushed and so never applied; the next start cuts it off.
+//!   never flushed and so never applied; the next start cuts it off. A power
+//!   cut can also leave unflushed records with holes in them: damage, which
+//!   gives F = 0.
 //!
 //! **The format.** A 15-byte header, [`MAGIC`] (14 bytes) and a belief byte
 //! (0 unconfirmed, 1 confirmed; anything else is damage), then records:
@@ -174,7 +186,7 @@ impl Kind {
 }
 
 /// A prefix as the store keys it: family, length, address bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Key {
     family: u8,
     len: u8,
@@ -604,8 +616,10 @@ fn open_regular(path: &Path, write: bool) -> io::Result<fs::File> {
 /// The open file and what is known about it.
 #[allow(clippy::struct_excessive_bools)] // independent facts about one file
 struct Writer {
-    file: fs::File,
-    /// Bytes in the file, every one of them flushed.
+    /// Shared with the flushing thread ([`Flush`]).
+    file: Arc<fs::File>,
+    /// Bytes in the file. Those written since the last flush began may not be
+    /// on disk yet ([`Flush`]).
     len: u64,
     /// What the last compaction (or the start) left.
     compacted: u64,
@@ -646,7 +660,439 @@ impl std::fmt::Display for Failed {
     }
 }
 
+/// Reports a failure. Runs under the store's flush lock, before any request
+/// that sees the failure is answered, so it must not use the store.
 pub(crate) type OnFailure = Arc<dyn Fn(&Failed) + Send + Sync>;
+
+/// Group commit (ADR-088, #548): what has been written to the file, what a
+/// finished flush covers, and the thread that flushes.
+///
+/// Positions are bytes written since the store was opened, counted across
+/// compactions, so a position names one record for the process's life.
+pub(crate) struct Flush {
+    state: std::sync::Mutex<FlushState>,
+    /// Wakes the flushing thread: something was written, or the store closed.
+    wake: std::sync::Condvar,
+    /// What a finished flush covers, for whoever waits for it.
+    durable: tokio::sync::watch::Sender<Durable>,
+    /// Test only: flushes finished, and the writes each covered.
+    #[cfg(test)]
+    pub(crate) flushed: std::sync::Mutex<Vec<u64>>,
+    /// Test only: tasks that began to wait for a flush.
+    #[cfg(test)]
+    pub(crate) waiters: tokio::sync::watch::Sender<u64>,
+}
+
+struct FlushState {
+    /// The file being written: the flushing thread flushes this one.
+    file: Arc<fs::File>,
+    /// Bytes written so far.
+    written: u64,
+    /// Writes so far, and as of the last flush that finished.
+    writes: u64,
+    writes_flushed: u64,
+    /// Bytes a finished flush covers.
+    durable: u64,
+    /// The store failed: nothing more is flushed or believed.
+    failed: bool,
+    /// The store is gone: the thread ends.
+    closed: bool,
+}
+
+/// What finished flushes cover, as waiters see it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Durable {
+    /// Every byte before this position is on disk.
+    pub(crate) upto: u64,
+    /// The store is off: nothing will be flushed, and nobody waits.
+    pub(crate) off: bool,
+}
+
+/// Where a write's records are, from [`Journal::write`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Written {
+    pub(crate) start: u64,
+    pub(crate) end: u64,
+}
+
+impl Flush {
+    fn new(file: Arc<fs::File>) -> Self {
+        Self {
+            state: std::sync::Mutex::new(FlushState {
+                file,
+                written: 0,
+                writes: 0,
+                writes_flushed: 0,
+                durable: 0,
+                failed: false,
+                closed: false,
+            }),
+            wake: std::sync::Condvar::new(),
+            durable: tokio::sync::watch::Sender::new(Durable::default()),
+            #[cfg(test)]
+            flushed: std::sync::Mutex::default(),
+            #[cfg(test)]
+            waiters: tokio::sync::watch::Sender::new(0),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, FlushState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// `bytes` were written at the end of the file.
+    fn wrote(&self, bytes: u64) {
+        let mut state = self.lock();
+        state.written += bytes;
+        state.writes += 1;
+        drop(state);
+        self.wake.notify_one();
+    }
+
+    fn failed(&self) -> bool {
+        self.lock().failed
+    }
+}
+
+/// Ends the flushing thread when the last clone of the store goes.
+struct Closer(Arc<Flush>);
+
+impl Drop for Closer {
+    fn drop(&mut self) {
+        self.0.lock().closed = true;
+        self.0.wake.notify_all();
+    }
+}
+
+/// What the flushing thread needs to fail the store.
+struct Failer {
+    path: Arc<PathBuf>,
+    disk: Arc<dyn Disk>,
+    on_failure: OnFailure,
+    flush: Arc<Flush>,
+    /// `Mutant::StoreFlushFailureIgnored`, as the store was opened (the
+    /// flushing thread cannot see a test's mutant itself).
+    ignore_failures: bool,
+}
+
+impl Failer {
+    /// The file can prove nothing any more: it is invalidated, the failure
+    /// reported, and only then is every waiter let go (each applies its
+    /// change, as for a failed write). All of it under the flush lock: a
+    /// compaction cannot rename a new file over the path meanwhile, and
+    /// nothing that sees the failure (a waiter let go, a writer that finds
+    /// the store failed, a second failure) can answer a request before the
+    /// report is made, as a failed write never could. Only the first failure
+    /// does anything.
+    fn fail(&self, error: io::Error) {
+        let mut state = self.flush.lock();
+        if state.failed {
+            return;
+        }
+        state.failed = true;
+        let failed = Failed {
+            error,
+            invalidated: invalidate_on(&self.path, &*self.disk),
+        };
+        (self.on_failure)(&failed);
+        self.flush.durable.send_modify(|d| d.off = true);
+        drop(state);
+        self.flush.wake.notify_all();
+    }
+}
+
+/// The flushing thread: flushes whenever something was written since the
+/// last flush began, one flush right after another, and never on a timer.
+/// A flush that fails fails the store (`fsync` reports a lost write once; a
+/// later one that succeeds proves nothing), and the thread ends.
+fn flush_loop(failer: &Failer) {
+    let flush = &*failer.flush;
+    loop {
+        let (file, upto, writes) = {
+            let mut state = flush.lock();
+            loop {
+                if state.closed || state.failed {
+                    return;
+                }
+                if state.written > state.durable {
+                    break;
+                }
+                state = flush
+                    .wake
+                    .wait(state)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            (Arc::clone(&state.file), state.written, state.writes)
+        };
+        if let Err(error) = failer.disk.sync_data(&file)
+            && !failer.ignore_failures
+        {
+            failer.fail(error);
+            return;
+        }
+        let covered = {
+            let mut state = flush.lock();
+            // A compaction meanwhile may have made more durable already.
+            state.durable = state.durable.max(upto);
+            let covered = writes.saturating_sub(state.writes_flushed);
+            state.writes_flushed = state.writes_flushed.max(writes);
+            covered
+        };
+        flush.durable.send_modify(|d| d.upto = d.upto.max(upto));
+        metrics::counter!("ironbgpd_originated_store_syncs_total").increment(1);
+        #[allow(clippy::cast_precision_loss, reason = "a count of writes")]
+        metrics::histogram!("ironbgpd_originated_store_writes_per_sync").record(covered as f64);
+        #[cfg(test)]
+        flush
+            .flushed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(covered);
+    }
+}
+
+/// Originations written and not yet applied (ADR-088): each batch's, and
+/// each single change's, while it waits for the flush and the state lock.
+///
+/// The rule it keeps: **an origination is applied only if no change to its
+/// prefix written after it has been applied.** Such a change marks it dirty
+/// when it is applied (under the state lock), and a dirty origination is
+/// written again, and flushed, before it is applied. So whatever order the
+/// state lock grants changes in, the last record of a prefix in the file is
+/// the change the RIB applied last, and the store replays to the RIB.
+#[derive(Default)]
+pub(crate) struct Pending(std::sync::Mutex<Owners>);
+
+#[derive(Default)]
+struct Owners {
+    next: u64,
+    owners: Vec<Owner>,
+}
+
+/// One request's originations: a batch's entries, or one single change's.
+struct Owner {
+    id: u64,
+    /// The entries' prefixes, in request order.
+    keys: Arc<[Key]>,
+    /// The same, sorted, with each one's entry, to find a prefix's entries.
+    index: Arc<[(Key, u32)]>,
+    /// Each write of entries: the first entry and where its records start.
+    /// Entries are written in order, so positions rise with the entry.
+    chunks: Vec<(usize, u64, u64)>,
+    /// Entries written so far.
+    written: usize,
+    /// Entries applied so far: the pending ones are `applied..written`.
+    applied: usize,
+    /// Entries written again, and where.
+    rewritten: std::collections::HashMap<usize, Written>,
+    /// Pending entries a later-written change to their prefix overtook.
+    dirty: std::collections::BTreeSet<usize>,
+}
+
+impl Owner {
+    /// Where entry `i`'s record is, if it has been written.
+    fn at(&self, i: usize) -> Option<Written> {
+        if let Some(w) = self.rewritten.get(&i) {
+            return Some(*w);
+        }
+        if i >= self.written {
+            return None;
+        }
+        let chunk = self.chunks.partition_point(|c| c.0 <= i).checked_sub(1)?;
+        let (_, start, end) = self.chunks[chunk];
+        Some(Written { start, end })
+    }
+
+    /// Marks dirty each pending entry of `key` other than `except` whose
+    /// record is before `before`.
+    fn mark(&mut self, key: Key, before: u64, except: Option<usize>) {
+        let from = self.index.partition_point(|(k, _)| *k < key);
+        let to = from + self.index[from..].partition_point(|(k, _)| *k == key);
+        for &(_, i) in &self.index[from..to] {
+            let i = i as usize;
+            if i < self.applied || i >= self.written || Some(i) == except {
+                continue;
+            }
+            if self.at(i).is_some_and(|w| w.start < before) {
+                self.dirty.insert(i);
+            }
+        }
+    }
+}
+
+/// `keys` sorted, each with its entry: what [`PendingEntries::register`] takes to
+/// find a prefix's entries. Built off the async workers for a batch.
+pub(crate) fn index(keys: &[Key]) -> Arc<[(Key, u32)]> {
+    let mut index: Vec<(Key, u32)> = keys
+        .iter()
+        .enumerate()
+        .map(|(i, k)| (*k, u32::try_from(i).unwrap_or(u32::MAX)))
+        .collect();
+    index.sort_unstable();
+    index.into()
+}
+
+/// One request's place in [`Pending`]; leaves it when dropped, as when the
+/// request is cut off: its entries not yet applied are never applied.
+pub(crate) struct PendingEntries {
+    pending: Arc<Pending>,
+    id: u64,
+}
+
+impl Drop for PendingEntries {
+    fn drop(&mut self) {
+        self.pending.lock().owners.retain(|o| o.id != self.id);
+    }
+}
+
+impl Pending {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Owners> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Withdrawals of `keys` were applied: every pending origination of
+    /// them was written before, so each is dirty. Under the state lock.
+    pub(crate) fn withdrawn(&self, keys: &[Key]) {
+        let mut owners = self.lock();
+        if owners.owners.is_empty() {
+            return;
+        }
+        for &key in keys {
+            for owner in &mut owners.owners {
+                owner.mark(key, u64::MAX, None);
+            }
+        }
+    }
+}
+
+impl PendingEntries {
+    /// Registers a request's originations, `keys` in request order and
+    /// `index` from [`index`].
+    pub(crate) fn register(
+        pending: &Arc<Pending>,
+        keys: Arc<[Key]>,
+        index: Arc<[(Key, u32)]>,
+    ) -> Self {
+        let mut owners = pending.lock();
+        owners.next += 1;
+        let id = owners.next;
+        owners.owners.push(Owner {
+            id,
+            keys,
+            index,
+            chunks: Vec::new(),
+            written: 0,
+            applied: 0,
+            rewritten: std::collections::HashMap::new(),
+            dirty: std::collections::BTreeSet::new(),
+        });
+        drop(owners);
+        Self {
+            pending: Arc::clone(pending),
+            id,
+        }
+    }
+
+    fn with<T>(&self, f: impl FnOnce(&mut Owner) -> T) -> T {
+        let mut owners = self.pending.lock();
+        let owner = owners
+            .owners
+            .iter_mut()
+            .find(|o| o.id == self.id)
+            .expect("an owner is registered while its handle lives");
+        f(owner)
+    }
+
+    /// Entries `first..end` were written at `at`. Under the journal.
+    pub(crate) fn written(&self, first: usize, end: usize, at: Written) {
+        self.with(|o| {
+            o.chunks.push((first, at.start, at.end));
+            o.written = end;
+        });
+    }
+
+    /// Entry `i` was written again, at `at`: it is no longer dirty. Under
+    /// the journal.
+    pub(crate) fn rewritten(&self, i: usize, at: Written) {
+        self.with(|o| {
+            o.rewritten.insert(i, at);
+            o.dirty.remove(&i);
+        });
+    }
+
+    /// Where entry `i`'s record ends, if it has been written.
+    pub(crate) fn end_of(&self, i: usize) -> Option<u64> {
+        self.with(|o| o.at(i).map(|w| w.end))
+    }
+
+    /// The entries from `from` on whose records end by `durable`, up to
+    /// `to`: those that may be applied now, if not dirty.
+    pub(crate) fn durable_until(&self, from: usize, to: usize, durable: u64) -> usize {
+        self.with(|o| {
+            let to = to.min(o.written);
+            let mut until = from;
+            let mut chunk = o.chunks.partition_point(|c| c.0 <= from);
+            // Whole chunks, which are written in entry order.
+            while until < to && chunk > 0 {
+                let (_, _, end) = o.chunks[chunk - 1];
+                if end > durable {
+                    break;
+                }
+                until = o.chunks.get(chunk).map_or(o.written, |c| c.0);
+                chunk += 1;
+            }
+            // An entry written again since must be on disk too.
+            let until = until.min(to);
+            o.rewritten
+                .iter()
+                .filter(|(i, w)| (from..until).contains(*i) && w.end > durable)
+                .map(|(i, _)| *i)
+                .min()
+                .unwrap_or(until)
+        })
+    }
+
+    /// The first dirty entry in `range`. Under the state lock.
+    pub(crate) fn first_dirty(&self, range: std::ops::Range<usize>) -> Option<usize> {
+        #[cfg(test)]
+        if crate::daemon::mutants::active(crate::daemon::mutants::Mutant::StoreDirtyNotRewritten) {
+            return None;
+        }
+        self.with(|o| o.dirty.range(range).next().copied())
+    }
+
+    /// Entries `range` were applied, in order: each marks dirty the pending
+    /// entries of its prefix written before it, its own request's included.
+    /// Under the state lock that applied them.
+    pub(crate) fn applied(&self, range: std::ops::Range<usize>) {
+        let mut owners = self.pending.lock();
+        let Some(me) = owners.owners.iter().position(|o| o.id == self.id) else {
+            return;
+        };
+        let alone = owners.owners.len() == 1;
+        // Without entries written again, a request's own entries are in
+        // the file in the order it applies them: they overtake nothing.
+        if !(alone && owners.owners[me].rewritten.is_empty()) {
+            for i in range.clone() {
+                // Entries before `i` are applied; `i` is not pending.
+                owners.owners[me].applied = owners.owners[me].applied.max(i);
+                let key = owners.owners[me].keys[i];
+                let Some(at) = owners.owners[me].at(i) else {
+                    continue;
+                };
+                for (n, owner) in owners.owners.iter_mut().enumerate() {
+                    owner.mark(key, at.start, (n == me).then_some(i));
+                }
+            }
+        }
+        let owner = &mut owners.owners[me];
+        owner.applied = owner.applied.max(range.end);
+    }
+}
 
 /// The store of a running daemon. Clones share one file and one lock.
 #[derive(Clone)]
@@ -655,6 +1101,12 @@ pub(crate) struct OriginatedStore {
     writer: Arc<Mutex<Slot>>,
     disk: Arc<dyn Disk>,
     on_failure: OnFailure,
+    /// Group commit: what is written and what is on disk (ADR-088).
+    pub(crate) flush: Arc<Flush>,
+    /// Ends the flushing thread with the last clone.
+    _closer: Arc<Closer>,
+    /// Originations written and not yet applied (ADR-088).
+    pub(crate) pending: Arc<Pending>,
     /// Each batch under way: the holds of the state lock it has finished under
     /// the journal ([`BatchTurns`]). A single change reads every one when it
     /// joins the journal's queue, and again when it is granted the journal.
@@ -773,14 +1225,48 @@ impl OriginatedStore {
                 None
             }
         };
-        let store = writer.map(|writer| Self {
-            path: Arc::new(path.to_owned()),
-            writer: Arc::new(Mutex::new(Slot::Ready(writer))),
-            disk,
-            on_failure,
-            batches: Arc::default(),
-            #[cfg(test)]
-            single_waits: Arc::default(),
+        let store = writer.and_then(|writer| {
+            let path = Arc::new(path.to_owned());
+            let flush = Arc::new(Flush::new(Arc::clone(&writer.file)));
+            let failer = Failer {
+                path: Arc::clone(&path),
+                disk: Arc::clone(&disk),
+                on_failure: Arc::clone(&on_failure),
+                flush: Arc::clone(&flush),
+                #[cfg(test)]
+                ignore_failures: crate::daemon::mutants::active(
+                    crate::daemon::mutants::Mutant::StoreFlushFailureIgnored,
+                ),
+                #[cfg(not(test))]
+                ignore_failures: false,
+            };
+            let thread = std::thread::Builder::new()
+                .name("store-flush".to_owned())
+                .spawn(move || flush_loop(&failer));
+            if let Err(e) = thread {
+                let invalidated = invalidate_on(&path, &*disk);
+                tracing::error!(
+                    path = %path.display(),
+                    error = %e,
+                    %invalidated,
+                    "the originated-route store's flushing thread could not be started: this \
+                     process keeps no durable copy of its originated routes, and the next start \
+                     clears the Forwarding State bit"
+                );
+                return None;
+            }
+            Some(Self {
+                path,
+                writer: Arc::new(Mutex::new(Slot::Ready(writer))),
+                disk,
+                on_failure,
+                _closer: Arc::new(Closer(Arc::clone(&flush))),
+                flush,
+                pending: Arc::default(),
+                batches: Arc::default(),
+                #[cfg(test)]
+                single_waits: Arc::default(),
+            })
         });
         (store, opened)
     }
@@ -876,6 +1362,10 @@ impl OriginatedStore {
                     Slot::Off
                 }
             };
+        }
+        // A flush that failed failed the store (ADR-088).
+        if matches!(slot, Slot::Ready(_)) && self.flush.failed() {
+            *slot = Slot::Off;
         }
         match slot {
             Slot::Ready(writer) => Some(writer),
@@ -1003,8 +1493,9 @@ impl OriginatedStore {
         };
         let path = Arc::clone(&self.path);
         let disk = Arc::clone(&self.disk);
+        let flush = Arc::clone(&self.flush);
         let swapped = self.run_blocking(&mut slot, move |old| {
-            swap_in(&path, temp, len, old, drop_stale, &*disk)
+            swap_in(&path, temp, len, old, drop_stale, &*disk, &flush)
         });
         match swapped.await {
             Some(writer) => std::mem::take(&mut writer.drop_owed) && writer.stale,
@@ -1053,29 +1544,78 @@ impl OriginatedStore {
 }
 
 impl Journal<'_> {
-    /// Writes `changes` and flushes them. On failure the store is invalidated
-    /// and off for the rest of the process, and the caller applies the
-    /// changes anyway.
-    pub(crate) async fn persist(&mut self, changes: Changes) {
+    /// Writes `changes` at the end of the file, without flushing them, and
+    /// says where they are: [`OriginatedStore::durable`] waits for a flush
+    /// that covers them (ADR-088). `None` if there is nothing to write or the
+    /// store is off. On failure the store is invalidated and off for the rest
+    /// of the process, and the caller applies the changes anyway.
+    pub(crate) async fn write(&mut self, changes: Changes) -> Option<Written> {
         if changes.is_empty() {
-            return;
+            return None;
         }
         let store = self.store;
-        if store.settle(&mut self.writer).await.is_none() {
-            return;
-        }
+        store.settle(&mut self.writer).await?;
+        // Under the journal: no other write can come between.
+        let start = store.flush.lock().written;
+        let end = start + changes.0.len() as u64;
+        let flush = Arc::clone(&store.flush);
         let appended = store.run_blocking(&mut self.writer, move |mut writer| {
             append(&mut writer, &changes.0)?;
+            flush.wrote(changes.0.len() as u64);
             Ok(writer)
         });
-        let Some(writer) = appended.await else {
-            return;
-        };
+        let writer = appended.await?;
         if !writer.compacting && writer.len - writer.compacted > COMPACT_FLOOR.max(writer.compacted)
         {
             let store = store.clone();
             tokio::spawn(async move { store.compact(false).await });
         }
+        Some(Written { start, end })
+    }
+
+    /// [`write`](Self::write), then waits, holding the journal, for a flush
+    /// that covers it.
+    #[cfg(test)]
+    pub(crate) async fn persist(&mut self, changes: Changes) {
+        if let Some(written) = self.write(changes).await {
+            self.store.durable(written.end).await;
+        }
+    }
+}
+
+impl OriginatedStore {
+    /// Waits until a finished flush covers every byte before `end`, or the
+    /// store is off (a failed write or flush: the change is then applied,
+    /// or answered, without it, ADR-073). Nothing is answered, and no
+    /// origination applied, before this returns for its record.
+    pub(crate) async fn durable(&self, end: u64) {
+        let mut durable = self.flush.durable.subscribe();
+        if durable.borrow().upto >= end {
+            return;
+        }
+        #[cfg(test)]
+        self.flush.waiters.send_modify(|n| *n += 1);
+        let _ = durable.wait_for(|d| d.off || d.upto >= end).await;
+    }
+
+    /// Bytes written so far.
+    #[cfg(test)]
+    pub(crate) fn written(&self) -> u64 {
+        self.flush.lock().written
+    }
+
+    /// Where finished flushes have reached.
+    pub(crate) fn durable_now(&self) -> Durable {
+        *self.flush.durable.borrow()
+    }
+
+    /// Registers a request's originations as pending ([`Pending`]).
+    pub(crate) fn pending_entries(
+        &self,
+        keys: Arc<[Key]>,
+        index: Arc<[(Key, u32)]>,
+    ) -> PendingEntries {
+        PendingEntries::register(&self.pending, keys, index)
     }
 }
 
@@ -1083,11 +1623,14 @@ impl OriginatedStore {
     /// A write failed: the file can prove nothing any more. It is
     /// invalidated, and the store stays off for the rest of the process.
     fn fail(&self, error: io::Error) {
-        let failed = Failed {
-            error,
-            invalidated: invalidate_on(&self.path, &*self.disk),
-        };
-        (self.on_failure)(&failed);
+        Failer {
+            path: Arc::clone(&self.path),
+            disk: Arc::clone(&self.disk),
+            on_failure: Arc::clone(&self.on_failure),
+            flush: Arc::clone(&self.flush),
+            ignore_failures: false,
+        }
+        .fail(error);
     }
 }
 
@@ -1108,10 +1651,12 @@ fn confirm_header(file: &fs::File) -> io::Result<()> {
     file.sync_data()
 }
 
+/// Writes `bytes` at the end of the file, without flushing them: the
+/// flushing thread does that ([`Flush`]).
 fn append(writer: &mut Writer, bytes: &[u8]) -> io::Result<()> {
-    writer.file.seek(SeekFrom::Start(writer.len))?;
-    writer.file.write_all(bytes)?;
-    writer.file.sync_data()?;
+    let mut file = &*writer.file;
+    file.seek(SeekFrom::Start(writer.len))?;
+    file.write_all(bytes)?;
     writer.len += bytes.len() as u64;
     Ok(())
 }
@@ -1149,7 +1694,7 @@ fn set_aside(path: &Path, disk: &dyn Disk) -> Result<PathBuf, io::Error> {
 /// there before it, so a peer may hold routes it never will (#501).
 fn start_file(path: &Path, disk: &Arc<dyn Disk>) -> io::Result<Writer> {
     OwnerOnlyFile::on(path.to_owned(), Arc::clone(disk)).create(&header(false))?;
-    let file = open_regular(path, true)?;
+    let file = Arc::new(open_regular(path, true)?);
     let len = HEADER_LEN as u64;
     Ok(Writer {
         file,
@@ -1165,7 +1710,7 @@ fn start_file(path: &Path, disk: &Arc<dyn Disk>) -> io::Result<Writer> {
 /// The file read intact: keep it, and mark where this process begins. It
 /// stays as confirmed, or not, as it was.
 fn continue_file(path: &Path, contents: &Contents) -> io::Result<Writer> {
-    let file = open_regular(path, true)?;
+    let file = Arc::new(open_regular(path, true)?);
     let mut writer = Writer {
         file,
         len: contents.end,
@@ -1176,6 +1721,9 @@ fn continue_file(path: &Path, contents: &Contents) -> io::Result<Writer> {
         confirmed: contents.confirmed,
     };
     append(&mut writer, &mark())?;
+    // Flushed before any session: the mark is what makes this process's
+    // records its own.
+    writer.file.sync_data()?;
     Ok(writer)
 }
 
@@ -1274,6 +1822,7 @@ fn swap_in(
     old: Writer,
     drop_stale: bool,
     disk: &dyn Disk,
+    flush: &Flush,
 ) -> io::Result<Writer> {
     let temp_path = compacting_path(path);
     let tail = (|| {
@@ -1290,7 +1839,16 @@ fn swap_in(
         disk.sync_file(&temp)?;
         temp.stream_position()
     })();
-    let renamed = tail.and_then(|new_len| disk.rename(&temp_path, path).map(|()| new_len));
+    // From the check to the new file in place, under the flush lock: a
+    // flush that fails meanwhile waits to invalidate, and one that failed
+    // before is not undone by a rename over the invalidated path.
+    let mut state = flush.lock();
+    let renamed = tail.and_then(|new_len| {
+        if state.failed {
+            return Err(io::Error::other("the store failed"));
+        }
+        disk.rename(&temp_path, path).map(|()| new_len)
+    });
     let new_len = match renamed {
         Ok(new_len) => new_len,
         Err(e) => {
@@ -1306,8 +1864,16 @@ fn swap_in(
     // From here the old file is gone: the new one must be durable and open.
     drop(temp);
     disk.sync_dir(parent_dir(path))?;
+    let file = Arc::new(open_regular(path, true)?);
+    // The new file was flushed whole, with everything written to the old one,
+    // and its name made durable: every byte written so far is on disk.
+    state.file = Arc::clone(&file);
+    state.durable = state.written;
+    let upto = state.written;
+    drop(state);
+    flush.durable.send_modify(|d| d.upto = d.upto.max(upto));
     Ok(Writer {
-        file: open_regular(path, true)?,
+        file,
         len: new_len,
         compacted: new_len,
         stale: old.stale && !drop_stale,

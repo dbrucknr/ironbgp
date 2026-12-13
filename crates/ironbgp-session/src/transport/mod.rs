@@ -243,6 +243,33 @@ fn cease(subcode: CeaseError) -> NotificationMessage {
     }
 }
 
+/// How long a message received on the session's connection may be, while the
+/// session is in `state` and `local` is the capability set its OPEN carries.
+///
+/// RFC 8654 §6: "if the receiver has advertised the BGP Extended Message
+/// Capability, this document raises that limit to 65,535", and §4: an
+/// implementation that advertises it "MUST be capable of receiving a message
+/// with a length up to and including 65,535 octets". Advertising is sending
+/// the OPEN, which RFC 4271 §8.2.2 does on entering `OpenSent`: no part of
+/// either RFC waits for the peer's OPEN or KEEPALIVE. So from `OpenSent` on, a
+/// premature UPDATE that fits the advertised limit reaches the FSM, and gets
+/// the FSM Error RFC 6608 §4 requires rather than Bad Message Length (#545).
+/// In Idle, Connect and Active no OPEN has gone out on the connection, and
+/// RFC 8654 §5: a speaker that has not advertised the capability "MUST NOT
+/// accept a BGP Extended Message".
+///
+/// OPEN and KEEPALIVE keep 4,096 octets whatever this returns (RFC 8654 §4;
+/// `message/header.rs`).
+pub(crate) fn receive_limit(state: crate::fsm::State, local: &[Capability]) -> MessageSizeLimit {
+    use crate::fsm::State;
+    match state {
+        State::OpenSent | State::OpenConfirm | State::Established => {
+            MessageSizeLimit::advertised_by(local)
+        }
+        State::Idle | State::Connect | State::Active => MessageSizeLimit::Standard,
+    }
+}
+
 // ── SessionHandle trait ───────────────────────────────────────────────────────
 
 /// Caller-facing interface for controlling a running BGP session.
@@ -2017,6 +2044,12 @@ impl<T: BgpTransport> Session<T> {
                     );
                     return;
                 }
+                // The candidate is in OpenSent now: our OPEN on it advertised
+                // what it may be sent (`receive_limit`).
+                link.reader.set_receive_limit(receive_limit(
+                    crate::fsm::State::OpenSent,
+                    &open.capabilities,
+                ));
                 Some(open)
             }
             CollisionPurpose::GracefulRestart => None,
@@ -2651,8 +2684,14 @@ impl<T: BgpTransport> Session<T> {
                     let local = self.fsm.local_capabilities();
                     // RFC 8654 §3, §4: advertising Extended Message states
                     // what the advertiser can receive, so each direction
-                    // follows the receiver's advertisement alone.
-                    let receive_limit = MessageSizeLimit::advertised_by(local);
+                    // follows the receiver's advertisement alone. What is
+                    // received has followed ours since our OPEN went out
+                    // (`receive_limit`, set at the end of `execute`). What is
+                    // sent waits until now: "MAY send ... only if the BGP
+                    // Extended Message Capability was received from that
+                    // peer". Before Established only OPEN, KEEPALIVE and
+                    // NOTIFICATION are sent, and a NOTIFICATION cut to 4,096
+                    // octets is within what any peer accepts (§5).
                     let send_limit = MessageSizeLimit::advertised_by(&info.peer_capabilities);
                     // RFC 6793 §4: the AS-number width of AS_PATH / AGGREGATOR
                     // is a bilateral decision — advertised to *and* received
@@ -2660,7 +2699,6 @@ impl<T: BgpTransport> Session<T> {
                     // ever receives the result.
                     let asn_width = AsnWidth::negotiate(local, &info.peer_capabilities);
                     if let Some(link) = &mut self.link {
-                        link.reader.set_receive_limit(receive_limit);
                         link.out.set_send_limit(send_limit);
                         link.reader.set_asn_width(asn_width);
                         link.out.set_asn_width(asn_width);
@@ -2689,6 +2727,15 @@ impl<T: BgpTransport> Session<T> {
                     self.events.push(SessionEvent::RouteRefresh(afi_safi));
                 }
             }
+        }
+        // Every FSM transition passes through here before the next message
+        // is read, so the limit is in place for the first one read in the
+        // state just entered.
+        if let Some(link) = &mut self.link {
+            link.reader.set_receive_limit(receive_limit(
+                self.fsm.state(),
+                self.fsm.local_capabilities(),
+            ));
         }
         all_sent
     }
@@ -3533,8 +3580,18 @@ mod tests {
         peer_bgp_id: Ipv4Addr,
         collision_candidate_open_timeout: Duration,
     ) -> (SpawnedSessionHandle, FramedBgpTransport) {
+        spawn_to_open_confirm_with(peer_bgp_id, collision_candidate_open_timeout, test_config())
+            .await
+    }
+
+    /// Same as `spawn_to_open_confirm_with_timeout`, for a session configured
+    /// as `config` (its `peer_addr` is replaced).
+    async fn spawn_to_open_confirm_with(
+        peer_bgp_id: Ipv4Addr,
+        collision_candidate_open_timeout: Duration,
+        mut config: SessionConfig,
+    ) -> (SpawnedSessionHandle, FramedBgpTransport) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut config = test_config();
         config.peer_addr = listener.local_addr().unwrap();
 
         let handle = spawn_with_collision_timeout(config, collision_candidate_open_timeout);
@@ -3631,8 +3688,15 @@ mod tests {
     /// Stages a candidate on a session in `OpenConfirm`, sends `bytes` on it
     /// as its first message, and returns what it gets back before the close.
     async fn candidate_reply_to(bytes: &[u8]) -> Option<BgpMessage> {
+        candidate_reply_with(test_config(), bytes).await
+    }
+
+    /// Same as `candidate_reply_to`, for a session configured as `config`.
+    async fn candidate_reply_with(config: SessionConfig, bytes: &[u8]) -> Option<BgpMessage> {
         let existing_peer_id = Ipv4Addr::new(10, 0, 0, 2);
-        let (mut handle, mut existing_peer) = spawn_to_open_confirm(existing_peer_id).await;
+        let (mut handle, mut existing_peer) =
+            spawn_to_open_confirm_with(existing_peer_id, COLLISION_CANDIDATE_OPEN_TIMEOUT, config)
+                .await;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (incoming, accepted) = tokio::join!(
             TcpStream::connect(listener.local_addr().unwrap()),
@@ -3708,6 +3772,90 @@ mod tests {
         );
         // §6.4: a NOTIFICATION too short to read is not answered.
         assert_eq!(candidate_reply_to(&raw_message(20, 3, &[6])).await, None);
+    }
+
+    /// The limit in every state, with and without the capability in our OPEN.
+    /// RFC 8654 §6 raises it "if the receiver has advertised" the capability;
+    /// RFC 4271 §8.2.2 sends the OPEN on entering `OpenSent`, so before that
+    /// (Idle, Connect, Active) nothing is advertised and §5 applies: "MUST NOT
+    /// accept a BGP Extended Message". Over TCP the states before `OpenSent`
+    /// cannot be probed (`DelayOpen` is not supported, so a connection goes
+    /// to `OpenSent` at once); `tests/extended_message.rs` probes the rest.
+    #[test]
+    fn rfc8654_the_receive_limit_is_raised_once_our_open_is_sent() {
+        use super::receive_limit;
+        use crate::fsm::State;
+        use crate::message::MessageSizeLimit;
+        let with = [Capability::FourByteAsn(65001), Capability::ExtendedMessage];
+        let without = [Capability::FourByteAsn(65001)];
+        for (state, sent_open) in [
+            (State::Idle, false),
+            (State::Connect, false),
+            (State::Active, false),
+            (State::OpenSent, true),
+            (State::OpenConfirm, true),
+            (State::Established, true),
+        ] {
+            let raised = if sent_open {
+                MessageSizeLimit::Extended
+            } else {
+                MessageSizeLimit::Standard
+            };
+            assert_eq!(receive_limit(state, &with), raised, "{state:?}");
+            assert_eq!(
+                receive_limit(state, &without),
+                MessageSizeLimit::Standard,
+                "{state:?}"
+            );
+        }
+    }
+
+    /// RFC 8654 §6: "if the receiver has advertised the BGP Extended Message
+    /// Capability, this document raises that limit to 65,535". Our OPEN on a
+    /// candidate advertises it, so an UPDATE of 4,097 octets on the candidate
+    /// is unexpected in `OpenSent` (RFC 6608 §4: 5/1, Data the type), not too
+    /// long. Without the capability it is Bad Message Length, Data the length
+    /// (RFC 4271 §6.1). #545.
+    #[tokio::test]
+    async fn a_candidates_receive_limit_follows_the_open_sent_on_it() {
+        // ORIGIN, AS_PATH, NEXT_HOP and an unrecognised optional transitive
+        // attribute padding the UPDATE to 4,097 octets.
+        let mut attributes = vec![0x40, 1, 1, 0, 0x40, 2, 6, 2, 1, 0, 0, 0xFD, 0xEA];
+        attributes.extend([0x40, 3, 4, 192, 0, 2, 1]);
+        let padding = 4097 - 19 - 2 - 2 - attributes.len() - 4;
+        attributes.extend([0xD0, 200]);
+        attributes.extend(u16::try_from(padding).unwrap().to_be_bytes());
+        attributes.resize(attributes.len() + padding, 0);
+        let mut body = vec![0, 0];
+        body.extend(u16::try_from(attributes.len()).unwrap().to_be_bytes());
+        body.extend(attributes);
+        let update = raw_message(4097, 2, &body);
+        assert_eq!(update.len(), 4097);
+
+        for extended in [true, false] {
+            let mut config = test_config();
+            if extended {
+                config.capabilities.push(Capability::ExtendedMessage);
+            }
+            let (error, data) = if extended {
+                (NotificationError::FsmErrorOpenSent, vec![2])
+            } else {
+                (
+                    NotificationError::MessageHeader(
+                        crate::message::MsgHeaderError::BadMessageLength,
+                    ),
+                    4097u16.to_be_bytes().to_vec(),
+                )
+            };
+            assert_eq!(
+                candidate_reply_with(config, &update).await,
+                Some(BgpMessage::Notification(NotificationMessage {
+                    error,
+                    data
+                })),
+                "extended={extended}"
+            );
+        }
     }
 
     /// Drives a real-TCP `existing_peer` connection through a full OPEN/

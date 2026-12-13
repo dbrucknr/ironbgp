@@ -22,11 +22,15 @@
 //!
 //! **Image names**
 //!
-//! `just e2e` builds four images before running the suite:
-//! - `ironbgp-gobgpd-test:latest` — GoBGP from `e2e/Dockerfile`
-//! - `ironbgp-bird-test:latest`   — BIRD from `e2e/Dockerfile.bird`
-//! - `ironbgp-frr-test:latest`    — FRRRouting from `e2e/Dockerfile.frr`
-//! - `ironbgp-e2e:latest`         — ironbgpd from `e2e/Dockerfile.ironbgpd`
+//! `just e2e` builds every image in [`images::IMAGES`] before running the
+//! suite, among them:
+//! - `ironbgp-gobgpd-test` — GoBGP from `e2e/Dockerfile`
+//! - `ironbgp-bird-test`   — BIRD from `e2e/Dockerfile.bird`
+//! - `ironbgp-frr-test`    — FRRRouting from `e2e/Dockerfile.frr`
+//! - `ironbgp-e2e`         — ironbgpd from `e2e/Dockerfile.ironbgpd`
+//!
+//! Each is tagged `latest` unless `IRONBGP_E2E_IMAGE_TAG` names another tag;
+//! see [`images`].
 
 #![forbid(unsafe_code)]
 
@@ -50,6 +54,9 @@ use testcontainers::{
     runners::AsyncRunner,
 };
 
+pub use images::{e2e_image, image_reference};
+pub use keepalive::keepalive_every;
+
 // ── Docker image names ────────────────────────────────────────────────────────
 
 /// GoBGP image built by `just e2e` from `e2e/Dockerfile`.
@@ -58,47 +65,10 @@ pub const GOBGPD_IMAGE: &str = "ironbgp-gobgpd-test";
 /// ironbgpd image built by `just e2e` from `e2e/Dockerfile.ironbgpd`.
 pub const IRONBGPD_IMAGE: &str = "ironbgp-e2e";
 
-/// The ironbgpd image the harnesses run: [`IRONBGPD_IMAGE`]`:latest`, or
-/// the `name:tag` that `IRONBGP_E2E_DAEMON_IMAGE`
-/// ([`receiving_next_hop::DAEMON_IMAGE_VARIABLE`]) names, so that a run can
-/// use an image of its own while other runs rebuild the shared tag.
+/// The ironbgpd image the harnesses run: [`e2e_image`]`(`[`IRONBGPD_IMAGE`]`)`.
+/// See [`images`] for how a run picks its own build.
 pub fn ironbgpd_image() -> GenericImage {
-    let named = std::env::var(receiving_next_hop::DAEMON_IMAGE_VARIABLE).ok();
-    let (name, tag) = named
-        .as_deref()
-        .and_then(|image| image.rsplit_once(':').filter(|(_, tag)| !tag.contains('/')))
-        .map_or_else(
-            || {
-                (
-                    named.clone().unwrap_or_else(|| IRONBGPD_IMAGE.to_owned()),
-                    "latest".to_owned(),
-                )
-            },
-            |(name, tag)| (name.to_owned(), tag.to_owned()),
-        );
-    GenericImage::new(name, tag)
-}
-
-/// The `name:tag` that `docker run` starts for `image`: `image:latest`, except
-/// that [`IRONBGPD_IMAGE`] is replaced by the image
-/// `IRONBGP_E2E_DAEMON_IMAGE` names, as [`ironbgpd_image`] does. Without
-/// this, the harnesses that start containers with `docker run` ran the shared
-/// `latest` image whatever the variable said.
-fn image_reference(image: &str) -> String {
-    let named = (image == IRONBGPD_IMAGE)
-        .then(|| std::env::var(receiving_next_hop::DAEMON_IMAGE_VARIABLE).ok())
-        .flatten();
-    match named {
-        Some(named)
-            if named
-                .rsplit_once(':')
-                .is_some_and(|(_, tag)| !tag.contains('/')) =>
-        {
-            named
-        }
-        Some(named) => format!("{named}:latest"),
-        None => format!("{image}:latest"),
-    }
+    e2e_image(IRONBGPD_IMAGE)
 }
 
 /// Mock RTR server image built by `just e2e` from `e2e/Dockerfile.mock-rtr`,
@@ -267,6 +237,8 @@ pub fn daemon_binary() -> PathBuf {
 
 // ── Docker network management ─────────────────────────────────────────────────
 
+pub mod images;
+pub mod keepalive;
 pub mod receiving_next_hop;
 pub mod subnet;
 
@@ -2645,7 +2617,7 @@ impl RpkiHarness {
         let gobgpd_config = write_gobgp_config();
         let gobgpd_config_path = gobgpd_config.path().to_str().unwrap().to_owned();
 
-        let gobgpd = GenericImage::new(GOBGPD_IMAGE, "latest")
+        let gobgpd = e2e_image(GOBGPD_IMAGE)
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
             .with_network(&network_name)
             .with_container_name(format!("gobgpd-rpki-{test_id}"))
@@ -2659,7 +2631,7 @@ impl RpkiHarness {
         let gobgpd_id = gobgpd.id().to_owned();
         let gobgpd_addr = container_network_ip(&gobgpd_id, &network_name);
 
-        let mock_rtr = GenericImage::new(MOCK_RTR_IMAGE, "latest")
+        let mock_rtr = e2e_image(MOCK_RTR_IMAGE)
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
             .with_network(&network_name)
             .with_container_name(format!("mock-rtr-{test_id}"))
@@ -2753,7 +2725,7 @@ impl RoleHarness {
         let network_name = format!("ironbgp-role-test-{test_id}");
         let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::TEN);
 
-        let mock_peer = GenericImage::new(MOCK_BGP_PEER_IMAGE, "latest")
+        let mock_peer = e2e_image(MOCK_BGP_PEER_IMAGE)
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
             .with_network(&network_name)
             .with_container_name(format!("mock-bgp-peer-{test_id}"))
@@ -2895,7 +2867,7 @@ impl FaultInjectionHarness {
         let gobgpd_config = make_gobgp_cfg();
         let gobgpd_config_path = gobgpd_config.path().to_str().unwrap().to_owned();
 
-        let control_peer = GenericImage::new(GOBGPD_IMAGE, "latest")
+        let control_peer = e2e_image(GOBGPD_IMAGE)
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
             .with_network(&network_name)
             .with_container_name(format!("gobgpd-fault-injection-{test_id}"))
@@ -2909,7 +2881,7 @@ impl FaultInjectionHarness {
         let control_peer_id = control_peer.id().to_owned();
         let control_peer_addr = container_network_ip(&control_peer_id, &network_name);
 
-        let fault_peer = GenericImage::new(MOCK_BGP_FAULT_PEER_IMAGE, "latest")
+        let fault_peer = e2e_image(MOCK_BGP_FAULT_PEER_IMAGE)
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
             .with_cmd([scenario])
             .with_network(&network_name)
@@ -3004,7 +2976,7 @@ impl CollisionHarness {
         let mock_name = format!("mock-bgp-collision-{test_id}");
         let ironbgpd_name = format!("ironbgpd-collision-{test_id}");
 
-        let mock_peer = GenericImage::new(MOCK_BGP_COLLISION_PEER_IMAGE, "latest")
+        let mock_peer = e2e_image(MOCK_BGP_COLLISION_PEER_IMAGE)
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
             .with_cmd([
                 format!("{ironbgpd_name}:{GOBGPD_BGP_PORT}"),
@@ -3928,7 +3900,7 @@ impl Harness {
 
         // Start gobgpd.  The HEALTHCHECK in the Dockerfile ensures `start()`
         // only returns once gobgpd's gRPC API is accepting connections.
-        let gobgpd = GenericImage::new(GOBGPD_IMAGE, "latest")
+        let gobgpd = e2e_image(GOBGPD_IMAGE)
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
             .with_network(&network_name)
             .with_container_name(format!("gobgpd-{test_id}"))
@@ -4022,7 +3994,7 @@ impl Harness {
             .expect("gobgpd config path is valid UTF-8")
             .to_owned();
 
-        let gobgpd = GenericImage::new(GOBGPD_IMAGE, "latest")
+        let gobgpd = e2e_image(GOBGPD_IMAGE)
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
             .with_network(&network_name)
             .with_container_name(format!("gobgpd-v6-{test_id}"))
@@ -4597,7 +4569,7 @@ impl TwoPeerHarness {
         let sink_config = write_gobgp_config();
         let sink_config_path = sink_config.path().to_str().unwrap().to_owned();
 
-        let gobgpd_sink = GenericImage::new(GOBGPD_IMAGE, "latest")
+        let gobgpd_sink = e2e_image(GOBGPD_IMAGE)
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
             .with_network(&network_name)
             .with_container_name(format!("gobgpd-sink-{test_id}"))
@@ -4616,7 +4588,7 @@ impl TwoPeerHarness {
         let source_config = write_gobgp_source_config();
         let source_config_path = source_config.path().to_str().unwrap().to_owned();
 
-        let gobgpd_source = GenericImage::new(GOBGPD_IMAGE, "latest")
+        let gobgpd_source = e2e_image(GOBGPD_IMAGE)
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
             .with_network(&network_name)
             .with_container_name(format!("gobgpd-source-{test_id}"))
@@ -4848,7 +4820,7 @@ impl RrHarness {
         let client_config = write_gobgp_ibgp_config("1.0.0.1");
         let client_config_path = client_config.path().to_str().unwrap().to_owned();
 
-        let gobgpd_client = GenericImage::new(GOBGPD_IMAGE, "latest")
+        let gobgpd_client = e2e_image(GOBGPD_IMAGE)
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
             .with_network(&network_name)
             .with_container_name(format!("gobgpd-rr-client-{test_id}"))
@@ -4867,7 +4839,7 @@ impl RrHarness {
         let non_client_config = write_gobgp_ibgp_config("1.0.0.3");
         let non_client_config_path = non_client_config.path().to_str().unwrap().to_owned();
 
-        let gobgpd_non_client = GenericImage::new(GOBGPD_IMAGE, "latest")
+        let gobgpd_non_client = e2e_image(GOBGPD_IMAGE)
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
             .with_network(&network_name)
             .with_container_name(format!("gobgpd-rr-non-client-{test_id}"))
@@ -5071,7 +5043,7 @@ impl GrIpv6ObserverHarness {
             .expect("source config path is valid UTF-8")
             .to_owned();
 
-        let source = GenericImage::new(GOBGPD_IMAGE, "latest")
+        let source = e2e_image(GOBGPD_IMAGE)
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
             .with_network(&network_name)
             .with_container_name(format!("gobgpd-gr-v6-source-{test_id}"))
@@ -5095,7 +5067,7 @@ impl GrIpv6ObserverHarness {
             .expect("observer config path is valid UTF-8")
             .to_owned();
 
-        let observer = GenericImage::new(GOBGPD_IMAGE, "latest")
+        let observer = e2e_image(GOBGPD_IMAGE)
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
             .with_network(&network_name)
             .with_container_name(format!("gobgpd-gr-v6-observer-{test_id}"))
@@ -5209,7 +5181,7 @@ impl Ipv6TransportHarness {
             .expect("gobgpd config path is valid UTF-8")
             .to_owned();
 
-        let gobgpd = GenericImage::new(GOBGPD_IMAGE, "latest")
+        let gobgpd = e2e_image(GOBGPD_IMAGE)
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
             .with_network(&network_name)
             .with_container_name(format!("gobgpd-v6-transport-{test_id}"))
@@ -5374,7 +5346,7 @@ impl Ipv6AcceptHarness {
                 &format!("{grpc_host_port}:{IRONBGPD_GRPC_PORT}"),
                 "-v",
                 &format!("{ironbgpd_config_path}:/etc/ironbgpd.toml"),
-                IRONBGPD_IMAGE,
+                &image_reference(IRONBGPD_IMAGE),
                 "/etc/ironbgpd.toml",
             ])
             .stdout(Stdio::null())
@@ -5395,7 +5367,7 @@ impl Ipv6AcceptHarness {
                 &dialer_addr.to_string(),
                 "--name",
                 &dialer_name,
-                MOCK_BGP_DIALER_IMAGE,
+                &image_reference(MOCK_BGP_DIALER_IMAGE),
                 &dial_target,
             ])
             .stdout(Stdio::null())
@@ -5493,7 +5465,7 @@ impl RrHarness {
         let client_config = write_gobgp_ibgp_config("1.0.0.1");
         let client_config_path = client_config.path().to_str().unwrap().to_owned();
 
-        let gobgpd_client = GenericImage::new(GOBGPD_IMAGE, "latest")
+        let gobgpd_client = e2e_image(GOBGPD_IMAGE)
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
             .with_network(&network_name)
             .with_container_name(format!("gobgpd-rr-nhs-client-{test_id}"))
@@ -5511,7 +5483,7 @@ impl RrHarness {
         let non_client_config = write_gobgp_ibgp_config("1.0.0.3");
         let non_client_config_path = non_client_config.path().to_str().unwrap().to_owned();
 
-        let gobgpd_non_client = GenericImage::new(GOBGPD_IMAGE, "latest")
+        let gobgpd_non_client = e2e_image(GOBGPD_IMAGE)
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
             .with_network(&network_name)
             .with_container_name(format!("gobgpd-rr-nhs-non-client-{test_id}"))
@@ -7682,7 +7654,7 @@ impl SelectionDeferralHarness {
         let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::TEN);
 
         // ── GR-capable mock source peer ───────────────────────────────────
-        let source = GenericImage::new(MOCK_BGP_GR_PEER_IMAGE, "latest")
+        let source = e2e_image(MOCK_BGP_GR_PEER_IMAGE)
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
             .with_cmd([scenario])
             .with_network(&network_name)
@@ -7697,7 +7669,7 @@ impl SelectionDeferralHarness {
         let observer_config = write_gobgp_config_with_as(OBSERVER_AS);
         let observer_config_path = observer_config.path().to_str().unwrap().to_owned();
 
-        let observer = GenericImage::new(GOBGPD_IMAGE, "latest")
+        let observer = e2e_image(GOBGPD_IMAGE)
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
             .with_network(&network_name)
             .with_container_name(format!("gobgpd-selection-deferral-observer-{test_id}"))
@@ -7917,7 +7889,7 @@ impl TwoSourceSelectionDeferralHarness {
         let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::TEN);
 
         // ── Two GR-capable mock source peers ──────────────────────────────
-        let source_first = GenericImage::new(MOCK_BGP_GR_PEER_IMAGE, "latest")
+        let source_first = e2e_image(MOCK_BGP_GR_PEER_IMAGE)
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
             .with_cmd([scenario_first])
             .with_network(&network_name)
@@ -7928,7 +7900,7 @@ impl TwoSourceSelectionDeferralHarness {
         let source_first_id = source_first.id().to_owned();
         let source_first_addr = container_network_ip(&source_first_id, &network_name);
 
-        let source_second = GenericImage::new(MOCK_BGP_GR_PEER_IMAGE, "latest")
+        let source_second = e2e_image(MOCK_BGP_GR_PEER_IMAGE)
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
             .with_cmd([scenario_second])
             .with_network(&network_name)
@@ -7943,7 +7915,7 @@ impl TwoSourceSelectionDeferralHarness {
         let observer_config = write_gobgp_config_with_as(OBSERVER_AS);
         let observer_config_path = observer_config.path().to_str().unwrap().to_owned();
 
-        let observer = GenericImage::new(GOBGPD_IMAGE, "latest")
+        let observer = e2e_image(GOBGPD_IMAGE)
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
             .with_network(&network_name)
             .with_container_name(format!("gobgpd-selection-deferral-2src-observer-{test_id}"))
@@ -8113,7 +8085,7 @@ impl UnknownTransitiveAttrHarness {
         let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::TEN);
 
         // ── source mock (injects the unrecognized attributes) ─────────────
-        let source = GenericImage::new(MOCK_BGP_ATTR_PEER_IMAGE, "latest")
+        let source = e2e_image(MOCK_BGP_ATTR_PEER_IMAGE)
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
             .with_cmd([source_role])
             .with_network(&network_name)
@@ -8125,7 +8097,7 @@ impl UnknownTransitiveAttrHarness {
         let source_addr = container_network_ip(&source_id, &network_name);
 
         // ── observer mock (decodes ironbgpd's re-advertised UPDATE) ────
-        let observer = GenericImage::new(MOCK_BGP_ATTR_PEER_IMAGE, "latest")
+        let observer = e2e_image(MOCK_BGP_ATTR_PEER_IMAGE)
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
             .with_cmd([observer_role])
             .with_network(&network_name)
@@ -8275,7 +8247,7 @@ impl As4PathConfedHarness {
         let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::TEN);
 
         // ── confed-source (four-byte-ASN-capable) ─────────────────────────
-        let source = GenericImage::new(MOCK_BGP_AS4PATH_PEER_IMAGE, "latest")
+        let source = e2e_image(MOCK_BGP_AS4PATH_PEER_IMAGE)
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
             .with_cmd(["confed-source"])
             .with_network(&network_name)
@@ -8287,7 +8259,7 @@ impl As4PathConfedHarness {
         let source_addr = container_network_ip(&source_id, &network_name);
 
         // ── two-byte-observer (no FourByteAsn capability) ─────────────────
-        let observer = GenericImage::new(MOCK_BGP_AS4PATH_PEER_IMAGE, "latest")
+        let observer = e2e_image(MOCK_BGP_AS4PATH_PEER_IMAGE)
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
             .with_cmd(["two-byte-observer"])
             .with_network(&network_name)
@@ -8400,7 +8372,7 @@ impl DynamicPeerHarness {
         let gobgpd_config = write_gobgp_config();
         let gobgpd_config_path = gobgpd_config.path().to_str().unwrap().to_owned();
 
-        let gobgpd = GenericImage::new(GOBGPD_IMAGE, "latest")
+        let gobgpd = e2e_image(GOBGPD_IMAGE)
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
             .with_network(&network_name)
             .with_container_name(format!("gobgpd-dynamic-{test_id}"))
@@ -8624,7 +8596,7 @@ fn start_logged_ironbgpd(
     if let Some(ip) = ip {
         args.push(format!("--ip={ip}"));
     }
-    args.push(format!("{IRONBGPD_IMAGE}:latest"));
+    args.push(image_reference(IRONBGPD_IMAGE));
     args.push("/etc/ironbgpd.toml".to_owned());
     let output = Command::new("docker")
         .args(&args)
@@ -9010,7 +8982,7 @@ impl GrReconnectHarness {
 fn docker_start_mock_gr_peer(name: &str, network: &str, args: &[&str]) -> ContainerGuard {
     let output = Command::new("docker")
         .args(["run", "--detach", "--name", name, "--network", network])
-        .arg(format!("{MOCK_BGP_GR_PEER_IMAGE}:latest"))
+        .arg(image_reference(MOCK_BGP_GR_PEER_IMAGE))
         .args(args)
         .output()
         .expect("docker run mock_bgp_gr_peer");

@@ -95,8 +95,8 @@ Recorded in [`DECISIONS.md`](DECISIONS.md) by [PR #329].
 | Issue | Decided | Implemented |
 |---|---|---|
 | [#280] ([ADR-018]) | Toward eBGP the next hop stays rewritten by default. Preservation becomes an explicit per-peer, per-family setting; the API will tell "normal export policy" from "this exact next hop is required" and reject the latter when it cannot be honoured; the advertised next hop will be exposed. Blackhole signalling prefers an agreed [RFC 7999] community; next-hop operation stays available | **Partly** ([PR #352], merged 2026-12-03): items 1–5 and the advertised next hops of item 6, as in `recognition`. The per-peer export status of item 6 is `GetExportStatus` ([#359], ADR-066). Runs against receiving FRR and BIRD routers are recorded in [`PRODUCTION_READINESS.md`](PRODUCTION_READINESS.md#interoperability-evidence-on-record); whether that closes [#280] is the maintainer's decision |
-| [#282] ([ADR-019]) | The controller owns originated routes; they are not persisted. The replay hold is used for controller-managed deployments. **No uninterrupted blocking across a restart is claimed**: the contract is a withdrawal and re-announcement gap, measured at a receiving router | The hold: yes ([#303]). The measurement: **no** ([#283] not run) |
-| [#281], [#107] ([ADR-020]) | Wait for [#324]; paced, resumable outbound delivery follows. Neither gate counts as closed by the other | **No**. [#324] has merged (2026-12-02), so the sequencing gate is met. [#281] is in progress: the first refactor, [PR #375], has merged (2026-12-03); paced per-session delivery without the overflow reset, [PR #379], merged on 2026-12-03; part 3, a paced table walk with bounded state-lock holds, is in review. Neither clears the gate |
+| [#282] ([ADR-019]) | The controller owns originated routes; they are not restored after a restart. Later, opt-in and off by default, [ADR-027] (a planned restart) and [ADR-073] (a crash, on the evidence of a durable originated-route store) set the Forwarding State bit in the first OPEN. The replay hold is used for controller-managed deployments. **No uninterrupted blocking across a restart is claimed**: the contract is a withdrawal and re-announcement gap, measured at a receiving router | The hold: yes ([#303]). The measurement: **no** ([#283] not run) |
+| [#281], [#107] ([ADR-020]) | Wait for [#324]; paced, resumable outbound delivery follows. Neither gate counts as closed by the other | **Yes** for paced delivery. [#324] has merged (2026-12-02), so the sequencing gate is met. [#281] is closed (2026-12-11): the first refactor, [PR #375], and paced per-session delivery without the overflow reset, [PR #379], merged on 2026-12-03; the paced table walk ([ADR-022]), bounded batch holds ([ADR-064]) and single changes ahead of owed ones ([ADR-082]) have merged. Full-table outbound is still not qualified (PR-1) |
 
 What the operator still has to say is unchanged: how long may an obsolete block remain, how long
 may a required block be missing at each required router, and the replay timeout relative to the
@@ -137,7 +137,7 @@ pass/fail verdict on the outage.
 | Failure | Known from this repository |
 |---|---|
 | Controller down or partitioned from the speaker | *source*: nothing expires, so blocks stay (today's behaviour is **keep**, with no bound on how long an obsolete one remains). A restarted controller converges by the reconcile loop (*test* `tests/reconcile.rs`) |
-| Speaker process restart (SIGTERM, SIGKILL) | Originated routes are **not preserved** (*test* `originated_routes_are_lost_and_the_instance_id_changes`, [`restart.rs`](crates/ironbgpd/tests/restart.rs)), so a block is missing until the controller replays. Since [#233] (PR #349), SIGTERM and SIGINT stop the speaker in a coordinated way: peers get a Cease and the kernel routes are withdrawn or retained as configured; an exit after losing a required task is still abrupt. See [the restart evidence](#restart-evidence) for what the router does meanwhile |
+| Speaker process restart (SIGTERM, SIGKILL) | Originated routes are **not restored** (*test* `originated_routes_are_lost_and_the_instance_id_changes`, [`restart.rs`](crates/ironbgpd/tests/restart.rs)), so a block is missing until the controller replays, unless the receiver retained it under Graceful Restart and the new OPEN sets the Forwarding State bit (opt-in: [ADR-027], [ADR-073]). Since [#233] (PR #349), SIGTERM and SIGINT stop the speaker in a coordinated way: peers get a Cease and the kernel routes are withdrawn or retained as configured; an exit after losing a required task is still abrupt. See [the restart evidence](#restart-evidence) for what the router does meanwhile |
 | Speaker host loss | Not tested. *RFC* [RFC 4724] §4.2: a receiver may not detect the termination and must treat the later connection as the old one's end. A peer that never saw the session close learns of it from the new connection or its Hold Timer; retention after a Hold Timer expiry needs the [RFC 8538] "N" bit, which `ironbgpd` sets when `graceful_restart_time > 0` (*source*, [`PERSISTENCE.md`](crates/ironbgpd/PERSISTENCE.md#what-it-costs)) |
 | Speaker internal fault | An outbound queue overflow resets that peer's session, and a table that overflows by itself has no bound on recovery, in builds before [PR #379] (merged 2026-12-03), which removes the reset ([#281]). A dead session task is detected, not recovered ([#223]) |
 | Router restart or crash | The router loses its own table. The speaker's session sits Idle for `idle_hold_time` (1 s default) and then dials and sends its table ([#108]); not measured end to end |
@@ -149,7 +149,7 @@ pass/fail verdict on the outage.
 At a receiver that follows [RFC 4724], whose §4.2 says that if the Forwarding State bit is
 not set in the re-established session's capability, the receiver "MUST immediately remove all the
 stale routes" for that family. [RFC 8538] §4 repeats this and does not change it. The first OPEN
-after a start has that bit clear, so Graceful Restart holds a block during the outage and then
+after a start has that bit clear by default ([ADR-027] and [ADR-073] are opt-in), so Graceful Restart holds a block during the outage and then
 removes it as the session returns, until the controller replays.
 
 | Receiver | Seen when the session returned | How |
@@ -162,7 +162,7 @@ removes it as the session returns, until the controller replays.
 downtime plus hold plus establishment is less than the `graceful_restart_time` the stopped
 process advertised (the re-establishment deadline, [RFC 4724] §4.2), and less than the router's
 own stale timer ([RFC 8538] §4.1) where that is shorter. They do not outlive the reconnect: the
-restarted process's OPEN has the Forwarding State bit clear, so a receiver following §4.2
+restarted process's OPEN has the Forwarding State bit clear (by default), so a receiver following §4.2
 removes them then (GoBGP, above, keeps them until End-of-RIB instead).
 
 ### The form
@@ -276,6 +276,11 @@ Parameter names above are the keys. The failure form is `failure_policy`.
 [ADR-062]: DECISIONS.md#adr-062--end-of-rib-waits-for-completereplay-the-replay-timeout-only-starts-the-sessions
 [ADR-065]: DECISIONS.md#adr-065--a-sessions-ttl-is-per-peer-ebgp-defaults-to-one-hop-gtsm-is-opt-in
 [ADR-020]: DECISIONS.md#adr-020--outbound-overflow-and-lock-holds-sequencing-after-pr-324
+[ADR-022]: DECISIONS.md#adr-022--whole-table-outbound-work-is-a-paced-walk-in-prefix-order-with-bounded-lock-holds
+[ADR-027]: DECISIONS.md#adr-027--opt-in-forwarding-state-bit-after-a-planned-restart
+[ADR-064]: DECISIONS.md#adr-064--a-management-batch-is-applied-in-bounded-holds-in-request-order-and-is-not-atomic
+[ADR-073]: DECISIONS.md#adr-073--opt-in-forwarding-state-bit-after-a-crash-on-the-evidence-of-a-durable-originated-route-store
+[ADR-082]: DECISIONS.md#adr-082--a-single-change-goes-ahead-of-the-later-changes-a-session-still-owes
 [#307]: https://github.com/dbrucknr/ironbgp/issues/307
 [#351]: https://github.com/dbrucknr/ironbgp/issues/351
 [PR #328]: https://github.com/dbrucknr/ironbgp/pull/328
