@@ -281,7 +281,9 @@ See `crates/ironbgpd/README.md`, "Checking a configuration", and ADR-015.
 
 ## Supervision and health
 
-`crates/ironbgpd/src/supervision/` classifies failures and watches every long-lived task.
+`crates/ironbgpd/src/supervision/` classifies failures and watches the long-lived tasks,
+except, so far, the per-session event forwarders, originated-store compaction and store
+confirmation (#532).
 
 ### Failure classes
 
