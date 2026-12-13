@@ -106,8 +106,13 @@ words) and confederation segments as 0 (RFC 5065 §5.3).
 
 **Rung 6: [MED](../glossary.md#med)**, lowest wins, but *only between routes
 from the same neighbouring AS* (§9.1.2.2 (c)). The neighbouring AS is the AS
-the route came from: `AsPath::neighboring_as`, the first AS of the first
-AS_SEQUENCE. A route with no MED counts as 0, the "lowest possible
+the route came from: the first AS of the AS_PATH, after any confederation
+segments (RFC 5065 §5.3 (2)). A route with no such AS came from inside our own
+AS, and its neighbouring AS is the local AS: an empty AS_PATH, one that
+begins with an AS_SET ("it is the local AS", §9.1.2.2 (c)), or one with only
+confederation segments (RFC 5065 §5.3 (1)). Those routes' MEDs are compared
+with each other (`fn neighbor_as` in `best_path.rs`; issue #70 fixed a
+version that never compared them). A route with no MED counts as 0, the "lowest possible
 MULTI_EXIT_DISC value" (RFC 4271 §9.1.2.2 (c)). MED is a hint from one
 neighbouring network about which of its entry points it prefers; comparing
 MEDs from two different networks would compare two unrelated scales.
@@ -133,8 +138,12 @@ The RFC goes from (e) straight to (f). The nearest standard, RFC 5004 §3, keeps
 the *currently selected* route instead, which is not always the oldest. Three
 consequences to know: two routes received in the same second tie here; a
 re-announcement builds a new route with a new timestamp, so "age" means "time
-since the last announcement"; and selection can depend on arrival timing. The
-open question is recorded in
+since the last announcement"; and selection can depend on arrival timing. One
+exception is settled: RFC 5004 §3 says its rule "SHOULD NOT be applied when
+both paths are from peers with an identical BGP identifier" (parallel sessions
+with one router), so when two routes still in the running share a BGP
+Identifier the rung is skipped for all of them, as rung 8 is for an unknown
+cost. The open question is recorded in
 [`TODO.md`](https://github.com/dbrucknr/ironbgp/blob/main/TODO.md) ("Step 9
 is not an RFC 4271 step").
 

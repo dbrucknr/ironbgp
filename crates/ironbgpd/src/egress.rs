@@ -6,12 +6,14 @@
 //! the peer-specific transforms and export policy, so it judges exactly what
 //! would go on the wire.
 //!
-//! Received routes that break these rules are already rejected on ingress, so
-//! what reaches here comes from a non-wire source (policy rewrites, injection).
+//! Received routes that break the blocking rules are already rejected on
+//! ingress, so a route they block comes from a non-wire source (policy
+//! rewrites, injection). The attribute filters ([`advertisable_aggregator`],
+//! [`advertisable_extended_communities`]) also apply to received routes.
 
 use std::net::IpAddr;
 
-use ironbgp_types::{Aggregator, AsPath, Asn, NextHop};
+use ironbgp_types::{Aggregator, AsPath, Asn, ExtendedCommunity, NextHop, PeerType};
 
 /// Why a route must not be advertised.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +91,41 @@ pub(crate) fn originated_next_hop(
 /// handles a malformed one by discarding the attribute, not the route.
 pub(crate) fn advertisable_aggregator(aggregator: Option<Aggregator>) -> Option<Aggregator> {
     aggregator.filter(|agg| agg.asn != Asn::ZERO)
+}
+
+/// The extended communities to advertise to a `peer_type` peer.
+///
+/// RFC 4360 §6: "If a route has a non-transitivity extended community, then
+/// before advertising the route across the Autonomous System boundary the
+/// community SHOULD be removed from the route. However, the community SHOULD
+/// NOT be removed when advertising the route across the BGP Confederation
+/// boundary." The T bit (0x40 of the type octet, RFC 4360 §2; RFC 7153 §5.1
+/// gives it the same meaning in every Type range) marks a non-transitive one.
+///
+/// Only an [`External`](PeerType::External) peer is across an AS boundary. A
+/// [`ConfedMember`](PeerType::ConfedMember) peer is in another Member-AS of
+/// our confederation, which is the confederation boundary the second sentence
+/// exempts; a peer outside the confederation is `External`, and to it the
+/// confederation is one AS (RFC 5065 §1.2), so the first sentence applies.
+///
+/// This runs when the wire attributes are built, after export policy, so it
+/// judges every community the peer would be sent, including any a policy or
+/// an originated route added. An empty result means the attribute is left
+/// off: RFC 7606 §7.14 makes an attribute whose length is not "a non-zero
+/// multiple of 8" malformed, and its receiver would withdraw the route.
+pub(crate) fn advertisable_extended_communities(
+    communities: &[ExtendedCommunity],
+    peer_type: PeerType,
+) -> Vec<ExtendedCommunity> {
+    if peer_type == PeerType::External {
+        communities
+            .iter()
+            .copied()
+            .filter(ExtendedCommunity::is_transitive)
+            .collect()
+    } else {
+        communities.to_vec()
+    }
 }
 
 #[cfg(test)]

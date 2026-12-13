@@ -5970,6 +5970,109 @@ write that entry again and wait for one more flush.
 
 ---
 
+## ADR-089 — The restarting speaker defers route selection, not only advertisement
+
+**Date:** 2026-12-13
+**Status:** Accepted. Supersedes the export-only scope of the RFC 4724 §4.1 deferral
+recorded in `RFC_AUDIT.md` (2026-08-04) and in the `selection_deferral_time`
+documentation.
+
+### Context
+
+RFC 4724 §4.1: the Restarting Speaker "MUST defer route selection for an address family
+until it either (a) receives the End-of-RIB marker from all its peers (excluding the ones
+with the "Restart State" bit set in the received capability and excluding the ones that do
+not advertise the graceful restart capability) or (b) the Selection_Deferral_Timer referred
+to below has expired. It is noted that prior to route selection, the speaker has no routes
+to advertise to its peers and no routes to update the forwarding state." And: "After the
+BGP speaker performs route selection, the forwarding state of the speaker MUST be updated
+and any previously marked stale information MUST be removed. The Adj-RIB-Out can then be
+advertised to its peers." RFC 8538 updates RFC 4724 only for the "N" bit, Hard Reset and
+the Receiving Speaker; it leaves this clause as it is.
+
+`selection_deferral_time` deferred advertisement only: the Loc-RIB and the FIB changed as
+each UPDATE arrived, after BIRD ("deferring export of routes to protocols until routing
+tables are refilled", `nest/proto.c`). The audit of 2026-12-12 (#544 F4) found this departs
+from the MUST: with a partial view, the daemon programs best paths that a peer's later
+UPDATE changes again, which is the churn the deferral exists to avoid (#546). The owner
+chose to comply.
+
+### Decision
+
+Each address family moves one way through three phases (`daemon/deferral.rs`, `Phase`):
+
+1. **Deferred** (from startup while `selection_deferral_time > 0`, until (a) or (b)).
+   An UPDATE changes the sender's Adj-RIB-In and nothing else: `apply_update` runs the
+   import against an empty stand-in Loc-RIB and blackhole book and discards their effects,
+   and records the prefixes as *pending*. A peer's route therefore reaches neither the
+   Loc-RIB, nor the FIB, nor another peer.
+   - *Locally originated routes* enter the Loc-RIB at once. They are the speaker's own
+     configuration, not a selection among peers, and the management API reports and
+     replays them (ADR-062). Their forwarding is held like everything else
+     (`program_fib_v4/_v6`, the one FIB choke point, holds every change of a family that is
+     not released, recording the prefix as pending), and advertisement waits as before.
+   - *Non-GR peers* are left out of the wait-set, as §4.1 says, but their routes are
+     deferred like any other peer's: the clause defers selection for the family, not per
+     peer.
+   - Soft reconfiguration (an import-policy change) does not select a deferred or pending
+     prefix; release does.
+2. **Selecting** (from release). The pending prefixes are selected in prefix order by a
+   paced walk (`step_selection`), at most 4096 prefixes or 2 ms per hold of the state lock
+   (ADR-022's bound for whole-table work), driven by an event-loop branch that is ready
+   while selection is owed. Selecting a prefix imports every peer's Adj-RIB-In route for
+   it, then programs the FIB with its final state, once. An UPDATE for a prefix still
+   pending selects that prefix first, then applies. Advertisement still waits.
+3. **Released** (nothing pending). Every established peer is sent the family's table and
+   its End-of-RIB, as before. The family never defers again.
+
+**Forwarding state.** ironbgpd preserves none across its own restart: with `fib_install`,
+startup removes the kernel routes it installed (#314 would retain them); without it, there
+is no FIB. So there is nothing marked stale for release to remove, and the F bit is
+unchanged. `forwarding_state_after_crash` and `forwarding_state_after_restart` require
+`fib_install = false`, where no FIB is programmed and no prefix is recorded as pending for
+forwarding; with them, deferral changes only when peers' routes enter the Loc-RIB, which
+the pilot (origination only, `selection_deferral_time = 0`) does not configure. If #314
+retains kernel routes, release must remove the retained routes that selection did not
+choose again; the place is the end of `Selecting`.
+
+**Bounds.** Memory: one `BTreeSet` entry per pending prefix. A prefix stays pending only
+while a route for it is held: an UPDATE that leaves a prefix with no route in any Adj-RIB-In
+or the Loc-RIB drops it at once (so withdrawals of routes never announced add nothing),
+and a sweep drops the rest (a peer gone, an originated route withdrawn) whenever the set
+exceeds twice the routes held plus 4096. The pending sets are therefore bounded by the
+Adj-RIBs-In (each bounded by its peer's `max_prefixes`) and the Loc-RIB; a sweep comes only
+after at least as many additions, so its cost per prefix added is bounded. The release
+never collects the effects of the whole table. Time: one hold
+selects at most 4096 prefixes and stops after 2 ms (checked every 64 prefixes), so a
+full table is selected in many short holds, with UPDATEs, timers and management calls
+served between them. Deferral adds no work while disabled (`selection_deferral_time = 0`):
+every family starts released.
+
+### Options considered
+
+- **Keep export-only deferral (BIRD).** Simpler, and no peer sees the difference, but the
+  FIB churns through partial best paths and the clause is a MUST. Rejected by the owner.
+- **Select the whole family in one hold at release.** A full table (~3 M prefixes) would
+  hold the state lock for seconds, stopping keepalives and the management API (ADR-022).
+- **Hold the Loc-RIB but not the FIB.** The Loc-RIB would not reflect the routes the
+  management API reports as received, and the FIB would still be programmed from partial
+  views; it meets neither half of the clause.
+
+### Consequences
+
+- A route received while deferred is visible as received (`prefixes_received`, the
+  Adj-RIB-In) but not as a best route until release.
+- With `fib_install` and deferral set, the gap after a restart in which learned routes are
+  not installed lasts until release (PERSISTENCE.md).
+- Tests: `daemon/deferred_selection_tests.rs` (End-of-RIB and timer release; negative
+  controls through the mutants `SelectionNotDeferred`, `ForwardingNotHeld` and
+  `SelectionInOneHold`; a peer lost, a withdrawal and a second restart during deferral;
+  a full-table release in bounded holds; and a property test against a model of
+  selection over the final Adj-RIBs-In). End to end: `tools/ironbgp-e2e/tests/
+  selection_deferral.rs` and `crates/ironbgpd/tests/gr_restart_gobgp.rs` (GoBGP).
+
+---
+
 ## ADR-090 — Egress origin validation is one global switch, applied after export policy
 
 **Date:** 2026-12-13

@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 4976010d05d2a5fb6be371737d1e18cb4abd0756e442afdef5012ee7623faec6 # shrinks to ecs = [[64, 0, 0, 0, 0, 0, 0, 0]], peer_type = External, four_byte = false
+cc 5001773fc0d5559aab5b281404703ca0faff51ed0a577a6bde5f28b72cdb5d49 # shrinks to ecs = [[64, 0, 0, 0, 0, 0, 0, 0]], peer_type = ConfedMember, four_byte = false
+cc 39bd35ef6433c6d35ded32c48ef0a45f8196409a10b9a64a57dc2913d5aea847 # shrinks to ecs = [[64, 0, 0, 0, 0, 0, 0, 0]], peer_type = External, four_byte = false

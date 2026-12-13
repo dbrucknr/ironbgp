@@ -202,9 +202,10 @@ restarts (`crates/ironbgpd/src/daemon/gr.rs` and `gr_rules.rs`):
   removes what is still stale.
 - Per peer, `stale_route_time` (default 180 s, `0` disables) bounds how long
   a route may stay stale, from the session loss that made it so.
-- As a restarting speaker ironbgpd can defer what it advertises until its
-  peers' End-of-RIB or `selection_deferral_time`, whichever comes first; it
-  defers only advertisement, not its own Loc-RIB or kernel updates.
+- As a restarting speaker ironbgpd can defer route selection until its
+  peers' End-of-RIB or `selection_deferral_time`, whichever comes first.
+  Routes received meanwhile wait in the Adj-RIB-In; the Loc-RIB, the kernel
+  and the peers are updated only at release (ADR-089).
 
 ### The settings
 
@@ -212,7 +213,7 @@ restarts (`crates/ironbgpd/src/daemon/gr.rs` and `gr_rules.rs`):
 |---|---|---|---|
 | `graceful_restart_time` | `[daemon]` | 0 | the Restart Time we advertise; 0 lists no family |
 | `restarting` | `[daemon]` | false | the R bit, for that many seconds after startup |
-| `selection_deferral_time` | `[daemon]` | 0 | how long to wait for peers' End-of-RIB before advertising |
+| `selection_deferral_time` | `[daemon]` | 0 | how long to wait for peers' End-of-RIB before selecting, installing and advertising |
 | `shutdown_mode` | `[daemon]` | `withdraw` | what a stop sends, above |
 | `replay_timeout` | `[daemon]` | 0 | hold sessions until `CompleteReplay` or this many seconds; End-of-RIB waits for `CompleteReplay` |
 | `forwarding_state_after_restart` | `[daemon]` | false | F = 1 on the first OPEN after a planned stop |
@@ -309,9 +310,17 @@ RFC 4724 §4.1 also has the restarting speaker defer route selection until it
 "either (a) receives the End-of-RIB marker from all its peers (excluding the
 ones with the "Restart State" bit set in the received capability and excluding
 the ones that do not advertise the graceful restart capability) or (b) the
-Selection_Deferral_Timer referred to below has expired." ironbgpd's
-`selection_deferral_time` defers advertisement only, a documented departure
-(the setting's documentation in `config.rs`).
+Selection_Deferral_Timer referred to below has expired." With
+`selection_deferral_time` set, ironbgpd does so (ADR-089, since #546; before,
+it deferred advertisement only). While a family is deferred, what peers send
+is kept in their Adj-RIBs-In and not selected, so nothing reaches the Loc-RIB,
+the kernel or another peer. Locally originated routes enter the Loc-RIB but
+are neither installed nor advertised. Non-GR peers are not waited for, but
+their routes are deferred like any other. At release the family is selected
+in bounded steps, the kernel follows each step, and then every peer is sent
+the table and End-of-RIB. ironbgpd preserves no forwarding state across its
+own restart (on Linux, startup removes the routes it installed), so there is
+nothing stale to remove at release.
 
 **The Receiving Speaker.** RFC 4724 §4.2 as amended by RFC 8538 §4.1 ("NEW"
 text): "When the Receiving Speaker detects termination of the TCP session for

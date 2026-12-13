@@ -1,6 +1,10 @@
 //! End-to-end tests for RFC 4724 §4.1 (Restarting-Speaker
 //! Selection_Deferral_Timer) over a complete, real BGP session path.
 //!
+//! Since #546 (ADR-089) the deferral covers route selection, as RFC 4724
+//! §4.1 says, not only advertisement: each test checks that the route is
+//! received but not selected, then selected and advertised at release.
+//!
 //! Closes the gap identified in review of PR #50: the existing unit-level
 //! coverage (`crates/ironbgpd/src/daemon/mod.rs`'s `selection_deferral_tests`)
 //! operates directly on `DaemonState`, bypassing TOML config parsing, real
@@ -12,18 +16,29 @@
 
 use std::time::Duration;
 
+use ironbgp_client::DaemonClient as _;
 use ironbgp_e2e::{
     SELECTION_DEFERRAL_TEST_PREFIX, SelectionDeferralHarness, TwoSourceSelectionDeferralHarness,
-    wait_for_gobgp_rib_entry, wait_for_route,
+    wait_for_gobgp_rib_entry, wait_for_received, wait_for_route,
 };
 
-/// RFC 4724 §4.1: a route learned from a GR-capable peer that never sends
-/// its End-of-RIB marker must still reach ironbgpd's own Loc-RIB
-/// immediately (deferral is scoped to *outbound advertisement only* — see
-/// `selection_deferral_time`'s doc comment), but must NOT be advertised to
-/// another peer (the "observer") until the Selection_Deferral_Timer expires
-/// — at which point it is force-released and flushed, and the observer
-/// receives it.
+/// Whether ironbgpd's Loc-RIB has selected the test prefix.
+async fn selected(client: &mut ironbgp_client::IronbgpClient) -> bool {
+    matches!(
+        client.get_best_route(SELECTION_DEFERRAL_TEST_PREFIX).await,
+        Ok(Some(_))
+    )
+}
+
+/// RFC 4724 §4.1: the restarting speaker "MUST defer route selection for an
+/// address family until it either (a) receives the End-of-RIB marker from all
+/// its peers [...] or (b) the Selection_Deferral_Timer [...] has expired", and
+/// "prior to route selection, the speaker has no routes to advertise to its
+/// peers and no routes to update the forwarding state" (ADR-089). A route
+/// from a GR-capable peer that never sends its End-of-RIB is received (it is
+/// in the peer's Adj-RIB-In) but neither selected into ironbgpd's Loc-RIB nor
+/// advertised to another peer (the "observer") until the timer expires; then
+/// it is both.
 #[tokio::test]
 async fn route_withheld_from_observer_until_deferral_timer_expires() {
     // The Selection_Deferral_Timer deadline is `daemon_start + DEFERRAL_SECS`
@@ -44,15 +59,17 @@ async fn route_withheld_from_observer_until_deferral_timer_expires() {
     const DEFERRAL_SECS: u16 = 20;
     let mut h = SelectionDeferralHarness::new("withhold-eor", DEFERRAL_SECS).await;
 
-    // Loc-RIB is unaffected by deferral — the route must appear promptly
-    // regardless of the withheld EOR.
-    wait_for_route(
-        &mut h.client,
-        SELECTION_DEFERRAL_TEST_PREFIX,
-        Duration::from_secs(15),
-    )
-    .await
-    .expect("route did not appear in ironbgpd's own Loc-RIB within 15 s");
+    // The route has been received: it is in the source's Adj-RIB-In.
+    wait_for_received(&mut h.client, h.source_addr, 1, Duration::from_secs(15))
+        .await
+        .expect("the source's route did not reach its Adj-RIB-In within 15 s");
+
+    // But not selected: the Loc-RIB is left as it was.
+    assert!(
+        !selected(&mut h.client).await,
+        "RFC 4724 §4.1: the route must not be selected before the \
+         Selection_Deferral_Timer expires (the source never sent End-of-RIB)"
+    );
 
     // The observer must NOT have received it yet — deferral is still active,
     // well before DEFERRAL_SECS has elapsed since the harness itself took a
@@ -77,6 +94,13 @@ async fn route_withheld_from_observer_until_deferral_timer_expires() {
         "RFC 4724 §4.1: the observer must receive the deferred route once the \
          Selection_Deferral_Timer expires",
     );
+    wait_for_route(
+        &mut h.client,
+        SELECTION_DEFERRAL_TEST_PREFIX,
+        Duration::from_secs(15),
+    )
+    .await
+    .expect("RFC 4724 §4.1: the route must be selected once the timer expires");
 }
 
 /// RFC 4724 §4.1's wait-set-satisfied release path (distinct from the
@@ -115,13 +139,13 @@ async fn restart_time_zero_peer_blocks_release_until_its_own_eor_arrives() {
     const DEFERRAL_SECS: u16 = 120;
     let mut h = SelectionDeferralHarness::new("restart-time-zero-delayed-eor", DEFERRAL_SECS).await;
 
-    wait_for_route(
-        &mut h.client,
-        SELECTION_DEFERRAL_TEST_PREFIX,
-        Duration::from_secs(15),
-    )
-    .await
-    .expect("route did not appear in ironbgpd's own Loc-RIB within 15 s");
+    wait_for_received(&mut h.client, h.source_addr, 1, Duration::from_secs(15))
+        .await
+        .expect("the source's route did not reach its Adj-RIB-In within 15 s");
+    assert!(
+        !selected(&mut h.client).await,
+        "RFC 4724 §4.1: nothing is selected before the source's End-of-RIB"
+    );
 
     // The observer must not have the route yet — if ironbgpd wrongly
     // excluded a restart_time=0 peer from the wait-set entirely (the exact
@@ -154,6 +178,13 @@ async fn restart_time_zero_peer_blocks_release_until_its_own_eor_arrives() {
          once its own EOR arrives, well before the (deliberately much longer) \
          Selection_Deferral_Timer would have expired on its own",
     );
+    wait_for_route(
+        &mut h.client,
+        SELECTION_DEFERRAL_TEST_PREFIX,
+        Duration::from_secs(15),
+    )
+    .await
+    .expect("RFC 4724 §4.1: the route must be selected once the End-of-RIB arrives");
 }
 
 /// RFC 4724 §4.1: the wait-set is evaluated over the *full configured peer
@@ -176,15 +207,20 @@ async fn fast_eor_from_one_source_does_not_release_wait_set_for_the_other() {
         TwoSourceSelectionDeferralHarness::new("eor-immediately", "withhold-eor", DEFERRAL_SECS)
             .await;
 
-    // source_b's route reaching Loc-RIB confirms both sessions are up and
-    // source_b has announced — Loc-RIB is unaffected by deferral either way.
-    wait_for_route(
+    // source_b's route in its Adj-RIB-In confirms both sessions are up and
+    // source_b has announced. It is not selected while deferred (ADR-089).
+    wait_for_received(
         &mut h.client,
-        SELECTION_DEFERRAL_TEST_PREFIX,
+        h.source_second_addr,
+        1,
         Duration::from_secs(15),
     )
     .await
-    .expect("route did not appear in ironbgpd's own Loc-RIB within 15 s");
+    .expect("source_b's route did not reach its Adj-RIB-In within 15 s");
+    assert!(
+        !selected(&mut h.client).await,
+        "RFC 4724 §4.1: source_a's End-of-RIB alone must not release selection"
+    );
 
     // By this point source_a's EOR (sent immediately on handshake) has
     // certainly already arrived. If ironbgpd's wait-set incorrectly
@@ -213,4 +249,11 @@ async fn fast_eor_from_one_source_does_not_release_wait_set_for_the_other() {
         "RFC 4724 §4.1: the observer must eventually receive the route once the \
          Selection_Deferral_Timer expires, since source_b never sends its EOR",
     );
+    wait_for_route(
+        &mut h.client,
+        SELECTION_DEFERRAL_TEST_PREFIX,
+        Duration::from_secs(15),
+    )
+    .await
+    .expect("RFC 4724 §4.1: the route must be selected once the timer expires");
 }

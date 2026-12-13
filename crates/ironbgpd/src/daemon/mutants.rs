@@ -172,6 +172,21 @@ pub(crate) enum Mutant {
     /// A removed peer's Adj-RIB gauge handles are kept (#522): a peer added
     /// again writes through the handles of the peer it replaced.
     RibGaugesKeptOnRemoval,
+    /// RFC 4724 §4.1 deferral holds back advertisement only, as before #546:
+    /// a deferred family's routes are selected into the Loc-RIB as they
+    /// arrive.
+    SelectionNotDeferred,
+    /// A deferred family's changes reach the FIB at once, as before #546.
+    ForwardingNotHeld,
+    /// A released family's pending prefixes are all selected in its first
+    /// hold.
+    SelectionInOneHold,
+    /// A deferred family's pending set keeps every prefix ever named, even
+    /// those nothing holds any more.
+    PendingNotPruned,
+    /// The sweep that keeps a deferred family's pending set within twice the
+    /// routes held never runs.
+    PendingNotSwept,
     /// `reject_invalid_on_export` installs no export term: egress origin
     /// validation is configured but never applied (RFC 8893).
     NoEgressRovTerm,

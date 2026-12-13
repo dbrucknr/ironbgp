@@ -205,6 +205,9 @@ mod gr_notification_tests;
 // Issue #181: still-stale routes on a consecutive restart.
 #[cfg(test)]
 mod gr_consecutive_restart_tests;
+// Issue #546: the restarting speaker defers selection, not only export.
+#[cfg(test)]
+mod deferred_selection_tests;
 // Issue #171: nothing from a session the daemon is ending changes state.
 #[cfg(test)]
 mod closing_session_tests;
@@ -293,7 +296,7 @@ use event_loop::forward_events;
 use fib::changed_nlris;
 use import::{
     ImportPipeline, ImportTally, RibEffects, import_announcement, import_ineligible,
-    reapply_import_policy, retire_routes, withdraw_route,
+    reapply_import_policy_except, retire_routes, withdraw_route,
 };
 use ingress::{Disposition, IngressDrop, IngressGate, ReflectionLoop, treat_as_withdraw};
 use max_prefix_cease::max_prefix_cease;
