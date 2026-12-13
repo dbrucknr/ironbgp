@@ -5841,9 +5841,14 @@ the pilot (origination only, `selection_deferral_time = 0`) does not configure. 
 retains kernel routes, release must remove the retained routes that selection did not
 choose again; the place is the end of `Selecting`.
 
-**Bounds.** Memory: the pending sets hold at most the union of the Adj-RIBs-In prefixes
-(each bounded by its peer's `max_prefixes`) and the originated prefixes, one `BTreeSet`
-entry each; the release never collects the effects of the whole table. Time: one hold
+**Bounds.** Memory: one `BTreeSet` entry per pending prefix. A prefix stays pending only
+while a route for it is held: an UPDATE that leaves a prefix with no route in any Adj-RIB-In
+or the Loc-RIB drops it at once (so withdrawals of routes never announced add nothing),
+and a sweep drops the rest (a peer gone, an originated route withdrawn) whenever the set
+exceeds twice the routes held plus 4096. The pending sets are therefore bounded by the
+Adj-RIBs-In (each bounded by its peer's `max_prefixes`) and the Loc-RIB; a sweep comes only
+after at least as many additions, so its cost per prefix added is bounded. The release
+never collects the effects of the whole table. Time: one hold
 selects at most 4096 prefixes and stops after 2 ms (checked every 64 prefixes), so a
 full table is selected in many short holds, with UPDATEs, timers and management calls
 served between them. Deferral adds no work while disabled (`selection_deferral_time = 0`):

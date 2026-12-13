@@ -93,6 +93,7 @@ impl DaemonState {
             return;
         }
         let effects = self.selection_deferral.hold_fib_v4(effects);
+        self.bound_pending_selection();
         if let Some(fm) = &self.fib_manager {
             program_effects(
                 effects,
@@ -120,6 +121,7 @@ impl DaemonState {
             return;
         }
         let effects = self.selection_deferral.hold_fib_v6(effects);
+        self.bound_pending_selection();
         if let Some(fm) = &self.fib_manager {
             program_effects(
                 effects,

@@ -14,6 +14,11 @@ pub(crate) const SELECTION_STEP_PREFIXES: usize = 4096;
 /// for whole-table work.
 pub(crate) const SELECTION_STEP_TIME: Duration = Duration::from_millis(2);
 
+/// How many pending prefixes beyond twice the routes held may accumulate
+/// before [`DaemonState::bound_pending_selection`] sweeps out those with
+/// nothing left to select.
+pub(crate) const PENDING_SLACK: usize = 4096;
+
 /// The RFC 4724 §4.1 Restarting-Speaker deferral of route selection,
 /// independently per address family (ADR-088, which supersedes the
 /// export-only design this type had before #546).
@@ -53,9 +58,13 @@ pub(crate) struct SelectionDeferral {
     v6: Phase,
     /// The IPv4 prefixes whose selection is still owed: every prefix a peer
     /// announced or withdrew while the family was deferred, and every
-    /// locally originated prefix whose forwarding was held back. Bounded by
-    /// the prefixes of the Adj-RIBs-In (each bounded by its peer's
-    /// `max_prefixes`) and of the originated table. Empty once released.
+    /// locally originated prefix whose forwarding was held back, as long as
+    /// a route for it is still held. A prefix an UPDATE leaves with no route
+    /// held is dropped at once; others (a peer gone, an originated route
+    /// withdrawn) are swept once the set exceeds twice the routes held plus
+    /// [`PENDING_SLACK`] ([`DaemonState::bound_pending_selection`]). So it is
+    /// bounded by the Adj-RIBs-In (each bounded by its peer's
+    /// `max_prefixes`) and the Loc-RIB. Empty once released.
     pending_v4: BTreeSet<Nlri<Ipv4Addr>>,
     /// IPv6 counterpart of `pending_v4`.
     pending_v6: BTreeSet<Nlri<Ipv6Addr>>,
@@ -372,6 +381,35 @@ impl SelectionDeferral {
         hold_fib(self.v4, &mut self.pending_v4, effects)
     }
 
+    /// Drops the IPv4 prefixes for which `needed` is false from the pending
+    /// set. Only while deferred.
+    fn retain_v4(&mut self, needed: impl Fn(&Nlri<Ipv4Addr>) -> bool) {
+        if self.v4 == Phase::Deferred {
+            self.pending_v4.retain(|n| needed(n));
+        }
+    }
+
+    /// IPv6 counterpart of [`retain_v4`](Self::retain_v4).
+    fn retain_v6(&mut self, needed: impl Fn(&Nlri<Ipv6Addr>) -> bool) {
+        if self.v6 == Phase::Deferred {
+            self.pending_v6.retain(|n| needed(n));
+        }
+    }
+
+    /// Takes `nlri` out of the IPv4 pending set while deferred.
+    fn forget_v4(&mut self, nlri: &Nlri<Ipv4Addr>) {
+        if self.v4 == Phase::Deferred {
+            self.pending_v4.remove(nlri);
+        }
+    }
+
+    /// IPv6 counterpart of [`forget_v4`](Self::forget_v4).
+    fn forget_v6(&mut self, nlri: &Nlri<Ipv6Addr>) {
+        if self.v6 == Phase::Deferred {
+            self.pending_v6.remove(nlri);
+        }
+    }
+
     /// IPv6 counterpart of [`hold_fib_v4`](Self::hold_fib_v4).
     pub(crate) fn hold_fib_v6(&mut self, effects: RibEffects<Ipv6Addr>) -> RibEffects<Ipv6Addr> {
         hold_fib(self.v6, &mut self.pending_v6, effects)
@@ -396,6 +434,15 @@ impl SelectionDeferral {
 }
 
 /// [`SelectionDeferral::hold_fib_v4`] for either family.
+/// See [`DaemonState::selection_needed_v4`].
+fn selection_needed<A: ironbgp_types::IpAddress + Ord>(
+    loc_rib: &LocRib<A>,
+    adj_ribs_in: &HashMap<IpAddr, AdjRibIn<A>>,
+    nlri: &Nlri<A>,
+) -> bool {
+    loc_rib.best(nlri).is_some() || adj_ribs_in.values().any(|adj| adj.get(nlri).is_some())
+}
+
 fn hold_fib<A: ironbgp_types::IpAddress + Ord>(
     phase: Phase,
     pending: &mut BTreeSet<Nlri<A>>,
@@ -531,6 +578,87 @@ impl DaemonState {
             );
         }
         self.step_selection();
+    }
+
+    /// Whether selecting `nlri` at release could change anything: a peer's
+    /// Adj-RIB-In holds a route for it, or the Loc-RIB does (an originated
+    /// route). Otherwise selection would find nothing, and the FIB, which
+    /// nothing was given while deferred, has nothing for it either.
+    fn selection_needed_v4(&self, nlri: &Nlri<Ipv4Addr>) -> bool {
+        selection_needed(&self.rib.loc_rib, &self.adj_ribs_in, nlri)
+    }
+
+    /// IPv6 counterpart of [`selection_needed_v4`](Self::selection_needed_v4).
+    fn selection_needed_v6(&self, nlri: &Nlri<Ipv6Addr>) -> bool {
+        selection_needed(&self.rib.loc_rib_v6, &self.adj_ribs_in_v6, nlri)
+    }
+
+    /// After an UPDATE recorded its prefixes as pending: drops those that
+    /// nothing holds any more (a withdrawal of a route never announced, or of
+    /// the last route for the prefix), then [`bound_pending_selection`].
+    ///
+    /// [`bound_pending_selection`]: Self::bound_pending_selection
+    pub(super) fn prune_deferred_selection(
+        &mut self,
+        nlris: &[Nlri<Ipv4Addr>],
+        nlris_v6: &[Nlri<Ipv6Addr>],
+    ) {
+        #[cfg(test)]
+        if super::mutants::active(super::mutants::Mutant::PendingNotPruned) {
+            self.bound_pending_selection();
+            return;
+        }
+        if self.selection_deferral.v4_phase() == Phase::Deferred {
+            for nlri in nlris {
+                if !self.selection_needed_v4(nlri) {
+                    self.selection_deferral.forget_v4(nlri);
+                }
+            }
+        }
+        if self.selection_deferral.v6_phase() == Phase::Deferred {
+            for nlri in nlris_v6 {
+                if !self.selection_needed_v6(nlri) {
+                    self.selection_deferral.forget_v6(nlri);
+                }
+            }
+        }
+        self.bound_pending_selection();
+    }
+
+    /// Keeps each deferred family's pending set within twice the routes still
+    /// held for it, plus [`PENDING_SLACK`]: past that, sweeps out the prefixes
+    /// with nothing left to select (whose peer went, or whose originated route
+    /// was withdrawn). A sweep costs one look per peer per pending prefix and
+    /// comes only after at least as many prefixes were added, so the work per
+    /// prefix added is bounded. Called wherever the pending set grows.
+    pub(super) fn bound_pending_selection(&mut self) {
+        #[cfg(test)]
+        if super::mutants::active(super::mutants::Mutant::PendingNotSwept) {
+            return;
+        }
+        let (pending_v4, pending_v6) = self.selection_deferral.pending_len();
+        if self.selection_deferral.v4_phase() == Phase::Deferred {
+            let held = self.rib.loc_rib.len()
+                + self.adj_ribs_in.values().map(AdjRibIn::len).sum::<usize>();
+            if pending_v4 > 2 * held + PENDING_SLACK {
+                let (loc_rib, adj) = (&self.rib.loc_rib, &self.adj_ribs_in);
+                self.selection_deferral
+                    .retain_v4(|n| selection_needed(loc_rib, adj, n));
+            }
+        }
+        if self.selection_deferral.v6_phase() == Phase::Deferred {
+            let held = self.rib.loc_rib_v6.len()
+                + self
+                    .adj_ribs_in_v6
+                    .values()
+                    .map(AdjRibIn::len)
+                    .sum::<usize>();
+            if pending_v6 > 2 * held + PENDING_SLACK {
+                let (loc_rib, adj) = (&self.rib.loc_rib_v6, &self.adj_ribs_in_v6);
+                self.selection_deferral
+                    .retain_v6(|n| selection_needed(loc_rib, adj, n));
+            }
+        }
     }
 
     /// Whether a released family still has prefixes to select: the event

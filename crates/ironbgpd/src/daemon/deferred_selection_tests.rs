@@ -49,7 +49,7 @@ use proptest::prelude::*;
 use tokio::sync::mpsc;
 
 use super::DaemonState;
-use super::deferral::{Phase, SELECTION_STEP_PREFIXES, SelectionDeferral};
+use super::deferral::{PENDING_SLACK, Phase, SELECTION_STEP_PREFIXES, SelectionDeferral};
 use super::mutants::{Mutant, activate};
 use super::tests::{RecordingFib, make_state, with_recording_fib};
 
@@ -690,6 +690,114 @@ fn negative_control_the_bounded_release_check_fails_when_it_all_runs_in_one_hold
     let _on = activate(Mutant::SelectionInOneHold);
     let err = check_bounded_release().unwrap_err();
     assert!(err.contains("first hold programmed"), "{err}");
+}
+
+// ── The pending set stays within what is held ────────────────────────────────
+
+/// UPDATEs from `peer` naming `prefixes` 500 at a time, announced or withdrawn.
+fn in_chunks(
+    state: &mut DaemonState,
+    peer: Ipv4Addr,
+    asn: u32,
+    prefixes: &[Nlri<Ipv4Addr>],
+    withdraw: bool,
+) {
+    for chunk in prefixes.chunks(500) {
+        let msg = if withdraw {
+            UpdateMessage {
+                withdrawn: chunk.to_vec(),
+                attributes: vec![],
+                announced: vec![],
+            }
+        } else {
+            UpdateMessage {
+                withdrawn: vec![],
+                attributes: announce(asn, "10.0.0.0/24", 1).attributes,
+                announced: chunk.to_vec(),
+            }
+        };
+        state.on_route_update(ip(peer), msg);
+    }
+}
+
+fn pending_v4(state: &DaemonState) -> usize {
+    state.selection_deferral.pending_len().0
+}
+
+/// Codex review of #562: the pending set must be bounded by the routes held
+/// (each Adj-RIB-In bounded by `max_prefixes`), not by every prefix a peer
+/// has ever named. Withdrawals of routes never announced, routes announced
+/// and withdrawn, and the routes of a peer that went, leave nothing pending
+/// once the next UPDATE comes (beyond `2 × held + PENDING_SLACK` for the
+/// last); and what is left is what release has to select.
+fn check_pending_stays_within_what_is_held() -> Result<(), String> {
+    let (mut state, mut rx, fib) = restarted();
+    let _ = sent(&mut state, &mut rx, PEER_B);
+    let n = u32::try_from(PENDING_SLACK).unwrap() + 2000;
+    let prefixes = many(n);
+
+    // Withdrawals of routes B never announced.
+    in_chunks(&mut state, PEER_B, AS_B, &prefixes, true);
+    if pending_v4(&state) != 0 {
+        return Err(format!(
+            "{} pending after bare withdrawals",
+            pending_v4(&state)
+        ));
+    }
+    // Announced, then withdrawn.
+    in_chunks(&mut state, PEER_B, AS_B, &prefixes, false);
+    if pending_v4(&state) != n as usize {
+        return Err(format!(
+            "{} pending after {n} announcements",
+            pending_v4(&state)
+        ));
+    }
+    in_chunks(&mut state, PEER_B, AS_B, &prefixes, true);
+    if pending_v4(&state) != 0 {
+        return Err(format!(
+            "{} pending after their withdrawal",
+            pending_v4(&state)
+        ));
+    }
+    // Announced, then the peer goes (B is not Graceful Restart capable, so
+    // nothing is retained). The next UPDATE that adds a pending prefix finds
+    // more pending than `2 × held + PENDING_SLACK`, and sweeps.
+    in_chunks(&mut state, PEER_B, AS_B, &prefixes, false);
+    state.on_terminated(ip(PEER_B), TerminationReason::OperatorStop, false);
+    state.on_route_update(ip(PEER_C), announce(AS_C, "198.51.100.0/24", 1));
+    if pending_v4(&state) != 1 {
+        return Err(format!("{} pending after B went", pending_v4(&state)));
+    }
+
+    // B, configured but not established, keeps the wait-set open: the timer
+    // releases.
+    release_by_timer(&mut state);
+    finish(&mut state);
+    let table = fib_table(&fib);
+    let expected = BTreeMap::from([(p4("198.51.100.0/24"), Some(AS_C))]);
+    if table != expected {
+        return Err(format!("FIB after release: {table:?}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn the_pending_set_stays_within_the_routes_held() {
+    check_pending_stays_within_what_is_held().unwrap();
+}
+
+#[test]
+fn negative_control_the_pending_check_fails_when_nothing_is_pruned() {
+    let _on = activate(Mutant::PendingNotPruned);
+    let err = check_pending_stays_within_what_is_held().unwrap_err();
+    assert!(err.contains("pending after bare withdrawals"), "{err}");
+}
+
+#[test]
+fn negative_control_the_pending_check_fails_without_the_sweep() {
+    let _on = activate(Mutant::PendingNotSwept);
+    let err = check_pending_stays_within_what_is_held().unwrap_err();
+    assert!(err.contains("pending after B went"), "{err}");
 }
 
 /// The event loop's selection arm takes the release to the end by itself.

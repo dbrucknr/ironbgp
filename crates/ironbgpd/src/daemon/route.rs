@@ -454,6 +454,11 @@ impl DaemonState {
         }
 
         let notification = result.notification;
+        // What this UPDATE withdrew may leave a pending prefix with nothing to
+        // select: keep the pending set within what is held (ADR-088).
+        if defer_v4 || defer_v6 {
+            self.prune_deferred_selection(&affected, &affected_v6);
+        }
 
         // RFC 4271 §9.2: "All newly installed routes and all newly unfeasible
         // routes for which there is no replacement route SHALL be advertised",

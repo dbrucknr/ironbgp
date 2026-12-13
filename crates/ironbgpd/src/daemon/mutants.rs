@@ -172,6 +172,12 @@ pub(crate) enum Mutant {
     /// A released family's pending prefixes are all selected in its first
     /// hold.
     SelectionInOneHold,
+    /// A deferred family's pending set keeps every prefix ever named, even
+    /// those nothing holds any more.
+    PendingNotPruned,
+    /// The sweep that keeps a deferred family's pending set within twice the
+    /// routes held never runs.
+    PendingNotSwept,
 }
 
 thread_local! {
