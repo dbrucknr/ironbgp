@@ -2278,6 +2278,12 @@ incumbent, and a better higher-priority path displacing it. Record the
 chosen default in DECISIONS.md; documenting the current rule does not
 accept the deviation.
 
+The identical-identifier exception is in place (2026-12-13, #544 F2): the
+age step is skipped for the whole set when two routes still under
+consideration after (e) come from peers with the same BGP Identifier
+(parallel sessions), so (f)–(g) decide them as RFC 4271 requires. The rest of
+this item stays open in #73.
+
 Tested via `test_on_fib_change_withdraws_when_next_hop_goes_down`,
 `test_on_fib_change_reannounces_when_next_hop_recovers`, and
 `test_on_fib_change_noop_when_nothing_changes` in `daemon.rs`.
