@@ -5,7 +5,7 @@ use std::{
 };
 
 use ipnetx::interfaces::IpAddress;
-use ironbgp_types::{Asn, LocalPref, PeerType};
+use ironbgp_types::{AsPath, AsPathSegment, Asn, LocalPref, PeerType};
 
 use crate::{
     oracle::{AlwaysReachable, NextHopOracle},
@@ -31,10 +31,10 @@ use crate::{
 /// | 2 | `LOCAL_PREF` as the degree of preference | higher (missing → 100) | RFC 4271 §9.1.1, §9.1.2 |
 /// | 4 | AS path length | shorter | RFC 4271 §9.1.2.2 (a) |
 /// | 5 | `ORIGIN` | lower (`IGP=0` best) | RFC 4271 §9.1.2.2 (b) |
-/// | 6 | `MED` (same neighboring AS only) | lower (missing → `0`) | RFC 4271 §9.1.2.2 (c) |
+/// | 6 | `MED` (same neighboring AS only; an empty path, one beginning with an `AS_SET` or a confederation-only one is from the local AS) | lower (missing → `0`) | RFC 4271 §9.1.2.2 (c); RFC 5065 §5.3 |
 /// | 3/7 | Source type | `Local` > `External` > `Internal` = `ConfedMember` | eBGP over iBGP: RFC 4271 §9.1.2.2 (d); confederation members as iBGP: RFC 5065 §5.3; locally originated first: local policy, not an RFC step |
 /// | 8 | IGP cost to `NEXT_HOP` (only with an oracle) | lower | RFC 4271 §9.1.2.2 (e) |
-/// | 9 | Route age (eBGP only) | older | **None.** RFC 4271 has no age step between (e) and (f). RFC 5004 §3 is the nearest standard and differs: it keeps the *current* best of two external paths, and not for confederation peers or peers with the same BGP Identifier. See `TODO.md`. |
+/// | 9 | Route age (eBGP only; skipped for the whole set when two routes still under consideration come from peers with the same BGP Identifier) | older | **None.** RFC 4271 has no age step between (e) and (f). RFC 5004 §3 is the nearest standard and differs: it keeps the *current* best of two external paths, and not for confederation peers or peers with the same BGP Identifier. See `TODO.md` and issue #73. |
 /// | 10 | BGP Identifier; `ORIGINATOR_ID` replaces it on reflected routes; unknown ranks last | lower | RFC 4271 §9.1.2.2 (f); RFC 4456 §9 |
 /// | 10a | `CLUSTER_LIST` length (absent → 0) | shorter | RFC 4456 §9, "between Steps f) and g)" |
 /// | 11 | Peer IP address, final tie-breaker | lower | RFC 4271 §9.1.2.2 (g) |
@@ -202,9 +202,10 @@ pub fn select_best_among<'a, A: IpAddress>(
     // applies MED is non-transitive for 3+ routes across multiple ASes, producing
     // unspecified results. The correct algorithm:
     //
-    //   1. Group routes by neighboring AS (first AS in the path).
+    //   1. Group routes by neighboring AS ([`neighbor_as`]: the first AS in
+    //      the path, or the local AS for an empty or confederation-only path).
     //   2. Select the best within each group — prefer() applies MED because all
-    //      routes in a group share the same neighboring_as().
+    //      routes in a group share the same neighbor_as().
     //   3. Compare group winners — prefer() skips MED because winners come from
     //      different ASes, guaranteeing a total order for the final comparison.
     //
@@ -216,13 +217,23 @@ pub fn select_best_among<'a, A: IpAddress>(
     // involve an unknown cost makes the comparison cyclic (A < B < C < A),
     // and the winner would depend on candidate order. A route eliminated
     // earlier does not count.
-    let use_cost = contenders(&reachable)
-        .iter()
-        .all(|c| c.igp_metric.is_some());
-    let mut groups: HashMap<Option<Asn>, Vec<Candidate<'_, A>>> = HashMap::new();
+    //
+    // The age step (step 9, local policy) is decided for the whole set the
+    // same way, from the routes still under consideration after (e). RFC 5004
+    // §3 says its stability rule "SHOULD NOT be applied when both paths are
+    // from peers with an identical BGP identifier"; skipping it only for such
+    // pairs is cyclic as well (A older than C older than B, B before A on
+    // address), so it is skipped for all of them (issue #73).
+    let survivors = contenders(&reachable);
+    let use_cost = survivors.iter().all(|c| c.igp_metric.is_some());
+    let steps = SetSteps {
+        use_cost,
+        use_age: age_applies(&survivors, use_cost),
+    };
+    let mut groups: HashMap<NeighborAs, Vec<Candidate<'_, A>>> = HashMap::new();
     for c in reachable {
         groups
-            .entry(c.route.as_path.neighboring_as())
+            .entry(neighbor_as(&c.route.as_path))
             .or_default()
             .push(c);
     }
@@ -232,14 +243,107 @@ pub fn select_best_among<'a, A: IpAddress>(
         .filter_map(|group| {
             group
                 .into_iter()
-                .max_by(|a, b| prefer_candidates(a, b, use_cost))
+                .max_by(|a, b| prefer_candidates(a, b, steps))
         })
         .collect();
 
     group_winners
         .into_iter()
-        .max_by(|a, b| prefer_candidates(a, b, use_cost))
+        .max_by(|a, b| prefer_candidates(a, b, steps))
         .map(|c| (*c.peer, c.route))
+}
+
+/// Which of the decision steps that RFC 4271 §9.1.2.2 decides for the whole
+/// set of routes still under consideration apply to this selection. With
+/// both fixed, the pairwise comparison is a total order.
+#[derive(Debug, Clone, Copy)]
+struct SetSteps {
+    /// Step 8, (e): every route still under consideration has an IGP cost.
+    use_cost: bool,
+    /// Step 9, the local age rule: no two eBGP routes still under
+    /// consideration come from peers with the same BGP Identifier.
+    use_age: bool,
+}
+
+/// The neighboring AS of a route for RFC 4271 §9.1.2.2 (c), which compares
+/// `MULTI_EXIT_DISC` only between routes from the same one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum NeighborAs {
+    /// This speaker's own AS.
+    Local,
+    /// The AS a route was learned from.
+    Remote(Asn),
+}
+
+/// `path`'s neighboring AS for the MED comparison, `neighborAS(n)` in RFC
+/// 4271 §9.1.2.2 (c):
+///
+/// - The leftmost AS of the first segment that is not a confederation
+///   segment, if that segment is an `AS_SEQUENCE` (RFC 5065 §5.3 (2)).
+/// - Otherwise the local AS. RFC 4271: "If the route is learned via IBGP,
+///   and the other IBGP speaker either (a) originated the route, or (b)
+///   created the route by aggregation and the `AS_PATH` attribute of the
+///   aggregate route is either empty or begins with an `AS_SET`, it is the
+///   local AS." RFC 5065 §5.3 (1): "If the `AS_PATH` is internal to the
+///   local confederation (i.e., there are only `AS_CONFED_*` segments),
+///   consider the neighbor AS to be the local AS." A locally originated
+///   route with an empty path is from the local AS too.
+///
+/// A route whose path contains the local AS is an AS loop, excluded before
+/// selection (RFC 4271 §9.1.2; the daemon's ingress gate), so `Local` never
+/// has to equal `Remote(local AS)`. An eBGP peer prepends its own AS as an
+/// `AS_SEQUENCE` (RFC 4271 §5.1.2), so an eBGP path that begins with an
+/// `AS_SET` is not well formed; the daemon drops every path holding one.
+///
+/// [`AsPath::neighboring_as`] is the structural lookup ("first AS of the
+/// first sequence") and is unchanged: it returns `None` for these paths, and
+/// searches past a leading `AS_SET`.
+fn neighbor_as(path: &AsPath) -> NeighborAs {
+    match path
+        .segments()
+        .iter()
+        .find(|seg| !seg.is_confed() && !seg.is_empty())
+    {
+        Some(AsPathSegment::Sequence(asns)) => asns
+            .first()
+            .map_or(NeighborAs::Local, |a| NeighborAs::Remote(*a)),
+        _ => NeighborAs::Local,
+    }
+}
+
+/// Whether the local age rule (step 9) applies to the routes still under
+/// consideration after (a)–(d), `survivors`, once (e) has removed those with
+/// a higher cost (when `use_cost`). It does unless two of the remaining
+/// routes were received from peers with the same, known, BGP Identifier
+/// (parallel sessions with one speaker): RFC 5004 §3, "the algorithm SHOULD
+/// NOT be applied when both paths are from peers with an identical BGP
+/// identifier". The identifier is the peer's own ([`Route::peer_bgp_id`]),
+/// not `ORIGINATOR_ID`.
+///
+/// The survivors share one source type (step 3/7), so unless they are eBGP
+/// the answer does not matter. Allocates nothing: the set is small, and is
+/// only built when there are two or more candidates.
+fn age_applies<A: IpAddress>(survivors: &[&Candidate<'_, A>], use_cost: bool) -> bool {
+    if survivors
+        .first()
+        .is_none_or(|c| c.route.peer_type != PeerType::External)
+    {
+        return true;
+    }
+    let min_cost = if use_cost {
+        survivors.iter().filter_map(|c| c.igp_metric).min()
+    } else {
+        None
+    };
+    let in_play = |c: &Candidate<'_, A>| min_cost.is_none() || c.igp_metric == min_cost;
+    !survivors.iter().enumerate().any(|(i, a)| {
+        in_play(a)
+            && a.route.peer_bgp_id.is_some_and(|id| {
+                survivors[i + 1..]
+                    .iter()
+                    .any(|b| in_play(b) && b.route.peer_bgp_id == Some(id))
+            })
+    })
 }
 
 /// A reachable candidate with its step-8 IGP metric already looked up.
@@ -252,7 +356,7 @@ struct Candidate<'a, A: IpAddress> {
 fn prefer_candidates<A: IpAddress>(
     a: &Candidate<'_, A>,
     b: &Candidate<'_, A>,
-    use_cost: bool,
+    steps: SetSteps,
 ) -> Ordering {
     prefer_metrics(
         a.peer,
@@ -261,7 +365,7 @@ fn prefer_candidates<A: IpAddress>(
         b.peer,
         b.route,
         b.igp_metric,
-        use_cost,
+        steps,
     )
 }
 
@@ -292,15 +396,15 @@ fn contenders<'s, 'a, A: IpAddress>(set: &'s [Candidate<'a, A>]) -> Vec<&'s Cand
         left.retain(|c| step(c.route, best) == Ordering::Equal);
     }
     // (c): "if (neighborAS(m) == neighborAS(n)) and (MED(n) < MED(m)) remove
-    // route m", with a missing MED as 0 and routes without a neighboring AS
-    // never compared, as in `prefer_before_cost`.
+    // route m", with a missing MED as 0 and `neighborAS` as [`neighbor_as`],
+    // as in `prefer_before_cost`.
     let med = |c: &Candidate<'a, A>| c.route.med.map_or(0, ironbgp_types::Med::as_u32);
     let snapshot = left.clone();
     left.retain(|m| {
-        let nm = m.route.as_path.neighboring_as();
+        let nm = neighbor_as(&m.route.as_path);
         !snapshot
             .iter()
-            .any(|n| nm.is_some() && n.route.as_path.neighboring_as() == nm && med(n) < med(m))
+            .any(|n| neighbor_as(&n.route.as_path) == nm && med(n) < med(m))
     });
     // (d) and local origin: keep the best source type.
     if let Some(best) = left.iter().map(|c| peer_type_rank(c.route.peer_type)).max() {
@@ -338,8 +442,14 @@ fn prefer<A: IpAddress>(
 ) -> Ordering {
     let metric = |r: &Route<A>| r.next_hop.as_ref().and_then(|nh| oracle.igp_metric(nh));
     // For two routes the set rule and the pairwise one agree: the cost step
-    // is skipped if either cost is unknown.
-    prefer_metrics(peer_a, a, metric(a), peer_b, b, metric(b), true)
+    // is skipped if either cost is unknown, and the age step if the two
+    // routes come from peers with the same BGP Identifier.
+    let use_age = a.peer_bgp_id.is_none() || a.peer_bgp_id != b.peer_bgp_id;
+    let steps = SetSteps {
+        use_cost: true,
+        use_age,
+    };
+    prefer_metrics(peer_a, a, metric(a), peer_b, b, metric(b), steps)
 }
 
 /// The steps before interior cost — 2, 4, 5, 6 and 3/7 (`LOCAL_PREF`, RFC
@@ -371,11 +481,10 @@ fn prefer_before_cost<A: IpAddress>(a: &Route<A>, b: &Route<A>) -> Ordering {
 
     // Step 6: Lowest MED (Multi-Exit Discriminator).
     // RFC 4271 §9.1.2.2 (c): compare MED only between routes from the same
-    // neighboring AS (first AS in path). Routes from different ASes skip
-    // this step — MED is not a meaningful cross-AS metric.
-    let neighbor_a = a.as_path.neighboring_as();
-    let neighbor_b = b.as_path.neighboring_as();
-    if neighbor_a.is_some() && neighbor_a == neighbor_b {
+    // neighboring AS ([`neighbor_as`]; the local AS for an empty or
+    // confederation-only path). Routes from different ASes skip this step —
+    // MED is not a meaningful cross-AS metric.
+    if neighbor_as(&a.as_path) == neighbor_as(&b.as_path) {
         let med_a = a.med.map_or(0, ironbgp_types::Med::as_u32);
         let med_b = b.med.map_or(0, ironbgp_types::Med::as_u32);
         let med = med_b.cmp(&med_a);
@@ -421,7 +530,7 @@ fn prefer_metrics<A: IpAddress>(
     peer_b: &PeerId,
     b: &Route<A>,
     metric_b: Option<u32>,
-    use_cost: bool,
+    steps: SetSteps,
 ) -> Ordering {
     let before_cost = prefer_before_cost(a, b);
     if before_cost != Ordering::Equal {
@@ -430,7 +539,9 @@ fn prefer_metrics<A: IpAddress>(
 
     // Step 8: Lowest IGP metric to NEXT_HOP (RFC 4271 §9.1.2.2 (e)), unless
     // the caller found it must be skipped for the whole set (`use_cost`).
-    if use_cost && let (Some(ma), Some(mb)) = (metric_a, metric_b) {
+    if steps.use_cost
+        && let (Some(ma), Some(mb)) = (metric_a, metric_b)
+    {
         let metric = mb.cmp(&ma); // reverse: lower metric → Greater → preferred
         if metric != Ordering::Equal {
             return metric;
@@ -442,8 +553,9 @@ fn prefer_metrics<A: IpAddress>(
     // current best path rather than the oldest. See the table on
     // `select_best` and `TODO.md`.
     // Only applies when both routes are eBGP — iBGP and local routes were
-    // resolved at step 3/7.
-    if a.peer_type == PeerType::External {
+    // resolved at step 3/7 — and not when the caller found two routes from
+    // peers with the same BGP Identifier (`use_age`, RFC 5004 §3).
+    if steps.use_age && a.peer_type == PeerType::External {
         let age = b.received_at.cmp(&a.received_at); // older (smaller u32) → Greater
         if age != Ordering::Equal {
             return age;
@@ -519,7 +631,7 @@ mod prop_tests {
     use ironbgp_types::{AsPath, Asn, LocalPref, Med, Nlri, Origin, PeerType};
     use proptest::prelude::*;
 
-    use super::{prefer, select_best};
+    use super::{SetSteps, prefer, prefer_metrics, select_best};
     use crate::{PeerId, Route, RouteBuilder, Staleness, oracle::AlwaysReachable};
 
     // ── Shared helpers ────────────────────────────────────────────────────────
@@ -1024,10 +1136,16 @@ mod prop_tests {
         /// that the RFC 4456 §9 tie-breakers (effective identifier, then
         /// `CLUSTER_LIST` length, then peer address) keep the order total.
         /// The selected winner must also be the order's maximum.
+        ///
+        /// The age step is decided for the whole set (`SetSteps::use_age`,
+        /// issue #73): skipping it only for the pairs whose BGP Identifiers
+        /// are equal is not transitive. Both settings are checked here, each
+        /// fixed for every pair, as selection uses them.
         #[test]
         fn prop_prefer_is_a_strict_total_order(
             mut specs in prop::collection::vec(arb_candidate(), 3..=6),
             one_neighbor_group in any::<bool>(),
+            use_age in any::<bool>(),
         ) {
             for c in &mut specs {
                 if one_neighbor_group {
@@ -1041,8 +1159,9 @@ mod prop_tests {
                 .enumerate()
                 .map(|(i, c)| (peer(u8::try_from(i + 1).unwrap()), build(c)))
                 .collect();
+            let steps = SetSteps { use_cost: true, use_age };
             let cmp = |i: usize, j: usize| {
-                prefer(&cands[i].0, &cands[i].1, &cands[j].0, &cands[j].1, &AlwaysReachable)
+                prefer_metrics(&cands[i].0, &cands[i].1, None, &cands[j].0, &cands[j].1, None, steps)
             };
             let n = cands.len();
             for i in 0..n {
@@ -1067,7 +1186,10 @@ mod prop_tests {
                     }
                 }
             }
-            if one_neighbor_group {
+            // With no identifier shared, selection applies the age step.
+            let ids: Vec<_> = cands.iter().filter_map(|(_, r)| r.peer_bgp_id).collect();
+            let shared = ids.iter().enumerate().any(|(i, id)| ids[i + 1..].contains(id));
+            if one_neighbor_group && use_age && !shared {
                 let map: HashMap<_, _> = cands.iter().cloned().collect();
                 let (best, _) = select_best(&map).unwrap();
                 let w = cands.iter().position(|(p, _)| *p == best).unwrap();
