@@ -423,10 +423,11 @@ impl AsPath {
     /// when there is no such `Sequence` (an empty path, or one made only of
     /// sets and confederation segments).
     ///
-    /// This is a structural lookup, not a decision on which AS is the
-    /// "neighbor" for MED comparison in every case (for example for a path
-    /// that starts with an `AS_SET`, or across a confederation). That
-    /// protocol question is tracked in issue #70.
+    /// This is a structural lookup, not the neighboring AS that RFC 4271
+    /// §9.1.2.2 (c) compares MED within: for an empty path, one that begins
+    /// with an `AS_SET`, or a confederation-only one, that is the local AS
+    /// (RFC 5065 §5.3). Best-path selection uses its own rule
+    /// (`ironbgp_rib::best_path`, issue #70).
     ///
     /// # Examples
     ///
