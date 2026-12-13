@@ -5776,7 +5776,7 @@ on a session task's panic, which ADR-032 recovers from.
 
 ---
 
-## ADR-088 — The restarting speaker defers route selection, not only advertisement
+## ADR-089 — The restarting speaker defers route selection, not only advertisement
 
 **Date:** 2026-12-13
 **Status:** Accepted. Supersedes the export-only scope of the RFC 4724 §4.1 deferral

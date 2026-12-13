@@ -1,7 +1,7 @@
 //! End-to-end tests for RFC 4724 §4.1 (Restarting-Speaker
 //! Selection_Deferral_Timer) over a complete, real BGP session path.
 //!
-//! Since #546 (ADR-088) the deferral covers route selection, as RFC 4724
+//! Since #546 (ADR-089) the deferral covers route selection, as RFC 4724
 //! §4.1 says, not only advertisement: each test checks that the route is
 //! received but not selected, then selected and advertised at release.
 //!
@@ -34,7 +34,7 @@ async fn selected(client: &mut ironbgp_client::IronbgpClient) -> bool {
 /// address family until it either (a) receives the End-of-RIB marker from all
 /// its peers [...] or (b) the Selection_Deferral_Timer [...] has expired", and
 /// "prior to route selection, the speaker has no routes to advertise to its
-/// peers and no routes to update the forwarding state" (ADR-088). A route
+/// peers and no routes to update the forwarding state" (ADR-089). A route
 /// from a GR-capable peer that never sends its End-of-RIB is received (it is
 /// in the peer's Adj-RIB-In) but neither selected into ironbgpd's Loc-RIB nor
 /// advertised to another peer (the "observer") until the timer expires; then
@@ -208,7 +208,7 @@ async fn fast_eor_from_one_source_does_not_release_wait_set_for_the_other() {
             .await;
 
     // source_b's route in its Adj-RIB-In confirms both sessions are up and
-    // source_b has announced. It is not selected while deferred (ADR-088).
+    // source_b has announced. It is not selected while deferred (ADR-089).
     wait_for_received(
         &mut h.client,
         h.source_second_addr,

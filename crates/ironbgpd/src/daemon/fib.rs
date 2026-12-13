@@ -85,7 +85,7 @@ pub(super) fn changed_nlris<A: IpAddress>(changes: &[BestPathChange<A>]) -> Vec<
 impl DaemonState {
     /// Programs one IPv4 batch of RIB effects into the FIB port, if there is one.
     ///
-    /// While IPv4 selection is deferred (RFC 4724 §4.1, ADR-088), the
+    /// While IPv4 selection is deferred (RFC 4724 §4.1, ADR-089), the
     /// changes are held back: see
     /// [`SelectionDeferral::hold_fib_v4`](super::deferral::SelectionDeferral::hold_fib_v4).
     pub(super) fn program_fib_v4(&mut self, effects: RibEffects<Ipv4Addr>) {

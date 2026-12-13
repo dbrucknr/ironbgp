@@ -66,7 +66,7 @@ pub(super) async fn on_selection_deferral_expired(state: &Arc<RwLock<DaemonState
 }
 
 /// One more bounded step of the route selection a released family owes
-/// (RFC 4724 §4.1, ADR-088).
+/// (RFC 4724 §4.1, ADR-089).
 pub(super) async fn on_selection_step(state: &Arc<RwLock<DaemonState>>) {
     {
         let mut s = crate::lock_timing::write_timed(state, "selection_step").await;

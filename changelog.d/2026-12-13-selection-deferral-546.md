@@ -13,7 +13,7 @@ reaches the Loc-RIB, the FIB or another peer. Locally originated routes enter th
 Loc-RIB but are neither programmed nor advertised. At release (End-of-RIB from every
 GR peer, or the timer) the family is selected in prefix order, at most 4096 prefixes
 or 2 ms per hold of the state lock, the FIB follows each prefix's final state, and
-then the table and End-of-RIB go to every peer as before. ADR-088 records the
+then the table and End-of-RIB go to every peer as before. ADR-089 records the
 decision and retires the export-only scope. Nothing changes with
 `selection_deferral_time = 0`, the default.
 

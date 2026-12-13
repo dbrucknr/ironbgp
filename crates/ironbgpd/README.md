@@ -2011,7 +2011,7 @@ Do **not** rely on graceful restart to carry your routes across a restart of iro
   [PERSISTENCE.md](PERSISTENCE.md#setting-the-f-bit-after-a-planned-restart-opt-in)).
 
 With `selection_deferral_time` set, that last gap lasts until ironbgpd's deferred
-route selection releases (ADR-088). [`replay_timeout`](PERSISTENCE.md#holding-sessions-until-the-controller-has-replayed)
+route selection releases (ADR-089). [`replay_timeout`](PERSISTENCE.md#holding-sessions-until-the-controller-has-replayed)
 (off by default) holds sessions until a controller has replayed its routes, which shortens the
 gap but preserves no forwarding state. For **BGP blackhole advertisement** (RFC 7999), expect upstream peers to stop
 discarding the attacked prefix from re-establishment until the blackhole is advertised again;

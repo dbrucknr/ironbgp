@@ -271,7 +271,7 @@ impl DaemonState {
 
         let affected_v6 = update_nlris_v6(&msg);
 
-        // RFC 4724 §4.1 (ADR-088). While a family's selection is deferred,
+        // RFC 4724 §4.1 (ADR-089). While a family's selection is deferred,
         // this UPDATE changes only the peer's Adj-RIB-In for it: below, the
         // family's Loc-RIB and null-route book are replaced by empty stand-ins
         // whose changes are discarded, and the UPDATE's prefixes become
@@ -455,7 +455,7 @@ impl DaemonState {
 
         let notification = result.notification;
         // What this UPDATE withdrew may leave a pending prefix with nothing to
-        // select: keep the pending set within what is held (ADR-088).
+        // select: keep the pending set within what is held (ADR-089).
         if defer_v4 || defer_v6 {
             self.prune_deferred_selection(&affected, &affected_v6);
         }

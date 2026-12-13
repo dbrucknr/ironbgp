@@ -205,7 +205,7 @@ restarts (`crates/ironbgpd/src/daemon/gr.rs` and `gr_rules.rs`):
 - As a restarting speaker ironbgpd can defer route selection until its
   peers' End-of-RIB or `selection_deferral_time`, whichever comes first.
   Routes received meanwhile wait in the Adj-RIB-In; the Loc-RIB, the kernel
-  and the peers are updated only at release (ADR-088).
+  and the peers are updated only at release (ADR-089).
 
 ### The settings
 
@@ -311,7 +311,7 @@ RFC 4724 §4.1 also has the restarting speaker defer route selection until it
 ones with the "Restart State" bit set in the received capability and excluding
 the ones that do not advertise the graceful restart capability) or (b) the
 Selection_Deferral_Timer referred to below has expired." With
-`selection_deferral_time` set, ironbgpd does so (ADR-088, since #546; before,
+`selection_deferral_time` set, ironbgpd does so (ADR-089, since #546; before,
 it deferred advertisement only). While a family is deferred, what peers send
 is kept in their Adj-RIBs-In and not selected, so nothing reaches the Loc-RIB,
 the kernel or another peer. Locally originated routes enter the Loc-RIB but

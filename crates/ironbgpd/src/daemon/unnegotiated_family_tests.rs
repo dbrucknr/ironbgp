@@ -756,7 +756,7 @@ fn mp_unreach_ipv4_then_minimum_length_update() -> [(bool, bool, bool); 2] {
         (
             state.rib.eor_received.contains(&A),
             // RFC 4724 §4.1: nothing is selected while deferred, so the
-            // stale route is looked for where it is kept (ADR-088).
+            // stale route is looked for where it is kept (ADR-089).
             state.adj_ribs_in[&A].get(&v4_nlri()).is_some(),
             state.selection_deferral.v4_deferred(),
         )

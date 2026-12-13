@@ -416,7 +416,7 @@ async fn held_sessions_do_not_extend_the_restart_time() {
 // messages from its peers. However, it MUST defer route selection for an
 // address family until it either (a) receives the End-of-RIB marker from all
 // its peers [...] or (b) the Selection_Deferral_Timer referred to below has
-// expired." (ADR-088.)
+// expired." (ADR-089.)
 
 /// What `GoBGP` announces to the daemon: not one of [`ROUTES`].
 const LEARNED: &str = "198.51.100.64/26";

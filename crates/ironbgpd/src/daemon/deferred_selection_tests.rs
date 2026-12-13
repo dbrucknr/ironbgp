@@ -1,5 +1,5 @@
 // daemon/deferred_selection_tests.rs — the restarting speaker defers route
-// selection, not only advertisement (RFC 4724 §4.1, #546, ADR-088).
+// selection, not only advertisement (RFC 4724 §4.1, #546, ADR-089).
 //
 // The expected outcomes come from RFC 4724 §4.1, independently of the code:
 //

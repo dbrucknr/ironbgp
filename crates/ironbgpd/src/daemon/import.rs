@@ -385,17 +385,8 @@ pub(super) fn retire_routes<A: IpAddress>(
     effects
 }
 
-/// Re-evaluates every route in `peer`'s Adj-RIB-In against `gate`, the
-/// session's import policy and its BLACKHOLE agreement, and reconciles
-/// `loc_rib` and `book` with the result (soft reconfiguration). Used for a
-/// changed import default, a changed BLACKHOLE agreement, an RPKI ROA-cache
-/// change, and Graceful Restart stale marking, for either address family.
-///
-/// Applies exactly the decisions arrival would have (the gate for ineligible
-/// routes, then [`ImportPipeline::classify`]), so a prefix ends up in the same
-/// state however it got there. Idempotent: re-running with nothing changed
-/// yields only `Unchanged` best-path changes and no blackhole changes
-/// (property-tested).
+/// [`reapply_import_policy_except`] with nothing held: every prefix of the
+/// Adj-RIB-In is judged again.
 #[cfg(test)]
 pub(crate) fn reapply_import_policy<A: ScopeFamily>(
     peer: PeerId,
@@ -418,10 +409,22 @@ pub(crate) fn reapply_import_policy<A: ScopeFamily>(
     )
 }
 
-/// [`reapply_import_policy`], leaving alone the prefixes `held` names: those
-/// whose route selection is still deferred (RFC 4724 §4.1, ADR-088). No peer
-/// route of theirs is in the Loc-RIB or the book, and their selection, when
-/// it comes, judges the Adj-RIB-In as it is then.
+/// Re-evaluates every route in `peer`'s Adj-RIB-In against `gate`, the
+/// session's import policy and its BLACKHOLE agreement, and reconciles
+/// `loc_rib` and `book` with the result (soft reconfiguration). Used for a
+/// changed import default, a changed BLACKHOLE agreement, an RPKI ROA-cache
+/// change, and Graceful Restart stale marking, for either address family.
+///
+/// Applies exactly the decisions arrival would have (the gate for ineligible
+/// routes, then [`ImportPipeline::classify`]), so a prefix ends up in the same
+/// state however it got there. Idempotent: re-running with nothing changed
+/// yields only `Unchanged` best-path changes and no blackhole changes
+/// (property-tested).
+///
+/// Leaves alone the prefixes `held` names: those whose route selection is
+/// still deferred (RFC 4724 §4.1, ADR-089). No peer route of theirs is in the
+/// Loc-RIB or the book, and their selection, when it comes, judges the
+/// Adj-RIB-In as it is then.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn reapply_import_policy_except<A: ScopeFamily>(
     peer: PeerId,

@@ -99,7 +99,7 @@ impl DaemonState {
         // Clone the oracle Arc so the borrow checker sees `oracle_v4` and
         // `rib` as independent fields of `self`.
         let oracle = Arc::clone(&self.oracle_v4);
-        // RFC 4724 §4.1 (ADR-088): a prefix whose selection is deferred keeps
+        // RFC 4724 §4.1 (ADR-089): a prefix whose selection is deferred keeps
         // its peers' routes out of the Loc-RIB until it is selected.
         let deferral = &self.selection_deferral;
         let held = |nlri: &Nlri<Ipv4Addr>| {

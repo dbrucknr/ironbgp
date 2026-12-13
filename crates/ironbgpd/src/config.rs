@@ -393,13 +393,13 @@ pub struct DaemonConfig {
     /// RFC 4724 §4.1: the Restarting Speaker "MUST defer route selection for
     /// an address family until it either (a) receives the End-of-RIB marker
     /// from all its peers [...] or (b) the Selection_Deferral_Timer [...] has
-    /// expired." While a family is deferred (ADR-088), what peers send goes
+    /// expired." While a family is deferred (ADR-089), what peers send goes
     /// into their Adj-RIBs-In only: it is not selected into the Loc-RIB,
     /// programmed into the FIB or advertised. Locally originated routes enter
     /// the Loc-RIB but are neither programmed nor advertised. At release the
     /// family is selected in bounded steps, the FIB follows each step, and
     /// then every peer is sent the table and End-of-RIB. (Before #546 only
-    /// advertisement was deferred, after BIRD; ADR-088 retires that.)
+    /// advertisement was deferred, after BIRD; ADR-089 retires that.)
     ///
     /// Each address family (IPv4 unicast, IPv6 unicast) releases
     /// independently as soon as either (a) every currently- or

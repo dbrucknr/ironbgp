@@ -80,7 +80,7 @@ fn announce(prefix: &str, peer_as: u32) -> UpdateMessage {
 /// contributes to the v4 wait-set (RFC 4724 §4.1 excludes non-GR-capable
 /// peers). Peer A announces a route with no EOR yet — the gate must
 /// still be closed, so peer B's outbound stays empty despite the route
-/// waiting in A's Adj-RIB-In (ADR-088). Once A sends its EOR, the wait-set is fully
+/// waiting in A's Adj-RIB-In (ADR-089). Once A sends its EOR, the wait-set is fully
 /// satisfied (B never counted), the gate opens, and B receives a
 /// catch-up dump ending in its own EOR.
 #[test]
@@ -100,7 +100,7 @@ fn deferred_gate_blocks_propagation_until_eor_then_catches_up() {
     assert!(rx_b.try_recv().is_err(), "no dump while deferred");
 
     // A announces a route. It waits in A's Adj-RIB-In, unselected (RFC 4724
-    // §4.1, ADR-088), and propagation to B must stay suppressed.
+    // §4.1, ADR-089), and propagation to B must stay suppressed.
     state.on_route_update(IpAddr::V4(PEER_A), announce("10.0.0.0/24", AS_A));
     state.flush_pending();
     assert!(

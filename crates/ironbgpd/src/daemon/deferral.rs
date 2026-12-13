@@ -20,7 +20,7 @@ pub(crate) const SELECTION_STEP_TIME: Duration = Duration::from_millis(2);
 pub(crate) const PENDING_SLACK: usize = 4096;
 
 /// The RFC 4724 §4.1 Restarting-Speaker deferral of route selection,
-/// independently per address family (ADR-088, which supersedes the
+/// independently per address family (ADR-089, which supersedes the
 /// export-only design this type had before #546).
 ///
 /// RFC 4724 §4.1: the Restarting Speaker "MUST defer route selection for an
