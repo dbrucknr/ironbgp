@@ -43,6 +43,9 @@ pub(crate) const UPDATE_FIXED_OVERHEAD: usize = 19 + 2 + 2;
 ///   "received from a neighboring AS" from being propagated to other
 ///   neighbouring ASes; stripping every MED, a locally set one included, is
 ///   stricter (#530). Not applied to `ConfedMember` peers (RFC 5065 §5.2).
+/// - Non-transitive extended communities are removed for `External` peers
+///   and kept for `ConfedMember` and iBGP peers (RFC 4360 §6,
+///   [`egress::advertisable_extended_communities`]).
 ///
 /// `peer_four_byte` indicates whether the peer negotiated RFC 6793
 /// `FourByteAsn` capability. When `false`, any 4-byte ASN in AS_PATH is
@@ -88,10 +91,11 @@ pub(crate) fn route_to_attributes(
             rare.large_communities.clone(),
         ));
     }
-    if !rare.extended_communities.is_empty() {
-        attrs.push(PathAttribute::ExtendedCommunities(
-            rare.extended_communities.clone(),
-        ));
+    // RFC 4360 §6: non-transitive ones stop at an AS boundary.
+    let extended_communities =
+        egress::advertisable_extended_communities(&rare.extended_communities, peer_type);
+    if !extended_communities.is_empty() {
+        attrs.push(PathAttribute::ExtendedCommunities(extended_communities));
     }
     if rare.atomic_aggregate {
         attrs.push(PathAttribute::AtomicAggregate);
@@ -1853,6 +1857,8 @@ pub(crate) fn eor_ipv6() -> UpdateMessage {
 /// - ORIGINATOR_ID and CLUSTER_LIST MUST be stripped for eBGP peers (RFC
 ///   4456 §8) — and, deliberately, for ConfedMember peers too; see
 ///   [`route_to_attributes`]'s doc comment for why.
+/// - Non-transitive extended communities are removed for External peers
+///   only (RFC 4360 §6).
 ///
 /// The NLRI is carried in MP_REACH_NLRI (RFC 4760); the traditional
 /// `NEXT_HOP` attribute is not emitted for IPv6 routes.
@@ -1888,10 +1894,11 @@ pub(crate) fn route_v6_to_attributes(
             rare.large_communities.clone(),
         ));
     }
-    if !rare.extended_communities.is_empty() {
-        attrs.push(PathAttribute::ExtendedCommunities(
-            rare.extended_communities.clone(),
-        ));
+    // RFC 4360 §6: non-transitive ones stop at an AS boundary.
+    let extended_communities =
+        egress::advertisable_extended_communities(&rare.extended_communities, peer_type);
+    if !extended_communities.is_empty() {
+        attrs.push(PathAttribute::ExtendedCommunities(extended_communities));
     }
     if rare.atomic_aggregate {
         attrs.push(PathAttribute::AtomicAggregate);
@@ -5654,3 +5661,7 @@ mod shared_as_path_wire_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "outbound_extended_community_tests.rs"]
+mod extended_community_egress_tests;

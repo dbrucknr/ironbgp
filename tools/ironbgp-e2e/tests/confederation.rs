@@ -15,6 +15,7 @@
 use std::time::Duration;
 
 use ironbgp_client::DaemonClient;
+use ironbgp_client::types::{NextHopRequirement, Origin, OriginateRouteParams};
 use ironbgp_e2e::{
     CONFEDERATION_EXTERNAL_AS, CONFEDERATION_EXTERNAL_MED_ROUTE,
     CONFEDERATION_EXTERNAL_NO_EXPORT_SUBCONFED_ROUTE, CONFEDERATION_EXTERNAL_ROUTE,
@@ -269,4 +270,124 @@ async fn no_export_subconfed_suppresses_advertisement_to_confed_member() {
         "RFC 1997: a route carrying NO_EXPORT_SUBCONFED must never reach a fellow \
          ConfedMember peer; got:\n{route}"
     );
+}
+
+/// Prefix ironbgpd originates for
+/// [`non_transitive_extended_community_stays_inside_the_confederation`].
+const EXTENDED_COMMUNITY_ROUTE: &str = "198.51.100.0/24";
+
+/// RFC 4360 §6 (issue #549): "If a route has a non-transitivity extended
+/// community, then before advertising the route across the Autonomous System
+/// boundary the community SHOULD be removed from the route. However, the
+/// community SHOULD NOT be removed when advertising the route across the BGP
+/// Confederation boundary."
+///
+/// ironbgpd originates a route with a transitive Route Target (type 0x00,
+/// sub-type 0x02) and a non-transitive two-octet AS-specific community (type
+/// 0x40, the T bit set; sub-type 0x04, which FRR shows as Link Bandwidth). FRR, a fellow Member-AS, must receive both. The
+/// external GoBGP peer is outside the confederation, so across an AS
+/// boundary: it must receive the Route Target only.
+///
+/// Both peers are sent the route in one UPDATE each, from the same export,
+/// so the absence is judged once the transitive community has arrived at
+/// GoBGP: the UPDATE it came in is the one that would have carried the other.
+#[tokio::test]
+async fn non_transitive_extended_community_stays_inside_the_confederation() {
+    const ROUTE_TARGET: [u8; 8] = [0x00, 0x02, 0xfb, 0xf0, 0, 0, 0, 4];
+    const NON_TRANSITIVE: [u8; 8] = [0x40, 0x04, 0xfb, 0xf0, 0, 0, 0, 9];
+    let mut h = ConfederationHarness::new().await;
+
+    h.client
+        .originate_route(OriginateRouteParams {
+            prefix: EXTENDED_COMMUNITY_ROUTE.to_owned(),
+            next_hop: "10.0.0.1".to_owned(),
+            origin: Origin::Igp,
+            communities: vec![],
+            large_communities: vec![],
+            extended_communities: vec![NON_TRANSITIVE, ROUTE_TARGET],
+            local_pref: None,
+            med: None,
+            next_hop_requirement: NextHopRequirement::default(),
+        })
+        .await
+        .expect("originate_route failed");
+
+    wait_for_frr_rib_entry(&h.frr_id, EXTENDED_COMMUNITY_ROUTE, Duration::from_secs(20))
+        .await
+        .expect("the originated route did not reach FRR within 20 s");
+    let at_member = frr_route_extended_communities(&h.frr_id, EXTENDED_COMMUNITY_ROUTE);
+    let tokens: Vec<&str> = at_member.split(' ').collect();
+    assert!(
+        tokens.contains(&"RT:64496:4") && tokens.iter().any(|t| t.starts_with("LB:64496:")),
+        "a fellow Member-AS is across the confederation boundary only, so both \
+         communities are kept; FRR shows {at_member:?}"
+    );
+
+    wait_for_gobgp_rib_entry(
+        &h.external_id,
+        EXTENDED_COMMUNITY_ROUTE,
+        Duration::from_secs(20),
+    )
+    .await
+    .expect("the originated route did not reach the external GoBGP peer within 20 s");
+    let at_external = gobgp_route_extended_communities(&h.external_id, EXTENDED_COMMUNITY_ROUTE);
+    assert_eq!(
+        at_external,
+        vec![(0x00, 0x02)],
+        "the external peer is across an AS boundary: only the transitive Route Target"
+    );
+}
+
+/// The extended communities FRR shows for `prefix`, as it renders them
+/// (`extendedCommunity.string` of the one path in
+/// `show bgp ipv4 unicast <prefix> json`, split on spaces).
+///
+/// FRR renders a Route Target as `RT:<asn>:<value>`, and a non-transitive
+/// two-octet AS-specific community of sub-type 0x04 as Link Bandwidth,
+/// `LB:<asn>:<bandwidth> (<rate>)`.
+fn frr_route_extended_communities(id: &str, prefix: &str) -> String {
+    let out = std::process::Command::new("docker")
+        .args([
+            "exec",
+            id,
+            "vtysh",
+            "-c",
+            &format!("show bgp ipv4 unicast {prefix} json"),
+        ])
+        .output()
+        .expect("docker exec vtysh");
+    assert!(out.status.success(), "vtysh failed: {out:?}");
+    let route: serde_json::Value = serde_json::from_slice(&out.stdout).expect("vtysh printed JSON");
+    let paths = route["paths"].as_array().expect("`paths` array");
+    assert_eq!(paths.len(), 1, "one path for {prefix}: {route}");
+    paths[0]["extendedCommunity"]["string"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// The `(type, sub-type)` of each extended community GoBGP holds for
+/// `prefix`, in order, from the EXTENDED COMMUNITIES attribute (type 16) in
+/// `gobgp global rib -j <prefix>`. Empty if the attribute is absent.
+fn gobgp_route_extended_communities(id: &str, prefix: &str) -> Vec<(u64, u64)> {
+    let out = std::process::Command::new("docker")
+        .args(["exec", id, "gobgp", "global", "rib", "-j", prefix])
+        .output()
+        .expect("docker exec gobgp");
+    assert!(out.status.success(), "gobgp failed: {out:?}");
+    let rib: serde_json::Value = serde_json::from_slice(&out.stdout).expect("gobgp printed JSON");
+    let paths = rib[prefix].as_array().expect("paths for the prefix");
+    assert_eq!(paths.len(), 1, "one path for {prefix}: {rib}");
+    let attrs = paths[0]["attrs"].as_array().expect("`attrs` array");
+    attrs
+        .iter()
+        .filter(|a| a["type"] == 16)
+        .flat_map(|a| a["value"].as_array().expect("community list").iter())
+        .map(|ec| {
+            (
+                ec["type"].as_u64().expect("type"),
+                ec["subtype"].as_u64().expect("subtype"),
+            )
+        })
+        .collect()
 }
