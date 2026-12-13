@@ -176,6 +176,15 @@ pub(crate) enum BlackholeChange<A: IpAddress> {
     Withdraw(Nlri<A>),
 }
 
+impl<A: IpAddress> BlackholeChange<A> {
+    /// The prefix the change is for.
+    pub(crate) fn nlri(&self) -> Nlri<A> {
+        match self {
+            Self::Install(n) | Self::Withdraw(n) => *n,
+        }
+    }
+}
+
 /// Which peers hold an authorized blackhole for which prefix.
 ///
 /// This is the single record of "what null routes this daemon asked the kernel

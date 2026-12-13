@@ -1,7 +1,9 @@
 // daemon/peer.rs — Peer lifecycle: add, remove, establish, terminate; session listener and command processor.
 use super::gr_local::SessionHistory;
 use super::gr_rules::{PeerGracefulRestart, StaleRoutes, stale_routes_on_reestablishment};
-use super::peering::{base_export_policy, import_policy_pair, retire_off_lock};
+use super::peering::{
+    base_export_policy, import_policy_pair, install_rov_export_term, retire_off_lock,
+};
 use super::replay;
 use super::startup_gate::ReplayOutcome;
 #[allow(clippy::wildcard_imports)]
@@ -36,9 +38,15 @@ impl DaemonState {
 
         let resolved_role: Option<Role> = effective_role(peer, local_as);
         let confederation_id = self.rib.confederation_id;
-        let export_policy = base_export_policy(peer, pt, local_as, confederation_id, resolved_role);
-        let export_policy_v6 =
+        let mut export_policy =
             base_export_policy(peer, pt, local_as, confederation_id, resolved_role);
+        let mut export_policy_v6 =
+            base_export_policy(peer, pt, local_as, confederation_id, resolved_role);
+        if let Some(rtr) = &self.rov_reject_export {
+            let public_as = self.rib.public_as();
+            install_rov_export_term(&mut export_policy, rtr, public_as);
+            install_rov_export_term(&mut export_policy_v6, rtr, public_as);
+        }
         self.blackhole_sessions
             .insert(peer.address, peer_blackhole(peer, resolved_role));
         self.set_stale_route_time(peer.address, peer.stale_route_time);

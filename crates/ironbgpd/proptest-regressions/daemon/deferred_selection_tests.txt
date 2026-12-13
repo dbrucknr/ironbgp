@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc bb39ab4b2b11255f30c50b393f64943038bca780d1b803c9c3b6c357a2216411 # shrinks to events = [Timer, Announce { peer: 0, p: 4, v: 0 }, Announce { peer: 0, p: 4, v: 1 }], step = 1

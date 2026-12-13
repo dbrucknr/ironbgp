@@ -72,8 +72,10 @@ impl RibEntry {
 ///
 /// # Errors
 ///
-/// Returns an I/O error if the reader fails or the stream is truncated
-/// mid-record.
+/// Returns an I/O error if the reader fails, and an
+/// [`io::ErrorKind::UnexpectedEof`] error if the stream ends anywhere but
+/// between records: inside a record's 12-octet header or inside its Message
+/// (RFC 6396 §2). An empty stream is a dump with no records.
 pub fn parse<R: Read>(reader: R) -> io::Result<Vec<RibEntry>> {
     parse_with_stats(reader).map(|(entries, _)| entries)
 }
@@ -165,20 +167,9 @@ fn for_each_rib_ipv4<R: Read>(
     window: Window,
     mut f: impl FnMut(&[u8]),
 ) -> io::Result<()> {
-    let mut header = [0u8; MRT_HEADER_LEN];
     let mut seen = 0usize;
     let end = window.limit.map(|l| window.skip.saturating_add(l));
-    loop {
-        match reader.read_exact(&mut header) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
-            Err(e) => return Err(e),
-        }
-        let mrt_type = u16::from_be_bytes([header[4], header[5]]);
-        let subtype = u16::from_be_bytes([header[6], header[7]]);
-        let body_len = u32::from_be_bytes([header[8], header[9], header[10], header[11]]) as usize;
-        let mut body = vec![0u8; body_len];
-        reader.read_exact(&mut body)?;
+    while let Some((mrt_type, subtype, body)) = next_record(&mut reader)? {
         if mrt_type == MRT_TYPE_TABLE_DUMP_V2
             && subtype == SUBTYPE_RIB_IPV4_UNICAST
             && rib_ipv4_header(&body).is_some()
@@ -192,6 +183,7 @@ fn for_each_rib_ipv4<R: Read>(
             seen += 1;
         }
     }
+    Ok(())
 }
 
 /// [`parse`], also counting what was skipped.
@@ -202,24 +194,8 @@ fn for_each_rib_ipv4<R: Read>(
 pub fn parse_with_stats<R: Read>(mut reader: R) -> io::Result<(Vec<RibEntry>, ParseStats)> {
     let mut entries: Vec<RibEntry> = Vec::new();
     let mut stats = ParseStats::default();
-    let mut header = [0u8; MRT_HEADER_LEN];
 
-    loop {
-        // Read the 12-byte MRT record header.
-        match reader.read_exact(&mut header) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
-            Err(e) => return Err(e),
-        }
-
-        // timestamp (4) | type (2) | subtype (2) | length (4)
-        let mrt_type = u16::from_be_bytes([header[4], header[5]]);
-        let subtype = u16::from_be_bytes([header[6], header[7]]);
-        let body_len = u32::from_be_bytes([header[8], header[9], header[10], header[11]]) as usize;
-
-        let mut body = vec![0u8; body_len];
-        reader.read_exact(&mut body)?;
-
+    while let Some((mrt_type, subtype, body)) = next_record(&mut reader)? {
         // Skip non-TABLE_DUMP_V2 records and all subtypes other than RIB_IPV4_UNICAST.
         // PEER_INDEX_TABLE, RIB_IPV4_MULTICAST, RIB_IPV6_*, and RIB_GENERIC are not
         // needed for IPv4 unicast replay.
@@ -239,6 +215,44 @@ pub fn parse_with_stats<R: Read>(mut reader: R) -> io::Result<(Vec<RibEntry>, Pa
 }
 
 // ── Internal helpers ──────────────────────────────────────────────────────────
+
+/// The next MRT record of `reader`: its Type, Subtype and Message, or `None`
+/// at a clean end of the stream.
+///
+/// RFC 6396 §2: every record is a 12-byte common header (Timestamp, Type,
+/// Subtype, Length) followed by Length octets of Message. The stream may
+/// therefore end cleanly only where a record would start. A stream that ends
+/// after 1 to 11 header octets, or inside a Message, holds an incomplete
+/// record and is an [`io::ErrorKind::UnexpectedEof`] error: treating it as
+/// the end would accept a damaged or partly written dump as complete (#551).
+fn next_record<R: Read>(reader: &mut R) -> io::Result<Option<(u16, u16, Vec<u8>)>> {
+    let mut header = [0u8; MRT_HEADER_LEN];
+    let mut filled = 0;
+    while filled < MRT_HEADER_LEN {
+        match reader.read(&mut header[filled..]) {
+            Ok(0) if filled == 0 => return Ok(None),
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "MRT stream ends inside a record header: {filled} of \
+                         {MRT_HEADER_LEN} octets"
+                    ),
+                ));
+            }
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    // timestamp (4) | type (2) | subtype (2) | length (4)
+    let mrt_type = u16::from_be_bytes([header[4], header[5]]);
+    let subtype = u16::from_be_bytes([header[6], header[7]]);
+    let body_len = u32::from_be_bytes([header[8], header[9], header[10], header[11]]) as usize;
+    let mut body = vec![0u8; body_len];
+    reader.read_exact(&mut body)?;
+    Ok(Some((mrt_type, subtype, body)))
+}
 
 fn parse_rib_ipv4(body: &[u8]) -> Option<RibEntry> {
     let (prefix, prefix_len, pos, _) = rib_ipv4_header(body)?;
@@ -575,6 +589,258 @@ mod tests {
     fn empty_stream_returns_empty() {
         let entries = parse(&[][..]).unwrap();
         assert!(entries.is_empty());
+    }
+
+    // ── Truncation (#551) ────────────────────────────────────────────────────
+    //
+    // RFC 6396 §2: an MRT record is a 12-octet common header (Timestamp 4,
+    // Type 2, Subtype 2, Length 4) and then Length octets of Message. A
+    // stream may end cleanly only where the next record would start; one that
+    // ends after part of a header or part of a Message holds an incomplete
+    // record. `parse` documents an I/O error for "truncated mid-record".
+
+    /// Every public API that reads records, run on `data`: `Ok` or the error
+    /// kind, per API.
+    fn every_reader(data: &[u8]) -> [Result<(), io::ErrorKind>; 4] {
+        let kind = |r: io::Result<()>| r.map_err(|e| e.kind());
+        [
+            kind(parse(data).map(drop)),
+            kind(parse_with_stats(data).map(drop)),
+            kind(peer_entry_counts(data, Window::ALL).map(drop)),
+            kind(parse_peer_views(data, &[0], Window::ALL).map(drop)),
+        ]
+    }
+
+    const ALL_OK: [Result<(), io::ErrorKind>; 4] = [Ok(()); 4];
+    const ALL_EOF: [Result<(), io::ErrorKind>; 4] = [Err(io::ErrorKind::UnexpectedEof); 4];
+
+    /// One complete record every API accepts: a `RIB_IPV4_UNICAST` with one
+    /// entry from peer 0.
+    fn one_record() -> Vec<u8> {
+        rib_record(A, &[(0, &[0x40, 1, 1, 0])])
+    }
+
+    #[test]
+    fn an_empty_stream_and_whole_records_end_cleanly() {
+        assert_eq!(every_reader(&[]), ALL_OK);
+        assert_eq!(every_reader(&one_record()), ALL_OK);
+    }
+
+    /// 1 to 11 octets of a header are not a record, on their own or after a
+    /// complete one. Before #551 every one of these was taken as a clean end.
+    #[test]
+    fn a_partial_header_is_an_error_alone_or_after_a_record() {
+        let header = mrt_header(MRT_TYPE_TABLE_DUMP_V2, SUBTYPE_RIB_IPV4_UNICAST, 0);
+        for len in 1..MRT_HEADER_LEN {
+            let fragment = &header[..len];
+            assert_eq!(every_reader(fragment), ALL_EOF, "{len} header octets alone");
+            let mut data = one_record();
+            data.extend_from_slice(fragment);
+            assert_eq!(
+                every_reader(&data),
+                ALL_EOF,
+                "{len} header octets after a record"
+            );
+        }
+    }
+
+    /// A record whose Length is 0 is complete with its 12 header octets, for
+    /// a type every reader skips and for the type they read.
+    #[test]
+    fn a_zero_length_record_is_complete() {
+        let mut data = mrt_header(16, 4, 0); // BGP4MP, skipped
+        data.extend(mrt_header(MRT_TYPE_TABLE_DUMP_V2, 1, 0)); // PEER_INDEX_TABLE
+        data.extend(mrt_header(
+            MRT_TYPE_TABLE_DUMP_V2,
+            SUBTYPE_RIB_IPV6_UNICAST,
+            0,
+        ));
+        data.extend(mrt_header(
+            MRT_TYPE_TABLE_DUMP_V2,
+            SUBTYPE_RIB_IPV4_UNICAST,
+            0,
+        ));
+        data.extend(one_record());
+        assert_eq!(every_reader(&data), ALL_OK);
+        let (entries, stats) = parse_with_stats(data.as_slice()).unwrap();
+        assert_eq!(entries.len(), 1, "only the last record has an entry");
+        assert_eq!(stats.ipv6_unicast_prefixes, 1);
+    }
+
+    /// A Message shorter than its header's Length is an incomplete record,
+    /// whether the reader would skip it or read it.
+    #[test]
+    fn a_truncated_message_is_an_error() {
+        let mut skipped = mrt_header(16, 4, 10);
+        skipped.extend_from_slice(&[0; 9]);
+        assert_eq!(every_reader(&skipped), ALL_EOF, "skipped type");
+        let mut read = one_record();
+        read.pop();
+        assert_eq!(every_reader(&read), ALL_EOF, "RIB_IPV4_UNICAST");
+        let mut after = one_record();
+        after.extend(mrt_header(16, 4, 10));
+        assert_eq!(every_reader(&after), ALL_EOF, "header with no message");
+    }
+
+    /// A reader that yields at most `chunk` octets per call and is
+    /// interrupted before each, as `Read` allows: header assembly must not
+    /// depend on a header arriving in one read.
+    struct Trickle<'a> {
+        data: &'a [u8],
+        chunk: usize,
+        interrupt: bool,
+    }
+
+    impl Read for Trickle<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.interrupt = !self.interrupt;
+            if self.interrupt {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let n = self.chunk.min(buf.len()).min(self.data.len());
+            buf[..n].copy_from_slice(&self.data[..n]);
+            self.data = &self.data[n..];
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn short_and_interrupted_reads_assemble_a_header() {
+        let mut data = one_record();
+        data.extend(rib_record(B, &[(0, &[0x40, 1, 1, 0])]));
+        for chunk in 1..=MRT_HEADER_LEN + 1 {
+            let entries = parse(Trickle {
+                data: &data,
+                chunk,
+                interrupt: false,
+            })
+            .unwrap();
+            assert_eq!(prefixes(&entries), [A, B], "chunk {chunk}");
+            let cut = &data[..data.len() - 1];
+            let err = parse(Trickle {
+                data: cut,
+                chunk,
+                interrupt: false,
+            })
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof, "chunk {chunk}");
+        }
+    }
+
+    /// An I/O error other than end of stream is returned as it is, also when
+    /// it comes in the middle of a header.
+    #[test]
+    fn a_read_error_inside_a_header_is_returned() {
+        struct Fails(usize);
+        impl Read for Fails {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.0 == 0 {
+                    return Err(io::Error::other("disk gone"));
+                }
+                let n = self.0.min(buf.len());
+                buf[..n].fill(0);
+                self.0 -= n;
+                Ok(n)
+            }
+        }
+        for before in [0, 5] {
+            let err = parse(Fails(before)).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::Other, "after {before} octets");
+            let err = peer_entry_counts(Fails(before), Window::ALL).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::Other, "after {before} octets");
+        }
+    }
+
+    /// One record of a generated stream: either a `RIB_IPV4_UNICAST` for a
+    /// /24 with one entry from peer 0, or a record of a type the readers skip
+    /// with a body of the given length (possibly 0).
+    #[derive(Debug, Clone)]
+    enum Rec {
+        Rib(u8),
+        Skipped {
+            mrt_type: u16,
+            subtype: u16,
+            len: usize,
+        },
+    }
+
+    impl Rec {
+        fn bytes(&self) -> Vec<u8> {
+            match self {
+                Self::Rib(third) => {
+                    rib_record(Ipv4Addr::new(198, 51, *third, 0), &[(0, &[0x40, 1, 1, 0])])
+                }
+                Self::Skipped {
+                    mrt_type,
+                    subtype,
+                    len,
+                } => {
+                    let mut out = mrt_header(*mrt_type, *subtype, u32::try_from(*len).unwrap());
+                    out.resize(MRT_HEADER_LEN + len, 0xA5);
+                    out
+                }
+            }
+        }
+    }
+
+    fn rec() -> impl proptest::strategy::Strategy<Value = Rec> {
+        use proptest::prelude::*;
+        prop_oneof![
+            any::<u8>().prop_map(Rec::Rib),
+            (
+                prop_oneof![Just(16u16), Just(17), Just(12)],
+                0u16..8,
+                0usize..40,
+            )
+                .prop_map(|(mrt_type, subtype, len)| Rec::Skipped {
+                    mrt_type,
+                    subtype,
+                    len
+                }),
+            (prop_oneof![Just(1u16), Just(4)], 0usize..40).prop_map(|(subtype, len)| {
+                Rec::Skipped {
+                    mrt_type: MRT_TYPE_TABLE_DUMP_V2,
+                    subtype,
+                    len,
+                }
+            }),
+        ]
+    }
+
+    proptest::proptest! {
+        /// Cut a stream of whole records at every offset. The expected result
+        /// comes from the record list, not from the parser: at an offset where
+        /// a record starts every API succeeds and `parse` yields the IPv4
+        /// prefixes of the records before the cut; anywhere else every API
+        /// fails with `UnexpectedEof`.
+        #[test]
+        fn a_stream_cut_anywhere_but_a_record_boundary_is_an_error(
+            recs in proptest::collection::vec(rec(), 0..6),
+        ) {
+            let mut data = Vec::new();
+            let mut boundaries = vec![0usize];
+            for r in &recs {
+                data.extend(r.bytes());
+                boundaries.push(data.len());
+            }
+            for cut in 0..=data.len() {
+                let got = every_reader(&data[..cut]);
+                let Some(whole) = boundaries.iter().position(|b| *b == cut) else {
+                    proptest::prop_assert_eq!(got, ALL_EOF, "cut {}", cut);
+                    continue;
+                };
+                proptest::prop_assert_eq!(got, ALL_OK, "cut {}", cut);
+                let expected: Vec<Ipv4Addr> = recs[..whole]
+                    .iter()
+                    .filter_map(|r| match r {
+                        Rec::Rib(t) => Some(Ipv4Addr::new(198, 51, *t, 0)),
+                        Rec::Skipped { .. } => None,
+                    })
+                    .collect();
+                let entries = parse(&data[..cut]).unwrap();
+                proptest::prop_assert_eq!(prefixes(&entries), expected);
+            }
+        }
     }
 
     #[test]

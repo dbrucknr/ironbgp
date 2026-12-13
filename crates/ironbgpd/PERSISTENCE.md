@@ -332,8 +332,8 @@ partial set.
   **before** it holds any session. The routes learned from peers are therefore missing from
   startup until the sessions are up and have been received again: up to `replay_timeout` longer
   than without holding. Meanwhile traffic for those destinations follows another route the host
-  has, or has none. `selection_deferral_time` adds nothing to this, as it delays only what is
-  advertised. The removal and the gap are read from the code; no test restarts a daemon that has
+  has, or has none. `selection_deferral_time`, if set, lengthens this: the learned routes are
+  not selected or installed until it releases (RFC 4724 §4.1, ADR-089). The removal and the gap are read from the code; no test restarts a daemon that has
   installed routes. What the hold does with kernel installs from a first start is covered by
   [`replay_fib.rs`](../../tools/ironbgp-e2e/tests/replay_fib.rs).
 - If a peer did **not** see the old session close (power loss, a partition), RFC 4724 §4.2 has it

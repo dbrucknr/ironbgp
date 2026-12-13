@@ -60,7 +60,8 @@ pub(crate) enum Need {
 pub(crate) struct Requirements {
     /// Required with `[daemon] fib_required = true`.
     pub(crate) fib: Need,
-    /// Required with `[daemon.rpki] reject_invalid = true`.
+    /// Required with `[daemon.rpki] reject_invalid = true` or
+    /// `reject_invalid_on_export = true`.
     pub(crate) rpki: Need,
 }
 

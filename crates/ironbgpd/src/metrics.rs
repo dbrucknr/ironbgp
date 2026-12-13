@@ -50,7 +50,7 @@
 //     ironbgpd_state_lock_wait_seconds{kind}                     — time queued for the DaemonState lock
 //     ironbgpd_state_lock_hold_seconds{kind}                     — time the guard was held; kind names the call site
 //                                                                      (event_batch|rpki_reeval|rpki_install|fib_change|fib_recompute|gr_deadline|
-//                                                                       selection_deferral|max_prefix_idle|mrai|outbound_pump|
+//                                                                       selection_deferral|selection_step|max_prefix_idle|mrai|outbound_pump|
 //                                                                       outbound_heartbeat|grpc_* writes|grpc_read_* reads);
 //                                                                      buckets from 50 µs to 30 s, finer around a few ms.
 //                                                                      A management batch is one sample per hold
@@ -60,8 +60,13 @@
 //     ironbgpd_originated_store_journal_wait_seconds{kind}       — with the originated-route store on, how long a single
 //                                                                      change waited for the store's journal before it was
 //                                                                      written (kind: grpc_originate|grpc_withdraw). A batch
-//                                                                      holds the journal one hold at a time, so this is at
-//                                                                      most one batch hold and its store write (#523)
+//                                                                      holds the journal for one write of its originations or
+//                                                                      one hold of its withdrawals (#523, ADR-088)
+//     ironbgpd_originated_store_syncs_total                      — with the originated-route store on, flushes
+//                                                                      (fdatasync) of the store finished. One flush covers
+//                                                                      every write made before it began (group commit,
+//                                                                      ADR-088, #548)
+//     ironbgpd_originated_store_writes_per_sync                  — histogram: the writes each of those flushes covered
 //     ironbgpd_event_loop_batch_events                           — events coalesced under one `event_batch` lock hold
 //     ironbgp_session_event_send_blocked_seconds{peer}           — how long a session's events waited for room in its full
 //                                                                      event channel. The task is not parked: it holds the events,
@@ -219,6 +224,10 @@ fn build(bind: SocketAddr) -> Result<(PrometheusRecorder, ExporterFuture), Build
         .set_buckets_for_metric(Matcher::Suffix("_seconds".to_string()), LATENCY_BUCKETS)?
         .set_buckets_for_metric(
             Matcher::Full("ironbgpd_event_loop_batch_events".to_string()),
+            BATCH_BUCKETS,
+        )?
+        .set_buckets_for_metric(
+            Matcher::Full("ironbgpd_originated_store_writes_per_sync".to_string()),
             BATCH_BUCKETS,
         )?
         // A full match wins over the `_seconds` suffix above.

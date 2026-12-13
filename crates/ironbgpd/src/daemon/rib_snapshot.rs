@@ -9,7 +9,7 @@ use ironbgp_rib::{
     LocRib,
     next_hop::{NextHopTreatment, OriginatedNextHop},
 };
-use ironbgp_types::{Nlri, PeerType, Role};
+use ironbgp_types::{Asn, Nlri, PeerType, Role};
 
 /// Immutable-ish snapshot of the read-heavy routing state.
 ///
@@ -155,6 +155,13 @@ pub(super) fn originated_next_hops(peer: &crate::config::PeerConfig) -> Option<O
 }
 
 impl RibSnapshot {
+    /// The AS a route carries when it leaves us: the Confederation
+    /// Identifier for a member of a confederation (RFC 5065 §4.1), else our
+    /// own.
+    pub(crate) fn public_as(&self) -> Asn {
+        Asn::new(self.confederation_id.unwrap_or(self.local_as))
+    }
+
     /// How `peer`'s session treats the `NEXT_HOP` of an IPv4 route.
     pub(crate) fn next_hop_treatment_v4(&self, peer: &IpAddr) -> NextHopTreatment {
         NextHopTreatment::new(

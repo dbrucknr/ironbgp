@@ -483,3 +483,25 @@ builds an image under another tag.
 **Check.** Does the result say which image IDs ran? Could another checkout
 have rebuilt any image the test starts, mock peers included, between the build
 and the run?
+
+## 22. A mutant is seen only on the thread that activated it
+
+**What happened.** `daemon::mutants` keeps the active mutant in a thread
+local. #548's negative controls were first written for tokio's
+multi-threaded test runtime, and one mutant was to be read by the store's own
+flushing thread. Neither would have seen the mutant: the code under test
+would have been the correct code, and a control asserting only "something
+differs" could not tell. Found in review before the first run; the controls
+now run on a current-thread runtime, and the store captures the flushing
+thread's mutant when it opens. A second control did fail at its first run:
+it waited for "two tasks waiting for a flush" on a counter the setup had
+already raised to two, so it looked before the mutant acted, and reported
+nothing. It caught itself only because it asserts the exact failures it
+expects.
+
+**Check.** Where is the mutant read: on the test's thread (a current-thread
+runtime), or on a worker, a blocking-pool thread or a thread the code
+spawns? Capture it where it is activated and pass it on if the code reads it
+elsewhere. Is every counter the test waits on measured from a baseline taken
+just before the step it is about? Does each negative control assert the
+failure it expects?

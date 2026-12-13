@@ -24,6 +24,26 @@ fn taken_port() -> (TcpListener, u16) {
     (listener, port)
 }
 
+/// A port held on both `0.0.0.0` and `[::]` (IPv6-only). The kernel picks
+/// the IPv4 port; the same IPv6 port may already be held by another test
+/// running in parallel, so a port whose IPv6 bind fails is skipped rather
+/// than unwrapped.
+fn taken_dual_stack_port() -> (TcpListener, socket2::Socket, u16) {
+    for _ in 0..100 {
+        let (v4, port) = taken_port();
+        let v6 = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, None).unwrap();
+        v6.set_only_v6(true).unwrap();
+        if v6
+            .bind(&SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port).into())
+            .is_ok()
+        {
+            v6.listen(1).unwrap();
+            return (v4, v6, port);
+        }
+    }
+    panic!("no port was free on both IPv4 and IPv6 in 100 tries");
+}
+
 fn answers_ready(port: u16) -> bool {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(100)) else {
@@ -103,12 +123,7 @@ fn a_taken_health_port_exits_1() {
 #[test]
 fn both_bgp_ports_taken_exits_1() {
     let dir = tempfile::tempdir().unwrap();
-    let (_v4, bgp) = taken_port();
-    let v6 = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, None).unwrap();
-    v6.set_only_v6(true).unwrap();
-    v6.bind(&SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), bgp).into())
-        .unwrap();
-    v6.listen(1).unwrap();
+    let (_v4, _v6, bgp) = taken_dual_stack_port();
     let [grpc, health] = free_ports();
     let config = config(grpc, bgp, health);
     assert_eq!(exit_code(dir.path(), &config, Some(health)), Some(1));
@@ -153,12 +168,7 @@ fn a_taken_health_port_is_found_before_any_session_dials() {
 #[test]
 fn taken_bgp_ports_are_found_before_any_session_dials() {
     let dir = tempfile::tempdir().unwrap();
-    let (_v4, bgp) = taken_port();
-    let v6 = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, None).unwrap();
-    v6.set_only_v6(true).unwrap();
-    v6.bind(&SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), bgp).into())
-        .unwrap();
-    v6.listen(1).unwrap();
+    let (_v4, _v6, bgp) = taken_dual_stack_port();
     let [grpc, health] = free_ports();
     assert_exits_without_dialling(dir.path(), |_| config(grpc, bgp, health), health);
 }

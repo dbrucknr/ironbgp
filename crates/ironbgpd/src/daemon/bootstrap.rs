@@ -33,7 +33,7 @@ use super::{
     gr_local::{ForwardingState, LocalRestartBits, SessionHistory},
     peer::{bind_bgp_listener, run_command_processor, serve_bgp_listener},
     peering::policy_defaults,
-    rpki_feed::install_rpki,
+    rpki_feed::{RovPolicy, install_rpki},
     shutdown::{DaemonSessions, KernelRoutes},
     startup_gate::StartupGate,
 };
@@ -160,8 +160,10 @@ impl Stopped {
     }
 }
 
-/// What the configuration makes necessary for readiness.
-fn requirements(cfg: &config::Config) -> Requirements {
+/// What the configuration makes necessary for readiness. RPKI data is
+/// required when either direction filters on it: without data every route
+/// reads `NotFound` and passes (ADR-090).
+pub(super) fn requirements(cfg: &config::Config) -> Requirements {
     let need = |required| {
         if required {
             Need::Required
@@ -171,7 +173,12 @@ fn requirements(cfg: &config::Config) -> Requirements {
     };
     Requirements {
         fib: need(cfg.daemon.fib_required),
-        rpki: need(cfg.daemon.rpki.as_ref().is_some_and(|r| r.reject_invalid)),
+        rpki: need(
+            cfg.daemon
+                .rpki
+                .as_ref()
+                .is_some_and(|r| r.reject_invalid || r.reject_invalid_on_export),
+        ),
     }
 }
 
@@ -1104,36 +1111,56 @@ async fn start_rpki(
             max_answer_records: rpki_cfg.max_answer_records,
             ..Default::default()
         });
-        supervisor.watch(Task::RpkiClient, client);
-        // Rejecting Invalid routes needs data to judge them by; a lost
-        // connection with data still usable (RFC 8210 §6) does not.
-        let cache = handle.clone();
-        health.probe(Condition::RpkiDataUnavailable, need, move || {
-            unusable_validation_data(&cache.status())
-        });
-        let cache = handle.clone();
-        health.probe(
-            Condition::RpkiCacheDisconnected,
-            Need::Optional,
-            move || {
-                let status = cache.status();
-                (!status.connected).then(|| {
-                    status
-                        .last_error
-                        .unwrap_or_else(|| "not connected yet".to_string())
-                })
-            },
-        );
-        if let Some(reeval) = install_rpki(handle, rpki_cfg.reject_invalid, state).await {
-            supervisor.watch(Task::RpkiReevaluation, reeval);
-        }
-        tracing::info!(
-            host = %rpki_cfg.host,
-            port = rpki_cfg.port,
-            reject_invalid = rpki_cfg.reject_invalid,
-            "RPKI RTR client started"
-        );
+        attach_rpki(handle, client, &rpki_cfg, need, state, health, supervisor).await;
     }
+}
+
+/// Wires a started RTR client into the daemon as `rpki_cfg` says: its health
+/// probes, its supervision, and the validation-based terms the operator set
+/// (RFC 8481 §5): reject-Invalid on import with `reject_invalid = true`, on
+/// export with `reject_invalid_on_export = true` (RFC 8893).
+///
+/// Split from [`start_rpki`] so that a test can hand it a client with known
+/// VRPs and a configuration read from TOML, and see what startup does.
+pub(super) async fn attach_rpki(
+    handle: ironbgp_rpki::RtrHandle,
+    client: tokio::task::JoinHandle<()>,
+    rpki_cfg: &config::RpkiConfig,
+    need: Need,
+    state: &Arc<RwLock<DaemonState>>,
+    health: &Health,
+    supervisor: &mut Supervisor,
+) {
+    supervisor.watch(Task::RpkiClient, client);
+    // Rejecting Invalid routes needs data to judge them by; a lost
+    // connection with data still usable (RFC 8210 §6) does not.
+    let cache = handle.clone();
+    health.probe(Condition::RpkiDataUnavailable, need, move || {
+        unusable_validation_data(&cache.status())
+    });
+    let cache = handle.clone();
+    health.probe(
+        Condition::RpkiCacheDisconnected,
+        Need::Optional,
+        move || {
+            let status = cache.status();
+            (!status.connected).then(|| {
+                status
+                    .last_error
+                    .unwrap_or_else(|| "not connected yet".to_string())
+            })
+        },
+    );
+    if let Some(reeval) = install_rpki(handle, RovPolicy::of(rpki_cfg), state).await {
+        supervisor.watch(Task::RpkiReevaluation, reeval);
+    }
+    tracing::info!(
+        host = %rpki_cfg.host,
+        port = rpki_cfg.port,
+        reject_invalid = rpki_cfg.reject_invalid,
+        reject_invalid_on_export = rpki_cfg.reject_invalid_on_export,
+        "RPKI RTR client started"
+    );
 }
 
 /// RFC 4724 §4.2: "If the session does not get re-established within the

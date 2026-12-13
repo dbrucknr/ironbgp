@@ -154,15 +154,42 @@ pub(crate) enum Mutant {
     /// before its first hold until after its last, as before #523: a single
     /// change waits for the whole batch.
     BatchHoldsJournal,
-    /// A management batch takes the journal per hold but writes all of its
-    /// records at once: its originations before its first hold, its
-    /// withdrawals after its last (#523's rejected alternative). A single
-    /// change between two holds can then be written in another order than
-    /// it is applied.
-    BatchWrittenWhole,
+    /// An origination written ahead and overtaken by a later-written change
+    /// to its prefix (dirty, ADR-088) is applied as it is, not written
+    /// again: the file's last record of the prefix is then not the change
+    /// the RIB applied last.
+    StoreDirtyNotRewritten,
+    /// An origination is applied without waiting for the flush that covers
+    /// its record (ADR-088): a power cut can lose a route a peer was sent.
+    StoreAppliesBeforeFlush,
+    /// A withdrawal, single or batch, is answered without waiting for the
+    /// flush that covers its record (ADR-088): a power cut can lose an
+    /// acknowledged change.
+    StoreAnswersBeforeFlush,
+    /// A flush that fails is taken for one that succeeded (ADR-088): the
+    /// store stays on and is believed after a lost write.
+    StoreFlushFailureIgnored,
     /// A removed peer's Adj-RIB gauge handles are kept (#522): a peer added
     /// again writes through the handles of the peer it replaced.
     RibGaugesKeptOnRemoval,
+    /// RFC 4724 §4.1 deferral holds back advertisement only, as before #546:
+    /// a deferred family's routes are selected into the Loc-RIB as they
+    /// arrive.
+    SelectionNotDeferred,
+    /// A deferred family's changes reach the FIB at once, as before #546.
+    ForwardingNotHeld,
+    /// A released family's pending prefixes are all selected in its first
+    /// hold.
+    SelectionInOneHold,
+    /// A deferred family's pending set keeps every prefix ever named, even
+    /// those nothing holds any more.
+    PendingNotPruned,
+    /// The sweep that keeps a deferred family's pending set within twice the
+    /// routes held never runs.
+    PendingNotSwept,
+    /// `reject_invalid_on_export` installs no export term: egress origin
+    /// validation is configured but never applied (RFC 8893).
+    NoEgressRovTerm,
 }
 
 thread_local! {

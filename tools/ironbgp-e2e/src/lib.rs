@@ -853,10 +853,14 @@ export_default = "accept"
 }
 
 /// Writes an ironbgpd config with `[daemon.rpki]` pointed at `rpki_host`
-/// (the mock RTR server's container IP), for [`RpkiHarness`]. `reject_invalid`
-/// defaults to `true` — exactly the behavior under test. Otherwise identical
-/// to [`write_daemon_config`].
-fn write_daemon_config_rpki(peers: &[(Ipv4Addr, u32)], rpki_host: Ipv4Addr) -> NamedTempFile {
+/// (the mock RTR server's container IP), for [`RpkiHarness`], with the
+/// policy settings `rov` (for example `reject_invalid = true`). Otherwise
+/// identical to [`write_daemon_config`].
+fn write_daemon_config_rpki(
+    peers: &[(Ipv4Addr, u32)],
+    rpki_host: Ipv4Addr,
+    rov: &str,
+) -> NamedTempFile {
     let mut f = NamedTempFile::new().expect("create temp ironbgpd config");
     write!(
         f,
@@ -871,6 +875,7 @@ grpc_port = {IRONBGPD_GRPC_PORT}
 [daemon.rpki]
 host = "{rpki_host}"
 port = {MOCK_RTR_PORT}
+{rov}
 "#
     )
     .expect("write ironbgpd config header");
@@ -2572,7 +2577,7 @@ impl MetricsHarness {
 }
 
 /// Stands up GoBGP + a mock RTR server + ironbgpd (`[daemon.rpki]`
-/// configured, default `reject_invalid = true`) and waits for both the BGP
+/// configured with `reject_invalid = true`) and waits for both the BGP
 /// session and the RTR sync to complete.
 ///
 /// The mock RTR server ([`MOCK_RTR_IMAGE`], built from
@@ -2601,12 +2606,24 @@ pub struct RpkiHarness {
 }
 
 impl RpkiHarness {
+    /// With `reject_invalid = true`: Invalid routes rejected on import.
+    ///
     /// # Panics
     ///
     /// Panics if any container fails to start, the BGP session doesn't
     /// reach `Established` within 30s, or the RTR sync doesn't complete
     /// within 15s.
     pub async fn new() -> Self {
+        Self::with_policy("reject_invalid = true").await
+    }
+
+    /// With `rov`, the `[daemon.rpki]` policy lines (`reject_invalid`, and
+    /// `reject_invalid_on_export` if wanted).
+    ///
+    /// # Panics
+    ///
+    /// As [`RpkiHarness::new`].
+    pub async fn with_policy(rov: &str) -> Self {
         let test_id = alloc_test_id();
         let grpc_host_port = alloc_grpc_port();
 
@@ -2640,7 +2657,7 @@ impl RpkiHarness {
         let mock_rtr_id = mock_rtr.id().to_owned();
         let mock_rtr_addr = container_network_ip(&mock_rtr_id, &network_name);
 
-        let ironbgpd_config = write_daemon_config_rpki(&[(gobgpd_addr, 65001)], mock_rtr_addr);
+        let ironbgpd_config = write_daemon_config_rpki(&[(gobgpd_addr, 65001)], mock_rtr_addr, rov);
         let ironbgpd_config_path = ironbgpd_config.path().to_str().unwrap().to_owned();
 
         let ironbgpd = ironbgpd_image()
@@ -3498,6 +3515,36 @@ pub async fn wait_for_established(
         {
             return Ok(());
         }
+    }
+}
+
+/// Polls until ironbgpd counts at least `count` routes in `peer`'s
+/// Adj-RIB-In: what it has received, whether or not it has selected them
+/// (RFC 4724 §4.1 defers selection, not receipt).
+///
+/// # Errors
+///
+/// Returns `Err(String)` if `timeout` expires first.
+pub async fn wait_for_received(
+    client: &mut IronbgpClient,
+    peer: impl Into<IpAddr>,
+    count: u32,
+    timeout: Duration,
+) -> Result<(), String> {
+    let peer: IpAddr = peer.into();
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if let Ok(p) = client.get_peer(peer).await
+            && p.prefixes_received >= count
+        {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() > deadline {
+            return Err(format!(
+                "timed out waiting for {count} route(s) received from {peer}"
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
 
@@ -7621,6 +7668,8 @@ pub struct SelectionDeferralHarness {
     pub client: IronbgpClient,
     /// Container ID of the GR-capable mock source peer.
     pub source_id: String,
+    /// IP of the source peer as seen by ironbgpd.
+    pub source_addr: Ipv4Addr,
     /// Container ID of the plain GoBGP observer peer.
     pub observer_id: String,
     /// IP of the observer container as seen by ironbgpd — use with
@@ -7724,6 +7773,7 @@ impl SelectionDeferralHarness {
             _daemon_config: daemon_config,
             client,
             source_id,
+            source_addr,
             observer_id,
             observer_addr,
             ironbgpd_id,
@@ -7856,6 +7906,10 @@ pub struct TwoSourceSelectionDeferralHarness {
     _observer_config: NamedTempFile,
     _daemon_config: NamedTempFile,
     pub client: IronbgpClient,
+    /// IP of the first source peer as seen by ironbgpd.
+    pub source_first_addr: Ipv4Addr,
+    /// IP of the second source peer as seen by ironbgpd.
+    pub source_second_addr: Ipv4Addr,
     /// IP of the observer container as seen by ironbgpd — use with
     /// `wait_for_gobgp_rib_entry`/`gobgp_rib_text`.
     pub observer_addr: Ipv4Addr,
@@ -7972,6 +8026,8 @@ impl TwoSourceSelectionDeferralHarness {
             _observer_config: observer_config,
             _daemon_config: daemon_config,
             client,
+            source_first_addr,
+            source_second_addr,
             observer_addr,
             observer_id,
             _network: network,

@@ -372,7 +372,7 @@ async fn daemon_with_rpki(
 ) -> Arc<RwLock<DaemonState>> {
     let (state, _) = make_state(65001, &[(STARTUP_PEER, 65002)]);
     let state = Arc::new(RwLock::new(state));
-    install_rpki(rtr.clone(), reject_invalid, &state).await;
+    install_rpki(rtr.clone(), RovPolicy::import(reject_invalid), &state).await;
     state
 }
 
@@ -554,7 +554,7 @@ async fn runtime_and_startup_peers_get_the_same_import_terms() {
             vec![],
         );
         let state = Arc::new(RwLock::new(state));
-        install_rpki(rtr.clone(), true, &state).await;
+        install_rpki(rtr.clone(), RovPolicy::import(true), &state).await;
         let mut state = state.write().await;
         let (tx, _runtime_rx) = mpsc::channel(64);
         assert!(state.add_peer(&runtime_config, tx));
@@ -570,6 +570,274 @@ async fn runtime_and_startup_peers_get_the_same_import_terms() {
             state.import_policies_v6[&STARTUP_PEER].len(),
             "IPv6 terms for a peer in AS {remote_as}"
         );
+    }
+}
+
+// ── The operator's setting decides (issue #550) ──────────────────────────
+//
+// RFC 8481 §5 (updating RFC 6811): "Once routes are evaluated and have their
+// state set, the operator should be in complete control of any policy
+// applied based on the evaluation state. Absent specific operator
+// configuration, policy MUST NOT be applied." Configuring a cache is not
+// choosing a policy, so `[daemon.rpki]` without `reject_invalid` is refused,
+// and the value written decides, at startup and for a peer added later.
+//
+// RFC 7999 §3.3: "An operator MUST ensure that origin validation techniques
+// [...] do not inadvertently block legitimate announcements carrying the
+// BLACKHOLE community." That holds whatever the setting.
+
+const OP_LOCAL_AS: u32 = 64496;
+const OP_STARTUP: (IpAddr, u32) = (IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)), 64497);
+const OP_RUNTIME: (IpAddr, u32) = (IpAddr::V4(Ipv4Addr::new(192, 0, 2, 3)), 64498);
+/// The only AS the ROAs authorize; neither peer is it.
+const OP_ROA_AS: u32 = 64511;
+/// What one peer announces, in (IPv4, IPv6) pairs. Each peer has its own
+/// prefixes, so that one peer's route in the Loc-RIB cannot stand in for the
+/// other's.
+#[derive(Clone, Copy)]
+struct Announced {
+    /// Covered by a ROA for another AS: RFC 6811 §2 Invalid.
+    invalid: (&'static str, &'static str),
+    /// Covered by no ROA: NotFound, accepted under either setting.
+    not_found: (&'static str, &'static str),
+    /// Inside the authorized BLACKHOLE scope and longer than the ROA's
+    /// maxLength: Invalid as unicast, a legitimate blackhole request when
+    /// tagged.
+    blackhole: (&'static str, &'static str),
+}
+
+const OP_ANNOUNCED: [Announced; 2] = [
+    Announced {
+        invalid: ("198.51.100.0/25", "2001:db8:100:1::/64"),
+        not_found: ("203.0.113.0/25", "2001:db8:200:1::/64"),
+        blackhole: ("198.51.100.77/32", "2001:db8:100::77/128"),
+    },
+    Announced {
+        invalid: ("198.51.100.128/25", "2001:db8:100:2::/64"),
+        not_found: ("203.0.113.128/25", "2001:db8:200:2::/64"),
+        blackhole: ("198.51.100.200/32", "2001:db8:100::78/128"),
+    },
+];
+
+/// A daemon configuration as an operator writes it, with `rpki_lines` in its
+/// `[daemon.rpki]` table and one peer, which may send BLACKHOLE requests for
+/// the ROAs' prefixes.
+fn operator_file(rpki_lines: &str) -> String {
+    format!(
+        "[daemon]\nlocal_as = {OP_LOCAL_AS}\nbgp_id = \"192.0.2.1\"\n\
+         \n[daemon.rpki]\nhost = \"192.0.2.10\"\n{rpki_lines}\n{}",
+        operator_peer(OP_STARTUP)
+    )
+}
+
+fn operator_peer((address, remote_as): (IpAddr, u32)) -> String {
+    format!(
+        "\n[[peers]]\naddress = \"{address}\"\nremote_as = {remote_as}\n\
+         import_default = \"accept\"\nexport_default = \"accept\"\n\
+         blackhole_authorized_prefixes = [\"198.51.100.0/24\", \"2001:db8:100::/48\"]\n"
+    )
+}
+
+/// The file read as startup reads it (`preflight`), or the error startup
+/// would print.
+fn read_operator_file(text: &str) -> Result<config::Config, String> {
+    toml::from_str(text).map_err(|e| config::describe_toml_error(&e, Some(text)))
+}
+
+/// ROAs for AS 64511 at each Invalid prefix, `maxLength` = its length.
+fn operator_roas() -> ironbgp_rpki::RtrHandle {
+    ironbgp_rpki::for_testing(
+        [(Ipv4Addr::new(198, 51, 100, 0), 24, 24, OP_ROA_AS)],
+        [("2001:db8:100::".parse().unwrap(), 48, 48, OP_ROA_AS)],
+    )
+}
+
+fn op_update_v4(ip: IpAddr, asn: u32, prefix: &str, tags: &[Community]) -> UpdateMessage {
+    let mut attributes = vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath::from_sequence(vec![Asn::new(asn)])),
+        PathAttribute::NextHop(must_v4(ip)),
+    ];
+    if !tags.is_empty() {
+        attributes.push(PathAttribute::Communities(tags.to_vec()));
+    }
+    UpdateMessage {
+        withdrawn: vec![],
+        attributes,
+        announced: vec![nlri(prefix)],
+    }
+}
+
+fn op_update_v6(asn: u32, prefix: &str, tags: &[Community]) -> UpdateMessage {
+    let mut attributes = vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath::from_sequence(vec![Asn::new(asn)])),
+        PathAttribute::MpReachNlri(MpReachNlri {
+            afi_safi: AfiSafi::IPV6_UNICAST,
+            next_hop: NextHop::V6("2001:db8:ffff::1".parse().unwrap()),
+            prefixes: vec![Prefix::V6(nlri_v6(prefix))],
+        }),
+    ];
+    if !tags.is_empty() {
+        attributes.push(PathAttribute::Communities(tags.to_vec()));
+    }
+    UpdateMessage {
+        withdrawn: vec![],
+        attributes,
+        announced: vec![],
+    }
+}
+
+/// What one peer's announcements came to.
+#[derive(Debug, PartialEq, Eq)]
+struct Outcome {
+    /// The Invalid prefixes are in the (IPv4, IPv6) Loc-RIB.
+    invalid_installed: (bool, bool),
+    /// The NotFound prefixes are in the (IPv4, IPv6) Loc-RIB.
+    not_found_installed: (bool, bool),
+    /// The BLACKHOLE host routes were given null routes (IPv4, IPv6).
+    blackholed: (bool, bool),
+}
+
+/// Establishes `(ip, asn)` and announces `what`, the BLACKHOLE host routes
+/// tagged.
+fn announce_all(
+    state: &mut DaemonState,
+    (ip, asn): (IpAddr, u32),
+    what: Announced,
+    fib: &RecordingFib,
+) -> Outcome {
+    state.on_established(
+        ip,
+        must_v4(ip),
+        PeerType::External,
+        asn,
+        90,
+        &[
+            Capability::MultiProtocol(AfiSafi::IPV4_UNICAST),
+            Capability::MultiProtocol(AfiSafi::IPV6_UNICAST),
+        ],
+        None,
+    );
+    for prefix in [what.invalid.0, what.not_found.0] {
+        state.on_route_update(ip, op_update_v4(ip, asn, prefix, &[]));
+    }
+    for prefix in [what.invalid.1, what.not_found.1] {
+        state.on_route_update(ip, op_update_v6(asn, prefix, &[]));
+    }
+    let (host_v4, host_v6) = what.blackhole;
+    let bh = [Community::BLACKHOLE];
+    state.on_route_update(ip, op_update_v4(ip, asn, host_v4, &bh));
+    state.on_route_update(ip, op_update_v6(asn, host_v6, &bh));
+
+    let v4 = |p: &str| state.rib.loc_rib.best(&nlri(p)).is_some();
+    let v6 = |p: &str| state.rib.loc_rib_v6.best(&nlri_v6(p)).is_some();
+    Outcome {
+        invalid_installed: (v4(what.invalid.0), v6(what.invalid.1)),
+        not_found_installed: (v4(what.not_found.0), v6(what.not_found.1)),
+        blackholed: (
+            fib.blackhole_v4
+                .lock()
+                .unwrap()
+                .contains(&(nlri(host_v4), true)),
+            fib.blackhole_v6
+                .lock()
+                .unwrap()
+                .contains(&(nlri_v6(host_v6), true)),
+        ),
+    }
+}
+
+/// A `[daemon.rpki]` table that does not say what to do with Invalid routes
+/// is refused when the file is read, and the error names the setting, both
+/// values and the clause, at the table's line.
+#[test]
+fn a_cache_without_reject_invalid_is_refused_with_what_to_set_and_why() {
+    let text = operator_file("");
+    let shown = read_operator_file(&text).err().expect(
+        "RFC 8481 §5: a [daemon.rpki] table without reject_invalid must be refused, \
+         not given a policy the operator did not choose",
+    );
+    for needed in [
+        "[daemon.rpki] needs `reject_invalid`",
+        "true to reject routes whose RPKI validation state is Invalid",
+        "false to validate and report without filtering",
+        "RFC 8481 §5",
+        "Absent specific operator configuration, policy MUST NOT be applied",
+    ] {
+        assert!(shown.contains(needed), "missing {needed:?} in: {shown}");
+    }
+    let table_line = text.lines().position(|l| l == "[daemon.rpki]").unwrap() + 1;
+    assert!(
+        shown.ends_with(&format!("(line {table_line})")),
+        "the error should point at the [daemon.rpki] table: {shown}"
+    );
+
+    // A value of the wrong type is still refused, not read as missing.
+    assert!(read_operator_file(&operator_file("reject_invalid = \"yes\"")).is_err());
+}
+
+/// The written value decides, at startup and for a peer added at run time,
+/// in both families: `false` filters nothing, `true` rejects exactly the
+/// Invalid routes. Under either value NotFound routes are accepted and an
+/// authorized BLACKHOLE request is honored though its route is Invalid.
+///
+/// Startup is `build_daemon` with the parsed file and `attach_rpki`, the
+/// functions `run_until` calls; the runtime peer arrives through `add_peer`,
+/// the `AddPeer` path.
+#[tokio::test]
+async fn the_written_reject_invalid_decides_at_startup_and_for_added_peers() {
+    for reject_invalid in [false, true] {
+        let cfg = read_operator_file(&operator_file(&format!(
+            "reject_invalid = {reject_invalid}"
+        )))
+        .expect("an explicit setting is accepted");
+        let rpki_cfg = cfg.daemon.rpki.clone().expect("[daemon.rpki]");
+        assert_eq!(rpki_cfg.reject_invalid, reject_invalid);
+
+        let (spawn_fn, _sessions) = super::run_with::make_mock_spawn();
+        let (state, ..) = build_daemon(&cfg, spawn_fn).await;
+        let fib = with_recording_fib(&mut *state.write().await);
+        let health = crate::supervision::health::Health::new();
+        let mut supervisor = crate::supervision::Supervisor::new(health.clone());
+        let client = tokio::spawn(std::future::pending::<()>());
+        crate::daemon::bootstrap::attach_rpki(
+            operator_roas(),
+            client,
+            &rpki_cfg,
+            crate::supervision::health::Need::Optional,
+            &state,
+            &health,
+            &mut supervisor,
+        )
+        .await;
+
+        let mut guard = state.write().await;
+        let runtime: config::PeerConfig = toml::from_str::<config::Config>(&format!(
+            "[daemon]\nlocal_as = {OP_LOCAL_AS}\nbgp_id = \"192.0.2.1\"\n{}",
+            operator_peer(OP_RUNTIME)
+        ))
+        .unwrap()
+        .peers
+        .remove(0);
+        let (tx, _runtime_rx) = mpsc::channel(64);
+        assert!(guard.add_peer(&runtime, tx), "AddPeer refused");
+
+        let expected = Outcome {
+            invalid_installed: (!reject_invalid, !reject_invalid),
+            not_found_installed: (true, true),
+            blackholed: (true, true),
+        };
+        for ((name, peer), what) in [("startup", OP_STARTUP), ("AddPeer", OP_RUNTIME)]
+            .into_iter()
+            .zip(OP_ANNOUNCED)
+        {
+            assert_eq!(
+                announce_all(&mut guard, peer, what, &fib),
+                expected,
+                "{name} peer, reject_invalid = {reject_invalid}"
+            );
+        }
     }
 }
 

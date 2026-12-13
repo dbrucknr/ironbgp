@@ -578,6 +578,7 @@ dependencies = [
  "ironbgp-types",
  "libc",
  "libfuzzer-sys",
+ "metrics",
  "prost",
  "prost-types",
  "tokio",

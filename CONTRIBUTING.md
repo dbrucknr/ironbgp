@@ -180,6 +180,24 @@ name=ironbgp-linux-target-` and remove the ones for worktrees you deleted.
 **Rule of thumb:** run `just lint-linux` whenever you touch Linux-gated code.
 For all other changes, `just ci` is sufficient.
 
+### The other direction: Linux-only code without a gate
+
+On Linux the reverse happens: a Linux-only item used without a `cfg` gate,
+such as `getrusage(UsageWho::RUSAGE_THREAD)` (issue #519), compiles, and then
+the macOS build fails. A test helper used only by Linux-gated tests is dead
+code on macOS, which `-D warnings` rejects. CI's "macOS type-check" job
+catches both. To run it locally from Linux:
+
+```sh
+rustup target add aarch64-apple-darwin
+just check-macos
+```
+
+It type-checks every crate's tests and links nothing; `scripts/check-macos-tests.sh`
+explains how it gets past the C dependencies. Gate the code with
+`#[cfg(target_os = "linux")]` and give other platforms a fallback, as
+`lock_timing::trace` does for its per-thread counters.
+
 ### Common Linux-only lint violations
 
 These are the ones that have bitten us. All are in pedantic and invisible on macOS:

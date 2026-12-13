@@ -3161,7 +3161,9 @@ longer refused for not pairing with the connection that is gone.
 *Amended 2026-12-12 (#523):* with the originated-route store on (ADR-073), decision 1 did
 not hold: a batch kept the store's journal for all of its holds. A batch now takes the
 journal for one hold at a time; see "Amendment: one hold at a time with the store too" at
-the end.
+the end. *Amended 2026-12-13 (#548, ADR-088):* with the store, a batch of originations writes
+all its entries first and no longer holds the journal while it applies; a single change still
+waits for at most one hold, at the state lock.
 
 ### Context
 
@@ -4330,7 +4332,9 @@ ADR-019 decisions 1, 5 and 6; ADR-027 and ADR-062 are unchanged.
 *Amendment proposed 2026-12-13:* what F = 1 after a crash must establish, and retiring the store; see the end.
 *Amended 2026-12-10 (#501):* a store begun by a start that did not believe its predecessor
 is believed only once confirmed; see "Amendment: a new store is confirmed before it is
-believed" at the end.
+believed" at the end. *Amended 2026-12-13 (#548):* records are flushed by group commit, and
+originations are written ahead and applied once a flush covers them (ADR-088). The guarantee
+in decision 2 is unchanged.
 
 ### Context
 
@@ -5857,3 +5861,354 @@ on a session task's panic, which ADR-032 recovers from.
   named and counted; without the layer it goes unnoticed; a child process exits 1
   with the ERROR line), `daemon/policy_cancel_tests.rs` (a policy change's panic is
   reported, also after its caller has gone), and `management/catch_panic.rs`.
+
+---
+
+## ADR-088 — The originated-route store flushes by group commit; originations are written ahead and applied in lock order
+
+**Date:** 2026-12-13
+**Status:** Accepted (issue #548). Amends ADR-073 decision 2 ("appended and flushed under a
+lock held from before it is applied until after") and ADR-064's amendment of 2026-12-12
+(#523, "one hold at a time with the store too"). ADR-073's guarantee is unchanged.
+
+### Context
+
+#536 (#523) took the store's journal once per hold of a batch, and each turn wrote and
+flushed (`fdatasync`) its own records before or after applying them. The guarantee was right,
+but every flush ran alone and in series: about 2,400 holds for 2.9M routes, each waiting
+some 6 ms for its flush, and each single change paid its own flush in turn with them. On the
+2026-12-13 quiet-window run (an NVMe disk, 2.9M /32s in batches of 100,000, release build),
+loading took 53.1 s with a change pair every 20 ms and 22.2 s with one a second, against
+12.6 s and 7.2 s before #536 and 5.9 s and 5.7 s with the store off; strace showed 14,185
+`fdatasync`s from one thread, median 6.07 ms. #536's point, the single-change latency during
+the load (p99 459 ms before, 28 ms after), must not regress.
+
+### What has to stay true (ADR-073)
+
+1. **Superset.** At every instant the store on disk holds every route a peer could have been
+   sent: an origination is on disk before it is applied.
+2. **Order.** Replaying the file (last record of a prefix wins) gives the RIB, once no change
+   is part way.
+3. **Acknowledged survives.** No change is answered before its record is on disk. A power cut
+   keeps only what a finished flush covered; a kill keeps everything written.
+4. **A failed write or flush turns the store off** and invalidates it before any change
+   goes on, and every change is still applied (blocks matter more than the claim).
+5. **ADR-064:** a single change waits for at most one hold of a batch.
+
+### Decision
+
+1. **Group commit.** A write appends records without flushing. One thread per store flushes
+   in a loop: a flush begins as soon as the last one ended if anything was written since it
+   began, and covers every byte written before it began (it reads the written position, then
+   calls `fdatasync`). There is no timer and no size threshold. Whoever needs a record on
+   disk waits for the flush that covers it (`OriginatedStore::durable`). Positions count bytes
+   written since the store opened, across compactions; a compaction, which flushes its new
+   file whole and its directory, covers everything written before it.
+2. **Originations are written ahead.** A batch writes all of its records first, 16,384
+   entries per turn at the journal (`grpc_batch::WRITE_CHUNK`), then applies them in holds as
+   flushes cover them. A hold applies only covered entries and stops at the hold's limits,
+   as without the store. A batch so makes a handful of flushes, not one per hold. A single
+   origination writes its record under the journal, releases it, waits for the flush, and
+   then takes the state lock: it holds up no other writer while it waits.
+3. **Written and not yet applied is *pending*, and the state lock still decides the
+   order.** A change to a prefix applied (under the state lock) while an origination of it
+   that was written *earlier* is pending marks that origination *dirty*: a withdrawal marks
+   every pending origination of its prefix, an origination those written before it. A dirty
+   origination is written again, and flushed, before it is applied: the hold stops before
+   it, or the single change takes the journal again. Each check and mark is made under the
+   state lock that applies the change, so none can come between them.
+4. **Withdrawals** are applied and then written, as before, under the journal for one hold;
+   they are not flushed hold by hold. A withdraw batch waits once, at the end, for the flush
+   that covers its last write, and a single withdrawal waits for its own, before answering;
+   a batch stopped part way waits too, since its answer says what was applied.
+5. **A flush that fails** (EIO, or any error) fails the store as a failed write does: the
+   file is invalidated under the flush lock (so that a compaction cannot rename a file over
+   it meanwhile), then every waiter is let go and applies its change, and the failure is
+   reported once. The thread ends; nothing more is flushed. A later `fsync` that succeeds
+   would prove nothing (a lost write is reported once), so the store never comes back
+   within the process.
+6. **Metrics:** `ironbgpd_originated_store_syncs_total` (flushes finished) and
+   `ironbgpd_originated_store_writes_per_sync` (a histogram of the writes each covered).
+
+### Why the guarantee holds
+
+- **Superset (1).** An origination, single or batch, is applied only once a finished flush
+  covers its record (decision 2), or covers its later copy if it was dirty (decision 3). A
+  withdrawal not yet on disk leaves the route in the store: extra, which ADR-073 allows.
+- **Order (2).** Call a change's position the position of its record (for a dirty
+  origination written again, the later copy). *Claim: the change the RIB applied last to a
+  prefix has the greatest position of that prefix's applied changes.* Take two changes to
+  one prefix, *b* applied before *a*, and suppose *a*'s position is lower.
+  - If *a* is a withdrawal: it is written after it is applied, and holds the journal from
+    before applying until after writing, so every record written before *a*'s apply,
+    *b*'s among them, has a lower position. Contradiction.
+  - If *a* is an origination: its record was written before *b* was applied (*b* is written
+    later, and *b* applied before *a*). So when *b* was applied, *a* was pending and written
+    earlier, and *b* marked it dirty. A dirty origination is not applied as it is: it is
+    written again, which gives it a position greater than *b*'s. Contradiction.
+  Records never applied are originations cut off (extra routes, allowed) or originations
+  overtaken and written again (an earlier copy, which a later record of the prefix
+  follows). So replaying the file gives the RIB.
+- **Acknowledged (3).** An origination is answered after it is applied, so after its flush; a
+  withdrawal, single or batch, waits for its flush before answering. A kill keeps more than
+  a power cut (the page cache survives the process), so it loses nothing either.
+- **Failure (4).** Waiters are let go only after the invalidation (decision 5). The flush
+  thread checks nothing else, so a failure cannot be lost.
+- **ADR-064 (5).** A single change waits at the journal for at most one batch write of
+  16,384 entries (about 1 MiB into the page cache) or one hold of a withdraw batch, and at
+  the state lock for at most one hold. While it waits for its flush, it holds neither lock,
+  and batch holds go on: those are not waits for the batch.
+
+### What changes for a caller
+
+Nothing in the RIB: the state lock's order decides, with the store on as without it (ADR-064,
+"Per-prefix order is the lock's order"). The store, between a batch's start and its end,
+holds the batch's originations not yet applied; a batch cut off (a stop, a caller that goes
+away) leaves all of them in the store, not only those of the hold under way. ADR-073 allows
+both. A single change to a prefix a batch has written and not yet applied makes the batch
+write that entry again and wait for one more flush.
+
+### Options considered
+
+- **A flush per hold, as #536 had.** Correct, and some four times slower than the
+  measurement above; each single change also paid a flush in series with the batch.
+- **A timer (flush every N ms).** Adds a wait to every change and a setting to tune. The loop
+  that flushes as soon as the last flush ended groups as much as the disk's own latency
+  allows, and adds nothing when the disk is fast.
+- **Apply first, flush before answering.** Breaks the superset rule: a peer can be sent a
+  route the disk does not yet hold (ADR-073 rejected "flush periodically" for this).
+- **Order applies by position (a ticket per change).** A single change would wait for every
+  entry a batch wrote ahead of it, which is the whole batch.
+- **Skip an overtaken origination instead of writing it again.** Equally correct for the
+  store, but the RIB's order would depend on the store being on: the batch's entry would lose
+  to a single change that took the state lock before it, unlike without the store.
+- **Wait for a pending entry instead of marking it.** A single change to a prefix a batch had
+  written would wait for the batch to reach it.
+
+### Costs and limits
+
+- A power cut can leave records written and not flushed with holes in them. A start reads
+  that as damage and sets F = 0 (ADR-073: "a whole record that is wrong anywhere is
+  damage"). Before, the window was one hold's run; now it is whatever one flush covers. It
+  never makes a start believe less than was acknowledged
+  (`a_power_cut_during_a_load_starts_with_what_was_flushed`: a cut at the last flush or
+  inside a record gives F = 1 with every acknowledged route; a hole in the unflushed tail
+  gives F = 0). Telling such a tail from real damage, and cutting it off as a write-ahead
+  log does, needs the start to know where the last flush ended; that is a follow-up, not
+  part of this decision.
+- Each batch of originations with the store on keeps its prefixes and a sorted copy (some
+  24 bytes an entry) while it runs, built off the async workers. A hold checks for dirty
+  entries and, when another request has pending entries, looks each applied prefix up in
+  theirs: a binary search per entry, under the state lock. With no other request pending,
+  nothing per entry.
+- One thread per store, idle when nothing is written.
+- Not benchmarked here: the 2.9M load (§D of the 2026-12-13 run) with the store on, against
+  main's 53.1 s / 22.2 s load and 31.3 s / 15.2 s withdrawal, and the urgent-change p99 of
+  28 ms. The pilot's disk needs its own run.
+
+### Evidence
+
+`grpc_batch_tests.rs`:
+
+- `a_load_of_2_9m_routes_flushes_far_fewer_times_than_it_holds_the_lock`: 2.9M routes in
+  batches of 100,000 with holds of 1,200 entries; counted, not timed. At most one flush per
+  write, and at least ten holds per flush.
+- `one_flush_covers_every_write_made_while_the_last_was_under_way`: a flush held by the
+  test's disk; four writes made meanwhile are covered by the next flush, which begins as soon
+  as the held one ends.
+- `an_origination_is_applied_only_once_a_flush_covers_it` and
+  `a_withdrawal_is_answered_only_once_a_flush_covers_it`, single and batch, with every flush
+  held: what a power cut would leave is read from the test's disk, which records how far each
+  finished flush reached, and folded by the test's own reader.
+- `a_power_cut_at_any_point_loses_no_acknowledged_change` (proptest): a batch of
+  originations, a withdraw batch and single changes at once; at every instant the test looks
+  (under the state lock), what a power cut would leave holds every route the RIB holds; each
+  single change is on disk once answered; at the end it is the RIB.
+- `a_failed_flush_turns_the_store_off_and_every_change_still_applies`: EIO at the first flush
+  and at the second.
+- `with_a_store_the_store_replays_to_the_rib_whatever_the_interleaving` (the #523 proptest,
+  now with the batch writing ahead), `the_interleavings_the_control_breaks_keep_the_store_the_rib`
+  and `with_a_store_a_single_change_waits_for_at_most_one_batch_hold`, which now also counts
+  the batch holds each single change waited through at the state lock.
+- Negative controls, each failing as expected: `Mutant::StoreAppliesBeforeFlush`
+  (`the_flush_check_fails_when_an_origination_is_applied_before_its_flush`: all 11 routes
+  applied with nothing on disk), `Mutant::StoreAnswersBeforeFlush`
+  (`the_answer_check_fails_when_a_withdrawal_is_answered_before_its_flush`: single and batch),
+  `Mutant::StoreDirtyNotRewritten`
+  (`the_store_order_check_fails_when_an_overtaken_origination_is_not_written_again`: the store
+  lacks a route the RIB holds, or has the other attributes), `Mutant::StoreFlushFailureIgnored`
+  (`the_failure_check_fails_when_a_failed_flush_is_ignored`), and `Mutant::BatchHoldsJournal`
+  (the #523 latency control, unchanged).
+
+---
+
+## ADR-089 — The restarting speaker defers route selection, not only advertisement
+
+**Date:** 2026-12-13
+**Status:** Accepted. Supersedes the export-only scope of the RFC 4724 §4.1 deferral
+recorded in `RFC_AUDIT.md` (2026-08-04) and in the `selection_deferral_time`
+documentation.
+
+### Context
+
+RFC 4724 §4.1: the Restarting Speaker "MUST defer route selection for an address family
+until it either (a) receives the End-of-RIB marker from all its peers (excluding the ones
+with the "Restart State" bit set in the received capability and excluding the ones that do
+not advertise the graceful restart capability) or (b) the Selection_Deferral_Timer referred
+to below has expired. It is noted that prior to route selection, the speaker has no routes
+to advertise to its peers and no routes to update the forwarding state." And: "After the
+BGP speaker performs route selection, the forwarding state of the speaker MUST be updated
+and any previously marked stale information MUST be removed. The Adj-RIB-Out can then be
+advertised to its peers." RFC 8538 updates RFC 4724 only for the "N" bit, Hard Reset and
+the Receiving Speaker; it leaves this clause as it is.
+
+`selection_deferral_time` deferred advertisement only: the Loc-RIB and the FIB changed as
+each UPDATE arrived, after BIRD ("deferring export of routes to protocols until routing
+tables are refilled", `nest/proto.c`). The audit of 2026-12-12 (#544 F4) found this departs
+from the MUST: with a partial view, the daemon programs best paths that a peer's later
+UPDATE changes again, which is the churn the deferral exists to avoid (#546). The owner
+chose to comply.
+
+### Decision
+
+Each address family moves one way through three phases (`daemon/deferral.rs`, `Phase`):
+
+1. **Deferred** (from startup while `selection_deferral_time > 0`, until (a) or (b)).
+   An UPDATE changes the sender's Adj-RIB-In and nothing else: `apply_update` runs the
+   import against an empty stand-in Loc-RIB and blackhole book and discards their effects,
+   and records the prefixes as *pending*. A peer's route therefore reaches neither the
+   Loc-RIB, nor the FIB, nor another peer.
+   - *Locally originated routes* enter the Loc-RIB at once. They are the speaker's own
+     configuration, not a selection among peers, and the management API reports and
+     replays them (ADR-062). Their forwarding is held like everything else
+     (`program_fib_v4/_v6`, the one FIB choke point, holds every change of a family that is
+     not released, recording the prefix as pending), and advertisement waits as before.
+   - *Non-GR peers* are left out of the wait-set, as §4.1 says, but their routes are
+     deferred like any other peer's: the clause defers selection for the family, not per
+     peer.
+   - Soft reconfiguration (an import-policy change) does not select a deferred or pending
+     prefix; release does.
+2. **Selecting** (from release). The pending prefixes are selected in prefix order by a
+   paced walk (`step_selection`), at most 4096 prefixes or 2 ms per hold of the state lock
+   (ADR-022's bound for whole-table work), driven by an event-loop branch that is ready
+   while selection is owed. Selecting a prefix imports every peer's Adj-RIB-In route for
+   it, then programs the FIB with its final state, once. An UPDATE for a prefix still
+   pending selects that prefix first, then applies. Advertisement still waits.
+3. **Released** (nothing pending). Every established peer is sent the family's table and
+   its End-of-RIB, as before. The family never defers again.
+
+**Forwarding state.** ironbgpd preserves none across its own restart: with `fib_install`,
+startup removes the kernel routes it installed (#314 would retain them); without it, there
+is no FIB. So there is nothing marked stale for release to remove, and the F bit is
+unchanged. `forwarding_state_after_crash` and `forwarding_state_after_restart` require
+`fib_install = false`, where no FIB is programmed and no prefix is recorded as pending for
+forwarding; with them, deferral changes only when peers' routes enter the Loc-RIB, which
+the pilot (origination only, `selection_deferral_time = 0`) does not configure. If #314
+retains kernel routes, release must remove the retained routes that selection did not
+choose again; the place is the end of `Selecting`.
+
+**Bounds.** Memory: one `BTreeSet` entry per pending prefix. A prefix stays pending only
+while a route for it is held: an UPDATE that leaves a prefix with no route in any Adj-RIB-In
+or the Loc-RIB drops it at once (so withdrawals of routes never announced add nothing),
+and a sweep drops the rest (a peer gone, an originated route withdrawn) whenever the set
+exceeds twice the routes held plus 4096. The pending sets are therefore bounded by the
+Adj-RIBs-In (each bounded by its peer's `max_prefixes`) and the Loc-RIB; a sweep comes only
+after at least as many additions, so its cost per prefix added is bounded. The release
+never collects the effects of the whole table. Time: one hold
+selects at most 4096 prefixes and stops after 2 ms (checked every 64 prefixes), so a
+full table is selected in many short holds, with UPDATEs, timers and management calls
+served between them. Deferral adds no work while disabled (`selection_deferral_time = 0`):
+every family starts released.
+
+### Options considered
+
+- **Keep export-only deferral (BIRD).** Simpler, and no peer sees the difference, but the
+  FIB churns through partial best paths and the clause is a MUST. Rejected by the owner.
+- **Select the whole family in one hold at release.** A full table (~3 M prefixes) would
+  hold the state lock for seconds, stopping keepalives and the management API (ADR-022).
+- **Hold the Loc-RIB but not the FIB.** The Loc-RIB would not reflect the routes the
+  management API reports as received, and the FIB would still be programmed from partial
+  views; it meets neither half of the clause.
+
+### Consequences
+
+- A route received while deferred is visible as received (`prefixes_received`, the
+  Adj-RIB-In) but not as a best route until release.
+- With `fib_install` and deferral set, the gap after a restart in which learned routes are
+  not installed lasts until release (PERSISTENCE.md).
+- Tests: `daemon/deferred_selection_tests.rs` (End-of-RIB and timer release; negative
+  controls through the mutants `SelectionNotDeferred`, `ForwardingNotHeld` and
+  `SelectionInOneHold`; a peer lost, a withdrawal and a second restart during deferral;
+  a full-table release in bounded holds; and a property test against a model of
+  selection over the final Adj-RIBs-In). End to end: `tools/ironbgp-e2e/tests/
+  selection_deferral.rs` and `crates/ironbgpd/tests/gr_restart_gobgp.rs` (GoBGP).
+
+---
+
+## ADR-090 — Egress origin validation is one global switch, applied after export policy
+
+**Date:** 2026-12-13
+**Status:** Accepted
+
+### Context
+
+The daemon validated routes only on import (`[daemon.rpki] reject_invalid`,
+RFC 6811), so a locally originated route, and a learned route whose origin our
+outbound changes alter, reached peers whatever the VRPs said (issue #552).
+RFC 8893 §3: implementations "MUST provide the same policy configuration
+primitives for decisions based on the validation state available for use in
+ingress, redistribution, and egress policies", and on egress the validation
+state "MUST be determined using the effective origin AS of the route as it will
+(or would) be announced to the peer". §1: "Any AS_PATH modifications resulting
+in effective origin AS change MUST be taken into account." §4: "It SHOULD be
+possible to specify a selective origin validation policy to be applied after any
+existing non-validating outbound policies." RFC 8481 §5 (unchanged by RFC 9324):
+"Absent specific operator configuration, policy MUST NOT be applied."
+
+### Decision
+
+- `[daemon.rpki] reject_invalid_on_export` (default `false`) withholds from every
+  peer, in both families, a route that is `Invalid` for the origin it would be
+  sent with. It is global, like `reject_invalid`: the per-peer policy settings
+  are only the RFC 8212 default actions, and a per-peer switch would need the
+  peer config, `AddPeer`'s message and the policy ledger to carry it. A peer
+  added at run time gets the term too.
+- It is a policy term (`peering::install_rov_export_term`) appended last to each
+  peer's export policies, after the RFC 9234 terms, so it reads what the
+  non-validating policy leaves (§4). `finish_export` evaluates export policy on
+  the route `prepare_outbound` has already rewritten, so the AS_PATH the term
+  reads is the one on the wire: toward an external peer, confederation segments
+  removed and our public AS prepended; toward a member, our member AS prepended
+  in an AS_CONFED_SEQUENCE; toward an internal peer, unchanged.
+- Where that path still names no AS of ours (an originated route toward an
+  internal or member peer, or a path whose final segment is a confederation
+  segment), RFC 6811 §2's "the BGP speaker's own AS number" is `public_as`: the
+  Confederation Identifier in a confederation, else `local_as`. That is the
+  origin the route carries when it leaves the confederation, which is what a
+  ROA names. RFC 8481 §4 allows the AS to be configurable when ambiguous; it is
+  not configurable here.
+- A VRP change re-judges every peer's exports: export readback generations are
+  bumped, and a paced `Reevaluate` walk (ADR-022) runs per established peer and
+  family, pumped within one hold's budget (ADR-071). The walk sends a withdrawal
+  for a route now Invalid and an announcement for one no longer Invalid. Import
+  is re-evaluated first, so the export walk sees the new Loc-RIB.
+- A withheld route reads back as `EXPORT_POLICY`, the reason for any route a
+  peer's export policy refuses.
+
+### Consequences
+
+- Off by default, nothing changes for an existing file.
+- One full-table walk per peer per VRP change while the switch is on. With a
+  large originated table and a cache that changes often, that is real work;
+  narrowing it to the prefixes a VRP change covers needs the RTR client to
+  report its deltas (not built).
+- RFC 8893 §4's SHOULD to "list announcements that were not sent to a peer,
+  e.g., because they were marked Invalid" is met in part: the export readback
+  lists them, with the reason `EXPORT_POLICY` rather than `Invalid`.
+- The own AS for a confederation-final path is not configurable (RFC 8481 §4).
+- Tests: `daemon/tests/rpki_egress.rs` (both families, learned and originated,
+  confederation, VRP changes withdrawing and re-announcing, a peer added at run
+  time, installation only when configured, and a property against an independent
+  model of the outbound path and RFC 6811 §2); `tools/ironbgp-e2e/tests/rpki_egress.rs`
+  (over a real session with the mock RTR server, with a control without the
+  switch).
