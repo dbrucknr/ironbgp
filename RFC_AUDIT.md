@@ -1344,6 +1344,7 @@ then wrote tests for each clause and ran them against the old code.
 | RFC 8654 §4/§6: OPEN and KEEPALIVE were accepted up to 65535 octets in extended mode. `test_decode_header_length_valid_in_extended_mode` asserted this for a KEEPALIVE header | Confirmed gap (read from code) | Fixed; the test now uses an UPDATE header |
 | RFC 8654 §4: an oversized IPv4 route was sent; for IPv6 it was withheld but stayed in Adj-RIB-Out; neither reached an extended peer unless we had advertised too | Confirmed gap (reproduced) | Fixed |
 | RFC 8654 §4 SHOULD (attribute discard) | Deviation | Not done; see `crates/ironbgpd/RFC.md` |
+| RFC 8654 §4, §6 before Established (2026-12-13, issue #545, found by the #544 audit as F3): the conclusion above held only once Established. The receive limit was raised there, so an early UPDATE of 4,097 octets in OpenSent or OpenConfirm, after we had advertised the capability, got Bad Message Length instead of the FSM Error RFC 6608 §4 requires (5/1 or 5/2, Data the type) | Confirmed gap (reproduced over TCP) | Fixed: the limit follows our OPEN from `OpenSent` on, the state RFC 4271 §8.2.2 enters by sending it, on the session's connection and on a collision candidate. What is sent still follows the peer's OPEN, from Established; before then only OPEN, KEEPALIVE and a NOTIFICATION cut to 4,096 octets are sent. `tests/extended_message.rs`, including the property `every_phase_type_and_length_gets_the_required_response` |
 
 ---
 
