@@ -4,10 +4,11 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Debug;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 
 use tracing::field::{Field, Visit};
-use tracing::{Event, Level, Subscriber, span};
+use tracing::subscriber::Interest;
+use tracing::{Event, Level, Metadata, Subscriber, span};
 use tracing_subscriber::layer::{Context, SubscriberExt as _};
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::{EnvFilter, Layer};
@@ -59,9 +60,58 @@ impl Captured {
     }
 }
 
+/// The process-wide default subscriber of the test binary: it logs nothing,
+/// and tells `tracing` that every callsite is wanted *sometimes*, so that
+/// whether a line is logged is asked of the current thread's subscriber each
+/// time.
+///
+/// Without it, a test that captures with `set_default` (thread-local) can lose
+/// lines: `tracing` caches per process whether a callsite is wanted, decided
+/// when it is first reached, and while one subscriber is registered
+/// tracing-core 0.1 asks only the default subscriber of the thread that
+/// reached it first (`Rebuilder::JustOne`). Another test, with no subscriber,
+/// reaching a span or event first would cache it as never wanted. With this
+/// as every thread's fallback, no thread can answer "never".
+/// `TESTING_LESSONS.md` lesson 20.
+struct InterestGuard;
+
+impl Subscriber for InterestGuard {
+    fn register_callsite(&self, _: &'static Metadata<'static>) -> Interest {
+        Interest::sometimes()
+    }
+    fn enabled(&self, _: &Metadata<'_>) -> bool {
+        false
+    }
+    fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+        // Never called: `enabled` is false for every span.
+        span::Id::from_u64(1)
+    }
+    fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+    fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+    fn event(&self, _: &Event<'_>) {}
+    fn enter(&self, _: &span::Id) {}
+    fn exit(&self, _: &span::Id) {}
+}
+
+/// Installs [`InterestGuard`] as the global default, once per process. Call it
+/// before every thread-local subscriber a test sets ([`capture`] does).
+///
+/// The rebuild afterwards covers a callsite another thread registered while
+/// the guard was registered but not yet the global default, which would
+/// otherwise keep the "never" it was given then.
+pub(crate) fn guard_interest() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        tracing::subscriber::set_global_default(InterestGuard)
+            .expect("nothing else in the test binary sets a global subscriber");
+        tracing::callsite::rebuild_interest_cache();
+    });
+}
+
 /// Logs through `filter` into the returned [`Captured`] while the guard is
 /// held, on this thread.
 pub(crate) fn capture(filter: EnvFilter) -> (Captured, tracing::subscriber::DefaultGuard) {
+    guard_interest();
     let captured = Captured::default();
     let subscriber = tracing_subscriber::registry()
         .with(filter)
@@ -127,5 +177,35 @@ where
             fields: fields.0,
             spans,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One span and one line in it, at callsites only this test reaches.
+    fn log_in_a_span() {
+        let span = tracing::info_span!("forced", peer = "192.0.2.1");
+        let _entered = span.enter();
+        tracing::warn!("forced-ordering line");
+    }
+
+    /// The order that loses lines without [`InterestGuard`]: this thread
+    /// captures, then another thread with no subscriber reaches the span and
+    /// the event first. With only a thread-local subscriber, tracing-core
+    /// would cache both as never wanted, from that thread's default.
+    #[test]
+    fn a_callsite_another_thread_reached_first_is_still_captured() {
+        let (captured, _guard) = capture_all();
+        std::thread::spawn(log_in_a_span).join().unwrap();
+        log_in_a_span();
+        let line = captured.one("forced-ordering line");
+        assert_eq!(line.spans.len(), 1, "{line:?}");
+        assert_eq!(line.spans[0].0, "forced");
+        assert_eq!(
+            line.spans[0].1.get("peer").map(String::as_str),
+            Some("192.0.2.1")
+        );
     }
 }
