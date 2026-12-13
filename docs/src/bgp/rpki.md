@@ -20,8 +20,8 @@ NotFound.
   documentation prefixes and ASNs; serial numbers, Serial Notify, and the
   refresh, retry and expire intervals.
 - Outline, ironbgpd: `[daemon.rpki]` (`host`, `port`), and `reject_invalid`
-  (default `true`: Invalid routes are rejected on import; `false` monitors
-  only), fail-open before the first sync, `ironbgp rpki status` and
+  (required, RFC 8481 §5: `true` rejects Invalid routes on import; `false`
+  monitors only), fail-open before the first sync, `ironbgp rpki status` and
   `ironbgp rpki validate`. Source:
   [crates/ironbgpd/README.md, RPKI Route Origin Validation](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#rpki-route-origin-validation)
   and the [ironbgp-rpki compliance table](../gen/rfc/ironbgp-rpki.md).

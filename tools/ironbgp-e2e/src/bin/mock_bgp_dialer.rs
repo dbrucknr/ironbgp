@@ -19,6 +19,7 @@
 
 #![forbid(unsafe_code)]
 
+use ironbgp_e2e::keepalive_every;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
@@ -79,9 +80,12 @@ async fn main() {
     println!("session established");
 
     // Hold the connection open while the test polls ironbgpd's gRPC state.
+    // An interval, not a sleep re-armed on every message: ironbgpd's own
+    // KEEPALIVEs would otherwise keep resetting it, and this side would never send.
+    let mut keepalive = keepalive_every(Duration::from_secs(3));
     loop {
         tokio::select! {
-            () = tokio::time::sleep(Duration::from_secs(3)) => {
+            _ = keepalive.tick() => {
                 if framed.send(BgpMessage::Keepalive).await.is_err() {
                     return;
                 }

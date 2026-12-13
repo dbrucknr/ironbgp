@@ -1887,6 +1887,7 @@ dependencies = [
  "ironbgp-client",
  "ironbgp-session",
  "ironbgp-types",
+ "proptest",
  "tokio",
 ]
 

@@ -26,10 +26,10 @@ security, process lifecycle, config validation, etc.) live in
 
 **RPKI / Route Origin Validation (RFC 6810/6811/8210)** — shipped, both phases.
 Phase 1 (RTR client + ROA cache) and Phase 2 (policy-layer filtering: reject
-`Invalid`, accept `Valid`/`NotFound`, matching RFC 7115 / BIRD / FRR
-convention, via `ironbgp-policy`'s `RoaValidityCondition` wired into every
-peer's import policy by `ironbgpd`, gated by `[daemon.rpki].reject_invalid`
-— default `true`) are both complete; see CHANGELOG.md. One non-blocking
+`Invalid`, accept `Valid`/`NotFound`, via `ironbgp-policy`'s
+`RoaValidityCondition` wired into every peer's import policy by `ironbgpd`,
+gated by `[daemon.rpki].reject_invalid`, which must be set: RFC 8481 §5) are
+both complete; see CHANGELOG.md. One non-blocking
 optimization remains, tracked in the General section below:
 `routemap::covering_matches()`.
 

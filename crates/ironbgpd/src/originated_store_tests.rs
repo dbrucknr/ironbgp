@@ -396,10 +396,12 @@ async fn a_full_disk_while_persisting_invalidates_the_store() {
         let Slot::Ready(writer) = &mut *slot else {
             panic!("the store is on");
         };
-        writer.file = std::fs::OpenOptions::new()
-            .write(true)
-            .open("/dev/full")
-            .unwrap();
+        writer.file = Arc::new(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/full")
+                .unwrap(),
+        );
     }
 
     persist(&store, |c| {
