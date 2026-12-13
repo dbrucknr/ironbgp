@@ -214,6 +214,15 @@ interleaved runs):
   is the session's queue and the sockets, and it grows as the peer slows: the
   target holds for peers that take in about 1 MB/s or more. Not covered: a
   real router (#287), more than one peer.
+- All of the above ran without the originated-route store. With
+  `forwarding_state_after_crash` on (the pilot's setting) a single change
+  waited for every hold of a batch until #523; it now waits for one hold and
+  that hold's store write, shown in process by count and against the binary by
+  `ironbgpd_single_change_waited_past_one_hold_total`. The figures above have
+  not been re-measured with the store on, and the batch now flushes the store
+  once per hold rather than once per batch: re-run `urgent_during_batch.rs`
+  and the origination capacity benchmark with the store on, on the target
+  disk.
 
 Re-evaluation after a kernel routing-table change (#421, ADR-034) re-runs
 selection only for the prefixes whose next hop resolves differently, 4,096
@@ -426,6 +435,17 @@ replacement is Established. Evidence is in-process: real session tasks with a
 panic injected through a test transport (`daemon/session_task_death_tests.rs`).
 No drill has killed a session task in a deployed daemon or against BIRD or
 IOS-XR: there is no production hook to inject the failure.
+
+A management handler that panics ends the daemon as a lost required task (issue
+#528, ADR-087, 2026-12-12): a panic is caught at the management server, logged at
+ERROR with the RPC and the panic message, counted in
+`ironbgpd_task_failures_total{task="management_handler"}`, and the process exits
+with status 1. Before, a handler's state lock was released mid-change and nothing
+noticed. Evidence is in-process, with test-only mutants: a batch that panics after
+its first run, a policy change that panics in its own task (also after its caller
+has gone), and a child process that exits 1 with the ERROR line. A panic while a
+`WatchRoutes` or `WatchPeers` stream is polled is not caught; those streams read
+state.
 
 **Also open:**
 

@@ -256,6 +256,7 @@ async fn per_route_lines_cost_at_a_full_table() {
             .event_format(crate::log_output::PriorityPrefix::new(false))
             .with_writer(std::sync::Mutex::new(std::io::BufWriter::new(file)))
             .finish();
+        crate::log_capture::guard_interest();
         let guard = tracing::subscriber::set_default(subscriber);
 
         let state = state();

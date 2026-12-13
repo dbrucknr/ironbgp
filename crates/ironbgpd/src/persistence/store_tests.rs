@@ -95,6 +95,7 @@ fn capture_logs<R>(f: impl FnOnce() -> R) -> (R, String) {
             self.clone()
         }
     }
+    crate::log_capture::guard_interest();
     let buf = Buf::default();
     let subscriber = tracing_subscriber::fmt()
         .with_writer(buf.clone())
