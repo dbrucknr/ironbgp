@@ -2785,7 +2785,7 @@ async fn a_power_cut_during_a_load_starts_with_what_was_flushed() {
     assert!(opened.preserved(), "cut at the last flush: {opened:?}");
     assert_eq!(replayed(&copy), acknowledged);
 
-    let (copy, opened) = start("torn", &bytes[..synced + (bytes.len() - synced) / 2 + 1]);
+    let (copy, opened) = start("torn", &bytes[..=(synced + (bytes.len() - synced) / 2)]);
     assert!(opened.preserved(), "cut inside the tail: {opened:?}");
     let replay = replayed(&copy);
     assert!(
