@@ -1072,6 +1072,31 @@ fn store_vs_rib(store: &Model, rib: &Model) -> Option<String> {
     }
 }
 
+/// [`store_vs_rib`] while a batch of originations is under way: it writes
+/// every entry before applying any (ADR-088), so the prefixes its entries
+/// not yet applied name (`pending`) may be in the store and not the RIB, or
+/// in the store with the batch's attributes and in the RIB with others
+/// (ADR-073: "the prefix is held either way"). Lacking a route the RIB holds
+/// is never allowed; every other prefix must match exactly.
+fn store_vs_rib_pending(store: &Model, rib: &Model, pending: &[String]) -> Option<String> {
+    let keep = |p: &String| !pending.contains(p);
+    let lacks: Vec<_> = rib.keys().filter(|p| !store.contains_key(*p)).collect();
+    if !lacks.is_empty() {
+        return Some(format!("the store lacks routes the RIB holds: {lacks:?}"));
+    }
+    let store: Model = store
+        .iter()
+        .filter(|(p, _)| keep(p))
+        .map(|(p, m)| (p.clone(), *m))
+        .collect();
+    let rib: Model = rib
+        .iter()
+        .filter(|(p, _)| keep(p))
+        .map(|(p, m)| (p.clone(), *m))
+        .collect();
+    store_vs_rib(&store, &rib)
+}
+
 /// #523 regression: a batch paused between two holds (one entry a hold) does
 /// not hold the store's journal, so a single change made then is applied, and
 /// written, without the batch going on. On `main` before the fix it waited
@@ -1151,9 +1176,15 @@ async fn with_a_store_a_single_change_between_two_holds_does_not_wait_for_the_ba
             let rib = rib_routes(&state).await;
             assert_eq!(rib.get("198.51.100.1/32"), Some(&5));
             // Written before it was applied, and the batch's first hold
-            // after it was applied: the store is the RIB.
+            // after it was applied: the store is the RIB, but for the
+            // originations the batch wrote ahead and has not applied.
+            let pending: Vec<String> = if withdraw {
+                Vec::new()
+            } else {
+                (1..4).map(|i| entry(i).prefix).collect()
+            };
             assert_eq!(
-                store_vs_rib(&replayed(&path), &rib),
+                store_vs_rib_pending(&replayed(&path), &rib, &pending),
                 None,
                 "withdraw {withdraw}"
             );
@@ -1315,8 +1346,22 @@ fn journal_waited_for(wait: &Waited, holds: &[Hold], kind: &str) -> usize {
         .count()
 }
 
+/// The batch holds of `kind` each single origination waited through at the
+/// state lock, from its trace, as [`waited_for`]. With the store, a batch of
+/// originations does not hold the journal while it applies (ADR-088), so a
+/// single change's wait for the batch is at the state lock.
+fn state_lock_waits(run: &StoreRun, kind: &str) -> Vec<usize> {
+    let batch: Vec<&Hold> = run.holds.iter().filter(|h| h.kind == kind).collect();
+    run.holds
+        .iter()
+        .filter(|h| h.kind == "grpc_originate")
+        .map(|single| waited_for(single, &batch).len())
+        .collect()
+}
+
 /// What is wrong with `run` against ADR-064's bound, store on: a single
-/// change waited for more than one batch hold, or a batch hold did more than
+/// change waited for more than one batch hold, at the journal or at the
+/// state lock, or a batch hold did more than
 /// the work bound of [`violations`]; or the store's own count, which the
 /// daemon reports, over one or off the trace by more than one. Empty if
 /// nothing is.
@@ -1339,6 +1384,13 @@ fn store_violations(run: &StoreRun, kind: &str) -> Vec<String> {
         wrong.push(format!(
             "a single change waited for {n} batch holds ({:?})",
             w.time
+        ));
+    }
+    if let Some(n) = state_lock_waits(run, kind).into_iter().max()
+        && n > 1
+    {
+        wrong.push(format!(
+            "a single change waited for {n} batch holds at the state lock"
         ));
     }
     // The daemon's own count (the metric and the log) must not report a
@@ -1390,7 +1442,8 @@ async fn with_a_store_a_single_change_waits_for_at_most_one_batch_hold() {
         assert!(
             run.waits
                 .iter()
-                .any(|w| journal_waited_for(w, &run.holds, kind) == 1),
+                .any(|w| journal_waited_for(w, &run.holds, kind) == 1)
+                || state_lock_waits(&run, kind).contains(&1),
             "precondition: a single change queued behind a batch hold"
         );
     }
@@ -1440,8 +1493,16 @@ async fn store_order_case(
     }
     model_batch(&mut model, true, &initial);
     let mut wrong = Vec::new();
-    let compare = |wrong: &mut Vec<String>, when: String, rib: &Model| {
-        if let Some(diff) = store_vs_rib(&replayed(&path), rib) {
+    // Originations the batch has written ahead and not applied (ADR-088).
+    let pending = |applied: usize| -> Vec<String> {
+        if originate {
+            entries[applied..].iter().map(|&(i, _)| prefix(i)).collect()
+        } else {
+            Vec::new()
+        }
+    };
+    let compare = |wrong: &mut Vec<String>, when: String, rib: &Model, pending: &[String]| {
+        if let Some(diff) = store_vs_rib_pending(&replayed(&path), rib, pending) {
             wrong.push(format!("{when}: {diff}"));
         }
     };
@@ -1530,7 +1591,7 @@ async fn store_order_case(
                 }
                 let rib = rib_routes(&state).await;
                 assert_eq!(rib, model, "the RIB after hold {hold}");
-                compare(&mut wrong, format!("after hold {hold}"), &rib);
+                compare(&mut wrong, format!("after hold {hold}"), &rib, &pending(applied));
                 if stuck || cancel == Some(hold) {
                     break;
                 }
@@ -1545,7 +1606,12 @@ async fn store_order_case(
     }
     let rib = rib_routes(&state).await;
     assert_eq!(rib, model, "the RIB at the end");
-    compare(&mut wrong, "at the end".to_owned(), &rib);
+    let left = if finished {
+        Vec::new()
+    } else {
+        pending(applied)
+    };
+    compare(&mut wrong, "at the end".to_owned(), &rib, &left);
     drop(plain);
     drop(store);
     // A start reads the file whole: no record is damaged or torn.
@@ -1584,83 +1650,72 @@ proptest! {
     }
 }
 
-/// Negative control for the property: a batch that takes the journal per
-/// hold but writes all its records at once (`Mutant::BatchWrittenWhole`,
-/// #523's rejected alternative) leaves the store short of the RIB. Each
-/// direction, with the interleaving that breaks it:
-///
-/// - withdrawals written after the last hold: prefix 1 is withdrawn in the
-///   first hold, a single change originates it again, and the batch's
-///   withdrawal record lands after the single change's origination;
-/// - originations written before the first hold: prefix 2 is withdrawn by a
-///   single change after the first hold, and then originated by the batch's
-///   later hold, with nothing written for it.
-#[tokio::test]
-async fn the_store_order_check_fails_when_a_batch_is_written_whole() {
-    let _mutant =
-        crate::daemon::mutants::activate(crate::daemon::mutants::Mutant::BatchWrittenWhole);
+/// The two interleavings that break the store's order when an origination
+/// written ahead is overtaken and not written again (ADR-088): a batch
+/// originates prefixes 0 and 2 (one a hold), and after its first hold a
+/// single change withdraws prefix 2, or originates it with another MED. The
+/// batch's entry for 2 was written before the single change and is applied
+/// after it, so it must be written again.
+async fn overtaken_cases() -> (Vec<String>, Vec<String>) {
     let withdrawn = store_order_case(
-        vec![(0, 20), (1, 20), (2, 20)],
-        false,
-        vec![(1, 0), (0, 0)],
+        vec![],
+        true,
+        vec![(0, 1), (2, 1)],
         1,
-        vec![vec![Single::Originate(1, 11)]],
+        vec![vec![Single::Withdraw(2)]],
         None,
     )
     .await;
-    eprintln!("withdrawals written whole: {withdrawn:#?}");
+    let reoriginated = store_order_case(
+        vec![],
+        true,
+        vec![(0, 1), (2, 1)],
+        1,
+        vec![vec![Single::Originate(2, 11)]],
+        None,
+    )
+    .await;
+    (withdrawn, reoriginated)
+}
+
+/// Negative control for the property: an overtaken origination applied
+/// without being written again (`Mutant::StoreDirtyNotRewritten`) leaves the
+/// store's last record of the prefix other than the RIB's: short of the RIB
+/// after a single withdrawal, with the wrong attributes after a single
+/// origination.
+#[tokio::test]
+async fn the_store_order_check_fails_when_an_overtaken_origination_is_not_written_again() {
+    let _mutant =
+        crate::daemon::mutants::activate(crate::daemon::mutants::Mutant::StoreDirtyNotRewritten);
+    let (withdrawn, reoriginated) = overtaken_cases().await;
+    eprintln!("not written again: {withdrawn:#?} {reoriginated:#?}");
     assert!(
         withdrawn
             .iter()
             .any(|w| w.starts_with("at the end: the store lacks routes the RIB holds")),
         "{withdrawn:#?}"
     );
-    let originated = store_order_case(
-        vec![],
-        true,
-        vec![(0, 1), (2, 1)],
-        1,
-        vec![vec![Single::Withdraw(2)]],
-        None,
-    )
-    .await;
-    eprintln!("originations written whole: {originated:#?}");
     assert!(
-        originated
+        reoriginated
             .iter()
-            .any(|w| w.starts_with("at the end: the store lacks routes the RIB holds")),
-        "{originated:#?}"
+            .any(|w| w.starts_with("at the end: the store has other attributes than the RIB")),
+        "{reoriginated:#?}"
     );
 }
 
 /// The same two interleavings without the mutant: the store is the RIB.
 #[tokio::test]
 async fn the_interleavings_the_control_breaks_keep_the_store_the_rib() {
-    let withdrawn = store_order_case(
-        vec![(0, 20), (1, 20), (2, 20)],
-        false,
-        vec![(1, 0), (0, 0)],
-        1,
-        vec![vec![Single::Originate(1, 11)]],
-        None,
-    )
-    .await;
+    let (withdrawn, reoriginated) = overtaken_cases().await;
     assert!(withdrawn.is_empty(), "{withdrawn:#?}");
-    let originated = store_order_case(
-        vec![],
-        true,
-        vec![(0, 1), (2, 1)],
-        1,
-        vec![vec![Single::Withdraw(2)]],
-        None,
-    )
-    .await;
-    assert!(originated.is_empty(), "{originated:#?}");
+    assert!(reoriginated.is_empty(), "{reoriginated:#?}");
 }
 
 /// A shutdown between two holds of a batch, store on: the batch stops, and
-/// what it wrote is exactly what it applied (the next hold's originations are
-/// not written once the daemon is stopping). Originate and withdraw alike.
+/// the store holds what it applied. A withdraw batch wrote exactly what it
+/// applied; an origination batch wrote every entry before its first hold
+/// (ADR-088), so the store also holds the entries it did not apply, which
+/// ADR-073 allows, and lacks nothing the RIB holds.
 #[tokio::test]
 async fn with_a_store_a_batch_stopped_by_a_shutdown_leaves_the_store_the_rib() {
     for withdraw in [false, true] {
@@ -1722,11 +1777,20 @@ async fn with_a_store_a_batch_stopped_by_a_shutdown_leaves_the_store_the_rib() {
         );
         let rib = rib_routes(&state).await;
         assert_eq!(rib.len(), if withdraw { 14 } else { 6 });
+        let unapplied: Vec<String> = if withdraw {
+            Vec::new()
+        } else {
+            routes[6..].iter().map(|r| r.prefix.clone()).collect()
+        };
+        let replay = replayed(&path);
         assert_eq!(
-            store_vs_rib(&replayed(&path), &rib),
+            store_vs_rib_pending(&replay, &rib, &unapplied),
             None,
             "withdraw {withdraw}"
         );
+        if !withdraw {
+            assert_eq!(replay.len(), 20, "every entry was written ahead");
+        }
     }
 }
 
@@ -1737,10 +1801,11 @@ async fn with_a_store_a_batch_stopped_by_a_shutdown_leaves_the_store_the_rib() {
 /// store is the RIB again.
 ///
 /// The cut is made at an observed point (TESTING_LESSONS entry 7): the batch
-/// says, through `Holds::written`, that its first run is written and flushed
-/// and that it is about to ask for the state lock, which the test holds. Its
-/// write has returned by then, so no append is under way when the test reads
-/// the file. The timeout is a liveness guard only.
+/// says, through `Holds::written`, that it has written its entries (all
+/// four, one write: ADR-088) and is about to wait for their flush and the
+/// state lock, which the test holds. Its write has returned by then, so no
+/// append is under way when the test reads the file. The timeout is a
+/// liveness guard only.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn with_a_store_a_batch_cut_off_after_writing_leaves_the_store_a_superset() {
     let dir = tempfile::tempdir().unwrap();
@@ -1768,8 +1833,8 @@ async fn with_a_store_a_batch_cut_off_after_writing_leaves_the_store_a_superset(
         }
     })
     .await
-    .expect("liveness: the batch wrote its first run");
-    assert_eq!(end, 2, "the first run is the first hold's two entries");
+    .expect("liveness: the batch wrote its entries");
+    assert_eq!(end, 4, "every entry is written before any is applied");
     // The caller goes away here, before the batch has the state lock.
     drop(call);
     drop(held);
@@ -1778,8 +1843,8 @@ async fn with_a_store_a_batch_cut_off_after_writing_leaves_the_store_a_superset(
     let replay = replayed(&path);
     assert_eq!(
         replay.keys().cloned().collect::<Vec<_>>(),
-        vec![prefix(0), prefix(1)],
-        "the first hold's originations were written before it was applied"
+        (0..4).map(prefix).collect::<Vec<_>>(),
+        "the batch's originations were written before any was applied"
     );
     // Later single changes to those prefixes are written after them.
     let plain = stored(&state, &store, batch::Holds::default());
@@ -1794,38 +1859,13 @@ async fn with_a_store_a_batch_cut_off_after_writing_leaves_the_store_a_superset(
         .await
         .unwrap();
     let rib = rib_routes(&state).await;
-    assert_eq!(store_vs_rib(&replayed(&path), &rib), None);
-}
-
-/// [`batch::next_run`]: the next run is what a hold managed in time when the
-/// clock ended it, grows by at most double when it did not, and never leaves
-/// 1..=the count limit.
-#[test]
-fn the_next_run_follows_the_time_limit() {
-    let l = HoldLimits {
-        prefixes: 4096,
-        time: Duration::from_millis(2),
-    };
-    // Over time after 300 of 500 entries: 300.
+    // Prefixes 2 and 3 stay in the store, never applied: allowed.
     assert_eq!(
-        batch::next_run(500, Some(300), Duration::from_millis(3), l),
-        300
+        store_vs_rib_pending(&replayed(&path), &rib, &[prefix(2), prefix(3)]),
+        None
     );
-    // Half the time used: doubled.
-    assert_eq!(batch::next_run(100, None, Duration::from_millis(1), l), 200);
-    // A quarter used: at most doubled, not quadrupled.
-    assert_eq!(
-        batch::next_run(100, None, Duration::from_micros(500), l),
-        200
-    );
-    // Three quarters used: what fits, 133.
-    assert_eq!(
-        batch::next_run(100, None, Duration::from_micros(1500), l),
-        133
-    );
-    // No time read: doubled; never past the count limit; never 0.
-    assert_eq!(batch::next_run(3000, None, Duration::ZERO, l), 4096);
-    assert_eq!(batch::next_run(0, Some(0), Duration::ZERO, l), 1);
+    assert_eq!(replayed(&path).get(&prefix(1)), Some(&7));
+    assert!(!replayed(&path).contains_key(&prefix(0)));
 }
 
 /// #523, observability: a single change's wait for the store's journal is
@@ -1926,4 +1966,850 @@ fn a_single_change_that_waited_past_one_batch_hold_is_counted_and_logged() {
     );
     assert_eq!(warned.field("batch_holds"), Some("2"));
     assert_eq!(warned.field("kind"), Some("grpc_withdraw"));
+}
+
+// ── Group commit (#548, ADR-088) ────────────────────────────────────────────
+//
+// The expectations, from ADR-073 and ADR-088 rather than from the code:
+//
+// - **A power cut loses nothing acknowledged.** What a power cut leaves is
+//   the file as of the last finished flush. The test's own disk records how
+//   long the file was when each flush that finished began ([`Platter`]),
+//   independently of the store's own count, and reads that much of it back
+//   with the test's own fold of the format. Every change answered must be in
+//   it, and every route the RIB holds (which a peer may have been sent) must
+//   be in it, at every instant the test looks.
+// - **A kill loses nothing acknowledged** either: it keeps everything written
+//   (the page cache survives), which is more than a power cut keeps.
+// - **One flush covers many writes**: a flush begins only when something was
+//   written since the last began, so there are at most as many flushes as
+//   writes, and a batch writes far fewer times than it holds the lock.
+// - **A failed flush turns the store off**, as a failed write does: it is
+//   invalidated before any waiter goes on, the failure is reported once, and
+//   every change is still applied and answered.
+
+/// A disk whose data flushes the test can hold and fail, and which records
+/// how far each finished flush reached: the bytes a power cut leaves.
+#[derive(Default)]
+struct Platter {
+    held: std::sync::Mutex<bool>,
+    let_go: std::sync::Condvar,
+    /// Flushes begun (past the hold), and whether one is held now.
+    flushes: std::sync::atomic::AtomicU64,
+    holding: AtomicBool,
+    /// The file's length when the last finished flush began.
+    synced: std::sync::atomic::AtomicU64,
+    /// Fails flush number `fail_at` (from 1) with EIO; 0 never.
+    fail_at: std::sync::atomic::AtomicU64,
+    /// Each flush takes at least this long, as a disk's does.
+    pause: std::sync::Mutex<Duration>,
+    /// Reporting a failure takes this long, as a hook that logs and
+    /// degrades readiness may.
+    report_pause: std::sync::Mutex<Duration>,
+}
+
+impl Platter {
+    fn hold(&self) {
+        *self.held.lock().unwrap() = true;
+    }
+
+    fn let_go(&self) {
+        *self.held.lock().unwrap() = false;
+        self.let_go.notify_all();
+    }
+
+    fn synced(&self) -> usize {
+        usize::try_from(self.synced.load(Ordering::SeqCst)).unwrap()
+    }
+}
+
+impl crate::owner_only_file::Disk for Platter {
+    fn sync_file(&self, file: &std::fs::File) -> std::io::Result<()> {
+        file.sync_all()
+    }
+
+    fn rename(&self, from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+        std::fs::rename(from, to)
+    }
+
+    fn sync_dir(&self, dir: &std::path::Path) -> std::io::Result<()> {
+        crate::owner_only_file::OsDisk.sync_dir(dir)
+    }
+
+    fn sync_data(&self, file: &std::fs::File) -> std::io::Result<()> {
+        let mut held = self.held.lock().unwrap();
+        while *held {
+            self.holding.store(true, Ordering::SeqCst);
+            held = self.let_go.wait(held).unwrap();
+        }
+        drop(held);
+        self.holding.store(false, Ordering::SeqCst);
+        let n = self.flushes.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.fail_at.load(Ordering::SeqCst) == n {
+            return Err(std::io::Error::from_raw_os_error(libc::EIO));
+        }
+        // What was written before the flush began is what it covers.
+        let len = file.metadata()?.len();
+        std::thread::sleep(*self.pause.lock().unwrap());
+        file.sync_data()?;
+        self.synced.fetch_max(len, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// A new store at `dir`/store on a [`Platter`], with every failure it
+/// reports.
+fn platter_store(
+    dir: &tempfile::TempDir,
+) -> (
+    std::path::PathBuf,
+    Arc<Platter>,
+    OriginatedStore,
+    Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    let path = dir.path().join("store");
+    let platter = Arc::new(Platter::default());
+    let reported = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let hook = {
+        let reported = Arc::clone(&reported);
+        let platter = Arc::clone(&platter);
+        Arc::new(move |failed: &crate::originated_store::Failed| {
+            std::thread::sleep(*platter.report_pause.lock().unwrap());
+            reported.lock().unwrap().push(failed.to_string());
+        })
+    };
+    let (store, _) = OriginatedStore::open_on(
+        &path,
+        Arc::clone(&platter) as Arc<dyn crate::owner_only_file::Disk>,
+        hook,
+    );
+    // A start flushes what it writes: all of it is on disk.
+    platter
+        .synced
+        .store(std::fs::metadata(&path).unwrap().len(), Ordering::SeqCst);
+    (path, platter, store.expect("a new store"), reported)
+}
+
+/// [`replayed`] of what a power cut now would leave: the file as far as the
+/// last finished flush reached. A record cut short at the end, which a flush
+/// began during the write of, is left out, as a start cuts it off.
+fn image(path: &std::path::Path, platter: &Platter) -> Model {
+    let bytes = std::fs::read(path).unwrap();
+    let mut bytes = bytes[..platter.synced().min(bytes.len())].to_vec();
+    // Cut at the last whole record, by the format's own lengths.
+    let mut at = crate::originated_store::HEADER_LEN;
+    let mut whole = at;
+    while at + 3 <= bytes.len() {
+        let addr = match (bytes[at], bytes[at + 1]) {
+            (3, 0) => 0,
+            (_, 4) => 4,
+            (_, 6) => 16,
+            _ => break,
+        };
+        let p = at + 3 + addr;
+        if p + 4 > bytes.len() {
+            break;
+        }
+        let n = u32::from_le_bytes(bytes[p..p + 4].try_into().unwrap()) as usize;
+        let end = p + 4 + n + 4;
+        if end > bytes.len() {
+            break;
+        }
+        at = end;
+        whole = end;
+    }
+    bytes.truncate(whole.max(crate::originated_store::HEADER_LEN.min(bytes.len())));
+    let dir = tempfile::tempdir().unwrap();
+    let copy = dir.path().join("image");
+    std::fs::write(&copy, &bytes).unwrap();
+    replayed(&copy)
+}
+
+/// The prefixes the RIB originates, read under `state`'s lock.
+fn rib_prefixes(state: &DaemonState) -> Vec<String> {
+    let v4 = state
+        .rib
+        .originated_routes
+        .iter()
+        .map(|n| format!("{}/{}", n.prefix().ip(), n.prefix_len()));
+    let v6 = state
+        .rib
+        .originated_routes_v6
+        .iter()
+        .map(|n| format!("{}/{}", n.prefix().ip(), n.prefix_len()));
+    v4.chain(v6).collect()
+}
+
+/// Every route the RIB holds now, at one instant (under its lock), that a
+/// power cut now would lose.
+async fn lost_by_a_power_cut(
+    state: &Arc<RwLock<DaemonState>>,
+    path: &std::path::Path,
+    platter: &Platter,
+) -> Vec<String> {
+    let guard = state.read().await;
+    let image = image(path, platter);
+    rib_prefixes(&guard)
+        .into_iter()
+        .filter(|p| !image.contains_key(p))
+        .collect()
+}
+
+/// Waits until `n` more tasks than `before` began to wait for a flush, or
+/// every one of `calls` has finished (a mutant that waits for nothing). A
+/// liveness bound only.
+async fn until_waiting(
+    store: &OriginatedStore,
+    before: u64,
+    n: u64,
+    calls: &[&tokio::task::JoinHandle<Result<(), tonic::Status>>],
+) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while *store.flush.waiters.borrow() < before + n && !calls.iter().all(|c| c.is_finished()) {
+        assert!(
+            Instant::now() < deadline,
+            "liveness: nothing waited for a flush"
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+/// Originations, single and batch, made while every flush is held: whatever
+/// the RIB holds at that point must be on disk. Returns what a power cut
+/// then would have lost.
+async fn applied_before_flush_case() -> Vec<String> {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, platter, store, _) = platter_store(&dir);
+    let state = state();
+    platter.hold();
+    let before = *store.flush.waiters.borrow();
+    let single = {
+        let service = stored(&state, &store, batch::Holds::default());
+        tokio::spawn(async move {
+            service
+                .originate_route(Request::new(route(200, 1)))
+                .await
+                .map(drop)
+        })
+    };
+    let batched = {
+        let service = stored(
+            &state,
+            &store,
+            batch::Holds {
+                limits: limits(2),
+                ..batch::Holds::default()
+            },
+        );
+        tokio::spawn(async move {
+            service
+                .originate_routes(Request::new(OriginateRoutesRequest {
+                    routes: (0..10).map(|i| route(i, 1)).collect(),
+                }))
+                .await
+                .map(drop)
+        })
+    };
+    until_waiting(&store, before, 2, &[&single, &batched]).await;
+    let lost = lost_by_a_power_cut(&state, &path, &platter).await;
+    platter.let_go();
+    single.await.unwrap().unwrap();
+    batched.await.unwrap().unwrap();
+    let rib = rib_routes(&state).await;
+    assert_eq!(rib.len(), 11, "everything was applied");
+    lost
+}
+
+/// ADR-073 with ADR-088: an origination is applied (and may be sent to a
+/// peer) only once a finished flush covers its record, single or batch.
+/// While every flush is held, the RIB gains nothing.
+/// On this thread only, where a mutant is seen.
+#[tokio::test]
+async fn an_origination_is_applied_only_once_a_flush_covers_it() {
+    let lost = applied_before_flush_case().await;
+    assert!(lost.is_empty(), "a power cut would lose {lost:?}");
+}
+
+/// Negative control: originations applied before their flush
+/// (`Mutant::StoreAppliesBeforeFlush`) are caught.
+/// On this thread only, where a mutant is seen.
+#[tokio::test]
+async fn the_flush_check_fails_when_an_origination_is_applied_before_its_flush() {
+    let _mutant =
+        crate::daemon::mutants::activate(crate::daemon::mutants::Mutant::StoreAppliesBeforeFlush);
+    let lost = applied_before_flush_case().await;
+    eprintln!("applied before the flush: a power cut would lose {lost:?}");
+    assert_eq!(lost.len(), 11, "{lost:?}");
+}
+
+/// Withdrawals, single and batch, made while every flush is held. Returns
+/// each one answered while what a power cut would leave still had a route
+/// it withdrew.
+async fn answered_before_flush_case() -> Vec<String> {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, platter, store, _) = platter_store(&dir);
+    let state = state();
+    let plain = stored(&state, &store, batch::Holds::default());
+    plain
+        .originate_route(Request::new(route(200, 1)))
+        .await
+        .unwrap();
+    plain
+        .originate_routes(Request::new(OriginateRoutesRequest {
+            routes: (0..10).map(|i| route(i, 1)).collect(),
+        }))
+        .await
+        .unwrap();
+    assert_eq!(image(&path, &platter).len(), 11, "answered once on disk");
+    platter.hold();
+    let before = *store.flush.waiters.borrow();
+    let single = {
+        let service = stored(&state, &store, batch::Holds::default());
+        tokio::spawn(async move {
+            service
+                .withdraw_originated_route(Request::new(WithdrawOriginatedRouteRequest {
+                    prefix: prefix(200),
+                }))
+                .await
+                .map(drop)
+        })
+    };
+    let batched = {
+        let service = stored(
+            &state,
+            &store,
+            batch::Holds {
+                limits: limits(2),
+                ..batch::Holds::default()
+            },
+        );
+        tokio::spawn(async move {
+            service
+                .withdraw_originated_routes(Request::new(WithdrawOriginatedRoutesRequest {
+                    prefixes: (0..10).map(prefix).collect(),
+                }))
+                .await
+                .map(drop)
+        })
+    };
+    until_waiting(&store, before, 2, &[&single, &batched]).await;
+    // Nothing is flushed while held: an answer now is an answer before the
+    // flush that covers it.
+    let mut wrong = Vec::new();
+    let image_now = image(&path, &platter);
+    if single.is_finished() && image_now.contains_key(&prefix(200)) {
+        wrong.push("a single withdrawal was answered before a flush covered it".to_owned());
+    }
+    if batched.is_finished() && (0..10).any(|i| image_now.contains_key(&prefix(i))) {
+        wrong.push("a withdraw batch was answered before a flush covered it".to_owned());
+    }
+    platter.let_go();
+    single.await.unwrap().unwrap();
+    batched.await.unwrap().unwrap();
+    // (A mutant answers first: wait for what it wrote.)
+    store.durable(store.written()).await;
+    assert!(
+        image(&path, &platter).is_empty(),
+        "every withdrawal on disk in the end"
+    );
+    wrong
+}
+
+/// ADR-088: a withdrawal, single or batch, is answered only once a finished
+/// flush covers its record: an answered change survives a power cut.
+/// On this thread only, where a mutant is seen.
+#[tokio::test]
+async fn a_withdrawal_is_answered_only_once_a_flush_covers_it() {
+    let wrong = answered_before_flush_case().await;
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// Negative control: withdrawals answered before their flush
+/// (`Mutant::StoreAnswersBeforeFlush`) are caught, single and batch.
+/// On this thread only, where a mutant is seen.
+#[tokio::test]
+async fn the_answer_check_fails_when_a_withdrawal_is_answered_before_its_flush() {
+    let _mutant =
+        crate::daemon::mutants::activate(crate::daemon::mutants::Mutant::StoreAnswersBeforeFlush);
+    let wrong = answered_before_flush_case().await;
+    eprintln!("answered before the flush: {wrong:?}");
+    assert_eq!(wrong.len(), 2, "{wrong:?}");
+}
+
+/// ADR-088: a flush covers every write made before it began, and the next
+/// begins as soon as one ends, with no timer. One write starts a flush,
+/// which the test holds; four more are written meanwhile; the next flush
+/// covers all four.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_flush_covers_every_write_made_while_the_last_was_under_way() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, platter, store, _) = platter_store(&dir);
+    let state = state();
+    let plain = stored(&state, &store, batch::Holds::default());
+    platter.hold();
+    let first = {
+        let plain = stored(&state, &store, batch::Holds::default());
+        tokio::spawn(async move {
+            plain
+                .withdraw_originated_route(Request::new(WithdrawOriginatedRouteRequest {
+                    prefix: prefix(0),
+                }))
+                .await
+                .unwrap();
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !platter.holding.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "liveness: the first flush began");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let rest: Vec<_> = (1..5)
+        .map(|i| {
+            let plain = stored(&state, &store, batch::Holds::default());
+            tokio::spawn(async move {
+                plain
+                    .withdraw_originated_route(Request::new(WithdrawOriginatedRouteRequest {
+                        prefix: prefix(i),
+                    }))
+                    .await
+                    .unwrap();
+            })
+        })
+        .collect();
+    // All four written: their writers wait for a flush.
+    while *store.flush.waiters.borrow() < 5 {
+        assert!(Instant::now() < deadline, "liveness: the writes were made");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    platter.let_go();
+    first.await.unwrap();
+    for r in rest {
+        r.await.unwrap();
+    }
+    assert_eq!(*store.flush.flushed.lock().unwrap(), vec![1, 4]);
+    assert_eq!(platter.flushes.load(Ordering::SeqCst), 2);
+    // Nothing written since: no more flushes.
+    plain
+        .withdraw_originated_route(Request::new(WithdrawOriginatedRouteRequest {
+            prefix: prefix(9),
+        }))
+        .await
+        .unwrap();
+    assert_eq!(*store.flush.flushed.lock().unwrap(), vec![1, 4, 1]);
+    drop(path);
+}
+
+/// #548: 2.9M routes originated in batches of 100,000, with holds of 1,200
+/// entries (what the daemon's 2 ms hold applies in a release build, per the
+/// 2026-12-13 measurement): the store flushes far fewer times than the batch
+/// holds the lock. Counted, not timed: a flush begins only when something
+/// was written since the last began, so flushes are at most writes, and a
+/// batch writes [`batch::WRITE_CHUNK`] entries at a time. Before #548 it was
+/// one flush a hold. The RIB is left out (the entries are applied to
+/// nothing): the count is the store's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_load_of_2_9m_routes_flushes_far_fewer_times_than_it_holds_the_lock() {
+    const ROUTES: u32 = 2_900_000;
+    const BATCH: u32 = 100_000;
+    let dir = tempfile::tempdir().unwrap();
+    let (path, store) = new_store(&dir);
+    let state = state();
+    let tracing = trace::start(&state);
+    let holds = batch::Holds {
+        limits: limits(1_200),
+        ..batch::Holds::default()
+    };
+    let mut writes = 0;
+    for first in (0..ROUTES).step_by(BATCH as usize) {
+        let keys: Vec<crate::originated_store::Key> = (first..first + BATCH)
+            .map(|i| {
+                crate::originated_store::Key::v4(
+                    ironbgp_types::Nlri::new(Ipv4Addr::from(0x0a00_0000 + i), 32).unwrap(),
+                )
+            })
+            .collect();
+        let mut changes = crate::originated_store::Changes::default();
+        for key in &keys {
+            // An empty payload decodes as a route: the smallest record.
+            changes.originate(*key, &[]);
+        }
+        let each = changes.len() / keys.len();
+        let index = crate::originated_store::index(&keys);
+        let mut applied = 0;
+        batch::apply_journalled(
+            &state,
+            "test_originate_batch",
+            &holds,
+            keys.len(),
+            Some(batch::Stored {
+                store: &store,
+                keys: keys.into(),
+                index,
+            }),
+            batch::Write::Before,
+            |run| changes.part(run.start * each..run.end * each),
+            |_, n| applied += n,
+        )
+        .await
+        .unwrap();
+        assert_eq!(applied, BATCH as usize);
+        writes += (BATCH as usize).div_ceil(batch::WRITE_CHUNK);
+    }
+    let held = tracing
+        .holds()
+        .iter()
+        .filter(|h| h.kind == "test_originate_batch")
+        .count();
+    let flushed = store.flush.flushed.lock().unwrap().clone();
+    let covered: u64 = flushed.iter().sum();
+    eprintln!(
+        "{ROUTES} routes: {held} holds, {writes} writes, {} flushes covering {covered} writes",
+        flushed.len()
+    );
+    assert!(
+        held >= (ROUTES as usize).div_ceil(1_200),
+        "precondition: {held} holds"
+    );
+    assert!(
+        flushed.iter().all(|&n| n >= 1),
+        "a flush with nothing written: {flushed:?}"
+    );
+    assert!(
+        flushed.len() <= writes,
+        "{} flushes for {writes} writes",
+        flushed.len()
+    );
+    assert!(
+        flushed.len() * 10 <= held,
+        "{} flushes for {held} holds: not far fewer",
+        flushed.len()
+    );
+    drop(path);
+}
+
+/// What [`failed_flush_case`] found wrong.
+async fn failed_flush_case(fail_at: u64) -> Vec<String> {
+    let mut wrong = Vec::new();
+    let dir = tempfile::tempdir().unwrap();
+    let (path, platter, store, reported) = platter_store(&dir);
+    platter.fail_at.store(fail_at, Ordering::SeqCst);
+    // A slow report: whatever a change can see of the failure once it goes
+    // on must already include the report (it once came after, which CI's
+    // slower coverage build caught).
+    *platter.report_pause.lock().unwrap() = Duration::from_millis(200);
+    let state = state();
+    let plain = stored(&state, &store, batch::Holds::default());
+    // The first flush covers this origination; the second this batch's.
+    plain
+        .originate_route(Request::new(route(200, 1)))
+        .await
+        .unwrap();
+    stored(
+        &state,
+        &store,
+        batch::Holds {
+            limits: limits(2),
+            ..batch::Holds::default()
+        },
+    )
+    .originate_routes(Request::new(OriginateRoutesRequest {
+        routes: (0..10).map(|i| route(i, 1)).collect(),
+    }))
+    .await
+    .unwrap();
+    // Every change is applied, flushed or not.
+    if rib_routes(&state).await.len() != 11 {
+        wrong.push("a change was not applied".to_owned());
+    }
+    let reports = reported.lock().unwrap().clone();
+    if reports.len() != 1 || !reports[0].contains("Input/output error") {
+        wrong.push(format!("the failure was not reported once: {reports:?}"));
+    }
+    if path.exists() {
+        wrong.push("the store was not invalidated".to_owned());
+    }
+    if store.is_on().await {
+        wrong.push("the store is still on".to_owned());
+    }
+    if !store.durable_now().off {
+        wrong.push("waiters are not let go".to_owned());
+    }
+    // Later changes are applied and answered, without a flush to wait for,
+    // and report nothing more.
+    let flushes = platter.flushes.load(Ordering::SeqCst);
+    plain
+        .withdraw_originated_route(Request::new(WithdrawOriginatedRouteRequest {
+            prefix: prefix(200),
+        }))
+        .await
+        .unwrap();
+    if rib_routes(&state).await.len() != 10 {
+        wrong.push("a later change was not applied".to_owned());
+    }
+    if platter.flushes.load(Ordering::SeqCst) != flushes || reported.lock().unwrap().len() > 1 {
+        wrong.push("the store went on flushing after it failed".to_owned());
+    }
+    drop(plain);
+    drop(store);
+    let (_, opened) = OriginatedStore::open(&path, Arc::new(|_| {}));
+    if opened.preserved() {
+        wrong.push(format!("the next start believed the store: {opened:?}"));
+    }
+    wrong
+}
+
+/// ADR-088 with ADR-073's failure rule: a flush that fails (EIO), whichever
+/// flush it is, turns the store off as a failed write does. The file is
+/// invalidated before any waiter goes on, the failure is reported once,
+/// every change is still applied and answered, nothing more is flushed, and
+/// the next start believes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_flush_turns_the_store_off_and_every_change_still_applies() {
+    for fail_at in [1, 2] {
+        let wrong = failed_flush_case(fail_at).await;
+        assert!(wrong.is_empty(), "flush {fail_at} failing: {wrong:?}");
+    }
+}
+
+/// Negative control: a failed flush ignored
+/// (`Mutant::StoreFlushFailureIgnored`) is caught.
+/// On this thread only, where a mutant is seen.
+#[tokio::test]
+async fn the_failure_check_fails_when_a_failed_flush_is_ignored() {
+    let _mutant =
+        crate::daemon::mutants::activate(crate::daemon::mutants::Mutant::StoreFlushFailureIgnored);
+    let wrong = failed_flush_case(1).await;
+    eprintln!("a failed flush ignored: {wrong:?}");
+    assert!(
+        wrong
+            .iter()
+            .any(|w| w.starts_with("the failure was not reported")),
+        "{wrong:?}"
+    );
+}
+
+/// One case of [`a_power_cut_at_any_point_loses_no_acknowledged_change`].
+async fn power_cut_case(
+    n: u8,
+    per_hold: usize,
+    singles: Vec<(bool, u8, u32)>,
+    pause_us: u64,
+) -> Vec<String> {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, platter, store, _) = platter_store(&dir);
+    *platter.pause.lock().unwrap() = Duration::from_micros(pause_us);
+    let state = state();
+    let done = Arc::new(AtomicBool::new(false));
+    let wrong = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    // Looks again and again, each time at one instant: nothing the RIB
+    // holds may be missing from what a power cut would leave.
+    let checker = {
+        let (state, path, platter, done, wrong) = (
+            Arc::clone(&state),
+            path.clone(),
+            Arc::clone(&platter),
+            Arc::clone(&done),
+            Arc::clone(&wrong),
+        );
+        tokio::spawn(async move {
+            while !done.load(Ordering::SeqCst) {
+                let lost = lost_by_a_power_cut(&state, &path, &platter).await;
+                if !lost.is_empty() {
+                    wrong.lock().unwrap().push(format!(
+                        "the RIB held {lost:?}, which a power cut would lose"
+                    ));
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+    };
+    // Single changes: to prefixes of their own (200 and up), checked once
+    // answered, and to the batch's.
+    let single_task = {
+        let (state, store, path, platter, wrong) = (
+            Arc::clone(&state),
+            store.clone(),
+            path.clone(),
+            Arc::clone(&platter),
+            Arc::clone(&wrong),
+        );
+        tokio::spawn(async move {
+            let service = stored(&state, &store, batch::Holds::default());
+            for (originate, i, med) in singles {
+                if originate {
+                    service
+                        .originate_route(Request::new(route(i, med)))
+                        .await
+                        .unwrap();
+                } else {
+                    service
+                        .withdraw_originated_route(Request::new(WithdrawOriginatedRouteRequest {
+                            prefix: prefix(i),
+                        }))
+                        .await
+                        .unwrap();
+                }
+                if i >= 200 {
+                    let image = image(&path, &platter);
+                    let ok = if originate {
+                        image.get(&prefix(i)) == Some(&med)
+                    } else {
+                        !image.contains_key(&prefix(i))
+                    };
+                    if !ok {
+                        wrong.lock().unwrap().push(format!(
+                            "a single change to {} was answered before it was on disk",
+                            prefix(i)
+                        ));
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+    };
+    let batched = stored(
+        &state,
+        &store,
+        batch::Holds {
+            limits: limits(per_hold),
+            ..batch::Holds::default()
+        },
+    );
+    batched
+        .originate_routes(Request::new(OriginateRoutesRequest {
+            routes: (0..n).map(|i| route(i, 7)).collect(),
+        }))
+        .await
+        .unwrap();
+    batched
+        .withdraw_originated_routes(Request::new(WithdrawOriginatedRoutesRequest {
+            prefixes: (0..n).step_by(2).map(prefix).collect(),
+        }))
+        .await
+        .unwrap();
+    single_task.await.unwrap();
+    done.store(true, Ordering::SeqCst);
+    checker.await.unwrap();
+    // Everything was answered: what a power cut leaves is the RIB.
+    let rib = rib_routes(&state).await;
+    let mut wrong = wrong.lock().unwrap().clone();
+    if let Some(diff) = store_vs_rib(&image(&path, &platter), &rib) {
+        wrong.push(format!("at the end: {diff}"));
+    }
+    wrong
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(24))]
+
+    /// #548, ADR-073 with ADR-088: with a batch of originations, a withdraw
+    /// batch, and single changes (to prefixes of their own and to the
+    /// batch's) all at once, a power cut at any instant the test looks
+    /// loses no route the RIB holds; each single change is on disk once
+    /// answered; and once everything is answered, what a power cut leaves
+    /// is exactly the RIB.
+    #[test]
+    fn a_power_cut_at_any_point_loses_no_acknowledged_change(
+        n in 1_u8..120,
+        per_hold in 1_usize..40,
+        singles in prop::collection::vec(
+            (any::<bool>(), prop_oneof![0_u8..120, 200_u8..230], 1_u32..4),
+            0..40,
+        ),
+        pause_us in 0_u64..400,
+    ) {
+        let wrong = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(power_cut_case(n, per_hold, singles, pause_us));
+        prop_assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+}
+
+/// A power cut part way through a load, and what the next start makes of
+/// it. A first batch is answered (on disk); a second is written ahead while
+/// every flush is held, so the file has a tail no flush covered. The start
+/// reads three things a power cut can leave (ADR-073, ADR-088):
+///
+/// - the file as far as the last flush: believed (F = 1), with exactly the
+///   acknowledged routes;
+/// - that and part of the tail, cut inside a record: the torn record is cut
+///   off and the rest believed (F = 1), every acknowledged route included;
+/// - the whole tail, but with a hole in it (pages of the unflushed tail that
+///   never reached the disk read as zeros): damage, so F = 0 and the store
+///   is set aside. This is ADR-073's rule ("a whole record that is wrong
+///   anywhere is damage"); recovering such a tail is #548's follow-up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_power_cut_during_a_load_starts_with_what_was_flushed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, platter, store, _) = platter_store(&dir);
+    // Confirmed, as by sessions whose first OPEN cleared F (#501).
+    store.confirm().await;
+    let state = state();
+    stored(&state, &store, batch::Holds::default())
+        .originate_routes(Request::new(OriginateRoutesRequest {
+            routes: (0..50).map(|i| route(i, 1)).collect(),
+        }))
+        .await
+        .unwrap();
+    let acknowledged = rib_routes(&state).await;
+    platter.hold();
+    let before = *store.flush.waiters.borrow();
+    let second = {
+        let service = stored(
+            &state,
+            &store,
+            batch::Holds {
+                limits: limits(5),
+                ..batch::Holds::default()
+            },
+        );
+        tokio::spawn(async move {
+            service
+                .originate_routes(Request::new(OriginateRoutesRequest {
+                    routes: (50..120).map(|i| route(i, 2)).collect(),
+                }))
+                .await
+                .map(drop)
+        })
+    };
+    until_waiting(&store, before, 1, &[&second]).await;
+    let bytes = std::fs::read(&path).unwrap();
+    let synced = platter.synced();
+    assert!(
+        bytes.len() > synced + 1024,
+        "precondition: an unflushed tail ({} bytes after {synced})",
+        bytes.len() - synced
+    );
+    let start = |name: &str, image: &[u8]| {
+        let copy = dir.path().join(name);
+        std::fs::write(&copy, image).unwrap();
+        let (_, opened) = OriginatedStore::open(&copy, Arc::new(|_| {}));
+        (copy, opened)
+    };
+
+    let (copy, opened) = start("at-the-flush", &bytes[..synced]);
+    assert!(opened.preserved(), "cut at the last flush: {opened:?}");
+    assert_eq!(replayed(&copy), acknowledged);
+
+    let (copy, opened) = start("torn", &bytes[..=(synced + (bytes.len() - synced) / 2)]);
+    assert!(opened.preserved(), "cut inside the tail: {opened:?}");
+    let replay = replayed(&copy);
+    assert!(
+        acknowledged.iter().all(|(p, m)| replay.get(p) == Some(m)),
+        "an acknowledged route lost"
+    );
+
+    let mut holed = bytes.clone();
+    holed[synced..synced + 512].fill(0);
+    let (_, opened) = start("holed", &holed);
+    assert!(
+        matches!(opened, Opened::Corrupt { .. }) && !opened.preserved(),
+        "a hole in the unflushed tail is damage today: {opened:?}"
+    );
+
+    platter.let_go();
+    second.await.unwrap().unwrap();
 }

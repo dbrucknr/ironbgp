@@ -281,7 +281,9 @@ See `crates/ironbgpd/README.md`, "Checking a configuration", and ADR-015.
 
 ## Supervision and health
 
-`crates/ironbgpd/src/supervision/` classifies failures and watches every long-lived task.
+`crates/ironbgpd/src/supervision/` classifies failures and watches the long-lived tasks,
+except, so far, the per-session event forwarders, originated-store compaction and store
+confirmation (#532).
 
 ### Failure classes
 
@@ -302,7 +304,7 @@ is handled as the table below says.
 | Event loop, command processor, management server, health listener (if configured) | always | |
 | BGP listeners | at least one | one of the two down is degraded |
 | Kernel FIB | `[daemon] fib_required = true` | degraded |
-| RPKI | `[daemon.rpki] reject_invalid = true` (the default) | without rejection: degraded; not configured: no requirement |
+| RPKI | `[daemon.rpki] reject_invalid = true` | without rejection: degraded; not configured: no requirement |
 | Metrics exporter, peer session tasks | never | degraded |
 
 ### Task termination
