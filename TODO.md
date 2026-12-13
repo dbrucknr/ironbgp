@@ -26,10 +26,10 @@ security, process lifecycle, config validation, etc.) live in
 
 **RPKI / Route Origin Validation (RFC 6810/6811/8210)** — shipped, both phases.
 Phase 1 (RTR client + ROA cache) and Phase 2 (policy-layer filtering: reject
-`Invalid`, accept `Valid`/`NotFound`, matching RFC 7115 / BIRD / FRR
-convention, via `ironbgp-policy`'s `RoaValidityCondition` wired into every
-peer's import policy by `ironbgpd`, gated by `[daemon.rpki].reject_invalid`
-— default `true`) are both complete; see CHANGELOG.md. One non-blocking
+`Invalid`, accept `Valid`/`NotFound`, via `ironbgp-policy`'s
+`RoaValidityCondition` wired into every peer's import policy by `ironbgpd`,
+gated by `[daemon.rpki].reject_invalid`, which must be set: RFC 8481 §5) are
+both complete; see CHANGELOG.md. One non-blocking
 optimization remains, tracked in the General section below:
 `routemap::covering_matches()`.
 
@@ -2091,6 +2091,9 @@ list. Found 2026-07-16, diagnostic only, not fixed here:
 - Checked RFC 4360 (Extended Communities) and RFC 8092 (Large Communities)
   for the same "well-known value with mandated enforcement" trap as the
   RFC 1997 finding — both confirmed genuinely clean, no similar issue.
+  **Corrected later:** that check missed RFC 8092 §3 and §6 (#79, #406) and
+  RFC 4360 §6, the removal of non-transitive extended communities at an AS
+  boundary (#549, fixed in PR #556). See the corrections in `RFC_AUDIT.md`.
 
 **23. Test-only: `OpenMsgError` proptest generator could produce an
 impossible value** — found 2026-07-17, coincidentally, via a proptest
@@ -2277,6 +2280,12 @@ BGP Identifiers on parallel sessions, confederation peers, withdrawal of the
 incumbent, and a better higher-priority path displacing it. Record the
 chosen default in DECISIONS.md; documenting the current rule does not
 accept the deviation.
+
+The identical-identifier exception is in place (2026-12-13, #544 F2): the
+age step is skipped for the whole set when two routes still under
+consideration after (e) come from peers with the same BGP Identifier
+(parallel sessions), so (f)–(g) decide them as RFC 4271 requires. The rest of
+this item stays open in #73.
 
 Tested via `test_on_fib_change_withdraws_when_next_hop_goes_down`,
 `test_on_fib_change_reannounces_when_next_hop_recovers`, and

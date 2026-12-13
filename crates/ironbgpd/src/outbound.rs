@@ -39,8 +39,13 @@ pub(crate) const UPDATE_FIXED_OVERHEAD: usize = 19 + 2 + 2;
 ///   boundary risks cluster-ID collisions between independently
 ///   administered Member-ASes without serving RR's loop-prevention
 ///   purpose. This is a deliberate choice, not an oversight.
-/// - MED SHOULD NOT be sent to eBGP peers (RFC 4271 §5.1.4) — but RFC 5065
-///   §5.2 removes this restriction for `ConfedMember` peers.
+/// - MED is not sent to eBGP peers. RFC 4271 §5.1.4 bars only a MED
+///   "received from a neighboring AS" from being propagated to other
+///   neighbouring ASes; stripping every MED, a locally set one included, is
+///   stricter (#530). Not applied to `ConfedMember` peers (RFC 5065 §5.2).
+/// - Non-transitive extended communities are removed for `External` peers
+///   and kept for `ConfedMember` and iBGP peers (RFC 4360 §6,
+///   [`egress::advertisable_extended_communities`]).
 ///
 /// `peer_four_byte` indicates whether the peer negotiated RFC 6793
 /// `FourByteAsn` capability. When `false`, any 4-byte ASN in AS_PATH is
@@ -69,8 +74,9 @@ pub(crate) fn route_to_attributes(
         attrs.push(PathAttribute::LocalPref(lp.as_u32()));
     }
     if !strip_med {
-        // RFC 4271 §5.1.4 / RFC 5065 §5.2: MED SHOULD NOT be sent to eBGP
-        // peers, but this restriction is removed for ConfedMember peers.
+        // No MED to eBGP peers, stricter than RFC 4271 §5.1.4, which bars
+        // only propagating a MED received from a neighbouring AS (#530).
+        // ConfedMember peers keep it (RFC 5065 §5.2).
         if let Some(m) = route.med {
             attrs.push(PathAttribute::Med(m.as_u32()));
         }
@@ -85,10 +91,11 @@ pub(crate) fn route_to_attributes(
             rare.large_communities.clone(),
         ));
     }
-    if !rare.extended_communities.is_empty() {
-        attrs.push(PathAttribute::ExtendedCommunities(
-            rare.extended_communities.clone(),
-        ));
+    // RFC 4360 §6: non-transitive ones stop at an AS boundary.
+    let extended_communities =
+        egress::advertisable_extended_communities(&rare.extended_communities, peer_type);
+    if !extended_communities.is_empty() {
+        attrs.push(PathAttribute::ExtendedCommunities(extended_communities));
     }
     if rare.atomic_aggregate {
         attrs.push(PathAttribute::AtomicAggregate);
@@ -1844,11 +1851,14 @@ pub(crate) fn eor_ipv6() -> UpdateMessage {
 /// Builds the path-attribute list for an outbound IPv6 route.
 ///
 /// `peer_type` controls attribute stripping — same rules as [`route_to_attributes`]:
-/// - MED SHOULD NOT be sent to eBGP peers (RFC 4271 §5.1.4), except
-///   ConfedMember peers (RFC 5065 §5.2).
+/// - MED is not sent to eBGP peers, except ConfedMember peers (RFC 5065
+///   §5.2); stricter than RFC 4271 §5.1.4, which bars only propagating a
+///   MED received from a neighbouring AS (#530).
 /// - ORIGINATOR_ID and CLUSTER_LIST MUST be stripped for eBGP peers (RFC
 ///   4456 §8) — and, deliberately, for ConfedMember peers too; see
 ///   [`route_to_attributes`]'s doc comment for why.
+/// - Non-transitive extended communities are removed for External peers
+///   only (RFC 4360 §6).
 ///
 /// The NLRI is carried in MP_REACH_NLRI (RFC 4760); the traditional
 /// `NEXT_HOP` attribute is not emitted for IPv6 routes.
@@ -1884,10 +1894,11 @@ pub(crate) fn route_v6_to_attributes(
             rare.large_communities.clone(),
         ));
     }
-    if !rare.extended_communities.is_empty() {
-        attrs.push(PathAttribute::ExtendedCommunities(
-            rare.extended_communities.clone(),
-        ));
+    // RFC 4360 §6: non-transitive ones stop at an AS boundary.
+    let extended_communities =
+        egress::advertisable_extended_communities(&rare.extended_communities, peer_type);
+    if !extended_communities.is_empty() {
+        attrs.push(PathAttribute::ExtendedCommunities(extended_communities));
     }
     if rare.atomic_aggregate {
         attrs.push(PathAttribute::AtomicAggregate);
@@ -5650,3 +5661,7 @@ mod shared_as_path_wire_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "outbound_extended_community_tests.rs"]
+mod extended_community_egress_tests;

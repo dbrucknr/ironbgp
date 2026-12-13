@@ -50,7 +50,10 @@ needs to be configurable (from config files, from gRPC) without recompilation.
 ## ADR-002 — RibSnapshot: `Arc::make_mut` copy-on-write for gRPC/event-loop isolation
 
 **Date:** 2026-06-11  
-**Status:** Accepted (with known follow-on, see ADR-002b)
+**Status:** Accepted (with known follow-on, see ADR-002b). *Superseded in part:* management
+reads no longer iterate a held snapshot without a lock but walk the RIB in chunks under the
+read lock (ADR-033), and `WatchRoutes` events are no longer each carried by the broadcast
+channel (ADR-083). The copy-on-write `RibSnapshot` itself stands.
 
 ### Context
 
@@ -1354,6 +1357,8 @@ built one by one from management requests, so nothing shared them.
   policy) copies them as before. The interner's own reference only means that a copy that
   would otherwise have been made in place is now made by `Arc::make_mut`.
 - Persistence and replay are unchanged: originated routes are ephemeral and never stored.
+  (Superseded in part by ADR-073: with `forwarding_state_after_crash` on they are stored, as
+  evidence for the F bit, and still never restored.)
 
 ### Open question: received routes
 
@@ -3156,7 +3161,9 @@ longer refused for not pairing with the connection that is gone.
 *Amended 2026-12-12 (#523):* with the originated-route store on (ADR-073), decision 1 did
 not hold: a batch kept the store's journal for all of its holds. A batch now takes the
 journal for one hold at a time; see "Amendment: one hold at a time with the store too" at
-the end.
+the end. *Amended 2026-12-13 (#548, ADR-088):* with the store, a batch of originations writes
+all its entries first and no longer holds the journal while it applies; a single change still
+waits for at most one hold, at the state lock.
 
 ### Context
 
@@ -3216,7 +3223,10 @@ of 100 ms.
 6. **Persistence and replay.** Originated routes are ephemeral (`Persistence::Ephemeral`):
    nothing is stored per batch, and after a restart the controller replays its desired
    state before `CompleteReplay`. A replayed batch is applied in holds like any other;
-   the replay hold and End-of-RIB (ADR-019, #282) are unchanged.
+   the replay hold and End-of-RIB (ADR-019, #282) are unchanged. *Later:* with
+   `forwarding_state_after_crash` on, ADR-073 writes every accepted change to the
+   originated-route store, one hold at a time (amendment below). That store is evidence
+   for the F bit only; nothing is originated from it after a restart.
 7. **Metrics.** Each hold is one sample of `ironbgpd_state_lock_hold_seconds{kind}`
    (`grpc_originate_batch`, `grpc_withdraw_batch`, and the read holds of the check,
    `grpc_originate_batch_check`), so the histogram's count is the number of holds and
@@ -4321,7 +4331,9 @@ seventeen tables can split several.
 ADR-019 decisions 1, 5 and 6; ADR-027 and ADR-062 are unchanged.
 *Amended 2026-12-10 (#501):* a store begun by a start that did not believe its predecessor
 is believed only once confirmed; see "Amendment: a new store is confirmed before it is
-believed" at the end.
+believed" at the end. *Amended 2026-12-13 (#548):* records are flushed by group commit, and
+originations are written ahead and applied once a flush covers them (ADR-088). The guarantee
+in decision 2 is unchanged.
 
 ### Context
 
@@ -4592,8 +4604,12 @@ the receiver, without "N"):
   retaining for that address family."
 
 The "previous BGP restart" is the peer's: from its side, A to C is one restart, because it
-never had a session with B. So a store can support the claim only if it holds every route
-a peer may still retain from us. A store begun without believing its predecessor does not
+never had a session with B. So a store begun without believing its predecessor can support
+the claim only if it holds every route a peer may still retain from us. (This is not a rule
+for a store read intact: decision 2 drops its stale part at `CompleteReplay` on purpose, as
+§4.1 has stale information removed once the replay is done. Stored routes decide only the F
+bit, `Opened::preserved()` being true only for a store read intact, and are never
+advertised, so a peer sees the same with or without the stale part.) Such a store does not
 hold the predecessor's routes. It holds every route any peer may retain from us only once no
 peer retains a route from before this process.
 
@@ -5773,6 +5789,184 @@ on a session task's panic, which ADR-032 recovers from.
   named and counted; without the layer it goes unnoticed; a child process exits 1
   with the ERROR line), `daemon/policy_cancel_tests.rs` (a policy change's panic is
   reported, also after its caller has gone), and `management/catch_panic.rs`.
+
+---
+
+## ADR-088 — The originated-route store flushes by group commit; originations are written ahead and applied in lock order
+
+**Date:** 2026-12-13
+**Status:** Accepted (issue #548). Amends ADR-073 decision 2 ("appended and flushed under a
+lock held from before it is applied until after") and ADR-064's amendment of 2026-12-12
+(#523, "one hold at a time with the store too"). ADR-073's guarantee is unchanged.
+
+### Context
+
+#536 (#523) took the store's journal once per hold of a batch, and each turn wrote and
+flushed (`fdatasync`) its own records before or after applying them. The guarantee was right,
+but every flush ran alone and in series: about 2,400 holds for 2.9M routes, each waiting
+some 6 ms for its flush, and each single change paid its own flush in turn with them. On the
+2026-12-13 quiet-window run (an NVMe disk, 2.9M /32s in batches of 100,000, release build),
+loading took 53.1 s with a change pair every 20 ms and 22.2 s with one a second, against
+12.6 s and 7.2 s before #536 and 5.9 s and 5.7 s with the store off; strace showed 14,185
+`fdatasync`s from one thread, median 6.07 ms. #536's point, the single-change latency during
+the load (p99 459 ms before, 28 ms after), must not regress.
+
+### What has to stay true (ADR-073)
+
+1. **Superset.** At every instant the store on disk holds every route a peer could have been
+   sent: an origination is on disk before it is applied.
+2. **Order.** Replaying the file (last record of a prefix wins) gives the RIB, once no change
+   is part way.
+3. **Acknowledged survives.** No change is answered before its record is on disk. A power cut
+   keeps only what a finished flush covered; a kill keeps everything written.
+4. **A failed write or flush turns the store off** and invalidates it before any change
+   goes on, and every change is still applied (blocks matter more than the claim).
+5. **ADR-064:** a single change waits for at most one hold of a batch.
+
+### Decision
+
+1. **Group commit.** A write appends records without flushing. One thread per store flushes
+   in a loop: a flush begins as soon as the last one ended if anything was written since it
+   began, and covers every byte written before it began (it reads the written position, then
+   calls `fdatasync`). There is no timer and no size threshold. Whoever needs a record on
+   disk waits for the flush that covers it (`OriginatedStore::durable`). Positions count bytes
+   written since the store opened, across compactions; a compaction, which flushes its new
+   file whole and its directory, covers everything written before it.
+2. **Originations are written ahead.** A batch writes all of its records first, 16,384
+   entries per turn at the journal (`grpc_batch::WRITE_CHUNK`), then applies them in holds as
+   flushes cover them. A hold applies only covered entries and stops at the hold's limits,
+   as without the store. A batch so makes a handful of flushes, not one per hold. A single
+   origination writes its record under the journal, releases it, waits for the flush, and
+   then takes the state lock: it holds up no other writer while it waits.
+3. **Written and not yet applied is *pending*, and the state lock still decides the
+   order.** A change to a prefix applied (under the state lock) while an origination of it
+   that was written *earlier* is pending marks that origination *dirty*: a withdrawal marks
+   every pending origination of its prefix, an origination those written before it. A dirty
+   origination is written again, and flushed, before it is applied: the hold stops before
+   it, or the single change takes the journal again. Each check and mark is made under the
+   state lock that applies the change, so none can come between them.
+4. **Withdrawals** are applied and then written, as before, under the journal for one hold;
+   they are not flushed hold by hold. A withdraw batch waits once, at the end, for the flush
+   that covers its last write, and a single withdrawal waits for its own, before answering;
+   a batch stopped part way waits too, since its answer says what was applied.
+5. **A flush that fails** (EIO, or any error) fails the store as a failed write does: the
+   file is invalidated under the flush lock (so that a compaction cannot rename a file over
+   it meanwhile), then every waiter is let go and applies its change, and the failure is
+   reported once. The thread ends; nothing more is flushed. A later `fsync` that succeeds
+   would prove nothing (a lost write is reported once), so the store never comes back
+   within the process.
+6. **Metrics:** `ironbgpd_originated_store_syncs_total` (flushes finished) and
+   `ironbgpd_originated_store_writes_per_sync` (a histogram of the writes each covered).
+
+### Why the guarantee holds
+
+- **Superset (1).** An origination, single or batch, is applied only once a finished flush
+  covers its record (decision 2), or covers its later copy if it was dirty (decision 3). A
+  withdrawal not yet on disk leaves the route in the store: extra, which ADR-073 allows.
+- **Order (2).** Call a change's position the position of its record (for a dirty
+  origination written again, the later copy). *Claim: the change the RIB applied last to a
+  prefix has the greatest position of that prefix's applied changes.* Take two changes to
+  one prefix, *b* applied before *a*, and suppose *a*'s position is lower.
+  - If *a* is a withdrawal: it is written after it is applied, and holds the journal from
+    before applying until after writing, so every record written before *a*'s apply,
+    *b*'s among them, has a lower position. Contradiction.
+  - If *a* is an origination: its record was written before *b* was applied (*b* is written
+    later, and *b* applied before *a*). So when *b* was applied, *a* was pending and written
+    earlier, and *b* marked it dirty. A dirty origination is not applied as it is: it is
+    written again, which gives it a position greater than *b*'s. Contradiction.
+  Records never applied are originations cut off (extra routes, allowed) or originations
+  overtaken and written again (an earlier copy, which a later record of the prefix
+  follows). So replaying the file gives the RIB.
+- **Acknowledged (3).** An origination is answered after it is applied, so after its flush; a
+  withdrawal, single or batch, waits for its flush before answering. A kill keeps more than
+  a power cut (the page cache survives the process), so it loses nothing either.
+- **Failure (4).** Waiters are let go only after the invalidation (decision 5). The flush
+  thread checks nothing else, so a failure cannot be lost.
+- **ADR-064 (5).** A single change waits at the journal for at most one batch write of
+  16,384 entries (about 1 MiB into the page cache) or one hold of a withdraw batch, and at
+  the state lock for at most one hold. While it waits for its flush, it holds neither lock,
+  and batch holds go on: those are not waits for the batch.
+
+### What changes for a caller
+
+Nothing in the RIB: the state lock's order decides, with the store on as without it (ADR-064,
+"Per-prefix order is the lock's order"). The store, between a batch's start and its end,
+holds the batch's originations not yet applied; a batch cut off (a stop, a caller that goes
+away) leaves all of them in the store, not only those of the hold under way. ADR-073 allows
+both. A single change to a prefix a batch has written and not yet applied makes the batch
+write that entry again and wait for one more flush.
+
+### Options considered
+
+- **A flush per hold, as #536 had.** Correct, and some four times slower than the
+  measurement above; each single change also paid a flush in series with the batch.
+- **A timer (flush every N ms).** Adds a wait to every change and a setting to tune. The loop
+  that flushes as soon as the last flush ended groups as much as the disk's own latency
+  allows, and adds nothing when the disk is fast.
+- **Apply first, flush before answering.** Breaks the superset rule: a peer can be sent a
+  route the disk does not yet hold (ADR-073 rejected "flush periodically" for this).
+- **Order applies by position (a ticket per change).** A single change would wait for every
+  entry a batch wrote ahead of it, which is the whole batch.
+- **Skip an overtaken origination instead of writing it again.** Equally correct for the
+  store, but the RIB's order would depend on the store being on: the batch's entry would lose
+  to a single change that took the state lock before it, unlike without the store.
+- **Wait for a pending entry instead of marking it.** A single change to a prefix a batch had
+  written would wait for the batch to reach it.
+
+### Costs and limits
+
+- A power cut can leave records written and not flushed with holes in them. A start reads
+  that as damage and sets F = 0 (ADR-073: "a whole record that is wrong anywhere is
+  damage"). Before, the window was one hold's run; now it is whatever one flush covers. It
+  never makes a start believe less than was acknowledged
+  (`a_power_cut_during_a_load_starts_with_what_was_flushed`: a cut at the last flush or
+  inside a record gives F = 1 with every acknowledged route; a hole in the unflushed tail
+  gives F = 0). Telling such a tail from real damage, and cutting it off as a write-ahead
+  log does, needs the start to know where the last flush ended; that is a follow-up, not
+  part of this decision.
+- Each batch of originations with the store on keeps its prefixes and a sorted copy (some
+  24 bytes an entry) while it runs, built off the async workers. A hold checks for dirty
+  entries and, when another request has pending entries, looks each applied prefix up in
+  theirs: a binary search per entry, under the state lock. With no other request pending,
+  nothing per entry.
+- One thread per store, idle when nothing is written.
+- Not benchmarked here: the 2.9M load (§D of the 2026-12-13 run) with the store on, against
+  main's 53.1 s / 22.2 s load and 31.3 s / 15.2 s withdrawal, and the urgent-change p99 of
+  28 ms. The pilot's disk needs its own run.
+
+### Evidence
+
+`grpc_batch_tests.rs`:
+
+- `a_load_of_2_9m_routes_flushes_far_fewer_times_than_it_holds_the_lock`: 2.9M routes in
+  batches of 100,000 with holds of 1,200 entries; counted, not timed. At most one flush per
+  write, and at least ten holds per flush.
+- `one_flush_covers_every_write_made_while_the_last_was_under_way`: a flush held by the
+  test's disk; four writes made meanwhile are covered by the next flush, which begins as soon
+  as the held one ends.
+- `an_origination_is_applied_only_once_a_flush_covers_it` and
+  `a_withdrawal_is_answered_only_once_a_flush_covers_it`, single and batch, with every flush
+  held: what a power cut would leave is read from the test's disk, which records how far each
+  finished flush reached, and folded by the test's own reader.
+- `a_power_cut_at_any_point_loses_no_acknowledged_change` (proptest): a batch of
+  originations, a withdraw batch and single changes at once; at every instant the test looks
+  (under the state lock), what a power cut would leave holds every route the RIB holds; each
+  single change is on disk once answered; at the end it is the RIB.
+- `a_failed_flush_turns_the_store_off_and_every_change_still_applies`: EIO at the first flush
+  and at the second.
+- `with_a_store_the_store_replays_to_the_rib_whatever_the_interleaving` (the #523 proptest,
+  now with the batch writing ahead), `the_interleavings_the_control_breaks_keep_the_store_the_rib`
+  and `with_a_store_a_single_change_waits_for_at_most_one_batch_hold`, which now also counts
+  the batch holds each single change waited through at the state lock.
+- Negative controls, each failing as expected: `Mutant::StoreAppliesBeforeFlush`
+  (`the_flush_check_fails_when_an_origination_is_applied_before_its_flush`: all 11 routes
+  applied with nothing on disk), `Mutant::StoreAnswersBeforeFlush`
+  (`the_answer_check_fails_when_a_withdrawal_is_answered_before_its_flush`: single and batch),
+  `Mutant::StoreDirtyNotRewritten`
+  (`the_store_order_check_fails_when_an_overtaken_origination_is_not_written_again`: the store
+  lacks a route the RIB holds, or has the other attributes), `Mutant::StoreFlushFailureIgnored`
+  (`the_failure_check_fails_when_a_failed_flush_is_ignored`), and `Mutant::BatchHoldsJournal`
+  (the #523 latency control, unchanged).
 
 ---
 

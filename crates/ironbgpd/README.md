@@ -502,7 +502,7 @@ What the configuration requires:
 |---|---|
 | `fib_required = true` | Kernel integration must work. Otherwise its failures are reported as degraded |
 | `fib_install = true` (default, Linux) | Not ready while the [route journal](#the-route-journal) cannot be written, whatever `fib_required` is |
-| `[daemon.rpki] reject_invalid = true` (default when RPKI is configured) | Not ready until validation data is loaded, and again if it expires or is flushed. A disconnect with data still usable is degraded |
+| `[daemon.rpki] reject_invalid = true` | Not ready until validation data is loaded, and again if it expires or is flushed. A disconnect with data still usable is degraded |
 | `[daemon.rpki] reject_invalid = false` | RPKI failures are reported as degraded |
 
 The failure policy and every reason code are in
@@ -841,6 +841,7 @@ falling back to RFC 6810) and maintain a live ROA validity cache. Enable it by a
 [daemon.rpki]
 host = "127.0.0.1"
 port = 3323
+reject_invalid = true
 ```
 
 `port` defaults to `3323` — [Routinator](https://github.com/NLnetLabs/routinator)'s
@@ -848,19 +849,23 @@ default `--rtr` listen port. (Routinator's HTTP status/metrics API defaults to a
 different port, `8323` — easy to mix up; double-check whichever validator you're
 pointing at.)
 
-**By default, `[daemon.rpki]` filters routes, not just monitors them.** Any route whose
-RFC 6811 validity is `Invalid` — a covering ROA exists but names a different origin AS,
-or the announcement is more specific than the ROA's max length allows — is rejected on
-import, for every configured peer, IPv4 and IPv6. `Valid` and `NotFound` routes are
-unaffected. This matches RFC 7115 / BIRD / FRR default convention. Set
-`reject_invalid = false` to run RPKI in monitoring-only mode instead (cache still
-queryable via `ironbgp rpki status`/`validate`, but nothing is filtered):
+**`reject_invalid` is required, and has no default.** RFC 8481 §5: "Absent specific
+operator configuration, policy MUST NOT be applied." Configuring a cache does not choose
+what to do with its answers, so the daemon refuses to start with a `[daemon.rpki]` table
+that does not say. (Before issue #550 a missing setting meant `true`.)
+
+With `reject_invalid = true`, any route whose RFC 6811 validity is `Invalid` — a covering
+ROA exists but names a different origin AS, or the announcement is more specific than the
+ROA's max length allows — is rejected on import, for every peer, IPv4 and IPv6, including
+peers added at run time. `Valid` and `NotFound` routes are unaffected. With
+`reject_invalid = false`, RPKI runs in monitoring-only mode (the cache is still queryable
+via `ironbgp rpki status`/`validate`, but nothing is filtered):
 
 ```toml
 [daemon.rpki]
 host = "127.0.0.1"
 port = 3323
-reject_invalid = false  # monitoring only — default is true
+reject_invalid = false  # monitoring only
 ```
 
 `max_answer_records` (default `2000000`) bounds how many records one answer from the
@@ -1562,8 +1567,8 @@ an **RPKI validator**, and talks to it over a lightweight protocol called **RTR*
 [Routinator](https://github.com/NLnetLabs/routinator), NLnet Labs' open-source
 validator, running in Docker.
 
-ironbgpd maintains a live, queryable cache of RPKI validity, and — by default —
-automatically rejects routes it finds `Invalid` (see `reject_invalid` above). This
+ironbgpd maintains a live, queryable cache of RPKI validity, and with
+`reject_invalid = true` rejects routes it finds `Invalid` (see `reject_invalid` above). This
 walkthrough shows both sides: inspecting the cache directly, and confirming a
 misoriginated route actually gets rejected.
 
@@ -1619,6 +1624,7 @@ grpc_port = 51199
 [daemon.rpki]
 host = "127.0.0.1"
 port = 3323
+reject_invalid = true
 ```
 
 No BGP peers are configured here on purpose — this walkthrough is specifically about

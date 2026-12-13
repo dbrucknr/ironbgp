@@ -40,9 +40,12 @@ use std::fmt::Write as _;
 
 use tokio::sync::RwLock;
 
+use std::sync::Arc;
+
 use crate::DaemonState;
 use crate::daemon::{HoldBudget, HoldLimits, TIME_CHECK};
 use crate::management::Lifecycle;
+use crate::originated_store::{Changes, Key, OriginatedStore};
 
 /// How a batch is applied: the limits of each hold, and whether the daemon is
 /// stopping.
@@ -93,7 +96,7 @@ impl Default for Holds {
     }
 }
 
-/// Test only: a batch paused between two holds; see [`Holds::between`].
+/// Test only: a batch paused between two holds; see `Holds::between`.
 #[cfg(test)]
 pub(crate) struct Between {
     /// Entries applied so far, from the first in request order.
@@ -307,201 +310,323 @@ pub(crate) enum Write {
     After,
 }
 
-/// The first run of a batch that writes before it applies: small, since
-/// nothing is known yet of what an entry costs. Each later run is sized from
-/// the hold before it ([`next_run`]).
-const FIRST_RUN: usize = STEP;
+/// Entries a batch writes to the originated-route store in one turn at the
+/// journal, before applying any of them (ADR-088). A single change waits for
+/// at most one such write: at some 60 bytes a route, about 1 MiB into the
+/// page cache, well under a hold. Correctness does not depend on it; it only
+/// bounds how many writes, and so flushes, a batch makes.
+pub(crate) const WRITE_CHUNK: usize = 16_384;
+
+/// A batch's entries as the originated-route store sees them.
+pub(crate) struct Stored<'a> {
+    pub(crate) store: &'a OriginatedStore,
+    /// Each entry's prefix, in request order.
+    pub(crate) keys: Arc<[Key]>,
+    /// For originations, [`crate::originated_store::index`] of `keys`; for
+    /// withdrawals, unused.
+    pub(crate) index: Arc<[(Key, u32)]>,
+}
 
 /// [`apply_in_holds`], with each entry also written to the originated-route
 /// `store` (`None`: written nowhere, and exactly [`apply_in_holds`]).
 /// `records(range)` encodes the store's records for the entries in `range`,
-/// in request order.
+/// in request order. Nothing is answered before a flush covers every record
+/// written for what was applied (ADR-073, ADR-088).
 ///
-/// The store's journal is taken for **one hold at a time**: written, applied,
-/// released (ADR-064, ADR-073). Within that, an origination's records are
-/// written and flushed before the hold that applies them, a withdrawal's after
-/// it. So:
+/// **Originations** ([`Write::Before`]) are written first, all of them, a
+/// [`WRITE_CHUNK`] per turn at the journal, and are then *pending*
+/// ([`crate::originated_store::Pending`]). They are applied in holds as flushes
+/// cover them: a hold applies only entries whose records a finished flush
+/// covers, and stops at the hold's limits as [`apply_in_holds`] does. One
+/// flush covers every chunk written before it began, so a batch makes a few
+/// flushes, not one a hold (#548). The journal is not held while applying,
+/// so a single change waits for at most one chunk's write at the journal and
+/// one hold at the state lock (ADR-064).
 ///
-/// - **The store's order is the RIB's.** Every change, single or a batch's
-///   run, is written and applied inside one turn at the journal, a first in,
-///   first out mutex, and the state lock is only taken inside such a turn.
-///   Two changes to one prefix are applied in the order of their turns and
-///   written in that order too.
-/// - **A single change waits for one hold of a batch.** It queues for the
-///   journal, and gets it before the batch's next turn: it waits for what is
-///   left of the turn under way, which is one hold and one write.
-/// - **The store is never short of the RIB**, however a batch stops (a
-///   shutdown, a caller that goes away, a failed write): what a turn writes
-///   before it applies is an origination, and what it writes after is a
-///   withdrawal, so a turn cut off leaves only extra routes in the store.
+/// A change to a prefix applied between a pending entry's write and its
+/// apply (a single change, or another batch) makes it dirty
+/// ([`crate::originated_store::Pending`]): the hold stops before it, and it is
+/// written again, and flushed, before it is applied. So the RIB's order is
+/// still the state lock's, as without the store, and the file's last record
+/// of each prefix is the change applied last.
 ///
-/// Writing a whole batch first and then releasing the journal is not
-/// equivalent: a single change to a prefix the batch had written but not yet
-/// applied would be written after the batch's entry and applied before it, so
-/// the store and the RIB would end in different states (a single withdrawal
-/// would leave the store without a route the RIB holds).
+/// **Withdrawals** ([`Write::After`]) take the journal for one hold at a
+/// time: applied, then written, then the journal is released. They are not
+/// flushed hold by hold; the batch waits once, at the end, for a flush that
+/// covers its last write. A withdrawal not yet on disk leaves the store with
+/// a route the RIB no longer has, which is allowed.
 ///
-/// With [`Write::Before`] the run of a hold is written before the hold, so it
-/// is fixed before the hold begins and the hold applies all of it: it does not
-/// stop at the clock. The time limit sizes the next run instead: the entries
-/// this hold applied before the clock said it was over, or, if it never did,
-/// the run grown by what the time used says would fit, at most doubled
-/// ([`next_run`]). The count limit still bounds each run. With
-/// [`Write::After`] the hold stops at the clock as [`apply_in_holds`] does,
-/// and what it applied is written after it.
+/// However a batch stops (a shutdown, a caller that goes away, a failed
+/// write), the store holds every route the RIB does, and perhaps more.
 #[allow(clippy::too_many_arguments, reason = "one per part of a hold")]
 pub(crate) async fn apply_journalled(
     state: &RwLock<DaemonState>,
     kind: &'static str,
     holds: &Holds,
     total: usize,
-    store: Option<&crate::originated_store::OriginatedStore>,
+    store: Option<Stored<'_>>,
     write: Write,
-    mut records: impl FnMut(std::ops::Range<usize>) -> crate::originated_store::Changes,
-    mut apply: impl FnMut(&mut DaemonState, usize),
+    records: impl FnMut(std::ops::Range<usize>) -> Changes,
+    apply: impl FnMut(&mut DaemonState, usize),
 ) -> Result<(), Stopped> {
-    let Some(store) = store else {
+    let Some(stored) = store else {
         return apply_in_holds(state, kind, holds, total, apply).await;
     };
     #[cfg(test)]
-    {
-        use crate::daemon::mutants::{Mutant, active};
-        if active(Mutant::BatchHoldsJournal) {
-            let mut journal = store.journal().await;
-            if write == Write::Before {
-                journal.persist(records(0..total)).await;
-            }
-            apply_in_holds(state, kind, holds, total, |s, n| {
-                apply(s, n);
-            })
-            .await?;
-            if write == Write::After {
-                journal.persist(records(0..total)).await;
-            }
-            return Ok(());
+    if crate::daemon::mutants::active(crate::daemon::mutants::Mutant::BatchHoldsJournal) {
+        return holds_journal(
+            state,
+            kind,
+            holds,
+            total,
+            stored.store,
+            write,
+            records,
+            apply,
+        )
+        .await;
+    }
+    match write {
+        Write::Before => originations(state, kind, holds, total, &stored, records, apply).await,
+        Write::After => withdrawals(state, kind, holds, total, &stored, records, apply).await,
+    }
+}
+
+/// `Mutant::BatchHoldsJournal`: the journal held across the whole batch, as
+/// before #523.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments, reason = "as apply_journalled")]
+async fn holds_journal(
+    state: &RwLock<DaemonState>,
+    kind: &'static str,
+    holds: &Holds,
+    total: usize,
+    store: &OriginatedStore,
+    write: Write,
+    mut records: impl FnMut(std::ops::Range<usize>) -> Changes,
+    apply: impl FnMut(&mut DaemonState, usize),
+) -> Result<(), Stopped> {
+    let mut journal = store.journal().await;
+    if write == Write::Before {
+        journal.persist(records(0..total)).await;
+    }
+    apply_in_holds(state, kind, holds, total, apply).await?;
+    if write == Write::After {
+        journal.persist(records(0..total)).await;
+    }
+    Ok(())
+}
+
+/// [`apply_journalled`] for originations.
+async fn originations(
+    state: &RwLock<DaemonState>,
+    kind: &'static str,
+    holds: &Holds,
+    total: usize,
+    stored: &Stored<'_>,
+    mut records: impl FnMut(std::ops::Range<usize>) -> Changes,
+    mut apply: impl FnMut(&mut DaemonState, usize),
+) -> Result<(), Stopped> {
+    let store = stored.store;
+    let pending = store.pending_entries(Arc::clone(&stored.keys), Arc::clone(&stored.index));
+    // Write everything first, a chunk per turn at the journal.
+    let mut written = 0;
+    while written < total {
+        let mut journal = store.journal().await;
+        // Nothing more is written once the daemon is stopping.
+        if holds.lifecycle.refuses_changes() {
+            return Err(Stopped { applied: 0 });
+        }
+        let end = (written + WRITE_CHUNK).min(total);
+        let Some(at) = journal.write(records(written..end)).await else {
+            // The store is off (it failed): apply without it, as before.
+            drop(journal);
+            return apply_in_holds(state, kind, holds, total, apply).await;
+        };
+        pending.written(written, end, at);
+        drop(journal);
+        written = end;
+        #[cfg(test)]
+        if let Some(hook) = &holds.written {
+            let _ = hook.send(end).await;
         }
     }
-    #[cfg(test)]
-    let whole = crate::daemon::mutants::active(crate::daemon::mutants::Mutant::BatchWrittenWhole);
-    #[cfg(not(test))]
-    let whole = false;
-    let turns = store.batch_turns();
     let limits = holds.limits;
-    let mut run = FIRST_RUN.min(limits.prefixes).max(1);
     let mut applied = 0;
     while applied < total {
-        let mut journal = store.journal().await;
-        // Nothing more is written once the daemon is stopping. The check
-        // under the state lock below is the one that decides: a stop that
-        // begins after this one leaves this hold's originations written and
-        // not applied, which the store allows.
-        if holds.lifecycle.refuses_changes() {
-            return Err(Stopped { applied });
+        // The next entry's record on disk first.
+        if let Some(end) = pending.end_of(applied)
+            && !store_applies_before_flush()
+        {
+            store.durable(end).await;
         }
-        let start = applied;
-        let planned = match write {
-            Write::Before => {
-                let end = start + run.min(total - start);
-                if !whole {
-                    journal.persist(records(start..end)).await;
-                } else if start == 0 {
-                    journal.persist(records(0..total)).await;
-                }
-                #[cfg(test)]
-                if let Some(written) = &holds.written {
-                    let _ = written.send(end).await;
-                }
-                Some(end)
-            }
-            Write::After => None,
+        let durable = store.durable_now();
+        let until = if durable.off || store_applies_before_flush() {
+            total
+        } else {
+            pending
+                .durable_until(applied, total, durable.upto)
+                .max(applied + 1)
         };
         let mut guard = crate::lock_timing::write_timed(state, kind).await;
         if holds.lifecycle.refuses_changes() {
             return Err(Stopped { applied });
         }
         let mut budget = HoldBudget::new(limits);
-        // Entries applied when the clock said the hold was over.
-        let mut in_time = None;
         loop {
-            let n = match planned {
-                Some(end) => STEP.min(end - applied),
-                None => budget.left().min(STEP).min(total - applied).max(1),
-            };
+            let mut n = budget.left().min(STEP).min(until - applied).max(1);
+            if let Some(dirty) = pending.first_dirty(applied..applied + n) {
+                n = dirty - applied;
+            }
+            if n == 0 {
+                break;
+            }
             apply(&mut guard, n);
+            pending.applied(applied..applied + n);
             applied += n;
             #[cfg(test)]
             panic_after_a_run();
             budget.spend(n);
             budget.check();
-            if budget.spent() && in_time.is_none() {
-                in_time = Some(applied - start);
-            }
-            let done = match planned {
-                Some(end) => applied == end,
-                None => applied == total || budget.spent(),
-            };
-            if done {
+            if applied == until || budget.spent() {
                 break;
             }
         }
+        // Dirty: overtaken since it was written. Checked under the lock
+        // that would apply it; written again before it is.
+        let dirty = applied < total && pending.first_dirty(applied..applied + 1).is_some();
         drop(guard);
-        turns.hold_applied();
-        if write == Write::After && !whole {
-            journal.persist(records(start..applied)).await;
-        } else if write == Write::After && applied == total {
-            journal.persist(records(0..total)).await;
-        }
-        drop(journal);
-        if planned.is_some() {
-            run = next_run(applied - start, in_time, budget.elapsed(), limits);
+        if dirty {
+            let mut journal = store.journal().await;
+            if holds.lifecycle.refuses_changes() {
+                return Err(Stopped { applied });
+            }
+            let Some(at) = journal.write(records(applied..applied + 1)).await else {
+                // The store is off (it failed): apply the rest without it.
+                drop(journal);
+                return apply_rest(state, kind, holds, total, applied, apply).await;
+            };
+            pending.rewritten(applied, at);
         }
         if applied == total {
             break;
         }
-        #[cfg(test)]
-        if let Some(between) = &holds.between {
-            let (resume, resumed) = tokio::sync::oneshot::channel();
-            if between.send(Between { applied, resume }).await.is_ok() {
-                let _ = resumed.await;
-            }
-        }
-        // A single change queued for the journal meanwhile is ahead of the
-        // batch's next turn already; this lets tasks that are ready but have
-        // not queued yet ask too.
+        between(holds, applied).await;
         tokio::task::yield_now().await;
     }
     Ok(())
 }
 
-/// The run for the next hold, after one that applied `ran` entries in
-/// `elapsed`, of which `in_time` came before the clock said the hold was over
-/// (`None`: it never did). At least 1 and at most `limits.prefixes`.
-///
-/// Over time: the next run is what this hold managed in time. Under it: what
-/// the rate so far says fits in the time, at most twice this run, so that a
-/// short, noisy first reading cannot make the next hold much longer than the
-/// limit. A run of steady cost so takes about the time limit, as a hold of
-/// [`apply_in_holds`] does; one whose cost rises between two holds runs over
-/// by that rise, once, and the run after it is smaller.
-pub(crate) fn next_run(
-    ran: usize,
-    in_time: Option<usize>,
-    elapsed: std::time::Duration,
-    limits: HoldLimits,
-) -> usize {
-    let next = if let Some(n) = in_time {
-        n
-    } else {
-        let doubled = ran.saturating_mul(2);
-        // In integers: entries that fit in the time at this hold's rate; no
-        // time read at all, doubled.
-        let fits = (ran as u128)
-            .saturating_mul(limits.time.as_nanos())
-            .checked_div(elapsed.as_nanos())
-            .map_or(doubled, |fits| usize::try_from(fits).unwrap_or(usize::MAX));
-        fits.min(doubled).max(ran)
+/// The store went off part way: the rest of a batch is applied without it.
+async fn apply_rest(
+    state: &RwLock<DaemonState>,
+    kind: &'static str,
+    holds: &Holds,
+    total: usize,
+    applied: usize,
+    mut apply: impl FnMut(&mut DaemonState, usize),
+) -> Result<(), Stopped> {
+    apply_in_holds(state, kind, holds, total - applied, |s, n| apply(s, n))
+        .await
+        .map_err(|stopped| Stopped {
+            applied: applied + stopped.applied,
+        })
+}
+
+/// [`apply_journalled`] for withdrawals.
+async fn withdrawals(
+    state: &RwLock<DaemonState>,
+    kind: &'static str,
+    holds: &Holds,
+    total: usize,
+    stored: &Stored<'_>,
+    mut records: impl FnMut(std::ops::Range<usize>) -> Changes,
+    mut apply: impl FnMut(&mut DaemonState, usize),
+) -> Result<(), Stopped> {
+    let store = stored.store;
+    let turns = store.batch_turns();
+    let mut last = None;
+    let mut applied = 0;
+    let stopped = loop {
+        if applied == total {
+            break None;
+        }
+        let mut journal = store.journal().await;
+        if holds.lifecycle.refuses_changes() {
+            break Some(Stopped { applied });
+        }
+        let mut guard = crate::lock_timing::write_timed(state, kind).await;
+        if holds.lifecycle.refuses_changes() {
+            break Some(Stopped { applied });
+        }
+        let start = applied;
+        let mut budget = HoldBudget::new(holds.limits);
+        loop {
+            let n = budget.left().min(STEP).min(total - applied).max(1);
+            apply(&mut guard, n);
+            // Originations of these prefixes written before are overtaken.
+            store.pending.withdrawn(&stored.keys[applied..applied + n]);
+            applied += n;
+            #[cfg(test)]
+            panic_after_a_run();
+            budget.spend(n);
+            budget.check();
+            if applied == total || budget.spent() {
+                break;
+            }
+        }
+        drop(guard);
+        turns.hold_applied();
+        last = journal.write(records(start..applied)).await.or(last);
+        drop(journal);
+        if applied == total {
+            break None;
+        }
+        between(holds, applied).await;
+        // A single change queued for the journal meanwhile is ahead of the
+        // batch's next turn already; this lets tasks that are ready but have
+        // not queued yet ask too.
+        tokio::task::yield_now().await;
     };
-    next.clamp(1, limits.prefixes.max(1))
+    // Answered, even as stopped, only once what was applied is on disk.
+    if let Some(at) = last
+        && !store_answers_before_flush()
+    {
+        store.durable(at.end).await;
+    }
+    stopped.map_or(Ok(()), Err)
+}
+
+/// Test only: the pause after a hold that leaves work (`Holds::between`).
+#[cfg_attr(not(test), allow(clippy::unused_async))]
+async fn between(holds: &Holds, applied: usize) {
+    #[cfg(test)]
+    if let Some(between) = &holds.between {
+        let (resume, resumed) = tokio::sync::oneshot::channel();
+        if between.send(Between { applied, resume }).await.is_ok() {
+            let _ = resumed.await;
+        }
+    }
+    #[cfg(not(test))]
+    let _ = (holds, applied);
+}
+
+/// `Mutant::StoreAppliesBeforeFlush`: an origination applied without waiting
+/// for the flush that covers its record.
+pub(crate) fn store_applies_before_flush() -> bool {
+    #[cfg(test)]
+    return crate::daemon::mutants::active(crate::daemon::mutants::Mutant::StoreAppliesBeforeFlush);
+    #[cfg(not(test))]
+    false
+}
+
+/// `Mutant::StoreAnswersBeforeFlush`: a withdrawal answered without waiting
+/// for the flush that covers its record.
+pub(crate) fn store_answers_before_flush() -> bool {
+    #[cfg(test)]
+    return crate::daemon::mutants::active(crate::daemon::mutants::Mutant::StoreAnswersBeforeFlush);
+    #[cfg(not(test))]
+    false
 }
 
 /// Reads `total` entries in holds of `state`'s read lock, recorded as `kind`,

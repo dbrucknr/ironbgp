@@ -193,6 +193,12 @@ lint-linux:
             && cargo clippy --workspace --exclude ironbgp-e2e --all-targets -- -D warnings \
                 -A clippy::similar_names"
 
+# Type-check every crate's tests for macOS from Linux, warnings denied: the
+# other direction of lint-linux. CI's "macOS type-check" job (issue #519).
+# Needs `rustup target add aarch64-apple-darwin`; links nothing.
+check-macos target="aarch64-apple-darwin":
+    RUSTFLAGS="-D warnings" scripts/check-macos-tests.sh {{target}}
+
 # Verify rustfmt formatting (does not modify files)
 fmt-check:
     cargo fmt --check
