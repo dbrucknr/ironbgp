@@ -169,6 +169,7 @@ async fn read_router(
 /// Before anything is deployed: the run directory or images.
 #[allow(clippy::too_many_lines)]
 pub async fn one(opts: &Opts, tag: &str) -> Result<(Report, PathBuf), String> {
+    super::scenarios::check_sizes(opts.scenario, opts.routes, opts.routes_v6)?;
     MED_TO_EBGP.store(opts.med_to_ebgp, std::sync::atomic::Ordering::Relaxed);
     let topology = opts.lab_dir.join("topology.clab.yml");
     if !topology.is_file() {
@@ -210,11 +211,8 @@ pub async fn one(opts: &Opts, tag: &str) -> Result<(Report, PathBuf), String> {
             dir.path("clab").display().to_string(),
         ),
     ];
-    if let Some(Mutant::DuplicateUpdates(n)) = opts.mutant {
-        env.push((
-            "IRONBGP_LAB_SPEAKER_ENV_MUTANT".to_owned(),
-            format!("duplicate-updates:{n}"),
-        ));
+    if let Some(spec) = opts.mutant.and_then(Mutant::daemon_spec) {
+        env.push(("IRONBGP_LAB_SPEAKER_ENV_MUTANT".to_owned(), spec));
     }
     let repo = opts.repo.display().to_string();
     let facts = json!({

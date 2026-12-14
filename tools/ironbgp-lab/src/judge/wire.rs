@@ -15,7 +15,7 @@ use std::sync::Arc;
 use serde::de::{SeqAccess, Visitor};
 use serde_json::Value;
 
-use super::model::{Net, Origin, PeerRoute, SPEAKER_V4};
+use super::model::{Family, Net, Origin, PeerRoute, SPEAKER_V4};
 
 /// One BGP message.
 #[derive(Debug, Clone)]
@@ -34,7 +34,9 @@ pub enum Kind {
     Open,
     Keepalive,
     Notification,
-    RouteRefresh,
+    /// ROUTE-REFRESH (RFC 2918) for one address family, when its AFI is
+    /// IPv4 (1) or IPv6 (2).
+    RouteRefresh(Option<Family>),
     Update {
         withdrawn: Vec<Net>,
         announced: Vec<(Net, Arc<PeerRoute>)>,
@@ -196,7 +198,11 @@ fn frame(v: &Value, cap: &mut Capture) {
             },
             3 => Kind::Notification,
             4 => Kind::Keepalive,
-            5 => Kind::RouteRefresh,
+            5 => Kind::RouteRefresh(match num(m, "bgp.route_refresh.afi") {
+                Some(1) => Some(Family::Ipv4),
+                Some(2) => Some(Family::Ipv6),
+                _ => None,
+            }),
             other => Kind::Other(other),
         };
         cap.msgs.push(Msg {

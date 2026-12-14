@@ -109,8 +109,10 @@ struct Wire {
     /// The session the run ended in: the stream whose first UPDATE from the
     /// speaker came last.
     last: Option<u64>,
-    /// ROUTE-REFRESH from the router, by stream: the earliest time.
-    refresh: BTreeMap<u64, f64>,
+    /// ROUTE-REFRESH from the router, by stream and family: every time.
+    /// Each lets every prefix of that family be sent once more unchanged
+    /// (the answer re-advertises the table, RFC 2918 §4), once.
+    refresh: BTreeMap<(u64, Family), Vec<f64>>,
 }
 
 fn wire(cap: &Capture) -> Wire {
@@ -129,8 +131,8 @@ fn wire(cap: &Capture) -> Wire {
             first_update.entry(m.stream).or_insert(m.t);
         }
         match &m.kind {
-            Kind::RouteRefresh if !m.from_speaker => {
-                w.refresh.entry(m.stream).or_insert(m.t);
+            Kind::RouteRefresh(Some(f)) if !m.from_speaker => {
+                w.refresh.entry((m.stream, *f)).or_default().push(m.t);
             }
             // RFC 4271 §9 (and RFC 7606 §5.3): a prefix both withdrawn and
             // announced in one UPDATE ends announced, so withdrawals first.
@@ -429,22 +431,28 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
         // tighter one; an announcement's covers MRAI.
         let mut lat = Vec::new();
         let mut wd_max: Option<f64> = None;
+        let mut by_reset = 0usize;
+        let mut by_reset_examples: Vec<String> = Vec::new();
         let mut late = Vec::new();
         let mut late_total = 0;
         let mut superseded = 0;
         for (p, changes) in inp.expected.changes.iter().filter(|(p, _)| p.family() == f) {
             // The prefix's wire state over time, with the reset at the close
-            // of each session but the last. A reset takes the route from the
-            // router, so it can stand in for a withdrawal, but only within
-            // the withdrawal limit: one lost before a later reset fails.
-            let mut tl: Vec<(f64, Option<&PeerRoute>)> = w
+            // of each session but the last (marked: it is not an UPDATE). A
+            // reset takes the route from the router, so it can stand in for
+            // a withdrawal, but only within the withdrawal limit, during
+            // which the speaker may still have been about to send it; one
+            // lost before a later reset fails. Each withdrawal a reset stood
+            // in for is counted and listed (`withdrawals_delivered_by_reset`),
+            // so none is satisfied silently.
+            let mut tl: Vec<(f64, Option<&PeerRoute>, bool)> = w
                 .events
                 .get(p)
                 .into_iter()
                 .flatten()
-                .map(|(t, _, r)| (*t, r.as_deref()))
+                .map(|(t, _, r)| (*t, r.as_deref(), false))
                 .collect();
-            tl.extend(stream_end.values().map(|t| (*t, None)));
+            tl.extend(stream_end.values().map(|t| (*t, None, true)));
             tl.sort_by(|a, b| a.0.total_cmp(&b.0));
             for (k, c) in changes.iter().enumerate() {
                 let withdraw = matches!(c.state, State::Absent);
@@ -462,14 +470,26 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
                 let before = tl
                     .iter()
                     .rev()
-                    .find(|(t, _)| *t <= c.t)
-                    .and_then(|(_, r)| *r);
+                    .find(|(t, _, _)| *t <= c.t)
+                    .and_then(|(_, r, _)| *r);
                 let reached = if same(&c.state, before) {
                     Some(0.0)
                 } else {
                     tl.iter()
-                        .find(|(t, r)| *t > c.t && same(&c.state, *r))
-                        .map(|(t, _)| t - c.t)
+                        .find(|(t, r, _)| *t > c.t && same(&c.state, *r))
+                        .map(|(t, _, reset)| {
+                            if *reset && *t - c.t <= limit {
+                                by_reset += 1;
+                                if by_reset_examples.len() < EXAMPLES {
+                                    by_reset_examples.push(format!(
+                                        "{p} (withdrawal {}): session closed {:.3} s later",
+                                        c.seq,
+                                        t - c.t
+                                    ));
+                                }
+                            }
+                            t - c.t
+                        })
                 };
                 if withdraw && let Some(d) = reached {
                     wd_max = Some(wd_max.map_or(d, |m: f64| m.max(d)));
@@ -501,6 +521,8 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
                 "limit_s": inp.latency_limit,
                 "withdraw_limit_s": inp.withdraw_limit,
                 "withdraw_max_s": wd_max,
+                "withdrawals_delivered_by_reset": by_reset,
+                "withdrawals_delivered_by_reset_examples": by_reset_examples,
                 "judged": lat.len() + late.iter().filter(|l| l.ends_with("never")).count(),
                 "superseded_within_limit": superseded,
                 "over_limit_or_never": late_total,
@@ -536,6 +558,9 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
             for (s, list) in by_stream {
                 let mut cur: Option<&PeerRoute> = None;
                 let mut transitions = 0;
+                // Refresh answers this prefix has used up in this session.
+                let mut answered = 0;
+                let refreshes = w.refresh.get(&(s, f)).map_or(&[][..], Vec::as_slice);
                 // The oldest request the wire may still move to: it never
                 // goes back past one it has delivered. A new session starts
                 // from the request in force a limit before it began.
@@ -547,7 +572,9 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
                 for (t, _, r) in list {
                     let r = r.as_deref();
                     if r == cur {
-                        if w.refresh.get(&s).is_some_and(|rt| rt < t) {
+                        let allowed = refreshes.iter().filter(|rt| *rt < t).count();
+                        if answered < allowed {
+                            answered += 1;
                             dup_after_refresh += 1;
                         } else {
                             dup_total += 1;
@@ -930,16 +957,44 @@ mod tests {
         let r = c.run(1);
         assert_eq!(failed(&r), vec!["judge.churn.ipv4"]);
         assert_eq!(r["judge.churn.ipv4"].detail["duplicates"], 1);
-        // The same after a ROUTE-REFRESH from the router is its answer.
-        let mut c = good();
+        // The same after a ROUTE-REFRESH from the router is its answer:
+        // once per prefix per refresh, and only in the refreshed family.
+        let refreshed = |fam| {
+            let mut c = good();
+            c.msgs.push(Msg {
+                t: 4.0,
+                stream: 0,
+                from_speaker: false,
+                kind: Kind::RouteRefresh(Some(fam)),
+            });
+            c.send(5.0, 0, "198.18.0.1/32", Some(&a(1)));
+            c
+        };
+        let r = refreshed(Family::Ipv4).run(1);
+        assert_eq!(failed(&r), Vec::<&str>::new());
+        assert_eq!(
+            r["judge.churn.ipv4"].detail["duplicates_answering_route_refresh"],
+            1
+        );
+        // A second copy after the answer is a duplicate again.
+        let mut c = refreshed(Family::Ipv4);
+        c.send(6.0, 0, "198.18.0.1/32", Some(&a(1)));
+        let r = c.run(1);
+        assert_eq!(failed(&r), vec!["judge.churn.ipv4"]);
+        assert_eq!(r["judge.churn.ipv4"].detail["duplicates"], 1);
+        // Two refreshes answer twice.
+        let mut c = refreshed(Family::Ipv4);
         c.msgs.push(Msg {
-            t: 4.0,
+            t: 5.5,
             stream: 0,
             from_speaker: false,
-            kind: Kind::RouteRefresh,
+            kind: Kind::RouteRefresh(Some(Family::Ipv4)),
         });
-        c.send(5.0, 0, "198.18.0.1/32", Some(&a(1)));
+        c.send(6.0, 0, "198.18.0.1/32", Some(&a(1)));
         assert_eq!(failed(&c.run(1)), Vec::<&str>::new());
+        // A refresh of the other family answers nothing here.
+        let r = refreshed(Family::Ipv6).run(1);
+        assert_eq!(failed(&r), vec!["judge.churn.ipv4"]);
     }
 
     #[test]
@@ -1024,12 +1079,21 @@ mod tests {
         assert_eq!(failed(&r), vec!["judge.latency.ipv4"], "{r:#?}");
         // No close in the capture: the next session's start (41 s) stands in.
         assert_eq!(failed(&case(None, false)), vec!["judge.latency.ipv4"]);
-        // Closed 2 s after the request: the speaker was within its limit.
+        // Closed 2 s after the request: the speaker was within its limit,
+        // and the reset is counted as what delivered it.
         let r = case(Some(32.0), false);
         assert_eq!(failed(&r), Vec::<&str>::new(), "{r:#?}");
-        // Sent before the reset: delivered.
+        assert_eq!(
+            r["judge.latency.ipv4"].detail["withdrawals_delivered_by_reset"],
+            1
+        );
+        // Sent before the reset: delivered by the UPDATE.
         let r = case(Some(40.0), true);
         assert_eq!(failed(&r), Vec::<&str>::new(), "{r:#?}");
+        assert_eq!(
+            r["judge.latency.ipv4"].detail["withdrawals_delivered_by_reset"],
+            0
+        );
     }
 
     #[test]

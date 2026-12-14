@@ -50,8 +50,8 @@ which records each `SetExportDefault`.
 | `judge.wire.set.<f>` | the routes the last session ended with on the wire (its UPDATEs folded) are not exactly the expected set (refused routes included: the speaker must still send them) |
 | `judge.wire.attrs.<f>` | a route as last sent differs from the expected one, including LOCAL_PREF or an unknown attribute on the wire |
 | `judge.last_intent.<f>` | a prefix requested more than once does not end, on the wire and in the router, in its last requested state |
-| `judge.latency.<f>` | a request not replaced within its limit is not on the wire within that limit, measured from its ledger time to the first UPDATE that puts the prefix in the requested state; p50, p99 and max are reported. The limit is `--latency-limit` (60 s) for an announcement and `--withdraw-limit` (10 s) for a withdrawal. A session reset takes the router's routes away, so it stands in for a withdrawal, timed at the connection's first FIN or RST in the capture (or the next session's start), and only within the withdrawal limit: a withdrawal lost before a later reset fails |
-| `judge.churn.<f>` | in any session, an UPDATE repeats what the router already holds (RFC 4271 §9.2: "SHOULD NOT advertise ... the same BGP route as was previously advertised"; an answer to the router's ROUTE-REFRESH is allowed), moves a prefix to a state nobody asked for or back past one already delivered (a withdraw and re-announce nobody asked for), or a prefix changes more often than it was asked to, plus one resynchronisation per session |
+| `judge.latency.<f>` | a request not replaced within its limit is not on the wire within that limit, measured from its ledger time to the first UPDATE that puts the prefix in the requested state; p50, p99 and max are reported. The limit is `--latency-limit` (60 s) for an announcement and `--withdraw-limit` (10 s) for a withdrawal. A session reset takes the router's routes away, so it stands in for a withdrawal, timed at the connection's first FIN or RST in the capture (or the next session's start), and only within the withdrawal limit: a withdrawal lost before a later reset fails. Each withdrawal a reset stood in for is counted and listed (`withdrawals_delivered_by_reset` in `judge.json`) |
+| `judge.churn.<f>` | in any session, an UPDATE repeats what the router already holds (RFC 4271 §9.2: "SHOULD NOT advertise ... the same BGP route as was previously advertised"; a ROUTE-REFRESH from the router allows each prefix of its family one unchanged copy, used up once), moves a prefix to a state nobody asked for or back past one already delivered (a withdraw and re-announce nobody asked for), or a prefix changes more often than it was asked to, plus one resynchronisation per session |
 | `judge.refusal.<f>` | (`low`, `refusal`) the routes FRR's policy refused are not exactly those the ledger put in the refused ranges, or none were sent there |
 | `judge.sessions` | the number of BGP sessions on the wire (connections in which the speaker sent an UPDATE) is not 1 plus the resets the scenario made |
 
@@ -95,9 +95,9 @@ Every scenario drives both families, interleaved, except `v4-only` and
 | `reconnect` | the controller sends a large originate batch, and later a withdraw batch, watches the daemon's originated table on a second connection, and drops the call as soon as the table moves; it reconnects, records how many routes the daemon holds, and sends the batch again, as the API asks. A batch the daemon had applied none or all of when the call was dropped fails the run (`harness.driver`): the cut must land mid-batch |
 | `policy-reject` | a table, then the export policy turns to reject; changes while it rejects; the router must end empty |
 | `policy-accept` | as `policy-reject`, then accept again and more changes; the router must end with exactly the routes the ledger wants |
-| `flap` | a table and steady churn while the router resets the session (`clear bgp`); expects two sessions |
+| `flap` | a table, one withdrawal per family followed by a wait past the withdrawal limit, then steady churn while the router resets the session (`clear bgp`); expects two sessions |
 | `restart` | a table and churn; ironbgpd stopped with SIGTERM, then with SIGKILL, and started again by the speaker's entrypoint; the controller replays (originated routes are ephemeral); expects three sessions and three starts |
-| `load` | `--routes` IPv4 /32s (default 20,000; up to 4,194,304 from 100.64.0.0/10) and a quarter as many IPv6 /64s, `--batch` (2,000) per RPC; three bursts of churn on 2% of the table (a third withdrawn, a third changed, a third new); a `--soak` (30 s) of single changes at `--soak-rate` (20/s) |
+| `load` | `--routes` IPv4 /32s (default 20,000; up to 3,956,893 from 100.64.0.0/10, which leaves room for the bursts' new prefixes; larger sizes are refused before anything is deployed) and a quarter as many IPv6 /64s, `--batch` (2,000) per RPC; three bursts of churn on 2% of the table (a third withdrawn, a third changed, a third new); a `--soak` (30 s) of single changes at `--soak-rate` (20/s) |
 
 `--routes 2900000` is accepted; at that size the runner and FRR's JSON need
 several GB of memory and the run takes a long time. The sizes tried so far are
@@ -142,8 +142,8 @@ tshark -r captures/session.pcap -Y 'bgp.nlri_prefix == 198.18.0.1 || bgp.withdra
 
 ## Negative controls
 
-`just lab-judge-controls` runs the `low` scenario five times. The baseline
-must pass; each control must fail the named verdict in **both** families, and
+`just lab-judge-controls` runs the `low` scenario five times, then `flap`
+twice. Each baseline must pass; each control must fail the named verdict in **both** families, and
 that verdict must have run, and nothing but judge verdicts may fail
 (`control_case`): a control whose router read or capture failed would fail
 its verdict for that reason alone, so it does not count.
@@ -154,11 +154,13 @@ its verdict for that reason alone, so it does not count.
 | `community` (`--mutant community:3`) | every announcement of every 3rd prefix per family is sent with an extra community 64496:13 | `judge.rib.attrs.*` |
 | `delay` (`--mutant delay:4`) | every request for every 4th prefix per family is sent the latency limit plus 5 s after its recorded time | `judge.latency.*` |
 | `duplicate` (`--mutant duplicate-updates:2`) | ironbgpd built with the `lab-mutants` feature sends every 2nd UPDATE twice | `judge.churn.*` |
+| `flap-baseline` | none, under `flap` | nothing |
+| `withdrawal-lost-before-reset` (`--mutant drop-withdrawals:2`, under `flap`) | the `lab-mutants` ironbgpd sends a KEEPALIVE in place of its first two withdrawal-only UPDATEs: the withdrawals that `flap` makes more than the withdrawal limit before its reset | `judge.latency.*`, while `judge.rib.set.*`, `judge.wire.set.*` and `judge.last_intent.*` pass: the reset hid the loss from every end state |
 
 The first three are in the driver: it records what the scenario asked for
 and sends something else, which is what a daemon losing, altering or holding
-a route looks like from the router. A duplicate UPDATE cannot be made through
-the API, so that control is in ironbgpd itself, behind a Cargo feature
+a route looks like from the router. A duplicate or a lost UPDATE cannot be made
+through the API, so those controls are in ironbgpd itself, behind a Cargo feature
 (`lab-mutants`, `crates/ironbgp-session/src/lab_mutant.rs`) that no default,
 e2e or published build enables, switched on by `IRONBGP_LAB_MUTANT` in this
 topology; the daemon logs `LAB MUTANT ACTIVE` at start when it is on. The
