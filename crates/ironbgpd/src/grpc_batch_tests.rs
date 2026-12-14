@@ -2399,17 +2399,13 @@ async fn one_flush_covers_every_write_made_while_the_last_was_under_way() {
     drop(path);
 }
 
-/// #548: 2.9M routes originated in batches of 100,000, with holds of 1,200
-/// entries (what the daemon's 2 ms hold applies in a release build, per the
-/// 2026-12-13 measurement): the store flushes far fewer times than the batch
-/// holds the lock. Counted, not timed: a flush begins only when something
-/// was written since the last began, so flushes are at most writes, and a
-/// batch writes [`batch::WRITE_CHUNK`] entries at a time. Before #548 it was
-/// one flush a hold. The RIB is left out (the entries are applied to
-/// nothing): the count is the store's.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_load_of_2_9m_routes_flushes_far_fewer_times_than_it_holds_the_lock() {
-    const ROUTES: u32 = 2_900_000;
+/// What a load of `routes` originations, in batches of 100,000 with holds of
+/// 1,200 entries, cost the store: the batch's holds of the state lock, the
+/// writes it made (a [`batch::WRITE_CHUNK`] at a time, by ADR-088 decision 2,
+/// computed here from the batch sizes, not read from the store), and the
+/// writes each finished flush covered. The RIB is left out (the entries are
+/// applied to nothing): the count is the store's.
+async fn load_costs(routes: u32) -> (usize, usize, Vec<u64>) {
     const BATCH: u32 = 100_000;
     let dir = tempfile::tempdir().unwrap();
     let (path, store) = new_store(&dir);
@@ -2420,8 +2416,9 @@ async fn a_load_of_2_9m_routes_flushes_far_fewer_times_than_it_holds_the_lock() 
         ..batch::Holds::default()
     };
     let mut writes = 0;
-    for first in (0..ROUTES).step_by(BATCH as usize) {
-        let keys: Vec<crate::originated_store::Key> = (first..first + BATCH)
+    for first in (0..routes).step_by(BATCH as usize) {
+        let size = BATCH.min(routes - first);
+        let keys: Vec<crate::originated_store::Key> = (first..first + size)
             .map(|i| {
                 crate::originated_store::Key::v4(
                     ironbgp_types::Nlri::new(Ipv4Addr::from(0x0a00_0000 + i), 32).unwrap(),
@@ -2452,8 +2449,8 @@ async fn a_load_of_2_9m_routes_flushes_far_fewer_times_than_it_holds_the_lock() 
         )
         .await
         .unwrap();
-        assert_eq!(applied, BATCH as usize);
-        writes += (BATCH as usize).div_ceil(batch::WRITE_CHUNK);
+        assert_eq!(applied, size as usize);
+        writes += (size as usize).div_ceil(batch::WRITE_CHUNK);
     }
     let held = tracing
         .holds()
@@ -2463,28 +2460,80 @@ async fn a_load_of_2_9m_routes_flushes_far_fewer_times_than_it_holds_the_lock() 
     let flushed = store.flush.flushed.lock().unwrap().clone();
     let covered: u64 = flushed.iter().sum();
     eprintln!(
-        "{ROUTES} routes: {held} holds, {writes} writes, {} flushes covering {covered} writes",
+        "{routes} routes: {held} holds, {writes} writes, {} flushes covering {covered} writes",
         flushed.len()
     );
     assert!(
-        held >= (ROUTES as usize).div_ceil(1_200),
+        held >= (routes as usize).div_ceil(1_200),
         "precondition: {held} holds"
     );
-    assert!(
-        flushed.iter().all(|&n| n >= 1),
-        "a flush with nothing written: {flushed:?}"
-    );
-    assert!(
-        flushed.len() <= writes,
-        "{} flushes for {writes} writes",
-        flushed.len()
-    );
-    assert!(
-        flushed.len() * 10 <= held,
-        "{} flushes for {held} holds: not far fewer",
-        flushed.len()
-    );
     drop(path);
+    (held, writes, flushed)
+}
+
+/// The counted-cost verdict on [`load_costs`]: what is wrong, if anything.
+///
+/// The bounds are ADR-088's, not today's counts. A flush begins only when
+/// something was written since the last began (decision 1), so there are at
+/// most as many flushes as writes, and a write is a [`batch::WRITE_CHUNK`]
+/// of 16,384 entries (decision 2): 2.9M routes in batches of 100,000 make 29
+/// × 7 = 203 writes, and so at most 203 flushes, against 2,417 holds. Before
+/// #548 (the regression: 53 s against 12.6 s for 2.9M routes, 14,185
+/// `fdatasync`s) it was a flush a hold, which breaks both bounds.
+fn load_cost_failures(held: usize, writes: usize, flushed: &[u64]) -> Vec<String> {
+    let mut wrong = Vec::new();
+    if !flushed.iter().all(|&n| n >= 1) {
+        wrong.push(format!("a flush with nothing written: {flushed:?}"));
+    }
+    if flushed.len() > writes {
+        wrong.push(format!("{} flushes for {writes} writes", flushed.len()));
+    }
+    if flushed.len() * 10 > held {
+        wrong.push(format!(
+            "{} flushes for {held} holds: not far fewer",
+            flushed.len()
+        ));
+    }
+    wrong
+}
+
+/// #548: 2.9M routes originated in batches of 100,000, with holds of 1,200
+/// entries (what the daemon's 2 ms hold applies in a release build, per the
+/// 2026-12-13 measurement): the store flushes far fewer times than the batch
+/// holds the lock. Counted, not timed (see [`load_cost_failures`]).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_load_of_2_9m_routes_flushes_far_fewer_times_than_it_holds_the_lock() {
+    let (held, writes, flushed) = load_costs(2_900_000).await;
+    let wrong = load_cost_failures(held, writes, &flushed);
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// Negative control: with each hold's entries written just before the hold
+/// and flushed before it is applied, as #536 did, there is a flush a hold,
+/// and both bounds fail. 300,000 routes (three batches of 84 holds and 7
+/// writes) are enough: the bounds are ratios. A current-thread runtime, so that the mutant,
+/// which is thread-local, is seen where the batch runs (TESTING_LESSONS.md
+/// entry 22).
+#[tokio::test(flavor = "current_thread")]
+async fn the_flush_count_check_fails_with_a_flush_per_hold() {
+    let _mutant =
+        crate::daemon::mutants::activate(crate::daemon::mutants::Mutant::StoreFlushPerHold);
+    let (held, writes, flushed) = load_costs(300_000).await;
+    let wrong = load_cost_failures(held, writes, &flushed);
+    assert_eq!(
+        held,
+        3 * 100_000_usize.div_ceil(1_200),
+        "precondition: the holds"
+    );
+    assert_eq!(
+        wrong,
+        vec![
+            format!("{} flushes for {writes} writes", flushed.len()),
+            format!("{} flushes for {held} holds: not far fewer", flushed.len()),
+        ],
+        "the control must fail both bounds, and only them"
+    );
+    assert_eq!(flushed.len(), held, "one flush a hold");
 }
 
 /// What [`failed_flush_case`] found wrong.
