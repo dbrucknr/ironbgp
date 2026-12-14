@@ -9,7 +9,7 @@ The test now uses the first RFC 5737 address that the host refuses to bind as
 "not available". If every candidate can be bound, it fails with an
 explanation. `the_address_found_cannot_be_bound` checks the address the search
 finds. `the_search_fails_when_every_candidate_binds` is the negative control.
-TESTING_LESSONS.md gains entry 23.
+TESTING_LESSONS.md gains entry 24.
 
 The startup-failure tests no longer decide on wall time. They wait for the run
 to end, or for the health report to show startup finished without a failure,
