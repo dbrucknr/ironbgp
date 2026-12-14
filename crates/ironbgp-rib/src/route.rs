@@ -641,6 +641,19 @@ impl<A: IpAddress> RouteBuilder<A> {
     /// routes in the same UPDATE message instead of allocating per-NLRI.
     #[must_use]
     pub fn with_shared_as_path(nlri: Nlri<A>, origin: Origin, as_path: Arc<AsPath>) -> Self {
+        Self::received_with_shared_as_path(nlri, origin, as_path, now_unix_secs())
+    }
+
+    /// [`with_shared_as_path`](Self::with_shared_as_path) for a route
+    /// received at `received_at` (Unix seconds): every route of one UPDATE is
+    /// received at one time, read once for all of them.
+    #[must_use]
+    pub fn received_with_shared_as_path(
+        nlri: Nlri<A>,
+        origin: Origin,
+        as_path: Arc<AsPath>,
+        received_at: u32,
+    ) -> Self {
         Self {
             nlri,
             origin,
@@ -649,7 +662,7 @@ impl<A: IpAddress> RouteBuilder<A> {
             local_pref: None,
             med: None,
             peer_type: PeerType::External,
-            received_at: now_unix_secs(),
+            received_at,
             peer_bgp_id: None,
             rare: None,
             large_communities: Vec::new(),
@@ -913,6 +926,22 @@ mod tests {
             assert!(!changed.advertises_same(&route), "{field}");
             assert!(!route.advertises_same(&changed), "{field}");
         }
+    }
+
+    /// A route built for a given time of receipt carries that time, whatever
+    /// the clock reads.
+    #[test]
+    fn a_route_received_at_a_time_carries_it() {
+        let shared = Arc::new(AsPath::new());
+        let route = RouteBuilder::received_with_shared_as_path(
+            nlri("192.0.2.0/24"),
+            Origin::Igp,
+            Arc::clone(&shared),
+            1_000,
+        )
+        .build();
+        assert_eq!(route.received_at, 1_000);
+        assert!(Arc::ptr_eq(&route.as_path, &shared));
     }
 
     #[test]

@@ -1087,6 +1087,8 @@ pub(super) fn process_update(
     books: &mut BlackholeBooks,
     wire: family_gate::WireShape,
 ) -> UpdateResult {
+    // One time for the UPDATE: all its routes are received with it (ADR-084).
+    let received = received_clock::Received::now();
     let mut fx: RibEffects<Ipv4Addr> = RibEffects::default();
     let mut fx_v6: RibEffects<Ipv6Addr> = RibEffects::default();
     let pipeline_v4 = ImportPipeline {
@@ -1655,9 +1657,13 @@ pub(super) fn process_update(
             }
         }
 
-        let mut builder =
-            RouteBuilder::with_shared_as_path(nlri, origin, Arc::clone(&shared_as_path))
-                .peer_type(peer_type);
+        let mut builder = RouteBuilder::received_with_shared_as_path(
+            nlri,
+            origin,
+            Arc::clone(&shared_as_path),
+            received.stamp(),
+        )
+        .peer_type(peer_type);
         if let Some(id) = peer_bgp_id {
             builder = builder.peer_bgp_id(id);
         }
@@ -1749,9 +1755,13 @@ pub(super) fn process_update(
                 continue;
             }
         }
-        let mut builder =
-            RouteBuilder::with_shared_as_path(nlri, origin, Arc::clone(&shared_as_path))
-                .peer_type(peer_type);
+        let mut builder = RouteBuilder::received_with_shared_as_path(
+            nlri,
+            origin,
+            Arc::clone(&shared_as_path),
+            received.stamp(),
+        )
+        .peer_type(peer_type);
         if let Some(id) = peer_bgp_id {
             builder = builder.peer_bgp_id(id);
         }
@@ -1879,4 +1889,71 @@ pub(super) fn handle_update(
         &mut BlackholeBooks::default(),
         wire,
     )
+}
+
+/// The time an UPDATE's routes are received: Unix seconds, as
+/// `Route::received_at` holds them, read once per UPDATE. A test can set its
+/// own clock on its thread ([`received_clock::set`]).
+pub(crate) mod received_clock {
+    /// A test's clock.
+    #[cfg(test)]
+    pub(crate) type Clock = std::sync::Arc<dyn Fn() -> u32 + Send + Sync>;
+
+    fn system() -> u32 {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        u32::try_from(secs).unwrap_or(u32::MAX)
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        static TEST_CLOCK: std::cell::RefCell<Option<Clock>> = const { std::cell::RefCell::new(None) };
+    }
+
+    fn read() -> u32 {
+        #[cfg(test)]
+        if let Some(clock) = TEST_CLOCK.with(|c| c.borrow().clone()) {
+            return clock();
+        }
+        system()
+    }
+
+    /// One UPDATE's time of receipt.
+    pub(crate) struct Received(u32);
+
+    impl Received {
+        /// The clock, read now.
+        pub(crate) fn now() -> Self {
+            Self(read())
+        }
+
+        /// The time for one of the UPDATE's routes: the UPDATE's.
+        pub(crate) fn stamp(&self) -> u32 {
+            #[cfg(test)]
+            if super::super::mutants::active(super::super::mutants::Mutant::UpdateStampedPerRoute) {
+                return read();
+            }
+            self.0
+        }
+    }
+
+    /// Uses `clock` on this thread until the guard is dropped.
+    #[cfg(test)]
+    pub(crate) fn set(clock: Clock) -> Guard {
+        TEST_CLOCK.with(|c| *c.borrow_mut() = Some(clock));
+        Guard
+    }
+
+    /// See [`set`].
+    #[cfg(test)]
+    pub(crate) struct Guard;
+
+    #[cfg(test)]
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TEST_CLOCK.with(|c| *c.borrow_mut() = None);
+        }
+    }
 }
