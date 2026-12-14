@@ -705,6 +705,11 @@ async fn restart(ctx: &mut Ctx<'_>) -> Result<(), String> {
     let mut rng = Rng::new(ctx.opts.seed);
     soak(ctx, &mut rng, n4, n6, 3.0, "before-restart").await?;
     ctx.restart_daemon("sigterm", "TERM").await?;
+    // The new session must be up before the next stop, or the run has one
+    // session fewer than it counts: XRd refuses the first reconnection
+    // after a Cease and takes a connect retry to come back, longer than
+    // the soak (lab/xrd-judge/README.md).
+    ctx.wait_session(120.0).await?;
     soak(ctx, &mut rng, n4, n6, 3.0, "after-sigterm").await?;
     ctx.restart_daemon("sigkill", "KILL").await?;
     ctx.wait_session(120.0).await?;

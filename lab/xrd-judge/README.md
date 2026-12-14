@@ -93,6 +93,13 @@ neighbor`) as the starting count `judge.sessions` adds the scenario's resets
 to. A startup configuration XR refused fails `session.established` at once
 (`show configuration failed startup`).
 
+**`restart` waits for the session after the SIGTERM restart.** After
+ironbgpd's Cease, XRd reset the speaker's first reconnection and came back
+on the next connect retry, later than the scenario's 3 s soak, so the
+SIGKILL came before the second session existed and the run had one session
+fewer than it counts. The scenario now waits for the session (both
+routers) before the soak.
+
 **What XR installed** is judged in two more verdicts, per family:
 
 | Verdict | Fails when |
