@@ -5,8 +5,8 @@ candidates. It built its sets on the heap: the reachable routes twice, the conte
 and a copy of them for RFC 4271 §9.1.2.2 (c), a `HashMap` (SipHash) of neighboring-AS
 groups with a vector for each, and the group winners; 7 allocations for two
 candidates from one neighboring AS. It now holds them inline (`SmallVec`) for up to
-eight candidates, looks up each candidate's neighboring AS once rather than once per
-pair, and keeps each group's winner by a scan of the winners so far. A larger set
+eight candidates, looks up each candidate's neighboring AS once for the grouping rather
+than through a map, and keeps each group's winner by a scan of the winners so far. A larger set
 spills to the heap, which changes the cost, never the result.
 
 On a scaled-down inbound workload (four eBGP peers each announcing 200,000 /24s in
