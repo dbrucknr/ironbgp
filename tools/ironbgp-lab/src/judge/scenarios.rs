@@ -12,7 +12,7 @@ use std::time::Duration;
 use clap::ValueEnum;
 use serde::Serialize;
 
-use super::driver::{Driver, Req};
+use super::driver::{Cut, Driver, Req};
 use super::model::{Attrs, Family, Net, Origin, community};
 use super::run::Opts;
 use crate::exec::{docker_exec, now, run};
@@ -656,16 +656,17 @@ async fn batch_boundary(ctx: &mut Ctx<'_>) -> Result<(), String> {
     Ok(())
 }
 
-/// The scenario is about a batch cut off mid-way: one that finished before
-/// the disconnect tested nothing, so the run fails (`harness.driver`).
-fn cancelled(phase: &str, routes: usize, ms: u64, finished: bool) -> Result<(), String> {
-    if finished {
-        Err(format!(
-            "reconnect: the {phase} batch of {routes} routes finished within {ms} ms, \
-             so the disconnect cut nothing off; use a larger --routes"
-        ))
-    } else {
+/// The scenario is about a batch cut off mid-way: one the daemon had
+/// applied none of, or all of, when the controller let go tested less than
+/// it claims, so the run fails (`harness.driver`).
+fn cut_mid_batch(phase: &str, cut: Cut, announce: bool) -> Result<(), String> {
+    if cut.partial(announce) {
         Ok(())
+    } else {
+        Err(format!(
+            "reconnect: the {phase} batch was not cut mid-way ({cut:?}); \
+             try a larger --routes"
+        ))
     }
 }
 
@@ -675,22 +676,16 @@ async fn reconnect(ctx: &mut Ctx<'_>) -> Result<(), String> {
         .map(|i| Req::Announce(large(Family::Ipv4, i), attrs(i, 0)))
         .collect();
     reqs.extend((0..n6).map(|i| Req::Announce(large(Family::Ipv6, i), attrs(i, 0))));
-    let n = reqs.len();
-    let finished = ctx
-        .driver
-        .apply_disconnecting("announce", reqs, Duration::from_millis(30))
-        .await?;
-    cancelled("announce", n, 30, finished)?;
-    let mut wd: Vec<Req> = (0..n4 / 4)
-        .map(|i| Req::Withdraw(large(Family::Ipv4, i * 3)))
+    let cut = ctx.driver.apply_disconnecting("announce", reqs).await?;
+    cut_mid_batch("announce", cut, true)?;
+    // The whole table: a smaller withdraw batch finishes before the
+    // watcher's listing can see it move.
+    let mut wd: Vec<Req> = (0..n4)
+        .map(|i| Req::Withdraw(large(Family::Ipv4, i)))
         .collect();
-    wd.extend((0..n6 / 4).map(|i| Req::Withdraw(large(Family::Ipv6, i * 3))));
-    let n = wd.len();
-    let finished = ctx
-        .driver
-        .apply_disconnecting("withdraw", wd, Duration::from_millis(5))
-        .await?;
-    cancelled("withdraw", n, 5, finished)?;
+    wd.extend((0..n6).map(|i| Req::Withdraw(large(Family::Ipv6, i))));
+    let cut = ctx.driver.apply_disconnecting("withdraw", wd).await?;
+    cut_mid_batch("withdraw", cut, false)?;
     for k in 0..3u16 {
         for f in Family::ALL {
             ctx.step(

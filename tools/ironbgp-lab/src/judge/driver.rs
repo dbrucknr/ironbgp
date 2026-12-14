@@ -169,6 +169,31 @@ fn params(p: &Net, a: &Attrs) -> OriginateRouteParams {
     }
 }
 
+/// What a disconnect mid-batch did: whether the call finished anyway, and
+/// the daemon's originated count before the batch and after the disconnect.
+#[derive(Debug, Clone, Copy)]
+pub struct Cut {
+    pub finished: bool,
+    pub before: usize,
+    pub held: usize,
+    pub batch: usize,
+}
+
+impl Cut {
+    /// The daemon held part of the batch, not none of it and not all of it:
+    /// the cut landed mid-batch. `announce` for a batch of new routes, else
+    /// a batch of withdrawals of held ones.
+    #[must_use]
+    pub fn partial(&self, announce: bool) -> bool {
+        let done = if announce {
+            self.held.checked_sub(self.before)
+        } else {
+            self.before.checked_sub(self.held)
+        };
+        !self.finished && done.is_some_and(|d| d > 0 && d < self.batch)
+    }
+}
+
 impl Driver {
     /// # Errors
     ///
@@ -333,13 +358,14 @@ impl Driver {
     }
 
     /// Records `reqs` (one kind) at one time and sends them in one RPC, or
-    /// with `cancel_after`, starts the RPC and drops it after that long, as a
-    /// controller that disconnects mid-batch.
+    /// with `cut`, starts the RPC and drops it once the daemon's originated
+    /// table has moved from `cut` routes, as a controller that disconnects
+    /// mid-batch.
     async fn send(
         &mut self,
         phase: &str,
         reqs: Vec<Req>,
-        cancel_after: Option<Duration>,
+        cut: Option<usize>,
     ) -> Result<bool, String> {
         let t = now();
         let mut out = Vec::new();
@@ -373,7 +399,7 @@ impl Driver {
             }
         }
         self.flush()?;
-        self.rpc(phase, out, cancel_after).await
+        self.rpc(phase, out, cut).await
     }
 
     /// One RPC for `reqs` (all of one kind). `Ok(false)` if it was cancelled.
@@ -381,7 +407,7 @@ impl Driver {
         &mut self,
         phase: &str,
         reqs: Vec<Req>,
-        cancel_after: Option<Duration>,
+        cut: Option<usize>,
     ) -> Result<bool, String> {
         if reqs.is_empty() {
             return Ok(true);
@@ -406,11 +432,27 @@ impl Driver {
                     .map(|_| ())
             }
         };
-        let result = match cancel_after {
-            Some(d) => match tokio::time::timeout(d, call).await {
-                Ok(r) => r.map(|()| true),
-                Err(_) => Ok(false),
-            },
+        let result = match cut {
+            // Watch the table on a connection of its own and drop the call
+            // as soon as the daemon has applied part of the batch: the
+            // disconnect then lands mid-batch by observation, not by a
+            // guessed delay.
+            Some(base) => {
+                let mut watcher =
+                    IronbgpClient::connect(self.url.as_str()).map_err(|e| e.to_string())?;
+                let moved = async {
+                    loop {
+                        match rpc(watcher.list_originated_routes()).await {
+                            Ok(r) if r.len() != base => return,
+                            _ => tokio::time::sleep(Duration::from_millis(1)).await,
+                        }
+                    }
+                };
+                tokio::select! {
+                    r = call => r.map(|()| true),
+                    () = moved => Ok(false),
+                }
+            }
             None => call.await.map(|()| true),
         };
         self.rpcs.push(Rpc {
@@ -423,9 +465,11 @@ impl Driver {
             routes: n,
             t,
             seconds: now() - t,
-            error: match (&result, cancel_after) {
+            error: match (&result, cut) {
                 (Err(e), _) => Some(e.clone()),
-                (Ok(false), Some(d)) => Some(format!("cancelled by the driver after {d:?}")),
+                (Ok(false), Some(_)) => {
+                    Some("cancelled by the driver once the table moved".to_owned())
+                }
                 _ => None,
             },
         });
@@ -433,51 +477,50 @@ impl Driver {
     }
 
     /// The controller disconnects in the middle of a batch: the RPC is
-    /// dropped after `after`, the connection closed, a new one opened, and
-    /// the whole batch sent again, as the API asks of a client whose batch
-    /// was cancelled ("may have applied some of its first entries and no
-    /// others: read ListOriginatedRoutes or send the batch again").
+    /// dropped once the daemon's originated table has moved, the connection
+    /// closed, a new one opened, and the whole batch sent again, as the API
+    /// asks of a client whose batch was cancelled ("may have applied some of
+    /// its first entries and no others: read ListOriginatedRoutes or send
+    /// the batch again").
     ///
     /// # Errors
     ///
-    /// When the resend fails.
+    /// When an RPC fails.
     pub async fn apply_disconnecting(
         &mut self,
         phase: &str,
         reqs: Vec<Req>,
-        after: Duration,
-    ) -> Result<bool, String> {
+    ) -> Result<Cut, String> {
         let again = reqs.clone();
-        let finished = self.send(phase, reqs, Some(after)).await?;
-        self.note(
-            phase,
-            if finished {
-                "the batch finished before the disconnect"
-            } else {
-                "controller disconnected mid-batch; reconnecting and sending the batch again"
-            },
-        )?;
+        let before = rpc(self.client.list_originated_routes())
+            .await
+            .map(|r| r.len())?;
+        let finished = self.send(phase, reqs, Some(before)).await?;
         self.reconnect()?;
-        // What the daemon holds after the disconnect, before the resend: the
-        // evidence of how far the cancelled batch got (none, part or all of
-        // it may have been applied; the API allows each).
+        // What the daemon holds after the disconnect, before the resend: how
+        // far the cancelled batch got.
         let held = rpc(self.client.list_originated_routes())
             .await
             .map(|r| r.len())?;
+        let cut = Cut {
+            finished,
+            before,
+            held,
+            batch: again.len(),
+        };
         self.note(
             phase,
             &format!(
-                "after the disconnect the daemon originates {held} route(s); the batch had {}",
+                "disconnect: finished {finished}; the daemon originated {before} route(s) before the batch of {} and {held} after the disconnect; sending the batch again",
                 again.len()
             ),
         )?;
         // The same requests again: not new intents, so not recorded again.
-        let out: Vec<Req> = again;
-        for chunk in out.chunks(self.batch.max(1)) {
+        for chunk in again.chunks(self.batch.max(1)) {
             self.rpc(&format!("{phase}-resend"), chunk.to_vec(), None)
                 .await?;
         }
-        Ok(finished)
+        Ok(cut)
     }
 
     /// Records and applies an export policy change toward the router.
@@ -584,6 +627,23 @@ mod tests {
             ]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cut_is_partial_only_mid_batch() {
+        let cut = |finished, before, held| Cut {
+            finished,
+            before,
+            held,
+            batch: 100,
+        };
+        assert!(cut(false, 0, 40).partial(true));
+        assert!(!cut(false, 0, 0).partial(true), "none applied");
+        assert!(!cut(false, 0, 100).partial(true), "all applied");
+        assert!(!cut(true, 0, 40).partial(true), "the call finished");
+        assert!(cut(false, 500, 460).partial(false));
+        assert!(!cut(false, 500, 500).partial(false));
+        assert!(!cut(false, 500, 400).partial(false));
     }
 
     #[test]
