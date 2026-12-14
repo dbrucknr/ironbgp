@@ -7,6 +7,12 @@
 // UPDATEs are byte-identical to the old code path, not that they are correct
 // BGP. Their correctness is covered by the origination, next-hop and export
 // tests, which this change leaves untouched.
+//
+// Re-recorded once since, for #369: each announcement to the iBGP peer
+// 10.0.0.3 that had no LOCAL_PREF now carries LOCAL_PREF 100 (`40 05 04
+// 00000064`, RFC 4271 §5.1.5), with its lengths 7 octets longer. Every other
+// octet is unchanged, checked by removing LOCAL_PREF from both versions and
+// comparing.
 
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
