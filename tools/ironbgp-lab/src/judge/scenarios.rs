@@ -113,7 +113,7 @@ impl Scenario {
 pub struct Ctx<'a> {
     pub driver: Driver,
     pub lab: &'a Lab,
-    pub router: String,
+    pub router: &'a super::router::Router,
     pub opts: &'a Opts,
     /// BGP sessions the run will have had: 1, plus each reset.
     pub sessions: usize,
@@ -135,16 +135,7 @@ impl Ctx<'_> {
     async fn wait_session(&self, timeout: f64) -> Result<(), String> {
         let deadline = now() + timeout;
         loop {
-            if let Ok(o) = docker_exec(
-                &self.router,
-                &["vtysh", "-c", "show bgp summary json"],
-                Duration::from_secs(30),
-            )
-            .await
-                && let Ok(s) = super::rib::parse_summary(&o.stdout)
-                && s.ipv4.as_ref().is_some_and(|x| x.0 == "Established")
-                && s.ipv6.as_ref().is_some_and(|x| x.0 == "Established")
-            {
+            if self.router.established().await {
                 return Ok(());
             }
             if now() > deadline {
@@ -159,12 +150,7 @@ impl Ctx<'_> {
     async fn flap_session(&mut self, phase: &str) -> Result<(), String> {
         self.driver
             .note(phase, "router: clear bgp 198.51.100.2 (hard reset)")?;
-        docker_exec(
-            &self.router,
-            &["vtysh", "-c", "clear bgp 198.51.100.2"],
-            Duration::from_secs(30),
-        )
-        .await?;
+        self.router.clear().await?;
         self.sessions += 1;
         Ok(())
     }
@@ -178,7 +164,7 @@ impl Ctx<'_> {
         .await?;
         Ok(o.stdout
             .lines()
-            .filter(|l| l.starts_with("frr-judge: ironbgpd start"))
+            .filter(|l| l.contains("judge: ironbgpd start"))
             .count())
     }
 

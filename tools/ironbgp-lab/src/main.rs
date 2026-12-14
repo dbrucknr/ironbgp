@@ -118,7 +118,20 @@ struct JudgeArgs {
     /// The ironbgpd image to test, uniquely tagged (see the Justfile).
     #[arg(long, env = "IRONBGP_LAB_SPEAKER_IMAGE")]
     speaker_image: String,
-    /// Directory holding topology.clab.yml; defaults to lab/frr-judge.
+    /// The receiving router: `frr` (lab/frr-judge) or `xrd` (lab/xrd-judge,
+    /// which needs --router-image).
+    #[arg(long, value_enum, default_value = "frr")]
+    router: ironbgp_lab::judge::router::Kind,
+    /// The router's image. XRd: the tag of the image you loaded; it is
+    /// Cisco's and never pushed or committed (lab/xrd-judge/README.md).
+    #[arg(long, env = "IRONBGP_LAB_ROUTER_IMAGE")]
+    router_image: Option<String>,
+    /// XRd: prefixes per family checked one by one in `show bgp`, `show
+    /// route` and `show cef`.
+    #[arg(long, default_value_t = 20)]
+    samples: usize,
+    /// Directory holding topology.clab.yml; defaults to lab/frr-judge or
+    /// lab/xrd-judge, after --router.
     #[arg(long)]
     lab_dir: Option<PathBuf>,
     /// Where run directories are created; must be outside the repository.
@@ -136,9 +149,10 @@ struct JudgeArgs {
     /// alone.
     #[arg(long, default_value_t = 10.0)]
     withdraw_limit: f64,
-    /// Seconds to wait for the session to be Established.
-    #[arg(long, default_value_t = 120.0)]
-    session_timeout: f64,
+    /// Seconds to wait for the session to be Established; XRd's boot is in
+    /// it, so its default is 900.
+    #[arg(long)]
+    session_timeout: Option<f64>,
     /// IPv4 routes in the load scenarios (load, flap, restart, reconnect,
     /// policy take up to their own caps). Up to 4,194,304 (100.64.0.0/10).
     #[arg(long, default_value_t = 20_000)]
@@ -173,10 +187,20 @@ fn judge_opts(
     mutant: Option<ironbgp_lab::judge::driver::Mutant>,
 ) -> Result<ironbgp_lab::judge::run::Opts, String> {
     let repo = repo_root()?;
-    let lab_dir = a
-        .lab_dir
-        .clone()
-        .unwrap_or_else(|| repo.join("lab/frr-judge"));
+    use ironbgp_lab::judge::router::Kind;
+    let lab_dir = a.lab_dir.clone().unwrap_or_else(|| {
+        repo.join(match a.router {
+            Kind::Frr => "lab/frr-judge",
+            Kind::Xrd => "lab/xrd-judge",
+        })
+    });
+    if a.router == Kind::Xrd && a.router_image.is_none() {
+        return Err(
+            "--router xrd needs --router-image: the XRd image you loaded \
+                    (lab/xrd-judge/README.md)"
+                .into(),
+        );
+    }
     let lab_dir = std::path::absolute(&lab_dir).map_err(|e| e.to_string())?;
     Ok(ironbgp_lab::judge::run::Opts {
         repo,
@@ -186,11 +210,17 @@ fn judge_opts(
             .clone()
             .unwrap_or_else(|| std::env::temp_dir().join("ironbgp-lab")),
         speaker_image: a.speaker_image.clone(),
+        router: a.router,
+        router_image: a.router_image.clone(),
+        samples: a.samples,
         scenario,
         mutant,
         latency_limit: a.latency_limit,
         withdraw_limit: a.withdraw_limit,
-        session_timeout: a.session_timeout,
+        session_timeout: a.session_timeout.unwrap_or(match a.router {
+            Kind::Frr => 120.0,
+            Kind::Xrd => 900.0,
+        }),
         routes: a.routes,
         routes_v6: a.routes_v6,
         batch: a.batch,
