@@ -1,0 +1,51 @@
+# The route-by-route judge lab (#287): ironbgpd, one FRR peer, and a capture
+# of the session between them.
+#
+#   speaker (ironbgpd, AS 64496) eth1 198.51.100.2/24  2001:db8:100::2/64
+#      |   one eBGP session, IPv4 and IPv6 unicast
+#   router  (FRR, AS 64497)      eth1 198.51.100.1/24  2001:db8:100::1/64
+#
+# `capture` shares the router's network namespace and writes every packet of
+# the session (eth1) to a pcap, which tshark decodes after the run.
+#
+# Every value comes from the environment so that the runner
+# (`cargo run -p ironbgp-lab -- judge`) can give each run a unique name and a
+# pinned image. Defaults let the file be deployed by hand; see README.md.
+# Addresses are documentation ranges (RFC 5737, RFC 3849) and AS numbers are
+# from RFC 5398; deployment values never belong here.
+
+name: ${IRONBGP_LAB_NAME:=ironbgp-frr-judge}
+
+topology:
+  nodes:
+    speaker:
+      kind: linux
+      image: ${IRONBGP_LAB_SPEAKER_IMAGE:=ironbgp-e2e:latest}
+      entrypoint: sh /lab/entrypoint.sh
+      binds:
+        - speaker/entrypoint.sh:/lab/entrypoint.sh:ro
+        - ${IRONBGP_LAB_SPEAKER_CONF:=../common/speaker/ironbgpd.toml}:/lab/ironbgpd.toml:ro
+      env:
+        RUST_LOG: ${IRONBGP_LAB_RUST_LOG:=ironbgpd=info,ironbgp_session=info}
+        # Empty except in the duplicate-UPDATE negative control, which also
+        # needs an image built with the `lab-mutants` feature (README.md).
+        IRONBGP_LAB_MUTANT: ${IRONBGP_LAB_SPEAKER_ENV_MUTANT:=}
+
+    router:
+      kind: linux
+      image: ${IRONBGP_LAB_ROUTER_IMAGE:=quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2}
+      binds:
+        - ../frr-block/router/daemons:/etc/frr/daemons:ro
+        - ../frr-block/router/vtysh.conf:/etc/frr/vtysh.conf:ro
+        - ${IRONBGP_LAB_ROUTER_CONF:=router/frr.conf}:/etc/frr/frr.conf:ro
+
+    capture:
+      kind: linux
+      image: ${IRONBGP_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}
+      network-mode: container:router
+      entrypoint: sh /lab/capture.sh
+      binds:
+        - capture.sh:/lab/capture.sh:ro
+
+  links:
+    - endpoints: ["speaker:eth1", "router:eth1"]

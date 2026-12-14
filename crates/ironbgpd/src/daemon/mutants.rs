@@ -241,6 +241,10 @@ pub(crate) enum Mutant {
     /// peer without one (RFC 4271 §5.1.5: it "SHALL be included"), and one an
     /// export policy sets goes to an external peer ("MUST NOT include").
     EgressLocalPrefOff,
+    /// Each route of an `OriginateRoutes` batch is stamped with the time it
+    /// was parsed, as before the fix for #571's flake: a batch that crosses a
+    /// second boundary carries two times.
+    OriginationStampedPerRoute,
 }
 
 thread_local! {
