@@ -1915,6 +1915,7 @@ dependencies = [
  "ironbgp-types",
  "proptest",
  "routemap",
+ "smallvec",
  "tikv-jemallocator",
 ]
 
