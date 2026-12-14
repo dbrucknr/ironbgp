@@ -165,10 +165,9 @@
 //    advertisement and forwarding are both held.
 //
 // Known open defects are tolerated narrowly, each behind a constant and
-// with a strict `#[ignore]` test: #369 (no LOCAL_PREF toward an internal
-// peer), #323 (an originated IPv4 route leaves the displaced route in the
-// FIB) and a change back to the route a peer holds being re-sent
-// (`TOLERATE_COALESCED_RESEND`).
+// with a strict `#[ignore]` test: #323 (an originated IPv4 route leaves the
+// displaced route in the FIB) and a change back to the route a peer holds
+// being re-sent (`TOLERATE_COALESCED_RESEND`).
 //
 // # Deliberately out of scope
 //
@@ -234,14 +233,6 @@ const FILLER_AS: u32 = 64505;
 const INTERNAL_FIRST_AS: u32 = 64506;
 /// An AS on no session.
 const FAR_AS: u32 = 64507;
-
-/// Issue #369 is open: a route with no LOCAL_PREF of its own reaches an
-/// internal peer without the attribute, which RFC 4271 §5.1.5 says "SHALL be
-/// included". While it is open, the final check accepts an absent LOCAL_PREF
-/// where the model's is the receiver's default of 100, and only there;
-/// `issue_369_local_pref_is_sent_to_internal_peers` keeps the strict check.
-/// Set to `false` when #369 is fixed.
-const TOLERATE_ISSUE_369: bool = true;
 
 /// Issue #323 is open: an originated IPv4 route never reaches the FIB port,
 /// so a learned route it displaces stays installed. While it is open, the
@@ -1026,8 +1017,6 @@ struct Driver {
     stats: Stats,
     /// The event being applied, for messages.
     at: usize,
-    /// See [`TOLERATE_ISSUE_369`].
-    tolerate_369: bool,
     /// See [`TOLERATE_ISSUE_323`].
     tolerate_323: bool,
     /// See [`TOLERATE_COALESCED_RESEND`].
@@ -1158,7 +1147,6 @@ impl Driver {
             model,
             stats: Stats::default(),
             at: 0,
-            tolerate_369: TOLERATE_ISSUE_369,
             tolerate_323: TOLERATE_ISSUE_323,
             tolerate_coalesced: TOLERATE_COALESCED_RESEND,
             mrai_expired_at: 0,
@@ -1709,8 +1697,6 @@ impl Driver {
         };
         let lp = match kind(&self.setup, j) {
             Kind::Member => None,
-            // See `TOLERATE_ISSUE_369`.
-            Kind::Internal if self.tolerate_369 => lp.or(Some(100)),
             _ => lp,
         };
         let attrs = Attrs { path, otc, lp };
@@ -2015,14 +2001,12 @@ fn run_case(setup: Setup, events: &[Event]) -> Result<Stats, String> {
 /// The tolerances of the known open defects to drop.
 #[derive(Clone, Copy, Default)]
 struct Strict {
-    issue_369: bool,
     issue_323: bool,
     coalesced_resend: bool,
 }
 
 fn run_case_with(setup: Setup, events: &[Event], strict: Strict) -> Result<Stats, String> {
     let mut driver = Driver::new(setup)?;
-    driver.tolerate_369 = TOLERATE_ISSUE_369 && !strict.issue_369;
     driver.tolerate_323 = TOLERATE_ISSUE_323 && !strict.issue_323;
     driver.tolerate_coalesced = TOLERATE_COALESCED_RESEND && !strict.coalesced_resend;
     driver
@@ -2253,6 +2237,20 @@ fn negative_control_unchanged_resent() {
 }
 
 #[test]
+fn negative_control_egress_local_pref_off() {
+    // #369: no LOCAL_PREF toward an internal peer (RFC 4271 §5.1.5).
+    let Some((reason, ..)) = find(Mutant::EgressLocalPrefOff, 200) else {
+        panic!("the model did not find EgressLocalPrefOff in 200 cases");
+    };
+    assert!(
+        reason.contains("lp: None")
+            && reason.contains("the model says")
+            && reason.contains("lp: Some(100)"),
+        "EgressLocalPrefOff was found, but not by the LOCAL_PREF check: {reason}"
+    );
+}
+
+#[test]
 fn negative_control_reevaluation_drops_withdrawals() {
     // A policy change's pass never sends the withdrawals it decides.
     expect_found(Mutant::ReevaluationDropsWithdrawals, 200, &["holds"]);
@@ -2323,9 +2321,22 @@ fn expect_pass(setup: Setup, events: &[Event], strict: Strict) {
 /// egress rule 1 adds (RFC 9234 §5: "If a route is to be advertised to a
 /// Customer, a Peer, or an RS-Client ... an OTC Attribute MUST be added with
 /// a value equal to the AS number of the local AS"), which the model first
-/// forbade. Toward an internal peer it lacks LOCAL_PREF: #369.
+/// forbade. Toward an internal peer it carries LOCAL_PREF (#369, below).
 #[test]
 fn an_originated_route_reaches_every_peer() {
+    for fam in FAMS {
+        expect_pass(PLAIN, &[Event::Originate { fam, p: 0 }], Strict::default());
+    }
+}
+
+/// #369. RFC 4271 §5.1.5: "LOCAL_PREF is a well-known attribute that SHALL
+/// be included in all UPDATE messages that a given BGP speaker sends to
+/// other internal peers." An originated route has none of its own; the
+/// iBGP peer P3 is sent the degree of preference it was selected with, 100.
+/// Failed before #369 was fixed, and fails with `EgressLocalPrefOff`
+/// (`negative_control_egress_local_pref_off`).
+#[test]
+fn issue_369_local_pref_is_sent_to_internal_peers() {
     for fam in FAMS {
         expect_pass(PLAIN, &[Event::Originate { fam, p: 0 }], Strict::default());
     }
@@ -2474,23 +2485,6 @@ fn a_change_back_to_the_route_the_peer_holds_is_tolerated_while_open() {
 //
 // Each fails on the code this model was written against. Run with
 // `--ignored`; when one passes, its defect is fixed: drop its tolerance.
-
-/// #369. RFC 4271 §5.1.5: "LOCAL_PREF is a well-known attribute that SHALL
-/// be included in all UPDATE messages that a given BGP speaker sends to
-/// other internal peers." An originated route has none of its own, and goes
-/// to the iBGP peer P3 without one.
-#[test]
-#[ignore = "open defect #369: LOCAL_PREF missing toward an internal peer"]
-fn issue_369_local_pref_is_sent_to_internal_peers() {
-    expect_pass(
-        PLAIN,
-        &[Event::Originate { fam: Fam::V4, p: 0 }],
-        Strict {
-            issue_369: true,
-            ..Strict::default()
-        },
-    );
-}
 
 /// #323. An originated IPv4 route never reaches the FIB port
 /// (`originate_routes` drops `rib_insert_v4`'s best-path change), so a

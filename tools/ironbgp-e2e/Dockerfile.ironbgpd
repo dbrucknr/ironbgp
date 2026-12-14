@@ -40,6 +40,9 @@ WORKDIR /workspace
 # ironbgpd image only — the mock binaries are never published, and always
 # build in whichever profile is requested here for consistency).
 ARG CARGO_PROFILE=debug
+# CARGO_FEATURES: empty (default) for every published and e2e image. The lab
+# judge's controls build one image with `ironbgpd/lab-mutants` (#287).
+ARG CARGO_FEATURES=""
 
 # Copy workspace manifest and lock file first so dependency fetching is
 # cached as a separate layer — only invalidated when Cargo.lock changes.
@@ -69,12 +72,12 @@ COPY proto/               proto/
 # (ironbgpd's own bin target doesn't share any of those names, and cargo
 # does not error when a --bin name simply doesn't apply to a given package).
 RUN if [ "$CARGO_PROFILE" = "release" ]; then \
-        cargo build --release -p ironbgpd -p ironbgp-e2e \
+        cargo build --release -p ironbgpd -p ironbgp-e2e ${CARGO_FEATURES:+--features $CARGO_FEATURES} \
             --bin ironbgpd --bin mock_rtr_server --bin mock_bgp_peer --bin mock_bgp_dialer \
             --bin mock_bgp_fault_peer --bin mock_bgp_collision_peer --bin mock_bgp_gr_peer \
             --bin mock_bgp_attr_peer --bin mock_bgp_as4path_peer; \
     else \
-        cargo build -p ironbgpd -p ironbgp-e2e \
+        cargo build -p ironbgpd -p ironbgp-e2e ${CARGO_FEATURES:+--features $CARGO_FEATURES} \
             --bin ironbgpd --bin mock_rtr_server --bin mock_bgp_peer --bin mock_bgp_dialer \
             --bin mock_bgp_fault_peer --bin mock_bgp_collision_peer --bin mock_bgp_gr_peer \
             --bin mock_bgp_attr_peer --bin mock_bgp_as4path_peer; \

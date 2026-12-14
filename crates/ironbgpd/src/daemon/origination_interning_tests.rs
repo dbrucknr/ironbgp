@@ -7,6 +7,12 @@
 // UPDATEs are byte-identical to the old code path, not that they are correct
 // BGP. Their correctness is covered by the origination, next-hop and export
 // tests, which this change leaves untouched.
+//
+// Re-recorded once since, for #369: each announcement to the iBGP peer
+// 10.0.0.3 that had no LOCAL_PREF now carries LOCAL_PREF 100 (`40 05 04
+// 00000064`, RFC 4271 §5.1.5), with its lengths 7 octets longer. Every other
+// octet is unchanged, checked by removing LOCAL_PREF from both versions and
+// comparing.
 
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -549,6 +555,8 @@ struct SharedLoadCosts {
     loc_as_path: usize,
     /// Each peer's Adj-RIB-Out attribute sets.
     out_sets: Vec<usize>,
+    /// The distinct `received_at` of the Loc-RIB's routes, in order.
+    stamps: Vec<u32>,
 }
 
 /// Originates [`SHARED_LOAD`] /32s with one attribute set (one community, one
@@ -597,6 +605,12 @@ async fn shared_load_costs() -> SharedLoadCosts {
             .iter()
             .map(|(p, ..)| state.adj_ribs_out[p].attribute_sets())
             .collect(),
+        stamps: best
+            .iter()
+            .map(|r| r.received_at)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect(),
     }
 }
 
@@ -611,9 +625,11 @@ async fn shared_load_costs() -> SharedLoadCosts {
 async fn a_load_with_one_attribute_set_holds_one_allocation_of_it() {
     let costs = shared_load_costs().await;
     eprintln!("{costs:?}");
+    assert_eq!(costs.stamps.len(), 1, "one batch, one time");
     assert_eq!(
         costs,
         SharedLoadCosts {
+            stamps: costs.stamps.clone(),
             loc_rib: SHARED_LOAD as usize,
             adj_rib_out: vec![SHARED_LOAD as usize; PEERS.len()],
             loc_rare: 1,
@@ -634,4 +650,43 @@ async fn the_sharing_count_fails_when_originations_are_not_interned() {
     assert_eq!(costs.loc_rare, SHARED_LOAD as usize, "a set a route");
     assert_eq!(costs.loc_as_path, 1);
     assert_eq!(costs.out_sets, vec![1; PEERS.len()]);
+}
+
+/// A clock at a second boundary: `1_000` for its first `before` readings,
+/// `1_001` after. The batch's routes are stamped on cue across it.
+fn clock_crossing_a_second(before: u32) -> crate::grpc::batch_clock::Clock {
+    let readings = std::sync::atomic::AtomicU32::new(0);
+    Arc::new(move || {
+        let n = readings.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if n < before { 1_000 } else { 1_001 }
+    })
+}
+
+/// Regression (#571's flake): a batch whose parsing crosses a second boundary
+/// still holds one attribute set in each Adj-RIB-Out. An `OriginateRoutes`
+/// batch is received at one time, so its routes carry one `received_at`;
+/// stamped as each was parsed, a batch crossing a second carried two, and
+/// its routes, alike in every attribute, kept two sets (the Adj-RIB-Out's
+/// sets include `received_at`, ADR-084). The clock here crosses the boundary
+/// halfway through the batch, so the check does not depend on when it runs.
+#[tokio::test(flavor = "current_thread")]
+async fn a_batch_that_crosses_a_second_holds_one_attribute_set() {
+    let _clock = crate::grpc::batch_clock::set(clock_crossing_a_second(SHARED_LOAD / 2));
+    let costs = shared_load_costs().await;
+    assert_eq!(costs.adj_rib_out, vec![SHARED_LOAD as usize; PEERS.len()]);
+    // Stamped with the batch's time, the clock's first reading.
+    assert_eq!(costs.stamps, [1_000]);
+    assert_eq!(costs.out_sets, vec![1; PEERS.len()]);
+}
+
+/// Negative control: stamped route by route, as before the fix, the same
+/// batch across the same boundary keeps two sets in each Adj-RIB-Out.
+#[tokio::test(flavor = "current_thread")]
+async fn the_crossing_check_fails_when_routes_are_stamped_one_by_one() {
+    let _clock = crate::grpc::batch_clock::set(clock_crossing_a_second(SHARED_LOAD / 2));
+    let _mutant = super::mutants::activate(super::mutants::Mutant::OriginationStampedPerRoute);
+    let costs = shared_load_costs().await;
+    assert_eq!(costs.adj_rib_out, vec![SHARED_LOAD as usize; PEERS.len()]);
+    assert_eq!(costs.stamps, [1_000, 1_001]);
+    assert_eq!(costs.out_sets, vec![2; PEERS.len()]);
 }
