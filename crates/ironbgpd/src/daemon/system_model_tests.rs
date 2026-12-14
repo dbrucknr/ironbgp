@@ -240,6 +240,19 @@ const FAR_AS: u32 = 64507;
 /// #323 is fixed.
 const TOLERATE_ISSUE_323: bool = true;
 
+/// A prefix whose pending change is sent after a ROUTE-REFRESH, before the
+/// refresh walk reaches it, is then sent again, unchanged, by the walk: twice
+/// where RFC 2918 §4 owes it once (and §9.2 says an UPDATE carries a change).
+/// Found by this model's ROUTE-REFRESH events.
+const TOLERATE_REFRESH_SENT_TWICE: bool = true;
+
+/// Issue #180: only incremental propagation passes the MRAI gate. Teardown,
+/// Graceful Restart, table dumps, export re-evaluation and ROUTE-REFRESH
+/// walks send without it and are not stamped, so neither they nor the next
+/// change after them are held (RFC 4271 §9.2.1.1). Invariant 9 is therefore
+/// checked only between announcements no such event came between.
+const TOLERATE_ISSUE_180: bool = true;
+
 const PEERS: usize = 5;
 const PREFIXES: usize = 6;
 const GR_RESTART_TIME: u16 = 120;
@@ -332,6 +345,15 @@ struct Setup {
     /// The selection step budget, in prefixes.
     step: usize,
     mix: Mix,
+    /// Each peer's `advertisement_interval`, in seconds (ADR-091: none by
+    /// default; 0 is none too). The model's clock never runs an interval
+    /// out: only `MraiExpired` and `MraiExpiredFor` end one.
+    intervals: [Option<u16>; PEERS],
+}
+
+/// Whether peer `k`'s changes are rate-limited (RFC 4271 §9.2.1.1).
+fn limited(setup: &Setup, k: usize) -> bool {
+    setup.intervals[k].is_some_and(|s| s > 0)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -419,6 +441,15 @@ enum Event {
         peer: usize,
     },
     MraiExpired,
+    /// Peer `peer`'s interval ends for every destination held or stamped.
+    MraiExpiredFor {
+        peer: usize,
+    },
+    /// The peer sends a ROUTE-REFRESH for `fam` (RFC 2918).
+    RouteRefresh {
+        peer: usize,
+        fam: Fam,
+    },
     /// The event loop's heartbeat.
     Pump,
     /// One bounded step of deferred selection.
@@ -581,6 +612,8 @@ struct Model {
     /// Every route owed to each peer for a prefix since the peer last
     /// received that prefix: what may be decided and pending (ADR-022).
     owed_before: BTreeMap<(usize, Fam, usize), Vec<Attrs>>,
+    /// When each (peer, family, prefix)'s target last became none.
+    none_at: BTreeMap<(usize, Fam, usize), u64>,
 }
 
 impl Model {
@@ -605,6 +638,7 @@ impl Model {
             released_at: [0; 2],
             targets: BTreeMap::new(),
             owed_before: BTreeMap::new(),
+            none_at: BTreeMap::new(),
         }
     }
 
@@ -759,6 +793,8 @@ impl Model {
                         *entry = (now.clone(), tick);
                         if let Some(a) = now {
                             self.owed_before.entry((j, fam, p)).or_default().push(a);
+                        } else {
+                            self.none_at.insert((j, fam, p), tick);
                         }
                     }
                 }
@@ -974,6 +1010,16 @@ struct MockPeer {
     /// announcement less than an MRAI interval later is held back (RFC 4271
     /// §9.2.1.1).
     announced_at: [BTreeMap<usize, u64>; 2],
+    /// When the model's target for each prefix took the value last announced
+    /// to it, if it was the target then: the earliest the daemon can have
+    /// decided (and stamped, RFC 4271 §9.2.1.1) that announcement.
+    decided_after: [BTreeMap<usize, u64>; 2],
+    /// When the peer last sent a ROUTE-REFRESH for the family, in this
+    /// session: RFC 2918 §4, "the BGP speaker shall re-advertise to that peer
+    /// the Adj-RIB-Out".
+    refresh_at: [Option<u64>; 2],
+    /// Announcements of each prefix since the family's last ROUTE-REFRESH.
+    since_refresh: [BTreeMap<usize, u32>; 2],
 }
 
 /// Counts a run reports.
@@ -991,6 +1037,11 @@ struct Stats {
 
 // ── The driver ───────────────────────────────────────────────────────────────
 
+thread_local! {
+    /// See [`Driver::drop_refresh`].
+    static DROP_REFRESH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 struct Driver {
     setup: Setup,
     state: DaemonState,
@@ -1003,8 +1054,18 @@ struct Driver {
     at: usize,
     /// See [`TOLERATE_ISSUE_323`].
     tolerate_323: bool,
-    /// When MRAI last expired for every session (the model's clock).
-    mrai_expired_at: u64,
+    /// See [`TOLERATE_REFRESH_SENT_TWICE`].
+    tolerate_refresh_twice: bool,
+    /// See [`TOLERATE_ISSUE_180`].
+    tolerate_180: bool,
+    /// When the last event of a kind that sends without the MRAI gate ended
+    /// (`u64::MAX` while one runs): see [`TOLERATE_ISSUE_180`].
+    ungated_until: u64,
+    /// When MRAI last expired for each peer (the model's clock).
+    mrai_expired_at: [u64; PEERS],
+    /// Test-only: the driver does not pass a ROUTE-REFRESH to the daemon
+    /// (the negative control of the refresh check).
+    drop_refresh: bool,
 }
 
 fn peer_config(setup: &Setup, k: usize) -> config::PeerConfig {
@@ -1025,7 +1086,7 @@ fn peer_config(setup: &Setup, k: usize) -> config::PeerConfig {
         hold_time: None,
         shutdown_message: None,
         connect_retry_time: None,
-        advertisement_interval: None,
+        advertisement_interval: setup.intervals[k],
         max_prefixes_v4: None,
         max_prefixes_v6: None,
         max_prefixes_restart: None,
@@ -1131,11 +1192,17 @@ impl Driver {
             stats: Stats::default(),
             at: 0,
             tolerate_323: TOLERATE_ISSUE_323,
-            mrai_expired_at: 0,
+            tolerate_refresh_twice: TOLERATE_REFRESH_SENT_TWICE,
+            tolerate_180: TOLERATE_ISSUE_180,
+            ungated_until: 0,
+            mrai_expired_at: [0; PEERS],
+            drop_refresh: DROP_REFRESH.with(std::cell::Cell::get),
         };
         for k in 0..PEERS {
             driver.up(k)?;
         }
+        // The first table dumps are #180's too.
+        driver.ungated_until = driver.model.tick;
         Ok(driver)
     }
 
@@ -1254,6 +1321,9 @@ impl Driver {
         let peer = &mut self.peers[k];
         peer.rx = None;
         peer.announced_at = Default::default();
+        peer.decided_after = Default::default();
+        peer.refresh_at = [None; 2];
+        peer.since_refresh = Default::default();
         for held in &mut peer.held {
             if unclean && graceful(k) {
                 for g in held.values_mut() {
@@ -1415,15 +1485,22 @@ impl Driver {
     }
 
     fn mrai_expired(&mut self) -> Result<(), String> {
+        self.mrai_expired_for(0..PEERS)
+    }
+
+    /// The interval of every destination stamped or held for `peers` ends.
+    fn mrai_expired_for(&mut self, peers: impl IntoIterator<Item = usize>) -> Result<(), String> {
         self.tick();
-        self.mrai_expired_at = self.model.tick;
         let past = super::MraiInstant::now()
-            .checked_sub(super::MRAI + Duration::from_secs(1))
+            .checked_sub(Duration::from_secs(601))
             .expect("monotonic clock far enough from its epoch");
-        for k in 0..PEERS {
+        for k in peers {
+            self.mrai_expired_at[k] = self.model.tick;
             self.state.mrai.backdate_peer(peer_ip(k), past);
             self.state.mrai_v6.backdate_peer(peer_ip(k), past);
         }
+        // What is decided from here is after the expiry.
+        self.tick();
         // As the event loop's MRAI release.
         self.state.flush_pending();
         if self.state.has_mrai_pending() {
@@ -1433,6 +1510,29 @@ impl Driver {
     }
 
     fn apply(&mut self, e: &Event) -> Result<(), String> {
+        // Issue #180's paths: everything but incremental propagation.
+        let ungated = !matches!(
+            e,
+            Event::Announce { .. }
+                | Event::AnnounceBoth { .. }
+                | Event::Withdraw { .. }
+                | Event::Originate { .. }
+                | Event::WithdrawOriginated { .. }
+                | Event::MraiExpired
+                | Event::MraiExpiredFor { .. }
+                | Event::Pump
+                | Event::Step
+        );
+        if !ungated {
+            return self.apply_event(e);
+        }
+        self.ungated_until = u64::MAX;
+        let result = self.apply_event(e);
+        self.ungated_until = self.model.tick;
+        result
+    }
+
+    fn apply_event(&mut self, e: &Event) -> Result<(), String> {
         let setup = self.setup;
         match *e {
             Event::Announce { peer, fam, p, ann } => {
@@ -1493,6 +1593,35 @@ impl Driver {
                 }
             }
             Event::MraiExpired => self.mrai_expired()?,
+            Event::MraiExpiredFor { peer } => self.mrai_expired_for([peer])?,
+            Event::RouteRefresh { peer, fam } => {
+                if self.model.up[peer] {
+                    self.observe()?;
+                    self.tick();
+                    self.peers[peer].refresh_at[fam.i()] = Some(self.model.tick);
+                    self.peers[peer].since_refresh[fam.i()].clear();
+                    // RFC 2918 §4: the routes the peer holds are owed again,
+                    // decided under the policy of now; ADR-022 lets such a
+                    // pending UPDATE go out after a later policy change.
+                    for (&p, got) in &self.peers[peer].held[fam.i()] {
+                        self.model
+                            .owed_before
+                            .entry((peer, fam, p))
+                            .or_default()
+                            .push(got.attrs.clone());
+                    }
+                    // What is sent from here is after the request.
+                    self.tick();
+                    if !self.drop_refresh {
+                        let afi = match fam {
+                            Fam::V4 => AfiSafi::IPV4_UNICAST,
+                            Fam::V6 => AfiSafi::IPV6_UNICAST,
+                        };
+                        self.state.on_route_refresh(peer_ip(peer), afi);
+                    }
+                    self.flush()?;
+                }
+            }
             Event::Pump => {
                 self.tick();
                 self.state.pump_all();
@@ -1694,13 +1823,51 @@ impl Driver {
                     "event {at}: P{j} was sent {fam:?} {p} {attrs:?}, which {why}"
                 ));
             }
+            // RFC 2918 §4: a ROUTE-REFRESH owes the peer each route again,
+            // once, though it holds it. Twice is tolerated (see
+            // `TOLERATE_REFRESH_SENT_TWICE`).
+            let resends = if self.tolerate_refresh_twice { 2 } else { 1 };
+            let refreshing = self.peers[j].refresh_at[fam.i()].is_some()
+                && self.peers[j].since_refresh[fam.i()]
+                    .get(&p)
+                    .copied()
+                    .unwrap_or(0)
+                    < resends;
             let held = &mut self.peers[j].held[fam.i()];
             if let Some(g) = held.get(&p)
                 && !g.stale
                 && g.wire == wire
+                && !refreshing
             {
                 return Err(format!(
                     "event {at}: P{j} was sent {fam:?} {p} again, unchanged: {attrs:?}"
+                ));
+            }
+            // Invariant 9, RFC 4271 §9.2.1.1: "Two UPDATE messages sent by a
+            // BGP speaker to a peer that advertise feasible routes and/or
+            // withdrawal of unfeasible routes to some common set of
+            // destinations MUST be separated by at least
+            // MinRouteAdvertisementIntervalTimer." The interval runs from
+            // the decision (a recorded deviation: the stamp is taken when the
+            // decision is made), so only a second announcement whose first
+            // was certainly decided after the peer's last expiry is checked;
+            // and a withdrawal clears the stamp (ADR-091's recorded
+            // deviation), so not one after the target went to none.
+            if limited(&self.setup, j)
+                && !refreshing
+                && let Some(after) = self.peers[j].decided_after[fam.i()].get(&p).copied()
+                && after > self.mrai_expired_at[j]
+                && self
+                    .model
+                    .none_at
+                    .get(&(j, fam, p))
+                    .is_none_or(|&n| n < after)
+                && !(self.tolerate_180 && self.ungated_until >= after)
+            {
+                return Err(format!(
+                    "event {at}: P{j} was sent {fam:?} {p} {attrs:?} inside its MRAI interval: \
+                     the last announcement was decided after tick {after}, and the interval has \
+                     not ended since (RFC 4271 §9.2.1.1)"
                 ));
             }
             // What was owed up to this route is no longer pending.
@@ -1710,6 +1877,15 @@ impl Driver {
                 v.drain(..=pos);
             }
             self.peers[j].announced_at[fam.i()].insert(p, self.model.tick);
+            *self.peers[j].since_refresh[fam.i()].entry(p).or_default() += 1;
+            match self.model.targets.get(&(j, fam, p)) {
+                Some((Some(want), changed)) if *want == attrs => {
+                    self.peers[j].decided_after[fam.i()].insert(p, *changed);
+                }
+                _ => {
+                    self.peers[j].decided_after[fam.i()].remove(&p);
+                }
+            }
             let held = &mut self.peers[j].held[fam.i()];
             held.insert(
                 p,
@@ -1822,9 +1998,10 @@ impl Driver {
             // session less than an interval earlier, so the peer does not
             // hold it stale, and the sweep cannot remove it. Exempt only
             // then, and only if the peer held nothing stale for it.
-            let mrai_held = self.peers[j].announced_at[fam.i()]
-                .get(&p)
-                .is_some_and(|&t| t > self.mrai_expired_at);
+            let mrai_held = limited(&self.setup, j)
+                && self.peers[j].announced_at[fam.i()]
+                    .get(&p)
+                    .is_some_and(|&t| t > self.mrai_expired_at[j]);
             let exempt = mrai_held && !stale.contains(&p);
             if let Some((Some(want), changed)) = self.model.targets.get(&(j, fam, p))
                 && *changed < due
@@ -1877,10 +2054,39 @@ impl Driver {
         Err("the daemon did not settle in 2000 rounds".into())
     }
 
-    /// Invariants 1 to 3.
+    /// Invariants 1 to 3, 10 and 11.
     fn check_final(&self) -> Result<(), String> {
+        // Invariant 11: no hold is left, and so no entry of the release
+        // index: each entry is a hold's (a memory bound, #576's review).
+        for (name, n) in [
+            ("IPv4", self.state.mrai.release_entries()),
+            ("IPv6", self.state.mrai_v6.release_entries()),
+        ] {
+            if n != 0 {
+                return Err(format!(
+                    "end: no {name} MRAI hold is left, yet its release index has {n} entries"
+                ));
+            }
+        }
         for j in 0..PEERS {
             for fam in FAMS {
+                // Invariant 10, RFC 2918 §4: after a ROUTE-REFRESH the peer
+                // is sent every route of the family's Adj-RIB-Out again, so
+                // each route it is to hold was announced after the request.
+                if let Some(r) = self.peers[j].refresh_at[fam.i()] {
+                    for p in 0..PREFIXES {
+                        if self.model.target(j, fam, p).is_some()
+                            && self.peers[j].announced_at[fam.i()]
+                                .get(&p)
+                                .is_none_or(|&t| t <= r)
+                        {
+                            return Err(format!(
+                                "end: P{j} sent a {fam:?} ROUTE-REFRESH at tick {r}, and was not \
+                                 sent {p} since (RFC 2918 §4)"
+                            ));
+                        }
+                    }
+                }
                 let held = &self.peers[j].held[fam.i()];
                 if let Some((p, _)) = held.iter().find(|(_, g)| g.stale) {
                     return Err(format!("end: P{j} still holds {fam:?} {p} stale"));
@@ -1981,11 +2187,15 @@ fn run_case(setup: Setup, events: &[Event]) -> Result<Stats, String> {
 #[derive(Clone, Copy, Default)]
 struct Strict {
     issue_323: bool,
+    refresh_sent_twice: bool,
+    issue_180: bool,
 }
 
 fn run_case_with(setup: Setup, events: &[Event], strict: Strict) -> Result<Stats, String> {
     let mut driver = Driver::new(setup)?;
     driver.tolerate_323 = TOLERATE_ISSUE_323 && !strict.issue_323;
+    driver.tolerate_refresh_twice = TOLERATE_REFRESH_SENT_TWICE && !strict.refresh_sent_twice;
+    driver.tolerate_180 = TOLERATE_ISSUE_180 && !strict.issue_180;
     driver
         .state
         .selection_deferral
@@ -2040,8 +2250,10 @@ fn event() -> impl Strategy<Value = Event> {
         2 => (peer.clone(), any::<bool>()).prop_map(|(peer, unclean)| Event::Down { peer, unclean }),
         3 => peer.clone().prop_map(|peer| Event::Up { peer }),
         2 => (peer.clone(), fam()).prop_map(|(peer, fam)| Event::PeerEndOfRib { peer, fam }),
-        1 => peer.prop_map(|peer| Event::RestartTimeExpired { peer }),
+        1 => peer.clone().prop_map(|peer| Event::RestartTimeExpired { peer }),
         1 => Just(Event::MraiExpired),
+        2 => peer.clone().prop_map(|peer| Event::MraiExpiredFor { peer }),
+        2 => (peer, fam()).prop_map(|(peer, fam)| Event::RouteRefresh { peer, fam }),
         3 => Just(Event::Pump),
         2 => Just(Event::Step),
         1 => Just(Event::DeferralTimer),
@@ -2073,6 +2285,7 @@ impl Mix {
             Event::Originate { p, .. } => Event::Originate { fam: only, p },
             Event::WithdrawOriginated { p, .. } => Event::WithdrawOriginated { fam: only, p },
             Event::RoaAdded { p, asn, .. } => Event::RoaAdded { fam: only, p, asn },
+            Event::RouteRefresh { peer, .. } => Event::RouteRefresh { peer, fam: only },
             other => other,
         }
     }
@@ -2086,15 +2299,24 @@ fn setup() -> impl Strategy<Value = Setup> {
         prop_oneof![Just(1usize), Just(3), Just(4096)],
         1..5usize,
         prop_oneof![Just(Mix::Both), Just(Mix::OnlyV4), Just(Mix::OnlyV6)],
+        prop::array::uniform5(prop_oneof![
+            2 => Just(None),
+            1 => Just(Some(0u16)),
+            1 => Just(Some(5)),
+            2 => Just(Some(30)),
+        ]),
     )
-        .prop_map(|(confed, rov, capacity, hold_prefixes, step, mix)| Setup {
-            confed,
-            rov,
-            capacity,
-            hold_prefixes,
-            step,
-            mix,
-        })
+        .prop_map(
+            |(confed, rov, capacity, hold_prefixes, step, mix, intervals)| Setup {
+                confed,
+                rov,
+                capacity,
+                hold_prefixes,
+                step,
+                mix,
+                intervals,
+            },
+        )
 }
 
 fn case() -> impl Strategy<Value = (Setup, Vec<Event>)> {
@@ -2284,6 +2506,7 @@ const PLAIN: Setup = Setup {
     hold_prefixes: 1,
     step: 1,
     mix: Mix::Both,
+    intervals: [None; PEERS],
 };
 
 fn plain(v: usize) -> Ann {
@@ -2533,5 +2756,198 @@ fn issue_323_an_originated_ipv4_route_displaces_the_installed_one() {
             issue_323: true,
             ..Strict::default()
         },
+    );
+}
+
+/// The strict check of [`TOLERATE_REFRESH_SENT_TWICE`]: the change is
+/// pending when the ROUTE-REFRESH comes (the session's queue is full), goes
+/// out first, and the refresh walk sends it again.
+#[test]
+#[ignore = "open defect: a route sent after a ROUTE-REFRESH is sent again by its walk"]
+fn a_route_sent_after_a_refresh_is_not_sent_again_by_its_walk() {
+    expect_pass(
+        PLAIN,
+        &[
+            Event::Announce {
+                peer: 1,
+                fam: Fam::V6,
+                p: 0,
+                ann: plain(0),
+            },
+            Event::RouteRefresh {
+                peer: 3,
+                fam: Fam::V6,
+            },
+        ],
+        Strict {
+            refresh_sent_twice: true,
+            ..Strict::default()
+        },
+    );
+}
+
+/// A strict check of [`TOLERATE_ISSUE_180`]: P3 (iBGP,
+/// `advertisement_interval = 5`) is sent a route; a change to it inside the
+/// interval is held; a ROA's re-evaluation walk then sends it at once.
+#[test]
+#[ignore = "open defect #180: an export re-evaluation sends a change MRAI holds back"]
+fn a_walk_does_not_send_a_change_mrai_holds_back() {
+    let ann = |otc| Ann {
+        v: 0,
+        otc,
+        lp: false,
+        looped: false,
+    };
+    expect_pass(
+        Setup {
+            rov: true,
+            hold_prefixes: 4096,
+            intervals: [None, None, None, Some(5), None],
+            ..PLAIN
+        },
+        &[
+            Event::Announce {
+                peer: 1,
+                fam: Fam::V6,
+                p: 4,
+                ann: ann(Otc::None),
+            },
+            Event::Announce {
+                peer: 1,
+                fam: Fam::V6,
+                p: 4,
+                ann: ann(Otc::Member),
+            },
+            Event::RoaAdded {
+                fam: Fam::V4,
+                p: 0,
+                asn: 0,
+            },
+        ],
+        Strict {
+            issue_180: true,
+            ..Strict::default()
+        },
+    );
+}
+
+/// Validation sweep (not for upstream): every case of a fixed seed, each
+/// failure's first line, so branches can be compared case by case.
+#[test]
+#[ignore = "validation sweep"]
+fn tmp_sweep() {
+    use proptest::strategy::ValueTree;
+    let n: usize = std::env::var("SWEEP_CASES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1000);
+    let mut runner = TestRunner::new_with_rng(
+        Config::default(),
+        TestRng::deterministic_rng(RngAlgorithm::ChaCha),
+    );
+    let strategy = case();
+    let mut out = String::new();
+    for i in 0..n {
+        let (setup, events) = strategy.new_tree(&mut runner).unwrap().current();
+        if let Err(e) = run_case(setup, &events) {
+            let line = e.lines().next().unwrap_or("").to_string();
+            out.push_str(&format!("case {i}: {line}\n"));
+        }
+    }
+    std::fs::write(std::env::var("SWEEP_OUT").unwrap(), out).unwrap();
+}
+
+/// One case of the sweep, shrunk.
+#[test]
+#[ignore = "validation sweep"]
+fn tmp_sweep_one() {
+    use proptest::strategy::ValueTree;
+    let want: usize = std::env::var("SWEEP_CASE").unwrap().parse().unwrap();
+    let mut runner = TestRunner::new_with_rng(
+        Config::default(),
+        TestRng::deterministic_rng(RngAlgorithm::ChaCha),
+    );
+    let strategy = case();
+    for i in 0..=want {
+        let mut tree = strategy.new_tree(&mut runner).unwrap();
+        if i < want {
+            continue;
+        }
+        let first = run_case(tree.current().0, &tree.current().1).unwrap_err();
+        let kind = std::env::var("SWEEP_KIND").unwrap_or_default();
+        // Shrink, keeping failures of the same kind.
+        let mut last = tree.current();
+        loop {
+            if !tree.simplify() {
+                break;
+            }
+            let (s, e) = tree.current();
+            match run_case(s, &e) {
+                Err(m) if m.contains(&kind) => last = (s, e),
+                _ => {
+                    if !tree.complicate() {
+                        break;
+                    }
+                    let (s, e) = tree.current();
+                    if let Err(m) = run_case(s, &e)
+                        && m.contains(&kind)
+                    {
+                        last = (s, e);
+                    }
+                }
+            }
+        }
+        let msg = run_case(last.0, &last.1).unwrap_err();
+        panic!(
+            "first: {first}\nshrunk: {msg}\n{:#?}\n{:#?}",
+            last.0, last.1
+        );
+    }
+}
+
+#[test]
+fn negative_control_mrai_interval_ignored() {
+    // #576: a peer's `advertisement_interval` ignored, so nothing is held
+    // (RFC 4271 §9.2.1.1, invariant 9).
+    expect_found(
+        Mutant::MraiIntervalIgnored,
+        400,
+        &["inside its MRAI interval"],
+    );
+}
+
+#[test]
+fn negative_control_mrai_index_leaks() {
+    // #576's review: a cancelled hold's entry left in the release index
+    // (invariant 11).
+    expect_found(Mutant::MraiIndexLeaks, 400, &["release index"]);
+}
+
+#[test]
+fn negative_control_refresh_dropped() {
+    // The driver does not pass the ROUTE-REFRESH on: what it owes is never
+    // sent (RFC 2918 §4, invariant 10).
+    DROP_REFRESH.with(|d| d.set(true));
+    let mut runner = TestRunner::new_with_rng(
+        Config {
+            cases: 400,
+            failure_persistence: None,
+            ..Config::default()
+        },
+        TestRng::deterministic_rng(RngAlgorithm::ChaCha),
+    );
+    let found = runner.run(&case(), |(setup, events)| {
+        run_case(setup, &events)
+            .map(|_| ())
+            .map_err(proptest::test_runner::TestCaseError::fail)
+    });
+    DROP_REFRESH.with(|d| d.set(false));
+    let Err(TestError::Fail(reason, _)) = found else {
+        panic!("the model did not find a dropped ROUTE-REFRESH in 400 cases: {found:?}");
+    };
+    let reason = reason.message().to_string();
+    assert!(
+        reason.contains("ROUTE-REFRESH"),
+        "found, but not by the refresh check: {reason}"
     );
 }
