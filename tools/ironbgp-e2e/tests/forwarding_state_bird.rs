@@ -1,5 +1,7 @@
-//! `[daemon] forwarding_state_after_restart` (ADR-027) against BIRD, a
-//! Graceful Restart helper that reads the Forwarding State (F) bit.
+//! `[daemon] forwarding_state_after_restart` (ADR-027) and
+//! `forwarding_state_after_crash = "replay"` (ADR-073's amendment, #569)
+//! against BIRD, a Graceful Restart helper that reads the Forwarding State
+//! (F) bit.
 //!
 //! The daemon originates three blocks, BIRD learns them, and the daemon is
 //! restarted. While it is down the controller withdraws one block
@@ -99,7 +101,26 @@ protocol bgp ironbgpd {{
     f
 }
 
-fn daemon_config(bird_ip: &str, setting: bool) -> NamedTempFile {
+/// The `[daemon]` line that turns a Forwarding State setting on or off.
+#[derive(Debug, Clone, Copy)]
+enum Setting {
+    /// `forwarding_state_after_restart`, on or off.
+    AfterRestart(bool),
+    /// `forwarding_state_after_crash = "replay"`.
+    AfterCrashByReplay,
+}
+
+impl Setting {
+    fn line(self) -> String {
+        match self {
+            Self::AfterRestart(on) => format!("forwarding_state_after_restart = {on}"),
+            Self::AfterCrashByReplay => "forwarding_state_after_crash = \"replay\"".to_owned(),
+        }
+    }
+}
+
+fn daemon_config(bird_ip: &str, setting: Setting) -> NamedTempFile {
+    let line = setting.line();
     let mut f = NamedTempFile::new().unwrap();
     write!(
         f,
@@ -114,7 +135,7 @@ fib_install = false
 graceful_restart_time = {RESTART_TIME}
 replay_timeout = 60
 shutdown_mode = "retain"
-forwarding_state_after_restart = {setting}
+{line}
 
 [[peers]]
 address = "{bird_ip}"
@@ -442,7 +463,7 @@ async fn wait_for_window(bird: &str, since: &str) -> String {
 }
 
 /// Runs the scenario and returns what BIRD showed.
-async fn restart(setting: bool, stop: Stop) -> Observed {
+async fn restart(setting: Setting, stop: Stop) -> Observed {
     let test_id = alloc_test_id();
     let grpc_port = alloc_grpc_port();
     let network =
@@ -514,7 +535,7 @@ async fn restart(setting: bool, stop: Stop) -> Observed {
         forwarding_preserved,
     };
     eprintln!(
-        "setting = {setting}, stop = {stop:?}: F received {}; {} samples; longest kept gap \
+        "setting = {setting:?}, stop = {stop:?}: F received {}; {} samples; longest kept gap \
          {:?} sampled, {:?} by BIRD's log; withdrawn block gone {:?} after the stop; kept \
          removals logged: {}",
         observed.forwarding_preserved,
@@ -628,11 +649,16 @@ fn chrono_now(container: &str) -> String {
 /// block at End-of-RIB.
 #[tokio::test]
 async fn with_the_setting_a_planned_restart_leaves_no_gap_at_bird() {
-    let observed = restart(true, Stop::Planned).await;
+    let observed = restart(Setting::AfterRestart(true), Stop::Planned).await;
+    assert_no_gap(&observed);
+}
+
+/// What F set looks like at BIRD.
+fn assert_no_gap(observed: &Observed) {
     observed.assert_window_retrieved();
     assert!(
         observed.forwarding_preserved,
-        "BIRD received F clear after a planned restart with the setting"
+        "BIRD received F clear"
     );
     assert!(
         !observed.restart_ended_before_end_of_rib(),
@@ -664,7 +690,7 @@ async fn with_the_setting_a_planned_restart_leaves_no_gap_at_bird() {
 /// §4.2). Also the negative control for both oracles of the test above.
 #[tokio::test]
 async fn without_the_setting_a_planned_restart_flushes_at_bird() {
-    let observed = restart(false, Stop::Planned).await;
+    let observed = restart(Setting::AfterRestart(false), Stop::Planned).await;
     assert_flushed(&observed);
 }
 
@@ -685,6 +711,20 @@ fn assert_flushed(observed: &Observed) {
 /// §4.1: F "to 0 in all other cases").
 #[tokio::test]
 async fn with_the_setting_a_crash_still_flushes_at_bird() {
-    let observed = restart(true, Stop::Crash).await;
+    let observed = restart(Setting::AfterRestart(true), Stop::Crash).await;
     assert_flushed(&observed);
+}
+
+/// #569, ADR-073's amendment: a crash (`docker kill`, SIGKILL) with
+/// `forwarding_state_after_crash = "replay"`. The controller replays and
+/// calls `CompleteReplay` before the replay timeout, so the first OPEN sets
+/// F by configuration (RFC 4724 §4.1, "Unless allowed via configuration"):
+/// BIRD keeps the kept blocks throughout and removes the withdrawn one at
+/// End-of-RIB, as after a planned restart with ADR-027's setting. The test
+/// above (`forwarding_state_after_restart` after a crash, F clear) is its
+/// negative control at BIRD.
+#[tokio::test]
+async fn with_the_replay_setting_a_crash_leaves_no_gap_at_bird() {
+    let observed = restart(Setting::AfterCrashByReplay, Stop::Crash).await;
+    assert_no_gap(&observed);
 }
