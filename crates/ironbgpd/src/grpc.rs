@@ -1779,7 +1779,7 @@ enum Family {
 
 /// The clock an `OriginateRoutes` batch is stamped with: Unix seconds, as
 /// `Route::received_at` holds them. A test can set its own on its thread
-/// ([`batch_clock::set`]) to make a batch cross a second boundary on cue.
+/// (`batch_clock::set`, test builds only) to make a batch cross a second boundary on cue.
 pub(crate) mod batch_clock {
     use std::sync::Arc;
 
