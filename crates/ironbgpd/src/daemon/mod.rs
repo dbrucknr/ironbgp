@@ -175,6 +175,8 @@ mod lock_hold_survey_tests;
 // An event batch's flush pumps for one budget (#107, ADR-071).
 #[cfg(test)]
 mod flush_budget_tests;
+#[cfg(test)]
+mod outbound_gauge_cost_tests;
 // Every hold of the state lock, by kind, at table scale (#107); ignored.
 #[cfg(test)]
 mod hold_envelope_tests;
