@@ -59,6 +59,10 @@ dhat               = { version = "0.3", optional = true }
 # never for production. View the file with dh_view.html from valgrind's DHAT,
 # or https://nnethercote.github.io/dh_view/dh_view.html
 dhat-heap = ["dep:dhat"]
+# Deliberate wire defects for the lab judge's negative controls (#287); see
+# crates/ironbgp-session/src/lab_mutant.rs. Never in a default or published
+# build.
+lab-mutants = ["ironbgp-session/lab-mutants"]
 
 [build-dependencies]
 tonic-prost-build = "0.14"
