@@ -561,6 +561,23 @@ fn port_conflict(report: &Report, with_metrics: bool) -> Option<String> {
         .map(|r| format!("{}: {}", r.reason, r.detail.as_deref().unwrap_or("")))
 }
 
+/// The failure a run ended with, and the health report after it.
+fn failed(exit: Result<Exit, tokio::task::JoinError>, health: &Health) -> (FatalFailure, Report) {
+    let Exit::Failed(failure) = exit.expect("run_until panicked") else {
+        panic!("the daemon was stopped, not failed");
+    };
+    (failure, health.report())
+}
+
+/// How long a test waits on the daemon before calling it hung. Not a latency
+/// bound: each wait it limits ends on an observation (a health report, or
+/// the run ending), and the limit only keeps a hung daemon from hanging the
+/// test run (TESTING_LESSONS.md entries 7 and 13). Startup takes about
+/// 100 ms in a debug build, and about as long with 32 copies sharing two
+/// cores; a fixed 10 s limit was still seen to expire under load, so this
+/// one is far past anything a working daemon needs.
+const HANG_GUARD: Duration = Duration::from_secs(120);
+
 impl Daemon {
     async fn wait_for(&self, what: &str, holds: impl Fn(&Report) -> bool) -> Report {
         let wait = async {
@@ -572,7 +589,7 @@ impl Daemon {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         };
-        tokio::time::timeout(Duration::from_secs(10), wait)
+        tokio::time::timeout(HANG_GUARD, wait)
             .await
             .unwrap_or_else(|_| panic!("never {what}: {:?}", self.health.report()))
     }
@@ -595,15 +612,46 @@ impl Daemon {
             .await
     }
 
+    /// The failure that ended the daemon, waiting for it to end.
     async fn fatal(self) -> (FatalFailure, Report) {
-        let failure = tokio::time::timeout(Duration::from_secs(10), self.run)
+        let exit = tokio::time::timeout(HANG_GUARD, self.run)
             .await
-            .expect("the daemon kept running")
-            .expect("run_until panicked");
-        let Exit::Failed(failure) = failure else {
-            panic!("the daemon was stopped, not failed");
+            .unwrap_or_else(|_| panic!("the daemon kept running for {HANG_GUARD:?}"));
+        failed(exit, &self.health)
+    }
+
+    /// The failure that ended startup. Waits on the outcome itself: the run
+    /// ending, or startup finishing without a failure, which fails the test
+    /// at once with the report (as when the address it was meant to fail on
+    /// could be bound after all). A startup still under way is waited for.
+    async fn startup_fatal(self) -> (FatalFailure, Report) {
+        let health = self.health.clone();
+        let started = async {
+            loop {
+                let report = health.report();
+                if report.failed.is_empty() && !report.not_ready_codes().contains(&"starting") {
+                    return report;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
         };
-        (failure, self.health.report())
+        let outcome = tokio::time::timeout(HANG_GUARD, async {
+            tokio::select! {
+                exit = self.run => Ok(exit),
+                report = started => Err(report),
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "startup neither failed nor finished in {HANG_GUARD:?}: {:?}",
+                health.report()
+            )
+        });
+        match outcome {
+            Ok(exit) => failed(exit, &health),
+            Err(report) => panic!("startup finished without the failure expected: {report:?}"),
+        }
     }
 
     async fn emit(&self, event: SessionEvent) {
@@ -712,7 +760,7 @@ async fn a_started_daemon_is_ready_with_no_established_peer() {
 /// here, so each is checked for it.
 async fn assert_startup_failure(daemon: Daemon, what: Startup) {
     let starts = Arc::clone(&daemon.starts);
-    let (failure, report) = daemon.fatal().await;
+    let (failure, report) = daemon.startup_fatal().await;
     assert_eq!(
         starts.load(Ordering::SeqCst),
         0,
@@ -831,6 +879,26 @@ async fn a_management_address_that_cannot_be_bound_fails_startup() {
         &format!(r#"management = {{ address = "{address}", allow_insecure = true }}"#),
     ));
     assert_startup_failure(daemon, Startup::ManagementServer).await;
+}
+
+/// Negative control for the startup verdict: when startup succeeds after
+/// all (here, on an address the daemon can bind), the test fails at once
+/// with the report, instead of waiting for a failure that will not come.
+#[tokio::test]
+#[should_panic(expected = "startup finished without the failure expected")]
+async fn the_startup_verdict_fails_at_once_when_startup_succeeds() {
+    let daemon = start(config_with(
+        &ports(),
+        r#"management = { address = "127.0.0.1", allow_insecure = true }"#,
+    ));
+    let began = std::time::Instant::now();
+    let caught = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
+        assert_startup_failure(daemon, Startup::ManagementServer),
+    ))
+    .await;
+    // Far inside the hang guard: the verdict ended on the report.
+    assert!(began.elapsed() < HANG_GUARD / 4, "{:?}", began.elapsed());
+    std::panic::resume_unwind(caught.expect_err("startup succeeded"));
 }
 
 #[tokio::test]

@@ -524,6 +524,16 @@ first address in the RFC 5737 ranges that the host refuses to bind. A test
 shows that the address it finds can't be bound. A control shows that the
 search panics when every candidate can be bound.
 
+The property can also change during a run: lab networks on that host are made
+and removed through the day (one took 198.51.100.0/24 again, at
+198.51.100.254, while this was being fixed). The test's verdict was "the
+daemon has not failed within 10 s", so a startup that succeeded looked like a
+slow one, and it was reported as a timeout under load. The verdict now ends on
+the outcome itself: the run ending, or the health report showing startup
+finished without a failure, which fails at once with the report. Only a hang
+guard of 120 s remains (entries 7 and 13), with a control that a succeeding
+startup fails the check far inside it.
+
 **Check.** Does the test rely on a property of the host: an address that is
 free or absent, a port that is closed, a route that is missing, a file that
 doesn't exist? Does it confirm that property before relying on it, and does it
