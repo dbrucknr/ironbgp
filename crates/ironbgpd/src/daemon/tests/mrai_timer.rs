@@ -1,7 +1,9 @@
 //! Unit tests of [`MraiTracker`]'s bookkeeping. End-to-end behaviour
 //! (what reaches the peer) is in `daemon/mrai_flush_tests.rs`.
 use std::net::{IpAddr, Ipv4Addr};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use crate::daemon::MraiInstant as Instant;
 
 use crate::daemon::*;
 
@@ -103,4 +105,264 @@ fn flush_mrai_pending_clears_elapsed_pending() {
     state.flush_mrai_pending();
 
     assert!(!state.has_mrai_pending(), "pending cleared after flush");
+}
+
+// ── The release index (PR #576 review) ────────────────────────────────────
+
+/// A decision of the given kind, for driving [`MraiTracker::gate`] without
+/// an export pipeline.
+enum Fake {
+    Announce,
+    Withdraw,
+    NoChange,
+}
+
+impl crate::outbound::OutboundDecision for Fake {
+    type Addr = Ipv4Addr;
+    const NO_CHANGE: Self = Fake::NoChange;
+    fn kind(&self) -> crate::outbound::DecisionKind {
+        match self {
+            Fake::Announce => crate::outbound::DecisionKind::Announce,
+            Fake::Withdraw => crate::outbound::DecisionKind::Withdraw,
+            Fake::NoChange => crate::outbound::DecisionKind::NoChange,
+        }
+    }
+    fn nlri(&self) -> Option<Nlri<Ipv4Addr>> {
+        None
+    }
+}
+
+fn gate(
+    t: &mut MraiTracker<Ipv4Addr>,
+    rib: &mut AdjRibOut<Ipv4Addr>,
+    n: Nlri<Ipv4Addr>,
+    at: Instant,
+    d: Fake,
+) -> bool {
+    !matches!(t.gate(PEER, MRAI, n, at, rib, |_| d), Fake::NoChange)
+}
+
+fn nth(i: u32) -> Nlri<Ipv4Addr> {
+    Nlri::new(Ipv4Addr::from(0x0a00_0000 + (i << 8)), 24).unwrap()
+}
+
+/// Holds with staggered ends, each released at its own end: every release
+/// looks only at what is due. A release that rescanned every waiting hold
+/// would look at N + (N − 1) + … + 1 destinations, quadratic in the holds,
+/// under the daemon's write lock (the review's finding); the bound here is N.
+#[test]
+fn each_release_looks_only_at_the_holds_that_are_due() {
+    const N: u32 = 2_000;
+    let mut t = MraiTracker::<Ipv4Addr>::new();
+    let mut rib = AdjRibOut::new(PeerId::new(PEER), PeerType::External);
+    let base = Instant::now();
+    let ms = Duration::from_millis;
+    for i in 0..N {
+        let at = base + ms(u64::from(i));
+        assert!(
+            gate(&mut t, &mut rib, nth(i), at, Fake::Announce),
+            "first announcement goes"
+        );
+        assert!(
+            !gate(&mut t, &mut rib, nth(i), at, Fake::Announce),
+            "the change is held"
+        );
+    }
+    assert_eq!(t.held(), u64::from(N));
+    for i in 0..N {
+        let end = base + ms(u64::from(i)) + MRAI;
+        assert_eq!(t.next_release(), Some(end), "hold {i}");
+        assert_eq!(t.take_ready(end), vec![nth(i)], "hold {i}");
+    }
+    assert!(!t.has_pending());
+    assert_eq!(t.visited(), u64::from(N), "one look per hold");
+}
+
+/// A hold cancelled by a withdrawal takes its index entry with it: the loop
+/// has nothing to wake for, and its end releases nothing.
+#[test]
+fn a_cancelled_hold_releases_nothing_and_leaves_no_entry() {
+    let mut t = MraiTracker::<Ipv4Addr>::new();
+    let mut rib = AdjRibOut::new(PeerId::new(PEER), PeerType::External);
+    let n = nth(1);
+    let t0 = Instant::now();
+    assert!(gate(&mut t, &mut rib, n, t0, Fake::Announce));
+    assert!(!gate(
+        &mut t,
+        &mut rib,
+        n,
+        t0 + Duration::from_secs(1),
+        Fake::Announce
+    ));
+    assert!(gate(
+        &mut t,
+        &mut rib,
+        n,
+        t0 + Duration::from_secs(2),
+        Fake::Withdraw
+    ));
+    assert!(!t.has_pending());
+    assert_eq!((t.release_entries(), t.next_release()), (0, None));
+    assert!(t.take_ready(t0 + MRAI).is_empty());
+}
+
+/// Cancelled and held again inside a new interval: the old entry's time
+/// comes first and must not release the new hold early, nor lose it.
+#[test]
+fn a_hold_made_again_is_released_at_its_own_end() {
+    let mut t = MraiTracker::<Ipv4Addr>::new();
+    let mut rib = AdjRibOut::new(PeerId::new(PEER), PeerType::External);
+    let n = nth(2);
+    let t0 = Instant::now();
+    let s = Duration::from_secs;
+    assert!(gate(&mut t, &mut rib, n, t0, Fake::Announce));
+    assert!(
+        !gate(&mut t, &mut rib, n, t0 + s(1), Fake::Announce),
+        "held to 30 s"
+    );
+    assert!(gate(&mut t, &mut rib, n, t0 + s(2), Fake::Withdraw));
+    assert!(
+        gate(&mut t, &mut rib, n, t0 + s(3), Fake::Announce),
+        "after a withdrawal"
+    );
+    assert!(
+        !gate(&mut t, &mut rib, n, t0 + s(4), Fake::Announce),
+        "held to 33 s"
+    );
+    assert!(t.take_ready(t0 + MRAI).is_empty(), "not at the old end");
+    assert!(t.is_pending(PEER, &n));
+    assert_eq!(t.next_release(), Some(t0 + s(3) + MRAI));
+    assert_eq!(t.take_ready(t0 + s(3) + MRAI), vec![n]);
+    assert_eq!((t.release_entries(), t.next_release()), (0, None));
+}
+
+/// Withdraw, announce again and change, `cycles` times inside one interval:
+/// each cycle cancels the hold and makes a new one, with a later end. Returns
+/// the index entries and the holds after the cycles, after the cancelled
+/// holds' ends have passed, and after the live hold's release.
+fn cycle_one_destination(cycles: u64) -> [(usize, usize); 3] {
+    let mut t = MraiTracker::<Ipv4Addr>::new();
+    let mut rib = AdjRibOut::new(PeerId::new(PEER), PeerType::External);
+    let n = nth(3);
+    let t0 = Instant::now();
+    let ms = Duration::from_millis;
+    assert!(gate(&mut t, &mut rib, n, t0, Fake::Announce));
+    let mut last = t0;
+    for i in 1..=cycles {
+        last = t0 + ms(i * 10);
+        assert!(gate(&mut t, &mut rib, n, last, Fake::Withdraw));
+        assert!(
+            gate(&mut t, &mut rib, n, last, Fake::Announce),
+            "after a withdrawal"
+        );
+        assert!(!gate(&mut t, &mut rib, n, last, Fake::Announce), "held");
+    }
+    let counts = |t: &MraiTracker<Ipv4Addr>| (t.release_entries(), t.pending_count());
+    let after_cycles = counts(&t);
+    assert!(
+        t.take_ready(last + MRAI - ms(1)).is_empty(),
+        "nothing due yet"
+    );
+    let after_old_ends = counts(&t);
+    assert_eq!(
+        t.take_ready(last + MRAI),
+        vec![n],
+        "the live hold, at its end"
+    );
+    [after_cycles, after_old_ends, counts(&t)]
+}
+
+/// The index keeps one entry for a destination cancelled and held again over
+/// and over, the live hold's, not one per cycle (PR #576 review: 1,000
+/// cycles left 1,000 entries, and moving each to the live hold's end at its
+/// own time kept them all).
+#[test]
+fn a_destination_held_again_and_again_keeps_one_index_entry() {
+    for cycles in [1, 10, 1_000] {
+        assert_eq!(
+            cycle_one_destination(cycles),
+            [(1, 1), (1, 1), (0, 0)],
+            "{cycles} cycles"
+        );
+    }
+}
+
+/// Negative control: with cancelled holds left in the index, the entries
+/// grow with the cycles while one destination is held.
+#[test]
+fn control_a_leaking_index_is_caught() {
+    let _on = crate::daemon::mutants::activate(crate::daemon::mutants::Mutant::MraiIndexLeaks);
+    for cycles in [10_u64, 1_000] {
+        let [after_cycles, ..] = cycle_one_destination(cycles);
+        assert_eq!(
+            after_cycles,
+            (usize::try_from(cycles).unwrap(), 1),
+            "{cycles} cycles"
+        );
+    }
+}
+
+/// One thing that happens to the tracker in [`the_index_never_outgrows_the_holds`].
+#[derive(Debug, Clone, Copy)]
+enum Event {
+    /// A route to destination `n` is selected for peer `p`.
+    Announce(u32, usize),
+    /// Destination `n` is withdrawn toward peer `p`.
+    Withdraw(u32, usize),
+    /// The event loop releases what is due.
+    Release,
+    /// Peer `p` goes away.
+    RemovePeer(usize),
+}
+
+fn event() -> impl proptest::strategy::Strategy<Value = Event> {
+    use proptest::prelude::*;
+    prop_oneof![
+        4 => (0..4_u32, 0..2_usize).prop_map(|(n, p)| Event::Announce(n, p)),
+        2 => (0..4_u32, 0..2_usize).prop_map(|(n, p)| Event::Withdraw(n, p)),
+        2 => Just(Event::Release),
+        1 => (0..2_usize).prop_map(Event::RemovePeer),
+    ]
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
+
+    /// After any sequence of announcements, withdrawals, releases and peers
+    /// going away, at any spacing inside and across the interval, the index
+    /// has exactly one entry per held destination: never more (the leak), and
+    /// never fewer (a hold that would never be released). Once every
+    /// interval has run out, a release empties both.
+    #[test]
+    fn the_index_never_outgrows_the_holds(
+        steps in proptest::collection::vec((0..12_000_u64, event()), 1..200),
+    ) {
+        const PEERS: [IpAddr; 2] = [PEER, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3))];
+        let mut t = MraiTracker::<Ipv4Addr>::new();
+        let mut ribs: Vec<_> = PEERS
+            .iter()
+            .map(|p| AdjRibOut::new(PeerId::new(*p), PeerType::External))
+            .collect();
+        let intervals = [MRAI, Duration::from_secs(5)];
+        let mut now = Instant::now();
+        for (gap, event) in steps {
+            now += Duration::from_millis(gap);
+            match event {
+                Event::Announce(n, p) => {
+                    let _ = t.gate(PEERS[p], intervals[p], nth(n), now, &mut ribs[p], |_| Fake::Announce);
+                }
+                Event::Withdraw(n, p) => {
+                    let _ = t.gate(PEERS[p], intervals[p], nth(n), now, &mut ribs[p], |_| Fake::Withdraw);
+                }
+                Event::Release => {
+                    let _ = t.take_ready(now);
+                }
+                Event::RemovePeer(p) => drop(t.remove_peer(PEERS[p])),
+            }
+            proptest::prop_assert_eq!(t.release_entries(), t.pending_count(), "after {:?}", event);
+            proptest::prop_assert_eq!(t.next_release().is_some(), t.pending_count() > 0);
+        }
+        let _ = t.take_ready(now + MRAI);
+        proptest::prop_assert_eq!((t.release_entries(), t.pending_count()), (0, 0));
+    }
 }

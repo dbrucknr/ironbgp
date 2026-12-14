@@ -1,7 +1,6 @@
 // daemon/route.rs — Route processing: import/export, propagation, MRAI, process_update.
 #[allow(clippy::wildcard_imports)]
 use super::*;
-use crate::outbound::{DecisionKind, OutboundDecision};
 use ironbgp_types::IpAddress;
 
 impl DaemonState {
@@ -518,6 +517,7 @@ impl DaemonState {
         // incremental propagation is suppressed the same way the initial
         // dump is — nothing is written to AdjRibOut until the gate opens.
         let v4_deferred = self.selection_deferral.v4_deferred();
+        let release_before = self.next_mrai_release();
         for peer_ip in established_peers {
             let peer_type = self
                 .rib
@@ -538,12 +538,15 @@ impl DaemonState {
             let confederation_members = &self.rib.confederation_members;
             let loc_rib = &self.rib.loc_rib;
             let next_hop_treatment = self.rib.next_hop_treatment_v4(&peer_ip);
-            // RFC 4271 §9.2.1.1: MRAI is applied to eBGP peers only (option
-            // (b) of the iBGP SHOULD), per destination. The gate wraps the
-            // Adj-RIB-Out diff so a held-back announcement is rolled back out
-            // of the Adj-RIB-Out (see `MraiTracker::gate`).
-            let mut mrai = (peer_type == PeerType::External).then_some(&mut self.mrai);
-            let now = Instant::now();
+            // RFC 4271 §9.2.1.1: MRAI is applied per destination, with the
+            // peer's interval (none unless the peer sets one, ADR-091). The gate wraps the Adj-RIB-Out diff so a
+            // held-back announcement is rolled back out of the Adj-RIB-Out
+            // (see `MraiTracker::gate`).
+            let interval =
+                mrai::effective_interval(self.advertisement_intervals.get(&peer_ip).copied());
+            let held_before = self.mrai.held();
+            let mut mrai = (!interval.is_zero()).then_some(&mut self.mrai);
+            let now = MraiInstant::now();
             let decisions: Vec<PrefixDecision> = nlris
                 .iter()
                 .map(|&nlri| {
@@ -564,11 +567,14 @@ impl DaemonState {
                         )
                     };
                     match mrai.as_deref_mut() {
-                        Some(mrai) => mrai.gate(peer_ip, nlri, now, adj_rib_out, propagate),
+                        Some(mrai) => {
+                            mrai.gate(peer_ip, interval, nlri, now, adj_rib_out, propagate)
+                        }
                         None => propagate(adj_rib_out),
                     }
                 })
                 .collect();
+            crate::metrics::on_mrai_held(peer_ip, self.mrai.held() - held_before);
             // Accumulate into the coalescing buffer; flush_pending() will drain
             // all peers at once when the event channel goes quiet.
             self.pending_decisions
@@ -576,6 +582,7 @@ impl DaemonState {
                 .or_default()
                 .extend(decisions);
         }
+        self.wake_for_earlier_release(release_before);
         // Sync advertised counts after all propagation is complete.
         let peers: Vec<IpAddr> = self.adj_ribs_out.keys().copied().collect();
         for peer_ip in peers {
@@ -590,15 +597,16 @@ impl DaemonState {
     /// Re-propagates destinations held back by MRAI whose interval has now
     /// elapsed, for both address families.
     ///
-    /// Called every MRAI/2 by the event loop, which must call `flush_pending`
+    /// Called by the event loop at [`next_mrai_release`](Self::next_mrai_release),
+    /// which must call `flush_pending`
     /// afterwards (propagation only buffers). Because a held-back announcement
-    /// never reached the peer's Adj-RIB-Out (see [`MraiTracker::gate`]), the
+    /// never reached the peer's Adj-RIB-Out (see [`MraiTracker::gate`](super::mrai::MraiTracker::gate)), the
     /// re-propagation diffs the current best route against what the peer
     /// actually holds and so yields the announcement — RFC 4271 §9.2.1.1: "the
     /// last route selected SHALL be advertised at the end of
     /// MinRouteAdvertisementIntervalTimer".
     pub(crate) fn flush_mrai_pending(&mut self) {
-        let now = Instant::now();
+        let now = MraiInstant::now();
         let ready = self.mrai.take_ready(now);
         if !ready.is_empty() {
             self.propagate_to_all_peers(&ready);
@@ -609,12 +617,44 @@ impl DaemonState {
         }
     }
 
-    /// Returns `true` if any eBGP peer has destinations held back by MRAI, in
+    /// Sets `peer`'s `advertisement_interval`, as its configuration would:
+    /// for tests of the rate-limited path, which since ADR-091's decision no
+    /// peer takes by default.
+    #[cfg(test)]
+    pub(crate) fn set_advertisement_interval(&mut self, peer: IpAddr, secs: u16) {
+        self.advertisement_intervals.insert(peer, secs);
+    }
+
+    /// Returns `true` if any peer has destinations held back by MRAI, in
     /// either address family.
-    ///
-    /// Used by the event loop to decide whether to run `flush_mrai_pending`.
+    #[cfg(test)]
     pub(crate) fn has_mrai_pending(&self) -> bool {
         self.mrai.has_pending() || self.mrai_v6.has_pending()
+    }
+
+    /// Wakes the event loop if a hold made since `before` (the
+    /// [`next_mrai_release`](Self::next_mrai_release) then) moved the next
+    /// release sooner: the loop may be asleep until the old moment, or with
+    /// no MRAI wake-up at all.
+    fn wake_for_earlier_release(&self, before: Option<MraiInstant>) {
+        #[cfg(test)]
+        if super::mutants::active(super::mutants::Mutant::MraiLoopNotWoken) {
+            return;
+        }
+        let after = self.next_mrai_release();
+        if after.is_some_and(|a| before.is_none_or(|b| a < b)) {
+            self.mrai_wake.notify_one();
+        }
+    }
+
+    /// When the event loop should next release held-back destinations: no
+    /// later than the end of the first interval to end, in either family.
+    /// `None` while nothing is held.
+    pub(crate) fn next_mrai_release(&self) -> Option<MraiInstant> {
+        match (self.mrai.next_release(), self.mrai_v6.next_release()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// Reports `affected` to every `WatchRoutes` subscriber
@@ -643,6 +683,7 @@ impl DaemonState {
         let local_as = self.rib.local_as;
         let public_as = self.rib.confederation_id.unwrap_or(local_as);
         let v6_deferred = self.selection_deferral.v6_deferred();
+        let release_before = self.next_mrai_release();
         for peer_ip in established_peers {
             let peer_type = self
                 .rib
@@ -664,10 +705,13 @@ impl DaemonState {
             let next_hop_treatment = self.rib.next_hop_treatment_v6(&peer_ip);
             let local_ipv6 = self.rib.own_next_hop_v6(&peer_ip);
             // RFC 4271 §9.2.1.1 is per destination, not per address family,
-            // and RFC 4760 does not exempt MP_REACH_NLRI: same eBGP gate as
-            // `propagate_to_all_peers`.
-            let mut mrai = (peer_type == PeerType::External).then_some(&mut self.mrai_v6);
-            let now = Instant::now();
+            // and RFC 4760 does not exempt MP_REACH_NLRI: same gate, and the
+            // same interval, as `propagate_to_all_peers`.
+            let interval =
+                mrai::effective_interval(self.advertisement_intervals.get(&peer_ip).copied());
+            let held_before = self.mrai_v6.held();
+            let mut mrai = (!interval.is_zero()).then_some(&mut self.mrai_v6);
+            let now = MraiInstant::now();
             let decisions: Vec<PrefixDecisionV6> = nlris
                 .iter()
                 .map(|&nlri| {
@@ -688,16 +732,20 @@ impl DaemonState {
                         )
                     };
                     match mrai.as_deref_mut() {
-                        Some(mrai) => mrai.gate(peer_ip, nlri, now, adj_rib_out_v6, propagate),
+                        Some(mrai) => {
+                            mrai.gate(peer_ip, interval, nlri, now, adj_rib_out_v6, propagate)
+                        }
                         None => propagate(adj_rib_out_v6),
                     }
                 })
                 .collect();
+            crate::metrics::on_mrai_held(peer_ip, self.mrai_v6.held() - held_before);
             self.pending_decisions_v6
                 .entry(peer_ip)
                 .or_default()
                 .extend(decisions);
         }
+        self.wake_for_earlier_release(release_before);
         // Sync advertised counts after all v6 propagation is complete. Needed
         // here too (not just in `propagate_to_all_peers`): `sync_advertised`
         // reads both `adj_ribs_out` and `adj_ribs_out_v6`, but a caller may
@@ -812,185 +860,6 @@ fn buffer_decisions<D>(buffers: &mut HashMap<IpAddr, Vec<D>>, peer_ip: IpAddr, d
     }
 }
 
-/// RFC 4271 §9.2.1.1 MinRouteAdvertisementIntervalTimer state for one address
-/// family, kept per eBGP peer and per destination.
-///
-/// > "Two UPDATE messages sent by a BGP speaker to a peer that advertise
-/// > feasible routes and/or withdrawal of unfeasible routes to some common
-/// > set of destinations MUST be separated by at least
-/// > MinRouteAdvertisementIntervalTimer. [...] If new routes are selected
-/// > multiple times while awaiting the expiration of
-/// > MinRouteAdvertisementIntervalTimer, the last route selected SHALL be
-/// > advertised at the end of MinRouteAdvertisementIntervalTimer."
-///
-/// Withdrawals are deliberately **not** held back (the RFC 1771 §9.2.3.1
-/// behaviour, which RFC 4271 dropped). Delaying a withdrawal keeps a
-/// blackholed path alive at the peer; see `crates/ironbgpd/RFC.md` §9.2.1.1.
-pub(crate) struct MraiTracker<A: IpAddress> {
-    /// When each destination was last announced to each peer.
-    last_sent: HashMap<IpAddr, ironbgp_rib::growing::GrowingMap<Nlri<A>, Instant>>,
-    /// Destinations whose announcement is being held back. A set, so several
-    /// selections inside one interval collapse to one release.
-    pending: HashMap<IpAddr, HashSet<Nlri<A>>>,
-}
-
-impl<A: IpAddress> MraiTracker<A> {
-    pub(crate) fn new() -> Self {
-        Self {
-            last_sent: HashMap::new(),
-            pending: HashMap::new(),
-        }
-    }
-
-    /// Runs `propagate` (one destination's Adj-RIB-Out diff for `peer`) under
-    /// the MRAI gate.
-    ///
-    /// An announcement inside the interval is held back: the Adj-RIB-Out is
-    /// restored to the route the peer actually has, the destination is marked
-    /// pending, and `NoChange` is returned. Restoring is what makes the later
-    /// release work: [`take_ready`](Self::take_ready) re-propagates the
-    /// destination, and the diff against the restored entry yields the
-    /// announcement. Committing the held-back route instead would make that
-    /// diff `NoChange` and strand the peer on a stale path.
-    ///
-    /// A withdrawal is passed through immediately and cancels any pending
-    /// announcement for the destination.
-    pub(crate) fn gate<D: OutboundDecision>(
-        &mut self,
-        peer: IpAddr,
-        nlri: Nlri<A>,
-        now: Instant,
-        adj_rib_out: &mut AdjRibOut<A>,
-        propagate: impl FnOnce(&mut AdjRibOut<A>) -> D,
-    ) -> D {
-        // Only a destination inside its interval can be held back, so only
-        // it needs a snapshot of what the peer currently holds.
-        let sent = self
-            .in_window(peer, &nlri, now)
-            .then(|| adj_rib_out.get(&nlri));
-        let decision = propagate(adj_rib_out);
-        match decision.kind() {
-            DecisionKind::Announce => {
-                if let Some(sent) = sent {
-                    match sent {
-                        // eBGP Adj-RIB-Out: `insert` always accepts, and its
-                        // confed-segment strip is idempotent on a stored route.
-                        Some(route) => {
-                            let _ = adj_rib_out.insert(route);
-                        }
-                        None => {
-                            let _ = adj_rib_out.withdraw(&nlri);
-                        }
-                    }
-                    self.pending.entry(peer).or_default().insert(nlri);
-                    D::NO_CHANGE
-                } else {
-                    self.last_sent.entry(peer).or_default().insert(nlri, now);
-                    self.cancel_pending(peer, &nlri);
-                    decision
-                }
-            }
-            DecisionKind::Withdraw => {
-                self.cancel_pending(peer, &nlri);
-                if let Some(m) = self.last_sent.get_mut(&peer) {
-                    m.remove(&nlri);
-                }
-                decision
-            }
-            DecisionKind::NoChange => decision,
-        }
-    }
-
-    /// `true` if `nlri` was announced to `peer` less than [`MRAI`] ago.
-    fn in_window(&self, peer: IpAddr, nlri: &Nlri<A>, now: Instant) -> bool {
-        self.last_sent
-            .get(&peer)
-            .and_then(|m| m.get(nlri))
-            .is_some_and(|t| now.saturating_duration_since(*t) < MRAI)
-    }
-
-    /// Whether an announcement of `nlri` to `peer` is held back, waiting for
-    /// its interval to end.
-    pub(crate) fn is_pending(&self, peer: IpAddr, nlri: &Nlri<A>) -> bool {
-        self.pending.get(&peer).is_some_and(|p| p.contains(nlri))
-    }
-
-    fn cancel_pending(&mut self, peer: IpAddr, nlri: &Nlri<A>) {
-        if let Some(p) = self.pending.get_mut(&peer) {
-            p.remove(nlri);
-        }
-    }
-
-    /// Removes and returns every pending destination whose interval has
-    /// elapsed for its peer, deduplicated across peers.
-    ///
-    /// Readiness is per (peer, destination): a destination announced recently
-    /// stays pending even if other destinations for the same peer are ready.
-    /// A destination still inside its interval for some other peer is safe
-    /// to re-propagate anyway — the gate holds it back again for that peer.
-    pub(crate) fn take_ready(&mut self, now: Instant) -> Vec<Nlri<A>> {
-        let mut ready = HashSet::new();
-        for (peer, pending) in &mut self.pending {
-            let last_sent = self.last_sent.get(peer);
-            pending.retain(|nlri| {
-                let elapsed = last_sent
-                    .and_then(|m| m.get(nlri))
-                    .is_none_or(|t| now.saturating_duration_since(*t) >= MRAI);
-                if elapsed {
-                    ready.insert(*nlri);
-                }
-                !elapsed
-            });
-        }
-        ready.into_iter().collect()
-    }
-
-    /// `true` if any peer has a held-back destination.
-    pub(crate) fn has_pending(&self) -> bool {
-        self.pending.values().any(|s| !s.is_empty())
-    }
-
-    /// Takes all state for `peer` out (session down / peer removed), for the
-    /// caller to free: a stamp for every destination announced to the peer,
-    /// as many as the table, which is freed off the lock
-    /// ([`retire_off_lock`](super::peering::retire_off_lock)).
-    #[must_use = "the peer's stamps, to free off the lock"]
-    pub(crate) fn remove_peer(&mut self, peer: IpAddr) -> impl Sized + use<A> {
-        (self.last_sent.remove(&peer), self.pending.remove(&peer))
-    }
-
-    /// Marks `nlri` as held back for `peer` without going through
-    /// [`gate`](Self::gate).
-    #[cfg(test)]
-    pub(crate) fn defer(&mut self, peer: IpAddr, nlri: Nlri<A>) {
-        self.pending.entry(peer).or_default().insert(nlri);
-    }
-
-    /// Sets the last-sent stamp of `nlri` for `peer`.
-    #[cfg(test)]
-    pub(crate) fn set_last_sent(&mut self, peer: IpAddr, nlri: Nlri<A>, at: Instant) {
-        self.last_sent.entry(peer).or_default().insert(nlri, at);
-    }
-
-    /// Forgets every last-sent stamp, so the next announcement of any
-    /// destination to any peer is outside its interval.
-    #[cfg(test)]
-    pub(crate) fn clear_last_sent(&mut self) {
-        self.last_sent.clear();
-    }
-
-    /// Moves every last-sent stamp for `peer` to `at` — lets tests expire the
-    /// interval without sleeping.
-    #[cfg(test)]
-    pub(crate) fn backdate_peer(&mut self, peer: IpAddr, at: Instant) {
-        if let Some(m) = self.last_sent.get_mut(&peer) {
-            for (_, t) in m.iter_mut() {
-                *t = at;
-            }
-        }
-    }
-}
-
 /// [`withdraw_route`] for every NLRI in `nlris`, recording each effect in `fx`.
 fn withdraw_all<A: IpAddress>(
     peer: PeerId,
@@ -1087,6 +956,8 @@ pub(super) fn process_update(
     books: &mut BlackholeBooks,
     wire: family_gate::WireShape,
 ) -> UpdateResult {
+    // One time for the UPDATE: all its routes are received with it (ADR-084).
+    let received = received_clock::Received::now();
     let mut fx: RibEffects<Ipv4Addr> = RibEffects::default();
     let mut fx_v6: RibEffects<Ipv6Addr> = RibEffects::default();
     let pipeline_v4 = ImportPipeline {
@@ -1655,9 +1526,13 @@ pub(super) fn process_update(
             }
         }
 
-        let mut builder =
-            RouteBuilder::with_shared_as_path(nlri, origin, Arc::clone(&shared_as_path))
-                .peer_type(peer_type);
+        let mut builder = RouteBuilder::received_with_shared_as_path(
+            nlri,
+            origin,
+            Arc::clone(&shared_as_path),
+            received.stamp(),
+        )
+        .peer_type(peer_type);
         if let Some(id) = peer_bgp_id {
             builder = builder.peer_bgp_id(id);
         }
@@ -1749,9 +1624,13 @@ pub(super) fn process_update(
                 continue;
             }
         }
-        let mut builder =
-            RouteBuilder::with_shared_as_path(nlri, origin, Arc::clone(&shared_as_path))
-                .peer_type(peer_type);
+        let mut builder = RouteBuilder::received_with_shared_as_path(
+            nlri,
+            origin,
+            Arc::clone(&shared_as_path),
+            received.stamp(),
+        )
+        .peer_type(peer_type);
         if let Some(id) = peer_bgp_id {
             builder = builder.peer_bgp_id(id);
         }
@@ -1879,4 +1758,71 @@ pub(super) fn handle_update(
         &mut BlackholeBooks::default(),
         wire,
     )
+}
+
+/// The time an UPDATE's routes are received: Unix seconds, as
+/// `Route::received_at` holds them, read once per UPDATE. A test can set its
+/// own clock on its thread (`received_clock::set`, test builds only).
+pub(crate) mod received_clock {
+    /// A test's clock.
+    #[cfg(test)]
+    pub(crate) type Clock = std::sync::Arc<dyn Fn() -> u32 + Send + Sync>;
+
+    fn system() -> u32 {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        u32::try_from(secs).unwrap_or(u32::MAX)
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        static TEST_CLOCK: std::cell::RefCell<Option<Clock>> = const { std::cell::RefCell::new(None) };
+    }
+
+    fn read() -> u32 {
+        #[cfg(test)]
+        if let Some(clock) = TEST_CLOCK.with(|c| c.borrow().clone()) {
+            return clock();
+        }
+        system()
+    }
+
+    /// One UPDATE's time of receipt.
+    pub(crate) struct Received(u32);
+
+    impl Received {
+        /// The clock, read now.
+        pub(crate) fn now() -> Self {
+            Self(read())
+        }
+
+        /// The time for one of the UPDATE's routes: the UPDATE's.
+        pub(crate) fn stamp(&self) -> u32 {
+            #[cfg(test)]
+            if super::super::mutants::active(super::super::mutants::Mutant::UpdateStampedPerRoute) {
+                return read();
+            }
+            self.0
+        }
+    }
+
+    /// Uses `clock` on this thread until the guard is dropped.
+    #[cfg(test)]
+    pub(crate) fn set(clock: Clock) -> Guard {
+        TEST_CLOCK.with(|c| *c.borrow_mut() = Some(clock));
+        Guard
+    }
+
+    /// See [`set`].
+    #[cfg(test)]
+    pub(crate) struct Guard;
+
+    #[cfg(test)]
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TEST_CLOCK.with(|c| *c.borrow_mut() = None);
+        }
+    }
 }
