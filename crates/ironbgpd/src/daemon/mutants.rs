@@ -232,6 +232,10 @@ pub(crate) enum Mutant {
     /// Originated routes are not interned (ADR-025): each keeps its own
     /// attribute set (counted-cost).
     OriginationNotInterned,
+    /// The packer builds and encodes the path attributes of every route it
+    /// groups, even one with the same attributes as the route grouped before
+    /// it, as before #509 (counted-cost).
+    EncodeEveryRoute,
     /// The pump sets a session's outbound gauges by name after every turn,
     /// as before #509: eight series looked up, and the peer's address
     /// formatted, each time.
