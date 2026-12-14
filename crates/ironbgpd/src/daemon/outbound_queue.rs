@@ -211,7 +211,7 @@
 //! The pump that sends this work is in `pump.rs`; walk steps are in `walk.rs`.
 
 use std::collections::VecDeque;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
 use ironbgp_types::{IpAddress, Nlri};
@@ -1426,11 +1426,14 @@ pub(crate) struct PeerQueue {
     /// The session's queue was found closed: the session is over, and what it
     /// was owed has been dropped.
     pub(crate) closed: bool,
+    /// The session's outbound gauges, set after every turn (`pump::publish`).
+    pub(crate) gauges: crate::metrics::OutboundGauges,
 }
 
 impl PeerQueue {
-    pub(crate) fn new(generation: u64, established_at: Instant) -> Self {
+    pub(crate) fn new(generation: u64, established_at: Instant, peer: IpAddr) -> Self {
         Self {
+            gauges: crate::metrics::OutboundGauges::new(peer),
             generation,
             established_at,
             v4: FamilyQueue::default(),
