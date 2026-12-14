@@ -451,6 +451,30 @@ lab-controls *args:
     docker build --target ironbgpd -f tools/ironbgp-e2e/Dockerfile.ironbgpd -t "$tag" .
     cargo run -q -p ironbgp-lab -- controls --speaker-image "$tag" {{args}}
 
+# The route-by-route judge on lab/frr-judge (#287): builds a uniquely tagged
+# ironbgpd image, runs the scenarios, judges every route per family.
+# Usage: just lab-judge --scenario low        (or all, or a,b,c; see --help)
+lab-judge *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tag="ironbgp-lab:$(git rev-parse --short HEAD)$(git diff --quiet HEAD || echo -dirty)-$(date +%s)"
+    docker build --target ironbgpd -f tools/ironbgp-e2e/Dockerfile.ironbgpd -t "$tag" .
+    cargo run -q -p ironbgp-lab -- judge --speaker-image "$tag" {{args}}
+
+# The judge's negative controls: a passing baseline, then each mutant (drop,
+# community, delay, duplicate UPDATEs), each of which must fail its named
+# verdict in both families. Also builds the lab-mutants image the duplicate
+# control needs; that image is never used for anything else.
+lab-judge-controls *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    base="ironbgp-lab:$(git rev-parse --short HEAD)$(git diff --quiet HEAD || echo -dirty)-$(date +%s)"
+    docker build --target ironbgpd -f tools/ironbgp-e2e/Dockerfile.ironbgpd -t "$base" .
+    docker build --target ironbgpd --build-arg CARGO_FEATURES=ironbgpd/lab-mutants \
+        -f tools/ironbgp-e2e/Dockerfile.ironbgpd -t "$base-lab-mutants" .
+    cargo run -q -p ironbgp-lab -- judge-controls --speaker-image "$base" \
+        --mutant-image "$base-lab-mutants" {{args}}
+
 # ── Stress ────────────────────────────────────────────────────────────────────
 
 # Run the full-table stress harness (Stage 1 — no Docker required).
