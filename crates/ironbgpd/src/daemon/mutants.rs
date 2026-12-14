@@ -245,6 +245,10 @@ pub(crate) enum Mutant {
     /// waits for whatever wakes the loop next (up to the 1 s heartbeat), and
     /// a change made in between overtakes it.
     MraiLoopNotWoken,
+    /// A cancelled hold's entry is left in the release index, as in the
+    /// first version of #576 (its review): a destination cancelled and held
+    /// again over and over leaves one entry per cycle.
+    MraiIndexLeaks,
     /// The packer builds and encodes the path attributes of every route it
     /// groups, even one with the same attributes as the route grouped before
     /// it, as before #509 (counted-cost).

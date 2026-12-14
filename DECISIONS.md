@@ -6349,6 +6349,11 @@ provisional `block_latency` target of 5 s. The owner's direction for the issue:
    the held route reaches the session queue at the end of the interval, "the last
    route selected SHALL be advertised at the end", rather than up to 15 s later.
    Stamps are read from tokio's clock, so the timing tests run in virtual time.
+   Holds are indexed by when they end, with exactly one index entry per held
+   destination: an entry goes when its hold is released or cancelled. So a release
+   touches only the holds that are due, and the index cannot outgrow the holds
+   however often a destination is cancelled and held again (both found in review of
+   PR #576; `the_index_never_outgrows_the_holds`, control `MraiIndexLeaks`).
 3. **The default is none, toward eBGP and iBGP alike** (the owner's decision,
    2026-12-14). The reasons:
    - It is what FRR has done since 2015 (`12179ba3` lowered the eBGP default from 30
