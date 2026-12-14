@@ -187,6 +187,11 @@ pub(crate) enum Mutant {
     /// The sweep that keeps a deferred family's pending set within twice the
     /// routes held never runs.
     PendingNotSwept,
+    /// A selection step charges its budget for looking at a family before
+    /// it knows the family has a prefix pending, as before #570: at a budget
+    /// of one, an IPv4 family with nothing pending spends every step, and
+    /// IPv6 is never selected.
+    EmptyFamilyChargesStep,
     /// `reject_invalid_on_export` installs no export term: egress origin
     /// validation is configured but never applied (RFC 8893).
     NoEgressRovTerm,
