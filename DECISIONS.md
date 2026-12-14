@@ -6178,7 +6178,10 @@ every family starts released.
   family's gate, that nothing of a deferred family is selected, programmed or sent, that
   a released family finishes within a bound of steps derived from the budget, and the
   final Loc-RIB, FIB and table sent to a peer; negative control `EmptyFamilyChargesStep`,
-  #570). End to end: `tools/ironbgp-e2e/tests/
+  #570). `daemon/system_model_tests.rs` checks the same rules across the other
+  features (policy, Role, egress validation, replay, MRAI, queue pressure), with
+  `SelectionNotDeferred`, `ForwardingNotHeld` and `EmptyFamilyChargesStep` as
+  controls. End to end: `tools/ironbgp-e2e/tests/
   selection_deferral.rs` and `crates/ironbgpd/tests/gr_restart_gobgp.rs` (GoBGP).
 
 ---
