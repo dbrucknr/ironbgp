@@ -4712,12 +4712,15 @@ kept to justify one protocol claim.
 (RFC 4724 §4.2) relies on two things:
 1. Before End-of-RIB, we send the complete current set. Anything we did not refresh is then
    removed (§4.2).
-2. If End-of-RIB never comes, its stale timer removes the retained routes. That timer is
-   mandatory (RFC 8538 §4.1).
+2. If End-of-RIB never comes, its stale timer removes the retained routes. RFC 8538 §4.1
+   requires an implementation to support that timer, but it "MAY provide the option to
+   disable the timer", so a given router may not run one.
 
-This process already guarantees both without the store. ADR-062 holds End-of-RIB until the
-controller's `CompleteReplay`, and never sends it otherwise. The stale timer belongs to the
-peer. The store proves something else: what the *previous* process had originated. The peer
+This process guarantees the first without the store: ADR-062 holds End-of-RIB until the
+controller's `CompleteReplay`, and never sends it otherwise. The second belongs to the peer,
+and nothing on our side can guarantee it. Option 2 therefore depends on a deployment check:
+the receiving router must run a finite stale timer (the gate already in
+`PRODUCTION_READINESS.md`). The store proves something else: what the *previous* process had originated. The peer
 already holds exactly that set. So the store establishes a fact that nothing downstream
 depends on.
 
@@ -4745,7 +4748,8 @@ contract, not build it into its recovery mechanism.
      never completes its replay.
    - The controller's statement that its replay was complete and from durable storage (a
      `CompleteReplay` flag) can be an additional condition, not the foundation.
-   - The configuration documents both points.
+   - The configuration documents both points, and that the setting is safe only where the
+     receiving router's stale timer is enabled and finite (verified per deployment).
 3. **Keep the store.** This is the current state. It is listed for completeness, and is not
    recommended for the reasons above.
 
@@ -4761,6 +4765,8 @@ contract, not build it into its recovery mechanism.
   release by timeout; End-of-RIB never sent without `CompleteReplay`.
 - A negative control that sends End-of-RIB on timeout.
 - The XRd restart scenario run with SIGKILL, showing that no block is lifted at the router.
+- Verify the target router's stale timer is enabled and finite, and record the value with the
+  deployment (`PRODUCTION_READINESS.md`).
 
 ---
 
