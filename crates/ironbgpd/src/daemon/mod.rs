@@ -175,6 +175,8 @@ mod lock_hold_survey_tests;
 // An event batch's flush pumps for one budget (#107, ADR-071).
 #[cfg(test)]
 mod flush_budget_tests;
+#[cfg(test)]
+mod outbound_gauge_cost_tests;
 // Every hold of the state lock, by kind, at table scale (#107); ignored.
 #[cfg(test)]
 mod hold_envelope_tests;
@@ -208,6 +210,9 @@ mod gr_consecutive_restart_tests;
 // Issue #546: the restarting speaker defers selection, not only export.
 #[cfg(test)]
 mod deferred_selection_tests;
+// Every feature at once, both families, against an independent model.
+#[cfg(test)]
+mod system_model_tests;
 // Issue #171: nothing from a session the daemon is ending changes state.
 #[cfg(test)]
 mod closing_session_tests;
@@ -232,6 +237,9 @@ mod retire_on_establish_tests;
 // Issue #237: sessions held until the controller has replayed.
 #[cfg(test)]
 mod replay_tests;
+// Issue #569: F = 1 after a crash by configuration, given at the replay.
+#[cfg(test)]
+mod replay_forwarding_tests;
 // Issue #501: a store this start did not believe is confirmed once every
 // peer has been told F = 0.
 #[cfg(test)]

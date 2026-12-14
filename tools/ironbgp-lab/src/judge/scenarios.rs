@@ -284,14 +284,63 @@ fn large(f: Family, i: usize) -> Net {
 }
 
 fn sizes(ctx: &Ctx<'_>, cap: usize) -> (usize, usize) {
-    let n4 = ctx.opts.routes.min(cap).max(1);
-    let n6 = ctx
-        .opts
-        .routes_v6
-        .unwrap_or((n4 / 4).max(1))
-        .min(cap)
-        .max(1);
+    sizes_for(ctx.opts.routes, ctx.opts.routes_v6, cap)
+}
+
+fn sizes_for(routes: usize, routes_v6: Option<usize>, cap: usize) -> (usize, usize) {
+    let n4 = routes.min(cap).max(1);
+    let n6 = routes_v6.unwrap_or((n4 / 4).max(1)).min(cap).max(1);
     (n4, n6)
+}
+
+/// Load prefixes per family: `large` numbers /32s in 100.64.0.0/10 and
+/// /64s in 2001:db8:4000::/34.
+const POOL: [(Family, usize); 2] = [(Family::Ipv4, 1 << 22), (Family::Ipv6, 1 << 30)];
+
+/// Load prefixes the `load` scenario uses for a table of `n`: the table and
+/// the new prefixes of its three bursts (`load`: `n + k * b + j` for burst
+/// `k` < 3 and `j` < `b`).
+fn load_needs(n: usize) -> usize {
+    n + 3 * (n / 50).clamp(1, n)
+}
+
+/// Rejects, before anything is deployed, sizes a scenario's prefix pool
+/// cannot hold.
+///
+/// # Errors
+///
+/// Which family's pool is too small, and the largest table it holds.
+pub fn check_sizes(
+    scenario: Scenario,
+    routes: usize,
+    routes_v6: Option<usize>,
+) -> Result<(), String> {
+    if scenario != Scenario::Load {
+        return Ok(());
+    }
+    let (n4, n6) = sizes_for(routes, routes_v6, usize::MAX);
+    for ((f, pool), n) in POOL.into_iter().zip([n4, n6]) {
+        if load_needs(n) > pool {
+            // load_needs grows with n: the largest n that fits, by bisection.
+            let (mut lo, mut hi) = (0, pool);
+            while lo < hi {
+                let mid = lo + (hi - lo).div_ceil(2);
+                if load_needs(mid) <= pool {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            let max = lo;
+            return Err(format!(
+                "load: {n} {} routes and their bursts need {} prefixes; the pool holds {pool}, \
+                 so at most {max} routes",
+                f.name(),
+                load_needs(n)
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Bulk announcement of `n4` and `n6` load prefixes, alternating families
@@ -691,6 +740,17 @@ async fn reconnect(ctx: &mut Ctx<'_>) -> Result<(), String> {
 async fn flap(ctx: &mut Ctx<'_>) -> Result<(), String> {
     let (n4, n6) = sizes(ctx, 5000);
     bulk(ctx, n4, n6).await?;
+    // One withdrawal per family, each alone, more than the withdrawal limit
+    // before the reset: the reset would hide one lost on the wire from every
+    // end state, so only the latency verdict can catch it (the
+    // drop-withdrawals control loses exactly these two). The pause first
+    // lets the table go out, so each is an UPDATE of its own.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    for (f, n) in [(Family::Ipv4, n4), (Family::Ipv6, n6)] {
+        ctx.step("withdraw-before-flap", vec![Req::Withdraw(large(f, n - 1))])
+            .await?;
+    }
+    tokio::time::sleep(Duration::from_secs_f64(ctx.opts.withdraw_limit + 3.0)).await;
     let mut rng = Rng::new(ctx.opts.seed);
     soak(ctx, &mut rng, n4, n6, 3.0, "before-flap").await?;
     ctx.flap_session("flap").await?;
@@ -751,6 +811,28 @@ async fn policy(ctx: &mut Ctx<'_>, accept_again: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pool holds 2^22 IPv4 /32s; the table and the new prefixes of its
+    /// three bursts (2% each) must fit: n + 3 * (n / 50) <= 4,194,304 gives
+    /// n <= 3,956,893 (worked by hand: 3,956,893 + 3 * 79,137 = 4,194,304).
+    #[test]
+    fn load_sizes_past_the_pool_are_rejected_before_deployment() {
+        assert!(check_sizes(Scenario::Load, 3_956_893, None).is_ok());
+        let e = check_sizes(Scenario::Load, 3_956_894, None).unwrap_err();
+        assert!(e.contains("at most 3956893"), "{e}");
+        // The size the review found aborting mid-run.
+        assert!(check_sizes(Scenario::Load, 4_194_304, None).is_err());
+        assert!(check_sizes(Scenario::Load, 2_900_000, None).is_ok());
+        // IPv6 has its own pool, and its own option.
+        assert!(check_sizes(Scenario::Load, 1000, Some(1 << 30)).is_err());
+        // Other scenarios cap their own sizes.
+        assert!(check_sizes(Scenario::Flap, 4_194_304, None).is_ok());
+        // At the largest accepted size, the last burst prefix still exists
+        // (`Net::nth` asserts it does).
+        let n = 3_956_893;
+        let b = n / 50;
+        let _ = large(Family::Ipv4, n + 2 * b + (b - 1));
+    }
 
     #[test]
     fn pools_stay_in_their_ranges_and_out_of_the_refused_ones() {

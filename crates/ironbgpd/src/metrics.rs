@@ -363,8 +363,9 @@ pub fn on_watch_lagged(stream: &'static str) {
     metrics::counter!("ironbgpd_watch_lagged_total", "stream" => stream).increment(1);
 }
 
-/// What `peer`'s session is still owed in `afi`: `pending` prefixes, the
-/// oldest of them marked `oldest_seconds` ago.
+/// [`OutboundGauges::set_pending`] by name, as before #509: for the negative
+/// control of the gauges' counted-cost test (`Mutant::OutboundGaugesByName`).
+#[cfg(test)]
 #[allow(clippy::cast_precision_loss)]
 pub fn set_outbound_pending(peer: IpAddr, afi: &'static str, pending: usize, oldest_seconds: f64) {
     let p = peer.to_string();
@@ -374,9 +375,8 @@ pub fn set_outbound_pending(peer: IpAddr, afi: &'static str, pending: usize, old
         .set(oldest_seconds);
 }
 
-/// Where `peer`'s session's pass over the `afi` table is (#281): `walked`
-/// prefixes visited, about `remaining` left (the table's size now, less what
-/// was visited). Both 0 while no pass is under way.
+/// [`OutboundGauges::set_walk`] by name, as [`set_outbound_pending`].
+#[cfg(test)]
 #[allow(clippy::cast_precision_loss)]
 pub fn set_outbound_walk(peer: IpAddr, afi: &'static str, walked: usize, remaining: usize) {
     let p = peer.to_string();
@@ -386,11 +386,68 @@ pub fn set_outbound_walk(peer: IpAddr, afi: &'static str, walked: usize, remaini
         .set(remaining as f64);
 }
 
-/// `peer`'s session owes nothing: it has ended, or has just begun.
-pub fn clear_outbound(peer: IpAddr) {
-    for afi in ["ipv4", "ipv6"] {
-        set_outbound_pending(peer, afi, 0, 0.0);
-        set_outbound_walk(peer, afi, 0, 0);
+/// One session's outbound gauges, as handles made when the session starts.
+///
+/// The pump publishes them after every turn it gives the session, many times
+/// a second during a load. By name, each publish formatted the peer's address
+/// and looked up eight series in the recorder's registry: about 4 % of the
+/// daemon's instructions for a 1M-route origination to one peer (#509).
+/// Through a handle, a set is one atomic store.
+pub struct OutboundGauges {
+    /// Per family, IPv4 then IPv6.
+    pending: [metrics::Gauge; 2],
+    oldest: [metrics::Gauge; 2],
+    walked: [metrics::Gauge; 2],
+    remaining: [metrics::Gauge; 2],
+}
+
+impl std::fmt::Debug for OutboundGauges {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutboundGauges").finish_non_exhaustive()
+    }
+}
+
+impl OutboundGauges {
+    /// The handles of `peer`'s outbound series, which the recorder installed
+    /// now keeps.
+    pub fn new(peer: IpAddr) -> Self {
+        let p = peer.to_string();
+        let each = |name: &'static str| {
+            ["ipv4", "ipv6"].map(|afi| metrics::gauge!(name, "peer" => p.clone(), "afi" => afi))
+        };
+        Self {
+            pending: each("ironbgpd_bgp_outbound_pending_prefixes"),
+            oldest: each("ironbgpd_bgp_outbound_oldest_pending_seconds"),
+            walked: each("ironbgpd_bgp_outbound_walk_prefixes_walked"),
+            remaining: each("ironbgpd_bgp_outbound_walk_prefixes_remaining"),
+        }
+    }
+
+    /// What the session is still owed in IPv4 (IPv6 if `v6`): `pending`
+    /// prefixes, the oldest of them marked `oldest_seconds` ago.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn set_pending(&self, v6: bool, pending: usize, oldest_seconds: f64) {
+        let i = usize::from(v6);
+        self.pending[i].set(pending as f64);
+        self.oldest[i].set(oldest_seconds);
+    }
+
+    /// Where the session's pass over the IPv4 (IPv6 if `v6`) table is
+    /// (#281): `walked` prefixes visited, about `remaining` left (the table's
+    /// size now, less what was visited). Both 0 while no pass is under way.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn set_walk(&self, v6: bool, walked: usize, remaining: usize) {
+        let i = usize::from(v6);
+        self.walked[i].set(walked as f64);
+        self.remaining[i].set(remaining as f64);
+    }
+
+    /// The session owes nothing: it has ended, or has just begun.
+    pub fn clear(&self) {
+        for v6 in [false, true] {
+            self.set_pending(v6, 0, 0.0);
+            self.set_walk(v6, 0, 0);
+        }
     }
 }
 

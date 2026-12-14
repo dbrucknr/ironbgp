@@ -4768,6 +4768,30 @@ contract, not build it into its recovery mechanism.
 - Verify the target router's stale timer is enabled and finite, and record the value with the
   deployment (`PRODUCTION_READINESS.md`).
 
+**Option 2 as built (#569 part 1, 2026-12-14).** `forwarding_state_after_crash = "replay"`; `true`
+still means `"store"`, which is unchanged until it is removed.
+- **F = 1 only when `CompleteReplay` released the replay hold**, before any session started
+  (`StartupGate::replay`, `Released(Controller)`). Held sessions are spawned with F = 0 and
+  given their first OPEN's capabilities just before they start (`SessionCommand::SetCapabilities`,
+  applied only while Idle and never Established); a peer added, or a dead session task replaced,
+  after the release is spawned with them. So F = 1 is never sent before the replay is complete.
+- **A release by the timeout gives F = 0 for the life of the process**, a peer added later
+  included: the sessions started before the replay was known to be complete (#569, "A release by
+  timeout gives F = 0"). End-of-RIB is unchanged: ADR-062 withholds it on every session until
+  `CompleteReplay`, whatever F was (ADR-062's rationale: with F clear, withholding it "changes
+  nothing" for the router's stale routes, removed at the OPEN).
+- Refused at load, like the store mode, unless `replay_timeout > 0` and below the Restart Time,
+  `graceful_restart_time > 0`, `fib_install = false` and `shutdown_mode = "retain"`. It keeps no
+  store, and removes one a `"store"` start left.
+- The `CompleteReplay` "durable storage" flag (option 2, third point) is not built: an
+  additional condition, not the foundation, and no controller sends it yet.
+
+Done of the list above: the three tests (`tests/forwarding_state_after_crash_replay.rs`, against
+the binary with SIGKILL; `daemon::replay_forwarding_tests`), and the negative control that sends
+End-of-RIB at the timeout (`Mutant::EndOfRibAtTimeout`, and the same change made by hand against
+the binary; both caught). Still to do: the XRd scenario, the router's stale timer, then removing
+the store.
+
 ---
 
 ## ADR-075 — A stop gives its peers until just before the deadline to end their side, and a `withdraw` stop that cannot confirm one exits 3
@@ -5651,6 +5675,10 @@ RFC 8212 changes §9.1.3 (above); none changes §3.2 or §9.2's resend and MRAI 
   reference counts, and an entry in the interning table, about 150 bytes a route against
   129. Exported tables are rarely like that: routes from one UPDATE share their
   attributes and arrive in the same second.
+- A set keeps `received_at`, so routes alike in every attribute but received in different
+  seconds keep different sets. An `OriginateRoutes` batch is stamped once, with the time
+  it is handled, so that one batch keeps one set however long it takes to parse (#571's
+  flake: a 10,000-route batch parsed across a second boundary held two).
 - `insert` hashes the set once and looks it up; `get` copies the set's fields. Both are
   constant time. Measured at 2.9M originated routes and one FRR peer (#506): steady RSS
   1,126 → 834 MiB, the Adj-RIB-Out 356 → 68 MiB in a heap profile, a second peer 380 →
@@ -6122,7 +6150,11 @@ after at least as many additions, so its cost per prefix added is bounded. The r
 never collects the effects of the whole table. Time: one hold
 selects at most 4096 prefixes and stops after 2 ms (checked every 64 prefixes), so a
 full table is selected in many short holds, with UPDATEs, timers and management calls
-served between them. Deferral adds no work while disabled (`selection_deferral_time = 0`):
+served between them. The budget counts prefixes selected, not families looked at: a
+family with nothing pending, or already released, costs nothing, so at any budget of at
+least one each hold selects a pending prefix of either family or ends the selection (#570:
+a scan of an empty IPv4 set used to spend a one-prefix budget, and IPv6 was never
+selected; the production budget hid it). Deferral adds no work while disabled (`selection_deferral_time = 0`):
 every family starts released.
 
 ### Options considered
@@ -6145,7 +6177,15 @@ every family starts released.
   controls through the mutants `SelectionNotDeferred`, `ForwardingNotHeld` and
   `SelectionInOneHold`; a peer lost, a withdrawal and a second restart during deferral;
   a full-table release in bounded holds; and a property test against a model of
-  selection over the final Adj-RIBs-In). End to end: `tools/ironbgp-e2e/tests/
+  RFC 4724 §4.1 for both families, mixed and with one family empty, with per-family
+  release, withdrawals and peer loss at step budgets of one to four, which checks each
+  family's gate, that nothing of a deferred family is selected, programmed or sent, that
+  a released family finishes within a bound of steps derived from the budget, and the
+  final Loc-RIB, FIB and table sent to a peer; negative control `EmptyFamilyChargesStep`,
+  #570). `daemon/system_model_tests.rs` checks the same rules across the other
+  features (policy, Role, egress validation, replay, MRAI, queue pressure), with
+  `SelectionNotDeferred`, `ForwardingNotHeld` and `EmptyFamilyChargesStep` as
+  controls. End to end: `tools/ironbgp-e2e/tests/
   selection_deferral.rs` and `crates/ironbgpd/tests/gr_restart_gobgp.rs` (GoBGP).
 
 ---

@@ -85,7 +85,31 @@ impl DaemonState {
         if let Some(role) = resolved_role {
             rib.peer_roles.insert(peer.address, role);
         }
+        self.refresh_confederation_members();
         true
+    }
+
+    /// Recomputes [`RibSnapshot::confederation_members`] from the configured
+    /// peers. When the set changed, every peer's exports are judged again
+    /// (RFC 9234 §5): a route whose OTC names a member just added is
+    /// withdrawn from the external peers that hold it, and one whose OTC
+    /// names a member no longer configured may be sent. Rare: only adding or
+    /// removing a member peer with a new Member-AS Number changes the set.
+    fn refresh_confederation_members(&mut self) {
+        let members: std::collections::BTreeSet<u32> = self
+            .peer_config_types
+            .iter()
+            .filter(|(_, peer_type)| **peer_type == PeerType::ConfedMember)
+            .filter_map(|(peer_ip, _)| self.rib.peer_remote_as.get(peer_ip).copied())
+            .collect();
+        if members != self.rib.confederation_members {
+            tracing::info!(
+                members = ?members,
+                "confederation Member-AS Numbers changed: re-evaluating exports (RFC 9234 §5)"
+            );
+            self.rib_mut().confederation_members = members;
+            self.reevaluate_all_exports();
+        }
     }
 
     /// Records that `peer_ip`'s session task has died while the peer stays
@@ -177,6 +201,7 @@ impl DaemonState {
         rib.originated_next_hop.remove(&peer_ip);
         rib.peer_roles.remove(&peer_ip);
         rib.negotiated_roles.remove(&peer_ip);
+        self.refresh_confederation_members();
         // RFC 4724 §4.1: a permanently-removed peer can no longer block
         // release — unlike ordinary disconnect-with-reconnect-expected
         // (`on_terminated`), this peer has left the configured set entirely.
@@ -928,7 +953,7 @@ pub(super) async fn run_command_processor<H, F, P>(
             biased;
             () = replay::replay_deadline(replay_deadline_at), if replay_deadline_at.is_some() => {
                 replay_deadline_at = None;
-                replay::expire_replay_timeout(&state, &stop_senders).await;
+                replay::expire_replay_timeout(&state, &stop_senders, &cfg).await;
                 continue;
             }
             cmd = cmd_rx.recv(), if !closed => {
@@ -991,7 +1016,7 @@ pub(super) async fn run_command_processor<H, F, P>(
             }
 
             DaemonCommand::CompleteReplay(reply) => {
-                let outcome = replay::complete_replay(&state, &stop_senders).await;
+                let outcome = replay::complete_replay(&state, &stop_senders, &cfg).await;
                 if outcome == ReplayOutcome::Released {
                     replay_deadline_at = None;
                 }
@@ -1007,7 +1032,7 @@ pub(super) async fn run_command_processor<H, F, P>(
                 // still skip the add — the operator must wait for the Retired
                 // event to clear all per-peer state before re-adding.  A warning
                 // is logged so operators can diagnose a "silent drop" scenario.
-                let (history, held) = {
+                let (history, held, replay) = {
                     let s = state.read().await;
                     if s.adj_ribs_in.contains_key(&peer.address) {
                         if s.pending_removal.contains(&peer.address) {
@@ -1029,6 +1054,7 @@ pub(super) async fn run_command_processor<H, F, P>(
                     (
                         s.established_peers.history(peer.address),
                         s.startup_gate.is_holding(),
+                        s.startup_gate.replay(),
                     )
                 };
 
@@ -1039,7 +1065,7 @@ pub(super) async fn run_command_processor<H, F, P>(
                     None => None,
                 };
 
-                let (session_cfg, reconnect) = peer_session(&peer, &cfg, history);
+                let (session_cfg, reconnect) = peer_session(&peer, &cfg, history, replay);
 
                 // Before the peer can appear in incoming_senders (below).
                 if let Some(auth) = &session_cfg.tcp_md5 {
@@ -1206,7 +1232,12 @@ pub(super) async fn dead_session_replacement(
     if s.pending_removal.contains(&peer) || stop_senders.lock().unwrap().contains_key(&peer) {
         return None;
     }
-    let (session, reconnect) = peer_session(peer_cfg, cfg, s.established_peers.history(peer));
+    let (session, reconnect) = peer_session(
+        peer_cfg,
+        cfg,
+        s.established_peers.history(peer),
+        s.startup_gate.replay(),
+    );
     Some(Replacement { session, reconnect })
 }
 

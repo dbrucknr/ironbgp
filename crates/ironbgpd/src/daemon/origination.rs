@@ -31,7 +31,9 @@ impl DaemonState {
             // track, report and advertise the one canonical spelling, which
             // is also what the RIB stores.
             route.nlri = route.nlri.masked();
-            route.rare = self.originated_attrs.intern(route.rare.take());
+            if !not_interned() {
+                route.rare = self.originated_attrs.intern(route.rare.take());
+            }
             let nlri = route.nlri;
             self.rib_mut().originated_routes.insert(nlri);
             self.rib_insert_v4(PeerId::from(LOCAL_ORIGIN_PEER), route);
@@ -156,6 +158,15 @@ impl DaemonState {
             self.rib.originated_routes_v6.len(),
         );
     }
+}
+
+/// `Mutant::OriginationNotInterned` (test builds only): IPv4 originations
+/// keep their own attribute sets.
+fn not_interned() -> bool {
+    #[cfg(test)]
+    return super::mutants::active(super::mutants::Mutant::OriginationNotInterned);
+    #[cfg(not(test))]
+    false
 }
 
 #[cfg(test)]

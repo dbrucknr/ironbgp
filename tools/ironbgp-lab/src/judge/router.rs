@@ -124,6 +124,38 @@ impl Router {
             .map(|_| ())
     }
 
+    /// Shuts the speaker's neighbour down at the router (the lost-session
+    /// negative control).
+    ///
+    /// # Errors
+    ///
+    /// When the router refuses or cannot be asked.
+    pub async fn shutdown_neighbor(&self) -> Result<(), String> {
+        match self.kind {
+            Kind::Frr => docker_exec(
+                &self.container,
+                &[
+                    "vtysh",
+                    "-c",
+                    "configure terminal",
+                    "-c",
+                    "router bgp 64497",
+                    "-c",
+                    &format!("neighbor {SPEAKER_V4} shutdown"),
+                ],
+                Duration::from_secs(30),
+            )
+            .await
+            .map(|_| ()),
+            Kind::Xrd => {
+                self.configure(&format!(
+                    "router bgp 64497\n neighbor {SPEAKER_V4}\n  shutdown\n !\n!\n"
+                ))
+                .await
+            }
+        }
+    }
+
     /// Reads the router's tables. FRR: `show bgp ... json`. XRd: the BMP
     /// stream so far, folded (`bmp.rs`).
     ///

@@ -101,6 +101,16 @@ impl Recorder {
     }
 }
 
+async fn lose_session(ctx: &mut Ctx<'_>) -> Result<(), String> {
+    ctx.driver.note(
+        "lost-session",
+        "lab mutant: neighbor shutdown at the router, undeclared",
+    )?;
+    ctx.router.shutdown_neighbor().await?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    Ok(())
+}
+
 /// Runs `program args` with stdout to `path`.
 async fn run_to_file(
     program: &str,
@@ -135,6 +145,7 @@ async fn run_to_file(
 /// Before anything is deployed: the run directory or images.
 #[allow(clippy::too_many_lines)]
 pub async fn one(opts: &Opts, tag: &str) -> Result<(Report, PathBuf), String> {
+    super::scenarios::check_sizes(opts.scenario, opts.routes, opts.routes_v6)?;
     MED_TO_EBGP.store(opts.med_to_ebgp, std::sync::atomic::Ordering::Relaxed);
     let topology = opts.lab_dir.join("topology.clab.yml");
     if !topology.is_file() {
@@ -179,11 +190,8 @@ pub async fn one(opts: &Opts, tag: &str) -> Result<(Report, PathBuf), String> {
     if let Some(image) = &opts.router_image {
         env.push(("IRONBGP_LAB_ROUTER_IMAGE".to_owned(), image.clone()));
     }
-    if let Some(Mutant::DuplicateUpdates(n)) = opts.mutant {
-        env.push((
-            "IRONBGP_LAB_SPEAKER_ENV_MUTANT".to_owned(),
-            format!("duplicate-updates:{n}"),
-        ));
+    if let Some(spec) = opts.mutant.and_then(Mutant::daemon_spec) {
+        env.push(("IRONBGP_LAB_SPEAKER_ENV_MUTANT".to_owned(), spec));
     }
     let repo = opts.repo.display().to_string();
     let facts = json!({
@@ -464,6 +472,12 @@ async fn drive_and_judge(opts: &Opts, lab: &Lab, dir: &mut RunDir, rec: &mut Rec
     let drove = match drove {
         Ok(()) => ctx.driver.flush_late().await,
         e => e,
+    };
+    // The lost-session control: the session goes down for good, and the
+    // scenario's session count does not know.
+    let drove = match (drove, opts.mutant) {
+        (Ok(()), Some(Mutant::LostSession(_))) => lose_session(&mut ctx).await,
+        (d, _) => d,
     };
     let rpcs = dir.write_json("driver-rpcs.json", &ctx.driver.rpcs);
     let mutated = dir.write_json("driver-mutations.json", &ctx.driver.mutated);

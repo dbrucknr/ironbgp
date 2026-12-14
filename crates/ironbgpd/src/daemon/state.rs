@@ -451,6 +451,15 @@ impl DaemonState {
         };
 
         let peer_remote_as = peers.iter().map(|p| (p.address, p.remote_as)).collect();
+        // RFC 9234 §5: the Member-AS Numbers of the configured member peers,
+        // the same rule as `peer_config_types` (see `refresh_confederation_members`).
+        let confederation_members = peers
+            .iter()
+            .filter(|p| {
+                config_peer_type(local_as, p.remote_as, confed_member(p)) == PeerType::ConfedMember
+            })
+            .map(|p| p.remote_as)
+            .collect();
 
         let shutdown_messages: HashMap<IpAddr, ShutdownMessage> = peers
             .iter()
@@ -509,6 +518,7 @@ impl DaemonState {
             rr_clients,
             cluster_id,
             confederation_id,
+            confederation_members,
             peer_bgp_ids: HashMap::new(),
             eor_received: HashSet::new(),
             eor_received_v6: HashSet::new(),

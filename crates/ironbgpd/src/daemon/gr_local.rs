@@ -7,6 +7,7 @@
 use std::collections::HashSet;
 use std::net::IpAddr;
 
+pub(crate) use crate::config::CrashForwarding;
 pub(crate) use crate::planned_restart::PreviousStop;
 
 /// RFC 4724 §3: the Restart State ("R") bit.
@@ -112,23 +113,71 @@ impl LocalRestartBits {
 /// in all other cases." ADR-027.
 ///
 /// Or, ADR-073: the operator allowed it after any restart
-/// (`forwarding_state_after_crash`, with the same conditions) **and** this
-/// start read the originated-route store intact before any session, so the
-/// forwarding state of the routes the previous process originated "has
-/// indeed been preserved" (§4.1): this process holds it, marked stale, until
-/// the controller's replay replaces it.
+/// (`forwarding_state_after_crash = "store"`, with the same conditions)
+/// **and** this start read the originated-route store intact before any
+/// session, so the forwarding state of the routes the previous process
+/// originated "has indeed been preserved" (§4.1): this process holds it,
+/// marked stale, until the controller's replay replaces it.
+///
+/// Or, ADR-073's amendment (option 2): the operator allowed it after any
+/// restart by configuration alone (`forwarding_state_after_crash =
+/// "replay"`, §4.1 "Unless allowed via configuration", with the same
+/// conditions) **and** the controller's `CompleteReplay` released the replay
+/// hold before any session started. Then each session's initial update is
+/// the whole replayed set, and its End-of-RIB follows it (ADR-062), so a
+/// peer's End-of-RIB sweep (§4.2) removes exactly what the controller did not
+/// replay. A hold the timeout released gives F = 0: sessions then start
+/// before the replay is known to be complete.
 pub(super) fn first_open_forwarding(
     after_restart: bool,
     previous: PreviousStop,
-    after_crash: bool,
+    after_crash: CrashForwarding,
     store: StoreRead,
+    replay: Replay,
 ) -> ForwardingState {
     let planned = after_restart && previous == PreviousStop::Planned;
-    let preserved = after_crash && store == StoreRead::Intact;
-    if planned || preserved {
+    let preserved = after_crash == CrashForwarding::Store && store == StoreRead::Intact;
+    let configured = after_crash == CrashForwarding::Replay;
+    #[cfg(test)]
+    let configured =
+        configured || super::mutants::active(super::mutants::Mutant::ClaimWithoutSetting);
+    let replayed = configured && replay == Replay::CompletedBeforeSessions;
+    if planned || preserved || replayed {
         ForwardingState::Preserved
     } else {
         ForwardingState::NotPreserved
+    }
+}
+
+/// The F bit of each OPEN before the first Established session with a peer,
+/// for each way the replay hold can end: decided once at startup by
+/// [`first_open_forwarding`], and picked for each session as it is spawned or
+/// started (`StartupGate::replay`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct FirstOpenForwarding {
+    /// Until `CompleteReplay` has released the hold, and for good if the
+    /// timeout released it instead.
+    pub(super) otherwise: ForwardingState,
+    /// Once `CompleteReplay` has released the hold before any session.
+    pub(super) replayed: ForwardingState,
+}
+
+impl FirstOpenForwarding {
+    pub(super) fn for_replay(self, replay: Replay) -> ForwardingState {
+        match replay {
+            Replay::CompletedBeforeSessions => self.replayed,
+            Replay::NotCompletedBeforeSessions => self.otherwise,
+        }
+    }
+}
+
+/// The same F bit however the hold ends.
+impl From<ForwardingState> for FirstOpenForwarding {
+    fn from(f: ForwardingState) -> Self {
+        Self {
+            otherwise: f,
+            replayed: f,
+        }
     }
 }
 
@@ -139,6 +188,16 @@ pub(crate) enum StoreRead {
     Intact,
     /// Missing, damaged, unreadable, or not looked at (the setting is off).
     NotIntact,
+}
+
+/// How the replay hold (`replay_timeout`) ended, as far as a session about to
+/// be started can tell (ADR-073's amendment).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Replay {
+    /// `CompleteReplay` released the hold: no session had started before it.
+    CompletedBeforeSessions,
+    /// Still holding, released by the timeout, or no hold at all.
+    NotCompletedBeforeSessions,
 }
 
 /// The peers this process has had an Established session with.
@@ -221,41 +280,103 @@ mod tests {
             (false, Unknown, ForwardingState::NotPreserved),
         ] {
             assert_eq!(
-                first_open_forwarding(allowed, previous, false, StoreRead::NotIntact),
+                first_open_forwarding(
+                    allowed,
+                    previous,
+                    CrashForwarding::Off,
+                    StoreRead::NotIntact,
+                    Replay::NotCompletedBeforeSessions
+                ),
                 expected,
                 "allowed = {allowed}, previous = {previous:?}"
             );
         }
     }
 
-    /// ADR-073, every combination: F needs a setting **and** its evidence,
-    /// the planned-restart record for one, the store read intact for the
-    /// other. A store read intact with the crash setting off is not
-    /// evidence the operator asked for, and the setting without the store
-    /// is a claim without a basis (RFC 4724 §4.1).
+    /// ADR-073 and its amendment, every combination: F needs a setting
+    /// **and** its condition. The planned-restart record for one; for the
+    /// crash setting, the store read intact in `"store"` mode, and
+    /// `CompleteReplay` before any session in `"replay"` mode. A store read
+    /// intact is no ground in `"replay"` mode, nor a replay in `"store"` mode,
+    /// and with the setting off neither is (RFC 4724 §4.1: "Unless allowed
+    /// via configuration, the "Forwarding State" bit ... can be set only if
+    /// the forwarding state has indeed been preserved").
     #[test]
-    fn first_open_forwarding_after_a_crash_needs_the_setting_and_an_intact_store() {
+    fn first_open_forwarding_after_a_crash_needs_the_setting_and_its_condition() {
         use PreviousStop::{Planned, Unknown};
+        let modes = [
+            CrashForwarding::Off,
+            CrashForwarding::Store,
+            CrashForwarding::Replay,
+        ];
+        let replays = [
+            Replay::CompletedBeforeSessions,
+            Replay::NotCompletedBeforeSessions,
+        ];
+        let mut preserved = 0;
         for after_restart in [true, false] {
             for previous in [Planned, Unknown] {
-                for after_crash in [true, false] {
+                for after_crash in modes {
                     for store in [StoreRead::Intact, StoreRead::NotIntact] {
-                        // The rule, stated independently of the function.
-                        let by_record = after_restart && matches!(previous, Planned);
-                        let by_store = after_crash && matches!(store, StoreRead::Intact);
-                        let expected = if by_record || by_store {
-                            ForwardingState::Preserved
-                        } else {
-                            ForwardingState::NotPreserved
-                        };
-                        assert_eq!(
-                            first_open_forwarding(after_restart, previous, after_crash, store),
-                            expected,
-                            "{after_restart} {previous:?} {after_crash} {store:?}"
-                        );
+                        for replay in replays {
+                            // The rule, stated independently of the function.
+                            let by_record = after_restart && matches!(previous, Planned);
+                            let by_store = matches!(after_crash, CrashForwarding::Store)
+                                && matches!(store, StoreRead::Intact);
+                            let by_replay = matches!(after_crash, CrashForwarding::Replay)
+                                && matches!(replay, Replay::CompletedBeforeSessions);
+                            let expected = if by_record || by_store || by_replay {
+                                preserved += 1;
+                                ForwardingState::Preserved
+                            } else {
+                                ForwardingState::NotPreserved
+                            };
+                            assert_eq!(
+                                first_open_forwarding(
+                                    after_restart,
+                                    previous,
+                                    after_crash,
+                                    store,
+                                    replay
+                                ),
+                                expected,
+                                "{after_restart} {previous:?} {after_crash:?} {store:?} {replay:?}"
+                            );
+                        }
                     }
                 }
             }
+        }
+        // 48 cases: 12 by the record alone (one of four record cases, times
+        // 12), plus, of the 36 others, 6 by the store and 6 by the replay.
+        assert_eq!(preserved, 24);
+    }
+
+    /// The `"replay"` mode on its own: a hold released by the timeout, or
+    /// not yet released, gives F = 0, whatever the store says.
+    #[test]
+    fn replay_mode_claims_only_after_complete_replay_before_the_sessions() {
+        for store in [StoreRead::Intact, StoreRead::NotIntact] {
+            assert_eq!(
+                first_open_forwarding(
+                    false,
+                    PreviousStop::Unknown,
+                    CrashForwarding::Replay,
+                    store,
+                    Replay::NotCompletedBeforeSessions
+                ),
+                ForwardingState::NotPreserved
+            );
+            assert_eq!(
+                first_open_forwarding(
+                    false,
+                    PreviousStop::Unknown,
+                    CrashForwarding::Replay,
+                    store,
+                    Replay::CompletedBeforeSessions
+                ),
+                ForwardingState::Preserved
+            );
         }
     }
 

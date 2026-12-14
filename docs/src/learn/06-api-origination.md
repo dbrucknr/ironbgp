@@ -88,7 +88,7 @@ Read `originate_routes_unbounded` top to bottom. It does, in order:
    different next hop refuses the whole batch with `FAILED_PRECONDITION`
    ([ADR-018](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-018--originated-routes-ebgp-next-hop-rewriting-stays-the-default-preservation-is-explicit)).
 3. **Write the originated-route store, if it is on** (`journal.write`). Only
-   with `forwarding_state_after_crash`; see "Persistence" below.
+   with `forwarding_state_after_crash = "store"`; see "Persistence" below.
 4. **Apply in bounded holds of the state lock** (`batch::apply_in_holds`,
    [ADR-064](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-064--a-management-batch-is-applied-in-bounded-holds-in-request-order-and-is-not-atomic)).
    Each hold calls `DaemonState::originate_routes`, which inserts into the
@@ -96,7 +96,7 @@ Read `originate_routes_unbounded` top to bottom. It does, in order:
    after `HOLD_PREFIXES` (4,096) entries or `HOLD_TIME` (2 ms), both in
    [`crates/ironbgpd/src/daemon/outbound_queue.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/daemon/outbound_queue.rs),
    so a single urgent block sent meanwhile waits for one hold, not the batch.
-   With `forwarding_state_after_crash` on, every entry is first written to the
+   With `forwarding_state_after_crash = "store"`, every entry is first written to the
    originated-route store, and each hold applies only entries that a finished
    flush already covers (`batch::apply_journalled`). One flush covers every
    write made before it began, so a batch makes a few flushes, not one per hold
@@ -205,8 +205,10 @@ So, from
    does not: `fn first_open_forwarding` in
    [`crates/ironbgpd/src/daemon/gr_local.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/daemon/gr_local.rs)
    returns `NotPreserved` unless `forwarding_state_after_restart` is on and
-   the previous stop was planned, or `forwarding_state_after_crash` is on and
-   the originated-route store was read intact. With the F bit clear, RFC 4724
+   the previous stop was planned, or `forwarding_state_after_crash` is
+   `"store"` and the originated-route store was read intact, or it is
+   `"replay"` and `CompleteReplay` released the replay hold before any
+   session. With the F bit clear, RFC 4724
    §4.2 has the router delete every stale route as soon as the session is
    back, End-of-RIB or not, so unreplayed blocks are lifted. See
    [chapter 7](07-restart.md).
@@ -269,7 +271,7 @@ Graceful Restart, the Forwarding State bit and shutdown modes.
 
 ### Persistence, briefly
 
-With `forwarding_state_after_crash` on, every accepted origination is written
+With `forwarding_state_after_crash = "store"`, every accepted origination is written
 and flushed to the originated-route store *before* it is applied
 ([`crates/ironbgpd/src/originated_store.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/originated_store.rs),
 [ADR-073](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-073--opt-in-forwarding-state-bit-after-a-crash-on-the-evidence-of-a-durable-originated-route-store)).

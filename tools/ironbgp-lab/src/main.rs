@@ -284,25 +284,56 @@ async fn judge(a: &JudgeArgs, names: &[String], mutant: Option<&str>) -> ExitCod
 /// mutant, which must fail on its named verdict, in each family, having run
 /// (a missing verdict does not count), with nothing but judge verdicts
 /// failing (a failed observer would fail the verdict on its own).
+#[allow(clippy::too_many_lines)]
 async fn judge_controls(a: &JudgeArgs, mutant_image: &str, scenario: &str) -> ExitCode {
     use ironbgp_lab::judge::driver::Mutant;
+    use ironbgp_lab::judge::scenarios::Scenario;
     let run = async {
         let s = scenarios(&[scenario.to_owned()])?;
         let [s] = s[..] else {
             return Err("--scenario: one".to_owned());
         };
-        let cases: Vec<(&str, Option<Mutant>)> = vec![
-            ("baseline", None),
-            ("drop", Some(Mutant::Drop(3))),
-            ("community", Some(Mutant::Community(3))),
-            ("delay", Some(Mutant::Delay(4))),
-            ("duplicate", Some(Mutant::DuplicateUpdates(2))),
+        // The withdrawal control runs under `flap`, whose first withdrawals
+        // come well before the reset; it must also leave the end-state
+        // verdicts passing, or the reset did not hide anything and the
+        // control shows less than it claims.
+        let hidden: &[&str] = &["judge.rib.set", "judge.wire.set", "judge.last_intent"];
+        let ended: &[&str] = &[
+            "judge.rib.set.ipv4",
+            "judge.rib.set.ipv6",
+            "judge.wire.set.ipv4",
+            "judge.wire.set.ipv6",
+            "judge.latency.ipv4",
+            "judge.latency.ipv6",
+        ];
+        let cases: Vec<(&str, Option<Mutant>, Scenario, &[&str])> = vec![
+            ("baseline", None, s, &[]),
+            ("drop", Some(Mutant::Drop(3)), s, &[]),
+            ("community", Some(Mutant::Community(3)), s, &[]),
+            ("delay", Some(Mutant::Delay(4)), s, &[]),
+            ("duplicate", Some(Mutant::DuplicateUpdates(2)), s, &[]),
+            ("flap-baseline", None, Scenario::Flap, &[]),
+            (
+                "withdrawal-lost-before-reset",
+                Some(Mutant::DropWithdrawals(2)),
+                Scenario::Flap,
+                hidden,
+            ),
+            // The table empties (the export policy rejects), then the session
+            // is lost: every end state still matches, so only the close can
+            // show it. All end-state verdicts must pass.
+            (
+                "session-lost-after-empty",
+                Some(Mutant::LostSession(1)),
+                Scenario::PolicyReject,
+                ended,
+            ),
         ];
         let mut table = Vec::new();
         let mut ok = true;
-        for (name, m) in cases {
+        for (name, m, s, must_pass) in cases {
             let mut opts = judge_opts(a, s, m)?;
-            if matches!(m, Some(Mutant::DuplicateUpdates(_))) {
+            if m.and_then(Mutant::daemon_spec).is_some() {
                 opts.speaker_image = mutant_image.to_owned();
             }
             let (report, dir) = ironbgp_lab::judge::run::one(&opts, &format!("-{name}")).await?;
@@ -316,14 +347,48 @@ async fn judge_controls(a: &JudgeArgs, mutant_image: &str, scenario: &str) -> Ex
                     );
                 }
                 Some(m) => {
-                    for fam in ["ipv4", "ipv6"] {
-                        let id: &'static str =
-                            Box::leak(format!("{}.{fam}", m.must_fail()).into_boxed_str());
+                    let fams: &[&str] = if m.per_family() {
+                        &["ipv4", "ipv6"]
+                    } else {
+                        &[""]
+                    };
+                    for fam in fams {
+                        let id: &'static str = Box::leak(
+                            if fam.is_empty() {
+                                m.must_fail().to_owned()
+                            } else {
+                                format!("{}.{fam}", m.must_fail())
+                            }
+                            .into_boxed_str(),
+                        );
                         let j = ironbgp_lab::judge::run::control_case(
                             id,
                             report.passed,
                             &report.failures,
                         );
+                        let j = j.and_then(|()| {
+                            let failed: Vec<String> = must_pass
+                                .iter()
+                                .map(|v| {
+                                    if fam.is_empty() {
+                                        (*v).to_owned()
+                                    } else {
+                                        format!("{v}.{fam}")
+                                    }
+                                })
+                                .filter(|v| {
+                                    report
+                                        .failures
+                                        .iter()
+                                        .any(|f| f.assertion() == Some(v.as_str()))
+                                })
+                                .collect();
+                            if failed.is_empty() {
+                                Ok(())
+                            } else {
+                                Err(format!("{} failed too", failed.join(", ")))
+                            }
+                        });
                         ok &= j.is_ok();
                         verdicts.push(format!(
                             "{id}: {}",

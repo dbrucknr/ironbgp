@@ -37,10 +37,25 @@ pub enum Mutant {
     /// with `IRONBGP_LAB_MUTANT=duplicate-updates:N`, sends every Nth UPDATE
     /// twice: `judge.churn.<family>`. The driver sends what it records.
     DuplicateUpdates(u64),
+    /// Not the driver's either: the `lab-mutants` ironbgpd, run with
+    /// `IRONBGP_LAB_MUTANT=drop-withdrawals:K`, sends a KEEPALIVE in place
+    /// of each of its first K withdrawal-only UPDATEs. Run under `flap`,
+    /// whose first withdrawals come more than the withdrawal limit before
+    /// the reset that hides them from every end state:
+    /// `judge.latency.<family>`.
+    DropWithdrawals(u64),
+    /// Not the driver's: once the scenario is done, the lab shuts the
+    /// session down at the router (`neighbor shutdown`, so it stays down)
+    /// without the scenario declaring a reset. Under `policy-reject` the
+    /// expected table is empty, so every end state still matches; only the
+    /// close of the last session shows it: `judge.sessions` (one per run,
+    /// not per family). `lost-session:1`.
+    LostSession(u64),
 }
 
 impl Mutant {
-    /// Parses `drop:N`, `community:N`, `delay:N`, `duplicate-updates:N`.
+    /// Parses `drop:N`, `community:N`, `delay:N`, `duplicate-updates:N`,
+    /// `drop-withdrawals:K`.
     ///
     /// # Errors
     ///
@@ -58,6 +73,8 @@ impl Mutant {
             "community" => Mutant::Community(n),
             "delay" => Mutant::Delay(n),
             "duplicate-updates" => Mutant::DuplicateUpdates(n),
+            "drop-withdrawals" => Mutant::DropWithdrawals(n),
+            "lost-session" => Mutant::LostSession(n),
             _ => return Err(format!("mutant {s:?}: unknown kind")),
         })
     }
@@ -68,8 +85,26 @@ impl Mutant {
         match self {
             Mutant::Drop(_) => "judge.rib.set",
             Mutant::Community(_) => "judge.rib.attrs",
-            Mutant::Delay(_) => "judge.latency",
+            Mutant::Delay(_) | Mutant::DropWithdrawals(_) => "judge.latency",
             Mutant::DuplicateUpdates(_) => "judge.churn",
+            Mutant::LostSession(_) => "judge.sessions",
+        }
+    }
+
+    /// Whether `must_fail` is judged per family (`.ipv4`, `.ipv6`).
+    #[must_use]
+    pub fn per_family(self) -> bool {
+        !matches!(self, Mutant::LostSession(_))
+    }
+
+    /// The daemon's `IRONBGP_LAB_MUTANT` value, for a mutant that lives in
+    /// ironbgpd (and needs the `lab-mutants` image); `None` for the driver's.
+    #[must_use]
+    pub fn daemon_spec(self) -> Option<String> {
+        match self {
+            Mutant::DuplicateUpdates(n) => Some(format!("duplicate-updates:{n}")),
+            Mutant::DropWithdrawals(k) => Some(format!("drop-withdrawals:{k}")),
+            _ => None,
         }
     }
 }
@@ -212,7 +247,7 @@ impl Driver {
             ledger: std::io::BufWriter::new(file),
             entries: Vec::new(),
             rpcs: Vec::new(),
-            mutant: mutant.filter(|m| !matches!(m, Mutant::DuplicateUpdates(_))),
+            mutant: mutant.filter(|m| m.daemon_spec().is_none()),
             counters: HashMap::new(),
             ordinals: HashMap::new(),
             late: Vec::new(),
@@ -653,6 +688,18 @@ mod tests {
             Mutant::parse("duplicate-updates:2"),
             Ok(Mutant::DuplicateUpdates(2))
         );
+        assert_eq!(
+            Mutant::parse("drop-withdrawals:2"),
+            Ok(Mutant::DropWithdrawals(2))
+        );
+        assert_eq!(
+            Mutant::DropWithdrawals(2).daemon_spec().as_deref(),
+            Some("drop-withdrawals:2")
+        );
+        assert_eq!(Mutant::Drop(3).daemon_spec(), None);
+        assert_eq!(Mutant::parse("lost-session:1"), Ok(Mutant::LostSession(1)));
+        assert!(!Mutant::LostSession(1).per_family());
+        assert_eq!(Mutant::LostSession(1).daemon_spec(), None);
         assert!(Mutant::parse("drop:0").is_err());
         assert!(Mutant::parse("drop").is_err());
         assert!(Mutant::parse("teleport:2").is_err());

@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc bb39ab4b2b11255f30c50b393f64943038bca780d1b803c9c3b6c357a2216411 # shrinks to events = [Timer, Announce { peer: 0, p: 4, v: 0 }, Announce { peer: 0, p: 4, v: 1 }], step = 1
+cc 6117a2d3121edec09a37fd90196681baf1f63784b762541b3db34a7d98140b96 # shrinks to events = [Announce { fam: V6, peer: 0, p: 0, v: 0 }], step = 1

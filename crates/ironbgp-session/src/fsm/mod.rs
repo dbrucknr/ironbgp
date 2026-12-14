@@ -550,6 +550,18 @@ impl Fsm {
         self.reconnect_capabilities = Some(caps);
     }
 
+    /// Replace the capabilities sent until the session has first been
+    /// Established. Only while Idle and never Established, so that no OPEN
+    /// already sent, nor its negotiation, is affected: `false`, and nothing
+    /// changes, otherwise.
+    pub(crate) fn set_first_capabilities(&mut self, caps: Vec<Capability>) -> bool {
+        if self.state != State::Idle || self.has_been_established {
+            return false;
+        }
+        self.config.capabilities = caps;
+        true
+    }
+
     /// The capability set of the current OPEN, or of the next one before it is
     /// sent. [`SessionConfig::capabilities`](crate::transport::SessionConfig)
     /// is only where it starts.
