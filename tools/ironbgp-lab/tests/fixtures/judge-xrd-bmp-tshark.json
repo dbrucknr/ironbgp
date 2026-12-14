@@ -1,0 +1,2919 @@
+[
+  {
+    "_index": "packets-2001-09-09",
+    "_score": null,
+    "_source": {
+      "layers": {
+        "frame": {
+          "frame.encap_type": "1",
+          "frame.time": "2001-09-09T01:46:43.000000000Z",
+          "frame.time_utc": "2001-09-09T01:46:43.000000000Z",
+          "frame.time_epoch": "2001-09-09T01:46:43.000000000Z",
+          "frame.offset_shift": "0.000000000",
+          "frame.time_relative": "0.000000000",
+          "frame.number": "1",
+          "frame.len": "83",
+          "frame.cap_len": "83",
+          "frame.marked": "0",
+          "frame.ignored": "0",
+          "frame.protocols": "eth:ethertype:ip:tcp:bgp",
+          "frame.encoding": "0"
+        },
+        "eth": {
+          "filtered": "eth"
+        },
+        "ip": {
+          "ip.version": "4",
+          "ip.hdr_len": "20",
+          "ip.dsfield": "0x00",
+          "ip.dsfield_tree": {
+            "ip.dsfield.dscp": "0",
+            "ip.dsfield.ecn": "0"
+          },
+          "ip.len": "69",
+          "ip.id": "0x0000",
+          "ip.flags": "0x02",
+          "ip.flags_tree": {
+            "ip.flags.rb": "0",
+            "ip.flags.df": "1",
+            "ip.flags.mf": "0"
+          },
+          "ip.frag_offset": "0",
+          "ip.ttl": "64",
+          "ip.proto": "6",
+          "ip.checksum": "0x0000",
+          "ip.checksum.status": "2",
+          "ip.src": "198.51.100.2",
+          "ip.addr": [
+            "198.51.100.2",
+            "198.51.100.1"
+          ],
+          "ip.src_host": "198.51.100.2",
+          "ip.host": [
+            "198.51.100.2",
+            "198.51.100.1"
+          ],
+          "ip.dst": "198.51.100.1",
+          "ip.dst_host": "198.51.100.1",
+          "ip.stream": "0"
+        },
+        "tcp": {
+          "tcp.srcport": "40003",
+          "tcp.dstport": "179",
+          "tcp.port": [
+            "40003",
+            "179"
+          ],
+          "tcp.stream": "0",
+          "tcp.stream.pnum": "1",
+          "tcp.completeness": "0",
+          "tcp.completeness_tree": {
+            "tcp.completeness.rst": "0",
+            "tcp.completeness.fin": "0",
+            "tcp.completeness.data": "0",
+            "tcp.completeness.ack": "0",
+            "tcp.completeness.syn-ack": "0",
+            "tcp.completeness.syn": "0",
+            "tcp.completeness.str": "[ Null ]"
+          },
+          "tcp.len": "29",
+          "tcp.seq": "1",
+          "tcp.seq_raw": "1",
+          "tcp.nxtseq": "30",
+          "tcp.ack": "1",
+          "tcp.ack_raw": "1",
+          "tcp.hdr_len": "20",
+          "tcp.flags": "0x0018",
+          "tcp.flags_tree": {
+            "tcp.flags.res": "0",
+            "tcp.flags.ae": "0",
+            "tcp.flags.cwr": "0",
+            "tcp.flags.ece": "0",
+            "tcp.flags.urg": "0",
+            "tcp.flags.ack": "1",
+            "tcp.flags.push": "1",
+            "tcp.flags.reset": "0",
+            "tcp.flags.syn": "0",
+            "tcp.flags.fin": "0",
+            "tcp.flags.str": "·······AP···"
+          },
+          "tcp.window_size_value": "65535",
+          "tcp.window_size": "65535",
+          "tcp.window_size_scalefactor": "-1",
+          "tcp.checksum": "0x0000",
+          "tcp.checksum.status": "2",
+          "tcp.urgent_pointer": "0",
+          "Timestamps": {
+            "tcp.time_relative": "0.000000000",
+            "tcp.time_delta": "0.000000000"
+          },
+          "tcp.stream.client.contiguity_count": "0",
+          "tcp.stream.server.contiguity_count": "1",
+          "tcp.payload": "ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:00:1d:02:00:00:00:06:80:0f:03:00:02:04",
+          "tcp.pdu.size": "29"
+        },
+        "bgp": {
+          "bgp.marker": "ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff",
+          "bgp.length": "29",
+          "bgp.type": "2",
+          "bgp.update.withdrawn_routes.length": "0",
+          "bgp.update.path_attributes.length": "6",
+          "bgp.update.path_attributes": {
+            "bgp.update.path_attribute": {
+              "bgp.update.path_attribute.flags": "0x80",
+              "bgp.update.path_attribute.flags_tree": {
+                "bgp.update.path_attribute.flags.optional": "1",
+                "bgp.update.path_attribute.flags.transitive": "0",
+                "bgp.update.path_attribute.flags.partial": "0",
+                "bgp.update.path_attribute.flags.extended_length": "0",
+                "bgp.update.path_attribute.flags.unused": "0x00"
+              },
+              "bgp.update.path_attribute.type_code": "15",
+              "bgp.update.path_attribute.length": "3",
+              "bgp.update.path_attribute.mp_unreach_nlri.afi": "2",
+              "bgp.update.path_attribute.mp_unreach_nlri.safi": "4",
+              "bgp.update.path_attribute.mp_unreach_nlri": ""
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "_index": "packets-2001-09-09",
+    "_score": null,
+    "_source": {
+      "layers": {
+        "frame": {
+          "frame.encap_type": "1",
+          "frame.time": "2001-09-09T01:46:44.000000000Z",
+          "frame.time_utc": "2001-09-09T01:46:44.000000000Z",
+          "frame.time_epoch": "2001-09-09T01:46:44.000000000Z",
+          "frame.offset_shift": "0.000000000",
+          "frame.time_delta": "1.000000000",
+          "frame.time_delta_displayed": "1.000000000",
+          "frame.time_relative": "1.000000000",
+          "frame.number": "2",
+          "frame.len": "83",
+          "frame.cap_len": "83",
+          "frame.marked": "0",
+          "frame.ignored": "0",
+          "frame.protocols": "eth:ethertype:ip:tcp:bgp",
+          "frame.encoding": "0"
+        },
+        "eth": {
+          "filtered": "eth"
+        },
+        "ip": {
+          "ip.version": "4",
+          "ip.hdr_len": "20",
+          "ip.dsfield": "0x00",
+          "ip.dsfield_tree": {
+            "ip.dsfield.dscp": "0",
+            "ip.dsfield.ecn": "0"
+          },
+          "ip.len": "69",
+          "ip.id": "0x0000",
+          "ip.flags": "0x02",
+          "ip.flags_tree": {
+            "ip.flags.rb": "0",
+            "ip.flags.df": "1",
+            "ip.flags.mf": "0"
+          },
+          "ip.frag_offset": "0",
+          "ip.ttl": "64",
+          "ip.proto": "6",
+          "ip.checksum": "0x0000",
+          "ip.checksum.status": "2",
+          "ip.src": "198.51.100.2",
+          "ip.addr": [
+            "198.51.100.2",
+            "198.51.100.1"
+          ],
+          "ip.src_host": "198.51.100.2",
+          "ip.host": [
+            "198.51.100.2",
+            "198.51.100.1"
+          ],
+          "ip.dst": "198.51.100.1",
+          "ip.dst_host": "198.51.100.1",
+          "ip.stream": "0"
+        },
+        "tcp": {
+          "tcp.srcport": "40003",
+          "tcp.dstport": "179",
+          "tcp.port": [
+            "40003",
+            "179"
+          ],
+          "tcp.stream": "0",
+          "tcp.stream.pnum": "2",
+          "tcp.completeness": "8",
+          "tcp.completeness_tree": {
+            "tcp.completeness.rst": "0",
+            "tcp.completeness.fin": "0",
+            "tcp.completeness.data": "1",
+            "tcp.completeness.ack": "0",
+            "tcp.completeness.syn-ack": "0",
+            "tcp.completeness.syn": "0",
+            "tcp.completeness.str": "··D···"
+          },
+          "tcp.len": "29",
+          "tcp.seq": "30",
+          "tcp.seq_raw": "30",
+          "tcp.nxtseq": "59",
+          "tcp.ack": "1",
+          "tcp.ack_raw": "1",
+          "tcp.hdr_len": "20",
+          "tcp.flags": "0x0018",
+          "tcp.flags_tree": {
+            "tcp.flags.res": "0",
+            "tcp.flags.ae": "0",
+            "tcp.flags.cwr": "0",
+            "tcp.flags.ece": "0",
+            "tcp.flags.urg": "0",
+            "tcp.flags.ack": "1",
+            "tcp.flags.push": "1",
+            "tcp.flags.reset": "0",
+            "tcp.flags.syn": "0",
+            "tcp.flags.fin": "0",
+            "tcp.flags.str": "·······AP···"
+          },
+          "tcp.window_size_value": "65535",
+          "tcp.window_size": "65535",
+          "tcp.window_size_scalefactor": "-1",
+          "tcp.checksum": "0x0000",
+          "tcp.checksum.status": "2",
+          "tcp.urgent_pointer": "0",
+          "Timestamps": {
+            "tcp.time_relative": "1.000000000",
+            "tcp.time_delta": "1.000000000"
+          },
+          "tcp.stream.client.contiguity_count": "0",
+          "tcp.stream.server.contiguity_count": "1",
+          "tcp.payload": "ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:00:1d:02:00:00:00:06:80:0f:03:00:01:04",
+          "tcp.pdu.size": "29"
+        },
+        "bgp": {
+          "bgp.marker": "ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff",
+          "bgp.length": "29",
+          "bgp.type": "2",
+          "bgp.update.withdrawn_routes.length": "0",
+          "bgp.update.path_attributes.length": "6",
+          "bgp.update.path_attributes": {
+            "bgp.update.path_attribute": {
+              "bgp.update.path_attribute.flags": "0x80",
+              "bgp.update.path_attribute.flags_tree": {
+                "bgp.update.path_attribute.flags.optional": "1",
+                "bgp.update.path_attribute.flags.transitive": "0",
+                "bgp.update.path_attribute.flags.partial": "0",
+                "bgp.update.path_attribute.flags.extended_length": "0",
+                "bgp.update.path_attribute.flags.unused": "0x00"
+              },
+              "bgp.update.path_attribute.type_code": "15",
+              "bgp.update.path_attribute.length": "3",
+              "bgp.update.path_attribute.mp_unreach_nlri.afi": "1",
+              "bgp.update.path_attribute.mp_unreach_nlri.safi": "4",
+              "bgp.update.path_attribute.mp_unreach_nlri": ""
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "_index": "packets-2001-09-09",
+    "_score": null,
+    "_source": {
+      "layers": {
+        "frame": {
+          "frame.encap_type": "1",
+          "frame.time": "2001-09-09T01:46:45.000000000Z",
+          "frame.time_utc": "2001-09-09T01:46:45.000000000Z",
+          "frame.time_epoch": "2001-09-09T01:46:45.000000000Z",
+          "frame.offset_shift": "0.000000000",
+          "frame.time_delta": "1.000000000",
+          "frame.time_delta_displayed": "1.000000000",
+          "frame.time_relative": "2.000000000",
+          "frame.number": "3",
+          "frame.len": "122",
+          "frame.cap_len": "122",
+          "frame.marked": "0",
+          "frame.ignored": "0",
+          "frame.protocols": "eth:ethertype:ip:tcp:bgp",
+          "frame.encoding": "0"
+        },
+        "eth": {
+          "filtered": "eth"
+        },
+        "ip": {
+          "ip.version": "4",
+          "ip.hdr_len": "20",
+          "ip.dsfield": "0x00",
+          "ip.dsfield_tree": {
+            "ip.dsfield.dscp": "0",
+            "ip.dsfield.ecn": "0"
+          },
+          "ip.len": "108",
+          "ip.id": "0x0000",
+          "ip.flags": "0x02",
+          "ip.flags_tree": {
+            "ip.flags.rb": "0",
+            "ip.flags.df": "1",
+            "ip.flags.mf": "0"
+          },
+          "ip.frag_offset": "0",
+          "ip.ttl": "64",
+          "ip.proto": "6",
+          "ip.checksum": "0x0000",
+          "ip.checksum.status": "2",
+          "ip.src": "198.51.100.2",
+          "ip.addr": [
+            "198.51.100.2",
+            "198.51.100.1"
+          ],
+          "ip.src_host": "198.51.100.2",
+          "ip.host": [
+            "198.51.100.2",
+            "198.51.100.1"
+          ],
+          "ip.dst": "198.51.100.1",
+          "ip.dst_host": "198.51.100.1",
+          "ip.stream": "0"
+        },
+        "tcp": {
+          "tcp.srcport": "40003",
+          "tcp.dstport": "179",
+          "tcp.port": [
+            "40003",
+            "179"
+          ],
+          "tcp.stream": "0",
+          "tcp.stream.pnum": "3",
+          "tcp.completeness": "8",
+          "tcp.completeness_tree": {
+            "tcp.completeness.rst": "0",
+            "tcp.completeness.fin": "0",
+            "tcp.completeness.data": "1",
+            "tcp.completeness.ack": "0",
+            "tcp.completeness.syn-ack": "0",
+            "tcp.completeness.syn": "0",
+            "tcp.completeness.str": "··D···"
+          },
+          "tcp.len": "68",
+          "tcp.seq": "59",
+          "tcp.seq_raw": "59",
+          "tcp.nxtseq": "127",
+          "tcp.ack": "1",
+          "tcp.ack_raw": "1",
+          "tcp.hdr_len": "20",
+          "tcp.flags": "0x0018",
+          "tcp.flags_tree": {
+            "tcp.flags.res": "0",
+            "tcp.flags.ae": "0",
+            "tcp.flags.cwr": "0",
+            "tcp.flags.ece": "0",
+            "tcp.flags.urg": "0",
+            "tcp.flags.ack": "1",
+            "tcp.flags.push": "1",
+            "tcp.flags.reset": "0",
+            "tcp.flags.syn": "0",
+            "tcp.flags.fin": "0",
+            "tcp.flags.str": "·······AP···"
+          },
+          "tcp.window_size_value": "65535",
+          "tcp.window_size": "65535",
+          "tcp.window_size_scalefactor": "-1",
+          "tcp.checksum": "0x0000",
+          "tcp.checksum.status": "2",
+          "tcp.urgent_pointer": "0",
+          "Timestamps": {
+            "tcp.time_relative": "2.000000000",
+            "tcp.time_delta": "1.000000000"
+          },
+          "tcp.stream.client.contiguity_count": "0",
+          "tcp.stream.server.contiguity_count": "1",
+          "tcp.payload": "ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:00:44:02:00:00:00:2d:90:0e:00:0e:00:01:01:04:c6:33:64:02:00:20:c6:12:00:01:40:01:01:00:40:02:06:02:01:00:00:fb:f0:40:05:04:00:00:00:64:c0:08:04:fc:00:00:0a",
+          "tcp.pdu.size": "68"
+        },
+        "bgp": {
+          "bgp.marker": "ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff",
+          "bgp.length": "68",
+          "bgp.type": "2",
+          "bgp.update.withdrawn_routes.length": "0",
+          "bgp.update.path_attributes.length": "45",
+          "bgp.update.path_attributes": {
+            "bgp.update.path_attribute": [
+              {
+                "bgp.update.path_attribute.flags": "0x90",
+                "bgp.update.path_attribute.flags_tree": {
+                  "bgp.update.path_attribute.flags.optional": "1",
+                  "bgp.update.path_attribute.flags.transitive": "0",
+                  "bgp.update.path_attribute.flags.partial": "0",
+                  "bgp.update.path_attribute.flags.extended_length": "1",
+                  "bgp.update.path_attribute.flags.unused": "0x00"
+                },
+                "bgp.update.path_attribute.type_code": "14",
+                "bgp.update.path_attribute.length": "14",
+                "bgp.update.path_attribute.mp_reach_nlri.afi": "1",
+                "bgp.update.path_attribute.mp_reach_nlri.safi": "1",
+                "bgp.update.path_attribute.mp_reach_nlri.next_hop": "04:c6:33:64:02",
+                "bgp.update.path_attribute.mp_reach_nlri.next_hop_tree": {
+                  "bgp.update.path_attribute.mp_reach_nlri.next_hop.ipv4": "198.51.100.2"
+                },
+                "bgp.update.path_attribute.mp_reach_nlri.nbr_snpa": "0",
+                "bgp.update.path_attribute.mp_reach_nlri": {
+                  "198.18.0.1/32": {
+                    "bgp.prefix_length": "32",
+                    "bgp.mp_reach_nlri_ipv4_prefix": "198.18.0.1"
+                  }
+                }
+              },
+              {
+                "bgp.update.path_attribute.flags": "0x40",
+                "bgp.update.path_attribute.flags_tree": {
+                  "bgp.update.path_attribute.flags.optional": "0",
+                  "bgp.update.path_attribute.flags.transitive": "1",
+                  "bgp.update.path_attribute.flags.partial": "0",
+                  "bgp.update.path_attribute.flags.extended_length": "0",
+                  "bgp.update.path_attribute.flags.unused": "0x00"
+                },
+                "bgp.update.path_attribute.type_code": "1",
+                "bgp.update.path_attribute.length": "1",
+                "bgp.update.path_attribute.origin": "0"
+              },
+              {
+                "bgp.update.path_attribute.flags": "0x40",
+                "bgp.update.path_attribute.flags_tree": {
+                  "bgp.update.path_attribute.flags.optional": "0",
+                  "bgp.update.path_attribute.flags.transitive": "1",
+                  "bgp.update.path_attribute.flags.partial": "0",
+                  "bgp.update.path_attribute.flags.extended_length": "0",
+                  "bgp.update.path_attribute.flags.unused": "0x00"
+                },
+                "bgp.update.path_attribute.type_code": "2",
+                "bgp.update.path_attribute.length": "6",
+                "bgp.update.path_attribute.as_path_segment": {
+                  "bgp.update.path_attribute.as_path_segment.type": "2",
+                  "bgp.update.path_attribute.as_path_segment.length": "1",
+                  "bgp.update.path_attribute.as_path_segment.as4": "64496"
+                }
+              },
+              {
+                "bgp.update.path_attribute.flags": "0x40",
+                "bgp.update.path_attribute.flags_tree": {
+                  "bgp.update.path_attribute.flags.optional": "0",
+                  "bgp.update.path_attribute.flags.transitive": "1",
+                  "bgp.update.path_attribute.flags.partial": "0",
+                  "bgp.update.path_attribute.flags.extended_length": "0",
+                  "bgp.update.path_attribute.flags.unused": "0x00"
+                },
+                "bgp.update.path_attribute.type_code": "5",
+                "bgp.update.path_attribute.length": "4",
+                "bgp.update.path_attribute.local_pref": "100"
+              },
+              {
+                "bgp.update.path_attribute.flags": "0xc0",
+                "bgp.update.path_attribute.flags_tree": {
+                  "bgp.update.path_attribute.flags.optional": "1",
+                  "bgp.update.path_attribute.flags.transitive": "1",
+                  "bgp.update.path_attribute.flags.partial": "0",
+                  "bgp.update.path_attribute.flags.extended_length": "0",
+                  "bgp.update.path_attribute.flags.unused": "0x00"
+                },
+                "bgp.update.path_attribute.type_code": "8",
+                "bgp.update.path_attribute.length": "4",
+                "bgp.update.path_attribute.communities": {
+                  "bgp.update.path_attribute.community": {
+                    "bgp.update.path_attribute.community_as": "64512",
+                    "bgp.update.path_attribute.community_value": "10"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    }
+  },
+  {
+    "_index": "packets-2001-09-09",
+    "_score": null,
+    "_source": {
+      "layers": {
+        "frame": {
+          "frame.encap_type": "1",
+          "frame.time": "2001-09-09T01:46:46.000000000Z",
+          "frame.time_utc": "2001-09-09T01:46:46.000000000Z",
+          "frame.time_epoch": "2001-09-09T01:46:46.000000000Z",
+          "frame.offset_shift": "0.000000000",
+          "frame.time_delta": "1.000000000",
+          "frame.time_delta_displayed": "1.000000000",
+          "frame.time_relative": "3.000000000",
+          "frame.number": "4",
+          "frame.len": "77",
+          "frame.cap_len": "77",
+          "frame.marked": "0",
+          "frame.ignored": "0",
+          "frame.protocols": "eth:ethertype:ip:tcp:bgp",
+          "frame.encoding": "0"
+        },
+        "eth": {
+          "filtered": "eth"
+        },
+        "ip": {
+          "ip.version": "4",
+          "ip.hdr_len": "20",
+          "ip.dsfield": "0x00",
+          "ip.dsfield_tree": {
+            "ip.dsfield.dscp": "0",
+            "ip.dsfield.ecn": "0"
+          },
+          "ip.len": "63",
+          "ip.id": "0x0000",
+          "ip.flags": "0x02",
+          "ip.flags_tree": {
+            "ip.flags.rb": "0",
+            "ip.flags.df": "1",
+            "ip.flags.mf": "0"
+          },
+          "ip.frag_offset": "0",
+          "ip.ttl": "64",
+          "ip.proto": "6",
+          "ip.checksum": "0x0000",
+          "ip.checksum.status": "2",
+          "ip.src": "198.51.100.2",
+          "ip.addr": [
+            "198.51.100.2",
+            "198.51.100.1"
+          ],
+          "ip.src_host": "198.51.100.2",
+          "ip.host": [
+            "198.51.100.2",
+            "198.51.100.1"
+          ],
+          "ip.dst": "198.51.100.1",
+          "ip.dst_host": "198.51.100.1",
+          "ip.stream": "0"
+        },
+        "tcp": {
+          "tcp.srcport": "40003",
+          "tcp.dstport": "179",
+          "tcp.port": [
+            "40003",
+            "179"
+          ],
+          "tcp.stream": "0",
+          "tcp.stream.pnum": "4",
+          "tcp.completeness": "8",
+          "tcp.completeness_tree": {
+            "tcp.completeness.rst": "0",
+            "tcp.completeness.fin": "0",
+            "tcp.completeness.data": "1",
+            "tcp.completeness.ack": "0",
+            "tcp.completeness.syn-ack": "0",
+            "tcp.completeness.syn": "0",
+            "tcp.completeness.str": "··D···"
+          },
+          "tcp.len": "23",
+          "tcp.seq": "127",
+          "tcp.seq_raw": "127",
+          "tcp.nxtseq": "150",
+          "tcp.ack": "1",
+          "tcp.ack_raw": "1",
+          "tcp.hdr_len": "20",
+          "tcp.flags": "0x0018",
+          "tcp.flags_tree": {
+            "tcp.flags.res": "0",
+            "tcp.flags.ae": "0",
+            "tcp.flags.cwr": "0",
+            "tcp.flags.ece": "0",
+            "tcp.flags.urg": "0",
+            "tcp.flags.ack": "1",
+            "tcp.flags.push": "1",
+            "tcp.flags.reset": "0",
+            "tcp.flags.syn": "0",
+            "tcp.flags.fin": "0",
+            "tcp.flags.str": "·······AP···"
+          },
+          "tcp.window_size_value": "65535",
+          "tcp.window_size": "65535",
+          "tcp.window_size_scalefactor": "-1",
+          "tcp.checksum": "0x0000",
+          "tcp.checksum.status": "2",
+          "tcp.urgent_pointer": "0",
+          "Timestamps": {
+            "tcp.time_relative": "3.000000000",
+            "tcp.time_delta": "1.000000000"
+          },
+          "tcp.stream.client.contiguity_count": "0",
+          "tcp.stream.server.contiguity_count": "1",
+          "tcp.payload": "ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:00:17:02:00:00:00:00",
+          "tcp.pdu.size": "23"
+        },
+        "bgp": {
+          "bgp.marker": "ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff",
+          "bgp.length": "23",
+          "bgp.type": "2",
+          "bgp.update.withdrawn_routes.length": "0",
+          "bgp.update.path_attributes.length": "0"
+        }
+      }
+    }
+  },
+  {
+    "_index": "packets-2001-09-09",
+    "_score": null,
+    "_source": {
+      "layers": {
+        "frame": {
+          "frame.encap_type": "1",
+          "frame.time": "2001-09-09T01:46:47.000000000Z",
+          "frame.time_utc": "2001-09-09T01:46:47.000000000Z",
+          "frame.time_epoch": "2001-09-09T01:46:47.000000000Z",
+          "frame.offset_shift": "0.000000000",
+          "frame.time_delta": "1.000000000",
+          "frame.time_delta_displayed": "1.000000000",
+          "frame.time_relative": "4.000000000",
+          "frame.number": "5",
+          "frame.len": "129",
+          "frame.cap_len": "129",
+          "frame.marked": "0",
+          "frame.ignored": "0",
+          "frame.protocols": "eth:ethertype:ip:tcp:bgp",
+          "frame.encoding": "0"
+        },
+        "eth": {
+          "filtered": "eth"
+        },
+        "ip": {
+          "ip.version": "4",
+          "ip.hdr_len": "20",
+          "ip.dsfield": "0x00",
+          "ip.dsfield_tree": {
+            "ip.dsfield.dscp": "0",
+            "ip.dsfield.ecn": "0"
+          },
+          "ip.len": "115",
+          "ip.id": "0x0000",
+          "ip.flags": "0x02",
+          "ip.flags_tree": {
+            "ip.flags.rb": "0",
+            "ip.flags.df": "1",
+            "ip.flags.mf": "0"
+          },
+          "ip.frag_offset": "0",
+          "ip.ttl": "64",
+          "ip.proto": "6",
+          "ip.checksum": "0x0000",
+          "ip.checksum.status": "2",
+          "ip.src": "198.51.100.2",
+          "ip.addr": [
+            "198.51.100.2",
+            "198.51.100.1"
+          ],
+          "ip.src_host": "198.51.100.2",
+          "ip.host": [
+            "198.51.100.2",
+            "198.51.100.1"
+          ],
+          "ip.dst": "198.51.100.1",
+          "ip.dst_host": "198.51.100.1",
+          "ip.stream": "0"
+        },
+        "tcp": {
+          "tcp.srcport": "40003",
+          "tcp.dstport": "179",
+          "tcp.port": [
+            "40003",
+            "179"
+          ],
+          "tcp.stream": "0",
+          "tcp.stream.pnum": "5",
+          "tcp.completeness": "8",
+          "tcp.completeness_tree": {
+            "tcp.completeness.rst": "0",
+            "tcp.completeness.fin": "0",
+            "tcp.completeness.data": "1",
+            "tcp.completeness.ack": "0",
+            "tcp.completeness.syn-ack": "0",
+            "tcp.completeness.syn": "0",
+            "tcp.completeness.str": "··D···"
+          },
+          "tcp.len": "75",
+          "tcp.seq": "150",
+          "tcp.seq_raw": "150",
+          "tcp.nxtseq": "225",
+          "tcp.ack": "1",
+          "tcp.ack_raw": "1",
+          "tcp.hdr_len": "20",
+          "tcp.flags": "0x0018",
+          "tcp.flags_tree": {
+            "tcp.flags.res": "0",
+            "tcp.flags.ae": "0",
+            "tcp.flags.cwr": "0",
+            "tcp.flags.ece": "0",
+            "tcp.flags.urg": "0",
+            "tcp.flags.ack": "1",
+            "tcp.flags.push": "1",
+            "tcp.flags.reset": "0",
+            "tcp.flags.syn": "0",
+            "tcp.flags.fin": "0",
+            "tcp.flags.str": "·······AP···"
+          },
+          "tcp.window_size_value": "65535",
+          "tcp.window_size": "65535",
+          "tcp.window_size_scalefactor": "-1",
+          "tcp.checksum": "0x0000",
+          "tcp.checksum.status": "2",
+          "tcp.urgent_pointer": "0",
+          "Timestamps": {
+            "tcp.time_relative": "4.000000000",
+            "tcp.time_delta": "1.000000000"
+          },
+          "tcp.stream.client.contiguity_count": "0",
+          "tcp.stream.server.contiguity_count": "1",
+          "tcp.payload": "ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:00:4b:02:00:00:00:34:90:0e:00:1c:00:02:01:10:20:01:0d:b8:01:00:00:00:00:00:00:00:00:00:00:02:00:30:20:01:0d:b8:00:01:40:01:01:00:40:02:06:02:01:00:00:fb:f0:40:05:04:00:00:00:64",
+          "tcp.pdu.size": "75"
+        },
+        "bgp": {
+          "bgp.marker": "ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff",
+          "bgp.length": "75",
+          "bgp.type": "2",
+          "bgp.update.withdrawn_routes.length": "0",
+          "bgp.update.path_attributes.length": "52",
+          "bgp.update.path_attributes": {
+            "bgp.update.path_attribute": [
+              {
+                "bgp.update.path_attribute.flags": "0x90",
+                "bgp.update.path_attribute.flags_tree": {
+                  "bgp.update.path_attribute.flags.optional": "1",
+                  "bgp.update.path_attribute.flags.transitive": "0",
+                  "bgp.update.path_attribute.flags.partial": "0",
+                  "bgp.update.path_attribute.flags.extended_length": "1",
+                  "bgp.update.path_attribute.flags.unused": "0x00"
+                },
+                "bgp.update.path_attribute.type_code": "14",
+                "bgp.update.path_attribute.length": "28",
+                "bgp.update.path_attribute.mp_reach_nlri.afi": "2",
+                "bgp.update.path_attribute.mp_reach_nlri.safi": "1",
+                "bgp.update.path_attribute.mp_reach_nlri.next_hop": "10:20:01:0d:b8:01:00:00:00:00:00:00:00:00:00:00:02",
+                "bgp.update.path_attribute.mp_reach_nlri.next_hop_tree": {
+                  "bgp.update.path_attribute.mp_reach_nlri.next_hop.ipv6": "2001:db8:100::2"
+                },
+                "bgp.update.path_attribute.mp_reach_nlri.nbr_snpa": "0",
+                "bgp.update.path_attribute.mp_reach_nlri": {
+                  "2001:db8:1::/48": {
+                    "bgp.prefix_length": "48",
+                    "bgp.mp_reach_nlri_ipv6_prefix": "2001:db8:1::"
+                  }
+                }
+              },
+              {
+                "bgp.update.path_attribute.flags": "0x40",
+                "bgp.update.path_attribute.flags_tree": {
+                  "bgp.update.path_attribute.flags.optional": "0",
+                  "bgp.update.path_attribute.flags.transitive": "1",
+                  "bgp.update.path_attribute.flags.partial": "0",
+                  "bgp.update.path_attribute.flags.extended_length": "0",
+                  "bgp.update.path_attribute.flags.unused": "0x00"
+                },
+                "bgp.update.path_attribute.type_code": "1",
+                "bgp.update.path_attribute.length": "1",
+                "bgp.update.path_attribute.origin": "0"
+              },
+              {
+                "bgp.update.path_attribute.flags": "0x40",
+                "bgp.update.path_attribute.flags_tree": {
+                  "bgp.update.path_attribute.flags.optional": "0",
+                  "bgp.update.path_attribute.flags.transitive": "1",
+                  "bgp.update.path_attribute.flags.partial": "0",
+                  "bgp.update.path_attribute.flags.extended_length": "0",
+                  "bgp.update.path_attribute.flags.unused": "0x00"
+                },
+                "bgp.update.path_attribute.type_code": "2",
+                "bgp.update.path_attribute.length": "6",
+                "bgp.update.path_attribute.as_path_segment": {
+                  "bgp.update.path_attribute.as_path_segment.type": "2",
+                  "bgp.update.path_attribute.as_path_segment.length": "1",
+                  "bgp.update.path_attribute.as_path_segment.as4": "64496"
+                }
+              },
+              {
+                "bgp.update.path_attribute.flags": "0x40",
+                "bgp.update.path_attribute.flags_tree": {
+                  "bgp.update.path_attribute.flags.optional": "0",
+                  "bgp.update.path_attribute.flags.transitive": "1",
+                  "bgp.update.path_attribute.flags.partial": "0",
+                  "bgp.update.path_attribute.flags.extended_length": "0",
+                  "bgp.update.path_attribute.flags.unused": "0x00"
+                },
+                "bgp.update.path_attribute.type_code": "5",
+                "bgp.update.path_attribute.length": "4",
+                "bgp.update.path_attribute.local_pref": "100"
+              }
+            ]
+          }
+        }
+      }
+    }
+  },
+  {
+    "_index": "packets-2001-09-09",
+    "_score": null,
+    "_source": {
+      "layers": {
+        "frame": {
+          "frame.encap_type": "1",
+          "frame.time": "2001-09-09T01:46:48.000000000Z",
+          "frame.time_utc": "2001-09-09T01:46:48.000000000Z",
+          "frame.time_epoch": "2001-09-09T01:46:48.000000000Z",
+          "frame.offset_shift": "0.000000000",
+          "frame.time_delta": "1.000000000",
+          "frame.time_delta_displayed": "1.000000000",
+          "frame.time_relative": "5.000000000",
+          "frame.number": "6",
+          "frame.len": "83",
+          "frame.cap_len": "83",
+          "frame.marked": "0",
+          "frame.ignored": "0",
+          "frame.protocols": "eth:ethertype:ip:tcp:bgp",
+          "frame.encoding": "0"
+        },
+        "eth": {
+          "filtered": "eth"
+        },
+        "ip": {
+          "ip.version": "4",
+          "ip.hdr_len": "20",
+          "ip.dsfield": "0x00",
+          "ip.dsfield_tree": {
+            "ip.dsfield.dscp": "0",
+            "ip.dsfield.ecn": "0"
+          },
+          "ip.len": "69",
+          "ip.id": "0x0000",
+          "ip.flags": "0x02",
+          "ip.flags_tree": {
+            "ip.flags.rb": "0",
+            "ip.flags.df": "1",
+            "ip.flags.mf": "0"
+          },
+          "ip.frag_offset": "0",
+          "ip.ttl": "64",
+          "ip.proto": "6",
+          "ip.checksum": "0x0000",
+          "ip.checksum.status": "2",
+          "ip.src": "198.51.100.2",
+          "ip.addr": [
+            "198.51.100.2",
+            "198.51.100.1"
+          ],
+          "ip.src_host": "198.51.100.2",
+          "ip.host": [
+            "198.51.100.2",
+            "198.51.100.1"
+          ],
+          "ip.dst": "198.51.100.1",
+          "ip.dst_host": "198.51.100.1",
+          "ip.stream": "0"
+        },
+        "tcp": {
+          "tcp.srcport": "40003",
+          "tcp.dstport": "179",
+          "tcp.port": [
+            "40003",
+            "179"
+          ],
+          "tcp.stream": "0",
+          "tcp.stream.pnum": "6",
+          "tcp.completeness": "8",
+          "tcp.completeness_tree": {
+            "tcp.completeness.rst": "0",
+            "tcp.completeness.fin": "0",
+            "tcp.completeness.data": "1",
+            "tcp.completeness.ack": "0",
+            "tcp.completeness.syn-ack": "0",
+            "tcp.completeness.syn": "0",
+            "tcp.completeness.str": "··D···"
+          },
+          "tcp.len": "29",
+          "tcp.seq": "225",
+          "tcp.seq_raw": "225",
+          "tcp.nxtseq": "254",
+          "tcp.ack": "1",
+          "tcp.ack_raw": "1",
+          "tcp.hdr_len": "20",
+          "tcp.flags": "0x0018",
+          "tcp.flags_tree": {
+            "tcp.flags.res": "0",
+            "tcp.flags.ae": "0",
+            "tcp.flags.cwr": "0",
+            "tcp.flags.ece": "0",
+            "tcp.flags.urg": "0",
+            "tcp.flags.ack": "1",
+            "tcp.flags.push": "1",
+            "tcp.flags.reset": "0",
+            "tcp.flags.syn": "0",
+            "tcp.flags.fin": "0",
+            "tcp.flags.str": "·······AP···"
+          },
+          "tcp.window_size_value": "65535",
+          "tcp.window_size": "65535",
+          "tcp.window_size_scalefactor": "-1",
+          "tcp.checksum": "0x0000",
+          "tcp.checksum.status": "2",
+          "tcp.urgent_pointer": "0",
+          "Timestamps": {
+            "tcp.time_relative": "5.000000000",
+            "tcp.time_delta": "1.000000000"
+          },
+          "tcp.stream.client.contiguity_count": "0",
+          "tcp.stream.server.contiguity_count": "1",
+          "tcp.payload": "ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:00:1d:02:00:00:00:06:80:0f:03:00:02:01",
+          "tcp.pdu.size": "29"
+        },
+        "bgp": {
+          "bgp.marker": "ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff",
+          "bgp.length": "29",
+          "bgp.type": "2",
+          "bgp.update.withdrawn_routes.length": "0",
+          "bgp.update.path_attributes.length": "6",
+          "bgp.update.path_attributes": {
+            "bgp.update.path_attribute": {
+              "bgp.update.path_attribute.flags": "0x80",
+              "bgp.update.path_attribute.flags_tree": {
+                "bgp.update.path_attribute.flags.optional": "1",
+                "bgp.update.path_attribute.flags.transitive": "0",
+                "bgp.update.path_attribute.flags.partial": "0",
+                "bgp.update.path_attribute.flags.extended_length": "0",
+                "bgp.update.path_attribute.flags.unused": "0x00"
+              },
+              "bgp.update.path_attribute.type_code": "15",
+              "bgp.update.path_attribute.length": "3",
+              "bgp.update.path_attribute.mp_unreach_nlri.afi": "2",
+              "bgp.update.path_attribute.mp_unreach_nlri.safi": "1",
+              "bgp.update.path_attribute.mp_unreach_nlri": ""
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "_index": "packets-2001-09-09",
+    "_score": null,
+    "_source": {
+      "layers": {
+        "frame": {
+          "frame.encap_type": "1",
+          "frame.time": "2001-09-09T01:46:49.000000000Z",
+          "frame.time_utc": "2001-09-09T01:46:49.000000000Z",
+          "frame.time_epoch": "2001-09-09T01:46:49.000000000Z",
+          "frame.offset_shift": "0.000000000",
+          "frame.time_delta": "1.000000000",
+          "frame.time_delta_displayed": "1.000000000",
+          "frame.time_relative": "6.000000000",
+          "frame.number": "7",
+          "frame.len": "115",
+          "frame.cap_len": "115",
+          "frame.marked": "0",
+          "frame.ignored": "0",
+          "frame.protocols": "eth:ethertype:ip:tcp:bgp",
+          "frame.encoding": "0"
+        },
+        "eth": {
+          "filtered": "eth"
+        },
+        "ip": {
+          "ip.version": "4",
+          "ip.hdr_len": "20",
+          "ip.dsfield": "0x00",
+          "ip.dsfield_tree": {
+            "ip.dsfield.dscp": "0",
+            "ip.dsfield.ecn": "0"
+          },
+          "ip.len": "101",
+          "ip.id": "0x0000",
+          "ip.flags": "0x02",
+          "ip.flags_tree": {
+            "ip.flags.rb": "0",
+            "ip.flags.df": "1",
+            "ip.flags.mf": "0"
+          },
+          "ip.frag_offset": "0",
+          "ip.ttl": "64",
+          "ip.proto": "6",
+          "ip.checksum": "0x0000",
+          "ip.checksum.status": "2",
+          "ip.src": "198.51.100.2",
+          "ip.addr": [
+            "198.51.100.2",
+            "198.51.100.1"
+          ],
+          "ip.src_host": "198.51.100.2",
+          "ip.host": [
+            "198.51.100.2",
+            "198.51.100.1"
+          ],
+          "ip.dst": "198.51.100.1",
+          "ip.dst_host": "198.51.100.1",
+          "ip.stream": "0"
+        },
+        "tcp": {
+          "tcp.srcport": "40001",
+          "tcp.dstport": "179",
+          "tcp.port": [
+            "40001",
+            "179"
+          ],
+          "tcp.stream": "1",
+          "tcp.stream.pnum": "1",
+          "tcp.completeness": "0",
+          "tcp.completeness_tree": {
+            "tcp.completeness.rst": "0",
+            "tcp.completeness.fin": "0",
+            "tcp.completeness.data": "0",
+            "tcp.completeness.ack": "0",
+            "tcp.completeness.syn-ack": "0",
+            "tcp.completeness.syn": "0",
+            "tcp.completeness.str": "[ Null ]"
+          },
+          "tcp.len": "61",
+          "tcp.seq": "1",
+          "tcp.seq_raw": "1",
+          "tcp.nxtseq": "62",
+          "tcp.ack": "1",
+          "tcp.ack_raw": "1",
+          "tcp.hdr_len": "20",
+          "tcp.flags": "0x0018",
+          "tcp.flags_tree": {
+            "tcp.flags.res": "0",
+            "tcp.flags.ae": "0",
+            "tcp.flags.cwr": "0",
+            "tcp.flags.ece": "0",
+            "tcp.flags.urg": "0",
+            "tcp.flags.ack": "1",
+            "tcp.flags.push": "1",
+            "tcp.flags.reset": "0",
+            "tcp.flags.syn": "0",
+            "tcp.flags.fin": "0",
+            "tcp.flags.str": "·······AP···"
+          },
+          "tcp.window_size_value": "65535",
+          "tcp.window_size": "65535",
+          "tcp.window_size_scalefactor": "-1",
+          "tcp.checksum": "0x0000",
+          "tcp.checksum.status": "2",
+          "tcp.urgent_pointer": "0",
+          "Timestamps": {
+            "tcp.time_relative": "0.000000000",
+            "tcp.time_delta": "0.000000000"
+          },
+          "tcp.stream.client.contiguity_count": "0",
+          "tcp.stream.server.contiguity_count": "1",
+          "tcp.payload": "ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:00:3d:02:00:00:00:26:90:0e:00:0e:00:01:01:04:c6:33:64:02:00:20:c6:12:00:01:40:01:01:00:40:02:06:02:01:00:00:fb:f0:c0:08:04:fc:00:00:0a",
+          "tcp.pdu.size": "61"
+        },
+        "bgp": {
+          "bgp.marker": "ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff",
+          "bgp.length": "61",
+          "bgp.type": "2",
+          "bgp.update.withdrawn_routes.length": "0",
+          "bgp.update.path_attributes.length": "38",
+          "bgp.update.path_attributes": {
+            "bgp.update.path_attribute": [
+              {
+                "bgp.update.path_attribute.flags": "0x90",
+                "bgp.update.path_attribute.flags_tree": {
+                  "bgp.update.path_attribute.flags.optional": "1",
+                  "bgp.update.path_attribute.flags.transitive": "0",
+                  "bgp.update.path_attribute.flags.partial": "0",
+                  "bgp.update.path_attribute.flags.extended_length": "1",
+                  "bgp.update.path_attribute.flags.unused": "0x00"
+                },
+                "bgp.update.path_attribute.type_code": "14",
+                "bgp.update.path_attribute.length": "14",
+                "bgp.update.path_attribute.mp_reach_nlri.afi": "1",
+                "bgp.update.path_attribute.mp_reach_nlri.safi": "1",
+                "bgp.update.path_attribute.mp_reach_nlri.next_hop": "04:c6:33:64:02",
+                "bgp.update.path_attribute.mp_reach_nlri.next_hop_tree": {
+                  "bgp.update.path_attribute.mp_reach_nlri.next_hop.ipv4": "198.51.100.2"
+                },
+                "bgp.update.path_attribute.mp_reach_nlri.nbr_snpa": "0",
+                "bgp.update.path_attribute.mp_reach_nlri": {
+                  "198.18.0.1/32": {
+                    "bgp.prefix_length": "32",
+                    "bgp.mp_reach_nlri_ipv4_prefix": "198.18.0.1"
+                  }
+                }
+              },
+              {
+                "bgp.update.path_attribute.flags": "0x40",
+                "bgp.update.path_attribute.flags_tree": {
+                  "bgp.update.path_attribute.flags.optional": "0",
+                  "bgp.update.path_attribute.flags.transitive": "1",
+                  "bgp.update.path_attribute.flags.partial": "0",
+                  "bgp.update.path_attribute.flags.extended_length": "0",
+                  "bgp.update.path_attribute.flags.unused": "0x00"
+                },
+                "bgp.update.path_attribute.type_code": "1",
+                "bgp.update.path_attribute.length": "1",
+                "bgp.update.path_attribute.origin": "0"
+              },
+              {
+                "bgp.update.path_attribute.flags": "0x40",
+                "bgp.update.path_attribute.flags_tree": {
+                  "bgp.update.path_attribute.flags.optional": "0",
+                  "bgp.update.path_attribute.flags.transitive": "1",
+                  "bgp.update.path_attribute.flags.partial": "0",
+                  "bgp.update.path_attribute.flags.extended_length": "0",
+                  "bgp.update.path_attribute.flags.unused": "0x00"
+                },
+                "bgp.update.path_attribute.type_code": "2",
+                "bgp.update.path_attribute.length": "6",
+                "bgp.update.path_attribute.as_path_segment": {
+                  "bgp.update.path_attribute.as_path_segment.type": "2",
+                  "bgp.update.path_attribute.as_path_segment.length": "1",
+                  "bgp.update.path_attribute.as_path_segment.as4": "64496"
+                }
+              },
+              {
+                "bgp.update.path_attribute.flags": "0xc0",
+                "bgp.update.path_attribute.flags_tree": {
+                  "bgp.update.path_attribute.flags.optional": "1",
+                  "bgp.update.path_attribute.flags.transitive": "1",
+                  "bgp.update.path_attribute.flags.partial": "0",
+                  "bgp.update.path_attribute.flags.extended_length": "0",
+                  "bgp.update.path_attribute.flags.unused": "0x00"
+                },
+                "bgp.update.path_attribute.type_code": "8",
+                "bgp.update.path_attribute.length": "4",
+                "bgp.update.path_attribute.communities": {
+                  "bgp.update.path_attribute.community": {
+                    "bgp.update.path_attribute.community_as": "64512",
+                    "bgp.update.path_attribute.community_value": "10"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    }
+  },
+  {
+    "_index": "packets-2001-09-09",
+    "_score": null,
+    "_source": {
+      "layers": {
+        "frame": {
+          "frame.encap_type": "1",
+          "frame.time": "2001-09-09T01:46:50.000000000Z",
+          "frame.time_utc": "2001-09-09T01:46:50.000000000Z",
+          "frame.time_epoch": "2001-09-09T01:46:50.000000000Z",
+          "frame.offset_shift": "0.000000000",
+          "frame.time_delta": "1.000000000",
+          "frame.time_delta_displayed": "1.000000000",
+          "frame.time_relative": "7.000000000",
+          "frame.number": "8",
+          "frame.len": "77",
+          "frame.cap_len": "77",
+          "frame.marked": "0",
+          "frame.ignored": "0",
+          "frame.protocols": "eth:ethertype:ip:tcp:bgp",
+          "frame.encoding": "0"
+        },
+        "eth": {
+          "filtered": "eth"
+        },
+        "ip": {
+          "ip.version": "4",
+          "ip.hdr_len": "20",
+          "ip.dsfield": "0x00",
+          "ip.dsfield_tree": {
+            "ip.dsfield.dscp": "0",
+            "ip.dsfield.ecn": "0"
+          },
+          "ip.len": "63",
+          "ip.id": "0x0000",
+          "ip.flags": "0x02",
+          "ip.flags_tree": {
+            "ip.flags.rb": "0",
+            "ip.flags.df": "1",
+            "ip.flags.mf": "0"
+          },
+          "ip.frag_offset": "0",
+          "ip.ttl": "64",
+          "ip.proto": "6",
+          "ip.checksum": "0x0000",
+          "ip.checksum.status": "2",
+          "ip.src": "198.51.100.2",
+          "ip.addr": [
+            "198.51.100.2",
+            "198.51.100.1"
+          ],
+          "ip.src_host": "198.51.100.2",
+          "ip.host": [
+            "198.51.100.2",
+            "198.51.100.1"
+          ],
+          "ip.dst": "198.51.100.1",
+          "ip.dst_host": "198.51.100.1",
+          "ip.stream": "0"
+        },
+        "tcp": {
+          "tcp.srcport": "40001",
+          "tcp.dstport": "179",
+          "tcp.port": [
+            "40001",
+            "179"
+          ],
+          "tcp.stream": "1",
+          "tcp.stream.pnum": "2",
+          "tcp.completeness": "8",
+          "tcp.completeness_tree": {
+            "tcp.completeness.rst": "0",
+            "tcp.completeness.fin": "0",
+            "tcp.completeness.data": "1",
+            "tcp.completeness.ack": "0",
+            "tcp.completeness.syn-ack": "0",
+            "tcp.completeness.syn": "0",
+            "tcp.completeness.str": "··D···"
+          },
+          "tcp.len": "23",
+          "tcp.seq": "62",
+          "tcp.seq_raw": "62",
+          "tcp.nxtseq": "85",
+          "tcp.ack": "1",
+          "tcp.ack_raw": "1",
+          "tcp.hdr_len": "20",
+          "tcp.flags": "0x0018",
+          "tcp.flags_tree": {
+            "tcp.flags.res": "0",
+            "tcp.flags.ae": "0",
+            "tcp.flags.cwr": "0",
+            "tcp.flags.ece": "0",
+            "tcp.flags.urg": "0",
+            "tcp.flags.ack": "1",
+            "tcp.flags.push": "1",
+            "tcp.flags.reset": "0",
+            "tcp.flags.syn": "0",
+            "tcp.flags.fin": "0",
+            "tcp.flags.str": "·······AP···"
+          },
+          "tcp.window_size_value": "65535",
+          "tcp.window_size": "65535",
+          "tcp.window_size_scalefactor": "-1",
+          "tcp.checksum": "0x0000",
+          "tcp.checksum.status": "2",
+          "tcp.urgent_pointer": "0",
+          "Timestamps": {
+            "tcp.time_relative": "1.000000000",
+            "tcp.time_delta": "1.000000000"
+          },
+          "tcp.stream.client.contiguity_count": "0",
+          "tcp.stream.server.contiguity_count": "1",
+          "tcp.payload": "ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:00:17:02:00:00:00:00",
+          "tcp.pdu.size": "23"
+        },
+        "bgp": {
+          "bgp.marker": "ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff",
+          "bgp.length": "23",
+          "bgp.type": "2",
+          "bgp.update.withdrawn_routes.length": "0",
+          "bgp.update.path_attributes.length": "0"
+        }
+      }
+    }
+  },
+  {
+    "_index": "packets-2001-09-09",
+    "_score": null,
+    "_source": {
+      "layers": {
+        "frame": {
+          "frame.encap_type": "1",
+          "frame.time": "2001-09-09T01:46:51.000000000Z",
+          "frame.time_utc": "2001-09-09T01:46:51.000000000Z",
+          "frame.time_epoch": "2001-09-09T01:46:51.000000000Z",
+          "frame.offset_shift": "0.000000000",
+          "frame.time_delta": "1.000000000",
+          "frame.time_delta_displayed": "1.000000000",
+          "frame.time_relative": "8.000000000",
+          "frame.number": "9",
+          "frame.len": "122",
+          "frame.cap_len": "122",
+          "frame.marked": "0",
+          "frame.ignored": "0",
+          "frame.protocols": "eth:ethertype:ip:tcp:bgp",
+          "frame.encoding": "0"
+        },
+        "eth": {
+          "filtered": "eth"
+        },
+        "ip": {
+          "ip.version": "4",
+          "ip.hdr_len": "20",
+          "ip.dsfield": "0x00",
+          "ip.dsfield_tree": {
+            "ip.dsfield.dscp": "0",
+            "ip.dsfield.ecn": "0"
+          },
+          "ip.len": "108",
+          "ip.id": "0x0000",
+          "ip.flags": "0x02",
+          "ip.flags_tree": {
+            "ip.flags.rb": "0",
+            "ip.flags.df": "1",
+            "ip.flags.mf": "0"
+          },
+          "ip.frag_offset": "0",
+          "ip.ttl": "64",
+          "ip.proto": "6",
+          "ip.checksum": "0x0000",
+          "ip.checksum.status": "2",
+          "ip.src": "198.51.100.2",
+          "ip.addr": [
+            "198.51.100.2",
+            "198.51.100.1"
+          ],
+          "ip.src_host": "198.51.100.2",
+          "ip.host": [
+            "198.51.100.2",
+            "198.51.100.1"
+          ],
+          "ip.dst": "198.51.100.1",
+          "ip.dst_host": "198.51.100.1",
+          "ip.stream": "0"
+        },
+        "tcp": {
+          "tcp.srcport": "40001",
+          "tcp.dstport": "179",
+          "tcp.port": [
+            "40001",
+            "179"
+          ],
+          "tcp.stream": "1",
+          "tcp.stream.pnum": "3",
+          "tcp.completeness": "8",
+          "tcp.completeness_tree": {
+            "tcp.completeness.rst": "0",
+            "tcp.completeness.fin": "0",
+            "tcp.completeness.data": "1",
+            "tcp.completeness.ack": "0",
+            "tcp.completeness.syn-ack": "0",
+            "tcp.completeness.syn": "0",
+            "tcp.completeness.str": "··D···"
+          },
+          "tcp.len": "68",
+          "tcp.seq": "85",
+          "tcp.seq_raw": "85",
+          "tcp.nxtseq": "153",
+          "tcp.ack": "1",
+          "tcp.ack_raw": "1",
+          "tcp.hdr_len": "20",
+          "tcp.flags": "0x0018",
+          "tcp.flags_tree": {
+            "tcp.flags.res": "0",
+            "tcp.flags.ae": "0",
+            "tcp.flags.cwr": "0",
+            "tcp.flags.ece": "0",
+            "tcp.flags.urg": "0",
+            "tcp.flags.ack": "1",
+            "tcp.flags.push": "1",
+            "tcp.flags.reset": "0",
+            "tcp.flags.syn": "0",
+            "tcp.flags.fin": "0",
+            "tcp.flags.str": "·······AP···"
+          },
+          "tcp.window_size_value": "65535",
+          "tcp.window_size": "65535",
+          "tcp.window_size_scalefactor": "-1",
+          "tcp.checksum": "0x0000",
+          "tcp.checksum.status": "2",
+          "tcp.urgent_pointer": "0",
+          "Timestamps": {
+            "tcp.time_relative": "2.000000000",
+            "tcp.time_delta": "1.000000000"
+          },
+          "tcp.stream.client.contiguity_count": "0",
+          "tcp.stream.server.contiguity_count": "1",
+          "tcp.payload": "ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:00:44:02:00:00:00:2d:90:0e:00:1c:00:02:01:10:20:01:0d:b8:01:00:00:00:00:00:00:00:00:00:00:02:00:30:20:01:0d:b8:00:01:40:01:01:00:40:02:06:02:01:00:00:fb:f0",
+          "tcp.pdu.size": "68"
+        },
+        "bgp": {
+          "bgp.marker": "ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff",
+          "bgp.length": "68",
+          "bgp.type": "2",
+          "bgp.update.withdrawn_routes.length": "0",
+          "bgp.update.path_attributes.length": "45",
+          "bgp.update.path_attributes": {
+            "bgp.update.path_attribute": [
+              {
+                "bgp.update.path_attribute.flags": "0x90",
+                "bgp.update.path_attribute.flags_tree": {
+                  "bgp.update.path_attribute.flags.optional": "1",
+                  "bgp.update.path_attribute.flags.transitive": "0",
+                  "bgp.update.path_attribute.flags.partial": "0",
+                  "bgp.update.path_attribute.flags.extended_length": "1",
+                  "bgp.update.path_attribute.flags.unused": "0x00"
+                },
+                "bgp.update.path_attribute.type_code": "14",
+                "bgp.update.path_attribute.length": "28",
+                "bgp.update.path_attribute.mp_reach_nlri.afi": "2",
+                "bgp.update.path_attribute.mp_reach_nlri.safi": "1",
+                "bgp.update.path_attribute.mp_reach_nlri.next_hop": "10:20:01:0d:b8:01:00:00:00:00:00:00:00:00:00:00:02",
+                "bgp.update.path_attribute.mp_reach_nlri.next_hop_tree": {
+                  "bgp.update.path_attribute.mp_reach_nlri.next_hop.ipv6": "2001:db8:100::2"
+                },
+                "bgp.update.path_attribute.mp_reach_nlri.nbr_snpa": "0",
+                "bgp.update.path_attribute.mp_reach_nlri": {
+                  "2001:db8:1::/48": {
+                    "bgp.prefix_length": "48",
+                    "bgp.mp_reach_nlri_ipv6_prefix": "2001:db8:1::"
+                  }
+                }
+              },
+              {
+                "bgp.update.path_attribute.flags": "0x40",
+                "bgp.update.path_attribute.flags_tree": {
+                  "bgp.update.path_attribute.flags.optional": "0",
+                  "bgp.update.path_attribute.flags.transitive": "1",
+                  "bgp.update.path_attribute.flags.partial": "0",
+                  "bgp.update.path_attribute.flags.extended_length": "0",
+                  "bgp.update.path_attribute.flags.unused": "0x00"
+                },
+                "bgp.update.path_attribute.type_code": "1",
+                "bgp.update.path_attribute.length": "1",
+                "bgp.update.path_attribute.origin": "0"
+              },
+              {
+                "bgp.update.path_attribute.flags": "0x40",
+                "bgp.update.path_attribute.flags_tree": {
+                  "bgp.update.path_attribute.flags.optional": "0",
+                  "bgp.update.path_attribute.flags.transitive": "1",
+                  "bgp.update.path_attribute.flags.partial": "0",
+                  "bgp.update.path_attribute.flags.extended_length": "0",
+                  "bgp.update.path_attribute.flags.unused": "0x00"
+                },
+                "bgp.update.path_attribute.type_code": "2",
+                "bgp.update.path_attribute.length": "6",
+                "bgp.update.path_attribute.as_path_segment": {
+                  "bgp.update.path_attribute.as_path_segment.type": "2",
+                  "bgp.update.path_attribute.as_path_segment.length": "1",
+                  "bgp.update.path_attribute.as_path_segment.as4": "64496"
+                }
+              }
+            ]
+          }
+        }
+      }
+    }
+  },
+  {
+    "_index": "packets-2001-09-09",
+    "_score": null,
+    "_source": {
+      "layers": {
+        "frame": {
+          "frame.encap_type": "1",
+          "frame.time": "2001-09-09T01:46:52.000000000Z",
+          "frame.time_utc": "2001-09-09T01:46:52.000000000Z",
+          "frame.time_epoch": "2001-09-09T01:46:52.000000000Z",
+          "frame.offset_shift": "0.000000000",
+          "frame.time_delta": "1.000000000",
+          "frame.time_delta_displayed": "1.000000000",
+          "frame.time_relative": "9.000000000",
+          "frame.number": "10",
+          "frame.len": "83",
+          "frame.cap_len": "83",
+          "frame.marked": "0",
+          "frame.ignored": "0",
+          "frame.protocols": "eth:ethertype:ip:tcp:bgp",
+          "frame.encoding": "0"
+        },
+        "eth": {
+          "filtered": "eth"
+        },
+        "ip": {
+          "ip.version": "4",
+          "ip.hdr_len": "20",
+          "ip.dsfield": "0x00",
+          "ip.dsfield_tree": {
+            "ip.dsfield.dscp": "0",
+            "ip.dsfield.ecn": "0"
+          },
+          "ip.len": "69",
+          "ip.id": "0x0000",
+          "ip.flags": "0x02",
+          "ip.flags_tree": {
+            "ip.flags.rb": "0",
+            "ip.flags.df": "1",
+            "ip.flags.mf": "0"
+          },
+          "ip.frag_offset": "0",
+          "ip.ttl": "64",
+          "ip.proto": "6",
+          "ip.checksum": "0x0000",
+          "ip.checksum.status": "2",
+          "ip.src": "198.51.100.2",
+          "ip.addr": [
+            "198.51.100.2",
+            "198.51.100.1"
+          ],
+          "ip.src_host": "198.51.100.2",
+          "ip.host": [
+            "198.51.100.2",
+            "198.51.100.1"
+          ],
+          "ip.dst": "198.51.100.1",
+          "ip.dst_host": "198.51.100.1",
+          "ip.stream": "0"
+        },
+        "tcp": {
+          "tcp.srcport": "40001",
+          "tcp.dstport": "179",
+          "tcp.port": [
+            "40001",
+            "179"
+          ],
+          "tcp.stream": "1",
+          "tcp.stream.pnum": "4",
+          "tcp.completeness": "8",
+          "tcp.completeness_tree": {
+            "tcp.completeness.rst": "0",
+            "tcp.completeness.fin": "0",
+            "tcp.completeness.data": "1",
+            "tcp.completeness.ack": "0",
+            "tcp.completeness.syn-ack": "0",
+            "tcp.completeness.syn": "0",
+            "tcp.completeness.str": "··D···"
+          },
+          "tcp.len": "29",
+          "tcp.seq": "153",
+          "tcp.seq_raw": "153",
+          "tcp.nxtseq": "182",
+          "tcp.ack": "1",
+          "tcp.ack_raw": "1",
+          "tcp.hdr_len": "20",
+          "tcp.flags": "0x0018",
+          "tcp.flags_tree": {
+            "tcp.flags.res": "0",
+            "tcp.flags.ae": "0",
+            "tcp.flags.cwr": "0",
+            "tcp.flags.ece": "0",
+            "tcp.flags.urg": "0",
+            "tcp.flags.ack": "1",
+            "tcp.flags.push": "1",
+            "tcp.flags.reset": "0",
+            "tcp.flags.syn": "0",
+            "tcp.flags.fin": "0",
+            "tcp.flags.str": "·······AP···"
+          },
+          "tcp.window_size_value": "65535",
+          "tcp.window_size": "65535",
+          "tcp.window_size_scalefactor": "-1",
+          "tcp.checksum": "0x0000",
+          "tcp.checksum.status": "2",
+          "tcp.urgent_pointer": "0",
+          "Timestamps": {
+            "tcp.time_relative": "3.000000000",
+            "tcp.time_delta": "1.000000000"
+          },
+          "tcp.stream.client.contiguity_count": "0",
+          "tcp.stream.server.contiguity_count": "1",
+          "tcp.payload": "ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:00:1d:02:00:00:00:06:80:0f:03:00:02:01",
+          "tcp.pdu.size": "29"
+        },
+        "bgp": {
+          "bgp.marker": "ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff",
+          "bgp.length": "29",
+          "bgp.type": "2",
+          "bgp.update.withdrawn_routes.length": "0",
+          "bgp.update.path_attributes.length": "6",
+          "bgp.update.path_attributes": {
+            "bgp.update.path_attribute": {
+              "bgp.update.path_attribute.flags": "0x80",
+              "bgp.update.path_attribute.flags_tree": {
+                "bgp.update.path_attribute.flags.optional": "1",
+                "bgp.update.path_attribute.flags.transitive": "0",
+                "bgp.update.path_attribute.flags.partial": "0",
+                "bgp.update.path_attribute.flags.extended_length": "0",
+                "bgp.update.path_attribute.flags.unused": "0x00"
+              },
+              "bgp.update.path_attribute.type_code": "15",
+              "bgp.update.path_attribute.length": "3",
+              "bgp.update.path_attribute.mp_unreach_nlri.afi": "2",
+              "bgp.update.path_attribute.mp_unreach_nlri.safi": "1",
+              "bgp.update.path_attribute.mp_unreach_nlri": ""
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "_index": "packets-2001-09-09",
+    "_score": null,
+    "_source": {
+      "layers": {
+        "frame": {
+          "frame.encap_type": "1",
+          "frame.time": "2001-09-09T01:46:53.000000000Z",
+          "frame.time_utc": "2001-09-09T01:46:53.000000000Z",
+          "frame.time_epoch": "2001-09-09T01:46:53.000000000Z",
+          "frame.offset_shift": "0.000000000",
+          "frame.time_delta": "1.000000000",
+          "frame.time_delta_displayed": "1.000000000",
+          "frame.time_relative": "10.000000000",
+          "frame.number": "11",
+          "frame.len": "82",
+          "frame.cap_len": "82",
+          "frame.marked": "0",
+          "frame.ignored": "0",
+          "frame.protocols": "eth:ethertype:ip:tcp:bgp",
+          "frame.encoding": "0"
+        },
+        "eth": {
+          "filtered": "eth"
+        },
+        "ip": {
+          "ip.version": "4",
+          "ip.hdr_len": "20",
+          "ip.dsfield": "0x00",
+          "ip.dsfield_tree": {
+            "ip.dsfield.dscp": "0",
+            "ip.dsfield.ecn": "0"
+          },
+          "ip.len": "68",
+          "ip.id": "0x0000",
+          "ip.flags": "0x02",
+          "ip.flags_tree": {
+            "ip.flags.rb": "0",
+            "ip.flags.df": "1",
+            "ip.flags.mf": "0"
+          },
+          "ip.frag_offset": "0",
+          "ip.ttl": "64",
+          "ip.proto": "6",
+          "ip.checksum": "0x0000",
+          "ip.checksum.status": "2",
+          "ip.src": "198.51.100.2",
+          "ip.addr": [
+            "198.51.100.2",
+            "198.51.100.1"
+          ],
+          "ip.src_host": "198.51.100.2",
+          "ip.host": [
+            "198.51.100.2",
+            "198.51.100.1"
+          ],
+          "ip.dst": "198.51.100.1",
+          "ip.dst_host": "198.51.100.1",
+          "ip.stream": "0"
+        },
+        "tcp": {
+          "tcp.srcport": "40003",
+          "tcp.dstport": "179",
+          "tcp.port": [
+            "40003",
+            "179"
+          ],
+          "tcp.stream": "0",
+          "tcp.stream.pnum": "7",
+          "tcp.completeness": "8",
+          "tcp.completeness_tree": {
+            "tcp.completeness.rst": "0",
+            "tcp.completeness.fin": "0",
+            "tcp.completeness.data": "1",
+            "tcp.completeness.ack": "0",
+            "tcp.completeness.syn-ack": "0",
+            "tcp.completeness.syn": "0",
+            "tcp.completeness.str": "··D···"
+          },
+          "tcp.len": "28",
+          "tcp.seq": "254",
+          "tcp.seq_raw": "254",
+          "tcp.nxtseq": "282",
+          "tcp.ack": "1",
+          "tcp.ack_raw": "1",
+          "tcp.hdr_len": "20",
+          "tcp.flags": "0x0018",
+          "tcp.flags_tree": {
+            "tcp.flags.res": "0",
+            "tcp.flags.ae": "0",
+            "tcp.flags.cwr": "0",
+            "tcp.flags.ece": "0",
+            "tcp.flags.urg": "0",
+            "tcp.flags.ack": "1",
+            "tcp.flags.push": "1",
+            "tcp.flags.reset": "0",
+            "tcp.flags.syn": "0",
+            "tcp.flags.fin": "0",
+            "tcp.flags.str": "·······AP···"
+          },
+          "tcp.window_size_value": "65535",
+          "tcp.window_size": "65535",
+          "tcp.window_size_scalefactor": "-1",
+          "tcp.checksum": "0x0000",
+          "tcp.checksum.status": "2",
+          "tcp.urgent_pointer": "0",
+          "Timestamps": {
+            "tcp.time_relative": "10.000000000",
+            "tcp.time_delta": "5.000000000"
+          },
+          "tcp.stream.client.contiguity_count": "0",
+          "tcp.stream.server.contiguity_count": "1",
+          "tcp.payload": "ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:00:1c:02:00:05:20:c6:12:00:01:00:00",
+          "tcp.pdu.size": "28"
+        },
+        "bgp": {
+          "bgp.marker": "ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff",
+          "bgp.length": "28",
+          "bgp.type": "2",
+          "bgp.update.withdrawn_routes.length": "5",
+          "bgp.update.withdrawn_routes": {
+            "198.18.0.1/32": {
+              "bgp.prefix_length": "32",
+              "bgp.withdrawn_prefix": "198.18.0.1"
+            }
+          },
+          "bgp.update.path_attributes.length": "0"
+        }
+      }
+    }
+  },
+  {
+    "_index": "packets-2001-09-09",
+    "_score": null,
+    "_source": {
+      "layers": {
+        "frame": {
+          "frame.encap_type": "1",
+          "frame.time": "2001-09-09T01:46:54.000000000Z",
+          "frame.time_utc": "2001-09-09T01:46:54.000000000Z",
+          "frame.time_epoch": "2001-09-09T01:46:54.000000000Z",
+          "frame.offset_shift": "0.000000000",
+          "frame.time_delta": "1.000000000",
+          "frame.time_delta_displayed": "1.000000000",
+          "frame.time_relative": "11.000000000",
+          "frame.number": "12",
+          "frame.len": "82",
+          "frame.cap_len": "82",
+          "frame.marked": "0",
+          "frame.ignored": "0",
+          "frame.protocols": "eth:ethertype:ip:tcp:bgp",
+          "frame.encoding": "0"
+        },
+        "eth": {
+          "filtered": "eth"
+        },
+        "ip": {
+          "ip.version": "4",
+          "ip.hdr_len": "20",
+          "ip.dsfield": "0x00",
+          "ip.dsfield_tree": {
+            "ip.dsfield.dscp": "0",
+            "ip.dsfield.ecn": "0"
+          },
+          "ip.len": "68",
+          "ip.id": "0x0000",
+          "ip.flags": "0x02",
+          "ip.flags_tree": {
+            "ip.flags.rb": "0",
+            "ip.flags.df": "1",
+            "ip.flags.mf": "0"
+          },
+          "ip.frag_offset": "0",
+          "ip.ttl": "64",
+          "ip.proto": "6",
+          "ip.checksum": "0x0000",
+          "ip.checksum.status": "2",
+          "ip.src": "198.51.100.2",
+          "ip.addr": [
+            "198.51.100.2",
+            "198.51.100.1"
+          ],
+          "ip.src_host": "198.51.100.2",
+          "ip.host": [
+            "198.51.100.2",
+            "198.51.100.1"
+          ],
+          "ip.dst": "198.51.100.1",
+          "ip.dst_host": "198.51.100.1",
+          "ip.stream": "0"
+        },
+        "tcp": {
+          "tcp.srcport": "40001",
+          "tcp.dstport": "179",
+          "tcp.port": [
+            "40001",
+            "179"
+          ],
+          "tcp.stream": "1",
+          "tcp.stream.pnum": "5",
+          "tcp.completeness": "8",
+          "tcp.completeness_tree": {
+            "tcp.completeness.rst": "0",
+            "tcp.completeness.fin": "0",
+            "tcp.completeness.data": "1",
+            "tcp.completeness.ack": "0",
+            "tcp.completeness.syn-ack": "0",
+            "tcp.completeness.syn": "0",
+            "tcp.completeness.str": "··D···"
+          },
+          "tcp.len": "28",
+          "tcp.seq": "182",
+          "tcp.seq_raw": "182",
+          "tcp.nxtseq": "210",
+          "tcp.ack": "1",
+          "tcp.ack_raw": "1",
+          "tcp.hdr_len": "20",
+          "tcp.flags": "0x0018",
+          "tcp.flags_tree": {
+            "tcp.flags.res": "0",
+            "tcp.flags.ae": "0",
+            "tcp.flags.cwr": "0",
+            "tcp.flags.ece": "0",
+            "tcp.flags.urg": "0",
+            "tcp.flags.ack": "1",
+            "tcp.flags.push": "1",
+            "tcp.flags.reset": "0",
+            "tcp.flags.syn": "0",
+            "tcp.flags.fin": "0",
+            "tcp.flags.str": "·······AP···"
+          },
+          "tcp.window_size_value": "65535",
+          "tcp.window_size": "65535",
+          "tcp.window_size_scalefactor": "-1",
+          "tcp.checksum": "0x0000",
+          "tcp.checksum.status": "2",
+          "tcp.urgent_pointer": "0",
+          "Timestamps": {
+            "tcp.time_relative": "5.000000000",
+            "tcp.time_delta": "2.000000000"
+          },
+          "tcp.stream.client.contiguity_count": "0",
+          "tcp.stream.server.contiguity_count": "1",
+          "tcp.payload": "ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:00:1c:02:00:05:20:c6:12:00:01:00:00",
+          "tcp.pdu.size": "28"
+        },
+        "bgp": {
+          "bgp.marker": "ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff",
+          "bgp.length": "28",
+          "bgp.type": "2",
+          "bgp.update.withdrawn_routes.length": "5",
+          "bgp.update.withdrawn_routes": {
+            "198.18.0.1/32": {
+              "bgp.prefix_length": "32",
+              "bgp.withdrawn_prefix": "198.18.0.1"
+            }
+          },
+          "bgp.update.path_attributes.length": "0"
+        }
+      }
+    }
+  },
+  {
+    "_index": "packets-2001-09-09",
+    "_score": null,
+    "_source": {
+      "layers": {
+        "frame": {
+          "frame.encap_type": "1",
+          "frame.time": "2001-09-09T01:46:55.000000000Z",
+          "frame.time_utc": "2001-09-09T01:46:55.000000000Z",
+          "frame.time_epoch": "2001-09-09T01:46:55.000000000Z",
+          "frame.offset_shift": "0.000000000",
+          "frame.time_delta": "1.000000000",
+          "frame.time_delta_displayed": "1.000000000",
+          "frame.time_relative": "12.000000000",
+          "frame.number": "13",
+          "frame.len": "130",
+          "frame.cap_len": "130",
+          "frame.marked": "0",
+          "frame.ignored": "0",
+          "frame.protocols": "eth:ethertype:ip:tcp:bgp",
+          "frame.encoding": "0"
+        },
+        "eth": {
+          "filtered": "eth"
+        },
+        "ip": {
+          "ip.version": "4",
+          "ip.hdr_len": "20",
+          "ip.dsfield": "0x00",
+          "ip.dsfield_tree": {
+            "ip.dsfield.dscp": "0",
+            "ip.dsfield.ecn": "0"
+          },
+          "ip.len": "116",
+          "ip.id": "0x0000",
+          "ip.flags": "0x02",
+          "ip.flags_tree": {
+            "ip.flags.rb": "0",
+            "ip.flags.df": "1",
+            "ip.flags.mf": "0"
+          },
+          "ip.frag_offset": "0",
+          "ip.ttl": "64",
+          "ip.proto": "6",
+          "ip.checksum": "0x0000",
+          "ip.checksum.status": "2",
+          "ip.src": "198.51.100.2",
+          "ip.addr": [
+            "198.51.100.2",
+            "198.51.100.1"
+          ],
+          "ip.src_host": "198.51.100.2",
+          "ip.host": [
+            "198.51.100.2",
+            "198.51.100.1"
+          ],
+          "ip.dst": "198.51.100.1",
+          "ip.dst_host": "198.51.100.1",
+          "ip.stream": "0"
+        },
+        "tcp": {
+          "tcp.srcport": "40001",
+          "tcp.dstport": "179",
+          "tcp.port": [
+            "40001",
+            "179"
+          ],
+          "tcp.stream": "1",
+          "tcp.stream.pnum": "6",
+          "tcp.completeness": "8",
+          "tcp.completeness_tree": {
+            "tcp.completeness.rst": "0",
+            "tcp.completeness.fin": "0",
+            "tcp.completeness.data": "1",
+            "tcp.completeness.ack": "0",
+            "tcp.completeness.syn-ack": "0",
+            "tcp.completeness.syn": "0",
+            "tcp.completeness.str": "··D···"
+          },
+          "tcp.len": "76",
+          "tcp.seq": "210",
+          "tcp.seq_raw": "210",
+          "tcp.nxtseq": "286",
+          "tcp.ack": "1",
+          "tcp.ack_raw": "1",
+          "tcp.hdr_len": "20",
+          "tcp.flags": "0x0018",
+          "tcp.flags_tree": {
+            "tcp.flags.res": "0",
+            "tcp.flags.ae": "0",
+            "tcp.flags.cwr": "0",
+            "tcp.flags.ece": "0",
+            "tcp.flags.urg": "0",
+            "tcp.flags.ack": "1",
+            "tcp.flags.push": "1",
+            "tcp.flags.reset": "0",
+            "tcp.flags.syn": "0",
+            "tcp.flags.fin": "0",
+            "tcp.flags.str": "·······AP···"
+          },
+          "tcp.window_size_value": "65535",
+          "tcp.window_size": "65535",
+          "tcp.window_size_scalefactor": "-1",
+          "tcp.checksum": "0x0000",
+          "tcp.checksum.status": "2",
+          "tcp.urgent_pointer": "0",
+          "Timestamps": {
+            "tcp.time_relative": "6.000000000",
+            "tcp.time_delta": "1.000000000"
+          },
+          "tcp.stream.client.contiguity_count": "0",
+          "tcp.stream.server.contiguity_count": "1",
+          "tcp.payload": "ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:00:4c:02:00:00:00:35:90:0e:00:0e:00:01:01:04:c6:33:64:02:00:20:c6:12:00:02:40:01:01:00:40:02:06:02:01:00:00:fb:f0:c0:08:04:fb:ef:fe:9a:c0:20:0c:00:00:fb:f0:00:00:00:01:00:00:00:02",
+          "tcp.pdu.size": "76"
+        },
+        "bgp": {
+          "bgp.marker": "ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff",
+          "bgp.length": "76",
+          "bgp.type": "2",
+          "bgp.update.withdrawn_routes.length": "0",
+          "bgp.update.path_attributes.length": "53",
+          "bgp.update.path_attributes": {
+            "bgp.update.path_attribute": [
+              {
+                "bgp.update.path_attribute.flags": "0x90",
+                "bgp.update.path_attribute.flags_tree": {
+                  "bgp.update.path_attribute.flags.optional": "1",
+                  "bgp.update.path_attribute.flags.transitive": "0",
+                  "bgp.update.path_attribute.flags.partial": "0",
+                  "bgp.update.path_attribute.flags.extended_length": "1",
+                  "bgp.update.path_attribute.flags.unused": "0x00"
+                },
+                "bgp.update.path_attribute.type_code": "14",
+                "bgp.update.path_attribute.length": "14",
+                "bgp.update.path_attribute.mp_reach_nlri.afi": "1",
+                "bgp.update.path_attribute.mp_reach_nlri.safi": "1",
+                "bgp.update.path_attribute.mp_reach_nlri.next_hop": "04:c6:33:64:02",
+                "bgp.update.path_attribute.mp_reach_nlri.next_hop_tree": {
+                  "bgp.update.path_attribute.mp_reach_nlri.next_hop.ipv4": "198.51.100.2"
+                },
+                "bgp.update.path_attribute.mp_reach_nlri.nbr_snpa": "0",
+                "bgp.update.path_attribute.mp_reach_nlri": {
+                  "198.18.0.2/32": {
+                    "bgp.prefix_length": "32",
+                    "bgp.mp_reach_nlri_ipv4_prefix": "198.18.0.2"
+                  }
+                }
+              },
+              {
+                "bgp.update.path_attribute.flags": "0x40",
+                "bgp.update.path_attribute.flags_tree": {
+                  "bgp.update.path_attribute.flags.optional": "0",
+                  "bgp.update.path_attribute.flags.transitive": "1",
+                  "bgp.update.path_attribute.flags.partial": "0",
+                  "bgp.update.path_attribute.flags.extended_length": "0",
+                  "bgp.update.path_attribute.flags.unused": "0x00"
+                },
+                "bgp.update.path_attribute.type_code": "1",
+                "bgp.update.path_attribute.length": "1",
+                "bgp.update.path_attribute.origin": "0"
+              },
+              {
+                "bgp.update.path_attribute.flags": "0x40",
+                "bgp.update.path_attribute.flags_tree": {
+                  "bgp.update.path_attribute.flags.optional": "0",
+                  "bgp.update.path_attribute.flags.transitive": "1",
+                  "bgp.update.path_attribute.flags.partial": "0",
+                  "bgp.update.path_attribute.flags.extended_length": "0",
+                  "bgp.update.path_attribute.flags.unused": "0x00"
+                },
+                "bgp.update.path_attribute.type_code": "2",
+                "bgp.update.path_attribute.length": "6",
+                "bgp.update.path_attribute.as_path_segment": {
+                  "bgp.update.path_attribute.as_path_segment.type": "2",
+                  "bgp.update.path_attribute.as_path_segment.length": "1",
+                  "bgp.update.path_attribute.as_path_segment.as4": "64496"
+                }
+              },
+              {
+                "bgp.update.path_attribute.flags": "0xc0",
+                "bgp.update.path_attribute.flags_tree": {
+                  "bgp.update.path_attribute.flags.optional": "1",
+                  "bgp.update.path_attribute.flags.transitive": "1",
+                  "bgp.update.path_attribute.flags.partial": "0",
+                  "bgp.update.path_attribute.flags.extended_length": "0",
+                  "bgp.update.path_attribute.flags.unused": "0x00"
+                },
+                "bgp.update.path_attribute.type_code": "8",
+                "bgp.update.path_attribute.length": "4",
+                "bgp.update.path_attribute.communities": {
+                  "bgp.update.path_attribute.community": {
+                    "bgp.update.path_attribute.community_as": "64495",
+                    "bgp.update.path_attribute.community_value": "65178"
+                  }
+                }
+              },
+              {
+                "bgp.update.path_attribute.flags": "0xc0",
+                "bgp.update.path_attribute.flags_tree": {
+                  "bgp.update.path_attribute.flags.optional": "1",
+                  "bgp.update.path_attribute.flags.transitive": "1",
+                  "bgp.update.path_attribute.flags.partial": "0",
+                  "bgp.update.path_attribute.flags.extended_length": "0",
+                  "bgp.update.path_attribute.flags.unused": "0x00"
+                },
+                "bgp.update.path_attribute.type_code": "32",
+                "bgp.update.path_attribute.length": "12",
+                "bgp.large_communities": "[ Null ]",
+                "bgp.large_communities_tree": {
+                  "bgp.large_communities.ga": "64496",
+                  "bgp.large_communities.ldp1": "1",
+                  "bgp.large_communities.ldp2": "2"
+                }
+              }
+            ]
+          }
+        }
+      }
+    }
+  },
+  {
+    "_index": "packets-2001-09-09",
+    "_score": null,
+    "_source": {
+      "layers": {
+        "frame": {
+          "frame.encap_type": "1",
+          "frame.time": "2001-09-09T01:46:56.000000000Z",
+          "frame.time_utc": "2001-09-09T01:46:56.000000000Z",
+          "frame.time_epoch": "2001-09-09T01:46:56.000000000Z",
+          "frame.offset_shift": "0.000000000",
+          "frame.time_delta": "1.000000000",
+          "frame.time_delta_displayed": "1.000000000",
+          "frame.time_relative": "13.000000000",
+          "frame.number": "14",
+          "frame.len": "137",
+          "frame.cap_len": "137",
+          "frame.marked": "0",
+          "frame.ignored": "0",
+          "frame.protocols": "eth:ethertype:ip:tcp:bgp",
+          "frame.encoding": "0"
+        },
+        "eth": {
+          "filtered": "eth"
+        },
+        "ip": {
+          "ip.version": "4",
+          "ip.hdr_len": "20",
+          "ip.dsfield": "0x00",
+          "ip.dsfield_tree": {
+            "ip.dsfield.dscp": "0",
+            "ip.dsfield.ecn": "0"
+          },
+          "ip.len": "123",
+          "ip.id": "0x0000",
+          "ip.flags": "0x02",
+          "ip.flags_tree": {
+            "ip.flags.rb": "0",
+            "ip.flags.df": "1",
+            "ip.flags.mf": "0"
+          },
+          "ip.frag_offset": "0",
+          "ip.ttl": "64",
+          "ip.proto": "6",
+          "ip.checksum": "0x0000",
+          "ip.checksum.status": "2",
+          "ip.src": "198.51.100.2",
+          "ip.addr": [
+            "198.51.100.2",
+            "198.51.100.1"
+          ],
+          "ip.src_host": "198.51.100.2",
+          "ip.host": [
+            "198.51.100.2",
+            "198.51.100.1"
+          ],
+          "ip.dst": "198.51.100.1",
+          "ip.dst_host": "198.51.100.1",
+          "ip.stream": "0"
+        },
+        "tcp": {
+          "tcp.srcport": "40003",
+          "tcp.dstport": "179",
+          "tcp.port": [
+            "40003",
+            "179"
+          ],
+          "tcp.stream": "0",
+          "tcp.stream.pnum": "8",
+          "tcp.completeness": "8",
+          "tcp.completeness_tree": {
+            "tcp.completeness.rst": "0",
+            "tcp.completeness.fin": "0",
+            "tcp.completeness.data": "1",
+            "tcp.completeness.ack": "0",
+            "tcp.completeness.syn-ack": "0",
+            "tcp.completeness.syn": "0",
+            "tcp.completeness.str": "··D···"
+          },
+          "tcp.len": "83",
+          "tcp.seq": "282",
+          "tcp.seq_raw": "282",
+          "tcp.nxtseq": "365",
+          "tcp.ack": "1",
+          "tcp.ack_raw": "1",
+          "tcp.hdr_len": "20",
+          "tcp.flags": "0x0018",
+          "tcp.flags_tree": {
+            "tcp.flags.res": "0",
+            "tcp.flags.ae": "0",
+            "tcp.flags.cwr": "0",
+            "tcp.flags.ece": "0",
+            "tcp.flags.urg": "0",
+            "tcp.flags.ack": "1",
+            "tcp.flags.push": "1",
+            "tcp.flags.reset": "0",
+            "tcp.flags.syn": "0",
+            "tcp.flags.fin": "0",
+            "tcp.flags.str": "·······AP···"
+          },
+          "tcp.window_size_value": "65535",
+          "tcp.window_size": "65535",
+          "tcp.window_size_scalefactor": "-1",
+          "tcp.checksum": "0x0000",
+          "tcp.checksum.status": "2",
+          "tcp.urgent_pointer": "0",
+          "Timestamps": {
+            "tcp.time_relative": "13.000000000",
+            "tcp.time_delta": "3.000000000"
+          },
+          "tcp.stream.client.contiguity_count": "0",
+          "tcp.stream.server.contiguity_count": "1",
+          "tcp.payload": "ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:00:53:02:00:00:00:3c:90:0e:00:0e:00:01:01:04:c6:33:64:02:00:20:c6:12:00:02:40:01:01:00:40:02:06:02:01:00:00:fb:f0:40:05:04:00:00:00:64:c0:08:04:fb:ef:fe:9a:c0:20:0c:00:00:fb:f0:00:00:00:01:00:00:00:02",
+          "tcp.pdu.size": "83"
+        },
+        "bgp": {
+          "bgp.marker": "ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff",
+          "bgp.length": "83",
+          "bgp.type": "2",
+          "bgp.update.withdrawn_routes.length": "0",
+          "bgp.update.path_attributes.length": "60",
+          "bgp.update.path_attributes": {
+            "bgp.update.path_attribute": [
+              {
+                "bgp.update.path_attribute.flags": "0x90",
+                "bgp.update.path_attribute.flags_tree": {
+                  "bgp.update.path_attribute.flags.optional": "1",
+                  "bgp.update.path_attribute.flags.transitive": "0",
+                  "bgp.update.path_attribute.flags.partial": "0",
+                  "bgp.update.path_attribute.flags.extended_length": "1",
+                  "bgp.update.path_attribute.flags.unused": "0x00"
+                },
+                "bgp.update.path_attribute.type_code": "14",
+                "bgp.update.path_attribute.length": "14",
+                "bgp.update.path_attribute.mp_reach_nlri.afi": "1",
+                "bgp.update.path_attribute.mp_reach_nlri.safi": "1",
+                "bgp.update.path_attribute.mp_reach_nlri.next_hop": "04:c6:33:64:02",
+                "bgp.update.path_attribute.mp_reach_nlri.next_hop_tree": {
+                  "bgp.update.path_attribute.mp_reach_nlri.next_hop.ipv4": "198.51.100.2"
+                },
+                "bgp.update.path_attribute.mp_reach_nlri.nbr_snpa": "0",
+                "bgp.update.path_attribute.mp_reach_nlri": {
+                  "198.18.0.2/32": {
+                    "bgp.prefix_length": "32",
+                    "bgp.mp_reach_nlri_ipv4_prefix": "198.18.0.2"
+                  }
+                }
+              },
+              {
+                "bgp.update.path_attribute.flags": "0x40",
+                "bgp.update.path_attribute.flags_tree": {
+                  "bgp.update.path_attribute.flags.optional": "0",
+                  "bgp.update.path_attribute.flags.transitive": "1",
+                  "bgp.update.path_attribute.flags.partial": "0",
+                  "bgp.update.path_attribute.flags.extended_length": "0",
+                  "bgp.update.path_attribute.flags.unused": "0x00"
+                },
+                "bgp.update.path_attribute.type_code": "1",
+                "bgp.update.path_attribute.length": "1",
+                "bgp.update.path_attribute.origin": "0"
+              },
+              {
+                "bgp.update.path_attribute.flags": "0x40",
+                "bgp.update.path_attribute.flags_tree": {
+                  "bgp.update.path_attribute.flags.optional": "0",
+                  "bgp.update.path_attribute.flags.transitive": "1",
+                  "bgp.update.path_attribute.flags.partial": "0",
+                  "bgp.update.path_attribute.flags.extended_length": "0",
+                  "bgp.update.path_attribute.flags.unused": "0x00"
+                },
+                "bgp.update.path_attribute.type_code": "2",
+                "bgp.update.path_attribute.length": "6",
+                "bgp.update.path_attribute.as_path_segment": {
+                  "bgp.update.path_attribute.as_path_segment.type": "2",
+                  "bgp.update.path_attribute.as_path_segment.length": "1",
+                  "bgp.update.path_attribute.as_path_segment.as4": "64496"
+                }
+              },
+              {
+                "bgp.update.path_attribute.flags": "0x40",
+                "bgp.update.path_attribute.flags_tree": {
+                  "bgp.update.path_attribute.flags.optional": "0",
+                  "bgp.update.path_attribute.flags.transitive": "1",
+                  "bgp.update.path_attribute.flags.partial": "0",
+                  "bgp.update.path_attribute.flags.extended_length": "0",
+                  "bgp.update.path_attribute.flags.unused": "0x00"
+                },
+                "bgp.update.path_attribute.type_code": "5",
+                "bgp.update.path_attribute.length": "4",
+                "bgp.update.path_attribute.local_pref": "100"
+              },
+              {
+                "bgp.update.path_attribute.flags": "0xc0",
+                "bgp.update.path_attribute.flags_tree": {
+                  "bgp.update.path_attribute.flags.optional": "1",
+                  "bgp.update.path_attribute.flags.transitive": "1",
+                  "bgp.update.path_attribute.flags.partial": "0",
+                  "bgp.update.path_attribute.flags.extended_length": "0",
+                  "bgp.update.path_attribute.flags.unused": "0x00"
+                },
+                "bgp.update.path_attribute.type_code": "8",
+                "bgp.update.path_attribute.length": "4",
+                "bgp.update.path_attribute.communities": {
+                  "bgp.update.path_attribute.community": {
+                    "bgp.update.path_attribute.community_as": "64495",
+                    "bgp.update.path_attribute.community_value": "65178"
+                  }
+                }
+              },
+              {
+                "bgp.update.path_attribute.flags": "0xc0",
+                "bgp.update.path_attribute.flags_tree": {
+                  "bgp.update.path_attribute.flags.optional": "1",
+                  "bgp.update.path_attribute.flags.transitive": "1",
+                  "bgp.update.path_attribute.flags.partial": "0",
+                  "bgp.update.path_attribute.flags.extended_length": "0",
+                  "bgp.update.path_attribute.flags.unused": "0x00"
+                },
+                "bgp.update.path_attribute.type_code": "32",
+                "bgp.update.path_attribute.length": "12",
+                "bgp.large_communities": "[ Null ]",
+                "bgp.large_communities_tree": {
+                  "bgp.large_communities.ga": "64496",
+                  "bgp.large_communities.ldp1": "1",
+                  "bgp.large_communities.ldp2": "2"
+                }
+              }
+            ]
+          }
+        }
+      }
+    }
+  },
+  {
+    "_index": "packets-2001-09-09",
+    "_score": null,
+    "_source": {
+      "layers": {
+        "frame": {
+          "frame.encap_type": "1",
+          "frame.time": "2001-09-09T01:46:58.000000000Z",
+          "frame.time_utc": "2001-09-09T01:46:58.000000000Z",
+          "frame.time_epoch": "2001-09-09T01:46:58.000000000Z",
+          "frame.offset_shift": "0.000000000",
+          "frame.time_delta": "2.000000000",
+          "frame.time_delta_displayed": "2.000000000",
+          "frame.time_relative": "15.000000000",
+          "frame.number": "15",
+          "frame.len": "108",
+          "frame.cap_len": "108",
+          "frame.marked": "0",
+          "frame.ignored": "0",
+          "frame.protocols": "eth:ethertype:ip:tcp:bgp",
+          "frame.encoding": "0"
+        },
+        "eth": {
+          "filtered": "eth"
+        },
+        "ip": {
+          "ip.version": "4",
+          "ip.hdr_len": "20",
+          "ip.dsfield": "0x00",
+          "ip.dsfield_tree": {
+            "ip.dsfield.dscp": "0",
+            "ip.dsfield.ecn": "0"
+          },
+          "ip.len": "94",
+          "ip.id": "0x0000",
+          "ip.flags": "0x02",
+          "ip.flags_tree": {
+            "ip.flags.rb": "0",
+            "ip.flags.df": "1",
+            "ip.flags.mf": "0"
+          },
+          "ip.frag_offset": "0",
+          "ip.ttl": "64",
+          "ip.proto": "6",
+          "ip.checksum": "0x0000",
+          "ip.checksum.status": "2",
+          "ip.src": "198.51.100.2",
+          "ip.addr": [
+            "198.51.100.2",
+            "198.51.100.1"
+          ],
+          "ip.src_host": "198.51.100.2",
+          "ip.host": [
+            "198.51.100.2",
+            "198.51.100.1"
+          ],
+          "ip.dst": "198.51.100.1",
+          "ip.dst_host": "198.51.100.1",
+          "ip.stream": "0"
+        },
+        "tcp": {
+          "tcp.srcport": "40000",
+          "tcp.dstport": "179",
+          "tcp.port": [
+            "40000",
+            "179"
+          ],
+          "tcp.stream": "2",
+          "tcp.stream.pnum": "1",
+          "tcp.completeness": "0",
+          "tcp.completeness_tree": {
+            "tcp.completeness.rst": "0",
+            "tcp.completeness.fin": "0",
+            "tcp.completeness.data": "0",
+            "tcp.completeness.ack": "0",
+            "tcp.completeness.syn-ack": "0",
+            "tcp.completeness.syn": "0",
+            "tcp.completeness.str": "[ Null ]"
+          },
+          "tcp.len": "54",
+          "tcp.seq": "1",
+          "tcp.seq_raw": "1",
+          "tcp.nxtseq": "55",
+          "tcp.ack": "1",
+          "tcp.ack_raw": "1",
+          "tcp.hdr_len": "20",
+          "tcp.flags": "0x0018",
+          "tcp.flags_tree": {
+            "tcp.flags.res": "0",
+            "tcp.flags.ae": "0",
+            "tcp.flags.cwr": "0",
+            "tcp.flags.ece": "0",
+            "tcp.flags.urg": "0",
+            "tcp.flags.ack": "1",
+            "tcp.flags.push": "1",
+            "tcp.flags.reset": "0",
+            "tcp.flags.syn": "0",
+            "tcp.flags.fin": "0",
+            "tcp.flags.str": "·······AP···"
+          },
+          "tcp.window_size_value": "65535",
+          "tcp.window_size": "65535",
+          "tcp.window_size_scalefactor": "-1",
+          "tcp.checksum": "0x0000",
+          "tcp.checksum.status": "2",
+          "tcp.urgent_pointer": "0",
+          "Timestamps": {
+            "tcp.time_relative": "0.000000000",
+            "tcp.time_delta": "0.000000000"
+          },
+          "tcp.stream.client.contiguity_count": "0",
+          "tcp.stream.server.contiguity_count": "1",
+          "tcp.payload": "ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:00:36:02:00:00:00:1f:90:0e:00:0e:00:01:01:04:c6:33:64:02:00:20:c6:12:ff:01:40:01:01:00:40:02:06:02:01:00:00:fb:f0",
+          "tcp.pdu.size": "54"
+        },
+        "bgp": {
+          "bgp.marker": "ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff",
+          "bgp.length": "54",
+          "bgp.type": "2",
+          "bgp.update.withdrawn_routes.length": "0",
+          "bgp.update.path_attributes.length": "31",
+          "bgp.update.path_attributes": {
+            "bgp.update.path_attribute": [
+              {
+                "bgp.update.path_attribute.flags": "0x90",
+                "bgp.update.path_attribute.flags_tree": {
+                  "bgp.update.path_attribute.flags.optional": "1",
+                  "bgp.update.path_attribute.flags.transitive": "0",
+                  "bgp.update.path_attribute.flags.partial": "0",
+                  "bgp.update.path_attribute.flags.extended_length": "1",
+                  "bgp.update.path_attribute.flags.unused": "0x00"
+                },
+                "bgp.update.path_attribute.type_code": "14",
+                "bgp.update.path_attribute.length": "14",
+                "bgp.update.path_attribute.mp_reach_nlri.afi": "1",
+                "bgp.update.path_attribute.mp_reach_nlri.safi": "1",
+                "bgp.update.path_attribute.mp_reach_nlri.next_hop": "04:c6:33:64:02",
+                "bgp.update.path_attribute.mp_reach_nlri.next_hop_tree": {
+                  "bgp.update.path_attribute.mp_reach_nlri.next_hop.ipv4": "198.51.100.2"
+                },
+                "bgp.update.path_attribute.mp_reach_nlri.nbr_snpa": "0",
+                "bgp.update.path_attribute.mp_reach_nlri": {
+                  "198.18.255.1/32": {
+                    "bgp.prefix_length": "32",
+                    "bgp.mp_reach_nlri_ipv4_prefix": "198.18.255.1"
+                  }
+                }
+              },
+              {
+                "bgp.update.path_attribute.flags": "0x40",
+                "bgp.update.path_attribute.flags_tree": {
+                  "bgp.update.path_attribute.flags.optional": "0",
+                  "bgp.update.path_attribute.flags.transitive": "1",
+                  "bgp.update.path_attribute.flags.partial": "0",
+                  "bgp.update.path_attribute.flags.extended_length": "0",
+                  "bgp.update.path_attribute.flags.unused": "0x00"
+                },
+                "bgp.update.path_attribute.type_code": "1",
+                "bgp.update.path_attribute.length": "1",
+                "bgp.update.path_attribute.origin": "0"
+              },
+              {
+                "bgp.update.path_attribute.flags": "0x40",
+                "bgp.update.path_attribute.flags_tree": {
+                  "bgp.update.path_attribute.flags.optional": "0",
+                  "bgp.update.path_attribute.flags.transitive": "1",
+                  "bgp.update.path_attribute.flags.partial": "0",
+                  "bgp.update.path_attribute.flags.extended_length": "0",
+                  "bgp.update.path_attribute.flags.unused": "0x00"
+                },
+                "bgp.update.path_attribute.type_code": "2",
+                "bgp.update.path_attribute.length": "6",
+                "bgp.update.path_attribute.as_path_segment": {
+                  "bgp.update.path_attribute.as_path_segment.type": "2",
+                  "bgp.update.path_attribute.as_path_segment.length": "1",
+                  "bgp.update.path_attribute.as_path_segment.as4": "64496"
+                }
+              }
+            ]
+          }
+        }
+      }
+    }
+  },
+  {
+    "_index": "packets-2001-09-09",
+    "_score": null,
+    "_source": {
+      "layers": {
+        "frame": {
+          "frame.encap_type": "1",
+          "frame.time": "2001-09-09T01:46:59.000000000Z",
+          "frame.time_utc": "2001-09-09T01:46:59.000000000Z",
+          "frame.time_epoch": "2001-09-09T01:46:59.000000000Z",
+          "frame.offset_shift": "0.000000000",
+          "frame.time_delta": "1.000000000",
+          "frame.time_delta_displayed": "1.000000000",
+          "frame.time_relative": "16.000000000",
+          "frame.number": "16",
+          "frame.len": "130",
+          "frame.cap_len": "130",
+          "frame.marked": "0",
+          "frame.ignored": "0",
+          "frame.protocols": "eth:ethertype:ip:tcp:bgp",
+          "frame.encoding": "0"
+        },
+        "eth": {
+          "filtered": "eth"
+        },
+        "ip": {
+          "ip.version": "4",
+          "ip.hdr_len": "20",
+          "ip.dsfield": "0x00",
+          "ip.dsfield_tree": {
+            "ip.dsfield.dscp": "0",
+            "ip.dsfield.ecn": "0"
+          },
+          "ip.len": "116",
+          "ip.id": "0x0000",
+          "ip.flags": "0x02",
+          "ip.flags_tree": {
+            "ip.flags.rb": "0",
+            "ip.flags.df": "1",
+            "ip.flags.mf": "0"
+          },
+          "ip.frag_offset": "0",
+          "ip.ttl": "64",
+          "ip.proto": "6",
+          "ip.checksum": "0x0000",
+          "ip.checksum.status": "2",
+          "ip.src": "198.51.100.2",
+          "ip.addr": [
+            "198.51.100.2",
+            "198.51.100.1"
+          ],
+          "ip.src_host": "198.51.100.2",
+          "ip.host": [
+            "198.51.100.2",
+            "198.51.100.1"
+          ],
+          "ip.dst": "198.51.100.1",
+          "ip.dst_host": "198.51.100.1",
+          "ip.stream": "0"
+        },
+        "tcp": {
+          "tcp.srcport": "40000",
+          "tcp.dstport": "179",
+          "tcp.port": [
+            "40000",
+            "179"
+          ],
+          "tcp.stream": "2",
+          "tcp.stream.pnum": "2",
+          "tcp.completeness": "8",
+          "tcp.completeness_tree": {
+            "tcp.completeness.rst": "0",
+            "tcp.completeness.fin": "0",
+            "tcp.completeness.data": "1",
+            "tcp.completeness.ack": "0",
+            "tcp.completeness.syn-ack": "0",
+            "tcp.completeness.syn": "0",
+            "tcp.completeness.str": "··D···"
+          },
+          "tcp.len": "76",
+          "tcp.seq": "55",
+          "tcp.seq_raw": "55",
+          "tcp.nxtseq": "131",
+          "tcp.ack": "1",
+          "tcp.ack_raw": "1",
+          "tcp.hdr_len": "20",
+          "tcp.flags": "0x0018",
+          "tcp.flags_tree": {
+            "tcp.flags.res": "0",
+            "tcp.flags.ae": "0",
+            "tcp.flags.cwr": "0",
+            "tcp.flags.ece": "0",
+            "tcp.flags.urg": "0",
+            "tcp.flags.ack": "1",
+            "tcp.flags.push": "1",
+            "tcp.flags.reset": "0",
+            "tcp.flags.syn": "0",
+            "tcp.flags.fin": "0",
+            "tcp.flags.str": "·······AP···"
+          },
+          "tcp.window_size_value": "65535",
+          "tcp.window_size": "65535",
+          "tcp.window_size_scalefactor": "-1",
+          "tcp.checksum": "0x0000",
+          "tcp.checksum.status": "2",
+          "tcp.urgent_pointer": "0",
+          "Timestamps": {
+            "tcp.time_relative": "1.000000000",
+            "tcp.time_delta": "1.000000000"
+          },
+          "tcp.stream.client.contiguity_count": "0",
+          "tcp.stream.server.contiguity_count": "1",
+          "tcp.payload": "ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:00:4c:02:00:00:00:35:90:0e:00:0e:00:01:01:04:c6:33:64:02:00:20:c6:12:00:02:40:01:01:00:40:02:06:02:01:00:00:fb:f0:c0:08:04:fb:ef:fe:9a:c0:20:0c:00:00:fb:f0:00:00:00:01:00:00:00:02",
+          "tcp.pdu.size": "76"
+        },
+        "bgp": {
+          "bgp.marker": "ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff",
+          "bgp.length": "76",
+          "bgp.type": "2",
+          "bgp.update.withdrawn_routes.length": "0",
+          "bgp.update.path_attributes.length": "53",
+          "bgp.update.path_attributes": {
+            "bgp.update.path_attribute": [
+              {
+                "bgp.update.path_attribute.flags": "0x90",
+                "bgp.update.path_attribute.flags_tree": {
+                  "bgp.update.path_attribute.flags.optional": "1",
+                  "bgp.update.path_attribute.flags.transitive": "0",
+                  "bgp.update.path_attribute.flags.partial": "0",
+                  "bgp.update.path_attribute.flags.extended_length": "1",
+                  "bgp.update.path_attribute.flags.unused": "0x00"
+                },
+                "bgp.update.path_attribute.type_code": "14",
+                "bgp.update.path_attribute.length": "14",
+                "bgp.update.path_attribute.mp_reach_nlri.afi": "1",
+                "bgp.update.path_attribute.mp_reach_nlri.safi": "1",
+                "bgp.update.path_attribute.mp_reach_nlri.next_hop": "04:c6:33:64:02",
+                "bgp.update.path_attribute.mp_reach_nlri.next_hop_tree": {
+                  "bgp.update.path_attribute.mp_reach_nlri.next_hop.ipv4": "198.51.100.2"
+                },
+                "bgp.update.path_attribute.mp_reach_nlri.nbr_snpa": "0",
+                "bgp.update.path_attribute.mp_reach_nlri": {
+                  "198.18.0.2/32": {
+                    "bgp.prefix_length": "32",
+                    "bgp.mp_reach_nlri_ipv4_prefix": "198.18.0.2"
+                  }
+                }
+              },
+              {
+                "bgp.update.path_attribute.flags": "0x40",
+                "bgp.update.path_attribute.flags_tree": {
+                  "bgp.update.path_attribute.flags.optional": "0",
+                  "bgp.update.path_attribute.flags.transitive": "1",
+                  "bgp.update.path_attribute.flags.partial": "0",
+                  "bgp.update.path_attribute.flags.extended_length": "0",
+                  "bgp.update.path_attribute.flags.unused": "0x00"
+                },
+                "bgp.update.path_attribute.type_code": "1",
+                "bgp.update.path_attribute.length": "1",
+                "bgp.update.path_attribute.origin": "0"
+              },
+              {
+                "bgp.update.path_attribute.flags": "0x40",
+                "bgp.update.path_attribute.flags_tree": {
+                  "bgp.update.path_attribute.flags.optional": "0",
+                  "bgp.update.path_attribute.flags.transitive": "1",
+                  "bgp.update.path_attribute.flags.partial": "0",
+                  "bgp.update.path_attribute.flags.extended_length": "0",
+                  "bgp.update.path_attribute.flags.unused": "0x00"
+                },
+                "bgp.update.path_attribute.type_code": "2",
+                "bgp.update.path_attribute.length": "6",
+                "bgp.update.path_attribute.as_path_segment": {
+                  "bgp.update.path_attribute.as_path_segment.type": "2",
+                  "bgp.update.path_attribute.as_path_segment.length": "1",
+                  "bgp.update.path_attribute.as_path_segment.as4": "64496"
+                }
+              },
+              {
+                "bgp.update.path_attribute.flags": "0xc0",
+                "bgp.update.path_attribute.flags_tree": {
+                  "bgp.update.path_attribute.flags.optional": "1",
+                  "bgp.update.path_attribute.flags.transitive": "1",
+                  "bgp.update.path_attribute.flags.partial": "0",
+                  "bgp.update.path_attribute.flags.extended_length": "0",
+                  "bgp.update.path_attribute.flags.unused": "0x00"
+                },
+                "bgp.update.path_attribute.type_code": "8",
+                "bgp.update.path_attribute.length": "4",
+                "bgp.update.path_attribute.communities": {
+                  "bgp.update.path_attribute.community": {
+                    "bgp.update.path_attribute.community_as": "64495",
+                    "bgp.update.path_attribute.community_value": "65178"
+                  }
+                }
+              },
+              {
+                "bgp.update.path_attribute.flags": "0xc0",
+                "bgp.update.path_attribute.flags_tree": {
+                  "bgp.update.path_attribute.flags.optional": "1",
+                  "bgp.update.path_attribute.flags.transitive": "1",
+                  "bgp.update.path_attribute.flags.partial": "0",
+                  "bgp.update.path_attribute.flags.extended_length": "0",
+                  "bgp.update.path_attribute.flags.unused": "0x00"
+                },
+                "bgp.update.path_attribute.type_code": "32",
+                "bgp.update.path_attribute.length": "12",
+                "bgp.large_communities": "[ Null ]",
+                "bgp.large_communities_tree": {
+                  "bgp.large_communities.ga": "64496",
+                  "bgp.large_communities.ldp1": "1",
+                  "bgp.large_communities.ldp2": "2"
+                }
+              }
+            ]
+          }
+        }
+      }
+    }
+  },
+  {
+    "_index": "packets-2001-09-09",
+    "_score": null,
+    "_source": {
+      "layers": {
+        "frame": {
+          "frame.encap_type": "1",
+          "frame.time": "2001-09-09T01:47:00.000000000Z",
+          "frame.time_utc": "2001-09-09T01:47:00.000000000Z",
+          "frame.time_epoch": "2001-09-09T01:47:00.000000000Z",
+          "frame.offset_shift": "0.000000000",
+          "frame.time_delta": "1.000000000",
+          "frame.time_delta_displayed": "1.000000000",
+          "frame.time_relative": "17.000000000",
+          "frame.number": "17",
+          "frame.len": "122",
+          "frame.cap_len": "122",
+          "frame.marked": "0",
+          "frame.ignored": "0",
+          "frame.protocols": "eth:ethertype:ip:tcp:bgp",
+          "frame.encoding": "0"
+        },
+        "eth": {
+          "filtered": "eth"
+        },
+        "ip": {
+          "ip.version": "4",
+          "ip.hdr_len": "20",
+          "ip.dsfield": "0x00",
+          "ip.dsfield_tree": {
+            "ip.dsfield.dscp": "0",
+            "ip.dsfield.ecn": "0"
+          },
+          "ip.len": "108",
+          "ip.id": "0x0000",
+          "ip.flags": "0x02",
+          "ip.flags_tree": {
+            "ip.flags.rb": "0",
+            "ip.flags.df": "1",
+            "ip.flags.mf": "0"
+          },
+          "ip.frag_offset": "0",
+          "ip.ttl": "64",
+          "ip.proto": "6",
+          "ip.checksum": "0x0000",
+          "ip.checksum.status": "2",
+          "ip.src": "198.51.100.2",
+          "ip.addr": [
+            "198.51.100.2",
+            "198.51.100.1"
+          ],
+          "ip.src_host": "198.51.100.2",
+          "ip.host": [
+            "198.51.100.2",
+            "198.51.100.1"
+          ],
+          "ip.dst": "198.51.100.1",
+          "ip.dst_host": "198.51.100.1",
+          "ip.stream": "0"
+        },
+        "tcp": {
+          "tcp.srcport": "40000",
+          "tcp.dstport": "179",
+          "tcp.port": [
+            "40000",
+            "179"
+          ],
+          "tcp.stream": "2",
+          "tcp.stream.pnum": "3",
+          "tcp.completeness": "8",
+          "tcp.completeness_tree": {
+            "tcp.completeness.rst": "0",
+            "tcp.completeness.fin": "0",
+            "tcp.completeness.data": "1",
+            "tcp.completeness.ack": "0",
+            "tcp.completeness.syn-ack": "0",
+            "tcp.completeness.syn": "0",
+            "tcp.completeness.str": "··D···"
+          },
+          "tcp.len": "68",
+          "tcp.seq": "131",
+          "tcp.seq_raw": "131",
+          "tcp.nxtseq": "199",
+          "tcp.ack": "1",
+          "tcp.ack_raw": "1",
+          "tcp.hdr_len": "20",
+          "tcp.flags": "0x0018",
+          "tcp.flags_tree": {
+            "tcp.flags.res": "0",
+            "tcp.flags.ae": "0",
+            "tcp.flags.cwr": "0",
+            "tcp.flags.ece": "0",
+            "tcp.flags.urg": "0",
+            "tcp.flags.ack": "1",
+            "tcp.flags.push": "1",
+            "tcp.flags.reset": "0",
+            "tcp.flags.syn": "0",
+            "tcp.flags.fin": "0",
+            "tcp.flags.str": "·······AP···"
+          },
+          "tcp.window_size_value": "65535",
+          "tcp.window_size": "65535",
+          "tcp.window_size_scalefactor": "-1",
+          "tcp.checksum": "0x0000",
+          "tcp.checksum.status": "2",
+          "tcp.urgent_pointer": "0",
+          "Timestamps": {
+            "tcp.time_relative": "2.000000000",
+            "tcp.time_delta": "1.000000000"
+          },
+          "tcp.stream.client.contiguity_count": "0",
+          "tcp.stream.server.contiguity_count": "1",
+          "tcp.payload": "ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:00:44:02:00:00:00:2d:90:0e:00:1c:00:02:01:10:20:01:0d:b8:01:00:00:00:00:00:00:00:00:00:00:02:00:30:20:01:0d:b8:00:01:40:01:01:00:40:02:06:02:01:00:00:fb:f0",
+          "tcp.pdu.size": "68"
+        },
+        "bgp": {
+          "bgp.marker": "ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff",
+          "bgp.length": "68",
+          "bgp.type": "2",
+          "bgp.update.withdrawn_routes.length": "0",
+          "bgp.update.path_attributes.length": "45",
+          "bgp.update.path_attributes": {
+            "bgp.update.path_attribute": [
+              {
+                "bgp.update.path_attribute.flags": "0x90",
+                "bgp.update.path_attribute.flags_tree": {
+                  "bgp.update.path_attribute.flags.optional": "1",
+                  "bgp.update.path_attribute.flags.transitive": "0",
+                  "bgp.update.path_attribute.flags.partial": "0",
+                  "bgp.update.path_attribute.flags.extended_length": "1",
+                  "bgp.update.path_attribute.flags.unused": "0x00"
+                },
+                "bgp.update.path_attribute.type_code": "14",
+                "bgp.update.path_attribute.length": "28",
+                "bgp.update.path_attribute.mp_reach_nlri.afi": "2",
+                "bgp.update.path_attribute.mp_reach_nlri.safi": "1",
+                "bgp.update.path_attribute.mp_reach_nlri.next_hop": "10:20:01:0d:b8:01:00:00:00:00:00:00:00:00:00:00:02",
+                "bgp.update.path_attribute.mp_reach_nlri.next_hop_tree": {
+                  "bgp.update.path_attribute.mp_reach_nlri.next_hop.ipv6": "2001:db8:100::2"
+                },
+                "bgp.update.path_attribute.mp_reach_nlri.nbr_snpa": "0",
+                "bgp.update.path_attribute.mp_reach_nlri": {
+                  "2001:db8:1::/48": {
+                    "bgp.prefix_length": "48",
+                    "bgp.mp_reach_nlri_ipv6_prefix": "2001:db8:1::"
+                  }
+                }
+              },
+              {
+                "bgp.update.path_attribute.flags": "0x40",
+                "bgp.update.path_attribute.flags_tree": {
+                  "bgp.update.path_attribute.flags.optional": "0",
+                  "bgp.update.path_attribute.flags.transitive": "1",
+                  "bgp.update.path_attribute.flags.partial": "0",
+                  "bgp.update.path_attribute.flags.extended_length": "0",
+                  "bgp.update.path_attribute.flags.unused": "0x00"
+                },
+                "bgp.update.path_attribute.type_code": "1",
+                "bgp.update.path_attribute.length": "1",
+                "bgp.update.path_attribute.origin": "0"
+              },
+              {
+                "bgp.update.path_attribute.flags": "0x40",
+                "bgp.update.path_attribute.flags_tree": {
+                  "bgp.update.path_attribute.flags.optional": "0",
+                  "bgp.update.path_attribute.flags.transitive": "1",
+                  "bgp.update.path_attribute.flags.partial": "0",
+                  "bgp.update.path_attribute.flags.extended_length": "0",
+                  "bgp.update.path_attribute.flags.unused": "0x00"
+                },
+                "bgp.update.path_attribute.type_code": "2",
+                "bgp.update.path_attribute.length": "6",
+                "bgp.update.path_attribute.as_path_segment": {
+                  "bgp.update.path_attribute.as_path_segment.type": "2",
+                  "bgp.update.path_attribute.as_path_segment.length": "1",
+                  "bgp.update.path_attribute.as_path_segment.as4": "64496"
+                }
+              }
+            ]
+          }
+        }
+      }
+    }
+  }
+]

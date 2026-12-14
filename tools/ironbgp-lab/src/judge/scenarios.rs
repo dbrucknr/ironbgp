@@ -113,7 +113,7 @@ impl Scenario {
 pub struct Ctx<'a> {
     pub driver: Driver,
     pub lab: &'a Lab,
-    pub router: String,
+    pub router: &'a super::router::Router,
     pub opts: &'a Opts,
     /// BGP sessions the run will have had: 1, plus each reset.
     pub sessions: usize,
@@ -135,16 +135,7 @@ impl Ctx<'_> {
     async fn wait_session(&self, timeout: f64) -> Result<(), String> {
         let deadline = now() + timeout;
         loop {
-            if let Ok(o) = docker_exec(
-                &self.router,
-                &["vtysh", "-c", "show bgp summary json"],
-                Duration::from_secs(30),
-            )
-            .await
-                && let Ok(s) = super::rib::parse_summary(&o.stdout)
-                && s.ipv4.as_ref().is_some_and(|x| x.0 == "Established")
-                && s.ipv6.as_ref().is_some_and(|x| x.0 == "Established")
-            {
+            if self.router.established().await {
                 return Ok(());
             }
             if now() > deadline {
@@ -159,12 +150,7 @@ impl Ctx<'_> {
     async fn flap_session(&mut self, phase: &str) -> Result<(), String> {
         self.driver
             .note(phase, "router: clear bgp 198.51.100.2 (hard reset)")?;
-        docker_exec(
-            &self.router,
-            &["vtysh", "-c", "clear bgp 198.51.100.2"],
-            Duration::from_secs(30),
-        )
-        .await?;
+        self.router.clear().await?;
         self.sessions += 1;
         Ok(())
     }
@@ -178,7 +164,7 @@ impl Ctx<'_> {
         .await?;
         Ok(o.stdout
             .lines()
-            .filter(|l| l.starts_with("frr-judge: ironbgpd start"))
+            .filter(|l| l.contains("judge: ironbgpd start"))
             .count())
     }
 
@@ -779,6 +765,11 @@ async fn restart(ctx: &mut Ctx<'_>) -> Result<(), String> {
     let mut rng = Rng::new(ctx.opts.seed);
     soak(ctx, &mut rng, n4, n6, 3.0, "before-restart").await?;
     ctx.restart_daemon("sigterm", "TERM").await?;
+    // The new session must be up before the next stop, or the run has one
+    // session fewer than it counts: XRd refuses the first reconnection
+    // after a Cease and takes a connect retry to come back, longer than
+    // the soak (lab/xrd-judge/README.md).
+    ctx.wait_session(120.0).await?;
     soak(ctx, &mut rng, n4, n6, 3.0, "after-sigterm").await?;
     ctx.restart_daemon("sigkill", "KILL").await?;
     ctx.wait_session(120.0).await?;
