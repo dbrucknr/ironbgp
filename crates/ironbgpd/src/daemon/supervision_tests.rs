@@ -859,15 +859,41 @@ fn the_address_found_cannot_be_bound() {
     );
 }
 
-/// Negative control: given only addresses this host holds, the search
-/// fails loudly instead of returning one the daemon could bind.
+/// The candidates that this host lets a socket bind: the opposite property
+/// to [`first_unbindable`]'s, found the same way, by trying the bind. Not
+/// assumed: 127.0.0.2 and up can be bound on Linux, but not on macOS unless
+/// an alias was added (TESTING.md, "a second loopback address"). Panics,
+/// naming the reason, if none can.
+fn bindable(candidates: impl IntoIterator<Item = std::net::Ipv4Addr>) -> Vec<std::net::Ipv4Addr> {
+    let found: Vec<_> = candidates
+        .into_iter()
+        .filter(|&address| std::net::TcpListener::bind((address, 0)).is_ok())
+        .collect();
+    assert!(
+        !found.is_empty(),
+        "no candidate address can be bound on this host: nothing to show the \
+         unbindable-address search a bindable one with"
+    );
+    found
+}
+
+/// Negative control: given only addresses this host can bind (found, not
+/// assumed), the search fails loudly instead of returning one the daemon
+/// could bind.
 #[test]
 #[should_panic(expected = "every candidate address can be bound")]
 fn the_search_fails_when_every_candidate_binds() {
-    first_unbindable([
-        std::net::Ipv4Addr::LOCALHOST,
-        std::net::Ipv4Addr::new(127, 0, 0, 2),
-    ]);
+    let loopbacks = (1..=3).map(|d| std::net::Ipv4Addr::new(127, 0, 0, d));
+    first_unbindable(bindable(loopbacks));
+}
+
+/// Control for [`bindable`]: given only an address this host refuses, it
+/// fails loudly rather than hand the control an empty list, with which the
+/// control would pass for the wrong reason.
+#[test]
+#[should_panic(expected = "no candidate address can be bound")]
+fn the_bindable_search_fails_when_no_candidate_binds() {
+    bindable([unbindable_address()]);
 }
 
 /// The bind check follows the configured address, not only the port.
@@ -887,10 +913,19 @@ async fn a_management_address_that_cannot_be_bound_fails_startup() {
 #[tokio::test]
 #[should_panic(expected = "startup finished without the failure expected")]
 async fn the_startup_verdict_fails_at_once_when_startup_succeeds() {
-    let daemon = start(config_with(
-        &ports(),
-        r#"management = { address = "127.0.0.1", allow_insecure = true }"#,
-    ));
+    // On ports found free and retried if another process takes one first
+    // (`start_free_after`): a collision would be a real startup failure,
+    // which the verdict would accept, and this control would fail for the
+    // wrong reason. The first ports offered have the management port taken,
+    // so the retry is exercised on every run, not only under contention.
+    let (_taken, grpc) = taken_loopback_port();
+    let (daemon, ports) = start_free_after(
+        vec![Ports { grpc, ..ports() }],
+        |_| r#"management = { address = "127.0.0.1", allow_insecure = true }"#.to_string(),
+        Kernel::healthy(),
+    )
+    .await;
+    assert_ne!(ports.grpc, grpc, "started on the taken port");
     let began = std::time::Instant::now();
     let caught = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
         assert_startup_failure(daemon, Startup::ManagementServer),

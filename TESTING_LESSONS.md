@@ -558,6 +558,14 @@ finished without a failure, which fails at once with the report. Only a hang
 guard of 120 s remains (entries 7 and 13), with a control that a succeeding
 startup fails the check far inside it.
 
+A control has host properties too. The first version of this control fed the
+search 127.0.0.1 and 127.0.0.2 as addresses that bind, which holds on Linux
+but not on macOS without an alias. The control now finds bindable addresses
+the way the test finds unbindable ones, and fails loudly if there are none.
+The control for a successful startup used ports it had released, so another
+process could take one, turning the startup it needed into a failure. It now
+starts through `start_free`, which retries on a collision (entry 6).
+
 **Check.** Does the test rely on a property of the host: an address that is
 free or absent, a port that is closed, a route that is missing, a file that
 doesn't exist? Does it confirm that property before relying on it, and does it
