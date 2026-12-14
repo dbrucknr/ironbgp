@@ -110,7 +110,7 @@ daemon's; it is a starting point, not a recommendation for this site.
 |---|---|
 | Meaning | An eBGP session's default export is reject ([RFC 8212]), so the session to a null-routing peer needs `export_default = "accept"`. `originated_next_hop_v4/_v6` decide whether that peer gets the next hop the controller chose (`"preserve"`) or the session's local address (`"rewrite"`). A route with `NO_EXPORT` is not sent to an eBGP peer (*test* `test_propagate_prefix_no_export_suppresses_ebgp_but_allows_ibgp`) |
 | Default | eBGP: `export_default = "reject"`, `import_default = "reject"`; `originated_next_hop_v4/_v6 = "rewrite"` |
-| What matters here | ADR-018 prefers an agreed community ([RFC 7999]) with the router applying the discard; next-hop signalling stays supported. `"preserve"` toward eBGP is a configured deviation from [RFC 4271] §5.1.3, which allows a third-party next hop only where the peer "shares a common subnet with this address"; the daemon does not check that ([#351]). A **replacement** of a route already sent to an eBGP peer can be held up to about 45 s by the 30 s MinRouteAdvertisementInterval and its 15 s release tick; first announcements and withdrawals are not held (profile, `block_latency`; *source*, `MRAI` in `daemon/mod.rs`) |
+| What matters here | ADR-018 prefers an agreed community ([RFC 7999]) with the router applying the discard; next-hop signalling stays supported. `"preserve"` toward eBGP is a configured deviation from [RFC 4271] §5.1.3, which allows a third-party next hop only where the peer "shares a common subnet with this address"; the daemon does not check that ([#351]). A **replacement** of a route already sent to an eBGP peer is held by the peer's `advertisement_interval` (MinRouteAdvertisementInterval, 30 s by default toward eBGP) until the interval since the last announcement ends; first announcements and withdrawals are not held. Set `advertisement_interval = 0` on the session ([ADR-091](DECISIONS.md#adr-091--minrouteadvertisementinterval-is-a-per-peer-setting-released-when-the-interval-ends); profile, `block_latency`) |
 | Question for the site | Community, next hop, or both? If next hop, is the discard address on the shared subnet? Do the incumbent's announcements carry exactly the same next hop and communities (section 3 compares them)? Does changing a block in place count against `block_latency`? |
 
 Router-side guard rails ([#288] scope), configured on the null-routing peer, not here:
@@ -280,6 +280,7 @@ remote_as              = 64513
 export_default         = "accept"           # RFC 8212: eBGP exports nothing otherwise
 ebgp_multihop          = 2                  # router hops to the peer; eBGP sends at TTL 1 without it (ADR-065)
 originated_next_hop_v4 = "rewrite"          # or "preserve" for next-hop signalling
+advertisement_interval = 0                  # MRAI off: a changed block goes at once (ADR-091)
 idle_hold_time         = 1                  # under graceful_restart_time (RFC 4724 §4.2)
 connect_retry_time     = 5                  # pilot: 5-10 s, see "Timing after a loss"
 automatic_retry_limit  = 0                  # pilot: departs from RFC 4486 §4; alert on session down

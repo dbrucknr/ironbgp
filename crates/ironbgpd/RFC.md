@@ -196,31 +196,38 @@ of UPDATE messages lives in `ironbgp-session`.
 
 ## RFC 4271 §9.2.1.1 — Minimum Route Advertisement Interval (MRAI)
 
-**Owns:** eBGP MRAI enforcement, per destination, for IPv4 and IPv6 unicast: a
-re-announcement of a destination inside the 30-second interval is held back and the
-last route selected is announced when the interval expires. Withdrawals bypass MRAI
+**Owns:** MRAI enforcement, per destination, for IPv4 and IPv6 unicast, with each
+peer's `advertisement_interval` (default 30 s toward eBGP, none toward iBGP; 0 turns it
+off; ADR-091): a re-announcement of a destination inside the interval is held back and
+the last route selected is announced when the interval ends. Withdrawals bypass MRAI
 (documented deviation, below).  
 **Boundary:** Wire serialisation lives in `ironbgp-session`. The gate
-(`MraiTracker::gate` in `src/daemon/route.rs`) wraps each destination's Adj-RIB-Out
+(`MraiTracker::gate` in `src/daemon/mrai.rs`) wraps each destination's Adj-RIB-Out
 diff: a held-back announcement is rolled back out of the Adj-RIB-Out, so the
 Adj-RIB-Out always holds what the peer was actually sent, and the release at expiry
 diffs against that.  
-**Amendments checked (2026-11-23):** none of RFC 4271's updating RFCs (4724, 6286,
+**Amendments checked (2026-11-23, again 2026-12-14):** none of RFC 4271's updating RFCs (4724, 6286,
 6608, 6793, 7606, 7607, 7705, 8212, 8654, 9072, 9687, 9774) touches §9.2.1.1. RFC 4760
 does not exempt MP_REACH_NLRI, and the clause is per destination, so it applies to
-IPv6 unicast as well.  
+IPv6 unicast as well. The IDR working group's draft-ietf-idr-mrai-dep-04 would have
+deprecated §10's suggested values and allowed withdrawals to be exempted; it expired in
+2012 unpublished, so it is not normative (ADR-091).  
 **Datatracker:** https://datatracker.ietf.org/doc/html/rfc4271#section-9.2.1.1
 
 | Requirement | File | Status | Verified by |
 |---|---|---|---|
-| 30 s MRAI for eBGP peers; re-announcement of a destination within the interval held back | `src/daemon/route.rs` | ✅ | `suppressed_replacement_is_sent_when_mrai_expires_v4` (`daemon/mrai_flush_tests.rs`), `destination_sent_just_now_is_not_ready` |
+| "the value of MinRouteAdvertisementIntervalTimer is set on a per BGP peer basis": `advertisement_interval` per peer, config and `AddPeer` (0–600 s); unset is §10's suggested 30 s toward eBGP and none toward iBGP. §10's suggested 5 s for iBGP is not the default (option (b) below) | `src/daemon/mrai.rs`, `src/config.rs`, `src/grpc.rs` | ✅ | `a_changed_route_waits_exactly_its_peers_interval` (`daemon/mrai_timing_tests.rs`: 30 s default, 0, 5 s, iBGP default, iBGP 10 s), `a_peer_added_at_run_time_gets_its_own_setting`, `test_add_peer_advertisement_interval`, `advertisement_interval_over_600_seconds_is_refused`; control `control_the_setting_ignored_is_caught` — **added 2026-12-14 (#512)** |
+| Re-announcement of a destination within the interval held back | `src/daemon/mrai.rs` | ✅ | `suppressed_replacement_is_sent_when_mrai_expires_v4` (`daemon/mrai_flush_tests.rs`), `destination_sent_just_now_is_not_ready` |
 | "the last route selected SHALL be advertised at the end of MinRouteAdvertisementIntervalTimer" — the held-back replacement actually reaches the peer at expiry | `src/daemon/route.rs` | ✅ | `suppressed_replacement_is_sent_when_mrai_expires_v4`, `last_route_selected_during_window_is_the_one_sent_v4` — **fixed 2026-11-23:** the replacement used to be committed to the Adj-RIB-Out before the MRAI check, so the release at expiry diffed to `NoChange` and the peer kept the stale path indefinitely |
 | Selection that reverts to the advertised route within the interval sends nothing extra | `src/daemon/route.rs` | ✅ | `replacement_reverted_within_window_never_sends_intermediate_v4` |
 | Adj-RIB-Out (and `show adj-rib-out` / advertised counters) reflects what was sent, not what is held back | `src/daemon/route.rs` | ✅ | `adj_rib_out_holds_route_actually_sent_while_suppressed_v4` |
 | Same interval for IPv6 unicast (MP_REACH_NLRI) | `src/daemon/route.rs` | ✅ | `suppressed_replacement_is_sent_when_mrai_expires_v6` — **added 2026-11-23**; the IPv6 path previously applied no MRAI at all |
-| Held-back destinations released by the MRAI/2 timer; per-destination readiness | `src/daemon/route.rs` | ✅ | `take_ready_releases_only_elapsed_destinations`, `flush_mrai_pending_clears_elapsed_pending`, `regression_flush_mrai_pending_requires_subsequent_flush_pending` |
-| Withdrawals bypass MRAI; a withdrawal cancels a held-back announcement | `src/daemon/route.rs` | ⚠️ | `withdrawal_within_window_is_sent_immediately_v4`/`_v6`, `suppressed_replacement_then_withdrawal_sends_only_withdrawal_v4`/`_v6` — **deliberate deviation.** RFC 4271 §9.2.1.1 applies the interval to "advertise feasible routes **and/or withdrawal of unfeasible routes**" (see `RFC_AUDIT.md` §9.2.1.1). The behaviour follows RFC 1771 §9.2.3.1, which RFC 4271 replaced: "To avoid long-lived black holes, the procedure does not apply to the explicit withdrawal of unfeasible routes." Holding back a withdrawal keeps a blackholed path alive at the peer, so ironbgpd accepts the deviation. |
-| iBGP MRAI (SHOULD be shorter than eBGP, or not applied, per RFC 4271 §9.2.1.1) | `src/daemon/route.rs` | ✅ | `ibgp_peer_is_not_rate_limited_v4` — option (b), "the procedure [...] SHOULD NOT apply to routes sent to internal peers": the gate is skipped for iBGP peers |
+| Held-back destinations released when their interval ends ("SHALL be advertised at the end"), not on a timer tick; per-destination readiness | `src/daemon/mrai.rs`, `src/daemon/event_loop/mod.rs` | ✅ | `a_changed_route_waits_exactly_its_peers_interval`, `a_change_late_in_the_interval_is_released_at_its_end`, `any_schedule_reaches_each_peer_as_the_rfc_says` (property, independent model), `take_ready_releases_only_elapsed_destinations`; controls `control_the_release_tick_is_caught`, `control_an_unwoken_loop_is_caught` — **fixed 2026-12-14 (#512):** released on a 15 s tick before, so a 30 s hold could last 45 s |
+| Withdrawals bypass MRAI; a withdrawal cancels a held-back announcement | `src/daemon/mrai.rs` | ⚠️ | `withdrawal_within_window_is_sent_immediately_v4`/`_v6`, `suppressed_replacement_then_withdrawal_sends_only_withdrawal_v4`/`_v6`, `a_withdrawal_inside_the_interval_is_sent_at_once`; control `control_held_withdrawals_are_caught` — **deliberate deviation.** RFC 4271 §9.2.1.1 applies the interval to "advertise feasible routes **and/or withdrawal of unfeasible routes**" (see `RFC_AUDIT.md` §9.2.1.1). The behaviour follows RFC 1771 §9.2.3.1, which RFC 4271 replaced: "To avoid long-lived black holes, the procedure does not apply to the explicit withdrawal of unfeasible routes." Holding back a withdrawal keeps a blackholed path alive at the peer, so ironbgpd accepts the deviation. |
+| iBGP MRAI (SHOULD be shorter than eBGP, or not applied, per RFC 4271 §9.2.1.1) | `src/daemon/mrai.rs` | ✅ | `ibgp_peer_is_not_rate_limited_v4` — option (b), "the procedure [...] SHOULD NOT apply to routes sent to internal peers": by default the gate is skipped for iBGP and confederation-member peers. An iBGP peer given an `advertisement_interval` is limited by it (option (a) is then the operator's to keep) |
+| An announcement after a withdrawal is limited too ("advertise feasible routes and/or withdrawal of unfeasible routes to some common set of destinations") | `src/daemon/mrai.rs` | ⚠️ | `a_withdrawal_and_the_announcement_after_it_are_not_held` — **deliberate deviation (ADR-091).** A withdrawal clears the destination's stamp, so announce, withdraw, announce within the interval sends all three at once. For origination this is wanted: a block lifted by mistake and put back returns at once |
+| "Two UPDATE messages sent [...] MUST be separated by at least MinRouteAdvertisementIntervalTimer": measured on the UPDATEs sent | `src/daemon/mrai.rs` | ⚠️ | **Recorded limitation (ADR-091).** The stamp is taken when the outbound decision is made (`MraiTracker::gate`), not when the UPDATE is handed to the session; behind a backlog two UPDATEs for a destination can reach the wire less than the interval apart. A released route is also queued as an ordinary later change, not put ahead of a backlog (ADR-082). Neither arises with `advertisement_interval = 0` |
+| §9.2.1.2 MinASOriginationIntervalTimer: "the minimum amount of time that must elapse between successive advertisements of UPDATE messages that report changes within the advertising BGP speaker's own autonomous systems" (suggested 15 s, §10) | — | ⚠️ | **Not implemented (ADR-091).** An originated change is limited only by its peer's `advertisement_interval`. A 15 s delay on every originated change would defeat the origination profile's 5 s target; the section states no requirement beyond defining the parameter |
 
 **Not covered:** only `propagate_to_all_peers`/`_v6` (UPDATE processing, policy
 changes, origination, FIB-driven next-hop changes, and the MRAI release itself) pass
@@ -229,7 +236,8 @@ through the gate. Announcements made by the session-termination
 `propagate_prefix` directly. They are neither rate-limited nor recorded as starting an
 interval, and neither is the initial table dump. They commit exactly what they send,
 so they cannot strand a peer on a stale path. A withdrawal clears the destination's
-last-sent stamp, so a re-announcement right after a withdrawal goes out immediately.
+last-sent stamp, so a re-announcement right after a withdrawal goes out immediately (row
+above). No jitter is applied to the interval (§10 SHOULD; #206).
 
 ---
 

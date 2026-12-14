@@ -1,7 +1,9 @@
 //! Unit tests of [`MraiTracker`]'s bookkeeping. End-to-end behaviour
 //! (what reaches the peer) is in `daemon/mrai_flush_tests.rs`.
 use std::net::{IpAddr, Ipv4Addr};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use crate::daemon::MraiInstant as Instant;
 
 use crate::daemon::*;
 

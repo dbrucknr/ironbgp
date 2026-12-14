@@ -201,6 +201,15 @@ pub enum PeerCommands {
         /// The same for an IPv6 route this daemon originates.
         #[arg(long, value_name = "rewrite|preserve")]
         originated_next_hop_v6: Option<OriginatedNextHop>,
+
+        /// RFC 4271 section 9.2.1.1 MinRouteAdvertisementInterval, in seconds
+        /// (0–600): a changed route is sent no sooner than this after the
+        /// last announcement of its prefix to this peer. `0` turns it off.
+        ///
+        /// Omit for the default: 30 toward an eBGP peer, 0 toward iBGP. For
+        /// API-driven origination, use 0.
+        #[arg(long, value_name = "SECONDS")]
+        advertisement_interval: Option<u16>,
     },
 
     /// Remove a BGP peer at runtime without restarting the daemon.
@@ -480,6 +489,7 @@ mod tests {
                     md5_password,
                     originated_next_hop_v4,
                     originated_next_hop_v6,
+                    advertisement_interval,
                 },
         } = cli.command
         {
@@ -499,6 +509,10 @@ mod tests {
                 "omitted export_default must be None (RFC 8212)"
             );
             assert!(md5_password.is_none());
+            assert!(
+                advertisement_interval.is_none(),
+                "omitted means the daemon's default"
+            );
         } else {
             panic!("expected peer add");
         }
@@ -525,6 +539,8 @@ mod tests {
             "preserve",
             "--originated-next-hop-v6",
             "rewrite",
+            "--advertisement-interval",
+            "0",
         ]);
         if let Commands::Peer {
             command:
@@ -537,11 +553,13 @@ mod tests {
                     md5_password,
                     originated_next_hop_v4,
                     originated_next_hop_v6,
+                    advertisement_interval,
                 },
         } = cli.command
         {
             assert_eq!(originated_next_hop_v4, Some(OriginatedNextHop::Preserve));
             assert_eq!(originated_next_hop_v6, Some(OriginatedNextHop::Rewrite));
+            assert_eq!(advertisement_interval, Some(0));
             assert_eq!(peer, "10.0.0.3");
             assert_eq!(remote_as, 65003);
             assert_eq!(port, Some(1179));

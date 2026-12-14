@@ -699,6 +699,19 @@ impl PeerService for PeerServiceImpl {
         let originated_next_hop_v6 =
             originated_next_hop_from_proto(req.originated_next_hop_v6, "originated_next_hop_v6")?;
 
+        // RFC 4271 §9.2.1.1; the range (0–600) is checked with the other
+        // rules below.
+        let advertisement_interval = req
+            .advertisement_interval
+            .map(|secs| {
+                u16::try_from(secs).map_err(|_| {
+                    Status::invalid_argument(format!(
+                        "advertisement_interval: {secs} is over the 600 seconds allowed"
+                    ))
+                })
+            })
+            .transpose()?;
+
         let peer = crate::config::PeerConfig {
             ebgp_multihop: None,
             ttl_security_hops: None,
@@ -716,6 +729,7 @@ impl PeerService for PeerServiceImpl {
             hold_time: None,
             shutdown_message: None,
             connect_retry_time: None,
+            advertisement_interval,
             max_prefixes_v4: None,
             max_prefixes_v6: None,
             max_prefixes_restart: None,
@@ -1571,6 +1585,7 @@ pub(crate) const FEATURES: &[proto::Feature] = &[
     proto::Feature::OriginateExactNextHop,
     proto::Feature::PeerOriginatedNextHop,
     proto::Feature::ExportStatus,
+    proto::Feature::PeerAdvertisementInterval,
 ];
 
 #[derive(Clone, Copy, Default)]
@@ -2974,6 +2989,7 @@ mod tests {
                 hold_time: None,
                 shutdown_message: None,
                 connect_retry_time: None,
+                advertisement_interval: None,
                 max_prefixes_v4: None,
                 max_prefixes_v6: None,
                 max_prefixes_restart: None,
@@ -3831,6 +3847,50 @@ mod tests {
             err.message()
         );
         assert!(cmd_rx.try_recv().is_err(), "no peer may be added");
+    }
+
+    /// `advertisement_interval` (RFC 4271 §9.2.1.1, ADR-091): unset stays
+    /// unset (the default for the peer's type), 0 and 600 reach the daemon as
+    /// given, and 601 or a value past 16 bits is refused with nothing added.
+    #[tokio::test]
+    async fn test_add_peer_advertisement_interval() {
+        let add = |interval: Option<u32>| async move {
+            let (cmd_tx, mut cmd_rx) = mpsc::channel(4);
+            let svc = PeerServiceImpl {
+                state: arc_state(65001, &[]),
+                cmd_tx,
+                stop_senders: noop_stop_senders(),
+            };
+            let result = svc
+                .add_peer(Request::new(AddPeerRequest {
+                    address: "10.0.0.2".into(),
+                    remote_as: 65002,
+                    advertisement_interval: interval,
+                    ..Default::default()
+                }))
+                .await;
+            let sent = match cmd_rx.try_recv() {
+                Ok(DaemonCommand::AddPeer(cfg)) => Some(cfg.advertisement_interval),
+                _ => None,
+            };
+            (result.map(|_| ()), sent)
+        };
+        for (interval, expected) in [(None, None), (Some(0), Some(0)), (Some(600), Some(600))] {
+            let (result, sent) = add(interval).await;
+            result.expect("accepted");
+            assert_eq!(sent, Some(expected), "{interval:?}");
+        }
+        for interval in [601, 65_536, u32::MAX] {
+            let (result, sent) = add(Some(interval)).await;
+            let err = result.unwrap_err();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument, "{interval}");
+            assert!(
+                err.message().contains("advertisement_interval"),
+                "{interval}: {}",
+                err.message()
+            );
+            assert_eq!(sent, None, "{interval}: no peer may be added");
+        }
     }
 
     /// Linux limits keys to `TCP_MD5SIG_MAXKEYLEN` (80) bytes; a longer

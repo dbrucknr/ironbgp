@@ -33,6 +33,7 @@ use super::{
     deferral::SelectionDeferral,
     gr::GracefulRestartState,
     gr_local::EstablishedPeers,
+    mrai::MraiTracker,
     outbound_queue::{HoldLimits, PeerQueue},
     peering::{
         base_export_policy, config_peer_type, effective_role, import_policy_pair,
@@ -40,7 +41,6 @@ use super::{
         policy_defaults,
     },
     pump::RoomRequests,
-    route::MraiTracker,
     startup_gate::StartupGate,
 };
 use crate::config::StaleRouteTime;
@@ -120,6 +120,11 @@ pub(crate) struct DaemonState {
     pub(crate) mrai: MraiTracker<Ipv4Addr>,
     /// RFC 4271 §9.2.1.1 MRAI state for IPv6 unicast toward eBGP peers.
     pub(crate) mrai_v6: MraiTracker<Ipv6Addr>,
+    /// Wakes the event loop when a hold made outside it (a management call)
+    /// ends sooner than the wake-up the loop is waiting for, so that the
+    /// release is made when the interval ends, not when the loop next wakes
+    /// for something else (#512).
+    pub(crate) mrai_wake: Arc<tokio::sync::Notify>,
     /// Sessions the daemon has decided to end, whose UPDATEs are ignored until
     /// they are over.
     pub(super) closing: ClosingSessions,
@@ -185,6 +190,10 @@ pub(crate) struct DaemonState {
     /// Each peer's configured RFC 8538 §4.1 stale time. A peer with no entry
     /// has the default.
     pub(super) stale_route_times: HashMap<IpAddr, StaleRouteTime>,
+    /// Each peer's configured `advertisement_interval`, in seconds (RFC 4271
+    /// §9.2.1.1). A peer with no entry has the default for its type
+    /// ([`effective_interval`](super::mrai::effective_interval)).
+    pub(super) advertisement_intervals: HashMap<IpAddr, u16>,
     /// RFC 4724 §4.2 GR state: active windows, stale-NLRI snapshots, peer families.
     ///
     /// See [`GracefulRestartState`] for field-level documentation.
@@ -471,6 +480,11 @@ impl DaemonState {
             .map(|p| (p.address, p.stale_route_time))
             .collect();
 
+        let advertisement_intervals = peers
+            .iter()
+            .filter_map(|p| p.advertisement_interval.map(|i| (p.address, i)))
+            .collect();
+
         let peer_max_prefixes_v4: HashMap<IpAddr, u32> = peers
             .iter()
             .filter_map(|p| p.max_prefixes_v4.map(|n| (p.address, n)))
@@ -558,6 +572,7 @@ impl DaemonState {
             route_refresh_peers: HashSet::new(),
             mrai: MraiTracker::new(),
             mrai_v6: MraiTracker::new(),
+            mrai_wake: Arc::default(),
             closing: ClosingSessions::default(),
             outbound: HashMap::new(),
             outbound_generation: 0,
@@ -578,6 +593,7 @@ impl DaemonState {
             session_peers: peers.iter().map(|p| (p.address, p.clone())).collect(),
             removal_torn_down: HashSet::new(),
             stale_route_times,
+            advertisement_intervals,
             gr: GracefulRestartState::new(),
             established_peers: EstablishedPeers::default(),
             selection_deferral: SelectionDeferral::disabled(),

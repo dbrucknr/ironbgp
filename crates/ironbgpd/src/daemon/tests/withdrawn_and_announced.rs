@@ -131,7 +131,7 @@ fn a_prefix_both_withdrawn_and_announced_stays_installed_and_advertised() {
     );
 
     // The replacement may wait out peer B's MRAI window; run it out.
-    let past = std::time::Instant::now()
+    let past = crate::daemon::MraiInstant::now()
         .checked_sub(crate::daemon::MRAI + std::time::Duration::from_secs(1))
         .expect("monotonic clock far enough from its epoch");
     state.mrai.backdate_peer(IpAddr::V4(peer_b), past);

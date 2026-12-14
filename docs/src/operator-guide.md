@@ -263,6 +263,9 @@ max_prefixes_v6 = 100
 # session's own address; "preserve" sends the controller's next hop.
 originated_next_hop_v4 = "rewrite"
 
+# Send a changed route at once, not up to 30 s later (MRAI; ADR-091).
+advertisement_interval = 0    # default 30 toward eBGP
+
 # Reconnect quickly after a loss, and never give up on the only router.
 connect_retry_time    = 5     # default 120
 automatic_retry_limit = 0     # default 10; 0 = no bound (see below)
@@ -755,11 +758,16 @@ The rules a controller has to build on:
   up to 1,024 prefixes, whether the peer is to hold each route (and if not,
   why) and how far the daemon has got (`PENDING`, `QUEUED` with where it waits,
   `SENT`, `NOT_ADVERTISED`). `SENT` means handed to the session, not received.
-- **A replacement can wait up to about 45 s.** Changing the attributes of a
-  route already sent to an eBGP peer is held by the 30 s
-  MinRouteAdvertisementInterval, released on a 15 s tick. A first announcement
-  and a withdrawal are not held. There is no setting yet
-  ([#512](https://github.com/dbrucknr/ironbgp/issues/512)).
+- **Re-advertisement and MRAI.** Changing the attributes of a route already
+  sent to a peer is held by that peer's `advertisement_interval`
+  (MinRouteAdvertisementInterval, RFC 4271 §9.2.1.1) until the interval since
+  the last announcement of the prefix ends, and then the last route selected
+  goes. The default is 30 s toward eBGP and none toward iBGP. A first
+  announcement, a withdrawal and an announcement after a withdrawal are never
+  held. **Set `advertisement_interval = 0` on the sessions to the routers**
+  (config or `AddPeer`), or a changed block can wait up to 30 s
+  ([ADR-091](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-091--minrouteadvertisementinterval-is-a-per-peer-setting-released-when-the-interval-ends)).
+  `ironbgpd_bgp_mrai_held_total{peer}` counts what it holds.
 
 **The reconcile loop.** The robust way to drive the daemon is level-triggered:
 periodically, and after any error, read what the daemon holds, compare it with
@@ -1080,7 +1088,7 @@ with the exact log line, is in [Troubleshooting](deploy/troubleshooting.md).
 | Router has our address as next hop, not the controller's | `originated_next_hop_v4 = "rewrite"`, the default | Signal blocks by community, or set `"preserve"` on that peer |
 | `OriginateRoute` fails `FAILED_PRECONDITION` | An exact next hop was asked for and some established peer would get another | As above |
 | `OriginateRoutes` fails `OUT_OF_RANGE` | The request is over 4 MiB | Split the batch |
-| A change to an existing route reaches the router 30–45 s late | MRAI on replacements toward eBGP ([#512](https://github.com/dbrucknr/ironbgp/issues/512)) | None yet; withdrawals and first announcements are not delayed |
+| A change to an existing route reaches the router up to 30 s late | MRAI on replacements toward eBGP: the peer's `advertisement_interval`, 30 s by default | `advertisement_interval = 0` on that peer; withdrawals and first announcements are not delayed |
 | IPv6 routes reach no eBGP peer over an IPv4 session | No `local_ipv6` (`ironbgpd_bgp_ipv6_next_hop_missing` = 1) | Set `local_ipv6` |
 | After a restart the router has nothing | Originated routes are not saved | The controller must replay after every start |
 | `/readyz` degraded with `replay_incomplete` | The timeout started the sessions; no `CompleteReplay` since, so no End-of-RIB | Have the controller finish its replay and call it |

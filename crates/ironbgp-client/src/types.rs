@@ -522,6 +522,7 @@ pub struct StoredPolicy {
 ///     md5_password: Some(Md5Password::new("s3cr3t")?),
 ///     originated_next_hop_v4: Default::default(),
 ///     originated_next_hop_v6: Default::default(),
+///     advertisement_interval: None,
 /// };
 /// assert!(!format!("{params:?}").contains("s3cr3t"));
 ///
@@ -555,6 +556,11 @@ pub struct AddPeerParams {
     /// The same for an originated IPv6 route; the two are independent.
     #[cfg_attr(feature = "serde", serde(default))]
     pub originated_next_hop_v6: OriginatedNextHop,
+    /// RFC 4271 §9.2.1.1 MinRouteAdvertisementInterval toward this peer, in
+    /// seconds (0–600; `0` turns it off). `None` leaves the daemon's default:
+    /// 30 s toward an eBGP peer, none toward iBGP.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub advertisement_interval: Option<u16>,
 }
 
 // ── Streaming watch events ────────────────────────────────────────────────────

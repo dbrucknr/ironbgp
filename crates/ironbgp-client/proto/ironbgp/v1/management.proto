@@ -403,6 +403,13 @@ message AddPeerRequest {
   OriginatedNextHopMode originated_next_hop_v4 = 7;
   /// The same for an originated IPv6 route. The two families are independent.
   OriginatedNextHopMode originated_next_hop_v6 = 8;
+  /// RFC 4271 section 9.2.1.1 MinRouteAdvertisementIntervalTimer, in seconds:
+  /// the least time between two UPDATEs announcing a route to the same
+  /// destination to this peer; a changed route inside it is sent when it ends.
+  /// First announcements and withdrawals are never held. Unset means the
+  /// default: 30 for an eBGP peer, 0 (off) for iBGP. 0 turns it off; at most
+  /// 600, else INVALID_ARGUMENT. For API-driven origination, set 0 (ADR-091).
+  optional uint32 advertisement_interval = 9;
 }
 
 message AddPeerResponse {
@@ -1353,6 +1360,8 @@ enum Feature {
   FEATURE_PEER_ORIGINATED_NEXT_HOP = 2;
   /// OriginationService.GetExportStatus is served (ADR-066).
   FEATURE_EXPORT_STATUS = 3;
+  /// AddPeer honours advertisement_interval (ADR-091).
+  FEATURE_PEER_ADVERTISEMENT_INTERVAL = 4;
 }
 
 message GetFeaturesRequest {}

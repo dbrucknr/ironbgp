@@ -232,6 +232,19 @@ pub(crate) enum Mutant {
     /// Originated routes are not interned (ADR-025): each keeps its own
     /// attribute set (counted-cost).
     OriginationNotInterned,
+    /// A peer's `advertisement_interval` is ignored: every peer gets the
+    /// default for its type, 30 s toward eBGP, as before #512.
+    MraiIntervalIgnored,
+    /// Held-back announcements are released on a 15 s tick, as before #512,
+    /// not when their interval ends: a 30 s hold can last 45 s.
+    MraiReleasedOnTick,
+    /// A withdrawal inside the interval is held back like an announcement
+    /// (RFC 4271's literal §9.2.1.1), not sent at once.
+    MraiHoldsWithdrawals,
+    /// The event loop is not woken for a hold made outside it: the release
+    /// waits for whatever wakes the loop next (up to the 1 s heartbeat), and
+    /// a change made in between overtakes it.
+    MraiLoopNotWoken,
 }
 
 thread_local! {

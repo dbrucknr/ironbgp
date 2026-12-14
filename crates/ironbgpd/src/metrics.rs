@@ -76,6 +76,10 @@
 //     ironbgp_session_keepalive_lateness_seconds{peer}           — how long past due the keepalive timer was serviced
 //     ironbgpd_bgp_initial_export_seconds{peer, afi}              — Established to End-of-RIB sent: the initial dump
 //                                                                      (RFC 4724 §2), deferral included (§4.1)
+//     ironbgpd_bgp_mrai_hold_seconds{peer}                       — how long each announcement MRAI held back (RFC 4271
+//                                                                      §9.2.1.1, `advertisement_interval`) waited before its
+//                                                                      release, one sample per destination released. No series
+//                                                                      for a peer nothing was held for
 //
 //   Health (see `supervision`)
 //     ironbgpd_health_ready                       — gauge, 1 while `/readyz` would pass
@@ -92,6 +96,9 @@
 //     ironbgpd_bgp_updates_received_total{peer}
 //     ironbgpd_bgp_updates_sent_total{peer}                       — UPDATEs handed to the session, End-of-RIB excluded:
 //                                                                      the send progress of a dump
+//     ironbgpd_bgp_mrai_held_total{peer}                         — destinations whose announcement MRAI held back (RFC 4271
+//                                                                      §9.2.1.1): each counts once per hold, however many
+//                                                                      selections it collapses. No series until one is held
 //     ironbgpd_bgp_outbound_queue_full_total{peer}                — times work was left waiting for room in the session's
 //                                                                      UPDATE queue (back-pressure, not an error)
 //     ironbgpd_bgp_fib_write_failures_total{afi, op}             — op: install|blackhole|withdraw|withdraw_blackhole
@@ -186,6 +193,14 @@ const EXPORT_BUCKETS: &[f64] = &[
     0.01, 0.1, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0,
 ];
 
+/// Bucket upper bounds (seconds) for MRAI holds: up to the longest
+/// `advertisement_interval` (600 s), finer around RFC 4271's suggested 5 s and
+/// 30 s, so a hold that outlasts its interval shows.
+const MRAI_BUCKETS: &[f64] = &[
+    0.1, 0.5, 1.0, 2.0, 5.0, 6.0, 10.0, 15.0, 20.0, 25.0, 30.0, 31.0, 35.0, 45.0, 60.0, 120.0,
+    300.0, 600.0, 601.0,
+];
+
 /// Bucket upper bounds for the event-loop batch-size histogram (events
 /// coalesced under one write-lock hold). The channel into the loop holds 256.
 const BATCH_BUCKETS: &[f64] = &[
@@ -234,6 +249,10 @@ fn build(bind: SocketAddr) -> Result<(PrometheusRecorder, ExporterFuture), Build
         .set_buckets_for_metric(
             Matcher::Full("ironbgpd_bgp_initial_export_seconds".to_string()),
             EXPORT_BUCKETS,
+        )?
+        .set_buckets_for_metric(
+            Matcher::Full("ironbgpd_bgp_mrai_hold_seconds".to_string()),
+            MRAI_BUCKETS,
         )?
         .set_buckets_for_metric(
             Matcher::Full("ironbgpd_state_lock_hold_seconds".to_string()),
@@ -398,6 +417,26 @@ pub fn clear_outbound(peer: IpAddr) {
 pub fn on_outbound_queue_full(peer: IpAddr) {
     metrics::counter!("ironbgpd_bgp_outbound_queue_full_total", "peer" => peer.to_string())
         .increment(1);
+}
+
+/// MRAI held back the announcement of `held` more destinations to `peer`.
+pub fn on_mrai_held(peer: IpAddr, held: u64) {
+    if held > 0 {
+        metrics::counter!("ironbgpd_bgp_mrai_held_total", "peer" => peer.to_string())
+            .increment(held);
+    }
+}
+
+/// Destinations MRAI held back for `peer` were released after `held_for`.
+pub fn on_mrai_released(peer: IpAddr, held_for: &[std::time::Duration]) {
+    if held_for.is_empty() {
+        return;
+    }
+    let histogram =
+        metrics::histogram!("ironbgpd_bgp_mrai_hold_seconds", "peer" => peer.to_string());
+    for d in held_for {
+        histogram.record(d.as_secs_f64());
+    }
 }
 
 /// `peer`'s session was sent End-of-RIB for `afi`, `elapsed` after it was

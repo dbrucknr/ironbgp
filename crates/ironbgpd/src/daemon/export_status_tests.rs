@@ -30,7 +30,7 @@
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ironbgp_rib::{RouteBuilder, oracle::NextHopOracle};
 use ironbgp_session::message::{Capability, PathAttribute, UpdateMessage};
@@ -555,7 +555,7 @@ fn fill(
 /// The Minimum Route Advertisement Interval of every destination has run
 /// (as the event loop's MRAI timer finds it).
 fn expire_mrai(state: &mut DaemonState) {
-    let past = Instant::now()
+    let past = crate::daemon::MraiInstant::now()
         .checked_sub(MRAI + Duration::from_secs(1))
         .unwrap();
     state.mrai.backdate_peer(peer(), past);
