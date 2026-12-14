@@ -4329,6 +4329,7 @@ seventeen tables can split several.
 **Date:** 2026-12-08
 **Status:** Accepted (issue #282, the owner's decision of 2026-12-08). Partially amends
 ADR-019 decisions 1, 5 and 6; ADR-027 and ADR-062 are unchanged.
+*Amended 2026-12-13:* what F = 1 after a crash must establish, and retiring the store (option 2, F = 1 by configuration); see the end.
 *Amended 2026-12-10 (#501):* a store begun by a start that did not believe its predecessor
 is believed only once confirmed; see "Amendment: a new store is confirmed before it is
 believed" at the end. *Amended 2026-12-13 (#548):* records are flushed by group commit, and
@@ -4690,6 +4691,82 @@ one crash start with F = 0 after a planned restart that began a new store.
   (`the_store_is_confirmed_once_every_configured_peer_has_had_a_session` fails); compaction
   dropping the confirmation (4 fail); `confirm` writing nothing (14 fail); no check at
   `RemovePeer` (its test fails); no check at the removal at `Retired` (its test fails).
+
+### Amendment (2026-12-13): what F = 1 after a crash must establish, and retiring the store
+
+**Status:** Accepted 2026-12-13: option 2. The first deployment runs a single speaker. Until
+the store is removed (see "Proposal"), decisions 1–7 above still describe the code.
+
+**The question.** What fact must this process establish before it sets F = 1 after a crash?
+And why would storing every originated route establish that fact? Until there is a convincing
+answer, the store does not earn its cost. It has so far needed #501, #523, #536, #548
+(ADR-088) and #563, and it brings ordering, cancellation, corruption, compaction,
+confirmation and disk-flush concerns into origination.
+
+**What the store does.** It journals originated routes to disk, but it does not restore them
+into the RIB and does not advertise them. The controller still replays its desired state. The
+only thing the store produces is permission to set F = 1. It is a durable copy of route state
+kept to justify one protocol claim.
+
+**What a peer relies on when it sees F = 1.** A Graceful Restart peer that keeps our routes
+(RFC 4724 §4.2) relies on two things:
+1. Before End-of-RIB, we send the complete current set. Anything we did not refresh is then
+   removed (§4.2).
+2. If End-of-RIB never comes, its stale timer removes the retained routes. RFC 8538 §4.1
+   requires an implementation to support that timer, but it "MAY provide the option to
+   disable the timer", so a given router may not run one.
+
+This process guarantees the first without the store: ADR-062 holds End-of-RIB until the
+controller's `CompleteReplay`, and never sends it otherwise. The second belongs to the peer,
+and nothing on our side can guarantee it. Option 2 therefore depends on a deployment check:
+the receiving router must run a finite stale timer (the gate already in
+`PRODUCTION_READINESS.md`). The store proves something else: what the *previous* process had originated. The peer
+already holds exactly that set. So the store establishes a fact that nothing downstream
+depends on.
+
+**The definition above.** Decision 1 makes "preserved" mean the originated set was read back
+intact. That is an interpretation chosen for a speaker that forwards nothing; RFC 4724 does
+not require it. §4.1 also allows the claim "via configuration".
+
+**Application policy inside the mechanism.** The store's failure rule puts accepting a change
+ahead of keeping the claim true ("Alternatives rejected", refusing a change). That suits one
+application. A general BGP speaker should expose such a trade-off as an explicit operating
+contract, not build it into its recovery mechanism.
+
+**Options.**
+1. **Redundant speakers (preferred for availability).** The controller keeps the durable
+   desired state, origination stays ephemeral, and two speakers advertise the same routes to
+   the router. If one process crashes, the other's routes keep the forwarding in place, so no
+   F-bit argument is needed. F after a crash stays 0, and the replay gap of a single speaker is
+   accepted explicitly.
+2. **One speaker, F = 1 by explicit configuration.** If continuity across a single speaker's
+   crash is required, the smallest defensible mechanism is a configured claim (§4.1 "Unless
+   allowed via configuration"), with ADR-062 and the peer's stale timer as its stated basis.
+   - It applies only with `replay_timeout > 0`.
+   - The worst case is the same as with an intact store today: routes withdrawn during the
+     outage stay at the peer until End-of-RIB, or until the stale timer if the controller
+     never completes its replay.
+   - The controller's statement that its replay was complete and from durable storage (a
+     `CompleteReplay` flag) can be an additional condition, not the foundation.
+   - The configuration documents both points, and that the setting is safe only where the
+     receiving router's stale timer is enabled and finite (verified per deployment).
+3. **Keep the store.** This is the current state. It is listed for completeness, and is not
+   recommended for the reasons above.
+
+**Proposal.** Retire the originated-route store.
+- The owner chose option 2 for the first deployment, which runs a single speaker.
+- Implement option 2 and run it in the restart lab before the store is removed (#569).
+- Then remove the store, `forwarding_state_after_crash`'s store mode and its settings, with a
+  changelog entry flagged as breaking. #563 and further work on the store stop now. #561 (group
+  commit) merged, because it improves the store for as long as it exists.
+
+**To be done for option 2:**
+- Tests: F = 1 after a crash only with the setting and a replay before any session; F = 0 on
+  release by timeout; End-of-RIB never sent without `CompleteReplay`.
+- A negative control that sends End-of-RIB on timeout.
+- The XRd restart scenario run with SIGKILL, showing that no block is lifted at the router.
+- Verify the target router's stale timer is enabled and finite, and record the value with the
+  deployment (`PRODUCTION_READINESS.md`).
 
 ---
 
@@ -6045,7 +6122,11 @@ after at least as many additions, so its cost per prefix added is bounded. The r
 never collects the effects of the whole table. Time: one hold
 selects at most 4096 prefixes and stops after 2 ms (checked every 64 prefixes), so a
 full table is selected in many short holds, with UPDATEs, timers and management calls
-served between them. Deferral adds no work while disabled (`selection_deferral_time = 0`):
+served between them. The budget counts prefixes selected, not families looked at: a
+family with nothing pending, or already released, costs nothing, so at any budget of at
+least one each hold selects a pending prefix of either family or ends the selection (#570:
+a scan of an empty IPv4 set used to spend a one-prefix budget, and IPv6 was never
+selected; the production budget hid it). Deferral adds no work while disabled (`selection_deferral_time = 0`):
 every family starts released.
 
 ### Options considered
@@ -6068,7 +6149,12 @@ every family starts released.
   controls through the mutants `SelectionNotDeferred`, `ForwardingNotHeld` and
   `SelectionInOneHold`; a peer lost, a withdrawal and a second restart during deferral;
   a full-table release in bounded holds; and a property test against a model of
-  selection over the final Adj-RIBs-In). End to end: `tools/ironbgp-e2e/tests/
+  RFC 4724 §4.1 for both families, mixed and with one family empty, with per-family
+  release, withdrawals and peer loss at step budgets of one to four, which checks each
+  family's gate, that nothing of a deferred family is selected, programmed or sent, that
+  a released family finishes within a bound of steps derived from the budget, and the
+  final Loc-RIB, FIB and table sent to a peer; negative control `EmptyFamilyChargesStep`,
+  #570). End to end: `tools/ironbgp-e2e/tests/
   selection_deferral.rs` and `crates/ironbgpd/tests/gr_restart_gobgp.rs` (GoBGP).
 
 ---

@@ -672,7 +672,9 @@ impl DaemonState {
     /// [`SELECTION_STEP_TIME`], in prefix order, IPv4 first: one hold's work
     /// (RFC 4724 §4.1: route selection once the gate releases). A family
     /// with nothing left pending is released: every established peer is
-    /// sent its table and End-of-RIB.
+    /// sent its table and End-of-RIB. The budget counts prefixes selected,
+    /// not families looked at, so a step makes progress at any budget of at
+    /// least one.
     ///
     /// Each prefix is selected from every Adj-RIB-In as it is when the step
     /// reaches it, and its forwarding is programmed in the same hold
@@ -690,33 +692,49 @@ impl DaemonState {
         let unbounded = super::mutants::active(super::mutants::Mutant::SelectionInOneHold);
         #[cfg(not(test))]
         let unbounded = false;
+        #[cfg(test)]
+        let charge_empty = super::mutants::active(super::mutants::Mutant::EmptyFamilyChargesStep);
+        #[cfg(not(test))]
+        let charge_empty = false;
         let limit = self.selection_deferral.step_prefixes();
+        // How many prefixes this step has selected. Only a prefix actually
+        // taken out of a pending set is charged: a family with nothing
+        // pending (or already released) costs nothing, so at any budget of at
+        // least one every step selects a prefix of whichever family still has
+        // one, or ends the selection (#570).
         let mut run = 0_usize;
-        let mut more = || {
-            if !unbounded
-                && (run >= limit
-                    || (run > 0
+        let room = |run: usize| {
+            unbounded
+                || (run < limit
+                    && !(run > 0
                         && run.is_multiple_of(64)
                         && started.elapsed() >= SELECTION_STEP_TIME))
-            {
-                return false;
-            }
-            run += 1;
-            true
         };
         let mut selected_v4 = Vec::new();
-        while more() {
+        while room(run) {
+            if charge_empty {
+                run += 1;
+            }
             let Some(nlri) = self.selection_deferral.next_v4() else {
                 break;
             };
+            if !charge_empty {
+                run += 1;
+            }
             self.select_pending_v4(nlri);
             selected_v4.push(nlri);
         }
         let mut selected_v6 = Vec::new();
-        while more() {
+        while room(run) {
+            if charge_empty {
+                run += 1;
+            }
             let Some(nlri) = self.selection_deferral.next_v6() else {
                 break;
             };
+            if !charge_empty {
+                run += 1;
+            }
             self.select_pending_v6(nlri);
             selected_v6.push(nlri);
         }

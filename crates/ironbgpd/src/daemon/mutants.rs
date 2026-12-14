@@ -187,6 +187,11 @@ pub(crate) enum Mutant {
     /// The sweep that keeps a deferred family's pending set within twice the
     /// routes held never runs.
     PendingNotSwept,
+    /// A selection step charges its budget for looking at a family before
+    /// it knows the family has a prefix pending, as before #570: at a budget
+    /// of one, an IPv4 family with nothing pending spends every step, and
+    /// IPv6 is never selected.
+    EmptyFamilyChargesStep,
     /// `reject_invalid_on_export` installs no export term: egress origin
     /// validation is configured but never applied (RFC 8893).
     NoEgressRovTerm,
@@ -194,6 +199,23 @@ pub(crate) enum Mutant {
     /// Member-AS Numbers of the configured member peers, as before #527: it
     /// knows only ours and those in the route's path.
     ConfiguredMembersIgnored,
+    /// A batch of originations with the store writes each hold's entries
+    /// just before that hold and waits for a flush that covers them, as #536
+    /// did: one flush a hold, the regression ADR-088 fixed (counted-cost).
+    StoreFlushPerHold,
+    /// The packer puts one prefix in each UPDATE, however many more fit
+    /// (counted-cost).
+    OneRoutePerUpdate,
+    /// Every announcement is preceded by a withdrawal of its prefix, in an
+    /// UPDATE of its own, instead of replacing the route implicitly
+    /// (counted-cost).
+    AnnounceWithdrawsFirst,
+    /// The Adj-RIB-Out's "unchanged" check is skipped: a route the peer
+    /// already holds, unchanged, is sent again (#440's shape; counted-cost).
+    UnchangedResent,
+    /// Originated routes are not interned (ADR-025): each keeps its own
+    /// attribute set (counted-cost).
+    OriginationNotInterned,
 }
 
 thread_local! {
