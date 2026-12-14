@@ -185,5 +185,5 @@ Forwarding is judged by traffic in `frr-block`.
 | `tools/ironbgp-lab/src/judge/` | model (ledger and expected routes), wire (tshark), rib (FRR), checks (the verdicts), driver, scenarios, run |
 
 Not in CI, like the other labs. The XRd version of this judge (XRd's BMP
-stream, RFC 7854 and RFC 9069 Loc-RIB, plus RIB and CEF counts) is the next
-step of #287.
+stream, RFC 7854 and RFC 9069 Loc-RIB, plus RIB and CEF counts) is
+[`../xrd-judge`](../xrd-judge/README.md).

@@ -25,7 +25,9 @@ To judge every route rather than counts or traffic, per address family, in
 normal operation, under load and in edge cases (flips, overlaps, batch
 boundaries, a controller disconnecting, export policy changes, a session
 reset, a daemon restart), against FRR (#287), use
-[`frr-judge/`](frr-judge/README.md).
+[`frr-judge/`](frr-judge/README.md); against Cisco XRd, from its BMP Loc-RIB
+and its RIB and CEF, [`xrd-judge/`](xrd-judge/README.md)
+(`--router xrd`).
 
 For what XRd does with ironbgpd's routes when ironbgpd stops (SIGTERM,
 SIGKILL, a planned restart with the Forwarding State bit, a controller slower
