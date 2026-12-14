@@ -85,7 +85,31 @@ impl DaemonState {
         if let Some(role) = resolved_role {
             rib.peer_roles.insert(peer.address, role);
         }
+        self.refresh_confederation_members();
         true
+    }
+
+    /// Recomputes [`RibSnapshot::confederation_members`] from the configured
+    /// peers. When the set changed, every peer's exports are judged again
+    /// (RFC 9234 §5): a route whose OTC names a member just added is
+    /// withdrawn from the external peers that hold it, and one whose OTC
+    /// names a member no longer configured may be sent. Rare: only adding or
+    /// removing a member peer with a new Member-AS Number changes the set.
+    fn refresh_confederation_members(&mut self) {
+        let members: std::collections::BTreeSet<u32> = self
+            .peer_config_types
+            .iter()
+            .filter(|(_, peer_type)| **peer_type == PeerType::ConfedMember)
+            .filter_map(|(peer_ip, _)| self.rib.peer_remote_as.get(peer_ip).copied())
+            .collect();
+        if members != self.rib.confederation_members {
+            tracing::info!(
+                members = ?members,
+                "confederation Member-AS Numbers changed: re-evaluating exports (RFC 9234 §5)"
+            );
+            self.rib_mut().confederation_members = members;
+            self.reevaluate_all_exports();
+        }
     }
 
     /// Records that `peer_ip`'s session task has died while the peer stays
@@ -177,6 +201,7 @@ impl DaemonState {
         rib.originated_next_hop.remove(&peer_ip);
         rib.peer_roles.remove(&peer_ip);
         rib.negotiated_roles.remove(&peer_ip);
+        self.refresh_confederation_members();
         // RFC 4724 §4.1: a permanently-removed peer can no longer block
         // release — unlike ordinary disconnect-with-reconnect-expected
         // (`on_terminated`), this peer has left the configured set entirely.

@@ -532,3 +532,106 @@ async fn churn_through_distinct_sets_does_not_grow_the_interner() {
         state.originated_attrs.len()
     );
 }
+
+/// Routes in the counted-cost load below.
+const SHARED_LOAD: u32 = 10_000;
+
+/// What [`shared_load_costs`] counts: the distinct allocations behind the
+/// Loc-RIB's routes, and each peer's Adj-RIB-Out.
+#[derive(Debug, PartialEq, Eq)]
+struct SharedLoadCosts {
+    /// Routes in the Loc-RIB, and in each peer's Adj-RIB-Out (precondition).
+    loc_rib: usize,
+    adj_rib_out: Vec<usize>,
+    /// Distinct `RareAttrs` allocations behind the Loc-RIB's best routes.
+    loc_rare: usize,
+    /// Distinct `AS_PATH` allocations behind them.
+    loc_as_path: usize,
+    /// Each peer's Adj-RIB-Out attribute sets.
+    out_sets: Vec<usize>,
+}
+
+/// Originates [`SHARED_LOAD`] /32s with one attribute set (one community, one
+/// next hop, as the deployment's blocks are) in one `OriginateRoutes`, sends
+/// them to every peer, and counts the allocations that hold their attributes.
+async fn shared_load_costs() -> SharedLoadCosts {
+    let (state, mut receivers) = daemon();
+    let routes = (0..SHARED_LOAD)
+        .map(|i| OriginateRouteRequest {
+            prefix: format!("{}/32", Ipv4Addr::from(0xc612_0000 + i)),
+            next_hop: "192.0.2.1".to_owned(),
+            communities: vec![community(100)],
+            ..OriginateRouteRequest::default()
+        })
+        .collect();
+    origination_service(Arc::clone(&state))
+        .originate_routes(Request::new(OriginateRoutesRequest { routes }))
+        .await
+        .unwrap();
+    // Until every peer has been sent everything (each read frees room).
+    while !wire(&state, &mut receivers, "load").await.is_empty() {}
+    let state = state.read().await;
+    let distinct = |ptrs: Vec<usize>| {
+        ptrs.into_iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+    };
+    let best: Vec<&Route<Ipv4Addr>> = state.rib.loc_rib.best_routes().map(|(_, r)| r).collect();
+    SharedLoadCosts {
+        loc_rib: best.len(),
+        adj_rib_out: PEERS
+            .iter()
+            .map(|(p, ..)| state.adj_ribs_out[p].len())
+            .collect(),
+        loc_rare: distinct(
+            best.iter()
+                .map(|r| r.rare.as_ref().map_or(0, |a| Arc::as_ptr(a) as usize))
+                .collect(),
+        ),
+        loc_as_path: distinct(
+            best.iter()
+                .map(|r| Arc::as_ptr(&r.as_path) as usize)
+                .collect(),
+        ),
+        out_sets: PEERS
+            .iter()
+            .map(|(p, ..)| state.adj_ribs_out[p].attribute_sets())
+            .collect(),
+    }
+}
+
+/// Counted cost (ADR-025): [`SHARED_LOAD`] originated routes with one
+/// attribute set hold one `RareAttrs` and one `AS_PATH` in the Loc-RIB, and
+/// one attribute set in each peer's Adj-RIB-Out, not one per route. The
+/// bound is the design's: ADR-025 interns originated sets by value, the
+/// empty `AS_PATH` of an originated route is shared (`RouteBuilder::new`),
+/// and an Adj-RIB-Out shares equal sets (its "Shared attribute sets"). At
+/// 3M routes, a set per route was 595 MiB (ADR-025's profile).
+#[tokio::test]
+async fn a_load_with_one_attribute_set_holds_one_allocation_of_it() {
+    let costs = shared_load_costs().await;
+    eprintln!("{costs:?}");
+    assert_eq!(
+        costs,
+        SharedLoadCosts {
+            loc_rib: SHARED_LOAD as usize,
+            adj_rib_out: vec![SHARED_LOAD as usize; PEERS.len()],
+            loc_rare: 1,
+            loc_as_path: 1,
+            out_sets: vec![1; PEERS.len()],
+        }
+    );
+}
+
+/// Negative control: with originations not interned, every route keeps its
+/// own `RareAttrs`, and the Loc-RIB count fails; the Adj-RIB-Out, which
+/// shares by value on its own, still holds one set a peer.
+#[tokio::test(flavor = "current_thread")]
+async fn the_sharing_count_fails_when_originations_are_not_interned() {
+    let _mutant = super::mutants::activate(super::mutants::Mutant::OriginationNotInterned);
+    let costs = shared_load_costs().await;
+    assert_eq!(costs.loc_rib, SHARED_LOAD as usize, "precondition");
+    assert_eq!(costs.loc_rare, SHARED_LOAD as usize, "a set a route");
+    assert_eq!(costs.loc_as_path, 1);
+    assert_eq!(costs.out_sets, vec![1; PEERS.len()]);
+}
