@@ -207,7 +207,7 @@ let required_capabilities = vec![RequiredCapability::MultiProtocol(AfiSafi::IPV6
 
 Advertising Extended Message states what a speaker can *receive*, so the two directions of a session have separate limits (`MessageSizeLimit`), fixed when it establishes:
 
-- **Receive:** from the capabilities in the OPEN this side sent on this connection. A set given with `SetReconnectCapabilities` takes effect with a later OPEN, not on a connection whose OPEN has left.
+- **Receive:** from the capabilities in the OPEN this side sent on this connection. A set given with `SetReconnectCapabilities` takes effect with a later OPEN, not on a connection whose OPEN has left. `SetCapabilities` replaces the first set, only while the session is Idle and has never been Established, so no OPEN that has left is affected.
 - **Send:** from the peer's OPEN, whether or not this side advertised the capability.
 
 `BgpCodec` and `BgpMessage::encode_within` refuse, with an `EncodeError`, to produce anything the limit or the wire format cannot carry: a message over the limit, a capability value over 255 octets, or OPEN optional parameters over 255 octets in total. The extended OPEN encoding of [RFC 9072](https://www.rfc-editor.org/rfc/rfc9072) is not implemented. The one exception is a NOTIFICATION that is too long: its data is cut to fit, because it must still be sent. `encode` and `encode_with` check nothing.

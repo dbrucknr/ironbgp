@@ -190,7 +190,8 @@ long, and what happens when the session returns depends on the peer:
    already unless `shutdown_mode = "retain"`. The exception is opt-in:
    [`forwarding_state_after_restart`](#setting-the-f-bit-after-a-planned-restart-opt-in), after a
    planned restart, and [`forwarding_state_after_crash`](#setting-the-f-bit-after-a-crash-opt-in),
-   after any restart with an intact originated-route store.
+   after any restart with an intact originated-route store (`"store"`) or whose controller
+   completed its replay before any session (`"replay"`).
 2. [RFC 4724 §4.2](https://www.rfc-editor.org/rfc/rfc4724#section-4.2) then has the peer
    "immediately remove all the stale routes" as soon as the session is re-established. RFC 8538 §4
    relies on the same rule: with the bit clear "the relevant routes will be flushed".
@@ -491,7 +492,46 @@ as the flush would have removed it. At 3M the difference is the dump, about 5 s 
 
 ### Setting the F bit after a crash (opt-in)
 
-Off by default. ADR-073 in [`DECISIONS.md`](../../DECISIONS.md) has the RFC reasoning.
+Off by default. ADR-073 in [`DECISIONS.md`](../../DECISIONS.md) and its amendment have the RFC
+reasoning. Two modes, both refused without `graceful_restart_time > 0`, `replay_timeout > 0` and
+below the advertised Restart Time, `fib_install = false` and `shutdown_mode = "retain"`.
+
+#### `"replay"`: by configuration
+
+```toml
+[daemon]
+fib_install                  = false
+graceful_restart_time        = 300
+replay_timeout               = 60
+shutdown_mode                = "retain"
+forwarding_state_after_crash = "replay"
+```
+
+RFC 4724 §4.1 lets configuration allow the bit ("Unless allowed via configuration"). With this
+mode the first OPEN to each peer sets F for IPv4 and IPv6 unicast after any restart, a crash
+included, provided the controller's `CompleteReplay` released the replay hold before any
+session started. Nothing is written to disk.
+
+What makes the claim safe is what a Graceful Restart peer relies on when it sees F = 1 (ADR-073's
+amendment):
+
+- **The complete set before End-of-RIB.** The sessions start only after `CompleteReplay`, so each
+  session's initial update is the whole replay, and its End-of-RIB follows it (ADR-062). The
+  peer's End-of-RIB sweep (RFC 4724 §4.2) removes exactly what the controller did not replay.
+- **The peer's stale timer,** which RFC 8538 §4.1 makes mandatory, if End-of-RIB never comes.
+
+| How the replay hold ended | F of every first OPEN | End-of-RIB |
+|---|---|---|
+| `CompleteReplay` before the timeout | 1 | after the initial update |
+| The timeout (log: WARN `their first OPENs clear the Forwarding State bit`) | 0, for the life of the process, a peer added later included | withheld until a `CompleteReplay` (ADR-062) |
+
+**The worst case,** the same as an intact store's: a route the controller withdrew while the
+daemon was down stays at the peer until our End-of-RIB, or until the peer's stale timer if the
+controller never calls `CompleteReplay` (ADR-062 decision 4). RFC 8538 §4.1 lets a router
+disable its stale timer, so this mode is safe only where the receiving router's stale timer is
+enabled and finite: verify it, and record the value, for each deployment.
+
+#### `"store"` (or `true`): on the evidence of a durable store
 
 ```toml
 [daemon]
@@ -499,10 +539,11 @@ fib_install                 = false
 graceful_restart_time       = 300
 replay_timeout              = 60
 shutdown_mode               = "retain"
-forwarding_state_after_crash = true
+forwarding_state_after_crash = "store"
 # originated_route_store    = "/var/lib/ironbgpd/originated"   # default: <config>.originated
 ```
 
+ADR-073's amendment retires this mode once `"replay"` has been shown in the restart lab (#569).
 With it, every origination and withdrawal the API accepts is appended to the
 **originated-route store** and flushed to disk: an origination before it is applied, a
 withdrawal after, so the store never lacks a route the daemon originates. A start reads the store
@@ -538,8 +579,9 @@ the router's stale timer if `CompleteReplay` never comes.
 | A write failed in the previous process (it invalidated the store) | 0 | as no store, plus the previous process's `originated_store_failed` |
 
 A failed write (a full disk) does not refuse the change: the store is invalidated, so the next
-start claims nothing, and stays off for this process. With the setting off, each start removes a
-store at the path, so turning the setting on later cannot reuse a stale one. `CompleteReplay`
+start claims nothing, and stays off for this process. With any other value of the setting (off,
+or `"replay"`), each start removes a store at the path, so turning `"store"` on later cannot
+reuse a stale one. `CompleteReplay`
 compacts the store to the current routes; it is also compacted as it grows. Size its disk for
 about twice the originated table.
 

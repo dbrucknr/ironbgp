@@ -345,8 +345,9 @@ pub struct DaemonConfig {
     /// but a restart of ironbgpd does: the peer removes them when the new
     /// session establishes and learns them again. After a planned restart,
     /// `forwarding_state_after_restart` sets it on the first OPEN too, and
-    /// after any restart that read the originated-route store intact, so does
-    /// `forwarding_state_after_crash`.
+    /// after any restart, so does `forwarding_state_after_crash` (when the
+    /// start read the originated-route store intact, or when `CompleteReplay`
+    /// came before any session).
     ///
     /// Set to `0` (the default) to list no address family.  Peers
     /// will still receive the GracefulRestart capability (required for EOR
@@ -534,7 +535,9 @@ pub struct DaemonConfig {
     /// whole replayed set goes before End-of-RIB, and End-of-RIB never goes
     /// without `CompleteReplay` (ADR-062), so the peer's End-of-RIB sweep
     /// removes exactly what the controller did not replay; and the peer's
-    /// stale timer bounds the rest.
+    /// stale timer bounds the rest. RFC 8538 §4.1 lets a router disable that
+    /// timer, so the setting is safe only where the receiving router's stale
+    /// timer is enabled and finite: verify it for each deployment.
     ///
     /// With `"store"`, what makes the claim true: every change to the
     /// originated routes is written to the store, and flushed, before it is

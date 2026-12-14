@@ -4768,6 +4768,30 @@ contract, not build it into its recovery mechanism.
 - Verify the target router's stale timer is enabled and finite, and record the value with the
   deployment (`PRODUCTION_READINESS.md`).
 
+**Option 2 as built (#569 part 1, 2026-12-14).** `forwarding_state_after_crash = "replay"`; `true`
+still means `"store"`, which is unchanged until it is removed.
+- **F = 1 only when `CompleteReplay` released the replay hold**, before any session started
+  (`StartupGate::replay`, `Released(Controller)`). Held sessions are spawned with F = 0 and
+  given their first OPEN's capabilities just before they start (`SessionCommand::SetCapabilities`,
+  applied only while Idle and never Established); a peer added, or a dead session task replaced,
+  after the release is spawned with them. So F = 1 is never sent before the replay is complete.
+- **A release by the timeout gives F = 0 for the life of the process**, a peer added later
+  included: the sessions started before the replay was known to be complete (#569, "A release by
+  timeout gives F = 0"). End-of-RIB is unchanged: ADR-062 withholds it on every session until
+  `CompleteReplay`, whatever F was (ADR-062's rationale: with F clear, withholding it "changes
+  nothing" for the router's stale routes, removed at the OPEN).
+- Refused at load, like the store mode, unless `replay_timeout > 0` and below the Restart Time,
+  `graceful_restart_time > 0`, `fib_install = false` and `shutdown_mode = "retain"`. It keeps no
+  store, and removes one a `"store"` start left.
+- The `CompleteReplay` "durable storage" flag (option 2, third point) is not built: an
+  additional condition, not the foundation, and no controller sends it yet.
+
+Done of the list above: the three tests (`tests/forwarding_state_after_crash_replay.rs`, against
+the binary with SIGKILL; `daemon::replay_forwarding_tests`), and the negative control that sends
+End-of-RIB at the timeout (`Mutant::EndOfRibAtTimeout`, and the same change made by hand against
+the binary; both caught). Still to do: the XRd scenario, the router's stale timer, then removing
+the store.
+
 ---
 
 ## ADR-075 — A stop gives its peers until just before the deadline to end their side, and a `withdraw` stop that cannot confirm one exits 3
