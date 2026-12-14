@@ -556,7 +556,10 @@ pub(crate) fn verdict_kind<A: IpAddress>(
 ) -> DecisionKind {
     match verdict {
         Verdict::Withheld(WithheldBy::Deferred) => DecisionKind::NoChange,
-        Verdict::Send(route) if held.is_some_and(|held| held.advertises_same(route)) => {
+        Verdict::Send(route)
+            if held.is_some_and(|held| held.advertises_same(route))
+                && !cost_mutant(CostMutant::UnchangedResent) =>
+        {
             DecisionKind::NoChange
         }
         Verdict::Send(_) => DecisionKind::Announce,
@@ -612,6 +615,7 @@ pub(crate) fn apply_verdict<A: IpAddress>(
                 if prev
                     .as_ref()
                     .is_some_and(|prev| prev.advertises_same(&route))
+                    && !cost_mutant(CostMutant::UnchangedResent)
                 {
                     Applied::NoChange
                 } else {
@@ -832,6 +836,35 @@ const MAX_NLRI_V4_LEN: usize = 5;
 
 /// The longest IPv6 NLRI on the wire: a length octet and sixteen of prefix.
 const MAX_NLRI_V6_LEN: usize = 17;
+
+/// Whether the counted-cost mutant `mutant` is on (test builds only; always
+/// `false` in the daemon).
+#[cfg_attr(not(test), allow(unused_variables))]
+fn cost_mutant(mutant: CostMutant) -> bool {
+    #[cfg(test)]
+    return crate::daemon::mutants::active(mutant.into());
+    #[cfg(not(test))]
+    false
+}
+
+/// The counted-cost mutants read in this module.
+#[derive(Clone, Copy)]
+enum CostMutant {
+    OneRoutePerUpdate,
+    AnnounceWithdrawsFirst,
+    UnchangedResent,
+}
+
+#[cfg(test)]
+impl From<CostMutant> for crate::daemon::mutants::Mutant {
+    fn from(mutant: CostMutant) -> Self {
+        match mutant {
+            CostMutant::OneRoutePerUpdate => Self::OneRoutePerUpdate,
+            CostMutant::AnnounceWithdrawsFirst => Self::AnnounceWithdrawsFirst,
+            CostMutant::UnchangedResent => Self::UnchangedResent,
+        }
+    }
+}
 
 /// [`PackedUpdate::open`]: the group ran out (`last`) with `room` left for a
 /// prefix of the family's longest length.
@@ -1071,9 +1104,10 @@ impl Iterator for UpdatePackerV4 {
         let (group, nlris) = self.current_group()?;
         let mut batch: Vec<Nlri<Ipv4Addr>> = Vec::new();
         let mut batch_bytes = group.base;
-        while let Some(nlri) = nlris
-            .next_if(|nlri| batch.is_empty() || batch_bytes + nlri_encoded_len(nlri) <= max_len)
-        {
+        let one_each = cost_mutant(CostMutant::OneRoutePerUpdate);
+        while let Some(nlri) = nlris.next_if(|nlri| {
+            batch.is_empty() || (!one_each && batch_bytes + nlri_encoded_len(nlri) <= max_len)
+        }) {
             batch_bytes += nlri_encoded_len(&nlri);
             batch.push(nlri);
         }
@@ -1239,6 +1273,9 @@ impl Grouping for GroupingV4 {
         match decision {
             PrefixDecision::Withdraw(nlri) => self.withdrawals.push(nlri),
             PrefixDecision::Announce(route) => {
+                if cost_mutant(CostMutant::AnnounceWithdrawsFirst) {
+                    self.withdrawals.push(route.nlri);
+                }
                 let attrs = route_to_attributes(&route, self.peer_type, self.peer_four_byte);
                 let attr_bytes = encode_attributes(&attrs);
                 let nlri = route.nlri;

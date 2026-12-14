@@ -386,6 +386,12 @@ pub(crate) async fn apply_journalled(
         )
         .await;
     }
+    #[cfg(test)]
+    if write == Write::Before
+        && crate::daemon::mutants::active(crate::daemon::mutants::Mutant::StoreFlushPerHold)
+    {
+        return flush_per_hold(state, kind, holds, total, stored.store, records, apply).await;
+    }
     match write {
         Write::Before => originations(state, kind, holds, total, &stored, records, apply).await,
         Write::After => withdrawals(state, kind, holds, total, &stored, records, apply).await,
@@ -413,6 +419,38 @@ async fn holds_journal(
     apply_in_holds(state, kind, holds, total, apply).await?;
     if write == Write::After {
         journal.persist(records(0..total)).await;
+    }
+    Ok(())
+}
+
+/// `Mutant::StoreFlushPerHold`: each hold's originations written at the
+/// journal just before the hold, and applied only once a flush covers them,
+/// as #536 did. The next write waits for that flush, so no flush can cover
+/// more than one hold's entries: one flush a hold, the cost ADR-088 removed.
+#[cfg(test)]
+async fn flush_per_hold(
+    state: &RwLock<DaemonState>,
+    kind: &'static str,
+    holds: &Holds,
+    total: usize,
+    store: &OriginatedStore,
+    mut records: impl FnMut(std::ops::Range<usize>) -> Changes,
+    mut apply: impl FnMut(&mut DaemonState, usize),
+) -> Result<(), Stopped> {
+    let mut applied = 0;
+    while applied < total {
+        let end = (applied + holds.limits.prefixes).min(total);
+        let mut journal = store.journal().await;
+        let at = journal.write(records(applied..end)).await;
+        drop(journal);
+        if let Some(at) = at {
+            store.durable(at.end).await;
+        }
+        let mut guard = crate::lock_timing::write_timed(state, kind).await;
+        apply(&mut guard, end - applied);
+        drop(guard);
+        applied = end;
+        tokio::task::yield_now().await;
     }
     Ok(())
 }
