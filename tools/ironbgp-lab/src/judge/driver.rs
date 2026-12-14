@@ -44,6 +44,13 @@ pub enum Mutant {
     /// the reset that hides them from every end state:
     /// `judge.latency.<family>`.
     DropWithdrawals(u64),
+    /// Not the driver's: once the scenario is done, the lab shuts the
+    /// session down at the router (`neighbor shutdown`, so it stays down)
+    /// without the scenario declaring a reset. Under `policy-reject` the
+    /// expected table is empty, so every end state still matches; only the
+    /// close of the last session shows it: `judge.sessions` (one per run,
+    /// not per family). `lost-session:1`.
+    LostSession(u64),
 }
 
 impl Mutant {
@@ -67,6 +74,7 @@ impl Mutant {
             "delay" => Mutant::Delay(n),
             "duplicate-updates" => Mutant::DuplicateUpdates(n),
             "drop-withdrawals" => Mutant::DropWithdrawals(n),
+            "lost-session" => Mutant::LostSession(n),
             _ => return Err(format!("mutant {s:?}: unknown kind")),
         })
     }
@@ -79,7 +87,14 @@ impl Mutant {
             Mutant::Community(_) => "judge.rib.attrs",
             Mutant::Delay(_) | Mutant::DropWithdrawals(_) => "judge.latency",
             Mutant::DuplicateUpdates(_) => "judge.churn",
+            Mutant::LostSession(_) => "judge.sessions",
         }
+    }
+
+    /// Whether `must_fail` is judged per family (`.ipv4`, `.ipv6`).
+    #[must_use]
+    pub fn per_family(self) -> bool {
+        !matches!(self, Mutant::LostSession(_))
     }
 
     /// The daemon's `IRONBGP_LAB_MUTANT` value, for a mutant that lives in
@@ -682,6 +697,9 @@ mod tests {
             Some("drop-withdrawals:2")
         );
         assert_eq!(Mutant::Drop(3).daemon_spec(), None);
+        assert_eq!(Mutant::parse("lost-session:1"), Ok(Mutant::LostSession(1)));
+        assert!(!Mutant::LostSession(1).per_family());
+        assert_eq!(Mutant::LostSession(1).daemon_spec(), None);
         assert!(Mutant::parse("drop:0").is_err());
         assert!(Mutant::parse("drop").is_err());
         assert!(Mutant::parse("teleport:2").is_err());

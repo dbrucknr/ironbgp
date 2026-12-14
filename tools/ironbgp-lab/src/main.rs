@@ -268,6 +268,14 @@ async fn judge_controls(a: &JudgeArgs, mutant_image: &str, scenario: &str) -> Ex
         // verdicts passing, or the reset did not hide anything and the
         // control shows less than it claims.
         let hidden: &[&str] = &["judge.rib.set", "judge.wire.set", "judge.last_intent"];
+        let ended: &[&str] = &[
+            "judge.rib.set.ipv4",
+            "judge.rib.set.ipv6",
+            "judge.wire.set.ipv4",
+            "judge.wire.set.ipv6",
+            "judge.latency.ipv4",
+            "judge.latency.ipv6",
+        ];
         let cases: Vec<(&str, Option<Mutant>, Scenario, &[&str])> = vec![
             ("baseline", None, s, &[]),
             ("drop", Some(Mutant::Drop(3)), s, &[]),
@@ -280,6 +288,15 @@ async fn judge_controls(a: &JudgeArgs, mutant_image: &str, scenario: &str) -> Ex
                 Some(Mutant::DropWithdrawals(2)),
                 Scenario::Flap,
                 hidden,
+            ),
+            // The table empties (the export policy rejects), then the session
+            // is lost: every end state still matches, so only the close can
+            // show it. All end-state verdicts must pass.
+            (
+                "session-lost-after-empty",
+                Some(Mutant::LostSession(1)),
+                Scenario::PolicyReject,
+                ended,
             ),
         ];
         let mut table = Vec::new();
@@ -300,9 +317,20 @@ async fn judge_controls(a: &JudgeArgs, mutant_image: &str, scenario: &str) -> Ex
                     );
                 }
                 Some(m) => {
-                    for fam in ["ipv4", "ipv6"] {
-                        let id: &'static str =
-                            Box::leak(format!("{}.{fam}", m.must_fail()).into_boxed_str());
+                    let fams: &[&str] = if m.per_family() {
+                        &["ipv4", "ipv6"]
+                    } else {
+                        &[""]
+                    };
+                    for fam in fams {
+                        let id: &'static str = Box::leak(
+                            if fam.is_empty() {
+                                m.must_fail().to_owned()
+                            } else {
+                                format!("{}.{fam}", m.must_fail())
+                            }
+                            .into_boxed_str(),
+                        );
                         let j = ironbgp_lab::judge::run::control_case(
                             id,
                             report.passed,
@@ -311,7 +339,13 @@ async fn judge_controls(a: &JudgeArgs, mutant_image: &str, scenario: &str) -> Ex
                         let j = j.and_then(|()| {
                             let failed: Vec<String> = must_pass
                                 .iter()
-                                .map(|v| format!("{v}.{fam}"))
+                                .map(|v| {
+                                    if fam.is_empty() {
+                                        (*v).to_owned()
+                                    } else {
+                                        format!("{v}.{fam}")
+                                    }
+                                })
                                 .filter(|v| {
                                     report
                                         .failures

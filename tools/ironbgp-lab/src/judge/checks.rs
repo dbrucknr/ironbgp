@@ -290,16 +290,33 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
     let w = wire(inp.capture);
     let mut out = Vec::new();
 
+    // As many sessions as the scenario caused, and the last one still up
+    // when the capture stopped: no scenario closes the session it ends in
+    // (flap and restart close earlier ones), so a FIN or RST on it is a
+    // session lost that nobody asked for. Its routes would be gone from the
+    // router without a withdrawal, which an empty expected table (an export
+    // policy that rejects everything) would not show.
     let sessions = inp.capture.sessions();
-    out.push(check(
-        "judge.sessions".into(),
-        &[format!(
+    let last_closed = w.last.and_then(|s| inp.capture.closes.get(&s).copied());
+    let mut problems = Vec::new();
+    if sessions.len() != inp.expect_sessions {
+        problems.push(format!(
             "{} BGP session(s) on the wire, expected {}",
             sessions.len(),
             inp.expect_sessions
-        )],
-        usize::from(sessions.len() != inp.expect_sessions),
-        json!({"sessions": sessions, "expected": inp.expect_sessions}),
+        ));
+    }
+    if let (Some(s), Some(t)) = (w.last, last_closed) {
+        problems.push(format!(
+            "the last session (stream {s}) closed at {t:.3} (FIN or RST) and none followed"
+        ));
+    }
+    let n = problems.len();
+    out.push(check(
+        "judge.sessions".into(),
+        &problems,
+        n,
+        json!({"sessions": sessions, "expected": inp.expect_sessions, "last_closed_at": last_closed}),
     ));
 
     // The state each session ended with is gone when its connection closes
@@ -1094,6 +1111,31 @@ mod tests {
             r["judge.latency.ipv4"].detail["withdrawals_delivered_by_reset"],
             0
         );
+    }
+
+    /// Everything withdrawn (as an export policy that rejects would), then
+    /// the session lost: every end state is empty either way, so only the
+    /// close on the last session shows it.
+    #[test]
+    fn a_session_lost_after_the_table_empties_fails_sessions() {
+        let emptied = |close: Option<f64>| {
+            let mut c = good();
+            c.ask(30.0, What::ExportPolicy { accept: false });
+            c.send(30.1, 0, "198.18.0.1/32", None);
+            c.send(30.1, 0, "2001:db8:1::/48", None);
+            for f in Family::ALL {
+                c.rib.get_mut(&f).unwrap().routes.clear();
+            }
+            if let Some(t) = close {
+                c.closes.insert(0, t);
+            }
+            c.run(1)
+        };
+        let r = emptied(None);
+        assert_eq!(failed(&r), Vec::<&str>::new(), "{r:#?}");
+        let r = emptied(Some(35.0));
+        assert_eq!(failed(&r), vec!["judge.sessions"], "{r:#?}");
+        assert_eq!(r["judge.sessions"].detail["last_closed_at"], 35.0);
     }
 
     #[test]

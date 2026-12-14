@@ -95,6 +95,29 @@ impl Recorder {
     }
 }
 
+async fn lose_session(ctx: &mut Ctx<'_>) -> Result<(), String> {
+    ctx.driver.note(
+        "lost-session",
+        "lab mutant: neighbor shutdown at the router, undeclared",
+    )?;
+    docker_exec(
+        &ctx.router,
+        &[
+            "vtysh",
+            "-c",
+            "configure terminal",
+            "-c",
+            "router bgp 64497",
+            "-c",
+            "neighbor 198.51.100.2 shutdown",
+        ],
+        Duration::from_secs(30),
+    )
+    .await?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    Ok(())
+}
+
 async fn vtysh(router: &str, cmd: &str) -> Result<String, String> {
     docker_exec(router, &["vtysh", "-c", cmd], Duration::from_secs(600))
         .await
@@ -410,6 +433,12 @@ async fn drive_and_judge(opts: &Opts, lab: &Lab, dir: &mut RunDir, rec: &mut Rec
     let drove = match drove {
         Ok(()) => ctx.driver.flush_late().await,
         e => e,
+    };
+    // The lost-session control: the session goes down for good, and the
+    // scenario's session count does not know.
+    let drove = match (drove, opts.mutant) {
+        (Ok(()), Some(Mutant::LostSession(_))) => lose_session(&mut ctx).await,
+        (d, _) => d,
     };
     let rpcs = dir.write_json("driver-rpcs.json", &ctx.driver.rpcs);
     let mutated = dir.write_json("driver-mutations.json", &ctx.driver.mutated);
