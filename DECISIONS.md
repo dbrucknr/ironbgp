@@ -6045,7 +6045,11 @@ after at least as many additions, so its cost per prefix added is bounded. The r
 never collects the effects of the whole table. Time: one hold
 selects at most 4096 prefixes and stops after 2 ms (checked every 64 prefixes), so a
 full table is selected in many short holds, with UPDATEs, timers and management calls
-served between them. Deferral adds no work while disabled (`selection_deferral_time = 0`):
+served between them. The budget counts prefixes selected, not families looked at: a
+family with nothing pending, or already released, costs nothing, so at any budget of at
+least one each hold selects a pending prefix of either family or ends the selection (#570:
+a scan of an empty IPv4 set used to spend a one-prefix budget, and IPv6 was never
+selected; the production budget hid it). Deferral adds no work while disabled (`selection_deferral_time = 0`):
 every family starts released.
 
 ### Options considered
@@ -6068,7 +6072,12 @@ every family starts released.
   controls through the mutants `SelectionNotDeferred`, `ForwardingNotHeld` and
   `SelectionInOneHold`; a peer lost, a withdrawal and a second restart during deferral;
   a full-table release in bounded holds; and a property test against a model of
-  selection over the final Adj-RIBs-In). End to end: `tools/ironbgp-e2e/tests/
+  RFC 4724 §4.1 for both families, mixed and with one family empty, with per-family
+  release, withdrawals and peer loss at step budgets of one to four, which checks each
+  family's gate, that nothing of a deferred family is selected, programmed or sent, that
+  a released family finishes within a bound of steps derived from the budget, and the
+  final Loc-RIB, FIB and table sent to a peer; negative control `EmptyFamilyChargesStep`,
+  #570). End to end: `tools/ironbgp-e2e/tests/
   selection_deferral.rs` and `crates/ironbgpd/tests/gr_restart_gobgp.rs` (GoBGP).
 
 ---

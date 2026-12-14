@@ -31,7 +31,9 @@
 // Negative controls (`super::mutants`): `SelectionNotDeferred` (selection
 // runs as routes arrive, the code before #546) and `ForwardingNotHeld` (the
 // FIB is programmed while deferred) each fail the release check;
-// `SelectionInOneHold` fails the bounded-hold check.
+// `SelectionInOneHold` fails the bounded-hold check; `EmptyFamilyChargesStep`
+// (an empty family's scan spends the step budget, the code before #570) fails
+// the IPv6 progress check and the model.
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -850,22 +852,135 @@ async fn the_event_loop_finishes_a_release_larger_than_one_hold() {
     let _ = handle.await;
 }
 
-// ── Model: interleavings of updates, End-of-RIBs and the timer ──────────────
+// ── A step's budget is spent on selection, not on an empty family (#570) ────
+
+/// One IPv6 route received while deferred, then released by the timer with a
+/// step budget of `budget`: the route is selected within 17 holds (the
+/// release's own and 16 more). A step selects at most `budget` pending
+/// prefixes, at least one, so one prefix needs one hold at any budget of at
+/// least one ("A size may affect performance, never correctness",
+/// ENGINEERING_PRINCIPLES.md). IPv4 has nothing pending.
+fn check_ipv6_selected_at_budget(budget: usize) -> Result<(), String> {
+    let (mut state, _, _) = restarted();
+    state.selection_deferral.set_step_prefixes(budget);
+    state.on_route_update(ip(PEER_A), announce_v6(AS_A, "2001:db8:77::/48"));
+    state.force_release_selection_deferral();
+    for _ in 0..16 {
+        if state.selection_owed() {
+            state.step_selection();
+        }
+    }
+    if state.selection_owed() {
+        return Err(format!(
+            "budget {budget}: one IPv6 prefix never selected in 17 steps"
+        ));
+    }
+    if state.rib.loc_rib_v6.best(&p6("2001:db8:77::/48")).is_none() {
+        return Err(format!("budget {budget}: the IPv6 route is not selected"));
+    }
+    Ok(())
+}
+
+/// The issue's case: a budget of one prefix, IPv4 empty.
+#[test]
+fn ipv6_selection_progresses_at_a_budget_of_one_with_ipv4_empty() {
+    check_ipv6_selected_at_budget(1).unwrap();
+}
+
+/// The same check at budget two and at the production budget, which passed
+/// before the fix too: the defect is the budget of one, not IPv6.
+#[test]
+fn ipv6_selection_progresses_at_budget_two_and_the_default() {
+    for budget in [2, SELECTION_STEP_PREFIXES] {
+        check_ipv6_selected_at_budget(budget).unwrap();
+    }
+}
+
+/// Negative control: charging the budget before looking for an IPv4 prefix
+/// (the code before #570) starves IPv6 at a budget of one.
+#[test]
+fn negative_control_an_empty_ipv4_scan_spending_the_step_fails_the_ipv6_check() {
+    let _on = activate(Mutant::EmptyFamilyChargesStep);
+    let err = check_ipv6_selected_at_budget(1).unwrap_err();
+    assert!(err.contains("never selected in 17 steps"), "{err}");
+    // The mutant changes nothing the default budget can see.
+    check_ipv6_selected_at_budget(SELECTION_STEP_PREFIXES).unwrap();
+}
+
+/// Both families pending at a budget of one: each hold selects exactly one
+/// prefix, IPv4's first (prefix order, IPv4 first, ADR-089), and the release
+/// takes as many holds as there are prefixes.
+#[test]
+fn both_families_are_selected_one_prefix_per_hold_at_a_budget_of_one() {
+    let (mut state, _, _) = restarted();
+    state.selection_deferral.set_step_prefixes(1);
+    for p in ["198.51.100.0/24", "203.0.113.0/24"] {
+        state.on_route_update(ip(PEER_A), announce(AS_A, p, 1));
+    }
+    for p in ["2001:db8:1::/48", "2001:db8:2::/48"] {
+        state.on_route_update(ip(PEER_A), announce_v6(AS_A, p));
+    }
+    state.force_release_selection_deferral();
+    let mut holds = 1;
+    let mut seen = vec![state.selection_deferral.pending_len()];
+    while state.selection_owed() {
+        assert!(holds < 8, "no progress: {seen:?}");
+        state.step_selection();
+        holds += 1;
+        seen.push(state.selection_deferral.pending_len());
+    }
+    // Pending after each hold: one prefix fewer each time, IPv4 first.
+    assert_eq!(seen, vec![(1, 2), (0, 2), (0, 1), (0, 0)], "{seen:?}");
+    assert_eq!(state.selection_deferral.v4_phase(), Phase::Released);
+    assert_eq!(state.selection_deferral.v6_phase(), Phase::Released);
+}
+
+// ── Model: interleavings of both families' updates, End-of-RIBs, peer loss ──
+// ── and the timer, at small step budgets ─────────────────────────────────────
+
+/// An address family of the model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Fam {
+    V4,
+    V6,
+}
+
+const FAMS: [Fam; 2] = [Fam::V4, Fam::V6];
+
+impl Fam {
+    fn i(self) -> usize {
+        match self {
+            Fam::V4 => 0,
+            Fam::V6 => 1,
+        }
+    }
+}
 
 /// One step of the model.
 #[derive(Debug, Clone)]
 enum Event {
-    /// A GR peer (0 = A, 1 = C) announces prefix `p` with path variant `v`.
+    /// A GR peer (0 = A, 1 = C) announces prefix `p` of `fam` with path
+    /// variant `v`.
     Announce {
+        fam: Fam,
+        peer: usize,
+        p: usize,
+        v: usize,
+    },
+    /// One UPDATE that announces prefix `p` in both families: IPv4 in its
+    /// NLRI field, IPv6 in `MP_REACH_NLRI` (RFC 4760 §3).
+    AnnounceBoth {
         peer: usize,
         p: usize,
         v: usize,
     },
     Withdraw {
+        fam: Fam,
         peer: usize,
         p: usize,
     },
     EndOfRib {
+        fam: Fam,
         peer: usize,
     },
     /// The peer's session ends cleanly; it re-establishes before its next
@@ -878,10 +993,46 @@ enum Event {
     Step,
 }
 
+/// Which families the routes of a generated sequence use. End-of-RIBs come
+/// for both families whatever the mix, so a family with no routes is still
+/// deferred and released.
+#[derive(Debug, Clone, Copy)]
+enum Mix {
+    Both,
+    OnlyV4,
+    OnlyV6,
+}
+
+impl Mix {
+    fn apply(self, e: Event) -> Event {
+        let only = match self {
+            Mix::Both => return e,
+            Mix::OnlyV4 => Fam::V4,
+            Mix::OnlyV6 => Fam::V6,
+        };
+        match e {
+            Event::Announce { peer, p, v, .. } | Event::AnnounceBoth { peer, p, v } => {
+                Event::Announce {
+                    fam: only,
+                    peer,
+                    p,
+                    v,
+                }
+            }
+            Event::Withdraw { peer, p, .. } => Event::Withdraw { fam: only, peer, p },
+            other => other,
+        }
+    }
+}
+
 const MODEL_PREFIXES: usize = 6;
 
 fn model_prefix(p: usize) -> String {
     format!("198.51.100.{}/32", p * 8)
+}
+
+fn model_prefix_v6(p: usize) -> String {
+    format!("2001:db8:{:x}::/48", p + 1)
 }
 
 /// Every (peer, variant) has its own AS_PATH length, so there is never a tie:
@@ -890,144 +1041,469 @@ fn path_len(peer: usize, v: usize) -> usize {
     1 + v * 2 + peer
 }
 
+fn fam() -> impl Strategy<Value = Fam> {
+    prop_oneof![Just(Fam::V4), Just(Fam::V6)]
+}
+
 fn event() -> impl Strategy<Value = Event> {
     prop_oneof![
-        6 => (0..2usize, 0..MODEL_PREFIXES, 0..3usize)
-            .prop_map(|(peer, p, v)| Event::Announce { peer, p, v }),
-        2 => (0..2usize, 0..MODEL_PREFIXES).prop_map(|(peer, p)| Event::Withdraw { peer, p }),
-        2 => (0..2usize).prop_map(|peer| Event::EndOfRib { peer }),
+        5 => (fam(), 0..2usize, 0..MODEL_PREFIXES, 0..3usize)
+            .prop_map(|(fam, peer, p, v)| Event::Announce { fam, peer, p, v }),
+        1 => (0..2usize, 0..MODEL_PREFIXES, 0..3usize)
+            .prop_map(|(peer, p, v)| Event::AnnounceBoth { peer, p, v }),
+        2 => (fam(), 0..2usize, 0..MODEL_PREFIXES)
+            .prop_map(|(fam, peer, p)| Event::Withdraw { fam, peer, p }),
+        3 => (fam(), 0..2usize).prop_map(|(fam, peer)| Event::EndOfRib { fam, peer }),
         1 => (0..2usize).prop_map(|peer| Event::Drop { peer }),
         1 => Just(Event::Timer),
         3 => Just(Event::Step),
     ]
 }
 
-/// Runs `events` against the daemon and checks it against the model:
+fn mix() -> impl Strategy<Value = Mix> {
+    prop_oneof![Just(Mix::Both), Just(Mix::OnlyV4), Just(Mix::OnlyV6)]
+}
+
+fn announce_v6_len(asn: u32, prefix: &str, len: usize) -> UpdateMessage {
+    let mut msg = announce_v6(asn, prefix);
+    msg.attributes[1] = PathAttribute::AsPath(AsPath::from_sequence(vec![Asn::new(asn); len]));
+    msg
+}
+
+fn withdraw_v6(prefix: &str) -> UpdateMessage {
+    UpdateMessage {
+        withdrawn: vec![],
+        attributes: vec![PathAttribute::MpUnreachNlri(MpUnreachNlri {
+            afi_safi: AfiSafi::IPV6_UNICAST,
+            prefixes: vec![Prefix::V6(p6(prefix))],
+        })],
+        announced: vec![],
+    }
+}
+
+fn announce_both(asn: u32, p: usize, len: usize) -> UpdateMessage {
+    let mut msg = announce(asn, &model_prefix(p), len);
+    msg.attributes.push(PathAttribute::MpReachNlri(MpReachNlri {
+        afi_safi: AfiSafi::IPV6_UNICAST,
+        next_hop: NextHop::V6(NEXT_HOP_V6),
+        prefixes: vec![Prefix::V6(p6(&model_prefix_v6(p)))],
+    }));
+    msg
+}
+
+/// What B holds of ours in each family, from the UPDATEs it was sent:
+/// prefix → the length of the AS_PATH it was sent with; and how many
+/// End-of-RIBs it has had for each family.
+#[derive(Default)]
+struct HeldByB {
+    v4: BTreeMap<usize, usize>,
+    v6: BTreeMap<usize, usize>,
+    eors: [usize; 2],
+}
+
+/// The model's index of a prefix, for both families.
+fn index_v4(n: &Nlri<Ipv4Addr>) -> usize {
+    (0..MODEL_PREFIXES)
+        .find(|&p| p4(&model_prefix(p)) == *n)
+        .unwrap_or(usize::MAX)
+}
+
+fn index_v6(n: &Nlri<Ipv6Addr>) -> usize {
+    (0..MODEL_PREFIXES)
+        .find(|&p| p6(&model_prefix_v6(p)) == *n)
+        .unwrap_or(usize::MAX)
+}
+
+/// Applies `msgs` to `held`, returning the families they touched (a route or
+/// an End-of-RIB).
+fn advertised_both(msgs: &[UpdateMessage], held: &mut HeldByB) -> Vec<Fam> {
+    let mut touched = Vec::new();
+    for m in msgs {
+        let len = m.attributes.iter().find_map(|a| match a {
+            PathAttribute::AsPath(p) => Some(p.path_length()),
+            _ => None,
+        });
+        if is_eor_v4(m) {
+            held.eors[0] += 1;
+            touched.push(Fam::V4);
+        }
+        if !m.withdrawn.is_empty() || !m.announced.is_empty() {
+            touched.push(Fam::V4);
+        }
+        for n in &m.withdrawn {
+            held.v4.remove(&index_v4(n));
+        }
+        for n in &m.announced {
+            held.v4.insert(index_v4(n), len.unwrap_or(0));
+        }
+        for a in &m.attributes {
+            match a {
+                PathAttribute::MpReachNlri(r) if r.afi_safi == AfiSafi::IPV6_UNICAST => {
+                    touched.push(Fam::V6);
+                    for pfx in &r.prefixes {
+                        if let Prefix::V6(n) = pfx {
+                            held.v6.insert(index_v6(n), len.unwrap_or(0));
+                        }
+                    }
+                }
+                PathAttribute::MpUnreachNlri(u) if u.afi_safi == AfiSafi::IPV6_UNICAST => {
+                    touched.push(Fam::V6);
+                    if u.prefixes.is_empty() && m.attributes.len() == 1 {
+                        held.eors[1] += 1;
+                    }
+                    for pfx in &u.prefixes {
+                        if let Prefix::V6(n) = pfx {
+                            held.v6.remove(&index_v6(n));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    touched
+}
+
+/// The model's prefixes of `fam` the FIB holds: index → the first AS of the
+/// installed route's path.
+fn fib_model_table(fib: &RecordingFib, fam: Fam) -> BTreeMap<usize, Option<u32>> {
+    let mut table = BTreeMap::new();
+    match fam {
+        Fam::V4 => {
+            for (n, asn) in fib_table(fib) {
+                table.insert(index_v4(&n), asn);
+            }
+        }
+        Fam::V6 => {
+            for change in fib.v6.lock().unwrap().iter() {
+                match change {
+                    BestPathChange::Announced(n, route) => {
+                        table.insert(index_v6(n), route.as_path.neighboring_as().map(Asn::as_u32));
+                    }
+                    BestPathChange::Withdrawn(n) => {
+                        table.remove(&index_v6(n));
+                    }
+                    BestPathChange::Unchanged => {}
+                }
+            }
+        }
+    }
+    table
+}
+
+fn fib_len(fib: &RecordingFib, fam: Fam) -> usize {
+    match fam {
+        Fam::V4 => fib.v4.lock().unwrap().len(),
+        Fam::V6 => fib.v6.lock().unwrap().len(),
+    }
+}
+
+fn phase(state: &DaemonState, fam: Fam) -> Phase {
+    match fam {
+        Fam::V4 => state.selection_deferral.v4_phase(),
+        Fam::V6 => state.selection_deferral.v6_phase(),
+    }
+}
+
+/// The peer `state` selected for the model's prefix `p` of `fam`, if any.
+fn selected_in(state: &DaemonState, fam: Fam, p: usize) -> Option<IpAddr> {
+    match fam {
+        Fam::V4 => selected(state, &model_prefix(p)),
+        Fam::V6 => state
+            .rib
+            .loc_rib_v6
+            .best_peer(&p6(&model_prefix_v6(p)))
+            .map(PeerId::ip),
+    }
+}
+
+/// The model of RFC 4724 §4.1 for the two GR peers A and C (B is not GR
+/// capable, so it is outside the wait-set, but configured and established).
+/// Derived from the clause, not from the daemon:
 ///
-/// - while IPv4 is deferred, nothing is selected from any peer, nothing is
-///   programmed and nothing is sent to B;
-/// - at the end, the Loc-RIB, the FIB and what B holds all equal selection
-///   over the model's Adj-RIBs-In.
+/// - a family is released by the timer, or once every configured GR peer is
+///   established and has sent that family's End-of-RIB in its current
+///   session (a configured peer that is not established blocks; a new
+///   session's End-of-RIB is owed again, RFC 4724 §2);
+/// - release is one way, and each family's is its own;
+/// - while a family is deferred, nothing of it is selected, programmed or
+///   sent to B;
+/// - once released, a family's pending prefixes are selected a bounded step
+///   at a time: a step selects at most `step` prefixes and, as long as any
+///   is pending, at least one. So once released, a family is fully selected,
+///   and B sent its table and End-of-RIB, within `ceil(touched / step) + 1`
+///   steps, where `touched` counts the prefixes of both families any UPDATE
+///   named while they were deferred (an upper bound on what can be pending);
+/// - B is sent nothing of a family before its selection ends, then its table
+///   and one End-of-RIB;
+/// - at the end, the Loc-RIB, the FIB and B's table of each family equal
+///   selection over the model's Adj-RIBs-In: the shortest path per prefix.
+struct Model {
+    up: [bool; 2],
+    /// `eor[peer][fam]`: the End-of-RIB of this session.
+    eor: [[bool; 2]; 2],
+    released: [bool; 2],
+    /// Steps since each family's release, while the daemon still owes it.
+    steps_since_release: [usize; 2],
+    /// (fam, prefix) named by an UPDATE while that family was deferred.
+    touched: std::collections::BTreeSet<(Fam, usize)>,
+    /// The model's Adj-RIBs-In: (fam, peer, prefix) → path length.
+    adj: BTreeMap<(Fam, usize, usize), usize>,
+}
+
+impl Model {
+    fn new() -> Self {
+        Self {
+            up: [true, true],
+            eor: [[false; 2]; 2],
+            released: [false; 2],
+            steps_since_release: [0; 2],
+            touched: std::collections::BTreeSet::new(),
+            adj: BTreeMap::new(),
+        }
+    }
+
+    fn gate(&mut self) {
+        for fam in FAMS {
+            if self.up.iter().all(|&u| u) && self.eor.iter().all(|e| e[fam.i()]) {
+                self.released[fam.i()] = true;
+            }
+        }
+    }
+
+    fn named(&mut self, fam: Fam, p: usize) {
+        if !self.released[fam.i()] {
+            self.touched.insert((fam, p));
+        }
+    }
+
+    fn step_bound(&self, step: usize) -> usize {
+        self.touched.len().div_ceil(step) + 1
+    }
+
+    /// Selection over the Adj-RIBs-In for `fam`: prefix → (peer, length).
+    fn expected(&self, fam: Fam) -> BTreeMap<usize, (usize, usize)> {
+        let mut expected: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
+        for (&(f, peer, p), &len) in &self.adj {
+            if f == fam && expected.get(&p).is_none_or(|&(_, best)| len < best) {
+                expected.insert(p, (peer, len));
+            }
+        }
+        expected
+    }
+}
+
+/// Runs `events` against the daemon with a step budget of `step`, and checks
+/// it against [`Model`].
+#[allow(clippy::too_many_lines)]
 fn check_model(events: &[Event], step: usize) -> Result<(), String> {
     let (mut state, mut rx, fib) = restarted();
     state.selection_deferral.set_step_prefixes(step);
     let _ = sent(&mut state, &mut rx, PEER_B);
     let peers = [(PEER_A, AS_A), (PEER_C, AS_C)];
-    let mut up = [true, true];
-    // The model's Adj-RIBs-In: (peer, prefix) → path length.
-    let mut adj: BTreeMap<(usize, usize), usize> = BTreeMap::new();
-    let mut held_by_b = BTreeMap::new();
+    let mut model = Model::new();
+    let mut held_by_b = HeldByB::default();
 
     for (i, e) in events.iter().enumerate() {
         let peer = match e {
             Event::Announce { peer, .. }
+            | Event::AnnounceBoth { peer, .. }
             | Event::Withdraw { peer, .. }
-            | Event::EndOfRib { peer }
+            | Event::EndOfRib { peer, .. }
             | Event::Drop { peer } => Some(*peer),
             Event::Timer | Event::Step => None,
         };
         if let Some(k) = peer
-            && !up[k]
+            && !model.up[k]
             && !matches!(e, Event::Drop { .. })
         {
             establish(&mut state, peers[k].0, peers[k].1, &gr_caps());
-            up[k] = true;
+            model.up[k] = true;
         }
         match *e {
-            Event::Announce { peer, p, v } => {
+            Event::Announce { fam, peer, p, v } => {
                 let len = path_len(peer, v);
-                state.on_route_update(
-                    ip(peers[peer].0),
-                    announce(peers[peer].1, &model_prefix(p), len),
-                );
-                adj.insert((peer, p), len);
+                let (addr, asn) = peers[peer];
+                let msg = match fam {
+                    Fam::V4 => announce(asn, &model_prefix(p), len),
+                    Fam::V6 => announce_v6_len(asn, &model_prefix_v6(p), len),
+                };
+                state.on_route_update(ip(addr), msg);
+                model.adj.insert((fam, peer, p), len);
+                model.named(fam, p);
             }
-            Event::Withdraw { peer, p } => {
-                state.on_route_update(ip(peers[peer].0), withdraw(&model_prefix(p)));
-                adj.remove(&(peer, p));
+            Event::AnnounceBoth { peer, p, v } => {
+                let len = path_len(peer, v);
+                let (addr, asn) = peers[peer];
+                state.on_route_update(ip(addr), announce_both(asn, p, len));
+                for fam in FAMS {
+                    model.adj.insert((fam, peer, p), len);
+                    model.named(fam, p);
+                }
             }
-            Event::EndOfRib { peer } => {
-                state.on_route_update(ip(peers[peer].0), eor_v4());
+            Event::Withdraw { fam, peer, p } => {
+                let msg = match fam {
+                    Fam::V4 => withdraw(&model_prefix(p)),
+                    Fam::V6 => withdraw_v6(&model_prefix_v6(p)),
+                };
+                state.on_route_update(ip(peers[peer].0), msg);
+                model.adj.remove(&(fam, peer, p));
+                model.named(fam, p);
+            }
+            Event::EndOfRib { fam, peer } => {
+                let msg = match fam {
+                    Fam::V4 => eor_v4(),
+                    Fam::V6 => eor_v6(),
+                };
+                state.on_route_update(ip(peers[peer].0), msg);
+                model.eor[peer][fam.i()] = true;
+                model.gate();
             }
             Event::Drop { peer } => {
-                if up[peer] {
+                if model.up[peer] {
                     state.on_terminated(ip(peers[peer].0), TerminationReason::OperatorStop, false);
-                    up[peer] = false;
-                    adj.retain(|(k, _), _| *k != peer);
+                    model.up[peer] = false;
+                    model.eor[peer] = [false; 2];
+                    model.adj.retain(|&(_, k, _), _| k != peer);
                 }
             }
-            Event::Timer => state.force_release_selection_deferral(),
-            Event::Step => state.step_selection(),
+            Event::Timer => {
+                state.force_release_selection_deferral();
+                model.released = [true; 2];
+            }
+            Event::Step => {
+                state.step_selection();
+                for fam in FAMS {
+                    if model.released[fam.i()] {
+                        model.steps_since_release[fam.i()] += 1;
+                    }
+                }
+            }
         }
         let to_b = sent(&mut state, &mut rx, PEER_B);
-        if state.selection_deferral.v4_phase() == Phase::Deferred {
-            if !fib.v4_changes().is_empty() {
-                return Err(format!("event {i}: FIB programmed while deferred"));
+        let touched_b = advertised_both(&to_b, &mut held_by_b);
+        for fam in FAMS {
+            let got = phase(&state, fam);
+            if (got == Phase::Deferred) == model.released[fam.i()] {
+                return Err(format!(
+                    "event {i}: {fam:?} is {got:?}, model released = {}",
+                    model.released[fam.i()]
+                ));
             }
-            if !to_b.is_empty() {
-                return Err(format!("event {i}: B sent UPDATEs while deferred"));
+            if got != Phase::Released && touched_b.contains(&fam) {
+                return Err(format!(
+                    "event {i}: B sent {fam:?} UPDATEs while {got:?}: {to_b:?}"
+                ));
             }
-            for p in 0..MODEL_PREFIXES {
-                if let Some(peer) = selected(&state, &model_prefix(p)) {
-                    return Err(format!("event {i}: {peer} selected while deferred"));
+            if held_by_b.eors[fam.i()] > 1 {
+                return Err(format!("event {i}: B sent {fam:?} End-of-RIB twice"));
+            }
+            if got == Phase::Released && held_by_b.eors[fam.i()] != 1 {
+                return Err(format!("event {i}: {fam:?} released, B has no End-of-RIB"));
+            }
+            if !model.released[fam.i()] {
+                if fib_len(&fib, fam) != 0 {
+                    return Err(format!("event {i}: {fam:?} FIB programmed while deferred"));
                 }
+                for p in 0..MODEL_PREFIXES {
+                    if let Some(peer) = selected_in(&state, fam, p) {
+                        return Err(format!(
+                            "event {i}: {fam:?} {p}: {peer} selected while deferred"
+                        ));
+                    }
+                }
+            } else if got == Phase::Selecting
+                && model.steps_since_release[fam.i()] > model.step_bound(step)
+            {
+                return Err(format!(
+                    "event {i}: {fam:?} selection did not finish in {} steps at budget \
+                     {step} ({} prefixes named while deferred)",
+                    model.steps_since_release[fam.i()],
+                    model.touched.len()
+                ));
             }
         }
-        let _ = advertised(&to_b, &mut held_by_b);
     }
+
     state.force_release_selection_deferral();
-    finish(&mut state);
-    let _ = advertised(&sent(&mut state, &mut rx, PEER_B), &mut held_by_b);
+    let bound = model.step_bound(step);
+    let mut holds = 0;
+    while state.selection_owed() {
+        if holds == bound {
+            let (v4, v6) = state.selection_deferral.pending_len();
+            return Err(format!(
+                "selection did not finish in {bound} steps at budget {step} \
+                 ({} prefixes named while deferred; {v4} IPv4 and {v6} IPv6 still pending, \
+                 IPv4 {:?}, IPv6 {:?})",
+                model.touched.len(),
+                phase(&state, Fam::V4),
+                phase(&state, Fam::V6),
+            ));
+        }
+        state.step_selection();
+        holds += 1;
+    }
+    let _ = advertised_both(&sent(&mut state, &mut rx, PEER_B), &mut held_by_b);
     // RFC 4271 §9.2.1.1: a change within B's MRAI is sent when it ends.
     let past = Instant::now()
         .checked_sub(crate::daemon::MRAI + std::time::Duration::from_secs(1))
         .expect("monotonic clock far enough from its epoch");
     state.mrai.backdate_peer(ip(PEER_B), past);
+    state.mrai_v6.backdate_peer(ip(PEER_B), past);
     state.flush_mrai_pending();
-    let _ = advertised(&sent(&mut state, &mut rx, PEER_B), &mut held_by_b);
+    let _ = advertised_both(&sent(&mut state, &mut rx, PEER_B), &mut held_by_b);
 
-    // Selection over the final Adj-RIBs-In: the shortest path per prefix.
-    let mut expected: BTreeMap<Nlri<Ipv4Addr>, (usize, usize)> = BTreeMap::new();
-    for (&(peer, p), &len) in &adj {
-        let n = p4(&model_prefix(p));
-        if expected.get(&n).is_none_or(|&(_, best)| len < best) {
-            expected.insert(n, (peer, len));
+    for fam in FAMS {
+        let expected = model.expected(fam);
+        for p in 0..MODEL_PREFIXES {
+            let want = expected.get(&p).map(|&(peer, _)| ip(peers[peer].0));
+            let got = selected_in(&state, fam, p);
+            if got != want {
+                return Err(format!("{fam:?} {p}: selected {got:?}, model {want:?}"));
+            }
         }
-    }
-    for p in 0..MODEL_PREFIXES {
-        let n = p4(&model_prefix(p));
-        let want = expected.get(&n).map(|&(peer, _)| ip(peers[peer].0));
-        let got = selected(&state, &model_prefix(p));
-        if got != want {
-            return Err(format!("{n}: selected {got:?}, model {want:?}"));
+        let want_fib: BTreeMap<_, _> = expected
+            .iter()
+            .map(|(&p, &(peer, _))| (p, Some(peers[peer].1)))
+            .collect();
+        let got_fib = fib_model_table(&fib, fam);
+        if got_fib != want_fib {
+            return Err(format!("{fam:?} FIB {got_fib:?}, model {want_fib:?}"));
         }
-    }
-    let want_fib: BTreeMap<_, _> = expected
-        .iter()
-        .map(|(n, &(peer, _))| (*n, Some(peers[peer].1)))
-        .collect();
-    let got_fib = fib_table(&fib);
-    if got_fib != want_fib {
-        return Err(format!("FIB {got_fib:?}, model {want_fib:?}"));
-    }
-    // B is sent our path: our AS prepended to the winner's.
-    let want_b: BTreeMap<_, _> = expected
-        .iter()
-        .map(|(n, &(_, len))| (*n, len + 1))
-        .collect();
-    if held_by_b != want_b {
-        return Err(format!("B holds {held_by_b:?}, model {want_b:?}"));
+        // B is sent our path: our AS prepended to the winner's.
+        let want_b: BTreeMap<_, _> = expected
+            .iter()
+            .map(|(&p, &(_, len))| (p, len + 1))
+            .collect();
+        let got_b = match fam {
+            Fam::V4 => &held_by_b.v4,
+            Fam::V6 => &held_by_b.v6,
+        };
+        if *got_b != want_b {
+            return Err(format!("{fam:?}: B holds {got_b:?}, model {want_b:?}"));
+        }
+        if held_by_b.eors[fam.i()] != 1 {
+            return Err(format!(
+                "{fam:?}: B was sent {} End-of-RIBs",
+                held_by_b.eors[fam.i()]
+            ));
+        }
     }
     Ok(())
 }
 
+fn model_events() -> impl Strategy<Value = Vec<Event>> {
+    (mix(), proptest::collection::vec(event(), 0..48))
+        .prop_map(|(mix, events)| events.into_iter().map(|e| mix.apply(e)).collect())
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(256))]
+    #![proptest_config(ProptestConfig::with_cases(512))]
 
     #[test]
     fn deferred_selection_matches_the_model(
-        events in proptest::collection::vec(event(), 0..40),
-        step in 1..4usize,
+        events in model_events(),
+        step in 1..5usize,
     ) {
         if let Err(e) = check_model(&events, step) {
             prop_assert!(false, "{}", e);
@@ -1040,11 +1516,68 @@ proptest! {
 #[test]
 fn negative_control_the_model_fails_when_selection_is_not_deferred() {
     let _on = activate(Mutant::SelectionNotDeferred);
-    let events = [Event::Announce {
-        peer: 0,
-        p: 0,
-        v: 0,
-    }];
+    for fam in FAMS {
+        let events = [Event::Announce {
+            fam,
+            peer: 0,
+            p: 0,
+            v: 0,
+        }];
+        let err = check_model(&events, 1).unwrap_err();
+        assert!(err.contains("while deferred"), "{fam:?}: {err}");
+    }
+}
+
+/// The model fails the code before #570 on the issue's case: an IPv6 route,
+/// IPv4 empty, released by the timer at a budget of one.
+#[test]
+fn negative_control_the_model_fails_when_an_empty_family_spends_the_step() {
+    let on = activate(Mutant::EmptyFamilyChargesStep);
+    let events = [
+        Event::Announce {
+            fam: Fam::V6,
+            peer: 0,
+            p: 0,
+            v: 0,
+        },
+        Event::Timer,
+    ];
     let err = check_model(&events, 1).unwrap_err();
-    assert!(err.contains("while deferred"), "{err}");
+    assert!(err.contains("did not finish"), "{err}");
+    // Without the mutant the same sequence passes.
+    drop(on);
+    check_model(&events, 1).unwrap();
+}
+
+/// The randomized model, not only a hand-written sequence, finds the code
+/// before #570: a fixed-seed run of the property test against the mutant
+/// must fail.
+#[test]
+fn negative_control_the_randomized_model_finds_an_empty_family_spending_the_step() {
+    use proptest::test_runner::{Config, TestRunner};
+
+    let _on = activate(Mutant::EmptyFamilyChargesStep);
+    let mut runner = TestRunner::new_with_rng(
+        Config {
+            cases: 256,
+            failure_persistence: None,
+            ..Config::default()
+        },
+        proptest::test_runner::TestRng::deterministic_rng(
+            proptest::test_runner::RngAlgorithm::ChaCha,
+        ),
+    );
+    let result = runner.run(&(model_events(), 1..5usize), |(events, step)| {
+        check_model(&events, step).map_err(proptest::test_runner::TestCaseError::fail)
+    });
+    match result {
+        Err(proptest::test_runner::TestError::Fail(reason, (events, step))) => {
+            eprintln!("the model found the mutant: {reason}\n{events:?} at budget {step}");
+            assert!(
+                reason.message().contains("did not finish"),
+                "{reason}: {events:?} at {step}"
+            );
+        }
+        other => panic!("the model did not find the mutant: {other:?}"),
+    }
 }
