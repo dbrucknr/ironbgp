@@ -122,11 +122,11 @@ struct JudgeArgs {
     /// which needs --router-image).
     #[arg(long, value_enum, default_value = "frr")]
     router: ironbgp_lab::judge::router::Kind,
-    /// The router's image. XRd: the tag of the image you loaded; it is
+    /// The router's image. `XRd`: the tag of the image you loaded; it is
     /// Cisco's and never pushed or committed (lab/xrd-judge/README.md).
     #[arg(long, env = "IRONBGP_LAB_ROUTER_IMAGE")]
     router_image: Option<String>,
-    /// XRd: prefixes per family checked one by one in `show bgp`, `show
+    /// `XRd`: prefixes per family checked one by one in `show bgp`, `show
     /// route` and `show cef`.
     #[arg(long, default_value_t = 20)]
     samples: usize,
@@ -149,7 +149,7 @@ struct JudgeArgs {
     /// alone.
     #[arg(long, default_value_t = 10.0)]
     withdraw_limit: f64,
-    /// Seconds to wait for the session to be Established; XRd's boot is in
+    /// Seconds to wait for the session to be Established; `XRd`'s boot is in
     /// it, so its default is 900.
     #[arg(long)]
     session_timeout: Option<f64>,
@@ -186,8 +186,8 @@ fn judge_opts(
     scenario: ironbgp_lab::judge::scenarios::Scenario,
     mutant: Option<ironbgp_lab::judge::driver::Mutant>,
 ) -> Result<ironbgp_lab::judge::run::Opts, String> {
-    let repo = repo_root()?;
     use ironbgp_lab::judge::router::Kind;
+    let repo = repo_root()?;
     let lab_dir = a.lab_dir.clone().unwrap_or_else(|| {
         repo.join(match a.router {
             Kind::Frr => "lab/frr-judge",
