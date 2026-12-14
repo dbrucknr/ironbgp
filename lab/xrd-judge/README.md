@@ -50,6 +50,17 @@ the speaker's route): that is the table `judge.refusal.*` compares, as
 FRR's `filtered-routes` is in frr-judge. XR keeps refused routes for BMP
 only with `soft-reconfiguration inbound always` (`router/xrd.cfg`).
 
+XRd 25.2.21 will not monitor Loc-RIB and pre-policy at once: it refuses
+`route-monitoring local-rib` beside `route-monitoring inbound pre-policy`
+("'route-monitoring local-rib' can be configured only with
+route-monitoring inbound post-policy"). So a run monitors Loc-RIB (with
+post-policy, which the judge ignores); once the router has settled, the
+runner reads Loc-RIB, then switches XR to pre-policy monitoring, which
+XR answers with a full pre-policy dump, and reads that
+(`router/final-pre-bmp.json`). It waits until the stream has grown and
+been quiet for 20 s, longer than XR's 15 s route-monitoring advertisement
+interval (`show bgp bmp server 1`).
+
 **BMP framing is read here; BGP is read by tshark.** The runner reads only
 BMP's common header (RFC 7854 §4.1: version 3, length, type) and per-peer
 header (§4.2: peer type, the V and L flags, the peer address). Each Route
@@ -62,10 +73,25 @@ codec reads either view.
 **When the read is complete.** RFC 7854 §3.3: once the router "has sent all
 the routes for a given peer, it MUST send an End-of-RIB message for that
 peer". The runner reads the stream once XR's `show bgp summary` counts
-match the ledger and the stream has been quiet for 2 s, or at the latency
-limit, as `harness.settle` does in frr-judge; a stream that ends inside a
+match the ledger, the stream has been quiet for 2 s and the folded Loc-RIB
+matches the ledger, or at the latency limit, as `harness.settle` does in
+frr-judge; XR batches Loc-RIB changes on its 15 s advertisement interval,
+so the comparison is repeated every 15 s. A stream that ends inside a
 message fails `harness.router_read`. A new BMP connection starts with a
 full dump (§3.3), so only the last connection is folded.
+
+XRd sends Loc-RIB's IPv4 routes in MP_REACH_NLRI with an IPv4 next hop
+(RFC 4760), so the shared decoder accepts AFI 1 there; it reads the session
+as before.
+
+**The session.** XRd can reset a session it has just established while it
+finishes booting (seen in the lab: a TCP reset, no NOTIFICATION, about a
+second after Established). The runner starts a scenario once XR has
+reported the session Established in both families for 20 s, and takes the
+sessions XR had by then ("Connections established" in `show bgp
+neighbor`) as the starting count `judge.sessions` adds the scenario's resets
+to. A startup configuration XR refused fails `session.established` at once
+(`show configuration failed startup`).
 
 **What XR installed** is judged in two more verdicts, per family:
 

@@ -381,8 +381,48 @@ async fn drive_and_judge(opts: &Opts, lab: &Lab, dir: &mut RunDir, rec: &mut Rec
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
+    // XRd can reset a session it has just established while it finishes
+    // booting (seen in the lab: a TCP reset, no NOTIFICATION, about a
+    // second after Established). A session counts as up once XR reports it
+    // Established for STABLE_S, and the sessions the router had by then are
+    // the run's starting count for `judge.sessions`, from XR's own record.
+    let mut initial_sessions = 1;
+    if opts.router == router::Kind::Xrd {
+        const STABLE_S: u64 = 20;
+        loop {
+            match router.stable_for(STABLE_S).await {
+                Ok(Some(n)) => {
+                    initial_sessions = n;
+                    break;
+                }
+                Ok(None) => {}
+                Err(e) => last = e,
+            }
+            if now() > deadline {
+                let ev = dir.observation(id::SESSION, "", "txt", &last);
+                rec.put(
+                    id::SESSION,
+                    "",
+                    Err(format!(
+                        "not Established for {STABLE_S} s within the session timeout"
+                    )),
+                    vec![ev],
+                );
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
     let ev = dir.observation(id::SESSION, "", "json", &last);
-    rec.put(id::SESSION, "ipv4+ipv6", Ok(()), vec![ev]);
+    rec.put(
+        id::SESSION,
+        "ipv4+ipv6",
+        Ok(()),
+        vec![
+            ev,
+            format!("{initial_sessions} session(s) before the scenario"),
+        ],
+    );
 
     let ip = match lab.mgmt_ipv4("speaker").await {
         Ok(ip) => ip,
@@ -416,7 +456,7 @@ async fn drive_and_judge(opts: &Opts, lab: &Lab, dir: &mut RunDir, rec: &mut Rec
         lab,
         router: &router,
         opts,
-        sessions: 1,
+        sessions: initial_sessions,
         starts: 1,
     };
     let t0 = now();

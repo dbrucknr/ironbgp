@@ -262,6 +262,29 @@ impl Router {
         Ok((!refused.is_empty()).then_some(text))
     }
 
+    /// XRd: once both families have been Established for `secs` (XR's
+    /// Up/Down column), how many connections XR has established with the
+    /// speaker (`show bgp neighbor`: "Connections established N").
+    ///
+    /// # Errors
+    ///
+    /// When XR cannot be asked or its answer not read.
+    pub async fn stable_for(&self, secs: u64) -> Result<Option<usize>, String> {
+        for f in Family::ALL {
+            let text = self
+                .cli(&format!("show bgp {} unicast summary", f.name()))
+                .await?;
+            match parse_xr_up(&text) {
+                Some(up) if up >= secs => {}
+                _ => return Ok(None),
+            }
+        }
+        let text = self.cli(&format!("show bgp neighbor {SPEAKER_V4}")).await?;
+        parse_connections(&text)
+            .map(Some)
+            .ok_or_else(|| format!("no \"Connections established\" in:\n{text}"))
+    }
+
     /// XRd only: seconds since the BMP stream last carried anything.
     #[must_use]
     pub fn bmp_quiet(&self) -> Option<f64> {
@@ -383,6 +406,32 @@ fn parse_xr_summary(text: &str) -> Option<(String, u64)> {
             None
         }
     })
+}
+
+/// Seconds the speaker's session has been Established, from the Up/Down
+/// column of `show bgp <afi> unicast summary` (`hh:mm:ss`; longer forms such
+/// as `1d02h` count as long enough). None unless Established.
+fn parse_xr_up(text: &str) -> Option<u64> {
+    let me = SPEAKER_V4.to_string();
+    let f: Vec<&str> = text
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>())
+        .find(|f| f.len() >= 10 && f[0] == me)?;
+    f[9].parse::<u64>().ok()?;
+    let parts: Vec<u64> = f[8].split(':').filter_map(|x| x.parse().ok()).collect();
+    match parts[..] {
+        [h, m, s] => Some(h * 3600 + m * 60 + s),
+        _ => Some(u64::MAX),
+    }
+}
+
+/// "Connections established N; dropped M" in `show bgp neighbor`.
+fn parse_connections(text: &str) -> Option<usize> {
+    let rest = text.split("Connections established ").nth(1)?;
+    rest.split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()
 }
 
 /// (BGP routes, all routes) in `show route <afi> summary`.
@@ -592,6 +641,23 @@ mod tests {
         let idle = "198.51.100.2      0 64496       0       0        0    0    0 00:00:10 Idle\n";
         assert_eq!(parse_xr_summary(idle), Some(("Idle".into(), 0)));
         assert_eq!(parse_xr_summary("nothing"), None);
+    }
+
+    #[test]
+    fn xr_uptime_and_connections() {
+        let up =
+            "198.51.100.2      0 64496      12       5      101    0    0 00:01:02         42\n";
+        assert_eq!(parse_xr_up(up), Some(62));
+        let idle = "198.51.100.2      0 64496       0       0        0    0    0 00:00:10 Idle\n";
+        assert_eq!(parse_xr_up(idle), None);
+        let long =
+            "198.51.100.2      0 64496      12       5      101    0    0 1d02h         42\n";
+        assert_eq!(parse_xr_up(long), Some(u64::MAX));
+        assert_eq!(
+            parse_connections("  Connections established 2; dropped 1\n"),
+            Some(2)
+        );
+        assert_eq!(parse_connections("nothing"), None);
     }
 
     #[test]
