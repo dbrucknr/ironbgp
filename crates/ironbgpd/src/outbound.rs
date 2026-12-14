@@ -619,7 +619,10 @@ pub(crate) enum Verdict<A: IpAddress> {
 
 /// What [`apply_verdict`] changed in the Adj-RIB-Out.
 pub(crate) enum Applied<A: IpAddress> {
-    Announce(Route<A>),
+    /// The route now held, to announce, and the route it replaced (`None`
+    /// when the Adj-RIB-Out held none): what the MRAI gate puts back when it
+    /// holds the announcement (`MraiTracker::gate`).
+    Announce(Route<A>, Option<Route<A>>),
     Withdraw(Nlri<A>),
     NoChange,
 }
@@ -696,7 +699,7 @@ pub(crate) fn apply_verdict<A: IpAddress>(
                 {
                     Applied::NoChange
                 } else {
-                    Applied::Announce(route)
+                    Applied::Announce(route, prev)
                 }
             }
             // The verdict asks `AdjRibOut::filters` first, so this is not
@@ -877,6 +880,43 @@ pub(crate) fn propagate_prefix(
     treatment: NextHopTreatment,
     deferred: bool,
 ) -> PrefixDecision {
+    propagate_prefix_replacing(
+        nlri,
+        loc_rib,
+        adj_rib_out,
+        rr_clients,
+        export_policy,
+        peer_type,
+        local_as,
+        public_as,
+        confederation_members,
+        local_next_hop,
+        treatment,
+        deferred,
+    )
+    .0
+}
+
+/// [`propagate_prefix`], also returning the route an announcement replaced in
+/// the Adj-RIB-Out (`None` for any other decision, or when the Adj-RIB-Out
+/// held none): what the MRAI gate restores when it holds the announcement
+/// back, without reading the Adj-RIB-Out a second time
+/// (`MraiTracker::gate`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn propagate_prefix_replacing(
+    nlri: Nlri<Ipv4Addr>,
+    loc_rib: &impl RibView<Ipv4Addr>,
+    adj_rib_out: &mut AdjRibOut<Ipv4Addr>,
+    rr_clients: &HashSet<IpAddr>,
+    export_policy: &Policy<Route<Ipv4Addr>>,
+    peer_type: PeerType,
+    local_as: u32,
+    public_as: u32,
+    confederation_members: &BTreeSet<u32>,
+    local_next_hop: Ipv4Addr,
+    treatment: NextHopTreatment,
+    deferred: bool,
+) -> (PrefixDecision, Option<Route<Ipv4Addr>>) {
     match apply_verdict(
         nlri,
         export_verdict_v4(
@@ -895,9 +935,9 @@ pub(crate) fn propagate_prefix(
         ),
         adj_rib_out,
     ) {
-        Applied::Announce(route) => PrefixDecision::Announce(route),
-        Applied::Withdraw(nlri) => PrefixDecision::Withdraw(nlri),
-        Applied::NoChange => PrefixDecision::NoChange,
+        Applied::Announce(route, replaced) => (PrefixDecision::Announce(route), replaced),
+        Applied::Withdraw(nlri) => (PrefixDecision::Withdraw(nlri), None),
+        Applied::NoChange => (PrefixDecision::NoChange, None),
     }
 }
 
@@ -1622,6 +1662,40 @@ pub(crate) fn propagate_prefix_v6(
     treatment: NextHopTreatment,
     deferred: bool,
 ) -> PrefixDecisionV6 {
+    propagate_prefix_v6_replacing(
+        nlri,
+        loc_rib,
+        adj_rib_out,
+        rr_clients,
+        export_policy,
+        peer_type,
+        local_as,
+        public_as,
+        confederation_members,
+        local_ipv6,
+        treatment,
+        deferred,
+    )
+    .0
+}
+
+/// [`propagate_prefix_v6`], also returning the route an announcement
+/// replaced, as [`propagate_prefix_replacing`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn propagate_prefix_v6_replacing(
+    nlri: Nlri<Ipv6Addr>,
+    loc_rib: &LocRib<Ipv6Addr>,
+    adj_rib_out: &mut AdjRibOut<Ipv6Addr>,
+    rr_clients: &HashSet<IpAddr>,
+    export_policy: &Policy<Route<Ipv6Addr>>,
+    peer_type: PeerType,
+    local_as: u32,
+    public_as: u32,
+    confederation_members: &BTreeSet<u32>,
+    local_ipv6: Option<Ipv6Addr>,
+    treatment: NextHopTreatment,
+    deferred: bool,
+) -> (PrefixDecisionV6, Option<Route<Ipv6Addr>>) {
     match apply_verdict(
         nlri,
         export_verdict_v6(
@@ -1640,9 +1714,9 @@ pub(crate) fn propagate_prefix_v6(
         ),
         adj_rib_out,
     ) {
-        Applied::Announce(route) => PrefixDecisionV6::Announce(route),
-        Applied::Withdraw(nlri) => PrefixDecisionV6::Withdraw(nlri),
-        Applied::NoChange => PrefixDecisionV6::NoChange,
+        Applied::Announce(route, replaced) => (PrefixDecisionV6::Announce(route), replaced),
+        Applied::Withdraw(nlri) => (PrefixDecisionV6::Withdraw(nlri), None),
+        Applied::NoChange => (PrefixDecisionV6::NoChange, None),
     }
 }
 

@@ -236,6 +236,10 @@ pub(crate) enum Mutant {
     /// groups, even one with the same attributes as the route grouped before
     /// it, as before #509 (counted-cost).
     EncodeEveryRoute,
+    /// The MRAI gate looks the destination up in its stamps, and inside the
+    /// interval copies the Adj-RIB-Out's route, ahead of every diff, as
+    /// before #509, instead of once and only for a change.
+    MraiReadsFirst,
     /// The pump sets a session's outbound gauges by name after every turn,
     /// as before #509: eight series looked up, and the peer's address
     /// formatted, each time.
