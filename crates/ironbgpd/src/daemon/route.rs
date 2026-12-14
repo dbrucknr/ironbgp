@@ -535,6 +535,7 @@ impl DaemonState {
                 continue;
             };
             let rr_clients = &self.rib.rr_clients;
+            let confederation_members = &self.rib.confederation_members;
             let loc_rib = &self.rib.loc_rib;
             let next_hop_treatment = self.rib.next_hop_treatment_v4(&peer_ip);
             // RFC 4271 §9.2.1.1: MRAI is applied to eBGP peers only (option
@@ -556,6 +557,7 @@ impl DaemonState {
                             peer_type,
                             local_as,
                             public_as,
+                            confederation_members,
                             local_next_hop,
                             next_hop_treatment,
                             v4_deferred,
@@ -657,6 +659,7 @@ impl DaemonState {
                 continue;
             };
             let rr_clients = &self.rib.rr_clients;
+            let confederation_members = &self.rib.confederation_members;
             let loc_rib_v6 = &self.rib.loc_rib_v6;
             let next_hop_treatment = self.rib.next_hop_treatment_v6(&peer_ip);
             let local_ipv6 = self.rib.own_next_hop_v6(&peer_ip);
@@ -678,6 +681,7 @@ impl DaemonState {
                             peer_type,
                             local_as,
                             public_as,
+                            confederation_members,
                             local_ipv6,
                             next_hop_treatment,
                             v6_deferred,

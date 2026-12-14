@@ -84,6 +84,13 @@ pub(crate) struct RibSnapshot {
     /// Member-AS. `None` disables confederation support entirely. Immutable
     /// after startup.
     pub(crate) confederation_id: Option<u32>,
+    /// The Member-AS Numbers of the configured peers that are members of our
+    /// confederation (`confederation_member = true` with `confederation_id`
+    /// set), from the configuration file and `AddPeer` alike. Not ours. A
+    /// route whose OTC is one of them is not sent out of the confederation
+    /// (RFC 9234 §5, `outbound::member_as_otc`). Empty without a
+    /// confederation. Kept by `DaemonState::refresh_confederation_members`.
+    pub(crate) confederation_members: BTreeSet<u32>,
     /// BGP Identifier of each established peer, received in their OPEN message.
     ///
     /// Copied onto each route the peer sends (`Route::peer_bgp_id`), where it

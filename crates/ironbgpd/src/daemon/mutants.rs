@@ -195,6 +195,10 @@ pub(crate) enum Mutant {
     /// `reject_invalid_on_export` installs no export term: egress origin
     /// validation is configured but never applied (RFC 8893).
     NoEgressRovTerm,
+    /// The RFC 9234 §5 egress check out of a confederation ignores the
+    /// Member-AS Numbers of the configured member peers, as before #527: it
+    /// knows only ours and those in the route's path.
+    ConfiguredMembersIgnored,
     /// A batch of originations with the store writes each hold's entries
     /// just before that hold and waits for a flush that covers them, as #536
     /// did: one flush a hold, the regression ADR-088 fixed (counted-cost).

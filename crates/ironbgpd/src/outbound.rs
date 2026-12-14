@@ -3,7 +3,7 @@
 //! Functions for building path attributes, computing per-peer prefix decisions,
 //! and flushing batched UPDATE messages for both IPv4 and IPv6.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use ironbgp_policy::{BgpRoute, Decision, Policy};
@@ -283,8 +283,8 @@ pub(crate) enum Export<A: IpAddress> {
 /// peer's ([`keep_peer_out_of_next_hop`]). `needs_next_hop` is set for IPv6,
 /// whose `MP_REACH_NLRI` must not carry `::` in place of one (RFC 4271 §6.3).
 ///
-/// `confederation` is `Some((local_as, confederation_id))` when the peer is
-/// outside the confederation we are a member of: the route then leaves the
+/// `confederation` is `Some(`[`Confederation`]`)` when the peer is outside
+/// the confederation we are a member of: the route then leaves the
 /// confederation, and an OTC that is a Member-AS Number keeps it back
 /// ([`member_as_otc`]).
 #[allow(clippy::too_many_arguments)]
@@ -296,7 +296,7 @@ fn finish_export<A: IpAddress>(
     own: Option<NextHop>,
     peer: PeerId,
     needs_next_hop: bool,
-    confederation: Option<(u32, u32)>,
+    confederation: Option<Confederation<'_>>,
 ) -> Export<A> {
     match export_policy.evaluate(&mut route) {
         // RFC 1997: a well-known community (NO_ADVERTISE/NO_EXPORT/
@@ -310,7 +310,7 @@ fn finish_export<A: IpAddress>(
         }
     }
     if let Some(otc) =
-        confederation.and_then(|(member, id)| member_as_otc(best, &route, member, id))
+        confederation.and_then(|confederation| member_as_otc(best, &route, &confederation))
     {
         return Export::NotSent(NotSent::OtcMemberAs { otc });
     }
@@ -330,44 +330,80 @@ fn finish_export<A: IpAddress>(
     Export::Send(route)
 }
 
+/// The confederation a route leaves when it is sent to a peer outside it:
+/// what [`member_as_otc`] knows of its Member-AS Numbers.
+#[derive(Clone, Copy)]
+struct Confederation<'a> {
+    /// Our Member-AS Number.
+    local_as: u32,
+    /// The AS Confederation Identifier, what peers outside it see.
+    id: u32,
+    /// The Member-AS Numbers of the peers configured as confederation
+    /// members (`confederation_member = true`), whether from the
+    /// configuration file or added at run time
+    /// (`RibSnapshot::confederation_members`).
+    members: &'a BTreeSet<u32>,
+}
+
 /// The Member-AS Number `route` carries as its OTC, if it does, when it is
-/// about to leave the confederation `confederation_id`, of which `local_as` is
-/// our Member-AS Number.
+/// about to leave `confederation`.
 ///
 /// RFC 9234 §5: "on egress from the AS Confederation, an UPDATE MUST NOT
 /// contain an OTC Attribute with a value corresponding to any Member-AS Number
-/// other than the AS Confederation Identifier." The Member-AS Numbers known
-/// here are ours and those in the selected route's `AS_CONFED_SEQUENCE` and
-/// `AS_CONFED_SET` segments (`best`, before they are removed for an external
-/// peer). That covers every OTC a member can add: RFC 9234 §5 sets it to the
-/// adding AS (egress 1) or to the neighbour the route came from (ingress 3),
-/// and each member a route crosses puts its Member-AS Number in the path
-/// (RFC 5065 §4.1 b). ironbgpd has no list of the confederation's other members.
+/// other than the AS Confederation Identifier." And "Once the OTC Attribute
+/// has been set, it MUST be preserved unchanged (this also applies to an AS
+/// Confederation)": so such a route is not sent, rather than rewritten.
+///
+/// The Member-AS Numbers known here are ours, those of the peers configured
+/// as members (#527: an OTC naming one is kept in even when the route never
+/// crossed that member, as when an external peer sets it), and those in the
+/// selected route's `AS_CONFED_SEQUENCE` and `AS_CONFED_SET` segments
+/// (`best`, before they are removed for an external peer). The path covers
+/// every OTC a member can add: RFC 9234 §5 sets it to the adding AS
+/// (egress 1) or to the neighbour the route came from (ingress 3), and each
+/// member a route crosses puts its Member-AS Number in the path (RFC 5065
+/// §4.1 b).
+/// A member we neither peer with nor see in the path is unknown here:
+/// ironbgpd has no list of the confederation's other members.
 fn member_as_otc<A: IpAddress>(
     best: &Route<A>,
     route: &Route<A>,
-    local_as: u32,
-    confederation_id: u32,
+    confederation: &Confederation<'_>,
 ) -> Option<Asn> {
     let otc = route.otc()?;
-    if otc.as_u32() == confederation_id {
+    if otc.as_u32() == confederation.id {
         return None;
     }
+    #[cfg(test)]
+    let configured =
+        !crate::daemon::mutants::active(crate::daemon::mutants::Mutant::ConfiguredMembersIgnored)
+            && confederation.members.contains(&otc.as_u32());
+    #[cfg(not(test))]
+    let configured = confederation.members.contains(&otc.as_u32());
     let crossed = best
         .as_path
         .segments()
         .iter()
         .filter(|segment| segment.is_confed())
         .any(|segment| segment.contains(otc));
-    (otc.as_u32() == local_as || crossed).then_some(otc)
+    (otc.as_u32() == confederation.local_as || configured || crossed).then_some(otc)
 }
 
-/// The `(local_as, confederation_id)` [`finish_export`] checks a route against
-/// when sending it to a `peer_type` peer takes it out of our confederation:
-/// an external peer, while we are a member (`public_as`, the AS the peer sees,
+/// The [`Confederation`] [`finish_export`] checks a route against when
+/// sending it to a `peer_type` peer takes it out of our confederation: an
+/// external peer, while we are a member (`public_as`, the AS the peer sees,
 /// is then the identifier, not our Member-AS Number).
-fn leaving_confederation(peer_type: PeerType, local_as: u32, public_as: u32) -> Option<(u32, u32)> {
-    (peer_type == PeerType::External && public_as != local_as).then_some((local_as, public_as))
+fn leaving_confederation(
+    peer_type: PeerType,
+    local_as: u32,
+    public_as: u32,
+    members: &BTreeSet<u32>,
+) -> Option<Confederation<'_>> {
+    (peer_type == PeerType::External && public_as != local_as).then_some(Confederation {
+        local_as,
+        id: public_as,
+        members,
+    })
 }
 
 /// [`finish_export`] for an IPv4 route, from the best route and the peer's
@@ -380,6 +416,7 @@ pub(crate) fn export_route_v4(
     peer_type: PeerType,
     local_as: u32,
     public_as: u32,
+    confederation_members: &BTreeSet<u32>,
     local_next_hop: Ipv4Addr,
     treatment: NextHopTreatment,
 ) -> Export<Ipv4Addr> {
@@ -399,7 +436,7 @@ pub(crate) fn export_route_v4(
         Some(NextHop::V4(local_next_hop)),
         peer,
         false,
-        leaving_confederation(peer_type, local_as, public_as),
+        leaving_confederation(peer_type, local_as, public_as, confederation_members),
     )
 }
 
@@ -412,6 +449,7 @@ pub(crate) fn export_route_v6(
     peer_type: PeerType,
     local_as: u32,
     public_as: u32,
+    confederation_members: &BTreeSet<u32>,
     local_ipv6: Option<Ipv6Addr>,
     treatment: NextHopTreatment,
 ) -> Export<Ipv6Addr> {
@@ -431,7 +469,7 @@ pub(crate) fn export_route_v6(
         local_ipv6.map(NextHop::V6),
         peer,
         true,
-        leaving_confederation(peer_type, local_as, public_as),
+        leaving_confederation(peer_type, local_as, public_as, confederation_members),
     )
 }
 
@@ -677,6 +715,7 @@ pub(crate) fn export_verdict_v4(
     peer_type: PeerType,
     local_as: u32,
     public_as: u32,
+    confederation_members: &BTreeSet<u32>,
     local_next_hop: Ipv4Addr,
     treatment: NextHopTreatment,
     deferred: bool,
@@ -695,6 +734,7 @@ pub(crate) fn export_verdict_v4(
             peer_type,
             local_as,
             public_as,
+            confederation_members,
             local_next_hop,
             treatment,
         )
@@ -712,6 +752,7 @@ pub(crate) fn export_verdict_v6(
     peer_type: PeerType,
     local_as: u32,
     public_as: u32,
+    confederation_members: &BTreeSet<u32>,
     local_ipv6: Option<Ipv6Addr>,
     treatment: NextHopTreatment,
     deferred: bool,
@@ -746,6 +787,7 @@ pub(crate) fn export_verdict_v6(
                 peer_type,
                 local_as,
                 public_as,
+                confederation_members,
                 local_ipv6,
                 treatment,
             )
@@ -791,6 +833,7 @@ pub(crate) fn propagate_prefix(
     peer_type: PeerType,
     local_as: u32,
     public_as: u32,
+    confederation_members: &BTreeSet<u32>,
     local_next_hop: Ipv4Addr,
     treatment: NextHopTreatment,
     deferred: bool,
@@ -806,6 +849,7 @@ pub(crate) fn propagate_prefix(
             peer_type,
             local_as,
             public_as,
+            confederation_members,
             local_next_hop,
             treatment,
             deferred,
@@ -1495,6 +1539,7 @@ pub(crate) fn propagate_prefix_v6(
     peer_type: PeerType,
     local_as: u32,
     public_as: u32,
+    confederation_members: &BTreeSet<u32>,
     local_ipv6: Option<Ipv6Addr>,
     treatment: NextHopTreatment,
     deferred: bool,
@@ -1510,6 +1555,7 @@ pub(crate) fn propagate_prefix_v6(
             peer_type,
             local_as,
             public_as,
+            confederation_members,
             local_ipv6,
             treatment,
             deferred,
@@ -4279,6 +4325,7 @@ mod propagate_tests {
             PeerType::Internal,
             65001,
             65001,
+            &std::collections::BTreeSet::new(),
             Ipv4Addr::new(10, 0, 0, 1),
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             false,
@@ -4328,6 +4375,7 @@ mod propagate_tests {
             PeerType::External,
             65001,
             65001,
+            &std::collections::BTreeSet::new(),
             Ipv4Addr::new(10, 1, 0, 1),
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             false,
@@ -4360,6 +4408,7 @@ mod propagate_tests {
             PeerType::External,
             65001,
             65001,
+            &std::collections::BTreeSet::new(),
             Some("2001:db8::ff".parse().unwrap()),
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             false,
@@ -4393,6 +4442,7 @@ mod propagate_tests {
             PeerType::External,
             65001,
             65001,
+            &std::collections::BTreeSet::new(),
             Some("2001:db8::ff".parse().unwrap()),
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             false,
@@ -4427,6 +4477,7 @@ mod propagate_tests {
             PeerType::External,
             65001,
             65001,
+            &std::collections::BTreeSet::new(),
             Some("2001:db8::ff".parse().unwrap()),
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             false,
@@ -4444,6 +4495,7 @@ mod propagate_tests {
             PeerType::External,
             65001,
             65001,
+            &std::collections::BTreeSet::new(),
             Some("2001:db8::ff".parse().unwrap()),
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             false,
@@ -4475,6 +4527,7 @@ mod propagate_tests {
             PeerType::External,
             65001,
             65001,
+            &std::collections::BTreeSet::new(),
             Some("2001:db8::ff".parse().unwrap()),
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             false,
@@ -4490,6 +4543,7 @@ mod propagate_tests {
             PeerType::External,
             65001,
             65001,
+            &std::collections::BTreeSet::new(),
             Some("2001:db8::ff".parse().unwrap()),
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             false,
@@ -4542,6 +4596,7 @@ mod propagate_tests {
             PeerType::Internal,
             65001,
             65001,
+            &std::collections::BTreeSet::new(),
             None,
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             false,
@@ -4579,6 +4634,7 @@ mod propagate_tests {
             PeerType::Internal,
             65001,
             65001,
+            &std::collections::BTreeSet::new(),
             None,
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             false,
@@ -4644,6 +4700,7 @@ mod propagate_tests {
             PeerType::External,
             65001,
             65001,
+            &std::collections::BTreeSet::new(),
             Ipv4Addr::new(10, 1, 0, 1),
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             false,
@@ -4676,6 +4733,7 @@ mod propagate_tests {
             PeerType::Internal,
             65001,
             65001,
+            &std::collections::BTreeSet::new(),
             Ipv4Addr::new(10, 1, 0, 1),
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             false,
@@ -4709,6 +4767,7 @@ mod propagate_tests {
             PeerType::External,
             65001,
             65001,
+            &std::collections::BTreeSet::new(),
             Ipv4Addr::new(10, 1, 0, 1),
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             false,
@@ -4729,6 +4788,7 @@ mod propagate_tests {
             PeerType::Internal,
             65001,
             65001,
+            &std::collections::BTreeSet::new(),
             Ipv4Addr::new(10, 1, 0, 1),
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             false,
@@ -4762,6 +4822,7 @@ mod propagate_tests {
             PeerType::External,
             65001,
             65001,
+            &std::collections::BTreeSet::new(),
             Ipv4Addr::new(10, 1, 0, 1),
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             false,
@@ -4782,6 +4843,7 @@ mod propagate_tests {
             PeerType::Internal,
             65001,
             65001,
+            &std::collections::BTreeSet::new(),
             Ipv4Addr::new(10, 1, 0, 1),
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             false,
@@ -4815,6 +4877,7 @@ mod propagate_tests {
             PeerType::External,
             65001,
             65001,
+            &std::collections::BTreeSet::new(),
             Ipv4Addr::new(10, 1, 0, 1),
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             false,
@@ -4836,6 +4899,7 @@ mod propagate_tests {
             PeerType::External,
             65001,
             65001,
+            &std::collections::BTreeSet::new(),
             Ipv4Addr::new(10, 1, 0, 1),
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             false,
@@ -4868,6 +4932,7 @@ mod propagate_tests {
             PeerType::External,
             65001,
             65001,
+            &std::collections::BTreeSet::new(),
             Some("2001:db8::ff".parse().unwrap()),
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             false,
@@ -4901,6 +4966,7 @@ mod propagate_tests {
             PeerType::External,
             65001,
             65001,
+            &std::collections::BTreeSet::new(),
             Some("2001:db8::ff".parse().unwrap()),
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             false,
@@ -4921,6 +4987,7 @@ mod propagate_tests {
             PeerType::Internal,
             65001,
             65001,
+            &std::collections::BTreeSet::new(),
             None,
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             false,
@@ -4972,6 +5039,7 @@ mod propagate_tests {
             PeerType::External,
             65001,
             65001,
+            &std::collections::BTreeSet::new(),
             Ipv4Addr::new(10, 1, 0, 1),
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             false,
@@ -5018,6 +5086,7 @@ mod propagate_tests {
             PeerType::External,
             65001,
             65001,
+            &std::collections::BTreeSet::new(),
             Ipv4Addr::new(10, 1, 0, 1),
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             false,
@@ -5054,6 +5123,7 @@ mod propagate_tests {
             PeerType::External,
             65001,
             65001,
+            &std::collections::BTreeSet::new(),
             Ipv4Addr::new(10, 1, 0, 1),
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             true, // deferred
@@ -5094,6 +5164,7 @@ mod propagate_tests {
             PeerType::External,
             65001,
             65001,
+            &std::collections::BTreeSet::new(),
             Ipv4Addr::new(10, 1, 0, 1),
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             true, // deferred
@@ -5131,6 +5202,7 @@ mod propagate_tests {
             PeerType::External,
             65001,
             65001,
+            &std::collections::BTreeSet::new(),
             Some("2001:db8::ff".parse().unwrap()),
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             true, // deferred
@@ -5160,6 +5232,7 @@ mod propagate_tests {
             PeerType::External,
             65001,
             65001,
+            &std::collections::BTreeSet::new(),
             Some("2001:db8::ff".parse().unwrap()),
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             true, // deferred
@@ -5229,6 +5302,7 @@ mod egress_rules_tests {
                 peer_type,
                 65001,
                 65001,
+                &std::collections::BTreeSet::new(),
                 Ipv4Addr::new(10, 0, 0, 1),
                 ironbgp_rib::next_hop::NextHopTreatment::from(false),
                 false,
@@ -5256,6 +5330,7 @@ mod egress_rules_tests {
                 peer_type,
                 65001,
                 65001,
+                &std::collections::BTreeSet::new(),
                 Some("2001:db8::ff".parse().unwrap()),
                 ironbgp_rib::next_hop::NextHopTreatment::from(false),
                 false,
@@ -5629,6 +5704,7 @@ mod shared_as_path_wire_tests {
                 PeerType::External,
                 LOCAL_AS,
                 LOCAL_AS,
+                &std::collections::BTreeSet::new(),
                 LOCAL_NEXT_HOP,
                 ironbgp_rib::next_hop::NextHopTreatment::from(false),
                 false,
