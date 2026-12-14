@@ -146,13 +146,18 @@ of the repository: `--out` (or `IRONBGP_LAB_OUT`) defaults to
 
 ## Negative controls
 
-`just lab-judge-controls --router xrd ...` runs the same five cases as
-frr-judge: the baseline must pass, and `drop`, `community`, `delay` and
-`duplicate` must each fail their verdict in both families, with nothing but
-judge verdicts failing. At XRd `drop` also fails `judge.installed.*` (the
-RIB and CEF lack the routes never sent), which is that verdict's control.
-The parsers of XR's answers and the BMP framing have unit tests with a
-defect per check (`router.rs`, `bmp.rs`).
+`just lab-judge-controls --router xrd ...` runs the same cases as frr-judge
+(its README, "Negative controls"): `low` with the `drop`, `community`,
+`delay` and `duplicate` controls, `flap` with
+`withdrawal-lost-before-reset`, and `policy-reject` with
+`session-lost-after-empty`, whose neighbour shutdown is made at XR
+(`router.rs`, `shutdown_neighbor`). Each baseline must pass, and each
+control must fail its verdict in both families with nothing but judge
+verdicts failing. At XRd `drop` also fails `judge.installed.*` (the RIB
+and CEF lack the routes never sent), which is that verdict's control in
+the lab. The parsers of XR's answers and the BMP framing and fold have unit
+tests, one of them on a stream XRd sent (`bmp.rs`,
+`tests/fixtures/judge-xrd-bmp*`).
 
 ## Files
 
