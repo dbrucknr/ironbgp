@@ -1,0 +1,772 @@
+//! The scenarios: what the controller asks for, and what the lab does to the
+//! session or the daemon meanwhile. Every scenario drives both address
+//! families, interleaved, except `v4-only` and `v6-only`, which leave one
+//! family empty on purpose.
+//!
+//! Prefixes come from documentation and benchmarking ranges: IPv4
+//! 198.18.0.0/16 (RFC 2544) for the small scenarios, 100.64.0.0/10
+//! (RFC 6598) for the large ones; IPv6 2001:db8::/32 (RFC 3849).
+
+use std::time::Duration;
+
+use clap::ValueEnum;
+use serde::Serialize;
+
+use super::driver::{Driver, Req};
+use super::model::{Attrs, Family, Net, Origin, community};
+use super::run::Opts;
+use crate::exec::{docker_exec, now, run};
+use crate::lab::Lab;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Scenario {
+    /// Low pressure: single slow changes, attribute changes, re-announcing
+    /// an unchanged route, withdrawing an absent one, routes the router
+    /// refuses.
+    Low,
+    /// Load: a bulk table (--routes), bursts of churn, then a short soak.
+    Load,
+    /// Rapid flips of single prefixes, within and across the MRAI window.
+    Flips,
+    /// Covering and overlapping prefixes changed independently.
+    Overlap,
+    /// Changes that land on batch boundaries (the daemon's and the driver's).
+    BatchBoundary,
+    /// The controller disconnects mid-batch, reconnects and sends again.
+    Reconnect,
+    /// The router resets the session under churn.
+    Flap,
+    /// ironbgpd stopped (SIGTERM, then SIGKILL) and restarted; the
+    /// controller replays.
+    Restart,
+    /// Routes the router's import policy refuses.
+    Refusal,
+    /// The export policy toward the router turns to reject mid-run.
+    PolicyReject,
+    /// Reject mid-run, changes while rejected, then accept again.
+    PolicyAccept,
+    /// Low pressure with IPv6 empty.
+    V4Only,
+    /// Low pressure with IPv4 empty.
+    V6Only,
+}
+
+impl Scenario {
+    #[must_use]
+    pub fn name(self) -> String {
+        self.to_possible_value()
+            .map(|v| v.get_name().to_owned())
+            .unwrap_or_default()
+    }
+
+    /// Whether the scenario sends routes into the refused ranges in both
+    /// families, so that the refusal verdict is declared.
+    #[must_use]
+    pub fn refusal(self) -> bool {
+        matches!(self, Scenario::Low | Scenario::Refusal)
+    }
+
+    /// The scenarios `--scenario all` runs, in order.
+    pub const ALL: [Scenario; 13] = [
+        Scenario::Low,
+        Scenario::V4Only,
+        Scenario::V6Only,
+        Scenario::Refusal,
+        Scenario::Overlap,
+        Scenario::Flips,
+        Scenario::BatchBoundary,
+        Scenario::Reconnect,
+        Scenario::PolicyReject,
+        Scenario::PolicyAccept,
+        Scenario::Flap,
+        Scenario::Restart,
+        Scenario::Load,
+    ];
+
+    /// Drives the scenario.
+    ///
+    /// # Errors
+    ///
+    /// When a request or a lab action fails.
+    pub async fn run(self, ctx: &mut Ctx<'_>) -> Result<(), String> {
+        let both = [Family::Ipv4, Family::Ipv6];
+        match self {
+            Scenario::Low => low(ctx, &both, true).await,
+            Scenario::V4Only => low(ctx, &[Family::Ipv4], false).await,
+            Scenario::V6Only => low(ctx, &[Family::Ipv6], false).await,
+            Scenario::Load => load(ctx).await,
+            Scenario::Flips => flips(ctx).await,
+            Scenario::Overlap => overlap(ctx).await,
+            Scenario::BatchBoundary => batch_boundary(ctx).await,
+            Scenario::Reconnect => reconnect(ctx).await,
+            Scenario::Flap => flap(ctx).await,
+            Scenario::Restart => restart(ctx).await,
+            Scenario::Refusal => refusal(ctx).await,
+            Scenario::PolicyReject => policy(ctx, false).await,
+            Scenario::PolicyAccept => policy(ctx, true).await,
+        }
+    }
+}
+
+/// What a scenario works with.
+pub struct Ctx<'a> {
+    pub driver: Driver,
+    pub lab: &'a Lab,
+    pub router: String,
+    pub opts: &'a Opts,
+    /// BGP sessions the run will have had: 1, plus each reset.
+    pub sessions: usize,
+    /// Times ironbgpd will have started: 1, plus each restart.
+    pub starts: usize,
+}
+
+impl Ctx<'_> {
+    async fn step(&mut self, phase: &str, reqs: Vec<Req>) -> Result<(), String> {
+        self.driver.apply(phase, reqs).await
+    }
+
+    async fn gap(&self) {
+        tokio::time::sleep(Duration::from_secs_f64(self.opts.gap)).await;
+    }
+
+    /// Waits until the router reports the session Established in both
+    /// families again.
+    async fn wait_session(&self, timeout: f64) -> Result<(), String> {
+        let deadline = now() + timeout;
+        loop {
+            if let Ok(o) = docker_exec(
+                &self.router,
+                &["vtysh", "-c", "show bgp summary json"],
+                Duration::from_secs(30),
+            )
+            .await
+                && let Ok(s) = super::rib::parse_summary(&o.stdout)
+                && s.ipv4.as_ref().is_some_and(|x| x.0 == "Established")
+                && s.ipv6.as_ref().is_some_and(|x| x.0 == "Established")
+            {
+                return Ok(());
+            }
+            if now() > deadline {
+                return Err(format!("session not Established again within {timeout} s"));
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    /// The router resets the session (`clear bgp`, a hard reset with a
+    /// Cease NOTIFICATION).
+    async fn flap_session(&mut self, phase: &str) -> Result<(), String> {
+        self.driver
+            .note(phase, "router: clear bgp 198.51.100.2 (hard reset)")?;
+        docker_exec(
+            &self.router,
+            &["vtysh", "-c", "clear bgp 198.51.100.2"],
+            Duration::from_secs(30),
+        )
+        .await?;
+        self.sessions += 1;
+        Ok(())
+    }
+
+    async fn speaker_starts(&self) -> Result<usize, String> {
+        let o = run(
+            "docker",
+            &["logs", &self.lab.container("speaker")],
+            Duration::from_secs(60),
+        )
+        .await?;
+        Ok(o.stdout
+            .lines()
+            .filter(|l| l.starts_with("frr-judge: ironbgpd start"))
+            .count())
+    }
+
+    /// Stops ironbgpd with `signal`; the entrypoint starts it again. Waits
+    /// for the new process's API, then replays every wanted route.
+    async fn restart_daemon(&mut self, phase: &str, signal: &str) -> Result<(), String> {
+        let before = self.speaker_starts().await?;
+        self.driver
+            .note(phase, &format!("ironbgpd stopped with SIG{signal}"))?;
+        docker_exec(
+            &self.lab.container("speaker"),
+            &["pkill", &format!("-{signal}"), "-x", "ironbgpd"],
+            Duration::from_secs(30),
+        )
+        .await?;
+        let deadline = now() + 60.0;
+        while self.speaker_starts().await? <= before {
+            if now() > deadline {
+                return Err("ironbgpd did not start again within 60 s".into());
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        self.starts += 1;
+        self.sessions += 1;
+        self.driver.reconnect()?;
+        self.driver.wait_api_empty(60.0).await?;
+        self.driver
+            .note(phase, "ironbgpd answering again; replaying")?;
+        self.driver.replay(&format!("{phase}-replay")).await
+    }
+}
+
+/// A deterministic generator (xorshift64*), so a seed repeats a run.
+pub struct Rng(u64);
+
+impl Rng {
+    #[must_use]
+    pub fn new(seed: u64) -> Self {
+        Rng(seed.max(1))
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    pub fn below(&mut self, n: usize) -> usize {
+        #[allow(clippy::cast_possible_truncation)]
+        let r = (self.next_u64() % n.max(1) as u64) as usize;
+        r
+    }
+}
+
+/// A varied but deterministic set of attributes for route `i`, version `v`.
+#[must_use]
+pub fn attrs(i: usize, v: u16) -> Attrs {
+    #[allow(clippy::cast_possible_truncation)]
+    let k = (i % 50) as u16;
+    let mut communities = vec![community(64496, 100 + k), community(64496, 1000 + v)];
+    if i.is_multiple_of(3) {
+        communities.push(community(64496, 666));
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let ii = (i % 1000) as u32;
+    Attrs {
+        origin: if i % 5 == 4 {
+            Origin::Incomplete
+        } else {
+            Origin::Igp
+        },
+        communities,
+        large: if i.is_multiple_of(2) {
+            vec![[64496, u32::from(v), ii]]
+        } else {
+            Vec::new()
+        },
+        med: i.is_multiple_of(4).then_some(ii),
+        local_pref: (i % 4 == 1).then_some(200),
+    }
+}
+
+fn net(s: &str) -> Net {
+    Net::parse(s).expect("a valid range")
+}
+
+/// Small-scenario prefix `i` of `f`: IPv4 /32s from 198.18.0.0/17, IPv6
+/// /64s from 2001:db8:1000::/36.
+fn small(f: Family, i: usize) -> Net {
+    match f {
+        Family::Ipv4 => net("198.18.0.0/17").nth(32, i as u128),
+        Family::Ipv6 => net("2001:db8:1000::/36").nth(64, i as u128),
+    }
+}
+
+/// Refused prefix `i` (inside the router's refusal ranges).
+fn refused_prefix(f: Family, i: usize) -> Net {
+    match f {
+        Family::Ipv4 => net("198.18.255.0/24").nth(32, i as u128),
+        Family::Ipv6 => net("2001:db8:ff00::/40").nth(48, i as u128),
+    }
+}
+
+/// Load prefix `i`: IPv4 /32s from 100.64.0.0/10 (4M), IPv6 /64s from
+/// 2001:db8:4000::/34.
+fn large(f: Family, i: usize) -> Net {
+    match f {
+        Family::Ipv4 => net("100.64.0.0/10").nth(32, i as u128),
+        Family::Ipv6 => net("2001:db8:4000::/34").nth(64, i as u128),
+    }
+}
+
+fn sizes(ctx: &Ctx<'_>, cap: usize) -> (usize, usize) {
+    let n4 = ctx.opts.routes.min(cap).max(1);
+    let n6 = ctx
+        .opts
+        .routes_v6
+        .unwrap_or((n4 / 4).max(1))
+        .min(cap)
+        .max(1);
+    (n4, n6)
+}
+
+/// Bulk announcement of `n4` and `n6` load prefixes, alternating families
+/// a batch at a time.
+async fn bulk(ctx: &mut Ctx<'_>, n4: usize, n6: usize) -> Result<(), String> {
+    let b = ctx.opts.batch.max(1);
+    let (mut i4, mut i6) = (0, 0);
+    while i4 < n4 || i6 < n6 {
+        if i4 < n4 {
+            let end = (i4 + b).min(n4);
+            let reqs = (i4..end)
+                .map(|i| Req::Announce(large(Family::Ipv4, i), attrs(i, 0)))
+                .collect();
+            ctx.step("bulk", reqs).await?;
+            i4 = end;
+        }
+        if i6 < n6 {
+            let end = (i6 + b).min(n6);
+            let reqs = (i6..end)
+                .map(|i| Req::Announce(large(Family::Ipv6, i), attrs(i, 0)))
+                .collect();
+            ctx.step("bulk", reqs).await?;
+            i6 = end;
+        }
+    }
+    Ok(())
+}
+
+async fn low(ctx: &mut Ctx<'_>, fams: &[Family], with_refused: bool) -> Result<(), String> {
+    // Mixed lengths: /32 and /24-ish in IPv4, /64 and /48 in IPv6.
+    let p = |f: Family, i: usize| match (f, i) {
+        (Family::Ipv4, 3) => net("198.18.1.0/24"),
+        (Family::Ipv4, 4) => net("198.18.2.0/28"),
+        (Family::Ipv6, 3) => net("2001:db8:1100::/48"),
+        (Family::Ipv6, 4) => net("2001:db8:1200::/56"),
+        (f, i) => small(f, i),
+    };
+    let mut steps: Vec<(&str, Family, Req)> = Vec::new();
+    for i in 0..6 {
+        for f in fams {
+            steps.push(("announce", *f, Req::Announce(p(*f, i), attrs(i, 0))));
+        }
+    }
+    for i in [0, 2, 4] {
+        for f in fams {
+            steps.push(("change", *f, Req::Announce(p(*f, i), attrs(i, 1))));
+        }
+    }
+    for f in fams {
+        // The same route again: nothing for the router to learn.
+        steps.push(("same-again", *f, Req::Announce(p(*f, 1), attrs(1, 0))));
+    }
+    for i in [3, 5] {
+        for f in fams {
+            steps.push(("withdraw", *f, Req::Withdraw(p(*f, i))));
+        }
+    }
+    for f in fams {
+        // Never announced: nothing for the router to learn.
+        steps.push(("withdraw-absent", *f, Req::Withdraw(small(*f, 200))));
+        steps.push(("re-announce", *f, Req::Announce(p(*f, 3), attrs(3, 2))));
+    }
+    if with_refused {
+        for f in fams {
+            steps.push((
+                "refused",
+                *f,
+                Req::Announce(refused_prefix(*f, 0), attrs(0, 0)),
+            ));
+            steps.push((
+                "refused",
+                *f,
+                Req::Announce(refused_prefix(*f, 1), attrs(1, 0)),
+            ));
+        }
+        for f in fams {
+            steps.push((
+                "refused-change",
+                *f,
+                Req::Announce(refused_prefix(*f, 0), attrs(0, 3)),
+            ));
+            steps.push(("refused-withdraw", *f, Req::Withdraw(refused_prefix(*f, 1))));
+        }
+    }
+    for (phase, _, req) in steps {
+        ctx.step(phase, vec![req]).await?;
+        ctx.gap().await;
+    }
+    Ok(())
+}
+
+async fn refusal(ctx: &mut Ctx<'_>) -> Result<(), String> {
+    for f in Family::ALL {
+        let mut reqs: Vec<Req> = (0..3)
+            .map(|i| Req::Announce(small(f, i), attrs(i, 0)))
+            .collect();
+        reqs.extend((0..3).map(|i| Req::Announce(refused_prefix(f, i), attrs(i, 0))));
+        ctx.step("announce", reqs).await?;
+    }
+    ctx.gap().await;
+    for f in Family::ALL {
+        ctx.step(
+            "change",
+            vec![
+                Req::Announce(refused_prefix(f, 0), attrs(0, 1)),
+                Req::Announce(small(f, 0), attrs(0, 1)),
+            ],
+        )
+        .await?;
+    }
+    ctx.gap().await;
+    for f in Family::ALL {
+        ctx.step(
+            "withdraw",
+            vec![
+                Req::Withdraw(refused_prefix(f, 1)),
+                Req::Withdraw(small(f, 1)),
+            ],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn load(ctx: &mut Ctx<'_>) -> Result<(), String> {
+    let (n4, n6) = sizes(ctx, usize::MAX);
+    bulk(ctx, n4, n6).await?;
+    let mut rng = Rng::new(ctx.opts.seed);
+    // Bursts of churn: a third withdrawn, a third changed, a third new.
+    for k in 0..3u16 {
+        for (f, n) in [(Family::Ipv4, n4), (Family::Ipv6, n6)] {
+            let b = (n / 50).clamp(1, n);
+            let mut picked = std::collections::BTreeSet::new();
+            while picked.len() < b.min(n) {
+                picked.insert(rng.below(n));
+            }
+            let mut reqs = Vec::new();
+            for (j, i) in picked.into_iter().enumerate() {
+                reqs.push(match j % 3 {
+                    0 => Req::Withdraw(large(f, i)),
+                    1 => Req::Announce(large(f, i), attrs(i, k + 1)),
+                    _ => {
+                        let new = n + usize::from(k) * b + j;
+                        Req::Announce(large(f, new), attrs(new, 0))
+                    }
+                });
+            }
+            ctx.step(&format!("burst-{k}"), reqs).await?;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    soak(ctx, &mut rng, n4, n6, ctx.opts.soak, "soak").await
+}
+
+/// Single changes at `soak_rate` per second for `secs`, alternating
+/// families, over the load prefixes `0..n`.
+async fn soak(
+    ctx: &mut Ctx<'_>,
+    rng: &mut Rng,
+    n4: usize,
+    n6: usize,
+    secs: f64,
+    phase: &str,
+) -> Result<(), String> {
+    let end = now() + secs;
+    let period = 1.0 / ctx.opts.soak_rate.max(0.1);
+    let mut tick: u64 = 0;
+    while now() < end {
+        let (f, n) = if tick.is_multiple_of(2) {
+            (Family::Ipv4, n4)
+        } else {
+            (Family::Ipv6, n6)
+        };
+        let i = rng.below(n);
+        #[allow(clippy::cast_possible_truncation)]
+        let v = (100 + tick % 1000) as u16;
+        let req = match rng.below(3) {
+            0 => Req::Withdraw(large(f, i)),
+            _ => Req::Announce(large(f, i), attrs(i, v)),
+        };
+        ctx.step(phase, vec![req]).await?;
+        tick += 1;
+        tokio::time::sleep(Duration::from_secs_f64(period)).await;
+    }
+    Ok(())
+}
+
+async fn flips(ctx: &mut Ctx<'_>) -> Result<(), String> {
+    let mut rng = Rng::new(ctx.opts.seed);
+    // Fast flips: seven changes per prefix, 0, 1, 10 and 100 ms apart,
+    // ending in a random state.
+    for (j, gap) in [0.0, 0.001, 0.01, 0.1].into_iter().enumerate() {
+        for k in 0..7u16 {
+            for f in Family::ALL {
+                let p = small(f, 1000 + j);
+                let last = k == 6;
+                let announce = if last { rng.below(2) == 0 } else { k % 2 == 0 };
+                let req = if announce {
+                    Req::Announce(p, attrs(j, k))
+                } else {
+                    Req::Withdraw(p)
+                };
+                ctx.step(&format!("flip-{j}"), vec![req]).await?;
+            }
+            if gap > 0.0 {
+                tokio::time::sleep(Duration::from_secs_f64(gap)).await;
+            }
+        }
+    }
+    // A slow flip across the MRAI window (RFC 4271 §9.2.1.1; #512):
+    // changes 5, 7, 8 and 11 s apart.
+    let start = now();
+    for (k, at) in [0.0, 5.0, 12.0, 20.0, 31.0].into_iter().enumerate() {
+        let wait = start + at - now();
+        if wait > 0.0 {
+            tokio::time::sleep(Duration::from_secs_f64(wait)).await;
+        }
+        for f in Family::ALL {
+            let p = small(f, 1100);
+            #[allow(clippy::cast_possible_truncation)]
+            let req = if k == 2 {
+                Req::Withdraw(p)
+            } else {
+                Req::Announce(p, attrs(1100, k as u16))
+            };
+            ctx.step("slow-flip", vec![req]).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn overlap(ctx: &mut Ctx<'_>) -> Result<(), String> {
+    let sets = |f: Family| -> [Net; 6] {
+        match f {
+            Family::Ipv4 => [
+                "198.18.0.0/16",
+                "198.18.1.0/24",
+                "198.18.1.0/25",
+                "198.18.1.0/32",
+                "198.18.1.128/25",
+                "198.18.1.1/32",
+            ]
+            .map(net),
+            Family::Ipv6 => [
+                "2001:db8:1000::/36",
+                "2001:db8:1001::/48",
+                "2001:db8:1001::/49",
+                "2001:db8:1001::/128",
+                "2001:db8:1001:8000::/49",
+                "2001:db8:1001::1/128",
+            ]
+            .map(net),
+        }
+    };
+    for f in Family::ALL {
+        let reqs = sets(f)
+            .iter()
+            .enumerate()
+            .map(|(i, p)| Req::Announce(*p, attrs(i, 0)))
+            .collect();
+        ctx.step("announce", reqs).await?;
+    }
+    ctx.gap().await;
+    for f in Family::ALL {
+        ctx.step("withdraw-covering", vec![Req::Withdraw(sets(f)[0])])
+            .await?;
+    }
+    ctx.gap().await;
+    for f in Family::ALL {
+        ctx.step(
+            "change-one-length",
+            vec![Req::Announce(sets(f)[1], attrs(1, 1))],
+        )
+        .await?;
+    }
+    ctx.gap().await;
+    for f in Family::ALL {
+        let s = sets(f);
+        ctx.step(
+            "swap",
+            vec![Req::Withdraw(s[2]), Req::Announce(s[0], attrs(0, 2))],
+        )
+        .await?;
+    }
+    ctx.gap().await;
+    for f in Family::ALL {
+        let s = sets(f);
+        ctx.step(
+            "same-address",
+            vec![Req::Withdraw(s[3]), Req::Withdraw(s[5])],
+        )
+        .await?;
+        ctx.step("same-address", vec![Req::Announce(s[3], attrs(3, 3))])
+            .await?;
+    }
+    Ok(())
+}
+
+/// ironbgpd applies a batch in runs of 16 entries
+/// (`crates/ironbgpd/src/daemon/outbound_queue.rs`, TIME_CHECK) and, with
+/// its route store on, journals 16,384 at a time (`grpc_batch.rs`,
+/// WRITE_CHUNK). One RPC each per family crosses both; the next RPC, sent
+/// at once, changes the prefixes on either side of each boundary.
+async fn batch_boundary(ctx: &mut Ctx<'_>) -> Result<(), String> {
+    let saved = ctx.driver.batch;
+    ctx.driver.batch = usize::MAX;
+    let sizes = [(Family::Ipv4, 16_384 + 17), (Family::Ipv6, 4096 + 17)];
+    for (f, n) in sizes {
+        let reqs = (0..n)
+            .map(|i| Req::Announce(large(f, i), attrs(i, 0)))
+            .collect();
+        ctx.step("batch", reqs).await?;
+    }
+    for (f, n) in sizes {
+        let edges: Vec<usize> = [15, 16, 17, 31, 32, 33, 4095, 4096, 16_383, 16_384, n - 1]
+            .into_iter()
+            .filter(|i| *i < n)
+            .collect();
+        let mut reqs: Vec<Req> = edges
+            .iter()
+            .map(|i| Req::Announce(large(f, *i), attrs(*i, 1)))
+            .collect();
+        reqs.extend(
+            [14usize, 47, 4094]
+                .into_iter()
+                .map(|i| Req::Withdraw(large(f, i))),
+        );
+        ctx.step("edges", reqs).await?;
+    }
+    // A prefix changed in the last entry of one RPC and the first of the
+    // next, with the driver's own batch size.
+    ctx.driver.batch = 16;
+    for f in Family::ALL {
+        let reqs = (100..132)
+            .map(|i| Req::Announce(large(f, i), attrs(i, 2)))
+            .collect();
+        ctx.step("driver-batches", reqs).await?;
+        ctx.step(
+            "driver-batches",
+            vec![
+                Req::Announce(large(f, 115), attrs(115, 3)),
+                Req::Withdraw(large(f, 116)),
+            ],
+        )
+        .await?;
+    }
+    ctx.driver.batch = saved;
+    Ok(())
+}
+
+async fn reconnect(ctx: &mut Ctx<'_>) -> Result<(), String> {
+    let (n4, n6) = sizes(ctx, 20_000);
+    let mut reqs: Vec<Req> = (0..n4)
+        .map(|i| Req::Announce(large(Family::Ipv4, i), attrs(i, 0)))
+        .collect();
+    reqs.extend((0..n6).map(|i| Req::Announce(large(Family::Ipv6, i), attrs(i, 0))));
+    ctx.driver
+        .apply_disconnecting("announce", reqs, Duration::from_millis(30))
+        .await?;
+    let mut wd: Vec<Req> = (0..n4 / 4)
+        .map(|i| Req::Withdraw(large(Family::Ipv4, i * 3)))
+        .collect();
+    wd.extend((0..n6 / 4).map(|i| Req::Withdraw(large(Family::Ipv6, i * 3))));
+    ctx.driver
+        .apply_disconnecting("withdraw", wd, Duration::from_millis(5))
+        .await?;
+    for k in 0..3u16 {
+        for f in Family::ALL {
+            ctx.step(
+                "after",
+                vec![Req::Announce(
+                    large(f, 1 + 3 * usize::from(k)),
+                    attrs(1, k + 1),
+                )],
+            )
+            .await?;
+        }
+        ctx.gap().await;
+    }
+    Ok(())
+}
+
+async fn flap(ctx: &mut Ctx<'_>) -> Result<(), String> {
+    let (n4, n6) = sizes(ctx, 5000);
+    bulk(ctx, n4, n6).await?;
+    let mut rng = Rng::new(ctx.opts.seed);
+    soak(ctx, &mut rng, n4, n6, 3.0, "before-flap").await?;
+    ctx.flap_session("flap").await?;
+    soak(ctx, &mut rng, n4, n6, 5.0, "during-flap").await?;
+    ctx.wait_session(120.0).await?;
+    soak(ctx, &mut rng, n4, n6, 5.0, "after-flap").await
+}
+
+async fn restart(ctx: &mut Ctx<'_>) -> Result<(), String> {
+    let (n4, n6) = sizes(ctx, 5000);
+    bulk(ctx, n4, n6).await?;
+    let mut rng = Rng::new(ctx.opts.seed);
+    soak(ctx, &mut rng, n4, n6, 3.0, "before-restart").await?;
+    ctx.restart_daemon("sigterm", "TERM").await?;
+    soak(ctx, &mut rng, n4, n6, 3.0, "after-sigterm").await?;
+    ctx.restart_daemon("sigkill", "KILL").await?;
+    ctx.wait_session(120.0).await?;
+    soak(ctx, &mut rng, n4, n6, 3.0, "after-sigkill").await
+}
+
+async fn policy(ctx: &mut Ctx<'_>, accept_again: bool) -> Result<(), String> {
+    let (n4, n6) = sizes(ctx, 400);
+    bulk(ctx, n4, n6).await?;
+    ctx.gap().await;
+    ctx.driver.set_export("reject", false).await?;
+    ctx.gap().await;
+    // Changes while the policy rejects: none may reach the router.
+    for f in Family::ALL {
+        let n = if f == Family::Ipv4 { n4 } else { n6 };
+        let mut reqs: Vec<Req> = (0..10.min(n)).map(|i| Req::Withdraw(large(f, i))).collect();
+        reqs.extend((10..20.min(n)).map(|i| Req::Announce(large(f, i), attrs(i, 1))));
+        reqs.extend((n..n + 10).map(|i| Req::Announce(large(f, i), attrs(i, 0))));
+        ctx.step("while-rejected", reqs).await?;
+    }
+    if accept_again {
+        ctx.gap().await;
+        ctx.driver.set_export("accept", true).await?;
+        ctx.gap().await;
+        for f in Family::ALL {
+            ctx.step(
+                "after-accept",
+                vec![
+                    Req::Announce(large(f, 30), attrs(30, 2)),
+                    Req::Withdraw(large(f, 31)),
+                ],
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pools_stay_in_their_ranges_and_out_of_the_refused_ones() {
+        for f in Family::ALL {
+            for i in [0, 1, 200, 1100, 32_767] {
+                assert!(
+                    !super::super::model::refused(&small(f, i)),
+                    "{}",
+                    small(f, i)
+                );
+            }
+            assert!(super::super::model::refused(&refused_prefix(f, 3)));
+        }
+        assert_eq!(
+            large(Family::Ipv4, 2_900_000).to_string(),
+            "100.108.64.32/32"
+        );
+        assert!(net("100.64.0.0/10").covers(&large(Family::Ipv4, 4_194_303)));
+    }
+
+    #[test]
+    fn the_generator_repeats_with_its_seed() {
+        let (mut a, mut b) = (Rng::new(7), Rng::new(7));
+        assert_eq!(
+            (0..5).map(|_| a.next_u64()).collect::<Vec<_>>(),
+            (0..5).map(|_| b.next_u64()).collect::<Vec<_>>()
+        );
+    }
+}

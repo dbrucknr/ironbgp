@@ -47,6 +47,34 @@ enum Command {
         #[command(flatten)]
         common: Common,
     },
+    /// The route-by-route judge (#287, `lab/frr-judge`): drives scenarios
+    /// through the API, records every request, and judges what the FRR
+    /// router holds and what crossed the wire against that record.
+    Judge {
+        #[command(flatten)]
+        judge: JudgeArgs,
+        /// Scenarios to run, one deployment each; `all` for every one.
+        #[arg(long, value_delimiter = ',', default_value = "low")]
+        scenario: Vec<String>,
+        /// A deliberate defect the run must catch: drop:N, community:N,
+        /// delay:N (in the driver) or duplicate-updates:N (needs an image
+        /// built with the lab-mutants feature).
+        #[arg(long)]
+        mutant: Option<String>,
+    },
+    /// A passing baseline, then each mutant, each of which must fail on its
+    /// named verdict in both families.
+    JudgeControls {
+        #[command(flatten)]
+        judge: JudgeArgs,
+        /// The ironbgpd image built with `--features lab-mutants`, for the
+        /// duplicate-UPDATE control (`just lab-judge-controls` builds it).
+        #[arg(long)]
+        mutant_image: String,
+        /// The scenario the controls run.
+        #[arg(long, default_value = "low")]
+        scenario: String,
+    },
     /// The observe lab's live probe judgement: tails the sender's and the
     /// sink's logs and serves block and unblock latency as Prometheus
     /// metrics (`lab/observe/README.md`).
@@ -83,6 +111,210 @@ enum Command {
         #[arg(long, default_value_t = 5.0)]
         settle: f64,
     },
+}
+
+#[derive(Args, Clone)]
+struct JudgeArgs {
+    /// The ironbgpd image to test, uniquely tagged (see the Justfile).
+    #[arg(long, env = "IRONBGP_LAB_SPEAKER_IMAGE")]
+    speaker_image: String,
+    /// Directory holding topology.clab.yml; defaults to lab/frr-judge.
+    #[arg(long)]
+    lab_dir: Option<PathBuf>,
+    /// Where run directories are created; must be outside the repository.
+    #[arg(long, env = "IRONBGP_LAB_OUT")]
+    out: Option<PathBuf>,
+    /// Seconds from a request to its UPDATE on the wire. A correctness
+    /// bound, not a performance target: above ironbgpd's eBGP MRAI worst
+    /// case (~45 s, #512), on a machine that is not quiet.
+    #[arg(long, default_value_t = 60.0)]
+    latency_limit: f64,
+    /// Seconds to wait for the session to be Established.
+    #[arg(long, default_value_t = 120.0)]
+    session_timeout: f64,
+    /// IPv4 routes in the load scenarios (load, flap, restart, reconnect,
+    /// policy take up to their own caps). Up to 4,194,304 (100.64.0.0/10).
+    #[arg(long, default_value_t = 20_000)]
+    routes: usize,
+    /// IPv6 routes in the load scenarios; default a quarter of --routes.
+    #[arg(long)]
+    routes_v6: Option<usize>,
+    /// Routes per RPC.
+    #[arg(long, default_value_t = 2000)]
+    batch: usize,
+    /// Seconds between the low-pressure scenarios' single changes.
+    #[arg(long, default_value_t = 1.0)]
+    gap: f64,
+    /// Seconds of the load scenario's soak.
+    #[arg(long, default_value_t = 30.0)]
+    soak: f64,
+    /// Changes per second in the soak.
+    #[arg(long, default_value_t = 20.0)]
+    soak_rate: f64,
+    /// Seed of the scenarios' random choices.
+    #[arg(long, default_value_t = 1)]
+    seed: u64,
+    /// Expect the MED a route was originated with to reach the eBGP peer
+    /// (RFC 4271 permits it; ironbgpd strips it today, #530).
+    #[arg(long)]
+    med_to_ebgp: bool,
+}
+
+fn judge_opts(
+    a: &JudgeArgs,
+    scenario: ironbgp_lab::judge::scenarios::Scenario,
+    mutant: Option<ironbgp_lab::judge::driver::Mutant>,
+) -> Result<ironbgp_lab::judge::run::Opts, String> {
+    let repo = repo_root()?;
+    let lab_dir = a
+        .lab_dir
+        .clone()
+        .unwrap_or_else(|| repo.join("lab/frr-judge"));
+    let lab_dir = std::path::absolute(&lab_dir).map_err(|e| e.to_string())?;
+    Ok(ironbgp_lab::judge::run::Opts {
+        repo,
+        lab_dir,
+        out: a
+            .out
+            .clone()
+            .unwrap_or_else(|| std::env::temp_dir().join("ironbgp-lab")),
+        speaker_image: a.speaker_image.clone(),
+        scenario,
+        mutant,
+        latency_limit: a.latency_limit,
+        session_timeout: a.session_timeout,
+        routes: a.routes,
+        routes_v6: a.routes_v6,
+        batch: a.batch,
+        gap: a.gap,
+        soak: a.soak,
+        soak_rate: a.soak_rate,
+        seed: a.seed,
+        med_to_ebgp: a.med_to_ebgp,
+    })
+}
+
+fn scenarios(names: &[String]) -> Result<Vec<ironbgp_lab::judge::scenarios::Scenario>, String> {
+    use ironbgp_lab::judge::scenarios::Scenario;
+    let mut out = Vec::new();
+    for n in names {
+        if n == "all" {
+            out.extend(Scenario::ALL);
+        } else {
+            out.push(Scenario::from_str(n, true).map_err(|e| format!("--scenario {n}: {e}"))?);
+        }
+    }
+    Ok(out)
+}
+
+async fn judge(a: &JudgeArgs, names: &[String], mutant: Option<&str>) -> ExitCode {
+    let run = async {
+        let mutant = mutant
+            .map(ironbgp_lab::judge::driver::Mutant::parse)
+            .transpose()?;
+        let mut table = Vec::new();
+        let mut ok = true;
+        for s in scenarios(names)? {
+            let opts = judge_opts(a, s, mutant)?;
+            let tag = format!("-{}", &s.name()[..s.name().len().min(12)]);
+            let (report, dir) = ironbgp_lab::judge::run::one(&opts, &tag).await?;
+            ok &= report.passed;
+            table.push(format!(
+                "{}: {} ({})",
+                s.name(),
+                if report.passed { "PASS" } else { "FAIL" },
+                dir.display()
+            ));
+        }
+        println!("\nScenarios:");
+        for l in &table {
+            println!("  {l}");
+        }
+        Ok::<bool, String>(ok)
+    };
+    match run.await {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(e) => {
+            eprintln!("ironbgp-lab: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// The judge's negative controls: a baseline that must pass, then each
+/// mutant, which must fail on its named verdict, in each family, having run
+/// (a missing verdict does not count).
+async fn judge_controls(a: &JudgeArgs, mutant_image: &str, scenario: &str) -> ExitCode {
+    use ironbgp_lab::judge::driver::Mutant;
+    let run = async {
+        let s = scenarios(&[scenario.to_owned()])?;
+        let [s] = s[..] else {
+            return Err("--scenario: one".to_owned());
+        };
+        let cases: Vec<(&str, Option<Mutant>)> = vec![
+            ("baseline", None),
+            ("drop", Some(Mutant::Drop(3))),
+            ("community", Some(Mutant::Community(3))),
+            ("delay", Some(Mutant::Delay(4))),
+            ("duplicate", Some(Mutant::DuplicateUpdates(2))),
+        ];
+        let mut table = Vec::new();
+        let mut ok = true;
+        for (name, m) in cases {
+            let mut opts = judge_opts(a, s, m)?;
+            if matches!(m, Some(Mutant::DuplicateUpdates(_))) {
+                opts.speaker_image = mutant_image.to_owned();
+            }
+            let (report, dir) = ironbgp_lab::judge::run::one(&opts, &format!("-{name}")).await?;
+            let mut verdicts = Vec::new();
+            match m {
+                None => {
+                    let j = judge_case(Expect::Pass, report.passed, &report.failures);
+                    ok &= j.is_ok();
+                    verdicts.push(
+                        j.map_or_else(|e| format!("UNEXPECTED: {e}"), |()| "as expected".into()),
+                    );
+                }
+                Some(m) => {
+                    for fam in ["ipv4", "ipv6"] {
+                        let id: &'static str =
+                            Box::leak(format!("{}.{fam}", m.must_fail()).into_boxed_str());
+                        let j = judge_case(Expect::Fail(id), report.passed, &report.failures);
+                        ok &= j.is_ok();
+                        verdicts.push(format!(
+                            "{id}: {}",
+                            j.map_or_else(
+                                |e| format!("UNEXPECTED: {e}"),
+                                |()| "failed, as expected".into()
+                            )
+                        ));
+                    }
+                }
+            }
+            let line = format!(
+                "{name}: {} (got: {}); {}",
+                verdicts.join("; "),
+                describe_failures(&report.failures),
+                dir.display()
+            );
+            println!("{line}");
+            table.push(line);
+        }
+        println!("\nJudge controls:");
+        for l in &table {
+            println!("  {l}");
+        }
+        Ok(ok)
+    };
+    match run.await {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(e) => {
+            eprintln!("ironbgp-lab: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn pairs(specs: &[String]) -> Result<Vec<(String, String)>, String> {
@@ -414,6 +646,16 @@ async fn main() -> ExitCode {
             }
         },
         Command::Controls { common } => controls(&common).await,
+        Command::Judge {
+            judge: a,
+            scenario,
+            mutant,
+        } => judge(&a, &scenario, mutant.as_deref()).await,
+        Command::JudgeControls {
+            judge: a,
+            mutant_image,
+            scenario,
+        } => judge_controls(&a, &mutant_image, &scenario).await,
         Command::ProbeExporter {
             dir,
             listen,

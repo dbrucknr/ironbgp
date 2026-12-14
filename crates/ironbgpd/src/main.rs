@@ -52,6 +52,11 @@ async fn main() {
     #[cfg(feature = "dhat-heap")]
     write_heap_profile_on_signal();
 
+    // A lab-judge negative control build (#287): say at start whether a
+    // deliberate defect is on, so no run can mistake this binary for a real one.
+    #[cfg(feature = "lab-mutants")]
+    let _ = ironbgp_session::lab_mutant::every();
+
     let mut args = std::env::args().skip(1);
     let path = args.next().unwrap_or_else(|| {
         eprintln!("{USAGE}");

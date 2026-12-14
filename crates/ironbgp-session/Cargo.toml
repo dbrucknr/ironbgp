@@ -22,6 +22,12 @@ tokio            = { workspace = true, features = ["io-util"] }
 tokio-util       = { workspace = true, features = ["rt"] }
 tracing          = "0.1"
 
+[features]
+# Deliberate defects for the lab judge's negative controls (lab/frr-judge,
+# #287), switched on at run time by IRONBGP_LAB_MUTANT. Never in a default
+# or published build: only `just lab-judge-controls` builds an image with it.
+lab-mutants = []
+
 [dev-dependencies]
 criterion = { workspace = true }
 metrics-util = "0.19"

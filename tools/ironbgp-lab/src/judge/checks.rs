@@ -1,0 +1,1001 @@
+//! The verdicts: each compares what the ledger says the router must hold
+//! (`model::Expected`) with one of two independent views of what it does
+//! hold: its own table (`rib`) and the session on the wire (`wire`). Every
+//! verdict is judged per address family.
+//!
+//! These are pure functions of their inputs, tested here against hand-made
+//! inputs, each with the defect it must catch.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use super::model::{Change, Expected, Family, Net, PeerRoute, State, refused};
+use super::rib::Rib;
+use super::wire::{Capture, Kind};
+
+/// The outcome of one verdict.
+#[derive(Debug, Clone, Serialize)]
+pub struct Check {
+    pub id: String,
+    pub pass: bool,
+    pub reason: String,
+    pub detail: Value,
+}
+
+/// Everything a judgement is made from.
+pub struct Inputs<'a> {
+    pub expected: &'a Expected,
+    pub capture: &'a Capture,
+    /// The router's table per family; a family missing here was not read,
+    /// and its RIB verdicts fail.
+    pub rib: &'a BTreeMap<Family, Rib>,
+    /// The prefixes the router's import policy refused, per family.
+    pub filtered: &'a BTreeMap<Family, BTreeMap<Net, PeerRoute>>,
+    /// Seconds from a request to the UPDATE that carries it. A correctness
+    /// bound, not a performance target: generous on purpose (see README).
+    pub latency_limit: f64,
+    /// BGP sessions the scenario expects on the wire (1 + resets).
+    pub expect_sessions: usize,
+    /// Whether the scenario sends routes into the refused ranges, so that
+    /// the refusal verdict must find some.
+    pub refusal: bool,
+}
+
+/// The names of the verdicts a run declares, for `families`.
+#[must_use]
+pub fn declared(refusal: bool) -> Vec<String> {
+    let mut v = vec!["judge.sessions".to_owned()];
+    for f in Family::ALL {
+        for name in VERDICTS {
+            v.push(format!("judge.{name}.{}", f.name()));
+        }
+        if refusal {
+            v.push(format!("judge.refusal.{}", f.name()));
+        }
+    }
+    v
+}
+
+/// Verdicts judged per family.
+pub const VERDICTS: [&str; 7] = [
+    "rib.set",
+    "rib.attrs",
+    "wire.set",
+    "wire.attrs",
+    "last_intent",
+    "latency",
+    "churn",
+];
+
+const EXAMPLES: usize = 10;
+
+fn check(id: String, failures: &[String], total_failures: usize, detail: Value) -> Check {
+    Check {
+        id,
+        pass: total_failures == 0,
+        reason: if total_failures == 0 {
+            String::new()
+        } else {
+            format!(
+                "{total_failures} problem(s); first: {}",
+                failures
+                    .iter()
+                    .take(3)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )
+        },
+        detail,
+    }
+}
+
+/// One prefix's wire history: `(time, stream, route or withdrawn)`.
+type WireEvent = (f64, u64, Option<Arc<PeerRoute>>);
+type Events = Vec<WireEvent>;
+
+struct Wire {
+    events: BTreeMap<Net, Events>,
+    /// First and last message time of each stream.
+    span: BTreeMap<u64, (f64, f64)>,
+    /// The session the run ended in: the stream whose first UPDATE from the
+    /// speaker came last.
+    last: Option<u64>,
+    /// ROUTE-REFRESH from the router, by stream: the earliest time.
+    refresh: BTreeMap<u64, f64>,
+}
+
+fn wire(cap: &Capture) -> Wire {
+    let mut w = Wire {
+        events: BTreeMap::new(),
+        span: BTreeMap::new(),
+        last: None,
+        refresh: BTreeMap::new(),
+    };
+    let mut first_update: BTreeMap<u64, f64> = BTreeMap::new();
+    for m in &cap.msgs {
+        let s = w.span.entry(m.stream).or_insert((m.t, m.t));
+        s.0 = s.0.min(m.t);
+        s.1 = s.1.max(m.t);
+        if m.from_speaker && matches!(m.kind, Kind::Update { .. }) {
+            first_update.entry(m.stream).or_insert(m.t);
+        }
+        match &m.kind {
+            Kind::RouteRefresh if !m.from_speaker => {
+                w.refresh.entry(m.stream).or_insert(m.t);
+            }
+            // RFC 4271 §9 (and RFC 7606 §5.3): a prefix both withdrawn and
+            // announced in one UPDATE ends announced, so withdrawals first.
+            Kind::Update {
+                withdrawn,
+                announced,
+            } if m.from_speaker => {
+                for p in withdrawn {
+                    w.events.entry(*p).or_default().push((m.t, m.stream, None));
+                }
+                for (p, r) in announced {
+                    w.events
+                        .entry(*p)
+                        .or_default()
+                        .push((m.t, m.stream, Some(r.clone())));
+                }
+            }
+            _ => {}
+        }
+    }
+    w.last = first_update
+        .iter()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map(|(s, _)| *s);
+    w
+}
+
+fn same(state: &State, wire: Option<&PeerRoute>) -> bool {
+    match (state, wire) {
+        (State::Absent, None) => true,
+        (State::Present(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn show(r: Option<&PeerRoute>) -> String {
+    r.map_or_else(|| "absent".to_owned(), |r| format!("{r:?}"))
+}
+
+fn diff_routes(want: &PeerRoute, got: &PeerRoute) -> String {
+    let mut d = Vec::new();
+    if want.origin != got.origin {
+        d.push(format!("origin {:?} != {:?}", got.origin, want.origin));
+    }
+    if want.as_path != got.as_path {
+        d.push(format!("as_path {:?} != {:?}", got.as_path, want.as_path));
+    }
+    if want.next_hop != got.next_hop {
+        d.push(format!("next_hop {} != {}", got.next_hop, want.next_hop));
+    }
+    if want.med != got.med {
+        d.push(format!("med {:?} != {:?}", got.med, want.med));
+    }
+    if want.local_pref != got.local_pref {
+        d.push(format!(
+            "local_pref {:?} != {:?}",
+            got.local_pref, want.local_pref
+        ));
+    }
+    if want.communities != got.communities {
+        let f = |s: &BTreeSet<u32>| {
+            s.iter()
+                .map(|c| format!("{}:{}", c >> 16, c & 0xffff))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        d.push(format!(
+            "communities [{}] != [{}]",
+            f(&got.communities),
+            f(&want.communities)
+        ));
+    }
+    if want.large != got.large {
+        d.push(format!("large {:?} != {:?}", got.large, want.large));
+    }
+    if !got.other.is_empty() {
+        d.push(format!("unexpected {:?}", got.other));
+    }
+    d.join(", ")
+}
+
+fn set_check(
+    id: String,
+    want: &BTreeSet<Net>,
+    got: &BTreeSet<Net>,
+    extra_problems: &[String],
+) -> Check {
+    let missing: Vec<String> = want.difference(got).map(ToString::to_string).collect();
+    let extra: Vec<String> = got.difference(want).map(ToString::to_string).collect();
+    let mut problems: Vec<String> = missing
+        .iter()
+        .take(EXAMPLES)
+        .map(|p| format!("missing {p}"))
+        .chain(extra.iter().take(EXAMPLES).map(|p| format!("extra {p}")))
+        .collect();
+    problems.extend(extra_problems.iter().cloned());
+    let total = missing.len() + extra.len() + extra_problems.len();
+    check(
+        id,
+        &problems,
+        total,
+        json!({
+            "expected": want.len(), "held": got.len(),
+            "missing": missing.len(), "extra": extra.len(),
+            "missing_examples": missing.iter().take(EXAMPLES).collect::<Vec<_>>(),
+            "extra_examples": extra.iter().take(EXAMPLES).collect::<Vec<_>>(),
+            "other": extra_problems,
+        }),
+    )
+}
+
+fn attrs_check<'a>(
+    id: String,
+    want: &BTreeMap<Net, PeerRoute>,
+    got: impl Iterator<Item = (Net, &'a PeerRoute)>,
+) -> Check {
+    let mut problems = Vec::new();
+    let mut total = 0;
+    let mut compared = 0;
+    for (p, r) in got {
+        let Some(w) = want.get(&p) else { continue };
+        compared += 1;
+        if w != r {
+            total += 1;
+            if problems.len() < EXAMPLES {
+                problems.push(format!("{p}: {}", diff_routes(w, r)));
+            }
+        }
+    }
+    check(
+        id,
+        &problems,
+        total,
+        json!({"compared": compared, "different": total, "examples": problems}),
+    )
+}
+
+fn percentile(sorted: &[f64], q: f64) -> Option<f64> {
+    if sorted.is_empty() {
+        return None;
+    }
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    let i = ((q * sorted.len() as f64).ceil() as usize).clamp(1, sorted.len()) - 1;
+    Some(sorted[i])
+}
+
+/// Judges everything. The order of the result follows [`declared`].
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn judge(inp: &Inputs) -> Vec<Check> {
+    let w = wire(inp.capture);
+    let mut out = Vec::new();
+
+    let sessions = inp.capture.sessions();
+    out.push(check(
+        "judge.sessions".into(),
+        &[format!(
+            "{} BGP session(s) on the wire, expected {}",
+            sessions.len(),
+            inp.expect_sessions
+        )],
+        usize::from(sessions.len() != inp.expect_sessions),
+        json!({"sessions": sessions, "expected": inp.expect_sessions}),
+    ));
+
+    // The state each stream ended with is reset when the next one starts
+    // (the session that carried it is gone); the last stream's is the end.
+    let stream_end: BTreeMap<u64, f64> = w
+        .span
+        .iter()
+        .filter(|(s, _)| Some(**s) != w.last && sessions.contains(s))
+        .map(|(s, (_, e))| (*s, *e))
+        .collect();
+
+    for f in Family::ALL {
+        let fam = f.name();
+        let end = inp.expected.end(f);
+        let accepted: BTreeMap<Net, PeerRoute> = end
+            .iter()
+            .filter(|(p, _)| !refused(p))
+            .map(|(p, r)| (*p, r.clone()))
+            .collect();
+
+        // Wire end state: the last session's history folded.
+        let mut wire_end: BTreeMap<Net, Arc<PeerRoute>> = BTreeMap::new();
+        for (p, evs) in w.events.iter().filter(|(p, _)| p.family() == f) {
+            let last = evs
+                .iter()
+                .rev()
+                .find(|(_, s, _)| Some(*s) == w.last)
+                .and_then(|(_, _, r)| r.clone());
+            if let Some(r) = last {
+                wire_end.insert(*p, r);
+            }
+        }
+
+        match inp.rib.get(&f) {
+            Some(rib) => {
+                let got: BTreeSet<Net> = rib.routes.keys().copied().collect();
+                let want: BTreeSet<Net> = accepted.keys().copied().collect();
+                let unselected: Vec<String> = rib
+                    .unselected
+                    .iter()
+                    .take(EXAMPLES)
+                    .map(|p| format!("held but not selected from the speaker: {p}"))
+                    .collect();
+                out.push(set_check(
+                    format!("judge.rib.set.{fam}"),
+                    &want,
+                    &got,
+                    &unselected,
+                ));
+                out.push(attrs_check(
+                    format!("judge.rib.attrs.{fam}"),
+                    &accepted,
+                    rib.routes.iter().map(|(p, r)| (*p, r)),
+                ));
+            }
+            None => {
+                for v in ["rib.set", "rib.attrs"] {
+                    out.push(check(
+                        format!("judge.{v}.{fam}"),
+                        &["the router's table was not read".into()],
+                        1,
+                        Value::Null,
+                    ));
+                }
+            }
+        }
+
+        let want: BTreeSet<Net> = end.keys().copied().collect();
+        let got: BTreeSet<Net> = wire_end.keys().copied().collect();
+        out.push(set_check(format!("judge.wire.set.{fam}"), &want, &got, &[]));
+        out.push(attrs_check(
+            format!("judge.wire.attrs.{fam}"),
+            &end,
+            wire_end.iter().map(|(p, r)| (*p, r.as_ref())),
+        ));
+
+        // Last request wins: every prefix requested more than once ends,
+        // on the wire and in the router, in its last requested state.
+        let mut problems = Vec::new();
+        let mut total = 0;
+        let mut flipped = 0;
+        for (p, changes) in inp.expected.changes.iter().filter(|(p, _)| p.family() == f) {
+            if changes.len() < 2 {
+                continue;
+            }
+            flipped += 1;
+            let last = &changes[changes.len() - 1].state;
+            let on_wire = wire_end.get(p).map(AsRef::as_ref);
+            let mut bad = Vec::new();
+            if !same(last, on_wire) {
+                bad.push(format!("wire {}", show(on_wire)));
+            }
+            if let Some(rib) = inp.rib.get(&f) {
+                let want = if refused(p) { &State::Absent } else { last };
+                if !same(want, rib.routes.get(p)) {
+                    bad.push(format!("router {}", show(rib.routes.get(p))));
+                }
+            }
+            if !bad.is_empty() {
+                total += 1;
+                if problems.len() < EXAMPLES {
+                    problems.push(format!(
+                        "{p}: last request {last:?}, but {}",
+                        bad.join(", ")
+                    ));
+                }
+            }
+        }
+        out.push(check(
+            format!("judge.last_intent.{fam}"),
+            &problems,
+            total,
+            json!({"prefixes_changed_more_than_once": flipped, "wrong": total, "examples": problems}),
+        ));
+
+        // Latency: each request that was not superseded within the limit
+        // must be on the wire within the limit.
+        let mut lat = Vec::new();
+        let mut late = Vec::new();
+        let mut late_total = 0;
+        let mut superseded = 0;
+        for (p, changes) in inp.expected.changes.iter().filter(|(p, _)| p.family() == f) {
+            // The prefix's wire state over time, with the reset at the end of
+            // each session but the last.
+            let mut tl: Vec<(f64, Option<&PeerRoute>)> = w
+                .events
+                .get(p)
+                .into_iter()
+                .flatten()
+                .map(|(t, _, r)| (*t, r.as_deref()))
+                .collect();
+            tl.extend(stream_end.values().map(|t| (*t, None)));
+            tl.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for (k, c) in changes.iter().enumerate() {
+                if let Some(next) = changes.get(k + 1)
+                    && next.t - c.t < inp.latency_limit
+                {
+                    superseded += 1;
+                    continue;
+                }
+                let before = tl
+                    .iter()
+                    .rev()
+                    .find(|(t, _)| *t <= c.t)
+                    .and_then(|(_, r)| *r);
+                let reached = if same(&c.state, before) {
+                    Some(0.0)
+                } else {
+                    tl.iter()
+                        .find(|(t, r)| *t > c.t && same(&c.state, *r))
+                        .map(|(t, _)| t - c.t)
+                };
+                match reached {
+                    Some(d) if d <= inp.latency_limit => lat.push(d),
+                    other => {
+                        late_total += 1;
+                        if let Some(d) = other {
+                            lat.push(d);
+                        }
+                        if late.len() < EXAMPLES {
+                            late.push(match other {
+                                Some(d) => format!("{p} (request {}): {d:.3} s", c.seq),
+                                None => format!("{p} (request {}): never", c.seq),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        lat.sort_by(f64::total_cmp);
+        out.push(check(
+            format!("judge.latency.{fam}"),
+            &late,
+            late_total,
+            json!({
+                "limit_s": inp.latency_limit,
+                "judged": lat.len() + late.iter().filter(|l| l.ends_with("never")).count(),
+                "superseded_within_limit": superseded,
+                "over_limit_or_never": late_total,
+                "p50_s": percentile(&lat, 0.5), "p99_s": percentile(&lat, 0.99),
+                "max_s": lat.last(),
+                "examples": late,
+            }),
+        ));
+
+        // Churn: per session, an UPDATE for a prefix must change what the
+        // router holds (RFC 4271 §9.2: "A BGP speaker SHOULD NOT advertise a
+        // given feasible BGP route from its Adj-RIB-Out if it would produce an
+        // UPDATE message containing the same BGP route as was previously
+        // advertised"), must move it to a state the controller asked for and
+        // has not since replaced with one already delivered (no withdraw and
+        // re-announce nobody asked for), and there must not be more changes
+        // than requests.
+        let mut dups = Vec::new();
+        let mut dup_total = 0;
+        let mut dup_after_refresh = 0;
+        let mut noise = Vec::new();
+        let mut noise_total = 0;
+        let mut excess = Vec::new();
+        let mut excess_total = 0;
+        let mut wire_changes = 0usize;
+        let none: Vec<Change> = Vec::new();
+        for (p, evs) in w.events.iter().filter(|(p, _)| p.family() == f) {
+            let changes = inp.expected.changes.get(p).unwrap_or(&none);
+            let mut by_stream: BTreeMap<u64, Vec<&WireEvent>> = BTreeMap::new();
+            for e in evs {
+                by_stream.entry(e.1).or_default().push(e);
+            }
+            for (s, list) in by_stream {
+                let mut cur: Option<&PeerRoute> = None;
+                let mut transitions = 0;
+                // The oldest request the wire may still move to: it never
+                // goes back past one it has delivered. A new session starts
+                // from the request in force a limit before it began.
+                let start = w.span[&s].0;
+                let mut delivered = changes
+                    .iter()
+                    .rposition(|c| c.t <= start - inp.latency_limit)
+                    .unwrap_or(0);
+                for (t, _, r) in list {
+                    let r = r.as_deref();
+                    if r == cur {
+                        if w.refresh.get(&s).is_some_and(|rt| rt < t) {
+                            dup_after_refresh += 1;
+                        } else {
+                            dup_total += 1;
+                            if dups.len() < EXAMPLES {
+                                dups.push(format!("{p} at {t:.3}: {}", show(r)));
+                            }
+                        }
+                        continue;
+                    }
+                    transitions += 1;
+                    cur = r;
+                    let reached = changes
+                        .iter()
+                        .enumerate()
+                        .skip(delivered)
+                        .find(|(_, c)| c.t <= *t && same(&c.state, r))
+                        .map(|(j, _)| j);
+                    if let Some(j) = reached {
+                        delivered = j;
+                    } else {
+                        noise_total += 1;
+                        if noise.len() < EXAMPLES {
+                            noise.push(format!("{p} at {t:.3}: {}", show(r)));
+                        }
+                    }
+                }
+                wire_changes += transitions;
+                let (start, end) = w.span[&s];
+                let asked = changes
+                    .iter()
+                    .filter(|c| c.t >= start && c.t <= end)
+                    .count();
+                if transitions > asked + 1 {
+                    excess_total += 1;
+                    if excess.len() < EXAMPLES {
+                        excess.push(format!(
+                            "{p}: {transitions} changes in session {s} for {asked} request(s)"
+                        ));
+                    }
+                }
+            }
+        }
+        let requests = inp.expected.requests.get(&f).copied().unwrap_or(0);
+        let mut problems: Vec<String> = dups.iter().map(|d| format!("duplicate {d}")).collect();
+        problems.extend(noise.iter().map(|n| format!("unrequested {n}")));
+        problems.extend(excess.iter().map(|e| format!("excess {e}")));
+        out.push(check(
+            format!("judge.churn.{fam}"),
+            &problems,
+            dup_total + noise_total + excess_total,
+            json!({
+                "update_messages_total": inp.capture.updates(),
+                "prefix_changes_on_wire": wire_changes,
+                "requests": requests,
+                "duplicates": dup_total,
+                "duplicates_answering_route_refresh": dup_after_refresh,
+                "unrequested": noise_total,
+                "excess": excess_total,
+                "duplicate_examples": dups,
+                "unrequested_examples": noise,
+                "excess_examples": excess,
+            }),
+        ));
+
+        if inp.refusal {
+            let refd: BTreeMap<Net, PeerRoute> = end
+                .iter()
+                .filter(|(p, _)| refused(p))
+                .map(|(p, r)| (*p, r.clone()))
+                .collect();
+            let want: BTreeSet<Net> = refd.keys().copied().collect();
+            let held = inp.filtered.get(&f).cloned().unwrap_or_default();
+            let got: BTreeSet<Net> = held.keys().copied().collect();
+            // The router refused exactly the routes in its refused ranges,
+            // and received each as it was last asked for.
+            let attrs: Vec<String> = held
+                .iter()
+                .filter_map(|(p, r)| {
+                    refd.get(p)
+                        .filter(|w| *w != r)
+                        .map(|w| format!("{p} as received: {}", diff_routes(w, r)))
+                })
+                .collect();
+            let mut c = set_check(format!("judge.refusal.{fam}"), &want, &got, &attrs);
+            if want.is_empty() {
+                c.pass = false;
+                c.reason =
+                    "no route was sent into the refused ranges, so refusal shows nothing".into();
+            }
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+#[allow(clippy::float_cmp)]
+mod tests {
+    use super::super::model::{Attrs, Entry, What, community};
+    use super::super::wire::Msg;
+    use super::*;
+
+    fn n(s: &str) -> Net {
+        Net::parse(s).unwrap()
+    }
+
+    struct Case {
+        ledger: Vec<Entry>,
+        msgs: Vec<Msg>,
+        rib: BTreeMap<Family, Rib>,
+    }
+
+    impl Case {
+        fn new() -> Self {
+            let mut c = Case {
+                ledger: Vec::new(),
+                msgs: Vec::new(),
+                rib: BTreeMap::new(),
+            };
+            c.msgs.push(Msg {
+                t: 0.5,
+                stream: 0,
+                from_speaker: true,
+                kind: Kind::Open,
+            });
+            for f in Family::ALL {
+                c.rib.insert(f, Rib::default());
+            }
+            c
+        }
+
+        fn ask(&mut self, t: f64, what: What) {
+            let seq = self.ledger.len() as u64;
+            self.ledger.push(Entry {
+                seq,
+                t,
+                phase: String::new(),
+                what,
+            });
+        }
+
+        /// An UPDATE on the wire for `p` with `attrs`, or a withdrawal.
+        fn send(&mut self, t: f64, stream: u64, p: &str, attrs: Option<&Attrs>) {
+            let p = n(p);
+            let kind = match attrs {
+                Some(a) => Kind::Update {
+                    withdrawn: vec![],
+                    announced: vec![(p, Arc::new(super::super::model::peer_route(p.family(), a)))],
+                },
+                None => Kind::Update {
+                    withdrawn: vec![p],
+                    announced: vec![],
+                },
+            };
+            self.msgs.push(Msg {
+                t,
+                stream,
+                from_speaker: true,
+                kind,
+            });
+        }
+
+        /// The router holds `p` with `attrs`.
+        fn hold(&mut self, p: &str, attrs: &Attrs) {
+            let p = n(p);
+            self.rib
+                .get_mut(&p.family())
+                .unwrap()
+                .routes
+                .insert(p, super::super::model::peer_route(p.family(), attrs));
+        }
+
+        fn run(&self, sessions: usize) -> BTreeMap<String, Check> {
+            let expected = Expected::fold(&self.ledger);
+            let mut msgs = self.msgs.clone();
+            msgs.sort_by(|a, b| a.t.total_cmp(&b.t));
+            let cap = Capture {
+                msgs,
+                frames: 0,
+                problems: vec![],
+            };
+            let filtered = BTreeMap::new();
+            judge(&Inputs {
+                expected: &expected,
+                capture: &cap,
+                rib: &self.rib,
+                filtered: &filtered,
+                latency_limit: 10.0,
+                expect_sessions: sessions,
+                refusal: false,
+            })
+            .into_iter()
+            .map(|c| (c.id.clone(), c))
+            .collect()
+        }
+    }
+
+    fn failed(r: &BTreeMap<String, Check>) -> Vec<&str> {
+        r.values()
+            .filter(|c| !c.pass)
+            .map(|c| c.id.as_str())
+            .collect()
+    }
+
+    fn a(c: u16) -> Attrs {
+        Attrs {
+            communities: vec![community(64496, c)],
+            ..Attrs::plain()
+        }
+    }
+
+    /// Both families announced, one changed, one withdrawn, all delivered.
+    fn good() -> Case {
+        let mut c = Case::new();
+        c.ask(
+            1.0,
+            What::Announce {
+                prefix: n("198.18.0.1/32"),
+                attrs: a(1),
+            },
+        );
+        c.ask(
+            1.0,
+            What::Announce {
+                prefix: n("2001:db8:1::/48"),
+                attrs: a(1),
+            },
+        );
+        c.ask(
+            1.0,
+            What::Announce {
+                prefix: n("198.18.0.2/32"),
+                attrs: a(1),
+            },
+        );
+        c.send(1.1, 0, "198.18.0.1/32", Some(&a(1)));
+        c.send(1.1, 0, "198.18.0.2/32", Some(&a(1)));
+        c.send(1.2, 0, "2001:db8:1::/48", Some(&a(1)));
+        c.ask(
+            20.0,
+            What::Announce {
+                prefix: n("2001:db8:1::/48"),
+                attrs: a(2),
+            },
+        );
+        c.ask(
+            20.0,
+            What::Withdraw {
+                prefix: n("198.18.0.2/32"),
+            },
+        );
+        c.send(20.1, 0, "2001:db8:1::/48", Some(&a(2)));
+        c.send(20.1, 0, "198.18.0.2/32", None);
+        c.hold("198.18.0.1/32", &a(1));
+        c.hold("2001:db8:1::/48", &a(2));
+        c
+    }
+
+    #[test]
+    fn a_correct_run_passes_every_verdict() {
+        let r = good().run(1);
+        assert_eq!(failed(&r), Vec::<&str>::new(), "{r:#?}");
+        assert_eq!(r.len(), declared(false).len());
+    }
+
+    #[test]
+    fn a_missing_route_fails_the_set_verdicts_of_its_family_only() {
+        let mut c = good();
+        c.rib.get_mut(&Family::Ipv6).unwrap().routes.clear();
+        c.msgs.retain(|m| !matches!(&m.kind, Kind::Update { announced, .. } if announced.iter().any(|(p, _)| p.family() == Family::Ipv6)));
+        let r = c.run(1);
+        let f = failed(&r);
+        assert!(f.contains(&"judge.rib.set.ipv6"), "{f:?}");
+        assert!(f.contains(&"judge.wire.set.ipv6"), "{f:?}");
+        assert!(f.contains(&"judge.latency.ipv6"), "{f:?}");
+        assert!(f.iter().all(|id| id.ends_with("ipv6")), "{f:?}");
+    }
+
+    #[test]
+    fn a_missing_route_offset_by_an_extra_one_fails() {
+        let mut c = good();
+        let v4 = c.rib.get_mut(&Family::Ipv4).unwrap();
+        v4.routes.clear();
+        v4.routes.insert(
+            n("198.18.0.9/32"),
+            super::super::model::peer_route(Family::Ipv4, &a(1)),
+        );
+        let r = c.run(1);
+        assert!(!r["judge.rib.set.ipv4"].pass);
+        assert_eq!(r["judge.rib.set.ipv4"].detail["missing"], 1);
+        assert_eq!(r["judge.rib.set.ipv4"].detail["extra"], 1);
+    }
+
+    #[test]
+    fn a_wrong_community_fails_the_attribute_verdicts() {
+        let mut c = good();
+        c.hold("198.18.0.1/32", &a(9));
+        let r = c.run(1);
+        assert_eq!(failed(&r), vec!["judge.rib.attrs.ipv4"]);
+        let mut c = good();
+        c.send(20.2, 0, "198.18.0.1/32", Some(&a(9)));
+        let r = c.run(1);
+        let f = failed(&r);
+        assert!(f.contains(&"judge.wire.attrs.ipv4"), "{f:?}");
+        assert!(f.contains(&"judge.churn.ipv4"), "unrequested: {f:?}");
+    }
+
+    #[test]
+    fn local_pref_on_the_wire_to_an_ebgp_peer_fails() {
+        let mut c = good();
+        let mut r = super::super::model::peer_route(Family::Ipv4, &a(1));
+        r.local_pref = Some(100);
+        c.msgs.push(Msg {
+            t: 1.15,
+            stream: 0,
+            from_speaker: true,
+            kind: Kind::Update {
+                withdrawn: vec![],
+                announced: vec![(n("198.18.0.1/32"), Arc::new(r))],
+            },
+        });
+        let f = c.run(1);
+        assert!(!f["judge.wire.attrs.ipv4"].pass);
+    }
+
+    #[test]
+    fn a_stale_route_after_a_flip_fails_last_intent() {
+        let mut c = good();
+        // The IPv6 route's change never went out; the router kept the first.
+        c.msgs.retain(|m| {
+            m.t != 20.1
+                || !matches!(&m.kind, Kind::Update { announced, .. } if !announced.is_empty())
+        });
+        c.hold("2001:db8:1::/48", &a(1));
+        let r = c.run(1);
+        let f = failed(&r);
+        assert!(f.contains(&"judge.last_intent.ipv6"), "{f:?}");
+        assert!(f.contains(&"judge.latency.ipv6"), "{f:?}");
+    }
+
+    #[test]
+    fn a_late_update_fails_latency_and_a_superseded_request_need_not_appear() {
+        let mut c = good();
+        for m in &mut c.msgs {
+            if m.t == 20.1 {
+                m.t = 31.0; // 11 s after the request, over the 10 s limit
+            }
+        }
+        let r = c.run(1);
+        assert_eq!(failed(&r), vec!["judge.latency.ipv4", "judge.latency.ipv6"]);
+        // A request replaced 1 s later need never be sent.
+        let mut c = good();
+        c.ask(
+            40.0,
+            What::Announce {
+                prefix: n("198.18.0.1/32"),
+                attrs: a(5),
+            },
+        );
+        c.ask(
+            41.0,
+            What::Announce {
+                prefix: n("198.18.0.1/32"),
+                attrs: a(1),
+            },
+        );
+        let r = c.run(1);
+        assert_eq!(failed(&r), Vec::<&str>::new(), "{r:#?}");
+        assert_eq!(r["judge.latency.ipv4"].detail["superseded_within_limit"], 1);
+    }
+
+    #[test]
+    fn a_duplicate_update_fails_churn() {
+        let mut c = good();
+        c.send(5.0, 0, "198.18.0.1/32", Some(&a(1)));
+        let r = c.run(1);
+        assert_eq!(failed(&r), vec!["judge.churn.ipv4"]);
+        assert_eq!(r["judge.churn.ipv4"].detail["duplicates"], 1);
+        // The same after a ROUTE-REFRESH from the router is its answer.
+        let mut c = good();
+        c.msgs.push(Msg {
+            t: 4.0,
+            stream: 0,
+            from_speaker: false,
+            kind: Kind::RouteRefresh,
+        });
+        c.send(5.0, 0, "198.18.0.1/32", Some(&a(1)));
+        assert_eq!(failed(&c.run(1)), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn a_withdraw_and_reannounce_nobody_asked_for_fails_churn() {
+        let mut c = good();
+        c.send(5.0, 0, "2001:db8:1::/48", None);
+        c.send(5.1, 0, "2001:db8:1::/48", Some(&a(1)));
+        let r = c.run(1);
+        assert_eq!(failed(&r), vec!["judge.churn.ipv6"]);
+        assert_eq!(r["judge.churn.ipv6"].detail["unrequested"], 1);
+    }
+
+    #[test]
+    fn going_back_to_a_replaced_state_fails_churn() {
+        // Asked a(1) then a(2); the wire sends a(1), a(2), a(1), a(2).
+        let mut c = good();
+        c.send(21.0, 0, "2001:db8:1::/48", Some(&a(1)));
+        c.send(21.5, 0, "2001:db8:1::/48", Some(&a(2)));
+        let r = c.run(1);
+        assert_eq!(failed(&r), vec!["judge.churn.ipv6"]);
+        assert_eq!(r["judge.churn.ipv6"].detail["unrequested"], 1);
+    }
+
+    #[test]
+    fn a_session_reset_needs_declaring_and_the_resync_is_not_churn() {
+        let mut c = good();
+        c.msgs.push(Msg {
+            t: 30.0,
+            stream: 1,
+            from_speaker: true,
+            kind: Kind::Open,
+        });
+        c.send(30.1, 1, "198.18.0.1/32", Some(&a(1)));
+        c.send(30.1, 1, "2001:db8:1::/48", Some(&a(2)));
+        assert_eq!(failed(&c.run(1)), vec!["judge.sessions"]);
+        assert_eq!(failed(&c.run(2)), Vec::<&str>::new(), "{:#?}", c.run(2));
+        // A new session that forgets a route: the wire end state shows it.
+        let mut c = good();
+        c.msgs.push(Msg {
+            t: 30.0,
+            stream: 1,
+            from_speaker: true,
+            kind: Kind::Open,
+        });
+        c.send(30.1, 1, "198.18.0.1/32", Some(&a(1)));
+        let f = c.run(2);
+        assert!(!f["judge.wire.set.ipv6"].pass);
+    }
+
+    #[test]
+    fn an_export_policy_that_rejects_expects_nothing_held() {
+        let mut c = good();
+        c.ask(40.0, What::ExportPolicy { accept: false });
+        let r = c.run(1);
+        let f = failed(&r);
+        assert!(
+            f.contains(&"judge.rib.set.ipv4") && f.contains(&"judge.rib.set.ipv6"),
+            "{f:?}"
+        );
+        assert!(
+            f.contains(&"judge.latency.ipv4"),
+            "nothing was withdrawn: {f:?}"
+        );
+        c.send(40.5, 0, "198.18.0.1/32", None);
+        c.send(40.5, 0, "2001:db8:1::/48", None);
+        c.rib.values_mut().for_each(|r| r.routes.clear());
+        assert_eq!(failed(&c.run(1)), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn an_empty_family_passes_on_empty_views() {
+        let mut c = Case::new();
+        c.ask(
+            1.0,
+            What::Announce {
+                prefix: n("2001:db8:1::/48"),
+                attrs: a(1),
+            },
+        );
+        c.send(1.1, 0, "2001:db8:1::/48", Some(&a(1)));
+        c.hold("2001:db8:1::/48", &a(1));
+        assert_eq!(failed(&c.run(1)), Vec::<&str>::new());
+        // ...and fails if the empty family gets a route.
+        c.hold("198.18.0.1/32", &a(1));
+        assert_eq!(failed(&c.run(1)), vec!["judge.rib.set.ipv4"]);
+    }
+
+    #[test]
+    fn a_table_that_was_not_read_fails_rather_than_passes() {
+        let mut c = good();
+        c.rib.remove(&Family::Ipv6);
+        let f = c.run(1);
+        assert!(!f["judge.rib.set.ipv6"].pass && !f["judge.rib.attrs.ipv6"].pass);
+    }
+}
