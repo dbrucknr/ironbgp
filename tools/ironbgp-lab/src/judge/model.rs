@@ -248,7 +248,7 @@ pub struct PeerRoute {
 ///   address of the interface that the speaker uses to establish the BGP
 ///   connection" (198.51.100.2); for IPv6, RFC 2545 §3 and RFC 4760 carry the
 ///   speaker's global address (`local_ipv6`, 2001:db8:100::2).
-/// - §5.1.5: "A BGP speaker MUST NOT include this attribute [LOCAL_PREF] in
+/// - §5.1.5: "A BGP speaker MUST NOT include this attribute \[LOCAL_PREF\] in
 ///   UPDATE messages it sends to external peers".
 /// - §5.1.4: MULTI_EXIT_DISC is not sent. RFC 4271 would allow a locally set
 ///   MED to go to an external peer, but ironbgpd strips every MED toward
