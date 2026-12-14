@@ -505,3 +505,26 @@ spawns? Capture it where it is activated and pass it on if the code reads it
 elsewhere. Is every counter the test waits on measured from a baseline taken
 just before the step it is about? Does each negative control assert the
 failure it expects?
+
+## 23. A documentation address can be on this host
+
+**The rule.** If a test needs an address the host can't bind, or can't
+reach, it must find one and confirm the property, not assume it. Try the bind
+the code under test will make, and keep an address only if that bind is
+refused as "not available". If no candidate qualifies, the test fails loudly
+and names the reason, so it can never pass against an address the daemon
+could have bound.
+
+**What happened.** `a_management_address_that_cannot_be_bound_fails_startup`
+configured 198.51.100.1, because TEST-NET-2 (RFC 5737) "is assigned to no
+interface". On a shared development host, a container bridge for a lab
+network took 198.51.100.1/24. The daemon then bound the address, and the test
+failed every run on that host while CI stayed green. The test now takes the
+first address in the RFC 5737 ranges that the host refuses to bind. A test
+shows that the address it finds can't be bound. A control shows that the
+search panics when every candidate can be bound.
+
+**Check.** Does the test rely on a property of the host: an address that is
+free or absent, a port that is closed, a route that is missing, a file that
+doesn't exist? Does it confirm that property before relying on it, and does it
+fail loudly, rather than skip or pass, when the property doesn't hold?

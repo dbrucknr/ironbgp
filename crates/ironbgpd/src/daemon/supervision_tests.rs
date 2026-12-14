@@ -770,13 +770,65 @@ async fn a_management_port_that_cannot_be_bound_fails_startup() {
     assert_startup_failure(daemon, Startup::ManagementServer).await;
 }
 
+/// An address this host cannot bind, found by trying: the documentation
+/// ranges (RFC 5737) are on no interface by convention only, and a local
+/// network (a lab's container bridge, say) may hold one. An address that
+/// binds is skipped; one refused for any other reason than "not available"
+/// is not evidence and is skipped too. Panics if every candidate binds, so
+/// the test cannot pass against an address the daemon could have bound.
+fn unbindable_address() -> std::net::Ipv4Addr {
+    let candidates = [[192, 0, 2], [198, 51, 100], [203, 0, 113]]
+        .into_iter()
+        .flat_map(|[a, b, c]| (1..=254).map(move |d| std::net::Ipv4Addr::new(a, b, c, d)));
+    first_unbindable(candidates)
+}
+
+/// The first of `candidates` this host refuses to bind as not available.
+fn first_unbindable(
+    candidates: impl IntoIterator<Item = std::net::Ipv4Addr>,
+) -> std::net::Ipv4Addr {
+    use std::net::{SocketAddr, TcpListener};
+    for address in candidates {
+        match TcpListener::bind(SocketAddr::from((address, 0))) {
+            Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable => return address,
+            _ => {}
+        }
+    }
+    panic!(
+        "every candidate address can be bound on this host (non-local binding \
+         allowed?): no address to test an unbindable management address with"
+    );
+}
+
+/// The address found cannot be bound, by the same call the daemon's bind
+/// check makes.
+#[test]
+fn the_address_found_cannot_be_bound() {
+    let address = unbindable_address();
+    assert!(
+        std::net::TcpListener::bind((address, 0)).is_err(),
+        "{address}"
+    );
+}
+
+/// Negative control: given only addresses this host holds, the search
+/// fails loudly instead of returning one the daemon could bind.
+#[test]
+#[should_panic(expected = "every candidate address can be bound")]
+fn the_search_fails_when_every_candidate_binds() {
+    first_unbindable([
+        std::net::Ipv4Addr::LOCALHOST,
+        std::net::Ipv4Addr::new(127, 0, 0, 2),
+    ]);
+}
+
 /// The bind check follows the configured address, not only the port.
 #[tokio::test]
 async fn a_management_address_that_cannot_be_bound_fails_startup() {
-    // TEST-NET-2 (RFC 5737) is assigned to no interface.
+    let address = unbindable_address();
     let daemon = start(config_with(
         &ports(),
-        r#"management = { address = "198.51.100.1", allow_insecure = true }"#,
+        &format!(r#"management = {{ address = "{address}", allow_insecure = true }}"#),
     ));
     assert_startup_failure(daemon, Startup::ManagementServer).await;
 }
