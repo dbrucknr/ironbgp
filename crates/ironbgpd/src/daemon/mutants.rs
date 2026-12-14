@@ -242,6 +242,10 @@ pub(crate) enum Mutant {
     /// §9.2), and a withdrawal whenever the peer may have held the prefix,
     /// even one it was never sent.
     OwedIgnoresPeer,
+    /// Each route of an `OriginateRoutes` batch is stamped with the time it
+    /// was parsed, as before the fix for #571's flake: a batch that crosses a
+    /// second boundary carries two times.
+    OriginationStampedPerRoute,
 }
 
 thread_local! {

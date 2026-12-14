@@ -5720,6 +5720,10 @@ RFC 8212 changes §9.1.3 (above); none changes §3.2 or §9.2's resend and MRAI 
   reference counts, and an entry in the interning table, about 150 bytes a route against
   129. Exported tables are rarely like that: routes from one UPDATE share their
   attributes and arrive in the same second.
+- A set keeps `received_at`, so routes alike in every attribute but received in different
+  seconds keep different sets. An `OriginateRoutes` batch is stamped once, with the time
+  it is handled, so that one batch keeps one set however long it takes to parse (#571's
+  flake: a 10,000-route batch parsed across a second boundary held two).
 - `insert` hashes the set once and looks it up; `get` copies the set's fields. Both are
   constant time. Measured at 2.9M originated routes and one FRR peer (#506): steady RSS
   1,126 → 834 MiB, the Adj-RIB-Out 356 → 68 MiB in a heap profile, a second peer 380 →
