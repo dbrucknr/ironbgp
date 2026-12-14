@@ -357,6 +357,18 @@ fn wait_until(e: &Exporter, name: &str, ok: impl Fn(f64) -> bool) {
     }
 }
 
+/// Replaces the file at `path` with `text` whole, by rename, as `write_logs`
+/// does: the exporter reads `marks.log` by polling, and `std::fs::write`
+/// truncates before it writes. A poll between the two reads an empty file,
+/// which is a valid `marks.log` (no marks were made): the run is judged with
+/// none of the marks the test wrote, and `marks.log` is not read again for
+/// that run (see `a_marks_log_read_half_written_is_replayed_without_its_marks`).
+fn replace(path: &Path, text: &str) {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, text).unwrap();
+    std::fs::rename(&tmp, path).unwrap();
+}
+
 /// marks.log holding a block and an unblock of the run in `dir`.
 fn marks_of_run(dir: &Path) -> String {
     let sent = std::fs::read_to_string(dir.join("sent.log")).unwrap();
@@ -401,19 +413,21 @@ fn an_unreadable_marks_log_stops_the_run_until_it_reads() {
     let marks = dir.join("marks.log");
     std::fs::write(&marks, marks_of_run(&dir)).unwrap();
     std::fs::set_permissions(&marks, std::fs::Permissions::from_mode(0o000)).unwrap();
-    // As root, mode 000 does not stop a read: a directory in its place does.
+    // As root, mode 000 does not stop a read: a link to a directory in its
+    // place does. It is replaced by rename, so marks.log is never missing (a
+    // missing marks.log is a valid one with no marks; see `replace`).
     let as_root = std::fs::read(&marks).is_ok();
     if as_root {
         eprintln!("running as root: chmod 000 cannot make marks.log unreadable; using a directory");
         std::fs::set_permissions(&marks, std::fs::Permissions::from_mode(0o644)).unwrap();
         std::fs::rename(&marks, dir.join("marks.keep")).unwrap();
-        std::fs::create_dir(&marks).unwrap();
+        std::fs::create_dir(dir.join("marks.dir")).unwrap();
+        std::os::unix::fs::symlink(dir.join("marks.dir"), &marks).unwrap();
     }
     let e = start(&dir);
     assert_not_judged(&e, "marks.log");
     // Access restored: the marks are replayed and judged, with no restart.
     if as_root {
-        std::fs::remove_dir(&marks).unwrap();
         std::fs::rename(dir.join("marks.keep"), &marks).unwrap();
     } else {
         std::fs::set_permissions(&marks, std::fs::Permissions::from_mode(0o644)).unwrap();
@@ -429,17 +443,43 @@ fn a_marks_log_that_cannot_be_replayed_stops_the_run_until_it_can() {
     let dir = scratch("marks-bad");
     write_run(&dir, 1000.0, 100);
     let marks = dir.join("marks.log");
-    std::fs::write(&marks, "not a mark\n").unwrap();
+    replace(&marks, "not a mark\n");
     let e = start(&dir);
     assert_not_judged(&e, "marks line 1");
     // A mark of this run for a destination that is not a target (the pairs
     // changed): replaying it would judge other marks than were accepted.
     let good = marks_of_run(&dir);
-    std::fs::write(&marks, good.replace(TARGET, "198.51.100.1")).unwrap();
+    replace(&marks, &good.replace(TARGET, "198.51.100.1"));
     assert_eq!(cycles_until(&e, "cannot be replayed").0, 503);
-    std::fs::write(&marks, good).unwrap();
+    replace(&marks, &good);
     wait_for(&e, "ironbgp_lab_probe_ready", 1.0);
     assert_judged(&e, &dir, 1000.0, &[1000.6, 1000.8]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Negative control for [`replace`]: the race the test above lost on CI
+/// (run 49377869772), made certain. `marks.log` is truncated, as
+/// `std::fs::write` does first, and the exporter is let poll before the
+/// marks are written (it replays the empty file: `ready` goes to 1). The
+/// marks written after are never replayed into the run, so `/cycles` holds
+/// none: the `left: []` that run saw.
+#[test]
+fn a_marks_log_read_half_written_is_replayed_without_its_marks() {
+    let dir = scratch("marks-torn");
+    write_run(&dir, 1000.0, 100);
+    let marks = dir.join("marks.log");
+    replace(&marks, "not a mark\n");
+    let e = start(&dir);
+    assert_not_judged(&e, "marks line 1");
+    // `std::fs::write`'s two steps, with a poll between them.
+    std::fs::File::create(&marks).unwrap();
+    wait_for(&e, "ironbgp_lab_probe_ready", 1.0);
+    std::fs::write(&marks, marks_of_run(&dir)).unwrap();
+    write_run(&dir, 1000.0, 600);
+    wait_for(&e, "ironbgp_lab_probe_received_total", 1200.0);
+    wait_for(&e, "ironbgp_lab_probe_pending", 0.0);
+    let (_, cycles) = http(&e, "GET /cycles HTTP/1.1\r\n\r\n");
+    assert_eq!(cycles.trim(), "[]", "the marks written late were replayed");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
