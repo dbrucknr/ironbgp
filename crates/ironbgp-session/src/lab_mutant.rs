@@ -33,12 +33,13 @@ pub fn every() -> Option<u64> {
             .ok()
             .filter(|s| !s.is_empty())?;
         let n = parse(&spec);
-        match n {
-            Some(n) => tracing::warn!(
+        if let Some(n) = n {
+            tracing::warn!(
                 every = n,
                 "LAB MUTANT ACTIVE: every {n}th UPDATE is sent twice (negative control only)"
-            ),
-            None => tracing::warn!(spec, "IRONBGP_LAB_MUTANT not understood; no mutant active"),
+            );
+        } else {
+            tracing::warn!(spec, "IRONBGP_LAB_MUTANT not understood; no mutant active");
         }
         n
     })
