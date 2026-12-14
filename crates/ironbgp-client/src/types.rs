@@ -558,7 +558,8 @@ pub struct AddPeerParams {
     pub originated_next_hop_v6: OriginatedNextHop,
     /// RFC 4271 §9.2.1.1 MinRouteAdvertisementInterval toward this peer, in
     /// seconds (0–600; `0` turns it off). `None` leaves the daemon's default:
-    /// 30 s toward an eBGP peer, none toward iBGP.
+    /// none, toward any peer (from ironbgpd's ADR-091; earlier daemons hold
+    /// changes toward eBGP for 30 s and cannot be configured).
     #[cfg_attr(feature = "serde", serde(default))]
     pub advertisement_interval: Option<u16>,
 }

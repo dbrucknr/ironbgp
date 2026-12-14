@@ -261,7 +261,7 @@ async fn each_dependent_request(features: impl Fn() -> Option<Features>) -> Vec<
     }
 
     // Any interval, 0 included: an older daemon would ignore it and keep its
-    // default (30 s toward eBGP).
+    // fixed 30 s toward eBGP.
     for interval in [0, 30] {
         let (mut client, received) = daemon(features()).await;
         let mut params = peer(REWRITE, REWRITE);

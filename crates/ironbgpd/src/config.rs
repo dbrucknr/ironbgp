@@ -1307,18 +1307,16 @@ pub struct PeerConfig {
     /// announcement and a withdrawal are never held (see the operator guide,
     /// "Re-advertisement and MRAI").
     ///
-    /// When omitted: 30 s toward an eBGP peer (RFC 4271 §10's suggested
-    /// value) and 0 toward an iBGP peer or a confederation member (§9.2.1.1
-    /// option (b)). `0` turns it off. At most 600 (the range FRR accepts).
-    ///
-    /// For API-driven origination, where a changed route must reach the router
-    /// within seconds, set `0` (ADR-091).
+    /// When omitted, or `0`: none, toward every peer, as in FRR (ADR-091).
+    /// RFC 4271 §10 suggests 30 s toward eBGP and 5 s toward iBGP; set one
+    /// to damp changes toward a peer. `30` is the default before ADR-091. At
+    /// most 600 (the range FRR accepts).
     ///
     /// ```toml
     /// [[peers]]
     /// address                = "198.51.100.1"
     /// remote_as              = 64496
-    /// advertisement_interval = 0
+    /// advertisement_interval = 30
     /// ```
     #[serde(default)]
     pub advertisement_interval: Option<u16>,

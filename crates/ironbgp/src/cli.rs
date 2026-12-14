@@ -206,8 +206,8 @@ pub enum PeerCommands {
         /// (0–600): a changed route is sent no sooner than this after the
         /// last announcement of its prefix to this peer. `0` turns it off.
         ///
-        /// Omit for the default: 30 toward an eBGP peer, 0 toward iBGP. For
-        /// API-driven origination, use 0.
+        /// Omit for the default: none, toward any peer. RFC 4271 suggests 30
+        /// toward eBGP.
         #[arg(long, value_name = "SECONDS")]
         advertisement_interval: Option<u16>,
     },

@@ -30,8 +30,8 @@
 // - a replacement inside the interval goes at its end, no earlier (MUST) and
 //   no later ("SHALL be advertised at the end");
 // - a peer's own `advertisement_interval` decides the interval; 0 holds
-//   nothing; unset is 30 s toward eBGP and nothing toward iBGP (§9.2.1.1
-//   option (b));
+//   nothing; unset holds nothing toward any peer (the owner's decision,
+//   ADR-091: §10's values are suggestions, and FRR's default is 0);
 // - a first announcement has no earlier UPDATE to be separated from;
 // - withdrawals, and an announcement after a withdrawal, are not held: the
 //   recorded deviation of `crates/ironbgpd/RFC.md` §9.2.1.1 (RFC 1771
@@ -66,21 +66,25 @@ use crate::proto::{
 
 const LOCAL_AS: u32 = 64496;
 
-/// eBGP, no setting: RFC 4271 §10's suggested 30 s.
+/// eBGP, no setting: none (ADR-091).
 const EBGP_DEFAULT: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
-/// eBGP, `advertisement_interval = 0`: the origination profile's setting.
+/// eBGP, `advertisement_interval = 0`, written out.
 const EBGP_OFF: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3));
+/// eBGP, `advertisement_interval = 30`: RFC 4271 §10's suggested value, the
+/// default before ADR-091's decision and the way to get it back.
+const EBGP_THIRTY: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 7));
 /// eBGP, `advertisement_interval = 5`.
 const EBGP_FIVE: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 4));
-/// iBGP, no setting: none (§9.2.1.1 option (b)).
+/// iBGP, no setting: none (ADR-091; also §9.2.1.1 option (b)).
 const IBGP_DEFAULT: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5));
 /// iBGP, `advertisement_interval = 10`: the setting applies to iBGP too.
 const IBGP_TEN: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 6));
 
 /// Each peer, its type, AS and the interval §9.2.1.1 and ADR-091 give it.
-const PEERS: [(IpAddr, PeerType, u32, Option<u16>, Duration); 5] = [
-    (EBGP_DEFAULT, PeerType::External, 64497, None, secs(30)),
+const PEERS: [(IpAddr, PeerType, u32, Option<u16>, Duration); 6] = [
+    (EBGP_DEFAULT, PeerType::External, 64497, None, secs(0)),
     (EBGP_OFF, PeerType::External, 64498, Some(0), secs(0)),
+    (EBGP_THIRTY, PeerType::External, 64500, Some(30), secs(30)),
     (EBGP_FIVE, PeerType::External, 64499, Some(5), secs(5)),
     (IBGP_DEFAULT, PeerType::Internal, LOCAL_AS, None, secs(0)),
     (IBGP_TEN, PeerType::Internal, LOCAL_AS, Some(10), secs(10)),
@@ -429,15 +433,19 @@ async fn a_new_prefix_is_sent_at_once() {
 // runtime is current-thread, so the event loop and the gRPC handlers run on
 // it) and asserts the failure it must cause, on the peer it must cause it.
 
-/// The setting ignored: the eBGP peer set to 0 waits the default 30 s, and
-/// the one set to 5 waits 30 s too.
+/// The setting ignored: every peer gets the default, none, so the peers set
+/// to 30, 5 and 10 s are sent each change at once; the peers with none are
+/// not affected.
 #[tokio::test(start_paused = true)]
 async fn control_the_setting_ignored_is_caught() {
     let _on = mutants::activate(Mutant::MraiIntervalIgnored);
     let why = changed_attributes().await.expect_err("caught");
-    assert!(why.contains(&format!("{EBGP_OFF}: sent")), "{why}");
-    assert!(why.contains(&format!("{EBGP_FIVE}: Announce")), "{why}");
-    assert!(why.contains("expected at 5s"), "{why}");
+    for peer in [EBGP_THIRTY, EBGP_FIVE, IBGP_TEN] {
+        assert!(why.contains(&format!("{peer}: sent")), "{peer}: {why}");
+    }
+    for peer in [EBGP_DEFAULT, EBGP_OFF, IBGP_DEFAULT] {
+        assert!(!why.contains(&format!("{peer}:")), "{peer}: {why}");
+    }
 }
 
 /// The 15 s tick put back. Ticks fall at 15 s, 30 s and 45 s from the loop's
@@ -447,7 +455,7 @@ async fn control_the_setting_ignored_is_caught() {
 async fn control_the_release_tick_is_caught() {
     let _on = mutants::activate(Mutant::MraiReleasedOnTick);
     let why = changed_attributes().await.expect_err("caught");
-    for (peer, due) in [(EBGP_DEFAULT, 30), (EBGP_FIVE, 5), (IBGP_TEN, 10)] {
+    for (peer, due) in [(EBGP_THIRTY, 30), (EBGP_FIVE, 5), (IBGP_TEN, 10)] {
         let late = if due == 30 { 44 } else { 14 };
         let line = format!(
             "{peer}: Announce({}) reached the session at {late}s, expected at {due}s",
@@ -479,10 +487,10 @@ async fn control_an_unwoken_loop_is_caught() {
 async fn control_held_withdrawals_are_caught() {
     let _on = mutants::activate(Mutant::MraiHoldsWithdrawals);
     let why = withdrawal_inside_the_interval().await.expect_err("caught");
-    for peer in [EBGP_DEFAULT, EBGP_FIVE, IBGP_TEN] {
+    for peer in [EBGP_THIRTY, EBGP_FIVE, IBGP_TEN] {
         assert!(why.contains(&format!("{peer}: Withdraw")), "{peer}: {why}");
     }
-    for peer in [EBGP_OFF, IBGP_DEFAULT] {
+    for peer in [EBGP_DEFAULT, EBGP_OFF, IBGP_DEFAULT] {
         assert!(!why.contains(&format!("{peer}:")), "{peer}: {why}");
     }
 }
@@ -546,16 +554,14 @@ async fn each_held_destination_is_counted_with_its_wait() {
     }
 }
 
-/// With the setting ignored, the peer set to 0 shows a 29 s hold: the
-/// signal moves with the defect.
+/// With the setting ignored, the peer set to 30 s holds nothing and has no
+/// series: the signal moves with the defect.
 #[tokio::test(start_paused = true)]
 async fn control_the_setting_ignored_moves_the_hold_signals() {
     let _on = mutants::activate(Mutant::MraiIntervalIgnored);
     let signals = hold_signals().await;
-    let (held, waits) = signals.get(&EBGP_OFF).cloned().unwrap_or_default();
-    assert_eq!(held, Some(1));
-    assert_eq!(waits.len(), 1, "{waits:?}");
-    assert!((waits[0] - 29.0).abs() < SLACK.as_secs_f64(), "{waits:?}");
+    let (held, waits) = signals.get(&EBGP_THIRTY).cloned().unwrap_or_default();
+    assert_eq!((held, waits.as_slice()), (None, &[][..]));
 }
 
 // ── A cancelled hold ──────────────────────────────────────────────────────
@@ -608,8 +614,9 @@ fn a_cancelled_hold_releases_nothing_and_the_loop_sleeps_again() {
 /// at the same address without one gets the default, not the setting of the
 /// peer it replaces.
 ///
-/// Expected: set to 0, a change 1 s after the first announcement is sent at
-/// once (two announcements by 1 s); unset (eBGP), it is held for 30 s (one).
+/// Expected: set to 30, a change 1 s after the first announcement is held
+/// (one announcement by 1 s); unset, none, so it is sent at once (two); set
+/// to 30 again, held (one).
 #[tokio::test(start_paused = true)]
 async fn a_peer_added_at_run_time_gets_its_own_setting() {
     const ADDED: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9));
@@ -622,7 +629,11 @@ async fn a_peer_added_at_run_time_gets_its_own_setting() {
         t0: Instant::now(),
         _events: tokio::sync::mpsc::channel(1).0,
     };
-    for (setting, expected) in [("advertisement_interval = 0\n", 2), ("", 1)] {
+    for (setting, expected) in [
+        ("advertisement_interval = 30\n", 1),
+        ("", 2),
+        ("advertisement_interval = 30\n", 1),
+    ] {
         let peer: crate::config::PeerConfig = toml::from_str(&format!(
             "address = \"{ADDED}\"\nremote_as = 64500\n\
              import_default = \"accept\"\nexport_default = \"accept\"\n{setting}"

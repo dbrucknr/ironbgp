@@ -539,14 +539,11 @@ impl DaemonState {
             let loc_rib = &self.rib.loc_rib;
             let next_hop_treatment = self.rib.next_hop_treatment_v4(&peer_ip);
             // RFC 4271 §9.2.1.1: MRAI is applied per destination, with the
-            // peer's interval (by default only toward eBGP peers: option (b)
-            // of the iBGP SHOULD). The gate wraps the Adj-RIB-Out diff so a
+            // peer's interval (none unless the peer sets one, ADR-091). The gate wraps the Adj-RIB-Out diff so a
             // held-back announcement is rolled back out of the Adj-RIB-Out
             // (see `MraiTracker::gate`).
-            let interval = mrai::effective_interval(
-                self.advertisement_intervals.get(&peer_ip).copied(),
-                peer_type,
-            );
+            let interval =
+                mrai::effective_interval(self.advertisement_intervals.get(&peer_ip).copied());
             let held_before = self.mrai.held();
             let mut mrai = (!interval.is_zero()).then_some(&mut self.mrai);
             let now = MraiInstant::now();
@@ -620,7 +617,15 @@ impl DaemonState {
         }
     }
 
-    /// Returns `true` if any eBGP peer has destinations held back by MRAI, in
+    /// Sets `peer`'s `advertisement_interval`, as its configuration would:
+    /// for tests of the rate-limited path, which since ADR-091's decision no
+    /// peer takes by default.
+    #[cfg(test)]
+    pub(crate) fn set_advertisement_interval(&mut self, peer: IpAddr, secs: u16) {
+        self.advertisement_intervals.insert(peer, secs);
+    }
+
+    /// Returns `true` if any peer has destinations held back by MRAI, in
     /// either address family.
     #[cfg(test)]
     pub(crate) fn has_mrai_pending(&self) -> bool {
@@ -702,10 +707,8 @@ impl DaemonState {
             // RFC 4271 §9.2.1.1 is per destination, not per address family,
             // and RFC 4760 does not exempt MP_REACH_NLRI: same gate, and the
             // same interval, as `propagate_to_all_peers`.
-            let interval = mrai::effective_interval(
-                self.advertisement_intervals.get(&peer_ip).copied(),
-                peer_type,
-            );
+            let interval =
+                mrai::effective_interval(self.advertisement_intervals.get(&peer_ip).copied());
             let held_before = self.mrai_v6.held();
             let mut mrai = (!interval.is_zero()).then_some(&mut self.mrai_v6);
             let now = MraiInstant::now();

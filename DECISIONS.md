@@ -6259,8 +6259,8 @@ existing non-validating outbound policies." RFC 8481 §5 (unchanged by RFC 9324)
 ## ADR-091 — MinRouteAdvertisementInterval is a per-peer setting, released when the interval ends
 
 **Date:** 2026-12-14
-**Status:** Accepted, except the default: kept at RFC 4271's suggested 30 s toward
-eBGP until the owner decides (see "Open: the default")
+**Status:** Accepted. The default, at first left open, was decided by the owner on
+2026-12-14: none toward every peer (decision 3)
 
 ### Context
 
@@ -6326,9 +6326,8 @@ provisional `block_latency` target of 5 s. The owner's direction for the issue:
    `FEATURE_PEER_ADVERTISEMENT_INTERVAL` so a client never sends it to a daemon that
    would ignore it), and `ironbgp peer add --advertisement-interval`. RFC 4271
    §9.2.1.1 sets the value "on a per BGP peer basis", and §10 allows it.
-   - Unset: 30 s toward an eBGP peer, 0 toward iBGP and confederation members
-     (§9.2.1.1 option (b)), as before.
-   - `0` turns it off: the peer keeps no per-destination stamps at all, which also
+   - Unset: none, toward every peer (decision 3).
+   - `0` turns it off, as unset does: the peer keeps no per-destination stamps at all, which also
      saves the memory of one stamp per advertised route.
    - It applies to any peer type: an iBGP peer may be given one.
    - 0 to 600: the range FRR accepts. A larger value is refused at `check`, at start
@@ -6346,13 +6345,29 @@ provisional `block_latency` target of 5 s. The owner's direction for the issue:
    the held route reaches the session queue at the end of the interval, "the last
    route selected SHALL be advertised at the end", rather than up to 15 s later.
    Stamps are read from tokio's clock, so the timing tests run in virtual time.
-3. **Recommended for API-driven origination: `advertisement_interval = 0`** on the
-   sessions to the receiving routers. Any positive value delays a changed block by
-   that much after the previous announcement of its prefix, and the profile's target
-   for a new block or a changed one is 5 s. The controller is the only source of
-   change, so the flapping that MRAI damps is a controller problem, which
-   `ROUTE_ORIGINATION_PROFILE.md` addresses where the controller is. It is what
-   FRR, GoBGP and BIRD do by default.
+3. **The default is none, toward eBGP and iBGP alike** (the owner's decision,
+   2026-12-14). The reasons:
+   - It is what FRR has done since 2015 (`12179ba3` lowered the eBGP default from 30
+     to 0; `1670355a` the iBGP one), and in effect what GoBGP (which applies no
+     MRAI) and BIRD (which does not implement it) do. The owner's direction for the
+     issue was to follow the RFCs or what other daemons do, and the daemons agree.
+   - RFC 4271 §10's 30 s and 5 s are "suggested default" values; §10 makes only the
+     HoldTimer's configurability a MUST, and §9.2.1.1 asks only that the interval,
+     when kept, be kept per destination. draft-ietf-idr-mrai-dep would have
+     deprecated the suggestion outright.
+   - It suits the API-driven origination profile without configuration: any
+     positive value delays a changed block by that much after the previous
+     announcement of its prefix, and the profile's target for a new block or a
+     changed one is 5 s. The controller is the only source of change, so the
+     flapping that MRAI damps is a controller problem, which
+     `ROUTE_ORIGINATION_PROFILE.md` addresses where the controller is.
+   - None toward iBGP is also §9.2.1.1's option (b), "SHOULD NOT apply to routes
+     sent to internal peers".
+
+   **A behaviour change for existing eBGP configurations:** a changed route is no
+   longer held for 30 s after the previous announcement of its prefix.
+   `advertisement_interval = 30` on a peer restores the earlier behaviour (now
+   released when the interval ends, not on the 15 s tick).
 4. **Recorded deviations, kept** (`crates/ironbgpd/RFC.md` §9.2.1.1):
    - Withdrawals are not held (RFC 1771's exemption; draft-ietf-idr-mrai-dep's MAY).
      Holding one keeps a path the controller has removed alive at the peer.
@@ -6367,36 +6382,32 @@ provisional `block_latency` target of 5 s. The owner's direction for the issue:
 5. **Recorded limitations, not fixed here** (`RFC_AUDIT.md` §9.2.1.1):
    - The stamp is taken when the outbound decision is made, not when the UPDATE is
      handed to the session. Behind a backlog (a full-table dump), two UPDATEs for a
-     destination can reach the wire less than the interval apart. With
-     `advertisement_interval = 0` there is no interval to keep.
+     destination can reach the wire less than the interval apart. With no interval
+     (the default) there is none to keep.
    - A released route is queued as an ordinary later change, not put ahead of a
      backlog as a single management change is (ADR-082), so it can wait behind a
-     large batch. With `advertisement_interval = 0` nothing is released.
+     large batch. With no interval nothing is released.
    - No jitter (#206).
 6. **Signals.** `ironbgpd_bgp_mrai_held_total{peer}` counts destinations held back
    (several changes inside one interval count once), and
    `ironbgpd_bgp_mrai_hold_seconds{peer}` how long each waited before release (buckets
    to 601 s, fine around 5 s and 30 s, so a hold past its interval shows).
 
-### Open: the default
+### Options considered for the default
 
-The sources disagree, and the owner's direction allows either:
-
-- **Keep 30 s toward eBGP** (this ADR): RFC 4271 §10's suggested value, and what the
-  daemon has always done. A deployment that wants fast changes sets 0.
-- **0 for every peer:** what FRR, GoBGP and BIRD do, and what draft-ietf-idr-mrai-dep
-  would have allowed by deprecating the suggestion; the RFC's 30 s is "suggested",
-  not required. An operator who wants damping sets a value.
-
-The default is not changed until the owner chooses. Changing it is one line
-(`mrai::effective_interval`) plus the documentation; the tests take each peer's
-interval from a table and do not assume it.
+- **Keep 30 s toward eBGP:** RFC 4271 §10's suggested value, and what the daemon
+  had always done, so nothing changes for an existing configuration. Not chosen:
+  every deployment that wants fast changes, the profile this project is built
+  for first among them, would have to know to set 0, and no other daemon read
+  here keeps the suggestion.
+- **0 for every peer** (chosen, decision 3).
 
 ### Consequences
 
-- The origination profile's sessions need `advertisement_interval = 0` set; a
-  deployment that forgets it keeps the 30 s hold toward eBGP. `ironbgpd_bgp_mrai_held_total`
-  shows it.
+- The origination profile needs no setting. A deployment that wants damping sets
+  `advertisement_interval` per peer; an eBGP configuration written for the earlier
+  30 s default must now set `advertisement_interval = 30` to keep it.
+  `ironbgpd_bgp_mrai_held_total` shows what any setting holds.
 - A 30 s hold now lasts 30 s, not up to 45 s; a peer's held routes are released
   together only if their intervals end together.
 - One more read of the state lock per event-loop iteration (the next release), as
@@ -6405,13 +6416,14 @@ interval from a table and do not assume it.
   file that uses the new key; `ironbgpd check` with the older binary names it.
 - Tests (`crates/ironbgpd/src/daemon/mrai_timing_tests.rs`, on a paused clock, with
   the event loop running and each session's queue stamped on receipt): a changed
-  route waits exactly its peer's interval (30 s default, 0, 5 s, iBGP default, iBGP
-  10 s) and carries the last route selected; a change late in an interval is
+  route waits exactly its peer's interval (eBGP unset, 0, 30 s and 5 s; iBGP unset
+  and 10 s) and carries the last route selected; a change late in an interval is
   released at its end; withdrawals, an announcement after a withdrawal, and a new
   prefix go at once; a cancelled hold releases nothing and the loop sleeps again; a
   peer added at run time gets its own setting; the hold signals count each held
   destination with its wait; and a property against an independent model of
   §9.2.1.1 and the deviations above, for any schedule of announcements and
-  withdrawals. Negative controls (`daemon::mutants`): the setting ignored, the 15 s
+  withdrawals. Negative controls (`daemon::mutants`): the setting ignored (every peer
+  then gets none, so the 30, 5 and 10 s peers are sent each change at once), the 15 s
   tick restored, withdrawals held, and the loop not woken for a management call's
   hold, each failing the check it must.

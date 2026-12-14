@@ -72,8 +72,8 @@ fn n6() -> Nlri<Ipv6Addr> {
     "2001:db8:1::/48".parse().unwrap()
 }
 
-/// Peers A and B established as eBGP and I as iBGP, IPv4 + IPv6 unicast;
-/// receivers drained.
+/// Peers A and B established as eBGP with `advertisement_interval = 30`, and
+/// I as iBGP with none, IPv4 + IPv6 unicast; receivers drained.
 fn established() -> (DaemonState, Receivers) {
     let (mut state, mut receivers) = make_state(
         LOCAL_AS,
@@ -84,6 +84,11 @@ fn established() -> (DaemonState, Receivers) {
         ],
     );
     std::sync::Arc::make_mut(&mut state.rib).local_ipv6 = Some("2001:db8::ff".parse().unwrap());
+    // The eBGP peers are rate-limited by RFC 4271 §10's suggested 30 s, set
+    // explicitly: no peer has an interval by default (ADR-091).
+    for ip in [PEER_A, PEER_B] {
+        state.set_advertisement_interval(IpAddr::V4(ip), 30);
+    }
     let caps = [
         Capability::MultiProtocol(AfiSafi::IPV4_UNICAST),
         Capability::MultiProtocol(AfiSafi::IPV6_UNICAST),
@@ -415,8 +420,9 @@ fn suppressed_replacement_then_withdrawal_sends_only_withdrawal_v4() {
 }
 
 /// §9.2.1.1 option (b): "the procedure describe in this section SHOULD NOT
-/// apply to routes sent to internal peers". An iBGP peer gets the replacement
-/// immediately while the eBGP peer B is held back.
+/// apply to routes sent to internal peers". An iBGP peer with no setting gets
+/// the replacement immediately while the eBGP peer B, set to 30 s, is held
+/// back.
 #[test]
 fn ibgp_peer_is_not_rate_limited_v4() {
     let (mut state, mut rx) = established();

@@ -233,7 +233,7 @@ pub(crate) enum Mutant {
     /// attribute set (counted-cost).
     OriginationNotInterned,
     /// A peer's `advertisement_interval` is ignored: every peer gets the
-    /// default for its type, 30 s toward eBGP, as before #512.
+    /// default, none, so a peer set to rate-limit is not.
     MraiIntervalIgnored,
     /// Held-back announcements are released on a 15 s tick, as before #512,
     /// not when their interval ends: a 30 s hold can last 45 s.

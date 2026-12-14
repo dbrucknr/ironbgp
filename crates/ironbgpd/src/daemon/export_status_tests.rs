@@ -667,6 +667,7 @@ fn the_session_queue_depth_is_what_the_peer_has_not_taken() {
 #[test]
 fn an_announcement_held_by_mrai_is_queued_there() {
     let (mut state, _) = daemon(64);
+    state.set_advertisement_interval(peer(), 30);
     let mut rx = establish(&mut state, 64);
     let mut wire = Wire::default();
     state.originate_route(route(7, 1));

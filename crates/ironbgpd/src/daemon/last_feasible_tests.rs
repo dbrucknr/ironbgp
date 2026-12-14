@@ -278,6 +278,8 @@ fn unresolvable_replacement_of_sole_best_withdraws_from_fib_and_peers_v6() {
 #[test]
 fn unresolvable_replacement_promotes_feasible_alternative_v4() {
     let (mut state, mut receivers) = established();
+    // B is rate-limited by 30 s, set: no peer is by default (ADR-091).
+    state.set_advertisement_interval(IpAddr::V4(PEER_B), 30);
     let fib = with_recording_fib(&mut state);
 
     state.on_route_update(IpAddr::V4(PEER_A), announce_v4(&[AS_A], RESOLVABLE_V4));
@@ -333,6 +335,8 @@ fn unresolvable_replacement_promotes_feasible_alternative_v4() {
 #[test]
 fn unresolvable_replacement_promotes_feasible_alternative_v6() {
     let (mut state, mut receivers) = established();
+    // B is rate-limited by 30 s, set: no peer is by default (ADR-091).
+    state.set_advertisement_interval(IpAddr::V4(PEER_B), 30);
     let fib = with_recording_fib(&mut state);
     let alt: Ipv6Addr = "2001:db8::4".parse().unwrap();
 

@@ -9,8 +9,8 @@ records every change to the daemon and its tools.
 
 - **`AddPeerParams` has a new public field, `advertisement_interval:
   Option<u16>`** (issue #512, ADR-091). A struct literal must add it;
-  `advertisement_interval: None` keeps the daemon's default (30 s toward eBGP,
-  none toward iBGP). With `serde`, the field defaults to `None` when absent.
+  `advertisement_interval: None` keeps the daemon's default (none toward any
+  peer from ironbgpd's ADR-091; a fixed 30 s toward eBGP before it). With `serde`, the field defaults to `None` when absent.
 
 ### Added
 

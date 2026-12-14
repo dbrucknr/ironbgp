@@ -9,7 +9,7 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use ironbgp_rib::AdjRibOut;
-use ironbgp_types::{IpAddress, Nlri, PeerType};
+use ironbgp_types::{IpAddress, Nlri};
 
 use crate::outbound::{DecisionKind, OutboundDecision};
 
@@ -20,7 +20,9 @@ use crate::outbound::{DecisionKind, OutboundDecision};
 pub(crate) type MraiInstant = tokio::time::Instant;
 
 /// RFC 4271 §10's suggested MinRouteAdvertisementIntervalTimer for an eBGP
-/// session: the interval an external peer gets when it sets none.
+/// session. Not a default (the default is none, ADR-091): the setting tests
+/// give a peer whose changes are to be held.
+#[cfg(test)]
 pub(crate) const MRAI: Duration = Duration::from_secs(30);
 
 /// The longest `advertisement_interval` a peer may set, in seconds. The range
@@ -28,21 +30,17 @@ pub(crate) const MRAI: Duration = Duration::from_secs(30);
 /// is far more likely a unit mistake (milliseconds for seconds) than a choice.
 pub(crate) const MAX_ADVERTISEMENT_INTERVAL_SECS: u16 = 600;
 
-/// The interval a peer gets: the one it set, else RFC 4271 §10's suggested
-/// 30 s toward an external peer and none toward any other.
-///
-/// None toward an internal peer is option (b) of §9.2.1.1, "the procedure
-/// [...] SHOULD NOT apply to routes sent to internal peers". A confederation
-/// member is internal for this purpose, as it is for best-path preference.
-pub(crate) fn effective_interval(configured: Option<u16>, peer_type: PeerType) -> Duration {
+/// The interval a peer gets: the one it set, else none, toward every peer
+/// (the owner's decision of 2026-12-14, ADR-091: FRR's default since 2015,
+/// and in effect GoBGP's and BIRD's; RFC 4271 §10's 30 s and 5 s are only
+/// suggested values). None toward an internal peer is also option (b) of
+/// §9.2.1.1, "the procedure [...] SHOULD NOT apply to routes sent to
+/// internal peers".
+pub(crate) fn effective_interval(configured: Option<u16>) -> Duration {
     #[cfg(test)]
     let configured =
         configured.filter(|_| !super::mutants::active(super::mutants::Mutant::MraiIntervalIgnored));
-    match configured {
-        Some(secs) => Duration::from_secs(u64::from(secs)),
-        None if peer_type == PeerType::External => MRAI,
-        None => Duration::ZERO,
-    }
+    configured.map_or(Duration::ZERO, |secs| Duration::from_secs(u64::from(secs)))
 }
 
 /// RFC 4271 §9.2.1.1 MinRouteAdvertisementIntervalTimer state for one address
@@ -249,7 +247,7 @@ impl<A: IpAddress> MraiTracker<A> {
                 continue;
             };
             let last_sent = self.last_sent.get(&peer);
-            let interval = self.intervals.get(&peer).copied().unwrap_or(MRAI);
+            let interval = self.intervals.get(&peer).copied().unwrap_or_default();
             for nlri in nlris {
                 #[cfg(test)]
                 {
@@ -329,6 +327,9 @@ impl<A: IpAddress> MraiTracker<A> {
         let now = MraiInstant::now();
         self.pending.entry(peer).or_default().insert(nlri, now);
         self.releases.entry((now, peer)).or_default().push(nlri);
+        // As a peer set to RFC 4271 §10's suggested 30 s, unless the test
+        // gated it with another.
+        self.intervals.entry(peer).or_insert(MRAI);
     }
 
     /// Sets the last-sent stamp of `nlri` for `peer`.

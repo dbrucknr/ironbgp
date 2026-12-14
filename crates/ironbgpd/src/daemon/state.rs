@@ -191,7 +191,7 @@ pub(crate) struct DaemonState {
     /// has the default.
     pub(super) stale_route_times: HashMap<IpAddr, StaleRouteTime>,
     /// Each peer's configured `advertisement_interval`, in seconds (RFC 4271
-    /// §9.2.1.1). A peer with no entry has the default for its type
+    /// §9.2.1.1). A peer with no entry has none
     /// ([`effective_interval`](super::mrai::effective_interval)).
     pub(super) advertisement_intervals: HashMap<IpAddr, u16>,
     /// RFC 4724 §4.2 GR state: active windows, stale-NLRI snapshots, peer families.
