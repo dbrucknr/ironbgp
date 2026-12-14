@@ -739,7 +739,7 @@ async fn the_daemon_hands_its_drains_to_every_session_it_spawns() {
         graceful_restart_time: 120,
         configured_restarting: false,
         startup_instant: std::time::Instant::now(),
-        first_open_forwarding: ForwardingState::Preserved,
+        first_open_forwarding: ForwardingState::Preserved.into(),
         confederation_id: None,
         md5_enforcement: Default::default(),
     };
@@ -771,7 +771,12 @@ async fn the_daemon_hands_its_drains_to_every_session_it_spawns() {
         stale_route_time: Default::default(),
         blackhole_authorized_prefixes: None,
     };
-    let (config, _) = peer_session(&peer, &spawn, SessionHistory::NeverEstablished);
+    let (config, _) = peer_session(
+        &peer,
+        &spawn,
+        SessionHistory::NeverEstablished,
+        crate::daemon::gr_local::Replay::NotCompletedBeforeSessions,
+    );
 
     let own_drains = CloseDrains::new();
     let mut own_config = config.clone();

@@ -116,6 +116,9 @@ struct Peer {
     walked: Vec<Nlri<Ipv4Addr>>,
     /// UPDATEs that carried a later change.
     change_updates: usize,
+    /// Every UPDATE but End-of-RIB: its withdrawn prefixes and its announced
+    /// ones, in the order received.
+    updates: Pumped,
     end_of_ribs: usize,
     /// Base prefixes announced before End-of-RIB.
     initial: BTreeSet<Nlri<Ipv4Addr>>,
@@ -164,6 +167,8 @@ impl Peer {
         for p in update.withdrawn.iter().chain(&update.announced) {
             assert!(seen.insert(*p), "{p} twice in one UPDATE");
         }
+        self.updates
+            .push((update.withdrawn.clone(), update.announced.clone()));
         for p in &update.withdrawn {
             self.table.remove(p);
         }
@@ -185,8 +190,8 @@ impl Peer {
         let attributes_len = usize::from(u16::from_be_bytes([wire[at], wire[at + 1]]));
         // The base table's attributes, before End-of-RIB: the walk's. A
         // change has attributes of its own.
+        self.attributes_len.get_or_insert(attributes_len);
         if med == BASE_MED && self.end_of_ribs == 0 {
-            self.attributes_len.get_or_insert(attributes_len);
             self.walk_updates.push(update.announced.len());
             self.walked.extend(&update.announced);
         } else {
@@ -203,13 +208,15 @@ impl Peer {
 
 /// Reads everything the session's queue holds, then gives the pump the turns
 /// it asked for, as the event loop would; `between(state, round)` runs after
-/// each read. Until the session has nothing left to send.
+/// each read. Until the session has nothing left to send; returns the
+/// number of turns given.
 fn run(
     state: &mut DaemonState,
     rx: &mut mpsc::Receiver<UpdateMessage>,
     peer: &mut Peer,
     mut between: impl FnMut(&mut DaemonState, usize),
-) {
+) -> usize {
+    let mut turns = 0;
     for round in 0.. {
         assert!(round < 100_000, "the session never finished");
         while let Ok(update) = rx.try_recv() {
@@ -227,12 +234,14 @@ fn run(
             while let Ok(update) = rx.try_recv() {
                 peer.receive(&update);
             }
-            return;
+            return turns;
         }
         for request in requests {
+            turns += 1;
             state.on_room(request.peer, request.generation);
         }
     }
+    unreachable!("the loop returns or panics")
 }
 
 /// The fewest announcing UPDATEs `n` prefixes of one attribute set can take,
@@ -581,4 +590,297 @@ fn the_delivery_check_fails_when_held_back_prefixes_are_lost() {
         failed,
         "the delivery check passed with held-back prefixes lost"
     );
+}
+
+// ── Counted cost: UPDATEs per change ─────────────────────────────────────
+//
+// These count UPDATE messages, not time, so they are deterministic and cheap
+// enough for every PR (TESTING_LESSONS.md entries 5 and 13). Each bound is
+// derived from the RFC's wire format and the ADRs, not from today's counts.
+
+/// An established session with `table` sent and End-of-RIB received, the
+/// pump bounded by its prefix count only (no time bound: the run is the same
+/// on any machine).
+fn idle_session(
+    table: &BTreeMap<Nlri<Ipv4Addr>, u32>,
+) -> (DaemonState, mpsc::Receiver<UpdateMessage>, Peer) {
+    let limits = HoldLimits {
+        time: Duration::from_secs(3600),
+        ..HoldLimits::DAEMON
+    };
+    let (mut state, mut rx) = session(table, limits, false);
+    let mut peer = Peer::new(MAX_LEN);
+    run(&mut state, &mut rx, &mut peer, |_, _| {});
+    assert_eq!(
+        peer.end_of_ribs, 1,
+        "precondition: the initial update ended"
+    );
+    assert_eq!(&peer.table, table, "precondition: the peer holds the table");
+    (state, rx, peer)
+}
+
+/// UPDATEs: each one's withdrawn and announced prefixes.
+type Pumped = Vec<(Vec<Nlri<Ipv4Addr>>, Vec<Nlri<Ipv4Addr>>)>;
+
+/// Reads what the pump that the caller's change already ran sent (a
+/// management change pumps at once: `DaemonState::flush_pending`), then
+/// gives the pump each turn it asks for, as the event loop would, reading
+/// what each sent before the next. Returns the UPDATEs of each pump.
+fn per_pump(
+    state: &mut DaemonState,
+    rx: &mut mpsc::Receiver<UpdateMessage>,
+    peer: &mut Peer,
+) -> Vec<Pumped> {
+    let mut pumps = Vec::new();
+    for turn in 0.. {
+        assert!(turn < 100_000, "the session never finished");
+        let before = peer.updates.len();
+        while let Ok(update) = rx.try_recv() {
+            peer.receive(&update);
+        }
+        pumps.push(peer.updates[before..].to_vec());
+        let requests = state.room.take();
+        if requests.is_empty() {
+            assert!(
+                !state.has_outbound_work(),
+                "work left with no turn asked for"
+            );
+            break;
+        }
+        assert_eq!(requests.len(), 1, "one session, one turn at a time");
+        for request in requests {
+            state.on_room(request.peer, request.generation);
+        }
+    }
+    pumps
+}
+
+/// Later changes: `k` new /32s of one attribute set, originated as a
+/// management batch applies them, a run of `run_len` entries a hold of the
+/// state lock (`grpc_batch::apply_in_holds`), each run pumped as it is
+/// applied. Returns the peer and the UPDATEs of every pump.
+fn later_batch(k: u32, run_len: usize) -> (Peer, Vec<Pumped>) {
+    let (mut state, mut rx, mut peer) = idle_session(&BTreeMap::new());
+    let prefixes: Vec<_> = (0..k).map(change_prefix).collect();
+    let mut pumps = Vec::new();
+    for run in prefixes.chunks(run_len) {
+        state.originate_routes(run.iter().map(|&p| route(p, 100)).collect());
+        pumps.extend(per_pump(&mut state, &mut rx, &mut peer));
+    }
+    (peer, pumps)
+}
+
+/// What is wrong with the UPDATEs of [`later_batch`], by the bounds below.
+///
+/// - **Per pump, the fewest UPDATEs.** RFC 4271 §4.3 lays an UPDATE out as
+///   23 octets of header and lengths, the path attributes, then 1 + 4
+///   octets per /32, within 4,096 octets (§4.1). Everything here has one
+///   attribute set, so a pump that sends `n` prefixes needs
+///   [`fewest_updates`] of them (810 a message here), and every UPDATE but
+///   the pump's last is full. ADR-068 decision 4 lets a pump's last UPDATE
+///   of later changes go short ("never held back"), so the hold boundary,
+///   and nothing else, may leave one short UPDATE.
+/// - **Pumps.** A pump sends at most `HOLD_PREFIXES` prefixes (ADR-022), so
+///   `n` changes made at once take at most `ceil(n / HOLD_PREFIXES)` pumps,
+///   and a batch in runs at most that many for each run.
+/// - **No withdrawal.** Nothing was withdrawn, and nothing was announced
+///   before (RFC 4271 §9.2: only "newly installed routes" are advertised).
+///
+/// And the peer must end with every route (delivery).
+fn later_batch_failures(peer: &Peer, pumps: &[Pumped], k: u32, run_len: usize) -> Vec<String> {
+    let attributes_len = peer.attributes_len.expect("an announcement");
+    let mut wrong = Vec::new();
+    let expected: BTreeMap<_, _> = (0..k).map(|i| (change_prefix(i), 100)).collect();
+    if peer.table != expected {
+        wrong.push(format!(
+            "delivery: the peer holds {} routes, not the {k} originated",
+            peer.table.len()
+        ));
+    }
+    let mut sending = 0;
+    for (i, pump) in pumps.iter().enumerate() {
+        if pump.is_empty() {
+            continue;
+        }
+        sending += 1;
+        if pump.iter().any(|(withdrawn, _)| !withdrawn.is_empty()) {
+            wrong.push(format!("pump {i} withdrew a prefix"));
+        }
+        let announced: Vec<_> = pump.iter().flat_map(|(_, a)| a.iter().copied()).collect();
+        let fewest = fewest_updates(&announced, attributes_len, MAX_LEN);
+        if pump.len() > fewest {
+            wrong.push(format!(
+                "pump {i}: {} UPDATEs for {} prefixes, where {fewest} suffice",
+                pump.len(),
+                announced.len()
+            ));
+        }
+    }
+    let k = k as usize;
+    let calls = k.div_ceil(run_len);
+    let most = calls
+        * run_len
+            .min(k)
+            .div_ceil(super::outbound_queue::HOLD_PREFIXES);
+    if sending > most {
+        wrong.push(format!("{sending} pumps sent, more than {most}"));
+    }
+    wrong
+}
+
+/// Counted cost: a management batch of 20,000 routes with one attribute
+/// set, in the daemon's runs of 4,096 entries (`HoldLimits::DAEMON`) and in
+/// runs of 1,200 (what a 2 ms hold applies in a release build, ADR-088's
+/// measurement), and all at once: each pump packs its UPDATEs to the size
+/// limit. One UPDATE a route would be 20,000; ADR-068 measured 20 % more
+/// UPDATEs than the fewest before its flush rule.
+#[test]
+fn a_batch_of_later_changes_packs_each_pump_to_the_size_limit() {
+    for run_len in [super::outbound_queue::HOLD_PREFIXES, 1_200, 20_000] {
+        let (peer, pumps) = later_batch(20_000, run_len);
+        let sent: usize = pumps.iter().map(Vec::len).sum();
+        eprintln!(
+            "runs of {run_len}: {sent} UPDATEs in {} pumps, fewest for the whole batch {}",
+            pumps.iter().filter(|p| !p.is_empty()).count(),
+            fewest_updates(
+                &(0..20_000).map(change_prefix).collect::<Vec<_>>(),
+                peer.attributes_len.unwrap(),
+                MAX_LEN
+            )
+        );
+        let wrong = later_batch_failures(&peer, &pumps, 20_000, run_len);
+        assert!(wrong.is_empty(), "runs of {run_len}: {wrong:?}");
+    }
+}
+
+/// Negative controls: with one route an UPDATE, every pump that sends
+/// fails the packing bound, and the batch takes more pumps than the bound
+/// (a pump stops at the session's queue of [`QUEUE`] UPDATEs); with every
+/// announcement preceded by a withdrawal, every pump that sends withdraws
+/// and sends more UPDATEs than the fewest.
+#[test]
+fn the_batch_update_count_fails_with_a_route_an_update_or_a_withdrawal_first() {
+    let run_len = super::outbound_queue::HOLD_PREFIXES;
+    for mutant in [Mutant::OneRoutePerUpdate, Mutant::AnnounceWithdrawsFirst] {
+        let _on = mutants::activate(mutant);
+        let (peer, pumps) = later_batch(20_000, run_len);
+        let wrong = later_batch_failures(&peer, &pumps, 20_000, run_len);
+        let sending = pumps.iter().filter(|p| !p.is_empty()).count();
+        let count = |what: &str| wrong.iter().filter(|w| w.contains(what)).count();
+        let found = (
+            count("suffice"),
+            count("withdrew"),
+            count("pumps sent"),
+            count("delivery"),
+        );
+        eprintln!("{mutant:?}: {sending} pumps sent; {found:?}");
+        let want = match mutant {
+            Mutant::OneRoutePerUpdate => (sending, 0, 1, 0),
+            // The pump also counts a prefix sent once its withdrawal goes,
+            // so the routes of an announcement the hold did not reach are
+            // lost: the delivery check fails too.
+            _ => (sending, sending, 0, 1),
+        };
+        assert_eq!(found, want, "{mutant:?}: {wrong:?}");
+    }
+}
+
+/// One management change at a time against a peer that holds a table:
+/// what each pump sent for it.
+struct SingleChanges {
+    new: Vec<Pumped>,
+    replaced: Vec<Pumped>,
+    unchanged: Vec<Pumped>,
+    withdrawn: Vec<Pumped>,
+}
+
+/// The table the peer holds before the single changes.
+const SINGLE_TABLE: u32 = 100;
+
+fn single_changes() -> SingleChanges {
+    let mut table = base_table(SINGLE_TABLE);
+    let (mut state, mut rx, mut peer) = idle_session(&table);
+    let mut step = |state: &mut DaemonState, change: &dyn Fn(&mut DaemonState)| {
+        change(state);
+        per_pump(state, &mut rx, &mut peer)
+    };
+    let new = change_prefix(0);
+    let (replaced, unchanged, withdrawn) = (base_prefix(5), base_prefix(6), base_prefix(7));
+    let changes = SingleChanges {
+        new: step(&mut state, &|s| s.originate_route(route(new, 100))),
+        replaced: step(&mut state, &|s| s.originate_route(route(replaced, 300))),
+        unchanged: step(&mut state, &|s| {
+            s.originate_route(route(unchanged, BASE_MED));
+        }),
+        withdrawn: step(&mut state, &|s| s.withdraw_originated_route(withdrawn)),
+    };
+    table.insert(new, 100);
+    table.insert(replaced, 300);
+    table.remove(&withdrawn);
+    assert_eq!(peer.table, table, "the peer's table at the end");
+    changes
+}
+
+/// What is wrong with [`single_changes`]: each change must reach the peer as
+/// exactly the UPDATEs RFC 4271 asks for, and no more.
+///
+/// - A new route: one UPDATE announcing it (§9.2, "All newly installed
+///   routes ... SHALL be advertised").
+/// - New attributes for a route the peer holds: one UPDATE announcing the
+///   replacement, with no withdrawal (§3.1: "Changing the attribute(s) of a
+///   route is accomplished by advertising a replacement route").
+/// - The same route again: nothing (§9.2: "A BGP speaker SHOULD NOT
+///   advertise a given feasible BGP route from its Adj-RIB-Out if it would
+///   produce an UPDATE message containing the same BGP route as was
+///   previously advertised").
+/// - A withdrawal: one UPDATE withdrawing it, announcing nothing.
+fn single_change_failures(changes: &SingleChanges) -> Vec<String> {
+    let new = change_prefix(0);
+    let (replaced, withdrawn) = (base_prefix(5), base_prefix(7));
+    let mut wrong = Vec::new();
+    let mut check = |name: &str, pumps: &[Pumped], want: Pumped| {
+        let sent: Pumped = pumps.iter().flatten().cloned().collect();
+        if sent != want {
+            wrong.push(format!("{name}: sent {sent:?}, want {want:?}"));
+        }
+    };
+    check("new", &changes.new, vec![(vec![], vec![new])]);
+    check(
+        "replaced",
+        &changes.replaced,
+        vec![(vec![], vec![replaced])],
+    );
+    check("unchanged", &changes.unchanged, vec![]);
+    check(
+        "withdrawn",
+        &changes.withdrawn,
+        vec![(vec![withdrawn], vec![])],
+    );
+    wrong
+}
+
+/// Counted cost: one intended change, one UPDATE (none for a change that
+/// changes nothing): no duplicate, no withdrawal before a replacement.
+#[test]
+fn one_change_sends_exactly_one_update() {
+    let wrong = single_change_failures(&single_changes());
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// Negative controls: with every announcement preceded by a withdrawal, the
+/// new and the replaced route each take two UPDATEs; with the Adj-RIB-Out's
+/// "unchanged" check skipped (#440's shape), the unchanged route is sent
+/// again. Each fails exactly the changes it breaks.
+#[test]
+fn the_single_change_count_fails_with_a_withdrawal_first_or_a_resend() {
+    for (mutant, failing) in [
+        (Mutant::AnnounceWithdrawsFirst, vec!["new", "replaced"]),
+        (Mutant::UnchangedResent, vec!["unchanged"]),
+    ] {
+        let _on = mutants::activate(mutant);
+        let wrong = single_change_failures(&single_changes());
+        eprintln!("{mutant:?}: {wrong:?}");
+        let names: Vec<&str> = wrong.iter().map(|w| w.split(':').next().unwrap()).collect();
+        assert_eq!(names, failing, "{mutant:?}: {wrong:?}");
+    }
 }

@@ -84,6 +84,7 @@ impl DaemonState {
                     peer_type,
                     local_as,
                     public_as,
+                    &rib.confederation_members,
                     local_next_hop,
                     treatment,
                     // Walks start only once the family's selection-deferral
@@ -134,6 +135,7 @@ impl DaemonState {
                     peer_type,
                     local_as,
                     public_as,
+                    &rib.confederation_members,
                     local_ipv6,
                     treatment,
                     false,
@@ -156,6 +158,13 @@ impl DaemonState {
 /// Adj-RIB-Out holds, changed or not, or a withdrawal of what the peer
 /// held (RFC 2918 §4). Re-evaluate: what changed.
 pub(super) fn visit_owes(mode: WalkMode, held: bool, kind: DecisionKind, holds: bool) -> bool {
+    #[cfg(test)]
+    if mode == WalkMode::Reevaluate
+        && kind == DecisionKind::Withdraw
+        && super::mutants::active(super::mutants::Mutant::ReevaluationDropsWithdrawals)
+    {
+        return false;
+    }
     match mode {
         WalkMode::Reevaluate => kind != DecisionKind::NoChange,
         WalkMode::Initial | WalkMode::Refresh => held || holds,

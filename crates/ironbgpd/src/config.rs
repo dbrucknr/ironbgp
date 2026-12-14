@@ -1,4 +1,5 @@
 use std::{
+    fmt,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     num::{NonZeroU16, NonZeroU32, NonZeroUsize},
     path::PathBuf,
@@ -344,8 +345,9 @@ pub struct DaemonConfig {
     /// but a restart of ironbgpd does: the peer removes them when the new
     /// session establishes and learns them again. After a planned restart,
     /// `forwarding_state_after_restart` sets it on the first OPEN too, and
-    /// after any restart that read the originated-route store intact, so does
-    /// `forwarding_state_after_crash`.
+    /// after any restart, so does `forwarding_state_after_crash` (when the
+    /// start read the originated-route store intact, or when `CompleteReplay`
+    /// came before any session).
     ///
     /// Set to `0` (the default) to list no address family.  Peers
     /// will still receive the GracefulRestart capability (required for EOR
@@ -508,27 +510,44 @@ pub struct DaemonConfig {
     #[serde(default)]
     pub planned_restart_record: Option<PathBuf>,
     /// Set the Forwarding State (F) bit for IPv4 and IPv6 unicast in the
-    /// first OPEN to each peer after **any** restart, a crash included,
-    /// provided this start read the originated-route store intact. Off by
-    /// default. See ADR-073 and `PERSISTENCE.md`.
+    /// first OPEN to each peer after **any** restart, a crash included. Off
+    /// (`false`) by default. Two modes, on two different grounds:
+    ///
+    /// - `"replay"`: F = 1 by configuration (RFC 4724 §4.1, "Unless allowed
+    ///   via configuration"; ADR-073's amendment, option 2), provided the
+    ///   controller's `CompleteReplay` released the replay hold before any
+    ///   session started. If the replay timeout starts the sessions instead,
+    ///   their first OPENs have F = 0, for the rest of the process's life.
+    ///   Nothing is written to disk.
+    /// - `"store"` (or `true`): F = 1 provided this start read the
+    ///   originated-route store intact (ADR-073); see below.
     ///
     /// A Graceful Restart peer then keeps the routes it retained from the
     /// previous process until our End-of-RIB, which waits for the
     /// controller's `CompleteReplay` (ADR-062), instead of removing them as
     /// soon as the session returns (RFC 4724 §4.2). For a blocking service a
-    /// crash then lifts no block. The cost: a route the controller withdrew
-    /// while the daemon was down stays at the peer until that End-of-RIB, or
-    /// until the peer's stale timer (RFC 8538 §4.1) if `CompleteReplay` never
-    /// comes.
+    /// crash then lifts no block. The cost, the same in both modes: a route
+    /// the controller withdrew while the daemon was down stays at the peer
+    /// until that End-of-RIB, or until the peer's stale timer (RFC 8538
+    /// §4.1) if `CompleteReplay` never comes.
     ///
-    /// What makes the claim true: every change to the originated routes is
-    /// written to the store, and flushed, before it is applied, and a start
-    /// reads the whole store back before any session exists. Without that
-    /// (no store, a damaged one, one that cannot be read, or a write that
-    /// failed in the previous process) F stays clear, `/readyz` says why,
-    /// and an error is logged. The routes in the store are not originated
-    /// again or sent to anyone: the controller must replay as after any
-    /// restart.
+    /// With `"replay"` the claim rests on two things a peer relies on: the
+    /// whole replayed set goes before End-of-RIB, and End-of-RIB never goes
+    /// without `CompleteReplay` (ADR-062), so the peer's End-of-RIB sweep
+    /// removes exactly what the controller did not replay; and the peer's
+    /// stale timer bounds the rest. RFC 8538 §4.1 lets a router disable that
+    /// timer, so the setting is safe only where the receiving router's stale
+    /// timer is enabled and finite: verify it for each deployment.
+    ///
+    /// With `"store"`, what makes the claim true: every change to the
+    /// originated routes is written to the store, and flushed, before it is
+    /// applied, and a start reads the whole store back before any session
+    /// exists. Without that (no store, a damaged one, one that cannot be
+    /// read, or a write that failed in the previous process) F stays clear,
+    /// `/readyz` says why, and an error is logged. The routes in the store
+    /// are not originated again or sent to anyone: the controller must
+    /// replay as after any restart. Any other value removes a store left at
+    /// `originated_route_store`.
     ///
     /// Refused unless `graceful_restart_time > 0`, `replay_timeout > 0` and
     /// below the advertised Restart Time, `fib_install = false` and
@@ -544,12 +563,12 @@ pub struct DaemonConfig {
     /// graceful_restart_time       = 300
     /// replay_timeout              = 60
     /// shutdown_mode               = "retain"
-    /// forwarding_state_after_crash = true
+    /// forwarding_state_after_crash = "replay"
     /// ```
     #[serde(default)]
-    pub forwarding_state_after_crash: bool,
-    /// Where the originated-route store for `forwarding_state_after_crash`
-    /// is kept (ADR-073). Unset, it is the configuration file's path with
+    pub forwarding_state_after_crash: CrashForwarding,
+    /// Where the originated-route store for `forwarding_state_after_crash =
+    /// "store"` is kept (ADR-073). Unset, it is the configuration file's path with
     /// `.originated` appended. Its directory must be writable by the
     /// daemon's user, with room for about the size of the originated table
     /// twice over. With the setting off, every start removes a store left at
@@ -1528,6 +1547,70 @@ fn default_bgp_port() -> u16 {
 /// dynamic-peer sidecar in clear text so that it survives a restart.
 pub use ironbgp_credentials::Md5Password;
 
+/// `[daemon] forwarding_state_after_crash`: on what ground, if any, the first
+/// OPEN after a crash sets the Forwarding State bit (ADR-073 and its
+/// amendment). `false` (the default), `"store"` (or `true`), or `"replay"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CrashForwarding {
+    /// F after a crash is 0.
+    #[default]
+    Off,
+    /// F = 1 when this start read the originated-route store intact.
+    Store,
+    /// F = 1 by configuration (RFC 4724 §4.1), when `CompleteReplay` released
+    /// the replay hold before any session started.
+    Replay,
+}
+
+impl CrashForwarding {
+    /// Whether the setting claims anything after a crash.
+    #[must_use]
+    pub fn is_on(self) -> bool {
+        self != Self::Off
+    }
+}
+
+impl fmt::Display for CrashForwarding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Off => "false",
+            Self::Store => "\"store\"",
+            Self::Replay => "\"replay\"",
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for CrashForwarding {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = CrashForwarding;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("false, true, \"store\" or \"replay\"")
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, on: bool) -> Result<Self::Value, E> {
+                // `true` is what the setting was before it had modes.
+                Ok(if on {
+                    CrashForwarding::Store
+                } else {
+                    CrashForwarding::Off
+                })
+            }
+
+            fn visit_str<E: serde::de::Error>(self, mode: &str) -> Result<Self::Value, E> {
+                match mode {
+                    "store" => Ok(CrashForwarding::Store),
+                    "replay" => Ok(CrashForwarding::Replay),
+                    other => Err(E::invalid_value(serde::de::Unexpected::Str(other), &self)),
+                }
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
 /// `[daemon] tcp_md5_enforcement`: `"required"` (default) or `"best-effort"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -1723,6 +1806,36 @@ mod tests {
         );
         assert_eq!(rpki("max_answer_records = 9000000").unwrap(), 9_000_000);
         assert!(rpki("max_answer_records = 0").is_err());
+    }
+
+    /// ADR-073 and its amendment: `forwarding_state_after_crash` is off by
+    /// default; `true` keeps the meaning it had before it had modes (the
+    /// store); anything but the four spellings is refused when the file is
+    /// read, naming them.
+    #[test]
+    fn forwarding_state_after_crash_has_three_modes() {
+        assert_eq!(
+            daemon("").unwrap().forwarding_state_after_crash,
+            CrashForwarding::Off
+        );
+        for (value, mode) in [
+            ("false", CrashForwarding::Off),
+            ("true", CrashForwarding::Store),
+            ("\"store\"", CrashForwarding::Store),
+            ("\"replay\"", CrashForwarding::Replay),
+        ] {
+            let parsed = daemon(&format!("forwarding_state_after_crash = {value}")).unwrap();
+            assert_eq!(parsed.forwarding_state_after_crash, mode, "{value}");
+        }
+        for bad in ["\"Replay\"", "\"on\"", "\"\"", "1"] {
+            let Err(e) = daemon(&format!("forwarding_state_after_crash = {bad}")) else {
+                panic!("{bad} accepted");
+            };
+            assert!(
+                e.to_string().contains("\"store\" or \"replay\""),
+                "{bad}: {e}"
+            );
+        }
     }
 
     /// Issue #233: what a stop does is decided by the operator, and a value

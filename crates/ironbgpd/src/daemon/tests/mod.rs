@@ -512,6 +512,7 @@ fn propagate_and_flush(
         peer_type,
         local_as,
         local_as,
+        &std::collections::BTreeSet::new(),
         bgp_id,
         ironbgp_rib::next_hop::NextHopTreatment::from(false),
         false,

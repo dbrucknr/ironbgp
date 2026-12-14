@@ -27,6 +27,9 @@ New Linux kernel integration?                   → unit test the validation lay
                                                   Linux syscall test in ironbgp-sys under
                                                   #[cfg(target_os = "linux")]
 
+Change to a path whose cost grows with load     → counted-cost test (see "Counted-cost tests"):
+(flushes, UPDATEs, copies per route)?             count the work, not the time
+
 Everything else?                                → unit test in a #[cfg(test)] mod tests block
                                                   in the same file as the code being tested
 ```
@@ -151,6 +154,27 @@ next one finds. `Site::start` puts back the planned-restart record
 
 ---
 
+### Counted-cost tests
+
+A performance regression usually shows up first as more work per route: more
+flushes, more UPDATEs, more copies of the same attributes. Counting that work
+is deterministic and takes seconds, so it can run in every PR, where a timed
+benchmark cannot (benchmarks need a quiet machine). Each counted-cost test
+derives its bound from the design or the RFC, writes the derivation next to
+the bound, and has a negative control: a mutant (`daemon::mutants`) that puts
+the regression back and must make the check fail, asserting the failures it
+expects ([TESTING_LESSONS.md](TESTING_LESSONS.md) entries 2, 5 and 22).
+
+| What is counted | Bound and where it comes from | Test, and its control |
+|---|---|---|
+| Store flushes for a 2.9M-route load in batches of 100,000 | At most one flush per write of `WRITE_CHUNK` entries, and at most a tenth of the batch's holds (ADR-088) | `grpc::batch_tests::a_load_of_2_9m_routes_flushes_far_fewer_times_than_it_holds_the_lock`; `the_flush_count_check_fails_with_a_flush_per_hold` (`StoreFlushPerHold`, #536's shape) |
+| UPDATEs for a management batch of 20,000 routes with one attribute set | Each pump sends the fewest UPDATEs RFC 4271 §4.3's layout allows for what it sends, and at most `ceil(n / HOLD_PREFIXES)` pumps a run (ADR-022, ADR-068) | `daemon::outbound_packing_tests::a_batch_of_later_changes_packs_each_pump_to_the_size_limit`; `the_batch_update_count_fails_with_a_route_an_update_or_a_withdrawal_first` (`OneRoutePerUpdate`, `AnnounceWithdrawsFirst`) |
+| UPDATEs for one change | A new route, or new attributes: one UPDATE announcing it, no withdrawal (RFC 4271 §3.1); the same route again: none (§9.2); a withdrawal: one | `one_change_sends_exactly_one_update`; `the_single_change_count_fails_with_a_withdrawal_first_or_a_resend` (`AnnounceWithdrawsFirst`, `UnchangedResent`, #440's shape) |
+| Attribute allocations for 10,000 originated routes with one set | One `RareAttrs` and one `AS_PATH` in the Loc-RIB, one attribute set in each Adj-RIB-Out (ADR-025) | `daemon::origination_interning_tests::a_load_with_one_attribute_set_holds_one_allocation_of_it`; `the_sharing_count_fails_when_originations_are_not_interned` (`OriginationNotInterned`) |
+
+The walk's own UPDATE counts (the initial update) have their counted tests and
+controls in `outbound_packing_tests` already (ADR-068).
+
 ## Doc tests
 
 All `# Examples` blocks in `///` doc comments and in `README.md` files are compiled and
@@ -170,6 +194,37 @@ For behaviour that should hold across all possible inputs we use
 `src/prop_tests.rs` module within each crate, included via `#[cfg(test)] mod prop_tests;`
 in `lib.rs`. Proptest generates 256 random cases per invariant by default, shrinking
 failing cases to the smallest reproducing input automatically.
+
+### `ironbgpd`: the system model
+
+`daemon::system_model_tests` drives the real `DaemonState` in process, with
+five mock peers (eBGP and iBGP or a confederation member, with and without
+GR, each RFC 9234 Role and none) and a recording FIB. Each case is a random
+interleaving, in both families mixed or one alone, of received announcements,
+withdrawals and attribute changes, originations and withdrawals, import and
+export policy changes, session loss (clean and unclean) and return, a peer's
+End-of-RIB, its restart timer, MRAI expiry, pumps and selection steps under
+queue pressure (channel capacity, hold and step budgets of one), ROAs added
+with egress validation on, and a daemon restart with deferral and a partial
+controller replay. A separate model, written from RFC 4271 §9.1, RFC 4724,
+RFC 9234 §5, RFC 8893 and ADR-062/-089/-090, says what each peer must hold
+and what the FIB must hold. The header of the file states the model, its
+sources and what it leaves out.
+
+At quiescence each peer holds exactly the model's table, with equal AS_PATH,
+OTC and LOCAL_PREF; the FIB agrees; each session got one End-of-RIB per
+family. During the run, no peer receives a route that export policy, Role
+and OTC, egress validation, the source-peer rule, AS-loop eligibility or
+deferral forbids, nor an unchanged route again; End-of-RIB comes only after
+the routes it closes; nothing of a deferred family is selected or reaches
+the FIB.
+
+`IRONBGP_SYSTEM_MODEL_CASES` sets the case count (96 by default; one long
+run was 20,000). Negative controls (`negative_control_*`) switch on a mutant
+each and show the model finds it. Known open defects are tolerated behind a
+named constant each, with a strict `#[ignore]` test that fails until the
+defect is fixed: run the module with `--ignored`. Set
+`IRONBGP_SYSTEM_MODEL_TRACE=1` to print each event and UPDATE.
 
 ### `ironbgp-types`
 

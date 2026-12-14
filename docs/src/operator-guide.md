@@ -1019,7 +1019,9 @@ meanwhile lingers until End-of-RIB), make sure the controller replays and calls
 [section 3](#the-api-driven-origination-profile). The router can also keep the
 routes through the session's return, with no gap, if you opt in to
 `forwarding_state_after_restart` (planned restarts) or
-`forwarding_state_after_crash` (any restart); both need `fib_install = false`,
+`forwarding_state_after_crash` (any restart: `"replay"` by configuration once the
+controller has completed its replay, or `"store"` on the evidence of a store); both
+need `fib_install = false`,
 `shutdown_mode = "retain"`, a non-zero restart time and `replay_timeout`, and a
 state path the daemon can write
 ([Setting the F bit after a planned restart](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/PERSISTENCE.md#setting-the-f-bit-after-a-planned-restart-opt-in)).

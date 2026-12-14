@@ -44,7 +44,7 @@ per hold of the lock, so a single change made meanwhile waits for one hold,
 not the whole batch; other readers can see part of a batch until it is done
 ([ADR-064](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-064--a-management-batch-is-applied-in-bounded-holds-in-request-order-and-is-not-atomic)).
 
-**With `forwarding_state_after_crash` on**, one more step comes first: the
+**With `forwarding_state_after_crash = "store"`**, one more step comes first: the
 change is appended to the originated-route store and flushed to disk
 (`fdatasync`) before the route is applied (`journal.persist` in
 `grpc.rs`; `crates/ironbgpd/src/originated_store.rs`). A withdrawal is

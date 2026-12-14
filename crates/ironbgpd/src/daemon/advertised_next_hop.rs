@@ -87,6 +87,7 @@ impl DaemonState {
                     peer_type,
                     local_as,
                     public_as,
+                    &self.rib.confederation_members,
                     local_next_hop,
                     self.rib.next_hop_treatment_v4(&peer),
                 );
@@ -120,6 +121,7 @@ impl DaemonState {
                     peer_type,
                     local_as,
                     public_as,
+                    &self.rib.confederation_members,
                     self.rib.own_next_hop_v6(&peer),
                     self.rib.next_hop_treatment_v6(&peer),
                 );

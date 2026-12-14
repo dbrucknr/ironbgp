@@ -97,9 +97,14 @@ The F bit is chosen in
     every start removes it before any session (`fn take`) and believes it only
     if it says `state = planned` and is younger than the Restart Time
     ([ADR-027](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-027--opt-in-forwarding-state-bit-after-a-planned-restart)).
-  - `forwarding_state_after_crash` **and** this start read the
+  - `forwarding_state_after_crash = "store"` **and** this start read the
     originated-route store intact (next section,
     [ADR-073](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-073--opt-in-forwarding-state-bit-after-a-crash-on-the-evidence-of-a-durable-originated-route-store)).
+  - `forwarding_state_after_crash = "replay"` **and** the controller's
+    `CompleteReplay` released the replay hold before any session started.
+    No evidence is kept: RFC 4724 §4.1 lets configuration allow the bit, and
+    End-of-RIB waiting for `CompleteReplay` is what makes it safe (ADR-073's
+    amendment). A hold the replay timeout released gives F = 0.
 
 Both settings are off by default, and validation refuses either one unless
 `graceful_restart_time > 0`, `replay_timeout` is above zero and below the
@@ -128,7 +133,7 @@ persistence matrix in
 dynamic peers and stored policy changes survive; originated routes, received
 routes, counters and a maximum-prefix hold-down do not.
 
-With `forwarding_state_after_crash` on, ironbgpd also keeps an
+With `forwarding_state_after_crash = "store"`, ironbgpd also keeps an
 append-only file of every origination and withdrawal
 ([`crates/ironbgpd/src/originated_store.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/originated_store.rs)).
 It is never read back into the RIB and never advertised. Its only job is to
@@ -262,7 +267,7 @@ to end its side after a Cease (ADR-075, Consequences;
 Read `fn first_open_forwarding` in `crates/ironbgpd/src/daemon/gr_local.rs`.
 For each case, predict F on the first OPEN to a peer: (a) both settings off,
 after a planned `retain` stop; (b) `forwarding_state_after_restart` on, after
-a SIGKILL; (c) `forwarding_state_after_crash` on, after a SIGKILL, store
+a SIGKILL; (c) `forwarding_state_after_crash = "store"`, after a SIGKILL, store
 intact; (d) the same process, after the session dropped and came back. Then
 run the tests that pin it:
 
@@ -277,7 +282,7 @@ planned-restart record is written. (c) F = 1. (d) F = 1, from
 `LocalRestartBits::RE_ESTABLISHING`, whatever the settings: this process has
 had a session with that peer. The test run reports
 `first_open_forwarding_needs_both_the_setting_and_a_planned_restart` and
-`first_open_forwarding_after_a_crash_needs_the_setting_and_an_intact_store`
+`first_open_forwarding_after_a_crash_needs_the_setting_and_its_condition`
 and `spawn_config_first_open_forwarding_reaches_the_first_open_only` as `ok`
 (3 passed).
 

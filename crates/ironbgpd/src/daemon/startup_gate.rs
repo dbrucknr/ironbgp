@@ -106,6 +106,25 @@ impl StartupGate {
         }
     }
 
+    /// Whether the controller's `CompleteReplay` released the hold before
+    /// any session started: the condition `forwarding_state_after_crash =
+    /// "replay"` puts on F = 1 (ADR-073's amendment). Only a hold released
+    /// by the controller says so; a hold the timeout released, one still
+    /// holding, and no hold at all do not, and a gate never goes back.
+    pub(crate) fn replay(self) -> super::gr_local::Replay {
+        match self {
+            Self::Released(ReleasedBy::Controller) => {
+                super::gr_local::Replay::CompletedBeforeSessions
+            }
+            Self::NotEnabled
+            | Self::Holding { .. }
+            | Self::TimedOut { .. }
+            | Self::Released(ReleasedBy::Timeout) => {
+                super::gr_local::Replay::NotCompletedBeforeSessions
+            }
+        }
+    }
+
     /// Starts the timeout, returning when it ends. `None` if nothing is held.
     pub(crate) fn start_timer(&mut self, now: Instant) -> Option<Instant> {
         match self {
@@ -141,6 +160,10 @@ impl StartupGate {
             Self::Holding { timeout, deadline } => {
                 let since = deadline.map_or_else(Instant::now, |d| d - timeout);
                 *self = Self::TimedOut { since };
+                #[cfg(test)]
+                if super::mutants::active(super::mutants::Mutant::EndOfRibAtTimeout) {
+                    *self = Self::Released(ReleasedBy::Timeout);
+                }
                 true
             }
             Self::NotEnabled | Self::TimedOut { .. } | Self::Released(_) => false,
@@ -151,6 +174,103 @@ impl StartupGate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ADR-073's amendment: only `CompleteReplay` before the timeout says the
+    /// replay came before the sessions; the timeout, and a late call after it,
+    /// never do.
+    #[test]
+    fn only_a_release_by_the_controller_says_the_replay_came_first() {
+        use super::super::gr_local::Replay::{CompletedBeforeSessions, NotCompletedBeforeSessions};
+        let mut gate = StartupGate::new(30);
+        assert_eq!(gate.replay(), NotCompletedBeforeSessions, "holding");
+        gate.complete();
+        assert_eq!(gate.replay(), CompletedBeforeSessions);
+        gate.expire();
+        assert_eq!(gate.replay(), CompletedBeforeSessions, "a late timeout");
+
+        let mut late = StartupGate::new(30);
+        late.expire();
+        assert_eq!(late.replay(), NotCompletedBeforeSessions, "timed out");
+        late.complete();
+        assert_eq!(
+            late.replay(),
+            NotCompletedBeforeSessions,
+            "the sessions started before the replay was complete"
+        );
+
+        let mut off = StartupGate::new(0);
+        assert_eq!(off.replay(), NotCompletedBeforeSessions, "no hold");
+        off.complete();
+        assert_eq!(off.replay(), NotCompletedBeforeSessions);
+    }
+
+    /// Any order of the gate's events: `replay()` says the replay came first
+    /// exactly when a `CompleteReplay` came while the gate was still holding,
+    /// before any timeout, a model kept apart from the gate's states.
+    mod replay_order {
+        use super::super::super::gr_local::Replay;
+        use super::*;
+        use proptest::prelude::*;
+
+        #[derive(Debug, Clone, Copy)]
+        enum Event {
+            StartTimer,
+            Complete,
+            Expire,
+        }
+
+        fn event() -> impl Strategy<Value = Event> {
+            prop_oneof![
+                Just(Event::StartTimer),
+                Just(Event::Complete),
+                Just(Event::Expire)
+            ]
+        }
+
+        proptest! {
+            #[test]
+            fn completed_first_iff_complete_replay_preceded_the_timeout(
+                timeout in 0u16..3,
+                events in proptest::collection::vec(event(), 0..8),
+            ) {
+                let now = Instant::now();
+                let mut gate = StartupGate::new(timeout);
+                // The model: did a `CompleteReplay` come before any timeout,
+                // with a hold configured?
+                let mut first: Option<bool> = None;
+                let mut completed = false;
+                for e in events {
+                    match e {
+                        Event::StartTimer => {
+                            gate.start_timer(now);
+                        }
+                        Event::Complete => {
+                            gate.complete();
+                            completed = true;
+                            if timeout > 0 {
+                                first.get_or_insert(true);
+                            }
+                        }
+                        Event::Expire => {
+                            gate.expire();
+                            if timeout > 0 {
+                                first.get_or_insert(false);
+                            }
+                        }
+                    }
+                    let expected = if first == Some(true) {
+                        Replay::CompletedBeforeSessions
+                    } else {
+                        Replay::NotCompletedBeforeSessions
+                    };
+                    prop_assert_eq!(gate.replay(), expected);
+                    // ADR-062: End-of-RIB is withheld until a `CompleteReplay`,
+                    // whatever the timeout did.
+                    prop_assert_eq!(gate.withholds_end_of_rib(), timeout > 0 && !completed);
+                }
+            }
+        }
+    }
 
     #[test]
     fn zero_never_holds() {

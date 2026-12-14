@@ -66,7 +66,7 @@ the next start removes them). Run it under systemd with
 | `metrics_exporter_down` | degraded | `/metrics` is gone | |
 | `planned_restart_record_unwritable`, `_stuck`, `_not_a_file`, `_not_durable` | degraded | the planned-restart record of ADR-027 could not be used, so this start cleared the Forwarding State bit | [Troubleshooting](troubleshooting.md#degraded-start-after-a-planned-restart) |
 | `replay_incomplete` | degraded | the replay timeout started the sessions and the controller has not called `CompleteReplay` since: [End-of-RIB](../glossary.md#end-of-rib) is withheld (ADR-062) | [Restart and persistence](../how/restart.md) |
-| `originated_store_corrupt`, `originated_store_unusable`, `originated_store_failed` | degraded | with `forwarding_state_after_crash`, the originated-route store was damaged, could not be read or removed, or a write to it failed; this start (or, for `_failed`, the next) clears the Forwarding State bit (ADR-073) | [Restart and persistence](../how/restart.md) |
+| `originated_store_corrupt`, `originated_store_unusable`, `originated_store_failed` | degraded | with `forwarding_state_after_crash = "store"`, the originated-route store was damaged, could not be read or removed, or a write to it failed; this start (or, for `_failed`, the next) clears the Forwarding State bit (ADR-073) | [Restart and persistence](../how/restart.md) |
 
 A management call whose handler panics ends the process too (exit 1,
 `management_handler_panicked`): what it was changing may be half-changed. The
@@ -113,8 +113,8 @@ The ones to graph first:
 | `ironbgpd_rpki_answer_records`, `ironbgpd_rpki_answer_records_limit` | — | the most records one RTR answer has carried since start, and the most it may (`max_answer_records`); past it an answer is refused |
 | `ironbgpd_task_failures_total` | `task` | long-lived tasks lost |
 | `ironbgpd_state_lock_hold_seconds`, `ironbgpd_state_lock_wait_seconds` | `kind` | histograms of how long the routing state was held and waited for |
-| `ironbgpd_originated_store_journal_wait_seconds` | `kind` | with `forwarding_state_after_crash`, how long a single `OriginateRoute` (`grpc_originate`) or `WithdrawOriginatedRoute` (`grpc_withdraw`) waited for the originated-route store's lock: at most one hold of a withdraw batch, or one write of an origination batch (#523, ADR-088) |
-| `ironbgpd_originated_store_syncs_total` | — | with `forwarding_state_after_crash`, flushes (`fdatasync`) of the originated-route store finished. One flush covers every write made before it began (group commit, ADR-088); a change is answered once one covers it |
+| `ironbgpd_originated_store_journal_wait_seconds` | `kind` | with `forwarding_state_after_crash = "store"`, how long a single `OriginateRoute` (`grpc_originate`) or `WithdrawOriginatedRoute` (`grpc_withdraw`) waited for the originated-route store's lock: at most one hold of a withdraw batch, or one write of an origination batch (#523, ADR-088) |
+| `ironbgpd_originated_store_syncs_total` | — | with `forwarding_state_after_crash = "store"`, flushes (`fdatasync`) of the originated-route store finished. One flush covers every write made before it began (group commit, ADR-088); a change is answered once one covers it |
 | `ironbgpd_originated_store_writes_per_sync` | — | histogram of the writes each of those flushes covered: near 1 means the disk keeps up with the changes, larger means flushes are shared |
 | `ironbgpd_single_change_waited_past_one_hold_total` | `kind` | single changes that waited for that lock through more than one hold of a batch, which the design rules out; each is also logged at WARN. No series until one does |
 

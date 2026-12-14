@@ -118,6 +118,22 @@ pub(crate) enum Mutant {
     /// End-of-RIB ignores the replay barrier (ADR-062) once
     /// `CompleteReplay` is called.
     EndOfRibIgnoresBarrier,
+    /// A session `CompleteReplay` releases is started with the capabilities
+    /// it was spawned with while held: with `forwarding_state_after_crash =
+    /// "replay"`, F stays 0 (ADR-073's amendment).
+    ReplayClaimNotGiven,
+    /// `CompleteReplay` queues the released sessions' first-OPEN capabilities
+    /// after it has let the state lock go, as #572 first did: another start
+    /// path can queue `Start` ahead of them.
+    CapabilitiesQueuedAfterRelease,
+    /// The replay timeout lets End-of-RIB go, as before ADR-062.
+    EndOfRibAtTimeout,
+    /// A `CompleteReplay` before the sessions sets the first-open F bit
+    /// whatever `forwarding_state_after_crash` says.
+    ClaimWithoutSetting,
+    /// Validation lets `forwarding_state_after_crash` through without
+    /// `replay_timeout > 0`.
+    ReplayTimeoutUnchecked,
     /// A hold reads the clock every 64 units of work, as before ADR-068.
     HoldCheckEvery64,
     /// A reading of the clock ends the hold only once its time is past, as
@@ -187,9 +203,43 @@ pub(crate) enum Mutant {
     /// The sweep that keeps a deferred family's pending set within twice the
     /// routes held never runs.
     PendingNotSwept,
+    /// A selection step charges its budget for looking at a family before
+    /// it knows the family has a prefix pending, as before #570: at a budget
+    /// of one, an IPv4 family with nothing pending spends every step, and
+    /// IPv6 is never selected.
+    EmptyFamilyChargesStep,
     /// `reject_invalid_on_export` installs no export term: egress origin
     /// validation is configured but never applied (RFC 8893).
     NoEgressRovTerm,
+    /// The RFC 9234 §5 egress check out of a confederation ignores the
+    /// Member-AS Numbers of the configured member peers, as before #527: it
+    /// knows only ours and those in the route's path.
+    ConfiguredMembersIgnored,
+    /// A batch of originations with the store writes each hold's entries
+    /// just before that hold and waits for a flush that covers them, as #536
+    /// did: one flush a hold, the regression ADR-088 fixed (counted-cost).
+    StoreFlushPerHold,
+    /// The packer puts one prefix in each UPDATE, however many more fit
+    /// (counted-cost).
+    OneRoutePerUpdate,
+    /// Every announcement is preceded by a withdrawal of its prefix, in an
+    /// UPDATE of its own, instead of replacing the route implicitly
+    /// (counted-cost).
+    AnnounceWithdrawsFirst,
+    /// The Adj-RIB-Out's "unchanged" check is skipped: a route the peer
+    /// already holds, unchanged, is sent again (#440's shape; counted-cost).
+    UnchangedResent,
+    /// Originated routes are not interned (ADR-025): each keeps its own
+    /// attribute set (counted-cost).
+    OriginationNotInterned,
+    /// An export re-evaluation pass (a policy or VRP change) owes nothing for
+    /// a prefix it withdraws from the Adj-RIB-Out: the withdrawal is never
+    /// sent, so the peer keeps a route the new policy refuses.
+    ReevaluationDropsWithdrawals,
+    /// Each route of an `OriginateRoutes` batch is stamped with the time it
+    /// was parsed, as before the fix for #571's flake: a batch that crosses a
+    /// second boundary carries two times.
+    OriginationStampedPerRoute,
 }
 
 thread_local! {
