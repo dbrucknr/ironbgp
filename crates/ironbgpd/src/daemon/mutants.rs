@@ -244,6 +244,11 @@ pub(crate) enum Mutant {
     /// as before: an UPDATE decoded across a second boundary carries two
     /// times.
     UpdateStampedPerRoute,
+    /// LOCAL_PREF is sent as export policy leaves it, as before #369: a
+    /// route with none of its own goes to an internal or confederation-member
+    /// peer without one (RFC 4271 §5.1.5: it "SHALL be included"), and one an
+    /// export policy sets goes to an external peer ("MUST NOT include").
+    EgressLocalPrefOff,
     /// Each route of an `OriginateRoutes` batch is stamped with the time it
     /// was parsed, as before the fix for #571's flake: a batch that crosses a
     /// second boundary carries two times.
