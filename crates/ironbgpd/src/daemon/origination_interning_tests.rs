@@ -549,6 +549,10 @@ struct SharedLoadCosts {
     loc_as_path: usize,
     /// Each peer's Adj-RIB-Out attribute sets.
     out_sets: Vec<usize>,
+    /// Distinct `received_at` seconds among the Loc-RIB's best routes. An
+    /// Adj-RIB-Out set covers every field but the NLRI, this one included,
+    /// so routes built in different seconds cannot share a set.
+    loc_seconds: usize,
 }
 
 /// Originates [`SHARED_LOAD`] /32s with one attribute set (one community, one
@@ -597,6 +601,7 @@ async fn shared_load_costs() -> SharedLoadCosts {
             .iter()
             .map(|(p, ..)| state.adj_ribs_out[p].attribute_sets())
             .collect(),
+        loc_seconds: distinct(best.iter().map(|r| r.received_at as usize).collect()),
     }
 }
 
@@ -619,13 +624,17 @@ async fn a_load_with_one_attribute_set_holds_one_allocation_of_it() {
             loc_rare: 1,
             loc_as_path: 1,
             out_sets: vec![1; PEERS.len()],
+            loc_seconds: 1,
         }
     );
 }
 
 /// Negative control: with originations not interned, every route keeps its
 /// own `RareAttrs`, and the Loc-RIB count fails; the Adj-RIB-Out, which
-/// shares by value on its own, still holds one set a peer.
+/// shares by value on its own, still holds one set a peer for each second
+/// the routes were built in. Each route is stamped when it is built
+/// (`received_at`, whole seconds), so a slow build of the load can cross a
+/// second and make two sets; that is not the defect this control is about.
 #[tokio::test(flavor = "current_thread")]
 async fn the_sharing_count_fails_when_originations_are_not_interned() {
     let _mutant = super::mutants::activate(super::mutants::Mutant::OriginationNotInterned);
@@ -633,5 +642,5 @@ async fn the_sharing_count_fails_when_originations_are_not_interned() {
     assert_eq!(costs.loc_rib, SHARED_LOAD as usize, "precondition");
     assert_eq!(costs.loc_rare, SHARED_LOAD as usize, "a set a route");
     assert_eq!(costs.loc_as_path, 1);
-    assert_eq!(costs.out_sets, vec![1; PEERS.len()]);
+    assert_eq!(costs.out_sets, vec![costs.loc_seconds; PEERS.len()]);
 }

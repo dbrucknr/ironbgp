@@ -603,7 +603,7 @@ impl DaemonState {
     /// Called by the event loop at [`next_mrai_release`](Self::next_mrai_release),
     /// which must call `flush_pending`
     /// afterwards (propagation only buffers). Because a held-back announcement
-    /// never reached the peer's Adj-RIB-Out (see [`MraiTracker::gate`]), the
+    /// never reached the peer's Adj-RIB-Out (see [`MraiTracker::gate`](super::mrai::MraiTracker::gate)), the
     /// re-propagation diffs the current best route against what the peer
     /// actually holds and so yields the announcement — RFC 4271 §9.2.1.1: "the
     /// last route selected SHALL be advertised at the end of

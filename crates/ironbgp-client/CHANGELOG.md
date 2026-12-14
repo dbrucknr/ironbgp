@@ -3,6 +3,27 @@
 This file covers the published crate only. The repository's `CHANGELOG.md`
 records every change to the daemon and its tools.
 
+## 0.3.0 (unreleased)
+
+### Breaking changes
+
+- **`AddPeerParams` has a new public field, `advertisement_interval:
+  Option<u16>`** (issue #512, ADR-091). A struct literal must add it;
+  `advertisement_interval: None` keeps the daemon's default (30 s toward eBGP,
+  none toward iBGP). With `serde`, the field defaults to `None` when absent.
+
+### Added
+
+- `AddPeerParams::advertisement_interval`: the peer's
+  MinRouteAdvertisementInterval in seconds (RFC 4271 §9.2.1.1), 0 to 600.
+  `add_peer` sends it only to a daemon that reports the feature
+  (`FEATURE_PEER_ADVERTISEMENT_INTERVAL` in `GetFeatures`), and otherwise
+  returns `ClientError::Unsupported` with nothing sent.
+
+### Upgrading from 0.2
+
+Add `advertisement_interval: None` to every `AddPeerParams` literal.
+
 ## 0.2.0
 
 Breaking release. The checked breaking changes are those `cargo semver-checks`
