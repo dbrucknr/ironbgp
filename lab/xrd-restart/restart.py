@@ -28,8 +28,10 @@ The verdicts come from the router alone:
   CompleteReplay.
 
 A planned restart (ironbgpd's contract, ADR-027), or a crash with
-forwarding_state_after_crash (ADR-073), fails the run if the
-table was short or any route of T was installed again. Otherwise retention
+forwarding_state_after_crash (ADR-073, "store", or "replay" when the
+controller completes in time, #569), fails the run if the
+table was short or any route of T was installed again. The "replay"
+scenarios also fail unless XR reports the Forwarding State bit they require. Otherwise retention
 is recorded against the RFC's prediction, not judged: the router's
 behaviour is the finding.
 Everything goes to --out: the router's raw answers, polls.jsonl,
@@ -90,6 +92,11 @@ CONFIGS = {
     # forwarding_state_after_crash (ADR-073, #282): F = 1 after any restart
     # whose start read the originated-route store intact.
     "retain-crash": {"shutdown_mode": "retain", "fbit": False, "crash": True},
+    # forwarding_state_after_crash = "replay" (ADR-073 amendment, option 2,
+    # #569): F = 1 after a crash only when the controller's CompleteReplay
+    # released the replay hold before any session; a release by
+    # replay_timeout gives F = 0.
+    "retain-replay": {"shutdown_mode": "retain", "fbit": False, "crash": "replay"},
 }
 
 # predict: what RFC 4724 (as amended by RFC 8538) has the router do with T.
@@ -110,6 +117,17 @@ SCENARIOS = {
                        "predict": "flushed-at-up"},
     "sigkill": {"config": "retain-f", "event": "KILL", "pace": "normal",
                 "predict": "flushed-at-up"},
+    # A crash with forwarding_state_after_crash = "replay" (#569): the
+    # controller completes its replay within replay_timeout, so the first
+    # OPEN has F = 1 and RFC 4724 section 4.2 has the router keep the table;
+    # O goes at End-of-RIB, which waits for CompleteReplay (ADR-062).
+    "sigkill-replay": {"config": "retain-replay", "event": "KILL", "pace": "normal",
+                       "predict": "kept", "hard": True, "fbit": True},
+    # The same, but the controller is slower than replay_timeout: the
+    # timeout releases the hold, so the first OPEN has F = 0 and the router
+    # removes what is still stale when the session returns (section 4.2).
+    "sigkill-replay-timeout": {"config": "retain-replay", "event": "KILL", "pace": "slow",
+                               "predict": "flushed-at-up", "fbit": False},
     "planned": {"config": "retain-f", "event": "TERM", "pace": "normal", "predict": "kept",
                 "hard": True},
     # A crash with forwarding_state_after_crash: the store gives F = 1, so
@@ -140,7 +158,7 @@ SCENARIOS = {
 CONTROL_REASON = {"short-replay": "missing", "keep-obsolete": "obsolete",
                   "no-complete": "no End-of-RIB", "flap": "installed again",
                   "dip": "table short"}
-CONTROL_SCENARIOS = {"planned"}
+CONTROL_SCENARIOS = {"planned", "sigkill-replay"}
 
 
 def table(n):
@@ -220,6 +238,37 @@ def originated():
     raise Stop("speaker: no ironbgpd_bgp_originated_routes")
 
 
+def toml_value(v):
+    """A setting that is either a boolean or a string (the mode of
+    forwarding_state_after_crash) as TOML."""
+    return str(v).lower() if isinstance(v, bool) else json.dumps(v)
+
+
+def fbit_received(line):
+    """What XR's `show bgp neighbor` says about the Forwarding State bit of
+    the speaker's last OPEN: True (preserved), False (not), None (no line,
+    or wording not recognised)."""
+    if not line:
+        return None
+    low = line.lower()
+    if re.search(r"\b(not|did not|didn't)\b.*preserv", low):
+        return False
+    if "preserved the forwarding state" in low:
+        return True
+    return None
+
+
+def stale_time(neighbor):
+    """XR's stale-path time for the neighbour, in seconds, from `show bgp
+    neighbor` ("Stale path timeout time is 360 seconds"); None if absent."""
+    m = re.search(r"Stale path timeout time is (\d+) seconds", neighbor)
+    return int(m.group(1)) if m else None
+
+
+def fbit_word(f):
+    return {True: "1", False: "0"}.get(f, "?")
+
+
 def config_text(name):
     c = CONFIGS[name]
     return f"""# Written by restart.py (lab/xrd-restart), configuration {name!r}.
@@ -237,7 +286,7 @@ graceful_restart_time = {GR_TIME}
 replay_timeout        = {REPLAY_TIMEOUT}
 shutdown_mode         = "{c['shutdown_mode']}"
 forwarding_state_after_restart = {str(c['fbit']).lower()}
-forwarding_state_after_crash   = {str(c.get('crash', False)).lower()}
+forwarding_state_after_crash   = {toml_value(c.get('crash', False))}
 
 [[peers]]
 address            = "198.51.100.10"
@@ -778,8 +827,9 @@ def run(args):
         logging = xr("show logging")
         trace = xr(TRACE_SELECTED, timeout=600)
         neighbor = xr(f"show bgp neighbor {NEIGHBOR}")
+        bgp_config = xr("show running-config router bgp")
         for name, body in (("logging.txt", logging), ("bgp_trace.txt", trace),
-                           ("neighbor.txt", neighbor)):
+                           ("neighbor.txt", neighbor), ("bgp_config.txt", bgp_config)):
             with open(os.path.join(out, "router", name), "w") as f:
                 f.write(body)
         r = subprocess.run(["docker", "logs", "--since", str(int(ev["signal"]) - 1), SPEAKER],
@@ -822,7 +872,11 @@ def run(args):
                                  if "treewalk" in line or "marked gr stale" in line
                                  or "purge timer" in line],
                        "fbit_line": next((ln.strip() for ln in neighbor.splitlines()
-                                          if "forwarding state" in ln), None)},
+                                          if "forwarding state" in ln), None),
+                       # XR's Graceful Restart timers for this neighbour,
+                       # the stale timer (RFC 8538 section 4.1) among them.
+                       "gr_lines": [ln.strip() for ln in neighbor.splitlines()
+                                    if re.search(r"(?i)stale|restart time|graceful", ln)]},
             "observed": observed,
             "purged_table_at": purged_t,
             "matches_rfc": observed == sc["predict"],
@@ -839,6 +893,9 @@ def run(args):
             "new_installed": {"rib": sorted(v["rib"] for v in newt.values()),
                               "cef": sorted(v["cef"] for v in newt.values())},
             "obsolete_removed": {"after": o_last, "by": o_gone["t1"] if o_gone else None},
+            "stale_path_s": stale_time(neighbor),
+            "fbit_received": fbit_received(next((ln for ln in neighbor.splitlines()
+                                                 if "forwarding state" in ln), None)),
         })
         write(out, "samples.json", {"pre": pre, "post": post, "new": newt})
 
@@ -854,6 +911,13 @@ def run(args):
                        "was called")
         if any(t <= ev["signal"] for v in newt.values() for t in v.values()):
             raise Stop("router times out of order: a new route installed before the event")
+        if sc["config"] == "retain-replay" and stale_time(neighbor) is None:
+            # Option 2 of #569 rests on the peer's stale timer bounding a
+            # route the controller never replays (RFC 8538 section 4.1).
+            raise Stop("no finite stale-path time in XR's `show bgp neighbor`")
+        if "fbit" in sc and res["fbit_received"] is not sc["fbit"]:
+            raise Stop(f"Forwarding State bit at the router: {res['router']['fbit_line']!r}, "
+                       f"wanted {'set' if sc['fbit'] else 'clear'}")
         if sc.get("hard"):
             if sp_rib or sp_cef:
                 raise Stop(f"table short at the router: RIB min {res['min']['rib']}, "
@@ -912,7 +976,8 @@ def report(args):
         line = (f"| {r['scenario']} | {r['count']} | {r['predict']} | {observed} | "
                 f"{observed == r['predict']} | "
                 f"{'FAIL: ' + r['stopped'] if r.get('stopped') else 'PASS'} | "
-                f"table installed again: {'yes' if r.get('census', {}).get('young_table') else 'no'} |")
+                f"table installed again: {'yes' if r.get('census', {}).get('young_table') else 'no'} | "
+                f"F received: {fbit_word(r.get('fbit_received'))} |")
         if args.timings and not r.get("stopped"):
             ev, rt = r["event"], r["router"]
             up = rt["up"][-1] if rt["up"] else None
