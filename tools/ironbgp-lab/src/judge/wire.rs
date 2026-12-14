@@ -1,0 +1,619 @@
+//! The session as captured, decoded by tshark: an independent BGP decoder,
+//! so the judge does not read the wire with ironbgp's own codec.
+//!
+//! tshark writes one JSON object per frame (`-T json --no-duplicate-keys`),
+//! which this module reads as a stream, one frame at a time, so a large
+//! capture is never held as one JSON tree. A frame can carry several BGP
+//! messages (`bgp` is then an array); a message that spans frames is decoded
+//! once, at the frame that completes it, which is the time it arrived.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
+use std::net::IpAddr;
+use std::sync::Arc;
+
+use serde::de::{SeqAccess, Visitor};
+use serde_json::Value;
+
+use super::model::{Family, Net, Origin, PeerRoute, SPEAKER_V4};
+
+/// One BGP message.
+#[derive(Debug, Clone)]
+pub struct Msg {
+    /// Arrival time at the router's interface, seconds since the epoch.
+    pub t: f64,
+    /// tshark's TCP stream index: one per BGP connection.
+    pub stream: u64,
+    /// Sent by the speaker (198.51.100.2), not the router.
+    pub from_speaker: bool,
+    pub kind: Kind,
+}
+
+#[derive(Debug, Clone)]
+pub enum Kind {
+    Open,
+    Keepalive,
+    Notification,
+    /// ROUTE-REFRESH (RFC 2918) for one address family, when its AFI is
+    /// IPv4 (1) or IPv6 (2).
+    RouteRefresh(Option<Family>),
+    Update {
+        withdrawn: Vec<Net>,
+        announced: Vec<(Net, Arc<PeerRoute>)>,
+    },
+    Other(u64),
+}
+
+/// A capture, decoded.
+#[derive(Debug, Default)]
+pub struct Capture {
+    pub msgs: Vec<Msg>,
+    pub frames: u64,
+    /// Fields tshark gave that the decoder did not understand; any is a
+    /// harness failure, since a misread message would be judged wrongly.
+    pub problems: Vec<String>,
+    /// The first FIN or RST of each TCP stream, from a second tshark pass
+    /// (`closes`): when the session it carried ended.
+    pub closes: BTreeMap<u64, f64>,
+}
+
+impl Capture {
+    /// Streams in which the speaker sent an UPDATE: one per established
+    /// session. An OPEN alone does not count: a connection that lost a
+    /// collision, or that the router never answered, carries one too.
+    #[must_use]
+    pub fn sessions(&self) -> BTreeSet<u64> {
+        self.msgs
+            .iter()
+            .filter(|m| m.from_speaker && matches!(m.kind, Kind::Update { .. }))
+            .map(|m| m.stream)
+            .collect()
+    }
+
+    /// UPDATE messages the speaker sent.
+    #[must_use]
+    pub fn updates(&self) -> usize {
+        self.msgs
+            .iter()
+            .filter(|m| m.from_speaker && matches!(m.kind, Kind::Update { .. }))
+            .count()
+    }
+}
+
+/// Decodes tshark's JSON from `reader`.
+///
+/// # Errors
+///
+/// When the JSON itself does not parse.
+pub fn decode(reader: impl Read) -> Result<Capture, String> {
+    struct Each<'a>(&'a mut Capture);
+    impl<'de> Visitor<'de> for Each<'_> {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a JSON array of frames")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+            while let Some(v) = seq.next_element::<Value>()? {
+                self.0.frames += 1;
+                frame(&v, self.0);
+            }
+            Ok(())
+        }
+    }
+    let mut cap = Capture::default();
+    let mut de = serde_json::Deserializer::from_reader(std::io::BufReader::new(reader));
+    serde::Deserializer::deserialize_seq(&mut de, Each(&mut cap)).map_err(|e| e.to_string())?;
+    Ok(cap)
+}
+
+/// The first FIN or RST of each stream, from `tshark -T fields -e
+/// tcp.stream -e frame.time_epoch` over those frames.
+///
+/// # Errors
+///
+/// A line that is not a stream number and a time.
+pub fn closes(text: &str) -> Result<BTreeMap<u64, f64>, String> {
+    let mut out: BTreeMap<u64, f64> = BTreeMap::new();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let mut it = line.split('\t');
+        let (Some(s), Some(t)) = (it.next(), it.next()) else {
+            return Err(format!("tshark closes: {line:?}"));
+        };
+        let s: u64 = s
+            .trim()
+            .parse()
+            .map_err(|_| format!("tshark closes: {line:?}"))?;
+        let t = parse_time(t.trim())?;
+        let e = out.entry(s).or_insert(t);
+        *e = e.min(t);
+    }
+    Ok(out)
+}
+
+fn as_list(v: &Value) -> Vec<&Value> {
+    match v {
+        Value::Array(a) => a.iter().collect(),
+        Value::Null => Vec::new(),
+        other => vec![other],
+    }
+}
+
+fn s<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+    v.get(key).and_then(Value::as_str)
+}
+
+fn num(v: &Value, key: &str) -> Option<u64> {
+    s(v, key).and_then(|x| x.parse().ok())
+}
+
+fn frame(v: &Value, cap: &mut Capture) {
+    let Some(layers) = v.pointer("/_source/layers") else {
+        cap.problems.push("a frame without layers".into());
+        return;
+    };
+    let Some(bgp) = layers.get("bgp") else {
+        return;
+    };
+    let t = match layers
+        .get("frame")
+        .and_then(|f| s(f, "frame.time_epoch"))
+        .map(parse_time)
+    {
+        Some(Ok(t)) => t,
+        Some(Err(e)) => {
+            cap.problems.push(e);
+            return;
+        }
+        None => {
+            cap.problems.push("a frame without frame.time_epoch".into());
+            return;
+        }
+    };
+    let Some(stream) = layers.get("tcp").and_then(|t| num(t, "tcp.stream")) else {
+        cap.problems
+            .push(format!("a BGP frame at {t} without tcp.stream"));
+        return;
+    };
+    let src = layers
+        .get("ip")
+        .and_then(|i| s(i, "ip.src"))
+        .or_else(|| layers.get("ipv6").and_then(|i| s(i, "ipv6.src")));
+    let from_speaker = src.is_some_and(|a| a.parse::<IpAddr>() == Ok(IpAddr::V4(SPEAKER_V4)));
+    for m in as_list(bgp) {
+        // A frame can hold the tail of a message tshark could not
+        // reassemble: no type, no message.
+        let Some(ty) = num(m, "bgp.type") else {
+            cap.problems
+                .push(format!("a BGP message without a type at {t}"));
+            continue;
+        };
+        let kind = match ty {
+            1 => Kind::Open,
+            2 => match update(m) {
+                Ok(k) => k,
+                Err(e) => {
+                    cap.problems.push(format!("UPDATE at {t}: {e}"));
+                    continue;
+                }
+            },
+            3 => Kind::Notification,
+            4 => Kind::Keepalive,
+            5 => Kind::RouteRefresh(match num(m, "bgp.route_refresh.afi") {
+                Some(1) => Some(Family::Ipv4),
+                Some(2) => Some(Family::Ipv6),
+                _ => None,
+            }),
+            other => Kind::Other(other),
+        };
+        cap.msgs.push(Msg {
+            t,
+            stream,
+            from_speaker,
+            kind,
+        });
+    }
+}
+
+/// The prefixes under an NLRI-like object: tshark keys each by its text
+/// (`198.18.0.1/32`); a prefix listed twice in one message becomes an array
+/// and is returned twice.
+fn prefixes(v: Option<&Value>) -> Result<Vec<Net>, String> {
+    let Some(Value::Object(map)) = v else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for (k, child) in map {
+        let n = Net::parse(k)?;
+        for _ in 0..as_list(child).len().max(1) {
+            out.push(n);
+        }
+    }
+    Ok(out)
+}
+
+/// Every object under `v` (itself included) that has the key `key`.
+fn find_with<'a>(v: &'a Value, key: &str, out: &mut Vec<&'a Value>) {
+    match v {
+        Value::Object(map) => {
+            if map.contains_key(key) {
+                out.push(v);
+                return;
+            }
+            for child in map.values() {
+                find_with(child, key, out);
+            }
+        }
+        Value::Array(a) => {
+            for child in a {
+                find_with(child, key, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn update(m: &Value) -> Result<Kind, String> {
+    let mut withdrawn = prefixes(m.get("bgp.update.withdrawn_routes"))?;
+    let mut nlri = prefixes(m.get("bgp.update.nlri"))?;
+    let mut mp_nlri = Vec::new();
+    let mut origin = None;
+    let mut as_path = Vec::new();
+    let mut next_hop = None;
+    let mut mp_next_hop = None;
+    let mut med = None;
+    let mut local_pref = None;
+    let mut communities = Vec::new();
+    let mut large = Vec::new();
+    let mut other = Vec::new();
+    let attrs = m
+        .get("bgp.update.path_attributes")
+        .and_then(|a| a.get("bgp.update.path_attribute"))
+        .map(as_list)
+        .unwrap_or_default();
+    for a in attrs {
+        let code = num(a, "bgp.update.path_attribute.type_code")
+            .ok_or("a path attribute without a type code")?;
+        match code {
+            1 => {
+                origin = Some(match num(a, "bgp.update.path_attribute.origin") {
+                    Some(0) => Origin::Igp,
+                    Some(1) => Origin::Egp,
+                    Some(2) => Origin::Incomplete,
+                    o => return Err(format!("ORIGIN {o:?}")),
+                });
+            }
+            2 => {
+                let segs = a
+                    .get("bgp.update.path_attribute.as_path_segment")
+                    .map(as_list)
+                    .unwrap_or_default();
+                for seg in segs {
+                    let asns: Vec<&str> = seg
+                        .get("bgp.update.path_attribute.as_path_segment.as4")
+                        .or_else(|| seg.get("bgp.update.path_attribute.as_path_segment.as2"))
+                        .map(as_list)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(Value::as_str)
+                        .collect();
+                    match num(seg, "bgp.update.path_attribute.as_path_segment.type") {
+                        Some(2) => as_path.push(asns.join(" ")),
+                        Some(1) => as_path.push(format!("{{{}}}", asns.join(","))),
+                        t => return Err(format!("AS_PATH segment type {t:?}")),
+                    }
+                }
+            }
+            3 => {
+                next_hop = Some(
+                    s(a, "bgp.update.path_attribute.next_hop")
+                        .ok_or("NEXT_HOP without an address")?
+                        .parse::<IpAddr>()
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            4 => med = num(a, "bgp.update.path_attribute.multi_exit_disc"),
+            5 => local_pref = num(a, "bgp.update.path_attribute.local_pref"),
+            8 => {
+                let cs = a
+                    .get("bgp.update.path_attribute.communities")
+                    .and_then(|c| c.get("bgp.update.path_attribute.community"))
+                    .map(as_list)
+                    .unwrap_or_default();
+                for c in cs {
+                    let asn = num(c, "bgp.update.path_attribute.community_as");
+                    let val = num(c, "bgp.update.path_attribute.community_value");
+                    match (asn, val) {
+                        (Some(x), Some(y)) if x <= 0xffff && y <= 0xffff => {
+                            #[allow(clippy::cast_possible_truncation)]
+                            communities.push(((x as u32) << 16) | y as u32);
+                        }
+                        // Well-known communities are decoded without the
+                        // AS/value pair; keep them visible as unexpected.
+                        _ => other.push(format!("community {c}")),
+                    }
+                }
+            }
+            14 => {
+                let afi = num(a, "bgp.update.path_attribute.mp_reach_nlri.afi");
+                if afi != Some(2) {
+                    other.push(format!("MP_REACH_NLRI AFI {afi:?}"));
+                }
+                let hops: Vec<IpAddr> = a
+                    .get("bgp.update.path_attribute.mp_reach_nlri.next_hop_tree")
+                    .and_then(|t| t.get("bgp.update.path_attribute.mp_reach_nlri.next_hop.ipv6"))
+                    .map(as_list)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(Value::as_str)
+                    .filter_map(|x| x.parse().ok())
+                    .collect();
+                // RFC 2545 §3: the global address, then optionally a
+                // link-local one.
+                mp_next_hop = hops.into_iter().find(|h| match h {
+                    IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) != 0xfe80,
+                    IpAddr::V4(_) => true,
+                });
+                mp_nlri = prefixes(a.get("bgp.update.path_attribute.mp_reach_nlri"))?;
+            }
+            15 => {
+                withdrawn.extend(prefixes(
+                    a.get("bgp.update.path_attribute.mp_unreach_nlri"),
+                )?);
+            }
+            32 => {
+                // tshark 4.6 nests each value's fields (`bgp.large_communities.ga`,
+                // `.ldp1`, `.ldp2`) under the attribute; find every object that
+                // holds a global administrator, wherever it sits.
+                let mut found = Vec::new();
+                find_with(a, "bgp.large_communities.ga", &mut found);
+                if found.is_empty() {
+                    other.push("LARGE_COMMUNITY with no value decoded".into());
+                }
+                for l in found {
+                    // One value per object, or, when tshark folds repeated
+                    // keys of one object, parallel arrays.
+                    let col = |k: &str| -> Vec<Option<u32>> {
+                        l.get(k)
+                            .map(as_list)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|x| x.as_str().and_then(|x| x.parse().ok()))
+                            .collect()
+                    };
+                    let (g, d1, d2) = (
+                        col("bgp.large_communities.ga"),
+                        col("bgp.large_communities.ldp1"),
+                        col("bgp.large_communities.ldp2"),
+                    );
+                    if g.len() != d1.len() || g.len() != d2.len() {
+                        other.push(format!("large community {l}"));
+                        continue;
+                    }
+                    for i in 0..g.len() {
+                        match (g[i], d1[i], d2[i]) {
+                            (Some(g), Some(d1), Some(d2)) => large.push([g, d1, d2]),
+                            _ => other.push(format!("large community {l}")),
+                        }
+                    }
+                }
+            }
+            c => other.push(format!("attribute type {c}")),
+        }
+    }
+    let mut announced = Vec::new();
+    let large_set: BTreeSet<[u32; 3]> = large.iter().copied().collect();
+    if large_set.len() != large.len() {
+        other.push("a large community repeated (RFC 8092 §3)".into());
+    }
+    let base = |hop: Option<IpAddr>| -> Result<Arc<PeerRoute>, String> {
+        Ok(Arc::new(PeerRoute {
+            origin: origin.ok_or("announcement without ORIGIN")?,
+            as_path: as_path.join(" "),
+            next_hop: hop.ok_or("announcement without a next hop")?,
+            med: med.and_then(|m| u32::try_from(m).ok()),
+            local_pref: local_pref.and_then(|m| u32::try_from(m).ok()),
+            communities: communities.iter().copied().collect(),
+            large: large_set.clone(),
+            other: other.clone(),
+        }))
+    };
+    if !nlri.is_empty() {
+        let r = base(next_hop)?;
+        for p in nlri.drain(..) {
+            announced.push((p, r.clone()));
+        }
+    }
+    if !mp_nlri.is_empty() {
+        let r = base(mp_next_hop)?;
+        for p in mp_nlri {
+            announced.push((p, r.clone()));
+        }
+    }
+    Ok(Kind::Update {
+        withdrawn,
+        announced,
+    })
+}
+
+/// `2026-12-14T14:54:46.330130000Z` (tshark 4.6's `frame.time_epoch`) or a
+/// plain number of seconds (older tshark), to seconds since the epoch.
+///
+/// # Errors
+///
+/// When it is neither.
+pub fn parse_time(text: &str) -> Result<f64, String> {
+    if let Ok(x) = text.parse::<f64>() {
+        return Ok(x);
+    }
+    let bad = || format!("time {text:?}");
+    let body = text.strip_suffix('Z').ok_or_else(bad)?;
+    let (date, time) = body.split_once('T').ok_or_else(bad)?;
+    let d: Vec<i64> = date
+        .split('-')
+        .map(|x| x.parse().map_err(|_| bad()))
+        .collect::<Result<_, _>>()?;
+    let (hms, frac) = time.split_once('.').unwrap_or((time, "0"));
+    let h: Vec<i64> = hms
+        .split(':')
+        .map(|x| x.parse().map_err(|_| bad()))
+        .collect::<Result<_, _>>()?;
+    if d.len() != 3 || h.len() != 3 {
+        return Err(bad());
+    }
+    let frac: f64 = format!("0.{frac}").parse().map_err(|_| bad())?;
+    // Days from the civil date (Howard Hinnant's algorithm).
+    let (y, m, day) = (d[0] - i64::from(d[1] <= 2), d[1], d[2]);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    #[allow(clippy::cast_precision_loss)]
+    Ok((days * 86_400 + h[0] * 3600 + h[1] * 60 + h[2]) as f64 + frac)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// tshark 4.6 `-T fields` output from a restart capture: both ends'
+    /// FIN per stream; the earliest is the close.
+    #[test]
+    fn a_stream_closes_at_its_first_fin_or_rst() {
+        let text = "1\t1797264220.646906000\n1\t1797264220.646751000\n\n2\t1797264225.483022000\n";
+        let c = closes(text).unwrap();
+        assert_eq!(c.len(), 2);
+        assert!((c[&1] - 1_797_264_220.646_751).abs() < 1e-6);
+        assert!(closes("x\t1.0").is_err());
+        assert!(closes("1").is_err());
+    }
+
+    #[test]
+    fn times_parse_in_both_formats() {
+        assert_eq!(parse_time("1797260086.33").unwrap(), 1_797_260_086.33);
+        // `date -u -d 2026-12-14T14:54:46Z +%s` = 1797260086.
+        let t = parse_time("2026-12-14T14:54:46.330130000Z").unwrap();
+        assert!((t - 1_797_260_086.330_13).abs() < 1e-6, "{t}");
+        assert_eq!(parse_time("1970-01-01T00:00:00Z").unwrap(), 0.0);
+        assert_eq!(parse_time("2000-03-01T00:00:00.5Z").unwrap(), 951_868_800.5);
+        assert!(parse_time("yesterday").is_err());
+    }
+
+    /// A capture as tshark 4.6.9 printed it for the lab, trimmed to the
+    /// fields the decoder reads: OPENs, two messages in one frame, IPv4 and
+    /// IPv6 announcements, and both kinds of withdrawal.
+    const SAMPLE: &str = include_str!("../../tests/fixtures/judge-tshark.json");
+
+    #[test]
+    fn the_sample_capture_decodes() {
+        let cap = decode(SAMPLE.as_bytes()).unwrap();
+        assert!(cap.problems.is_empty(), "{:?}", cap.problems);
+        assert_eq!(cap.sessions().len(), 1);
+        let mut ann = Vec::new();
+        let mut wd = Vec::new();
+        for m in &cap.msgs {
+            if let Kind::Update {
+                withdrawn,
+                announced,
+            } = &m.kind
+                && m.from_speaker
+            {
+                wd.extend(withdrawn.iter().map(ToString::to_string));
+                ann.extend(announced.iter().map(|(p, r)| (p.to_string(), r.clone())));
+            }
+        }
+        assert_eq!(wd, vec!["198.18.0.1/32", "2001:db8:1::/48"]);
+        let v4 = &ann.iter().find(|(p, _)| p == "198.18.0.1/32").unwrap().1;
+        assert_eq!(v4.as_path, "64496");
+        assert_eq!(v4.next_hop.to_string(), "198.51.100.2");
+        assert_eq!(
+            v4.communities.iter().copied().collect::<Vec<_>>(),
+            vec![
+                super::super::model::community(64496, 100),
+                super::super::model::community(64496, 666)
+            ]
+        );
+        let v6 = &ann.iter().find(|(p, _)| p == "2001:db8:1::/48").unwrap().1;
+        assert_eq!(v6.next_hop.to_string(), "2001:db8:100::2");
+        assert_eq!(
+            v6.communities.iter().copied().collect::<Vec<_>>(),
+            vec![super::super::model::community(64496, 5)]
+        );
+        assert_eq!(v6.med, None);
+        assert_eq!(v6.local_pref, None);
+        assert!(v6.other.is_empty());
+    }
+
+    /// MED, LOCAL_PREF and large communities, with tshark 4.6.9's field
+    /// names (`tshark -G fields`), which ironbgpd does not send an eBGP peer
+    /// in the lab and so the captured sample cannot show.
+    #[test]
+    fn med_local_pref_and_large_communities_decode() {
+        let frame = serde_json::json!([{"_source": {"layers": {
+            "frame": {"frame.time_epoch": "1.0"},
+            "ip": {"ip.src": "198.51.100.2"},
+            "tcp": {"tcp.stream": "0"},
+            "bgp": {"bgp.type": "2",
+                "bgp.update.path_attributes": {"bgp.update.path_attribute": [
+                    {"bgp.update.path_attribute.type_code": "1", "bgp.update.path_attribute.origin": "2"},
+                    {"bgp.update.path_attribute.type_code": "2"},
+                    {"bgp.update.path_attribute.type_code": "3", "bgp.update.path_attribute.next_hop": "198.51.100.2"},
+                    {"bgp.update.path_attribute.type_code": "4", "bgp.update.path_attribute.multi_exit_disc": "7"},
+                    {"bgp.update.path_attribute.type_code": "5", "bgp.update.path_attribute.local_pref": "300"},
+                    {"bgp.update.path_attribute.type_code": "32", "bgp.large_communities": {
+                        "bgp.large_communities.ga": ["64496", "64496"],
+                        "bgp.large_communities.ldp1": ["1", "1"],
+                        "bgp.large_communities.ldp2": ["2", "3"]}}
+                ]},
+                "bgp.update.nlri": {"198.18.0.0/24": {}}}
+        }}}]);
+        let cap = decode(frame.to_string().as_bytes()).unwrap();
+        let Kind::Update { announced, .. } = &cap.msgs[0].kind else {
+            panic!()
+        };
+        let r = &announced[0].1;
+        assert_eq!(
+            (r.med, r.local_pref, r.origin),
+            (Some(7), Some(300), Origin::Incomplete)
+        );
+        assert_eq!(
+            r.large.iter().copied().collect::<Vec<_>>(),
+            vec![[64496, 1, 2], [64496, 1, 3]]
+        );
+        assert!(r.other.is_empty(), "{:?}", r.other);
+    }
+
+    #[test]
+    fn an_unknown_attribute_is_kept_as_a_difference() {
+        let frame = serde_json::json!([{"_source": {"layers": {
+            "frame": {"frame.time_epoch": "1.0"},
+            "ip": {"ip.src": "198.51.100.2"},
+            "tcp": {"tcp.stream": "0"},
+            "bgp": {"bgp.type": "2",
+                "bgp.update.path_attributes": {"bgp.update.path_attribute": [
+                    {"bgp.update.path_attribute.type_code": "1", "bgp.update.path_attribute.origin": "0"},
+                    {"bgp.update.path_attribute.type_code": "2"},
+                    {"bgp.update.path_attribute.type_code": "3", "bgp.update.path_attribute.next_hop": "198.51.100.2"},
+                    {"bgp.update.path_attribute.type_code": "6"}
+                ]},
+                "bgp.update.nlri": {"198.18.0.0/24": {}}}
+        }}}]);
+        let cap = decode(frame.to_string().as_bytes()).unwrap();
+        let Kind::Update { announced, .. } = &cap.msgs[0].kind else {
+            panic!()
+        };
+        assert_eq!(announced[0].1.other, vec!["attribute type 6".to_owned()]);
+    }
+
+    #[test]
+    fn a_message_without_a_type_is_a_problem_not_a_skip() {
+        let frame = serde_json::json!([{"_source": {"layers": {
+            "frame": {"frame.time_epoch": "1.0"},
+            "tcp": {"tcp.stream": "0"},
+            "bgp": {"bgp.length": "40"}
+        }}}]);
+        let cap = decode(frame.to_string().as_bytes()).unwrap();
+        assert_eq!(cap.problems.len(), 1);
+    }
+}
