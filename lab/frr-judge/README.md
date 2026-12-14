@@ -53,7 +53,7 @@ which records each `SetExportDefault`.
 | `judge.latency.<f>` | a request not replaced within its limit is not on the wire within that limit, measured from its ledger time to the first UPDATE that puts the prefix in the requested state; p50, p99 and max are reported. The limit is `--latency-limit` (60 s) for an announcement and `--withdraw-limit` (10 s) for a withdrawal. A session reset takes the router's routes away, so it stands in for a withdrawal, timed at the connection's first FIN or RST in the capture (or the next session's start), and only within the withdrawal limit: a withdrawal lost before a later reset fails. Each withdrawal a reset stood in for is counted and listed (`withdrawals_delivered_by_reset` in `judge.json`) |
 | `judge.churn.<f>` | in any session, an UPDATE repeats what the router already holds (RFC 4271 §9.2: "SHOULD NOT advertise ... the same BGP route as was previously advertised"; a ROUTE-REFRESH from the router allows each prefix of its family one unchanged copy, used up once), moves a prefix to a state nobody asked for or back past one already delivered (a withdraw and re-announce nobody asked for), or a prefix changes more often than it was asked to, plus one resynchronisation per session |
 | `judge.refusal.<f>` | (`low`, `refusal`) the routes FRR's policy refused are not exactly those the ledger put in the refused ranges, or none were sent there |
-| `judge.sessions` | the number of BGP sessions on the wire (connections in which the speaker sent an UPDATE) is not 1 plus the resets the scenario made |
+| `judge.sessions` | the number of BGP sessions on the wire (connections in which the speaker sent an UPDATE) is not 1 plus the resets the scenario made, or the last one closed (a FIN or RST in the capture) before the capture stopped: no scenario closes the session it ends in, so that is a session lost that nobody asked for |
 
 Harness assertions fail the run too: the deploy, the session, the API, the
 driver's RPCs (`harness.driver`), reading the router (`harness.router_read`),
@@ -143,7 +143,7 @@ tshark -r captures/session.pcap -Y 'bgp.nlri_prefix == 198.18.0.1 || bgp.withdra
 ## Negative controls
 
 `just lab-judge-controls` runs the `low` scenario five times, then `flap`
-twice. Each baseline must pass; each control must fail the named verdict in **both** families, and
+twice and `policy-reject` once. Each baseline must pass; each control must fail the named verdict in **both** families, and
 that verdict must have run, and nothing but judge verdicts may fail
 (`control_case`): a control whose router read or capture failed would fail
 its verdict for that reason alone, so it does not count.
@@ -156,6 +156,7 @@ its verdict for that reason alone, so it does not count.
 | `duplicate` (`--mutant duplicate-updates:2`) | ironbgpd built with the `lab-mutants` feature sends every 2nd UPDATE twice | `judge.churn.*` |
 | `flap-baseline` | none, under `flap` | nothing |
 | `withdrawal-lost-before-reset` (`--mutant drop-withdrawals:2`, under `flap`) | the `lab-mutants` ironbgpd sends a KEEPALIVE in place of its first two withdrawal-only UPDATEs: the withdrawals that `flap` makes more than the withdrawal limit before its reset | `judge.latency.*`, while `judge.rib.set.*`, `judge.wire.set.*` and `judge.last_intent.*` pass: the reset hid the loss from every end state |
+| `session-lost-after-empty` (`--mutant lost-session:1`, under `policy-reject`) | once the export policy has emptied the router's table, the lab shuts the session down at the router (`neighbor shutdown`), which the scenario does not declare | `judge.sessions`, while the set and latency verdicts pass: an empty table looks the same with or without a session |
 
 The first three are in the driver: it records what the scenario asked for
 and sends something else, which is what a daemon losing, altering or holding
