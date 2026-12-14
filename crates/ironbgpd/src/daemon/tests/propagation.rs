@@ -1108,7 +1108,7 @@ fn update_propagates_exactly_the_best_path_changes() {
     let p = nlri("203.0.113.0/24");
     let mut obs = rx.remove(&c).unwrap();
     let mut step = |state: &mut DaemonState, from: IpAddr, msg: UpdateMessage| {
-        let expired = Instant::now()
+        let expired = crate::daemon::MraiInstant::now()
             .checked_sub(MRAI + std::time::Duration::from_secs(1))
             .expect("the clock is past one MRAI interval");
         for peer in [a, b, c] {

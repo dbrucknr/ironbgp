@@ -34,6 +34,7 @@ fn gobgp_peer_params(gobgp_ip: std::net::Ipv4Addr) -> AddPeerParams {
         md5_password: None,
         originated_next_hop_v4: ironbgp_client::types::OriginatedNextHop::default(),
         originated_next_hop_v6: ironbgp_client::types::OriginatedNextHop::default(),
+        advertisement_interval: None,
     }
 }
 

@@ -1025,6 +1025,7 @@ fn peer_config(setup: &Setup, k: usize) -> config::PeerConfig {
         hold_time: None,
         shutdown_message: None,
         connect_retry_time: None,
+        advertisement_interval: None,
         max_prefixes_v4: None,
         max_prefixes_v6: None,
         max_prefixes_restart: None,
@@ -1416,14 +1417,14 @@ impl Driver {
     fn mrai_expired(&mut self) -> Result<(), String> {
         self.tick();
         self.mrai_expired_at = self.model.tick;
-        let past = Instant::now()
+        let past = super::MraiInstant::now()
             .checked_sub(super::MRAI + Duration::from_secs(1))
             .expect("monotonic clock far enough from its epoch");
         for k in 0..PEERS {
             self.state.mrai.backdate_peer(peer_ip(k), past);
             self.state.mrai_v6.backdate_peer(peer_ip(k), past);
         }
-        // As the event loop's MRAI tick.
+        // As the event loop's MRAI release.
         self.state.flush_pending();
         if self.state.has_mrai_pending() {
             self.state.flush_mrai_pending();

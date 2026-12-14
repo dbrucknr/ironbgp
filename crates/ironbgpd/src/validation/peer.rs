@@ -111,6 +111,18 @@ fn check_timers(peer: &PeerConfig, report: &mut Report) {
              (RFC 4271 §8.2.2: the value SHOULD be large enough to allow TCP initialization)",
         );
     }
+    if let Some(interval) = peer.advertisement_interval
+        && interval > crate::daemon::MAX_ADVERTISEMENT_INTERVAL_SECS
+    {
+        report.error(
+            field(peer, "advertisement_interval"),
+            format!(
+                "{interval} seconds is over the {} allowed: it holds a changed route back that \
+                 long (RFC 4271 §9.2.1.1); the value is in seconds",
+                crate::daemon::MAX_ADVERTISEMENT_INTERVAL_SECS
+            ),
+        );
+    }
 }
 
 /// The automatic-restart wait (RFC 4271 §8.1.1 `IdleHoldTime`).

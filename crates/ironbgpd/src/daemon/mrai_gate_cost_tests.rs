@@ -35,15 +35,17 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use super::mrai::MraiInstant as Instant;
 
 use ironbgp_rib::{Route, RouteBuilder};
 use ironbgp_session::message::{Capability, UpdateMessage};
 use ironbgp_types::{AfiSafi, AsPath, Med, NextHop, Nlri, Origin, PeerType};
 use tokio::sync::mpsc;
 
+use super::mrai::gate_costs;
 use super::mutants::{self, Mutant};
-use super::route::gate_costs;
 use super::{DaemonState, MRAI};
 use crate::daemon::tests::make_state;
 
@@ -63,6 +65,8 @@ fn established() -> (DaemonState, Receivers) {
         LOCAL_AS,
         &[(IpAddr::V4(EBGP), 65003), (IpAddr::V4(IBGP), LOCAL_AS)],
     );
+    // RFC 4271 §10's suggested 30 s: the default is none (ADR-091).
+    state.set_advertisement_interval(IpAddr::V4(EBGP), 30);
     let caps = [Capability::MultiProtocol(AfiSafi::IPV4_UNICAST)];
     state.on_established(
         IpAddr::V4(EBGP),

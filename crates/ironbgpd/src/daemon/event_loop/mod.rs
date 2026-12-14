@@ -14,7 +14,7 @@ use futures::{StreamExt as _, future::BoxFuture, stream::FuturesUnordered};
 use ironbgp_session::transport::{SessionCommand, SessionEvent};
 use tokio::sync::{RwLock, mpsc, oneshot, watch};
 
-use super::{DaemonState, MRAI};
+use super::DaemonState;
 use crate::supervision::health::{HEARTBEAT_INTERVAL, Heartbeat};
 
 pub(in crate::daemon) mod batch;
@@ -99,13 +99,9 @@ pub(crate) async fn run_event_loop_quiescable(
 ) {
     // Set when asked to stop: where to send the receiver.
     let mut handover = None;
-    // MRAI flush timer — fires every MRAI/2 so suppressed eBGP routes are
-    // re-advertised within one interval of their window expiring (RFC 4271 §9.2.1.1).
-    // The first tick fires immediately but is a no-op (no sessions yet); subsequent
-    // ticks are spaced MRAI/2 apart. MissedTickBehavior::Delay prevents burst
-    // catch-up when the event loop is held under a write lock for an extended period.
-    let mut mrai_timer = tokio::time::interval(MRAI / 2);
-    mrai_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // For the negative control that puts back the 15 s tick (#512).
+    #[cfg(test)]
+    let tick_origin = tokio::time::Instant::now();
 
     // Wakes an idle loop so that it beats. Under load, each iteration does.
     let mut heartbeat_timer = tokio::time::interval(HEARTBEAT_INTERVAL);
@@ -115,6 +111,9 @@ pub(crate) async fn run_event_loop_quiescable(
     // for room in them. Each resolves to the peer and session it was for.
     let room_requests = Arc::clone(&state.read().await.room);
     let mut room: FuturesUnordered<BoxFuture<'static, (IpAddr, u64)>> = FuturesUnordered::new();
+    // Rung when a hold made outside the loop ends sooner than the MRAI
+    // wake-up it is waiting for (#512).
+    let mrai_wake = Arc::clone(&state.read().await.mrai_wake);
     // Re-runs of selection a kernel routing-table change still owes (#421),
     // one bounded hold at a time; a loop that replaces another picks them up.
     let mut fib_recompute_owed = state.read().await.fib_recompute_owed();
@@ -238,7 +237,25 @@ pub(crate) async fn run_event_loop_quiescable(
                 }
             } => timers::on_max_prefix_idle_expired(&state, &stop_senders).await,
 
-            _ = mrai_timer.tick() => timers::on_mrai_tick(&state).await,
+            // RFC 4271 §9.2.1.1: "the last route selected SHALL be advertised
+            // at the end of MinRouteAdvertisementIntervalTimer". Wakes when
+            // the first held-back destination's interval ends, not on a tick
+            // (#512: a 15 s tick added up to 15 s to a 30 s interval);
+            // dormant while nothing is held. Read with a temporary guard, as
+            // above.
+            () = async {
+                let next = state.read().await.next_mrai_release();
+                #[cfg(test)]
+                let next = next.map(|d| mrai_release_on_tick(tick_origin, d));
+                match next {
+                    Some(d) => tokio::time::sleep_until(d).await,
+                    None    => std::future::pending::<()>().await,
+                }
+            } => timers::on_mrai_release(&state).await,
+
+            // A sooner release than the one waited for above: go round, and
+            // read it again.
+            () = mrai_wake.notified() => {}
 
             // Idle or not, show that the state lock can still be had: a
             // loop that cannot take it can process nothing. Also the fallback
@@ -250,4 +267,21 @@ pub(crate) async fn run_event_loop_quiescable(
         // The asker may have given up; then nothing reads the events.
         let _ = reply.send(event_rx);
     }
+}
+
+/// Under `Mutant::MraiReleasedOnTick`, the first 15 s tick from `origin` at
+/// or after `due`, as the interval timer before #512 released; else `due`.
+#[cfg(test)]
+fn mrai_release_on_tick(
+    origin: tokio::time::Instant,
+    due: tokio::time::Instant,
+) -> tokio::time::Instant {
+    use super::mutants::{Mutant, active};
+    if !active(Mutant::MraiReleasedOnTick) {
+        return due;
+    }
+    let tick = super::MRAI / 2;
+    let after = due.saturating_duration_since(origin).as_nanos();
+    let ticks = after.div_ceil(tick.as_nanos());
+    origin + tick * u32::try_from(ticks).unwrap_or(u32::MAX)
 }

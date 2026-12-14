@@ -53,10 +53,10 @@ use ironbgp_rib::{AdjRibOut, LocRib, Owed, PeerId, oracle::NextHopOracle};
 use ironbgp_types::{IpAddress, NextHop, Nlri, PeerType};
 
 use super::DaemonState;
+use super::mrai::MraiTracker;
 use super::outbound_queue::{
     EndOfRibStatus, FamilyQueue, HOLD_TIME, HoldBudget, HoldLimits, Revisit, WalkMode, Work,
 };
-use super::route::MraiTracker;
 use super::walk::visit_owes;
 use crate::outbound::{
     NotSent, OutboundDecision, Verdict, WithheldBy, export_verdict_v4, export_verdict_v6,

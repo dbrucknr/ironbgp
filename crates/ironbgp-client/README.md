@@ -349,6 +349,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Send this peer originated routes with the next hop they were given.
         originated_next_hop_v4: OriginatedNextHop::Preserve,
         originated_next_hop_v6: OriginatedNextHop::Rewrite,
+        advertisement_interval: None,
     }).await?;
 
     println!("Peer added.");

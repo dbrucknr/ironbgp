@@ -17,7 +17,7 @@
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ironbgp_rib::oracle::NextHopOracle;
 use ironbgp_rib::{RareAttrs, Route};
@@ -234,7 +234,7 @@ async fn wire(state: &Arc<RwLock<DaemonState>>, receivers: &mut Receivers, step:
     state.flush_pending();
     // Every peer's MinRouteAdvertisementInterval has run out, so what an
     // eBGP peer is owed is sent now (RFC 4271 §9.2.1.1).
-    let past = Instant::now()
+    let past = crate::daemon::MraiInstant::now()
         .checked_sub(MRAI + Duration::from_secs(1))
         .expect("monotonic clock far enough from its epoch");
     for (peer, ..) in PEERS {
