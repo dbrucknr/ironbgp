@@ -16,6 +16,7 @@ mod gr_phase2;
 mod handle_update_basics;
 mod import_policy;
 mod import_reject_metric;
+mod import_workload;
 mod ipv6_outbound;
 mod ipv6_peer_identity;
 mod local_capabilities;
@@ -42,6 +43,7 @@ mod selection_deferral_timer;
 mod session_lifecycle;
 mod stall;
 mod state_props;
+mod update_received_at;
 mod withdrawn_and_announced;
 
 use std::net::{IpAddr, Ipv4Addr};
