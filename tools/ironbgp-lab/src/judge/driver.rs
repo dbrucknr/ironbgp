@@ -1,0 +1,708 @@
+//! The controller: drives ironbgpd through its gRPC API, as a controller
+//! does, and writes the ledger, the judge's only source of what was asked.
+//!
+//! Every request is written to the ledger, with the host time, before the RPC
+//! that carries it is sent. A fault injector here (`Mutant`) makes the driver
+//! send something other than what it recorded, so the judge's verdicts can be
+//! shown to fail; it is never on unless asked for.
+
+use std::collections::{BTreeMap, HashMap};
+use std::io::Write;
+use std::path::Path;
+use std::time::Duration;
+
+use ironbgp_client::types::{LargeCommunity, NextHopRequirement, OriginateRouteParams};
+use ironbgp_client::{DaemonClient, IronbgpClient};
+use serde::Serialize;
+
+use super::model::{Attrs, Entry, Family, Net, Origin, ROUTER_V4, SPEAKER_V4, What, community};
+use crate::exec::now;
+
+/// A deliberate defect for a negative control. The driver records what the
+/// scenario asked for, then sends something else; the judge, which reads
+/// only the record and the router, must fail on the named verdict.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Mutant {
+    /// Every announcement of every Nth prefix (per family) is recorded and
+    /// never sent: `judge.rib.set.<family>`.
+    Drop(u64),
+    /// Every announcement of every Nth prefix (per family) is sent with an
+    /// extra community, 64496:13: `judge.rib.attrs.<family>`.
+    Community(u64),
+    /// Every request for every Nth prefix (per family) is sent the latency
+    /// limit plus 5 s after its recorded time: `judge.latency.<family>`.
+    Delay(u64),
+    /// Not the driver's: the ironbgpd image built with `lab-mutants`, run
+    /// with `IRONBGP_LAB_MUTANT=duplicate-updates:N`, sends every Nth UPDATE
+    /// twice: `judge.churn.<family>`. The driver sends what it records.
+    DuplicateUpdates(u64),
+    /// Not the driver's either: the `lab-mutants` ironbgpd, run with
+    /// `IRONBGP_LAB_MUTANT=drop-withdrawals:K`, sends a KEEPALIVE in place
+    /// of each of its first K withdrawal-only UPDATEs. Run under `flap`,
+    /// whose first withdrawals come more than the withdrawal limit before
+    /// the reset that hides them from every end state:
+    /// `judge.latency.<family>`.
+    DropWithdrawals(u64),
+    /// Not the driver's: once the scenario is done, the lab shuts the
+    /// session down at the router (`neighbor shutdown`, so it stays down)
+    /// without the scenario declaring a reset. Under `policy-reject` the
+    /// expected table is empty, so every end state still matches; only the
+    /// close of the last session shows it: `judge.sessions` (one per run,
+    /// not per family). `lost-session:1`.
+    LostSession(u64),
+}
+
+impl Mutant {
+    /// Parses `drop:N`, `community:N`, `delay:N`, `duplicate-updates:N`,
+    /// `drop-withdrawals:K`.
+    ///
+    /// # Errors
+    ///
+    /// When the text is none of those or N is 0.
+    pub fn parse(s: &str) -> Result<Self, String> {
+        let (k, n) = s
+            .split_once(':')
+            .ok_or_else(|| format!("mutant {s:?}: want KIND:N"))?;
+        let n: u64 = n.parse().map_err(|_| format!("mutant {s:?}: N"))?;
+        if n == 0 {
+            return Err(format!("mutant {s:?}: N must be at least 1"));
+        }
+        Ok(match k {
+            "drop" => Mutant::Drop(n),
+            "community" => Mutant::Community(n),
+            "delay" => Mutant::Delay(n),
+            "duplicate-updates" => Mutant::DuplicateUpdates(n),
+            "drop-withdrawals" => Mutant::DropWithdrawals(n),
+            "lost-session" => Mutant::LostSession(n),
+            _ => return Err(format!("mutant {s:?}: unknown kind")),
+        })
+    }
+
+    /// The verdict this mutant must fail, without the family.
+    #[must_use]
+    pub fn must_fail(self) -> &'static str {
+        match self {
+            Mutant::Drop(_) => "judge.rib.set",
+            Mutant::Community(_) => "judge.rib.attrs",
+            Mutant::Delay(_) | Mutant::DropWithdrawals(_) => "judge.latency",
+            Mutant::DuplicateUpdates(_) => "judge.churn",
+            Mutant::LostSession(_) => "judge.sessions",
+        }
+    }
+
+    /// Whether `must_fail` is judged per family (`.ipv4`, `.ipv6`).
+    #[must_use]
+    pub fn per_family(self) -> bool {
+        !matches!(self, Mutant::LostSession(_))
+    }
+
+    /// The daemon's `IRONBGP_LAB_MUTANT` value, for a mutant that lives in
+    /// ironbgpd (and needs the `lab-mutants` image); `None` for the driver's.
+    #[must_use]
+    pub fn daemon_spec(self) -> Option<String> {
+        match self {
+            Mutant::DuplicateUpdates(n) => Some(format!("duplicate-updates:{n}")),
+            Mutant::DropWithdrawals(k) => Some(format!("drop-withdrawals:{k}")),
+            _ => None,
+        }
+    }
+}
+
+/// One requested change.
+#[derive(Clone, Debug)]
+pub enum Req {
+    Announce(Net, Attrs),
+    Withdraw(Net),
+}
+
+impl Req {
+    #[must_use]
+    pub fn prefix(&self) -> Net {
+        match self {
+            Req::Announce(p, _) | Req::Withdraw(p) => *p,
+        }
+    }
+}
+
+/// One RPC, for the evidence.
+#[derive(Debug, Serialize)]
+pub struct Rpc {
+    pub phase: String,
+    pub op: &'static str,
+    pub routes: usize,
+    pub t: f64,
+    pub seconds: f64,
+    pub error: Option<String>,
+}
+
+pub struct Driver {
+    url: String,
+    client: IronbgpClient,
+    ledger: std::io::BufWriter<std::fs::File>,
+    pub entries: Vec<Entry>,
+    pub rpcs: Vec<Rpc>,
+    mutant: Option<Mutant>,
+    counters: HashMap<Family, u64>,
+    /// Each prefix's place, per family, in order of first request.
+    ordinals: HashMap<Net, u64>,
+    /// Delayed requests: (send at, seq, request).
+    late: Vec<(f64, u64, Req)>,
+    /// The seq of the last request sent for each prefix.
+    sent: HashMap<Net, u64>,
+    /// Routes per RPC.
+    pub batch: usize,
+    pub latency_limit: f64,
+    /// What the controller currently wants announced: replayed after a
+    /// daemon restart.
+    pub wanted: BTreeMap<Net, Attrs>,
+    /// Every request the driver changed or dropped, for the evidence.
+    pub mutated: Vec<String>,
+}
+
+const RPC_TIMEOUT: Duration = Duration::from_secs(120);
+
+async fn rpc<T, E: std::fmt::Display>(
+    f: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<T, String> {
+    match tokio::time::timeout(RPC_TIMEOUT, f).await {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err(format!("no answer within {}s", RPC_TIMEOUT.as_secs())),
+    }
+}
+
+fn params(p: &Net, a: &Attrs) -> OriginateRouteParams {
+    OriginateRouteParams {
+        prefix: p.to_string(),
+        // IPv4: the speaker's own address; IPv6: "" (the speaker's
+        // local_ipv6). Both are what an eBGP peer is sent anyway (RFC 4271
+        // §5.1.3), so the expected next hop does not depend on export rules.
+        next_hop: match p.family() {
+            Family::Ipv4 => SPEAKER_V4.to_string(),
+            Family::Ipv6 => String::new(),
+        },
+        origin: match a.origin {
+            Origin::Igp => ironbgp_client::types::Origin::Igp,
+            Origin::Egp => ironbgp_client::types::Origin::Egp,
+            Origin::Incomplete => ironbgp_client::types::Origin::Incomplete,
+        },
+        communities: a.communities.clone(),
+        large_communities: a
+            .large
+            .iter()
+            .map(|l| LargeCommunity {
+                global_admin: l[0],
+                local_data1: l[1],
+                local_data2: l[2],
+            })
+            .collect(),
+        extended_communities: Vec::new(),
+        local_pref: a.local_pref,
+        med: a.med,
+        next_hop_requirement: NextHopRequirement::default(),
+    }
+}
+
+/// What a disconnect mid-batch did: whether the call finished anyway, and
+/// the daemon's originated count before the batch and after the disconnect.
+#[derive(Debug, Clone, Copy)]
+pub struct Cut {
+    pub finished: bool,
+    pub before: usize,
+    pub held: usize,
+    pub batch: usize,
+}
+
+impl Cut {
+    /// The daemon held part of the batch, not none of it and not all of it:
+    /// the cut landed mid-batch. `announce` for a batch of new routes, else
+    /// a batch of withdrawals of held ones.
+    #[must_use]
+    pub fn partial(&self, announce: bool) -> bool {
+        let done = if announce {
+            self.held.checked_sub(self.before)
+        } else {
+            self.before.checked_sub(self.held)
+        };
+        !self.finished && done.is_some_and(|d| d > 0 && d < self.batch)
+    }
+}
+
+impl Driver {
+    /// # Errors
+    ///
+    /// When the ledger cannot be created or the URL is not valid.
+    pub fn new(
+        url: &str,
+        ledger: &Path,
+        mutant: Option<Mutant>,
+        latency_limit: f64,
+    ) -> Result<Self, String> {
+        let file =
+            std::fs::File::create(ledger).map_err(|e| format!("{}: {e}", ledger.display()))?;
+        Ok(Self {
+            url: url.to_owned(),
+            client: IronbgpClient::connect(url).map_err(|e| e.to_string())?,
+            ledger: std::io::BufWriter::new(file),
+            entries: Vec::new(),
+            rpcs: Vec::new(),
+            mutant: mutant.filter(|m| m.daemon_spec().is_none()),
+            counters: HashMap::new(),
+            ordinals: HashMap::new(),
+            late: Vec::new(),
+            sent: HashMap::new(),
+            batch: 2000,
+            latency_limit,
+            wanted: BTreeMap::new(),
+            mutated: Vec::new(),
+        })
+    }
+
+    fn record(&mut self, t: f64, phase: &str, what: What) -> Result<u64, String> {
+        let seq = self.entries.len() as u64;
+        let e = Entry {
+            seq,
+            t,
+            phase: phase.to_owned(),
+            what,
+        };
+        let line = serde_json::to_string(&e).map_err(|e| e.to_string())?;
+        writeln!(self.ledger, "{line}").map_err(|e| format!("ledger: {e}"))?;
+        self.entries.push(e);
+        Ok(seq)
+    }
+
+    /// Flushes the ledger to disk.
+    ///
+    /// # Errors
+    ///
+    /// When the write fails.
+    pub fn flush(&mut self) -> Result<(), String> {
+        self.ledger.flush().map_err(|e| format!("ledger: {e}"))
+    }
+
+    /// Records a note: something the scenario did that the evidence should
+    /// explain.
+    ///
+    /// # Errors
+    ///
+    /// When the ledger cannot be written.
+    pub fn note(&mut self, phase: &str, text: &str) -> Result<(), String> {
+        self.record(
+            now(),
+            phase,
+            What::Note {
+                text: text.to_owned(),
+            },
+        )?;
+        self.flush()
+    }
+
+    /// A fresh connection to the API: the old one is dropped.
+    ///
+    /// # Errors
+    ///
+    /// When the URL is invalid.
+    pub fn reconnect(&mut self) -> Result<(), String> {
+        self.client = IronbgpClient::connect(self.url.as_str()).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Waits until the API answers with nothing originated (a daemon that
+    /// has just started).
+    ///
+    /// # Errors
+    ///
+    /// When it does not within `timeout` seconds, or answers with routes.
+    pub async fn wait_api_empty(&mut self, timeout: f64) -> Result<(), String> {
+        let deadline = now() + timeout;
+        loop {
+            match rpc(self.client.list_originated_routes()).await {
+                Ok(r) if r.is_empty() => return Ok(()),
+                Ok(r) => return Err(format!("{} routes already originated", r.len())),
+                Err(e) if now() > deadline => return Err(format!("API: {e}")),
+                Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
+            }
+        }
+    }
+
+    /// What the mutant does to `req`: `None` to drop it, `Some(Ok(req))` to
+    /// send it (perhaps changed), `Some(Err(()))` to delay it.
+    fn mutate(&mut self, req: &Req) -> Option<Result<Req, ()>> {
+        let Some(m) = self.mutant else {
+            return Some(Ok(req.clone()));
+        };
+        // Every Nth prefix of a family, counted in order of first request,
+        // is a victim, with every request for it. A victim chosen per
+        // request could be repaired by a later request for the same prefix,
+        // so whether the control showed anything would depend on the
+        // scenario; a victim prefix keeps the defect to the end.
+        let fam = req.prefix().family();
+        let next = self.counters.get(&fam).copied().unwrap_or(0);
+        let ordinal = *self.ordinals.entry(req.prefix()).or_insert_with(|| {
+            self.counters.insert(fam, next + 1);
+            next + 1
+        });
+        let hit = |n: u64| ordinal.is_multiple_of(n);
+        match (m, req) {
+            (Mutant::Drop(n), Req::Announce(p, _)) if hit(n) => {
+                self.mutated.push(format!("dropped announce {p}"));
+                None
+            }
+            (Mutant::Community(n), Req::Announce(p, a)) if hit(n) => {
+                let mut a = a.clone();
+                a.communities.push(community(64496, 13));
+                self.mutated
+                    .push(format!("community 64496:13 added to {p}"));
+                Some(Ok(Req::Announce(*p, a)))
+            }
+            (Mutant::Delay(n), r) if hit(n) => {
+                self.mutated.push(format!("delayed {}", r.prefix()));
+                Some(Err(()))
+            }
+            _ => Some(Ok(req.clone())),
+        }
+    }
+
+    /// Records and sends `reqs`, `batch` routes per RPC: announcements
+    /// (`OriginateRoutes`) then withdrawals (`WithdrawOriginatedRoutes`). A
+    /// prefix may appear once. Each RPC's entries are recorded just before
+    /// it is sent.
+    ///
+    /// # Errors
+    ///
+    /// When an RPC fails or the ledger cannot be written.
+    pub async fn apply(&mut self, phase: &str, reqs: Vec<Req>) -> Result<(), String> {
+        let mut seen = std::collections::HashSet::new();
+        for r in &reqs {
+            if !seen.insert(r.prefix()) {
+                return Err(format!("{phase}: {} twice in one step", r.prefix()));
+            }
+        }
+        let (ann, wd): (Vec<Req>, Vec<Req>) = reqs
+            .into_iter()
+            .partition(|r| matches!(r, Req::Announce(..)));
+        for chunk in ann
+            .chunks(self.batch.max(1))
+            .chain(wd.chunks(self.batch.max(1)))
+        {
+            self.send(phase, chunk.to_vec(), None).await?;
+        }
+        Ok(())
+    }
+
+    /// Records `reqs` (one kind) at one time and sends them in one RPC, or
+    /// with `cut`, starts the RPC and drops it once the daemon's originated
+    /// table has moved from `cut` routes, as a controller that disconnects
+    /// mid-batch.
+    async fn send(
+        &mut self,
+        phase: &str,
+        reqs: Vec<Req>,
+        cut: Option<usize>,
+    ) -> Result<bool, String> {
+        let t = now();
+        let mut out = Vec::new();
+        for r in reqs {
+            let seq = self.record(
+                t,
+                phase,
+                match &r {
+                    Req::Announce(p, a) => What::Announce {
+                        prefix: *p,
+                        attrs: a.clone(),
+                    },
+                    Req::Withdraw(p) => What::Withdraw { prefix: *p },
+                },
+            )?;
+            match &r {
+                Req::Announce(p, a) => {
+                    self.wanted.insert(*p, a.clone());
+                }
+                Req::Withdraw(p) => {
+                    self.wanted.remove(p);
+                }
+            }
+            match self.mutate(&r) {
+                None => {}
+                Some(Err(())) => self.late.push((t + self.latency_limit + 5.0, seq, r)),
+                Some(Ok(m)) => {
+                    self.sent.insert(m.prefix(), seq);
+                    out.push(m);
+                }
+            }
+        }
+        self.flush()?;
+        self.rpc(phase, out, cut).await
+    }
+
+    /// One RPC for `reqs` (all of one kind). `Ok(false)` if it was cancelled.
+    async fn rpc(
+        &mut self,
+        phase: &str,
+        reqs: Vec<Req>,
+        cut: Option<usize>,
+    ) -> Result<bool, String> {
+        if reqs.is_empty() {
+            return Ok(true);
+        }
+        let n = reqs.len();
+        let t = now();
+        let announce = matches!(reqs[0], Req::Announce(..));
+        let call = async {
+            if announce {
+                let ps: Vec<_> = reqs
+                    .iter()
+                    .map(|r| match r {
+                        Req::Announce(p, a) => params(p, a),
+                        Req::Withdraw(_) => unreachable!("one kind per RPC"),
+                    })
+                    .collect();
+                rpc(self.client.originate_routes(ps)).await.map(|_| ())
+            } else {
+                let ps = reqs.iter().map(|r| r.prefix().to_string()).collect();
+                rpc(self.client.withdraw_originated_routes(ps))
+                    .await
+                    .map(|_| ())
+            }
+        };
+        let result = match cut {
+            // Watch the table on a connection of its own and drop the call
+            // as soon as the daemon has applied part of the batch: the
+            // disconnect then lands mid-batch by observation, not by a
+            // guessed delay.
+            Some(base) => {
+                let mut watcher =
+                    IronbgpClient::connect(self.url.as_str()).map_err(|e| e.to_string())?;
+                let moved = async {
+                    loop {
+                        match rpc(watcher.list_originated_routes()).await {
+                            Ok(r) if r.len() != base => return,
+                            _ => tokio::time::sleep(Duration::from_millis(1)).await,
+                        }
+                    }
+                };
+                tokio::select! {
+                    r = call => r.map(|()| true),
+                    () = moved => Ok(false),
+                }
+            }
+            None => call.await.map(|()| true),
+        };
+        self.rpcs.push(Rpc {
+            phase: phase.to_owned(),
+            op: if announce {
+                "originate_routes"
+            } else {
+                "withdraw_originated_routes"
+            },
+            routes: n,
+            t,
+            seconds: now() - t,
+            error: match (&result, cut) {
+                (Err(e), _) => Some(e.clone()),
+                (Ok(false), Some(_)) => {
+                    Some("cancelled by the driver once the table moved".to_owned())
+                }
+                _ => None,
+            },
+        });
+        result.map_err(|e| format!("{phase}: {n} routes: {e}"))
+    }
+
+    /// The controller disconnects in the middle of a batch: the RPC is
+    /// dropped once the daemon's originated table has moved, the connection
+    /// closed, a new one opened, and the whole batch sent again, as the API
+    /// asks of a client whose batch was cancelled ("may have applied some of
+    /// its first entries and no others: read ListOriginatedRoutes or send
+    /// the batch again").
+    ///
+    /// # Errors
+    ///
+    /// When an RPC fails.
+    pub async fn apply_disconnecting(
+        &mut self,
+        phase: &str,
+        reqs: Vec<Req>,
+    ) -> Result<Cut, String> {
+        let again = reqs.clone();
+        let before = rpc(self.client.list_originated_routes())
+            .await
+            .map(|r| r.len())?;
+        let finished = self.send(phase, reqs, Some(before)).await?;
+        self.reconnect()?;
+        // What the daemon holds after the disconnect, before the resend: how
+        // far the cancelled batch got.
+        let held = rpc(self.client.list_originated_routes())
+            .await
+            .map(|r| r.len())?;
+        let cut = Cut {
+            finished,
+            before,
+            held,
+            batch: again.len(),
+        };
+        self.note(
+            phase,
+            &format!(
+                "disconnect: finished {finished}; the daemon originated {before} route(s) before the batch of {} and {held} after the disconnect; sending the batch again",
+                again.len()
+            ),
+        )?;
+        // The same requests again: not new intents, so not recorded again.
+        for chunk in again.chunks(self.batch.max(1)) {
+            self.rpc(&format!("{phase}-resend"), chunk.to_vec(), None)
+                .await?;
+        }
+        Ok(cut)
+    }
+
+    /// Records and applies an export policy change toward the router.
+    ///
+    /// # Errors
+    ///
+    /// When the RPC fails.
+    pub async fn set_export(&mut self, phase: &str, accept: bool) -> Result<(), String> {
+        let t = now();
+        self.record(t, phase, What::ExportPolicy { accept })?;
+        self.flush()?;
+        let r = rpc(self.client.set_export_default(ROUTER_V4, accept)).await;
+        self.rpcs.push(Rpc {
+            phase: phase.to_owned(),
+            op: "set_export_default",
+            routes: 0,
+            t,
+            seconds: now() - t,
+            error: r.as_ref().err().cloned(),
+        });
+        r
+    }
+
+    /// After a daemon restart: every route the controller wants, recorded
+    /// and sent again.
+    ///
+    /// # Errors
+    ///
+    /// When an RPC fails.
+    pub async fn replay(&mut self, phase: &str) -> Result<(), String> {
+        let reqs: Vec<Req> = self
+            .wanted
+            .iter()
+            .map(|(p, a)| Req::Announce(*p, a.clone()))
+            .collect();
+        self.apply(phase, reqs).await
+    }
+
+    /// Sends the delayed requests (the `delay` mutant) when they are due,
+    /// unless a later request for the same prefix has been sent since.
+    ///
+    /// # Errors
+    ///
+    /// When an RPC fails.
+    pub async fn flush_late(&mut self) -> Result<(), String> {
+        let mut late = std::mem::take(&mut self.late);
+        late.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (due, seq, r) in late {
+            if self.sent.get(&r.prefix()).is_some_and(|s| *s > seq) {
+                continue;
+            }
+            let wait = due - now();
+            if wait > 0.0 {
+                tokio::time::sleep(Duration::from_secs_f64(wait)).await;
+            }
+            self.sent.insert(r.prefix(), seq);
+            self.rpc("delayed", vec![r], None).await?;
+        }
+        Ok(())
+    }
+
+    /// The time of the last request recorded.
+    #[must_use]
+    pub fn last_request(&self) -> f64 {
+        self.entries.iter().map(|e| e.t).fold(0.0, f64::max)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A victim is a prefix, so a later request for it cannot repair the
+    /// defect: the control's verdict does not depend on the scenario.
+    #[tokio::test]
+    async fn a_victim_prefix_stays_a_victim() {
+        let dir = std::env::temp_dir().join(format!("judge-driver-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut d = Driver::new(
+            "http://127.0.0.1:1",
+            &dir.join("ledger"),
+            Some(Mutant::Drop(3)),
+            60.0,
+        )
+        .unwrap();
+        let v4 = |i: u128| Net::parse("198.18.0.0/24").unwrap().nth(32, i);
+        let v6 = |i: u128| Net::parse("2001:db8::/48").unwrap().nth(64, i);
+        let mut dropped = Vec::new();
+        // Interleaved families, and the third prefix of each announced twice.
+        for (i, again) in [(0, false), (1, false), (2, false), (2, true), (3, false)] {
+            for p in [v4(i), v6(i)] {
+                if d.mutate(&Req::Announce(p, Attrs::plain())).is_none() {
+                    dropped.push((p.to_string(), again));
+                }
+            }
+        }
+        assert_eq!(
+            dropped,
+            vec![
+                ("198.18.0.2/32".to_owned(), false),
+                ("2001:db8:0:2::/64".to_owned(), false),
+                ("198.18.0.2/32".to_owned(), true),
+                ("2001:db8:0:2::/64".to_owned(), true),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cut_is_partial_only_mid_batch() {
+        let cut = |finished, before, held| Cut {
+            finished,
+            before,
+            held,
+            batch: 100,
+        };
+        assert!(cut(false, 0, 40).partial(true));
+        assert!(!cut(false, 0, 0).partial(true), "none applied");
+        assert!(!cut(false, 0, 100).partial(true), "all applied");
+        assert!(!cut(true, 0, 40).partial(true), "the call finished");
+        assert!(cut(false, 500, 460).partial(false));
+        assert!(!cut(false, 500, 500).partial(false));
+        assert!(!cut(false, 500, 400).partial(false));
+    }
+
+    #[test]
+    fn mutants_parse() {
+        assert_eq!(Mutant::parse("drop:3"), Ok(Mutant::Drop(3)));
+        assert_eq!(
+            Mutant::parse("duplicate-updates:2"),
+            Ok(Mutant::DuplicateUpdates(2))
+        );
+        assert_eq!(
+            Mutant::parse("drop-withdrawals:2"),
+            Ok(Mutant::DropWithdrawals(2))
+        );
+        assert_eq!(
+            Mutant::DropWithdrawals(2).daemon_spec().as_deref(),
+            Some("drop-withdrawals:2")
+        );
+        assert_eq!(Mutant::Drop(3).daemon_spec(), None);
+        assert_eq!(Mutant::parse("lost-session:1"), Ok(Mutant::LostSession(1)));
+        assert!(!Mutant::LostSession(1).per_family());
+        assert_eq!(Mutant::LostSession(1).daemon_spec(), None);
+        assert!(Mutant::parse("drop:0").is_err());
+        assert!(Mutant::parse("drop").is_err());
+        assert!(Mutant::parse("teleport:2").is_err());
+        assert_eq!(Mutant::Delay(1).must_fail(), "judge.latency");
+    }
+}

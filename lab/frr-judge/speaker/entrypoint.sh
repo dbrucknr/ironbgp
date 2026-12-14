@@ -1,0 +1,31 @@
+#!/bin/sh
+# Addresses eth1, then runs ironbgpd and starts it again whenever it exits,
+# so that the judge's restart scenario can stop the daemon (SIGTERM or
+# SIGKILL) without losing the container and its link. Every start and exit
+# is logged with its time: the runner counts starts, and a start it did not
+# ask for fails the run (`harness.speaker_starts`), so this loop cannot hide
+# a crash.
+set -eu
+for _ in $(seq 1 300); do
+    ip link show eth1 >/dev/null 2>&1 && break
+    sleep 0.1
+done
+ip addr add 198.51.100.2/24 dev eth1
+ip -6 addr add 2001:db8:100::2/64 dev eth1 nodad
+ip link set eth1 up
+pid=
+trap 'if [ -n "$pid" ]; then kill -TERM "$pid" 2>/dev/null || true; wait "$pid" || true; fi; exit 0' TERM INT
+n=0
+while :; do
+    n=$((n + 1))
+    echo "frr-judge: ironbgpd start $n at $(date +%s.%N)"
+    ironbgpd /lab/ironbgpd.toml &
+    pid=$!
+    # The image has no procps (pkill, pidof): the runner signals this pid.
+    echo "$pid" > /tmp/ironbgpd.pid
+    status=0
+    wait "$pid" || status=$?
+    echo "frr-judge: ironbgpd exit $status at $(date +%s.%N)"
+    pid=
+    sleep 1
+done

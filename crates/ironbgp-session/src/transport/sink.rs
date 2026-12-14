@@ -113,6 +113,19 @@ impl<W: AsyncWrite + Unpin + Send> MessageSink<W> {
 
     /// See [`super::BgpWriter::queue`].
     pub(super) fn queue(&mut self, msg: BgpMessage) -> io::Result<usize> {
+        // The lab judge's negative controls: the same UPDATE twice, or a
+        // KEEPALIVE in place of a withdrawal (`crate::lab_mutant`).
+        #[cfg(feature = "lab-mutants")]
+        let msg = {
+            let mut out = crate::lab_mutant::apply(msg);
+            let last = out.pop().expect("apply returns at least one message");
+            for extra in out {
+                let before = self.buf.len();
+                self.codec.encode(extra, &mut self.buf)?;
+                self.unwritten.push_back(self.buf.len() - before);
+            }
+            last
+        };
         let before = self.buf.len();
         self.codec.encode(msg, &mut self.buf)?;
         let added = self.buf.len() - before;

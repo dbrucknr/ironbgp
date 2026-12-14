@@ -21,6 +21,12 @@ same session and on a second one, and what the router costs, use
 [`xrd/`](xrd/README.md). Its README covers getting XRd and setting up the host
 (hugepages, inotify, CPUs).
 
+To judge every route rather than counts or traffic, per address family, in
+normal operation, under load and in edge cases (flips, overlaps, batch
+boundaries, a controller disconnecting, export policy changes, a session
+reset, a daemon restart), against FRR (#287), use
+[`frr-judge/`](frr-judge/README.md).
+
 For what XRd does with ironbgpd's routes when ironbgpd stops (SIGTERM,
 SIGKILL, a planned restart with the Forwarding State bit, a controller slower
 than the replay timeout) or the router resets the session (#283), use
