@@ -372,12 +372,14 @@ impl<A: IpAddress> AdjRibOut<A> {
     /// Owes the peer the stored route for `nlri` again, although it holds it:
     /// a ROUTE-REFRESH (RFC 2918 §4: "re-advertise to that peer the
     /// Adj-RIB-Out"). Owed until sent, even if the prefix changes and changes
-    /// back meanwhile.
+    /// back meanwhile: also when a change is pending, so that a change back
+    /// to the route the peer holds does not cancel the refresh.
     pub fn resend(&mut self, nlri: &Nlri<A>) {
         let key = CanonicalNlri::new(*nlri);
-        if let Some(stored) = self.routes.get_mut(key)
-            && stored.sent
-        {
+        let Some(stored) = self.routes.get_mut(key) else {
+            return;
+        };
+        if stored.sent {
             stored.sent = false;
             self.held.insert(
                 key.nlri(),
@@ -386,6 +388,8 @@ impl<A: IpAddress> AdjRibOut<A> {
                     resend: true,
                 },
             );
+        } else if let Some(aside) = self.held.get_mut(&key.nlri()) {
+            aside.resend = true;
         }
     }
 
@@ -1690,6 +1694,30 @@ mod tests {
         assert_eq!(rib.held_aside(), 0);
     }
 
+    /// A ROUTE-REFRESH while a change is pending: the peer holds A, B is
+    /// stored and unsent, the refresh comes, and the route goes back to A
+    /// before anything is sent. The refresh still owes A (RFC 2918 §4).
+    #[test]
+    fn a_refresh_during_a_pending_change_survives_a_change_back() {
+        let mut rib: AdjRibOut<Ipv4Addr> = AdjRibOut::new(ebgp_peer(), PeerType::External);
+        let n = nlri("192.0.2.0/24");
+        rib.insert(variant(0));
+        rib.sent(&n);
+        rib.insert(variant(2));
+        rib.resend(&n);
+        assert!(matches!(
+            rib.insert(variant(0)),
+            InsertOutcome::Accepted(Some(_))
+        ));
+        assert!(
+            matches!(rib.owed(&n), Owed::Announce(_)),
+            "the refresh is lost"
+        );
+        rib.sent(&n);
+        assert!(matches!(rib.owed(&n), Owed::Nothing));
+        assert_eq!(rib.held_aside(), 0);
+    }
+
     #[derive(Debug, Clone, Copy)]
     enum Op {
         Insert(u8),
@@ -1761,11 +1789,10 @@ mod tests {
                         refresh = false;
                     }
                     Op::Resend => {
-                        let owed_before = !matches!(rib.owed(&n), Owed::Nothing);
                         rib.resend(&n);
-                        // Owes the route again only if it is stored and sent;
-                        // one with a change pending is owed already.
-                        if desired.is_some() && seen(desired) == seen(peer) && !owed_before {
+                        // The refresh walk visits what is stored: that route
+                        // is owed until sent, whatever changes meanwhile.
+                        if desired.is_some() {
                             refresh = true;
                         }
                     }
