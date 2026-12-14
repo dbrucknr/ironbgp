@@ -122,6 +122,10 @@ pub(crate) enum Mutant {
     /// it was spawned with while held: with `forwarding_state_after_crash =
     /// "replay"`, F stays 0 (ADR-073's amendment).
     ReplayClaimNotGiven,
+    /// `CompleteReplay` queues the released sessions' first-OPEN capabilities
+    /// after it has let the state lock go, as #572 first did: another start
+    /// path can queue `Start` ahead of them.
+    CapabilitiesQueuedAfterRelease,
     /// The replay timeout lets End-of-RIB go, as before ADR-062.
     EndOfRibAtTimeout,
     /// A `CompleteReplay` before the sessions sets the first-open F bit

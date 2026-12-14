@@ -53,6 +53,14 @@ impl DaemonState {
 
 type Held = (IpAddr, mpsc::Sender<SessionCommand>);
 
+/// A held session to start, with the capabilities of its first OPEN if they
+/// are still to be given.
+type Starting = (
+    IpAddr,
+    mpsc::Sender<SessionCommand>,
+    Option<Vec<Capability>>,
+);
+
 impl DaemonState {
     /// The capabilities of the first OPEN of each of `held`, for sessions the
     /// controller's replay released, where they differ from what the sessions
@@ -60,15 +68,7 @@ impl DaemonState {
     /// bit depends on how the hold ended (ADR-073's amendment). A session was
     /// spawned while the gate held, so with F as if the replay never came;
     /// one spawned since the release already has these.
-    fn first_open_after_replay(
-        &self,
-        held: Vec<Held>,
-        cfg: &SpawnConfig,
-    ) -> Vec<(
-        IpAddr,
-        mpsc::Sender<SessionCommand>,
-        Option<Vec<Capability>>,
-    )> {
+    fn first_open_after_replay(&self, held: Vec<Held>, cfg: &SpawnConfig) -> Vec<Starting> {
         let differs = cfg.first_open_forwarding.replayed != cfg.first_open_forwarding.otherwise;
         held.into_iter()
             .map(|(peer, session)| {
@@ -98,13 +98,7 @@ async fn start(sessions: Vec<Held>) {
 /// Starts each session, first giving it the capabilities of its first OPEN
 /// where they are given: on the same channel, so the session has them before
 /// it acts on `Start`.
-async fn start_with(
-    sessions: Vec<(
-        IpAddr,
-        mpsc::Sender<SessionCommand>,
-        Option<Vec<Capability>>,
-    )>,
-) {
+async fn start_with(sessions: Vec<Starting>) {
     for (peer, session, caps) in sessions {
         #[cfg(test)]
         let caps = if super::mutants::active(super::mutants::Mutant::ReplayClaimNotGiven) {
@@ -187,7 +181,21 @@ pub(super) async fn complete_replay(
         let sessions = if outcome == ReplayOutcome::Released {
             tracing::info!("replay complete: starting BGP sessions");
             let held = s.on_startup_gate_opened(stop_senders);
-            s.first_open_after_replay(held, cfg)
+            let mut sessions = s.first_open_after_replay(held, cfg);
+            // Queued before the lock goes: from then on every other start
+            // path (`start_initial`, `StartPeer`) sees the gate open, and a
+            // `Start` it queued ahead of these would send the OPEN spawned
+            // with F = 0, which no later set can change (Codex review of
+            // #572).
+            #[cfg(test)]
+            let after_release =
+                super::mutants::active(super::mutants::Mutant::CapabilitiesQueuedAfterRelease);
+            #[cfg(not(test))]
+            let after_release = false;
+            if !after_release {
+                queue_first_capabilities(&mut sessions).await;
+            }
+            sessions
         } else {
             if withheld {
                 tracing::info!(
@@ -200,8 +208,32 @@ pub(super) async fn complete_replay(
         };
         (outcome, sessions)
     };
+    #[cfg(test)]
+    hooks::after_release().await;
     start_with(sessions).await;
     outcome
+}
+
+/// Queues each session's first-OPEN capabilities, taking them out of
+/// `sessions` so that [`start_with`] sends only `Start`. Called with the
+/// state lock held. A session's command channel is drained by its own task,
+/// which takes no daemon lock, so the wait is bounded by it; a held session
+/// has been sent nothing else since it was spawned.
+async fn queue_first_capabilities(sessions: &mut [Starting]) {
+    for (peer, session, caps) in sessions {
+        #[cfg(test)]
+        if super::mutants::active(super::mutants::Mutant::ReplayClaimNotGiven) {
+            caps.take();
+        }
+        if let Some(caps) = caps.take()
+            && session
+                .send(SessionCommand::SetCapabilities(caps))
+                .await
+                .is_err()
+        {
+            tracing::warn!(%peer, "held BGP session is gone; not given its capabilities");
+        }
+    }
 }
 
 /// The replay timeout passed: starts the sessions with whatever has been
@@ -251,5 +283,33 @@ pub(super) async fn replay_deadline(deadline: Option<tokio::time::Instant>) {
     match deadline {
         Some(deadline) => tokio::time::sleep_until(deadline).await,
         None => std::future::pending().await,
+    }
+}
+
+/// A pause between `CompleteReplay` releasing the state lock and starting
+/// the sessions, for a test to run another start path there (#572).
+#[cfg(test)]
+pub(super) mod hooks {
+    use std::cell::RefCell;
+
+    use tokio::sync::oneshot;
+
+    thread_local! {
+        static AFTER_RELEASE: RefCell<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>> =
+            const { RefCell::new(None) };
+    }
+
+    /// Arms the pause on this thread: the first `CompleteReplay` that
+    /// releases the gate says so on `reached`, and waits for `resume`.
+    pub(crate) fn pause_after_release(reached: oneshot::Sender<()>, resume: oneshot::Receiver<()>) {
+        AFTER_RELEASE.with(|h| *h.borrow_mut() = Some((reached, resume)));
+    }
+
+    pub(super) async fn after_release() {
+        let Some((reached, resume)) = AFTER_RELEASE.with(|h| h.borrow_mut().take()) else {
+            return;
+        };
+        let _ = reached.send(());
+        let _ = resume.await;
     }
 }

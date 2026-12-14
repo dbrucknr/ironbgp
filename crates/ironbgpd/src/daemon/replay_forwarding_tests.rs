@@ -184,6 +184,8 @@ struct Daemon {
     state: Arc<RwLock<DaemonState>>,
     commands: mpsc::Sender<DaemonCommand>,
     sessions: Sessions,
+    /// Each session's command sender, as the daemon's start paths use them.
+    stop_senders: Arc<super::event_loop::StopSenders>,
     _events: mpsc::Receiver<(IpAddr, SessionEvent)>,
 }
 
@@ -198,7 +200,7 @@ impl Daemon {
         tokio::spawn(run_command_processor(
             command_rx,
             Arc::clone(&state),
-            stop_senders,
+            Arc::clone(&stop_senders),
             incoming_senders,
             keys,
             event_tx,
@@ -221,6 +223,7 @@ impl Daemon {
             state,
             commands,
             sessions,
+            stop_senders,
             _events: events,
         }
     }
@@ -458,4 +461,86 @@ async fn a_controller_gone_mid_replay_leaves_f_clear_and_end_of_rib_withheld() {
     daemon.commands = commands;
     assert_eq!(daemon.complete_replay().await, ReplayOutcome::TimedOut);
     assert!(!daemon.withholds_end_of_rib().await);
+}
+
+/// The start paths other than `CompleteReplay`'s own, which run beside it:
+/// `run_with`'s `start_initial` (the management server is up before it), and
+/// a `StartPeer` request.
+#[derive(Debug, Clone, Copy)]
+enum OtherStart {
+    Initial,
+    StartPeer,
+}
+
+/// Codex review of #572: `CompleteReplay` opens the gate under the state lock.
+/// Once the lock goes, any other start path sees the gate open and may queue
+/// `Start`. If the released sessions' first-OPEN capabilities were not
+/// queued by then, the session starts with the F = 0 it was spawned with,
+/// and a set given after its OPEN has left is refused. Here the other path
+/// runs at exactly that point (a pause the test arms in `CompleteReplay`,
+/// after the lock and before the sessions are started), and the first OPEN
+/// must still claim preserved forwarding.
+async fn another_start_right_after_the_release_still_claims(other: OtherStart) {
+    let daemon = Daemon::start("\"replay\"", 60, &[A]).await;
+    let (reached_tx, reached) = oneshot::channel();
+    let (resume, resume_rx) = oneshot::channel();
+    super::replay::hooks::pause_after_release(reached_tx, resume_rx);
+
+    let (reply, outcome) = oneshot::channel();
+    daemon
+        .commands
+        .send(DaemonCommand::CompleteReplay(reply))
+        .await
+        .ok()
+        .unwrap();
+    reached
+        .await
+        .expect("CompleteReplay never released the gate");
+
+    match other {
+        OtherStart::Initial => {
+            super::replay::start_initial(&daemon.state, &daemon.stop_senders).await;
+        }
+        OtherStart::StartPeer => {
+            let session = daemon.stop_senders.lock().unwrap().get(&ip(A)).cloned();
+            assert_eq!(
+                daemon
+                    .state
+                    .write()
+                    .await
+                    .start_peer(ip(A), session.as_ref()),
+                Ok(()),
+                "the gate is open"
+            );
+        }
+    }
+    resume.send(()).unwrap();
+    assert_eq!(outcome.await.unwrap(), ReplayOutcome::Released);
+    assert_eq!(
+        daemon.first_open(A).as_deref(),
+        CLAIMED,
+        "{other:?} after the release: F of the first OPEN"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn start_initial_right_after_the_release_still_sends_f() {
+    another_start_right_after_the_release_still_claims(OtherStart::Initial).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn start_peer_right_after_the_release_still_sends_f() {
+    another_start_right_after_the_release_still_claims(OtherStart::StartPeer).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn negative_control_capabilities_queued_after_the_release() {
+    let _mutant = activate(Mutant::CapabilitiesQueuedAfterRelease);
+    for other in [OtherStart::Initial, OtherStart::StartPeer] {
+        fails_at(
+            another_start_right_after_the_release_still_claims(other),
+            "after the release: F of the first OPEN",
+        )
+        .await;
+    }
 }
