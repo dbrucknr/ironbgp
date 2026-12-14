@@ -158,6 +158,13 @@ impl DaemonState {
 /// Adj-RIB-Out holds, changed or not, or a withdrawal of what the peer
 /// held (RFC 2918 §4). Re-evaluate: what changed.
 pub(super) fn visit_owes(mode: WalkMode, held: bool, kind: DecisionKind, holds: bool) -> bool {
+    #[cfg(test)]
+    if mode == WalkMode::Reevaluate
+        && kind == DecisionKind::Withdraw
+        && super::mutants::active(super::mutants::Mutant::ReevaluationDropsWithdrawals)
+    {
+        return false;
+    }
     match mode {
         WalkMode::Reevaluate => kind != DecisionKind::NoChange,
         WalkMode::Initial | WalkMode::Refresh => held || holds,

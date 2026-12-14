@@ -245,6 +245,10 @@ pub(crate) enum Mutant {
     /// waits for whatever wakes the loop next (up to the 1 s heartbeat), and
     /// a change made in between overtakes it.
     MraiLoopNotWoken,
+    /// An export re-evaluation pass (a policy or VRP change) owes nothing for
+    /// a prefix it withdraws from the Adj-RIB-Out: the withdrawal is never
+    /// sent, so the peer keeps a route the new policy refuses.
+    ReevaluationDropsWithdrawals,
 }
 
 thread_local! {
