@@ -84,6 +84,7 @@ impl DaemonState {
                     peer_type,
                     local_as,
                     public_as,
+                    &rib.confederation_members,
                     local_next_hop,
                     treatment,
                     // Walks start only once the family's selection-deferral
@@ -134,6 +135,7 @@ impl DaemonState {
                     peer_type,
                     local_as,
                     public_as,
+                    &rib.confederation_members,
                     local_ipv6,
                     treatment,
                     false,

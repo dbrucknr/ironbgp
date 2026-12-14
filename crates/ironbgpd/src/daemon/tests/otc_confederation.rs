@@ -22,6 +22,8 @@
 //!
 //! The ASNs are documentation ASNs (RFC 5398).
 
+use std::collections::BTreeMap;
+
 use ironbgp_types::AsPathSegment;
 
 use super::*;
@@ -630,4 +632,466 @@ fn a_leaked_blackhole_request_is_a_counted_leak() {
         counter(&snap, leaks, &[("peer", "192.0.2.11"), ("afi", "ipv6")]),
         Some(1)
     );
+}
+
+// ── Egress: an OTC naming a configured member, absent from the path (#527) ──
+//
+// RFC 9234 §5 forbids any Member-AS Number but the identifier in an OTC that
+// leaves the confederation, and requires an OTC once set to be "preserved
+// unchanged (this also applies to an AS Confederation)", so the route is
+// withheld, not rewritten. Membership is known from the configuration: a
+// peer with `confederation_member = true` has its Member-AS Number as its
+// `remote_as` (RFC 5065 §4). It need not appear in the route's path: an
+// external source can set such an OTC (inappropriately, but the egress
+// requirement does not depend on who set it).
+
+/// Applies `peer`'s UPDATEs to `table`: prefix → the OTC it was sent with.
+fn held(receivers: &mut Receivers, peer: IpAddr, table: &mut BTreeMap<String, Option<u32>>) {
+    let rx = receivers.get_mut(&peer).unwrap();
+    while let Ok(msg) = rx.try_recv() {
+        let otc = msg.attributes.iter().find_map(|a| match a {
+            PathAttribute::OnlyToCustomer(asn) => Some(asn.as_u32()),
+            _ => None,
+        });
+        for n in &msg.withdrawn {
+            table.remove(&n.to_string());
+        }
+        for n in &msg.announced {
+            table.insert(n.to_string(), otc);
+        }
+        for a in &msg.attributes {
+            match a {
+                PathAttribute::MpReachNlri(r) => {
+                    for p in &r.prefixes {
+                        if let Prefix::V6(n) = p {
+                            table.insert(n.to_string(), otc);
+                        }
+                    }
+                }
+                PathAttribute::MpUnreachNlri(u) => {
+                    for p in &u.prefixes {
+                        if let Prefix::V6(n) = p {
+                            table.remove(&n.to_string());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn afi(prefix: &str) -> &'static str {
+    if prefix.contains(':') { "ipv6" } else { "ipv4" }
+}
+
+/// The issue's case, toward an external customer (we are its Provider) and
+/// toward an external peer with no Role: a route from an external source,
+/// AS_PATH [64509], OTC 64501, where 64501 is a configured member that the
+/// path does not name. Each refusal is counted for the peer and family.
+fn check_configured_member_otc_kept_in() -> Result<(), String> {
+    let mut failures = Vec::new();
+    for prefix in ["198.51.100.0/24", "2001:db8:77::/48"] {
+        for role in [Some(config::PeerRole::Provider), None] {
+            let (mut state, mut rx) = confederation(
+                Some(CONFED_ID),
+                &[
+                    external(SOURCE, EXT_PROVIDER, None),
+                    external(PLAIN, EXT_PLAIN, role),
+                    member(None),
+                ],
+            );
+            let snap = capture(|| {
+                state.on_route_update(
+                    SOURCE,
+                    announce(prefix, external_path(EXT_PROVIDER), Some(OTHER_MEMBER)),
+                );
+                state.flush_pending();
+            });
+            // The export assertion below must have been reached.
+            if !in_loc_rib(&state, prefix) {
+                return Err(format!("{prefix}: not in the Loc-RIB, egress not reached"));
+            }
+            let wire = sent_otc(&mut rx, PLAIN);
+            if !wire.is_empty() {
+                failures.push(format!("{prefix} {role:?}: sent {wire:?}"));
+                continue;
+            }
+            let blocked = counter(
+                &snap,
+                "ironbgpd_bgp_otc_egress_blocked_total",
+                &[
+                    ("peer", "192.0.2.12"),
+                    ("afi", afi(prefix)),
+                    ("reason", "member_as"),
+                ],
+            );
+            if blocked != Some(1) {
+                failures.push(format!("{prefix} {role:?}: counted {blocked:?}"));
+            }
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "a configured member's OTC left the confederation: {failures:?}"
+        ))
+    }
+}
+
+#[test]
+fn a_configured_member_otc_absent_from_the_path_does_not_leave_the_confederation() {
+    check_configured_member_otc_kept_in().unwrap();
+}
+
+/// Negative control: with the configured members ignored (the code before
+/// #527), the route leaves with OTC 64501, in both families.
+#[test]
+fn negative_control_ignoring_configured_members_fails_the_check() {
+    let _on =
+        crate::daemon::mutants::activate(crate::daemon::mutants::Mutant::ConfiguredMembersIgnored);
+    let err = check_configured_member_otc_kept_in().unwrap_err();
+    for prefix in ["198.51.100.0/24", "2001:db8:77::/48"] {
+        assert!(
+            err.contains(&format!(
+                "{prefix} Some(Provider): sent [Some({OTHER_MEMBER})]"
+            )),
+            "{err}"
+        );
+        assert!(
+            err.contains(&format!("{prefix} None: sent [Some({OTHER_MEMBER})]")),
+            "{err}"
+        );
+    }
+}
+
+/// Controls with a member configured: the identifier and an external AS
+/// still leave unchanged from an external source, and a member's OTC on a
+/// path through that member is still withheld. Both families.
+#[test]
+fn configured_members_withhold_only_member_otcs() {
+    for prefix in ["198.51.100.0/24", "2001:db8:77::/48"] {
+        for (path, from, otc, expected) in [
+            (
+                external_path(EXT_PROVIDER),
+                SOURCE,
+                CONFED_ID,
+                vec![Some(CONFED_ID)],
+            ),
+            (
+                external_path(EXT_PROVIDER),
+                SOURCE,
+                EXT_PROVIDER,
+                vec![Some(EXT_PROVIDER)],
+            ),
+            (via_member(EXT_PROVIDER), MEMBER_PEER, OTHER_MEMBER, vec![]),
+        ] {
+            let (mut state, mut rx) = confederation(
+                Some(CONFED_ID),
+                &[
+                    external(SOURCE, EXT_PROVIDER, None),
+                    external(PLAIN, EXT_PLAIN, None),
+                    member(None),
+                ],
+            );
+            state.on_route_update(from, announce(prefix, path, Some(otc)));
+            state.flush_pending();
+            assert!(in_loc_rib(&state, prefix), "{prefix} OTC {otc}");
+            assert_eq!(sent_otc(&mut rx, PLAIN), expected, "{prefix} OTC {otc}");
+        }
+    }
+}
+
+fn member_config() -> config::PeerConfig {
+    peer_config(&member(None))
+}
+
+/// A member added at run time (`AddPeer`) joins the set: the routes an
+/// external peer was sent with that member's Member-AS Number as their OTC
+/// (sent while nothing said it was a member) are withdrawn, and new ones are
+/// withheld. When the member peer is removed, the set follows the
+/// configuration again, and the routes are sent unchanged.
+#[test]
+fn a_member_added_at_run_time_withdraws_routes_with_its_otc() {
+    let (mut state, mut rx) = confederation(
+        Some(CONFED_ID),
+        &[
+            external(SOURCE, EXT_PROVIDER, None),
+            external(PLAIN, EXT_PLAIN, None),
+        ],
+    );
+    let mut table = BTreeMap::new();
+    for prefix in ["198.51.100.0/24", "2001:db8:77::/48"] {
+        state.on_route_update(
+            SOURCE,
+            announce(prefix, external_path(EXT_PROVIDER), Some(OTHER_MEMBER)),
+        );
+    }
+    state.flush_pending();
+    held(&mut rx, PLAIN, &mut table);
+    let both = BTreeMap::from([
+        ("198.51.100.0/24".to_string(), Some(OTHER_MEMBER)),
+        ("2001:db8:77::/48".to_string(), Some(OTHER_MEMBER)),
+    ]);
+    assert_eq!(table, both, "precondition: no member configured, so sent");
+
+    let (tx, mrx) = mpsc::channel(64);
+    let snap = capture(|| {
+        assert!(state.add_peer(&member_config(), tx));
+        state.flush_pending();
+        state.pump_all();
+    });
+    rx.insert(MEMBER_PEER, mrx);
+    assert_eq!(
+        state.rib.confederation_members,
+        std::collections::BTreeSet::from([OTHER_MEMBER])
+    );
+    held(&mut rx, PLAIN, &mut table);
+    assert!(
+        table.is_empty(),
+        "withdrawn once 64501 is a member: {table:?}"
+    );
+    for afi in ["ipv4", "ipv6"] {
+        assert_eq!(
+            counter(
+                &snap,
+                "ironbgpd_bgp_otc_egress_blocked_total",
+                &[
+                    ("peer", "192.0.2.12"),
+                    ("afi", afi),
+                    ("reason", "member_as")
+                ]
+            ),
+            Some(1),
+            "{afi}"
+        );
+    }
+    // A new route with that OTC is withheld from the start.
+    state.on_route_update(
+        SOURCE,
+        announce(
+            "203.0.113.0/24",
+            external_path(EXT_PROVIDER),
+            Some(OTHER_MEMBER),
+        ),
+    );
+    state.flush_pending();
+    held(&mut rx, PLAIN, &mut table);
+    assert!(table.is_empty(), "{table:?}");
+
+    assert!(state.remove_peer(MEMBER_PEER));
+    state.flush_pending();
+    state.pump_all();
+    assert!(state.rib.confederation_members.is_empty());
+    held(&mut rx, PLAIN, &mut table);
+    let mut all = both.clone();
+    all.insert("203.0.113.0/24".to_string(), Some(OTHER_MEMBER));
+    assert_eq!(table, all, "the set follows the configuration");
+}
+
+/// Removing one of two member peers with the same Member-AS Number keeps the
+/// number in the set.
+#[test]
+fn a_member_as_stays_while_any_peer_configures_it() {
+    let second = Peer {
+        address: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
+        remote_as: OTHER_MEMBER,
+        role: None,
+        member: true,
+        blackhole: None,
+    };
+    let (mut state, mut rx) = confederation(
+        Some(CONFED_ID),
+        &[
+            external(SOURCE, EXT_PROVIDER, None),
+            external(PLAIN, EXT_PLAIN, None),
+            member(None),
+            second,
+        ],
+    );
+    assert!(state.remove_peer(MEMBER_PEER));
+    assert_eq!(
+        state.rib.confederation_members,
+        std::collections::BTreeSet::from([OTHER_MEMBER])
+    );
+    state.on_route_update(
+        SOURCE,
+        announce(
+            "198.51.100.0/24",
+            external_path(EXT_PROVIDER),
+            Some(OTHER_MEMBER),
+        ),
+    );
+    state.flush_pending();
+    assert_eq!(sent_otc(&mut rx, PLAIN), vec![]);
+}
+
+/// Without a confederation, `confederation_member` has no effect and there
+/// are no members: an OTC equal to such a peer's AS is an external AS.
+#[test]
+fn without_a_confederation_no_peer_is_a_member() {
+    let (mut state, mut rx) = confederation(
+        None,
+        &[
+            external(SOURCE, EXT_PROVIDER, None),
+            external(PLAIN, EXT_PLAIN, None),
+            member(None),
+        ],
+    );
+    assert!(state.rib.confederation_members.is_empty());
+    state.on_route_update(
+        SOURCE,
+        announce(
+            "198.51.100.0/24",
+            external_path(EXT_PROVIDER),
+            Some(OTHER_MEMBER),
+        ),
+    );
+    state.flush_pending();
+    assert_eq!(sent_otc(&mut rx, PLAIN), vec![Some(OTHER_MEMBER)]);
+}
+
+/// The other send paths share the guard: the initial table dump to a peer
+/// that comes up after the route arrived, and the answer to its
+/// ROUTE-REFRESH (RFC 2918), in both families. A route with an external OTC
+/// beside it is sent on both, so the paths did run.
+#[test]
+fn the_initial_dump_and_a_refresh_withhold_a_configured_member_otc() {
+    let (mut state, mut rx) = confederation(
+        Some(CONFED_ID),
+        &[external(SOURCE, EXT_PROVIDER, None), member(None)],
+    );
+    for prefix in ["198.51.100.0/24", "2001:db8:77::/48"] {
+        state.on_route_update(
+            SOURCE,
+            announce(prefix, external_path(EXT_PROVIDER), Some(OTHER_MEMBER)),
+        );
+    }
+    for prefix in ["203.0.113.0/24", "2001:db8:78::/48"] {
+        state.on_route_update(
+            SOURCE,
+            announce(prefix, external_path(EXT_PROVIDER), Some(EXT_PROVIDER)),
+        );
+    }
+    state.flush_pending();
+
+    let plain = external(PLAIN, EXT_PLAIN, None);
+    let (tx, prx) = mpsc::channel(64);
+    assert!(state.add_peer(&peer_config(&plain), tx));
+    rx.insert(PLAIN, prx);
+    let IpAddr::V4(id) = PLAIN else {
+        unreachable!()
+    };
+    state.on_established(
+        PLAIN,
+        id,
+        PeerType::External,
+        EXT_PLAIN,
+        90,
+        &[
+            Capability::MultiProtocol(AfiSafi::IPV4_UNICAST),
+            Capability::MultiProtocol(AfiSafi::IPV6_UNICAST),
+        ],
+        None,
+    );
+    state.flush_pending();
+    state.pump_all();
+    let expected = BTreeMap::from([
+        ("203.0.113.0/24".to_string(), Some(EXT_PROVIDER)),
+        ("2001:db8:78::/48".to_string(), Some(EXT_PROVIDER)),
+    ]);
+    let mut table = BTreeMap::new();
+    held(&mut rx, PLAIN, &mut table);
+    assert_eq!(table, expected, "initial dump");
+
+    let mut again = BTreeMap::new();
+    state.on_route_refresh(PLAIN, AfiSafi::IPV4_UNICAST);
+    state.on_route_refresh(PLAIN, AfiSafi::IPV6_UNICAST);
+    state.flush_pending();
+    state.pump_all();
+    held(&mut rx, PLAIN, &mut again);
+    assert_eq!(again, expected, "ROUTE-REFRESH");
+}
+
+// ── Model: which OTCs leave the confederation ───────────────────────────────
+
+/// Candidate Member-AS Numbers besides ours; a subset is configured.
+const MEMBER_POOL: [u32; 3] = [64501, 64502, 64503];
+
+fn member_peer(i: usize) -> Peer {
+    Peer {
+        address: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 20 + u8::try_from(i).unwrap())),
+        remote_as: MEMBER_POOL[i],
+        role: None,
+        member: true,
+        blackhole: None,
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(128))]
+
+    /// RFC 9234 §5 over the inputs that decide it: which members are
+    /// configured, where the route comes from (an external source, or a
+    /// configured member with other, unconfigured members before it on the
+    /// path), and the OTC (the identifier, our Member-AS Number, each
+    /// candidate member, an external AS). Expected, from the clause: the
+    /// route reaches the external peer, with its OTC unchanged, unless the
+    /// OTC is a Member-AS Number we know of (ours, a configured member's, or
+    /// one on the path) other than the identifier.
+    #[test]
+    fn member_otcs_never_leave_the_confederation(
+        configured in proptest::collection::vec(proptest::bool::ANY, 3),
+        from_member in proptest::option::of(0..3usize),
+        crossed in proptest::collection::vec(proptest::bool::ANY, 3),
+        otc in proptest::sample::select(vec![
+            CONFED_ID, MEMBER, 64501, 64502, 64503, EXT_PROVIDER, EXT_LATERAL,
+        ]),
+        v6 in proptest::bool::ANY,
+    ) {
+        let mut configured = configured;
+        if let Some(m) = from_member {
+            configured[m] = true;
+        }
+        let mut peers = vec![
+            external(SOURCE, EXT_PROVIDER, None),
+            external(PLAIN, EXT_PLAIN, None),
+        ];
+        for (i, &c) in configured.iter().enumerate() {
+            if c {
+                peers.push(member_peer(i));
+            }
+        }
+        let (mut state, mut rx) = confederation(Some(CONFED_ID), &peers);
+        // The members on the path: the sender, then unconfigured ones it
+        // learned the route through.
+        let mut on_path = Vec::new();
+        let (from, path) = match from_member {
+            None => (SOURCE, external_path(EXT_PROVIDER)),
+            Some(m) => {
+                on_path.push(MEMBER_POOL[m]);
+                for (i, &c) in crossed.iter().enumerate() {
+                    if c && !configured[i] {
+                        on_path.push(MEMBER_POOL[i]);
+                    }
+                }
+                let path = AsPath::from_segments(vec![
+                    AsPathSegment::ConfedSequence(on_path.iter().copied().map(Asn::new).collect()),
+                    AsPathSegment::Sequence(vec![Asn::new(EXT_PROVIDER)]),
+                ]);
+                (member_peer(m).address, path)
+            }
+        };
+        let prefix = if v6 { "2001:db8:77::/48" } else { "198.51.100.0/24" };
+        state.on_route_update(from, announce(prefix, path, Some(otc)));
+        state.flush_pending();
+        proptest::prop_assert!(in_loc_rib(&state, prefix));
+
+        let known_member = otc == MEMBER
+            || MEMBER_POOL.iter().zip(&configured).any(|(&m, &c)| c && m == otc)
+            || on_path.contains(&otc);
+        let expected = if otc != CONFED_ID && known_member { vec![] } else { vec![Some(otc)] };
+        proptest::prop_assert_eq!(sent_otc(&mut rx, PLAIN), expected);
+    }
 }
