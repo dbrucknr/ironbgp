@@ -43,6 +43,7 @@ fn full_peer() -> PeerConfig {
             crate::shutdown::ShutdownMessage::try_from("maintenance".to_owned()).unwrap(),
         ),
         connect_retry_time: Some(15),
+        advertisement_interval: Some(0),
         max_prefixes_v4: Some(10),
         max_prefixes_v6: Some(20),
         max_prefixes_restart: Some(30),
@@ -73,20 +74,50 @@ const ENTRY: &str = "[[peers]]\naddress = \"192.0.2.1\"\nremote_as = 65001\n";
 fn a_new_peer_field_needs_a_new_format_version() {
     let table = toml::Table::try_from(full_peer()).unwrap();
     let mut written: Vec<&str> = table.keys().map(String::as_str).collect();
-    let mut known = PEER_KEYS.to_vec();
+    let mut known = [PEER_KEYS_V1, PEER_KEYS_ADDED_V2].concat();
     written.sort_unstable();
     known.sort_unstable();
     assert_eq!(written, known);
 }
 
 #[test]
-fn what_is_written_is_version_1_and_reads_back() {
+fn what_is_written_is_version_2_and_reads_back() {
     let text = encode(&peers_only(vec![full_peer()])).unwrap();
+    assert!(text.starts_with("version = 2\n"), "{text}");
+
+    let sidecar = decode(&text).unwrap();
+    assert_eq!(sidecar.version, FormatVersion::V2);
+    assert_eq!(sidecar.contents.peers[0].advertisement_interval, Some(0));
+    assert_eq!(encode(&sidecar.contents).unwrap(), text);
+}
+
+/// Without a version 2 key, version 1 is written, so a build that reads only
+/// version 1 can still be rolled back to (ADR-056 decision 4, ADR-091).
+#[test]
+fn what_is_written_without_a_version_2_key_is_version_1() {
+    let mut peer = full_peer();
+    peer.advertisement_interval = None;
+    let text = encode(&peers_only(vec![peer])).unwrap();
     assert!(text.starts_with("version = 1\n"), "{text}");
 
     let sidecar = decode(&text).unwrap();
     assert_eq!(sidecar.version, FormatVersion::V1);
     assert_eq!(encode(&sidecar.contents).unwrap(), text);
+}
+
+/// A version 1 file never held `advertisement_interval`: one that does was
+/// damaged or edited by hand, and is refused rather than read as version 2.
+#[test]
+fn a_version_2_key_in_a_version_1_file_is_refused() {
+    let text = format!("version = 1\n{ENTRY}advertisement_interval = 0\n");
+    let FormatError::Corrupt(why) = refused(&text) else {
+        panic!("not refused as corrupt");
+    };
+    assert!(
+        why.contains("unknown key `advertisement_interval`"),
+        "{why}"
+    );
+    assert!(decode(&format!("version = 2\n{ENTRY}advertisement_interval = 0\n")).is_ok());
 }
 
 #[test]
@@ -127,12 +158,12 @@ fn a_reader_that_predates_versions_still_finds_the_peers() {
 #[test]
 fn a_newer_version_is_refused_as_newer() {
     for text in [
-        "version = 2\npeers = []\n".to_owned(),
+        "version = 3\npeers = []\n".to_owned(),
         // Nothing about the rest of a newer file is assumed.
         "version = 7\n[neighbours]\n".to_owned(),
     ] {
         assert!(
-            matches!(refused(&text), FormatError::Newer { found } if found > 1),
+            matches!(refused(&text), FormatError::Newer { found } if found > 2),
             "{text}"
         );
     }

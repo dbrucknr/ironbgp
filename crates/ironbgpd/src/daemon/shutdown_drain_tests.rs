@@ -760,6 +760,7 @@ async fn the_daemon_hands_its_drains_to_every_session_it_spawns() {
         hold_time: None,
         shutdown_message: None,
         connect_retry_time: None,
+        advertisement_interval: None,
         max_prefixes_v4: None,
         max_prefixes_v6: None,
         max_prefixes_restart: None,

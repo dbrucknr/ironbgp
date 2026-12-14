@@ -50,6 +50,10 @@ impl DaemonState {
         self.blackhole_sessions
             .insert(peer.address, peer_blackhole(peer, resolved_role));
         self.set_stale_route_time(peer.address, peer.stale_route_time);
+        match peer.advertisement_interval {
+            Some(secs) => self.advertisement_intervals.insert(peer.address, secs),
+            None => self.advertisement_intervals.remove(&peer.address),
+        };
         let (import_policy, import_policy_v6) =
             import_policy_pair(peer, local_as, resolved_role, self.rov_reject.as_ref());
         self.import_policies.insert(peer.address, import_policy);
@@ -171,6 +175,7 @@ impl DaemonState {
         self.four_byte_peers.remove(&peer_ip);
         self.route_refresh_peers.remove(&peer_ip);
         self.stale_route_times.remove(&peer_ip);
+        self.advertisement_intervals.remove(&peer_ip);
         self.rib_mut().gr_capable_peers.remove(&peer_ip);
         self.rib_mut().gr_advertised_peers.remove(&peer_ip);
         self.rib_mut().gr_peer_restarting.remove(&peer_ip);

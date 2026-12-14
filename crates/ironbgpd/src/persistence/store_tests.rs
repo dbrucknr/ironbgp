@@ -25,6 +25,7 @@ fn peer(octet: u8, remote_as: u32) -> PeerConfig {
         hold_time: None,
         shutdown_message: None,
         connect_retry_time: None,
+        advertisement_interval: None,
         max_prefixes_v4: None,
         max_prefixes_v6: None,
         max_prefixes_restart: None,
@@ -170,7 +171,7 @@ fn an_entry_with_as_zero_refuses_the_sidecar() {
 async fn an_unusable_sidecar_is_never_overwritten() {
     for original in [
         "[[peers]]\naddress = \"10.0.0.1\"\nremote_as = 65001 garbage\n",
-        "version = 2\npeers = []\n",
+        "version = 3\npeers = []\n",
         "",
     ] {
         let dir = tempfile::tempdir().unwrap();
@@ -342,6 +343,7 @@ async fn sidecar_round_trips_all_fields() {
             crate::shutdown::ShutdownMessage::try_from("planned maintenance".to_owned()).unwrap(),
         ),
         connect_retry_time: Some(5),
+        advertisement_interval: None,
         max_prefixes_v4: Some(500_000),
         max_prefixes_v6: Some(100_000),
         max_prefixes_restart: Some(300),

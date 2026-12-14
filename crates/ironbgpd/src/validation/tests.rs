@@ -196,6 +196,28 @@ fn connect_retry_time_of_zero_is_refused() {
     assert!(errors("", &["connect_retry_time = 1"]).is_empty());
 }
 
+/// RFC 4271 §9.2.1.1 MinRouteAdvertisementIntervalTimer: 0 (off) to 600 s,
+/// the range FRR accepts (ADR-091); more is refused.
+#[test]
+fn advertisement_interval_over_600_seconds_is_refused() {
+    for ok in [0, 1, 30, 600] {
+        assert!(
+            errors("", &[&format!("advertisement_interval = {ok}")]).is_empty(),
+            "{ok}"
+        );
+    }
+    assert_one_error(
+        "",
+        &["advertisement_interval = 601"],
+        "advertisement_interval",
+    );
+    assert_one_error(
+        "",
+        &["advertisement_interval = 30000"],
+        "advertisement_interval",
+    );
+}
+
 /// RFC 4271 §8.1.1 `IdleHoldTime`: a zero hold would be raised to the
 /// session's floor, so it is refused, as is a maximum below the initial wait.
 #[test]
