@@ -225,9 +225,17 @@ impl IronbgpClient {
     /// # Errors
     ///
     /// [`ClientError::Unsupported`], with nothing sent, if `params` sets an
-    /// originated next-hop mode other than the default and the daemon does not
-    /// implement it; otherwise as the RPC fails.
+    /// originated next-hop mode other than the default, or an
+    /// `advertisement_interval`, and the daemon does not implement it;
+    /// otherwise as the RPC fails.
     pub async fn add_peer(&mut self, params: AddPeerParams) -> Result<(), ClientError> {
+        if params.advertisement_interval.is_some() {
+            self.require(
+                proto::Feature::PeerAdvertisementInterval,
+                "advertisement_interval",
+            )
+            .await?;
+        }
         if params.originated_next_hop_v4 != OriginatedNextHop::Rewrite
             || params.originated_next_hop_v6 != OriginatedNextHop::Rewrite
         {

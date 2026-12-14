@@ -35,15 +35,17 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use super::mrai::MraiInstant as Instant;
 
 use ironbgp_rib::{Route, RouteBuilder};
 use ironbgp_session::message::{Capability, UpdateMessage};
 use ironbgp_types::{AfiSafi, AsPath, Med, NextHop, Nlri, Origin, PeerType};
 use tokio::sync::mpsc;
 
+use super::mrai::gate_costs;
 use super::mutants::{self, Mutant};
-use super::route::gate_costs;
 use super::{DaemonState, MRAI};
 use crate::daemon::tests::make_state;
 
@@ -63,6 +65,8 @@ fn established() -> (DaemonState, Receivers) {
         LOCAL_AS,
         &[(IpAddr::V4(EBGP), 65003), (IpAddr::V4(IBGP), LOCAL_AS)],
     );
+    // RFC 4271 §10's suggested 30 s: the default is none (ADR-091).
+    state.set_advertisement_interval(IpAddr::V4(EBGP), 30);
     let caps = [Capability::MultiProtocol(AfiSafi::IPV4_UNICAST)];
     state.on_established(
         IpAddr::V4(EBGP),
@@ -182,13 +186,13 @@ fn steps() -> Vec<(&'static str, (usize, usize))> {
 
 /// The bound: one stamp search per announcement or withdrawal toward the
 /// eBGP peer, none for a diff that changes nothing, and no Adj-RIB-Out read.
-/// "held" and "released" are announcements (held, then sent); a release also
-/// has `take_ready`'s search to find the interval over.
+/// "held" and "released" are announcements (held, then sent); `take_ready`
+/// reads a hold's end from the hold, not the stamps (#576).
 const BOUND: [(&str, (usize, usize)); 5] = [
     ("new", (N, 0)),
     ("same", (0, 0)),
     ("held", (N, 0)),
-    ("released", (2 * N, 0)),
+    ("released", (N, 0)),
     ("withdrawn", (N, 0)),
 ];
 
@@ -211,9 +215,8 @@ fn the_mrai_gate_cost_check_fails_when_the_gate_reads_first() {
         // A search and, inside the interval, a read, for nothing.
         ("same", (N, N)),
         ("held", (N, N)),
-        // `take_ready`'s search, then outside the interval: a search ahead,
-        // and another to stamp.
-        ("released", (3 * N, 0)),
+        // Outside the interval: a search ahead, and another to stamp.
+        ("released", (2 * N, 0)),
         // A search and a read ahead, and another search to forget the stamp.
         ("withdrawn", (2 * N, N)),
     ];

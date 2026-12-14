@@ -28,6 +28,7 @@ fn params(md5_password: Option<Md5Password>) -> AddPeerParams {
         md5_password,
         originated_next_hop_v4: Default::default(),
         originated_next_hop_v6: Default::default(),
+        advertisement_interval: None,
     }
 }
 

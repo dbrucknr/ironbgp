@@ -319,6 +319,7 @@ fn no_change_does_not_discard_a_pending_announcement() {
 fn mrai_hold_does_not_discard_the_pending_announcement() {
     for family in FAMILIES {
         let (mut state, mut rx) = net(Observer::Ebgp);
+        state.set_advertisement_interval(IpAddr::V4(PEER_B), 30);
         feed(&mut state, announce(family, 1, 0, 0));
         feed(&mut state, announce(family, 1, 1, 0));
         let mut msgs = sent_to(&mut state, &mut rx, PEER_B);

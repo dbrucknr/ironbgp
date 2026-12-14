@@ -1445,7 +1445,7 @@ fn check_model(events: &[Event], step: usize) -> Result<(), String> {
     }
     let _ = advertised_both(&sent(&mut state, &mut rx, PEER_B), &mut held_by_b);
     // RFC 4271 §9.2.1.1: a change within B's MRAI is sent when it ends.
-    let past = Instant::now()
+    let past = crate::daemon::MraiInstant::now()
         .checked_sub(crate::daemon::MRAI + std::time::Duration::from_secs(1))
         .expect("monotonic clock far enough from its epoch");
     state.mrai.backdate_peer(ip(PEER_B), past);

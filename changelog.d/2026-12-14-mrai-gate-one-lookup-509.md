@@ -1,10 +1,11 @@
 ## 2026-12-14 (ironbgpd: the MRAI gate looks a destination up once and copies no route — issue #509)
 
-For an eBGP peer, `MraiTracker::gate` used to do the following for every
+For a peer with an MRAI interval, `MraiTracker::gate` (now in
+`daemon/mrai.rs`) used to do the following for every
 destination:
 
 - look it up in the peer's MRAI stamps before the Adj-RIB-Out diff;
-- inside the 30-second interval, copy the route the peer held, whatever the
+- inside the peer's interval, copy the route the peer held, whatever the
   diff then decided;
 - for an announcement, look it up twice more to stamp it (`insert` searches
   before it stores).
