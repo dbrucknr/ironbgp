@@ -21,6 +21,8 @@ while :; do
     echo "frr-judge: ironbgpd start $n at $(date +%s.%N)"
     ironbgpd /lab/ironbgpd.toml &
     pid=$!
+    # The image has no procps (pkill, pidof): the runner signals this pid.
+    echo "$pid" > /tmp/ironbgpd.pid
     status=0
     wait "$pid" || status=$?
     echo "frr-judge: ironbgpd exit $status at $(date +%s.%N)"

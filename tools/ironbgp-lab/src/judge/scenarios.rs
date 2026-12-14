@@ -190,7 +190,12 @@ impl Ctx<'_> {
             .note(phase, &format!("ironbgpd stopped with SIG{signal}"))?;
         docker_exec(
             &self.lab.container("speaker"),
-            &["pkill", &format!("-{signal}"), "-x", "ironbgpd"],
+            // The image has no procps; the entrypoint writes the pid.
+            &[
+                "sh",
+                "-c",
+                &format!("kill -{signal} \"$(cat /tmp/ironbgpd.pid)\""),
+            ],
             Duration::from_secs(30),
         )
         .await?;
