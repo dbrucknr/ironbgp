@@ -16,11 +16,16 @@
 //!   it is sent.
 //! - **Built at send time.** The UPDATE for a prefix is built from the
 //!   Adj-RIB-Out as it is when the UPDATE is handed to the session, never from
-//!   a copy taken when the prefix was marked: announce what the Adj-RIB-Out
-//!   holds; else withdraw, if the peer held the prefix; else send nothing. So a
-//!   change that comes while the prefix is waiting is not overwritten by an
-//!   older version of it (RFC 4271 §3.1: a peer keeps the route it was sent
-//!   last).
+//!   a copy taken when the prefix was marked: what the peer is owed
+//!   (`AdjRibOut::owed`), which is the route the Adj-RIB-Out holds unless the
+//!   peer holds it already; else a withdrawal, if the peer holds a route; else
+//!   nothing. So a change that comes while the prefix is waiting is not
+//!   overwritten by an older version of it (RFC 4271 §3.1: a peer keeps the
+//!   route it was sent last), and a change back to what the peer holds, or an
+//!   announcement withdrawn before it went, sends nothing (§9.2: "SHOULD NOT
+//!   advertise ... the same BGP route as was previously advertised"). The
+//!   Adj-RIB-Out learns what the peer holds when the UPDATE is accepted
+//!   (`AdjRibOut::sent`).
 //! - **Removed only once accepted.** A prefix leaves its set only when the
 //!   session's queue has accepted the UPDATE that carries it. A full queue
 //!   (`TrySendError::Full`) means wait, with everything still pending. A
@@ -511,9 +516,10 @@ impl HoldBudget {
 pub(crate) struct Entry {
     /// Its place in the order of first marks.
     seq: u64,
-    /// Whether the peer held the prefix when it was first marked: if the
-    /// Adj-RIB-Out no longer does when the UPDATE is built, a withdrawal is
-    /// owed only then.
+    /// Whether the peer held the prefix when it was first marked, as far as
+    /// the queue knows. What is sent no longer depends on it: the Adj-RIB-Out
+    /// knows exactly what the peer holds (`AdjRibOut::owed`). Read by
+    /// `Mutant::OwedIgnoresPeer`, which builds UPDATEs as before.
     ///
     /// Exact for the initial dump, whose peer holds nothing. Elsewhere it may
     /// be `true` when unknown (a prefix announced for what may be the first

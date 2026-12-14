@@ -1243,6 +1243,51 @@ End-of-RIB on the wire, re-dumps to a receiver that already held the table.
 - jemalloc background threads. They did not shorten holds in a 3M run, and more pump
   holds went over 4 ms.
 
+
+### Amendment (2026-12-14): the Adj-RIB-Out knows what the peer holds
+
+**Context.** The Adj-RIB-Out is what the peer is to hold. A prefix's UPDATE is built from it
+when the UPDATE is sent, so a change made while the prefix waits replaces the one before it.
+But the table did not know what the peer holds. Suppose the peer holds route A, route B is
+decided but still pending (MRAI let it go and the session's queue was full), and the best
+route then changes back to A. The verdict compared A with the pending B and found a change,
+and the pump sent A again. The system model test (#578) found this. RFC 4271 §9.2: "A BGP
+speaker SHOULD NOT advertise a given feasible BGP route from its Adj-RIB-Out if it would
+produce an UPDATE message containing the same BGP route as was previously advertised."
+In the same way, a withdrawal was sent for a prefix whose announcement was withdrawn before
+it went (`Entry::was_advertised` is `true` when unknown). That is harmless at the peer
+(§3.1), but it is an UPDATE for nothing.
+
+**Decision.**
+- Each stored route records whether the peer has been sent it. The flag fits in padding, so
+  it costs no memory. The pump sets it when the session's queue accepts the UPDATE
+  (`AdjRibOut::sent`).
+- When a sent route is replaced or withdrawn, the table keeps it aside (its attribute set,
+  `Aside`) until the change is sent. A change back to it is `InsertOutcome::Held`: the
+  stored route is again the one the peer holds, `apply_verdict` reports no change, and the
+  pending entry owes nothing.
+- The pump builds what `AdjRibOut::owed` says:
+  - the stored route, if the peer has not been sent it;
+  - else a withdrawal, if the peer holds a route;
+  - else nothing.
+  The export readback reads the same answer.
+- A ROUTE-REFRESH re-sends what the peer holds (RFC 2918 §4), so the walk marks such routes
+  owed again (`AdjRibOut::resend`). A change back during a refresh does not cancel it.
+
+The order of ADR-022 and ADR-068 is unchanged. A prefix still has one pending entry, built
+when it is sent. An entry that owes nothing leaves its set the way one never held does.
+
+**Cost.**
+- Per changed verdict: one more comparison (`advertises_same`, skipped when the attribute
+  set is the same allocation). When the peer held the replaced route, one insert into the
+  map of routes kept aside.
+- Per prefix accepted by the session: one lookup in the table, to set the flag, plus a
+  removal from the map if it is not empty.
+- Memory: a key and a pointer to a shared attribute set per prefix changed and not yet
+  sent. A set kept aside stays allocated until then.
+
+Measuring the cost is left to a quiet benchmark window.
+
 ---
 
 ## ADR-024 — `RemovePeer` sends Cease / Peer De-configured, without the shutdown message

@@ -85,7 +85,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Mutex;
 use std::time::Instant;
 
-use ironbgp_rib::{AdjRibOut, Route};
+use ironbgp_rib::{AdjRibOut, Owed, Route};
 use ironbgp_session::message::{MAX_LEN, UpdateMessage};
 use ironbgp_types::{Nlri, PeerType};
 use tokio::sync::{Notify, mpsc, mpsc::error::TrySendError};
@@ -910,11 +910,15 @@ where
             if timed && built > 0 && budget.pace(1) {
                 break;
             }
-            let decision = match adj.get(&nlri) {
-                Some(route) => (family.announce)(route),
-                None if entry.was_advertised => (family.withdraw)(nlri),
-                // Never held, and not to be: nothing to say.
-                None => {
+            // What the peer is owed: the Adj-RIB-Out's route, if the peer
+            // has not been sent it; else a withdrawal, if the peer holds a
+            // route; else nothing. A prefix changed back to what the peer
+            // holds, or announced and withdrawn unsent, owes nothing (RFC 4271
+            // §9.2; `AdjRibOut`'s "what the peer holds").
+            let decision = match owed(adj, &nlri, entry.was_advertised) {
+                Owed::Announce(route) => (family.announce)(route),
+                Owed::Withdraw => (family.withdraw)(nlri),
+                Owed::Nothing => {
                     never_held.push(nlri);
                     budget.spend(1);
                     continue;
@@ -978,6 +982,7 @@ where
                     Ok(()) => {
                         for nlri in &carried {
                             queue.remove(nlri);
+                            adj.sent(nlri);
                         }
                         *room -= 1;
                         pumped.sent += 1;
@@ -1027,6 +1032,29 @@ where
     }
 
     Ok(pumped)
+}
+
+/// What the peer is owed for `nlri` ([`AdjRibOut::owed`]). Under
+/// `Mutant::OwedIgnoresPeer` (test builds only), as before it was known what
+/// the peer holds: the Adj-RIB-Out's route whether the peer holds it or not,
+/// else a withdrawal if the peer held the prefix when it was marked
+/// (`was_advertised`, `true` when unknown).
+fn owed<A: ironbgp_types::IpAddress>(
+    adj: &AdjRibOut<A>,
+    nlri: &Nlri<A>,
+    was_advertised: bool,
+) -> Owed<A> {
+    #[cfg(test)]
+    if super::mutants::active(super::mutants::Mutant::OwedIgnoresPeer) {
+        return match adj.get(nlri) {
+            Some(route) => Owed::Announce(route),
+            None if was_advertised => Owed::Withdraw,
+            None => Owed::Nothing,
+        };
+    }
+    #[cfg(not(test))]
+    let _ = was_advertised;
+    adj.owed(nlri)
 }
 
 /// `Mutant::OpenUpdatesFlushed` (test builds only): no flush rule.

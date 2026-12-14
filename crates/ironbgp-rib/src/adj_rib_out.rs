@@ -5,7 +5,7 @@ use ironbgp_types::{AsPath, AsPathSegment, LocalPref, Med, NextHop, Nlri, Origin
 
 use crate::{
     canonical::CanonicalNlri,
-    growing::GrowingTable,
+    growing::{GrowingMap, GrowingTable},
     mutants::{Mutant, active},
     peer::PeerId,
     route::{RareAttrs, Route, Staleness},
@@ -29,6 +29,24 @@ pub enum InsertOutcome<A: IpAddress> {
     /// Route rejected by iBGP split horizon. Contains any previously stored
     /// route that was evicted and must be withdrawn from the peer.
     Filtered(Option<Route<A>>),
+    /// Route accepted and stored, and it is the route the peer already
+    /// holds: the change before it was never sent ([what the peer
+    /// holds](AdjRibOut#what-the-peer-holds)). Nothing is owed. Contains the
+    /// route previously stored for this prefix, if any.
+    Held(Option<Route<A>>),
+}
+
+/// What a peer is owed for one prefix: the difference between what the
+/// [`AdjRibOut`] holds for it and what the peer was last sent (see [what the
+/// peer holds](AdjRibOut#what-the-peer-holds)).
+#[derive(Debug)]
+pub enum Owed<A: IpAddress> {
+    /// The stored route, which the peer has not been sent.
+    Announce(Route<A>),
+    /// A withdrawal: nothing is stored, and the peer holds a route.
+    Withdraw,
+    /// Nothing: the peer holds what is stored, or nothing and nothing is.
+    Nothing,
 }
 
 /// Per-peer outbound routing table — best routes after export policy.
@@ -88,6 +106,28 @@ pub enum InsertOutcome<A: IpAddress> {
 /// A set is the table's own; a route read out of it is a copy, and changing
 /// that copy changes nothing stored.
 ///
+/// # What the peer holds
+///
+/// The table is what the peer is to hold. It also knows what the peer does
+/// hold, which differs only for prefixes changed since they were last sent:
+/// each stored route says whether the peer has been sent it
+/// ([`sent`](Self::sent) records that, once the UPDATE is accepted), and a
+/// prefix whose sent route was replaced or withdrawn keeps that route aside
+/// until the change goes out. So a change back to the route the peer holds,
+/// before the change away from it was sent, owes nothing
+/// ([`InsertOutcome::Held`], [`owed`](Self::owed)). RFC 4271 §9.2: "A BGP
+/// speaker SHOULD NOT advertise a given feasible BGP route from its
+/// Adj-RIB-Out if it would produce an UPDATE message containing the same BGP
+/// route as was previously advertised." Nor is a withdrawal owed for a prefix
+/// the peer was never sent. "The same" is [`Route::advertises_same`].
+///
+/// The flag costs no memory (it fits in a stored route's padding: 16 bytes
+/// an entry for IPv4, 32 for IPv6, as before). A route kept aside is its
+/// prefix and a pointer to its shared attribute set, one per prefix changed
+/// since it was last sent while the peer held a route: at most one per
+/// prefix, freed when the change is sent, or undone. A set kept aside stays
+/// allocated until then.
+///
 /// # Examples
 ///
 /// ```
@@ -120,6 +160,23 @@ pub struct AdjRibOut<A: IpAddress> {
     /// with the next route whose path is equal (see [shared
     /// `AS_PATH`s](AdjRibOut#shared-as_paths)).
     last_as_path: Option<Arc<AsPath>>,
+    /// The route the peer holds, for each prefix changed since it was last
+    /// sent while the peer held one (see [what the peer
+    /// holds](AdjRibOut#what-the-peer-holds)).
+    held: GrowingMap<Nlri<A>, Aside>,
+}
+
+/// The route a peer holds for a prefix, kept while a change to it is owed
+/// (see [what the peer holds](AdjRibOut#what-the-peer-holds)): its
+/// attribute set, shared, not a copy. A set kept here is not counted as
+/// used ([`AttrSets`]): it stays allocated until the change is sent, even if
+/// no stored route uses it any more.
+#[derive(Clone)]
+struct Aside {
+    attrs: Arc<Shared>,
+    /// A ROUTE-REFRESH owes the route again ([`AdjRibOut::resend`]): a
+    /// change back to it is still owed, so it never settles.
+    resend: bool,
 }
 
 impl<A: IpAddress> AdjRibOut<A> {
@@ -133,6 +190,7 @@ impl<A: IpAddress> AdjRibOut<A> {
             routes: RouteTable::default(),
             sets: AttrSets::default(),
             last_as_path: None,
+            held: GrowingMap::new(),
         }
     }
 
@@ -154,6 +212,7 @@ impl<A: IpAddress> AdjRibOut<A> {
             routes: RouteTable::default(),
             sets: AttrSets::default(),
             last_as_path: None,
+            held: GrowingMap::new(),
         }
     }
 
@@ -239,14 +298,116 @@ impl<A: IpAddress> AdjRibOut<A> {
         // Interned before the replaced route is released, so a route stored
         // again with the same attributes never frees the set it keeps.
         let attrs = self.sets.intern(attrs);
-        let replaced = self.routes.insert(Stored { nlri, attrs });
-        InsertOutcome::Accepted(replaced.map(|stored| self.release(stored)))
+        let Self {
+            routes, sets, held, ..
+        } = self;
+        let Some(stored) = routes.get_mut(key) else {
+            // The peer holds nothing for the prefix, or what `held` keeps.
+            let settled = settles(held, nlri, &attrs);
+            routes.insert_new(Stored {
+                nlri,
+                attrs,
+                sent: settled,
+            });
+            return if settled {
+                InsertOutcome::Held(None)
+            } else {
+                InsertOutcome::Accepted(None)
+            };
+        };
+        let replaced = std::mem::replace(&mut stored.attrs, attrs);
+        let prev = replaced.attrs.route(nlri);
+        let same = Arc::ptr_eq(&replaced, &stored.attrs)
+            || prev.advertises_same(&stored.attrs.attrs.route(nlri));
+        sets.release(&replaced);
+        if same {
+            // Nothing the peer would see changed: it holds what it held.
+            return InsertOutcome::Accepted(Some(prev));
+        }
+        if stored.sent {
+            held.insert(
+                nlri,
+                Aside {
+                    attrs: Arc::clone(&replaced),
+                    resend: false,
+                },
+            );
+            stored.sent = false;
+        } else if settles(held, nlri, &stored.attrs) {
+            stored.sent = true;
+            return InsertOutcome::Held(Some(prev));
+        }
+        InsertOutcome::Accepted(Some(prev))
     }
 
-    /// Removes the route stored under `key` and returns it, if present.
+    /// Removes the route stored under `key` and returns it, if present. If
+    /// the peer holds it, it is kept aside until the withdrawal is sent.
     fn remove(&mut self, key: CanonicalNlri<A>) -> Option<Route<A>> {
         let stored = self.routes.remove(key)?;
+        if stored.sent {
+            self.held.insert(
+                stored.nlri,
+                Aside {
+                    attrs: Arc::clone(&stored.attrs),
+                    resend: false,
+                },
+            );
+        }
         Some(self.release(stored))
+    }
+
+    /// Records that the peer has been sent what this table holds for `nlri`:
+    /// the UPDATE that carries it was accepted (see [what the peer
+    /// holds](AdjRibOut#what-the-peer-holds)).
+    pub fn sent(&mut self, nlri: &Nlri<A>) {
+        let key = CanonicalNlri::new(*nlri);
+        if let Some(stored) = self.routes.get_mut(key) {
+            stored.sent = true;
+        }
+        if !self.held.is_empty() {
+            self.held.remove(&key.nlri());
+        }
+    }
+
+    /// Owes the peer the stored route for `nlri` again, although it holds it:
+    /// a ROUTE-REFRESH (RFC 2918 §4: "re-advertise to that peer the
+    /// Adj-RIB-Out"). Owed until sent, even if the prefix changes and changes
+    /// back meanwhile.
+    pub fn resend(&mut self, nlri: &Nlri<A>) {
+        let key = CanonicalNlri::new(*nlri);
+        if let Some(stored) = self.routes.get_mut(key)
+            && stored.sent
+        {
+            stored.sent = false;
+            self.held.insert(
+                key.nlri(),
+                Aside {
+                    attrs: Arc::clone(&stored.attrs),
+                    resend: true,
+                },
+            );
+        }
+    }
+
+    /// What the peer is owed for `nlri` (see [what the peer
+    /// holds](AdjRibOut#what-the-peer-holds)).
+    #[must_use]
+    pub fn owed(&self, nlri: &Nlri<A>) -> Owed<A> {
+        let key = CanonicalNlri::new(*nlri);
+        match self.routes.get(key) {
+            Some(stored) if stored.sent => Owed::Nothing,
+            Some(stored) => Owed::Announce(stored.route()),
+            None if self.held.contains_key(&key.nlri()) => Owed::Withdraw,
+            None => Owed::Nothing,
+        }
+    }
+
+    /// The number of prefixes whose route the peer holds is kept aside
+    /// until a change to it is sent (see [what the peer
+    /// holds](AdjRibOut#what-the-peer-holds)).
+    #[must_use]
+    pub fn held_aside(&self) -> usize {
+        self.held.len()
     }
 
     /// The route `stored` holds, once it has left the table: its attribute
@@ -534,11 +695,41 @@ impl AttrSets {
     }
 }
 
-/// A stored route: its NLRI, canonical, and its shared attribute set.
+/// Whether the route the peer holds for `nlri`, kept in `held`, is the one
+/// `attrs` describes, as the peer sees it. If it is, it is no longer kept:
+/// the stored route is what the peer holds.
+fn settles<A: IpAddress>(
+    held: &mut GrowingMap<Nlri<A>, Aside>,
+    nlri: Nlri<A>,
+    attrs: &Arc<Shared>,
+) -> bool {
+    if held.is_empty() {
+        return false;
+    }
+    let settled = held.get(&nlri).is_some_and(|aside| {
+        !aside.resend
+            && (Arc::ptr_eq(&aside.attrs, attrs)
+                || aside
+                    .attrs
+                    .attrs
+                    .route(nlri)
+                    .advertises_same(&attrs.attrs.route(nlri)))
+    });
+    if settled {
+        held.remove(&nlri);
+    }
+    settled
+}
+
+/// A stored route: its NLRI, canonical, its shared attribute set, and
+/// whether the peer has been sent it (see [what the peer
+/// holds](AdjRibOut#what-the-peer-holds)). The flag fits in the padding
+/// after the NLRI.
 #[derive(Clone)]
 struct Stored<A: IpAddress> {
     nlri: Nlri<A>,
     attrs: Arc<Shared>,
+    sent: bool,
 }
 
 impl<A: IpAddress> Stored<A> {
@@ -579,19 +770,19 @@ impl<A: IpAddress> RouteTable<A> {
         self.table.find(hash, |stored| stored.nlri == key.nlri())
     }
 
-    /// Stores `stored` under its NLRI, which must be canonical, and returns
-    /// the entry it replaces.
-    fn insert(&mut self, stored: Stored<A>) -> Option<Stored<A>> {
+    fn get_mut(&mut self, key: CanonicalNlri<A>) -> Option<&mut Stored<A>> {
+        let hash = self.hasher.hash_one(key.as_nlri());
+        self.table
+            .find_mut(hash, |stored| stored.nlri == key.nlri())
+    }
+
+    /// Stores `stored` under its NLRI, which must be canonical and not held
+    /// already.
+    fn insert_new(&mut self, stored: Stored<A>) {
         debug_assert_eq!(stored.nlri, CanonicalNlri::new(stored.nlri).nlri());
         let Self { table, hasher } = self;
-        let nlri = stored.nlri;
-        let hash = hasher.hash_one(nlri);
-        table.insert(
-            hash,
-            |entry| entry.nlri == nlri,
-            stored,
-            |entry| hasher.hash_one(entry.nlri),
-        )
+        let hash = hasher.hash_one(stored.nlri);
+        table.insert_new(hash, stored, |entry| hasher.hash_one(entry.nlri));
     }
 
     fn remove(&mut self, key: CanonicalNlri<A>) -> Option<Stored<A>> {
@@ -1398,5 +1589,213 @@ mod tests {
             .iter()
             .any(|s| matches!(s, AsPathSegment::ConfedSequence(_)));
         assert!(has_confed, "confed segment stripped for ConfedMember peer");
+    }
+
+    // ── what the peer holds ───────────────────────────────────────────────────
+    //
+    // RFC 4271 §9.2: "A BGP speaker SHOULD NOT advertise a given feasible BGP
+    // route from its Adj-RIB-Out if it would produce an UPDATE message
+    // containing the same BGP route as was previously advertised." The
+    // expected results below come from a model of the peer, kept by the test:
+    // what it was last sent, and what the table is to hold.
+
+    /// Route variant `v` for 192.0.2.0/24: 0 and 1 differ only in what is
+    /// never encoded (`received_at`), so a peer sees them as one route; 2 and
+    /// 3 differ from both, and from each other, in `LOCAL_PREF`.
+    fn variant(v: u8) -> Route<Ipv4Addr> {
+        let mut route = RouteBuilder::new(nlri("192.0.2.0/24"), Origin::Igp, AsPath::new())
+            .peer_type(PeerType::External)
+            .local_pref(LocalPref::new(if v >= 2 {
+                100 + u32::from(v)
+            } else {
+                100
+            }))
+            .build();
+        route.received_at = 1_000 + u32::from(v);
+        route
+    }
+
+    fn holds_route(rib: &AdjRibOut<Ipv4Addr>, n: Nlri<Ipv4Addr>) -> Option<Route<Ipv4Addr>> {
+        match rib.owed(&n) {
+            Owed::Announce(route) => Some(route),
+            Owed::Withdraw | Owed::Nothing => None,
+        }
+    }
+
+    /// A → B (unsent) → A: the table holds A, and the peer is owed nothing.
+    #[test]
+    fn a_change_back_to_the_route_the_peer_holds_owes_nothing() {
+        let mut rib: AdjRibOut<Ipv4Addr> = AdjRibOut::new(ebgp_peer(), PeerType::External);
+        let n = nlri("192.0.2.0/24");
+        assert!(matches!(
+            rib.insert(variant(0)),
+            InsertOutcome::Accepted(None)
+        ));
+        assert!(
+            holds_route(&rib, n).is_some(),
+            "A is owed before it is sent"
+        );
+        rib.sent(&n);
+        assert!(matches!(rib.owed(&n), Owed::Nothing));
+        assert!(matches!(
+            rib.insert(variant(2)),
+            InsertOutcome::Accepted(Some(_))
+        ));
+        assert!(matches!(rib.owed(&n), Owed::Announce(_)));
+        assert_eq!(rib.held_aside(), 1);
+        // Back to A, with another receipt time: the peer sees the same route.
+        assert!(matches!(
+            rib.insert(variant(1)),
+            InsertOutcome::Held(Some(_))
+        ));
+        assert!(matches!(rib.owed(&n), Owed::Nothing));
+        assert_eq!(rib.held_aside(), 0, "nothing is kept once it is undone");
+        assert!(rib.get(&n).unwrap().advertises_same(&variant(0)));
+    }
+
+    /// A → withdrawn (unsent) → A: nothing owed. And a route announced and
+    /// withdrawn before it was sent owes no withdrawal.
+    #[test]
+    fn a_withdrawal_owes_only_what_the_peer_was_sent() {
+        let mut rib: AdjRibOut<Ipv4Addr> = AdjRibOut::new(ebgp_peer(), PeerType::External);
+        let n = nlri("192.0.2.0/24");
+        rib.insert(variant(0));
+        rib.withdraw(&n);
+        assert!(matches!(rib.owed(&n), Owed::Nothing), "never sent");
+        rib.insert(variant(0));
+        rib.sent(&n);
+        rib.withdraw(&n);
+        assert!(matches!(rib.owed(&n), Owed::Withdraw));
+        assert!(matches!(rib.insert(variant(0)), InsertOutcome::Held(None)));
+        assert!(matches!(rib.owed(&n), Owed::Nothing));
+    }
+
+    /// A ROUTE-REFRESH owes the route the peer holds, and a re-insert of the
+    /// same route does not cancel that.
+    #[test]
+    fn a_resend_is_owed_until_sent() {
+        let mut rib: AdjRibOut<Ipv4Addr> = AdjRibOut::new(ebgp_peer(), PeerType::External);
+        let n = nlri("192.0.2.0/24");
+        rib.insert(variant(0));
+        rib.sent(&n);
+        rib.resend(&n);
+        assert!(matches!(rib.owed(&n), Owed::Announce(_)));
+        assert!(matches!(
+            rib.insert(variant(0)),
+            InsertOutcome::Accepted(Some(_))
+        ));
+        assert!(matches!(rib.owed(&n), Owed::Announce(_)));
+        rib.sent(&n);
+        assert!(matches!(rib.owed(&n), Owed::Nothing));
+        assert_eq!(rib.held_aside(), 0);
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Op {
+        Insert(u8),
+        Withdraw,
+        /// The pump sends what is owed, and the session accepts it.
+        Send,
+        Resend,
+    }
+
+    fn op() -> impl proptest::strategy::Strategy<Value = Op> {
+        use proptest::prelude::*;
+        prop_oneof![
+            4 => (0_u8..4).prop_map(Op::Insert),
+            2 => Just(Op::Withdraw),
+            3 => Just(Op::Send),
+            1 => Just(Op::Resend),
+        ]
+    }
+
+    /// The peer as the model sees it: the variant it holds, by what it sees.
+    fn seen(v: Option<u8>) -> Option<u8> {
+        v.map(|v| if v == 1 { 0 } else { v })
+    }
+
+    proptest::proptest! {
+        /// Any sequence of changes, sends and ROUTE-REFRESHes: the table
+        /// always owes the difference between what it holds and what the
+        /// peer was sent, and nothing more (RFC 4271 §9.2); and it holds what
+        /// was stored last.
+        #[test]
+        fn the_table_owes_exactly_what_the_peer_lacks(
+            ops in proptest::collection::vec(op(), 0..40),
+        ) {
+            let mut rib: AdjRibOut<Ipv4Addr> =
+                AdjRibOut::new(ebgp_peer(), PeerType::External);
+            let n = nlri("192.0.2.0/24");
+            // Model: what the table is to hold, what the peer holds, and
+            // whether a ROUTE-REFRESH owes the route again.
+            let mut desired: Option<u8> = None;
+            let mut peer: Option<u8> = None;
+            let mut refresh = false;
+            for op in ops {
+                match op {
+                    Op::Insert(v) => {
+                        let outcome = rib.insert(variant(v));
+                        let changed = seen(desired) != seen(Some(v));
+                        let held = changed && !refresh && seen(peer) == seen(Some(v));
+                        proptest::prop_assert_eq!(
+                            matches!(outcome, InsertOutcome::Held(_)),
+                            held,
+                            "{:?} over {:?}, peer {:?}: {:?}", v, desired, peer, outcome
+                        );
+                        desired = Some(v);
+                    }
+                    Op::Withdraw => {
+                        rib.withdraw(&n);
+                        desired = None;
+                    }
+                    Op::Send => {
+                        match rib.owed(&n) {
+                            Owed::Announce(route) => {
+                                proptest::prop_assert!(desired.is_some_and(|d| variant(d).advertises_same(&route)));
+                                peer = desired;
+                            }
+                            Owed::Withdraw => peer = None,
+                            Owed::Nothing => {}
+                        }
+                        rib.sent(&n);
+                        refresh = false;
+                    }
+                    Op::Resend => {
+                        let owed_before = !matches!(rib.owed(&n), Owed::Nothing);
+                        rib.resend(&n);
+                        // Owes the route again only if it is stored and sent;
+                        // one with a change pending is owed already.
+                        if desired.is_some() && seen(desired) == seen(peer) && !owed_before {
+                            refresh = true;
+                        }
+                    }
+                }
+                let want = match (seen(desired), seen(peer)) {
+                    (Some(_), _) if refresh => "announce",
+                    (d, p) if d == p => "nothing",
+                    (Some(_), _) => "announce",
+                    (None, Some(_)) => "withdraw",
+                    (None, None) => "nothing",
+                };
+                let got = match rib.owed(&n) {
+                    Owed::Announce(_) => "announce",
+                    Owed::Withdraw => "withdraw",
+                    Owed::Nothing => "nothing",
+                };
+                proptest::prop_assert_eq!(got, want, "after {:?}: desired {:?}, peer {:?}", op, desired, peer);
+                proptest::prop_assert!(rib.held_aside() <= 1);
+                if seen(desired) == seen(peer) && !refresh || desired.is_none() && peer.is_none() {
+                    proptest::prop_assert_eq!(rib.held_aside(), 0, "kept aside with nothing owed");
+                }
+            }
+        }
+    }
+
+    /// The flag that says whether the peer has been sent a route costs no
+    /// memory: a stored route is still 16 bytes for IPv4 and 32 for IPv6.
+    #[test]
+    fn the_sent_flag_fits_in_padding() {
+        assert_eq!(std::mem::size_of::<Stored<Ipv4Addr>>(), 16);
+        assert_eq!(std::mem::size_of::<Stored<std::net::Ipv6Addr>>(), 32);
     }
 }
