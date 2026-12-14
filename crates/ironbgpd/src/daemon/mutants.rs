@@ -253,6 +253,12 @@ pub(crate) enum Mutant {
     /// peer without one (RFC 4271 §5.1.5: it "SHALL be included"), and one an
     /// export policy sets goes to an external peer ("MUST NOT include").
     EgressLocalPrefOff,
+    /// The pump builds a pending prefix's UPDATE as before it was known what
+    /// the peer holds: the Adj-RIB-Out's route, even one the peer holds
+    /// because the prefix changed back before the change was sent (RFC 4271
+    /// §9.2), and a withdrawal whenever the peer may have held the prefix,
+    /// even one it was never sent.
+    OwedIgnoresPeer,
     /// Each route of an `OriginateRoutes` batch is stamped with the time it
     /// was parsed, as before the fix for #571's flake: a batch that crosses a
     /// second boundary carries two times.
