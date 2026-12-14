@@ -16,9 +16,14 @@
 // the route the peer has, which is the route the diff just replaced, so the
 // gate has no reason to read the Adj-RIB-Out.
 //
-// Hence the bound, per destination and eBGP peer: **one** lookup in the
-// stamps for an announcement or a withdrawal, **none** for a diff that
-// changes nothing, and **no** copy of a route read out of the Adj-RIB-Out.
+// Hence the bound, per destination and eBGP peer: **one** search of the
+// stamps for an announcement or a withdrawal (a new destination is stored
+// where the search found nothing, without a second search), **none** for a
+// diff that changes nothing, and **no** copy of a route read out of the
+// Adj-RIB-Out. Releasing a held announcement adds one search, outside the
+// gate: `take_ready` reads the stamp to see that the interval has ended.
+// Every search the stamps make is counted (`route::Stamps`), so a second
+// one cannot hide.
 // Until #509 the gate looked the stamp up ahead of every diff, again to
 // stamp an announcement, and copied the Adj-RIB-Out's route ahead of every
 // diff inside the interval: at 1M originated /32s withdrawn inside the
@@ -125,7 +130,7 @@ fn held_meds(state: &DaemonState) -> Vec<Option<u32>> {
     meds
 }
 
-/// The gate's counts for each step, `(stamp lookups, Adj-RIB-Out reads)`,
+/// The gate's counts for each step, `(stamp searches, Adj-RIB-Out reads)`,
 /// after checking what each step sent.
 fn steps() -> Vec<(&'static str, (usize, usize))> {
     let (mut state, mut rx) = established();
@@ -175,14 +180,15 @@ fn steps() -> Vec<(&'static str, (usize, usize))> {
     costs
 }
 
-/// The bound: one stamp lookup per announcement or withdrawal toward the
+/// The bound: one stamp search per announcement or withdrawal toward the
 /// eBGP peer, none for a diff that changes nothing, and no Adj-RIB-Out read.
-/// "held" and "released" are announcements (held, then sent).
+/// "held" and "released" are announcements (held, then sent); a release also
+/// has `take_ready`'s search to find the interval over.
 const BOUND: [(&str, (usize, usize)); 5] = [
     ("new", (N, 0)),
     ("same", (0, 0)),
     ("held", (N, 0)),
-    ("released", (N, 0)),
+    ("released", (2 * N, 0)),
     ("withdrawn", (N, 0)),
 ];
 
@@ -198,14 +204,17 @@ fn the_mrai_gate_cost_check_fails_when_the_gate_reads_first() {
     let _mutant = mutants::activate(Mutant::MraiReadsFirst);
     let counted = steps();
     let expected = [
-        // A lookup ahead of the diff, and another to stamp.
-        ("new", (2 * N, 0)),
-        // A lookup and, inside the interval, a read, for nothing.
+        // A search ahead of the diff, and another to stamp (`insert`
+        // searches before it stores). Ahead of the first destination the
+        // peer has no stamps to search.
+        ("new", (2 * N - 1, 0)),
+        // A search and, inside the interval, a read, for nothing.
         ("same", (N, N)),
         ("held", (N, N)),
-        // Outside the interval: a lookup ahead, and another to stamp.
-        ("released", (2 * N, 0)),
-        // A lookup and a read ahead, and another lookup to forget the stamp.
+        // `take_ready`'s search, then outside the interval: a search ahead,
+        // and another to stamp.
+        ("released", (3 * N, 0)),
+        // A search and a read ahead, and another search to forget the stamp.
         ("withdrawn", (2 * N, N)),
     ];
     assert_eq!(counted, expected);

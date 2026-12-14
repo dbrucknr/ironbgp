@@ -828,7 +828,7 @@ fn buffer_decisions<D>(buffers: &mut HashMap<IpAddr, Vec<D>>, peer_ip: IpAddr, d
 /// blackholed path alive at the peer; see `crates/ironbgpd/RFC.md` §9.2.1.1.
 pub(crate) struct MraiTracker<A: IpAddress> {
     /// When each destination was last announced to each peer.
-    last_sent: HashMap<IpAddr, ironbgp_rib::growing::GrowingMap<Nlri<A>, Instant>>,
+    last_sent: HashMap<IpAddr, Stamps<A>>,
     /// Destinations whose announcement is being held back. A set, so several
     /// selections inside one interval collapse to one release.
     pending: HashMap<IpAddr, HashSet<Nlri<A>>>,
@@ -879,7 +879,6 @@ impl<A: IpAddress> MraiTracker<A> {
         let (decision, replaced) = propagate(adj_rib_out);
         match decision.kind() {
             DecisionKind::Announce => {
-                gate_costs::probe();
                 let stamps = self.last_sent.entry(peer).or_default();
                 match stamps.get_mut(&nlri) {
                     Some(sent) if now.saturating_duration_since(*sent) < MRAI => {
@@ -893,7 +892,8 @@ impl<A: IpAddress> MraiTracker<A> {
                         decision
                     }
                     None => {
-                        stamps.insert(nlri, now);
+                        // Just looked for: stored without looking again.
+                        stamps.insert_absent(nlri, now);
                         self.cancel_pending(peer, &nlri);
                         decision
                     }
@@ -902,7 +902,6 @@ impl<A: IpAddress> MraiTracker<A> {
             DecisionKind::Withdraw => {
                 self.cancel_pending(peer, &nlri);
                 if let Some(m) = self.last_sent.get_mut(&peer) {
-                    gate_costs::probe();
                     m.remove(&nlri);
                 }
                 decision
@@ -923,7 +922,6 @@ impl<A: IpAddress> MraiTracker<A> {
         adj_rib_out: &mut AdjRibOut<A>,
         propagate: impl FnOnce(&mut AdjRibOut<A>) -> (D, Option<Route<A>>),
     ) -> D {
-        gate_costs::probe();
         let in_window = self
             .last_sent
             .get(&peer)
@@ -941,7 +939,6 @@ impl<A: IpAddress> MraiTracker<A> {
                     self.pending.entry(peer).or_default().insert(nlri);
                     D::NO_CHANGE
                 } else {
-                    gate_costs::probe();
                     self.last_sent.entry(peer).or_default().insert(nlri, now);
                     self.cancel_pending(peer, &nlri);
                     decision
@@ -950,7 +947,6 @@ impl<A: IpAddress> MraiTracker<A> {
             DecisionKind::Withdraw => {
                 self.cancel_pending(peer, &nlri);
                 if let Some(m) = self.last_sent.get_mut(&peer) {
-                    gate_costs::probe();
                     m.remove(&nlri);
                 }
                 decision
@@ -1058,10 +1054,56 @@ fn restore<A: IpAddress>(adj_rib_out: &mut AdjRibOut<A>, nlri: Nlri<A>, sent: Op
     }
 }
 
+/// One peer's MRAI stamps: when each destination was last announced to it.
+/// A [`GrowingMap`](ironbgp_rib::growing::GrowingMap) whose every search for
+/// a destination is counted in test builds ([`gate_costs`]).
+pub(crate) struct Stamps<A: IpAddress>(ironbgp_rib::growing::GrowingMap<Nlri<A>, Instant>);
+
+impl<A: IpAddress> Default for Stamps<A> {
+    fn default() -> Self {
+        Self(ironbgp_rib::growing::GrowingMap::new())
+    }
+}
+
+impl<A: IpAddress> Stamps<A> {
+    fn get(&self, nlri: &Nlri<A>) -> Option<&Instant> {
+        gate_costs::probe();
+        self.0.get(nlri)
+    }
+
+    fn get_mut(&mut self, nlri: &Nlri<A>) -> Option<&mut Instant> {
+        gate_costs::probe();
+        self.0.get_mut(nlri)
+    }
+
+    /// Searches before it stores. Only the old gate and the tests need it.
+    #[cfg(test)]
+    fn insert(&mut self, nlri: Nlri<A>, at: Instant) {
+        gate_costs::probe();
+        self.0.insert(nlri, at);
+    }
+
+    /// Stores without searching: `nlri` was just searched for, and is not
+    /// held.
+    fn insert_absent(&mut self, nlri: Nlri<A>, at: Instant) {
+        self.0.insert_absent(nlri, at);
+    }
+
+    fn remove(&mut self, nlri: &Nlri<A>) {
+        gate_costs::probe();
+        self.0.remove(nlri);
+    }
+
+    #[cfg(test)]
+    fn iter_mut(&mut self) -> impl Iterator<Item = (&Nlri<A>, &mut Instant)> {
+        self.0.iter_mut()
+    }
+}
+
 /// What the MRAI gate costs, counted on this thread for the counted-cost test
-/// (`mrai_gate_cost_tests`): lookups of a destination in a peer's stamps,
-/// and copies of a route read out of the Adj-RIB-Out. Nothing outside test
-/// builds.
+/// (`mrai_gate_cost_tests`): searches for a destination in a peer's stamps
+/// (every one [`Stamps`] makes), and copies of a route read out of the
+/// Adj-RIB-Out. Nothing outside test builds.
 pub(crate) mod gate_costs {
     #[cfg(test)]
     thread_local! {
