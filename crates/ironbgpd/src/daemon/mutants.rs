@@ -236,6 +236,10 @@ pub(crate) enum Mutant {
     /// interval copies the Adj-RIB-Out's route, ahead of every diff, as
     /// before #509, instead of once and only for a change.
     MraiReadsFirst,
+    /// The packer builds and encodes the path attributes of every route it
+    /// groups, even one with the same attributes as the route grouped before
+    /// it, as before #509 (counted-cost).
+    EncodeEveryRoute,
     /// The pump sets a session's outbound gauges by name after every turn,
     /// as before #509: eight series looked up, and the peer's address
     /// formatted, each time.

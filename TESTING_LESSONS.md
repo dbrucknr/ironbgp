@@ -505,3 +505,27 @@ spawns? Capture it where it is activated and pass it on if the code reads it
 elsewhere. Is every counter the test waits on measured from a baseline taken
 just before the step it is about? Does each negative control assert the
 failure it expects?
+
+## 23. A file the code under test polls is replaced whole, never rewritten in place
+
+**The rule.** When a test changes a file that the process under test reads
+on its own schedule, write a temporary file and rename it over the original.
+`std::fs::write` truncates and then writes. A read between the two steps sees
+an empty file, and removing a file before putting another in its place shows
+a missing one. Either may be a valid input with a different meaning.
+
+**What happened.** `a_marks_log_that_cannot_be_replayed_stops_the_run_until_it_can`
+failed once on main (run 49377869772, `left: []`). The probe exporter polls
+`marks.log` every 20 ms. It read the file in the instant between the
+truncation and the write, and replayed an empty `marks.log`. That is a valid
+file meaning "no marks", so the exporter judged the run with none and did not
+read the file again. The sender and sink logs in the same file were already
+replaced by rename; `marks.log` was not. The new test
+`a_marks_log_read_half_written_is_replayed_without_its_marks` makes the
+interleaving certain by waiting for the replay between the two steps.
+
+**Check.** A test that writes, truncates, removes or recreates a file while
+the code under test is running: can that code read the file in between, and
+would an empty or missing file mean something to it? Use write-then-rename.
+If a step cannot be atomic, give the in-between state no meaning: make it
+unreadable rather than absent.
