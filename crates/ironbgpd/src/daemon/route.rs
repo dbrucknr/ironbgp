@@ -1893,7 +1893,7 @@ pub(super) fn handle_update(
 
 /// The time an UPDATE's routes are received: Unix seconds, as
 /// `Route::received_at` holds them, read once per UPDATE. A test can set its
-/// own clock on its thread ([`received_clock::set`]).
+/// own clock on its thread (`received_clock::set`, test builds only).
 pub(crate) mod received_clock {
     /// A test's clock.
     #[cfg(test)]
