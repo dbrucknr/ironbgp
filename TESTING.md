@@ -196,6 +196,37 @@ For behaviour that should hold across all possible inputs we use
 in `lib.rs`. Proptest generates 256 random cases per invariant by default, shrinking
 failing cases to the smallest reproducing input automatically.
 
+### `ironbgpd`: the system model
+
+`daemon::system_model_tests` drives the real `DaemonState` in process, with
+five mock peers (eBGP and iBGP or a confederation member, with and without
+GR, each RFC 9234 Role and none) and a recording FIB. Each case is a random
+interleaving, in both families mixed or one alone, of received announcements,
+withdrawals and attribute changes, originations and withdrawals, import and
+export policy changes, session loss (clean and unclean) and return, a peer's
+End-of-RIB, its restart timer, MRAI expiry, pumps and selection steps under
+queue pressure (channel capacity, hold and step budgets of one), ROAs added
+with egress validation on, and a daemon restart with deferral and a partial
+controller replay. A separate model, written from RFC 4271 §9.1, RFC 4724,
+RFC 9234 §5, RFC 8893 and ADR-062/-089/-090, says what each peer must hold
+and what the FIB must hold. The header of the file states the model, its
+sources and what it leaves out.
+
+At quiescence each peer holds exactly the model's table, with equal AS_PATH,
+OTC and LOCAL_PREF; the FIB agrees; each session got one End-of-RIB per
+family. During the run, no peer receives a route that export policy, Role
+and OTC, egress validation, the source-peer rule, AS-loop eligibility or
+deferral forbids, nor an unchanged route again; End-of-RIB comes only after
+the routes it closes; nothing of a deferred family is selected or reaches
+the FIB.
+
+`IRONBGP_SYSTEM_MODEL_CASES` sets the case count (96 by default; one long
+run was 20,000). Negative controls (`negative_control_*`) switch on a mutant
+each and show the model finds it. Known open defects are tolerated behind a
+named constant each, with a strict `#[ignore]` test that fails until the
+defect is fixed: run the module with `--ignored`. Set
+`IRONBGP_SYSTEM_MODEL_TRACE=1` to print each event and UPDATE.
+
 ### `ironbgp-types`
 
 | Invariant | Why it matters |
