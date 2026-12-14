@@ -70,12 +70,33 @@ fn forwarding_bits(caps: &[Capability]) -> Vec<bool> {
 }
 
 /// What one spawned session has been given, in order.
-#[derive(Default)]
 struct Told {
     /// The capabilities it was spawned with, then each set it was given.
     capabilities: Vec<Vec<Capability>>,
     /// The capabilities in force at its first start, if it has started.
     first_open: Option<Vec<Capability>>,
+    /// What it has been sent and not yet recorded.
+    received: mpsc::Receiver<SessionCommand>,
+}
+
+impl Told {
+    /// Records what has been sent so far, in order, as a session task would
+    /// act on it. Synchronous: nothing sent before the call is missed.
+    fn take_sent(&mut self) {
+        while let Ok(command) = self.received.try_recv() {
+            match command {
+                SessionCommand::SetCapabilities(caps) => self.capabilities.push(caps),
+                SessionCommand::Start => self.started(),
+                _ => {}
+            }
+        }
+    }
+
+    fn started(&mut self) {
+        if self.first_open.is_none() {
+            self.first_open = self.capabilities.last().cloned();
+        }
+    }
 }
 
 type Sessions = Arc<Mutex<HashMap<IpAddr, Told>>>;
@@ -90,9 +111,8 @@ impl SessionHandle for Recording {
     async fn start(&self) {
         let mut sessions = self.sessions.lock().unwrap();
         let told = sessions.get_mut(&self.peer).unwrap();
-        if told.first_open.is_none() {
-            told.first_open = told.capabilities.last().cloned();
-        }
+        told.take_sent();
+        told.started();
     }
     async fn next_event(&mut self) -> Option<SessionEvent> {
         std::future::pending().await
@@ -107,36 +127,23 @@ impl SessionHandle for Recording {
     async fn set_reconnect_capabilities(&self, _: Vec<Capability>) {}
 }
 
-/// Spawns a session that records, as a session task would act on them in
-/// order, the commands it is sent.
+/// Spawns a session whose commands the test records when it looks
+/// ([`Told::take_sent`]).
 fn spawner(
     sessions: &Sessions,
 ) -> impl Fn(SessionConfig) -> Recording + Clone + Send + Sync + use<> {
     let sessions = Arc::clone(sessions);
     move |cfg: SessionConfig| {
         let peer = cfg.peer_addr.ip();
+        let (commands, received) = mpsc::channel(8);
         sessions.lock().unwrap().insert(
             peer,
             Told {
                 capabilities: vec![cfg.capabilities.clone()],
                 first_open: None,
+                received,
             },
         );
-        let (commands, mut received) = mpsc::channel(8);
-        let record = Arc::clone(&sessions);
-        tokio::spawn(async move {
-            while let Some(command) = received.recv().await {
-                let mut sessions = record.lock().unwrap();
-                let told = sessions.get_mut(&peer).unwrap();
-                match command {
-                    SessionCommand::SetCapabilities(caps) => told.capabilities.push(caps),
-                    SessionCommand::Start if told.first_open.is_none() => {
-                        told.first_open = told.capabilities.last().cloned();
-                    }
-                    _ => {}
-                }
-            }
-        });
         Recording {
             peer,
             sessions: Arc::clone(&sessions),
@@ -225,9 +232,8 @@ impl Daemon {
             .await
             .ok()
             .unwrap();
-        let outcome = outcome.await.unwrap();
-        settle().await;
-        outcome
+        // Answered after `start_with` has queued every command it sends.
+        outcome.await.unwrap()
     }
 
     /// Adds a peer and waits until its session has been spawned (and, if
@@ -239,37 +245,52 @@ impl Daemon {
             .await
             .ok()
             .unwrap();
-        for _ in 0..10_000 {
-            if self.sessions.lock().unwrap().contains_key(&ip(address)) {
-                settle().await;
-                return;
-            }
-            tokio::task::yield_now().await;
-        }
-        panic!("AddPeer {address} spawned no session");
+        self.wait_for(
+            &format!("AddPeer {address} to spawn a session"),
+            |sessions| sessions.contains_key(&ip(address)),
+        )
+        .await;
     }
 
     /// The F bits of `address`'s first OPEN: `None` if it has not started.
     fn first_open(&self, address: &str) -> Option<Vec<bool>> {
-        self.sessions
-            .lock()
-            .unwrap()
-            .get(&ip(address))
-            .expect("no session was spawned for the peer")
-            .first_open
-            .as_deref()
-            .map(forwarding_bits)
+        let mut sessions = self.sessions.lock().unwrap();
+        let told = sessions
+            .get_mut(&ip(address))
+            .expect("no session was spawned for the peer");
+        told.take_sent();
+        told.first_open.as_deref().map(forwarding_bits)
+    }
+
+    /// The F bits of `address`'s first OPEN, once it has started: for a start
+    /// another task makes (the timeout, `AddPeer`), which the test waits to
+    /// observe.
+    async fn started(&self, address: &str) -> Vec<bool> {
+        self.wait_for(&format!("{address} to start"), |sessions| {
+            sessions.get_mut(&ip(address)).is_some_and(|told| {
+                told.take_sent();
+                told.first_open.is_some()
+            })
+        })
+        .await;
+        self.first_open(address).unwrap()
+    }
+
+    /// Lets the daemon's tasks run until `seen` holds: an observation, not a
+    /// count of yields (TESTING_LESSONS.md, entry 7). Time is paused, so the
+    /// only way it does not come is that the daemon never does it.
+    async fn wait_for(&self, what: &str, mut seen: impl FnMut(&mut HashMap<IpAddr, Told>) -> bool) {
+        for _ in 0..100_000 {
+            if seen(&mut self.sessions.lock().unwrap()) {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("waited for {what}, and it never came");
     }
 
     async fn withholds_end_of_rib(&self) -> bool {
         self.state.read().await.startup_gate.withholds_end_of_rib()
-    }
-}
-
-/// Lets the recording tasks take what they were sent.
-async fn settle() {
-    for _ in 0..16 {
-        tokio::task::yield_now().await;
     }
 }
 
@@ -282,15 +303,18 @@ const NOT_CLAIMED: Option<&[bool]> = Some(&[false, false]);
 async fn the_replay_before_the_sessions_claims_preserved_forwarding() {
     let daemon = Daemon::start("\"replay\"", 60, &[A]).await;
     tokio::time::sleep(Duration::from_secs(59)).await;
-    settle().await;
     assert_eq!(daemon.first_open(A), None, "held");
 
     assert_eq!(daemon.complete_replay().await, ReplayOutcome::Released);
-    assert_eq!(daemon.first_open(A).as_deref(), CLAIMED);
+    assert_eq!(
+        daemon.first_open(A).as_deref(),
+        CLAIMED,
+        "F after CompleteReplay before the sessions"
+    );
     assert!(!daemon.withholds_end_of_rib().await);
 
     daemon.add_peer(B).await;
-    assert_eq!(daemon.first_open(B).as_deref(), CLAIMED, "added after");
+    assert_eq!(daemon.started(B).await, [true, true], "added after");
 }
 
 #[tokio::test(start_paused = true)]
@@ -301,10 +325,31 @@ async fn with_the_setting_complete_replay_before_the_sessions_sets_f() {
 #[tokio::test(start_paused = true)]
 async fn negative_control_the_replay_mode_claim_not_given() {
     let _mutant = activate(Mutant::ReplayClaimNotGiven);
-    let outcome = tokio::spawn(the_replay_before_the_sessions_claims_preserved_forwarding());
-    // The mutant is thread-local: the test runtime is current-thread, so
-    // the spawned task runs on this thread (TESTING_LESSONS.md, entry 22).
-    assert!(outcome.await.is_err(), "the check must catch F = 0");
+    fails_at(
+        the_replay_before_the_sessions_claims_preserved_forwarding(),
+        "F after CompleteReplay before the sessions",
+    )
+    .await;
+}
+
+/// Runs `check` with the active mutant and requires it to fail at the
+/// assertion whose message contains `expected`, not anywhere else. The mutant
+/// is thread-local: the test runtime is current-thread, so the spawned task
+/// runs on this thread (TESTING_LESSONS.md, entry 22).
+async fn fails_at(check: impl Future<Output = ()> + Send + 'static, expected: &str) {
+    let failed = tokio::spawn(check)
+        .await
+        .expect_err("the check passed with the mutant on");
+    let panic = failed.into_panic();
+    let message = panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic.downcast_ref::<&str>().copied())
+        .unwrap_or_default();
+    assert!(
+        message.contains(expected),
+        "failed at another assertion: {message}"
+    );
 }
 
 /// #569: "A release by timeout gives F = 0". The timeout starts the sessions
@@ -315,8 +360,7 @@ async fn negative_control_the_replay_mode_claim_not_given() {
 async fn a_release_by_the_timeout_claims_nothing() {
     let daemon = Daemon::start("\"replay\"", 30, &[A]).await;
     tokio::time::sleep(Duration::from_secs(31)).await;
-    settle().await;
-    assert_eq!(daemon.first_open(A).as_deref(), NOT_CLAIMED);
+    assert_eq!(daemon.started(A).await, [false, false]);
     assert!(
         daemon.withholds_end_of_rib().await,
         "ADR-062: End-of-RIB waits for CompleteReplay, not the timeout"
@@ -327,8 +371,8 @@ async fn a_release_by_the_timeout_claims_nothing() {
 
     daemon.add_peer(B).await;
     assert_eq!(
-        daemon.first_open(B).as_deref(),
-        NOT_CLAIMED,
+        daemon.started(B).await,
+        [false, false],
         "added after the timeout"
     );
     assert!(daemon.withholds_end_of_rib().await, "AddPeer's call only");
@@ -337,8 +381,10 @@ async fn a_release_by_the_timeout_claims_nothing() {
     assert!(!daemon.withholds_end_of_rib().await, "the late call");
     // The sessions spawned before were never given another set.
     for p in [A, B] {
-        let sessions = daemon.sessions.lock().unwrap();
-        assert_eq!(sessions[&ip(p)].capabilities.len(), 1, "{p}");
+        let mut sessions = daemon.sessions.lock().unwrap();
+        let told = sessions.get_mut(&ip(p)).unwrap();
+        told.take_sent();
+        assert_eq!(told.capabilities.len(), 1, "{p}");
     }
 }
 
@@ -350,11 +396,11 @@ async fn with_the_setting_a_release_by_the_timeout_clears_f_and_withholds_end_of
 #[tokio::test(start_paused = true)]
 async fn negative_control_the_timeout_releasing_end_of_rib() {
     let _mutant = activate(Mutant::EndOfRibAtTimeout);
-    let outcome = tokio::spawn(a_release_by_the_timeout_claims_nothing());
-    assert!(
-        outcome.await.is_err(),
-        "the check must catch End-of-RIB at the timeout"
-    );
+    fails_at(
+        a_release_by_the_timeout_claims_nothing(),
+        "ADR-062: End-of-RIB waits for CompleteReplay, not the timeout",
+    )
+    .await;
 }
 
 /// Without the setting, or in `"store"` mode with no store read, the same
@@ -364,11 +410,17 @@ async fn without_the_replay_mode_the_replay_claims_nothing() {
     for mode in ["false", "\"store\""] {
         let daemon = Daemon::start(mode, 60, &[A]).await;
         assert_eq!(daemon.complete_replay().await, ReplayOutcome::Released);
-        assert_eq!(daemon.first_open(A).as_deref(), NOT_CLAIMED, "{mode}");
+        assert_eq!(
+            daemon.first_open(A).as_deref(),
+            NOT_CLAIMED,
+            "{mode}: no claim without the replay mode"
+        );
         daemon.add_peer(B).await;
-        assert_eq!(daemon.first_open(B).as_deref(), NOT_CLAIMED, "{mode}");
-        let sessions = daemon.sessions.lock().unwrap();
-        assert_eq!(sessions[&ip(A)].capabilities.len(), 1, "{mode}");
+        assert_eq!(daemon.started(B).await, [false, false], "{mode}");
+        let mut sessions = daemon.sessions.lock().unwrap();
+        let told = sessions.get_mut(&ip(A)).unwrap();
+        told.take_sent();
+        assert_eq!(told.capabilities.len(), 1, "{mode}");
     }
 }
 
@@ -380,11 +432,11 @@ async fn without_the_setting_complete_replay_before_the_sessions_claims_nothing(
 #[tokio::test(start_paused = true)]
 async fn negative_control_a_claim_without_the_setting() {
     let _mutant = activate(Mutant::ClaimWithoutSetting);
-    let outcome = tokio::spawn(without_the_replay_mode_the_replay_claims_nothing());
-    assert!(
-        outcome.await.is_err(),
-        "the check must catch F = 1 without the setting"
-    );
+    fails_at(
+        without_the_replay_mode_the_replay_claims_nothing(),
+        "false: no claim without the replay mode",
+    )
+    .await;
 }
 
 /// A controller that goes away part way through its replay: the gRPC
@@ -398,11 +450,9 @@ async fn a_controller_gone_mid_replay_leaves_f_clear_and_end_of_rib_withheld() {
     // processor again until a new one is attached.
     let commands = std::mem::replace(&mut daemon.commands, mpsc::channel(1).0);
     tokio::time::sleep(Duration::from_secs(10)).await;
-    settle().await;
     assert_eq!(daemon.first_open(A), None, "still held");
     tokio::time::sleep(Duration::from_secs(21)).await;
-    settle().await;
-    assert_eq!(daemon.first_open(A).as_deref(), NOT_CLAIMED);
+    assert_eq!(daemon.started(A).await, [false, false]);
     assert!(daemon.withholds_end_of_rib().await);
 
     daemon.commands = commands;
