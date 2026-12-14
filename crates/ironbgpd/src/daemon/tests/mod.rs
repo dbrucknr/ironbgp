@@ -42,6 +42,7 @@ mod selection_deferral_timer;
 mod session_lifecycle;
 mod stall;
 mod state_props;
+mod update_received_at;
 mod withdrawn_and_announced;
 
 use std::net::{IpAddr, Ipv4Addr};
