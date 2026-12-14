@@ -7,11 +7,17 @@
 // UPDATEs are byte-identical to the old code path, not that they are correct
 // BGP. Their correctness is covered by the origination, next-hop and export
 // tests, which this change leaves untouched.
+//
+// Re-recorded once since, for #369: each announcement to the iBGP peer
+// 10.0.0.3 that had no LOCAL_PREF now carries LOCAL_PREF 100 (`40 05 04
+// 00000064`, RFC 4271 §5.1.5), with its lengths 7 octets longer. Every other
+// octet is unchanged, checked by removing LOCAL_PREF from both versions and
+// comparing.
 
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ironbgp_rib::oracle::NextHopOracle;
 use ironbgp_rib::{RareAttrs, Route};
@@ -228,7 +234,7 @@ async fn wire(state: &Arc<RwLock<DaemonState>>, receivers: &mut Receivers, step:
     state.flush_pending();
     // Every peer's MinRouteAdvertisementInterval has run out, so what an
     // eBGP peer is owed is sent now (RFC 4271 §9.2.1.1).
-    let past = Instant::now()
+    let past = crate::daemon::MraiInstant::now()
         .checked_sub(MRAI + Duration::from_secs(1))
         .expect("monotonic clock far enough from its epoch");
     for (peer, ..) in PEERS {

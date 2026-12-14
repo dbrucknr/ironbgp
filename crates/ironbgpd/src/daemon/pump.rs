@@ -209,14 +209,14 @@ impl DaemonState {
     /// dropping any left from an earlier one.
     pub(super) fn start_peer_queue(&mut self, peer_ip: IpAddr) {
         self.outbound_generation += 1;
-        let mut queue = PeerQueue::new(self.outbound_generation, Instant::now());
+        let mut queue = PeerQueue::new(self.outbound_generation, Instant::now(), peer_ip);
         // ADR-062: End-of-RIB waits for `CompleteReplay` on every session
         // that starts before it, the timeout's included.
         let awaiting_replay = self.startup_gate.withholds_end_of_rib();
         queue.v4.awaiting_replay = awaiting_replay;
         queue.v6.awaiting_replay = awaiting_replay;
+        queue.gauges.clear();
         self.outbound.insert(peer_ip, queue);
-        crate::metrics::clear_outbound(peer_ip);
     }
 
     /// The controller has declared its replay complete (ADR-062): every
@@ -248,8 +248,8 @@ impl DaemonState {
     /// the lock.
     pub(super) fn end_peer_queue(&mut self, peer_ip: IpAddr) {
         if let Some(queue) = self.outbound.remove(&peer_ip) {
+            queue.gauges.clear();
             super::peering::retire_off_lock(queue);
-            crate::metrics::clear_outbound(peer_ip);
         }
     }
 
@@ -1068,6 +1068,7 @@ fn flush_every_update() -> bool {
 /// Publishes `queue`'s pending counts, oldest pending age and walk progress.
 /// `tables` is the size of each family's Loc-RIB, from which what a walk has
 /// left is estimated.
+#[cfg_attr(not(test), allow(unused_variables))]
 fn publish(peer: IpAddr, queue: &mut PeerQueue, tables: (usize, usize), now: Instant) {
     let age = |at: Option<Instant>| at.map_or(0.0, |at| now.duration_since(at).as_secs_f64());
     let oldest = |a: Option<Instant>, b: Option<Instant>| match (a, b) {
@@ -1082,12 +1083,23 @@ fn publish(peer: IpAddr, queue: &mut PeerQueue, tables: (usize, usize), now: Ins
         queue.v6.walked.oldest_marked_at(),
         queue.v6.changes.oldest_marked_at(),
     ));
-    crate::metrics::set_outbound_pending(peer, "ipv4", queue.v4.pending(), v4_age);
-    crate::metrics::set_outbound_pending(peer, "ipv6", queue.v6.pending(), v6_age);
-    let (walked, left) = progress(queue.v4.walk, tables.0);
-    crate::metrics::set_outbound_walk(peer, "ipv4", walked, left);
-    let (walked, left) = progress(queue.v6.walk, tables.1);
-    crate::metrics::set_outbound_walk(peer, "ipv6", walked, left);
+    let (v4_walked, v4_left) = progress(queue.v4.walk, tables.0);
+    let (v6_walked, v6_left) = progress(queue.v6.walk, tables.1);
+    #[cfg(test)]
+    published::note();
+    #[cfg(test)]
+    if super::mutants::active(super::mutants::Mutant::OutboundGaugesByName) {
+        crate::metrics::set_outbound_pending(peer, "ipv4", queue.v4.pending(), v4_age);
+        crate::metrics::set_outbound_pending(peer, "ipv6", queue.v6.pending(), v6_age);
+        crate::metrics::set_outbound_walk(peer, "ipv4", v4_walked, v4_left);
+        crate::metrics::set_outbound_walk(peer, "ipv6", v6_walked, v6_left);
+        return;
+    }
+    let gauges = &queue.gauges;
+    gauges.set_pending(false, queue.v4.pending(), v4_age);
+    gauges.set_pending(true, queue.v6.pending(), v6_age);
+    gauges.set_walk(false, v4_walked, v4_left);
+    gauges.set_walk(true, v6_walked, v6_left);
 }
 
 /// Prefixes a walk has visited and, estimated from the size of the table
@@ -1097,4 +1109,22 @@ fn progress<A: ironbgp_types::IpAddress>(
     table: usize,
 ) -> (usize, usize) {
     walk.map_or((0, 0), |w| (w.walked, table.saturating_sub(w.walked)))
+}
+
+/// How many times [`publish`] ran on this thread, for the counted-cost test
+/// of the outbound gauges.
+#[cfg(test)]
+pub(super) mod published {
+    thread_local! {
+        static COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(super) fn note() {
+        COUNT.with(|c| c.set(c.get() + 1));
+    }
+
+    /// The count since the last call.
+    pub(crate) fn take() -> usize {
+        COUNT.with(|c| c.replace(0))
+    }
 }

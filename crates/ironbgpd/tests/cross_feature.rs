@@ -94,7 +94,7 @@ async fn bad_stored_state_exits_1_without_ever_being_ready() {
     let cases = [
         "",
         "[[peers]]\naddress = \"192.0.2.",
-        "version = 2\npeers = []\n",
+        "version = 3\npeers = []\n",
         "version = 1\n[[peers]]\naddress = \"192.0.2.20\"\nremote_as = 0\n",
     ];
     for text in cases {

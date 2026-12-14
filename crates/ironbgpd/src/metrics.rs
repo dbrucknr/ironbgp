@@ -76,6 +76,10 @@
 //     ironbgp_session_keepalive_lateness_seconds{peer}           — how long past due the keepalive timer was serviced
 //     ironbgpd_bgp_initial_export_seconds{peer, afi}              — Established to End-of-RIB sent: the initial dump
 //                                                                      (RFC 4724 §2), deferral included (§4.1)
+//     ironbgpd_bgp_mrai_hold_seconds{peer}                       — how long each announcement MRAI held back (RFC 4271
+//                                                                      §9.2.1.1, `advertisement_interval`) waited before its
+//                                                                      release, one sample per destination released. No series
+//                                                                      for a peer nothing was held for
 //
 //   Health (see `supervision`)
 //     ironbgpd_health_ready                       — gauge, 1 while `/readyz` would pass
@@ -92,6 +96,9 @@
 //     ironbgpd_bgp_updates_received_total{peer}
 //     ironbgpd_bgp_updates_sent_total{peer}                       — UPDATEs handed to the session, End-of-RIB excluded:
 //                                                                      the send progress of a dump
+//     ironbgpd_bgp_mrai_held_total{peer}                         — destinations whose announcement MRAI held back (RFC 4271
+//                                                                      §9.2.1.1): each counts once per hold, however many
+//                                                                      selections it collapses. No series until one is held
 //     ironbgpd_bgp_outbound_queue_full_total{peer}                — times work was left waiting for room in the session's
 //                                                                      UPDATE queue (back-pressure, not an error)
 //     ironbgpd_bgp_fib_write_failures_total{afi, op}             — op: install|blackhole|withdraw|withdraw_blackhole
@@ -186,6 +193,14 @@ const EXPORT_BUCKETS: &[f64] = &[
     0.01, 0.1, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0,
 ];
 
+/// Bucket upper bounds (seconds) for MRAI holds: up to the longest
+/// `advertisement_interval` (600 s), finer around RFC 4271's suggested 5 s and
+/// 30 s, so a hold that outlasts its interval shows.
+const MRAI_BUCKETS: &[f64] = &[
+    0.1, 0.5, 1.0, 2.0, 5.0, 6.0, 10.0, 15.0, 20.0, 25.0, 30.0, 31.0, 35.0, 45.0, 60.0, 120.0,
+    300.0, 600.0, 601.0,
+];
+
 /// Bucket upper bounds for the event-loop batch-size histogram (events
 /// coalesced under one write-lock hold). The channel into the loop holds 256.
 const BATCH_BUCKETS: &[f64] = &[
@@ -234,6 +249,10 @@ fn build(bind: SocketAddr) -> Result<(PrometheusRecorder, ExporterFuture), Build
         .set_buckets_for_metric(
             Matcher::Full("ironbgpd_bgp_initial_export_seconds".to_string()),
             EXPORT_BUCKETS,
+        )?
+        .set_buckets_for_metric(
+            Matcher::Full("ironbgpd_bgp_mrai_hold_seconds".to_string()),
+            MRAI_BUCKETS,
         )?
         .set_buckets_for_metric(
             Matcher::Full("ironbgpd_state_lock_hold_seconds".to_string()),
@@ -363,8 +382,9 @@ pub fn on_watch_lagged(stream: &'static str) {
     metrics::counter!("ironbgpd_watch_lagged_total", "stream" => stream).increment(1);
 }
 
-/// What `peer`'s session is still owed in `afi`: `pending` prefixes, the
-/// oldest of them marked `oldest_seconds` ago.
+/// [`OutboundGauges::set_pending`] by name, as before #509: for the negative
+/// control of the gauges' counted-cost test (`Mutant::OutboundGaugesByName`).
+#[cfg(test)]
 #[allow(clippy::cast_precision_loss)]
 pub fn set_outbound_pending(peer: IpAddr, afi: &'static str, pending: usize, oldest_seconds: f64) {
     let p = peer.to_string();
@@ -374,9 +394,8 @@ pub fn set_outbound_pending(peer: IpAddr, afi: &'static str, pending: usize, old
         .set(oldest_seconds);
 }
 
-/// Where `peer`'s session's pass over the `afi` table is (#281): `walked`
-/// prefixes visited, about `remaining` left (the table's size now, less what
-/// was visited). Both 0 while no pass is under way.
+/// [`OutboundGauges::set_walk`] by name, as [`set_outbound_pending`].
+#[cfg(test)]
 #[allow(clippy::cast_precision_loss)]
 pub fn set_outbound_walk(peer: IpAddr, afi: &'static str, walked: usize, remaining: usize) {
     let p = peer.to_string();
@@ -386,11 +405,68 @@ pub fn set_outbound_walk(peer: IpAddr, afi: &'static str, walked: usize, remaini
         .set(remaining as f64);
 }
 
-/// `peer`'s session owes nothing: it has ended, or has just begun.
-pub fn clear_outbound(peer: IpAddr) {
-    for afi in ["ipv4", "ipv6"] {
-        set_outbound_pending(peer, afi, 0, 0.0);
-        set_outbound_walk(peer, afi, 0, 0);
+/// One session's outbound gauges, as handles made when the session starts.
+///
+/// The pump publishes them after every turn it gives the session, many times
+/// a second during a load. By name, each publish formatted the peer's address
+/// and looked up eight series in the recorder's registry: about 4 % of the
+/// daemon's instructions for a 1M-route origination to one peer (#509).
+/// Through a handle, a set is one atomic store.
+pub struct OutboundGauges {
+    /// Per family, IPv4 then IPv6.
+    pending: [metrics::Gauge; 2],
+    oldest: [metrics::Gauge; 2],
+    walked: [metrics::Gauge; 2],
+    remaining: [metrics::Gauge; 2],
+}
+
+impl std::fmt::Debug for OutboundGauges {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutboundGauges").finish_non_exhaustive()
+    }
+}
+
+impl OutboundGauges {
+    /// The handles of `peer`'s outbound series, which the recorder installed
+    /// now keeps.
+    pub fn new(peer: IpAddr) -> Self {
+        let p = peer.to_string();
+        let each = |name: &'static str| {
+            ["ipv4", "ipv6"].map(|afi| metrics::gauge!(name, "peer" => p.clone(), "afi" => afi))
+        };
+        Self {
+            pending: each("ironbgpd_bgp_outbound_pending_prefixes"),
+            oldest: each("ironbgpd_bgp_outbound_oldest_pending_seconds"),
+            walked: each("ironbgpd_bgp_outbound_walk_prefixes_walked"),
+            remaining: each("ironbgpd_bgp_outbound_walk_prefixes_remaining"),
+        }
+    }
+
+    /// What the session is still owed in IPv4 (IPv6 if `v6`): `pending`
+    /// prefixes, the oldest of them marked `oldest_seconds` ago.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn set_pending(&self, v6: bool, pending: usize, oldest_seconds: f64) {
+        let i = usize::from(v6);
+        self.pending[i].set(pending as f64);
+        self.oldest[i].set(oldest_seconds);
+    }
+
+    /// Where the session's pass over the IPv4 (IPv6 if `v6`) table is
+    /// (#281): `walked` prefixes visited, about `remaining` left (the table's
+    /// size now, less what was visited). Both 0 while no pass is under way.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn set_walk(&self, v6: bool, walked: usize, remaining: usize) {
+        let i = usize::from(v6);
+        self.walked[i].set(walked as f64);
+        self.remaining[i].set(remaining as f64);
+    }
+
+    /// The session owes nothing: it has ended, or has just begun.
+    pub fn clear(&self) {
+        for v6 in [false, true] {
+            self.set_pending(v6, 0, 0.0);
+            self.set_walk(v6, 0, 0);
+        }
     }
 }
 
@@ -398,6 +474,26 @@ pub fn clear_outbound(peer: IpAddr) {
 pub fn on_outbound_queue_full(peer: IpAddr) {
     metrics::counter!("ironbgpd_bgp_outbound_queue_full_total", "peer" => peer.to_string())
         .increment(1);
+}
+
+/// MRAI held back the announcement of `held` more destinations to `peer`.
+pub fn on_mrai_held(peer: IpAddr, held: u64) {
+    if held > 0 {
+        metrics::counter!("ironbgpd_bgp_mrai_held_total", "peer" => peer.to_string())
+            .increment(held);
+    }
+}
+
+/// Destinations MRAI held back for `peer` were released after `held_for`.
+pub fn on_mrai_released(peer: IpAddr, held_for: &[std::time::Duration]) {
+    if held_for.is_empty() {
+        return;
+    }
+    let histogram =
+        metrics::histogram!("ironbgpd_bgp_mrai_hold_seconds", "peer" => peer.to_string());
+    for d in held_for {
+        histogram.record(d.as_secs_f64());
+    }
 }
 
 /// `peer`'s session was sent End-of-RIB for `afi`, `elapsed` after it was

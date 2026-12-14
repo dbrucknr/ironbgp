@@ -80,6 +80,7 @@ mod gr_rules;
 mod import;
 mod ingress;
 mod max_prefix_cease;
+mod mrai;
 #[cfg(test)]
 pub(crate) mod mutants;
 mod origination;
@@ -140,6 +141,8 @@ mod listener_md5_tests;
 #[cfg(test)]
 mod mrai_flush_tests;
 #[cfg(test)]
+mod mrai_timing_tests;
+#[cfg(test)]
 mod originate_next_hop_v6_tests;
 #[cfg(test)]
 mod originated_next_hop_setting_tests;
@@ -175,6 +178,8 @@ mod lock_hold_survey_tests;
 // An event batch's flush pumps for one budget (#107, ADR-071).
 #[cfg(test)]
 mod flush_budget_tests;
+#[cfg(test)]
+mod outbound_gauge_cost_tests;
 // Every hold of the state lock, by kind, at table scale (#107); ignored.
 #[cfg(test)]
 mod hold_envelope_tests;
@@ -330,11 +335,11 @@ use ironbgp_policy::{BgpRoute, DefaultAction};
 #[cfg(test)]
 use ironbgp_rib::oracle::AlwaysReachable;
 #[cfg(test)]
+use mrai::MraiTracker;
+#[cfg(test)]
 use peer::run_command_processor;
 #[cfg(test)]
 use peering::{install_otc_import_term, resolve_export_default, resolve_import_default};
-#[cfg(test)]
-use route::MraiTracker;
 #[cfg(test)]
 use route::handle_update;
 #[cfg(test)]
@@ -350,5 +355,6 @@ use tokio::sync::watch;
 /// a BGP peer, so it is safe as a sentinel here.
 pub(crate) const LOCAL_ORIGIN_PEER: Ipv4Addr = Ipv4Addr::UNSPECIFIED;
 
-/// RFC 4271 §9.2.1.1: default Minimum Route Advertisement Interval for eBGP.
-pub(crate) const MRAI: std::time::Duration = std::time::Duration::from_secs(30);
+#[cfg(test)]
+pub(crate) use mrai::MRAI;
+pub(crate) use mrai::{MAX_ADVERTISEMENT_INTERVAL_SECS, MraiInstant};

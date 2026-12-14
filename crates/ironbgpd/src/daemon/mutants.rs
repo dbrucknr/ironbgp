@@ -232,6 +232,31 @@ pub(crate) enum Mutant {
     /// Originated routes are not interned (ADR-025): each keeps its own
     /// attribute set (counted-cost).
     OriginationNotInterned,
+    /// A peer's `advertisement_interval` is ignored: every peer gets the
+    /// default, none, so a peer set to rate-limit is not.
+    MraiIntervalIgnored,
+    /// Held-back announcements are released on a 15 s tick, as before #512,
+    /// not when their interval ends: a 30 s hold can last 45 s.
+    MraiReleasedOnTick,
+    /// A withdrawal inside the interval is held back like an announcement
+    /// (RFC 4271's literal §9.2.1.1), not sent at once.
+    MraiHoldsWithdrawals,
+    /// The event loop is not woken for a hold made outside it: the release
+    /// waits for whatever wakes the loop next (up to the 1 s heartbeat), and
+    /// a change made in between overtakes it.
+    MraiLoopNotWoken,
+    /// A cancelled hold's entry is left in the release index, as in the
+    /// first version of #576 (its review): a destination cancelled and held
+    /// again over and over leaves one entry per cycle.
+    MraiIndexLeaks,
+    /// The packer builds and encodes the path attributes of every route it
+    /// groups, even one with the same attributes as the route grouped before
+    /// it, as before #509 (counted-cost).
+    EncodeEveryRoute,
+    /// The pump sets a session's outbound gauges by name after every turn,
+    /// as before #509: eight series looked up, and the peer's address
+    /// formatted, each time.
+    OutboundGaugesByName,
     /// An export re-evaluation pass (a policy or VRP change) owes nothing for
     /// a prefix it withdraws from the Adj-RIB-Out: the withdrawal is never
     /// sent, so the peer keeps a route the new policy refuses.
@@ -242,6 +267,15 @@ pub(crate) enum Mutant {
     /// §9.2), and a withdrawal whenever the peer may have held the prefix,
     /// even one it was never sent.
     OwedIgnoresPeer,
+    /// Each route of a received UPDATE is stamped with the time it was built,
+    /// as before: an UPDATE decoded across a second boundary carries two
+    /// times.
+    UpdateStampedPerRoute,
+    /// LOCAL_PREF is sent as export policy leaves it, as before #369: a
+    /// route with none of its own goes to an internal or confederation-member
+    /// peer without one (RFC 4271 §5.1.5: it "SHALL be included"), and one an
+    /// export policy sets goes to an external peer ("MUST NOT include").
+    EgressLocalPrefOff,
     /// Each route of an `OriginateRoutes` batch is stamped with the time it
     /// was parsed, as before the fix for #571's flake: a batch that crosses a
     /// second boundary carries two times.

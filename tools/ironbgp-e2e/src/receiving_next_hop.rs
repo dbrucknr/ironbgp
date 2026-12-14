@@ -496,6 +496,7 @@ impl NextHopHarness {
                 md5_password: None,
                 originated_next_hop_v4: OriginatedNextHop::Rewrite,
                 originated_next_hop_v6: OriginatedNextHop::Rewrite,
+                advertisement_interval: None,
             })
             .await
             .expect("add_peer");
