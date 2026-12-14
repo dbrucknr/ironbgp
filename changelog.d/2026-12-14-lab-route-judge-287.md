@@ -21,7 +21,8 @@ reject and back, a session reset, ironbgpd restarts (SIGTERM, SIGKILL), and a
 load with bursts and a soak.
 
 Negative controls (`just lab-judge-controls`): the driver dropping, altering
-or delaying requests, and ironbgpd sending duplicate UPDATEs, must each fail
-its named verdict in both families. The duplicate control uses a new Cargo
-feature, `lab-mutants` (ironbgpd, ironbgp-session), which no default, e2e or
-published build enables; the Dockerfile takes `CARGO_FEATURES` for it.
+or delaying every request for every Nth prefix, and ironbgpd sending duplicate
+UPDATEs, must each fail its named verdict in both families. The duplicate
+control uses a new Cargo feature, `lab-mutants` (ironbgpd, ironbgp-session),
+which no default, e2e or published build enables; the Dockerfile takes
+`CARGO_FEATURES` for it.
