@@ -1020,6 +1020,8 @@ struct MockPeer {
     refresh_at: [Option<u64>; 2],
     /// Announcements of each prefix since the family's last ROUTE-REFRESH.
     since_refresh: [BTreeMap<usize, u32>; 2],
+    /// ROUTE-REFRESH requests of each family on this session.
+    refreshes: [u32; 2],
 }
 
 /// Counts a run reports.
@@ -1042,6 +1044,8 @@ thread_local! {
     static DROP_REFRESH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+// Each bool is an independent tolerance or test switch.
+#[allow(clippy::struct_excessive_bools)]
 struct Driver {
     setup: Setup,
     state: DaemonState,
@@ -1324,6 +1328,7 @@ impl Driver {
         peer.decided_after = Default::default();
         peer.refresh_at = [None; 2];
         peer.since_refresh = Default::default();
+        peer.refreshes = [0; 2];
         for held in &mut peer.held {
             if unclean && graceful(k) {
                 for g in held.values_mut() {
@@ -1599,7 +1604,7 @@ impl Driver {
                     self.observe()?;
                     self.tick();
                     self.peers[peer].refresh_at[fam.i()] = Some(self.model.tick);
-                    self.peers[peer].since_refresh[fam.i()].clear();
+                    self.peers[peer].refreshes[fam.i()] += 1;
                     // RFC 2918 §4: the routes the peer holds are owed again,
                     // decided under the policy of now; ADR-022 lets such a
                     // pending UPDATE go out after a later policy change.
@@ -1826,19 +1831,22 @@ impl Driver {
             // RFC 2918 §4: a ROUTE-REFRESH owes the peer each route again,
             // once, though it holds it. Twice is tolerated (see
             // `TOLERATE_REFRESH_SENT_TWICE`).
-            let resends = if self.tolerate_refresh_twice { 2 } else { 1 };
-            let refreshing = self.peers[j].refresh_at[fam.i()].is_some()
-                && self.peers[j].since_refresh[fam.i()]
-                    .get(&p)
-                    .copied()
-                    .unwrap_or(0)
-                    < resends;
-            let held = &mut self.peers[j].held[fam.i()];
-            if let Some(g) = held.get(&p)
-                && !g.stale
-                && g.wire == wire
-                && !refreshing
-            {
+            // Each request owes it once more: a request during a pass gets a
+            // full follow-up pass of its own.
+            let per = if self.tolerate_refresh_twice { 2 } else { 1 };
+            let allowed = self.peers[j].refreshes[fam.i()] * per;
+            let used = self.peers[j].since_refresh[fam.i()]
+                .get(&p)
+                .copied()
+                .unwrap_or(0);
+            let refreshing = used < allowed;
+            let unchanged = self.peers[j].held[fam.i()]
+                .get(&p)
+                .is_some_and(|g| !g.stale && g.wire == wire);
+            if unchanged && refreshing {
+                *self.peers[j].since_refresh[fam.i()].entry(p).or_default() += 1;
+            }
+            if unchanged && !refreshing {
                 return Err(format!(
                     "event {at}: P{j} was sent {fam:?} {p} again, unchanged: {attrs:?}"
                 ));
@@ -1877,7 +1885,6 @@ impl Driver {
                 v.drain(..=pos);
             }
             self.peers[j].announced_at[fam.i()].insert(p, self.model.tick);
-            *self.peers[j].since_refresh[fam.i()].entry(p).or_default() += 1;
             match self.model.targets.get(&(j, fam, p)) {
                 Some((Some(want), changed)) if *want == attrs => {
                     self.peers[j].decided_after[fam.i()].insert(p, *changed);
@@ -2021,10 +2028,13 @@ impl Driver {
     /// runs the daemon until it has nothing left to do.
     fn quiesce(&mut self) -> Result<(), String> {
         self.at = usize::MAX;
+        // The replay and the table dumps are #180's paths.
+        self.ungated_until = u64::MAX;
         self.complete_replay()?;
         for k in 0..PEERS {
             self.up(k)?;
         }
+        self.ungated_until = self.model.tick;
         for k in 0..PEERS {
             for fam in FAMS {
                 if graceful(k) && !self.model.eor_from[k][fam.i()] {
@@ -2453,7 +2463,7 @@ fn negative_control_egress_local_pref_off() {
 fn negative_control_owed_ignores_peer() {
     // A change back to the route the peer holds, before the change was
     // sent, sends it again (RFC 4271 §9.2).
-    expect_found(Mutant::OwedIgnoresPeer, 400, &["again, unchanged"]);
+    expect_found(Mutant::OwedIgnoresPeer, 2000, &["again, unchanged"]);
 }
 
 #[test]
@@ -2829,80 +2839,6 @@ fn a_walk_does_not_send_a_change_mrai_holds_back() {
             ..Strict::default()
         },
     );
-}
-
-/// Validation sweep (not for upstream): every case of a fixed seed, each
-/// failure's first line, so branches can be compared case by case.
-#[test]
-#[ignore = "validation sweep"]
-fn tmp_sweep() {
-    use proptest::strategy::ValueTree;
-    let n: usize = std::env::var("SWEEP_CASES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(1000);
-    let mut runner = TestRunner::new_with_rng(
-        Config::default(),
-        TestRng::deterministic_rng(RngAlgorithm::ChaCha),
-    );
-    let strategy = case();
-    let mut out = String::new();
-    for i in 0..n {
-        let (setup, events) = strategy.new_tree(&mut runner).unwrap().current();
-        if let Err(e) = run_case(setup, &events) {
-            let line = e.lines().next().unwrap_or("").to_string();
-            out.push_str(&format!("case {i}: {line}\n"));
-        }
-    }
-    std::fs::write(std::env::var("SWEEP_OUT").unwrap(), out).unwrap();
-}
-
-/// One case of the sweep, shrunk.
-#[test]
-#[ignore = "validation sweep"]
-fn tmp_sweep_one() {
-    use proptest::strategy::ValueTree;
-    let want: usize = std::env::var("SWEEP_CASE").unwrap().parse().unwrap();
-    let mut runner = TestRunner::new_with_rng(
-        Config::default(),
-        TestRng::deterministic_rng(RngAlgorithm::ChaCha),
-    );
-    let strategy = case();
-    for i in 0..=want {
-        let mut tree = strategy.new_tree(&mut runner).unwrap();
-        if i < want {
-            continue;
-        }
-        let first = run_case(tree.current().0, &tree.current().1).unwrap_err();
-        let kind = std::env::var("SWEEP_KIND").unwrap_or_default();
-        // Shrink, keeping failures of the same kind.
-        let mut last = tree.current();
-        loop {
-            if !tree.simplify() {
-                break;
-            }
-            let (s, e) = tree.current();
-            match run_case(s, &e) {
-                Err(m) if m.contains(&kind) => last = (s, e),
-                _ => {
-                    if !tree.complicate() {
-                        break;
-                    }
-                    let (s, e) = tree.current();
-                    if let Err(m) = run_case(s, &e)
-                        && m.contains(&kind)
-                    {
-                        last = (s, e);
-                    }
-                }
-            }
-        }
-        let msg = run_case(last.0, &last.1).unwrap_err();
-        panic!(
-            "first: {first}\nshrunk: {msg}\n{:#?}\n{:#?}",
-            last.0, last.1
-        );
-    }
 }
 
 #[test]
