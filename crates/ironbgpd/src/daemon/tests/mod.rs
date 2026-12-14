@@ -16,6 +16,7 @@ mod gr_phase2;
 mod handle_update_basics;
 mod import_policy;
 mod import_reject_metric;
+mod import_workload;
 mod ipv6_outbound;
 mod ipv6_peer_identity;
 mod local_capabilities;
