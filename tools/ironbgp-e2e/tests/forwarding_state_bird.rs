@@ -656,10 +656,7 @@ async fn with_the_setting_a_planned_restart_leaves_no_gap_at_bird() {
 /// What F set looks like at BIRD.
 fn assert_no_gap(observed: &Observed) {
     observed.assert_window_retrieved();
-    assert!(
-        observed.forwarding_preserved,
-        "BIRD received F clear"
-    );
+    assert!(observed.forwarding_preserved, "BIRD received F clear");
     assert!(
         !observed.restart_ended_before_end_of_rib(),
         "BIRD ended the restart before End-of-RIB:\n{}",
