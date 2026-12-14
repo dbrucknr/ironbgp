@@ -17,7 +17,8 @@ use ironbgp_session::message::{
     encode_attributes, nlri_encoded_len, nlri_v6_encoded_len,
 };
 use ironbgp_types::{
-    AfiSafi, Aggregator, As4Path, Asn, IpAddress, NextHop, Nlri, PeerType, UnknownAttribute,
+    AfiSafi, Aggregator, As4Path, Asn, IpAddress, LocalPref, NextHop, Nlri, PeerType,
+    UnknownAttribute,
 };
 #[cfg(test)]
 use tokio::sync::mpsc;
@@ -327,7 +328,45 @@ fn finish_export<A: IpAddress>(
             instead: route.next_hop,
         });
     }
+    egress_local_pref(&mut route, peer_type);
     Export::Send(route)
+}
+
+/// Settles LOCAL_PREF for a `peer_type` peer, once export policy has run.
+///
+/// RFC 4271 §5.1.5: "LOCAL_PREF is a well-known attribute that SHALL be
+/// included in all UPDATE messages that a given BGP speaker sends to other
+/// internal peers. A BGP speaker SHALL calculate the degree of preference for
+/// each external route based on the locally-configured policy, and include
+/// the degree of preference when advertising a route to its internal peers."
+/// A route with none of its own gets [`LocalPref::DEFAULT`], the degree of
+/// preference selection gave it (`best_path`) (#369). RFC 5065 §5.2 lifts the
+/// restriction toward a member peer ("the restriction against sending the
+/// LOCAL_PREF attribute to peers in a neighboring autonomous system within
+/// the same confederation is removed"), and §5.3 has members select as within
+/// one AS, so a member is given it too.
+///
+/// §5.1.5 again: "A BGP speaker MUST NOT include this attribute in UPDATE
+/// messages it sends to external peers". `prepare_outbound` removes it before
+/// export policy; it is removed again here, so a policy that sets it cannot
+/// put it back on the wire.
+///
+/// After export policy, so a policy sees the route's own LOCAL_PREF (a
+/// `local_pref` condition does not match an absent one) and a value it sets
+/// toward an internal peer is kept. The Adj-RIB-Out then holds what the peer
+/// is sent.
+fn egress_local_pref<A: IpAddress>(route: &mut Route<A>, peer_type: PeerType) {
+    #[cfg(test)]
+    if crate::daemon::mutants::active(crate::daemon::mutants::Mutant::EgressLocalPrefOff) {
+        return;
+    }
+    match peer_type {
+        PeerType::Internal | PeerType::ConfedMember => {
+            route.local_pref.get_or_insert(LocalPref::DEFAULT);
+        }
+        PeerType::External => route.local_pref = None,
+        PeerType::Local => {}
+    }
 }
 
 /// The confederation a route leaves when it is sent to a peer outside it:
@@ -5827,3 +5866,7 @@ mod extended_community_egress_tests;
 #[cfg(test)]
 #[path = "outbound_grouping_cost_tests.rs"]
 mod grouping_cost_tests;
+
+#[cfg(test)]
+#[path = "outbound_local_pref_tests.rs"]
+mod local_pref_egress_tests;
