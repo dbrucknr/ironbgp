@@ -24,14 +24,14 @@ use crate::exec::now;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Mutant {
-    /// Every Nth announcement (per family) is recorded and never sent:
-    /// `judge.rib.set.<family>`.
+    /// Every announcement of every Nth prefix (per family) is recorded and
+    /// never sent: `judge.rib.set.<family>`.
     Drop(u64),
-    /// Every Nth announcement (per family) is sent with an extra community,
-    /// 64496:13: `judge.rib.attrs.<family>`.
+    /// Every announcement of every Nth prefix (per family) is sent with an
+    /// extra community, 64496:13: `judge.rib.attrs.<family>`.
     Community(u64),
-    /// Every Nth request (per family) is sent the latency limit plus 5 s
-    /// after its recorded time: `judge.latency.<family>`.
+    /// Every request for every Nth prefix (per family) is sent the latency
+    /// limit plus 5 s after its recorded time: `judge.latency.<family>`.
     Delay(u64),
     /// Not the driver's: the ironbgpd image built with `lab-mutants`, run
     /// with `IRONBGP_LAB_MUTANT=duplicate-updates:N`, sends every Nth UPDATE
@@ -109,6 +109,8 @@ pub struct Driver {
     pub rpcs: Vec<Rpc>,
     mutant: Option<Mutant>,
     counters: HashMap<Family, u64>,
+    /// Each prefix's place, per family, in order of first request.
+    ordinals: HashMap<Net, u64>,
     /// Delayed requests: (send at, seq, request).
     late: Vec<(f64, u64, Req)>,
     /// The seq of the last request sent for each prefix.
@@ -187,6 +189,7 @@ impl Driver {
             rpcs: Vec::new(),
             mutant: mutant.filter(|m| !matches!(m, Mutant::DuplicateUpdates(_))),
             counters: HashMap::new(),
+            ordinals: HashMap::new(),
             late: Vec::new(),
             sent: HashMap::new(),
             batch: 2000,
@@ -270,25 +273,31 @@ impl Driver {
         let Some(m) = self.mutant else {
             return Some(Ok(req.clone()));
         };
+        // Every Nth prefix of a family, counted in order of first request,
+        // is a victim, with every request for it. A victim chosen per
+        // request could be repaired by a later request for the same prefix,
+        // so whether the control showed anything would depend on the
+        // scenario; a victim prefix keeps the defect to the end.
         let fam = req.prefix().family();
-        let hit = |c: &mut HashMap<Family, u64>, n: u64| {
-            let k = c.entry(fam).or_default();
-            *k += 1;
-            (*k).is_multiple_of(n)
-        };
+        let next = self.counters.get(&fam).copied().unwrap_or(0);
+        let ordinal = *self.ordinals.entry(req.prefix()).or_insert_with(|| {
+            self.counters.insert(fam, next + 1);
+            next + 1
+        });
+        let hit = |n: u64| ordinal.is_multiple_of(n);
         match (m, req) {
-            (Mutant::Drop(n), Req::Announce(p, _)) if hit(&mut self.counters, n) => {
+            (Mutant::Drop(n), Req::Announce(p, _)) if hit(n) => {
                 self.mutated.push(format!("dropped announce {p}"));
                 None
             }
-            (Mutant::Community(n), Req::Announce(p, a)) if hit(&mut self.counters, n) => {
+            (Mutant::Community(n), Req::Announce(p, a)) if hit(n) => {
                 let mut a = a.clone();
                 a.communities.push(community(64496, 13));
                 self.mutated
                     .push(format!("community 64496:13 added to {p}"));
                 Some(Ok(Req::Announce(*p, a)))
             }
-            (Mutant::Delay(n), r) if hit(&mut self.counters, n) => {
+            (Mutant::Delay(n), r) if hit(n) => {
                 self.mutated.push(format!("delayed {}", r.prefix()));
                 Some(Err(()))
             }
@@ -527,6 +536,42 @@ impl Driver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A victim is a prefix, so a later request for it cannot repair the
+    /// defect: the control's verdict does not depend on the scenario.
+    #[tokio::test]
+    async fn a_victim_prefix_stays_a_victim() {
+        let dir = std::env::temp_dir().join(format!("judge-driver-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut d = Driver::new(
+            "http://127.0.0.1:1",
+            &dir.join("ledger"),
+            Some(Mutant::Drop(3)),
+            60.0,
+        )
+        .unwrap();
+        let v4 = |i: u128| Net::parse("198.18.0.0/24").unwrap().nth(32, i);
+        let v6 = |i: u128| Net::parse("2001:db8::/48").unwrap().nth(64, i);
+        let mut dropped = Vec::new();
+        // Interleaved families, and the third prefix of each announced twice.
+        for (i, again) in [(0, false), (1, false), (2, false), (2, true), (3, false)] {
+            for p in [v4(i), v6(i)] {
+                if d.mutate(&Req::Announce(p, Attrs::plain())).is_none() {
+                    dropped.push((p.to_string(), again));
+                }
+            }
+        }
+        assert_eq!(
+            dropped,
+            vec![
+                ("198.18.0.2/32".to_owned(), false),
+                ("2001:db8:0:2::/64".to_owned(), false),
+                ("198.18.0.2/32".to_owned(), true),
+                ("2001:db8:0:2::/64".to_owned(), true),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn mutants_parse() {

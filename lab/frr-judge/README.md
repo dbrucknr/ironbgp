@@ -145,9 +145,9 @@ other reason does not count.
 
 | Control | Defect | Must fail |
 |---|---|---|
-| `drop` (`--mutant drop:3`) | the driver records every 3rd announcement per family and never sends it | `judge.rib.set.ipv4`, `judge.rib.set.ipv6` |
-| `community` (`--mutant community:3`) | every 3rd announcement per family is sent with an extra community 64496:13 | `judge.rib.attrs.*` |
-| `delay` (`--mutant delay:4`) | every 4th request per family is sent the latency limit plus 5 s after its recorded time | `judge.latency.*` |
+| `drop` (`--mutant drop:3`) | the driver records every announcement of every 3rd prefix per family and never sends it | `judge.rib.set.ipv4`, `judge.rib.set.ipv6` |
+| `community` (`--mutant community:3`) | every announcement of every 3rd prefix per family is sent with an extra community 64496:13 | `judge.rib.attrs.*` |
+| `delay` (`--mutant delay:4`) | every request for every 4th prefix per family is sent the latency limit plus 5 s after its recorded time | `judge.latency.*` |
 | `duplicate` (`--mutant duplicate-updates:2`) | ironbgpd built with the `lab-mutants` feature sends every 2nd UPDATE twice | `judge.churn.*` |
 
 The first three are in the driver: it records what the scenario asked for
