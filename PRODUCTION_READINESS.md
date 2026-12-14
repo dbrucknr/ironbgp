@@ -622,6 +622,13 @@ named and reported as such.
   disk (about twice the originated table) and alert on `originated_store_*`.
   Not shown: a power loss (only process crashes and simulated torn writes
   were tested), and the write-and-flush cost per batch on the target disk.
+  ADR-073's amendment (option 2) retires the store: `forwarding_state_after_crash
+  = "replay"` claims F = 1 by configuration when `CompleteReplay` comes before
+  any session, and F = 0 when the replay timeout releases the hold (#569 part 1;
+  shown at a loopback peer, `tests/forwarding_state_after_crash_replay.rs`).
+  **Gate before the pilot switches to it:** the XRd restart scenario with
+  SIGKILL and `"replay"`, showing no block lifted at the router; then the
+  store is removed (#569).
 - Operational boundary for `forwarding_state_after_restart` (ADR-027,
   "Accepted limitation"):
   - **Condition.** A start cannot remove or taint the planned-restart record (a

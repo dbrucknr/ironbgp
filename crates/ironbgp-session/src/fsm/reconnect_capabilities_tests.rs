@@ -136,3 +136,40 @@ fn without_a_reconnect_set_every_open_carries_the_configured_one() {
     establish_and_lose(&mut fsm);
     assert_eq!(connect(&mut fsm), first());
 }
+
+fn replaced() -> Vec<Capability> {
+    vec![Capability::FourByteAsn(65001)]
+}
+
+/// `SetCapabilities` before the session starts: the first OPEN, and every
+/// attempt until the first Established session, carry the new set.
+#[test]
+fn a_first_set_given_before_the_start_is_the_one_sent() {
+    let mut fsm = fsm();
+    assert!(fsm.set_first_capabilities(replaced()));
+    assert_eq!(connect(&mut fsm), replaced(), "first OPEN");
+    fsm.process(FsmInput::TcpFailed);
+    fsm.process(FsmInput::ManualStop);
+    assert_eq!(connect(&mut fsm), replaced(), "a failed attempt keeps it");
+}
+
+/// Never once an OPEN is outstanding (its negotiation reads the set it was
+/// sent with), and never once Established (the reconnect set applies then).
+#[test]
+fn a_first_set_given_too_late_changes_nothing() {
+    let mut fsm = fsm();
+    fsm.set_reconnect_capabilities(reconnect());
+    connect(&mut fsm);
+    assert_eq!(fsm.state(), State::OpenSent);
+    assert!(!fsm.set_first_capabilities(replaced()), "OpenSent");
+    assert_eq!(fsm.local_capabilities(), first());
+    complete_handshake(&mut fsm);
+    assert!(!fsm.set_first_capabilities(replaced()), "Established");
+    fsm.process(FsmInput::TcpFailed);
+    assert_eq!(fsm.state(), State::Idle);
+    assert!(
+        !fsm.set_first_capabilities(replaced()),
+        "Idle, after Established"
+    );
+    assert_eq!(connect(&mut fsm), reconnect());
+}

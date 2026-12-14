@@ -166,7 +166,7 @@ fn check_forwarding_state(config: &DaemonConfig, report: &mut Report) {
     if config.forwarding_state_after_restart {
         check_forwarding_state_for("forwarding_state_after_restart", config, report);
     }
-    if config.forwarding_state_after_crash {
+    if config.forwarding_state_after_crash.is_on() {
         check_forwarding_state_for("forwarding_state_after_crash", config, report);
     }
 }
@@ -181,7 +181,12 @@ fn check_forwarding_state_for(setting: &'static str, config: &DaemonConfig, repo
              retain nothing (RFC 4724 §3)",
         );
     }
-    if config.replay_timeout == 0 {
+    #[cfg(test)]
+    let unchecked =
+        crate::daemon::mutants::active(crate::daemon::mutants::Mutant::ReplayTimeoutUnchecked);
+    #[cfg(not(test))]
+    let unchecked = false;
+    if config.replay_timeout == 0 && !unchecked {
         report.error(
             field.clone(),
             "needs replay_timeout > 0: without the replay hold the sessions open, and \

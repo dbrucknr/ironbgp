@@ -118,6 +118,22 @@ pub(crate) enum Mutant {
     /// End-of-RIB ignores the replay barrier (ADR-062) once
     /// `CompleteReplay` is called.
     EndOfRibIgnoresBarrier,
+    /// A session `CompleteReplay` releases is started with the capabilities
+    /// it was spawned with while held: with `forwarding_state_after_crash =
+    /// "replay"`, F stays 0 (ADR-073's amendment).
+    ReplayClaimNotGiven,
+    /// `CompleteReplay` queues the released sessions' first-OPEN capabilities
+    /// after it has let the state lock go, as #572 first did: another start
+    /// path can queue `Start` ahead of them.
+    CapabilitiesQueuedAfterRelease,
+    /// The replay timeout lets End-of-RIB go, as before ADR-062.
+    EndOfRibAtTimeout,
+    /// A `CompleteReplay` before the sessions sets the first-open F bit
+    /// whatever `forwarding_state_after_crash` says.
+    ClaimWithoutSetting,
+    /// Validation lets `forwarding_state_after_crash` through without
+    /// `replay_timeout > 0`.
+    ReplayTimeoutUnchecked,
     /// A hold reads the clock every 64 units of work, as before ADR-068.
     HoldCheckEvery64,
     /// A reading of the clock ends the hold only once its time is past, as

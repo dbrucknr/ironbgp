@@ -1,7 +1,7 @@
 // daemon/capabilities.rs — SpawnConfig and BGP capability advertisement.
 use super::gr_local::{
-    ForwardingState, LocalRestartBits, RestartState, SessionHistory, StoreRead,
-    first_open_forwarding,
+    FirstOpenForwarding, ForwardingState, LocalRestartBits, Replay, RestartState, SessionHistory,
+    StoreRead, first_open_forwarding,
 };
 #[allow(clippy::wildcard_imports)]
 use super::*;
@@ -22,8 +22,9 @@ pub(super) struct SpawnConfig {
     /// Instant the daemon process started; used to expire the R-bit window.
     pub(super) startup_instant: std::time::Instant,
     /// The F bit of every OPEN to a peer this process has not yet had an
-    /// Established session with: see [`first_open_forwarding`] (ADR-027).
-    pub(super) first_open_forwarding: ForwardingState,
+    /// Established session with, for each way the replay hold can end: see
+    /// [`first_open_forwarding`] (ADR-027, ADR-073 and its amendment).
+    pub(super) first_open_forwarding: FirstOpenForwarding,
     /// RFC 5065 Confederation Identifier, if this daemon is a confederation
     /// Member-AS. Threaded into [`SessionConfig::confederation_member`]
     /// resolution at each session spawn via `effective_confederation_member`.
@@ -106,20 +107,29 @@ pub(super) fn warn_if_md5_best_effort(enforcement: Md5Enforcement, peers: &[conf
 
 impl SpawnConfig {
     /// The first-open F bit `cfg` asks for: `forwarding_state_after_restart`
-    /// and a planned restart (ADR-027), or `forwarding_state_after_crash` and
-    /// the originated-route store read intact (ADR-073).
-    pub(super) fn first_open_forwarding(cfg: &config::Config) -> ForwardingState {
+    /// and a planned restart (ADR-027), `forwarding_state_after_crash =
+    /// "store"` and the originated-route store read intact (ADR-073), or
+    /// `forwarding_state_after_crash = "replay"` and `CompleteReplay` before
+    /// any session (ADR-073's amendment).
+    pub(super) fn first_open_forwarding(cfg: &config::Config) -> FirstOpenForwarding {
         let store = if cfg.originated_store.preserved {
             StoreRead::Intact
         } else {
             StoreRead::NotIntact
         };
-        first_open_forwarding(
-            cfg.daemon.forwarding_state_after_restart,
-            cfg.previous_stop,
-            cfg.daemon.forwarding_state_after_crash,
-            store,
-        )
+        let decide = |replay| {
+            first_open_forwarding(
+                cfg.daemon.forwarding_state_after_restart,
+                cfg.previous_stop,
+                cfg.daemon.forwarding_state_after_crash,
+                store,
+                replay,
+            )
+        };
+        FirstOpenForwarding {
+            otherwise: decide(Replay::NotCompletedBeforeSessions),
+            replayed: decide(Replay::CompletedBeforeSessions),
+        }
     }
 
     /// Build the capabilities for a session being spawned right now with a
@@ -143,6 +153,7 @@ impl SpawnConfig {
         role: Option<Role>,
         advertised_as: u32,
         history: SessionHistory,
+        replay: Replay,
     ) -> SessionCapabilities {
         let in_window = self.configured_restarting
             && self.graceful_restart_time > 0
@@ -156,7 +167,11 @@ impl SpawnConfig {
         SessionCapabilities::new(
             advertised_as,
             self.graceful_restart_time,
-            LocalRestartBits::for_open(history, restart, self.first_open_forwarding),
+            LocalRestartBits::for_open(
+                history,
+                restart,
+                self.first_open_forwarding.for_replay(replay),
+            ),
             role,
         )
     }
@@ -324,12 +339,17 @@ pub(super) fn peer_session(
     peer: &config::PeerConfig,
     cfg: &SpawnConfig,
     history: SessionHistory,
+    replay: Replay,
 ) -> (SessionConfig, Vec<Capability>) {
     let confed_member = effective_confederation_member(peer, cfg.confederation_id);
     let peer_type = config_peer_type(cfg.local_as, peer.remote_as, confed_member);
     let public_as = effective_session_as(cfg.local_as, cfg.confederation_id, peer_type);
-    let SessionCapabilities { open, reconnect } =
-        cfg.capabilities(effective_role(peer, cfg.local_as), public_as, history);
+    let SessionCapabilities { open, reconnect } = cfg.capabilities(
+        effective_role(peer, cfg.local_as),
+        public_as,
+        history,
+        replay,
+    );
     let session_cfg = SessionConfig {
         ttl: session_ttl(peer, peer_type),
         close_drains: cfg.close_drains.clone(),
@@ -415,7 +435,7 @@ mod session_ttl_tests {
             hold_time: 90,
             graceful_restart_time: 0,
             configured_restarting: false,
-            first_open_forwarding: super::ForwardingState::NotPreserved,
+            first_open_forwarding: super::ForwardingState::NotPreserved.into(),
             confederation_id: None,
             startup_instant: std::time::Instant::now(),
             md5_enforcement: ironbgp_session::transport::tcp_md5::Md5Enforcement::Required,
@@ -423,9 +443,14 @@ mod session_ttl_tests {
         let session = |extra: &str, remote_as: u32| {
             let mut p = peer(extra);
             p.remote_as = remote_as;
-            super::peer_session(&p, &spawn, super::SessionHistory::NeverEstablished)
-                .0
-                .ttl
+            super::peer_session(
+                &p,
+                &spawn,
+                super::SessionHistory::NeverEstablished,
+                super::Replay::NotCompletedBeforeSessions,
+            )
+            .0
+            .ttl
         };
         assert_eq!(session("", 64496), SessionTtl::SINGLE_HOP);
         assert_eq!(session("", 65001), SessionTtl::OsDefault, "iBGP");

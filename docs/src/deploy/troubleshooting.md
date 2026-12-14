@@ -99,7 +99,7 @@ still starts and is ready; `/readyz` reports `degraded`.
 | `planned_restart_record_not_a_file` | `the planned-restart record path is not a regular file, …` | Remove what is at that path, or point `planned_restart_record` at a plain path |
 | `planned_restart_record_not_durable` | `the planned-restart record was removed but its directory could not be flushed, …` | Check the filesystem holding the record |
 
-With `forwarding_state_after_crash = true`
+With `forwarding_state_after_crash = "store"` (or `true`)
 ([ADR-073](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md)), the
 same holds for the originated-route store: each reason below means **the next
 start, or this one, clears the Forwarding State bit**.

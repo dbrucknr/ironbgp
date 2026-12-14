@@ -343,7 +343,7 @@ impl Daemon {
                 selection_deferral_time: 0,
                 replay_timeout: 0,
                 forwarding_state_after_restart: false,
-                forwarding_state_after_crash: false,
+                forwarding_state_after_crash: crate::config::CrashForwarding::Off,
                 originated_route_store: None,
                 planned_restart_record: None,
                 rpki: None,
@@ -397,7 +397,8 @@ impl Daemon {
                 hold_time: 90,
                 graceful_restart_time,
                 configured_restarting: restarting,
-                first_open_forwarding: crate::daemon::gr_local::ForwardingState::NotPreserved,
+                first_open_forwarding: crate::daemon::gr_local::ForwardingState::NotPreserved
+                    .into(),
                 confederation_id: None,
                 startup_instant: Instant::now(),
                 md5_enforcement: cfg.daemon.tcp_md5_enforcement.into(),

@@ -351,16 +351,17 @@ where
 
 /// Reads the originated-route store before any session exists, and decides
 /// whether the first OPEN to each peer may set the Forwarding State bit on
-/// its account (ADR-073). With the setting off, a store left at the path is
-/// invalidated, so that a later start with it on does not believe routes
-/// this process changes without it.
+/// its account (ADR-073). With the setting anything but `"store"` (off, or
+/// `"replay"`, which keeps no store), a store left at the path is
+/// invalidated, so that a later start in `"store"` mode does not believe
+/// routes this process changes without it.
 async fn set_up_originated_store(cfg: &mut config::Config, health: &Health) {
     use crate::originated_store::{Invalidation, Opened, OriginatedStore};
 
     let Some(path) = cfg.originated_store.path.clone() else {
         return;
     };
-    if !cfg.daemon.forwarding_state_after_crash {
+    if cfg.daemon.forwarding_state_after_crash != config::CrashForwarding::Store {
         let invalidated = {
             let path = path.clone();
             tokio::task::spawn_blocking(move || crate::originated_store::invalidate(&path))
@@ -372,17 +373,19 @@ async fn set_up_originated_store(cfg: &mut config::Config, health: &Health) {
             Invalidation::Removed | Invalidation::Truncated(_) => tracing::info!(
                 path = %path.display(),
                 %invalidated,
-                "forwarding_state_after_crash is off: the originated-route store a previous \
-                 process left is no longer kept up to date"
+                mode = %cfg.daemon.forwarding_state_after_crash,
+                "forwarding_state_after_crash is not \"store\": the originated-route store a \
+                 previous process left is no longer kept up to date"
             ),
             Invalidation::Failed(..) => {
                 tracing::error!(
                     reason = Condition::OriginatedStoreUnusable.code(),
                     path = %path.display(),
                     %invalidated,
-                    "forwarding_state_after_crash is off, and the originated-route store a \
-                     previous process left could not be removed: remove it by hand before \
-                     turning the setting on again"
+                    mode = %cfg.daemon.forwarding_state_after_crash,
+                    "forwarding_state_after_crash is not \"store\", and the originated-route \
+                     store a previous process left could not be removed: remove it by hand \
+                     before setting \"store\" again"
                 );
                 health.degrade(
                     Condition::OriginatedStoreUnusable,
@@ -1327,9 +1330,16 @@ where
     warn_if_replay_timeout_outlasts_restart_time(&cfg.daemon);
 
     for peer in &cfg.peers {
-        // No peer has had a session with a process that is only now starting.
-        let (session_cfg, reconnect) =
-            peer_session(peer, &spawn_config, SessionHistory::NeverEstablished);
+        // No peer has had a session with a process that is only now starting,
+        // and no `CompleteReplay` has come: a session the controller's replay
+        // releases is given its first OPEN's capabilities again then
+        // (`replay::complete_replay`).
+        let (session_cfg, reconnect) = peer_session(
+            peer,
+            &spawn_config,
+            SessionHistory::NeverEstablished,
+            startup_gate.replay(),
+        );
 
         // The listener key is configured before the peer can appear in
         // incoming_senders.
@@ -1388,7 +1398,7 @@ where
     // routes the store does not hold, and it is not (#501).
     state.store_awaits_confirmation = state.originated_store.is_some()
         && !cfg.originated_store.preserved
-        && spawn_config.first_open_forwarding == ForwardingState::NotPreserved;
+        && spawn_config.first_open_forwarding.otherwise == ForwardingState::NotPreserved;
     if let Some(path) = &cfg.sidecar_path {
         state.sidecar = Some(DynamicPeerStore::new(path.clone()));
         state.peer_persistence =

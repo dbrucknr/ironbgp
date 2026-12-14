@@ -953,7 +953,7 @@ pub(super) async fn run_command_processor<H, F, P>(
             biased;
             () = replay::replay_deadline(replay_deadline_at), if replay_deadline_at.is_some() => {
                 replay_deadline_at = None;
-                replay::expire_replay_timeout(&state, &stop_senders).await;
+                replay::expire_replay_timeout(&state, &stop_senders, &cfg).await;
                 continue;
             }
             cmd = cmd_rx.recv(), if !closed => {
@@ -1016,7 +1016,7 @@ pub(super) async fn run_command_processor<H, F, P>(
             }
 
             DaemonCommand::CompleteReplay(reply) => {
-                let outcome = replay::complete_replay(&state, &stop_senders).await;
+                let outcome = replay::complete_replay(&state, &stop_senders, &cfg).await;
                 if outcome == ReplayOutcome::Released {
                     replay_deadline_at = None;
                 }
@@ -1032,7 +1032,7 @@ pub(super) async fn run_command_processor<H, F, P>(
                 // still skip the add — the operator must wait for the Retired
                 // event to clear all per-peer state before re-adding.  A warning
                 // is logged so operators can diagnose a "silent drop" scenario.
-                let (history, held) = {
+                let (history, held, replay) = {
                     let s = state.read().await;
                     if s.adj_ribs_in.contains_key(&peer.address) {
                         if s.pending_removal.contains(&peer.address) {
@@ -1054,6 +1054,7 @@ pub(super) async fn run_command_processor<H, F, P>(
                     (
                         s.established_peers.history(peer.address),
                         s.startup_gate.is_holding(),
+                        s.startup_gate.replay(),
                     )
                 };
 
@@ -1064,7 +1065,7 @@ pub(super) async fn run_command_processor<H, F, P>(
                     None => None,
                 };
 
-                let (session_cfg, reconnect) = peer_session(&peer, &cfg, history);
+                let (session_cfg, reconnect) = peer_session(&peer, &cfg, history, replay);
 
                 // Before the peer can appear in incoming_senders (below).
                 if let Some(auth) = &session_cfg.tcp_md5 {
@@ -1231,7 +1232,12 @@ pub(super) async fn dead_session_replacement(
     if s.pending_removal.contains(&peer) || stop_senders.lock().unwrap().contains_key(&peer) {
         return None;
     }
-    let (session, reconnect) = peer_session(peer_cfg, cfg, s.established_peers.history(peer));
+    let (session, reconnect) = peer_session(
+        peer_cfg,
+        cfg,
+        s.established_peers.history(peer),
+        s.startup_gate.replay(),
+    );
     Some(Replacement { session, reconnect })
 }
 

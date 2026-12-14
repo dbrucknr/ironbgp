@@ -135,10 +135,18 @@ advertised Restart Time, `fib_install = false` and `shutdown_mode = "retain"`:
   ([ADR-027](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-027--opt-in-forwarding-state-bit-after-a-planned-restart)).
   This is RFC 4724 §4.1's "1 after a planned restart, and 0 in all other
   cases".
-- `forwarding_state_after_crash` and this start read the **originated-route
-  store** whole and intact before any session, however the previous process
-  ended
+- `forwarding_state_after_crash = "store"` and this start read the
+  **originated-route store** whole and intact before any session, however the
+  previous process ended
   ([ADR-073](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-073--opt-in-forwarding-state-bit-after-a-crash-on-the-evidence-of-a-durable-originated-route-store)).
+- `forwarding_state_after_crash = "replay"` and the controller's
+  `CompleteReplay` released the replay hold before any session started,
+  however the previous process ended. This is the claim by configuration
+  alone (§4.1, "Unless allowed via configuration"; ADR-073's amendment,
+  #569): End-of-RIB never goes without `CompleteReplay`, so the peer's
+  End-of-RIB sweep removes exactly what the controller did not replay. If
+  the replay timeout releases the hold instead, F is 0 for every session of
+  the process.
 
 **What "forwarding state preserved" means for ironbgpd.** With
 `fib_install = false` ironbgpd forwards no traffic; the routes it advertises
@@ -217,7 +225,7 @@ restarts (`crates/ironbgpd/src/daemon/gr.rs` and `gr_rules.rs`):
 | `shutdown_mode` | `[daemon]` | `withdraw` | what a stop sends, above |
 | `replay_timeout` | `[daemon]` | 0 | hold sessions until `CompleteReplay` or this many seconds; End-of-RIB waits for `CompleteReplay` |
 | `forwarding_state_after_restart` | `[daemon]` | false | F = 1 on the first OPEN after a planned stop |
-| `forwarding_state_after_crash` | `[daemon]` | false | F = 1 on the first OPEN when the originated-route store was read intact |
+| `forwarding_state_after_crash` | `[daemon]` | false | `"store"` (or `true`): F = 1 on the first OPEN when the originated-route store was read intact; `"replay"`: F = 1 when `CompleteReplay` came before any session |
 | `stale_route_time` | `[[peers]]` | 180 | our stale timer for that peer's routes |
 
 [Configuration](../deploy/configuration.md) has the rest of each setting.
@@ -384,6 +392,11 @@ ironbgpd as the restarting speaker:
   [`tests/forwarding_state_after_crash.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/tests/forwarding_state_after_crash.rs)
   (`after_a_crash_with_an_intact_store_the_first_open_claims_preserved_forwarding`,
   `a_damaged_store_claims_nothing`, `consecutive_crashes_each_claim_preserved_forwarding`).
+- After a crash, F by configuration:
+  [`tests/forwarding_state_after_crash_replay.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/tests/forwarding_state_after_crash_replay.rs)
+  (`after_a_crash_complete_replay_before_the_sessions_claims_preserved_forwarding`,
+  `a_release_by_the_timeout_clears_f_and_end_of_rib_waits_for_complete_replay`,
+  `a_controller_gone_mid_replay_gets_no_end_of_rib_until_one_completes`).
 - What each `shutdown_mode` sends:
   [`tests/shutdown.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/tests/shutdown.rs)
   (`withdraw_mode_sends_a_hard_reset_to_a_peer_that_exchanged_the_n_bit`,
