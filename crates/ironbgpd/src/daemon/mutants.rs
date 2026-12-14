@@ -249,6 +249,10 @@ pub(crate) enum Mutant {
     /// a prefix it withdraws from the Adj-RIB-Out: the withdrawal is never
     /// sent, so the peer keeps a route the new policy refuses.
     ReevaluationDropsWithdrawals,
+    /// Each route of an `OriginateRoutes` batch is stamped with the time it
+    /// was parsed, as before the fix for #571's flake: a batch that crosses a
+    /// second boundary carries two times.
+    OriginationStampedPerRoute,
 }
 
 thread_local! {
