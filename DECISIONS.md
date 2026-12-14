@@ -6257,3 +6257,45 @@ existing non-validating outbound policies." RFC 8481 §5 (unchanged by RFC 9324)
   model of the outbound path and RFC 6811 §2); `tools/ironbgp-e2e/tests/rpki_egress.rs`
   (over a real session with the mock RTR server, with a control without the
   switch).
+
+## ADR-092 — Maps keyed by configured peer addresses use ahash; maps keyed by what the network chooses keep SipHash
+
+**Date:** 2026-12-14
+**Status:** Accepted
+
+### Context
+
+`DaemonState` keeps about thirty maps and sets keyed by a peer's address
+(policies, Adj-RIBs, update senders, outbound queues, capability sets, gauges,
+max-prefix state) and the MRAI tracker keeps two more. The daemon reads several
+of them for every prefix it imports or sends: the MRAI gate, Adj-RIB-Out sync,
+propagation to each peer, the RIB gauges. All used the standard `RandomState`
+(SipHash-1-3), which defends against an adversary who chooses keys to collide,
+at a cost of roughly a hundred instructions per `IpAddr` hashed. On the inbound
+measurement workload (#589's `import_workload`), SipHash on `IpAddr` was about
+5% of cycles (#522).
+
+### Decision
+
+- `daemon::state::PeerMap<V>` and `PeerSet` hash with `ahash::RandomState`
+  (already a dependency of `ironbgp-rib`, which hashes its tables with it; no
+  new crate in `Cargo.lock`). It is keyed at random for each process
+  (`runtime-rng`), as SipHash's is.
+- Only maps whose keys come from configuration use them: the configuration
+  file, or a peer added through the authenticated management API (and its
+  persisted copy). A connection from an address that is not a configured peer
+  is looked up in `incoming_senders` and closed before any of these maps holds
+  its address (`route_inbound`).
+- Maps whose keys a peer or the network chooses keep the standard hasher:
+  `incoming_senders` (looked up with an inbound connection's source address),
+  and every map or set keyed by a prefix or a path, such as the MRAI tracker's
+  per-peer set of pending prefixes.
+
+### Consequences
+
+- A new map keyed by peer address should use `PeerMap`/`PeerSet` only if its
+  keys come from configuration; otherwise `HashMap`.
+- Helpers that take a peer map from both kinds of caller are generic over
+  `BuildHasher`.
+- `peer_maps_are_keyed_at_random` fails if the alias is changed to a hasher
+  with fixed keys.

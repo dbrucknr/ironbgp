@@ -803,7 +803,11 @@ impl DaemonState {
 
 /// Appends `decisions` to `peer_ip`'s buffer, taking over the allocation when
 /// the buffer is empty (a full-table dump is large).
-fn buffer_decisions<D>(buffers: &mut HashMap<IpAddr, Vec<D>>, peer_ip: IpAddr, decisions: Vec<D>) {
+fn buffer_decisions<D>(
+    buffers: &mut super::state::PeerMap<Vec<D>>,
+    peer_ip: IpAddr,
+    decisions: Vec<D>,
+) {
     let buffer = buffers.entry(peer_ip).or_default();
     if buffer.is_empty() {
         *buffer = decisions;
@@ -828,17 +832,17 @@ fn buffer_decisions<D>(buffers: &mut HashMap<IpAddr, Vec<D>>, peer_ip: IpAddr, d
 /// blackholed path alive at the peer; see `crates/ironbgpd/RFC.md` §9.2.1.1.
 pub(crate) struct MraiTracker<A: IpAddress> {
     /// When each destination was last announced to each peer.
-    last_sent: HashMap<IpAddr, ironbgp_rib::growing::GrowingMap<Nlri<A>, Instant>>,
+    last_sent: super::state::PeerMap<ironbgp_rib::growing::GrowingMap<Nlri<A>, Instant>>,
     /// Destinations whose announcement is being held back. A set, so several
     /// selections inside one interval collapse to one release.
-    pending: HashMap<IpAddr, HashSet<Nlri<A>>>,
+    pending: super::state::PeerMap<HashSet<Nlri<A>>>,
 }
 
 impl<A: IpAddress> MraiTracker<A> {
     pub(crate) fn new() -> Self {
         Self {
-            last_sent: HashMap::new(),
-            pending: HashMap::new(),
+            last_sent: Default::default(),
+            pending: Default::default(),
         }
     }
 

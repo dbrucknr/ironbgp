@@ -119,7 +119,7 @@ impl Sessions for DaemonSessions {
             state.shutdown_messages.clone()
         } else {
             tracing::warn!("daemon state is locked; peers get the daemon's reason, if any");
-            HashMap::new()
+            Default::default()
         };
         tracing::info!(sessions = senders.len(), %mode, "closing BGP sessions");
 
