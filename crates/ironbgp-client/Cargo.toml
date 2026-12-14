@@ -1,6 +1,6 @@
 [package]
 name = "ironbgp-client"
-version = "0.2.0"
+version = "0.3.0"
 description = "gRPC client library for the ironbgp BGP daemon management API"
 readme = "README.md"
 edition = "2024"

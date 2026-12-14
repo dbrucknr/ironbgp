@@ -113,18 +113,20 @@ pub(in crate::daemon) async fn on_max_prefix_idle_expired(
     }
 }
 
-/// RFC 4271 §9.2.1.1: periodic flush of MRAI-suppressed advertisements.
-pub(super) async fn on_mrai_tick(state: &Arc<RwLock<DaemonState>>) {
+/// RFC 4271 §9.2.1.1: the first held-back destination's interval has ended;
+/// release every one whose interval has.
+pub(super) async fn on_mrai_release(state: &Arc<RwLock<DaemonState>>) {
     let mut s = crate::lock_timing::write_timed(state, "mrai").await;
     // Flush any coalesced decisions before MRAI processing so the
     // MRAI check sees the fully-accumulated outbound state.
     s.flush_pending();
-    if s.has_mrai_pending() {
-        s.flush_mrai_pending();
-        // flush_mrai_pending calls propagate_to_all_peers which
-        // buffers; drain those decisions now.
-        s.flush_pending();
-    }
+    // Unconditionally: it also moves the wake-up past a hold that was
+    // cancelled (`MraiTracker::take_ready`), which would otherwise leave the
+    // loop waking at once, forever.
+    s.flush_mrai_pending();
+    // flush_mrai_pending calls propagate_to_all_peers which
+    // buffers; drain those decisions now.
+    s.flush_pending();
 }
 
 /// A wait for room in `peer`'s UPDATE queue, made for session `generation`,

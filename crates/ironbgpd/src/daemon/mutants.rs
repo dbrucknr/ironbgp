@@ -232,6 +232,23 @@ pub(crate) enum Mutant {
     /// Originated routes are not interned (ADR-025): each keeps its own
     /// attribute set (counted-cost).
     OriginationNotInterned,
+    /// A peer's `advertisement_interval` is ignored: every peer gets the
+    /// default, none, so a peer set to rate-limit is not.
+    MraiIntervalIgnored,
+    /// Held-back announcements are released on a 15 s tick, as before #512,
+    /// not when their interval ends: a 30 s hold can last 45 s.
+    MraiReleasedOnTick,
+    /// A withdrawal inside the interval is held back like an announcement
+    /// (RFC 4271's literal §9.2.1.1), not sent at once.
+    MraiHoldsWithdrawals,
+    /// The event loop is not woken for a hold made outside it: the release
+    /// waits for whatever wakes the loop next (up to the 1 s heartbeat), and
+    /// a change made in between overtakes it.
+    MraiLoopNotWoken,
+    /// A cancelled hold's entry is left in the release index, as in the
+    /// first version of #576 (its review): a destination cancelled and held
+    /// again over and over leaves one entry per cycle.
+    MraiIndexLeaks,
     /// The packer builds and encodes the path attributes of every route it
     /// groups, even one with the same attributes as the route grouped before
     /// it, as before #509 (counted-cost).

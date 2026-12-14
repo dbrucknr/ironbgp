@@ -28,7 +28,7 @@ ironbgp-rib     = { path = "crates/ironbgp-rib",     version = "0.1.0" }
 ironbgp-session = { path = "crates/ironbgp-session", version = "0.1.0" }
 ironbgp-bmp     = { path = "crates/ironbgp-bmp",     version = "0.1.0" }
 ironbgp-rpki    = { path = "crates/ironbgp-rpki",    version = "0.1.0" }
-ironbgp-client  = { path = "crates/ironbgp-client",  version = "0.2.0" }
+ironbgp-client  = { path = "crates/ironbgp-client",  version = "0.3.0" }
 
 # External dependencies
 clap       = { version = "4", features = ["derive", "env"] }

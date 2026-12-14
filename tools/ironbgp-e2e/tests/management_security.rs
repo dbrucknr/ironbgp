@@ -202,6 +202,7 @@ async fn every_mutation_fails(
         md5_password: None,
         originated_next_hop_v4: ironbgp_client::types::OriginatedNextHop::default(),
         originated_next_hop_v6: ironbgp_client::types::OriginatedNextHop::default(),
+        advertisement_interval: None,
     };
     let outcomes = [
         (
