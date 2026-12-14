@@ -202,7 +202,7 @@ pub enum PeerCommands {
         #[arg(long, value_name = "rewrite|preserve")]
         originated_next_hop_v6: Option<OriginatedNextHop>,
 
-        /// RFC 4271 section 9.2.1.1 MinRouteAdvertisementInterval, in seconds
+        /// RFC 4271 section 9.2.1.1 minimum route advertisement interval, in seconds
         /// (0–600): a changed route is sent no sooner than this after the
         /// last announcement of its prefix to this peer. `0` turns it off.
         ///

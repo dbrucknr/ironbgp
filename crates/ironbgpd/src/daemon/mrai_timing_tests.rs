@@ -515,7 +515,7 @@ async fn hold_signals() -> HashMap<IpAddr, (Option<u64>, Vec<f64>)> {
         match (key.name(), value) {
             ("ironbgpd_bgp_mrai_held_total", DebugValue::Counter(n)) => entry.0 = Some(n),
             ("ironbgpd_bgp_mrai_hold_seconds", DebugValue::Histogram(v)) => {
-                entry.1 = v.into_iter().map(|f| f.into_inner()).collect();
+                entry.1 = v.iter().map(|f| f.into_inner()).collect();
             }
             _ => {}
         }
@@ -535,7 +535,7 @@ async fn each_held_destination_is_counted_with_its_wait() {
         if interval.is_zero() {
             assert_eq!((held, waits.as_slice()), (None, &[][..]), "{peer}");
         } else {
-            let wait = (interval - secs(1)).as_secs_f64();
+            let wait = interval.saturating_sub(secs(1)).as_secs_f64();
             assert_eq!(held, Some(1), "{peer}");
             assert_eq!(waits.len(), 1, "{peer}: {waits:?}");
             assert!(
