@@ -4,7 +4,7 @@
 // RFC 4271 §9.2.1.1 sets "the value of MinRouteAdvertisementIntervalTimer
 // [...] on a per BGP peer basis", and §10 allows it to be configurable.
 
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
 use std::net::IpAddr;
 use std::time::Duration;
 
@@ -72,14 +72,21 @@ pub(crate) struct MraiTracker<A: IpAddress> {
     pending: HashMap<IpAddr, HashMap<Nlri<A>, MraiInstant>>,
     /// The interval each peer's holds were made with.
     intervals: HashMap<IpAddr, Duration>,
-    /// Per peer with held destinations: no later than the first moment one of
-    /// them may be released. It may be earlier (a hold that was cancelled),
-    /// which costs a wake-up that releases nothing and corrects it; it is
-    /// never later, so no release waits past its interval for the clock.
-    due: HashMap<IpAddr, MraiInstant>,
+    /// The holds by the moment their interval ends, so that a release visits
+    /// only the holds that are due, not every one still waiting (with
+    /// staggered ends, a scan of all of them at each end would be quadratic
+    /// in the holds). An entry is not removed when its hold is cancelled: at
+    /// its time it is checked against `pending` and the stamp and skipped,
+    /// which costs a wake-up that releases nothing. So the first key is never
+    /// later than the first true release, and no release waits past its
+    /// interval for the clock.
+    releases: BTreeMap<(MraiInstant, IpAddr), Vec<Nlri<A>>>,
     /// Destinations newly held back, ever: read before and after a pass to
     /// count that pass's holds.
     held: u64,
+    /// Destinations [`take_ready`](Self::take_ready) has looked at, ever.
+    #[cfg(test)]
+    visited: u64,
 }
 
 impl<A: IpAddress> MraiTracker<A> {
@@ -88,8 +95,10 @@ impl<A: IpAddress> MraiTracker<A> {
             last_sent: HashMap::new(),
             pending: HashMap::new(),
             intervals: HashMap::new(),
-            due: HashMap::new(),
+            releases: BTreeMap::new(),
             held: 0,
+            #[cfg(test)]
+            visited: 0,
         }
     }
 
@@ -136,12 +145,15 @@ impl<A: IpAddress> MraiTracker<A> {
                     if let Entry::Vacant(e) = self.pending.entry(peer).or_default().entry(nlri) {
                         e.insert(now);
                         self.held += 1;
+                        // Its end stays put while it is held: the stamp moves
+                        // only when an announcement goes or a withdrawal clears
+                        // it, and either cancels the hold.
+                        self.releases
+                            .entry((window_end, peer))
+                            .or_default()
+                            .push(nlri);
                     }
                     self.intervals.insert(peer, interval);
-                    self.due
-                        .entry(peer)
-                        .and_modify(|d| *d = (*d).min(window_end))
-                        .or_insert(window_end);
                     D::NO_CHANGE
                 } else {
                     self.last_sent.entry(peer).or_default().insert(nlri, now);
@@ -162,10 +174,10 @@ impl<A: IpAddress> MraiTracker<A> {
                         .entry(nlri)
                         .or_insert(now);
                     self.intervals.insert(peer, interval);
-                    self.due
-                        .entry(peer)
-                        .and_modify(|d| *d = (*d).min(window_end))
-                        .or_insert(window_end);
+                    self.releases
+                        .entry((window_end, peer))
+                        .or_default()
+                        .push(nlri);
                 }
                 D::NO_CHANGE
             }
@@ -220,41 +232,77 @@ impl<A: IpAddress> MraiTracker<A> {
     /// stays pending even if other destinations for the same peer are ready.
     /// A destination still inside its interval for some other peer is safe
     /// to re-propagate anyway — the gate holds it back again for that peer.
+    ///
+    /// Visits only the `releases` entries that are due: the cost is the holds
+    /// released (and cancelled ones reaching their time), not the holds still
+    /// waiting.
     pub(crate) fn take_ready(&mut self, now: MraiInstant) -> Vec<Nlri<A>> {
-        let mut ready = std::collections::HashSet::new();
-        self.due.clear();
-        for (peer, pending) in &mut self.pending {
-            let last_sent = self.last_sent.get(peer);
-            let interval = self.intervals.get(peer).copied().unwrap_or(MRAI);
-            let mut held_for = Vec::new();
-            let mut next: Option<MraiInstant> = None;
-            pending.retain(|nlri, since| {
-                let end = last_sent.and_then(|m| m.get(nlri)).map(|t| *t + interval);
-                match end {
-                    Some(end) if now < end => {
-                        next = Some(next.map_or(end, |n| n.min(end)));
-                        true
-                    }
-                    _ => {
-                        ready.insert(*nlri);
-                        held_for.push(now.saturating_duration_since(*since));
-                        false
-                    }
-                }
-            });
-            if let Some(next) = next {
-                self.due.insert(*peer, next);
+        let mut ready = HashSet::new();
+        let mut held_for: HashMap<IpAddr, Vec<Duration>> = HashMap::new();
+        let mut later = Vec::new();
+        while let Some(entry) = self.releases.first_entry() {
+            if entry.key().0 > now {
+                break;
             }
-            crate::metrics::on_mrai_released(*peer, &held_for);
+            let ((_, peer), nlris) = entry.remove_entry();
+            let Some(pending) = self.pending.get_mut(&peer) else {
+                continue;
+            };
+            let last_sent = self.last_sent.get(&peer);
+            let interval = self.intervals.get(&peer).copied().unwrap_or(MRAI);
+            for nlri in nlris {
+                #[cfg(test)]
+                {
+                    self.visited += 1;
+                }
+                // Cancelled since.
+                let Some(&since) = pending.get(&nlri) else {
+                    continue;
+                };
+                // Not yet due: cancelled and held again for a later end. Kept
+                // at that end (a second entry for it at most, which finds the
+                // hold gone and is skipped).
+                let end = last_sent.and_then(|m| m.get(&nlri)).map(|t| *t + interval);
+                if let Some(end) = end.filter(|end| now < *end) {
+                    later.push((end, peer, nlri));
+                    continue;
+                }
+                pending.remove(&nlri);
+                ready.insert(nlri);
+                held_for
+                    .entry(peer)
+                    .or_default()
+                    .push(now.saturating_duration_since(since));
+            }
+            if pending.is_empty() {
+                self.pending.remove(&peer);
+            }
         }
-        self.pending.retain(|_, p| !p.is_empty());
+        for (end, peer, nlri) in later {
+            self.releases.entry((end, peer)).or_default().push(nlri);
+        }
+        for (peer, held_for) in held_for {
+            crate::metrics::on_mrai_released(peer, &held_for);
+        }
         ready.into_iter().collect()
     }
 
     /// The first moment a held-back destination may be released, if any is
-    /// held. Never later than the true moment (see `due`).
+    /// held. Never later than the true moment (see `releases`).
     pub(crate) fn next_release(&self) -> Option<MraiInstant> {
-        self.due.values().min().copied()
+        self.releases.keys().next().map(|(at, _)| *at)
+    }
+
+    /// Entries in the release index, cancelled ones included.
+    #[cfg(test)]
+    pub(crate) fn release_entries(&self) -> usize {
+        self.releases.values().map(Vec::len).sum()
+    }
+
+    /// Destinations [`take_ready`](Self::take_ready) has looked at, ever.
+    #[cfg(test)]
+    pub(crate) fn visited(&self) -> u64 {
+        self.visited
     }
 
     /// `true` if any peer has a held-back destination.
@@ -270,7 +318,7 @@ impl<A: IpAddress> MraiTracker<A> {
     #[must_use = "the peer's stamps, to free off the lock"]
     pub(crate) fn remove_peer(&mut self, peer: IpAddr) -> impl Sized + use<A> {
         self.intervals.remove(&peer);
-        self.due.remove(&peer);
+        self.releases.retain(|(_, p), _| *p != peer);
         (self.last_sent.remove(&peer), self.pending.remove(&peer))
     }
 
@@ -280,7 +328,7 @@ impl<A: IpAddress> MraiTracker<A> {
     pub(crate) fn defer(&mut self, peer: IpAddr, nlri: Nlri<A>) {
         let now = MraiInstant::now();
         self.pending.entry(peer).or_default().insert(nlri, now);
-        self.due.insert(peer, now);
+        self.releases.entry((now, peer)).or_default().push(nlri);
     }
 
     /// Sets the last-sent stamp of `nlri` for `peer`.
@@ -305,8 +353,9 @@ impl<A: IpAddress> MraiTracker<A> {
                 *t = at;
             }
         }
-        if self.pending.contains_key(&peer) {
-            self.due.insert(peer, at);
+        if let Some(pending) = self.pending.get(&peer) {
+            let held: Vec<_> = pending.keys().copied().collect();
+            self.releases.entry((at, peer)).or_default().extend(held);
         }
     }
 }
