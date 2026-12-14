@@ -34,6 +34,8 @@ pub struct Opts {
     /// Seconds from a request to its UPDATE on the wire: a correctness
     /// bound, generous on purpose.
     pub latency_limit: f64,
+    /// The same for a withdrawal, which ironbgpd does not hold for MRAI.
+    pub withdraw_limit: f64,
     pub session_timeout: f64,
     /// IPv4 routes in the load scenarios (IPv6: a quarter, at least 1).
     pub routes: usize,
@@ -534,6 +536,7 @@ async fn drive_and_judge(opts: &Opts, lab: &Lab, dir: &mut RunDir, rec: &mut Rec
         rib: &ribs,
         filtered: &filtered,
         latency_limit: opts.latency_limit,
+        withdraw_limit: opts.withdraw_limit,
         expect_sessions: ctx.sessions,
         refusal: opts.scenario.refusal(),
     });
@@ -680,14 +683,42 @@ async fn capture_view(lab: &Lab, dir: &mut RunDir) -> Result<wire::Capture, Stri
     )
     .await?;
     let file = std::fs::File::open(&json_path).map_err(|e| e.to_string())?;
-    let cap = wire::decode(file)?;
+    let mut cap = wire::decode(file)?;
+    // When each connection closed: a reset stands in for a withdrawal only
+    // up to then (`checks`).
+    let closes = run_ok(
+        "docker",
+        &[
+            "run",
+            "--rm",
+            "--network",
+            "none",
+            "-v",
+            &mount,
+            TSHARK_IMAGE,
+            "tshark",
+            "-r",
+            "/c/session.pcap",
+            "-Y",
+            "tcp.flags.fin == 1 || tcp.flags.reset == 1",
+            "-T",
+            "fields",
+            "-e",
+            "tcp.stream",
+            "-e",
+            "frame.time_epoch",
+        ],
+        Duration::from_secs(1800),
+    )
+    .await?;
+    cap.closes = wire::closes(&closes.stdout)?;
     problems.extend(cap.problems.iter().take(10).cloned());
     if cap.sessions().is_empty() {
         problems.push("no UPDATE from the speaker in the capture".into());
     }
     dir.write_json(
         "captures/summary.json",
-        &json!({"frames_with_bgp": cap.frames, "messages": cap.msgs.len(), "updates_from_speaker": cap.updates(),
+        &json!({"frames_with_bgp": cap.frames, "messages": cap.msgs.len(), "updates_from_speaker": cap.updates(), "closes": cap.closes,
                 "sessions": cap.sessions(), "tcpdump": stderr, "lost_segments": lost, "problems": cap.problems}),
     );
     // The JSON is large and can be made again from the pcap.
@@ -696,5 +727,71 @@ async fn capture_view(lab: &Lab, dir: &mut RunDir) -> Result<wire::Capture, Stri
         Ok(cap)
     } else {
         Err(problems.join("; "))
+    }
+}
+
+/// A negative control's outcome: `must_fail` failed, and everything that
+/// failed is a judge verdict. A control whose harness or observer failed
+/// (the router not read, the capture lost) would fail its verdict for that
+/// reason alone, which shows nothing about the defect it injects.
+///
+/// # Errors
+///
+/// Why the run does not show the control working.
+pub fn control_case(
+    must_fail: &'static str,
+    passed: bool,
+    failures: &[crate::verdict::Failure],
+) -> Result<(), String> {
+    use crate::verdict::Failure;
+    let other: Vec<&Failure> = failures
+        .iter()
+        .filter(|f| !matches!(f, Failure::Failed { id, .. } if id.starts_with("judge.")))
+        .collect();
+    if !other.is_empty() {
+        let list: Vec<Failure> = other.into_iter().cloned().collect();
+        return Err(format!(
+            "the harness or an observer failed ({}), so the run shows nothing about the control",
+            crate::scenario::describe_failures(&list)
+        ));
+    }
+    crate::scenario::judge_case(crate::scenario::Expect::Fail(must_fail), passed, failures)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::control_case;
+    use crate::verdict::Failure;
+
+    fn failed(id: &str) -> Failure {
+        Failure::Failed {
+            id: id.into(),
+            reason: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_control_counts_only_when_its_observers_worked() {
+        let id = "judge.rib.set.ipv4";
+        assert!(control_case(id, false, &[failed(id)]).is_ok());
+        assert!(control_case(id, false, &[failed(id), failed("judge.latency.ipv4")]).is_ok());
+        // The router was not read: rib.set fails for that alone.
+        assert!(control_case(id, false, &[failed("harness.router_read"), failed(id)]).is_err());
+        assert!(control_case(id, false, &[failed("harness.capture"), failed(id)]).is_err());
+        assert!(
+            control_case(
+                id,
+                false,
+                &[
+                    Failure::Missing {
+                        id: "harness.settle".into()
+                    },
+                    failed(id)
+                ]
+            )
+            .is_err()
+        );
+        assert!(control_case(id, true, &[]).is_err());
+        assert!(control_case(id, false, &[failed("judge.rib.attrs.ipv4")]).is_err());
     }
 }

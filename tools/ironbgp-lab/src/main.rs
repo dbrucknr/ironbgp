@@ -129,6 +129,13 @@ struct JudgeArgs {
     /// case (~45 s, #512), on a machine that is not quiet.
     #[arg(long, default_value_t = 60.0)]
     latency_limit: f64,
+    /// Seconds from a withdrawal to its UPDATE on the wire, and the most a
+    /// session reset may follow a withdrawal and stand in for it. Tighter:
+    /// ironbgpd sends withdrawals without an MRAI hold, which RFC 4271
+    /// §9.2.1.1 would allow; set it to the latency limit to judge by the RFC
+    /// alone.
+    #[arg(long, default_value_t = 10.0)]
+    withdraw_limit: f64,
     /// Seconds to wait for the session to be Established.
     #[arg(long, default_value_t = 120.0)]
     session_timeout: f64,
@@ -182,6 +189,7 @@ fn judge_opts(
         scenario,
         mutant,
         latency_limit: a.latency_limit,
+        withdraw_limit: a.withdraw_limit,
         session_timeout: a.session_timeout,
         routes: a.routes,
         routes_v6: a.routes_v6,
@@ -244,7 +252,8 @@ async fn judge(a: &JudgeArgs, names: &[String], mutant: Option<&str>) -> ExitCod
 
 /// The judge's negative controls: a baseline that must pass, then each
 /// mutant, which must fail on its named verdict, in each family, having run
-/// (a missing verdict does not count).
+/// (a missing verdict does not count), with nothing but judge verdicts
+/// failing (a failed observer would fail the verdict on its own).
 async fn judge_controls(a: &JudgeArgs, mutant_image: &str, scenario: &str) -> ExitCode {
     use ironbgp_lab::judge::driver::Mutant;
     let run = async {
@@ -280,7 +289,11 @@ async fn judge_controls(a: &JudgeArgs, mutant_image: &str, scenario: &str) -> Ex
                     for fam in ["ipv4", "ipv6"] {
                         let id: &'static str =
                             Box::leak(format!("{}.{fam}", m.must_fail()).into_boxed_str());
-                        let j = judge_case(Expect::Fail(id), report.passed, &report.failures);
+                        let j = ironbgp_lab::judge::run::control_case(
+                            id,
+                            report.passed,
+                            &report.failures,
+                        );
                         ok &= j.is_ok();
                         verdicts.push(format!(
                             "{id}: {}",

@@ -458,6 +458,19 @@ impl Driver {
             },
         )?;
         self.reconnect()?;
+        // What the daemon holds after the disconnect, before the resend: the
+        // evidence of how far the cancelled batch got (none, part or all of
+        // it may have been applied; the API allows each).
+        let held = rpc(self.client.list_originated_routes())
+            .await
+            .map(|r| r.len())?;
+        self.note(
+            phase,
+            &format!(
+                "after the disconnect the daemon originates {held} route(s); the batch had {}",
+                again.len()
+            ),
+        )?;
         // The same requests again: not new intents, so not recorded again.
         let out: Vec<Req> = again;
         for chunk in out.chunks(self.batch.max(1)) {

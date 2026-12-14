@@ -37,6 +37,11 @@ pub struct Inputs<'a> {
     /// Seconds from a request to the UPDATE that carries it. A correctness
     /// bound, not a performance target: generous on purpose (see README).
     pub latency_limit: f64,
+    /// The same for a withdrawal: tighter, because ironbgpd's design sends
+    /// a withdrawal at once rather than holding it for MRAI (RFC 4271
+    /// §9.2.1.1 would allow the hold). It also bounds when a session reset
+    /// may stand in for a withdrawal that was never sent.
+    pub withdraw_limit: f64,
     /// BGP sessions the scenario expects on the wire (1 + resets).
     pub expect_sessions: usize,
     /// Whether the scenario sends routes into the refused ranges, so that
@@ -295,13 +300,24 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
         json!({"sessions": sessions, "expected": inp.expect_sessions}),
     ));
 
-    // The state each stream ended with is reset when the next one starts
-    // (the session that carried it is gone); the last stream's is the end.
+    // The state each session ended with is gone when its connection closes
+    // (the first FIN or RST on it); the last session's is the end. Without a
+    // close in the capture, the next session's start stands in: later than
+    // the real close, so it excuses no more than the close would.
     let stream_end: BTreeMap<u64, f64> = w
         .span
         .iter()
         .filter(|(s, _)| Some(**s) != w.last && sessions.contains(s))
-        .map(|(s, (_, e))| (*s, *e))
+        .map(|(s, (start, end))| {
+            let next = w
+                .span
+                .iter()
+                .filter(|(o, (b, _))| sessions.contains(o) && *b > *start)
+                .map(|(_, (b, _))| *b)
+                .reduce(f64::min);
+            let at = inp.capture.closes.get(s).copied().or(next).unwrap_or(*end);
+            (*s, at)
+        })
         .collect();
 
     for f in Family::ALL {
@@ -408,15 +424,19 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
             json!({"prefixes_changed_more_than_once": flipped, "wrong": total, "examples": problems}),
         ));
 
-        // Latency: each request that was not superseded within the limit
-        // must be on the wire within the limit.
+        // Latency: each request that was not superseded within its limit
+        // must be on the wire within that limit. A withdrawal's limit is the
+        // tighter one; an announcement's covers MRAI.
         let mut lat = Vec::new();
+        let mut wd_max: Option<f64> = None;
         let mut late = Vec::new();
         let mut late_total = 0;
         let mut superseded = 0;
         for (p, changes) in inp.expected.changes.iter().filter(|(p, _)| p.family() == f) {
-            // The prefix's wire state over time, with the reset at the end of
-            // each session but the last.
+            // The prefix's wire state over time, with the reset at the close
+            // of each session but the last. A reset takes the route from the
+            // router, so it can stand in for a withdrawal, but only within
+            // the withdrawal limit: one lost before a later reset fails.
             let mut tl: Vec<(f64, Option<&PeerRoute>)> = w
                 .events
                 .get(p)
@@ -427,8 +447,14 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
             tl.extend(stream_end.values().map(|t| (*t, None)));
             tl.sort_by(|a, b| a.0.total_cmp(&b.0));
             for (k, c) in changes.iter().enumerate() {
+                let withdraw = matches!(c.state, State::Absent);
+                let limit = if withdraw {
+                    inp.withdraw_limit
+                } else {
+                    inp.latency_limit
+                };
                 if let Some(next) = changes.get(k + 1)
-                    && next.t - c.t < inp.latency_limit
+                    && next.t - c.t < limit
                 {
                     superseded += 1;
                     continue;
@@ -445,17 +471,21 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
                         .find(|(t, r)| *t > c.t && same(&c.state, *r))
                         .map(|(t, _)| t - c.t)
                 };
+                if withdraw && let Some(d) = reached {
+                    wd_max = Some(wd_max.map_or(d, |m: f64| m.max(d)));
+                }
                 match reached {
-                    Some(d) if d <= inp.latency_limit => lat.push(d),
+                    Some(d) if d <= limit => lat.push(d),
                     other => {
                         late_total += 1;
                         if let Some(d) = other {
                             lat.push(d);
                         }
                         if late.len() < EXAMPLES {
+                            let what = if withdraw { "withdrawal" } else { "request" };
                             late.push(match other {
-                                Some(d) => format!("{p} (request {}): {d:.3} s", c.seq),
-                                None => format!("{p} (request {}): never", c.seq),
+                                Some(d) => format!("{p} ({what} {}): {d:.3} s", c.seq),
+                                None => format!("{p} ({what} {}): never", c.seq),
                             });
                         }
                     }
@@ -469,6 +499,8 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
             late_total,
             json!({
                 "limit_s": inp.latency_limit,
+                "withdraw_limit_s": inp.withdraw_limit,
+                "withdraw_max_s": wd_max,
                 "judged": lat.len() + late.iter().filter(|l| l.ends_with("never")).count(),
                 "superseded_within_limit": superseded,
                 "over_limit_or_never": late_total,
@@ -626,6 +658,7 @@ mod tests {
         ledger: Vec<Entry>,
         msgs: Vec<Msg>,
         rib: BTreeMap<Family, Rib>,
+        closes: BTreeMap<u64, f64>,
     }
 
     impl Case {
@@ -634,6 +667,7 @@ mod tests {
                 ledger: Vec::new(),
                 msgs: Vec::new(),
                 rib: BTreeMap::new(),
+                closes: BTreeMap::new(),
             };
             c.msgs.push(Msg {
                 t: 0.5,
@@ -696,6 +730,7 @@ mod tests {
                 msgs,
                 frames: 0,
                 problems: vec![],
+                closes: self.closes.clone(),
             };
             let filtered = BTreeMap::new();
             judge(&Inputs {
@@ -704,6 +739,7 @@ mod tests {
                 rib: &self.rib,
                 filtered: &filtered,
                 latency_limit: 10.0,
+                withdraw_limit: 5.0,
                 expect_sessions: sessions,
                 refusal: false,
             })
@@ -951,6 +987,49 @@ mod tests {
         c.send(30.1, 1, "198.18.0.1/32", Some(&a(1)));
         let f = c.run(2);
         assert!(!f["judge.wire.set.ipv6"].pass);
+    }
+
+    /// A withdrawal the speaker never sends, then a session reset: the new
+    /// session leaves the prefix out, so the router and the wire end right,
+    /// and only the latency verdict can tell. The reset stands in for the
+    /// withdrawal only when it came within the withdrawal limit (5 s here).
+    #[test]
+    fn a_withdrawal_lost_before_a_reset_fails_latency() {
+        let case = |close: Option<f64>, sent: bool| {
+            let mut c = good();
+            c.ask(
+                30.0,
+                What::Withdraw {
+                    prefix: n("198.18.0.1/32"),
+                },
+            );
+            if sent {
+                c.send(30.1, 0, "198.18.0.1/32", None);
+            }
+            if let Some(t) = close {
+                c.closes.insert(0, t);
+            }
+            c.msgs.push(Msg {
+                t: 41.0,
+                stream: 1,
+                from_speaker: true,
+                kind: Kind::Open,
+            });
+            c.send(41.1, 1, "2001:db8:1::/48", Some(&a(2)));
+            c.rib.get_mut(&Family::Ipv4).unwrap().routes.clear();
+            c.run(2)
+        };
+        // Closed 10 s after the request, no withdrawal sent: lost.
+        let r = case(Some(40.0), false);
+        assert_eq!(failed(&r), vec!["judge.latency.ipv4"], "{r:#?}");
+        // No close in the capture: the next session's start (41 s) stands in.
+        assert_eq!(failed(&case(None, false)), vec!["judge.latency.ipv4"]);
+        // Closed 2 s after the request: the speaker was within its limit.
+        let r = case(Some(32.0), false);
+        assert_eq!(failed(&r), Vec::<&str>::new(), "{r:#?}");
+        // Sent before the reset: delivered.
+        let r = case(Some(40.0), true);
+        assert_eq!(failed(&r), Vec::<&str>::new(), "{r:#?}");
     }
 
     #[test]

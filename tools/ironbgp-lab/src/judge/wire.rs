@@ -7,7 +7,7 @@
 //! messages (`bgp` is then an array); a message that spans frames is decoded
 //! once, at the frame that completes it, which is the time it arrived.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -50,6 +50,9 @@ pub struct Capture {
     /// Fields tshark gave that the decoder did not understand; any is a
     /// harness failure, since a misread message would be judged wrongly.
     pub problems: Vec<String>,
+    /// The first FIN or RST of each TCP stream, from a second tshark pass
+    /// (`closes`): when the session it carried ended.
+    pub closes: BTreeMap<u64, f64>,
 }
 
 impl Capture {
@@ -99,6 +102,30 @@ pub fn decode(reader: impl Read) -> Result<Capture, String> {
     let mut de = serde_json::Deserializer::from_reader(std::io::BufReader::new(reader));
     serde::Deserializer::deserialize_seq(&mut de, Each(&mut cap)).map_err(|e| e.to_string())?;
     Ok(cap)
+}
+
+/// The first FIN or RST of each stream, from `tshark -T fields -e
+/// tcp.stream -e frame.time_epoch` over those frames.
+///
+/// # Errors
+///
+/// A line that is not a stream number and a time.
+pub fn closes(text: &str) -> Result<BTreeMap<u64, f64>, String> {
+    let mut out: BTreeMap<u64, f64> = BTreeMap::new();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let mut it = line.split('\t');
+        let (Some(s), Some(t)) = (it.next(), it.next()) else {
+            return Err(format!("tshark closes: {line:?}"));
+        };
+        let s: u64 = s
+            .trim()
+            .parse()
+            .map_err(|_| format!("tshark closes: {line:?}"))?;
+        let t = parse_time(t.trim())?;
+        let e = out.entry(s).or_insert(t);
+        *e = e.min(t);
+    }
+    Ok(out)
 }
 
 fn as_list(v: &Value) -> Vec<&Value> {
@@ -443,6 +470,18 @@ pub fn parse_time(text: &str) -> Result<f64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// tshark 4.6 `-T fields` output from a restart capture: both ends'
+    /// FIN per stream; the earliest is the close.
+    #[test]
+    fn a_stream_closes_at_its_first_fin_or_rst() {
+        let text = "1\t1797264220.646906000\n1\t1797264220.646751000\n\n2\t1797264225.483022000\n";
+        let c = closes(text).unwrap();
+        assert_eq!(c.len(), 2);
+        assert!((c[&1] - 1_797_264_220.646_751).abs() < 1e-6);
+        assert!(closes("x\t1.0").is_err());
+        assert!(closes("1").is_err());
+    }
 
     #[test]
     fn times_parse_in_both_formats() {

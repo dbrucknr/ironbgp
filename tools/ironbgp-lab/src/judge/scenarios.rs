@@ -656,22 +656,41 @@ async fn batch_boundary(ctx: &mut Ctx<'_>) -> Result<(), String> {
     Ok(())
 }
 
+/// The scenario is about a batch cut off mid-way: one that finished before
+/// the disconnect tested nothing, so the run fails (`harness.driver`).
+fn cancelled(phase: &str, routes: usize, ms: u64, finished: bool) -> Result<(), String> {
+    if finished {
+        Err(format!(
+            "reconnect: the {phase} batch of {routes} routes finished within {ms} ms, \
+             so the disconnect cut nothing off; use a larger --routes"
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 async fn reconnect(ctx: &mut Ctx<'_>) -> Result<(), String> {
     let (n4, n6) = sizes(ctx, 20_000);
     let mut reqs: Vec<Req> = (0..n4)
         .map(|i| Req::Announce(large(Family::Ipv4, i), attrs(i, 0)))
         .collect();
     reqs.extend((0..n6).map(|i| Req::Announce(large(Family::Ipv6, i), attrs(i, 0))));
-    ctx.driver
+    let n = reqs.len();
+    let finished = ctx
+        .driver
         .apply_disconnecting("announce", reqs, Duration::from_millis(30))
         .await?;
+    cancelled("announce", n, 30, finished)?;
     let mut wd: Vec<Req> = (0..n4 / 4)
         .map(|i| Req::Withdraw(large(Family::Ipv4, i * 3)))
         .collect();
     wd.extend((0..n6 / 4).map(|i| Req::Withdraw(large(Family::Ipv6, i * 3))));
-    ctx.driver
+    let n = wd.len();
+    let finished = ctx
+        .driver
         .apply_disconnecting("withdraw", wd, Duration::from_millis(5))
         .await?;
+    cancelled("withdraw", n, 5, finished)?;
     for k in 0..3u16 {
         for f in Family::ALL {
             ctx.step(
