@@ -1499,6 +1499,7 @@ pub fn dynamic_peer(address: &str, remote_as: u32) -> AddPeerParams {
         md5_password: None,
         originated_next_hop_v4: Default::default(),
         originated_next_hop_v6: Default::default(),
+        advertisement_interval: None,
     }
 }
 

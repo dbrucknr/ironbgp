@@ -125,8 +125,9 @@ struct JudgeArgs {
     #[arg(long, env = "IRONBGP_LAB_OUT")]
     out: Option<PathBuf>,
     /// Seconds from a request to its UPDATE on the wire. A correctness
-    /// bound, not a performance target: above ironbgpd's eBGP MRAI worst
-    /// case (~45 s, #512), on a machine that is not quiet.
+    /// bound, not a performance target: above a 30 s
+    /// `advertisement_interval` (ironbgpd has none by default, ADR-091), on
+    /// a machine that is not quiet.
     #[arg(long, default_value_t = 60.0)]
     latency_limit: f64,
     /// Seconds from a withdrawal to its UPDATE on the wire, and the most a
