@@ -232,6 +232,10 @@ pub(crate) enum Mutant {
     /// Originated routes are not interned (ADR-025): each keeps its own
     /// attribute set (counted-cost).
     OriginationNotInterned,
+    /// An export re-evaluation pass (a policy or VRP change) owes nothing for
+    /// a prefix it withdraws from the Adj-RIB-Out: the withdrawal is never
+    /// sent, so the peer keeps a route the new policy refuses.
+    ReevaluationDropsWithdrawals,
 }
 
 thread_local! {
