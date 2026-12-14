@@ -548,7 +548,7 @@ impl DaemonState {
                 .iter()
                 .map(|&nlri| {
                     let propagate = |adj: &mut AdjRibOut<Ipv4Addr>| {
-                        propagate_prefix(
+                        propagate_prefix_replacing(
                             nlri,
                             loc_rib,
                             adj,
@@ -565,7 +565,7 @@ impl DaemonState {
                     };
                     match mrai.as_deref_mut() {
                         Some(mrai) => mrai.gate(peer_ip, nlri, now, adj_rib_out, propagate),
-                        None => propagate(adj_rib_out),
+                        None => propagate(adj_rib_out).0,
                     }
                 })
                 .collect();
@@ -672,7 +672,7 @@ impl DaemonState {
                 .iter()
                 .map(|&nlri| {
                     let propagate = |adj: &mut AdjRibOut<Ipv6Addr>| {
-                        propagate_prefix_v6(
+                        propagate_prefix_v6_replacing(
                             nlri,
                             loc_rib_v6,
                             adj,
@@ -689,7 +689,7 @@ impl DaemonState {
                     };
                     match mrai.as_deref_mut() {
                         Some(mrai) => mrai.gate(peer_ip, nlri, now, adj_rib_out_v6, propagate),
-                        None => propagate(adj_rib_out_v6),
+                        None => propagate(adj_rib_out_v6).0,
                     }
                 })
                 .collect();
@@ -855,44 +855,54 @@ impl<A: IpAddress> MraiTracker<A> {
     ///
     /// A withdrawal is passed through immediately and cancels any pending
     /// announcement for the destination.
+    ///
+    /// `propagate` returns its decision and, for an announcement, the route it
+    /// replaced in the Adj-RIB-Out (`None` if there was none): that is what
+    /// the peer has, and what a held announcement puts back. So the gate
+    /// reads nothing of the Adj-RIB-Out, and looks the destination up in the
+    /// stamps once, only for an announcement or a withdrawal: a decision
+    /// that changes nothing costs it nothing. Before, it read the stamp and,
+    /// inside the interval, a copy of the Adj-RIB-Out's route for every
+    /// destination ahead of the diff, whatever the diff decided (#509).
     pub(crate) fn gate<D: OutboundDecision>(
         &mut self,
         peer: IpAddr,
         nlri: Nlri<A>,
         now: Instant,
         adj_rib_out: &mut AdjRibOut<A>,
-        propagate: impl FnOnce(&mut AdjRibOut<A>) -> D,
+        propagate: impl FnOnce(&mut AdjRibOut<A>) -> (D, Option<Route<A>>),
     ) -> D {
-        // Only a destination inside its interval can be held back, so only
-        // it needs a snapshot of what the peer currently holds.
-        let sent = self
-            .in_window(peer, &nlri, now)
-            .then(|| adj_rib_out.get(&nlri));
-        let decision = propagate(adj_rib_out);
+        #[cfg(test)]
+        if super::mutants::active(super::mutants::Mutant::MraiReadsFirst) {
+            return self.gate_reading_first(peer, nlri, now, adj_rib_out, propagate);
+        }
+        let (decision, replaced) = propagate(adj_rib_out);
         match decision.kind() {
             DecisionKind::Announce => {
-                if let Some(sent) = sent {
-                    match sent {
-                        // eBGP Adj-RIB-Out: `insert` always accepts, and its
-                        // confed-segment strip is idempotent on a stored route.
-                        Some(route) => {
-                            let _ = adj_rib_out.insert(route);
-                        }
-                        None => {
-                            let _ = adj_rib_out.withdraw(&nlri);
-                        }
+                gate_costs::probe();
+                let stamps = self.last_sent.entry(peer).or_default();
+                match stamps.get_mut(&nlri) {
+                    Some(sent) if now.saturating_duration_since(*sent) < MRAI => {
+                        restore(adj_rib_out, nlri, replaced);
+                        self.pending.entry(peer).or_default().insert(nlri);
+                        D::NO_CHANGE
                     }
-                    self.pending.entry(peer).or_default().insert(nlri);
-                    D::NO_CHANGE
-                } else {
-                    self.last_sent.entry(peer).or_default().insert(nlri, now);
-                    self.cancel_pending(peer, &nlri);
-                    decision
+                    Some(sent) => {
+                        *sent = now;
+                        self.cancel_pending(peer, &nlri);
+                        decision
+                    }
+                    None => {
+                        stamps.insert(nlri, now);
+                        self.cancel_pending(peer, &nlri);
+                        decision
+                    }
                 }
             }
             DecisionKind::Withdraw => {
                 self.cancel_pending(peer, &nlri);
                 if let Some(m) = self.last_sent.get_mut(&peer) {
+                    gate_costs::probe();
                     m.remove(&nlri);
                 }
                 decision
@@ -901,12 +911,52 @@ impl<A: IpAddress> MraiTracker<A> {
         }
     }
 
-    /// `true` if `nlri` was announced to `peer` less than [`MRAI`] ago.
-    fn in_window(&self, peer: IpAddr, nlri: &Nlri<A>, now: Instant) -> bool {
-        self.last_sent
+    /// The gate as it was before #509, for the negative control of its
+    /// counted-cost test: the stamp and a copy of the Adj-RIB-Out's route
+    /// read ahead of every diff.
+    #[cfg(test)]
+    fn gate_reading_first<D: OutboundDecision>(
+        &mut self,
+        peer: IpAddr,
+        nlri: Nlri<A>,
+        now: Instant,
+        adj_rib_out: &mut AdjRibOut<A>,
+        propagate: impl FnOnce(&mut AdjRibOut<A>) -> (D, Option<Route<A>>),
+    ) -> D {
+        gate_costs::probe();
+        let in_window = self
+            .last_sent
             .get(&peer)
-            .and_then(|m| m.get(nlri))
-            .is_some_and(|t| now.saturating_duration_since(*t) < MRAI)
+            .and_then(|m| m.get(&nlri))
+            .is_some_and(|t| now.saturating_duration_since(*t) < MRAI);
+        let sent = in_window.then(|| {
+            gate_costs::read();
+            adj_rib_out.get(&nlri)
+        });
+        let (decision, _) = propagate(adj_rib_out);
+        match decision.kind() {
+            DecisionKind::Announce => {
+                if let Some(sent) = sent {
+                    restore(adj_rib_out, nlri, sent);
+                    self.pending.entry(peer).or_default().insert(nlri);
+                    D::NO_CHANGE
+                } else {
+                    gate_costs::probe();
+                    self.last_sent.entry(peer).or_default().insert(nlri, now);
+                    self.cancel_pending(peer, &nlri);
+                    decision
+                }
+            }
+            DecisionKind::Withdraw => {
+                self.cancel_pending(peer, &nlri);
+                if let Some(m) = self.last_sent.get_mut(&peer) {
+                    gate_costs::probe();
+                    m.remove(&nlri);
+                }
+                decision
+            }
+            DecisionKind::NoChange => decision,
+        }
     }
 
     /// Whether an announcement of `nlri` to `peer` is held back, waiting for
@@ -916,7 +966,9 @@ impl<A: IpAddress> MraiTracker<A> {
     }
 
     fn cancel_pending(&mut self, peer: IpAddr, nlri: &Nlri<A>) {
-        if let Some(p) = self.pending.get_mut(&peer) {
+        if let Some(p) = self.pending.get_mut(&peer)
+            && !p.is_empty()
+        {
             p.remove(nlri);
         }
     }
@@ -988,6 +1040,48 @@ impl<A: IpAddress> MraiTracker<A> {
                 *t = at;
             }
         }
+    }
+}
+
+/// Puts back what the peer has for `nlri`, `sent`, after the gate held an
+/// announcement that replaced it.
+fn restore<A: IpAddress>(adj_rib_out: &mut AdjRibOut<A>, nlri: Nlri<A>, sent: Option<Route<A>>) {
+    match sent {
+        // eBGP Adj-RIB-Out: `insert` always accepts, and its confed-segment
+        // strip is idempotent on a stored route.
+        Some(route) => {
+            let _ = adj_rib_out.insert(route);
+        }
+        None => {
+            let _ = adj_rib_out.withdraw(&nlri);
+        }
+    }
+}
+
+/// What the MRAI gate costs, counted on this thread for the counted-cost test
+/// (`mrai_gate_cost_tests`): lookups of a destination in a peer's stamps,
+/// and copies of a route read out of the Adj-RIB-Out. Nothing outside test
+/// builds.
+pub(crate) mod gate_costs {
+    #[cfg(test)]
+    thread_local! {
+        static COUNTS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    }
+
+    pub(super) fn probe() {
+        #[cfg(test)]
+        COUNTS.with(|c| c.set((c.get().0 + 1, c.get().1)));
+    }
+
+    #[cfg(test)]
+    pub(super) fn read() {
+        COUNTS.with(|c| c.set((c.get().0, c.get().1 + 1)));
+    }
+
+    /// The `(stamp lookups, Adj-RIB-Out reads)` since the last call.
+    #[cfg(test)]
+    pub(crate) fn take() -> (usize, usize) {
+        COUNTS.with(|c| c.replace((0, 0)))
     }
 }
 

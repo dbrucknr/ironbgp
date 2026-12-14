@@ -232,6 +232,10 @@ pub(crate) enum Mutant {
     /// Originated routes are not interned (ADR-025): each keeps its own
     /// attribute set (counted-cost).
     OriginationNotInterned,
+    /// The MRAI gate looks the destination up in its stamps, and inside the
+    /// interval copies the Adj-RIB-Out's route, ahead of every diff, as
+    /// before #509, instead of once and only for a change.
+    MraiReadsFirst,
 }
 
 thread_local! {
