@@ -17,7 +17,12 @@ use std::net::IpAddr;
 use ironbgp_session::transport::SessionCommand;
 use tokio::sync::{RwLock, mpsc};
 
-use super::{DaemonState, event_loop::StopSenders, startup_gate::ReplayOutcome};
+use ironbgp_session::message::Capability;
+
+use super::{
+    DaemonState, capabilities::SpawnConfig, capabilities::peer_session, event_loop::StopSenders,
+    startup_gate::ReplayOutcome,
+};
 
 impl DaemonState {
     /// The peers whose held sessions are to be started: every configured one
@@ -48,11 +53,72 @@ impl DaemonState {
 
 type Held = (IpAddr, mpsc::Sender<SessionCommand>);
 
+impl DaemonState {
+    /// The capabilities of the first OPEN of each of `held`, for sessions the
+    /// controller's replay released, where they differ from what the sessions
+    /// were spawned with: `forwarding_state_after_crash = "replay"`, whose F
+    /// bit depends on how the hold ended (ADR-073's amendment). A session was
+    /// spawned while the gate held, so with F as if the replay never came;
+    /// one spawned since the release already has these.
+    fn first_open_after_replay(
+        &self,
+        held: Vec<Held>,
+        cfg: &SpawnConfig,
+    ) -> Vec<(
+        IpAddr,
+        mpsc::Sender<SessionCommand>,
+        Option<Vec<Capability>>,
+    )> {
+        let differs = cfg.first_open_forwarding.replayed != cfg.first_open_forwarding.otherwise;
+        held.into_iter()
+            .map(|(peer, session)| {
+                let caps = differs
+                    .then(|| self.session_peers.get(&peer))
+                    .flatten()
+                    .map(|peer_cfg| {
+                        peer_session(
+                            peer_cfg,
+                            cfg,
+                            self.established_peers.history(peer),
+                            self.startup_gate.replay(),
+                        )
+                        .0
+                        .capabilities
+                    });
+                (peer, session, caps)
+            })
+            .collect()
+    }
+}
+
 async fn start(sessions: Vec<Held>) {
-    for (peer, session) in sessions {
+    start_with(sessions.into_iter().map(|(p, s)| (p, s, None)).collect()).await;
+}
+
+/// Starts each session, first giving it the capabilities of its first OPEN
+/// where they are given: on the same channel, so the session has them before
+/// it acts on `Start`.
+async fn start_with(
+    sessions: Vec<(
+        IpAddr,
+        mpsc::Sender<SessionCommand>,
+        Option<Vec<Capability>>,
+    )>,
+) {
+    for (peer, session, caps) in sessions {
+        #[cfg(test)]
+        let caps = if super::mutants::active(super::mutants::Mutant::ReplayClaimNotGiven) {
+            None
+        } else {
+            caps
+        };
         // A closed channel means the session task has died; its `Retired`
         // clears the peer.
-        if session.send(SessionCommand::Start).await.is_err() {
+        let given = match caps {
+            Some(caps) => session.send(SessionCommand::SetCapabilities(caps)).await,
+            None => Ok(()),
+        };
+        if given.is_err() || session.send(SessionCommand::Start).await.is_err() {
             tracing::warn!(%peer, "held BGP session is gone; not started");
         }
     }
@@ -98,6 +164,7 @@ pub(super) async fn begin_holding(state: &RwLock<DaemonState>) -> Option<tokio::
 pub(super) async fn complete_replay(
     state: &RwLock<DaemonState>,
     stop_senders: &StopSenders,
+    cfg: &SpawnConfig,
 ) -> ReplayOutcome {
     let (outcome, sessions) = {
         let mut s = crate::lock_timing::write_timed(state, "replay_complete").await;
@@ -119,7 +186,8 @@ pub(super) async fn complete_replay(
         }
         let sessions = if outcome == ReplayOutcome::Released {
             tracing::info!("replay complete: starting BGP sessions");
-            s.on_startup_gate_opened(stop_senders)
+            let held = s.on_startup_gate_opened(stop_senders);
+            s.first_open_after_replay(held, cfg)
         } else {
             if withheld {
                 tracing::info!(
@@ -132,14 +200,18 @@ pub(super) async fn complete_replay(
         };
         (outcome, sessions)
     };
-    start(sessions).await;
+    start_with(sessions).await;
     outcome
 }
 
 /// The replay timeout passed: starts the sessions with whatever has been
 /// replayed. End-of-RIB still waits for `CompleteReplay` (ADR-062): the
 /// timeout is an alert, not the controller's word that the table is complete.
-pub(super) async fn expire_replay_timeout(state: &RwLock<DaemonState>, stop_senders: &StopSenders) {
+pub(super) async fn expire_replay_timeout(
+    state: &RwLock<DaemonState>,
+    stop_senders: &StopSenders,
+    cfg: &SpawnConfig,
+) {
     let sessions = {
         let mut s = crate::lock_timing::write_timed(state, "replay_timeout").await;
         if !s.startup_gate.expire() {
@@ -154,6 +226,13 @@ pub(super) async fn expire_replay_timeout(state: &RwLock<DaemonState>, stop_send
             "replay timeout passed without CompleteReplay: starting BGP sessions with the \
              routes originated so far; End-of-RIB is withheld until CompleteReplay"
         );
+        if cfg.first_open_forwarding.replayed != cfg.first_open_forwarding.otherwise {
+            tracing::warn!(
+                "forwarding_state_after_crash = \"replay\": the replay did not complete before \
+                 the sessions start, so their first OPENs clear the Forwarding State bit, and \
+                 peers remove the routes they kept from the previous process"
+            );
+        }
         s.on_startup_gate_opened(stop_senders)
     };
     start(sessions).await;

@@ -232,6 +232,9 @@ mod retire_on_establish_tests;
 // Issue #237: sessions held until the controller has replayed.
 #[cfg(test)]
 mod replay_tests;
+// Issue #569: F = 1 after a crash by configuration, given at the replay.
+#[cfg(test)]
+mod replay_forwarding_tests;
 // Issue #501: a store this start did not believe is confirmed once every
 // peer has been told F = 0.
 #[cfg(test)]

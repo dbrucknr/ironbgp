@@ -472,6 +472,18 @@ pub enum SessionCommand {
     /// session end, as when RFC 4724 §4.2 replaces it with an incoming
     /// connection. Send it before [`Self::Start`].
     SetReconnectCapabilities(Vec<crate::message::Capability>),
+    /// Replace [`SessionConfig::capabilities`], the set sent in every OPEN
+    /// until the session has first been Established, for a caller that
+    /// decides it only after spawning the session, such as the Forwarding
+    /// State bit of a session held until its routes are complete (RFC 4724
+    /// §3, §4.1). Send it before [`Self::Start`].
+    ///
+    /// Applied only while the session is Idle and has never been
+    /// Established: an OPEN already sent, and what it negotiates, never
+    /// change, and once Established the set given with
+    /// [`Self::SetReconnectCapabilities`] applies. Ignored otherwise, with a
+    /// warning.
+    SetCapabilities(Vec<crate::message::Capability>),
     /// Stop as [`Self::Stop`] does, then end the session task for good, however
     /// many command senders are still alive. For a caller that is discarding
     /// the session, such as on removing the peer.
@@ -1467,6 +1479,16 @@ impl<T: BgpTransport> Session<T> {
             }
             Some(SessionCommand::SetReconnectCapabilities(caps)) => {
                 self.fsm.set_reconnect_capabilities(caps);
+                None
+            }
+            Some(SessionCommand::SetCapabilities(caps)) => {
+                if !self.fsm.set_first_capabilities(caps) {
+                    tracing::warn!(
+                        state = ?self.fsm.state(),
+                        "capabilities for the first OPEN given after the session started; \
+                         ignored"
+                    );
+                }
                 None
             }
         }

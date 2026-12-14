@@ -718,17 +718,24 @@ fn forwarding_state_after_restart_alone_is_refused_for_every_reason() {
     }
 }
 
-/// ADR-073: `forwarding_state_after_crash` claims the same thing as
-/// `forwarding_state_after_restart` (RFC 4724 §3), after any restart, so it
-/// needs every condition that one does, each refused on its own.
+/// ADR-073 and its amendment: `forwarding_state_after_crash` claims the
+/// same thing as `forwarding_state_after_restart` (RFC 4724 §3), after any
+/// restart, so in either mode it needs every condition that one does, each
+/// refused on its own.
 #[test]
 fn forwarding_state_after_crash_needs_every_condition_the_planned_setting_does() {
+    for mode in ["true", "\"store\"", "\"replay\""] {
+        crash_setting_needs_every_condition(mode);
+    }
+    assert!(errors("forwarding_state_after_crash = false", &[""]).is_empty());
+}
+
+fn crash_setting_needs_every_condition(mode: &str) {
     let honest = HONEST_F_BIT.replace(
         "forwarding_state_after_restart = true",
-        "forwarding_state_after_crash = true",
+        &format!("forwarding_state_after_crash = {mode}"),
     );
-    assert!(errors(&honest, &[""]).is_empty());
-    assert!(errors("forwarding_state_after_crash = false", &[""]).is_empty());
+    assert!(errors(&honest, &[""]).is_empty(), "{mode}");
     for (from, to, needle) in [
         (
             "graceful_restart_time = 300",
@@ -760,11 +767,51 @@ fn forwarding_state_after_crash_needs_every_condition_the_planned_setting_does()
         assert_one_error(&cfg, &[""], needle);
         assert!(
             errors(&cfg, &[""])[0].contains("forwarding_state_after_crash"),
-            "{to}: the error names the setting that needs it"
+            "{mode}, {to}: the error names the setting that needs it"
         );
     }
-    let found = errors("forwarding_state_after_crash = true", &[""]);
-    assert_eq!(found.len(), 4, "{found:?}");
+    let found = errors(&format!("forwarding_state_after_crash = {mode}"), &[""]);
+    assert_eq!(found.len(), 4, "{mode}: {found:?}");
+}
+
+/// ADR-073's amendment, option 2: F = 1 after a crash by configuration
+/// "applies only with `replay_timeout > 0`", because its basis is that
+/// End-of-RIB waits for `CompleteReplay` (ADR-062), and with
+/// `replay_timeout = 0` nothing waits for the controller (ADR-062 decision
+/// 5). The configuration is refused at load, naming the setting and the
+/// missing condition.
+///
+/// Negative control: `Mutant::ReplayTimeoutUnchecked` (the check skipped)
+/// makes this fail; see the test below.
+#[test]
+fn replay_mode_is_refused_without_a_replay_hold() {
+    let cfg = HONEST_F_BIT
+        .replace(
+            "forwarding_state_after_restart = true",
+            "forwarding_state_after_crash = \"replay\"",
+        )
+        .replace("replay_timeout = 60", "replay_timeout = 0");
+    let found = errors(&cfg, &[""]);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        found[0].contains("forwarding_state_after_crash")
+            && found[0].contains("replay_timeout > 0"),
+        "{found:?}"
+    );
+    // Unset is 0.
+    let unset = cfg.replace("replay_timeout = 0", "");
+    assert_eq!(errors(&unset, &[""]), found);
+}
+
+#[test]
+fn negative_control_an_unchecked_replay_timeout_lets_replay_mode_through() {
+    let _mutant =
+        crate::daemon::mutants::activate(crate::daemon::mutants::Mutant::ReplayTimeoutUnchecked);
+    let outcome = std::panic::catch_unwind(replay_mode_is_refused_without_a_replay_hold);
+    assert!(
+        outcome.is_err(),
+        "the check must catch the skipped validation"
+    );
 }
 
 /// Both settings on: each names its own missing conditions.

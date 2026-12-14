@@ -201,15 +201,20 @@ fn spawn_cfg(gr_time: u16, configured_restarting: bool, age: std::time::Duration
         configured_restarting,
         confederation_id: None,
         startup_instant: std::time::Instant::now().checked_sub(age).unwrap(),
-        first_open_forwarding: ForwardingState::NotPreserved,
+        first_open_forwarding: ForwardingState::NotPreserved.into(),
         md5_enforcement: Md5Enforcement::Required,
     }
 }
 
 /// The first OPEN of a session with a peer never established before.
 fn first_caps(cfg: &SpawnConfig, role: Option<Role>) -> Vec<Capability> {
-    cfg.capabilities(role, 65001, SessionHistory::NeverEstablished)
-        .open
+    cfg.capabilities(
+        role,
+        65001,
+        SessionHistory::NeverEstablished,
+        crate::daemon::gr_local::Replay::NotCompletedBeforeSessions,
+    )
+    .open
 }
 
 /// RFC 4724 §4.2: for a peer this process has had a session with, the R bit
@@ -218,7 +223,12 @@ fn first_caps(cfg: &SpawnConfig, role: Option<Role>) -> Vec<Capability> {
 #[test]
 fn spawn_config_for_a_previously_established_peer() {
     let cfg = spawn_cfg(120, true, std::time::Duration::from_secs(10));
-    let caps = cfg.capabilities(None, 65001, SessionHistory::EstablishedSinceStart);
+    let caps = cfg.capabilities(
+        None,
+        65001,
+        SessionHistory::EstablishedSinceStart,
+        crate::daemon::gr_local::Replay::NotCompletedBeforeSessions,
+    );
     for set in [&caps.open, &caps.reconnect] {
         let (flags, _, families) = find_gr(set).expect("GracefulRestart must be present");
         assert_eq!(flags & 0x08, 0, "R bit");
@@ -283,7 +293,7 @@ fn spawn_config_capabilities_includes_role_when_configured() {
 /// The Graceful Restart capability of the first OPEN, on the wire.
 fn first_open_gr_bytes(first_open_forwarding: ForwardingState) -> Vec<u8> {
     let mut cfg = spawn_cfg(300, false, std::time::Duration::from_secs(0));
-    cfg.first_open_forwarding = first_open_forwarding;
+    cfg.first_open_forwarding = first_open_forwarding.into();
     let open = BgpMessage::Open(OpenMessage {
         version: 4,
         my_as: 65001,
@@ -331,8 +341,13 @@ fn spawn_config_first_open_forwarding_reaches_the_first_open_only() {
         (ForwardingState::NotPreserved, false),
     ] {
         let mut cfg = spawn_cfg(120, false, std::time::Duration::from_secs(0));
-        cfg.first_open_forwarding = first_open_forwarding;
-        let caps = cfg.capabilities(None, 65001, SessionHistory::NeverEstablished);
+        cfg.first_open_forwarding = first_open_forwarding.into();
+        let caps = cfg.capabilities(
+            None,
+            65001,
+            SessionHistory::NeverEstablished,
+            crate::daemon::gr_local::Replay::NotCompletedBeforeSessions,
+        );
         let (flags, _, families) = find_gr(&caps.open).expect("GracefulRestart must be present");
         assert_eq!(flags & 0x08, 0, "R bit, {first_open_forwarding:?}");
         assert!(
