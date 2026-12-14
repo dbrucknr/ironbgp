@@ -56,6 +56,19 @@ pub type Tables = (
 );
 
 impl Router {
+    /// XR's answer to `cmd`, whatever it says: a sampled prefix XR does not
+    /// hold is answered with a `% ...` line, which is an observation here,
+    /// not a refused command.
+    async fn show(&self, cmd: &str) -> Result<String, String> {
+        Ok(docker_exec(
+            &self.container,
+            &["/pkg/bin/xr_cli", cmd],
+            Duration::from_secs(900),
+        )
+        .await?
+        .stdout)
+    }
+
     async fn cli(&self, cmd: &str) -> Result<String, String> {
         let args: Vec<&str> = match self.kind {
             Kind::Frr => vec!["vtysh", "-c", cmd],
@@ -372,9 +385,9 @@ impl Router {
         let picked = spread(accepted, samples);
         let mut text = String::new();
         for p in &picked {
-            let bgp = self.cli(&format!("show bgp {afi} unicast {p}")).await?;
-            let route = self.cli(&format!("show route {afi} {p}")).await?;
-            let cef = self.cli(&format!("show cef {afi} {p}")).await?;
+            let bgp = self.show(&format!("show bgp {afi} unicast {p}")).await?;
+            let route = self.show(&format!("show route {afi} {p}")).await?;
+            let cef = self.show(&format!("show cef {afi} {p}")).await?;
             let _ = writeln!(
                 text,
                 "=== {p}\n--- show bgp\n{bgp}\n--- show route\n{route}\n--- show cef\n{cef}"
