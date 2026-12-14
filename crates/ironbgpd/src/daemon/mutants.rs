@@ -236,6 +236,10 @@ pub(crate) enum Mutant {
     /// as before #509: eight series looked up, and the peer's address
     /// formatted, each time.
     OutboundGaugesByName,
+    /// An export re-evaluation pass (a policy or VRP change) owes nothing for
+    /// a prefix it withdraws from the Adj-RIB-Out: the withdrawal is never
+    /// sent, so the peer keeps a route the new policy refuses.
+    ReevaluationDropsWithdrawals,
 }
 
 thread_local! {
