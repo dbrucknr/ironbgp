@@ -1,0 +1,681 @@
+[
+ {
+  "_source": {
+   "layers": {
+    "frame": {
+     "frame.time_epoch": "2026-12-14T14:54:43.262690000Z"
+    },
+    "ip": {
+     "ip.src": "198.51.100.2"
+    },
+    "tcp": {
+     "tcp.stream": "0"
+    },
+    "bgp": {
+     "bgp.length": "57",
+     "bgp.type": "1",
+     "bgp.open.version": "4",
+     "bgp.open.myas": "64496",
+     "bgp.open.holdtime": "90",
+     "bgp.open.identifier": "198.51.100.2",
+     "bgp.open.opt.len": "28",
+     "bgp.open.opt": {
+      "bgp.open.opt.param": {
+       "bgp.open.opt.param.type": "2",
+       "bgp.open.opt.param.len": "26",
+       "bgp.cap": [
+        {
+         "bgp.cap.type": "1",
+         "bgp.cap.length": "4",
+         "bgp.cap.mp.afi": "1",
+         "bgp.cap.reserved": "00",
+         "bgp.cap.mp.safi": "1"
+        },
+        {
+         "bgp.cap.type": "1",
+         "bgp.cap.length": "4",
+         "bgp.cap.mp.afi": "2",
+         "bgp.cap.reserved": "00",
+         "bgp.cap.mp.safi": "1"
+        },
+        {
+         "bgp.cap.type": "2",
+         "bgp.cap.length": "0"
+        },
+        {
+         "bgp.cap.type": "65",
+         "bgp.cap.length": "4",
+         "bgp.cap.4as": "64496"
+        },
+        {
+         "bgp.cap.type": "6",
+         "bgp.cap.length": "0"
+        },
+        {
+         "bgp.cap.type": "64",
+         "bgp.cap.length": "2",
+         "bgp.cap.length_tree": {
+          "_ws.expert": {
+           "bgp.cap.gr.helper_mode_only": "",
+           "_ws.expert.message": "Graceful Restart Capability supported in Helper mode only",
+           "_ws.expert.severity": "2097152",
+           "_ws.expert.group": "67108864"
+          }
+         },
+         "bgp.cap.gr.timers": "0x0000",
+         "bgp.cap.gr.timers_tree": {
+          "bgp.cap.gr.timers.restart_flag": "0",
+          "bgp.cap.gr.timers.notification_flag": "0",
+          "bgp.cap.gr.timers.restart_time": "0"
+         }
+        }
+       ]
+      }
+     }
+    }
+   }
+  }
+ },
+ {
+  "_source": {
+   "layers": {
+    "frame": {
+     "frame.time_epoch": "2026-12-14T14:54:46.329229000Z"
+    },
+    "ip": {
+     "ip.src": "198.51.100.1"
+    },
+    "tcp": {
+     "tcp.stream": "1"
+    },
+    "bgp": {
+     "bgp.length": "127",
+     "bgp.type": "1",
+     "bgp.open.version": "4",
+     "bgp.open.myas": "64497",
+     "bgp.open.holdtime": "180",
+     "bgp.open.identifier": "198.51.100.1",
+     "bgp.open.opt.len": "98",
+     "bgp.open.opt": {
+      "bgp.open.opt.param": [
+       {
+        "bgp.open.opt.param.type": "2",
+        "bgp.open.opt.param.len": "6",
+        "bgp.cap": {
+         "bgp.cap.type": "1",
+         "bgp.cap.length": "4",
+         "bgp.cap.mp.afi": "1",
+         "bgp.cap.reserved": "00",
+         "bgp.cap.mp.safi": "1"
+        }
+       },
+       {
+        "bgp.open.opt.param.type": "2",
+        "bgp.open.opt.param.len": "6",
+        "bgp.cap": {
+         "bgp.cap.type": "1",
+         "bgp.cap.length": "4",
+         "bgp.cap.mp.afi": "2",
+         "bgp.cap.reserved": "00",
+         "bgp.cap.mp.safi": "1"
+        }
+       },
+       {
+        "bgp.open.opt.param.type": "2",
+        "bgp.open.opt.param.len": "2",
+        "bgp.cap": {
+         "bgp.cap.type": "2",
+         "bgp.cap.length": "0"
+        }
+       },
+       {
+        "bgp.open.opt.param.type": "2",
+        "bgp.open.opt.param.len": "2",
+        "bgp.cap": {
+         "bgp.cap.type": "70",
+         "bgp.cap.length": "0"
+        }
+       },
+       {
+        "bgp.open.opt.param.type": "2",
+        "bgp.open.opt.param.len": "6",
+        "bgp.cap": {
+         "bgp.cap.type": "65",
+         "bgp.cap.length": "4",
+         "bgp.cap.4as": "64497"
+        }
+       },
+       {
+        "bgp.open.opt.param.type": "2",
+        "bgp.open.opt.param.len": "2",
+        "bgp.cap": {
+         "bgp.cap.type": "6",
+         "bgp.cap.length": "0"
+        }
+       },
+       {
+        "bgp.open.opt.param.type": "2",
+        "bgp.open.opt.param.len": "10",
+        "bgp.cap": {
+         "bgp.cap.type": "69",
+         "bgp.cap.length": "8",
+         "bgp.cap.ap.afi": [
+          "1",
+          "2"
+         ],
+         "bgp.cap.ap.safi": [
+          "1",
+          "1"
+         ],
+         "bgp.cap.ap.sendreceive": [
+          "1",
+          "1"
+         ]
+        }
+       },
+       {
+        "bgp.open.opt.param.type": "2",
+        "bgp.open.opt.param.len": "12",
+        "bgp.cap": {
+         "bgp.cap.type": "76",
+         "bgp.cap.length": "10",
+         "bgp.cap.unknown": "00:01:01:00:00:00:02:01:00:00"
+        }
+       },
+       {
+        "bgp.open.opt.param.type": "2",
+        "bgp.open.opt.param.len": "10",
+        "bgp.cap": {
+         "bgp.cap.type": "73",
+         "bgp.cap.length": "8",
+         "bgp.cap.orf.fqdn.hostname.len": "6",
+         "bgp.cap.orf.fqdn.hostname": "router",
+         "bgp.cap.orf.fqdn.domain_name.len": "0",
+         "bgp.cap.orf.fqdn.domain_name": ""
+        }
+       },
+       {
+        "bgp.open.opt.param.type": "2",
+        "bgp.open.opt.param.len": "4",
+        "bgp.cap": {
+         "bgp.cap.type": "64",
+         "bgp.cap.length": "2",
+         "bgp.cap.length_tree": {
+          "_ws.expert": {
+           "bgp.cap.gr.helper_mode_only": "",
+           "_ws.expert.message": "Graceful Restart Capability supported in Helper mode only",
+           "_ws.expert.severity": "2097152",
+           "_ws.expert.group": "67108864"
+          }
+         },
+         "bgp.cap.gr.timers": "0xc078",
+         "bgp.cap.gr.timers_tree": {
+          "bgp.cap.gr.timers.restart_flag": "1",
+          "bgp.cap.gr.timers.notification_flag": "1",
+          "bgp.cap.gr.timers.restart_time": "120"
+         }
+        }
+       },
+       {
+        "bgp.open.opt.param.type": "2",
+        "bgp.open.opt.param.len": "16",
+        "bgp.cap": {
+         "bgp.cap.type": "71",
+         "bgp.cap.length": "14",
+         "bgp.cap.unknown": "00:01:01:80:00:00:00:00:02:01:80:00:00:00"
+        }
+       }
+      ]
+     }
+    }
+   }
+  }
+ },
+ {
+  "_source": {
+   "layers": {
+    "frame": {
+     "frame.time_epoch": "2026-12-14T14:54:46.329411000Z"
+    },
+    "ip": {
+     "ip.src": "198.51.100.2"
+    },
+    "tcp": {
+     "tcp.stream": "1"
+    },
+    "bgp": {
+     "bgp.length": "57",
+     "bgp.type": "1",
+     "bgp.open.version": "4",
+     "bgp.open.myas": "64496",
+     "bgp.open.holdtime": "90",
+     "bgp.open.identifier": "198.51.100.2",
+     "bgp.open.opt.len": "28",
+     "bgp.open.opt": {
+      "bgp.open.opt.param": {
+       "bgp.open.opt.param.type": "2",
+       "bgp.open.opt.param.len": "26",
+       "bgp.cap": [
+        {
+         "bgp.cap.type": "1",
+         "bgp.cap.length": "4",
+         "bgp.cap.mp.afi": "1",
+         "bgp.cap.reserved": "00",
+         "bgp.cap.mp.safi": "1"
+        },
+        {
+         "bgp.cap.type": "1",
+         "bgp.cap.length": "4",
+         "bgp.cap.mp.afi": "2",
+         "bgp.cap.reserved": "00",
+         "bgp.cap.mp.safi": "1"
+        },
+        {
+         "bgp.cap.type": "2",
+         "bgp.cap.length": "0"
+        },
+        {
+         "bgp.cap.type": "65",
+         "bgp.cap.length": "4",
+         "bgp.cap.4as": "64496"
+        },
+        {
+         "bgp.cap.type": "6",
+         "bgp.cap.length": "0"
+        },
+        {
+         "bgp.cap.type": "64",
+         "bgp.cap.length": "2",
+         "bgp.cap.length_tree": {
+          "_ws.expert": {
+           "bgp.cap.gr.helper_mode_only": "",
+           "_ws.expert.message": "Graceful Restart Capability supported in Helper mode only",
+           "_ws.expert.severity": "2097152",
+           "_ws.expert.group": "67108864"
+          }
+         },
+         "bgp.cap.gr.timers": "0x0000",
+         "bgp.cap.gr.timers_tree": {
+          "bgp.cap.gr.timers.restart_flag": "0",
+          "bgp.cap.gr.timers.notification_flag": "0",
+          "bgp.cap.gr.timers.restart_time": "0"
+         }
+        }
+       ]
+      }
+     }
+    }
+   }
+  }
+ },
+ {
+  "_source": {
+   "layers": {
+    "frame": {
+     "frame.time_epoch": "2026-12-14T14:54:46.330130000Z"
+    },
+    "ip": {
+     "ip.src": "198.51.100.2"
+    },
+    "tcp": {
+     "tcp.stream": "1"
+    },
+    "bgp": [
+     {
+      "bgp.length": "23",
+      "bgp.type": "2",
+      "bgp.update.withdrawn_routes.length": "0",
+      "bgp.update.path_attributes.length": "0"
+     },
+     {
+      "bgp.length": "29",
+      "bgp.type": "2",
+      "bgp.update.withdrawn_routes.length": "0",
+      "bgp.update.path_attributes.length": "6",
+      "bgp.update.path_attributes": {
+       "bgp.update.path_attribute": {
+        "bgp.update.path_attribute.type_code": "15",
+        "bgp.update.path_attribute.length": "3",
+        "bgp.update.path_attribute.mp_unreach_nlri.afi": "2",
+        "bgp.update.path_attribute.mp_unreach_nlri.safi": "1",
+        "bgp.update.path_attribute.mp_unreach_nlri": ""
+       }
+      }
+     }
+    ]
+   }
+  }
+ },
+ {
+  "_source": {
+   "layers": {
+    "frame": {
+     "frame.time_epoch": "2026-12-14T14:54:47.380500000Z"
+    },
+    "ip": {
+     "ip.src": "198.51.100.1"
+    },
+    "tcp": {
+     "tcp.stream": "1"
+    },
+    "bgp": [
+     {
+      "bgp.length": "23",
+      "bgp.type": "2",
+      "bgp.update.withdrawn_routes.length": "0",
+      "bgp.update.path_attributes.length": "0"
+     },
+     {
+      "bgp.length": "29",
+      "bgp.type": "2",
+      "bgp.update.withdrawn_routes.length": "0",
+      "bgp.update.path_attributes.length": "6",
+      "bgp.update.path_attributes": {
+       "bgp.update.path_attribute": {
+        "bgp.update.path_attribute.type_code": "15",
+        "bgp.update.path_attribute.length": "3",
+        "bgp.update.path_attribute.mp_unreach_nlri.afi": "2",
+        "bgp.update.path_attribute.mp_unreach_nlri.safi": "1",
+        "bgp.update.path_attribute.mp_unreach_nlri": ""
+       }
+      }
+     }
+    ]
+   }
+  }
+ },
+ {
+  "_source": {
+   "layers": {
+    "frame": {
+     "frame.time_epoch": "2026-12-14T14:55:34.870511000Z"
+    },
+    "ip": {
+     "ip.src": "198.51.100.2"
+    },
+    "tcp": {
+     "tcp.stream": "1"
+    },
+    "bgp": {
+     "bgp.length": "59",
+     "bgp.type": "2",
+     "bgp.update.withdrawn_routes.length": "0",
+     "bgp.update.path_attributes.length": "31",
+     "bgp.update.path_attributes": {
+      "bgp.update.path_attribute": [
+       {
+        "bgp.update.path_attribute.type_code": "1",
+        "bgp.update.path_attribute.length": "1",
+        "bgp.update.path_attribute.origin": "0"
+       },
+       {
+        "bgp.update.path_attribute.type_code": "2",
+        "bgp.update.path_attribute.length": "6",
+        "bgp.update.path_attribute.as_path_segment": {
+         "bgp.update.path_attribute.as_path_segment.type": "2",
+         "bgp.update.path_attribute.as_path_segment.length": "1",
+         "bgp.update.path_attribute.as_path_segment.as4": "64496"
+        }
+       },
+       {
+        "bgp.update.path_attribute.type_code": "3",
+        "bgp.update.path_attribute.length": "4",
+        "bgp.update.path_attribute.next_hop": "198.51.100.2"
+       },
+       {
+        "bgp.update.path_attribute.type_code": "8",
+        "bgp.update.path_attribute.length": "8",
+        "bgp.update.path_attribute.communities": {
+         "bgp.update.path_attribute.community": [
+          {
+           "bgp.update.path_attribute.community_as": "64496",
+           "bgp.update.path_attribute.community_value": "100"
+          },
+          {
+           "bgp.update.path_attribute.community_as": "64496",
+           "bgp.update.path_attribute.community_value": "666"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     "bgp.update.nlri": {
+      "198.18.0.1/32": {
+       "bgp.prefix_length": "32",
+       "bgp.nlri_prefix": "198.18.0.1"
+      }
+     }
+    }
+   }
+  }
+ },
+ {
+  "_source": {
+   "layers": {
+    "frame": {
+     "frame.time_epoch": "2026-12-14T14:55:34.881094000Z"
+    },
+    "ip": {
+     "ip.src": "198.51.100.2"
+    },
+    "tcp": {
+     "tcp.stream": "1"
+    },
+    "bgp": {
+     "bgp.length": "74",
+     "bgp.type": "2",
+     "bgp.update.withdrawn_routes.length": "0",
+     "bgp.update.path_attributes.length": "51",
+     "bgp.update.path_attributes": {
+      "bgp.update.path_attribute": [
+       {
+        "bgp.update.path_attribute.type_code": "14",
+        "bgp.update.path_attribute.length": "28",
+        "bgp.update.path_attribute.mp_reach_nlri.afi": "2",
+        "bgp.update.path_attribute.mp_reach_nlri.safi": "1",
+        "bgp.update.path_attribute.mp_reach_nlri.next_hop": "10:20:01:0d:b8:01:00:00:00:00:00:00:00:00:00:00:02",
+        "bgp.update.path_attribute.mp_reach_nlri.next_hop_tree": {
+         "bgp.update.path_attribute.mp_reach_nlri.next_hop.ipv6": "2001:db8:100::2"
+        },
+        "bgp.update.path_attribute.mp_reach_nlri.nbr_snpa": "0",
+        "bgp.update.path_attribute.mp_reach_nlri": {
+         "2001:db8:1::/48": {
+          "bgp.prefix_length": "48",
+          "bgp.mp_reach_nlri_ipv6_prefix": "2001:db8:1::"
+         }
+        }
+       },
+       {
+        "bgp.update.path_attribute.type_code": "1",
+        "bgp.update.path_attribute.length": "1",
+        "bgp.update.path_attribute.origin": "0"
+       },
+       {
+        "bgp.update.path_attribute.type_code": "2",
+        "bgp.update.path_attribute.length": "6",
+        "bgp.update.path_attribute.as_path_segment": {
+         "bgp.update.path_attribute.as_path_segment.type": "2",
+         "bgp.update.path_attribute.as_path_segment.length": "1",
+         "bgp.update.path_attribute.as_path_segment.as4": "64496"
+        }
+       },
+       {
+        "bgp.update.path_attribute.type_code": "8",
+        "bgp.update.path_attribute.length": "4",
+        "bgp.update.path_attribute.communities": {
+         "bgp.update.path_attribute.community": {
+          "bgp.update.path_attribute.community_as": "64496",
+          "bgp.update.path_attribute.community_value": "5"
+         }
+        }
+       }
+      ]
+     }
+    }
+   }
+  }
+ },
+ {
+  "_source": {
+   "layers": {
+    "frame": {
+     "frame.time_epoch": "2026-12-14T14:55:34.887747000Z"
+    },
+    "ip": {
+     "ip.src": "198.51.100.2"
+    },
+    "tcp": {
+     "tcp.stream": "1"
+    },
+    "bgp": {
+     "bgp.length": "48",
+     "bgp.type": "2",
+     "bgp.update.withdrawn_routes.length": "0",
+     "bgp.update.path_attributes.length": "20",
+     "bgp.update.path_attributes": {
+      "bgp.update.path_attribute": [
+       {
+        "bgp.update.path_attribute.type_code": "1",
+        "bgp.update.path_attribute.length": "1",
+        "bgp.update.path_attribute.origin": "0"
+       },
+       {
+        "bgp.update.path_attribute.type_code": "2",
+        "bgp.update.path_attribute.length": "6",
+        "bgp.update.path_attribute.as_path_segment": {
+         "bgp.update.path_attribute.as_path_segment.type": "2",
+         "bgp.update.path_attribute.as_path_segment.length": "1",
+         "bgp.update.path_attribute.as_path_segment.as4": "64496"
+        }
+       },
+       {
+        "bgp.update.path_attribute.type_code": "3",
+        "bgp.update.path_attribute.length": "4",
+        "bgp.update.path_attribute.next_hop": "198.51.100.2"
+       }
+      ]
+     },
+     "bgp.update.nlri": {
+      "198.18.255.7/32": {
+       "bgp.prefix_length": "32",
+       "bgp.nlri_prefix": "198.18.255.7"
+      }
+     }
+    }
+   }
+  }
+ },
+ {
+  "_source": {
+   "layers": {
+    "frame": {
+     "frame.time_epoch": "2026-12-14T15:02:48.752491000Z"
+    },
+    "ip": {
+     "ip.src": "198.51.100.2"
+    },
+    "tcp": {
+     "tcp.stream": "1"
+    },
+    "bgp": {
+     "bgp.length": "48",
+     "bgp.type": "2",
+     "bgp.update.withdrawn_routes.length": "0",
+     "bgp.update.path_attributes.length": "20",
+     "bgp.update.path_attributes": {
+      "bgp.update.path_attribute": [
+       {
+        "bgp.update.path_attribute.type_code": "1",
+        "bgp.update.path_attribute.length": "1",
+        "bgp.update.path_attribute.origin": "0"
+       },
+       {
+        "bgp.update.path_attribute.type_code": "2",
+        "bgp.update.path_attribute.length": "6",
+        "bgp.update.path_attribute.as_path_segment": {
+         "bgp.update.path_attribute.as_path_segment.type": "2",
+         "bgp.update.path_attribute.as_path_segment.length": "1",
+         "bgp.update.path_attribute.as_path_segment.as4": "64496"
+        }
+       },
+       {
+        "bgp.update.path_attribute.type_code": "3",
+        "bgp.update.path_attribute.length": "4",
+        "bgp.update.path_attribute.next_hop": "198.51.100.2"
+       }
+      ]
+     },
+     "bgp.update.nlri": {
+      "198.18.0.9/32": {
+       "bgp.prefix_length": "32",
+       "bgp.nlri_prefix": "198.18.0.9"
+      }
+     }
+    }
+   }
+  }
+ },
+ {
+  "_source": {
+   "layers": {
+    "frame": {
+     "frame.time_epoch": "2026-12-14T15:02:48.760488000Z"
+    },
+    "ip": {
+     "ip.src": "198.51.100.2"
+    },
+    "tcp": {
+     "tcp.stream": "1"
+    },
+    "bgp": {
+     "bgp.length": "28",
+     "bgp.type": "2",
+     "bgp.update.withdrawn_routes.length": "5",
+     "bgp.update.withdrawn_routes": {
+      "198.18.0.1/32": {
+       "bgp.prefix_length": "32",
+       "bgp.withdrawn_prefix": "198.18.0.1"
+      }
+     },
+     "bgp.update.path_attributes.length": "0"
+    }
+   }
+  }
+ },
+ {
+  "_source": {
+   "layers": {
+    "frame": {
+     "frame.time_epoch": "2026-12-14T15:02:48.767996000Z"
+    },
+    "ip": {
+     "ip.src": "198.51.100.2"
+    },
+    "tcp": {
+     "tcp.stream": "1"
+    },
+    "bgp": {
+     "bgp.length": "36",
+     "bgp.type": "2",
+     "bgp.update.withdrawn_routes.length": "0",
+     "bgp.update.path_attributes.length": "13",
+     "bgp.update.path_attributes": {
+      "bgp.update.path_attribute": {
+       "bgp.update.path_attribute.type_code": "15",
+       "bgp.update.path_attribute.length": "10",
+       "bgp.update.path_attribute.mp_unreach_nlri.afi": "2",
+       "bgp.update.path_attribute.mp_unreach_nlri.safi": "1",
+       "bgp.update.path_attribute.mp_unreach_nlri": {
+        "2001:db8:1::/48": {
+         "bgp.prefix_length": "48",
+         "bgp.mp_unreach_nlri_ipv6_prefix": "2001:db8:1::"
+        }
+       }
+      }
+     }
+    }
+   }
+  }
+ }
+]

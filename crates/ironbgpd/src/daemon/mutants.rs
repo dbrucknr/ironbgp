@@ -232,10 +232,18 @@ pub(crate) enum Mutant {
     /// Originated routes are not interned (ADR-025): each keeps its own
     /// attribute set (counted-cost).
     OriginationNotInterned,
+    /// The pump sets a session's outbound gauges by name after every turn,
+    /// as before #509: eight series looked up, and the peer's address
+    /// formatted, each time.
+    OutboundGaugesByName,
     /// An export re-evaluation pass (a policy or VRP change) owes nothing for
     /// a prefix it withdraws from the Adj-RIB-Out: the withdrawal is never
     /// sent, so the peer keeps a route the new policy refuses.
     ReevaluationDropsWithdrawals,
+    /// Each route of an `OriginateRoutes` batch is stamped with the time it
+    /// was parsed, as before the fix for #571's flake: a batch that crosses a
+    /// second boundary carries two times.
+    OriginationStampedPerRoute,
 }
 
 thread_local! {
