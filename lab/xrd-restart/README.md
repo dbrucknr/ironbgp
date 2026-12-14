@@ -65,6 +65,8 @@ it, the router must hold T and W, and no route of O.
 | `sigkill-slow` | as `sigkill` | SIGKILL | replays at an even pace over 90 s, so `replay_timeout` (60 s) starts the session with about two thirds of the table and the rest follows over 30 s; then `CompleteReplay` |
 | `planned-slow` | as `planned` | SIGTERM | as `sigkill-slow` |
 | `sigkill-retain` | `retain`, `forwarding_state_after_crash = true` (ADR-073) | SIGKILL (the originated-route store is read back intact, so F = 1) | replays at once |
+| `sigkill-replay` | `retain`, `forwarding_state_after_crash = "replay"` (#569) | SIGKILL (`CompleteReplay` releases the hold before any session, so F = 1) | replays at once |
+| `sigkill-replay-timeout` | as `sigkill-replay` | SIGKILL (`replay_timeout` releases the hold, so F = 0) | as `sigkill-slow`; its late `CompleteReplay` answers `TIMED_OUT` |
 | `clear` | as `planned` | XR `clear bgp 198.51.100.2` | withdraws O, originates W |
 | `clear-graceful` | as `planned` | XR `clear bgp 198.51.100.2 graceful` | withdraws O, originates W |
 
@@ -120,8 +122,16 @@ End-of-RIB always waits for it (ADR-062). The speaker is down for 3 s
 
 A planned restart (`planned`, `planned-slow`) is ironbgpd's contract
 (ADR-027), and so is a crash with `forwarding_state_after_crash`
-(`sigkill-retain`, ADR-073): the run **fails** if the table was short at any poll or any route
-of T was installed again. For the other scenarios, what XR did is recorded
+(`sigkill-retain`, ADR-073; `sigkill-replay`, #569): the run **fails** if the table was short at any poll or any route
+of T was installed again. The `sigkill-replay*` runs also **fail** unless
+XR's own record of the speaker's last OPEN (`show bgp neighbor`: "Neighbor
+preserved the forwarding state during latest restart", or "did not
+preserve") shows the Forwarding State bit the scenario requires: set for
+`sigkill-replay`, clear for `sigkill-replay-timeout`. Each run also saves
+`show running-config router bgp` and records XR's Graceful Restart timers
+for the neighbour (`gr_lines` in `result.json`), the stale-path timer among
+them (`stale_path_s`); a `sigkill-replay*` run fails if XR reports no
+finite stale-path time. For the other scenarios, what XR did is recorded
 against what RFC 4724 predicts; it is the finding, not an ironbgp failure.
 Every run fails if the router does not converge on exactly the desired set,
 or gets no End-of-RIB, or if a poller failed or stopped before the end of
@@ -129,7 +139,8 @@ the settling interval.
 
 ### Negative controls
 
-`restart.py run --scenario planned --control NAME` breaks one thing. The run
+`restart.py run --scenario planned --control NAME` (or `--scenario
+sigkill-replay`) breaks one thing. The run
 must stop on the check that thing breaks; it then reports the control passed
 and exits 0. A stop on any other check, or a run that completes, fails the
 control.
@@ -211,6 +222,20 @@ without the "N" bit" for this peer).
   planned ... one way to accomplish this would be to set the Forwarding
   State bit to 1 after a planned restart, and to 0 in all other cases."
   That is ADR-027, and the `planned` against `sigkill` pair.
+- §4.1 also says "Unless allowed via configuration, the "Forwarding State"
+  bit ... can be set only if the forwarding state has indeed been preserved".
+  `forwarding_state_after_crash = "replay"` is that configuration (#569):
+  F = 1 after a crash when `CompleteReplay` came before any session
+  (`sigkill-replay`, **kept**, O removed at End-of-RIB), F = 0 when
+  `replay_timeout` released the sessions (`sigkill-replay-timeout`,
+  **flushed when the session returns**). End-of-RIB waits for
+  `CompleteReplay` in both (ADR-062). What bounds the retention of a route
+  the controller never replays is the peer's stale timer, which RFC 8538
+  §4.1 makes mandatory: "an implementation MUST support a (configurable)
+  timer, called the "stale timer" ... MAY provide the option to disable the
+  timer (i.e., to provide an infinite retention time) but MUST NOT do so by
+  default." XR's is `stalepath-time` (360 s here, written out in
+  `router/xrd.cfg`); each run records what XR reports for it.
 
 ## Results
 
@@ -277,6 +302,33 @@ first for most of the table, so most of it was removed and was missing
 until the replay reached it again. This is a timing race, not a guarantee:
 at 100k a slower or busier router can lose the whole table, and the 100k
 `sigterm-retain` result is "kept" by that race, not by RFC 4724.
+
+### `forwarding_state_after_crash = "replay"`, XRd vRouter 25.2.21, 2026-12-14
+
+Issue #569 (the ADR-073 amendment's option 2), with the build of #572.
+Two lab sessions: one at 100k with the five negative controls, one at 2.9M.
+Every run passed its checks.
+
+| Scenario | RFC 4724 predicts | F at XR | 100k | 2.9M |
+|---|---|---|---|---|
+| `sigkill-replay` (hard) | kept | 1 ("preserved") | kept, no route of the table installed again | kept, no route of the table installed again |
+| `sigkill-replay-timeout` | flushed when the session returns | 0 ("did not preserve") | flushed when the session returns, the part not yet replayed | the same |
+| `sigkill` (F = 0, for comparison) | flushed when the session returns | 0 | **kept** (the 100k race described above) | flushed when the session returns, most of the table |
+
+In both `sigkill-replay` runs O, withdrawn during the outage, was removed
+only after XR received End-of-RIB, which came after `CompleteReplay`; W was
+installed; the table never fell short at any RIB or CEF poll. In
+`sigkill-replay-timeout` the late `CompleteReplay` answered `TIMED_OUT`, and
+XR received End-of-RIB only after it (ADR-062). XR reported
+`stalepath-time` 360 s for the neighbour in every run ("Stale path timeout
+time is 360 seconds"; "Maximum stalepath time is 360 seconds").
+
+All five negative controls, run with `--scenario sigkill-replay` at 100k,
+stopped on their check: `short-replay` ("routes missing"), `keep-obsolete`
+("obsolete routes still held"), `no-complete` ("no End-of-RIB at the
+router": with no `CompleteReplay` the timeout releases the session with
+F = 0 and ironbgpd never sends End-of-RIB), `flap` ("installed again") and
+`dip` ("table short at the router").
 
 ## Scope
 

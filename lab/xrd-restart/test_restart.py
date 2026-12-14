@@ -294,5 +294,54 @@ class RouterText(unittest.TestCase):
         self.assertTrue(any("marked gr stale" in line for _, line in lines))
 
 
+class ReplayMode(unittest.TestCase):
+    """forwarding_state_after_crash = "replay" (#569). Expectations from
+    the issue and RFC 4724 section 4.2: F = 1 needs CompleteReplay before any
+    session, so the router keeps the table; a release by replay_timeout gives
+    F = 0, so it removes what is still stale when the session returns."""
+
+    def test_the_mode_is_written_as_a_toml_string(self):
+        import tomllib
+        cfg = tomllib.loads(restart.config_text("retain-replay"))["daemon"]
+        self.assertEqual(cfg["forwarding_state_after_crash"], "replay")
+        self.assertEqual(cfg["shutdown_mode"], "retain")
+        self.assertGreater(cfg["replay_timeout"], 0)
+        self.assertLess(cfg["replay_timeout"], cfg["graceful_restart_time"])
+        # The store mode keeps its boolean spelling, and the default is false.
+        self.assertIs(tomllib.loads(restart.config_text("retain-crash"))["daemon"]
+                      ["forwarding_state_after_crash"], True)
+        self.assertIs(tomllib.loads(restart.config_text("retain-f"))["daemon"]
+                      ["forwarding_state_after_crash"], False)
+
+    def test_the_scenarios_predict_from_the_way_the_hold_ends(self):
+        on_time = restart.SCENARIOS["sigkill-replay"]
+        self.assertEqual((on_time["event"], on_time["pace"], on_time["predict"]),
+                         ("KILL", "normal", "kept"))
+        self.assertTrue(on_time["hard"])
+        self.assertIs(on_time["fbit"], True)
+        late = restart.SCENARIOS["sigkill-replay-timeout"]
+        self.assertEqual((late["event"], late["pace"], late["predict"]),
+                         ("KILL", "slow", "flushed-at-up"))
+        self.assertFalse(late.get("hard"))
+        self.assertIs(late["fbit"], False)
+        # The slow replay outlasts the hold, so the timeout releases it.
+        self.assertGreater(restart.SLOW_REPLAY, restart.REPLAY_TIMEOUT)
+        self.assertIn("sigkill-replay", restart.CONTROL_SCENARIOS)
+
+    def test_xr_s_forwarding_state_line(self):
+        f = restart.fbit_received
+        self.assertIs(f("Neighbor preserved the forwarding state during latest restart"), True)
+        self.assertIs(f("Neighbor did not preserve the forwarding state during latest restart"),
+                      False)
+        self.assertIsNone(f(None))
+        self.assertIsNone(f("something else about forwarding state"))
+
+    def test_xr_s_stale_path_time(self):
+        text = ("  Graceful restart is enabled\n  Restart time is 120 seconds\n"
+                "  Stale path timeout time is 360 seconds\n")
+        self.assertEqual(restart.stale_time(text), 360)
+        self.assertIsNone(restart.stale_time("  Graceful restart is enabled\n"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

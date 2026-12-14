@@ -367,28 +367,43 @@ impl<A: IpAddress> Route<A> {
     /// later second would have it re-advertised.
     #[must_use]
     pub fn advertises_same(&self, other: &Self) -> bool {
+        self.nlri == other.nlri
+            && self.peer_type == other.peer_type
+            && self.same_path_attributes(other)
+    }
+
+    /// Whether `self` and `other` carry the same path attributes: equal in
+    /// every field an UPDATE's path attributes are made from, whatever their
+    /// NLRI. Two such routes encode to the same attributes for any one
+    /// session, so they can share an UPDATE (RFC 4271 §9.2). `peer_type` and
+    /// the bookkeeping that [`advertises_same`](Self::advertises_same)
+    /// ignores are ignored too. A shared `AS_PATH` or rare-attribute
+    /// allocation is compared by pointer before by value.
+    #[must_use]
+    pub fn same_path_attributes(&self, other: &Self) -> bool {
         // Destructured so that a new field must be classified here.
         let Self {
-            nlri,
+            nlri: _,
             origin,
             as_path,
             next_hop,
             local_pref,
             med,
-            peer_type,
+            peer_type: _,
             received_at: _,
             peer_bgp_id: _,
-            rare: _,
+            rare,
             staleness: _,
         } = self;
-        *nlri == other.nlri
-            && *origin == other.origin
-            && *as_path == other.as_path
+        *origin == other.origin
+            && (Arc::ptr_eq(as_path, &other.as_path) || *as_path == other.as_path)
             && *next_hop == other.next_hop
             && *local_pref == other.local_pref
             && *med == other.med
-            && *peer_type == other.peer_type
-            && self.rare_or_default() == other.rare_or_default()
+            && match (rare, &other.rare) {
+                (Some(a), Some(b)) if Arc::ptr_eq(a, b) => true,
+                _ => self.rare_or_default() == other.rare_or_default(),
+            }
     }
 
     /// The `ORIGINATOR_ID` this route carries (RFC 4456 §8), if any.
@@ -641,6 +656,19 @@ impl<A: IpAddress> RouteBuilder<A> {
     /// routes in the same UPDATE message instead of allocating per-NLRI.
     #[must_use]
     pub fn with_shared_as_path(nlri: Nlri<A>, origin: Origin, as_path: Arc<AsPath>) -> Self {
+        Self::received_with_shared_as_path(nlri, origin, as_path, now_unix_secs())
+    }
+
+    /// [`with_shared_as_path`](Self::with_shared_as_path) for a route
+    /// received at `received_at` (Unix seconds): every route of one UPDATE is
+    /// received at one time, read once for all of them.
+    #[must_use]
+    pub fn received_with_shared_as_path(
+        nlri: Nlri<A>,
+        origin: Origin,
+        as_path: Arc<AsPath>,
+        received_at: u32,
+    ) -> Self {
         Self {
             nlri,
             origin,
@@ -649,7 +677,7 @@ impl<A: IpAddress> RouteBuilder<A> {
             local_pref: None,
             med: None,
             peer_type: PeerType::External,
-            received_at: now_unix_secs(),
+            received_at,
             peer_bgp_id: None,
             rare: None,
             large_communities: Vec::new(),
@@ -912,6 +940,85 @@ mod tests {
             change(&mut changed);
             assert!(!changed.advertises_same(&route), "{field}");
             assert!(!route.advertises_same(&changed), "{field}");
+        }
+    }
+
+    /// A route built for a given time of receipt carries that time, whatever
+    /// the clock reads.
+    #[test]
+    fn a_route_received_at_a_time_carries_it() {
+        let shared = Arc::new(AsPath::new());
+        let route = RouteBuilder::received_with_shared_as_path(
+            nlri("192.0.2.0/24"),
+            Origin::Igp,
+            Arc::clone(&shared),
+            1_000,
+        )
+        .build();
+        assert_eq!(route.received_at, 1_000);
+        assert!(Arc::ptr_eq(&route.as_path, &shared));
+    }
+
+    /// Routes that share an UPDATE (RFC 4271 §9.2) differ in NLRI only:
+    /// every attribute counts, the NLRI, `peer_type` (not encoded) and the
+    /// bookkeeping do not. A copy of a shared allocation compares by value.
+    #[test]
+    fn same_path_attributes_ignores_the_nlri_and_what_is_never_encoded() {
+        use ironbgp_types::{Asn, Community, LocalPref, Med, NextHop};
+        type Change = fn(&mut Route<Ipv4Addr>);
+        let mut route = RouteBuilder::new(
+            nlri("192.0.2.0/24"),
+            Origin::Igp,
+            AsPath::from_sequence(vec![Asn::new(64496)]),
+        )
+        .next_hop(NextHop::V4(Ipv4Addr::new(192, 0, 2, 1)))
+        .local_pref(LocalPref::new(100))
+        .build();
+        route
+            .rare_mut()
+            .communities
+            .push(Community::from_parts(64496, 666));
+
+        let mut other = route.clone();
+        other.nlri = nlri("198.51.100.0/24");
+        other.peer_type = PeerType::Internal;
+        other.received_at = route.received_at + 1;
+        other.peer_bgp_id = Some(Ipv4Addr::new(192, 0, 2, 9));
+        other.staleness = Staleness::GrStale;
+        assert!(other.same_path_attributes(&route));
+        assert!(!other.advertises_same(&route), "the NLRI differs");
+        // Equal, but not shared.
+        other.as_path = Arc::new((*route.as_path).clone());
+        other.rare = Some(Arc::new(route.rare_or_default().clone()));
+        assert!(other.same_path_attributes(&route));
+        // No rare attributes, stored as `None` or as their defaults.
+        let (mut bare, mut defaults) = (route.clone(), route.clone());
+        bare.rare = None;
+        defaults.rare = Some(Arc::default());
+        assert!(bare.same_path_attributes(&defaults));
+        assert!(defaults.same_path_attributes(&bare));
+
+        let changes: [(&str, Change); 6] = [
+            ("origin", |r| r.origin = Origin::Incomplete),
+            ("as_path", |r| {
+                r.as_path = Arc::new(AsPath::from_sequence(vec![Asn::new(64497)]));
+            }),
+            ("next_hop", |r| {
+                r.next_hop = Some(NextHop::V4(Ipv4Addr::new(192, 0, 2, 2)));
+            }),
+            ("local_pref", |r| r.local_pref = Some(LocalPref::new(200))),
+            ("med", |r| r.med = Some(Med::new(5))),
+            ("communities", |r| {
+                r.rare_mut()
+                    .communities
+                    .push(Community::from_parts(64496, 1));
+            }),
+        ];
+        for (field, change) in changes {
+            let mut changed = route.clone();
+            change(&mut changed);
+            assert!(!changed.same_path_attributes(&route), "{field}");
+            assert!(!route.same_path_attributes(&changed), "{field}");
         }
     }
 

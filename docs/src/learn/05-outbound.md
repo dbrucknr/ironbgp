@@ -203,6 +203,12 @@ share every [path attribute](../glossary.md#path-attribute). So
    attributes joins the same group,
 3. puts withdrawals in their own list.
 
+A route with the same path attributes as the route pushed before it skips
+steps 1 and 2 and joins that route's group directly
+(`Route::same_path_attributes`): consecutive routes often share their
+attributes, as in an origination batch, and building and encoding them was
+about a dozen allocations a route (#509).
+
 The `UpdatePacker` then emits **withdrawals first**, then one group at a time,
 starting a new UPDATE whenever the next prefix would not fit the size limit.
 The limit is the peer's: `MessageSizeLimit::advertised_by` in
