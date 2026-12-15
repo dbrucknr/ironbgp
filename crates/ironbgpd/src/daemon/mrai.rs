@@ -64,12 +64,12 @@ pub(crate) fn effective_interval(configured: Option<u16>) -> Duration {
 /// it is not held either (recorded there too).
 pub(crate) struct MraiTracker<A: IpAddress> {
     /// When each destination was last announced to each peer.
-    last_sent: HashMap<IpAddr, ironbgp_rib::growing::GrowingMap<Nlri<A>, MraiInstant>>,
+    last_sent: super::state::PeerMap<ironbgp_rib::growing::GrowingMap<Nlri<A>, MraiInstant>>,
     /// Destinations whose announcement is being held back. A map, so several
     /// selections inside one interval collapse to one release.
-    pending: HashMap<IpAddr, HashMap<Nlri<A>, Hold>>,
+    pending: super::state::PeerMap<HashMap<Nlri<A>, Hold>>,
     /// The interval each peer's holds were made with.
-    intervals: HashMap<IpAddr, Duration>,
+    intervals: super::state::PeerMap<Duration>,
     /// The holds by the moment their interval ends, so that a release visits
     /// only the holds that are due, not every one still waiting (with
     /// staggered ends, a scan of all of them at each end would be quadratic
@@ -107,9 +107,9 @@ pub(crate) struct Hold {
 impl<A: IpAddress> MraiTracker<A> {
     pub(crate) fn new() -> Self {
         Self {
-            last_sent: HashMap::new(),
-            pending: HashMap::new(),
-            intervals: HashMap::new(),
+            last_sent: Default::default(),
+            pending: Default::default(),
+            intervals: Default::default(),
             releases: BTreeMap::new(),
             held: 0,
             #[cfg(test)]
@@ -276,7 +276,7 @@ impl<A: IpAddress> MraiTracker<A> {
     /// waiting.
     pub(crate) fn take_ready(&mut self, now: MraiInstant) -> Vec<Nlri<A>> {
         let mut ready = HashSet::new();
-        let mut held_for: HashMap<IpAddr, Vec<Duration>> = HashMap::new();
+        let mut held_for: super::state::PeerMap<Vec<Duration>> = Default::default();
         while let Some(entry) = self.releases.first_entry() {
             if entry.key().0 > now {
                 break;
