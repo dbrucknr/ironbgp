@@ -948,13 +948,16 @@ impl DutHandle {
     }
 }
 
-fn ironbgpd_config(extra: &[String]) -> String {
+/// `dir` holds the restart marker, which validation requires with Graceful
+/// Restart on (#531); a restart in the same `dir` is then a restart.
+fn ironbgpd_config(extra: &[String], dir: &Path) -> String {
     let mut s = format!(
         "[daemon]\nlocal_as = {DUT_AS}\nbgp_id = \"10.255.255.1\"\nbgp_port = {DUT_BGP_PORT}\n\
          grpc_port = {IRONBGP_GRPC_PORT}\nmetrics_port = {IRONBGP_METRICS_PORT}\nfib_install = false\n\
          # Deployment-like: peers keep our routes across a lost session, and a restart\n\
          # holds the sessions until the controller has replayed (CompleteReplay).\n\
-         graceful_restart_time = 300\nreplay_timeout = 120\n"
+         graceful_restart_time = 300\nreplay_timeout = 120\nrestart_marker = \"{}\"\n",
+        dir.join("restart-marker").display()
     );
     if afi() == Afi::Ipv6 {
         let _ = writeln!(s, "local_ipv6 = \"{IRONBGP_LOCAL_IPV6}\"");
@@ -1002,7 +1005,7 @@ async fn start_dut(args: &Args, dut: Dut, dir: &Path, log_name: &str) -> Res<Dut
     match dut {
         Dut::Ironbgpd => {
             let conf = dir.join("ironbgpd.toml");
-            std::fs::write(&conf, ironbgpd_config(&args.daemon_setting))
+            std::fs::write(&conf, ironbgpd_config(&args.daemon_setting, dir))
                 .map_err(|e| e.to_string())?;
             let log = std::fs::File::create(dir.join(log_name)).map_err(|e| e.to_string())?;
             let child = ChildGuard(

@@ -32,17 +32,46 @@ follow the RFC discipline in [AGENTS.md](AGENTS.md).
 
 ## Prerequisites
 
-| Tool | Install | Notes |
+| Tool | macOS | Linux (Debian/Ubuntu) | Needed for |
+|---|---|---|---|
+| Rust (stable) | `rustup toolchain install stable` | same | everything; workspace MSRV is 1.88 |
+| Rust 1.88 | `rustup toolchain install 1.88` | same | `just msrv` |
+| protoc | `brew install protobuf` | `sudo apt install protobuf-compiler` | building: the gRPC proto files are compiled at build time |
+| C toolchain | Xcode Command Line Tools | `sudo apt install build-essential` | building: some dependencies compile C code |
+| just | `cargo install just` | same | the task runner; all recipes are in `Justfile` |
+| cargo-nextest | `cargo install cargo-nextest --locked` | same | `just test`, `just msrv`, `just e2e` (see below) |
+| jq | `brew install jq` | `sudo apt install jq` | `just check-test-bins`, part of `just ci` |
+| Docker | [Docker Desktop](https://www.docker.com/products/docker-desktop/) | [Docker Engine](https://docs.docker.com/engine/install/), and add yourself to the `docker` group | `just e2e`, `just lint-linux`, the lab recipes |
+| cargo-deny | `cargo install cargo-deny --version 0.22.3 --locked` | same | `just deny` (CI's Supply chain job) |
+| cargo-semver-checks | `cargo install cargo-semver-checks --version 0.52.0 --locked` | same | `just semver` (CI's Semver job) |
+
+### Linux setup in one go (Debian/Ubuntu)
+
+```sh
+sudo apt install build-essential protobuf-compiler jq
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh   # if rustup is missing
+. "$HOME/.cargo/env"                 # puts cargo and rustup on this shell's PATH
+rustup toolchain install stable 1.88
+cargo install just
+cargo install cargo-nextest --locked
+# Docker Engine: https://docs.docker.com/engine/install/ , then
+sudo usermod -aG docker "$USER"    # log out and back in afterwards
+just test                          # confirms the build and the unit tests
+```
+
+### Optional tools
+
+Install these only for the recipes that need them:
+
+| Tool | Install | Needed for |
 |---|---|---|
-| Rust (stable) | `rustup toolchain install stable` | Workspace MSRV is 1.88 |
-| Rust 1.88 | `rustup toolchain install 1.88` | Required for `just msrv` |
-| protoc | `brew install protobuf` | Required to compile gRPC proto files |
-| just | `cargo install just` | Task runner; all recipes in `Justfile` |
-| cargo-nextest | `cargo install cargo-nextest --locked` | Required for `just test`, `just msrv`, `just e2e` — see below |
-| Docker | [Docker Desktop](https://www.docker.com/products/docker-desktop/) | Required for `just e2e` and `just lint-linux` |
-| jq | `brew install jq` | Required for `just check-test-bins` (part of `just ci`) |
-| cargo-deny | `cargo install cargo-deny --version 0.22.3 --locked` | Required for `just deny` (CI's Supply chain job) |
-| cargo-semver-checks | `cargo install cargo-semver-checks --version 0.52.0 --locked` | Required for `just semver` (CI's Semver job) |
+| Rust nightly and cargo-fuzz | `rustup toolchain install nightly` and `cargo install cargo-fuzz` | `just fuzz-build`, `just fuzz-smoke` and the other fuzz recipes |
+| Kani 0.68.0 | `cargo install --locked kani-verifier --version 0.68.0`, then `cargo kani setup` | `just kani` |
+| mdbook 0.5.4 and mdbook-linkcheck2 0.13.0 | `cargo install mdbook --version 0.5.4 --locked` and `cargo install mdbook-linkcheck2 --version 0.13.0 --locked` | `just docs-build`, `just docs-serve` |
+| An MRT table dump | `curl -O https://data.ris.ripe.net/rrc00/latest-bview.gz` | `just mrt ./latest-bview.gz`: replays a full table into ironbgpd ([docs](docs/src/commands/benchmarks.md)) |
+
+The lab judges run their packet decoder (tshark) inside Docker, so it doesn't
+need to be installed on the host.
 
 ---
 

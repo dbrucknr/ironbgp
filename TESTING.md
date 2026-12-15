@@ -1156,6 +1156,8 @@ cargo llvm-cov -p ironbgp-policy --show-missing-lines
 | Confederation segments count as 0 in path length | RFC 5065 | `test_aspath_path_length_confed_counts_as_zero` |
 | `NO_EXPORT` is `0xFFFFFF01` | RFC 1997 | `test_community_well_known_no_export` |
 | `BLACKHOLE` community value `0xFFFF029A` | RFC 7999 | `test_community_blackhole` |
+| BLACKHOLE blocks under backpressure, withdrawal, a timed-out replay and ROUTE-REFRESH: each family's End-of-RIB follows exactly the blocks still originated, once; every announcement carries BLACKHOLE on the wire; no UPDATE over 4,096 octets | RFC 4724 §4, §4.2; RFC 2918 §4; RFC 7999 §5; RFC 4271 §4; ADR-062 | `daemon::replay_end_of_rib_tests::each_end_of_rib_follows_the_live_blackhole_set_under_backpressure_and_refresh` (controls `EndOfRibAtTimeout`, `EndOfRibIgnoresBarrier`, `CommunitiesNotSent`, `Ipv4OriginatedWithdrawalIgnored`) |
+| IPv4 and IPv6 BLACKHOLE hosts over gRPC, against the binary: tagged before End-of-RIB, withdrawn, and blocked again on the same session | RFC 7999 §5; RFC 4724 §4; RFC 4271 §9.2 | `replay_gate::blackhole_host_routes_are_blocked_unblocked_and_blocked_again_on_one_session` |
 | Extended community transitivity bit | RFC 4360 | `test_extended_community_non_transitive` |
 | Route Target type/subtype byte layout | RFC 4360 | `test_extended_community_route_target_as2` |
 | `LOCAL_PREF` absent on eBGP routes matches no condition | RFC 4271 §5.1.5 | `test_local_pref_condition_absent` |

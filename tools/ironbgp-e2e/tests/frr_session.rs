@@ -99,30 +99,28 @@ async fn frr_gr_r_bit_set_in_open_when_restarting() {
         );
 }
 
-/// RFC 4724 §3 — After `graceful_restart_time` has elapsed, the R-bit must be
-/// cleared in the next OPEN sent by ironbgpd.
-///
-/// This is the operationally critical path: ironbgpd restarts, sends R=1 to
-/// hold upstream routes, then `graceful_restart_time` expires while the session
-/// is live.  If the session drops and reconnects after that point, peers must
-/// see R=0 — advertising R=1 past the window is incorrect and would cause peers
-/// to defer stale-route cleanup indefinitely.
+/// RFC 4724 §4.2 — Once this process has had an Established session with the
+/// peer, the R-bit is cleared in every later OPEN: a reconnection within the
+/// process is not a restart ("MUST NOT be set unless the Receiving Speaker has
+/// restarted").
 ///
 /// Mechanism under test: when it spawns the session, ironbgpd also gives it
 /// a second capability set (`SessionHandle::set_reconnect_capabilities`), which
 /// the session sends in every OPEN after it has first been Established. That
 /// set always has R=0 (`LocalRestartBits::RE_ESTABLISHING`; RFC 4724 §4.2), so
-/// the reconnect OPEN carries R=0. Waiting past the window is not what clears
-/// it: any reconnect after the first Established session would.
+/// the reconnect OPEN carries R=0. Time does not clear it: since #531 there is
+/// no restart window, and a first OPEN sent after `graceful_restart_time` still
+/// has R=1 (RFC 4724 §4.1). The wait below only shows that the reconnection,
+/// not the clock, is what clears it.
 ///
 /// Sequence:
 /// 1. Start with `restarting=true`, `graceful_restart_time=5` — FRR sees rBit=true.
-/// 2. Wait 7 s — window expires.
+/// 2. Wait 7 s, past the Restart Time.
 /// 3. FRR resets the session via `clear bgp <addr>` (sends NOTIFICATION+CEASE).
 /// 4. ironbgpd: Terminated → ConnectRetry → reconnect with the reconnect set (R=0).
 /// 5. Assert FRR sees rBit=false on the new session.
 #[tokio::test]
-async fn frr_gr_r_bit_cleared_after_restart_window_expires() {
+async fn frr_gr_r_bit_cleared_on_a_reconnection() {
     let h = FrrHarness::new_gr_restarting(5).await;
     let ironbgp_ip = h.ironbgpd_ip.to_string();
 
@@ -143,7 +141,7 @@ async fn frr_gr_r_bit_cleared_after_restart_window_expires() {
         "initial OPEN must have rBit=true;\nactual:\n{json}"
     );
 
-    // Phase 2: wait past the 5 s restart window.
+    // Phase 2: wait past the 5 s Restart Time.
     tokio::time::sleep(Duration::from_secs(7)).await;
 
     // Phase 3: reset the session from FRR's side.  FRR sends NOTIFICATION+CEASE;
@@ -168,9 +166,9 @@ async fn frr_gr_r_bit_cleared_after_restart_window_expires() {
     let mut client = h.client.clone();
     wait_for_established(&mut client, h.frr_ip, Duration::from_secs(135))
         .await
-        .expect("session did not re-establish within 135 s after window expiry");
+        .expect("session did not re-establish within 135 s after the reset");
 
-    // Phase 5: rBit must be false — the window had expired before reconnect.
+    // Phase 5: rBit must be false — a reconnection within the process.
     let out = Command::new("docker")
         .args([
             "exec",
@@ -184,7 +182,7 @@ async fn frr_gr_r_bit_cleared_after_restart_window_expires() {
     let json = String::from_utf8_lossy(&out.stdout);
     assert!(
         !json.contains(r#""rBit": true"#) && !json.contains(r#""rBit":true"#),
-        "rBit must be false after restart window expired — the reconnect \
+        "rBit must be false on a reconnection within the process — the reconnect \
          capability set must have cleared R in the reconnect OPEN;\nactual:\n{json}"
     );
 }

@@ -199,6 +199,25 @@ fn retains_on_tcp_failure(ours: &[Capability], peers: &[Capability]) -> bool {
     ours_lists_families && last(peers).is_some()
 }
 
+/// Whether the last Graceful Restart capability of an OPEN lists one or more
+/// AFI/SAFI (RFC 4724 §3, last instance; §5, "with one or more AFIs/SAFIs").
+fn lists_graceful_restart_families(capabilities: &[Capability]) -> bool {
+    #[cfg(test)]
+    if crate::mutants::active(crate::mutants::Mutant::CollisionOverrideOnAnyGracefulRestart) {
+        return capabilities
+            .iter()
+            .any(|c| matches!(c, Capability::GracefulRestart { .. }));
+    }
+    capabilities
+        .iter()
+        .rev()
+        .find_map(|c| match c {
+            Capability::GracefulRestart { families, .. } => Some(!families.is_empty()),
+            _ => None,
+        })
+        .unwrap_or(false)
+}
+
 /// Events that drive FSM state transitions.
 #[derive(Debug, Clone)]
 pub enum FsmInput {
@@ -675,18 +694,28 @@ impl Fsm {
             .map(|public_as| self.make_open(public_as))
     }
 
-    /// Whether the peer advertised the Graceful Restart capability in its OPEN.
+    /// Whether the peer's OPEN carried the Graceful Restart capability "with
+    /// one or more AFIs/SAFIs": the condition of RFC 4724 §5's
+    /// Established-state collision override, which the transport applies
+    /// instead of RFC 4271 §6.8's default (close the new connection).
     ///
-    /// `false` before the peer's OPEN has been validated. Used by the
-    /// transport layer to apply RFC 4724 §4.2's Established-state collision
-    /// override instead of RFC 4271 §6.8's default (reject) behavior.
+    /// Only the last instance counts (§3: "the receiver of the advertisement
+    /// MUST ignore all but the last instance of the Graceful Restart
+    /// Capability"), and it must list a family. §5: "If the Graceful Restart
+    /// Capability with one or more AFIs/SAFIs has not been received for the
+    /// session, then in response to ... Event 16 or Event 17, the second
+    /// connection SHALL be tracked until it sends an OPEN message." A peer
+    /// that lists none is a helper only (§3: it "is not capable of preserving
+    /// its forwarding state during BGP restart, but supports procedures for
+    /// the Receiving Speaker"), and a new connection from it is an ordinary
+    /// collision.
+    ///
+    /// `false` before the peer's OPEN has been validated.
     #[must_use]
     pub fn peer_has_graceful_restart(&self) -> bool {
-        self.peer_open.as_ref().is_some_and(|o| {
-            o.capabilities
-                .iter()
-                .any(|c| matches!(c, Capability::GracefulRestart { .. }))
-        })
+        self.peer_open
+            .as_ref()
+            .is_some_and(|o| lists_graceful_restart_families(&o.capabilities))
     }
 
     /// Feed one input event, advance the FSM, and return the ordered list of
@@ -3653,9 +3682,27 @@ mod tests {
 
     // ── RFC 4724 §4.2 — Established-state collision override ──────────────────
 
-    /// Establish a session where the peer's OPEN advertised the Graceful
-    /// Restart capability.
-    fn established_fsm_with_gr() -> Fsm {
+    /// A Graceful Restart capability listing `families` families,
+    /// alternating IPv4 and IPv6 unicast.
+    fn gr(families: usize) -> Capability {
+        Capability::GracefulRestart {
+            restart_flags: 0,
+            restart_time: 120,
+            families: (0..families)
+                .map(|i| crate::message::GracefulRestartFamily {
+                    afi_safi: if i % 2 == 0 {
+                        ironbgp_types::AfiSafi::IPV4_UNICAST
+                    } else {
+                        ironbgp_types::AfiSafi::IPV6_UNICAST
+                    },
+                    forwarding_preserved: false,
+                })
+                .collect(),
+        }
+    }
+
+    /// Establish a session whose peer's OPEN carried `capabilities`.
+    fn established_with(capabilities: Vec<Capability>) -> Fsm {
         let mut fsm = Fsm::new(default_config());
         fsm.process(FsmInput::ManualStart);
         fsm.process(FsmInput::TcpConnected);
@@ -3664,19 +3711,18 @@ mod tests {
             my_as: 65002,
             hold_time: 90,
             bgp_id: Ipv4Addr::new(10, 0, 0, 2),
-            capabilities: vec![
-                Capability::FourByteAsn(65002),
-                Capability::GracefulRestart {
-                    restart_flags: 0,
-                    restart_time: 120,
-                    families: vec![],
-                },
-            ],
+            capabilities,
         });
         fsm.process(FsmInput::MessageReceived(peer));
         fsm.process(FsmInput::MessageReceived(BgpMessage::Keepalive));
         assert_eq!(fsm.state(), State::Established);
         fsm
+    }
+
+    /// Establish a session where the peer's OPEN advertised the Graceful
+    /// Restart capability with a family (RFC 4724 §5's override applies).
+    fn established_fsm_with_gr() -> Fsm {
+        established_with(vec![Capability::FourByteAsn(65002), gr(1)])
     }
 
     #[test]
@@ -3689,6 +3735,85 @@ mod tests {
     fn test_peer_has_graceful_restart_true_with_capability() {
         let fsm = established_fsm_with_gr();
         assert!(fsm.peer_has_graceful_restart());
+    }
+
+    /// RFC 4724 §5: the Established-state override applies only "if the
+    /// Graceful Restart Capability with one or more AFIs/SAFIs has been
+    /// received for the session"; §3: "the receiver of the advertisement MUST
+    /// ignore all but the last instance". Each case states the expectation
+    /// from those two clauses. Fails before #531, which read any instance and
+    /// ignored the families (the helper-only and last-instance cases).
+    fn the_collision_override_needs_a_family_in_the_last_instance() {
+        let cases: [(&str, Vec<Capability>, bool); 7] = [
+            ("no Graceful Restart", vec![Capability::RouteRefresh], false),
+            ("one instance, one family", vec![gr(1)], true),
+            ("one instance, two families", vec![gr(2)], true),
+            ("a helper only: no family (§3)", vec![gr(0)], false),
+            ("the last instance lists none", vec![gr(2), gr(0)], false),
+            ("the last instance lists one", vec![gr(0), gr(1)], true),
+            (
+                "other capabilities between and after",
+                vec![
+                    gr(0),
+                    Capability::RouteRefresh,
+                    gr(1),
+                    Capability::FourByteAsn(65002),
+                ],
+                true,
+            ),
+        ];
+        for (case, capabilities, overrides) in cases {
+            assert_eq!(
+                established_with(capabilities).peer_has_graceful_restart(),
+                overrides,
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn collision_override_needs_a_family_in_the_last_instance() {
+        the_collision_override_needs_a_family_in_the_last_instance();
+    }
+
+    /// Negative control: with the override read from any instance, whatever
+    /// its families (before #531), the check above fails on a helper-only
+    /// peer.
+    #[test]
+    fn negative_control_collision_override_on_any_graceful_restart() {
+        let _mutant =
+            crate::mutants::activate(crate::mutants::Mutant::CollisionOverrideOnAnyGracefulRestart);
+        let panic =
+            std::panic::catch_unwind(the_collision_override_needs_a_family_in_the_last_instance)
+                .expect_err("the check passed with the override on any instance");
+        let message = panic.downcast_ref::<String>().map_or("", String::as_str);
+        assert!(message.contains("a helper only"), "{message}");
+    }
+
+    proptest::proptest! {
+        /// §3 and §5 over any OPEN: the override follows the family count of
+        /// the last Graceful Restart instance, wherever the instances fall
+        /// among other capabilities. The model is written from the clauses,
+        /// not from the function.
+        #[test]
+        fn prop_collision_override_follows_the_last_instance(
+            instances in proptest::collection::vec(
+                proptest::option::of(0usize..3),
+                0..6,
+            ),
+        ) {
+            // `None` is another capability, `Some(n)` an instance with n families.
+            let capabilities: Vec<Capability> = instances
+                .iter()
+                .map(|i| i.map_or(Capability::RouteRefresh, gr))
+                .collect();
+            let last_families = instances.iter().rev().find_map(|i| *i);
+            let expected = matches!(last_families, Some(n) if n > 0);
+            proptest::prop_assert_eq!(
+                established_with(capabilities).peer_has_graceful_restart(),
+                expected
+            );
+        }
     }
 
     #[test]

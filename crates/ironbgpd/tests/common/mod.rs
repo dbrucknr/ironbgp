@@ -217,6 +217,24 @@ impl Site {
         })
     }
 
+    /// Where the daemon keeps its restart marker (#531): `[daemon]
+    /// restart_marker` if the test sets it, otherwise `restart-marker` in the
+    /// site's directory, which [`Site::write_config`] sets (validation
+    /// requires one with Graceful Restart on). It outlives each daemon, so a
+    /// daemon started again on the same site is a restart.
+    pub fn restart_marker(&self) -> PathBuf {
+        let set = toml::from_str::<toml::Table>(&format!("[daemon]\n{}", self.daemon_lines))
+            .ok()
+            .and_then(|table| {
+                table
+                    .get("daemon")?
+                    .get("restart_marker")?
+                    .as_str()
+                    .map(PathBuf::from)
+            });
+        set.unwrap_or_else(|| self.dir.path().join("restart-marker"))
+    }
+
     pub fn sidecar(&self) -> PathBuf {
         self.dir.path().join("dynamic_peers.toml")
     }
@@ -256,10 +274,15 @@ impl Site {
             .metrics_address
             .map_or_else(String::new, |a| format!("metrics_address = \"{a}\"\n"));
         let health = health_port.map_or_else(String::new, |p| format!("health_port = {p}\n"));
+        let marker = if self.daemon_lines.contains("restart_marker") {
+            String::new()
+        } else {
+            format!("restart_marker = \"{}\"\n", self.restart_marker().display())
+        };
         let text = format!(
             "[daemon]\nlocal_as = 65001\nbgp_id = \"10.0.0.1\"\nlocal_ipv6 = \"2001:db8::1\"\n\
              grpc_port = {grpc_port}\nbgp_port = {bgp_port}\nfib_table = {}\n\
-             graceful_restart_time = {}\n{metrics}{metrics_address}{health}{}\n{}",
+             graceful_restart_time = {}\n{metrics}{metrics_address}{health}{marker}{}\n{}",
             fib_table(),
             self.graceful_restart_time,
             self.daemon_lines,
@@ -295,6 +318,9 @@ impl Site {
         for attempt in 1..=START_ATTEMPTS {
             let record = RecordBeforeStart::take(self.planned_restart_record());
             let store = StoreBeforeStart::take(&self.originated_store());
+            // The attempt creates the marker if there was none; a retry must
+            // start as the test arranged, not as a restart.
+            let marker = StoreBeforeStart::take(&self.restart_marker());
             match self.try_start(call_api).await {
                 Ok(daemon) => return daemon,
                 Err(conflict) => {
@@ -309,6 +335,7 @@ impl Site {
                         record.put_back();
                     }
                     store.put_back();
+                    marker.put_back();
                 }
             }
         }
