@@ -230,6 +230,15 @@ pub fn fold(msgs: &[Message], decoded: &Capture) -> Tables {
         by_index.entry(i).or_default().push(&m.kind);
     }
     t.problems.extend(decoded.problems.iter().take(10).cloned());
+    // tshark leaves a PDU longer than 4,096 octets undecoded (`wire.rs`);
+    // this view does not split them, so one is a problem, not a gap.
+    t.problems
+        .extend(decoded.oversized.iter().take(10).map(|o| {
+            format!(
+                "a {}-octet Route Monitoring PDU (frame {}) tshark did not decode",
+                o.length, o.frame
+            )
+        }));
     for (i, m) in msgs.iter().enumerate() {
         match (m.kind, m.view) {
             (PEER_UP, _) => t.peer_up += 1,
