@@ -336,12 +336,19 @@ fn update(m: &Value) -> Result<Kind, String> {
             }
             14 => {
                 let afi = num(a, "bgp.update.path_attribute.mp_reach_nlri.afi");
-                if afi != Some(2) {
-                    other.push(format!("MP_REACH_NLRI AFI {afi:?}"));
-                }
+                // IPv6 (AFI 2) from the session; IPv4 (AFI 1) too, which
+                // RFC 4760 allows and XRd's BMP Loc-RIB uses (lab/xrd-judge).
+                let hop_key = match afi {
+                    Some(1) => "bgp.update.path_attribute.mp_reach_nlri.next_hop.ipv4",
+                    Some(2) => "bgp.update.path_attribute.mp_reach_nlri.next_hop.ipv6",
+                    _ => {
+                        other.push(format!("MP_REACH_NLRI AFI {afi:?}"));
+                        "bgp.update.path_attribute.mp_reach_nlri.next_hop.ipv6"
+                    }
+                };
                 let hops: Vec<IpAddr> = a
                     .get("bgp.update.path_attribute.mp_reach_nlri.next_hop_tree")
-                    .and_then(|t| t.get("bgp.update.path_attribute.mp_reach_nlri.next_hop.ipv6"))
+                    .and_then(|t| t.get(hop_key))
                     .map(as_list)
                     .unwrap_or_default()
                     .into_iter()

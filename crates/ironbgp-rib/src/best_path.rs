@@ -6,6 +6,7 @@ use std::{
 
 use ipnetx::interfaces::IpAddress;
 use ironbgp_types::{AsPath, AsPathSegment, Asn, LocalPref, PeerType};
+use smallvec::SmallVec;
 
 use crate::{
     oracle::{AlwaysReachable, NextHopOracle},
@@ -175,27 +176,34 @@ pub fn select_best_among<'a, A: IpAddress>(
     oracle: &dyn NextHopOracle,
 ) -> Option<(PeerId, &'a Route<A>)> {
     // Step 1: exclude routes with unreachable next-hops.
-    let reachable: Vec<_> = candidates
+    let mut reachable: Set<Candidate<'a, A>> = candidates
         .into_iter()
         .filter(|(_, route)| next_hop_resolves(route, oracle))
+        .map(|(peer, route)| Candidate {
+            peer,
+            route,
+            igp_metric: None,
+            neighbor: NeighborAs::Local,
+        })
         .collect();
 
     match reachable.as_slice() {
         [] => return None,
-        [(peer, route)] => return Some((**peer, *route)),
+        [c] => return Some((*c.peer, c.route)),
         _ => {}
     }
 
     // Step 8's IGP metric, looked up once per candidate: comparing through
-    // `prefer` would ask the oracle twice per comparison.
-    let reachable: Vec<Candidate<'_, A>> = reachable
-        .into_iter()
-        .map(|(peer, route)| Candidate {
-            peer,
-            route,
-            igp_metric: route.next_hop.as_ref().and_then(|nh| oracle.igp_metric(nh)),
-        })
-        .collect();
+    // `prefer` would ask the oracle twice per comparison. The neighboring AS
+    // likewise, which (c) and the grouping below read for every pair.
+    for c in &mut reachable {
+        c.igp_metric = c
+            .route
+            .next_hop
+            .as_ref()
+            .and_then(|nh| oracle.igp_metric(nh));
+        c.neighbor = neighbor_as(&c.route.as_path);
+    }
 
     // RFC 4271 §9.1.2.2 (c): MED is only comparable within routes from the
     // same neighboring AS. A naive pairwise max_by comparator that conditionally
@@ -230,24 +238,24 @@ pub fn select_best_among<'a, A: IpAddress>(
         use_cost,
         use_age: age_applies(&survivors, use_cost),
     };
-    let mut groups: HashMap<NeighborAs, Vec<Candidate<'_, A>>> = HashMap::new();
-    for c in reachable {
-        groups
-            .entry(neighbor_as(&c.route.as_path))
-            .or_default()
-            .push(c);
+    // Each group's winner, kept as the group is walked: a group is the
+    // routes with one neighboring AS, and there are at most as many groups
+    // as routes, so a scan of the winners so far finds a route's group. A
+    // later route equal to the winner replaces it, as `max_by` keeps the
+    // last of equals (the order is total, so equal means the same route).
+    let mut winners: Set<&Candidate<'a, A>> = Set::new();
+    for c in &reachable {
+        match winners.iter_mut().find(|w| w.neighbor == c.neighbor) {
+            Some(w) => {
+                if prefer_candidates(c, w, steps) != Ordering::Less {
+                    *w = c;
+                }
+            }
+            None => winners.push(c),
+        }
     }
 
-    let group_winners: Vec<_> = groups
-        .into_values()
-        .filter_map(|group| {
-            group
-                .into_iter()
-                .max_by(|a, b| prefer_candidates(a, b, steps))
-        })
-        .collect();
-
-    group_winners
+    winners
         .into_iter()
         .max_by(|a, b| prefer_candidates(a, b, steps))
         .map(|c| (*c.peer, c.route))
@@ -346,11 +354,22 @@ fn age_applies<A: IpAddress>(survivors: &[&Candidate<'_, A>], use_cost: bool) ->
     })
 }
 
-/// A reachable candidate with its step-8 IGP metric already looked up.
+/// Candidates held inline during one selection: up to this many, selection
+/// allocates nothing (a prefix has one candidate per peer, and most have a
+/// handful). A larger set spills to the heap, which changes the cost of
+/// selection, never its result.
+const INLINE_CANDIDATES: usize = 8;
+
+/// A set of candidates, or references to them, during one selection.
+type Set<T> = SmallVec<[T; INLINE_CANDIDATES]>;
+
+/// A reachable candidate with its step-8 IGP metric and its neighboring AS
+/// already looked up.
 struct Candidate<'a, A: IpAddress> {
     peer: &'a PeerId,
     route: &'a Route<A>,
     igp_metric: Option<u32>,
+    neighbor: NeighborAs,
 }
 
 fn prefer_candidates<A: IpAddress>(
@@ -374,8 +393,8 @@ fn prefer_candidates<A: IpAddress>(
 /// elimination as the RFC's procedure describes — `LOCAL_PREF` (§9.1.2), (a)
 /// AS path length, (b) ORIGIN, (c) MED among routes from the same neighboring
 /// AS, then (d) with this crate's source-type ranking (local, eBGP, iBGP).
-fn contenders<'s, 'a, A: IpAddress>(set: &'s [Candidate<'a, A>]) -> Vec<&'s Candidate<'a, A>> {
-    let mut left: Vec<&Candidate<'a, A>> = set.iter().collect();
+fn contenders<'s, 'a, A: IpAddress>(set: &'s [Candidate<'a, A>]) -> Set<&'s Candidate<'a, A>> {
+    let mut left: Set<&Candidate<'a, A>> = set.iter().collect();
     // LOCAL_PREF, (a) and (b): keep the routes tied for best on each in turn.
     for step in [
         |a: &Route<A>, b: &Route<A>| {
@@ -401,10 +420,9 @@ fn contenders<'s, 'a, A: IpAddress>(set: &'s [Candidate<'a, A>]) -> Vec<&'s Cand
     let med = |c: &Candidate<'a, A>| c.route.med.map_or(0, ironbgp_types::Med::as_u32);
     let snapshot = left.clone();
     left.retain(|m| {
-        let nm = neighbor_as(&m.route.as_path);
         !snapshot
             .iter()
-            .any(|n| neighbor_as(&n.route.as_path) == nm && med(n) < med(m))
+            .any(|n| n.neighbor == m.neighbor && med(n) < med(m))
     });
     // (d) and local origin: keep the best source type.
     if let Some(best) = left.iter().map(|c| peer_type_rank(c.route.peer_type)).max() {
@@ -2656,3 +2674,7 @@ mod cost_step_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "best_path_before_tests.rs"]
+mod before_tests;
