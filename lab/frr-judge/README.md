@@ -40,6 +40,22 @@ MP_REACH_NLRI or MP_UNREACH_NLRI (RFC 7606 §3(g) makes it malformed, and
 splitting it would hide that). `captures/summary.json` counts them
 (`oversized_messages`).
 
+**Messages tshark loses.** tshark 4.6 can drop a message whose first
+octets end a segment it marked "window full": it shows the rest only as an
+empty "Continuation" (seen in a large load run). So the
+runner counts octets: the messages tshark decoded must account for every
+payload octet each side sent (`wire::undecoded`). Where they don't, the
+runner frames that side's messages itself, from the captured segments put
+in place by sequence number and split by each message's own length
+(`wire::delivered`, which gives each message the frame after which a
+receiver holds all of it). In each frame where tshark read a different
+number of octets (`wire::short_frames`), tshark decodes the framed
+messages again, one per packet, and they replace what it read there
+(`wire::replace_frames`). Octets still unaccounted for fail
+`harness.capture`. `captures/summary.json` lists the frames replaced
+(`recovered_frames`). `ironbgp-lab decode-capture --dir <run>/captures`
+decodes a saved capture again offline.
+
 **Expected state** is the ledger folded, last request wins (RFC 4271
 §9.2.1.1: "the last route selected SHALL be advertised"). The route the
 router must hold for a requested one is derived from RFC 4271 in
@@ -75,7 +91,8 @@ driver's RPCs (`harness.driver`), reading the router (`harness.router_read`),
 the capture (`harness.capture`: tcpdump reports no drops, no byte of
 the session is missing from the capture in either direction, between the
 segments captured or before what the other side acknowledged
-(`wire::uncaptured`), and every BGP message decodes; tshark reassembles
+(`wire::uncaptured`), and every BGP message decodes and every payload
+octet belongs to one (`wire::undecoded`); tshark reassembles
 segments out of order, since a segment dropped by a cut link crosses only
 after later ones), how many times ironbgpd started
 (`harness.speaker_starts`: a start the scenario did not cause is a crash),

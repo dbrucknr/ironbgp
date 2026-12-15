@@ -705,6 +705,19 @@ async fn capture_view(lab: &Lab, dir: &mut RunDir) -> Result<wire::Capture, Stri
         Duration::from_secs(300),
     )
     .await?;
+    decode_capture(&dest).await
+}
+
+/// Decodes a run's `captures/` folder (`session.pcap`, `tcpdump.stderr`)
+/// and writes its `summary.json`: what `judge` does once the capture has
+/// stopped, and what `ironbgp-lab decode-capture` does again offline.
+///
+/// # Errors
+///
+/// A tshark failure, or any problem the capture has; the summary is
+/// written either way.
+#[allow(clippy::too_many_lines)]
+pub async fn decode_capture(dest: &Path) -> Result<wire::Capture, String> {
     let stderr = std::fs::read_to_string(dest.join("tcpdump.stderr")).unwrap_or_default();
     let dropped = stderr
         .lines()
@@ -756,7 +769,7 @@ async fn capture_view(lab: &Lab, dir: &mut RunDir) -> Result<wire::Capture, Stri
         Duration::from_secs(1800),
     )
     .await?;
-    let gaps = wire::uncaptured(&tcp.stdout)?;
+    let (gaps, payload) = wire::tcp_view(&tcp.stdout)?;
     let lost = gaps.len();
     if lost > 0 {
         problems.push(format!(
@@ -797,8 +810,15 @@ async fn capture_view(lab: &Lab, dir: &mut RunDir) -> Result<wire::Capture, Stri
     let file = std::fs::File::open(&json_path).map_err(|e| e.to_string())?;
     let mut cap = wire::decode(file)?;
     if !cap.oversized.is_empty() {
-        decode_oversized(&mut cap, &mount, &dest).await?;
+        decode_oversized(&mut cap, &mount, dest).await?;
     }
+    // Every captured payload byte read as part of a BGP message: where
+    // tshark's reassembly lost one, frame that side's bytes here and have
+    // tshark decode the messages of the frames it fell short in.
+    if !wire::undecoded(&cap, &payload).is_empty() {
+        recover_undecoded(&mut cap, &payload, &mount, dest).await?;
+    }
+    problems.extend(wire::undecoded(&cap, &payload).into_iter().take(10));
     // When each connection closed: a reset stands in for a withdrawal only
     // up to then (`checks`).
     let closes = run_ok(
@@ -831,11 +851,13 @@ async fn capture_view(lab: &Lab, dir: &mut RunDir) -> Result<wire::Capture, Stri
     if cap.sessions().is_empty() {
         problems.push("no UPDATE from the speaker in the capture".into());
     }
-    dir.write_json(
-        "captures/summary.json",
-        &json!({"frames_with_bgp": cap.frames, "messages": cap.msgs.len(), "updates_from_speaker": cap.updates(), "closes": cap.closes,
-                "sessions": cap.sessions(), "oversized_messages": cap.oversized.len(), "tcpdump": stderr, "lost_segments": lost, "problems": cap.problems}),
-    );
+    let summary = json!({"frames_with_bgp": cap.frames, "messages": cap.msgs.len(), "updates_from_speaker": cap.updates(), "closes": cap.closes,
+                "sessions": cap.sessions(), "oversized_messages": cap.oversized.len(), "recovered_frames": cap.recovered, "continuations": cap.continuations, "decoded_bytes": cap.decoded_bytes.iter().map(|((s, f), b)| format!("stream {s} from_speaker {f}: {b}")).collect::<Vec<_>>(), "tcpdump": stderr, "lost_segments": lost, "problems": cap.problems});
+    std::fs::write(
+        dest.join("summary.json"),
+        serde_json::to_vec_pretty(&summary).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
     // The JSON is large and can be made again from the pcap.
     let _ = std::fs::remove_file(&json_path);
     if problems.is_empty() {
@@ -993,6 +1015,149 @@ async fn decode_oversized(cap: &mut wire::Capture, mount: &str, dest: &Path) -> 
 }
 
 /// Bytes from tshark's hex, with or without colons.
+/// Decodes again the messages of each frame in which tshark read fewer
+/// octets than `wire::delivered` frames there (`wire::short_frames`), and
+/// puts them in place of what it read (`wire::replace_frames`). The
+/// framing is this harness's; the decoding is still tshark's.
+#[allow(clippy::too_many_lines)]
+async fn recover_undecoded(
+    cap: &mut wire::Capture,
+    payload: &wire::PayloadBytes,
+    mount: &str,
+    dest: &Path,
+) -> Result<(), String> {
+    let speaker = super::model::SPEAKER_V4.to_string();
+    for ((stream, src), bytes) in payload {
+        let from_speaker = *src == speaker;
+        if cap.decoded_bytes.get(&(*stream, from_speaker)).copied() == Some(*bytes) {
+            continue;
+        }
+        let filter = format!("tcp.stream == {stream} && ip.src == {src} && tcp.len > 0");
+        let out = run_ok(
+            "docker",
+            &[
+                "run",
+                "--rm",
+                "--network",
+                "none",
+                "-v",
+                mount,
+                TSHARK_IMAGE,
+                "tshark",
+                "-r",
+                "/c/session.pcap",
+                "-Y",
+                &filter,
+                "-T",
+                "fields",
+                "-e",
+                "frame.number",
+                "-e",
+                "frame.time_epoch",
+                "-e",
+                "tcp.seq",
+                "-e",
+                "tcp.payload",
+            ],
+            Duration::from_secs(1800),
+        )
+        .await?;
+        let mut segs = Vec::new();
+        for line in out.stdout.lines().filter(|l| !l.trim().is_empty()) {
+            let f: Vec<&str> = line.split('\t').collect();
+            let bad = || format!("tshark segments: {:?}", line.get(..80).unwrap_or(line));
+            if f.len() < 4 {
+                return Err(bad());
+            }
+            segs.push(wire::Segment {
+                frame: f[0].trim().parse().map_err(|_| bad())?,
+                t: f[1].trim().parse().map_err(|_| bad())?,
+                seq: f[2].trim().parse().map_err(|_| bad())?,
+                data: unhex(f[3].trim())?,
+            });
+        }
+        let framed =
+            wire::delivered(&segs).map_err(|e| format!("stream {stream} from {src}: {e}"))?;
+        let short = wire::short_frames(cap, *stream, from_speaker, &framed);
+        let mut msgs = Vec::new();
+        let mut counts = Vec::new();
+        for f in framed.iter().filter(|f| short.contains(&f.frame)) {
+            let pieces = if f.bytes.len() > 4096 {
+                if !cap.extended.contains(&(*stream, !from_speaker)) {
+                    return Err(format!(
+                        "a {}-octet message at {} to a peer that did not advertise Extended Message (RFC 8654 §4)",
+                        f.bytes.len(),
+                        f.t
+                    ));
+                }
+                wire::split_update(&f.bytes)?
+            } else {
+                vec![f.bytes.clone()]
+            };
+            counts.push(pieces.len());
+            msgs.extend(pieces.into_iter().map(|pdu| bmp::Message {
+                kind: bmp::ROUTE_MONITORING,
+                view: Some(bmp::View::Other(0)),
+                pdu: Some(pdu),
+            }));
+        }
+        let name = format!(
+            "recovered-{stream}-{}",
+            if from_speaker { "speaker" } else { "router" }
+        );
+        let pcap = dest.join(format!("{name}.pcap"));
+        let mut file = std::fs::File::create(&pcap).map_err(|e| e.to_string())?;
+        bmp::bgp_pcap(&msgs, &mut file)?;
+        drop(file);
+        let json = dest.join(format!("{name}.json"));
+        run_to_file(
+            "docker",
+            &[
+                "run",
+                "--rm",
+                "--network",
+                "none",
+                "-v",
+                mount,
+                TSHARK_IMAGE,
+                "tshark",
+                "-r",
+                &format!("/c/{name}.pcap"),
+                "-Y",
+                "bgp",
+                "-T",
+                "json",
+                "--no-duplicate-keys",
+                "-J",
+                "frame ip ipv6 tcp bgp",
+            ],
+            &json,
+            Duration::from_secs(1800),
+        )
+        .await?;
+        let decoded = wire::decode(std::fs::File::open(&json).map_err(|e| e.to_string())?)?;
+        let _ = std::fs::remove_file(&json);
+        if !decoded.problems.is_empty()
+            || !decoded.oversized.is_empty()
+            || decoded.msgs.len() != msgs.len()
+        {
+            return Err(format!(
+                "stream {stream} from {src}: {} message(s) framed again, {} decoded, problems {:?}",
+                msgs.len(),
+                decoded.msgs.len(),
+                decoded.problems
+            ));
+        }
+        let mut kinds = decoded.msgs.into_iter().map(|m| m.kind);
+        let grouped = counts
+            .iter()
+            .map(|n| kinds.by_ref().take(*n).collect())
+            .collect();
+        wire::replace_frames(cap, *stream, from_speaker, &framed, &short, grouped)?;
+    }
+    Ok(())
+}
+
 fn unhex(hex: &str) -> Result<Vec<u8>, String> {
     let h: Vec<u8> = hex.bytes().filter(|b| *b != b':').collect();
     if !h.len().is_multiple_of(2) {

@@ -111,6 +111,13 @@ enum Command {
         #[arg(long, default_value_t = 5.0)]
         settle: f64,
     },
+    /// Decodes a judge run's captures/ folder again, as the judge did
+    /// (tshark, the byte checks, the messages tshark lost framed again),
+    /// rewrites its summary.json and prints it. Needs docker for tshark.
+    DecodeCapture {
+        #[arg(long)]
+        dir: PathBuf,
+    },
 }
 
 #[derive(Args, Clone)]
@@ -809,6 +816,19 @@ async fn main() -> ExitCode {
                 eprintln!("ironbgp-lab: {e}");
             }
             ExitCode::FAILURE
+        }
+        Command::DecodeCapture { dir } => {
+            let r = ironbgp_lab::judge::run::decode_capture(&dir).await;
+            if let Ok(s) = std::fs::read_to_string(dir.join("summary.json")) {
+                println!("{s}");
+            }
+            match r {
+                Ok(_) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("ironbgp-lab: {e}");
+                    ExitCode::FAILURE
+                }
+            }
         }
         Command::ProbeJudge { dir, settle } => match probe_judge(&dir, settle) {
             Ok(s) => {
