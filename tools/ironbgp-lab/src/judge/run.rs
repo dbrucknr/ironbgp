@@ -819,6 +819,151 @@ async fn drive_and_judge(opts: &Opts, lab: &Lab, dir: &mut RunDir, rec: &mut Rec
     print_summary(&checks);
 }
 
+/// A recorded run judged again, offline: what [`rejudge`] gives.
+pub struct Rejudged {
+    pub checks: Vec<checks::Check>,
+    /// What the run directory does not hold, so that the verdicts depending
+    /// on it can differ from the recorded ones.
+    pub notes: Vec<String>,
+}
+
+/// Judges a recorded run again, offline, with this build's verdicts, from
+/// what its run directory holds: `run.json` (scenario, router, limits,
+/// Graceful Restart), the ledger (and the `CompleteReplay` calls noted in
+/// it), the session capture (decoded again by tshark in `work`, so the
+/// recorded `captures/summary.json` is left alone), the speaker's log (its
+/// starts), the router's final tables (FRR's JSON, or XRd's BMP stream) and
+/// the session count the scenario expected (the recorded `judge.sessions`).
+/// Needs docker for tshark; starts no lab.
+///
+/// # Errors
+///
+/// A file the run directory lacks or that does not parse, or a capture or
+/// BMP stream that cannot be decoded.
+#[allow(clippy::too_many_lines)]
+pub async fn rejudge(run_dir: &Path, work: &Path) -> Result<Rejudged, String> {
+    let read = |name: &str| {
+        std::fs::read_to_string(run_dir.join(name)).map_err(|e| format!("{name}: {e}"))
+    };
+    let mut notes = Vec::new();
+    let meta: serde_json::Value =
+        serde_json::from_str(&read("run.json")?).map_err(|e| format!("run.json: {e}"))?;
+    let o = &meta["opts"];
+    let name = o["scenario"].as_str().ok_or("run.json: no scenario")?;
+    let scenario = Scenario::ALL
+        .into_iter()
+        .find(|s| s.name() == name)
+        .ok_or_else(|| format!("run.json: unknown scenario {name}"))?;
+    let kind = match o["router"].as_str() {
+        Some("Frr") => router::Kind::Frr,
+        Some("Xrd") => router::Kind::Xrd,
+        other => return Err(format!("run.json: router {other:?}")),
+    };
+    let graceful_restart = o["graceful_restart"].as_bool().unwrap_or(false);
+    let limit = |k: &str| o[k].as_f64().ok_or_else(|| format!("run.json: no {k}"));
+    let (latency_limit, withdraw_limit) = (limit("latency_limit")?, limit("withdraw_limit")?);
+    if !o["mutant"].is_null() {
+        notes.push(format!("the run had mutant {}", o["mutant"]));
+    }
+
+    let entries = super::model::read_ledger(&read("ledger.jsonl")?)?;
+    let expected = Expected::fold(&entries);
+    let mut replays = Vec::new();
+    for e in &entries {
+        if let super::model::What::Note { text } = &e.what
+            && let Some((at, outcome)) = noted_replay(text)
+        {
+            if at.is_none() {
+                notes.push("CompleteReplay timed by its answer, not its call".into());
+            }
+            replays.push((at.unwrap_or(e.t), outcome.to_owned()));
+        }
+    }
+
+    let caps = work.join("captures");
+    std::fs::create_dir_all(&caps).map_err(|e| e.to_string())?;
+    for f in ["session.pcap", "tcpdump.stderr"] {
+        std::fs::copy(run_dir.join("captures").join(f), caps.join(f))
+            .map_err(|e| format!("captures/{f}: {e}"))?;
+    }
+    let cap = decode_capture(&caps).await?;
+
+    let starts = start_times(&read("logs/speaker.log")?);
+    let (ribs, filtered) = match kind {
+        router::Kind::Frr => {
+            let mut ribs = BTreeMap::new();
+            let mut filtered = BTreeMap::new();
+            for f in Family::ALL {
+                let afi = f.name();
+                ribs.insert(
+                    f,
+                    super::rib::parse_rib(&read(&format!("router/final-rib-{afi}.json"))?)?,
+                );
+                filtered.insert(
+                    f,
+                    super::rib::parse_filtered(&read(&format!(
+                        "router/final-filtered-{afi}.json"
+                    ))?)?,
+                );
+            }
+            (ribs, filtered)
+        }
+        router::Kind::Xrd => router::recorded_xr_tables(&run_dir.join("bmp")).await?,
+    };
+    let recorded: Vec<serde_json::Value> =
+        serde_json::from_str(&read("judge.json")?).map_err(|e| format!("judge.json: {e}"))?;
+    let expect_sessions = recorded
+        .iter()
+        .find(|c| c["id"] == "judge.sessions")
+        .and_then(|c| c["detail"]["expected"].as_u64())
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or("judge.json: no judge.sessions expected count")?;
+    let opts_gr = graceful_restart && kind == router::Kind::Frr;
+    if opts_gr
+        && matches!(
+            reset_of(scenario),
+            checks::Reset::SpeakerRestart | checks::Reset::HoldExpiry
+        )
+    {
+        notes.push(
+            "FRR's reads during the outage are not recorded: judge.gr.retained.* judges none"
+                .into(),
+        );
+    }
+    let checks = checks::judge(&Inputs {
+        expected: &expected,
+        capture: &cap,
+        rib: &ribs,
+        filtered: &filtered,
+        latency_limit,
+        withdraw_limit,
+        expect_sessions,
+        refusal: scenario.refusal(),
+        partition: scenario.partition(),
+        gr: graceful_restart.then(|| checks::Gr {
+            restart_time: GR_RESTART_TIME,
+            starts: &starts,
+            replays: &replays,
+            reset: reset_of(scenario),
+            outage_reads: &[],
+        }),
+    });
+    Ok(Rejudged { checks, notes })
+}
+
+/// A `CompleteReplay` the ledger notes (`Driver::complete_replay`): the
+/// call's time, which older ledgers leave out, and its outcome.
+fn noted_replay(text: &str) -> Option<(Option<f64>, &str)> {
+    let (_, tail) = text.strip_prefix("CompleteReplay(")?.split_once(')')?;
+    match tail.strip_prefix(" called at ") {
+        Some(r) => {
+            let (t, outcome) = r.split_once(": ")?;
+            Some((Some(t.parse().ok()?), outcome))
+        }
+        None => Some((None, tail.strip_prefix(": ")?)),
+    }
+}
+
 /// The time of each ironbgpd start the speaker's entrypoint logged
 /// (`<lab>: ironbgpd start <n> at <epoch seconds>`), in order.
 fn start_times(log: &str) -> Vec<f64> {
@@ -1441,6 +1586,22 @@ mod tests {
 
     /// The pilot's settings land in `[daemon]`, not under `[[peers]]`, and a
     /// mutant's setting replaces its line or is added there.
+    #[test]
+    fn a_noted_replay_is_read_back_with_its_call_time_when_noted() {
+        assert_eq!(
+            super::noted_replay("CompleteReplay(abc) called at 12.500000: Released"),
+            Some((Some(12.5), "Released"))
+        );
+        assert_eq!(
+            super::noted_replay("CompleteReplay(abc): AlreadyComplete"),
+            Some((None, "AlreadyComplete"))
+        );
+        assert_eq!(
+            super::noted_replay("router read while the session is down"),
+            None
+        );
+    }
+
     #[test]
     fn the_graceful_restart_configurations_are_written_where_they_apply() {
         let common = "# c\n[daemon]\nlocal_as = 64496\n\n[[peers]]\naddress = \"198.51.100.1\"\n";

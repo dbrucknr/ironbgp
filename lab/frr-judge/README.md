@@ -54,7 +54,12 @@ messages again, one per packet, and they replace what it read there
 (`wire::replace_frames`). Octets still unaccounted for fail
 `harness.capture`. `captures/summary.json` lists the frames replaced
 (`recovered_frames`). `ironbgp-lab decode-capture --dir <run>/captures`
-decodes a saved capture again offline.
+decodes a saved capture again offline. `ironbgp-lab rejudge --dir <run>
+--work <new dir>` judges a recorded run again with the current build's
+verdicts and prints each beside the recorded one, so that a change to a
+verdict can be shown on the captures it was made for. It reads only the
+run directory; what that does not hold (FRR's reads during an outage) it
+names. It exits 0 only when every verdict is unchanged.
 
 **Expected state** is the ledger folded, last request wins (RFC 4271
 §9.2.1.1: "the last route selected SHALL be advertised"). The route the
@@ -80,7 +85,7 @@ which records each `SetExportDefault`.
 | `judge.wire.set.<f>` | the routes the last session ended with on the wire (its UPDATEs folded) are not exactly the expected set (refused routes included: the speaker must still send them) |
 | `judge.wire.attrs.<f>` | a route as last sent differs from the expected one, including LOCAL_PREF or an unknown attribute on the wire |
 | `judge.last_intent.<f>` | a prefix requested more than once does not end, on the wire and in the router, in its last requested state |
-| `judge.latency.<f>` | a request not replaced within its limit is not on the wire within that limit, measured from its ledger time to the first UPDATE that puts the prefix in the requested state; p50, p99 and max are reported. The limit is `--latency-limit` (60 s) for an announcement and `--withdraw-limit` (10 s) for a withdrawal. A session reset takes the router's routes away, so it stands in for a withdrawal, timed at the connection's first FIN or RST in the capture, the next session's start, or a negotiated hold time after the speaker's last message on it (RFC 4271 §4.2, §6.5), whichever is first (a cut can keep the FIN or RST out of the capture until after the restore), and only within the withdrawal limit: a withdrawal lost before a later reset fails. Each withdrawal a reset stood in for is counted and listed (`withdrawals_delivered_by_reset` in `judge.json`) |
+| `judge.latency.<f>` | a request not replaced within its limit is not on the wire within that limit, measured from its ledger time to the first UPDATE that puts the prefix in the requested state; p50, p99 and max are reported. The limit is `--latency-limit` (60 s) for an announcement and `--withdraw-limit` (10 s) for a withdrawal. A session reset takes the router's routes away, so it stands in for a withdrawal, timed at the connection's first FIN or RST in the capture, the next session's start, or a negotiated hold time after the speaker's last message on it (RFC 4271 §4.2, §6.5), whichever is first (a cut can keep the FIN or RST out of the capture until after the restore; `session_ends` in `judge.json` gives each bound and which one decided), and only within the withdrawal limit: a withdrawal lost before a later reset fails. Each withdrawal a reset stood in for is counted and listed (`withdrawals_delivered_by_reset` in `judge.json`) |
 | `judge.churn.<f>` | in any session, an UPDATE repeats what the router already holds (RFC 4271 §9.2: "SHOULD NOT advertise ... the same BGP route as was previously advertised"; a ROUTE-REFRESH from the router allows each prefix of its family one unchanged copy, used up once), moves a prefix to a state nobody asked for or back past one already delivered (a withdraw and re-announce nobody asked for), or a prefix changes more often than it was asked to, plus one resynchronisation per session |
 | `judge.refusal.<f>` | (`low`, `refusal`) the routes FRR's policy refused are not exactly those the ledger put in the refused ranges, or none were sent there |
 | `judge.partition` | (`partition-short`, `partition-long`) a BGP message was captured on the link while the lab had it cut (the cut did not hold), no request was made while it was cut (the cut tested nothing), or a cut was never restored. While the link is cut nothing can cross it, so `judge.latency` does not count the time from the cut to the first BGP message the link carries after the restore, in either direction (TCP resumes at its next retransmission, which can come well after the restore). `judge.json` lists each cut, how long it lasted and when traffic resumed |

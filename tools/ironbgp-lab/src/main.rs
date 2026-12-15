@@ -118,6 +118,18 @@ enum Command {
         #[arg(long)]
         dir: PathBuf,
     },
+    /// Judges a recorded judge run again with this build's verdicts, offline
+    /// (`judge::run::rejudge`), and prints each verdict beside the recorded
+    /// one, then how each session but the last was taken to end. Writes
+    /// the result to `<work>/judge.json`; the run directory is left as it
+    /// is. Needs docker for tshark. Exits 0 when no verdict changed.
+    Rejudge {
+        #[arg(long)]
+        dir: PathBuf,
+        /// A new directory for the capture decoded again and the result.
+        #[arg(long)]
+        work: PathBuf,
+    },
 }
 
 #[derive(Args, Clone)]
@@ -891,6 +903,14 @@ async fn main() -> ExitCode {
                 }
             }
         }
+        Command::Rejudge { dir, work } => match rejudge(&dir, &work).await {
+            Ok(true) => ExitCode::SUCCESS,
+            Ok(false) => ExitCode::from(1),
+            Err(e) => {
+                eprintln!("ironbgp-lab: {e}");
+                ExitCode::from(2)
+            }
+        },
         Command::ProbeJudge { dir, settle } => match probe_judge(&dir, settle) {
             Ok(s) => {
                 println!("{s}");
@@ -1048,22 +1068,74 @@ fn print_measurements(results: &Path) {
     }
 }
 
+/// `ironbgp-lab rejudge`: whether every verdict is as recorded.
+async fn rejudge(dir: &Path, work: &Path) -> Result<bool, String> {
+    if work.exists() {
+        return Err(format!("{} exists; give a new directory", work.display()));
+    }
+    let r = ironbgp_lab::judge::run::rejudge(dir, work).await?;
+    let now = serde_json::to_string_pretty(&r.checks).map_err(|e| e.to_string())?;
+    std::fs::write(work.join("judge.json"), now).map_err(|e| e.to_string())?;
+    let text = std::fs::read_to_string(dir.join("judge.json")).map_err(|e| e.to_string())?;
+    let recorded: Vec<serde_json::Value> =
+        serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let mut same = true;
+    let ids: std::collections::BTreeSet<&str> = recorded
+        .iter()
+        .filter_map(|c| c["id"].as_str())
+        .chain(r.checks.iter().map(|c| c.id.as_str()))
+        .collect();
+    let shown = |p: Option<bool>| match p {
+        Some(true) => "pass",
+        Some(false) => "FAIL",
+        None => "absent",
+    };
+    for id in ids {
+        let was = recorded.iter().find(|c| c["id"] == id);
+        let is = r.checks.iter().find(|c| c.id == id);
+        let (wp, ip) = (was.and_then(|c| c["pass"].as_bool()), is.map(|c| c.pass));
+        let (wr, ir) = (
+            was.and_then(|c| c["reason"].as_str()).unwrap_or(""),
+            is.map_or("", |c| c.reason.as_str()),
+        );
+        let mark = if wp != ip {
+            same = false;
+            "changed"
+        } else if wr != ir {
+            same = false;
+            "reason changed"
+        } else {
+            "same"
+        };
+        println!("{id}: recorded {}, now {} ({mark})", shown(wp), shown(ip));
+    }
+    if let Some(c) = r.checks.iter().find(|c| c.id.starts_with("judge.latency")) {
+        for e in c.detail["session_ends"].as_array().into_iter().flatten() {
+            println!("session end: {e}");
+        }
+    }
+    for n in &r.notes {
+        println!("note: {n}");
+    }
+    Ok(same)
+}
+
 #[cfg(test)]
 mod tests {
     use super::scenarios;
     use ironbgp_lab::judge::router::Kind;
 
-    /// `all` at XRd leaves out the partitions, which need FRR; naming one
-    /// there is an error; at FRR `all` is every scenario.
+    /// Every scenario runs at both routers: the partitions cut BGP alone at
+    /// `XRd` (`scenarios::link_qdisc`), the whole link at FRR.
     #[test]
-    fn all_leaves_out_what_the_router_cannot_run() {
+    fn all_is_every_scenario_at_both_routers() {
         let all = ["all".to_owned()];
         let frr = scenarios(&all, Kind::Frr).unwrap();
         let xrd = scenarios(&all, Kind::Xrd).unwrap();
-        assert_eq!(frr.len(), 19);
-        assert_eq!(xrd.len(), 17);
-        assert!(xrd.iter().all(|s| !s.partition()));
-        assert!(scenarios(&["partition-short".to_owned()], Kind::Xrd).is_err());
+        assert_eq!(frr.len(), 20);
+        assert_eq!(xrd, frr);
+        assert!(xrd.iter().any(|s| s.partition()));
+        assert!(scenarios(&["partition-short".to_owned()], Kind::Xrd).is_ok());
         assert!(scenarios(&["partition-long".to_owned()], Kind::Frr).is_ok());
         assert!(scenarios(&["cuts".to_owned()], Kind::Xrd).is_ok());
     }

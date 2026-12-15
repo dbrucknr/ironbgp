@@ -104,8 +104,8 @@ impl Scenario {
         matches!(self, Scenario::PartitionShort | Scenario::PartitionLong)
     }
 
-    /// Whether the scenario can run against `router`: the partitions cut
-    /// the link with netem in FRR's container and read FRR's hold time.
+    /// Whether the scenario can run against `router`: every one can since
+    /// the partitions cut BGP alone at `XRd` (`link_qdisc`).
     #[must_use]
     pub fn runs_on(self, router: super::router::Kind) -> bool {
         let _ = router;

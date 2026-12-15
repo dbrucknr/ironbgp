@@ -496,50 +496,15 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
             .sum()
     };
 
-    // The state each session ended with is gone when its connection closes
-    // (the first FIN or RST on it); the last session's is the end. Without a
-    // close in the capture, the next session's start stands in: later than
-    // the real close, so it excuses no more than the close would.
-    let stream_end: BTreeMap<u64, f64> = w
-        .span
+    let ends = session_ends(inp.capture, &w, &sessions);
+    let stream_end: BTreeMap<u64, f64> = ends.iter().map(|(s, e)| (*s, e.at)).collect();
+    let ends_detail: Vec<Value> = ends
         .iter()
-        .filter(|(s, _)| Some(**s) != w.last && sessions.contains(s))
-        .map(|(s, (start, end))| {
-            let next = w
-                .span
-                .iter()
-                .filter(|(o, (b, _))| sessions.contains(o) && *b > *start)
-                .map(|(_, (b, _))| *b)
-                .reduce(f64::min);
-            // RFC 4271 §4.2: the Hold Time in use is "the smaller of its
-            // configured Hold Time and the Hold Time received in the OPEN",
-            // and §6.5: when it expires the session ends. The router last
-            // heard the speaker on this connection at its last captured
-            // message, so its session ended a hold time after that at the
-            // latest, though a cut link can keep the FIN or RST out of the
-            // capture until long after (seen at XRd, where the cut drops
-            // BGP only and XR's RST came after the restore).
-            let held = match (
-                inp.capture.hold_times.get(&(*s, true)),
-                inp.capture.hold_times.get(&(*s, false)),
-            ) {
-                // A Hold Time is two octets (RFC 4271 §4.2): exact in f64.
-                (Some(a), Some(b)) if (*a).min(*b) > 0 => inp
-                    .capture
-                    .msgs
-                    .iter()
-                    .filter(|m| m.stream == *s && m.from_speaker)
-                    .map(|m| m.t)
-                    .reduce(f64::max)
-                    .map(|last| last + f64::from(u16::try_from((*a).min(*b)).unwrap_or(u16::MAX))),
-                _ => None,
-            };
-            let at = [inp.capture.closes.get(s).copied(), next, held]
-                .into_iter()
-                .flatten()
-                .reduce(f64::min)
-                .unwrap_or(*end);
-            (*s, at)
+        .map(|(s, e)| {
+            json!({
+                "stream": s, "close": e.close, "next_session": e.next,
+                "hold_bound": e.held, "end": e.at, "decided_by": e.by,
+            })
         })
         .collect();
 
@@ -794,6 +759,7 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
                 "p50_s": percentile(&lat, 0.5), "p99_s": percentile(&lat, 0.99),
                 "max_s": lat.last(),
                 "examples": late,
+                "session_ends": ends_detail,
             }),
         ));
 
@@ -939,6 +905,88 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
 }
 
 /// The wire state `stream` ended with, for `f`: its UPDATEs folded.
+/// When the router lost a session other than the last: the earliest of
+/// three bounds, each of which the router's session cannot outlast.
+struct SessionEnd {
+    /// The first FIN or RST of the connection in the capture. A cut link
+    /// can keep it out of the capture until long after (seen at XRd, where
+    /// the cut drops BGP only and XR's RST came after the restore).
+    close: Option<f64>,
+    /// The first message of the next session (a stream in which the speaker
+    /// sent an UPDATE, so one the router accepted). With Graceful Restart
+    /// the router "MUST treat the subsequent open connection from the peer
+    /// as an indication of the termination of the old TCP session" (RFC
+    /// 4724 §4.2); without it, "a connection collision with an existing BGP
+    /// connection that is in the Established state causes closing of the
+    /// newly created connection" (RFC 4271 §6.8), so a new session the
+    /// router accepted means the old one was gone.
+    next: Option<f64>,
+    /// The negotiated Hold Time after the speaker's last captured message
+    /// on the connection. RFC 4271 §4.2: the router calculates "the value
+    /// of the Hold Timer by using the smaller of its configured Hold Time
+    /// and the Hold Time received in the OPEN message", the "maximum number
+    /// of seconds that may elapse between the receipt of successive
+    /// KEEPALIVE and/or UPDATE messages from the sender"; §6.5 and §8
+    /// (HoldTimer_Expires, Event 10): when it expires the router "releases
+    /// all BGP resources" and "drops the TCP connection". Every message the
+    /// speaker sent counts as heard, which can only make the bound later. A
+    /// message the router heard and the capture missed would make it early;
+    /// the capture's drop count and byte checks (`harness.capture`) rule
+    /// that out.
+    held: Option<f64>,
+    at: f64,
+    by: &'static str,
+}
+
+fn session_ends(cap: &Capture, w: &Wire, sessions: &BTreeSet<u64>) -> BTreeMap<u64, SessionEnd> {
+    w.span
+        .iter()
+        .filter(|(s, _)| Some(**s) != w.last && sessions.contains(s))
+        .map(|(s, (start, end))| {
+            let next = w
+                .span
+                .iter()
+                .filter(|(o, (b, _))| sessions.contains(o) && *b > *start)
+                .map(|(_, (b, _))| *b)
+                .reduce(f64::min);
+            let held = match (
+                cap.hold_times.get(&(*s, true)),
+                cap.hold_times.get(&(*s, false)),
+            ) {
+                // A Hold Time is two octets (RFC 4271 §4.2): exact in f64.
+                (Some(a), Some(b)) if (*a).min(*b) > 0 => cap
+                    .msgs
+                    .iter()
+                    .filter(|m| m.stream == *s && m.from_speaker)
+                    .map(|m| m.t)
+                    .reduce(f64::max)
+                    .map(|last| last + f64::from(u16::try_from((*a).min(*b)).unwrap_or(u16::MAX))),
+                _ => None,
+            };
+            let close = cap.closes.get(s).copied();
+            let (at, by) = [
+                (close, "close"),
+                (next, "next session"),
+                (held, "hold time"),
+            ]
+            .into_iter()
+            .filter_map(|(t, by)| t.map(|t| (t, by)))
+            .reduce(|a, b| if b.0 < a.0 { b } else { a })
+            .unwrap_or((*end, "last message"));
+            (
+                *s,
+                SessionEnd {
+                    close,
+                    next,
+                    held,
+                    at,
+                    by,
+                },
+            )
+        })
+        .collect()
+}
+
 fn stream_end_state(w: &Wire, stream: u64, f: Family) -> BTreeMap<Net, Arc<PeerRoute>> {
     let mut out = BTreeMap::new();
     for (p, evs) in w.events.iter().filter(|(p, _)| p.family() == f) {
@@ -1704,6 +1752,147 @@ mod tests {
         // (60): that stands in, 30 s late.
         assert_eq!(failed(&run(&c, Some(180))), vec!["judge.latency.ipv4"]);
         assert_eq!(failed(&run(&c, None)), vec!["judge.latency.ipv4"]);
+    }
+
+    /// The hold-time bound's fixture: `good()`'s session (the speaker last
+    /// sent at 20.1) with no close captured unless `close`, a withdrawal of
+    /// 198.18.0.1/32 asked at `asked` and never sent, any `extra` speaker
+    /// messages on the old connection, and a next session at 60 that leaves
+    /// the prefix out. Judged with the router's OPEN offering `hold` (the
+    /// speaker's offers 90), or with no Hold Time decoded.
+    fn held_case(asked: f64, close: Option<f64>, extra: &[(f64, Kind)]) -> Case {
+        let mut c = good();
+        c.closes.clear();
+        if let Some(t) = close {
+            c.closes.insert(0, t);
+        }
+        c.ask(
+            asked,
+            What::Withdraw {
+                prefix: n("198.18.0.1/32"),
+            },
+        );
+        for (t, kind) in extra {
+            c.msgs.push(Msg {
+                t: *t,
+                stream: 0,
+                from_speaker: true,
+                kind: kind.clone(),
+            });
+        }
+        c.msgs.push(Msg {
+            t: 60.0,
+            stream: 1,
+            from_speaker: true,
+            kind: Kind::Open(None),
+        });
+        c.send(60.1, 1, "2001:db8:1::/48", Some(&a(2)));
+        c.rib.get_mut(&Family::Ipv4).unwrap().routes.clear();
+        c
+    }
+
+    fn judge_held(c: &Case, hold: Option<u64>) -> BTreeMap<String, Check> {
+        let expected = Expected::fold(&c.ledger);
+        let mut msgs = c.msgs.clone();
+        msgs.sort_by(|a, b| a.t.total_cmp(&b.t));
+        let mut cap = Capture {
+            msgs,
+            closes: c.closes.clone(),
+            ..Capture::default()
+        };
+        if let Some(h) = hold {
+            cap.hold_times.insert((0, true), 90);
+            cap.hold_times.insert((0, false), h);
+        }
+        let filtered = BTreeMap::new();
+        judge(&Inputs {
+            expected: &expected,
+            capture: &cap,
+            rib: &c.rib,
+            filtered: &filtered,
+            latency_limit: 10.0,
+            withdraw_limit: 5.0,
+            expect_sessions: 2,
+            refusal: false,
+            partition: false,
+            gr: None,
+        })
+        .into_iter()
+        .map(|c| (c.id.clone(), c))
+        .collect()
+    }
+
+    fn decided_by(r: &BTreeMap<String, Check>) -> &str {
+        r["judge.latency.ipv4"].detail["session_ends"][0]["decided_by"]
+            .as_str()
+            .unwrap()
+    }
+
+    /// Negative control for the hold-time bound: a speaker the router still
+    /// heard after the cut (a KEEPALIVE at 40 restarts the router's Hold
+    /// Timer, RFC 4271 §8 Event 26) keeps the session up until 49, so a
+    /// withdrawal asked at 30 and never sent is 19 s late, though without
+    /// that KEEPALIVE the session would have ended at 29.1, before it.
+    #[test]
+    fn a_speaker_heard_after_the_cut_keeps_its_session_up() {
+        let quiet = judge_held(&held_case(30.0, None, &[]), Some(9));
+        assert_eq!(failed(&quiet), Vec::<&str>::new(), "{quiet:#?}");
+        assert_eq!(decided_by(&quiet), "hold time");
+        let heard = judge_held(&held_case(30.0, None, &[(40.0, Kind::Keepalive)]), Some(9));
+        assert_eq!(failed(&heard), vec!["judge.latency.ipv4"], "{heard:#?}");
+        assert_eq!(decided_by(&heard), "hold time");
+        assert_eq!(
+            heard["judge.latency.ipv4"].detail["session_ends"][0]["end"],
+            json!(49.0)
+        );
+    }
+
+    /// Negative control for the hold-time bound: a withdrawal asked while
+    /// the router still held the session (at 15, which ended at 29.1) and
+    /// never sent still fails latency with the bound in place: the end
+    /// stands in for it only within the withdrawal limit.
+    #[test]
+    fn a_withdrawal_lost_before_the_hold_time_ran_out_still_fails() {
+        let r = judge_held(&held_case(15.0, None, &[]), Some(9));
+        assert_eq!(failed(&r), vec!["judge.latency.ipv4"], "{r:#?}");
+        assert_eq!(decided_by(&r), "hold time");
+        // Within the withdrawal limit of that end, the end stands in, and
+        // is counted as doing so.
+        let r = judge_held(&held_case(25.0, None, &[]), Some(9));
+        assert_eq!(failed(&r), Vec::<&str>::new(), "{r:#?}");
+        assert_eq!(
+            r["judge.latency.ipv4"].detail["withdrawals_delivered_by_reset"],
+            json!(1)
+        );
+    }
+
+    /// Positive control: when the captured RST comes before the hold-time
+    /// bound (a late RST that is the true end), the bound changes nothing:
+    /// every verdict is the same with the Hold Times decoded and without.
+    #[test]
+    fn a_close_before_the_hold_time_bound_decides_as_before() {
+        for asked in [30.0, 36.0] {
+            let c = held_case(asked, Some(40.0), &[]);
+            let with = judge_held(&c, Some(90));
+            let without = judge_held(&c, None);
+            assert_eq!(decided_by(&with), "close");
+            assert_eq!(decided_by(&without), "close");
+            let verdicts = |r: &BTreeMap<String, Check>| {
+                r.values()
+                    .map(|c| (c.id.clone(), c.pass, c.reason.clone()))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(verdicts(&with), verdicts(&without), "asked at {asked}");
+        }
+        // At 30 the RST at 40 is 10 s late; at 36, 4 s: within the limit.
+        assert_eq!(
+            failed(&judge_held(&held_case(30.0, Some(40.0), &[]), Some(90))),
+            vec!["judge.latency.ipv4"]
+        );
+        assert_eq!(
+            failed(&judge_held(&held_case(36.0, Some(40.0), &[]), Some(90))),
+            Vec::<&str>::new()
+        );
     }
 
     /// A withdrawal the speaker never sends, then a session reset: the new

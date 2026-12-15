@@ -510,7 +510,12 @@ impl Driver {
         let outcome = rpc(self.client.complete_replay(&iid)).await?;
         let text = format!("{outcome:?}");
         self.replays.push((t, text.clone()));
-        self.note(phase, &format!("CompleteReplay({iid}): {text}"))?;
+        // The call time goes into the ledger too, for `ironbgp-lab rejudge`
+        // (the note's own time is the answer's).
+        self.note(
+            phase,
+            &format!("CompleteReplay({iid}) called at {t:.6}: {text}"),
+        )?;
         Ok(text)
     }
 

@@ -130,7 +130,7 @@ pub fn split(bytes: &[u8]) -> Result<(Vec<Message>, usize), String> {
 
 /// The pcap's frame time for message `i`: frames are numbered by time so
 /// that tshark's answer maps back to its message.
-const T0: u32 = 1_000_000_000;
+pub const T0: u32 = 1_000_000_000;
 
 /// Writes every Route Monitoring PDU of `msgs` as one TCP segment from the
 /// speaker's address to port 179, frame time `T0 + i` for message `i`.
