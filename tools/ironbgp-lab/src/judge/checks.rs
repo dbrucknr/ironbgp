@@ -693,8 +693,10 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
                 } else {
                     inp.latency_limit
                 };
+                // Replaced within the limit, not counting the time the link
+                // was cut (as for delivery, below): then it need not appear.
                 if let Some(next) = changes.get(k + 1)
-                    && next.t - c.t < limit
+                    && next.t - c.t - excused(c.t, next.t) < limit
                 {
                     superseded += 1;
                     continue;
@@ -2095,6 +2097,45 @@ mod tests {
             vec!["judge.latency.ipv4", "judge.partition"],
             "{r:#?}"
         );
+    }
+
+    /// The cut's time does not count toward supersession either: a state
+    /// asked for inside the cut and replaced, still inside it, needs never
+    /// reach the wire, however long the cut (Codex review of #603). The
+    /// same state asked for before the cut, when it could have been sent,
+    /// and never sent fails.
+    #[test]
+    fn a_state_replaced_while_the_link_is_cut_need_not_be_sent() {
+        let case = |asked: f64| {
+            let mut c = good();
+            c.partition = true;
+            c.ask(30.0, What::Link { up: false });
+            c.ask(
+                asked,
+                What::Announce {
+                    prefix: n("198.18.0.1/32"),
+                    attrs: a(3),
+                },
+            );
+            c.ask(
+                45.0,
+                What::Withdraw {
+                    prefix: n("198.18.0.1/32"),
+                },
+            );
+            c.ask(50.0, What::Link { up: true });
+            c.send(58.0, 0, "198.18.0.1/32", None);
+            c.rib.get_mut(&Family::Ipv4).unwrap().routes.clear();
+            c
+        };
+        // Asked at 31, replaced at 45: 14 s of wall time, all of it cut.
+        let r = case(31.0).run(1);
+        assert_eq!(failed(&r), Vec::<&str>::new(), "{r:#?}");
+        // Negative control: asked at 18, 12 s before the cut, so 12 s of
+        // the 27 s were the speaker's, over the 10 s limit, and never sent.
+        let r = case(18.0).run(1);
+        assert_eq!(failed(&r), vec!["judge.latency.ipv4"], "{r:#?}");
+        assert!(r["judge.latency.ipv4"].reason.contains("never"), "{r:#?}");
     }
 
     #[test]
