@@ -666,10 +666,19 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
                                 .iter()
                                 .find(|(e, _, ef)| *ef == f && *e > *t)
                                 .map(|(e, _, _)| *e);
-                            match (flushed, eor) {
-                                (Some(a), Some(b)) => Some(a.min(b)),
-                                (a, b) => a.or(b),
-                            }
+                            let gone = match (flushed, eor) {
+                                (Some(a), Some(b)) => a.min(b),
+                                (a, b) => a.or(b)?,
+                            };
+                            // End-of-RIB removes only routes "still marked
+                            // as stale": one a later session sent again
+                            // before it is fresh, and its own UPDATEs (in
+                            // `tl` already) say what became of it.
+                            let sent_again = w.events.get(p).is_some_and(|evs| {
+                                evs.iter()
+                                    .any(|(te, se, _)| se != s && *te > *t && *te <= gone)
+                            });
+                            (!sent_again).then_some(gone)
                         } else {
                             Some(*t)
                         }
@@ -1159,16 +1168,31 @@ fn gr_checks(
                     "session {stream}: End-of-RIB at {first:.3} before its process's CompleteReplay"
                 ));
             }
-            // The table the session started with: every prefix whose last
-            // request is more than a second before the session's first
-            // UPDATE, and none since, up to End-of-RIB. Each must have been
-            // sent in the session before End-of-RIB.
+            // The table the session must send before End-of-RIB: every
+            // prefix whose last request came before the cutoff, and none
+            // since, up to End-of-RIB. The cutoff is a second before the
+            // session's first message (RFC 4724 §4.1: End-of-RIB "after it
+            // completes the initial update"), or the process's last
+            // CompleteReplay before End-of-RIB if that is later: ADR-062,
+            // "End-of-RIB is never sent while any prefix whose latest change
+            // was accepted before `CompleteReplay` is unsent". A replay ends
+            // just before the call, so often less than a second before the
+            // session.
+            let cutoff = process(*start)
+                .and_then(|k| {
+                    g.replays
+                        .iter()
+                        .filter(|(t, _)| *t >= g.starts[k] && *t <= first)
+                        .map(|(t, _)| *t)
+                        .reduce(f64::max)
+                })
+                .map_or(*start - 1.0, |r| r.max(*start - 1.0));
             let mut late = Vec::new();
             for (p, changes) in inp.expected.changes.iter().filter(|(p, _)| p.family() == f) {
-                let Some(c) = changes.iter().rev().find(|c| c.t < *start - 1.0) else {
+                let Some(c) = changes.iter().rev().find(|c| c.t < cutoff) else {
                     continue;
                 };
-                if changes.iter().any(|c| c.t >= *start - 1.0 && c.t <= first) {
+                if changes.iter().any(|c| c.t >= cutoff && c.t <= first) {
                     continue;
                 }
                 let State::Present(want) = &c.state else {
@@ -2426,6 +2450,76 @@ mod tests {
         g.c.msgs.sort_by(|a, b| a.t.total_cmp(&b.t));
         let r = g.run();
         assert_eq!(failed(&r), vec!["judge.gr.eor.ipv4"], "{r:#?}");
+    }
+
+    /// ADR-062: "End-of-RIB is never sent while any prefix whose latest
+    /// change was accepted before `CompleteReplay` is unsent". The replay
+    /// is the controller announcing its table again just before the call,
+    /// and so less than a second before the session: those routes are the
+    /// session's initial table all the same (Codex review of #605).
+    #[test]
+    fn an_end_of_rib_before_the_replayed_table_fails_eor() {
+        let replayed = |g: &mut GrFix| {
+            for p in ["198.18.0.1/32", "2001:db8:1::/48"] {
+                g.c.ask(
+                    32.8,
+                    What::Announce {
+                        prefix: n(p),
+                        attrs: a(1),
+                    },
+                );
+            }
+        };
+        let mut g = GrFix::new();
+        replayed(&mut g);
+        let r = g.run();
+        assert_eq!(failed(&r), Vec::<&str>::new(), "{r:#?}");
+        // The replayed IPv4 route goes only after End-of-RIB.
+        let mut g = GrFix::new();
+        replayed(&mut g);
+        for m in &mut g.c.msgs {
+            if m.stream == 1
+                && m.t < 33.65
+                && let Kind::Update { announced, .. } = &m.kind
+                && announced.iter().any(|(p, _)| p.family() == Family::Ipv4)
+            {
+                m.t = 33.8;
+            }
+        }
+        g.c.msgs.sort_by(|a, b| a.t.total_cmp(&b.t));
+        let r = g.run();
+        assert_eq!(failed(&r), vec!["judge.gr.eor.ipv4"], "{r:#?}");
+    }
+
+    /// RFC 4724 §4.2: End-of-RIB removes the routes "still marked as
+    /// stale". A route the new session has already sent again is fresh, so
+    /// End-of-RIB does not take it away and cannot stand in for its
+    /// withdrawal (Codex review of #605).
+    #[test]
+    fn end_of_rib_does_not_stand_in_for_a_route_sent_again() {
+        let mut g = GrFix::new();
+        g.c.ask(
+            33.65,
+            What::Withdraw {
+                prefix: n("198.18.0.1/32"),
+            },
+        );
+        g.c.send(50.0, 1, "198.18.0.1/32", None);
+        g.c.rib.get_mut(&Family::Ipv4).unwrap().routes.clear();
+        let r = g.run();
+        assert_eq!(failed(&r), vec!["judge.latency.ipv4"], "{r:#?}");
+        // Sent within the limit, it passes.
+        let mut g = GrFix::new();
+        g.c.ask(
+            33.65,
+            What::Withdraw {
+                prefix: n("198.18.0.1/32"),
+            },
+        );
+        g.c.send(34.0, 1, "198.18.0.1/32", None);
+        g.c.rib.get_mut(&Family::Ipv4).unwrap().routes.clear();
+        let r = g.run();
+        assert_eq!(failed(&r), Vec::<&str>::new(), "{r:#?}");
     }
 
     /// RFC 4724 §4.2: retained, all of it, marked stale; nothing stale at
