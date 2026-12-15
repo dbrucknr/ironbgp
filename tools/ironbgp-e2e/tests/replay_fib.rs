@@ -137,6 +137,7 @@ hold_time             = 9
 grpc_port             = {IRONBGPD_GRPC_PORT}
 management            = {{ address = "0.0.0.0", allow_insecure = true }}
 graceful_restart_time = 120
+restart_marker        = "/var/tmp/ironbgpd-restart-marker"
 replay_timeout        = 600
 fib_table             = 100
 next_hop_table        = 254

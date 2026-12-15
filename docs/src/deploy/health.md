@@ -67,6 +67,7 @@ the next start removes them). Run it under systemd with
 | `planned_restart_record_unwritable`, `_stuck`, `_not_a_file`, `_not_durable` | degraded | the planned-restart record of ADR-027 could not be used, so this start cleared the Forwarding State bit | [Troubleshooting](troubleshooting.md#degraded-start-after-a-planned-restart) |
 | `replay_incomplete` | degraded | the replay timeout started the sessions and the controller has not called `CompleteReplay` since: [End-of-RIB](../glossary.md#end-of-rib) is withheld (ADR-062) | [Restart and persistence](../how/restart.md) |
 | `originated_store_corrupt`, `originated_store_unusable`, `originated_store_failed` | degraded | with `forwarding_state_after_crash = "store"`, the originated-route store was damaged, could not be read or removed, or a write to it failed; this start (or, for `_failed`, the next) clears the Forwarding State bit (ADR-073) | [Restart and persistence](../how/restart.md) |
+| `restart_detection_unavailable` | degraded | the restart marker (`restart_marker`) could not be read, created or flushed, so this start cannot tell a restart from a first start: the first OPENs have the Restart State bit clear as a fallback, which breaks RFC 4724 §4.1 if this is a restart (#531). `ironbgpd_gr_restart_detection{state="unavailable"}` is 1 | [Troubleshooting](troubleshooting.md#degraded-start-after-a-planned-restart) |
 
 A management call whose handler panics ends the process too (exit 1,
 `management_handler_panicked`): what it was changing may be half-changed. The

@@ -1411,6 +1411,7 @@ hold_time             = 9
 grpc_port             = {IRONBGPD_GRPC_PORT}
 {MANAGEMENT_OVER_MAPPED_PORT}
 graceful_restart_time = {restart_time}
+restart_marker = "/var/tmp/ironbgpd-restart-marker"
 {daemon_lines}"#
     )
     .expect("write ironbgpd GR config header");
@@ -1464,6 +1465,7 @@ hold_time             = 9
 grpc_port             = {IRONBGPD_GRPC_PORT}
 {MANAGEMENT_OVER_MAPPED_PORT}
 graceful_restart_time = {restart_time}
+restart_marker = "/var/tmp/ironbgpd-restart-marker"
 
 [[peers]]
 address        = "{source_ip}"
@@ -1556,6 +1558,7 @@ hold_time             = 9
 grpc_port             = {IRONBGPD_GRPC_PORT}
 {MANAGEMENT_OVER_MAPPED_PORT}
 graceful_restart_time = {restart_time}
+restart_marker = "/var/tmp/ironbgpd-restart-marker"
 restarting            = true
 "#
     )
@@ -6333,6 +6336,7 @@ hold_time             = 9
 grpc_port             = {IRONBGPD_GRPC_PORT}
 {MANAGEMENT_OVER_MAPPED_PORT}
 graceful_restart_time = {restart_time}
+restart_marker = "/var/tmp/ironbgpd-restart-marker"
 "#
     )
     .expect("write ironbgpd FRR RFC8538 config header");
@@ -6369,6 +6373,7 @@ hold_time             = 9
 grpc_port             = {IRONBGPD_GRPC_PORT}
 {MANAGEMENT_OVER_MAPPED_PORT}
 graceful_restart_time = {restart_time}
+restart_marker = "/var/tmp/ironbgpd-restart-marker"
 restarting            = true
 "#
     )

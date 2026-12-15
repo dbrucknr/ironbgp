@@ -240,10 +240,16 @@ impl Daemon {
     fn peer_capabilities(&self) -> Vec<Capability> {
         let mut capabilities = vec![Capability::FourByteAsn(PEER_AS)];
         if self.graceful_restart {
+            // A family, so that a new connection replaces the session: RFC
+            // 4724 §5 applies the override only "if the Graceful Restart
+            // Capability with one or more AFIs/SAFIs has been received" (#531).
             capabilities.push(Capability::GracefulRestart {
                 restart_flags: 0,
                 restart_time: 120,
-                families: vec![],
+                families: vec![ironbgp_session::message::GracefulRestartFamily {
+                    afi_safi: ironbgp_types::AfiSafi::IPV4_UNICAST,
+                    forwarding_preserved: false,
+                }],
             });
         }
         capabilities

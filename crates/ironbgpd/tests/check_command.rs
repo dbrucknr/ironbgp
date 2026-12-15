@@ -548,3 +548,99 @@ fn a_valid_configuration_starts_and_keeps_running() {
         );
     }
 }
+
+/// #531, the owner's decision: `restart_marker` is required whenever
+/// `graceful_restart_time > 0`. `check` and a start refuse the same way,
+/// naming the key and the runbook section; without Graceful Restart it is not
+/// needed; with it set to a directory that does not exist, or that nobody may
+/// write, `check` warns and still accepts.
+#[test]
+fn graceful_restart_needs_a_restart_marker_and_check_warns_about_its_directory() {
+    let gr = format!("{BASE}{}graceful_restart_time = 120\n", ports());
+    let site = Site::new(&format!("{gr}{}", peer("192.0.2.1", 65002, "")));
+    let checked = site.check();
+    assert_eq!(checked.status.code(), Some(1), "{}", stderr(&checked));
+    let text = stderr(&checked);
+    assert!(
+        text.contains("restart_marker")
+            && text.contains("is required when graceful_restart_time > 0")
+            && text.contains("Where the restart marker goes"),
+        "{text}"
+    );
+    let started = site
+        .start(Duration::from_secs(30))
+        .expect("a refused start must exit, not run");
+    assert_eq!(started.status.code(), Some(1));
+    assert_eq!(stderr(&started), text, "check and start disagree");
+
+    let site = Site::new(&format!(
+        "{BASE}{}{}",
+        ports(),
+        peer("192.0.2.1", 65002, "")
+    ));
+    let output = site.check();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "without GR: {}",
+        stderr(&output)
+    );
+
+    let missing = Site::new("");
+    let marker = missing.dir.path().join("missing").join("restart-marker");
+    let read_only = Site::new("");
+    let dir = read_only.dir.path().join("read-only");
+    fs::create_dir(&dir).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    for (marker, why) in [
+        (marker, "does not exist"),
+        (dir.join("restart-marker"), "is not writable"),
+    ] {
+        let site = Site::new(&format!(
+            "{gr}restart_marker = \"{}\"\n{}",
+            marker.display(),
+            peer("192.0.2.1", 65002, "")
+        ));
+        let output = site.check();
+        assert_eq!(output.status.code(), Some(0), "{why}: {}", stderr(&output));
+        let all = format!("{}{}", stdout(&output), stderr(&output));
+        assert!(
+            all.contains("restart marker")
+                && all.contains(why)
+                && all.contains("the service user may differ"),
+            "{why}: {all}"
+        );
+    }
+}
+
+/// Codex review on #600: a restart marker at the planned-restart record's
+/// path would be removed by every start right after it is read. `check` and a
+/// start refuse it the same way, naming the other file.
+#[test]
+fn a_restart_marker_shared_with_the_planned_restart_record_is_refused_by_both() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = dir.path().join("state");
+    let site = Site::new(&format!(
+        "{BASE}{}graceful_restart_time = 120\nrestart_marker = \"{p}\"\n\
+         planned_restart_record = \"{p}\"\n{}",
+        ports(),
+        peer("192.0.2.1", 65002, ""),
+        p = shared.display()
+    ));
+    let checked = site.check();
+    assert_eq!(checked.status.code(), Some(1), "{}", stderr(&checked));
+    let text = stderr(&checked);
+    assert!(
+        text.contains("restart marker") && text.contains("is also the planned-restart record ("),
+        "{text}"
+    );
+    let started = site
+        .start(Duration::from_secs(30))
+        .expect("a refused start must exit, not run");
+    assert_eq!(started.status.code(), Some(1));
+    assert_eq!(stderr(&started), text, "check and start disagree");
+    assert!(!shared.exists(), "a refused start created nothing");
+}

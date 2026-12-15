@@ -21,6 +21,7 @@ mod persistence;
 mod planned_restart;
 mod preflight;
 mod proto;
+mod restart_marker;
 mod route_log;
 mod shutdown;
 mod supervision;

@@ -9,6 +9,7 @@ use std::net::IpAddr;
 
 pub(crate) use crate::config::CrashForwarding;
 pub(crate) use crate::planned_restart::PreviousStop;
+pub(crate) use crate::restart_marker::Detection;
 
 /// RFC 4724 §3: the Restart State ("R") bit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,6 +147,48 @@ pub(super) fn first_open_forwarding(
         ForwardingState::Preserved
     } else {
         ForwardingState::NotPreserved
+    }
+}
+
+/// The R bit of each OPEN before the first Established session with a peer:
+/// whether this start counts itself as a restart (ADR-027's amendment, #531).
+///
+/// RFC 4724 §4.1: "To re-establish the session with its peer, the Restarting
+/// Speaker MUST set the "Restart State" bit in the Graceful Restart
+/// Capability of the OPEN message", a "Restarting Speaker" being "a router
+/// whose BGP has restarted" (§4), planned or not. §4.2: the bit "MUST NOT be
+/// set unless the Receiving Speaker has restarted". RFC 8538 does not amend
+/// either clause.
+///
+/// A start counts as a restart when the restart marker says a previous BGP
+/// instance of this speaker ran (`crate::restart_marker`), or when the
+/// operator forces it, `restarting = true`. A first start, and a start whose
+/// detection is unavailable, give R = 0: the second is a fallback, not a
+/// claim that the start is a first one.
+///
+/// F is decided apart ([`first_open_forwarding`]): R says the speaker
+/// restarted, F that its forwarding state was preserved (ADR-027). So F = 1
+/// with R = 0 is possible when detection is unavailable, or on a first start
+/// in `"replay"` mode.
+pub(super) fn first_open_restart(configured: bool, detection: Detection) -> RestartState {
+    let restarted = configured || detection.restarted();
+    #[cfg(test)]
+    let restarted = {
+        use super::mutants::{Mutant, active};
+        if active(Mutant::RestartOnlyWhenConfigured) {
+            configured
+        } else if active(Mutant::RestartWithoutMarker) {
+            restarted || detection == Detection::FirstStart
+        } else if active(Mutant::RestartWhenDetectionUnavailable) {
+            restarted || detection == Detection::Unavailable
+        } else {
+            restarted
+        }
+    };
+    if restarted {
+        RestartState::Restarted
+    } else {
+        RestartState::NotRestarted
     }
 }
 
@@ -377,6 +420,97 @@ mod tests {
                 ),
                 ForwardingState::Preserved
             );
+        }
+    }
+
+    const DETECTIONS: [Detection; 4] = [
+        Detection::NotChecked,
+        Detection::FirstStart,
+        Detection::Restarted,
+        Detection::Unavailable,
+    ];
+
+    /// #531, the owner's contract (ADR-027's amendment), stated independently
+    /// of the function: R = 1 on the first OPENs when the restart marker was
+    /// found (a previous instance ran, RFC 4724 §4.1), or when `restarting =
+    /// true` forces it. Absent (a first start, §4.2 "MUST NOT"), unavailable
+    /// (the fallback) or not looked for: R = 0.
+    #[test]
+    fn a_start_counts_as_a_restart_when_the_marker_was_found_or_forced() {
+        for configured in [false, true] {
+            for detection in DETECTIONS {
+                let expected = match (configured, detection) {
+                    (true, _) | (false, Detection::Restarted) => RestartState::Restarted,
+                    (
+                        false,
+                        Detection::NotChecked | Detection::FirstStart | Detection::Unavailable,
+                    ) => RestartState::NotRestarted,
+                };
+                assert_eq!(
+                    first_open_restart(configured, detection),
+                    expected,
+                    "restarting = {configured}, {detection:?}"
+                );
+            }
+        }
+    }
+
+    /// Contract item 3: on a restart, R = 1 on each peer's OPENs until this
+    /// process's first Established with that peer, and 0 after; on a first
+    /// start, 0 throughout. F is decided apart (item 4).
+    #[test]
+    fn r_lasts_until_the_first_established_with_each_peer() {
+        for (detection, first) in [
+            (Detection::Restarted, RestartState::Restarted),
+            (Detection::FirstStart, RestartState::NotRestarted),
+            (Detection::Unavailable, RestartState::NotRestarted),
+        ] {
+            let restart = first_open_restart(false, detection);
+            for f in [ForwardingState::Preserved, ForwardingState::NotPreserved] {
+                let before =
+                    LocalRestartBits::for_open(SessionHistory::NeverEstablished, restart, f);
+                assert_eq!(
+                    (before.restart(), before.forwarding()),
+                    (first, f),
+                    "{detection:?}"
+                );
+                let after =
+                    LocalRestartBits::for_open(SessionHistory::EstablishedSinceStart, restart, f);
+                assert_eq!(
+                    after.restart(),
+                    RestartState::NotRestarted,
+                    "{detection:?}: a reconnect"
+                );
+            }
+        }
+    }
+
+    /// Negative controls: each mutant forces the wrong R on one kind of start,
+    /// and the check above fails on that start's R.
+    #[test]
+    fn negative_controls_force_the_wrong_r() {
+        use super::super::mutants::{Mutant, activate};
+        for (mutant, start) in [
+            (
+                Mutant::RestartOnlyWhenConfigured,
+                "restarting = false, Restarted",
+            ),
+            (
+                Mutant::RestartWithoutMarker,
+                "restarting = false, FirstStart",
+            ),
+            (
+                Mutant::RestartWhenDetectionUnavailable,
+                "restarting = false, Unavailable",
+            ),
+        ] {
+            let _mutant = activate(mutant);
+            let panic = std::panic::catch_unwind(
+                a_start_counts_as_a_restart_when_the_marker_was_found_or_forced,
+            )
+            .expect_err("the check passed with the mutant");
+            let message = panic.downcast_ref::<String>().map_or("", String::as_str);
+            assert!(message.contains(start), "{mutant:?}: {message}");
         }
     }
 
