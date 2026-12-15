@@ -50,6 +50,7 @@ follow the RFC discipline in [AGENTS.md](AGENTS.md).
 ```sh
 sudo apt install build-essential protobuf-compiler jq
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh   # if rustup is missing
+. "$HOME/.cargo/env"                 # puts cargo and rustup on this shell's PATH
 rustup toolchain install stable 1.88
 cargo install just
 cargo install cargo-nextest --locked
