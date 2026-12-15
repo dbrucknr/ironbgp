@@ -63,6 +63,21 @@ pub struct Capture {
     /// decoded afterwards (`oversized_pieces`, `insert_oversized`), at its
     /// place in `msgs`.
     pub oversized: Vec<Oversized>,
+    /// Octets of the BGP messages decoded (their `bgp.length`, oversized
+    /// ones included), per (stream, from the speaker): `undecoded` compares
+    /// them with the payload captured.
+    pub decoded_bytes: BTreeMap<(u64, bool), u64>,
+    /// tshark's "Continuation" entries, which carry no message.
+    pub continuations: u64,
+    /// The frame each of `msgs` came in (tshark's `frame.number`), when
+    /// they were decoded from a capture.
+    pub msg_frames: Vec<u64>,
+    /// Octets of the messages tshark decoded in each frame, by (stream,
+    /// from the speaker, frame).
+    pub frame_bytes: BTreeMap<(u64, bool, u64), u64>,
+    /// Frames whose messages were framed by `delivered` and decoded again
+    /// (`replace_frames`), because tshark read fewer bytes in them.
+    pub recovered: Vec<u64>,
 }
 
 /// A message tshark did not decode because it is longer than 4,096 octets.
@@ -169,9 +184,26 @@ pub fn closes(text: &str) -> Result<BTreeMap<u64, f64>, String> {
 ///
 /// A line that does not parse.
 pub fn uncaptured(text: &str) -> Result<Vec<String>, String> {
+    tcp_view(text).map(|(gaps, _)| gaps)
+}
+
+/// Payload bytes captured per (stream, sender address), each byte once
+/// however often it was sent, from the same tshark output as
+/// [`uncaptured`].
+pub type PayloadBytes = BTreeMap<(u64, String), u64>;
+
+/// [`uncaptured`]'s gaps, and the payload bytes captured per stream and
+/// sender, which every decoded BGP message must account for
+/// (`undecoded`).
+///
+/// # Errors
+///
+/// A line that does not parse.
+pub fn tcp_view(text: &str) -> Result<(Vec<String>, PayloadBytes), String> {
     #[derive(Default)]
     struct Side {
         data: Vec<(u64, u64)>,
+        payload: Vec<(u64, u64)>,
     }
     let mut sides: BTreeMap<(u64, String), Side> = BTreeMap::new();
     let mut acked: BTreeMap<(u64, String), u64> = BTreeMap::new();
@@ -193,13 +225,27 @@ pub fn uncaptured(text: &str) -> Result<Vec<String>, String> {
         if len + fin > 0 {
             side.data.push((seq, seq + len + fin));
         }
+        if len > 0 {
+            side.payload.push((seq, seq + len));
+        }
         if flag(f[5]) {
             let a = acked.entry((stream, src)).or_insert(0);
             *a = (*a).max(n(4)?);
         }
     }
     let mut gaps = Vec::new();
+    let mut bytes = PayloadBytes::new();
     for ((stream, src), side) in &mut sides {
+        side.payload.sort_unstable();
+        let (mut total, mut upto) = (0, 0);
+        for (a, b) in &side.payload {
+            let a = (*a).max(upto);
+            if *b > a {
+                total += b - a;
+            }
+            upto = upto.max(*b);
+        }
+        bytes.insert((*stream, src.clone()), total);
         side.data.sort_unstable();
         // Data starts at relative sequence 1, after the SYN.
         let mut end = 1;
@@ -226,7 +272,260 @@ pub fn uncaptured(text: &str) -> Result<Vec<String>, String> {
             ));
         }
     }
-    Ok(gaps)
+    Ok((gaps, bytes))
+}
+
+/// Streams in which the BGP messages decoded do not add up to the payload
+/// the capture holds: bytes tshark did not read as any message. tshark 4.6
+/// can lose a message whose first octets end a segment it marked "window
+/// full", and lists only an empty "Continuation" for the rest; this is how
+/// that is found.
+#[must_use]
+pub fn undecoded(cap: &Capture, payload: &PayloadBytes) -> Vec<String> {
+    let speaker = SPEAKER_V4.to_string();
+    let mut out = Vec::new();
+    for ((stream, src), bytes) in payload {
+        let from_speaker = *src == speaker;
+        let decoded = cap
+            .decoded_bytes
+            .get(&(*stream, from_speaker))
+            .copied()
+            .unwrap_or(0);
+        if decoded != *bytes {
+            out.push(format!(
+                "stream {stream} from {src}: {bytes} payload bytes, {decoded} decoded as BGP messages"
+            ));
+        }
+    }
+    out
+}
+
+/// One captured segment of one side of a connection.
+#[derive(Debug, Clone)]
+pub struct Segment {
+    pub frame: u64,
+    pub t: f64,
+    /// Relative sequence number: the side's first data octet is 1.
+    pub seq: u64,
+    pub data: Vec<u8>,
+}
+
+/// A message framed from a side's bytes: the frame (and its time) after
+/// which a receiver reading the bytes in order holds all of it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Framed {
+    pub frame: u64,
+    pub t: f64,
+    pub bytes: Vec<u8>,
+}
+
+/// Frames one side's messages from its segments, independently of tshark's
+/// TCP reassembly: the bytes are put in place by sequence number (a byte
+/// sent again must be the same), and split by each message's own length
+/// (RFC 4271 §4.1). Each message is given the first frame, in capture
+/// order, after which every byte up to its end has been captured.
+///
+/// # Errors
+///
+/// A hole in the bytes, a byte sent twice with two values, a message
+/// without the marker, or bytes after the last whole message.
+pub fn delivered(segs: &[Segment]) -> Result<Vec<Framed>, String> {
+    let end = segs
+        .iter()
+        .map(|g| g.seq + g.data.len() as u64)
+        .max()
+        .unwrap_or(1);
+    let size = usize::try_from(end.saturating_sub(1)).map_err(|e| e.to_string())?;
+    let mut buf = vec![0u8; size];
+    let mut have: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut upto = 1u64;
+    // (the frame and time at which the in-order bytes first reached `hwm`)
+    let mut steps: Vec<(u64, u64, f64)> = Vec::new();
+    let mut order: Vec<&Segment> = segs.iter().filter(|g| !g.data.is_empty()).collect();
+    order.sort_by_key(|g| g.frame);
+    let mut filled: BTreeMap<u64, u64> = BTreeMap::new();
+    for g in &order {
+        let (a, b) = (g.seq, g.seq + g.data.len() as u64);
+        if a == 0 {
+            return Err(format!("frame {}: sequence 0 carries data", g.frame));
+        }
+        // Bytes seen before must match.
+        for (&x, &y) in filled.range(..b) {
+            let (lo, hi) = (x.max(a), y.min(b));
+            if lo < hi {
+                let old = &buf
+                    [usize::try_from(lo - 1).unwrap_or(0)..usize::try_from(hi - 1).unwrap_or(0)];
+                let new = &g.data
+                    [usize::try_from(lo - a).unwrap_or(0)..usize::try_from(hi - a).unwrap_or(0)];
+                if old != new {
+                    return Err(format!(
+                        "frame {}: bytes {lo}..{hi} differ from when they were first sent",
+                        g.frame
+                    ));
+                }
+            }
+        }
+        let start = usize::try_from(a - 1).map_err(|e| e.to_string())?;
+        buf[start..start + g.data.len()].copy_from_slice(&g.data);
+        filled.insert(a, filled.get(&a).copied().unwrap_or(0).max(b));
+        let e = have.entry(a).or_insert(b);
+        *e = (*e).max(b);
+        let before = upto;
+        while let Some((&x, &y)) = have.iter().next() {
+            if x > upto {
+                break;
+            }
+            upto = upto.max(y);
+            have.remove(&x);
+        }
+        if upto > before {
+            steps.push((upto, g.frame, g.t));
+        }
+    }
+    if upto != end {
+        return Err(format!("a hole in the bytes at {upto} (of {end})"));
+    }
+    let mut out = Vec::new();
+    let (mut i, mut step) = (0usize, 0usize);
+    while i < buf.len() {
+        if buf.len() - i < 19 || buf[i..i + 16] != [0xff; 16] {
+            return Err(format!("no BGP message at sequence {}", i + 1));
+        }
+        let len = usize::from(u16::from_be_bytes([buf[i + 16], buf[i + 17]]));
+        if len < 19 || i + len > buf.len() {
+            return Err(format!("a {len}-octet message at sequence {}", i + 1));
+        }
+        let last = (i + len) as u64 + 1;
+        while steps[step].0 < last {
+            step += 1;
+        }
+        out.push(Framed {
+            frame: steps[step].1,
+            t: steps[step].2,
+            bytes: buf[i..i + len].to_vec(),
+        });
+        i += len;
+    }
+    Ok(out)
+}
+
+/// The frames, of those `framed` came in, in which tshark decoded a
+/// different number of octets than were delivered there: where it lost a
+/// message, or placed one elsewhere.
+#[must_use]
+pub fn short_frames(
+    cap: &Capture,
+    stream: u64,
+    from_speaker: bool,
+    framed: &[Framed],
+) -> BTreeSet<u64> {
+    let mut mine: BTreeMap<u64, u64> = BTreeMap::new();
+    for f in framed {
+        *mine.entry(f.frame).or_insert(0) += f.bytes.len() as u64;
+    }
+    let theirs: BTreeMap<u64, u64> = cap
+        .frame_bytes
+        .range((stream, from_speaker, 0)..=(stream, from_speaker, u64::MAX))
+        .map(|((_, _, f), n)| (*f, *n))
+        .collect();
+    mine.keys()
+        .chain(theirs.keys())
+        .copied()
+        .filter(|f| mine.get(f) != theirs.get(f))
+        .collect()
+}
+
+/// Replaces what tshark decoded in each of the `short` frames of one side with
+/// `kinds`: for each message `delivered` framed there, in order, what it
+/// decoded to again (more than one for a message `split_update` split). Frame numbers grow with time, so each goes before the first
+/// message of a later frame.
+///
+/// # Errors
+///
+/// `kinds` not holding one entry per framed message of those frames.
+pub fn replace_frames(
+    cap: &mut Capture,
+    stream: u64,
+    from_speaker: bool,
+    framed: &[Framed],
+    short: &BTreeSet<u64>,
+    kinds: Vec<Vec<Kind>>,
+) -> Result<(), String> {
+    let chosen: Vec<&Framed> = framed.iter().filter(|f| short.contains(&f.frame)).collect();
+    if chosen.len() != kinds.len() {
+        return Err(format!(
+            "{} message(s) framed in {} frame(s), {} decoded",
+            chosen.len(),
+            short.len(),
+            kinds.len()
+        ));
+    }
+    if cap.msg_frames.len() != cap.msgs.len() {
+        return Err("messages without their short".into());
+    }
+    let mut msgs = Vec::with_capacity(cap.msgs.len() + kinds.len());
+    let mut at = Vec::with_capacity(msgs.capacity());
+    let (mut old_bytes, mut new_bytes) = (0u64, 0u64);
+    for f in short {
+        old_bytes += cap
+            .frame_bytes
+            .get(&(stream, from_speaker, *f))
+            .copied()
+            .unwrap_or(0);
+    }
+    let mut add = chosen.into_iter().zip(kinds).peekable();
+    for (m, f) in std::mem::take(&mut cap.msgs)
+        .into_iter()
+        .zip(std::mem::take(&mut cap.msg_frames))
+    {
+        while let Some((x, _)) = add.peek() {
+            if x.frame > f {
+                break;
+            }
+            let (x, ks) = add.next().unwrap_or_else(|| unreachable!());
+            new_bytes += x.bytes.len() as u64;
+            for kind in ks {
+                msgs.push(Msg {
+                    t: x.t,
+                    stream,
+                    from_speaker,
+                    kind,
+                });
+                at.push(x.frame);
+            }
+        }
+        if short.contains(&f) && m.stream == stream && m.from_speaker == from_speaker {
+            continue;
+        }
+        msgs.push(m);
+        at.push(f);
+    }
+    for (x, ks) in add {
+        new_bytes += x.bytes.len() as u64;
+        for kind in ks {
+            msgs.push(Msg {
+                t: x.t,
+                stream,
+                from_speaker,
+                kind,
+            });
+            at.push(x.frame);
+        }
+    }
+    cap.msgs = msgs;
+    cap.msg_frames = at;
+    for f in short {
+        let n: u64 = framed
+            .iter()
+            .filter(|x| x.frame == *f)
+            .map(|x| x.bytes.len() as u64)
+            .sum();
+        cap.frame_bytes.insert((stream, from_speaker, *f), n);
+    }
+    let d = cap.decoded_bytes.entry((stream, from_speaker)).or_insert(0);
+    *d = (*d + new_bytes).saturating_sub(old_bytes);
+    cap.recovered.extend(short.iter().copied());
+    Ok(())
 }
 
 fn as_list(v: &Value) -> Vec<&Value> {
@@ -287,6 +586,20 @@ fn frame(v: &Value, cap: &mut Capture) {
         // reassemble: no type, no message. One longer than 4,096 octets
         // has no type either: tshark 4.6 calls its length invalid, though
         // RFC 8654 allows up to 65,535 once negotiated. It is decoded later.
+        if let Some(len) = num(m, "bgp.length") {
+            *cap.decoded_bytes.entry((stream, from_speaker)).or_insert(0) += len;
+            *cap.frame_bytes
+                .entry((stream, from_speaker, frame_no))
+                .or_insert(0) += len;
+        }
+        if m.get("bgp.continuation").is_some() && m.get("bgp.length").is_none() {
+            // No message here. tshark 4.6 also writes one where it lost a
+            // message whose head was in an earlier segment (seen at a full
+            // receive window); `undecoded` finds those bytes and
+            // `replace_frames` decodes them.
+            cap.continuations += 1;
+            continue;
+        }
         let Some(ty) = num(m, "bgp.type") else {
             match num(m, "bgp.length") {
                 Some(length) if length > 4096 => cap.oversized.push(Oversized {
@@ -334,6 +647,7 @@ fn frame(v: &Value, cap: &mut Capture) {
             from_speaker,
             kind,
         });
+        cap.msg_frames.push(frame_no);
     }
 }
 
@@ -567,6 +881,10 @@ pub fn insert_oversized(cap: &mut Capture, pieces: Vec<Vec<Kind>>) -> Result<(),
     let list = std::mem::take(&mut cap.oversized);
     for (o, kinds) in list.iter().zip(pieces).rev() {
         let at = o.at;
+        if cap.msg_frames.len() >= at {
+            cap.msg_frames
+                .splice(at..at, std::iter::repeat_n(o.frame, kinds.len()));
+        }
         cap.msgs.splice(
             at..at,
             kinds.into_iter().map(|kind| Msg {
@@ -854,6 +1172,224 @@ mod tests {
     /// The cut of the partition scenarios: the speaker's segment 1..58 is
     /// dropped before it crosses, its next segment and an ACK are seen
     /// first, the retransmission after. Nothing is missing.
+    /// Payload counted once however often it was sent, and compared with
+    /// the messages decoded: an empty Continuation is no loss, a byte no
+    /// message accounts for is.
+    #[test]
+    fn every_payload_byte_must_belong_to_a_decoded_message() {
+        let rows = [
+            "3\t198.51.100.2\t1\t100\t1\tTrue\tFalse",
+            "3\t198.51.100.2\t1\t100\t1\tTrue\tFalse",
+            "3\t198.51.100.2\t101\t57\t1\tTrue\tFalse",
+            "3\t198.51.100.1\t1\t19\t158\tTrue\tFalse",
+        ];
+        let (gaps, payload) = tcp_view(&rows.join("\n")).unwrap();
+        assert!(gaps.is_empty());
+        assert_eq!(payload[&(3, "198.51.100.2".to_owned())], 157);
+        let mut cap = Capture::default();
+        cap.decoded_bytes.insert((3, true), 157);
+        cap.decoded_bytes.insert((3, false), 19);
+        assert!(undecoded(&cap, &payload).is_empty());
+        cap.decoded_bytes.insert((3, true), 100);
+        let u = undecoded(&cap, &payload);
+        assert_eq!(u.len(), 1, "{u:?}");
+        assert!(u[0].contains("157 payload bytes, 100 decoded"));
+    }
+
+    /// tshark's JSON for a segment it began with an empty Continuation
+    /// (seen after a segment it marked "window full"): no message and no
+    /// problem here, since `undecoded` counts the octets it lost, and the
+    /// message after it counted.
+    #[test]
+    fn an_empty_continuation_is_not_a_message() {
+        let json = r#"[{"_source":{"layers":{
+            "frame":{"frame.time_epoch":"1700000000.500000000","frame.number":"40"},
+            "ip":{"ip.src":"198.51.100.2"},
+            "tcp":{"tcp.stream":"3"},
+            "bgp":[{"bgp.continuation":""},
+                   {"bgp.length":"23","bgp.type":"2",
+                    "bgp.update.withdrawn_routes":{"198.18.0.0/24":{}}}]}}}]"#;
+        let cap = decode(json.as_bytes()).unwrap();
+        assert!(cap.problems.is_empty(), "{:?}", cap.problems);
+        assert_eq!(cap.continuations, 1);
+        assert_eq!(cap.msgs.len(), 1);
+        assert_eq!(cap.decoded_bytes[&(3, true)], 23);
+        assert_eq!(cap.frame_bytes[&(3, true, 40)], 23);
+        assert_eq!(cap.msg_frames, [40]);
+    }
+
+    /// A BGP message of `len` octets whose type octet is `ty`; the body
+    /// is `ty` repeated, so two messages of one type and length are equal.
+    fn bgp(len: usize, ty: u8) -> Vec<u8> {
+        let mut m = vec![0xff; 16];
+        m.extend_from_slice(&u16::try_from(len).unwrap().to_be_bytes());
+        m.push(ty);
+        m.resize(len, ty);
+        m
+    }
+
+    fn seg(frame: u64, seq: u64, data: &[u8]) -> Segment {
+        Segment {
+            frame,
+            t: f64::from(u32::try_from(frame).unwrap()),
+            seq,
+            data: data.to_vec(),
+        }
+    }
+
+    /// Worked by hand: messages of 19, 30 and 19 octets occupy sequence
+    /// [1,20), [20,50), [50,69). Frame 1 carries [1,26), frame 2 [40,69)
+    /// out of order, frame 3 the hole [26,40), frame 4 frame 1 again. A
+    /// receiver holds the first after frame 1 and the others after frame 3.
+    #[test]
+    fn messages_are_framed_from_bytes_in_the_order_a_receiver_gets_them() {
+        let (a, b, c) = (bgp(19, 4), bgp(30, 2), bgp(19, 4));
+        let all = [a.clone(), b.clone(), c.clone()].concat();
+        let segs = [
+            seg(1, 1, &all[0..25]),
+            seg(2, 40, &all[39..68]),
+            seg(3, 26, &all[25..39]),
+            seg(4, 1, &all[0..25]),
+        ];
+        let got = delivered(&segs).unwrap();
+        let want = [(1, a), (3, b), (3, c)];
+        assert_eq!(got.len(), 3);
+        for (g, (frame, bytes)) in got.iter().zip(want) {
+            assert_eq!((g.frame, &g.bytes), (frame, &bytes));
+        }
+        // Bytes sent again must be the same bytes.
+        let mut changed = segs.to_vec();
+        changed[3].data[20] ^= 1;
+        assert!(delivered(&changed).unwrap_err().contains("differ"));
+        // A hole, and bytes that are no message, are errors.
+        assert!(delivered(&segs[..2]).unwrap_err().contains("hole"));
+        let mut junk = all.clone();
+        junk[19] = 0;
+        assert!(
+            delivered(&[seg(1, 1, &junk)])
+                .unwrap_err()
+                .contains("no BGP message")
+        );
+    }
+
+    /// Random messages cut into random segments, some sent twice, in a
+    /// shuffled order: the messages framed are the messages sent, each
+    /// in the frame that completed the bytes up to its end.
+    #[test]
+    fn framing_any_segmentation_gives_back_the_messages_sent() {
+        let mut rng = crate::judge::scenarios::Rng::new(15);
+        for _ in 0..300 {
+            let msgs: Vec<Vec<u8>> = (0..=rng.below(30))
+                .map(|_| bgp(19 + rng.below(200), 2 + u8::try_from(rng.below(3)).unwrap()))
+                .collect();
+            let all = msgs.concat();
+            let mut cuts = vec![0, all.len()];
+            for _ in 0..rng.below(40) {
+                cuts.push(rng.below(all.len()));
+            }
+            cuts.sort_unstable();
+            cuts.dedup();
+            let mut pieces: Vec<(usize, usize)> = cuts.windows(2).map(|w| (w[0], w[1])).collect();
+            for _ in 0..rng.below(4) {
+                let i = rng.below(pieces.len());
+                pieces.push(pieces[i]);
+            }
+            for i in (1..pieces.len()).rev() {
+                pieces.swap(i, rng.below(i + 1));
+            }
+            let segs: Vec<Segment> = pieces
+                .iter()
+                .enumerate()
+                .map(|(i, (a, b))| seg(i as u64 + 1, *a as u64 + 1, &all[*a..*b]))
+                .collect();
+            let got = delivered(&segs).unwrap();
+            let bytes: Vec<Vec<u8>> = got.iter().map(|g| g.bytes.clone()).collect();
+            assert_eq!(bytes, msgs);
+            // The model: the first frame after which every octet up to the
+            // message's end has arrived.
+            let mut end = 0;
+            for (g, m) in got.iter().zip(&msgs) {
+                end += m.len();
+                let first = (1..=segs.len() as u64)
+                    .find(|f| {
+                        let mut have = vec![false; end];
+                        for s in segs.iter().filter(|s| s.frame <= *f) {
+                            let a = usize::try_from(s.seq - 1).unwrap();
+                            for x in have.iter_mut().take((a + s.data.len()).min(end)).skip(a) {
+                                *x = true;
+                            }
+                        }
+                        have.iter().all(|x| *x)
+                    })
+                    .unwrap();
+                assert_eq!(g.frame, first);
+            }
+        }
+    }
+
+    /// The case seen at a full receive window: tshark read frame 3 as a
+    /// Continuation and the second of its two messages, and lost the first.
+    /// The frame is found by its octets and decoded again in place; the
+    /// router's message between them, and frames tshark read right, stay.
+    #[test]
+    fn a_frame_tshark_read_short_is_replaced_by_its_framed_messages() {
+        let (a, b, c) = (bgp(19, 4), bgp(30, 2), bgp(23, 2));
+        let all = [a.clone(), b.clone(), c.clone()].concat();
+        let framed = delivered(&[seg(1, 1, &all[0..25]), seg(3, 26, &all[25..])]).unwrap();
+        let msg = |t: f64, from_speaker: bool, kind: Kind| Msg {
+            t,
+            stream: 7,
+            from_speaker,
+            kind,
+        };
+        let mut cap = Capture {
+            msgs: vec![
+                msg(1.0, true, Kind::Keepalive),
+                msg(2.0, false, Kind::Keepalive),
+                msg(3.0, true, Kind::Other(23)),
+            ],
+            msg_frames: vec![1, 2, 3],
+            frame_bytes: BTreeMap::from([
+                ((7, true, 1), 19),
+                ((7, false, 2), 19),
+                ((7, true, 3), 23),
+            ]),
+            decoded_bytes: BTreeMap::from([((7, true), 42), ((7, false), 19)]),
+            ..Capture::default()
+        };
+        let short = short_frames(&cap, 7, true, &framed);
+        assert_eq!(short, BTreeSet::from([3]));
+        // One decoded entry per framed message is required, and a wrong
+        // count changes nothing.
+        let before = format!("{:?}", cap.msgs);
+        assert!(replace_frames(&mut cap, 7, true, &framed, &short, vec![vec![]]).is_err());
+        assert_eq!(format!("{:?}", cap.msgs), before);
+        let kinds = vec![vec![Kind::Other(30)], vec![Kind::Other(23)]];
+        replace_frames(&mut cap, 7, true, &framed, &short, kinds).unwrap();
+        let got: Vec<String> = cap
+            .msgs
+            .iter()
+            .map(|m| format!("{} {} {:?}", m.t, m.from_speaker, m.kind))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                "1 true Keepalive",
+                "2 false Keepalive",
+                "3 true Other(30)",
+                "3 true Other(23)"
+            ]
+        );
+        assert_eq!(cap.msg_frames, [1, 2, 3, 3]);
+        assert_eq!(cap.recovered, [3]);
+        let payload = PayloadBytes::from([((7, SPEAKER_V4.to_string()), all.len() as u64)]);
+        assert!(
+            undecoded(&cap, &payload).is_empty(),
+            "{:?}",
+            undecoded(&cap, &payload)
+        );
+    }
+
     #[test]
     fn a_segment_sent_again_after_a_cut_is_no_gap() {
         let rows = [
