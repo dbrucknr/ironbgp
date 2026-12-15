@@ -18,4 +18,6 @@ flag, which fires even when a retransmission fills the gap; and tshark
 reassembles out of order, without which a segment that crossed only after
 the link came back was left undecoded. `reconnect`'s cut watches a page of
 one route rather than listing the whole table, which had become slower than
-applying the batch.
+applying the batch. The cut after a batch sends its call through a proxy
+that delays the daemon's answer, so the cut comes before the answer is
+read; a call that finished first now fails the run.
