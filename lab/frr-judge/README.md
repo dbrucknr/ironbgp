@@ -35,7 +35,9 @@ the same (withdrawals first, every announcement with the same attributes;
 `wire::split_update`, which reads only RFC 4271 §4.3 and RFC 4760 framing),
 and has tshark decode those, at the original message's time and place. A
 message over 4,096 octets to a router whose OPEN did not advertise the
-capability fails `harness.capture`. `captures/summary.json` counts them
+capability fails `harness.capture`, as does one with a second
+MP_REACH_NLRI or MP_UNREACH_NLRI (RFC 7606 §3(g) makes it malformed, and
+splitting it would hide that). `captures/summary.json` counts them
 (`oversized_messages`).
 
 **Expected state** is the ledger folded, last request wins (RFC 4271
