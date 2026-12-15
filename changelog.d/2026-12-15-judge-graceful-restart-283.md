@@ -23,3 +23,9 @@ XRd too, cutting BGP alone (TCP port 179) since the session shares the
 management network. New negative controls (`judge-controls
 --graceful-restart`): `gr-force-r`, `gr-no-crash-f`, `no-complete-replay`
 and `gr-withdraw-stop`.
+
+`judge.latency` dates the end of each session but the last by the earliest
+of its captured close, the next session's start and the negotiated Hold
+Time after the speaker's last message (RFC 4271 §4.2, §6.5, §6.8; RFC 4724
+§4.2), and lists the three in `session_ends`. `ironbgp-lab rejudge` judges a
+recorded run again offline and prints each verdict beside the recorded one.
