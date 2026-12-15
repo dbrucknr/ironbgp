@@ -778,6 +778,10 @@ async fn capture_view(lab: &Lab, dir: &mut RunDir) -> Result<wire::Capture, Stri
             "tshark",
             "-r",
             "/c/session.pcap",
+            // A segment that crosses only after a later one (sent again
+            // once a cut link is back) is otherwise left undecoded.
+            "-o",
+            "tcp.reassemble_out_of_order:TRUE",
             "-Y",
             "bgp",
             "-T",
@@ -861,6 +865,10 @@ async fn decode_oversized(cap: &mut wire::Capture, mount: &str, dest: &Path) -> 
             "tshark",
             "-r",
             "/c/session.pcap",
+            // A segment that crosses only after a later one (sent again
+            // once a cut link is back) is otherwise left undecoded.
+            "-o",
+            "tcp.reassemble_out_of_order:TRUE",
             "-Y",
             "bgp.length > 4096",
             "-T",

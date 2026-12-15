@@ -70,8 +70,12 @@ which records each `SetExportDefault`.
 
 Harness assertions fail the run too: the deploy, the session, the API, the
 driver's RPCs (`harness.driver`), reading the router (`harness.router_read`),
-the capture (`harness.capture`: tcpdump reports no drops, tshark finds no
-missed segment, every BGP message decodes), how many times ironbgpd started
+the capture (`harness.capture`: tcpdump reports no drops, no byte of
+the session is missing from the capture in either direction, between the
+segments captured or before what the other side acknowledged
+(`wire::uncaptured`), and every BGP message decodes; tshark reassembles
+segments out of order, since a segment dropped by a cut link crosses only
+after later ones), how many times ironbgpd started
 (`harness.speaker_starts`: a start the scenario did not cause is a crash),
 the evidence and the teardown. A verdict that never ran is a failure, never a
 pass (`tools/ironbgp-lab/src/verdict.rs`).

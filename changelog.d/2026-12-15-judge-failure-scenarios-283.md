@@ -12,4 +12,10 @@ again, in one call and singly); and `cuts` (the call cut between two batches
 and after a whole batch, then resent). A new verdict, `judge.partition`,
 fails when a message crossed the cut link or the cut carried no request;
 `judge.latency` no longer counts the time the link was cut. New negative
-controls: `partition-noop`, `partition-overrun` and `reconcile-resent`.
+controls: `partition-noop`, `partition-overrun` and `reconcile-resent`. Two harness fixes the cut needed: the capture is judged by the bytes of
+the session it never saw (`wire::uncaptured`), not by tshark's lost-segment
+flag, which fires even when a retransmission fills the gap; and tshark
+reassembles out of order, without which a segment that crossed only after
+the link came back was left undecoded. `reconnect`'s cut watches a page of
+one route rather than listing the whole table, which had become slower than
+applying the batch.
