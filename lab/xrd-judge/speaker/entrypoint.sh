@@ -5,6 +5,9 @@
 # addresses (the management network). Every start and exit is logged with
 # its time: the runner counts starts (`harness.speaker_starts`).
 set -eu
+# The state directory of --graceful-restart's restart marker (#531): in the
+# container's own filesystem, so it outlives every restart of ironbgpd here.
+mkdir -p /var/lib/ironbgpd
 pid=
 trap 'if [ -n "$pid" ]; then kill -TERM "$pid" 2>/dev/null || true; wait "$pid" || true; fi; exit 0' TERM INT
 n=0

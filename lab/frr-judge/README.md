@@ -139,13 +139,97 @@ Every scenario drives both families, interleaved, except `v4-only` and
 | `cuts` | the controller's call cut before a batch (the table sent in two batches, the connection dropped between them) and after one (once the daemon's originated table holds the whole batch, the call is dropped before its answer is read, the connection closed, and the batch sent again on a new one), for an announce batch and a withdraw batch. The call goes through a proxy in the runner that hands the daemon's answer on a second late, so the cut, seen on a direct connection, comes before the answer; without it the answer won every time and nothing was cut. A cut that did not find the whole batch applied, or came after the answer, fails the run (`harness.driver`). Each family's new prefixes start at the end of its own table. `reconnect` is the cut mid-batch |
 | `controller-restart` | a table and changes; the controller's connection is dropped and a new controller reconciles: it reads `ListOriginatedRoutes` (which must be the table the old one asked for, or the run fails, `harness.driver`), sends every route it wants again, unchanged, and withdraws every prefix the old one withdrew, all already absent; then more changes. None of the reconciliation may reach the router (`judge.churn`) |
 | `router-restart` | a table and churn; the router's BGP process restarts (bgpd killed with SIGKILL, watchfrr starts it again; at XRd, `process restart bgp`); churn while it is down and after; expects two sessions |
-| `partition-short` | a table, then the link between speaker and router cut (`tc` netem dropping every packet leaving either end) for a sixth of the hold time the session negotiated (read from the router), with two rounds of changes inside the cut and one after. The session must survive (`judge.sessions`: one) and every change arrive once the link is back. A sixth: the router last heard the speaker at most a keepalive interval (a third of the hold time) before the cut, and TCP resumes no later than the cut's length again after the restore, so it hears nothing for at most two thirds of the hold time. FRR only |
-| `partition-long` | the same, with the cut lasting the hold time plus 15 s: both hold timers expire inside it, and a new session must bring the router to the controller's table; expects two sessions. FRR only |
+| `partition-short` | a table and two routes per family whose lifetime ends inside the cut (the controller withdraws them then: an expiry inside the outage), then the link between speaker and router cut (`tc` netem dropping every packet leaving either end) for a sixth of the hold time the session negotiated (read from the router), with two rounds of changes inside the cut and one after. The session must survive (`judge.sessions`: one) and every change arrive once the link is back. A sixth: the router last heard the speaker at most a keepalive interval (a third of the hold time) before the cut, and TCP resumes no later than the cut's length again after the restore, so it hears nothing for at most two thirds of the hold time. At XRd only BGP is cut (TCP port 179, at both ends' egress), since the session shares the management network with the API and BMP (lab/xrd-judge/README.md) |
+| `partition-long` | the same, with the cut lasting the hold time plus 15 s: both hold timers expire inside it, and a new session must bring the router to the controller's table; expects two sessions |
+| `speaker-outage` | a table, two routes per family with a lifetime of 8 s; ironbgpd killed (SIGKILL) 3 s later. While it is down (the new process holds its sessions for the replay, or has not been sent it yet) the controller withdraws two routes per family, the lifetime ends (the controller withdraws those two), and one new route per family is wanted; the new process is sent the resulting table (and, with `--graceful-restart`, `CompleteReplay`). Expects two sessions and two starts |
 | `load` | `--routes` IPv4 /32s (default 20,000; up to 3,956,893 from 100.64.0.0/10, which leaves room for the bursts' new prefixes; larger sizes are refused before anything is deployed) and a quarter as many IPv6 /64s, `--batch` (2,000) per RPC; three bursts of churn on 2% of the table (a third withdrawn, a third changed, a third new); a `--soak` (30 s) of single changes at `--soak-rate` (20/s) |
 
 `--routes 2900000` is accepted; at that size the runner and FRR's JSON need
 several GB of memory and the run takes a long time. The sizes tried so far are
 recorded in the PR that added the lab.
+
+## Graceful Restart (`--graceful-restart`)
+
+The pilot runs Graceful Restart (RFC 4724), so every failure case is judged
+with it on too (#283). `--graceful-restart` adds the pilot's settings to the
+speaker's `[daemon]` section (`judge::run::GR_SPEAKER`) and turns Graceful
+Restart on at the router (`bgp graceful-restart`, a Restart Time of 120 s,
+a stale-path time of 360 s: FRR's and XR's defaults, written out):
+
+```toml
+graceful_restart_time        = 120
+replay_timeout               = 60
+shutdown_mode                = "retain"
+forwarding_state_after_crash = "replay"
+restart_marker               = "/var/lib/ironbgpd/restart-marker"
+```
+
+`fib_install = false` is already in the common file. The marker lives in the
+speaker container's own filesystem, which outlives every restart of
+ironbgpd in a run. Both files are written to `config/` in the run directory.
+
+The controller behaves as the pilot's does: with `replay_timeout` the daemon
+holds its sessions until the controller says its replay is complete
+(ADR-019), so it calls `CompleteReplay` at the first start (with nothing to
+replay) and after each replay to a new process, before any session. A
+`CompleteReplay` that does not answer `Released` fails the run
+(`harness.driver`).
+
+### What the router must do
+
+Clauses re-read from <https://www.rfc-editor.org/rfc/rfc4724.txt> and
+<https://www.rfc-editor.org/rfc/rfc8538.txt> on 2026-12-15. RFC 4724 is
+updated only by RFC 8538. Both ends advertise the "N" bit at FRR (RFC 8538
+§2); XR does not.
+
+| Scenario | How the session ends | The router meanwhile | The next session |
+|---|---|---|---|
+| `partition-short` | It does not: the hold timers do not expire | nothing changes | none: the changes arrive on the same session, with no OPEN and no End-of-RIB |
+| `partition-long` | Both hold timers expire inside the cut | With "N" exchanged (FRR), RFC 8538 §4: "When a BGP speaker resets its session due to a HOLDTIME expiry ... [it] MUST follow the rules for the Receiving Speaker", so it **keeps every route, stale** (RFC 4724 §4.2). Without "N" (XRd), RFC 4724 §4: "the normal BGP procedures MUST be followed when the TCP session terminates due to the sending or receiving of a BGP NOTIFICATION message": it **removes them** | The speaker's OPEN has R = 0 (it has not restarted, §4.2: R "MUST NOT be set unless the Receiving Speaker has restarted") and F = 1 (RFC 8538 §4: "Once the session is re-established, both BGP speakers SHOULD set their Forwarding State bit to 1"; ADR-073). The table again, then End-of-RIB, which removes what is still stale: the routes withdrawn or expired in the cut (§4.2) |
+| `router-restart` | The router's BGP process restarts | It is the Restarting Speaker and kept no table from the speaker | R = 0, F = 1; the whole table, then End-of-RIB (§4.2: "The Receiving Speaker MUST send the End-of-RIB marker once it completes the initial update") |
+| `restart`, `speaker-outage` | ironbgpd stops: SIGTERM with `retain` (a Cease that is not a Hard Reset where "N" was exchanged, no NOTIFICATION otherwise; ADR-026) or SIGKILL | **Keeps every route, stale**: §4.2, "it MUST retain the routes received from the peer ... and MUST mark them as stale" (RFC 8538 §4 for the Cease). The Restart Time (120 s) bounds this while the session is down | The new process's OPEN has R = 1 (§4.1: "the Restarting Speaker MUST set the "Restart State" bit"; the restart marker, #531) and F = 1 (`CompleteReplay` came before any session, ADR-073's amendment). The replay replaces the stale routes; End-of-RIB comes only after `CompleteReplay` (ADR-062) and removes what is still stale (§4.2): the routes withdrawn, or past their expiry, while the speaker was down |
+| `controller-restart`, `cuts`, `reconnect`, `duplicates` | It does not | nothing changes | none |
+
+So after every outage the router must hold exactly the controller's table,
+and nothing stale: a stale route left behind is one RFC 8538 §4.1's stale
+timer (360 s here) would remove, too late.
+
+### Verdicts
+
+Besides those above, which hold unchanged, with one change to
+`judge.latency`: a session's end stands in for a withdrawal only where the
+router removes the routes then. Where it keeps them, stale, what removes a
+withdrawn route is the next session's End-of-RIB for its family, so that
+stands in instead, within the same withdrawal limit
+(`withdrawals_delivered_by_reset` lists which).
+
+| Verdict | Fails when |
+|---|---|
+| `judge.gr.open` | an OPEN of the speaker lacks the capability, has a Restart Time other than 120, no "N" bit, families other than exactly IPv4 and IPv6 unicast, or R or F other than the table above derives (R set exactly on the OPENs a restarted process sends before its first session; F set on a re-established session, and on a process's first session when a `CompleteReplay` of that process answered `Released` before it, clear otherwise); or an OPEN of the router lacks the capability (the lab then tests nothing) |
+| `judge.gr.eor.<f>` | a session has no End-of-RIB for the family from the speaker, or one sent before its process's `CompleteReplay` (ADR-062), or before every route of the table the session started with (RFC 4724 §4.1: "Once the initial update is complete ... the End-of-RIB marker MUST be sent") |
+| `judge.gr.retained.<f>` | (FRR: `restart`, `speaker-outage`, `partition-long`) the router's table, read while the session was down, is not exactly what the last session left on the wire, every route marked stale, where the table above says it keeps them, or holds anything from the speaker where it says it removes them; or the final table still has a stale route |
+
+`XRd`'s table is its BMP stream, read at the end, so `judge.gr.retained`
+runs at FRR only; at `XRd` the other verdicts hold.
+
+### Negative controls
+
+`just lab-judge-controls --graceful-restart` runs these instead of the
+controls above. Each must fail the verdict named, in both families where
+it is per family, and nothing but judge verdicts:
+
+| Control | Defect | Must fail |
+|---|---|---|
+| `gr-baseline` | none, under `speaker-outage` | nothing |
+| `gr-force-r` | the speaker with `restarting = true`: R on a first start, which §4.2 forbids | `judge.gr.open` |
+| `gr-no-crash-f` | the speaker without `forwarding_state_after_crash`: F = 0 after the crash though the replay was complete | `judge.gr.open` |
+| `no-complete-replay` | the controller never calls `CompleteReplay` after the restart: no End-of-RIB (ADR-062), so the routes withdrawn and expired in the outage stay stale | `judge.gr.eor.*` |
+| `gr-withdraw-stop` (FRR, under `restart`) | the speaker stops with `shutdown_mode = "withdraw"`, so the router drops what it must keep | `judge.gr.retained.*` |
+
+`speaker-outage` is also the case #283 asks for with Graceful Restart off:
+without it the router removes everything when the speaker goes, and the
+replay must bring back exactly the new table. A partition's `expiring`
+routes are the same case inside a cut.
 
 ## Running it
 

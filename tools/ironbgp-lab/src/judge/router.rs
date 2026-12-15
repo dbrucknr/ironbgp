@@ -275,6 +275,7 @@ impl Router {
                         Rib {
                             routes,
                             unselected: Vec::new(),
+                            stale: std::collections::BTreeSet::new(),
                         },
                     );
                     filtered.insert(f, refused);

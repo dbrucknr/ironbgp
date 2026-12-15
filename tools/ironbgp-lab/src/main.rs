@@ -187,6 +187,11 @@ struct JudgeArgs {
     /// (RFC 4271 permits it; ironbgpd strips it today, #530).
     #[arg(long)]
     med_to_ebgp: bool,
+    /// Graceful Restart on both ends, with the pilot's settings
+    /// (`judge::run::GR_SPEAKER`): the controller calls `CompleteReplay`
+    /// after each replay, and the `judge.gr.*` verdicts are judged.
+    #[arg(long)]
+    graceful_restart: bool,
 }
 
 fn judge_opts(
@@ -237,6 +242,7 @@ fn judge_opts(
         soak_rate: a.soak_rate,
         seed: a.seed,
         med_to_ebgp: a.med_to_ebgp,
+        graceful_restart: a.graceful_restart,
     })
 }
 
@@ -354,7 +360,42 @@ async fn judge_controls(a: &JudgeArgs, mutant_image: &str, scenario: &str) -> Ex
                 &[],
             ),
         ];
-        if a.router == ironbgp_lab::judge::router::Kind::Frr {
+        if a.graceful_restart {
+            // The Graceful Restart controls (#283), each a defect of the
+            // speaker's Graceful Restart as the router sees it, under the
+            // scenario that shows it. The controls above are about the
+            // routes, and run without Graceful Restart.
+            cases = vec![
+                ("gr-baseline", None, Scenario::SpeakerOutage, &[]),
+                (
+                    "gr-force-r",
+                    Some(Mutant::GrForceR(1)),
+                    Scenario::SpeakerOutage,
+                    &[],
+                ),
+                (
+                    "gr-no-crash-f",
+                    Some(Mutant::GrNoCrashF(1)),
+                    Scenario::SpeakerOutage,
+                    &[],
+                ),
+                (
+                    "no-complete-replay",
+                    Some(Mutant::NoCompleteReplay(1)),
+                    Scenario::SpeakerOutage,
+                    &[],
+                ),
+            ];
+            if a.router == ironbgp_lab::judge::router::Kind::Frr {
+                // `judge.gr.retained` reads FRR's table during the outage.
+                cases.push((
+                    "gr-withdraw-stop",
+                    Some(Mutant::GrWithdrawStop(1)),
+                    Scenario::Restart,
+                    &[],
+                ));
+            }
+        } else if a.router == ironbgp_lab::judge::router::Kind::Frr {
             // The partition cases cut a veth link, which only the FRR lab
             // has. The short cut's own run must pass; a cut that never
             // happened must fail `judge.partition`; one longer than the hold

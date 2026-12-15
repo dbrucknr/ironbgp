@@ -13,6 +13,9 @@ done
 ip addr add 198.51.100.2/24 dev eth1
 ip -6 addr add 2001:db8:100::2/64 dev eth1 nodad
 ip link set eth1 up
+# The state directory of --graceful-restart's restart marker (#531): in the
+# container's own filesystem, so it outlives every restart of ironbgpd here.
+mkdir -p /var/lib/ironbgpd
 pid=
 trap 'if [ -n "$pid" ]; then kill -TERM "$pid" 2>/dev/null || true; wait "$pid" || true; fi; exit 0' TERM INT
 n=0

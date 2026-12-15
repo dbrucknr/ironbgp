@@ -284,6 +284,10 @@ pub fn fold(msgs: &[Message], decoded: &Capture) -> Tables {
                             table.insert(*p, r);
                         }
                     }
+                    // RFC 7854 §3.3: the router marks the end of each
+                    // peer's initial dump with End-of-RIB. It changes no
+                    // route.
+                    Kind::EndOfRib(_) => {}
                     other => t.problems.push(format!(
                         "BMP message {i}: Route Monitoring carries {other:?}"
                     )),

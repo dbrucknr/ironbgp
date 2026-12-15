@@ -103,8 +103,21 @@ routers) before the soak.
 **Scenarios that differ at XRd.** `router-restart` restarts XR's BGP
 process with `process restart bgp`. `partition-short` and `partition-long`
 cut the veth link of the FRR lab with `tc`; here the session runs over the
-management bridge, so `--scenario all` leaves them out at XRd, and naming
-one there is an error.
+management bridge with the controller's API and XR's BMP, so only BGP is
+cut: a `tc` filter drops TCP port 179, either way, on the egress of the
+speaker's eth0 (from the capture sidecar, which shares its namespace) and
+of XR's eth0 (from a one-shot netshoot container in XR's namespace, with
+`NET_ADMIN`). Both drop before the capture's tap, so `judge.partition`
+still sees only what crossed. The hold time is XR's (`show bgp neighbor`,
+"Hold time is ...").
+
+**Graceful Restart** (`--graceful-restart`, frr-judge's README) adds
+`bgp graceful-restart` with XR's default timers to `router/xrd.cfg`
+(`IRONBGP_LAB_ROUTER_CONF` names the file written to the run directory).
+XR does not advertise RFC 8538's "N" bit, so after a hold-timer expiry
+(`partition-long`) RFC 4724 §4 has it remove the speaker's routes, where
+FRR keeps them. `judge.gr.retained` reads FRR's table during the outage and
+does not run here.
 
 **What XR installed** is judged in two more verdicts, per family:
 
@@ -157,7 +170,8 @@ of the repository: `--out` (or `IRONBGP_LAB_OUT`) defaults to
 `delay` and `duplicate` controls, `flap` with
 `withdrawal-lost-before-reset`, `policy-reject` with
 `session-lost-after-empty`, and `controller-restart` with
-`reconcile-resent` (the partition controls are FRR only), whose neighbour shutdown is made at XR
+`reconcile-resent` (the partition controls are FRR only), and with
+`--graceful-restart` the Graceful Restart controls but `gr-withdraw-stop`. The neighbour shutdown is made at XR
 (`router.rs`, `shutdown_neighbor`). Each baseline must pass, and each
 control must fail its verdict in both families with nothing but judge
 verdicts failing. At XRd `drop` also fails `judge.installed.*` (the RIB

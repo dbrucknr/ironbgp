@@ -53,6 +53,92 @@ pub struct Opts {
     pub soak_rate: f64,
     pub seed: u64,
     pub med_to_ebgp: bool,
+    /// Graceful Restart with the pilot's settings on both ends
+    /// (`GR_SPEAKER`, `gr_router_config`), and the Graceful Restart
+    /// verdicts (`checks::Gr`).
+    pub graceful_restart: bool,
+}
+
+/// The pilot's Graceful Restart settings (#283), added to the speaker's
+/// `[daemon]` section: a Restart Time of 120 s, sessions held for the
+/// controller's replay (ADR-019) and End-of-RIB only after `CompleteReplay`
+/// (ADR-062), `retain` stops (ADR-026), the Forwarding State bit after a
+/// crash once `CompleteReplay` came before any session (ADR-073's
+/// amendment, #569), and the restart marker that sets the Restart State
+/// bit after any restart (#531). `fib_install = false` is already in the
+/// common file. The marker is in the container's own filesystem, which
+/// lives as long as the run: every restart in it is a restart.
+pub const GR_SPEAKER: &str = "\
+# Graceful Restart, the pilot's settings (ironbgp-lab judge --graceful-restart).
+graceful_restart_time        = 120
+replay_timeout               = 60
+shutdown_mode                = \"retain\"
+forwarding_state_after_crash = \"replay\"
+restart_marker               = \"/var/lib/ironbgpd/restart-marker\"
+planned_restart_record       = \"/var/lib/ironbgpd/planned-restart\"
+";
+
+/// The Restart Time `GR_SPEAKER` sets.
+pub const GR_RESTART_TIME: u64 = 120;
+
+/// The speaker's configuration with `GR_SPEAKER` in its `[daemon]` section.
+///
+/// # Errors
+///
+/// When the common file has no `[daemon]` section.
+pub fn gr_speaker_config(common: &str) -> Result<String, String> {
+    let at = common
+        .find("[daemon]\n")
+        .ok_or("the speaker's configuration has no [daemon] section")?
+        + "[daemon]\n".len();
+    Ok(format!("{}{GR_SPEAKER}{}", &common[..at], &common[at..]))
+}
+
+/// `text` with the line that sets `key` replaced by `key = value`, or with
+/// that line added after the Graceful Restart settings when none does.
+#[must_use]
+pub fn set_setting(text: &str, key: &str, value: &str) -> String {
+    let line = format!("{key} = {value} # lab mutant");
+    let mut found = false;
+    let mut out: Vec<String> = text
+        .lines()
+        .map(|l| {
+            if !found && l.split_once('=').is_some_and(|(k, _)| k.trim() == key) {
+                found = true;
+                line.clone()
+            } else {
+                l.to_owned()
+            }
+        })
+        .collect();
+    if !found {
+        let at = out
+            .iter()
+            .position(|l| l.starts_with("planned_restart_record"))
+            .map_or(out.len(), |i| i + 1);
+        out.insert(at, line);
+    }
+    out.join("\n") + "\n"
+}
+
+/// The router's configuration with Graceful Restart on: `bgp
+/// graceful-restart`, a Restart Time of 120 s and a stale-path time of
+/// 360 s (FRR's and XR's defaults, written out), after `bgp router-id` in
+/// `router bgp 64497`.
+///
+/// # Errors
+///
+/// When the configuration has no `bgp router-id` line.
+pub fn gr_router_config(conf: &str) -> Result<String, String> {
+    let at = conf
+        .find(" bgp router-id ")
+        .ok_or("the router's configuration has no bgp router-id")?;
+    let end = at + conf[at..].find('\n').ok_or("no end of line")? + 1;
+    Ok(format!(
+        "{} bgp graceful-restart\n bgp graceful-restart restart-time 120\n bgp graceful-restart stalepath-time 360\n{}",
+        &conf[..end],
+        &conf[end..]
+    ))
 }
 
 /// The harness's own assertions, beside the judge's verdicts.
@@ -194,6 +280,43 @@ pub async fn one(opts: &Opts, tag: &str) -> Result<(Report, PathBuf), String> {
     if let Some(spec) = opts.mutant.and_then(Mutant::daemon_spec) {
         env.push(("IRONBGP_LAB_SPEAKER_ENV_MUTANT".to_owned(), spec));
     }
+    if opts.graceful_restart {
+        let read =
+            |p: PathBuf| std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()));
+        let mut speaker =
+            gr_speaker_config(&read(opts.lab_dir.join("../common/speaker/ironbgpd.toml"))?)?;
+        for (k, v) in opts
+            .mutant
+            .map(Mutant::speaker_settings)
+            .unwrap_or_default()
+        {
+            speaker = set_setting(&speaker, k, v);
+        }
+        let router_file = match opts.router {
+            router::Kind::Frr => "router/frr.conf",
+            router::Kind::Xrd => "router/xrd.cfg",
+        };
+        let router = gr_router_config(&read(opts.lab_dir.join(router_file))?)?;
+        let sp = dir.path("config/ironbgpd.toml");
+        let rp = dir.path(&format!(
+            "config/{}",
+            router_file.trim_start_matches("router/")
+        ));
+        for (p, text) in [(&sp, &speaker), (&rp, &router)] {
+            if let Some(d) = p.parent() {
+                std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+            }
+            std::fs::write(p, text).map_err(|e| format!("{}: {e}", p.display()))?;
+        }
+        env.push((
+            "IRONBGP_LAB_SPEAKER_CONF".to_owned(),
+            sp.display().to_string(),
+        ));
+        env.push((
+            "IRONBGP_LAB_ROUTER_CONF".to_owned(),
+            rp.display().to_string(),
+        ));
+    }
     let repo = opts.repo.display().to_string();
     let facts = json!({
         "schema": "ironbgp-lab.judge/1",
@@ -239,7 +362,14 @@ pub async fn one(opts: &Opts, tag: &str) -> Result<(Report, PathBuf), String> {
     ] {
         rec.verdict.declare(d);
     }
-    for d in checks::declared(opts.scenario.refusal(), opts.scenario.partition()) {
+    let gr_declared = opts.graceful_restart.then_some(checks::GrDeclared {
+        outage_reads: reads_outage(opts),
+    });
+    for d in checks::declared(
+        opts.scenario.refusal(),
+        opts.scenario.partition(),
+        gr_declared,
+    ) {
         rec.verdict.declare(&d);
     }
     if opts.router == router::Kind::Xrd {
@@ -331,6 +461,38 @@ pub fn installed_id(f: Family) -> String {
     format!("judge.installed.{}", f.name())
 }
 
+/// The controller's connection to the speaker's API, once it answers with
+/// nothing originated (`api.reachable`).
+async fn connect(opts: &Opts, lab: &Lab, dir: &mut RunDir, rec: &mut Recorder) -> Option<Driver> {
+    let ip = match lab.mgmt_ipv4("speaker").await {
+        Ok(ip) => ip,
+        Err(e) => {
+            rec.put(id::API, "", Err(e), vec![]);
+            return None;
+        }
+    };
+    let url = format!("http://{ip}:51200");
+    let mut driver = match Driver::new(
+        &url,
+        &dir.path("ledger.jsonl"),
+        opts.mutant,
+        opts.latency_limit,
+    ) {
+        Ok(d) => d,
+        Err(e) => {
+            rec.put(id::API, &url, Err(e), vec![]);
+            return None;
+        }
+    };
+    driver.batch = opts.batch;
+    if let Err(e) = driver.wait_api_empty(30.0).await {
+        rec.put(id::API, &url, Err(e), vec![]);
+        return None;
+    }
+    rec.put(id::API, &url, Ok(()), vec![]);
+    Some(driver)
+}
+
 #[allow(clippy::too_many_lines)]
 async fn drive_and_judge(opts: &Opts, lab: &Lab, dir: &mut RunDir, rec: &mut Recorder) {
     let bmp = match opts.router {
@@ -349,6 +511,28 @@ async fn drive_and_judge(opts: &Opts, lab: &Lab, dir: &mut RunDir, rec: &mut Rec
         kind: opts.router,
         container: lab.container("router"),
         bmp,
+    };
+    // With Graceful Restart the daemon holds its sessions for the
+    // controller's replay (ADR-019): the controller, which has nothing to
+    // replay at the first start, says so before any session, as the pilot's
+    // controller does, so that the Forwarding State bit is set (ADR-073's
+    // amendment) and End-of-RIB is sent (ADR-062).
+    let early = if opts.graceful_restart {
+        let Some(mut d) = connect(opts, lab, dir, rec).await else {
+            return;
+        };
+        if let Err(e) = d.complete_replay("start").await {
+            rec.put(
+                id::DRIVER,
+                "",
+                Err(format!("CompleteReplay at start: {e}")),
+                vec![],
+            );
+            return;
+        }
+        Some(d)
+    } else {
+        None
     };
     // Session up in both families, read from the router.
     let deadline = now() + opts.session_timeout;
@@ -433,32 +617,13 @@ async fn drive_and_judge(opts: &Opts, lab: &Lab, dir: &mut RunDir, rec: &mut Rec
         ],
     );
 
-    let ip = match lab.mgmt_ipv4("speaker").await {
-        Ok(ip) => ip,
-        Err(e) => {
-            rec.put(id::API, "", Err(e), vec![]);
-            return;
-        }
+    let driver = match early {
+        Some(d) => d,
+        None => match connect(opts, lab, dir, rec).await {
+            Some(d) => d,
+            None => return,
+        },
     };
-    let url = format!("http://{ip}:51200");
-    let mut driver = match Driver::new(
-        &url,
-        &dir.path("ledger.jsonl"),
-        opts.mutant,
-        opts.latency_limit,
-    ) {
-        Ok(d) => d,
-        Err(e) => {
-            rec.put(id::API, &url, Err(e), vec![]);
-            return;
-        }
-    };
-    driver.batch = opts.batch;
-    if let Err(e) = driver.wait_api_empty(30.0).await {
-        rec.put(id::API, &url, Err(e), vec![]);
-        return;
-    }
-    rec.put(id::API, &url, Ok(()), vec![]);
 
     let mut ctx = Ctx {
         driver,
@@ -467,6 +632,7 @@ async fn drive_and_judge(opts: &Opts, lab: &Lab, dir: &mut RunDir, rec: &mut Rec
         opts,
         sessions: initial_sessions,
         starts: 1,
+        outage_reads: Vec::new(),
     };
     let t0 = now();
     let drove = opts.scenario.run(&mut ctx).await;
@@ -580,18 +746,14 @@ async fn drive_and_judge(opts: &Opts, lab: &Lab, dir: &mut RunDir, rec: &mut Rec
     };
 
     // Speaker starts: one, plus the restarts the scenario made.
-    let starts = run(
+    let start_times = run(
         "docker",
         &["logs", &lab.container("speaker")],
         Duration::from_secs(60),
     )
     .await
-    .map(|o| {
-        o.stdout
-            .lines()
-            .filter(|l| l.contains("judge: ironbgpd start"))
-            .count()
-    });
+    .map(|o| start_times(&o.stdout));
+    let starts = start_times.as_ref().map(Vec::len).map_err(Clone::clone);
     match starts {
         Ok(n) if n == ctx.starts => rec.put(id::STARTS, "", Ok(()), vec![format!("{n} start(s)")]),
         Ok(n) => rec.put(
@@ -633,6 +795,13 @@ async fn drive_and_judge(opts: &Opts, lab: &Lab, dir: &mut RunDir, rec: &mut Rec
         expect_sessions: ctx.sessions,
         refusal: opts.scenario.refusal(),
         partition: opts.scenario.partition(),
+        gr: opts.graceful_restart.then(|| checks::Gr {
+            restart_time: GR_RESTART_TIME,
+            starts: start_times.as_deref().unwrap_or_default(),
+            replays: &ctx.driver.replays,
+            reset: reset_of(opts.scenario),
+            outage_reads: &ctx.outage_reads,
+        }),
     });
     let ev = dir.write_json("judge.json", &checks);
     for c in &checks {
@@ -648,6 +817,38 @@ async fn drive_and_judge(opts: &Opts, lab: &Lab, dir: &mut RunDir, rec: &mut Rec
         );
     }
     print_summary(&checks);
+}
+
+/// The time of each ironbgpd start the speaker's entrypoint logged
+/// (`<lab>: ironbgpd start <n> at <epoch seconds>`), in order.
+fn start_times(log: &str) -> Vec<f64> {
+    log.lines()
+        .filter(|l| l.contains("judge: ironbgpd start"))
+        .filter_map(|l| l.rsplit(" at ").next()?.trim().parse().ok())
+        .collect()
+}
+
+/// How the scenario ends sessions, for the Graceful Restart verdicts.
+fn reset_of(s: Scenario) -> checks::Reset {
+    match s {
+        Scenario::Restart | Scenario::SpeakerOutage => checks::Reset::SpeakerRestart,
+        Scenario::PartitionLong => checks::Reset::HoldExpiry,
+        Scenario::RouterRestart => checks::Reset::RouterRestart,
+        _ => checks::Reset::None,
+    }
+}
+
+/// Whether the run reads the router's table while the session is down
+/// (FRR, with Graceful Restart, in a scenario that has an outage):
+/// `judge.gr.retained.*`. `XRd`'s table is its BMP stream, read at the end.
+#[must_use]
+pub fn reads_outage(opts: &Opts) -> bool {
+    opts.graceful_restart
+        && opts.router == router::Kind::Frr
+        && matches!(
+            reset_of(opts.scenario),
+            checks::Reset::SpeakerRestart | checks::Reset::HoldExpiry
+        )
 }
 
 fn print_summary(checks: &[checks::Check]) {
@@ -1203,7 +1404,7 @@ pub fn control_case(
 
 #[cfg(test)]
 mod tests {
-    use super::control_case;
+    use super::{control_case, gr_router_config, gr_speaker_config, set_setting};
     use crate::verdict::Failure;
 
     fn failed(id: &str) -> Failure {
@@ -1236,5 +1437,37 @@ mod tests {
         );
         assert!(control_case(id, true, &[]).is_err());
         assert!(control_case(id, false, &[failed("judge.rib.attrs.ipv4")]).is_err());
+    }
+
+    /// The pilot's settings land in `[daemon]`, not under `[[peers]]`, and a
+    /// mutant's setting replaces its line or is added there.
+    #[test]
+    fn the_graceful_restart_configurations_are_written_where_they_apply() {
+        let common = "# c\n[daemon]\nlocal_as = 64496\n\n[[peers]]\naddress = \"198.51.100.1\"\n";
+        let gr = gr_speaker_config(common).unwrap();
+        let daemon = &gr[..gr.find("[[peers]]").unwrap()];
+        for k in [
+            "graceful_restart_time        = 120",
+            "forwarding_state_after_crash = \"replay\"",
+            "restart_marker",
+            "shutdown_mode                = \"retain\"",
+            "replay_timeout               = 60",
+        ] {
+            assert!(daemon.contains(k), "{k} not in [daemon]: {gr}");
+        }
+        assert!(gr_speaker_config("no daemon").is_err());
+        let m = set_setting(&gr, "forwarding_state_after_crash", "false");
+        assert!(m.contains("forwarding_state_after_crash = false # lab mutant"));
+        assert!(!m.contains("\"replay\""));
+        let m = set_setting(&gr, "restarting", "true");
+        let daemon = &m[..m.find("[[peers]]").unwrap()];
+        assert!(daemon.contains("restarting = true # lab mutant"), "{m}");
+
+        let frr = "router bgp 64497\n bgp router-id 198.51.100.1\n neighbor x\n";
+        let r = gr_router_config(frr).unwrap();
+        assert_eq!(
+            r,
+            "router bgp 64497\n bgp router-id 198.51.100.1\n bgp graceful-restart\n bgp graceful-restart restart-time 120\n bgp graceful-restart stalepath-time 360\n neighbor x\n"
+        );
     }
 }

@@ -48,7 +48,7 @@ topology:
       image: ${IRONBGP_LAB_ROUTER_IMAGE}
       mgmt-ipv4: 198.51.100.1
       mgmt-ipv6: 2001:db8:100::1
-      startup-config: router/xrd.cfg
+      startup-config: ${IRONBGP_LAB_ROUTER_CONF:=router/xrd.cfg}
       # As in ../xrd/topology.clab.yml: hyperthread sibling pairs only.
       cpu-set: ${IRONBGP_XRD_CPUSET:=0-7}
       env:
