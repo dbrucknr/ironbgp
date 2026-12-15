@@ -692,17 +692,22 @@ pub(crate) fn apply_verdict<A: IpAddress>(
                 if prev
                     .as_ref()
                     .is_some_and(|prev| prev.advertises_same(&route))
-                    && !cost_mutant(CostMutant::UnchangedResent)
                 {
-                    Applied::NoChange
-                } else {
-                    Applied::Announce(route)
+                    if !cost_mutant(CostMutant::UnchangedResent) {
+                        return Applied::NoChange;
+                    }
+                    adj_rib_out.resend(&nlri);
                 }
+                Applied::Announce(route)
             }
             // The verdict asks `AdjRibOut::filters` first, so this is not
             // reached; if it were, the peer must not keep the route.
             InsertOutcome::Filtered(Some(_)) => Applied::Withdraw(nlri),
-            InsertOutcome::Filtered(None) => Applied::NoChange,
+            // `Held`: a change back to the route the peer holds, before the
+            // change away from it was sent. The peer is owed nothing (RFC
+            // 4271 §9.2, `AdjRibOut`'s "what the peer holds"), and the
+            // pending change is not sent (`AdjRibOut::owed`).
+            InsertOutcome::Held(_) | InsertOutcome::Filtered(None) => Applied::NoChange,
         },
     }
 }
