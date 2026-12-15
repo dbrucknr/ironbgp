@@ -127,16 +127,11 @@ impl SpawnConfig {
         }
     }
 
-    /// The first-open R bit `cfg` asks for: `restarting = true`, a planned
-    /// restart recorded by the previous process (ADR-027), or
-    /// `forwarding_state_after_crash` on (ADR-073), see
+    /// The first-open R bit `cfg` asks for: the restart marker found at
+    /// startup, or `restarting = true` (ADR-027's amendment), see
     /// [`first_open_restart`].
     pub(super) fn first_open_restart(cfg: &config::Config) -> RestartState {
-        first_open_restart(
-            cfg.daemon.restarting,
-            cfg.previous_stop,
-            cfg.daemon.forwarding_state_after_crash,
-        )
+        first_open_restart(cfg.daemon.restarting, cfg.restart_detection)
     }
 
     /// Build the capabilities for a session being spawned right now with a

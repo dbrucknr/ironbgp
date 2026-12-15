@@ -79,8 +79,8 @@ sends the capability with no address families and no flags: peers still send
 End-of-RIB, but keep nothing for ironbgpd when the session drops. With a
 non-zero value it lists IPv4 and IPv6 unicast, always sets the N bit, sets
 the R ("I have restarted") bit on the first OPEN to each peer when the start
-counts as a restart (after a recorded planned restart, with
-`forwarding_state_after_crash` on, or with `restarting = true`), and clamps the time to 4095 seconds, the largest the 12-bit
+counts as a restart (it found the restart marker an earlier start left, or
+`restarting = true`), and clamps the time to 4095 seconds, the largest the 12-bit
 field holds.
 
 The F bit is chosen in

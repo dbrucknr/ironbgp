@@ -98,8 +98,13 @@ pub(crate) enum Mutant {
     /// whatever `forwarding_state_after_crash` says.
     ClaimWithoutSetting,
     /// The first-open R bit comes from `restarting` alone, as before #531: a
-    /// planned restart or a crash the settings claim F after leaves it clear.
+    /// start that finds the restart marker leaves it clear.
     RestartOnlyWhenConfigured,
+    /// A start whose restart detection is unavailable sets the first-open R
+    /// bit, as if the marker had been found.
+    RestartWhenDetectionUnavailable,
+    /// A first start (no restart marker) sets the first-open R bit.
+    RestartWithoutMarker,
 
     // daemon/mrai.rs
     /// A withdrawal inside the interval is held back like an announcement
@@ -337,6 +342,11 @@ pub(crate) enum Mutant {
     /// The Adj-RIB-Out's "unchanged" check is skipped: a route the peer
     /// already holds, unchanged, is sent again (#440's shape; counted-cost).
     UnchangedResent,
+
+    // restart_marker.rs
+    /// A new restart marker's directory is not flushed, so a failure to
+    /// flush it goes unreported.
+    MarkerDirectoryNotFlushed,
 
     // validation/daemon.rs
     /// Validation lets `forwarding_state_after_crash` through without

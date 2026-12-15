@@ -133,6 +133,12 @@ pub(crate) fn prepare(path: &Path, host: &dyn Host) -> Result<Prepared, Refused>
             .clone()
             .unwrap_or_else(|| crate::planned_restart::beside_config(path)),
     );
+    cfg.restart_marker = Some(
+        cfg.daemon
+            .restart_marker
+            .clone()
+            .unwrap_or_else(|| crate::restart_marker::beside_config(path)),
+    );
     cfg.originated_store.path = Some(
         cfg.daemon
             .originated_route_store

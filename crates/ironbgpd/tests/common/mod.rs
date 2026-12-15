@@ -217,6 +217,26 @@ impl Site {
         })
     }
 
+    /// Where the daemon keeps its restart marker (#531): `[daemon]
+    /// restart_marker`, or the configuration file's path with
+    /// `.restart-marker` appended.
+    pub fn restart_marker(&self) -> PathBuf {
+        let set = toml::from_str::<toml::Table>(&format!("[daemon]\n{}", self.daemon_lines))
+            .ok()
+            .and_then(|table| {
+                table
+                    .get("daemon")?
+                    .get("restart_marker")?
+                    .as_str()
+                    .map(PathBuf::from)
+            });
+        set.unwrap_or_else(|| {
+            let mut path = self.config().into_os_string();
+            path.push(".restart-marker");
+            path.into()
+        })
+    }
+
     pub fn sidecar(&self) -> PathBuf {
         self.dir.path().join("dynamic_peers.toml")
     }
@@ -295,6 +315,9 @@ impl Site {
         for attempt in 1..=START_ATTEMPTS {
             let record = RecordBeforeStart::take(self.planned_restart_record());
             let store = StoreBeforeStart::take(&self.originated_store());
+            // The attempt creates the marker if there was none; a retry must
+            // start as the test arranged, not as a restart.
+            let marker = StoreBeforeStart::take(&self.restart_marker());
             match self.try_start(call_api).await {
                 Ok(daemon) => return daemon,
                 Err(conflict) => {
@@ -309,6 +332,7 @@ impl Site {
                         record.put_back();
                     }
                     store.put_back();
+                    marker.put_back();
                 }
             }
         }

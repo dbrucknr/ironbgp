@@ -202,6 +202,9 @@ where
     W: FibWrite + Send + Sync + 'static,
 {
     let mut cfg = cfg;
+    // First, before any session can start: whether an instance of this
+    // speaker ran before, for the R bit (#531).
+    set_up_restart_marker(&mut cfg, &health).await;
     // Before any session exists, and whatever the configuration: a record of
     // a planned restart is used by this start or by none (ADR-027).
     if let Some(record) = &cfg.planned_restart_record {
@@ -355,6 +358,49 @@ where
 /// `"replay"`, which keeps no store), a store left at the path is
 /// invalidated, so that a later start in `"store"` mode does not believe
 /// routes this process changes without it.
+/// Reads the restart marker, creating it durably if absent, and records what
+/// it says in `cfg.restart_detection` (#531, ADR-027's amendment). Detection
+/// that is unavailable degrades the start and leaves R clear; it does not
+/// stop it.
+async fn set_up_restart_marker(cfg: &mut config::Config, health: &Health) {
+    use crate::restart_marker::{self, Detection};
+
+    let Some(path) = cfg.restart_marker.clone() else {
+        return;
+    };
+    let detected = {
+        let path = path.clone();
+        tokio::task::spawn_blocking(move || restart_marker::detect(&path))
+            .await
+            .unwrap_or_else(|e| Err(restart_marker::Failure::Read(io_error(&e))))
+    };
+    cfg.restart_detection = match detected {
+        Ok(detection) => detection,
+        Err(failure) => {
+            tracing::warn!(
+                reason = Condition::RestartDetectionUnavailable.code(),
+                path = %path.display(),
+                %failure,
+                "restart detection is unavailable: the restart marker {failure}. The first \
+                 OPEN to each peer clears the Restart State bit as a fallback; that is not a \
+                 claim that this is a first start (RFC 4724 §4.1 asks for it set after a \
+                 restart). Keep the marker on persistent storage the daemon's user can \
+                 write, or set [daemon] restart_marker"
+            );
+            health.degrade(
+                Condition::RestartDetectionUnavailable,
+                format!("{}: {failure}", path.display()),
+            );
+            Detection::Unavailable
+        }
+    };
+    tracing::info!(
+        path = %path.display(),
+        detection = ?cfg.restart_detection,
+        "restart marker read before any session"
+    );
+}
+
 async fn set_up_originated_store(cfg: &mut config::Config, health: &Health) {
     use crate::originated_store::{Invalidation, Opened, OriginatedStore};
 
@@ -560,8 +606,7 @@ where
     {
         tracing::info!(
             restarting = cfg.daemon.restarting,
-            previous_stop = ?cfg.previous_stop,
-            forwarding_state_after_crash = %cfg.daemon.forwarding_state_after_crash,
+            detection = ?cfg.restart_detection,
             "this start counts as a restart: the first OPEN to each peer sets the Restart \
              State bit (RFC 4724 §4.1)"
         );
@@ -579,6 +624,12 @@ where
     }
     // Before any session exists, so none of its events go unrecorded.
     start_metrics(metrics, &cfg.peers, &health, &mut supervisor);
+    // Once the exporter is installed: what the restart marker said (#531).
+    if cfg.restart_detection != crate::restart_marker::Detection::NotChecked {
+        crate::metrics::set_restart_detection(
+            cfg.restart_detection != crate::restart_marker::Detection::Unavailable,
+        );
+    }
 
     // Also before any session exists: a required FIB that cannot be had stops
     // startup with nothing dialled.

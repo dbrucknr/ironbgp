@@ -1487,8 +1487,9 @@ NOTIFICATION message". For that peer `retain` was no gentler than `withdraw`.
 **Status:** **Accepted by the owner as opt-in and off by default** (issue #282, related, not
 closed). Partially reverses ADR-019 decision 6 and `PERSISTENCE.md` "Not done: setting the F bit"
 for one configuration. The answers from the router's operators are still open (below).
-*Amended 2026-12-15 (#531):* the Restart State (R) bit follows the restarts the daemon can tell,
-not `restarting` alone; see "Amendment: the R bit" at the end.
+*Amended 2026-12-15 (#531):* the Restart State (R) bit comes from a restart marker the daemon
+keeps (set after any restart, clear on a first start), not from `restarting` alone; see
+"Amendment: the R bit" at the end.
 
 ### Context
 
@@ -1511,7 +1512,7 @@ implementation's behaviour, and nothing here or in the operator documentation re
    each peer after a **planned restart** sets F for IPv4 and IPv6 unicast. Every other OPEN is
    unchanged: before this the first OPEN after any start had F = 0, and an OPEN that
    re-establishes a session this process already had has F = 1 (RFC 8538 §4); the R bit is still
-   decided by `restarting` alone. *Amended 2026-12-15 (#531):* a believed record also sets R; see
+   decided by `restarting` alone. *Amended 2026-12-15 (#531):* R comes from the restart marker; see
    "Amendment: the R bit".
 2. **Planned restarts only.** A planned restart is a stop on SIGTERM or SIGINT, with
    `shutdown_mode = "retain"` and the setting on, that ran its shutdown sequence. The stopping
@@ -1806,56 +1807,92 @@ does not touch the R bit's definition or §4.1. Its errata (7915, 6217, 4193) do
   expires, follows "the rules for the Receiving Speaker". So a session lost while the process runs
   is not a restart of this speaker, whatever ended it.
 
-**Decision.**
+**Decision** (the owner's contract, 2026-12-15; it replaces a first version of this amendment
+that counted every start as a restart while `forwarding_state_after_crash` was on).
 
-1. **A start counts as a restart** (`gr_local::first_open_restart`) when any of these holds:
-   - `restarting = true` (the operator's override);
-   - the previous process recorded a planned restart, and this start believed the record
-     (`PreviousStop::Planned`), whatever `forwarding_state_after_restart` says now;
-   - `forwarding_state_after_crash` is on, in either mode.
-2. **R is set on the first OPEN to each peer** when the start counts as a restart, and stays set
+1. **A restart marker says whether a previous BGP instance of this speaker ran**
+   (`restart_marker.rs`), at `[daemon] restart_marker`, by default the configuration file's path
+   with `.restart-marker` appended. It means "an instance ran", not "the previous process
+   crashed": a clean restart is a restart too, and §4.1's MUST covers planned and unplanned
+   restarts alike.
+2. **Read once at startup and cached**, first thing in `run_until`, before any session can start.
+   Absent: a first start, R = 0. A regular file, whatever it holds (one left empty by a crash
+   between creating and writing it included): a restart.
+3. **Created durably when absent**, at the same point: written, the file flushed (`fsync`), then
+   its directory flushed. Only those two flushes back a claim that the marker survives a power
+   loss of the host. **Never removed** by the daemon, at a clean stop or otherwise.
+4. **A start counts as a restart** (`gr_local::first_open_restart`) when the marker was found, or
+   when `restarting = true` forces it. `restarting` is kept as an explicit override for hosts
+   whose state does not survive a restart; with it on, a first start sets R too, which §4.2
+   forbids, so it is documented as normally off. A believed planned-restart record or the crash
+   setting no longer sets R by itself: either implies a previous instance, which the marker
+   already records.
+5. **R is set on the first OPEN to each peer** when the start counts as a restart, and stays set
    until this process has had an Established session with that peer, however long that takes.
    Every OPEN after it has R = 0 (`LocalRestartBits::RE_ESTABLISHING`): a reconnection within the
    process is not a restart (§4.2, RFC 8538 §4). An attempt that never reaches Established
    changes nothing, as for F.
-3. **R does not depend on how the replay hold ends.** R says the speaker restarted, F that its
-   forwarding state was preserved; a release by the timeout clears F (ADR-073's amendment) and
-   leaves R set.
-4. **Every first OPEN with F = 1 has R = 1.** Each ground for F (a believed record, an intact store
-   in `"store"` mode, `CompleteReplay` before the sessions in `"replay"` mode) is a ground for R.
-   This is checked over every input (`a_first_open_that_claims_forwarding_state_also_claims_the_restart`)
-   rather than warned about at run time: it cannot happen.
-5. **No restart window.** The window had no basis in RFC 4724 (#174): §4.1 requires the bit to
+6. **F is independent of R.** Its settings and conditions are unchanged (decision 1 above,
+   ADR-073 and its amendment). R says the speaker restarted, F that its forwarding state was
+   preserved: a release by the timeout clears F and leaves R set, and a first start in
+   `"replay"` mode, or a start whose detection is unavailable, can send F = 1 with R = 0.
+7. **When the marker cannot be read, created or flushed, restart detection is unavailable.**
+   The start logs a WARN, `/readyz` reports `restart_detection_unavailable` as degraded,
+   `ironbgpd_gr_restart_detection{state="unavailable"}` is 1 (`state="available"` 0), and R is 0.
+   That R = 0 is a fallback with a known compliance limit (a real restart then breaks §4.1's
+   MUST), not a claim that the start is a first start. Something other than a regular file at the
+   path (a symlink, a directory) is treated the same, and left alone. A marker written but not
+   flushed is left in place, so that a later start still has a chance to see it.
+8. **Unavailable detection degrades the start; it does not stop it.** That is how the daemon
+   treats every other piece of restart state: an unwritable planned-restart record warns and
+   degrades (decision 1 above), and an unusable originated-route store clears F and degrades
+   (ADR-073). Failing the start would turn a disk fault into a BGP outage over a signalling bit,
+   and its fallback, R = 0, is the behaviour before #531.
+9. **A start refused at its configuration creates no marker; any start that gets past it
+   does,** before it binds a listener. A start that then fails (a port it cannot bind) leaves the
+   marker, and the next start sets R. The marker is written before the daemon knows whether it
+   will get as far as an OPEN, and it is never removed.
+10. **No restart window.** The window had no basis in RFC 4724 (#174): §4.1 requires the bit to
    re-establish the session, whenever that happens. A peer that comes back after its Restart Time
-   has dropped our routes, but our R still serves §3: it should not wait for our End-of-RIB.
-6. At startup, a start that counts as a restart logs it at INFO, with its grounds.
+   has dropped our routes, but our R still serves §3.
+11. At startup the daemon logs what the marker said, and, when the start counts as a restart,
+   that the first OPENs set R.
 
-**Why the crash setting counts every start, a first start included.** The daemon cannot tell a
-crash from a first start without state of its own: `"replay"` keeps none, and in `"store"` mode
-a lost or damaged store looks like none. A marker file written at each start would tell them
-apart, but it is the kind of state ADR-073's amendment set out to remove, with failure cases of
-its own (an unwritable directory, a power loss). The setting is the operator's statement that
-this daemon is deployed to be restarted after a crash, and it is already the ground for F = 1
-after one. A false R = 1 on a true first start tells a peer that retains nothing of ours not to
-wait for our End-of-RIB before advertising to us (§3), which costs nothing. A missing R after a
-real restart breaks §4.1's MUST and, with a peer restarting at the same time, invites the wait
-that §3 says the bit exists to avoid.
+**What R changes at the peer.** R changes the peer's restart coordination: with R = 1 the peer
+does not wait for our End-of-RIB before advertising to us (§3), and with R = 0 it may. An error
+in either direction therefore changes when the peer sends us its routes, not what we advertise
+or the F bit's protection of our routes. For an origination-only speaker, which advertises its
+own routes and uses little of what it receives, the expected impact is small; it is not claimed
+to be none.
 
-**The limit.** With both settings off, a crash is not detected and its first OPENs have R = 0, as
-before. `restarting = true` is the override: it counts every start as a restart, a first start
-included.
+**The limits.** A marker on storage that does not persist (`/run`, a `tmpfs`, a container's
+writable layer replaced at each restart) makes every start a first start: the runbook asks for
+persistent storage. Removing the marker by hand makes the next start a first start. A host
+restored from a backup taken before the first start has none.
 
-**Rejected:** R equal to the first-open F. It would leave R clear after a crash whose replay the
-timeout released, and after a recorded planned restart with `forwarding_state_after_restart`
-turned off since: both are restarts.
+**Rejected:**
 
-**Consequences.** `restarting` keeps its meaning, without the window. No behaviour changes with
-every setting off. Evidence: `daemon::gr_local::tests` (the rule over all 96 inputs, the F ⇒ R
-invariant, negative control `RestartOnlyWhenConfigured`), `daemon::replay_forwarding_tests::
-with_the_setting_every_first_open_sets_r` (and its control), and against the binary
-`tests/forwarding_state_after_crash_replay.rs` (R = 1 and F = 1 after a crash and
-`CompleteReplay`; R = 1 and F = 0 after a timeout release; R = 0 and F = 1 on a reconnection in the
-same process), `tests/forwarding_state_after_restart.rs` and `tests/forwarding_state_after_crash.rs`.
+- R equal to the first-open F. It would leave R clear after a crash whose replay the timeout
+  released, and after a recorded planned restart with `forwarding_state_after_restart` turned off
+  since: both are restarts.
+- Every start a restart while `forwarding_state_after_crash` is on (this amendment's first
+  version). §4.2 forbids R on a true first start, and §4.1's configuration exception covers F
+  only.
+- A clean-shutdown marker (present at start means a crash). A clean restart is a restart too.
+- An explicit restart indication from the supervisor or controller. It moves the state to
+  another component with its own failure cases, and the daemon can keep it itself.
+
+**Consequences.** A start with no marker behaves as before (R = 0). Every later start sets R on
+the first OPEN to each peer. Operators whose configuration directory is not writable must set
+`restart_marker`, or detection is unavailable. Evidence: `restart_marker::tests` (creation order,
+read, create and flush failures, a symlink or directory left alone, negative control
+`MarkerDirectoryNotFlushed`), `daemon::gr_local::tests` (the rule over every input, negative
+controls `RestartOnlyWhenConfigured`, `RestartWithoutMarker`, `RestartWhenDetectionUnavailable`),
+`daemon::replay_forwarding_tests::r_follows_the_restart_marker` (and its controls), and against
+the binary `tests/restart_marker.rs` (first start, clean restart, SIGKILL, a reconnection, a
+refused start, a start failed after its configuration, unreadable and uncreatable markers),
+`tests/forwarding_state_after_crash_replay.rs`, `tests/forwarding_state_after_restart.rs` and
+`tests/forwarding_state_after_crash.rs`.
 
 ---
 
@@ -4536,8 +4573,9 @@ that a start that **cannot** show the state was preserved does not claim it.
    originated-route store intact before any session; otherwise F is as without it. It is
    independent of `forwarding_state_after_restart` (ADR-027): F is set if either setting has
    its evidence. R is unchanged. Re-established sessions are unchanged (F = 1, RFC 8538 §4).
-   *Amended 2026-12-15 (#531, ADR-027's amendment):* with this setting on, in either mode, every
-   start counts as a restart, and the first OPEN to each peer sets R.
+   *Amended 2026-12-15 (#531, ADR-027's amendment):* R comes from the restart marker, not from
+   this setting: clear on a first start, set on the first OPEN to each peer after any restart,
+   and F stays independent of it. A first start in `"replay"` mode can send F = 1 with R = 0.
 2. **The store** (`originated_store.rs`), at `[daemon] originated_route_store`, by default the
    configuration file's path with `.originated` appended:
    - **The store is never short of the RIB.** Every accepted origination or withdrawal
