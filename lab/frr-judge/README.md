@@ -26,6 +26,18 @@ Three records, from three places, none of them ironbgpd's own view:
 | `router/final-*.json` | FRR | its Loc-RIB (`show bgp <afi> unicast detail json`) and what its import policy refused (`filtered-routes`) |
 | `captures/session.pcap` | tcpdump on the router's link | the session itself, decoded after the run by tshark 4.6 (an independent BGP decoder) |
 
+**Messages longer than 4,096 octets.** Once both ends advertise the
+Extended Message capability, RFC 8654 §4 lets a speaker send UPDATEs of up
+to 65,535 octets, and ironbgpd packs large withdrawals that way. tshark 4.6
+does not decode them ("Length is invalid"). The runner takes each one's
+bytes from tshark, splits it into UPDATEs of at most 4,096 octets that say
+the same (withdrawals first, every announcement with the same attributes;
+`wire::split_update`, which reads only RFC 4271 §4.3 and RFC 4760 framing),
+and has tshark decode those, at the original message's time and place. A
+message over 4,096 octets to a router whose OPEN did not advertise the
+capability fails `harness.capture`. `captures/summary.json` counts them
+(`oversized_messages`).
+
 **Expected state** is the ledger folded, last request wins (RFC 4271
 §9.2.1.1: "the last route selected SHALL be advertised"). The route the
 router must hold for a requested one is derived from RFC 4271 in

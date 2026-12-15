@@ -775,6 +775,7 @@ mod tests {
                 frames: 0,
                 problems: vec![],
                 closes: self.closes.clone(),
+                ..Capture::default()
             };
             let filtered = BTreeMap::new();
             judge(&Inputs {

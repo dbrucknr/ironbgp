@@ -55,6 +55,27 @@ pub struct Capture {
     /// The first FIN or RST of each TCP stream, from a second tshark pass
     /// (`closes`): when the session it carried ended.
     pub closes: BTreeMap<u64, f64>,
+    /// Each (stream, from the speaker) whose OPEN advertised the Extended
+    /// Message capability (RFC 8654 §3, code 6).
+    pub extended: BTreeSet<(u64, bool)>,
+    /// Messages longer than 4,096 octets, which tshark 4.6 does not decode
+    /// ("Length is invalid") even where RFC 8654 allows them. Each is
+    /// decoded afterwards (`oversized_pieces`, `insert_oversized`), at its
+    /// place in `msgs`.
+    pub oversized: Vec<Oversized>,
+}
+
+/// A message tshark did not decode because it is longer than 4,096 octets.
+#[derive(Debug, Clone)]
+pub struct Oversized {
+    pub frame: u64,
+    pub t: f64,
+    pub stream: u64,
+    pub from_speaker: bool,
+    pub length: u64,
+    /// Where it belongs in `Capture::msgs` (the number of messages decoded
+    /// before it).
+    pub at: usize,
 }
 
 impl Capture {
@@ -179,16 +200,40 @@ fn frame(v: &Value, cap: &mut Capture) {
         .and_then(|i| s(i, "ip.src"))
         .or_else(|| layers.get("ipv6").and_then(|i| s(i, "ipv6.src")));
     let from_speaker = src.is_some_and(|a| a.parse::<IpAddr>() == Ok(IpAddr::V4(SPEAKER_V4)));
+    let frame_no = layers
+        .get("frame")
+        .and_then(|f| num(f, "frame.number"))
+        .unwrap_or(0);
     for m in as_list(bgp) {
         // A frame can hold the tail of a message tshark could not
-        // reassemble: no type, no message.
+        // reassemble: no type, no message. One longer than 4,096 octets
+        // has no type either: tshark 4.6 calls its length invalid, though
+        // RFC 8654 allows up to 65,535 once negotiated. It is decoded later.
         let Some(ty) = num(m, "bgp.type") else {
-            cap.problems
-                .push(format!("a BGP message without a type at {t}"));
+            match num(m, "bgp.length") {
+                Some(length) if length > 4096 => cap.oversized.push(Oversized {
+                    frame: frame_no,
+                    t,
+                    stream,
+                    from_speaker,
+                    length,
+                    at: cap.msgs.len(),
+                }),
+                _ => cap
+                    .problems
+                    .push(format!("a BGP message without a type at {t}")),
+            }
             continue;
         };
         let kind = match ty {
-            1 => Kind::Open,
+            1 => {
+                let mut caps = Vec::new();
+                find_with(m, "bgp.cap.type", &mut caps);
+                if caps.iter().any(|c| num(c, "bgp.cap.type") == Some(6)) {
+                    cap.extended.insert((stream, from_speaker));
+                }
+                Kind::Open
+            }
             2 => match update(m) {
                 Ok(k) => k,
                 Err(e) => {
@@ -212,6 +257,250 @@ fn frame(v: &Value, cap: &mut Capture) {
             kind,
         });
     }
+}
+
+/// The BGP messages in `bytes` (RFC 4271 §4.1: a 16-octet marker of all
+/// ones, a 2-octet length, a type) longer than 4,096 octets, in order.
+/// `bytes` is tshark's reassembled data for a frame (`tcp.reassembled.data`),
+/// or the segment itself (`tcp.payload`) when the message came in one; a
+/// segment can begin with the tail of an earlier message, so a message is
+/// looked for at each marker.
+#[must_use]
+pub fn oversized_in(bytes: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at + 19 <= bytes.len() {
+        if bytes[at..at + 16].iter().all(|b| *b == 0xff) {
+            let len = usize::from(u16::from_be_bytes([bytes[at + 16], bytes[at + 17]]));
+            if len >= 19 && at + len <= bytes.len() {
+                if len > 4096 {
+                    out.push(&bytes[at..at + len]);
+                }
+                at += len;
+                continue;
+            }
+        }
+        at += 1;
+    }
+    out
+}
+
+/// Prefixes as encoded in NLRI and withdrawn routes (RFC 4271 §4.3: a
+/// length in bits, then that many bits rounded up to whole octets), each
+/// as its encoded bytes.
+fn encoded_prefixes(mut b: &[u8]) -> Result<Vec<&[u8]>, String> {
+    let mut out = Vec::new();
+    while let Some(&bits) = b.first() {
+        let n = 1 + usize::from(bits).div_ceil(8);
+        if n > b.len() {
+            return Err("a prefix runs past its field".into());
+        }
+        out.push(&b[..n]);
+        b = &b[n..];
+    }
+    Ok(out)
+}
+
+/// Groups `items` (encoded prefixes) into runs whose total length is at
+/// most `room` octets each.
+fn runs(items: &[&[u8]], room: usize) -> Result<Vec<Vec<u8>>, String> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut cur = Vec::new();
+    for it in items {
+        if it.len() > room {
+            return Err("a prefix larger than a message".into());
+        }
+        if cur.len() + it.len() > room {
+            out.push(std::mem::take(&mut cur));
+        }
+        cur.extend_from_slice(it);
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    Ok(out)
+}
+
+fn message(withdrawn: &[u8], attrs: &[u8], nlri: &[u8]) -> Vec<u8> {
+    let len = 19 + 2 + withdrawn.len() + 2 + attrs.len() + nlri.len();
+    let mut m = vec![0xff; 16];
+    m.extend_from_slice(&u16::try_from(len).unwrap_or(u16::MAX).to_be_bytes());
+    m.push(2);
+    m.extend_from_slice(
+        &u16::try_from(withdrawn.len())
+            .unwrap_or(u16::MAX)
+            .to_be_bytes(),
+    );
+    m.extend_from_slice(withdrawn);
+    m.extend_from_slice(&u16::try_from(attrs.len()).unwrap_or(u16::MAX).to_be_bytes());
+    m.extend_from_slice(attrs);
+    m.extend_from_slice(nlri);
+    m
+}
+
+fn attribute(flags: u8, code: u8, value: &[u8]) -> Vec<u8> {
+    let mut a = vec![flags | 0x10, code];
+    a.extend_from_slice(&u16::try_from(value.len()).unwrap_or(u16::MAX).to_be_bytes());
+    a.extend_from_slice(value);
+    a
+}
+
+/// Splits an UPDATE longer than 4,096 octets into UPDATEs of at most 4,096
+/// that say the same: the withdrawn routes, the MP_UNREACH_NLRI routes, the
+/// MP_REACH_NLRI routes and the NLRI each spread over as many messages as
+/// they need, the announcements with every other path attribute unchanged.
+/// Withdrawals come first, as within one UPDATE (RFC 4271 §9; RFC 7606
+/// §5.3). Only the framing (RFC 4271 §4.3, RFC 4760 §3 and §4) is read
+/// here: every piece is decoded by tshark like any other message.
+///
+/// # Errors
+///
+/// When the message is not an UPDATE or its fields do not add up.
+pub fn split_update(msg: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+    const ROOM: usize = 4096;
+    let bad = |what: &str| format!("oversized UPDATE: {what}");
+    if msg.len() < 23 || msg[18] != 2 {
+        return Err(bad("not an UPDATE"));
+    }
+    let body = &msg[19..];
+    let wlen = usize::from(u16::from_be_bytes([body[0], body[1]]));
+    let withdrawn = body
+        .get(2..2 + wlen)
+        .ok_or_else(|| bad("withdrawn length"))?;
+    let rest = &body[2 + wlen..];
+    if rest.len() < 2 {
+        return Err(bad("no attribute length"));
+    }
+    let alen = usize::from(u16::from_be_bytes([rest[0], rest[1]]));
+    let mut attrs = rest
+        .get(2..2 + alen)
+        .ok_or_else(|| bad("attribute length"))?;
+    let nlri = &rest[2 + alen..];
+    // Path attributes (RFC 4271 §4.3): flags, type, a length of one octet,
+    // or two with the Extended Length bit (0x10).
+    let mut others = Vec::new();
+    let mut reach: Option<(u8, Vec<u8>, &[u8])> = None;
+    let mut unreach: Option<(u8, Vec<u8>, &[u8])> = None;
+    while !attrs.is_empty() {
+        if attrs.len() < 3 {
+            return Err(bad("an attribute header"));
+        }
+        let (flags, code) = (attrs[0], attrs[1]);
+        let (hl, vl) = if flags & 0x10 != 0 {
+            if attrs.len() < 4 {
+                return Err(bad("an attribute header"));
+            }
+            (4, usize::from(u16::from_be_bytes([attrs[2], attrs[3]])))
+        } else {
+            (3, usize::from(attrs[2]))
+        };
+        let value = attrs
+            .get(hl..hl + vl)
+            .ok_or_else(|| bad("an attribute length"))?;
+        match code {
+            // MP_REACH_NLRI (RFC 4760 §3): AFI, SAFI, next hop length, next
+            // hop, a reserved octet, then NLRI.
+            14 => {
+                let nh = usize::from(*value.get(3).ok_or_else(|| bad("MP_REACH_NLRI"))?);
+                let head_len = 4 + nh + 1;
+                let head = value.get(..head_len).ok_or_else(|| bad("MP_REACH_NLRI"))?;
+                reach = Some((flags, head.to_vec(), &value[head_len..]));
+            }
+            // MP_UNREACH_NLRI (RFC 4760 §4): AFI, SAFI, withdrawn routes.
+            15 => {
+                let head = value.get(..3).ok_or_else(|| bad("MP_UNREACH_NLRI"))?;
+                unreach = Some((flags, head.to_vec(), &value[3..]));
+            }
+            _ => others.extend_from_slice(&attrs[..hl + vl]),
+        }
+        attrs = &attrs[hl + vl..];
+    }
+    let fixed = 19 + 2 + 2;
+    let mut out = Vec::new();
+    for run in runs(&encoded_prefixes(withdrawn)?, ROOM - fixed)? {
+        out.push(message(&run, &[], &[]));
+    }
+    if let Some((flags, head, routes)) = unreach {
+        for run in runs(&encoded_prefixes(routes)?, ROOM - fixed - 4 - head.len())? {
+            let mut v = head.clone();
+            v.extend_from_slice(&run);
+            out.push(message(&[], &attribute(flags, 15, &v), &[]));
+        }
+    }
+    if let Some((flags, head, routes)) = reach {
+        let room = ROOM
+            .checked_sub(fixed + others.len() + 4 + head.len())
+            .ok_or_else(|| bad("attributes fill a message"))?;
+        for run in runs(&encoded_prefixes(routes)?, room)? {
+            let mut v = head.clone();
+            v.extend_from_slice(&run);
+            let mut a = others.clone();
+            a.extend_from_slice(&attribute(flags, 14, &v));
+            out.push(message(&[], &a, &[]));
+        }
+    }
+    if !nlri.is_empty() {
+        let room = ROOM
+            .checked_sub(fixed + others.len())
+            .ok_or_else(|| bad("attributes fill a message"))?;
+        for run in runs(&encoded_prefixes(nlri)?, room)? {
+            out.push(message(&[], &others, &run));
+        }
+    }
+    if out.is_empty() {
+        return Err(bad("nothing in it"));
+    }
+    Ok(out)
+}
+
+/// Puts the decoded pieces of each oversized message at its place in
+/// `cap.msgs`, with its time, stream and sender. `pieces[i]` are the
+/// messages tshark decoded from `cap.oversized[i]`'s pieces.
+///
+/// # Errors
+///
+/// When a message longer than 4,096 octets was sent to a peer that had not
+/// advertised the Extended Message capability (RFC 8654 §4: "MAY send BGP
+/// Extended Messages to a peer only if the BGP Extended Message Capability
+/// was received from that peer"), or a piece did not decode as an UPDATE.
+pub fn insert_oversized(cap: &mut Capture, pieces: Vec<Vec<Kind>>) -> Result<(), String> {
+    if pieces.len() != cap.oversized.len() {
+        return Err(format!(
+            "{} oversized message(s), {} decoded",
+            cap.oversized.len(),
+            pieces.len()
+        ));
+    }
+    // Every check first, so that a failure leaves `cap` as it was.
+    for (o, kinds) in cap.oversized.iter().zip(&pieces) {
+        if !cap.extended.contains(&(o.stream, !o.from_speaker)) {
+            return Err(format!(
+                "a {}-octet message at {} to a peer that did not advertise Extended Message (RFC 8654 §4)",
+                o.length, o.t
+            ));
+        }
+        if kinds.is_empty() || kinds.iter().any(|k| !matches!(k, Kind::Update { .. })) {
+            return Err(format!(
+                "the oversized message at {} did not decode as UPDATEs",
+                o.t
+            ));
+        }
+    }
+    let list = std::mem::take(&mut cap.oversized);
+    for (o, kinds) in list.iter().zip(pieces).rev() {
+        let at = o.at;
+        cap.msgs.splice(
+            at..at,
+            kinds.into_iter().map(|kind| Msg {
+                t: o.t,
+                stream: o.stream,
+                from_speaker: o.from_speaker,
+                kind,
+            }),
+        );
+    }
+    cap.oversized = list;
+    Ok(())
 }
 
 /// The prefixes under an NLRI-like object: tshark keys each by its text
@@ -483,6 +772,222 @@ pub fn parse_time(text: &str) -> Result<f64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// /32s from 100.64.0.0 on (RFC 6598), encoded (RFC 4271 §4.3).
+    fn v4(n: usize, from: u32) -> Vec<u8> {
+        let mut b = Vec::new();
+        for i in 0..u32::try_from(n).unwrap() {
+            b.push(32);
+            b.extend_from_slice(&(0x6440_0000 + from + i).to_be_bytes());
+        }
+        b
+    }
+
+    /// /64s from 2001:db8:4000::/34 on (RFC 3849), encoded.
+    fn v6(n: usize) -> Vec<u8> {
+        let mut b = Vec::new();
+        for i in 0..u32::try_from(n).unwrap() {
+            b.push(64);
+            b.extend_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0x40, 0x00]);
+            b.extend_from_slice(&u16::try_from(i).unwrap().to_be_bytes());
+        }
+        b
+    }
+
+    /// The fields of an UPDATE, read by offset here (not by
+    /// `split_update`): withdrawn routes, attributes, NLRI.
+    fn fields(m: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let len = usize::from(u16::from_be_bytes([m[16], m[17]]));
+        assert_eq!(len, m.len(), "the header's length is the message's");
+        assert!(m.len() <= 4096, "a piece of {} octets", m.len());
+        assert_eq!(&m[..16], &[0xff; 16]);
+        assert_eq!(m[18], 2);
+        let w = usize::from(u16::from_be_bytes([m[19], m[20]]));
+        let a = usize::from(u16::from_be_bytes([m[21 + w], m[22 + w]]));
+        (
+            m[21..21 + w].to_vec(),
+            m[23 + w..23 + w + a].to_vec(),
+            m[23 + w + a..].to_vec(),
+        )
+    }
+
+    fn attr(code: u8, value: &[u8]) -> Vec<u8> {
+        let mut a = vec![0x90, code];
+        a.extend_from_slice(&u16::try_from(value.len()).unwrap().to_be_bytes());
+        a.extend_from_slice(value);
+        a
+    }
+
+    /// ORIGIN IGP, AS_PATH 64496, NEXT_HOP 198.51.100.2 and one community.
+    fn plain_attrs() -> Vec<u8> {
+        let mut a = vec![0x40, 1, 1, 0];
+        a.extend_from_slice(&[0x40, 2, 6, 2, 1, 0, 0, 0xfb, 0xf0]);
+        a.extend_from_slice(&[0x40, 3, 4, 198, 51, 100, 2]);
+        a.extend_from_slice(&[0xc0, 8, 4, 0xfb, 0xf0, 0x02, 0x9a]);
+        a
+    }
+
+    #[test]
+    fn an_oversized_withdrawal_splits_into_pieces_that_withdraw_the_same() {
+        let w = v4(2737, 0);
+        let m = message(&w, &[], &[]);
+        assert!(m.len() > 4096);
+        let pieces = split_update(&m).unwrap();
+        assert!(pieces.len() >= 4);
+        let mut all = Vec::new();
+        for p in &pieces {
+            let (pw, pa, pn) = fields(p);
+            assert!(pa.is_empty() && pn.is_empty());
+            all.extend(pw);
+        }
+        assert_eq!(all, w, "every withdrawn route, in order, once");
+    }
+
+    /// Announcements in NLRI and MP_REACH_NLRI and withdrawals in
+    /// MP_UNREACH_NLRI, together: withdrawals first, every announcement
+    /// with the same other attributes, and nothing lost or repeated, over
+    /// many sizes.
+    #[test]
+    fn every_route_of_an_oversized_update_is_in_exactly_one_piece() {
+        let mut rng = crate::judge::scenarios::Rng::new(9);
+        for _ in 0..200 {
+            let (nw, nn, nr, nu) = (
+                rng.below(1200),
+                rng.below(1200),
+                rng.below(400),
+                rng.below(400),
+            );
+            let w = v4(nw, 0);
+            let nlri = v4(nn, 100_000);
+            let reach_nlri = v6(nr);
+            let unreach_nlri = v6(nu);
+            let mut attrs = plain_attrs();
+            let mut reach = vec![0, 2, 1, 16];
+            reach
+                .extend_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0x0, 0, 0, 0, 0, 0, 0, 0, 2]);
+            reach.push(0);
+            let reach_head = reach.len();
+            reach.extend_from_slice(&reach_nlri);
+            if nr > 0 {
+                attrs.extend(attr(14, &reach));
+            }
+            let mut unreach = vec![0, 2, 1];
+            unreach.extend_from_slice(&unreach_nlri);
+            if nu > 0 {
+                attrs.extend(attr(15, &unreach));
+            }
+            let m = message(&w, &attrs, if nn > 0 { &nlri } else { &[] });
+            if m.len() <= 4096 || m.len() > 65_535 {
+                continue;
+            }
+            let pieces = split_update(&m).unwrap();
+            let (mut gw, mut gn, mut gr, mut gu) = (vec![], vec![], vec![], vec![]);
+            let mut last_kind = 0;
+            for p in &pieces {
+                let (pw, pa, pn) = fields(p);
+                // 1 withdrawn, 2 MP_UNREACH, 3 MP_REACH, 4 NLRI: never back.
+                let kind = if !pw.is_empty() {
+                    gw.extend(pw);
+                    1
+                } else if pa.len() > 1 && pa[1] == 15 {
+                    gu.extend_from_slice(&pa[4 + 3..]);
+                    2
+                } else if !pn.is_empty() {
+                    assert_eq!(pa, plain_attrs());
+                    gn.extend(pn);
+                    4
+                } else {
+                    let plain = plain_attrs();
+                    assert_eq!(&pa[..plain.len()], &plain[..]);
+                    let mp = &pa[plain.len()..];
+                    assert_eq!(mp[1], 14);
+                    assert_eq!(&mp[4..4 + reach_head], &reach[..reach_head]);
+                    gr.extend_from_slice(&mp[4 + reach_head..]);
+                    3
+                };
+                assert!(kind >= last_kind, "withdrawals before announcements");
+                last_kind = kind;
+            }
+            assert_eq!(gw, w);
+            assert_eq!(gn, if nn > 0 { nlri.clone() } else { vec![] });
+            assert_eq!(gr, if nr > 0 { reach_nlri.clone() } else { vec![] });
+            assert_eq!(gu, if nu > 0 { unreach_nlri.clone() } else { vec![] });
+        }
+    }
+
+    #[test]
+    fn oversized_messages_are_found_after_a_tail_and_beside_small_ones() {
+        let big = message(&v4(1000, 0), &[], &[]);
+        let small = message(&v4(3, 0), &[], &[]);
+        let mut seg = vec![0x01, 0x02, 0x03];
+        seg.extend_from_slice(&small);
+        seg.extend_from_slice(&big);
+        seg.extend_from_slice(&big);
+        let found = oversized_in(&seg);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0], &big[..]);
+        // A message cut short is not one.
+        assert!(oversized_in(&big[..big.len() - 1]).is_empty());
+        assert!(split_update(&small[..20]).is_err());
+    }
+
+    fn oversized(at: usize, from_speaker: bool) -> Oversized {
+        Oversized {
+            frame: 9,
+            t: 5.0,
+            stream: 1,
+            from_speaker,
+            length: 5000,
+            at,
+        }
+    }
+
+    fn upd(p: &str) -> Kind {
+        Kind::Update {
+            withdrawn: vec![Net::parse(p).unwrap()],
+            announced: vec![],
+        }
+    }
+
+    #[test]
+    fn pieces_go_where_the_message_was_and_need_extended_message_from_the_receiver() {
+        let msg = |t: f64| Msg {
+            t,
+            stream: 1,
+            from_speaker: true,
+            kind: Kind::Keepalive,
+        };
+        let mut cap = Capture {
+            msgs: vec![msg(4.0), msg(6.0)],
+            oversized: vec![oversized(1, true)],
+            ..Capture::default()
+        };
+        cap.extended.insert((1, false));
+        insert_oversized(
+            &mut cap,
+            vec![vec![upd("198.18.0.1/32"), upd("198.18.0.2/32")]],
+        )
+        .unwrap();
+        let ts: Vec<f64> = cap.msgs.iter().map(|m| m.t).collect();
+        assert_eq!(ts, vec![4.0, 5.0, 5.0, 6.0]);
+        assert!(matches!(cap.msgs[1].kind, Kind::Update { .. }));
+        // The speaker advertised Extended Message, the router did not.
+        let mut cap = Capture {
+            oversized: vec![oversized(0, true)],
+            ..Capture::default()
+        };
+        cap.extended.insert((1, true));
+        let e = insert_oversized(&mut cap, vec![vec![upd("198.18.0.1/32")]]).unwrap_err();
+        assert!(e.contains("RFC 8654"), "{e}");
+        // A piece that is not an UPDATE.
+        let mut cap = Capture {
+            oversized: vec![oversized(0, true)],
+            ..Capture::default()
+        };
+        cap.extended.insert((1, false));
+        assert!(insert_oversized(&mut cap, vec![vec![Kind::Keepalive]]).is_err());
+        assert!(insert_oversized(&mut cap, vec![]).is_err());
+    }
 
     /// tshark 4.6 `-T fields` output from a restart capture: both ends'
     /// FIN per stream; the earliest is the close.
