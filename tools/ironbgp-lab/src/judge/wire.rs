@@ -397,6 +397,15 @@ pub fn split_update(msg: &[u8]) -> Result<Vec<Vec<u8>>, String> {
         let value = attrs
             .get(hl..hl + vl)
             .ok_or_else(|| bad("an attribute length"))?;
+        // A second MP_REACH_NLRI or MP_UNREACH_NLRI makes the UPDATE
+        // malformed (RFC 7606 §3(g): "a NOTIFICATION message MUST be sent");
+        // splitting it would keep only one, and hide that. Any other
+        // repeated attribute is copied unchanged into every piece.
+        if (code == 14 && reach.is_some()) || (code == 15 && unreach.is_some()) {
+            return Err(bad(&format!(
+                "attribute {code} appears more than once (RFC 7606 §3(g))"
+            )));
+        }
         match code {
             // MP_REACH_NLRI (RFC 4760 §3): AFI, SAFI, next hop length, next
             // hop, a reserved octet, then NLRI.
@@ -841,6 +850,43 @@ mod tests {
             all.extend(pw);
         }
         assert_eq!(all, w, "every withdrawn route, in order, once");
+    }
+
+    /// RFC 7606 §3(g): a second MP_UNREACH_NLRI or MP_REACH_NLRI makes an
+    /// UPDATE malformed, so it is refused rather than split (splitting
+    /// would keep one and lose the other's routes). A repeated attribute of
+    /// any other type ("all the occurrences ... other than the first one
+    /// SHALL be discarded") is carried unchanged into every piece, for the
+    /// decoder to see.
+    #[test]
+    fn an_oversized_update_with_two_mp_attributes_is_refused() {
+        let mut unreach = vec![0, 2, 1];
+        unreach.extend_from_slice(&v6(300));
+        let mut reach = vec![0, 2, 1, 16];
+        reach.extend_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        reach.push(0);
+        reach.extend_from_slice(&v6(300));
+        for code in [14u8, 15] {
+            let value = if code == 14 { &reach } else { &unreach };
+            let mut attrs = plain_attrs();
+            attrs.extend(attr(code, value));
+            attrs.extend(attr(code, value));
+            let m = message(&[], &attrs, &[]);
+            assert!(m.len() > 4096);
+            let e = split_update(&m).unwrap_err();
+            assert!(
+                e.contains(&format!("attribute {code} appears more than once")),
+                "{e}"
+            );
+        }
+        // Two COMMUNITIES: kept, both, in each piece.
+        let mut attrs = plain_attrs();
+        attrs.extend_from_slice(&[0xc0, 8, 4, 0xfb, 0xf0, 0, 1]);
+        let m = message(&[], &attrs, &v4(1100, 0));
+        assert!(m.len() > 4096);
+        for p in split_update(&m).unwrap() {
+            assert_eq!(fields(&p).1, attrs);
+        }
     }
 
     /// Announcements in NLRI and MP_REACH_NLRI and withdrawals in
