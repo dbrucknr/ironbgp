@@ -5,101 +5,44 @@
 use std::cell::Cell;
 
 /// A defect a negative control can switch on.
+///
+/// The variants are grouped by the source file that checks them, the groups
+/// in path order, each headed by a `// path` comment, and the variants in
+/// alphabetical order within a group. Add a new variant to its file's group,
+/// in order (or a new group, in order), not at the end: changes that each
+/// append to the end of the enum conflict with one another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mutant {
-    /// A change during the initial walk to a prefix the walk has already
-    /// passed is left to the walk, as one ahead of it would be once: never
-    /// marked, so never sent.
-    NothingBehindTheCursor,
-    /// A ROUTE-REFRESH during a walk joins it at its cursor instead of being
-    /// a follow-up pass from the start: the rest of the walk answers it (a
-    /// re-evaluation becomes a refresh from there on).
-    RefreshJoinsTheWalk,
-    /// A change ahead of the initial walk's cursor is left to the walk, which
-    /// sends it when it gets there: a block made during a dump waits for it.
-    ChangesAheadWaitForTheWalk,
-    /// An event batch's flush gives each session it pumps a hold's budget of
-    /// its own, as before ADR-071: eight sessions, eight budgets.
-    FlushBudgetPerPeer,
-    /// A walk step visits the whole table in one hold, as the one-pass mark
-    /// before #281 part 3 did.
-    WholeTableInOneStep,
-    /// A pump builds every decision of its window before it reads the clock
-    /// again, as part 3 first did: a hold can outlast its time by a whole
-    /// window of Adj-RIB-Out lookups.
-    DecisionsUntimed,
-    /// A peer's old Adj-RIB-Out is dropped where it is replaced, under the
-    /// state lock, as before #281 part 4: half a second at 3M routes.
-    RetiredInline,
-    /// A walk step may spend the whole hold, and is taken before a
-    /// later-change turn that is owed: a step that visits only prefixes it
-    /// need not send (export-rejected, unchanged) leaves nothing for sending,
-    /// so what is pending waits for the rest of the walk.
-    WalkStepsStarveSending,
-    /// A kernel routing-table change re-runs selection for every Loc-RIB
-    /// prefix in one hold, as before #421.
-    FibChangeRecomputesAll,
-    /// A kernel routing-table change re-runs selection for no prefix.
-    FibChangeRecomputesNothing,
-    /// The re-runs a kernel routing-table change owes all run in its first
+    // daemon/deferral.rs
+    /// A selection step charges its budget for looking at a family before
+    /// it knows the family has a prefix pending, as before #570: at a budget
+    /// of one, an IPv4 family with nothing pending spends every step, and
+    /// IPv6 is never selected.
+    EmptyFamilyChargesStep,
+    /// A deferred family's changes reach the FIB at once, as before #546.
+    ForwardingNotHeld,
+    /// A deferred family's pending set keeps every prefix ever named, even
+    /// those nothing holds any more.
+    PendingNotPruned,
+    /// The sweep that keeps a deferred family's pending set within twice the
+    /// routes held never runs.
+    PendingNotSwept,
+    /// A released family's pending prefixes are all selected in its first
     /// hold.
-    FibRecomputeInOneHold,
-    /// A Graceful Restart Restart Time expiry re-propagates, and reports to
-    /// `WatchRoutes`, every prefix of the Loc-RIB, as it did before #107,
-    /// instead of only those whose best route it changed.
-    WholeTableOnExpiry,
-    /// A `WatchRoutes` subscriber's pending prefixes are taken out unsent
-    /// (#462): what changed during or after the snapshot never reaches the
-    /// client.
-    WatchSkipsReplay,
-    /// A `WatchRoutes` subscriber keeps a prefix that was announced and
-    /// withdrawn without the client being told, until its turn comes:
-    /// memory grows with the churn instead of the table.
-    WatchKeepsUnseen,
-    /// A `WatchRoutes` subscriber waiting for a change is not woken when the
-    /// daemon's state goes: its stream never ends.
-    WatchNotWokenAtShutdown,
-    /// A `WatchRoutes` snapshot walk sends a prefix changed since the
-    /// subscription too, instead of leaving it to the pending prefixes.
-    WatchWalkSendsPending,
-    /// A whole-table gRPC listing holds a clone of the RIB snapshot from its
-    /// start to its end, as before #107: a write meanwhile copies the RIB.
-    ListingHoldsSnapshot,
-    /// A page of a paginated listing is read in one hold of the read lock,
-    /// however large the requested `page_size`, as before #424's review.
-    PageInOneHold,
-    /// The command processor drops `AddPeer` and `RemovePeer` without
-    /// applying them, and still answers the commands queued behind them: a
-    /// test that waits for a peer change by such an answer must then fail.
-    PeerChangesIgnored,
-    /// An inbound connection whose TCP MD5 key changed while it was being
-    /// accepted is routed to the session anyway (no `is_current` re-check).
-    StaleInboundRouted,
-    /// A management batch panics in its first hold, after its first run is
-    /// applied (#528): the state is left half-changed.
-    BatchPanicsAfterARun,
-    /// A policy change panics after the policy ledger has changed, before
-    /// the peer's defaults follow (#528).
-    PolicyChangePanics,
-    /// The management server's catch-panic layer lets a panic through, as
-    /// before #528: a panicking handler unwinds only its connection's task.
-    PanicsUncaught,
-    /// Routes of IPv4 unicast are applied whether or not the session
-    /// negotiated it (ADR-057), as before.
-    Ipv4GateOff,
-    /// Likewise IPv6 unicast.
-    Ipv6GateOff,
-    /// An End-of-RIB is acted on whether or not its family was negotiated.
-    EndOfRibGateOff,
-    /// An UPDATE with any part of a family that was not negotiated is dropped
-    /// whole, its permitted parts included.
-    MixedUpdateDropped,
-    /// A discarded part is not counted in the metric.
-    DiscardUncounted,
-    /// An UPDATE holding only an empty `MP_UNREACH_NLRI` for <1, 1> is taken
-    /// for the IPv4 End-of-RIB, which RFC 4724 §2 defines as the
-    /// minimum-length UPDATE only.
-    MpIpv4EndOfRib,
+    SelectionInOneHold,
+
+    // daemon/event_loop/mod.rs
+    /// Held-back announcements are released on a 15 s tick, as before #512,
+    /// not when their interval ends: a 30 s hold can last 45 s.
+    MraiReleasedOnTick,
+
+    // daemon/export_status.rs
+    /// The export readback ignores the outbound queue: a prefix the
+    /// Adj-RIB-Out holds is "sent" as soon as it is decided.
+    ReadbackIgnoresQueue,
+    /// A readback read over several holds does not check that its scope
+    /// stayed the same.
+    ReadbackIgnoresScopeChange,
     /// The export readback reports a peer with no session from its
     /// Adj-RIB-Out, as if it had one (ADR-066).
     ReadbackIgnoresSession,
@@ -109,181 +52,293 @@ pub(crate) enum Mutant {
     /// The export readback gives every suppression the reason "export
     /// policy".
     ReadbackReasonIsPolicy,
-    /// The export readback ignores the outbound queue: a prefix the
-    /// Adj-RIB-Out holds is "sent" as soon as it is decided.
-    ReadbackIgnoresQueue,
-    /// A readback read over several holds does not check that its scope
-    /// stayed the same.
-    ReadbackIgnoresScopeChange,
-    /// End-of-RIB ignores the replay barrier (ADR-062) once
-    /// `CompleteReplay` is called.
-    EndOfRibIgnoresBarrier,
-    /// A session `CompleteReplay` releases is started with the capabilities
-    /// it was spawned with while held: with `forwarding_state_after_crash =
-    /// "replay"`, F stays 0 (ADR-073's amendment).
-    ReplayClaimNotGiven,
-    /// `CompleteReplay` queues the released sessions' first-OPEN capabilities
-    /// after it has let the state lock go, as #572 first did: another start
-    /// path can queue `Start` ahead of them.
-    CapabilitiesQueuedAfterRelease,
-    /// The replay timeout lets End-of-RIB go, as before ADR-062.
-    EndOfRibAtTimeout,
-    /// A `CompleteReplay` before the sessions sets the first-open F bit
-    /// whatever `forwarding_state_after_crash` says.
-    ClaimWithoutSetting,
-    /// Validation lets `forwarding_state_after_crash` through without
-    /// `replay_timeout > 0`.
-    ReplayTimeoutUnchecked,
-    /// A hold reads the clock every 64 units of work, as before ADR-068.
-    HoldCheckEvery64,
-    /// A reading of the clock ends the hold only once its time is past, as
-    /// before ADR-068, not once the next stretch is expected to pass it.
-    HoldCheckUnpredicted,
-    /// A pump groups a window's decisions only after it has built them all,
-    /// past its last reading of the clock, as `UpdatePacker::new` did before
-    /// ADR-068.
-    GroupingUnpaced,
-    /// Every UPDATE goes as soon as it is built: no open UPDATE of walked
-    /// prefixes is held back for the prefixes the walk marks next, and a
-    /// window too small to fill one is started anyway, as before ADR-068.
-    OpenUpdatesFlushed,
-    /// The prefixes of an UPDATE the flush rule holds back are taken out of
-    /// the pending set as if sent: lost.
-    HeldBackLost,
-    /// An UPDATE its group filled exactly counts as open, as if more of the
-    /// group could have joined it: the flush rule holds back full UPDATEs.
-    ExactlyFullIsOpen,
-    /// The walk marks up to its usual share of the room, past what the hold
-    /// can send in whole UPDATEs: the rest waits for a later hold.
-    WalkPastWholeUpdates,
-    /// A single change through the management API is not put ahead of the
-    /// later changes already pending: it waits behind a batch's backlog, as
-    /// before ADR-082.
-    SingleChangesNotAhead,
+
+    // daemon/family_gate.rs
+    /// A discarded part is not counted in the metric.
+    DiscardUncounted,
+    /// An End-of-RIB is acted on whether or not its family was negotiated.
+    EndOfRibGateOff,
+    /// Routes of IPv4 unicast are applied whether or not the session
+    /// negotiated it (ADR-057), as before.
+    Ipv4GateOff,
+    /// Likewise IPv6 unicast.
+    Ipv6GateOff,
+    /// An UPDATE with any part of a family that was not negotiated is dropped
+    /// whole, its permitted parts included.
+    MixedUpdateDropped,
+    /// An UPDATE holding only an empty `MP_UNREACH_NLRI` for <1, 1> is taken
+    /// for the IPv4 End-of-RIB, which RFC 4724 §2 defines as the
+    /// minimum-length UPDATE only.
+    MpIpv4EndOfRib,
+
+    // daemon/fib.rs
+    /// A kernel routing-table change re-runs selection for every Loc-RIB
+    /// prefix in one hold, as before #421.
+    FibChangeRecomputesAll,
+    /// A kernel routing-table change re-runs selection for no prefix.
+    FibChangeRecomputesNothing,
+    /// The re-runs a kernel routing-table change owes all run in its first
+    /// hold.
+    FibRecomputeInOneHold,
+
+    // daemon/gr.rs
     /// End-of-RIB removes every route held stale at re-establishment, as
     /// before the fix for MP_REACH_NLRI refreshes: a refreshed route goes too.
     EndOfRibIgnoresRefresh,
     /// Stale routes removed at End-of-RIB or by the stale timer are not
     /// counted in `ironbgpd_bgp_gr_stale_routes_removed_total`.
     StaleRemovalUncounted,
-    /// A management batch holds the originated-route store's journal from
-    /// before its first hold until after its last, as before #523: a single
-    /// change waits for the whole batch.
-    BatchHoldsJournal,
-    /// An origination written ahead and overtaken by a later-written change
-    /// to its prefix (dirty, ADR-088) is applied as it is, not written
-    /// again: the file's last record of the prefix is then not the change
-    /// the RIB applied last.
-    StoreDirtyNotRewritten,
-    /// An origination is applied without waiting for the flush that covers
-    /// its record (ADR-088): a power cut can lose a route a peer was sent.
-    StoreAppliesBeforeFlush,
-    /// A withdrawal, single or batch, is answered without waiting for the
-    /// flush that covers its record (ADR-088): a power cut can lose an
-    /// acknowledged change.
-    StoreAnswersBeforeFlush,
-    /// A flush that fails is taken for one that succeeded (ADR-088): the
-    /// store stays on and is believed after a lost write.
-    StoreFlushFailureIgnored,
-    /// A removed peer's Adj-RIB gauge handles are kept (#522): a peer added
-    /// again writes through the handles of the peer it replaced.
-    RibGaugesKeptOnRemoval,
-    /// RFC 4724 §4.1 deferral holds back advertisement only, as before #546:
-    /// a deferred family's routes are selected into the Loc-RIB as they
-    /// arrive.
-    SelectionNotDeferred,
-    /// A deferred family's changes reach the FIB at once, as before #546.
-    ForwardingNotHeld,
-    /// A released family's pending prefixes are all selected in its first
-    /// hold.
-    SelectionInOneHold,
-    /// A deferred family's pending set keeps every prefix ever named, even
-    /// those nothing holds any more.
-    PendingNotPruned,
-    /// The sweep that keeps a deferred family's pending set within twice the
-    /// routes held never runs.
-    PendingNotSwept,
-    /// A selection step charges its budget for looking at a family before
-    /// it knows the family has a prefix pending, as before #570: at a budget
-    /// of one, an IPv4 family with nothing pending spends every step, and
-    /// IPv6 is never selected.
-    EmptyFamilyChargesStep,
-    /// `reject_invalid_on_export` installs no export term: egress origin
-    /// validation is configured but never applied (RFC 8893).
-    NoEgressRovTerm,
-    /// The RFC 9234 §5 egress check out of a confederation ignores the
-    /// Member-AS Numbers of the configured member peers, as before #527: it
-    /// knows only ours and those in the route's path.
-    ConfiguredMembersIgnored,
-    /// A batch of originations with the store writes each hold's entries
-    /// just before that hold and waits for a flush that covers them, as #536
-    /// did: one flush a hold, the regression ADR-088 fixed (counted-cost).
-    StoreFlushPerHold,
-    /// The packer puts one prefix in each UPDATE, however many more fit
-    /// (counted-cost).
-    OneRoutePerUpdate,
-    /// Every announcement is preceded by a withdrawal of its prefix, in an
-    /// UPDATE of its own, instead of replacing the route implicitly
-    /// (counted-cost).
-    AnnounceWithdrawsFirst,
-    /// The Adj-RIB-Out's "unchanged" check is skipped: a route the peer
-    /// already holds, unchanged, is sent again (#440's shape; counted-cost).
-    UnchangedResent,
-    /// Originated routes are not interned (ADR-025): each keeps its own
-    /// attribute set (counted-cost).
-    OriginationNotInterned,
-    /// The MRAI gate looks the destination up in its stamps, and inside the
-    /// interval copies the Adj-RIB-Out's route, ahead of every diff, as
-    /// before #509, instead of once and only for a change.
-    MraiReadsFirst,
-    /// A peer's `advertisement_interval` is ignored: every peer gets the
-    /// default, none, so a peer set to rate-limit is not.
-    MraiIntervalIgnored,
-    /// Held-back announcements are released on a 15 s tick, as before #512,
-    /// not when their interval ends: a 30 s hold can last 45 s.
-    MraiReleasedOnTick,
+    /// A Graceful Restart Restart Time expiry re-propagates, and reports to
+    /// `WatchRoutes`, every prefix of the Loc-RIB, as it did before #107,
+    /// instead of only those whose best route it changed.
+    WholeTableOnExpiry,
+
+    // daemon/gr_local.rs
+    /// A `CompleteReplay` before the sessions sets the first-open F bit
+    /// whatever `forwarding_state_after_crash` says.
+    ClaimWithoutSetting,
+
+    // daemon/mrai.rs
     /// A withdrawal inside the interval is held back like an announcement
     /// (RFC 4271's literal §9.2.1.1), not sent at once.
     MraiHoldsWithdrawals,
-    /// The event loop is not woken for a hold made outside it: the release
-    /// waits for whatever wakes the loop next (up to the 1 s heartbeat), and
-    /// a change made in between overtakes it.
-    MraiLoopNotWoken,
     /// A cancelled hold's entry is left in the release index, as in the
     /// first version of #576 (its review): a destination cancelled and held
     /// again over and over leaves one entry per cycle.
     MraiIndexLeaks,
-    /// The packer builds and encodes the path attributes of every route it
-    /// groups, even one with the same attributes as the route grouped before
-    /// it, as before #509 (counted-cost).
-    EncodeEveryRoute,
+    /// A peer's `advertisement_interval` is ignored: every peer gets the
+    /// default, none, so a peer set to rate-limit is not.
+    MraiIntervalIgnored,
+    /// The MRAI gate looks the destination up in its stamps, and inside the
+    /// interval copies the Adj-RIB-Out's route, ahead of every diff, as
+    /// before #509, instead of once and only for a change.
+    MraiReadsFirst,
+
+    // daemon/origination.rs
+    /// Originated routes are not interned (ADR-025): each keeps its own
+    /// attribute set (counted-cost).
+    OriginationNotInterned,
+
+    // daemon/outbound_queue.rs
+    /// A change ahead of the initial walk's cursor is left to the walk, which
+    /// sends it when it gets there: a block made during a dump waits for it.
+    ChangesAheadWaitForTheWalk,
+    /// End-of-RIB ignores the replay barrier (ADR-062) once
+    /// `CompleteReplay` is called.
+    EndOfRibIgnoresBarrier,
+    /// A hold reads the clock every 64 units of work, as before ADR-068.
+    HoldCheckEvery64,
+    /// A reading of the clock ends the hold only once its time is past, as
+    /// before ADR-068, not once the next stretch is expected to pass it.
+    HoldCheckUnpredicted,
+    /// A change during the initial walk to a prefix the walk has already
+    /// passed is left to the walk, as one ahead of it would be once: never
+    /// marked, so never sent.
+    NothingBehindTheCursor,
+    /// A ROUTE-REFRESH during a walk joins it at its cursor instead of being
+    /// a follow-up pass from the start: the rest of the walk answers it (a
+    /// re-evaluation becomes a refresh from there on).
+    RefreshJoinsTheWalk,
+    /// A single change through the management API is not put ahead of the
+    /// later changes already pending: it waits behind a batch's backlog, as
+    /// before ADR-082.
+    SingleChangesNotAhead,
+
+    // daemon/peer.rs
+    /// The command processor drops `AddPeer` and `RemovePeer` without
+    /// applying them, and still answers the commands queued behind them: a
+    /// test that waits for a peer change by such an answer must then fail.
+    PeerChangesIgnored,
+    /// A removed peer's Adj-RIB gauge handles are kept (#522): a peer added
+    /// again writes through the handles of the peer it replaced.
+    RibGaugesKeptOnRemoval,
+    /// An inbound connection whose TCP MD5 key changed while it was being
+    /// accepted is routed to the session anyway (no `is_current` re-check).
+    StaleInboundRouted,
+
+    // daemon/peering.rs
+    /// `reject_invalid_on_export` installs no export term: egress origin
+    /// validation is configured but never applied (RFC 8893).
+    NoEgressRovTerm,
+    /// A peer's old Adj-RIB-Out is dropped where it is replaced, under the
+    /// state lock, as before #281 part 4: half a second at 3M routes.
+    RetiredInline,
+
+    // daemon/policy_store.rs
+    /// A policy change panics after the policy ledger has changed, before
+    /// the peer's defaults follow (#528).
+    PolicyChangePanics,
+
+    // daemon/pump.rs
+    /// A pump builds every decision of its window before it reads the clock
+    /// again, as part 3 first did: a hold can outlast its time by a whole
+    /// window of Adj-RIB-Out lookups.
+    DecisionsUntimed,
+    /// An event batch's flush gives each session it pumps a hold's budget of
+    /// its own, as before ADR-071: eight sessions, eight budgets.
+    FlushBudgetPerPeer,
+    /// A pump groups a window's decisions only after it has built them all,
+    /// past its last reading of the clock, as `UpdatePacker::new` did before
+    /// ADR-068.
+    GroupingUnpaced,
+    /// The prefixes of an UPDATE the flush rule holds back are taken out of
+    /// the pending set as if sent: lost.
+    HeldBackLost,
+    /// Every UPDATE goes as soon as it is built: no open UPDATE of walked
+    /// prefixes is held back for the prefixes the walk marks next, and a
+    /// window too small to fill one is started anyway, as before ADR-068.
+    OpenUpdatesFlushed,
     /// The pump sets a session's outbound gauges by name after every turn,
     /// as before #509: eight series looked up, and the peer's address
     /// formatted, each time.
     OutboundGaugesByName,
-    /// An export re-evaluation pass (a policy or VRP change) owes nothing for
-    /// a prefix it withdraws from the Adj-RIB-Out: the withdrawal is never
-    /// sent, so the peer keeps a route the new policy refuses.
-    ReevaluationDropsWithdrawals,
     /// The pump builds a pending prefix's UPDATE as before it was known what
     /// the peer holds: the Adj-RIB-Out's route, even one the peer holds
     /// because the prefix changed back before the change was sent (RFC 4271
     /// §9.2), and a withdrawal whenever the peer may have held the prefix,
     /// even one it was never sent.
     OwedIgnoresPeer,
+    /// The walk marks up to its usual share of the room, past what the hold
+    /// can send in whole UPDATEs: the rest waits for a later hold.
+    WalkPastWholeUpdates,
+    /// A walk step may spend the whole hold, and is taken before a
+    /// later-change turn that is owed: a step that visits only prefixes it
+    /// need not send (export-rejected, unchanged) leaves nothing for sending,
+    /// so what is pending waits for the rest of the walk.
+    WalkStepsStarveSending,
+
+    // daemon/replay.rs
+    /// `CompleteReplay` queues the released sessions' first-OPEN capabilities
+    /// after it has let the state lock go, as #572 first did: another start
+    /// path can queue `Start` ahead of them.
+    CapabilitiesQueuedAfterRelease,
+    /// A session `CompleteReplay` releases is started with the capabilities
+    /// it was spawned with while held: with `forwarding_state_after_crash =
+    /// "replay"`, F stays 0 (ADR-073's amendment).
+    ReplayClaimNotGiven,
+
+    // daemon/route.rs
+    /// The event loop is not woken for a hold made outside it: the release
+    /// waits for whatever wakes the loop next (up to the 1 s heartbeat), and
+    /// a change made in between overtakes it.
+    MraiLoopNotWoken,
+    /// RFC 4724 §4.1 deferral holds back advertisement only, as before #546:
+    /// a deferred family's routes are selected into the Loc-RIB as they
+    /// arrive.
+    SelectionNotDeferred,
     /// Each route of a received UPDATE is stamped with the time it was built,
     /// as before: an UPDATE decoded across a second boundary carries two
     /// times.
     UpdateStampedPerRoute,
+
+    // daemon/route_watch.rs
+    /// A `WatchRoutes` subscriber keeps a prefix that was announced and
+    /// withdrawn without the client being told, until its turn comes:
+    /// memory grows with the churn instead of the table.
+    WatchKeepsUnseen,
+    /// A `WatchRoutes` subscriber waiting for a change is not woken when the
+    /// daemon's state goes: its stream never ends.
+    WatchNotWokenAtShutdown,
+    /// A `WatchRoutes` subscriber's pending prefixes are taken out unsent
+    /// (#462): what changed during or after the snapshot never reaches the
+    /// client.
+    WatchSkipsReplay,
+    /// A `WatchRoutes` snapshot walk sends a prefix changed since the
+    /// subscription too, instead of leaving it to the pending prefixes.
+    WatchWalkSendsPending,
+
+    // daemon/startup_gate.rs
+    /// The replay timeout lets End-of-RIB go, as before ADR-062.
+    EndOfRibAtTimeout,
+
+    // daemon/walk.rs
+    /// An export re-evaluation pass (a policy or VRP change) owes nothing for
+    /// a prefix it withdraws from the Adj-RIB-Out: the withdrawal is never
+    /// sent, so the peer keeps a route the new policy refuses.
+    ReevaluationDropsWithdrawals,
+    /// A walk step visits the whole table in one hold, as the one-pass mark
+    /// before #281 part 3 did.
+    WholeTableInOneStep,
+
+    // grpc.rs
+    /// A whole-table gRPC listing holds a clone of the RIB snapshot from its
+    /// start to its end, as before #107: a write meanwhile copies the RIB.
+    ListingHoldsSnapshot,
+    /// Each route of an `OriginateRoutes` batch is stamped with the time it
+    /// was parsed, as before the fix for #571's flake: a batch that crosses a
+    /// second boundary carries two times.
+    OriginationStampedPerRoute,
+    /// A page of a paginated listing is read in one hold of the read lock,
+    /// however large the requested `page_size`, as before #424's review.
+    PageInOneHold,
+
+    // grpc_batch.rs
+    /// A management batch holds the originated-route store's journal from
+    /// before its first hold until after its last, as before #523: a single
+    /// change waits for the whole batch.
+    BatchHoldsJournal,
+    /// A management batch panics in its first hold, after its first run is
+    /// applied (#528): the state is left half-changed.
+    BatchPanicsAfterARun,
+    /// A withdrawal, single or batch, is answered without waiting for the
+    /// flush that covers its record (ADR-088): a power cut can lose an
+    /// acknowledged change.
+    StoreAnswersBeforeFlush,
+    /// An origination is applied without waiting for the flush that covers
+    /// its record (ADR-088): a power cut can lose a route a peer was sent.
+    StoreAppliesBeforeFlush,
+    /// A batch of originations with the store writes each hold's entries
+    /// just before that hold and waits for a flush that covers them, as #536
+    /// did: one flush a hold, the regression ADR-088 fixed (counted-cost).
+    StoreFlushPerHold,
+
+    // management/catch_panic.rs
+    /// The management server's catch-panic layer lets a panic through, as
+    /// before #528: a panicking handler unwinds only its connection's task.
+    PanicsUncaught,
+
+    // originated_store.rs
+    /// An origination written ahead and overtaken by a later-written change
+    /// to its prefix (dirty, ADR-088) is applied as it is, not written
+    /// again: the file's last record of the prefix is then not the change
+    /// the RIB applied last.
+    StoreDirtyNotRewritten,
+    /// A flush that fails is taken for one that succeeded (ADR-088): the
+    /// store stays on and is believed after a lost write.
+    StoreFlushFailureIgnored,
+
+    // outbound.rs
+    /// Every announcement is preceded by a withdrawal of its prefix, in an
+    /// UPDATE of its own, instead of replacing the route implicitly
+    /// (counted-cost).
+    AnnounceWithdrawsFirst,
+    /// The RFC 9234 §5 egress check out of a confederation ignores the
+    /// Member-AS Numbers of the configured member peers, as before #527: it
+    /// knows only ours and those in the route's path.
+    ConfiguredMembersIgnored,
     /// LOCAL_PREF is sent as export policy leaves it, as before #369: a
     /// route with none of its own goes to an internal or confederation-member
     /// peer without one (RFC 4271 §5.1.5: it "SHALL be included"), and one an
     /// export policy sets goes to an external peer ("MUST NOT include").
     EgressLocalPrefOff,
-    /// Each route of an `OriginateRoutes` batch is stamped with the time it
-    /// was parsed, as before the fix for #571's flake: a batch that crosses a
-    /// second boundary carries two times.
-    OriginationStampedPerRoute,
+    /// The packer builds and encodes the path attributes of every route it
+    /// groups, even one with the same attributes as the route grouped before
+    /// it, as before #509 (counted-cost).
+    EncodeEveryRoute,
+    /// An UPDATE its group filled exactly counts as open, as if more of the
+    /// group could have joined it: the flush rule holds back full UPDATEs.
+    ExactlyFullIsOpen,
+    /// The packer puts one prefix in each UPDATE, however many more fit
+    /// (counted-cost).
+    OneRoutePerUpdate,
+    /// The Adj-RIB-Out's "unchanged" check is skipped: a route the peer
+    /// already holds, unchanged, is sent again (#440's shape; counted-cost).
+    UnchangedResent,
+
+    // validation/daemon.rs
+    /// Validation lets `forwarding_state_after_crash` through without
+    /// `replay_timeout > 0`.
+    ReplayTimeoutUnchecked,
 }
 
 thread_local! {
