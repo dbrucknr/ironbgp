@@ -628,11 +628,10 @@ async fn add_peer_wires_md5_key_and_enforcement_into_session_config() {
                 local_bgp_id: Ipv4Addr::new(10, 0, 0, 1),
                 hold_time: 90,
                 graceful_restart_time: 0,
-                configured_restarting: false,
+                first_open_restart: crate::daemon::gr_local::RestartState::NotRestarted,
                 first_open_forwarding: crate::daemon::gr_local::ForwardingState::NotPreserved
                     .into(),
                 confederation_id: None,
-                startup_instant: std::time::Instant::now(),
                 md5_enforcement: enforcement,
             },
             None,

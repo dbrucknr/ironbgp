@@ -397,11 +397,10 @@ impl Daemon {
                 local_bgp_id: LOCAL_ID,
                 hold_time: 90,
                 graceful_restart_time,
-                configured_restarting: restarting,
+                first_open_restart: SpawnConfig::first_open_restart(&cfg),
                 first_open_forwarding: crate::daemon::gr_local::ForwardingState::NotPreserved
                     .into(),
                 confederation_id: None,
-                startup_instant: Instant::now(),
                 md5_enforcement: cfg.daemon.tcp_md5_enforcement.into(),
             },
             None,

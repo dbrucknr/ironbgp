@@ -1487,6 +1487,8 @@ NOTIFICATION message". For that peer `retain` was no gentler than `withdraw`.
 **Status:** **Accepted by the owner as opt-in and off by default** (issue #282, related, not
 closed). Partially reverses ADR-019 decision 6 and `PERSISTENCE.md` "Not done: setting the F bit"
 for one configuration. The answers from the router's operators are still open (below).
+*Amended 2026-12-15 (#531):* the Restart State (R) bit follows the restarts the daemon can tell,
+not `restarting` alone; see "Amendment: the R bit" at the end.
 
 ### Context
 
@@ -1509,7 +1511,8 @@ implementation's behaviour, and nothing here or in the operator documentation re
    each peer after a **planned restart** sets F for IPv4 and IPv6 unicast. Every other OPEN is
    unchanged: before this the first OPEN after any start had F = 0, and an OPEN that
    re-establishes a session this process already had has F = 1 (RFC 8538 §4); the R bit is still
-   decided by `restarting` alone.
+   decided by `restarting` alone. *Amended 2026-12-15 (#531):* a believed record also sets R; see
+   "Amendment: the R bit".
 2. **Planned restarts only.** A planned restart is a stop on SIGTERM or SIGINT, with
    `shutdown_mode = "retain"` and the setting on, that ran its shutdown sequence. The stopping
    process records it in a file, `[daemon] planned_restart_record`, by default
@@ -1773,6 +1776,88 @@ Accepted by the owner. It is recorded here and as an operational boundary in
   at End-of-RIB; it receives F clear without the setting or after a crash and ends the restart at
   establishment, before End-of-RIB; the withdrawn block goes by End-of-RIB); unit tests for the
   encoding and each refusal.
+
+### Amendment: the R bit (2026-12-15, #531)
+
+**Status:** Accepted for the pilot (issue #531, pilot-blocking). Also answers #174's question:
+the restart window is removed.
+
+**The defect.** R came from `[daemon] restarting` alone, for `graceful_restart_time` seconds after
+startup. With the pilot's `forwarding_state_after_crash = "replay"` and `restarting = false`
+(`PILOT_RUNBOOK.md`), the first OPEN after a crash carried F = 1 with R = 0: a claim that the
+forwarding state was preserved "during the previous BGP restart" (RFC 4724 §3) from a speaker that
+said it had not restarted. The same held after a recorded planned restart (decision 1 above) and
+after a crash with an intact store (ADR-073).
+
+**The clauses**, read from rfc-editor.org on 2026-12-15. RFC 4724 is updated only by RFC 8538,
+which adds the "N" bit (§2), the Hard Reset (§3) and changes to the Receiving Speaker's §4.2; it
+does not touch the R bit's definition or §4.1. Its errata (7915, 6217, 4193) do not either.
+
+- §3: "When set (value 1), this bit indicates that the BGP speaker has restarted, and its peer
+  MUST NOT wait for the End-of-RIB marker from the speaker before advertising routing information
+  to the speaker."
+- §4: "'Restarting Speaker' refers to a router whose BGP has restarted".
+- §4.1: "To re-establish the session with its peer, the Restarting Speaker MUST set the "Restart
+  State" bit in the Graceful Restart Capability of the OPEN message."
+- §4.2: "In re-establishing the session, the "Restart State" bit in the Graceful Restart
+  Capability of the OPEN message sent by the Receiving Speaker MUST NOT be set unless the
+  Receiving Speaker has restarted."
+- RFC 8538 §4: the speaker that sends or receives a Graceful NOTIFICATION, or whose hold timer
+  expires, follows "the rules for the Receiving Speaker". So a session lost while the process runs
+  is not a restart of this speaker, whatever ended it.
+
+**Decision.**
+
+1. **A start counts as a restart** (`gr_local::first_open_restart`) when any of these holds:
+   - `restarting = true` (the operator's override);
+   - the previous process recorded a planned restart, and this start believed the record
+     (`PreviousStop::Planned`), whatever `forwarding_state_after_restart` says now;
+   - `forwarding_state_after_crash` is on, in either mode.
+2. **R is set on the first OPEN to each peer** when the start counts as a restart, and stays set
+   until this process has had an Established session with that peer, however long that takes.
+   Every OPEN after it has R = 0 (`LocalRestartBits::RE_ESTABLISHING`): a reconnection within the
+   process is not a restart (§4.2, RFC 8538 §4). An attempt that never reaches Established
+   changes nothing, as for F.
+3. **R does not depend on how the replay hold ends.** R says the speaker restarted, F that its
+   forwarding state was preserved; a release by the timeout clears F (ADR-073's amendment) and
+   leaves R set.
+4. **Every first OPEN with F = 1 has R = 1.** Each ground for F (a believed record, an intact store
+   in `"store"` mode, `CompleteReplay` before the sessions in `"replay"` mode) is a ground for R.
+   This is checked over every input (`a_first_open_that_claims_forwarding_state_also_claims_the_restart`)
+   rather than warned about at run time: it cannot happen.
+5. **No restart window.** The window had no basis in RFC 4724 (#174): §4.1 requires the bit to
+   re-establish the session, whenever that happens. A peer that comes back after its Restart Time
+   has dropped our routes, but our R still serves §3: it should not wait for our End-of-RIB.
+6. At startup, a start that counts as a restart logs it at INFO, with its grounds.
+
+**Why the crash setting counts every start, a first start included.** The daemon cannot tell a
+crash from a first start without state of its own: `"replay"` keeps none, and in `"store"` mode
+a lost or damaged store looks like none. A marker file written at each start would tell them
+apart, but it is the kind of state ADR-073's amendment set out to remove, with failure cases of
+its own (an unwritable directory, a power loss). The setting is the operator's statement that
+this daemon is deployed to be restarted after a crash, and it is already the ground for F = 1
+after one. A false R = 1 on a true first start tells a peer that retains nothing of ours not to
+wait for our End-of-RIB before advertising to us (§3), which costs nothing. A missing R after a
+real restart breaks §4.1's MUST and, with a peer restarting at the same time, invites the wait
+that §3 says the bit exists to avoid.
+
+**The limit.** With both settings off, a crash is not detected and its first OPENs have R = 0, as
+before. `restarting = true` is the override: it counts every start as a restart, a first start
+included.
+
+**Rejected:** R equal to the first-open F. It would leave R clear after a crash whose replay the
+timeout released, and after a recorded planned restart with `forwarding_state_after_restart`
+turned off since: both are restarts.
+
+**Consequences.** `restarting` keeps its meaning, without the window. No behaviour changes with
+every setting off. Evidence: `daemon::gr_local::tests` (the rule over all 96 inputs, the F ⇒ R
+invariant, negative control `RestartOnlyWhenConfigured`), `daemon::replay_forwarding_tests::
+with_the_setting_every_first_open_sets_r` (and its control), and against the binary
+`tests/forwarding_state_after_crash_replay.rs` (R = 1 and F = 1 after a crash and
+`CompleteReplay`; R = 1 and F = 0 after a timeout release; R = 0 and F = 1 on a reconnection in the
+same process), `tests/forwarding_state_after_restart.rs` and `tests/forwarding_state_after_crash.rs`.
+
+---
 
 ## ADR-028 — RTR: a contradictory record ends the session, and the resume point is the last completed serial
 
@@ -4451,6 +4536,8 @@ that a start that **cannot** show the state was preserved does not claim it.
    originated-route store intact before any session; otherwise F is as without it. It is
    independent of `forwarding_state_after_restart` (ADR-027): F is set if either setting has
    its evidence. R is unchanged. Re-established sessions are unchanged (F = 1, RFC 8538 §4).
+   *Amended 2026-12-15 (#531, ADR-027's amendment):* with this setting on, in either mode, every
+   start counts as a restart, and the first OPEN to each peer sets R.
 2. **The store** (`originated_store.rs`), at `[daemon] originated_route_store`, by default the
    configuration file's path with `.originated` appended:
    - **The store is never short of the RIB.** Every accepted origination or withdrawal

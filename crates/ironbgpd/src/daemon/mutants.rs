@@ -97,6 +97,9 @@ pub(crate) enum Mutant {
     /// A `CompleteReplay` before the sessions sets the first-open F bit
     /// whatever `forwarding_state_after_crash` says.
     ClaimWithoutSetting,
+    /// The first-open R bit comes from `restarting` alone, as before #531: a
+    /// planned restart or a crash the settings claim F after leaves it clear.
+    RestartOnlyWhenConfigured,
 
     // daemon/mrai.rs
     /// A withdrawal inside the interval is held back like an announcement

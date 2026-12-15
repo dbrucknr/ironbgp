@@ -1,7 +1,7 @@
 // daemon/capabilities.rs — SpawnConfig and BGP capability advertisement.
 use super::gr_local::{
     FirstOpenForwarding, ForwardingState, LocalRestartBits, Replay, RestartState, SessionHistory,
-    StoreRead, first_open_forwarding,
+    StoreRead, first_open_forwarding, first_open_restart,
 };
 #[allow(clippy::wildcard_imports)]
 use super::*;
@@ -10,17 +10,12 @@ pub(super) struct SpawnConfig {
     pub(super) local_as: u32,
     pub(super) local_bgp_id: Ipv4Addr,
     pub(super) hold_time: u16,
-    /// RFC 4724: parameters for computing per-session capabilities.
-    ///
-    /// Capabilities are built at each session spawn (rather than once at
-    /// startup) so that a peer added later gets R=1 only while
-    /// `startup_instant.elapsed() < graceful_restart_time`.
+    /// RFC 4724 §3 Restart Time, advertised in every OPEN.
     pub(super) graceful_restart_time: u16,
-    /// Whether the operator configured `restarting = true` in `[daemon]`.
-    /// The actual R-bit in each OPEN is gated on this AND elapsed time.
-    pub(super) configured_restarting: bool,
-    /// Instant the daemon process started; used to expire the R-bit window.
-    pub(super) startup_instant: std::time::Instant,
+    /// The R bit of every OPEN to a peer this process has not yet had an
+    /// Established session with: whether this start counts as a restart, see
+    /// [`first_open_restart`] (ADR-027's amendment, #531).
+    pub(super) first_open_restart: RestartState,
     /// The F bit of every OPEN to a peer this process has not yet had an
     /// Established session with, for each way the replay hold can end: see
     /// [`first_open_forwarding`] (ADR-027, ADR-073 and its amendment).
@@ -132,12 +127,24 @@ impl SpawnConfig {
         }
     }
 
+    /// The first-open R bit `cfg` asks for: `restarting = true`, a planned
+    /// restart recorded by the previous process (ADR-027), or
+    /// `forwarding_state_after_crash` on (ADR-073), see
+    /// [`first_open_restart`].
+    pub(super) fn first_open_restart(cfg: &config::Config) -> RestartState {
+        first_open_restart(
+            cfg.daemon.restarting,
+            cfg.previous_stop,
+            cfg.daemon.forwarding_state_after_crash,
+        )
+    }
+
     /// Build the capabilities for a session being spawned right now with a
     /// peer of the given `history`.
     ///
-    /// Until that peer has had a session with this process, the R bit is set if
-    /// the operator configured `restarting = true` and the restart window
-    /// (`graceful_restart_time` seconds) has not elapsed since daemon startup.
+    /// Until that peer has had an Established session with this process, the
+    /// R bit is [`Self::first_open_restart`], however long that takes; after
+    /// it, R is clear (RFC 4724 §4.2).
     ///
     /// `role` is per-peer (not part of `SpawnConfig` itself, which is shared
     /// across every session) — pass `peer.role.map(Into::into)` from the
@@ -155,21 +162,12 @@ impl SpawnConfig {
         history: SessionHistory,
         replay: Replay,
     ) -> SessionCapabilities {
-        let in_window = self.configured_restarting
-            && self.graceful_restart_time > 0
-            && self.startup_instant.elapsed()
-                < std::time::Duration::from_secs(u64::from(self.graceful_restart_time));
-        let restart = if in_window {
-            RestartState::Restarted
-        } else {
-            RestartState::NotRestarted
-        };
         SessionCapabilities::new(
             advertised_as,
             self.graceful_restart_time,
             LocalRestartBits::for_open(
                 history,
-                restart,
+                self.first_open_restart,
                 self.first_open_forwarding.for_replay(replay),
             ),
             role,
@@ -434,10 +432,9 @@ mod session_ttl_tests {
             local_bgp_id: std::net::Ipv4Addr::new(192, 0, 2, 1),
             hold_time: 90,
             graceful_restart_time: 0,
-            configured_restarting: false,
+            first_open_restart: super::RestartState::NotRestarted,
             first_open_forwarding: super::ForwardingState::NotPreserved.into(),
             confederation_id: None,
-            startup_instant: std::time::Instant::now(),
             md5_enforcement: ironbgp_session::transport::tcp_md5::Md5Enforcement::Required,
         };
         let session = |extra: &str, remote_as: u32| {

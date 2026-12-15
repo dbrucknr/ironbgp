@@ -149,6 +149,53 @@ pub(super) fn first_open_forwarding(
     }
 }
 
+/// The R bit of each OPEN before the first Established session with a peer:
+/// whether this start counts itself as a restart (ADR-027's amendment, #531).
+///
+/// RFC 4724 §4.1: "To re-establish the session with its peer, the Restarting
+/// Speaker MUST set the "Restart State" bit in the Graceful Restart
+/// Capability of the OPEN message", a "Restarting Speaker" being "a router
+/// whose BGP has restarted" (§4). §4.2: the bit "MUST NOT be set unless the
+/// Receiving Speaker has restarted". RFC 8538 does not amend either clause.
+///
+/// A start counts as a restart when any of these holds:
+///
+/// - the operator says so, `restarting = true`;
+/// - the previous process recorded a planned restart, and this start believed
+///   the record (`previous` is [`PreviousStop::Planned`], ADR-027), whatever
+///   `forwarding_state_after_restart` says now;
+/// - `forwarding_state_after_crash` is on, in either mode. The setting is the
+///   operator's statement that this daemon is deployed to be restarted after
+///   a crash, and is what lets F be set after one. Without state of its own
+///   the daemon cannot tell a crash from a first start (in `"store"` mode a
+///   lost or damaged store looks like none), so every start counts. On a true
+///   first start the bit only tells the peer not to wait for our End-of-RIB
+///   before sending us its routes (§3), and that peer retains nothing of ours.
+///
+/// R does not depend on how the replay hold ends: R says the speaker
+/// restarted, F that its forwarding state was preserved (ADR-027). So every
+/// first-open F = 1 comes with R = 1: each ground for F above is also a
+/// ground for R. With every setting off, a crash is not detected and R is 0;
+/// `restarting = true` is the override for that.
+pub(super) fn first_open_restart(
+    configured: bool,
+    previous: PreviousStop,
+    after_crash: CrashForwarding,
+) -> RestartState {
+    let restarted = configured || previous == PreviousStop::Planned || after_crash.is_on();
+    #[cfg(test)]
+    let restarted = if super::mutants::active(super::mutants::Mutant::RestartOnlyWhenConfigured) {
+        configured
+    } else {
+        restarted
+    };
+    if restarted {
+        RestartState::Restarted
+    } else {
+        RestartState::NotRestarted
+    }
+}
+
 /// The F bit of each OPEN before the first Established session with a peer,
 /// for each way the replay hold can end: decided once at startup by
 /// [`first_open_forwarding`], and picked for each session as it is spawned or
@@ -377,6 +424,156 @@ mod tests {
                 ),
                 ForwardingState::Preserved
             );
+        }
+    }
+
+    /// Every input of the first-open R and F decisions: `restarting`,
+    /// `forwarding_state_after_restart`, the previous stop, the crash setting,
+    /// the store and the replay. 2 × 2 × 2 × 3 × 2 × 2 = 96 cases.
+    fn every_start() -> Vec<(bool, bool, PreviousStop, CrashForwarding, StoreRead, Replay)> {
+        let mut starts = Vec::new();
+        for configured in [false, true] {
+            for after_restart in [false, true] {
+                for previous in [PreviousStop::Planned, PreviousStop::Unknown] {
+                    for after_crash in [
+                        CrashForwarding::Off,
+                        CrashForwarding::Store,
+                        CrashForwarding::Replay,
+                    ] {
+                        for store in [StoreRead::Intact, StoreRead::NotIntact] {
+                            for replay in [
+                                Replay::CompletedBeforeSessions,
+                                Replay::NotCompletedBeforeSessions,
+                            ] {
+                                starts.push((
+                                    configured,
+                                    after_restart,
+                                    previous,
+                                    after_crash,
+                                    store,
+                                    replay,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        starts
+    }
+
+    /// #531, the rule of ADR-027's amendment, stated independently of the
+    /// function: a start counts as a restart (R = 1 on the first OPENs) when
+    /// `restarting = true`, when a planned-restart record was believed, or
+    /// when `forwarding_state_after_crash` is on in either mode. Not the store
+    /// or the replay: R says the speaker restarted, not that its forwarding
+    /// state was preserved. Fails before #531, where R was `restarting` alone.
+    #[test]
+    fn a_start_counts_as_a_restart_on_the_record_the_crash_setting_or_the_override() {
+        let mut restarted = 0;
+        for (configured, _, previous, after_crash, _, _) in every_start() {
+            let by_override = configured;
+            let by_record = matches!(previous, PreviousStop::Planned);
+            let by_setting = matches!(
+                after_crash,
+                CrashForwarding::Store | CrashForwarding::Replay
+            );
+            let expected = if by_override || by_record || by_setting {
+                restarted += 1;
+                RestartState::Restarted
+            } else {
+                RestartState::NotRestarted
+            };
+            assert_eq!(
+                first_open_restart(configured, previous, after_crash),
+                expected,
+                "restarting = {configured}, {previous:?}, {after_crash:?}"
+            );
+        }
+        // Not restarted only with the override off, no record and the crash
+        // setting off: 1 × 1 × 1 of the 2 × 2 × 3 inputs that matter, times
+        // the 8 values of the inputs that do not.
+        assert_eq!(restarted, 96 - 8);
+    }
+
+    /// The pilot's case (#531): `forwarding_state_after_crash = "replay"` with
+    /// `restarting = false` and no record. R = 1 however the replay hold ends:
+    /// F = 1 after `CompleteReplay`, F = 0 after the timeout.
+    #[test]
+    fn replay_mode_sets_r_after_complete_replay_and_after_the_timeout() {
+        let restart = first_open_restart(false, PreviousStop::Unknown, CrashForwarding::Replay);
+        assert_eq!(restart, RestartState::Restarted);
+        for (replay, forwarding) in [
+            (Replay::CompletedBeforeSessions, ForwardingState::Preserved),
+            (
+                Replay::NotCompletedBeforeSessions,
+                ForwardingState::NotPreserved,
+            ),
+        ] {
+            let f = first_open_forwarding(
+                false,
+                PreviousStop::Unknown,
+                CrashForwarding::Replay,
+                StoreRead::NotIntact,
+                replay,
+            );
+            assert_eq!(f, forwarding, "{replay:?}");
+            let first = LocalRestartBits::for_open(SessionHistory::NeverEstablished, restart, f);
+            assert_eq!(
+                (first.restart(), first.forwarding()),
+                (RestartState::Restarted, forwarding),
+                "{replay:?}: the first OPEN"
+            );
+            // A reconnect within the process is not a restart (§4.2).
+            let again =
+                LocalRestartBits::for_open(SessionHistory::EstablishedSinceStart, restart, f);
+            assert_eq!(
+                (again.restart(), again.forwarding()),
+                (RestartState::NotRestarted, ForwardingState::Preserved),
+                "{replay:?}: a reconnect"
+            );
+        }
+    }
+
+    /// The invariant #531 restores, over every input: a first OPEN never says
+    /// "forwarding state preserved during the previous BGP restart" (F = 1,
+    /// RFC 4724 §3) without saying that the speaker restarted (R = 1, §4.1).
+    #[test]
+    fn a_first_open_that_claims_forwarding_state_also_claims_the_restart() {
+        let mut claims = 0;
+        for (configured, after_restart, previous, after_crash, store, replay) in every_start() {
+            let f = first_open_forwarding(after_restart, previous, after_crash, store, replay);
+            if f == ForwardingState::Preserved {
+                claims += 1;
+                assert_eq!(
+                    first_open_restart(configured, previous, after_crash),
+                    RestartState::Restarted,
+                    "F = 1 with R = 0: restarting = {configured}, after_restart = \
+                     {after_restart}, {previous:?}, {after_crash:?}, {store:?}, {replay:?}"
+                );
+            }
+        }
+        // `first_open_forwarding_after_a_crash_needs_the_setting_and_its_condition`'s
+        // 24, for each value of `restarting`.
+        assert_eq!(claims, 48);
+    }
+
+    /// Negative control: with R from `restarting` alone (before #531), each
+    /// check above fails, on the R bit.
+    #[test]
+    fn negative_control_restart_only_when_configured() {
+        use super::super::mutants::{Mutant, activate};
+        let _mutant = activate(Mutant::RestartOnlyWhenConfigured);
+        for check in [
+            a_start_counts_as_a_restart_on_the_record_the_crash_setting_or_the_override as fn(),
+            replay_mode_sets_r_after_complete_replay_and_after_the_timeout,
+            a_first_open_that_claims_forwarding_state_also_claims_the_restart,
+        ] {
+            let panic = std::panic::catch_unwind(check)
+                .expect_err("the check passed with R from `restarting` alone");
+            let message = panic.downcast_ref::<String>().map_or("", String::as_str);
+            // It fails on the R bit, not on something else.
+            assert!(message.contains("left: NotRestarted"), "{message}");
         }
     }
 

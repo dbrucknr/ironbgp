@@ -35,7 +35,18 @@
 //! at the release fails
 //! `after_a_crash_complete_replay_before_the_sessions_claims_preserved_forwarding`;
 //! the `replay_timeout` check removed fails
-//! `replay_mode_without_a_replay_timeout_is_refused_at_start`.
+//! `replay_mode_without_a_replay_timeout_is_refused_at_start`; R from
+//! `restarting` alone (before #531) fails
+//! `after_a_crash_complete_replay_before_the_sessions_claims_preserved_forwarding`,
+//! `a_release_by_the_timeout_clears_f_and_end_of_rib_waits_for_complete_replay`
+//! and `a_reconnect_within_the_process_is_not_a_restart`.
+//!
+//! The Restart State (R) bit, #531: RFC 4724 §4.1, "To re-establish the
+//! session with its peer, the Restarting Speaker MUST set the "Restart State"
+//! bit"; §4.2, it "MUST NOT be set unless the Receiving Speaker has
+//! restarted". With the setting on every start counts as a restart, and R is
+//! set on the first OPEN to each peer however the replay hold ends, and clear
+//! on a reconnection within the process (ADR-027's amendment).
 
 mod common;
 
@@ -83,6 +94,11 @@ async fn replay_and_accept(daemon: &mut Daemon, peer: &RoutePeer, prefixes: &[&s
     peer.accept(daemon).await
 }
 
+/// The R bit of the session's OPEN.
+fn restart_bit(session: &Session) -> bool {
+    session.restart_flags() & 0b1000 != 0
+}
+
 /// The first process, then a crash. The peer learns all three blocks.
 /// Returns the first OPEN's F bits.
 async fn run_then_crash(site: &Site, peer: &RoutePeer) -> Vec<bool> {
@@ -90,6 +106,16 @@ async fn run_then_crash(site: &Site, peer: &RoutePeer) -> Vec<bool> {
     let all = [KEPT[0], KEPT[1], WITHDRAWN_WHILE_DOWN];
     let mut session = replay_and_accept(&mut daemon, peer, &all).await;
     let bits = session.forwarding_state_bits();
+    // #531: with the crash setting on, in either mode, every start counts as
+    // a restart, the first included (ADR-027's amendment); off, and with no
+    // record, none does.
+    assert_eq!(
+        restart_bit(&session),
+        !site
+            .daemon_lines
+            .contains("forwarding_state_after_crash = false"),
+        "R on the first start"
+    );
     assert_eq!(session.initial_update().await, set(&all));
     daemon.kill();
     bits
@@ -118,10 +144,9 @@ async fn after_a_crash_complete_replay_before_the_sessions_claims_preserved_forw
         [true, true],
         "RFC 4724 §4.1: F after a crash, allowed via configuration"
     );
-    assert_eq!(
-        session.restart_flags() & 0b1000,
-        0,
-        "R is not the setting's"
+    assert!(
+        restart_bit(&session),
+        "RFC 4724 §4.1: the Restarting Speaker MUST set the Restart State bit (#531)"
     );
     assert_eq!(
         session.initial_update().await,
@@ -178,6 +203,10 @@ async fn a_release_by_the_timeout_clears_f_and_end_of_rib_waits_for_complete_rep
         session.forwarding_state_bits(),
         [false, false],
         "the timeout started the session before the replay was complete"
+    );
+    assert!(
+        restart_bit(&session),
+        "#531: R says the speaker restarted, whatever F says"
     );
     let mut seen = Observed::default();
     session
@@ -298,4 +327,33 @@ async fn replay_mode_removes_a_store_left_by_store_mode() {
     assert!(!site.originated_store().exists(), "the start removed it");
     let session = replay_and_accept(&mut daemon, &peer, &KEPT).await;
     assert_eq!(session.forwarding_state_bits(), [true, true]);
+}
+
+/// #531: after the crash, R and F are set on the first OPEN. The peer then
+/// ends the connection (a TCP termination, no NOTIFICATION) while the process
+/// keeps running: the reconnection is not a restart, so R is clear (RFC 4724
+/// §4.2, "MUST NOT be set unless the Receiving Speaker has restarted"), and F
+/// is set (RFC 8538 §4, nothing was lost).
+#[tokio::test]
+async fn a_reconnect_within_the_process_is_not_a_restart() {
+    let peer = RoutePeer::bind().await;
+    let site = site(&peer, "\"replay\"");
+    run_then_crash(&site, &peer).await;
+
+    let mut daemon = site.start().await;
+    let mut session = replay_and_accept(&mut daemon, &peer, &KEPT).await;
+    assert_eq!(
+        (restart_bit(&session), session.forwarding_state_bits()),
+        (true, vec![true, true]),
+        "the first OPEN after the crash: R and F"
+    );
+    assert_eq!(session.initial_update().await, set(&KEPT));
+    session.close_without_notification().await;
+
+    let session = peer.accept(&daemon).await;
+    assert_eq!(
+        (restart_bit(&session), session.forwarding_state_bits()),
+        (false, vec![true, true]),
+        "a reconnection within the process: R clear, F set"
+    );
 }

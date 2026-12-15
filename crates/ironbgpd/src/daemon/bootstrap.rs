@@ -555,6 +555,17 @@ where
     let local_as = cfg.daemon.local_as;
     let local_bgp_id = cfg.daemon.bgp_id;
     let hold_time = cfg.daemon.hold_time;
+    if cfg.daemon.graceful_restart_time > 0
+        && SpawnConfig::first_open_restart(&cfg) == super::gr_local::RestartState::Restarted
+    {
+        tracing::info!(
+            restarting = cfg.daemon.restarting,
+            previous_stop = ?cfg.previous_stop,
+            forwarding_state_after_crash = %cfg.daemon.forwarding_state_after_crash,
+            "this start counts as a restart: the first OPEN to each peer sets the Restart \
+             State bit (RFC 4724 §4.1)"
+        );
+    }
     let needs = requirements(&cfg);
     health.require(needs);
     let mut supervisor = Supervisor::new(health.clone());
@@ -744,9 +755,8 @@ where
                 local_bgp_id,
                 hold_time,
                 graceful_restart_time: cfg.daemon.graceful_restart_time,
-                configured_restarting: cfg.daemon.restarting,
+                first_open_restart: SpawnConfig::first_open_restart(&cfg),
                 confederation_id: cfg.daemon.confederation_id,
-                startup_instant: daemon_start, // R-bit expires after graceful_restart_time secs
                 first_open_forwarding: SpawnConfig::first_open_forwarding(&cfg),
                 md5_enforcement: cfg.daemon.tcp_md5_enforcement.into(),
                 close_drains,
@@ -1317,9 +1327,8 @@ where
         local_bgp_id,
         hold_time: cfg.daemon.hold_time,
         graceful_restart_time: cfg.daemon.graceful_restart_time,
-        configured_restarting: cfg.daemon.restarting,
+        first_open_restart: SpawnConfig::first_open_restart(cfg),
         confederation_id: cfg.daemon.confederation_id,
-        startup_instant: std::time::Instant::now(),
         first_open_forwarding: SpawnConfig::first_open_forwarding(cfg),
         md5_enforcement,
     };

@@ -364,15 +364,22 @@ pub struct DaemonConfig {
     /// ```
     #[serde(default)]
     pub graceful_restart_time: u16,
-    /// RFC 4724 §3: set the Restart State (R) bit in OPEN messages to signal
-    /// that this daemon is the restarting speaker.
+    /// RFC 4724 §3: count every start as a restart, so that the Restart State
+    /// (R) bit is set: peers then do not wait for our End-of-RIB before
+    /// advertising to us.
     ///
-    /// Set this to `true` when restarting ironbgpd during an active BGP
-    /// session (e.g., during a planned upgrade or after a crash): peers then do
-    /// not wait for our End-of-RIB before advertising to us. The bit is sent for
-    /// `graceful_restart_time` seconds from startup, and not to a peer this
-    /// process has already had a session with. It does not affect the Forwarding
-    /// State bit. Leave `false` (the default) on normal first-time startup.
+    /// RFC 4724 §4.1: "To re-establish the session with its peer, the
+    /// Restarting Speaker MUST set the "Restart State" bit". The daemon sets R
+    /// by itself after a restart it can tell (#531): after a planned restart
+    /// the previous process recorded, and after every start while
+    /// `forwarding_state_after_crash` is on. This setting is the override for
+    /// the rest, chiefly a crash with neither setting on, which the daemon
+    /// cannot tell from a first start. With it on, a first start sets R too.
+    ///
+    /// R is set on the first OPEN to each peer, until this process has had an
+    /// Established session with that peer, however long that takes; after it,
+    /// R is clear (RFC 4724 §4.2). It does not affect the Forwarding State
+    /// bit.
     ///
     /// Ignored when `graceful_restart_time = 0`.
     ///

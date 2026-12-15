@@ -141,7 +141,7 @@ remote_as = 65001
 | `fib_metric` | `u32` | `20` | Metric of installed BGP routes |
 | `fib_install` | `bool` | `true` | Whether routes are installed into the kernel (Linux). `false` needs no journal, and cannot be combined with `fib_required = true` |
 | `fib_journal` | path | `<config file>.fib-journal` | Record of the kernel routes this daemon added. Must be writable and used by one daemon only. See [Routes the daemon did not add](#routes-the-daemon-did-not-add) |
-| `restarting` | `bool` | `false` | Set to `true` when restarting ironbgpd to set the RFC 4724 Restart State (R) bit, so peers do not wait for our End-of-RIB before advertising to us. It does not affect the Forwarding State bit. Remove after restart. Ignored when `graceful_restart_time = 0` |
+| `restarting` | `bool` | `false` | Counts every start as a restart, setting the RFC 4724 Restart State (R) bit on the first OPEN to each peer, so peers do not wait for our End-of-RIB before advertising to us. The daemon already sets R after a planned restart it recorded and whenever `forwarding_state_after_crash` is on (#531); this is the override for a restart it cannot tell, such as a crash with neither setting. It does not affect the Forwarding State bit. Ignored when `graceful_restart_time = 0` |
 | `shutdown_deadline` | `u16` | `5` | Seconds, 1 to 300, that stopping on SIGINT or SIGTERM may take in all. Sessions get half of it to write their NOTIFICATIONs; peers then get until 250 ms before the end to read them and end their side, while the kernel routes are handled. Raise it for a peer that is slow to read a Cease (a router busy with a large table), and keep the service manager's stop timeout above it. The default is below the ten seconds a container runtime waits. See [Stopping ironbgpd](#stopping-ironbgpd) |
 | `shutdown_mode` | `"withdraw"` \| `"retain"` | `"withdraw"` | What happens to the routes the daemon installed in the kernel when it stops: removed, or left. Also what a Graceful Restart peer is told, and so whether it keeps our routes. See [Stopping ironbgpd](#stopping-ironbgpd) |
 | `shutdown_message` | string | — | The reason sent to every peer without a `shutdown_message` of its own, at most 128 bytes, no control characters (RFC 9003 §2, §6). Omitted: none is sent |
@@ -1983,8 +1983,10 @@ not under it at all.
 ### What ironbgpd asks of its peers
 
 `graceful_restart_time` tells peers how long to hold your routes if the session is lost.
-`restarting = true` additionally sets the Restart State (R) bit after a restart (remove it
-afterwards):
+The Restart State (R) bit says that ironbgpd has restarted (RFC 4724 §4.1). It is set on the
+first OPEN to each peer after a restart ironbgpd can tell: a planned restart the previous
+process recorded, or any start while `forwarding_state_after_crash` is on. `restarting = true`
+counts every start as a restart, for the rest (remove it afterwards):
 
 ```toml
 [daemon]
@@ -2005,7 +2007,7 @@ already had an Established session with the peer:
 
 | OPEN sent to a peer | R bit | F bit | The peer, on re-establishment |
 |---|---|---|---|
-| before any session with it since ironbgpd started | set if `restarting`, within `graceful_restart_time` of startup | clear | removes at once whatever it retained for us (RFC 4724 §4.2; GoBGP 4.5.0 waits for our End-of-RIB) |
+| before any session with it since ironbgpd started | set if this start counts as a restart (above), however long the session takes | clear, unless `forwarding_state_after_restart` or `forwarding_state_after_crash` allows it | removes at once whatever it retained for us (RFC 4724 §4.2; GoBGP 4.5.0 waits for our End-of-RIB) |
 | after one (a reconnect, or `RemovePeer` then `AddPeer`) | clear | set | keeps the retained routes until our End-of-RIB |
 
 An attempt that fails before reaching Established changes nothing.

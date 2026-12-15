@@ -107,9 +107,14 @@ any session exists.
 Graceful Restart has to be on (`graceful_restart_time > 0`) for either bit to
 mean anything; with 0 ironbgpd lists no family and the router keeps nothing.
 
-**R** ("I have restarted, don't wait for my End-of-RIB") is set only with
-`restarting = true`, for `graceful_restart_time` seconds after startup, toward
-a peer this process has not yet had a session with.
+**R** ("I have restarted, don't wait for my End-of-RIB") is set on the first
+OPEN to each peer when this start counts as a restart, until this process has
+had an Established session with that peer (`fn first_open_restart`): after a
+planned restart the previous process recorded, after any start while
+`forwarding_state_after_crash` is on (in either mode, however the replay hold
+ends), and with `restarting = true`. Otherwise, as on a first start, it is
+clear (RFC 4724 §4.1 and §4.2, #531). Every first OPEN with F = 1 therefore has
+R = 1.
 
 **F** ("my forwarding state was preserved") on the first OPEN to each peer
 (`fn first_open_forwarding`,

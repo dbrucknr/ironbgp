@@ -27,6 +27,13 @@
 //   `negative_control_*_claim_without_setting`.
 // - `Mutant::EndOfRibAtTimeout` (the timeout lets End-of-RIB go):
 //   `negative_control_*_end_of_rib_at_timeout`.
+// - `Mutant::RestartOnlyWhenConfigured` (R from `restarting` alone, before
+//   #531): `negative_control_restart_only_when_configured`.
+//
+// The Restart State (R) bit of the same first OPENs (#531): RFC 4724 §4.1,
+// "To re-establish the session with its peer, the Restarting Speaker MUST set
+// the "Restart State" bit". With the setting on, every start counts as a
+// restart (ADR-027's amendment), however the replay hold ends.
 
 use std::{
     collections::HashMap,
@@ -67,6 +74,14 @@ fn forwarding_bits(caps: &[Capability]) -> Vec<bool> {
             _ => None,
         })
         .unwrap_or_default()
+}
+
+/// The R bit of a capability set; `None` without Graceful Restart.
+fn restart_bit(caps: &[Capability]) -> Option<bool> {
+    caps.iter().find_map(|c| match c {
+        Capability::GracefulRestart { restart_flags, .. } => Some(restart_flags & 0x08 != 0),
+        _ => None,
+    })
 }
 
 /// What one spawned session has been given, in order.
@@ -211,10 +226,9 @@ impl Daemon {
                 local_bgp_id: cfg.daemon.bgp_id,
                 hold_time: 90,
                 graceful_restart_time: cfg.daemon.graceful_restart_time,
-                configured_restarting: false,
+                first_open_restart: SpawnConfig::first_open_restart(&cfg),
                 first_open_forwarding: SpawnConfig::first_open_forwarding(&cfg),
                 confederation_id: None,
-                startup_instant: std::time::Instant::now(),
                 md5_enforcement: cfg.daemon.tcp_md5_enforcement.into(),
             },
             None,
@@ -263,6 +277,16 @@ impl Daemon {
             .expect("no session was spawned for the peer");
         told.take_sent();
         told.first_open.as_deref().map(forwarding_bits)
+    }
+
+    /// The R bit of `address`'s first OPEN: `None` if it has not started.
+    fn first_open_restart(&self, address: &str) -> Option<bool> {
+        let mut sessions = self.sessions.lock().unwrap();
+        let told = sessions
+            .get_mut(&ip(address))
+            .expect("no session was spawned for the peer");
+        told.take_sent();
+        told.first_open.as_deref().and_then(restart_bit)
     }
 
     /// The F bits of `address`'s first OPEN, once it has started: for a start
@@ -543,4 +567,58 @@ async fn negative_control_capabilities_queued_after_the_release() {
         )
         .await;
     }
+}
+
+/// #531: with `forwarding_state_after_crash = "replay"` and `restarting =
+/// false` (the pilot's settings), every first OPEN sets R, whether
+/// `CompleteReplay` or the timeout released the hold, a peer added later
+/// included. RFC 4724 §4.1: the Restarting Speaker "MUST set the "Restart
+/// State" bit" to re-establish the session; R says the speaker restarted,
+/// not that its forwarding state was preserved, so the timeout's F = 0 leaves
+/// it set. With the setting off and no record, the start does not count as a
+/// restart, and R is clear. Fails before #531, where R was `restarting` alone.
+async fn the_restart_bit_follows_the_crash_setting_not_the_replay() {
+    let daemon = Daemon::start("\"replay\"", 60, &[A]).await;
+    assert_eq!(daemon.complete_replay().await, ReplayOutcome::Released);
+    assert_eq!(daemon.first_open(A).as_deref(), CLAIMED);
+    assert_eq!(
+        daemon.first_open_restart(A),
+        Some(true),
+        "replay mode, CompleteReplay: R"
+    );
+    daemon.add_peer(B).await;
+    daemon.started(B).await;
+    assert_eq!(daemon.first_open_restart(B), Some(true), "added after: R");
+
+    let daemon = Daemon::start("\"replay\"", 30, &[A]).await;
+    tokio::time::sleep(Duration::from_secs(31)).await;
+    assert_eq!(daemon.started(A).await, [false, false]);
+    assert_eq!(
+        daemon.first_open_restart(A),
+        Some(true),
+        "replay mode, the timeout: R with F = 0"
+    );
+
+    let daemon = Daemon::start("false", 60, &[A]).await;
+    assert_eq!(daemon.complete_replay().await, ReplayOutcome::Released);
+    assert_eq!(
+        daemon.first_open_restart(A),
+        Some(false),
+        "no setting, no record: R"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn with_the_setting_every_first_open_sets_r() {
+    the_restart_bit_follows_the_crash_setting_not_the_replay().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn negative_control_restart_only_when_configured() {
+    let _mutant = activate(Mutant::RestartOnlyWhenConfigured);
+    fails_at(
+        the_restart_bit_follows_the_crash_setting_not_the_replay(),
+        "replay mode, CompleteReplay: R",
+    )
+    .await;
 }
