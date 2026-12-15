@@ -719,6 +719,8 @@ fn run_adj_ribs<A: IpAddress>(universe: Universe, ops: &[AdjOp]) -> Result<(), T
                         prop_assert_eq!(old.as_ref().map(lp_of), previous);
                     }
                     InsertOutcome::Filtered(_) => prop_assert!(false, "eBGP is never filtered"),
+                    // Only after `sent`, which this test never calls.
+                    InsertOutcome::Held(_) => prop_assert!(false, "nothing was sent"),
                 }
             }
             AdjOp::Withdraw(spelling) => {

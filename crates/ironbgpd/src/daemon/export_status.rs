@@ -49,7 +49,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use ironbgp_rib::{AdjRibOut, LocRib, PeerId, oracle::NextHopOracle};
+use ironbgp_rib::{AdjRibOut, LocRib, Owed, PeerId, oracle::NextHopOracle};
 use ironbgp_types::{IpAddress, NextHop, Nlri, PeerType};
 
 use super::DaemonState;
@@ -485,8 +485,17 @@ fn status<A: IpAddress>(
         queued(&mut out, proto::ExportQueue::Mrai, true);
         return out;
     }
-    if (view.buffered)(&nlri) {
-        queued(&mut out, proto::ExportQueue::Coalescing, held.is_some());
+    // What the pump would build for the prefix if it is pending: nothing for
+    // one the peer already holds as the Adj-RIB-Out does, or for one it was
+    // never sent and is not to hold (`AdjRibOut::owed`).
+    let owed = adj.owed(&nlri);
+    let owes = !matches!(owed, Owed::Nothing);
+    if (view.buffered)(&nlri) && owes {
+        queued(
+            &mut out,
+            proto::ExportQueue::Coalescing,
+            matches!(owed, Owed::Announce(_)),
+        );
         return out;
     }
     // The first pass that will visit the prefix and owe the peer an UPDATE
@@ -501,10 +510,11 @@ fn status<A: IpAddress>(
     });
     match (queue.pending_entry(&nlri), revisit) {
         // The pump builds the UPDATE from the Adj-RIB-Out when it sends: the
-        // route it holds, else a withdrawal if the peer may hold one, else
-        // nothing (`pump_family`). A pass that will visit the prefix after
-        // makes it what the verdict says: that is what the peer ends with.
-        (Some((work, entry)), _) if held.is_some() || entry.was_advertised || revisit.is_some() => {
+        // route it holds, unless the peer holds it already; else a
+        // withdrawal if the peer holds a route; else nothing (`pump_family`,
+        // `AdjRibOut::owed`). A pass that will visit the prefix after makes
+        // it what the verdict says: that is what the peer ends with.
+        (Some((work, _)), _) if owes || revisit.is_some() => {
             let stage = match work {
                 Work::Walk => proto::ExportQueue::Walked,
                 Work::Later => proto::ExportQueue::Changes,
@@ -512,7 +522,7 @@ fn status<A: IpAddress>(
             let announce = if revisit.is_some() {
                 send
             } else {
-                held.is_some()
+                matches!(owed, Owed::Announce(_))
             };
             queued(&mut out, stage, announce);
             if let Some(Revisit::Walk(mode) | Revisit::FollowUp(mode)) = revisit {
