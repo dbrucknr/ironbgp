@@ -349,12 +349,17 @@ pub(crate) enum Mutant {
     MarkerDirectoryNotFlushed,
 
     // validation/daemon.rs
-    /// Validation lets `graceful_restart_time > 0` through without
-    /// `restart_marker`.
-    RestartMarkerNotRequired,
     /// Validation lets `forwarding_state_after_crash` through without
     /// `replay_timeout > 0`.
     ReplayTimeoutUnchecked,
+    /// Validation lets `graceful_restart_time > 0` through without
+    /// `restart_marker`.
+    RestartMarkerNotRequired,
+
+    // validation/host.rs
+    /// The restart marker is not compared with the other files the daemon
+    /// uses, so a marker shared with one of them is accepted.
+    MarkerCollisionUnchecked,
 }
 
 thread_local! {

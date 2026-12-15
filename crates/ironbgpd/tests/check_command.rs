@@ -615,3 +615,32 @@ fn graceful_restart_needs_a_restart_marker_and_check_warns_about_its_directory()
         );
     }
 }
+
+/// Codex review on #600: a restart marker at the planned-restart record's
+/// path would be removed by every start right after it is read. `check` and a
+/// start refuse it the same way, naming the other file.
+#[test]
+fn a_restart_marker_shared_with_the_planned_restart_record_is_refused_by_both() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = dir.path().join("state");
+    let site = Site::new(&format!(
+        "{BASE}{}graceful_restart_time = 120\nrestart_marker = \"{p}\"\n\
+         planned_restart_record = \"{p}\"\n{}",
+        ports(),
+        peer("192.0.2.1", 65002, ""),
+        p = shared.display()
+    ));
+    let checked = site.check();
+    assert_eq!(checked.status.code(), Some(1), "{}", stderr(&checked));
+    let text = stderr(&checked);
+    assert!(
+        text.contains("restart marker") && text.contains("is also the planned-restart record ("),
+        "{text}"
+    );
+    let started = site
+        .start(Duration::from_secs(30))
+        .expect("a refused start must exit, not run");
+    assert_eq!(started.status.code(), Some(1));
+    assert_eq!(stderr(&started), text, "check and start disagree");
+    assert!(!shared.exists(), "a refused start created nothing");
+}

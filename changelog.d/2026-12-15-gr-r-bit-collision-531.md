@@ -37,7 +37,11 @@ controls `RestartOnlyWhenConfigured`, `RestartWithoutMarker`,
 `RestartWhenDetectionUnavailable`, `MarkerDirectoryNotFlushed`,
 `RestartMarkerNotRequired`; `validation::tests::graceful_restart_without_a_restart_marker_is_refused`,
 `validation::host::tests::a_restart_marker_directory_that_cannot_be_written_is_a_warning`,
-`tests/check_command.rs`.
+`tests/check_command.rs`. A `restart_marker` that is also another file the
+daemon uses (the planned-restart record, the originated-route store, the
+configuration file, the sidecar, the FIB journal or a temporary file of
+one) is refused, compared resolved; negative control
+`MarkerCollisionUnchecked`.
 
 **The collision override.** RFC 4724 §5 replaces an Established session with
 a new connection from the same peer only "if the Graceful Restart Capability

@@ -165,6 +165,7 @@ pub(crate) fn prepare(path: &Path, host: &dyn Host) -> Result<Prepared, Refused>
                 .map(Replaced::planned_restart_record),
             forwarding_state_after_restart: cfg.daemon.forwarding_state_after_restart,
             restart_marker: cfg.restart_marker.as_deref(),
+            originated_store: cfg.originated_store.path.as_deref(),
         },
         host,
         &mut report,

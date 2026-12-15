@@ -410,7 +410,11 @@ pub struct DaemonConfig {
     /// refuses such a configuration without it. There is no default. With
     /// `graceful_restart_time = 0` the capability never carries the R bit,
     /// and the setting is optional. `ironbgpd check` warns if the directory
-    /// is missing or not writable.
+    /// is missing or not writable. It must be a file of its own: a path that
+    /// is also the configuration file, the sidecar, the FIB journal, the
+    /// planned-restart record, the originated-route store, or one of their
+    /// temporary files (compared resolved, through symlinked directories) is
+    /// refused.
     ///
     /// The marker says that a BGP instance of this speaker has run before:
     /// the first start creates it (written, then the file and its directory

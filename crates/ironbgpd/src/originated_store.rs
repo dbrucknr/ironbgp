@@ -138,7 +138,7 @@ pub(crate) fn beside_config(config: &Path) -> PathBuf {
 }
 
 /// Where a compaction writes the new file before renaming it over `path`.
-fn compacting_path(path: &Path) -> PathBuf {
+pub(crate) fn compacting_path(path: &Path) -> PathBuf {
     let mut temp = std::ffi::OsString::from(path);
     temp.push(".compacting");
     temp.into()

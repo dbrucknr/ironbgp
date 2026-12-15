@@ -109,6 +109,9 @@ pub(crate) struct Paths<'a> {
     pub(crate) forwarding_state_after_restart: bool,
     /// The restart marker (#531), if configured.
     pub(crate) restart_marker: Option<&'a Path>,
+    /// The originated-route store (ADR-073): every start reads it, or
+    /// removes it with the setting off, whatever the setting.
+    pub(crate) originated_store: Option<&'a Path>,
 }
 
 /// A file the daemon reads and then replaces: it writes the new contents to
@@ -201,7 +204,7 @@ pub(crate) fn check_paths(paths: &Paths<'_>, host: &dyn Host, report: &mut Repor
     }
 
     if let Some(marker) = paths.restart_marker {
-        check_restart_marker(marker, host, report);
+        check_restart_marker(paths, marker, host, report);
     }
 
     let at = subject("the sidecar", paths.sidecar.path);
@@ -327,8 +330,71 @@ fn check_planned_restart_record(
 /// clear, `restart_detection_unavailable`), as ADR-027's amendment decides.
 /// Writability is judged from the permission bits as seen by whoever runs
 /// the check, and the service may run as another user.
-fn check_restart_marker(marker: &Path, host: &dyn Host, report: &mut Report) {
+///
+/// The marker must not be any other file the daemon reads, writes or removes
+/// (Codex review on #600): the planned-restart record, for one, is removed by
+/// every start right after the marker is read or created, so a shared path
+/// would consume the marker and make the next start a first start with
+/// detection reported available. Paths are compared resolved
+/// ([`Host::resolve`]: absolute, `..` and symlinked directories followed).
+fn check_restart_marker(paths: &Paths<'_>, marker: &Path, host: &dyn Host, report: &mut Report) {
     let at = subject("the restart marker", marker);
+    let mut others: Vec<(&str, PathBuf)> = vec![
+        ("the configuration file", paths.config_file.to_owned()),
+        ("the sidecar", paths.sidecar.path.to_owned()),
+        (
+            "the sidecar's temporary file",
+            paths.sidecar.temporary.clone(),
+        ),
+    ];
+    if let Some(journal) = &paths.fib_journal {
+        others.push(("the FIB journal", journal.path.to_owned()));
+        others.push((
+            "the FIB journal's temporary file",
+            journal.temporary.clone(),
+        ));
+    }
+    if let Some(record) = &paths.planned_restart_record {
+        others.push(("the planned-restart record", record.path.to_owned()));
+        others.push((
+            "the planned-restart record's temporary file",
+            record.temporary.clone(),
+        ));
+    }
+    if let Some(store) = paths.originated_store {
+        others.push(("the originated-route store", store.to_owned()));
+        others.push((
+            "the originated-route store's compaction file",
+            crate::originated_store::compacting_path(store),
+        ));
+        others.push((
+            "the originated-route store's damaged copy",
+            crate::originated_store::corrupt_path(store),
+        ));
+    }
+    #[cfg(test)]
+    if crate::daemon::mutants::active(crate::daemon::mutants::Mutant::MarkerCollisionUnchecked) {
+        others.clear();
+    }
+    let resolved = host.resolve(marker);
+    let mut collides = false;
+    for (what, other) in &others {
+        if resolved == host.resolve(other) {
+            collides = true;
+            report.error(
+                at.clone(),
+                format!(
+                    "is also {what} ({}): the marker must be a file of its own, never removed \
+                     or rewritten, or a restart can be taken for a first start. Set [daemon] \
+                     restart_marker to a path no other setting uses",
+                    other.display()
+                ),
+            );
+        }
+    }
+    if collides {
+        return;
+    }
     let dir = parent_of(marker);
     let problem = match host.state(&dir) {
         PathState::Directory { writable: true } => None,
@@ -462,6 +528,7 @@ mod tests {
                 planned_restart_record: None,
                 forwarding_state_after_restart: false,
                 restart_marker: None,
+                originated_store: None,
             },
             fake,
             &mut report,
@@ -597,6 +664,7 @@ mod tests {
                 planned_restart_record: Some(Replaced::planned_restart_record(Path::new(record))),
                 forwarding_state_after_restart: setting,
                 restart_marker: None,
+                originated_store: None,
             },
             host,
             &mut report,
@@ -832,6 +900,7 @@ mod tests {
                     planned_restart_record: None,
                     forwarding_state_after_restart: false,
                     restart_marker: None,
+                    originated_store: None,
                 },
                 &OsHost,
                 &mut report,
@@ -902,6 +971,7 @@ mod tests {
                 planned_restart_record: None,
                 forwarding_state_after_restart: false,
                 restart_marker: Some(Path::new(marker)),
+                originated_store: None,
             },
             fake,
             &mut report,
@@ -944,6 +1014,131 @@ mod tests {
                     && warnings[0].contains("the service user may differ"),
                 "{why}: {}",
                 warnings[0]
+            );
+        }
+    }
+
+    fn run_with_everything(fake: &dyn Host, marker: &Path) -> Report {
+        let mut report = Report::default();
+        check_paths(
+            &Paths {
+                config_file: Path::new("/etc/ironbgp/config.toml"),
+                sidecar: Replaced::sidecar(Path::new("/etc/ironbgp/dynamic_peers.toml")),
+                fib_journal: Some(Replaced::fib_journal(Path::new(JOURNAL))),
+                planned_restart_record: Some(Replaced::planned_restart_record(Path::new(
+                    "/var/lib/ironbgp/planned-restart",
+                ))),
+                forwarding_state_after_restart: false,
+                restart_marker: Some(marker),
+                originated_store: Some(Path::new("/var/lib/ironbgp/originated")),
+            },
+            fake,
+            &mut report,
+        );
+        report
+    }
+
+    /// Codex review on #600: the marker must be no other file the daemon
+    /// reads, writes or removes. Every start removes the planned-restart
+    /// record right after reading the marker, and the originated-route store
+    /// is replaced or removed, so a shared path would consume the marker.
+    /// One error per collision, naming the other file; a path of its own is
+    /// fine.
+    #[test]
+    fn a_restart_marker_shared_with_another_file_is_refused() {
+        let fake = base().with("/var/lib/ironbgp", DIR_OK);
+        let ok = run_with_everything(&fake, Path::new("/var/lib/ironbgp/restart-marker"));
+        assert!(ok.is_valid(), "{ok}");
+        for (path, what) in [
+            ("/etc/ironbgp/config.toml", "the configuration file"),
+            ("/etc/ironbgp/dynamic_peers.toml", "the sidecar ("),
+            (
+                "/etc/ironbgp/dynamic_peers.tmp",
+                "the sidecar's temporary file",
+            ),
+            (JOURNAL, "the FIB journal ("),
+            (
+                "/var/lib/ironbgp/journal.new",
+                "the FIB journal's temporary file",
+            ),
+            (
+                "/var/lib/ironbgp/planned-restart",
+                "the planned-restart record (",
+            ),
+            (
+                "/var/lib/ironbgp/planned-restart.tmp",
+                "the planned-restart record's temporary file",
+            ),
+            (
+                "/var/lib/ironbgp/originated",
+                "the originated-route store (",
+            ),
+            (
+                "/var/lib/ironbgp/originated.compacting",
+                "the originated-route store's compaction file",
+            ),
+            (
+                "/var/lib/ironbgp/originated.corrupt",
+                "the originated-route store's damaged copy",
+            ),
+        ] {
+            let report = run_with_everything(&fake, Path::new(path));
+            let errors: Vec<String> = report.errors().map(ToString::to_string).collect();
+            assert_eq!(errors.len(), 1, "{path}: {report}");
+            assert!(
+                errors[0].contains("restart marker")
+                    && errors[0].contains(&format!("is also {what}")),
+                "{path}: {}",
+                errors[0]
+            );
+        }
+    }
+
+    /// The same file through a symlinked directory, on the real filesystem.
+    #[cfg(unix)]
+    #[test]
+    fn a_restart_marker_shared_through_a_symlinked_directory_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("state");
+        fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let record = real.join("planned-restart");
+        let mut report = Report::default();
+        check_paths(
+            &Paths {
+                config_file: &dir.path().join("config.toml"),
+                sidecar: Replaced::sidecar(&dir.path().join("dynamic_peers.toml")),
+                fib_journal: None,
+                planned_restart_record: Some(Replaced::planned_restart_record(&record)),
+                forwarding_state_after_restart: false,
+                restart_marker: Some(&link.join("planned-restart")),
+                originated_store: None,
+            },
+            &OsHost,
+            &mut report,
+        );
+        assert!(
+            report.errors().any(|e| e
+                .to_string()
+                .contains("is also the planned-restart record (")),
+            "{report}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn negative_control_marker_collision_unchecked() {
+        let _mutant = crate::daemon::mutants::activate(
+            crate::daemon::mutants::Mutant::MarkerCollisionUnchecked,
+        );
+        for check in [
+            a_restart_marker_shared_with_another_file_is_refused as fn(),
+            a_restart_marker_shared_through_a_symlinked_directory_is_refused,
+        ] {
+            assert!(
+                std::panic::catch_unwind(check).is_err(),
+                "the check must catch it"
             );
         }
     }
