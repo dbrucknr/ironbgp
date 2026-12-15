@@ -218,23 +218,30 @@ fn params(p: &Net, a: &Attrs) -> OriginateRouteParams {
     }
 }
 
-/// When the driver drops a call it is watching: once the daemon's
-/// originated table has moved from `base` routes at all (`Moved`, a cut
-/// mid-batch), or once it holds exactly `n` (`At`, a cut after the whole
-/// batch is applied and before the answer is read).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// When the driver drops a call it is watching: once the route the daemon
+/// lists first has changed from `Moved`'s (a cut mid-batch), or once it
+/// holds exactly `At` routes (a cut after the whole batch is applied and
+/// before the answer is read).
+///
+/// `Moved` reads a page of one route, not the whole table: listing 25,000
+/// routes took longer than the daemon took to apply a whole batch of that
+/// size, so the cut never landed mid-batch (2026-12-15). It needs a batch
+/// that changes the first listed route early on: an announcement into an
+/// empty table, or a withdrawal of the whole table in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CutAt {
-    Moved(usize),
+    Moved(Option<String>),
     At(usize),
 }
 
-impl CutAt {
-    fn reached(self, held: usize) -> bool {
-        match self {
-            CutAt::Moved(base) => held != base,
-            CutAt::At(n) => held == n,
-        }
-    }
+/// The prefix the daemon lists first, if any.
+async fn first_listed(c: &mut IronbgpClient) -> Result<Option<String>, String> {
+    let one = std::num::NonZeroU32::new(1).expect("1 is not 0");
+    Ok(rpc(c.originated_routes_page(one, None))
+        .await?
+        .routes
+        .first()
+        .map(|r| r.prefix.to_string()))
 }
 
 /// What a disconnect mid-batch did: whether the call finished anyway, and
@@ -527,15 +534,23 @@ impl Driver {
             // as soon as the daemon has applied part of the batch: the
             // disconnect then lands mid-batch by observation, not by a
             // guessed delay.
-            Some(at) => {
+            Some(ref at) => {
                 let mut watcher =
                     IronbgpClient::connect(self.url.as_str()).map_err(|e| e.to_string())?;
                 let moved = async {
                     loop {
-                        match rpc(watcher.list_originated_routes()).await {
-                            Ok(r) if at.reached(r.len()) => return,
-                            _ => tokio::time::sleep(Duration::from_millis(1)).await,
+                        let now_at = match &at {
+                            CutAt::Moved(first) => {
+                                first_listed(&mut watcher).await.is_ok_and(|f| f != *first)
+                            }
+                            CutAt::At(n) => rpc(watcher.list_originated_routes())
+                                .await
+                                .is_ok_and(|r| r.len() == *n),
+                        };
+                        if now_at {
+                            return;
                         }
+                        tokio::time::sleep(Duration::from_millis(1)).await;
                     }
                 };
                 // The cut first when both are ready: a cut after the whole
@@ -558,7 +573,7 @@ impl Driver {
             routes: n,
             t,
             seconds: now() - t,
-            error: match (&result, cut) {
+            error: match (&result, &cut) {
                 (Err(e), _) => Some(e.clone()),
                 (Ok(false), Some(_)) => {
                     Some("cancelled by the driver once the table moved".to_owned())
@@ -607,7 +622,7 @@ impl Driver {
             .await
             .map(|r| r.len())?;
         let at = if !after {
-            CutAt::Moved(before)
+            CutAt::Moved(first_listed(&mut self.client).await?)
         } else if matches!(reqs.first(), Some(Req::Announce(..))) {
             CutAt::At(before + reqs.len())
         } else {
@@ -780,10 +795,6 @@ mod tests {
 
     #[test]
     fn a_cut_after_the_batch_waits_for_all_of_it() {
-        assert!(!CutAt::At(100).reached(99));
-        assert!(CutAt::At(100).reached(100));
-        assert!(CutAt::Moved(5).reached(6));
-        assert!(!CutAt::Moved(5).reached(5));
         let c = Cut {
             finished: false,
             before: 10,

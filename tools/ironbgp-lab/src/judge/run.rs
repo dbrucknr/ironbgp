@@ -719,8 +719,8 @@ async fn capture_view(lab: &Lab, dir: &mut RunDir) -> Result<wire::Capture, Stri
         }
     }
     let mount = format!("{}:/c:ro", dest.display());
-    // Segments the capture missed: tshark marks the gap.
-    let lost = run_ok(
+    // Bytes of the session the capture missed (`wire::uncaptured`).
+    let tcp = run_ok(
         "docker",
         &[
             "run",
@@ -734,19 +734,33 @@ async fn capture_view(lab: &Lab, dir: &mut RunDir) -> Result<wire::Capture, Stri
             "-r",
             "/c/session.pcap",
             "-Y",
-            "tcp.analysis.lost_segment || tcp.analysis.ack_lost_segment",
+            "tcp",
             "-T",
             "fields",
             "-e",
-            "frame.number",
+            "tcp.stream",
+            "-e",
+            "ip.src",
+            "-e",
+            "tcp.seq",
+            "-e",
+            "tcp.len",
+            "-e",
+            "tcp.ack",
+            "-e",
+            "tcp.flags.ack",
+            "-e",
+            "tcp.flags.fin",
         ],
         Duration::from_secs(1800),
     )
     .await?;
-    let lost = lost.stdout.lines().filter(|l| !l.trim().is_empty()).count();
+    let gaps = wire::uncaptured(&tcp.stdout)?;
+    let lost = gaps.len();
     if lost > 0 {
         problems.push(format!(
-            "tshark: {lost} frame(s) after a segment the capture missed"
+            "the capture missed {lost} range(s) of the session's bytes: {}",
+            gaps.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
         ));
     }
     let json_path = dest.join("tshark.json");
