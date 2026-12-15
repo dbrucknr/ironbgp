@@ -307,7 +307,7 @@ async fn judge_controls(a: &JudgeArgs, mutant_image: &str, scenario: &str) -> Ex
             "judge.latency.ipv4",
             "judge.latency.ipv6",
         ];
-        let cases: Vec<(&str, Option<Mutant>, Scenario, &[&str])> = vec![
+        let mut cases: Vec<(&str, Option<Mutant>, Scenario, &[&str])> = vec![
             ("baseline", None, s, &[]),
             ("drop", Some(Mutant::Drop(3)), s, &[]),
             ("community", Some(Mutant::Community(3)), s, &[]),
@@ -329,7 +329,42 @@ async fn judge_controls(a: &JudgeArgs, mutant_image: &str, scenario: &str) -> Ex
                 Scenario::PolicyReject,
                 ended,
             ),
+            // The new controller resends its whole table: a daemon that
+            // turned that into UPDATEs would look like this.
+            (
+                "reconcile-resent",
+                Some(Mutant::DuplicateUpdates(2)),
+                Scenario::ControllerRestart,
+                &[],
+            ),
         ];
+        if a.router == ironbgp_lab::judge::router::Kind::Frr {
+            // The partition cases cut a veth link, which only the FRR lab
+            // has. The short cut's own run must pass; a cut that never
+            // happened must fail `judge.partition`; one longer than the hold
+            // time must fail `judge.sessions`, which is what shows the short
+            // one kept its session.
+            cases.extend([
+                (
+                    "partition-short-baseline",
+                    None,
+                    Scenario::PartitionShort,
+                    &[][..],
+                ),
+                (
+                    "partition-noop",
+                    Some(Mutant::PartitionNoop(1)),
+                    Scenario::PartitionShort,
+                    &[],
+                ),
+                (
+                    "partition-overrun",
+                    Some(Mutant::PartitionOverrun(1)),
+                    Scenario::PartitionShort,
+                    &[],
+                ),
+            ]);
+        }
         let mut table = Vec::new();
         let mut ok = true;
         for (name, m, s, must_pass) in cases {

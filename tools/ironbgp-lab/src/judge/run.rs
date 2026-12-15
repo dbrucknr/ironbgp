@@ -238,7 +238,7 @@ pub async fn one(opts: &Opts, tag: &str) -> Result<(Report, PathBuf), String> {
     ] {
         rec.verdict.declare(d);
     }
-    for d in checks::declared(opts.scenario.refusal()) {
+    for d in checks::declared(opts.scenario.refusal(), opts.scenario.partition()) {
         rec.verdict.declare(&d);
     }
     if opts.router == router::Kind::Xrd {
@@ -631,6 +631,7 @@ async fn drive_and_judge(opts: &Opts, lab: &Lab, dir: &mut RunDir, rec: &mut Rec
         withdraw_limit: opts.withdraw_limit,
         expect_sessions: ctx.sessions,
         refusal: opts.scenario.refusal(),
+        partition: opts.scenario.partition(),
     });
     let ev = dir.write_json("judge.json", &checks);
     for c in &checks {

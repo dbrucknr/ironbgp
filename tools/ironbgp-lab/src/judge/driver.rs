@@ -51,6 +51,14 @@ pub enum Mutant {
     /// close of the last session shows it: `judge.sessions` (one per run,
     /// not per family). `lost-session:1`.
     LostSession(u64),
+    /// Not the driver's: the partition scenarios record their cut but leave
+    /// the link up, so routes keep crossing it: `judge.partition`.
+    /// `partition-noop:1`.
+    PartitionNoop(u64),
+    /// Not the driver's: `partition-short` cuts the link for longer than
+    /// the hold time, so the session it expects to survive is lost:
+    /// `judge.sessions`. `partition-overrun:1`.
+    PartitionOverrun(u64),
 }
 
 impl Mutant {
@@ -75,6 +83,8 @@ impl Mutant {
             "duplicate-updates" => Mutant::DuplicateUpdates(n),
             "drop-withdrawals" => Mutant::DropWithdrawals(n),
             "lost-session" => Mutant::LostSession(n),
+            "partition-noop" => Mutant::PartitionNoop(n),
+            "partition-overrun" => Mutant::PartitionOverrun(n),
             _ => return Err(format!("mutant {s:?}: unknown kind")),
         })
     }
@@ -87,14 +97,18 @@ impl Mutant {
             Mutant::Community(_) => "judge.rib.attrs",
             Mutant::Delay(_) | Mutant::DropWithdrawals(_) => "judge.latency",
             Mutant::DuplicateUpdates(_) => "judge.churn",
-            Mutant::LostSession(_) => "judge.sessions",
+            Mutant::LostSession(_) | Mutant::PartitionOverrun(_) => "judge.sessions",
+            Mutant::PartitionNoop(_) => "judge.partition",
         }
     }
 
     /// Whether `must_fail` is judged per family (`.ipv4`, `.ipv6`).
     #[must_use]
     pub fn per_family(self) -> bool {
-        !matches!(self, Mutant::LostSession(_))
+        !matches!(
+            self,
+            Mutant::LostSession(_) | Mutant::PartitionNoop(_) | Mutant::PartitionOverrun(_)
+        )
     }
 
     /// The daemon's `IRONBGP_LAB_MUTANT` value, for a mutant that lives in
@@ -204,6 +218,25 @@ fn params(p: &Net, a: &Attrs) -> OriginateRouteParams {
     }
 }
 
+/// When the driver drops a call it is watching: once the daemon's
+/// originated table has moved from `base` routes at all (`Moved`, a cut
+/// mid-batch), or once it holds exactly `n` (`At`, a cut after the whole
+/// batch is applied and before the answer is read).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CutAt {
+    Moved(usize),
+    At(usize),
+}
+
+impl CutAt {
+    fn reached(self, held: usize) -> bool {
+        match self {
+            CutAt::Moved(base) => held != base,
+            CutAt::At(n) => held == n,
+        }
+    }
+}
+
 /// What a disconnect mid-batch did: whether the call finished anyway, and
 /// the daemon's originated count before the batch and after the disconnect.
 #[derive(Debug, Clone, Copy)]
@@ -226,6 +259,17 @@ impl Cut {
             self.before.checked_sub(self.held)
         };
         !self.finished && done.is_some_and(|d| d > 0 && d < self.batch)
+    }
+
+    /// The daemon held the whole batch when the call was dropped.
+    #[must_use]
+    pub fn whole(&self, announce: bool) -> bool {
+        let done = if announce {
+            self.held.checked_sub(self.before)
+        } else {
+            self.before.checked_sub(self.held)
+        };
+        done == Some(self.batch)
     }
 }
 
@@ -296,6 +340,17 @@ impl Driver {
                 text: text.to_owned(),
             },
         )?;
+        self.flush()
+    }
+
+    /// Records something the lab did that the judge reads (a link cut or
+    /// restore), at the current time.
+    ///
+    /// # Errors
+    ///
+    /// When the ledger cannot be written.
+    pub fn mark(&mut self, phase: &str, what: What) -> Result<(), String> {
+        self.record(now(), phase, what)?;
         self.flush()
     }
 
@@ -400,7 +455,7 @@ impl Driver {
         &mut self,
         phase: &str,
         reqs: Vec<Req>,
-        cut: Option<usize>,
+        cut: Option<CutAt>,
     ) -> Result<bool, String> {
         let t = now();
         let mut out = Vec::new();
@@ -442,7 +497,7 @@ impl Driver {
         &mut self,
         phase: &str,
         reqs: Vec<Req>,
-        cut: Option<usize>,
+        cut: Option<CutAt>,
     ) -> Result<bool, String> {
         if reqs.is_empty() {
             return Ok(true);
@@ -472,20 +527,23 @@ impl Driver {
             // as soon as the daemon has applied part of the batch: the
             // disconnect then lands mid-batch by observation, not by a
             // guessed delay.
-            Some(base) => {
+            Some(at) => {
                 let mut watcher =
                     IronbgpClient::connect(self.url.as_str()).map_err(|e| e.to_string())?;
                 let moved = async {
                     loop {
                         match rpc(watcher.list_originated_routes()).await {
-                            Ok(r) if r.len() != base => return,
+                            Ok(r) if at.reached(r.len()) => return,
                             _ => tokio::time::sleep(Duration::from_millis(1)).await,
                         }
                     }
                 };
+                // The cut first when both are ready: a cut after the whole
+                // batch must not lose to the answer it is meant to drop.
                 tokio::select! {
-                    r = call => r.map(|()| true),
+                    biased;
                     () = moved => Ok(false),
+                    r = call => r.map(|()| true),
                 }
             }
             None => call.await.map(|()| true),
@@ -526,11 +584,36 @@ impl Driver {
         phase: &str,
         reqs: Vec<Req>,
     ) -> Result<Cut, String> {
+        self.apply_cut(phase, reqs, false).await
+    }
+
+    /// As `apply_disconnecting`, but the call is dropped once the daemon
+    /// holds the whole batch (`after`) rather than part of it: the
+    /// controller never reads the answer, so it sends the batch again.
+    /// Every request must change the daemon's count (new prefixes, or
+    /// withdrawals of held ones).
+    ///
+    /// # Errors
+    ///
+    /// When an RPC fails.
+    pub async fn apply_cut(
+        &mut self,
+        phase: &str,
+        reqs: Vec<Req>,
+        after: bool,
+    ) -> Result<Cut, String> {
         let again = reqs.clone();
         let before = rpc(self.client.list_originated_routes())
             .await
             .map(|r| r.len())?;
-        let finished = self.send(phase, reqs, Some(before)).await?;
+        let at = if !after {
+            CutAt::Moved(before)
+        } else if matches!(reqs.first(), Some(Req::Announce(..))) {
+            CutAt::At(before + reqs.len())
+        } else {
+            CutAt::At(before.saturating_sub(reqs.len()))
+        };
+        let finished = self.send(phase, reqs, Some(at)).await?;
         self.reconnect()?;
         // What the daemon holds after the disconnect, before the resend: how
         // far the cancelled batch got.
@@ -556,6 +639,20 @@ impl Driver {
                 .await?;
         }
         Ok(cut)
+    }
+
+    /// The prefixes the daemon originates now, from its API: what a
+    /// controller that has just started reads to reconcile.
+    ///
+    /// # Errors
+    ///
+    /// When the RPC fails or a prefix does not parse.
+    pub async fn list_originated(&mut self) -> Result<std::collections::BTreeSet<Net>, String> {
+        rpc(self.client.list_originated_routes())
+            .await?
+            .iter()
+            .map(|r| Net::parse(r.prefix.as_ref()))
+            .collect()
     }
 
     /// Records and applies an export policy change toward the router.
@@ -682,6 +779,31 @@ mod tests {
     }
 
     #[test]
+    fn a_cut_after_the_batch_waits_for_all_of_it() {
+        assert!(!CutAt::At(100).reached(99));
+        assert!(CutAt::At(100).reached(100));
+        assert!(CutAt::Moved(5).reached(6));
+        assert!(!CutAt::Moved(5).reached(5));
+        let c = Cut {
+            finished: false,
+            before: 10,
+            held: 110,
+            batch: 100,
+        };
+        assert!(c.whole(true));
+        assert!(!c.partial(true));
+        assert!(!Cut { held: 109, ..c }.whole(true));
+        assert!(
+            Cut {
+                before: 110,
+                held: 10,
+                ..c
+            }
+            .whole(false)
+        );
+    }
+
+    #[test]
     fn mutants_parse() {
         assert_eq!(Mutant::parse("drop:3"), Ok(Mutant::Drop(3)));
         assert_eq!(
@@ -700,6 +822,13 @@ mod tests {
         assert_eq!(Mutant::parse("lost-session:1"), Ok(Mutant::LostSession(1)));
         assert!(!Mutant::LostSession(1).per_family());
         assert_eq!(Mutant::LostSession(1).daemon_spec(), None);
+        assert_eq!(
+            Mutant::parse("partition-noop:1"),
+            Ok(Mutant::PartitionNoop(1))
+        );
+        assert_eq!(Mutant::PartitionNoop(1).must_fail(), "judge.partition");
+        assert_eq!(Mutant::PartitionOverrun(1).must_fail(), "judge.sessions");
+        assert!(!Mutant::PartitionOverrun(1).per_family());
         assert!(Mutant::parse("drop:0").is_err());
         assert!(Mutant::parse("drop").is_err());
         assert!(Mutant::parse("teleport:2").is_err());

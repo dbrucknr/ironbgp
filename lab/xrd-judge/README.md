@@ -100,6 +100,11 @@ SIGKILL came before the second session existed and the run had one session
 fewer than it counts. The scenario now waits for the session (both
 routers) before the soak.
 
+**Scenarios that differ at XRd.** `router-restart` restarts XR's BGP
+process with `process restart bgp`. `partition-short` and `partition-long`
+cut the veth link of the FRR lab with `tc`; here the session runs over the
+management bridge, so they refuse to run at XRd.
+
 **What XR installed** is judged in two more verdicts, per family:
 
 | Verdict | Fails when |
@@ -149,8 +154,9 @@ of the repository: `--out` (or `IRONBGP_LAB_OUT`) defaults to
 `just lab-judge-controls --router xrd ...` runs the same cases as frr-judge
 (its README, "Negative controls"): `low` with the `drop`, `community`,
 `delay` and `duplicate` controls, `flap` with
-`withdrawal-lost-before-reset`, and `policy-reject` with
-`session-lost-after-empty`, whose neighbour shutdown is made at XR
+`withdrawal-lost-before-reset`, `policy-reject` with
+`session-lost-after-empty`, and `controller-restart` with
+`reconcile-resent` (the partition controls are FRR only), whose neighbour shutdown is made at XR
 (`router.rs`, `shutdown_neighbor`). Each baseline must pass, and each
 control must fail its verdict in both families with nothing but judge
 verdicts failing. At XRd `drop` also fails `judge.installed.*` (the RIB

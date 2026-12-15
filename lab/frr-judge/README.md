@@ -53,6 +53,7 @@ which records each `SetExportDefault`.
 | `judge.latency.<f>` | a request not replaced within its limit is not on the wire within that limit, measured from its ledger time to the first UPDATE that puts the prefix in the requested state; p50, p99 and max are reported. The limit is `--latency-limit` (60 s) for an announcement and `--withdraw-limit` (10 s) for a withdrawal. A session reset takes the router's routes away, so it stands in for a withdrawal, timed at the connection's first FIN or RST in the capture (or the next session's start), and only within the withdrawal limit: a withdrawal lost before a later reset fails. Each withdrawal a reset stood in for is counted and listed (`withdrawals_delivered_by_reset` in `judge.json`) |
 | `judge.churn.<f>` | in any session, an UPDATE repeats what the router already holds (RFC 4271 §9.2: "SHOULD NOT advertise ... the same BGP route as was previously advertised"; a ROUTE-REFRESH from the router allows each prefix of its family one unchanged copy, used up once), moves a prefix to a state nobody asked for or back past one already delivered (a withdraw and re-announce nobody asked for), or a prefix changes more often than it was asked to, plus one resynchronisation per session |
 | `judge.refusal.<f>` | (`low`, `refusal`) the routes FRR's policy refused are not exactly those the ledger put in the refused ranges, or none were sent there |
+| `judge.partition` | (`partition-short`, `partition-long`) a BGP message was captured on the link while the lab had it cut (the cut did not hold), no request was made while it was cut (the cut tested nothing), or a cut was never restored. While the link is cut nothing can cross it, so `judge.latency` does not count the time from the cut to the first BGP message the link carries after the restore, in either direction (TCP resumes at its next retransmission, which can come well after the restore). `judge.json` lists each cut, how long it lasted and when traffic resumed |
 | `judge.sessions` | the number of BGP sessions on the wire (connections in which the speaker sent an UPDATE) is not 1 plus the resets the scenario made, or the last one closed (a FIN or RST in the capture) before the capture stopped: no scenario closes the session it ends in, so that is a session lost that nobody asked for |
 
 Harness assertions fail the run too: the deploy, the session, the API, the
@@ -99,6 +100,12 @@ Every scenario drives both families, interleaved, except `v4-only` and
 | `policy-accept` | as `policy-reject`, then accept again and more changes; the router must end with exactly the routes the ledger wants |
 | `flap` | a table, one withdrawal per family followed by a wait past the withdrawal limit, then steady churn while the router resets the session (`clear bgp`); expects two sessions |
 | `restart` | a table and churn; ironbgpd stopped with SIGTERM, then with SIGKILL, and started again by the speaker's entrypoint; the controller replays (originated routes are ephemeral); expects three sessions and three starts |
+| `duplicates` | 40 routes per family announced, then the same announcements again in one call and five of them singly; half withdrawn, then the same withdrawals again in one call and singly; ten prefixes never announced withdrawn twice; a change, then the changed routes again. Only the first of each may reach the router (`judge.churn`) |
+| `cuts` | the controller's call cut before a batch (the table sent in two batches, the connection dropped between them) and after one (once the daemon's originated table holds the whole batch, the call is dropped before its answer is read, the connection closed, and the batch sent again on a new one), for an announce batch and a withdraw batch. A cut that did not find the whole batch applied fails the run (`harness.driver`). `reconnect` is the cut mid-batch |
+| `controller-restart` | a table and changes; the controller's connection is dropped and a new controller reconciles: it reads `ListOriginatedRoutes` (which must be the table the old one asked for, or the run fails, `harness.driver`), sends every route it wants again, unchanged, and withdraws every prefix the old one withdrew, all already absent; then more changes. None of the reconciliation may reach the router (`judge.churn`) |
+| `router-restart` | a table and churn; the router's BGP process restarts (bgpd killed with SIGKILL, watchfrr starts it again; at XRd, `process restart bgp`); churn while it is down and after; expects two sessions |
+| `partition-short` | a table, then the link between speaker and router cut (`tc` netem dropping every packet leaving either end) for a sixth of the hold time the session negotiated (read from the router), with two rounds of changes inside the cut and one after. The session must survive (`judge.sessions`: one) and every change arrive once the link is back. A sixth: the router last heard the speaker at most a keepalive interval (a third of the hold time) before the cut, and TCP resumes no later than the cut's length again after the restore, so it hears nothing for at most two thirds of the hold time. FRR only |
+| `partition-long` | the same, with the cut lasting the hold time plus 15 s: both hold timers expire inside it, and a new session must bring the router to the controller's table; expects two sessions. FRR only |
 | `load` | `--routes` IPv4 /32s (default 20,000; up to 3,956,893 from 100.64.0.0/10, which leaves room for the bursts' new prefixes; larger sizes are refused before anything is deployed) and a quarter as many IPv6 /64s, `--batch` (2,000) per RPC; three bursts of churn on 2% of the table (a third withdrawn, a third changed, a third new); a `--soak` (30 s) of single changes at `--soak-rate` (20/s) |
 
 `--routes 2900000` is accepted; at that size the runner and FRR's JSON need
@@ -145,7 +152,8 @@ tshark -r captures/session.pcap -Y 'bgp.nlri_prefix == 198.18.0.1 || bgp.withdra
 ## Negative controls
 
 `just lab-judge-controls` runs the `low` scenario five times, then `flap`
-twice and `policy-reject` once. Each baseline must pass; each control must fail the named verdict in **both** families, and
+twice, `policy-reject` once, `controller-restart` once and, against FRR,
+`partition-short` three times. Each baseline must pass; each control must fail the named verdict in **both** families, and
 that verdict must have run, and nothing but judge verdicts may fail
 (`control_case`): a control whose router read or capture failed would fail
 its verdict for that reason alone, so it does not count.
@@ -158,6 +166,10 @@ its verdict for that reason alone, so it does not count.
 | `duplicate` (`--mutant duplicate-updates:2`) | ironbgpd built with the `lab-mutants` feature sends every 2nd UPDATE twice | `judge.churn.*` |
 | `flap-baseline` | none, under `flap` | nothing |
 | `withdrawal-lost-before-reset` (`--mutant drop-withdrawals:2`, under `flap`) | the `lab-mutants` ironbgpd sends a KEEPALIVE in place of its first two withdrawal-only UPDATEs: the withdrawals that `flap` makes more than the withdrawal limit before its reset | `judge.latency.*`, while `judge.rib.set.*`, `judge.wire.set.*` and `judge.last_intent.*` pass: the reset hid the loss from every end state |
+| `reconcile-resent` (`--mutant duplicate-updates:2`, under `controller-restart`) | the `lab-mutants` ironbgpd sends every 2nd UPDATE twice, as a daemon that turned the new controller's resent table into UPDATEs would | `judge.churn.*` |
+| `partition-short-baseline` | none, under `partition-short` | nothing |
+| `partition-noop` (`--mutant partition-noop:1`, under `partition-short`) | the lab records the cut but leaves the link up | `judge.partition` |
+| `partition-overrun` (`--mutant partition-overrun:1`, under `partition-short`) | the cut lasts the hold time plus 15 s, so the session the scenario expects to survive is lost | `judge.sessions` |
 | `session-lost-after-empty` (`--mutant lost-session:1`, under `policy-reject`) | once the export policy has emptied the router's table, the lab shuts the session down at the router (`neighbor shutdown`), which the scenario does not declare | `judge.sessions`, while the set and latency verdicts pass: an empty table looks the same with or without a session |
 
 The first three are in the driver: it records what the scenario asked for
