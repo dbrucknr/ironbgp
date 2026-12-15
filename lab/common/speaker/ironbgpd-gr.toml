@@ -16,6 +16,10 @@ management = { address = "0.0.0.0", allow_insecure = true }
 # Peers keep our routes, marked stale, for up to 120 s after the session
 # drops, instead of removing them at once.
 graceful_restart_time = 120
+# Required with Graceful Restart on: the marker that tells a restart from a
+# first start, for the Restart State bit (RFC 4724 §4.1). Inside the
+# container, so it lasts until the container is removed.
+restart_marker = "/var/tmp/ironbgpd-restart-marker"
 # ANCHOR_END: graceful-restart
 
 [[peers]]

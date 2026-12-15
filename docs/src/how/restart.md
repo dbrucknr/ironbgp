@@ -107,9 +107,17 @@ any session exists.
 Graceful Restart has to be on (`graceful_restart_time > 0`) for either bit to
 mean anything; with 0 ironbgpd lists no family and the router keeps nothing.
 
-**R** ("I have restarted, don't wait for my End-of-RIB") is set only with
-`restarting = true`, for `graceful_restart_time` seconds after startup, toward
-a peer this process has not yet had a session with.
+**R** ("I have restarted, don't wait for my End-of-RIB") is set on the first
+OPEN to each peer when this start counts as a restart, until this process has
+had an Established session with that peer (`fn first_open_restart`). A start
+counts as a restart when it finds the restart marker (`[daemon]
+restart_marker`, required whenever `graceful_restart_time > 0`), which the first start
+creates durably before any session and nothing removes: after a clean stop
+and after a crash alike, however the replay hold ends. `restarting = true`
+forces it. On a first start R is clear (RFC 4724 §4.1 and §4.2, #531). If the
+marker cannot be read, created or flushed, R is clear as a fallback, the start
+warns, and `/readyz` reports `restart_detection_unavailable`. R is decided
+apart from F: a first start in `"replay"` mode can have F = 1 with R = 0.
 
 **F** ("my forwarding state was preserved") on the first OPEN to each peer
 (`fn first_open_forwarding`,
@@ -196,7 +204,8 @@ allowed.
 
 ironbgpd originates routes for a controller and sends them to one router that
 supports Graceful Restart, over a session with N exchanged.
-`graceful_restart_time = 300`, `replay_timeout = 60`, `fib_install = false`.
+`graceful_restart_time = 300`, `restart_marker` set, `replay_timeout = 60`,
+`fib_install = false`.
 
 ### Default: no opt-in setting
 

@@ -191,16 +191,15 @@ fn test_build_local_capabilities_omits_role_when_none() {
     );
 }
 
-fn spawn_cfg(gr_time: u16, configured_restarting: bool, age: std::time::Duration) -> SpawnConfig {
+fn spawn_cfg(gr_time: u16, first_open_restart: RestartState) -> SpawnConfig {
     SpawnConfig {
         close_drains: ironbgp_session::transport::CloseDrains::default(),
         local_as: 65001,
         local_bgp_id: std::net::Ipv4Addr::new(10, 0, 0, 1),
         hold_time: 90,
         graceful_restart_time: gr_time,
-        configured_restarting,
+        first_open_restart,
         confederation_id: None,
-        startup_instant: std::time::Instant::now().checked_sub(age).unwrap(),
         first_open_forwarding: ForwardingState::NotPreserved.into(),
         md5_enforcement: Md5Enforcement::Required,
     }
@@ -218,11 +217,11 @@ fn first_caps(cfg: &SpawnConfig, role: Option<Role>) -> Vec<Capability> {
 }
 
 /// RFC 4724 §4.2: for a peer this process has had a session with, the R bit
-/// "MUST NOT be set", even inside the restart window; and the forwarding state
-/// has been kept since that session.
+/// "MUST NOT be set", even when this start counts as a restart; and the
+/// forwarding state has been kept since that session.
 #[test]
 fn spawn_config_for_a_previously_established_peer() {
-    let cfg = spawn_cfg(120, true, std::time::Duration::from_secs(10));
+    let cfg = spawn_cfg(120, RestartState::Restarted);
     let caps = cfg.capabilities(
         None,
         65001,
@@ -236,43 +235,37 @@ fn spawn_config_for_a_previously_established_peer() {
     }
 }
 
-/// Within the restart window, SpawnConfig::capabilities() must set R=1.
+/// RFC 4724 §4.1: a start that counts as a restart sets R on the first OPEN
+/// to a peer, and clears it on the reconnections after that peer's first
+/// session (§4.2). There is no time limit (#531, #174): the capabilities no
+/// longer depend on how long the process has run.
 #[test]
-fn spawn_config_r_bit_set_within_restart_window() {
-    let cfg = spawn_cfg(120, true, std::time::Duration::from_secs(10));
-    let caps = first_caps(&cfg, None);
-    let (flags, _, _) = find_gr(&caps).expect("GracefulRestart must be present");
-    assert_eq!(
-        flags & 0x08,
-        0x08,
-        "R-bit must be set while within the 120 s restart window"
-    );
+fn spawn_config_r_bit_set_on_the_first_open_after_a_restart() {
+    let cfg = spawn_cfg(120, RestartState::Restarted);
+    let (flags, _, _) = find_gr(&first_caps(&cfg, None)).expect("GracefulRestart must be present");
+    assert_eq!(flags & 0x08, 0x08, "R on the first OPEN");
+    let reconnect = cfg
+        .capabilities(
+            None,
+            65001,
+            SessionHistory::NeverEstablished,
+            crate::daemon::gr_local::Replay::NotCompletedBeforeSessions,
+        )
+        .reconnect;
+    let (flags, _, _) = find_gr(&reconnect).expect("GracefulRestart must be present");
+    assert_eq!(flags & 0x08, 0, "R on a reconnection");
 }
 
-/// After the restart window expires, SpawnConfig::capabilities() must clear R=0.
+/// A start that does not count as a restart never sets R.
 #[test]
-fn spawn_config_r_bit_cleared_after_restart_window() {
-    // Simulate 130 s elapsed for a 120 s window.
-    let cfg = spawn_cfg(120, true, std::time::Duration::from_secs(130));
+fn spawn_config_r_bit_not_set_when_not_restarted() {
+    let cfg = spawn_cfg(120, RestartState::NotRestarted);
     let caps = first_caps(&cfg, None);
     let (flags, _, _) = find_gr(&caps).expect("GracefulRestart must be present");
     assert_eq!(
         flags & 0x08,
         0x00,
-        "R-bit must be cleared after the 120 s restart window expires"
-    );
-}
-
-/// configured_restarting=false must always yield R=0, regardless of elapsed time.
-#[test]
-fn spawn_config_r_bit_not_set_when_not_configured_restarting() {
-    let cfg = spawn_cfg(120, false, std::time::Duration::from_secs(5));
-    let caps = first_caps(&cfg, None);
-    let (flags, _, _) = find_gr(&caps).expect("GracefulRestart must be present");
-    assert_eq!(
-        flags & 0x08,
-        0x00,
-        "R-bit must not be set when configured_restarting=false"
+        "R-bit must not be set when the start does not count as a restart"
     );
 }
 
@@ -281,7 +274,7 @@ fn spawn_config_r_bit_not_set_when_not_configured_restarting() {
 /// `build_local_capabilities` does.
 #[test]
 fn spawn_config_capabilities_includes_role_when_configured() {
-    let cfg = spawn_cfg(0, false, std::time::Duration::from_secs(0));
+    let cfg = spawn_cfg(0, RestartState::NotRestarted);
     let caps = first_caps(&cfg, Some(Role::Provider));
     assert!(
         caps.iter()
@@ -292,7 +285,7 @@ fn spawn_config_capabilities_includes_role_when_configured() {
 
 /// The Graceful Restart capability of the first OPEN, on the wire.
 fn first_open_gr_bytes(first_open_forwarding: ForwardingState) -> Vec<u8> {
-    let mut cfg = spawn_cfg(300, false, std::time::Duration::from_secs(0));
+    let mut cfg = spawn_cfg(300, RestartState::NotRestarted);
     cfg.first_open_forwarding = first_open_forwarding.into();
     let open = BgpMessage::Open(OpenMessage {
         version: 4,
@@ -340,7 +333,7 @@ fn spawn_config_first_open_forwarding_reaches_the_first_open_only() {
         (ForwardingState::Preserved, true),
         (ForwardingState::NotPreserved, false),
     ] {
-        let mut cfg = spawn_cfg(120, false, std::time::Duration::from_secs(0));
+        let mut cfg = spawn_cfg(120, RestartState::NotRestarted);
         cfg.first_open_forwarding = first_open_forwarding.into();
         let caps = cfg.capabilities(
             None,

@@ -228,6 +228,9 @@ fib_install = false
 # Graceful Restart: the router keeps our routes for up to 120 s after an
 # unclean loss of the session, and while this daemon restarts.
 graceful_restart_time = 120
+# Required with Graceful Restart on: tells a restart from a first start, for
+# the Restart State bit. On persistent storage the daemon's user can write.
+restart_marker = "/var/lib/ironbgpd/restart-marker"
 
 # After a start, hold every session until the controller has replayed its
 # routes (CompleteReplay), or for 30 s, so the router is not first sent an

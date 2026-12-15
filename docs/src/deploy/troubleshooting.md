@@ -98,6 +98,7 @@ still starts and is ready; `/readyz` reports `degraded`.
 | `planned_restart_record_unwritable` | `the planned-restart record cannot be written: forwarding_state_after_restart has no effect, …` | Make the record's directory writable by the daemon's user, or set `planned_restart_record` to a state directory |
 | `planned_restart_record_stuck` | `the planned-restart record cannot be removed: this start clears the Forwarding State bit; …` | Make its directory writable. If the detail says "NOT tainted", delete the record by hand so a later start cannot believe it |
 | `planned_restart_record_not_a_file` | `the planned-restart record path is not a regular file, …` | Remove what is at that path, or point `planned_restart_record` at a plain path |
+| `restart_detection_unavailable` | `restart detection is unavailable: the restart marker …` (WARN) | Put the marker on persistent storage the daemon's user can write: make its directory writable, or set `restart_marker` to a path in a state directory (`/var/lib/ironbgpd/restart-marker`). A symlink or directory at the path is left alone: remove it. Until fixed, every start clears the Restart State bit |
 | `planned_restart_record_not_durable` | `the planned-restart record was removed but its directory could not be flushed, …` | Check the filesystem holding the record |
 
 With `forwarding_state_after_crash = "store"` (or `true`)

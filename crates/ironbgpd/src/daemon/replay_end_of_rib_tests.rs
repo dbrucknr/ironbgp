@@ -22,17 +22,34 @@
 // Negative control: with `FamilyQueue::end_of_rib_ready` ignoring
 // `awaiting_replay` (the behaviour before ADR-062), the first test fails at
 // "End-of-RIB before CompleteReplay".
+//
+// The BLACKHOLE block set under backpressure and refresh has mutant controls
+// (see `mutants.rs`), each failing at the named assertion:
+// - `EndOfRibAtTimeout`: "End-of-RIB before CompleteReplay".
+// - `EndOfRibIgnoresBarrier`: "incomplete block set at End-of-RIB".
+// - `CommunitiesNotSent`: "BLACKHOLE absent from encoded community attribute".
+// - `Ipv4OriginatedWithdrawalIgnored`: "incomplete block set at End-of-RIB,
+//   family 0", the withdrawn blocks still held.
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::collections::BTreeSet;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::time::Duration;
 
 use ironbgp_rib::RouteBuilder;
-use ironbgp_session::message::{Capability, PathAttribute, UpdateMessage};
-use ironbgp_types::{AfiSafi, AsPath, NextHop, Nlri, Origin, PeerType};
+use ironbgp_session::message::{
+    AsnWidth, BgpMessage, Capability, PathAttribute, Prefix, UpdateMessage,
+};
+use ironbgp_session::transport::UpdateSender;
+use ironbgp_types::{AfiSafi, AsPath, Community, NextHop, Nlri, Origin, PeerType};
+use tokio::sync::mpsc;
 
 use super::DaemonState;
 use super::last_feasible_tests::{
-    AS_B, FixedOracle, LOCAL_AS, PEER_B, RESOLVABLE_V4, Receivers, expire_mrai, sent_to,
+    AS_B, FixedOracle, LOCAL_AS, PEER_B, RESOLVABLE_V4, RESOLVABLE_V6, Receivers, expire_mrai,
+    sent_to,
 };
+use super::mutants::{Mutant, activate};
+use super::outbound_queue::HoldLimits;
 use super::startup_gate::{ReplayOutcome, StartupGate};
 use super::tests::make_state;
 
@@ -206,4 +223,235 @@ fn a_pass_asked_for_after_complete_replay_does_not_stall_end_of_rib() {
     let before: std::collections::HashSet<_> = announced(&seen[..eor]).into_iter().collect();
     let missing = (0..BLOCKS).filter(|&i| !before.contains(&block(i))).count();
     assert_eq!(missing, 0, "End-of-RIB came before {missing} blocks");
+}
+
+/// The COMMUNITIES values (RFC 1997: "Type Code 8", "a set of four octet
+/// values") of one encoded UPDATE, read from its bytes by the layout of RFC
+/// 4271 §4.1 and §4.3, not by the crate's decoder: a 16-octet marker of all
+/// ones, a two-octet length, type 2, then Withdrawn Routes Length, the
+/// withdrawn routes, Total Path Attribute Length, and attributes of flags,
+/// type code and a length of one octet, or two with the Extended Length bit
+/// (0x10).
+fn communities_on_the_wire(bytes: &[u8]) -> Vec<u32> {
+    let two = |at: usize| usize::from(u16::from_be_bytes([bytes[at], bytes[at + 1]]));
+    assert_eq!(bytes[..16], [0xff; 16], "marker");
+    assert_eq!(two(16), bytes.len(), "the header's length is the message's");
+    assert_eq!(bytes[18], 2, "an UPDATE");
+    let attributes = 21 + two(19);
+    let end = attributes + 2 + two(attributes);
+    let mut cursor = attributes + 2;
+    let mut communities = Vec::new();
+    while cursor < end {
+        let (flags, code) = (bytes[cursor], bytes[cursor + 1]);
+        let (len, value) = if flags & 0x10 != 0 {
+            (two(cursor + 2), cursor + 4)
+        } else {
+            (usize::from(bytes[cursor + 2]), cursor + 3)
+        };
+        if code == 8 {
+            let (values, rest) = bytes[value..value + len].as_chunks::<4>();
+            assert!(rest.is_empty(), "COMMUNITIES is a set of four-octet values");
+            communities.extend(values.iter().map(|c| u32::from_be_bytes(*c)));
+        }
+        cursor = value + len;
+    }
+    assert_eq!(cursor, end, "the attributes fill their stated length");
+    communities
+}
+
+/// RFC 7999 §5: "BLACKHOLE (= 0xFFFF029A)". Written out, not taken from
+/// `Community::BLACKHOLE`, so that the check does not share the
+/// implementation's constant.
+const BLACKHOLE_ON_THE_WIRE: u32 = 0xFFFF_029A;
+
+/// Host blocks in both families, a peer that reads one UPDATE at a time, a
+/// replay the timeout released, and ROUTE-REFRESH in both families after
+/// `CompleteReplay`: each family's End-of-RIB follows exactly the blocks
+/// still originated, once, and every announcement carries BLACKHOLE.
+///
+/// From an independent audit of main a85f465c. The expectations come from
+/// the RFCs and ADR-062, and the expected set from the inputs alone (eight
+/// blocks a family originated, three withdrawn):
+///
+/// - RFC 4724 §4: "The End-of-RIB marker MUST be sent by a BGP speaker to its
+///   peer once it completes the initial routing update"; ADR-062: for an
+///   originated table, that is `CompleteReplay`, never the timeout. §4.2: at
+///   End-of-RIB the peer removes what it still holds stale, so what precedes
+///   the marker must be the whole live set, and nothing withdrawn may be
+///   left announced.
+/// - RFC 2918 §4: on ROUTE-REFRESH the speaker "shall re-advertise to that
+///   peer the Adj-RIB-Out"; the refresh must not add a second End-of-RIB.
+/// - RFC 7999 §5 and RFC 1997: the BLACKHOLE community, Type Code 8.
+/// - RFC 4271 §4: "The maximum message size is 4096 octets"; the peer did
+///   not advertise Extended Message (RFC 8654 §2).
+///
+/// Run with no `advertisement_interval` and with 30 s (RFC 4271 §9.2.1.1).
+/// The queue holds one UPDATE, and a hold sends one prefix.
+fn each_end_of_rib_follows_the_live_blackhole_set() {
+    let peer = IpAddr::V4(PEER_B);
+    let v4 = |i: u8| Nlri::new(Ipv4Addr::new(203, 0, 113, i), 32).unwrap();
+    let v6 = |i: u8| {
+        Nlri::new(
+            Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, u16::from(i)),
+            128,
+        )
+        .unwrap()
+    };
+    let live: BTreeSet<String> = [1, 3, 5, 7, 8]
+        .into_iter()
+        .flat_map(|i| [v4(i).to_string(), v6(i).to_string()])
+        .collect();
+    let is_v6 = |p: &String| p.contains(':');
+    let as_string = |p: &Prefix| match p {
+        Prefix::V4(n) => n.to_string(),
+        Prefix::V6(n) => n.to_string(),
+    };
+
+    for interval in [0, 30] {
+        let (mut state, _) = timed_out_daemon();
+        state.set_advertisement_interval(peer, interval);
+        state.hold_limits = HoldLimits {
+            prefixes: 1,
+            time: Duration::from_secs(1),
+        };
+        let (tx, mut rx) = mpsc::channel(1);
+        state.adopt_update_queue(peer, Some(UpdateSender(tx)));
+        establish(&mut state);
+
+        // What the peer holds, and how many End-of-RIB markers it has had,
+        // IPv4 then IPv6.
+        let mut held = BTreeSet::new();
+        let mut eors = [0, 0];
+        let mut observe = |update: UpdateMessage, replay_complete: bool| {
+            let bytes = BgpMessage::Update(update.clone()).encode_with(AsnWidth::Two);
+            assert!(bytes.len() <= 4096, "{} octets", bytes.len());
+            let family = if is_ipv4_eor(&update) {
+                Some(0)
+            } else if is_ipv6_eor(&update) {
+                Some(1)
+            } else {
+                None
+            };
+            if let Some(f) = family {
+                assert!(replay_complete, "End-of-RIB before CompleteReplay");
+                let in_family = |p: &&String| is_v6(p) == (f == 1);
+                assert_eq!(
+                    held.iter().filter(in_family).collect::<BTreeSet<_>>(),
+                    live.iter().filter(in_family).collect::<BTreeSet<_>>(),
+                    "interval {interval}: incomplete block set at End-of-RIB, family {f}"
+                );
+                eors[f] += 1;
+                return;
+            }
+            for n in &update.withdrawn {
+                held.remove(&n.to_string());
+            }
+            let mut announced: Vec<String> =
+                update.announced.iter().map(ToString::to_string).collect();
+            for attribute in &update.attributes {
+                match attribute {
+                    PathAttribute::MpReachNlri(m) => {
+                        announced.extend(m.prefixes.iter().map(as_string));
+                    }
+                    PathAttribute::MpUnreachNlri(m) => {
+                        for p in &m.prefixes {
+                            held.remove(&as_string(p));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !announced.is_empty() {
+                assert!(
+                    communities_on_the_wire(&bytes).contains(&BLACKHOLE_ON_THE_WIRE),
+                    "BLACKHOLE absent from encoded community attribute: {announced:?}"
+                );
+                held.extend(announced);
+            }
+        };
+
+        for i in 1..=8 {
+            state.originate_route(
+                RouteBuilder::new(v4(i), Origin::Igp, AsPath::new())
+                    .next_hop(NextHop::V4(RESOLVABLE_V4))
+                    .community(Community::BLACKHOLE)
+                    .peer_type(PeerType::Local)
+                    .build(),
+            );
+            state.originate_route_v6(
+                RouteBuilder::new(v6(i), Origin::Igp, AsPath::new())
+                    .next_hop(NextHop::V6(RESOLVABLE_V6))
+                    .community(Community::BLACKHOLE)
+                    .peer_type(PeerType::Local)
+                    .build(),
+            );
+        }
+        // Withdrawn while the queue is full, most of them never sent.
+        for i in [2, 4, 6] {
+            state.withdraw_originated_route(v4(i));
+            state.withdraw_originated_route_v6(v6(i));
+        }
+        while let Ok(update) = rx.try_recv() {
+            observe(update, false);
+        }
+
+        assert_eq!(state.startup_gate.complete(), ReplayOutcome::TimedOut);
+        state.release_end_of_rib();
+        for family in [AfiSafi::IPV4_UNICAST, AfiSafi::IPV6_UNICAST] {
+            state.on_route_refresh(peer, family);
+        }
+        // The peer reads; each time it has, the pump has room (as the event
+        // loop's wait for room does). Then the intervals end, and again.
+        for round in 0..2 {
+            if round == 1 {
+                expire_mrai(&mut state);
+            }
+            for _ in 0..1000 {
+                while let Ok(update) = rx.try_recv() {
+                    observe(update, true);
+                }
+                state.pump_peer(peer);
+                if rx.is_empty() && !state.has_outbound_work() {
+                    break;
+                }
+            }
+        }
+        drop(observe);
+        assert!(!state.has_outbound_work(), "interval {interval}: work left");
+        assert_eq!(eors, [1, 1], "interval {interval}: one End-of-RIB a family");
+        assert_eq!(held, live, "interval {interval}: the table after draining");
+    }
+}
+
+#[test]
+fn each_end_of_rib_follows_the_live_blackhole_set_under_backpressure_and_refresh() {
+    each_end_of_rib_follows_the_live_blackhole_set();
+}
+
+#[test]
+#[should_panic(expected = "End-of-RIB before CompleteReplay")]
+fn control_end_of_rib_at_the_timeout() {
+    let _mutant = activate(Mutant::EndOfRibAtTimeout);
+    each_end_of_rib_follows_the_live_blackhole_set();
+}
+
+#[test]
+#[should_panic(expected = "incomplete block set at End-of-RIB")]
+fn control_end_of_rib_ignores_the_barrier() {
+    let _mutant = activate(Mutant::EndOfRibIgnoresBarrier);
+    each_end_of_rib_follows_the_live_blackhole_set();
+}
+
+#[test]
+#[should_panic(expected = "BLACKHOLE absent from encoded community attribute")]
+fn control_communities_not_sent() {
+    let _mutant = activate(Mutant::CommunitiesNotSent);
+    each_end_of_rib_follows_the_live_blackhole_set();
+}
+
+#[test]
+#[should_panic(expected = "interval 0: incomplete block set at End-of-RIB, family 0")]
+fn control_ipv4_originated_withdrawal_ignored() {
+    let _mutant = activate(Mutant::Ipv4OriginatedWithdrawalIgnored);
+    each_end_of_rib_follows_the_live_blackhole_set();
 }

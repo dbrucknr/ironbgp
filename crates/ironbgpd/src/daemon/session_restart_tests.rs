@@ -341,6 +341,7 @@ impl Daemon {
                 fib_install: true,
                 graceful_restart_time,
                 restarting,
+                restart_marker: None,
                 selection_deferral_time: 0,
                 replay_timeout: 0,
                 forwarding_state_after_restart: false,
@@ -359,6 +360,8 @@ impl Daemon {
             planned_restart_record: None,
             previous_stop: Default::default(),
             originated_store: Default::default(),
+            restart_marker: None,
+            restart_detection: Default::default(),
         };
         let (held_tx, held) = if hold_established {
             let (tx, rx) = mpsc::channel(1);
@@ -397,11 +400,10 @@ impl Daemon {
                 local_bgp_id: LOCAL_ID,
                 hold_time: 90,
                 graceful_restart_time,
-                configured_restarting: restarting,
+                first_open_restart: SpawnConfig::first_open_restart(&cfg),
                 first_open_forwarding: crate::daemon::gr_local::ForwardingState::NotPreserved
                     .into(),
                 confederation_id: None,
-                startup_instant: Instant::now(),
                 md5_enforcement: cfg.daemon.tcp_md5_enforcement.into(),
             },
             None,

@@ -734,6 +734,16 @@ fn administrative(n: &NotificationMessage) -> bool {
     }
 }
 
+/// Counts an Established session replaced under RFC 4724 §5's Graceful
+/// Restart collision override: `ironbgp_session_gr_collision_override_total`.
+fn count_gr_collision_override(peer: IpAddr) {
+    metrics::counter!(
+        "ironbgp_session_gr_collision_override_total",
+        "peer" => peer.to_string()
+    )
+    .increment(1);
+}
+
 /// Logs a NOTIFICATION this side sends: INFO for an administrative Cease,
 /// WARN for everything else, which reports an error or a limit (ADR-079).
 ///
@@ -2401,9 +2411,12 @@ impl<T: BgpTransport> Session<T> {
             State::Established => {
                 tracing::info!(
                     peer = %self.config.peer_addr,
-                    "BGP collision: peer has Graceful Restart, adopting validated incoming \
-                     connection over presumed-dead Established session"
+                    candidate_bgp_id = %open.bgp_id,
+                    "BGP collision: the peer's Graceful Restart capability lists a family \
+                     (RFC 4724 §5); adopting the validated incoming connection over the \
+                     presumed-dead Established session"
                 );
+                count_gr_collision_override(self.config.peer_addr.ip());
                 // execute() reads self.termination_reason when it forwards
                 // FsmOutput::SessionTerminated — set it explicitly rather than
                 // relying on whatever the field last held, since this call
@@ -3141,6 +3154,7 @@ async fn close_step<T: BgpTransport>(link: Option<&mut Link<T>>) -> CloseStep {
 #[cfg(test)]
 mod tests {
     mod error_paths;
+    mod gr_collision_override;
     mod session_log;
 
     use std::io;
@@ -3883,6 +3897,20 @@ mod tests {
         }
     }
 
+    /// A Graceful Restart capability listing IPv4 unicast: received "with one
+    /// or more AFIs/SAFIs", which RFC 4724 §5's Established-state collision
+    /// override requires (#531).
+    fn gr_listing_ipv4() -> Capability {
+        Capability::GracefulRestart {
+            restart_flags: 0,
+            restart_time: 120,
+            families: vec![crate::message::GracefulRestartFamily {
+                afi_safi: ironbgp_types::AfiSafi::IPV4_UNICAST,
+                forwarding_preserved: false,
+            }],
+        }
+    }
+
     /// Drives a real-TCP `existing_peer` connection through a full OPEN/
     /// KEEPALIVE handshake advertising Graceful Restart, and asserts the
     /// session reaches `Established` with GR negotiated. Shared by tests
@@ -3902,11 +3930,7 @@ mod tests {
         let mut gr_open = peer_open();
         if let BgpMessage::Open(ref mut open) = gr_open {
             open.bgp_id = peer_bgp_id;
-            open.capabilities.push(Capability::GracefulRestart {
-                restart_flags: 0,
-                restart_time: 120,
-                families: vec![],
-            });
+            open.capabilities.push(gr_listing_ipv4());
         }
         existing_peer.send(gr_open).await.unwrap();
 
@@ -5994,11 +6018,7 @@ mod tests {
         let mut gr_open = peer_open();
         if let BgpMessage::Open(ref mut open) = gr_open {
             open.bgp_id = peer_bgp_id;
-            open.capabilities.push(Capability::GracefulRestart {
-                restart_flags: 0,
-                restart_time: 120,
-                families: vec![],
-            });
+            open.capabilities.push(gr_listing_ipv4());
         }
         existing_peer.send(gr_open).await.unwrap();
 
@@ -6027,11 +6047,7 @@ mod tests {
         let mut candidate_open = peer_open();
         if let BgpMessage::Open(ref mut o) = candidate_open {
             o.bgp_id = peer_bgp_id;
-            o.capabilities.push(Capability::GracefulRestart {
-                restart_flags: 0,
-                restart_time: 120,
-                families: vec![],
-            });
+            o.capabilities.push(gr_listing_ipv4());
         }
         candidate_peer.send(candidate_open).await.unwrap();
 
@@ -6122,11 +6138,7 @@ mod tests {
         let mut gr_open = peer_open();
         if let BgpMessage::Open(ref mut open) = gr_open {
             open.bgp_id = peer_bgp_id;
-            open.capabilities.push(Capability::GracefulRestart {
-                restart_flags: 0,
-                restart_time: 120,
-                families: vec![],
-            });
+            open.capabilities.push(gr_listing_ipv4());
         }
         existing_peer.send(gr_open).await.unwrap();
 
@@ -6168,11 +6180,7 @@ mod tests {
         let mut candidate_open = peer_open();
         if let BgpMessage::Open(ref mut o) = candidate_open {
             o.bgp_id = peer_bgp_id;
-            o.capabilities.push(Capability::GracefulRestart {
-                restart_flags: 0,
-                restart_time: 120,
-                families: vec![],
-            });
+            o.capabilities.push(gr_listing_ipv4());
         }
         candidate_peer.send(candidate_open).await.unwrap();
 
@@ -6233,11 +6241,7 @@ mod tests {
         let mut gr_open = peer_open();
         if let BgpMessage::Open(ref mut open) = gr_open {
             open.bgp_id = peer_bgp_id;
-            open.capabilities.push(Capability::GracefulRestart {
-                restart_flags: 0,
-                restart_time: 120,
-                families: vec![],
-            });
+            open.capabilities.push(gr_listing_ipv4());
         }
         existing_peer.send(gr_open).await.unwrap();
 
@@ -6265,11 +6269,7 @@ mod tests {
         let mut candidate_open = peer_open();
         if let BgpMessage::Open(ref mut o) = candidate_open {
             o.bgp_id = mismatched_candidate_id;
-            o.capabilities.push(Capability::GracefulRestart {
-                restart_flags: 0,
-                restart_time: 120,
-                families: vec![],
-            });
+            o.capabilities.push(gr_listing_ipv4());
         }
         candidate_peer.send(candidate_open).await.unwrap();
 
@@ -6310,11 +6310,7 @@ mod tests {
         let _sent_open = existing_peer.recv().await.expect("closed before OPEN");
         let mut gr_open = peer_open();
         if let BgpMessage::Open(ref mut open) = gr_open {
-            open.capabilities.push(Capability::GracefulRestart {
-                restart_flags: 0,
-                restart_time: 120,
-                families: vec![],
-            });
+            open.capabilities.push(gr_listing_ipv4());
         }
         existing_peer.send(gr_open).await.unwrap();
         let _ka = existing_peer.recv().await.expect("closed before KEEPALIVE");

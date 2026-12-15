@@ -84,7 +84,7 @@ pub(crate) fn route_to_attributes(
     }
     let rare = route.rare_or_default();
     let aggregator = egress::advertisable_aggregator(rare.aggregator);
-    if !rare.communities.is_empty() {
+    if !rare.communities.is_empty() && communities_sent() {
         attrs.push(PathAttribute::Communities(rare.communities.clone()));
     }
     if !rare.large_communities.is_empty() {
@@ -973,6 +973,15 @@ fn cost_mutant(mutant: CostMutant) -> bool {
     return crate::daemon::mutants::active(mutant.into());
     #[cfg(not(test))]
     false
+}
+
+/// Whether a route's COMMUNITIES go on the wire: always, but under
+/// `Mutant::CommunitiesNotSent` (test builds only).
+fn communities_sent() -> bool {
+    #[cfg(test)]
+    return !crate::daemon::mutants::active(crate::daemon::mutants::Mutant::CommunitiesNotSent);
+    #[cfg(not(test))]
+    true
 }
 
 /// The counted-cost mutants read in this module.
@@ -2132,7 +2141,7 @@ pub(crate) fn route_v6_to_attributes(
     }
     let rare = route.rare_or_default();
     let aggregator = egress::advertisable_aggregator(rare.aggregator);
-    if !rare.communities.is_empty() {
+    if !rare.communities.is_empty() && communities_sent() {
         attrs.push(PathAttribute::Communities(rare.communities.clone()));
     }
     if !rare.large_communities.is_empty() {
