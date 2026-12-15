@@ -99,6 +99,10 @@ impl DaemonState {
     /// Withdraws a batch of locally originated routes in a single propagation
     /// pass.
     pub(crate) fn withdraw_originated_routes(&mut self, nlris: &[Nlri<Ipv4Addr>]) {
+        #[cfg(test)]
+        if super::mutants::active(super::mutants::Mutant::Ipv4OriginatedWithdrawalIgnored) {
+            return;
+        }
         let nlris: Vec<_> = nlris.iter().map(|n| n.masked()).collect();
         self.originated_attrs.released(nlris.len());
         let mut withdrawn = Vec::with_capacity(nlris.len());
