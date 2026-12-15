@@ -97,6 +97,13 @@ impl Scenario {
         matches!(self, Scenario::PartitionShort | Scenario::PartitionLong)
     }
 
+    /// Whether the scenario can run against `router`: the partitions cut
+    /// the link with netem in FRR's container and read FRR's hold time.
+    #[must_use]
+    pub fn runs_on(self, router: super::router::Kind) -> bool {
+        !self.partition() || router == super::router::Kind::Frr
+    }
+
     /// The scenarios `--scenario all` runs, in order.
     pub const ALL: [Scenario; 19] = [
         Scenario::Low,

@@ -103,7 +103,8 @@ routers) before the soak.
 **Scenarios that differ at XRd.** `router-restart` restarts XR's BGP
 process with `process restart bgp`. `partition-short` and `partition-long`
 cut the veth link of the FRR lab with `tc`; here the session runs over the
-management bridge, so they refuse to run at XRd.
+management bridge, so `--scenario all` leaves them out at XRd, and naming
+one there is an error.
 
 **What XR installed** is judged in two more verdicts, per family:
 
