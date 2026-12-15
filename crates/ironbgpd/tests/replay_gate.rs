@@ -32,7 +32,7 @@ use ironbgp_client::{
     error::ClientError,
     types::{DaemonInstanceId, ReplayOutcome, SessionState},
 };
-use ironbgp_session::message::BgpMessage;
+use ironbgp_session::message::{BgpMessage, PathAttribute};
 use tokio::{
     io::AsyncReadExt as _,
     net::{TcpSocket, TcpStream},
@@ -637,4 +637,76 @@ async fn selection_deferral_is_not_used_up_by_the_hold() {
         "advertised {:?} after the release",
         released.elapsed()
     );
+}
+
+/// RFC 7999 §5: "BLACKHOLE (= 0xFFFF029A)". Written out, not taken from the
+/// implementation.
+const BLACKHOLE: u32 = 0xFFFF_029A;
+
+/// A controller's block and unblock, end to end: IPv4 and IPv6 BLACKHOLE
+/// host routes originated over gRPC, and the replay completed, reach the
+/// peer tagged and before both End-of-RIB markers (RFC 4724 §4). Withdrawing
+/// both removes them (RFC 4271 §9.2: a withdrawal is an UPDATE, not a
+/// session reset), and a block made again on the same session reaches the
+/// peer, so the absence was not the session's loss.
+///
+/// From an independent audit of main a85f465c.
+#[tokio::test]
+async fn blackhole_host_routes_are_blocked_unblocked_and_blocked_again_on_one_session() {
+    let peer = RoutePeer::bind().await;
+    let site = held_route_site(LONG, &peer);
+    let mut daemon = site.start().await;
+    let prefixes = ["198.51.100.9/32", "2001:db8:7::9/128"];
+    let blackhole = |prefix: &str| {
+        let mut params = route(prefix);
+        params.communities = vec![BLACKHOLE];
+        params
+    };
+    daemon
+        .client
+        .originate_routes(prefixes.iter().map(|p| blackhole(p)).collect())
+        .await
+        .unwrap();
+    assert_eq!(complete(&mut daemon).await, ReplayOutcome::Released);
+    let mut session = peer.accept(&daemon).await;
+
+    let mut seen = Observed::default();
+    while seen.end_of_rib.len() < 2 {
+        let update = session.next_update().await;
+        if end_of_rib(&update).is_none() {
+            let tagged = update.attributes.iter().any(|a| {
+                matches!(a, PathAttribute::Communities(c) if c.iter().any(|v| v.as_u32() == BLACKHOLE))
+            });
+            assert!(tagged, "missing BLACKHOLE: {update:?}");
+        }
+        seen.record(&update);
+    }
+    assert_eq!(
+        seen.announced,
+        set(&prefixes),
+        "both blocks before End-of-RIB"
+    );
+    assert_eq!(seen.withdrawn, set(&[]));
+
+    daemon
+        .client
+        .withdraw_originated_routes(prefixes.iter().map(|p| (*p).to_owned()).collect())
+        .await
+        .unwrap();
+    let mut removed = Observed::default();
+    while removed.withdrawn != set(&prefixes) {
+        removed.record(&session.next_update().await);
+    }
+    assert_eq!(
+        removed.announced,
+        set(&[]),
+        "nothing announced by the unblock"
+    );
+
+    daemon
+        .client
+        .originate_route(blackhole(prefixes[0]))
+        .await
+        .unwrap();
+    session.expect_announced(&prefixes[..1]).await;
 }

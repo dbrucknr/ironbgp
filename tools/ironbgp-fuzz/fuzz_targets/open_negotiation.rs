@@ -31,8 +31,12 @@
 //   all of them have the same value, then the BGP speaker MUST reject the
 //   connection using the Role Mismatch Notification (code 2, subcode 11)."
 // - RFC 4724 §3: "the receiver of the advertisement MUST ignore all but the
-//   last instance of the Graceful Restart Capability" — so the peer has the
-//   capability whenever any instance is present.
+//   last instance of the Graceful Restart Capability", and §5: the
+//   Established-state collision override applies only "if the Graceful
+//   Restart Capability with one or more AFIs/SAFIs has been received for the
+//   session". So `peer_has_graceful_restart` holds exactly when the last
+//   instance lists a family (#531; a helper-only peer, §3 "does not include
+//   any <AFI, SAFI>", does not qualify).
 //
 // And the converse: an OPEN that breaks none of the rules the session is
 // configured to check reaches Established.
@@ -418,14 +422,18 @@ fuzz_target!(|data: &[u8]| {
         "ASN width (RFC 6793 §4.1); {}",
         ctx()
     );
-    let gr = open
-        .capabilities
-        .iter()
-        .any(|c| matches!(c, Capability::GracefulRestart { .. }));
+    // §3: the last instance; §5: "with one or more AFIs/SAFIs".
+    let mut last_gr_families = None;
+    for c in &open.capabilities {
+        if let Capability::GracefulRestart { families, .. } = c {
+            last_gr_families = Some(families.len());
+        }
+    }
+    let gr = last_gr_families.is_some_and(|n| n > 0);
     assert_eq!(
         fsm.peer_has_graceful_restart(),
         gr,
-        "RFC 4724 §3; {}",
+        "RFC 4724 §3 (last instance), §5 (one or more AFIs/SAFIs); {}",
         ctx()
     );
 });

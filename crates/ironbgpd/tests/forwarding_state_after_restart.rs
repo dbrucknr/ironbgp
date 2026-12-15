@@ -87,6 +87,8 @@ async fn first_run(site: &Site, peer: &RoutePeer) -> (Daemon, Session) {
         [false, false],
         "first start"
     );
+    // No record and no crash setting: not a restart (RFC 4724 §4.2).
+    assert_eq!(session.restart_flags() & 0b1000, 0, "R on the first start");
     assert_eq!(session.initial_update().await, set(&all));
     (daemon, session)
 }
@@ -117,8 +119,9 @@ async fn after_a_planned_restart_the_first_open_claims_preserved_forwarding() {
         [true, true],
         "RFC 4724 §4.1: F after a planned restart, when configuration allows it"
     );
-    // R stays as `restarting` says (false here): the setting does not touch it.
-    assert_eq!(session.restart_flags() & 0b1000, 0, "R");
+    // #531: the record is evidence of a restart, and RFC 4724 §4.1 has the
+    // Restarting Speaker set R (`restarting` is false here).
+    assert_eq!(session.restart_flags() & 0b1000, 0b1000, "R");
     assert_eq!(
         session.initial_update().await,
         set(&KEPT),

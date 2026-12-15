@@ -283,6 +283,8 @@ metrics_address = "0.0.0.0"
 # Plaintext and unauthenticated: lab only. Reflection lets grpcurl call it.
 management = {{ address = "0.0.0.0", allow_insecure = true, reflection = true }}
 graceful_restart_time = {GR_TIME}
+# On the bind-mounted state directory, so it outlives the container's process.
+restart_marker        = "/lab/restart-marker"
 replay_timeout        = {REPLAY_TIMEOUT}
 shutdown_mode         = "{c['shutdown_mode']}"
 forwarding_state_after_restart = {str(c['fbit']).lower()}
