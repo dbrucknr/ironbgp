@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use super::model::{Change, Expected, Family, Net, PeerRoute, State, refused};
 use super::rib::Rib;
-use super::wire::{Capture, Kind};
+use super::wire::{Capture, GrCap, Kind};
 
 /// The outcome of one verdict.
 #[derive(Debug, Clone, Serialize)]
@@ -49,14 +49,93 @@ pub struct Inputs<'a> {
     pub refusal: bool,
     /// Whether the scenario cuts the link (`judge.partition`).
     pub partition: bool,
+    /// Graceful Restart on, with the pilot's settings: the `judge.gr.*`
+    /// verdicts, and what a session's end does at the router.
+    pub gr: Option<Gr<'a>>,
+}
+
+/// How the scenario ends sessions, which decides whether the router keeps
+/// the speaker's routes when one ends (RFC 4724 §4.2, RFC 8538 §4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Reset {
+    /// No session ends.
+    None,
+    /// The speaker's process stops (SIGTERM with `shutdown_mode = "retain"`,
+    /// SIGKILL) and starts again: the connection closes without a
+    /// NOTIFICATION, or, to a peer that exchanged the "N" bit, with a Cease
+    /// that is not a Hard Reset. RFC 4724 §4.2: the Receiving Speaker "MUST
+    /// retain the routes received from the peer ... and MUST mark them as
+    /// stale"; RFC 8538 §4 makes the router follow the same rules after a
+    /// NOTIFICATION other than a Hard Reset once "N" was exchanged.
+    SpeakerRestart,
+    /// Both hold timers expire (a partition longer than the hold time).
+    /// RFC 8538 §4: "When a BGP speaker resets its session due to a
+    /// HOLDTIME expiry, it should generate the relevant BGP NOTIFICATION
+    /// message ... but subsequently MUST follow the rules for the Receiving
+    /// Speaker", for a speaker of RFC 8538, that is, when the "N" bit was
+    /// exchanged. Without it, RFC 4724 §4: "the normal BGP procedures MUST
+    /// be followed when the TCP session terminates due to the sending or
+    /// receiving of a BGP NOTIFICATION message": the router removes them.
+    HoldExpiry,
+    /// The router's BGP process restarts: it is the Restarting Speaker and
+    /// keeps no Adj-RIB-In, so the session's end takes the routes.
+    RouterRestart,
+}
+
+/// What the Graceful Restart verdicts are judged from.
+pub struct Gr<'a> {
+    /// The Restart Time the speaker is configured to advertise.
+    pub restart_time: u64,
+    /// When each speaker process started (host time), in order.
+    pub starts: &'a [f64],
+    /// Each `CompleteReplay` that answered: when, and its outcome.
+    pub replays: &'a [(f64, String)],
+    pub reset: Reset,
+    /// The router's table read while the session was down, with the time
+    /// of the read: what it retained.
+    pub outage_reads: &'a [(f64, BTreeMap<Family, Rib>)],
+}
+
+/// Whether both OPENs of `stream` carried the "N" bit (RFC 8538 §2).
+fn n_exchanged(opens: &BTreeMap<(u64, bool), (f64, Option<GrCap>)>, stream: u64) -> bool {
+    [true, false].iter().all(|side| {
+        opens
+            .get(&(stream, *side))
+            .and_then(|(_, g)| g.as_ref())
+            .is_some_and(|g| g.notification)
+    })
+}
+
+/// Whether the router keeps the speaker's routes, stale, when `stream`
+/// ends (`Reset`).
+fn retains(
+    gr: Option<&Gr>,
+    opens: &BTreeMap<(u64, bool), (f64, Option<GrCap>)>,
+    stream: u64,
+) -> bool {
+    match gr.map(|g| g.reset) {
+        None | Some(Reset::None | Reset::RouterRestart) => false,
+        Some(Reset::SpeakerRestart) => true,
+        Some(Reset::HoldExpiry) => n_exchanged(opens, stream),
+    }
 }
 
 /// The names of the verdicts a run declares, for `families`.
 #[must_use]
-pub fn declared(refusal: bool, partition: bool) -> Vec<String> {
+pub fn declared(refusal: bool, partition: bool, gr: Option<GrDeclared>) -> Vec<String> {
     let mut v = vec!["judge.sessions".to_owned()];
     if partition {
         v.push("judge.partition".to_owned());
+    }
+    if let Some(g) = gr {
+        v.push("judge.gr.open".to_owned());
+        for f in Family::ALL {
+            v.push(format!("judge.gr.eor.{}", f.name()));
+            if g.outage_reads {
+                v.push(format!("judge.gr.retained.{}", f.name()));
+            }
+        }
     }
     for f in Family::ALL {
         for name in VERDICTS {
@@ -67,6 +146,13 @@ pub fn declared(refusal: bool, partition: bool) -> Vec<String> {
         }
     }
     v
+}
+
+/// Which Graceful Restart verdicts a run declares: `judge.gr.retained.*`
+/// only where the router's table is read during an outage.
+#[derive(Debug, Clone, Copy)]
+pub struct GrDeclared {
+    pub outage_reads: bool,
 }
 
 /// Verdicts judged per family.
@@ -132,7 +218,7 @@ fn wire(cap: &Capture) -> Wire {
         let s = w.span.entry(m.stream).or_insert((m.t, m.t));
         s.0 = s.0.min(m.t);
         s.1 = s.1.max(m.t);
-        if m.from_speaker && matches!(m.kind, Kind::Update { .. }) {
+        if m.from_speaker && matches!(m.kind, Kind::Update { .. } | Kind::EndOfRib(_)) {
             first_update.entry(m.stream).or_insert(m.t);
         }
         match &m.kind {
@@ -294,6 +380,21 @@ fn percentile(sorted: &[f64], q: f64) -> Option<f64> {
 pub fn judge(inp: &Inputs) -> Vec<Check> {
     let w = wire(inp.capture);
     let mut out = Vec::new();
+    // The first OPEN of each side of each connection, and every End-of-RIB
+    // the speaker sent: `(time, stream, family)`.
+    let mut opens: BTreeMap<(u64, bool), (f64, Option<GrCap>)> = BTreeMap::new();
+    let mut eors: Vec<(f64, u64, Family)> = Vec::new();
+    for m in &inp.capture.msgs {
+        match &m.kind {
+            Kind::Open(g) => {
+                opens
+                    .entry((m.stream, m.from_speaker))
+                    .or_insert((m.t, g.clone()));
+            }
+            Kind::EndOfRib(f) if m.from_speaker => eors.push((m.t, m.stream, *f)),
+            _ => {}
+        }
+    }
 
     // As many sessions as the scenario caused, and the last one still up
     // when the capture stopped: no scenario closes the session it ends in
@@ -395,23 +496,15 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
             .sum()
     };
 
-    // The state each session ended with is gone when its connection closes
-    // (the first FIN or RST on it); the last session's is the end. Without a
-    // close in the capture, the next session's start stands in: later than
-    // the real close, so it excuses no more than the close would.
-    let stream_end: BTreeMap<u64, f64> = w
-        .span
+    let ends = session_ends(inp.capture, &w, &sessions);
+    let stream_end: BTreeMap<u64, f64> = ends.iter().map(|(s, e)| (*s, e.at)).collect();
+    let ends_detail: Vec<Value> = ends
         .iter()
-        .filter(|(s, _)| Some(**s) != w.last && sessions.contains(s))
-        .map(|(s, (start, end))| {
-            let next = w
-                .span
-                .iter()
-                .filter(|(o, (b, _))| sessions.contains(o) && *b > *start)
-                .map(|(_, (b, _))| *b)
-                .reduce(f64::min);
-            let at = inp.capture.closes.get(s).copied().or(next).unwrap_or(*end);
-            (*s, at)
+        .map(|(s, e)| {
+            json!({
+                "stream": s, "close": e.close, "next_session": e.next,
+                "hold_bound": e.held, "end": e.at, "decided_by": e.by,
+            })
         })
         .collect();
 
@@ -545,7 +638,53 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
                 .flatten()
                 .map(|(t, _, r)| (*t, r.as_deref(), false))
                 .collect();
-            tl.extend(stream_end.values().map(|t| (*t, None, true)));
+            // With Graceful Restart the router may keep the route, stale,
+            // past the session's end: then what takes it away is the next
+            // End-of-RIB for the family (RFC 4724 §4.2: "Once the
+            // End-of-RIB marker for an address family is received from the
+            // peer, it MUST immediately remove any routes from the peer that
+            // are still marked as stale"), and the reset stands in only
+            // from then.
+            tl.extend(
+                stream_end
+                    .iter()
+                    .filter_map(|(s, t)| {
+                        if retains(inp.gr.as_ref(), &opens, *s) {
+                            // §4.2 again: an OPEN of the next session whose
+                            // Forwarding State bit for the family is clear
+                            // has the router "immediately remove all the
+                            // stale routes", at once.
+                            let flushed = opens
+                                .iter()
+                                .filter(|((_, sp), (o, g))| {
+                                    *sp && *o > *t
+                                        && g.as_ref().and_then(|g| g.forwarding(f)) != Some(true)
+                                })
+                                .map(|(_, (o, _))| *o)
+                                .reduce(f64::min);
+                            let eor = eors
+                                .iter()
+                                .find(|(e, _, ef)| *ef == f && *e > *t)
+                                .map(|(e, _, _)| *e);
+                            let gone = match (flushed, eor) {
+                                (Some(a), Some(b)) => a.min(b),
+                                (a, b) => a.or(b)?,
+                            };
+                            // End-of-RIB removes only routes "still marked
+                            // as stale": one a later session sent again
+                            // before it is fresh, and its own UPDATEs (in
+                            // `tl` already) say what became of it.
+                            let sent_again = w.events.get(p).is_some_and(|evs| {
+                                evs.iter()
+                                    .any(|(te, se, _)| se != s && *te > *t && *te <= gone)
+                            });
+                            (!sent_again).then_some(gone)
+                        } else {
+                            Some(*t)
+                        }
+                    })
+                    .map(|t| (t, None, true)),
+            );
             tl.sort_by(|a, b| a.0.total_cmp(&b.0));
             for (k, c) in changes.iter().enumerate() {
                 let withdraw = matches!(c.state, State::Absent);
@@ -577,8 +716,15 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
                             if *reset && d <= limit {
                                 by_reset += 1;
                                 if by_reset_examples.len() < EXAMPLES {
+                                    let how = if eors.iter().any(|(e, _, _)| (e - t).abs() < 1e-9) {
+                                        "End-of-RIB of the next session"
+                                    } else if opens.values().any(|(o, _)| (o - t).abs() < 1e-9) {
+                                        "next OPEN without the Forwarding State bit"
+                                    } else {
+                                        "session closed"
+                                    };
                                     by_reset_examples.push(format!(
-                                        "{p} (withdrawal {}): session closed {:.3} s later",
+                                        "{p} (withdrawal {}): {how} {:.3} s later",
                                         c.seq, d
                                     ));
                                 }
@@ -624,6 +770,7 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
                 "p50_s": percentile(&lat, 0.5), "p99_s": percentile(&lat, 0.99),
                 "max_s": lat.last(),
                 "examples": late,
+                "session_ends": ends_detail,
             }),
         ));
 
@@ -762,6 +909,421 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
             out.push(c);
         }
     }
+    if let Some(g) = &inp.gr {
+        out.extend(gr_checks(inp, g, &w, &opens, &eors));
+    }
+    out
+}
+
+/// The wire state `stream` ended with, for `f`: its UPDATEs folded.
+/// When the router lost a session other than the last: the earliest of
+/// three bounds, each of which the router's session cannot outlast.
+struct SessionEnd {
+    /// The first FIN or RST of the connection in the capture. A cut link
+    /// can keep it out of the capture until long after (seen at XRd, where
+    /// the cut drops BGP only and XR's RST came after the restore).
+    close: Option<f64>,
+    /// The first message of the next session (a stream in which the speaker
+    /// sent an UPDATE, so one the router accepted). With Graceful Restart
+    /// the router "MUST treat the subsequent open connection from the peer
+    /// as an indication of the termination of the old TCP session" (RFC
+    /// 4724 §4.2); without it, "a connection collision with an existing BGP
+    /// connection that is in the Established state causes closing of the
+    /// newly created connection" (RFC 4271 §6.8), so a new session the
+    /// router accepted means the old one was gone.
+    next: Option<f64>,
+    /// The negotiated Hold Time after the speaker's last captured message
+    /// on the connection. RFC 4271 §4.2: the router calculates "the value
+    /// of the Hold Timer by using the smaller of its configured Hold Time
+    /// and the Hold Time received in the OPEN message", the "maximum number
+    /// of seconds that may elapse between the receipt of successive
+    /// KEEPALIVE and/or UPDATE messages from the sender"; §6.5 and §8
+    /// (HoldTimer_Expires, Event 10): when it expires the router "releases
+    /// all BGP resources" and "drops the TCP connection". Every message the
+    /// speaker sent counts as heard, which can only make the bound later. A
+    /// message the router heard and the capture missed would make it early;
+    /// the capture's drop count and byte checks (`harness.capture`) rule
+    /// that out.
+    held: Option<f64>,
+    at: f64,
+    by: &'static str,
+}
+
+fn session_ends(cap: &Capture, w: &Wire, sessions: &BTreeSet<u64>) -> BTreeMap<u64, SessionEnd> {
+    w.span
+        .iter()
+        .filter(|(s, _)| Some(**s) != w.last && sessions.contains(s))
+        .map(|(s, (start, end))| {
+            let next = w
+                .span
+                .iter()
+                .filter(|(o, (b, _))| sessions.contains(o) && *b > *start)
+                .map(|(_, (b, _))| *b)
+                .reduce(f64::min);
+            let held = match (
+                cap.hold_times.get(&(*s, true)),
+                cap.hold_times.get(&(*s, false)),
+            ) {
+                // A Hold Time is two octets (RFC 4271 §4.2): exact in f64.
+                (Some(a), Some(b)) if (*a).min(*b) > 0 => cap
+                    .msgs
+                    .iter()
+                    .filter(|m| m.stream == *s && m.from_speaker)
+                    .map(|m| m.t)
+                    .reduce(f64::max)
+                    .map(|last| last + f64::from(u16::try_from((*a).min(*b)).unwrap_or(u16::MAX))),
+                _ => None,
+            };
+            let close = cap.closes.get(s).copied();
+            let (at, by) = [
+                (close, "close"),
+                (next, "next session"),
+                (held, "hold time"),
+            ]
+            .into_iter()
+            .filter_map(|(t, by)| t.map(|t| (t, by)))
+            .reduce(|a, b| if b.0 < a.0 { b } else { a })
+            .unwrap_or((*end, "last message"));
+            (
+                *s,
+                SessionEnd {
+                    close,
+                    next,
+                    held,
+                    at,
+                    by,
+                },
+            )
+        })
+        .collect()
+}
+
+fn stream_end_state(w: &Wire, stream: u64, f: Family) -> BTreeMap<Net, Arc<PeerRoute>> {
+    let mut out = BTreeMap::new();
+    for (p, evs) in w.events.iter().filter(|(p, _)| p.family() == f) {
+        if let Some((_, _, r)) = evs.iter().rev().find(|(_, s, _)| *s == stream)
+            && let Some(r) = r
+        {
+            out.insert(*p, r.clone());
+        }
+    }
+    out
+}
+
+/// The Graceful Restart verdicts (`--graceful-restart`), each derived from
+/// RFC 4724, RFC 8538 and the ADRs, never from what the daemon does:
+///
+/// - `judge.gr.open`: every OPEN the speaker sent carries the capability
+///   with the configured Restart Time, the "N" bit (RFC 8538 §2), IPv4 and
+///   IPv6 unicast and nothing else, the Forwarding State bit and the
+///   Restart State bit each as below; and the router's OPENs carry the
+///   capability too (without it the lab tests nothing).
+///   - R (RFC 4724 §4.1: "the Restarting Speaker MUST set the "Restart
+///     State" bit"; §4.2: it "MUST NOT be set unless the Receiving Speaker
+///     has restarted"; ADR-027's amendment, #531): set exactly on the OPENs
+///     a process sends after a restart until it has had a session.
+///   - F: on a session the process re-establishes, set (RFC 8538 §4: "Once
+///     the session is re-established, both BGP speakers SHOULD set their
+///     Forwarding State bit to 1"; ADR-073 decision 1); on a process's first
+///     session, set when a `CompleteReplay` of that process released the
+///     replay hold before it (`forwarding_state_after_crash = "replay"`,
+///     ADR-073's amendment), clear otherwise (RFC 4724 §4.1: "can be set
+///     only if the forwarding state has indeed been preserved").
+/// - `judge.gr.eor.<f>`: every session carries one End-of-RIB for `f` from
+///   the speaker (RFC 4724 §4.1: "Once the initial update is complete for an
+///   address family ... the End-of-RIB marker MUST be sent"), not before its
+///   process's `CompleteReplay` (ADR-062: "End-of-RIB is never sent for an
+///   originated table the controller has not declared complete"), and after
+///   every route of the table the session started with.
+/// - `judge.gr.retained.<f>`: while the session was down, the router held
+///   exactly what the last session had sent it, every route stale, where
+///   `Reset` says it retains (RFC 4724 §4.2), or nothing from the speaker
+///   where it does not; and at the end it holds no stale route (§4.2:
+///   removed at End-of-RIB).
+#[allow(clippy::too_many_lines)]
+fn gr_checks(
+    inp: &Inputs,
+    g: &Gr,
+    w: &Wire,
+    opens: &BTreeMap<(u64, bool), (f64, Option<GrCap>)>,
+    eors: &[(f64, u64, Family)],
+) -> Vec<Check> {
+    let mut out = Vec::new();
+    let sessions = inp.capture.sessions();
+    // The process (index into `starts`) an event at `t` belongs to.
+    let process = |t: f64| g.starts.iter().rposition(|s| *s <= t);
+    let replayed = |k: usize, before: f64| {
+        let from = g.starts[k];
+        g.replays
+            .iter()
+            .any(|(t, o)| *t >= from && *t <= before && o == "Released")
+    };
+    // Sessions (streams with an UPDATE from the speaker) by their start.
+    let session_starts: Vec<(u64, f64)> = sessions
+        .iter()
+        .filter_map(|s| w.span.get(s).map(|(a, _)| (*s, *a)))
+        .collect();
+
+    let mut problems = Vec::new();
+    let mut detail = Vec::new();
+    for ((stream, from_speaker), (t, cap)) in opens {
+        let who = if *from_speaker { "speaker" } else { "router" };
+        let Some(cap) = cap else {
+            problems.push(format!(
+                "the {who}'s OPEN at {t:.3} (stream {stream}) has no Graceful Restart capability"
+            ));
+            continue;
+        };
+        detail.push(json!({
+            "stream": stream, "from": who, "t": t, "restart": cap.restart,
+            "notification": cap.notification, "time": cap.time, "afs": cap.afs,
+        }));
+        if !from_speaker {
+            continue;
+        }
+        let Some(k) = process(*t) else {
+            problems.push(format!(
+                "speaker OPEN at {t:.3} before any start was logged"
+            ));
+            continue;
+        };
+        let from = g.starts[k];
+        // A session this process had before this OPEN.
+        let had_session = session_starts
+            .iter()
+            .any(|(s, a)| s != stream && *a >= from && *a < *t);
+        let want_r = k > 0 && !had_session;
+        let want_f = had_session || replayed(k, *t);
+        let mut bad = Vec::new();
+        if cap.restart != want_r {
+            bad.push(format!(
+                "R = {}, expected {}",
+                u8::from(cap.restart),
+                u8::from(want_r)
+            ));
+        }
+        if !cap.notification {
+            bad.push("no N bit".to_owned());
+        }
+        if cap.time != g.restart_time {
+            bad.push(format!(
+                "Restart Time {}, expected {}",
+                cap.time, g.restart_time
+            ));
+        }
+        let mut afs: Vec<(u64, u64)> = cap.afs.iter().map(|(a, s, _)| (*a, *s)).collect();
+        afs.sort_unstable();
+        if afs != [(1, 1), (2, 1)] {
+            bad.push(format!("families {afs:?}, expected IPv4 and IPv6 unicast"));
+        }
+        for f in Family::ALL {
+            if let Some(fwd) = cap.forwarding(f)
+                && fwd != want_f
+            {
+                bad.push(format!(
+                    "F({}) = {}, expected {}",
+                    f.name(),
+                    u8::from(fwd),
+                    u8::from(want_f)
+                ));
+            }
+        }
+        if !bad.is_empty() {
+            problems.push(format!(
+                "speaker OPEN at {t:.3} (stream {stream}, process {}): {}",
+                k + 1,
+                bad.join(", ")
+            ));
+        }
+    }
+    if !opens.keys().any(|(_, sp)| *sp) {
+        problems.push("no OPEN from the speaker was captured".into());
+    }
+    let n = problems.len();
+    out.push(check(
+        "judge.gr.open".into(),
+        &problems,
+        n,
+        json!({ "opens": detail, "starts": g.starts, "replays": g.replays }),
+    ));
+
+    for f in Family::ALL {
+        let mut problems = Vec::new();
+        let mut detail = Vec::new();
+        for (stream, start) in &session_starts {
+            let mine: Vec<f64> = eors
+                .iter()
+                .filter(|(_, s, ef)| s == stream && *ef == f)
+                .map(|(t, _, _)| *t)
+                .collect();
+            let Some(&first) = mine.first() else {
+                problems.push(format!("session {stream}: no End-of-RIB"));
+                continue;
+            };
+            if let Some(k) = process(*start)
+                && !g
+                    .replays
+                    .iter()
+                    .any(|(t, _)| *t >= g.starts[k] && *t <= first)
+            {
+                problems.push(format!(
+                    "session {stream}: End-of-RIB at {first:.3} before its process's CompleteReplay"
+                ));
+            }
+            // The table the session must send before End-of-RIB: every
+            // prefix whose last request came before the cutoff, and none
+            // since, up to End-of-RIB. The cutoff is a second before the
+            // session's first message (RFC 4724 §4.1: End-of-RIB "after it
+            // completes the initial update"), or the process's last
+            // CompleteReplay before End-of-RIB if that is later: ADR-062,
+            // "End-of-RIB is never sent while any prefix whose latest change
+            // was accepted before `CompleteReplay` is unsent". A replay ends
+            // just before the call, so often less than a second before the
+            // session.
+            let cutoff = process(*start)
+                .and_then(|k| {
+                    g.replays
+                        .iter()
+                        .filter(|(t, _)| *t >= g.starts[k] && *t <= first)
+                        .map(|(t, _)| *t)
+                        .reduce(f64::max)
+                })
+                .map_or(*start - 1.0, |r| r.max(*start - 1.0));
+            let mut late = Vec::new();
+            for (p, changes) in inp.expected.changes.iter().filter(|(p, _)| p.family() == f) {
+                let Some(c) = changes.iter().rev().find(|c| c.t < cutoff) else {
+                    continue;
+                };
+                if changes.iter().any(|c| c.t >= cutoff && c.t <= first) {
+                    continue;
+                }
+                let State::Present(want) = &c.state else {
+                    continue;
+                };
+                let sent = w.events.get(p).is_some_and(|evs| {
+                    evs.iter()
+                        .any(|(t, s, r)| s == stream && *t <= first && r.as_deref() == Some(want))
+                });
+                if !sent {
+                    late.push(p.to_string());
+                }
+            }
+            if !late.is_empty() {
+                problems.push(format!(
+                    "session {stream}: End-of-RIB at {first:.3} before {} route(s) of its initial table, e.g. {}",
+                    late.len(),
+                    late.iter().take(3).cloned().collect::<Vec<_>>().join(", ")
+                ));
+            }
+            detail.push(json!({"stream": stream, "eor": mine, "session_start": start}));
+        }
+        let n = problems.len();
+        out.push(check(
+            format!("judge.gr.eor.{}", f.name()),
+            &problems,
+            n,
+            json!({ "sessions": detail }),
+        ));
+    }
+
+    if !g.outage_reads.is_empty() {
+        for f in Family::ALL {
+            let mut problems = Vec::new();
+            let mut detail = Vec::new();
+            for (t, ribs) in g.outage_reads {
+                // The session the outage ended: the last to start before
+                // the read.
+                let Some((prev, _)) = session_starts
+                    .iter()
+                    .filter(|(_, a)| *a < *t)
+                    .max_by(|a, b| a.1.total_cmp(&b.1))
+                else {
+                    problems.push(format!("read at {t:.3}: no session before it"));
+                    continue;
+                };
+                let keep = retains(Some(g), opens, *prev);
+                let want: BTreeMap<Net, PeerRoute> = if keep {
+                    stream_end_state(w, *prev, f)
+                        .into_iter()
+                        .filter(|(p, _)| !refused(p))
+                        .map(|(p, r)| (p, (*r).clone()))
+                        .collect()
+                } else {
+                    BTreeMap::new()
+                };
+                let Some(rib) = ribs.get(&f) else {
+                    problems.push(format!("read at {t:.3}: the table was not read"));
+                    continue;
+                };
+                let missing: Vec<String> = want
+                    .keys()
+                    .filter(|p| !rib.routes.contains_key(p))
+                    .map(ToString::to_string)
+                    .collect();
+                let extra: Vec<String> = rib
+                    .routes
+                    .keys()
+                    .filter(|p| !want.contains_key(p))
+                    .map(ToString::to_string)
+                    .collect();
+                let changed: Vec<String> = want
+                    .iter()
+                    .filter_map(|(p, r)| {
+                        rib.routes
+                            .get(p)
+                            .filter(|got| *got != r)
+                            .map(|got| format!("{p}: {}", diff_routes(r, got)))
+                    })
+                    .collect();
+                let fresh: Vec<String> = rib
+                    .routes
+                    .keys()
+                    .filter(|p| !rib.stale.contains(p))
+                    .map(ToString::to_string)
+                    .collect();
+                for (what, list) in [
+                    ("missing (not retained)", &missing),
+                    ("held that the last session did not leave", &extra),
+                    ("held with other attributes", &changed),
+                    ("held but not marked stale", &fresh),
+                ] {
+                    if !list.is_empty() {
+                        problems.push(format!(
+                            "read at {t:.3} after session {prev} ({}): {} route(s) {what}, e.g. {}",
+                            if keep { "retains" } else { "flushes" },
+                            list.len(),
+                            list.iter().take(3).cloned().collect::<Vec<_>>().join(", ")
+                        ));
+                    }
+                }
+                detail.push(json!({
+                    "read_at": t, "after_session": prev, "router_retains": keep,
+                    "expected": want.len(), "held": rib.routes.len(), "stale": rib.stale.len(),
+                }));
+            }
+            if let Some(rib) = inp.rib.get(&f)
+                && !rib.stale.is_empty()
+            {
+                problems.push(format!(
+                    "at the end the router still marks {} route(s) stale, e.g. {}",
+                    rib.stale.len(),
+                    rib.stale
+                        .iter()
+                        .take(3)
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            let n = problems.len();
+            out.push(check(
+                format!("judge.gr.retained.{}", f.name()),
+                &problems,
+                n,
+                json!({ "reads": detail }),
+            ));
+        }
+    }
     out
 }
 
@@ -797,7 +1359,7 @@ mod tests {
                 t: 0.5,
                 stream: 0,
                 from_speaker: true,
-                kind: Kind::Open,
+                kind: Kind::Open(None),
             });
             for f in Family::ALL {
                 c.rib.insert(f, Rib::default());
@@ -847,6 +1409,10 @@ mod tests {
         }
 
         fn run(&self, sessions: usize) -> BTreeMap<String, Check> {
+            self.run_with(sessions, None)
+        }
+
+        fn run_with(&self, sessions: usize, gr: Option<Gr>) -> BTreeMap<String, Check> {
             let expected = Expected::fold(&self.ledger);
             let mut msgs = self.msgs.clone();
             msgs.sort_by(|a, b| a.t.total_cmp(&b.t));
@@ -868,6 +1434,7 @@ mod tests {
                 expect_sessions: sessions,
                 refusal: false,
                 partition: self.partition,
+                gr,
             })
             .into_iter()
             .map(|c| (c.id.clone(), c))
@@ -940,7 +1507,7 @@ mod tests {
     fn a_correct_run_passes_every_verdict() {
         let r = good().run(1);
         assert_eq!(failed(&r), Vec::<&str>::new(), "{r:#?}");
-        assert_eq!(r.len(), declared(false, false).len());
+        assert_eq!(r.len(), declared(false, false, None).len());
     }
 
     #[test]
@@ -1124,7 +1691,7 @@ mod tests {
             t: 30.0,
             stream: 1,
             from_speaker: true,
-            kind: Kind::Open,
+            kind: Kind::Open(None),
         });
         c.send(30.1, 1, "198.18.0.1/32", Some(&a(1)));
         c.send(30.1, 1, "2001:db8:1::/48", Some(&a(2)));
@@ -1136,11 +1703,222 @@ mod tests {
             t: 30.0,
             stream: 1,
             from_speaker: true,
-            kind: Kind::Open,
+            kind: Kind::Open(None),
         });
         c.send(30.1, 1, "198.18.0.1/32", Some(&a(1)));
         let f = c.run(2);
         assert!(!f["judge.wire.set.ipv6"].pass);
+    }
+
+    /// RFC 4271 §4.2 and §6.5: a session whose close the capture misses
+    /// (the cut link dropped it) ended at the latest a negotiated hold time
+    /// after the router last heard the speaker on it, so a withdrawal asked
+    /// for after that needs no UPDATE. Without the hold times the next
+    /// session's start stands in, as before.
+    #[test]
+    fn a_session_ends_a_hold_time_after_the_router_last_heard_it() {
+        let case = |holds: bool| {
+            let mut c = good();
+            if holds {
+                c.closes.clear();
+            }
+            c.ask(
+                30.0,
+                What::Withdraw {
+                    prefix: n("198.18.0.1/32"),
+                },
+            );
+            // No close captured; the next session starts at 60.
+            c.msgs.push(Msg {
+                t: 60.0,
+                stream: 1,
+                from_speaker: true,
+                kind: Kind::Open(None),
+            });
+            c.send(60.1, 1, "2001:db8:1::/48", Some(&a(2)));
+            c.rib.get_mut(&Family::Ipv4).unwrap().routes.clear();
+            c
+        };
+        let run = |c: &Case, hold: Option<u64>| {
+            let expected = Expected::fold(&c.ledger);
+            let mut msgs = c.msgs.clone();
+            msgs.sort_by(|a, b| a.t.total_cmp(&b.t));
+            let mut cap = Capture {
+                msgs,
+                closes: c.closes.clone(),
+                ..Capture::default()
+            };
+            if let Some(h) = hold {
+                cap.hold_times.insert((0, true), 90);
+                cap.hold_times.insert((0, false), h);
+            }
+            let filtered = BTreeMap::new();
+            judge(&Inputs {
+                expected: &expected,
+                capture: &cap,
+                rib: &c.rib,
+                filtered: &filtered,
+                latency_limit: 10.0,
+                withdraw_limit: 5.0,
+                expect_sessions: 2,
+                refusal: false,
+                partition: false,
+                gr: None,
+            })
+            .into_iter()
+            .map(|c| (c.id.clone(), c))
+            .collect::<BTreeMap<_, _>>()
+        };
+        let c = case(true);
+        // Last speaker message at 20.1, hold min(90, 9) = 9: ended by 29.1,
+        // before the withdrawal at 30.
+        let r = run(&c, Some(9));
+        assert_eq!(failed(&r), Vec::<&str>::new(), "{r:#?}");
+        // A hold of 90 ends it at 110.1, after the next session's start
+        // (60): that stands in, 30 s late.
+        assert_eq!(failed(&run(&c, Some(180))), vec!["judge.latency.ipv4"]);
+        assert_eq!(failed(&run(&c, None)), vec!["judge.latency.ipv4"]);
+    }
+
+    /// The hold-time bound's fixture: `good()`'s session (the speaker last
+    /// sent at 20.1) with no close captured unless `close`, a withdrawal of
+    /// 198.18.0.1/32 asked at `asked` and never sent, any `extra` speaker
+    /// messages on the old connection, and a next session at 60 that leaves
+    /// the prefix out. Judged with the router's OPEN offering `hold` (the
+    /// speaker's offers 90), or with no Hold Time decoded.
+    fn held_case(asked: f64, close: Option<f64>, extra: &[(f64, Kind)]) -> Case {
+        let mut c = good();
+        c.closes.clear();
+        if let Some(t) = close {
+            c.closes.insert(0, t);
+        }
+        c.ask(
+            asked,
+            What::Withdraw {
+                prefix: n("198.18.0.1/32"),
+            },
+        );
+        for (t, kind) in extra {
+            c.msgs.push(Msg {
+                t: *t,
+                stream: 0,
+                from_speaker: true,
+                kind: kind.clone(),
+            });
+        }
+        c.msgs.push(Msg {
+            t: 60.0,
+            stream: 1,
+            from_speaker: true,
+            kind: Kind::Open(None),
+        });
+        c.send(60.1, 1, "2001:db8:1::/48", Some(&a(2)));
+        c.rib.get_mut(&Family::Ipv4).unwrap().routes.clear();
+        c
+    }
+
+    fn judge_held(c: &Case, hold: Option<u64>) -> BTreeMap<String, Check> {
+        let expected = Expected::fold(&c.ledger);
+        let mut msgs = c.msgs.clone();
+        msgs.sort_by(|a, b| a.t.total_cmp(&b.t));
+        let mut cap = Capture {
+            msgs,
+            closes: c.closes.clone(),
+            ..Capture::default()
+        };
+        if let Some(h) = hold {
+            cap.hold_times.insert((0, true), 90);
+            cap.hold_times.insert((0, false), h);
+        }
+        let filtered = BTreeMap::new();
+        judge(&Inputs {
+            expected: &expected,
+            capture: &cap,
+            rib: &c.rib,
+            filtered: &filtered,
+            latency_limit: 10.0,
+            withdraw_limit: 5.0,
+            expect_sessions: 2,
+            refusal: false,
+            partition: false,
+            gr: None,
+        })
+        .into_iter()
+        .map(|c| (c.id.clone(), c))
+        .collect()
+    }
+
+    fn decided_by(r: &BTreeMap<String, Check>) -> &str {
+        r["judge.latency.ipv4"].detail["session_ends"][0]["decided_by"]
+            .as_str()
+            .unwrap()
+    }
+
+    /// Negative control for the hold-time bound: a speaker the router still
+    /// heard after the cut (a KEEPALIVE at 40 restarts the router's Hold
+    /// Timer, RFC 4271 §8 Event 26) keeps the session up until 49, so a
+    /// withdrawal asked at 30 and never sent is 19 s late, though without
+    /// that KEEPALIVE the session would have ended at 29.1, before it.
+    #[test]
+    fn a_speaker_heard_after_the_cut_keeps_its_session_up() {
+        let quiet = judge_held(&held_case(30.0, None, &[]), Some(9));
+        assert_eq!(failed(&quiet), Vec::<&str>::new(), "{quiet:#?}");
+        assert_eq!(decided_by(&quiet), "hold time");
+        let heard = judge_held(&held_case(30.0, None, &[(40.0, Kind::Keepalive)]), Some(9));
+        assert_eq!(failed(&heard), vec!["judge.latency.ipv4"], "{heard:#?}");
+        assert_eq!(decided_by(&heard), "hold time");
+        assert_eq!(
+            heard["judge.latency.ipv4"].detail["session_ends"][0]["end"],
+            json!(49.0)
+        );
+    }
+
+    /// Negative control for the hold-time bound: a withdrawal asked while
+    /// the router still held the session (at 15, which ended at 29.1) and
+    /// never sent still fails latency with the bound in place: the end
+    /// stands in for it only within the withdrawal limit.
+    #[test]
+    fn a_withdrawal_lost_before_the_hold_time_ran_out_still_fails() {
+        let r = judge_held(&held_case(15.0, None, &[]), Some(9));
+        assert_eq!(failed(&r), vec!["judge.latency.ipv4"], "{r:#?}");
+        assert_eq!(decided_by(&r), "hold time");
+        // Within the withdrawal limit of that end, the end stands in, and
+        // is counted as doing so.
+        let r = judge_held(&held_case(25.0, None, &[]), Some(9));
+        assert_eq!(failed(&r), Vec::<&str>::new(), "{r:#?}");
+        assert_eq!(
+            r["judge.latency.ipv4"].detail["withdrawals_delivered_by_reset"],
+            json!(1)
+        );
+    }
+
+    /// Positive control: when the captured RST comes before the hold-time
+    /// bound (a late RST that is the true end), the bound changes nothing:
+    /// every verdict is the same with the Hold Times decoded and without.
+    #[test]
+    fn a_close_before_the_hold_time_bound_decides_as_before() {
+        for asked in [30.0, 36.0] {
+            let c = held_case(asked, Some(40.0), &[]);
+            let with = judge_held(&c, Some(90));
+            let without = judge_held(&c, None);
+            assert_eq!(decided_by(&with), "close");
+            assert_eq!(decided_by(&without), "close");
+            let verdicts = |r: &BTreeMap<String, Check>| {
+                r.values()
+                    .map(|c| (c.id.clone(), c.pass, c.reason.clone()))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(verdicts(&with), verdicts(&without), "asked at {asked}");
+        }
+        // At 30 the RST at 40 is 10 s late; at 36, 4 s: within the limit.
+        assert_eq!(
+            failed(&judge_held(&held_case(30.0, Some(40.0), &[]), Some(90))),
+            vec!["judge.latency.ipv4"]
+        );
+        assert_eq!(
+            failed(&judge_held(&held_case(36.0, Some(40.0), &[]), Some(90))),
+            Vec::<&str>::new()
+        );
     }
 
     /// A withdrawal the speaker never sends, then a session reset: the new
@@ -1167,7 +1945,7 @@ mod tests {
                 t: 41.0,
                 stream: 1,
                 from_speaker: true,
-                kind: Kind::Open,
+                kind: Kind::Open(None),
             });
             c.send(41.1, 1, "2001:db8:1::/48", Some(&a(2)));
             c.rib.get_mut(&Family::Ipv4).unwrap().routes.clear();
@@ -1391,5 +2169,452 @@ mod tests {
             r["judge.partition"].reason.contains("never restored"),
             "{r:#?}"
         );
+    }
+
+    // ---- Graceful Restart (`--graceful-restart`) ----
+
+    fn gr_cap(r: bool, n: bool, f: bool) -> GrCap {
+        GrCap {
+            restart: r,
+            notification: n,
+            time: 120,
+            afs: vec![(1, 1, f), (2, 1, f)],
+        }
+    }
+
+    /// A speaker restart with Graceful Restart, worked by hand from RFC
+    /// 4724 and the ADRs. Process 1 starts at 0 and completes its (empty)
+    /// replay at 0.2; session 0 (OPENs at 0.5, R = 0 on a first start, F = 1
+    /// after `CompleteReplay`, ADR-073's amendment) carries the table and
+    /// End-of-RIB. The speaker is killed at 30 (the router retains, §4.2);
+    /// the controller withdraws 198.18.0.2/32 at 31 while it is down;
+    /// process 2 starts at 31.5 and completes its replay at 33; session 1
+    /// (OPENs at 33.5: R = 1 after a restart, F = 1) resends the other two
+    /// routes and End-of-RIB at 33.7, which takes the withdrawn one away.
+    struct GrFix {
+        c: Case,
+        starts: Vec<f64>,
+        replays: Vec<(f64, String)>,
+        reset: Reset,
+        reads: Vec<(f64, BTreeMap<Family, Rib>)>,
+    }
+
+    impl GrFix {
+        fn new() -> Self {
+            let mut c = Case::new();
+            c.msgs.clear();
+            let open = |t: f64, stream: u64, sp: bool, g: GrCap| Msg {
+                t,
+                stream,
+                from_speaker: sp,
+                kind: Kind::Open(Some(g)),
+            };
+            let eor = |t: f64, stream: u64, f: Family| Msg {
+                t,
+                stream,
+                from_speaker: true,
+                kind: Kind::EndOfRib(f),
+            };
+            c.msgs.push(open(0.5, 0, true, gr_cap(false, true, true)));
+            c.msgs.push(open(0.5, 0, false, gr_cap(false, true, false)));
+            c.msgs.push(eor(0.6, 0, Family::Ipv4));
+            c.msgs.push(eor(0.6, 0, Family::Ipv6));
+            for (p, fam) in [
+                ("198.18.0.1/32", Family::Ipv4),
+                ("198.18.0.2/32", Family::Ipv4),
+                ("2001:db8:1::/48", Family::Ipv6),
+            ] {
+                let _ = fam;
+                c.ask(
+                    1.0,
+                    What::Announce {
+                        prefix: n(p),
+                        attrs: a(1),
+                    },
+                );
+                c.send(1.1, 0, p, Some(&a(1)));
+            }
+            c.closes.insert(0, 30.0);
+            c.ask(
+                31.0,
+                What::Withdraw {
+                    prefix: n("198.18.0.2/32"),
+                },
+            );
+            c.msgs.push(open(33.5, 1, true, gr_cap(true, true, true)));
+            c.msgs
+                .push(open(33.5, 1, false, gr_cap(false, true, false)));
+            c.send(33.6, 1, "198.18.0.1/32", Some(&a(1)));
+            c.send(33.6, 1, "2001:db8:1::/48", Some(&a(1)));
+            c.msgs.push(eor(33.7, 1, Family::Ipv4));
+            c.msgs.push(eor(33.7, 1, Family::Ipv6));
+            c.hold("198.18.0.1/32", &a(1));
+            c.hold("2001:db8:1::/48", &a(1));
+            // While down, the router held session 0's routes, stale.
+            let mut read = BTreeMap::new();
+            for f in Family::ALL {
+                read.insert(f, Rib::default());
+            }
+            for p in ["198.18.0.1/32", "198.18.0.2/32", "2001:db8:1::/48"] {
+                let p = n(p);
+                let rib = read.get_mut(&p.family()).unwrap();
+                rib.routes
+                    .insert(p, super::super::model::peer_route(p.family(), &a(1)));
+                rib.stale.insert(p);
+            }
+            GrFix {
+                c,
+                starts: vec![0.0, 31.5],
+                replays: vec![(0.2, "Released".into()), (33.0, "Released".into())],
+                reset: Reset::SpeakerRestart,
+                reads: vec![(32.0, read)],
+            }
+        }
+
+        fn run(&self) -> BTreeMap<String, Check> {
+            self.c.run_with(
+                2,
+                Some(Gr {
+                    restart_time: 120,
+                    starts: &self.starts,
+                    replays: &self.replays,
+                    reset: self.reset,
+                    outage_reads: &self.reads,
+                }),
+            )
+        }
+
+        /// The speaker's OPEN of `stream`.
+        fn open(&mut self, stream: u64) -> &mut GrCap {
+            self.c
+                .msgs
+                .iter_mut()
+                .find_map(|m| match &mut m.kind {
+                    Kind::Open(Some(g)) if m.stream == stream && m.from_speaker => Some(g),
+                    _ => None,
+                })
+                .unwrap()
+        }
+
+        fn drop_eor(&mut self, stream: u64, f: Family) {
+            self.c
+                .msgs
+                .retain(|m| !(m.stream == stream && matches!(m.kind, Kind::EndOfRib(e) if e == f)));
+        }
+    }
+
+    #[test]
+    fn a_graceful_speaker_restart_passes_every_verdict() {
+        let r = GrFix::new().run();
+        assert_eq!(failed(&r), Vec::<&str>::new(), "{r:#?}");
+        for v in [
+            "judge.gr.open",
+            "judge.gr.eor.ipv4",
+            "judge.gr.retained.ipv4",
+        ] {
+            assert!(r.contains_key(v), "{v} not judged");
+        }
+        // The withdrawal made while the speaker was down was taken away by
+        // End-of-RIB, 2.7 s after it was asked for, and counted.
+        assert_eq!(
+            r["judge.latency.ipv4"].detail["withdrawals_delivered_by_reset"],
+            1
+        );
+    }
+
+    /// RFC 4724 §4.1 and §4.2: R only after a restart, and only until the
+    /// process has had a session.
+    #[test]
+    fn a_restart_state_bit_out_of_place_fails_open() {
+        let mut g = GrFix::new();
+        g.open(0).restart = true;
+        assert_eq!(failed(&g.run()), vec!["judge.gr.open"]);
+        let mut g = GrFix::new();
+        g.open(1).restart = false;
+        assert_eq!(failed(&g.run()), vec!["judge.gr.open"]);
+    }
+
+    /// ADR-073's amendment: F after a crash only when `CompleteReplay`
+    /// released the hold before the session; RFC 8538 §4: F on a session
+    /// re-established within a process.
+    #[test]
+    fn the_forwarding_state_bit_follows_the_replay() {
+        let mut g = GrFix::new();
+        g.open(1).afs[0].2 = false;
+        assert_eq!(failed(&g.run()), vec!["judge.gr.open"]);
+        // Released by the timeout: F must be clear, and it was set.
+        let mut g = GrFix::new();
+        g.replays[1].1 = "TimedOut".into();
+        assert_eq!(failed(&g.run()), vec!["judge.gr.open"]);
+        // ... and clear passes.
+        g.open(1).afs = vec![(1, 1, false), (2, 1, false)];
+        assert_eq!(failed(&g.run()), Vec::<&str>::new());
+        // A session re-established in the same process: F = 1, R = 0.
+        let mut g = GrFix::new();
+        g.starts = vec![0.0];
+        g.replays.truncate(1);
+        g.open(1).restart = false;
+        assert_eq!(failed(&g.run()), Vec::<&str>::new());
+        g.open(1).afs[1].2 = false;
+        assert_eq!(failed(&g.run()), vec!["judge.gr.open"]);
+    }
+
+    /// RFC 4724 §4.2 and #531: R stays on only until the restarted process
+    /// has had a session; a later session of the same process clears it.
+    #[test]
+    fn a_second_session_of_a_restarted_process_clears_r() {
+        let mut g = GrFix::new();
+        g.c.closes.insert(1, 39.0);
+        g.c.msgs.push(Msg {
+            t: 40.0,
+            stream: 2,
+            from_speaker: true,
+            kind: Kind::Open(Some(gr_cap(false, true, true))),
+        });
+        g.c.msgs.push(Msg {
+            t: 40.0,
+            stream: 2,
+            from_speaker: false,
+            kind: Kind::Open(Some(gr_cap(false, true, false))),
+        });
+        g.c.send(40.1, 2, "198.18.0.1/32", Some(&a(1)));
+        g.c.send(40.1, 2, "2001:db8:1::/48", Some(&a(1)));
+        for f in Family::ALL {
+            g.c.msgs.push(Msg {
+                t: 40.2,
+                stream: 2,
+                from_speaker: true,
+                kind: Kind::EndOfRib(f),
+            });
+        }
+        let run = |g: &GrFix| {
+            g.c.run_with(
+                3,
+                Some(Gr {
+                    restart_time: 120,
+                    starts: &g.starts,
+                    replays: &g.replays,
+                    reset: g.reset,
+                    outage_reads: &g.reads,
+                }),
+            )
+        };
+        let r = run(&g);
+        assert_eq!(failed(&r), Vec::<&str>::new(), "{r:#?}");
+        g.open(2).restart = true;
+        assert_eq!(failed(&run(&g)), vec!["judge.gr.open"]);
+    }
+
+    #[test]
+    fn a_wrong_restart_time_n_bit_or_family_list_fails_open() {
+        let mut g = GrFix::new();
+        g.open(0).time = 90;
+        assert_eq!(failed(&g.run()), vec!["judge.gr.open"]);
+        let mut g = GrFix::new();
+        g.open(1).notification = false;
+        assert_eq!(failed(&g.run()), vec!["judge.gr.open"]);
+        let mut g = GrFix::new();
+        g.open(1).afs.pop();
+        assert_eq!(failed(&g.run()), vec!["judge.gr.open"]);
+        // The router without the capability: the lab tests nothing.
+        let mut g = GrFix::new();
+        for m in &mut g.c.msgs {
+            if !m.from_speaker {
+                m.kind = Kind::Open(None);
+            }
+        }
+        assert!(failed(&g.run()).contains(&"judge.gr.open"));
+    }
+
+    /// RFC 4724 §4.2: without End-of-RIB the router keeps the withdrawn
+    /// route stale, so the withdrawal is never delivered.
+    #[test]
+    fn a_missing_end_of_rib_fails_eor_and_leaves_the_withdrawal_undelivered() {
+        let mut g = GrFix::new();
+        g.drop_eor(1, Family::Ipv4);
+        let r = g.run();
+        assert_eq!(
+            failed(&r),
+            vec!["judge.gr.eor.ipv4", "judge.latency.ipv4"],
+            "{r:#?}"
+        );
+    }
+
+    /// RFC 4724 §4.2: a new OPEN with the Forwarding State bit clear has the
+    /// router remove the stale routes at once, so that OPEN, not End-of-RIB,
+    /// takes away a route withdrawn in the outage (the replay released by
+    /// its timeout, ADR-073's amendment, and no End-of-RIB, ADR-062).
+    #[test]
+    fn an_open_without_the_forwarding_state_bit_flushes_the_stale_routes() {
+        let mut g = GrFix::new();
+        g.replays[1].1 = "TimedOut".into();
+        g.open(1).afs = vec![(1, 1, false), (2, 1, false)];
+        g.drop_eor(1, Family::Ipv4);
+        g.drop_eor(1, Family::Ipv6);
+        let r = g.run();
+        assert_eq!(
+            failed(&r),
+            vec!["judge.gr.eor.ipv4", "judge.gr.eor.ipv6"],
+            "{r:#?}"
+        );
+        assert_eq!(
+            r["judge.latency.ipv4"].detail["withdrawals_delivered_by_reset"],
+            1
+        );
+        // With F set and no End-of-RIB, nothing takes it away.
+        g.open(1).afs = vec![(1, 1, true), (2, 1, true)];
+        g.replays[1].1 = "Released".into();
+        assert!(failed(&g.run()).contains(&"judge.latency.ipv4"));
+    }
+
+    /// ADR-062: never before `CompleteReplay`; RFC 4724 §4.1: after the
+    /// initial update.
+    #[test]
+    fn an_early_end_of_rib_fails_eor() {
+        let mut g = GrFix::new();
+        g.replays[1].0 = 33.8;
+        let f = g.run();
+        assert!(
+            f["judge.gr.eor.ipv4"]
+                .reason
+                .contains("before its process's CompleteReplay"),
+            "{f:#?}"
+        );
+        assert!(!f["judge.gr.eor.ipv6"].pass);
+        // End-of-RIB before a route of the table the session started with.
+        let mut g = GrFix::new();
+        for m in &mut g.c.msgs {
+            if m.stream == 1 && matches!(m.kind, Kind::EndOfRib(Family::Ipv4)) {
+                m.t = 33.55;
+            }
+        }
+        g.c.msgs.sort_by(|a, b| a.t.total_cmp(&b.t));
+        let r = g.run();
+        assert_eq!(failed(&r), vec!["judge.gr.eor.ipv4"], "{r:#?}");
+    }
+
+    /// ADR-062: "End-of-RIB is never sent while any prefix whose latest
+    /// change was accepted before `CompleteReplay` is unsent". The replay
+    /// is the controller announcing its table again just before the call,
+    /// and so less than a second before the session: those routes are the
+    /// session's initial table all the same (Codex review of #605).
+    #[test]
+    fn an_end_of_rib_before_the_replayed_table_fails_eor() {
+        let replayed = |g: &mut GrFix| {
+            for p in ["198.18.0.1/32", "2001:db8:1::/48"] {
+                g.c.ask(
+                    32.8,
+                    What::Announce {
+                        prefix: n(p),
+                        attrs: a(1),
+                    },
+                );
+            }
+        };
+        let mut g = GrFix::new();
+        replayed(&mut g);
+        let r = g.run();
+        assert_eq!(failed(&r), Vec::<&str>::new(), "{r:#?}");
+        // The replayed IPv4 route goes only after End-of-RIB.
+        let mut g = GrFix::new();
+        replayed(&mut g);
+        for m in &mut g.c.msgs {
+            if m.stream == 1
+                && m.t < 33.65
+                && let Kind::Update { announced, .. } = &m.kind
+                && announced.iter().any(|(p, _)| p.family() == Family::Ipv4)
+            {
+                m.t = 33.8;
+            }
+        }
+        g.c.msgs.sort_by(|a, b| a.t.total_cmp(&b.t));
+        let r = g.run();
+        assert_eq!(failed(&r), vec!["judge.gr.eor.ipv4"], "{r:#?}");
+    }
+
+    /// RFC 4724 §4.2: End-of-RIB removes the routes "still marked as
+    /// stale". A route the new session has already sent again is fresh, so
+    /// End-of-RIB does not take it away and cannot stand in for its
+    /// withdrawal (Codex review of #605).
+    #[test]
+    fn end_of_rib_does_not_stand_in_for_a_route_sent_again() {
+        let mut g = GrFix::new();
+        g.c.ask(
+            33.65,
+            What::Withdraw {
+                prefix: n("198.18.0.1/32"),
+            },
+        );
+        g.c.send(50.0, 1, "198.18.0.1/32", None);
+        g.c.rib.get_mut(&Family::Ipv4).unwrap().routes.clear();
+        let r = g.run();
+        assert_eq!(failed(&r), vec!["judge.latency.ipv4"], "{r:#?}");
+        // Sent within the limit, it passes.
+        let mut g = GrFix::new();
+        g.c.ask(
+            33.65,
+            What::Withdraw {
+                prefix: n("198.18.0.1/32"),
+            },
+        );
+        g.c.send(34.0, 1, "198.18.0.1/32", None);
+        g.c.rib.get_mut(&Family::Ipv4).unwrap().routes.clear();
+        let r = g.run();
+        assert_eq!(failed(&r), Vec::<&str>::new(), "{r:#?}");
+    }
+
+    /// RFC 4724 §4.2: retained, all of it, marked stale; nothing stale at
+    /// the end.
+    #[test]
+    fn what_the_router_held_during_the_outage_is_judged() {
+        let mut g = GrFix::new();
+        g.reads[0]
+            .1
+            .get_mut(&Family::Ipv4)
+            .unwrap()
+            .routes
+            .remove(&n("198.18.0.2/32"));
+        assert_eq!(failed(&g.run()), vec!["judge.gr.retained.ipv4"]);
+        let mut g = GrFix::new();
+        g.reads[0].1.get_mut(&Family::Ipv6).unwrap().stale.clear();
+        assert_eq!(failed(&g.run()), vec!["judge.gr.retained.ipv6"]);
+        let mut g = GrFix::new();
+        g.c.rib
+            .get_mut(&Family::Ipv4)
+            .unwrap()
+            .stale
+            .insert(n("198.18.0.1/32"));
+        assert_eq!(failed(&g.run()), vec!["judge.gr.retained.ipv4"]);
+    }
+
+    /// RFC 4724 §4 and RFC 8538 §4: a hold-timer expiry is a graceful end
+    /// only once "N" was exchanged. Without it the router must flush, the
+    /// close stands in for the withdrawal, and retained routes fail.
+    #[test]
+    fn a_hold_expiry_retains_only_with_the_n_bit() {
+        let mut g = GrFix::new();
+        g.reset = Reset::HoldExpiry;
+        g.starts = vec![0.0];
+        g.replays.truncate(1);
+        g.open(1).restart = false;
+        assert_eq!(failed(&g.run()), Vec::<&str>::new());
+        for m in &mut g.c.msgs {
+            if let Kind::Open(Some(c)) = &mut m.kind
+                && !m.from_speaker
+            {
+                c.notification = false;
+            }
+        }
+        let r = g.run();
+        assert_eq!(
+            failed(&r),
+            vec!["judge.gr.retained.ipv4", "judge.gr.retained.ipv6"],
+            "{r:#?}"
+        );
+        // Flushed, as RFC 4724 §4 requires without "N": passes.
+        for rib in g.reads[0].1.values_mut() {
+            *rib = Rib::default();
+        }
+        assert_eq!(failed(&g.run()), Vec::<&str>::new());
     }
 }

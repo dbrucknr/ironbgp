@@ -29,9 +29,43 @@ pub struct Msg {
     pub kind: Kind,
 }
 
+/// The Graceful Restart capability of an OPEN (RFC 4724 §3, code 64):
+/// the Restart State bit (R), RFC 8538's Notification bit (N), the Restart
+/// Time, and each address family with its Forwarding State bit (F).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrCap {
+    pub restart: bool,
+    pub notification: bool,
+    pub time: u64,
+    /// `(AFI, SAFI, F)`, in the order sent.
+    pub afs: Vec<(u64, u64, bool)>,
+}
+
+impl GrCap {
+    /// The Forwarding State bit for `f` (unicast), or `None` when the
+    /// family is not listed.
+    #[must_use]
+    pub fn forwarding(&self, f: Family) -> Option<bool> {
+        let afi = match f {
+            Family::Ipv4 => 1,
+            Family::Ipv6 => 2,
+        };
+        self.afs
+            .iter()
+            .find(|(a, s, _)| *a == afi && *s == 1)
+            .map(|(_, _, fwd)| *fwd)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Kind {
-    Open,
+    /// An OPEN, with its Graceful Restart capability if it had one.
+    Open(Option<GrCap>),
+    /// An End-of-RIB marker (RFC 4724 §2): for IPv4 unicast an UPDATE with
+    /// no withdrawn routes, no path attributes and no NLRI; for another
+    /// family an UPDATE whose only attribute is an empty MP_UNREACH_NLRI of
+    /// that family.
+    EndOfRib(Family),
     Keepalive,
     Notification,
     /// ROUTE-REFRESH (RFC 2918) for one address family, when its AFI is
@@ -78,6 +112,8 @@ pub struct Capture {
     /// Frames whose messages were framed by `delivered` and decoded again
     /// (`replace_frames`), because tshark read fewer bytes in them.
     pub recovered: Vec<u64>,
+    /// The Hold Time of each side's OPEN, per (stream, from the speaker).
+    pub hold_times: BTreeMap<(u64, bool), u64>,
 }
 
 /// A message tshark did not decode because it is longer than 4,096 octets.
@@ -101,7 +137,7 @@ impl Capture {
     pub fn sessions(&self) -> BTreeSet<u64> {
         self.msgs
             .iter()
-            .filter(|m| m.from_speaker && matches!(m.kind, Kind::Update { .. }))
+            .filter(|m| m.from_speaker && matches!(m.kind, Kind::Update { .. } | Kind::EndOfRib(_)))
             .map(|m| m.stream)
             .collect()
     }
@@ -630,15 +666,14 @@ fn frame(v: &Value, cap: &mut Capture) {
             continue;
         };
         let kind = match ty {
-            1 => {
-                let mut caps = Vec::new();
-                find_with(m, "bgp.cap.type", &mut caps);
-                if caps.iter().any(|c| num(c, "bgp.cap.type") == Some(6)) {
-                    cap.extended.insert((stream, from_speaker));
+            1 => match open(m, stream, from_speaker, cap) {
+                Ok(k) => k,
+                Err(e) => {
+                    cap.problems.push(format!("OPEN at {t}: {e}"));
+                    continue;
                 }
-                Kind::Open
-            }
-            2 => match update(m) {
+            },
+            2 => match update_or_end_of_rib(m) {
                 Ok(k) => k,
                 Err(e) => {
                     cap.problems.push(format!("UPDATE at {t}: {e}"));
@@ -936,6 +971,144 @@ fn prefixes(v: Option<&Value>) -> Result<Vec<Net>, String> {
         }
     }
     Ok(out)
+}
+
+/// An UPDATE, or an End-of-RIB marker (`end_of_rib`) when it carries no
+/// route.
+fn update_or_end_of_rib(m: &Value) -> Result<Kind, String> {
+    match update(m)? {
+        Kind::Update {
+            withdrawn,
+            announced,
+        } if withdrawn.is_empty() && announced.is_empty() => Ok(match end_of_rib(m)? {
+            Some(f) => Kind::EndOfRib(f),
+            // An End-of-RIB of a family the judge does not track (XRd's BMP
+            // sends labeled unicast's, SAFI 4).
+            None => Kind::Update {
+                withdrawn,
+                announced,
+            },
+        }),
+        k => Ok(k),
+    }
+}
+
+/// An OPEN: notes the Extended Message capability (RFC 8654 §3, code 6)
+/// in `cap`, and reads the Graceful Restart capability (code 64), of which
+/// RFC 4724 §3 sends one; which of several a receiver uses is not the
+/// judge's to guess.
+fn open(m: &Value, stream: u64, from_speaker: bool, cap: &mut Capture) -> Result<Kind, String> {
+    if let Some(h) = num(m, "bgp.open.holdtime") {
+        cap.hold_times.insert((stream, from_speaker), h);
+    }
+    let mut caps = Vec::new();
+    find_with(m, "bgp.cap.type", &mut caps);
+    if caps.iter().any(|c| num(c, "bgp.cap.type") == Some(6)) {
+        cap.extended.insert((stream, from_speaker));
+    }
+    let gr: Vec<&Value> = caps
+        .iter()
+        .copied()
+        .filter(|c| num(c, "bgp.cap.type") == Some(64))
+        .collect();
+    match gr.as_slice() {
+        [] => Ok(Kind::Open(None)),
+        [c] => gr_cap(c).map(|g| Kind::Open(Some(g))),
+        _ => Err(format!("{} Graceful Restart capabilities", gr.len())),
+    }
+}
+
+/// The Graceful Restart capability (RFC 4724 §3) from tshark's fields:
+/// the flags and Restart Time (`bgp.cap.gr.timers.*`), then one AFI, SAFI
+/// and flags octet per family (`bgp.cap.gr.afi`, `.safi`, `.flag`), whose
+/// most significant bit is the Forwarding State bit.
+fn gr_cap(c: &Value) -> Result<GrCap, String> {
+    let mut t = Vec::new();
+    find_with(c, "bgp.cap.gr.timers.restart_time", &mut t);
+    let [timers] = t.as_slice() else {
+        return Err(format!(
+            "Graceful Restart capability without its timers: {c}"
+        ));
+    };
+    let bit = |k: &str| -> Result<bool, String> {
+        match s(timers, k) {
+            Some("1" | "True" | "true") => Ok(true),
+            Some("0" | "False" | "false") => Ok(false),
+            other => Err(format!("{k}: {other:?}")),
+        }
+    };
+    let col = |k: &str| -> Vec<Option<u64>> {
+        c.get(k)
+            .map(as_list)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|x| {
+                x.as_str().and_then(|x| {
+                    x.strip_prefix("0x")
+                        .map_or_else(|| x.parse().ok(), |h| u64::from_str_radix(h, 16).ok())
+                })
+            })
+            .collect()
+    };
+    let (afi, safi, flag) = (
+        col("bgp.cap.gr.afi"),
+        col("bgp.cap.gr.safi"),
+        col("bgp.cap.gr.flag"),
+    );
+    if afi.len() != safi.len() || afi.len() != flag.len() {
+        return Err(format!("Graceful Restart families do not line up: {c}"));
+    }
+    let mut afs = Vec::new();
+    for i in 0..afi.len() {
+        match (afi[i], safi[i], flag[i]) {
+            (Some(a), Some(sf), Some(fl)) => afs.push((a, sf, fl & 0x80 != 0)),
+            _ => return Err(format!("Graceful Restart family {i} unreadable: {c}")),
+        }
+    }
+    Ok(GrCap {
+        restart: bit("bgp.cap.gr.timers.restart_flag")?,
+        notification: bit("bgp.cap.gr.timers.notification_flag")?,
+        time: num(timers, "bgp.cap.gr.timers.restart_time")
+            .ok_or("Graceful Restart capability without a Restart Time")?,
+        afs,
+    })
+}
+
+/// The family of an UPDATE that carries no route (RFC 4724 §2): none for
+/// IPv4 unicast, which has no attributes at all; otherwise its only
+/// attribute is an MP_UNREACH_NLRI (code 15) with no prefix: `None` for a
+/// family other than IPv4 or IPv6 unicast. Anything else empty is not an
+/// End-of-RIB, and a problem.
+fn end_of_rib(m: &Value) -> Result<Option<Family>, String> {
+    let attrs = m
+        .get("bgp.update.path_attributes")
+        .and_then(|a| a.get("bgp.update.path_attribute"))
+        .map(as_list)
+        .unwrap_or_default();
+    match attrs.as_slice() {
+        [] => Ok(Some(Family::Ipv4)),
+        [a] if num(a, "bgp.update.path_attribute.type_code") == Some(15) => {
+            let mut afi = Vec::new();
+            find_with(a, "bgp.update.path_attribute.mp_unreach_nlri.afi", &mut afi);
+            let mut safi = Vec::new();
+            find_with(
+                a,
+                "bgp.update.path_attribute.mp_unreach_nlri.safi",
+                &mut safi,
+            );
+            let get = |v: &[&Value], k: &str| v.first().and_then(|o| num(o, k));
+            match (
+                get(&afi, "bgp.update.path_attribute.mp_unreach_nlri.afi"),
+                get(&safi, "bgp.update.path_attribute.mp_unreach_nlri.safi"),
+            ) {
+                (Some(1), Some(1)) => Ok(Some(Family::Ipv4)),
+                (Some(2), Some(1)) => Ok(Some(Family::Ipv6)),
+                (Some(_), Some(_)) => Ok(None),
+                other => Err(format!("an empty MP_UNREACH_NLRI for {other:?}")),
+            }
+        }
+        _ => Err("an UPDATE with attributes and no route".into()),
+    }
 }
 
 /// Every object under `v` (itself included) that has the key `key`.
@@ -1860,5 +2033,109 @@ mod tests {
         }}}]);
         let cap = decode(frame.to_string().as_bytes()).unwrap();
         assert_eq!(cap.problems.len(), 1);
+    }
+
+    /// tshark 4.6's fields for the speaker's capability, as captured in the
+    /// lab (2026-12-15): flags and timers 0x4078 (RFC 4724 §3: R is the most
+    /// significant bit, then RFC 8538's N; a Restart Time of 0x078 = 120),
+    /// then IPv4 and IPv6 unicast with flags 0x80 (F, the most significant
+    /// bit). One family comes as plain strings, not lists.
+    #[test]
+    fn the_graceful_restart_capability_is_read_as_sent() {
+        let two: Value = serde_json::from_str(
+            r#"{"bgp.cap.type": "64", "bgp.cap.length": "10", "bgp.cap.gr.timers": "0x4078",
+                "bgp.cap.gr.timers_tree": {"bgp.cap.gr.timers.restart_flag": "0",
+                  "bgp.cap.gr.timers.notification_flag": "1", "bgp.cap.gr.timers.restart_time": "120"},
+                "bgp.cap.gr.afi": ["1", "2"], "bgp.cap.gr.safi": ["1", "1"],
+                "bgp.cap.gr.flag": ["0x80", "0x00"]}"#,
+        )
+        .unwrap();
+        let g = gr_cap(&two).unwrap();
+        assert!(!g.restart && g.notification);
+        assert_eq!(g.time, 120);
+        assert_eq!(g.forwarding(Family::Ipv4), Some(true));
+        assert_eq!(g.forwarding(Family::Ipv6), Some(false));
+        let one: Value = serde_json::from_str(
+            r#"{"bgp.cap.type": "64", "bgp.cap.gr.timers_tree": {"bgp.cap.gr.timers.restart_flag": "1",
+                  "bgp.cap.gr.timers.notification_flag": "0", "bgp.cap.gr.timers.restart_time": "90"},
+                "bgp.cap.gr.afi": "2", "bgp.cap.gr.safi": "1", "bgp.cap.gr.flag": "0x80"}"#,
+        )
+        .unwrap();
+        let g = gr_cap(&one).unwrap();
+        assert!(g.restart && !g.notification);
+        assert_eq!(g.afs, vec![(2, 1, true)]);
+        assert_eq!(g.forwarding(Family::Ipv4), None);
+        // Helper mode only (RFC 4724 §4: no family), as XR sends without
+        // `bgp graceful-restart`.
+        let none: Value = serde_json::from_str(
+            r#"{"bgp.cap.type": "64", "bgp.cap.gr.timers_tree": {"bgp.cap.gr.timers.restart_flag": "0",
+                  "bgp.cap.gr.timers.notification_flag": "0", "bgp.cap.gr.timers.restart_time": "0"}}"#,
+        )
+        .unwrap();
+        assert!(gr_cap(&none).unwrap().afs.is_empty());
+        // Families that do not line up are a problem, not a guess.
+        let bad: Value = serde_json::from_str(
+            r#"{"bgp.cap.type": "64", "bgp.cap.gr.timers_tree": {"bgp.cap.gr.timers.restart_flag": "0",
+                  "bgp.cap.gr.timers.notification_flag": "0", "bgp.cap.gr.timers.restart_time": "0"},
+                "bgp.cap.gr.afi": ["1", "2"], "bgp.cap.gr.safi": "1", "bgp.cap.gr.flag": "0x80"}"#,
+        )
+        .unwrap();
+        assert!(gr_cap(&bad).is_err());
+    }
+
+    /// RFC 4724 §2: IPv4 unicast's End-of-RIB is an UPDATE with nothing in
+    /// it; another family's has only an empty MP_UNREACH_NLRI of it. tshark
+    /// 4.6's fields as captured.
+    #[test]
+    fn end_of_rib_markers_are_told_by_family() {
+        let v4: Value = serde_json::from_str(
+            r#"{"bgp.length": "23", "bgp.type": "2", "bgp.update.withdrawn_routes.length": "0",
+                "bgp.update.path_attributes.length": "0"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            update_or_end_of_rib(&v4),
+            Ok(Kind::EndOfRib(Family::Ipv4))
+        ));
+        let mp = |afi: &str, safi: &str| -> Value {
+            serde_json::from_str(&format!(
+                r#"{{"bgp.length": "29", "bgp.type": "2", "bgp.update.withdrawn_routes.length": "0",
+                    "bgp.update.path_attributes.length": "6", "bgp.update.path_attributes": {{
+                    "bgp.update.path_attribute": {{"bgp.update.path_attribute.type_code": "15",
+                    "bgp.update.path_attribute.mp_unreach_nlri.afi": "{afi}",
+                    "bgp.update.path_attribute.mp_unreach_nlri.safi": "{safi}",
+                    "bgp.update.path_attribute.mp_unreach_nlri": ""}}}}}}"#
+            ))
+            .unwrap()
+        };
+        assert!(matches!(
+            update_or_end_of_rib(&mp("2", "1")),
+            Ok(Kind::EndOfRib(Family::Ipv6))
+        ));
+        assert!(matches!(
+            update_or_end_of_rib(&mp("1", "1")),
+            Ok(Kind::EndOfRib(Family::Ipv4))
+        ));
+        // Labeled unicast (SAFI 4), which XRd's BMP marks: not a family the
+        // judge tracks, so an empty UPDATE that changes nothing.
+        assert!(matches!(
+            update_or_end_of_rib(&mp("1", "4")),
+            Ok(Kind::Update { withdrawn, announced }) if withdrawn.is_empty() && announced.is_empty()
+        ));
+    }
+
+    /// RFC 4271 §4.2: the OPEN's Hold Time, as tshark 4.6 names it
+    /// (`bgp.open.holdtime`, as captured at XRd, 2026-12-15).
+    #[test]
+    fn the_open_hold_time_is_kept_per_side() {
+        let m: Value = serde_json::from_str(
+            r#"{"bgp.type": "1", "bgp.open.version": "4", "bgp.open.myas": "64496",
+                "bgp.open.holdtime": "90", "bgp.open.identifier": "198.51.100.2"}"#,
+        )
+        .unwrap();
+        let mut cap = Capture::default();
+        assert!(matches!(open(&m, 3, true, &mut cap), Ok(Kind::Open(None))));
+        assert_eq!(cap.hold_times.get(&(3, true)), Some(&90));
+        assert_eq!(cap.hold_times.get(&(3, false)), None);
     }
 }

@@ -20,6 +20,10 @@ use super::model::{Net, Origin, PeerRoute, SPEAKER_V4};
 pub struct Rib {
     pub routes: BTreeMap<Net, PeerRoute>,
     pub unselected: Vec<String>,
+    /// Routes whose selected path from the speaker the router marks stale
+    /// (RFC 4724 §4.2: kept after the session ended, until End-of-RIB or a
+    /// timer): FRR's `"stale": true`.
+    pub stale: BTreeSet<Net>,
 }
 
 /// Parses `show bgp <afi> unicast detail json`.
@@ -48,6 +52,9 @@ pub fn parse_rib(text: &str) -> Result<Rib, String> {
         };
         match paths.iter().find(|x| from_speaker(x) && best(x)) {
             Some(path) => {
+                if path.get("stale").and_then(Value::as_bool) == Some(true) {
+                    rib.stale.insert(p);
+                }
                 rib.routes.insert(p, route(key, path)?);
             }
             None => rib.unselected.push(key.clone()),

@@ -7,6 +7,7 @@
 //! 198.18.0.0/16 (RFC 2544) for the small scenarios, 100.64.0.0/10
 //! (RFC 6598) for the large ones; IPv6 2001:db8::/32 (RFC 3849).
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use clap::ValueEnum;
@@ -52,11 +53,12 @@ pub enum Scenario {
     V6Only,
     /// The link to the router cut for a sixth of the hold time, with
     /// changes made meanwhile: the session must survive and the changes
-    /// arrive once the link is back. FRR only.
+    /// arrive once the link is back. At `XRd`, BGP alone is cut.
     PartitionShort,
     /// The link cut for longer than the hold time, with changes made
     /// meanwhile: both ends' hold timers expire, and a new session must
-    /// bring the router to the controller's table. FRR only.
+    /// bring the router to the controller's table. At `XRd`, BGP alone is
+    /// cut.
     PartitionLong,
     /// The router's BGP process restarts under churn (FRR: bgpd killed and
     /// started again by watchfrr; XRd: `process restart bgp`).
@@ -73,6 +75,11 @@ pub enum Scenario {
     /// has applied a whole batch but before the answer is read; the batch
     /// is then sent again. (`reconnect` cuts mid-batch.)
     Cuts,
+    /// ironbgpd killed (SIGKILL) under a table; while it is down the
+    /// controller withdraws routes, a route's expiry passes and a new route
+    /// is wanted; the new process gets the resulting table. The router must
+    /// end with exactly that table.
+    SpeakerOutage,
 }
 
 impl Scenario {
@@ -97,15 +104,16 @@ impl Scenario {
         matches!(self, Scenario::PartitionShort | Scenario::PartitionLong)
     }
 
-    /// Whether the scenario can run against `router`: the partitions cut
-    /// the link with netem in FRR's container and read FRR's hold time.
+    /// Whether the scenario can run against `router`: every one can since
+    /// the partitions cut BGP alone at `XRd` (`link_qdisc`).
     #[must_use]
     pub fn runs_on(self, router: super::router::Kind) -> bool {
-        !self.partition() || router == super::router::Kind::Frr
+        let _ = router;
+        true
     }
 
     /// The scenarios `--scenario all` runs, in order.
-    pub const ALL: [Scenario; 19] = [
+    pub const ALL: [Scenario; 20] = [
         Scenario::Low,
         Scenario::V4Only,
         Scenario::V6Only,
@@ -124,6 +132,7 @@ impl Scenario {
         Scenario::RouterRestart,
         Scenario::PartitionShort,
         Scenario::PartitionLong,
+        Scenario::SpeakerOutage,
         Scenario::Load,
     ];
 
@@ -154,6 +163,7 @@ impl Scenario {
             Scenario::ControllerRestart => controller_restart(ctx).await,
             Scenario::Duplicates => duplicates(ctx).await,
             Scenario::Cuts => cuts(ctx).await,
+            Scenario::SpeakerOutage => speaker_outage(ctx).await,
         }
     }
 }
@@ -168,6 +178,9 @@ pub struct Ctx<'a> {
     pub sessions: usize,
     /// Times ironbgpd will have started: 1, plus each restart.
     pub starts: usize,
+    /// The router's table read while the session was down
+    /// (`run::reads_outage`): what it retained.
+    pub outage_reads: Vec<(f64, BTreeMap<Family, super::rib::Rib>)>,
 }
 
 impl Ctx<'_> {
@@ -220,6 +233,69 @@ impl Ctx<'_> {
     /// Stops ironbgpd with `signal`; the entrypoint starts it again. Waits
     /// for the new process's API, then replays every wanted route.
     async fn restart_daemon(&mut self, phase: &str, signal: &str) -> Result<(), String> {
+        self.stop_daemon(phase, signal).await?;
+        self.replay_after_restart(phase).await
+    }
+
+    /// The controller's replay to a new process: the router's table read
+    /// first, while the session is held down (`run::reads_outage`), then
+    /// every wanted route, then, with Graceful Restart, `CompleteReplay`
+    /// (ADR-019, ADR-062).
+    async fn replay_after_restart(&mut self, phase: &str) -> Result<(), String> {
+        self.read_outage(phase).await?;
+        self.driver
+            .note(phase, "ironbgpd answering again; replaying")?;
+        self.driver.replay(&format!("{phase}-replay")).await?;
+        if matches!(self.opts.mutant, Some(Mutant::NoCompleteReplay(_))) {
+            return self
+                .driver
+                .note(phase, "lab mutant: no CompleteReplay after the replay");
+        }
+        if self.opts.graceful_restart {
+            let outcome = self
+                .driver
+                .complete_replay(&format!("{phase}-complete"))
+                .await?;
+            // The pilot's controller replays well within replay_timeout:
+            // anything but a release by this call means it did not.
+            if outcome != "Released" {
+                return Err(format!(
+                    "{phase}: CompleteReplay answered {outcome}, not Released"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads the router's table while the session is down, when the run
+    /// asks for it (`run::reads_outage`). The session must be down, or the
+    /// read shows nothing about retention.
+    async fn read_outage(&mut self, phase: &str) -> Result<(), String> {
+        if !super::run::reads_outage(self.opts) {
+            return Ok(());
+        }
+        if self.router.established().await {
+            return Err(format!(
+                "{phase}: the session is Established at the router, so its table shows no outage"
+            ));
+        }
+        let t = now();
+        let (ribs, _) = self.router.read(None, "outage").await?;
+        self.driver.note(
+            phase,
+            &format!(
+                "router read while the session is down: {} routes, {} stale",
+                ribs.values().map(|r| r.routes.len()).sum::<usize>(),
+                ribs.values().map(|r| r.stale.len()).sum::<usize>()
+            ),
+        )?;
+        self.outage_reads.push((t, ribs));
+        Ok(())
+    }
+
+    /// Stops ironbgpd with `signal`, waits for the entrypoint to start it
+    /// again and for its API, and reconnects the controller.
+    async fn stop_daemon(&mut self, phase: &str, signal: &str) -> Result<(), String> {
         let before = self.speaker_starts().await?;
         self.driver
             .note(phase, &format!("ironbgpd stopped with SIG{signal}"))?;
@@ -244,10 +320,7 @@ impl Ctx<'_> {
         self.starts += 1;
         self.sessions += 1;
         self.driver.reconnect()?;
-        self.driver.wait_api_empty(60.0).await?;
-        self.driver
-            .note(phase, "ironbgpd answering again; replaying")?;
-        self.driver.replay(&format!("{phase}-replay")).await
+        self.driver.wait_api_empty(60.0).await
     }
 }
 
@@ -255,7 +328,52 @@ impl Ctx<'_> {
 /// router's (from the capture sidecar, which shares it). The qdisc drops
 /// every packet leaving either end, before the capture's tap on the
 /// router's side, so the capture sees only what crossed.
-async fn link_qdisc(lab: &Lab, add: bool) -> Result<(), String> {
+///
+/// `XRd`: the session runs over the management network, which also carries
+/// the controller's API and XR's BMP, so only BGP (TCP port 179, either
+/// way) is dropped, by a filter on the egress of the speaker's eth0 (from
+/// the capture sidecar, which shares the speaker's namespace) and of XR's
+/// eth0 (from a one-shot container in XR's namespace). Both drop before the
+/// capture's tap in the speaker's namespace, so it sees only what crossed.
+async fn link_qdisc(lab: &Lab, router: super::router::Kind, add: bool) -> Result<(), String> {
+    if router == super::router::Kind::Xrd {
+        let script = if add {
+            "tc qdisc add dev eth0 root handle 1: prio && \
+             tc filter add dev eth0 parent 1: protocol ip prio 1 u32 match ip dport 179 0xffff action drop && \
+             tc filter add dev eth0 parent 1: protocol ip prio 2 u32 match ip sport 179 0xffff action drop"
+        } else {
+            "tc qdisc del dev eth0 root"
+        };
+        docker_exec(
+            &lab.container("capture"),
+            &["sh", "-c", script],
+            Duration::from_secs(30),
+        )
+        .await
+        .map_err(|e| format!("tc in the speaker's namespace: {e}"))?;
+        let netns = format!("container:{}", lab.container("router"));
+        let o = run(
+            "docker",
+            &[
+                "run",
+                "--rm",
+                "--network",
+                &netns,
+                "--cap-add",
+                "NET_ADMIN",
+                super::run::TSHARK_IMAGE,
+                "sh",
+                "-c",
+                script,
+            ],
+            Duration::from_secs(60),
+        )
+        .await?;
+        if !o.success() {
+            return Err(format!("tc in the router's namespace: {}", o.stderr.trim()));
+        }
+        return Ok(());
+    }
     let verb = if add { "add" } else { "del" };
     for node in ["speaker", "capture"] {
         docker_exec(
@@ -276,14 +394,11 @@ impl Ctx<'_> {
     /// cut (`What::Link`), so that nothing is recorded as cut that was not.
     /// The `partition-noop` control records it and leaves the link up.
     async fn cut_link(&mut self, phase: &str) -> Result<(), String> {
-        if self.router.kind != super::router::Kind::Frr {
-            return Err("the partition scenarios cut a veth link: FRR only".into());
-        }
         if matches!(self.opts.mutant, Some(Mutant::PartitionNoop(_))) {
             self.driver
                 .note(phase, "lab mutant: the cut is recorded, the link left up")?;
         } else {
-            link_qdisc(self.lab, true).await?;
+            link_qdisc(self.lab, self.router.kind, true).await?;
         }
         self.driver.mark(phase, What::Link { up: false })
     }
@@ -292,13 +407,26 @@ impl Ctx<'_> {
     async fn restore_link(&mut self, phase: &str) -> Result<(), String> {
         self.driver.mark(phase, What::Link { up: true })?;
         if !matches!(self.opts.mutant, Some(Mutant::PartitionNoop(_))) {
-            link_qdisc(self.lab, false).await?;
+            link_qdisc(self.lab, self.router.kind, false).await?;
         }
         Ok(())
     }
 
     /// The hold time the session negotiated, from the router.
     async fn hold_time(&self) -> Result<f64, String> {
+        if self.router.kind == super::router::Kind::Xrd {
+            let out = docker_exec(
+                &self.router.container,
+                &[
+                    "/pkg/bin/xr_cli",
+                    &format!("show bgp neighbor {}", super::model::SPEAKER_V4),
+                ],
+                Duration::from_secs(60),
+            )
+            .await?
+            .stdout;
+            return parse_xr_hold(&out);
+        }
         let out = docker_exec(
             &self.router.container,
             &[
@@ -312,6 +440,23 @@ impl Ctx<'_> {
         .stdout;
         parse_hold_ms(&out).map(|ms| ms / 1000.0)
     }
+}
+
+/// The hold time in use, from XR's `show bgp neighbor <peer>` ("Hold time
+/// is 90, keepalive interval is 30 seconds").
+fn parse_xr_hold(text: &str) -> Result<f64, String> {
+    text.lines()
+        .find_map(|l| {
+            l.trim()
+                .strip_prefix("Hold time is ")?
+                .split(',')
+                .next()?
+                .trim()
+                .parse::<f64>()
+                .ok()
+        })
+        .filter(|h| *h > 0.0)
+        .ok_or_else(|| "no hold time in show bgp neighbor".to_owned())
 }
 
 /// `bgpTimerHoldTimeMsecs` of the one neighbour in FRR's `show bgp
@@ -979,6 +1124,16 @@ async fn partition(ctx: &mut Ctx<'_>, long: bool) -> Result<(), String> {
     } else {
         hold / 6.0
     };
+    // Two routes per family whose lifetime ends inside the cut: the
+    // controller withdraws each when its time is up (#283: an expiry inside
+    // the outage).
+    let expiring: Vec<Req> = Family::ALL
+        .iter()
+        .flat_map(|f| (0..2).map(move |i| Req::Announce(small(*f, 900 + i), attrs(900 + i, 0))))
+        .collect();
+    let expired: Vec<Req> = expiring.iter().map(|r| Req::Withdraw(r.prefix())).collect();
+    ctx.step("expiring", expiring).await?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
     ctx.driver.note(
         "cut",
         &format!("hold time {hold} s; cutting the link for {cut} s"),
@@ -993,10 +1148,17 @@ async fn partition(ctx: &mut Ctx<'_>, long: bool) -> Result<(), String> {
         for (_, reqs) in churn_step(n4, n6, k, usize::from(k)) {
             ctx.step("while-cut", reqs).await?;
         }
+        if k == 2 {
+            ctx.step("expiry-while-cut", expired.clone()).await?;
+        }
     }
     let wait = start + cut - now();
     if wait > 0.0 {
         tokio::time::sleep(Duration::from_secs_f64(wait)).await;
+    }
+    if long {
+        // Both hold timers have expired: what the router kept meanwhile.
+        ctx.read_outage("cut").await?;
     }
     ctx.restore_link("restore").await?;
     if long {
@@ -1066,6 +1228,66 @@ async fn controller_restart(ctx: &mut Ctx<'_>) -> Result<(), String> {
     tokio::time::sleep(Duration::from_secs(2)).await;
     for (_, reqs) in churn_step(n4, n6, 2, 2) {
         ctx.step("after-restart", reqs).await?;
+    }
+    Ok(())
+}
+
+/// ironbgpd killed under a table. While it is down (the new process holds
+/// its sessions for the replay, ADR-019) the controller withdraws two routes
+/// per family, two more reach their expiry (a controller's block lifetime:
+/// it withdraws a block when its time is up, and the time is up during the
+/// outage), and one new route is wanted. The new process is sent the
+/// resulting table and, with Graceful Restart, `CompleteReplay`. The router
+/// must end with exactly that table: with Graceful Restart it kept the old
+/// routes stale, and End-of-RIB must take the four away (RFC 4724 §4.2);
+/// without, it dropped everything at the kill and learns the new table.
+async fn speaker_outage(ctx: &mut Ctx<'_>) -> Result<(), String> {
+    // Seconds from origination to expiry: past the kill (3 s later) and
+    // the new process's start.
+    const LIFETIME: f64 = 8.0;
+    let (n4, n6) = sizes(ctx, 2000);
+    bulk(ctx, n4, n6).await?;
+    // The routes that expire: originated now, with a lifetime that ends
+    // inside the outage.
+    let mut expiring = Vec::new();
+    for f in Family::ALL {
+        let reqs: Vec<Req> = (0..2)
+            .map(|i| Req::Announce(small(f, 900 + i), attrs(900 + i, 0)))
+            .collect();
+        expiring.extend(reqs.iter().map(Req::prefix));
+        ctx.step("expiring", reqs).await?;
+    }
+    let expires_at = now() + LIFETIME;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    ctx.stop_daemon("outage", "KILL").await?;
+    if now() >= expires_at {
+        return Err(
+            "the speaker was back before the routes' expiry: no expiry inside the outage".into(),
+        );
+    }
+    let mut gone = Vec::new();
+    for (f, n) in [(Family::Ipv4, n4), (Family::Ipv6, n6)] {
+        gone.push(Req::Withdraw(large(f, n - 1)));
+        gone.push(Req::Withdraw(large(f, n - 2)));
+    }
+    ctx.driver.decide("withdraw-in-outage", gone)?;
+    tokio::time::sleep(Duration::from_secs_f64((expires_at - now()).max(0.0))).await;
+    ctx.driver.decide(
+        "expiry-in-outage",
+        expiring.into_iter().map(Req::Withdraw).collect(),
+    )?;
+    ctx.driver.decide(
+        "new-in-outage",
+        Family::ALL
+            .iter()
+            .map(|f| Req::Announce(small(*f, 950), attrs(950, 0)))
+            .collect(),
+    )?;
+    ctx.replay_after_restart("outage").await?;
+    ctx.wait_session(120.0).await?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    for (_, reqs) in churn_step(n4 - 2, n6 - 2, 1, 0) {
+        ctx.step("after-outage", reqs).await?;
     }
     Ok(())
 }
@@ -1217,21 +1439,20 @@ pub fn select(names: &[String], router: super::router::Kind) -> Result<Vec<Scena
 mod tests {
     use super::*;
 
-    /// `all` at XRd leaves out the partitions, which need FRR; naming one
-    /// there is an error; at FRR `all` is every scenario. In the library so
-    /// that the normal test run has it (the binary target is not tested).
+    /// Every scenario runs at both routers: the partitions cut BGP alone at
+    /// `XRd` (`link_qdisc`), the whole link at FRR. In the library so that
+    /// the normal test run has it (the binary target is not tested).
     #[test]
-    fn all_leaves_out_what_the_router_cannot_run() {
+    fn all_is_every_scenario_at_both_routers() {
         use super::super::router::Kind;
         let all = ["all".to_owned()];
         let frr = select(&all, Kind::Frr).unwrap();
         let xrd = select(&all, Kind::Xrd).unwrap();
         assert_eq!(frr.len(), Scenario::ALL.len());
-        assert_eq!(xrd.len(), Scenario::ALL.len() - 2);
-        assert!(xrd.iter().all(|s| !s.partition()));
-        assert!(select(&["partition-short".to_owned()], Kind::Xrd).is_err());
+        assert_eq!(xrd, frr);
+        assert!(xrd.iter().any(|s| s.partition()));
+        assert!(select(&["partition-short".to_owned()], Kind::Xrd).is_ok());
         assert!(select(&["partition-long".to_owned()], Kind::Frr).is_ok());
-        assert!(select(&["cuts".to_owned()], Kind::Xrd).is_ok());
         assert!(select(&["nonsense".to_owned()], Kind::Frr).is_err());
     }
 
@@ -1248,6 +1469,13 @@ mod tests {
             after_batch_ranges(20_000, 5_000),
             (20_000..25_000, 5_000..6_250)
         );
+    }
+
+    #[test]
+    fn the_hold_time_is_read_from_xr() {
+        let out = "  Last Received Message: KeepAlive\n  Hold time is 90, keepalive interval is 30 seconds\n  Configured hold time: 180, keepalive: 60, min acceptable hold time: 3\n";
+        assert_eq!(parse_xr_hold(out), Ok(90.0));
+        assert!(parse_xr_hold("  Configured hold time: 180, keepalive: 60\n").is_err());
     }
 
     #[test]

@@ -59,6 +59,26 @@ pub enum Mutant {
     /// the hold time, so the session it expects to survive is lost:
     /// `judge.sessions`. `partition-overrun:1`.
     PartitionOverrun(u64),
+    /// `--graceful-restart`: the speaker configured with `restarting =
+    /// true`, which forces the Restart State bit on a first start, which
+    /// RFC 4724 §4.2 forbids: `judge.gr.open`. `gr-force-r:1`.
+    GrForceR(u64),
+    /// `--graceful-restart`: the speaker without `forwarding_state_after_crash`,
+    /// so its first OPEN after a crash has F = 0 although `CompleteReplay`
+    /// came first: `judge.gr.open`. Under `speaker-outage`.
+    /// `gr-no-crash-f:1`.
+    GrNoCrashF(u64),
+    /// `--graceful-restart`: the speaker stops with `shutdown_mode =
+    /// "withdraw"` (and so without `forwarding_state_after_crash`, which
+    /// needs `retain`): a SIGTERM ends the session so that the router drops
+    /// the routes it must have kept. Under `restart`:
+    /// `judge.gr.retained`. `gr-withdraw-stop:1`.
+    GrWithdrawStop(u64),
+    /// `--graceful-restart`: the controller never calls `CompleteReplay`
+    /// after a restart, so no End-of-RIB is sent (ADR-062) and the routes
+    /// withdrawn in the outage stay stale at the router. Under
+    /// `speaker-outage`: `judge.gr.eor`. `no-complete-replay:1`.
+    NoCompleteReplay(u64),
 }
 
 impl Mutant {
@@ -85,6 +105,10 @@ impl Mutant {
             "lost-session" => Mutant::LostSession(n),
             "partition-noop" => Mutant::PartitionNoop(n),
             "partition-overrun" => Mutant::PartitionOverrun(n),
+            "gr-force-r" => Mutant::GrForceR(n),
+            "gr-no-crash-f" => Mutant::GrNoCrashF(n),
+            "gr-withdraw-stop" => Mutant::GrWithdrawStop(n),
+            "no-complete-replay" => Mutant::NoCompleteReplay(n),
             _ => return Err(format!("mutant {s:?}: unknown kind")),
         })
     }
@@ -99,6 +123,9 @@ impl Mutant {
             Mutant::DuplicateUpdates(_) => "judge.churn",
             Mutant::LostSession(_) | Mutant::PartitionOverrun(_) => "judge.sessions",
             Mutant::PartitionNoop(_) => "judge.partition",
+            Mutant::GrForceR(_) | Mutant::GrNoCrashF(_) => "judge.gr.open",
+            Mutant::GrWithdrawStop(_) => "judge.gr.retained",
+            Mutant::NoCompleteReplay(_) => "judge.gr.eor",
         }
     }
 
@@ -107,8 +134,27 @@ impl Mutant {
     pub fn per_family(self) -> bool {
         !matches!(
             self,
-            Mutant::LostSession(_) | Mutant::PartitionNoop(_) | Mutant::PartitionOverrun(_)
+            Mutant::LostSession(_)
+                | Mutant::PartitionNoop(_)
+                | Mutant::PartitionOverrun(_)
+                | Mutant::GrForceR(_)
+                | Mutant::GrNoCrashF(_)
         )
+    }
+
+    /// Settings this mutant changes in the speaker's `--graceful-restart`
+    /// configuration: `(key, value)`, replacing the key's line or added.
+    #[must_use]
+    pub fn speaker_settings(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Mutant::GrForceR(_) => &[("restarting", "true")],
+            Mutant::GrNoCrashF(_) => &[("forwarding_state_after_crash", "false")],
+            Mutant::GrWithdrawStop(_) => &[
+                ("shutdown_mode", "\"withdraw\""),
+                ("forwarding_state_after_crash", "false"),
+            ],
+            _ => &[],
+        }
     }
 
     /// The daemon's `IRONBGP_LAB_MUTANT` value, for a mutant that lives in
@@ -172,6 +218,10 @@ pub struct Driver {
     pub wanted: BTreeMap<Net, Attrs>,
     /// Every request the driver changed or dropped, for the evidence.
     pub mutated: Vec<String>,
+    /// Each `CompleteReplay` that answered: when it was called (host time),
+    /// and the outcome. The Graceful Restart verdicts read it (ADR-062:
+    /// End-of-RIB waits for it).
+    pub replays: Vec<(f64, String)>,
 }
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(120);
@@ -382,6 +432,7 @@ impl Driver {
             latency_limit,
             wanted: BTreeMap::new(),
             mutated: Vec::new(),
+            replays: Vec::new(),
         })
     }
 
@@ -434,6 +485,38 @@ impl Driver {
     pub fn mark(&mut self, phase: &str, what: What) -> Result<(), String> {
         self.record(now(), phase, what)?;
         self.flush()
+    }
+
+    /// Tells the daemon process now answering that its replay is complete
+    /// (`CompleteReplay`, ADR-019, ADR-062), as a controller does after it
+    /// has sent its whole desired set to a new `daemon_instance_id`.
+    /// Records the outcome in the ledger and in `replays`.
+    ///
+    /// # Errors
+    ///
+    /// When the instance cannot be read or the call fails.
+    pub async fn complete_replay(&mut self, phase: &str) -> Result<String, String> {
+        let page = rpc(self
+            .client
+            .originated_routes_page(std::num::NonZeroU32::MIN, None))
+        .await?;
+        let iid = page
+            .daemon_instance_id
+            .ok_or("the daemon gives no daemon_instance_id")?;
+        // The time the call is made: a release it causes can come before
+        // its answer does (the daemon starts its sessions at once), never
+        // before the call.
+        let t = now();
+        let outcome = rpc(self.client.complete_replay(&iid)).await?;
+        let text = format!("{outcome:?}");
+        self.replays.push((t, text.clone()));
+        // The call time goes into the ledger too, for `ironbgp-lab rejudge`
+        // (the note's own time is the answer's).
+        self.note(
+            phase,
+            &format!("CompleteReplay({iid}) called at {t:.6}: {text}"),
+        )?;
+        Ok(text)
     }
 
     /// A fresh connection to the API: the old one is dropped.
@@ -527,6 +610,39 @@ impl Driver {
             self.send(phase, chunk.to_vec(), None).await?;
         }
         Ok(())
+    }
+
+    /// Records a change of the controller's desired set that it cannot send:
+    /// the daemon is down. Nothing is sent; the next `replay` carries the
+    /// result, as a controller's replay after a restart does. From the time
+    /// recorded the router must come to that state (with Graceful Restart,
+    /// a withdrawal is taken at the next End-of-RIB, RFC 4724 §4.2).
+    ///
+    /// # Errors
+    ///
+    /// When the ledger cannot be written.
+    pub fn decide(&mut self, phase: &str, reqs: Vec<Req>) -> Result<(), String> {
+        let t = now();
+        for r in reqs {
+            match &r {
+                Req::Announce(p, a) => {
+                    self.record(
+                        t,
+                        phase,
+                        What::Announce {
+                            prefix: *p,
+                            attrs: a.clone(),
+                        },
+                    )?;
+                    self.wanted.insert(*p, a.clone());
+                }
+                Req::Withdraw(p) => {
+                    self.record(t, phase, What::Withdraw { prefix: *p })?;
+                    self.wanted.remove(p);
+                }
+            }
+        }
+        self.flush()
     }
 
     /// Records `reqs` (one kind) at one time and sends them in one RPC, or

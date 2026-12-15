@@ -118,6 +118,18 @@ enum Command {
         #[arg(long)]
         dir: PathBuf,
     },
+    /// Judges a recorded judge run again with this build's verdicts, offline
+    /// (`judge::run::rejudge`), and prints each verdict beside the recorded
+    /// one, then how each session but the last was taken to end. Writes
+    /// the result to `<work>/judge.json`; the run directory is left as it
+    /// is. Needs docker for tshark. Exits 0 when no verdict changed.
+    Rejudge {
+        #[arg(long)]
+        dir: PathBuf,
+        /// A new directory for the capture decoded again and the result.
+        #[arg(long)]
+        work: PathBuf,
+    },
 }
 
 #[derive(Args, Clone)]
@@ -187,6 +199,11 @@ struct JudgeArgs {
     /// (RFC 4271 permits it; ironbgpd strips it today, #530).
     #[arg(long)]
     med_to_ebgp: bool,
+    /// Graceful Restart on both ends, with the pilot's settings
+    /// (`judge::run::GR_SPEAKER`): the controller calls `CompleteReplay`
+    /// after each replay, and the `judge.gr.*` verdicts are judged.
+    #[arg(long)]
+    graceful_restart: bool,
 }
 
 fn judge_opts(
@@ -237,6 +254,7 @@ fn judge_opts(
         soak_rate: a.soak_rate,
         seed: a.seed,
         med_to_ebgp: a.med_to_ebgp,
+        graceful_restart: a.graceful_restart,
     })
 }
 
@@ -334,7 +352,42 @@ async fn judge_controls(a: &JudgeArgs, mutant_image: &str, scenario: &str) -> Ex
                 &[],
             ),
         ];
-        if a.router == ironbgp_lab::judge::router::Kind::Frr {
+        if a.graceful_restart {
+            // The Graceful Restart controls (#283), each a defect of the
+            // speaker's Graceful Restart as the router sees it, under the
+            // scenario that shows it. The controls above are about the
+            // routes, and run without Graceful Restart.
+            cases = vec![
+                ("gr-baseline", None, Scenario::SpeakerOutage, &[]),
+                (
+                    "gr-force-r",
+                    Some(Mutant::GrForceR(1)),
+                    Scenario::SpeakerOutage,
+                    &[],
+                ),
+                (
+                    "gr-no-crash-f",
+                    Some(Mutant::GrNoCrashF(1)),
+                    Scenario::SpeakerOutage,
+                    &[],
+                ),
+                (
+                    "no-complete-replay",
+                    Some(Mutant::NoCompleteReplay(1)),
+                    Scenario::SpeakerOutage,
+                    &[],
+                ),
+            ];
+            if a.router == ironbgp_lab::judge::router::Kind::Frr {
+                // `judge.gr.retained` reads FRR's table during the outage.
+                cases.push((
+                    "gr-withdraw-stop",
+                    Some(Mutant::GrWithdrawStop(1)),
+                    Scenario::Restart,
+                    &[],
+                ));
+            }
+        } else if a.router == ironbgp_lab::judge::router::Kind::Frr {
             // The partition cases cut a veth link, which only the FRR lab
             // has. The short cut's own run must pass; a cut that never
             // happened must fail `judge.partition`; one longer than the hold
@@ -830,6 +883,14 @@ async fn main() -> ExitCode {
                 }
             }
         }
+        Command::Rejudge { dir, work } => match rejudge(&dir, &work).await {
+            Ok(true) => ExitCode::SUCCESS,
+            Ok(false) => ExitCode::from(1),
+            Err(e) => {
+                eprintln!("ironbgp-lab: {e}");
+                ExitCode::from(2)
+            }
+        },
         Command::ProbeJudge { dir, settle } => match probe_judge(&dir, settle) {
             Ok(s) => {
                 println!("{s}");
@@ -985,4 +1046,56 @@ fn print_measurements(results: &Path) {
             f(m, "traffic_restored_within"),
         );
     }
+}
+
+/// `ironbgp-lab rejudge`: whether every verdict is as recorded.
+async fn rejudge(dir: &Path, work: &Path) -> Result<bool, String> {
+    if work.exists() {
+        return Err(format!("{} exists; give a new directory", work.display()));
+    }
+    let r = ironbgp_lab::judge::run::rejudge(dir, work).await?;
+    let now = serde_json::to_string_pretty(&r.checks).map_err(|e| e.to_string())?;
+    std::fs::write(work.join("judge.json"), now).map_err(|e| e.to_string())?;
+    let text = std::fs::read_to_string(dir.join("judge.json")).map_err(|e| e.to_string())?;
+    let recorded: Vec<serde_json::Value> =
+        serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let mut same = true;
+    let ids: std::collections::BTreeSet<&str> = recorded
+        .iter()
+        .filter_map(|c| c["id"].as_str())
+        .chain(r.checks.iter().map(|c| c.id.as_str()))
+        .collect();
+    let shown = |p: Option<bool>| match p {
+        Some(true) => "pass",
+        Some(false) => "FAIL",
+        None => "absent",
+    };
+    for id in ids {
+        let was = recorded.iter().find(|c| c["id"] == id);
+        let is = r.checks.iter().find(|c| c.id == id);
+        let (wp, ip) = (was.and_then(|c| c["pass"].as_bool()), is.map(|c| c.pass));
+        let (wr, ir) = (
+            was.and_then(|c| c["reason"].as_str()).unwrap_or(""),
+            is.map_or("", |c| c.reason.as_str()),
+        );
+        let mark = if wp != ip {
+            same = false;
+            "changed"
+        } else if wr != ir {
+            same = false;
+            "reason changed"
+        } else {
+            "same"
+        };
+        println!("{id}: recorded {}, now {} ({mark})", shown(wp), shown(ip));
+    }
+    if let Some(c) = r.checks.iter().find(|c| c.id.starts_with("judge.latency")) {
+        for e in c.detail["session_ends"].as_array().into_iter().flatten() {
+            println!("session end: {e}");
+        }
+    }
+    for n in &r.notes {
+        println!("note: {n}");
+    }
+    Ok(same)
 }

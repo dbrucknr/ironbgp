@@ -254,31 +254,7 @@ impl Router {
                 if !t.problems.is_empty() {
                     return Err(format!("BMP: {}", t.problems.join("; ")));
                 }
-                for f in Family::ALL {
-                    let routes: BTreeMap<Net, PeerRoute> = t
-                        .loc_rib
-                        .iter()
-                        .filter(|(p, _)| p.family() == f)
-                        .map(|(p, r)| (*p, r.clone()))
-                        .collect();
-                    // Received but not selected: refused by the import
-                    // policy (the lab has one peer, so nothing else can
-                    // displace the speaker's route).
-                    let refused: BTreeMap<Net, PeerRoute> = t
-                        .pre_policy
-                        .iter()
-                        .filter(|(p, _)| p.family() == f && !routes.contains_key(p))
-                        .map(|(p, r)| (*p, r.clone()))
-                        .collect();
-                    ribs.insert(
-                        f,
-                        Rib {
-                            routes,
-                            unselected: Vec::new(),
-                        },
-                    );
-                    filtered.insert(f, refused);
-                }
+                return Ok(xr_tables(&t));
             }
         }
         Ok((ribs, filtered))
@@ -647,40 +623,7 @@ impl BmpListener {
             bmp::bgp_pcap(&msgs, &mut f)?;
             std::io::Write::flush(&mut f).map_err(|e| e.to_string())?;
         }
-        let json = self.dir.join(format!("{tag}-bgp.json"));
-        let mount = format!("{}:/c:ro", self.dir.display());
-        let name = format!("/c/{tag}-bgp.pcap");
-        let out = run_ok(
-            "docker",
-            &[
-                "run",
-                "--rm",
-                "--network",
-                "none",
-                "-v",
-                &mount,
-                TSHARK_IMAGE,
-                "tshark",
-                "-r",
-                &name,
-                // RFC 9069 §5.4.1: "Loc-RIB Route Monitoring messages MUST
-                // use a 4-byte ASN encoding"; the A flag is clear on the
-                // pre-policy stream too (checked in bmp::split's callers).
-                "-o",
-                "bgp.asn_len:4",
-                "-Y",
-                "bgp",
-                "-T",
-                "json",
-                "--no-duplicate-keys",
-                "-J",
-                "frame ip tcp bgp",
-            ],
-            Duration::from_secs(3600),
-        )
-        .await?;
-        std::fs::write(&json, &out.stdout).map_err(|e| e.to_string())?;
-        let cap = wire::decode(out.stdout.as_bytes())?;
+        let cap = decode_bmp_pcap(&self.dir, tag).await?;
         let mut t = bmp::fold(&msgs, &cap);
         if tail > 0 {
             // A message still arriving is not an error, but a read that
@@ -688,9 +631,121 @@ impl BmpListener {
             t.problems
                 .push(format!("BMP stream ends {tail} bytes into a message"));
         }
-        let _ = std::fs::remove_file(&json);
         Ok(t)
     }
+}
+
+/// XR's tables from its BMP view: Loc-RIB as what it selected, and what its
+/// pre-policy Adj-RIB-In holds besides as what it refused.
+fn xr_tables(t: &bmp::Tables) -> Tables {
+    let mut ribs = BTreeMap::new();
+    let mut filtered = BTreeMap::new();
+    for f in Family::ALL {
+        let routes: BTreeMap<Net, PeerRoute> = t
+            .loc_rib
+            .iter()
+            .filter(|(p, _)| p.family() == f)
+            .map(|(p, r)| (*p, r.clone()))
+            .collect();
+        // Received but not selected: refused by the import
+        // policy (the lab has one peer, so nothing else can
+        // displace the speaker's route).
+        let refused: BTreeMap<Net, PeerRoute> = t
+            .pre_policy
+            .iter()
+            .filter(|(p, _)| p.family() == f && !routes.contains_key(p))
+            .map(|(p, r)| (*p, r.clone()))
+            .collect();
+        ribs.insert(
+            f,
+            Rib {
+                routes,
+                unselected: Vec::new(),
+                stale: std::collections::BTreeSet::new(),
+            },
+        );
+        filtered.insert(f, refused);
+    }
+    (ribs, filtered)
+}
+
+/// tshark's decoding of `{tag}-bgp.pcap` in `dir`, which [`bmp::bgp_pcap`]
+/// wrote.
+async fn decode_bmp_pcap(dir: &Path, tag: &str) -> Result<wire::Capture, String> {
+    let mount = format!("{}:/c:ro", dir.display());
+    let name = format!("/c/{tag}-bgp.pcap");
+    let out = run_ok(
+        "docker",
+        &[
+            "run",
+            "--rm",
+            "--network",
+            "none",
+            "-v",
+            &mount,
+            TSHARK_IMAGE,
+            "tshark",
+            "-r",
+            &name,
+            // RFC 9069 §5.4.1: "Loc-RIB Route Monitoring messages MUST
+            // use a 4-byte ASN encoding"; the A flag is clear on the
+            // pre-policy stream too (checked in bmp::split's callers).
+            "-o",
+            "bgp.asn_len:4",
+            "-Y",
+            "bgp",
+            "-T",
+            "json",
+            "--no-duplicate-keys",
+            "-J",
+            "frame ip tcp bgp",
+        ],
+        Duration::from_secs(3600),
+    )
+    .await?;
+    wire::decode(out.stdout.as_bytes())
+}
+
+/// XR's tables as a recorded run's BMP stream (`bmp/` of its run
+/// directory) gave them at its final read: Loc-RIB from `final-bgp.pcap`
+/// and the pre-policy view from `final-pre-bgp.pcap`, each folded with the
+/// stream's messages up to the last one that pcap holds. Messages without
+/// a PDU after that one (a Peer Down) are not in either, so a stream that
+/// ends in one is read as before it. For `ironbgp-lab rejudge`.
+///
+/// # Errors
+///
+/// A stream or pcap that cannot be read, or what the BMP view could not
+/// read (`bmp::Tables::problems`).
+pub async fn recorded_xr_tables(bmp_dir: &Path) -> Result<Tables, String> {
+    let n = (1..10_000)
+        .take_while(|i| bmp_dir.join(format!("conn-{i}.raw")).exists())
+        .last()
+        .ok_or("no BMP stream recorded")?;
+    let raw = std::fs::read(bmp_dir.join(format!("conn-{n}.raw"))).map_err(|e| e.to_string())?;
+    let (msgs, _) = bmp::split(&raw)?;
+    let read = |cap: &wire::Capture| {
+        let upto = cap
+            .msgs
+            .iter()
+            .map(|m| {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let i = (m.t - f64::from(bmp::T0)).round() as usize;
+                i + 1
+            })
+            .max()
+            .unwrap_or(0)
+            .min(msgs.len());
+        bmp::fold(&msgs[..upto], cap)
+    };
+    let mut t = read(&decode_bmp_pcap(bmp_dir, "final").await?);
+    let p = read(&decode_bmp_pcap(bmp_dir, "final-pre").await?);
+    t.pre_policy = p.pre_policy;
+    t.problems.extend(p.problems);
+    if !t.problems.is_empty() {
+        return Err(format!("BMP: {}", t.problems.join("; ")));
+    }
+    Ok(xr_tables(&t))
 }
 
 #[cfg(test)]

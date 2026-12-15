@@ -130,7 +130,7 @@ pub fn split(bytes: &[u8]) -> Result<(Vec<Message>, usize), String> {
 
 /// The pcap's frame time for message `i`: frames are numbered by time so
 /// that tshark's answer maps back to its message.
-const T0: u32 = 1_000_000_000;
+pub const T0: u32 = 1_000_000_000;
 
 /// Writes every Route Monitoring PDU of `msgs` as one TCP segment from the
 /// speaker's address to port 179, frame time `T0 + i` for message `i`.
@@ -284,6 +284,10 @@ pub fn fold(msgs: &[Message], decoded: &Capture) -> Tables {
                             table.insert(*p, r);
                         }
                     }
+                    // RFC 7854 §3.3: the router marks the end of each
+                    // peer's initial dump with End-of-RIB. It changes no
+                    // route.
+                    Kind::EndOfRib(_) => {}
                     other => t.problems.push(format!(
                         "BMP message {i}: Route Monitoring carries {other:?}"
                     )),
