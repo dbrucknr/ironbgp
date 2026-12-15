@@ -199,8 +199,10 @@ timer (360 s here) would remove, too late.
 Besides those above, which hold unchanged, with one change to
 `judge.latency`: a session's end stands in for a withdrawal only where the
 router removes the routes then. Where it keeps them, stale, what removes a
-withdrawn route is the next session's End-of-RIB for its family, so that
-stands in instead, within the same withdrawal limit
+withdrawn route is the next session's End-of-RIB for its family, or that
+session's OPEN if its Forwarding State bit for the family is clear (§4.2:
+the router "MUST immediately remove all the stale routes"), so whichever
+comes first stands in instead, within the same withdrawal limit
 (`withdrawals_delivered_by_reset` lists which).
 
 | Verdict | Fails when |
@@ -223,7 +225,7 @@ it is per family, and nothing but judge verdicts:
 | `gr-baseline` | none, under `speaker-outage` | nothing |
 | `gr-force-r` | the speaker with `restarting = true`: R on a first start, which §4.2 forbids | `judge.gr.open` |
 | `gr-no-crash-f` | the speaker without `forwarding_state_after_crash`: F = 0 after the crash though the replay was complete | `judge.gr.open` |
-| `no-complete-replay` | the controller never calls `CompleteReplay` after the restart: no End-of-RIB (ADR-062), so the routes withdrawn and expired in the outage stay stale | `judge.gr.eor.*` |
+| `no-complete-replay` | the controller never calls `CompleteReplay` after the restart: the replay timeout starts the session, with F = 0 (ADR-073's amendment), so the router drops the stale routes when it opens, and no End-of-RIB is ever sent (ADR-062) | `judge.gr.eor.*` (and `judge.gr.open` passes: F = 0 is what the RFC asks for there) |
 | `gr-withdraw-stop` (FRR, under `restart`) | the speaker stops with `shutdown_mode = "withdraw"`, so the router drops what it must keep | `judge.gr.retained.*` |
 
 `speaker-outage` is also the case #283 asks for with Graceful Restart off:

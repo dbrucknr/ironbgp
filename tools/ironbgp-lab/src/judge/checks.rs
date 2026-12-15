@@ -658,9 +658,26 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
                     .iter()
                     .filter_map(|(s, t)| {
                         if retains(inp.gr.as_ref(), &opens, *s) {
-                            eors.iter()
+                            // §4.2 again: an OPEN of the next session whose
+                            // Forwarding State bit for the family is clear
+                            // has the router "immediately remove all the
+                            // stale routes", at once.
+                            let flushed = opens
+                                .iter()
+                                .filter(|((_, sp), (o, g))| {
+                                    *sp && *o > *t
+                                        && g.as_ref().and_then(|g| g.forwarding(f)) != Some(true)
+                                })
+                                .map(|(_, (o, _))| *o)
+                                .reduce(f64::min);
+                            let eor = eors
+                                .iter()
                                 .find(|(e, _, ef)| *ef == f && *e > *t)
-                                .map(|(e, _, _)| *e)
+                                .map(|(e, _, _)| *e);
+                            match (flushed, eor) {
+                                (Some(a), Some(b)) => Some(a.min(b)),
+                                (a, b) => a.or(b),
+                            }
                         } else {
                             Some(*t)
                         }
@@ -698,6 +715,8 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
                                 if by_reset_examples.len() < EXAMPLES {
                                     let how = if eors.iter().any(|(e, _, _)| (e - t).abs() < 1e-9) {
                                         "End-of-RIB of the next session"
+                                    } else if opens.values().any(|(o, _)| (o - t).abs() < 1e-9) {
+                                        "next OPEN without the Forwarding State bit"
                                     } else {
                                         "session closed"
                                     };
@@ -2068,6 +2087,33 @@ mod tests {
             vec!["judge.gr.eor.ipv4", "judge.latency.ipv4"],
             "{r:#?}"
         );
+    }
+
+    /// RFC 4724 §4.2: a new OPEN with the Forwarding State bit clear has the
+    /// router remove the stale routes at once, so that OPEN, not End-of-RIB,
+    /// takes away a route withdrawn in the outage (the replay released by
+    /// its timeout, ADR-073's amendment, and no End-of-RIB, ADR-062).
+    #[test]
+    fn an_open_without_the_forwarding_state_bit_flushes_the_stale_routes() {
+        let mut g = GrFix::new();
+        g.replays[1].1 = "TimedOut".into();
+        g.open(1).afs = vec![(1, 1, false), (2, 1, false)];
+        g.drop_eor(1, Family::Ipv4);
+        g.drop_eor(1, Family::Ipv6);
+        let r = g.run();
+        assert_eq!(
+            failed(&r),
+            vec!["judge.gr.eor.ipv4", "judge.gr.eor.ipv6"],
+            "{r:#?}"
+        );
+        assert_eq!(
+            r["judge.latency.ipv4"].detail["withdrawals_delivered_by_reset"],
+            1
+        );
+        // With F set and no End-of-RIB, nothing takes it away.
+        g.open(1).afs = vec![(1, 1, true), (2, 1, true)];
+        g.replays[1].1 = "Released".into();
+        assert!(failed(&g.run()).contains(&"judge.latency.ipv4"));
     }
 
     /// ADR-062: never before `CompleteReplay`; RFC 4724 §4.1: after the
