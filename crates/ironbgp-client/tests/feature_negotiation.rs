@@ -222,6 +222,7 @@ fn peer(v4: OriginatedNextHop, v6: OriginatedNextHop) -> AddPeerParams {
         md5_password: None,
         originated_next_hop_v4: v4,
         originated_next_hop_v6: v6,
+        advertisement_interval: None,
     }
 }
 
@@ -255,6 +256,19 @@ async fn each_dependent_request(features: impl Fn() -> Option<Features>) -> Vec<
         let result = client.add_peer(peer(v4, v6)).await;
         outcomes.push((
             format!("AddPeer {v4:?}/{v6:?}: {result:?}"),
+            received.count() > 0,
+        ));
+    }
+
+    // Any interval, 0 included: an older daemon would ignore it and keep its
+    // fixed 30 s toward eBGP.
+    for interval in [0, 30] {
+        let (mut client, received) = daemon(features()).await;
+        let mut params = peer(REWRITE, REWRITE);
+        params.advertisement_interval = Some(interval);
+        let result = client.add_peer(params).await;
+        outcomes.push((
+            format!("AddPeer advertisement_interval {interval}: {result:?}"),
             received.count() > 0,
         ));
     }
@@ -293,6 +307,7 @@ async fn a_daemon_that_lists_the_features_is_sent_the_requests() {
         Some(Features(Ok(vec![
             proto::Feature::OriginateExactNextHop,
             proto::Feature::PeerOriginatedNextHop,
+            proto::Feature::PeerAdvertisementInterval,
         ])))
     };
     for (outcome, sent) in each_dependent_request(all).await {

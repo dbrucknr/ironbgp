@@ -561,6 +561,23 @@ fn port_conflict(report: &Report, with_metrics: bool) -> Option<String> {
         .map(|r| format!("{}: {}", r.reason, r.detail.as_deref().unwrap_or("")))
 }
 
+/// The failure a run ended with, and the health report after it.
+fn failed(exit: Result<Exit, tokio::task::JoinError>, health: &Health) -> (FatalFailure, Report) {
+    let Exit::Failed(failure) = exit.expect("run_until panicked") else {
+        panic!("the daemon was stopped, not failed");
+    };
+    (failure, health.report())
+}
+
+/// How long a test waits on the daemon before calling it hung. Not a latency
+/// bound: each wait it limits ends on an observation (a health report, or
+/// the run ending), and the limit only keeps a hung daemon from hanging the
+/// test run (TESTING_LESSONS.md entries 7 and 13). Startup takes about
+/// 100 ms in a debug build, and about as long with 32 copies sharing two
+/// cores; a fixed 10 s limit was still seen to expire under load, so this
+/// one is far past anything a working daemon needs.
+const HANG_GUARD: Duration = Duration::from_secs(120);
+
 impl Daemon {
     async fn wait_for(&self, what: &str, holds: impl Fn(&Report) -> bool) -> Report {
         let wait = async {
@@ -572,7 +589,7 @@ impl Daemon {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         };
-        tokio::time::timeout(Duration::from_secs(10), wait)
+        tokio::time::timeout(HANG_GUARD, wait)
             .await
             .unwrap_or_else(|_| panic!("never {what}: {:?}", self.health.report()))
     }
@@ -595,15 +612,46 @@ impl Daemon {
             .await
     }
 
+    /// The failure that ended the daemon, waiting for it to end.
     async fn fatal(self) -> (FatalFailure, Report) {
-        let failure = tokio::time::timeout(Duration::from_secs(10), self.run)
+        let exit = tokio::time::timeout(HANG_GUARD, self.run)
             .await
-            .expect("the daemon kept running")
-            .expect("run_until panicked");
-        let Exit::Failed(failure) = failure else {
-            panic!("the daemon was stopped, not failed");
+            .unwrap_or_else(|_| panic!("the daemon kept running for {HANG_GUARD:?}"));
+        failed(exit, &self.health)
+    }
+
+    /// The failure that ended startup. Waits on the outcome itself: the run
+    /// ending, or startup finishing without a failure, which fails the test
+    /// at once with the report (as when the address it was meant to fail on
+    /// could be bound after all). A startup still under way is waited for.
+    async fn startup_fatal(self) -> (FatalFailure, Report) {
+        let health = self.health.clone();
+        let started = async {
+            loop {
+                let report = health.report();
+                if report.failed.is_empty() && !report.not_ready_codes().contains(&"starting") {
+                    return report;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
         };
-        (failure, self.health.report())
+        let outcome = tokio::time::timeout(HANG_GUARD, async {
+            tokio::select! {
+                exit = self.run => Ok(exit),
+                report = started => Err(report),
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "startup neither failed nor finished in {HANG_GUARD:?}: {:?}",
+                health.report()
+            )
+        });
+        match outcome {
+            Ok(exit) => failed(exit, &health),
+            Err(report) => panic!("startup finished without the failure expected: {report:?}"),
+        }
     }
 
     async fn emit(&self, event: SessionEvent) {
@@ -712,7 +760,7 @@ async fn a_started_daemon_is_ready_with_no_established_peer() {
 /// here, so each is checked for it.
 async fn assert_startup_failure(daemon: Daemon, what: Startup) {
     let starts = Arc::clone(&daemon.starts);
-    let (failure, report) = daemon.fatal().await;
+    let (failure, report) = daemon.startup_fatal().await;
     assert_eq!(
         starts.load(Ordering::SeqCst),
         0,
@@ -770,15 +818,122 @@ async fn a_management_port_that_cannot_be_bound_fails_startup() {
     assert_startup_failure(daemon, Startup::ManagementServer).await;
 }
 
+/// An address this host cannot bind, found by trying: the documentation
+/// ranges (RFC 5737) are on no interface by convention only, and a local
+/// network (a lab's container bridge, say) may hold one. An address that
+/// binds is skipped; one refused for any other reason than "not available"
+/// is not evidence and is skipped too. Panics if every candidate binds, so
+/// the test cannot pass against an address the daemon could have bound.
+fn unbindable_address() -> std::net::Ipv4Addr {
+    let candidates = [[192, 0, 2], [198, 51, 100], [203, 0, 113]]
+        .into_iter()
+        .flat_map(|[a, b, c]| (1..=254).map(move |d| std::net::Ipv4Addr::new(a, b, c, d)));
+    first_unbindable(candidates)
+}
+
+/// The first of `candidates` this host refuses to bind as not available.
+fn first_unbindable(
+    candidates: impl IntoIterator<Item = std::net::Ipv4Addr>,
+) -> std::net::Ipv4Addr {
+    use std::net::{SocketAddr, TcpListener};
+    for address in candidates {
+        match TcpListener::bind(SocketAddr::from((address, 0))) {
+            Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable => return address,
+            _ => {}
+        }
+    }
+    panic!(
+        "every candidate address can be bound on this host (non-local binding \
+         allowed?): no address to test an unbindable management address with"
+    );
+}
+
+/// The address found cannot be bound, by the same call the daemon's bind
+/// check makes.
+#[test]
+fn the_address_found_cannot_be_bound() {
+    let address = unbindable_address();
+    assert!(
+        std::net::TcpListener::bind((address, 0)).is_err(),
+        "{address}"
+    );
+}
+
+/// The candidates that this host lets a socket bind: the opposite property
+/// to [`first_unbindable`]'s, found the same way, by trying the bind. Not
+/// assumed: 127.0.0.2 and up can be bound on Linux, but not on macOS unless
+/// an alias was added (TESTING.md, "a second loopback address"). Panics,
+/// naming the reason, if none can.
+fn bindable(candidates: impl IntoIterator<Item = std::net::Ipv4Addr>) -> Vec<std::net::Ipv4Addr> {
+    let found: Vec<_> = candidates
+        .into_iter()
+        .filter(|&address| std::net::TcpListener::bind((address, 0)).is_ok())
+        .collect();
+    assert!(
+        !found.is_empty(),
+        "no candidate address can be bound on this host: nothing to show the \
+         unbindable-address search a bindable one with"
+    );
+    found
+}
+
+/// Negative control: given only addresses this host can bind (found, not
+/// assumed), the search fails loudly instead of returning one the daemon
+/// could bind.
+#[test]
+#[should_panic(expected = "every candidate address can be bound")]
+fn the_search_fails_when_every_candidate_binds() {
+    let loopbacks = (1..=3).map(|d| std::net::Ipv4Addr::new(127, 0, 0, d));
+    first_unbindable(bindable(loopbacks));
+}
+
+/// Control for [`bindable`]: given only an address this host refuses, it
+/// fails loudly rather than hand the control an empty list, with which the
+/// control would pass for the wrong reason.
+#[test]
+#[should_panic(expected = "no candidate address can be bound")]
+fn the_bindable_search_fails_when_no_candidate_binds() {
+    bindable([unbindable_address()]);
+}
+
 /// The bind check follows the configured address, not only the port.
 #[tokio::test]
 async fn a_management_address_that_cannot_be_bound_fails_startup() {
-    // TEST-NET-2 (RFC 5737) is assigned to no interface.
+    let address = unbindable_address();
     let daemon = start(config_with(
         &ports(),
-        r#"management = { address = "198.51.100.1", allow_insecure = true }"#,
+        &format!(r#"management = {{ address = "{address}", allow_insecure = true }}"#),
     ));
     assert_startup_failure(daemon, Startup::ManagementServer).await;
+}
+
+/// Negative control for the startup verdict: when startup succeeds after
+/// all (here, on an address the daemon can bind), the test fails at once
+/// with the report, instead of waiting for a failure that will not come.
+#[tokio::test]
+#[should_panic(expected = "startup finished without the failure expected")]
+async fn the_startup_verdict_fails_at_once_when_startup_succeeds() {
+    // On ports found free and retried if another process takes one first
+    // (`start_free_after`): a collision would be a real startup failure,
+    // which the verdict would accept, and this control would fail for the
+    // wrong reason. The first ports offered have the management port taken,
+    // so the retry is exercised on every run, not only under contention.
+    let (_taken, grpc) = taken_loopback_port();
+    let (daemon, ports) = start_free_after(
+        vec![Ports { grpc, ..ports() }],
+        |_| r#"management = { address = "127.0.0.1", allow_insecure = true }"#.to_string(),
+        Kernel::healthy(),
+    )
+    .await;
+    assert_ne!(ports.grpc, grpc, "started on the taken port");
+    let began = std::time::Instant::now();
+    let caught = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
+        assert_startup_failure(daemon, Startup::ManagementServer),
+    ))
+    .await;
+    // Far inside the hang guard: the verdict ended on the report.
+    assert!(began.elapsed() < HANG_GUARD / 4, "{:?}", began.elapsed());
+    std::panic::resume_unwind(caught.expect_err("startup succeeded"));
 }
 
 #[tokio::test]
@@ -1090,6 +1245,7 @@ async fn a_command_processor_panic_is_fatal_and_named() {
         md5_password: None,
         originated_next_hop_v4: Default::default(),
         originated_next_hop_v6: Default::default(),
+        advertisement_interval: None,
     };
     // Retried while the server is still starting to accept.
     while client.add_peer(doomed.clone()).await.is_err() {
@@ -1709,6 +1865,7 @@ async fn a_session_that_never_closes_is_reported_at_the_deadline() {
             md5_password: None,
             originated_next_hop_v4: Default::default(),
             originated_next_hop_v6: Default::default(),
+            advertisement_interval: None,
         })
         .await
         .expect_err("a change was accepted during shutdown");

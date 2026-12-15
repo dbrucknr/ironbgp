@@ -1300,6 +1300,26 @@ pub struct PeerConfig {
     /// ```
     #[serde(default)]
     pub connect_retry_time: Option<u16>,
+    /// RFC 4271 §9.2.1.1 MinRouteAdvertisementIntervalTimer, in seconds: the
+    /// least time between two UPDATEs that announce a route to the same
+    /// destination to this peer. An announcement inside the interval is held
+    /// and sent when it ends, carrying the last route selected; a first
+    /// announcement and a withdrawal are never held (see the operator guide,
+    /// "Re-advertisement and MRAI").
+    ///
+    /// When omitted, or `0`: none, toward every peer, as in FRR (ADR-091).
+    /// RFC 4271 §10 suggests 30 s toward eBGP and 5 s toward iBGP; set one
+    /// to damp changes toward a peer. `30` is the default before ADR-091. At
+    /// most 600 (the range FRR accepts).
+    ///
+    /// ```toml
+    /// [[peers]]
+    /// address                = "198.51.100.1"
+    /// remote_as              = 64496
+    /// advertisement_interval = 30
+    /// ```
+    #[serde(default)]
+    pub advertisement_interval: Option<u16>,
     /// Seconds the session waits in Idle before it starts again by itself
     /// after it ends or fails to establish (RFC 4271 §8.1.1 `IdleHoldTime`).
     ///

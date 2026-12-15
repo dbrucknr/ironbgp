@@ -1,0 +1,22 @@
+#!/bin/sh
+# Runs ironbgpd and starts it again whenever it exits, as
+# ../../frr-judge/speaker/entrypoint.sh, so that the restart scenario can stop
+# the daemon without losing the container. containerlab gives eth0 its
+# addresses (the management network). Every start and exit is logged with
+# its time: the runner counts starts (`harness.speaker_starts`).
+set -eu
+pid=
+trap 'if [ -n "$pid" ]; then kill -TERM "$pid" 2>/dev/null || true; wait "$pid" || true; fi; exit 0' TERM INT
+n=0
+while :; do
+    n=$((n + 1))
+    echo "xrd-judge: ironbgpd start $n at $(date +%s.%N)"
+    ironbgpd /lab/ironbgpd.toml &
+    pid=$!
+    echo "$pid" > /tmp/ironbgpd.pid
+    status=0
+    wait "$pid" || status=$?
+    echo "xrd-judge: ironbgpd exit $status at $(date +%s.%N)"
+    pid=
+    sleep 1
+done
