@@ -107,6 +107,8 @@ pub(crate) struct Paths<'a> {
     /// Whether `forwarding_state_after_restart` is on: only then is a record
     /// that cannot be written worth a warning.
     pub(crate) forwarding_state_after_restart: bool,
+    /// The restart marker (#531), if configured.
+    pub(crate) restart_marker: Option<&'a Path>,
 }
 
 /// A file the daemon reads and then replaces: it writes the new contents to
@@ -196,6 +198,10 @@ pub(crate) fn check_paths(paths: &Paths<'_>, host: &dyn Host, report: &mut Repor
 
     if let Some(record) = &paths.planned_restart_record {
         check_planned_restart_record(paths, record, host, report);
+    }
+
+    if let Some(marker) = paths.restart_marker {
+        check_restart_marker(marker, host, report);
     }
 
     let at = subject("the sidecar", paths.sidecar.path);
@@ -315,6 +321,39 @@ fn check_planned_restart_record(
     }
 }
 
+/// The restart marker (#531): the first start creates it in its directory.
+/// A directory that is missing or not writable is a warning, not a refusal:
+/// at run time the daemon then starts with restart detection unavailable (R
+/// clear, `restart_detection_unavailable`), as ADR-027's amendment decides.
+/// Writability is judged from the permission bits as seen by whoever runs
+/// the check, and the service may run as another user.
+fn check_restart_marker(marker: &Path, host: &dyn Host, report: &mut Report) {
+    let at = subject("the restart marker", marker);
+    let dir = parent_of(marker);
+    let problem = match host.state(&dir) {
+        PathState::Directory { writable: true } => None,
+        PathState::Directory { writable: false } => {
+            Some(format!("{} is not writable", dir.display()))
+        }
+        PathState::Missing => Some(format!("the directory {} does not exist", dir.display())),
+        PathState::File { .. } | PathState::Other => {
+            Some(format!("{} is not a directory", dir.display()))
+        }
+        PathState::Unreadable(why) => Some(format!("{} {why}", dir.display())),
+    };
+    if let Some(problem) = problem {
+        report.warning(
+            at,
+            format!(
+                "may not be creatable: {problem} (as checked by the user running this check; \
+                 the service user may differ). If the daemon cannot create it, every start \
+                 clears the Restart State bit and reports restart_detection_unavailable. Create \
+                 the directory, writable by the daemon's user, on persistent storage"
+            ),
+        );
+    }
+}
+
 /// Whether what is at `path`, if anything, can be read.
 fn readable(path: &Path, host: &dyn Host) -> Result<(), String> {
     match host.state(path) {
@@ -422,6 +461,7 @@ mod tests {
                 fib_journal: journal.map(|j| Replaced::fib_journal(Path::new(j))),
                 planned_restart_record: None,
                 forwarding_state_after_restart: false,
+                restart_marker: None,
             },
             fake,
             &mut report,
@@ -556,6 +596,7 @@ mod tests {
                 fib_journal: journal.map(|j| Replaced::fib_journal(Path::new(j))),
                 planned_restart_record: Some(Replaced::planned_restart_record(Path::new(record))),
                 forwarding_state_after_restart: setting,
+                restart_marker: None,
             },
             host,
             &mut report,
@@ -790,6 +831,7 @@ mod tests {
                     fib_journal: Some(Replaced::fib_journal(journal)),
                     planned_restart_record: None,
                     forwarding_state_after_restart: false,
+                    restart_marker: None,
                 },
                 &OsHost,
                 &mut report,
@@ -846,6 +888,62 @@ mod tests {
                     .iter()
                     .any(|w| w.contains("could not be saved")),
                 "{report}"
+            );
+        }
+    }
+
+    fn run_marker(fake: &Fake, marker: &str) -> Report {
+        let mut report = Report::default();
+        check_paths(
+            &Paths {
+                config_file: Path::new("/etc/ironbgp/config.toml"),
+                sidecar: Replaced::sidecar(Path::new("/etc/ironbgp/dynamic_peers.toml")),
+                fib_journal: None,
+                planned_restart_record: None,
+                forwarding_state_after_restart: false,
+                restart_marker: Some(Path::new(marker)),
+            },
+            fake,
+            &mut report,
+        );
+        report
+    }
+
+    /// #531: `check` warns, and does not refuse, when the restart marker's
+    /// directory is missing or not writable, and says the service user may
+    /// differ. A writable directory gives no warning.
+    #[test]
+    fn a_restart_marker_directory_that_cannot_be_written_is_a_warning() {
+        const MARKER: &str = "/var/lib/ironbgpd/restart-marker";
+        let report = run_marker(&base().with("/var/lib/ironbgpd", DIR_OK), MARKER);
+        assert!(
+            report.is_valid() && report.warnings().count() == 0,
+            "{report}"
+        );
+        for (fake, why) in [
+            (base(), "does not exist"),
+            (
+                base().with("/var/lib/ironbgpd", DIR_READ_ONLY),
+                "is not writable",
+            ),
+            (
+                base().with("/var/lib/ironbgpd", FILE_OK),
+                "is not a directory",
+            ),
+        ] {
+            let report = run_marker(&fake, MARKER);
+            assert!(
+                report.is_valid(),
+                "{why}: a warning, not a refusal: {report}"
+            );
+            let warnings: Vec<String> = report.warnings().map(ToString::to_string).collect();
+            assert_eq!(warnings.len(), 1, "{why}: {report}");
+            assert!(
+                warnings[0].contains("restart marker")
+                    && warnings[0].contains(why)
+                    && warnings[0].contains("the service user may differ"),
+                "{why}: {}",
+                warnings[0]
             );
         }
     }

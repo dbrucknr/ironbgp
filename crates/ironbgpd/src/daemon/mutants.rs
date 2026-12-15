@@ -349,6 +349,9 @@ pub(crate) enum Mutant {
     MarkerDirectoryNotFlushed,
 
     // validation/daemon.rs
+    /// Validation lets `graceful_restart_time > 0` through without
+    /// `restart_marker`.
+    RestartMarkerNotRequired,
     /// Validation lets `forwarding_state_after_crash` through without
     /// `replay_timeout > 0`.
     ReplayTimeoutUnchecked,

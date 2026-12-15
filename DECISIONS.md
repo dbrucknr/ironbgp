@@ -1811,8 +1811,9 @@ does not touch the R bit's definition or §4.1. Its errata (7915, 6217, 4193) do
 that counted every start as a restart while `forwarding_state_after_crash` was on).
 
 1. **A restart marker says whether a previous BGP instance of this speaker ran**
-   (`restart_marker.rs`), at `[daemon] restart_marker`, by default the configuration file's path
-   with `.restart-marker` appended. It means "an instance ran", not "the previous process
+   (`restart_marker.rs`), at `[daemon] restart_marker`. **The setting has no default, and is
+   required whenever `graceful_restart_time > 0`** (owner decision, option A; see "Why no
+   default" below). It means "an instance ran", not "the previous process
    crashed": a clean restart is a restart too, and §4.1's MUST covers planned and unplanned
    restarts alike.
 2. **Read once at startup and cached**, first thing in `run_until`, before any session can start.
@@ -1865,6 +1866,22 @@ or the F bit's protection of our routes. For an origination-only speaker, which 
 own routes and uses little of what it receives, the expected impact is small; it is not claimed
 to be none.
 
+**Why no default** (owner decision, 2026-12-15, option A; it replaces a default of the
+configuration file's path with `.restart-marker` appended). The configuration usually lives in a
+root-owned `/etc` directory that the service user cannot write, and is not where state is kept:
+a default there would make detection unavailable on most installs, silently except for a WARN
+and a degraded reason, and R = 0 after every restart. The operator has to choose a persistent,
+writable place anyway, so the daemon asks for it. **The rule:** required whenever
+`graceful_restart_time > 0`, the only case in which the Graceful Restart capability can carry R
+(`build_local_capabilities`: with 0 the capability lists no family, no flags are set, and
+`restarting` is ignored). There is no per-peer Graceful Restart setting. A configuration without
+it is refused at validation, the path `ironbgpd check` and every start share, with an error that
+names the key and the runbook section (`validation::daemon::check_restart_marker`; negative
+control `RestartMarkerNotRequired`). `ironbgpd check` also warns, without refusing, when the
+marker's directory is missing or not writable as seen by the user running the check, which may
+not be the service user. Run time is unchanged: a marker that cannot be read, created or flushed
+after a valid configuration degrades the start (decision 8), it does not stop it.
+
 **The limits.** A marker on storage that does not persist (`/run`, a `tmpfs`, a container's
 writable layer replaced at each restart) makes every start a first start: the runbook asks for
 persistent storage. Removing the marker by hand makes the next start a first start. A host
@@ -1883,8 +1900,8 @@ restored from a backup taken before the first start has none.
   another component with its own failure cases, and the daemon can keep it itself.
 
 **Consequences.** A start with no marker behaves as before (R = 0). Every later start sets R on
-the first OPEN to each peer. Operators whose configuration directory is not writable must set
-`restart_marker`, or detection is unavailable. Evidence: `restart_marker::tests` (creation order,
+the first OPEN to each peer. Every configuration with `graceful_restart_time > 0` must name
+`restart_marker`, or it is refused. Evidence: `restart_marker::tests` (creation order,
 read, create and flush failures, a symlink or directory left alone, negative control
 `MarkerDirectoryNotFlushed`), `daemon::gr_local::tests` (the rule over every input, negative
 controls `RestartOnlyWhenConfigured`, `RestartWithoutMarker`, `RestartWhenDetectionUnavailable`),

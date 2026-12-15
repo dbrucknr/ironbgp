@@ -237,16 +237,10 @@ fn idle_hold_times_of_zero_or_inverted_are_refused() {
 /// MUST delete all the stale routes". The first restart must come before it.
 #[test]
 fn rfc4724_4_2_idle_hold_must_be_under_the_restart_time() {
-    assert_one_error(
-        "graceful_restart_time = 120",
-        &["idle_hold_time = 120"],
-        "idle_hold_time",
-    );
-    assert!(errors("graceful_restart_time = 120", &["idle_hold_time = 119"]).is_empty());
-    assert!(
-        errors("graceful_restart_time = 120", &[""]).is_empty(),
-        "the default"
-    );
+    const GR: &str = "graceful_restart_time = 120\nrestart_marker = \"/var/lib/ironbgpd/m\"";
+    assert_one_error(GR, &["idle_hold_time = 120"], "idle_hold_time");
+    assert!(errors(GR, &["idle_hold_time = 119"]).is_empty());
+    assert!(errors(GR, &[""]).is_empty(), "the default");
     assert!(
         errors("", &["idle_hold_time = 600"]).is_empty(),
         "no Restart Time, nothing kept to lose"
@@ -638,7 +632,8 @@ fn a_peer_is_judged_the_same_alone_as_in_a_file() {
 /// refusal test below removes exactly one condition.
 const HONEST_F_BIT: &str = "forwarding_state_after_restart = true\n\
                             graceful_restart_time = 300\nreplay_timeout = 60\n\
-                            fib_install = false\nshutdown_mode = \"retain\"";
+                            fib_install = false\nshutdown_mode = \"retain\"\n\
+                            restart_marker = \"/var/lib/ironbgpd/restart-marker\"";
 
 #[test]
 fn forwarding_state_after_restart_is_accepted_when_every_condition_holds() {
@@ -844,4 +839,47 @@ fn both_forwarding_state_settings_are_checked_apart() {
         &[""],
     );
     assert_eq!(found.len(), 8, "{found:?}");
+}
+
+/// #531, the owner's decision: with `graceful_restart_time > 0` the OPEN can
+/// carry the Restart State bit, which must be set after a restart (RFC 4724
+/// §4.1) and clear on a first start (§4.2); only the restart marker tells them
+/// apart, and it has no default. Refused without it, naming the key and the
+/// runbook section.
+#[test]
+fn graceful_restart_without_a_restart_marker_is_refused() {
+    for time in [30, 120, 4095] {
+        let found = errors(&format!("graceful_restart_time = {time}"), &[""]);
+        assert_eq!(found.len(), 1, "{time}: {found:?}");
+        assert!(
+            found[0].contains("restart_marker")
+                && found[0].contains("is required when graceful_restart_time > 0")
+                && found[0].contains("Where the restart marker goes"),
+            "{found:?}"
+        );
+    }
+    let with = "graceful_restart_time = 120\nrestart_marker = \"/var/lib/ironbgpd/restart-marker\"";
+    assert_eq!(errors(with, &[""]), Vec::<String>::new());
+}
+
+/// With `graceful_restart_time = 0` (the default) the capability lists no
+/// family and never carries R, so no marker is needed.
+#[test]
+fn without_graceful_restart_no_restart_marker_is_needed() {
+    assert_eq!(errors("", &[""]), Vec::<String>::new());
+    assert_eq!(
+        errors("graceful_restart_time = 0", &[""]),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn negative_control_restart_marker_not_required() {
+    let _mutant =
+        crate::daemon::mutants::activate(crate::daemon::mutants::Mutant::RestartMarkerNotRequired);
+    let outcome = std::panic::catch_unwind(graceful_restart_without_a_restart_marker_is_refused);
+    assert!(
+        outcome.is_err(),
+        "the check must catch the dropped requirement"
+    );
 }

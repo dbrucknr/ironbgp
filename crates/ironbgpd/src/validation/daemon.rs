@@ -48,6 +48,7 @@ pub(super) fn check(config: &DaemonConfig, report: &mut Report) {
     check_timers(config, report);
     check_fib(config, report);
     check_forwarding_state(config, report);
+    check_restart_marker(config, report);
     if let Some(rpki) = &config.rpki {
         if rpki.host.trim().is_empty() {
             report.error(
@@ -168,6 +169,30 @@ fn check_forwarding_state(config: &DaemonConfig, report: &mut Report) {
     }
     if config.forwarding_state_after_crash.is_on() {
         check_forwarding_state_for("forwarding_state_after_crash", config, report);
+    }
+}
+
+/// #531, ADR-027's amendment: with `graceful_restart_time > 0` the Graceful
+/// Restart capability can carry the Restart State (R) bit, and R must be set
+/// after a restart (RFC 4724 §4.1) and clear on a first start (§4.2). Only the
+/// restart marker tells the two apart, and it has no default: a path beside
+/// the configuration file is often unwritable or not where state is kept, so
+/// the operator names it. With 0 the capability is sent without R (and
+/// without families), so no marker is needed.
+fn check_restart_marker(config: &DaemonConfig, report: &mut Report) {
+    #[cfg(test)]
+    if crate::daemon::mutants::active(crate::daemon::mutants::Mutant::RestartMarkerNotRequired) {
+        return;
+    }
+    if config.graceful_restart_time > 0 && config.restart_marker.is_none() {
+        report.error(
+            daemon("restart_marker"),
+            "is required when graceful_restart_time > 0: the daemon keeps a marker there to \
+             tell a restart from a first start for the Restart State bit (RFC 4724 §4.1, \
+             §4.2). Set it to a path on persistent storage the daemon's user can write, such \
+             as restart_marker = \"/var/lib/ironbgpd/restart-marker\"; see PILOT_RUNBOOK.md, \
+             \"Where the restart marker goes\"",
+        );
     }
 }
 

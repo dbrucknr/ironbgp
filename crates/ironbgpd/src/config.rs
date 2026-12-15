@@ -369,6 +369,7 @@ pub struct DaemonConfig {
     /// local_as              = 65001
     /// bgp_id                = "10.0.0.1"
     /// graceful_restart_time = 120
+    /// restart_marker        = "/var/lib/ironbgpd/restart-marker"  # required above 0
     /// ```
     #[serde(default)]
     pub graceful_restart_time: u16,
@@ -399,12 +400,17 @@ pub struct DaemonConfig {
     /// local_as              = 65001
     /// bgp_id                = "10.0.0.1"
     /// graceful_restart_time = 120
+    /// restart_marker        = "/var/lib/ironbgpd/restart-marker"
     /// restarting            = true   # only where the restart marker cannot be kept
     /// ```
     #[serde(default)]
     pub restarting: bool,
-    /// Where the restart marker is kept (#531). Unset, it is the
-    /// configuration file's path with `.restart-marker` appended.
+    /// Where the restart marker is kept (#531). **Required whenever
+    /// `graceful_restart_time > 0`**: validation (and `ironbgpd check`)
+    /// refuses such a configuration without it. There is no default. With
+    /// `graceful_restart_time = 0` the capability never carries the R bit,
+    /// and the setting is optional. `ironbgpd check` warns if the directory
+    /// is missing or not writable.
     ///
     /// The marker says that a BGP instance of this speaker has run before:
     /// the first start creates it (written, then the file and its directory
@@ -415,8 +421,8 @@ pub struct DaemonConfig {
     ///
     /// It must be on storage that survives a restart and a reboot, in a
     /// directory the daemon's user can write; not under `/run` or another
-    /// `tmpfs`. Where the configuration directory is not writable (often
-    /// `/etc`), set this to a path in a state directory the daemon owns. If
+    /// `tmpfs`; a state directory the daemon owns, such as
+    /// `/var/lib/ironbgpd`. If
     /// the marker cannot be read, created or flushed, startup warns,
     /// `/readyz` reports `restart_detection_unavailable` as degraded,
     /// `ironbgpd_gr_restart_detection{state="unavailable"}` is 1, and R is
@@ -485,6 +491,7 @@ pub struct DaemonConfig {
     /// local_as              = 65001
     /// bgp_id                = "10.0.0.1"
     /// graceful_restart_time = 300
+    /// restart_marker        = "/var/lib/ironbgpd/restart-marker"
     /// replay_timeout        = 60
     /// ```
     #[serde(default)]
@@ -525,6 +532,7 @@ pub struct DaemonConfig {
     /// bgp_id                         = "10.0.0.1"
     /// fib_install                    = false
     /// graceful_restart_time          = 300
+    /// restart_marker                 = "/var/lib/ironbgpd/restart-marker"
     /// replay_timeout                 = 60
     /// shutdown_mode                  = "retain"
     /// forwarding_state_after_restart = true
@@ -602,6 +610,7 @@ pub struct DaemonConfig {
     /// bgp_id                      = "10.0.0.1"
     /// fib_install                 = false
     /// graceful_restart_time       = 300
+    /// restart_marker              = "/var/lib/ironbgpd/restart-marker"
     /// replay_timeout              = 60
     /// shutdown_mode               = "retain"
     /// forwarding_state_after_crash = "replay"

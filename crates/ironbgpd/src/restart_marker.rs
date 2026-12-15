@@ -9,8 +9,9 @@
 //! restarted". So a first start sends R = 0, and every later start R = 1.
 //!
 //! A process cannot tell a first start from a restart by itself, so the first
-//! one leaves a file, at `[daemon] restart_marker` (by default the
-//! configuration file's path with `.restart-marker` appended):
+//! one leaves a file, at `[daemon] restart_marker`. It has no default, and
+//! validation requires it whenever `graceful_restart_time > 0`, the only case
+//! in which R can be sent:
 //!
 //! - **Read once at startup**, before any session can start ([`detect`]).
 //!   Absent is a first start. A regular file is a restart, whatever it holds:
@@ -32,10 +33,9 @@
 //! The operator's `restarting = true` still forces R = 1 (ADR-027's
 //! amendment).
 
-use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::owner_only_file::{Disk, OsDisk, parent_dir};
 
@@ -92,13 +92,6 @@ impl std::fmt::Display for Failure {
     }
 }
 
-/// Where the marker for the configuration file at `config` is kept.
-pub(crate) fn beside_config(config: &Path) -> PathBuf {
-    let mut path = OsString::from(config);
-    path.push(".restart-marker");
-    path.into()
-}
-
 /// Reads the marker at `path`, and creates it durably if it is absent.
 /// Called once per start, before any session can start.
 ///
@@ -148,6 +141,7 @@ fn kind(file_type: &fs::FileType) -> &'static str {
 mod tests {
     use super::*;
     use crate::daemon::mutants::{self, Mutant};
+    use std::path::PathBuf;
     use std::sync::Mutex;
 
     /// Records the flushes, and fails the one named.
@@ -195,15 +189,7 @@ mod tests {
     }
 
     fn marker(dir: &tempfile::TempDir) -> PathBuf {
-        beside_config(&dir.path().join("ironbgpd.toml"))
-    }
-
-    #[test]
-    fn the_marker_is_beside_the_configuration_file() {
-        assert_eq!(
-            beside_config(Path::new("/etc/ironbgpd/ironbgpd.toml")),
-            Path::new("/etc/ironbgpd/ironbgpd.toml.restart-marker")
-        );
+        dir.path().join("restart-marker")
     }
 
     /// Contract item 2: absent, the start is a first start, and the marker is

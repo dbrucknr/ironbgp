@@ -6,8 +6,8 @@ set unless the Receiving Speaker has restarted". The bit came from `[daemon]
 restarting` alone, for `graceful_restart_time` seconds after startup, so
 `forwarding_state_after_crash = "replay"` with `restarting = false` (the
 pilot's settings) sent F = 1 with R = 0 after a crash. The daemon now keeps a
-restart marker, new setting `[daemon] restart_marker` (default
-`<config>.restart-marker`): the first start creates it before any session
+restart marker, new setting `[daemon] restart_marker`, required whenever
+`graceful_restart_time > 0` and with no default: the first start creates it before any session
 (written, the file and then its directory flushed), and nothing removes it.
 A start that finds it sets R on the first OPEN to each peer, after a clean
 stop or a crash alike, until this process's first Established session with
@@ -20,18 +20,24 @@ and sets `ironbgpd_gr_restart_detection{state="unavailable"}` to 1.
 `restarting = true` still forces R, now on every start, a first start
 included.
 
-**Upgrading.** The first start of this version finds no marker and counts as
-a first start (R = 0); every start after it sets R. Put the marker on
-persistent storage the daemon's user can write: where the configuration
-directory is not writable, set `restart_marker =
-"/var/lib/ironbgpd/restart-marker"`. Remove `restarting = true` where it was
-set for a restart: it now sets R on every start. ADR-027's amendment. Tests:
+**Upgrading (action needed).** A configuration with `graceful_restart_time >
+0` and no `restart_marker` is now refused, at startup and by `ironbgpd
+check`. Add, for example, `restart_marker = "/var/lib/ironbgpd/restart-marker"`
+to `[daemon]`, on persistent storage the daemon's user can write (not `/run`
+or a `tmpfs`); `ironbgpd check` warns if the directory is missing or not
+writable by the user running it. Configurations without Graceful Restart need
+nothing. The first start of this version finds no marker and counts as a
+first start (R = 0); every start after it sets R. Remove `restarting = true`
+where it was set for a restart: it now sets R on every start. ADR-027's amendment. Tests:
 `tests/restart_marker.rs` (first start, clean restart, SIGKILL, a
 reconnection, refused and failed starts, unusable markers),
 `restart_marker::tests`, `daemon::gr_local::tests`,
 `daemon::replay_forwarding_tests::r_follows_the_restart_marker`; negative
 controls `RestartOnlyWhenConfigured`, `RestartWithoutMarker`,
-`RestartWhenDetectionUnavailable`, `MarkerDirectoryNotFlushed`.
+`RestartWhenDetectionUnavailable`, `MarkerDirectoryNotFlushed`,
+`RestartMarkerNotRequired`; `validation::tests::graceful_restart_without_a_restart_marker_is_refused`,
+`validation::host::tests::a_restart_marker_directory_that_cannot_be_written_is_a_warning`,
+`tests/check_command.rs`.
 
 **The collision override.** RFC 4724 §5 replaces an Established session with
 a new connection from the same peer only "if the Graceful Restart Capability
