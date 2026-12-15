@@ -151,6 +151,84 @@ pub fn closes(text: &str) -> Result<BTreeMap<u64, f64>, String> {
     Ok(out)
 }
 
+/// Bytes of the session the capture never saw, from `tshark -Y tcp -T
+/// fields -e tcp.stream -e ip.src -e tcp.seq -e tcp.len -e tcp.ack -e
+/// tcp.flags.ack -e tcp.flags.fin` (relative sequence numbers): per stream
+/// and sender, the gaps between the data segments captured, and any data
+/// the other side acknowledged past the last captured byte (and its FIN).
+///
+/// A segment that never crossed the link and was sent again later (TCP's
+/// retransmission after the lab cut the link) is no gap: its bytes are
+/// captured once they cross. tshark's own `tcp.analysis.lost_segment`
+/// flags the moment it first sees a later byte, even when the
+/// retransmission fills the gap later, so it is not used.
+///
+/// Returns each gap as `stream sender: from..to`.
+///
+/// # Errors
+///
+/// A line that does not parse.
+pub fn uncaptured(text: &str) -> Result<Vec<String>, String> {
+    #[derive(Default)]
+    struct Side {
+        data: Vec<(u64, u64)>,
+    }
+    let mut sides: BTreeMap<(u64, String), Side> = BTreeMap::new();
+    let mut acked: BTreeMap<(u64, String), u64> = BTreeMap::new();
+    let mut senders: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
+    let flag = |x: &str| matches!(x.trim(), "1" | "True" | "true");
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let f: Vec<&str> = line.split('\t').collect();
+        let bad = || format!("tshark tcp fields: {line:?}");
+        if f.len() < 7 {
+            return Err(bad());
+        }
+        let n = |i: usize| f[i].trim().parse::<u64>().map_err(|_| bad());
+        let (stream, src) = (n(0)?, f[1].trim().to_owned());
+        let (seq, len) = (n(2)?, n(3)?);
+        senders.entry(stream).or_default().insert(src.clone());
+        let side = sides.entry((stream, src.clone())).or_default();
+        // A FIN takes one sequence number after the segment's data.
+        let fin = u64::from(flag(f[6]));
+        if len + fin > 0 {
+            side.data.push((seq, seq + len + fin));
+        }
+        if flag(f[5]) {
+            let a = acked.entry((stream, src)).or_insert(0);
+            *a = (*a).max(n(4)?);
+        }
+    }
+    let mut gaps = Vec::new();
+    for ((stream, src), side) in &mut sides {
+        side.data.sort_unstable();
+        // Data starts at relative sequence 1, after the SYN.
+        let mut end = 1;
+        for (a, b) in &side.data {
+            if *a > end {
+                gaps.push(format!("stream {stream} {src}: {end}..{a}"));
+            }
+            end = end.max(*b);
+        }
+        // What the other side acknowledged of this side's bytes.
+        let other = senders
+            .get(stream)
+            .into_iter()
+            .flatten()
+            .filter(|o| *o != src)
+            .filter_map(|o| acked.get(&(*stream, o.clone())))
+            .max()
+            .copied()
+            .unwrap_or(0);
+        let sent = end;
+        if other > sent {
+            gaps.push(format!(
+                "stream {stream} {src}: {sent}..{other} (acknowledged, never captured)"
+            ));
+        }
+    }
+    Ok(gaps)
+}
+
 fn as_list(v: &Value) -> Vec<&Value> {
     match v {
         Value::Array(a) => a.iter().collect(),
@@ -781,6 +859,39 @@ pub fn parse_time(text: &str) -> Result<f64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The cut of the partition scenarios: the speaker's segment 1..58 is
+    /// dropped before it crosses, its next segment and an ACK are seen
+    /// first, the retransmission after. Nothing is missing.
+    #[test]
+    fn a_segment_sent_again_after_a_cut_is_no_gap() {
+        let rows = [
+            "0\t198.51.100.2\t1\t57\t1\tTrue\tFalse",
+            "0\t198.51.100.1\t1\t0\t58\tTrue\tFalse",
+            "0\t198.51.100.2\t100\t0\t1\tTrue\tFalse",
+            "0\t198.51.100.2\t58\t42\t1\tTrue\tFalse",
+            "0\t198.51.100.1\t1\t0\t100\tTrue\tFalse",
+            "0\t198.51.100.2\t100\t0\t1\tTrue\tTrue",
+            "0\t198.51.100.1\t1\t0\t101\tTrue\tTrue",
+            "0\t198.51.100.2\t101\t0\t2\tTrue\tFalse",
+        ];
+        assert_eq!(uncaptured(&rows.join("\n")), Ok(vec![]));
+        // Without the retransmission, 58..100 was never seen.
+        let lost: Vec<&str> = rows
+            .iter()
+            .copied()
+            .filter(|r| !r.contains("\t58\t42"))
+            .collect();
+        let g = uncaptured(&lost.join("\n")).unwrap();
+        assert_eq!(g, vec!["stream 0 198.51.100.2: 58..100".to_owned()]);
+        // The tail: the router acknowledged bytes the capture never saw.
+        let tail = "0\t198.51.100.2\t1\t10\t1\tTrue\tFalse\n0\t198.51.100.1\t1\t0\t30\tTrue\tFalse";
+        assert_eq!(uncaptured(tail).unwrap().len(), 1);
+        // An ACK flag clear (a RST) carries no acknowledgement.
+        let rst = "0\t198.51.100.2\t1\t10\t1\tTrue\tFalse\n0\t198.51.100.1\t1\t0\t0\tFalse\tFalse";
+        assert_eq!(uncaptured(rst), Ok(vec![]));
+        assert!(uncaptured("0\tx").is_err());
+    }
 
     /// /32s from 100.64.0.0 on (RFC 6598), encoded (RFC 4271 §4.3).
     fn v4(n: usize, from: u32) -> Vec<u8> {

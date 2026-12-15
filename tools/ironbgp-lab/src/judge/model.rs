@@ -321,6 +321,14 @@ pub enum What {
     Note {
         text: String,
     },
+    /// The lab cut the link between the speaker and the router
+    /// (`up: false`, recorded once the cut is in place) or restored it
+    /// (`up: true`, recorded before it is restored). Nothing crosses the
+    /// link in between, so the judge does not count that time against the
+    /// speaker (`Expected::outages`).
+    Link {
+        up: bool,
+    },
 }
 
 /// What the router must hold for a prefix.
@@ -347,6 +355,9 @@ pub struct Expected {
     pub changes: BTreeMap<Net, Vec<Change>>,
     /// How many route requests the ledger holds, per family.
     pub requests: BTreeMap<Family, usize>,
+    /// When the lab had cut the link: from each `Link { up: false }` to the
+    /// next `Link { up: true }` (or forever, if it was never restored).
+    pub outages: Vec<(f64, f64)>,
 }
 
 impl Expected {
@@ -359,6 +370,7 @@ impl Expected {
         let mut sorted: Vec<&Entry> = entries.iter().collect();
         sorted.sort_by_key(|e| e.seq);
         let mut accept = true;
+        let mut cut: Option<f64> = None;
         let mut asked: BTreeMap<Net, Option<Attrs>> = BTreeMap::new();
         let mut out = Expected::default();
         let effective = |accept: bool, p: &Net, a: &Option<Attrs>| match (accept, a) {
@@ -402,8 +414,21 @@ impl Expected {
                         }
                     }
                 }
+                What::Link { up: false } => {
+                    if cut.is_none() {
+                        cut = Some(e.t);
+                    }
+                }
+                What::Link { up: true } => {
+                    if let Some(c) = cut.take() {
+                        out.outages.push((c, e.t));
+                    }
+                }
                 What::Note { .. } => {}
             }
+        }
+        if let Some(c) = cut {
+            out.outages.push((c, f64::INFINITY));
         }
         out
     }
@@ -600,5 +625,32 @@ mod tests {
         let line = serde_json::to_string(&e).unwrap();
         let back = read_ledger(&line).unwrap();
         assert_eq!(back[0].what, e.what);
+    }
+
+    #[test]
+    fn link_cuts_fold_into_outages_and_change_no_route() {
+        let p = n("198.18.0.1/32");
+        let ann = |seq, t| {
+            entry(
+                seq,
+                t,
+                What::Announce {
+                    prefix: p,
+                    attrs: Attrs::plain(),
+                },
+            )
+        };
+        let e = Expected::fold(&[
+            ann(0, 1.0),
+            entry(1, 2.0, What::Link { up: false }),
+            ann(2, 3.0),
+            entry(3, 4.0, What::Link { up: true }),
+            entry(4, 6.0, What::Link { up: false }),
+        ]);
+        // The second cut is never restored: it lasts to the end.
+        assert_eq!(e.outages, vec![(2.0, 4.0), (6.0, f64::INFINITY)]);
+        assert_eq!(e.changes[&p].len(), 2);
+        let line = serde_json::to_string(&entry(5, 1.0, What::Link { up: true })).unwrap();
+        assert_eq!(read_ledger(&line).unwrap()[0].what, What::Link { up: true });
     }
 }

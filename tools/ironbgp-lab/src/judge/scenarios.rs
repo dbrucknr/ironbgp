@@ -12,8 +12,8 @@ use std::time::Duration;
 use clap::ValueEnum;
 use serde::Serialize;
 
-use super::driver::{Cut, Driver, Req};
-use super::model::{Attrs, Family, Net, Origin, community};
+use super::driver::{Cut, Driver, Mutant, Req};
+use super::model::{Attrs, Family, Net, Origin, What, community};
 use super::run::Opts;
 use crate::exec::{docker_exec, now, run};
 use crate::lab::Lab;
@@ -50,6 +50,29 @@ pub enum Scenario {
     V4Only,
     /// Low pressure with IPv4 empty.
     V6Only,
+    /// The link to the router cut for a sixth of the hold time, with
+    /// changes made meanwhile: the session must survive and the changes
+    /// arrive once the link is back. FRR only.
+    PartitionShort,
+    /// The link cut for longer than the hold time, with changes made
+    /// meanwhile: both ends' hold timers expire, and a new session must
+    /// bring the router to the controller's table. FRR only.
+    PartitionLong,
+    /// The router's BGP process restarts under churn (FRR: bgpd killed and
+    /// started again by watchfrr; XRd: `process restart bgp`).
+    RouterRestart,
+    /// The controller restarts: its connection is dropped, and the new one
+    /// reads what the daemon originates and sends its whole table again,
+    /// every route the same as before, and withdraws what it no longer
+    /// wants, all already withdrawn.
+    ControllerRestart,
+    /// The same originate, and the same withdraw, sent more than once, in
+    /// one call and in several.
+    Duplicates,
+    /// The controller's call cut between two batches, and after the daemon
+    /// has applied a whole batch but before the answer is read; the batch
+    /// is then sent again. (`reconnect` cuts mid-batch.)
+    Cuts,
 }
 
 impl Scenario {
@@ -67,8 +90,22 @@ impl Scenario {
         matches!(self, Scenario::Low | Scenario::Refusal)
     }
 
+    /// Whether the scenario cuts the link, so that `judge.partition` is
+    /// declared.
+    #[must_use]
+    pub fn partition(self) -> bool {
+        matches!(self, Scenario::PartitionShort | Scenario::PartitionLong)
+    }
+
+    /// Whether the scenario can run against `router`: the partitions cut
+    /// the link with netem in FRR's container and read FRR's hold time.
+    #[must_use]
+    pub fn runs_on(self, router: super::router::Kind) -> bool {
+        !self.partition() || router == super::router::Kind::Frr
+    }
+
     /// The scenarios `--scenario all` runs, in order.
-    pub const ALL: [Scenario; 13] = [
+    pub const ALL: [Scenario; 19] = [
         Scenario::Low,
         Scenario::V4Only,
         Scenario::V6Only,
@@ -81,6 +118,12 @@ impl Scenario {
         Scenario::PolicyAccept,
         Scenario::Flap,
         Scenario::Restart,
+        Scenario::Duplicates,
+        Scenario::Cuts,
+        Scenario::ControllerRestart,
+        Scenario::RouterRestart,
+        Scenario::PartitionShort,
+        Scenario::PartitionLong,
         Scenario::Load,
     ];
 
@@ -105,6 +148,12 @@ impl Scenario {
             Scenario::Refusal => refusal(ctx).await,
             Scenario::PolicyReject => policy(ctx, false).await,
             Scenario::PolicyAccept => policy(ctx, true).await,
+            Scenario::PartitionShort => partition(ctx, false).await,
+            Scenario::PartitionLong => partition(ctx, true).await,
+            Scenario::RouterRestart => router_restart(ctx).await,
+            Scenario::ControllerRestart => controller_restart(ctx).await,
+            Scenario::Duplicates => duplicates(ctx).await,
+            Scenario::Cuts => cuts(ctx).await,
         }
     }
 }
@@ -200,6 +249,82 @@ impl Ctx<'_> {
             .note(phase, "ironbgpd answering again; replaying")?;
         self.driver.replay(&format!("{phase}-replay")).await
     }
+}
+
+/// `tc` on the session's link, in the speaker's namespace and in the
+/// router's (from the capture sidecar, which shares it). The qdisc drops
+/// every packet leaving either end, before the capture's tap on the
+/// router's side, so the capture sees only what crossed.
+async fn link_qdisc(lab: &Lab, add: bool) -> Result<(), String> {
+    let verb = if add { "add" } else { "del" };
+    for node in ["speaker", "capture"] {
+        docker_exec(
+            &lab.container(node),
+            &[
+                "tc", "qdisc", verb, "dev", "eth1", "root", "netem", "loss", "100%",
+            ],
+            Duration::from_secs(30),
+        )
+        .await
+        .map_err(|e| format!("tc qdisc {verb} in {node}: {e}"))?;
+    }
+    Ok(())
+}
+
+impl Ctx<'_> {
+    /// Cuts the link between the speaker and the router, then records the
+    /// cut (`What::Link`), so that nothing is recorded as cut that was not.
+    /// The `partition-noop` control records it and leaves the link up.
+    async fn cut_link(&mut self, phase: &str) -> Result<(), String> {
+        if self.router.kind != super::router::Kind::Frr {
+            return Err("the partition scenarios cut a veth link: FRR only".into());
+        }
+        if matches!(self.opts.mutant, Some(Mutant::PartitionNoop(_))) {
+            self.driver
+                .note(phase, "lab mutant: the cut is recorded, the link left up")?;
+        } else {
+            link_qdisc(self.lab, true).await?;
+        }
+        self.driver.mark(phase, What::Link { up: false })
+    }
+
+    /// Records the restore, then restores the link.
+    async fn restore_link(&mut self, phase: &str) -> Result<(), String> {
+        self.driver.mark(phase, What::Link { up: true })?;
+        if !matches!(self.opts.mutant, Some(Mutant::PartitionNoop(_))) {
+            link_qdisc(self.lab, false).await?;
+        }
+        Ok(())
+    }
+
+    /// The hold time the session negotiated, from the router.
+    async fn hold_time(&self) -> Result<f64, String> {
+        let out = docker_exec(
+            &self.router.container,
+            &[
+                "vtysh",
+                "-c",
+                &format!("show bgp neighbors {} json", super::model::SPEAKER_V4),
+            ],
+            Duration::from_secs(30),
+        )
+        .await?
+        .stdout;
+        parse_hold_ms(&out).map(|ms| ms / 1000.0)
+    }
+}
+
+/// `bgpTimerHoldTimeMsecs` of the one neighbour in FRR's `show bgp
+/// neighbors <peer> json`: the hold time in use on the session.
+fn parse_hold_ms(json: &str) -> Result<f64, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| format!("show bgp neighbors: {e}"))?;
+    v.as_object()
+        .and_then(|o| o.values().next())
+        .and_then(|n| n.get("bgpTimerHoldTimeMsecs"))
+        .and_then(serde_json::Value::as_f64)
+        .filter(|ms| *ms > 0.0)
+        .ok_or_else(|| format!("no hold time in show bgp neighbors: {json}"))
 }
 
 /// A deterministic generator (xorshift64*), so a seed repeats a run.
@@ -808,9 +933,340 @@ async fn policy(ctx: &mut Ctx<'_>, accept_again: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Changes to the load prefixes `0..n` of each family, version `v`: every
+/// fifth withdrawn, every fifth changed, and one new prefix past `n`.
+fn churn_step(n4: usize, n6: usize, v: u16, offset: usize) -> Vec<(Family, Vec<Req>)> {
+    [(Family::Ipv4, n4), (Family::Ipv6, n6)]
+        .into_iter()
+        .map(|(f, n)| {
+            let mut reqs: Vec<Req> = (offset..n)
+                .step_by(5)
+                .take(20)
+                .map(|i| Req::Withdraw(large(f, i)))
+                .collect();
+            reqs.extend(
+                (offset + 1..n)
+                    .step_by(5)
+                    .take(20)
+                    .map(|i| Req::Announce(large(f, i), attrs(i, v))),
+            );
+            let new = n + usize::from(v);
+            reqs.push(Req::Announce(large(f, new), attrs(new, v)));
+            (f, reqs)
+        })
+        .collect()
+}
+
+/// A table, then the link cut for a sixth of the negotiated hold time
+/// (`long`: the hold time plus 15 s), with two rounds of changes inside the
+/// cut, then changes after it.
+///
+/// Why a sixth: the session must survive the short cut. The router's hold
+/// timer last restarted at most a keepalive interval (a third of the hold
+/// time, RFC 4271 §10's suggested ratio, which ironbgpd and FRR use) before
+/// the cut, and after the restore TCP resumes at its next retransmission,
+/// which its exponential backoff puts no later than the cut's length again.
+/// So the router hears nothing for at most hold/3 + 2 × cut = 2/3 of the
+/// hold time.
+async fn partition(ctx: &mut Ctx<'_>, long: bool) -> Result<(), String> {
+    let (n4, n6) = sizes(ctx, 2000);
+    bulk(ctx, n4, n6).await?;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let hold = ctx.hold_time().await?;
+    let overrun = matches!(ctx.opts.mutant, Some(Mutant::PartitionOverrun(_)));
+    let cut = if long || overrun {
+        hold + 15.0
+    } else {
+        hold / 6.0
+    };
+    ctx.driver.note(
+        "cut",
+        &format!("hold time {hold} s; cutting the link for {cut} s"),
+    )?;
+    ctx.cut_link("cut").await?;
+    let start = now();
+    for (k, at) in [(1u16, 1.0), (2, cut / 2.0)] {
+        let wait = start + at - now();
+        if wait > 0.0 {
+            tokio::time::sleep(Duration::from_secs_f64(wait)).await;
+        }
+        for (_, reqs) in churn_step(n4, n6, k, usize::from(k)) {
+            ctx.step("while-cut", reqs).await?;
+        }
+    }
+    let wait = start + cut - now();
+    if wait > 0.0 {
+        tokio::time::sleep(Duration::from_secs_f64(wait)).await;
+    }
+    ctx.restore_link("restore").await?;
+    if long {
+        // Both hold timers expired inside the cut: the session is gone, and
+        // a new one must come up.
+        ctx.sessions += 1;
+        ctx.wait_session(300.0).await?;
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    for (_, reqs) in churn_step(n4, n6, 3, 3) {
+        ctx.step("after-restore", reqs).await?;
+    }
+    Ok(())
+}
+
+/// A table and churn; the router's BGP process restarts; churn while it
+/// comes back and after.
+async fn router_restart(ctx: &mut Ctx<'_>) -> Result<(), String> {
+    let (n4, n6) = sizes(ctx, 5000);
+    bulk(ctx, n4, n6).await?;
+    let mut rng = Rng::new(ctx.opts.seed);
+    soak(ctx, &mut rng, n4, n6, 3.0, "before-restart").await?;
+    ctx.driver
+        .note("router-restart", "the router's BGP process restarts")?;
+    ctx.router.restart_bgp().await?;
+    ctx.sessions += 1;
+    soak(ctx, &mut rng, n4, n6, 3.0, "during-restart").await?;
+    ctx.wait_session(300.0).await?;
+    soak(ctx, &mut rng, n4, n6, 3.0, "after-restart").await
+}
+
+/// A table and churn; the controller restarts. The new controller reads
+/// what the daemon originates (it must be the table the old one asked
+/// for), then sends every route it wants again, unchanged, and withdraws
+/// every prefix it has ever withdrawn, all already absent. None of it may
+/// reach the router (RFC 4271 §9.2: "SHOULD NOT advertise ... the same BGP
+/// route as was previously advertised"; `judge.churn`).
+async fn controller_restart(ctx: &mut Ctx<'_>) -> Result<(), String> {
+    let (n4, n6) = sizes(ctx, 2000);
+    bulk(ctx, n4, n6).await?;
+    for (_, reqs) in churn_step(n4, n6, 1, 0) {
+        ctx.step("before-restart", reqs).await?;
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    ctx.driver.note(
+        "controller-restart",
+        "the controller's connection is dropped; a new one reconciles",
+    )?;
+    ctx.driver.reconnect()?;
+    let held = ctx.driver.list_originated().await?;
+    let wanted: std::collections::BTreeSet<Net> = ctx.driver.wanted.keys().copied().collect();
+    if held != wanted {
+        return Err(format!(
+            "after the controller restart the daemon originates {} route(s), the controller wanted {} ({} differ)",
+            held.len(),
+            wanted.len(),
+            held.symmetric_difference(&wanted).count()
+        ));
+    }
+    ctx.driver.replay("reconcile-announce").await?;
+    let gone: Vec<Req> = churn_step(n4, n6, 1, 0)
+        .into_iter()
+        .flat_map(|(_, r)| r)
+        .filter(|r| matches!(r, Req::Withdraw(_)))
+        .collect();
+    ctx.step("reconcile-withdraw", gone).await?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    for (_, reqs) in churn_step(n4, n6, 2, 2) {
+        ctx.step("after-restart", reqs).await?;
+    }
+    Ok(())
+}
+
+/// The same requests more than once: each announcement again in one call
+/// and singly; each withdrawal again in one call and singly; a withdrawal
+/// of prefixes never announced, twice. Only the first of each may reach the
+/// router (`judge.churn`).
+async fn duplicates(ctx: &mut Ctx<'_>) -> Result<(), String> {
+    let n = 40;
+    for f in Family::ALL {
+        let reqs: Vec<Req> = (0..n)
+            .map(|i| Req::Announce(small(f, i), attrs(i, 0)))
+            .collect();
+        ctx.step("announce", reqs.clone()).await?;
+        ctx.gap().await;
+        ctx.step("announce-again", reqs.clone()).await?;
+        for r in reqs.into_iter().take(5) {
+            ctx.step("announce-again-singly", vec![r]).await?;
+        }
+    }
+    ctx.gap().await;
+    for f in Family::ALL {
+        let reqs: Vec<Req> = (0..n)
+            .step_by(2)
+            .map(|i| Req::Withdraw(small(f, i)))
+            .collect();
+        ctx.step("withdraw", reqs.clone()).await?;
+        ctx.gap().await;
+        ctx.step("withdraw-again", reqs.clone()).await?;
+        for r in reqs.into_iter().take(5) {
+            ctx.step("withdraw-again-singly", vec![r]).await?;
+        }
+        let never: Vec<Req> = (500..510).map(|i| Req::Withdraw(small(f, i))).collect();
+        ctx.step("withdraw-never-announced", never.clone()).await?;
+        ctx.step("withdraw-never-announced", never).await?;
+    }
+    ctx.gap().await;
+    for f in Family::ALL {
+        // A change, then the changed route again.
+        let reqs: Vec<Req> = (1..n)
+            .step_by(4)
+            .map(|i| Req::Announce(small(f, i), attrs(i, 1)))
+            .collect();
+        ctx.step("change", reqs.clone()).await?;
+        ctx.gap().await;
+        ctx.step("change-again", reqs).await?;
+    }
+    Ok(())
+}
+
+/// The controller's call cut before a batch (between two: the first
+/// applied, the connection dropped, the second sent on a new one) and after
+/// one (the daemon holds the whole batch; the answer is never read, so the
+/// controller sends the batch again), for an announce batch and a withdraw
+/// batch. A cut that did not land where it claims fails the run
+/// (`harness.driver`).
+async fn cuts(ctx: &mut Ctx<'_>) -> Result<(), String> {
+    let (n4, n6) = sizes(ctx, 20_000);
+    let table = |v4: std::ops::Range<usize>, v6: std::ops::Range<usize>, v: u16| -> Vec<Req> {
+        let mut r: Vec<Req> = v4
+            .map(|i| Req::Announce(large(Family::Ipv4, i), attrs(i, v)))
+            .collect();
+        r.extend(v6.map(|i| Req::Announce(large(Family::Ipv6, i), attrs(i, v))));
+        r
+    };
+    // Before: two batches, the connection dropped between them.
+    ctx.step("before-1", table(0..n4 / 2, 0..n6 / 2, 0)).await?;
+    ctx.driver.note(
+        "before",
+        "the controller's connection is dropped between batches",
+    )?;
+    ctx.driver.reconnect()?;
+    let mut second: Vec<Req> = (n4 / 2..n4)
+        .map(|i| Req::Announce(large(Family::Ipv4, i), attrs(i, 0)))
+        .collect();
+    second.extend((n6 / 2..n6).map(|i| Req::Announce(large(Family::Ipv6, i), attrs(i, 0))));
+    ctx.step("before-2", second).await?;
+    ctx.gap().await;
+    // After: new prefixes in each family, from the end of its table, cut
+    // once all are held.
+    let (x4, x6) = after_batch_ranges(n4, n6);
+    let extra = table(x4, x6, 0);
+    let cut = ctx
+        .driver
+        .apply_cut("after-announce", extra.clone(), true)
+        .await?;
+    cut_after_batch("announce", cut, true)?;
+    ctx.gap().await;
+    let wd: Vec<Req> = extra.iter().map(|r| Req::Withdraw(r.prefix())).collect();
+    let cut = ctx.driver.apply_cut("after-withdraw", wd, true).await?;
+    cut_after_batch("withdraw", cut, false)?;
+    ctx.gap().await;
+    for k in 0..2u16 {
+        for f in Family::ALL {
+            ctx.step(
+                "after",
+                vec![Req::Announce(large(f, 7 + usize::from(k)), attrs(7, k + 1))],
+            )
+            .await?;
+        }
+        ctx.gap().await;
+    }
+    Ok(())
+}
+
+/// The new prefixes of the after-batch cuts, per family: a quarter of the
+/// family's table, from its end, and at least one, so that every family is
+/// in each cut and the call has something to cut (an empty batch answers at
+/// once, and the cut would find it finished).
+fn after_batch_ranges(n4: usize, n6: usize) -> (std::ops::Range<usize>, std::ops::Range<usize>) {
+    (n4..n4 + (n4 / 4).max(1), n6..n6 + (n6 / 4).max(1))
+}
+
+/// The cut must have found the daemon holding the whole batch.
+fn cut_after_batch(phase: &str, cut: Cut, announce: bool) -> Result<(), String> {
+    if cut.whole(announce) {
+        Ok(())
+    } else {
+        Err(format!(
+            "cuts: the {phase} batch was not whole when the call was cut ({cut:?})"
+        ))
+    }
+}
+
+/// The scenarios `--scenario` names, in order: `all` is every one the
+/// router can run; naming one it cannot is an error.
+///
+/// # Errors
+///
+/// An unknown name, or one the router cannot run.
+pub fn select(names: &[String], router: super::router::Kind) -> Result<Vec<Scenario>, String> {
+    let mut out = Vec::new();
+    for n in names {
+        if n == "all" {
+            out.extend(Scenario::ALL.into_iter().filter(|s| s.runs_on(router)));
+        } else {
+            let s = Scenario::from_str(n, true).map_err(|e| format!("--scenario {n}: {e}"))?;
+            if !s.runs_on(router) {
+                return Err(format!("--scenario {n}: not with --router {router:?}"));
+            }
+            out.push(s);
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `all` at XRd leaves out the partitions, which need FRR; naming one
+    /// there is an error; at FRR `all` is every scenario. In the library so
+    /// that the normal test run has it (the binary target is not tested).
+    #[test]
+    fn all_leaves_out_what_the_router_cannot_run() {
+        use super::super::router::Kind;
+        let all = ["all".to_owned()];
+        let frr = select(&all, Kind::Frr).unwrap();
+        let xrd = select(&all, Kind::Xrd).unwrap();
+        assert_eq!(frr.len(), Scenario::ALL.len());
+        assert_eq!(xrd.len(), Scenario::ALL.len() - 2);
+        assert!(xrd.iter().all(|s| !s.partition()));
+        assert!(select(&["partition-short".to_owned()], Kind::Xrd).is_err());
+        assert!(select(&["partition-long".to_owned()], Kind::Frr).is_ok());
+        assert!(select(&["cuts".to_owned()], Kind::Xrd).is_ok());
+        assert!(select(&["nonsense".to_owned()], Kind::Frr).is_err());
+    }
+
+    /// Codex review of #603: with tables of fewer than four routes a
+    /// quarter is none, and the after-batch cuts had an empty batch.
+    #[test]
+    fn after_batch_cuts_have_new_prefixes_in_both_families() {
+        for (n4, n6) in [(1, 1), (3, 200), (20_000, 5_000), (100, 200)] {
+            let (x4, x6) = after_batch_ranges(n4, n6);
+            assert_eq!((x4.start, x6.start), (n4, n6));
+            assert!(!x4.is_empty() && !x6.is_empty(), "{n4}/{n6}");
+        }
+        assert_eq!(
+            after_batch_ranges(20_000, 5_000),
+            (20_000..25_000, 5_000..6_250)
+        );
+    }
+
+    #[test]
+    fn the_hold_time_is_read_from_frr() {
+        let j = r#"{"198.51.100.2":{"bgpState":"Established","bgpTimerHoldTimeMsecs":90000,"bgpTimerKeepAliveIntervalMsecs":30000}}"#;
+        assert_eq!(parse_hold_ms(j), Ok(90_000.0));
+        assert!(parse_hold_ms("{}").is_err());
+        assert!(parse_hold_ms(r#"{"198.51.100.2":{"bgpTimerHoldTimeMsecs":0}}"#).is_err());
+    }
+
+    #[test]
+    fn churn_steps_never_name_a_prefix_twice() {
+        for v in 0..4 {
+            for (_, reqs) in churn_step(2000, 500, v, usize::from(v)) {
+                let mut seen = std::collections::HashSet::new();
+                assert!(reqs.iter().all(|r| seen.insert(r.prefix())));
+            }
+        }
+    }
 
     /// The pool holds 2^22 IPv4 /32s; the table and the new prefixes of its
     /// three bursts (2% each) must fit: n + 3 * (n / 50) <= 4,194,304 gives

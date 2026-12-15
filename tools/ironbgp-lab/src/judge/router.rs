@@ -137,6 +137,26 @@ impl Router {
             .map(|_| ())
     }
 
+    /// Restarts the router's BGP process. FRR: bgpd is killed (SIGKILL)
+    /// and watchfrr starts it again with its configuration. XRd: `process
+    /// restart bgp`.
+    ///
+    /// # Errors
+    ///
+    /// When the router refuses or cannot be asked.
+    pub async fn restart_bgp(&self) -> Result<(), String> {
+        match self.kind {
+            Kind::Frr => docker_exec(
+                &self.container,
+                &["sh", "-c", "kill -KILL $(cat /var/run/frr/bgpd.pid)"],
+                Duration::from_secs(30),
+            )
+            .await
+            .map(|_| ()),
+            Kind::Xrd => self.cli("process restart bgp").await.map(|_| ()),
+        }
+    }
+
     /// Shuts the speaker's neighbour down at the router (the lost-session
     /// negative control).
     ///

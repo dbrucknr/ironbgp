@@ -233,19 +233,8 @@ fn judge_opts(
     })
 }
 
-fn scenarios(names: &[String]) -> Result<Vec<ironbgp_lab::judge::scenarios::Scenario>, String> {
-    use ironbgp_lab::judge::scenarios::Scenario;
-    let mut out = Vec::new();
-    for n in names {
-        if n == "all" {
-            out.extend(Scenario::ALL);
-        } else {
-            out.push(Scenario::from_str(n, true).map_err(|e| format!("--scenario {n}: {e}"))?);
-        }
-    }
-    Ok(out)
-}
-
+/// The scenarios `names` asks for against `router`. `all` leaves out those
+/// the router cannot run (`Scenario::runs_on`); naming one is an error.
 async fn judge(a: &JudgeArgs, names: &[String], mutant: Option<&str>) -> ExitCode {
     let run = async {
         let mutant = mutant
@@ -253,7 +242,7 @@ async fn judge(a: &JudgeArgs, names: &[String], mutant: Option<&str>) -> ExitCod
             .transpose()?;
         let mut table = Vec::new();
         let mut ok = true;
-        for s in scenarios(names)? {
+        for s in ironbgp_lab::judge::scenarios::select(names, a.router)? {
             let opts = judge_opts(a, s, mutant)?;
             let tag = format!("-{}", &s.name()[..s.name().len().min(12)]);
             let (report, dir) = ironbgp_lab::judge::run::one(&opts, &tag).await?;
@@ -290,7 +279,7 @@ async fn judge_controls(a: &JudgeArgs, mutant_image: &str, scenario: &str) -> Ex
     use ironbgp_lab::judge::driver::Mutant;
     use ironbgp_lab::judge::scenarios::Scenario;
     let run = async {
-        let s = scenarios(&[scenario.to_owned()])?;
+        let s = ironbgp_lab::judge::scenarios::select(&[scenario.to_owned()], a.router)?;
         let [s] = s[..] else {
             return Err("--scenario: one".to_owned());
         };
@@ -307,7 +296,7 @@ async fn judge_controls(a: &JudgeArgs, mutant_image: &str, scenario: &str) -> Ex
             "judge.latency.ipv4",
             "judge.latency.ipv6",
         ];
-        let cases: Vec<(&str, Option<Mutant>, Scenario, &[&str])> = vec![
+        let mut cases: Vec<(&str, Option<Mutant>, Scenario, &[&str])> = vec![
             ("baseline", None, s, &[]),
             ("drop", Some(Mutant::Drop(3)), s, &[]),
             ("community", Some(Mutant::Community(3)), s, &[]),
@@ -329,7 +318,42 @@ async fn judge_controls(a: &JudgeArgs, mutant_image: &str, scenario: &str) -> Ex
                 Scenario::PolicyReject,
                 ended,
             ),
+            // The new controller resends its whole table: a daemon that
+            // turned that into UPDATEs would look like this.
+            (
+                "reconcile-resent",
+                Some(Mutant::DuplicateUpdates(2)),
+                Scenario::ControllerRestart,
+                &[],
+            ),
         ];
+        if a.router == ironbgp_lab::judge::router::Kind::Frr {
+            // The partition cases cut a veth link, which only the FRR lab
+            // has. The short cut's own run must pass; a cut that never
+            // happened must fail `judge.partition`; one longer than the hold
+            // time must fail `judge.sessions`, which is what shows the short
+            // one kept its session.
+            cases.extend([
+                (
+                    "partition-short-baseline",
+                    None,
+                    Scenario::PartitionShort,
+                    &[][..],
+                ),
+                (
+                    "partition-noop",
+                    Some(Mutant::PartitionNoop(1)),
+                    Scenario::PartitionShort,
+                    &[],
+                ),
+                (
+                    "partition-overrun",
+                    Some(Mutant::PartitionOverrun(1)),
+                    Scenario::PartitionShort,
+                    &[],
+                ),
+            ]);
+        }
         let mut table = Vec::new();
         let mut ok = true;
         for (name, m, s, must_pass) in cases {

@@ -51,6 +51,14 @@ pub enum Mutant {
     /// close of the last session shows it: `judge.sessions` (one per run,
     /// not per family). `lost-session:1`.
     LostSession(u64),
+    /// Not the driver's: the partition scenarios record their cut but leave
+    /// the link up, so routes keep crossing it: `judge.partition`.
+    /// `partition-noop:1`.
+    PartitionNoop(u64),
+    /// Not the driver's: `partition-short` cuts the link for longer than
+    /// the hold time, so the session it expects to survive is lost:
+    /// `judge.sessions`. `partition-overrun:1`.
+    PartitionOverrun(u64),
 }
 
 impl Mutant {
@@ -75,6 +83,8 @@ impl Mutant {
             "duplicate-updates" => Mutant::DuplicateUpdates(n),
             "drop-withdrawals" => Mutant::DropWithdrawals(n),
             "lost-session" => Mutant::LostSession(n),
+            "partition-noop" => Mutant::PartitionNoop(n),
+            "partition-overrun" => Mutant::PartitionOverrun(n),
             _ => return Err(format!("mutant {s:?}: unknown kind")),
         })
     }
@@ -87,14 +97,18 @@ impl Mutant {
             Mutant::Community(_) => "judge.rib.attrs",
             Mutant::Delay(_) | Mutant::DropWithdrawals(_) => "judge.latency",
             Mutant::DuplicateUpdates(_) => "judge.churn",
-            Mutant::LostSession(_) => "judge.sessions",
+            Mutant::LostSession(_) | Mutant::PartitionOverrun(_) => "judge.sessions",
+            Mutant::PartitionNoop(_) => "judge.partition",
         }
     }
 
     /// Whether `must_fail` is judged per family (`.ipv4`, `.ipv6`).
     #[must_use]
     pub fn per_family(self) -> bool {
-        !matches!(self, Mutant::LostSession(_))
+        !matches!(
+            self,
+            Mutant::LostSession(_) | Mutant::PartitionNoop(_) | Mutant::PartitionOverrun(_)
+        )
     }
 
     /// The daemon's `IRONBGP_LAB_MUTANT` value, for a mutant that lives in
@@ -204,6 +218,32 @@ fn params(p: &Net, a: &Attrs) -> OriginateRouteParams {
     }
 }
 
+/// When the driver drops a call it is watching: once the route the daemon
+/// lists first has changed from `Moved`'s (a cut mid-batch), or once it
+/// holds exactly `At` routes (a cut after the whole batch is applied and
+/// before the answer is read).
+///
+/// `Moved` reads a page of one route, not the whole table: listing 25,000
+/// routes took longer than the daemon took to apply a whole batch of that
+/// size, so the cut never landed mid-batch (2026-12-15). It needs a batch
+/// that changes the first listed route early on: an announcement into an
+/// empty table, or a withdrawal of the whole table in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CutAt {
+    Moved(Option<String>),
+    At(usize),
+}
+
+/// The prefix the daemon lists first, if any.
+async fn first_listed(c: &mut IronbgpClient) -> Result<Option<String>, String> {
+    let one = std::num::NonZeroU32::new(1).expect("1 is not 0");
+    Ok(rpc(c.originated_routes_page(one, None))
+        .await?
+        .routes
+        .first()
+        .map(|r| r.prefix.to_string()))
+}
+
 /// What a disconnect mid-batch did: whether the call finished anyway, and
 /// the daemon's originated count before the batch and after the disconnect.
 #[derive(Debug, Clone, Copy)]
@@ -226,6 +266,92 @@ impl Cut {
             self.before.checked_sub(self.held)
         };
         !self.finished && done.is_some_and(|d| d > 0 && d < self.batch)
+    }
+
+    /// The daemon held the whole batch when the call was dropped, and the
+    /// controller had not read the answer: a call that finished first was
+    /// never cut, and tests nothing.
+    #[must_use]
+    pub fn whole(&self, announce: bool) -> bool {
+        let done = if announce {
+            self.held.checked_sub(self.before)
+        } else {
+            self.before.checked_sub(self.held)
+        };
+        !self.finished && done == Some(self.batch)
+    }
+}
+
+/// How late `SlowAnswers` passes the daemon's bytes on: longer than the
+/// watcher takes to see the whole batch held (one listing of the table).
+const ANSWER_DELAY: Duration = Duration::from_secs(1);
+
+/// A TCP proxy to the API that hands the daemon's bytes to the client
+/// `ANSWER_DELAY` late, and the client's to the daemon at once. A call
+/// through it is applied as usual, but its answer is still in the proxy
+/// when the watcher, on a direct connection, sees the batch held; dropping
+/// the proxy then closes both connections and loses the answer, which is
+/// the cut after the batch and before the answer that a controller can
+/// meet. Without it the answer wins that race every time.
+struct SlowAnswers {
+    addr: std::net::SocketAddr,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for SlowAnswers {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl SlowAnswers {
+    async fn start(upstream: String, delay: Duration) -> Result<Self, String> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| e.to_string())?;
+        let addr = listener.local_addr().map_err(|e| e.to_string())?;
+        let task = tokio::spawn(async move {
+            // Dropped, and with it every connection, when the task is aborted.
+            let mut conns = tokio::task::JoinSet::new();
+            while let Ok((client, _)) = listener.accept().await {
+                let upstream = upstream.clone();
+                conns.spawn(async move {
+                    let Ok(daemon) = tokio::net::TcpStream::connect(upstream).await else {
+                        return;
+                    };
+                    let (mut cr, mut cw) = client.into_split();
+                    let (mut dr, mut dw) = daemon.into_split();
+                    let (tx, mut rx) =
+                        tokio::sync::mpsc::unbounded_channel::<(tokio::time::Instant, Vec<u8>)>();
+                    let up = async move {
+                        let _ = tokio::io::copy(&mut cr, &mut dw).await;
+                    };
+                    let read = async move {
+                        let mut b = vec![0; 65_536];
+                        while let Ok(n) = dr.read(&mut b).await {
+                            if n == 0
+                                || tx
+                                    .send((tokio::time::Instant::now() + delay, b[..n].to_vec()))
+                                    .is_err()
+                            {
+                                return;
+                            }
+                        }
+                    };
+                    let down = async move {
+                        while let Some((due, bytes)) = rx.recv().await {
+                            tokio::time::sleep_until(due).await;
+                            if cw.write_all(&bytes).await.is_err() {
+                                return;
+                            }
+                        }
+                    };
+                    tokio::join!(up, read, down);
+                });
+            }
+        });
+        Ok(Self { addr, task })
     }
 }
 
@@ -296,6 +422,17 @@ impl Driver {
                 text: text.to_owned(),
             },
         )?;
+        self.flush()
+    }
+
+    /// Records something the lab did that the judge reads (a link cut or
+    /// restore), at the current time.
+    ///
+    /// # Errors
+    ///
+    /// When the ledger cannot be written.
+    pub fn mark(&mut self, phase: &str, what: What) -> Result<(), String> {
+        self.record(now(), phase, what)?;
         self.flush()
     }
 
@@ -400,7 +537,7 @@ impl Driver {
         &mut self,
         phase: &str,
         reqs: Vec<Req>,
-        cut: Option<usize>,
+        cut: Option<CutAt>,
     ) -> Result<bool, String> {
         let t = now();
         let mut out = Vec::new();
@@ -442,7 +579,7 @@ impl Driver {
         &mut self,
         phase: &str,
         reqs: Vec<Req>,
-        cut: Option<usize>,
+        cut: Option<CutAt>,
     ) -> Result<bool, String> {
         if reqs.is_empty() {
             return Ok(true);
@@ -450,6 +587,24 @@ impl Driver {
         let n = reqs.len();
         let t = now();
         let announce = matches!(reqs[0], Req::Announce(..));
+        // A cut after the whole batch: the call goes through `SlowAnswers`.
+        let slow = match cut {
+            Some(CutAt::At(_)) => {
+                let host = self
+                    .url
+                    .strip_prefix("http://")
+                    .ok_or_else(|| format!("{}: not http://", self.url))?;
+                Some(SlowAnswers::start(host.to_owned(), ANSWER_DELAY).await?)
+            }
+            _ => None,
+        };
+        let mut slow_client = match &slow {
+            Some(p) => Some(
+                IronbgpClient::connect(format!("http://{}", p.addr)).map_err(|e| e.to_string())?,
+            ),
+            None => None,
+        };
+        let client = slow_client.as_mut().unwrap_or(&mut self.client);
         let call = async {
             if announce {
                 let ps: Vec<_> = reqs
@@ -459,12 +614,10 @@ impl Driver {
                         Req::Withdraw(_) => unreachable!("one kind per RPC"),
                     })
                     .collect();
-                rpc(self.client.originate_routes(ps)).await.map(|_| ())
+                rpc(client.originate_routes(ps)).await.map(|_| ())
             } else {
                 let ps = reqs.iter().map(|r| r.prefix().to_string()).collect();
-                rpc(self.client.withdraw_originated_routes(ps))
-                    .await
-                    .map(|_| ())
+                rpc(client.withdraw_originated_routes(ps)).await.map(|_| ())
             }
         };
         let result = match cut {
@@ -472,24 +625,38 @@ impl Driver {
             // as soon as the daemon has applied part of the batch: the
             // disconnect then lands mid-batch by observation, not by a
             // guessed delay.
-            Some(base) => {
+            Some(ref at) => {
                 let mut watcher =
                     IronbgpClient::connect(self.url.as_str()).map_err(|e| e.to_string())?;
                 let moved = async {
                     loop {
-                        match rpc(watcher.list_originated_routes()).await {
-                            Ok(r) if r.len() != base => return,
-                            _ => tokio::time::sleep(Duration::from_millis(1)).await,
+                        let now_at = match &at {
+                            CutAt::Moved(first) => {
+                                first_listed(&mut watcher).await.is_ok_and(|f| f != *first)
+                            }
+                            CutAt::At(n) => rpc(watcher.list_originated_routes())
+                                .await
+                                .is_ok_and(|r| r.len() == *n),
+                        };
+                        if now_at {
+                            return;
                         }
+                        tokio::time::sleep(Duration::from_millis(1)).await;
                     }
                 };
+                // The cut first when both are ready: a cut after the whole
+                // batch must not lose to the answer it is meant to drop.
                 tokio::select! {
-                    r = call => r.map(|()| true),
+                    biased;
                     () = moved => Ok(false),
+                    r = call => r.map(|()| true),
                 }
             }
             None => call.await.map(|()| true),
         };
+        // Closes the call's connections; an answer still held is lost.
+        drop(slow_client);
+        drop(slow);
         self.rpcs.push(Rpc {
             phase: phase.to_owned(),
             op: if announce {
@@ -500,7 +667,7 @@ impl Driver {
             routes: n,
             t,
             seconds: now() - t,
-            error: match (&result, cut) {
+            error: match (&result, &cut) {
                 (Err(e), _) => Some(e.clone()),
                 (Ok(false), Some(_)) => {
                     Some("cancelled by the driver once the table moved".to_owned())
@@ -526,11 +693,36 @@ impl Driver {
         phase: &str,
         reqs: Vec<Req>,
     ) -> Result<Cut, String> {
+        self.apply_cut(phase, reqs, false).await
+    }
+
+    /// As `apply_disconnecting`, but the call is dropped once the daemon
+    /// holds the whole batch (`after`) rather than part of it: the
+    /// controller never reads the answer, so it sends the batch again.
+    /// Every request must change the daemon's count (new prefixes, or
+    /// withdrawals of held ones).
+    ///
+    /// # Errors
+    ///
+    /// When an RPC fails.
+    pub async fn apply_cut(
+        &mut self,
+        phase: &str,
+        reqs: Vec<Req>,
+        after: bool,
+    ) -> Result<Cut, String> {
         let again = reqs.clone();
         let before = rpc(self.client.list_originated_routes())
             .await
             .map(|r| r.len())?;
-        let finished = self.send(phase, reqs, Some(before)).await?;
+        let at = if !after {
+            CutAt::Moved(first_listed(&mut self.client).await?)
+        } else if matches!(reqs.first(), Some(Req::Announce(..))) {
+            CutAt::At(before + reqs.len())
+        } else {
+            CutAt::At(before.saturating_sub(reqs.len()))
+        };
+        let finished = self.send(phase, reqs, Some(at)).await?;
         self.reconnect()?;
         // What the daemon holds after the disconnect, before the resend: how
         // far the cancelled batch got.
@@ -556,6 +748,20 @@ impl Driver {
                 .await?;
         }
         Ok(cut)
+    }
+
+    /// The prefixes the daemon originates now, from its API: what a
+    /// controller that has just started reads to reconcile.
+    ///
+    /// # Errors
+    ///
+    /// When the RPC fails or a prefix does not parse.
+    pub async fn list_originated(&mut self) -> Result<std::collections::BTreeSet<Net>, String> {
+        rpc(self.client.list_originated_routes())
+            .await?
+            .iter()
+            .map(|r| Net::parse(r.prefix.as_ref()))
+            .collect()
     }
 
     /// Records and applies an export policy change toward the router.
@@ -682,6 +888,80 @@ mod tests {
     }
 
     #[test]
+    fn a_cut_after_the_batch_waits_for_all_of_it() {
+        let c = Cut {
+            finished: false,
+            before: 10,
+            held: 110,
+            batch: 100,
+        };
+        assert!(c.whole(true));
+        assert!(!c.partial(true));
+        assert!(!Cut { held: 109, ..c }.whole(true));
+        // A call that finished before the cut was not cut after the batch.
+        assert!(
+            !Cut {
+                finished: true,
+                ..c
+            }
+            .whole(true)
+        );
+        assert!(
+            Cut {
+                before: 110,
+                held: 10,
+                ..c
+            }
+            .whole(false)
+        );
+    }
+
+    /// The daemon's side of the proxy: bytes reach the client no sooner
+    /// than the delay, the client's reach the daemon at once, and dropping
+    /// the proxy closes the client's connection with the held bytes lost.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn slow_answers_holds_the_daemons_bytes_and_drops_them_with_itself() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let daemon = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = daemon.local_addr().unwrap().to_string();
+        let (got_tx, mut got_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (wrote_tx, wrote_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut c, _) = daemon.accept().await.unwrap();
+            let mut b = [0u8; 5];
+            c.read_exact(&mut b).await.unwrap();
+            got_tx.send(std::time::Instant::now()).unwrap();
+            c.write_all(b"first").await.unwrap();
+            // After the client has read "first", so the two are not one read.
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            c.write_all(b"second").await.unwrap();
+            wrote_tx.send(()).unwrap();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+        let delay = Duration::from_secs(1);
+        let proxy = SlowAnswers::start(upstream, delay).await.unwrap();
+        let mut c = tokio::net::TcpStream::connect(proxy.addr).await.unwrap();
+        let sent = std::time::Instant::now();
+        c.write_all(b"hello").await.unwrap();
+        let mut b = [0u8; 5];
+        c.read_exact(&mut b).await.unwrap();
+        let answered = std::time::Instant::now();
+        assert_eq!(&b, b"first");
+        let arrived = got_rx.recv().await.unwrap();
+        assert!(arrived - sent < delay, "the request was held");
+        assert!(answered - arrived >= delay, "the answer came early");
+        // Dropped as soon as the daemon has written "second", a whole delay
+        // before it is due, the proxy must lose it.
+        wrote_rx.await.unwrap();
+        drop(proxy);
+        let mut rest = Vec::new();
+        let r = tokio::time::timeout(Duration::from_secs(3), c.read_to_end(&mut rest)).await;
+        assert!(r.is_ok(), "the connection stayed open");
+        assert!(rest.is_empty(), "held bytes were delivered: {rest:?}");
+        server.abort();
+    }
+
+    #[test]
     fn mutants_parse() {
         assert_eq!(Mutant::parse("drop:3"), Ok(Mutant::Drop(3)));
         assert_eq!(
@@ -700,6 +980,13 @@ mod tests {
         assert_eq!(Mutant::parse("lost-session:1"), Ok(Mutant::LostSession(1)));
         assert!(!Mutant::LostSession(1).per_family());
         assert_eq!(Mutant::LostSession(1).daemon_spec(), None);
+        assert_eq!(
+            Mutant::parse("partition-noop:1"),
+            Ok(Mutant::PartitionNoop(1))
+        );
+        assert_eq!(Mutant::PartitionNoop(1).must_fail(), "judge.partition");
+        assert_eq!(Mutant::PartitionOverrun(1).must_fail(), "judge.sessions");
+        assert!(!Mutant::PartitionOverrun(1).per_family());
         assert!(Mutant::parse("drop:0").is_err());
         assert!(Mutant::parse("drop").is_err());
         assert!(Mutant::parse("teleport:2").is_err());

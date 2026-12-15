@@ -47,12 +47,17 @@ pub struct Inputs<'a> {
     /// Whether the scenario sends routes into the refused ranges, so that
     /// the refusal verdict must find some.
     pub refusal: bool,
+    /// Whether the scenario cuts the link (`judge.partition`).
+    pub partition: bool,
 }
 
 /// The names of the verdicts a run declares, for `families`.
 #[must_use]
-pub fn declared(refusal: bool) -> Vec<String> {
+pub fn declared(refusal: bool, partition: bool) -> Vec<String> {
     let mut v = vec!["judge.sessions".to_owned()];
+    if partition {
+        v.push("judge.partition".to_owned());
+    }
     for f in Family::ALL {
         for name in VERDICTS {
             v.push(format!("judge.{name}.{}", f.name()));
@@ -319,6 +324,77 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
         json!({"sessions": sessions, "expected": inp.expect_sessions, "last_closed_at": last_closed}),
     ));
 
+    // Link cuts. While the link is cut nothing can cross it, so that time
+    // is not the speaker's: each cut is excused from when it was made to
+    // when the link carried its first BGP message again, in either
+    // direction (TCP resumes at its next retransmission, which can come
+    // well after the link is restored). `judge.partition` checks that the
+    // cut held (no message was captured inside it) and that it was tested
+    // (a request was made inside it).
+    let msg_times: Vec<f64> = {
+        let mut v: Vec<f64> = inp.capture.msgs.iter().map(|m| m.t).collect();
+        v.sort_by(f64::total_cmp);
+        v
+    };
+    let outages: Vec<(f64, f64, f64)> = inp
+        .expected
+        .outages
+        .iter()
+        .map(|&(cut, up)| {
+            let resumed = msg_times.iter().find(|t| **t >= up).copied().unwrap_or(up);
+            (cut, up, resumed)
+        })
+        .collect();
+    if inp.partition {
+        let mut problems = Vec::new();
+        let mut detail = Vec::new();
+        if outages.is_empty() {
+            problems.push("the scenario recorded no link cut".to_owned());
+        }
+        for &(cut, up, resumed) in &outages {
+            let inside = msg_times.iter().filter(|t| **t > cut && **t < up).count();
+            let requests = inp
+                .expected
+                .changes
+                .values()
+                .flatten()
+                .filter(|c| c.t > cut && c.t < up)
+                .count();
+            if up.is_infinite() {
+                problems.push(format!("the link cut at {cut:.3} was never restored"));
+            }
+            if inside > 0 {
+                problems.push(format!(
+                    "{inside} BGP message(s) crossed the link while it was cut ({cut:.3} to {up:.3})"
+                ));
+            }
+            if requests == 0 {
+                problems.push(format!(
+                    "no request was made while the link was cut ({cut:.3} to {up:.3}), so the cut shows nothing"
+                ));
+            }
+            detail.push(json!({
+                "cut": cut, "restored": up, "resumed": resumed,
+                "cut_s": up - cut, "resumed_after_restore_s": resumed - up,
+                "messages_inside": inside, "requests_inside": requests,
+            }));
+        }
+        let n = problems.len();
+        out.push(check(
+            "judge.partition".into(),
+            &problems,
+            n,
+            json!({ "outages": detail }),
+        ));
+    }
+    // Seconds of [a, b] the link was cut, up to when it carried traffic again.
+    let excused = |a: f64, b: f64| -> f64 {
+        outages
+            .iter()
+            .map(|&(cut, _, resumed)| (b.min(resumed) - a.max(cut)).max(0.0))
+            .sum()
+    };
+
     // The state each session ended with is gone when its connection closes
     // (the first FIN or RST on it); the last session's is the end. Without a
     // close in the capture, the next session's start stands in: later than
@@ -478,8 +554,10 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
                 } else {
                     inp.latency_limit
                 };
+                // Replaced within the limit, not counting the time the link
+                // was cut (as for delivery, below): then it need not appear.
                 if let Some(next) = changes.get(k + 1)
-                    && next.t - c.t < limit
+                    && next.t - c.t - excused(c.t, next.t) < limit
                 {
                     superseded += 1;
                     continue;
@@ -495,17 +573,17 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
                     tl.iter()
                         .find(|(t, r, _)| *t > c.t && same(&c.state, *r))
                         .map(|(t, _, reset)| {
-                            if *reset && *t - c.t <= limit {
+                            let d = *t - c.t - excused(c.t, *t);
+                            if *reset && d <= limit {
                                 by_reset += 1;
                                 if by_reset_examples.len() < EXAMPLES {
                                     by_reset_examples.push(format!(
                                         "{p} (withdrawal {}): session closed {:.3} s later",
-                                        c.seq,
-                                        t - c.t
+                                        c.seq, d
                                     ));
                                 }
                             }
-                            t - c.t
+                            d
                         })
                 };
                 if withdraw && let Some(d) = reached {
@@ -703,6 +781,7 @@ mod tests {
         msgs: Vec<Msg>,
         rib: BTreeMap<Family, Rib>,
         closes: BTreeMap<u64, f64>,
+        partition: bool,
     }
 
     impl Case {
@@ -712,6 +791,7 @@ mod tests {
                 msgs: Vec::new(),
                 rib: BTreeMap::new(),
                 closes: BTreeMap::new(),
+                partition: false,
             };
             c.msgs.push(Msg {
                 t: 0.5,
@@ -787,6 +867,7 @@ mod tests {
                 withdraw_limit: 5.0,
                 expect_sessions: sessions,
                 refusal: false,
+                partition: self.partition,
             })
             .into_iter()
             .map(|c| (c.id.clone(), c))
@@ -859,7 +940,7 @@ mod tests {
     fn a_correct_run_passes_every_verdict() {
         let r = good().run(1);
         assert_eq!(failed(&r), Vec::<&str>::new(), "{r:#?}");
-        assert_eq!(r.len(), declared(false).len());
+        assert_eq!(r.len(), declared(false, false).len());
     }
 
     #[test]
@@ -1183,5 +1264,132 @@ mod tests {
         c.rib.remove(&Family::Ipv6);
         let f = c.run(1);
         assert!(!f["judge.rib.set.ipv6"].pass && !f["judge.rib.attrs.ipv6"].pass);
+    }
+
+    /// A keepalive at `t` on stream 0, from the router.
+    fn keepalive(c: &mut Case, t: f64) {
+        c.msgs.push(Msg {
+            t,
+            stream: 0,
+            from_speaker: false,
+            kind: Kind::Keepalive,
+        });
+    }
+
+    /// `good()`, then the link cut from 30 s to 50 s, a withdrawal asked for
+    /// at 31 s, and the first message after the restore at 58 s (TCP's next
+    /// retransmission), carrying the withdrawal.
+    fn partitioned(record_cut: bool, delivered: f64) -> Case {
+        let mut c = good();
+        c.partition = true;
+        if record_cut {
+            c.ask(30.0, What::Link { up: false });
+        }
+        c.ask(
+            31.0,
+            What::Withdraw {
+                prefix: n("198.18.0.1/32"),
+            },
+        );
+        if record_cut {
+            c.ask(50.0, What::Link { up: true });
+        }
+        c.send(delivered, 0, "198.18.0.1/32", None);
+        c.rib.get_mut(&Family::Ipv4).unwrap().routes.clear();
+        c
+    }
+
+    /// While the link is cut nothing crosses it: the time from the cut to
+    /// the first message after the restore is not the speaker's. The same
+    /// delivery without the cut recorded is 27 s for a 5 s limit.
+    #[test]
+    fn a_request_made_while_the_link_is_cut_is_timed_from_when_it_carries_traffic_again() {
+        let r = partitioned(true, 58.0).run(1);
+        assert_eq!(failed(&r), Vec::<&str>::new(), "{r:#?}");
+        // Delivered 6 s after another message had already crossed the
+        // restored link: the speaker held it, over the 5 s limit.
+        let mut c = partitioned(true, 64.0);
+        keepalive(&mut c, 58.0);
+        let r = c.run(1);
+        assert_eq!(failed(&r), vec!["judge.latency.ipv4"], "{r:#?}");
+        // Control: no cut recorded, so nothing is excused.
+        let r = partitioned(false, 58.0).run(1);
+        assert_eq!(
+            failed(&r),
+            vec!["judge.latency.ipv4", "judge.partition"],
+            "{r:#?}"
+        );
+    }
+
+    /// The cut's time does not count toward supersession either: a state
+    /// asked for inside the cut and replaced, still inside it, needs never
+    /// reach the wire, however long the cut (Codex review of #603). The
+    /// same state asked for before the cut, when it could have been sent,
+    /// and never sent fails.
+    #[test]
+    fn a_state_replaced_while_the_link_is_cut_need_not_be_sent() {
+        let case = |asked: f64| {
+            let mut c = good();
+            c.partition = true;
+            c.ask(30.0, What::Link { up: false });
+            c.ask(
+                asked,
+                What::Announce {
+                    prefix: n("198.18.0.1/32"),
+                    attrs: a(3),
+                },
+            );
+            c.ask(
+                45.0,
+                What::Withdraw {
+                    prefix: n("198.18.0.1/32"),
+                },
+            );
+            c.ask(50.0, What::Link { up: true });
+            c.send(58.0, 0, "198.18.0.1/32", None);
+            c.rib.get_mut(&Family::Ipv4).unwrap().routes.clear();
+            c
+        };
+        // Asked at 31, replaced at 45: 14 s of wall time, all of it cut.
+        let r = case(31.0).run(1);
+        assert_eq!(failed(&r), Vec::<&str>::new(), "{r:#?}");
+        // Negative control: asked at 18, 12 s before the cut, so 12 s of
+        // the 27 s were the speaker's, over the 10 s limit, and never sent.
+        let r = case(18.0).run(1);
+        assert_eq!(failed(&r), vec!["judge.latency.ipv4"], "{r:#?}");
+        assert!(r["judge.latency.ipv4"].reason.contains("never"), "{r:#?}");
+    }
+
+    #[test]
+    fn a_cut_that_let_a_message_through_or_carried_no_request_fails_partition() {
+        // A keepalive captured inside the cut: the link was not cut.
+        let mut c = partitioned(true, 58.0);
+        keepalive(&mut c, 40.0);
+        let r = c.run(1);
+        assert!(!r["judge.partition"].pass, "{r:#?}");
+        assert!(r["judge.partition"].reason.contains("crossed the link"));
+        // Nothing asked for while it was cut: the cut tested nothing.
+        let mut c = good();
+        c.partition = true;
+        c.ask(30.0, What::Link { up: false });
+        c.ask(50.0, What::Link { up: true });
+        let r = c.run(1);
+        assert_eq!(failed(&r), vec!["judge.partition"], "{r:#?}");
+        // Never restored.
+        let mut c = good();
+        c.partition = true;
+        c.ask(30.0, What::Link { up: false });
+        c.ask(
+            31.0,
+            What::Announce {
+                prefix: n("198.18.0.9/32"),
+                attrs: a(1),
+            },
+        );
+        let r = c.run(1);
+        assert!(
+            r["judge.partition"].reason.contains("never restored"),
+            "{r:#?}"
+        );
     }
 }
