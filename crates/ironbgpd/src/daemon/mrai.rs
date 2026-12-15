@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
 use std::net::IpAddr;
 use std::time::Duration;
 
-use ironbgp_rib::AdjRibOut;
+use ironbgp_rib::{AdjRibOut, Route};
 use ironbgp_types::{IpAddress, Nlri};
 
 use crate::outbound::{DecisionKind, OutboundDecision};
@@ -64,7 +64,7 @@ pub(crate) fn effective_interval(configured: Option<u16>) -> Duration {
 /// it is not held either (recorded there too).
 pub(crate) struct MraiTracker<A: IpAddress> {
     /// When each destination was last announced to each peer.
-    last_sent: super::state::PeerMap<ironbgp_rib::growing::GrowingMap<Nlri<A>, MraiInstant>>,
+    last_sent: super::state::PeerMap<Stamps<A>>,
     /// Destinations whose announcement is being held back. A map, so several
     /// selections inside one interval collapse to one release.
     pending: super::state::PeerMap<HashMap<Nlri<A>, Hold>>,
@@ -130,6 +130,11 @@ impl<A: IpAddress> MraiTracker<A> {
     ///
     /// A withdrawal is passed through immediately and cancels any pending
     /// announcement for the destination.
+    /// `propagate` returns its decision and, for an announcement, the route it
+    /// replaced in the Adj-RIB-Out (`None` if there was none): what a held
+    /// announcement puts back. So the gate reads nothing of the Adj-RIB-Out,
+    /// and looks the destination up in the stamps once, only for an
+    /// announcement or a withdrawal (#509).
     pub(crate) fn gate<D: OutboundDecision>(
         &mut self,
         peer: IpAddr,
@@ -137,13 +142,97 @@ impl<A: IpAddress> MraiTracker<A> {
         nlri: Nlri<A>,
         now: MraiInstant,
         adj_rib_out: &mut AdjRibOut<A>,
-        propagate: impl FnOnce(&mut AdjRibOut<A>) -> D,
+        propagate: impl FnOnce(&mut AdjRibOut<A>) -> (D, Option<Route<A>>),
+    ) -> D {
+        #[cfg(test)]
+        if super::mutants::active(super::mutants::Mutant::MraiReadsFirst)
+            || super::mutants::active(super::mutants::Mutant::MraiHoldsWithdrawals)
+        {
+            return self.gate_reading_first(peer, interval, nlri, now, adj_rib_out, propagate);
+        }
+        let (decision, replaced) = propagate(adj_rib_out);
+        match decision.kind() {
+            DecisionKind::Announce => {
+                let stamps = self.last_sent.entry(peer).or_default();
+                match stamps.get_mut(&nlri) {
+                    Some(sent) if now < *sent + interval => {
+                        let window_end = *sent + interval;
+                        restore(adj_rib_out, nlri, replaced);
+                        self.hold(peer, interval, nlri, now, window_end);
+                        D::NO_CHANGE
+                    }
+                    Some(sent) => {
+                        *sent = now;
+                        self.cancel_pending(peer, &nlri);
+                        decision
+                    }
+                    None => {
+                        // Just looked for: stored without looking again.
+                        stamps.insert_absent(nlri, now);
+                        self.cancel_pending(peer, &nlri);
+                        decision
+                    }
+                }
+            }
+            DecisionKind::Withdraw => {
+                self.cancel_pending(peer, &nlri);
+                if let Some(m) = self.last_sent.get_mut(&peer) {
+                    m.remove(&nlri);
+                }
+                decision
+            }
+            DecisionKind::NoChange => decision,
+        }
+    }
+
+    /// Holds `nlri` back for `peer` until `window_end`.
+    fn hold(
+        &mut self,
+        peer: IpAddr,
+        interval: Duration,
+        nlri: Nlri<A>,
+        now: MraiInstant,
+        window_end: MraiInstant,
+    ) {
+        match self.pending.entry(peer).or_default().entry(nlri) {
+            Entry::Vacant(e) => {
+                e.insert(Hold {
+                    since: now,
+                    end: window_end,
+                });
+                self.held += 1;
+                self.releases
+                    .entry((window_end, peer))
+                    .or_default()
+                    .insert(nlri);
+            }
+            // Held already: the same stamp, so the same end.
+            Entry::Occupied(e) => debug_assert_eq!(e.get().end, window_end),
+        }
+        self.intervals.insert(peer, interval);
+    }
+
+    /// The gate as it was before #509 (`Mutant::MraiReadsFirst`), and for
+    /// `Mutant::MraiHoldsWithdrawals`: the stamp and a copy of the
+    /// Adj-RIB-Out's route read ahead of every diff.
+    #[cfg(test)]
+    fn gate_reading_first<D: OutboundDecision>(
+        &mut self,
+        peer: IpAddr,
+        interval: Duration,
+        nlri: Nlri<A>,
+        now: MraiInstant,
+        adj_rib_out: &mut AdjRibOut<A>,
+        propagate: impl FnOnce(&mut AdjRibOut<A>) -> (D, Option<Route<A>>),
     ) -> D {
         // Only a destination inside its interval can be held back, so only
         // it needs a snapshot of what the peer currently holds.
         let window_end = self.window_end(peer, &nlri, interval, now);
-        let sent = window_end.map(|_| adj_rib_out.get(&nlri));
-        let decision = propagate(adj_rib_out);
+        let sent = window_end.map(|_| {
+            gate_costs::read();
+            adj_rib_out.get(&nlri)
+        });
+        let (decision, _) = propagate(adj_rib_out);
         match decision.kind() {
             DecisionKind::Announce => {
                 if let (Some(sent), Some(window_end)) = (sent, window_end) {
@@ -213,6 +302,7 @@ impl<A: IpAddress> MraiTracker<A> {
     }
 
     /// When `nlri`'s interval toward `peer` ends, if it has not yet.
+    #[cfg(test)]
     fn window_end(
         &self,
         peer: IpAddr,
@@ -418,5 +508,93 @@ impl<A: IpAddress> MraiTracker<A> {
             }
             self.releases.entry((end, peer)).or_default().insert(nlri);
         }
+    }
+}
+/// Puts back what the peer has for `nlri`, `sent`, after the gate held an
+/// announcement that replaced it.
+fn restore<A: IpAddress>(adj_rib_out: &mut AdjRibOut<A>, nlri: Nlri<A>, sent: Option<Route<A>>) {
+    match sent {
+        // eBGP Adj-RIB-Out: `insert` always accepts, and its confed-segment
+        // strip is idempotent on a stored route.
+        Some(route) => {
+            let _ = adj_rib_out.insert(route);
+        }
+        None => {
+            let _ = adj_rib_out.withdraw(&nlri);
+        }
+    }
+}
+
+/// One peer's MRAI stamps: when each destination was last announced to it.
+/// A [`GrowingMap`](ironbgp_rib::growing::GrowingMap) whose every search for
+/// a destination is counted in test builds ([`gate_costs`]).
+pub(crate) struct Stamps<A: IpAddress>(ironbgp_rib::growing::GrowingMap<Nlri<A>, MraiInstant>);
+
+impl<A: IpAddress> Default for Stamps<A> {
+    fn default() -> Self {
+        Self(ironbgp_rib::growing::GrowingMap::new())
+    }
+}
+
+impl<A: IpAddress> Stamps<A> {
+    #[cfg(test)]
+    fn get(&self, nlri: &Nlri<A>) -> Option<&MraiInstant> {
+        gate_costs::probe();
+        self.0.get(nlri)
+    }
+
+    fn get_mut(&mut self, nlri: &Nlri<A>) -> Option<&mut MraiInstant> {
+        gate_costs::probe();
+        self.0.get_mut(nlri)
+    }
+
+    /// Searches before it stores. Only the old gate and the tests need it.
+    #[cfg(test)]
+    fn insert(&mut self, nlri: Nlri<A>, at: MraiInstant) {
+        gate_costs::probe();
+        self.0.insert(nlri, at);
+    }
+
+    /// Stores without searching: `nlri` was just searched for, and is not
+    /// held.
+    fn insert_absent(&mut self, nlri: Nlri<A>, at: MraiInstant) {
+        self.0.insert_absent(nlri, at);
+    }
+
+    fn remove(&mut self, nlri: &Nlri<A>) {
+        gate_costs::probe();
+        self.0.remove(nlri);
+    }
+
+    #[cfg(test)]
+    fn iter_mut(&mut self) -> impl Iterator<Item = (&Nlri<A>, &mut MraiInstant)> {
+        self.0.iter_mut()
+    }
+}
+
+/// What the MRAI gate costs, counted on this thread for the counted-cost test
+/// (`mrai_gate_cost_tests`): searches for a destination in a peer's stamps
+/// (every one [`Stamps`] makes), and copies of a route read out of the
+/// Adj-RIB-Out. Nothing outside test builds.
+pub(crate) mod gate_costs {
+    #[cfg(test)]
+    thread_local! {
+        static COUNTS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    }
+
+    pub(super) fn probe() {
+        #[cfg(test)]
+        COUNTS.with(|c| c.set((c.get().0 + 1, c.get().1)));
+    }
+
+    #[cfg(test)]
+    pub(super) fn read() {
+        COUNTS.with(|c| c.set((c.get().0, c.get().1 + 1)));
+    }
+
+    /// The `(stamp lookups, Adj-RIB-Out reads)` since the last call.
+    #[cfg(test)]
+    pub(crate) fn take() -> (usize, usize) {
+        COUNTS.with(|c| c.replace((0, 0)))
     }
 }

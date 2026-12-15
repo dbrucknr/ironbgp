@@ -232,6 +232,10 @@ pub(crate) enum Mutant {
     /// Originated routes are not interned (ADR-025): each keeps its own
     /// attribute set (counted-cost).
     OriginationNotInterned,
+    /// The MRAI gate looks the destination up in its stamps, and inside the
+    /// interval copies the Adj-RIB-Out's route, ahead of every diff, as
+    /// before #509, instead of once and only for a change.
+    MraiReadsFirst,
     /// A peer's `advertisement_interval` is ignored: every peer gets the
     /// default, none, so a peer set to rate-limit is not.
     MraiIntervalIgnored,

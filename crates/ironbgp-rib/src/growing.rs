@@ -496,6 +496,23 @@ impl<K: Hash + Eq, V> GrowingMap<K, V> {
         None
     }
 
+    /// Stores `value` for `key`, which the map does not hold, without
+    /// looking for it first: for a caller that has just looked and found
+    /// nothing, where [`insert`](Self::insert) would look again.
+    ///
+    /// # Panics
+    ///
+    /// In a debug build, if the map holds `key`. A release build would hold
+    /// it twice.
+    pub fn insert_absent(&mut self, key: K, value: V) -> &mut V {
+        debug_assert!(!self.contains_key(&key), "insert_absent of a key held");
+        let Self { table, hasher } = self;
+        let hash = hasher.hash_one(&key);
+        &mut table
+            .insert_new(hash, (key, value), |(k, _)| hasher.hash_one(k))
+            .1
+    }
+
     /// Removes `key`, returning its value.
     pub fn remove(&mut self, key: &K) -> Option<V> {
         let hash = self.hash(key);
@@ -692,6 +709,29 @@ mod tests {
                 assert!(map.table.segments() > 8, "seed {seed}: never split");
             }
         }
+    }
+
+    /// `insert_absent` stores a key as `insert` does, through splits.
+    #[test]
+    fn insert_absent_stores_a_key_as_insert_does() {
+        let mut map = GrowingMap::new();
+        for k in 0..20_000u64 {
+            assert!(map.get_mut(&k).is_none());
+            *map.insert_absent(k, k) += 1;
+        }
+        assert_eq!(map.len(), 20_000);
+        assert!((0..20_000u64).all(|k| map.get(&k) == Some(&(k + 1))));
+        assert!(map.table.segments() > 1, "never split");
+    }
+
+    /// A debug build refuses a key the map holds.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "insert_absent of a key held")]
+    fn insert_absent_of_a_key_held_panics() {
+        let mut map = GrowingMap::new();
+        map.insert(1u32, ());
+        map.insert_absent(1, ());
     }
 
     /// Negative control: a table that never splits grows as one `hashbrown`

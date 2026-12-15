@@ -57,7 +57,10 @@ use ironbgp_types::{
 };
 use tokio::sync::{RwLock, mpsc};
 
-use crate::outbound::{PrefixDecision, PrefixDecisionV6, propagate_prefix, propagate_prefix_v6};
+use crate::outbound::{
+    PrefixDecision, PrefixDecisionV6, propagate_prefix, propagate_prefix_replacing,
+    propagate_prefix_v6, propagate_prefix_v6_replacing,
+};
 use crate::persistence::{DynamicPeerStore, report_unsaved_change};
 use crate::{config, proto};
 
@@ -140,6 +143,8 @@ mod last_feasible_tests;
 mod listener_md5_tests;
 #[cfg(test)]
 mod mrai_flush_tests;
+#[cfg(test)]
+mod mrai_gate_cost_tests;
 #[cfg(test)]
 mod mrai_timing_tests;
 #[cfg(test)]

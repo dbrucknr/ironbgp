@@ -551,7 +551,7 @@ impl DaemonState {
                 .iter()
                 .map(|&nlri| {
                     let propagate = |adj: &mut AdjRibOut<Ipv4Addr>| {
-                        propagate_prefix(
+                        propagate_prefix_replacing(
                             nlri,
                             loc_rib,
                             adj,
@@ -570,7 +570,7 @@ impl DaemonState {
                         Some(mrai) => {
                             mrai.gate(peer_ip, interval, nlri, now, adj_rib_out, propagate)
                         }
-                        None => propagate(adj_rib_out),
+                        None => propagate(adj_rib_out).0,
                     }
                 })
                 .collect();
@@ -716,7 +716,7 @@ impl DaemonState {
                 .iter()
                 .map(|&nlri| {
                     let propagate = |adj: &mut AdjRibOut<Ipv6Addr>| {
-                        propagate_prefix_v6(
+                        propagate_prefix_v6_replacing(
                             nlri,
                             loc_rib_v6,
                             adj,
@@ -735,7 +735,7 @@ impl DaemonState {
                         Some(mrai) => {
                             mrai.gate(peer_ip, interval, nlri, now, adj_rib_out_v6, propagate)
                         }
-                        None => propagate(adj_rib_out_v6),
+                        None => propagate(adj_rib_out_v6).0,
                     }
                 })
                 .collect();

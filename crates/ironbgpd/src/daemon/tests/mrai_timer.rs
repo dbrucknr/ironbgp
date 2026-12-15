@@ -139,7 +139,10 @@ fn gate(
     at: Instant,
     d: Fake,
 ) -> bool {
-    !matches!(t.gate(PEER, MRAI, n, at, rib, |_| d), Fake::NoChange)
+    !matches!(
+        t.gate(PEER, MRAI, n, at, rib, |_| (d, None)),
+        Fake::NoChange
+    )
 }
 
 fn nth(i: u32) -> Nlri<Ipv4Addr> {
@@ -349,10 +352,10 @@ proptest::proptest! {
             now += Duration::from_millis(gap);
             match event {
                 Event::Announce(n, p) => {
-                    let _ = t.gate(PEERS[p], intervals[p], nth(n), now, &mut ribs[p], |_| Fake::Announce);
+                    let _ = t.gate(PEERS[p], intervals[p], nth(n), now, &mut ribs[p], |_| (Fake::Announce, None));
                 }
                 Event::Withdraw(n, p) => {
-                    let _ = t.gate(PEERS[p], intervals[p], nth(n), now, &mut ribs[p], |_| Fake::Withdraw);
+                    let _ = t.gate(PEERS[p], intervals[p], nth(n), now, &mut ribs[p], |_| (Fake::Withdraw, None));
                 }
                 Event::Release => {
                     let _ = t.take_ready(now);
