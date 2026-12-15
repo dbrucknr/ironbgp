@@ -1118,15 +1118,15 @@ async fn duplicates(ctx: &mut Ctx<'_>) -> Result<(), String> {
 /// (`harness.driver`).
 async fn cuts(ctx: &mut Ctx<'_>) -> Result<(), String> {
     let (n4, n6) = sizes(ctx, 20_000);
-    let table = |lo: usize, hi4: usize, hi6: usize, v: u16| -> Vec<Req> {
-        let mut r: Vec<Req> = (lo..hi4)
+    let table = |v4: std::ops::Range<usize>, v6: std::ops::Range<usize>, v: u16| -> Vec<Req> {
+        let mut r: Vec<Req> = v4
             .map(|i| Req::Announce(large(Family::Ipv4, i), attrs(i, v)))
             .collect();
-        r.extend((lo..hi6).map(|i| Req::Announce(large(Family::Ipv6, i), attrs(i, v))));
+        r.extend(v6.map(|i| Req::Announce(large(Family::Ipv6, i), attrs(i, v))));
         r
     };
     // Before: two batches, the connection dropped between them.
-    ctx.step("before-1", table(0, n4 / 2, n6 / 2, 0)).await?;
+    ctx.step("before-1", table(0..n4 / 2, 0..n6 / 2, 0)).await?;
     ctx.driver.note(
         "before",
         "the controller's connection is dropped between batches",
@@ -1138,8 +1138,9 @@ async fn cuts(ctx: &mut Ctx<'_>) -> Result<(), String> {
     second.extend((n6 / 2..n6).map(|i| Req::Announce(large(Family::Ipv6, i), attrs(i, 0))));
     ctx.step("before-2", second).await?;
     ctx.gap().await;
-    // After: new prefixes, cut once all are held.
-    let extra = table(n4, n4 + n4 / 4, n6 + n6 / 4, 0);
+    // After: new prefixes in each family, from the end of its table, cut
+    // once all are held.
+    let extra = table(n4..n4 + n4 / 4, n6..n6 + n6 / 4, 0);
     let cut = ctx
         .driver
         .apply_cut("after-announce", extra.clone(), true)

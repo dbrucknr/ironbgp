@@ -268,7 +268,9 @@ impl Cut {
         !self.finished && done.is_some_and(|d| d > 0 && d < self.batch)
     }
 
-    /// The daemon held the whole batch when the call was dropped.
+    /// The daemon held the whole batch when the call was dropped, and the
+    /// controller had not read the answer: a call that finished first was
+    /// never cut, and tests nothing.
     #[must_use]
     pub fn whole(&self, announce: bool) -> bool {
         let done = if announce {
@@ -276,7 +278,80 @@ impl Cut {
         } else {
             self.before.checked_sub(self.held)
         };
-        done == Some(self.batch)
+        !self.finished && done == Some(self.batch)
+    }
+}
+
+/// How late `SlowAnswers` passes the daemon's bytes on: longer than the
+/// watcher takes to see the whole batch held (one listing of the table).
+const ANSWER_DELAY: Duration = Duration::from_secs(1);
+
+/// A TCP proxy to the API that hands the daemon's bytes to the client
+/// `ANSWER_DELAY` late, and the client's to the daemon at once. A call
+/// through it is applied as usual, but its answer is still in the proxy
+/// when the watcher, on a direct connection, sees the batch held; dropping
+/// the proxy then closes both connections and loses the answer, which is
+/// the cut after the batch and before the answer that a controller can
+/// meet. Without it the answer wins that race every time.
+struct SlowAnswers {
+    addr: std::net::SocketAddr,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for SlowAnswers {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl SlowAnswers {
+    async fn start(upstream: String, delay: Duration) -> Result<Self, String> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| e.to_string())?;
+        let addr = listener.local_addr().map_err(|e| e.to_string())?;
+        let task = tokio::spawn(async move {
+            // Dropped, and with it every connection, when the task is aborted.
+            let mut conns = tokio::task::JoinSet::new();
+            while let Ok((client, _)) = listener.accept().await {
+                let upstream = upstream.clone();
+                conns.spawn(async move {
+                    let Ok(daemon) = tokio::net::TcpStream::connect(upstream).await else {
+                        return;
+                    };
+                    let (mut cr, mut cw) = client.into_split();
+                    let (mut dr, mut dw) = daemon.into_split();
+                    let (tx, mut rx) =
+                        tokio::sync::mpsc::unbounded_channel::<(tokio::time::Instant, Vec<u8>)>();
+                    let up = async move {
+                        let _ = tokio::io::copy(&mut cr, &mut dw).await;
+                    };
+                    let read = async move {
+                        let mut b = vec![0; 65_536];
+                        while let Ok(n) = dr.read(&mut b).await {
+                            if n == 0
+                                || tx
+                                    .send((tokio::time::Instant::now() + delay, b[..n].to_vec()))
+                                    .is_err()
+                            {
+                                return;
+                            }
+                        }
+                    };
+                    let down = async move {
+                        while let Some((due, bytes)) = rx.recv().await {
+                            tokio::time::sleep_until(due).await;
+                            if cw.write_all(&bytes).await.is_err() {
+                                return;
+                            }
+                        }
+                    };
+                    tokio::join!(up, read, down);
+                });
+            }
+        });
+        Ok(Self { addr, task })
     }
 }
 
@@ -512,6 +587,24 @@ impl Driver {
         let n = reqs.len();
         let t = now();
         let announce = matches!(reqs[0], Req::Announce(..));
+        // A cut after the whole batch: the call goes through `SlowAnswers`.
+        let slow = match cut {
+            Some(CutAt::At(_)) => {
+                let host = self
+                    .url
+                    .strip_prefix("http://")
+                    .ok_or_else(|| format!("{}: not http://", self.url))?;
+                Some(SlowAnswers::start(host.to_owned(), ANSWER_DELAY).await?)
+            }
+            _ => None,
+        };
+        let mut slow_client = match &slow {
+            Some(p) => Some(
+                IronbgpClient::connect(format!("http://{}", p.addr)).map_err(|e| e.to_string())?,
+            ),
+            None => None,
+        };
+        let client = slow_client.as_mut().unwrap_or(&mut self.client);
         let call = async {
             if announce {
                 let ps: Vec<_> = reqs
@@ -521,12 +614,10 @@ impl Driver {
                         Req::Withdraw(_) => unreachable!("one kind per RPC"),
                     })
                     .collect();
-                rpc(self.client.originate_routes(ps)).await.map(|_| ())
+                rpc(client.originate_routes(ps)).await.map(|_| ())
             } else {
                 let ps = reqs.iter().map(|r| r.prefix().to_string()).collect();
-                rpc(self.client.withdraw_originated_routes(ps))
-                    .await
-                    .map(|_| ())
+                rpc(client.withdraw_originated_routes(ps)).await.map(|_| ())
             }
         };
         let result = match cut {
@@ -563,6 +654,9 @@ impl Driver {
             }
             None => call.await.map(|()| true),
         };
+        // Closes the call's connections; an answer still held is lost.
+        drop(slow_client);
+        drop(slow);
         self.rpcs.push(Rpc {
             phase: phase.to_owned(),
             op: if announce {
@@ -804,6 +898,14 @@ mod tests {
         assert!(c.whole(true));
         assert!(!c.partial(true));
         assert!(!Cut { held: 109, ..c }.whole(true));
+        // A call that finished before the cut was not cut after the batch.
+        assert!(
+            !Cut {
+                finished: true,
+                ..c
+            }
+            .whole(true)
+        );
         assert!(
             Cut {
                 before: 110,
@@ -812,6 +914,51 @@ mod tests {
             }
             .whole(false)
         );
+    }
+
+    /// The daemon's side of the proxy: bytes reach the client no sooner
+    /// than the delay, the client's reach the daemon at once, and dropping
+    /// the proxy closes the client's connection with the held bytes lost.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn slow_answers_holds_the_daemons_bytes_and_drops_them_with_itself() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let daemon = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = daemon.local_addr().unwrap().to_string();
+        let (got_tx, mut got_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (wrote_tx, wrote_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut c, _) = daemon.accept().await.unwrap();
+            let mut b = [0u8; 5];
+            c.read_exact(&mut b).await.unwrap();
+            got_tx.send(std::time::Instant::now()).unwrap();
+            c.write_all(b"first").await.unwrap();
+            // After the client has read "first", so the two are not one read.
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            c.write_all(b"second").await.unwrap();
+            wrote_tx.send(()).unwrap();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+        let delay = Duration::from_secs(1);
+        let proxy = SlowAnswers::start(upstream, delay).await.unwrap();
+        let mut c = tokio::net::TcpStream::connect(proxy.addr).await.unwrap();
+        let sent = std::time::Instant::now();
+        c.write_all(b"hello").await.unwrap();
+        let mut b = [0u8; 5];
+        c.read_exact(&mut b).await.unwrap();
+        let answered = std::time::Instant::now();
+        assert_eq!(&b, b"first");
+        let arrived = got_rx.recv().await.unwrap();
+        assert!(arrived - sent < delay, "the request was held");
+        assert!(answered - arrived >= delay, "the answer came early");
+        // Dropped as soon as the daemon has written "second", a whole delay
+        // before it is due, the proxy must lose it.
+        wrote_rx.await.unwrap();
+        drop(proxy);
+        let mut rest = Vec::new();
+        let r = tokio::time::timeout(Duration::from_secs(3), c.read_to_end(&mut rest)).await;
+        assert!(r.is_ok(), "the connection stayed open");
+        assert!(rest.is_empty(), "held bytes were delivered: {rest:?}");
+        server.abort();
     }
 
     #[test]
