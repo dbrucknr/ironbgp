@@ -44,9 +44,10 @@
 //! The Restart State (R) bit, #531: RFC 4724 §4.1, "To re-establish the
 //! session with its peer, the Restarting Speaker MUST set the "Restart State"
 //! bit"; §4.2, it "MUST NOT be set unless the Receiving Speaker has
-//! restarted". With the setting on every start counts as a restart, and R is
-//! set on the first OPEN to each peer however the replay hold ends, and clear
-//! on a reconnection within the process (ADR-027's amendment).
+//! restarted". R comes from the restart marker, not from this setting: clear
+//! on the first start, set on the first OPEN to each peer after the crash
+//! however the replay hold ends, and clear on a reconnection within the
+//! process (ADR-027's amendment; `tests/restart_marker.rs`).
 
 mod common;
 
@@ -106,16 +107,9 @@ async fn run_then_crash(site: &Site, peer: &RoutePeer) -> Vec<bool> {
     let all = [KEPT[0], KEPT[1], WITHDRAWN_WHILE_DOWN];
     let mut session = replay_and_accept(&mut daemon, peer, &all).await;
     let bits = session.forwarding_state_bits();
-    // #531: with the crash setting on, in either mode, every start counts as
-    // a restart, the first included (ADR-027's amendment); off, and with no
-    // record, none does.
-    assert_eq!(
-        restart_bit(&session),
-        !site
-            .daemon_lines
-            .contains("forwarding_state_after_crash = false"),
-        "R on the first start"
-    );
+    // #531: a first start, whatever the setting: no restart marker, so R is
+    // clear (RFC 4724 §4.2), even where F is set (ADR-027's amendment).
+    assert!(!restart_bit(&session), "R on the first start");
     assert_eq!(session.initial_update().await, set(&all));
     daemon.kill();
     bits

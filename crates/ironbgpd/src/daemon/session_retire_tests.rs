@@ -169,6 +169,7 @@ fn config_with(static_peers: Vec<config::PeerConfig>) -> config::Config {
             fib_install: true,
             graceful_restart_time: 0,
             restarting: false,
+            restart_marker: None,
             selection_deferral_time: 0,
             replay_timeout: 0,
             forwarding_state_after_restart: false,
@@ -187,6 +188,8 @@ fn config_with(static_peers: Vec<config::PeerConfig>) -> config::Config {
         planned_restart_record: None,
         previous_stop: Default::default(),
         originated_store: Default::default(),
+        restart_marker: None,
+        restart_detection: Default::default(),
     }
 }
 

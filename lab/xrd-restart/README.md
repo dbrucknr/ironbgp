@@ -36,7 +36,11 @@ it, the router must hold T and W, and no route of O.
 1. **Prepare.** Writes the speaker's configuration for the scenario (into
    `IRONBGP_XRD_RESTART_STATE/speaker`, which the speaker mounts), restarting it
    if that changes; brings the speaker to T + O; waits until the router
-   holds exactly T + O in BGP, the RIB and CEF.
+   holds exactly T + O in BGP, the RIB and CEF. The configuration sets
+   `restart_marker = "/lab/restart-marker"` (#531): the marker is in the same
+   state directory, so after the speaker's first start every start, and every
+   restart in a scenario, sends the Restart State bit. Remove it to make the
+   next start a first start.
 2. **Before.** Reads the RIB `Installed` and CEF `Updated` times of 200 routes
    of T, evenly spaced, and starts polling the router back to back: its BGP
    summary, RIB summary and CEF summary (as `../xrd/measure.py` does), and the

@@ -341,6 +341,7 @@ impl Daemon {
                 fib_install: true,
                 graceful_restart_time,
                 restarting,
+                restart_marker: None,
                 selection_deferral_time: 0,
                 replay_timeout: 0,
                 forwarding_state_after_restart: false,
@@ -359,6 +360,8 @@ impl Daemon {
             planned_restart_record: None,
             previous_stop: Default::default(),
             originated_store: Default::default(),
+            restart_marker: None,
+            restart_detection: Default::default(),
         };
         let (held_tx, held) = if hold_established {
             let (tx, rx) = mpsc::channel(1);

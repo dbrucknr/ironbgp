@@ -313,6 +313,15 @@ class ReplayMode(unittest.TestCase):
         self.assertIs(tomllib.loads(restart.config_text("retain-f"))["daemon"]
                       ["forwarding_state_after_crash"], False)
 
+    def test_every_configuration_names_a_restart_marker_on_the_state_directory(self):
+        """#531: validation refuses graceful_restart_time > 0 without
+        restart_marker; on the bind-mounted /lab it outlives the process."""
+        import tomllib
+        for name in restart.CONFIGS:
+            cfg = tomllib.loads(restart.config_text(name))["daemon"]
+            self.assertGreater(cfg["graceful_restart_time"], 0, name)
+            self.assertEqual(cfg["restart_marker"], "/lab/restart-marker", name)
+
     def test_the_scenarios_predict_from_the_way_the_hold_ends(self):
         on_time = restart.SCENARIOS["sigkill-replay"]
         self.assertEqual((on_time["event"], on_time["pace"], on_time["predict"]),

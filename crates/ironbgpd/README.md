@@ -141,7 +141,8 @@ remote_as = 65001
 | `fib_metric` | `u32` | `20` | Metric of installed BGP routes |
 | `fib_install` | `bool` | `true` | Whether routes are installed into the kernel (Linux). `false` needs no journal, and cannot be combined with `fib_required = true` |
 | `fib_journal` | path | `<config file>.fib-journal` | Record of the kernel routes this daemon added. Must be writable and used by one daemon only. See [Routes the daemon did not add](#routes-the-daemon-did-not-add) |
-| `restarting` | `bool` | `false` | Counts every start as a restart, setting the RFC 4724 Restart State (R) bit on the first OPEN to each peer, so peers do not wait for our End-of-RIB before advertising to us. The daemon already sets R after a planned restart it recorded and whenever `forwarding_state_after_crash` is on (#531); this is the override for a restart it cannot tell, such as a crash with neither setting. It does not affect the Forwarding State bit. Ignored when `graceful_restart_time = 0` |
+| `restarting` | `bool` | `false` | Forces the RFC 4724 Restart State (R) bit on the first OPEN to each peer on every start, a first start included (which §4.2 forbids). Normally left off: the daemon sets R after any restart from its restart marker, and clears it on a first start (#531). For a host whose state cannot survive a restart. It does not affect the Forwarding State bit. Ignored when `graceful_restart_time = 0` |
+| `restart_marker` | path | none; **required when `graceful_restart_time > 0`** | Says that an instance of this speaker has run before, for the R bit. Created (and flushed, with its directory) by the first start before any session, never removed. Must be on persistent storage the daemon's user can write, not `/run`. A configuration with `graceful_restart_time > 0` and no `restart_marker` is refused; `ironbgpd check` warns if its directory is missing or not writable. If it cannot be read, created or flushed, R is clear as a fallback, startup warns, and `/readyz` reports `restart_detection_unavailable`. See [Graceful Restart](#graceful-restart-rfc-4724) |
 | `shutdown_deadline` | `u16` | `5` | Seconds, 1 to 300, that stopping on SIGINT or SIGTERM may take in all. Sessions get half of it to write their NOTIFICATIONs; peers then get until 250 ms before the end to read them and end their side, while the kernel routes are handled. Raise it for a peer that is slow to read a Cease (a router busy with a large table), and keep the service manager's stop timeout above it. The default is below the ten seconds a container runtime waits. See [Stopping ironbgpd](#stopping-ironbgpd) |
 | `shutdown_mode` | `"withdraw"` \| `"retain"` | `"withdraw"` | What happens to the routes the daemon installed in the kernel when it stops: removed, or left. Also what a Graceful Restart peer is told, and so whether it keeps our routes. See [Stopping ironbgpd](#stopping-ironbgpd) |
 | `shutdown_message` | string | — | The reason sent to every peer without a `shutdown_message` of its own, at most 128 bytes, no control characters (RFC 9003 §2, §6). Omitted: none is sent |
@@ -442,6 +443,7 @@ hold_time             = 90
 grpc_port             = 50051
 metrics_port          = 9179  # Prometheus scrape endpoint; omit to disable
 graceful_restart_time = 120   # hold our routes for 120 s on restart
+restart_marker        = "/var/lib/ironbgpd/restart-marker"  # required with GR
 
 # eBGP peer — RFC 8212 reject-by-default; explicitly opt in
 [[peers]]
@@ -674,6 +676,7 @@ on another host needs `metrics_address` set (see [Where `/metrics` listens](#whe
 | `ironbgpd_bgp_unnegotiated_family_discarded_total` | Counter | `peer`, `family`, `kind` | Parts of received UPDATEs discarded because the session did not negotiate their address family (ADR-057): one per NLRI or Withdrawn Routes field, `MP_REACH_NLRI`, `MP_UNREACH_NLRI` or End-of-RIB. `family`: `ipv4_unicast`, `ipv6_unicast`, `ipv4_multicast`, `ipv6_multicast`, `other` (every other AFI/SAFI, including the families whose encodings are not implemented, such as EVPN and VPN); `kind`: `announcement`, `withdrawal`, `end_of_rib`. No series until the first discard |
 | `ironbgpd_bgp_gr_stale_routes_removed_total` | Counter | `peer`, `family`, `reason` | Graceful Restart stale routes deleted because the peer did not refresh them: `end_of_rib` (still stale at the family's End-of-RIB, RFC 4724 §4.2) or `stale_timer` (RFC 8538 §4.1). `family`: `ipv4_unicast`, `ipv6_unicast`. No series until the first removal |
 | `ironbgpd_sessions_held` | Gauge | — | `1` while BGP sessions are held for a controller's replay (`replay_timeout`). No series when that is off |
+| `ironbgpd_gr_restart_detection` | Gauge | `state` (`available`, `unavailable`) | Whether this start could tell a restart from a first start from its restart marker (#531): `1` for the state that holds, `0` for the other. `unavailable` means the marker could not be read, created or flushed, and the first OPENs have the Restart State bit clear as a fallback |
 | `ironbgpd_replay_timeouts_total` | Counter | — | Held sessions were started because no `CompleteReplay` came in time. Their End-of-RIB still waits for it |
 | `ironbgpd_replay_incomplete` | Gauge | — | `1` from the start until the controller calls `CompleteReplay`: End-of-RIB is withheld while it is `1`, also after the timeout has started the sessions (ADR-062). No series when `replay_timeout` is off |
 | `ironbgpd_replay_incomplete_seconds` | Gauge | — | How long the daemon has waited for `CompleteReplay`, from the start of the hold; `0` once it came. Refreshed each heartbeat |
@@ -1983,18 +1986,27 @@ not under it at all.
 ### What ironbgpd asks of its peers
 
 `graceful_restart_time` tells peers how long to hold your routes if the session is lost.
-The Restart State (R) bit says that ironbgpd has restarted (RFC 4724 §4.1). It is set on the
-first OPEN to each peer after a restart ironbgpd can tell: a planned restart the previous
-process recorded, or any start while `forwarding_state_after_crash` is on. `restarting = true`
-counts every start as a restart, for the rest (remove it afterwards):
+The Restart State (R) bit says that ironbgpd has restarted (RFC 4724 §4.1), and is clear on a
+first start (§4.2). ironbgpd tells the two apart with a restart marker (`restart_marker`, **required whenever
+`graceful_restart_time > 0`**, with no default): the first start creates it, durably, before any
+session, and nothing removes it, so every later start, after a clean stop or a crash, sets R on
+the first OPEN to each peer. Keep the marker on persistent storage. If it cannot be read,
+created or flushed, restart detection is unavailable: startup warns, `/readyz` reports
+`restart_detection_unavailable` as degraded, `ironbgpd_gr_restart_detection{state="unavailable"}`
+is 1, and R is clear as a fallback, not as a claim that the start is a first one.
+`restarting = true` forces R on every start, a first start included; leave it off unless the
+host cannot keep the marker:
 
 ```toml
 [daemon]
 local_as              = 65001
 bgp_id                = "10.0.0.1"
 graceful_restart_time = 120   # seconds
-restarting            = true  # RFC 4724 R-bit — remove after restart completes
+restart_marker        = "/var/lib/ironbgpd/restart-marker"
 ```
+
+R changes the peer's restart coordination: whether it waits for our End-of-RIB before sending
+us its routes (§3). It does not change what we advertise or the F bit.
 
 With `graceful_restart_time > 0`, every OPEN carries the GracefulRestart capability with that
 restart time and the IPv4 and IPv6 unicast families. Peers that support RFC 4724 (GoBGP,
@@ -2007,7 +2019,7 @@ already had an Established session with the peer:
 
 | OPEN sent to a peer | R bit | F bit | The peer, on re-establishment |
 |---|---|---|---|
-| before any session with it since ironbgpd started | set if this start counts as a restart (above), however long the session takes | clear, unless `forwarding_state_after_restart` or `forwarding_state_after_crash` allows it | removes at once whatever it retained for us (RFC 4724 §4.2; GoBGP 4.5.0 waits for our End-of-RIB) |
+| before any session with it since ironbgpd started | set if the restart marker was found or `restarting = true` (above), however long the session takes | clear, unless `forwarding_state_after_restart` or `forwarding_state_after_crash` allows it | removes at once whatever it retained for us (RFC 4724 §4.2; GoBGP 4.5.0 waits for our End-of-RIB) |
 | after one (a reconnect, or `RemovePeer` then `AddPeer`) | clear | set | keeps the retained routes until our End-of-RIB |
 
 An attempt that fails before reaching Established changes nothing.

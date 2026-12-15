@@ -60,6 +60,14 @@ pub struct Config {
     /// and what this start found there, set before any session.
     #[serde(skip)]
     pub(crate) originated_store: crate::originated_store::Setup,
+    /// Where the restart marker is kept (#531). Not present in TOML:
+    /// `preflight` sets it from `[daemon] restart_marker`.
+    #[serde(skip)]
+    pub(crate) restart_marker: Option<PathBuf>,
+    /// Whether a previous BGP instance of this speaker ran, as the restart
+    /// marker said at startup, before any session.
+    #[serde(skip)]
+    pub(crate) restart_detection: crate::restart_marker::Detection,
 }
 
 /// The two routing tables of the kernel integration.
@@ -361,20 +369,22 @@ pub struct DaemonConfig {
     /// local_as              = 65001
     /// bgp_id                = "10.0.0.1"
     /// graceful_restart_time = 120
+    /// restart_marker        = "/var/lib/ironbgpd/restart-marker"  # required above 0
     /// ```
     #[serde(default)]
     pub graceful_restart_time: u16,
-    /// RFC 4724 §3: count every start as a restart, so that the Restart State
-    /// (R) bit is set: peers then do not wait for our End-of-RIB before
-    /// advertising to us.
+    /// Force the Restart State (R) bit on the first OPEN to each peer, on
+    /// every start. Off (`false`) by default, and normally left off.
     ///
     /// RFC 4724 §4.1: "To re-establish the session with its peer, the
-    /// Restarting Speaker MUST set the "Restart State" bit". The daemon sets R
-    /// by itself after a restart it can tell (#531): after a planned restart
-    /// the previous process recorded, and after every start while
-    /// `forwarding_state_after_crash` is on. This setting is the override for
-    /// the rest, chiefly a crash with neither setting on, which the daemon
-    /// cannot tell from a first start. With it on, a first start sets R too.
+    /// Restarting Speaker MUST set the "Restart State" bit"; §4.2: it "MUST
+    /// NOT be set unless the Receiving Speaker has restarted". The daemon
+    /// tells a restart from a first start by itself, from its restart marker
+    /// (see `restart_marker`): it sets R after any restart, planned or not,
+    /// and clears it on a first start (#531). This setting overrides that:
+    /// with it on, a first start sets R too, which §4.2 forbids. Use it only
+    /// where the marker cannot be kept (state that does not survive a
+    /// restart) and every start is known to be a restart.
     ///
     /// R is set on the first OPEN to each peer, until this process has had an
     /// Established session with that peer, however long that takes; after it,
@@ -390,10 +400,44 @@ pub struct DaemonConfig {
     /// local_as              = 65001
     /// bgp_id                = "10.0.0.1"
     /// graceful_restart_time = 120
-    /// restarting            = true   # set only when restarting; remove after
+    /// restart_marker        = "/var/lib/ironbgpd/restart-marker"
+    /// restarting            = true   # only where the restart marker cannot be kept
     /// ```
     #[serde(default)]
     pub restarting: bool,
+    /// Where the restart marker is kept (#531). **Required whenever
+    /// `graceful_restart_time > 0`**: validation (and `ironbgpd check`)
+    /// refuses such a configuration without it. There is no default. With
+    /// `graceful_restart_time = 0` the capability never carries the R bit,
+    /// and the setting is optional. `ironbgpd check` warns if the directory
+    /// is missing or not writable. It must be a file of its own: a path that
+    /// is also the configuration file, the sidecar, the FIB journal, the
+    /// planned-restart record, the originated-route store, or one of their
+    /// temporary files (compared resolved, through symlinked directories) is
+    /// refused.
+    ///
+    /// The marker says that a BGP instance of this speaker has run before:
+    /// the first start creates it (written, then the file and its directory
+    /// flushed) before any session can start, and nothing removes it. Every
+    /// later start finds it and sets the Restart State (R) bit on the first
+    /// OPEN to each peer (RFC 4724 §4.1), after a clean stop or a crash
+    /// alike. Removing it makes the next start a first start, with R clear.
+    ///
+    /// It must be on storage that survives a restart and a reboot, in a
+    /// directory the daemon's user can write; not under `/run` or another
+    /// `tmpfs`; a state directory the daemon owns, such as
+    /// `/var/lib/ironbgpd`. If
+    /// the marker cannot be read, created or flushed, startup warns,
+    /// `/readyz` reports `restart_detection_unavailable` as degraded,
+    /// `ironbgpd_gr_restart_detection{state="unavailable"}` is 1, and R is
+    /// clear: a fallback, not a claim that the start is a first start.
+    ///
+    /// ```toml
+    /// [daemon]
+    /// restart_marker = "/var/lib/ironbgpd/restart-marker"
+    /// ```
+    #[serde(default)]
+    pub restart_marker: Option<PathBuf>,
     /// RFC 4724 §4.1 Selection_Deferral_Timer: how long (in seconds) after
     /// this daemon starts to defer route selection, giving peers time to
     /// re-send their full routing tables before we select, forward or
@@ -451,6 +495,7 @@ pub struct DaemonConfig {
     /// local_as              = 65001
     /// bgp_id                = "10.0.0.1"
     /// graceful_restart_time = 300
+    /// restart_marker        = "/var/lib/ironbgpd/restart-marker"
     /// replay_timeout        = 60
     /// ```
     #[serde(default)]
@@ -491,6 +536,7 @@ pub struct DaemonConfig {
     /// bgp_id                         = "10.0.0.1"
     /// fib_install                    = false
     /// graceful_restart_time          = 300
+    /// restart_marker                 = "/var/lib/ironbgpd/restart-marker"
     /// replay_timeout                 = 60
     /// shutdown_mode                  = "retain"
     /// forwarding_state_after_restart = true
@@ -568,6 +614,7 @@ pub struct DaemonConfig {
     /// bgp_id                      = "10.0.0.1"
     /// fib_install                 = false
     /// graceful_restart_time       = 300
+    /// restart_marker              = "/var/lib/ironbgpd/restart-marker"
     /// replay_timeout              = 60
     /// shutdown_mode               = "retain"
     /// forwarding_state_after_crash = "replay"

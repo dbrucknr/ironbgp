@@ -226,6 +226,7 @@ Optional, and **off by default**. Without it, everything above is unchanged.
 ```toml
 [daemon]
 graceful_restart_time = 300
+restart_marker        = "/var/lib/ironbgpd/restart-marker"
 replay_timeout        = 60
 ```
 
@@ -376,6 +377,7 @@ weaknesses, and the open questions.
 [daemon]
 fib_install                    = false
 graceful_restart_time          = 300
+restart_marker                 = "/var/lib/ironbgpd/restart-marker"
 replay_timeout                 = 60
 shutdown_mode                  = "retain"
 forwarding_state_after_restart = true
@@ -502,6 +504,7 @@ below the advertised Restart Time, `fib_install = false` and `shutdown_mode = "r
 [daemon]
 fib_install                  = false
 graceful_restart_time        = 300
+restart_marker               = "/var/lib/ironbgpd/restart-marker"
 replay_timeout               = 60
 shutdown_mode                = "retain"
 forwarding_state_after_crash = "replay"
@@ -537,6 +540,7 @@ enabled and finite: verify it, and record the value, for each deployment.
 [daemon]
 fib_install                 = false
 graceful_restart_time       = 300
+restart_marker              = "/var/lib/ironbgpd/restart-marker"
 replay_timeout              = 60
 shutdown_mode               = "retain"
 forwarding_state_after_crash = "store"

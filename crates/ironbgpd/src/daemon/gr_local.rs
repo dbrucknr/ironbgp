@@ -9,6 +9,7 @@ use std::net::IpAddr;
 
 pub(crate) use crate::config::CrashForwarding;
 pub(crate) use crate::planned_restart::PreviousStop;
+pub(crate) use crate::restart_marker::Detection;
 
 /// RFC 4724 §3: the Restart State ("R") bit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,39 +156,34 @@ pub(super) fn first_open_forwarding(
 /// RFC 4724 §4.1: "To re-establish the session with its peer, the Restarting
 /// Speaker MUST set the "Restart State" bit in the Graceful Restart
 /// Capability of the OPEN message", a "Restarting Speaker" being "a router
-/// whose BGP has restarted" (§4). §4.2: the bit "MUST NOT be set unless the
-/// Receiving Speaker has restarted". RFC 8538 does not amend either clause.
+/// whose BGP has restarted" (§4), planned or not. §4.2: the bit "MUST NOT be
+/// set unless the Receiving Speaker has restarted". RFC 8538 does not amend
+/// either clause.
 ///
-/// A start counts as a restart when any of these holds:
+/// A start counts as a restart when the restart marker says a previous BGP
+/// instance of this speaker ran (`crate::restart_marker`), or when the
+/// operator forces it, `restarting = true`. A first start, and a start whose
+/// detection is unavailable, give R = 0: the second is a fallback, not a
+/// claim that the start is a first one.
 ///
-/// - the operator says so, `restarting = true`;
-/// - the previous process recorded a planned restart, and this start believed
-///   the record (`previous` is [`PreviousStop::Planned`], ADR-027), whatever
-///   `forwarding_state_after_restart` says now;
-/// - `forwarding_state_after_crash` is on, in either mode. The setting is the
-///   operator's statement that this daemon is deployed to be restarted after
-///   a crash, and is what lets F be set after one. Without state of its own
-///   the daemon cannot tell a crash from a first start (in `"store"` mode a
-///   lost or damaged store looks like none), so every start counts. On a true
-///   first start the bit only tells the peer not to wait for our End-of-RIB
-///   before sending us its routes (§3), and that peer retains nothing of ours.
-///
-/// R does not depend on how the replay hold ends: R says the speaker
-/// restarted, F that its forwarding state was preserved (ADR-027). So every
-/// first-open F = 1 comes with R = 1: each ground for F above is also a
-/// ground for R. With every setting off, a crash is not detected and R is 0;
-/// `restarting = true` is the override for that.
-pub(super) fn first_open_restart(
-    configured: bool,
-    previous: PreviousStop,
-    after_crash: CrashForwarding,
-) -> RestartState {
-    let restarted = configured || previous == PreviousStop::Planned || after_crash.is_on();
+/// F is decided apart ([`first_open_forwarding`]): R says the speaker
+/// restarted, F that its forwarding state was preserved (ADR-027). So F = 1
+/// with R = 0 is possible when detection is unavailable, or on a first start
+/// in `"replay"` mode.
+pub(super) fn first_open_restart(configured: bool, detection: Detection) -> RestartState {
+    let restarted = configured || detection.restarted();
     #[cfg(test)]
-    let restarted = if super::mutants::active(super::mutants::Mutant::RestartOnlyWhenConfigured) {
-        configured
-    } else {
-        restarted
+    let restarted = {
+        use super::mutants::{Mutant, active};
+        if active(Mutant::RestartOnlyWhenConfigured) {
+            configured
+        } else if active(Mutant::RestartWithoutMarker) {
+            restarted || detection == Detection::FirstStart
+        } else if active(Mutant::RestartWhenDetectionUnavailable) {
+            restarted || detection == Detection::Unavailable
+        } else {
+            restarted
+        }
     };
     if restarted {
         RestartState::Restarted
@@ -427,153 +423,94 @@ mod tests {
         }
     }
 
-    /// Every input of the first-open R and F decisions: `restarting`,
-    /// `forwarding_state_after_restart`, the previous stop, the crash setting,
-    /// the store and the replay. 2 × 2 × 2 × 3 × 2 × 2 = 96 cases.
-    fn every_start() -> Vec<(bool, bool, PreviousStop, CrashForwarding, StoreRead, Replay)> {
-        let mut starts = Vec::new();
+    const DETECTIONS: [Detection; 4] = [
+        Detection::NotChecked,
+        Detection::FirstStart,
+        Detection::Restarted,
+        Detection::Unavailable,
+    ];
+
+    /// #531, the owner's contract (ADR-027's amendment), stated independently
+    /// of the function: R = 1 on the first OPENs when the restart marker was
+    /// found (a previous instance ran, RFC 4724 §4.1), or when `restarting =
+    /// true` forces it. Absent (a first start, §4.2 "MUST NOT"), unavailable
+    /// (the fallback) or not looked for: R = 0.
+    #[test]
+    fn a_start_counts_as_a_restart_when_the_marker_was_found_or_forced() {
         for configured in [false, true] {
-            for after_restart in [false, true] {
-                for previous in [PreviousStop::Planned, PreviousStop::Unknown] {
-                    for after_crash in [
-                        CrashForwarding::Off,
-                        CrashForwarding::Store,
-                        CrashForwarding::Replay,
-                    ] {
-                        for store in [StoreRead::Intact, StoreRead::NotIntact] {
-                            for replay in [
-                                Replay::CompletedBeforeSessions,
-                                Replay::NotCompletedBeforeSessions,
-                            ] {
-                                starts.push((
-                                    configured,
-                                    after_restart,
-                                    previous,
-                                    after_crash,
-                                    store,
-                                    replay,
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        starts
-    }
-
-    /// #531, the rule of ADR-027's amendment, stated independently of the
-    /// function: a start counts as a restart (R = 1 on the first OPENs) when
-    /// `restarting = true`, when a planned-restart record was believed, or
-    /// when `forwarding_state_after_crash` is on in either mode. Not the store
-    /// or the replay: R says the speaker restarted, not that its forwarding
-    /// state was preserved. Fails before #531, where R was `restarting` alone.
-    #[test]
-    fn a_start_counts_as_a_restart_on_the_record_the_crash_setting_or_the_override() {
-        let mut restarted = 0;
-        for (configured, _, previous, after_crash, _, _) in every_start() {
-            let by_override = configured;
-            let by_record = matches!(previous, PreviousStop::Planned);
-            let by_setting = matches!(
-                after_crash,
-                CrashForwarding::Store | CrashForwarding::Replay
-            );
-            let expected = if by_override || by_record || by_setting {
-                restarted += 1;
-                RestartState::Restarted
-            } else {
-                RestartState::NotRestarted
-            };
-            assert_eq!(
-                first_open_restart(configured, previous, after_crash),
-                expected,
-                "restarting = {configured}, {previous:?}, {after_crash:?}"
-            );
-        }
-        // Not restarted only with the override off, no record and the crash
-        // setting off: 1 × 1 × 1 of the 2 × 2 × 3 inputs that matter, times
-        // the 8 values of the inputs that do not.
-        assert_eq!(restarted, 96 - 8);
-    }
-
-    /// The pilot's case (#531): `forwarding_state_after_crash = "replay"` with
-    /// `restarting = false` and no record. R = 1 however the replay hold ends:
-    /// F = 1 after `CompleteReplay`, F = 0 after the timeout.
-    #[test]
-    fn replay_mode_sets_r_after_complete_replay_and_after_the_timeout() {
-        let restart = first_open_restart(false, PreviousStop::Unknown, CrashForwarding::Replay);
-        assert_eq!(restart, RestartState::Restarted);
-        for (replay, forwarding) in [
-            (Replay::CompletedBeforeSessions, ForwardingState::Preserved),
-            (
-                Replay::NotCompletedBeforeSessions,
-                ForwardingState::NotPreserved,
-            ),
-        ] {
-            let f = first_open_forwarding(
-                false,
-                PreviousStop::Unknown,
-                CrashForwarding::Replay,
-                StoreRead::NotIntact,
-                replay,
-            );
-            assert_eq!(f, forwarding, "{replay:?}");
-            let first = LocalRestartBits::for_open(SessionHistory::NeverEstablished, restart, f);
-            assert_eq!(
-                (first.restart(), first.forwarding()),
-                (RestartState::Restarted, forwarding),
-                "{replay:?}: the first OPEN"
-            );
-            // A reconnect within the process is not a restart (§4.2).
-            let again =
-                LocalRestartBits::for_open(SessionHistory::EstablishedSinceStart, restart, f);
-            assert_eq!(
-                (again.restart(), again.forwarding()),
-                (RestartState::NotRestarted, ForwardingState::Preserved),
-                "{replay:?}: a reconnect"
-            );
-        }
-    }
-
-    /// The invariant #531 restores, over every input: a first OPEN never says
-    /// "forwarding state preserved during the previous BGP restart" (F = 1,
-    /// RFC 4724 §3) without saying that the speaker restarted (R = 1, §4.1).
-    #[test]
-    fn a_first_open_that_claims_forwarding_state_also_claims_the_restart() {
-        let mut claims = 0;
-        for (configured, after_restart, previous, after_crash, store, replay) in every_start() {
-            let f = first_open_forwarding(after_restart, previous, after_crash, store, replay);
-            if f == ForwardingState::Preserved {
-                claims += 1;
+            for detection in DETECTIONS {
+                let expected = match (configured, detection) {
+                    (true, _) | (false, Detection::Restarted) => RestartState::Restarted,
+                    (
+                        false,
+                        Detection::NotChecked | Detection::FirstStart | Detection::Unavailable,
+                    ) => RestartState::NotRestarted,
+                };
                 assert_eq!(
-                    first_open_restart(configured, previous, after_crash),
-                    RestartState::Restarted,
-                    "F = 1 with R = 0: restarting = {configured}, after_restart = \
-                     {after_restart}, {previous:?}, {after_crash:?}, {store:?}, {replay:?}"
+                    first_open_restart(configured, detection),
+                    expected,
+                    "restarting = {configured}, {detection:?}"
                 );
             }
         }
-        // `first_open_forwarding_after_a_crash_needs_the_setting_and_its_condition`'s
-        // 24, for each value of `restarting`.
-        assert_eq!(claims, 48);
     }
 
-    /// Negative control: with R from `restarting` alone (before #531), each
-    /// check above fails, on the R bit.
+    /// Contract item 3: on a restart, R = 1 on each peer's OPENs until this
+    /// process's first Established with that peer, and 0 after; on a first
+    /// start, 0 throughout. F is decided apart (item 4).
     #[test]
-    fn negative_control_restart_only_when_configured() {
-        use super::super::mutants::{Mutant, activate};
-        let _mutant = activate(Mutant::RestartOnlyWhenConfigured);
-        for check in [
-            a_start_counts_as_a_restart_on_the_record_the_crash_setting_or_the_override as fn(),
-            replay_mode_sets_r_after_complete_replay_and_after_the_timeout,
-            a_first_open_that_claims_forwarding_state_also_claims_the_restart,
+    fn r_lasts_until_the_first_established_with_each_peer() {
+        for (detection, first) in [
+            (Detection::Restarted, RestartState::Restarted),
+            (Detection::FirstStart, RestartState::NotRestarted),
+            (Detection::Unavailable, RestartState::NotRestarted),
         ] {
-            let panic = std::panic::catch_unwind(check)
-                .expect_err("the check passed with R from `restarting` alone");
+            let restart = first_open_restart(false, detection);
+            for f in [ForwardingState::Preserved, ForwardingState::NotPreserved] {
+                let before =
+                    LocalRestartBits::for_open(SessionHistory::NeverEstablished, restart, f);
+                assert_eq!(
+                    (before.restart(), before.forwarding()),
+                    (first, f),
+                    "{detection:?}"
+                );
+                let after =
+                    LocalRestartBits::for_open(SessionHistory::EstablishedSinceStart, restart, f);
+                assert_eq!(
+                    after.restart(),
+                    RestartState::NotRestarted,
+                    "{detection:?}: a reconnect"
+                );
+            }
+        }
+    }
+
+    /// Negative controls: each mutant forces the wrong R on one kind of start,
+    /// and the check above fails on that start's R.
+    #[test]
+    fn negative_controls_force_the_wrong_r() {
+        use super::super::mutants::{Mutant, activate};
+        for (mutant, start) in [
+            (
+                Mutant::RestartOnlyWhenConfigured,
+                "restarting = false, Restarted",
+            ),
+            (
+                Mutant::RestartWithoutMarker,
+                "restarting = false, FirstStart",
+            ),
+            (
+                Mutant::RestartWhenDetectionUnavailable,
+                "restarting = false, Unavailable",
+            ),
+        ] {
+            let _mutant = activate(mutant);
+            let panic = std::panic::catch_unwind(
+                a_start_counts_as_a_restart_when_the_marker_was_found_or_forced,
+            )
+            .expect_err("the check passed with the mutant");
             let message = panic.downcast_ref::<String>().map_or("", String::as_str);
-            // It fails on the R bit, not on something else.
-            assert!(message.contains("left: NotRestarted"), "{message}");
+            assert!(message.contains(start), "{mutant:?}: {message}");
         }
     }
 

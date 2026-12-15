@@ -163,8 +163,8 @@ async fn after_a_crash_with_an_intact_store_the_first_open_claims_preserved_forw
         "RFC 4724 §4.1: F after a crash, when configuration allows it and the state was \
          preserved"
     );
-    // #531: with the crash setting on, the start counts as a restart, and
-    // RFC 4724 §4.1 has the Restarting Speaker set R.
+    // #531: the first process left the restart marker, so this start is a
+    // restart, and RFC 4724 §4.1 has the Restarting Speaker set R.
     assert_eq!(session.restart_flags() & 0b1000, 0b1000, "R");
     assert_eq!(
         session.initial_update().await,

@@ -133,6 +133,7 @@ grpc_port = {IRONBGPD_GRPC_PORT}
 management = {{ address = "0.0.0.0", allow_insecure = true }}
 fib_install = false
 graceful_restart_time = {RESTART_TIME}
+restart_marker = "/var/tmp/ironbgpd-restart-marker"
 replay_timeout = 60
 shutdown_mode = "retain"
 {line}
