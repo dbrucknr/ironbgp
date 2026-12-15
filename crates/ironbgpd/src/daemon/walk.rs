@@ -216,6 +216,10 @@ fn step<A: IpAddress>(
         let held = walk.mode != WalkMode::Initial && adj.contains(&nlri);
         let kind = evaluate(nlri, adj);
         if visit_owes(walk.mode, held, kind, adj.contains(&nlri)) {
+            if walk.mode == WalkMode::Refresh {
+                // RFC 2918 §4: the route again, although the peer holds it.
+                adj.resend(&nlri);
+            }
             queue.mark_walked(nlri, held);
         }
         walk.cursor = Some(nlri);
