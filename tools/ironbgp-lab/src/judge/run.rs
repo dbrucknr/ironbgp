@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use serde_json::json;
 
+use super::bmp;
 use super::checks::{self, Inputs};
 use super::driver::{Driver, Mutant};
 use super::model::{Expected, Family, MED_TO_EBGP, Net, refused};
@@ -791,6 +792,9 @@ async fn capture_view(lab: &Lab, dir: &mut RunDir) -> Result<wire::Capture, Stri
     .await?;
     let file = std::fs::File::open(&json_path).map_err(|e| e.to_string())?;
     let mut cap = wire::decode(file)?;
+    if !cap.oversized.is_empty() {
+        decode_oversized(&mut cap, &mount, &dest).await?;
+    }
     // When each connection closed: a reset stands in for a withdrawal only
     // up to then (`checks`).
     let closes = run_ok(
@@ -826,7 +830,7 @@ async fn capture_view(lab: &Lab, dir: &mut RunDir) -> Result<wire::Capture, Stri
     dir.write_json(
         "captures/summary.json",
         &json!({"frames_with_bgp": cap.frames, "messages": cap.msgs.len(), "updates_from_speaker": cap.updates(), "closes": cap.closes,
-                "sessions": cap.sessions(), "tcpdump": stderr, "lost_segments": lost, "problems": cap.problems}),
+                "sessions": cap.sessions(), "oversized_messages": cap.oversized.len(), "tcpdump": stderr, "lost_segments": lost, "problems": cap.problems}),
     );
     // The JSON is large and can be made again from the pcap.
     let _ = std::fs::remove_file(&json_path);
@@ -835,6 +839,165 @@ async fn capture_view(lab: &Lab, dir: &mut RunDir) -> Result<wire::Capture, Stri
     } else {
         Err(problems.join("; "))
     }
+}
+
+/// Decodes the messages longer than 4,096 octets that tshark would not
+/// (`wire::Oversized`): their bytes from tshark (the reassembled data, or
+/// the segment), each split into UPDATEs of at most 4,096 octets that say
+/// the same (`wire::split_update`), and those decoded by tshark from a pcap
+/// of their own, one per frame, as XRd's BMP PDUs are (`bmp::bgp_pcap`).
+#[allow(clippy::too_many_lines)]
+async fn decode_oversized(cap: &mut wire::Capture, mount: &str, dest: &Path) -> Result<(), String> {
+    let out = run_ok(
+        "docker",
+        &[
+            "run",
+            "--rm",
+            "--network",
+            "none",
+            "-v",
+            mount,
+            TSHARK_IMAGE,
+            "tshark",
+            "-r",
+            "/c/session.pcap",
+            "-Y",
+            "bgp.length > 4096",
+            "-T",
+            "fields",
+            "-e",
+            "frame.number",
+            "-e",
+            "tcp.reassembled.data",
+            "-e",
+            "tcp.payload",
+        ],
+        Duration::from_secs(1800),
+    )
+    .await?;
+    let mut bytes: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+    for line in out.stdout.lines().filter(|l| !l.trim().is_empty()) {
+        let mut it = line.split('\t');
+        let frame: u64 = it
+            .next()
+            .and_then(|f| f.trim().parse().ok())
+            .ok_or_else(|| format!("tshark oversized: {line:?}"))?;
+        let reassembled = it.next().unwrap_or("").trim();
+        let payload = it.next().unwrap_or("").trim();
+        let hex = if reassembled.is_empty() {
+            payload
+        } else {
+            reassembled
+        };
+        bytes.insert(frame, unhex(hex)?);
+    }
+    let mut msgs: Vec<bmp::Message> = Vec::new();
+    let mut counts = Vec::new();
+    let mut taken: BTreeMap<u64, usize> = BTreeMap::new();
+    for o in &cap.oversized {
+        let found = bytes
+            .get(&o.frame)
+            .map(|b| wire::oversized_in(b))
+            .unwrap_or_default();
+        let k = taken.entry(o.frame).or_insert(0);
+        let m = found.get(*k).ok_or_else(|| {
+            format!(
+                "frame {}: an oversized message tshark could not hand over",
+                o.frame
+            )
+        })?;
+        *k += 1;
+        if u64::try_from(m.len()).ok() != Some(o.length) {
+            return Err(format!(
+                "frame {}: a {}-octet message where tshark saw {}",
+                o.frame,
+                m.len(),
+                o.length
+            ));
+        }
+        let pieces = wire::split_update(m)?;
+        counts.push(pieces.len());
+        msgs.extend(pieces.into_iter().map(|pdu| bmp::Message {
+            kind: bmp::ROUTE_MONITORING,
+            view: Some(bmp::View::Other(0)),
+            pdu: Some(pdu),
+        }));
+    }
+    for (frame, k) in &taken {
+        let n = bytes.get(frame).map_or(0, |b| wire::oversized_in(b).len());
+        if n != *k {
+            return Err(format!(
+                "frame {frame}: {n} oversized message(s) in its bytes, {k} undecoded"
+            ));
+        }
+    }
+    let pcap = dest.join("oversized-pieces.pcap");
+    let mut f = std::fs::File::create(&pcap).map_err(|e| e.to_string())?;
+    bmp::bgp_pcap(&msgs, &mut f)?;
+    drop(f);
+    let json = dest.join("oversized-pieces.json");
+    run_to_file(
+        "docker",
+        &[
+            "run",
+            "--rm",
+            "--network",
+            "none",
+            "-v",
+            mount,
+            TSHARK_IMAGE,
+            "tshark",
+            "-r",
+            "/c/oversized-pieces.pcap",
+            "-Y",
+            "bgp",
+            "-T",
+            "json",
+            "--no-duplicate-keys",
+            "-J",
+            "frame ip ipv6 tcp bgp",
+        ],
+        &json,
+        Duration::from_secs(1800),
+    )
+    .await?;
+    let decoded = wire::decode(std::fs::File::open(&json).map_err(|e| e.to_string())?)?;
+    let _ = std::fs::remove_file(&json);
+    if !decoded.problems.is_empty() || !decoded.oversized.is_empty() {
+        return Err(format!(
+            "the oversized messages' pieces: {}",
+            decoded.problems.join("; ")
+        ));
+    }
+    if decoded.msgs.len() != msgs.len() {
+        return Err(format!(
+            "{} pieces of oversized messages, {} decoded",
+            msgs.len(),
+            decoded.msgs.len()
+        ));
+    }
+    let mut kinds = decoded.msgs.into_iter().map(|m| m.kind);
+    let pieces = counts
+        .iter()
+        .map(|n| kinds.by_ref().take(*n).collect())
+        .collect();
+    wire::insert_oversized(cap, pieces)
+}
+
+/// Bytes from tshark's hex, with or without colons.
+fn unhex(hex: &str) -> Result<Vec<u8>, String> {
+    let h: Vec<u8> = hex.bytes().filter(|b| *b != b':').collect();
+    if !h.len().is_multiple_of(2) {
+        return Err("odd hex from tshark".into());
+    }
+    h.chunks(2)
+        .map(|p| {
+            std::str::from_utf8(p)
+                .ok()
+                .and_then(|x| u8::from_str_radix(x, 16).ok())
+                .ok_or_else(|| "bad hex from tshark".to_owned())
+        })
+        .collect()
 }
 
 /// A negative control's outcome: `must_fail` failed, and everything that
