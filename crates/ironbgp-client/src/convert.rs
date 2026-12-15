@@ -395,6 +395,7 @@ impl From<AddPeerParams> for proto::AddPeerRequest {
                 .unwrap_or_default(),
             originated_next_hop_v4: p.originated_next_hop_v4.into(),
             originated_next_hop_v6: p.originated_next_hop_v6.into(),
+            advertisement_interval: p.advertisement_interval.map(u32::from),
         }
     }
 }
@@ -1682,6 +1683,7 @@ mod tests {
             md5_password,
             originated_next_hop_v4: Default::default(),
             originated_next_hop_v6: Default::default(),
+            advertisement_interval: None,
         })
     }
 

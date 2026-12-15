@@ -1,0 +1,66 @@
+# The route-by-route judge at Cisco XRd vRouter (#287): ironbgpd, one XRd
+# peer, a capture of the session, and XRd's BMP stream to the runner.
+#
+#   speaker (ironbgpd, AS 64496) eth0 198.51.100.2   2001:db8:100::2
+#      |   one eBGP session, IPv4 and IPv6 unicast, over the management network
+#   router  (XRd vRouter, AS 64497) MgmtEth0/RP0/CPU0/0 198.51.100.1 2001:db8:100::1
+#      \__ BMP (RFC 7854, RFC 9069 Loc-RIB) to the runner at 198.51.100.254:11019,
+#          the network's gateway (tools/ironbgp-lab/src/judge/router.rs)
+#
+# XRd vRouter takes no veth as a data port, so the session runs over XR's
+# management interface, as in ../xrd. `capture` shares the speaker's network
+# namespace and writes the session (tcp port 179) to a pcap.
+#
+# XRd is licensed by Cisco and is not redistributable. There is no default
+# image: IRONBGP_LAB_ROUTER_IMAGE (the runner's --router-image) names the tag
+# you loaded (README.md). Never commit, push or use it in CI.
+#
+# Addresses are documentation ranges (RFC 5737, RFC 3849) and AS numbers are
+# from RFC 5398. One XRd vRouter fits in the hugepages ../xrd sets up, so the
+# management network's name and subnet are fixed.
+
+name: ${IRONBGP_LAB_NAME:=ironbgp-xrd-judge}
+
+mgmt:
+  network: ironbgp-xrd-judge-mgmt
+  ipv4-subnet: 198.51.100.0/24
+  ipv4-gw: 198.51.100.254
+  ipv6-subnet: 2001:db8:100::/64
+  ipv6-gw: 2001:db8:100::fe
+
+topology:
+  nodes:
+    speaker:
+      kind: linux
+      image: ${IRONBGP_LAB_SPEAKER_IMAGE:=ironbgp-e2e:latest}
+      mgmt-ipv4: 198.51.100.2
+      mgmt-ipv6: 2001:db8:100::2
+      entrypoint: sh /lab/entrypoint.sh
+      binds:
+        - speaker/entrypoint.sh:/lab/entrypoint.sh:ro
+        - ${IRONBGP_LAB_SPEAKER_CONF:=../common/speaker/ironbgpd.toml}:/lab/ironbgpd.toml:ro
+      env:
+        RUST_LOG: ${IRONBGP_LAB_RUST_LOG:=ironbgpd=info,ironbgp_session=info}
+        IRONBGP_LAB_MUTANT: ${IRONBGP_LAB_SPEAKER_ENV_MUTANT:=}
+
+    router:
+      kind: cisco_xrd
+      image: ${IRONBGP_LAB_ROUTER_IMAGE}
+      mgmt-ipv4: 198.51.100.1
+      mgmt-ipv6: 2001:db8:100::1
+      startup-config: router/xrd.cfg
+      # As in ../xrd/topology.clab.yml: hyperthread sibling pairs only.
+      cpu-set: ${IRONBGP_XRD_CPUSET:=0-7}
+      env:
+        XR_INTERFACES: ""
+        # snoop_v4 and snoop_v6 copy eth0's addresses to MgmtEth0/RP0/CPU0/0.
+        XR_MGMT_INTERFACES: linux:eth0,chksum,snoop_v4,snoop_v6
+        XR_VROUTER_DP_HUGEPAGE_MB: ${IRONBGP_XRD_HUGEPAGE_MB:=3072}
+
+    capture:
+      kind: linux
+      image: ${IRONBGP_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}
+      network-mode: container:speaker
+      entrypoint: sh /lab/capture.sh
+      binds:
+        - capture.sh:/lab/capture.sh:ro

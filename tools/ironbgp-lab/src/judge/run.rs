@@ -9,12 +9,12 @@ use serde_json::json;
 
 use super::checks::{self, Inputs};
 use super::driver::{Driver, Mutant};
-use super::model::{Expected, Family, MED_TO_EBGP, Net, PeerRoute, SPEAKER_V4, refused};
-use super::rib::{self, Rib};
+use super::model::{Expected, Family, MED_TO_EBGP, Net, refused};
+use super::router::{self, BmpListener, Router};
 use super::scenarios::{Ctx, Scenario};
 use super::wire;
 use crate::evidence::{RunDir, first_line, output};
-use crate::exec::{docker_exec, now, run, run_ok};
+use crate::exec::{now, run, run_ok};
 use crate::lab::Lab;
 use crate::verdict::{AssertionResult, Outcome, Report, Verdict};
 
@@ -29,6 +29,12 @@ pub struct Opts {
     pub lab_dir: PathBuf,
     pub out: PathBuf,
     pub speaker_image: String,
+    /// The receiving router: FRR (`lab/frr-judge`) or XRd (`lab/xrd-judge`).
+    pub router: router::Kind,
+    /// The router's image, when the topology does not pin one (XRd).
+    pub router_image: Option<String>,
+    /// XRd: prefixes per family checked one by one in BGP, RIB and CEF.
+    pub samples: usize,
     pub scenario: Scenario,
     pub mutant: Option<Mutant>,
     /// Seconds from a request to its UPDATE on the wire: a correctness
@@ -100,28 +106,9 @@ async fn lose_session(ctx: &mut Ctx<'_>) -> Result<(), String> {
         "lost-session",
         "lab mutant: neighbor shutdown at the router, undeclared",
     )?;
-    docker_exec(
-        &ctx.router,
-        &[
-            "vtysh",
-            "-c",
-            "configure terminal",
-            "-c",
-            "router bgp 64497",
-            "-c",
-            "neighbor 198.51.100.2 shutdown",
-        ],
-        Duration::from_secs(30),
-    )
-    .await?;
+    ctx.router.shutdown_neighbor().await?;
     tokio::time::sleep(Duration::from_secs(2)).await;
     Ok(())
-}
-
-async fn vtysh(router: &str, cmd: &str) -> Result<String, String> {
-    docker_exec(router, &["vtysh", "-c", cmd], Duration::from_secs(600))
-        .await
-        .map(|o| o.stdout)
 }
 
 /// Runs `program args` with stdout to `path`.
@@ -149,40 +136,6 @@ async fn run_to_file(
                 .trim()
         )),
     }
-}
-
-/// Reads the router's table and refused routes for both families.
-async fn read_router(
-    router: &str,
-    mut dir: Option<&mut RunDir>,
-    tag: &str,
-) -> Result<
-    (
-        BTreeMap<Family, Rib>,
-        BTreeMap<Family, BTreeMap<Net, PeerRoute>>,
-    ),
-    String,
-> {
-    let mut ribs = BTreeMap::new();
-    let mut filtered = BTreeMap::new();
-    for f in Family::ALL {
-        let afi = f.name();
-        let text = vtysh(router, &format!("show bgp {afi} unicast detail json")).await?;
-        if let Some(d) = dir.as_deref_mut() {
-            d.write(&format!("router/{tag}-rib-{afi}.json"), &text);
-        }
-        ribs.insert(f, rib::parse_rib(&text)?);
-        let text = vtysh(
-            router,
-            &format!("show bgp {afi} unicast neighbors {SPEAKER_V4} filtered-routes detail json"),
-        )
-        .await?;
-        if let Some(d) = dir.as_deref_mut() {
-            d.write(&format!("router/{tag}-filtered-{afi}.json"), &text);
-        }
-        filtered.insert(f, rib::parse_filtered(&text)?);
-    }
-    Ok((ribs, filtered))
 }
 
 /// One run. Returns the report and the run directory.
@@ -234,6 +187,9 @@ pub async fn one(opts: &Opts, tag: &str) -> Result<(Report, PathBuf), String> {
             dir.path("clab").display().to_string(),
         ),
     ];
+    if let Some(image) = &opts.router_image {
+        env.push(("IRONBGP_LAB_ROUTER_IMAGE".to_owned(), image.clone()));
+    }
     if let Some(spec) = opts.mutant.and_then(Mutant::daemon_spec) {
         env.push(("IRONBGP_LAB_SPEAKER_ENV_MUTANT".to_owned(), spec));
     }
@@ -245,6 +201,11 @@ pub async fn one(opts: &Opts, tag: &str) -> Result<(Report, PathBuf), String> {
         "dirty_files": output("git", &["-C", &repo, "status", "--porcelain"]).await.unwrap_or_else(|e| e),
         "speaker_image": opts.speaker_image,
         "speaker_image_id": first_line("docker", &["image", "inspect", "-f", "{{.Id}}", &opts.speaker_image]).await,
+        "router": opts.router,
+        "router_image_id": match &opts.router_image {
+            Some(i) => first_line("docker", &["image", "inspect", "-f", "{{.Id}}", i]).await,
+            None => String::new(),
+        },
         "opts": opts,
         "started": now(),
         "host": {
@@ -279,6 +240,11 @@ pub async fn one(opts: &Opts, tag: &str) -> Result<(Report, PathBuf), String> {
     }
     for d in checks::declared(opts.scenario.refusal()) {
         rec.verdict.declare(&d);
+    }
+    if opts.router == router::Kind::Xrd {
+        for f in Family::ALL {
+            rec.verdict.declare(&installed_id(f));
+        }
     }
     rec.verdict.declare(id::COLLECTION);
     rec.verdict.declare(id::TEARDOWN);
@@ -358,22 +324,55 @@ async fn shutdown_signal() -> String {
     }
 }
 
+/// The verdict id of XRd's installed state for `f`.
+#[must_use]
+pub fn installed_id(f: Family) -> String {
+    format!("judge.installed.{}", f.name())
+}
+
 #[allow(clippy::too_many_lines)]
 async fn drive_and_judge(opts: &Opts, lab: &Lab, dir: &mut RunDir, rec: &mut Recorder) {
-    let router = lab.container("router");
+    let bmp = match opts.router {
+        router::Kind::Frr => None,
+        // The management network exists once deployed; XRd's BMP client
+        // retries until the listener is there.
+        router::Kind::Xrd => match BmpListener::start(&dir.root).await {
+            Ok(l) => Some(l),
+            Err(e) => {
+                rec.put(id::SESSION, "", Err(e), vec![]);
+                return;
+            }
+        },
+    };
+    let router = Router {
+        kind: opts.router,
+        container: lab.container("router"),
+        bmp,
+    };
     // Session up in both families, read from the router.
     let deadline = now() + opts.session_timeout;
-    let mut last = String::new();
+    let mut last;
     loop {
-        let r = vtysh(&router, "show bgp summary json").await;
-        if let Ok(text) = &r {
-            last.clone_from(text);
-            if let Ok(s) = rib::parse_summary(text)
-                && s.ipv4.as_ref().is_some_and(|x| x.0 == "Established")
-                && s.ipv6.as_ref().is_some_and(|x| x.0 == "Established")
-            {
-                break;
-            }
+        if opts.router == router::Kind::Xrd
+            && let Ok(Some(refused)) = router.failed_startup_config().await
+        {
+            let ev = dir.observation(id::SESSION, "", "txt", &refused);
+            rec.put(
+                id::SESSION,
+                "",
+                Err("XR refused part of its startup configuration".into()),
+                vec![ev],
+            );
+            return;
+        }
+        let r = router.summary().await;
+        last = format!("{r:?}");
+        if let Ok(s) = &r
+            && Family::ALL
+                .iter()
+                .all(|f| s.get(f).is_some_and(|x| x.0 == "Established"))
+        {
+            break;
         }
         if now() > deadline {
             let ev = dir.observation(id::SESSION, "", "json", &last);
@@ -390,8 +389,48 @@ async fn drive_and_judge(opts: &Opts, lab: &Lab, dir: &mut RunDir, rec: &mut Rec
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
+    // XRd can reset a session it has just established while it finishes
+    // booting (seen in the lab: a TCP reset, no NOTIFICATION, about a
+    // second after Established). A session counts as up once XR reports it
+    // Established for STABLE_S, and the sessions the router had by then are
+    // the run's starting count for `judge.sessions`, from XR's own record.
+    let mut initial_sessions = 1;
+    if opts.router == router::Kind::Xrd {
+        const STABLE_S: u64 = 20;
+        loop {
+            match router.stable_for(STABLE_S).await {
+                Ok(Some(n)) => {
+                    initial_sessions = n;
+                    break;
+                }
+                Ok(None) => {}
+                Err(e) => last = e,
+            }
+            if now() > deadline {
+                let ev = dir.observation(id::SESSION, "", "txt", &last);
+                rec.put(
+                    id::SESSION,
+                    "",
+                    Err(format!(
+                        "not Established for {STABLE_S} s within the session timeout"
+                    )),
+                    vec![ev],
+                );
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
     let ev = dir.observation(id::SESSION, "", "json", &last);
-    rec.put(id::SESSION, "ipv4+ipv6", Ok(()), vec![ev]);
+    rec.put(
+        id::SESSION,
+        "ipv4+ipv6",
+        Ok(()),
+        vec![
+            ev,
+            format!("{initial_sessions} session(s) before the scenario"),
+        ],
+    );
 
     let ip = match lab.mgmt_ipv4("speaker").await {
         Ok(ip) => ip,
@@ -423,9 +462,9 @@ async fn drive_and_judge(opts: &Opts, lab: &Lab, dir: &mut RunDir, rec: &mut Rec
     let mut ctx = Ctx {
         driver,
         lab,
-        router: router.clone(),
+        router: &router,
         opts,
-        sessions: 1,
+        sessions: initial_sessions,
         starts: 1,
     };
     let t0 = now();
@@ -467,22 +506,31 @@ async fn drive_and_judge(opts: &Opts, lab: &Lab, dir: &mut RunDir, rec: &mut Rec
     let mut settled = None;
     let mut next_full = 0.0;
     while now() < until {
-        if let Ok(text) = vtysh(&router, "show bgp summary json").await
-            && let Ok(s) = rib::parse_summary(&text)
-            && s.ipv4.as_ref().map(|x| x.1) == Some(want[&Family::Ipv4] as u64)
-            && s.ipv6.as_ref().map(|x| x.1) == Some(want[&Family::Ipv6] as u64)
+        if let Ok(s) = router.summary().await
+            && Family::ALL
+                .iter()
+                .all(|f| s.get(f).map(|x| x.1) == Some(want[f] as u64))
             && now() >= next_full
+            // XRd: its BMP stream has caught up (nothing for 2 s).
+            && router.bmp_quiet().is_none_or(|q| q >= 2.0)
         {
             // Counts match; compare the whole table (attributes can lag).
-            next_full = now() + 5.0;
+            next_full = now()
+                + match opts.router {
+                    router::Kind::Frr => 5.0,
+                    router::Kind::Xrd => 15.0,
+                };
             // The refused routes too, as the router received them: the
             // accepted table alone could match while a refused route's
             // change is still on its way.
-            if let Ok((ribs, filtered)) = read_router(&router, None, "poll").await
+            if let Ok((ribs, filtered)) = router.read(None, "poll").await
                 && Family::ALL.iter().all(|f| {
                     let (refd, acc): (BTreeMap<_, _>, BTreeMap<_, _>) =
                         expected.end(*f).into_iter().partition(|(p, _)| refused(p));
-                    ribs[f].routes == acc && filtered[f] == refd
+                    // XRd's refused routes are read once, at the end
+                    // (`router.rs`), so only its Loc-RIB is compared here.
+                    ribs[f].routes == acc
+                        && (opts.router == router::Kind::Xrd || filtered[f] == refd)
                 })
             {
                 settled = Some(now());
@@ -509,7 +557,7 @@ async fn drive_and_judge(opts: &Opts, lab: &Lab, dir: &mut RunDir, rec: &mut Rec
     );
 
     // The router's view.
-    let router_view = read_router(&router, Some(dir), "final").await;
+    let router_view = router.read(Some(dir), "final").await;
     match &router_view {
         Ok(_) => rec.put(id::ROUTER_READ, "", Ok(()), vec!["router/".into()]),
         Err(e) => rec.put(id::ROUTER_READ, "", Err(e.clone()), vec![]),
@@ -540,7 +588,7 @@ async fn drive_and_judge(opts: &Opts, lab: &Lab, dir: &mut RunDir, rec: &mut Rec
     .map(|o| {
         o.stdout
             .lines()
-            .filter(|l| l.starts_with("frr-judge: ironbgpd start"))
+            .filter(|l| l.contains("judge: ironbgpd start"))
             .count()
     });
     match starts {
@@ -555,6 +603,23 @@ async fn drive_and_judge(opts: &Opts, lab: &Lab, dir: &mut RunDir, rec: &mut Rec
             vec![],
         ),
         Err(e) => rec.put(id::STARTS, "", Err(e), vec![]),
+    }
+
+    // XRd: what it installed, against the accepted routes expected.
+    if opts.router == router::Kind::Xrd {
+        for f in Family::ALL {
+            let accepted: std::collections::BTreeSet<Net> = expected
+                .end(f)
+                .into_keys()
+                .filter(|p| !refused(p))
+                .collect();
+            let r = router.installed(f, &accepted, opts.samples, dir).await;
+            let ev = format!("router/installed-{}-*", f.name());
+            match r {
+                Ok(note) => rec.put(&installed_id(f), "", Ok(()), vec![ev, note]),
+                Err(e) => rec.put(&installed_id(f), "", Err(e), vec![ev]),
+            }
+        }
     }
 
     let checks = checks::judge(&Inputs {

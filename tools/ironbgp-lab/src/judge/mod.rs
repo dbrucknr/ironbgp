@@ -6,10 +6,12 @@
 //! RFCs write them, not as code.
 #![allow(clippy::doc_markdown)]
 
+pub mod bmp;
 pub mod checks;
 pub mod driver;
 pub mod model;
 pub mod rib;
+pub mod router;
 pub mod run;
 pub mod scenarios;
 pub mod wire;

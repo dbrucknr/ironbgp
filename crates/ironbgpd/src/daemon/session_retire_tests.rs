@@ -107,6 +107,7 @@ fn peer_config(port: u16) -> config::PeerConfig {
         hold_time: None,
         shutdown_message: None,
         connect_retry_time: Some(1),
+        advertisement_interval: None,
         max_prefixes_v4: None,
         max_prefixes_v6: None,
         max_prefixes_restart: None,

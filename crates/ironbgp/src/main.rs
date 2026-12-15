@@ -187,6 +187,7 @@ where
                     md5_password,
                     originated_next_hop_v4,
                     originated_next_hop_v6,
+                    advertisement_interval,
                 } => {
                     let ip: IpAddr = peer.parse().map_err(|_| {
                         ironbgp_client::error::ClientError::Rpc(tonic::Status::invalid_argument(
@@ -203,6 +204,7 @@ where
                             md5_password,
                             originated_next_hop_v4: originated_next_hop_v4.unwrap_or_default(),
                             originated_next_hop_v6: originated_next_hop_v6.unwrap_or_default(),
+                            advertisement_interval,
                         })
                         .await?;
                     outln!("Peer {ip} added.");
