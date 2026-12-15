@@ -1369,7 +1369,8 @@ async fn cuts(ctx: &mut Ctx<'_>) -> Result<(), String> {
     ctx.gap().await;
     // After: new prefixes in each family, from the end of its table, cut
     // once all are held.
-    let extra = table(n4..n4 + n4 / 4, n6..n6 + n6 / 4, 0);
+    let (x4, x6) = after_batch_ranges(n4, n6);
+    let extra = table(x4, x6, 0);
     let cut = ctx
         .driver
         .apply_cut("after-announce", extra.clone(), true)
@@ -1393,6 +1394,14 @@ async fn cuts(ctx: &mut Ctx<'_>) -> Result<(), String> {
     Ok(())
 }
 
+/// The new prefixes of the after-batch cuts, per family: a quarter of the
+/// family's table, from its end, and at least one, so that every family is
+/// in each cut and the call has something to cut (an empty batch answers at
+/// once, and the cut would find it finished).
+fn after_batch_ranges(n4: usize, n6: usize) -> (std::ops::Range<usize>, std::ops::Range<usize>) {
+    (n4..n4 + (n4 / 4).max(1), n6..n6 + (n6 / 4).max(1))
+}
+
 /// The cut must have found the daemon holding the whole batch.
 fn cut_after_batch(phase: &str, cut: Cut, announce: bool) -> Result<(), String> {
     if cut.whole(announce) {
@@ -1404,9 +1413,63 @@ fn cut_after_batch(phase: &str, cut: Cut, announce: bool) -> Result<(), String> 
     }
 }
 
+/// The scenarios `--scenario` names, in order: `all` is every one the
+/// router can run; naming one it cannot is an error.
+///
+/// # Errors
+///
+/// An unknown name, or one the router cannot run.
+pub fn select(names: &[String], router: super::router::Kind) -> Result<Vec<Scenario>, String> {
+    let mut out = Vec::new();
+    for n in names {
+        if n == "all" {
+            out.extend(Scenario::ALL.into_iter().filter(|s| s.runs_on(router)));
+        } else {
+            let s = Scenario::from_str(n, true).map_err(|e| format!("--scenario {n}: {e}"))?;
+            if !s.runs_on(router) {
+                return Err(format!("--scenario {n}: not with --router {router:?}"));
+            }
+            out.push(s);
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every scenario runs at both routers: the partitions cut BGP alone at
+    /// `XRd` (`link_qdisc`), the whole link at FRR. In the library so that
+    /// the normal test run has it (the binary target is not tested).
+    #[test]
+    fn all_is_every_scenario_at_both_routers() {
+        use super::super::router::Kind;
+        let all = ["all".to_owned()];
+        let frr = select(&all, Kind::Frr).unwrap();
+        let xrd = select(&all, Kind::Xrd).unwrap();
+        assert_eq!(frr.len(), Scenario::ALL.len());
+        assert_eq!(xrd, frr);
+        assert!(xrd.iter().any(|s| s.partition()));
+        assert!(select(&["partition-short".to_owned()], Kind::Xrd).is_ok());
+        assert!(select(&["partition-long".to_owned()], Kind::Frr).is_ok());
+        assert!(select(&["nonsense".to_owned()], Kind::Frr).is_err());
+    }
+
+    /// Codex review of #603: with tables of fewer than four routes a
+    /// quarter is none, and the after-batch cuts had an empty batch.
+    #[test]
+    fn after_batch_cuts_have_new_prefixes_in_both_families() {
+        for (n4, n6) in [(1, 1), (3, 200), (20_000, 5_000), (100, 200)] {
+            let (x4, x6) = after_batch_ranges(n4, n6);
+            assert_eq!((x4.start, x6.start), (n4, n6));
+            assert!(!x4.is_empty() && !x6.is_empty(), "{n4}/{n6}");
+        }
+        assert_eq!(
+            after_batch_ranges(20_000, 5_000),
+            (20_000..25_000, 5_000..6_250)
+        );
+    }
 
     #[test]
     fn the_hold_time_is_read_from_xr() {

@@ -260,26 +260,6 @@ fn judge_opts(
 
 /// The scenarios `names` asks for against `router`. `all` leaves out those
 /// the router cannot run (`Scenario::runs_on`); naming one is an error.
-fn scenarios(
-    names: &[String],
-    router: ironbgp_lab::judge::router::Kind,
-) -> Result<Vec<ironbgp_lab::judge::scenarios::Scenario>, String> {
-    use ironbgp_lab::judge::scenarios::Scenario;
-    let mut out = Vec::new();
-    for n in names {
-        if n == "all" {
-            out.extend(Scenario::ALL.into_iter().filter(|s| s.runs_on(router)));
-        } else {
-            let s = Scenario::from_str(n, true).map_err(|e| format!("--scenario {n}: {e}"))?;
-            if !s.runs_on(router) {
-                return Err(format!("--scenario {n}: not with --router {router:?}"));
-            }
-            out.push(s);
-        }
-    }
-    Ok(out)
-}
-
 async fn judge(a: &JudgeArgs, names: &[String], mutant: Option<&str>) -> ExitCode {
     let run = async {
         let mutant = mutant
@@ -287,7 +267,7 @@ async fn judge(a: &JudgeArgs, names: &[String], mutant: Option<&str>) -> ExitCod
             .transpose()?;
         let mut table = Vec::new();
         let mut ok = true;
-        for s in scenarios(names, a.router)? {
+        for s in ironbgp_lab::judge::scenarios::select(names, a.router)? {
             let opts = judge_opts(a, s, mutant)?;
             let tag = format!("-{}", &s.name()[..s.name().len().min(12)]);
             let (report, dir) = ironbgp_lab::judge::run::one(&opts, &tag).await?;
@@ -324,7 +304,7 @@ async fn judge_controls(a: &JudgeArgs, mutant_image: &str, scenario: &str) -> Ex
     use ironbgp_lab::judge::driver::Mutant;
     use ironbgp_lab::judge::scenarios::Scenario;
     let run = async {
-        let s = scenarios(&[scenario.to_owned()], a.router)?;
+        let s = ironbgp_lab::judge::scenarios::select(&[scenario.to_owned()], a.router)?;
         let [s] = s[..] else {
             return Err("--scenario: one".to_owned());
         };
@@ -1118,25 +1098,4 @@ async fn rejudge(dir: &Path, work: &Path) -> Result<bool, String> {
         println!("note: {n}");
     }
     Ok(same)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::scenarios;
-    use ironbgp_lab::judge::router::Kind;
-
-    /// Every scenario runs at both routers: the partitions cut BGP alone at
-    /// `XRd` (`scenarios::link_qdisc`), the whole link at FRR.
-    #[test]
-    fn all_is_every_scenario_at_both_routers() {
-        let all = ["all".to_owned()];
-        let frr = scenarios(&all, Kind::Frr).unwrap();
-        let xrd = scenarios(&all, Kind::Xrd).unwrap();
-        assert_eq!(frr.len(), 20);
-        assert_eq!(xrd, frr);
-        assert!(xrd.iter().any(|s| s.partition()));
-        assert!(scenarios(&["partition-short".to_owned()], Kind::Xrd).is_ok());
-        assert!(scenarios(&["partition-long".to_owned()], Kind::Frr).is_ok());
-        assert!(scenarios(&["cuts".to_owned()], Kind::Xrd).is_ok());
-    }
 }
