@@ -125,7 +125,8 @@ and community. Their exact form and behaviour on the target router is **unverifi
 | `graceful_restart_time` (`[daemon]`) | The Restart Time this speaker advertises. At the router it is a **reconnection deadline**, not a cap on retention: "If the session does not get re-established within the "Restart Time" that the peer advertised previously, the Receiving Speaker MUST delete all the stale routes" ([RFC 4724] §4.2). Above 0, `ironbgpd` also sets the [RFC 8538] "N" bit (*source*, [`PERSISTENCE.md`](crates/ironbgpd/PERSISTENCE.md#what-it-costs)) | `0`: no family listed, so peers withdraw our routes at once on session loss. The README suggests 120–300 for blackhole use | How long may blocks be held stale at the router while this speaker is away? Does the router accept the value? |
 | The router's own stale timer | What bounds the router's retention of **our** routes overall, before and after reconnection: [RFC 8538] §4.1 makes it mandatory, "A suggested default value for the stale timer is 180 seconds". It is configured on the router, not here | the router's | Its value for this session (section 6) |
 | `stale_route_time` (`[[peers]]`) | `ironbgpd`'s own RFC 8538 §4.1 stale timer, for routes **it learned from that peer**. It does not affect how long the router keeps our routes ([README](crates/ironbgpd/README.md#the-stale-timer-rfc-8538-41)) | `180`; `AddPeer` peers always get the default | Does the null-routing peer send routes to this speaker at all? If not, it has no effect |
-| `restarting` | Sets the Restart State bit after a restart; does not affect the Forwarding State bit | `false` | Leave `false` unless the router needs it |
+| `restarting` | Forces the Restart State (R) bit on every start, a first start included, which [RFC 4724] §4.2 forbids. Not needed: the daemon sets R on the first OPEN to each peer after any restart, clean or crash, from its restart marker, and clears it on a first start ([RFC 4724] §4.1, #531). Only for a host whose state cannot survive a restart. Does not affect the Forwarding State bit | `false` | Leave `false` |
+| `restart_marker` | Where the restart marker is kept. **Required whenever `graceful_restart_time > 0`**: a configuration without it is refused at startup and by `ironbgpd check`, which also warns if the directory is missing or not writable (by the user running the check). The first start creates it (flushed, with its directory) before any session; nothing removes it; every later start finds it and sets R. **It must be on persistent storage** the daemon's user can write: not `/run` or another `tmpfs`, and not a container layer replaced at each restart. If it cannot be read, created or flushed, the start goes on with R clear (a fallback, not a claim of a first start), logs a WARN, and reports `restart_detection_unavailable` (see "Where the restart marker goes" in section 5) (ADR-027's amendment; *test* `crates/ironbgpd/tests/restart_marker.rs`) | none (required with GR) | `/var/lib/ironbgpd/restart-marker`, on persistent storage, writable by the daemon's user |
 | `forwarding_state_after_restart` | Sets the Forwarding State bit in the first OPEN after a **planned** restart (SIGTERM with `shutdown_mode = "retain"`), so a router that follows [RFC 4724] §4.2 keeps the retained blocks until End-of-RIB instead of flushing them as the session returns. Refused unless `graceful_restart_time > 0`, `replay_timeout` is above 0 and below the advertised Restart Time, `fib_install = false` and `shutdown_mode = "retain"`. A crash still clears the bit. The record's directory must be writable by the daemon's user: see `planned_restart_record` and "Where the record goes" in section 5 (ADR-027; *test* `crates/ironbgpd/tests/forwarding_state_after_restart.rs`; BIRD e2e `forwarding_state_bird`) | `false` | Is the router a Graceful Restart helper that reads the bit and flushes when it is clear? Do the advertised next hops forward without the speaker host? See the restart budget in section 5 and the questions in section 6 |
 | `forwarding_state_after_crash` | Sets the Forwarding State bit in the first OPEN after **any** restart, a crash included, when the start read the originated-route store (`originated_route_store`, default `<config>.originated`) back intact. Each origination is flushed to the store before it is applied, each withdrawal after; nothing in it is advertised, the controller still replays, and End-of-RIB still waits for `CompleteReplay`. Same conditions as above. Alert on `originated_store_corrupt`, `originated_store_unusable`, `originated_store_failed` (each means a start with F = 0) (ADR-073; *test* `crates/ironbgpd/tests/forwarding_state_after_crash.rs`; lab `xrd-restart` `sigkill-retain`) | `false` | What is the router's stale timer (RFC 8538 §4.1)? Without `CompleteReplay` it alone bounds a block withdrawn while the daemon was down. Does the store's disk have room for about twice the table? `"replay"` (ADR-073's amendment, #569) claims the same by configuration, with no store, when `CompleteReplay` comes before any session (F = 0 if the replay timeout releases the hold); not for the pilot until the XRd restart scenario has run it |
 
@@ -255,6 +256,7 @@ local_as              = 64512
 bgp_id                = "198.51.100.10"
 hold_time             = 90
 graceful_restart_time = 120     # reconnection deadline at the router (RFC 4724 §4.2)
+restart_marker        = "/var/lib/ironbgpd/restart-marker"  # required with GR (section 5)
 replay_timeout        = 30      # well below graceful_restart_time minus expected downtime
 fib_install           = false   # only if the host forwards nothing (section 2)
 health_port           = 9180
@@ -510,6 +512,26 @@ End-of-RIB replace the stale routes, or until the router's stale timer, if it ha
 leaves it untouched and clears F at every start until it is replaced with a plain path.
 `planned_restart_record_not_durable` means a removal could not be flushed, so that start cleared F.
 Check the filesystem.
+
+**Where the restart marker goes.** `restart_marker` is required whenever
+`graceful_restart_time > 0`: without it the configuration is refused, at startup and by
+`ironbgpd check`. It has no default. The first start writes the marker and later starts read it,
+so it needs a directory the daemon's user can write, on storage that survives a restart and a
+reboot: set `restart_marker = "/var/lib/ironbgpd/restart-marker"` and create
+`/var/lib/ironbgpd` owned by the service user (systemd `StateDirectory=ironbgpd` does this).
+`ironbgpd check` warns if the directory is missing or not writable, as seen by the user running
+the check, which may not be the service user. The daemon never removes the marker; removing it by
+hand makes the next start a first start (R clear). Check after the first start:
+
+- the startup log shows `restart marker read before any session` with `detection=FirstStart`
+  (later starts: `Restarted`), and no `restart detection is unavailable` WARN;
+- `ironbgpd_gr_restart_detection{state="unavailable"}` is 0, and `/readyz` does not list
+  `restart_detection_unavailable`.
+
+With detection unavailable, every start sends R = 0, so a restart breaks [RFC 4724] §4.1's MUST
+until it is fixed. R changes the router's restart coordination (whether it waits for our
+End-of-RIB before sending us its routes), not our routes or the F bit; for this origination-only
+speaker the expected impact is small, but not none.
 
 `ironbgpd check` refuses `forwarding_state_after_restart` with `replay_timeout` not below the
 advertised Restart Time; it cannot know the rest. A longer Restart Time or stale timer widens the

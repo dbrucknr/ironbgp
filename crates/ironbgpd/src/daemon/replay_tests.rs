@@ -112,6 +112,8 @@ fn daemon_config(replay_timeout: u16, peers: &[&str]) -> config::Config {
         planned_restart_record: None,
         previous_stop: Default::default(),
         originated_store: Default::default(),
+        restart_marker: None,
+        restart_detection: Default::default(),
     }
 }
 
@@ -146,11 +148,10 @@ impl Daemon {
                 local_bgp_id: "10.0.0.1".parse().unwrap(),
                 hold_time: 90,
                 graceful_restart_time: 0,
-                configured_restarting: false,
+                first_open_restart: crate::daemon::gr_local::RestartState::NotRestarted,
                 first_open_forwarding: crate::daemon::gr_local::ForwardingState::NotPreserved
                     .into(),
                 confederation_id: None,
-                startup_instant: std::time::Instant::now(),
                 md5_enforcement: cfg.daemon.tcp_md5_enforcement.into(),
             },
             None,

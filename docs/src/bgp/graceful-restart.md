@@ -121,7 +121,7 @@ the bits in
 | Restart Time | `[daemon] graceful_restart_time`, clamped to 4095. **0 (the default) lists no family**: peers keep nothing of ours, and ironbgpd still sends End-of-RIB. |
 | Families | IPv4 and IPv6 unicast when `graceful_restart_time > 0`; none otherwise |
 | N | set whenever `graceful_restart_time > 0` |
-| R | set only with `restarting = true`, for `graceful_restart_time` seconds after startup, and only toward a peer this process has not yet had a session with |
+| R | set on the first OPEN to each peer when this start counts as a restart: it found the restart marker an earlier start left (`restart_marker`; after a clean stop or a crash alike, however the replay hold ends), or `restarting = true` forces it (`fn first_open_restart`, #531). Clear on a first start, and as a fallback when the marker cannot be read or created (`restart_detection_unavailable`). Clear once this process has had an Established session with the peer. Decided apart from F |
 | F | the same for both families. **0** on the first OPEN to each peer after a start, unless an opt-in setting has its evidence (below). **1** on every OPEN to a peer this process has already had an Established session with (it kept running, so nothing was lost; RFC 8538 §4 asks for F = 1 once re-established). |
 
 **When the first OPEN after a start has F = 1** (`fn first_open_forwarding`).
@@ -220,7 +220,8 @@ restarts (`crates/ironbgpd/src/daemon/gr.rs` and `gr_rules.rs`):
 | Setting | Section | Default | Effect |
 |---|---|---|---|
 | `graceful_restart_time` | `[daemon]` | 0 | the Restart Time we advertise; 0 lists no family |
-| `restarting` | `[daemon]` | false | the R bit, for that many seconds after startup |
+| `restarting` | `[daemon]` | false | force the R bit on every start, a first start included; only where the restart marker cannot be kept |
+| `restart_marker` | `[daemon]` | none; required when `graceful_restart_time > 0` | the marker that tells a restart from a first start, for the R bit; must be on persistent storage |
 | `selection_deferral_time` | `[daemon]` | 0 | how long to wait for peers' End-of-RIB before selecting, installing and advertising |
 | `shutdown_mode` | `[daemon]` | `withdraw` | what a stop sends, above |
 | `replay_timeout` | `[daemon]` | 0 | hold sessions until `CompleteReplay` or this many seconds; End-of-RIB waits for `CompleteReplay` |
@@ -382,7 +383,10 @@ ironbgpd as the restarting speaker:
 
 - The F and R bits on the first OPEN and on a reconnection:
   `crates/ironbgpd/src/daemon/gr_f_bit_tests.rs`; every combination of the
-  two opt-in settings and their evidence: `gr_local.rs`.
+  two opt-in settings and their evidence for F, and the restart marker for R:
+  `gr_local.rs`, `restart_marker.rs`; against the real binary (first start,
+  clean restart, SIGKILL, a reconnection, failed starts, an unusable marker):
+  [`tests/restart_marker.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/tests/restart_marker.rs).
 - After a planned stop, against the real binary:
   [`tests/forwarding_state_after_restart.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/tests/forwarding_state_after_restart.rs)
   (`after_a_planned_restart_the_first_open_claims_preserved_forwarding`,
@@ -396,7 +400,8 @@ ironbgpd as the restarting speaker:
   [`tests/forwarding_state_after_crash_replay.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/tests/forwarding_state_after_crash_replay.rs)
   (`after_a_crash_complete_replay_before_the_sessions_claims_preserved_forwarding`,
   `a_release_by_the_timeout_clears_f_and_end_of_rib_waits_for_complete_replay`,
-  `a_controller_gone_mid_replay_gets_no_end_of_rib_until_one_completes`).
+  `a_controller_gone_mid_replay_gets_no_end_of_rib_until_one_completes`,
+  `a_reconnect_within_the_process_is_not_a_restart`).
 - What each `shutdown_mode` sends:
   [`tests/shutdown.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/tests/shutdown.rs)
   (`withdraw_mode_sends_a_hard_reset_to_a_peer_that_exchanged_the_n_bit`,

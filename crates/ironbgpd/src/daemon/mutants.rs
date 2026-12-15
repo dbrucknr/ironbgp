@@ -97,6 +97,14 @@ pub(crate) enum Mutant {
     /// A `CompleteReplay` before the sessions sets the first-open F bit
     /// whatever `forwarding_state_after_crash` says.
     ClaimWithoutSetting,
+    /// The first-open R bit comes from `restarting` alone, as before #531: a
+    /// start that finds the restart marker leaves it clear.
+    RestartOnlyWhenConfigured,
+    /// A start whose restart detection is unavailable sets the first-open R
+    /// bit, as if the marker had been found.
+    RestartWhenDetectionUnavailable,
+    /// A first start (no restart marker) sets the first-open R bit.
+    RestartWithoutMarker,
 
     // daemon/mrai.rs
     /// A withdrawal inside the interval is held back like an announcement
@@ -115,6 +123,9 @@ pub(crate) enum Mutant {
     MraiReadsFirst,
 
     // daemon/origination.rs
+    /// A withdrawal of IPv4 originated routes, single or batch, does nothing:
+    /// the routes stay originated, selected and advertised.
+    Ipv4OriginatedWithdrawalIgnored,
     /// Originated routes are not interned (ADR-025): each keeps its own
     /// attribute set (counted-cost).
     OriginationNotInterned,
@@ -312,6 +323,9 @@ pub(crate) enum Mutant {
     /// UPDATE of its own, instead of replacing the route implicitly
     /// (counted-cost).
     AnnounceWithdrawsFirst,
+    /// No UPDATE carries a COMMUNITIES attribute (RFC 1997), in either
+    /// family: a BLACKHOLE route (RFC 7999) reaches the peer untagged.
+    CommunitiesNotSent,
     /// The RFC 9234 §5 egress check out of a confederation ignores the
     /// Member-AS Numbers of the configured member peers, as before #527: it
     /// knows only ours and those in the route's path.
@@ -335,10 +349,23 @@ pub(crate) enum Mutant {
     /// already holds, unchanged, is sent again (#440's shape; counted-cost).
     UnchangedResent,
 
+    // restart_marker.rs
+    /// A new restart marker's directory is not flushed, so a failure to
+    /// flush it goes unreported.
+    MarkerDirectoryNotFlushed,
+
     // validation/daemon.rs
     /// Validation lets `forwarding_state_after_crash` through without
     /// `replay_timeout > 0`.
     ReplayTimeoutUnchecked,
+    /// Validation lets `graceful_restart_time > 0` through without
+    /// `restart_marker`.
+    RestartMarkerNotRequired,
+
+    // validation/host.rs
+    /// The restart marker is not compared with the other files the daemon
+    /// uses, so a marker shared with one of them is accepted.
+    MarkerCollisionUnchecked,
 }
 
 thread_local! {

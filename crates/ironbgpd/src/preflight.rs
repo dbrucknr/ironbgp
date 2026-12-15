@@ -133,6 +133,8 @@ pub(crate) fn prepare(path: &Path, host: &dyn Host) -> Result<Prepared, Refused>
             .clone()
             .unwrap_or_else(|| crate::planned_restart::beside_config(path)),
     );
+    // No default (#531): validation requires it with Graceful Restart on.
+    cfg.restart_marker.clone_from(&cfg.daemon.restart_marker);
     cfg.originated_store.path = Some(
         cfg.daemon
             .originated_route_store
@@ -162,6 +164,8 @@ pub(crate) fn prepare(path: &Path, host: &dyn Host) -> Result<Prepared, Refused>
                 .as_deref()
                 .map(Replaced::planned_restart_record),
             forwarding_state_after_restart: cfg.daemon.forwarding_state_after_restart,
+            restart_marker: cfg.restart_marker.as_deref(),
+            originated_store: cfg.originated_store.path.as_deref(),
         },
         host,
         &mut report,

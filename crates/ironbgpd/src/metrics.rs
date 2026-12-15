@@ -14,6 +14,7 @@
 //     ironbgpd_bgp_fib_routes_uninstalled{afi}                   — selected routes the kernel does not hold
 //     ironbgpd_bgp_fib_routes_blocked{afi}                       — of those, ones another source's route stands in the way of
 //     ironbgpd_bgp_fib_journal_failing                           — 1 while the route journal cannot be written
+//     ironbgpd_gr_restart_detection{state}                       — 1 for whether the restart marker told a restart from a first start (#531)
 //     ironbgpd_sessions_held                                     — 1 while BGP sessions are held for the controller's replay
 //                                                                      (no series when `replay_timeout` is off)
 //     ironbgpd_replay_incomplete                                 — 1 from the start of the hold until `CompleteReplay`: while
@@ -145,6 +146,9 @@
 //                                                                      by the close deadline (ADR-058)
 //     ironbgp_session_automatic_restarts_stopped_total{peer}     — sessions left down by the RFC 4486 §4 bound on automatic
 //                                                                      restarts (ADR-023)
+//     ironbgp_session_gr_collision_override_total{peer}          — Established sessions replaced by a new connection from
+//                                                                      the same peer, under RFC 4724 §5's Graceful Restart
+//                                                                      override (#531). No series until one is
 //
 // Cardinality note: series are keyed by peer IP and are never removed, only
 // zeroed, when a peer is deconfigured (RemovePeer). For a static peer set
@@ -317,6 +321,20 @@ pub fn register_peer(peer: IpAddr) {
 /// (`[daemon] replay_timeout`). No series when that is off.
 pub fn set_sessions_held(held: bool) {
     metrics::gauge!("ironbgpd_sessions_held").set(if held { 1.0_f64 } else { 0.0 });
+}
+
+/// Whether this start could tell a restart from a first start, from its
+/// restart marker (#531). Set once, before any session: `available` is 1 and
+/// `unavailable` 0, or the other way round. Unavailable, the Restart State
+/// bit is clear as a fallback.
+pub fn set_restart_detection(available: bool) {
+    let [on, off] = if available {
+        [1.0_f64, 0.0]
+    } else {
+        [0.0, 1.0]
+    };
+    metrics::gauge!("ironbgpd_gr_restart_detection", "state" => "available").set(on);
+    metrics::gauge!("ironbgpd_gr_restart_detection", "state" => "unavailable").set(off);
 }
 
 /// Whether the daemon is waiting for `CompleteReplay`, and for how long

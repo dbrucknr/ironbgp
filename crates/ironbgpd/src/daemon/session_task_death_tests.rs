@@ -387,9 +387,8 @@ impl Daemon {
                 local_bgp_id: LOCAL_ID,
                 hold_time: 90,
                 graceful_restart_time,
-                configured_restarting: false,
+                first_open_restart: crate::daemon::gr_local::RestartState::NotRestarted,
                 confederation_id: None,
-                startup_instant: std::time::Instant::now(),
                 md5_enforcement: transport::tcp_md5::Md5Enforcement::Required,
                 first_open_forwarding: crate::daemon::gr_local::ForwardingState::NotPreserved
                     .into(),
@@ -800,9 +799,8 @@ fn replacement_spawn_config() -> SpawnConfig {
         local_bgp_id: LOCAL_ID,
         hold_time: 90,
         graceful_restart_time: 0,
-        configured_restarting: false,
+        first_open_restart: crate::daemon::gr_local::RestartState::NotRestarted,
         confederation_id: None,
-        startup_instant: std::time::Instant::now(),
         md5_enforcement: transport::tcp_md5::Md5Enforcement::Required,
         first_open_forwarding: crate::daemon::gr_local::ForwardingState::NotPreserved.into(),
     }
