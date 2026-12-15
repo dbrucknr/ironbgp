@@ -145,6 +145,9 @@
 //                                                                      by the close deadline (ADR-058)
 //     ironbgp_session_automatic_restarts_stopped_total{peer}     — sessions left down by the RFC 4486 §4 bound on automatic
 //                                                                      restarts (ADR-023)
+//     ironbgp_session_gr_collision_override_total{peer}          — Established sessions replaced by a new connection from
+//                                                                      the same peer, under RFC 4724 §5's Graceful Restart
+//                                                                      override (#531). No series until one is
 //
 // Cardinality note: series are keyed by peer IP and are never removed, only
 // zeroed, when a peer is deconfigured (RemovePeer). For a static peer set

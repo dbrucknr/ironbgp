@@ -22,6 +22,10 @@ pub(crate) enum Mutant {
     /// A validated candidate is adopted in Idle even when no automatic
     /// restart is pending, starting a session that was to stay down.
     HeldDownSessionRevived,
+    /// The RFC 4724 §5 Established-state collision override applies to a peer
+    /// whose OPEN carried any Graceful Restart capability, as before #531:
+    /// one with no family, or whose last instance lists none, included.
+    CollisionOverrideOnAnyGracefulRestart,
 }
 
 #[cfg(test)]
