@@ -511,7 +511,34 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
                 .filter(|(o, (b, _))| sessions.contains(o) && *b > *start)
                 .map(|(_, (b, _))| *b)
                 .reduce(f64::min);
-            let at = inp.capture.closes.get(s).copied().or(next).unwrap_or(*end);
+            // RFC 4271 §4.2: the Hold Time in use is "the smaller of its
+            // configured Hold Time and the Hold Time received in the OPEN",
+            // and §6.5: when it expires the session ends. The router last
+            // heard the speaker on this connection at its last captured
+            // message, so its session ended a hold time after that at the
+            // latest, though a cut link can keep the FIN or RST out of the
+            // capture until long after (seen at XRd, where the cut drops
+            // BGP only and XR's RST came after the restore).
+            let held = match (
+                inp.capture.hold_times.get(&(*s, true)),
+                inp.capture.hold_times.get(&(*s, false)),
+            ) {
+                // A Hold Time is two octets (RFC 4271 §4.2): exact in f64.
+                (Some(a), Some(b)) if (*a).min(*b) > 0 => inp
+                    .capture
+                    .msgs
+                    .iter()
+                    .filter(|m| m.stream == *s && m.from_speaker)
+                    .map(|m| m.t)
+                    .reduce(f64::max)
+                    .map(|last| last + f64::from(u16::try_from((*a).min(*b)).unwrap_or(u16::MAX))),
+                _ => None,
+            };
+            let at = [inp.capture.closes.get(s).copied(), next, held]
+                .into_iter()
+                .flatten()
+                .reduce(f64::min)
+                .unwrap_or(*end);
             (*s, at)
         })
         .collect();
@@ -1607,6 +1634,76 @@ mod tests {
         c.send(30.1, 1, "198.18.0.1/32", Some(&a(1)));
         let f = c.run(2);
         assert!(!f["judge.wire.set.ipv6"].pass);
+    }
+
+    /// RFC 4271 §4.2 and §6.5: a session whose close the capture misses
+    /// (the cut link dropped it) ended at the latest a negotiated hold time
+    /// after the router last heard the speaker on it, so a withdrawal asked
+    /// for after that needs no UPDATE. Without the hold times the next
+    /// session's start stands in, as before.
+    #[test]
+    fn a_session_ends_a_hold_time_after_the_router_last_heard_it() {
+        let case = |holds: bool| {
+            let mut c = good();
+            if holds {
+                c.closes.clear();
+            }
+            c.ask(
+                30.0,
+                What::Withdraw {
+                    prefix: n("198.18.0.1/32"),
+                },
+            );
+            // No close captured; the next session starts at 60.
+            c.msgs.push(Msg {
+                t: 60.0,
+                stream: 1,
+                from_speaker: true,
+                kind: Kind::Open(None),
+            });
+            c.send(60.1, 1, "2001:db8:1::/48", Some(&a(2)));
+            c.rib.get_mut(&Family::Ipv4).unwrap().routes.clear();
+            c
+        };
+        let run = |c: &Case, hold: Option<u64>| {
+            let expected = Expected::fold(&c.ledger);
+            let mut msgs = c.msgs.clone();
+            msgs.sort_by(|a, b| a.t.total_cmp(&b.t));
+            let mut cap = Capture {
+                msgs,
+                closes: c.closes.clone(),
+                ..Capture::default()
+            };
+            if let Some(h) = hold {
+                cap.hold_times.insert((0, true), 90);
+                cap.hold_times.insert((0, false), h);
+            }
+            let filtered = BTreeMap::new();
+            judge(&Inputs {
+                expected: &expected,
+                capture: &cap,
+                rib: &c.rib,
+                filtered: &filtered,
+                latency_limit: 10.0,
+                withdraw_limit: 5.0,
+                expect_sessions: 2,
+                refusal: false,
+                partition: false,
+                gr: None,
+            })
+            .into_iter()
+            .map(|c| (c.id.clone(), c))
+            .collect::<BTreeMap<_, _>>()
+        };
+        let c = case(true);
+        // Last speaker message at 20.1, hold min(90, 9) = 9: ended by 29.1,
+        // before the withdrawal at 30.
+        let r = run(&c, Some(9));
+        assert_eq!(failed(&r), Vec::<&str>::new(), "{r:#?}");
+        // A hold of 90 ends it at 110.1, after the next session's start
+        // (60): that stands in, 30 s late.
+        assert_eq!(failed(&run(&c, Some(180))), vec!["judge.latency.ipv4"]);
+        assert_eq!(failed(&run(&c, None)), vec!["judge.latency.ipv4"]);
     }
 
     /// A withdrawal the speaker never sends, then a session reset: the new

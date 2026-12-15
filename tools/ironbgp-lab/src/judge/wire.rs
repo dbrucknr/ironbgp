@@ -112,6 +112,8 @@ pub struct Capture {
     /// Frames whose messages were framed by `delivered` and decoded again
     /// (`replace_frames`), because tshark read fewer bytes in them.
     pub recovered: Vec<u64>,
+    /// The Hold Time of each side's OPEN, per (stream, from the speaker).
+    pub hold_times: BTreeMap<(u64, bool), u64>,
 }
 
 /// A message tshark did not decode because it is longer than 4,096 octets.
@@ -996,6 +998,9 @@ fn update_or_end_of_rib(m: &Value) -> Result<Kind, String> {
 /// RFC 4724 §3 sends one; which of several a receiver uses is not the
 /// judge's to guess.
 fn open(m: &Value, stream: u64, from_speaker: bool, cap: &mut Capture) -> Result<Kind, String> {
+    if let Some(h) = num(m, "bgp.open.holdtime") {
+        cap.hold_times.insert((stream, from_speaker), h);
+    }
     let mut caps = Vec::new();
     find_with(m, "bgp.cap.type", &mut caps);
     if caps.iter().any(|c| num(c, "bgp.cap.type") == Some(6)) {
@@ -2117,5 +2122,20 @@ mod tests {
             update_or_end_of_rib(&mp("1", "4")),
             Ok(Kind::Update { withdrawn, announced }) if withdrawn.is_empty() && announced.is_empty()
         ));
+    }
+
+    /// RFC 4271 §4.2: the OPEN's Hold Time, as tshark 4.6 names it
+    /// (`bgp.open.holdtime`, as captured at XRd, 2026-12-15).
+    #[test]
+    fn the_open_hold_time_is_kept_per_side() {
+        let m: Value = serde_json::from_str(
+            r#"{"bgp.type": "1", "bgp.open.version": "4", "bgp.open.myas": "64496",
+                "bgp.open.holdtime": "90", "bgp.open.identifier": "198.51.100.2"}"#,
+        )
+        .unwrap();
+        let mut cap = Capture::default();
+        assert!(matches!(open(&m, 3, true, &mut cap), Ok(Kind::Open(None))));
+        assert_eq!(cap.hold_times.get(&(3, true)), Some(&90));
+        assert_eq!(cap.hold_times.get(&(3, false)), None);
     }
 }
