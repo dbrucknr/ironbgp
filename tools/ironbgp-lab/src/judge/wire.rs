@@ -349,8 +349,15 @@ pub fn delivered(segs: &[Segment]) -> Result<Vec<Framed>, String> {
         if a == 0 {
             return Err(format!("frame {}: sequence 0 carries data", g.frame));
         }
-        // Bytes seen before must match.
-        for (&x, &y) in filled.range(..b) {
+        // Bytes seen before must match. `filled` holds disjoint, coalesced
+        // ranges, so only those that overlap or touch [a, b) are visited.
+        let touching: Vec<(u64, u64)> = filled
+            .range(..=b)
+            .rev()
+            .take_while(|(_, y)| **y >= a)
+            .map(|(x, y)| (*x, *y))
+            .collect();
+        for &(x, y) in &touching {
             let (lo, hi) = (x.max(a), y.min(b));
             if lo < hi {
                 let old = &buf
@@ -367,7 +374,13 @@ pub fn delivered(segs: &[Segment]) -> Result<Vec<Framed>, String> {
         }
         let start = usize::try_from(a - 1).map_err(|e| e.to_string())?;
         buf[start..start + g.data.len()].copy_from_slice(&g.data);
-        filled.insert(a, filled.get(&a).copied().unwrap_or(0).max(b));
+        let (mut lo, mut hi) = (a, b);
+        for (x, y) in touching {
+            filled.remove(&x);
+            lo = lo.min(x);
+            hi = hi.max(y);
+        }
+        filled.insert(lo, hi);
         let e = have.entry(a).or_insert(b);
         *e = (*e).max(b);
         let before = upto;
@@ -1279,6 +1292,33 @@ mod tests {
                 .unwrap_err()
                 .contains("no BGP message")
         );
+    }
+
+    /// A resend that spans two earlier segments is checked against both,
+    /// once they have been merged into one range; and a long in-order
+    /// stream is framed without comparing each segment with every earlier
+    /// one (100,000 segments: quadratic work would take minutes here).
+    #[test]
+    fn a_resend_across_segments_is_checked_and_long_streams_stay_linear() {
+        let all = [bgp(19, 4), bgp(19, 4)].concat();
+        let ok = [
+            seg(1, 1, &all[0..10]),
+            seg(2, 11, &all[10..20]),
+            seg(3, 5, &all[4..15]),
+            seg(4, 21, &all[20..]),
+        ];
+        assert_eq!(delivered(&ok).unwrap().len(), 2);
+        let mut bad = ok.to_vec();
+        bad[2].data[8] ^= 1; // sequence 13, first sent in frame 2
+        assert!(delivered(&bad).unwrap_err().contains("differ"));
+        let long: Vec<u8> = (0..20_000).flat_map(|_| bgp(50, 2)).collect();
+        let segs: Vec<Segment> = long
+            .chunks(10)
+            .enumerate()
+            .map(|(i, c)| seg(i as u64 + 1, (i * 10) as u64 + 1, c))
+            .collect();
+        assert_eq!(segs.len(), 100_000);
+        assert_eq!(delivered(&segs).unwrap().len(), 20_000);
     }
 
     /// Random messages cut into random segments, some sent twice, in a
