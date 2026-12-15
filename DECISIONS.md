@@ -1243,6 +1243,51 @@ End-of-RIB on the wire, re-dumps to a receiver that already held the table.
 - jemalloc background threads. They did not shorten holds in a 3M run, and more pump
   holds went over 4 ms.
 
+
+### Amendment (2026-12-14): the Adj-RIB-Out knows what the peer holds
+
+**Context.** The Adj-RIB-Out is what the peer is to hold. A prefix's UPDATE is built from it
+when the UPDATE is sent, so a change made while the prefix waits replaces the one before it.
+But the table did not know what the peer holds. Suppose the peer holds route A, route B is
+decided but still pending (MRAI let it go and the session's queue was full), and the best
+route then changes back to A. The verdict compared A with the pending B and found a change,
+and the pump sent A again. The system model test (#578) found this. RFC 4271 §9.2: "A BGP
+speaker SHOULD NOT advertise a given feasible BGP route from its Adj-RIB-Out if it would
+produce an UPDATE message containing the same BGP route as was previously advertised."
+In the same way, a withdrawal was sent for a prefix whose announcement was withdrawn before
+it went (`Entry::was_advertised` is `true` when unknown). That is harmless at the peer
+(§3.1), but it is an UPDATE for nothing.
+
+**Decision.**
+- Each stored route records whether the peer has been sent it. The flag fits in padding, so
+  it costs no memory. The pump sets it when the session's queue accepts the UPDATE
+  (`AdjRibOut::sent`).
+- When a sent route is replaced or withdrawn, the table keeps it aside (its attribute set,
+  `Aside`) until the change is sent. A change back to it is `InsertOutcome::Held`: the
+  stored route is again the one the peer holds, `apply_verdict` reports no change, and the
+  pending entry owes nothing.
+- The pump builds what `AdjRibOut::owed` says:
+  - the stored route, if the peer has not been sent it;
+  - else a withdrawal, if the peer holds a route;
+  - else nothing.
+  The export readback reads the same answer.
+- A ROUTE-REFRESH re-sends what the peer holds (RFC 2918 §4), so the walk marks such routes
+  owed again (`AdjRibOut::resend`). A change back during a refresh does not cancel it.
+
+The order of ADR-022 and ADR-068 is unchanged. A prefix still has one pending entry, built
+when it is sent. An entry that owes nothing leaves its set the way one never held does.
+
+**Cost.**
+- Per changed verdict: one more comparison (`advertises_same`, skipped when the attribute
+  set is the same allocation). When the peer held the replaced route, one insert into the
+  map of routes kept aside.
+- Per prefix accepted by the session: one lookup in the table, to set the flag, plus a
+  removal from the map if it is not empty.
+- Memory: a key and a pointer to a shared attribute set per prefix changed and not yet
+  sent. A set kept aside stays allocated until then.
+
+Measuring the cost is left to a quiet benchmark window.
+
 ---
 
 ## ADR-024 — `RemovePeer` sends Cease / Peer De-configured, without the shutdown message
@@ -5679,6 +5724,9 @@ RFC 8212 changes §9.1.3 (above); none changes §3.2 or §9.2's resend and MRAI 
   seconds keep different sets. An `OriginateRoutes` batch is stamped once, with the time
   it is handled, so that one batch keeps one set however long it takes to parse (#571's
   flake: a 10,000-route batch parsed across a second boundary held two).
+- The routes of one received UPDATE are stamped with one `received_at`, read once when
+  the UPDATE is processed, so that "arrive in the same second" holds for all of them: built
+  one by one, an UPDATE decoded across a second boundary kept two sets in every Adj-RIB-Out.
 - `insert` hashes the set once and looks it up; `get` copies the set's fields. Both are
   constant time. Measured at 2.9M originated routes and one FRR peer (#506): steady RSS
   1,126 → 834 MiB, the Adj-RIB-Out 356 → 68 MiB in a heap profile, a second peer 380 →
@@ -6257,3 +6305,224 @@ existing non-validating outbound policies." RFC 8481 §5 (unchanged by RFC 9324)
   model of the outbound path and RFC 6811 §2); `tools/ironbgp-e2e/tests/rpki_egress.rs`
   (over a real session with the mock RTR server, with a control without the
   switch).
+
+---
+
+## ADR-091 — MinRouteAdvertisementInterval is a per-peer setting, released when the interval ends
+
+**Date:** 2026-12-14
+**Status:** Accepted. The default, at first left open, was decided by the owner on
+2026-12-14: none toward every peer (decision 3)
+
+### Context
+
+A changed route toward an eBGP peer could wait up to about 45 s (issue #512): the
+interval was a constant 30 s, and held routes were released by a timer that ticked
+every 15 s, so a hold that ended just after a tick waited for the next. There was no
+setting. The API-driven origination profile (`ROUTE_ORIGINATION_PROFILE.md`) has a
+provisional `block_latency` target of 5 s. The owner's direction for the issue:
+"follow the RFCs, or what other daemons do."
+
+**What the RFCs say** (fetched 2026-12-14):
+
+- RFC 4271 §9.2.1.1: "The parameter MinRouteAdvertisementIntervalTimer determines
+  the minimum amount of time that must elapse between an advertisement and/or
+  withdrawal of routes to a particular destination by a BGP speaker to a peer. This
+  rate limiting procedure applies on a per-destination basis, although the value of
+  MinRouteAdvertisementIntervalTimer is set on a per BGP peer basis." "Two UPDATE
+  messages [...] that advertise feasible routes and/or withdrawal of unfeasible
+  routes to some common set of destinations MUST be separated by at least
+  MinRouteAdvertisementIntervalTimer." "Any technique that ensures that the
+  interval [...] will be at least MinRouteAdvertisementIntervalTimer, and will also
+  ensure that a constant upper bound on the interval is acceptable." For internal
+  peers the interval "SHOULD be shorter", or the procedure "SHOULD NOT apply". "If
+  new routes are selected multiple times while awaiting the expiration of
+  MinRouteAdvertisementIntervalTimer, the last route selected SHALL be advertised at
+  the end of MinRouteAdvertisementIntervalTimer."
+- RFC 4271 §10: "The suggested default value for the
+  MinRouteAdvertisementIntervalTimer on EBGP connections is 30 seconds", "on IBGP
+  connections is 5 seconds". "An implementation of BGP MUST allow the HoldTimer to
+  be configurable on a per-peer basis, and MAY allow the other timers to be
+  configurable." Jitter "SHOULD be applied" (#206).
+- RFC 4271 §9.2.1.2 defines MinASOriginationIntervalTimer, "the minimum amount of
+  time that must elapse between successive advertisements of UPDATE messages that
+  report changes within the advertising BGP speaker's own autonomous systems"
+  (suggested 15 s, §10). The section states no requirement beyond the definition.
+- None of the twelve RFCs that update RFC 4271 (4724, 6286, 6608, 6793, 7606, 7607,
+  7705, 8212, 8654, 9072, 9687, 9774) mentions the timer or §9.2.1; each was
+  fetched and searched. RFC 8654 (Extended Message) does not touch it.
+- The only later IETF work found is the IDR working group's
+  draft-ietf-idr-mrai-dep-04, "Revisions to the BGP 'Minimum Route Advertisement
+  Interval'" (expired 2012-03-23, never published, so not normative): "The suggested
+  default values for the MinRouteAdvertisementIntervalTimer given in [RFC4271] are
+  deprecated. The appropriate choice of default values is left to the discretion of
+  implementors. Implementations SHOULD provide a means to allow operators to choose
+  values appropriate to their requirements, on a per-peer and per-AFI/SAFI basis.
+  Implementations MAY exempt withdrawals from the MRAI timer."
+- RFC 1771 §9.2.3.1, which RFC 4271 replaced, exempted withdrawals: "To avoid
+  long-lived black holes, the procedure does not apply to the explicit withdrawal of
+  unfeasible routes". RFC 4271 dropped that sentence.
+
+**What other daemons do** (primary sources, read 2026-12-14):
+
+| Daemon | eBGP default | iBGP default | Configurable | Source |
+|---|---|---|---|---|
+| FRR | 0 | 0 | per neighbor or peer group, `neighbor PEER advertisement-interval (0-600)` | `bgpd/bgpd.h` (`BGP_DEFAULT_EBGP_ROUTEADV 0`, `BGP_DEFAULT_IBGP_ROUTEADV 0`) and `doc/user/bgp.rst` ("the default advertisement interval being 0") at FRRouting/frr `6f7667d4`. eBGP went from 30 to 0 in commit `12179ba3` (2015-10-20, "Lower the default MRAI timer for EBGP peers to zero"), iBGP in `1670355a`. Since `e74b0ae4` (2026-01-20, "bgpd: fix MRAI in route withdraw") a configured interval applies to withdrawals too |
+| GoBGP | none applied | none applied | the field `timers.config.minimum-advertisement-interval` is accepted, in the config and the API, but nothing reads it | osrg/gobgp `cbdb2f36`: defined in `pkg/config/oc/bgp_configs.go` and `api/gobgp.pb.go`, copied in `pkg/server/grpc_server.go` (lines 1014, 1177); no other use in the tree, and `pkg/config/oc/default.go` sets no default |
+| BIRD | none | none | no | BIRD 3.4.1 (`55eefb61`) `doc/roadmap.md`: "BGP minimum route advertisement interval (MRAI) [...] This is not implemented in BIRD." Neither `doc/bird.sgml` nor `proto/bgp` (also on `master`, `6fe45197`, the 2.x line) has such an option or timer. BIRD 3 has table-wide `export settle time`, default 1 ms to 100 ms, which batches exports; it is not a per-destination interval |
+
+### Decision
+
+1. **A per-peer setting**, `advertisement_interval` (seconds), in `[[peers]]` and in
+   `AddPeer` (`optional uint32 advertisement_interval = 9`, with `GetFeatures`
+   `FEATURE_PEER_ADVERTISEMENT_INTERVAL` so a client never sends it to a daemon that
+   would ignore it), and `ironbgp peer add --advertisement-interval`. RFC 4271
+   §9.2.1.1 sets the value "on a per BGP peer basis", and §10 allows it.
+   - Unset: none, toward every peer (decision 3).
+   - `0` turns it off, as unset does: the peer keeps no per-destination stamps at all, which also
+     saves the memory of one stamp per advertised route.
+   - It applies to any peer type: an iBGP peer may be given one.
+   - 0 to 600: the range FRR accepts. A larger value is refused at `check`, at start
+     and by `AddPeer` (`INVALID_ARGUMENT`), as far more likely a unit mistake than a
+     choice. One value for both address families; draft-ietf-idr-mrai-dep's
+     per-AFI/SAFI SHOULD is not followed (not normative, and no profile asks for it).
+   - A dynamic peer's value is saved in the sidecar. That is a new key, so the
+     sidecar format goes to version 2 (ADR-056 decision 3). A file is written as
+     version 2 only when some dynamic peer sets the key, so a rollback is refused
+     only when it would lose the setting.
+2. **A hold is released when its interval ends**, not on a tick. The event loop
+   sleeps until the earliest end among the held destinations
+   (`MraiTracker::next_release`), and a hold made outside the loop, by a management
+   call, wakes it when it ends sooner than the wake-up the loop was waiting for. So
+   the held route reaches the session queue at the end of the interval, "the last
+   route selected SHALL be advertised at the end", rather than up to 15 s later.
+   Stamps are read from tokio's clock, so the timing tests run in virtual time.
+   Holds are indexed by when they end, with exactly one index entry per held
+   destination: an entry goes when its hold is released or cancelled. So a release
+   touches only the holds that are due, and the index cannot outgrow the holds
+   however often a destination is cancelled and held again (both found in review of
+   PR #576; `the_index_never_outgrows_the_holds`, control `MraiIndexLeaks`).
+3. **The default is none, toward eBGP and iBGP alike** (the owner's decision,
+   2026-12-14). The reasons:
+   - It is what FRR has done since 2015 (`12179ba3` lowered the eBGP default from 30
+     to 0; `1670355a` the iBGP one), and in effect what GoBGP (which applies no
+     MRAI) and BIRD (which does not implement it) do. The owner's direction for the
+     issue was to follow the RFCs or what other daemons do, and the daemons agree.
+   - RFC 4271 §10's 30 s and 5 s are "suggested default" values; §10 makes only the
+     HoldTimer's configurability a MUST, and §9.2.1.1 asks only that the interval,
+     when kept, be kept per destination. draft-ietf-idr-mrai-dep would have
+     deprecated the suggestion outright.
+   - It suits the API-driven origination profile without configuration: any
+     positive value delays a changed block by that much after the previous
+     announcement of its prefix, and the profile's target for a new block or a
+     changed one is 5 s. The controller is the only source of change, so the
+     flapping that MRAI damps is a controller problem, which
+     `ROUTE_ORIGINATION_PROFILE.md` addresses where the controller is.
+   - None toward iBGP is also §9.2.1.1's option (b), "SHOULD NOT apply to routes
+     sent to internal peers".
+
+   **A behaviour change for existing eBGP configurations:** a changed route is no
+   longer held for 30 s after the previous announcement of its prefix.
+   `advertisement_interval = 30` on a peer restores the earlier behaviour (now
+   released when the interval ends, not on the 15 s tick).
+4. **Recorded deviations, kept** (`crates/ironbgpd/RFC.md` §9.2.1.1):
+   - Withdrawals are not held (RFC 1771's exemption; draft-ietf-idr-mrai-dep's MAY).
+     Holding one keeps a path the controller has removed alive at the peer.
+   - An announcement after a withdrawal is not held either: the withdrawal clears
+     the destination's stamp, so announce, withdraw, announce sends three UPDATEs at
+     once. RFC 4271 limits the third ("and/or withdrawal"). For origination this is
+     what is wanted: a block lifted by mistake and put back must return at once.
+   - MinASOriginationIntervalTimer (§9.2.1.2) is not implemented. An originated
+     change is limited only by its peer's `advertisement_interval`. A 15 s delay on
+     every originated change would defeat the profile's targets, and the section
+     states no requirement beyond defining the parameter.
+5. **Recorded limitations, not fixed here** (`RFC_AUDIT.md` §9.2.1.1):
+   - The stamp is taken when the outbound decision is made, not when the UPDATE is
+     handed to the session. Behind a backlog (a full-table dump), two UPDATEs for a
+     destination can reach the wire less than the interval apart. With no interval
+     (the default) there is none to keep.
+   - A released route is queued as an ordinary later change, not put ahead of a
+     backlog as a single management change is (ADR-082), so it can wait behind a
+     large batch. With no interval nothing is released.
+   - No jitter (#206).
+6. **Signals.** `ironbgpd_bgp_mrai_held_total{peer}` counts destinations held back
+   (several changes inside one interval count once), and
+   `ironbgpd_bgp_mrai_hold_seconds{peer}` how long each waited before release (buckets
+   to 601 s, fine around 5 s and 30 s, so a hold past its interval shows).
+
+### Options considered for the default
+
+- **Keep 30 s toward eBGP:** RFC 4271 §10's suggested value, and what the daemon
+  had always done, so nothing changes for an existing configuration. Not chosen:
+  every deployment that wants fast changes, the profile this project is built
+  for first among them, would have to know to set 0, and no other daemon read
+  here keeps the suggestion.
+- **0 for every peer** (chosen, decision 3).
+
+### Consequences
+
+- The origination profile needs no setting. A deployment that wants damping sets
+  `advertisement_interval` per peer; an eBGP configuration written for the earlier
+  30 s default must now set `advertisement_interval = 30` to keep it.
+  `ironbgpd_bgp_mrai_held_total` shows what any setting holds.
+- A 30 s hold now lasts 30 s, not up to 45 s; a peer's held routes are released
+  together only if their intervals end together.
+- One more read of the state lock per event-loop iteration (the next release), as
+  for the other timers; no extra work per route when the interval is 0.
+- Sidecar version 2 (above): a rollback across this change is refused only for a
+  file that uses the new key; `ironbgpd check` with the older binary names it.
+- Tests (`crates/ironbgpd/src/daemon/mrai_timing_tests.rs`, on a paused clock, with
+  the event loop running and each session's queue stamped on receipt): a changed
+  route waits exactly its peer's interval (eBGP unset, 0, 30 s and 5 s; iBGP unset
+  and 10 s) and carries the last route selected; a change late in an interval is
+  released at its end; withdrawals, an announcement after a withdrawal, and a new
+  prefix go at once; a cancelled hold releases nothing and the loop sleeps again; a
+  peer added at run time gets its own setting; the hold signals count each held
+  destination with its wait; and a property against an independent model of
+  §9.2.1.1 and the deviations above, for any schedule of announcements and
+  withdrawals. Negative controls (`daemon::mutants`): the setting ignored (every peer
+  then gets none, so the 30, 5 and 10 s peers are sent each change at once), the 15 s
+  tick restored, withdrawals held, and the loop not woken for a management call's
+  hold, each failing the check it must.
+
+## ADR-092 — Maps keyed by configured peer addresses use ahash; maps keyed by what the network chooses keep SipHash
+
+**Date:** 2026-12-14
+**Status:** Accepted
+
+### Context
+
+`DaemonState` keeps about thirty maps and sets keyed by a peer's address
+(policies, Adj-RIBs, update senders, outbound queues, capability sets, gauges,
+max-prefix state) and the MRAI tracker keeps two more. The daemon reads several
+of them for every prefix it imports or sends: the MRAI gate, Adj-RIB-Out sync,
+propagation to each peer, the RIB gauges. All used the standard `RandomState`
+(SipHash-1-3), which defends against an adversary who chooses keys to collide,
+at a cost of roughly a hundred instructions per `IpAddr` hashed. On the inbound
+measurement workload (#589's `import_workload`), SipHash on `IpAddr` was about
+5% of cycles (#522).
+
+### Decision
+
+- `daemon::state::PeerMap<V>` and `PeerSet` hash with `ahash::RandomState`
+  (already a dependency of `ironbgp-rib`, which hashes its tables with it; no
+  new crate in `Cargo.lock`). It is keyed at random for each process
+  (`runtime-rng`), as SipHash's is.
+- Only maps whose keys come from configuration use them: the configuration
+  file, or a peer added through the authenticated management API (and its
+  persisted copy). A connection from an address that is not a configured peer
+  is looked up in `incoming_senders` and closed before any of these maps holds
+  its address (`route_inbound`).
+- Maps whose keys a peer or the network chooses keep the standard hasher:
+  `incoming_senders` (looked up with an inbound connection's source address),
+  and every map or set keyed by a prefix or a path, such as the MRAI tracker's
+  per-peer set of pending prefixes.
+
+### Consequences
+
+- A new map keyed by peer address should use `PeerMap`/`PeerSet` only if its
+  keys come from configuration; otherwise `HashMap`.
+- Helpers that take a peer map from both kinds of caller are generic over
+  `BuildHasher`.
+- `peer_maps_are_keyed_at_random` fails if the alias is changed to a hasher
+  with fixed keys.

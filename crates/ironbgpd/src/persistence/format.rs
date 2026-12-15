@@ -21,6 +21,11 @@
 //! The format written before it had no `version` key. It is still read, and
 //! the next write produces version 1.
 //!
+//! Version 2 adds the peer key `advertisement_interval` (ADR-091). A file is
+//! written as version 2 only when an entry sets it, so a rollback to a build
+//! that reads only version 1 is refused (as newer) only when it would lose
+//! that setting.
+//!
 //! Reading is all or nothing: a file with anything in it that this build
 //! cannot honour is refused, so a peer is never silently left out. No error
 //! quotes the file, which holds passwords.
@@ -35,11 +40,11 @@ use serde::Serialize;
 use super::policy::StoredPolicy;
 use crate::config::{PeerConfig, describe_toml_error};
 
-/// The version [`encode`] writes.
-const CURRENT_VERSION: i64 = 1;
+/// The newest version [`encode`] writes, and [`decode`] reads.
+const CURRENT_VERSION: i64 = 2;
 
 /// Every key a version 1 (or unversioned) entry may hold.
-const PEER_KEYS: &[&str] = &[
+const PEER_KEYS_V1: &[&str] = &[
     "address",
     "port",
     "remote_as",
@@ -63,12 +68,23 @@ const PEER_KEYS: &[&str] = &[
     "blackhole_authorized_prefixes",
 ];
 
+/// The keys version 2 adds to [`PEER_KEYS_V1`].
+const PEER_KEYS_ADDED_V2: &[&str] = &["advertisement_interval"];
+
 /// The format a sidecar was read in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FormatVersion {
     /// Written before the format had a version.
     Unversioned,
     V1,
+    V2,
+}
+
+impl FormatVersion {
+    /// Whether an entry of this version may hold `key`.
+    fn allows(self, key: &str) -> bool {
+        PEER_KEYS_V1.contains(&key) || (self == Self::V2 && PEER_KEYS_ADDED_V2.contains(&key))
+    }
 }
 
 impl fmt::Display for FormatVersion {
@@ -76,6 +92,7 @@ impl fmt::Display for FormatVersion {
         match self {
             Self::Unversioned => f.write_str("unversioned"),
             Self::V1 => f.write_str("version 1"),
+            Self::V2 => f.write_str("version 2"),
         }
     }
 }
@@ -131,7 +148,8 @@ pub(crate) fn decode(text: &str) -> Result<Sidecar, FormatError> {
     // First, so that a newer file is reported as newer whatever else is in it.
     let version = match document.remove("version") {
         None => FormatVersion::Unversioned,
-        Some(toml::Value::Integer(CURRENT_VERSION)) => FormatVersion::V1,
+        Some(toml::Value::Integer(1)) => FormatVersion::V1,
+        Some(toml::Value::Integer(2)) => FormatVersion::V2,
         Some(toml::Value::Integer(found)) if found > CURRENT_VERSION => {
             return Err(FormatError::Newer { found });
         }
@@ -145,7 +163,7 @@ pub(crate) fn decode(text: &str) -> Result<Sidecar, FormatError> {
     let policies = match document.remove("policy") {
         None => vec![],
         // The unversioned format never had it.
-        Some(value) if version == FormatVersion::V1 => decode_policies(value)?,
+        Some(value) if version != FormatVersion::Unversioned => decode_policies(value)?,
         Some(_) => return Err(corrupt("unknown key `policy`")),
     };
     if let Some(key) = document.keys().next() {
@@ -155,7 +173,7 @@ pub(crate) fn decode(text: &str) -> Result<Sidecar, FormatError> {
     let mut addresses = HashSet::new();
     let mut peers = Vec::with_capacity(entries.len());
     for (index, entry) in entries.into_iter().enumerate() {
-        let peer = decode_peer(entry).map_err(|(address, why)| {
+        let peer = decode_peer(entry, version).map_err(|(address, why)| {
             let address = address.map_or_else(String::new, |a| format!(" ({a})"));
             FormatError::Corrupt(format!("peer entry {}{address}: {why}", index + 1))
         })?;
@@ -200,7 +218,10 @@ fn decode_policies(value: toml::Value) -> Result<Vec<StoredPolicy>, FormatError>
 
 /// One `[[peers]]` entry, or its address (if it has a readable one) and what
 /// is wrong with it.
-fn decode_peer(entry: toml::Value) -> Result<PeerConfig, (Option<IpAddr>, String)> {
+fn decode_peer(
+    entry: toml::Value,
+    version: FormatVersion,
+) -> Result<PeerConfig, (Option<IpAddr>, String)> {
     let toml::Value::Table(table) = entry else {
         return Err((None, "not a table".to_owned()));
     };
@@ -209,7 +230,7 @@ fn decode_peer(entry: toml::Value) -> Result<PeerConfig, (Option<IpAddr>, String
         .get("address")
         .and_then(toml::Value::as_str)
         .and_then(|a| a.parse().ok());
-    if let Some(key) = table.keys().find(|k| !PEER_KEYS.contains(&k.as_str())) {
+    if let Some(key) = table.keys().find(|k| !version.allows(k)) {
         return Err((address, format!("unknown key `{key}`")));
     }
     let peer: PeerConfig = toml::Value::Table(table)
@@ -233,8 +254,19 @@ pub(crate) fn encode(contents: &Contents) -> Result<String, FormatError> {
         #[serde(skip_serializing_if = "<[_]>::is_empty")]
         policy: &'a [StoredPolicy],
     }
+    // The oldest version that holds everything, so that a rollback is refused
+    // only when it would lose a setting.
+    let version = if contents
+        .peers
+        .iter()
+        .any(|p| p.advertisement_interval.is_some())
+    {
+        CURRENT_VERSION
+    } else {
+        1
+    };
     toml::to_string(&Document {
-        version: CURRENT_VERSION,
+        version,
         peers: &contents.peers,
         policy: &contents.policies,
     })

@@ -357,6 +357,7 @@ async fn every_mutation(client: &mut IronbgpClient) -> Outcomes {
                     md5_password: None,
                     originated_next_hop_v4: Default::default(),
                     originated_next_hop_v6: Default::default(),
+                    advertisement_interval: None,
                 },
             )
             .await,
@@ -825,6 +826,7 @@ async fn the_daemon_lists_the_features_the_client_checks_for() {
             md5_password: None,
             originated_next_hop_v4: ironbgp_client::types::OriginatedNextHop::Preserve,
             originated_next_hop_v6: ironbgp_client::types::OriginatedNextHop::Preserve,
+            advertisement_interval: None,
         },
     )
     .await

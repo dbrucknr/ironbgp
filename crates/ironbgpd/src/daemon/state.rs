@@ -13,6 +13,18 @@ use std::{
     time::Instant,
 };
 
+/// A map keyed by a peer's address, hashed with `ahash` rather than the
+/// standard SipHash (#522, ADR-092). Only for keys that come from
+/// configuration: the file, or a peer added through the authenticated
+/// management API. A connection from an address that is not a configured peer
+/// is closed before any of these maps holds it (`route_inbound`). A map whose
+/// keys a peer or the network chooses (a prefix, a path, an inbound source
+/// address) keeps the standard hasher, which resists chosen-key flooding.
+/// `ahash::RandomState` is still keyed at random for each process.
+pub(crate) type PeerMap<V> = std::collections::HashMap<IpAddr, V, ahash::RandomState>;
+/// A set of peers' addresses; see [`PeerMap`].
+pub(crate) type PeerSet = std::collections::HashSet<IpAddr, ahash::RandomState>;
+
 use ironbgp_policy::Policy;
 use ironbgp_rib::{
     AdjRibIn, AdjRibOut, LocRib, PeerId, RareAttrsInterner, Route,
@@ -33,6 +45,7 @@ use super::{
     deferral::SelectionDeferral,
     gr::GracefulRestartState,
     gr_local::EstablishedPeers,
+    mrai::MraiTracker,
     outbound_queue::{HoldLimits, PeerQueue},
     peering::{
         base_export_policy, config_peer_type, effective_role, import_policy_pair,
@@ -40,7 +53,6 @@ use super::{
         policy_defaults,
     },
     pump::RoomRequests,
-    route::MraiTracker,
     startup_gate::StartupGate,
 };
 use crate::config::StaleRouteTime;
@@ -67,24 +79,24 @@ pub(crate) struct DaemonState {
     /// What the API changed in the originated routes since the last summary
     /// line (ADR-080).
     pub(crate) route_activity: crate::route_log::RouteActivity,
-    pub(crate) import_policies: HashMap<IpAddr, Policy<Route<Ipv4Addr>>>,
-    pub(crate) import_policies_v6: HashMap<IpAddr, Policy<Route<Ipv6Addr>>>,
-    pub(crate) export_policies: HashMap<IpAddr, Policy<Route<Ipv4Addr>>>,
-    pub(crate) export_policies_v6: HashMap<IpAddr, Policy<Route<Ipv6Addr>>>,
-    pub(crate) adj_ribs_in: HashMap<IpAddr, AdjRibIn<Ipv4Addr>>,
-    pub(crate) adj_ribs_out: HashMap<IpAddr, AdjRibOut<Ipv4Addr>>,
-    pub(crate) adj_ribs_in_v6: HashMap<IpAddr, AdjRibIn<Ipv6Addr>>,
-    pub(crate) adj_ribs_out_v6: HashMap<IpAddr, AdjRibOut<Ipv6Addr>>,
+    pub(crate) import_policies: PeerMap<Policy<Route<Ipv4Addr>>>,
+    pub(crate) import_policies_v6: PeerMap<Policy<Route<Ipv6Addr>>>,
+    pub(crate) export_policies: PeerMap<Policy<Route<Ipv4Addr>>>,
+    pub(crate) export_policies_v6: PeerMap<Policy<Route<Ipv6Addr>>>,
+    pub(crate) adj_ribs_in: PeerMap<AdjRibIn<Ipv4Addr>>,
+    pub(crate) adj_ribs_out: PeerMap<AdjRibOut<Ipv4Addr>>,
+    pub(crate) adj_ribs_in_v6: PeerMap<AdjRibIn<Ipv6Addr>>,
+    pub(crate) adj_ribs_out_v6: PeerMap<AdjRibOut<Ipv6Addr>>,
     /// Static peer type derived from config; used to reset `AdjRibOut` on reconnect.
-    pub(crate) peer_config_types: HashMap<IpAddr, PeerType>,
-    pub(crate) update_senders: HashMap<IpAddr, mpsc::Sender<UpdateMessage>>,
+    pub(crate) peer_config_types: PeerMap<PeerType>,
+    pub(crate) update_senders: PeerMap<mpsc::Sender<UpdateMessage>>,
     /// Local capabilities advertised in OPEN messages.
     pub(crate) config_capabilities: Vec<Capability>,
     /// Largest BGP message that may be sent to each established peer, from the
     /// peer's capabilities (RFC 8654 §4); see
     /// [`MessageSizeLimit`](ironbgp_session::message::MessageSizeLimit).
     /// Removed when the peer transitions out of Established.
-    pub(crate) negotiated_max_len: HashMap<IpAddr, usize>,
+    pub(crate) negotiated_max_len: PeerMap<usize>,
     /// Established peers with which IPv4 unicast is negotiated: the peer's OPEN
     /// listed the Multiprotocol capability for <1, 1>, or listed no
     /// Multiprotocol capability at all (ADR-055, `negotiates_ipv4_unicast`).
@@ -92,41 +104,46 @@ pub(crate) struct DaemonState {
     /// Only these peers receive IPv4 UPDATEs and the IPv4 End-of-RIB
     /// (RFC 4760 §8, RFC 5492 §3; #426). Same lifecycle as
     /// `ipv6_capable_peers`.
-    pub(crate) ipv4_capable_peers: HashSet<IpAddr>,
+    pub(crate) ipv4_capable_peers: PeerSet,
     /// Peers that negotiated the IPv6 unicast Multi-Protocol capability (RFC 4760).
     ///
     /// Only these peers receive IPv6 MP_REACH_NLRI / MP_UNREACH_NLRI.
-    pub(crate) ipv6_capable_peers: HashSet<IpAddr>,
+    pub(crate) ipv6_capable_peers: PeerSet,
     /// The log rate limit for routes discarded because their family was not
     /// negotiated (ADR-057). Forgotten per peer at each `on_established`, so
     /// each session logs its first discard of a family.
     pub(crate) unnegotiated_log: super::family_gate::DiscardLog,
     /// Each configured peer's Adj-RIB gauges, made at its first count and
     /// dropped when it is removed (`sync_received`, #522).
-    pub(crate) rib_gauges: HashMap<IpAddr, crate::metrics::PeerRibGauges>,
+    pub(crate) rib_gauges: PeerMap<crate::metrics::PeerRibGauges>,
     /// Peers that negotiated RFC 6793 `FourByteAsn` capability.
     ///
     /// AS_PATH is sent unchanged to these peers. For absent peers, AS_PATH is
     /// downgraded (4-byte ASNs replaced with AS_TRANS) and AS4_PATH is added.
-    pub(crate) four_byte_peers: HashSet<IpAddr>,
+    pub(crate) four_byte_peers: PeerSet,
     /// Peers that negotiated RFC 2918 `RouteRefresh` capability.
     ///
     /// `SoftReset` (gRPC) may only send a ROUTE-REFRESH message to peers in
     /// this set. RFC 2918 §4: a router MUST NOT send ROUTE-REFRESH without
     /// having received the corresponding capability from the peer.
-    pub(crate) route_refresh_peers: HashSet<IpAddr>,
+    pub(crate) route_refresh_peers: PeerSet,
     /// RFC 4271 §9.2.1.1 Minimum Route Advertisement Interval state for IPv4
     /// unicast toward eBGP peers. See [`MraiTracker`].
     pub(crate) mrai: MraiTracker<Ipv4Addr>,
     /// RFC 4271 §9.2.1.1 MRAI state for IPv6 unicast toward eBGP peers.
     pub(crate) mrai_v6: MraiTracker<Ipv6Addr>,
+    /// Wakes the event loop when a hold made outside it (a management call)
+    /// ends sooner than the wake-up the loop is waiting for, so that the
+    /// release is made when the interval ends, not when the loop next wakes
+    /// for something else (#512).
+    pub(crate) mrai_wake: Arc<tokio::sync::Notify>,
     /// Sessions the daemon has decided to end, whose UPDATEs are ignored until
     /// they are over.
     pub(super) closing: ClosingSessions,
     /// What each Established session still owes its peer (see
     /// `outbound_queue`), by peer. Made by `on_established`, dropped when the
     /// session ends.
-    pub(crate) outbound: HashMap<IpAddr, PeerQueue>,
+    pub(crate) outbound: PeerMap<PeerQueue>,
     /// The last [`PeerQueue::generation`] handed out.
     pub(super) outbound_generation: u64,
     /// Each configured peer's export configuration generation: a number no
@@ -136,7 +153,7 @@ pub(crate) struct DaemonState {
     /// export depends on (its type, next-hop settings, reflection and
     /// role are fixed from definition to removal). The export readback
     /// scopes each observation by it (ADR-066).
-    pub(crate) export_config_generations: HashMap<IpAddr, u64>,
+    pub(crate) export_config_generations: PeerMap<u64>,
     /// The last export configuration generation handed out.
     pub(super) export_config_generation: u64,
     /// Sessions whose queue filled with work still owed, for the event loop to
@@ -157,16 +174,16 @@ pub(crate) struct DaemonState {
     /// `pump`), so that the decisions of one burst are packed together. Paths
     /// that must send at once go through `send_decisions`, which drains this
     /// buffer with them.
-    pub(crate) pending_decisions: HashMap<IpAddr, Vec<PrefixDecision>>,
+    pub(crate) pending_decisions: PeerMap<Vec<PrefixDecision>>,
     /// Per-peer coalescing buffers for outbound IPv6 prefix decisions.
-    pub(crate) pending_decisions_v6: HashMap<IpAddr, Vec<PrefixDecisionV6>>,
+    pub(crate) pending_decisions_v6: PeerMap<Vec<PrefixDecisionV6>>,
     /// Peers that have been removed via [`DaemonCommand::RemovePeer`](super::DaemonCommand::RemovePeer) but whose
     /// session has not yet sent `Retired`.
     ///
     /// While a peer is in this set, `Terminated` opens no restart window and
     /// `AddPeer` for its address is ignored. When `Retired` arrives, the event
     /// loop calls [`DaemonState::remove_peer`] to erase all per-peer state.
-    pub(crate) pending_removal: HashSet<IpAddr>,
+    pub(crate) pending_removal: PeerSet,
     /// Configured peers whose session task has died, for health reporting.
     /// A watch channel so that reading it needs no lock on this struct.
     pub(crate) dead_sessions: watch::Sender<BTreeSet<IpAddr>>,
@@ -185,6 +202,10 @@ pub(crate) struct DaemonState {
     /// Each peer's configured RFC 8538 §4.1 stale time. A peer with no entry
     /// has the default.
     pub(super) stale_route_times: HashMap<IpAddr, StaleRouteTime>,
+    /// Each peer's configured `advertisement_interval`, in seconds (RFC 4271
+    /// §9.2.1.1). A peer with no entry has none
+    /// ([`effective_interval`](super::mrai::effective_interval)).
+    pub(super) advertisement_intervals: PeerMap<u16>,
     /// RFC 4724 §4.2 GR state: active windows, stale-NLRI snapshots, peer families.
     ///
     /// See [`GracefulRestartState`] for field-level documentation.
@@ -216,7 +237,7 @@ pub(crate) struct DaemonState {
     /// CEASE/AdministrativeShutdown NOTIFICATION carries the reason. Not used
     /// by `RemovePeer`, which sends CEASE/PeerDeconfigured, a subcode RFC 9003
     /// §2 gives no Shutdown Communication (ADR-024).
-    pub(crate) shutdown_messages: HashMap<IpAddr, ShutdownMessage>,
+    pub(crate) shutdown_messages: PeerMap<ShutdownMessage>,
     /// Per-peer IPv4 prefix limit for RFC 4486 §4 enforcement.
     ///
     /// When a peer's `adj_rib_in.len()` (IPv4 only) exceeds this value after
@@ -224,31 +245,31 @@ pub(crate) struct DaemonState {
     /// CEASE/MaximumNumberOfPrefixesReached NOTIFICATION.
     ///
     /// Absent when no `max_prefixes_v4` was configured for the peer.
-    pub(crate) peer_max_prefixes_v4: HashMap<IpAddr, u32>,
+    pub(crate) peer_max_prefixes_v4: PeerMap<u32>,
     /// Per-peer IPv6 prefix limit for RFC 4486 §4 enforcement.
     ///
     /// Mirrors `peer_max_prefixes_v4` but checked against `adj_rib_in_v6.len()`.
     /// Either limit firing causes the session to be torn down.
-    pub(crate) peer_max_prefixes_v6: HashMap<IpAddr, u32>,
+    pub(crate) peer_max_prefixes_v6: PeerMap<u32>,
     /// Idle-hold duration (seconds) after a max-prefix CEASE.
     ///
     /// When non-zero, the session is started again this many seconds after the
     /// CEASE. A peer with no entry (`max_prefixes_restart` absent or `0`)
     /// stays down: see `max_prefix_latched`.
-    pub(crate) peer_max_prefixes_restart: HashMap<IpAddr, u16>,
+    pub(crate) peer_max_prefixes_restart: PeerMap<u16>,
     /// Active max-prefix idle-hold deadlines, keyed by peer address.
     ///
     /// Inserted when a max-prefix CEASE is sent and `max_prefixes_restart > 0`.
     /// The session stays stopped until the deadline, when the event loop sends
     /// it [`SessionCommand::Start`](ironbgp_session::transport::SessionCommand::Start) (RFC 4271 §8.1.3 `IdleHoldTimer_Expires`).
-    pub(crate) max_prefix_idle: HashMap<IpAddr, Instant>,
+    pub(crate) max_prefix_idle: PeerMap<Instant>,
     /// Peers stopped by a max-prefix CEASE with no `max_prefixes_restart`, or
     /// past their `automatic_retry_limit` (see `prefix_restarts`).
     ///
     /// Nothing starts these sessions again by itself; `StartPeer`, removing
     /// the peer or restarting the daemon clears the entry. Held in memory
     /// only.
-    pub(crate) max_prefix_latched: HashSet<IpAddr>,
+    pub(crate) max_prefix_latched: PeerSet,
     /// RFC 4486 §4: consecutive restarts after a max-prefix CEASE, and their
     /// bound.
     pub(crate) prefix_restarts: super::prefix_restarts::PrefixRestarts,
@@ -301,7 +322,7 @@ pub(crate) struct DaemonState {
     /// RFC 7999 §3.3: each session's BLACKHOLE agreement and authorized prefix
     /// scope. A peer without an entry, or whose entry is denied (the default),
     /// has every BLACKHOLE-tagged announcement refused with no FIB effect.
-    pub(crate) blackhole_sessions: HashMap<IpAddr, PeerBlackhole>,
+    pub(crate) blackhole_sessions: PeerMap<PeerBlackhole>,
     /// RFC 7999: which peers hold an authorized blackhole for which prefix —
     /// the single record of the kernel null routes this daemon asked for.
     pub(crate) blackholes: BlackholeBooks,
@@ -471,6 +492,11 @@ impl DaemonState {
             .map(|p| (p.address, p.stale_route_time))
             .collect();
 
+        let advertisement_intervals = peers
+            .iter()
+            .filter_map(|p| p.advertisement_interval.map(|i| (p.address, i)))
+            .collect();
+
         let peer_max_prefixes_v4: HashMap<IpAddr, u32> = peers
             .iter()
             .filter_map(|p| p.max_prefixes_v4.map(|n| (p.address, n)))
@@ -543,23 +569,24 @@ impl DaemonState {
             export_policies,
             export_policies_v6,
             adj_ribs_in,
-            adj_ribs_out,
+            adj_ribs_out: adj_ribs_out.into_iter().collect(),
             adj_ribs_in_v6,
-            adj_ribs_out_v6,
+            adj_ribs_out_v6: adj_ribs_out_v6.into_iter().collect(),
             peer_config_types,
-            update_senders,
+            update_senders: update_senders.into_iter().collect(),
             config_capabilities,
-            negotiated_max_len: HashMap::new(),
-            ipv4_capable_peers: HashSet::new(),
-            ipv6_capable_peers: HashSet::new(),
+            negotiated_max_len: Default::default(),
+            ipv4_capable_peers: Default::default(),
+            ipv6_capable_peers: Default::default(),
             unnegotiated_log: super::family_gate::DiscardLog::default(),
-            rib_gauges: HashMap::new(),
-            four_byte_peers: HashSet::new(),
-            route_refresh_peers: HashSet::new(),
+            rib_gauges: Default::default(),
+            four_byte_peers: Default::default(),
+            route_refresh_peers: Default::default(),
             mrai: MraiTracker::new(),
             mrai_v6: MraiTracker::new(),
+            mrai_wake: Arc::default(),
             closing: ClosingSessions::default(),
-            outbound: HashMap::new(),
+            outbound: Default::default(),
             outbound_generation: 0,
             export_config_generations: peers
                 .iter()
@@ -570,26 +597,27 @@ impl DaemonState {
             room: Arc::default(),
             hold_limits: HoldLimits::default(),
             unqueued_stops: Default::default(),
-            pending_decisions: HashMap::new(),
-            pending_decisions_v6: HashMap::new(),
-            pending_removal: HashSet::new(),
+            pending_decisions: Default::default(),
+            pending_decisions_v6: Default::default(),
+            pending_removal: Default::default(),
             dead_sessions: watch::Sender::default(),
             session_restarts: super::session_restarts::SessionRestarts::default(),
             session_peers: peers.iter().map(|p| (p.address, p.clone())).collect(),
             removal_torn_down: HashSet::new(),
             stale_route_times,
+            advertisement_intervals,
             gr: GracefulRestartState::new(),
             established_peers: EstablishedPeers::default(),
             selection_deferral: SelectionDeferral::disabled(),
             startup_gate: StartupGate::NotEnabled,
             replay_timed_out: watch::Sender::default(),
             close_drains: CloseDrains::new(),
-            shutdown_messages,
-            peer_max_prefixes_v4,
-            peer_max_prefixes_v6,
-            peer_max_prefixes_restart,
-            max_prefix_idle: HashMap::new(),
-            max_prefix_latched: HashSet::new(),
+            shutdown_messages: shutdown_messages.into_iter().collect(),
+            peer_max_prefixes_v4: peer_max_prefixes_v4.into_iter().collect(),
+            peer_max_prefixes_v6: peer_max_prefixes_v6.into_iter().collect(),
+            peer_max_prefixes_restart: peer_max_prefixes_restart.into_iter().collect(),
+            max_prefix_idle: Default::default(),
+            max_prefix_latched: Default::default(),
             prefix_restarts: super::prefix_restarts::PrefixRestarts::new(peers),
             route_watchers: super::route_watch::RouteWatchers::default(),
             peer_tx,
@@ -604,7 +632,7 @@ impl DaemonState {
             rpki: None,
             rov_reject: None,
             rov_reject_export: None,
-            blackhole_sessions,
+            blackhole_sessions: blackhole_sessions.into_iter().collect(),
             blackholes: BlackholeBooks::default(),
             oracle_v4: Arc::new(AlwaysReachable),
             oracle_v6: Arc::new(AlwaysReachable),
@@ -655,5 +683,27 @@ impl DaemonState {
             self.bump_export_config(peer);
         }
         self.rov_reject_export = Some(rtr.clone());
+    }
+}
+
+#[cfg(test)]
+mod peer_map_tests {
+    use super::{PeerMap, PeerSet};
+    use std::hash::BuildHasher;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    /// ADR-092: the peer maps' hasher is keyed at random, like the standard
+    /// one, so the hash of an address cannot be known before the process
+    /// starts. Control: with a fixed-key hasher
+    /// (`BuildHasherDefault<ahash::AHasher>`) every map hashes alike, and
+    /// this fails.
+    #[test]
+    fn peer_maps_are_keyed_at_random() {
+        let address = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        let hashes: std::collections::BTreeSet<u64> = (0..8)
+            .map(|_| BuildHasher::hash_one(PeerMap::<u8>::default().hasher(), address))
+            .chain((0..8).map(|_| BuildHasher::hash_one(PeerSet::default().hasher(), address)))
+            .collect();
+        assert!(hashes.len() > 1, "every peer map hashed {address} alike");
     }
 }

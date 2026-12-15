@@ -64,9 +64,11 @@ the evidence and the teardown. A verdict that never ran is a failure, never a
 pass (`tools/ironbgp-lab/src/verdict.rs`).
 
 **The latency limit is a correctness bound, not a performance figure.** It
-is generous on purpose: ironbgpd holds a re-advertisement of a recently
-advertised prefix for up to some 45 s (MRAI 30 s on a 15 s tick, #512), and
-the lab runs on a machine doing other work. Withdrawals get a tighter bound,
+is generous on purpose: it leaves room for a speaker configured with
+`advertisement_interval = 30` (RFC 4271 §10's suggested MRAI), which holds
+a re-advertisement of a recently advertised prefix for up to 30 s (by
+default there is none, ADR-091; before #512 it was a fixed 30 s released on
+a 15 s tick, up to some 45 s), and the lab runs on a machine doing other work. Withdrawals get a tighter bound,
 10 s: ironbgpd sends them without the MRAI hold (its design; RFC 4271
 §9.2.1.1 would allow one), and the bound is what keeps a session reset from
 hiding a withdrawal that was never sent. `--withdraw-limit` equal to the
@@ -188,5 +190,5 @@ Forwarding is judged by traffic in `frr-block`.
 | `tools/ironbgp-lab/src/judge/` | model (ledger and expected routes), wire (tshark), rib (FRR), checks (the verdicts), driver, scenarios, run |
 
 Not in CI, like the other labs. The XRd version of this judge (XRd's BMP
-stream, RFC 7854 and RFC 9069 Loc-RIB, plus RIB and CEF counts) is the next
-step of #287.
+stream, RFC 7854 and RFC 9069 Loc-RIB, plus RIB and CEF counts) is
+[`../xrd-judge`](../xrd-judge/README.md).

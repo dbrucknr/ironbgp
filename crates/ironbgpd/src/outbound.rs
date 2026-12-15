@@ -619,7 +619,10 @@ pub(crate) enum Verdict<A: IpAddress> {
 
 /// What [`apply_verdict`] changed in the Adj-RIB-Out.
 pub(crate) enum Applied<A: IpAddress> {
-    Announce(Route<A>),
+    /// The route now held, to announce, and the route it replaced (`None`
+    /// when the Adj-RIB-Out held none): what the MRAI gate puts back when it
+    /// holds the announcement (`MraiTracker::gate`).
+    Announce(Route<A>, Option<Route<A>>),
     Withdraw(Nlri<A>),
     NoChange,
 }
@@ -692,17 +695,22 @@ pub(crate) fn apply_verdict<A: IpAddress>(
                 if prev
                     .as_ref()
                     .is_some_and(|prev| prev.advertises_same(&route))
-                    && !cost_mutant(CostMutant::UnchangedResent)
                 {
-                    Applied::NoChange
-                } else {
-                    Applied::Announce(route)
+                    if !cost_mutant(CostMutant::UnchangedResent) {
+                        return Applied::NoChange;
+                    }
+                    adj_rib_out.resend(&nlri);
                 }
+                Applied::Announce(route, prev)
             }
             // The verdict asks `AdjRibOut::filters` first, so this is not
             // reached; if it were, the peer must not keep the route.
             InsertOutcome::Filtered(Some(_)) => Applied::Withdraw(nlri),
-            InsertOutcome::Filtered(None) => Applied::NoChange,
+            // `Held`: a change back to the route the peer holds, before the
+            // change away from it was sent. The peer is owed nothing (RFC
+            // 4271 §9.2, `AdjRibOut`'s "what the peer holds"), and the
+            // pending change is not sent (`AdjRibOut::owed`).
+            InsertOutcome::Held(_) | InsertOutcome::Filtered(None) => Applied::NoChange,
         },
     }
 }
@@ -877,6 +885,43 @@ pub(crate) fn propagate_prefix(
     treatment: NextHopTreatment,
     deferred: bool,
 ) -> PrefixDecision {
+    propagate_prefix_replacing(
+        nlri,
+        loc_rib,
+        adj_rib_out,
+        rr_clients,
+        export_policy,
+        peer_type,
+        local_as,
+        public_as,
+        confederation_members,
+        local_next_hop,
+        treatment,
+        deferred,
+    )
+    .0
+}
+
+/// [`propagate_prefix`], also returning the route an announcement replaced in
+/// the Adj-RIB-Out (`None` for any other decision, or when the Adj-RIB-Out
+/// held none): what the MRAI gate restores when it holds the announcement
+/// back, without reading the Adj-RIB-Out a second time
+/// (`MraiTracker::gate`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn propagate_prefix_replacing(
+    nlri: Nlri<Ipv4Addr>,
+    loc_rib: &impl RibView<Ipv4Addr>,
+    adj_rib_out: &mut AdjRibOut<Ipv4Addr>,
+    rr_clients: &HashSet<IpAddr>,
+    export_policy: &Policy<Route<Ipv4Addr>>,
+    peer_type: PeerType,
+    local_as: u32,
+    public_as: u32,
+    confederation_members: &BTreeSet<u32>,
+    local_next_hop: Ipv4Addr,
+    treatment: NextHopTreatment,
+    deferred: bool,
+) -> (PrefixDecision, Option<Route<Ipv4Addr>>) {
     match apply_verdict(
         nlri,
         export_verdict_v4(
@@ -895,9 +940,9 @@ pub(crate) fn propagate_prefix(
         ),
         adj_rib_out,
     ) {
-        Applied::Announce(route) => PrefixDecision::Announce(route),
-        Applied::Withdraw(nlri) => PrefixDecision::Withdraw(nlri),
-        Applied::NoChange => PrefixDecision::NoChange,
+        Applied::Announce(route, replaced) => (PrefixDecision::Announce(route), replaced),
+        Applied::Withdraw(nlri) => (PrefixDecision::Withdraw(nlri), None),
+        Applied::NoChange => (PrefixDecision::NoChange, None),
     }
 }
 
@@ -936,6 +981,7 @@ enum CostMutant {
     OneRoutePerUpdate,
     AnnounceWithdrawsFirst,
     UnchangedResent,
+    EncodeEveryRoute,
 }
 
 #[cfg(test)]
@@ -945,6 +991,7 @@ impl From<CostMutant> for crate::daemon::mutants::Mutant {
             CostMutant::OneRoutePerUpdate => Self::OneRoutePerUpdate,
             CostMutant::AnnounceWithdrawsFirst => Self::AnnounceWithdrawsFirst,
             CostMutant::UnchangedResent => Self::UnchangedResent,
+            CostMutant::EncodeEveryRoute => Self::EncodeEveryRoute,
         }
     }
 }
@@ -1049,12 +1096,10 @@ pub(crate) struct UpdatePacker<D: OutboundDecision, G> {
 pub(crate) struct V4Group {
     base: usize,
     attrs: Vec<PathAttribute>,
-    /// One of the group's routes, to give its other prefixes back as
-    /// decisions (see `Packed::remainder`, test-only): they differ only in NLRI.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "read by the test-only `pack_updates`")
-    )]
+    /// One of the group's routes: they differ only in NLRI. A route with the
+    /// same path attributes as the last group's template joins it unencoded
+    /// (`GroupingV4::push`); the tests give the group's other prefixes back
+    /// as decisions from it (see `Packed::remainder`).
     template: Route<Ipv4Addr>,
 }
 
@@ -1285,6 +1330,31 @@ pub(crate) fn pack_updates(
     })
 }
 
+/// Whether `route` can join the group whose template is `template` without
+/// building and encoding its attributes: it has the same path attributes, so
+/// it would encode to the same ones for this session.
+fn same_as_template<A: IpAddress>(template: &Route<A>, route: &Route<A>) -> bool {
+    !cost_mutant(CostMutant::EncodeEveryRoute) && template.same_path_attributes(route)
+}
+
+/// How many routes a grouping built and encoded the attributes of, counted
+/// on this thread for the counted-cost test (`grouping_cost_tests`).
+#[cfg(test)]
+pub(crate) mod grouping_costs {
+    thread_local! {
+        static ENCODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(super) fn encoded() {
+        ENCODED.with(|c| c.set(c.get() + 1));
+    }
+
+    /// The count since the last call.
+    pub(crate) fn take() -> usize {
+        ENCODED.with(|c| c.replace(0))
+    }
+}
+
 /// Groups decisions for an [`UpdatePacker`] one at a time, so that a caller
 /// that builds its decisions in paced steps (the pump, `daemon::pump`) groups
 /// each as it builds it, in the same step, instead of all of them after its
@@ -1316,6 +1386,12 @@ pub(crate) struct GroupingV4 {
     /// but a full-table dump is one per distinct attribute set (~170k for an
     /// Internet table), where a linear search made the dump quadratic.
     group_of: HashMap<Vec<u8>, usize>,
+    /// The group of the last announcement pushed. Consecutive routes often
+    /// share their attributes (an origination batch, a peer's routes from
+    /// one UPDATE), and a route with the same path attributes as that
+    /// group's template joins it without building or encoding its
+    /// attributes: about a dozen allocations and an encoding a route (#509).
+    last: Option<usize>,
     withheld: Vec<Nlri<Ipv4Addr>>,
     /// Every prefix pushed, to check the one-per-prefix contract.
     #[cfg(test)]
@@ -1337,10 +1413,39 @@ impl GroupingV4 {
             withdrawals: Vec::new(),
             groups: Vec::new(),
             group_of: HashMap::new(),
+            last: None,
             withheld: Vec::new(),
             #[cfg(test)]
             seen: HashSet::new(),
         }
+    }
+
+    /// The index of the group for `route`'s attributes, made if there is
+    /// none: its attributes built and encoded, and looked up by encoding.
+    fn group_v4(&mut self, route: Route<Ipv4Addr>) -> usize {
+        let attrs = route_to_attributes(&route, self.peer_type, self.peer_four_byte);
+        let attr_bytes = encode_attributes(&attrs);
+        #[cfg(test)]
+        grouping_costs::encoded();
+        if let Some(&i) = self.group_of.get(&attr_bytes) {
+            return i;
+        }
+        // `attr_bytes` is the four-octet encoding, which is never shorter
+        // than what goes on the wire. Only when it leaves no room is the
+        // group worth encoding again to measure it exactly.
+        let mut base = UPDATE_FIXED_OVERHEAD + attr_bytes.len();
+        if base + MAX_NLRI_V4_LEN > self.max_len {
+            base = update_len_with_attributes(&attrs, session_asn_width(self.peer_four_byte));
+        }
+        let i = self.groups.len();
+        self.group_of.insert(attr_bytes, i);
+        let group = V4Group {
+            base,
+            attrs,
+            template: route,
+        };
+        self.groups.push((group, Vec::new()));
+        i
     }
 }
 
@@ -1359,33 +1464,12 @@ impl Grouping for GroupingV4 {
                 if cost_mutant(CostMutant::AnnounceWithdrawsFirst) {
                     self.withdrawals.push(route.nlri);
                 }
-                let attrs = route_to_attributes(&route, self.peer_type, self.peer_four_byte);
-                let attr_bytes = encode_attributes(&attrs);
                 let nlri = route.nlri;
-                let i = if let Some(&i) = self.group_of.get(&attr_bytes) {
-                    i
-                } else {
-                    // `attr_bytes` is the four-octet encoding, which is never
-                    // shorter than what goes on the wire. Only when it leaves
-                    // no room is the group worth encoding again to measure it
-                    // exactly.
-                    let mut base = UPDATE_FIXED_OVERHEAD + attr_bytes.len();
-                    if base + MAX_NLRI_V4_LEN > self.max_len {
-                        base = update_len_with_attributes(
-                            &attrs,
-                            session_asn_width(self.peer_four_byte),
-                        );
-                    }
-                    let i = self.groups.len();
-                    self.group_of.insert(attr_bytes, i);
-                    let group = V4Group {
-                        base,
-                        attrs,
-                        template: route,
-                    };
-                    self.groups.push((group, Vec::new()));
-                    i
+                let i = match self.last {
+                    Some(i) if same_as_template(&self.groups[i].0.template, &route) => i,
+                    _ => self.group_v4(route),
                 };
+                self.last = Some(i);
                 let (group, nlris) = &mut self.groups[i];
                 // RFC 4271 §9.2: a route too large for one UPDATE even on its
                 // own is set aside, to become a withdrawal. (Never so while
@@ -1583,6 +1667,40 @@ pub(crate) fn propagate_prefix_v6(
     treatment: NextHopTreatment,
     deferred: bool,
 ) -> PrefixDecisionV6 {
+    propagate_prefix_v6_replacing(
+        nlri,
+        loc_rib,
+        adj_rib_out,
+        rr_clients,
+        export_policy,
+        peer_type,
+        local_as,
+        public_as,
+        confederation_members,
+        local_ipv6,
+        treatment,
+        deferred,
+    )
+    .0
+}
+
+/// [`propagate_prefix_v6`], also returning the route an announcement
+/// replaced, as [`propagate_prefix_replacing`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn propagate_prefix_v6_replacing(
+    nlri: Nlri<Ipv6Addr>,
+    loc_rib: &LocRib<Ipv6Addr>,
+    adj_rib_out: &mut AdjRibOut<Ipv6Addr>,
+    rr_clients: &HashSet<IpAddr>,
+    export_policy: &Policy<Route<Ipv6Addr>>,
+    peer_type: PeerType,
+    local_as: u32,
+    public_as: u32,
+    confederation_members: &BTreeSet<u32>,
+    local_ipv6: Option<Ipv6Addr>,
+    treatment: NextHopTreatment,
+    deferred: bool,
+) -> (PrefixDecisionV6, Option<Route<Ipv6Addr>>) {
     match apply_verdict(
         nlri,
         export_verdict_v6(
@@ -1601,9 +1719,9 @@ pub(crate) fn propagate_prefix_v6(
         ),
         adj_rib_out,
     ) {
-        Applied::Announce(route) => PrefixDecisionV6::Announce(route),
-        Applied::Withdraw(nlri) => PrefixDecisionV6::Withdraw(nlri),
-        Applied::NoChange => PrefixDecisionV6::NoChange,
+        Applied::Announce(route, replaced) => (PrefixDecisionV6::Announce(route), replaced),
+        Applied::Withdraw(nlri) => (PrefixDecisionV6::Withdraw(nlri), None),
+        Applied::NoChange => (PrefixDecisionV6::NoChange, None),
     }
 }
 
@@ -1639,10 +1757,6 @@ pub(crate) struct V6Group {
     next_hop: NextHop,
     attrs: Vec<PathAttribute>,
     /// As for [`V4Group::template`].
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "read by the test-only `pack_updates_v6`")
-    )]
     template: Route<Ipv6Addr>,
 }
 
@@ -1752,6 +1866,9 @@ pub(crate) struct GroupingV6 {
     /// MP_REACH_NLRI applies to every prefix listed in it, so it is part of
     /// what makes a group.
     group_of: HashMap<(Vec<u8>, NextHop), usize>,
+    /// See `GroupingV4::last`. The next hop is made from the route's, so a
+    /// route with the same path attributes has the same one.
+    last: Option<usize>,
     withheld: Vec<Nlri<Ipv6Addr>>,
     #[cfg(test)]
     seen: HashSet<Nlri<Ipv6Addr>>,
@@ -1772,10 +1889,37 @@ impl GroupingV6 {
             withdrawals: Vec::new(),
             groups: Vec::new(),
             group_of: HashMap::new(),
+            last: None,
             withheld: Vec::new(),
             #[cfg(test)]
             seen: HashSet::new(),
         }
+    }
+
+    /// As [`GroupingV4::group_v4`], the next hop included in what makes a
+    /// group.
+    fn group_v6(&mut self, route: Route<Ipv6Addr>) -> usize {
+        let (attrs, mp_reach) = route_v6_to_attributes(&route, self.peer_type, self.peer_four_byte);
+        let next_hop = mp_reach.next_hop;
+        let key = (encode_attributes(&attrs), next_hop);
+        #[cfg(test)]
+        grouping_costs::encoded();
+        if let Some(&i) = self.group_of.get(&key) {
+            return i;
+        }
+        // Measured with the session's AS width: AS_PATH is shorter toward a
+        // two-octet peer.
+        let framing = MpReachFraming::new(&attrs, next_hop, session_asn_width(self.peer_four_byte));
+        let i = self.groups.len();
+        self.group_of.insert(key, i);
+        let group = V6Group {
+            framing,
+            next_hop,
+            attrs,
+            template: route,
+        };
+        self.groups.push((group, Vec::new()));
+        i
     }
 }
 
@@ -1791,32 +1935,12 @@ impl Grouping for GroupingV6 {
         match decision {
             PrefixDecisionV6::Withdraw(nlri) => self.withdrawals.push(nlri),
             PrefixDecisionV6::Announce(route) => {
-                let (attrs, mp_reach) =
-                    route_v6_to_attributes(&route, self.peer_type, self.peer_four_byte);
-                let next_hop = mp_reach.next_hop;
-                let key = (encode_attributes(&attrs), next_hop);
                 let nlri = route.nlri;
-                let i = if let Some(&i) = self.group_of.get(&key) {
-                    i
-                } else {
-                    // Measured with the session's AS width: AS_PATH is shorter
-                    // toward a two-octet peer.
-                    let framing = MpReachFraming::new(
-                        &attrs,
-                        next_hop,
-                        session_asn_width(self.peer_four_byte),
-                    );
-                    let i = self.groups.len();
-                    self.group_of.insert(key, i);
-                    let group = V6Group {
-                        framing,
-                        next_hop,
-                        attrs,
-                        template: route,
-                    };
-                    self.groups.push((group, Vec::new()));
-                    i
+                let i = match self.last {
+                    Some(i) if same_as_template(&self.groups[i].0.template, &route) => i,
+                    _ => self.group_v6(route),
                 };
+                self.last = Some(i);
                 let (group, nlris) = &mut self.groups[i];
                 if group.framing.message_len(nlri_v6_encoded_len(&nlri)) > self.max_len {
                     self.withheld.push(nlri);
@@ -5817,6 +5941,10 @@ mod shared_as_path_wire_tests {
 #[cfg(test)]
 #[path = "outbound_extended_community_tests.rs"]
 mod extended_community_egress_tests;
+
+#[cfg(test)]
+#[path = "outbound_grouping_cost_tests.rs"]
+mod grouping_cost_tests;
 
 #[cfg(test)]
 #[path = "outbound_local_pref_tests.rs"]

@@ -166,8 +166,7 @@
 //
 // Known open defects are tolerated narrowly, each behind a constant and
 // with a strict `#[ignore]` test: #323 (an originated IPv4 route leaves the
-// displaced route in the FIB) and a change back to the route a peer holds
-// being re-sent (`TOLERATE_COALESCED_RESEND`).
+// displaced route in the FIB).
 //
 // # Deliberately out of scope
 //
@@ -240,19 +239,6 @@ const FAR_AS: u32 = 64507;
 /// is originated; `issue_323_*` keeps the strict check. Set to `false` when
 /// #323 is fixed.
 const TOLERATE_ISSUE_323: bool = true;
-
-/// Found by this model: when a prefix changes A → B → A for a session and B
-/// is still pending, never sent, A is sent again although the peer holds it.
-/// The Adj-RIB-Out records the pending B, so `apply_verdict`
-/// (`crates/ironbgpd/src/outbound.rs`) compares A with B and announces.
-/// RFC 4271 §9.2: "A BGP speaker SHOULD NOT advertise a given feasible BGP
-/// route from its Adj-RIB-Out if it would produce an UPDATE message
-/// containing the same BGP route as was previously advertised." Related to
-/// #77 (wire-visible equality). While it stands, invariant 5 accepts a
-/// re-send when the model's route for the prefix changed after the peer last
-/// received it, and only then; `coalesced_change_back_*` keeps the strict
-/// check. Set to `false` when it is fixed.
-const TOLERATE_COALESCED_RESEND: bool = true;
 
 const PEERS: usize = 5;
 const PREFIXES: usize = 6;
@@ -972,8 +958,6 @@ fn originated(
 /// A route a mock peer holds of ours.
 #[derive(Debug, Clone)]
 struct Got {
-    /// When it was received (the model's clock).
-    at: u64,
     attrs: Attrs,
     /// Every attribute as received, the MP_REACH_NLRI's NLRI aside: for
     /// "unchanged".
@@ -1019,8 +1003,6 @@ struct Driver {
     at: usize,
     /// See [`TOLERATE_ISSUE_323`].
     tolerate_323: bool,
-    /// See [`TOLERATE_COALESCED_RESEND`].
-    tolerate_coalesced: bool,
     /// When MRAI last expired for every session (the model's clock).
     mrai_expired_at: u64,
 }
@@ -1043,6 +1025,7 @@ fn peer_config(setup: &Setup, k: usize) -> config::PeerConfig {
         hold_time: None,
         shutdown_message: None,
         connect_retry_time: None,
+        advertisement_interval: None,
         max_prefixes_v4: None,
         max_prefixes_v6: None,
         max_prefixes_restart: None,
@@ -1148,7 +1131,6 @@ impl Driver {
             stats: Stats::default(),
             at: 0,
             tolerate_323: TOLERATE_ISSUE_323,
-            tolerate_coalesced: TOLERATE_COALESCED_RESEND,
             mrai_expired_at: 0,
         };
         for k in 0..PEERS {
@@ -1435,14 +1417,14 @@ impl Driver {
     fn mrai_expired(&mut self) -> Result<(), String> {
         self.tick();
         self.mrai_expired_at = self.model.tick;
-        let past = Instant::now()
+        let past = super::MraiInstant::now()
             .checked_sub(super::MRAI + Duration::from_secs(1))
             .expect("monotonic clock far enough from its epoch");
         for k in 0..PEERS {
             self.state.mrai.backdate_peer(peer_ip(k), past);
             self.state.mrai_v6.backdate_peer(peer_ip(k), past);
         }
-        // As the event loop's MRAI tick.
+        // As the event loop's MRAI release.
         self.state.flush_pending();
         if self.state.has_mrai_pending() {
             self.state.flush_mrai_pending();
@@ -1712,12 +1694,10 @@ impl Driver {
                     "event {at}: P{j} was sent {fam:?} {p} {attrs:?}, which {why}"
                 ));
             }
-            let changed = self.model.targets.get(&(j, fam, p)).map_or(0, |t| t.1);
             let held = &mut self.peers[j].held[fam.i()];
             if let Some(g) = held.get(&p)
                 && !g.stale
                 && g.wire == wire
-                && !(self.tolerate_coalesced && changed > g.at)
             {
                 return Err(format!(
                     "event {at}: P{j} was sent {fam:?} {p} again, unchanged: {attrs:?}"
@@ -1734,7 +1714,6 @@ impl Driver {
             held.insert(
                 p,
                 Got {
-                    at: self.model.tick,
                     attrs: attrs.clone(),
                     wire: wire.clone(),
                     stale: false,
@@ -2002,13 +1981,11 @@ fn run_case(setup: Setup, events: &[Event]) -> Result<Stats, String> {
 #[derive(Clone, Copy, Default)]
 struct Strict {
     issue_323: bool,
-    coalesced_resend: bool,
 }
 
 fn run_case_with(setup: Setup, events: &[Event], strict: Strict) -> Result<Stats, String> {
     let mut driver = Driver::new(setup)?;
     driver.tolerate_323 = TOLERATE_ISSUE_323 && !strict.issue_323;
-    driver.tolerate_coalesced = TOLERATE_COALESCED_RESEND && !strict.coalesced_resend;
     driver
         .state
         .selection_deferral
@@ -2237,6 +2214,13 @@ fn negative_control_unchanged_resent() {
 }
 
 #[test]
+fn negative_control_owed_ignores_peer() {
+    // A change back to the route the peer holds, before the change was
+    // sent, sends it again (RFC 4271 §9.2).
+    expect_found(Mutant::OwedIgnoresPeer, 400, &["again, unchanged"]);
+}
+
+#[test]
 fn negative_control_egress_local_pref_off() {
     // #369: no LOCAL_PREF toward an internal peer (RFC 4271 §5.1.5).
     let Some((reason, ..)) = find(Mutant::EgressLocalPrefOff, 200) else {
@@ -2444,7 +2428,15 @@ fn end_of_rib_may_pass_a_route_mrai_holds_back() {
     );
 }
 
-/// The A → B → A sequence of [`TOLERATE_COALESCED_RESEND`], tolerated.
+/// A → B → A for P1: it holds P4's route (A), is owed P0's (B) while MRAI
+/// and then its full queue hold it back, and is owed P4's again when P4's
+/// session goes. RFC 4271 §9.2: "A BGP speaker SHOULD NOT advertise a given
+/// feasible BGP route from its Adj-RIB-Out if it would produce an UPDATE
+/// message containing the same BGP route as was previously advertised." The
+/// Adj-RIB-Out recorded the pending B, so A was compared with B and sent
+/// again; it now knows what the peer holds (`AdjRibOut`'s "what the peer
+/// holds"). Failed before the fix, and fails with `OwedIgnoresPeer`
+/// (`negative_control_owed_ignores_peer`).
 const COALESCED: &[Event] = &[
     Event::Announce {
         peer: 4,
@@ -2477,8 +2469,40 @@ const COALESCED: &[Event] = &[
 ];
 
 #[test]
-fn a_change_back_to_the_route_the_peer_holds_is_tolerated_while_open() {
+fn coalesced_change_back_to_the_held_route_sends_nothing() {
     expect_pass(PLAIN, COALESCED, Strict::default());
+}
+
+/// The withdrawal variant: an announcement the peer was never sent, still
+/// pending (the session's queue holds one UPDATE, the IPv4 one went first),
+/// is withdrawn. The peer holds nothing, so it is sent nothing: no
+/// withdrawal of a route it never had. Fails with `OwedIgnoresPeer`, which
+/// sends one whenever the peer may have held the prefix.
+const WITHDRAWN_UNSENT: &[Event] = &[
+    Event::AnnounceBoth {
+        peer: 0,
+        p: 0,
+        ann: Ann {
+            v: 0,
+            otc: Otc::None,
+            lp: false,
+            looped: false,
+        },
+    },
+    Event::Withdraw {
+        peer: 0,
+        fam: Fam::V6,
+        p: 0,
+    },
+];
+
+#[test]
+fn a_withdrawn_announcement_never_sent_sends_no_withdrawal() {
+    let stats = run_case(PLAIN, WITHDRAWN_UNSENT).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(stats.needless_withdrawals, 0, "{stats:?}");
+    let _on = activate(Mutant::OwedIgnoresPeer);
+    let stats = run_case(PLAIN, WITHDRAWN_UNSENT).unwrap_or_else(|e| panic!("{e}"));
+    assert!(stats.needless_withdrawals > 0, "the control: {stats:?}");
 }
 
 // ── Open defects: the strict checks ─────────────────────────────────────────
@@ -2505,25 +2529,6 @@ fn issue_323_an_originated_ipv4_route_displaces_the_installed_one() {
             },
             Event::Originate { fam: Fam::V4, p: 0 },
         ],
-        Strict {
-            issue_323: true,
-            ..Strict::default()
-        },
-    );
-}
-
-/// [`TOLERATE_COALESCED_RESEND`]: P1 holds P4's route, is owed P0's while
-/// MRAI holds it back, and is owed P4's again when P4's session comes back.
-/// It is sent P4's route a second time, unchanged (RFC 4271 §9.2).
-#[test]
-#[ignore = "open defect: a change back to the route the peer holds re-sends it (RFC 4271 §9.2)"]
-fn coalesced_change_back_to_the_held_route_sends_nothing() {
-    expect_pass(
-        PLAIN,
-        COALESCED,
-        Strict {
-            coalesced_resend: true,
-            ..Strict::default()
-        },
+        Strict { issue_323: true },
     );
 }

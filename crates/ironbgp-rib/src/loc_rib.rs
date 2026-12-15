@@ -327,8 +327,26 @@ impl<A: IpAddress> LocRib<A> {
         {
             self.watch.link(key, next_hop, oracle);
         }
-        let next = self.recompute_best(key, previous, oracle);
-        self.change_for(key, BestTransition::between(previous, next, Some(peer)))
+        if crate::mutants::active(crate::mutants::Mutant::PrefixLookedUpAgain) {
+            let next = self.recompute_best(key, previous, oracle);
+            return self.change_for(key, BestTransition::between(previous, next, Some(peer)));
+        }
+        // Selection, and the change it makes, run on the entry in hand:
+        // looking the prefix up again for each was a further search of a
+        // table as large as the Loc-RIB (#522).
+        let next = select(
+            entry,
+            key,
+            previous,
+            oracle,
+            &mut self.watch,
+            &mut self.best,
+        );
+        change_in(
+            Some(entry),
+            key,
+            BestTransition::between(previous, next, Some(peer)),
+        )
     }
 
     /// Removes a specific prefix from a peer's contribution and recomputes
@@ -378,17 +396,30 @@ impl<A: IpAddress> LocRib<A> {
         {
             self.watch.unlink(key, old);
         }
-        let next = if entry.is_empty() {
-            self.best.set(key, entry, previous, None);
-            self.candidates.remove(&key);
-            None
-        } else {
-            self.recompute_best(key, previous, oracle)
-        };
-
         // `peer`'s candidate is gone, so it cannot be the next winner: no
         // route was replaced in place.
-        self.change_for(key, BestTransition::between(previous, next, None))
+        if entry.is_empty() {
+            self.best.set(key, entry, previous, None);
+            self.candidates.remove(&key);
+            return change_in(None, key, BestTransition::between(previous, None, None));
+        }
+        if crate::mutants::active(crate::mutants::Mutant::PrefixLookedUpAgain) {
+            let next = self.recompute_best(key, previous, oracle);
+            return self.change_for(key, BestTransition::between(previous, next, None));
+        }
+        let next = select(
+            entry,
+            key,
+            previous,
+            oracle,
+            &mut self.watch,
+            &mut self.best,
+        );
+        change_in(
+            Some(entry),
+            key,
+            BestTransition::between(previous, next, None),
+        )
     }
 
     /// Removes all routes contributed by `peer` and recomputes best-path
@@ -715,16 +746,11 @@ impl<A: IpAddress> LocRib<A> {
     /// `Selected` — the same single clone the insert/withdraw paths have
     /// always paid for an announcement.
     fn change_for(&self, key: CanonicalNlri<A>, transition: BestTransition) -> BestPathChange<A> {
-        match transition {
-            BestTransition::NeverSelected | BestTransition::Kept => BestPathChange::Unchanged,
-            BestTransition::Lost => BestPathChange::Withdrawn(key.nlri()),
-            BestTransition::Selected(winner) => BestPathChange::Announced(
-                key.nlri(),
-                self.candidate(key, winner)
-                    .expect("a selected winner has a candidate")
-                    .clone(),
-            ),
-        }
+        // Only an announcement reads the candidates.
+        let entry = matches!(transition, BestTransition::Selected(_))
+            .then(|| self.candidates.get(&key))
+            .flatten();
+        change_in(entry, key, transition)
     }
 
     /// Re-runs selection for `key` and returns its winner. `previous` is
@@ -736,28 +762,70 @@ impl<A: IpAddress> LocRib<A> {
         previous: Option<PeerId>,
         oracle: &dyn NextHopOracle,
     ) -> Option<PeerId> {
-        let before = oracle.generation();
         let Some(entry) = self.candidates.get_mut(&key) else {
             debug_assert!(previous.is_none(), "a winner without candidates");
+            let before = oracle.generation();
             self.watch.evaluated(key, before, oracle.generation());
             return None;
         };
-        // The prefix's candidates are compared in place: this runs on every
-        // insert and withdrawal, and copying k routes each time made a
-        // full-table load cost O(k²) per prefix.
-        let routes = entry.routes();
-        let winner = select_best_among(routes.iter().map(|(p, r)| (p, r.as_ref())), oracle).map(
-            |(peer, _)| {
-                routes
-                    .iter()
-                    .position(|(p, _)| *p == peer)
-                    .expect("the winner is a candidate")
-            },
-        );
-        self.watch.evaluated(key, before, oracle.generation());
-        self.best.set(key, entry, previous, winner);
-        entry.winner()
+        select(
+            entry,
+            key,
+            previous,
+            oracle,
+            &mut self.watch,
+            &mut self.best,
+        )
     }
+}
+
+/// [`LocRib::change_for`] for a caller that holds `entry`, the prefix's
+/// candidates: no search. `entry` is needed only for an announcement.
+fn change_in<A: IpAddress>(
+    entry: Option<&Candidates<A>>,
+    key: CanonicalNlri<A>,
+    transition: BestTransition,
+) -> BestPathChange<A> {
+    match transition {
+        BestTransition::NeverSelected | BestTransition::Kept => BestPathChange::Unchanged,
+        BestTransition::Lost => BestPathChange::Withdrawn(key.nlri()),
+        BestTransition::Selected(winner) => BestPathChange::Announced(
+            key.nlri(),
+            entry
+                .and_then(|e| e.get(winner))
+                .expect("a selected winner has a candidate")
+                .clone(),
+        ),
+    }
+}
+
+/// Runs selection for `key` over `entry`, its candidates, and returns its
+/// winner: [`LocRib::recompute_best`] for a caller that holds the entry.
+/// `previous` is the prefix's winner as the caller read it before changing
+/// its candidates.
+fn select<A: IpAddress>(
+    entry: &mut Candidates<A>,
+    key: CanonicalNlri<A>,
+    previous: Option<PeerId>,
+    oracle: &dyn NextHopOracle,
+    watch: &mut ResolutionWatch<A>,
+    best: &mut BestTable<A>,
+) -> Option<PeerId> {
+    let before = oracle.generation();
+    // The prefix's candidates are compared in place: this runs on every
+    // insert and withdrawal, and copying k routes each time made a
+    // full-table load cost O(k²) per prefix.
+    let routes = entry.routes();
+    let winner =
+        select_best_among(routes.iter().map(|(p, r)| (p, r.as_ref())), oracle).map(|(peer, _)| {
+            routes
+                .iter()
+                .position(|(p, _)| *p == peer)
+                .expect("the winner is a candidate")
+        });
+    watch.evaluated(key, before, oracle.generation());
+    best.set(key, entry, previous, winner);
+    entry.winner()
 }
 
 impl<A: IpAddress> Default for LocRib<A> {
@@ -1865,3 +1933,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "loc_rib_probe_tests.rs"]
+mod probe_tests;

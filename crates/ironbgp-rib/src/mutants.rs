@@ -41,6 +41,14 @@ pub(crate) enum Mutant {
     /// An Adj-RIB-Out's attribute sets are kept in one `hashbrown` table,
     /// which moves every set when it grows (ADR-084, ADR-071).
     AttrSetsInOneTable,
+    /// `prepare_outbound` makes the eBGP `AS_PATH` again for every route,
+    /// even one with the same path as the route before it, as before #509.
+    EbgpPathEveryRoute,
+    /// The Loc-RIB looks a prefix up again where it already holds its entry:
+    /// `get_or_insert_with` finds it, then looks it up mutably, and
+    /// selection after an insert or a withdrawal looks it up once more, as
+    /// before #522.
+    PrefixLookedUpAgain,
 }
 
 #[cfg(test)]

@@ -40,6 +40,7 @@ fn test_daemon_state_new_ebgp_gets_reject_default_when_omitted() {
         hold_time: None,
         shutdown_message: None,
         connect_retry_time: None,
+        advertisement_interval: None,
         max_prefixes_v4: None,
         max_prefixes_v6: None,
         max_prefixes_restart: None,
@@ -391,6 +392,7 @@ fn test_propagate_to_all_peers_next_hop_self_rewrites_ibgp_next_hop() {
         hold_time: None,
         shutdown_message: None,
         connect_retry_time: None,
+        advertisement_interval: None,
         max_prefixes_v4: None,
         max_prefixes_v6: None,
         max_prefixes_restart: None,
@@ -483,6 +485,7 @@ fn test_on_established_export_reject_sends_nothing() {
         hold_time: None,
         shutdown_message: None,
         connect_retry_time: None,
+        advertisement_interval: None,
         max_prefixes_v4: None,
         max_prefixes_v6: None,
         max_prefixes_restart: None,
@@ -623,17 +626,21 @@ fn test_on_terminated_propagates_withdraw_to_other_established_peers() {
             announced: vec![nlri("192.168.0.0/16")],
         },
     );
-    // Drain the propagation messages sent during on_route_update.
-    receivers
-        .get_mut(&IpAddr::V4(peer_a))
-        .unwrap()
-        .try_recv()
-        .ok();
-    receivers
-        .get_mut(&IpAddr::V4(peer_b))
-        .unwrap()
-        .try_recv()
-        .ok();
+    // Send the announcement (propagation only buffers it), and take it:
+    // peer_b must hold the route for a withdrawal to be owed. One it was
+    // never sent owes none (RFC 4271 §9.2; `AdjRibOut`'s "what the peer
+    // holds").
+    state.flush_pending();
+    let rx_b = receivers.get_mut(&IpAddr::V4(peer_b)).unwrap();
+    let mut announced = Vec::new();
+    while let Ok(msg) = rx_b.try_recv() {
+        announced.extend(msg.announced);
+    }
+    assert_eq!(
+        announced,
+        vec![nlri("192.168.0.0/16")],
+        "peer_b is sent the route"
+    );
 
     // Terminate peer_a — peer_b must receive a WITHDRAW.
     state.on_terminated(IpAddr::V4(peer_a), TerminationReason::Unclean, true);

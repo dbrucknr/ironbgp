@@ -62,6 +62,14 @@ pub const SEGMENT_ENTRIES: usize = SEGMENT_BUCKETS / 8 * 7;
 /// uses within a segment (the lowest, and the top seven).
 pub const MAX_DEPTH: u32 = 24;
 
+/// Where an entry of a [`GrowingTable`] is, from
+/// [`position`](GrowingTable::position).
+#[derive(Debug, Clone, Copy)]
+pub struct Position {
+    segment: usize,
+    bucket: usize,
+}
+
 /// A hash table of `T` that grows a segment at a time.
 ///
 /// Each method that can find or store an entry takes its `hash` and an `eq`
@@ -164,13 +172,44 @@ impl<T> GrowingTable<T> {
 
     /// The entry with `hash` for which `eq` holds.
     pub fn find(&self, hash: u64, eq: impl FnMut(&T) -> bool) -> Option<&T> {
+        #[cfg(test)]
+        probes::add();
         self.segments[self.segment_of(hash)].table.find(hash, eq)
     }
 
     /// [`find`](Self::find), mutably.
     pub fn find_mut(&mut self, hash: u64, eq: impl FnMut(&T) -> bool) -> Option<&mut T> {
+        #[cfg(test)]
+        probes::add();
         let s = self.segment_of(hash);
         self.segments[s].table.find_mut(hash, eq)
+    }
+
+    /// Where the entry with `hash` for which `eq` holds is, if there is one:
+    /// for [`at_mut`](Self::at_mut), before the table changes. Lets a caller
+    /// find an entry and then reach it mutably with one search, where
+    /// [`find`](Self::find) then [`find_mut`](Self::find_mut) are two.
+    pub fn position(&self, hash: u64, eq: impl FnMut(&T) -> bool) -> Option<Position> {
+        #[cfg(test)]
+        probes::add();
+        let segment = self.segment_of(hash);
+        self.segments[segment]
+            .table
+            .find_bucket_index(hash, eq)
+            .map(|bucket| Position { segment, bucket })
+    }
+
+    /// The entry at `at`, which [`position`](Self::position) gave with no
+    /// change to the table since. No search.
+    ///
+    /// # Panics
+    ///
+    /// If the table changed since `at` was given and its slot is now empty.
+    pub fn at_mut(&mut self, at: Position) -> &mut T {
+        self.segments[at.segment]
+            .table
+            .get_bucket_mut(at.bucket)
+            .expect("a position given since the table last changed")
     }
 
     /// Every entry, in no particular order.
@@ -245,6 +284,8 @@ impl<T> GrowingTable<T> {
 
     /// Removes and returns the entry with `hash` for which `eq` holds.
     pub fn remove(&mut self, hash: u64, eq: impl FnMut(&T) -> bool) -> Option<T> {
+        #[cfg(test)]
+        probes::add();
         let s = self.segment_of(hash);
         let removed = self.segments[s]
             .table
@@ -455,6 +496,23 @@ impl<K: Hash + Eq, V> GrowingMap<K, V> {
         None
     }
 
+    /// Stores `value` for `key`, which the map does not hold, without
+    /// looking for it first: for a caller that has just looked and found
+    /// nothing, where [`insert`](Self::insert) would look again.
+    ///
+    /// # Panics
+    ///
+    /// In a debug build, if the map holds `key`. A release build would hold
+    /// it twice.
+    pub fn insert_absent(&mut self, key: K, value: V) -> &mut V {
+        debug_assert!(!self.contains_key(&key), "insert_absent of a key held");
+        let Self { table, hasher } = self;
+        let hash = hasher.hash_one(&key);
+        &mut table
+            .insert_new(hash, (key, value), |(k, _)| hasher.hash_one(k))
+            .1
+    }
+
     /// Removes `key`, returning its value.
     pub fn remove(&mut self, key: &K) -> Option<V> {
         let hash = self.hash(key);
@@ -469,11 +527,19 @@ impl<K: Hash + Eq, V> GrowingMap<K, V> {
     pub fn get_or_insert_with(&mut self, key: K, make: impl FnOnce() -> V) -> &mut V {
         let Self { table, hasher } = self;
         let hash = hasher.hash_one(&key);
-        if table.find(hash, |(k, _)| *k == key).is_some() {
+        if crate::mutants::active(crate::mutants::Mutant::PrefixLookedUpAgain) {
+            if table.find(hash, |(k, _)| *k == key).is_some() {
+                return &mut table
+                    .find_mut(hash, |(k, _)| *k == key)
+                    .expect("just found")
+                    .1;
+            }
             return &mut table
-                .find_mut(hash, |(k, _)| *k == key)
-                .expect("just found")
+                .insert_new(hash, (key, make()), |(k, _)| hasher.hash_one(k))
                 .1;
+        }
+        if let Some(at) = table.position(hash, |(k, _)| *k == key) {
+            return &mut table.at_mut(at).1;
         }
         &mut table
             .insert_new(hash, (key, make()), |(k, _)| hasher.hash_one(k))
@@ -530,6 +596,24 @@ pub(crate) mod moved {
     pub(crate) fn take_most() -> usize {
         NOW.set(0);
         MOST.replace(0)
+    }
+}
+
+/// Searches of a [`GrowingTable`] on this thread, for the counted-cost tests:
+/// every `find`, `find_mut`, `position` and `remove`.
+#[cfg(test)]
+pub(crate) mod probes {
+    thread_local! {
+        static COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(super) fn add() {
+        COUNT.with(|c| c.set(c.get() + 1));
+    }
+
+    /// The count since the last call.
+    pub(crate) fn take() -> usize {
+        COUNT.with(|c| c.replace(0))
     }
 }
 
@@ -625,6 +709,29 @@ mod tests {
                 assert!(map.table.segments() > 8, "seed {seed}: never split");
             }
         }
+    }
+
+    /// `insert_absent` stores a key as `insert` does, through splits.
+    #[test]
+    fn insert_absent_stores_a_key_as_insert_does() {
+        let mut map = GrowingMap::new();
+        for k in 0..20_000u64 {
+            assert!(map.get_mut(&k).is_none());
+            *map.insert_absent(k, k) += 1;
+        }
+        assert_eq!(map.len(), 20_000);
+        assert!((0..20_000u64).all(|k| map.get(&k) == Some(&(k + 1))));
+        assert!(map.table.segments() > 1, "never split");
+    }
+
+    /// A debug build refuses a key the map holds.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "insert_absent of a key held")]
+    fn insert_absent_of_a_key_held_panics() {
+        let mut map = GrowingMap::new();
+        map.insert(1u32, ());
+        map.insert_absent(1, ());
     }
 
     /// Negative control: a table that never splits grows as one `hashbrown`

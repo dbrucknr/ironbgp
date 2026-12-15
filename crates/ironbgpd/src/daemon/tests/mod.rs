@@ -16,6 +16,7 @@ mod gr_phase2;
 mod handle_update_basics;
 mod import_policy;
 mod import_reject_metric;
+mod import_workload;
 mod ipv6_outbound;
 mod ipv6_peer_identity;
 mod local_capabilities;
@@ -42,6 +43,7 @@ mod selection_deferral_timer;
 mod session_lifecycle;
 mod stall;
 mod state_props;
+mod update_received_at;
 mod withdrawn_and_announced;
 
 use std::net::{IpAddr, Ipv4Addr};
@@ -184,6 +186,7 @@ pub(super) fn make_state_configured(
                 hold_time: None,
                 shutdown_message: None,
                 connect_retry_time: None,
+                advertisement_interval: None,
                 max_prefixes_v4: None,
                 max_prefixes_v6: None,
                 max_prefixes_restart: None,
@@ -385,6 +388,7 @@ pub(super) fn make_rr_state(
             hold_time: None,
             shutdown_message: None,
             connect_retry_time: None,
+            advertisement_interval: None,
             max_prefixes_v4: None,
             max_prefixes_v6: None,
             max_prefixes_restart: None,
@@ -413,6 +417,7 @@ pub(super) fn make_rr_state(
             hold_time: None,
             shutdown_message: None,
             connect_retry_time: None,
+            advertisement_interval: None,
             max_prefixes_v4: None,
             max_prefixes_v6: None,
             max_prefixes_restart: None,

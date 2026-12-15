@@ -12,6 +12,7 @@ categories.workspace = true
 keywords.workspace = true
 
 [dependencies]
+ahash = { workspace = true }
 ironbgp-credentials = { workspace = true, features = ["serde"] }
 ironbgp-policy  = { workspace = true }
 ironbgp-rib     = { workspace = true }

@@ -1113,7 +1113,7 @@ async fn listed_route(state: &Arc<RwLock<DaemonState>>) -> proto::Route {
 /// replacement is sent now.
 async fn expire_mrai(state: &Arc<RwLock<DaemonState>>) {
     let mut state = state.write().await;
-    let past = std::time::Instant::now()
+    let past = crate::daemon::MraiInstant::now()
         .checked_sub(super::MRAI + std::time::Duration::from_secs(1))
         .expect("monotonic clock far enough from its epoch");
     for (peer, ..) in PEERS {
