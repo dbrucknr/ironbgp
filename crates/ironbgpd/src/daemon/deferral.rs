@@ -189,13 +189,13 @@ impl SelectionDeferral {
     pub(crate) fn recompute(
         &mut self,
         configured_peers: impl Iterator<Item = IpAddr>,
-        peer_types: &HashMap<IpAddr, PeerType>,
-        gr_advertised_peers: &HashSet<IpAddr>,
-        gr_peer_restarting: &HashSet<IpAddr>,
-        ipv4_capable_peers: &HashSet<IpAddr>,
-        ipv6_capable_peers: &HashSet<IpAddr>,
-        eor_received: &HashSet<IpAddr>,
-        eor_received_v6: &HashSet<IpAddr>,
+        peer_types: &HashMap<IpAddr, PeerType, impl std::hash::BuildHasher>,
+        gr_advertised_peers: &HashSet<IpAddr, impl std::hash::BuildHasher>,
+        gr_peer_restarting: &HashSet<IpAddr, impl std::hash::BuildHasher>,
+        ipv4_capable_peers: &HashSet<IpAddr, impl std::hash::BuildHasher>,
+        ipv6_capable_peers: &HashSet<IpAddr, impl std::hash::BuildHasher>,
+        eor_received: &HashSet<IpAddr, impl std::hash::BuildHasher>,
+        eor_received_v6: &HashSet<IpAddr, impl std::hash::BuildHasher>,
     ) -> (bool, bool) {
         if self.v4 != Phase::Deferred && self.v6 != Phase::Deferred {
             return (false, false);
@@ -437,7 +437,7 @@ impl SelectionDeferral {
 /// See [`DaemonState::selection_needed_v4`].
 fn selection_needed<A: ironbgp_types::IpAddress + Ord>(
     loc_rib: &LocRib<A>,
-    adj_ribs_in: &HashMap<IpAddr, AdjRibIn<A>>,
+    adj_ribs_in: &HashMap<IpAddr, AdjRibIn<A>, impl std::hash::BuildHasher>,
     nlri: &Nlri<A>,
 ) -> bool {
     loc_rib.best(nlri).is_some() || adj_ribs_in.values().any(|adj| adj.get(nlri).is_some())
@@ -480,13 +480,13 @@ fn hold_fib<A: ironbgp_types::IpAddress + Ord>(
 fn family_blocks(
     peer_ip: IpAddr,
     is_v6: bool,
-    peer_types: &HashMap<IpAddr, PeerType>,
-    gr_advertised_peers: &HashSet<IpAddr>,
-    gr_peer_restarting: &HashSet<IpAddr>,
-    ipv4_capable_peers: &HashSet<IpAddr>,
-    ipv6_capable_peers: &HashSet<IpAddr>,
-    eor_received: &HashSet<IpAddr>,
-    eor_received_v6: &HashSet<IpAddr>,
+    peer_types: &HashMap<IpAddr, PeerType, impl std::hash::BuildHasher>,
+    gr_advertised_peers: &HashSet<IpAddr, impl std::hash::BuildHasher>,
+    gr_peer_restarting: &HashSet<IpAddr, impl std::hash::BuildHasher>,
+    ipv4_capable_peers: &HashSet<IpAddr, impl std::hash::BuildHasher>,
+    ipv6_capable_peers: &HashSet<IpAddr, impl std::hash::BuildHasher>,
+    eor_received: &HashSet<IpAddr, impl std::hash::BuildHasher>,
+    eor_received_v6: &HashSet<IpAddr, impl std::hash::BuildHasher>,
 ) -> bool {
     if !peer_types.contains_key(&peer_ip) {
         // Not yet established: unknown GR/EOR status — block conservatively,
@@ -494,11 +494,11 @@ fn family_blocks(
         return true;
     }
     let negotiated = if is_v6 {
-        ipv6_capable_peers
+        ipv6_capable_peers.contains(&peer_ip)
     } else {
-        ipv4_capable_peers
+        ipv4_capable_peers.contains(&peer_ip)
     };
-    if !negotiated.contains(&peer_ip) {
+    if !negotiated {
         // Established but never negotiated this family (RFC 4760 §8) — not
         // part of its wait-set at all: it has no End-of-RIB to send for it.
         return false;
@@ -515,8 +515,12 @@ fn family_blocks(
         // Peer itself has the Restart State bit set — excluded per RFC 4724 §4.1.
         return false;
     }
-    let eor_set = if is_v6 { eor_received_v6 } else { eor_received };
-    !eor_set.contains(&peer_ip)
+    let eor = if is_v6 {
+        eor_received_v6.contains(&peer_ip)
+    } else {
+        eor_received.contains(&peer_ip)
+    };
+    !eor
 }
 
 impl DaemonState {

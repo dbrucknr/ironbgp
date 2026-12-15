@@ -3,8 +3,9 @@ use std::{
     sync::Arc,
 };
 
-use ironbgp_types::{Asn, Community, NextHop, PeerType};
+use ironbgp_types::{AsPath, Asn, Community, NextHop, PeerType};
 
+use crate::mutants::{Mutant, active};
 use crate::{Route, Staleness, next_hop::NextHopTreatment};
 
 /// Returns `true` if `communities` carries an RFC 1997 well-known community
@@ -29,6 +30,60 @@ pub fn is_export_suppressed(communities: &[Community], peer_type: PeerType) -> b
             || (c.is_no_export_subconfed()
                 && matches!(peer_type, PeerType::External | PeerType::ConfedMember))
     })
+}
+
+/// The `AS_PATH` sent to an external peer for a route with `path`: its
+/// confederation segments removed (RFC 5065 §5.3) and `public_as` prepended
+/// (RFC 4271 §5.1.2).
+///
+/// The last path made on this thread is kept, with the path and AS it was
+/// made from, and given again for an equal path and the same AS: a table
+/// exported to an external peer is mostly runs of routes with one path (an
+/// origination batch, a peer's UPDATE), and making it again for each route
+/// was about four allocations a route a peer (#509). Holding the input keeps
+/// its allocation alive, so a pointer match can never be a new path at a
+/// reused address; the value is compared after the pointer, as `Arc`'s `==`
+/// does. One entry, so there is nothing to evict.
+fn ebgp_as_path(path: &Arc<AsPath>, public_as: u32) -> Arc<AsPath> {
+    type Made = Option<(Arc<AsPath>, u32, Arc<AsPath>)>;
+    thread_local! {
+        static LAST: std::cell::RefCell<Made> = const { std::cell::RefCell::new(None) };
+    }
+    LAST.with(|last| {
+        let mut last = last.borrow_mut();
+        if let Some((from, asn, made)) = &*last
+            && *asn == public_as
+            && from == path
+            && !active(Mutant::EbgpPathEveryRoute)
+        {
+            return Arc::clone(made);
+        }
+        let mut made = path.strip_confed_segments();
+        made.prepend(Asn::new(public_as));
+        let made = Arc::new(made);
+        #[cfg(test)]
+        paths_made::add();
+        *last = Some((Arc::clone(path), public_as, Arc::clone(&made)));
+        made
+    })
+}
+
+/// How many eBGP paths [`ebgp_as_path`] made on this thread, for the
+/// counted-cost test.
+#[cfg(test)]
+pub(crate) mod paths_made {
+    thread_local! {
+        static COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(super) fn add() {
+        COUNT.with(|c| c.set(c.get() + 1));
+    }
+
+    /// The count since the last call.
+    pub(crate) fn take() -> usize {
+        COUNT.with(|c| c.replace(0))
+    }
 }
 
 /// Applies eBGP outbound transforms to a route clone before insertion into
@@ -86,8 +141,7 @@ pub fn prepare_outbound(
     route.staleness = Staleness::Fresh;
     match peer_type {
         PeerType::External => {
-            route.as_path = Arc::new(route.as_path.strip_confed_segments());
-            Arc::make_mut(&mut route.as_path).prepend(Asn::new(public_as));
+            route.as_path = ebgp_as_path(&route.as_path, public_as);
             if !keeps_next_hop {
                 route.next_hop = Some(NextHop::V4(local_next_hop));
             }
@@ -134,8 +188,7 @@ pub fn prepare_outbound_v6(
     route.staleness = Staleness::Fresh;
     match peer_type {
         PeerType::External => {
-            route.as_path = Arc::new(route.as_path.strip_confed_segments());
-            Arc::make_mut(&mut route.as_path).prepend(Asn::new(public_as));
+            route.as_path = ebgp_as_path(&route.as_path, public_as);
             if !keeps_next_hop && let Some(addr) = local_ipv6 {
                 route.next_hop = Some(NextHop::V6(addr));
             }
@@ -811,3 +864,7 @@ mod tests {
         assert_eq!(out.next_hop, Some(NextHop::V6(own)));
     }
 }
+
+#[cfg(test)]
+#[path = "outbound_path_memo_tests.rs"]
+mod path_memo_tests;

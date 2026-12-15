@@ -26,7 +26,7 @@ mod reresolve_tests;
 mod size_model_tests;
 
 pub use adj_rib_in::AdjRibIn;
-pub use adj_rib_out::{AdjRibOut, InsertOutcome};
+pub use adj_rib_out::{AdjRibOut, InsertOutcome, Owed};
 pub use intern::RareAttrsInterner;
 pub use loc_rib::{BestPathChange, LocRib, RibView};
 pub use peer::PeerId;

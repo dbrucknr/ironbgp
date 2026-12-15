@@ -851,7 +851,11 @@ impl DaemonState {
 
 /// Appends `decisions` to `peer_ip`'s buffer, taking over the allocation when
 /// the buffer is empty (a full-table dump is large).
-fn buffer_decisions<D>(buffers: &mut HashMap<IpAddr, Vec<D>>, peer_ip: IpAddr, decisions: Vec<D>) {
+fn buffer_decisions<D>(
+    buffers: &mut super::state::PeerMap<Vec<D>>,
+    peer_ip: IpAddr,
+    decisions: Vec<D>,
+) {
     let buffer = buffers.entry(peer_ip).or_default();
     if buffer.is_empty() {
         *buffer = decisions;

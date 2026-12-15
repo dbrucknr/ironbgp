@@ -62,6 +62,29 @@ Never add an entry to `CHANGELOG.md` directly. Create a new file,
 and re-run CI. If a branch already edits `CHANGELOG.md`, move its entry into a
 fragment the next time it syncs with `main`.
 
+## Overlapping changes
+
+Each PR is reviewed and tested on its own, so a bug in how two PRs interact can
+pass both. When open PRs change the same state, test them together before any
+of them merges.
+
+1. **Use a combined branch when PRs overlap.** This applies when two or more
+   open PRs change the same state: Adj-RIB-Out and outbound sending, MRAI, the
+   Loc-RIB, or restart and recovery.
+   - Merge them by merge commit into a throwaway branch (`integ/<topic>-<date>`)
+     made from current `main`.
+   - Run full CI there with `gh workflow run CI --ref <branch>`, and run the
+     system model (`system_model_tests.rs`).
+   - None of them merges to `main` until that combined run passes.
+   - Each PR is still reviewed on its own, and the combined branch is never
+     merged itself.
+2. **Stack a PR on the one it builds on.** If PR B needs PR A, base B on A's
+   branch rather than on `main`, and say so in B's description. Review stays
+   small, and the merge order is explicit.
+3. **One agent or contributor owns each area at a time.** Parallel work should
+   go to different areas. Changes in one area then arrive as a stack that has
+   already been tested together, instead of as parallel PRs that conflict.
+
 ## RFC-governed behavior: implementation and testing discipline
 
 This project implements BGP and related protocols across many RFCs
