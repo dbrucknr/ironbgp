@@ -12,7 +12,7 @@ router is wrong, a session after the correction within a 180 s window
 router; its detail records the retry's pace and the time to recovery.
 
 Control `no-retry`: a new `lab-mutants` mutant, `stop-restarts:K`
-(`crates/ironbgp-session/src/lab_mutant.rs`), arms the first K automatic
-restarts and no later one; with K = 1 the corrected router is never dialled
+(`crates/ironbgp-session/src/lab_mutant.rs`), once a session has been
+Established, arms the next K automatic restarts and no later one; with K = 1 the corrected router is never dialled
 again and the verdict fails. The verdict has unit tests with five code
 mutants, each caught.
