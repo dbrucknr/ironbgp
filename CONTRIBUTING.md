@@ -66,6 +66,9 @@ Install these only for the recipes that need them:
 | Tool | Install | Needed for |
 |---|---|---|
 | Rust nightly and cargo-fuzz | `rustup toolchain install nightly` and `cargo install cargo-fuzz` | `just fuzz-build`, `just fuzz-smoke` and the other fuzz recipes |
+| cargo-llvm-cov | `rustup component add llvm-tools-preview` and `cargo install cargo-llvm-cov --locked` | the coverage commands in [Fuzz and coverage](docs/src/commands/fuzz-coverage.md#coverage); CI's coverage job runs the same |
+| cargo-mutants | `cargo install cargo-mutants --locked` | mutation checks: `cargo mutants --in-diff <diff>` or `cargo mutants -p <crate>`, to show which changes no test catches ([#617](https://github.com/dbrucknr/ironbgp/issues/617)) |
+| containerlab | [install guide](https://containerlab.dev/install/); run as root or in the `clab_admins` group | the lab recipes (`just lab`, `just lab-judge` and others; see [lab/README.md](lab/README.md)) |
 | Kani 0.68.0 | `cargo install --locked kani-verifier --version 0.68.0`, then `cargo kani setup` | `just kani` |
 | mdbook 0.5.4 and mdbook-linkcheck2 0.13.0 | `cargo install mdbook --version 0.5.4 --locked` and `cargo install mdbook-linkcheck2 --version 0.13.0 --locked` | `just docs-build`, `just docs-serve` |
 | An MRT table dump | `curl -O https://data.ris.ripe.net/rrc00/latest-bview.gz` | `just mrt ./latest-bview.gz`: replays a full table into ironbgpd ([docs](docs/src/commands/benchmarks.md)) |
