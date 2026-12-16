@@ -353,6 +353,21 @@ async fn judge_controls(a: &JudgeArgs, mutant_image: &str, scenario: &str) -> Ex
                 Scenario::ControllerRestart,
                 &[],
             ),
+            // A refused peer corrected (#164): the session must come back by
+            // the speaker's own retry; without it (the `lab-mutants`
+            // ironbgpd retries once, then never), it must not.
+            (
+                "corrected-peer-baseline",
+                None,
+                Scenario::CorrectedPeer,
+                &[],
+            ),
+            (
+                "no-retry",
+                Some(Mutant::StopRestarts(1)),
+                Scenario::CorrectedPeer,
+                &[],
+            ),
         ];
         if a.graceful_restart {
             // The Graceful Restart controls (#283), each a defect of the

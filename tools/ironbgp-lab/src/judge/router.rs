@@ -26,6 +26,10 @@ use super::wire;
 use crate::evidence::RunDir;
 use crate::exec::{docker_exec, now, run_ok};
 
+/// The AS the router claims in `corrected-peer` (RFC 6996 private use):
+/// not the 64497 the speaker is configured to expect.
+pub const WRONG_AS: u32 = 64511;
+
 /// Which router the lab runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, clap::ValueEnum)]
 pub enum Kind {
@@ -258,6 +262,54 @@ impl Router {
             }
         }
         Ok((ribs, filtered))
+    }
+
+    /// `corrected-peer` (#164): the router's OPEN to the speaker carries the
+    /// wrong AS, 64511 (`local-as 64511 no-prepend replace-as` on the
+    /// neighbour), which the speaker must refuse (RFC 4271 §6.2: "If the
+    /// Autonomous System field of the OPEN message is unacceptable, then the
+    /// Error Subcode MUST be set to Bad Peer AS"); `wrong = false` removes
+    /// it again. Either change resets the session at the router.
+    ///
+    /// # Errors
+    ///
+    /// When the router refuses the change.
+    pub async fn wrong_peer_as(&self, wrong: bool) -> Result<(), String> {
+        match self.kind {
+            Kind::Frr => {
+                let line = if wrong {
+                    format!("neighbor {SPEAKER_V4} local-as {WRONG_AS} no-prepend replace-as")
+                } else {
+                    format!("no neighbor {SPEAKER_V4} local-as {WRONG_AS}")
+                };
+                docker_exec(
+                    &self.container,
+                    &[
+                        "vtysh",
+                        "-c",
+                        "configure terminal",
+                        "-c",
+                        "router bgp 64497",
+                        "-c",
+                        &line,
+                    ],
+                    Duration::from_secs(30),
+                )
+                .await
+                .map(|_| ())
+            }
+            Kind::Xrd => {
+                let line = if wrong {
+                    format!("local-as {WRONG_AS} no-prepend replace-as")
+                } else {
+                    "no local-as".to_owned()
+                };
+                self.configure(&format!(
+                    "router bgp 64497\n neighbor {SPEAKER_V4}\n  {line}\n !\n!\n"
+                ))
+                .await
+            }
+        }
     }
 
     /// XRd: applies configuration lines and commits (XR's ZTP helper, as

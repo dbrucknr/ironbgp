@@ -2783,6 +2783,17 @@ impl<T: BgpTransport> Session<T> {
     /// reached.
     fn start_idle_hold_timer(&mut self) {
         let now = Instant::now();
+        // The lab judge's negative control for the corrected peer (#164,
+        // #283): the session stops retrying (`crate::lab_mutant`).
+        #[cfg(feature = "lab-mutants")]
+        if !crate::lab_mutant::automatic_restart_allowed() {
+            self.deadlines.cancel(Timer::IdleHold);
+            tracing::warn!(
+                peer = %self.config.peer_addr,
+                "LAB MUTANT: no automatic restart; the session stays Idle"
+            );
+            return;
+        }
         if let Some(hold) = self.damping.idle_hold(now, self.refused_by_peer) {
             tracing::debug!(
                 peer = %self.config.peer_addr,

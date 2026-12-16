@@ -1,0 +1,292 @@
+//! A peer corrected after it was refused (#164, #283): the verdict
+//! `judge.corrected_peer`.
+//!
+//! The router's OPEN carries the wrong AS, so the speaker refuses it; the
+//! router's configuration is then corrected, and nothing is done to
+//! ironbgpd. The per-peer session owns retry after a protocol failure
+//! (#164's contract; ADR-023: an `IdleHoldTimer` that doubles from 1 s to at
+//! most 60 s, and a bound only after a peer's refusing Cease, which a Bad
+//! Peer AS is not), so a session must come up again by itself, and the
+//! router must end with exactly the desired set. The router is passive in
+//! this scenario: it never dials, so only the speaker's retry can bring the
+//! session back.
+//!
+//! A pure function of the harness's record ([`Corrected`]) and the session
+//! capture, tested here against hand-made inputs, each with the defect it
+//! must catch.
+
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use super::checks::Check;
+use super::wire::{Capture, Kind};
+
+/// What the harness did and saw.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Corrected {
+    /// When the router was given the wrong AS.
+    pub wrong_at: f64,
+    /// When its configuration was corrected.
+    pub corrected_at: f64,
+    /// How long the harness waited for the session after the correction.
+    pub window_s: f64,
+    /// The first read of the router's table after the new session that
+    /// held exactly the desired set: when the read began and ended.
+    pub table_at: Option<(f64, f64)>,
+}
+
+/// One connection, by its first message.
+fn first_msg(cap: &Capture, stream: u64) -> Option<f64> {
+    cap.msgs
+        .iter()
+        .filter(|m| m.stream == stream)
+        .map(|m| m.t)
+        .reduce(f64::min)
+}
+
+/// `judge.corrected_peer`: while the router claimed the wrong AS the
+/// speaker refused its OPEN (a NOTIFICATION from the speaker after the
+/// router's OPEN, on a connection that never carried an UPDATE), more than
+/// once; after the correction a session came up (an UPDATE or End-of-RIB
+/// from the speaker on a connection begun after it) within the harness's
+/// window, and the router then held exactly the desired set.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn corrected_peer_check(c: &Corrected, cap: &Capture) -> Check {
+    let mut problems = Vec::new();
+    if !(c.wrong_at > 0.0 && c.corrected_at > c.wrong_at) {
+        problems.push(format!(
+            "no misconfiguration recorded (wrong at {:.3}, corrected at {:.3})",
+            c.wrong_at, c.corrected_at
+        ));
+    }
+    let sessions = cap.sessions();
+    // Connections refused by the speaker while the router was wrong.
+    let mut streams: Vec<u64> = cap.msgs.iter().map(|m| m.stream).collect();
+    streams.sort_unstable();
+    streams.dedup();
+    let refused: Vec<(u64, f64)> = streams
+        .iter()
+        .filter(|s| !sessions.contains(s))
+        .filter_map(|s| {
+            let on: Vec<_> = cap.msgs.iter().filter(|m| m.stream == *s).collect();
+            let open = on
+                .iter()
+                .filter(|m| !m.from_speaker && matches!(m.kind, Kind::Open(_)))
+                .map(|m| m.t)
+                .reduce(f64::min)?;
+            let note = on
+                .iter()
+                .filter(|m| m.from_speaker && matches!(m.kind, Kind::Notification))
+                .map(|m| m.t)
+                .reduce(f64::min)?;
+            (note >= open && open >= c.wrong_at && open < c.corrected_at).then_some((*s, open))
+        })
+        .collect();
+    if refused.len() < 2 {
+        problems.push(format!(
+            "{} OPEN(s) refused by the speaker while the router was wrong: fewer than two, so the retry while refused is not shown",
+            refused.len()
+        ));
+    }
+    let gaps: Vec<f64> = refused.windows(2).map(|w| w[1].1 - w[0].1).collect();
+    // The first session after the correction.
+    let after = sessions
+        .iter()
+        .filter_map(|s| first_msg(cap, *s).map(|t| (*s, t)))
+        .filter(|(_, t)| *t >= c.corrected_at)
+        .min_by(|a, b| a.1.total_cmp(&b.1));
+    let established = after.and_then(|(s, _)| {
+        let ka = |side: bool| {
+            cap.msgs
+                .iter()
+                .filter(|m| m.stream == s && m.from_speaker == side)
+                .filter(|m| matches!(m.kind, Kind::Keepalive))
+                .map(|m| m.t)
+                .reduce(f64::min)
+        };
+        Some(ka(true)?.max(ka(false)?))
+    });
+    match after {
+        None => problems.push(format!(
+            "no session after the correction at {:.3}, in the {} s the harness waited: the speaker did not retry",
+            c.corrected_at, c.window_s
+        )),
+        Some((s, t)) => {
+            if !cap
+                .msgs
+                .iter()
+                .any(|m| m.stream == s && m.from_speaker && matches!(m.kind, Kind::Open(_)))
+            {
+                problems.push(format!("session {s} at {t:.3} has no OPEN from the speaker"));
+            }
+            if established.is_none() {
+                problems.push(format!(
+                    "session {s} at {t:.3}: no KEEPALIVE each way, so not shown Established"
+                ));
+            }
+        }
+    }
+    if after.is_some() && c.table_at.is_none() {
+        problems.push("the router never held exactly the desired set after the new session".into());
+    }
+    let n = problems.len();
+    Check {
+        id: "judge.corrected_peer".into(),
+        pass: n == 0,
+        reason: if n == 0 {
+            String::new()
+        } else {
+            format!("{n} problem(s); first: {}", problems[0])
+        },
+        detail: json!({
+            "wrong_at": c.wrong_at, "corrected_at": c.corrected_at, "window_s": c.window_s,
+            "refused": refused.iter().map(|(s, t)| json!({"stream": s, "router_open": t})).collect::<Vec<_>>(),
+            "seconds_between_refused_attempts": gaps,
+            "session_after": after.map(|(s, t)| json!({"stream": s, "first_message": t})),
+            "correction_to_first_message_s": after.map(|(_, t)| t - c.corrected_at),
+            "correction_to_established_s": established.map(|t| t - c.corrected_at),
+            "correction_to_table_s": c.table_at.map(|(_, b)| b - c.corrected_at),
+            "table_read": c.table_at,
+            "problems": problems,
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::judge::model::Family;
+    use crate::judge::wire::Msg;
+
+    fn msg(t: f64, stream: u64, from_speaker: bool, kind: Kind) -> Msg {
+        Msg {
+            t,
+            stream,
+            from_speaker,
+            kind,
+        }
+    }
+
+    /// A session (stream 0) up to 10; the router is made wrong at 10 and
+    /// corrected at 40. The speaker dials at 11, 13, 17, 25 (streams 1 to 4)
+    /// and refuses each OPEN; at 41 it dials (stream 5) and the session
+    /// comes up, End-of-RIB at 41.5; the table read matched at 42 to 43.
+    fn record() -> (Corrected, Capture) {
+        let c = Corrected {
+            wrong_at: 10.0,
+            corrected_at: 40.0,
+            window_s: 180.0,
+            table_at: Some((42.0, 43.0)),
+        };
+        let mut msgs = vec![
+            msg(1.0, 0, true, Kind::Open(None)),
+            msg(1.0, 0, false, Kind::Open(None)),
+            msg(2.0, 0, true, Kind::EndOfRib(Family::Ipv4)),
+            msg(10.0, 0, false, Kind::Notification),
+        ];
+        for (i, t) in [11.0, 13.0, 17.0, 25.0].iter().enumerate() {
+            let s = i as u64 + 1;
+            msgs.push(msg(*t, s, true, Kind::Open(None)));
+            msgs.push(msg(t + 0.01, s, false, Kind::Open(None)));
+            msgs.push(msg(t + 0.02, s, true, Kind::Notification));
+        }
+        msgs.extend([
+            msg(41.0, 5, true, Kind::Open(None)),
+            msg(41.01, 5, false, Kind::Open(None)),
+            msg(41.02, 5, true, Kind::Keepalive),
+            msg(41.03, 5, false, Kind::Keepalive),
+            msg(41.5, 5, true, Kind::EndOfRib(Family::Ipv4)),
+        ]);
+        msgs.sort_by(|a, b| a.t.total_cmp(&b.t));
+        (
+            c,
+            Capture {
+                msgs,
+                ..Capture::default()
+            },
+        )
+    }
+
+    #[test]
+    fn a_peer_corrected_and_dialled_again_passes() {
+        let (c, cap) = record();
+        let k = corrected_peer_check(&c, &cap);
+        assert!(k.pass, "{}", k.reason);
+        assert_eq!(k.detail["refused"].as_array().unwrap().len(), 4);
+        // The retry's pace, as ADR-023 doubles it: 2, 4, 8 s.
+        let gaps: Vec<f64> = k.detail["seconds_between_refused_attempts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|g| g.as_f64().unwrap())
+            .collect();
+        assert_eq!(gaps.len(), 3);
+        for (g, want) in gaps.iter().zip([2.0, 4.0, 8.0]) {
+            assert!((g - want).abs() < 1e-9, "{gaps:?}");
+        }
+        assert!((k.detail["correction_to_established_s"].as_f64().unwrap() - 1.03).abs() < 1e-9);
+    }
+
+    /// Control: the speaker stopped retrying (the `stop-restarts` mutant):
+    /// no session after the correction.
+    #[test]
+    fn no_retry_after_the_correction_fails() {
+        let (c, mut cap) = record();
+        cap.msgs.retain(|m| m.stream != 5);
+        let k = corrected_peer_check(&c, &cap);
+        assert!(!k.pass);
+        assert!(k.reason.contains("did not retry"), "{}", k.reason);
+    }
+
+    /// Control: a session that came up before the correction (the router
+    /// never refused, or the record is wrong) is not one after it.
+    #[test]
+    fn a_session_before_the_correction_does_not_count() {
+        let (mut c, cap) = record();
+        c.corrected_at = 50.0;
+        let k = corrected_peer_check(&c, &cap);
+        assert!(!k.pass);
+        assert!(
+            k.reason.contains("no session after the correction"),
+            "{}",
+            k.reason
+        );
+    }
+
+    /// Control: no refused OPEN (the misconfiguration did nothing): the
+    /// scenario shows no recovery.
+    #[test]
+    fn without_a_refusal_the_scenario_shows_nothing() {
+        let (c, mut cap) = record();
+        cap.msgs
+            .retain(|m| !(m.from_speaker && matches!(m.kind, Kind::Notification)));
+        let k = corrected_peer_check(&c, &cap);
+        assert!(!k.pass);
+        assert!(k.reason.contains("refused by the speaker"), "{}", k.reason);
+    }
+
+    /// Controls: the table never matched; the new session never reached
+    /// Established; no misconfiguration recorded.
+    #[test]
+    fn an_incomplete_recovery_fails() {
+        let (mut c, cap) = record();
+        c.table_at = None;
+        assert!(
+            corrected_peer_check(&c, &cap)
+                .reason
+                .contains("never held exactly")
+        );
+        let (c, mut cap) = record();
+        cap.msgs
+            .retain(|m| !(m.stream == 5 && !m.from_speaker && matches!(m.kind, Kind::Keepalive)));
+        assert!(
+            corrected_peer_check(&c, &cap)
+                .reason
+                .contains("Established")
+        );
+        let (mut c, cap) = record();
+        c.wrong_at = 0.0;
+        assert!(!corrected_peer_check(&c, &cap).pass);
+    }
+}

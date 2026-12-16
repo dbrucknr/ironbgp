@@ -90,6 +90,13 @@ pub enum Mutant {
     /// FIN or RST reaches the router: a process kill, not a host loss:
     /// `judge.host_loss`. `host-loss-noisy:1`.
     HostLossNoisy(u64),
+    /// Not the driver's: the `lab-mutants` ironbgpd, run with
+    /// `IRONBGP_LAB_MUTANT=stop-restarts:K`, arms its first K automatic
+    /// restarts and no later one (ADR-023's `IdleHoldTimer`): the retry of
+    /// #164 gone. Under `corrected-peer` the peer is corrected long after
+    /// those K retries, so nothing dials it again: `judge.corrected_peer`.
+    /// `stop-restarts:1`.
+    StopRestarts(u64),
 }
 
 impl Mutant {
@@ -122,6 +129,7 @@ impl Mutant {
             "no-complete-replay" => Mutant::NoCompleteReplay(n),
             "host-loss-fresh-state" => Mutant::HostLossFreshState(n),
             "host-loss-noisy" => Mutant::HostLossNoisy(n),
+            "stop-restarts" => Mutant::StopRestarts(n),
             _ => return Err(format!("mutant {s:?}: unknown kind")),
         })
     }
@@ -140,6 +148,7 @@ impl Mutant {
                 "judge.gr.open"
             }
             Mutant::HostLossNoisy(_) => "judge.host_loss",
+            Mutant::StopRestarts(_) => "judge.corrected_peer",
             Mutant::GrWithdrawStop(_) => "judge.gr.retained",
             Mutant::NoCompleteReplay(_) => "judge.gr.eor",
         }
@@ -157,6 +166,7 @@ impl Mutant {
                 | Mutant::GrNoCrashF(_)
                 | Mutant::HostLossFreshState(_)
                 | Mutant::HostLossNoisy(_)
+                | Mutant::StopRestarts(_)
         )
     }
 
@@ -182,6 +192,7 @@ impl Mutant {
         match self {
             Mutant::DuplicateUpdates(n) => Some(format!("duplicate-updates:{n}")),
             Mutant::DropWithdrawals(k) => Some(format!("drop-withdrawals:{k}")),
+            Mutant::StopRestarts(k) => Some(format!("stop-restarts:{k}")),
             _ => None,
         }
     }
