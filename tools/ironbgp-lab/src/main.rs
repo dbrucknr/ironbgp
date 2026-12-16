@@ -318,8 +318,10 @@ async fn judge_controls(a: &JudgeArgs, mutant_image: &str, scenario: &str) -> Ex
             "judge.rib.set.ipv6",
             "judge.wire.set.ipv4",
             "judge.wire.set.ipv6",
-            "judge.latency.ipv4",
-            "judge.latency.ipv6",
+            "judge.latency.wire.ipv4",
+            "judge.latency.wire.ipv6",
+            "judge.latency.session_end.ipv4",
+            "judge.latency.session_end.ipv6",
         ];
         let mut cases: Vec<(&str, Option<Mutant>, Scenario, &[&str])> = vec![
             ("baseline", None, s, &[]),
@@ -1089,7 +1091,11 @@ async fn rejudge(dir: &Path, work: &Path) -> Result<bool, String> {
         };
         println!("{id}: recorded {}, now {} ({mark})", shown(wp), shown(ip));
     }
-    if let Some(c) = r.checks.iter().find(|c| c.id.starts_with("judge.latency")) {
+    if let Some(c) = r
+        .checks
+        .iter()
+        .find(|c| c.id.starts_with("judge.latency.wire"))
+    {
         for e in c.detail["session_ends"].as_array().into_iter().flatten() {
             println!("session end: {e}");
         }
