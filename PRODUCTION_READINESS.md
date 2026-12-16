@@ -225,9 +225,12 @@ interleaved runs):
   second; 5.9 s with the store off). The store now flushes by group commit
   (#548, ADR-088): one flush covers every write made before it began, and a
   batch writes its entries ahead, so it makes a few flushes rather than one per
-  hold (counted in process: 58 flushes for 2,436 holds at 2.9M). **Open:**
-  re-run that measurement (`urgent_during_batch.rs` with the store on) to show
-  the load time and that the 28 ms p99 holds, and run it on the target disk.
+  hold (counted in process: 58 flushes for 2,436 holds at 2.9M). Re-measured
+  on `main` at `3f4d347` (2026-12-15, quiet host, NVMe, 3 runs per arm
+  interleaved; [results](tools/ironbgp-stress/results/2026-12-15-quiet-window.md)):
+  loading took 5.9 s with the store on against 4.8 s off (+24 %); a block
+  during the load reached the peer in 15 ms at p99 and during the withdrawal in
+  22 ms; no change waited past one hold. **Open:** run it on the target disk.
 
 Re-evaluation after a kernel routing-table change (#421, ADR-034) re-runs
 selection only for the prefixes whose next hop resolves differently, 4,096

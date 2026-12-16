@@ -32,6 +32,10 @@ Runs so far:
   matrix, 2026-12-02 matrix A at 1M and 3M, and 2.9M routes with 1 and 2
   receivers; with the inbound head-to-head and a same-session comparison of
   ironbgpd builds. Measured on threads 0–15 of a shared host.
+- [2026-12-15-quiet-window.md](2026-12-15-quiet-window.md): `main` at `3f4d347`
+  on a quiet host: a single change during a 2.9M-route load with the
+  originated-route store on, the one-receiver 3M capacity rows for IPv4 and
+  IPv6, and a 900 s churn soak used as a drift check.
 
 ## Adding a run
 
