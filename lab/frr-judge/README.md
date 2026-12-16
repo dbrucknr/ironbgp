@@ -93,7 +93,7 @@ which records each `SetExportDefault`.
 | `judge.wire.attrs.<f>` | a route as last sent differs from the expected one, including LOCAL_PREF or an unknown attribute on the wire |
 | `judge.last_intent.<f>` | a prefix requested more than once does not end, on the wire and in the router, in its last requested state |
 | `judge.latency.wire.<f>` | a request not replaced within its limit is not carried out within that limit by an UPDATE from the speaker captured on the wire, measured from its ledger time to the first UPDATE that puts the prefix in the requested state; p50, p99 and max are reported, from those UPDATEs only. The limit is `--latency-limit` (60 s) for an announcement and `--withdraw-limit` (10 s) for a withdrawal. The time is the capture's, on the router's side of the link: it is not when the router processed the UPDATE, which the lab does not observe. A withdrawal that nothing but a session's end satisfied within the limit is judged by `judge.latency.session_end` instead, and counted here as `satisfied_by_session_end`; one that a later session's end, past the limit, hides from every end state fails here |
-| `judge.latency.session_end.<f>` | a withdrawal was satisfied only because its session ended, which takes the router's routes from that session away, and the end cannot stand in for it: the scenario does not end sessions on purpose (only `flap`, `restart`, `speaker-outage`, `host-loss`, `partition-long` and `router-restart` do; in every other scenario, `partition-short` included, the session must survive), the end is dated only by the session's last message, or the router's table, read at the end of the run on a later session, does not show the route absent while the withdrawal is still in force (a later request replaced it, or the router still holds it). A session's end is dated by the connection's first FIN or RST in the capture, the next session's start, or a negotiated Hold Time after the speaker's last message on it (RFC 4271 §4.2, §6.5), whichever is first (`session_ends` in `judge.json` gives each bound and which decided); a time decided by the Hold Time is inferred from the router's Hold Timer, not observed (`time_inferred_from_hold_time`). This verdict shows the route left the router; it never shows that ironbgpd sent a withdrawal (#606) |
+| `judge.latency.session_end.<f>` | a withdrawal was satisfied only because its session ended, which takes the router's routes from that session away, and the end cannot stand in for it: the scenario does not end sessions on purpose (only `flap`, `restart`, `speaker-outage`, `host-loss`, `corrected-peer`, `partition-long` and `router-restart` do; in every other scenario, `partition-short` included, the session must survive), the end is dated only by the session's last message, or the router's table, read at the end of the run on a later session, does not show the route absent while the withdrawal is still in force (a later request replaced it, or the router still holds it). A session's end is dated by the connection's first FIN or RST in the capture, the next session's start, or a negotiated Hold Time after the speaker's last message on it (RFC 4271 §4.2, §6.5), whichever is first (`session_ends` in `judge.json` gives each bound and which decided); a time decided by the Hold Time is inferred from the router's Hold Timer, not observed (`time_inferred_from_hold_time`). This verdict shows the route left the router; it never shows that ironbgpd sent a withdrawal (#606) |
 | `judge.timers` | the speaker's own timers, as far as the capture shows them: on a session, outside link cuts, the speaker sent nothing for as long as the negotiated Hold Time (its KeepaliveTimer let the router's Hold Timer run out; RFC 4271 §4.4: KEEPALIVEs are exchanged "often enough not to cause the Hold Timer to expire"); or the router sent nothing for the Hold Time on a working link and the speaker still sent something other than a NOTIFICATION after its own Hold Timer ran out (§6.5: "the NOTIFICATION message with the Hold Timer Expired Error Code is sent and the BGP connection is closed"). No scenario leaves the router silent on a working link, and a Hold Timer expiry inside a link cut cannot be judged (what crosses after the restore may be retransmitted), so the speaker's own Hold Timer is unproven in every current run; `judge.json` says so (`speaker_hold_timer`) and lists the expiries it could not judge |
 | `judge.churn.<f>` | in any session, an UPDATE repeats what the router already holds (RFC 4271 §9.2: "SHOULD NOT advertise ... the same BGP route as was previously advertised"; a ROUTE-REFRESH from the router allows each prefix of its family one unchanged copy, used up once), moves a prefix to a state nobody asked for or back past one already delivered (a withdraw and re-announce nobody asked for), or a prefix changes more often than it was asked to, plus one resynchronisation per session |
 | `judge.refusal.<f>` | (`low`, `refusal`) the routes FRR's policy refused are not exactly those the ledger put in the refused ranges, or none were sent there |
@@ -157,6 +157,7 @@ Every scenario drives both families, interleaved, except `v4-only` and
 | `partition-long` | the same, with the cut lasting the hold time plus 15 s: both hold timers expire inside it, and a new session must bring the router to the controller's table; expects two sessions |
 | `speaker-outage` | a table, two routes per family with a lifetime of 8 s; ironbgpd killed (SIGKILL) 3 s later. While it is down (the new process holds its sessions for the replay, or has not been sent it yet) the controller withdraws two routes per family, the lifetime ends (the controller withdraws those two), and one new route per family is wanted; the new process is sent the resulting table (and, with `--graceful-restart`, `CompleteReplay`). Expects two sessions and two starts |
 | `host-loss` | as `speaker-outage`, but the speaker's host is lost rather than its process: its side of the link silenced, its container destroyed, for the hold time plus 15 s, then a new container (see "Host loss" below); expects two sessions and two starts, in two containers |
+| `corrected-peer` | a table; then the router's OPEN claims the wrong AS (64511, `local-as` on the neighbour), so the speaker refuses it, and the router is passive, so only the speaker dials; changes while it is refused; after 30 s the router is corrected and nothing is done to ironbgpd; the session must come back by the speaker's own retry, and the router hold exactly the desired set (see "A corrected peer" below); expects two sessions |
 | `load` | `--routes` IPv4 /32s (default 20,000; up to 3,956,893 from 100.64.0.0/10, which leaves room for the bursts' new prefixes; larger sizes are refused before anything is deployed) and a quarter as many IPv6 /64s, `--batch` (2,000) per RPC; three bursts of churn on 2% of the table (a third withdrawn, a third changed, a third new); a `--soak` (30 s) of single changes at `--soak-rate` (20/s) |
 
 `--routes 2900000` is accepted; at that size the runner and FRR's JSON need
@@ -323,6 +324,45 @@ routes meanwhile is given by the Graceful Restart rule that applies, and,
 at FRR with Graceful Restart, by its table read during the outage. These
 are one run's figures on a shared machine, not claims about ironbgpd.
 
+## A corrected peer (`corrected-peer`)
+
+#164 made the per-peer session retry after every teardown that is not an
+operator's (a refused OPEN included): ADR-023's `IdleHoldTimer` waits 1 s,
+doubling per restart after a short session up to 60 s, and stops only after
+ten consecutive refusing Ceases (RFC 4486 §4), which a Bad Peer AS is not.
+`corrected-peer` checks that from the router:
+
+1. A table, the session up. The router's configuration makes it passive
+   toward the speaker for the whole run (FRR `neighbor ... passive`, XR
+   `session-open-mode passive-only`), so the router never dials: a session
+   can come back only by the speaker's retry.
+2. The router's OPEN is given the wrong AS (`local-as 64511 no-prepend
+   replace-as`), which resets the session. The speaker must refuse it (RFC
+   4271 §6.2: "If the Autonomous System field of the OPEN message is
+   unacceptable, then the Error Subcode MUST be set to Bad Peer AS"), and
+   retry. The controller makes changes meanwhile.
+3. After 30 s the router is corrected. ironbgpd is neither restarted nor
+   reconfigured, and no `StartPeer` is sent.
+4. The runner waits up to 180 s (three times ADR-023's longest hold) for
+   the session, then reads the router until it holds exactly the desired
+   set, and makes more changes.
+
+| Verdict | Fails when |
+|---|---|
+| `judge.corrected_peer.refused` | the precondition: the speaker refused fewer than two of the router's OPENs while it was wrong (no retry shown, or no refusal), or no misconfiguration was recorded |
+| `judge.corrected_peer.recovered` | no session (an UPDATE or End-of-RIB from the speaker) began after the correction; it never had a KEEPALIVE each way, or had them later than the 180 s window; or the router never held exactly the desired set after it. Both verdicts' detail gives the refused attempts and the seconds between them (the retry's pace), and the time from the correction to the new session, to Established and to the table |
+
+The controls sweep runs it twice: `corrected-peer-baseline`, which must
+pass, and `no-retry` (`--mutant stop-restarts:3`), with the `lab-mutants`
+ironbgpd arming three automatic restarts after its first Established
+session ends and no more. With ADR-023's doubling hold the three are
+refused within about the first 7 to 10 s of the 30 s the router is wrong
+(twice that still fits), so `.refused` passes, and the corrected router is
+never dialled again: the control must fail `judge.corrected_peer.recovered`.
+It is caught by the missing recovery, not by a short refused phase: with
+the recovery's checks disabled it is not caught
+(`the_no_retry_control_fails_on_the_recovery_alone`).
+
 ## Running it
 
 Requirements as for the other labs (`../README.md`, "Running it"): Linux,
@@ -364,7 +404,7 @@ tshark -r captures/session.pcap -Y 'bgp.nlri_prefix == 198.18.0.1 || bgp.withdra
 
 `just lab-judge-controls` runs the `low` scenario five times, then `flap`
 twice, `policy-reject` once, `controller-restart` once and, against FRR,
-`partition-short` three times. Each baseline must pass; each control must fail the named verdict in **both** families, and
+`partition-short` three times, and `corrected-peer` twice. Each baseline must pass; each control must fail the named verdict in **both** families, and
 that verdict must have run, and nothing but judge verdicts may fail
 (`control_case`): a control whose router read or capture failed would fail
 its verdict for that reason alone, so it does not count.
@@ -381,6 +421,8 @@ its verdict for that reason alone, so it does not count.
 | `partition-short-baseline` | none, under `partition-short` | nothing |
 | `partition-noop` (`--mutant partition-noop:1`, under `partition-short`) | the lab records the cut but leaves the link up | `judge.partition` |
 | `partition-overrun` (`--mutant partition-overrun:1`, under `partition-short`) | the cut lasts the hold time plus 15 s, so the session the scenario expects to survive is lost | `judge.sessions` |
+| `corrected-peer-baseline` | none, under `corrected-peer` | nothing |
+| `no-retry` (`--mutant stop-restarts:3`, under `corrected-peer`) | the `lab-mutants` ironbgpd, once its session has been Established, arms three more automatic restarts (all refused while the router is wrong) and no later one: the retry #164 added, gone | `judge.corrected_peer.recovered` |
 | `session-lost-after-empty` (`--mutant lost-session:1`, under `policy-reject`) | once the export policy has emptied the router's table, the lab shuts the session down at the router (`neighbor shutdown`), which the scenario does not declare | `judge.sessions`, while the set and latency verdicts pass: an empty table looks the same with or without a session |
 
 The first three are in the driver: it records what the scenario asked for

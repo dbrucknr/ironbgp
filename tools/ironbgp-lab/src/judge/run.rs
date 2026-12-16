@@ -143,6 +143,29 @@ pub fn gr_router_config(conf: &str) -> Result<String, String> {
     ))
 }
 
+/// The router's configuration with the speaker's neighbour passive: the
+/// router never dials it, so in `corrected-peer` only the speaker's own
+/// retry can bring the session back (FRR: `neighbor <speaker> passive`; XR:
+/// `session-open-mode passive-only`).
+///
+/// # Errors
+///
+/// When the configuration does not name the neighbour where expected.
+pub fn passive_router_config(conf: &str, kind: router::Kind) -> Result<String, String> {
+    let (anchor, line) = match kind {
+        router::Kind::Frr => (
+            " neighbor 198.51.100.2 remote-as 64496\n",
+            " neighbor 198.51.100.2 passive\n",
+        ),
+        router::Kind::Xrd => ("  remote-as 64496\n", "  session-open-mode passive-only\n"),
+    };
+    let at = conf
+        .find(anchor)
+        .ok_or_else(|| format!("the router's configuration has no {:?}", anchor.trim()))?
+        + anchor.len();
+    Ok(format!("{}{line}{}", &conf[..at], &conf[at..]))
+}
+
 /// The harness's own assertions, beside the judge's verdicts.
 pub mod id {
     pub const DEPLOY: &str = "harness.deploy";
@@ -290,9 +313,15 @@ pub async fn one(opts: &Opts, tag: &str) -> Result<(Report, PathBuf), String> {
     if let Some(spec) = opts.mutant.and_then(Mutant::daemon_spec) {
         env.push(("IRONBGP_LAB_SPEAKER_ENV_MUTANT".to_owned(), spec));
     }
+    let read =
+        |p: PathBuf| std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()));
+    let write = |p: &PathBuf, text: &str| -> Result<(), String> {
+        if let Some(d) = p.parent() {
+            std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+        }
+        std::fs::write(p, text).map_err(|e| format!("{}: {e}", p.display()))
+    };
     if opts.graceful_restart {
-        let read =
-            |p: PathBuf| std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()));
         let mut speaker =
             gr_speaker_config(&read(opts.lab_dir.join("../common/speaker/ironbgpd.toml"))?)?;
         for (k, v) in opts
@@ -302,26 +331,30 @@ pub async fn one(opts: &Opts, tag: &str) -> Result<(Report, PathBuf), String> {
         {
             speaker = set_setting(&speaker, k, v);
         }
-        let router_file = match opts.router {
-            router::Kind::Frr => "router/frr.conf",
-            router::Kind::Xrd => "router/xrd.cfg",
-        };
-        let router = gr_router_config(&read(opts.lab_dir.join(router_file))?)?;
         let sp = dir.path("config/ironbgpd.toml");
-        let rp = dir.path(&format!(
-            "config/{}",
-            router_file.trim_start_matches("router/")
-        ));
-        for (p, text) in [(&sp, &speaker), (&rp, &router)] {
-            if let Some(d) = p.parent() {
-                std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
-            }
-            std::fs::write(p, text).map_err(|e| format!("{}: {e}", p.display()))?;
-        }
+        write(&sp, &speaker)?;
         env.push((
             "IRONBGP_LAB_SPEAKER_CONF".to_owned(),
             sp.display().to_string(),
         ));
+    }
+    if opts.graceful_restart || opts.scenario == Scenario::CorrectedPeer {
+        let router_file = match opts.router {
+            router::Kind::Frr => "router/frr.conf",
+            router::Kind::Xrd => "router/xrd.cfg",
+        };
+        let mut router = read(opts.lab_dir.join(router_file))?;
+        if opts.graceful_restart {
+            router = gr_router_config(&router)?;
+        }
+        if opts.scenario == Scenario::CorrectedPeer {
+            router = passive_router_config(&router, opts.router)?;
+        }
+        let rp = dir.path(&format!(
+            "config/{}",
+            router_file.trim_start_matches("router/")
+        ));
+        write(&rp, &router)?;
         env.push((
             "IRONBGP_LAB_ROUTER_CONF".to_owned(),
             rp.display().to_string(),
@@ -385,6 +418,10 @@ pub async fn one(opts: &Opts, tag: &str) -> Result<(Report, PathBuf), String> {
     if opts.scenario == Scenario::HostLoss {
         rec.verdict.declare(HOST_LOSS);
         rec.verdict.declare(RECOVERY);
+    }
+    if opts.scenario == Scenario::CorrectedPeer {
+        rec.verdict.declare(super::corrected::REFUSED);
+        rec.verdict.declare(super::corrected::RECOVERED);
     }
     if opts.router == router::Kind::Xrd {
         for f in Family::ALL {
@@ -694,6 +731,7 @@ async fn drive_and_judge(opts: &Opts, lab: &Lab, dir: &mut RunDir, rec: &mut Rec
         run_dir: dir.root.clone(),
         lost_speaker_logs: String::new(),
         host_loss: None,
+        corrected: None,
     };
     let t0 = now();
     let drove = opts.scenario.run(&mut ctx).await;
@@ -814,6 +852,9 @@ async fn drive_and_judge(opts: &Opts, lab: &Lab, dir: &mut RunDir, rec: &mut Rec
     if let Some(h) = &ctx.host_loss {
         dir.write_json("host-loss.json", h);
     }
+    if let Some(c) = &ctx.corrected {
+        dir.write_json("corrected-peer.json", c);
+    }
     let start_times = run(
         "docker",
         &["logs", &lab.container("speaker")],
@@ -882,6 +923,9 @@ async fn drive_and_judge(opts: &Opts, lab: &Lab, dir: &mut RunDir, rec: &mut Rec
             opts.graceful_restart,
         ));
     }
+    if opts.scenario == Scenario::CorrectedPeer {
+        checks.extend(corrected_check(ctx.corrected.as_ref(), &cap));
+    }
     let ev = dir.write_json("judge.json", &checks);
     for c in &checks {
         rec.put(
@@ -947,6 +991,23 @@ fn host_loss_checks(
             cap,
         ),
     ]
+}
+
+/// `judge.corrected_peer.refused` and `.recovered`, or both failed if the
+/// scenario did not get as far as the correction.
+fn corrected_check(
+    c: Option<&super::corrected::Corrected>,
+    cap: &wire::Capture,
+) -> [checks::Check; 2] {
+    match c {
+        Some(c) => super::corrected::corrected_peer_checks(c, cap),
+        None => [super::corrected::REFUSED, super::corrected::RECOVERED].map(|id| checks::Check {
+            id: id.to_owned(),
+            pass: false,
+            reason: "the scenario did not get as far as the correction".into(),
+            detail: serde_json::Value::Null,
+        }),
+    }
 }
 
 /// A recorded run judged again, offline: what [`rejudge`] gives.
@@ -1099,6 +1160,16 @@ pub async fn rejudge(run_dir: &Path, work: &Path) -> Result<Rejudged, String> {
             &replays,
             graceful_restart,
         ));
+    }
+    if scenario == Scenario::CorrectedPeer {
+        let c: Option<super::corrected::Corrected> =
+            std::fs::read_to_string(run_dir.join("corrected-peer.json"))
+                .ok()
+                .and_then(|t| serde_json::from_str(&t).ok());
+        if c.is_none() {
+            notes.push("corrected-peer.json missing: judge.corrected_peer.* fail".into());
+        }
+        checks.extend(corrected_check(c.as_ref(), &cap));
     }
     Ok(Rejudged { checks, notes })
 }
@@ -1747,6 +1818,29 @@ mod tests {
         );
         assert!(control_case(id, true, &[]).is_err());
         assert!(control_case(id, false, &[failed("judge.rib.attrs.ipv4")]).is_err());
+    }
+
+    /// `corrected-peer`'s router is passive toward the speaker, in the
+    /// lab's own configurations, and only there.
+    #[test]
+    fn the_corrected_peer_router_is_passive() {
+        use super::{passive_router_config, router::Kind};
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lab");
+        let frr = std::fs::read_to_string(root.join("frr-judge/router/frr.conf")).unwrap();
+        let out = passive_router_config(&frr, Kind::Frr).unwrap();
+        assert!(
+            out.contains(
+                " neighbor 198.51.100.2 remote-as 64496\n neighbor 198.51.100.2 passive\n"
+            )
+        );
+        assert_eq!(
+            out.len(),
+            frr.len() + " neighbor 198.51.100.2 passive\n".len()
+        );
+        let xr = std::fs::read_to_string(root.join("xrd-judge/router/xrd.cfg")).unwrap();
+        let out = passive_router_config(&xr, Kind::Xrd).unwrap();
+        assert!(out.contains("  remote-as 64496\n  session-open-mode passive-only\n"));
+        assert!(passive_router_config("router bgp 1\n", Kind::Frr).is_err());
     }
 
     /// The pilot's settings land in `[daemon]`, not under `[[peers]]`, and a

@@ -90,6 +90,12 @@ pub enum Scenario {
     /// set. The router must end with exactly that table; the recovery
     /// timeline is recorded (`judge.recovery`).
     HostLoss,
+    /// The router's OPEN carries the wrong AS, so the speaker refuses it
+    /// (#164); changes meanwhile; then the router is corrected, and nothing
+    /// is done to ironbgpd. The router is passive, so only the speaker's own
+    /// retry can bring the session back; the router must end with exactly
+    /// the controller's table (`judge.corrected_peer`).
+    CorrectedPeer,
 }
 
 impl Scenario {
@@ -129,6 +135,7 @@ impl Scenario {
                 | Scenario::RouterRestart
                 | Scenario::SpeakerOutage
                 | Scenario::HostLoss
+                | Scenario::CorrectedPeer
         )
     }
 
@@ -141,7 +148,7 @@ impl Scenario {
     }
 
     /// The scenarios `--scenario all` runs, in order.
-    pub const ALL: [Scenario; 21] = [
+    pub const ALL: [Scenario; 22] = [
         Scenario::Low,
         Scenario::V4Only,
         Scenario::V6Only,
@@ -162,6 +169,7 @@ impl Scenario {
         Scenario::PartitionLong,
         Scenario::SpeakerOutage,
         Scenario::HostLoss,
+        Scenario::CorrectedPeer,
         Scenario::Load,
     ];
 
@@ -194,6 +202,7 @@ impl Scenario {
             Scenario::Cuts => cuts(ctx).await,
             Scenario::SpeakerOutage => speaker_outage(ctx).await,
             Scenario::HostLoss => host_loss(ctx).await,
+            Scenario::CorrectedPeer => corrected_peer(ctx).await,
         }
     }
 }
@@ -220,6 +229,9 @@ pub struct Ctx<'a> {
     /// `host-loss`: what the harness did and saw (`judge.host_loss`,
     /// `judge.recovery`).
     pub host_loss: Option<super::recovery::HostLoss>,
+    /// `corrected-peer`: what the harness did and saw
+    /// (`judge.corrected_peer`).
+    pub corrected: Option<super::corrected::Corrected>,
 }
 
 impl Ctx<'_> {
@@ -1731,6 +1743,86 @@ async fn host_loss(ctx: &mut Ctx<'_>) -> Result<(), String> {
     // (`judge.latency.session_end`). The new prefix is `large(f, n + 2)`.
     for (_, reqs) in churn_step(n4 + 1, n6 + 1, 1, 0) {
         ctx.step("after-host-loss", reqs).await?;
+    }
+    Ok(())
+}
+
+/// The router given the wrong AS, then corrected (#164): see
+/// `Scenario::CorrectedPeer`.
+async fn corrected_peer(ctx: &mut Ctx<'_>) -> Result<(), String> {
+    // Seconds the router claims the wrong AS: long enough for several
+    // refused retries (ADR-023's hold doubles from 1 s: retries about 1, 3,
+    // 7, 15 and 31 s after the reset).
+    const WRONG_S: f64 = 30.0;
+    // Seconds the harness waits for the session after the correction: three
+    // times ADR-023's longest hold (60 s), so the speaker's next retry, and
+    // the dial it makes, come well inside it. A session that does not come
+    // by then is judged absent (`judge.corrected_peer`), not an error of
+    // the harness.
+    const WINDOW_S: f64 = 180.0;
+    let (n4, n6) = sizes(ctx, 2000);
+    bulk(ctx, n4, n6).await?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    ctx.driver.note(
+        "wrong-as",
+        &format!(
+            "router: its OPEN claims AS {} (local-as on the neighbour)",
+            super::router::WRONG_AS
+        ),
+    )?;
+    ctx.router.wrong_peer_as(true).await?;
+    let wrong_at = now();
+    for (k, at) in [(1u16, 5.0), (2, 15.0)] {
+        let wait = wrong_at + at - now();
+        if wait > 0.0 {
+            tokio::time::sleep(Duration::from_secs_f64(wait)).await;
+        }
+        for (_, reqs) in churn_step(n4, n6, k, usize::from(k)) {
+            ctx.step("while-refused", reqs).await?;
+        }
+    }
+    let wait = wrong_at + WRONG_S - now();
+    if wait > 0.0 {
+        tokio::time::sleep(Duration::from_secs_f64(wait)).await;
+    }
+    if ctx.router.established().await {
+        return Err("the session is Established with the wrong AS: nothing was refused".into());
+    }
+    ctx.driver.note(
+        "corrected",
+        "router: the wrong AS removed; ironbgpd left alone",
+    )?;
+    // The boundary is taken before the router is corrected: a retry that
+    // lands while the command is still returning is after the correction.
+    let corrected_at = now();
+    ctx.router.wrong_peer_as(false).await?;
+    // The session the misconfiguration ended is over; one more must come.
+    ctx.sessions += 1;
+    let up = ctx.wait_session(WINDOW_S).await.is_ok();
+    let table_at = if up {
+        ctx.table_installed(ctx.opts.latency_limit).await?
+    } else {
+        None
+    };
+    ctx.driver.note(
+        "corrected",
+        &match (up, table_at) {
+            (false, _) => format!("no session within {WINDOW_S} s of the correction"),
+            (true, Some((a, b))) => {
+                format!("session up; router holds the desired table: read {a:.3} to {b:.3}")
+            }
+            (true, None) => "session up; the router never held the desired table".into(),
+        },
+    )?;
+    ctx.corrected = Some(super::corrected::Corrected {
+        wrong_at,
+        corrected_at,
+        window_s: WINDOW_S,
+        table_at,
+    });
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    for (_, reqs) in churn_step(n4, n6, 3, 3) {
+        ctx.step("after-correction", reqs).await?;
     }
     Ok(())
 }

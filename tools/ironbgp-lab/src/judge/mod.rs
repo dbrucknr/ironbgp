@@ -8,6 +8,7 @@
 
 pub mod bmp;
 pub mod checks;
+pub mod corrected;
 pub mod driver;
 pub mod model;
 pub mod recovery;
