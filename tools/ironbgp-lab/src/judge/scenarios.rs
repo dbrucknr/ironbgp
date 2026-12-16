@@ -1611,14 +1611,27 @@ async fn host_loss(ctx: &mut Ctx<'_>) -> Result<(), String> {
             .collect(),
     )?;
     // The router's own view of the loss: poll it until the host is due back.
+    // Only a successful read that shows the session down is a detection; a
+    // failed read is noted and the polling goes on.
     let mut router_down_at = None;
     while now() < lost_at + down {
         if router_down_at.is_none() {
             let t = now();
-            if !ctx.router.established().await {
-                router_down_at = Some(t);
-                ctx.driver
-                    .note("host-loss", "router: the session no longer Established")?;
+            let read = ctx.router.summary().await;
+            match super::router::reports_down(&read) {
+                Some(true) => {
+                    router_down_at = Some(t);
+                    ctx.driver
+                        .note("host-loss", "router: the session no longer Established")?;
+                }
+                Some(false) => {}
+                None => ctx.driver.note(
+                    "host-loss",
+                    &format!(
+                        "router: read failed, not taken as detection: {}",
+                        read.err().unwrap_or_default()
+                    ),
+                )?,
             }
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
