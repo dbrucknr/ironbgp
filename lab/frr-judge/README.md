@@ -353,7 +353,7 @@ ten consecutive refusing Ceases (RFC 4486 §4), which a Bad Peer AS is not.
 
 The controls sweep runs it twice: `corrected-peer-baseline`, which must
 pass, and `no-retry` (`--mutant stop-restarts:1`), with the `lab-mutants`
-ironbgpd arming one automatic restart and no more, so the corrected router
+ironbgpd arming one automatic restart after its first Established session and no more, so the corrected router
 is never dialled again: it must fail `judge.corrected_peer`.
 
 ## Running it
@@ -415,7 +415,7 @@ its verdict for that reason alone, so it does not count.
 | `partition-noop` (`--mutant partition-noop:1`, under `partition-short`) | the lab records the cut but leaves the link up | `judge.partition` |
 | `partition-overrun` (`--mutant partition-overrun:1`, under `partition-short`) | the cut lasts the hold time plus 15 s, so the session the scenario expects to survive is lost | `judge.sessions` |
 | `corrected-peer-baseline` | none, under `corrected-peer` | nothing |
-| `no-retry` (`--mutant stop-restarts:1`, under `corrected-peer`) | the `lab-mutants` ironbgpd arms its first automatic restart and no later one: the retry #164 added, gone | `judge.corrected_peer` |
+| `no-retry` (`--mutant stop-restarts:1`, under `corrected-peer`) | the `lab-mutants` ironbgpd, once its session has been Established, arms one more automatic restart and no later one: the retry #164 added, gone | `judge.corrected_peer` |
 | `session-lost-after-empty` (`--mutant lost-session:1`, under `policy-reject`) | once the export policy has emptied the router's table, the lab shuts the session down at the router (`neighbor shutdown`), which the scenario does not declare | `judge.sessions`, while the set and latency verdicts pass: an empty table looks the same with or without a session |
 
 The first three are in the driver: it records what the scenario asked for

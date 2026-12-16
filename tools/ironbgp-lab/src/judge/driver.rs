@@ -91,9 +91,9 @@ pub enum Mutant {
     /// `judge.host_loss`. `host-loss-noisy:1`.
     HostLossNoisy(u64),
     /// Not the driver's: the `lab-mutants` ironbgpd, run with
-    /// `IRONBGP_LAB_MUTANT=stop-restarts:K`, arms its first K automatic
-    /// restarts and no later one (ADR-023's `IdleHoldTimer`): the retry of
-    /// #164 gone. Under `corrected-peer` the peer is corrected long after
+    /// `IRONBGP_LAB_MUTANT=stop-restarts:K`, once its session has been
+    /// Established, arms K more automatic restarts and no later one
+    /// (ADR-023's `IdleHoldTimer`): the retry of #164 gone. Under `corrected-peer` the peer is corrected long after
     /// those K retries, so nothing dials it again: `judge.corrected_peer`.
     /// `stop-restarts:1`.
     StopRestarts(u64),

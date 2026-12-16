@@ -14,12 +14,13 @@
 //!   before a session reset, the reset would hide them from every end-state
 //!   verdict; the judge's latency verdict must still fail. (A KEEPALIVE,
 //!   not nothing, so the writer's one-message-per-queue accounting holds.)
-//! - `stop-restarts:K` arms the first K automatic restarts (the
-//!   `IdleHoldTimer`, ADR-023) and no later one: every session goes on
-//!   retrying K times after a teardown, then stays in Idle as if the
-//!   retry of #164 were gone. The judge's `corrected-peer` verdict must
-//!   fail on it: a peer corrected after the K retries is never dialled
-//!   again.
+//! - `stop-restarts:K`: once a session has been Established, arms the
+//!   next K automatic restarts (the `IdleHoldTimer`, ADR-023) and no later
+//!   one, so the session retries K times after a teardown, then stays in
+//!   Idle as if the retry of #164 were gone. Restarts before the first
+//!   Established (a router still booting) are not counted, so the first
+//!   session still comes up. The judge's `corrected-peer` verdict must fail
+//!   on it: a peer corrected after the K retries is never dialled again.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -40,6 +41,12 @@ pub enum Mutant {
 static ACTIVE: OnceLock<Option<Mutant>> = OnceLock::new();
 static COUNT: AtomicU64 = AtomicU64::new(0);
 static RESTARTS: AtomicU64 = AtomicU64::new(0);
+static ESTABLISHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A session reached Established: `stop-restarts` counts from here.
+pub(crate) fn established() {
+    ESTABLISHED.store(true, Ordering::Relaxed);
+}
 
 /// Parses `duplicate-updates:N`, `drop-withdrawals:K` or `stop-restarts:K`
 /// (at least 1).
@@ -92,7 +99,9 @@ fn withdraw_only(msg: &BgpMessage) -> bool {
 /// restart: always, but under `stop-restarts:K` after the first K.
 pub(crate) fn automatic_restart_allowed() -> bool {
     match active() {
-        Some(Mutant::StopRestarts(k)) => restart_allowed(&RESTARTS, k),
+        Some(Mutant::StopRestarts(k)) => {
+            !ESTABLISHED.load(Ordering::Relaxed) || restart_allowed(&RESTARTS, k)
+        }
         _ => true,
     }
 }

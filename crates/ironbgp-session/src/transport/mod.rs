@@ -2717,6 +2717,8 @@ impl<T: BgpTransport> Session<T> {
                 }
                 FsmOutput::SessionEstablished(mut info) => {
                     self.damping.established(Instant::now());
+                    #[cfg(feature = "lab-mutants")]
+                    crate::lab_mutant::established();
                     // What the OPEN on this connection said, which is not
                     // necessarily what the session was configured with.
                     let local = self.fsm.local_capabilities();
