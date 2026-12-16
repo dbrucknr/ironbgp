@@ -248,6 +248,27 @@ first.
 (`withdraw_mode_sends_a_hard_reset_to_a_peer_that_exchanged_the_n_bit`,
 `retain_mode_sends_no_hard_reset_to_a_peer_that_exchanged_the_n_bit`).
 
+**For the pilot, use `"retain"`** (owner decision, 2026-12-15). For a blocking deployment the
+costly error is lifting blocks, and `"withdraw"` lifts every block for the whole of each planned
+restart: until the daemon is back, the replay is sent and the router has installed it. With
+`"retain"` the router keeps the blocks; with the Forwarding State bit set on return
+(`forwarding_state_after_crash`, or `forwarding_state_after_restart` for planned restarts only)
+it keeps them until End-of-RIB, then removes any no longer wanted. Without either setting (as in
+the example below) the bit is clear, so the router removes them when the session returns and the
+first UPDATE brings back the replayed set: a short gap, not one as long as the restart (section 5).
+The cost is bounded: if the
+daemon never returns, the router drops them when the advertised Restart Time ends, and a block
+withdrawn while the daemon was down stays until End-of-RIB. The GR restart scenarios at the XRd
+lab ran with `"retain"` ([#283]).
+
+When the intent is to **stop blocking** (decommissioning, or taking the speaker out of service
+during an incident), don't rely on `shutdown_mode`: it is read only at startup, so editing the file
+does not change how the running daemon stops. Call `RemovePeer` for the router's peer first. It
+sends Cease / Peer De-configured, inside a Hard Reset where "N" was exchanged, so the router
+flushes our routes at once either way (ADR-024; [RFC 8538] §3.1; [RFC 4724] §4). Check at the
+router that the blocks are gone, then stop the daemon. Set `"withdraw"` in the file as well if the
+daemon may be started again before the peer is meant to carry blocks.
+
 ### Example
 
 ```toml
@@ -262,7 +283,7 @@ fib_install           = false   # only if the host forwards nothing (section 2)
 health_port           = 9180
 metrics_port          = 9179
 metrics_address       = "198.51.100.10"   # firewall to the monitoring host
-shutdown_mode         = "withdraw"
+shutdown_mode         = "retain"    # keeps blocks through a planned restart; see "Shutdown" above
 shutdown_deadline     = 20
 shutdown_message      = "ironbgpd pilot: planned stop"
 
@@ -573,6 +594,17 @@ blocks (the incumbent during the pilot, or a second `ironbgpd`; [#285]), as in 4
 - [#223]: a dead session task is reported, not recovered.
 - ADR-075: how long the router takes to read a Cease and end its side at full table is not
   measured, so the `shutdown_deadline` that avoids exit `3` is not known yet.
+- **Accepted for the pilot: recovery gaps** (owner decision, 2026-12-15). Reconnect damping
+  ([`idle_hold.rs`](crates/ironbgp-session/src/fsm/idle_hold.rs)) is not bounded to the router's
+  retention window. With one peer nothing else carries the blocks, so they lapse whenever the router
+  flushes: a partition longer than the hold time (the router does not send "N"), a crash or host
+  loss the router detects only by hold expiry, or a flapping link whose retries outlast the
+  advertised Restart Time. Each drill records the recovery timeline at the router, with each delay
+  labelled by its cause (damping, ConnectRetry, handshake, replay, router installation): loss
+  detected → retained or flushed → path back → next dial → Established → desired table installed.
+  A bounded "recovery episode" retry policy is built only if a drill shows retry scheduling caused or
+  materially lengthened a lapse. The longest acceptable restoration time is set from the drill
+  results: _not yet set_.
 
 ---
 
