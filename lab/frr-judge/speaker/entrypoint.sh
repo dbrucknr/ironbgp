@@ -10,11 +10,16 @@ for _ in $(seq 1 300); do
     ip link show eth1 >/dev/null 2>&1 && break
     sleep 0.1
 done
-ip addr add 198.51.100.2/24 dev eth1
-ip -6 addr add 2001:db8:100::2/64 dev eth1 nodad
+# `replace`, not `add`: eth1 belongs to the `netns` node's namespace, which
+# outlives this container, so a container created again after `host-loss`
+# finds the addresses already there, as a rebooted host applies its
+# configuration again.
+ip addr replace 198.51.100.2/24 dev eth1
+ip -6 addr replace 2001:db8:100::2/64 dev eth1 nodad
 ip link set eth1 up
-# The state directory of --graceful-restart's restart marker (#531): in the
-# container's own filesystem, so it outlives every restart of ironbgpd here.
+# The state directory of --graceful-restart's restart marker (#531): a
+# directory of the run on the host (the topology's IRONBGP_LAB_SPEAKER_STATE),
+# so it outlives every restart of ironbgpd and the container itself.
 mkdir -p /var/lib/ironbgpd
 pid=
 trap 'if [ -n "$pid" ]; then kill -TERM "$pid" 2>/dev/null || true; wait "$pid" || true; fi; exit 0' TERM INT

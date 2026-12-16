@@ -89,6 +89,10 @@ pub struct Capture {
     /// The first FIN or RST of each TCP stream, from a second tshark pass
     /// (`closes`): when the session it carried ended.
     pub closes: BTreeMap<u64, f64>,
+    /// Every FIN or RST the speaker sent, from the same pass
+    /// (`speaker_closes`): `judge.host_loss` requires that a lost host sent
+    /// none while it was down, and no FIN on its old connections after.
+    pub speaker_closes: Vec<SpeakerClose>,
     /// Each (stream, from the speaker) whose OPEN advertised the Extended
     /// Message capability (RFC 8654 §3, code 6).
     pub extended: BTreeSet<(u64, bool)>,
@@ -199,6 +203,48 @@ pub fn closes(text: &str) -> Result<BTreeMap<u64, f64>, String> {
         let e = out.entry(s).or_insert(t);
         *e = e.min(t);
     }
+    Ok(out)
+}
+
+/// A FIN or RST segment the speaker sent.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+pub struct SpeakerClose {
+    pub stream: u64,
+    pub t: f64,
+    /// FIN set (a close by a socket that still existed); otherwise a RST.
+    pub fin: bool,
+}
+
+/// The FINs and RSTs the speaker sent, from the same `tshark -T fields`
+/// pass as [`closes`], with three more fields: the sender's IPv4 and IPv6
+/// address (one of them empty) and `tcp.flags.fin`. A line whose sender
+/// is not the speaker is skipped.
+///
+/// # Errors
+///
+/// A line without those fields, or whose stream or time does not parse.
+pub fn speaker_closes(text: &str) -> Result<Vec<SpeakerClose>, String> {
+    let speaker = [
+        super::model::SPEAKER_V4.to_string(),
+        super::model::SPEAKER_V6.to_string(),
+    ];
+    let mut out = Vec::new();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let f: Vec<&str> = line.split('\t').collect();
+        let bad = || format!("tshark closes: {line:?}");
+        if f.len() < 5 {
+            return Err(bad());
+        }
+        let stream: u64 = f[0].trim().parse().map_err(|_| bad())?;
+        let t = parse_time(f[1].trim())?;
+        let src = if f[2].trim().is_empty() { f[3] } else { f[2] }.trim();
+        if !speaker.iter().any(|a| a == src) {
+            continue;
+        }
+        let fin = matches!(f[4].trim(), "1" | "True" | "true");
+        out.push(SpeakerClose { stream, t, fin });
+    }
+    out.sort_by(|a, b| a.t.total_cmp(&b.t));
     Ok(out)
 }
 
@@ -1897,6 +1943,23 @@ mod tests {
 
     /// tshark 4.6 `-T fields` output from a restart capture: both ends'
     /// FIN per stream; the earliest is the close.
+    /// The closes pass with the sender and FIN fields: only the speaker's
+    /// segments are kept, IPv4 or IPv6, FIN told from RST.
+    #[test]
+    fn the_speakers_own_fins_and_resets_are_told_apart() {
+        let text = "1\t1797264220.646906000\t198.51.100.2\t\tTrue\n\
+                    1\t1797264220.646751000\t198.51.100.1\t\tTrue\n\
+                    2\t1797264225.483022000\t\t2001:db8:100::2\tFalse\n\
+                    3\t1797264226.0\t\t2001:db8:100::1\tFalse\n";
+        let c = speaker_closes(text).unwrap();
+        assert_eq!(c.len(), 2, "{c:?}");
+        assert_eq!((c[0].stream, c[0].fin), (1, true));
+        assert_eq!((c[1].stream, c[1].fin), (2, false));
+        // The older two-field form still gives `closes`, and no sender.
+        assert!(speaker_closes("1\t1.0").is_err());
+        assert!(closes(text).is_ok());
+    }
+
     #[test]
     fn a_stream_closes_at_its_first_fin_or_rst() {
         let text = "1\t1797264220.646906000\n1\t1797264220.646751000\n\n2\t1797264225.483022000\n";

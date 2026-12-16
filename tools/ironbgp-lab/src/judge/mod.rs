@@ -10,6 +10,7 @@ pub mod bmp;
 pub mod checks;
 pub mod driver;
 pub mod model;
+pub mod recovery;
 pub mod rib;
 pub mod router;
 pub mod run;
