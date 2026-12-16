@@ -3621,20 +3621,24 @@ mod tests {
         for sp in [true, false] {
             c.holds.insert((0, sp), 90);
         }
-        c.keepalives(0, true, 25.0, 25.0, 1.0);
-        c.keepalives(0, true, 123.0, 126.0, 1.0);
-        c.keepalives(0, false, 25.0, 126.0, 20.0);
+        // KEEPALIVEs at 45 and 120 (silences of 24.9 s and 75 s, under the
+        // Hold Time), then nothing until 220 (100 s), then 220 to 223; the
+        // router's every 20 s throughout. The longest silence is the last.
+        c.keepalives(0, true, 45.0, 45.0, 1.0);
+        c.keepalives(0, true, 120.0, 120.0, 1.0);
+        c.keepalives(0, true, 220.0, 223.0, 1.0);
+        c.keepalives(0, false, 25.0, 223.0, 20.0);
         let r = c.run(1);
         assert!(failed(&r).contains(&"judge.sessions"), "{r:#?}");
         assert!(
             r["judge.sessions"]
                 .reason
-                .contains("from 25.000 to 123.000"),
+                .contains("from 120.000 to 220.000"),
             "{r:#?}"
         );
         assert_eq!(
             r["judge.sessions"].detail["last_session_longest_silence_s"],
-            98.0
+            100.0
         );
     }
 
