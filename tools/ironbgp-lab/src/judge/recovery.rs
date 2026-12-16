@@ -27,8 +27,9 @@ pub struct HostLoss {
     pub lost_at: f64,
     /// When the destroyed container was gone.
     pub destroyed_at: f64,
-    /// When the path came back (the speaker's side no longer silenced) and
-    /// the new container was created: the peer is available again.
+    /// When the new container was requested, just before `docker run` (its
+    /// entrypoint can start ironbgpd before the call returns): the recovery
+    /// timeline's `back`. The path came back earlier, at `path_back_at`.
     pub back_at: f64,
     /// The speaker's container before and after (Docker IDs).
     pub old_container: String,
@@ -53,6 +54,20 @@ pub struct HostLoss {
     /// capture need not show it.
     #[serde(default)]
     pub router_down_at: Option<f64>,
+    /// When the path came back: taken just before the speaker's side is no
+    /// longer silenced (`host-loss-noisy` never silenced it; the instant is
+    /// the same). From here the router's segments reach the speaker's
+    /// namespace, which has no socket and no listener until the new
+    /// container starts, so its kernel answers them with a RST: that is the
+    /// end of `judge.host_loss`'s silent window, not `back_at`. Absent in
+    /// records written before it existed; `back_at` stands in.
+    #[serde(default)]
+    pub path_back_at: Option<f64>,
+}
+
+/// The end of the silent window: when the path came back.
+fn path_back(h: &HostLoss) -> f64 {
+    h.path_back_at.unwrap_or(h.back_at)
 }
 
 /// The stream that carried the session the loss ended: the last one with a
@@ -83,18 +98,19 @@ fn new_stream(h: &HostLoss, cap: &Capture) -> Option<(u64, f64)> {
         .min_by(|a, b| a.1.total_cmp(&b.1))
 }
 
-/// `judge.host_loss`: the loss was a host's, not a process's. While the
-/// host was down the speaker sent nothing, not even a FIN or a RST (a
-/// killed process's kernel closes its sockets; a lost host's does not), and
-/// once back it said nothing on the old connections but a RST (its kernel
-/// no longer knows them). A new container replaced the old one, and a
+/// `judge.host_loss`: the loss was a host's, not a process's. From the
+/// loss until the path came back (`path_back_at`) the speaker sent nothing,
+/// not even a FIN or a RST (a killed process's kernel closes its sockets; a
+/// lost host's does not), and from then on it said nothing on the old
+/// connections but a RST (its kernel no longer knows them). A new container replaced the old one, and a
 /// session was up before the loss.
 #[must_use]
 pub fn host_loss_check(h: &HostLoss, cap: &Capture) -> Check {
     let mut problems = Vec::new();
-    if !(h.lost_at > 0.0 && h.back_at > h.lost_at) {
+    let path = path_back(h);
+    if !(h.lost_at > 0.0 && path > h.lost_at && h.back_at >= path) {
         problems.push(format!(
-            "no outage recorded (lost at {:.3}, back at {:.3})",
+            "no outage recorded (lost at {:.3}, path back at {path:.3}, container requested at {:.3})",
             h.lost_at, h.back_at
         ));
     }
@@ -110,7 +126,7 @@ pub fn host_loss_check(h: &HostLoss, cap: &Capture) -> Check {
     if old.is_none() {
         problems.push("no session from the speaker before the loss".into());
     }
-    let down = |t: f64| t >= h.lost_at && t < h.back_at;
+    let down = |t: f64| t >= h.lost_at && t < path;
     let spoke: Vec<String> = cap
         .msgs
         .iter()
@@ -155,12 +171,12 @@ pub fn host_loss_check(h: &HostLoss, cap: &Capture) -> Check {
     let after: Vec<String> = cap
         .msgs
         .iter()
-        .filter(|m| m.from_speaker && m.t >= h.back_at && old_streams.contains(&m.stream))
+        .filter(|m| m.from_speaker && m.t >= path && old_streams.contains(&m.stream))
         .map(|m| format!("{:?} at {:.3} (stream {})", m.kind, m.t, m.stream))
         .chain(
             cap.speaker_closes
                 .iter()
-                .filter(|c| c.fin && c.t >= h.back_at && old_streams.contains(&c.stream))
+                .filter(|c| c.fin && c.t >= path && old_streams.contains(&c.stream))
                 .map(|c| format!("FIN at {:.3} (stream {})", c.t, c.stream)),
         )
         .collect();
@@ -180,8 +196,9 @@ pub fn host_loss_check(h: &HostLoss, cap: &Capture) -> Check {
             format!("{n} problem(s); first: {}", problems[0])
         },
         detail: json!({
-            "lost_at": h.lost_at, "destroyed_at": h.destroyed_at, "back_at": h.back_at,
-            "down_s": h.back_at - h.lost_at,
+            "lost_at": h.lost_at, "destroyed_at": h.destroyed_at,
+            "path_back_at": path, "back_at": h.back_at,
+            "silent_window_s": path - h.lost_at,
             "old_container": h.old_container, "new_container": h.new_container,
             "old_stream": old, "state_files_at_recreation": h.state_files,
             "speaker_closes": cap.speaker_closes, "problems": problems,
@@ -365,7 +382,10 @@ pub fn recovery_check(inp: &TimelineInputs, cap: &Capture) -> Check {
         Milestone {
             name: "back",
             t: (h.back_at > 0.0).then_some(h.back_at),
-            source: "harness: the path restored, a new container created".into(),
+            source: format!(
+                "harness: the new container requested ({:.3} s after the path was restored)",
+                h.back_at - path_back(h)
+            ),
         },
         Milestone {
             name: "started",
@@ -531,6 +551,7 @@ mod tests {
             lost_at: 100.0,
             destroyed_at: 101.0,
             back_at: 205.0,
+            path_back_at: Some(204.0),
             old_container: "aaa".into(),
             new_container: "bbb".into(),
             state_files: vec!["restart-marker".into()],
@@ -602,6 +623,46 @@ mod tests {
 
     /// Control: the container destroyed without silencing its side, so the
     /// dying process's kernel sent a FIN.
+    /// Codex on #615: once the path is back, the router's retransmissions
+    /// reach a namespace with no socket and no listener, whose kernel
+    /// answers with a RST, before the new container is even requested
+    /// (path back at 204, container at 205). That RST is not a killed
+    /// process; a RST or a BGP message while the path was still silenced
+    /// is.
+    #[test]
+    fn a_reset_after_the_path_is_back_but_before_the_container_passes() {
+        let (h, mut cap, _, _) = timeline();
+        cap.speaker_closes.push(SpeakerClose {
+            stream: 0,
+            t: 204.5,
+            fin: false,
+        });
+        let c = host_loss_check(&h, &cap);
+        assert!(c.pass, "{}", c.reason);
+
+        let (h, mut cap, _, _) = timeline();
+        cap.speaker_closes.push(SpeakerClose {
+            stream: 0,
+            t: 203.9,
+            fin: false,
+        });
+        let c = host_loss_check(&h, &cap);
+        assert!(
+            !c.pass && c.reason.contains("RST at 203.900"),
+            "{}",
+            c.reason
+        );
+
+        let (h, mut cap, _, _) = timeline();
+        cap.msgs.push(msg(203.9, 0, true, Kind::Keepalive));
+        let c = host_loss_check(&h, &cap);
+        assert!(
+            !c.pass && c.reason.contains("while its host was down"),
+            "{}",
+            c.reason
+        );
+    }
+
     #[test]
     fn a_fin_while_the_host_is_down_fails() {
         let (h, mut cap, _, _) = timeline();

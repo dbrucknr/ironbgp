@@ -1647,7 +1647,11 @@ async fn host_loss(ctx: &mut Ctx<'_>) -> Result<(), String> {
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
 
-    // The host comes back: the path first, then the new container.
+    // The host comes back: the path first, then the new container. From
+    // here the router's segments reach a namespace with no socket, whose
+    // kernel answers with a RST: `judge.host_loss`'s silent window ends now,
+    // before the unsilencing, not when the container is requested.
+    let path_back_at = now();
     ctx.driver.mark("host-back", What::Link { up: true })?;
     if !noisy {
         silence_speaker(ctx.lab, ctx.router.kind, false).await?;
@@ -1711,6 +1715,7 @@ async fn host_loss(ctx: &mut Ctx<'_>) -> Result<(), String> {
         lost_at,
         destroyed_at,
         back_at,
+        path_back_at: Some(path_back_at),
         old_container,
         new_container,
         state_files: files,
