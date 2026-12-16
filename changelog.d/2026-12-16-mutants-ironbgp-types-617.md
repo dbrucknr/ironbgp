@@ -4,8 +4,12 @@
 in `kani_proofs.rs`, which only Kani compiles. Two are equivalent mutants: a
 `|` that is a `^` on operands with no common bit (`Community::from_parts`), and
 the length switch between the two dedup strategies in `LargeCommunities`, which
-give the same result. The other 16 were test gaps, now closed with tests whose
-expected values come from the RFCs, not from the code:
+give the same result. The other 16 had no test in the crate. Eight of them
+were caught by other crates' tests; the other eight (the `AS4_PATH`
+reconstruction count and join, both `is_empty`s, `clear`, the allocation check
+and `SpeakerAsn`'s `Display`) survived every test in the workspace. All 16 now
+have tests in the crate whose expected values come from the RFCs, not from the
+code:
 
 - `AsPath::reconstruct_with_as4_path`: counting down across a whole segment
   and joining the prepended AS numbers to the `AS4_PATH` sequence (RFC 6793

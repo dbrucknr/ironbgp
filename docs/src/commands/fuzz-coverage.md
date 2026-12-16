@@ -120,8 +120,10 @@ mutant did not compile) the rest; each mutant's log and diff are under
    no wider than that one mutation.
 
 The first full run on `ironbgp-types` (2026-12-16) left 51 survivors: 33 in
-`kani_proofs.rs`, 2 equivalent, and 16 test gaps, which now have tests. With
-the configuration it leaves none.
+`kani_proofs.rs`, 2 equivalent, and 16 with no test in the crate, which now
+have tests. Eight of those 16 were caught by other crates' tests; the other
+eight survived the whole workspace's tests too. With the configuration the
+crate leaves none.
 
 ### Hand-made controls
 
