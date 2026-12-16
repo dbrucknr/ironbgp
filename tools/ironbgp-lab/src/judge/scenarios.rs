@@ -1610,7 +1610,19 @@ async fn host_loss(ctx: &mut Ctx<'_>) -> Result<(), String> {
             .map(|f| Req::Announce(small(*f, 950), attrs(950, 0)))
             .collect(),
     )?;
-    tokio::time::sleep(Duration::from_secs_f64((lost_at + down - now()).max(0.0))).await;
+    // The router's own view of the loss: poll it until the host is due back.
+    let mut router_down_at = None;
+    while now() < lost_at + down {
+        if router_down_at.is_none() {
+            let t = now();
+            if !ctx.router.established().await {
+                router_down_at = Some(t);
+                ctx.driver
+                    .note("host-loss", "router: the session no longer Established")?;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
 
     // The host comes back: the path first, then the new container.
     ctx.driver.mark("host-back", What::Link { up: true })?;
@@ -1629,6 +1641,9 @@ async fn host_loss(ctx: &mut Ctx<'_>) -> Result<(), String> {
     let files = state_files(&state);
     let args = recreate_args(&inspect, &state)?;
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    // Back from the moment the container is asked for: its entrypoint can
+    // start ironbgpd before `docker run` returns.
+    let back_at = now();
     let created = run("docker", &words, Duration::from_secs(120)).await?;
     if !created.success() {
         return Err(format!(
@@ -1636,7 +1651,6 @@ async fn host_loss(ctx: &mut Ctx<'_>) -> Result<(), String> {
             created.stderr.trim()
         ));
     }
-    let back_at = now();
     let new_container = created.stdout.trim().to_owned();
     ctx.driver.note(
         "host-back",
@@ -1680,6 +1694,7 @@ async fn host_loss(ctx: &mut Ctx<'_>) -> Result<(), String> {
         outage_read,
         table_at,
         hold,
+        router_down_at,
     });
     tokio::time::sleep(Duration::from_secs(2)).await;
     for (_, reqs) in churn_step(n4 - 2, n6 - 2, 1, 0) {
