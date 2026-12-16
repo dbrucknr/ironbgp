@@ -821,6 +821,59 @@ mod tests {
         assert!(path.is_empty());
     }
 
+    // RFC 4271 §4.3: "The path segment length is a 1-octet length field,
+    // containing the number of ASes (not the number of octets) in the path
+    // segment value field." A segment whose length is 0 carries no AS
+    // number, so a path made only of such segments holds none either: it is
+    // empty, as a path with no segments is. One AS number in any segment
+    // makes it non-empty.
+    #[test]
+    fn path_of_only_zero_length_segments_is_empty() {
+        let empty_sequence = AsPathSegment::Sequence(vec![]);
+        let empty_as_set = AsPathSegment::Set(vec![]);
+        assert!(empty_sequence.is_empty());
+        assert!(empty_as_set.is_empty());
+        assert!(!seq(&[64496]).is_empty());
+
+        assert!(AsPath::from_segments(vec![empty_sequence.clone()]).is_empty());
+        assert!(
+            AsPath::from_segments(vec![empty_sequence.clone(), empty_as_set.clone()]).is_empty()
+        );
+        assert!(
+            !AsPath::from_segments(vec![empty_sequence, seq(&[64496]), empty_as_set]).is_empty()
+        );
+    }
+
+    // RFC 4271 §4.3 path segment types: "1 AS_SET: unordered set of ASes"
+    // and "2 AS_SEQUENCE: ordered set of ASes". RFC 5065 §3 adds "3
+    // AS_CONFED_SEQUENCE: ordered set of Member Autonomous Systems" and "4
+    // AS_CONFED_SET: unordered set of Member Autonomous Systems". The two
+    // unordered types, 1 and 4, are the sets (the two RFC 9774 deprecates).
+    #[test]
+    fn is_set_is_true_for_as_set_and_as_confed_set_only() {
+        assert!(set(&[64496]).is_set());
+        assert!(AsPathSegment::ConfedSet(vec![Asn::new(64497)]).is_set());
+        assert!(!seq(&[64496]).is_set());
+        assert!(!cseq(&[64497]).is_set());
+    }
+
+    // A path contains an AS_SET when any of its segments is of type 1
+    // (AS_SET) or 4 (AS_CONFED_SET), wherever it stands (RFC 4271 §4.3,
+    // RFC 5065 §3).
+    #[test]
+    fn contains_as_set_looks_at_every_segment() {
+        assert!(!AsPath::new().contains_as_set());
+        assert!(!AsPath::from_segments(vec![seq(&[64496]), cseq(&[64497])]).contains_as_set());
+        assert!(AsPath::from_segments(vec![seq(&[64496]), set(&[64498, 64499])]).contains_as_set());
+        assert!(
+            AsPath::from_segments(vec![
+                AsPathSegment::ConfedSet(vec![Asn::new(64497)]),
+                seq(&[64496]),
+            ])
+            .contains_as_set()
+        );
+    }
+
     #[test]
     fn test_aspath_origin_as() {
         let path = AsPath::from_sequence(vec![Asn::new(65003), Asn::new(65002), Asn::new(65001)]);
@@ -1256,6 +1309,79 @@ mod tests {
         assert_eq!(as_path.reconstruct_with_as4_path(&AsPath::new()), as_path);
         let confed_only = AsPath::from_segments(vec![cseq(&[65010])]);
         assert_eq!(as_path.reconstruct_with_as4_path(&confed_only), as_path);
+    }
+
+    // RFC 6793 §4.2.3: "the AS path information SHALL be constructed by
+    // taking as many AS numbers and path segments as necessary from the
+    // leading part of the AS_PATH attribute, and then prepending them to the
+    // AS4_PATH attribute so that the AS path information has a number of AS
+    // numbers identical to that of the AS_PATH attribute."
+    //
+    // AS_PATH [seq(64496), set{64497, 64498}, seq(23456)] has N = 3 (the
+    // AS_SET counts as one, RFC 4271 §9.1.2.2 a). AS4_PATH [seq(65536)] has
+    // M = 1. So N - M = 2 AS numbers are taken from the front: the whole
+    // one-ASN sequence and then the set, and nothing after them. The result
+    // has N = 3 AS numbers, as the clause requires.
+    #[test]
+    fn reconstruct_counts_down_across_segments_and_stops_at_n() {
+        let as_path =
+            AsPath::from_segments(vec![seq(&[64496]), set(&[64497, 64498]), seq(&[23456])]);
+        let as4 = AsPath::from_segments(vec![seq(&[65536])]);
+        let got = as_path.reconstruct_with_as4_path(&as4);
+        assert_eq!(
+            got,
+            AsPath::from_segments(vec![seq(&[64496]), set(&[64497, 64498]), seq(&[65536])]),
+        );
+        assert_eq!(got.path_length(), as_path.path_length());
+    }
+
+    // The same clause with a sequence split at the boundary: N = 2 + 1 + 2 =
+    // 5 and M = 1, so four AS numbers are taken: the whole first sequence
+    // (two), the set (one), and the first AS number of the last sequence.
+    // Its second AS number (AS_TRANS) is where AS4_PATH takes over.
+    #[test]
+    fn reconstruct_takes_part_of_a_later_sequence_after_a_whole_one() {
+        let as_path = AsPath::from_segments(vec![
+            seq(&[64496, 64497]),
+            set(&[64498]),
+            seq(&[64499, 23456]),
+        ]);
+        let as4 = AsPath::from_segments(vec![seq(&[65536])]);
+        assert_eq!(
+            as_path.reconstruct_with_as4_path(&as4),
+            AsPath::from_segments(vec![
+                seq(&[64496, 64497]),
+                set(&[64498]),
+                seq(&[64499, 65536])
+            ]),
+        );
+    }
+
+    // The prepended AS numbers join AS4_PATH's leading AS_SEQUENCE, as a
+    // speaker that prepends to that sequence would put them. RFC 4271
+    // §5.1.2 b) 1): "if the first path segment of the AS_PATH is of type
+    // AS_SEQUENCE, the local system prepends its own AS number as the last
+    // element of the sequence ... If the act of prepending will cause an
+    // overflow in the AS_PATH segment (i.e., more than 255 ASes), it SHOULD
+    // prepend a new segment of type AS_SEQUENCE".
+    //
+    // 20 leading AS numbers and a 20-ASN AS4_PATH make 40, well under 255,
+    // so the result is one AS_SEQUENCE. (`reconstruct_does_not_coalesce_past_255_asns`
+    // covers the overflow side.)
+    #[test]
+    fn reconstruct_joins_prepended_asns_to_the_as4_sequence_below_255() {
+        let head: Vec<u32> = (1..=20).collect();
+        let tail: Vec<u32> = (65536..65556).collect();
+        let mut wire = head.clone();
+        wire.extend(std::iter::repeat_n(23456, 20));
+        let as_path = AsPath::from_segments(vec![seq(&wire)]);
+        let as4 = AsPath::from_segments(vec![seq(&tail)]);
+        let mut joined = head;
+        joined.extend(&tail);
+        assert_eq!(
+            as_path.reconstruct_with_as4_path(&as4),
+            AsPath::from_segments(vec![seq(&joined)])
+        );
     }
 
     #[test]
