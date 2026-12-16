@@ -261,8 +261,13 @@ daemon never returns, the router drops them when the advertised Restart Time end
 withdrawn while the daemon was down stays until End-of-RIB. The GR restart scenarios at the XRd
 lab ran with `"retain"` ([#283]).
 
-Use `"withdraw"` when the intent is to **stop blocking**: decommissioning, or taking the speaker
-out of service during an incident. Change the setting, run `ironbgpd check`, then stop.
+When the intent is to **stop blocking** (decommissioning, or taking the speaker out of service
+during an incident), don't rely on `shutdown_mode`: it is read only at startup, so editing the file
+does not change how the running daemon stops. Call `RemovePeer` for the router's peer first. It
+sends Cease / Peer De-configured, inside a Hard Reset where "N" was exchanged, so the router
+flushes our routes at once either way (ADR-024; [RFC 8538] §3.1; [RFC 4724] §4). Check at the
+router that the blocks are gone, then stop the daemon. Set `"withdraw"` in the file as well if the
+daemon may be started again before the peer is meant to carry blocks.
 
 ### Example
 
