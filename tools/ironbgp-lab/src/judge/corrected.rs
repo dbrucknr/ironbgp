@@ -120,10 +120,16 @@ pub fn corrected_peer_check(c: &Corrected, cap: &Capture) -> Check {
             {
                 problems.push(format!("session {s} at {t:.3} has no OPEN from the speaker"));
             }
-            if established.is_none() {
-                problems.push(format!(
+            match established {
+                None => problems.push(format!(
                     "session {s} at {t:.3}: no KEEPALIVE each way, so not shown Established"
-                ));
+                )),
+                Some(e) if e > c.corrected_at + c.window_s => problems.push(format!(
+                    "session {s} Established at {e:.3}, {:.3} s after the correction: later than the {} s window",
+                    e - c.corrected_at,
+                    c.window_s
+                )),
+                Some(_) => {}
             }
         }
     }
@@ -156,6 +162,19 @@ pub fn corrected_peer_check(c: &Corrected, cap: &Capture) -> Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_recovery_after_the_window_fails() {
+        // Codex on #616: the window is a bound on the captured Established
+        // time, not only on the harness's wait.
+        let (mut c, cap) = record();
+        c.window_s = 1.02; // Established at 41.03, 1.03 s after 40.0
+        let check = corrected_peer_check(&c, &cap);
+        assert!(!check.pass, "{}", check.reason);
+        assert!(check.reason.contains("later than the"), "{}", check.reason);
+        c.window_s = 1.04;
+        assert!(corrected_peer_check(&c, &cap).pass);
+    }
     use crate::judge::model::Family;
     use crate::judge::wire::Msg;
 

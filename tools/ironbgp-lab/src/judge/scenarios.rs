@@ -1765,8 +1765,10 @@ async fn corrected_peer(ctx: &mut Ctx<'_>) -> Result<(), String> {
         "corrected",
         "router: the wrong AS removed; ironbgpd left alone",
     )?;
-    ctx.router.wrong_peer_as(false).await?;
+    // The boundary is taken before the router is corrected: a retry that
+    // lands while the command is still returning is after the correction.
     let corrected_at = now();
+    ctx.router.wrong_peer_as(false).await?;
     // The session the misconfiguration ended is over; one more must come.
     ctx.sessions += 1;
     let up = ctx.wait_session(WINDOW_S).await.is_ok();
