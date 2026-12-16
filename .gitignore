@@ -39,3 +39,8 @@ book/
 # by local runs against the fixtures in tools/ironbgp-e2e/fixtures/.
 *.fib-journal
 docs/src/gen/
+
+# cargo-mutants results (`cargo mutants` writes mutants.out/, and keeps the
+# previous run as mutants.out.old/).
+/mutants.out/
+/mutants.out.old/

@@ -161,6 +161,42 @@ mod tests {
     }
 
     #[test]
+    fn clear_removes_every_value() {
+        let mut set = LargeCommunities::from(vec![community(1), community(2)]);
+        set.clear();
+        assert!(set.is_empty());
+        // A value held before the clear is new again afterwards.
+        assert!(set.insert(community(1)));
+        assert_eq!(*set, [community(1)]);
+    }
+
+    #[test]
+    fn iterating_by_reference_yields_every_value_in_order() {
+        let values = [community(3), community(1), community(2)];
+        let set = LargeCommunities::from(values.to_vec());
+        let seen: Vec<LargeCommunity> = (&set).into_iter().copied().collect();
+        assert_eq!(seen, values);
+        let mut count = 0;
+        for value in &set {
+            assert_eq!(*value, values[count]);
+            count += 1;
+        }
+        assert_eq!(count, values.len());
+    }
+
+    // `From<Vec>` documents that it reuses the allocation. When there is no
+    // repeat to drop there is no space to release, so the vector's capacity
+    // is kept as it came.
+    #[test]
+    fn building_without_repeats_keeps_the_allocation() {
+        let mut values = Vec::with_capacity(64);
+        values.extend([community(1), community(2), community(3)]);
+        let capacity = values.capacity();
+        let set = LargeCommunities::from(values);
+        assert_eq!(set.0.capacity(), capacity);
+    }
+
+    #[test]
     fn removing_repeats_releases_their_space() {
         let set = LargeCommunities::from(vec![community(1); 1000]);
         assert_eq!(set.0.len(), 1);
