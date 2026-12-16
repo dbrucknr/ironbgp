@@ -857,4 +857,116 @@ mod tests {
             );
         }
     }
+
+    // ---- Survivors of cargo-mutants (#617). ----
+
+    /// The new session is whichever stream it came on: here stream 7, with
+    /// a stray connection (stream 3) before the loss that never carried a
+    /// session.
+    #[test]
+    fn the_new_session_is_found_by_its_messages_not_its_number() {
+        let (h, mut cap, starts, replays) = timeline();
+        for m in &mut cap.msgs {
+            if m.stream == 1 {
+                m.stream = 7;
+            }
+        }
+        cap.msgs.push(msg(50.0, 3, false, Kind::Open(None)));
+        let c = judge(&h, &cap, &starts, &replays);
+        assert!(c.pass, "{}", c.reason);
+        assert_eq!(c.detail["new_stream"], 7);
+        assert!((interval(&c, "dial", "established").0 - 0.2).abs() < 1e-9);
+    }
+
+    /// README: `judge.host_loss` fails when "the container was not
+    /// replaced" (a container not recorded is not shown replaced), and an
+    /// outage needs a silent window: the path back after the loss.
+    #[test]
+    fn a_host_loss_needs_both_containers_and_a_silent_window() {
+        for (old, new) in [("", "bbb"), ("aaa", ""), ("", "")] {
+            let (mut h, cap, _, _) = timeline();
+            h.old_container = old.into();
+            h.new_container = new.into();
+            let c = host_loss_check(&h, &cap);
+            assert!(
+                !c.pass && c.reason.contains("containers were not recorded"),
+                "{old:?} {new:?}: {}",
+                c.reason
+            );
+        }
+        let (mut h, cap, _, _) = timeline();
+        h.path_back_at = Some(h.lost_at);
+        let c = host_loss_check(&h, &cap);
+        assert!(
+            !c.pass && c.reason.contains("no outage recorded"),
+            "{}",
+            c.reason
+        );
+    }
+
+    /// README: the router's report and its NOTIFICATION "are labelled as
+    /// the router's Hold Timer when they come a Hold Time after the
+    /// speaker's last message": the report within the poll's slack (1 s
+    /// before, 3 s after: it is polled every 0.5 s), the NOTIFICATION
+    /// within 2 s. The speaker's last message is its own, on the old
+    /// session, before the loss (95 here); a KEEPALIVE the router sent
+    /// later, still before the loss (99), is not it. End-of-RIB times are the speaker's markers on the
+    /// new session.
+    #[test]
+    fn the_detection_is_labelled_the_hold_timer_only_a_hold_time_after_the_speaker() {
+        let by_router = |at: f64| {
+            let (mut h, mut cap, starts, replays) = timeline();
+            cap.msgs.push(msg(99.0, 0, false, Kind::Keepalive));
+            cap.msgs.retain(|m| !matches!(m.kind, Kind::Notification));
+            cap.closes.clear();
+            h.router_down_at = Some(at);
+            interval(&judge(&h, &cap, &starts, &replays), "lost", "detected").1
+        };
+        for at in [184.0, 185.0, 188.0] {
+            assert!(
+                by_router(at).contains("Hold Timer"),
+                "{at}: {}",
+                by_router(at)
+            );
+        }
+        for at in [183.9, 188.1] {
+            assert!(
+                !by_router(at).contains("Hold Timer"),
+                "{at}: {}",
+                by_router(at)
+            );
+        }
+        let by_notification = |at: f64| {
+            let (h, mut cap, starts, replays) = timeline();
+            cap.msgs.push(msg(99.0, 0, false, Kind::Keepalive));
+            for m in &mut cap.msgs {
+                if matches!(m.kind, Kind::Notification) {
+                    m.t = at;
+                }
+            }
+            cap.closes.clear();
+            interval(&judge(&h, &cap, &starts, &replays), "lost", "detected").1
+        };
+        for at in [183.0, 187.0] {
+            let cause = by_notification(at);
+            assert!(cause.contains("Hold Timer"), "{at}: {cause}");
+        }
+        for at in [182.9, 187.1] {
+            let cause = by_notification(at);
+            assert!(
+                !cause.contains("Hold Timer") && cause.contains("NOTIFICATION"),
+                "{at}: {cause}"
+            );
+        }
+
+        let (h, cap, starts, replays) = timeline();
+        let c = judge(&h, &cap, &starts, &replays);
+        let eor: Vec<f64> = c.detail["end_of_rib"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["t"].as_f64().unwrap())
+            .collect();
+        assert_eq!(eor, [209.5, 209.5]);
+    }
 }

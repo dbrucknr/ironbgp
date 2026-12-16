@@ -391,4 +391,101 @@ mod tests {
         c.wrong_at = 0.0;
         assert!(!corrected_peer_check(&c, &cap).pass);
     }
+
+    // ---- Survivors of cargo-mutants (#617). ----
+
+    /// README: `.refused` counts the router's OPENs "the speaker refused
+    /// ... while it was wrong", and fails on fewer than two. A refusal is
+    /// the speaker's NOTIFICATION answering the router's OPEN (RFC 4271
+    /// §6.2: "If the Autonomous System field of the OPEN message is
+    /// unacceptable, then the Error Subcode MUST be set to Bad Peer AS"), on
+    /// an OPEN the router sent after it was made wrong. Each variant takes
+    /// one of `record`'s four refusals (streams 1 to 4) away; two left
+    /// still pass, one does not.
+    #[test]
+    fn a_refusal_is_the_speakers_notification_to_the_routers_open_while_wrong() {
+        let refused = |c: &Corrected, cap: &Capture| {
+            let [r, _] = corrected_peer_checks(c, cap);
+            (r.pass, r.detail["refused"].as_array().unwrap().len())
+        };
+        let (c, cap) = record();
+        let of = |msgs: &Vec<Msg>| {
+            let mut msgs = msgs.clone();
+            msgs.sort_by(|a, b| a.t.total_cmp(&b.t));
+            Capture {
+                msgs,
+                ..Capture::default()
+            }
+        };
+        assert_eq!(refused(&c, &cap), (true, 4));
+        // Stream 1: no OPEN from the router (the speaker's OPEN and its
+        // NOTIFICATION only).
+        let mut msgs = cap.msgs.clone();
+        msgs.retain(|m| !(m.stream == 1 && !m.from_speaker && matches!(m.kind, Kind::Open(_))));
+        assert_eq!(refused(&c, &of(&msgs)), (true, 3));
+        // Stream 2: the speaker's NOTIFICATION came before the router's
+        // OPEN, so it answers something else.
+        for m in &mut msgs {
+            if m.stream == 2 && m.from_speaker && matches!(m.kind, Kind::Notification) {
+                m.t = 12.9;
+            }
+        }
+        assert_eq!(refused(&c, &of(&msgs)), (true, 2));
+        // Stream 3: the router's OPEN came before it was made wrong.
+        msgs.retain(|m| m.stream != 3);
+        msgs.extend([
+            msg(5.0, 3, true, Kind::Open(None)),
+            msg(5.01, 3, false, Kind::Open(None)),
+            msg(5.02, 3, true, Kind::Notification),
+        ]);
+        assert_eq!(refused(&c, &of(&msgs)), (false, 1));
+        // Two refusals are enough ("fewer than two" fails).
+        let mut msgs = cap.msgs.clone();
+        msgs.retain(|m| !(3..=4).contains(&m.stream));
+        assert_eq!(refused(&c, &of(&msgs)), (true, 2));
+    }
+
+    /// The new session must show the speaker's own OPEN (the session the
+    /// speaker's retry brought up), on that session, not on another.
+    #[test]
+    fn the_session_after_the_correction_needs_the_speakers_open_on_it() {
+        let (c, mut cap) = record();
+        cap.msgs
+            .retain(|m| !(m.stream == 5 && m.from_speaker && matches!(m.kind, Kind::Open(_))));
+        let [refused, recovered] = corrected_peer_checks(&c, &cap);
+        assert!(refused.pass, "{}", refused.reason);
+        assert!(!recovered.pass);
+        assert!(
+            recovered.reason.contains("has no OPEN from the speaker"),
+            "{}",
+            recovered.reason
+        );
+    }
+
+    /// README: `.recovered` fails when the KEEPALIVEs each way came "later
+    /// than the 180 s window", measured from the correction.
+    #[test]
+    fn the_window_is_counted_from_the_correction() {
+        let (c, cap) = record();
+        // Established at 41.03, 1.03 s after the correction at 40.
+        assert!(corrected_peer_checks(&c, &cap)[1].pass);
+        // The same session 200 s later: Established 201.03 s after the
+        // correction, past the 180 s window.
+        let mut msgs = cap.msgs.clone();
+        for m in &mut msgs {
+            if m.stream == 5 {
+                m.t += 200.0;
+            }
+        }
+        let late = Capture {
+            msgs,
+            ..Capture::default()
+        };
+        let [_, recovered] = corrected_peer_checks(&c, &late);
+        assert!(
+            !recovered.pass && recovered.reason.contains("201.030 s after the correction"),
+            "{}",
+            recovered.reason
+        );
+    }
 }
