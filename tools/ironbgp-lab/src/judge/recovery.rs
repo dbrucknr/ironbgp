@@ -46,6 +46,13 @@ pub struct HostLoss {
     /// The negotiated Hold Time of the session the loss ended, from the
     /// router (seconds).
     pub hold: f64,
+    /// The first time the router, polled every half second while the host
+    /// was down, no longer reported the session Established: its own
+    /// detection of the loss. A NOTIFICATION it sends then can stay queued
+    /// behind the KEEPALIVEs the lost host never acknowledged, so the
+    /// capture need not show it.
+    #[serde(default)]
+    pub router_down_at: Option<f64>,
 }
 
 /// The stream that carried the session the loss ended: the last one with a
@@ -226,9 +233,10 @@ pub fn recovery_check(inp: &TimelineInputs, cap: &Capture) -> Check {
     let new = new_stream(h, cap);
     let mut problems = Vec::new();
 
-    // Loss detected by the router: its NOTIFICATION on the old session (a
-    // Hold Timer expiry, RFC 4271 §6.5), or the old connection closing, or
-    // at the latest the new connection's OPEN (RFC 4724 §4.2: the
+    // Loss detected by the router: the router itself no longer reporting
+    // the session Established (polled), its NOTIFICATION on the old session
+    // (a Hold Timer expiry, RFC 4271 §6.5), or the old connection closing,
+    // or at the latest the new connection's OPEN (RFC 4724 §4.2: the
     // subsequent open connection is the indication).
     let speaker_last = old.and_then(|s| {
         cap.msgs
@@ -260,6 +268,9 @@ pub fn recovery_check(inp: &TimelineInputs, cap: &Capture) -> Check {
             .map(|m| (m.t, m.from_speaker))
     });
     let detected = [
+        h.router_down_at
+            .filter(|t| *t >= h.lost_at)
+            .map(|t| (t, "router")),
         notification.map(|t| (t, "notification")),
         close.map(|t| (t, "close")),
         first_open.map(|(t, _)| (t, "open")),
@@ -268,6 +279,20 @@ pub fn recovery_check(inp: &TimelineInputs, cap: &Capture) -> Check {
     .flatten()
     .min_by(|a, b| a.0.total_cmp(&b.0));
     let detected_cause = match detected {
+        Some((t, "router")) => {
+            let silent = speaker_last.map(|l| t - l);
+            match silent {
+                Some(s) if s >= h.hold - 1.0 && s <= h.hold + 3.0 => format!(
+                    "the router's Hold Timer: the router stopped reporting the session Established {s:.1} s after the speaker's last message, the Hold Time being {} s (polled every 0.5 s)",
+                    h.hold
+                ),
+                Some(s) => format!(
+                    "the router stopped reporting the session Established {s:.1} s after the speaker's last message (Hold Time {} s; polled every 0.5 s)",
+                    h.hold
+                ),
+                None => "the router stopped reporting the session Established".into(),
+            }
+        }
         Some((t, "notification")) => {
             let silent = speaker_last.map(|l| t - l);
             match silent {
@@ -512,6 +537,7 @@ mod tests {
             outage_read: Some((206.5, 10, 10)),
             table_at: Some((210.0, 211.0)),
             hold: 90.0,
+            router_down_at: None,
         };
         let mut msgs = vec![
             msg(1.0, 0, true, Kind::Open(None)),
@@ -655,6 +681,30 @@ mod tests {
         assert_eq!(c.detail["new_stream"], 1);
         assert_eq!(c.detail["old_stream"], 0);
         assert_eq!(c.detail["end_of_rib"].as_array().unwrap().len(), 2);
+    }
+
+    /// The router's own report, polled, comes first when the capture shows
+    /// no NOTIFICATION (it stayed queued behind unacknowledged data); a
+    /// report from before the loss is not a detection of it.
+    #[test]
+    fn the_router_reporting_the_session_down_is_the_detection() {
+        let (mut h, mut cap, starts, replays) = timeline();
+        cap.msgs.retain(|m| !matches!(m.kind, Kind::Notification));
+        cap.closes.clear();
+        h.router_down_at = Some(185.3);
+        let c = judge(&h, &cap, &starts, &replays);
+        assert!(c.pass, "{}", c.reason);
+        let (s, cause) = interval(&c, "lost", "detected");
+        assert!((s - 85.3).abs() < 1e-9);
+        assert!(cause.contains("Hold Timer"), "{cause}");
+        // A close dated before the loss is no detection of it either.
+        cap.closes.insert(0, 50.0);
+        h.router_down_at = Some(99.0);
+        let (s, _) = interval(&judge(&h, &cap, &starts, &replays), "lost", "detected");
+        assert!(
+            (s - 109.0).abs() < 1e-9,
+            "a report before the loss was taken"
+        );
     }
 
     /// Without a NOTIFICATION or close on the old session, the new OPEN is
