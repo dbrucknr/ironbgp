@@ -1697,7 +1697,11 @@ async fn host_loss(ctx: &mut Ctx<'_>) -> Result<(), String> {
         router_down_at,
     });
     tokio::time::sleep(Duration::from_secs(2)).await;
-    for (_, reqs) in churn_step(n4 - 2, n6 - 2, 1, 0) {
+    // Churn clear of the prefixes withdrawn while the host was down
+    // (`large(f, n - 1)`, `large(f, n - 2)`): announcing one again before
+    // the router's table is read would leave its withdrawal unconfirmed
+    // (`judge.latency.session_end`). The new prefix is `large(f, n + 2)`.
+    for (_, reqs) in churn_step(n4 + 1, n6 + 1, 1, 0) {
         ctx.step("after-host-loss", reqs).await?;
     }
     Ok(())
