@@ -1,0 +1,38 @@
+# cargo-mutants configuration (checked against cargo-mutants 27.1.0).
+# How to run it and how to read the results:
+# docs/src/commands/fuzz-coverage.md, "Mutation checks".
+
+# The workspace runs its tests with nextest. nextest does not run doctests, so
+# a mutant that only a doctest would catch is reported as missed: cover the
+# behaviour with a unit test too.
+test_tool = "nextest"
+
+exclude_globs = [
+    # Only Kani compiles this module (`#[cfg(kani)]`), so no test build can
+    # see a mutation in it. Its harnesses carry their own `kani::cover!`
+    # checks, which show their interesting cases are reachable.
+    "crates/ironbgp-types/src/kani_proofs.rs",
+    # Test harnesses, load generators and tools: their own checks are
+    # validated with hand-made negative controls, not by mutating them.
+    "tools/ironbgp-e2e/**",
+    "tools/ironbgp-stress/**",
+    "tools/ironbgp-mrt/**",
+    "tools/ironbgp-loadtest/**",
+    # Outside the workspace already; listed so that a change there never
+    # turns it on.
+    "tools/ironbgp-fuzz/**",
+]
+
+# Equivalent mutants: each changes no result any caller can observe, so no
+# test can catch it. Keep every entry specific to one mutation, and say why
+# it is equivalent.
+exclude_re = [
+    # `(high as u32) << 16` sets only bits 16-31 and `low as u32` only bits
+    # 0-15. For operands with no bit in common, `a | b == a ^ b`.
+    'replace \| with \^ in Community::from_parts',
+    # `remove_repeats` chooses between a quadratic scan and a hash set by
+    # length. Both keep the first occurrence of each value, in order
+    # (`repeats_are_dropped_either_side_of_the_scan_limit` checks both), so
+    # inverting the choice changes only how long large inputs take.
+    'replace <= with > in remove_repeats',
+]

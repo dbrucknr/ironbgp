@@ -573,6 +573,46 @@ mod tests {
         assert!(Community::BLACKHOLE.is_blackhole());
     }
 
+    // RFC 1997, "Well-known Communities": "NO_EXPORT_SUBCONFED (0xFFFFFF03)
+    // All routes received carrying a communities attribute containing this
+    // value MUST NOT be advertised to external BGP peers". Only that value
+    // is NO_EXPORT_SUBCONFED; its neighbours in the well-known range,
+    // NO_EXPORT (0xFFFFFF01) and NO_ADVERTISE (0xFFFFFF02), and an
+    // operator's community are not.
+    #[test]
+    fn no_export_subconfed_is_exactly_0xffffff03() {
+        assert!(Community::new(0xFFFF_FF03).is_no_export_subconfed());
+        for other in [
+            0xFFFF_FF01,
+            0xFFFF_FF02,
+            0xFFFF_FF04,
+            0x0000_FF03,
+            0xFBF0_0064,
+        ] {
+            assert!(
+                !Community::new(other).is_no_export_subconfed(),
+                "{other:#010x}"
+            );
+        }
+    }
+
+    // RFC 7999 §5: "BLACKHOLE (= 0xFFFF029A) The low-order two octets in
+    // decimal are 666". Only 65535:666 is BLACKHOLE: an operator's own
+    // 64496:666 is not, nor are the neighbouring values or NO_EXPORT.
+    #[test]
+    fn blackhole_is_exactly_65535_666() {
+        assert!(Community::new(0xFFFF_029A).is_blackhole());
+        assert!(Community::from_parts(65535, 666).is_blackhole());
+        for other in [
+            Community::from_parts(64496, 666),
+            Community::from_parts(65535, 665),
+            Community::from_parts(65535, 667),
+            Community::new(0xFFFF_FF01),
+        ] {
+            assert!(!other.is_blackhole(), "{other}");
+        }
+    }
+
     #[test]
     fn test_community_operator_not_well_known() {
         let c = Community::from_parts(65000, 100);

@@ -67,13 +67,73 @@ interesting cases are reachable, so a proof cannot pass by excluding them.
 
 ## Mutation checks
 
-The repository has no `cargo-mutants` configuration and no recipe or CI job
-for it. Mutation evidence is produced by hand, as
+Mutation evidence comes in two kinds, as
 [ENGINEERING_PRINCIPLES.md](https://github.com/dbrucknr/ironbgp/blob/main/ENGINEERING_PRINCIPLES.md#validate-the-tests-and-their-oracles)
-asks: break the code on purpose, show the test fails, and say so in the pull
-request or changelog fragment ("two mutants fail it: …"). Several harnesses
-have a built-in negative control for the same purpose (the two `capacity`
-flags are hidden from `--help`):
+asks: break the code on purpose and show that a test fails.
+
+### cargo-mutants
+
+[cargo-mutants](https://mutants.rs/) makes every simple mutation it can (a
+flipped comparison, a swapped operator, a function that returns a default),
+runs the tests against each, and reports the mutants no test caught. Install
+it once with `cargo install cargo-mutants --version 27.1.0 --locked`; it also
+needs `cargo-nextest`. Nothing in any `Cargo.toml` depends on it. There is no
+recipe or CI job for it yet ([#617](https://github.com/dbrucknr/ironbgp/issues/617)).
+
+The configuration is `.cargo/mutants.toml`. It:
+
+- runs the tests with nextest, which does not run doctests: a mutant only a
+  doctest catches is reported as missed;
+- excludes `crates/ironbgp-types/src/kani_proofs.rs`, which only Kani compiles
+  (its harnesses have their own `kani::cover!` checks), and the harness and
+  tool crates `ironbgp-e2e`, `ironbgp-stress`, `ironbgp-mrt`,
+  `ironbgp-loadtest` and `ironbgp-fuzz`;
+- excludes, by `exclude_re`, each mutant that is equivalent (it changes no
+  result a caller can see, so no test can catch it). Every entry has a
+  comment saying why.
+
+| Command | What it does / when |
+|---|---|
+| `cargo mutants -p ironbgp-types` | Every mutant in one crate, against that crate's tests. `ironbgp-types` takes a few minutes; a large crate takes hours, so run it in a quiet window |
+| `git diff origin/main > /tmp/pr.diff && cargo mutants --in-diff /tmp/pr.diff` | Only the mutants in lines a branch changed. The quick check for a pull request |
+| `cargo mutants -p ironbgp-types --list` | List the mutants without running them |
+| `cargo mutants -p ironbgp-types -F 'AsPath::is_empty'` | Only the mutants whose names match a regex |
+| `cargo mutants -p ironbgp-types --test-package ironbgp,ironbgp-rib,… --timeout 1800` | Run the tests of other crates too, to see whether a survivor is caught elsewhere |
+
+For the last form, name the packages rather than use `--test-workspace=true`:
+that would run `ironbgp-e2e`, which needs Docker and the lab lock. Set
+`--timeout` as well, because the baseline that sets the timeout runs only the
+mutated crate's tests. Add `-j 2` (or more) to test mutants in parallel; each
+job is a full build, so leave cores for other work.
+
+Results go to `mutants.out/` (`-o <dir>` puts it elsewhere). `missed.txt`
+lists the survivors, `caught.txt`, `timeout.txt` and `unviable.txt` (the
+mutant did not compile) the rest; each mutant's log and diff are under
+`log/` and `diff/`. Triage each survivor:
+
+1. **A test gap.** Write a test whose expected value comes from the RFC or the
+   design record, not from what the code returns today, and check that it
+   kills the mutant. If the test shows the code is wrong, that is a defect:
+   open an issue.
+2. **An equivalent mutant.** Add it to `exclude_re` in `.cargo/mutants.toml`
+   with the reason. Match the mutation by name, without its line number, and
+   no wider than that one mutation.
+
+The first full run on `ironbgp-types` (2026-12-16) left 51 survivors: 33 in
+`kani_proofs.rs`, 2 equivalent, and 16 with no test in the crate, which now
+have tests. Eight of those 16 were caught by other crates' tests; the other
+eight survived the whole workspace's tests too. With the configuration the
+crate leaves none.
+
+### Hand-made controls
+
+cargo-mutants mutates one expression at a time, so it cannot test a verdict
+about a whole scenario: that a judge fails a run that broke the rule it
+checks. Those checks keep hand-made controls: break the code or the scenario
+on purpose, show the check fails, and say so in the pull request or changelog
+fragment ("two mutants fail it: …"). Several harnesses have a built-in
+negative control for the same purpose (the two `capacity` flags are hidden
+from `--help`):
 
 | Negative control | Must fail |
 |---|---|
