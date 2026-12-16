@@ -299,7 +299,7 @@ host, is how ironbgpd knows it restarted (#531).
 
 | Verdict | Fails when |
 |---|---|
-| `judge.host_loss` | the loss was not a host's: the speaker sent a BGP message, a FIN or a RST between the loss and the return (a killed process's kernel closes its connections; a lost host's does not), or after the return a BGP message or a FIN on a connection of the old host (only a RST, its new kernel's answer, may come); the container was not replaced; or no session was up before the loss |
+| `judge.host_loss` | the loss was not a host's: the speaker sent a BGP message, a FIN or a RST between the loss and the path's return (`path_back_at`, taken just before the speaker's side is unsilenced; a killed process's kernel closes its connections, a lost host's does not), or from then on a BGP message or a FIN on a connection of the old host (only a RST may come: the empty namespace's kernel answers the router's retransmissions with one even before the new container is requested); the container was not replaced; or no session was up before the loss |
 | `judge.recovery` | a milestone of the recovery timeline is missing or out of order (below). Never because an interval is long: no maximum is set yet (#283, #612) |
 
 **The recovery timeline** (`judge.recovery`'s detail in `judge.json`) is
@@ -308,8 +308,8 @@ read at the receiver, as #283 asks:
 | Milestone | Read from |
 |---|---|
 | `lost` | the harness: the speaker's side silenced, its container destroyed |
-| `detected` | the capture: the router's NOTIFICATION on the old session (labelled as its Hold Timer when it comes a Hold Time after the speaker's last message), else the old connection's close, else the new session's first OPEN (RFC 4724 §4.2) |
-| `back` | the harness: the path restored and a new container created |
+| `detected` | the earliest of: the router, polled every 0.5 s while the host is down, no longer reporting the session Established; the capture's router NOTIFICATION on the old session; the old connection's close; the new session's first OPEN (RFC 4724 §4.2). The first two are labelled as the router's Hold Timer when they come a Hold Time after the speaker's last message |
+| `back` | the harness: the new container requested, just before `docker run` (`back_at`; the path came back a moment earlier, at `path_back_at`, which ends `judge.host_loss`'s silent window instead) |
 | `started` | the new container's log: ironbgpd started |
 | `dial` | the capture: the new session's first OPEN, and from which side |
 | `established` | the capture: the first KEEPALIVE each way on the new session |
