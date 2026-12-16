@@ -420,7 +420,8 @@ pub async fn one(opts: &Opts, tag: &str) -> Result<(Report, PathBuf), String> {
         rec.verdict.declare(RECOVERY);
     }
     if opts.scenario == Scenario::CorrectedPeer {
-        rec.verdict.declare(CORRECTED);
+        rec.verdict.declare(super::corrected::REFUSED);
+        rec.verdict.declare(super::corrected::RECOVERED);
     }
     if opts.router == router::Kind::Xrd {
         for f in Family::ALL {
@@ -503,7 +504,6 @@ pub async fn one(opts: &Opts, tag: &str) -> Result<(Report, PathBuf), String> {
 /// The id of the host-loss verdicts (`recovery`).
 const HOST_LOSS: &str = "judge.host_loss";
 const RECOVERY: &str = "judge.recovery";
-const CORRECTED: &str = "judge.corrected_peer";
 
 /// Gives the speaker's state directories of the run in `root` (written as
 /// root by the containers) to the user running the lab.
@@ -924,7 +924,7 @@ async fn drive_and_judge(opts: &Opts, lab: &Lab, dir: &mut RunDir, rec: &mut Rec
         ));
     }
     if opts.scenario == Scenario::CorrectedPeer {
-        checks.push(corrected_check(ctx.corrected.as_ref(), &cap));
+        checks.extend(corrected_check(ctx.corrected.as_ref(), &cap));
     }
     let ev = dir.write_json("judge.json", &checks);
     for c in &checks {
@@ -993,17 +993,20 @@ fn host_loss_checks(
     ]
 }
 
-/// `judge.corrected_peer`, or its failure if the scenario did not get as
-/// far as the correction.
-fn corrected_check(c: Option<&super::corrected::Corrected>, cap: &wire::Capture) -> checks::Check {
+/// `judge.corrected_peer.refused` and `.recovered`, or both failed if the
+/// scenario did not get as far as the correction.
+fn corrected_check(
+    c: Option<&super::corrected::Corrected>,
+    cap: &wire::Capture,
+) -> [checks::Check; 2] {
     match c {
-        Some(c) => super::corrected::corrected_peer_check(c, cap),
-        None => checks::Check {
-            id: CORRECTED.to_owned(),
+        Some(c) => super::corrected::corrected_peer_checks(c, cap),
+        None => [super::corrected::REFUSED, super::corrected::RECOVERED].map(|id| checks::Check {
+            id: id.to_owned(),
             pass: false,
             reason: "the scenario did not get as far as the correction".into(),
             detail: serde_json::Value::Null,
-        },
+        }),
     }
 }
 
@@ -1164,9 +1167,9 @@ pub async fn rejudge(run_dir: &Path, work: &Path) -> Result<Rejudged, String> {
                 .ok()
                 .and_then(|t| serde_json::from_str(&t).ok());
         if c.is_none() {
-            notes.push("corrected-peer.json missing: judge.corrected_peer fails".into());
+            notes.push("corrected-peer.json missing: judge.corrected_peer.* fail".into());
         }
-        checks.push(corrected_check(c.as_ref(), &cap));
+        checks.extend(corrected_check(c.as_ref(), &cap));
     }
     Ok(Rejudged { checks, notes })
 }

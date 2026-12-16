@@ -93,9 +93,11 @@ pub enum Mutant {
     /// Not the driver's: the `lab-mutants` ironbgpd, run with
     /// `IRONBGP_LAB_MUTANT=stop-restarts:K`, once its session has been
     /// Established, arms K more automatic restarts and no later one
-    /// (ADR-023's `IdleHoldTimer`): the retry of #164 gone. Under `corrected-peer` the peer is corrected long after
-    /// those K retries, so nothing dials it again: `judge.corrected_peer`.
-    /// `stop-restarts:1`.
+    /// (ADR-023's `IdleHoldTimer`): the retry of #164 gone. Under
+    /// `corrected-peer`, `stop-restarts:3`: three refused attempts while
+    /// the router is wrong (enough for `judge.corrected_peer.refused`), then
+    /// none, so nothing dials the corrected router:
+    /// `judge.corrected_peer.recovered`.
     StopRestarts(u64),
 }
 
@@ -148,7 +150,7 @@ impl Mutant {
                 "judge.gr.open"
             }
             Mutant::HostLossNoisy(_) => "judge.host_loss",
-            Mutant::StopRestarts(_) => "judge.corrected_peer",
+            Mutant::StopRestarts(_) => super::corrected::RECOVERED,
             Mutant::GrWithdrawStop(_) => "judge.gr.retained",
             Mutant::NoCompleteReplay(_) => "judge.gr.eor",
         }

@@ -354,8 +354,12 @@ async fn judge_controls(a: &JudgeArgs, mutant_image: &str, scenario: &str) -> Ex
                 &[],
             ),
             // A refused peer corrected (#164): the session must come back by
-            // the speaker's own retry; without it (the `lab-mutants`
-            // ironbgpd retries once, then never), it must not.
+            // the speaker's own retry; without it it must not. The
+            // `lab-mutants` ironbgpd arms three restarts after its session
+            // ends, then none: with ADR-023's doubling hold they are spent
+            // in about 7 s of the 30 s the router is wrong (twice that is
+            // still inside it), so the refused phase holds three refusals
+            // and only the recovery can fail.
             (
                 "corrected-peer-baseline",
                 None,
@@ -364,7 +368,7 @@ async fn judge_controls(a: &JudgeArgs, mutant_image: &str, scenario: &str) -> Ex
             ),
             (
                 "no-retry",
-                Some(Mutant::StopRestarts(1)),
+                Some(Mutant::StopRestarts(3)),
                 Scenario::CorrectedPeer,
                 &[],
             ),

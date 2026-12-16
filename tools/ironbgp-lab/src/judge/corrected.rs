@@ -1,5 +1,10 @@
-//! A peer corrected after it was refused (#164, #283): the verdict
-//! `judge.corrected_peer`.
+//! A peer corrected after it was refused (#164, #283): the verdicts
+//! `judge.corrected_peer.refused` (the precondition: the speaker refused
+//! the wrong router, more than once) and `judge.corrected_peer.recovered`
+//! (after the correction a session came up by the speaker's own retry and
+//! the router held exactly the desired set). They are separate so that a
+//! control for the missing retry is caught by what happens after the
+//! correction, not by a refused phase that fell short.
 //!
 //! The router's OPEN carries the wrong AS, so the speaker refuses it; the
 //! router's configuration is then corrected, and nothing is done to
@@ -35,6 +40,12 @@ pub struct Corrected {
     pub table_at: Option<(f64, f64)>,
 }
 
+/// The precondition's verdict: refusals while the router was wrong.
+pub const REFUSED: &str = "judge.corrected_peer.refused";
+/// The recovery's verdict: a session and the desired table after the
+/// correction.
+pub const RECOVERED: &str = "judge.corrected_peer.recovered";
+
 /// One connection, by its first message.
 fn first_msg(cap: &Capture, stream: u64) -> Option<f64> {
     cap.msgs
@@ -44,7 +55,7 @@ fn first_msg(cap: &Capture, stream: u64) -> Option<f64> {
         .reduce(f64::min)
 }
 
-/// `judge.corrected_peer`: while the router claimed the wrong AS the
+/// `judge.corrected_peer.refused` and `.recovered`: while the router claimed the wrong AS the
 /// speaker refused its OPEN (a NOTIFICATION from the speaker after the
 /// router's OPEN, on a connection that never carried an UPDATE), more than
 /// once; after the correction a session came up (an UPDATE or End-of-RIB
@@ -52,7 +63,9 @@ fn first_msg(cap: &Capture, stream: u64) -> Option<f64> {
 /// window, and the router then held exactly the desired set.
 #[must_use]
 #[allow(clippy::too_many_lines)]
-pub fn corrected_peer_check(c: &Corrected, cap: &Capture) -> Check {
+pub fn corrected_peer_checks(c: &Corrected, cap: &Capture) -> [Check; 2] {
+    // Problems of the refused phase (and of the record), then of the
+    // recovery.
     let mut problems = Vec::new();
     if !(c.wrong_at > 0.0 && c.corrected_at > c.wrong_at) {
         problems.push(format!(
@@ -90,6 +103,7 @@ pub fn corrected_peer_check(c: &Corrected, cap: &Capture) -> Check {
         ));
     }
     let gaps: Vec<f64> = refused.windows(2).map(|w| w[1].1 - w[0].1).collect();
+    let refused_problems = std::mem::take(&mut problems);
     // The first session after the correction.
     let after = sessions
         .iter()
@@ -136,32 +150,101 @@ pub fn corrected_peer_check(c: &Corrected, cap: &Capture) -> Check {
     if after.is_some() && c.table_at.is_none() {
         problems.push("the router never held exactly the desired set after the new session".into());
     }
-    let n = problems.len();
-    Check {
-        id: "judge.corrected_peer".into(),
-        pass: n == 0,
-        reason: if n == 0 {
-            String::new()
-        } else {
-            format!("{n} problem(s); first: {}", problems[0])
-        },
-        detail: json!({
-            "wrong_at": c.wrong_at, "corrected_at": c.corrected_at, "window_s": c.window_s,
-            "refused": refused.iter().map(|(s, t)| json!({"stream": s, "router_open": t})).collect::<Vec<_>>(),
-            "seconds_between_refused_attempts": gaps,
-            "session_after": after.map(|(s, t)| json!({"stream": s, "first_message": t})),
-            "correction_to_first_message_s": after.map(|(_, t)| t - c.corrected_at),
-            "correction_to_established_s": established.map(|t| t - c.corrected_at),
-            "correction_to_table_s": c.table_at.map(|(_, b)| b - c.corrected_at),
-            "table_read": c.table_at,
-            "problems": problems,
-        }),
-    }
+    let detail = json!({
+        "wrong_at": c.wrong_at, "corrected_at": c.corrected_at, "window_s": c.window_s,
+        "refused": refused.iter().map(|(s, t)| json!({"stream": s, "router_open": t})).collect::<Vec<_>>(),
+        "seconds_between_refused_attempts": gaps,
+        "session_after": after.map(|(s, t)| json!({"stream": s, "first_message": t})),
+        "correction_to_first_message_s": after.map(|(_, t)| t - c.corrected_at),
+        "correction_to_established_s": established.map(|t| t - c.corrected_at),
+        "correction_to_table_s": c.table_at.map(|(_, b)| b - c.corrected_at),
+        "table_read": c.table_at,
+        "refused_problems": refused_problems,
+        "recovery_problems": problems,
+    });
+    let check = |id: &str, problems: &[String]| {
+        let n = problems.len();
+        Check {
+            id: id.into(),
+            pass: n == 0,
+            reason: if n == 0 {
+                String::new()
+            } else {
+                format!("{n} problem(s); first: {}", problems[0])
+            },
+            detail: detail.clone(),
+        }
+    };
+    [
+        check(REFUSED, &refused_problems),
+        check(RECOVERED, &problems),
+    ]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Both verdicts as one: passes when both do; the first failure's
+    /// reason; the shared detail.
+    fn corrected_peer_check(c: &Corrected, cap: &Capture) -> Check {
+        let [a, b] = corrected_peer_checks(c, cap);
+        let failed = if a.pass { b.clone() } else { a.clone() };
+        Check {
+            id: "both".into(),
+            pass: a.pass && b.pass,
+            reason: failed.reason,
+            detail: a.detail,
+        }
+    }
+
+    /// The live `no-retry` control (`stop-restarts:3`), as the capture shows
+    /// it: three refused attempts while the router is wrong (streams 1 to
+    /// 3), the fourth restart never armed, so nothing after the correction.
+    /// It must fail `.recovered` and pass `.refused`: the control is caught
+    /// by the missing recovery, not by a short refused phase (Codex on
+    /// #616).
+    #[test]
+    fn the_no_retry_control_fails_on_the_recovery_alone() {
+        let (c, mut cap) = record();
+        cap.msgs.retain(|m| m.stream <= 3);
+        let mut c = c;
+        c.table_at = None;
+        let [refused, recovered] = corrected_peer_checks(&c, &cap);
+        assert_eq!(
+            (refused.id.as_str(), recovered.id.as_str()),
+            (REFUSED, RECOVERED)
+        );
+        assert!(refused.pass, "{}", refused.reason);
+        assert!(!recovered.pass);
+        assert!(
+            recovered.reason.contains("did not retry"),
+            "{}",
+            recovered.reason
+        );
+        // As the control sweep judges it: caught on `.recovered`, with no
+        // harness or observer failure.
+        let failures = [crate::verdict::Failure::Failed {
+            id: recovered.id.clone(),
+            reason: recovered.reason.clone(),
+        }];
+        assert!(crate::judge::run::control_case(RECOVERED, false, &failures).is_ok());
+    }
+
+    /// A short refused phase fails `.refused` only: it is no evidence of
+    /// the recovery either way.
+    #[test]
+    fn one_refusal_fails_the_precondition_not_the_recovery() {
+        let (c, mut cap) = record();
+        cap.msgs.retain(|m| !(1..=3).contains(&m.stream));
+        let [refused, recovered] = corrected_peer_checks(&c, &cap);
+        assert!(
+            !refused.pass && refused.reason.contains("fewer than two"),
+            "{}",
+            refused.reason
+        );
+        assert!(recovered.pass, "{}", recovered.reason);
+    }
 
     #[test]
     fn a_recovery_after_the_window_fails() {

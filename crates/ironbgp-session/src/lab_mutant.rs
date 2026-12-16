@@ -19,8 +19,10 @@
 //!   one, so the session retries K times after a teardown, then stays in
 //!   Idle as if the retry of #164 were gone. Restarts before the first
 //!   Established (a router still booting) are not counted, so the first
-//!   session still comes up. The judge's `corrected-peer` verdict must fail
-//!   on it: a peer corrected after the K retries is never dialled again.
+//!   session still comes up. Under the judge's `corrected-peer` with K = 3,
+//!   the three retries are refused while the router is wrong, and the
+//!   corrected router is never dialled again:
+//!   `judge.corrected_peer.recovered` must fail.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};

@@ -349,12 +349,19 @@ ten consecutive refusing Ceases (RFC 4486 §4), which a Bad Peer AS is not.
 
 | Verdict | Fails when |
 |---|---|
-| `judge.corrected_peer` | the speaker refused fewer than two of the router's OPENs while it was wrong (no retry shown, or no refusal); no session (an UPDATE or End-of-RIB from the speaker) began after the correction within the wait; it never had a KEEPALIVE each way; or the router never held exactly the desired set after it. The detail gives the refused attempts and the seconds between them (the retry's pace), and the time from the correction to the new session, to Established and to the table |
+| `judge.corrected_peer.refused` | the precondition: the speaker refused fewer than two of the router's OPENs while it was wrong (no retry shown, or no refusal), or no misconfiguration was recorded |
+| `judge.corrected_peer.recovered` | no session (an UPDATE or End-of-RIB from the speaker) began after the correction; it never had a KEEPALIVE each way, or had them later than the 180 s window; or the router never held exactly the desired set after it. Both verdicts' detail gives the refused attempts and the seconds between them (the retry's pace), and the time from the correction to the new session, to Established and to the table |
 
 The controls sweep runs it twice: `corrected-peer-baseline`, which must
-pass, and `no-retry` (`--mutant stop-restarts:1`), with the `lab-mutants`
-ironbgpd arming one automatic restart after its first Established session and no more, so the corrected router
-is never dialled again: it must fail `judge.corrected_peer`.
+pass, and `no-retry` (`--mutant stop-restarts:3`), with the `lab-mutants`
+ironbgpd arming three automatic restarts after its first Established
+session ends and no more. With ADR-023's doubling hold the three are
+refused within about the first 7 to 10 s of the 30 s the router is wrong
+(twice that still fits), so `.refused` passes, and the corrected router is
+never dialled again: the control must fail `judge.corrected_peer.recovered`.
+It is caught by the missing recovery, not by a short refused phase: with
+the recovery's checks disabled it is not caught
+(`the_no_retry_control_fails_on_the_recovery_alone`).
 
 ## Running it
 
@@ -415,7 +422,7 @@ its verdict for that reason alone, so it does not count.
 | `partition-noop` (`--mutant partition-noop:1`, under `partition-short`) | the lab records the cut but leaves the link up | `judge.partition` |
 | `partition-overrun` (`--mutant partition-overrun:1`, under `partition-short`) | the cut lasts the hold time plus 15 s, so the session the scenario expects to survive is lost | `judge.sessions` |
 | `corrected-peer-baseline` | none, under `corrected-peer` | nothing |
-| `no-retry` (`--mutant stop-restarts:1`, under `corrected-peer`) | the `lab-mutants` ironbgpd, once its session has been Established, arms one more automatic restart and no later one: the retry #164 added, gone | `judge.corrected_peer` |
+| `no-retry` (`--mutant stop-restarts:3`, under `corrected-peer`) | the `lab-mutants` ironbgpd, once its session has been Established, arms three more automatic restarts (all refused while the router is wrong) and no later one: the retry #164 added, gone | `judge.corrected_peer.recovered` |
 | `session-lost-after-empty` (`--mutant lost-session:1`, under `policy-reject`) | once the export policy has emptied the router's table, the lab shuts the session down at the router (`neighbor shutdown`), which the scenario does not declare | `judge.sessions`, while the set and latency verdicts pass: an empty table looks the same with or without a session |
 
 The first three are in the driver: it records what the scenario asked for
