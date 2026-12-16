@@ -253,7 +253,10 @@ costly error is lifting blocks, and `"withdraw"` lifts every block for the whole
 restart: until the daemon is back, the replay is sent and the router has installed it. With
 `"retain"` the router keeps the blocks; with the Forwarding State bit set on return
 (`forwarding_state_after_crash`, or `forwarding_state_after_restart` for planned restarts only)
-it keeps them until End-of-RIB, then removes any no longer wanted. The cost is bounded: if the
+it keeps them until End-of-RIB, then removes any no longer wanted. Without either setting (as in
+the example below) the bit is clear, so the router removes them when the session returns and the
+first UPDATE brings back the replayed set: a short gap, not one as long as the restart (section 5).
+The cost is bounded: if the
 daemon never returns, the router drops them when the advertised Restart Time ends, and a block
 withdrawn while the daemon was down stays until End-of-RIB. The GR restart scenarios at the XRd
 lab ran with `"retain"` ([#283]).
