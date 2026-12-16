@@ -16,6 +16,11 @@ runner (host) --gRPC--> speaker: ironbgpd, AS 64496, 198.51.100.2, 2001:db8:100:
                         capture: tcpdump of the session (tcp port 179), in the speaker's namespace
 ```
 
+The speaker's namespace (its management address) belongs to the `netns`
+node, which the speaker and the capture join, and its state directory is
+`speaker-state/` in the run directory: both outlive the speaker's
+container, which `host-loss` destroys (frr-judge's README, "Host loss").
+
 XRd vRouter takes no veth as a data port, so the session runs over XR's
 management interface, as in [`../xrd`](../xrd/README.md). Getting XRd, host
 settings (hugepages, inotify, CPUs) and why are in that README.
@@ -111,12 +116,17 @@ of XR's eth0 (from a one-shot netshoot container in XR's namespace, with
 still sees only what crossed. The hold time is XR's (`show bgp neighbor`,
 "Hold time is ...").
 
+`host-loss` silences the speaker's side the same way, BGP alone, from the
+`netns` node, and leaves XR's side as it is. The capture shares the `netns`
+node's namespace, so it records the whole run, the router's messages to the
+lost host included.
+
 **Graceful Restart** (`--graceful-restart`, frr-judge's README) adds
 `bgp graceful-restart` with XR's default timers to `router/xrd.cfg`
 (`IRONBGP_LAB_ROUTER_CONF` names the file written to the run directory).
 XR does not advertise RFC 8538's "N" bit, so after a hold-timer expiry
-(`partition-long`) RFC 4724 §4 has it remove the speaker's routes, where
-FRR keeps them. `judge.gr.retained` reads FRR's table during the outage and
+(`partition-long`, `host-loss`) RFC 4724 §4 has it remove the speaker's
+routes, where FRR keeps them. `judge.gr.retained` reads FRR's table during the outage and
 does not run here.
 
 **What XR installed** is judged in two more verdicts, per family:
@@ -171,7 +181,8 @@ of the repository: `--out` (or `IRONBGP_LAB_OUT`) defaults to
 `withdrawal-lost-before-reset`, `policy-reject` with
 `session-lost-after-empty`, and `controller-restart` with
 `reconcile-resent` (the partition controls are FRR only), and with
-`--graceful-restart` the Graceful Restart controls but `gr-withdraw-stop`. The neighbour shutdown is made at XR
+`--graceful-restart` the Graceful Restart controls but `gr-withdraw-stop`
+(the host-loss controls included). The neighbour shutdown is made at XR
 (`router.rs`, `shutdown_neighbor`). Each baseline must pass, and each
 control must fail its verdict in both families with nothing but judge
 verdicts failing. At XRd `drop` also fails `judge.installed.*` (the RIB
@@ -184,10 +195,10 @@ tests, one of them on a stream XRd sent (`bmp.rs`,
 
 | Path | What |
 |---|---|
-| `topology.clab.yml` | the topology: the management network (fixed name and subnet, gateway `.254`), the speaker, XRd, the capture |
+| `topology.clab.yml` | the topology: the management network (fixed name and subnet, gateway `.254`), the `netns` node holding the speaker's namespace, the speaker, XRd, the capture. `IRONBGP_LAB_SPEAKER_STATE` has no default: the runner sets it |
 | `router/xrd.cfg` | XR: accept all from the speaker except the refused ranges, `soft-reconfiguration inbound always`, BMP to the runner with Loc-RIB |
 | `speaker/entrypoint.sh` | runs ironbgpd and starts it again when it exits, logging each start |
-| `capture.sh` | tcpdump of the session on the speaker's eth0 |
+| `capture.sh` | tcpdump of the session on the speaker's eth0, in the `netns` node's namespace |
 | `tools/ironbgp-lab/src/judge/router.rs` | the router reader: FRR or XRd, XR's CLI, the BMP listener, the installed checks |
 | `tools/ironbgp-lab/src/judge/bmp.rs` | BMP framing, the pcap of its BGP PDUs, the fold |
 

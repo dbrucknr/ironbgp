@@ -379,6 +379,24 @@ async fn judge_controls(a: &JudgeArgs, mutant_image: &str, scenario: &str) -> Ex
                     Scenario::SpeakerOutage,
                     &[],
                 ),
+                // Host loss (#283): the restart marker on storage that does
+                // not outlive the host, so the new instance cannot tell it
+                // restarted (R = 0); and a container destroyed without
+                // silencing it first, which is a process kill, not a host
+                // loss.
+                ("host-loss-baseline", None, Scenario::HostLoss, &[]),
+                (
+                    "host-loss-fresh-state",
+                    Some(Mutant::HostLossFreshState(1)),
+                    Scenario::HostLoss,
+                    &[],
+                ),
+                (
+                    "host-loss-noisy",
+                    Some(Mutant::HostLossNoisy(1)),
+                    Scenario::HostLoss,
+                    &[],
+                ),
             ];
             if a.router == ironbgp_lab::judge::router::Kind::Frr {
                 // `judge.gr.retained` reads FRR's table during the outage.

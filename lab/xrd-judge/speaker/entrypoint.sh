@@ -2,11 +2,13 @@
 # Runs ironbgpd and starts it again whenever it exits, as
 # ../../frr-judge/speaker/entrypoint.sh, so that the restart scenario can stop
 # the daemon without losing the container. containerlab gives eth0 its
-# addresses (the management network). Every start and exit is logged with
-# its time: the runner counts starts (`harness.speaker_starts`).
+# addresses (the management network), in the `netns` node's namespace, which
+# this container joins. Every start and exit is logged with its time: the
+# runner counts starts (`harness.speaker_starts`).
 set -eu
-# The state directory of --graceful-restart's restart marker (#531): in the
-# container's own filesystem, so it outlives every restart of ironbgpd here.
+# The state directory of --graceful-restart's restart marker (#531): a
+# directory of the run on the host (the topology's IRONBGP_LAB_SPEAKER_STATE),
+# so it outlives every restart of ironbgpd and the container itself.
 mkdir -p /var/lib/ironbgpd
 pid=
 trap 'if [ -n "$pid" ]; then kill -TERM "$pid" 2>/dev/null || true; wait "$pid" || true; fi; exit 0' TERM INT
