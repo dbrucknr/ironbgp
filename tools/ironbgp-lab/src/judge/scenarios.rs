@@ -104,6 +104,23 @@ impl Scenario {
         matches!(self, Scenario::PartitionShort | Scenario::PartitionLong)
     }
 
+    /// Whether the scenario ends the BGP session on purpose (the router
+    /// clears it, either process restarts, or the link is cut for longer
+    /// than the hold time). Only then may a session's end stand in for a
+    /// withdrawal (`judge.latency.session_end`, #606); in every other
+    /// scenario, `partition-short` included, the session must survive.
+    #[must_use]
+    pub fn ends_sessions(self) -> bool {
+        matches!(
+            self,
+            Scenario::Flap
+                | Scenario::Restart
+                | Scenario::PartitionLong
+                | Scenario::RouterRestart
+                | Scenario::SpeakerOutage
+        )
+    }
+
     /// Whether the scenario can run against `router`: every one can since
     /// the partitions cut BGP alone at `XRd` (`link_qdisc`).
     #[must_use]

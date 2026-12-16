@@ -49,6 +49,10 @@ pub struct Inputs<'a> {
     pub refusal: bool,
     /// Whether the scenario cuts the link (`judge.partition`).
     pub partition: bool,
+    /// Whether the scenario ends sessions on purpose
+    /// (`Scenario::ends_sessions`): only then may a session's end stand in
+    /// for a withdrawal (`judge.latency.session_end`).
+    pub ends_sessions: bool,
     /// Graceful Restart on, with the pilot's settings: the `judge.gr.*`
     /// verdicts, and what a session's end does at the router.
     pub gr: Option<Gr<'a>>,
@@ -124,7 +128,7 @@ fn retains(
 /// The names of the verdicts a run declares, for `families`.
 #[must_use]
 pub fn declared(refusal: bool, partition: bool, gr: Option<GrDeclared>) -> Vec<String> {
-    let mut v = vec!["judge.sessions".to_owned()];
+    let mut v = vec!["judge.sessions".to_owned(), "judge.timers".to_owned()];
     if partition {
         v.push("judge.partition".to_owned());
     }
@@ -156,15 +160,32 @@ pub struct GrDeclared {
 }
 
 /// Verdicts judged per family.
-pub const VERDICTS: [&str; 7] = [
+///
+/// Latency comes in two classes (#606), never mixed: `latency.wire`, a
+/// request the speaker carried out with an UPDATE captured on the wire, and
+/// `latency.session_end`, a withdrawal satisfied only because the session
+/// ended (the router drops the routes with it), which proves the route left
+/// the router, not that ironbgpd sent anything.
+pub const VERDICTS: [&str; 8] = [
     "rib.set",
     "rib.attrs",
     "wire.set",
     "wire.attrs",
     "last_intent",
-    "latency",
+    "latency.wire",
+    "latency.session_end",
     "churn",
 ];
+
+/// Seconds a BGP message may take to cross the lab's link between the
+/// speaker and the capture's tap on the router's side, either way. The
+/// capture dates what the router received, not what the speaker heard or
+/// sent, so `judge.timers` allows one crossing each way when it places the
+/// speaker's own Hold Timer. A veth or a container bridge crosses in well
+/// under a millisecond; a cut link is excused separately. A larger value only
+/// makes that check later, never pass a message sent after the expiry by
+/// more than this.
+const CROSSING_S: f64 = 0.5;
 
 const EXAMPLES: usize = 10;
 
@@ -417,12 +438,46 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
             "the last session (stream {s}) closed at {t:.3} (FIN or RST) and none followed"
         ));
     }
+    // A last session the router must have dropped although the capture
+    // shows no close (a cut link can keep the FIN or RST out of it): the
+    // speaker silent at the router for the negotiated Hold Time or longer
+    // (RFC 4271 §6.5, §8 Event 10: the router "drops the TCP connection").
+    // A cut does not excuse it: the router's Hold Timer runs through one.
+    // An inference about the router's side, in the failing direction only.
+    let capture_end = inp.capture.msgs.iter().map(|m| m.t).reduce(f64::max);
+    let mut last_silence = None;
+    if let (Some(s), Some(end), Some(h)) = (w.last, capture_end, hold_of(inp.capture, w.last)) {
+        let mut heard: Vec<f64> = inp
+            .capture
+            .msgs
+            .iter()
+            .filter(|m| m.stream == s && m.from_speaker)
+            .map(|m| m.t)
+            .collect();
+        heard.push(end);
+        if let Some((a, b)) = heard
+            .windows(2)
+            .map(|p| (p[0], p[1]))
+            .max_by(|x, y| (x.1 - x.0).total_cmp(&(y.1 - y.0)))
+        {
+            last_silence = Some(b - a);
+            if b - a >= h {
+                problems.push(format!(
+                    "the last session (stream {s}) heard nothing from the speaker from {a:.3} to {b:.3}, as long as its Hold Time or longer ({h} s): the router dropped it (RFC 4271 §6.5), though no close was captured"
+                ));
+            }
+        }
+    }
     let n = problems.len();
     out.push(check(
         "judge.sessions".into(),
         &problems,
         n,
-        json!({"sessions": sessions, "expected": inp.expect_sessions, "last_closed_at": last_closed}),
+        json!({
+            "sessions": sessions, "expected": inp.expect_sessions,
+            "last_closed_at": last_closed,
+            "last_session_longest_silence_s": last_silence,
+        }),
     ));
 
     // Link cuts. While the link is cut nothing can cross it, so that time
@@ -496,8 +551,103 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
             .sum()
     };
 
+    // The speaker's own timers, as far as a capture on the router's side of
+    // the link can show them (#606). Per session, with its negotiated Hold
+    // Time:
+    //
+    // - KeepaliveTimer: the speaker never left the router without a message
+    //   for the Hold Time or longer, outside link cuts (RFC 4271 §4.4:
+    //   KEEPALIVEs are exchanged "often enough not to cause the Hold Timer
+    //   to expire", and "a reasonable maximum ... would be one third of the
+    //   Hold Time interval"). Measured to the session's last captured
+    //   message.
+    // - Hold Timer: where the router sent nothing for the Hold
+    //   Time on a working link, the speaker's Hold Timer expired (§6.5: "the
+    //   NOTIFICATION message with the Hold Timer Expired Error Code is sent
+    //   and the BGP connection is closed"; §8 Event 10), so
+    //   nothing but a NOTIFICATION may follow from it, a crossing each way
+    //   (`CROSSING_S`) after the expiry. An expiry inside a link cut cannot
+    //   be judged: what crosses after the restore may be retransmitted, and
+    //   the capture cannot tell when it was sent. Such expiries, and runs in
+    //   which the router was never silent that long, leave the speaker's
+    //   Hold Timer unproven, and the detail says so.
+    {
+        let mut problems = Vec::new();
+        let mut unproven = Vec::new();
+        let mut exercised = 0usize;
+        let mut judged_sessions = 0usize;
+        let mut longest_keepalive_gap: Option<f64> = None;
+        for s in &sessions {
+            let Some(h) = hold_of(inp.capture, Some(*s)) else {
+                continue;
+            };
+            judged_sessions += 1;
+            let on: Vec<&super::wire::Msg> =
+                inp.capture.msgs.iter().filter(|m| m.stream == *s).collect();
+            let Some(stream_end) = on.iter().map(|m| m.t).reduce(f64::max) else {
+                continue;
+            };
+            let mut spoke: Vec<f64> = on.iter().filter(|m| m.from_speaker).map(|m| m.t).collect();
+            spoke.push(stream_end);
+            for p in spoke.windows(2) {
+                let gap = p[1] - p[0] - excused(p[0], p[1]);
+                longest_keepalive_gap =
+                    Some(longest_keepalive_gap.map_or(gap, |g: f64| g.max(gap)));
+                if gap >= h {
+                    problems.push(format!(
+                        "session {s}: the speaker sent nothing from {:.3} to {:.3} ({gap:.3} s outside link cuts), as long as its Hold Time or longer ({h} s)",
+                        p[0], p[1]
+                    ));
+                }
+            }
+            let mut heard: Vec<f64> = on.iter().filter(|m| !m.from_speaker).map(|m| m.t).collect();
+            heard.push(stream_end);
+            for p in heard.windows(2) {
+                if p[1] - p[0] < h {
+                    continue;
+                }
+                let expiry = p[0] + h;
+                if excused(p[0], p[1]) > 0.0 {
+                    unproven.push(format!(
+                        "session {s}: the router silent from {:.3} to {:.3} across a link cut",
+                        p[0], p[1]
+                    ));
+                    continue;
+                }
+                exercised += 1;
+                if let Some(m) = on.iter().find(|m| {
+                    m.from_speaker
+                        && m.t > expiry + 2.0 * CROSSING_S
+                        && m.t <= p[1]
+                        && !matches!(m.kind, Kind::Notification)
+                }) {
+                    problems.push(format!(
+                        "session {s}: the router sent nothing from {:.3}, so the speaker's Hold Time ({h} s) ran out by {expiry:.3}, but it still sent {} at {:.3} (RFC 4271 §6.5)",
+                        p[0], kind_name(&m.kind), m.t
+                    ));
+                }
+            }
+        }
+        let n = problems.len();
+        out.push(check(
+            "judge.timers".into(),
+            &problems,
+            n,
+            json!({
+                "sessions_with_hold_time": judged_sessions,
+                "longest_speaker_silence_outside_cuts_s": longest_keepalive_gap,
+                "speaker_hold_expiries_judged": exercised,
+                "speaker_hold_timer": if exercised == 0 {
+                    "unproven: the router was never silent for a Hold Time on a working link, so this run does not show the speaker's own Hold Timer expiring"
+                } else {
+                    "judged where the router was silent for a Hold Time on a working link"
+                },
+                "speaker_hold_expiries_unjudged": unproven,
+            }),
+        ));
+    }
+
     let ends = session_ends(inp.capture, &w, &sessions);
-    let stream_end: BTreeMap<u64, f64> = ends.iter().map(|(s, e)| (*s, e.at)).collect();
     let ends_detail: Vec<Value> = ends
         .iter()
         .map(|(s, e)| {
@@ -612,80 +762,99 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
             json!({"prefixes_changed_more_than_once": flipped, "wrong": total, "examples": problems}),
         ));
 
-        // Latency: each request that was not superseded within its limit
-        // must be on the wire within that limit. A withdrawal's limit is the
-        // tighter one; an announcement's covers MRAI.
+        // Latency, in two classes that are never mixed (#606). Each request
+        // that was not superseded within its limit must reach the router
+        // within that limit (a withdrawal's limit is the tighter one; an
+        // announcement's covers MRAI), and what put the prefix in the
+        // requested state decides the class:
+        //
+        // - an UPDATE from the speaker, captured on the wire:
+        //   `judge.latency.wire`, which also fails every request that nothing
+        //   satisfied in time;
+        // - the end of a session, which takes the router's routes from that
+        //   session with it: `judge.latency.session_end`. That shows the
+        //   route left the router, not that ironbgpd sent the withdrawal, so
+        //   it counts only in a scenario that ends sessions on purpose, at an
+        //   end the capture or the protocol bounds (never the "last message"
+        //   fallback), and only once the router's table, read on a later
+        //   session, is seen without the route while the request is still
+        //   in force. Elsewhere a session's end is a failure, not a delivery.
         let mut lat = Vec::new();
         let mut wd_max: Option<f64> = None;
-        let mut by_reset = 0usize;
-        let mut by_reset_examples: Vec<String> = Vec::new();
         let mut late = Vec::new();
         let mut late_total = 0;
+        let mut judged = 0usize;
         let mut superseded = 0;
+        let mut by_end = 0usize;
+        let mut by_end_how: BTreeMap<&'static str, usize> = BTreeMap::new();
+        let mut by_end_inferred = 0usize;
+        let mut by_end_examples: Vec<String> = Vec::new();
+        let mut end_problems = Vec::new();
+        let mut end_total = 0;
         for (p, changes) in inp.expected.changes.iter().filter(|(p, _)| p.family() == f) {
-            // The prefix's wire state over time, with the reset at the close
-            // of each session but the last (marked: it is not an UPDATE). A
-            // reset takes the route from the router, so it can stand in for
-            // a withdrawal, but only within the withdrawal limit, during
-            // which the speaker may still have been about to send it; one
-            // lost before a later reset fails. Each withdrawal a reset stood
-            // in for is counted and listed (`withdrawals_delivered_by_reset`),
-            // so none is satisfied silently.
-            let mut tl: Vec<(f64, Option<&PeerRoute>, bool)> = w
+            // The prefix's state at the router over time: its UPDATEs, and
+            // where each session but the last took it away (marked with
+            // what did).
+            let mut tl: Vec<(f64, Option<&PeerRoute>, Option<Gone>)> = w
                 .events
                 .get(p)
                 .into_iter()
                 .flatten()
-                .map(|(t, _, r)| (*t, r.as_deref(), false))
+                .map(|(t, _, r)| (*t, r.as_deref(), None))
                 .collect();
             // With Graceful Restart the router may keep the route, stale,
             // past the session's end: then what takes it away is the next
             // End-of-RIB for the family (RFC 4724 §4.2: "Once the
             // End-of-RIB marker for an address family is received from the
             // peer, it MUST immediately remove any routes from the peer that
-            // are still marked as stale"), and the reset stands in only
-            // from then.
-            tl.extend(
-                stream_end
+            // are still marked as stale"), and the end stands in only from
+            // then.
+            tl.extend(ends.iter().filter_map(|(stream, end)| {
+                if !retains(inp.gr.as_ref(), &opens, *stream) {
+                    return Some((end.at, None, Some(Gone::End(end.by))));
+                }
+                let ended = end.at;
+                // §4.2 again: an OPEN of the next session whose Forwarding
+                // State bit for the family is clear has the router
+                // "immediately remove all the stale routes", at once.
+                let flushed = opens
                     .iter()
-                    .filter_map(|(s, t)| {
-                        if retains(inp.gr.as_ref(), &opens, *s) {
-                            // §4.2 again: an OPEN of the next session whose
-                            // Forwarding State bit for the family is clear
-                            // has the router "immediately remove all the
-                            // stale routes", at once.
-                            let flushed = opens
-                                .iter()
-                                .filter(|((_, sp), (o, g))| {
-                                    *sp && *o > *t
-                                        && g.as_ref().and_then(|g| g.forwarding(f)) != Some(true)
-                                })
-                                .map(|(_, (o, _))| *o)
-                                .reduce(f64::min);
-                            let eor = eors
-                                .iter()
-                                .find(|(e, _, ef)| *ef == f && *e > *t)
-                                .map(|(e, _, _)| *e);
-                            let gone = match (flushed, eor) {
-                                (Some(a), Some(b)) => a.min(b),
-                                (a, b) => a.or(b)?,
-                            };
-                            // End-of-RIB removes only routes "still marked
-                            // as stale": one a later session sent again
-                            // before it is fresh, and its own UPDATEs (in
-                            // `tl` already) say what became of it.
-                            let sent_again = w.events.get(p).is_some_and(|evs| {
-                                evs.iter()
-                                    .any(|(te, se, _)| se != s && *te > *t && *te <= gone)
-                            });
-                            (!sent_again).then_some(gone)
-                        } else {
-                            Some(*t)
-                        }
+                    .filter(|((_, sp), (o, g))| {
+                        *sp && *o > ended && g.as_ref().and_then(|g| g.forwarding(f)) != Some(true)
                     })
-                    .map(|t| (t, None, true)),
-            );
+                    .map(|(_, (o, _))| *o)
+                    .reduce(f64::min);
+                let eor = eors
+                    .iter()
+                    .find(|(at, _, ef)| *ef == f && *at > ended)
+                    .map(|(at, _, _)| *at);
+                let (gone, how) = match (flushed, eor) {
+                    (Some(a), Some(b)) if a <= b => (a, Gone::Flushed),
+                    (_, Some(b)) => (b, Gone::EndOfRib),
+                    (Some(a), None) => (a, Gone::Flushed),
+                    (None, None) => return None,
+                };
+                // End-of-RIB removes only routes "still marked as stale":
+                // one a later session sent again before it is fresh, and its
+                // own UPDATEs (in `tl` already) say what became of it.
+                let sent_again = w.events.get(p).is_some_and(|evs| {
+                    evs.iter()
+                        .any(|(te, se, _)| se != stream && *te > ended && *te <= gone)
+                });
+                (!sent_again).then_some((gone, None, Some(how)))
+            }));
             tl.sort_by(|a, b| a.0.total_cmp(&b.0));
+            // A session's end takes away only a route the router held: one
+            // that changes nothing is no event (a prefix withdrawn, or never
+            // announced, before the session ended).
+            let mut held: Option<&PeerRoute> = None;
+            tl.retain(|(_, r, gone)| {
+                let keep = gone.is_none() || held.is_some();
+                if keep {
+                    held = *r;
+                }
+                keep
+            });
             for (k, c) in changes.iter().enumerate() {
                 let withdraw = matches!(c.state, State::Absent);
                 let limit = if withdraw {
@@ -701,51 +870,94 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
                     superseded += 1;
                     continue;
                 }
-                let before = tl
-                    .iter()
-                    .rev()
-                    .find(|(t, _, _)| *t <= c.t)
-                    .and_then(|(_, r, _)| *r);
-                let reached = if same(&c.state, before) {
-                    Some(0.0)
-                } else {
-                    tl.iter()
-                        .find(|(t, r, _)| *t > c.t && same(&c.state, *r))
-                        .map(|(t, _, reset)| {
-                            let d = *t - c.t - excused(c.t, *t);
-                            if *reset && d <= limit {
-                                by_reset += 1;
-                                if by_reset_examples.len() < EXAMPLES {
-                                    let how = if eors.iter().any(|(e, _, _)| (e - t).abs() < 1e-9) {
-                                        "End-of-RIB of the next session"
-                                    } else if opens.values().any(|(o, _)| (o - t).abs() < 1e-9) {
-                                        "next OPEN without the Forwarding State bit"
-                                    } else {
-                                        "session closed"
-                                    };
-                                    by_reset_examples.push(format!(
-                                        "{p} (withdrawal {}): {how} {:.3} s later",
-                                        c.seq, d
-                                    ));
+                let before = tl.iter().rev().find(|(t, _, _)| *t <= c.t);
+                // (seconds, what did it if not an UPDATE, when)
+                let met: Option<(f64, Option<Gone>, f64)> =
+                    if same(&c.state, before.and_then(|(_, r, _)| *r)) {
+                        Some((0.0, before.and_then(|(_, _, g)| *g), c.t))
+                    } else {
+                        tl.iter()
+                            .find(|(t, r, _)| *t > c.t && same(&c.state, *r))
+                            .map(|(t, _, g)| (*t - c.t - excused(c.t, *t), *g, *t))
+                    };
+                let what = if withdraw { "withdrawal" } else { "request" };
+                match met {
+                    Some((d, None, _)) if d <= limit => {
+                        judged += 1;
+                        lat.push(d);
+                        if withdraw {
+                            wd_max = Some(wd_max.map_or(d, |m: f64| m.max(d)));
+                        }
+                    }
+                    Some((d, Some(gone), _)) if d <= limit => {
+                        by_end += 1;
+                        *by_end_how.entry(gone.name()).or_default() += 1;
+                        if gone == Gone::End("hold time") {
+                            by_end_inferred += 1;
+                        }
+                        let mut bad = Vec::new();
+                        if !inp.ends_sessions {
+                            bad.push(
+                                "in a scenario that does not end sessions on purpose".to_owned(),
+                            );
+                        }
+                        if gone == Gone::End("last message") {
+                            bad.push(
+                                "at a session end the capture does not bound (its last message)"
+                                    .to_owned(),
+                            );
+                        }
+                        if let Some(next) = changes.get(k + 1) {
+                            bad.push(format!(
+                                "unconfirmed: request {} replaced it at {:.3}, before the router's table was read",
+                                next.seq, next.t
+                            ));
+                        } else {
+                            match inp.rib.get(&f) {
+                                None => {
+                                    bad.push("unconfirmed: the router's table was not read".into());
                                 }
+                                Some(rib)
+                                    if rib.routes.contains_key(p)
+                                        || inp
+                                            .filtered
+                                            .get(&f)
+                                            .is_some_and(|m| m.contains_key(p)) =>
+                                {
+                                    bad.push(
+                                        "the router still held it when its table was read".into(),
+                                    );
+                                }
+                                Some(_) => {}
                             }
-                            d
-                        })
-                };
-                if withdraw && let Some(d) = reached {
-                    wd_max = Some(wd_max.map_or(d, |m: f64| m.max(d)));
-                }
-                match reached {
-                    Some(d) if d <= limit => lat.push(d),
+                        }
+                        let line =
+                            format!("{p} ({what} {}): {} {d:.3} s later", c.seq, gone.name());
+                        if bad.is_empty() {
+                            if by_end_examples.len() < EXAMPLES {
+                                by_end_examples.push(line);
+                            }
+                        } else {
+                            end_total += 1;
+                            if end_problems.len() < EXAMPLES {
+                                end_problems.push(format!("{line}, {}", bad.join("; ")));
+                            }
+                        }
+                    }
                     other => {
+                        judged += 1;
                         late_total += 1;
-                        if let Some(d) = other {
+                        if let Some((d, None, _)) = other {
                             lat.push(d);
                         }
                         if late.len() < EXAMPLES {
-                            let what = if withdraw { "withdrawal" } else { "request" };
                             late.push(match other {
-                                Some(d) => format!("{p} ({what} {}): {d:.3} s", c.seq),
+                                Some((d, None, _)) => format!("{p} ({what} {}): {d:.3} s", c.seq),
+                                Some((d, Some(g), _)) => format!(
+                                    "{p} ({what} {}): no UPDATE; {} {d:.3} s later, past the limit",
+                                    c.seq,
+                                    g.name()
+                                ),
                                 None => format!("{p} ({what} {}): never", c.seq),
                             });
                         }
@@ -755,21 +967,37 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
         }
         lat.sort_by(f64::total_cmp);
         out.push(check(
-            format!("judge.latency.{fam}"),
+            format!("judge.latency.wire.{fam}"),
             &late,
             late_total,
             json!({
                 "limit_s": inp.latency_limit,
                 "withdraw_limit_s": inp.withdraw_limit,
                 "withdraw_max_s": wd_max,
-                "withdrawals_delivered_by_reset": by_reset,
-                "withdrawals_delivered_by_reset_examples": by_reset_examples,
-                "judged": lat.len() + late.iter().filter(|l| l.ends_with("never")).count(),
+                "judged": judged,
                 "superseded_within_limit": superseded,
                 "over_limit_or_never": late_total,
+                "satisfied_by_session_end": by_end,
                 "p50_s": percentile(&lat, 0.5), "p99_s": percentile(&lat, 0.99),
                 "max_s": lat.last(),
+                "measured_at": "the capture, on the router's side of the link: not when the router processed it",
                 "examples": late,
+                "session_ends": ends_detail,
+            }),
+        ));
+        out.push(check(
+            format!("judge.latency.session_end.{fam}"),
+            &end_problems,
+            end_total,
+            json!({
+                "scenario_ends_sessions": inp.ends_sessions,
+                "satisfied_by_session_end": by_end,
+                "by": by_end_how,
+                "time_inferred_from_hold_time": by_end_inferred,
+                "rejected": end_total,
+                "accepted_examples": by_end_examples,
+                "examples": end_problems,
+                "means": "the route left the router when the session ended (confirmed by a later read), not that ironbgpd sent a withdrawal; a time decided by \"hold time\" is inferred from the router's Hold Timer, not observed",
                 "session_ends": ends_detail,
             }),
         ));
@@ -949,6 +1177,20 @@ struct SessionEnd {
     by: &'static str,
 }
 
+/// The negotiated Hold Time of `stream`: the smaller of the two OPENs'
+/// (RFC 4271 §4.2), or None when either OPEN is missing or it is zero (no
+/// Hold Timer, §4.4).
+fn hold_of(cap: &Capture, stream: Option<u64>) -> Option<f64> {
+    let s = stream?;
+    let (a, b) = (
+        cap.hold_times.get(&(s, true))?,
+        cap.hold_times.get(&(s, false))?,
+    );
+    // A Hold Time is two octets (RFC 4271 §4.2): exact in f64.
+    let h = u16::try_from((*a).min(*b)).unwrap_or(u16::MAX);
+    (h > 0).then(|| f64::from(h))
+}
+
 fn session_ends(cap: &Capture, w: &Wire, sessions: &BTreeSet<u64>) -> BTreeMap<u64, SessionEnd> {
     w.span
         .iter()
@@ -960,20 +1202,14 @@ fn session_ends(cap: &Capture, w: &Wire, sessions: &BTreeSet<u64>) -> BTreeMap<u
                 .filter(|(o, (b, _))| sessions.contains(o) && *b > *start)
                 .map(|(_, (b, _))| *b)
                 .reduce(f64::min);
-            let held = match (
-                cap.hold_times.get(&(*s, true)),
-                cap.hold_times.get(&(*s, false)),
-            ) {
-                // A Hold Time is two octets (RFC 4271 §4.2): exact in f64.
-                (Some(a), Some(b)) if (*a).min(*b) > 0 => cap
-                    .msgs
+            let held = hold_of(cap, Some(*s)).and_then(|h| {
+                cap.msgs
                     .iter()
                     .filter(|m| m.stream == *s && m.from_speaker)
                     .map(|m| m.t)
                     .reduce(f64::max)
-                    .map(|last| last + f64::from(u16::try_from((*a).min(*b)).unwrap_or(u16::MAX))),
-                _ => None,
-            };
+                    .map(|last| last + h)
+            });
             let close = cap.closes.get(s).copied();
             let (at, by) = [
                 (close, "close"),
@@ -996,6 +1232,44 @@ fn session_ends(cap: &Capture, w: &Wire, sessions: &BTreeSet<u64>) -> BTreeMap<u
             )
         })
         .collect()
+}
+
+fn kind_name(k: &Kind) -> &'static str {
+    match k {
+        Kind::Open(_) => "an OPEN",
+        Kind::EndOfRib(_) => "an End-of-RIB",
+        Kind::Keepalive => "a KEEPALIVE",
+        Kind::Notification => "a NOTIFICATION",
+        Kind::RouteRefresh(_) => "a ROUTE-REFRESH",
+        Kind::Update { .. } => "an UPDATE",
+        Kind::Other(_) => "a message",
+    }
+}
+
+/// What took a route from the router other than an UPDATE.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gone {
+    /// Its session ended, at the time [`SessionEnd`] gives, decided by
+    /// `SessionEnd::by`.
+    End(&'static str),
+    /// The next session's End-of-RIB removed it, stale (RFC 4724 §4.2).
+    EndOfRib,
+    /// The next session's OPEN, without the Forwarding State bit, removed
+    /// it, stale (RFC 4724 §4.2).
+    Flushed,
+}
+
+impl Gone {
+    fn name(self) -> &'static str {
+        match self {
+            Gone::End("close") => "session closed (FIN or RST)",
+            Gone::End("next session") => "session ended (next session began)",
+            Gone::End("hold time") => "session ended (Hold Time, inferred)",
+            Gone::End(_) => "session ended (its last message)",
+            Gone::EndOfRib => "End-of-RIB of the next session",
+            Gone::Flushed => "next OPEN without the Forwarding State bit",
+        }
+    }
 }
 
 fn stream_end_state(w: &Wire, stream: u64, f: Family) -> BTreeMap<Net, Arc<PeerRoute>> {
@@ -1344,6 +1618,12 @@ mod tests {
         rib: BTreeMap<Family, Rib>,
         closes: BTreeMap<u64, f64>,
         partition: bool,
+        /// The scenario ends sessions on purpose (`Scenario::ends_sessions`).
+        ends_sessions: bool,
+        /// Each OPEN's Hold Time, by (stream, from the speaker).
+        holds: BTreeMap<(u64, bool), u64>,
+        /// (announcement, withdrawal) limits: 10 s and 5 s unless set.
+        limits: (f64, f64),
     }
 
     impl Case {
@@ -1354,6 +1634,9 @@ mod tests {
                 rib: BTreeMap::new(),
                 closes: BTreeMap::new(),
                 partition: false,
+                ends_sessions: false,
+                holds: BTreeMap::new(),
+                limits: (10.0, 5.0),
             };
             c.msgs.push(Msg {
                 t: 0.5,
@@ -1398,6 +1681,21 @@ mod tests {
             });
         }
 
+        /// A KEEPALIVE on `stream` every `every` seconds from `from` to
+        /// `to`, from the speaker or the router.
+        fn keepalives(&mut self, stream: u64, from_speaker: bool, from: f64, to: f64, every: f64) {
+            let mut t = from;
+            while t <= to {
+                self.msgs.push(Msg {
+                    t,
+                    stream,
+                    from_speaker,
+                    kind: Kind::Keepalive,
+                });
+                t += every;
+            }
+        }
+
         /// The router holds `p` with `attrs`.
         fn hold(&mut self, p: &str, attrs: &Attrs) {
             let p = n(p);
@@ -1421,6 +1719,7 @@ mod tests {
                 frames: 0,
                 problems: vec![],
                 closes: self.closes.clone(),
+                hold_times: self.holds.clone(),
                 ..Capture::default()
             };
             let filtered = BTreeMap::new();
@@ -1429,11 +1728,12 @@ mod tests {
                 capture: &cap,
                 rib: &self.rib,
                 filtered: &filtered,
-                latency_limit: 10.0,
-                withdraw_limit: 5.0,
+                latency_limit: self.limits.0,
+                withdraw_limit: self.limits.1,
                 expect_sessions: sessions,
                 refusal: false,
                 partition: self.partition,
+                ends_sessions: self.ends_sessions,
                 gr,
             })
             .into_iter()
@@ -1519,7 +1819,7 @@ mod tests {
         let f = failed(&r);
         assert!(f.contains(&"judge.rib.set.ipv6"), "{f:?}");
         assert!(f.contains(&"judge.wire.set.ipv6"), "{f:?}");
-        assert!(f.contains(&"judge.latency.ipv6"), "{f:?}");
+        assert!(f.contains(&"judge.latency.wire.ipv6"), "{f:?}");
         assert!(f.iter().all(|id| id.ends_with("ipv6")), "{f:?}");
     }
 
@@ -1582,7 +1882,7 @@ mod tests {
         let r = c.run(1);
         let f = failed(&r);
         assert!(f.contains(&"judge.last_intent.ipv6"), "{f:?}");
-        assert!(f.contains(&"judge.latency.ipv6"), "{f:?}");
+        assert!(f.contains(&"judge.latency.wire.ipv6"), "{f:?}");
     }
 
     #[test]
@@ -1594,7 +1894,10 @@ mod tests {
             }
         }
         let r = c.run(1);
-        assert_eq!(failed(&r), vec!["judge.latency.ipv4", "judge.latency.ipv6"]);
+        assert_eq!(
+            failed(&r),
+            vec!["judge.latency.wire.ipv4", "judge.latency.wire.ipv6"]
+        );
         // A request replaced 1 s later need never be sent.
         let mut c = good();
         c.ask(
@@ -1613,7 +1916,10 @@ mod tests {
         );
         let r = c.run(1);
         assert_eq!(failed(&r), Vec::<&str>::new(), "{r:#?}");
-        assert_eq!(r["judge.latency.ipv4"].detail["superseded_within_limit"], 1);
+        assert_eq!(
+            r["judge.latency.wire.ipv4"].detail["superseded_within_limit"],
+            1
+        );
     }
 
     #[test]
@@ -1719,6 +2025,9 @@ mod tests {
     fn a_session_ends_a_hold_time_after_the_router_last_heard_it() {
         let case = |holds: bool| {
             let mut c = good();
+            c.ends_sessions = true;
+            // The speaker's KEEPALIVEs until it last sent, at 20.1.
+            c.keepalives(0, true, 3.0, 19.0, 3.0);
             if holds {
                 c.closes.clear();
             }
@@ -1763,6 +2072,7 @@ mod tests {
                 expect_sessions: 2,
                 refusal: false,
                 partition: false,
+                ends_sessions: true,
                 gr: None,
             })
             .into_iter()
@@ -1776,8 +2086,8 @@ mod tests {
         assert_eq!(failed(&r), Vec::<&str>::new(), "{r:#?}");
         // A hold of 90 ends it at 110.1, after the next session's start
         // (60): that stands in, 30 s late.
-        assert_eq!(failed(&run(&c, Some(180))), vec!["judge.latency.ipv4"]);
-        assert_eq!(failed(&run(&c, None)), vec!["judge.latency.ipv4"]);
+        assert_eq!(failed(&run(&c, Some(180))), vec!["judge.latency.wire.ipv4"]);
+        assert_eq!(failed(&run(&c, None)), vec!["judge.latency.wire.ipv4"]);
     }
 
     /// The hold-time bound's fixture: `good()`'s session (the speaker last
@@ -1788,6 +2098,8 @@ mod tests {
     /// speaker's offers 90), or with no Hold Time decoded.
     fn held_case(asked: f64, close: Option<f64>, extra: &[(f64, Kind)]) -> Case {
         let mut c = good();
+        c.ends_sessions = true;
+        c.keepalives(0, true, 3.0, 19.0, 3.0);
         c.closes.clear();
         if let Some(t) = close {
             c.closes.insert(0, t);
@@ -1841,6 +2153,7 @@ mod tests {
             expect_sessions: 2,
             refusal: false,
             partition: false,
+            ends_sessions: c.ends_sessions,
             gr: None,
         })
         .into_iter()
@@ -1849,7 +2162,7 @@ mod tests {
     }
 
     fn decided_by(r: &BTreeMap<String, Check>) -> &str {
-        r["judge.latency.ipv4"].detail["session_ends"][0]["decided_by"]
+        r["judge.latency.wire.ipv4"].detail["session_ends"][0]["decided_by"]
             .as_str()
             .unwrap()
     }
@@ -1857,18 +2170,29 @@ mod tests {
     /// Negative control for the hold-time bound: a speaker the router still
     /// heard after the cut (a KEEPALIVE at 40 restarts the router's Hold
     /// Timer, RFC 4271 §8 Event 26) keeps the session up until 49, so a
-    /// withdrawal asked at 30 and never sent is 19 s late, though without
-    /// that KEEPALIVE the session would have ended at 29.1, before it.
+    /// withdrawal asked at 30 and never sent is late (9 s, the cut's time
+    /// excused), though without that KEEPALIVE the session would have
+    /// ended at 29.1, before it.
     #[test]
     fn a_speaker_heard_after_the_cut_keeps_its_session_up() {
         let quiet = judge_held(&held_case(30.0, None, &[]), Some(9));
         assert_eq!(failed(&quiet), Vec::<&str>::new(), "{quiet:#?}");
         assert_eq!(decided_by(&quiet), "hold time");
-        let heard = judge_held(&held_case(30.0, None, &[(40.0, Kind::Keepalive)]), Some(9));
-        assert_eq!(failed(&heard), vec!["judge.latency.ipv4"], "{heard:#?}");
+        // The link was cut from 20.5 to 39.5: the speaker's silence is the
+        // cut's (`judge.timers` excuses it), and the request at 30, inside
+        // it, is timed from 40, when the link carried traffic again.
+        let mut c = held_case(30.0, None, &[(40.0, Kind::Keepalive)]);
+        c.ask(20.5, What::Link { up: false });
+        c.ask(39.5, What::Link { up: true });
+        let heard = judge_held(&c, Some(9));
+        assert_eq!(
+            failed(&heard),
+            vec!["judge.latency.wire.ipv4"],
+            "{heard:#?}"
+        );
         assert_eq!(decided_by(&heard), "hold time");
         assert_eq!(
-            heard["judge.latency.ipv4"].detail["session_ends"][0]["end"],
+            heard["judge.latency.wire.ipv4"].detail["session_ends"][0]["end"],
             json!(49.0)
         );
     }
@@ -1880,14 +2204,14 @@ mod tests {
     #[test]
     fn a_withdrawal_lost_before_the_hold_time_ran_out_still_fails() {
         let r = judge_held(&held_case(15.0, None, &[]), Some(9));
-        assert_eq!(failed(&r), vec!["judge.latency.ipv4"], "{r:#?}");
+        assert_eq!(failed(&r), vec!["judge.latency.wire.ipv4"], "{r:#?}");
         assert_eq!(decided_by(&r), "hold time");
         // Within the withdrawal limit of that end, the end stands in, and
         // is counted as doing so.
         let r = judge_held(&held_case(25.0, None, &[]), Some(9));
         assert_eq!(failed(&r), Vec::<&str>::new(), "{r:#?}");
         assert_eq!(
-            r["judge.latency.ipv4"].detail["withdrawals_delivered_by_reset"],
+            r["judge.latency.session_end.ipv4"].detail["satisfied_by_session_end"],
             json!(1)
         );
     }
@@ -1913,7 +2237,7 @@ mod tests {
         // At 30 the RST at 40 is 10 s late; at 36, 4 s: within the limit.
         assert_eq!(
             failed(&judge_held(&held_case(30.0, Some(40.0), &[]), Some(90))),
-            vec!["judge.latency.ipv4"]
+            vec!["judge.latency.wire.ipv4"]
         );
         assert_eq!(
             failed(&judge_held(&held_case(36.0, Some(40.0), &[]), Some(90))),
@@ -1929,6 +2253,7 @@ mod tests {
     fn a_withdrawal_lost_before_a_reset_fails_latency() {
         let case = |close: Option<f64>, sent: bool| {
             let mut c = good();
+            c.ends_sessions = true;
             c.ask(
                 30.0,
                 What::Withdraw {
@@ -1953,22 +2278,496 @@ mod tests {
         };
         // Closed 10 s after the request, no withdrawal sent: lost.
         let r = case(Some(40.0), false);
-        assert_eq!(failed(&r), vec!["judge.latency.ipv4"], "{r:#?}");
+        assert_eq!(failed(&r), vec!["judge.latency.wire.ipv4"], "{r:#?}");
         // No close in the capture: the next session's start (41 s) stands in.
-        assert_eq!(failed(&case(None, false)), vec!["judge.latency.ipv4"]);
+        assert_eq!(failed(&case(None, false)), vec!["judge.latency.wire.ipv4"]);
         // Closed 2 s after the request: the speaker was within its limit,
         // and the reset is counted as what delivered it.
         let r = case(Some(32.0), false);
         assert_eq!(failed(&r), Vec::<&str>::new(), "{r:#?}");
         assert_eq!(
-            r["judge.latency.ipv4"].detail["withdrawals_delivered_by_reset"],
+            r["judge.latency.session_end.ipv4"].detail["satisfied_by_session_end"],
             1
         );
         // Sent before the reset: delivered by the UPDATE.
         let r = case(Some(40.0), true);
         assert_eq!(failed(&r), Vec::<&str>::new(), "{r:#?}");
         assert_eq!(
-            r["judge.latency.ipv4"].detail["withdrawals_delivered_by_reset"],
+            r["judge.latency.session_end.ipv4"].detail["satisfied_by_session_end"],
+            0
+        );
+    }
+
+    /// #606's counterexample, from an independent review: Hold Time 30 s,
+    /// withdrawal limit 1 s. The speaker last sends at 0, so the router's
+    /// Hold Timer ends the session at 30 (RFC 4271 §6.5); a withdrawal is
+    /// asked at 29.5 and never sent. The judge of #605 let the inferred end
+    /// stand in for it, 0.5 s later, and passed the run.
+    ///
+    /// The route did leave the router at 30, but ironbgpd sent nothing: the
+    /// session ended because the speaker went silent on a working link, a
+    /// KeepaliveTimer failure (§4.4: KEEPALIVEs "often enough not to cause
+    /// the Hold Timer to expire"), which `judge.timers` fails. Where the
+    /// scenario does not end sessions on purpose, the end may not stand in
+    /// for the withdrawal either (`judge.latency.session_end`). And nothing
+    /// counts it as delivered on the wire.
+    fn counterexample(silent: bool, cut: bool) -> Case {
+        let mut c = Case::new();
+        c.msgs.clear();
+        c.limits = (10.0, 1.0);
+        for (stream, t) in [(0, -1.0), (1, 60.0)] {
+            for sp in [true, false] {
+                c.msgs.push(Msg {
+                    t,
+                    stream,
+                    from_speaker: sp,
+                    kind: Kind::Open(None),
+                });
+                c.holds.insert((stream, sp), 30);
+            }
+        }
+        for p in ["198.18.0.1/32", "198.18.0.2/32"] {
+            c.ask(
+                -0.5,
+                What::Announce {
+                    prefix: n(p),
+                    attrs: a(1),
+                },
+            );
+            c.send(0.0, 0, p, Some(&a(1)));
+        }
+        if !silent {
+            // The KEEPALIVEs of a speaker that is not silent (§10: a third
+            // of the Hold Time), to the cut.
+            c.keepalives(0, true, 10.0, 20.0, 10.0);
+        }
+        if cut {
+            // The link cut from 20.5 to 59: nothing crosses it, and both
+            // Hold Timers run out inside it.
+            c.ask(20.5, What::Link { up: false });
+        }
+        // The router keeps talking until its Hold Timer expires at 30 (a
+        // NOTIFICATION; RFC 4271 §6.5), unless the link is cut by then.
+        let router_until = if cut { 20.0 } else { 29.0 };
+        c.keepalives(0, false, 9.0, router_until, 10.0);
+        if !cut {
+            c.msgs.push(Msg {
+                t: 30.0,
+                stream: 0,
+                from_speaker: false,
+                kind: Kind::Notification,
+            });
+        }
+        c.ask(
+            29.5,
+            What::Withdraw {
+                prefix: n("198.18.0.1/32"),
+            },
+        );
+        if cut {
+            c.ask(59.0, What::Link { up: true });
+        }
+        // The next session leaves the withdrawn prefix out.
+        c.send(60.1, 1, "198.18.0.2/32", Some(&a(1)));
+        c.keepalives(1, true, 70.0, 90.0, 10.0);
+        c.keepalives(1, false, 70.0, 90.0, 10.0);
+        c.hold("198.18.0.2/32", &a(1));
+        c
+    }
+
+    #[test]
+    fn the_counterexample_a_withdrawal_never_sent_before_an_inferred_expiry_is_not_delivered() {
+        // As #606 describes it: the speaker silent, in a scenario that does
+        // not end sessions on purpose (the session count is as expected,
+        // so `judge.sessions` cannot tell).
+        let r = counterexample(true, false).run(2);
+        assert_eq!(
+            failed(&r),
+            vec!["judge.latency.session_end.ipv4", "judge.timers"],
+            "{r:#?}"
+        );
+        assert!(
+            r["judge.latency.session_end.ipv4"]
+                .reason
+                .contains("does not end sessions on purpose"),
+            "{r:#?}"
+        );
+        assert_eq!(
+            r["judge.latency.wire.ipv4"].detail["satisfied_by_session_end"],
+            1
+        );
+        assert_eq!(
+            r["judge.latency.session_end.ipv4"].detail["time_inferred_from_hold_time"],
+            1
+        );
+        // In a scenario that does end sessions, the speaker's silence on a
+        // working link still fails.
+        let mut c = counterexample(true, false);
+        c.ends_sessions = true;
+        assert_eq!(failed(&c.run(2)), vec!["judge.timers"]);
+        // Positive control, `partition-long` as it should go: the speaker
+        // keeps its KEEPALIVEs until the cut, the router's Hold Timer runs
+        // out inside it, and the withdrawal asked inside it cannot cross:
+        // the session's end stands in for it, confirmed by the router's
+        // table read on the next session, and is counted as such, not as an
+        // UPDATE on the wire.
+        let mut c = counterexample(false, true);
+        c.ends_sessions = true;
+        let r = c.run(2);
+        assert_eq!(failed(&r), Vec::<&str>::new(), "{r:#?}");
+        assert_eq!(
+            r["judge.latency.session_end.ipv4"].detail["satisfied_by_session_end"],
+            1
+        );
+        assert_eq!(
+            r["judge.latency.wire.ipv4"].detail["withdraw_max_s"],
+            Value::Null
+        );
+    }
+
+    /// #606 negative control 2: the speaker keeps its session Established
+    /// past its own Hold Timer's expiry. The router sends nothing after 22
+    /// on a working link, so a Hold Time of 9 s runs out at the speaker by
+    /// 31 (RFC 4271 §6.5, §8 Event 10: NOTIFICATION, then drop the
+    /// connection); it goes on sending KEEPALIVEs. A speaker that sends a
+    /// NOTIFICATION at its expiry and stops passes; the same silence inside
+    /// a link cut cannot be judged from the capture, and the verdict says
+    /// so rather than passing it as proven.
+    #[test]
+    fn a_speaker_that_outlives_its_own_hold_time_fails_timers() {
+        let case = |kept: bool| {
+            let mut c = good();
+            for sp in [true, false] {
+                c.holds.insert((0, sp), 9);
+            }
+            c.keepalives(0, false, 1.0, 22.0, 3.0);
+            if kept {
+                c.keepalives(0, true, 3.0, 50.0, 3.0);
+            } else {
+                c.keepalives(0, true, 3.0, 30.0, 3.0);
+                c.msgs.push(Msg {
+                    t: 31.05,
+                    stream: 0,
+                    from_speaker: true,
+                    kind: Kind::Notification,
+                });
+            }
+            c
+        };
+        let r = case(true).run(1);
+        assert!(failed(&r).contains(&"judge.timers"), "{r:#?}");
+        assert!(r["judge.timers"].reason.contains("Hold Time"), "{r:#?}");
+        assert_eq!(r["judge.timers"].detail["speaker_hold_expiries_judged"], 1);
+        let r = case(false).run(1);
+        assert!(!failed(&r).contains(&"judge.timers"), "{r:#?}");
+        assert_eq!(r["judge.timers"].detail["speaker_hold_expiries_judged"], 1);
+        // Inside a cut: the router's silence is the cut's.
+        let mut c = good();
+        for sp in [true, false] {
+            c.holds.insert((0, sp), 9);
+        }
+        c.keepalives(0, false, 1.0, 10.0, 3.0);
+        c.keepalives(0, true, 3.0, 9.0, 3.0);
+        c.ask(10.5, What::Link { up: false });
+        c.ask(39.0, What::Link { up: true });
+        c.keepalives(0, true, 40.0, 40.0, 1.0);
+        c.keepalives(0, false, 40.5, 40.5, 1.0);
+        let r = c.run(1);
+        assert!(!failed(&r).contains(&"judge.timers"), "{r:#?}");
+        assert_eq!(r["judge.timers"].detail["speaker_hold_expiries_judged"], 0);
+        assert!(
+            r["judge.timers"].detail["speaker_hold_timer"]
+                .as_str()
+                .unwrap()
+                .starts_with("unproven"),
+            "{r:#?}"
+        );
+        assert_eq!(
+            r["judge.timers"].detail["speaker_hold_expiries_unjudged"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    /// #606 negative control 3: the speaker drops the session instead of
+    /// withdrawing, on a healthy link. The route leaves the router with
+    /// the session, and the next session leaves it out, so every end state
+    /// is right. In a scenario that does not end sessions on purpose the
+    /// end may not stand in for the withdrawal, whatever the session count
+    /// says; in one that does, the extra session fails the count.
+    #[test]
+    fn a_session_dropped_instead_of_a_withdrawal_fails() {
+        let case = |ends_sessions: bool| {
+            let mut c = good();
+            c.ends_sessions = ends_sessions;
+            c.ask(
+                30.0,
+                What::Withdraw {
+                    prefix: n("198.18.0.1/32"),
+                },
+            );
+            c.closes.insert(0, 30.2);
+            c.msgs.push(Msg {
+                t: 31.0,
+                stream: 1,
+                from_speaker: true,
+                kind: Kind::Open(None),
+            });
+            c.send(31.1, 1, "2001:db8:1::/48", Some(&a(2)));
+            c.rib.get_mut(&Family::Ipv4).unwrap().routes.clear();
+            c
+        };
+        let r = case(false).run(1);
+        assert_eq!(
+            failed(&r),
+            vec!["judge.latency.session_end.ipv4", "judge.sessions"],
+            "{r:#?}"
+        );
+        // The session count alone is not what catches it.
+        let r = case(false).run(2);
+        assert_eq!(failed(&r), vec!["judge.latency.session_end.ipv4"], "{r:#?}");
+        // A scenario that ends sessions, but not this one.
+        let r = case(true).run(1);
+        assert_eq!(failed(&r), vec!["judge.sessions"], "{r:#?}");
+        // Control: the reset the scenario made.
+        let r = case(true).run(2);
+        assert_eq!(failed(&r), Vec::<&str>::new(), "{r:#?}");
+    }
+
+    /// #606 negative control 4: the router has not consumed what the
+    /// capture shows it was sent (capture time is not receipt time). The
+    /// withdrawal's UPDATE is on the wire in time, so `judge.latency.wire`,
+    /// which measures the capture, passes; the router's table, read after,
+    /// still holds the route, which the receiver's verdicts fail. A
+    /// session's end that stands in for a withdrawal is confirmed by the
+    /// same read, and fails when the router still holds the route.
+    #[test]
+    fn a_router_that_has_not_consumed_the_capture_fails_the_receivers_verdicts() {
+        let mut c = good();
+        c.hold("198.18.0.2/32", &a(1));
+        let r = c.run(1);
+        assert_eq!(
+            failed(&r),
+            vec!["judge.last_intent.ipv4", "judge.rib.set.ipv4"],
+            "{r:#?}"
+        );
+        // The session's end: a reset 2 s after the request, the route still
+        // in the router's table when read on the next session.
+        let reset = |still_held: bool| {
+            let mut c = good();
+            c.ends_sessions = true;
+            c.ask(
+                30.0,
+                What::Withdraw {
+                    prefix: n("198.18.0.1/32"),
+                },
+            );
+            c.closes.insert(0, 32.0);
+            c.msgs.push(Msg {
+                t: 41.0,
+                stream: 1,
+                from_speaker: true,
+                kind: Kind::Open(None),
+            });
+            c.send(41.1, 1, "2001:db8:1::/48", Some(&a(2)));
+            if !still_held {
+                c.rib
+                    .get_mut(&Family::Ipv4)
+                    .unwrap()
+                    .routes
+                    .remove(&n("198.18.0.1/32"));
+            }
+            c.run(2)
+        };
+        assert_eq!(failed(&reset(false)), Vec::<&str>::new());
+        let r = reset(true);
+        assert_eq!(
+            failed(&r),
+            vec![
+                "judge.last_intent.ipv4",
+                "judge.latency.session_end.ipv4",
+                "judge.rib.set.ipv4"
+            ],
+            "{r:#?}"
+        );
+        assert!(
+            r["judge.latency.session_end.ipv4"]
+                .reason
+                .contains("still held it"),
+            "{r:#?}"
+        );
+    }
+
+    /// The rule for a session's end, against a model written from #606
+    /// rather than from the code, over a grid: a withdrawal of
+    /// 198.18.0.1/32 asked at `t`, sent at `sent` or never, the session
+    /// closed at 40 and the next one at 45, a 5 s limit, in a scenario that
+    /// ends sessions on purpose or not, and the prefix announced again at
+    /// 70 (and withdrawn again at 80) or not.
+    ///
+    /// The model: an UPDATE within the limit is delivered on the wire. Else
+    /// the session's end, if it came within the limit of the request (or
+    /// before it), satisfied it, which `latency.session_end` accepts only
+    /// on purpose and when the router's table, read at the end, is seen
+    /// without the route while the request is still in force (nothing
+    /// replaced it). Anything else is late on the wire.
+    #[test]
+    fn a_session_end_stands_in_only_as_the_model_says() {
+        let mut judged = 0;
+        for t in [30.0, 34.0, 34.9, 35.1, 39.0, 40.0, 41.0, 44.0] {
+            for sent in [None, Some(1.0), Some(5.5)] {
+                if sent.is_some_and(|d: f64| t + d >= 40.0) {
+                    continue;
+                }
+                for on_purpose in [false, true] {
+                    // 0: never replaced; 1: announced again at 70; 2: and
+                    // withdrawn again at 80, so the read at the end shows
+                    // the prefix absent, but not the absence 1 replaced.
+                    for replaced in [0, 1, 2] {
+                        let mut c = good();
+                        c.ends_sessions = on_purpose;
+                        c.ask(
+                            t,
+                            What::Withdraw {
+                                prefix: n("198.18.0.1/32"),
+                            },
+                        );
+                        if let Some(d) = sent {
+                            c.send(t + d, 0, "198.18.0.1/32", None);
+                        }
+                        c.closes.insert(0, 40.0);
+                        c.msgs.push(Msg {
+                            t: 45.0,
+                            stream: 1,
+                            from_speaker: true,
+                            kind: Kind::Open(None),
+                        });
+                        c.send(45.1, 1, "2001:db8:1::/48", Some(&a(2)));
+                        c.rib.get_mut(&Family::Ipv4).unwrap().routes.clear();
+                        if replaced > 0 {
+                            c.ask(
+                                70.0,
+                                What::Announce {
+                                    prefix: n("198.18.0.1/32"),
+                                    attrs: a(1),
+                                },
+                            );
+                            c.send(70.1, 1, "198.18.0.1/32", Some(&a(1)));
+                        }
+                        if replaced == 1 {
+                            c.hold("198.18.0.1/32", &a(1));
+                        }
+                        if replaced == 2 {
+                            c.ask(
+                                80.0,
+                                What::Withdraw {
+                                    prefix: n("198.18.0.1/32"),
+                                },
+                            );
+                            c.send(80.1, 1, "198.18.0.1/32", None);
+                        }
+                        let r = c.run(2);
+                        let on_wire = sent.is_some_and(|d| d <= 5.0);
+                        let by_end = !on_wire && 40.0 - t <= 5.0;
+                        let want_wire = on_wire || by_end;
+                        let want_end = !by_end || (on_purpose && replaced == 0);
+                        let why = format!(
+                            "asked {t}, sent {sent:?}, on purpose {on_purpose}, replaced {replaced}: {r:#?}"
+                        );
+                        assert_eq!(r["judge.latency.wire.ipv4"].pass, want_wire, "{why}");
+                        assert_eq!(r["judge.latency.session_end.ipv4"].pass, want_end, "{why}");
+                        assert_eq!(
+                            r["judge.latency.wire.ipv4"].detail["satisfied_by_session_end"],
+                            u64::from(by_end),
+                            "{why}"
+                        );
+                        judged += 1;
+                    }
+                }
+            }
+        }
+        assert!(judged > 50, "{judged}");
+    }
+
+    /// Session continuity without a close in the capture: `partition-short`
+    /// must keep its session. A cut longer than the Hold Time leaves the
+    /// router without a message from the speaker for that long, so its Hold
+    /// Timer ended the session (RFC 4271 §6.5), though the cut kept the
+    /// close out of the capture and no new session followed: the
+    /// `partition-overrun` defect, judged from the capture alone.
+    #[test]
+    fn a_last_session_silent_for_its_hold_time_fails_sessions() {
+        let case = |cut_until: f64| {
+            let mut c = good();
+            c.partition = true;
+            for sp in [true, false] {
+                c.holds.insert((0, sp), 9);
+            }
+            c.keepalives(0, true, 3.0, 21.0, 3.0);
+            c.keepalives(0, false, 3.0, 21.0, 3.0);
+            c.ask(21.5, What::Link { up: false });
+            c.ask(
+                22.0,
+                What::Withdraw {
+                    prefix: n("2001:db8:1::/48"),
+                },
+            );
+            c.ask(cut_until, What::Link { up: true });
+            c.send(cut_until + 0.5, 0, "2001:db8:1::/48", None);
+            c.keepalives(0, true, cut_until + 1.0, cut_until + 10.0, 3.0);
+            c.keepalives(0, false, cut_until + 1.0, cut_until + 10.0, 3.0);
+            c.rib.get_mut(&Family::Ipv6).unwrap().routes.clear();
+            c.run(1)
+        };
+        let r = case(23.0);
+        assert_eq!(failed(&r), Vec::<&str>::new(), "{r:#?}");
+        let r = case(40.0);
+        assert_eq!(failed(&r), vec!["judge.sessions"], "{r:#?}");
+        assert!(r["judge.sessions"].reason.contains("Hold Time"), "{r:#?}");
+    }
+
+    /// A session that ended before a route was announced (XRd can reset a
+    /// session it has just established while it finishes booting, and the
+    /// run counts it) takes nothing from the router: a later withdrawal of
+    /// a prefix never announced needs no UPDATE and no session's end, in a
+    /// scenario that ends no session on purpose.
+    #[test]
+    fn a_session_end_before_a_route_was_announced_takes_nothing() {
+        let mut c = Case::new();
+        c.msgs.push(Msg {
+            t: 0.6,
+            stream: 0,
+            from_speaker: true,
+            kind: Kind::EndOfRib(Family::Ipv4),
+        });
+        c.closes.insert(0, 1.0);
+        c.msgs.push(Msg {
+            t: 2.0,
+            stream: 1,
+            from_speaker: true,
+            kind: Kind::Open(None),
+        });
+        c.ask(
+            3.0,
+            What::Announce {
+                prefix: n("198.18.0.1/32"),
+                attrs: a(1),
+            },
+        );
+        c.send(3.1, 1, "198.18.0.1/32", Some(&a(1)));
+        c.ask(
+            5.0,
+            What::Withdraw {
+                prefix: n("198.18.0.9/32"),
+            },
+        );
+        c.hold("198.18.0.1/32", &a(1));
+        let r = c.run(2);
+        assert_eq!(failed(&r), Vec::<&str>::new(), "{r:#?}");
+        assert_eq!(
+            r["judge.latency.session_end.ipv4"].detail["satisfied_by_session_end"],
             0
         );
     }
@@ -2009,7 +2808,7 @@ mod tests {
             "{f:?}"
         );
         assert!(
-            f.contains(&"judge.latency.ipv4"),
+            f.contains(&"judge.latency.wire.ipv4"),
             "nothing was withdrawn: {f:?}"
         );
         c.send(40.5, 0, "198.18.0.1/32", None);
@@ -2089,12 +2888,12 @@ mod tests {
         let mut c = partitioned(true, 64.0);
         keepalive(&mut c, 58.0);
         let r = c.run(1);
-        assert_eq!(failed(&r), vec!["judge.latency.ipv4"], "{r:#?}");
+        assert_eq!(failed(&r), vec!["judge.latency.wire.ipv4"], "{r:#?}");
         // Control: no cut recorded, so nothing is excused.
         let r = partitioned(false, 58.0).run(1);
         assert_eq!(
             failed(&r),
-            vec!["judge.latency.ipv4", "judge.partition"],
+            vec!["judge.latency.wire.ipv4", "judge.partition"],
             "{r:#?}"
         );
     }
@@ -2134,8 +2933,11 @@ mod tests {
         // Negative control: asked at 18, 12 s before the cut, so 12 s of
         // the 27 s were the speaker's, over the 10 s limit, and never sent.
         let r = case(18.0).run(1);
-        assert_eq!(failed(&r), vec!["judge.latency.ipv4"], "{r:#?}");
-        assert!(r["judge.latency.ipv4"].reason.contains("never"), "{r:#?}");
+        assert_eq!(failed(&r), vec!["judge.latency.wire.ipv4"], "{r:#?}");
+        assert!(
+            r["judge.latency.wire.ipv4"].reason.contains("never"),
+            "{r:#?}"
+        );
     }
 
     #[test]
@@ -2202,6 +3004,7 @@ mod tests {
     impl GrFix {
         fn new() -> Self {
             let mut c = Case::new();
+            c.ends_sessions = true;
             c.msgs.clear();
             let open = |t: f64, stream: u64, sp: bool, g: GrCap| Msg {
                 t,
@@ -2317,7 +3120,7 @@ mod tests {
         // The withdrawal made while the speaker was down was taken away by
         // End-of-RIB, 2.7 s after it was asked for, and counted.
         assert_eq!(
-            r["judge.latency.ipv4"].detail["withdrawals_delivered_by_reset"],
+            r["judge.latency.session_end.ipv4"].detail["satisfied_by_session_end"],
             1
         );
     }
@@ -2435,7 +3238,7 @@ mod tests {
         let r = g.run();
         assert_eq!(
             failed(&r),
-            vec!["judge.gr.eor.ipv4", "judge.latency.ipv4"],
+            vec!["judge.gr.eor.ipv4", "judge.latency.wire.ipv4"],
             "{r:#?}"
         );
     }
@@ -2458,13 +3261,13 @@ mod tests {
             "{r:#?}"
         );
         assert_eq!(
-            r["judge.latency.ipv4"].detail["withdrawals_delivered_by_reset"],
+            r["judge.latency.session_end.ipv4"].detail["satisfied_by_session_end"],
             1
         );
         // With F set and no End-of-RIB, nothing takes it away.
         g.open(1).afs = vec![(1, 1, true), (2, 1, true)];
         g.replays[1].1 = "Released".into();
-        assert!(failed(&g.run()).contains(&"judge.latency.ipv4"));
+        assert!(failed(&g.run()).contains(&"judge.latency.wire.ipv4"));
     }
 
     /// ADR-062: never before `CompleteReplay`; RFC 4724 §4.1: after the
@@ -2548,7 +3351,7 @@ mod tests {
         g.c.send(50.0, 1, "198.18.0.1/32", None);
         g.c.rib.get_mut(&Family::Ipv4).unwrap().routes.clear();
         let r = g.run();
-        assert_eq!(failed(&r), vec!["judge.latency.ipv4"], "{r:#?}");
+        assert_eq!(failed(&r), vec!["judge.latency.wire.ipv4"], "{r:#?}");
         // Sent within the limit, it passes.
         let mut g = GrFix::new();
         g.c.ask(

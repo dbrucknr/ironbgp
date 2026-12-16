@@ -31,7 +31,7 @@ pub enum Mutant {
     /// extra community, 64496:13: `judge.rib.attrs.<family>`.
     Community(u64),
     /// Every request for every Nth prefix (per family) is sent the latency
-    /// limit plus 5 s after its recorded time: `judge.latency.<family>`.
+    /// limit plus 5 s after its recorded time: `judge.latency.wire.<family>`.
     Delay(u64),
     /// Not the driver's: the ironbgpd image built with `lab-mutants`, run
     /// with `IRONBGP_LAB_MUTANT=duplicate-updates:N`, sends every Nth UPDATE
@@ -42,7 +42,7 @@ pub enum Mutant {
     /// of each of its first K withdrawal-only UPDATEs. Run under `flap`,
     /// whose first withdrawals come more than the withdrawal limit before
     /// the reset that hides them from every end state:
-    /// `judge.latency.<family>`.
+    /// `judge.latency.wire.<family>`.
     DropWithdrawals(u64),
     /// Not the driver's: once the scenario is done, the lab shuts the
     /// session down at the router (`neighbor shutdown`, so it stays down)
@@ -119,7 +119,7 @@ impl Mutant {
         match self {
             Mutant::Drop(_) => "judge.rib.set",
             Mutant::Community(_) => "judge.rib.attrs",
-            Mutant::Delay(_) | Mutant::DropWithdrawals(_) => "judge.latency",
+            Mutant::Delay(_) | Mutant::DropWithdrawals(_) => "judge.latency.wire",
             Mutant::DuplicateUpdates(_) => "judge.churn",
             Mutant::LostSession(_) | Mutant::PartitionOverrun(_) => "judge.sessions",
             Mutant::PartitionNoop(_) => "judge.partition",
@@ -1106,6 +1106,6 @@ mod tests {
         assert!(Mutant::parse("drop:0").is_err());
         assert!(Mutant::parse("drop").is_err());
         assert!(Mutant::parse("teleport:2").is_err());
-        assert_eq!(Mutant::Delay(1).must_fail(), "judge.latency");
+        assert_eq!(Mutant::Delay(1).must_fail(), "judge.latency.wire");
     }
 }

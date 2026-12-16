@@ -795,6 +795,7 @@ async fn drive_and_judge(opts: &Opts, lab: &Lab, dir: &mut RunDir, rec: &mut Rec
         expect_sessions: ctx.sessions,
         refusal: opts.scenario.refusal(),
         partition: opts.scenario.partition(),
+        ends_sessions: opts.scenario.ends_sessions(),
         gr: opts.graceful_restart.then(|| checks::Gr {
             restart_time: GR_RESTART_TIME,
             starts: start_times.as_deref().unwrap_or_default(),
@@ -940,6 +941,7 @@ pub async fn rejudge(run_dir: &Path, work: &Path) -> Result<Rejudged, String> {
         expect_sessions,
         refusal: scenario.refusal(),
         partition: scenario.partition(),
+        ends_sessions: scenario.ends_sessions(),
         gr: graceful_restart.then(|| checks::Gr {
             restart_time: GR_RESTART_TIME,
             starts: &starts,
@@ -999,14 +1001,20 @@ pub fn reads_outage(opts: &Opts) -> bool {
 fn print_summary(checks: &[checks::Check]) {
     for c in checks {
         let d = &c.detail;
-        if c.id.starts_with("judge.latency") {
+        if c.id.starts_with("judge.latency.session_end") {
+            println!(
+                "    {}: {} withdrawal(s) satisfied by a session's end, not by an UPDATE; {} rejected",
+                c.id, d["satisfied_by_session_end"], d["rejected"]
+            );
+        }
+        if c.id.starts_with("judge.latency.wire") {
             let f = |k: &str| {
                 d.get(k)
                     .and_then(serde_json::Value::as_f64)
                     .map_or("-".into(), |x| format!("{x:.3}"))
             };
             println!(
-                "    {}: judged {}, p50 {} s, p99 {} s, max {} s (limit {} s; a correctness bound, not a performance figure)",
+                "    {}: judged {}, p50 {} s, p99 {} s, max {} s on the wire (limit {} s; a correctness bound, not a performance figure)",
                 c.id,
                 d["judged"],
                 f("p50_s"),
