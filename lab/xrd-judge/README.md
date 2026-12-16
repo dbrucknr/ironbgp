@@ -116,6 +116,10 @@ of XR's eth0 (from a one-shot netshoot container in XR's namespace, with
 still sees only what crossed. The hold time is XR's (`show bgp neighbor`,
 "Hold time is ...").
 
+`corrected-peer` gives XR's neighbour `local-as 64511 no-prepend
+replace-as` and takes it away again (`router.rs`, `wrong_peer_as`), and
+makes it passive with `session-open-mode passive-only`.
+
 `host-loss` silences the speaker's side the same way, BGP alone, from the
 `netns` node, and leaves XR's side as it is. The capture shares the `netns`
 node's namespace, so it records the whole run, the router's messages to the
@@ -180,7 +184,8 @@ of the repository: `--out` (or `IRONBGP_LAB_OUT`) defaults to
 `delay` and `duplicate` controls, `flap` with
 `withdrawal-lost-before-reset`, `policy-reject` with
 `session-lost-after-empty`, and `controller-restart` with
-`reconcile-resent` (the partition controls are FRR only), and with
+`reconcile-resent`, `corrected-peer` with `no-retry` (the partition
+controls are FRR only), and with
 `--graceful-restart` the Graceful Restart controls but `gr-withdraw-stop`
 (the host-loss controls included). The neighbour shutdown is made at XR
 (`router.rs`, `shutdown_neighbor`). Each baseline must pass, and each
