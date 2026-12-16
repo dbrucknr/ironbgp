@@ -726,6 +726,17 @@ gate. A deployment that does not use it should not be held hostage to it.
 
 ---
 
+### Accepted for the pilot: blocks can lapse while the session recovers
+
+Owner decision, 2026-12-15, for the single-peer pilot. Reconnect damping is local policy (RFC 4271
+§8.2.2) and is not bounded to the receiving router's retention window, so blocks lapse whenever
+the router flushes them, until the session is back and the table installed. Planned restarts use
+`shutdown_mode = "retain"` so that they do not lapse. The failure modes, the drill measurement and
+the condition for building a bounded retry policy are in
+[`PILOT_RUNBOOK.md`](PILOT_RUNBOOK.md#known-gaps). The pilot is judged on the length and extent
+of each lapse against the incumbent, not on the absence of lapses. The longest acceptable
+restoration time is set from the drill results: _not yet set_. Related: #283, #611.
+
 ## Production-candidate evidence checklist
 
 A release proposed for production should attach or link evidence for all of the
