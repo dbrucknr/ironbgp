@@ -621,6 +621,17 @@ const POOL: [(Family, usize); 2] = [(Family::Ipv4, 1 << 22), (Family::Ipv6, 1 <<
 /// Load prefixes the `load` scenario uses for a table of `n`: the table and
 /// the new prefixes of its three bursts (`load`: `n + k * b + j` for burst
 /// `k` < 3 and `j` < `b`).
+/// The smallest table per family a scenario can run on. `speaker-outage`
+/// and `host-loss` withdraw `large(f, n - 1)` and `large(f, n - 2)` while
+/// the speaker is down; with fewer than two routes that subtraction
+/// underflows after the speaker is already gone.
+fn min_routes(scenario: Scenario) -> usize {
+    match scenario {
+        Scenario::SpeakerOutage | Scenario::HostLoss => 2,
+        _ => 1,
+    }
+}
+
 fn load_needs(n: usize) -> usize {
     n + 3 * (n / 50).clamp(1, n)
 }
@@ -636,10 +647,21 @@ pub fn check_sizes(
     routes: usize,
     routes_v6: Option<usize>,
 ) -> Result<(), String> {
+    let (n4, n6) = sizes_for(routes, routes_v6, usize::MAX);
+    let least = min_routes(scenario);
+    for (f, n) in [(Family::Ipv4, n4), (Family::Ipv6, n6)] {
+        if n < least {
+            return Err(format!(
+                "{}: {n} {} route(s); the scenario withdraws the table's last {least} \
+                 while the speaker is down, so it needs at least {least}",
+                scenario.name(),
+                f.name()
+            ));
+        }
+    }
     if scenario != Scenario::Load {
         return Ok(());
     }
-    let (n4, n6) = sizes_for(routes, routes_v6, usize::MAX);
     for ((f, pool), n) in POOL.into_iter().zip([n4, n6]) {
         if load_needs(n) > pool {
             // load_needs grows with n: the largest n that fits, by bisection.
@@ -2063,6 +2085,27 @@ mod tests {
     /// The pool holds 2^22 IPv4 /32s; the table and the new prefixes of its
     /// three bursts (2% each) must fit: n + 3 * (n / 50) <= 4,194,304 gives
     /// n <= 3,956,893 (worked by hand: 3,956,893 + 3 * 79,137 = 4,194,304).
+    /// Codex on #615: `host-loss --routes-v6 1` (or `--routes 4`, whose
+    /// default IPv6 table is one route) reached `n - 2` with n = 1 after the
+    /// speaker was destroyed. Both outage scenarios withdraw the last two
+    /// routes of each family, so each family needs two.
+    #[test]
+    fn outage_scenarios_need_two_routes_per_family() {
+        for s in [Scenario::HostLoss, Scenario::SpeakerOutage] {
+            let e = check_sizes(s, 1000, Some(1)).unwrap_err();
+            assert!(e.contains("ipv6") && e.contains("at least 2"), "{e}");
+            assert!(
+                check_sizes(s, 4, None).is_err(),
+                "{s:?}: 4 / 4 = 1 IPv6 route"
+            );
+            assert!(check_sizes(s, 1, Some(2)).is_err(), "{s:?}: one IPv4 route");
+            assert!(check_sizes(s, 8, None).is_ok(), "{s:?}: two of each");
+            assert!(check_sizes(s, 2, Some(2)).is_ok(), "{s:?}: two of each");
+        }
+        // Scenarios that index no further back than `n - 1` run on one.
+        assert!(check_sizes(Scenario::Flap, 1, Some(1)).is_ok());
+    }
+
     #[test]
     fn load_sizes_past_the_pool_are_rejected_before_deployment() {
         assert!(check_sizes(Scenario::Load, 3_956_893, None).is_ok());
