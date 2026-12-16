@@ -87,6 +87,21 @@ pub enum Reset {
     RouterRestart,
 }
 
+/// The first OPEN of each side of each connection: `(stream, from the
+/// speaker)` to its time and Graceful Restart capability.
+#[must_use]
+pub fn first_opens(cap: &Capture) -> BTreeMap<(u64, bool), (f64, Option<GrCap>)> {
+    let mut opens = BTreeMap::new();
+    for m in &cap.msgs {
+        if let Kind::Open(g) = &m.kind {
+            opens
+                .entry((m.stream, m.from_speaker))
+                .or_insert((m.t, g.clone()));
+        }
+    }
+    opens
+}
+
 /// What the Graceful Restart verdicts are judged from.
 pub struct Gr<'a> {
     /// The Restart Time the speaker is configured to advertise.
@@ -113,7 +128,7 @@ fn n_exchanged(opens: &BTreeMap<(u64, bool), (f64, Option<GrCap>)>, stream: u64)
 
 /// Whether the router keeps the speaker's routes, stale, when `stream`
 /// ends (`Reset`).
-fn retains(
+pub(crate) fn retains(
     gr: Option<&Gr>,
     opens: &BTreeMap<(u64, bool), (f64, Option<GrCap>)>,
     stream: u64,

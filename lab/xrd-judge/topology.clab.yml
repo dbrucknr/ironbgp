@@ -11,6 +11,14 @@
 # management interface, as in ../xrd. `capture` shares the speaker's network
 # namespace and writes the session (tcp port 179) to a pcap.
 #
+# `netns` holds that namespace (the speaker's management address) and does
+# nothing else; the speaker and the capture join it. The `host-loss`
+# scenario destroys the speaker's container and creates a new one in the
+# same namespace (../frr-judge/README.md). The speaker's state directory,
+# /var/lib/ironbgpd, is a directory of the run on the host
+# (IRONBGP_LAB_SPEAKER_STATE, set by the runner), where the restart marker
+# is kept.
+#
 # XRd is licensed by Cisco and is not redistributable. There is no default
 # image: IRONBGP_LAB_ROUTER_IMAGE (the runner's --router-image) names the tag
 # you loaded (README.md). Never commit, push or use it in CI.
@@ -30,15 +38,22 @@ mgmt:
 
 topology:
   nodes:
+    netns:
+      kind: linux
+      image: ${IRONBGP_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}
+      mgmt-ipv4: 198.51.100.2
+      mgmt-ipv6: 2001:db8:100::2
+      cmd: sleep infinity
+
     speaker:
       kind: linux
       image: ${IRONBGP_LAB_SPEAKER_IMAGE:=ironbgp-e2e:latest}
-      mgmt-ipv4: 198.51.100.2
-      mgmt-ipv6: 2001:db8:100::2
+      network-mode: container:netns
       entrypoint: sh /lab/entrypoint.sh
       binds:
         - speaker/entrypoint.sh:/lab/entrypoint.sh:ro
         - ${IRONBGP_LAB_SPEAKER_CONF:=../common/speaker/ironbgpd.toml}:/lab/ironbgpd.toml:ro
+        - ${IRONBGP_LAB_SPEAKER_STATE}:/var/lib/ironbgpd
       env:
         RUST_LOG: ${IRONBGP_LAB_RUST_LOG:=ironbgpd=info,ironbgp_session=info}
         IRONBGP_LAB_MUTANT: ${IRONBGP_LAB_SPEAKER_ENV_MUTANT:=}
@@ -60,7 +75,7 @@ topology:
     capture:
       kind: linux
       image: ${IRONBGP_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}
-      network-mode: container:speaker
+      network-mode: container:netns
       entrypoint: sh /lab/capture.sh
       binds:
         - capture.sh:/lab/capture.sh:ro

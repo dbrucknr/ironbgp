@@ -26,6 +26,10 @@ use super::wire;
 use crate::evidence::RunDir;
 use crate::exec::{docker_exec, now, run_ok};
 
+/// The AS the router claims in `corrected-peer` (RFC 6996 private use):
+/// not the 64497 the speaker is configured to expect.
+pub const WRONG_AS: u32 = 64511;
+
 /// Which router the lab runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, clap::ValueEnum)]
 pub enum Kind {
@@ -47,6 +51,23 @@ pub struct Router {
 /// Per family: the session state, and the prefixes the router counts as
 /// received from the speaker when Established.
 pub type Summary = BTreeMap<Family, (String, u64)>;
+
+/// Whether a summary shows the session Established in every family.
+#[must_use]
+pub fn all_established(s: &Summary) -> bool {
+    Family::ALL
+        .iter()
+        .all(|f| s.get(f).is_some_and(|x| x.0 == "Established"))
+}
+
+/// What one read of the router says about the session while the host is
+/// down: `Some(true)` when it is no longer Established, `Some(false)` when
+/// it still is, `None` when the read failed. A failed read is no evidence
+/// of the session's state, so it never counts as the router's detection.
+#[must_use]
+pub fn reports_down(read: &Result<Summary, String>) -> Option<bool> {
+    read.as_ref().ok().map(|s| !all_established(s))
+}
 
 /// The router's tables: per family, what it selected and what it received
 /// but refused.
@@ -119,11 +140,7 @@ impl Router {
 
     /// Whether the session is Established in both families.
     pub async fn established(&self) -> bool {
-        self.summary().await.is_ok_and(|s| {
-            Family::ALL
-                .iter()
-                .all(|f| s.get(f).is_some_and(|x| x.0 == "Established"))
-        })
+        self.summary().await.is_ok_and(|s| all_established(&s))
     }
 
     /// Resets the session with a Cease NOTIFICATION (`clear bgp`).
@@ -258,6 +275,54 @@ impl Router {
             }
         }
         Ok((ribs, filtered))
+    }
+
+    /// `corrected-peer` (#164): the router's OPEN to the speaker carries the
+    /// wrong AS, 64511 (`local-as 64511 no-prepend replace-as` on the
+    /// neighbour), which the speaker must refuse (RFC 4271 §6.2: "If the
+    /// Autonomous System field of the OPEN message is unacceptable, then the
+    /// Error Subcode MUST be set to Bad Peer AS"); `wrong = false` removes
+    /// it again. Either change resets the session at the router.
+    ///
+    /// # Errors
+    ///
+    /// When the router refuses the change.
+    pub async fn wrong_peer_as(&self, wrong: bool) -> Result<(), String> {
+        match self.kind {
+            Kind::Frr => {
+                let line = if wrong {
+                    format!("neighbor {SPEAKER_V4} local-as {WRONG_AS} no-prepend replace-as")
+                } else {
+                    format!("no neighbor {SPEAKER_V4} local-as {WRONG_AS}")
+                };
+                docker_exec(
+                    &self.container,
+                    &[
+                        "vtysh",
+                        "-c",
+                        "configure terminal",
+                        "-c",
+                        "router bgp 64497",
+                        "-c",
+                        &line,
+                    ],
+                    Duration::from_secs(30),
+                )
+                .await
+                .map(|_| ())
+            }
+            Kind::Xrd => {
+                let line = if wrong {
+                    format!("local-as {WRONG_AS} no-prepend replace-as")
+                } else {
+                    "no local-as".to_owned()
+                };
+                self.configure(&format!(
+                    "router bgp 64497\n neighbor {SPEAKER_V4}\n  {line}\n !\n!\n"
+                ))
+                .await
+            }
+        }
     }
 
     /// XRd: applies configuration lines and commits (XR's ZTP helper, as
@@ -751,6 +816,21 @@ pub async fn recorded_xr_tables(bmp_dir: &Path) -> Result<Tables, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_read_is_not_the_routers_detection() {
+        // Codex on #615: a CLI error must not be read as "session down".
+        assert_eq!(reports_down(&Err("vtysh: timeout".into())), None);
+        let mut s = Summary::new();
+        for f in Family::ALL {
+            s.insert(f, ("Established".into(), 1));
+        }
+        assert_eq!(reports_down(&Ok(s.clone())), Some(false));
+        s.insert(Family::Ipv6, ("Active".into(), 0));
+        assert_eq!(reports_down(&Ok(s)), Some(true));
+        // An empty summary (no neighbor row) is a session down, not an error.
+        assert_eq!(reports_down(&Ok(Summary::new())), Some(true));
+    }
 
     #[test]
     fn xr_summary_row() {

@@ -66,8 +66,10 @@ pub struct Opts {
 /// crash once `CompleteReplay` came before any session (ADR-073's
 /// amendment, #569), and the restart marker that sets the Restart State
 /// bit after any restart (#531). `fib_install = false` is already in the
-/// common file. The marker is in the container's own filesystem, which
-/// lives as long as the run: every restart in it is a restart.
+/// common file. The marker is in the speaker's state directory, a
+/// directory of the run on the lab's host (`speaker-state`), which outlives
+/// the container: every restart in the run is a restart, `host-loss`'s
+/// new container included.
 pub const GR_SPEAKER: &str = "\
 # Graceful Restart, the pilot's settings (ironbgp-lab judge --graceful-restart).
 graceful_restart_time        = 120
@@ -139,6 +141,29 @@ pub fn gr_router_config(conf: &str) -> Result<String, String> {
         &conf[..end],
         &conf[end..]
     ))
+}
+
+/// The router's configuration with the speaker's neighbour passive: the
+/// router never dials it, so in `corrected-peer` only the speaker's own
+/// retry can bring the session back (FRR: `neighbor <speaker> passive`; XR:
+/// `session-open-mode passive-only`).
+///
+/// # Errors
+///
+/// When the configuration does not name the neighbour where expected.
+pub fn passive_router_config(conf: &str, kind: router::Kind) -> Result<String, String> {
+    let (anchor, line) = match kind {
+        router::Kind::Frr => (
+            " neighbor 198.51.100.2 remote-as 64496\n",
+            " neighbor 198.51.100.2 passive\n",
+        ),
+        router::Kind::Xrd => ("  remote-as 64496\n", "  session-open-mode passive-only\n"),
+    };
+    let at = conf
+        .find(anchor)
+        .ok_or_else(|| format!("the router's configuration has no {:?}", anchor.trim()))?
+        + anchor.len();
+    Ok(format!("{}{line}{}", &conf[..at], &conf[at..]))
 }
 
 /// The harness's own assertions, beside the judge's verdicts.
@@ -263,7 +288,15 @@ pub async fn one(opts: &Opts, tag: &str) -> Result<(Report, PathBuf), String> {
         .as_secs();
     let name = format!("ironbgp-judge-{stamp}-{}{tag}", std::process::id());
     let mut dir = RunDir::create(&opts.out.join(&name), &opts.repo)?;
+    // The speaker's state directory (/var/lib/ironbgpd): persistent storage
+    // that outlives its container (`host-loss`).
+    let state = dir.path("speaker-state");
+    std::fs::create_dir_all(&state).map_err(|e| format!("{}: {e}", state.display()))?;
     let mut env = vec![
+        (
+            "IRONBGP_LAB_SPEAKER_STATE".to_owned(),
+            state.display().to_string(),
+        ),
         ("IRONBGP_LAB_NAME".to_owned(), name.clone()),
         (
             "IRONBGP_LAB_SPEAKER_IMAGE".to_owned(),
@@ -280,9 +313,15 @@ pub async fn one(opts: &Opts, tag: &str) -> Result<(Report, PathBuf), String> {
     if let Some(spec) = opts.mutant.and_then(Mutant::daemon_spec) {
         env.push(("IRONBGP_LAB_SPEAKER_ENV_MUTANT".to_owned(), spec));
     }
+    let read =
+        |p: PathBuf| std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()));
+    let write = |p: &PathBuf, text: &str| -> Result<(), String> {
+        if let Some(d) = p.parent() {
+            std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+        }
+        std::fs::write(p, text).map_err(|e| format!("{}: {e}", p.display()))
+    };
     if opts.graceful_restart {
-        let read =
-            |p: PathBuf| std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()));
         let mut speaker =
             gr_speaker_config(&read(opts.lab_dir.join("../common/speaker/ironbgpd.toml"))?)?;
         for (k, v) in opts
@@ -292,26 +331,30 @@ pub async fn one(opts: &Opts, tag: &str) -> Result<(Report, PathBuf), String> {
         {
             speaker = set_setting(&speaker, k, v);
         }
-        let router_file = match opts.router {
-            router::Kind::Frr => "router/frr.conf",
-            router::Kind::Xrd => "router/xrd.cfg",
-        };
-        let router = gr_router_config(&read(opts.lab_dir.join(router_file))?)?;
         let sp = dir.path("config/ironbgpd.toml");
-        let rp = dir.path(&format!(
-            "config/{}",
-            router_file.trim_start_matches("router/")
-        ));
-        for (p, text) in [(&sp, &speaker), (&rp, &router)] {
-            if let Some(d) = p.parent() {
-                std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
-            }
-            std::fs::write(p, text).map_err(|e| format!("{}: {e}", p.display()))?;
-        }
+        write(&sp, &speaker)?;
         env.push((
             "IRONBGP_LAB_SPEAKER_CONF".to_owned(),
             sp.display().to_string(),
         ));
+    }
+    if opts.graceful_restart || opts.scenario == Scenario::CorrectedPeer {
+        let router_file = match opts.router {
+            router::Kind::Frr => "router/frr.conf",
+            router::Kind::Xrd => "router/xrd.cfg",
+        };
+        let mut router = read(opts.lab_dir.join(router_file))?;
+        if opts.graceful_restart {
+            router = gr_router_config(&router)?;
+        }
+        if opts.scenario == Scenario::CorrectedPeer {
+            router = passive_router_config(&router, opts.router)?;
+        }
+        let rp = dir.path(&format!(
+            "config/{}",
+            router_file.trim_start_matches("router/")
+        ));
+        write(&rp, &router)?;
         env.push((
             "IRONBGP_LAB_ROUTER_CONF".to_owned(),
             rp.display().to_string(),
@@ -372,6 +415,14 @@ pub async fn one(opts: &Opts, tag: &str) -> Result<(Report, PathBuf), String> {
     ) {
         rec.verdict.declare(&d);
     }
+    if opts.scenario == Scenario::HostLoss {
+        rec.verdict.declare(HOST_LOSS);
+        rec.verdict.declare(RECOVERY);
+    }
+    if opts.scenario == Scenario::CorrectedPeer {
+        rec.verdict.declare(super::corrected::REFUSED);
+        rec.verdict.declare(super::corrected::RECOVERED);
+    }
     if opts.router == router::Kind::Xrd {
         for f in Family::ALL {
             rec.verdict.declare(&installed_id(f));
@@ -407,7 +458,7 @@ pub async fn one(opts: &Opts, tag: &str) -> Result<(Report, PathBuf), String> {
         );
     }
     // Logs of every node, whatever happened.
-    for node in ["speaker", "router", "capture"] {
+    for node in ["netns", "speaker", "router", "capture"] {
         if let Ok(o) = run(
             "docker",
             &["logs", "-t", &lab.container(node)],
@@ -421,7 +472,11 @@ pub async fn one(opts: &Opts, tag: &str) -> Result<(Report, PathBuf), String> {
             );
         }
     }
-    match lab.destroy().await {
+    let destroyed = lab.destroy().await;
+    // The speaker wrote its state directory as root: give it to the user
+    // who ran the lab, so that the run directory can be removed.
+    let owned = own_state(&dir.root).await;
+    match destroyed.and_then(|text| owned.map(|()| text)) {
         Ok(text) => {
             let ev = dir.write("clab-destroy.log", text);
             rec.put(id::TEARDOWN, "", Ok(()), vec![ev]);
@@ -446,6 +501,44 @@ pub async fn one(opts: &Opts, tag: &str) -> Result<(Report, PathBuf), String> {
     Ok((report, dir.root.clone()))
 }
 
+/// The id of the host-loss verdicts (`recovery`).
+const HOST_LOSS: &str = "judge.host_loss";
+const RECOVERY: &str = "judge.recovery";
+
+/// Gives the speaker's state directories of the run in `root` (written as
+/// root by the containers) to the user running the lab.
+async fn own_state(root: &Path) -> Result<(), String> {
+    let uid = first_line("id", &["-u"]).await;
+    let gid = first_line("id", &["-g"]).await;
+    let mount = format!("{}:/r", root.display());
+    let o = run(
+        "docker",
+        &[
+            "run",
+            "--rm",
+            "--network",
+            "none",
+            "-v",
+            &mount,
+            TSHARK_IMAGE,
+            "sh",
+            "-c",
+            &format!(
+                "for d in /r/speaker-state*; do [ -e \"$d\" ] && chown -R {}:{} \"$d\"; done; true",
+                uid.trim(),
+                gid.trim()
+            ),
+        ],
+        Duration::from_secs(60),
+    )
+    .await?;
+    if o.success() {
+        Ok(())
+    } else {
+        Err(format!("chown of the speaker's state: {}", o.stderr.trim()))
+    }
+}
+
 async fn shutdown_signal() -> String {
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .expect("SIGTERM handler");
@@ -464,7 +557,9 @@ pub fn installed_id(f: Family) -> String {
 /// The controller's connection to the speaker's API, once it answers with
 /// nothing originated (`api.reachable`).
 async fn connect(opts: &Opts, lab: &Lab, dir: &mut RunDir, rec: &mut Recorder) -> Option<Driver> {
-    let ip = match lab.mgmt_ipv4("speaker").await {
+    // The `netns` node holds the speaker's network namespace, and so its
+    // management address, which outlives the speaker's container.
+    let ip = match lab.mgmt_ipv4("netns").await {
         Ok(ip) => ip,
         Err(e) => {
             rec.put(id::API, "", Err(e), vec![]);
@@ -633,6 +728,10 @@ async fn drive_and_judge(opts: &Opts, lab: &Lab, dir: &mut RunDir, rec: &mut Rec
         sessions: initial_sessions,
         starts: 1,
         outage_reads: Vec::new(),
+        run_dir: dir.root.clone(),
+        lost_speaker_logs: String::new(),
+        host_loss: None,
+        corrected: None,
     };
     let t0 = now();
     let drove = opts.scenario.run(&mut ctx).await;
@@ -745,14 +844,24 @@ async fn drive_and_judge(opts: &Opts, lab: &Lab, dir: &mut RunDir, rec: &mut Rec
         }
     };
 
-    // Speaker starts: one, plus the restarts the scenario made.
+    // Speaker starts: one, plus the restarts the scenario made, in every
+    // container the run had (`host-loss` destroys one).
+    if !ctx.lost_speaker_logs.is_empty() {
+        dir.write("logs/speaker-lost.log", ctx.lost_speaker_logs.clone());
+    }
+    if let Some(h) = &ctx.host_loss {
+        dir.write_json("host-loss.json", h);
+    }
+    if let Some(c) = &ctx.corrected {
+        dir.write_json("corrected-peer.json", c);
+    }
     let start_times = run(
         "docker",
         &["logs", &lab.container("speaker")],
         Duration::from_secs(60),
     )
     .await
-    .map(|o| start_times(&o.stdout));
+    .map(|o| start_times(&format!("{}{}", ctx.lost_speaker_logs, o.stdout)));
     let starts = start_times.as_ref().map(Vec::len).map_err(Clone::clone);
     match starts {
         Ok(n) if n == ctx.starts => rec.put(id::STARTS, "", Ok(()), vec![format!("{n} start(s)")]),
@@ -804,6 +913,19 @@ async fn drive_and_judge(opts: &Opts, lab: &Lab, dir: &mut RunDir, rec: &mut Rec
             outage_reads: &ctx.outage_reads,
         }),
     });
+    let mut checks = checks;
+    if opts.scenario == Scenario::HostLoss {
+        checks.extend(host_loss_checks(
+            ctx.host_loss.as_ref(),
+            &cap,
+            start_times.as_deref().unwrap_or_default(),
+            &ctx.driver.replays,
+            opts.graceful_restart,
+        ));
+    }
+    if opts.scenario == Scenario::CorrectedPeer {
+        checks.extend(corrected_check(ctx.corrected.as_ref(), &cap));
+    }
     let ev = dir.write_json("judge.json", &checks);
     for c in &checks {
         rec.put(
@@ -818,6 +940,74 @@ async fn drive_and_judge(opts: &Opts, lab: &Lab, dir: &mut RunDir, rec: &mut Rec
         );
     }
     print_summary(&checks);
+}
+
+/// `judge.host_loss` and `judge.recovery` for a `host-loss` run, from the
+/// harness's record of the loss; both fail if the scenario did not get as
+/// far as recording it.
+fn host_loss_checks(
+    h: Option<&super::recovery::HostLoss>,
+    cap: &wire::Capture,
+    starts: &[f64],
+    replays: &[(f64, String)],
+    graceful_restart: bool,
+) -> Vec<checks::Check> {
+    let Some(h) = h else {
+        return [HOST_LOSS, RECOVERY]
+            .iter()
+            .map(|id| checks::Check {
+                id: (*id).to_owned(),
+                pass: false,
+                reason: "the scenario did not complete the host loss".into(),
+                detail: serde_json::Value::Null,
+            })
+            .collect();
+    };
+    let opens = checks::first_opens(cap);
+    let old = cap
+        .msgs
+        .iter()
+        .filter(|m| m.from_speaker && m.t < h.lost_at)
+        .max_by(|a, b| a.t.total_cmp(&b.t))
+        .map(|m| m.stream);
+    let gr = checks::Gr {
+        restart_time: GR_RESTART_TIME,
+        starts,
+        replays,
+        reset: checks::Reset::HoldExpiry,
+        outage_reads: &[],
+    };
+    let retains =
+        graceful_restart.then(|| old.is_some_and(|s| checks::retains(Some(&gr), &opens, s)));
+    vec![
+        super::recovery::host_loss_check(h, cap),
+        super::recovery::recovery_check(
+            &super::recovery::TimelineInputs {
+                loss: h,
+                starts,
+                replays,
+                retains,
+            },
+            cap,
+        ),
+    ]
+}
+
+/// `judge.corrected_peer.refused` and `.recovered`, or both failed if the
+/// scenario did not get as far as the correction.
+fn corrected_check(
+    c: Option<&super::corrected::Corrected>,
+    cap: &wire::Capture,
+) -> [checks::Check; 2] {
+    match c {
+        Some(c) => super::corrected::corrected_peer_checks(c, cap),
+        None => [super::corrected::REFUSED, super::corrected::RECOVERED].map(|id| checks::Check {
+            id: id.to_owned(),
+            pass: false,
+            reason: "the scenario did not get as far as the correction".into(),
+            detail: serde_json::Value::Null,
+        }),
+    }
 }
 
 /// A recorded run judged again, offline: what [`rejudge`] gives.
@@ -889,7 +1079,11 @@ pub async fn rejudge(run_dir: &Path, work: &Path) -> Result<Rejudged, String> {
     }
     let cap = decode_capture(&caps).await?;
 
-    let starts = start_times(&read("logs/speaker.log")?);
+    let starts = start_times(&format!(
+        "{}{}",
+        std::fs::read_to_string(run_dir.join("logs/speaker-lost.log")).unwrap_or_default(),
+        read("logs/speaker.log")?
+    ));
     let (ribs, filtered) = match kind {
         router::Kind::Frr => {
             let mut ribs = BTreeMap::new();
@@ -950,6 +1144,33 @@ pub async fn rejudge(run_dir: &Path, work: &Path) -> Result<Rejudged, String> {
             outage_reads: &[],
         }),
     });
+    let mut checks = checks;
+    if scenario == Scenario::HostLoss {
+        let h: Option<super::recovery::HostLoss> =
+            std::fs::read_to_string(run_dir.join("host-loss.json"))
+                .ok()
+                .and_then(|t| serde_json::from_str(&t).ok());
+        if h.is_none() {
+            notes.push("host-loss.json missing: the host-loss verdicts fail".into());
+        }
+        checks.extend(host_loss_checks(
+            h.as_ref(),
+            &cap,
+            &starts,
+            &replays,
+            graceful_restart,
+        ));
+    }
+    if scenario == Scenario::CorrectedPeer {
+        let c: Option<super::corrected::Corrected> =
+            std::fs::read_to_string(run_dir.join("corrected-peer.json"))
+                .ok()
+                .and_then(|t| serde_json::from_str(&t).ok());
+        if c.is_none() {
+            notes.push("corrected-peer.json missing: judge.corrected_peer.* fail".into());
+        }
+        checks.extend(corrected_check(c.as_ref(), &cap));
+    }
     Ok(Rejudged { checks, notes })
 }
 
@@ -979,7 +1200,7 @@ fn start_times(log: &str) -> Vec<f64> {
 fn reset_of(s: Scenario) -> checks::Reset {
     match s {
         Scenario::Restart | Scenario::SpeakerOutage => checks::Reset::SpeakerRestart,
-        Scenario::PartitionLong => checks::Reset::HoldExpiry,
+        Scenario::PartitionLong | Scenario::HostLoss => checks::Reset::HoldExpiry,
         Scenario::RouterRestart => checks::Reset::RouterRestart,
         _ => checks::Reset::None,
     }
@@ -1196,11 +1417,18 @@ pub async fn decode_capture(dest: &Path) -> Result<wire::Capture, String> {
             "tcp.stream",
             "-e",
             "frame.time_epoch",
+            "-e",
+            "ip.src",
+            "-e",
+            "ipv6.src",
+            "-e",
+            "tcp.flags.fin",
         ],
         Duration::from_secs(1800),
     )
     .await?;
     cap.closes = wire::closes(&closes.stdout)?;
+    cap.speaker_closes = wire::speaker_closes(&closes.stdout)?;
     problems.extend(cap.problems.iter().take(10).cloned());
     if cap.sessions().is_empty() {
         problems.push("no UPDATE from the speaker in the capture".into());
@@ -1590,6 +1818,29 @@ mod tests {
         );
         assert!(control_case(id, true, &[]).is_err());
         assert!(control_case(id, false, &[failed("judge.rib.attrs.ipv4")]).is_err());
+    }
+
+    /// `corrected-peer`'s router is passive toward the speaker, in the
+    /// lab's own configurations, and only there.
+    #[test]
+    fn the_corrected_peer_router_is_passive() {
+        use super::{passive_router_config, router::Kind};
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lab");
+        let frr = std::fs::read_to_string(root.join("frr-judge/router/frr.conf")).unwrap();
+        let out = passive_router_config(&frr, Kind::Frr).unwrap();
+        assert!(
+            out.contains(
+                " neighbor 198.51.100.2 remote-as 64496\n neighbor 198.51.100.2 passive\n"
+            )
+        );
+        assert_eq!(
+            out.len(),
+            frr.len() + " neighbor 198.51.100.2 passive\n".len()
+        );
+        let xr = std::fs::read_to_string(root.join("xrd-judge/router/xrd.cfg")).unwrap();
+        let out = passive_router_config(&xr, Kind::Xrd).unwrap();
+        assert!(out.contains("  remote-as 64496\n  session-open-mode passive-only\n"));
+        assert!(passive_router_config("router bgp 1\n", Kind::Frr).is_err());
     }
 
     /// The pilot's settings land in `[daemon]`, not under `[[peers]]`, and a

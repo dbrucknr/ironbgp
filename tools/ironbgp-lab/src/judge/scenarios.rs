@@ -80,6 +80,22 @@ pub enum Scenario {
     /// is wanted; the new process gets the resulting table. The router must
     /// end with exactly that table.
     SpeakerOutage,
+    /// The speaker's host is lost: its side of the link goes silent (no
+    /// FIN, no RST) and its container is destroyed, for longer than the
+    /// Hold Time, so the router's Hold Timer detects it. While it is down
+    /// the controller withdraws routes, a route's expiry passes and a new
+    /// route is wanted. A new container comes up in the same network
+    /// namespace with the same persistent state directory, where the
+    /// restart marker is; the controller reconciles it from its own desired
+    /// set. The router must end with exactly that table; the recovery
+    /// timeline is recorded (`judge.recovery`).
+    HostLoss,
+    /// The router's OPEN carries the wrong AS, so the speaker refuses it
+    /// (#164); changes meanwhile; then the router is corrected, and nothing
+    /// is done to ironbgpd. The router is passive, so only the speaker's own
+    /// retry can bring the session back; the router must end with exactly
+    /// the controller's table (`judge.corrected_peer`).
+    CorrectedPeer,
 }
 
 impl Scenario {
@@ -118,6 +134,8 @@ impl Scenario {
                 | Scenario::PartitionLong
                 | Scenario::RouterRestart
                 | Scenario::SpeakerOutage
+                | Scenario::HostLoss
+                | Scenario::CorrectedPeer
         )
     }
 
@@ -130,7 +148,7 @@ impl Scenario {
     }
 
     /// The scenarios `--scenario all` runs, in order.
-    pub const ALL: [Scenario; 20] = [
+    pub const ALL: [Scenario; 22] = [
         Scenario::Low,
         Scenario::V4Only,
         Scenario::V6Only,
@@ -150,6 +168,8 @@ impl Scenario {
         Scenario::PartitionShort,
         Scenario::PartitionLong,
         Scenario::SpeakerOutage,
+        Scenario::HostLoss,
+        Scenario::CorrectedPeer,
         Scenario::Load,
     ];
 
@@ -181,6 +201,8 @@ impl Scenario {
             Scenario::Duplicates => duplicates(ctx).await,
             Scenario::Cuts => cuts(ctx).await,
             Scenario::SpeakerOutage => speaker_outage(ctx).await,
+            Scenario::HostLoss => host_loss(ctx).await,
+            Scenario::CorrectedPeer => corrected_peer(ctx).await,
         }
     }
 }
@@ -198,6 +220,18 @@ pub struct Ctx<'a> {
     /// The router's table read while the session was down
     /// (`run::reads_outage`): what it retained.
     pub outage_reads: Vec<(f64, BTreeMap<Family, super::rib::Rib>)>,
+    /// The run's directory: `host-loss` keeps the speaker's state directory
+    /// there (`speaker-state`, the topology's IRONBGP_LAB_SPEAKER_STATE).
+    pub run_dir: std::path::PathBuf,
+    /// The logs of speaker containers destroyed by `host-loss`, oldest
+    /// first: their starts count with the current container's.
+    pub lost_speaker_logs: String,
+    /// `host-loss`: what the harness did and saw (`judge.host_loss`,
+    /// `judge.recovery`).
+    pub host_loss: Option<super::recovery::HostLoss>,
+    /// `corrected-peer`: what the harness did and saw
+    /// (`judge.corrected_peer`).
+    pub corrected: Option<super::corrected::Corrected>,
 }
 
 impl Ctx<'_> {
@@ -587,6 +621,17 @@ const POOL: [(Family, usize); 2] = [(Family::Ipv4, 1 << 22), (Family::Ipv6, 1 <<
 /// Load prefixes the `load` scenario uses for a table of `n`: the table and
 /// the new prefixes of its three bursts (`load`: `n + k * b + j` for burst
 /// `k` < 3 and `j` < `b`).
+/// The smallest table per family a scenario can run on. `speaker-outage`
+/// and `host-loss` withdraw `large(f, n - 1)` and `large(f, n - 2)` while
+/// the speaker is down; with fewer than two routes that subtraction
+/// underflows after the speaker is already gone.
+fn min_routes(scenario: Scenario) -> usize {
+    match scenario {
+        Scenario::SpeakerOutage | Scenario::HostLoss => 2,
+        _ => 1,
+    }
+}
+
 fn load_needs(n: usize) -> usize {
     n + 3 * (n / 50).clamp(1, n)
 }
@@ -602,10 +647,21 @@ pub fn check_sizes(
     routes: usize,
     routes_v6: Option<usize>,
 ) -> Result<(), String> {
+    let (n4, n6) = sizes_for(routes, routes_v6, usize::MAX);
+    let least = min_routes(scenario);
+    for (f, n) in [(Family::Ipv4, n4), (Family::Ipv6, n6)] {
+        if n < least {
+            return Err(format!(
+                "{}: {n} {} route(s); the scenario withdraws the table's last {least} \
+                 while the speaker is down, so it needs at least {least}",
+                scenario.name(),
+                f.name()
+            ));
+        }
+    }
     if scenario != Scenario::Load {
         return Ok(());
     }
-    let (n4, n6) = sizes_for(routes, routes_v6, usize::MAX);
     for ((f, pool), n) in POOL.into_iter().zip([n4, n6]) {
         if load_needs(n) > pool {
             // load_needs grows with n: the largest n that fits, by bisection.
@@ -1309,6 +1365,468 @@ async fn speaker_outage(ctx: &mut Ctx<'_>) -> Result<(), String> {
     Ok(())
 }
 
+/// Silences the speaker's side of the link, in the `netns` node's namespace,
+/// which the speaker's container joins and which outlives it: every packet
+/// leaving it is dropped (`XRd`: BGP alone, as `link_qdisc`, since the
+/// management network also carries the controller's API). The router's
+/// side is left as it is: it keeps sending, as to a host that has gone.
+async fn silence_speaker(lab: &Lab, router: super::router::Kind, on: bool) -> Result<(), String> {
+    let script = match (router, on) {
+        (super::router::Kind::Xrd, true) => {
+            "tc qdisc add dev eth0 root handle 1: prio && \
+             tc filter add dev eth0 parent 1: protocol ip prio 1 u32 match ip dport 179 0xffff action drop && \
+             tc filter add dev eth0 parent 1: protocol ip prio 2 u32 match ip sport 179 0xffff action drop"
+        }
+        (super::router::Kind::Xrd, false) => "tc qdisc del dev eth0 root",
+        (super::router::Kind::Frr, true) => "tc qdisc add dev eth1 root netem loss 100%",
+        (super::router::Kind::Frr, false) => "tc qdisc del dev eth1 root",
+    };
+    docker_exec(
+        &lab.container("netns"),
+        &["sh", "-c", script],
+        Duration::from_secs(30),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|e| format!("tc in the speaker's namespace: {e}"))
+}
+
+/// The `docker run` arguments that create `inspect`'s container again
+/// (as containerlab created it: name, labels, network namespace, privileges,
+/// entrypoint, environment, binds), with the bind of `/var/lib/ironbgpd`
+/// pointed at `state`.
+///
+/// # Errors
+///
+/// When the inspection lacks a field the container needs.
+pub fn recreate_args(
+    inspect: &serde_json::Value,
+    state: &std::path::Path,
+) -> Result<Vec<String>, String> {
+    let c = inspect
+        .as_array()
+        .and_then(|a| a.first())
+        .unwrap_or(inspect);
+    let cfg = &c["Config"];
+    let host = &c["HostConfig"];
+    let strs = |v: &serde_json::Value| -> Vec<String> {
+        v.as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let name = c["Name"]
+        .as_str()
+        .ok_or("docker inspect: no Name")?
+        .trim_start_matches('/');
+    let image = cfg["Image"].as_str().ok_or("docker inspect: no image")?;
+    let mut args: Vec<String> = vec!["run".into(), "-d".into(), "--name".into(), name.into()];
+    let net = host["NetworkMode"]
+        .as_str()
+        .ok_or("docker inspect: no NetworkMode")?;
+    if !net.starts_with("container:") {
+        return Err(format!(
+            "the speaker does not share the host node's namespace ({net})"
+        ));
+    }
+    args.extend(["--network".into(), net.to_owned()]);
+    if host["Privileged"].as_bool() == Some(true) {
+        args.push("--privileged".into());
+    }
+    for cap in strs(&host["CapAdd"]) {
+        args.extend(["--cap-add".into(), cap]);
+    }
+    if let Some(labels) = cfg["Labels"].as_object() {
+        for (k, v) in labels {
+            args.extend([
+                "--label".into(),
+                format!("{k}={}", v.as_str().unwrap_or_default()),
+            ]);
+        }
+    }
+    for e in strs(&cfg["Env"]) {
+        args.extend(["-e".into(), e]);
+    }
+    let mut state_bound = false;
+    for b in strs(&host["Binds"]) {
+        let mut parts = b.splitn(3, ':');
+        let (src, dst) = (
+            parts.next().unwrap_or_default(),
+            parts.next().unwrap_or_default(),
+        );
+        let _ = src;
+        if dst == "/var/lib/ironbgpd" {
+            state_bound = true;
+            args.extend([
+                "-v".into(),
+                format!("{}:/var/lib/ironbgpd", state.display()),
+            ]);
+        } else {
+            args.extend(["-v".into(), b.clone()]);
+        }
+    }
+    if !state_bound {
+        return Err("the speaker has no /var/lib/ironbgpd bind".into());
+    }
+    let entry = strs(&cfg["Entrypoint"]);
+    let (first, rest) = entry.split_first().ok_or("docker inspect: no entrypoint")?;
+    args.extend(["--entrypoint".into(), first.clone(), image.to_owned()]);
+    args.extend(rest.iter().cloned());
+    args.extend(strs(&cfg["Cmd"]));
+    Ok(args)
+}
+
+/// The files of the speaker's state directory, as the host sees them.
+fn state_files(dir: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(dir).map_or_else(
+        |e| vec![format!("unreadable: {e}")],
+        |rd| {
+            let mut v: Vec<String> = rd
+                .filter_map(Result::ok)
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            v.sort();
+            v
+        },
+    )
+}
+
+impl Ctx<'_> {
+    /// The router's table, read until it holds exactly the controller's
+    /// desired set as it stands (refused routes aside), or `timeout`
+    /// seconds pass: when the first matching read began and ended.
+    async fn table_installed(&self, timeout: f64) -> Result<Option<(f64, f64)>, String> {
+        let expected = super::model::Expected::fold(&self.driver.entries);
+        let deadline = now() + timeout;
+        while now() < deadline {
+            let a = now();
+            if let Ok((ribs, _)) = self.router.read(None, "recovery").await {
+                let b = now();
+                let all = Family::ALL.iter().all(|f| {
+                    let want: BTreeMap<Net, super::model::PeerRoute> = expected
+                        .end(*f)
+                        .into_iter()
+                        .filter(|(p, _)| !super::model::refused(p))
+                        .collect();
+                    ribs.get(f)
+                        .is_some_and(|r| r.routes == want && r.stale.is_empty())
+                });
+                if all {
+                    return Ok(Some((a, b)));
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        Ok(None)
+    }
+}
+
+/// The speaker's host lost and back (#283): see `Scenario::HostLoss`.
+///
+/// The host is the speaker's container: its processes and its filesystem
+/// go, and only the state directory, a directory on the lab's host, stays.
+/// Its network namespace belongs to the `netns` node, standing for the
+/// host's NIC and the cable to a switch: the router's link stays up, as it
+/// would behind a switch, and the speaker's TCP state is wiped while its
+/// side is silent (`ss -K`), so the new container's kernel knows nothing of
+/// the old connection, as after a reboot.
+#[allow(clippy::too_many_lines)]
+async fn host_loss(ctx: &mut Ctx<'_>) -> Result<(), String> {
+    // Seconds from origination to expiry: past the loss (3 s later), well
+    // before the host is back.
+    const LIFETIME: f64 = 20.0;
+    let (n4, n6) = sizes(ctx, 2000);
+    bulk(ctx, n4, n6).await?;
+    let mut expiring = Vec::new();
+    for f in Family::ALL {
+        let reqs: Vec<Req> = (0..2)
+            .map(|i| Req::Announce(small(f, 900 + i), attrs(900 + i, 0)))
+            .collect();
+        expiring.extend(reqs.iter().map(Req::prefix));
+        ctx.step("expiring", reqs).await?;
+    }
+    let expires_at = now() + LIFETIME;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let hold = ctx.hold_time().await?;
+    let down = hold + 15.0;
+    let noisy = matches!(ctx.opts.mutant, Some(Mutant::HostLossNoisy(_)));
+    let speaker = ctx.lab.container("speaker");
+    let inspect = run("docker", &["inspect", &speaker], Duration::from_secs(30)).await?;
+    if !inspect.success() {
+        return Err(format!(
+            "docker inspect {speaker}: {}",
+            inspect.stderr.trim()
+        ));
+    }
+    let inspect: serde_json::Value =
+        serde_json::from_str(&inspect.stdout).map_err(|e| format!("docker inspect: {e}"))?;
+    let old_container = inspect[0]["Id"].as_str().unwrap_or_default().to_owned();
+    ctx.driver.note(
+        "host-loss",
+        &format!("hold time {hold} s; the speaker's host is lost for {down} s"),
+    )?;
+    if noisy {
+        ctx.driver.note(
+            "host-loss",
+            "lab mutant: the container is destroyed without silencing its side first",
+        )?;
+    } else {
+        silence_speaker(ctx.lab, ctx.router.kind, true).await?;
+    }
+    // Nothing the speaker sends crosses from here: not the speaker's time.
+    ctx.driver.mark("host-loss", What::Link { up: false })?;
+    let lost_at = now();
+    if let Ok(o) = run("docker", &["logs", "-t", &speaker], Duration::from_secs(60)).await {
+        ctx.lost_speaker_logs.push_str(&o.stdout);
+        ctx.lost_speaker_logs.push_str(&o.stderr);
+    }
+    let rm = run("docker", &["rm", "-f", &speaker], Duration::from_secs(60)).await?;
+    if !rm.success() {
+        return Err(format!("docker rm {speaker}: {}", rm.stderr.trim()));
+    }
+    // The kernel's memory of the old connections goes with the host: abort
+    // what is left of them (sockets the dying process closed, still sending
+    // their FIN) while nothing can leave.
+    if !noisy {
+        docker_exec(
+            &ctx.lab.container("netns"),
+            &[
+                "ss",
+                "-K",
+                "-t",
+                "state",
+                "all",
+                "( sport = :179 or dport = :179 )",
+            ],
+            Duration::from_secs(30),
+        )
+        .await
+        .map_err(|e| format!("ss -K in the speaker's namespace: {e}"))?;
+    }
+    let destroyed_at = now();
+    ctx.driver.note(
+        "host-loss",
+        &format!("speaker container {old_container} destroyed"),
+    )?;
+    let mut gone = Vec::new();
+    for (f, n) in [(Family::Ipv4, n4), (Family::Ipv6, n6)] {
+        gone.push(Req::Withdraw(large(f, n - 1)));
+        gone.push(Req::Withdraw(large(f, n - 2)));
+    }
+    ctx.driver.decide("withdraw-in-outage", gone)?;
+    tokio::time::sleep(Duration::from_secs_f64((expires_at - now()).max(0.0))).await;
+    if now() >= lost_at + down {
+        return Err("the routes' expiry came after the host was due back".into());
+    }
+    ctx.driver.decide(
+        "expiry-in-outage",
+        expiring.into_iter().map(Req::Withdraw).collect(),
+    )?;
+    ctx.driver.decide(
+        "new-in-outage",
+        Family::ALL
+            .iter()
+            .map(|f| Req::Announce(small(*f, 950), attrs(950, 0)))
+            .collect(),
+    )?;
+    // The router's own view of the loss: poll it until the host is due back.
+    // Only a successful read that shows the session down is a detection; a
+    // failed read is noted and the polling goes on.
+    let mut router_down_at = None;
+    while now() < lost_at + down {
+        if router_down_at.is_none() {
+            let t = now();
+            let read = ctx.router.summary().await;
+            match super::router::reports_down(&read) {
+                Some(true) => {
+                    router_down_at = Some(t);
+                    ctx.driver
+                        .note("host-loss", "router: the session no longer Established")?;
+                }
+                Some(false) => {}
+                None => ctx.driver.note(
+                    "host-loss",
+                    &format!(
+                        "router: read failed, not taken as detection: {}",
+                        read.err().unwrap_or_default()
+                    ),
+                )?,
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
+    // The host comes back: the path first, then the new container. From
+    // here the router's segments reach a namespace with no socket, whose
+    // kernel answers with a RST: `judge.host_loss`'s silent window ends now,
+    // before the unsilencing, not when the container is requested.
+    let path_back_at = now();
+    ctx.driver.mark("host-back", What::Link { up: true })?;
+    if !noisy {
+        silence_speaker(ctx.lab, ctx.router.kind, false).await?;
+    }
+    let mut state = ctx.run_dir.join("speaker-state");
+    if matches!(ctx.opts.mutant, Some(Mutant::HostLossFreshState(_))) {
+        state = ctx.run_dir.join("speaker-state-fresh");
+        std::fs::create_dir_all(&state).map_err(|e| format!("{}: {e}", state.display()))?;
+        ctx.driver.note(
+            "host-back",
+            "lab mutant: the new container gets a new, empty state directory",
+        )?;
+    }
+    let files = state_files(&state);
+    let args = recreate_args(&inspect, &state)?;
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    // Back from the moment the container is asked for: its entrypoint can
+    // start ironbgpd before `docker run` returns.
+    let back_at = now();
+    let created = run("docker", &words, Duration::from_secs(120)).await?;
+    if !created.success() {
+        return Err(format!(
+            "docker run (the new host): {}",
+            created.stderr.trim()
+        ));
+    }
+    let new_container = created.stdout.trim().to_owned();
+    ctx.driver.note(
+        "host-back",
+        &format!("speaker container {new_container} created; state directory held {files:?}"),
+    )?;
+    let deadline = now() + 60.0;
+    while ctx.speaker_starts().await? == 0 {
+        if now() > deadline {
+            return Err("ironbgpd did not start in the new container within 60 s".into());
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    ctx.starts += 1;
+    ctx.sessions += 1;
+    ctx.driver.reconnect()?;
+    ctx.driver.wait_api_empty(60.0).await?;
+    ctx.replay_after_restart("host-back").await?;
+    let outage_read = ctx.outage_reads.last().map(|(t, ribs)| {
+        (
+            *t,
+            ribs.values().map(|r| r.routes.len()).sum::<usize>(),
+            ribs.values().map(|r| r.stale.len()).sum::<usize>(),
+        )
+    });
+    ctx.wait_session(300.0).await?;
+    let table_at = ctx.table_installed(ctx.opts.latency_limit).await?;
+    ctx.driver.note(
+        "host-back",
+        &match table_at {
+            Some((a, b)) => format!("router holds the desired table: read {a:.3} to {b:.3}"),
+            None => "router did not hold the desired table within the latency limit".into(),
+        },
+    )?;
+    ctx.host_loss = Some(super::recovery::HostLoss {
+        lost_at,
+        destroyed_at,
+        back_at,
+        path_back_at: Some(path_back_at),
+        old_container,
+        new_container,
+        state_files: files,
+        outage_read,
+        table_at,
+        hold,
+        router_down_at,
+    });
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    // Churn clear of the prefixes withdrawn while the host was down
+    // (`large(f, n - 1)`, `large(f, n - 2)`): announcing one again before
+    // the router's table is read would leave its withdrawal unconfirmed
+    // (`judge.latency.session_end`). The new prefix is `large(f, n + 2)`.
+    for (_, reqs) in churn_step(n4 + 1, n6 + 1, 1, 0) {
+        ctx.step("after-host-loss", reqs).await?;
+    }
+    Ok(())
+}
+
+/// The router given the wrong AS, then corrected (#164): see
+/// `Scenario::CorrectedPeer`.
+async fn corrected_peer(ctx: &mut Ctx<'_>) -> Result<(), String> {
+    // Seconds the router claims the wrong AS: long enough for several
+    // refused retries (ADR-023's hold doubles from 1 s: retries about 1, 3,
+    // 7, 15 and 31 s after the reset).
+    const WRONG_S: f64 = 30.0;
+    // Seconds the harness waits for the session after the correction: three
+    // times ADR-023's longest hold (60 s), so the speaker's next retry, and
+    // the dial it makes, come well inside it. A session that does not come
+    // by then is judged absent (`judge.corrected_peer`), not an error of
+    // the harness.
+    const WINDOW_S: f64 = 180.0;
+    let (n4, n6) = sizes(ctx, 2000);
+    bulk(ctx, n4, n6).await?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    ctx.driver.note(
+        "wrong-as",
+        &format!(
+            "router: its OPEN claims AS {} (local-as on the neighbour)",
+            super::router::WRONG_AS
+        ),
+    )?;
+    ctx.router.wrong_peer_as(true).await?;
+    let wrong_at = now();
+    for (k, at) in [(1u16, 5.0), (2, 15.0)] {
+        let wait = wrong_at + at - now();
+        if wait > 0.0 {
+            tokio::time::sleep(Duration::from_secs_f64(wait)).await;
+        }
+        for (_, reqs) in churn_step(n4, n6, k, usize::from(k)) {
+            ctx.step("while-refused", reqs).await?;
+        }
+    }
+    let wait = wrong_at + WRONG_S - now();
+    if wait > 0.0 {
+        tokio::time::sleep(Duration::from_secs_f64(wait)).await;
+    }
+    if ctx.router.established().await {
+        return Err("the session is Established with the wrong AS: nothing was refused".into());
+    }
+    ctx.driver.note(
+        "corrected",
+        "router: the wrong AS removed; ironbgpd left alone",
+    )?;
+    // The boundary is taken before the router is corrected: a retry that
+    // lands while the command is still returning is after the correction.
+    let corrected_at = now();
+    ctx.router.wrong_peer_as(false).await?;
+    // The session the misconfiguration ended is over; one more must come.
+    ctx.sessions += 1;
+    let up = ctx.wait_session(WINDOW_S).await.is_ok();
+    let table_at = if up {
+        ctx.table_installed(ctx.opts.latency_limit).await?
+    } else {
+        None
+    };
+    ctx.driver.note(
+        "corrected",
+        &match (up, table_at) {
+            (false, _) => format!("no session within {WINDOW_S} s of the correction"),
+            (true, Some((a, b))) => {
+                format!("session up; router holds the desired table: read {a:.3} to {b:.3}")
+            }
+            (true, None) => "session up; the router never held the desired table".into(),
+        },
+    )?;
+    ctx.corrected = Some(super::corrected::Corrected {
+        wrong_at,
+        corrected_at,
+        window_s: WINDOW_S,
+        table_at,
+    });
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    for (_, reqs) in churn_step(n4, n6, 3, 3) {
+        ctx.step("after-correction", reqs).await?;
+    }
+    Ok(())
+}
+
 /// The same requests more than once: each announcement again in one call
 /// and singly; each withdrawal again in one call and singly; a withdrawal
 /// of prefixes never announced, twice. Only the first of each may reach the
@@ -1456,6 +1974,62 @@ pub fn select(names: &[String], router: super::router::Kind) -> Result<Vec<Scena
 mod tests {
     use super::*;
 
+    /// A container containerlab made, as `docker inspect` shows it: the
+    /// new host is the same container but for the state directory, which
+    /// the fresh-state control replaces.
+    #[test]
+    fn the_new_host_is_the_old_container_again() {
+        let inspect = serde_json::json!([{
+            "Id": "abc",
+            "Name": "/clab-x-speaker",
+            "Config": {
+                "Image": "ironbgp-lab:t",
+                "Entrypoint": ["sh", "/lab/entrypoint.sh"],
+                "Cmd": null,
+                "Env": ["RUST_LOG=info", "IRONBGP_LAB_MUTANT="],
+                "Labels": {"containerlab": "x", "clab-node-name": "speaker"}
+            },
+            "HostConfig": {
+                "NetworkMode": "container:def",
+                "Privileged": true,
+                "CapAdd": null,
+                "Binds": [
+                    "/lab/e.sh:/lab/entrypoint.sh:ro",
+                    "/runs/x/speaker-state:/var/lib/ironbgpd"
+                ]
+            }
+        }]);
+        let a = recreate_args(&inspect, std::path::Path::new("/runs/x/fresh")).unwrap();
+        let line = a.join(" ");
+        assert!(
+            line.starts_with("run -d --name clab-x-speaker --network container:def --privileged"),
+            "{line}"
+        );
+        assert!(line.contains("--label containerlab=x"), "{line}");
+        assert!(line.contains("-e RUST_LOG=info"), "{line}");
+        assert!(
+            line.contains("-v /lab/e.sh:/lab/entrypoint.sh:ro"),
+            "{line}"
+        );
+        assert!(
+            line.contains("-v /runs/x/fresh:/var/lib/ironbgpd"),
+            "{line}"
+        );
+        assert!(!line.contains("speaker-state"), "{line}");
+        assert!(
+            line.ends_with("--entrypoint sh ironbgp-lab:t /lab/entrypoint.sh"),
+            "{line}"
+        );
+        // A speaker in a namespace of its own, or without the state bind,
+        // cannot be a host lost and back.
+        let mut own = inspect.clone();
+        own[0]["HostConfig"]["NetworkMode"] = "bridge".into();
+        assert!(recreate_args(&own, std::path::Path::new("/s")).is_err());
+        let mut unbound = inspect;
+        unbound[0]["HostConfig"]["Binds"] = serde_json::json!(["/a:/b"]);
+        assert!(recreate_args(&unbound, std::path::Path::new("/s")).is_err());
+    }
+
     /// Every scenario runs at both routers: the partitions cut BGP alone at
     /// `XRd` (`link_qdisc`), the whole link at FRR. In the library so that
     /// the normal test run has it (the binary target is not tested).
@@ -1516,6 +2090,27 @@ mod tests {
     /// The pool holds 2^22 IPv4 /32s; the table and the new prefixes of its
     /// three bursts (2% each) must fit: n + 3 * (n / 50) <= 4,194,304 gives
     /// n <= 3,956,893 (worked by hand: 3,956,893 + 3 * 79,137 = 4,194,304).
+    /// Codex on #615: `host-loss --routes-v6 1` (or `--routes 4`, whose
+    /// default IPv6 table is one route) reached `n - 2` with n = 1 after the
+    /// speaker was destroyed. Both outage scenarios withdraw the last two
+    /// routes of each family, so each family needs two.
+    #[test]
+    fn outage_scenarios_need_two_routes_per_family() {
+        for s in [Scenario::HostLoss, Scenario::SpeakerOutage] {
+            let e = check_sizes(s, 1000, Some(1)).unwrap_err();
+            assert!(e.contains("ipv6") && e.contains("at least 2"), "{e}");
+            assert!(
+                check_sizes(s, 4, None).is_err(),
+                "{s:?}: 4 / 4 = 1 IPv6 route"
+            );
+            assert!(check_sizes(s, 1, Some(2)).is_err(), "{s:?}: one IPv4 route");
+            assert!(check_sizes(s, 8, None).is_ok(), "{s:?}: two of each");
+            assert!(check_sizes(s, 2, Some(2)).is_ok(), "{s:?}: two of each");
+        }
+        // Scenarios that index no further back than `n - 1` run on one.
+        assert!(check_sizes(Scenario::Flap, 1, Some(1)).is_ok());
+    }
+
     #[test]
     fn load_sizes_past_the_pool_are_rejected_before_deployment() {
         assert!(check_sizes(Scenario::Load, 3_956_893, None).is_ok());

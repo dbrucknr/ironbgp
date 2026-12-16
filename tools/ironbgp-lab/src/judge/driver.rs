@@ -79,6 +79,26 @@ pub enum Mutant {
     /// withdrawn in the outage stay stale at the router. Under
     /// `speaker-outage`: `judge.gr.eor`. `no-complete-replay:1`.
     NoCompleteReplay(u64),
+    /// Not the driver's: `host-loss` creates the speaker's new container
+    /// with a new, empty state directory, as if the restart marker were
+    /// kept on storage that does not outlive the host. The new process
+    /// cannot tell it restarted, so its first OPEN has R = 0 where RFC 4724
+    /// §4.1 requires R = 1: `judge.gr.open`. `host-loss-fresh-state:1`.
+    HostLossFreshState(u64),
+    /// Not the driver's: `host-loss` destroys the speaker's container
+    /// without silencing its side of the link first, so the dying process's
+    /// FIN or RST reaches the router: a process kill, not a host loss:
+    /// `judge.host_loss`. `host-loss-noisy:1`.
+    HostLossNoisy(u64),
+    /// Not the driver's: the `lab-mutants` ironbgpd, run with
+    /// `IRONBGP_LAB_MUTANT=stop-restarts:K`, once its session has been
+    /// Established, arms K more automatic restarts and no later one
+    /// (ADR-023's `IdleHoldTimer`): the retry of #164 gone. Under
+    /// `corrected-peer`, `stop-restarts:3`: three refused attempts while
+    /// the router is wrong (enough for `judge.corrected_peer.refused`), then
+    /// none, so nothing dials the corrected router:
+    /// `judge.corrected_peer.recovered`.
+    StopRestarts(u64),
 }
 
 impl Mutant {
@@ -109,6 +129,9 @@ impl Mutant {
             "gr-no-crash-f" => Mutant::GrNoCrashF(n),
             "gr-withdraw-stop" => Mutant::GrWithdrawStop(n),
             "no-complete-replay" => Mutant::NoCompleteReplay(n),
+            "host-loss-fresh-state" => Mutant::HostLossFreshState(n),
+            "host-loss-noisy" => Mutant::HostLossNoisy(n),
+            "stop-restarts" => Mutant::StopRestarts(n),
             _ => return Err(format!("mutant {s:?}: unknown kind")),
         })
     }
@@ -123,7 +146,11 @@ impl Mutant {
             Mutant::DuplicateUpdates(_) => "judge.churn",
             Mutant::LostSession(_) | Mutant::PartitionOverrun(_) => "judge.sessions",
             Mutant::PartitionNoop(_) => "judge.partition",
-            Mutant::GrForceR(_) | Mutant::GrNoCrashF(_) => "judge.gr.open",
+            Mutant::GrForceR(_) | Mutant::GrNoCrashF(_) | Mutant::HostLossFreshState(_) => {
+                "judge.gr.open"
+            }
+            Mutant::HostLossNoisy(_) => "judge.host_loss",
+            Mutant::StopRestarts(_) => super::corrected::RECOVERED,
             Mutant::GrWithdrawStop(_) => "judge.gr.retained",
             Mutant::NoCompleteReplay(_) => "judge.gr.eor",
         }
@@ -139,6 +166,9 @@ impl Mutant {
                 | Mutant::PartitionOverrun(_)
                 | Mutant::GrForceR(_)
                 | Mutant::GrNoCrashF(_)
+                | Mutant::HostLossFreshState(_)
+                | Mutant::HostLossNoisy(_)
+                | Mutant::StopRestarts(_)
         )
     }
 
@@ -164,6 +194,7 @@ impl Mutant {
         match self {
             Mutant::DuplicateUpdates(n) => Some(format!("duplicate-updates:{n}")),
             Mutant::DropWithdrawals(k) => Some(format!("drop-withdrawals:{k}")),
+            Mutant::StopRestarts(k) => Some(format!("stop-restarts:{k}")),
             _ => None,
         }
     }

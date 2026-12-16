@@ -14,6 +14,15 @@
 //!   before a session reset, the reset would hide them from every end-state
 //!   verdict; the judge's latency verdict must still fail. (A KEEPALIVE,
 //!   not nothing, so the writer's one-message-per-queue accounting holds.)
+//! - `stop-restarts:K`: once a session has been Established, arms the
+//!   next K automatic restarts (the `IdleHoldTimer`, ADR-023) and no later
+//!   one, so the session retries K times after a teardown, then stays in
+//!   Idle as if the retry of #164 were gone. Restarts before the first
+//!   Established (a router still booting) are not counted, so the first
+//!   session still comes up. Under the judge's `corrected-peer` with K = 3,
+//!   the three retries are refused while the router is wrong, and the
+//!   corrected router is never dialled again:
+//!   `judge.corrected_peer.recovered` must fail.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,12 +36,22 @@ pub enum Mutant {
     DuplicateUpdates(u64),
     /// The first K withdrawal-only UPDATEs replaced by a KEEPALIVE.
     DropWithdrawals(u64),
+    /// No automatic restart after the first K.
+    StopRestarts(u64),
 }
 
 static ACTIVE: OnceLock<Option<Mutant>> = OnceLock::new();
 static COUNT: AtomicU64 = AtomicU64::new(0);
+static RESTARTS: AtomicU64 = AtomicU64::new(0);
+static ESTABLISHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Parses `duplicate-updates:N` or `drop-withdrawals:K` (at least 1).
+/// A session reached Established: `stop-restarts` counts from here.
+pub(crate) fn established() {
+    ESTABLISHED.store(true, Ordering::Relaxed);
+}
+
+/// Parses `duplicate-updates:N`, `drop-withdrawals:K` or `stop-restarts:K`
+/// (at least 1).
 /// Anything else is no mutant.
 #[must_use]
 pub fn parse(spec: &str) -> Option<Mutant> {
@@ -41,6 +60,7 @@ pub fn parse(spec: &str) -> Option<Mutant> {
     match kind {
         "duplicate-updates" => Some(Mutant::DuplicateUpdates(n)),
         "drop-withdrawals" => Some(Mutant::DropWithdrawals(n)),
+        "stop-restarts" => Some(Mutant::StopRestarts(n)),
         _ => None,
     }
 }
@@ -77,6 +97,22 @@ fn withdraw_only(msg: &BgpMessage) -> bool {
     u.announced.is_empty() && !reach && (!u.withdrawn.is_empty() || unreach)
 }
 
+/// Whether the session may arm its `IdleHoldTimer` for one more automatic
+/// restart: always, but under `stop-restarts:K` after the first K.
+pub(crate) fn automatic_restart_allowed() -> bool {
+    match active() {
+        Some(Mutant::StopRestarts(k)) => {
+            !ESTABLISHED.load(Ordering::Relaxed) || restart_allowed(&RESTARTS, k)
+        }
+        _ => true,
+    }
+}
+
+/// The `stop-restarts:K` count: true for the first `k` calls on `count`.
+fn restart_allowed(count: &AtomicU64, k: u64) -> bool {
+    count.fetch_add(1, Ordering::Relaxed) < k
+}
+
 /// What to queue in place of `msg`: it twice, a KEEPALIVE, or it.
 pub(crate) fn apply(msg: BgpMessage) -> Vec<BgpMessage> {
     match active() {
@@ -100,7 +136,7 @@ pub(crate) fn apply(msg: BgpMessage) -> Vec<BgpMessage> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Mutant, parse, withdraw_only};
+    use super::{Mutant, parse, restart_allowed, withdraw_only};
     use crate::message::{BgpMessage, UpdateMessage};
 
     #[test]
@@ -117,10 +153,20 @@ mod tests {
             parse("drop-withdrawals:2"),
             Some(Mutant::DropWithdrawals(2))
         );
+        assert_eq!(parse("stop-restarts:1"), Some(Mutant::StopRestarts(1)));
+        assert_eq!(parse("stop-restarts:0"), None);
         assert_eq!(parse("duplicate-updates:0"), None);
         assert_eq!(parse("drop-withdrawals:"), None);
         assert_eq!(parse("drop:5"), None);
         assert_eq!(parse(""), None);
+    }
+
+    /// `stop-restarts:2`: two automatic restarts, then none, ever.
+    #[test]
+    fn the_restart_mutant_allows_k_restarts_then_none() {
+        let count = std::sync::atomic::AtomicU64::new(0);
+        let seen: Vec<bool> = (0..5).map(|_| restart_allowed(&count, 2)).collect();
+        assert_eq!(seen, [true, true, false, false, false]);
     }
 
     #[test]

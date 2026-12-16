@@ -8,6 +8,15 @@
 # `capture` shares the router's network namespace and writes every packet of
 # the session (eth1) to a pcap, which tshark decodes after the run.
 #
+# `netns` holds the speaker's network namespace (its eth1 and management
+# address) and does nothing else: the speaker joins it. The `host-loss`
+# scenario destroys the speaker's container and creates a new one in the
+# same namespace, so the router's link stays up, as it would behind a switch
+# (lab/frr-judge/README.md). The speaker's state directory,
+# /var/lib/ironbgpd, is a directory of the run on the host
+# (IRONBGP_LAB_SPEAKER_STATE, set by the runner): persistent storage that
+# outlives the container, where the restart marker is kept.
+#
 # Every value comes from the environment so that the runner
 # (`cargo run -p ironbgp-lab -- judge`) can give each run a unique name and a
 # pinned image. Defaults let the file be deployed by hand; see README.md.
@@ -18,13 +27,20 @@ name: ${IRONBGP_LAB_NAME:=ironbgp-frr-judge}
 
 topology:
   nodes:
+    netns:
+      kind: linux
+      image: ${IRONBGP_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}
+      cmd: sleep infinity
+
     speaker:
       kind: linux
       image: ${IRONBGP_LAB_SPEAKER_IMAGE:=ironbgp-e2e:latest}
+      network-mode: container:netns
       entrypoint: sh /lab/entrypoint.sh
       binds:
         - speaker/entrypoint.sh:/lab/entrypoint.sh:ro
         - ${IRONBGP_LAB_SPEAKER_CONF:=../common/speaker/ironbgpd.toml}:/lab/ironbgpd.toml:ro
+        - ${IRONBGP_LAB_SPEAKER_STATE}:/var/lib/ironbgpd
       env:
         RUST_LOG: ${IRONBGP_LAB_RUST_LOG:=ironbgpd=info,ironbgp_session=info}
         # Empty except in the duplicate-UPDATE negative control, which also
@@ -48,4 +64,4 @@ topology:
         - capture.sh:/lab/capture.sh:ro
 
   links:
-    - endpoints: ["speaker:eth1", "router:eth1"]
+    - endpoints: ["netns:eth1", "router:eth1"]
