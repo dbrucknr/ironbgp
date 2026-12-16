@@ -48,6 +48,23 @@ pub struct Router {
 /// received from the speaker when Established.
 pub type Summary = BTreeMap<Family, (String, u64)>;
 
+/// Whether a summary shows the session Established in every family.
+#[must_use]
+pub fn all_established(s: &Summary) -> bool {
+    Family::ALL
+        .iter()
+        .all(|f| s.get(f).is_some_and(|x| x.0 == "Established"))
+}
+
+/// What one read of the router says about the session while the host is
+/// down: `Some(true)` when it is no longer Established, `Some(false)` when
+/// it still is, `None` when the read failed. A failed read is no evidence
+/// of the session's state, so it never counts as the router's detection.
+#[must_use]
+pub fn reports_down(read: &Result<Summary, String>) -> Option<bool> {
+    read.as_ref().ok().map(|s| !all_established(s))
+}
+
 /// The router's tables: per family, what it selected and what it received
 /// but refused.
 pub type Tables = (
@@ -119,11 +136,7 @@ impl Router {
 
     /// Whether the session is Established in both families.
     pub async fn established(&self) -> bool {
-        self.summary().await.is_ok_and(|s| {
-            Family::ALL
-                .iter()
-                .all(|f| s.get(f).is_some_and(|x| x.0 == "Established"))
-        })
+        self.summary().await.is_ok_and(|s| all_established(&s))
     }
 
     /// Resets the session with a Cease NOTIFICATION (`clear bgp`).
@@ -751,6 +764,21 @@ pub async fn recorded_xr_tables(bmp_dir: &Path) -> Result<Tables, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_read_is_not_the_routers_detection() {
+        // Codex on #615: a CLI error must not be read as "session down".
+        assert_eq!(reports_down(&Err("vtysh: timeout".into())), None);
+        let mut s = Summary::new();
+        for f in Family::ALL {
+            s.insert(f, ("Established".into(), 1));
+        }
+        assert_eq!(reports_down(&Ok(s.clone())), Some(false));
+        s.insert(Family::Ipv6, ("Active".into(), 0));
+        assert_eq!(reports_down(&Ok(s)), Some(true));
+        // An empty summary (no neighbor row) is a session down, not an error.
+        assert_eq!(reports_down(&Ok(Summary::new())), Some(true));
+    }
 
     #[test]
     fn xr_summary_row() {
