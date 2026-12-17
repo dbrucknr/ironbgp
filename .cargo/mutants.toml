@@ -132,10 +132,9 @@ exclude_re = [
     'ironbgp-session/src/transport/listener\.rs:\d+:\d+: replace <impl fmt::Debug for (ListenerKeys|BgpListener)<P>>::fmt -> fmt::Result with Ok\(Default::default\(\)\)$',
     'ironbgp-session/src/transport/ttl\.rs:\d+:\d+: replace GtsmHops::get -> u8 with (0|1)$',
     'ironbgp-session/src/transport/ttl\.rs:\d+:\d+: replace <impl fmt::Display for SessionTtl>::fmt -> fmt::Result with Ok\(Default::default\(\)\)$',
-    # Tuning sizes (`NOTSENT_LOWAT`, `MAX_QUEUED`, the batch size): only the
-    # batch boundaries move.
+    # Tuning sizes (`NOTSENT_LOWAT`, the batch size): only the batch
+    # boundaries move.
     'ironbgp-session/src/transport/link\.rs:172:42: replace \* with /$',
-    'ironbgp-session/src/transport/listener\.rs:134:66: replace \+ with (-|\*)$',
     'ironbgp-session/src/transport/schedule\.rs:179:63: replace \* with \+$',
     # `closing` is set exactly when the close flush is armed, so this
     # fallback deadline is never used while a link is held.

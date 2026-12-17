@@ -1,13 +1,13 @@
 ## 2026-12-17 (cargo-mutants: exclusions for the triaged survivors; AS 0 repeated in one segment — issue #617)
 
 `.cargo/mutants.toml` now excludes every mutant the full runs on
-`ironbgp-rib` (29), `ironbgp-session` (113) and the lab judge's verdict files
+`ironbgp-rib` (29), `ironbgp-session` (111) and the lab judge's verdict files
 (88) triaged as one no test can or should catch, each with its reason:
 equivalent, harmless (message text, detail counts, tuning sizes), or in code no
 test build compiles (`lab_mutant.rs`, the Kani-only `update_proofs.rs`, the
 `lab-mutants` `#[cfg]` blocks, the non-Linux `restore_default`). Nothing else
 is excluded: `cargo mutants --list` over the workspace differs from the previous
-configuration by exactly those 230 mutants. With it, the crates' own tests leave
+configuration by exactly those 228 mutants. With it, the crates' own tests leave
 no unexplained survivor; `ironbgp-rib`'s 15 remaining ones are caught by
 `ironbgpd`'s tests and stay listed.
 
@@ -38,4 +38,7 @@ And for the listener: when a socket is replaced after a TCP MD5 key change,
 drain ends. Mutants that ended the drain on a transient accept error
 (`ECONNABORTED`, `EINTR`) would have dropped the connections still queued. The
 decision is now a small function, `QueuedAccept::after_error` (same behaviour),
-with a test for each class of error; the five exclusions are gone.
+with a test for each class of error; the five exclusions are gone. The
+drain's bound, `MAX_QUEUED`, is no tuning size either: it must cover a full
+queue (the backlog plus one, by the kernel's full-queue check), and a test now
+pins it.
