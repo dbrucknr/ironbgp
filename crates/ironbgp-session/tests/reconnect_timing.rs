@@ -304,12 +304,20 @@ async fn rfc4486_4_refused_sessions_stop_at_the_retry_bound_until_started() {
 
     let started = Instant::now();
     session.handle.start().await;
-    let (_peer, at) = session.accept().await;
+    let at = session.refuse_next(rejected()).await;
     assert!(
         at - started < Duration::from_millis(500),
         "{:?}",
         at - started
     );
+
+    // The intervention ends the bound: counting starts over, so the
+    // refusal of the started session is retried twice again, and only then
+    // does the session stop. Negative control: a start that left the count
+    // at the bound stopped after the first refusal here.
+    session.refuse_next(rejected()).await;
+    session.refuse_next(rejected()).await;
+    session.assert_no_dial().await;
 }
 
 /// RFC 8538 §3.1: a Hard Reset carries the code and subcode of the

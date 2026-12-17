@@ -426,4 +426,17 @@ mod tests {
         let msg = codec.decode(&mut buf).unwrap().unwrap();
         assert_eq!(msg, BgpMessage::Keepalive);
     }
+
+    /// The width in effect is the one last set: four octets before
+    /// negotiation (what this side advertises, RFC 6793 §4), two toward an
+    /// OLD speaker, and four again if set back.
+    #[test]
+    fn test_asn_width_reports_the_width_set() {
+        let mut codec = BgpCodec::new();
+        assert_eq!(codec.asn_width(), AsnWidth::Four);
+        codec.set_asn_width(AsnWidth::Two);
+        assert_eq!(codec.asn_width(), AsnWidth::Two);
+        codec.set_asn_width(AsnWidth::Four);
+        assert_eq!(codec.asn_width(), AsnWidth::Four);
+    }
 }

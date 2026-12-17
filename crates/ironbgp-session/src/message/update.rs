@@ -2504,6 +2504,44 @@ mod tests {
         assert_eq!(nlri_encoded_len(&nlri4("10.0.0.1/32")), 5); // 1 + 4
     }
 
+    /// RFC 4760 §5, the NLRI of `MP_REACH_NLRI`: "Length: The Length field
+    /// indicates the length, in bits, of the address prefix", and "Prefix:
+    /// The Prefix field contains an address prefix followed by enough
+    /// trailing bits to make the end of the field fall on an octet
+    /// boundary". So 1 octet of length plus ceil(bits / 8): the counts below
+    /// are written out by hand, and each is checked against the encoder.
+    #[test]
+    fn test_nlri_v6_encoded_len_values() {
+        for (prefix, octets) in [
+            ("::/0", 1),
+            ("8000::/1", 2),
+            ("2001:d00::/24", 4),
+            ("2001:db8::/32", 5),
+            ("2001:db8::/33", 6),
+            ("2001:db8::/64", 9),
+            ("2001:db8::/127", 17),
+            ("2001:db8::/128", 17),
+        ] {
+            let nlri = nlri6(prefix);
+            assert_eq!(nlri_v6_encoded_len(&nlri), octets, "{prefix}");
+            let mp = PathAttribute::MpReachNlri(MpReachNlri {
+                afi_safi: AfiSafi::IPV6_UNICAST,
+                next_hop: NextHop::V6("2001:db8::1".parse().unwrap()),
+                prefixes: vec![Prefix::V6(nlri)],
+            });
+            let empty = PathAttribute::MpReachNlri(MpReachNlri {
+                afi_safi: AfiSafi::IPV6_UNICAST,
+                next_hop: NextHop::V6("2001:db8::1".parse().unwrap()),
+                prefixes: vec![],
+            });
+            assert_eq!(
+                encode_attributes(&[mp]).len() - encode_attributes(&[empty]).len(),
+                octets,
+                "{prefix}: what the encoder writes"
+            );
+        }
+    }
+
     #[test]
     fn test_encode_attributes_non_empty() {
         let attrs = vec![PathAttribute::Origin(Origin::Igp)];
