@@ -220,6 +220,81 @@ fn as_zero_anywhere_in_as_path_is_treat_as_withdraw() {
     }
 }
 
+/// RFC 7607 §2: "An UPDATE message that contains the AS number of zero in the
+/// AS_PATH [...] attribute MUST be considered as malformed and be handled by
+/// the procedures specified in [RFC7606]" (§7.2: treat-as-withdraw). The clause
+/// turns on whether AS 0 is present, not on how often: twice in one segment is
+/// as malformed as once. Three and four times are controls on either side.
+#[test]
+fn as_zero_repeated_in_one_as_sequence_is_treat_as_withdraw() {
+    let counts: [&[u32]; 5] = [
+        &[0, 0],
+        &[0, 65001, 0],
+        &[65001, 0, 65002, 0],
+        &[0, 0, 0],
+        &[0, 0, 0, 0],
+    ];
+    for width in BOTH_WIDTHS {
+        for asns in counts {
+            let msg = decode(width, &[as_path(&[(SEQUENCE, asns)], width)]);
+            let m = assert_treat_as_withdraw(msg, AS_PATH);
+            // AS 0 is the only violation, so it alone withdraws the route.
+            assert_eq!(
+                errors(&m),
+                vec![(AS_PATH, AttributeErrorPolicy::TreatAsWithdraw)],
+                "{asns:?}"
+            );
+        }
+    }
+}
+
+/// The same in a set segment. RFC 9774 §3 withdraws a set on its own, so the
+/// verdict cannot show the AS 0; the receive rules record each violation
+/// (`apply_receive_rules`), and AS 0 must be one of them however often it
+/// appears.
+#[test]
+fn as_zero_repeated_in_an_as_set_is_recorded_beside_the_set() {
+    let counts: [&[u32]; 3] = [&[0, 0], &[0, 65001, 0], &[0, 0, 0]];
+    for width in BOTH_WIDTHS {
+        for kind in [SET, CONFED_SET] {
+            for asns in counts {
+                let msg = decode(width, &[as_path(&[(kind, asns)], width)]);
+                let m = assert_treat_as_withdraw(msg, AS_PATH);
+                let as_zero = m
+                    .errors
+                    .iter()
+                    .filter(|e| e.type_code == AS_PATH && e.detail.contains("RFC 7607"))
+                    .count();
+                assert_eq!(as_zero, 1, "{kind} {asns:?}: {m:?}");
+            }
+        }
+    }
+}
+
+/// RFC 7607 §2 for AS4_PATH: "MUST be considered as malformed and be handled
+/// by the procedures specified in [RFC6793]" (§6: attribute discard), again
+/// whatever the count. From a two-octet peer the AS_PATH stays as received.
+#[test]
+fn as_zero_repeated_in_as4_path_discards_as4_path() {
+    let counts: [&[u32]; 3] = [&[0, 0], &[0, 131_072, 0], &[0, 0, 0]];
+    for asns in counts {
+        let msg = decode(
+            AsnWidth::Two,
+            &[
+                as_path(&[(SEQUENCE, &[65001, 23456, 23456])], AsnWidth::Two),
+                as4_path(&[(SEQUENCE, asns)]),
+            ],
+        );
+        let m = assert_discard(msg, &[AS4_PATH]);
+        assert_eq!(
+            decoded_path(&m.update.attributes),
+            AsPath::from_segments(vec![seq(&[65001, 23456, 23456])]),
+            "{asns:?}"
+        );
+        assert_no_as4_attributes(&m);
+    }
+}
+
 #[test]
 fn as_zero_aggregator_is_discarded_and_the_route_kept() {
     for width in BOTH_WIDTHS {
