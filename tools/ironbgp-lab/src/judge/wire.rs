@@ -2377,10 +2377,7 @@ mod tests {
         let nlri = [0u8, 8, 192];
         let attrs = leaving(2);
         let pieces = split_update(&message(&[], &attrs, &nlri)).unwrap();
-        let got: Vec<(usize, Vec<u8>)> = pieces
-            .iter()
-            .map(|p| (p.len(), fields(p).2.to_vec()))
-            .collect();
+        let got: Vec<(usize, Vec<u8>)> = pieces.iter().map(|p| (p.len(), fields(p).2)).collect();
         assert_eq!(got, vec![(4095, vec![0]), (4096, vec![8, 192])]);
     }
 
