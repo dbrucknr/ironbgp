@@ -357,6 +357,60 @@ fn rfc7606_5_2_without_nlri_the_neighbor_decides_the_reset() {
     }
 }
 
+/// The same clauses through the codec the transport reads with
+/// (`BgpCodec`), told the neighbor type with `set_peer_type` as the session
+/// does once Established. A malformed LOCAL_PREF (length 3) is attribute
+/// discard from an external neighbor and treat-as-withdraw from an internal
+/// one (§7.5). A codec never told keeps its documented default, internal.
+#[test]
+fn rfc7606_7_5_the_codec_applies_the_neighbor_type_it_is_given() {
+    use bytes::BytesMut;
+    use tokio_util::codec::Decoder;
+
+    use crate::framing::BgpCodec;
+
+    let local_pref = &ATTRIBUTES[0];
+    let attrs = [
+        mandatory(),
+        attribute(local_pref.flags, local_pref.type_code, 3),
+    ]
+    .concat();
+    let bytes = frame(&[], &attrs, &NLRI);
+    let through_codec = |neighbor: Neighbor, tell: bool| {
+        let (mut fsm, peer_type) = established(neighbor);
+        let mut codec = BgpCodec::new();
+        codec.set_receive_limit(super::MessageSizeLimit::Extended);
+        codec.set_asn_width(AsnWidth::Four);
+        if tell {
+            codec.set_peer_type(peer_type);
+        }
+        let msg = codec
+            .decode(&mut BytesMut::from(&bytes[..]))
+            .expect("an attribute error is not a framing error")
+            .expect("a whole message");
+        fsm.process(FsmInput::MessageReceived(msg))
+            .into_iter()
+            .find_map(|o| match o {
+                FsmOutput::RouteUpdate(u) => Some(Response::Processed(u)),
+                FsmOutput::SendMessage(BgpMessage::Notification(n)) => Some(Response::Reset(n)),
+                _ => None,
+            })
+            .expect("a route update or a NOTIFICATION")
+    };
+    for neighbor in [Neighbor::Internal, Neighbor::External] {
+        assert_eq!(
+            through_codec(neighbor, true),
+            outcome(approach(local_pref, neighbor)),
+            "{neighbor:?}"
+        );
+    }
+    assert_eq!(
+        through_codec(Neighbor::External, false),
+        outcome(Approach::TreatAsWithdraw),
+        "a codec not told the neighbor type assumes internal"
+    );
+}
+
 /// The neighbor types these tests rely on are the ones the FSM reports.
 #[test]
 fn the_fsm_reports_each_neighbor_type() {

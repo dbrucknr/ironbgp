@@ -591,6 +591,68 @@ fn rfc7606_3_j_a_withdraw_error_beside_an_unimplemented_family() {
     }
 }
 
+/// What the Established session hands on for such an UPDATE, for every
+/// unimplemented family, whatever the length of its next hop.
+///
+/// - The attribute carries NLRI octets after its Reserved octet (RFC 4760
+///   §3: AFI 2, SAFI 1, Length of Next Hop 1, the next hop, Reserved 1,
+///   then NLRI), so the UPDATE does encode reachable NLRI and §5.2's reset
+///   does not apply: §3(j) treat-as-withdraw (or "AFI/SAFI disable") does.
+/// - Treat-as-withdraw must not turn it into an End-of-RIB the peer never
+///   sent. RFC 4724 §2: "For the IPv4 unicast address family, the
+///   End-of-RIB marker is an UPDATE message with the minimum length", so the
+///   result may not be an UPDATE with nothing in it. The undecoded attribute
+///   stays, for the daemon to discard and count (ADR-057).
+#[test]
+fn rfc7606_3_j_treat_as_withdraw_beside_an_unimplemented_family_is_no_end_of_rib() {
+    use super::rfc7606_length_tests::{Response, respond};
+
+    let bad_origin = [0x40, 0x01, 0x01, 0x07]; // §7.1: an undefined value
+    for (name, afi, safi, nh_len, nlri) in unimplemented_cases() {
+        let value = reach_value(afi, safi, &next_hop(nh_len), &nlri);
+        let mut attrs = attr(OPTIONAL, MP_REACH, &value);
+        attrs.extend_from_slice(&bad_origin);
+        attrs.extend_from_slice(&AS_PATH);
+        let Response::Processed(update) = respond(&frame(&attrs, &[])) else {
+            panic!("{name}: the session was reset");
+        };
+        assert!(
+            update.withdrawn.is_empty() && update.announced.is_empty(),
+            "{name}"
+        );
+        assert_eq!(update.attributes.len(), 1, "{name}: {update:?}");
+        assert_kept_as_family(name, &update.attributes, true, afi, safi, &value);
+    }
+}
+
+/// `MpReachUndecoded::has_nlri` reads the layout of RFC 4760 §3: NLRI start
+/// after 2 + 1 + 1 + (Length of Next Hop) + 1 octets. For each next-hop
+/// length, a value that ends at the Reserved octet has none, and one octet
+/// more is NLRI.
+#[test]
+fn an_undecoded_mp_reach_has_nlri_only_past_its_reserved_octet() {
+    let family = AfiSafi::new(Afi::new(u16::from(AFI_L2VPN)), Safi::new(SAFI_EVPN));
+    for nh_len in [0_usize, 1, 4, 12, 16, 24, 32, 255] {
+        let empty = reach_value(AFI_L2VPN, SAFI_EVPN, &next_hop(nh_len), &[]);
+        let one = reach_value(AFI_L2VPN, SAFI_EVPN, &next_hop(nh_len), &[0x03]);
+        for (value, want) in [(empty, false), (one, true)] {
+            let mp = super::MpReachUndecoded {
+                afi_safi: family,
+                value,
+            };
+            assert_eq!(mp.has_nlri(), want, "next hop of {nh_len} octets");
+        }
+    }
+    // Shorter than the Length of Next Hop octet: nothing to read.
+    for value in [vec![], vec![0, AFI_L2VPN, SAFI_EVPN]] {
+        let mp = super::MpReachUndecoded {
+            afi_safi: family,
+            value,
+        };
+        assert!(!mp.has_nlri());
+    }
+}
+
 /// The framing and flags are the same for every family (RFC 4760 §3, §4;
 /// RFC 7606 §5.3), so an attribute of an unimplemented family that breaks
 /// them is still incorrect and still resets the session.

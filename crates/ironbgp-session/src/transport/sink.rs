@@ -267,6 +267,52 @@ mod tests {
         assert!(sink.flush().now_or_never().is_none());
     }
 
+    /// `BgpWriter::flush`: "Zero means that nothing is queued." A write that
+    /// finishes no message, with the rest of it still queued, leaves the
+    /// flush pending: resolving with zero would tell the session its
+    /// queue is empty (`Outbound::flush_some` then forgets what is waiting).
+    #[test]
+    fn a_write_that_finishes_no_message_does_not_resolve_the_flush() {
+        let mut sink = MessageSink::new(Window::default());
+        let first = sink.queue(BgpMessage::Keepalive).unwrap();
+        sink.io_mut().room = first - 1;
+        assert!(sink.flush().now_or_never().is_none());
+        assert_eq!(
+            sink.io_mut().taken.len(),
+            first - 1,
+            "the bytes were written"
+        );
+
+        sink.io_mut().room = 1;
+        assert_eq!(
+            sink.flush().now_or_never().map(Result::unwrap),
+            Some(MessagesWritten(1))
+        );
+        assert_eq!(
+            sink.flush().now_or_never().map(Result::unwrap),
+            Some(MessagesWritten(0)),
+            "nothing is queued now"
+        );
+    }
+
+    /// The fallback when the unacknowledged byte count cannot be read
+    /// (`SocketWriter::acknowledged`): once tracking stops, the sink says so
+    /// and keeps no message ends, so a written message counts as sent.
+    #[test]
+    fn a_sink_that_stops_tracking_says_so_and_forgets_the_message_ends() {
+        let mut sink = MessageSink::new(Window::default());
+        assert!(!sink.is_tracking());
+        sink.track_acknowledgements();
+        assert!(sink.is_tracking());
+        sink.queue(BgpMessage::Keepalive).unwrap();
+        assert_eq!(open(&mut sink, 19), 1);
+        assert_eq!(sink.unacknowledged.len(), 1, "precondition: an end is kept");
+
+        sink.stop_tracking();
+        assert!(!sink.is_tracking());
+        assert!(sink.unacknowledged.is_empty());
+    }
+
     fn arbitrary_message() -> impl Strategy<Value = BgpMessage> {
         prop_oneof![
             Just(BgpMessage::Keepalive),

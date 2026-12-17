@@ -151,6 +151,20 @@ mod tests {
         );
     }
 
+    /// RFC 9687 §4.4: "If `SendHoldTime` is non-zero, then it MUST be greater
+    /// than the value of `HoldTime`". A value checked against a larger
+    /// configured `HoldTime` can equal the negotiated one, which is not
+    /// greater: the session then uses §6's default, "the greater of: 8
+    /// minutes or 2 times the negotiated `HoldTime`". One second above it is
+    /// used as configured.
+    #[test]
+    fn a_configured_value_equal_to_the_negotiated_hold_time_falls_back() {
+        let configured = SendHoldTime::from_secs(90, 60).unwrap();
+        assert_eq!(configured.resolve(90), Some(secs(480)));
+        assert_eq!(configured.resolve(300), Some(secs(600)));
+        assert_eq!(configured.resolve(89), Some(secs(90)));
+    }
+
     /// RFC 9687 §4.3: zero `SendHoldTime`, or a zero negotiated `HoldTime`,
     /// means no timer.
     #[test]

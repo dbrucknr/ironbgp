@@ -145,3 +145,52 @@ async fn every_request_for_an_advertised_family_reaches_the_consumer() {
         }
     }
 }
+
+/// Sending one: only on an Established session. RFC 6608 §4: "If a BGP
+/// speaker receives an unexpected message (e.g., OPEN/UPDATE/ROUTE-REFRESH
+/// message) on a session in `OpenConfirm` state, it MUST send a NOTIFICATION
+/// message with the Error Code Finite State Machine Error", so a ROUTE-REFRESH
+/// sent before Established would have the peer reset the session. The
+/// consumer's request in `OpenConfirm` is dropped ("Silently ignored if the
+/// session is not currently established", `SessionHandle::send_route_refresh`).
+///
+/// Commands are applied in the order sent, so the stop after the request
+/// orders the wire: the next message the peer reads after our KEEPALIVE is
+/// the stop's Cease, with no ROUTE-REFRESH ahead of it.
+#[tokio::test]
+async fn a_route_refresh_requested_before_established_is_not_sent() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let handle = spawn(config(listener.local_addr().unwrap()));
+    handle.start().await;
+    let (mut s, _) = listener.accept().await.unwrap();
+    assert_eq!(read_frame(&mut s).await[18], 1, "local OPEN");
+    let open = BgpMessage::Open(OpenMessage {
+        version: 4,
+        my_as: 65002,
+        hold_time: 90,
+        bgp_id: Ipv4Addr::new(10, 0, 0, 2),
+        capabilities: vec![
+            Capability::FourByteAsn(65002),
+            Capability::MultiProtocol(AfiSafi::IPV4_UNICAST),
+            Capability::RouteRefresh,
+        ],
+    });
+    s.write_all(&open.encode()).await.unwrap();
+    // OpenConfirm: our KEEPALIVE is out, the peer's is withheld.
+    assert_eq!(read_frame(&mut s).await[18], 4, "local KEEPALIVE");
+
+    handle
+        .send_route_refresh(ironbgp_session::message::RouteRefreshMessage::new(
+            AfiSafi::IPV4_UNICAST,
+        ))
+        .await;
+    handle.stop().await;
+    let next = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut s))
+        .await
+        .expect("timed out waiting for the Cease");
+    assert_eq!(
+        next[18], 3,
+        "expected the stop's NOTIFICATION, got a message of type {}",
+        next[18]
+    );
+}

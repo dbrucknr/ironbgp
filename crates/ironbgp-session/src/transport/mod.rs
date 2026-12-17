@@ -3168,6 +3168,7 @@ async fn close_step<T: BgpTransport>(link: Option<&mut Link<T>>) -> CloseStep {
 mod tests {
     mod error_paths;
     mod gr_collision_override;
+    mod link_port;
     mod session_log;
 
     use std::io;
@@ -6307,6 +6308,64 @@ mod tests {
         );
     }
 
+    /// RFC 4271 §6.8: "a connection collision with an existing BGP
+    /// connection that is in the Established state causes closing of the
+    /// newly created connection". RFC 4724 §5 amends this only "if the
+    /// Graceful Restart Capability with one or more AFIs/SAFIs has been
+    /// received for the session"; this peer sent none. So the new
+    /// connection is closed at once, before the peer has sent anything on
+    /// it, rather than held to see whether it is a restart. The session is
+    /// not disturbed.
+    #[tokio::test]
+    async fn test_incoming_connection_while_established_without_gr_closed_at_once() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = test_config();
+        config.peer_addr = listener.local_addr().unwrap();
+        let mut handle = spawn(config);
+        handle.start().await;
+
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut existing_peer = FramedBgpTransport::from_stream(stream);
+        let _sent_open = tokio::time::timeout(Duration::from_secs(1), existing_peer.recv())
+            .await
+            .expect("timed out waiting for OPEN")
+            .expect("closed before OPEN")
+            .expect("decode error");
+        existing_peer.send(peer_open()).await.unwrap();
+        let _ka = tokio::time::timeout(Duration::from_secs(1), existing_peer.recv())
+            .await
+            .expect("timed out waiting for KEEPALIVE")
+            .expect("closed before KEEPALIVE")
+            .expect("decode error");
+        existing_peer.send(BgpMessage::Keepalive).await.unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(1), handle.next_event())
+            .await
+            .expect("timed out waiting for Established")
+            .expect("session channel closed before Established");
+        assert!(matches!(event, SessionEvent::Established(_)));
+
+        let (incoming, mut candidate_peer) = candidate_pair().await;
+        handle
+            .incoming_sender()
+            .send(SessionCommand::IncomingConnection(incoming))
+            .await
+            .unwrap();
+        let closed = tokio::time::timeout(Duration::from_secs(1), candidate_peer.recv())
+            .await
+            .expect("§6.8: the new connection must be closed at once, not held");
+        assert!(
+            closed.is_none(),
+            "the new connection is closed with nothing sent on it, got {closed:?}"
+        );
+
+        existing_peer.send(BgpMessage::Keepalive).await.unwrap();
+        let result = tokio::time::timeout(Duration::from_millis(200), handle.next_event()).await;
+        assert!(
+            result.is_err(),
+            "the Established session must be undisturbed, got {result:?}"
+        );
+    }
+
     /// A staged RFC 4724 §4.2 candidate must not survive the caller resetting
     /// the Established session: left staged, it would be resolved against an
     /// Idle session, which ignores it and holds the connection open.
@@ -6357,6 +6416,67 @@ mod tests {
             closed.is_none(),
             "expected the candidate to close, got {closed:?}"
         );
+    }
+
+    /// The converse: an `AutomaticStop` outside Established leaves a staged
+    /// candidate alone. The stop is for an Established session
+    /// (`FsmInput::AutomaticStop`: "tears down an Established session"), and
+    /// the FSM ignores it in `OpenConfirm`, so the session carries on and the
+    /// collision is still RFC 4271 §6.8's to decide: "retain only the
+    /// connection initiated by the BGP speaker with the higher-valued BGP
+    /// Identifier". The candidate came from the peer, 10.0.0.2 against our
+    /// 10.0.0.1, so it is kept and gets our KEEPALIVE.
+    ///
+    /// Commands are applied in order, so a further connection sent after the
+    /// stop shows that the stop was applied: it is refused because the
+    /// candidate is still staged. (Had the stop closed the candidate, the
+    /// further connection would have been staged and sent our OPEN.)
+    #[tokio::test]
+    async fn an_automatic_stop_outside_established_leaves_a_staged_candidate() {
+        let (handle, _existing_peer) = spawn_to_open_confirm_with(
+            Ipv4Addr::new(10, 0, 0, 2),
+            COLLISION_CANDIDATE_OPEN_TIMEOUT,
+            test_config(),
+        )
+        .await;
+        let (incoming, mut candidate_peer) = candidate_pair().await;
+        handle
+            .incoming_sender()
+            .send(SessionCommand::IncomingConnection(incoming))
+            .await
+            .unwrap();
+        expect_our_open_on_candidate(&mut candidate_peer).await;
+
+        handle
+            .stop_sender()
+            .send(SessionCommand::AutomaticStop(NotificationMessage {
+                error: NotificationError::Cease(CeaseError::OutOfResources),
+                data: vec![],
+            }))
+            .await
+            .unwrap();
+        let (further, mut further_peer) = candidate_pair().await;
+        handle
+            .incoming_sender()
+            .send(SessionCommand::IncomingConnection(further))
+            .await
+            .unwrap();
+        let refused = tokio::time::timeout(Duration::from_secs(1), further_peer.recv())
+            .await
+            .expect("timed out waiting for the further connection to close");
+        assert!(
+            refused.is_none(),
+            "the further connection must be refused while the candidate is \
+             staged, got {refused:?}"
+        );
+
+        candidate_peer.send(peer_open()).await.unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(1), candidate_peer.recv())
+            .await
+            .expect("timed out waiting for the candidate's reply")
+            .expect("the candidate was closed")
+            .expect("decode error");
+        assert_eq!(reply, BgpMessage::Keepalive, "the candidate is kept");
     }
 
     /// `SpawnedSessionHandle::stop` sends `SessionCommand::Stop` and the session
