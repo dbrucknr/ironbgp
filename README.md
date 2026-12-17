@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="ironbgp.png" alt="Alt Text" width="500">
+  <img src="ironbgp.png" alt="ironbgp logo" width="500">
 </p>
 
 ---
@@ -10,24 +10,57 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![coverage: daemon and libraries](https://codecov.io/gh/dbrucknr/ironbgp/graph/badge.svg?component=product)](https://app.codecov.io/gh/dbrucknr/ironbgp/components)
 
-A BGP implementation in Rust. Usable as a standalone daemon or embedded directly
-into an application. It is under active development; see
+ironbgp is a BGP daemon in Rust for injecting and withdrawing routes at scale,
+for example to blackhole the targets of a DDoS attack. A controller drives it
+through a gRPC API, and operators through the `ironbgp` CLI. It is under active
+development and a first pilot is pending; see
 [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md) before deploying it.
 
-**Documentation: the [ironbgp handbook](https://dbrucknr.github.io/ironbgp/)**: what ironbgp does
-(no networking background assumed), BGP for operators, how it works, developer
-and deployment guides, and the reference: commands, the gRPC API, RFC
-compliance and measured performance. Its source is [`docs/`](docs/src/index.md).
+**Documentation: the [ironbgp handbook](https://dbrucknr.github.io/ironbgp/)** ([source](docs/src/index.md)):
+what ironbgp does (no networking background assumed), BGP for operators, how it
+works, and the reference: commands, the gRPC API, RFC compliance and measured
+performance. **Deploying it?** Start with the [operator's guide](https://dbrucknr.github.io/ironbgp/operator-guide.html)
+([source](docs/src/operator-guide.md)), from an empty host to a monitored daemon.
 
-**Deploying it? Start with the [operator's guide](https://dbrucknr.github.io/ironbgp/operator-guide.html)**
-([source](docs/src/operator-guide.md)): from an empty host to a running, monitored daemon announcing
-routes to a router, and what to do when something goes wrong.
+## Why ironbgp
 
----
+- **Checked against the RFC text, clause by clause.** [RFC_AUDIT.md](RFC_AUDIT.md) logs each pass and what it found; [RFC_REQUIREMENTS.md](RFC_REQUIREMENTS.md) gives the status of every RFC, including the gaps.
+- **Fuzzed, with oracles written from the RFCs**, on every decoder that reads bytes from another system, plus [Kani](https://model-checking.github.io/kani/) proofs for small closed input spaces ([TESTING.md](TESTING.md#fuzz-testing)).
+- **Mutation-tested**: [cargo-mutants](docs/src/commands/fuzz-coverage.md#mutation-checks) shows which code changes no test catches ([#617](https://github.com/dbrucknr/ironbgp/issues/617)), and every new check comes with a [negative control](AGENTS.md#tests-that-come-with-a-change), a deliberate break its test must catch.
+- **Interoperability-tested** in Docker against GoBGP, BIRD and FRR, plus purpose-built mock peers (a fault injector, a collision peer, a Graceful Restart peer and others) ([TESTING.md](TESTING.md#end-to-end-tests)).
+- **Measured, with the method published**: on one machine over loopback, 3,000,000 IPv4 routes were originated through the API and sent as a full table to one BIRD 3.4.1 receiver, End-of-RIB included, in a median of 7.54 s (3 runs, i9-13900K, release build, 2026-12-04; [method](tools/ironbgp-stress/results/2026-12-04-capacity-ipv4-ipv6.md#method)). That is a bulk load, not a sustained change rate; [Performance](https://dbrucknr.github.io/ironbgp/performance/index.html) lists what has not been measured.
+
+## Features
+
+**Supported:** IPv4 and IPv6 unicast; route origination and withdrawal, singly
+or in batches, through the gRPC API; best-path selection and import/export
+policy; installing routes into the Linux kernel (optional); BLACKHOLE community
+(RFC 7999) with kernel null routes for authorized prefixes; Graceful Restart;
+RPKI origin validation over RTR; BGP Roles (RFC 9234); route reflection and
+confederations; TCP MD5; Prometheus metrics and health endpoints; a BMP
+monitoring station (receiver) as a library.
+
+**Not supported:** ADD-PATH, FlowSpec, L3VPN, EVPN and labelled unicast (the
+families are not negotiated), route flap dampening, route-server mode, BGPsec,
+Enhanced Route Refresh, and sending BMP from the daemon. Detail:
+[RFC compliance](https://dbrucknr.github.io/ironbgp/gen/rfc/index.html).
 
 ## Quick start
 
 **Prerequisites:** Rust ≥ 1.88 and `protoc` ≥ 3 (`brew install protobuf` / `apt install protobuf-compiler`).
+
+**See it working, with Docker and [`just`](https://github.com/casey/just).** This builds ironbgpd and GoBGP images
+([`docker-compose.yml`](tools/ironbgp-e2e/docker-compose.yml)) and peers them; the first build takes a few minutes.
+
+```bash
+just e2e-up      # build the images, start GoBGP (AS 65001) and ironbgpd (AS 65002)
+cargo run -q -p ironbgp -- --address http://127.0.0.1:51200 peer list
+cargo run -q -p ironbgp -- --address http://127.0.0.1:51200 route originate 198.51.100.1/32 --next-hop 192.0.2.254 --community 64496:666
+cargo run -q -p ironbgp -- --address http://127.0.0.1:51200 route list
+just e2e-down    # stop and remove
+```
+
+**Against a real router**, a minimal eBGP configuration:
 
 ```toml
 # config.toml — minimal eBGP peer config
@@ -62,10 +95,12 @@ cargo run -p ironbgp -- dashboard        # live ratatui TUI
 > [Securing the management API](crates/ironbgpd/README.md#securing-the-management-api).
 > See [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md) before any real deployment.
 
-More: [Starting the daemon](https://dbrucknr.github.io/ironbgp/dev/daemon.html),
-[the configuration reference](crates/ironbgpd/README.md#configuration), and
-[ironbgpd with other routers](https://dbrucknr.github.io/ironbgp/topologies/index.html), including a Docker
-Compose example with GoBGP.
+More: [Starting the daemon](https://dbrucknr.github.io/ironbgp/dev/daemon.html), [the configuration reference](crates/ironbgpd/README.md#configuration),
+and [ironbgpd with other routers](https://dbrucknr.github.io/ironbgp/topologies/index.html), including a Docker Compose example with the published image.
+
+**As libraries.** The crates are usable from Rust (none is on crates.io yet): [`ironbgp-client`](crates/ironbgp-client/README.md)
+drives the daemon's API, and [`ironbgp-bmp`](crates/ironbgp-bmp/examples/bmp_station.rs) and [`ironbgp-rpki`](crates/ironbgp-rpki/examples/validate_prefix.rs)
+have runnable examples. There is no worked example yet of embedding a BGP speaker ([`ironbgp-session`](crates/ironbgp-session/README.md)).
 
 ---
 
@@ -84,7 +119,15 @@ Compose example with GoBGP.
 | Understand the design | [ARCHITECTURE.md](ARCHITECTURE.md), [DECISIONS.md](DECISIONS.md) |
 | Contribute | [CONTRIBUTING.md](CONTRIBUTING.md), [TESTING.md](TESTING.md), [ENGINEERING_PRINCIPLES.md](ENGINEERING_PRINCIPLES.md) |
 
----
+## How this project is built
+
+This project is also how I am learning to build software with AI coding agents.
+Much of the code, tests and documentation was written by agents (Claude Code,
+with Codex reviewing pull requests), under my direction and review. The heavy
+testing discipline (the clause-by-clause RFC audit, test expectations derived
+independently from the RFCs, mutation testing, and negative controls that
+break the code to prove a test can fail) exists partly for that reason: it is
+how I check work I did not type myself.
 
 ## License
 
