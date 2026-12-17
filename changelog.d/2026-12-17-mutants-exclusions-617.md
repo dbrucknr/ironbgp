@@ -1,0 +1,23 @@
+## 2026-12-17 (cargo-mutants: exclusions for the triaged survivors; AS 0 repeated in one segment — issue #617)
+
+`.cargo/mutants.toml` now excludes every mutant the full runs on
+`ironbgp-rib` (30), `ironbgp-session` (118) and the lab judge's verdict files
+(89) triaged as one no test can or should catch, each with its reason:
+equivalent, harmless (message text, detail counts, tuning sizes), or in code no
+test build compiles (`lab_mutant.rs`, the Kani-only `update_proofs.rs`, the
+`lab-mutants` `#[cfg]` blocks, the non-Linux `restore_default`). Nothing else
+is excluded: `cargo mutants --list` over the workspace differs from the previous
+configuration by exactly those 237 mutants. With it, the crates' own tests leave
+no unexplained survivor; `ironbgp-rib`'s 15 remaining ones are caught by
+`ironbgpd`'s tests and stay listed.
+
+The verification run found one more survivor in `ironbgp-session`: with `|`
+changed to `^` in the AS 0 scan, AS 0 twice in one segment cancelled out and
+the UPDATE was accepted. RFC 7607 §2 makes AS 0 in `AS_PATH` or `AS4_PATH`
+malformed however often it appears. New tests cover AS 0 twice and four times
+in an `AS_SEQUENCE` (treat-as-withdraw), in an `AS_SET` or `AS_CONFED_SET` (AS 0
+recorded beside the set), and in `AS4_PATH` (attribute discard), with three
+times as a control; all three fail with the mutant. The existing property test
+reached the case only by chance. Test and tooling change; no behaviour changes.
+
+The mutation-checks docs give the state per crate and how to add an exclusion.
