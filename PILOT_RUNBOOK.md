@@ -70,6 +70,7 @@ current state in the linked gate or issue, not here.
 | Coordinated shutdown, PR-3 ([#233]) | Section 4 and 5 rely on it. Not covered: [#342], [#343]. Since [#344] a NOTIFICATION is no longer lost to a reset when the peer is still sending; a drain that times out is logged and counted (ADR-058), and on a `withdraw` stop exits `3` (ADR-075). A Graceful Restart router without "N" keeps our routes across a `retain` stop since [#340] (no NOTIFICATION; shown with GoBGP, not the router) | [PR-3](PRODUCTION_READINESS.md#pr-3-implement-coordinated-startup-and-graceful-shutdown) |
 | Readiness, PR-5 ([#235]) | A dead session task is detected, not recovered ([#223]) | [PR-5](PRODUCTION_READINESS.md#pr-5-supervise-required-background-tasks-and-expose-meaningful-readiness) |
 | Advertise only what is forwarded, PR-12 ([#317]) | Relevant only with `fib_install = true` (section 2) | [PR-12](PRODUCTION_READINESS.md#pr-12-do-not-advertise-what-the-host-does-not-forward) |
+| Limit on originated routes, PR-13 ([#621]) | Without it, a block list that outgrows the router's maximum-prefix or the host's memory loses every block at once. Until it lands, the operator sets the router's maximum-prefix well above the expected peak, watches `ironbgpd_bgp_originated_routes` against it, and the controller caps what it sends | [PR-13](PRODUCTION_READINESS.md#pr-13-refuse-originations-past-a-configured-limit-before-any-limit-removes-every-route), [#621] |
 | Upgrade and rollback contracts, PR-8 ([#238]) | Section 5. This runbook does not satisfy PR-8's "operator runbook" criterion: it covers a pilot rollback, not version compatibility | [PR-8](PRODUCTION_READINESS.md#pr-8-define-compatibility-upgrade-and-rollback-contracts), [#238] |
 
 **Go/no-go.** Go only when each box is ticked, and record who ticked it and when:
@@ -702,5 +703,6 @@ record; measured windows at a real router; and confirmation of each router-side 
 [#344]: https://github.com/dbrucknr/ironbgp/issues/344
 [#351]: https://github.com/dbrucknr/ironbgp/issues/351
 [#359]: https://github.com/dbrucknr/ironbgp/issues/359
+[#621]: https://github.com/dbrucknr/ironbgp/issues/621
 [PR #337]: https://github.com/dbrucknr/ironbgp/pull/337
 [PR #379]: https://github.com/dbrucknr/ironbgp/pull/379
