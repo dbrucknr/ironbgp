@@ -12,6 +12,12 @@ exclude_globs = [
     # see a mutation in it. Its harnesses carry their own `kani::cover!`
     # checks, which show their interesting cases are reachable.
     "crates/ironbgp-types/src/kani_proofs.rs",
+    # The same for `ironbgp-session`'s Kani proofs (`#[cfg(kani)] mod proofs`
+    # in `message/update.rs`).
+    "crates/ironbgp-session/src/message/update_proofs.rs",
+    # Compiled only with the `lab-mutants` feature, which no test build turns
+    # on: it builds the lab's deliberately broken daemon image.
+    "crates/ironbgp-session/src/lab_mutant.rs",
     # Test harnesses, load generators and tools: their own checks are
     # validated with hand-made negative controls, not by mutating them.
     "tools/ironbgp-e2e/**",
@@ -23,10 +29,21 @@ exclude_globs = [
     "tools/ironbgp-fuzz/**",
 ]
 
-# Equivalent mutants: each changes no result any caller can observe, so no
-# test can catch it. Keep every entry specific to one mutation, and say why
-# it is equivalent.
+# Mutants no test can or should catch: equivalent (no caller can observe the
+# change), harmless (text, detail counts, tuning), or never compiled by a test
+# build. Each entry says why. A regex is matched against the mutant's name as
+# `cargo mutants --list` prints it, `<file>:<line>:<col>: <mutation>`. Keep
+# each entry as narrow as its reason:
+# - A whole-function replacement or a match guard names its site, so it is
+#   matched without the line (`:\d+:\d+:`).
+# - An operator mutation names only the operator and the function, so it is
+#   pinned to its line and column. When code above it moves, the entry stops
+#   matching and the mutant shows up as missed again: check that the reason
+#   still holds, then update the position.
+# To check an edit, compare `cargo mutants --list` with and without
+# `--no-config`: they must differ by exactly the mutants you meant.
 exclude_re = [
+    # --- ironbgp-types ---
     # `(high as u32) << 16` sets only bits 16-31 and `low as u32` only bits
     # 0-15. For operands with no bit in common, `a | b == a ^ b`.
     'replace \| with \^ in Community::from_parts',
@@ -35,4 +52,182 @@ exclude_re = [
     # (`repeats_are_dropped_either_side_of_the_scan_limit` checks both), so
     # inverting the choice changes only how long large inputs take.
     'replace <= with > in remove_repeats',
+
+    # --- ironbgp-rib ---
+    # Diagnostics and Debug text: no caller decides anything from them.
+    'ironbgp-rib/src/adj_rib_out\.rs:\d+:\d+: replace AdjRibOut<A>::capacity -> usize with (0|1)$',
+    'ironbgp-rib/src/growing\.rs:\d+:\d+: replace <impl std::fmt::Debug for GrowingMap<K, V>>::fmt -> std::fmt::Result with Ok\(Default::default\(\)\)$',
+    'ironbgp-rib/src/oracle\.rs:\d+:\d+: replace <impl fmt::Debug for ResolutionToken>::fmt -> fmt::Result with Ok\(Default::default\(\)\)$',
+    # Fast paths: the general path gives the same answer (`None` for no
+    # candidate, the only one for one; equal pointers pass the value check).
+    'ironbgp-rib/src/best_path\.rs:\d+:\d+: delete match arm (\[\]|\[c\]) in select_best_among$',
+    'ironbgp-rib/src/route\.rs:\d+:\d+: replace match guard Arc::ptr_eq\(a, b\) with false in Route<A>::same_path_attributes$',
+    # `split`: `pattern` and `bit` have no bit in common, so `|` equals `^`;
+    # and `slot` is never a multiple of `2^(depth+1)`, so never equal to the
+    # directory's length.
+    'ironbgp-rib/src/growing\.rs:(334:30|343:33): replace \| with \^ in GrowingTable<T>::split$',
+    'ironbgp-rib/src/growing\.rs:344:20: replace < with <= in GrowingTable<T>::split$',
+    # When and how far `sweep` shrinks the table: memory and time only; the
+    # entries kept are the same.
+    'ironbgp-rib/src/intern\.rs:107:36: replace > with >= in RareAttrsInterner::sweep$',
+    'ironbgp-rib/src/intern\.rs:(107:40|108:38): replace \* with \+ in RareAttrsInterner::sweep$',
+    'ironbgp-rib/src/intern\.rs:107:40: replace \* with / in RareAttrsInterner::sweep$',
+    # Trait defaults that already return the mutated value, or whose constant
+    # makes every next hop look changed (more re-runs, same answers).
+    'ironbgp-rib/src/loc_rib\.rs:\d+:\d+: replace RibView::best_peer -> Option<PeerId> with None$',
+    'ironbgp-rib/src/oracle\.rs:\d+:\d+: replace NextHopOracle::generation -> Option<u64> with (Some\(0\)|Some\(1\))$',
+    'ironbgp-rib/src/oracle\.rs:\d+:\d+: replace NextHopOracle::resolution_token -> Option<ResolutionToken> with None$',
+    # Reached only with a test's hand-made mutant switched on.
+    'ironbgp-rib/src/loc_rib\.rs:305:85: replace == with != in LocRib<A>::insert$',
+    'ironbgp-rib/src/resolution_watch\.rs:214:31: delete ! in ResolutionWatch<A>::reresolve$',
+    # `AlwaysReachable`: one metric for every next hop never decides step (e)
+    # of RFC 4271 9.1.2.2; a different constant generation, or no token,
+    # means more re-runs with the same answers.
+    'ironbgp-rib/src/oracle\.rs:\d+:\d+: replace <impl NextHopOracle for AlwaysReachable>::igp_metric -> Option<u32> with (Some\(0\)|Some\(1\))$',
+    'ironbgp-rib/src/oracle\.rs:\d+:\d+: replace <impl NextHopOracle for AlwaysReachable>::generation -> Option<u64> with (None|Some\(1\))$',
+    'ironbgp-rib/src/oracle\.rs:\d+:\d+: replace <impl NextHopOracle for AlwaysReachable>::resolution_token -> Option<ResolutionToken> with None$',
+    # `ResolutionWatch`: each leaves a prefix marked for one more re-run, or
+    # re-reads a token it would re-read anyway; the results are the same.
+    'ironbgp-rib/src/resolution_watch\.rs:\d+:\d+: replace match guard g == before with true in ResolutionWatch<A>::read_token$',
+    'ironbgp-rib/src/resolution_watch\.rs:177:41: replace && with \|\| in ResolutionWatch<A>::evaluated$',
+    'ironbgp-rib/src/resolution_watch\.rs:(182:16|185:16): delete ! in ResolutionWatch<A>::evaluated$',
+    # `received_at` is display metadata; no selection step reads it.
+    'ironbgp-rib/src/route\.rs:\d+:\d+: replace now_unix_secs -> u32 with 1$',
+
+    # --- ironbgp-session ---
+    # Inside `#[cfg(feature = "lab-mutants")]` blocks (see `lab_mutant.rs`
+    # above), and the `#[cfg(not(target_os = "linux"))]` variant of
+    # `restore_default`, which no test runs (CI only type-checks macOS).
+    'ironbgp-session/src/transport/mod\.rs:2791:12: delete ! in Session<T>::start_idle_hold_timer$',
+    'ironbgp-session/src/transport/sink\.rs:125:57: replace - with (\+|/) in MessageSink<W>::queue$',
+    'ironbgp-session/src/transport/ttl\.rs:157:5: replace restore_default -> io::Result<\(\)> with Ok\(\(\)\)$',
+    # Only the `reserve` capacity hint changes, never the decoded result.
+    'ironbgp-session/src/framing/mod\.rs:(167:36|183:33): replace - with \+ in <impl Decoder for BgpCodec>::decode$',
+    'ironbgp-session/src/framing/mod\.rs:183:33: replace - with / in <impl Decoder for BgpCodec>::decode$',
+    # The two operands cannot differ here (`min(x, 0) == 0`).
+    'ironbgp-session/src/fsm/mod\.rs:1606:56: replace \|\| with && in Fsm::validate_open$',
+    # The operands have no bit in common, so `|` equals `^`.
+    'ironbgp-session/src/message/open\.rs:258:64: replace \| with \^ in encode_capability_value$',
+    'ironbgp-session/src/message/update\.rs:208:36: replace \| with \^$',
+    'ironbgp-session/src/message/update\.rs:1179:44: replace \| with \^ in encode_one_path_attr$',
+    # Partial flag of an unknown attribute: `encode_one_path_attr`, its only
+    # caller, already clears it for anything not optional transitive.
+    'ironbgp-session/src/message/update\.rs:1325:55: replace && with \|\| in encode_attr_value$',
+    'ironbgp-session/src/message/update\.rs:(1325:34|1325:64): replace & with (\||\^) in encode_attr_value$',
+    # A 255-octet value written with the extended length is still valid
+    # (RFC 4271 4.3).
+    'ironbgp-session/src/message/update\.rs:1178:31: replace > with >= in encode_one_path_attr$',
+    # A 255-octet capability cannot fit its parameter either; only the error
+    # variant differs.
+    'ironbgp-session/src/message/open\.rs:66:23: replace > with >= in OpenMessage::check_lengths$',
+    # An empty MP_UNREACH_NLRI reaches treat-as-withdraw only beside other
+    # routes (RFC 7606 5.2), so it is never read as End-of-RIB.
+    'ironbgp-session/src/fsm/recovery\.rs:\d+:\d+: replace match guard !mp\.prefixes\.is_empty\(\) with true in make_treat_as_withdraw$',
+    # Choose only which log line is written.
+    'ironbgp-session/src/fsm/route_refresh\.rs:42:28: replace != with == in Fsm::on_route_refresh$',
+    'ironbgp-session/src/transport/mod\.rs:1495:20: delete ! in Session<T>::handle_command$',
+    'ironbgp-session/src/transport/mod\.rs:\d+:\d+: delete match arm FsmOutput::SendMessage\(BgpMessage::Open\(_\)\) in Session<T>::try_resolve_pending_candidate$',
+    # Error-chain, Display or Debug text only (`GtsmHops::get` is read only
+    # by Display).
+    '''ironbgp-session/src/message/decode_failure\.rs:\d+:\d+: replace <impl std::error::Error for DecodeFailure>::source -> Option<&\(dyn std::error::Error \+'static\)> with None$''',
+    'ironbgp-session/src/message/size\.rs:\d+:\d+: replace <impl std::fmt::Display for EncodeError>::fmt -> std::fmt::Result with Ok\(Default::default\(\)\)$',
+    'ironbgp-session/src/transport/listener\.rs:\d+:\d+: replace <impl fmt::Debug for (ListenerKeys|BgpListener)<P>>::fmt -> fmt::Result with Ok\(Default::default\(\)\)$',
+    'ironbgp-session/src/transport/ttl\.rs:\d+:\d+: replace GtsmHops::get -> u8 with (0|1)$',
+    'ironbgp-session/src/transport/ttl\.rs:\d+:\d+: replace <impl fmt::Display for SessionTtl>::fmt -> fmt::Result with Ok\(Default::default\(\)\)$',
+    # Tuning sizes (`NOTSENT_LOWAT`, `MAX_QUEUED`, the batch size): only the
+    # batch boundaries move.
+    'ironbgp-session/src/transport/link\.rs:172:42: replace \* with /$',
+    'ironbgp-session/src/transport/listener\.rs:134:66: replace \+ with (-|\*)$',
+    'ironbgp-session/src/transport/schedule\.rs:179:63: replace \* with \+$',
+    # `take_queued`'s accept-error arms differ only in logging, or in leaving
+    # the bounded loop one turn early; the accept loop takes what is left.
+    'ironbgp-session/src/transport/listener\.rs:\d+:\d+: replace match guard e\.kind\(\) == io::ErrorKind::WouldBlock with (true|false) in BgpListener<P>::take_queued$',
+    'ironbgp-session/src/transport/listener\.rs:\d+:\d+: replace match guard matches!\( e\.kind\(\), io::ErrorKind::ConnectionAborted \| io::ErrorKind::Interrupted \) with (true|false) in BgpListener<P>::take_queued$',
+    'ironbgp-session/src/transport/listener\.rs:871:36: replace == with != in BgpListener<P>::take_queued$',
+    # `closing` is set exactly when the close flush is armed, so this
+    # fallback deadline is never used while a link is held.
+    'ironbgp-session/src/transport/mod\.rs:1243:47: replace \+ with - in Session<T>::finish$',
+    # Adds one extra turn of the select loop; same outcome.
+    'ironbgp-session/src/transport/mod\.rs:1321:41: replace && with \|\| in Session<T>::wait_for_input$',
+    # `first` is set only while the writer is idle, so the operands agree.
+    'ironbgp-session/src/transport/mod\.rs:1545:28: replace && with \|\| in Session<T>::pump_updates$',
+    # A failed first flush is seen again by the candidate's own flush, which
+    # drops it: same outcome, one turn later.
+    'ironbgp-session/src/transport/mod\.rs:2074:21: replace && with \|\| in Session<T>::stage_collision_candidate$',
+    # Reachable only if our OPEN changes between staging a candidate and
+    # adopting it, and nothing changes it at run time. If reconfiguration
+    # ever can, this guard needs a test.
+    'ironbgp-session/src/transport/mod\.rs:\d+:\d+: replace match guard o == sent with true in Session<T>::try_resolve_pending_candidate$',
+    # A stale Graceful Restart candidate: mutated, it waits instead of being
+    # refused at once; its OPEN deadline still bounds it.
+    'ironbgp-session/src/transport/mod\.rs:(2527:32|2543:35): replace match guard purpose == CollisionPurpose::Collision with true in Session<T>::candidate_decision$',
+    # Races that cannot be set up in a test: a stuck send buffer that drains
+    # in the very turn the Send Hold Timer fires, and a fresh candidate whose
+    # send buffer is already full when its Cease is queued.
+    'ironbgp-session/src/transport/mod\.rs:\d+:\d+: replace match guard !self\.abort_on_close with true in Session<T>::close_connection$',
+    'ironbgp-session/src/transport/mod\.rs:2968:51: replace && with \|\| in Session<T>::close_candidate$',
+    'ironbgp-session/src/transport/mod\.rs:2968:30: replace == with != in Session<T>::close_candidate$',
+
+    # --- ironbgp-lab judge ---
+    # Message, label and reason text only; the verdict is decided elsewhere.
+    'judge/checks\.rs:\d+:\d+: replace (show|diff_routes) -> String with (String::new\(\)|"xyzzy"\.into\(\))$',
+    'judge/checks\.rs:(304:20|307:21|310:22|313:17|316:24|322:25|335:19): replace != with == in diff_routes$',
+    'judge/checks\.rs:338:8: delete ! in diff_routes$',
+    '''judge/checks\.rs:\d+:\d+: replace kind_name -> &'static str with (""|"xyzzy")$''',
+    '''judge/wire\.rs:\d+:\d+: replace decode::<impl Visitor<'de> for Each<'_>>::expecting -> std::fmt::Result with Ok\(Default::default\(\)\)$''',
+    # Counts reported as detail only; no verdict reads them.
+    'judge/checks\.rs:384:18: replace \+= with (-=|\*=) in attrs_check$',
+    'judge/checks\.rs:(597:29|748:21|905:32|967:32|1093:30): replace \+= with \*= in judge$',
+    'judge/checks\.rs:748:21: replace \+= with -= in judge$',
+    'judge/wire\.rs:\d+:\d+: replace Capture::updates -> usize with (0|1)$',
+    'judge/wire\.rs:154:40: replace && with \|\| in Capture::updates$',
+    '''judge/wire\.rs:173:31: replace \+= with \*= in decode::<impl Visitor<'de> for Each<'_>>::visit_seq$''',
+    # How many examples a failure's reason lists.
+    'judge/checks\.rs:387:31: replace < with (==|>|<=) in attrs_check$',
+    'judge/checks\.rs:(763:35|956:54|1070:43): replace < with (==|>) in judge$',
+    'judge/checks\.rs:(763:35|956:54|961:51|972:39|1070:43|1088:40|1101:37): replace < with <= in judge$',
+    # Equality of two independently measured times (capture, ledger and
+    # harness clocks): it has probability zero and the judge's rules leave it
+    # undefined.
+    'judge/checks\.rs:(524:58|530:33|633:32|848:57|861:64|899:50): replace > with >= in judge$',
+    'judge/checks\.rs:(524:71|530:46|619:32|887:60|1064:72): replace < with <= in judge$',
+    'judge/checks\.rs:1240:35: replace < with <= in session_ends$',
+    'judge/checks\.rs:(1387:59|1487:65|1531:41): replace < with <= in gr_checks$',
+    'judge/corrected\.rs:96:57: replace < with <= in corrected_peer_checks$',
+    'judge/corrected\.rs:141:30: replace > with >= in corrected_peer_checks$',
+    'judge/recovery\.rs:78:43: replace < with <= in old_stream$',
+    'judge/recovery\.rs:(129:45|168:25): replace < with <= in host_loss_check$',
+    'judge/recovery\.rs:(261:64|438:18): replace < with <= in recovery_check$',
+    # Reached only where the verdict already fails for another reason (no
+    # complete replay before the End-of-RIB; an empty window; nothing before
+    # t = 0), so the verdict is the same.
+    'judge/checks\.rs:1484:32: replace - with (\+|/) in gr_checks$',
+    'judge/corrected\.rs:70:45: replace > with >= in corrected_peer_checks$',
+    'judge/recovery\.rs:111:20: replace > with >= in host_loss_check$',
+    # Established is the later of both sides' first KEEPALIVEs, whichever
+    # side is read first.
+    'judge/corrected\.rs:117:61: replace == with != in corrected_peer_checks$',
+    'judge/recovery\.rs:344:61: replace == with != in recovery_check$',
+    # The operands have no bit in common, so `|` equals `^`.
+    'judge/model\.rs:(148:39|466:28): replace \| with \^ in (Net::nth|community)$',
+    'judge/rib\.rs:101:26: replace \| with \^ in route$',
+    'judge/wire\.rs:1255:65: replace \| with \^ in update$',
+    # Wire decoding, equivalent: a zero-length range adds nothing; two empty
+    # slices are equal; a repeated step keeps the earlier one; a message at a
+    # replaced frame's number is always dropped; replaced frames' octets are
+    # not read again; a 23-octet input is refused either way; `19 + 2 * 2`
+    # equals `19 + 2 + 2`; both arms refuse the message.
+    'judge/wire\.rs:(310:16|325:19): replace > with >= in tcp_view$',
+    'judge/wire\.rs:444:19: replace < with <= in delivered$',
+    'judge/wire\.rs:476:17: replace > with >= in delivered$',
+    'judge/wire\.rs:577:24: replace > with >= in replace_frames$',
+    'judge/wire\.rs:615:33: replace == with != in replace_frames$',
+    'judge/wire\.rs:848:18: replace < with <= in split_update$',
+    'judge/wire\.rs:913:24: replace \+ with \* in split_update$',
+    'judge/wire\.rs:\d+:\d+: replace match guard num\(a, "bgp\.update\.path_attribute\.type_code"\) == Some\(15\) with true in end_of_rib$',
+    # A smaller room splits an UPDATE into smaller pieces: each is still at
+    # most 4,096 octets with the same routes, which is all the contract asks.
+    'judge/wire\.rs:799:22: replace \+ with \* in runs$',
+    'judge/wire\.rs:(915:57|919:58): replace - with / in split_update$',
+    'judge/wire\.rs:(927:47|927:51): replace \+ with \* in split_update$',
 ]
