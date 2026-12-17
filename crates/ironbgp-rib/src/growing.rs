@@ -753,6 +753,150 @@ mod tests {
         assert!(caught);
     }
 
+    /// A hash whose directory bits (32 to 55) are `dir` and whose other bits
+    /// vary with `k`, so a test chooses the segment an entry goes to.
+    fn hash_in_slot(dir: u32, k: u64) -> u64 {
+        let mut x = k.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        x ^= x >> 29;
+        (x & !(0xFF_FFFF << 32)) | (u64::from(dir & 0xFF_FFFF) << 32)
+    }
+
+    /// The module's invariant: a segment of local depth `d` holds only
+    /// entries whose low `d` directory bits are its pattern, and every
+    /// directory slot that ends in that pattern names it, and no other does.
+    fn assert_directory_invariant(t: &GrowingTable<(u64, u64)>) {
+        assert_eq!(t.directory.len(), 1 << t.depth);
+        for (i, s) in t.segments.iter().enumerate() {
+            let mask = (1_u32 << s.depth) - 1;
+            for (k, h) in &s.table {
+                assert_eq!(
+                    directory_bits(*h) & mask,
+                    s.pattern,
+                    "key {k} in segment {i}"
+                );
+            }
+            for (slot, named) in t.directory.iter().enumerate() {
+                let ends_in_pattern = u32::try_from(slot).unwrap() & mask == s.pattern;
+                assert_eq!(
+                    ends_in_pattern,
+                    *named as usize == i,
+                    "slot {slot:#b}, segment {i} (pattern {:#b}, depth {})",
+                    s.pattern,
+                    s.depth
+                );
+            }
+        }
+    }
+
+    /// The segment that directory slot `slot` names.
+    fn segment_at(t: &GrowingTable<(u64, u64)>, slot: usize) -> &Segment<(u64, u64)> {
+        &t.segments[t.directory[slot] as usize]
+    }
+
+    /// A segment that splits while the directory is two bits deeper than it
+    /// renames every slot that ends in its new half's pattern, and only those
+    /// (the module's invariant), so every entry is still found. With uniform
+    /// hashes, segments differ in depth by at most one until tables far
+    /// larger than a test's, so the random-key model above never splits a
+    /// segment this shallow; here the hashes are chosen to.
+    #[test]
+    fn a_split_two_levels_below_the_directory_renames_exactly_its_slots() {
+        let mut t: GrowingTable<(u64, u64)> = GrowingTable::new();
+        let mut held: Vec<(u64, u64)> = Vec::new();
+        let mut put = |t: &mut GrowingTable<(u64, u64)>, k: u64, dir: u32| {
+            let h = hash_in_slot(dir, k);
+            assert!(
+                t.insert(h, |e| e.0 == k, (k, h), |e| e.1).is_none(),
+                "key {k} new"
+            );
+            held.push((k, h));
+        };
+        // One split on bit 0: segments for patterns 0 and 1, about 500 each.
+        for k in 0..1_000 {
+            put(&mut t, k, u32::try_from(k).unwrap());
+        }
+        // Only pattern 1 grows: it splits on bit 1, then its halves on bit 2.
+        for k in 1_000..3_000 {
+            put(&mut t, k, 1 | (u32::try_from(k).unwrap() << 1));
+        }
+        assert_eq!(t.depth, 3, "the directory is three bits deep");
+        assert_eq!(
+            segment_at(&t, 0).depth,
+            1,
+            "pattern 0 is still one bit deep"
+        );
+        assert_directory_invariant(&t);
+        // Now pattern 0 fills and splits on bit 1 with the directory at 3:
+        // its new half, pattern 0b10, takes slots 0b010 and 0b110, not 0b100.
+        for k in 3_000..4_000 {
+            put(&mut t, k, u32::try_from(k).unwrap() << 1);
+        }
+        assert_eq!(segment_at(&t, 0).depth, 2, "pattern 0 split");
+        assert_directory_invariant(&t);
+        assert_eq!(t.len(), held.len());
+        for (k, h) in &held {
+            assert_eq!(t.find(*h, |e| e.0 == *k), Some(&(*k, *h)), "key {k} lost");
+        }
+        // `insert` of a key held replaces it and returns the old entry.
+        let (k, h) = held[3_500];
+        assert_eq!(t.insert(h, |e| e.0 == k, (k, h), |e| e.1), Some((k, h)));
+        assert_eq!(t.len(), held.len());
+        // `clear` leaves an empty table that works as a new one.
+        t.clear();
+        assert_eq!((t.len(), t.segments(), t.depth), (0, 1, 0));
+        assert!(
+            held.iter()
+                .all(|(k, h)| t.find(*h, |e| e.0 == *k).is_none())
+        );
+        assert!(t.insert(h, |e| e.0 == k, (k, h), |e| e.1).is_none());
+        assert_eq!(t.find(h, |e| e.0 == k), Some(&(k, h)));
+    }
+
+    /// A segment at its largest whose deleted slots have used up its room,
+    /// with no more than half of it live, is rebuilt in place (counted as a
+    /// growth in [`stats`]), not split (module documentation, "What one
+    /// operation can cost"). Splitting it would add a segment at every such
+    /// rebuild, so churn at a steady size would grow the table without bound.
+    #[test]
+    fn churn_at_a_steady_size_rebuilds_in_place_and_never_splits() {
+        let mut map: GrowingMap<u64, u64> = GrowingMap::new();
+        let full = u64::try_from(SEGMENT_ENTRIES).unwrap();
+        // One segment of `SEGMENT_BUCKETS` buckets, full: the next new key
+        // would split it.
+        for k in 0..full {
+            map.insert(k, k);
+        }
+        assert_eq!(map.table.segments(), 1);
+        assert_eq!(map.capacity(), SEGMENT_ENTRIES);
+        // Removals from a full table leave deleted slots, not free ones.
+        let live = 300_u64;
+        for k in 0..full - live {
+            map.remove(&k);
+        }
+        let (grows_before, _, splits_before, _) = stats::totals();
+        for k in full..full + 20_000 {
+            map.insert(k, k);
+            map.remove(&(k - live));
+        }
+        let (grows, _, splits, _) = stats::totals();
+        assert_eq!(map.len(), usize::try_from(live).unwrap());
+        assert!(
+            grows > grows_before,
+            "no rebuild in place: the case was not reached"
+        );
+        assert_eq!(splits, splits_before, "a mostly deleted segment was split");
+        assert_eq!(map.table.segments(), 1);
+        // `values` and `clear` see the same entries `get` does.
+        let mut values: Vec<u64> = map.values().copied().collect();
+        values.sort_unstable();
+        let first = full + 20_000 - live;
+        assert_eq!(values, (first..first + live).collect::<Vec<_>>());
+        map.clear();
+        assert!(map.is_empty());
+        assert_eq!(map.get(&first), None);
+        assert_eq!(map.values().count(), 0);
+    }
+
     /// The longest single insert while filling a table of `IRONBGP_GROWING_N`
     /// (default 3M) entries of a route's size, for this map and for
     /// `hashbrown`'s own: what one operation can cost a lock hold. A

@@ -1744,6 +1744,34 @@ mod tests {
 
     // ── best_win_count (issue #106) ──────────────────────────────────────────
 
+    /// `best_win_counts_consistent` is the oracle the win-count tests here
+    /// and the daemon's peer-stats tests rely on. Negative controls: a held
+    /// count, or a win count, out of step with the candidates is reported.
+    #[test]
+    fn the_win_count_audit_reports_either_count_out_of_step() {
+        let mut rib = LocRib::new();
+        rib.insert(peer(1), route_with_lp("10.0.0.0/8", 100), &AlwaysReachable);
+        rib.insert(peer(2), route_with_lp("10.0.0.0/8", 50), &AlwaysReachable);
+        assert!(rib.best_win_counts_consistent());
+
+        let mut held_off = rib.clone();
+        *held_off.held.get_mut(&peer(2)).unwrap() += 1;
+        assert!(
+            !held_off.best_win_counts_consistent(),
+            "a candidate count one too high"
+        );
+
+        let mut wins_off = rib.clone();
+        let key = CanonicalNlri::new(nlri("10.0.0.0/8"));
+        wins_off
+            .best
+            .set(key, &mut Candidates::default(), Some(peer(1)), None);
+        assert!(
+            !wins_off.best_win_counts_consistent(),
+            "peer 1's win dropped"
+        );
+    }
+
     #[test]
     fn test_best_win_count_empty_rib_is_zero() {
         let rib: LocRib<Ipv4Addr> = LocRib::new();

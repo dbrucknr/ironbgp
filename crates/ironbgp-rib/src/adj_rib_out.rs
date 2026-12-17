@@ -1068,6 +1068,49 @@ mod tests {
         assert!(Arc::ptr_eq(&path_of(&rib, "192.168.0.0/16"), &given));
     }
 
+    /// Routes whose attribute sets differ (here in MED) do not share a set,
+    /// so only the path sharing ("A stored route whose `AS_PATH` equals that
+    /// of the route stored before it shares that route's `Arc<AsPath>`") gives
+    /// them one path. With equal sets the set alone would.
+    #[test]
+    fn test_equal_paths_share_one_allocation_across_attribute_sets() {
+        let mut rib: AdjRibOut<Ipv4Addr> = AdjRibOut::new(ebgp_peer(), PeerType::External);
+        let on = |prefix: &str, med: u32| {
+            RouteBuilder::new(
+                nlri(prefix),
+                Origin::Igp,
+                AsPath::from_sequence(vec![Asn::new(64496)]),
+            )
+            .peer_type(PeerType::External)
+            .med(ironbgp_types::Med::new(med))
+            .build()
+        };
+        let first = on("192.0.2.0/24", 10);
+        let given = Arc::clone(&first.as_path);
+        rib.insert(first);
+        rib.insert(on("198.51.100.0/24", 20));
+
+        assert_eq!(rib.attribute_sets(), 2, "precondition: two sets");
+        assert!(Arc::ptr_eq(&path_of(&rib, "192.0.2.0/24"), &given));
+        assert!(Arc::ptr_eq(&path_of(&rib, "198.51.100.0/24"), &given));
+    }
+
+    /// `contains` is "whether a route is stored for `nlri`": not for a prefix
+    /// never inserted, nor once it is withdrawn; for any form of a stored
+    /// prefix's address (the table keys canonical prefixes).
+    #[test]
+    fn test_contains_only_what_is_stored() {
+        let mut rib: AdjRibOut<Ipv4Addr> = AdjRibOut::new(ebgp_peer(), PeerType::External);
+        assert!(!rib.contains(&nlri("192.0.2.0/24")));
+        rib.insert(route_on("192.0.2.0/24", AsPath::new()));
+        assert!(rib.contains(&nlri("192.0.2.0/24")));
+        assert!(rib.contains(&nlri("192.0.2.7/24")));
+        assert!(!rib.contains(&nlri("192.0.2.0/25")));
+        assert!(!rib.contains(&nlri("198.51.100.0/24")));
+        rib.withdraw(&nlri("192.0.2.0/24"));
+        assert!(!rib.contains(&nlri("192.0.2.0/24")));
+    }
+
     /// Sharing is by value: unequal paths are stored as they are, whatever the
     /// order of insertion, and a path is shared again after another.
     #[test]

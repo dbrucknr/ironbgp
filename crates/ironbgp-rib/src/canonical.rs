@@ -122,6 +122,23 @@ mod tests {
             prop_assert_eq!(CanonicalNlri::new(key(a, a_len).nlri()), key(a, a_len));
         }
 
+        /// The documented order, "by network address, then prefix length",
+        /// computed from the masked bits; `<` and `cmp` both give it.
+        #[test]
+        fn keys_order_by_network_then_length(
+            a in any::<u32>(), a_len in 0u8..=32,
+            b in any::<u32>(), b_len in 0u8..=32,
+        ) {
+            let key = |bits: u32, len| {
+                CanonicalNlri::new(Nlri::new(Ipv4Addr::from(bits), len).unwrap())
+            };
+            let want = (network(a.into(), a_len, 32), a_len).cmp(&(network(b.into(), b_len, 32), b_len));
+            let (x, y) = (key(a, a_len), key(b, b_len));
+            prop_assert_eq!(x.cmp(&y), want);
+            prop_assert_eq!(x.partial_cmp(&y), Some(want));
+            prop_assert_eq!(x < y, want.is_lt());
+        }
+
         #[test]
         fn key_equality_is_destination_equality_v6(
             a in any::<u128>(), noise in any::<u128>(), len in 0u8..=128,

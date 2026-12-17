@@ -148,6 +148,7 @@ mod tests {
         let b = interner.intern(with_community(1)).unwrap();
         assert!(Arc::ptr_eq(&a, &b));
         assert_eq!(interner.len(), 1);
+        assert!(!interner.is_empty());
     }
 
     #[test]
@@ -294,6 +295,57 @@ mod tests {
             "the replacement is work since the sweep"
         );
         assert!(interner.is_empty());
+    }
+
+    /// `n` distinct sets, interned and held by the returned routes, then swept,
+    /// so the interner has just kept `n` entries.
+    fn holding(interner: &mut RareAttrsInterner, n: u32) -> Vec<Option<Arc<RareAttrs>>> {
+        let held: Vec<_> = (0..n).map(|c| interner.intern(with_community(c))).collect();
+        interner.sweep();
+        assert_eq!(interner.len(), usize::try_from(n).unwrap());
+        held
+    }
+
+    /// The type's policy: "A sweep runs when fewer than 1,024 entries are
+    /// held, or once the operations since the last sweep reach the number of
+    /// entries it left." One operation since a sweep that kept 1,023 entries
+    /// is due; one since a sweep that kept 1,024 is not, and the 1,024th is.
+    #[test]
+    fn a_sweep_is_due_below_1024_entries_or_after_as_many_operations_as_kept() {
+        let mut below = RareAttrsInterner::new();
+        let held_below = holding(&mut below, 1_023);
+        below.intern(held_below[0].clone());
+        assert!(below.maybe_sweep(), "1,023 entries: any work is due");
+
+        let mut at = RareAttrsInterner::new();
+        let held_at = holding(&mut at, 1_024);
+        at.intern(held_at[0].clone());
+        assert!(!at.maybe_sweep(), "1,024 entries, 1 operation: not due");
+        for h in &held_at[1..1_023] {
+            at.intern(h.clone());
+        }
+        assert!(!at.maybe_sweep(), "1,023 operations: not due");
+        at.released(1);
+        assert!(at.maybe_sweep(), "1,024 operations: due");
+    }
+
+    /// `sweep` frees "the table space a large release leaves unused": once
+    /// 20,000 sets are released, the table no longer holds room for them.
+    #[test]
+    fn a_sweep_after_a_large_release_gives_back_the_table_space() {
+        let mut interner = RareAttrsInterner::new();
+        let held = holding(&mut interner, 20_000);
+        let before = interner.entries.capacity();
+        assert!(before >= 20_000);
+        drop(held);
+        interner.released(20_000);
+        assert!(interner.maybe_sweep());
+        assert!(interner.is_empty());
+        assert!(
+            interner.entries.capacity() < before / 4,
+            "{} of {before} slots kept for no entries",
+            interner.entries.capacity()
+        );
     }
 
     /// Churn through many more distinct sets than are ever live at once: the
