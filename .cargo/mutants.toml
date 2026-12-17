@@ -91,8 +91,6 @@ exclude_re = [
     'ironbgp-rib/src/resolution_watch\.rs:\d+:\d+: replace match guard g == before with true in ResolutionWatch<A>::read_token$',
     'ironbgp-rib/src/resolution_watch\.rs:177:41: replace && with \|\| in ResolutionWatch<A>::evaluated$',
     'ironbgp-rib/src/resolution_watch\.rs:(182:16|185:16): delete ! in ResolutionWatch<A>::evaluated$',
-    # `received_at` is display metadata; no selection step reads it.
-    'ironbgp-rib/src/route\.rs:\d+:\d+: replace now_unix_secs -> u32 with 1$',
 
     # --- ironbgp-session ---
     # Inside `#[cfg(feature = "lab-mutants")]` blocks (see `lab_mutant.rs`

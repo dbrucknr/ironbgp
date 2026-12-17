@@ -1,13 +1,13 @@
 ## 2026-12-17 (cargo-mutants: exclusions for the triaged survivors; AS 0 repeated in one segment — issue #617)
 
 `.cargo/mutants.toml` now excludes every mutant the full runs on
-`ironbgp-rib` (30), `ironbgp-session` (118) and the lab judge's verdict files
+`ironbgp-rib` (29), `ironbgp-session` (118) and the lab judge's verdict files
 (89) triaged as one no test can or should catch, each with its reason:
 equivalent, harmless (message text, detail counts, tuning sizes), or in code no
 test build compiles (`lab_mutant.rs`, the Kani-only `update_proofs.rs`, the
 `lab-mutants` `#[cfg]` blocks, the non-Linux `restore_default`). Nothing else
 is excluded: `cargo mutants --list` over the workspace differs from the previous
-configuration by exactly those 237 mutants. With it, the crates' own tests leave
+configuration by exactly those 236 mutants. With it, the crates' own tests leave
 no unexplained survivor; `ironbgp-rib`'s 15 remaining ones are caught by
 `ironbgpd`'s tests and stay listed.
 
@@ -21,3 +21,8 @@ times as a control; all three fail with the mutant. The existing property test
 reached the case only by chance. Test and tooling change; no behaviour changes.
 
 The mutation-checks docs give the state per crate and how to add an exclusion.
+
+One `ironbgp-rib` survivor first triaged as harmless is not: `now_unix_secs`
+stamps `received_at`, which best-path step 9 compares to prefer the older eBGP
+route. It is not excluded; a new test checks that a route built without a time
+of receipt carries the current Unix time.

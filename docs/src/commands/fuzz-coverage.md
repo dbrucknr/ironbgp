@@ -156,7 +156,7 @@ never ends.
 | Crate (scope) | Run | Excluded | Missed | Timeouts | Unexplained survivors |
 |---|---|---|---|---|---|
 | `ironbgp-types` | 2026-12-16 | 35 (33 Kani-only, 2 equivalent) | 0 | 0 | none |
-| `ironbgp-rib` | 2026-12-17 | 30 equivalent or harmless | 15, all caught by `ironbgpd`'s tests | 4 (3 fail crate tests before hanging; 1 a loop that stops advancing) | none |
+| `ironbgp-rib` | 2026-12-17 | 29 equivalent or harmless | 15, all caught by `ironbgpd`'s tests | 4 (3 fail crate tests before hanging; 1 a loop that stops advancing) | none |
 | `ironbgp-session` | 2026-12-17 | 118 (74 not compiled by any test build, 44 equivalent or harmless) | 0 | 20 (11 loops a mutant stops advancing; 9 where tests had already failed when the run hit its time limit) | none |
 | `ironbgp-lab` (judge verdict files `checks`, `wire`, `recovery`, `model`, `corrected`, `rib`) | 2026-12-17 | 89 equivalent or harmless | 1: `wire.rs` `tcp_view` `>` to `>=`, a stricter rule left as an owner decision, not a wrong verdict | 3 (loops a mutant stops advancing) | none |
 

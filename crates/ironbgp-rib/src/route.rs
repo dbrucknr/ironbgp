@@ -989,6 +989,33 @@ mod tests {
         assert!(Arc::ptr_eq(&route.as_path, &shared));
     }
 
+    /// A route built without a time of receipt is stamped with the wall
+    /// clock, in Unix seconds (`received_at`'s contract). Best-path step 9
+    /// prefers the older of two otherwise equal eBGP routes by this stamp, so
+    /// a constant would make every route the same age.
+    #[test]
+    fn a_route_built_now_carries_the_current_unix_time() {
+        let unix_now = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        };
+        let before = unix_now();
+        let built = RouteBuilder::new(nlri("192.0.2.0/24"), Origin::Igp, AsPath::new()).build();
+        let shared = RouteBuilder::with_shared_as_path(
+            nlri("198.51.100.0/24"),
+            Origin::Igp,
+            Arc::new(AsPath::new()),
+        )
+        .build();
+        let after = unix_now();
+        for route in [&built, &shared] {
+            let at = u64::from(route.received_at);
+            assert!(before <= at && at <= after, "{before} <= {at} <= {after}");
+        }
+    }
+
     /// Routes that share an UPDATE (RFC 4271 §9.2) differ in NLRI only:
     /// every attribute counts, the NLRI, `peer_type` (not encoded) and the
     /// bookkeeping do not. A copy of a shared allocation compares by value.
