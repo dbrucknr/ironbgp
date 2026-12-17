@@ -564,6 +564,37 @@ RFC 4271 §5.1.3 prohibits.
 
 ---
 
+### PR-13: Refuse originations past a configured limit, before any limit removes every route
+
+**Status:** Open, [#621](https://github.com/dbrucknr/ironbgp/issues/621). Added
+2026-12-16 from a read-only audit of behaviour under attack-sized load.
+
+Nothing limits the number of originated routes. The per-peer `max_prefixes_v4/v6`
+limits apply only to routes received. A table that grows with external input, as a
+block list does during a large attack, is bounded only by limits that remove
+every originated route at once:
+
+- the receiving router's maximum-prefix limit for the session, which resets the
+  session and drops every advertised route;
+- host memory, where the kernel's OOM killer ends the process (about 263 B a route
+  at one receiver, estimated from the code and the 3M-route measurements).
+
+A refusal at the management API, before anything is applied, keeps every route
+already originated: the controller learns that the block was not placed, and the
+blocks in force stay in force.
+
+**Exit criteria:**
+
+- A configured limit per address family on originated routes. A change or batch that
+  would cross it is refused whole with `RESOURCE_EXHAUSTED`, naming the limit and the
+  current count, and nothing is applied or written to the originated-route store.
+- A withdrawal is always accepted at the limit.
+- Metrics for the limit and for refusals, and a degraded readiness reason above a
+  configured fraction of the limit.
+- `ironbgpd check` warns when no limit is set; the operator guide says to set it below
+  the receiving router's maximum-prefix and within the host's memory budget.
+- Tests with negative controls (the check removed), per #621's "Done when".
+
 ## Required before a broad production recommendation
 
 These may be mitigated in a narrow deployment, but should be resolved before
