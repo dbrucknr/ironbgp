@@ -1768,9 +1768,9 @@ checksum = "d98f6fed1fde3f8c21bc40a1abb88dd75e67924f9cffc3ef95607bad8017f8e2"
 
 [[package]]
 name = "ipnetx"
-version = "0.3.1"
+version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ae80fa62df12b1ac0623f7e50136cccba1e7e90edf36f0ebee7bd6227744bcfd"
+checksum = "8e849978818dee873cd265f5fc8f92dce58c1e229b8fa7a76fa0f92093bbd880"
 
 [[package]]
 name = "ironbgp"
