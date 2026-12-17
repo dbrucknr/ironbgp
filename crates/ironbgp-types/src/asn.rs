@@ -241,6 +241,7 @@ impl From<SpeakerAsn> for Asn {
     }
 }
 
+/// Formats as the [`Asn`] it holds: `AS` and the decimal number, e.g. `AS64496`.
 impl std::fmt::Display for SpeakerAsn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.asn().fmt(f)
@@ -251,6 +252,8 @@ impl std::fmt::Display for SpeakerAsn {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReservedAsZero;
 
+/// The error text names the reserved value and the RFC: `AS 0 is reserved and
+/// cannot identify a BGP speaker (RFC 7607)`.
 impl std::fmt::Display for ReservedAsZero {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("AS 0 is reserved and cannot identify a BGP speaker (RFC 7607)")
@@ -301,6 +304,23 @@ mod tests {
                 (v, Asn::new(v), Asn::new(v))
             );
         }
+    }
+
+    #[test]
+    fn speaker_asn_displays_as_its_asn() {
+        for v in [1, 64496, 65536, u32::MAX] {
+            let s = SpeakerAsn::try_from(v).unwrap();
+            assert_eq!(s.to_string(), format!("AS{v}"));
+            assert_eq!(s.to_string(), Asn::new(v).to_string());
+        }
+    }
+
+    #[test]
+    fn reserved_as_zero_message_names_the_value_and_the_rfc() {
+        assert_eq!(
+            ReservedAsZero.to_string(),
+            "AS 0 is reserved and cannot identify a BGP speaker (RFC 7607)"
+        );
     }
 
     #[test]
