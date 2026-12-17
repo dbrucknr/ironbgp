@@ -829,14 +829,20 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
                 let ended = end.at;
                 // §4.2 again: an OPEN of the next session whose Forwarding
                 // State bit for the family is clear has the router
-                // "immediately remove all the stale routes", at once.
+                // "immediately remove all the stale routes", at once. That
+                // OPEN may itself date the end (no close captured, and it
+                // starts the next session), so it counts at `ended` too.
                 let flushed = opens
                     .iter()
                     .filter(|((_, sp), (o, g))| {
-                        *sp && *o > ended && g.as_ref().and_then(|g| g.forwarding(f)) != Some(true)
+                        *sp && *o >= ended && g.as_ref().and_then(|g| g.forwarding(f)) != Some(true)
                     })
                     .map(|(_, (o, _))| *o)
                     .reduce(f64::min);
+                // End-of-RIB is sent only once the next session is
+                // established, after its OPEN, so it is strictly later than
+                // an end that OPEN dates; one at the very instant of the end
+                // is the old session's own.
                 let eor = eors
                     .iter()
                     .find(|(at, _, ef)| *ef == f && *at > ended)
@@ -3765,6 +3771,65 @@ mod tests {
         assert_eq!(
             r["judge.latency.session_end.ipv4"].detail["by"],
             json!({"next OPEN without the Forwarding State bit": 1})
+        );
+    }
+
+    /// RFC 4724 §4.2: "if the \"Forwarding State\" bit for a specific
+    /// address family is not set in the newly received Graceful Restart
+    /// Capability ... the Receiving Speaker MUST immediately remove all the
+    /// stale routes". With no close captured, the old session's end is dated
+    /// by the next session's start, here the speaker's OPEN itself (33.5).
+    /// That OPEN removes the stale routes at that instant (README:
+    /// "or that session's OPEN if its Forwarding State bit for the family is
+    /// clear"), 2.5 s after the withdrawal at 31, not the End-of-RIB at 40.
+    #[test]
+    fn a_flushing_open_that_dates_the_end_removes_the_stale_routes() {
+        let mut g = GrFix::new();
+        g.replays[1].1 = "TimedOut".into();
+        g.open(1).afs = vec![(1, 1, false), (2, 1, false)];
+        // End-of-RIB later, at 40, so the OPEN is first.
+        for m in &mut g.c.msgs {
+            if m.stream == 1 && matches!(m.kind, Kind::EndOfRib(_)) {
+                m.t = 40.0;
+            }
+        }
+        g.c.closes.clear();
+        let r = g.run();
+        assert_eq!(failed(&r), Vec::<&str>::new(), "{r:#?}");
+        assert_eq!(
+            r["judge.latency.session_end.ipv4"].detail["by"],
+            json!({"next OPEN without the Forwarding State bit": 1}),
+            "{r:#?}"
+        );
+    }
+
+    /// The End-of-RIB that removes stale routes is the next session's
+    /// (RFC 4724 §4.2; README: "the next session's End-of-RIB"). One the old
+    /// session sent at the instant its close was captured (30.0) does not
+    /// count: the routes stay until the next session's End-of-RIB at 33.7.
+    #[test]
+    fn an_end_of_rib_at_the_instant_of_the_close_is_the_old_sessions() {
+        let mut g = GrFix::new();
+        g.c.msgs.push(Msg {
+            t: 30.0,
+            stream: 0,
+            from_speaker: true,
+            kind: Kind::EndOfRib(Family::Ipv4),
+        });
+        // In capture order, before the next session's messages.
+        g.c.msgs.sort_by(|a, b| a.t.total_cmp(&b.t));
+        let r = g.run();
+        assert_eq!(failed(&r), Vec::<&str>::new(), "{r:#?}");
+        assert_eq!(
+            r["judge.latency.session_end.ipv4"].detail["by"],
+            json!({"End-of-RIB of the next session": 1}),
+            "{r:#?}"
+        );
+        // Removed at 33.7, 2.7 s after the withdrawal at 31; not at 30.
+        assert_eq!(
+            r["judge.latency.session_end.ipv4"].detail["accepted_examples"],
+            json!(["198.18.0.2/32 (withdrawal 3): End-of-RIB of the next session 2.700 s later"]),
+            "{r:#?}"
         );
     }
 

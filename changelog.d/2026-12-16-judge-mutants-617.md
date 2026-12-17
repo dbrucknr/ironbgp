@@ -1,4 +1,4 @@
-## 2026-12-16 (ironbgp-lab judge: tests for the survivors of cargo-mutants — issue #617)
+## 2026-12-16 (ironbgp-lab judge: a flushing OPEN that dates a session's end, and tests for the survivors of cargo-mutants — issue #617)
 
 cargo-mutants on the judge's verdict files (`checks`, `wire`, `recovery`,
 `model`, `corrected`, `rib`) left 210 mutants that no test caught. Each was
@@ -17,6 +17,12 @@ a new session sends the state in force, not the history; `split_update`'s
 pieces are whole UPDATEs of at most 4,096 octets that say the same (a
 seeded property test), with exact fits and cut attribute headers; and
 February dates parse. `judge()` now uses `first_opens` instead of a second
-copy of it. One judge defect was found and reported, not changed here: a
-flushing OPEN that begins the next session is not credited when it also
-dates the old session's end (fails safe).
+copy of it. Fixed, found by this triage: when no close was captured, the old
+session's end is dated by the next session's start, and that start can be
+the speaker's OPEN itself. If that OPEN had the Forwarding State bit clear,
+the judge did not credit it with removing the stale routes, though RFC 4724
+§4.2 has them removed "immediately" then. It credited a later End-of-RIB
+instead, or nothing. The error failed safe: a false failure, or a later time
+with the wrong `by`, never a false pass. That OPEN now counts. An End-of-RIB
+must still come strictly after the end, so one the old session sent at the
+instant of its close is not credited.
