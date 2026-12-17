@@ -233,4 +233,60 @@ mod tests {
         assert!(parse_filtered("{}").unwrap().is_empty());
         assert!(parse_filtered(r#"{"receivedRoutes":{"198.18.255.7/32":{"paths":[]}}}"#).is_err());
     }
+
+    // ---- Survivors of cargo-mutants (#617). ----
+
+    /// A route is the speaker's only when FRR selected it (`bestpath.overall`)
+    /// and holds it valid: either alone is "held but not selected"
+    /// (`judge.rib.set`). `"stale": true` marks it stale (RFC 4724 §4.2),
+    /// which `judge.gr.retained` reads. A community `64496:100` is
+    /// 64496 × 65536 + 100 (RFC 1997: "the first two octets ... the AS").
+    #[test]
+    fn selection_staleness_and_communities_are_read_as_frr_prints_them() {
+        let path = |best: bool, valid: bool, stale: bool| {
+            format!(
+                r#"[{{"aspath":{{"string":"64496"}},"origin":"IGP","valid":{valid},"bestpath":{{"overall":{best}}},"stale":{stale},"community":{{"list":["64496:100"]}},"nexthops":[{{"ip":"198.51.100.2"}}],"peer":{{"peerId":"198.51.100.2"}}}}]"#
+            )
+        };
+        let text = format!(
+            r#"{{"routes":{{"198.18.0.1/32":{},"198.18.0.2/32":{},"198.18.0.3/32":{},"198.18.0.4/32":{}}}}}"#,
+            path(true, true, false),
+            path(true, false, false),
+            path(false, true, false),
+            path(true, true, true),
+        );
+        let rib = parse_rib(&text).unwrap();
+        let n = |s: &str| Net::parse(s).unwrap();
+        assert_eq!(
+            rib.routes.keys().copied().collect::<Vec<_>>(),
+            vec![n("198.18.0.1/32"), n("198.18.0.4/32")]
+        );
+        assert_eq!(rib.unselected, vec!["198.18.0.2/32", "198.18.0.3/32"]);
+        assert_eq!(rib.stale, BTreeSet::from([n("198.18.0.4/32")]));
+        assert_eq!(
+            rib.routes[&n("198.18.0.1/32")].communities,
+            BTreeSet::from([64496 * 65536 + 100])
+        );
+    }
+
+    /// `show bgp summary json`: the speaker's state and prefixes received
+    /// per family, as the runner polls them (`router_down_at`, the
+    /// host-loss detection); a family without the speaker is `None`.
+    #[test]
+    fn the_summary_gives_the_speakers_state_per_family() {
+        let text = r#"{"ipv4Unicast":{"routerId":"198.51.100.1","peers":{"198.51.100.2":{"state":"Established","pfxRcd":3},"198.51.100.9":{"state":"Idle"}}},
+                       "ipv6Unicast":{"peers":{"198.51.100.2":{"state":"Active"}}}}"#;
+        assert_eq!(
+            parse_summary(text).unwrap(),
+            Summary {
+                ipv4: Some(("Established".into(), 3)),
+                ipv6: Some(("Active".into(), 0)),
+            }
+        );
+        assert_eq!(
+            parse_summary(r#"{"ipv4Unicast":{"peers":{}}}"#).unwrap(),
+            Summary::default()
+        );
+        assert!(parse_summary("% Unknown command").is_err());
+    }
 }

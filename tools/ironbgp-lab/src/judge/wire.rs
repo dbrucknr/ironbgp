@@ -2201,4 +2201,483 @@ mod tests {
         assert_eq!(cap.hold_times.get(&(3, true)), Some(&90));
         assert_eq!(cap.hold_times.get(&(3, false)), None);
     }
+
+    // ---- Survivors of cargo-mutants (#617). ----
+
+    /// The path attributes of an UPDATE, walked here by their own framing
+    /// (RFC 4271 §4.3: flags, type, a length of one octet, or two with the
+    /// Extended Length bit 0x10), independently of `split_update`: each
+    /// attribute's type and value.
+    fn walk_attrs(mut a: &[u8]) -> Vec<(u8, Vec<u8>)> {
+        let mut out = Vec::new();
+        while !a.is_empty() {
+            let (hl, vl) = if a[0] & 0x10 != 0 {
+                (4, usize::from(u16::from_be_bytes([a[2], a[3]])))
+            } else {
+                (3, usize::from(a[2]))
+            };
+            out.push((a[1], a[hl..hl + vl].to_vec()));
+            a = &a[hl + vl..];
+        }
+        out
+    }
+
+    /// `n` encoded prefixes (RFC 4271 §4.3) of random lengths up to `max`
+    /// bits, with random octets.
+    fn random_prefixes(rng: &mut crate::judge::scenarios::Rng, n: usize, max: usize) -> Vec<u8> {
+        let mut b = Vec::new();
+        for _ in 0..n {
+            let bits = rng.below(max + 1);
+            b.push(u8::try_from(bits).unwrap());
+            for _ in 0..bits.div_ceil(8) {
+                b.push(u8::try_from(rng.below(256)).unwrap());
+            }
+        }
+        b
+    }
+
+    /// The contract of `split_update`, over random UPDATEs with every kind
+    /// of route at once, prefixes of every length, next hops of 16 and 32
+    /// octets (RFC 2545 §3), and other attributes of both length forms,
+    /// zero-length ones included: every piece is a whole UPDATE of at most
+    /// 4,096 octets that carries at least one route (an UPDATE with none is
+    /// an End-of-RIB, RFC 4724 §2); withdrawn routes, MP_UNREACH_NLRI,
+    /// MP_REACH_NLRI and NLRI pieces come in that order (RFC 4271 §9, RFC
+    /// 7606 §5.3); each MP attribute keeps its header (AFI, SAFI, and for
+    /// MP_REACH_NLRI the next hop and the reserved octet, RFC 4760 §3);
+    /// announcements keep every other attribute unchanged; and the routes
+    /// of each kind, in order, are exactly the original's. Counts are large
+    /// enough that every kind fills more than one piece.
+    #[test]
+    fn split_pieces_are_whole_updates_that_say_the_same() {
+        let mut rng = crate::judge::scenarios::Rng::new(617);
+        let mut tested = 0;
+        for _ in 0..300 {
+            let counts = [
+                rng.below(1500),
+                rng.below(1500),
+                rng.below(1200),
+                rng.below(1200),
+            ];
+            let w = random_prefixes(&mut rng, counts[0], 32);
+            let nlri = random_prefixes(&mut rng, counts[1], 32);
+            let reach_routes = random_prefixes(&mut rng, counts[2], 128);
+            let unreach_routes = random_prefixes(&mut rng, counts[3], 128);
+            let mut others = plain_attrs();
+            // An optional transitive attribute with an extended length,
+            // and ATOMIC_AGGREGATE (length 0, RFC 4271 §5.1.6) last in one
+            // form or the other.
+            let filler = vec![0xab; rng.below(300)];
+            others.extend(attr(0xff, &filler));
+            match rng.below(3) {
+                0 => others.extend_from_slice(&[0x40, 6, 0]),
+                1 => others.extend_from_slice(&[0x50, 6, 0, 0]),
+                _ => {}
+            }
+            let mut attrs = others.clone();
+            let nh_len = if rng.below(2) == 0 { 16 } else { 32 };
+            let mut reach_head = vec![0, 2, 1, u8::try_from(nh_len).unwrap()];
+            reach_head.extend((0..nh_len).map(|i| u8::try_from(i).unwrap()));
+            reach_head.push(0);
+            if !reach_routes.is_empty() {
+                let mut v = reach_head.clone();
+                v.extend_from_slice(&reach_routes);
+                attrs.extend(attr(14, &v));
+            }
+            if !unreach_routes.is_empty() {
+                let mut v = vec![0, 2, 1];
+                v.extend_from_slice(&unreach_routes);
+                attrs.extend(attr(15, &v));
+            }
+            let m = message(&w, &attrs, &nlri);
+            if m.len() <= 4096 || m.len() > 65_535 || attrs.len() > 65_535 {
+                continue;
+            }
+            tested += 1;
+            let pieces = split_update(&m).unwrap();
+            let (mut gw, mut gu, mut gr, mut gn) = (vec![], vec![], vec![], vec![]);
+            let mut last_kind = 0;
+            for p in &pieces {
+                let (pw, pa, pn) = fields(p);
+                let list = walk_attrs(&pa);
+                let kind = if !pw.is_empty() {
+                    assert!(pa.is_empty() && pn.is_empty());
+                    gw.extend(pw);
+                    1
+                } else if let [(15, v)] = list.as_slice() {
+                    assert!(pn.is_empty());
+                    assert_eq!(&v[..3], &[0, 2, 1]);
+                    assert!(v.len() > 3, "an MP_UNREACH_NLRI piece with no route");
+                    gu.extend_from_slice(&v[3..]);
+                    2
+                } else if !pn.is_empty() {
+                    assert_eq!(pa, others);
+                    gn.extend(pn);
+                    4
+                } else {
+                    assert_eq!(&pa[..others.len()], &others[..]);
+                    let mp = walk_attrs(&pa[others.len()..]);
+                    let [(14, v)] = mp.as_slice() else {
+                        panic!("a piece with no route: {mp:?}");
+                    };
+                    assert_eq!(&v[..reach_head.len()], &reach_head[..]);
+                    assert!(
+                        v.len() > reach_head.len(),
+                        "an MP_REACH_NLRI piece with no route"
+                    );
+                    gr.extend_from_slice(&v[reach_head.len()..]);
+                    3
+                };
+                assert!(kind >= last_kind, "withdrawals before announcements");
+                last_kind = kind;
+            }
+            assert_eq!((gw, gu, gr, gn), (w, unreach_routes, reach_routes, nlri));
+        }
+        assert!(tested > 100, "{tested}");
+    }
+
+    /// The attributes of an announcement leave `room` octets for NLRI in a
+    /// 4,096-octet piece (19 header + 2 + 2 lengths, the rest attributes):
+    /// ORIGIN, AS_PATH, NEXT_HOP, a community, and an optional attribute
+    /// sized to fit.
+    fn leaving(room: usize) -> Vec<u8> {
+        let mut a = plain_attrs();
+        let fill = 4096 - 23 - room - a.len() - 4;
+        a.extend(attr(0xff, &vec![0xab; fill]));
+        a
+    }
+
+    /// A /32 is 5 octets of NLRI. With exactly 5 octets of room each piece
+    /// is one route and exactly 4,096 octets; with 4 no piece can hold a
+    /// route, and the UPDATE is refused rather than split into pieces too
+    /// long, or empty.
+    #[test]
+    fn a_piece_fills_its_room_exactly_and_never_past_it() {
+        let nlri = v4(3, 0);
+        let attrs = leaving(5);
+        let pieces = split_update(&message(&[], &attrs, &nlri)).unwrap();
+        assert_eq!(pieces.len(), 3);
+        for (i, p) in pieces.iter().enumerate() {
+            assert_eq!(p.len(), 4096);
+            let (_, pa, pn) = fields(p);
+            assert_eq!(pa, attrs);
+            assert_eq!(pn, nlri[i * 5..i * 5 + 5]);
+        }
+        let e = split_update(&message(&[], &leaving(4), &nlri)).unwrap_err();
+        assert!(e.contains("a prefix larger than a message"), "{e}");
+    }
+
+    /// A zero-length attribute is a whole attribute (ATOMIC_AGGREGATE,
+    /// RFC 4271 §5.1.6, "length 0"), in either length form; an attribute
+    /// header cut short is malformed, and refused, not read past.
+    #[test]
+    fn attribute_headers_are_read_to_their_last_octet_and_no_further() {
+        let nlri = v4(1000, 0);
+        for tail in [&[0x40u8, 6, 0][..], &[0x50, 6, 0, 0]] {
+            let mut attrs = plain_attrs();
+            attrs.extend_from_slice(tail);
+            for p in split_update(&message(&[], &attrs, &nlri)).unwrap() {
+                assert_eq!(fields(&p).1, attrs);
+            }
+        }
+        for tail in [&[0x40u8][..], &[0x40, 6], &[0x50, 6, 0], &[0x40, 6, 1]] {
+            let mut attrs = plain_attrs();
+            attrs.extend_from_slice(tail);
+            let e = split_update(&message(&[], &attrs, &nlri)).unwrap_err();
+            assert!(e.contains("an attribute"), "{tail:?}: {e}");
+        }
+    }
+
+    /// RFC 8654 §4: a BGP Extended Message may exceed 4,096 octets; one of
+    /// 4,096 is an ordinary message. Both where the bytes are searched for
+    /// one, and where tshark leaves a message without a type: above 4,096
+    /// that is an oversized message to decode later, at 4,096 or below a
+    /// problem.
+    #[test]
+    fn an_oversized_message_is_one_longer_than_4096_octets() {
+        assert!(oversized_in(&bgp(4096, 2)).is_empty());
+        assert_eq!(oversized_in(&bgp(4097, 2)).len(), 1);
+        let untyped = |len: u64| {
+            let frame = serde_json::json!([{"_source": {"layers": {
+                "frame": {"frame.time_epoch": "1.0", "frame.number": "5"},
+                "ip": {"ip.src": "198.51.100.2"},
+                "tcp": {"tcp.stream": "0"},
+                "bgp": {"bgp.length": len.to_string()}
+            }}}]);
+            decode(frame.to_string().as_bytes()).unwrap()
+        };
+        let cap = untyped(4097);
+        assert_eq!((cap.oversized.len(), cap.problems.len()), (1, 0));
+        assert_eq!(cap.oversized[0].length, 4097);
+        let cap = untyped(4096);
+        assert_eq!((cap.oversized.len(), cap.problems.len()), (0, 1));
+    }
+
+    /// RFC 4271 §4.1: "Length: ... The value of the Length field MUST
+    /// always be at least 19 and no greater than 4096" (65,535 with RFC
+    /// 8654). Bytes that end in part of a header, a length under 19, or a
+    /// length past the bytes are refused, not read past.
+    #[test]
+    fn malformed_framing_is_refused() {
+        let one = |bytes: &[u8]| delivered(&[seg(1, 1, bytes)]);
+        let mut tail = bgp(19, 4);
+        tail.extend_from_slice(&[0xff; 5]);
+        let e = one(&tail).unwrap_err();
+        assert!(e.contains("no BGP message at sequence 20"), "{e}");
+        let mut short = vec![0xff; 16];
+        short.extend_from_slice(&[0, 10, 4]);
+        let e = one(&short).unwrap_err();
+        assert!(e.contains("a 10-octet message at sequence 1"), "{e}");
+        let mut long = bgp(50, 2);
+        long[17] = 100;
+        let e = one(&long).unwrap_err();
+        assert!(e.contains("a 100-octet message at sequence 1"), "{e}");
+    }
+
+    /// The octets `replace_frames` puts in place count as decoded however
+    /// the replaced frame sits among the others: a frame after it holding
+    /// another message of the same side, or none.
+    #[test]
+    fn replaced_octets_count_as_decoded_before_a_later_frame() {
+        let (a, b, c, d) = (bgp(19, 4), bgp(30, 2), bgp(23, 2), bgp(19, 4));
+        let all = [a.clone(), b, c, d].concat();
+        let framed = delivered(&[
+            seg(1, 1, &all[0..25]),
+            seg(3, 26, &all[25..72]),
+            seg(4, 73, &all[72..]),
+        ])
+        .unwrap();
+        let msg = |t: f64, kind: Kind| Msg {
+            t,
+            stream: 7,
+            from_speaker: true,
+            kind,
+        };
+        let mut cap = Capture {
+            msgs: vec![
+                msg(1.0, Kind::Keepalive),
+                msg(3.0, Kind::Other(23)),
+                msg(4.0, Kind::Keepalive),
+            ],
+            msg_frames: vec![1, 3, 4],
+            frame_bytes: BTreeMap::from([
+                ((7, true, 1), 19),
+                ((7, true, 3), 23),
+                ((7, true, 4), 19),
+            ]),
+            decoded_bytes: BTreeMap::from([((7, true), 61)]),
+            ..Capture::default()
+        };
+        let short = short_frames(&cap, 7, true, &framed);
+        assert_eq!(short, BTreeSet::from([3]));
+        let kinds = vec![vec![Kind::Other(30)], vec![Kind::Other(23)]];
+        replace_frames(&mut cap, 7, true, &framed, &short, kinds).unwrap();
+        assert_eq!(cap.msg_frames, [1, 3, 3, 4]);
+        let payload = PayloadBytes::from([((7, SPEAKER_V4.to_string()), all.len() as u64)]);
+        assert_eq!(undecoded(&cap, &payload), Vec::<String>::new());
+
+        // The last frame, of which tshark decoded nothing: its messages go
+        // after every other, and count too.
+        let all = [a, bgp(30, 2)].concat();
+        let framed = delivered(&[seg(1, 1, &all[0..19]), seg(5, 20, &all[19..])]).unwrap();
+        let mut cap = Capture {
+            msgs: vec![msg(1.0, Kind::Keepalive)],
+            msg_frames: vec![1],
+            frame_bytes: BTreeMap::from([((7, true, 1), 19)]),
+            decoded_bytes: BTreeMap::from([((7, true), 19)]),
+            ..Capture::default()
+        };
+        let short = short_frames(&cap, 7, true, &framed);
+        assert_eq!(short, BTreeSet::from([5]));
+        replace_frames(
+            &mut cap,
+            7,
+            true,
+            &framed,
+            &short,
+            vec![vec![Kind::Other(30)]],
+        )
+        .unwrap();
+        assert_eq!(cap.msg_frames, [1, 5]);
+        let payload = PayloadBytes::from([((7, SPEAKER_V4.to_string()), all.len() as u64)]);
+        assert_eq!(undecoded(&cap, &payload), Vec::<String>::new());
+    }
+
+    /// A ROUTE-REFRESH names its family by AFI (RFC 2918 §3: "AFI: Address
+    /// Family Identifier (16 bit)"; 1 IPv4, 2 IPv6): `judge.churn` allows
+    /// a re-advertisement of that family only.
+    #[test]
+    fn a_route_refresh_is_read_with_its_family() {
+        let rr = |afi: &str| {
+            let frame = serde_json::json!([{"_source": {"layers": {
+                "frame": {"frame.time_epoch": "1.0"},
+                "ip": {"ip.src": "198.51.100.1"},
+                "tcp": {"tcp.stream": "0"},
+                "bgp": {"bgp.length": "23", "bgp.type": "5", "bgp.route_refresh.afi": afi,
+                        "bgp.route_refresh.safi": "1"}
+            }}}]);
+            decode(frame.to_string().as_bytes()).unwrap().msgs[0]
+                .kind
+                .clone()
+        };
+        assert!(matches!(rr("1"), Kind::RouteRefresh(Some(Family::Ipv4))));
+        assert!(matches!(rr("2"), Kind::RouteRefresh(Some(Family::Ipv6))));
+        assert!(matches!(rr("25"), Kind::RouteRefresh(None)));
+    }
+
+    /// The captured OPENs (tshark 4.6, the sample capture): capabilities
+    /// come as a list, under one optional parameter (the speaker's) or one
+    /// parameter each (the router's). Both advertised Extended Message
+    /// (RFC 8654 §3, code 6) and Graceful Restart (RFC 4724 §3, code 64).
+    /// Without code 6 an OPEN advertises no Extended Message, whatever
+    /// else it carries.
+    #[test]
+    fn capabilities_are_found_in_lists_and_extended_message_only_by_its_code() {
+        let cap = decode(SAMPLE.as_bytes()).unwrap();
+        let opens: Vec<&Msg> = cap
+            .msgs
+            .iter()
+            .filter(|m| matches!(m.kind, Kind::Open(_)))
+            .collect();
+        assert!(opens.iter().any(|m| m.from_speaker) && opens.iter().any(|m| !m.from_speaker));
+        for m in opens {
+            assert!(cap.extended.contains(&(m.stream, m.from_speaker)), "{m:?}");
+            assert!(
+                matches!(&m.kind, Kind::Open(Some(_))),
+                "no Graceful Restart capability read: {m:?}"
+            );
+        }
+        let m: Value = serde_json::from_str(
+            r#"{"bgp.type": "1", "bgp.open.holdtime": "90", "bgp.open.opt": {"bgp.open.opt.param": {
+                "bgp.cap": [{"bgp.cap.type": "1"}, {"bgp.cap.type": "2"}, {"bgp.cap.type": "65"}]}}}"#,
+        )
+        .unwrap();
+        let mut c = Capture::default();
+        assert!(matches!(open(&m, 1, true, &mut c), Ok(Kind::Open(None))));
+        assert!(c.extended.is_empty());
+    }
+
+    /// Columns of a Graceful Restart capability or of a LARGE_COMMUNITY
+    /// that do not line up are a problem to report, not an index to read
+    /// past.
+    #[test]
+    fn columns_that_do_not_line_up_are_a_problem_not_a_panic() {
+        let gr: Value = serde_json::from_str(
+            r#"{"bgp.cap.type": "64", "bgp.cap.gr.timers_tree": {"bgp.cap.gr.timers.restart_flag": "0",
+                  "bgp.cap.gr.timers.notification_flag": "0", "bgp.cap.gr.timers.restart_time": "0"},
+                "bgp.cap.gr.afi": ["1", "2"], "bgp.cap.gr.safi": ["1", "1"], "bgp.cap.gr.flag": "0x80"}"#,
+        )
+        .unwrap();
+        assert!(gr_cap(&gr).is_err());
+        let large: Value = serde_json::from_str(
+            r#"{"bgp.type": "2", "bgp.update.path_attributes": {"bgp.update.path_attribute": [
+                {"bgp.update.path_attribute.type_code": "1", "bgp.update.path_attribute.origin": "0"},
+                {"bgp.update.path_attribute.type_code": "3", "bgp.update.path_attribute.next_hop": "198.51.100.2"},
+                {"bgp.update.path_attribute.type_code": "32", "bgp.large_communities": {
+                    "bgp.large_communities.ga": ["64496", "64496"],
+                    "bgp.large_communities.ldp1": ["1", "1"],
+                    "bgp.large_communities.ldp2": "2"}}]},
+                "bgp.update.nlri": {"198.18.0.0/24": {}}}"#,
+        )
+        .unwrap();
+        let Ok(Kind::Update { announced, .. }) = update(&large) else {
+            panic!()
+        };
+        assert!(announced[0].1.large.is_empty());
+        assert_eq!(announced[0].1.other.len(), 1);
+        assert!(announced[0].1.other[0].starts_with("large community"));
+    }
+
+    /// RFC 1997: a community is "the first two octets ... the AS" and "the
+    /// last two octets": a value that does not fit two octets is no
+    /// community of that form, and is kept visible as a difference.
+    #[test]
+    fn a_community_half_wider_than_two_octets_is_a_difference() {
+        let with = |asn: &str, value: &str| {
+            let v: Value = serde_json::from_str(&format!(
+                r#"{{"bgp.type": "2", "bgp.update.path_attributes": {{"bgp.update.path_attribute": [
+                    {{"bgp.update.path_attribute.type_code": "1", "bgp.update.path_attribute.origin": "0"}},
+                    {{"bgp.update.path_attribute.type_code": "3", "bgp.update.path_attribute.next_hop": "198.51.100.2"}},
+                    {{"bgp.update.path_attribute.type_code": "8", "bgp.update.path_attribute.communities": {{
+                        "bgp.update.path_attribute.community": {{
+                        "bgp.update.path_attribute.community_as": "{asn}",
+                        "bgp.update.path_attribute.community_value": "{value}"}}}}}}]}},
+                    "bgp.update.nlri": {{"198.18.0.0/24": {{}}}}}}"#
+            ))
+            .unwrap();
+            let Ok(Kind::Update { announced, .. }) = update(&v) else {
+                panic!()
+            };
+            let r = announced[0].1.clone();
+            (r.communities.len(), r.other.len())
+        };
+        assert_eq!(with("65535", "65535"), (1, 0));
+        assert_eq!(with("65536", "1"), (0, 1));
+        assert_eq!(with("1", "65536"), (0, 1));
+    }
+
+    /// RFC 2545 §3: the Next Hop field holds "the global IPv6 address of
+    /// the next hop, potentially followed by the link-local IPv6 address".
+    /// The route's next hop is the global one; a field with a link-local
+    /// address only has none.
+    #[test]
+    fn an_ipv6_next_hop_is_the_global_address() {
+        let hop = |hops: &[&str]| {
+            let v = serde_json::json!({"bgp.type": "2", "bgp.update.path_attributes": {"bgp.update.path_attribute": [
+                {"bgp.update.path_attribute.type_code": "1", "bgp.update.path_attribute.origin": "0"},
+                {"bgp.update.path_attribute.type_code": "14",
+                 "bgp.update.path_attribute.mp_reach_nlri.afi": "2",
+                 "bgp.update.path_attribute.mp_reach_nlri.next_hop_tree": {
+                    "bgp.update.path_attribute.mp_reach_nlri.next_hop.ipv6": hops},
+                 "bgp.update.path_attribute.mp_reach_nlri": {"2001:db8:1::/48": {}}}]}});
+            update(&v).map(|k| match k {
+                Kind::Update { announced, .. } => announced[0].1.next_hop.to_string(),
+                other => panic!("{other:?}"),
+            })
+        };
+        assert_eq!(
+            hop(&["2001:db8:100::2", "fe80::1"]).unwrap(),
+            "2001:db8:100::2"
+        );
+        assert_eq!(
+            hop(&["fe80::1", "2001:db8:100::2"]).unwrap(),
+            "2001:db8:100::2"
+        );
+        assert_eq!(
+            hop(&["febf::1", "2001:db8:100::2"]).unwrap(),
+            "2001:db8:100::2"
+        );
+        assert_eq!(hop(&["fec0::1"]).unwrap(), "fec0::1");
+        assert!(
+            hop(&["fe80::1"])
+                .unwrap_err()
+                .contains("without a next hop")
+        );
+    }
+
+    /// Civil dates to seconds since the epoch, worked independently (`date
+    /// -u -d ... +%s`): around the end of February, where the day of the
+    /// year turns on March 1, in a leap year and not; and malformed text is
+    /// an error, not a panic.
+    #[test]
+    fn dates_around_february_parse_to_their_epoch_seconds() {
+        for (text, secs) in [
+            ("2024-02-28T00:00:00Z", 1_709_078_400.0),
+            ("2024-02-29T12:00:00Z", 1_709_208_000.0),
+            ("2024-03-01T00:00:00Z", 1_709_251_200.0),
+            ("2026-02-14T00:00:00Z", 1_771_027_200.0),
+            ("2026-01-31T23:59:59Z", 1_769_903_999.0),
+            ("2026-03-01T00:00:00.5Z", 1_772_323_200.5),
+        ] {
+            assert_eq!(parse_time(text).unwrap(), secs, "{text}");
+        }
+        for bad in [
+            "2026-02T00:00:00Z",
+            "2026-02-14T00:00Z",
+            "2026-02-14-01T00:00:00Z",
+            "2026-02-14T00:00:00:00Z",
+        ] {
+            assert!(parse_time(bad).is_err(), "{bad}");
+        }
+    }
 }

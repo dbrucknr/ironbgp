@@ -653,4 +653,38 @@ mod tests {
         let line = serde_json::to_string(&entry(5, 1.0, What::Link { up: true })).unwrap();
         assert_eq!(read_ledger(&line).unwrap()[0].what, What::Link { up: true });
     }
+
+    // ---- Survivors of cargo-mutants (#617). ----
+
+    /// Every bit of an address counts, the top one of IPv6 too: a prefix
+    /// with its own bits only parses, one with a host bit set does not, and
+    /// coverage compares the prefix's bits alone.
+    #[test]
+    fn prefixes_at_the_top_of_the_address_space_parse_and_cover() {
+        for p in [
+            "8000::/1",
+            "ff00::/8",
+            "ffff:ffff::/32",
+            "128.0.0.0/1",
+            "255.255.255.255/32",
+        ] {
+            assert_eq!(n(p).to_string(), p);
+        }
+        assert!(Net::parse("ff00::1/8").is_err());
+        assert!(Net::parse("8000::/0").is_err());
+        assert!(n("ff00::/8").covers(&n("ff02::1/128")));
+        assert!(!n("ff00::/8").covers(&n("fe80::/64")));
+    }
+
+    /// `nth` refuses an index that does not fit in the prefix, rather than
+    /// carrying into the bits of the prefix itself.
+    #[test]
+    fn nth_stays_inside_its_prefix() {
+        let r = n("198.18.255.0/24");
+        assert_eq!(r.nth(32, 255).to_string(), "198.18.255.255/32");
+        assert!(std::panic::catch_unwind(|| r.nth(32, 256)).is_err());
+        let r6 = n("2001:db8:ff00::/40");
+        assert_eq!(r6.nth(48, 255).to_string(), "2001:db8:ffff::/48");
+        assert!(std::panic::catch_unwind(|| r6.nth(48, 256)).is_err());
+    }
 }
