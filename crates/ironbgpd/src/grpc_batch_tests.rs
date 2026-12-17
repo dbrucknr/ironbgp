@@ -1333,9 +1333,12 @@ async fn singles_with_store(routes: Vec<OriginateRouteRequest>, withdraw: bool) 
 
 /// The batch holds of `kind` a single change waited through for the
 /// journal, from the state lock's trace: those still held once it was in the
-/// journal's queue and granted before it held the journal. From the one
-/// order of lock events, as [`waited_for`], not from clocks, and not from the
-/// store's own count.
+/// journal's queue and granted before the journal was handed to it. From
+/// the one order of lock events, as [`waited_for`], not from clocks, and not
+/// from the store's own count. The hand-over is stamped under the journal by
+/// the holder that releases it (`Waited::granted`): a stamp taken by the
+/// waiting thread once it ran again counted state-lock holds an originate
+/// batch made without the journal after the hand-over (run 50120954549).
 fn journal_waited_for(wait: &Waited, holds: &[Hold], kind: &str) -> usize {
     let Some(queued) = wait.queued else {
         return 0;

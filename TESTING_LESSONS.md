@@ -570,3 +570,31 @@ starts through `start_free`, which retries on a collision (entry 6).
 free or absent, a port that is closed, a route that is missing, a file that
 doesn't exist? Does it confirm that property before relying on it, and does it
 fail loudly, rather than skip or pass, when the property doesn't hold?
+
+## 25. Compare stamps only within one lock's order
+
+**The rule.** A trace stamp taken by a waiting thread after it wakes is late:
+the lock was handed to it earlier, and the thread may not have run since. That
+lateness doesn't matter when the stamp is compared with events of the same
+lock, because nothing else can take that lock in the meantime. It does matter
+against any other lock's events. To compare a wait on one lock with holds of
+another, stamp the hand-over in the holder that releases the lock, while it
+still holds it.
+
+**What happened.** The #523 regression test
+(`with_a_store_a_single_change_waits_for_at_most_one_batch_hold`) counts the
+batch's state-lock holds that fall between a single change queueing for the
+store's journal and its grant of the journal. The single change stamped
+`granted` itself, after `lock.await` returned. Since ADR-088, an originate batch
+applies its state-lock holds without the journal. In one CI coverage run
+(50120954549), the journal was handed over and the single change's thread was
+preempted, while the batch made two state-lock holds. The trace counted 2, and
+the daemon's own counter correctly said 0. Under starvation, with slow chunk
+writes, this happened in 33 of 60 runs. `Journal`'s test-only `Drop` now stamps
+the hand-over under the journal, and the same A/B passed 60 of 60.
+`Mutant::BatchHoldsJournal` still fails the check.
+
+**Check.**
+- Does the test compare a stamp from one lock or queue with events of another?
+- Is each stamp taken where the event happens, under the lock, rather than
+  when a woken thread next runs?

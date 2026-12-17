@@ -1117,6 +1117,13 @@ pub(crate) struct OriginatedStore {
     /// waited, in the order granted.
     #[cfg(test)]
     pub(crate) single_waits: Arc<std::sync::Mutex<Vec<Waited>>>,
+    /// Test only: the trace's sequence number taken by the last
+    /// [`Journal`] just before it let the journal go, while still holding
+    /// it. A single change that queued reads it once it holds the journal:
+    /// it marks when the journal was handed to it, not when its thread next
+    /// ran.
+    #[cfg(test)]
+    handed_over: Arc<AtomicU64>,
 }
 
 /// What a single change waited for the journal.
@@ -1134,9 +1141,13 @@ pub(crate) struct Waited {
     pub(crate) time: Duration,
     /// Test only: the change's place in the traced locks' one order of
     /// events (`lock_timing::trace::sequence`) once it was in the journal's
-    /// queue (`None` if it got the journal at once), and once it held it. A
-    /// test counts the batch holds between them from the state lock's trace,
-    /// without relying on [`batch_holds`](Self::batch_holds).
+    /// queue (`None` if it got the journal at once), and once it held it.
+    /// For a queued change, `granted` is the hand-over, stamped by the
+    /// holder that released the journal while it still held it: a stamp
+    /// taken by this change's thread when it next ran could fall after
+    /// state-lock holds that were not under the journal. A test counts the
+    /// batch holds between them from the state lock's trace, without relying
+    /// on [`batch_holds`](Self::batch_holds).
     #[cfg(test)]
     pub(crate) queued: Option<u64>,
     #[cfg(test)]
@@ -1268,6 +1279,8 @@ impl OriginatedStore {
                 batches: Arc::default(),
                 #[cfg(test)]
                 single_waits: Arc::default(),
+                #[cfg(test)]
+                handed_over: Arc::default(),
             })
         });
         (store, opened)
@@ -1326,8 +1339,16 @@ impl OriginatedStore {
             time: asked.elapsed(),
             #[cfg(test)]
             queued: queued_at,
+            // Queued: when the journal was handed over, stamped under it by
+            // the holder that let it go. A stamp taken here, once this
+            // thread runs again, would also count state-lock holds a batch
+            // made after the hand-over without the journal (ADR-088).
             #[cfg(test)]
-            granted: crate::lock_timing::trace::sequence(),
+            granted: if queued_at.is_some() {
+                self.handed_over.load(Ordering::SeqCst)
+            } else {
+                crate::lock_timing::trace::sequence()
+            },
         };
         #[cfg(test)]
         self.single_waits
@@ -1542,6 +1563,17 @@ impl OriginatedStore {
         batches.retain(|b| b.strong_count() > 0);
         batches.push(Arc::downgrade(&turns));
         BatchTurns(turns)
+    }
+}
+
+/// Test only: stamps the hand-over (`OriginatedStore::handed_over`) while
+/// the journal is still held; the guard is released after this.
+#[cfg(test)]
+impl Drop for Journal<'_> {
+    fn drop(&mut self) {
+        self.store
+            .handed_over
+            .store(crate::lock_timing::trace::sequence(), Ordering::SeqCst);
     }
 }
 
