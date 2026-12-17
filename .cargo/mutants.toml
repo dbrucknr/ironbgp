@@ -137,11 +137,6 @@ exclude_re = [
     'ironbgp-session/src/transport/link\.rs:172:42: replace \* with /$',
     'ironbgp-session/src/transport/listener\.rs:134:66: replace \+ with (-|\*)$',
     'ironbgp-session/src/transport/schedule\.rs:179:63: replace \* with \+$',
-    # `take_queued`'s accept-error arms differ only in logging, or in leaving
-    # the bounded loop one turn early; the accept loop takes what is left.
-    'ironbgp-session/src/transport/listener\.rs:\d+:\d+: replace match guard e\.kind\(\) == io::ErrorKind::WouldBlock with (true|false) in BgpListener<P>::take_queued$',
-    'ironbgp-session/src/transport/listener\.rs:\d+:\d+: replace match guard matches!\( e\.kind\(\), io::ErrorKind::ConnectionAborted \| io::ErrorKind::Interrupted \) with (true|false) in BgpListener<P>::take_queued$',
-    'ironbgp-session/src/transport/listener\.rs:871:36: replace == with != in BgpListener<P>::take_queued$',
     # `closing` is set exactly when the close flush is armed, so this
     # fallback deadline is never used while a link is held.
     'ironbgp-session/src/transport/mod\.rs:1243:47: replace \+ with - in Session<T>::finish$',

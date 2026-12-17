@@ -868,16 +868,14 @@ impl<P: TcpMd5Port> BgpListener<P> {
                             "dropping inbound BGP connection"),
                     }
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::ConnectionAborted | io::ErrorKind::Interrupted
-                    ) => {}
-                Err(e) => {
-                    tracing::warn!(error = %e, "BGP listener accept error before replacing the socket");
-                    return;
-                }
+                Err(e) => match QueuedAccept::after_error(e.kind()) {
+                    QueuedAccept::Drained => return,
+                    QueuedAccept::Retry => {}
+                    QueuedAccept::Failed => {
+                        tracing::warn!(error = %e, "BGP listener accept error before replacing the socket");
+                        return;
+                    }
+                },
             }
         }
     }
@@ -905,6 +903,31 @@ impl<P: TcpMd5Port> BgpListener<P> {
                 tracing::warn!(peer = %addr, "rejecting inbound BGP connection: {why}");
                 None
             }
+        }
+    }
+}
+
+/// What [`BgpListener::take_queued`] does after `accept` on the socket being
+/// replaced fails. The old socket's queue is discarded as soon as the drain
+/// ends, so only an empty queue or a hard error may end it: a transient error
+/// (accept(2): `ECONNABORTED`, a connection reset while queued; `EINTR`)
+/// must move on to the next queued connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueuedAccept {
+    /// The queue is empty.
+    Drained,
+    /// This connection is gone; the rest of the queue is still there.
+    Retry,
+    /// The socket failed; stop and log it.
+    Failed,
+}
+
+impl QueuedAccept {
+    fn after_error(kind: io::ErrorKind) -> Self {
+        match kind {
+            io::ErrorKind::WouldBlock => Self::Drained,
+            io::ErrorKind::ConnectionAborted | io::ErrorKind::Interrupted => Self::Retry,
+            _ => Self::Failed,
         }
     }
 }
