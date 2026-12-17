@@ -2,12 +2,12 @@
 
 `.cargo/mutants.toml` now excludes every mutant the full runs on
 `ironbgp-rib` (29), `ironbgp-session` (118) and the lab judge's verdict files
-(89) triaged as one no test can or should catch, each with its reason:
+(88) triaged as one no test can or should catch, each with its reason:
 equivalent, harmless (message text, detail counts, tuning sizes), or in code no
 test build compiles (`lab_mutant.rs`, the Kani-only `update_proofs.rs`, the
 `lab-mutants` `#[cfg]` blocks, the non-Linux `restore_default`). Nothing else
 is excluded: `cargo mutants --list` over the workspace differs from the previous
-configuration by exactly those 236 mutants. With it, the crates' own tests leave
+configuration by exactly those 235 mutants. With it, the crates' own tests leave
 no unexplained survivor; `ironbgp-rib`'s 15 remaining ones are caught by
 `ironbgpd`'s tests and stay listed.
 
@@ -26,3 +26,9 @@ One `ironbgp-rib` survivor first triaged as harmless is not: `now_unix_secs`
 stamps `received_at`, which best-path step 9 compares to prefer the older eBGP
 route. It is not excluded; a new test checks that a route built without a time
 of receipt carries the current Unix time.
+
+The same holds for one judge survivor: `runs`, which groups prefixes for
+`split_update`, with `+` changed to `*` lets a one-octet prefix (0.0.0.0/0) and
+a two-octet one share a piece that has room for two octets, so the piece is
+4,097 octets (RFC 4271 §4.1 caps a message at 4,096). It is not excluded; a
+new test splits exactly that case and checks each piece's length.

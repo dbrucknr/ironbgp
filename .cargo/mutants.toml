@@ -225,7 +225,6 @@ exclude_re = [
     'judge/wire\.rs:\d+:\d+: replace match guard num\(a, "bgp\.update\.path_attribute\.type_code"\) == Some\(15\) with true in end_of_rib$',
     # A smaller room splits an UPDATE into smaller pieces: each is still at
     # most 4,096 octets with the same routes, which is all the contract asks.
-    'judge/wire\.rs:799:22: replace \+ with \* in runs$',
     'judge/wire\.rs:(915:57|919:58): replace - with / in split_update$',
     'judge/wire\.rs:(927:47|927:51): replace \+ with \* in split_update$',
 ]

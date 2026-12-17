@@ -2367,6 +2367,23 @@ mod tests {
         assert!(e.contains("a prefix larger than a message"), "{e}");
     }
 
+    /// The shortest prefixes at the boundary. RFC 4271 §4.3 encodes
+    /// 0.0.0.0/0 as one octet (`[0]`) and 192.0.0.0/8 as two (`[8, 192]`);
+    /// §4.1 caps a message at 4,096 octets. With 2 octets of room the two
+    /// prefixes (3 octets) cannot share a piece: each goes alone, and neither
+    /// piece passes 4,096 octets.
+    #[test]
+    fn a_one_octet_prefix_and_its_neighbour_never_overfill_a_piece() {
+        let nlri = [0u8, 8, 192];
+        let attrs = leaving(2);
+        let pieces = split_update(&message(&[], &attrs, &nlri)).unwrap();
+        let got: Vec<(usize, Vec<u8>)> = pieces
+            .iter()
+            .map(|p| (p.len(), fields(p).2.to_vec()))
+            .collect();
+        assert_eq!(got, vec![(4095, vec![0]), (4096, vec![8, 192])]);
+    }
+
     /// A zero-length attribute is a whole attribute (ATOMIC_AGGREGATE,
     /// RFC 4271 §5.1.6, "length 0"), in either length form; an attribute
     /// header cut short is malformed, and refused, not read past.
