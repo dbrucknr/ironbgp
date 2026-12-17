@@ -2386,6 +2386,94 @@ mod tests {
         )));
     }
 
+    /// `UpdateSender`: "Compares equal to another sender of the same queue",
+    /// and so unequal to a sender of any other queue, whatever it holds.
+    #[test]
+    fn update_senders_are_equal_only_for_the_same_queue() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let (other, _other_rx) = tokio::sync::mpsc::channel(1);
+        let sender = UpdateSender(tx);
+        assert_eq!(sender, sender.clone());
+        assert_eq!(sender, UpdateSender(sender.0.clone()));
+        assert_ne!(sender, UpdateSender(other));
+    }
+
+    /// The `StartHoldTimer` value in `out`, if any.
+    fn started_hold_timer(out: &[FsmOutput]) -> Option<Duration> {
+        out.iter().find_map(|o| match o {
+            FsmOutput::StartHoldTimer(d) => Some(*d),
+            _ => None,
+        })
+    }
+
+    /// RFC 4271 §8.2.2, `OpenConfirm`: "If the local system receives a
+    /// KEEPALIVE message (`KeepAliveMsg` (Event 26)), the local system:
+    /// restarts the `HoldTimer` and changes its state to Established" (list
+    /// markers removed).
+    /// The value is the negotiated one (§4.2: "the smaller of its configured
+    /// Hold Time and the Hold Time received in the OPEN message"). With a
+    /// negotiated Hold Time of zero, "the `HoldTimer` and `KeepaliveTimer` are
+    /// not started" (§8.2.2, `OpenSent`, Event 19), so neither is any later.
+    #[test]
+    fn the_keepalive_that_establishes_restarts_the_hold_timer_unless_it_is_zero() {
+        for (ours, theirs, want) in [(90, 30, Some(30)), (90, 0, None), (0, 90, None)] {
+            let mut fsm = Fsm::new(FsmConfig {
+                hold_time: ours,
+                ..default_config()
+            });
+            fsm.process(FsmInput::ManualStart);
+            fsm.process(FsmInput::TcpConnected);
+            fsm.process(FsmInput::MessageReceived(peer_open(65002, theirs)));
+            let out = fsm.process(FsmInput::MessageReceived(BgpMessage::Keepalive));
+            assert_eq!(fsm.state(), State::Established, "{ours}/{theirs}");
+            assert_eq!(
+                started_hold_timer(&out),
+                want.map(Duration::from_secs),
+                "ours {ours}, theirs {theirs}: {out:?}"
+            );
+            if want.is_none() {
+                assert!(
+                    !has_output(&out, |o| matches!(o, FsmOutput::StartKeepaliveTimer(_))),
+                    "ours {ours}, theirs {theirs}: {out:?}"
+                );
+            }
+        }
+    }
+
+    /// RFC 4271 §8.2.2, Established, Event 11: the local system "sends a
+    /// KEEPALIVE message, and restarts its `KeepaliveTimer`, unless the
+    /// negotiated `HoldTime` value is zero"; §4.4: "If the negotiated Hold
+    /// Time interval is zero, then periodic KEEPALIVE messages MUST NOT be
+    /// sent." With a zero Hold Time the `KeepaliveTimer` never started
+    /// (§8.2.2, `OpenSent`, Event 19), so an expiry here is driven directly:
+    /// whatever happens, the timer is not started again, in `OpenConfirm` or
+    /// in Established.
+    #[test]
+    fn a_zero_hold_time_never_restarts_the_keepalive_timer() {
+        let mut fsm = Fsm::new(FsmConfig {
+            hold_time: 0,
+            ..default_config()
+        });
+        fsm.process(FsmInput::ManualStart);
+        fsm.process(FsmInput::TcpConnected);
+        fsm.process(FsmInput::MessageReceived(peer_open(65002, 0)));
+        assert_eq!(fsm.state(), State::OpenConfirm);
+        let out = fsm.process(FsmInput::KeepaliveTimerExpired);
+        assert!(
+            !has_output(&out, |o| matches!(o, FsmOutput::StartKeepaliveTimer(_))),
+            "OpenConfirm: {out:?}"
+        );
+
+        fsm.process(FsmInput::MessageReceived(BgpMessage::Keepalive));
+        assert_eq!(fsm.state(), State::Established);
+        let out = fsm.process(FsmInput::KeepaliveTimerExpired);
+        assert_eq!(fsm.state(), State::Established);
+        assert!(
+            !has_output(&out, |o| matches!(o, FsmOutput::StartKeepaliveTimer(_))),
+            "Established: {out:?}"
+        );
+    }
+
     #[test]
     fn test_keepalive_interval_is_third_of_hold_time() {
         let mut fsm = Fsm::new(default_config());

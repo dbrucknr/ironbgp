@@ -334,6 +334,81 @@ async fn established_attribute_discard_announces_route_and_session_stays_up() {
     ));
 }
 
+/// RFC 7606 §7.5: "if the LOCAL_PREF attribute is received from an external
+/// neighbor, it SHALL be discarded using the approach of 'attribute
+/// discard'; or if received from an internal neighbor, it SHALL be
+/// considered malformed if its length is not equal to 4. If malformed, the
+/// UPDATE message SHALL be handled using the approach of
+/// 'treat-as-withdraw'." Over a real connection, so the neighbor type has to
+/// reach the socket's decoder: from the external peer of `config` (AS 65002)
+/// a LOCAL_PREF of length 3 is discarded and the route announced; from an
+/// internal peer (AS 65001 both sides) the route is withdrawn.
+#[tokio::test]
+async fn established_malformed_local_pref_is_judged_by_the_neighbor_type() {
+    // LOCAL_PREF: well-known (0x40), type 5, length 3 (§7.5: not 4).
+    const LOCAL_PREF_BAD_LEN: [u8; 6] = [0x40, 0x05, 0x03, 0x00, 0x00, 0x64];
+    for internal in [false, true] {
+        let peer_as: u16 = if internal { 65001 } else { 65002 };
+        let mut attrs = ORIGIN_IGP.to_vec();
+        // An AS_PATH of the peer's own AS toward an external neighbor; an
+        // empty one from an internal neighbor (RFC 4271 §5.1.2).
+        if internal {
+            attrs.extend_from_slice(&[0x40, 0x02, 0x00]);
+        } else {
+            attrs.extend_from_slice(&AS_PATH);
+        }
+        attrs.extend_from_slice(&NEXT_HOP);
+        attrs.extend_from_slice(&LOCAL_PREF_BAD_LEN);
+        let mut body = vec![0, 0];
+        body.extend_from_slice(&u16::try_from(attrs.len()).unwrap().to_be_bytes());
+        body.extend_from_slice(&attrs);
+        body.extend_from_slice(&NLRI);
+
+        let (listener, addr) = bind().await;
+        let mut handle = spawn(SessionConfig {
+            peer_as: Some(u32::from(peer_as)),
+            ..config(addr, 90, Duration::from_secs(120))
+        });
+        handle.start().await;
+        let mut peer = accept_to_open_sent(&listener).await;
+        let open = BgpMessage::Open(OpenMessage {
+            version: 4,
+            my_as: peer_as,
+            hold_time: 90,
+            bgp_id: Ipv4Addr::new(10, 0, 0, 2),
+            capabilities: vec![Capability::FourByteAsn(u32::from(peer_as))],
+        });
+        peer.write_all(&open.encode()).await.unwrap();
+        let ka = read_frame(&mut peer).await.expect("session KEEPALIVE");
+        assert_eq!(ka[18], 4, "OpenConfirm entry must send KEEPALIVE");
+        peer.write_all(&BgpMessage::Keepalive.encode())
+            .await
+            .unwrap();
+        expect_established(&mut handle).await;
+
+        peer.write_all(&frame_of(2, &body)).await.unwrap();
+        let Some(SessionEvent::RouteUpdate(u)) =
+            next_event(&mut handle, Duration::from_secs(5)).await
+        else {
+            panic!("internal {internal}: expected a RouteUpdate");
+        };
+        if internal {
+            assert!(u.announced.is_empty(), "internal: {u:?}");
+            assert_eq!(u.withdrawn, vec![nlri()], "internal: treat-as-withdraw");
+        } else {
+            assert_eq!(u.announced, vec![nlri()], "external: attribute discard");
+            assert!(u.withdrawn.is_empty(), "external: {u:?}");
+            assert!(
+                !u.attributes
+                    .iter()
+                    .any(|a| matches!(a, PathAttribute::LocalPref(_))),
+                "external: the LOCAL_PREF is discarded: {:?}",
+                u.attributes
+            );
+        }
+    }
+}
+
 /// RFC 7606 §2 treat-as-withdraw: the NLRI are withdrawn, the session stays
 /// up (RFC 4271 §8.2.2 Established Event 27).
 #[tokio::test]

@@ -399,6 +399,32 @@ async fn route_refresh_write_failure_ends_the_session_uncleanly() {
     );
 }
 
+/// The same for a message the FSM itself sends: the KEEPALIVE of RFC 4271
+/// §8.2.2 Established, Event 11 ("sends a KEEPALIVE message"). Its write
+/// fails, so the connection has failed (Event 18: "changes its state to
+/// Idle"), and the session ends there, uncleanly, at the `KeepaliveTimer`.
+/// Not later by its `HoldTimer`, which would report a Hold Timer Expired
+/// NOTIFICATION that never went out. Virtual time: the `KeepaliveTimer` (30 s)
+/// is due well before the `HoldTimer` (90 s), and nothing else runs.
+#[tokio::test(start_paused = true)]
+async fn keepalive_write_failure_ends_the_session_uncleanly() {
+    let (mock, mut peer) = MockTransport::pair();
+    let mut handle = spawn_with(test_config(), mock);
+    drive_to_established(&mut handle, &mut peer).await;
+
+    peer.fail_send.store(true, Ordering::SeqCst);
+    let start = tokio::time::Instant::now();
+    assert_eq!(
+        expect_terminated(&mut handle, Duration::from_secs(300)).await,
+        TerminationReason::Unclean
+    );
+    assert!(
+        start.elapsed() <= Duration::from_secs(30),
+        "ended at {:?}, after the KeepaliveTimer",
+        start.elapsed()
+    );
+}
+
 /// A [`MockTransport`] whose writes fail once `fail_flush` is set, after the
 /// message was accepted into the buffer: the socket write itself fails.
 struct FlushFails(MockTransport, Arc<AtomicBool>);

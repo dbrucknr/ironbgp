@@ -342,6 +342,50 @@ async fn late_dial_wins_the_collision_against_a_lower_id_peer() {
     stop_and_expect_cease_on(&mut handle, &mut late).await;
 }
 
+/// A late dial while another connection is already staged as a candidate.
+/// The session tracks one candidate at a time ("a candidate already staged
+/// (only one at a time, as for inbound ones)"), so the dial is closed at
+/// once, before any OPEN of ours. The staged candidate already had our OPEN,
+/// so it may not be dropped silently in its place: it stays staged until
+/// its own OPEN, and is then answered with a NOTIFICATION, Cease (§6.8, RFC
+/// 4486 §4). Both it and the session's connection were opened by the peer,
+/// so they are not a §6.8 pair and the candidate is refused, subcode
+/// Connection Rejected.
+#[tokio::test]
+async fn late_dial_while_a_candidate_is_staged_is_closed_and_the_candidate_answered() {
+    let (handle, dial, mut inbound) =
+        adopt_inbound_while_dialling(super::COLLISION_CANDIDATE_OPEN_TIMEOUT).await;
+    inbound.send(open(HIGHER_PEER_ID)).await.unwrap();
+    let ka = recv(&mut inbound).await;
+    assert!(
+        matches!(ka, Some(BgpMessage::Keepalive)),
+        "OpenConfirm, got {ka:?}"
+    );
+
+    let (incoming, mut staged) = pair().await;
+    handle
+        .incoming_sender()
+        .send(SessionCommand::IncomingConnection(incoming))
+        .await
+        .unwrap();
+    expect_our_open(&mut staged).await;
+
+    let (outbound, mut late) = pair().await;
+    dial.send(Ok(outbound)).unwrap();
+    let first = recv(&mut late).await;
+    assert!(
+        first.is_none(),
+        "the late dial must be closed unused while a candidate is staged, got {first:?}"
+    );
+
+    staged.send(open(HIGHER_PEER_ID)).await.unwrap();
+    expect_closed_with(
+        &mut staged,
+        NotificationError::Cease(CeaseError::ConnectionRejected),
+    )
+    .await;
+}
+
 /// The dial fails after the inbound connection was adopted. That is not a
 /// `TcpConnectionFails` (Event 18) of the session's connection: the session
 /// stays in `OpenSent` on the inbound connection — not Active or Idle — and

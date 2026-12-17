@@ -175,3 +175,33 @@ async fn drain<T: BgpTransport>(
         .increment(1);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The contract of [`CloseDrains::expired_since_hold`]: drains that ran
+    /// out "since [`CloseDrains::hold_until`] was last called (since these
+    /// were made, if it never was)". The daemon's stop counts unconfirmed
+    /// peers by it (ADR-075), so expiries before the hold must not count
+    /// and expiries after it must. Expiries are counted directly here; the
+    /// drains that cause them are driven in `tests/close_drain_no_reset.rs`.
+    #[test]
+    fn expiries_are_counted_from_the_last_hold() {
+        let drains = CloseDrains::new();
+        assert_eq!(drains.expired_since_hold(), 0);
+        drains.expired.fetch_add(2, Ordering::SeqCst);
+        assert_eq!(drains.expired_since_hold(), 2, "no hold yet: since made");
+
+        let until = Instant::now();
+        drains.hold_until(until);
+        assert_eq!(*drains.hold.borrow(), Some(until), "the hold is set");
+        assert_eq!(drains.expired_since_hold(), 0, "earlier expiries excluded");
+        drains.expired.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(drains.expired_since_hold(), 1);
+        assert_eq!(drains.expired(), 3, "the total still counts every one");
+
+        drains.hold_until(until);
+        assert_eq!(drains.expired_since_hold(), 0, "a later hold restarts it");
+    }
+}

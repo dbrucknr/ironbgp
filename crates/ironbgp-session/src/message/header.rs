@@ -168,6 +168,37 @@ mod tests {
         assert!(decode_header(&mut cur, MAX_LEN_EXTENDED).is_ok());
     }
 
+    /// RFC 8654 §4: "The BGP Extended Message Capability applies to all
+    /// messages except for OPEN and KEEPALIVE messages." Those two keep RFC
+    /// 4271 §4.1's limit, "no greater than 4096", on a session that
+    /// negotiated the capability: 4096 octets passes the header check, 4097
+    /// and above do not. The other types take the extended limit.
+    #[test]
+    fn test_open_and_keepalive_keep_4096_under_extended_message() {
+        for (msg_type, name) in [(1, "OPEN"), (4, "KEEPALIVE")] {
+            let bytes = valid_header(msg_type, 4096);
+            assert!(
+                decode_header(&mut Cursor::new(&bytes), MAX_LEN_EXTENDED).is_ok(),
+                "{name} of 4096 octets"
+            );
+            for length in [4097, 4098, 65_535] {
+                let bytes = valid_header(msg_type, length);
+                assert_eq!(
+                    decode_header(&mut Cursor::new(&bytes), MAX_LEN_EXTENDED),
+                    Err(CodecError::InvalidLength(length)),
+                    "{name} of {length} octets"
+                );
+            }
+        }
+        for msg_type in [2, 3, 5] {
+            let bytes = valid_header(msg_type, 65_535);
+            assert!(
+                decode_header(&mut Cursor::new(&bytes), MAX_LEN_EXTENDED).is_ok(),
+                "type {msg_type} of 65535 octets"
+            );
+        }
+    }
+
     #[test]
     fn test_decode_header_unknown_type() {
         let bytes = valid_header(99, 19);
