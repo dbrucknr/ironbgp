@@ -878,6 +878,36 @@ mod tests {
         s.parse().unwrap()
     }
 
+    /// The type's doc examples, as unit tests (nextest does not run
+    /// doctests): only a retained route is stale (RFC 4724 §4.2), and an
+    /// identifier is known when either source gives one (RFC 4456 §9).
+    #[test]
+    fn staleness_and_router_id_answer_as_documented() {
+        assert!(Staleness::GrStale.is_stale());
+        assert!(!Staleness::Fresh.is_stale());
+        let id = Some(Ipv4Addr::new(192, 0, 2, 1));
+        assert!(EffectiveRouterId::for_route(id, None).is_known());
+        assert!(EffectiveRouterId::for_route(None, id).is_known());
+        assert!(!EffectiveRouterId::for_route(None, None).is_known());
+    }
+
+    /// `next_hop_required` is set only by the builder's call.
+    #[test]
+    fn next_hop_required_only_when_the_builder_requires_it() {
+        let plain = || RouteBuilder::new(nlri("192.0.2.0/24"), Origin::Igp, AsPath::new());
+        assert!(!plain().build().next_hop_required());
+        assert!(plain().next_hop_required().build().next_hop_required());
+    }
+
+    /// Routes built with an empty `AS_PATH` (locally originated ones) share
+    /// one allocation of it rather than one each.
+    #[test]
+    fn empty_paths_share_one_allocation() {
+        let a = RouteBuilder::new(nlri("192.0.2.0/24"), Origin::Igp, AsPath::new()).build();
+        let b = RouteBuilder::new(nlri("198.51.100.0/24"), Origin::Igp, AsPath::new()).build();
+        assert!(Arc::ptr_eq(&a.as_path, &b.as_path));
+    }
+
     #[test]
     fn test_route_builder_minimal() {
         let route = RouteBuilder::new(nlri("10.0.0.0/8"), Origin::Igp, AsPath::new()).build();
@@ -1461,5 +1491,15 @@ mod tests {
             a.rare.as_ref().unwrap(),
             shared.as_ref().unwrap()
         ));
+        a.set_large_communities(Vec::new());
+        assert!(
+            Arc::ptr_eq(a.rare.as_ref().unwrap(), shared.as_ref().unwrap()),
+            "large communities"
+        );
+        a.set_extended_communities(Vec::new());
+        assert!(
+            Arc::ptr_eq(a.rare.as_ref().unwrap(), shared.as_ref().unwrap()),
+            "extended communities"
+        );
     }
 }
