@@ -110,15 +110,16 @@ struct Options {
     /// More `[daemon]` lines, such as `forwarding_state_after_crash = "replay"`.
     #[arg(long, global = true)]
     daemon_setting: Vec<String>,
-    /// Routes in one request.
-    #[arg(long, global = true, default_value_t = 10_000)]
+    /// Routes in one request. `climb` and `controls` need more than 8,000: they
+    /// pass the route limit by that much with a single one.
+    #[arg(long, global = true, default_value_t = 10_000, value_parser = clap::value_parser!(u32).range(1..))]
     batch: u32,
     /// How long the receiver has to hold the last requested state, once every
     /// request is answered (a climb's load: once the first is sent).
     #[arg(long, global = true, default_value_t = 120)]
     settle_secs: u64,
     /// Milliseconds between two urgent blocks.
-    #[arg(long, global = true, default_value_t = 20)]
+    #[arg(long, global = true, default_value_t = 20, value_parser = clap::value_parser!(u64).range(1..))]
     urgent_interval_ms: u64,
     /// The p99 an urgent block must keep while routes are loaded or a burst
     /// runs, in milliseconds.
@@ -182,6 +183,15 @@ impl Options {
     }
 }
 
+/// Whether `what` can run with these options: better said now than after an
+/// hour of loading.
+fn runnable(what: &What, o: &Options) -> Result<(), String> {
+    if matches!(what, What::Climb { .. } | What::Controls) && o.batch <= climb::HEADROOM {
+        return Err(format!("--batch must be over {}", climb::HEADROOM));
+    }
+    Ok(())
+}
+
 /// What a later run needs to be comparable: no host name, user or path.
 fn context(o: &Options) -> String {
     let run = |program: &str, args: &[&str]| {
@@ -220,6 +230,10 @@ fn context(o: &Options) -> String {
 #[tokio::main]
 async fn main() -> ExitCode {
     let Cli { what, options } = Cli::parse();
+    if let Err(e) = runnable(&what, &options) {
+        eprintln!("{e}");
+        return ExitCode::FAILURE;
+    }
     if let Err(e) = std::fs::create_dir_all(&options.work_dir) {
         eprintln!("{}: {e}", options.work_dir.display());
         return ExitCode::FAILURE;
@@ -288,5 +302,39 @@ async fn main() -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Cli, runnable};
+    use clap::Parser as _;
+
+    #[test]
+    fn options_that_could_not_work_are_refused_before_anything_starts() {
+        let starts = |args: &[&str]| {
+            let args = ["limits"].iter().chain(args);
+            Cli::try_parse_from(args).is_ok_and(|c| runnable(&c.what, &c.options).is_ok())
+        };
+        assert!(starts(&["climb"]) && starts(&["controls"]));
+        assert!(!starts(&["climb", "--batch", "0"]));
+        assert!(!starts(&[
+            "exhaust",
+            "--memory-cap-mib",
+            "60",
+            "--batch",
+            "0"
+        ]));
+        assert!(!starts(&["climb", "--urgent-interval-ms", "0"]));
+        // One request must be able to pass the limit by itself.
+        assert!(!starts(&["climb", "--batch", "8000"]));
+        assert!(starts(&["climb", "--batch", "8001"]));
+        assert!(starts(&[
+            "exhaust",
+            "--memory-cap-mib",
+            "60",
+            "--batch",
+            "100"
+        ]));
     }
 }
