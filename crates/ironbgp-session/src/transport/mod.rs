@@ -20,6 +20,7 @@
 #[cfg(test)]
 mod candidate_idle_tests;
 mod drains;
+mod failure_log;
 #[cfg(test)]
 mod late_dial_tests;
 mod link;
@@ -64,6 +65,7 @@ use crate::fsm::{Damping, refuses_retry};
 pub use crate::fsm::{IdleHoldPolicy, MIN_IDLE_HOLD_TIME};
 
 pub use drains::CloseDrains;
+use failure_log::{Failure, FailureLog};
 pub use link::{Acknowledged, BgpReader, BgpTransport, BgpWriter, MessagesWritten};
 use link::{CloseStep, FramedBgpTransport, Link, Outbound, ready_now};
 use outbox::Outbox;
@@ -688,9 +690,9 @@ pub fn spawn(config: SessionConfig) -> SpawnedSessionHandle {
     handle
 }
 
-/// The log target of session lifecycle lines: a NOTIFICATION sent or
-/// received, here, and in the daemon a session reaching Established or
-/// ending. Named under `ironbgpd`, so that a filter for the daemon's crate
+/// The log target of session lifecycle lines: a NOTIFICATION sent or received
+/// and a connection that failed before Established, here, and in the daemon a
+/// session reaching Established or ending. Named under `ironbgpd`, so that a filter for the daemon's crate
 /// (`RUST_LOG=ironbgpd=info`) includes it; `ironbgpd`'s default filter
 /// enables it at INFO (ADR-079).
 pub const SESSION_LOG_TARGET: &str = "ironbgpd::session";
@@ -937,6 +939,10 @@ struct Session<T: BgpTransport> {
     // Whether the input being processed is a NOTIFICATION from the peer that
     // RFC 4486 §4 bounds retries after (`refuses_retry`).
     refused_by_peer: bool,
+    // A connection, or an attempt at one, that failed before Established and
+    // has not been logged yet (`report_failure`).
+    failed: Option<Failure>,
+    failure_log: FailureLog,
     write_batch: WriteBatch,
     event_backlog_limit: EventBacklogLimit,
     // The interval the FSM last armed the KeepaliveTimer with, so that sending
@@ -1073,6 +1079,8 @@ impl<T: BgpTransport> Session<T> {
             turns: Turns::default(),
             hold_grace: HoldGrace::new(HoldGrace::DEFAULT_LIMIT),
             refused_by_peer: false,
+            failed: None,
+            failure_log: FailureLog::default(),
             write_batch: WriteBatch::DEFAULT,
             event_backlog_limit: EventBacklogLimit::DEFAULT,
             keepalive_interval: None,
@@ -1183,6 +1191,22 @@ impl<T: BgpTransport> Session<T> {
                 &input,
                 FsmInput::MessageReceived(BgpMessage::Notification(n)) if refuses_retry(n)
             );
+            match &input {
+                // The session is to be down now, so an earlier failure still
+                // waiting on a collision candidate no longer says why.
+                FsmInput::ManualStop
+                | FsmInput::NotificationToSend(_)
+                | FsmInput::CloseWithoutNotification => self.failed = None,
+                // RFC 4271 §8.2.2 Connect, Event 9: the dial in progress is
+                // dropped for a new one.
+                FsmInput::ConnectRetryTimerExpired if self.connect_task.is_some() => {
+                    self.connection_failed(
+                        "no answer to the connection attempt before the ConnectRetryTimer expired"
+                            .to_owned(),
+                    );
+                }
+                _ => {}
+            }
             let outputs = self.fsm.process(input);
             // Set before `execute`, which puts it in the event.
             if let Some(reason) = reason_from_input {
@@ -1309,6 +1333,9 @@ impl<T: BgpTransport> Session<T> {
         }
 
         loop {
+            // The FSM has acted on the last input, so the timer for the next
+            // attempt is armed.
+            self.report_failure();
             if let Some(input) = self.pump_updates(None) {
                 return input;
             }
@@ -1365,7 +1392,8 @@ impl<T: BgpTransport> Session<T> {
                 }
 
                 result = flush_pending(out) => {
-                    if result.is_err() {
+                    if let Err(e) = result {
+                        self.connection_failed(format!("error writing to the peer: {e}"));
                         self.drop_connection();
                         return FsmInput::TcpFailed;
                     }
@@ -1448,6 +1476,7 @@ impl<T: BgpTransport> Session<T> {
                 // the session's history.
                 if self.fsm.state() == crate::fsm::State::Idle {
                     self.damping.manual_start();
+                    self.failure_log.start_over();
                 }
                 Some(FsmInput::ManualStart)
             }
@@ -1510,22 +1539,32 @@ impl<T: BgpTransport> Session<T> {
         let Some(link) = &mut self.link else {
             return true;
         };
-        if let BgpMessage::Notification(n) = &msg {
+        let closing = if let BgpMessage::Notification(n) = &msg {
             log_notification_sent(
                 self.config.peer_addr.ip(),
                 n,
                 Connection::Session(self.fsm.state()),
             );
+            true
+        } else {
+            false
+        };
+        let written = match link.out.queue(msg) {
+            Ok(_) => link.out.try_flush().unwrap_or(Ok(())),
+            Err(e) => {
+                tracing::error!(peer = %self.config.peer_addr, error = %e, "could not queue a message");
+                Err(e)
+            }
+        };
+        let Err(e) = written else {
+            return true;
+        };
+        // This side was closing the connection anyway, and has logged why.
+        if !closing {
+            self.connection_failed(format!("error writing to the peer: {e}"));
         }
-        let queued = link.out.queue(msg);
-        if let Err(e) = &queued {
-            tracing::error!(peer = %self.config.peer_addr, error = %e, "could not queue a message");
-        }
-        if queued.is_err() || matches!(link.out.try_flush(), Some(Err(_))) {
-            self.drop_connection();
-            return false;
-        }
-        true
+        self.drop_connection();
+        false
     }
 
     /// Move one batch of the daemon's UPDATEs into the write buffer, if the
@@ -1951,7 +1990,10 @@ impl<T: BgpTransport> Session<T> {
                     self.link = Some(Link::new(self.connect_factory.as_ref().unwrap()(stream)));
                     FsmInput::TcpConnected
                 }
-                Err(_) => FsmInput::TcpFailed,
+                Err(e) => {
+                    self.connection_failed(format!("could not connect: {e}"));
+                    FsmInput::TcpFailed
+                }
             });
         }
 
@@ -2717,6 +2759,7 @@ impl<T: BgpTransport> Session<T> {
                 }
                 FsmOutput::SessionEstablished(mut info) => {
                     self.damping.established(Instant::now());
+                    self.failure_log.start_over();
                     #[cfg(feature = "lab-mutants")]
                     crate::lab_mutant::established();
                     // What the OPEN on this connection said, which is not
@@ -2865,15 +2908,98 @@ impl<T: BgpTransport> Session<T> {
                 );
                 FsmInput::DecodeFailed(failure)
             }
-            Some(Err(e @ FramingError::Io(_))) => {
-                tracing::warn!(peer = %self.config.peer_addr, error = %e, "error reading from the peer");
+            Some(Err(FramingError::Io(e))) => {
+                // Before Established, `connection_failed` has it logged.
+                if self.fsm.is_established() {
+                    tracing::warn!(peer = %self.config.peer_addr, error = %e, "error reading from the peer");
+                }
+                self.connection_failed(format!("error reading from the peer: {e}"));
                 self.drop_connection();
                 FsmInput::TcpFailed
             }
             None => {
+                self.connection_failed("the peer closed the connection".to_owned());
                 self.drop_connection();
                 FsmInput::TcpFailed
             }
+        }
+    }
+
+    /// Notes that the session's connection, or its attempt at one, has failed
+    /// for `cause`, to be logged by [`Self::report_failure`]. Call it before
+    /// the FSM hears of the failure: the state logged is the one it failed in.
+    ///
+    /// Does nothing in Established, where the daemon logs `session down`.
+    fn connection_failed(&mut self, cause: String) {
+        if !self.fsm.is_established() {
+            self.failed = Some(Failure {
+                state: self.fsm.state(),
+                cause,
+            });
+        }
+    }
+
+    /// Logs the failure [`Self::connection_failed`] noted, if any: at INFO if
+    /// [`FailureLog::record`] says so, otherwise at DEBUG.
+    ///
+    /// While a collision candidate is staged, the peer may have closed the
+    /// connection because it chose the other one (RFC 4271 §6.8). So the
+    /// failure waits until the candidate is dropped, or the session starts
+    /// another attempt, and is forgotten if the session carries on over the
+    /// candidate.
+    fn report_failure(&mut self) {
+        use crate::fsm::State;
+
+        if self.failed.is_none() {
+            return;
+        }
+        let state = self.fsm.state();
+        if self.link.is_some() {
+            self.failed = None;
+            return;
+        }
+        if self.pending_collision_candidate.is_some() && state != State::Connect {
+            return;
+        }
+        let Some(failure) = self.failed.take() else {
+            return;
+        };
+        let now = Instant::now();
+        let timer = match state {
+            State::Idle => self.deadlines.get(Timer::IdleHold),
+            State::Active => self.deadlines.get(Timer::ConnectRetry),
+            _ => None,
+        };
+        let next_attempt = match timer {
+            Some(at) => next_attempt_in(at.saturating_duration_since(now)),
+            None if state == State::Connect => "under way".to_owned(),
+            None => "not scheduled".to_owned(),
+        };
+        let peer = self.config.peer_addr.ip();
+        let Failure {
+            state: fsm_state,
+            cause,
+        } = failure.clone();
+        if self.failure_log.record(now, failure) {
+            tracing::info!(
+                target: SESSION_LOG_TARGET,
+                %peer,
+                ?fsm_state,
+                cause,
+                next_attempt,
+                failures = self.failure_log.failures(),
+                "connection to the peer failed"
+            );
+        } else {
+            tracing::debug!(
+                target: SESSION_LOG_TARGET,
+                %peer,
+                ?fsm_state,
+                cause,
+                next_attempt,
+                failures = self.failure_log.failures(),
+                "connection to the peer failed"
+            );
         }
     }
 
@@ -3043,6 +3169,17 @@ fn local_reason(outputs: &[FsmOutput]) -> TerminationReason {
 
 // ── TCP connect helper ────────────────────────────────────────────────────────
 
+/// When the next attempt is due, to a tenth of a second: the timer was armed
+/// for a round value a moment ago.
+fn next_attempt_in(left: Duration) -> String {
+    let tenths = (left + Duration::from_millis(50)).as_millis() / 100;
+    if tenths.is_multiple_of(10) {
+        format!("in {}s", tenths / 10)
+    } else {
+        format!("in {}.{}s", tenths / 10, tenths % 10)
+    }
+}
+
 /// Connect to `addr`, with `session_ttl` and, when `tcp_md5` is set, the TCP
 /// MD5 key on the socket first.
 ///
@@ -3068,8 +3205,8 @@ async fn tcp_connect<P: tcp_md5::TcpMd5Port + ?Sized>(
         TcpSocket::new_v6()?
     };
     if let Err(e) = ttl::apply(&socket, ttl::family_of(addr.ip()), session_ttl) {
-        // Logged here because the session loop folds every connect error into
-        // `TcpFailed`.
+        // This host's fault, not the peer's, so at ERROR; the session logs the
+        // failed attempt as well.
         tracing::error!(peer = %addr, ttl = %session_ttl, error = %e,
             "not connecting: the session's TTL could not be set");
         return Err(e);
@@ -3167,6 +3304,7 @@ async fn close_step<T: BgpTransport>(link: Option<&mut Link<T>>) -> CloseStep {
 #[cfg(test)]
 mod tests {
     mod error_paths;
+    mod failed_connection_log;
     mod gr_collision_override;
     mod link_port;
     mod session_log;
