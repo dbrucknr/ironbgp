@@ -8,7 +8,7 @@
 //! when all of these hold; anything else is an error, which fails the run:
 //!
 //! 1. the reply is one JSON document, closed, with nothing after it, for the
-//!    table asked for ([`parse_table`]; a refused command answers with text);
+//!    table asked for (`parse_table`; a refused command answers with text);
 //! 2. the document holds as many destinations, routes, active routes and
 //!    hidden routes as Junos's own header of that table says it has. The
 //!    table is asked for with every protocol and every hidden route, so that
@@ -184,12 +184,7 @@ impl Cli {
     ///
     /// When it does not.
     pub async fn act(&self, cmd: &str, done: &str) -> Result<(), String> {
-        let out = self.raw(cmd).await?;
-        if out.contains(done) && !has_error(&out) {
-            Ok(())
-        } else {
-            Err(format!("Junos on {cmd:?}: {}", out.trim()))
-        }
+        did(&self.raw(cmd).await?, done).map_err(|e| format!("Junos on {cmd:?}: {e}"))
     }
 
     /// Applies configuration statements and commits them.
@@ -206,8 +201,15 @@ impl Cli {
     }
 }
 
-fn has_error(out: &str) -> bool {
-    out.lines().any(|l| l.trim_start().starts_with("error:"))
+/// Whether `out`, a command's answer, says it did it (`done`) and holds no
+/// error line.
+fn did(out: &str, done: &str) -> Result<(), String> {
+    let refused = out.lines().any(|l| l.trim_start().starts_with("error:"));
+    if out.contains(done) && !refused {
+        Ok(())
+    } else {
+        Err(out.trim().to_owned())
+    }
 }
 
 /// One element of Junos's JSON: `{"data": ...}`, or `{}` when empty.
@@ -864,7 +866,8 @@ fn address_in(p: &Net) -> IpAddr {
 /// Up to `samples` addresses under an accepted route, which the router must
 /// discard, and up to `samples` under a prefix requested at some point and
 /// now refused or withdrawn with no accepted route over it, which it must
-/// forward, with the [`control`]. `asked`: every prefix of the ledger.
+/// forward, with one no scenario
+/// announces. `asked`: every prefix of the ledger.
 #[must_use]
 pub fn targets(
     f: Family,
@@ -1468,8 +1471,17 @@ mod tests {
         for c in ["target:64496:1", "no-export", "70000:1", "large:1:2"] {
             assert_eq!(parse_community(c), None, "{c}");
         }
-        assert!(has_error("Entering configuration mode\n\nerror: bad\n"));
-        assert!(!has_error("commit complete\n"));
+        // Junos exits 0 in every one of these.
+        let done = "commit complete";
+        assert!(did("Entering configuration mode\ncommit complete\n", done).is_ok());
+        for bad in [
+            "",
+            "Entering configuration mode\n\nerror: syntax error: bad\n",
+            "error: syntax error: bad\ncommit complete\n",
+        ] {
+            assert!(did(bad, done).is_err(), "{bad:?}");
+        }
+        assert!(did("Cleared 0 connections\n", "Cleared 1 connections").is_err());
     }
 
     /// The lab's own configuration refuses the ranges the judge expects
