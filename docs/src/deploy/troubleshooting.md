@@ -8,8 +8,8 @@ Each entry below starts from what you see, says how to confirm it with a log
 line, a metric or a command, then gives the cause and the fix. The log
 messages are quoted from the code, so you can search for them. Start with
 `ironbgp peer list`, `curl -s http://127.0.0.1:9180/readyz` and the
-daemon's log: by default it has every warning and each session's ups,
-downs and NOTIFICATIONs ([Logging](logging.md)).
+daemon's log: by default it has every warning, each session's ups,
+downs and NOTIFICATIONs, and why a connection failed ([Logging](logging.md)).
 
 For more detail on sessions and connections, run with
 `RUST_LOG=info,ironbgpd=debug,ironbgp_session=debug`. The log levels are described in
@@ -18,6 +18,32 @@ For more detail on sessions and connections, run with
 ## A session won't establish
 
 `ironbgp peer list` shows the peer `Idle`; `ironbgpd_bgp_session_up` is 0.
+
+Look first for `connection to the peer failed` in the log. A connection that
+fails before the session is up says why, and when the next attempt is due:
+
+```text
+INFO session{peer=192.0.2.1 peer_as=64496}: ironbgpd::session: connection to the peer failed peer=192.0.2.1 fsm_state=Connect cause="could not connect: Connection refused (os error 111)" next_attempt="in 120s" failures=1
+INFO session{peer=192.0.2.1 peer_as=64496}: ironbgpd::session: connection to the peer failed peer=192.0.2.1 fsm_state=OpenSent cause="the peer closed the connection" next_attempt="in 120s" failures=2
+```
+
+| `cause` | What to check |
+|---|---|
+| `could not connect: Connection refused` | The peer's host answers, but nothing accepts BGP there: BGP is not running or is still starting, the peer's `port` is wrong, or a firewall rejects the connection |
+| `could not connect: No route to host` or `Network is unreachable` | This host's route to the peer, the link and the interface; a firewall can answer this way too |
+| `no answer to the connection attempt before the ConnectRetryTimer expired`, or `could not connect: Connection timed out` | Our packets or the replies are dropped: a firewall, a wrong address, a peer that is down, a TTL too low for a peer several hops away (see the table below), or a TCP MD5 password that differs or is set on one side only |
+| `the peer closed the connection`, or `error reading from the peer: Connection reset by peer`, or `error writing to the peer: …`, with `fsm_state=OpenSent` | The peer accepted the connection and dropped it before sending its OPEN. It may be restarting, in which case the next attempt works. If it goes on, the peer probably has no neighbor configured for the address we connect from: look at its log |
+| The same with `fsm_state=OpenConfirm` | The peer sent its OPEN, then dropped the connection without a NOTIFICATION: look at its log |
+| `could not connect: …` about TCP MD5 or the TTL | This host could not set up the socket; an ERROR line just before says more. See the table below |
+
+A peer that stays down doesn't fill the log. The first failure, each change of
+`cause` or `fsm_state`, and a reminder every hour are logged, at most five
+lines in any hour besides the first; `failures` counts every attempt since the
+session was last up. The attempts in between are at DEBUG: run
+with `RUST_LOG=warn,ironbgpd::session=debug,ironbgpd::route=info` to see each one. The wait is `connect_retry_time`
+(120 s by default), or the shorter
+[automatic restart](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#automatic-restarts)
+delay after a failure in `OpenConfirm`.
 
 | Confirm | Cause | Fix |
 |---|---|---|

@@ -18,7 +18,8 @@ With `RUST_LOG` unset or empty, the daemon logs:
 
 - every **WARN** and **ERROR** line,
 - the **session lines** at INFO: each session established, each session that
-  ends, and each NOTIFICATION sent or received, and
+  ends, each NOTIFICATION sent or received, and why a connection to a peer
+  failed, and
 - the **originated-route summary** at INFO: at most one line every 10 s,
   only when the API changed the originated routes.
 
@@ -53,6 +54,16 @@ All on the target `ironbgpd::session`.
 | `session down` | INFO when this daemon was asked to stop it (`reason=operator_stop`); WARN otherwise | An Established session ends |
 | `NOTIFICATION received` | WARN | The peer sent a NOTIFICATION, in any state |
 | `NOTIFICATION sent` | INFO for an administrative Cease (Administrative Shutdown or Reset, Peer De-configured, Other Configuration Change, Connection Collision Resolution, or a Hard Reset that carries one of these); WARN for every other code | This daemon sends a NOTIFICATION, in any state |
+| `connection to the peer failed` | INFO for the first failure, a change of `cause` or `fsm_state`, and once an hour while it lasts; DEBUG for the rest | A connection, or an attempt at one, fails before the session is Established |
+
+`connection to the peer failed` is at INFO at most five times in any hour for
+each peer, besides the first failure after the session was started or was last
+Established. So a cause that alternates on every attempt writes at most 120
+lines a day, and a peer that is simply down about 24. `failures` counts those
+left out too. It is not logged for a stop, for a connection ended with a
+NOTIFICATION, or for one the peer gave up for another connection
+(RFC 4271 §6.8). [Troubleshooting](troubleshooting.md#a-session-wont-establish)
+says what each cause means ([ADR-095](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md)).
 
 The NOTIFICATION lines cover sessions that never reach Established: a peer that
 refuses our OPEN with `OPEN Message Error/Bad Peer AS` logs a
@@ -134,7 +145,10 @@ These names are stable; search and alert on them.
 | `error_code`, `error_subcode` | A NOTIFICATION's code and subcode, as numbers |
 | `notification` | The same, by name: `Cease/Administrative Shutdown` |
 | `routes` | What became of the peer's routes at `session down`: `withdrawn`, or kept as stale for Graceful Restart (`stale_ipv4`, `stale_ipv6`, `stale_ipv4_ipv6`, with `restart_time` in seconds) |
-| `fsm_state` | The session's state when a NOTIFICATION was received on its own connection |
+| `fsm_state` | The session's state when a NOTIFICATION was received on its own connection, or when a connection failed |
+| `cause` | Why a connection failed: the operating system's error, or what the peer did |
+| `next_attempt` | When this daemon tries the connection again: `in 120s` (the time left on the timer that is armed), `under way`, or `not scheduled` |
+| `failures` | Failed connections since the session was started or was last Established, this one included |
 | `connection` | `collision_candidate` on a NOTIFICATION line about a collision candidate; absent for the session's own connection |
 | `prefix`, `next_hop`, `afi` | A route: its prefix, next hop and address family (`ipv4`, `ipv6`) |
 
