@@ -465,7 +465,10 @@ async fn deployed(
         }
     }
     on_signal.abort();
-    // The probes' last receipts, then the daemon, then the capture.
+    // The probes go on until the fate of those around the last unblock is
+    // final, which takes a probe received that long after it. Then the
+    // daemon, then the capture.
+    tokio::time::sleep(Duration::from_secs_f64(judge::SETTLE + 1.0)).await;
     for h in [&mut source, &mut sink] {
         if let Err(e) = h.stop().await {
             problems.push(e);

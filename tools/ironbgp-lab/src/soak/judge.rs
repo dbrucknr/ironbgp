@@ -517,7 +517,7 @@ fn probe_logs(out: &mut Out, p: &Probes, l: &Limits, end: &End) {
 }
 
 /// Seconds after its send a probe counts as lost: the exporter's default.
-const SETTLE: f64 = 5.0;
+pub(super) const SETTLE: f64 = 5.0;
 
 fn blocking(out: &mut Out, dir: &Path, l: &Limits, asks: &[Ask], phases: &[Phase], end: &End) {
     let Some(p) = out.need(BLOCKING, probes(dir, asks, SETTLE)) else {
