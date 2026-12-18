@@ -21,7 +21,7 @@ const BURST: u32 = 80_000;
 
 enum Scenario {
     Climb,
-    Bursts(Interference),
+    Bursts(Reader, Interference),
 }
 
 struct Control {
@@ -50,7 +50,7 @@ fn all(o: &Options) -> Vec<Control> {
         fails,
         may_fail: &[],
     };
-    let burst = Scenario::Bursts;
+    let burst = |i| Scenario::Bursts(Reader::Steady, i);
     vec![
         control("nothing (burst)", burst(Interference::None), none, &[]),
         control("nothing (climb)", Scenario::Climb, none, &[]),
@@ -107,6 +107,13 @@ fn all(o: &Options) -> Vec<Control> {
             burst(Interference::Reset),
             none,
             &["session"],
+        ),
+        // Once, as it must, but for another reason and too early.
+        control(
+            "a session that must end is ended by a reset",
+            Scenario::Bursts(Reader::SilentPastHold, Interference::Reset),
+            none,
+            &["session-end"],
         ),
         control(
             "a limit that does not refuse",
@@ -168,8 +175,8 @@ pub async fn run(o: &Options, guard: &Guard, context: &str) -> ExitCode {
         let dir = o.work_dir.join(format!("control-{k}"));
         let ran = match c.scenario {
             Scenario::Climb => vec![climb::step(&small, guard, &dir, BASE, c.sabotage).await],
-            Scenario::Bursts(i) => {
-                bursts::reader(&small, guard, &dir, Reader::Steady, c.sabotage, i).await
+            Scenario::Bursts(reader, i) => {
+                bursts::reader(&small, guard, &dir, reader, c.sabotage, i).await
             }
         };
         let mut failed: Vec<&str> = ran.iter().flat_map(Case::failed).collect();

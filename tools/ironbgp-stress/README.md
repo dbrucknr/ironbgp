@@ -295,7 +295,8 @@ allowed; on one connection, only one is.
 | `requests` | a request got no clear answer |
 | `settled` | the receiver does not hold the last requested state within `--settle-secs` |
 | `missing-routes`, `stale-routes`, `wrong-attributes` | it then lacks a route, has one too many, or has one with any attribute that differs |
-| `session` | a session ended that the scenario did not end, or did not end when it had to |
+| `session` | a session ended that the scenario did not end, or one did not end that had to |
+| `session-end` | a session that had to end did so for another cause, or not at its timer's time, by ironbgpd's log: a receiver that isn't reading can't tell |
 | `limit` | a request past `max_originated_routes_*` is accepted, or one that fits is refused (ADR-093). The route checks then show that a refused request changed nothing |
 | `refusals-reported` | the daemon counted other refusals than the client was told of |
 | `block-latency` | the p99 of urgent blocks, one every 20 ms, is over 500 ms during a load or burst, or 100 ms at rest, from when each was due to its arrival. Reported, not judged, while the receiver is slow or stopped |
@@ -304,7 +305,8 @@ allowed; on one connection, only one is.
 
 Each has a negative control, run by `limits controls`: a lost route, a stale
 one, a wrong attribute, late blocks, memory still in use, a session reset nobody
-reported, a limit that does not refuse, a refusal not reported, an error in the
+reported, one that comes in place of the Hold Timer's, a limit that does not
+refuse, a refusal not reported, an error in the
 daemon's log, a receiver that never reads again, and a killed daemon. A control
 passes only if the checks named for it fail and no other does.
 

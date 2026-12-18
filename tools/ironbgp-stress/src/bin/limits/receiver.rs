@@ -130,6 +130,10 @@ pub enum Seen {
 
 #[derive(Default)]
 pub struct State {
+    /// The Hold Time in force: the smaller of the two offered (RFC 4271 §4.2).
+    pub hold: Duration,
+    /// When the daemon was last sent something that restarts its Hold Timer.
+    pub last_sent: Option<Instant>,
     /// Each route held, with the index of its attributes.
     pub table: HashMap<Prefix, u16>,
     /// Every set of attributes seen, and its digest.
@@ -533,6 +537,7 @@ impl Session {
                     keepalive_at = Instant::now() + hold / 3;
                     if self.established {
                         self.send(&wire::message(wire::KEEPALIVE, &[])).await?;
+                        t.shared.lock().last_sent = Some(Instant::now());
                     }
                 }
                 // RFC 4271 §6.5, for the daemon's KEEPALIVEs.
@@ -554,11 +559,11 @@ impl Session {
                     }
                     heard = at;
                     let negotiated = self.decode(t, at)?;
-                    if let Some(secs) = negotiated {
-                        // RFC 4271 §4.2: the smaller of the two.
-                        hold = hold.min(Duration::from_secs(u64::from(secs)));
+                    if let Some(negotiated) = negotiated {
+                        hold = negotiated;
                         keepalive_at = at + hold / 3;
                         self.send(&wire::message(wire::KEEPALIVE, &[])).await?;
+                        t.shared.lock().last_sent = Some(Instant::now());
                     }
                 }
             }
@@ -566,8 +571,8 @@ impl Session {
     }
 
     /// Decodes every whole message in the buffer, all of them complete at
-    /// `at`. Returns the daemon's Hold Time if its OPEN was among them.
-    fn decode(&mut self, t: &Task, at: Instant) -> Result<Option<u16>, String> {
+    /// `at`. Returns the Hold Time in force if the daemon's OPEN was among them.
+    fn decode(&mut self, t: &Task, at: Instant) -> Result<Option<Duration>, String> {
         let mut hold = None;
         let mut from = 0;
         let mut s = t.shared.lock();
@@ -577,7 +582,12 @@ impl Session {
             };
             let body = &m[wire::HEADER..];
             match kind {
-                wire::OPEN => hold = Some(wire::open_hold_time(body)?),
+                wire::OPEN => {
+                    // RFC 4271 §4.2: the smaller of the two.
+                    let secs = wire::open_hold_time(body)?.min(t.config.hold_secs);
+                    s.hold = Duration::from_secs(u64::from(secs));
+                    hold = Some(s.hold);
+                }
                 wire::KEEPALIVE if !self.established => {
                     self.established = true;
                     s.peer = self.stream.peer_addr().ok().map(|a| a.ip());
@@ -712,6 +722,7 @@ mod tests {
         s.send(wire::UPDATE, &announce(1)).await;
         s.send(wire::UPDATE, &announce(2)).await;
         assert!(holds(&r, &[1, 2]).await);
+        assert_eq!(r.state().hold, Duration::from_secs(30));
         s.send(wire::UPDATE, &withdraw(1)).await;
         assert!(holds(&r, &[2]).await);
         let (Seen::At(a), Seen::At(b)) = (came.await.unwrap(), went.await.unwrap()) else {

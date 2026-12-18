@@ -68,14 +68,14 @@ pub enum Reader {
 
 /// RFC 9687 §6: the greater of 8 minutes and twice the Hold Time. ironbgpd
 /// acts within 9/8 of it (ADR-067).
-fn send_hold(hold_secs: u16) -> Duration {
-    Duration::from_secs((2 * u64::from(hold_secs)).max(480))
+fn send_hold(hold: Duration) -> Duration {
+    (2 * hold).max(Duration::from_secs(480))
 }
 
 impl Reader {
     /// How it reads, for how long after the burst starts.
-    fn pause(self, o: &Options) -> Option<(Reading, Duration)> {
-        let hold = Duration::from_secs(u64::from(o.hold_secs));
+    /// `hold` is the Hold Time in force.
+    fn pause(self, o: &Options, hold: Duration) -> Option<(Reading, Duration)> {
         let stopped = |keepalives| Reading::Stopped { keepalives };
         match self {
             Reader::Steady | Reader::DuringLoad => None,
@@ -85,20 +85,72 @@ impl Reader {
             Reader::SilentPastHold => Some((stopped(false), hold * 3 / 2)),
             Reader::PausePastSendHold => Some((
                 stopped(true),
-                send_hold(o.hold_secs) * 9 / 8 + Duration::from_secs(30),
+                send_hold(hold) * 9 / 8 + Duration::from_secs(30),
             )),
         }
     }
 
-    /// Whether ironbgpd must end the session during it.
-    fn ends_session(self) -> bool {
-        matches!(self, Reader::SilentPastHold | Reader::PausePastSendHold)
+    /// How ironbgpd must end the session during it, if it must: what its log
+    /// line must say, and how long after the last message that it got
+    /// (`SilentPastHold`) or that it could send (`PausePastSendHold`).
+    fn end(self, hold: Duration) -> Option<End> {
+        match self {
+            // RFC 4271 §6.5: a NOTIFICATION with code 4.
+            Reader::SilentPastHold => Some(End {
+                says: &["reason=\"notification_sent\"", "error_code=4 "],
+                after: hold,
+                within: Duration::from_secs(5),
+            }),
+            // RFC 9687 §4.3.
+            Reader::PausePastSendHold => Some(End {
+                says: &["reason=\"send_hold_timer_expired\""],
+                after: send_hold(hold),
+                within: send_hold(hold) / 8 + Duration::from_secs(10),
+            }),
+            _ => None,
+        }
     }
 
     fn name(self) -> String {
         self.to_possible_value()
             .map_or_else(String::new, |v| v.get_name().to_string())
     }
+}
+
+/// A session end that must come.
+struct End {
+    says: &'static [&'static str],
+    after: Duration,
+    within: Duration,
+}
+
+impl End {
+    /// Judges the ends in ironbgpd's log since the pause began. The timer
+    /// started no sooner than `from` and no later than `to`.
+    fn judge(&self, ends: &[(Duration, String)], from: Duration, to: Duration) -> (bool, String) {
+        let [(at, line)] = ends else {
+            return (false, format!("{} session ends in its log", ends.len()));
+        };
+        let cause = self.says.iter().all(|s| line.contains(s));
+        let (first, last) = (from + self.after, to + self.after + self.within);
+        let secs = |t: Duration| t.as_secs_f64() - from.as_secs_f64();
+        let detail = format!(
+            "ended {:.1} s after the timer could start ({:.1} to {:.1} allowed): {}",
+            secs(*at),
+            secs(first),
+            secs(last),
+            line.split_once(" reason=").map_or(line.as_str(), |l| l.1)
+        );
+        (cause && (first..=last).contains(at), detail)
+    }
+}
+
+/// `t` as time since 1970.
+fn wall(t: Instant) -> Duration {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("the clock is past 1970");
+    now.saturating_sub(t.elapsed())
 }
 
 /// How several connections share a burst's prefixes.
@@ -309,11 +361,21 @@ impl Burst {
             rig.receiver.reset();
             rig.established(sessions).await?;
         }
+        let (hold, last_sent) = {
+            let s = rig.receiver.state();
+            (s.hold, s.last_sent)
+        };
         let t0 = Instant::now();
-        let resume_at = self.reader.pause(o).map(|(how, span)| {
+        // It resumes by itself: the requests may take longer than the pause.
+        let resume = self.reader.pause(o, hold).map(|(how, span)| {
             rig.read(how);
-            t0 + span
+            let receiver = std::sync::Arc::clone(&rig.receiver);
+            tokio::spawn(async move {
+                tokio::time::sleep_until((t0 + span).into()).await;
+                receiver.read(Reading::Full);
+            })
         });
+        let judged = resume.is_none().then_some(o.load_limit_ms);
         if self.interference == Interference::Deaf {
             rig.read(Reading::Stopped { keepalives: true });
         }
@@ -338,13 +400,23 @@ impl Burst {
         }
         let answered = Instant::now();
         case.figures.insert("API s", (answered - t0).as_secs_f64());
-        if let Some(at) = resume_at {
-            tokio::time::sleep_until(at.into()).await;
-            rig.read(Reading::Full);
-            if self.reader.ends_session() {
-                rig.ends_allowed += 1;
-                rig.established(sessions).await?;
-            }
+        if let Some(resume) = resume {
+            resume.await.map_err(|e| format!("the pause: {e}"))?;
+        }
+        if let Some(end) = self.reader.end(hold) {
+            rig.ends_allowed += 1;
+            rig.established(sessions).await?;
+            // The Hold Timer started with the last KEEPALIVE before the pause.
+            // The Send Hold Timer started with the last message the sockets
+            // took: after the pause began, and before the requests were over.
+            let (from, to) = match self.reader {
+                Reader::SilentPastHold => (last_sent.unwrap_or(t0), t0),
+                _ => (t0, answered),
+            };
+            let mut ends = rig.daemon.session_ends()?;
+            ends.retain(|e| e.0 >= wall(t0));
+            let (pass, detail) = end.judge(&ends, wall(from), wall(to));
+            rig.check("session-end", "burst", pass, detail);
         }
         let from = Instant::now();
         // Half of the burst's routes stay, unless connections raced for them.
@@ -361,7 +433,6 @@ impl Burst {
 
         // While the receiver isn't reading, how long a block takes is up to
         // the receiver: reported, not judged.
-        let judged = resume_at.is_none().then_some(o.load_limit_ms);
         let l = rig.judge_latency("burst", (t0, end), judged);
         let f = &mut case.figures;
         f.insert("block p99 ms", l.p99);
@@ -425,8 +496,28 @@ mod tests {
     /// `HoldTime`".
     #[test]
     fn the_send_hold_time_is_the_rfc_s_default() {
-        assert_eq!(send_hold(15), Duration::from_secs(480));
-        assert_eq!(send_hold(240), Duration::from_secs(480));
-        assert_eq!(send_hold(300), Duration::from_secs(600));
+        let s = Duration::from_secs;
+        assert_eq!(send_hold(s(15)), s(480));
+        assert_eq!(send_hold(s(240)), s(480));
+        assert_eq!(send_hold(s(300)), s(600));
+    }
+
+    /// With a Hold Time of 15 s, and the last KEEPALIVE between 100 and 104 s:
+    /// not before 115 s, and by 124 s.
+    #[test]
+    fn a_session_must_end_for_the_right_cause_at_the_right_time() {
+        let ms = Duration::from_millis;
+        let end = Reader::SilentPastHold.end(ms(15_000)).expect("it ends");
+        let hold = "session down peer=192.0.2.1 reason=\"notification_sent\" error_code=4 ";
+        let judge = |ends: &[(u64, &str)]| {
+            let ends: Vec<_> = ends.iter().map(|(t, l)| (ms(*t), l.to_string())).collect();
+            end.judge(&ends, ms(100_000), ms(104_000)).0
+        };
+        assert!(judge(&[(115_000, hold)]) && judge(&[(124_000, hold)]));
+        assert!(!judge(&[(114_999, hold)]), "too early");
+        assert!(!judge(&[(124_001, hold)]), "too late");
+        let received = "session down peer=192.0.2.1 reason=\"notification\" error_code=4 ";
+        assert!(!judge(&[(118_000, received)]), "another cause");
+        assert!(!judge(&[]) && !judge(&[(118_000, hold), (119_000, hold)]));
     }
 }
