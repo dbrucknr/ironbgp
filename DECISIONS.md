@@ -7127,3 +7127,61 @@ Negative controls: `ConnectionsUnlimited`,
 `NewestDisplaced`, `PlaceLeakedOnFailedStart`, `WithdrawalsShareLanes`.
 Run by hand, two network namespaces joined by a link: with the link down, a connection was gone
 after 122 s; one whose client was stopped (`SIGSTOP`) was still open after 260 s.
+## ADR-097 — Malformed path attributes are all counted; their WARN lines are bounded for each peer
+
+**Date:** 2026-12-18
+**Status:** Accepted (issue #596).
+
+### Context
+
+Each RFC 7606 error in a received UPDATE wrote one WARN line, and nothing counted them. One
+UPDATE can hold hundreds of errors, so a peer decided how much was logged: a table with many
+AS_SET routes (RFC 9774 §3) floods the log without any ill intent. The line also said little:
+RFC 7606 §6 asks for more, "At a minimum, such facilities must include logging an error
+listing the NLRI involved and containing the entire malformed UPDATE message when such an
+attribute is detected." (§8 asks authors of new attributes to consider debugging
+facilities; §6 is the clause for implementations. No later RFC updates RFC 7606.)
+
+### Decision
+
+- **The metric.** `ironbgp_session_malformed_attributes_total{peer, type_code, action}` counts
+  every error, logged or not. The prefix is the one this crate's other metrics have.
+  - `type_code` is the number of an attribute the decoder knows (17 of them), and `other` for
+    the rest: the peer chooses that octet. The log has the octet itself.
+  - `action` is the approach RFC 7606 gives for that error: `session_reset`,
+    `treat_as_withdraw` or `attribute_discard`. The UPDATE gets the strongest of its errors'
+    (§3(h)), or a session reset by §5.2. So at most 54 series a peer, whatever it sends.
+- **In full, at WARN:** the first five errors in any hour, with the type code, action, detail,
+  the first 8 prefixes and their number, and the first 512 octets of the message and its
+  length. An UPDATE up to 512 octets is there whole. The limits keep a line within the 2,048
+  octets a syslog receiver "SHOULD be able to accept" (RFC 5424 §6.1).
+- **The rest, at WARN:** one summary, ten minutes after the first error left out, with their
+  number and the latest. A timer writes it, so the end of a burst is reported though nothing
+  follows, and so does the end of the session's task. Every error is in exactly one full line
+  or one summary.
+- **DEBUG** has each malformed UPDATE whole, with all its prefixes, and each error.
+- **The bound.** At most 11 lines in any hour for each peer, 264 a day: 5 in full and 6
+  summaries; and one more when the session's task ends. It belongs to the session's task, so
+  a reconnect does not renew it. A peer that is removed and added again is a new session.
+
+ADR-095's rule is used (a bound on time, with state of a fixed size), but not its
+`FailureLog`. That one reports a change of cause and starts over when a session is
+Established, and either would let this peer write more lines by alternating or by flapping.
+
+### Consequences
+
+- An error after the first five may be the first of its type, and is then only in the summary
+  (if it is the latest), at DEBUG and in the metric, whose `type_code` shows it.
+- A longer message is whole only at DEBUG, which is off by default. `update_octets` says when
+  the WARN line has only its start.
+- The metric covers what the decoder finds. What the daemon refuses after decoding (a missing
+  mandatory attribute, RFC 5065 §5's AS_PATH rules, a NEXT_HOP) is not counted here, and its
+  WARN lines in `daemon/route.rs` are not bounded by this.
+- A message that does not decode at all ends the session, so its WARN line is bounded by the
+  `IdleHoldTime` (about one a minute for a peer that keeps at it, by default).
+- `MalformedUpdate` carries the message as received. `BgpMessage` holds it boxed, so that
+  other messages do not grow.
+- Tests: `transport/malformed_log.rs` has a property test of the bound against the full
+  history, and checks every type code's label through the decoder.
+  `transport/tests/malformed_update_log.rs` drives a session on a paused clock: a flood, a
+  summary after a burst, 20 reconnects, a mix of errors, and the longest line.

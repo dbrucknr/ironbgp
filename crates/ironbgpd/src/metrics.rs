@@ -169,6 +169,12 @@
 //     ironbgp_session_send_hold_expired_total{peer}              — sessions closed by the RFC 9687 SendHoldTimer
 //     ironbgp_session_open_refused_total{peer, reason}           — peer OPENs refused with an OPEN Message Error; reason:
 //                                                                      the subcode, e.g. role_mismatch (RFC 9234 §4.2)
+//     ironbgp_session_malformed_attributes_total{peer, type_code, action}
+//                                                                    — malformed path attributes in received UPDATEs, one
+//                                                                      for each error the decoder found (RFC 7606, ADR-097);
+//                                                                      type_code: the number, or other if the decoder does
+//                                                                      not know it; action: session_reset|treat_as_withdraw|
+//                                                                      attribute_discard. No series until one is found
 //     ironbgp_session_close_drain_expired_total{peer}            — retired sessions whose peer had not ended the connection
 //                                                                      by the close deadline (ADR-058)
 //     ironbgp_session_automatic_restarts_stopped_total{peer}     — sessions left down by the RFC 4486 §4 bound on automatic

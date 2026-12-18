@@ -1051,6 +1051,25 @@ impl http_body::Body for Frames {
     }
 }
 
+/// A service that is never ready.
+struct Busy;
+impl tower_service::Service<http::Request<Body>> for Busy {
+    type Response = http::Response<Body>;
+    type Error = Infallible;
+    type Future = std::future::Pending<Result<Self::Response, Infallible>>;
+
+    fn poll_ready(
+        &mut self,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Infallible>> {
+        std::task::Poll::Pending
+    }
+
+    fn call(&mut self, _: http::Request<Body>) -> Self::Future {
+        std::future::pending()
+    }
+}
+
 /// What the layer wraps says the same about itself as before: how long a
 /// message is, when it has ended, and whether the service is ready.
 #[tokio::test]
@@ -1071,23 +1090,6 @@ async fn the_layer_passes_on_what_bodies_and_the_service_say() {
     let response = service.call(request(ORIGINATE, message)).await.unwrap();
     check(response.into_body()).await;
 
-    struct Busy;
-    impl tower_service::Service<http::Request<Body>> for Busy {
-        type Response = http::Response<Body>;
-        type Error = Infallible;
-        type Future = std::future::Pending<Result<Self::Response, Infallible>>;
-
-        fn poll_ready(
-            &mut self,
-            _: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<Result<(), Infallible>> {
-            std::task::Poll::Pending
-        }
-
-        fn call(&mut self, _: http::Request<Body>) -> Self::Future {
-            std::future::pending()
-        }
-    }
     let mut busy = RequestLimits::new().layer(Busy);
     let ready = std::future::poll_fn(|cx| busy.poll_ready(cx)).now_or_never();
     assert!(ready.is_none(), "the service behind it is not ready");

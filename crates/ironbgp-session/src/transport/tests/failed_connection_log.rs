@@ -27,19 +27,21 @@ use crate::transport::{SESSION_LOG_TARGET, session_span};
 const FAILED: &str = "connection to the peer failed";
 const PEER_CLOSED: &str = "the peer closed the connection";
 
-type Dial = tokio::sync::oneshot::Sender<io::Result<TcpStream>>;
+pub(super) type Dial = tokio::sync::oneshot::Sender<io::Result<TcpStream>>;
 
 // ── Capture ──────────────────────────────────────────────────────────────────
 
 #[derive(Debug)]
-struct Line {
-    level: Level,
+pub(super) struct Line {
+    /// When it was written.
+    pub(super) at: tokio::time::Instant,
+    pub(super) level: Level,
     target: &'static str,
-    fields: BTreeMap<&'static str, String>,
+    pub(super) fields: BTreeMap<&'static str, String>,
 }
 
 impl Line {
-    fn message(&self) -> &str {
+    pub(super) fn message(&self) -> &str {
         &self.fields["message"]
     }
 
@@ -83,6 +85,7 @@ struct ToChannel(mpsc::UnboundedSender<Line>);
 impl<S: Subscriber> Layer<S> for ToChannel {
     fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
         let mut line = Line {
+            at: tokio::time::Instant::now(),
             level: *event.metadata().level(),
             target: event.metadata().target(),
             fields: BTreeMap::new(),
@@ -114,8 +117,16 @@ impl Subscriber for InterestGuard {
     fn exit(&self, _: &span::Id) {}
 }
 
+pub(super) fn guard_interest() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        tracing::subscriber::set_global_default(InterestGuard).unwrap();
+        tracing::callsite::rebuild_interest_cache();
+    });
+}
+
 /// The lines logged on this thread, at every level.
-struct Lines {
+pub(super) struct Lines {
     /// How long to wait for a line before the test fails. On a paused clock
     /// it costs nothing, and has to outlast the timer the line waits for.
     patience: Duration,
@@ -129,16 +140,12 @@ impl Lines {
     }
 
     /// For a test on a paused clock.
-    fn capture_paused() -> Self {
+    pub(super) fn capture_paused() -> Self {
         Self::capture_for(Duration::from_secs(600))
     }
 
     fn capture_for(patience: Duration) -> Self {
-        static ONCE: Once = Once::new();
-        ONCE.call_once(|| {
-            tracing::subscriber::set_global_default(InterestGuard).unwrap();
-            tracing::callsite::rebuild_interest_cache();
-        });
+        guard_interest();
         let (tx, rx) = mpsc::unbounded_channel();
         let subscriber = tracing_subscriber::registry().with(ToChannel(tx));
         Self {
@@ -170,9 +177,15 @@ impl Lines {
         .expect("no failure line")
     }
 
+    /// The lines written and not yet taken.
+    pub(super) fn taken(&mut self) -> Vec<Line> {
+        std::iter::from_fn(|| self.rx.try_recv().ok()).collect()
+    }
+
     /// The failure lines written and not yet taken.
     fn failures(&mut self) -> Vec<Line> {
-        std::iter::from_fn(|| self.rx.try_recv().ok())
+        self.taken()
+            .into_iter()
             .filter(|l| l.message() == FAILED)
             .collect()
     }
@@ -210,7 +223,7 @@ fn refuse(dial: Dial) {
 
 /// Retires the session and waits for its task to end: everything it was going
 /// to log, it has.
-async fn end(handle: SpawnedSessionHandle) {
+pub(super) async fn end(handle: SpawnedSessionHandle) {
     let SpawnedSessionHandle {
         cmd_tx,
         mut event_rx,

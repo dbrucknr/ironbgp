@@ -120,6 +120,7 @@ fn attribute_discard() -> MalformedUpdate {
         }],
         treat_as_withdraw: false,
         session_reset: false,
+        wire: vec![],
     }
 }
 
@@ -139,6 +140,7 @@ fn treat_as_withdraw() -> MalformedUpdate {
         }],
         treat_as_withdraw: true,
         session_reset: false,
+        wire: vec![],
     }
 }
 
@@ -161,6 +163,7 @@ fn session_reset() -> (MalformedUpdate, NotificationMessage) {
         }],
         treat_as_withdraw: false,
         session_reset: true,
+        wire: vec![],
     };
     (m, notif)
 }
@@ -182,11 +185,12 @@ fn missing_nlri_escalation() -> MalformedUpdate {
         }],
         treat_as_withdraw: true,
         session_reset: false,
+        wire: vec![],
     }
 }
 
 fn malformed(m: MalformedUpdate) -> FsmInput {
-    FsmInput::MessageReceived(BgpMessage::MalformedUpdate(m))
+    FsmInput::MessageReceived(m.into())
 }
 
 fn normal(u: UpdateMessage) -> FsmInput {

@@ -905,7 +905,7 @@ fn sustained_unnegotiated_input_keeps_series_and_log_state_bounded() {
 
 fn decode_malformed(bytes: &[u8]) -> ironbgp_session::message::MalformedUpdate {
     match BgpMessage::decode(bytes) {
-        Ok(BgpMessage::MalformedUpdate(m)) => m,
+        Ok(BgpMessage::MalformedUpdate(m)) => *m,
         other => panic!("expected a malformed UPDATE: {other:?}"),
     }
 }
