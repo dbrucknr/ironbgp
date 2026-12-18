@@ -34,6 +34,31 @@ async fn frr_session_reaches_established() {
     );
 }
 
+/// The harness must not start ironbgpd while FRR still refuses its neighbors.
+///
+/// After bgpd reads its configuration it accepts a neighbor's connection and
+/// closes it at once, until its post-configuration hold ends (1 s by default).
+/// FRR is passive here, so ironbgpd's dial is the only way in, and RFC 4271
+/// §8.2.2 sends a dial lost in `OpenSent` to Active with the ConnectRetryTimer
+/// restarted: 120 s by default (§10), past the harness's 30 s wait. When the
+/// image was healthy as soon as bgpd answered `vtysh`, FRR tests failed
+/// whenever ironbgpd started inside that hold (#253). Holding for longer makes
+/// that certain rather than a matter of milliseconds.
+#[tokio::test]
+async fn frr_is_not_healthy_while_it_still_refuses_its_neighbors() {
+    const HOLD_SECS: u16 = 12;
+    let (h, healthy_after) = FrrHarness::with_neighbors_held_at_startup(HOLD_SECS).await;
+    let peer = h.client.clone().get_peer(h.frr_ip.into()).await.unwrap();
+    assert_eq!(peer.session_state, SessionState::Established);
+    // The precondition: FRR did hold for longer than its default. bgpd rounds
+    // what is left of the timer down to whole seconds, hence the margin. Only
+    // a lower bound, so a slow host cannot fail it.
+    assert!(
+        healthy_after >= Duration::from_secs(u64::from(HOLD_SECS) / 2),
+        "FRR was healthy after {healthy_after:?}: its neighbors were not held for {HOLD_SECS} s"
+    );
+}
+
 /// Peer state must expose the correct AS numbers and eBGP peer type.
 #[tokio::test]
 async fn frr_peer_state_fields_correct() {
