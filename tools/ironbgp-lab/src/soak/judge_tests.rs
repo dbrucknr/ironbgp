@@ -376,6 +376,67 @@ fn a_leaked_probe_fails_blocking() {
 }
 
 #[test]
+fn a_control_that_never_arrives_fails_blocking() {
+    for dst in ["203.0.113.21", "203.0.113.11"] {
+        let j = edited(&format!("no-{dst}"), rec::RECV, |t| {
+            t.lines()
+                .filter(|l| !l.contains(dst))
+                .fold(String::new(), |o, l| o + l + "\n")
+        });
+        assert_eq!(failed(&j), [judge::BLOCKING]);
+    }
+}
+
+/// More changes than `Live` keeps rows for, the first without any effect on
+/// traffic: it must still be among what is judged.
+#[test]
+fn the_first_of_many_toggles_is_judged() {
+    const CHANGES: u32 = 10_500;
+    let dir = std::env::temp_dir().join(format!("soak-toggles-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("probes")).unwrap();
+    let (mut sent, mut recv) = (String::new(), String::new());
+    sent.push_str("{\"event\":\"start\",\"t\":0.0}\n");
+    recv.push_str("{\"event\":\"start\",\"t\":0.0}\n");
+    // A change at each whole second but the first, two probes in between.
+    for i in 0..(CHANGES + 8) * 2 {
+        let t = 0.25 + f64::from(i) / 2.0;
+        let change = i / 2;
+        sent.push_str(&format!(
+            "{{\"event\":\"sent\",\"dst\":\"203.0.113.10\",\"seq\":{i},\"t\":{t}}}\n"
+        ));
+        let blocked = change <= CHANGES && change % 2 == 1 && change != 1;
+        if !blocked {
+            recv.push_str(&format!(
+                "{{\"event\":\"recv\",\"dst\":\"203.0.113.10\",\"seq\":{i},\"t_sent\":{t},\"t\":{}}}\n",
+                t + 0.001
+            ));
+        }
+    }
+    let end = f64::from(CHANGES + 20);
+    sent.push_str(&format!("{{\"event\":\"stop\",\"t\":{end}}}\n"));
+    recv.push_str(&format!("{{\"event\":\"stop\",\"t\":{}}}\n", end + 10.0));
+    std::fs::write(dir.join(rec::SENT), sent).unwrap();
+    std::fs::write(dir.join(rec::RECV), recv).unwrap();
+    let asks: Vec<rec::Ask> = (1..=CHANGES)
+        .map(|k| rec::Ask {
+            seq: u64::from(k),
+            t: f64::from(k),
+            set: rec::Set::Toggle,
+            announce: k % 2 == 1,
+            first: 0,
+            step: 1,
+            count: 1,
+            version: 1,
+        })
+        .collect();
+    let p = judge::probes(&dir, &asks, 5.0).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(p.rows.len(), CHANGES as usize);
+    assert_eq!((p.rows[0].t, p.rows[0].latency), (1.0, None));
+    assert_eq!(p.rows.iter().filter(|r| r.latency.is_none()).count(), 1);
+}
+
+#[test]
 fn memory_growth_fails_memory_and_warm_up_does_not() {
     let grow = Change {
         sample: Some(|i, s| {
