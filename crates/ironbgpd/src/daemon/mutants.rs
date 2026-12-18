@@ -324,6 +324,20 @@ pub(crate) enum Mutant {
     /// before #528: a panicking handler unwinds only its connection's task.
     PanicsUncaught,
 
+    // management/connections.rs
+    /// Any number of management connections is served and may be starting,
+    /// as before #624.
+    ConnectionsUnlimited,
+    /// A newer connection is closed, not the oldest, when the places for
+    /// connections that are starting are taken.
+    NewestDisplaced,
+    /// A connection that fails to start never gives back a place.
+    PlaceLeakedOnFailedStart,
+
+    // management/request_limits.rs
+    /// Withdrawals and originations take places from the same lanes.
+    WithdrawalsShareLanes,
+
     // originated_store.rs
     /// An origination written ahead and overtaken by a later-written change
     /// to its prefix (dirty, ADR-088) is applied as it is, not written
