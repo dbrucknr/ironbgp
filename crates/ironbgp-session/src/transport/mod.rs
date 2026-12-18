@@ -231,12 +231,19 @@ enum CollisionPurpose {
 /// as a candidate would each wait for an OPEN the other withholds. A
 /// `GracefulRestart`-purpose candidate is not sent one (see
 /// `stage_collision_candidate`).
+///
+/// `counted_hold` is the `IdleHoldTime` that answered a failure of the
+/// session's own connection while this candidate waited, `None` if there was
+/// none. If the candidate is adopted, that failure was the loss of a duplicate
+/// and is taken back (`Damping::attempt_goes_on`, #611). It goes with the
+/// candidate otherwise, and the failure stays counted.
 struct CollisionCandidate<T: BgpTransport> {
     link: Link<T>,
     identity: ConnectionIdentity,
     open: Option<OpenMessage>,
     purpose: CollisionPurpose,
     sent_open: Option<OpenMessage>,
+    counted_hold: Option<Duration>,
 }
 
 /// Cease with `subcode`: the NOTIFICATION that closes a candidate this side
@@ -1213,11 +1220,9 @@ impl<T: BgpTransport> Session<T> {
                 self.termination_reason = reason.unwrap_or_else(|| local_reason(&outputs));
             }
             if !self.execute(outputs) {
-                // A TCP send failed; feed TcpFailed back into the FSM.
                 // The reason already set stands: a NOTIFICATION this side
                 // generated still counts when it could not be written.
-                let recovery = self.fsm.process(FsmInput::TcpFailed);
-                let _ = self.execute(recovery);
+                self.write_failed();
             }
             self.refused_by_peer = false;
             #[cfg(test)]
@@ -1393,7 +1398,7 @@ impl<T: BgpTransport> Session<T> {
 
                 result = flush_pending(out) => {
                     if let Err(e) = result {
-                        self.connection_failed(format!("error writing to the peer: {e}"));
+                        self.note_write_error(&e);
                         self.drop_connection();
                         return FsmInput::TcpFailed;
                     }
@@ -1561,7 +1566,7 @@ impl<T: BgpTransport> Session<T> {
         };
         // This side was closing the connection anyway, and has logged why.
         if !closing {
-            self.connection_failed(format!("error writing to the peer: {e}"));
+            self.note_write_error(&e);
         }
         self.drop_connection();
         false
@@ -1611,8 +1616,8 @@ impl<T: BgpTransport> Session<T> {
         if queued == 0 {
             return None;
         }
-        let failed = matches!(link.out.try_flush(), Some(Err(_)));
-        if failed {
+        if let Some(Err(e)) = link.out.try_flush() {
+            self.note_write_error(&e);
             self.drop_connection();
             return Some(FsmInput::TcpFailed);
         }
@@ -2137,6 +2142,7 @@ impl<T: BgpTransport> Session<T> {
             open: None,
             purpose,
             sent_open,
+            counted_hold: None,
         });
         self.deadlines.arm(
             Timer::CandidateOpen,
@@ -2448,6 +2454,8 @@ impl<T: BgpTransport> Session<T> {
                     "BGP collision: adopting validated candidate connection, closing existing"
                 );
                 let outputs = self.fsm.process(FsmInput::CollisionDetected);
+                // The FSM has given this connection up. That the Cease could
+                // not be written on it is no failure of the candidate's.
                 let _ = self.execute(outputs);
             }
             State::Established => {
@@ -2468,6 +2476,7 @@ impl<T: BgpTransport> Session<T> {
                 // keys on (TerminationReason::Unclean).
                 self.termination_reason = TerminationReason::Unclean;
                 let outputs = self.fsm.process(FsmInput::CollisionDetected);
+                // Sends nothing (RFC 4724 §5), so no send can fail.
                 let _ = self.execute(outputs);
             }
             // The session's connection failed and took it to Idle (issue
@@ -2492,6 +2501,7 @@ impl<T: BgpTransport> Session<T> {
                      collision candidate"
                 );
                 let outputs = self.fsm.process(FsmInput::AutomaticStartPassive);
+                // Sends nothing, so no send can fail.
                 let _ = self.execute(outputs);
                 if self.fsm.state() == State::Idle {
                     // The FSM would not start (RFC 7607 §2, a local AS of 0):
@@ -2505,6 +2515,15 @@ impl<T: BgpTransport> Session<T> {
             }
         }
 
+        self.adopt_candidate(candidate, open);
+    }
+
+    /// Makes `candidate`, whose OPEN is `open`, the session's connection. The
+    /// FSM is in Active or Connect.
+    fn adopt_candidate(&mut self, candidate: CollisionCandidate<T>, open: OpenMessage) {
+        if let Some(hold) = candidate.counted_hold {
+            self.damping.attempt_goes_on(hold);
+        }
         let sent_open = candidate.sent_open;
         self.link = Some(candidate.link);
         self.transport_identity = Some(candidate.identity);
@@ -2535,11 +2554,16 @@ impl<T: BgpTransport> Session<T> {
                 _ => true,
             });
         }
-        let _ = self.execute(outputs);
+        let open_sent = self.execute(outputs);
+        // The peer's OPEN had arrived before ours could fail, so the FSM hears
+        // of it first, and of the failure in OpenConfirm either way.
         let outputs = self
             .fsm
             .process(FsmInput::MessageReceived(BgpMessage::Open(open)));
-        let _ = self.execute(outputs);
+        let keepalive_sent = self.execute(outputs);
+        if !(open_sent && keepalive_sent) {
+            self.write_failed();
+        }
     }
 
     /// The decision `try_resolve_pending_candidate` acts on, for a validated
@@ -2680,8 +2704,8 @@ impl<T: BgpTransport> Session<T> {
     }
 
     /// Execute a batch of FSM outputs. Never blocks. Returns `false` if a TCP
-    /// send failed; the caller is responsible for feeding
-    /// [`FsmInput::TcpFailed`] back to the FSM.
+    /// send failed; the caller then calls [`Self::write_failed`], unless the
+    /// FSM has given that connection up already.
     ///
     /// A failed send drops the connection but does not abandon the batch. The
     /// FSM has already changed state, so the outputs that follow (timers,
@@ -2823,6 +2847,14 @@ impl<T: BgpTransport> Session<T> {
         all_sent
     }
 
+    /// Tell the FSM that [`Self::execute`] lost the connection: RFC 4271
+    /// §8.1.4 Event 18, `TcpConnectionFails`.
+    fn write_failed(&mut self) {
+        let outputs = self.fsm.process(FsmInput::TcpFailed);
+        // No state answers Event 18 with a message, so no send can fail.
+        let _ = self.execute(outputs);
+    }
+
     /// Arm the `IdleHoldTimer` for the next automatic restart, or leave the
     /// session in Idle if RFC 4486 §4's bound on consecutive retries is
     /// reached.
@@ -2846,6 +2878,13 @@ impl<T: BgpTransport> Session<T> {
                 "session is Idle; restarting after the IdleHoldTime"
             );
             self.deadlines.arm(Timer::IdleHold, now + hold);
+            // A Graceful Restart candidate is no duplicate: it was made to
+            // replace an Established session, whose end counts as always.
+            if let Some(candidate) = &mut self.pending_collision_candidate
+                && candidate.purpose == CollisionPurpose::Collision
+            {
+                candidate.counted_hold = Some(hold);
+            }
         } else {
             self.deadlines.cancel(Timer::IdleHold);
             tracing::error!(
@@ -2923,6 +2962,16 @@ impl<T: BgpTransport> Session<T> {
                 FsmInput::TcpFailed
             }
         }
+    }
+
+    /// Reports that writing to the peer failed, as a read error is reported: in
+    /// Established with a WARN, since the daemon's `session down` does not say
+    /// why, and before it by [`Self::connection_failed`].
+    fn note_write_error(&mut self, e: &io::Error) {
+        if self.fsm.is_established() {
+            tracing::warn!(peer = %self.config.peer_addr, error = %e, "error writing to the peer");
+        }
+        self.connection_failed(format!("error writing to the peer: {e}"));
     }
 
     /// Notes that the session's connection, or its attempt at one, has failed
@@ -3303,10 +3352,12 @@ async fn close_step<T: BgpTransport>(link: Option<&mut Link<T>>) -> CloseStep {
 
 #[cfg(test)]
 mod tests {
+    mod collision_failures;
     mod error_paths;
     mod failed_connection_log;
     mod gr_collision_override;
     mod link_port;
+    mod recovery_damping;
     mod session_log;
 
     use std::io;
