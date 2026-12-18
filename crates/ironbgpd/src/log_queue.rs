@@ -272,13 +272,11 @@ impl<W: Write> Output<W> {
         let mut written = 0;
         while written < lines.len() {
             let chunk = &lines[written..lines.len().min(written + CHUNK)];
-            match self.write_some(chunk) {
-                Ok(n) => written += n,
-                Err(_) => {
-                    self.torn = written > 0 && lines[written - 1] != b'\n';
-                    return count_lines(&lines[written..]);
-                }
-            }
+            let Ok(n) = self.write_some(chunk) else {
+                self.torn = written > 0 && lines[written - 1] != b'\n';
+                return count_lines(&lines[written..]);
+            };
+            written += n;
             progressed();
         }
         0
@@ -308,7 +306,7 @@ impl<W: Write> Output<W> {
 }
 
 fn count_lines(text: &[u8]) -> u64 {
-    text.iter().filter(|byte| **byte == b'\n').count() as u64
+    text.split_inclusive(|byte| *byte == b'\n').count() as u64
 }
 
 thread_local! {

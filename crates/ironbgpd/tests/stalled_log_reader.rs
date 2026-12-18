@@ -300,6 +300,7 @@ async fn a_log_nobody_reads_stops_neither_keepalives_nor_changes() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
+    let before = daemon.log.text().len();
     daemon.log.set_paused(false);
     let deadline = Instant::now() + TIMEOUT;
     loop {
@@ -326,6 +327,9 @@ async fn a_log_nobody_reads_stops_neither_keepalives_nor_changes() {
     let text = daemon.log.to_the_end();
     assert_whole_lines(&text);
     assert!(text.contains("ironbgpd stopped"), "{text}");
+    // ADR-094: what is not above INFO may fill half of 4 MiB.
+    let kept = text.len() - before;
+    assert!(kept > 2 * 1024 * 1024, "only {kept} bytes were kept");
 }
 
 /// A reader that is slow, but reads, gets every line: those of a batch far
