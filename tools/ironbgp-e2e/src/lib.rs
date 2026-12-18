@@ -6597,6 +6597,39 @@ impl FrrHarness {
     /// Panics if Docker is not running, the FRR image is missing (run `just
     /// e2e-images`), or the BGP session does not reach `Established` within 30 s.
     pub async fn with_routes(routes: &[&str]) -> Self {
+        Self::start(|ironbgpd_ip| write_frr_config(routes, ironbgpd_ip))
+            .await
+            .0
+    }
+
+    /// [`new`](Self::new) with an FRR that refuses its neighbors for about
+    /// `hold_secs` after it has read its configuration, instead of the usual
+    /// 1 s. Also returns how long the FRR container took to become healthy.
+    ///
+    /// bgpd holds its neighbors until the route-map delay-timer runs out if a
+    /// route-map changed while the configuration was read (`bgp_config_end` in
+    /// FRR's `bgpd/bgp_vty.c`). The route-map here is applied to nothing.
+    ///
+    /// # Panics
+    ///
+    /// As [`with_routes`](Self::with_routes).
+    pub async fn with_neighbors_held_at_startup(hold_secs: u16) -> (Self, Duration) {
+        Self::start(|ironbgpd_ip| {
+            let mut config = write_frr_config(&[], ironbgpd_ip);
+            write!(
+                config,
+                "bgp route-map delay-timer {hold_secs}\nroute-map UNUSED permit 10\nexit\n"
+            )
+            .expect("write frr route-map hold");
+            config
+        })
+        .await
+    }
+
+    /// Starts FRR with the configuration `write_config` makes for ironbgpd's
+    /// address, then ironbgpd, and waits for the session. Returns the harness
+    /// and the time from starting the FRR container until it was healthy.
+    async fn start(write_config: impl FnOnce(&str) -> NamedTempFile) -> (Self, Duration) {
         let test_id = alloc_test_id();
         let grpc_host_port = alloc_grpc_port();
         let network_name = format!("ironbgp-frr-test-{test_id}");
@@ -6605,9 +6638,10 @@ impl FrrHarness {
         let frr_ip_str = frr_peer_ip(network.subnet());
         let ironbgp_ip_str = frr_ironbgpd_ip(network.subnet());
 
-        let frr_config = write_frr_config(routes, &ironbgp_ip_str);
+        let frr_config = write_config(&ironbgp_ip_str);
         let frr_config_path = frr_config.path().to_str().unwrap().to_owned();
 
+        let frr_started = std::time::Instant::now();
         let frr = docker_start_with_caps(
             &format!("frr-{test_id}"),
             FRR_IMAGE,
@@ -6622,6 +6656,7 @@ impl FrrHarness {
         );
 
         wait_container_healthy(&frr.0, Duration::from_secs(60));
+        let frr_healthy_after = frr_started.elapsed();
 
         let ironbgpd_config = write_daemon_config_frr(&[(frr_ip_str.parse().unwrap(), 65001)]);
         let ironbgpd_config_path = ironbgpd_config.path().to_str().unwrap().to_owned();
@@ -6648,7 +6683,7 @@ impl FrrHarness {
 
         let frr_container_id = frr.0.clone();
         let ironbgp_container_id = ironbgpd.0.clone();
-        FrrHarness {
+        let harness = FrrHarness {
             _frr: frr,
             _ironbgpd: ironbgpd,
             _frr_config: frr_config,
@@ -6659,7 +6694,8 @@ impl FrrHarness {
             frr_ip,
             ironbgpd_ip: ironbgp_ip_str.parse().unwrap(),
             _network: network,
-        }
+        };
+        (harness, frr_healthy_after)
     }
 }
 
