@@ -1104,6 +1104,17 @@ jitter item in `TODO.md`.
 
 ### Consequences
 
+- *2026-12-18 (#611, owner decision):* damping counts failed attempts to recover the peer,
+  not connections. RFC 4271 §8.2.2 allows damping after a collision and says nothing of the
+  accounting. A duplicate that a collision (§6.8) discards while the session carries on over
+  the other connection does not count. If the other then fails before Established, the two
+  are one failure. Whether a connection was such a duplicate is known only once the
+  candidate is adopted, so the failure is counted at once, which paces the retry if nothing
+  comes of the candidate, and taken back at the adoption (`Damping::attempt_goes_on`). Only
+  that one failure is taken back, never those before it. The end of an Established session
+  that a Graceful Restart candidate replaces (RFC 4724 §5) is not a duplicate's, and counts.
+  Before, a peer that resolved the collision first had each attempt counted twice: 2 s, 8 s,
+  32 s where 1 s, 2 s, 4 s was meant.
 - A lost session redials after about 1 s; a dial that then fails waits
   `connect_retry_time` in Active, accepting the peer's connection.
 - A peer that answers every OPEN with Administrative Shutdown stops being dialled after

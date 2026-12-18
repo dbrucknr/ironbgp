@@ -28,7 +28,7 @@ type Dial = tokio::sync::oneshot::Sender<io::Result<TcpStream>>;
 
 pub(super) const SECOND: Duration = Duration::from_secs(1);
 /// Longer than every timer of the session together.
-pub(super) const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Both ends of a loopback connection. No `await`, so the paused clock cannot
 /// move on meanwhile. The second end has to be kept: the first has no peer
