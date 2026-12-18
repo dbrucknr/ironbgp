@@ -710,6 +710,22 @@ fn a_workload_not_as_planned_is_not_complete() {
     }
 }
 
+/// Each timed phase lasts as long as the plan says, whatever the others do.
+#[test]
+fn a_phase_shorter_than_planned_is_not_complete() {
+    for (kind, was) in [("steady", 10.0), ("burst", 4.0), ("quiet", 4.0)] {
+        let j = edited(&format!("short-{kind}"), rec::PLAN, |t| {
+            let mut v: Value = serde_json::from_str(t).unwrap();
+            assert_eq!(v["params"][kind], json!(was));
+            v["params"][kind] = json!(was + 1.0);
+            v.to_string()
+        });
+        assert_eq!(failed(&j), [judge::COMPLETE], "{kind}");
+        let text = format!("{:#?}", j.findings);
+        assert!(text.contains(&format!("lasted {was:.1} s of")), "{text}");
+    }
+}
+
 /// No record may be absent, or cut short, and the run pass.
 #[test]
 fn a_missing_or_torn_record_never_passes() {
