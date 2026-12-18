@@ -144,8 +144,15 @@ docker run -d --name ironbgpd --network host \
   ghcr.io/dbrucknr/ironbgp:main /etc/ironbgpd/ironbgpd.toml
 ```
 
-The image's `HEALTHCHECK` asks `/readyz` on port `9180`, so set
-`health_port = 9180` (or change `IRONBGP_HEALTH_PORT`). The directory is
+Set `health_port = 9180` (or change `IRONBGP_HEALTH_PORT`) for the image's
+`HEALTHCHECK`, which then asks `/livez` there. Healthy means started and
+answering, not ready: alert on `/readyz`, because restarting a daemon that is
+only not ready drops its sessions. Without a health listener the check asks the
+management API on its default port, `50051`; with another `grpc_port`, set
+`IRONBGP_GRPC_PORT` to it. The check runs inside the container and needs no port
+published and no address wider than loopback
+([details](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#health-and-supervision)).
+The directory is
 mounted read-write because the daemon writes its
 [saved state](#persistent-state) beside the configuration. Add `NET_ADMIN`
 only if the container should install kernel routes; binding port 179 inside a

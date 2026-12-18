@@ -127,7 +127,9 @@ pub const GOBGPD_BGP_PORT: u16 = 179;
 /// RTR listen port inside the mock RTR server container (RFC 8210 default).
 pub const MOCK_RTR_PORT: u16 = 3323;
 
-/// gRPC management port inside the ironbgpd container.
+/// gRPC management port inside the ironbgpd container. Set explicitly in every
+/// configuration here; the daemon's default is 50051, which `tests/health.rs`
+/// covers.
 pub const IRONBGPD_GRPC_PORT: u16 = 51_200;
 
 /// Prometheus metrics port inside the ironbgpd container, used by
@@ -137,7 +139,7 @@ pub const IRONBGPD_METRICS_PORT: u16 = 51_300;
 
 /// Health endpoint port inside the ironbgpd container, the image's default
 /// `IRONBGP_HEALTH_PORT`, so that [`Harness`]'s containers report healthy
-/// only once `/readyz` does.
+/// only once `/livez` says the daemon has started.
 pub const IRONBGPD_HEALTH_PORT: u16 = 9180;
 
 /// The `[daemon]` line every fixture here needs to be reachable from the test

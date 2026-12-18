@@ -95,7 +95,7 @@ has a Compose example.
 | Listener | Setting | Default | Notes |
 |---|---|---|---|
 | BGP | `bgp_port` | `179`, every address | Inbound sessions; the daemon also dials each peer's `port` (default 179) |
-| gRPC management API | `grpc_port`, `[daemon.management] address` | `50051` on `127.0.0.1` | The container image's documented port is `51200`. A non-loopback address needs mutual TLS ([Configuration](configuration.md#management-api)) |
+| gRPC management API | `grpc_port`, `[daemon.management] address` | `50051` on `127.0.0.1` | The container image exposes the same port. A non-loopback address needs mutual TLS ([Configuration](configuration.md#management-api)) |
 | Health (`/livez`, `/readyz`) | `health_port`, `health_address` | off; `127.0.0.1` | The container image's `HEALTHCHECK` expects `9180` |
 | Prometheus `/metrics` | `metrics_port`, `metrics_address` | off; `127.0.0.1` | Conventional port `9179`. No authentication; firewall any wider address |
 | RPKI (RTR) | `[daemon.rpki]` | not configured | Outbound connection to the cache |

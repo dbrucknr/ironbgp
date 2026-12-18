@@ -7,8 +7,8 @@
 `ironbgpd` answers two HTTP questions: "is the process alive?" (`/livez`)
 and "is it doing its job?" (`/readyz`), each with a list of reasons when the
 answer is no. It also publishes Prometheus metrics for sessions, routes and
-the kernel. Point your supervisor at the first, your load balancer or
-orchestrator at the second, and your alerting at the third.
+the kernel. Anything that can restart the daemon may act on
+the first only; alert on the second and the third.
 
 The authoritative lists are
 [ARCHITECTURE.md, Supervision and health](https://github.com/dbrucknr/ironbgp/blob/main/ARCHITECTURE.md#supervision-and-health)
@@ -41,6 +41,11 @@ are stable; `detail` is for people.
 replayed its originated routes. Watch sessions with metrics (below), and
 replay with the `replay_timeout` hold
 ([PERSISTENCE.md](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/PERSISTENCE.md#holding-sessions-until-the-controller-has-replayed)).
+
+**Do not restart the daemon because it is not ready.** A restart drops every
+session and withdraws every originated route. The container image's
+`HEALTHCHECK` therefore reports unhealthy only a daemon that has not started or
+does not answer ([Container image](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#health-and-supervision)).
 
 **Nothing restarts the daemon but you.** A lost required task ends the process
 with status 1, abruptly (no NOTIFICATION; installed kernel routes stay until
