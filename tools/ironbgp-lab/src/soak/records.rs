@@ -15,7 +15,7 @@ pub const PHASES: &str = "phases.jsonl";
 pub const SAMPLES: &str = "samples.jsonl";
 pub const ROUTER: &str = "router.jsonl";
 pub const CHECKPOINTS: &str = "checkpoints.jsonl";
-pub const PROCESS: &str = "process.jsonl";
+pub const PROCESS: &str = "logs/process.jsonl";
 pub const LOG: &str = "logs/ironbgpd.log";
 pub const CAPTURE: &str = "capture/session.pcap";
 pub const TCPDUMP: &str = "capture/tcpdump.stderr";
@@ -207,7 +207,7 @@ impl Checkpoint {
     }
 }
 
-/// `process.jsonl`, written by the speaker's entrypoint.
+/// `logs/process.jsonl`, written by the speaker's entrypoint.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProcessEvent {
     pub t: f64,

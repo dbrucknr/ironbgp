@@ -245,7 +245,7 @@ pub fn judge(dir: &Path) -> Result<Judged, String> {
     complete(&mut out, p, &end, &phases, &requests);
     routes(&mut out, dir, p, &end);
     blocking(&mut out, dir, l, &asks, &phases, &end);
-    let scan = capture(&mut out, dir, l, &asks, &phases, &end);
+    let scan = capture(&mut out, dir, &plan, &asks, &phases, &end);
     let latency = latency(&mut out, l, &scan, &phases);
     sessions(&mut out, dir, &inside, &scan, l, &end);
     let cycles = cycles(&phases, &inside);
@@ -614,13 +614,14 @@ struct Scan {
 fn capture(
     out: &mut Out,
     dir: &Path,
-    l: &Limits,
+    plan: &Plan,
     asks: &[Ask],
     phases: &[Phase],
     end: &End,
 ) -> Scan {
+    let l = &plan.limits;
     let mut scan = Scan::default();
-    let mut matcher = Matcher::new(asks.iter().cloned());
+    let mut matcher = Matcher::new(asks.iter().cloned(), plan.params.pool);
     let mut marks: Vec<(f64, f64)> = Vec::new();
     let loads: Vec<&Phase> = phases
         .iter()

@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use serde::Serialize;
 
+use super::model::members;
 use super::records::{Ask, Phase, PhaseKind, Set};
 
 /// What was going on when the request was made.
@@ -32,7 +33,7 @@ pub struct Change {
     pub took: Option<f64>,
 }
 
-/// Matches single requests with the arrivals of their prefixes.
+/// Matches requests for pool addresses with the arrivals of their prefixes.
 #[derive(Default)]
 pub struct Matcher {
     waiting: HashMap<usize, VecDeque<Ask>>,
@@ -42,13 +43,15 @@ pub struct Matcher {
 }
 
 impl Matcher {
-    /// The single requests of a run, in order.
+    /// The requests of a run, in order, and the pool's size. Those after the
+    /// cycles, which withdraw the pool in one go, are matched like the rest:
+    /// [`place`] then leaves them out.
     #[must_use]
-    pub fn new(asks: impl IntoIterator<Item = Ask>) -> Self {
+    pub fn new(asks: impl IntoIterator<Item = Ask>, pool: usize) -> Self {
         let mut m = Matcher::default();
-        for a in asks {
-            if a.set == Set::Pool && a.count == 1 {
-                m.waiting.entry(a.first).or_default().push_back(a);
+        for a in asks.into_iter().filter(|a| a.set == Set::Pool) {
+            for i in members(&a, pool) {
+                m.waiting.entry(i).or_default().push_back(a.clone());
             }
         }
         m
@@ -227,12 +230,13 @@ mod tests {
 
     #[test]
     fn requests_are_matched_in_order_per_address() {
-        let mut m = Matcher::new([
+        let asks = [
             ask(0, 1.0, 5, true),
             ask(1, 1.5, 6, true),
             ask(2, 3.0, 5, false),
             ask(3, 5.0, 5, true),
-        ]);
+        ];
+        let mut m = Matcher::new(asks, 10);
         m.arrived(5, true, 1.25);
         m.arrived(5, false, 3.5);
         // Before it was asked for, and an address nobody asked for.
