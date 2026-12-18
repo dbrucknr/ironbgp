@@ -208,6 +208,45 @@ mod tests {
         let line = captured.one("originated routes changed");
         assert_eq!(line.field("originated_ipv4"), Some("7"));
     }
+
+    /// The heartbeat pumps a session whose wake-up was lost: its queue was
+    /// full, has been read, and the wait for room never came back.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_heartbeat_pumps_a_session_whose_wake_up_was_lost() {
+        let peer = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
+        let (mut state, _receivers) = make_state(64497, &[(peer, 64496)]);
+        let (updates, mut queue) = tokio::sync::mpsc::channel(1);
+        let filler = ironbgp_session::message::UpdateMessage {
+            withdrawn: vec!["0.0.0.0/0".parse().unwrap()],
+            attributes: vec![],
+            announced: vec![],
+        };
+        updates.try_send(filler).unwrap();
+        state.update_senders.insert(peer, updates);
+        // Owes an End-of-RIB, and has no room for it.
+        state.on_established(
+            peer,
+            Ipv4Addr::new(192, 0, 2, 10),
+            ironbgp_types::PeerType::External,
+            64496,
+            90,
+            &[],
+            None,
+        );
+        state.flush_pending();
+        let first = queue.try_recv().unwrap();
+        assert!(!first.withdrawn.is_empty(), "not the filler");
+        assert!(queue.try_recv().is_err(), "there was room for one");
+        assert!(state.has_outbound_work(), "nothing is owed");
+        let state = Arc::new(RwLock::new(state));
+
+        super::on_heartbeat(&state).await;
+
+        let sent = queue.try_recv().expect("the heartbeat pumps the session");
+        // RFC 4724 §2: End-of-RIB is an UPDATE with nothing in it.
+        assert!(sent.withdrawn.is_empty() && sent.announced.is_empty());
+    }
+
     /// Issue #623: the summary is logged with the state lock released, so an
     /// output that blocks, whatever it is, cannot hold up a writer.
     #[tokio::test(flavor = "current_thread")]

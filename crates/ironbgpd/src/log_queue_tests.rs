@@ -307,6 +307,17 @@ fn failed_writes_are_counted_and_reported_when_writing_works_again() {
     assert_eq!(pipe.lines(), ["lost 0 2", "three"]);
 }
 
+/// A failed write loses every line it held, and each is counted.
+#[test]
+fn each_line_of_a_failed_write_is_counted() {
+    let pipe = Pipe::default();
+    pipe.set(|p| p.space = Some(0));
+    let queue = queue(LIMIT, &pipe);
+    queue.push(Level::INFO, b"one\ntwo\nthree\n");
+    assert!(queue.flush(SOON));
+    assert_eq!(queue.usage().lost, lost(0, 3));
+}
+
 /// A line that a full disk cuts short is ended before the next one starts, so
 /// the next one is whole. One that was whole is not followed by an empty line.
 #[test]
