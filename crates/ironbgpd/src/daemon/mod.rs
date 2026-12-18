@@ -5,7 +5,7 @@
 //! | Layer | Modules |
 //! |---|---|
 //! | Domain rules (no I/O) | `peering`, `ingress`, `blackhole`, `closing`, `gr_rules`, `stale_timer` |
-//! | State and use cases | `state`, `rib_snapshot`, `peer_stats`, `peer`, `route`, `import`, `fib`, `policy`, `policy_store`, `origination`, `gr`, `deferral`, `startup_gate`, `replay`, `outbound_queue`, `pump`, `export_status` |
+//! | State and use cases | `state`, `rib_snapshot`, `peer_stats`, `peer`, `route`, `import`, `fib`, `policy`, `policy_store`, `origination`, `originated_limit`, `gr`, `deferral`, `startup_gate`, `replay`, `outbound_queue`, `pump`, `export_status` |
 //! | Driving adapters | `event_loop` (sessions and timers), `command` (management port), `rpki_feed` |
 //! | Composition root | `bootstrap` |
 //!
@@ -86,6 +86,7 @@ mod max_prefix_cease;
 mod mrai;
 #[cfg(test)]
 pub(crate) mod mutants;
+pub(crate) mod originated_limit;
 mod origination;
 pub(crate) mod outbound_queue;
 mod peer;

@@ -715,6 +715,17 @@ where
                 peers.join(",")
             })
         });
+        // ADR-093: degraded, never not ready; nothing is wrong with the
+        // routes already originated.
+        let limit = Arc::clone(&guard.originated_limit);
+        health.probe(
+            Condition::OriginatedRoutesNearLimit,
+            Need::Optional,
+            move || limit.near_limit(),
+        );
+        // Once the exporter is installed.
+        let [v4, v6] = guard.originated_limit.max();
+        crate::metrics::init_originated_limit(v4, v6);
         // ADR-062: after the replay timeout, until `CompleteReplay`.
         let replay_timed_out = guard.replay_timed_out.subscribe();
         health.probe(Condition::ReplayIncomplete, Need::Optional, move || {
@@ -1448,6 +1459,7 @@ where
         config_capabilities,
     );
     state.startup_gate = startup_gate;
+    state.originated_limit = super::originated_limit::OriginatedLimit::of(&cfg.daemon);
     state.close_drains = close_drains;
     state.peer_context = crate::validation::PeerContext::of(&cfg.daemon);
     state

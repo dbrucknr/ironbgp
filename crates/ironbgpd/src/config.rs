@@ -636,6 +636,40 @@ pub struct DaemonConfig {
     /// ```
     #[serde(default)]
     pub originated_route_store: Option<PathBuf>,
+    /// The most IPv4 routes the management API may have originated at once
+    /// (ADR-093). An `OriginateRoute` or `OriginateRoutes` call that would
+    /// take the count past it is refused whole with `RESOURCE_EXHAUSTED`:
+    /// nothing is applied and every route already originated stays.
+    /// Originating a prefix that is already originated adds nothing to the
+    /// count, and a withdrawal is always accepted. Unset (the default), there
+    /// is no limit, and `ironbgpd check` warns. Must be at least 1.
+    ///
+    /// Set it below the maximum-prefix limit of every router that receives
+    /// the routes, and within this host's memory: both of those remove every
+    /// originated route at once when they are reached.
+    ///
+    /// The file is read at start only. Before lowering the limit, check that
+    /// it still covers the controller's whole table: after the restart a
+    /// replay is refused past it like any other change.
+    ///
+    /// ```toml
+    /// [daemon]
+    /// local_as                 = 65001
+    /// bgp_id                   = "10.0.0.1"
+    /// max_originated_routes_v4 = 1000000
+    /// max_originated_routes_v6 = 200000
+    /// ```
+    #[serde(default)]
+    pub max_originated_routes_v4: Option<NonZeroUsize>,
+    /// The most IPv6 routes the management API may have originated at once;
+    /// see `max_originated_routes_v4`. The two families are counted apart.
+    #[serde(default)]
+    pub max_originated_routes_v6: Option<NonZeroUsize>,
+    /// `/readyz` reports `originated_routes_near_limit` (degraded, still
+    /// ready) while a family has originated at least this percentage of its
+    /// limit: 1 to 100, default 90. No effect without a limit.
+    #[serde(default = "default_originated_routes_warn_percent")]
+    pub originated_routes_warn_percent: u8,
     /// RPKI Route Origin Validation via the RTR protocol (RFC 8210 / RFC 6810).
     ///
     /// When present, ironbgpd connects to an external RPKI validator
@@ -900,6 +934,13 @@ impl TryFrom<RpkiConfigFile> for RpkiConfig {
             max_answer_records: file.max_answer_records,
         })
     }
+}
+
+/// `[daemon] originated_routes_warn_percent` when unset.
+pub(crate) const DEFAULT_ORIGINATED_ROUTES_WARN_PERCENT: u8 = 90;
+
+fn default_originated_routes_warn_percent() -> u8 {
+    DEFAULT_ORIGINATED_ROUTES_WARN_PERCENT
 }
 
 fn default_max_answer_records() -> NonZeroUsize {

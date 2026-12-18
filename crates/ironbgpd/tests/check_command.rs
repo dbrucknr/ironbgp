@@ -104,7 +104,9 @@ fn ports() -> String {
     format!("grpc_port = {grpc}\nbgp_port = {bgp}\nhealth_port = {health}\n")
 }
 
-const BASE: &str = "[daemon]\nlocal_as = 65001\nbgp_id = \"10.0.0.1\"\n";
+/// With the limits whose absence is itself a warning (ADR-093).
+const BASE: &str = "[daemon]\nlocal_as = 65001\nbgp_id = \"10.0.0.1\"\n\
+                    max_originated_routes_v4 = 1000\nmax_originated_routes_v6 = 1000\n";
 
 fn peer(address: &str, remote_as: u32, extra: &str) -> String {
     format!("\n[[peers]]\naddress = \"{address}\"\nremote_as = {remote_as}\n{extra}")
@@ -405,6 +407,25 @@ fn a_peer_in_both_is_a_warning_not_an_error() {
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert!(
         stderr(&output).contains("has no effect"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(stdout(&output).contains("1 warning"), "{}", stdout(&output));
+}
+
+/// #621: `check` warns that nothing limits originated routes, and still
+/// accepts the configuration.
+#[test]
+fn check_warns_when_originated_routes_have_no_limit() {
+    let site = Site::new(&format!(
+        "[daemon]\nlocal_as = 65001\nbgp_id = \"10.0.0.1\"\n{}{}",
+        ports(),
+        peer("192.0.2.1", 65002, "")
+    ));
+    let output = site.check();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("max_originated_routes_v4/max_originated_routes_v6: is not set"),
         "{}",
         stderr(&output)
     );

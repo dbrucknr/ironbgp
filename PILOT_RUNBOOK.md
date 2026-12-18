@@ -70,7 +70,7 @@ current state in the linked gate or issue, not here.
 | Coordinated shutdown, PR-3 ([#233]) | Section 4 and 5 rely on it. Not covered: [#342], [#343]. Since [#344] a NOTIFICATION is no longer lost to a reset when the peer is still sending; a drain that times out is logged and counted (ADR-058), and on a `withdraw` stop exits `3` (ADR-075). A Graceful Restart router without "N" keeps our routes across a `retain` stop since [#340] (no NOTIFICATION; shown with GoBGP, not the router) | [PR-3](PRODUCTION_READINESS.md#pr-3-implement-coordinated-startup-and-graceful-shutdown) |
 | Readiness, PR-5 ([#235]) | A dead session task is detected, not recovered ([#223]) | [PR-5](PRODUCTION_READINESS.md#pr-5-supervise-required-background-tasks-and-expose-meaningful-readiness) |
 | Advertise only what is forwarded, PR-12 ([#317]) | Relevant only with `fib_install = true` (section 2) | [PR-12](PRODUCTION_READINESS.md#pr-12-do-not-advertise-what-the-host-does-not-forward) |
-| Limit on originated routes, PR-13 ([#621]) | Without it, a block list that outgrows the router's maximum-prefix or the host's memory loses every block at once. Until it lands, the operator sets the router's maximum-prefix well above the expected peak, watches `ironbgpd_bgp_originated_routes` against it, and the controller caps what it sends | [PR-13](PRODUCTION_READINESS.md#pr-13-refuse-originations-past-a-configured-limit-before-any-limit-removes-every-route), [#621] |
+| Limit on originated routes, PR-13 ([#621]) | Without it, a block list that outgrows the router's maximum-prefix or the host's memory loses every block at once. Implemented (ADR-093) and off until set: set `max_originated_routes_v4`/`_v6` below the router's maximum-prefix limit and within the host's memory ([section 2](#limit-on-originated-routes)). Not yet shown against the pilot's router | [PR-13](PRODUCTION_READINESS.md#pr-13-refuse-originations-past-a-configured-limit-before-any-limit-removes-every-route), [#621] |
 | Upgrade and rollback contracts, PR-8 ([#238]) | Section 5. This runbook does not satisfy PR-8's "operator runbook" criterion: it covers a pilot rollback, not version compatibility | [PR-8](PRODUCTION_READINESS.md#pr-8-define-compatibility-upgrade-and-rollback-contracts), [#238] |
 
 **Go/no-go.** Go only when each box is ticked, and record who ticked it and when:
@@ -118,6 +118,15 @@ Router-side guard rails ([#288] scope), configured on the null-routing peer, not
 a **maximum-prefix limit** on the `ironbgpd` neighbour, sized from the profile's peak `routes`
 plus headroom, and an **import filter** that accepts only the agreed block scope, prefix lengths
 and community. Their exact form and behaviour on the target router is **unverified** ([#287]).
+
+### Limit on originated routes
+
+| | |
+|---|---|
+| Meaning | `max_originated_routes_v4`/`_v6` (`[daemon]`): an origination that would take a family past its limit is refused whole with `RESOURCE_EXHAUSTED`, before anything is applied; withdrawals and changes to existing routes are always accepted (ADR-093; *test* `crates/ironbgpd/tests/originated_limit.rs`) |
+| Default | none: no limit, and `ironbgpd check` warns |
+| What matters here | The router's maximum-prefix limit and the host's memory each remove **every** block when reached; this one removes none. So it must be the first reached: `expected peak < max_originated_routes < router maximum-prefix`, and the memory at that count, measured, within the host's budget. A refused block is **not in place**: alert on `increase(ironbgpd_originated_routes_refused_total[5m]) > 0`, and on `/readyz` degraded `originated_routes_near_limit` (from `originated_routes_warn_percent`, default 90). That reason must not trigger a restart, which would lose every block. The limit is read at start only; lowering it below the table has the next replay refused in part |
+| Question for the site | What is the router's maximum-prefix for this session, does it count other sources, and is its action a teardown or a warning? What does the controller do with `RESOURCE_EXHAUSTED`, during normal work and during a replay? |
 
 ### Graceful Restart and stale-route timers
 
@@ -383,6 +392,7 @@ The categories are [#288]'s. Thresholds are operator values.
 | Session state | `ironbgpd_bgp_session_up == 0`; `increase(ironbgpd_bgp_sessions_terminated_total[10m]) > 0` by `reason`; the same on the router for both neighbours | [Metrics reference](crates/ironbgpd/README.md#metrics-reference) |
 | Inventory difference | The controller's reconcile pass finds work to do on more than one pass in a row, or the three-way comparison above differs; `ironbgpd_bgp_originated_routes` differs from the desired count | the controller; not an `ironbgpd` metric |
 | Replay | `ironbgpd_sessions_held == 1` longer than expected; `increase(ironbgpd_replay_timeouts_total[1h]) > 0`; `ironbgpd_replay_incomplete == 1` with `ironbgpd_sessions_held == 0` (End-of-RIB withheld: `/readyz` degraded `replay_incomplete`) | [`PERSISTENCE.md`](crates/ironbgpd/PERSISTENCE.md#holding-sessions-until-the-controller-has-replayed) |
+| Limit on originated routes | `increase(ironbgpd_originated_routes_refused_total[5m]) > 0` (blocks not placed); `ironbgpd_bgp_originated_routes / ironbgpd_originated_route_limit >= 0.9` (`/readyz` degraded `originated_routes_near_limit`) | ADR-093 |
 | Enforcement latency | Probe-measured time from RPC to traffic dropped (and restored) against `block_latency` / `unblock_latency`. `ironbgpd` has no metric for it. With #379 (merged): `outbound_oldest_pending_seconds` as a leading indicator | profile; [#277] |
 | Memory | Host or cgroup RSS of the process. `ironbgpd` exports no process-memory metric (*source*, metric names in `crates/ironbgpd/src/metrics.rs`) | the host |
 | Task health | `increase(ironbgpd_task_failures_total[10m]) > 0`; `ironbgpd_health_ready == 0`; the process exit status (a lost required task ends the process) | [Health and supervision](crates/ironbgpd/README.md#health-and-supervision) |
