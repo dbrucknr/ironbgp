@@ -20,7 +20,7 @@ use super::records::{
     Set, longest_gap,
 };
 use super::wire::{self, Event};
-use crate::live::{Live, Op};
+use crate::live::{Live, Op, Row};
 use crate::router::{SessionIdentity, check_continuity};
 use crate::verdict::{self, AssertionResult, Outcome, Verdict};
 
@@ -129,6 +129,16 @@ pub struct Judged {
     pub growth: BTreeMap<String, Growth>,
     pub log: Count,
     pub notes: Vec<String>,
+}
+
+/// A check that read no sample found nothing, which is not the same as
+/// finding nothing wrong.
+fn unseen(samples: &[&Sample]) -> Vec<String> {
+    if samples.is_empty() {
+        vec!["no samples".into()]
+    } else {
+        vec![]
+    }
 }
 
 #[derive(Default)]
@@ -374,9 +384,19 @@ fn routes(out: &mut Out, dir: &Path, p: &Params, end: &End) {
     }
 }
 
+/// What the probe logs say.
+pub(super) struct Probes {
+    pub live: Live,
+    /// Every judged change of the run.
+    pub rows: Vec<Row>,
+    /// When a probe was sent, and when one arrived, by address.
+    pub sent: BTreeMap<String, Vec<f64>>,
+    pub received: BTreeMap<String, Vec<f64>>,
+}
+
 /// Feeds the probe logs to the observe lab's judgement in the order of their
 /// times, each mark before the probes sent after it.
-fn probes(dir: &Path, asks: &[Ask], settle: f64) -> Result<(Live, Vec<f64>), String> {
+pub(super) fn probes(dir: &Path, asks: &[Ask], settle: f64) -> Result<Probes, String> {
     let pairs = [
         (HELD.to_string(), HELD_CONTROL.to_string()),
         (TOGGLE.to_string(), TOGGLE_CONTROL.to_string()),
@@ -396,50 +416,79 @@ fn probes(dir: &Path, asks: &[Ask], settle: f64) -> Result<(Live, Vec<f64>), Str
             _ => None,
         })
         .peekable();
-    let time = |line: &str| crate::probe::Join::line(line).map(|l| l.t);
-    let mut times: Vec<f64> = Vec::new();
+    let line = |raw: &str| crate::probe::Join::line(raw);
+    let mut out: [BTreeMap<String, Vec<f64>>; 2] = Default::default();
+    let mut note = |side: usize, event: &str, l: &crate::probe::Line| {
+        if l.event == event
+            && let Some(dst) = &l.dst
+        {
+            match out[side].get_mut(dst) {
+                Some(v) => v.push(l.t),
+                None => drop(out[side].insert(dst.clone(), vec![l.t])),
+            }
+        }
+    };
+    let mut rows = Vec::new();
     for (n, raw) in sent.enumerate() {
         let raw = raw.map_err(|e| format!("{}: {e}", rec::SENT))?;
-        let t = time(&raw).map_err(|e| format!("{} line {}: {e}", rec::SENT, n + 1))?;
-        while let Some((dst, a)) = marks.next_if(|(_, a)| a.t <= t) {
+        let l = line(&raw).map_err(|e| format!("{} line {}: {e}", rec::SENT, n + 1))?;
+        while let Some((dst, a)) = marks.next_if(|(_, a)| a.t <= l.t) {
             let op = if a.announce { Op::Block } else { Op::Unblock };
             live.mark(&dst, op, a.t)
                 .map_err(|e| format!("{dst} {op:?} at {}: {e:?}", a.t))?;
         }
         live.sent_line(&raw)?;
-        if times.last().is_none_or(|last| t > *last) {
-            times.push(t);
-        }
+        note(0, "sent", &l);
         while let Some(Ok(r)) =
-            recv.next_if(|r| r.as_ref().is_ok_and(|r| time(r).is_ok_and(|at| at <= t)))
+            recv.next_if(|r| r.as_ref().is_ok_and(|r| line(r).is_ok_and(|r| r.t <= l.t)))
         {
             live.recv_line(&r)?;
+            note(1, "recv", &line(&r)?);
         }
         if n % 1000 == 0 {
             live.advance();
+            rows.extend(live.take_rows());
         }
     }
     for r in recv {
-        live.recv_line(&r.map_err(|e| format!("{}: {e}", rec::RECV))?)?;
+        let r = r.map_err(|e| format!("{}: {e}", rec::RECV))?;
+        live.recv_line(&r)?;
+        note(1, "recv", &line(&r)?);
     }
     live.advance();
+    rows.extend(live.take_rows());
     if let Some((dst, a)) = marks.next() {
         return Err(format!("no probe was sent after {dst}'s change at {}", a.t));
     }
-    Ok((live, times))
+    let [sent, received] = out;
+    Ok(Probes {
+        live,
+        rows,
+        sent,
+        received,
+    })
 }
 
-fn blocking(out: &mut Out, dir: &Path, l: &Limits, asks: &[Ask], phases: &[Phase], end: &End) {
-    /// Seconds after its send a probe counts as lost: the exporter's default.
-    const SETTLE: f64 = 5.0;
-    let Some((live, times)) = out.need(BLOCKING, probes(dir, asks, SETTLE)) else {
-        return;
-    };
-    let (gap, at) = longest_gap(times.iter().copied(), end.from, end.until);
+/// The longest time without one of `times[dst]` in the run.
+fn gap_of(times: &BTreeMap<String, Vec<f64>>, dst: &str, end: &End) -> (f64, f64) {
+    let times = times.get(dst).map(Vec::as_slice).unwrap_or_default();
+    longest_gap(times.iter().copied(), end.from, end.until)
+}
+
+/// Whether the probe logs are whole: the monitor's part.
+fn probe_logs(out: &mut Out, p: &Probes, l: &Limits, end: &End) {
     let mut bad = Vec::new();
-    if gap > l.probe_gap {
-        bad.push(format!("no probe sent for {gap:.2} s from {at:.3}"));
+    let mut worst = 0.0_f64;
+    for dst in [HELD, HELD_CONTROL, TOGGLE, TOGGLE_CONTROL] {
+        let (gap, at) = gap_of(&p.sent, &dst.to_string(), end);
+        worst = worst.max(gap);
+        if gap > l.probe_gap {
+            bad.push(format!(
+                "no probe sent to {dst} for {gap:.2} s from {at:.3}"
+            ));
+        }
     }
+    let live = &p.live;
     if live.bad_lines() + live.held_receipts() > 0 {
         bad.push(format!(
             "{} unreadable and {} unmatched lines in the probe logs",
@@ -456,17 +505,42 @@ fn blocking(out: &mut Out, dir: &Path, l: &Limits, asks: &[Ask], phases: &[Phase
     out.check(
         MONITOR,
         "probes",
-        format!("{} ticks, longest gap {gap:.2} s", times.len()),
+        format!(
+            "{} sent, longest gap {worst:.2} s",
+            p.sent.values().map(Vec::len).sum::<usize>()
+        ),
         &bad,
     );
+}
 
-    let rows = live.rows();
-    for (dst, name) in [
-        (HELD, "the address blocked throughout"),
-        (TOGGLE, "the address toggled"),
+/// Seconds after its send a probe counts as lost: the exporter's default.
+const SETTLE: f64 = 5.0;
+
+fn blocking(out: &mut Out, dir: &Path, l: &Limits, asks: &[Ask], phases: &[Phase], end: &End) {
+    let Some(p) = out.need(BLOCKING, probes(dir, asks, SETTLE)) else {
+        return;
+    };
+    probe_logs(out, &p, l, end);
+    let Probes {
+        live,
+        rows,
+        received,
+        ..
+    } = p;
+    for (dst, control, name) in [
+        (HELD, HELD_CONTROL, "the address blocked throughout"),
+        (TOGGLE, TOGGLE_CONTROL, "the address toggled"),
     ] {
         let dst = dst.to_string();
         let mut bad = Vec::new();
+        // A control that never arrived has lost nothing by the count below:
+        // the path must be seen to work all along.
+        let (gap, at) = gap_of(&received, &control.to_string(), end);
+        if gap > l.probe_gap {
+            bad.push(format!(
+                "no control probe arrived for {gap:.2} s from {at:.3}"
+            ));
+        }
         let leaked = live.delivered_after_block(&dst);
         if leaked > 0 {
             bad.push(format!("{leaked} probe(s) delivered through a block"));
@@ -720,16 +794,13 @@ pub fn session_problems(s: &Sample) -> Vec<String> {
 }
 
 fn sessions(out: &mut Out, dir: &Path, samples: &[&Sample], scan: &Scan, l: &Limits, end: &End) {
-    let bad: Vec<String> = samples.iter().flat_map(|s| session_problems(s)).collect();
-    let mut bad_first = bad;
-    if samples.is_empty() {
-        bad_first.push("no samples".into());
-    }
+    let mut bad = unseen(samples);
+    bad.extend(samples.iter().flat_map(|s| session_problems(s)));
     out.check(
         SESSIONS,
         "by ironbgpd",
         format!("{} samples", samples.len()),
-        &bad_first,
+        &bad,
     );
 
     if let Some(reads) = out.need(SESSIONS, rec::read::<RouterRead>(dir, rec::ROUTER)) {
@@ -962,7 +1033,7 @@ fn resources(
     phases: &[Phase],
     samples: &[&Sample],
 ) {
-    let mut bad = Vec::new();
+    let mut bad = unseen(samples);
     for p in phases.iter().filter(|p| p.kind == PhaseKind::Quiet) {
         match samples.iter().rfind(|s| s.t >= p.start && s.t <= p.end) {
             None => bad.push(format!("no sample in cycle {}'s quiet phase", p.cycle)),
@@ -1016,13 +1087,14 @@ fn resources(
         &bad,
     );
 
-    let bad: Vec<String> = samples
+    let mut bad = unseen(samples);
+    let refused = samples
         .iter()
         .filter_map(|s| s.daemon.get("ironbgpd_originated_routes_refused_total"))
-        .filter(|v| **v > 0.0)
-        .take(1)
-        .map(|v| format!("{v} originations refused at the limit"))
-        .collect();
+        .fold(0.0, |a: f64, b| a.max(*b));
+    if refused > 0.0 {
+        bad.push(format!("{refused} originations refused at the limit"));
+    }
     out.check(RESOURCES, "originations refused", "by counter", &bad);
 }
 
@@ -1070,12 +1142,12 @@ fn log(out: &mut Out, dir: &Path, samples: &[&Sample]) -> Count {
         count.lines.to_string(),
         &bad,
     );
-    let mut bad: Vec<String> = count
+    let mut bad = unseen(samples);
+    let lost = count
         .types
         .iter()
-        .filter(|(k, _)| k.message.contains(LINES_LOST))
-        .map(|(_, v)| v.1.clone())
-        .collect();
+        .filter(|(k, _)| k.message.contains(LINES_LOST));
+    bad.extend(lost.map(|(_, v)| v.1.clone()));
     let dropped = samples
         .iter()
         .filter_map(|s| s.daemon.get("ironbgpd_log_lines_dropped_total"))
@@ -1133,7 +1205,8 @@ fn process(out: &mut Out, dir: &Path, samples: &[&Sample], log: &Count, end: &En
             &bad,
         );
     }
-    let mut bad: Vec<String> = samples.iter().flat_map(|s| process_problems(s)).collect();
+    let mut bad = unseen(samples);
+    bad.extend(samples.iter().flat_map(|s| process_problems(s)));
     bad.extend(log.panics.iter().cloned());
     let counted = samples
         .iter()
@@ -1154,7 +1227,7 @@ fn process(out: &mut Out, dir: &Path, samples: &[&Sample], log: &Count, end: &En
 fn samples_gap(out: &mut Out, l: &Limits, samples: &[&Sample], end: &End) -> f64 {
     let good: Vec<&&Sample> = samples.iter().filter(|s| s.complete()).collect();
     let (gap, at) = longest_gap(good.iter().map(|s| s.t), end.from, end.until);
-    let mut bad = Vec::new();
+    let mut bad = unseen(samples);
     if gap > l.sample_gap {
         let why = samples
             .iter()
@@ -1180,11 +1253,10 @@ fn samples_gap(out: &mut Out, l: &Limits, samples: &[&Sample], end: &End) -> f64
         .windows(2)
         .map(|w| (((w[1].t - w[0].t) - (w[1].mono - w[0].mono)) * 1000.0).abs())
         .fold(0.0, f64::max);
-    let bad = if step > l.clock_step_ms {
-        vec![format!("moved {step:.1} ms between two samples")]
-    } else {
-        vec![]
-    };
+    let mut bad = unseen(samples);
+    if step > l.clock_step_ms {
+        bad.push(format!("moved {step:.1} ms between two samples"));
+    }
     out.check(MONITOR, "clock", format!("at most {step:.2} ms"), &bad);
     step
 }
