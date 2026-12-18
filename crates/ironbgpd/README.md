@@ -1036,12 +1036,15 @@ need descriptors too. So the daemon bounds what its listeners take
 | `OriginateRoutes`; `WithdrawOriginatedRoutes` | 4 each | `ABORTED` |
 | `OriginateRoute`; `WithdrawOriginatedRoute` | 64 each | `ABORTED` |
 | Every other change | 16 | `ABORTED` |
-| Reads | 48, each until its response has been read | `ABORTED` |
+| Reads | 48 | `ABORTED` |
 | `WatchRoutes` | 8 streams | `ABORTED` |
 | `WatchPeers`, reflection | 16 streams | `ABORTED` |
 | Connections to the metrics port, and to the health port | 16 each | The new connection is closed |
 
-The request limits are for the whole daemon, not for each client. **`ABORTED`
+The request limits are for the whole daemon, not for each client. A request
+counts until its answer has been sent, so one whose client does not read the
+answer goes on counting; a withdrawal counts only until it is answered.
+**`ABORTED`
 means that nothing of the request was applied: send it again after a pause.** It
 is also the answer to a request whose message stops arriving for 60 s.
 
@@ -1061,6 +1064,8 @@ without sending anything. Withdrawals, when originations are at their limit.
   connections in the time its own handshake takes.
 - The CPU that TLS handshakes cost. There is no limit on their rate.
 - A withdrawal, if clients with write access fill the withdrawals' own places.
+- Any other kind of request, if clients hold all of its places by not reading
+  the answers. Reads can be held so by a client with read access only.
 - Scrapes and health probes during a flood of *their* ports.
 
 So the firewall rules below still matter.

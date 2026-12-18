@@ -28,18 +28,23 @@
 //!
 //! # How long a place is held
 //!
-//! Until the request has been answered, or its caller is gone. A read's or a
-//! watch's place is held until its response has been read too, since the
-//! response is what is large or long. Parsing a batch goes on after its
-//! caller has gone (a blocking task cannot be stopped), so it keeps the place
-//! itself ([`InProgress`]). A request whose message stops arriving would hold
-//! its place for ever, so the message has [`ARRIVAL_TIMEOUT`] to arrive.
+//! Until the last octet of the response has been written to the connection, or
+//! the caller is gone. A client that leaves its flow-control window shut keeps
+//! the stream open and the response in the daemon's memory, so the response's
+//! own data holds the place ([`Held`]). A withdrawal's place is given back as
+//! soon as it is answered: its response is a few octets, and a client that
+//! stops reading must not use up the places of everybody's withdrawals.
+//!
+//! Parsing a batch goes on after its caller has gone (a blocking task cannot
+//! be stopped), so it keeps the place itself ([`InProgress`]). A request whose
+//! message stops arriving would hold its place for ever, so the message has
+//! [`ARRIVAL_TIMEOUT`] to arrive.
 
 use std::{
     future::Future,
     pin::Pin,
     sync::Arc,
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
     time::Duration,
 };
 
@@ -48,7 +53,7 @@ use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
     time::Sleep,
 };
-use tonic::{Status, body::Body};
+use tonic::{Status, body::Body, codegen::Bytes};
 use tower_layer::Layer;
 use tower_service::Service;
 
@@ -61,6 +66,9 @@ pub(crate) const MAX_STREAMS: u32 = 200;
 
 /// Streams of a connection that requests other than withdrawals cannot hold.
 const WITHDRAWAL_STREAMS: usize = 32;
+
+/// The one RPC whose client sends a stream of messages.
+const REFLECTION: &str = "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo";
 
 /// How long a request's message may take to arrive: 4 MiB at 70 kB/s.
 const ARRIVAL_TIMEOUT: Duration = Duration::from_secs(60);
@@ -103,8 +111,7 @@ impl Lane {
             "/ironbgp.v1.OriginationService/WithdrawOriginatedRoute" => Self::Withdraw,
             "/ironbgp.v1.OriginationService/WithdrawOriginatedRoutes" => Self::WithdrawBatch,
             "/ironbgp.v1.RibService/WatchRoutes" => Self::WatchRoutes,
-            "/ironbgp.v1.PeerService/WatchPeers"
-            | "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo" => Self::Watch,
+            "/ironbgp.v1.PeerService/WatchPeers" | REFLECTION => Self::Watch,
             other => match required_access(other) {
                 RpcAccess::Read => Self::Read,
                 RpcAccess::Write => Self::OtherWrite,
@@ -139,9 +146,10 @@ impl Lane {
         }
     }
 
-    /// Whether the place is held until the response has been read.
+    /// Whether the place is held until the response has been sent ("How long a
+    /// place is held", above).
     fn holds_response(self) -> bool {
-        matches!(self, Self::Read | Self::Watch | Self::WatchRoutes)
+        !matches!(self, Self::Withdraw | Self::WithdrawBatch)
     }
 }
 
@@ -268,13 +276,14 @@ where
     fn call(&mut self, mut request: http::Request<Body>) -> Self::Future {
         let path = request.uri().path();
         let lane = Lane::of(path);
+        let reflection = path == REFLECTION;
         let Some(place) = self.limits.enter(lane) else {
             let status = self.limits.refuse(lane, path);
             return Box::pin(async move { Ok(status.into_http()) });
         };
         request.extensions_mut().insert(place.clone());
         // A client of the reflection stream sends for as long as it likes.
-        let request = if lane == Lane::Watch {
+        let request = if reflection {
             request
         } else {
             request.map(|body| {
@@ -291,7 +300,7 @@ where
                 response.map(|body| {
                     Body::new(Held {
                         body,
-                        _place: place,
+                        place: Some(place),
                     })
                 })
             } else {
@@ -339,11 +348,29 @@ impl http_body::Body for Arriving {
     }
 }
 
-/// A response that holds its request's place until it has been read or
-/// dropped.
+/// A response that holds its request's place until it has been sent or dropped.
+///
+/// The server takes a whole message from the body as soon as the client's
+/// window has room for one octet, and the trailers after it, so the end of the
+/// body does not mean that anything was sent. The data it was given does: it
+/// is dropped once it has been written.
 struct Held {
     body: Body,
+    /// `None` once the body has ended. Given back before the server sees that
+    /// end, so before the client does, and the client's next request finds it.
+    place: Option<InProgress>,
+}
+
+/// Data of a response, and the place it holds.
+struct HeldData {
+    data: Bytes,
     _place: InProgress,
+}
+
+impl AsRef<[u8]> for HeldData {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
 }
 
 impl http_body::Body for Held {
@@ -354,7 +381,28 @@ impl http_body::Body for Held {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Status>>> {
-        Pin::new(&mut self.body).poll_frame(cx)
+        let frame = match ready!(Pin::new(&mut self.body).poll_frame(cx)) {
+            Some(Ok(frame)) => frame,
+            end => {
+                self.place = None;
+                return Poll::Ready(end);
+            }
+        };
+        let place = if frame.is_trailers() || self.body.is_end_stream() {
+            self.place.take()
+        } else {
+            self.place.clone()
+        };
+        let frame = match place {
+            Some(place) => frame.map_data(|data| {
+                Bytes::from_owner(HeldData {
+                    data,
+                    _place: place,
+                })
+            }),
+            None => frame,
+        };
+        Poll::Ready(Some(Ok(frame)))
     }
 
     fn is_end_stream(&self) -> bool {

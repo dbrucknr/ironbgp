@@ -566,6 +566,119 @@ async fn control_withdrawals_share_the_originations_places() {
     a_withdrawal_gets_through().await;
 }
 
+/// Calls `path` with `message` and leaves the answer unread.
+async fn unread<Q>(
+    channel: &Channel,
+    path: &'static str,
+    message: Q,
+) -> Result<tonic::Streaming<proto::ListPeersResponse>, Status>
+where
+    Q: prost::Message + Send + Sync + 'static,
+{
+    let mut client = tonic::client::Grpc::new(channel.clone());
+    client.ready().await.unwrap();
+    client
+        .server_streaming(
+            tonic::Request::new(message),
+            http::uri::PathAndQuery::from_static(path),
+            tonic_prost::ProstCodec::<Q, proto::ListPeersResponse>::default(),
+        )
+        .await
+        .map(tonic::Response::into_inner)
+}
+
+/// A client whose streams have a window of one octet, and which does not read
+/// its answers, keeps the streams of calls that succeeded open. They hold
+/// their places, so they cannot take every stream of the connection, and a
+/// withdrawal on it is accepted. Reading the answers gives the places back.
+#[tokio::test]
+async fn calls_whose_answers_are_not_read_hold_their_places() {
+    let daemon = plaintext(2);
+    let slow = Channel::from_shared(daemon.url.clone())
+        .unwrap()
+        .initial_stream_window_size(1)
+        .connect()
+        .await
+        .unwrap();
+    let originate = || proto::OriginateRouteRequest {
+        prefix: "192.0.2.0/24".to_owned(),
+        next_hop: "10.0.0.1".to_owned(),
+        ..Default::default()
+    };
+    let list = "/ironbgp.v1.PeerService/ListPeers";
+
+    let mut answers = Vec::new();
+    for i in 0..Lane::Originate.places() {
+        let answer = unread(&slow, ORIGINATE, originate()).await;
+        answers.push(answer.unwrap_or_else(|e| panic!("origination {i}: {e:?}")));
+    }
+    for i in 0..Lane::Read.places() {
+        let answer = unread(&slow, list, proto::ListPeersRequest::default()).await;
+        answers.push(answer.unwrap_or_else(|e| panic!("read {i}: {e:?}")));
+    }
+    let refused = unread(&slow, ORIGINATE, originate()).await.map(drop);
+    assert_eq!(
+        refused.expect_err("one more origination").code(),
+        Code::Aborted
+    );
+    let refused = unread(&slow, list, proto::ListPeersRequest::default()).await;
+    assert_eq!(
+        refused.map(drop).expect_err("one more read").code(),
+        Code::Aborted
+    );
+
+    // More withdrawals than they have places, none of their answers read:
+    // they do not keep another client's out.
+    let withdraw = "/ironbgp.v1.OriginationService/WithdrawOriginatedRoute";
+    let prefix = ORIGINATED.to_owned();
+    let withdrawal = || proto::WithdrawOriginatedRouteRequest {
+        prefix: prefix.clone(),
+    };
+    for i in 0..=Lane::Withdraw.places() {
+        let answer = tokio::time::timeout(WAIT, unread(&slow, withdraw, withdrawal()))
+            .await
+            .unwrap_or_else(|_| panic!("withdrawal {i} has no stream"));
+        answers.push(answer.unwrap_or_else(|e| panic!("withdrawal {i}: {e:?}")));
+    }
+    assert_eq!(daemon.routing().await.originated, ["192.0.2.0/24"]);
+
+    drop(answers);
+    let deadline = Instant::now() + WAIT;
+    while let Err(e) = unread(&slow, ORIGINATE, originate()).await {
+        assert!(Instant::now() < deadline, "no place was given back: {e:?}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A place is free by the time the client has the answer: a client that keeps
+/// exactly as many calls going as there are places is never refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_at_the_limit_is_never_refused() {
+    let daemon = plaintext(2);
+    let channel = channel(&daemon).await;
+    let callers = (0..Lane::Originate.places()).map(|_| {
+        let channel = channel.clone();
+        tokio::spawn(async move {
+            for _ in 0..50 {
+                unary::<_, proto::OriginateRouteResponse>(
+                    &channel,
+                    ORIGINATE,
+                    proto::OriginateRouteRequest {
+                        prefix: "192.0.2.0/24".to_owned(),
+                        next_hop: "10.0.0.1".to_owned(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("there is a place");
+            }
+        })
+    });
+    for caller in callers.collect::<Vec<_>>() {
+        caller.await.unwrap();
+    }
+}
+
 /// A batch of the largest size is refused with the same status: the answer
 /// reaches a client that is still sending.
 #[tokio::test]
@@ -763,7 +876,8 @@ async fn next_frame(body: &mut Body) -> Option<Result<http_body::Frame<Bytes>, S
 }
 
 /// A message that stops arriving has a minute, and then fails with the status
-/// that says nothing was applied. A reflection client's has for ever.
+/// that says nothing was applied, whatever the request; only a reflection
+/// client, which sends a stream of them, has for ever.
 #[tokio::test(start_paused = true)]
 async fn a_message_that_never_arrives_is_given_up_on() {
     let limits = RequestLimits::new();
@@ -773,21 +887,26 @@ async fn a_message_that_never_arrives_is_given_up_on() {
             other => panic!("{other:?}"),
         }
     }));
-    let began = Instant::now();
-    let response = service
-        .call(request(ORIGINATE_BATCH, Body::new(Never)))
-        .await
-        .unwrap();
-    assert_eq!(began.elapsed(), Duration::from_secs(60));
-    let status = Status::from_header_map(response.headers()).unwrap();
-    assert_eq!(status.code(), Code::Aborted, "{status:?}");
-    assert!(status.message().contains("60 s"), "{status:?}");
-    assert_eq!(
-        limits.free(Lane::OriginateBatch),
-        Lane::OriginateBatch.places()
-    );
-
     let reflection = "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo";
+    for &(path, _) in crate::management::access::RPC_ACCESS {
+        if path == reflection {
+            continue;
+        }
+        let began = Instant::now();
+        let call = service.call(request(path, Body::new(Never)));
+        let response = tokio::time::timeout(Duration::from_secs(3600), call)
+            .await
+            .unwrap_or_else(|_| panic!("{path} waits for ever"))
+            .unwrap();
+        assert_eq!(began.elapsed(), Duration::from_secs(60), "{path}");
+        let status = Status::from_header_map(response.headers()).unwrap();
+        assert_eq!(status.code(), Code::Aborted, "{path}: {status:?}");
+        assert!(status.message().contains("60 s"), "{path}: {status:?}");
+        drop(response);
+        let lane = Lane::of(path);
+        assert_eq!(limits.free(lane), lane.places(), "{path}");
+    }
+
     let call = service.call(request(reflection, Body::new(Never)));
     assert!(
         tokio::time::timeout(Duration::from_secs(3600), call)
@@ -796,12 +915,12 @@ async fn a_message_that_never_arrives_is_given_up_on() {
     );
 }
 
-/// When each lane gives a place back: a change once it is answered; a read or
-/// a watch once its response is dropped; either if the handler panics, if the
-/// call is cut off, and not before the last clone in its extensions is gone.
+/// When each lane gives a place back: a withdrawal once it is answered;
+/// anything else once its response is dropped; either if the handler panics, if
+/// the call is cut off, and not before the last clone in its extensions is gone.
 #[tokio::test]
 async fn places_are_held_for_as_long_as_the_request_holds_memory() {
-    for &(path, access) in crate::management::access::RPC_ACCESS {
+    for &(path, _) in crate::management::access::RPC_ACCESS {
         let lane = Lane::of(path);
         let limits = RequestLimits::new();
         let all = lane.places();
@@ -812,7 +931,7 @@ async fn places_are_held_for_as_long_as_the_request_holds_memory() {
         assert_eq!(limits.free(lane), all - 1, "{path}");
         let response = call.as_mut().await.unwrap();
         drop(call);
-        let held = usize::from(access == super::super::access::RpcAccess::Read);
+        let held = usize::from(!matches!(lane, Lane::Withdraw | Lane::WithdrawBatch));
         assert_eq!(limits.free(lane), all - held, "{path}: response unread");
         drop(response);
         assert_eq!(limits.free(lane), all, "{path}: response read");
@@ -842,6 +961,66 @@ async fn places_are_held_for_as_long_as_the_request_holds_memory() {
         assert_eq!(limits.free(lane), all - 1, "{path}: work goes on");
         drop(kept.recv().unwrap().expect("the place is in the request"));
         assert_eq!(limits.free(lane), all, "{path}: work done");
+    }
+}
+
+/// The place goes with the response's data, for as long as any of it is there,
+/// and not with the body's end. The octets are the same.
+#[tokio::test]
+async fn a_place_is_held_by_the_data_that_is_not_sent_yet() {
+    let limits = RequestLimits::new();
+    let all = Lane::Read.places();
+    let list = "/ironbgp.v1.RibService/ListRoutes";
+
+    // A message and then trailers, as every answered call has.
+    let mut service = limits.layer(Handler(|_| async {
+        let frames = [
+            http_body::Frame::data(Bytes::from_static(b"listing")),
+            http_body::Frame::trailers(http::HeaderMap::new()),
+        ];
+        http::Response::new(Body::new(Frames(frames.into())))
+    }));
+    let response = service.call(request(list, Body::empty())).await.unwrap();
+    let mut body = response.into_body();
+    let mut data = next_frame(&mut body)
+        .await
+        .unwrap()
+        .unwrap()
+        .into_data()
+        .unwrap();
+    assert_eq!(data, &b"listing"[..]);
+    assert!(next_frame(&mut body).await.unwrap().unwrap().is_trailers());
+    let rest = data.split_off(3);
+    drop(data);
+    assert_eq!(limits.free(Lane::Read), all - 1, "part of it is not sent");
+    drop(rest);
+    // The body is still there: what the server does with it after the
+    // trailers comes too late for a client that has seen them.
+    assert_eq!(limits.free(Lane::Read), all);
+    drop(body);
+
+    // The same for a body that ends without trailers.
+    let mut service = limits.layer(Handler(|_| async { answer() }));
+    let response = service.call(request(list, Body::empty())).await.unwrap();
+    let mut body = response.into_body();
+    let data = next_frame(&mut body).await;
+    assert_eq!(limits.free(Lane::Read), all - 1, "it is not sent");
+    drop(data);
+    assert_eq!(limits.free(Lane::Read), all);
+}
+
+/// A body of these frames.
+struct Frames(std::collections::VecDeque<http_body::Frame<Bytes>>);
+
+impl http_body::Body for Frames {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, Infallible>>> {
+        std::task::Poll::Ready(self.0.pop_front().map(Ok))
     }
 }
 

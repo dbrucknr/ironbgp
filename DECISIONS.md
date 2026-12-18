@@ -6946,9 +6946,13 @@ arrive and, for a batch, about ten times that once decoded (an estimate from the
    of all the other lanes together are at least 32 fewer than the streams one connection may
    have (200), checked at compile time. So a withdrawal gets through even on a connection whose
    every other use is at its limit.
-8. **A place lasts as long as the memory.** A change's until it is answered; a read's or a
-   watch's until its response has been read; a batch's until it has been parsed, even if its
-   caller has left, since a blocking task cannot be stopped. A message has 60 s to arrive.
+8. **A place lasts as long as the memory and the stream.** It is held by the response's data
+   until the last of it is written to the connection: the HTTP/2 server takes a whole message
+   when the client's window has room for one octet, so the end of the body says nothing. A
+   batch's is held until it has been parsed too, even if its caller has left, since a blocking
+   task cannot be stopped. A message has 60 s to arrive; only a reflection client, which sends a
+   stream of them, has no limit. A withdrawal's place is given back when it is answered, so a
+   client that stops reading cannot use up the withdrawals' places for everybody.
 9. **`/metrics` is served by the same small HTTP server as `/livez`**: 16 connections each, with
    a deadline of 10 s and 2 s.
 10. **The limits add up to a number the operator can check.** 64 descriptors of the daemon's own,
@@ -6979,7 +6983,8 @@ a kilobyte. Not benchmarked.
 - **Not protected:** a controller that must reconnect while `max_connections` are held, by any
   certificate from `client_ca` or by anyone without TLS; or during a flood of more than 32
   connections in one handshake's time; the CPU of handshakes; scrapes and probes while their own
-  port is flooded. A vanished client that data was being sent to is found only when the
+  port is flooded; every other kind of request, while clients of the API hold all of its places
+  by not reading the answers. A vanished client that data was being sent to is found only when the
   kernel gives up retransmitting, about 15 minutes.
 
 ### Options considered
@@ -7008,7 +7013,8 @@ during a flood of each port and of all three; without the change three of the fo
 of 40 descriptors the daemon warns at startup, retries `accept` at a pace and recovers.
 `management/tests/limits.rs`, over real sockets: the cap, the oldest displaced (plaintext and TLS),
 places given back after each kind of failed start, a panic, a cut-off call; the withdrawal of
-decision 7; the batch whose caller left. Negative controls: `ConnectionsUnlimited`,
+decision 7; the batch whose caller left; answers left unread behind a window of one octet.
+Negative controls: `ConnectionsUnlimited`,
 `NewestDisplaced`, `PlaceLeakedOnFailedStart`, `WithdrawalsShareLanes`.
 Run by hand, two network namespaces joined by a link: with the link down, a connection was gone
 after 122 s; one whose client was stopped (`SIGSTOP`) was still open after 260 s.
