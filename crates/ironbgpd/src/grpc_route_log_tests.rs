@@ -177,12 +177,20 @@ async fn the_api_calls_are_counted_for_the_summary() {
     let (captured, _guard) = capture(EnvFilter::new("ironbgpd::route=info"));
     let s = state.read().await;
     s.route_activity
-        .summarize(Instant::now() + SUMMARY_INTERVAL, 0, 0);
+        .summarize(Instant::now() + SUMMARY_INTERVAL, 0, 0)
+        .expect("a summary is due")
+        .log();
     let line = captured.one("originated routes changed");
     assert_eq!(line.field("originated_ipv4"), Some("2"));
     assert_eq!(line.field("originated_ipv6"), Some("1"));
     assert_eq!(line.field("withdrawn_ipv4"), Some("2"));
     assert_eq!(line.field("withdrawn_ipv6"), Some("1"));
+}
+
+fn summarize(activity: &RouteActivity, now: Instant, v4: usize, v6: usize) {
+    if let Some(summary) = activity.summarize(now, v4, v6) {
+        summary.log();
+    }
 }
 
 /// At most one summary per interval, only when something changed, and each
@@ -194,14 +202,15 @@ fn the_summary_is_at_most_once_per_interval_and_counts_each_change_once() {
     let (captured, _guard) = capture(EnvFilter::new("ironbgpd::route=info"));
 
     activity.originated(false, 3);
-    activity.summarize(
+    summarize(
+        &activity,
         t0 + SUMMARY_INTERVAL.saturating_sub(Duration::from_millis(1)),
         3,
         0,
     );
     assert!(captured.lines().is_empty(), "a summary before the interval");
 
-    activity.summarize(t0 + SUMMARY_INTERVAL, 3, 0);
+    summarize(&activity, t0 + SUMMARY_INTERVAL, 3, 0);
     let first = captured.one("originated routes changed");
     assert_eq!(first.level, Level::INFO);
     assert_eq!(first.target, ROUTE_LOG_TARGET);
@@ -211,20 +220,42 @@ fn the_summary_is_at_most_once_per_interval_and_counts_each_change_once() {
     assert_eq!(first.field("seconds"), Some("10"));
 
     // Nothing changed: no line, however long.
-    activity.summarize(t0 + 10 * SUMMARY_INTERVAL, 3, 0);
+    summarize(&activity, t0 + 10 * SUMMARY_INTERVAL, 3, 0);
     assert_eq!(captured.lines().len(), 1);
 
     // A change is reported once, then not again.
     activity.withdrawn(true, 2);
     activity.originated(true, 5);
-    activity.summarize(t0 + 11 * SUMMARY_INTERVAL, 3, 3);
-    activity.summarize(t0 + 13 * SUMMARY_INTERVAL, 3, 3);
+    summarize(&activity, t0 + 11 * SUMMARY_INTERVAL, 3, 3);
+    summarize(&activity, t0 + 13 * SUMMARY_INTERVAL, 3, 3);
     let lines = captured.with_message("originated routes changed");
     assert_eq!(lines.len(), 2, "{lines:#?}");
     assert_eq!(lines[1].field("originated_ipv6"), Some("5"));
     assert_eq!(lines[1].field("withdrawn_ipv6"), Some("2"));
     assert_eq!(lines[1].field("originated_ipv4"), Some("0"));
     assert_eq!(lines[1].field("total_ipv6"), Some("3"));
+}
+
+/// A change of any one kind is enough for a summary.
+#[test]
+fn a_change_of_any_kind_alone_is_summarized() {
+    for (kind, changed) in [
+        ("originated_ipv4", [1, 0, 0, 0]),
+        ("originated_ipv6", [0, 1, 0, 0]),
+        ("withdrawn_ipv4", [0, 0, 1, 0]),
+        ("withdrawn_ipv6", [0, 0, 0, 1]),
+    ] {
+        let t0 = Instant::now();
+        let activity = RouteActivity::new(t0);
+        let (captured, _guard) = capture(EnvFilter::new("ironbgpd::route=info"));
+        activity.originated(false, changed[0]);
+        activity.originated(true, changed[1]);
+        activity.withdrawn(false, changed[2]);
+        activity.withdrawn(true, changed[3]);
+        summarize(&activity, t0 + SUMMARY_INTERVAL, 0, 0);
+        let line = captured.one("originated routes changed");
+        assert_eq!(line.field(kind), Some("1"));
+    }
 }
 
 /// Issue #258: the cost of the per-route lines at a full table, through the

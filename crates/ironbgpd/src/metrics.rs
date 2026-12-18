@@ -47,6 +47,9 @@
 //                                                                      subscribers, summed over them (ADR-083): the backlog
 //                                                                      of slow watch clients. Each is bounded by twice the
 //                                                                      table, however fast it changes
+//     ironbgpd_log_queue_bytes                                   — log lines waiting to be written to standard output, in
+//                                                                      bytes (ADR-094): stays up while nobody reads it.
+//                                                                      Refreshed each heartbeat
 //     ironbgpd_bgp_outbound_walk_prefixes_walked{peer, afi}       — prefixes the session's current pass over the table
 //                                                                      (initial update, refresh, re-evaluation) has visited
 //     ironbgpd_bgp_outbound_walk_prefixes_remaining{peer, afi}    — about how many it has left (table size now less
@@ -127,6 +130,10 @@
 //                                                                      still stale at the family's End-of-RIB) or stale_timer
 //                                                                      (RFC 8538 §4.1). family: ipv4_unicast|ipv6_unicast.
 //                                                                      No series until a route is removed
+//     ironbgpd_log_lines_dropped_total{reason}                   — log lines that never reached standard output (ADR-094);
+//                                                                      reason: queue_full (nobody read it, or not fast
+//                                                                      enough) | write_failed (closed pipe, full disk).
+//                                                                      Refreshed each heartbeat, from 0
 //     ironbgpd_sidecar_write_failures_total                      — AddPeer/RemovePeer changes that were not saved
 //     ironbgpd_single_change_waited_past_one_hold_total{kind}    — single changes that waited for the originated-route
 //                                                                      store's journal through more than one hold of a batch,
@@ -147,6 +154,12 @@
 //     ironbgp_session_send_hold_expired_total{peer}              — sessions closed by the RFC 9687 SendHoldTimer
 //     ironbgp_session_open_refused_total{peer, reason}           — peer OPENs refused with an OPEN Message Error; reason:
 //                                                                      the subcode, e.g. role_mismatch (RFC 9234 §4.2)
+//     ironbgp_session_malformed_attributes_total{peer, type_code, action}
+//                                                                    — malformed path attributes in received UPDATEs, one
+//                                                                      for each error the decoder found (RFC 7606, ADR-097);
+//                                                                      type_code: the number, or other if the decoder does
+//                                                                      not know it; action: session_reset|treat_as_withdraw|
+//                                                                      attribute_discard. No series until one is found
 //     ironbgp_session_close_drain_expired_total{peer}            — retired sessions whose peer had not ended the connection
 //                                                                      by the close deadline (ADR-058)
 //     ironbgp_session_automatic_restarts_stopped_total{peer}     — sessions left down by the RFC 4486 §4 bound on automatic
@@ -374,6 +387,19 @@ pub fn on_replay_timeout() {
 pub fn on_grpc_request_too_large(method: &str) {
     metrics::counter!("ironbgpd_grpc_requests_too_large_total", "method" => method.to_owned())
         .increment(1);
+}
+
+/// How much of the log waits to be written, and what has been lost of it
+/// since the start (ADR-094).
+#[allow(clippy::cast_precision_loss)]
+pub fn set_log_queue(usage: crate::log_queue::Usage) {
+    metrics::gauge!("ironbgpd_log_queue_bytes").set(usage.waiting as f64);
+    for (reason, lines) in [
+        ("queue_full", usage.lost.queue_full),
+        ("write_failed", usage.lost.write_failed),
+    ] {
+        metrics::counter!("ironbgpd_log_lines_dropped_total", "reason" => reason).absolute(lines);
+    }
 }
 
 /// A dynamic-peer change is in effect but could not be saved.

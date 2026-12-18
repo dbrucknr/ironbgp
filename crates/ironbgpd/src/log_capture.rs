@@ -124,6 +124,57 @@ pub(crate) fn capture_all() -> (Captured, tracing::subscriber::DefaultGuard) {
     capture(EnvFilter::new("trace"))
 }
 
+/// Records, for each line logged on this thread while the guard is held,
+/// whether `lock` could be had for writing at that moment: `true` means the
+/// line was logged with the lock released (ADR-080, issue #623).
+pub(crate) fn capture_lock_state<T: Send + Sync + 'static>(
+    lock: &Arc<tokio::sync::RwLock<T>>,
+) -> (LockStates, tracing::subscriber::DefaultGuard) {
+    guard_interest();
+    let states = LockStates::default();
+    let subscriber = tracing_subscriber::registry().with(LockProbe {
+        lock: Arc::clone(lock),
+        states: states.clone(),
+    });
+    (states, tracing::subscriber::set_default(subscriber))
+}
+
+/// What [`capture_lock_state`] records.
+#[derive(Clone, Default)]
+pub(crate) struct LockStates(Arc<Mutex<Vec<(String, bool)>>>);
+
+impl LockStates {
+    /// Asserts that lines whose message starts with `message` were logged, all
+    /// of them with the lock released.
+    pub(crate) fn assert_released(&self, message: &str) {
+        let states = self.0.lock().unwrap();
+        let of_message: Vec<_> = states
+            .iter()
+            .filter(|(m, _)| m.starts_with(message))
+            .collect();
+        assert!(!of_message.is_empty(), "no {message:?} line: {states:#?}");
+        assert!(
+            of_message.iter().all(|(_, released)| *released),
+            "logged with the state lock held: {of_message:#?}"
+        );
+    }
+}
+
+struct LockProbe<T> {
+    lock: Arc<tokio::sync::RwLock<T>>,
+    states: LockStates,
+}
+
+impl<S: Subscriber, T: Send + Sync + 'static> Layer<S> for LockProbe<T> {
+    fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
+        let mut fields = Fields::default();
+        event.record(&mut fields);
+        let message = fields.0.remove("message").unwrap_or_default();
+        let released = self.lock.try_write().is_ok();
+        self.states.0.lock().unwrap().push((message, released));
+    }
+}
+
 struct SpanFields(BTreeMap<String, String>);
 
 #[derive(Default)]

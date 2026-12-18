@@ -56,11 +56,13 @@ pub(super) async fn on_stale_timer(state: &Arc<RwLock<DaemonState>>) {
 
 /// RFC 4724 §4.1: the Selection_Deferral_Timer expired.
 pub(super) async fn on_selection_deferral_expired(state: &Arc<RwLock<DaemonState>>) {
-    let mut s = crate::lock_timing::write_timed(state, "selection_deferral").await;
+    // Before the lock is taken: no line is logged under it that need not be
+    // (ADR-080).
     tracing::warn!(
         "RFC 4724 §4.1: selection-deferral timer expired — \
          releasing any still-deferred address family unconditionally"
     );
+    let mut s = crate::lock_timing::write_timed(state, "selection_deferral").await;
     s.force_release_selection_deferral();
     s.flush_pending();
 }
@@ -90,6 +92,7 @@ pub(in crate::daemon) async fn on_max_prefix_idle_expired(
         .filter(|(_, deadline)| *deadline <= &now)
         .map(|(ip, _)| *ip)
         .collect();
+    let mut restarted = Vec::new();
     for peer_ip in expired {
         s.max_prefix_idle.remove(&peer_ip);
         // A peer being removed has been sent its stop already.
@@ -106,6 +109,10 @@ pub(in crate::daemon) async fn on_max_prefix_idle_expired(
                 .insert(peer_ip, now + std::time::Duration::from_millis(100));
             continue;
         }
+        restarted.push(peer_ip);
+    }
+    drop(s);
+    for peer_ip in restarted {
         tracing::info!(
             peer = %peer_ip,
             "max-prefix idle-hold expired — restarting session"
@@ -139,13 +146,15 @@ pub(super) async fn on_room(state: &Arc<RwLock<DaemonState>>, peer: IpAddr, gene
 /// The heartbeat: shows that the state lock can still be had, pumps any
 /// session with work owed, in case a wake-up was lost, and refreshes how long
 /// the daemon has waited for `CompleteReplay` and how large the RTR cache's
-/// answers have come. It also logs what has changed about the limit on
-/// originated routes.
+/// answers have come. It also publishes how the log's queue stands, and logs
+/// the originated-route summary when one is due and what has changed about the
+/// limit on originated routes.
 pub(in crate::daemon) async fn on_heartbeat(state: &Arc<RwLock<DaemonState>>) {
-    let (limit, work) = {
+    crate::log_output::publish_metrics();
+    let (summary, limit, work) = {
         let s = state.read().await;
         crate::daemon::replay::publish_replay_wait(&s);
-        s.route_activity.summarize(
+        let summary = s.route_activity.summarize(
             Instant::now(),
             s.rib.originated_routes.len(),
             s.rib.originated_routes_v6.len(),
@@ -157,10 +166,17 @@ pub(in crate::daemon) async fn on_heartbeat(state: &Arc<RwLock<DaemonState>>) {
             s.originated_limit.log_changes(Instant::now());
         }
         s.publish_rpki_answer_records();
-        (Arc::clone(&s.originated_limit), s.has_outbound_work())
+        (
+            summary,
+            Arc::clone(&s.originated_limit),
+            s.has_outbound_work(),
+        )
     };
     // After the lock is released: a log reader that stalls must not hold up a
     // writer of the state (ADR-080, #623).
+    if let Some(summary) = summary {
+        summary.log();
+    }
     limit.log_changes(Instant::now());
     if !work {
         return;
@@ -179,7 +195,7 @@ mod tests {
     use tokio::sync::RwLock;
 
     use crate::daemon::tests::make_state;
-    use crate::log_capture::capture;
+    use crate::log_capture::{capture, capture_lock_state};
     use crate::route_log::{RouteActivity, SUMMARY_INTERVAL};
 
     /// ADR-080: the heartbeat writes the originated-route summary once one is
@@ -204,5 +220,70 @@ mod tests {
 
         let line = captured.one("originated routes changed");
         assert_eq!(line.field("originated_ipv4"), Some("7"));
+    }
+
+    /// The heartbeat pumps a session whose wake-up was lost: its queue was
+    /// full, has been read, and the wait for room never came back.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_heartbeat_pumps_a_session_whose_wake_up_was_lost() {
+        let peer = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
+        let (mut state, _receivers) = make_state(64497, &[(peer, 64496)]);
+        let (updates, mut queue) = tokio::sync::mpsc::channel(1);
+        let filler = ironbgp_session::message::UpdateMessage {
+            withdrawn: vec!["0.0.0.0/0".parse().unwrap()],
+            attributes: vec![],
+            announced: vec![],
+        };
+        updates.try_send(filler).unwrap();
+        state.update_senders.insert(peer, updates);
+        // Owes an End-of-RIB, and has no room for it.
+        state.on_established(
+            peer,
+            Ipv4Addr::new(192, 0, 2, 10),
+            ironbgp_types::PeerType::External,
+            64496,
+            90,
+            &[],
+            None,
+        );
+        state.flush_pending();
+        let first = queue.try_recv().unwrap();
+        assert!(!first.withdrawn.is_empty(), "not the filler");
+        assert!(queue.try_recv().is_err(), "there was room for one");
+        assert!(state.has_outbound_work(), "nothing is owed");
+        let state = Arc::new(RwLock::new(state));
+
+        super::on_heartbeat(&state).await;
+
+        let sent = queue.try_recv().expect("the heartbeat pumps the session");
+        // RFC 4724 §2: End-of-RIB is an UPDATE with nothing in it.
+        assert!(sent.withdrawn.is_empty() && sent.announced.is_empty());
+    }
+
+    /// Issue #623: the summary is logged with the state lock released, so an
+    /// output that blocks, whatever it is, cannot hold up a writer.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_heartbeat_logs_the_summary_with_the_lock_released() {
+        let (mut state, _receivers) = make_state(64497, &[]);
+        state.route_activity = RouteActivity::new(
+            Instant::now()
+                .checked_sub(SUMMARY_INTERVAL)
+                .expect("the clock is past one interval"),
+        );
+        state.route_activity.originated(false, 1);
+        let state = Arc::new(RwLock::new(state));
+        let (states, _guard) = capture_lock_state(&state);
+        super::on_heartbeat(&state).await;
+        states.assert_released("originated routes changed");
+    }
+
+    /// ADR-080, for the selection-deferral timer's line.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_selection_deferral_line_is_logged_with_the_lock_released() {
+        let (state, _receivers) = make_state(64497, &[]);
+        let state = Arc::new(RwLock::new(state));
+        let (states, _guard) = capture_lock_state(&state);
+        super::on_selection_deferral_expired(&state).await;
+        states.assert_released("RFC 4724 §4.1: selection-deferral timer expired");
     }
 }

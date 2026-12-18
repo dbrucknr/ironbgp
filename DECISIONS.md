@@ -6863,6 +6863,98 @@ binary: a peer keeps every route while calls are refused, `/readyz` answers 200 
 `degraded`, and the reason clears; a limit lowered below the stored table refuses the replay
 and not the start. `validation/tests.rs` and `tests/check_command.rs`: the warning.
 
+## ADR-094 — Log lines go through a bounded queue to a thread of their own; at the bound they are dropped, counted and reported
+
+**Date:** 2026-12-18
+**Status:** Accepted (issue #623).
+
+### Context
+
+The `fmt` subscriber wrote each line to standard output on the thread that
+logged it. Under systemd that is the journal's stream socket; in a container, a
+pipe to the runtime. When the other end stops reading, the write blocks for as
+long as it likes. With the daemon's output on a pipe nobody read, two blocked
+async workers (of two) were enough to stop KEEPALIVEs
+(`tests/stalled_log_reader.rs`, run against the old writer). One line, the
+originated-route summary, was written by the heartbeat while it held the state
+lock, against ADR-080.
+
+A log is the one output the daemon can do without for a while. Its sessions
+and the state lock are not.
+
+### Decision
+
+**One queue, one writing thread** (`log_queue.rs`). Logging a line formats it,
+as before, and copies it into a queue in memory. A thread that does nothing
+else writes the queue to standard output. A line is copied in whole and only one
+thread writes, so lines cannot interleave.
+
+**The bound is in bytes**: 4 MiB (`LIMIT`) of lines waiting, and at most as much
+again in the batch being written. A line longer than the limit is taken only
+when no other is waiting, so the longest line adds to the bound. The limit sets
+how long a burst or a stall is ridden out, and nothing else: the tests run the
+same contract at a limit of one byte.
+
+**At the bound a line is dropped**, the newest first: what came before a fault
+usually explains it. Every lost line is counted in
+`ironbgpd_log_lines_dropped_total{reason}` (`queue_full`, or `write_failed` for
+a closed pipe or a full disk). When the reader is back, a WARN line on the
+target `ironbgpd::log`, `log lines were lost`, gives the number since the last
+such line, next to where they are missing.
+
+**Severity decides how much of the queue a line may use**: INFO, DEBUG and TRACE
+half, WARN three quarters, ERROR all. Otherwise an ERROR would be lost because
+DEBUG, whose volume follows the table, had filled the queue. WARN has its own
+share because some WARN lines are once per route while a fault lasts (ADR-078).
+It is one comparison, not a second queue, so the order of lines is kept.
+
+**Per-route lines wait for a slow reader.** The per-route lines of a batch
+(ADR-080) are produced faster than the journal takes them, and with the old
+writer the call waited for them. It still does: those lines are logged on the
+blocking pool with no lock held, so the thread may wait for room
+(`with_back_pressure`). If the reader takes nothing at all for 1 s, the rest of
+the batch's lines are handled like any other, so a stalled reader costs a batch
+about a second and not its answer. A blocking write shows no progress until all
+of it is taken, so lines are written at most 4 KiB at a time: a reader of a pipe
+that takes less than that in 1 s counts as stalled.
+
+**The end of the process waits for the queue, for at most 2 s.** The daemon ends
+through `log_output::exit` or `log_output::refuse`, and a panic that unwinds
+`main` flushes as it passes. `process::exit` runs no destructors, so nothing
+else may call it once the queue is in use. The 2 s come after
+`shutdown_deadline`, and only when the log is not being read.
+
+**`check` and `sidecar` write directly.** They hold no session and no lock, and
+their log lines stay in order with what they print.
+
+**No I/O under the state lock stays the rule** (ADR-080). The queue makes a line
+logged under it cost a copy rather than a write, but formatting still takes
+time under the lock, and lines move out where that is simple.
+
+**Not `tracing-appender`.** Read at 0.2.4, its non-blocking writer bounds the
+queue in lines (128,000 by default), not bytes; treats every level alike;
+counts drops but never reports them; discards write errors without counting
+them; and flushes only when its guard is dropped, which `process::exit` skips,
+with a fixed deadline. Each would have needed code around it, and the queue is a
+few hundred lines with no new dependency.
+
+### Consequences
+
+- A stalled log reader costs log lines, never a session, a change or a stop.
+- **Lines logged and not yet written are lost if the process is killed**:
+  SIGKILL, an abort, the kernel's OOM killer. Before, a line was with the reader
+  when the logging call returned. With a reader that keeps up the window is the
+  time the writing thread takes to wake; after a stall it is the whole queue.
+- The daemon's standard error is still written directly: what a refused start
+  says, and the message of a panic. A panic while standard error is stalled
+  blocks the thread that panicked.
+- A flood faster than the reader (DEBUG per UPDATE to the journal, a WARN per
+  route from a failing kernel) now loses lines, where before it slowed the
+  daemon down, the event loop included. The metric says so.
+- The default panic output, the order between standard error and the log, and
+  the line format (priorities, colour) are unchanged; what is printed to
+  standard error at a refused start still follows the log's last line.
+
 ## ADR-095 — A failed connection is logged with its cause; INFO lines that a peer can repeat are bounded by time
 
 **Date:** 2026-12-18
@@ -6915,3 +7007,62 @@ as an end of stream, a reset or a failed write, depending on timing.
   of lines. `transport/tests/failed_connection_log.rs` checks each failure's line and that the
   exclusions write none. `ironbgpd/tests/failed_connection_default_log.rs` checks that the
   line is printed with `RUST_LOG` unset.
+
+## ADR-097 — Malformed path attributes are all counted; their WARN lines are bounded for each peer
+
+**Date:** 2026-12-18
+**Status:** Accepted (issue #596).
+
+### Context
+
+Each RFC 7606 error in a received UPDATE wrote one WARN line, and nothing counted them. One
+UPDATE can hold hundreds of errors, so a peer decided how much was logged: a table with many
+AS_SET routes (RFC 9774 §3) floods the log without any ill intent. The line also said little:
+RFC 7606 §6 asks for more, "At a minimum, such facilities must include logging an error
+listing the NLRI involved and containing the entire malformed UPDATE message when such an
+attribute is detected." (§8 asks authors of new attributes to consider debugging
+facilities; §6 is the clause for implementations. No later RFC updates RFC 7606.)
+
+### Decision
+
+- **The metric.** `ironbgp_session_malformed_attributes_total{peer, type_code, action}` counts
+  every error, logged or not. The prefix is the one this crate's other metrics have.
+  - `type_code` is the number of an attribute the decoder knows (17 of them), and `other` for
+    the rest: the peer chooses that octet. The log has the octet itself.
+  - `action` is the approach RFC 7606 gives for that error: `session_reset`,
+    `treat_as_withdraw` or `attribute_discard`. The UPDATE gets the strongest of its errors'
+    (§3(h)), or a session reset by §5.2. So at most 54 series a peer, whatever it sends.
+- **In full, at WARN:** the first five errors in any hour, with the type code, action, detail,
+  the first 8 prefixes and their number, and the first 512 octets of the message and its
+  length. An UPDATE up to 512 octets is there whole. The limits keep a line within the 2,048
+  octets a syslog receiver "SHOULD be able to accept" (RFC 5424 §6.1).
+- **The rest, at WARN:** one summary, ten minutes after the first error left out, with their
+  number and the latest. A timer writes it, so the end of a burst is reported though nothing
+  follows, and so does the end of the session's task. Every error is in exactly one full line
+  or one summary.
+- **DEBUG** has each malformed UPDATE whole, with all its prefixes, and each error.
+- **The bound.** At most 11 lines in any hour for each peer, 264 a day: 5 in full and 6
+  summaries; and one more when the session's task ends. It belongs to the session's task, so
+  a reconnect does not renew it. A peer that is removed and added again is a new session.
+
+ADR-095's rule is used (a bound on time, with state of a fixed size), but not its
+`FailureLog`. That one reports a change of cause and starts over when a session is
+Established, and either would let this peer write more lines by alternating or by flapping.
+
+### Consequences
+
+- An error after the first five may be the first of its type, and is then only in the summary
+  (if it is the latest), at DEBUG and in the metric, whose `type_code` shows it.
+- A longer message is whole only at DEBUG, which is off by default. `update_octets` says when
+  the WARN line has only its start.
+- The metric covers what the decoder finds. What the daemon refuses after decoding (a missing
+  mandatory attribute, RFC 5065 §5's AS_PATH rules, a NEXT_HOP) is not counted here, and its
+  WARN lines in `daemon/route.rs` are not bounded by this.
+- A message that does not decode at all ends the session, so its WARN line is bounded by the
+  `IdleHoldTime` (about one a minute for a peer that keeps at it, by default).
+- `MalformedUpdate` carries the message as received. `BgpMessage` holds it boxed, so that
+  other messages do not grow.
+- Tests: `transport/malformed_log.rs` has a property test of the bound against the full
+  history, and checks every type code's label through the decoder.
+  `transport/tests/malformed_update_log.rs` drives a session on a paused clock: a flood, a
+  summary after a burst, 20 reconnects, a mix of errors, and the longest line.

@@ -105,6 +105,7 @@ The ones to graph first:
 | `ironbgpd_health_degraded` | `reason` | 1 while that optional impairment holds |
 | `ironbgpd_bgp_session_up` | `peer` | 1 while Established |
 | `ironbgpd_bgp_sessions_terminated_total` | `peer`, `reason` | why sessions ended: `unclean`, `notification` (the peer sent one), `notification_sent`, `operator_stop`, `send_hold_timer_expired` |
+| `ironbgp_session_malformed_attributes_total` | `peer`, `type_code`, `action` | malformed path attributes the decoder found in the peer's UPDATEs (RFC 7606), every one, also those [not logged](logging.md#malformed-updates). `type_code` is the attribute's number, or `other` for one the daemon does not know; `action` is `treat_as_withdraw`, `attribute_discard` or `session_reset`. No series until one is found |
 | `ironbgpd_bgp_adj_rib_in_prefixes` / `_adj_rib_out_prefixes` | `peer` | routes received from / sent to each peer |
 | `ironbgpd_bgp_loc_rib_prefixes`, `ironbgpd_bgp_originated_routes` | `afi` | best routes; routes this daemon originates |
 | `ironbgpd_originated_route_limit` | `afi` | `max_originated_routes_v4`/`_v6`; no series for a family without a limit |
@@ -119,6 +120,8 @@ The ones to graph first:
 | `ironbgpd_sessions_held`, `ironbgpd_replay_timeouts_total` | — | the replay hold is on; the hold ended by timeout instead of `CompleteReplay` |
 | `ironbgpd_replay_incomplete`, `ironbgpd_replay_incomplete_seconds` | — | 1 until the controller calls `CompleteReplay`, and for how long: [End-of-RIB](../glossary.md#end-of-rib) is withheld meanwhile, also after the timeout has started the sessions |
 | `ironbgpd_sidecar_write_failures_total` | — | API changes in effect but not saved |
+| `ironbgpd_log_lines_dropped_total` | `reason` | log lines lost: `queue_full` (standard output not read, or too slowly), `write_failed` (closed pipe, full disk). The log has a gap; routing is not affected ([When the log is not read](logging.md#when-the-log-is-not-read)) |
+| `ironbgpd_log_queue_bytes` | — | log lines waiting to be written: near 0 unless standard output is not being read |
 | `ironbgpd_bgp_ipv6_next_hop_missing` | `peer` | 1 while a session that negotiated IPv6 unicast has no IPv6 next hop of ours to be sent (no global session address and no `local_ipv6`, ADR-076): IPv6 routes that need one are not sent to it |
 | `ironbgpd_rpki_answer_records`, `ironbgpd_rpki_answer_records_limit` | — | the most records one RTR answer has carried since start, and the most it may (`max_answer_records`); past it an answer is refused |
 | `ironbgpd_task_failures_total` | `task` | long-lived tasks lost |
@@ -157,6 +160,12 @@ ironbgpd_bgp_session_up == 0
 
 # Sessions flapping
 increase(ironbgpd_bgp_sessions_terminated_total[15m]) > 3
+
+# A peer sends malformed attributes: its routes may be withdrawn. The second
+# half catches the first ones, which create the series (increase() sees no rise)
+increase(ironbgp_session_malformed_attributes_total[15m]) > 0
+  or (ironbgp_session_malformed_attributes_total
+        unless ironbgp_session_malformed_attributes_total offset 15m)
 
 # The kernel is frozen: changes cannot be recorded (treat as a forwarding fault)
 ironbgpd_bgp_fib_journal_failing == 1
@@ -247,7 +256,9 @@ timer ends. The daemon logs `close drain expired, NOTIFICATION delivery not
 confirmed` and counts `ironbgp_session_close_drain_expired_total`. A router
 busy with a large table can take seconds to read a Cease: give it a
 `shutdown_deadline` that covers it, and keep the service manager's stop timeout
-(systemd `TimeoutStopSec`, a container runtime's stop timeout) above that.
+(systemd `TimeoutStopSec`, a container runtime's stop timeout) above that, with
+2 s to spare: that is how long a stop then waits for its last log lines to be
+read, if nobody is reading them.
 
 | Exit status | Meaning |
 |---|---|
