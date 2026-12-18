@@ -466,7 +466,9 @@ fn a_failed_start_gets_every_line_out_before_it_exits() {
     let log = LogReader::new(
         child.stdout.take().unwrap(),
         Reading {
-            pause_after_read: Duration::from_millis(5),
+            // About 0.5 s for what the pipe does not hold: longer than the
+            // start takes to fail, well inside the wait for the reader.
+            pause_after_read: Duration::from_millis(60),
             ..Reading::default()
         },
     );
