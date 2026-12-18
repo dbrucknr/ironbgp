@@ -150,6 +150,9 @@ mod mrai_gate_cost_tests;
 mod mrai_timing_tests;
 #[cfg(test)]
 mod originate_next_hop_v6_tests;
+// Issue #530: the MED of an originated route is sent to external peers.
+#[cfg(test)]
+mod originated_med_tests;
 #[cfg(test)]
 mod originated_next_hop_setting_tests;
 #[cfg(test)]

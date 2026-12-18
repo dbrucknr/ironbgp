@@ -13,6 +13,11 @@
 // 00000064`, RFC 4271 §5.1.5), with its lengths 7 octets longer. Every other
 // octet is unchanged, checked by removing LOCAL_PREF from both versions and
 // comparing.
+//
+// Edited by hand for #530, from RFC 4271 §4.3: 198.51.108.0/24 is originated
+// with a MED of 50, which the external peers 10.0.0.2 and 10.0.0.5 are now
+// sent (`80 04 04 00000032`). It leaves the UPDATE it shared with the routes
+// that have no MED, which is 4 octets shorter, for one of its own.
 
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};

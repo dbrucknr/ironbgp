@@ -1299,6 +1299,13 @@ impl Session {
         let _ = self.writer.close().await;
     }
 
+    /// Sends a KEEPALIVE. The session sends none by itself after the
+    /// handshake, so a test that reads for long must, within the hold time
+    /// of 90 s (RFC 4271 §4.4).
+    pub async fn keepalive(&mut self) {
+        self.writer.send(BgpMessage::Keepalive).await.unwrap();
+    }
+
     pub async fn next_update(&mut self) -> UpdateMessage {
         loop {
             match self.recv().await {

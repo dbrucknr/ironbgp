@@ -767,7 +767,8 @@ message OriginateRouteRequest {
   repeated bytes          extended_communities   = 6;
   /// LOCAL_PREF; absent means unset (not advertised to eBGP peers).
   optional uint32 local_pref = 7;
-  /// MULTI_EXIT_DISC; absent means unset.
+  /// MULTI_EXIT_DISC; absent means unset, which is not the same as 0. Sent to
+  /// every peer, eBGP peers included.
   optional uint32 med        = 8;
   /// Whether `next_hop` must be what peers are sent. UNSPECIFIED is the
   /// normal export policy.

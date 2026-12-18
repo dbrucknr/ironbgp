@@ -348,6 +348,12 @@ pub(crate) enum Mutant {
     /// peer without one (RFC 4271 §5.1.5: it "SHALL be included"), and one an
     /// export policy sets goes to an external peer ("MUST NOT include").
     EgressLocalPrefOff,
+    /// No external peer is sent a MED, not even one set on a route originated
+    /// here, as before #530.
+    EgressMedAlwaysRemoved,
+    /// An external peer is sent every MED, one received from another AS
+    /// included (RFC 4271 §5.1.4: "MUST NOT be propagated").
+    EgressMedKept,
     /// The packer builds and encodes the path attributes of every route it
     /// groups, even one with the same attributes as the route grouped before
     /// it, as before #509 (counted-cost).

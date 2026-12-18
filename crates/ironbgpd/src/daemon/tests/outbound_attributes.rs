@@ -158,26 +158,10 @@ fn test_route_to_update_includes_all_optional_attributes() {
     );
 }
 
-// Finding F (RFC 4456 §8) and G (RFC 4271 §5.1.4) — eBGP attribute stripping.
-// ORIGINATOR_ID, CLUSTER_LIST, and MED MUST be stripped before advertising to eBGP peers.
-
-#[test]
-fn test_route_to_attributes_ebgp_strips_med() {
-    let route = RouteBuilder::new(
-        nlri("10.0.0.0/8"),
-        Origin::Igp,
-        AsPath::from_sequence(vec![Asn::new(65001)]),
-    )
-    .next_hop(NextHop::V4(Ipv4Addr::new(10, 0, 0, 1)))
-    .med(Med::new(100))
-    .build();
-
-    let attrs = route_to_attributes(&route, PeerType::External, true);
-    assert!(
-        !attrs.iter().any(|a| matches!(a, PathAttribute::Med(_))),
-        "MED must be stripped for eBGP peers (RFC 4271 §5.1.4)"
-    );
-}
+// Finding F (RFC 4456 §8) — eBGP attribute stripping: ORIGINATOR_ID and
+// CLUSTER_LIST MUST be stripped before advertising to eBGP peers. Which MEDs an
+// eBGP peer is sent (finding G, RFC 4271 §5.1.4) is decided before the
+// attributes are built: `outbound::med_egress_tests`.
 
 #[test]
 fn test_route_to_attributes_ibgp_preserves_med() {

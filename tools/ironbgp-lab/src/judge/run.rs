@@ -10,7 +10,7 @@ use serde_json::json;
 use super::bmp;
 use super::checks::{self, Inputs};
 use super::driver::{Driver, Mutant};
-use super::model::{Expected, Family, MED_TO_EBGP, Net, refused};
+use super::model::{Expected, Family, Net, refused};
 use super::router::{self, BmpListener, Router};
 use super::scenarios::{Ctx, Scenario};
 use super::wire;
@@ -52,7 +52,6 @@ pub struct Opts {
     pub soak: f64,
     pub soak_rate: f64,
     pub seed: u64,
-    pub med_to_ebgp: bool,
     /// Graceful Restart with the pilot's settings on both ends
     /// (`GR_SPEAKER`, `gr_router_config`), and the Graceful Restart
     /// verdicts (`checks::Gr`).
@@ -258,7 +257,6 @@ async fn run_to_file(
 #[allow(clippy::too_many_lines)]
 pub async fn one(opts: &Opts, tag: &str) -> Result<(Report, PathBuf), String> {
     super::scenarios::check_sizes(opts.scenario, opts.routes, opts.routes_v6)?;
-    MED_TO_EBGP.store(opts.med_to_ebgp, std::sync::atomic::Ordering::Relaxed);
     let topology = opts.lab_dir.join("topology.clab.yml");
     if !topology.is_file() {
         return Err(format!("no topology at {}", topology.display()));
