@@ -201,7 +201,7 @@ exclude_re = [
     'judge/corrected\.rs:117:61: replace == with != in corrected_peer_checks$',
     'judge/recovery\.rs:344:61: replace == with != in recovery_check$',
     # The operands have no bit in common, so `|` equals `^`.
-    'judge/model\.rs:(148:39|466:28): replace \| with \^ in (Net::nth|community)$',
+    'judge/model\.rs:(148:39|450:28): replace \| with \^ in (Net::nth|community)$',
     'judge/rib\.rs:101:26: replace \| with \^ in route$',
     'judge/wire\.rs:1255:65: replace \| with \^ in update$',
     # Wire decoding, equivalent: a zero-length range adds nothing; two empty

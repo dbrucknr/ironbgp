@@ -16,7 +16,9 @@ use super::*;
 
 /// An UPDATE from AS 65009 announcing 10.1.0.0/16 with `med`, and
 /// withdrawing `withdrawn`. (The `handle_update_v4` wrapper runs as AS 65002,
-/// so the path must not name 65002.)
+/// so the path must not name 65002.) It carries a community of the same value
+/// too: an external peer is not sent a received MED (RFC 4271 §5.1.4), so the
+/// community is what makes one route and its replacement differ for it.
 fn announce_with_med(med: u32, withdrawn: Vec<Nlri<Ipv4Addr>>) -> UpdateMessage {
     UpdateMessage {
         withdrawn,
@@ -25,6 +27,7 @@ fn announce_with_med(med: u32, withdrawn: Vec<Nlri<Ipv4Addr>>) -> UpdateMessage 
             PathAttribute::AsPath(AsPath::from_sequence(vec![Asn::new(65009)])),
             PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 2)),
             PathAttribute::Med(med),
+            PathAttribute::Communities(vec![Community::new(med)]),
         ],
         announced: vec![nlri("10.1.0.0/16")],
     }
