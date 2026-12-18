@@ -2029,7 +2029,6 @@ fn no_profile_aborts_on_panic() {
     }
 }
 
-const HANDLER_PANIC_CHILD: &str = "IRONBGPD_TEST_HANDLER_PANIC_CHILD";
 const HANDLER_PANIC_TEST: &str =
     "daemon::supervision_tests::a_management_handler_panic_exits_the_process_with_an_error_line";
 
@@ -2037,14 +2036,13 @@ const HANDLER_PANIC_TEST: &str =
 /// that names the method and the panic, through `exit_status`, the function
 /// `main` ends with. The test runs itself in a child process, since the
 /// daemon's exit is the end of that process; the injected panic is a test
-/// build's mutant, so the child is this test binary, not `ironbgpd`.
+/// build's mutant, so the child is this test binary, not `ironbgpd`. The panic
+/// itself is one more ERROR line, with where it was (ADR-098).
 #[test]
 fn a_management_handler_panic_exits_the_process_with_an_error_line() {
-    if std::env::var_os(HANDLER_PANIC_CHILD).is_some() {
-        tracing_subscriber::fmt()
-            .with_env_filter(crate::log_filter_for(None))
-            .with_ansi(false)
-            .init();
+    use crate::panic_hook::tests::{child, location, run, scenario, the_report};
+    if scenario().is_some() {
+        let _flush = crate::start_log();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -2059,25 +2057,18 @@ fn a_management_handler_panic_exits_the_process_with_an_error_line() {
                 .expect("the daemon kept running")
                 .expect("run_until panicked")
         });
-        std::process::exit(crate::exit_status(exit));
+        crate::log_output::exit(crate::exit_status(exit));
     }
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            HANDLER_PANIC_TEST,
-            "--exact",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(HANDLER_PANIC_CHILD, "1")
-        .env_remove("RUST_LOG")
-        .output()
-        .unwrap();
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(output.status.code(), Some(1), "{text}");
+    let ended = run(child(HANDLER_PANIC_TEST, "handler"));
+    let text = ended.stdout + &ended.stderr;
+    assert_eq!(ended.status.code(), Some(1), "{text}");
+    let source = include_str!("../grpc_batch.rs");
+    let place = file!().replace("daemon/supervision_tests", "grpc_batch");
+    let injected = "assert!(\n        !active(Mutant::BatchPanicsAfterARun)";
+    let report = the_report(&text, &location(&place, source, injected));
+    assert!(report.contains(BATCH_PANIC), "{report}");
+    // Among the innermost frames, whatever is cut.
+    assert!(report.contains("batch::panic_after_a_run"), "{report}");
     let exiting = text
         .lines()
         .find(|line| line.contains("ironbgpd exiting"))
