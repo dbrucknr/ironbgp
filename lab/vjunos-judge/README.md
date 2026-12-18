@@ -116,3 +116,140 @@ measure how fast, and a virtual forwarding plane is not a hardware one.
   which is `passive` for the run. A configuration change is accepted only
   when Junos answers `commit complete`.
 
+## Junos as a Graceful Restart helper
+
+`router/vjunos.conf` configures no Graceful Restart, so this is what Junos
+26.2R1 does by default. `--graceful-restart` changes only the speaker here.
+
+Two sources. The judge's runs show ironbgpd and Junos together: the OPENs in
+the capture, and the table read while the speaker is down
+(`judge.gr.retained.*`). What Junos does with an OPEN or an End-of-RIB that
+ironbgpd never sends was observed once (2026-12-18) with a scripted speaker:
+three routes, each case below played to the router, and its received routes and
+forwarding table read about once a second.
+
+**Junos helps without being configured to.** Its OPEN carries the Graceful
+Restart capability with the "N" bit of RFC 8538, Restart Time 120 s and no
+address family. RFC 4724 §3 gives that form to a speaker that can help a
+restarting peer and does not preserve its own forwarding state. `show bgp
+neighbor` gives "Stale routes from peer are kept for: 300".
+
+| What the speaker does | What Junos does with its routes | The rule |
+|---|---|---|
+| Dies (connection closed, no NOTIFICATION), never advertised Graceful Restart | removes them at once | RFC 4271 §8.2.2 |
+| Dies, having advertised it | keeps them, marked `Stale`, still discarding in the forwarding table | RFC 4724 §4.2 |
+| ... and does not return | removes them when the Restart Time **the speaker advertised** has passed | §4.2, "within the "Restart Time" that the peer advertised previously" |
+| ... and returns with the Forwarding State bit clear, or without the address family, or without the capability | removes them as the OPEN arrives, before any update | §4.2, "MUST immediately remove all the stale routes" |
+| ... and returns with the bit set | keeps them; a route announced again stops being stale | §4.2 |
+| ... then sends End-of-RIB | removes those still stale, at once | §4.2 |
+| ... and never sends End-of-RIB | removes those still stale 300 s after the **old session ended**, although the new session is up | RFC 8538 §4.1's stale timer |
+| ... and dies again before End-of-RIB | keeps them all, the ones already stale included | RFC 8538 §4.1, "N" exchanged |
+| Sends a Cease that is not a Hard Reset, "N" exchanged | keeps them, stale | RFC 8538 §4 |
+| Sends the same Cease without having advertised "N" | removes them at once | RFC 4724 §4 |
+| Sends a Hard Reset | removes them at once | RFC 8538 §3.2 |
+| Goes silent until Junos's Hold Timer expires | keeps them, stale, whether or not the speaker had advertised "N" | RFC 8538 §4 |
+
+Routes the import policy refused are kept and marked the same way, hidden.
+
+So a SIGKILL of ironbgpd with Graceful Restart on leaves every block in
+place at Junos. What decides whether they survive the return is the
+Forwarding State bit in the new OPEN: ironbgpd sets it once the controller
+has called `CompleteReplay` before the session comes up (ADR-073), and the
+`restart`, `speaker-outage` and `host-loss` runs show that the table is kept
+and ends as the controller's, with nothing stale. Without the bit the router
+drops every block and waits for the new table.
+
+**Compared with the other two routers this repository judges:**
+
+| | Junos 26.2R1 | FRR 10.7.1 ([frr-judge](../frr-judge/README.md)) | XRd 25.2.21 ([xrd-judge](../xrd-judge/README.md), [xrd-restart](../xrd-restart/README.md)) |
+|---|---|---|---|
+| Helper | by default | configured in the lab (`bgp graceful-restart`) | configured in the lab |
+| "N" bit (RFC 8538) | yes | yes | no |
+| After its Hold Timer expires (a partition, a lost host) | keeps the routes | keeps them | removes them |
+| After a Cease that is not a Hard Reset | keeps them | keeps them | removes them |
+| Returns with the Forwarding State bit clear | removes them at once | not recorded here | schedules the purge, and removes only the paths still stale when it runs |
+| Upper bound on stale routes | 300 s by default, from the old session's end | 360 s in the lab | 360 s in the lab |
+
+## What a Junos operator should set
+
+From what the lab showed; none of it is needed for the scenarios to pass.
+
+- **Graceful Restart must be turned on at ironbgpd**
+  (`graceful_restart_time`, 0 by default). Junos needs nothing to help, but
+  with nothing advertised it drops every block the moment ironbgpd stops.
+- **Two timers bound an outage at Junos.** It waits for the session as long
+  as ironbgpd's `graceful_restart_time` says, and for End-of-RIB 300 s of
+  its own, counted from the moment the old session ended. The outage, the
+  controller's replay and the whole initial update must fit in the second:
+  a route not announced again by then is removed. `stale-routes-time`, under
+  `protocols bgp graceful-restart`, raises it.
+- **Consider `routing-options graceful-restart` for the router's own
+  restarts.** Without it, `restart routing` sent the speaker a Cease and
+  the blocks left the forwarding table until the session was back. With it, the
+  forwarding table held every block at each read, one every second or two,
+  across the same command (the scripted speaker, one run each). The `restart`,
+  `router-restart` and `speaker-outage` scenarios also pass with that line
+  added to `vjunos.conf`. **Committing it resets the BGP sessions with a Hard
+  Reset**, so every block is gone until the table is sent again: do it before
+  the router depends on the blocks.
+- **An import policy must accept by community and set `next-hop discard`**
+  itself. Junos does nothing with a blackhole community on its own, and a
+  route accepted without it is forwarded toward the speaker.
+- **`show route receive-protocol bgp <speaker> hidden`** lists what the
+  policy refused; `show route ... all detail` gives the reason.
+- **`prefix-limit`**: with `teardown`, reaching the limit ends the session
+  (Juniper's documentation; the lab sets no limit and did not try it). Set it
+  above the largest table the controller may announce.
+
+## Running it
+
+Requirements: as for frr-judge (Linux, Docker, containerlab, Rust), plus KVM,
+an SSH client and the image above.
+
+```sh
+export IRONBGP_LAB_ROUTER_IMAGE=<the tag you built>   # e.g. vrnetlab/juniper_vjunos-router:26.2R1.7
+just lab-judge --router vjunos                        # low
+just lab-judge --router vjunos --scenario all
+just lab-judge --router vjunos --graceful-restart --scenario restart,host-loss
+just lab-judge-controls --router vjunos               # baselines and controls
+```
+
+The runner makes an SSH key for each run, puts its public half in the copy of
+`vjunos.conf` in the run directory, and deletes the private half with the
+lab. `--session-timeout` defaults to 900 s, for Junos's boot.
+
+Reads several times a second came back empty in an experiment, probably from
+Junos's limit on new SSH connections (`system services ssh rate-limit`). An
+empty reply fails the read.
+
+`--out` (or `IRONBGP_LAB_OUT`) must be outside the repository. Keep runs
+against vJunos-router there.
+
+## Negative controls
+
+`just lab-judge-controls --router vjunos` runs frr-judge's cases (its README,
+"Negative controls"), the partition ones included, and three for what is new
+here; `--graceful-restart` runs the Graceful Restart ones.
+
+| Control | Defect | Must fail |
+|---|---|---|
+| `keep` (`--mutant keep:2`) | the driver records every withdrawal of every 2nd prefix per family and never sends it, so the router is left with routes nobody wants | `judge.rib.set.*` (extra routes; `judge.installed.*` and `judge.forwarding.*` can fail too) |
+| `short-read-cut` (`--mutant short-read:1`) | the final reply of `show route` is cut in half | `harness.router_read` |
+| `short-read-route` (`--mutant short-read:2`) | the final reply is well-formed JSON with one route taken out; only Junos's own counts can show it | `harness.router_read` |
+
+A missing route is `drop`'s and a wrong attribute `community`'s, as at FRR.
+The reader's unit tests (`junos.rs`) use replies from Junos 26.2R1
+(`tools/ironbgp-lab/tests/fixtures/vjunos-26.2R1`, lab addresses only), cut at
+many points, short of a route, with a wrong count, and with each attribute
+changed.
+
+## Files
+
+| Path | What |
+|---|---|
+| `topology.clab.yml` | the topology. `IRONBGP_LAB_ROUTER_IMAGE`, `IRONBGP_LAB_ROUTER_CONF` and `IRONBGP_LAB_SPEAKER_STATE` have no defaults: the runner sets them |
+| `router/vjunos.conf` | Junos: the import policy, the static defaults to the sink, the run's key placeholder |
+| `../frr-judge/speaker/entrypoint.sh`, `../frr-judge/capture.sh` | frr-judge's, used as they are |
+| `tools/ironbgp-lab/src/judge/junos.rs` | the reader: SSH, the JSON, the completeness checks, the forwarding table and the probes |
+
+Not in CI: the image is never used there.
