@@ -1040,7 +1040,9 @@ pub(super) async fn run_command_processor<H, F, P>(
                 let (history, held, replay) = {
                     let s = state.read().await;
                     if s.adj_ribs_in.contains_key(&peer.address) {
-                        if s.pending_removal.contains(&peer.address) {
+                        let removing = s.pending_removal.contains(&peer.address);
+                        drop(s);
+                        if removing {
                             tracing::warn!(
                                 peer = %peer.address,
                                 "AddPeer: peer teardown is in progress; \
@@ -1271,23 +1273,22 @@ pub(super) async fn install_replacement<H: SessionHandle + 'static>(
 ) {
     handle.set_reconnect_capabilities(reconnect).await;
     let commands = handle.stop_sender();
-    let started = {
+    let start = {
         let s = crate::lock_timing::write_timed(state, "session_replace").await;
         if !s.session_peers.contains_key(&peer) || s.pending_removal.contains(&peer) {
+            drop(s);
             tracing::info!(%peer, "peer removed before its replacement session was installed");
             return;
         }
         stop_senders.lock().unwrap().insert(peer, commands.clone());
         let start = !s.startup_gate.is_holding() && !s.is_max_prefix_held(peer);
         // A new session's queue holds at most the capabilities above.
-        start
-            && commands
-                .try_send(SessionCommand::Start)
-                .inspect_err(|e| {
-                    tracing::error!(%peer, error = %e, "could not start the replacement session");
-                })
-                .is_ok()
+        start.then(|| commands.try_send(SessionCommand::Start))
     };
+    if let Some(Err(e)) = &start {
+        tracing::error!(%peer, error = %e, "could not start the replacement session");
+    }
+    let started = matches!(start, Some(Ok(())));
     incoming_senders
         .write()
         .await

@@ -928,3 +928,41 @@ async fn a_peer_removed_before_the_install_gets_no_replacement() {
     assert!(!stop_senders.lock().unwrap().contains_key(&DOOMED));
     assert_eq!(starts(&mut command_rx), 0);
 }
+
+/// ADR-080, issue #623: the lines about an idle-hold that ended and about a
+/// replacement that was refused or could not be started are logged with the
+/// state lock released.
+#[tokio::test(flavor = "current_thread")]
+async fn replacement_and_idle_hold_lines_are_logged_with_the_lock_released() {
+    let (state, stop_senders) = held_dead_peer(Duration::ZERO).await;
+    let (states, _guard) = crate::log_capture::capture_lock_state(&state);
+    let (commands, _command_rx) = mpsc::channel(8);
+    stop_senders.lock().unwrap().insert(DOOMED, commands);
+    super::event_loop::on_max_prefix_idle_expired(&state, &stop_senders).await;
+    states.assert_released("max-prefix idle-hold expired");
+
+    let install = async || {
+        // Its session is gone: the start fails.
+        let (commands, command_rx) = mpsc::channel(8);
+        drop(command_rx);
+        let (_events_tx, events) = mpsc::channel(1);
+        super::peer::install_replacement(
+            DOOMED,
+            Recorded {
+                commands,
+                _events: events,
+            },
+            vec![],
+            &state,
+            &stop_senders,
+            &RwLock::new(HashMap::new()),
+            &mpsc::channel(8).0,
+        )
+        .await;
+    };
+    install().await;
+    states.assert_released("could not start the replacement session");
+    state.write().await.pending_removal.insert(DOOMED);
+    install().await;
+    states.assert_released("peer removed before its replacement");
+}

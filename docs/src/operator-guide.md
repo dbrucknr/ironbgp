@@ -581,7 +581,8 @@ ExecStart=/usr/local/bin/ironbgpd /etc/ironbgpd/ironbgpd.toml
 # The daemon restarts nothing itself: a lost required task ends the process.
 Restart=on-failure
 RestartSec=5
-# Above shutdown_deadline (20 s in the example), or the stop is cut short.
+# More than 2 s above shutdown_deadline (20 s in the example), or the stop
+# can be cut short.
 TimeoutStopSec=30
 # Port 179. Add CAP_NET_ADMIN to both lines only with fib_install = true.
 AmbientCapabilities=CAP_NET_BIND_SERVICE
@@ -1026,6 +1027,7 @@ Standard output; under systemd, the journal. Search for these:
 | `NOTIFICATION sent` / `NOTIFICATION received` with `notification=Code/Subcode` | why, by name |
 | `originated routes changed originated_ipv4=… total_ipv4=…` | the origination summary, at most every 10 s |
 | `replay timeout passed without CompleteReplay …` | the controller did not replay in time |
+| `log lines were lost … queue_full=… write_failed=…` | the log has a gap: standard output was not read fast enough, or could not be written. Routing is not affected. `ironbgpd_log_lines_dropped_total` counts the same lines ([When the log is not read](deploy/logging.md#when-the-log-is-not-read)) |
 
 Field names and recipes: [Logging](deploy/logging.md).
 
