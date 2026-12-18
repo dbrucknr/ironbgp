@@ -145,6 +145,21 @@ impl End {
     }
 }
 
+/// Checks how ironbgpd ended the session since `since`, by its log. The timer
+/// that had to end it started between the two times of `started`.
+fn judge_end(
+    rig: &mut Rig<'_>,
+    end: &End,
+    since: Instant,
+    started: (Instant, Instant),
+) -> Result<(), String> {
+    let mut ends = rig.daemon.session_ends()?;
+    ends.retain(|e| e.0 >= wall(since));
+    let (pass, detail) = end.judge(&ends, wall(started.0), wall(started.1));
+    rig.check("session-end", "burst", pass, detail);
+    Ok(())
+}
+
 /// `t` as time since 1970.
 fn wall(t: Instant) -> Duration {
     let now = std::time::SystemTime::now()
@@ -366,42 +381,33 @@ impl Burst {
             (s.hold, s.last_sent)
         };
         let t0 = Instant::now();
-        // It resumes by itself: the requests may take longer than the pause.
-        let resume = self.reader.pause(o, hold).map(|(how, span)| {
+        let pause = self.reader.pause(o, hold);
+        if let Some((how, _)) = pause {
             rig.read(how);
+        }
+        // A stop ends by itself, however long the requests take: its length is
+        // the point. A slow reader stays slow until they are answered.
+        let stops = pause.filter(|(how, _)| matches!(how, Reading::Stopped { .. }));
+        let resume = stops.map(|(_, span)| {
             let receiver = std::sync::Arc::clone(&rig.receiver);
             tokio::spawn(async move {
                 tokio::time::sleep_until((t0 + span).into()).await;
                 receiver.read(Reading::Full);
             })
         });
-        let judged = resume.is_none().then_some(o.load_limit_ms);
+        let judged = pause.is_none().then_some(o.load_limit_ms);
         if self.interference == Interference::Deaf {
             rig.read(Reading::Stopped { keepalives: true });
         }
 
-        let mut trains = tokio::task::JoinSet::new();
-        let how = rig.sending();
-        for c in 0..self.sharing.connections() {
-            let part = self.sharing.part(c, self.size);
-            let variant = 1 + 3 * u8::try_from(c).expect("at most 16 connections");
-            let client = rig.connections[c as usize].clone();
-            trains.spawn(train(client, how, part, variant));
-        }
-        self.interfere(rig).await;
-        while let Some(sent) = trains.join_next().await {
-            rig.record(sent.map_err(|e| format!("client task: {e}"))?);
-        }
-        if self.interference == Interference::WrongAttributes {
-            // The last route of the burst, behind the record's back.
-            let c = &mut rig.connections[0];
-            let last = Set::Burst.prefix(o.family, self.size - 1);
-            client::change(c, last, Some(63), o.settle()).await;
-        }
+        self.send(rig).await?;
         let answered = Instant::now();
         case.figures.insert("API s", (answered - t0).as_secs_f64());
         if let Some(resume) = resume {
             resume.await.map_err(|e| format!("the pause: {e}"))?;
+        } else if let Some((_, span)) = pause {
+            tokio::time::sleep_until((t0 + span).into()).await;
+            rig.read(Reading::Full);
         }
         if let Some(end) = self.reader.end(hold) {
             rig.ends_allowed += 1;
@@ -409,14 +415,11 @@ impl Burst {
             // The Hold Timer started with the last KEEPALIVE before the pause.
             // The Send Hold Timer started with the last message the sockets
             // took: after the pause began, and before the requests were over.
-            let (from, to) = match self.reader {
+            let started = match self.reader {
                 Reader::SilentPastHold => (last_sent.unwrap_or(t0), t0),
                 _ => (t0, answered),
             };
-            let mut ends = rig.daemon.session_ends()?;
-            ends.retain(|e| e.0 >= wall(t0));
-            let (pass, detail) = end.judge(&ends, wall(from), wall(to));
-            rig.check("session-end", "burst", pass, detail);
+            judge_end(rig, &end, t0, started)?;
         }
         let from = Instant::now();
         // Half of the burst's routes stay, unless connections raced for them.
@@ -456,6 +459,29 @@ impl Burst {
         let after = rig.judge_memory("after", self.before).await?;
         case.figures.insert("RSS after MiB", after);
         rig.judge_refusals("after").await
+    }
+
+    /// Sends the burst on its connections, and waits for every answer.
+    async fn send(&self, rig: &mut Rig<'_>) -> Result<(), String> {
+        let mut trains = tokio::task::JoinSet::new();
+        let how = rig.sending();
+        for c in 0..self.sharing.connections() {
+            let part = self.sharing.part(c, self.size);
+            let variant = 1 + 3 * u8::try_from(c).expect("at most 16 connections");
+            let client = rig.connections[c as usize].clone();
+            trains.spawn(train(client, how, part, variant));
+        }
+        self.interfere(rig).await;
+        while let Some(sent) = trains.join_next().await {
+            rig.record(sent.map_err(|e| format!("client task: {e}"))?);
+        }
+        if self.interference == Interference::WrongAttributes {
+            // The last route of the burst, behind the record's back.
+            let c = &mut rig.connections[0];
+            let last = Set::Burst.prefix(rig.options.family, self.size - 1);
+            client::change(c, last, Some(63), rig.options.settle()).await;
+        }
+        Ok(())
     }
 
     /// Acts once the receiver has seen the first of the burst.
