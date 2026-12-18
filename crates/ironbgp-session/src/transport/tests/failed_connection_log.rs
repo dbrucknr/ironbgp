@@ -116,12 +116,24 @@ impl Subscriber for InterestGuard {
 
 /// The lines logged on this thread, at every level.
 struct Lines {
+    /// How long to wait for a line before the test fails. On a paused clock
+    /// it costs nothing, and has to outlast the timer the line waits for.
+    patience: Duration,
     rx: mpsc::UnboundedReceiver<Line>,
     _guard: tracing::subscriber::DefaultGuard,
 }
 
 impl Lines {
     fn capture() -> Self {
+        Self::capture_for(Duration::from_secs(10))
+    }
+
+    /// For a test on a paused clock.
+    fn capture_paused() -> Self {
+        Self::capture_for(Duration::from_secs(600))
+    }
+
+    fn capture_for(patience: Duration) -> Self {
         static ONCE: Once = Once::new();
         ONCE.call_once(|| {
             tracing::subscriber::set_global_default(InterestGuard).unwrap();
@@ -130,14 +142,23 @@ impl Lines {
         let (tx, rx) = mpsc::unbounded_channel();
         let subscriber = tracing_subscriber::registry().with(ToChannel(tx));
         Self {
+            patience,
             rx,
             _guard: tracing::subscriber::set_default(subscriber),
         }
     }
 
+    /// Waits for the next line of any kind.
+    async fn next(&mut self) -> Line {
+        tokio::time::timeout(self.patience, self.rx.recv())
+            .await
+            .expect("the line was never written")
+            .unwrap()
+    }
+
     /// Waits for the next failure line.
     async fn next_failure(&mut self) -> Line {
-        tokio::time::timeout(Duration::from_secs(7200), async {
+        tokio::time::timeout(self.patience, async {
             loop {
                 let line = self.rx.recv().await.unwrap();
                 if line.message() == FAILED {
@@ -319,7 +340,7 @@ async fn a_loss_in_open_confirm_gives_the_damped_idle_hold_time() {
 /// it with a new one at once.
 #[tokio::test(start_paused = true)]
 async fn a_dial_with_no_answer_is_logged_when_it_is_given_up() {
-    let mut lines = Lines::capture();
+    let mut lines = Lines::capture_paused();
     let (handle, mut dials) = spawn_held_dials(config());
     let started = tokio::time::Instant::now();
     handle.start().await;
@@ -341,7 +362,7 @@ async fn a_dial_with_no_answer_is_logged_when_it_is_given_up() {
 /// that is no failure.
 #[tokio::test(start_paused = true)]
 async fn the_retry_timer_in_active_is_not_a_failure() {
-    let mut lines = Lines::capture();
+    let mut lines = Lines::capture_paused();
     let (handle, mut dials) = spawn_held_dials(config());
     handle.start().await;
     refuse(dials.recv().await.unwrap());
@@ -380,7 +401,7 @@ async fn a_read_error_is_one_line_in_every_state() {
             assert_eq!(read[0].level, Level::WARN);
         } else {
             let line = loop {
-                let line = lines.rx.recv().await.unwrap();
+                let line = lines.next().await;
                 assert_ne!(line.message(), "error reading from the peer");
                 if line.message() == FAILED {
                     break line;
@@ -471,7 +492,7 @@ fn the_next_attempt_is_rounded_to_a_tenth_of_a_second() {
 /// DEBUG.
 #[tokio::test(start_paused = true)]
 async fn a_peer_that_is_down_for_hours_is_one_info_line_an_hour() {
-    let mut lines = Lines::capture();
+    let mut lines = Lines::capture_paused();
     let mut config = config();
     config.connect_retry_time = Duration::from_secs(120);
     let (handle, mut dials) = spawn_held_dials(config);
@@ -496,7 +517,7 @@ async fn a_peer_that_is_down_for_hours_is_one_info_line_an_hour() {
 /// Each change of cause is at INFO, and a repeat of the new one is not.
 #[tokio::test(start_paused = true)]
 async fn each_change_of_cause_is_logged_at_info() {
-    let mut lines = Lines::capture();
+    let mut lines = Lines::capture_paused();
     let (handle, mut dials) = spawn_held_dials(config());
     handle.start().await;
     let steps = [
@@ -524,7 +545,7 @@ async fn each_change_of_cause_is_logged_at_info() {
 /// others is at DEBUG.
 #[tokio::test(start_paused = true)]
 async fn an_alternating_cause_is_bounded() {
-    let mut lines = Lines::capture();
+    let mut lines = Lines::capture_paused();
     let mut config = config();
     config.connect_retry_time = MIN_CONNECT_RETRY_TIME;
     let (handle, mut dials) = spawn_held_dials(config);
@@ -583,7 +604,7 @@ async fn reaching_established_starts_the_reporting_over() {
 /// An operator who stops and starts the session sees how the start went.
 #[tokio::test(start_paused = true)]
 async fn starting_the_session_starts_the_reporting_over() {
-    let mut lines = Lines::capture();
+    let mut lines = Lines::capture_paused();
     let (handle, mut dials) = spawn_held_dials(config());
     for _ in 0..2 {
         handle.start().await;
@@ -643,7 +664,7 @@ async fn a_close_after_a_notification_is_not_a_failure() {
         // The end of the stream.
         drop(peer.recv_tx);
         let received = loop {
-            let line = lines.rx.recv().await.unwrap();
+            let line = lines.next().await;
             assert_ne!(line.message(), FAILED);
             if line.message() == "NOTIFICATION received" {
                 break line;
@@ -672,7 +693,7 @@ async fn a_notification_that_cannot_be_written_is_not_a_failure() {
     open.version = 3;
     peer.recv_tx.send(Ok(BgpMessage::Open(open))).unwrap();
     loop {
-        let line = lines.rx.recv().await.unwrap();
+        let line = lines.next().await;
         assert_ne!(line.message(), FAILED);
         if line.message() == "NOTIFICATION sent" {
             break;

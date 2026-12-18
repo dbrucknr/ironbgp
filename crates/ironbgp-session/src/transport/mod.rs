@@ -1199,10 +1199,7 @@ impl<T: BgpTransport> Session<T> {
                 | FsmInput::CloseWithoutNotification => self.failed = None,
                 // RFC 4271 §8.2.2 Connect, Event 9: the dial in progress is
                 // dropped for a new one.
-                FsmInput::ConnectRetryTimerExpired
-                    if self.fsm.state() == crate::fsm::State::Connect
-                        && self.connect_task.is_some() =>
-                {
+                FsmInput::ConnectRetryTimerExpired if self.connect_task.is_some() => {
                     self.connection_failed(
                         "no answer to the connection attempt before the ConnectRetryTimer expired"
                             .to_owned(),
