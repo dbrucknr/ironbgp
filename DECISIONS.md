@@ -7123,10 +7123,13 @@ of 40 descriptors the daemon warns at startup, retries `accept` at a pace and re
 `management/tests/limits.rs`, over real sockets: the cap, the oldest displaced (plaintext and TLS),
 places given back after each kind of failed start, a panic, a cut-off call; the withdrawal of
 decision 7; the batch whose caller left; answers left unread behind a window of one octet.
-Negative controls: `ConnectionsUnlimited`,
-`NewestDisplaced`, `PlaceLeakedOnFailedStart`, `WithdrawalsShareLanes`.
+Negative controls: `ConnectionsUnlimited`, `NewestDisplaced`, `PlaceLeakedOnFailedStart`,
+`WithdrawalsShareLanes`.
 Run by hand, two network namespaces joined by a link: with the link down, a connection was gone
 after 122 s; one whose client was stopped (`SIGSTOP`) was still open after 260 s.
+
+---
+
 ## ADR-097 — Malformed path attributes are all counted; their WARN lines are bounded for each peer
 
 **Date:** 2026-12-18
