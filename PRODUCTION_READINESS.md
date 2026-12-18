@@ -622,6 +622,8 @@ blocks in force stay in force.
 - A configured limit per address family on originated routes. A change or batch that
   would cross it is refused whole with `RESOURCE_EXHAUSTED`, naming the limit and the
   current count, and nothing is applied or written to the originated-route store.
+- A controller can read the limit and the counts through the management API, and from
+  the refusal, without parsing text (ADR-099, #656).
 - A withdrawal is always accepted at the limit.
 - Metrics for the limit and for refusals, and a degraded readiness reason above a
   configured fraction of the limit.

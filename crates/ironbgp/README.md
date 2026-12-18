@@ -308,7 +308,8 @@ Events are printed as they arrive. The stream opens with `Current` events for ev
 already in the RIB, followed by an `EndInitial` marker, then `Announced` and `Withdrawn`
 events for subsequent changes.
 
-Both watch commands stop at the first error, including a daemon message that breaks the
+Both watch commands print the `daemon_instance_id` of the process they watch to standard error
+first. Both stop at the first error, including a daemon message that breaks the
 schema's rules.
 
 ---

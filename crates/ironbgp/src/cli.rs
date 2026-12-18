@@ -347,6 +347,10 @@ pub enum RouteCommands {
 
     /// List all locally originated routes.
     ListOriginated,
+
+    /// Show the limit on originated routes, and what counts toward it, for
+    /// each address family.
+    Limits,
 }
 
 // ── watch subcommands ─────────────────────────────────────────────────────────
@@ -940,6 +944,17 @@ mod tests {
             cli.command,
             Commands::Route {
                 command: RouteCommands::ListOriginated
+            }
+        ));
+    }
+
+    #[test]
+    fn route_limits_parses() {
+        let cli = Cli::parse_from(["ironbgp", "route", "limits"]);
+        assert!(matches!(
+            cli.command,
+            Commands::Route {
+                command: RouteCommands::Limits
             }
         ));
     }

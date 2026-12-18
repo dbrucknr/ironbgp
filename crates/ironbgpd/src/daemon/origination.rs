@@ -4,13 +4,18 @@ use super::*;
 use crate::originated_store::Key;
 
 impl DaemonState {
-    /// How many routes are originated now, for `/metrics` and for what is
-    /// compared with the limit (ADR-093).
-    fn publish_originated_routes(&self) {
-        let (v4, v6) = (
+    /// How many routes of each family are originated now, IPv4 first.
+    pub(super) fn originated_count(&self) -> [usize; 2] {
+        [
             self.rib.originated_routes.len(),
             self.rib.originated_routes_v6.len(),
-        );
+        ]
+    }
+
+    /// Publishes [`Self::originated_count`], for `/metrics`, and for `/readyz`
+    /// and `GetOriginationLimits` (ADR-093, ADR-099).
+    fn publish_originated_routes(&self) {
+        let [v4, v6] = self.originated_count();
         crate::metrics::update_originated_routes(v4, v6);
         self.originated_limit.set_originated(v4, v6);
     }
@@ -120,8 +125,10 @@ impl DaemonState {
             self.program_fib_v4(RibEffects::from_best(vec![fib_change]));
         }
         self.route_activity.withdrawn(false, withdrawn.len());
-        self.originated_limit
-            .withdrawn(withdrawn.iter().map(|n| Key::v4(*n)));
+        self.originated_limit.withdrawn(
+            withdrawn.iter().map(|n| Key::v4(*n)),
+            self.originated_count(),
+        );
         // As in `originate_routes`: the prefix as the table now has it,
         // so a learned route that was best stays (issue #120). A prefix that
         // was not originated is a no-op and reports nothing.
@@ -158,8 +165,10 @@ impl DaemonState {
         // so a learned route that was best stays (issue #120). A prefix that
         // was not originated is a no-op and reports nothing.
         self.route_activity.withdrawn(true, withdrawn.len());
-        self.originated_limit
-            .withdrawn(withdrawn.iter().map(|n| Key::v6(*n)));
+        self.originated_limit.withdrawn(
+            withdrawn.iter().map(|n| Key::v6(*n)),
+            self.originated_count(),
+        );
         self.emit_route_events_v6(&withdrawn);
         self.propagate_to_all_peers_v6(&nlris);
         self.flush_pending();

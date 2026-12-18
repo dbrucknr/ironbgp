@@ -119,6 +119,7 @@ impl Daemon {
         origination_service(Arc::clone(&self.state))
             .withdraw_originated_route(Request::new(WithdrawOriginatedRouteRequest {
                 prefix: prefix.to_owned(),
+                expect_daemon_instance_id: None,
             }))
             .await
             .unwrap();
@@ -267,6 +268,7 @@ async fn routes_that_differ_only_in_med_are_each_sent_their_own() {
                     .zip(MEDS)
                     .map(|(prefix, med)| request((prefix, next_hop), med))
                     .collect(),
+                expect_daemon_instance_id: None,
             }))
             .await
             .unwrap();

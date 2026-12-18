@@ -547,6 +547,7 @@ async fn a_withdrawal_gets_through(batch: bool) {
             "/ironbgp.v1.OriginationService/WithdrawOriginatedRoutes",
             proto::WithdrawOriginatedRoutesRequest {
                 prefixes: vec![ORIGINATED.to_owned()],
+                expect_daemon_instance_id: None,
             },
         )
         .await
@@ -557,6 +558,7 @@ async fn a_withdrawal_gets_through(batch: bool) {
             "/ironbgp.v1.OriginationService/WithdrawOriginatedRoute",
             proto::WithdrawOriginatedRouteRequest {
                 prefix: ORIGINATED.to_owned(),
+                expect_daemon_instance_id: None,
             },
         )
         .await
@@ -591,6 +593,36 @@ async fn control_withdrawals_share_the_originations_places() {
 async fn control_batches_of_withdrawals_share_the_originations_places() {
     let _mutant = activate(Mutant::WithdrawalsShareLanes);
     a_withdrawal_gets_through(true).await;
+}
+
+/// #656: with every place for originations taken, on the same connection, a
+/// controller still reads the limits on originated routes.
+#[tokio::test]
+async fn the_origination_limits_are_read_while_originations_are_at_their_limit() {
+    let daemon = plaintext(2);
+    let busy = channel(&daemon).await;
+    let mut calls = Vec::new();
+    for (path, lane) in [
+        (ORIGINATE, Lane::Originate),
+        (ORIGINATE_BATCH, Lane::OriginateBatch),
+    ] {
+        calls.extend((0..lane.places()).map(|_| stalled(&busy, path)));
+        until_refused(&busy, path).await;
+    }
+    let limits = unary::<_, proto::GetOriginationLimitsResponse>(
+        &busy,
+        "/ironbgp.v1.OriginationService/GetOriginationLimits",
+        proto::GetOriginationLimitsRequest {},
+    )
+    .await
+    .unwrap();
+    let ipv4 = limits.ipv4.unwrap();
+    // `ORIGINATED`, and nothing for calls that are not accepted yet.
+    assert_eq!((ipv4.originated, ipv4.in_progress), (1, 0));
+    assert!(
+        calls.iter().all(|call| !call.is_finished()),
+        "the lanes were not full"
+    );
 }
 
 /// Calls `path` with `message` and leaves the answer unread.
@@ -660,6 +692,7 @@ async fn calls_whose_answers_are_not_read_hold_their_places() {
     let prefix = ORIGINATED.to_owned();
     let withdrawal = || proto::WithdrawOriginatedRouteRequest {
         prefix: prefix.clone(),
+        expect_daemon_instance_id: None,
     };
     for i in 0..=Lane::Withdraw.places() {
         let answer = tokio::time::timeout(WAIT, unread(&slow, withdraw, withdrawal()))

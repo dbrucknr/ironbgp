@@ -5,7 +5,8 @@ use std::net::IpAddr;
 use crate::types::{
     DaemonInstanceId, EndOfRibStatus, ExportAction, ExportDelivery, ExportEligibility,
     ExportFamilyScope, ExportPending, ExportQueue, ExportReadback, ExportScope, ExportStatus,
-    ExportSuppression, ExportWalk, OriginatedRequest, RouteSource,
+    ExportSuppression, ExportWalk, OriginatedRequest, OriginationLimit, OriginationLimits,
+    RouteSource,
 };
 use crate::{
     error::ConvertError,
@@ -401,8 +402,10 @@ impl From<AddPeerParams> for proto::AddPeerRequest {
 }
 
 impl From<OriginateRouteParams> for proto::OriginateRouteRequest {
+    /// For any daemon process: the client adds the one it expects.
     fn from(p: OriginateRouteParams) -> Self {
         Self {
+            expect_daemon_instance_id: None,
             prefix: p.prefix,
             next_hop: p.next_hop,
             origin: match p.origin {
@@ -447,10 +450,12 @@ impl TryFrom<proto::RouteEvent> for RouteEvent {
 
         // Taken apart so that a route moves into its event: a snapshot has one
         // event for every route in the table.
+        // `daemon_instance_id` is an event of its own: see `watch::Message`.
         let proto::RouteEvent {
             r#type,
             route,
             withdrawn_prefix,
+            daemon_instance_id: _,
         } = p;
         let (event, message): (fn(Route) -> Self, _) = match Type::try_from(r#type) {
             Ok(Type::Current) => (Self::Current, "CURRENT RouteEvent"),
@@ -557,6 +562,30 @@ impl From<proto::GetRpkiStatusResponse> for RpkiStatus {
 
 fn unknown(name: &'static str, value: i32) -> ConvertError {
     ConvertError::UnknownEnumValue(name, value)
+}
+
+impl TryFrom<proto::GetOriginationLimitsResponse> for OriginationLimits {
+    type Error = ConvertError;
+
+    fn try_from(r: proto::GetOriginationLimitsResponse) -> Result<Self, ConvertError> {
+        let missing = |field| ConvertError::MissingField {
+            message: "GetOriginationLimitsResponse",
+            field,
+        };
+        let limit = |l: proto::OriginationLimit| OriginationLimit {
+            max_routes: l.max_routes,
+            originated: l.originated,
+            in_progress: l.in_progress,
+        };
+        if r.daemon_instance_id.is_empty() {
+            return Err(missing("daemon_instance_id"));
+        }
+        Ok(Self {
+            daemon_instance_id: DaemonInstanceId(r.daemon_instance_id),
+            ipv4: r.ipv4.map(limit).ok_or_else(|| missing("ipv4"))?,
+            ipv6: r.ipv6.map(limit).ok_or_else(|| missing("ipv6"))?,
+        })
+    }
 }
 
 fn end_of_rib(value: i32) -> Result<EndOfRibStatus, ConvertError> {
@@ -783,6 +812,7 @@ mod tests {
                         .then(minimal_proto_route),
                     withdrawn_prefix: matches!(payload, Payload::Prefix | Payload::Both)
                         .then(|| "10.0.0.0/8".to_owned()),
+                    daemon_instance_id: String::new(),
                 };
                 assert_eq!(
                     RouteEvent::try_from(event).is_ok(),
@@ -803,6 +833,7 @@ mod tests {
                 let event = proto::PeerEvent {
                     r#type: kind as i32,
                     peer: with_peer.then(minimal_proto_peer_state),
+                    daemon_instance_id: String::new(),
                 };
                 assert_eq!(
                     PeerEvent::try_from(event).is_ok(),
@@ -830,6 +861,7 @@ mod tests {
                 r#type: proto::RouteEventType::Withdrawn as i32,
                 route: None,
                 withdrawn_prefix: Some(bad.into()),
+                daemon_instance_id: String::new(),
             };
             assert!(
                 RouteEvent::try_from(withdrawal).is_err(),
@@ -1801,6 +1833,7 @@ mod tests {
             r#type,
             route,
             withdrawn_prefix: prefix.map(str::to_owned),
+            daemon_instance_id: String::new(),
         })
         .unwrap()
     }
@@ -1831,6 +1864,7 @@ mod tests {
                 r#type: v,
                 route: None,
                 withdrawn_prefix: None,
+                daemon_instance_id: String::new(),
             };
             assert!(
                 matches!(
@@ -1850,6 +1884,7 @@ mod tests {
             r#type: 1, // Current
             route: Some(bad_route),
             withdrawn_prefix: None,
+            daemon_instance_id: String::new(),
         };
         assert!(matches!(
             RouteEvent::try_from(ev),
@@ -1866,6 +1901,7 @@ mod tests {
             PeerEvent::try_from(proto::PeerEvent {
                 r#type,
                 peer: with_peer.then(minimal_proto_peer_state),
+                daemon_instance_id: String::new(),
             })
             .unwrap()
         };
@@ -1881,6 +1917,7 @@ mod tests {
             let event = proto::PeerEvent {
                 r#type: v,
                 peer: None,
+                daemon_instance_id: String::new(),
             };
             assert!(
                 matches!(
@@ -1899,6 +1936,7 @@ mod tests {
         let ev = proto::PeerEvent {
             r#type: 1,
             peer: Some(bad_peer),
+            daemon_instance_id: String::new(),
         };
         assert!(matches!(
             PeerEvent::try_from(ev),
@@ -2162,5 +2200,55 @@ mod tests {
             ExportReadback::try_from(response),
             Err(ConvertError::MissingField { field: "scope", .. })
         ));
+    }
+
+    /// A family without a limit is `None`, never a number; a family the answer
+    /// leaves out, or an answer that names no process, is an error, not zeros.
+    #[test]
+    fn origination_limits_keep_no_limit_apart_and_need_every_part() {
+        let wire = proto::GetOriginationLimitsResponse {
+            daemon_instance_id: "one".to_owned(),
+            ipv4: Some(proto::OriginationLimit {
+                max_routes: Some(5),
+                originated: 3,
+                in_progress: 1,
+            }),
+            ipv6: Some(proto::OriginationLimit {
+                max_routes: None,
+                originated: 4,
+                in_progress: 0,
+            }),
+        };
+        assert_eq!(
+            OriginationLimits::try_from(wire.clone()).unwrap(),
+            OriginationLimits {
+                daemon_instance_id: DaemonInstanceId("one".to_owned()),
+                ipv4: OriginationLimit {
+                    max_routes: Some(5),
+                    originated: 3,
+                    in_progress: 1,
+                },
+                ipv6: OriginationLimit {
+                    max_routes: None,
+                    originated: 4,
+                    in_progress: 0,
+                },
+            }
+        );
+        let without = |leave_out: &str| {
+            let mut wire = wire.clone();
+            match leave_out {
+                "ipv4" => wire.ipv4 = None,
+                "ipv6" => wire.ipv6 = None,
+                _ => wire.daemon_instance_id.clear(),
+            }
+            wire
+        };
+        for field in ["daemon_instance_id", "ipv4", "ipv6"] {
+            match OriginationLimits::try_from(without(field)) {
+                Err(ConvertError::MissingField { field: named, .. }) => assert_eq!(named, field),
+                other => panic!("{field}: {other:?}"),
+            }
+        }
     }
 }

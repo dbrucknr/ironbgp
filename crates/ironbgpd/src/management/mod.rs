@@ -12,6 +12,7 @@
 //! | Server adapter: a panicking handler is a required task lost | `catch_panic` |
 //! | Listener: which connections are served, TLS, keepalive | `connections` |
 //! | Server adapter: how many requests are worked on at once | `request_limits` |
+//! | Refusals a program can read: status details | `refusal` |
 //! | Startup adapter: configuration and PEM files | here |
 
 pub(crate) mod access;
@@ -19,6 +20,7 @@ mod catch_panic;
 pub(crate) mod connections;
 mod gate;
 pub(crate) mod lifecycle;
+pub(crate) mod refusal;
 pub(crate) mod request_limits;
 mod too_large;
 

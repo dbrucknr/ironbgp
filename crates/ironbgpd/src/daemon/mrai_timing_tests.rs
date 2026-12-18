@@ -204,6 +204,7 @@ impl Daemon {
             local_pref: None,
             med: None,
             next_hop_requirement: proto::NextHopRequirement::Unspecified as i32,
+            expect_daemon_instance_id: None,
         };
         origination_service(Arc::clone(&self.state))
             .originate_route(Request::new(request))
@@ -215,6 +216,7 @@ impl Daemon {
         origination_service(Arc::clone(&self.state))
             .withdraw_originated_route(Request::new(WithdrawOriginatedRouteRequest {
                 prefix: prefix.to_owned(),
+                expect_daemon_instance_id: None,
             }))
             .await
             .expect("withdrawn");
