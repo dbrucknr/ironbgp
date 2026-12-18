@@ -18,7 +18,7 @@ use std::{
 };
 
 use ironbgp_client::{
-    IronbgpClient,
+    DaemonClient, IronbgpClient,
     error::ClientError,
     types::{
         AddPeerParams, DaemonInstanceId, NextHopRequirement, Origin, OriginateRouteParams,
@@ -378,8 +378,9 @@ async fn one_feature_does_not_stand_for_the_other() {
     assert_eq!(received.count(), 0);
 }
 
-/// Every originating or withdrawing call, with the outcome of each.
-async fn each_write(client: &mut IronbgpClient) -> [Result<(), ClientError>; 4] {
+/// Every originating or withdrawing call, with the outcome of each. Through the
+/// trait, as an application makes them.
+async fn each_write(client: &mut impl DaemonClient) -> [Result<(), ClientError>; 4] {
     let prefix = "198.51.100.0/24";
     [
         client.originate_route(route(POLICY)).await.map(drop),
@@ -408,7 +409,7 @@ async fn an_expected_process_is_sent_with_every_write_or_the_write_is_not_sent()
         ]))),
     ] {
         let (mut client, received) = daemon(features).await;
-        client.expect_daemon_instance(one());
+        DaemonClient::expect_daemon_instance(&mut client, one());
         for outcome in each_write(&mut client).await {
             assert!(
                 matches!(outcome, Err(ClientError::Unsupported(_))),
@@ -418,7 +419,7 @@ async fn an_expected_process_is_sent_with_every_write_or_the_write_is_not_sent()
         assert_eq!(received.count(), 0, "the daemon was asked anyway");
 
         // Without it, the writes mean the same to any daemon.
-        client.expect_daemon_instance(None);
+        DaemonClient::expect_daemon_instance(&mut client, None);
         for outcome in each_write(&mut client).await {
             outcome.unwrap();
         }
@@ -427,7 +428,7 @@ async fn an_expected_process_is_sent_with_every_write_or_the_write_is_not_sent()
 
     let listed = Features(Ok(vec![proto::Feature::ExpectDaemonInstance]));
     let (mut client, received) = daemon(Some(listed)).await;
-    client.expect_daemon_instance(one());
+    DaemonClient::expect_daemon_instance(&mut client, one());
     for outcome in each_write(&mut client).await {
         outcome.unwrap();
     }
