@@ -28,7 +28,7 @@ type Dial = tokio::sync::oneshot::Sender<io::Result<TcpStream>>;
 
 pub(super) const SECOND: Duration = Duration::from_secs(1);
 /// Longer than every timer of the session together.
-pub(super) const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Both ends of a loopback connection. No `await`, so the paused clock cannot
 /// move on meanwhile. The second end has to be kept: the first has no peer
@@ -87,12 +87,15 @@ impl Bench {
         (ours, peer)
     }
 
-    /// The session's next dial, and when it was made.
+    /// The session's next dial, and when it was made. What the session
+    /// reported before it belongs to an earlier attempt, and is dropped.
     pub(super) async fn dial(&mut self) -> (Dial, Instant) {
         let dial = tokio::time::timeout(DAY, self.dials.recv())
             .await
             .expect("the session never dialled again")
             .expect("session gone");
+        while self.states.try_recv().is_ok() {}
+        while self.validated.try_recv().is_ok() {}
         (dial, Instant::now())
     }
 

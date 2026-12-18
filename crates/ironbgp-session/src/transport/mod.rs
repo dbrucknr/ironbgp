@@ -231,12 +231,19 @@ enum CollisionPurpose {
 /// as a candidate would each wait for an OPEN the other withholds. A
 /// `GracefulRestart`-purpose candidate is not sent one (see
 /// `stage_collision_candidate`).
+///
+/// `counted_hold` is the `IdleHoldTime` that answered a failure of the
+/// session's own connection while this candidate waited, `None` if there was
+/// none. If the candidate is adopted, that failure was the loss of a duplicate
+/// and is taken back (`Damping::attempt_goes_on`, #611). It goes with the
+/// candidate otherwise, and the failure stays counted.
 struct CollisionCandidate<T: BgpTransport> {
     link: Link<T>,
     identity: ConnectionIdentity,
     open: Option<OpenMessage>,
     purpose: CollisionPurpose,
     sent_open: Option<OpenMessage>,
+    counted_hold: Option<Duration>,
 }
 
 /// Cease with `subcode`: the NOTIFICATION that closes a candidate this side
@@ -2135,6 +2142,7 @@ impl<T: BgpTransport> Session<T> {
             open: None,
             purpose,
             sent_open,
+            counted_hold: None,
         });
         self.deadlines.arm(
             Timer::CandidateOpen,
@@ -2513,6 +2521,9 @@ impl<T: BgpTransport> Session<T> {
     /// Makes `candidate`, whose OPEN is `open`, the session's connection. The
     /// FSM is in Active or Connect.
     fn adopt_candidate(&mut self, candidate: CollisionCandidate<T>, open: OpenMessage) {
+        if let Some(hold) = candidate.counted_hold {
+            self.damping.attempt_goes_on(hold);
+        }
         let sent_open = candidate.sent_open;
         self.link = Some(candidate.link);
         self.transport_identity = Some(candidate.identity);
@@ -2867,6 +2878,13 @@ impl<T: BgpTransport> Session<T> {
                 "session is Idle; restarting after the IdleHoldTime"
             );
             self.deadlines.arm(Timer::IdleHold, now + hold);
+            // A Graceful Restart candidate is no duplicate: it was made to
+            // replace an Established session, whose end counts as always.
+            if let Some(candidate) = &mut self.pending_collision_candidate
+                && candidate.purpose == CollisionPurpose::Collision
+            {
+                candidate.counted_hold = Some(hold);
+            }
         } else {
             self.deadlines.cancel(Timer::IdleHold);
             tracing::error!(
@@ -3339,6 +3357,7 @@ mod tests {
     mod failed_connection_log;
     mod gr_collision_override;
     mod link_port;
+    mod recovery_damping;
     mod session_log;
 
     use std::io;

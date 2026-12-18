@@ -15,6 +15,11 @@
 //! Established for [`DAMPING_RESET_AFTER`] has not oscillated, so the next
 //! restart waits `IdleHoldPolicy::initial` again.
 //!
+//! What counts is an attempt to recover the peer, not a connection: one that a
+//! collision (§6.8) discards while the session carries on over the other adds
+//! nothing, and if the other then fails too, the two are one failure (#611,
+//! [`Damping::attempt_goes_on`]).
+//!
 //! RFC 4486 §4 adds a bound for peers that refuse the session: "It is
 //! RECOMMENDED that a BGP speaker behave as though the `DampPeerOscillations`
 //! attribute [BGP-4] were true for this peer when re-trying a BGP connection
@@ -188,6 +193,15 @@ impl Damping {
         self.next = self.next.saturating_mul(2).min(self.policy.max());
         Some(hold)
     }
+
+    /// The attempt whose failure [`Self::idle_hold`] answered with `hold` has
+    /// not failed after all: the session carries on over the other connection
+    /// of a collision. Takes that failure back, and nothing before it.
+    ///
+    /// A `ManualStart` since then has reset more than that, and stands.
+    pub(crate) fn attempt_goes_on(&mut self, hold: Duration) {
+        self.next = self.next.min(hold);
+    }
 }
 
 #[cfg(test)]
@@ -316,6 +330,25 @@ mod tests {
         assert!(d.idle_hold(now, true).is_some());
         assert!(d.idle_hold(now, true).is_some());
         assert_eq!(d.idle_hold(now, true), None);
+    }
+
+    /// #611: an attempt that goes on was counted too early. Only its own
+    /// failure is taken back, not those before it, and not a reset since.
+    #[test]
+    fn an_attempt_that_goes_on_is_not_a_failure() {
+        let mut d = Damping::new(IdleHoldPolicy::default());
+        let now = Instant::now();
+        for hold in [1, 2] {
+            assert_eq!(d.idle_hold(now, false), Some(secs(hold)));
+        }
+        let hold = d.idle_hold(now, false).unwrap();
+        assert_eq!(hold, secs(4));
+        d.attempt_goes_on(hold);
+        assert_eq!(d.idle_hold(now, false), Some(secs(4)));
+        assert_eq!(d.idle_hold(now, false), Some(secs(8)));
+        d.manual_start();
+        d.attempt_goes_on(secs(8));
+        assert_eq!(d.idle_hold(now, false), Some(secs(1)));
     }
 
     /// Without a limit, refusals are damped but never stop retries.
