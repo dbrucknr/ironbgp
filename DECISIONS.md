@@ -7082,11 +7082,13 @@ that ran them.
 - What a panic does to the process is unchanged: what is caught, what is
   replaced, what exits and with which status. The ERROR lines of supervision
   stay.
-- The hook runs before the panicking thread lets go of its locks. Naming the
-  functions of a backtrace reads the binary's symbols, which takes
-  milliseconds, so a panic under the state lock holds it for that much longer;
-  if nobody reads the log, for 100 ms more. The places that change state under
-  it are required tasks and management handlers, whose panic ends the process.
+- The hook runs before the panicking thread lets go of its locks, and naming the
+  functions of a backtrace reads the binary's symbols: some tens of milliseconds
+  in a release build (seen once, not a benchmark). A panic under the state lock
+  holds it for that much longer, and for up to 100 ms more if nobody reads the
+  log. What changes state under it is a required task or a management handler,
+  whose panic ends the process. What only reads (a watch stream) can repeat
+  that, at most ten times a minute for each place.
 - If the log is stalled and the panic ends the process, its report is lost with
   the rest of the queue after the 2 s of ADR-094. If the log's reader has just
   gone away and no write has failed yet, the report is lost in that write, and
