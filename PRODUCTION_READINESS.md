@@ -288,6 +288,17 @@ as sent only once the peer's TCP has acknowledged it, so a peer whose window is
 closed is dropped within 9/8 of the `SendHoldTime` (540 s at the default),
 KEEPALIVEs or not (ADR-067, #204). On macOS a written message still counts.
 
+A log nobody reads no longer stalls the daemon (issue #623, ADR-094). Lines go
+through a bounded queue to a thread of their own, and are dropped, counted and
+reported when it is full. Shown with the real binary on two async workers and
+its standard output on a pipe the test stops reading: KEEPALIVEs at a 3 s hold
+time and an `OriginateRoute` call both continue, where the old writer stopped
+them; a stop still ends. Not covered: a stalled journald itself, and the cost of
+the queue under load, which has not been measured. The originated-route summary
+is no longer logged under the state lock. Other lines still are (those of the
+`DaemonState` methods): each costs its formatting and a copy under the lock,
+but no I/O.
+
 **Exit criteria:**
 
 - Run at least two simultaneous full-table peers plus one control peer while

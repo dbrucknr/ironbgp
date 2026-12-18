@@ -665,3 +665,24 @@ async fn negative_control_restart_when_detection_unavailable() {
     )
     .await;
 }
+
+/// The log says that the timeout costs the peers' retained routes when the
+/// replay would have kept them, and only then.
+#[tokio::test(start_paused = true)]
+async fn the_timeout_says_it_clears_the_forwarding_state_only_with_the_setting() {
+    for (mode, expected) in [("\"replay\"", 1), ("false", 0)] {
+        let (captured, _guard) = crate::log_capture::capture_all();
+        let daemon = Daemon::start(mode, 30, &[A]).await;
+        tokio::time::sleep(Duration::from_secs(31)).await;
+        daemon.started(A).await;
+        let said = captured
+            .lines()
+            .iter()
+            .filter(|line| {
+                line.message
+                    .contains("first OPENs clear the Forwarding State bit")
+            })
+            .count();
+        assert_eq!(said, expected, "forwarding_state_after_crash = {mode}");
+    }
+}

@@ -61,14 +61,14 @@ pub(in crate::daemon) async fn on_session_events(
             // `on_established` leaves the session unregistered, so
             // `on_route_update` ignores any UPDATE already queued.
             if s.is_max_prefix_held(peer_ip) {
-                tracing::info!(
-                    peer = %peer_ip,
-                    "held down after max-prefix — rejecting session"
-                );
                 // Queued before anything else may command the session
                 // (`unqueued_stops.rs`).
                 let _queued = s.unqueued_stops.begin(peer_ip);
                 drop(s);
+                tracing::info!(
+                    peer = %peer_ip,
+                    "held down after max-prefix — rejecting session"
+                );
                 send_to_session(
                     stop_senders,
                     peer_ip,
@@ -183,10 +183,6 @@ async fn drain_and_flush(
             SessionEvent::Established(info) => {
                 // Same max-prefix guard as the primary Established arm.
                 if s.is_max_prefix_held(extra_ip) {
-                    tracing::info!(
-                        peer = %extra_ip,
-                        "held down after max-prefix — rejecting session (coalesced)"
-                    );
                     idle_hold_rejected.push(extra_ip);
                     continue;
                 }
@@ -253,6 +249,10 @@ async fn drain_and_flush(
     }
 
     for peer in idle_hold_rejected {
+        tracing::info!(
+            %peer,
+            "held down after max-prefix — rejecting session (coalesced)"
+        );
         send_to_session(
             stop_senders,
             peer,

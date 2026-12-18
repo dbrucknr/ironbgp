@@ -9,6 +9,7 @@ mod lock_timing;
 #[cfg(test)]
 mod log_capture;
 mod log_output;
+mod log_queue;
 mod management;
 mod metrics;
 mod metrics_endpoint;
@@ -43,21 +44,6 @@ const USAGE: &str = "usage: ironbgpd <config.toml>\n       \
 
 #[tokio::main]
 async fn main() {
-    let journal = log_output::stdout_is_the_journal();
-    tracing_subscriber::fmt()
-        .with_env_filter(log_filter())
-        .with_ansi(log_output::colour(journal))
-        .event_format(log_output::PriorityPrefix::new(journal))
-        .init();
-
-    #[cfg(feature = "dhat-heap")]
-    write_heap_profile_on_signal();
-
-    // A lab-judge negative control build (#287): say at start whether a
-    // deliberate defect is on, so no run can mistake this binary for a real one.
-    #[cfg(feature = "lab-mutants")]
-    let _ = ironbgp_session::lab_mutant::active();
-
     let mut args = std::env::args().skip(1);
     let path = args.next().unwrap_or_else(|| {
         eprintln!("{USAGE}");
@@ -65,16 +51,17 @@ async fn main() {
     });
     match path.as_str() {
         "sidecar" => {
-            match persistence::cli::run(&args.collect::<Vec<_>>()) {
-                Ok(done) => println!("{done}"),
+            log_output::init_direct(log_filter());
+            std::process::exit(match persistence::cli::run(&args.collect::<Vec<_>>()) {
+                Ok(done) => say(done),
                 Err(why) => {
                     eprintln!("{why}");
-                    std::process::exit(1);
+                    1
                 }
-            }
-            return;
+            });
         }
         "check" => {
+            log_output::init_direct(log_filter());
             let (Some(config), None) = (args.next(), args.next()) else {
                 eprintln!("{USAGE}");
                 std::process::exit(1);
@@ -84,14 +71,23 @@ async fn main() {
         _ => {}
     }
 
+    // From here the process ends through `log_output::exit` or `refuse`, or
+    // by unwinding, each of which writes out what has been logged (ADR-094).
+    let _flush = log_output::init_queued(log_filter());
+
+    #[cfg(feature = "dhat-heap")]
+    write_heap_profile_on_signal();
+
+    // A lab-judge negative control build (#287): say at start whether a
+    // deliberate defect is on, so no run can mistake this binary for a real one.
+    #[cfg(feature = "lab-mutants")]
+    let _ = ironbgp_session::lab_mutant::active();
+
     // Before anything with a side effect: nothing is bound, spawned or
     // written until the whole configuration, the sidecar's peers included,
     // has been found acceptable.
     let prepared = preflight::prepare(std::path::Path::new(&path), &validation::OsHost)
-        .unwrap_or_else(|refused| {
-            eprintln!("{refused}");
-            std::process::exit(1);
-        });
+        .unwrap_or_else(|refused| log_output::refuse(refused));
     for warning in prepared.warnings.warnings() {
         tracing::warn!("{warning}");
     }
@@ -115,13 +111,12 @@ async fn main() {
     // Before anything starts: from here a SIGINT or SIGTERM is a request to
     // stop, never the end of the process by itself.
     let stop = shutdown::StopRequests::install().unwrap_or_else(|e| {
-        eprintln!("cannot handle SIGINT and SIGTERM: {e}");
-        std::process::exit(1);
+        log_output::refuse(format_args!("cannot handle SIGINT and SIGTERM: {e}"))
     });
 
     // Returns if startup fails, something required is lost, or it is asked to
     // stop.
-    std::process::exit(exit_status(daemon::run(cfg, management, stop).await));
+    log_output::exit(exit_status(daemon::run(cfg, management, stop).await));
 }
 
 /// The process's exit status for how the daemon ended, logging a failure at
@@ -172,6 +167,21 @@ fn log_filter_for(rust_log: Option<&str>) -> tracing_subscriber::EnvFilter {
     }
 }
 
+/// Prints a command's answer on standard output. Returns the exit status: 0,
+/// or 1 if it could not be printed (a closed pipe, a full disk), since the
+/// caller then has no answer.
+fn say(answer: impl std::fmt::Display) -> i32 {
+    use std::io::Write as _;
+    let mut out = std::io::stdout();
+    match writeln!(out, "{answer}").and_then(|()| out.flush()) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("cannot write to standard output: {e}");
+            1
+        }
+    }
+}
+
 /// `ironbgpd check <config>`: what a start would decide, without starting.
 /// Prints every error and warning and returns the exit status: 0 if the
 /// configuration may be started, 1 if not.
@@ -181,7 +191,7 @@ fn check(path: &std::path::Path) -> i32 {
             for warning in prepared.warnings.warnings() {
                 eprintln!("warning: {warning}");
             }
-            println!(
+            say(format_args!(
                 "{}: ok ({} peer{}, {} warning{})",
                 path.display(),
                 prepared.cfg.peers.len(),
@@ -196,8 +206,7 @@ fn check(path: &std::path::Path) -> i32 {
                 } else {
                     "s"
                 },
-            );
-            0
+            ))
         }
         Err(refused) => {
             eprintln!("{refused}");
@@ -222,7 +231,7 @@ fn write_heap_profile_on_signal() {
             _ = int.recv() => {}
         }
         drop(profiler);
-        std::process::exit(0);
+        log_output::exit(0);
     });
 }
 
