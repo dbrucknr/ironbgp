@@ -790,10 +790,11 @@ async fn a_stop_drops_a_failure_that_waits_for_a_candidate() {
 }
 
 /// The session goes over to a candidate that has died meanwhile, and our
-/// KEEPALIVE cannot be written. No timer for another attempt runs then (the
-/// FSM is in `OpenConfirm`, on its `HoldTimer`), and the line does not guess.
+/// KEEPALIVE cannot be written. The attempt has failed as a whole, and is one
+/// line: §8.2.2 `OpenConfirm`, Event 18 leads to Idle, and the next attempt
+/// waits for the `IdleHoldTimer` (#643).
 #[tokio::test]
-async fn with_no_retry_timer_armed_the_line_says_so() {
+async fn a_candidate_that_dies_before_our_keepalive_is_one_line() {
     let mut lines = Lines::capture();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut config = config();
@@ -828,5 +829,102 @@ async fn with_no_retry_timer_armed_the_line_says_so() {
     let line = lines.next_failure().await;
     let cause = &line.fields["cause"];
     assert!(cause.starts_with("error writing to the peer: "), "{line:?}");
-    line.assert_is(Level::INFO, State::OpenConfirm, cause, "not scheduled", 1);
+    line.assert_is(Level::INFO, State::OpenConfirm, cause, "in 1s", 1);
+    end(handle).await;
+    assert!(lines.failures().is_empty());
+}
+
+/// With no timer armed for another attempt, the line does not guess. No path
+/// is known to lead here, so the state is set up by hand.
+#[tokio::test]
+async fn with_no_retry_timer_armed_the_line_says_so() {
+    let mut lines = Lines::capture();
+    let (mut session, _handle) = Session::<MockTransport>::new(config());
+    session.connection_failed(PEER_CLOSED.to_owned());
+    session.report_failure();
+    lines
+        .next_failure()
+        .await
+        .assert_is(Level::INFO, State::Idle, PEER_CLOSED, "not scheduled", 1);
+}
+
+/// A write that fails in Established: a WARN with the cause, which the
+/// daemon's `session down` does not have, and no failed connection. Each of
+/// the places that write is driven: a message of the session's own, a batch of
+/// UPDATEs, and the rest of a write that did not fit at once.
+#[tokio::test]
+async fn a_write_error_in_established_is_a_warning_with_its_cause() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Fails {
+        Message,
+        Updates,
+        Later,
+    }
+    /// Takes writes until told how to fail. `Later`, the flush first waits.
+    struct Failing(MockReader, Arc<std::sync::Mutex<Option<Fails>>>);
+    struct FailingWriter {
+        fails: Arc<std::sync::Mutex<Option<Fails>>>,
+        polled: bool,
+    }
+    impl BgpTransport for Failing {
+        type Reader = MockReader;
+        type Writer = FailingWriter;
+        fn into_split(self) -> (MockReader, FailingWriter) {
+            let writer = FailingWriter {
+                fails: self.1,
+                polled: false,
+            };
+            (self.0, writer)
+        }
+    }
+    impl BgpWriter for FailingWriter {
+        fn queue(&mut self, _: BgpMessage) -> io::Result<usize> {
+            Ok(1)
+        }
+        async fn flush(&mut self) -> io::Result<MessagesWritten> {
+            let fails = *self.fails.lock().unwrap();
+            let Some(fails) = fails else {
+                return Ok(MessagesWritten(1));
+            };
+            if fails == Fails::Later && !std::mem::replace(&mut self.polled, true) {
+                std::future::pending::<()>().await;
+            }
+            Err(os_error(io::ErrorKind::BrokenPipe, "broken pipe"))
+        }
+    }
+
+    for fails in [Fails::Message, Fails::Updates, Fails::Later] {
+        let mut lines = Lines::capture();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let switch = Arc::new(std::sync::Mutex::new(None));
+        let mut handle = spawn_with(config(), Failing(MockReader(rx), Arc::clone(&switch)));
+        handle.start().await;
+        tx.send(Ok(peer_open())).unwrap();
+        tx.send(Ok(BgpMessage::Keepalive)).unwrap();
+        let Some(SessionEvent::Established(info)) = handle.next_event().await else {
+            panic!("not Established");
+        };
+        *switch.lock().unwrap() = Some(fails);
+        if fails == Fails::Message {
+            let refresh =
+                crate::message::RouteRefreshMessage::new(ironbgp_types::AfiSafi::IPV4_UNICAST);
+            handle
+                .cmd_tx
+                .send(SessionCommand::RouteRefresh(refresh))
+                .await
+                .unwrap();
+        } else {
+            info.updates.unwrap().0.send(announcement()).await.unwrap();
+        }
+        let _ = expect_terminated(&mut handle, Duration::from_secs(1)).await;
+        end(handle).await;
+        let seen: Vec<Line> = std::iter::from_fn(|| lines.rx.try_recv().ok()).collect();
+        let warned: Vec<_> = seen
+            .iter()
+            .filter(|l| l.message() == "error writing to the peer")
+            .map(|l| (l.level, l.fields["error"].as_str()))
+            .collect();
+        assert_eq!(warned, [(Level::WARN, "broken pipe")], "{fails:?}");
+        assert!(seen.iter().all(|l| l.message() != FAILED), "{seen:?}");
+    }
 }
