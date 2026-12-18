@@ -558,25 +558,31 @@ pub fn control(fault: Fault, j: &Judged) -> Result<(), String> {
     }
 }
 
-/// A run that must pass, then one per fault, each of which must fail its
+/// A run that must pass, if `baseline`, then one per fault, each of which must fail its
 /// verdict. Returns whether all did.
 ///
 /// # Errors
 ///
 /// When a run could not be set up.
-pub async fn controls(a: &Args, repo: &Path, faults: &[Fault]) -> Result<bool, String> {
-    let (base, dir) = soak(a, repo, None).await?;
-    summary(&base, &dir);
-    let mut rows = vec![format!(
-        "baseline: {} ({})",
-        if base.passed {
-            "passed"
-        } else {
-            "WRONG: did not pass"
-        },
-        dir.display()
-    )];
-    let mut ok = base.passed;
+pub async fn controls(
+    a: &Args,
+    repo: &Path,
+    faults: &[Fault],
+    baseline: bool,
+) -> Result<bool, String> {
+    let (mut ok, mut rows) = (true, Vec::new());
+    if baseline {
+        let (base, dir) = soak(a, repo, None).await?;
+        summary(&base, &dir);
+        ok = base.passed;
+        rows.push(format!(
+            "baseline: {} ({})",
+            if ok { "passed" } else { "WRONG: did not pass" },
+            dir.display()
+        ));
+    } else {
+        rows.push("baseline: not run".to_owned());
+    }
     for f in faults {
         let (j, dir) = soak(a, repo, Some(*f)).await?;
         summary(&j, &dir);
