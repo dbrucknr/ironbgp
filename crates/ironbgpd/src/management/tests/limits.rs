@@ -593,6 +593,36 @@ async fn control_batches_of_withdrawals_share_the_originations_places() {
     a_withdrawal_gets_through(true).await;
 }
 
+/// #656: with every place for originations taken, on the same connection, a
+/// controller still reads the limits on originated routes.
+#[tokio::test]
+async fn the_origination_limits_are_read_while_originations_are_at_their_limit() {
+    let daemon = plaintext(2);
+    let busy = channel(&daemon).await;
+    let mut calls = Vec::new();
+    for (path, lane) in [
+        (ORIGINATE, Lane::Originate),
+        (ORIGINATE_BATCH, Lane::OriginateBatch),
+    ] {
+        calls.extend((0..lane.places()).map(|_| stalled(&busy, path)));
+        until_refused(&busy, path).await;
+    }
+    let limits = unary::<_, proto::GetOriginationLimitsResponse>(
+        &busy,
+        "/ironbgp.v1.OriginationService/GetOriginationLimits",
+        proto::GetOriginationLimitsRequest {},
+    )
+    .await
+    .unwrap();
+    let ipv4 = limits.ipv4.unwrap();
+    // `ORIGINATED`, and nothing for calls that are not accepted yet.
+    assert_eq!((ipv4.originated, ipv4.in_progress), (1, 0));
+    assert!(
+        calls.iter().all(|call| !call.is_finished()),
+        "the lanes were not full"
+    );
+}
+
 /// Calls `path` with `message` and leaves the answer unread.
 async fn unread<Q>(
     channel: &Channel,

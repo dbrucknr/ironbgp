@@ -123,6 +123,10 @@ pub(crate) enum Mutant {
     MraiReadsFirst,
 
     // daemon/originated_limit.rs
+    /// The count of routes that `GetOriginationLimits` reads moves as soon as a
+    /// step has added them, before their places are given up: a reader in
+    /// between counts them twice (#656).
+    OriginatedCountAheadOfPlaces,
     /// A prefix that is already originated counts as a new route: a
     /// replacement at the limit is refused (#621).
     OriginatedLimitCountsReplacements,

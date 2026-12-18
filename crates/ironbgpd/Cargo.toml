@@ -26,6 +26,7 @@ socket2            = { workspace = true }
 tonic              = { workspace = true }
 tonic-prost        = { workspace = true }
 tonic-reflection   = { workspace = true }
+tonic-types        = { workspace = true }
 # Management API TLS, access control and limits. All seven are already in the tree
 # through tonic or metrics-exporter-prometheus.
 rustls             = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }

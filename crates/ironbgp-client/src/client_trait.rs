@@ -66,6 +66,9 @@
 //!     fn originated_routes_page(&mut self, _: std::num::NonZeroU32, _: Option<&str>) -> impl Future<Output = Result<ironbgp_client::types::OriginatedRoutesPage, ClientError>> + Send {
 //!         async { Ok(ironbgp_client::types::OriginatedRoutesPage { daemon_instance_id: None, routes: vec![], next_page_token: None }) }
 //!     }
+//!     fn origination_limits(&mut self) -> impl Future<Output = Result<ironbgp_client::types::OriginationLimits, ClientError>> + Send {
+//!         async { Err(ClientError::Unsupported("GetOriginationLimits")) }
+//!     }
 //!     fn get_export_status(&mut self, _: IpAddr, _: Vec<String>, _: ironbgp_client::types::ExpectedScope) -> impl Future<Output = Result<ironbgp_client::types::ExportReadback, ClientError>> + Send {
 //!         async { Err(ClientError::Unsupported("GetExportStatus")) }
 //!     }
@@ -115,8 +118,8 @@ use crate::{
     types::{
         AddPeerParams, AdvertisedNextHop, DaemonInstanceId, ExpectedScope, ExportReadback,
         OriginateRouteParams, OriginateRoutesOutcome, OriginatedRoutes, OriginatedRoutesPage,
-        PeerEvent, PeerState, PolicyDirection, ReplayOutcome, RoaValidity, Route, RouteEvent,
-        RpkiStatus, StoredPolicy,
+        OriginationLimits, PeerEvent, PeerState, PolicyDirection, ReplayOutcome, RoaValidity,
+        Route, RouteEvent, RpkiStatus, StoredPolicy,
     },
 };
 
@@ -295,6 +298,19 @@ pub trait DaemonClient {
         page_size: NonZeroU32,
         page_token: Option<&str>,
     ) -> impl Future<Output = Result<OriginatedRoutesPage, ClientError>> + Send;
+
+    /// Return each family's limit on originated routes and what counts toward
+    /// it now. See
+    /// [`IronbgpClient::origination_limits`](crate::IronbgpClient::origination_limits).
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Unsupported`] if the daemon does not serve it;
+    /// [`ClientError::Rpc`] on gRPC failure; [`ClientError::Convert`] on a
+    /// malformed answer.
+    fn origination_limits(
+        &mut self,
+    ) -> impl Future<Output = Result<OriginationLimits, ClientError>> + Send;
 
     /// Per-peer export readback (ADR-066): for each of `prefixes` (1 to
     /// 1,024, either family), whether `peer` is to hold the selected route,
@@ -749,6 +765,10 @@ impl DaemonClient for IronbgpClient {
         IronbgpClient::originated_routes_page(self, page_size, page_token).await
     }
 
+    async fn origination_limits(&mut self) -> Result<OriginationLimits, ClientError> {
+        IronbgpClient::origination_limits(self).await
+    }
+
     async fn get_export_status(
         &mut self,
         peer: IpAddr,
@@ -966,6 +986,10 @@ mod tests {
                 routes: vec![],
                 next_page_token: None,
             })
+        }
+
+        async fn origination_limits(&mut self) -> Result<OriginationLimits, ClientError> {
+            Err(ClientError::Unsupported("GetOriginationLimits"))
         }
 
         async fn get_export_status(
@@ -1201,6 +1225,10 @@ mod tests {
             Err(ClientError::Rpc(_))
         ));
         assert!(matches!(
+            DaemonClient::origination_limits(&mut c).await,
+            Err(ClientError::Rpc(_))
+        ));
+        assert!(matches!(
             DaemonClient::get_export_status(
                 &mut c,
                 IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
@@ -1349,6 +1377,9 @@ mod tests {
                     routes: vec![],
                     next_page_token: None,
                 })
+            }
+            async fn origination_limits(&mut self) -> Result<OriginationLimits, ClientError> {
+                Err(ClientError::Unsupported("GetOriginationLimits"))
             }
             async fn get_export_status(
                 &mut self,

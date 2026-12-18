@@ -248,6 +248,26 @@ pub(crate) mod tests {
             })
         }
 
+        async fn origination_limits(
+            &mut self,
+        ) -> Result<ironbgp_client::types::OriginationLimits, ClientError> {
+            if let Some(e) = self.check_error() {
+                return Err(e);
+            }
+            let limit = ironbgp_client::types::OriginationLimit {
+                max_routes: None,
+                originated: 0,
+                in_progress: 0,
+            };
+            Ok(ironbgp_client::types::OriginationLimits {
+                daemon_instance_id: ironbgp_client::types::DaemonInstanceId(
+                    "mock-instance".to_owned(),
+                ),
+                ipv4: limit,
+                ipv6: limit,
+            })
+        }
+
         async fn get_export_status(
             &mut self,
             _peer: std::net::IpAddr,

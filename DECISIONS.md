@@ -7284,3 +7284,86 @@ that ran them.
 - A panic that ends the process is seldom scraped: alert on restarts too.
 - Tests: `panic_hook_tests.rs` (child processes), `log_queue_tests.rs`,
   `daemon/session_task_death_tests.rs` and `daemon/supervision_tests.rs`.
+
+---
+
+## ADR-099 — The limits on originated routes are read as one instant, and a refusal for one carries its numbers
+
+**Date:** 2026-12-18
+**Status:** Accepted (issue #656, gate PR-13).
+
+### Context
+
+A controller whose origination is refused at `max_originated_routes_v4`/`_v6` (ADR-093)
+has to choose which routes to give up, and for that it needs the limit. It could read it
+only from a metric on another port, or from the text of the refusal. It can't work it out
+from the routes it holds: a request is refused whole, so 1,000 routes are refused with 500
+places free, and a first batch that is too large is refused with nothing held. Nor could it
+check, when it starts, that its own limit is below the daemon's.
+
+### Decision
+
+1. **`OriginationService.GetOriginationLimits`** gives, for each family: the limit, absent
+   if none is set; the routes originated now; and the places held by accepted requests in
+   progress, which can cause a refusal that would not happen a moment later. With them goes
+   the `daemon_instance_id`, since the limits are read once, at start.
+2. **All the numbers are of one instant**, between two steps of whatever is being applied,
+   and are those a request would be judged by then. A route under way is in the count or in
+   the places, never in both or neither. So a controller can compute the room left:
+   limit − originated − in progress, or 0 if that is negative (ADR-093, "Consequences",
+   says when the sum can pass the limit).
+3. **It takes no state lock.** The count is kept beside the claims, under the mutex that the
+   claims already had, and each step of a request changes both in one go. A reader waits for
+   at most one such step: the bookkeeping of at most 64 entries, not their application. So it is
+   answered while batches run, and while anything else holds the state lock.
+4. **A refusal carries the same numbers**, and what the request would have added, as the
+   message `OriginationLimitExceeded`: gRPC's usual status detail (a `google.rpc.Status` in
+   the trailer `grpc-status-details-bin`). It is set for each family whose limit would be
+   passed, and only those.
+5. **The detail, not the code, tells this refusal from any other.** The daemon returns
+   `RESOURCE_EXHAUSTED` for nothing else, but client libraries produce it by themselves: for
+   HTTP/2's ENHANCE_YOUR_CALM, and in some languages for a message over the client's limit.
+   Then nothing is known about the request; with the detail, nothing of it was applied. The
+   code and the text are as before.
+6. **`FEATURE_ORIGINATION_LIMITS`** stands for both the RPC and the detail.
+7. **Access and lanes** (ADR-096): a read, among the 48 places for reads. It has no lane of its
+   own: originations, withdrawals and watch streams can't take its places, and it gives its own
+   back at once. Only other reads, held open by clients that don't read the answers, can keep
+   it out, and the refusal is then `ABORTED`.
+
+### Consequences
+
+- The answer can be out of date when it arrives. A request that would have fitted can still be
+  refused, so a controller must handle the refusal whatever it read.
+- Places are held only under a limit, so `in_progress` is 0 for a family without one.
+- With no limit set, a single change, or every 64 entries of a batch, takes one uncontended
+  mutex where ADR-093 made two relaxed atomic stores. `/readyz` takes it too. Not
+  benchmarked.
+- The additions are additive on the wire. An older daemon answers `UNIMPLEMENTED` to the RPC and
+  sends no detail; an older client sees the same code and text as before.
+- `tonic-types` is a new dependency, for the definition of `google.rpc.Status`.
+
+### Options considered
+
+- **The detail without the RPC.** A controller would learn the limit at its first refusal,
+  probably during an attack.
+- **The RPC without the detail.** A second call after each refusal, whose numbers may no longer be
+  those that caused it, and nothing to tell the refusal from a library's own.
+- **`google.rpc.ErrorInfo` or `QuotaFailure`** as the detail. Standard, but the numbers would
+  be text in a map or a sentence.
+- **Fields on `ListOriginatedRoutes`.** It takes the state lock and reads routes.
+- **The state lock for reading, held once.** Exact with no change to the count, but the read
+  would queue behind whatever holds the lock.
+- **The count and the places read one after the other.** Off by up to a hold's routes, either
+  way, while a batch is applied: exactly when it matters.
+
+### Evidence
+
+`grpc_originated_limit_tests.rs`: after every request of ADR-093's two property tests, and
+between the holds of a batch, the RPC's answer is the model's; every refusal's detail is too.
+`daemon/originated_limit.rs`: a reader in the middle of a step, and one on another thread while
+routes are replaced and withdrawn, never sees a route twice or not at all. The RPC is answered
+while a test holds the state lock, and with every place for originations taken
+(`management/tests/limits.rs`). `tests/originated_limit.rs`, against the binary: the detail over
+the wire, and another limit and ID after a restart. Negative controls:
+`OriginatedCountAheadOfPlaces`, `OriginatedLimitForgetsWithdrawals`.

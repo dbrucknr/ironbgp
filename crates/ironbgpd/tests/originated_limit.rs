@@ -12,6 +12,7 @@ mod common;
 
 use common::*;
 use ironbgp_client::error::ClientError;
+use ironbgp_client::types::{ExceededOriginationLimit, OriginationLimit, OriginationLimitExceeded};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 const LIMITS: &str = "max_originated_routes_v4 = 3\nmax_originated_routes_v6 = 1\n";
@@ -150,6 +151,64 @@ async fn at_the_limit_the_peer_keeps_every_route_and_the_daemon_stays_ready() {
         .await
         .unwrap();
     assert_eq!(daemon.originated().await.1, prefixes(1..4));
+}
+
+/// #656, against the binary and over the wire: what a controller reads when it
+/// starts, what a refusal tells it, and that a limit belongs to one process:
+/// after a restart with another limit it reads the new one, under a new ID.
+#[tokio::test]
+async fn a_controller_reads_the_limits_and_learns_them_from_a_refusal() {
+    let limits = |max_v4, originated_v4| {
+        let limit = |max_routes, originated| OriginationLimit {
+            max_routes,
+            originated,
+            in_progress: 0,
+        };
+        (limit(max_v4, originated_v4), limit(None, 1))
+    };
+    let peer = FakePeer::bind().await;
+    let mut site = Site::new(peer.table(""));
+    site.daemon_lines = "max_originated_routes_v4 = 3\n".to_owned();
+    let mut daemon = site.start().await;
+    originate(&mut daemon, &["2001:db8::/32".to_owned()])
+        .await
+        .unwrap();
+    let first = daemon.client.origination_limits().await.unwrap();
+    assert_eq!((first.ipv4, first.ipv6), limits(Some(3), 0));
+    assert_eq!(first.daemon_instance_id, daemon.originated().await.0);
+
+    // Nothing is held, and the batch is refused: only the limit explains it.
+    let refused = originate(&mut daemon, &prefixes(0..4)).await.unwrap_err();
+    assert_eq!(
+        refused.origination_limit_exceeded(),
+        Some(OriginationLimitExceeded {
+            daemon_instance_id: first.daemon_instance_id.clone(),
+            ipv4: Some(ExceededOriginationLimit {
+                max_routes: 3,
+                originated: 0,
+                in_progress: 0,
+                would_add: 4,
+            }),
+            ipv6: None,
+        })
+    );
+    originate(&mut daemon, &prefixes(0..2)).await.unwrap();
+    let held = daemon.client.origination_limits().await.unwrap();
+    assert_eq!((held.ipv4, held.ipv6), limits(Some(3), 2));
+    // Another refusal of the same daemon is not taken for the limit.
+    let malformed = originate(&mut daemon, &["not a prefix".to_owned()]).await;
+    assert_eq!(malformed.unwrap_err().origination_limit_exceeded(), None);
+    daemon.kill();
+
+    site.daemon_lines = "max_originated_routes_v4 = 5\n".to_owned();
+    let mut daemon = site.start().await;
+    originate(&mut daemon, &["2001:db8::/32".to_owned()])
+        .await
+        .unwrap();
+    let second = daemon.client.origination_limits().await.unwrap();
+    assert_eq!((second.ipv4, second.ipv6), limits(Some(5), 0));
+    assert_eq!(second.daemon_instance_id, daemon.originated().await.0);
+    assert_ne!(second.daemon_instance_id, first.daemon_instance_id);
 }
 
 /// A limit lowered below the table and a restart: the store (ADR-073) holds

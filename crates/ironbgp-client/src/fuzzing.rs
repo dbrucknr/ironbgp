@@ -42,8 +42,8 @@ use crate::{
     proto,
     types::{
         AdvertisedNextHop, Aggregator, AsSegment, AsSegmentType, LargeCommunity, Origin,
-        OriginatedNextHop, PeerEvent, PeerState, PeerType, PolicyDirection, ReplayOutcome,
-        RoaValidity, Route, RouteEvent, RpkiStatus, SessionState, StoredPolicy,
+        OriginatedNextHop, OriginationLimits, PeerEvent, PeerState, PeerType, PolicyDirection,
+        ReplayOutcome, RoaValidity, Route, RouteEvent, RpkiStatus, SessionState, StoredPolicy,
     },
 };
 
@@ -73,6 +73,12 @@ pub fn convert_responses(data: &[u8]) {
     if let Ok(m) = proto::RouteEvent::decode(data) {
         route_event(&m);
     }
+    if let Ok(m) = proto::GetOriginationLimitsResponse::decode(data) {
+        origination_limits(&m);
+    }
+    // A status's details are whatever bytes the trailer held.
+    let status = tonic::Status::with_details(tonic::Code::Unknown, "", data.to_vec().into());
+    let _ = crate::error::ClientError::Rpc(status).origination_limit_exceeded();
     if let Ok(m) = proto::OriginateRouteResponse::decode(data) {
         m.advertised_next_hops.iter().for_each(advertised_next_hop);
     }
@@ -92,6 +98,26 @@ pub fn convert_responses(data: &[u8]) {
             status.last_error.is_none(),
             wire.last_error.is_empty(),
             "last_error"
+        );
+    }
+}
+
+/// The numbers of `GetOriginationLimits` unchanged, with the family they came
+/// from; no answer is accepted without both families and the process's ID.
+fn origination_limits(wire: &proto::GetOriginationLimitsResponse) {
+    let Some(limits) = rejected(OriginationLimits::try_from(wire.clone())) else {
+        assert!(
+            wire.ipv4.is_none() || wire.ipv6.is_none() || wire.daemon_instance_id.is_empty(),
+            "rejected limits the schema allows: {wire:?}"
+        );
+        return;
+    };
+    assert_eq!(limits.daemon_instance_id.0, wire.daemon_instance_id);
+    for (limit, wire) in [(limits.ipv4, wire.ipv4), (limits.ipv6, wire.ipv6)] {
+        let wire = wire.expect("accepted limits without a family");
+        assert_eq!(
+            (limit.max_routes, limit.originated, limit.in_progress),
+            (wire.max_routes, wire.originated, wire.in_progress)
         );
     }
 }

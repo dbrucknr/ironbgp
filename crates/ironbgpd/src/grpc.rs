@@ -1404,6 +1404,8 @@ struct OriginationServiceImpl {
     /// How many routes may be originated (ADR-093); the state's own, kept
     /// here so that a request without a limit to check takes no lock for it.
     limit: Arc<OriginatedLimit>,
+    /// This process's `daemon_instance_id`, for the same reason.
+    instance: String,
 }
 
 impl OriginationServiceImpl {
@@ -1411,6 +1413,7 @@ impl OriginationServiceImpl {
     #[cfg(test)]
     fn new(state: Arc<tokio::sync::RwLock<DaemonState>>) -> Self {
         Self {
+            instance: instance_of(&state),
             state,
             holds: batch::Holds::default(),
             store: None,
@@ -1446,8 +1449,15 @@ impl OriginationServiceImpl {
             },
         )
         .await;
-        admitted?;
+        admitted.map_err(|refused| refused.status(&self.instance))?;
         Ok(Some(claim))
+    }
+
+    /// The same for a single change of `key`, in one step.
+    fn claim_single(&self, state: &DaemonState, key: StoreKey) -> Result<Option<Claim>, Status> {
+        self.limit
+            .claim_single(&state.rib, key)
+            .map_err(|refused| refused.status(&self.instance))
     }
 
     /// The right to write to the store, if there is one, for a single
@@ -1530,6 +1540,13 @@ impl OriginationServiceImpl {
             }
         }
     }
+}
+
+/// The `daemon_instance_id` of `state`, which no one holds for writing.
+#[cfg(test)]
+fn instance_of(state: &tokio::sync::RwLock<DaemonState>) -> String {
+    let state = state.try_read().expect("no writer");
+    state.instance_id.to_string()
 }
 
 /// The store's records for originating `v4` and `v6`, keyed by the prefix
@@ -1643,6 +1660,7 @@ pub(crate) const FEATURES: &[proto::Feature] = &[
     proto::Feature::PeerOriginatedNextHop,
     proto::Feature::ExportStatus,
     proto::Feature::PeerAdvertisementInterval,
+    proto::Feature::OriginationLimits,
 ];
 
 #[derive(Clone, Copy, Default)]
@@ -2136,9 +2154,7 @@ impl OriginationServiceImpl {
             if let Some(journal) = journal.as_mut() {
                 let judged = crate::lock_timing::read_timed(&self.state, "grpc_read").await;
                 refuse_unmet(&judged, &[], std::slice::from_ref(&route))?;
-                claim = self
-                    .limit
-                    .claim_single(&judged.rib, StoreKey::v6(route.nlri.masked()))?;
+                claim = self.claim_single(&judged, StoreKey::v6(route.nlri.masked()))?;
                 drop(judged);
                 pending = self
                     .write_single(journal, StoreKey::v6(route.nlri.masked()), records())
@@ -2151,7 +2167,7 @@ impl OriginationServiceImpl {
             refuse_unmet(&state, &[], std::slice::from_ref(&route))?;
             let nlri = route.nlri.masked();
             if claim.is_none() {
-                claim = self.limit.claim_single(&state.rib, StoreKey::v6(nlri))?;
+                claim = self.claim_single(&state, StoreKey::v6(nlri))?;
             }
             let logged = log_route.then(|| (true, nlri.to_string(), route.next_hop));
             apply_claimed(claim.as_ref(), &mut state, 1, |state| {
@@ -2170,9 +2186,7 @@ impl OriginationServiceImpl {
             if let Some(journal) = journal.as_mut() {
                 let judged = crate::lock_timing::read_timed(&self.state, "grpc_read").await;
                 refuse_unmet(&judged, std::slice::from_ref(&route), &[])?;
-                claim = self
-                    .limit
-                    .claim_single(&judged.rib, StoreKey::v4(route.nlri.masked()))?;
+                claim = self.claim_single(&judged, StoreKey::v4(route.nlri.masked()))?;
                 drop(judged);
                 pending = self
                     .write_single(journal, StoreKey::v4(route.nlri.masked()), records())
@@ -2185,7 +2199,7 @@ impl OriginationServiceImpl {
             refuse_unmet(&state, std::slice::from_ref(&route), &[])?;
             let nlri = route.nlri.masked();
             if claim.is_none() {
-                claim = self.limit.claim_single(&state.rib, StoreKey::v4(nlri))?;
+                claim = self.claim_single(&state, StoreKey::v4(nlri))?;
             }
             let logged = log_route.then(|| (false, nlri.to_string(), route.next_hop));
             apply_claimed(claim.as_ref(), &mut state, 1, |state| {
@@ -2559,6 +2573,26 @@ impl OriginationService for OriginationServiceImpl {
         self.withdraw_originated_routes_unbounded(request)
             .await
             .map_err(batch::bounded)
+    }
+
+    /// From the limit's own record, without the state lock: a batch, or
+    /// anything else that holds it, does not hold this up (ADR-099).
+    async fn get_origination_limits(
+        &self,
+        _: Request<proto::GetOriginationLimitsRequest>,
+    ) -> Result<Response<proto::GetOriginationLimitsResponse>, Status> {
+        let [ipv4, ipv6] = self.limit.usage().map(|usage| {
+            Some(proto::OriginationLimit {
+                max_routes: usage.max.map(|max| max as u64),
+                originated: usage.originated as u64,
+                in_progress: usage.in_flight as u64,
+            })
+        });
+        Ok(Response::new(proto::GetOriginationLimitsResponse {
+            daemon_instance_id: self.instance.clone(),
+            ipv4,
+            ipv6,
+        }))
     }
 
     async fn get_export_status(
@@ -2974,11 +3008,12 @@ pub(crate) async fn serve_on(
         state: Arc::clone(&state),
     })
     .max_decoding_message_size(MAX_REQUEST_BYTES);
-    let (store, limit, panics) = {
+    let (store, limit, instance, panics) = {
         let s = state.read().await;
         (
             s.originated_store.clone(),
             Arc::clone(&s.originated_limit),
+            s.instance_id.to_string(),
             s.handler_panics.clone(),
         )
     };
@@ -2987,6 +3022,7 @@ pub(crate) async fn serve_on(
         holds: batch::Holds::daemon(listener.lifecycle.clone()),
         store,
         limit,
+        instance,
     })
     .max_decoding_message_size(MAX_REQUEST_BYTES);
     let rpki_svc = RpkiServiceServer::new(RpkiServiceImpl {

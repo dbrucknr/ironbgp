@@ -13,6 +13,10 @@
 //! - While a batch is part way, the prefixes it has still to originate count
 //!   as taken: the batch was accepted, so it must fit when it gets there,
 //!   whatever was originated or withdrawn meanwhile.
+//! - `GetOriginationLimits` (#656, ADR-099) gives each family's limit, the
+//!   distinct prefixes originated, and those that the batch under way has
+//!   still to add; and a refusal carries the same numbers as a detail, for
+//!   exactly the families whose limit would be passed.
 //!
 //! Each check is a function that returns what went wrong, so that the same
 //! check runs against the daemon (nothing may be wrong) and against a mutant
@@ -96,6 +100,7 @@ impl World {
     fn service(&self, holds: batch::Holds) -> OriginationServiceImpl {
         OriginationServiceImpl {
             state: Arc::clone(&self.state),
+            instance: instance_of(&self.state),
             holds,
             store: self.store.as_ref().map(|(_, store)| store.clone()),
             limit: Arc::clone(&self.limit),
@@ -106,6 +111,83 @@ impl World {
         self.store
             .as_ref()
             .map(|(path, _)| std::fs::read(path).unwrap())
+    }
+
+    /// Places held by the batch under way, by the model: for each prefix it
+    /// has still to originate that is not originated now, if the family has a
+    /// limit. Whether that is exact: not once another request has originated
+    /// one of them, since both hold a place for it then (ADR-093).
+    fn places(&self, f: usize) -> (u64, bool) {
+        let left: BTreeSet<String> = self
+            .unapplied
+            .iter()
+            .filter(|p| !self.model.contains_key(*p))
+            .cloned()
+            .collect();
+        let places = if self.max[f].is_some() {
+            count(&left, f) as u64
+        } else {
+            0
+        };
+        (places, !self.overlapped)
+    }
+
+    /// `(limit, originated, in progress)` of family `f` are the model's.
+    fn check_limits(&mut self, when: &str, f: usize, got: (Option<u64>, u64, u64)) {
+        let originated: BTreeSet<String> = self.model.keys().cloned().collect();
+        let (places, exact) = self.places(f);
+        let expected = (
+            self.max[f].map(|max| max as u64),
+            count(&originated, f) as u64,
+            places,
+        );
+        if (got.0, got.1) != (expected.0, expected.1)
+            || got.2 < places
+            || (exact && got.2 != places)
+        {
+            self.wrong.push(format!(
+                "{when}: the limits of family {f} are {got:?}, expected {expected:?}"
+            ));
+        }
+    }
+
+    /// The detail of a refusal of `request`: the families in `passes`, each
+    /// with the numbers of the model.
+    fn check_detail(&mut self, what: &str, request: &[u8], passes: &[usize], status: &Status) {
+        let detail = match limit_detail(status) {
+            Ok(detail) => detail,
+            Err(e) => return self.wrong.push(format!("{what}: {e}")),
+        };
+        if detail.daemon_instance_id != instance_of(&self.state) {
+            self.wrong.push(format!("{what}: the detail: {detail:?}"));
+        }
+        let new: BTreeSet<String> = names(request)
+            .into_iter()
+            .filter(|p| !self.model.contains_key(p))
+            .collect();
+        for (f, over) in [detail.ipv4, detail.ipv6].into_iter().enumerate() {
+            let Some(over) = over else {
+                if passes.contains(&f) {
+                    self.wrong
+                        .push(format!("{what}: the detail omits family {f}"));
+                }
+                continue;
+            };
+            let within = over.originated + over.in_progress + over.would_add <= over.max_routes;
+            if within || (!passes.contains(&f) && !self.may_be_refused_early(request)) {
+                self.wrong
+                    .push(format!("{what}: the detail names family {f}: {over:?}"));
+            }
+            if over.would_add != count(&new, f) as u64 {
+                self.wrong
+                    .push(format!("{what}: {over:?} would add {}", count(&new, f)));
+            }
+            self.check_limits(
+                what,
+                f,
+                (Some(over.max_routes), over.originated, over.in_progress),
+            );
+        }
     }
 
     /// The families whose limit originating `request` now would pass, by the
@@ -150,6 +232,7 @@ impl World {
                 } else if passes.is_empty() && !self.may_be_refused_early(request) {
                     self.wrong.push(format!("{what}: refused within the limit"));
                 }
+                self.check_detail(what, request, &passes, status);
                 for f in passes {
                     let setting = ["max_originated_routes_v4", "max_originated_routes_v6"][f];
                     let originated = self
@@ -253,6 +336,23 @@ impl World {
             self.wrong
                 .push(format!("{when}: {listed:?}, expected {:?}", self.model));
         }
+        let service = self.service(batch::Holds::default());
+        let limits = service
+            .get_origination_limits(Request::new(proto::GetOriginationLimitsRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        if limits.daemon_instance_id != instance_of(&self.state) {
+            self.wrong.push(format!("{when}: {limits:?}"));
+        }
+        for (f, limit) in [limits.ipv4, limits.ipv6].into_iter().enumerate() {
+            let limit = limit.expect("both families");
+            self.check_limits(
+                when,
+                f,
+                (limit.max_routes, limit.originated, limit.in_progress),
+            );
+        }
         let listed: BTreeSet<String> = listed.into_keys().collect();
         for f in 0..2 {
             if let Some(max) = self.max[f]
@@ -280,6 +380,24 @@ impl World {
             self.wrong.push("a claim outlived its request".to_owned());
         }
         self.wrong
+    }
+}
+
+/// The detail of `status`, read by the form `management.proto` gives it: one
+/// `Any` with the message's type URL, in a `google.rpc.Status` that agrees with
+/// the status.
+fn limit_detail(status: &Status) -> Result<proto::OriginationLimitExceeded, String> {
+    use prost::Message as _;
+    let wrapped =
+        tonic_types::pb::Status::decode(status.details()).map_err(|e| format!("details: {e}"))?;
+    if (wrapped.code, wrapped.message.as_str()) != (status.code() as i32, status.message()) {
+        return Err(format!("{wrapped:?} is not of {status:?}"));
+    }
+    match &wrapped.details[..] {
+        [any] if any.type_url == "type.googleapis.com/ironbgp.v1.OriginationLimitExceeded" => {
+            proto::OriginationLimitExceeded::decode(any.value.as_slice()).map_err(|e| e.to_string())
+        }
+        other => Err(format!("details: {other:?}")),
     }
 }
 
@@ -509,6 +627,19 @@ fn the_sequence_check_fails_without_the_limit_or_with_replacements_counted() {
     }
 }
 
+/// Negative control for the numbers read: a place not given back to a batch
+/// whose route was withdrawn shows in `GetOriginationLimits` between its holds.
+#[test]
+fn the_limits_read_go_wrong_when_a_withdrawal_is_forgotten() {
+    caught(
+        Mutant::OriginatedLimitForgetsWithdrawals,
+        ": the limits of family",
+        &cases(),
+        |runtime, case| runtime.block_on(interleaved(&case)),
+    )
+    .unwrap_or_else(|wrong| panic!("not caught: {wrong:#?}"));
+}
+
 /// Negative controls for a batch under way: the count passes the limit.
 #[test]
 fn the_interleaving_check_fails_when_the_batch_under_way_is_forgotten() {
@@ -521,6 +652,65 @@ fn the_interleaving_check_fails_when_the_batch_under_way_is_forgotten() {
         })
         .unwrap_or_else(|wrong| panic!("{mutant:?} was not caught: {wrong:#?}"));
     }
+}
+
+// ── GetOriginationLimits ────────────────────────────────────────────────────
+
+/// #656: the limit can't be worked out from the routes held when a refusal
+/// comes. With 5 of 6 places taken a batch of 2 is refused, and with none taken
+/// a batch of 7: the answer names the limit, not the count, both in the refusal
+/// and when asked.
+#[tokio::test]
+async fn a_batch_larger_than_the_room_is_told_the_limit_not_the_count() {
+    for (held, batch) in [
+        (vec![0, 1, 2, 4, 5], vec![6, 8]),
+        (vec![], vec![0, 1, 2, 4, 5, 6, 8]),
+    ] {
+        let mut world = World::new([Some(6), None], false).await;
+        world.run(&Op::OriginateBatch(held.clone())).await;
+        let service = world.service(batch::Holds::default());
+        let status = service
+            .originate_routes(Request::new(batch_of(&batch, 9)))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            limit_detail(&status),
+            Ok(proto::OriginationLimitExceeded {
+                daemon_instance_id: instance_of(&world.state),
+                ipv4: Some(proto::ExceededOriginationLimit {
+                    max_routes: 6,
+                    originated: held.len() as u64,
+                    in_progress: 0,
+                    would_add: batch.len() as u64,
+                }),
+                ipv6: None,
+            })
+        );
+        world.look("after the refusal").await;
+        assert!(world.finish().is_empty());
+    }
+}
+
+/// It is answered at once while something else holds the state lock, as each
+/// hold of a batch does: it never waits for it.
+#[tokio::test]
+async fn the_limits_are_answered_while_the_state_lock_is_held() {
+    use futures::FutureExt as _;
+    let world = World::new([Some(6), None], false).await;
+    let service = world.service(batch::Holds::default());
+    let _held = world.state.write().await;
+    let limits = service
+        .get_origination_limits(Request::new(proto::GetOriginationLimitsRequest {}))
+        .now_or_never()
+        .expect("answered without waiting")
+        .unwrap()
+        .into_inner();
+    assert_eq!(limits.ipv4.unwrap().max_routes, Some(6));
+    // The control: a read that takes the lock does wait.
+    let listed = service
+        .list_originated_routes(Request::new(ListOriginatedRoutesRequest::default()))
+        .now_or_never();
+    assert!(listed.is_none(), "the lock was not held");
 }
 
 // ── The issue's cases, one by one ───────────────────────────────────────────

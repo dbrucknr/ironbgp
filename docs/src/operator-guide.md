@@ -799,7 +799,7 @@ Six services, in `proto/ironbgp/v1/management.proto`; the rendered reference is
 
 | Service | What a controller uses it for |
 |---|---|
-| `OriginationService` | `OriginateRoute`, `OriginateRoutes` (batch), `WithdrawOriginatedRoute`, `WithdrawOriginatedRoutes` (batch), `ListOriginatedRoutes` (paged, with `daemon_instance_id`), `GetExportStatus` (per-peer readback) |
+| `OriginationService` | `OriginateRoute`, `OriginateRoutes` (batch), `WithdrawOriginatedRoute`, `WithdrawOriginatedRoutes` (batch), `ListOriginatedRoutes` (paged, with `daemon_instance_id`), `GetOriginationLimits`, `GetExportStatus` (per-peer readback) |
 | `PeerService` | `ListPeers`, `GetPeer`, `WatchPeers`, `AddPeer`, `RemovePeer`, `SoftReset`, `StartPeer`, `CompleteReplay` |
 | `RibService` | `GetBestRoute`, `ListRoutes` (paged), `ListCandidates`, `WatchRoutes` |
 | `PolicyService` | `SetImportDefault`, `SetExportDefault`, `ListStoredPolicies`, `ClearStoredPolicy` |
@@ -830,6 +830,22 @@ The rules a controller has to build on:
   these blocks are **not in place**, and send the ones that matter most in calls
   that fit. During a replay, don't call `CompleteReplay` while part of the set
   is refused: End-of-RIB would have the router drop the blocks that are missing.
+- **Know the limit before you reach it.** `GetOriginationLimits` returns, for
+  each family, `max_routes` (absent if no limit is set), the routes `originated`
+  now, and the places held by requests `in_progress`, all as of one instant, with
+  the `daemon_instance_id`. Call it when the controller starts and after every
+  daemon restart: the limits are read once, when the daemon starts. Check that
+  the controller's own limit is below `max_routes`, and that there is one. A
+  request fits if it adds at most `max_routes - originated - in_progress` new
+  routes, unless another request takes the room first. It is answered while
+  batches are being applied and at the limit.
+- **A refusal for the limit says so to a program.** It carries the same numbers,
+  and how many routes the request `would_add`, in the status detail
+  `OriginationLimitExceeded` (in `ironbgp-client`,
+  `ClientError::origination_limit_exceeded()`), for each family whose limit it
+  would have passed. Check for the detail, not just for the code: gRPC libraries
+  also produce `RESOURCE_EXHAUSTED` by themselves, and then you don't know whether
+  the call was applied. Never parse the text.
 - **`ABORTED`: too many at once.** The daemon works on at most 64
   `OriginateRoute`, 64 `WithdrawOriginatedRoute` and 4 batches of each kind at a
   time, over all connections. One more is refused with `ABORTED` before its
@@ -1190,7 +1206,7 @@ with the exact log line, is in [Troubleshooting](deploy/troubleshooting.md).
 | Router has our address as next hop, not the controller's | `originated_next_hop_v4 = "rewrite"`, the default | Signal blocks by community, or set `"preserve"` on that peer |
 | `OriginateRoute` fails `FAILED_PRECONDITION` | An exact next hop was asked for and some established peer would get another | As above |
 | `OriginateRoutes` fails `OUT_OF_RANGE` | The request is over 4 MiB | Split the batch |
-| An origination fails `RESOURCE_EXHAUSTED` naming `max_originated_routes_v4`/`_v6` | The call would pass the limit on originated routes; nothing of it was applied | Withdraw what is no longer needed. If the table is meant to be that large, raise the limit, and the router's maximum-prefix first |
+| An origination fails `RESOURCE_EXHAUSTED` naming `max_originated_routes_v4`/`_v6` | The call would pass the limit on originated routes; nothing of it was applied | `ironbgp route limits` shows the limit and the count. Withdraw what is no longer needed. If the table is meant to be that large, raise the limit, and the router's maximum-prefix first |
 | A call fails `ABORTED`, `… requests of this kind (…) are in progress` | More calls of that kind at once than the daemon works on; nothing of it was applied | Send it again after a pause; send fewer at once. `ironbgpd_management_requests_refused_total{kind}` counts them |
 | New management connections are closed at once; `management connections closed before they were served` (WARN) | `reason="max_connections"`: that many are open. `displaced`: more than 32 were starting at once | Find the client that opens them (`ss -tn sport = :50051`) and firewall the port; raise `max_connections` only if the clients are yours |
 | `/readyz` degraded with `originated_routes_near_limit` | A family is within 10 % of its limit | As above, before originations are refused. Don't restart the daemon |

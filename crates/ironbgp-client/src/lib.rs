@@ -41,6 +41,7 @@ pub mod fuzzing;
 mod pages;
 mod prefix;
 mod proto;
+mod refusal;
 #[cfg(feature = "test-util")]
 pub mod test_pki;
 #[cfg(feature = "test-util")]
@@ -284,7 +285,9 @@ impl IronbgpClient {
     /// the next hop is required exactly and an established peer would be sent
     /// this route with another (nothing is originated then). Returns
     /// [`ClientError::Unsupported`], with nothing sent, if the next hop is
-    /// required exactly and the daemon is too old to honour that.
+    /// required exactly and the daemon is too old to honour that. If the route
+    /// would pass the daemon's limit on originated routes it is not originated,
+    /// and [`ClientError::origination_limit_exceeded`] gives the numbers.
     pub async fn originate_route(
         &mut self,
         params: OriginateRouteParams,
@@ -326,7 +329,10 @@ impl IronbgpClient {
     /// originated then. `INVALID_ARGUMENT` too if two entries name the same
     /// prefix (host bits ignored) with different routes. Returns
     /// [`ClientError::Unsupported`], with nothing sent, if any entry requires
-    /// its next hop exactly and the daemon is too old to honour that.
+    /// its next hop exactly and the daemon is too old to honour that. If the
+    /// batch would pass the daemon's limit on originated routes none of it is
+    /// originated, and [`ClientError::origination_limit_exceeded`] gives the
+    /// numbers.
     pub async fn originate_routes(
         &mut self,
         routes: Vec<OriginateRouteParams>,
@@ -380,6 +386,31 @@ impl IronbgpClient {
             .await?
             .into_inner();
         Ok(resp.count)
+    }
+
+    /// Return each family's limit on originated routes, the routes originated
+    /// now and the places held by requests in progress, all as of one instant.
+    ///
+    /// Cheap whatever the size of the table, and answered while the daemon
+    /// applies batches. A controller calls it when it starts, and after a
+    /// daemon restart, to check its own limit against the daemon's. It need not
+    /// be called after a refusal, which carries the same numbers: see
+    /// [`ClientError::origination_limit_exceeded`].
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Unsupported`] if the daemon does not serve it;
+    /// [`ClientError::Rpc`] with `ABORTED` if too many reads are in progress
+    /// (ask again); [`ClientError::Convert`] on a malformed answer.
+    pub async fn origination_limits(&mut self) -> Result<types::OriginationLimits, ClientError> {
+        self.require(proto::Feature::OriginationLimits, "GetOriginationLimits")
+            .await?;
+        let response = self
+            .origination
+            .get_origination_limits(proto::GetOriginationLimitsRequest {})
+            .await?
+            .into_inner();
+        Ok(response.try_into()?)
     }
 
     /// Per-peer export readback (ADR-066): for each of `prefixes` (1 to
