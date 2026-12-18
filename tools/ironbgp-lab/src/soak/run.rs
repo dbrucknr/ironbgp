@@ -1,6 +1,7 @@
 //! One soak: write the plan, deploy, run the workload under watch, stop
 //! everything in order, destroy the lab, and judge what was recorded.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -534,13 +535,15 @@ pub fn summary(j: &Judged, dir: &Path) {
 }
 
 /// What is wrong with a control's outcome: it must fail its own verdict, and
-/// no other but those the fault really breaks too.
+/// no other but those the fault really breaks too. A run that never got as far
+/// as its end record fails everything, and shows nothing.
 ///
 /// # Errors
 ///
 /// When it does not.
-pub fn control(fault: Fault, j: &Judged) -> Result<(), String> {
-    let failed: Vec<&str> = j.failures.iter().filter_map(Failure::assertion).collect();
+pub fn control(fault: Fault, failures: &[Failure], dir: &Path) -> Result<(), String> {
+    rec::read_one::<End>(dir, rec::END).map_err(|e| format!("the run did not end: {e}"))?;
+    let failed: BTreeSet<&str> = failures.iter().filter_map(Failure::assertion).collect();
     if !failed.contains(&fault.must_fail()) {
         return Err(format!(
             "{} did not fail; failed: {failed:?}",
@@ -586,7 +589,7 @@ pub async fn controls(
     for f in faults {
         let (j, dir) = soak(a, repo, Some(*f)).await?;
         summary(&j, &dir);
-        let outcome = control(*f, &j);
+        let outcome = control(*f, &j.failures, &dir);
         ok &= outcome.is_ok();
         rows.push(format!(
             "{}: {} ({})",
@@ -642,6 +645,33 @@ mod tests {
         ] {
             assert!(args(&bad).check().is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_control_must_have_run_and_fail_its_own_verdict() {
+        let failed = |ids: &[&str]| -> Vec<Failure> {
+            let one = |id: &&str| Failure::Failed {
+                id: (*id).to_owned(),
+                reason: String::new(),
+            };
+            ids.iter().map(one).collect()
+        };
+        let dir = std::env::temp_dir().join(format!("soak-control-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fault = Fault::RemoveAtRouter;
+        assert!(control(fault, &failed(&[judge::ROUTES]), &dir).is_err());
+        let end = r#"{"from": 1, "until": 2, "cycles": 1, "stopped": null}"#;
+        std::fs::write(dir.join(rec::END), end).unwrap();
+        for (ids, good) in [
+            (&[judge::ROUTES][..], true),
+            (&[judge::ROUTES, judge::LATENCY], true),
+            (&[judge::ROUTES, judge::MEMORY], false),
+            (&[judge::LATENCY], false),
+            (&[], false),
+        ] {
+            assert_eq!(control(fault, &failed(ids), &dir).is_ok(), good, "{ids:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
