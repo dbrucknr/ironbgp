@@ -485,3 +485,41 @@ fn back_pressure_ends_when_the_waiting_lines_are_taken() {
     assert_eq!(queue.lock().lines, b"next\n");
     assert_eq!(queue.usage().lost, lost(0, 0));
 }
+
+/// A reader that keeps reading, however slowly, is not one that has stopped,
+/// also on a real pipe: there a blocking write returns only once the pipe has
+/// taken all of it, so a large one would hide the reader's progress for as
+/// long as it lasts.
+#[test]
+fn back_pressure_outlasts_a_slow_reader_of_a_real_pipe() {
+    use std::io::Read as _;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    const LINES: usize = 320;
+    const LINE: usize = 1024;
+    let (mut reader, writer) = std::io::pipe().unwrap();
+    // Room for 64 of these lines at INFO, so most of them have to wait.
+    let queue = Arc::new(LogQueue::new(128 * LINE));
+    let writing = Arc::clone(&queue);
+    std::thread::spawn(move || writing.write_to(writer, |_| b"lost\n".to_vec()));
+    let logged = AtomicBool::new(false);
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            with_back_pressure(|| {
+                for _ in 0..LINES {
+                    log(&queue, Level::INFO, &"x".repeat(LINE - 1));
+                }
+            });
+            logged.store(true, Ordering::Relaxed);
+        });
+        // 4 KiB ten times in the time after which a reader is given up on.
+        let mut taken = 0;
+        let mut page = [0; 4096];
+        while taken < LINES * LINE && queue.usage().lost == lost(0, 0) {
+            if !logged.load(Ordering::Relaxed) {
+                std::thread::sleep(STALLED / 10);
+            }
+            taken += reader.read(&mut page).unwrap();
+        }
+        assert_eq!(queue.usage().lost, lost(0, 0), "after {taken} bytes");
+    });
+}

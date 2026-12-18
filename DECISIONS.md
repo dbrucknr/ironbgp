@@ -6897,7 +6897,9 @@ writer the call waited for them. It still does: those lines are logged on the
 blocking pool with no lock held, so the thread may wait for room
 (`with_back_pressure`). If the reader takes nothing at all for 1 s, the rest of
 the batch's lines are handled like any other, so a stalled reader costs a batch
-about a second and not its answer.
+about a second and not its answer. A blocking write shows no progress until all
+of it is taken, so lines are written at most 4 KiB at a time: a reader of a pipe
+that takes less than that in 1 s counts as stalled.
 
 **The end of the process waits for the queue, for at most 2 s.** The daemon ends
 through `log_output::exit` or `log_output::refuse`, and a panic that unwinds

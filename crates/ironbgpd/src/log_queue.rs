@@ -32,8 +32,11 @@ use tracing_subscriber::fmt::MakeWriter;
 /// than this is taken when no other is waiting.
 pub(crate) const LIMIT: usize = 4 * 1024 * 1024;
 
-/// What is written at a time, so that a slow reader is seen to make progress.
-const CHUNK: usize = 64 * 1024;
+/// The most that is written at a time. A blocking write returns only once all
+/// of it is taken, so this is how much a slow reader must take before it is
+/// seen to read. Linux's `PIPE_BUF`: a full pipe takes it as soon as one page
+/// of it has been read.
+const CHUNK: usize = 4096;
 
 /// How long a writer that asked for back-pressure waits while the reader takes
 /// nothing at all, before it goes on without (see [`with_back_pressure`]).
