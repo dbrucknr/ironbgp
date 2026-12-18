@@ -13,17 +13,120 @@
 //!
 //! Colour escapes are written only to a terminal: in a file or the journal
 //! they are noise that a syslog search has to step around.
+//!
+//! The daemon's lines go through a queue, written out by a thread of its own
+//! ([`crate::log_queue`], ADR-094), so the process must end through [`exit`]
+//! or with [`FlushOnDrop`] dropped for the last of them to come out.
 
 use std::fmt;
 use std::io::IsTerminal as _;
+use std::sync::OnceLock;
+use std::time::Duration;
 
 use tracing::{Event, Level, Subscriber};
+use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::format::{Format, Writer};
 use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields};
 use tracing_subscriber::registry::LookupSpan;
 
+use crate::log_queue::{self, LogQueue, ToQueue};
+
+/// How long the end of the process waits for the log to be read. It bounds
+/// what a reader that has stopped adds to a stop or a failed start; a reader
+/// that reads takes a full queue in well under it.
+const FLUSH_WITHIN: Duration = Duration::from_secs(2);
+
+/// The daemon's queue, once [`init_queued`] has run.
+static QUEUE: OnceLock<LogQueue> = OnceLock::new();
+
+/// Logs straight to standard output, for the commands that do one thing and
+/// end: they have no session to keep, and their lines stay in order with what
+/// they print.
+pub(crate) fn init_direct(filter: EnvFilter) {
+    init(filter, std::io::stdout);
+}
+
+/// Logs through the queue, for the daemon.
+///
+/// # Panics
+///
+/// If the writing thread cannot be started, before anything else has been.
+pub(crate) fn init_queued(filter: EnvFilter) -> FlushOnDrop {
+    let queue = QUEUE.get_or_init(|| LogQueue::new(log_queue::LIMIT));
+    let out = unbuffered_stdout();
+    std::thread::Builder::new()
+        .name("log-writer".to_owned())
+        .spawn(move || match out {
+            Ok(out) => queue.write_to(out, log_queue::report_line),
+            Err(_) => queue.write_to(std::io::stdout(), log_queue::report_line),
+        })
+        .expect("the log-writing thread starts");
+    init(filter, ToQueue(queue));
+    FlushOnDrop
+}
+
+/// Standard output without the buffer of [`std::io::Stdout`], which keeps part
+/// of what it was given when a write fails.
+fn unbuffered_stdout() -> std::io::Result<std::fs::File> {
+    use std::os::fd::AsFd as _;
+    Ok(std::io::stdout().as_fd().try_clone_to_owned()?.into())
+}
+
+fn init<W>(filter: EnvFilter, writer: W)
+where
+    W: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
+{
+    let journal = stdout_is_the_journal();
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_ansi(colour(journal))
+        .event_format(PriorityPrefix::new(journal))
+        .with_writer(writer)
+        .init();
+}
+
+/// Ends the process once what has been logged is written, or after
+/// [`FLUSH_WITHIN`] if nobody reads it. The daemon never calls
+/// [`std::process::exit`] itself.
+pub(crate) fn exit(status: i32) -> ! {
+    flush();
+    std::process::exit(status)
+}
+
+/// [`exit`] with status 1, once `why` has followed the log's last line to
+/// standard error.
+pub(crate) fn refuse(why: impl fmt::Display) -> ! {
+    flush();
+    eprintln!("{why}");
+    std::process::exit(1)
+}
+
+fn flush() {
+    if let Some(queue) = QUEUE.get() {
+        queue.flush(FLUSH_WITHIN);
+    }
+}
+
+/// Publishes how full the log's queue is and what has been lost. Called by the
+/// heartbeat: the first lines are logged before there is a metrics recorder.
+pub(crate) fn publish_metrics() {
+    if let Some(queue) = QUEUE.get() {
+        crate::metrics::set_log_queue(queue.usage());
+    }
+}
+
+/// Writes out the log when `main` unwinds from a panic.
+#[must_use]
+pub(crate) struct FlushOnDrop;
+
+impl Drop for FlushOnDrop {
+    fn drop(&mut self) {
+        flush();
+    }
+}
+
 /// Whether standard output is the stream `JOURNAL_STREAM` names.
-pub(crate) fn stdout_is_the_journal() -> bool {
+fn stdout_is_the_journal() -> bool {
     use std::os::fd::AsFd as _;
     use std::os::unix::fs::MetadataExt as _;
     let Some(value) = std::env::var_os("JOURNAL_STREAM") else {
@@ -50,7 +153,7 @@ fn names_stream(value: Option<&str>, dev: u64, ino: u64) -> bool {
 
 /// Whether to colour the log: only on a terminal, and not with `NO_COLOR`
 /// set (<https://no-color.org>).
-pub(crate) fn colour(journal: bool) -> bool {
+fn colour(journal: bool) -> bool {
     !journal
         && std::io::stdout().is_terminal()
         && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
@@ -184,5 +287,46 @@ mod tests {
         assert!(!names_stream(Some("2049"), 2049, 123_456));
         assert!(!names_stream(Some(""), 0, 0));
         assert!(!names_stream(None, 0, 0));
+    }
+    const PANIC_CHILD: &str = "IRONBGPD_TEST_LOG_PANIC_CHILD";
+    const PANIC_TEST: &str = "log_output::tests::lines_logged_before_a_panic_unwinds_main_come_out";
+
+    /// `main` unwinding from a panic writes out what was logged first. The
+    /// child logs more than a pipe holds and panics; the test reads nothing
+    /// until the panic has happened. Were the queue not flushed, the child's
+    /// exit would take most of the lines with it.
+    #[test]
+    fn lines_logged_before_a_panic_unwinds_main_come_out() {
+        use std::io::{BufRead as _, Read as _};
+        const LINES: usize = 2000;
+        if std::env::var_os(PANIC_CHILD).is_some() {
+            let unwound = std::panic::catch_unwind(|| {
+                let _flush = init_queued(EnvFilter::new("info"));
+                for n in 0..LINES {
+                    tracing::info!(n, "before the panic{}", ".".repeat(60));
+                }
+                panic!("injected");
+            });
+            assert!(unwound.is_err());
+            // As the process ends once `main` has unwound.
+            std::process::exit(101);
+        }
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([PANIC_TEST, "--exact", "--nocapture", "--test-threads=1"])
+            .env(PANIC_CHILD, "1")
+            .env_remove("JOURNAL_STREAM")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let panicked = std::io::BufReader::new(child.stderr.take().unwrap())
+            .lines()
+            .any(|line| line.unwrap().contains("panicked at"));
+        assert!(panicked, "the child did not panic");
+        let mut text = String::new();
+        let mut stdout = child.stdout.take().unwrap();
+        stdout.read_to_string(&mut text).unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(101));
+        assert_eq!(text.matches("before the panic").count(), LINES);
     }
 }

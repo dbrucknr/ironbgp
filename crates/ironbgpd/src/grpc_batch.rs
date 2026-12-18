@@ -219,12 +219,15 @@ pub(crate) async fn off_the_runtime<T: Send + 'static>(
 /// Runs `log` on the blocking pool, as [`off_the_runtime`] does, in the
 /// caller's log dispatcher and span: a thread of the pool has neither of its
 /// own, and a test that captures the log sets them on its own thread only.
+/// Its lines wait for the log's reader while that reads (ADR-094).
 /// A failure to run it loses only log lines, so it is not an error.
 pub(crate) async fn off_the_runtime_logging(log: impl FnOnce() + Send + 'static) {
     let dispatch = tracing::dispatcher::get_default(Clone::clone);
     let span = tracing::Span::current();
     let _ = tokio::task::spawn_blocking(move || {
-        tracing::dispatcher::with_default(&dispatch, || span.in_scope(log));
+        tracing::dispatcher::with_default(&dispatch, || {
+            span.in_scope(|| crate::log_queue::with_back_pressure(log));
+        });
     })
     .await;
 }

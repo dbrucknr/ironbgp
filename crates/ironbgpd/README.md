@@ -682,6 +682,8 @@ on another host needs `metrics_address` set (see [Where `/metrics` listens](#whe
 | `ironbgpd_replay_incomplete_seconds` | Gauge | — | How long the daemon has waited for `CompleteReplay`, from the start of the hold; `0` once it came. Refreshed each heartbeat |
 | `ironbgpd_rpki_answer_records` | Gauge | — | The most records one answer from the RTR cache has staged since the daemon started: each completed answer, and an unfinished one when it reached three quarters of `max_answer_records` or was refused (the bound + 1). Never falls; refreshed each heartbeat. No series without `[daemon.rpki]` (ADR-077) |
 | `ironbgpd_rpki_answer_records_limit` | Gauge | — | `[daemon.rpki] max_answer_records`: past it an answer is refused |
+| `ironbgpd_log_lines_dropped_total` | Counter | `reason` | Log lines that never reached standard output: `queue_full` (it was not read, or too slowly) or `write_failed` (closed pipe, full disk). The log says so too once it can be written. See [Logging](../../docs/src/deploy/logging.md#when-the-log-is-not-read) |
+| `ironbgpd_log_queue_bytes` | Gauge | — | Log lines waiting to be written, at most 4 MiB waiting and as much being written. Near 0 unless standard output is not being read |
 | `ironbgpd_sidecar_write_failures_total` | Counter | — | `AddPeer` / `RemovePeer` changes that are in effect but could not be saved, so a restart undoes them. See [PERSISTENCE.md](PERSISTENCE.md) |
 | `ironbgpd_health_ready` | Gauge | — | `1` while `/readyz` would answer 200 |
 | `ironbgpd_health_degraded` | Gauge | `reason` | `1` while that optional impairment holds |

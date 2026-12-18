@@ -406,3 +406,18 @@ async fn remove_peer_of_the_last_peer_not_told_confirms_the_store() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
+
+/// ADR-080, issue #623: an `AddPeer` that is skipped, for a peer that exists or
+/// is being removed, is logged with the state lock released.
+#[tokio::test(start_paused = true)]
+async fn a_skipped_add_is_logged_with_the_lock_released() {
+    let daemon = Daemon::start(60, &[A]).await;
+    let (states, _guard) = crate::log_capture::capture_lock_state(&daemon.state);
+    daemon.send(DaemonCommand::AddPeer(peer(A))).await;
+    daemon.complete_replay().await;
+    states.assert_released("AddPeer: peer already configured");
+    daemon.state.write().await.pending_removal.insert(ip(A));
+    daemon.send(DaemonCommand::AddPeer(peer(A))).await;
+    daemon.complete_replay().await;
+    states.assert_released("AddPeer: peer teardown is in progress");
+}

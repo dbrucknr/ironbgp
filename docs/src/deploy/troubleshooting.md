@@ -82,6 +82,7 @@ our routes as stale after the stop.
 | Confirm | Cause | Fix |
 |---|---|---|
 | Exit status 3; log `close drain expired, NOTIFICATION delivery not confirmed: the peer did not end the connection` for the peer, and `ironbgpd stopped, but NOTIFICATION delivery not confirmed` | The peer had not ended its side of the connection by 250 ms before `shutdown_deadline`, so it may not have read the Cease. If it sends anything after the daemon closes, the connection is reset and its TCP discards the unread Cease; a Graceful Restart peer then keeps our routes as stale until its restart timer ends (RFC 4724 §4.2). A router busy reading a large table can take seconds to reach the Cease | Check the router for our routes; they go when its restart or stale timer ends, or clear the neighbour there. Raise `shutdown_deadline` above the time the router takes, and the service manager's stop timeout above that ([Stopping ironbgpd](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#stopping-ironbgpd), ADR-075) |
+| Log: `log lines were lost`, or `ironbgpd_log_lines_dropped_total` rising | Nothing was reading the daemon's standard output, or not fast enough, or it could not be written | [When the log is not read](logging.md#when-the-log-is-not-read) |
 | Exit status 1 | Something was not done: the log line at `ERROR` says which | See the line |
 
 ## Degraded start after a planned restart
