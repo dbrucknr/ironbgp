@@ -626,10 +626,22 @@ fn capture(
     let mut scan = Scan::default();
     let mut matcher = Matcher::new(asks.iter().cloned(), plan.params.pool);
     let mut marks: Vec<(f64, f64)> = Vec::new();
-    let loads: Vec<&Phase> = phases
+    // Each cycle's load, and when its bursts begin: until then a route of the
+    // table that arrives for the first time in the cycle is the load's, even
+    // after the controller has finished sending it.
+    let loads: Vec<(usize, f64, f64)> = phases
         .iter()
         .filter(|p| p.kind == PhaseKind::Load)
+        .map(|p| {
+            let steady = phases
+                .iter()
+                .find(|s| s.cycle == p.cycle && s.kind == PhaseKind::Steady);
+            (p.cycle, p.start, steady.map_or(p.end, |s| s.end))
+        })
         .collect();
+    // The last cycle, counted from 1, that each route was seen in: one sent
+    // again does not make the load longer.
+    let mut seen = vec![0usize; plan.params.routes];
     let read = std::fs::File::open(dir.join(rec::CAPTURE))
         .map_err(|e| format!("{}: {e}", rec::CAPTURE))
         .and_then(|f| {
@@ -641,12 +653,15 @@ fn capture(
                     announce,
                 } => match locate(addr, len) {
                     Some((Set::Pool, i)) => matcher.arrived(i, announce, t),
-                    Some((Set::Bulk, _)) if announce => {
-                        let k = loads.partition_point(|p| p.start <= t);
-                        if let Some(p) = k.checked_sub(1).map(|k| loads[k])
-                            && t < p.end
+                    Some((Set::Bulk, i)) if announce => {
+                        let k = loads.partition_point(|l| l.1 <= t);
+                        if let Some((cycle, _, until)) = k.checked_sub(1).map(|k| loads[k])
+                            && t < until
+                            && let Some(last) = seen.get_mut(i)
+                            && *last != cycle + 1
                         {
-                            scan.loads.insert(p.cycle, t);
+                            *last = cycle + 1;
+                            scan.loads.insert(cycle, t);
                         }
                     }
                     _ => {}

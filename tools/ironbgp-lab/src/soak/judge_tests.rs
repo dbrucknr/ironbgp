@@ -57,6 +57,11 @@ impl Drop for Run {
 struct Change {
     /// Milliseconds a change takes: (time asked, whether in a load).
     latency: Option<fn(f64, bool) -> f64>,
+    /// Routes of the table that arrive 4 s into each cycle, 2 s after the
+    /// load phase: from this one on. Those before it arrive in the phase.
+    late_from: Option<usize>,
+    /// The whole table is sent again at that time.
+    again: bool,
     /// Edits sample `i` (at START - 1 + i).
     sample: Option<fn(usize, &mut Value)>,
     /// Whether a probe to this address at this time is delivered.
@@ -157,7 +162,14 @@ fn run(name: &str, c: &Change) -> Run {
             timed.push((asked + took / 1000.0, m));
         }
         let bulk: Vec<Ipv4Addr> = (0..3).map(|i| Ipv4Addr::new(100, 64, 0, i)).collect();
-        timed.push((t + 1.95, build::update(&[], &bulk)));
+        let (early, late) = bulk.split_at(c.late_from.unwrap_or(3));
+        timed.push((t + 1.95, build::update(&[], early)));
+        if !late.is_empty() {
+            timed.push((t + 4.0, build::update(&[], late)));
+        }
+        if c.again {
+            timed.push((t + 4.0, build::update(&[], &bulk)));
+        }
         // Four bursts of two routes, a second apart.
         for b in [12.0, 13.0, 14.0, 15.0] {
             ask(t + b, "bulk", false, 0, 2, 0);
@@ -388,6 +400,33 @@ fn slow_changes_fail_by_where_they_were() {
         ..Change::default()
     };
     fails_only("slow-load", &load, judge::LATENCY);
+}
+
+/// The load lasts until the router has the whole table, not until the
+/// controller has sent it; a table sent twice does not make it longer.
+#[test]
+fn a_load_lasts_until_its_last_route_arrives() {
+    let latency: Option<fn(f64, bool) -> f64> = Some(|asked, _| {
+        if (asked - START) % CYCLE < 3.95 {
+            300.0
+        } else {
+            10.0
+        }
+    });
+    let late = Change {
+        latency,
+        late_from: Some(2),
+        ..Change::default()
+    };
+    let r = run("late-route", &late);
+    let j = judged(&r.dir);
+    assert!(j.passed, "{:#?}", j.failures);
+    let again = Change {
+        latency,
+        again: true,
+        ..Change::default()
+    };
+    fails_only("sent-again", &again, judge::LATENCY);
 }
 
 #[test]
