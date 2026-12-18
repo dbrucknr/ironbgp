@@ -517,19 +517,9 @@ impl<'a> Rig<'a> {
         self.check("daemon-log", "end", pass, detail);
     }
 
-    /// Why each session that ended did.
-    pub fn session_ends(&self) -> Vec<String> {
-        let s = self.receiver.state();
-        let ends = s.sessions.iter().filter_map(|e| match &e.change {
-            SessionChange::Ended(why) => Some(why.clone()),
-            SessionChange::Established => None,
-        });
-        ends.collect()
-    }
-
     /// Every session end is either the scenario's own or a failure.
     fn judge_sessions(&mut self, phase: &str) {
-        let ends = self.session_ends();
+        let ends = self.receiver.state().ends();
         let detail = if ends.is_empty() {
             "held".to_string()
         } else {
