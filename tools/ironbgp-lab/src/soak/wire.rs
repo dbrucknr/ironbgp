@@ -91,6 +91,18 @@ impl Side {
     }
 }
 
+/// What one side left unread: octets after a hole, or part of a message.
+fn unread((src, sp, _, dp): &Conn, side: &Side) -> Option<String> {
+    let what = if !side.ahead.is_empty() {
+        "octets missing from the capture"
+    } else if !side.buf.is_empty() {
+        "a message without its end"
+    } else {
+        return None;
+    };
+    Some(format!("{src}:{sp} to port {dp}: {what}"))
+}
+
 /// What the capture showed of itself.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Stats {
@@ -142,13 +154,8 @@ pub fn read(mut from: impl Read, mut on: impl FnMut(Event)) -> Result<Stats, Str
         }
         packet(t, &pkt, &mut sides, &mut on, &mut stats.problems);
     }
-    for ((src, sp, _, dp), side) in &sides {
-        if !side.ahead.is_empty() {
-            stats.problems.push(format!(
-                "octets of {src}:{sp} to port {dp} missing from the capture"
-            ));
-        }
-    }
+    let left = sides.iter().filter_map(|(conn, side)| unread(conn, side));
+    stats.problems.extend(left);
     Ok(stats)
 }
 
@@ -202,13 +209,12 @@ fn packet(
             }
             let conn = (src, port(0), dst, port(2));
             if flags & 2 != 0 {
-                sides.insert(
-                    conn,
-                    Side {
-                        next: Some(seq.wrapping_add(1)),
-                        ..Side::default()
-                    },
-                );
+                let fresh = Side {
+                    next: Some(seq.wrapping_add(1)),
+                    ..Side::default()
+                };
+                let old = sides.insert(conn, fresh);
+                problems.extend(old.and_then(|side| unread(&conn, &side)));
                 return;
             }
             let data = l4.get(offset..).unwrap_or(&[]);
@@ -440,6 +446,22 @@ mod tests {
         cap.extend(tcp(2.2, 1 + l, 16, &n));
         let (e, s) = events(&cap);
         assert_eq!((e.len(), s.problems.len()), (1, 1), "{e:?}");
+    }
+
+    #[test]
+    fn a_message_without_its_end_is_a_problem() {
+        let m = update(&[], &[a(1)]);
+        let mut cap = header();
+        cap.extend(tcp(1.0, 0, 2, &[]));
+        cap.extend(tcp(2.0, 1, 16, &m[..25]));
+        cap.extend(mark(3.0, 3.0));
+        let (_, s) = events(&cap);
+        assert_eq!(s.problems.len(), 1, "{:?}", s.problems);
+        // Nor does a new connection from the same port hide it.
+        cap.extend(tcp(4.0, 500, 2, &[]));
+        cap.extend(tcp(5.0, 501, 16, &m));
+        let (_, s) = events(&cap);
+        assert_eq!(s.problems.len(), 1, "{:?}", s.problems);
     }
 
     #[test]
