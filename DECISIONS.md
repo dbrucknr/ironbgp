@@ -3337,6 +3337,12 @@ longer refused for not pairing with the connection that is gone.
 - `tests/error_recovery.rs`'s staged-connection test expected the session to dial again
   and the staged connection to be closed; it now expects recovery over the staged
   connection.
+- *2026-12-18 (#643):* a candidate whose connection fails as it is adopted, when our OPEN or
+  KEEPALIVE is written, is a failed connection like any other. The FSM is given the
+  candidate's OPEN, which had already arrived, and then Event 18 (`TcpConnectionFails`) in
+  `OpenConfirm`, so the retry waits for the damped `IdleHoldTimer`. This holds for an OPEN
+  that fails too (RFC 4724 §5's override): §8.2.2 does not order events that are pending
+  together, and the other order would wait in Active for the `ConnectRetryTimer`.
 
 ## ADR-064 — A management batch is applied in bounded holds, in request order, and is not atomic
 
