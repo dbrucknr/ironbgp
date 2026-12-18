@@ -6898,3 +6898,117 @@ as an end of stream, a reset or a failed write, depending on timing.
   of lines. `transport/tests/failed_connection_log.rs` checks each failure's line and that the
   exclusions write none. `ironbgpd/tests/failed_connection_default_log.rs` checks that the
   line is printed with `RUST_LOG` unset.
+
+---
+
+## ADR-096 — Management connections and requests are bounded, each in pools that cannot starve BGP or a withdrawal
+
+**Date:** 2026-12-18
+**Status:** Accepted (issue #624, gate PR-2).
+
+### Context
+
+The management server took any number of connections and worked on any number of requests.
+Each connection is a file descriptor. At the process's limit the BGP listener cannot accept,
+a session cannot dial and the route store cannot be compacted, so a session that resets stays
+down for as long as the flood lasts. Reproduced on the binary with a limit of 220 descriptors:
+260 idle connections to the management port took every one, and a configured peer could not
+connect in 20 s. The metrics port did the same: the exporter's own HTTP listener has no limit
+either, and at the descriptor limit it retries `accept` in a loop without a pause. (The issue
+took it to share the health port's limit of 16.) Requests hold memory: up to 4 MiB each as they
+arrive and, for a batch, about ten times that once decoded (an estimate from the code).
+
+### Decision
+
+1. **Connections are served from a pool of `[daemon.management] max_connections`**, default 64.
+   Past it the **new** connection is closed, so a controller that is connected never loses its
+   connection to make room.
+2. **Connections that are starting have a pool of their own**, 32. Starting means: the TLS
+   handshake is not finished, or the 24 octets every HTTP/2 client sends first (RFC 9113 §3.4)
+   have not arrived. Past it the **oldest** is closed. Each has 10 s. So neither a flood without
+   a certificate nor idle sockets can take a place from `max_connections`, and they cannot keep
+   a client out by sitting in the second pool: the client only has to finish its handshake
+   before 32 more connections arrive.
+3. **A place is owned by what it pays for**: the starting task, or a permit inside the
+   connection's I/O object. Every end of either (close, failure, timeout, cancellation, panic)
+   drops it together with the descriptor.
+4. **An idle connection stays; a vanished one is found by TCP keepalive** (a probe after 60 s,
+   then 6 at 10 s). The client's kernel answers the probes, so a controller that is busy, stopped
+   or slow is never cut off.
+5. **Requests are worked on in lanes**: 4 `OriginateRoutes`, 4 `WithdrawOriginatedRoutes`, 64 of
+   each single change, 16 other changes, 48 reads, 16 `WatchPeers` and reflection, 8
+   `WatchRoutes` (each holds its client's prefixes, so its memory grows with the table,
+   ADR-083). Past a lane's limit a request is refused before its message is read.
+6. **The refusal is `ABORTED`**, and `ABORTED` from this API always means "nothing was applied;
+   send it again". A controller needs no message to tell it from `RESOURCE_EXHAUSTED`, the limit
+   on originated routes (ADR-093), or from `UNAVAILABLE`, which can be a batch stopped part way.
+7. **A withdrawal never waits for an origination's place.** It has its own lanes, and the places
+   of all the other lanes together are at least 32 fewer than the streams one connection may
+   have (200), checked at compile time. So a withdrawal gets through even on a connection whose
+   every other use is at its limit.
+8. **A place lasts as long as the memory.** A change's until it is answered; a read's or a
+   watch's until its response has been read; a batch's until it has been parsed, even if its
+   caller has left, since a blocking task cannot be stopped. A message has 60 s to arrive.
+9. **`/metrics` is served by the same small HTTP server as `/livez`**: 16 connections each, with
+   a deadline of 10 s and 2 s.
+10. **The limits add up to a number the operator can check.** 64 descriptors of the daemon's own,
+    `max_connections` + 33, 34 for the two HTTP ports, 3 for each peer. Below it the daemon warns
+    at startup and starts: refusing would withdraw every route over a risk.
+11. **Every refusal is counted**, and logged at most once in 10 s for each reason. A failed
+    `accept` is retried after 100 ms.
+
+### Sizes
+
+None of them decides correctness: with one place in a pool, what is refused is still refused
+whole and what is accepted still works. 64 connections are a controller, its replacement during
+a hand-over, monitoring and some operators. Four batches keep the state lock busy, since a
+batch is applied one hold at a time whatever their number (ADR-064); more cost memory only.
+Messages in progress are at most 8 × 4 MiB for batches, before they are decoded, and 216 × 4 MiB
+for the rest if a hostile client makes every one the largest size; a real single change is under
+a kilobyte. Not benchmarked.
+
+### Consequences
+
+- A client that sends more than 64 single changes or 4 batches of a kind at once, over all
+  connections, now gets `ABORTED` for the excess, where before they were all worked on.
+- TLS is done by the daemon (`tokio-rustls`, which tonic used underneath) rather than by tonic,
+  because tonic does not say when a handshake ends. The client's names are read once for each
+  connection, not for each request.
+- A client over the cap sees its connection close, like any transport failure, and no status.
+- `/metrics` closes the connection after each scrape and answers only `GET` and `HEAD`.
+- **Not protected:** a controller that must reconnect while `max_connections` are held, by any
+  certificate from `client_ca` or by anyone without TLS; or during a flood of more than 32
+  connections in one handshake's time; the CPU of handshakes; scrapes and probes while their own
+  port is flooded. A vanished client that data was being sent to is found only when the
+  kernel gives up retransmitting, about 15 minutes.
+
+### Options considered
+
+- **One pool.** 64 idle sockets without a certificate would keep every controller out.
+- **Refusing the newest while starting.** The same, for 10 s at a time, for ever.
+- **HTTP/2 keepalive.** The client's own code answers those pings, so a client that is stopped or
+  blocked for longer than the timeout loses its connection, and its batch with it.
+- **`TCP_USER_TIMEOUT`**, to find a vanished client sooner while data is unacknowledged. It also
+  ends a connection whose client is alive and has not read for that long.
+- **Making requests wait for a place.** A waiting message fills its connection's flow-control
+  window, and a withdrawal behind it could not arrive.
+- **`UNAVAILABLE` for a refusal.** It already means an unknown outcome here.
+- **A share of the places for clients with write access.** It would keep a leaking monitor from
+  locking out a controller. Left out until that is seen: raise `max_connections`, or fix the
+  monitor.
+- **A limit for each source address.** Clients behind one address would share it, and a flood from
+  many addresses passes it.
+- **Raising the soft descriptor limit at startup.** The operator's limit is theirs; the warning says
+  what is needed.
+
+### Evidence
+
+`tests/management_flood.rs`, against the binary: the peer, the connected controller and a new one
+during a flood of each port and of all three; without the change three of the four fail. At a limit
+of 40 descriptors the daemon warns at startup, retries `accept` at a pace and recovers.
+`management/tests/limits.rs`, over real sockets: the cap, the oldest displaced (plaintext and TLS),
+places given back after each kind of failed start, a panic, a cut-off call; the withdrawal of
+decision 7; the batch whose caller left. Negative controls: `ConnectionsUnlimited`,
+`NewestDisplaced`, `PlaceLeakedOnFailedStart`, `WithdrawalsShareLanes`.
+Run by hand, two network namespaces joined by a link: with the link down, a connection was gone
+after 122 s; one whose client was stopped (`SIGSTOP`) was still open after 260 s.

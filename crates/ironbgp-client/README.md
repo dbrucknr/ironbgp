@@ -516,7 +516,9 @@ connection failure (the gRPC channel is lazy).
   response over the client's limit also fails with `OUT_OF_RANGE`, not
   `RESOURCE_EXHAUSTED`: only read-only listings can be that large, so it changes
   nothing. An origination that fails with `RESOURCE_EXHAUSTED` was refused at the daemon's
-  `max_originated_routes_v4`/`_v6`, and none of it was applied. `list_routes(peer)` asks for the whole table in one response, which fails
+  `max_originated_routes_v4`/`_v6`, and none of it was applied. A call that fails with
+  `ABORTED` was refused because too many of its kind were in progress, or because its
+  message stopped arriving: nothing was applied, so send it again after a pause. `list_routes(peer)` asks for the whole table in one response, which fails
   that way for a large table ([#115](https://github.com/dbrucknr/ironbgp/issues/115));
   `list_all_routes` asks for 5000 routes at a time. Each stream event is a separate
   message.

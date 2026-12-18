@@ -985,6 +985,7 @@ grpc_port = 50051
 address        = "192.0.2.10"   # default "127.0.0.1"
 reflection     = false          # default
 allow_insecure = false          # default
+max_connections = 64            # default; see "Limits on connections and requests"
 
 [daemon.management.tls]
 certificate   = "tls/server.pem"      # server certificate, then any intermediates
@@ -1017,8 +1018,57 @@ routing table.
 
 A refused call returns `PERMISSION_DENIED` and is logged at `warn` with the
 method and the certificate's names. A client with no certificate or one from
-another CA fails during the TLS handshake instead; the daemon logs that only at
-debug level (`RUST_LOG=info,tonic=debug`).
+another CA fails during the TLS handshake instead; the daemon counts that in
+`ironbgpd_management_connections_refused_total{reason="start_failed"}` and logs
+it at `warn`, at most every 10 s, with the cause at debug level
+(`RUST_LOG=info,ironbgpd=debug`).
+
+#### Limits on connections and requests
+
+Each connection costs a file descriptor, and BGP, the route store and the log
+need descriptors too. So the daemon bounds what its listeners take
+([ADR-096](../../DECISIONS.md), [#624](https://github.com/dbrucknr/ironbgp/issues/624)):
+
+| What | Limit | Past it |
+|---|---|---|
+| Connections being served | `max_connections`, 64 | The new connection is closed, which its client reports as a transport failure (tonic: `UNKNOWN`); the open ones stay |
+| Connections starting: TLS, and the first octets of HTTP/2 | 32, 10 s each | The **oldest** of them is closed |
+| `OriginateRoutes`; `WithdrawOriginatedRoutes` | 4 each | `ABORTED` |
+| `OriginateRoute`; `WithdrawOriginatedRoute` | 64 each | `ABORTED` |
+| Every other change | 16 | `ABORTED` |
+| Reads | 48, each until its response has been read | `ABORTED` |
+| `WatchRoutes` | 8 streams | `ABORTED` |
+| `WatchPeers`, reflection | 16 streams | `ABORTED` |
+| Connections to the metrics port, and to the health port | 16 each | The new connection is closed |
+
+The request limits are for the whole daemon, not for each client. **`ABORTED`
+means that nothing of the request was applied: send it again after a pause.** It
+is also the answer to a request whose message stops arriving for 60 s.
+
+*What this protects.* BGP sessions, existing and new, during a flood of any of
+these ports, if the process may open enough files (`LimitNOFILE`,
+[the systemd unit](../../docs/src/operator-guide.md#the-systemd-unit)). A controller that is
+connected: its connection is never closed to make room. A controller that has
+to reconnect while others hold connections open without a certificate, or
+without sending anything. Withdrawals, when originations are at their limit.
+
+*What it does not.*
+
+- A controller that has to reconnect while `max_connections` are open. Any
+  certificate from `client_ca` can take those places, listed or not; without
+  TLS, anyone who can reach the port can.
+- A controller that has to reconnect during a *fast* flood: more than 32 new
+  connections in the time its own handshake takes.
+- The CPU that TLS handshakes cost. There is no limit on their rate.
+- A withdrawal, if clients with write access fill the withdrawals' own places.
+- Scrapes and health probes during a flood of *their* ports.
+
+So the firewall rules below still matter.
+
+*Idle and lost connections.* A connection may be idle for as long as it likes.
+The kernel probes one that is quiet, and one whose host has vanished is closed
+after about 2 minutes (about 15 if data was on its way to it). A client that is
+only busy or stopped is not closed, because its kernel answers the probes.
 
 #### Creating certificates
 
@@ -1179,7 +1229,9 @@ There is no separate watch service: the two streams belong to `PeerService` and
 **Message size.** Every RPC takes a request of at most 4 MiB encoded. A larger
 one is refused with `OUT_OF_RANGE` before the method runs, so nothing is
 applied, and is counted in `ironbgpd_grpc_requests_too_large_total{method}`:
-split the batch. The daemon returns `OUT_OF_RANGE` for nothing else. An RPC
+split the batch. The daemon returns `OUT_OF_RANGE` for nothing else. How many
+requests are worked on at once is limited too
+([Limits on connections and requests](#limits-on-connections-and-requests)). An RPC
 that changes state answers in a few bytes whatever the size of the request
 (`OriginateRoute` lists one next hop per peer), so an accepted request is
 always answered within a client's default 4 MiB limit (ADR-061). Listings can

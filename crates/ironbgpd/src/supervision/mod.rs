@@ -14,11 +14,16 @@
 //!
 //! - [`health`] — the model: liveness, readiness and conditions.
 //! - [`fib`] — notices kernel route writes that fail.
-//! - [`http`] — serves the model as `/livez` and `/readyz`.
+//! - [`http`] — serves the model as `/livez` and `/readyz`, and the bounded
+//!   HTTP server it and `/metrics` share.
+//! - [`descriptors`] — whether the process may open enough file descriptors.
+//! - [`log_limit`] — bounds the lines a caller can repeat.
 
+pub(crate) mod descriptors;
 pub(crate) mod fib;
 pub(crate) mod health;
 pub(crate) mod http;
+pub(crate) mod log_limit;
 
 use std::{any::Any, fmt};
 
