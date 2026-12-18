@@ -263,7 +263,7 @@ pub struct Receiver {
     shared: Arc<Shared>,
     reset: mpsc::UnboundedSender<()>,
     thread: Option<std::thread::JoinHandle<()>>,
-    stop: Option<oneshot::Sender<()>>,
+    stop: Mutex<Option<oneshot::Sender<()>>>,
 }
 
 impl Receiver {
@@ -314,7 +314,7 @@ impl Receiver {
             shared,
             reset,
             thread: Some(thread),
-            stop: Some(stop),
+            stop: Mutex::new(Some(stop)),
         })
     }
 
@@ -368,6 +368,12 @@ impl Receiver {
         }
     }
 
+    /// Ends the receiver's thread; before it is dropped, only for a negative
+    /// control.
+    pub fn end(&self) {
+        drop(self.stop.lock().expect("held for this only").take());
+    }
+
     /// Whether the receiver's thread is still running.
     pub fn is_alive(&self) -> bool {
         self.thread.as_ref().is_some_and(|t| !t.is_finished())
@@ -376,7 +382,7 @@ impl Receiver {
 
 impl Drop for Receiver {
     fn drop(&mut self) {
-        drop(self.stop.take());
+        self.end();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }

@@ -25,6 +25,8 @@ mod climb;
 mod controls;
 #[path = "limits/daemon.rs"]
 mod daemon;
+#[path = "limits/exhaust.rs"]
+mod exhaust;
 #[path = "../shared/host.rs"]
 mod host;
 #[path = "limits/ledger.rs"]
@@ -197,10 +199,12 @@ async fn main() -> ExitCode {
     let dir = |name: &str| options.work_dir.join(name);
     let none = Sabotage::default();
     let mut cases: Vec<Case> = Vec::new();
+    let unwritten = std::cell::Cell::new(false);
     let write = |title: &str, columns: &[&'static str], cases: &[Case]| {
         let report = report::render(title, &context, columns, cases);
         if let Err(e) = std::fs::write(dir("results.md"), &report) {
             eprintln!("results.md: {e}");
+            unwritten.set(true);
         }
         report
     };
@@ -229,7 +233,7 @@ async fn main() -> ExitCode {
             report
         }
         What::Exhaust { memory_cap_mib } => {
-            let case = climb::exhaust(&options, &guard, &dir("exhaust"), memory_cap_mib).await;
+            let case = exhaust::run(&options, &guard, &dir("exhaust"), memory_cap_mib, None).await;
             cases.push(case);
             write("No route limit, capped memory", climb::COLUMNS, &cases)
         }
@@ -237,7 +241,7 @@ async fn main() -> ExitCode {
     };
     guard.dut_pid.store(0, Ordering::Relaxed);
     println!("\n{report}");
-    if cases.iter().all(Case::passed) {
+    if cases.iter().all(Case::passed) && !unwritten.get() {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE

@@ -283,7 +283,7 @@ Linux only, no Docker. It writes `target/limits/results.md`.
 | Command | What it does |
 |---|---|
 | `limits climb` | Takes one table size after another (`--steps`, then on by `--beyond` until something gives) through: load, replace, withdraw some, lose the session and reload, run into the route limit, withdraw all. Each step has a daemon of its own. Stops at the first that fails and says which component gave out; late urgent blocks fail a step too, but the climb goes on |
-| `limits exhaust --memory-cap-mib N` | No route limit, and the daemon alone under a memory cap (a systemd user scope, no swap). Reports what happens when it runs out; there is no verdict |
+| `limits exhaust --memory-cap-mib N` | No route limit, and the daemon alone under a memory cap (a systemd user scope, no swap). Reports what happens when it runs out, or that it did not by `--exhaust-max` routes; what ironbgpd does is not judged. Fails if the run shows neither: the host's memory guard or the receiver stopped it, or ironbgpd ended for another reason |
 | `limits controls` | The negative controls, below |
 
 **The receiver** is the harness's own: it holds tens of millions of routes in
@@ -315,7 +315,8 @@ allowed; on one connection, only one is.
 `limits controls` runs the negative controls: a lost route, a stale one, late
 blocks, a limit that does not refuse, a refusal not reported, and an error in
 the daemon's log. A control passes only if the checks named for it fail and no
-other does.
+other does. It also runs `exhaust` to each of its ends, and confirms that a run
+that shows nothing fails and says why.
 
 It can't show: what a router does with the routes; loss or delay on a real
 link, since the session runs over loopback; or, when a step fails with the
