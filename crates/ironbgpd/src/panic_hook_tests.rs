@@ -561,7 +561,15 @@ fn a_panic_with_nobody_reading_holds_nothing_up() {
         for n in 0..lines.parse().unwrap() {
             tracing::error!(n, "{}", ".".repeat(1000));
         }
+        // However many panics wait for standard error, no thread is left behind.
+        let threads = || std::fs::read_dir("/proc/self/task").unwrap().count();
+        let before = threads();
         two_lines_on_a_named_thread();
+        if marker.ends_with("false") {
+            two_lines_on_this_thread();
+            two_lines_on_this_thread();
+        }
+        assert_eq!(threads(), before);
         File::create(marker).unwrap();
         // The test reads from here on.
         log_output::exit(0);
@@ -602,4 +610,16 @@ fn a_panic_with_nobody_reading_holds_nothing_up() {
         the_report(&has_it, &here(TWO_LINES));
         assert_eq!(reports(&has_not), [""; 0]);
     }
+}
+
+/// A standard error that takes nothing: past the lines that may wait, a report
+/// is given up, not queued.
+#[test]
+fn reports_waiting_for_standard_error_are_bounded() {
+    let (stderr, waiting) = mpsc::sync_channel(1);
+    to_stderr(&stderr, b"first".to_vec());
+    to_stderr(&stderr, b"second".to_vec());
+    drop(stderr);
+    let lines: Vec<Vec<u8>> = waiting.into_iter().map(|(line, _)| line).collect();
+    assert_eq!(lines, [b"first"]);
 }

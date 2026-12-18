@@ -7103,7 +7103,10 @@ without `tracing`.
 log; on one that holds the queue's lock; before there is a queue; when it is
 full; and when its last write failed. The first two are known from a mark that
 the queue's code sets on its thread, so no time-out decides them. The line is
-written by a thread of its own, and the hook waits for it for at most 1 s.
+written by a thread of its own, and the hook waits for it for at most 1 s. That
+thread is started with the hook, so a process that can start no more threads
+still reports. If nobody reads standard error either, 16 lines wait there and
+later ones are lost, though counted.
 
 **The log-writing thread carries on after a panic.** It counts and reports the
 lines it had not written as lost, pauses 500 ms, and takes the next batch.

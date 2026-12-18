@@ -61,13 +61,21 @@ const WRITTEN_WITHIN: Duration = Duration::from_millis(100);
 /// How long the hook waits for standard error to take a line.
 const STDERR_WITHIN: Duration = Duration::from_secs(1);
 
+/// Lines that may wait for a standard error nobody reads: some 256 KiB.
+const STDERR_WAITING: usize = 16;
+
 static PANICS: AtomicU64 = AtomicU64::new(0);
 
 /// By location. There are only as many as places in the program that panic.
 static REPEATS: Mutex<BTreeMap<String, Repeats>> = Mutex::new(BTreeMap::new());
 
 /// Replaces the process's panic hook.
+///
+/// # Panics
+///
+/// If its thread cannot be started, before anything else has been.
 pub(crate) fn install() {
+    let to_write = stderr_writer().expect("the thread for panic reports starts");
     let prefix = |journal| if journal { "<3>" } else { "" };
     let stdout = prefix(log_output::is_the_journal(std::io::stdout()));
     let stderr = prefix(log_output::is_the_journal(std::io::stderr()));
@@ -81,7 +89,7 @@ pub(crate) fn install() {
         };
         let report = Report::new(info, location, not_logged);
         if !report.log(stdout) {
-            to_stderr(report.plain(stderr));
+            to_stderr(&to_write, report.plain(stderr));
         }
     }));
 }
@@ -268,27 +276,38 @@ impl fmt::Write for Bounded {
     }
 }
 
-/// Writes `line` to standard error, with one write to the descriptor: the lock
-/// in [`std::io::Stderr`] could be this thread's. On a thread of its own,
-/// because nobody may be reading: this one waits [`STDERR_WITHIN`].
-fn to_stderr(line: Vec<u8>) {
+/// A line for standard error, and where to say that it is written.
+type ForStderr = (Vec<u8>, mpsc::Sender<()>);
+
+/// Starts the thread that writes reports to standard error, so that nobody
+/// reading it cannot hold up the thread that panicked. One thread, started
+/// before it is needed: however long standard error is stalled and however
+/// many panics there are, it is one blocked thread and [`STDERR_WAITING`]
+/// lines, and it needs no new thread when the process can have no more.
+///
+/// It writes to the descriptor: the lock in [`std::io::Stderr`] could be held
+/// by the thread that panicked.
+fn stderr_writer() -> std::io::Result<mpsc::SyncSender<ForStderr>> {
     use std::os::fd::AsFd as _;
-    let Ok(stderr) = std::io::stderr().as_fd().try_clone_to_owned() else {
-        return;
-    };
-    let mut stderr = std::fs::File::from(stderr);
-    let (done, written) = mpsc::channel();
-    let unsent = line.clone();
-    let writing = std::thread::Builder::new()
+    let mut stderr = std::fs::File::from(std::io::stderr().as_fd().try_clone_to_owned()?);
+    let (lines, waiting) = mpsc::sync_channel::<ForStderr>(STDERR_WAITING);
+    std::thread::Builder::new()
         .name("panic-report".to_owned())
         .spawn(move || {
-            let _ = stderr.write_all(&line);
-            let _ = done.send(());
-        });
-    if writing.is_ok() {
+            for (line, written) in waiting {
+                let _ = stderr.write_all(&line);
+                let _ = written.send(());
+            }
+        })?;
+    Ok(lines)
+}
+
+/// Writes `line` to standard error, waiting at most [`STDERR_WITHIN`]. With
+/// [`STDERR_WAITING`] lines waiting already it is lost, though counted.
+fn to_stderr(stderr: &mpsc::SyncSender<ForStderr>, line: Vec<u8>) {
+    let (done, written) = mpsc::channel();
+    if stderr.try_send((line, done)).is_ok() {
         let _ = written.recv_timeout(STDERR_WITHIN);
-    } else if let Ok(stderr) = std::io::stderr().as_fd().try_clone_to_owned() {
-        let _ = std::fs::File::from(stderr).write_all(&unsent);
     }
 }
 

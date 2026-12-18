@@ -572,6 +572,31 @@ fn a_panic_of_the_writing_thread_costs_one_batch() {
     assert_eq!(pipe.lines().last().unwrap(), "a report");
 }
 
+/// The output fails, then panics with the report of that loss half written: the
+/// loss is counted and reported once, and the report is written again on a line
+/// of its own.
+#[test]
+fn a_panic_in_the_loss_report_counts_nothing_twice() {
+    let pipe = Pipe::default();
+    pipe.set(|p| {
+        p.errors = vec![ErrorKind::StorageFull];
+        p.at_most = 5;
+        p.panics_on = Some("0 1");
+    });
+    let queue = queue(LIMIT, &pipe);
+    log(&queue, Level::INFO, "gone");
+    assert!(queue.flush(SOON));
+    let after = Usage {
+        waiting: 0,
+        lost: lost(0, 1),
+    };
+    assert_eq!(queue.usage(), after);
+    log(&queue, Level::INFO, "after");
+    assert!(queue.flush(SOON));
+    assert_eq!(pipe.lines(), ["lost ", "lost 0 1", "after"]);
+    assert_eq!(queue.usage(), after);
+}
+
 /// `offer` takes a line as an ERROR is taken, up to all of the queue, and
 /// refuses the next without counting it as lost or waiting.
 #[test]

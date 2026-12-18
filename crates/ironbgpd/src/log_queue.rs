@@ -317,6 +317,7 @@ impl LogQueue {
             batch: Vec::with_capacity(self.limit),
             written: 0,
             dropped: 0,
+            failed: 0,
             unreported: Lost::default(),
         };
         loop {
@@ -338,12 +339,15 @@ impl LogQueue {
             *written += n;
             self.progressed();
         });
+        // All of it is accounted for, should the report panic.
+        w.written = w.batch.len();
+        w.failed = write_failed;
         w.unreported.add(Lost {
             queue_full: std::mem::take(&mut w.dropped),
             write_failed,
         });
         w.out.report(&mut w.unreported, &report);
-        self.finished(w.batch.len(), write_failed);
+        self.finished(w.batch.len(), std::mem::take(&mut w.failed));
     }
 }
 
@@ -352,31 +356,31 @@ impl LogQueue {
 struct Writing<W> {
     out: Output<W>,
     batch: Vec<u8>,
-    /// Bytes of `batch` the output took.
+    /// Bytes of `batch` the output took, or whose loss is in `unreported`.
     written: usize,
     /// Lines dropped after `batch`, not yet in `unreported`.
     dropped: u64,
+    /// Lines of `batch` in `unreported`, not yet in the metric.
+    failed: u64,
     unreported: Lost,
 }
 
 impl<W> Writing<W> {
     /// Counts what a panic left unwritten, to be reported with the next batch.
-    /// Returns how many lines of the batch that is.
+    /// Returns how many lines of the batch are to be added to the metric.
     fn give_up(&mut self) -> u64 {
-        let (written, left) = self.batch.split_at(self.written);
-        self.out.torn |= written.last().is_some_and(|byte| *byte != b'\n');
-        let write_failed = count_lines(left);
+        let write_failed = count_lines(&self.batch[self.written..]);
         self.unreported.add(Lost {
             queue_full: std::mem::take(&mut self.dropped),
             write_failed,
         });
-        write_failed
+        write_failed + std::mem::take(&mut self.failed)
     }
 }
 
 struct Output<W> {
     out: W,
-    /// The last line written was cut short by an error.
+    /// The last line written was cut short, by an error or a panic.
     torn: bool,
 }
 
@@ -394,10 +398,10 @@ impl<W: Write> Output<W> {
         while written < lines.len() {
             let chunk = &lines[written..lines.len().min(written + CHUNK)];
             let Ok(n) = self.write_some(chunk) else {
-                self.torn = written > 0 && lines[written - 1] != b'\n';
                 return count_lines(&lines[written..]);
             };
             written += n;
+            self.torn = lines[written - 1] != b'\n';
             progressed(n);
         }
         0
