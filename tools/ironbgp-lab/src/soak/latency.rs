@@ -142,12 +142,15 @@ fn summary(
 }
 
 /// Which cycle a request belongs to, and what was going on. `loads` gives,
-/// per cycle, when the last route of its load arrived.
+/// per cycle, when the last route of its load arrived, which may be after the
+/// controller had finished sending it.
 #[must_use]
 pub fn place(t: f64, phases: &[Phase], loads: &BTreeMap<usize, f64>) -> Option<(usize, During)> {
     let p = phases.iter().find(|p| p.start <= t && t < p.end)?;
     let during = match p.kind {
-        PhaseKind::Load if loads.get(&p.cycle).is_some_and(|end| t <= *end) => During::Load,
+        PhaseKind::Load | PhaseKind::Steady if loads.get(&p.cycle).is_some_and(|end| t <= *end) => {
+            During::Load
+        }
         PhaseKind::Burst => During::Burst,
         _ => During::Rest,
     };
@@ -316,6 +319,11 @@ mod tests {
         assert_eq!(at(6.0), Some((3, During::Load)));
         assert_eq!(at(8.0), Some((3, During::Rest)));
         assert_eq!(at(10.0), Some((3, During::Rest)));
+        assert_eq!(at(25.0), Some((3, During::Burst)));
+        // The table still arriving after the load phase.
+        let loads = BTreeMap::from([(3, 14.0)]);
+        let at = |t| place(t, &phases, &loads);
+        assert_eq!(at(10.0), Some((3, During::Load)));
         assert_eq!(at(25.0), Some((3, During::Burst)));
         assert_eq!(at(31.0), None);
     }
