@@ -486,7 +486,7 @@ lab-soak *args:
     cargo run -q --release -p ironbgp-lab -- soak --speaker-image "$tag" {{args}}
 
 # The soak's negative controls: a small run that must pass, then one for each
-# fault, which must fail the verdict that watches for it. About an hour.
+# fault, which must fail the verdict that watches for it. About 80 minutes.
 # The latency limits are loose because the runs are small and the machine may
 # be busy: each report says so.
 lab-soak-controls *args:
@@ -495,8 +495,8 @@ lab-soak-controls *args:
     tag="ironbgp-lab:$(git rev-parse --short HEAD)$(git diff --quiet HEAD || echo -dirty)-$(date +%s)"
     docker build --build-arg CARGO_PROFILE=release --target ironbgpd -f tools/ironbgp-e2e/Dockerfile.ironbgpd -t "$tag" .
     cargo run -q --release -p ironbgp-lab -- soak-controls --speaker-image "$tag" \
-        --routes 20000 --duration 150 --steady 14 --burst 5 --quiet 6 --settle 3 \
-        --toggle 3 --pool 1000 --burst-sizes 100,1000,5000 --burst-gap 1 --router-read 5 \
+        --routes 20000 --duration 250 --steady 14 --burst 5 --quiet 6 --settle 3 \
+        --toggle 3 --rate 100 --pool 1000 --burst-sizes 100,1000,5000 --burst-gap 1 --router-read 5 \
         --rest-p99-ms 1000 --load-p99-ms 3000 --latency-samples 20 {{args}}
 
 # Watches a running soak in Grafana (http://127.0.0.1:3000) until Ctrl-C.

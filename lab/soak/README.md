@@ -128,7 +128,9 @@ reached. Router tables that differed are kept (three at most).
 One capture holds the whole session: a single change takes about 250 octets
 of it, and a load of the full table 10 octets a route. `report.md` gives the
 estimate for a run before it starts. The run is refused if twice that is not
-free, and stopped if it uses more.
+free, and stopped if it uses more. With the commands above it is 0.8 GB for
+15 minutes, 2.4 GB for an hour and 12 GB for 24 hours, 7.3 GB of that the
+capture.
 
 ## Proving it can fail
 
