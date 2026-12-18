@@ -78,14 +78,38 @@ pub fn received_command(f: Family) -> String {
     )
 }
 
+/// The least time between two SSH connections' starts. Junos refuses new
+/// ones past a limit per minute (150 by default), and refuses them until the
+/// count falls: a scenario that asks every fraction of a second whether the
+/// session is back would lose the router for the rest of the run.
+const PACE: Duration = Duration::from_millis(500);
+
 /// The router's CLI over SSH, with a key made for the run.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Cli {
-    pub address: String,
-    pub key: PathBuf,
+    address: String,
+    key: PathBuf,
+    /// When the next connection may start.
+    next: tokio::sync::Mutex<tokio::time::Instant>,
 }
 
 impl Cli {
+    #[must_use]
+    pub fn new(address: String, key: PathBuf) -> Self {
+        Self {
+            address,
+            key,
+            next: tokio::sync::Mutex::new(tokio::time::Instant::now()),
+        }
+    }
+
+    /// Waits for this connection's turn, `PACE` after the last one's.
+    async fn turn(&self) {
+        let mut next = self.next.lock().await;
+        tokio::time::sleep_until(*next).await;
+        *next = tokio::time::Instant::now() + PACE;
+    }
+
     /// Makes the run's key at `key` and returns its public half.
     ///
     /// # Errors
@@ -123,6 +147,7 @@ impl Cli {
     pub async fn raw(&self, cmd: &str) -> Result<String, String> {
         let key = self.key.display().to_string();
         let who = format!("lab@{}", self.address);
+        self.turn().await;
         let o = run(
             "ssh",
             &[
@@ -1456,6 +1481,33 @@ mod tests {
         let e = judge_probes(&t, &report([0, 3, 0, 3, 0])).unwrap_err();
         assert!(e.contains("answered none"), "{e}");
         assert!(judge_probes(&t, "").unwrap_err().contains("not probed"));
+    }
+
+    /// Junos refuses SSH connections past 150 in a minute: no minute may
+    /// start more, however fast and from how many places the CLI is asked.
+    #[tokio::test(start_paused = true)]
+    async fn connections_stay_under_junos_rate_limit() {
+        let cli = std::sync::Arc::new(Cli::new(String::new(), PathBuf::new()));
+        let start = tokio::time::Instant::now();
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..4 {
+            let cli = cli.clone();
+            tasks.spawn(async move {
+                let mut at = Vec::new();
+                for _ in 0..100 {
+                    cli.turn().await;
+                    at.push(start.elapsed());
+                }
+                at
+            });
+        }
+        let mut at: Vec<Duration> = tasks.join_all().await.into_iter().flatten().collect();
+        at.sort_unstable();
+        let minute = Duration::from_secs(60);
+        for (i, t) in at.iter().enumerate() {
+            let n = at[i..].iter().take_while(|u| **u < *t + minute).count();
+            assert!(n <= 150, "{n} connections in the minute from {t:?}");
+        }
     }
 
     #[test]

@@ -661,10 +661,7 @@ async fn connect(opts: &Opts, lab: &Lab, dir: &mut RunDir, rec: &mut Recorder) -
 async fn drive_and_judge(opts: &Opts, lab: &Lab, dir: &mut RunDir, rec: &mut Recorder) {
     let junos = match opts.router {
         router::Kind::Vjunos => match lab.mgmt_ipv4("router").await {
-            Ok(address) => Some(junos::Cli {
-                address,
-                key: dir.path("ssh-key"),
-            }),
+            Ok(address) => Some(junos::Cli::new(address, dir.path("ssh-key"))),
             Err(e) => {
                 rec.put(id::SESSION, "", Err(e), vec![]);
                 return;

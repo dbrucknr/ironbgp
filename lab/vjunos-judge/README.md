@@ -218,9 +218,9 @@ The runner makes an SSH key for each run, puts its public half in the copy of
 `vjunos.conf` in the run directory, and deletes the private half with the
 lab. `--session-timeout` defaults to 900 s, for Junos's boot.
 
-Reads several times a second came back empty in an experiment, probably from
-Junos's limit on new SSH connections (`system services ssh rate-limit`). An
-empty reply fails the read.
+Junos refuses new SSH connections past a limit per minute (`system services
+ssh rate-limit`, 150 by default), so the runner starts at most two a second.
+A refused connection fails the read.
 
 `--out` (or `IRONBGP_LAB_OUT`) must be outside the repository. Keep runs
 against vJunos-router there.
