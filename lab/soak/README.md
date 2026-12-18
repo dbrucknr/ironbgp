@@ -145,7 +145,7 @@ but those the fault really breaks. `--fault a,b` picks some.
 | `delay` | one change in ten is late | `soak.latency` |
 | `session-reset` | the router resets the session | `soak.sessions` |
 | `memory-growth` | routes nobody listed are added in every cycle | `soak.memory` |
-| `unknown-warn` | a connection from an address that is no peer | `soak.logs` |
+| `unknown-warn` | a request larger than ironbgpd takes, refused with a warning | `soak.logs` |
 | `log-loss` | the log is not read for a while | `soak.logs` |
 | `stop-capture` | tcpdump ends early | `soak.monitor` |
 | `stop-sampler` | the sampler pauses | `soak.monitor` |

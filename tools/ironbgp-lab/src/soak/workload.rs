@@ -505,11 +505,12 @@ impl Shared {
             Some(Fault::LeakProbe) => self.router.leak().await,
             Some(Fault::SessionReset) => self.router.reset().await,
             Some(Fault::UnknownWarn) => {
-                // From the host, over the management network.
-                let c = tokio::net::TcpStream::connect((self.ip.as_str(), 179)).await;
-                self.pause(1.0).await?;
-                drop(c);
-                Ok(())
+                let mut client = self.client()?;
+                let prefix = "0".repeat(16 << 20);
+                match client.withdraw_originated_routes(vec![prefix]).await {
+                    Err(_) => Ok(()),
+                    Ok(_) => Err("a request of 16 MiB was accepted".into()),
+                }
             }
             Some(Fault::LogLoss) => {
                 let path = self.dir.join("logs/resume");

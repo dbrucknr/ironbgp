@@ -24,7 +24,7 @@ pub enum Fault {
     /// Routes the controller's list does not have, IPv6, more every cycle:
     /// memory that ironbgpd really holds and nobody asked for.
     MemoryGrowth,
-    /// A connection from an address that is no peer, which ironbgpd warns of.
+    /// A request larger than ironbgpd takes, which it refuses with a warning.
     UnknownWarn,
     /// Nothing reads ironbgpd's log for a while, at debug level.
     LogLoss,
