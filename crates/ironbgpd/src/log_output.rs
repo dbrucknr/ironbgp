@@ -18,6 +18,7 @@
 //! ([`crate::log_queue`], ADR-094), so the process must end through [`exit`]
 //! or with [`FlushOnDrop`] dropped for the last of them to come out.
 
+use std::cell::Cell;
 use std::fmt;
 use std::io::IsTerminal as _;
 use std::sync::OnceLock;
@@ -25,7 +26,8 @@ use std::time::Duration;
 
 use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::EnvFilter;
-use tracing_subscriber::fmt::format::{Format, Writer};
+use tracing_subscriber::field::RecordFields;
+use tracing_subscriber::fmt::format::{DefaultFields, Format, Writer};
 use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields};
 use tracing_subscriber::registry::LookupSpan;
 
@@ -52,17 +54,29 @@ pub(crate) fn init_direct(filter: EnvFilter) {
 ///
 /// If the writing thread cannot be started, before anything else has been.
 pub(crate) fn init_queued(filter: EnvFilter) -> FlushOnDrop {
+    match unbuffered_stdout() {
+        Ok(out) => init_queued_to(out, filter),
+        Err(_) => init_queued_to(std::io::stdout(), filter),
+    }
+}
+
+/// [`init_queued`], writing to `out`.
+pub(crate) fn init_queued_to(
+    out: impl std::io::Write + Send + 'static,
+    filter: EnvFilter,
+) -> FlushOnDrop {
     let queue = QUEUE.get_or_init(|| LogQueue::new(log_queue::LIMIT));
-    let out = unbuffered_stdout();
     std::thread::Builder::new()
         .name("log-writer".to_owned())
-        .spawn(move || match out {
-            Ok(out) => queue.write_to(out, log_queue::report_line),
-            Err(_) => queue.write_to(std::io::stdout(), log_queue::report_line),
-        })
+        .spawn(move || queue.write_to(out, log_queue::report_line))
         .expect("the log-writing thread starts");
     init(filter, ToQueue(queue));
     FlushOnDrop
+}
+
+/// The daemon's queue, if it has one yet.
+pub(crate) fn queue() -> Option<&'static LogQueue> {
+    QUEUE.get()
 }
 
 /// Standard output without the buffer of [`std::io::Stdout`], which keeps part
@@ -76,11 +90,12 @@ fn init<W>(filter: EnvFilter, writer: W)
 where
     W: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
 {
-    let journal = stdout_is_the_journal();
+    let journal = is_the_journal(std::io::stdout());
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_ansi(colour(journal))
         .event_format(PriorityPrefix::new(journal))
+        .fmt_fields(Marked(DefaultFields::new()))
         .with_writer(writer)
         .init();
 }
@@ -125,17 +140,16 @@ impl Drop for FlushOnDrop {
     }
 }
 
-/// Whether standard output is the stream `JOURNAL_STREAM` names.
-fn stdout_is_the_journal() -> bool {
-    use std::os::fd::AsFd as _;
+/// Whether `stream` is the one `JOURNAL_STREAM` names.
+pub(crate) fn is_the_journal(stream: impl std::os::fd::AsFd) -> bool {
     use std::os::unix::fs::MetadataExt as _;
     let Some(value) = std::env::var_os("JOURNAL_STREAM") else {
         return false;
     };
-    let Ok(stdout) = std::io::stdout().as_fd().try_clone_to_owned() else {
+    let Ok(stream) = stream.as_fd().try_clone_to_owned() else {
         return false;
     };
-    let Ok(metadata) = std::fs::File::from(stdout).metadata() else {
+    let Ok(metadata) = std::fs::File::from(stream).metadata() else {
         return false;
     };
     names_stream(value.to_str(), metadata.dev(), metadata.ino())
@@ -200,6 +214,35 @@ where
             write!(writer, "<{}>", severity(*event.metadata().level()))?;
         }
         self.inner.format_event(ctx, writer, event)
+    }
+}
+
+thread_local! {
+    /// This thread is formatting the values of a line or a span.
+    static FORMATTING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether this thread is formatting what was logged. Asked by the panic hook:
+/// a value whose `Debug` or `Display` panics does so inside `tracing`, which
+/// may hold a lock (a span's, in `Span::record`) that logging another line
+/// takes again.
+pub(crate) fn formatting_here() -> bool {
+    FORMATTING.get()
+}
+
+/// The default field format, marking the thread while it runs.
+struct Marked(DefaultFields);
+
+impl<'w> FormatFields<'w> for Marked {
+    fn format_fields<R: RecordFields>(&self, writer: Writer<'w>, fields: R) -> fmt::Result {
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                FORMATTING.set(self.0);
+            }
+        }
+        let _restore = Restore(FORMATTING.replace(true));
+        self.0.format_fields(writer, fields)
     }
 }
 

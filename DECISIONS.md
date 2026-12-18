@@ -6946,12 +6946,11 @@ few hundred lines with no new dependency.
   when the logging call returned. With a reader that keeps up the window is the
   time the writing thread takes to wake; after a stall it is the whole queue.
 - The daemon's standard error is still written directly: what a refused start
-  says, and the message of a panic. A panic while standard error is stalled
-  blocks the thread that panicked.
+  says. (A panic's report was too; since ADR-098 it is a line in the log.)
 - A flood faster than the reader (DEBUG per UPDATE to the journal, a WARN per
   route from a failing kernel) now loses lines, where before it slowed the
   daemon down, the event loop included. The metric says so.
-- The default panic output, the order between standard error and the log, and
+- The order between standard error and the log, and
   the line format (priorities, colour) are unchanged; what is printed to
   standard error at a refused start still follows the log's last line.
 
@@ -7188,3 +7187,100 @@ Established, and either would let this peer write more lines by alternating or b
   history, and checks every type code's label through the decoder.
   `transport/tests/malformed_update_log.rs` drives a session on a paused clock: a flood, a
   summary after a burst, 20 reconnects, a mix of errors, and the longest line.
+
+---
+
+## ADR-098 — A panic is logged as one ERROR line; standard error is the fallback
+
+**Date:** 2026-12-18
+**Status:** Accepted (issue #650).
+
+### Context
+
+Rust's default panic hook writes several lines to standard error, with no time,
+no level, and no backtrace unless `RUST_BACKTRACE` is set. Under systemd each
+line becomes its own journal entry. Supervision logs an ERROR for a lost task or
+a panicked handler, with the message but not where it was. And standard error is
+written by the thread that panicked, which blocks if nobody reads it.
+
+### Decision
+
+**A hook that logs one line** (`panic_hook.rs`), installed before the log is
+started: ERROR, target `ironbgpd::panic`, `ironbgpd panicked`, with
+`panic_message`, `thread`, `location` and `backtrace`. The message and the
+backtrace are in their `Debug` form, which has no newline. The line is logged
+with `tracing::error!`, so that it is in the session's span and names the peer.
+
+**Whatever the filter says.** The hook takes the line that the `fmt` layer
+formatted and queues it itself. If the filter let nothing through, it writes the
+same line without `tracing`. One of the two is sent, so the report is there once
+under any `RUST_LOG`.
+
+**While `tracing` is formatting**, a value's `Debug` can panic with a span's lock
+held (`Span::record`), which logging in that span would wait for. The field
+formatter marks its thread, and on a marked thread the hook writes the line
+without `tracing`.
+
+**Standard error where the queue cannot be used**: on the thread that writes the
+log; on one that holds the queue's lock; before there is a queue; when it is
+full; and when its last write failed. The first two are known from a mark that
+the queue's code sets on its thread, so no time-out decides them. The line is
+written by a thread of its own, and the hook waits for it for at most 1 s. That
+thread is started with the hook, so a process that can start no more threads
+still reports. If nobody reads standard error either, 16 lines wait there and
+later ones are lost, though counted.
+
+**The log-writing thread carries on after a panic.** It counts and reports the
+lines it had not written as lost, pauses 500 ms, and takes the next batch.
+Ending the process would end sessions over a log line. Leaving the thread dead
+would end the log until the next start, and make each stop wait the full 2 s.
+Writing from the threads that log would bring back what ADR-094 removed. Until a
+batch has been written again, reports of panics go to standard error.
+
+**At most 16 KiB a line**, newline included: where Docker's log drivers
+(`defaultBufSize` in `daemon/logger/copier.go`) and containerd
+(`max_container_log_line_size`) split one. The journal does at 48 KiB
+(`LineMax=`, journald.conf(5)). The message may take 4 KiB. The backtrace gets
+what is left and is cut after a whole frame, outermost frames first. Both cuts
+are marked `(cut)`. The location is never cut.
+
+**At most ten reports a minute from one place in the code.** A dead session task
+is replaced after a growing delay (ADR-032) and a handler's panic ends the
+process (ADR-087), but nothing bounds a panic in, say, a watch stream that a
+client opens again and again. The rest are counted, and the next report says how
+many (`not_logged`). The bound is for each place, so that one that repeats cannot
+hide another.
+
+**The hook waits up to 100 ms for its line to be written.** A panic while
+unwinding aborts the process, and nothing else writes the log out then.
+
+**`ironbgpd_panics_total`** counts every panic. The heartbeat publishes it, so
+that the hook stays out of the metrics recorder's locks.
+
+**`check` and `sidecar` keep the default hook.** They print their answer on
+standard output and what went wrong on standard error, for the person or script
+that ran them.
+
+### Consequences
+
+- What a panic does to the process is unchanged: what is caught, what is
+  replaced, what exits and with which status. The ERROR lines of supervision
+  stay.
+- The hook runs before the panicking thread lets go of its locks, and naming the
+  functions of a backtrace reads the binary's symbols: some tens of milliseconds
+  in a release build (seen once, not a benchmark). A panic under the state lock
+  holds it for that much longer, and for up to 100 ms more if nobody reads the
+  log. What changes state under it is a required task or a management handler,
+  whose panic ends the process. What only reads (a watch stream) can repeat
+  that, at most ten times a minute for each place.
+- If the log is stalled and the panic ends the process, its report is lost with
+  the rest of the queue after the 2 s of ADR-094. If the log's reader has just
+  gone away and no write has failed yet, the report is lost in that write, and
+  counted in `ironbgpd_log_lines_dropped_total`.
+- The release image has function names and no line numbers: Cargo's release
+  profile strips debug information, not symbols. `location` has the line.
+- Nothing is reported when no hook runs: out of memory (the kernel's SIGKILL, or
+  an allocation that fails, which aborts), a stack overflow, any other signal.
+- A panic that ends the process is seldom scraped: alert on restarts too.
+- Tests: `panic_hook_tests.rs` (child processes), `log_queue_tests.rs`,
+  `daemon/session_task_death_tests.rs` and `daemon/supervision_tests.rs`.
