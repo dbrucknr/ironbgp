@@ -250,28 +250,12 @@ pub struct PeerRoute {
 ///   speaker's global address (`local_ipv6`, 2001:db8:100::2).
 /// - §5.1.5: "A BGP speaker MUST NOT include this attribute \[LOCAL_PREF\] in
 ///   UPDATE messages it sends to external peers".
-/// - §5.1.4: MULTI_EXIT_DISC is not sent. RFC 4271 would allow a locally set
-///   MED to go to an external peer, but ironbgpd strips every MED toward
-///   eBGP peers by design, and issue #530 (open) questions that choice. The
-///   judge holds the daemon to its documented behaviour; `--med-to-ebgp`
-///   (`MED_TO_EBGP`) switches to the RFC-permitted one if #530 changes it.
+/// - §5.1.4: MULTI_EXIT_DISC as asked. The clause bars only one "received from
+///   a neighboring AS" from being "propagated to other neighboring ASes", and
+///   every route here is originated by the speaker (#530).
 /// - RFC 1997 and RFC 8092: communities as asked (as sets).
 #[must_use]
 pub fn peer_route(family: Family, attrs: &Attrs) -> PeerRoute {
-    peer_route_with(
-        family,
-        attrs,
-        MED_TO_EBGP.load(std::sync::atomic::Ordering::Relaxed),
-    )
-}
-
-/// Whether the expected eBGP route carries the requested MED (see
-/// [`peer_route`]). False: ironbgpd's documented behaviour (#530).
-pub static MED_TO_EBGP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// [`peer_route`] with the MED rule given.
-#[must_use]
-pub fn peer_route_with(family: Family, attrs: &Attrs, med_to_ebgp: bool) -> PeerRoute {
     PeerRoute {
         origin: attrs.origin,
         as_path: SPEAKER_AS.to_string(),
@@ -279,7 +263,7 @@ pub fn peer_route_with(family: Family, attrs: &Attrs, med_to_ebgp: bool) -> Peer
             Family::Ipv4 => IpAddr::V4(SPEAKER_V4),
             Family::Ipv6 => IpAddr::V6(SPEAKER_V6),
         },
-        med: if med_to_ebgp { attrs.med } else { None },
+        med: attrs.med,
         local_pref: None,
         communities: attrs.communities.iter().copied().collect(),
         large: attrs.large.iter().copied().collect(),
@@ -547,8 +531,7 @@ mod tests {
         assert_eq!(r.as_path, "64496");
         assert_eq!(r.next_hop, IpAddr::V6(SPEAKER_V6));
         assert_eq!(r.local_pref, None, "RFC 4271 §5.1.5");
-        assert_eq!(r.med, None, "ironbgpd sends no MED to eBGP peers (#530)");
-        assert_eq!(peer_route_with(Family::Ipv6, &asked, true).med, Some(5));
+        assert_eq!(r.med, Some(5), "RFC 4271 §5.1.4: set here, so sent (#530)");
         assert_eq!(r.communities.len(), 2);
         assert_eq!(e.requests[&Family::Ipv4], 2);
     }
