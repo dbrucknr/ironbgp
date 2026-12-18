@@ -629,3 +629,15 @@ fn reports_waiting_for_standard_error_are_bounded() {
     let lines: Vec<Vec<u8>> = waiting.into_iter().map(|(line, _)| line).collect();
     assert_eq!(lines, [b"first"]);
 }
+
+/// A cut falls between characters, at or before the limit; text that just fits
+/// is not cut.
+#[test]
+fn text_is_cut_between_characters() {
+    let cut = |max| bounded(format_args!("a\u{20ac}\u{20ac}"), max, "!");
+    assert_eq!(cut(0), "!");
+    assert_eq!(cut(3), "a!");
+    assert_eq!(cut(4), "a\u{20ac}!");
+    assert_eq!(cut(6), "a\u{20ac}!");
+    assert_eq!(cut(7), "a\u{20ac}\u{20ac}");
+}

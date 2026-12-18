@@ -572,6 +572,30 @@ fn a_panic_of_the_writing_thread_costs_one_batch() {
     assert_eq!(pipe.lines().last().unwrap(), "a report");
 }
 
+/// A line logged while the batch that panics is being written is not part of
+/// it: it still counts as waiting, and a flush waits until it is written.
+#[test]
+fn a_line_that_waits_behind_a_panic_is_still_flushed() {
+    let pipe = Pipe::closed();
+    let queue = queue(LIMIT, &pipe);
+    log(&queue, Level::INFO, "panics");
+    pipe.wait_until_blocked();
+    log(&queue, Level::INFO, "waits");
+    pipe.set(|p| {
+        p.panics_on = Some("panics");
+        p.closed = false;
+    });
+    assert!(queue.flush(SOON));
+    assert_eq!(pipe.lines(), ["lost 0 1", "waits"]);
+    assert_eq!(
+        queue.usage(),
+        Usage {
+            waiting: 0,
+            lost: lost(0, 1)
+        }
+    );
+}
+
 /// The output fails, then panics with the report of that loss half written: the
 /// loss is counted and reported once, and the report is written again on a line
 /// of its own.
