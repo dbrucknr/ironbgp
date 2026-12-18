@@ -87,12 +87,15 @@ impl Bench {
         (ours, peer)
     }
 
-    /// The session's next dial, and when it was made.
+    /// The session's next dial, and when it was made. What the session
+    /// reported before it belongs to an earlier attempt, and is dropped.
     pub(super) async fn dial(&mut self) -> (Dial, Instant) {
         let dial = tokio::time::timeout(DAY, self.dials.recv())
             .await
             .expect("the session never dialled again")
             .expect("session gone");
+        while self.states.try_recv().is_ok() {}
+        while self.validated.try_recv().is_ok() {}
         (dial, Instant::now())
     }
 
