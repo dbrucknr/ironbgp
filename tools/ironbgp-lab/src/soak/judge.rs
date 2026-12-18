@@ -131,6 +131,16 @@ pub struct Judged {
     pub notes: Vec<String>,
 }
 
+/// A check that read no sample found nothing, which is not the same as
+/// finding nothing wrong.
+fn unseen(samples: &[&Sample]) -> Vec<String> {
+    if samples.is_empty() {
+        vec!["no samples".into()]
+    } else {
+        vec![]
+    }
+}
+
 #[derive(Default)]
 struct Out {
     findings: Vec<Finding>,
@@ -720,16 +730,13 @@ pub fn session_problems(s: &Sample) -> Vec<String> {
 }
 
 fn sessions(out: &mut Out, dir: &Path, samples: &[&Sample], scan: &Scan, l: &Limits, end: &End) {
-    let bad: Vec<String> = samples.iter().flat_map(|s| session_problems(s)).collect();
-    let mut bad_first = bad;
-    if samples.is_empty() {
-        bad_first.push("no samples".into());
-    }
+    let mut bad = unseen(samples);
+    bad.extend(samples.iter().flat_map(|s| session_problems(s)));
     out.check(
         SESSIONS,
         "by ironbgpd",
         format!("{} samples", samples.len()),
-        &bad_first,
+        &bad,
     );
 
     if let Some(reads) = out.need(SESSIONS, rec::read::<RouterRead>(dir, rec::ROUTER)) {
@@ -962,7 +969,7 @@ fn resources(
     phases: &[Phase],
     samples: &[&Sample],
 ) {
-    let mut bad = Vec::new();
+    let mut bad = unseen(samples);
     for p in phases.iter().filter(|p| p.kind == PhaseKind::Quiet) {
         match samples.iter().rfind(|s| s.t >= p.start && s.t <= p.end) {
             None => bad.push(format!("no sample in cycle {}'s quiet phase", p.cycle)),
@@ -1016,13 +1023,14 @@ fn resources(
         &bad,
     );
 
-    let bad: Vec<String> = samples
+    let mut bad = unseen(samples);
+    let refused = samples
         .iter()
         .filter_map(|s| s.daemon.get("ironbgpd_originated_routes_refused_total"))
-        .filter(|v| **v > 0.0)
-        .take(1)
-        .map(|v| format!("{v} originations refused at the limit"))
-        .collect();
+        .fold(0.0, |a: f64, b| a.max(*b));
+    if refused > 0.0 {
+        bad.push(format!("{refused} originations refused at the limit"));
+    }
     out.check(RESOURCES, "originations refused", "by counter", &bad);
 }
 
@@ -1070,12 +1078,12 @@ fn log(out: &mut Out, dir: &Path, samples: &[&Sample]) -> Count {
         count.lines.to_string(),
         &bad,
     );
-    let mut bad: Vec<String> = count
+    let mut bad = unseen(samples);
+    let lost = count
         .types
         .iter()
-        .filter(|(k, _)| k.message.contains(LINES_LOST))
-        .map(|(_, v)| v.1.clone())
-        .collect();
+        .filter(|(k, _)| k.message.contains(LINES_LOST));
+    bad.extend(lost.map(|(_, v)| v.1.clone()));
     let dropped = samples
         .iter()
         .filter_map(|s| s.daemon.get("ironbgpd_log_lines_dropped_total"))
@@ -1133,7 +1141,8 @@ fn process(out: &mut Out, dir: &Path, samples: &[&Sample], log: &Count, end: &En
             &bad,
         );
     }
-    let mut bad: Vec<String> = samples.iter().flat_map(|s| process_problems(s)).collect();
+    let mut bad = unseen(samples);
+    bad.extend(samples.iter().flat_map(|s| process_problems(s)));
     bad.extend(log.panics.iter().cloned());
     let counted = samples
         .iter()
@@ -1154,7 +1163,7 @@ fn process(out: &mut Out, dir: &Path, samples: &[&Sample], log: &Count, end: &En
 fn samples_gap(out: &mut Out, l: &Limits, samples: &[&Sample], end: &End) -> f64 {
     let good: Vec<&&Sample> = samples.iter().filter(|s| s.complete()).collect();
     let (gap, at) = longest_gap(good.iter().map(|s| s.t), end.from, end.until);
-    let mut bad = Vec::new();
+    let mut bad = unseen(samples);
     if gap > l.sample_gap {
         let why = samples
             .iter()
@@ -1180,11 +1189,10 @@ fn samples_gap(out: &mut Out, l: &Limits, samples: &[&Sample], end: &End) -> f64
         .windows(2)
         .map(|w| (((w[1].t - w[0].t) - (w[1].mono - w[0].mono)) * 1000.0).abs())
         .fold(0.0, f64::max);
-    let bad = if step > l.clock_step_ms {
-        vec![format!("moved {step:.1} ms between two samples")]
-    } else {
-        vec![]
-    };
+    let mut bad = unseen(samples);
+    if step > l.clock_step_ms {
+        bad.push(format!("moved {step:.1} ms between two samples"));
+    }
     out.check(MONITOR, "clock", format!("at most {step:.2} ms"), &bad);
     step
 }

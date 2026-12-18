@@ -575,6 +575,26 @@ fn a_missing_or_torn_record_never_passes() {
         std::fs::write(&path, &whole[..whole.len() / 2]).unwrap();
         assert!(!judged(&r.dir).passed, "{rel} torn");
     }
+    // With no samples at all, no check that needs them may say it passed.
+    let r = run("no-samples", &Change::default());
+    std::fs::write(r.dir.join(rec::SAMPLES), "").unwrap();
+    let j = judged(&r.dir);
+    for (verdict, what) in [
+        (judge::SESSIONS, "by ironbgpd"),
+        (judge::RESOURCES, "outbound queue"),
+        (judge::RESOURCES, "state directory"),
+        (judge::RESOURCES, "originations refused"),
+        (judge::LOGS, "lost lines"),
+        (judge::PROCESS, "panics and lost tasks"),
+        (judge::MONITOR, "samples"),
+        (judge::MONITOR, "clock"),
+    ] {
+        let f = j
+            .findings
+            .iter()
+            .find(|f| f.verdict == verdict && f.what == what);
+        assert!(f.unwrap().problem.is_some(), "{verdict} {what}");
+    }
     let r = run("no-plan", &Change::default());
     std::fs::remove_file(r.dir.join(rec::PLAN)).unwrap();
     assert!(judge::judge(&r.dir).is_err());
