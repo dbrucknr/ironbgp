@@ -172,6 +172,15 @@ external peer can wait up to 30 seconds (MinRouteAdvertisementInterval, RFC 4271
 Withdrawals are not delayed. ironbgpd also sends no `MULTI_EXIT_DISC` to external peers,
 whatever was set.
 
+**At the limit** (`max_originated_routes_v4`/`_v6`, ADR-093) an origination that would pass it
+is refused whole with `RESOURCE_EXHAUSTED`, and nothing of it is applied; withdrawals are always
+accepted, so withdraw before originating. The limit is compared with what this process has
+originated, which is nothing at a start: the originated-route store is never put back in the
+table, so a limit lowered below the previous table does not stop a start, but the part of a replay
+that passes it is refused. Those blocks are not in place. Don't call `CompleteReplay` while part
+of the set is refused, unless the peers are meant to drop it: End-of-RIB removes what was not
+replayed.
+
 **Also replay what else is not saved**, and check `ListPeers` for dynamic peers you added, since a
 failed write for those is not reported to the caller.
 
