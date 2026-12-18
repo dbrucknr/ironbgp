@@ -7315,7 +7315,10 @@ check, when it starts, that its own limit is below the daemon's.
 3. **It takes no state lock.** The count is kept beside the claims, under the mutex that the
    claims already had, and each step of a request changes both in one go. A reader waits for
    at most one such step: the bookkeeping of at most 64 entries, not their application. So it is
-   answered while batches run, and while anything else holds the state lock.
+   answered while batches run, and while anything else holds the state lock. A request
+   registers without the state lock, so a change may not leave the count to be recorded
+   later on the strength of seeing no request: a withdrawal records it in its own step,
+   always, and so does each step of an origination.
 4. **A refusal carries the same numbers**, and what the request would have added, as the
    message `OriginationLimitExceeded`: gRPC's usual status detail (a `google.rpc.Status` in
    the trailer `grpc-status-details-bin`). It is set for each family whose limit would be
@@ -7361,9 +7364,11 @@ check, when it starts, that its own limit is below the daemon's.
 
 `grpc_originated_limit_tests.rs`: after every request of ADR-093's two property tests, and
 between the holds of a batch, the RPC's answer is the model's; every refusal's detail is too.
-`daemon/originated_limit.rs`: a reader in the middle of a step, and one on another thread while
-routes are replaced and withdrawn, never sees a route twice or not at all. The RPC is answered
-while a test holds the state lock, and with every place for originations taken
-(`management/tests/limits.rs`). `tests/originated_limit.rs`, against the binary: the detail over
-the wire, and another limit and ID after a restart. Negative controls:
-`OriginatedCountAheadOfPlaces`, `OriginatedLimitForgetsWithdrawals`.
+Batches are also cut off, requests register and end just before a change publishes its count,
+and once all have ended the count is that of the RIB. `daemon/originated_limit.rs`: a reader in
+the middle of a step, and one on another thread while routes are replaced and withdrawn, never
+sees a route twice or not at all; a request that registers while a withdrawal is applied leaves
+the count right. The RPC is answered while a test holds the state lock, and with every place for
+originations taken (`management/tests/limits.rs`). `tests/originated_limit.rs`, against the
+binary: the detail over the wire, and another limit and ID after a restart. Negative controls:
+`OriginatedCountLeftToThePublish`, `OriginatedCountAheadOfPlaces`, `OriginatedLimitForgetsWithdrawals`.
