@@ -84,13 +84,17 @@ The configuration is `.cargo/mutants.toml`. It:
 
 - runs the tests with nextest, which does not run doctests: a mutant only a
   doctest catches is reported as missed;
-- excludes `crates/ironbgp-types/src/kani_proofs.rs`, which only Kani compiles
-  (its harnesses have their own `kani::cover!` checks), and the harness and
-  tool crates `ironbgp-e2e`, `ironbgp-stress`, `ironbgp-mrt`,
-  `ironbgp-loadtest` and `ironbgp-fuzz`;
-- excludes, by `exclude_re`, each mutant that is equivalent (it changes no
-  result a caller can see, so no test can catch it). Every entry has a
-  comment saying why.
+- excludes files that no test build compiles: the Kani-only
+  `crates/ironbgp-types/src/kani_proofs.rs` and
+  `crates/ironbgp-session/src/message/update_proofs.rs` (their harnesses have
+  their own `kani::cover!` checks), and `crates/ironbgp-session/src/lab_mutant.rs`
+  (only the `lab-mutants` feature compiles it); and the harness and tool crates
+  `ironbgp-e2e`, `ironbgp-stress`, `ironbgp-mrt`, `ironbgp-loadtest` and
+  `ironbgp-fuzz`;
+- excludes, by `exclude_re`, each single mutant that no test can or should
+  catch: an equivalent one (it changes no result a caller can see), a harmless
+  one (message text, a detail count, a tuning size), or one inside a `#[cfg]`
+  block no test build compiles. Every entry has a comment saying why.
 
 | Command | What it does / when |
 |---|---|
@@ -115,15 +119,55 @@ mutant did not compile) the rest; each mutant's log and diff are under
    design record, not from what the code returns today, and check that it
    kills the mutant. If the test shows the code is wrong, that is a defect:
    open an issue.
-2. **An equivalent mutant.** Add it to `exclude_re` in `.cargo/mutants.toml`
-   with the reason. Match the mutation by name, without its line number, and
-   no wider than that one mutation.
+2. **A mutant no test can or should catch.** Add it to `exclude_re` in
+   `.cargo/mutants.toml`. An entry without a comment giving the reason is not
+   accepted in review. The reason must say why no caller can see the change
+   (equivalent), or why the change does not matter (text, a detail count, a
+   tuning size), or which `#[cfg]` keeps the code out of every test build.
+   "Hard to test" is not a reason: write the test, or open an issue.
+3. **Caught only by another crate's tests.** Leave it in the list; don't
+   exclude it. Run with `--test-package` (above) to confirm.
 
-The first full run on `ironbgp-types` (2026-12-16) left 51 survivors: 33 in
+How to write an `exclude_re` entry. The regex is matched against the
+mutant's name as `--list` prints it, `<file>:<line>:<col>: <mutation>`:
+
+- A whole-function replacement (`replace f -> T with …`), a match guard or a
+  deleted match arm names its own site: match it without the position
+  (`file\.rs:\d+:\d+: replace …`).
+- An operator mutation (`replace < with <= in judge`) names only the operator
+  and the function, and a function can hold many. Pin it to its line and
+  column. When code above it moves, the entry stops matching and the mutant
+  shows up as missed again, which is the safe direction: check that the
+  reason still holds, then update the position.
+- Group mutants in one entry only when they share one reason.
+- Check the edit is exact: `cargo mutants --list` for the crate, with and
+  without `--no-config`, must differ by exactly the mutants you meant
+  (`comm -23` of the two sorted lists). Do this for the whole workspace
+  (`--workspace`) too.
+
+### State per crate
+
+Each row is a full run with the configuration, crate tests only, nextest,
+`--timeout 300`. "Missed" counts the survivors after the exclusions. A
+timeout is a catch: the mutant stops a loop advancing (or stops the test
+suite from finishing after tests have already failed), so the test run
+never ends.
+
+| Crate (scope) | Run | Excluded | Missed | Timeouts | Unexplained survivors |
+|---|---|---|---|---|---|
+| `ironbgp-types` | 2026-12-16 | 35 (33 Kani-only, 2 equivalent) | 0 | 0 | none |
+| `ironbgp-rib` | 2026-12-17 | 29 equivalent or harmless | 15, all caught by `ironbgpd`'s tests | 4 (3 fail crate tests before hanging; 1 a loop that stops advancing) | none |
+| `ironbgp-session` | 2026-12-17 | 111 (74 not compiled by any test build, 37 equivalent or harmless) | 0 | 20 (11 loops a mutant stops advancing; 9 where tests had already failed when the run hit its time limit) | none |
+| `ironbgp-lab` (judge verdict files `checks`, `wire`, `recovery`, `model`, `corrected`, `rib`) | 2026-12-17 | 88 equivalent or harmless | 1: `wire.rs` `tcp_view` `>` to `>=`, a stricter rule left as an owner decision, not a wrong verdict | 3 (loops a mutant stops advancing) | none |
+
+The first full run on `ironbgp-types` left 51 survivors: 33 in
 `kani_proofs.rs`, 2 equivalent, and 16 with no test in the crate, which now
-have tests. Eight of those 16 were caught by other crates' tests; the other
-eight survived the whole workspace's tests too. With the configuration the
-crate leaves none.
+have tests. The runs on `ironbgp-rib`, `ironbgp-session` and the judge
+added tests for every survivor that was a gap in what the code decides
+([#617](https://github.com/dbrucknr/ironbgp/issues/617) has the counts). The
+verification run of `ironbgp-session` found one more: AS 0 twice in one
+`AS_PATH` segment cancelled out under an `|` to `^` mutation, which the
+property test reached only by chance. It now has tests (RFC 7607 §2).
 
 ### Hand-made controls
 

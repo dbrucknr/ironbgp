@@ -824,3 +824,39 @@ async fn a_gtsm_peer_completes_its_handshake_with_the_listener() {
         .unwrap();
     assert_eq!(inbound.peer(), connected.local_addr().unwrap());
 }
+
+/// Draining the socket being replaced (`take_queued`): its queue is discarded
+/// once the drain ends, so a transient accept error must not end it. accept(2)
+/// reports `ECONNABORTED` for a queued connection that was reset and `EINTR`
+/// for a signal; neither empties the queue. An empty queue (`EAGAIN`) ends the
+/// drain, and a hard error ends it with a warning.
+#[test]
+fn a_transient_accept_error_does_not_end_the_drain_of_a_replaced_socket() {
+    use io::ErrorKind::{ConnectionAborted, Interrupted, InvalidInput, Other, WouldBlock};
+    assert_eq!(QueuedAccept::after_error(WouldBlock), QueuedAccept::Drained);
+    for kind in [ConnectionAborted, Interrupted] {
+        assert_eq!(
+            QueuedAccept::after_error(kind),
+            QueuedAccept::Retry,
+            "{kind:?}"
+        );
+    }
+    // EINVAL: the socket is not listening.
+    for kind in [InvalidInput, Other] {
+        assert_eq!(
+            QueuedAccept::after_error(kind),
+            QueuedAccept::Failed,
+            "{kind:?}"
+        );
+    }
+}
+
+/// `MAX_QUEUED` is the most connections a queue can hold, so a drain of that
+/// many empties it before the socket is replaced. Linux refuses a new
+/// connection only once the queue holds *more* than the backlog
+/// (`sk_acceptq_is_full`: `sk_ack_backlog > sk_max_ack_backlog`), so a full
+/// queue holds the backlog plus one.
+#[test]
+fn a_drain_takes_as_many_connections_as_a_full_queue_holds() {
+    assert_eq!(MAX_QUEUED, usize::try_from(LISTEN_BACKLOG).unwrap() + 1);
+}
