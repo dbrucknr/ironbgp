@@ -142,7 +142,7 @@ fn capability_value_must_fit_one_octet() {
 
 #[test]
 fn a_decode_only_message_is_refused() {
-    let msg = BgpMessage::MalformedUpdate(MalformedUpdate {
+    let msg = BgpMessage::from(MalformedUpdate {
         update: UpdateMessage {
             withdrawn: vec![],
             attributes: vec![],
@@ -151,6 +151,7 @@ fn a_decode_only_message_is_refused() {
         errors: vec![],
         treat_as_withdraw: true,
         session_reset: false,
+        wire: vec![],
     });
     assert_eq!(encode(&msg, Standard), Err(EncodeError::NotSendable));
 }

@@ -105,6 +105,7 @@ The ones to graph first:
 | `ironbgpd_health_degraded` | `reason` | 1 while that optional impairment holds |
 | `ironbgpd_bgp_session_up` | `peer` | 1 while Established |
 | `ironbgpd_bgp_sessions_terminated_total` | `peer`, `reason` | why sessions ended: `unclean`, `notification` (the peer sent one), `notification_sent`, `operator_stop`, `send_hold_timer_expired` |
+| `ironbgp_session_malformed_attributes_total` | `peer`, `type_code`, `action` | malformed path attributes the decoder found in the peer's UPDATEs (RFC 7606), every one, also those [not logged](logging.md#malformed-updates). `type_code` is the attribute's number, or `other` for one the daemon does not know; `action` is `treat_as_withdraw`, `attribute_discard` or `session_reset`. No series until one is found |
 | `ironbgpd_bgp_adj_rib_in_prefixes` / `_adj_rib_out_prefixes` | `peer` | routes received from / sent to each peer |
 | `ironbgpd_bgp_loc_rib_prefixes`, `ironbgpd_bgp_originated_routes` | `afi` | best routes; routes this daemon originates |
 | `ironbgpd_originated_route_limit` | `afi` | `max_originated_routes_v4`/`_v6`; no series for a family without a limit |
@@ -160,6 +161,12 @@ ironbgpd_bgp_session_up == 0
 
 # Sessions flapping
 increase(ironbgpd_bgp_sessions_terminated_total[15m]) > 3
+
+# A peer sends malformed attributes: its routes may be withdrawn. The second
+# half catches the first ones, which create the series (increase() sees no rise)
+increase(ironbgp_session_malformed_attributes_total[15m]) > 0
+  or (ironbgp_session_malformed_attributes_total
+        unless ironbgp_session_malformed_attributes_total offset 15m)
 
 # The kernel is frozen: changes cannot be recorded (treat as a forwarding fault)
 ironbgpd_bgp_fib_journal_failing == 1

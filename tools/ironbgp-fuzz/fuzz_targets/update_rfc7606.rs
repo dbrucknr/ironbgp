@@ -623,7 +623,7 @@ fn check(body: &[u8], width: AsnWidth, peer: PeerType) {
                 });
         let raw_mp_reach = e.framed.contains(&MP_REACH);
         let other_than_unreach = e.framed.iter().any(|&t| t != MP_UNREACH);
-        let recovery = UpdateRecovery::classify(m.clone());
+        let recovery = UpdateRecovery::classify((*m).clone());
         if m.session_reset {
             assert!(recovery.is_session_reset(), "§3(h): reset lost; {}", ctx());
         } else if errors_only_discard {

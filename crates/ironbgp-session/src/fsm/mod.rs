@@ -726,7 +726,7 @@ impl Fsm {
         // "unexpected message type".
         let input = match input {
             FsmInput::MessageReceived(BgpMessage::MalformedUpdate(m)) => {
-                FsmInput::MalformedUpdate(UpdateRecovery::classify(m))
+                FsmInput::MalformedUpdate(UpdateRecovery::classify(*m))
             }
             other => other,
         };
