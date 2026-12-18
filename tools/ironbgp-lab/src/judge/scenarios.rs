@@ -465,6 +465,15 @@ impl Ctx<'_> {
 
     /// The hold time the session negotiated, from the router.
     async fn hold_time(&self) -> Result<f64, String> {
+        if self.router.kind == super::router::Kind::Vjunos {
+            return self
+                .router
+                .junos_neighbor()
+                .await?
+                .and_then(|n| n.hold)
+                .filter(|h| *h > 0.0)
+                .ok_or_else(|| "no hold time in show bgp neighbor".to_owned());
+        }
         if self.router.kind == super::router::Kind::Xrd {
             let out = docker_exec(
                 &self.router.container,
@@ -1378,8 +1387,12 @@ async fn silence_speaker(lab: &Lab, router: super::router::Kind, on: bool) -> Re
              tc filter add dev eth0 parent 1: protocol ip prio 2 u32 match ip sport 179 0xffff action drop"
         }
         (super::router::Kind::Xrd, false) => "tc qdisc del dev eth0 root",
-        (super::router::Kind::Frr, true) => "tc qdisc add dev eth1 root netem loss 100%",
-        (super::router::Kind::Frr, false) => "tc qdisc del dev eth1 root",
+        (super::router::Kind::Frr | super::router::Kind::Vjunos, true) => {
+            "tc qdisc add dev eth1 root netem loss 100%"
+        }
+        (super::router::Kind::Frr | super::router::Kind::Vjunos, false) => {
+            "tc qdisc del dev eth1 root"
+        }
     };
     docker_exec(
         &lab.container("netns"),

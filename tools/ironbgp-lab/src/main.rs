@@ -137,20 +137,24 @@ struct JudgeArgs {
     /// The ironbgpd image to test, uniquely tagged (see the Justfile).
     #[arg(long, env = "IRONBGP_LAB_SPEAKER_IMAGE")]
     speaker_image: String,
-    /// The receiving router: `frr` (lab/frr-judge) or `xrd` (lab/xrd-judge,
-    /// which needs --router-image).
+    /// The receiving router: `frr` (lab/frr-judge), `xrd`
+    /// (lab/xrd-judge) or `vjunos` (lab/vjunos-judge); the last two need
+    /// --router-image.
     #[arg(long, value_enum, default_value = "frr")]
     router: ironbgp_lab::judge::router::Kind,
     /// The router's image. `XRd`: the tag of the image you loaded; it is
     /// Cisco's and never pushed or committed (lab/xrd-judge/README.md).
+    /// vJunos: the tag of the image you built, Juniper's, likewise
+    /// (lab/vjunos-judge/README.md).
     #[arg(long, env = "IRONBGP_LAB_ROUTER_IMAGE")]
     router_image: Option<String>,
     /// `XRd`: prefixes per family checked one by one in `show bgp`, `show
-    /// route` and `show cef`.
+    /// route` and `show cef`. vJunos: addresses per family probed through
+    /// the router with a block, and as many without.
     #[arg(long, default_value_t = 20)]
     samples: usize,
-    /// Directory holding topology.clab.yml; defaults to lab/frr-judge or
-    /// lab/xrd-judge, after --router.
+    /// Directory holding topology.clab.yml; defaults to the lab of
+    /// --router.
     #[arg(long)]
     lab_dir: Option<PathBuf>,
     /// Where run directories are created; must be outside the repository.
@@ -169,8 +173,8 @@ struct JudgeArgs {
     /// alone.
     #[arg(long, default_value_t = 10.0)]
     withdraw_limit: f64,
-    /// Seconds to wait for the session to be Established; `XRd`'s boot is in
-    /// it, so its default is 900.
+    /// Seconds to wait for the session to be Established; `XRd`'s and vJunos's
+    /// boot is in it, so their default is 900.
     #[arg(long)]
     session_timeout: Option<f64>,
     /// IPv4 routes in the load scenarios (load, flap, restart, reconnect,
@@ -213,6 +217,7 @@ fn judge_opts(
         repo.join(match a.router {
             Kind::Frr => "lab/frr-judge",
             Kind::Xrd => "lab/xrd-judge",
+            Kind::Vjunos => "lab/vjunos-judge",
         })
     });
     if a.router == Kind::Xrd && a.router_image.is_none() {
@@ -221,6 +226,20 @@ fn judge_opts(
                     (lab/xrd-judge/README.md)"
                 .into(),
         );
+    }
+    if a.router == Kind::Vjunos && a.router_image.is_none() {
+        return Err(
+            "--router vjunos needs --router-image: the vJunos-router image you built \
+                    (lab/vjunos-judge/README.md)"
+                .into(),
+        );
+    }
+    if matches!(
+        mutant,
+        Some(ironbgp_lab::judge::driver::Mutant::ShortRead(_))
+    ) && a.router != Kind::Vjunos
+    {
+        return Err("short-read: only with --router vjunos".into());
     }
     let lab_dir = std::path::absolute(&lab_dir).map_err(|e| e.to_string())?;
     Ok(ironbgp_lab::judge::run::Opts {
@@ -240,7 +259,7 @@ fn judge_opts(
         withdraw_limit: a.withdraw_limit,
         session_timeout: a.session_timeout.unwrap_or(match a.router {
             Kind::Frr => 120.0,
-            Kind::Xrd => 900.0,
+            Kind::Xrd | Kind::Vjunos => 900.0,
         }),
         routes: a.routes,
         routes_v6: a.routes_v6,
@@ -412,8 +431,8 @@ async fn judge_controls(a: &JudgeArgs, mutant_image: &str, scenario: &str) -> Ex
                     &[],
                 ),
             ];
-            if a.router == ironbgp_lab::judge::router::Kind::Frr {
-                // `judge.gr.retained` reads FRR's table during the outage.
+            if a.router != ironbgp_lab::judge::router::Kind::Xrd {
+                // `judge.gr.retained` reads the table during the outage.
                 cases.push((
                     "gr-withdraw-stop",
                     Some(Mutant::GrWithdrawStop(1)),
@@ -421,9 +440,9 @@ async fn judge_controls(a: &JudgeArgs, mutant_image: &str, scenario: &str) -> Ex
                     &[],
                 ));
             }
-        } else if a.router == ironbgp_lab::judge::router::Kind::Frr {
-            // The partition cases cut a veth link, which only the FRR lab
-            // has. The short cut's own run must pass; a cut that never
+        } else if a.router != ironbgp_lab::judge::router::Kind::Xrd {
+            // The partition cases cut a veth link, which the XRd lab does
+            // not have. The short cut's own run must pass; a cut that never
             // happened must fail `judge.partition`; one longer than the hold
             // time must fail `judge.sessions`, which is what shows the short
             // one kept its session.
@@ -446,6 +465,15 @@ async fn judge_controls(a: &JudgeArgs, mutant_image: &str, scenario: &str) -> Ex
                     Scenario::PartitionShort,
                     &[],
                 ),
+            ]);
+        }
+        if a.router == ironbgp_lab::judge::router::Kind::Vjunos && !a.graceful_restart {
+            // The reader's own controls: routes left at the router, a reply
+            // cut short, and one that is well formed and a route short.
+            cases.extend([
+                ("keep", Some(Mutant::Keep(2)), s, &[][..]),
+                ("short-read-cut", Some(Mutant::ShortRead(1)), s, &[]),
+                ("short-read-route", Some(Mutant::ShortRead(2)), s, &[]),
             ]);
         }
         let mut table = Vec::new();

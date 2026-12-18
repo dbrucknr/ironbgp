@@ -10,6 +10,7 @@ use serde_json::json;
 use super::bmp;
 use super::checks::{self, Inputs};
 use super::driver::{Driver, Mutant};
+use super::junos;
 use super::model::{Expected, Family, Net, refused};
 use super::router::{self, BmpListener, Router};
 use super::scenarios::{Ctx, Scenario};
@@ -30,11 +31,15 @@ pub struct Opts {
     pub lab_dir: PathBuf,
     pub out: PathBuf,
     pub speaker_image: String,
-    /// The receiving router: FRR (`lab/frr-judge`) or XRd (`lab/xrd-judge`).
+    /// The receiving router: FRR (`lab/frr-judge`), `XRd`
+    /// (`lab/xrd-judge`) or vJunos-router (`lab/vjunos-judge`).
     pub router: router::Kind,
-    /// The router's image, when the topology does not pin one (XRd).
+    /// The router's image, when the topology does not pin one (`XRd`,
+    /// vJunos).
     pub router_image: Option<String>,
-    /// XRd: prefixes per family checked one by one in BGP, RIB and CEF.
+    /// `XRd`: prefixes per family checked one by one in BGP, RIB and CEF.
+    /// vJunos: addresses per family probed through the router, with and
+    /// without a block.
     pub samples: usize,
     pub scenario: Scenario,
     pub mutant: Option<Mutant>,
@@ -142,10 +147,24 @@ pub fn gr_router_config(conf: &str) -> Result<String, String> {
     ))
 }
 
+/// vJunos's configuration with the run's public key in it.
+///
+/// # Errors
+///
+/// When the configuration does not have the placeholder exactly once as a
+/// quoted value.
+pub fn junos_router_config(conf: &str, public_key: &str) -> Result<String, String> {
+    let at = format!("\"{}\"", junos::KEY_PLACEHOLDER);
+    if conf.matches(&at).count() != 1 {
+        return Err(format!("the router's configuration has no one {at}"));
+    }
+    Ok(conf.replace(&at, &format!("\"{public_key}\"")))
+}
+
 /// The router's configuration with the speaker's neighbour passive: the
 /// router never dials it, so in `corrected-peer` only the speaker's own
 /// retry can bring the session back (FRR: `neighbor <speaker> passive`; XR:
-/// `session-open-mode passive-only`).
+/// `session-open-mode passive-only`; Junos: `passive`).
 ///
 /// # Errors
 ///
@@ -157,6 +176,7 @@ pub fn passive_router_config(conf: &str, kind: router::Kind) -> Result<String, S
             " neighbor 198.51.100.2 passive\n",
         ),
         router::Kind::Xrd => ("  remote-as 64496\n", "  session-open-mode passive-only\n"),
+        router::Kind::Vjunos => ("            peer-as 64496;\n", "            passive;\n"),
     };
     let at = conf
         .find(anchor)
@@ -290,6 +310,9 @@ pub async fn one(opts: &Opts, tag: &str) -> Result<(Report, PathBuf), String> {
     // that outlives its container (`host-loss`).
     let state = dir.path("speaker-state");
     std::fs::create_dir_all(&state).map_err(|e| format!("{}: {e}", state.display()))?;
+    // vJunos: the key its CLI is reached with, made for this run and
+    // removed with the lab.
+    let ssh_key = dir.path("ssh-key");
     let mut env = vec![
         (
             "IRONBGP_LAB_SPEAKER_STATE".to_owned(),
@@ -336,14 +359,23 @@ pub async fn one(opts: &Opts, tag: &str) -> Result<(Report, PathBuf), String> {
             sp.display().to_string(),
         ));
     }
-    if opts.graceful_restart || opts.scenario == Scenario::CorrectedPeer {
+    if opts.router == router::Kind::Vjunos
+        || opts.graceful_restart
+        || opts.scenario == Scenario::CorrectedPeer
+    {
         let router_file = match opts.router {
             router::Kind::Frr => "router/frr.conf",
             router::Kind::Xrd => "router/xrd.cfg",
+            router::Kind::Vjunos => "router/vjunos.conf",
         };
         let mut router = read(opts.lab_dir.join(router_file))?;
-        if opts.graceful_restart {
+        // Junos helps a restarting peer by default, and that default is
+        // what its lab judges (lab/vjunos-judge/README.md).
+        if opts.graceful_restart && opts.router != router::Kind::Vjunos {
             router = gr_router_config(&router)?;
+        }
+        if opts.router == router::Kind::Vjunos {
+            router = junos_router_config(&router, &junos::Cli::make_key(&ssh_key).await?)?;
         }
         if opts.scenario == Scenario::CorrectedPeer {
             router = passive_router_config(&router, opts.router)?;
@@ -421,9 +453,12 @@ pub async fn one(opts: &Opts, tag: &str) -> Result<(Report, PathBuf), String> {
         rec.verdict.declare(super::corrected::REFUSED);
         rec.verdict.declare(super::corrected::RECOVERED);
     }
-    if opts.router == router::Kind::Xrd {
-        for f in Family::ALL {
+    for f in Family::ALL {
+        if opts.router != router::Kind::Frr {
             rec.verdict.declare(&installed_id(f));
+        }
+        if opts.router == router::Kind::Vjunos {
+            rec.verdict.declare(&forwarding_id(f));
         }
     }
     rec.verdict.declare(id::COLLECTION);
@@ -456,7 +491,11 @@ pub async fn one(opts: &Opts, tag: &str) -> Result<(Report, PathBuf), String> {
         );
     }
     // Logs of every node, whatever happened.
-    for node in ["netns", "speaker", "router", "capture"] {
+    let nodes: &[&str] = match opts.router {
+        router::Kind::Vjunos => &["netns", "speaker", "router", "capture", "source", "sink"],
+        _ => &["netns", "speaker", "router", "capture"],
+    };
+    for node in nodes {
         if let Ok(o) = run(
             "docker",
             &["logs", "-t", &lab.container(node)],
@@ -471,6 +510,7 @@ pub async fn one(opts: &Opts, tag: &str) -> Result<(Report, PathBuf), String> {
         }
     }
     let destroyed = lab.destroy().await;
+    let _ = std::fs::remove_file(&ssh_key);
     // The speaker wrote its state directory as root: give it to the user
     // who ran the lab, so that the run directory can be removed.
     let owned = own_state(&dir.root).await;
@@ -552,6 +592,37 @@ pub fn installed_id(f: Family) -> String {
     format!("judge.installed.{}", f.name())
 }
 
+/// The verdict id of the probes through vJunos-router for `f`.
+#[must_use]
+pub fn forwarding_id(f: Family) -> String {
+    format!("judge.forwarding.{}", f.name())
+}
+
+/// Probes through vJunos-router, from the source to the sink: each address
+/// under a block must go unanswered, every other one must answer
+/// (`junos::targets`).
+async fn forwarding(
+    lab: &Lab,
+    dir: &mut RunDir,
+    f: Family,
+    targets: &[junos::Target],
+) -> Result<String, String> {
+    let addrs: Vec<String> = targets.iter().map(|t| t.addr.to_string()).collect();
+    let source = lab.container("source");
+    let mut args = vec![
+        "exec", &source, "fping", "-q", "-c", "3", "-p", "500", "-t", "1000",
+    ];
+    args.extend(addrs.iter().map(String::as_str));
+    // fping exits 1 when an address does not answer, which a block wants.
+    let o = run("docker", &args, Duration::from_secs(120)).await?;
+    dir.write(&format!("router/forwarding-{}.txt", f.name()), &o.stderr);
+    dir.write_json(
+        &format!("router/forwarding-{}-targets.json", f.name()),
+        &targets,
+    );
+    junos::judge_probes(targets, &o.stderr)
+}
+
 /// The controller's connection to the speaker's API, once it answers with
 /// nothing originated (`api.reachable`).
 async fn connect(opts: &Opts, lab: &Lab, dir: &mut RunDir, rec: &mut Recorder) -> Option<Driver> {
@@ -588,8 +659,21 @@ async fn connect(opts: &Opts, lab: &Lab, dir: &mut RunDir, rec: &mut Recorder) -
 
 #[allow(clippy::too_many_lines)]
 async fn drive_and_judge(opts: &Opts, lab: &Lab, dir: &mut RunDir, rec: &mut Recorder) {
+    let junos = match opts.router {
+        router::Kind::Vjunos => match lab.mgmt_ipv4("router").await {
+            Ok(address) => Some(junos::Cli {
+                address,
+                key: dir.path("ssh-key"),
+            }),
+            Err(e) => {
+                rec.put(id::SESSION, "", Err(e), vec![]);
+                return;
+            }
+        },
+        _ => None,
+    };
     let bmp = match opts.router {
-        router::Kind::Frr => None,
+        router::Kind::Frr | router::Kind::Vjunos => None,
         // The management network exists once deployed; XRd's BMP client
         // retries until the listener is there.
         router::Kind::Xrd => match BmpListener::start(&dir.root).await {
@@ -604,6 +688,11 @@ async fn drive_and_judge(opts: &Opts, lab: &Lab, dir: &mut RunDir, rec: &mut Rec
         kind: opts.router,
         container: lab.container("router"),
         bmp,
+        junos,
+        short_read: match opts.mutant {
+            Some(Mutant::ShortRead(how)) => Some(how),
+            _ => None,
+        },
     };
     // With Graceful Restart the daemon holds its sessions for the
     // controller's replay (ADR-019): the controller, which has nothing to
@@ -672,8 +761,11 @@ async fn drive_and_judge(opts: &Opts, lab: &Lab, dir: &mut RunDir, rec: &mut Rec
     // second after Established). A session counts as up once XR reports it
     // Established for STABLE_S, and the sessions the router had by then are
     // the run's starting count for `judge.sessions`, from XR's own record.
+    // vJunos brings the session up before its link's IPv6 address is usable
+    // and hides the IPv6 routes until it is, so it is waited for the same
+    // way (`Router::stable_for`).
     let mut initial_sessions = 1;
-    if opts.router == router::Kind::Xrd {
+    if opts.router != router::Kind::Frr {
         const STABLE_S: u64 = 20;
         loop {
             match router.stable_for(STABLE_S).await {
@@ -781,7 +873,7 @@ async fn drive_and_judge(opts: &Opts, lab: &Lab, dir: &mut RunDir, rec: &mut Rec
             // Counts match; compare the whole table (attributes can lag).
             next_full = now()
                 + match opts.router {
-                    router::Kind::Frr => 5.0,
+                    router::Kind::Frr | router::Kind::Vjunos => 5.0,
                     router::Kind::Xrd => 15.0,
                 };
             // The refused routes too, as the router received them: the
@@ -875,8 +967,8 @@ async fn drive_and_judge(opts: &Opts, lab: &Lab, dir: &mut RunDir, rec: &mut Rec
         Err(e) => rec.put(id::STARTS, "", Err(e), vec![]),
     }
 
-    // XRd: what it installed, against the accepted routes expected.
-    if opts.router == router::Kind::Xrd {
+    // XRd, vJunos: what it installed, against the accepted routes expected.
+    if opts.router != router::Kind::Frr {
         for f in Family::ALL {
             let accepted: std::collections::BTreeSet<Net> = expected
                 .end(f)
@@ -888,6 +980,20 @@ async fn drive_and_judge(opts: &Opts, lab: &Lab, dir: &mut RunDir, rec: &mut Rec
             match r {
                 Ok(note) => rec.put(&installed_id(f), "", Ok(()), vec![ev, note]),
                 Err(e) => rec.put(&installed_id(f), "", Err(e), vec![ev]),
+            }
+            if opts.router == router::Kind::Vjunos {
+                let asked = expected
+                    .changes
+                    .keys()
+                    .filter(|p| p.family() == f)
+                    .copied()
+                    .collect();
+                let targets = junos::targets(f, &accepted, &asked, opts.samples);
+                let ev = format!("router/forwarding-{}*", f.name());
+                match forwarding(lab, dir, f, &targets).await {
+                    Ok(note) => rec.put(&forwarding_id(f), "", Ok(()), vec![ev, note]),
+                    Err(e) => rec.put(&forwarding_id(f), "", Err(e), vec![ev]),
+                }
             }
         }
     }
@@ -1046,6 +1152,7 @@ pub async fn rejudge(run_dir: &Path, work: &Path) -> Result<Rejudged, String> {
     let kind = match o["router"].as_str() {
         Some("Frr") => router::Kind::Frr,
         Some("Xrd") => router::Kind::Xrd,
+        Some("Vjunos") => router::Kind::Vjunos,
         other => return Err(format!("run.json: router {other:?}")),
     };
     let graceful_restart = o["graceful_restart"].as_bool().unwrap_or(false);
@@ -1102,6 +1209,21 @@ pub async fn rejudge(run_dir: &Path, work: &Path) -> Result<Rejudged, String> {
             (ribs, filtered)
         }
         router::Kind::Xrd => router::recorded_xr_tables(&run_dir.join("bmp")).await?,
+        router::Kind::Vjunos => {
+            let mut ribs = BTreeMap::new();
+            let mut filtered = BTreeMap::new();
+            for f in Family::ALL {
+                let afi = f.name();
+                let (rib, refused) = junos::tables(
+                    f,
+                    &read(&format!("router/final-rib-{afi}.json"))?,
+                    &read(&format!("router/final-received-{afi}.json"))?,
+                )?;
+                ribs.insert(f, rib);
+                filtered.insert(f, refused);
+            }
+            (ribs, filtered)
+        }
     };
     let recorded: Vec<serde_json::Value> =
         serde_json::from_str(&read("judge.json")?).map_err(|e| format!("judge.json: {e}"))?;
@@ -1111,7 +1233,7 @@ pub async fn rejudge(run_dir: &Path, work: &Path) -> Result<Rejudged, String> {
         .and_then(|c| c["detail"]["expected"].as_u64())
         .and_then(|n| usize::try_from(n).ok())
         .ok_or("judge.json: no judge.sessions expected count")?;
-    let opts_gr = graceful_restart && kind == router::Kind::Frr;
+    let opts_gr = graceful_restart && kind != router::Kind::Xrd;
     if opts_gr
         && matches!(
             reset_of(scenario),
@@ -1119,7 +1241,7 @@ pub async fn rejudge(run_dir: &Path, work: &Path) -> Result<Rejudged, String> {
         )
     {
         notes.push(
-            "FRR's reads during the outage are not recorded: judge.gr.retained.* judges none"
+            "the router's reads during the outage are not recorded: judge.gr.retained.* judges none"
                 .into(),
         );
     }
@@ -1205,12 +1327,12 @@ fn reset_of(s: Scenario) -> checks::Reset {
 }
 
 /// Whether the run reads the router's table while the session is down
-/// (FRR, with Graceful Restart, in a scenario that has an outage):
+/// (FRR and vJunos, with Graceful Restart, in a scenario that has an outage):
 /// `judge.gr.retained.*`. `XRd`'s table is its BMP stream, read at the end.
 #[must_use]
 pub fn reads_outage(opts: &Opts) -> bool {
     opts.graceful_restart
-        && opts.router == router::Kind::Frr
+        && opts.router != router::Kind::Xrd
         && matches!(
             reset_of(opts.scenario),
             checks::Reset::SpeakerRestart | checks::Reset::HoldExpiry
@@ -1753,8 +1875,8 @@ fn unhex(hex: &str) -> Result<Vec<u8>, String> {
         .collect()
 }
 
-/// A negative control's outcome: `must_fail` failed, and everything that
-/// failed is a judge verdict. A control whose harness or observer failed
+/// A negative control's outcome: `must_fail` failed, and everything else
+/// that failed is a judge verdict. A control whose harness or observer failed
 /// (the router not read, the capture lost) would fail its verdict for that
 /// reason alone, which shows nothing about the defect it injects.
 ///
@@ -1769,7 +1891,7 @@ pub fn control_case(
     use crate::verdict::Failure;
     let other: Vec<&Failure> = failures
         .iter()
-        .filter(|f| !matches!(f, Failure::Failed { id, .. } if id.starts_with("judge.")))
+        .filter(|f| !matches!(f, Failure::Failed { id, .. } if id.starts_with("judge.") || id == must_fail))
         .collect();
     if !other.is_empty() {
         let list: Vec<Failure> = other.into_iter().cloned().collect();
@@ -1815,6 +1937,12 @@ mod tests {
             .is_err()
         );
         assert!(control_case(id, true, &[]).is_err());
+        // A control on the reader itself: its own verdict may be the
+        // harness's, and no other harness failure is excused.
+        let read = "harness.router_read";
+        assert!(control_case(read, false, &[failed(read), failed(id)]).is_ok());
+        assert!(control_case(read, false, &[failed(id)]).is_err());
+        assert!(control_case(read, false, &[failed(read), failed("harness.capture")]).is_err());
         assert!(control_case(id, false, &[failed("judge.rib.attrs.ipv4")]).is_err());
     }
 
@@ -1839,6 +1967,23 @@ mod tests {
         let out = passive_router_config(&xr, Kind::Xrd).unwrap();
         assert!(out.contains("  remote-as 64496\n  session-open-mode passive-only\n"));
         assert!(passive_router_config("router bgp 1\n", Kind::Frr).is_err());
+        let junos = std::fs::read_to_string(root.join("vjunos-judge/router/vjunos.conf")).unwrap();
+        let out = passive_router_config(&junos, Kind::Vjunos).unwrap();
+        assert!(out.contains("            peer-as 64496;\n            passive;\n"));
+    }
+
+    /// The run's key goes where the lab's own configuration wants it, and
+    /// the committed file holds none.
+    #[test]
+    fn the_run_key_goes_into_the_junos_configuration() {
+        use super::junos_router_config;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../lab/vjunos-judge/router/vjunos.conf");
+        let conf = std::fs::read_to_string(path).unwrap();
+        assert!(!conf.contains("AAAA"), "a key is committed");
+        let out = junos_router_config(&conf, "ssh-ed25519 AAAAtest lab").unwrap();
+        assert!(out.contains("ssh-ed25519 \"ssh-ed25519 AAAAtest lab\";"));
+        assert!(junos_router_config(&out, "x").is_err());
     }
 
     /// The pilot's settings land in `[daemon]`, not under `[[peers]]`, and a

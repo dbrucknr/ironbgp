@@ -99,6 +99,15 @@ pub enum Mutant {
     /// none, so nothing dials the corrected router:
     /// `judge.corrected_peer.recovered`.
     StopRestarts(u64),
+    /// Every withdrawal of every Nth prefix (per family) is recorded and
+    /// never sent, so the router ends with routes nobody wants:
+    /// `judge.rib.set.<family>`. `keep:N`.
+    Keep(u64),
+    /// Not the driver's: the final read of vJunos-router's tables comes back
+    /// short (`junos::shorten`): `short-read:1` cut in half, `short-read:2`
+    /// well-formed JSON with a route taken out. The read must not count as
+    /// the router's table: `harness.router_read`.
+    ShortRead(u64),
 }
 
 impl Mutant {
@@ -132,6 +141,8 @@ impl Mutant {
             "host-loss-fresh-state" => Mutant::HostLossFreshState(n),
             "host-loss-noisy" => Mutant::HostLossNoisy(n),
             "stop-restarts" => Mutant::StopRestarts(n),
+            "keep" => Mutant::Keep(n),
+            "short-read" if n <= 2 => Mutant::ShortRead(n),
             _ => return Err(format!("mutant {s:?}: unknown kind")),
         })
     }
@@ -140,7 +151,8 @@ impl Mutant {
     #[must_use]
     pub fn must_fail(self) -> &'static str {
         match self {
-            Mutant::Drop(_) => "judge.rib.set",
+            Mutant::Drop(_) | Mutant::Keep(_) => "judge.rib.set",
+            Mutant::ShortRead(_) => super::run::id::ROUTER_READ,
             Mutant::Community(_) => "judge.rib.attrs",
             Mutant::Delay(_) | Mutant::DropWithdrawals(_) => "judge.latency.wire",
             Mutant::DuplicateUpdates(_) => "judge.churn",
@@ -169,6 +181,7 @@ impl Mutant {
                 | Mutant::HostLossFreshState(_)
                 | Mutant::HostLossNoisy(_)
                 | Mutant::StopRestarts(_)
+                | Mutant::ShortRead(_)
         )
     }
 
@@ -599,6 +612,10 @@ impl Driver {
         match (m, req) {
             (Mutant::Drop(n), Req::Announce(p, _)) if hit(n) => {
                 self.mutated.push(format!("dropped announce {p}"));
+                None
+            }
+            (Mutant::Keep(n), Req::Withdraw(p)) if hit(n) => {
+                self.mutated.push(format!("dropped withdraw {p}"));
                 None
             }
             (Mutant::Community(n), Req::Announce(p, a)) if hit(n) => {
@@ -1134,6 +1151,12 @@ mod tests {
         assert_eq!(Mutant::PartitionNoop(1).must_fail(), "judge.partition");
         assert_eq!(Mutant::PartitionOverrun(1).must_fail(), "judge.sessions");
         assert!(!Mutant::PartitionOverrun(1).per_family());
+        assert_eq!(Mutant::parse("keep:2"), Ok(Mutant::Keep(2)));
+        assert_eq!(Mutant::Keep(2).must_fail(), "judge.rib.set");
+        assert_eq!(Mutant::parse("short-read:2"), Ok(Mutant::ShortRead(2)));
+        assert!(Mutant::parse("short-read:3").is_err());
+        assert_eq!(Mutant::ShortRead(1).must_fail(), "harness.router_read");
+        assert!(!Mutant::ShortRead(1).per_family());
         assert!(Mutant::parse("drop:0").is_err());
         assert!(Mutant::parse("drop").is_err());
         assert!(Mutant::parse("teleport:2").is_err());
