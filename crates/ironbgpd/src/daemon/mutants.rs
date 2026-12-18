@@ -127,6 +127,10 @@ pub(crate) enum Mutant {
     /// step has added them, before their places are given up: a reader in
     /// between counts them twice (#656).
     OriginatedCountAheadOfPlaces,
+    /// A withdrawal with no request in flight leaves the count to be recorded
+    /// when it is published, as at first in #656: a request that registers in
+    /// between leaves the count from before the withdrawal.
+    OriginatedCountLeftToThePublish,
     /// A prefix that is already originated counts as a new route: a
     /// replacement at the limit is refused (#621).
     OriginatedLimitCountsReplacements,

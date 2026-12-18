@@ -37,6 +37,11 @@ use super::batch_tests::{
 };
 use super::*;
 use crate::daemon::mutants::{Mutant, activate};
+use crate::daemon::originated_limit::before_publish;
+
+/// The MED of the routes of a batch that others are interleaved with; no other
+/// request uses it.
+const BATCH_MED: u32 = 1_000_000;
 
 /// One request.
 #[derive(Debug, Clone)]
@@ -60,13 +65,46 @@ struct World {
     model: Model,
     /// What a batch under way has still to originate.
     unapplied: BTreeSet<String>,
+    /// What a batch that was cut off never originated.
+    cut_off: BTreeSet<String>,
     /// Another request originated a prefix of the batch under way: both hold
     /// a place for it, so a request may be refused that would just have
     /// fitted (ADR-093), though never accepted past the limit.
     overlapped: bool,
     /// The MED of the next origination, so that a replacement shows.
     med: u32,
+    racing: Option<Racing>,
     wrong: Vec<String>,
+}
+
+/// Other callers' requests that register and end, without being accepted, just
+/// before a change publishes its count: the one moment at which the state lock
+/// doesn't keep them out and it matters. By turns, one registers at a change
+/// and ends at the next.
+struct Racing {
+    registered: std::rc::Rc<std::cell::RefCell<Option<Claim>>>,
+    _hook: before_publish::Guard,
+}
+
+impl Racing {
+    fn start(limit: &Arc<OriginatedLimit>) -> Self {
+        let registered = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let hook = {
+            let (registered, limit) = (std::rc::Rc::clone(&registered), Arc::clone(limit));
+            let index = originated_store::index(&[StoreKey::v4("10.9.9.0/24".parse().unwrap())]);
+            before_publish::set(move || {
+                let mut registered = registered.borrow_mut();
+                *registered = match registered.take() {
+                    Some(_) => None,
+                    None => Some(limit.claim(Arc::clone(&index))),
+                };
+            })
+        };
+        Self {
+            registered,
+            _hook: hook,
+        }
+    }
 }
 
 /// How many prefixes of family `f` (0 for IPv4, 1 for IPv6) are in `set`.
@@ -96,10 +134,18 @@ impl World {
             _dir: dir,
             model: Model::new(),
             unapplied: BTreeSet::new(),
+            cut_off: BTreeSet::new(),
             overlapped: false,
             med: 0,
+            racing: None,
             wrong: Vec::new(),
         }
+    }
+
+    /// With [`Racing`] requests from now on, if `racing` and there is a limit.
+    fn racing(mut self, racing: bool) -> Self {
+        self.racing = (racing && self.limit.is_set()).then(|| Racing::start(&self.limit));
+        self
     }
 
     fn service(&self, holds: batch::Holds) -> OriginationServiceImpl {
@@ -373,18 +419,42 @@ impl World {
         }
     }
 
-    /// With nothing under way: the store replays to the model, and no request
-    /// has kept a claim.
-    fn finish(mut self) -> Vec<String> {
+    /// With nothing under way: the store replays to the model, no request has
+    /// kept a claim, and the count is that of the routes in the RIB.
+    async fn finish(mut self) -> Vec<String> {
+        if let Some(racing) = self.racing.take() {
+            racing.registered.borrow_mut().take();
+        }
         if let Some((path, _)) = &self.store {
-            let replayed = replayed(path);
-            if replayed != self.model {
+            let mut replayed = replayed(path);
+            let mut model = self.model.clone();
+            // A batch is written before it is applied, so the store may have
+            // what a batch that was cut off did not get to (ADR-088).
+            for p in &self.cut_off {
+                if replayed.get(p) == Some(&BATCH_MED) {
+                    replayed.remove(p);
+                    model.remove(p);
+                }
+            }
+            if replayed != model {
                 self.wrong
-                    .push(format!("the store: {replayed:?}, not {:?}", self.model));
+                    .push(format!("the store: {replayed:?}, not {model:?}"));
             }
         }
         if self.limit.claims_held() != 0 {
             self.wrong.push("a claim outlived its request".to_owned());
+        }
+        let in_rib = {
+            let state = self.state.read().await;
+            [
+                state.rib.originated_routes.len(),
+                state.rib.originated_routes_v6.len(),
+            ]
+        };
+        let usage = self.limit.usage();
+        if usage.map(|u| (u.originated, u.in_flight)) != in_rib.map(|n| (n, 0)) {
+            self.wrong
+                .push(format!("at rest: {usage:?}, with {in_rib:?} in the RIB"));
         }
         self.wrong
     }
@@ -418,12 +488,17 @@ fn batch_of(entries: &[u8], med: u32) -> OriginateRoutesRequest {
 // ── One request at a time ───────────────────────────────────────────────────
 
 /// `ops` one after another. What went wrong.
-async fn sequence(max: [Option<usize>; 2], with_store: bool, ops: &[Op]) -> Vec<String> {
-    let mut world = World::new(max, with_store).await;
+async fn sequence(
+    max: [Option<usize>; 2],
+    with_store: bool,
+    racing: bool,
+    ops: &[Op],
+) -> Vec<String> {
+    let mut world = World::new(max, with_store).await.racing(racing);
     for op in ops {
         world.run(op).await;
     }
-    world.finish()
+    world.finish().await
 }
 
 // ── Requests between the holds of a batch ───────────────────────────────────
@@ -437,12 +512,18 @@ struct Interleaved {
     per_hold: usize,
     /// `between[k]`: the requests made after the batch's `k`th hold.
     between: Vec<Vec<Op>>,
+    /// The batch's caller goes away after this hold, if there are that many.
+    cancelled_after: Option<usize>,
+    /// See [`Racing`].
+    racing: bool,
 }
 
 /// Makes `case.before`, then the batch with `case.between` made between its
 /// holds. What went wrong.
 async fn interleaved(case: &Interleaved) -> Vec<String> {
-    let mut world = World::new(case.max, case.with_store).await;
+    let mut world = World::new(case.max, case.with_store)
+        .await
+        .racing(case.racing);
     for op in &case.before {
         world.run(op).await;
     }
@@ -452,18 +533,17 @@ async fn interleaved(case: &Interleaved) -> Vec<String> {
         between: Some(between),
         ..batch::Holds::default()
     });
-    // No other request uses this MED.
-    let med = 1_000_000;
+    let med = BATCH_MED;
     let refused = !world.passes(&case.batch).is_empty();
     let before = world.file();
     let request = Request::new(batch_of(&case.batch, med));
     // Owns the service, so that the pause channel closes when the call ends.
-    let call = async move {
+    let (call, cancel) = futures::future::abortable(async move {
         service
             .originate_routes(request)
             .await
             .map(|r| r.into_inner().count)
-    };
+    });
     let drive = async {
         let mut applied = 0;
         let mut hold = 0;
@@ -477,12 +557,21 @@ async fn interleaved(case: &Interleaved) -> Vec<String> {
             for op in case.between.get(hold).into_iter().flatten() {
                 world.run(op).await;
             }
+            if case.cancelled_after == Some(hold) {
+                cancel.abort();
+            }
             hold += 1;
             let _ = pause.resume.send(());
         }
         applied
     };
     let (answer, applied) = tokio::join!(call, drive);
+    let Ok(answer) = answer else {
+        // Cut off: what was applied stays, and nothing more comes.
+        world.cut_off = std::mem::take(&mut world.unapplied);
+        world.look("after the batch was cut off").await;
+        return world.finish().await;
+    };
     match (&answer, refused) {
         (Ok(n), false) => assert_eq!(*n as usize, case.batch.len()),
         (Ok(_), true) => world
@@ -504,7 +593,7 @@ async fn interleaved(case: &Interleaved) -> Vec<String> {
     }
     world.unapplied.clear();
     world.look("at the end").await;
-    world.finish()
+    world.finish().await
 }
 
 fn runtime() -> tokio::runtime::Runtime {
@@ -543,8 +632,9 @@ fn cases() -> impl Strategy<Value = Interleaved> {
         // Half of the cases keep other originations off the batch's
         // prefixes, where the expected answers are exact.
         prop_oneof![Just(0_u8), Just(12)],
+        (prop::option::weighted(0.3, 0_usize..4), any::<bool>()),
     )
-        .prop_flat_map(|(max, with_store, before, batch, per_hold, from)| {
+        .prop_flat_map(|(max, with_store, before, batch, per_hold, from, ends)| {
             prop::collection::vec(prop::collection::vec(op(from..24, 0..24), 0..4), 0..8).prop_map(
                 move |between| Interleaved {
                     max,
@@ -553,6 +643,8 @@ fn cases() -> impl Strategy<Value = Interleaved> {
                     batch: batch.clone(),
                     per_hold,
                     between,
+                    cancelled_after: ends.0,
+                    racing: ends.1,
                 },
             )
         })
@@ -570,9 +662,10 @@ proptest! {
     fn the_count_never_passes_the_limit_and_a_refusal_changes_nothing(
         max in max(),
         with_store in any::<bool>(),
+        racing in any::<bool>(),
         ops in prop::collection::vec(op(0..20, 0..20), 1..24),
     ) {
-        let wrong = runtime().block_on(sequence(max, with_store, &ops));
+        let wrong = runtime().block_on(sequence(max, with_store, racing, &ops));
         prop_assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
@@ -585,7 +678,7 @@ proptest! {
     }
 }
 
-/// Whether one of the first 200 cases of `strategy` (always the same ones)
+/// Whether one of the first 2000 cases of `strategy` (always the same ones)
 /// goes wrong under `mutant` in the way `expected` says. Stops at the first;
 /// otherwise gives everything that went wrong.
 fn caught<S: Strategy>(
@@ -598,7 +691,7 @@ fn caught<S: Strategy>(
     let mut runner = TestRunner::deterministic();
     let _mutant = activate(mutant);
     let mut others = Vec::new();
-    for _ in 0..200 {
+    for _ in 0..2000 {
         let case = strategy.new_tree(&mut runner).unwrap().current();
         let wrong = run(&runtime, case);
         if wrong.iter().any(|w| w.contains(expected)) {
@@ -612,9 +705,10 @@ fn caught<S: Strategy>(
 /// Negative controls: each part of the check removed is caught by the
 /// property that covers it, for the reason it should be.
 #[test]
-fn the_sequence_check_fails_without_the_limit_or_with_replacements_counted() {
+fn the_sequence_check_fails_without_each_part_of_the_limit() {
     let strategy = (
         max(),
+        any::<bool>(),
         any::<bool>(),
         prop::collection::vec(op(0..20, 0..20), 1..24),
     );
@@ -624,28 +718,44 @@ fn the_sequence_check_fails_without_the_limit_or_with_replacements_counted() {
             Mutant::OriginatedLimitCountsReplacements,
             "refused within the limit",
         ),
+        (
+            Mutant::OriginatedCountLeftToThePublish,
+            ": the limits of family",
+        ),
     ] {
         caught(
             mutant,
             expected,
             &strategy,
-            |runtime, (max, with_store, ops)| runtime.block_on(sequence(max, with_store, &ops)),
+            |runtime, (max, with_store, racing, ops)| {
+                runtime.block_on(sequence(max, with_store, racing, &ops))
+            },
         )
         .unwrap_or_else(|wrong| panic!("{mutant:?} was not caught: {wrong:#?}"));
     }
 }
 
-/// Negative control for the numbers read: a place not given back to a batch
-/// whose route was withdrawn shows in `GetOriginationLimits` between its holds.
+/// Negative controls for the numbers read. A place not given back to a batch
+/// whose route was withdrawn shows in `GetOriginationLimits` between its holds;
+/// a count left stale by a withdrawal shows also once everything has ended.
 #[test]
 fn the_limits_read_go_wrong_when_a_withdrawal_is_forgotten() {
-    caught(
-        Mutant::OriginatedLimitForgetsWithdrawals,
-        ": the limits of family",
-        &cases(),
-        |runtime, case| runtime.block_on(interleaved(&case)),
-    )
-    .unwrap_or_else(|wrong| panic!("not caught: {wrong:#?}"));
+    for (mutant, expected) in [
+        (
+            Mutant::OriginatedLimitForgetsWithdrawals,
+            ": the limits of family",
+        ),
+        (
+            Mutant::OriginatedCountLeftToThePublish,
+            ": the limits of family",
+        ),
+        (Mutant::OriginatedCountLeftToThePublish, "at rest: "),
+    ] {
+        caught(mutant, expected, &cases(), |runtime, case| {
+            runtime.block_on(interleaved(&case))
+        })
+        .unwrap_or_else(|wrong| panic!("{mutant:?} was not caught: {wrong:#?}"));
+    }
 }
 
 /// Negative controls for a batch under way: the count passes the limit.
@@ -655,7 +765,12 @@ fn the_interleaving_check_fails_when_the_batch_under_way_is_forgotten() {
         Mutant::OriginatedLimitForgetsInFlight,
         Mutant::OriginatedLimitForgetsWithdrawals,
     ] {
-        caught(mutant, ", over ", &cases(), |runtime, case| {
+        // A batch that runs to its end is the one that can pass the limit.
+        let whole = cases().prop_map(|case| Interleaved {
+            cancelled_after: None,
+            ..case
+        });
+        caught(mutant, ", over ", &whole, |runtime, case| {
             runtime.block_on(interleaved(&case))
         })
         .unwrap_or_else(|wrong| panic!("{mutant:?} was not caught: {wrong:#?}"));
@@ -695,7 +810,7 @@ async fn a_batch_larger_than_the_room_is_told_the_limit_not_the_count() {
             })
         );
         world.look("after the refusal").await;
-        assert!(world.finish().is_empty());
+        assert!(world.finish().await.is_empty());
     }
 }
 
@@ -747,7 +862,7 @@ async fn a_batch_past_the_limit_is_refused_whole() {
     );
     assert_eq!(as_model(&world.state).await, model);
     assert_eq!(world.file(), file);
-    assert!(world.finish().is_empty());
+    assert!(world.finish().await.is_empty());
 }
 
 /// A batch over both limits names both; over one, that one only.
@@ -935,5 +1050,5 @@ async fn refused_routes_are_counted_by_family() {
         })
         .collect();
     assert_eq!(counted, [("ipv4".to_owned(), 3)]);
-    assert!(world.finish().is_empty());
+    assert!(world.finish().await.is_empty());
 }
