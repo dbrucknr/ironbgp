@@ -288,6 +288,7 @@ mod tests {
         assert!(!names_stream(Some(""), 0, 0));
         assert!(!names_stream(None, 0, 0));
     }
+
     const PANIC_CHILD: &str = "IRONBGPD_TEST_LOG_PANIC_CHILD";
     const PANIC_TEST: &str = "log_output::tests::lines_logged_before_a_panic_unwinds_main_come_out";
 
@@ -328,5 +329,34 @@ mod tests {
         stdout.read_to_string(&mut text).unwrap();
         assert_eq!(child.wait().unwrap().code(), Some(101));
         assert_eq!(text.matches("before the panic").count(), LINES);
+    }
+    const DIRECT_CHILD: &str = "IRONBGPD_TEST_LOG_DIRECT_CHILD";
+    const DIRECT_TEST: &str = "log_output::tests::the_commands_log_in_order_with_what_they_print";
+
+    /// `check` and `sidecar` end through `process::exit` with no flush, so
+    /// a line they log must be out when the call returns, ahead of what they
+    /// print next.
+    #[test]
+    fn the_commands_log_in_order_with_what_they_print() {
+        if std::env::var_os(DIRECT_CHILD).is_some() {
+            init_direct(EnvFilter::new("info"));
+            tracing::warn!("logged first");
+            println!("printed second");
+            tracing::warn!("logged third");
+            std::process::exit(0);
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([DIRECT_TEST, "--exact", "--nocapture", "--test-threads=1"])
+            .env(DIRECT_CHILD, "1")
+            .env_remove("JOURNAL_STREAM")
+            .output()
+            .unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        let at = |what| {
+            text.find(what)
+                .unwrap_or_else(|| panic!("no {what:?}: {text}"))
+        };
+        assert!(at("logged first") < at("printed second"), "{text}");
+        assert!(at("printed second") < at("logged third"), "{text}");
     }
 }

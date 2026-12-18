@@ -444,3 +444,33 @@ fn back_pressure_outlasts_a_slow_reader() {
     assert_eq!(queue.usage().lost, Lost::default());
     assert_eq!(pipe.lines().len(), CHUNKS + 2);
 }
+
+/// A line waiting for room gets in when the lines ahead of it are taken to be
+/// written, before the output takes any of them. An output that then pauses
+/// must not be counted as a reader that has stopped, and the thread's next
+/// lines dropped. The test takes the lines itself: a writing thread would also
+/// report what its output took, and hide whether taking them counted.
+#[test]
+fn back_pressure_ends_when_the_waiting_lines_are_taken() {
+    let queue = LogQueue::new(20);
+    log(&queue, Level::INFO, "waiting..");
+    std::thread::scope(|threads| {
+        let logged = threads.spawn(|| {
+            let mut still_waits_for_room = false;
+            with_back_pressure(|| {
+                log(&queue, Level::INFO, "next");
+                still_waits_for_room = BACK_PRESSURE.get();
+            });
+            still_waits_for_room
+        });
+        // Lets the line start to wait. If it has not, this test shows less,
+        // and still passes.
+        std::thread::sleep(STALLED / 10);
+        let mut batch = Vec::new();
+        queue.take(&mut batch);
+        assert_eq!(batch, b"waiting..\n");
+        assert!(logged.join().unwrap(), "the reader was given up on");
+    });
+    assert_eq!(queue.lock().lines, b"next\n");
+    assert_eq!(queue.usage().lost, lost(0, 0));
+}
