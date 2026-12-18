@@ -624,6 +624,7 @@ where
     }
     // Before any session exists, so none of its events go unrecorded.
     start_metrics(metrics, &cfg.peers, &health, &mut supervisor);
+    crate::supervision::descriptors::warn_if_too_few(management.max_connections, cfg.peers.len());
     // Once the exporter is installed: what the restart marker said (#531).
     if cfg.restart_detection != crate::restart_marker::Detection::NotChecked {
         crate::metrics::set_restart_detection(
@@ -1124,10 +1125,7 @@ fn start_metrics(
     if let Some(endpoint) = metrics {
         match crate::metrics::install(endpoint) {
             Ok(exporter) => {
-                supervisor.watch(
-                    Task::MetricsExporter,
-                    tokio::spawn(async move { exporter.await.map_err(|e| format!("{e:?}")) }),
-                );
+                supervisor.watch(Task::MetricsExporter, tokio::spawn(exporter));
                 crate::metrics::init_task_failures();
                 // Pre-register every statically-configured peer so a peer
                 // that never reaches Established (misconfigured, unreachable)

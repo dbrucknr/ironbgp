@@ -190,6 +190,58 @@ to be read. If the reader is stuck they are lost, and a stop takes those 2 s on
 top of `shutdown_deadline`. A process that is killed (SIGKILL, the kernel's OOM
 killer) or aborts loses the lines it had not written yet.
 
+## Panics
+
+A panic is a defect in the daemon. Each is one ERROR line on the target
+`ironbgpd::panic`, whatever `RUST_LOG` says:
+
+```text
+ERROR session{peer=192.0.2.1 peer_as=64496}: ironbgpd::panic: ironbgpd panicked panic_message="..." thread="tokio-runtime-worker" location=crates/ironbgp-session/src/transport/mod.rs:100:9 backtrace=Backtrace [{ fn: "..." }, ...]
+```
+
+| Field | Meaning |
+|---|---|
+| `panic_message` | What it says, on one line: a newline in it is written `\n`. Cut after 4 KiB |
+| `thread` | The name of the thread |
+| `location` | File, line and column. Never cut |
+| `backtrace` | The functions that were running, innermost first. A release build has no line numbers here. `RUST_BACKTRACE` makes no difference |
+| `not_logged` | Present when panics at the same location were only counted since its last line: a location is logged at most ten times a minute |
+
+The line is at most 16 KiB, so that neither Docker's log driver, containerd nor
+the journal splits it. What does not fit is left off the end of the backtrace,
+which then ends in `(cut)`.
+
+What the panic does depends on where it was, and an ERROR line of its own says
+so: a session's task is replaced, and the loss of a
+[required task](health.md) ends the process.
+
+The line is on **standard error** instead when the log cannot take it: the panic
+was in the code that writes the log, the log's queue is full, or standard output
+cannot be written. Collect both streams; systemd and container runtimes do.
+
+`ironbgpd_panics_total` counts every panic, logged or not. An alert:
+
+```yaml
+- alert: IronbgpdPanicked
+  expr: increase(ironbgpd_panics_total[10m]) > 0
+  labels:
+    severity: critical
+  annotations:
+    summary: "ironbgpd panicked: search its log for `ironbgpd panicked`"
+```
+
+It misses a panic that ended the process before the next scrape, so alert on
+restarts too (the unit's restart count, or the container's).
+
+**Not reported here**, because the process ends without running any of its own
+code: the kernel's out-of-memory killer and any other SIGKILL, a failed memory
+allocation, and a stack overflow. Look in the kernel log and at the unit's exit
+status (`systemctl status ironbgpd`). A failed allocation and a stack overflow
+leave a short message on standard error.
+
+`ironbgpd check` and `ironbgpd sidecar` print a panic as Rust does by default, on
+standard error.
+
 ## Field names
 
 These names are stable; search and alert on them.

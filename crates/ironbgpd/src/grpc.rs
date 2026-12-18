@@ -18,12 +18,13 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 
-use tonic::{Request, Response, Status, transport::server::TcpIncoming};
+use tonic::{Request, Response, Status};
 
 use ironbgp_policy::DefaultAction;
 use ironbgp_rib::PeerId;
 use ironbgp_types::{AsPathSegment, LocalPref, Med, NextHop, Origin, PeerType};
 
+use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
 
 use ironbgp_session::{message::RouteRefreshMessage, transport::SessionCommand};
@@ -35,7 +36,10 @@ use crate::{
         DaemonCommand, PolicyChange, PolicyChangeError, ReplayOutcome, change_policy,
         list_stored_policies,
     },
-    management::{AccessGate, CatchPanic, CountTooLarge, ManagementListener},
+    management::{
+        AccessGate, CatchPanic, Connections, CountTooLarge, InProgress, ManagementListener,
+        RequestLimits, request_limits::MAX_STREAMS,
+    },
     persistence::{Action, Direction, Persistence},
 };
 
@@ -2206,6 +2210,8 @@ impl OriginationServiceImpl {
         &self,
         request: Request<OriginateRoutesRequest>,
     ) -> Result<Response<OriginateRoutesResponse>, Status> {
+        // Parsing goes on if the caller leaves, and keeps its place meanwhile.
+        let place = request.extensions().get::<InProgress>().cloned();
         let routes_req = request.into_inner().routes;
         let count = u32::try_from(routes_req.len()).unwrap_or(u32::MAX);
         // Split into v4 and v6 batches; process each with its own originate call.
@@ -2225,6 +2231,7 @@ impl OriginationServiceImpl {
             crate::daemon::mutants::Mutant::OriginationStampedPerRoute,
         );
         let (v4, v6, order, changes, logged) = batch::off_the_runtime(move || {
+            let _place = place;
             let mut v4 = Vec::new();
             let mut v6 = Vec::new();
             let mut order = Vec::with_capacity(routes_req.len());
@@ -2412,12 +2419,15 @@ impl OriginationServiceImpl {
         &self,
         request: Request<WithdrawOriginatedRoutesRequest>,
     ) -> Result<Response<WithdrawOriginatedRoutesResponse>, Status> {
+        // As for `originate_routes`.
+        let place = request.extensions().get::<InProgress>().cloned();
         let prefixes = request.into_inner().prefixes;
         let count = u32::try_from(prefixes.len()).unwrap_or(u32::MAX);
         tracing::debug!(count, "WithdrawOriginatedRoutes (batch)");
         // Every prefix is parsed before any is withdrawn, off the async
         // workers as `originate_routes`.
         let (v4, v6, order) = batch::off_the_runtime(move || {
+            let _place = place;
             let mut v4: Vec<ironbgp_types::Nlri<Ipv4Addr>> = Vec::new();
             let mut v6: Vec<ironbgp_types::Nlri<Ipv6Addr>> = Vec::new();
             let mut order = Vec::with_capacity(prefixes.len());
@@ -2902,9 +2912,12 @@ pub(crate) async fn serve(
     stop_senders: Arc<Mutex<HashMap<IpAddr, mpsc::Sender<SessionCommand>>>>,
 ) {
     let addr = listener.address;
-    let incoming = match TcpIncoming::bind(addr) {
-        // As `Server::serve` does; `serve_with_incoming` leaves it to us.
-        Ok(incoming) => incoming.with_nodelay(Some(true)),
+    let bound = std::net::TcpListener::bind(addr).and_then(|socket| {
+        socket.set_nonblocking(true)?;
+        TcpListener::from_std(socket)
+    });
+    let incoming = match bound {
+        Ok(incoming) => incoming,
         Err(e) => {
             tracing::error!(%addr, error = %e, "gRPC management API cannot listen");
             return;
@@ -2941,7 +2954,7 @@ pub(crate) const MAX_REQUEST_BYTES: usize = 4 << 20;
 /// [`serve`] on a socket that is already bound, so that tests can use an
 /// ephemeral port. `listener.address` is not used.
 pub(crate) async fn serve_on(
-    incoming: TcpIncoming,
+    incoming: TcpListener,
     state: Arc<tokio::sync::RwLock<DaemonState>>,
     listener: ManagementListener,
     cmd_tx: mpsc::Sender<DaemonCommand>,
@@ -2998,28 +3011,23 @@ pub(crate) async fn serve_on(
         }
     };
 
-    let mut server = tonic::transport::Server::builder();
-    let policy = match listener.tls {
-        Some(tls) => {
-            server = match server.tls_config(tls.server) {
-                Ok(server) => server,
-                // `ManagementListener::load` has built this once already.
-                Err(e) => {
-                    tracing::error!(error = %e, "failed to configure management TLS");
-                    return;
-                }
-            };
-            Some(tls.policy)
-        }
-        None => None,
+    let (acceptor, policy) = match listener.tls {
+        Some(tls) => (Some(tls.acceptor), Some(tls.policy)),
+        None => (None, None),
     };
+    // Bounded, so that no number of clients can take the descriptors that BGP
+    // needs (ADR-096).
+    let incoming = Connections::new(incoming, acceptor, listener.max_connections).stream();
 
-    if let Err(e) = server
+    if let Err(e) = tonic::transport::Server::builder()
+        .max_concurrent_streams(MAX_STREAMS)
         // Outermost, so that a panic anywhere in a request is caught
         // (ADR-087).
         .layer(CatchPanic::new(panics))
         .layer(CountTooLarge)
         .layer(AccessGate::new(policy, listener.lifecycle.clone()))
+        // After the gate, so that a call that is not allowed takes no place.
+        .layer(RequestLimits::new())
         .add_service(peer_svc)
         .add_service(rib_svc)
         .add_service(policy_svc)
