@@ -140,7 +140,8 @@ fn run(name: &str, c: &Change) -> Run {
         let mut timed: Vec<(f64, Vec<u8>)> = Vec::new();
         for i in 0..80usize {
             let asked = t + 0.1 + 0.2 * i as f64;
-            let announce = k % 2 == 0;
+            // Half the pool is announced when the cycles end.
+            let announce = (k + i) % 2 == 0;
             ask(asked, "pool", announce, i, 1, 1);
             let took = c
                 .latency
@@ -170,6 +171,14 @@ fn run(name: &str, c: &Change) -> Run {
             "error": null, "expected": n, "held": n, "missing": 0, "extra": 0,
             "wrong_attributes": 0, "examples": [], "originated": n, "table": null}));
     }
+    // At the end everything is withdrawn, the pool in one request.
+    ask(END + 1.5, "pool", false, 0, 100, 0);
+    let odd = |i: &u8| i % 2 == 1;
+    let held: Vec<Ipv4Addr> = (0..80)
+        .filter(odd)
+        .map(|i| Ipv4Addr::new(198, 18, 0, i))
+        .collect();
+    send(&mut packets, END + 1.6, &build::update(&held, &[]));
     ask(END + 2.0, "held", false, 0, 1, 0);
     write(rec::PHASES, lines(&phases).as_bytes());
     write(rec::CHECKPOINTS, lines(&checkpoints).as_bytes());
@@ -297,7 +306,8 @@ fn failed(j: &Judged) -> Vec<&str> {
 
 fn judged(dir: &Path) -> Judged {
     let j = judge::judge(dir).unwrap();
-    // The report renders whatever was found.
+    // The report can be written whatever was found.
+    serde_json::to_vec(&j).unwrap();
     let plan = rec::read_one(dir, rec::PLAN).unwrap();
     let text = judge::render(&plan, &j);
     let want = if j.incomplete {

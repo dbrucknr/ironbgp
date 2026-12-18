@@ -146,10 +146,19 @@ pub fn reviewed(text: &str) -> Result<Vec<Reviewed>, String> {
 pub struct Count {
     pub lines: u64,
     /// WARN and ERROR by type, with the first line of each.
+    #[serde(serialize_with = "as_list")]
     pub types: BTreeMap<Kind, (u64, String)>,
     /// Lines that are not in the log's format, the first few.
     pub unreadable: Vec<String>,
     pub panics: Vec<String>,
+}
+
+/// JSON has only strings for keys.
+fn as_list<S: serde::Serializer>(
+    types: &BTreeMap<Kind, (u64, String)>,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    s.collect_seq(types)
 }
 
 impl Count {
