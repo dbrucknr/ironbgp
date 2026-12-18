@@ -221,7 +221,8 @@ it. A change is mid-dump if some receiver's CLI showed its session
 Established in a reading that returned before the call, and a daemon
 `/metrics` scrape (every 5 ms) launched after the call shows End-of-RIB not
 yet sent to that receiver (with two receivers the dumps need not overlap); after-dump if a scrape that returned before it shows every End-of-RIB
-sent; otherwise boundary. The daemon's metrics only classify changes, never
+sent; otherwise boundary. A change under way while a receiver had no session is
+classed `outage` whatever the dump was doing (see [Sessions](#sessions)). The daemon's metrics only classify changes, never
 decide a verdict. A scrape can stall while the daemon is busy with the dump
 (about 0.25 s at 220k routes on the #379 build), which delays the end of the
 cadence but not the classification. The
@@ -234,6 +235,27 @@ before its call, a session drops or is replaced (per the 200 ms receiver
 readings), a receiver is not back at exactly N afterwards, or no change landed
 mid-dump. `--change-ghost` is its negative control: the first block is never
 sent but still awaited, so every run must fail at the deadline.
+
+### Sessions
+
+The 200 ms readings can miss a session that came and went between two of them,
+and never say why one ended. BIRD's own log does: the receivers log every
+session event with its time (`debug { states, events }`), and the harness reads
+each session's start, end and cause from there: the NOTIFICATION received, the
+TCP close, BIRD's own error, or a command on its CLI.
+
+- A session that ends while the harness was doing nothing to end it
+  (advertise, each dump once its receivers are re-enabled, burst, the far side
+  of a reset or a Graceful Restart expiry, watch-during-changes) fails the run.
+  The failure gives the phase, the time into it, the cause, and how long until
+  the next session.
+- A change made or still unseen during such an outage is reported as `outage`,
+  apart from the latency classes: it waited for a session, not for the daemon's
+  queues.
+- A log that can't be read, or that shows no session at all, fails the run too.
+
+`--change-reset` is the negative control: receiver 0 restarts its session during
+the first dump without the checks being told, so the run must fail and name it.
 
 ### State lock
 
