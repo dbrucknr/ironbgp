@@ -205,6 +205,7 @@ async fn idle_connections_do_not_keep_a_client_out(
     daemon: Daemon,
     connect: impl Fn() -> IronbgpClient,
 ) {
+    let metrics = metrics();
     let mut idle = Vec::new();
     for _ in 0..MAX_STARTING {
         idle.push(daemon.dial().await);
@@ -225,6 +226,7 @@ async fn idle_connections_do_not_keep_a_client_out(
     }
     closed(&mut idle[MAX_STARTING]).await;
     client.list_peers().await.unwrap();
+    assert!(metrics.read(REFUSED, Some("displaced")) >= Some(2.0));
 }
 
 #[tokio::test]
@@ -353,6 +355,7 @@ async fn a_connection_that_never_starts_is_closed_after_ten_seconds() {
 /// back: with one place, the next connection is served.
 #[tokio::test]
 async fn a_panic_gives_the_place_back() {
+    let metrics = metrics();
     let (port, mut connections) = listen(1).await;
     connections.panic_while_starting();
     let mut connections = pin!(connections.stream());
@@ -369,6 +372,8 @@ async fn a_panic_gives_the_place_back() {
     tokio::time::timeout(WAIT, connections.next())
         .await
         .expect("the place was given back");
+    // The start that panicked failed; nothing displaced it.
+    assert_eq!(metrics.read(REFUSED, Some("start_failed")), Some(1.0));
 }
 
 /// What the client sent first reaches the server whole, however small the
@@ -491,9 +496,9 @@ async fn until_refused(channel: &Channel, path: &'static str) -> Status {
 }
 
 /// Every lane but the withdrawals' filled over **one** connection. A
-/// withdrawal sent on that same connection, single or batch, is accepted; an
+/// withdrawal sent on that same connection, single or `batch`, is accepted; an
 /// origination is refused with a status of its own and changes nothing.
-async fn a_withdrawal_gets_through() {
+async fn a_withdrawal_gets_through(batch: bool) {
     let metrics = metrics();
     let daemon = plaintext(2);
     let busy = channel(&daemon).await;
@@ -536,25 +541,28 @@ async fn a_withdrawal_gets_through() {
     assert_eq!(refused.code(), Code::Aborted, "{refused:?}");
     assert_eq!(daemon.routing().await.originated, [ORIGINATED]);
 
-    unary::<_, proto::WithdrawOriginatedRouteResponse>(
-        &busy,
-        "/ironbgp.v1.OriginationService/WithdrawOriginatedRoute",
-        proto::WithdrawOriginatedRouteRequest {
-            prefix: ORIGINATED.to_owned(),
-        },
-    )
-    .await
-    .expect("a withdrawal is accepted");
+    if batch {
+        unary::<_, proto::WithdrawOriginatedRoutesResponse>(
+            &busy,
+            "/ironbgp.v1.OriginationService/WithdrawOriginatedRoutes",
+            proto::WithdrawOriginatedRoutesRequest {
+                prefixes: vec![ORIGINATED.to_owned()],
+            },
+        )
+        .await
+        .expect("a batch of withdrawals is accepted");
+    } else {
+        unary::<_, proto::WithdrawOriginatedRouteResponse>(
+            &busy,
+            "/ironbgp.v1.OriginationService/WithdrawOriginatedRoute",
+            proto::WithdrawOriginatedRouteRequest {
+                prefix: ORIGINATED.to_owned(),
+            },
+        )
+        .await
+        .expect("a withdrawal is accepted");
+    }
     assert_eq!(daemon.routing().await.originated, [""; 0]);
-    unary::<_, proto::WithdrawOriginatedRoutesResponse>(
-        &busy,
-        "/ironbgp.v1.OriginationService/WithdrawOriginatedRoutes",
-        proto::WithdrawOriginatedRoutesRequest {
-            prefixes: vec![ORIGINATED.to_owned()],
-        },
-    )
-    .await
-    .expect("a batch of withdrawals is accepted");
     assert!(
         calls.iter().all(|call| !call.is_finished()),
         "the lanes were not full"
@@ -563,14 +571,26 @@ async fn a_withdrawal_gets_through() {
 
 #[tokio::test]
 async fn a_withdrawal_gets_through_while_everything_else_is_at_its_limit() {
-    a_withdrawal_gets_through().await;
+    a_withdrawal_gets_through(false).await;
+}
+
+#[tokio::test]
+async fn a_batch_of_withdrawals_gets_through_while_everything_else_is_at_its_limit() {
+    a_withdrawal_gets_through(true).await;
 }
 
 #[tokio::test]
 #[should_panic(expected = "a withdrawal is accepted")]
 async fn control_withdrawals_share_the_originations_places() {
     let _mutant = activate(Mutant::WithdrawalsShareLanes);
-    a_withdrawal_gets_through().await;
+    a_withdrawal_gets_through(false).await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "a batch of withdrawals is accepted")]
+async fn control_batches_of_withdrawals_share_the_originations_places() {
+    let _mutant = activate(Mutant::WithdrawalsShareLanes);
+    a_withdrawal_gets_through(true).await;
 }
 
 /// Calls `path` with `message` and leaves the answer unread.
@@ -1029,6 +1049,72 @@ impl http_body::Body for Frames {
     ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, Infallible>>> {
         std::task::Poll::Ready(self.0.pop_front().map(Ok))
     }
+}
+
+/// What the layer wraps says the same about itself as before: how long a
+/// message is, when it has ended, and whether the service is ready.
+#[tokio::test]
+async fn the_layer_passes_on_what_bodies_and_the_service_say() {
+    async fn check(mut body: Body) {
+        use http_body::Body as _;
+        assert_eq!(body.size_hint().exact(), Some(7));
+        assert!(!body.is_end_stream());
+        next_frame(&mut body).await.unwrap().unwrap();
+        assert!(body.is_end_stream());
+    }
+    let mut service =
+        RequestLimits::new().layer(Handler(|request: http::Request<Body>| async move {
+            check(request.into_body()).await;
+            answer()
+        }));
+    let message = Body::new("message".to_owned());
+    let response = service.call(request(ORIGINATE, message)).await.unwrap();
+    check(response.into_body()).await;
+
+    struct Busy;
+    impl tower_service::Service<http::Request<Body>> for Busy {
+        type Response = http::Response<Body>;
+        type Error = Infallible;
+        type Future = std::future::Pending<Result<Self::Response, Infallible>>;
+
+        fn poll_ready(
+            &mut self,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Infallible>> {
+            std::task::Poll::Pending
+        }
+
+        fn call(&mut self, _: http::Request<Body>) -> Self::Future {
+            std::future::pending()
+        }
+    }
+    let mut busy = RequestLimits::new().layer(Busy);
+    let ready = std::future::poll_fn(|cx| busy.poll_ready(cx)).now_or_never();
+    assert!(ready.is_none(), "the service behind it is not ready");
+}
+
+/// The numbers that `management.proto` and the README promise, and what is
+/// left of a connection's 200 streams for withdrawals.
+#[test]
+fn the_lanes_have_the_places_that_are_documented() {
+    let places = Lane::ALL.map(|lane| (lane.label(), lane.places()));
+    assert_eq!(
+        places,
+        [
+            ("originate", 64),
+            ("originate_batch", 4),
+            ("withdraw", 64),
+            ("withdraw_batch", 4),
+            ("other_write", 16),
+            ("read", 48),
+            ("watch", 16),
+            ("watch_routes", 8),
+        ]
+    );
+    assert_eq!(
+        crate::management::request_limits::OTHER_PLACES,
+        64 + 4 + 16 + 48 + 16 + 8
+    );
 }
 
 /// The lanes, as ADR-096 assigns them, and what is not known is a change.

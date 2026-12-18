@@ -153,8 +153,8 @@ impl Lane {
     }
 }
 
-// "A withdrawal is never refused for an origination", above.
-const _: () = {
+/// The places of every lane but the withdrawals'.
+pub(crate) const OTHER_PLACES: usize = {
     let mut others = 0;
     let mut i = 0;
     while i < Lane::ALL.len() {
@@ -163,8 +163,11 @@ const _: () = {
         }
         i += 1;
     }
-    assert!(others + WITHDRAWAL_STREAMS <= MAX_STREAMS as usize);
+    others
 };
+
+// "A withdrawal is never refused for an origination", above.
+const _: () = assert!(OTHER_PLACES + WITHDRAWAL_STREAMS <= MAX_STREAMS as usize);
 
 /// A request's place in its lane, given back when the last clone is dropped.
 /// In the request's extensions, for work that outlives the request.
