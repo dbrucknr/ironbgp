@@ -561,15 +561,19 @@ fn a_panic_with_nobody_reading_holds_nothing_up() {
         for n in 0..lines.parse().unwrap() {
             tracing::error!(n, "{}", ".".repeat(1000));
         }
-        // However many panics wait for standard error, no thread is left behind.
-        let threads = || std::fs::read_dir("/proc/self/task").unwrap().count();
-        let before = threads();
         two_lines_on_a_named_thread();
         if marker.ends_with("false") {
             two_lines_on_this_thread();
             two_lines_on_this_thread();
         }
-        assert_eq!(threads(), before);
+        // However many panics wait for standard error, one thread does. By
+        // name: the kernel may list a thread for a while after it is joined.
+        let waiting = std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .filter_map(|task| std::fs::read_to_string(task.unwrap().path().join("comm")).ok())
+            .filter(|name| name.trim() == "panic-report")
+            .count();
+        assert!(waiting <= 1, "{waiting} threads wait");
         File::create(marker).unwrap();
         // The test reads from here on.
         log_output::exit(0);
@@ -591,6 +595,8 @@ fn a_panic_with_nobody_reading_holds_nothing_up() {
         let deadline = Instant::now() + HANGS;
         while !marker.exists() {
             assert!(Instant::now() < deadline, "{lines}: the thread hangs");
+            let ended = running.try_wait().unwrap();
+            assert!(ended.is_none() || marker.exists(), "{lines}: {ended:?}");
             std::thread::sleep(Duration::from_millis(10));
         }
         let mut text = String::new();
