@@ -17,6 +17,10 @@ const SHARE: f64 = 0.9;
 /// started, or that one's last answer if that came later.
 const BURST_LATE: f64 = 1.0;
 
+/// Seconds a phase may be recorded short of its plan: the wall clock being
+/// slewed while the controller waits by the monotonic one.
+const PHASE_SHORT: f64 = 0.1;
+
 /// What was done, and every way it was not what was planned.
 pub struct Performed {
     pub summary: String,
@@ -47,6 +51,16 @@ pub fn check(p: &Params, phases: &[Phase], requests: &[Request]) -> Performed {
         let inside = &asks[from..to.max(from)];
         let of = |set: Set| inside.iter().copied().filter(move |a| a.set == set);
         let mut say = |what: String| bad.push(format!("cycle {} {:?}: {what}", ph.cycle, ph.kind));
+        // A load lasts as long as it takes; the others, at least as planned.
+        let (lasted, least) = match ph.kind {
+            PhaseKind::Load => (0.0, 0.0),
+            PhaseKind::Steady => (ph.end - ph.start, p.steady),
+            PhaseKind::Burst => (ph.end - ph.start, p.burst),
+            PhaseKind::Quiet => (ph.end - ph.start, p.quiet),
+        };
+        if lasted < least - PHASE_SHORT {
+            say(format!("lasted {lasted:.1} s of {least} s"));
+        }
         if ph.kind == PhaseKind::Quiet {
             if !inside.is_empty() {
                 say(format!("{} request(s) in a quiet phase", inside.len()));
