@@ -648,6 +648,45 @@ mod tests {
         assert_eq!(slots(&claim), 0, "nothing of it is left to apply");
     }
 
+    /// A prefix withdrawn while two requests that replace it are in flight gives
+    /// each of them a place, so the routes and places together can pass the
+    /// limit. Replacing another route adds nothing, so it is accepted even then.
+    #[test]
+    fn a_replacement_is_accepted_however_many_places_are_held() {
+        let (mut state, limit) = state(2, &[1, 2]);
+        let replacing: Vec<Claim> = (0..2)
+            .map(|_| {
+                let claim = limit.claim(index(&[key(1)]));
+                claim.judge(&state.rib, 0..1);
+                claim.admit(&state.rib).unwrap();
+                claim
+            })
+            .collect();
+        state.withdraw_originated_route(nlri(1));
+        let held: usize = replacing.iter().map(slots).sum();
+        assert_eq!((state.rib.originated_routes.len(), held), (1, 2));
+
+        assert!(limit.claim_single(&state.rib, key(9)).is_err(), "a new one");
+        assert!(limit.claim_single(&state.rib, key(2)).is_ok(), "a single");
+        let batch = limit.claim(index(&[key(2), key(2)]));
+        batch.judge(&state.rib, 0..2);
+        assert_eq!(batch.admit(&state.rib), Ok(()), "a batch");
+    }
+
+    /// An entry that adds a route its claim holds no place for is a fault in
+    /// the accounting, and a debug build says so.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "an entry added a route without a slot")]
+    fn adding_a_route_without_a_place_is_caught_in_a_debug_build() {
+        let (mut state, limit) = state(4, &[]);
+        let claim = limit.claim_single(&state.rib, key(1)).unwrap();
+        apply_claimed(claim.as_ref(), &mut state, 1, |s| {
+            originate(s, 1);
+            originate(s, 2);
+        });
+    }
+
     /// The threshold: at the percentage, not below it; never without a limit.
     #[test]
     fn a_family_is_near_its_limit_from_the_percentage_on() {

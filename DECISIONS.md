@@ -6794,6 +6794,9 @@ window against the same build without one.
   until the first ends. A request can then be refused where it would just have fitted, only
   within the last places of the limit and only while the other is in flight; sent again, it
   is accepted. The message says how many places requests in progress hold.
+- For the same reason the sum can pass the limit while the count does not: a prefix withdrawn
+  while two requests in flight replace it gives each a slot. New routes are then refused until
+  one of them ends; a request that only replaces routes is still accepted (decision 2).
 - A batch that is larger than the room left is refused even if part of it would fit. The
   controller decides what matters most; the daemon does not choose blocks for it.
 - A controller must treat `RESOURCE_EXHAUSTED` from an origination as "not in place", not as
