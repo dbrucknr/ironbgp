@@ -333,6 +333,7 @@ impl World {
                 let answer = service
                     .withdraw_originated_route(Request::new(WithdrawOriginatedRouteRequest {
                         prefix: prefix(*i),
+                        expect_daemon_instance_id: None,
                     }))
                     .await
                     .map(|_| ());
@@ -342,6 +343,7 @@ impl World {
                 let answer = service
                     .withdraw_originated_routes(Request::new(WithdrawOriginatedRoutesRequest {
                         prefixes: entries.iter().map(|&i| prefix(i)).collect(),
+                        expect_daemon_instance_id: None,
                     }))
                     .await
                     .map(|_| ());
@@ -479,6 +481,7 @@ fn limit_detail(status: &Status) -> Result<proto::OriginationLimitExceeded, Stri
 fn batch_of(entries: &[u8], med: u32) -> OriginateRoutesRequest {
     OriginateRoutesRequest {
         routes: entries.iter().map(|&i| route(i, med)).collect(),
+        expect_daemon_instance_id: None,
     }
 }
 
@@ -904,6 +907,7 @@ async fn two_spellings_of_a_prefix_take_one_place() {
     service
         .originate_routes(Request::new(OriginateRoutesRequest {
             routes: vec![spelled("10.1.0.0/24"), spelled("10.1.0.9/24")],
+            expect_daemon_instance_id: None,
         }))
         .await
         .unwrap();

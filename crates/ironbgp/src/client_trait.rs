@@ -177,6 +177,8 @@ pub(crate) mod tests {
             Ok(())
         }
 
+        fn expect_daemon_instance(&mut self, _: Option<ironbgp_client::types::DaemonInstanceId>) {}
+
         async fn originate_route(
             &mut self,
             params: ironbgp_client::types::OriginateRouteParams,

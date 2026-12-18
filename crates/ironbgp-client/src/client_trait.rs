@@ -42,6 +42,7 @@
 //!     fn clear_stored_policy(&mut self, _: IpAddr, _: ironbgp_client::types::PolicyDirection) -> impl Future<Output = Result<(), ClientError>> + Send {
 //!         async { Ok(()) }
 //!     }
+//!     fn expect_daemon_instance(&mut self, _: Option<ironbgp_client::types::DaemonInstanceId>) {}
 //!     fn originate_route(&mut self, _: OriginateRouteParams) -> impl Future<Output = Result<Vec<ironbgp_client::types::AdvertisedNextHop>, ClientError>> + Send {
 //!         async { Ok(vec![]) }
 //!     }
@@ -113,7 +114,6 @@ use crate::{
         ListStoredPoliciesRequest, PolicyAction, PolicyDirection as ProtoPolicyDirection,
         RemovePeerRequest, SetExportDefaultRequest, SetImportDefaultRequest, SoftResetRequest,
         StartPeerRequest, ValidateRoaRequest, WatchPeersRequest, WatchRoutesRequest,
-        WithdrawOriginatedRouteRequest, WithdrawOriginatedRoutesRequest,
     },
     types::{
         AddPeerParams, AdvertisedNextHop, DaemonInstanceId, ExpectedScope, ExportReadback,
@@ -222,6 +222,13 @@ pub trait DaemonClient {
         direction: PolicyDirection,
     ) -> impl Future<Output = Result<(), ClientError>> + Send;
 
+    /// Send every origination and withdrawal from now on to the daemon process
+    /// `instance` only (`None`: to whichever answers). A daemon that has
+    /// restarted refuses them, with
+    /// [`ClientError::wrong_daemon_instance`]. Sends nothing itself; see
+    /// [`IronbgpClient::expect_daemon_instance`].
+    fn expect_daemon_instance(&mut self, instance: Option<DaemonInstanceId>);
+
     /// Inject a single locally originated route into the daemon's Loc-RIB.
     /// Returns the next hop each established peer has for it; see
     /// [`IronbgpClient::originate_route`].
@@ -275,7 +282,8 @@ pub trait DaemonClient {
     /// # Errors
     ///
     /// [`ClientError::Rpc`] with `FAILED_PRECONDITION` if the daemon restarted
-    /// since `instance` was read.
+    /// since `instance` was read; [`ClientError::wrong_daemon_instance`] then
+    /// names the new process, if the daemon is recent enough to say.
     fn complete_replay(
         &mut self,
         instance: &DaemonInstanceId,
@@ -700,6 +708,10 @@ impl DaemonClient for IronbgpClient {
         Ok(())
     }
 
+    fn expect_daemon_instance(&mut self, instance: Option<DaemonInstanceId>) {
+        IronbgpClient::expect_daemon_instance(self, instance);
+    }
+
     async fn originate_route(
         &mut self,
         params: OriginateRouteParams,
@@ -715,24 +727,14 @@ impl DaemonClient for IronbgpClient {
     }
 
     async fn withdraw_originated_route(&mut self, prefix: &str) -> Result<(), ClientError> {
-        self.origination
-            .withdraw_originated_route(WithdrawOriginatedRouteRequest {
-                prefix: prefix.into(),
-            })
-            .await?;
-        Ok(())
+        IronbgpClient::withdraw_originated_route(self, prefix).await
     }
 
     async fn withdraw_originated_routes(
         &mut self,
         prefixes: Vec<String>,
     ) -> Result<u32, ClientError> {
-        let resp = self
-            .origination
-            .withdraw_originated_routes(WithdrawOriginatedRoutesRequest { prefixes })
-            .await?
-            .into_inner();
-        Ok(resp.count)
+        IronbgpClient::withdraw_originated_routes(self, prefixes).await
     }
 
     async fn list_originated_routes(&mut self) -> Result<Vec<Route>, ClientError> {
@@ -941,6 +943,8 @@ mod tests {
         ) -> Result<(), ClientError> {
             Ok(())
         }
+
+        fn expect_daemon_instance(&mut self, _: Option<DaemonInstanceId>) {}
 
         async fn originate_route(
             &mut self,
@@ -1338,6 +1342,8 @@ mod tests {
             async fn set_export_default(&mut self, _: &str, _: bool) -> Result<(), ClientError> {
                 Ok(())
             }
+            fn expect_daemon_instance(&mut self, _: Option<DaemonInstanceId>) {}
+
             async fn originate_route(
                 &mut self,
                 _: OriginateRouteParams,

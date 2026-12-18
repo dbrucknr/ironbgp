@@ -642,6 +642,12 @@ pub struct AddPeerParams {
 // Boxing the route would cost an allocation for nearly every event.
 #[allow(clippy::large_enum_variant)]
 pub enum RouteEvent {
+    /// The daemon process that serves the stream: always the first event, and
+    /// given once, since a stream never outlives its process. After
+    /// reconnecting, another ID here means that the daemon restarted, which
+    /// loses every originated route. A daemon before its ADR-100 does not say:
+    /// the first event is then one of the others.
+    Instance(DaemonInstanceId),
     /// Snapshot phase: the current best route for one prefix.
     Current(Route),
     /// Snapshot complete; live deltas follow.
@@ -665,6 +671,12 @@ pub enum RouteEvent {
 // Boxing the peer would cost an allocation for nearly every event.
 #[allow(clippy::large_enum_variant)]
 pub enum PeerEvent {
+    /// The daemon process that serves the stream: always the first event, and
+    /// given once, since a stream never outlives its process. After
+    /// reconnecting, another ID here means that the daemon restarted, which
+    /// loses every originated route. A daemon before its ADR-100 does not say:
+    /// the first event is then one of the others.
+    Instance(DaemonInstanceId),
     /// Snapshot phase: the current state of one peer.
     Current(PeerState),
     /// Snapshot complete; live deltas follow.

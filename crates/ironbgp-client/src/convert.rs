@@ -402,8 +402,10 @@ impl From<AddPeerParams> for proto::AddPeerRequest {
 }
 
 impl From<OriginateRouteParams> for proto::OriginateRouteRequest {
+    /// For any daemon process: the client adds the one it expects.
     fn from(p: OriginateRouteParams) -> Self {
         Self {
+            expect_daemon_instance_id: None,
             prefix: p.prefix,
             next_hop: p.next_hop,
             origin: match p.origin {
@@ -448,10 +450,12 @@ impl TryFrom<proto::RouteEvent> for RouteEvent {
 
         // Taken apart so that a route moves into its event: a snapshot has one
         // event for every route in the table.
+        // `daemon_instance_id` is an event of its own: see `watch::Message`.
         let proto::RouteEvent {
             r#type,
             route,
             withdrawn_prefix,
+            daemon_instance_id: _,
         } = p;
         let (event, message): (fn(Route) -> Self, _) = match Type::try_from(r#type) {
             Ok(Type::Current) => (Self::Current, "CURRENT RouteEvent"),
@@ -808,6 +812,7 @@ mod tests {
                         .then(minimal_proto_route),
                     withdrawn_prefix: matches!(payload, Payload::Prefix | Payload::Both)
                         .then(|| "10.0.0.0/8".to_owned()),
+                    daemon_instance_id: String::new(),
                 };
                 assert_eq!(
                     RouteEvent::try_from(event).is_ok(),
@@ -828,6 +833,7 @@ mod tests {
                 let event = proto::PeerEvent {
                     r#type: kind as i32,
                     peer: with_peer.then(minimal_proto_peer_state),
+                    daemon_instance_id: String::new(),
                 };
                 assert_eq!(
                     PeerEvent::try_from(event).is_ok(),
@@ -855,6 +861,7 @@ mod tests {
                 r#type: proto::RouteEventType::Withdrawn as i32,
                 route: None,
                 withdrawn_prefix: Some(bad.into()),
+                daemon_instance_id: String::new(),
             };
             assert!(
                 RouteEvent::try_from(withdrawal).is_err(),
@@ -1826,6 +1833,7 @@ mod tests {
             r#type,
             route,
             withdrawn_prefix: prefix.map(str::to_owned),
+            daemon_instance_id: String::new(),
         })
         .unwrap()
     }
@@ -1856,6 +1864,7 @@ mod tests {
                 r#type: v,
                 route: None,
                 withdrawn_prefix: None,
+                daemon_instance_id: String::new(),
             };
             assert!(
                 matches!(
@@ -1875,6 +1884,7 @@ mod tests {
             r#type: 1, // Current
             route: Some(bad_route),
             withdrawn_prefix: None,
+            daemon_instance_id: String::new(),
         };
         assert!(matches!(
             RouteEvent::try_from(ev),
@@ -1891,6 +1901,7 @@ mod tests {
             PeerEvent::try_from(proto::PeerEvent {
                 r#type,
                 peer: with_peer.then(minimal_proto_peer_state),
+                daemon_instance_id: String::new(),
             })
             .unwrap()
         };
@@ -1906,6 +1917,7 @@ mod tests {
             let event = proto::PeerEvent {
                 r#type: v,
                 peer: None,
+                daemon_instance_id: String::new(),
             };
             assert!(
                 matches!(
@@ -1924,6 +1936,7 @@ mod tests {
         let ev = proto::PeerEvent {
             r#type: 1,
             peer: Some(bad_peer),
+            daemon_instance_id: String::new(),
         };
         assert!(matches!(
             PeerEvent::try_from(ev),

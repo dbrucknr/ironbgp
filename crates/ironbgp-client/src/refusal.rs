@@ -50,6 +50,24 @@ impl ClientError {
             ipv6: wire.ipv6.map(limit),
         })
     }
+
+    /// The daemon process that answered, if the call was refused because it
+    /// named another: one set with
+    /// [`DaemonClient::expect_daemon_instance`](crate::DaemonClient::expect_daemon_instance),
+    /// or given to [`DaemonClient::complete_replay`](crate::DaemonClient::complete_replay).
+    /// Nothing of the call was applied. The daemon restarted, so every route
+    /// originated before is gone: originate the whole set again.
+    ///
+    /// `None` for every other error, such as the other `FAILED_PRECONDITION` of
+    /// an origination, a next hop required exactly that a peer would not be sent.
+    #[must_use]
+    pub fn wrong_daemon_instance(&self) -> Option<DaemonInstanceId> {
+        let Self::Rpc(status) = self else {
+            return None;
+        };
+        let wire: proto::WrongDaemonInstance = detail(status, "WrongDaemonInstance")?;
+        Some(DaemonInstanceId(wire.daemon_instance_id))
+    }
 }
 
 #[cfg(test)]
@@ -122,6 +140,29 @@ mod tests {
                 Some(&expected),
                 "{details:?}"
             );
+        }
+    }
+
+    /// Each refusal is known by its own detail, and by nothing else.
+    #[test]
+    fn another_process_is_told_apart_from_other_failed_preconditions() {
+        let wrong = proto::WrongDaemonInstance {
+            daemon_instance_id: "two".to_owned(),
+        }
+        .encode_to_vec();
+        let url = "type.googleapis.com/ironbgp.v1.WrongDaemonInstance";
+        let error = refusal(&[(url, wrong)]);
+        assert_eq!(
+            error.wrong_daemon_instance(),
+            Some(DaemonInstanceId("two".to_owned()))
+        );
+        assert_eq!(error.origination_limit_exceeded(), None);
+        for error in [
+            refusal(&[(URL, wire())]),
+            ClientError::Rpc(Status::failed_precondition("exact next hop")),
+            ClientError::Unsupported("x"),
+        ] {
+            assert_eq!(error.wrong_daemon_instance(), None, "{error:?}");
         }
     }
 

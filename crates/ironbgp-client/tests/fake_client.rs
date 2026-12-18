@@ -141,6 +141,8 @@ impl DaemonClient for Fake {
     ) -> Result<(), ClientError> {
         unimplemented!()
     }
+    fn expect_daemon_instance(&mut self, _: Option<ironbgp_client::types::DaemonInstanceId>) {}
+
     async fn originate_route(
         &mut self,
         _: OriginateRouteParams,

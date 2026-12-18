@@ -78,7 +78,9 @@ pub fn convert_responses(data: &[u8]) {
     }
     // A status's details are whatever bytes the trailer held.
     let status = tonic::Status::with_details(tonic::Code::Unknown, "", data.to_vec().into());
-    let _ = crate::error::ClientError::Rpc(status).origination_limit_exceeded();
+    let refusal = crate::error::ClientError::Rpc(status);
+    let _ = refusal.origination_limit_exceeded();
+    let _ = refusal.wrong_daemon_instance();
     if let Ok(m) = proto::OriginateRouteResponse::decode(data) {
         m.advertised_next_hops.iter().for_each(advertised_next_hop);
     }
@@ -503,6 +505,7 @@ fn check_route_event(wire: &proto::RouteEvent, e: &RouteEvent) {
             assert_eq!(Some(prefix.as_str()), wire.withdrawn_prefix.as_deref());
         }
         RouteEvent::EndInitial => assert_eq!(kind, W::EndInitial),
+        RouteEvent::Instance(_) => panic!("a message became the event for its process"),
     }
 }
 
@@ -541,6 +544,7 @@ fn check_peer_event(wire: &proto::PeerEvent, e: &PeerEvent) {
         PeerEvent::Changed(p) => (W::Changed, Some(p)),
         PeerEvent::Removed(p) => (W::Removed, Some(p)),
         PeerEvent::EndInitial => (W::EndInitial, None),
+        PeerEvent::Instance(_) => panic!("a message became the event for its process"),
     };
     assert_eq!(
         W::try_from(wire.r#type),
@@ -669,6 +673,7 @@ mod tests {
             r#type: proto::RouteEventType::Announced as i32,
             route: Some(route_with(vec![], "192.0.2.1")),
             withdrawn_prefix: None,
+            daemon_instance_id: String::new(),
         };
         let good = RouteEvent::try_from(route_wire.clone()).unwrap();
         check_route_event(&route_wire, &good);
@@ -695,6 +700,7 @@ mod tests {
         let peer_wire = proto::PeerEvent {
             r#type: proto::PeerEventType::Changed as i32,
             peer: Some(peer_with("192.0.2.9")),
+            daemon_instance_id: String::new(),
         };
         let good = PeerEvent::try_from(peer_wire.clone()).unwrap();
         check_peer_event(&peer_wire, &good);
@@ -727,6 +733,7 @@ mod tests {
             r#type: proto::RouteEventType::Announced as i32,
             route: Some(route),
             withdrawn_prefix: None,
+            daemon_instance_id: String::new(),
         };
         let mut lenient = RouteEvent::try_from(proto::RouteEvent {
             route: Some(route_with(vec![], "192.0.2.1")),
@@ -748,6 +755,7 @@ mod tests {
             r#type: proto::RouteEventType::EndInitial as i32,
             route: Some(route_with(vec![], "192.0.2.1")),
             withdrawn_prefix: None,
+            daemon_instance_id: String::new(),
         };
         assert!(detects(|| check_route_event(
             &wire,
@@ -756,6 +764,7 @@ mod tests {
         let wire = proto::PeerEvent {
             r#type: proto::PeerEventType::EndInitial as i32,
             peer: Some(peer_with("192.0.2.9")),
+            daemon_instance_id: String::new(),
         };
         assert!(detects(|| check_peer_event(&wire, &PeerEvent::EndInitial)));
     }
@@ -780,6 +789,7 @@ mod tests {
                 negotiated_role: "customer".into(),
                 ..Default::default()
             }),
+            daemon_instance_id: String::new(),
         };
         convert_responses(&event.encode_to_vec());
         let policies = proto::ListStoredPoliciesResponse {
@@ -858,8 +868,7 @@ mod tests {
             let event = proto::RouteEvent {
                 r#type: enums[3],
                 route: with_route.then_some(route),
-                withdrawn_prefix: withdrawn.map(str::to_owned),
-            };
+                withdrawn_prefix: withdrawn.map(str::to_owned), daemon_instance_id: String::new() };
             convert_responses(&event.encode_to_vec());
         }
 
@@ -883,8 +892,7 @@ mod tests {
             };
             let event = proto::PeerEvent {
                 r#type: enums[4],
-                peer: with_peer.then_some(peer),
-            };
+                peer: with_peer.then_some(peer), daemon_instance_id: String::new() };
             convert_responses(&event.encode_to_vec());
             let response = proto::RouteResponse {
                 found: with_peer,

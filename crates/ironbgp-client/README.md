@@ -113,6 +113,7 @@ async fn list_peers(client: &mut impl DaemonClient) -> Result<Vec<PeerState>, Cl
 | `list_candidates(prefix)` | All candidate routes for a prefix (all peers, not just best) |
 | `set_import_default(peer, accept)` | Change import policy default at runtime |
 | `set_export_default(peer, accept)` | Change export policy default at runtime |
+| `expect_daemon_instance(instance)` | Send every origination and withdrawal from now on to that daemon process only; see [noticing a restart](#noticing-a-daemon-restart). Sends nothing itself |
 | `originate_route(params)` | Inject a route from the daemon into the Loc-RIB |
 | `originate_routes(vec)` | Batch origination |
 | `withdraw_originated_route(prefix)` | Withdraw a previously originated route |
@@ -174,6 +175,10 @@ snapshot of the current best routes (`Current` events), then signals `EndInitial
 streams `Announced` and `Withdrawn` events as the Loc-RIB changes. `watch_peers` has
 the same shape, with `Changed` and `Removed` after `EndInitial`. Each variant carries its
 payload: a `Route`, the withdrawn `Prefix`, or a `PeerState`.
+
+Before the snapshot comes `Instance`, once: the daemon process that serves the stream. Another
+ID after a reconnect means that the daemon restarted and lost its originated routes. An older
+daemon does not say, and its stream begins with the snapshot.
 
 - **The peer filter applies to the snapshot only.** `watch_routes(Some(peer))` limits the
   `Current` events to routes that peer won (`"local"` selects originated routes); the
@@ -288,6 +293,39 @@ have taken effect. Keep them right with a loop that compares `originated_routes(
 want, as in
 [reconciling originated routes](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/PERSISTENCE.md#reconciling-originated-routes).
 `daemon_instance_id` is different after every restart.
+
+### Noticing a daemon restart
+
+The connection comes back by itself, so after a restart the next write would succeed on a
+process that has none of your other routes. Name the process you mean, and that write is refused
+instead:
+
+```rust,no_run
+use ironbgp_client::{DaemonClient, IronbgpClient, types::OriginateRouteParams};
+
+/// Originates `routes`; after a daemon restart, `all` of them.
+async fn block(
+    client: &mut IronbgpClient,
+    routes: Vec<OriginateRouteParams>,
+    all: impl Fn() -> Vec<OriginateRouteParams>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Err(error) = client.originate_routes(routes).await else {
+        return Ok(());
+    };
+    // Nothing was applied, and this is the process that runs now.
+    let Some(instance) = error.wrong_daemon_instance() else {
+        return Err(error.into());
+    };
+    client.expect_daemon_instance(Some(instance.clone()));
+    client.originate_routes(all()).await?;
+    client.complete_replay(&instance).await?;
+    Ok(())
+}
+```
+
+Set it first from `originated_routes()` or from the `Instance` event of a watch stream. It holds
+for the four calls that originate and withdraw, on this client. Each then first asks the daemon
+whether it honours the expectation, and returns `ClientError::Unsupported` if it is too old to.
 
 ### The limit on originated routes
 
@@ -546,6 +584,9 @@ connection failure (the gRPC channel is lazy).
 - **Construct the client inside a Tokio runtime.** `connect` and `connect_tls` do not
   open a connection (the channel is lazy), but they start a background task, and they
   panic if no Tokio runtime is running. `#[tokio::main]` or `Runtime::enter` is enough.
+- **A dead connection** is noticed within 50 seconds while a call is open, which a watch
+  stream always is: after 30 s without a word from the daemon the client sends an HTTP/2 PING, and
+  if that is not answered for 20 s the call fails.
 - **Message size.** The daemon takes requests up to 4 MiB encoded; a larger one fails
   with `OUT_OF_RANGE` before the method runs, so nothing is applied. The client accepts
   responses up to gRPC's default 4 MiB, and 8 MiB from the Origination service (one

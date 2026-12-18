@@ -296,6 +296,9 @@ pub(crate) enum Mutant {
     WholeTableInOneStep,
 
     // grpc.rs
+    /// `expect_daemon_instance_id` is ignored, as by a daemon before #644: a
+    /// write meant for the process before a restart is applied.
+    ExpectedInstanceIgnored,
     /// A whole-table gRPC listing holds a clone of the RIB snapshot from its
     /// start to its end, as before #107: a write meanwhile copies the RIB.
     ListingHoldsSnapshot,

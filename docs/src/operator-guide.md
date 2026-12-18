@@ -811,6 +811,18 @@ The rules a controller has to build on:
 - **Success means local acceptance.** An `OriginateRoute` that returns OK means
   the daemon holds the route, subject to best-path selection, export policy and
   next-hop resolution. It does not mean the router has it.
+- **Name the process you write to.** A gRPC channel reconnects by itself, so after
+  a restart your next write can succeed on a new process that has none of your other
+  routes. Read `daemon_instance_id` (from `ListOriginatedRoutes`, or the first event
+  of a watch stream), keep it, and send it with every write as
+  `expect_daemon_instance_id`; on a batch, once, not on its entries. Another process
+  refuses the write whole, with `FAILED_PRECONDITION` and the status detail
+  `WrongDaemonInstance`, which carries its own ID. Then send your whole set again, to
+  that ID. Look for the detail: `FAILED_PRECONDITION` without it is something else (an
+  exact next hop that cannot be honoured). In `ironbgp-client`:
+  `expect_daemon_instance` once, and `ClientError::wrong_daemon_instance()`. An older
+  daemon ignores the field: check `GetFeatures` for `FEATURE_EXPECT_DAEMON_INSTANCE`
+  (`ironbgp-client` does).
 - **Originated routes are lost on every restart.** `daemon_instance_id`
   (returned by `ListOriginatedRoutes`) changes when the process does; a
   controller that sees a new one must send its whole set again.
@@ -954,6 +966,23 @@ async fn reconcile(
     }
 }
 ```
+
+**Watching instead of asking.** Between full passes, a controller can follow the
+daemon with `WatchRoutes` (`peer_address = "local"` limits the snapshot to originated
+routes) and `WatchPeers`:
+
+1. Open the stream. Its first event carries the `daemon_instance_id`, whatever the event
+   is, also when the table is empty. (`ironbgp-client` gives it as `RouteEvent::Instance`
+   and `PeerEvent::Instance`.)
+2. If it is not the ID you replayed to, the daemon restarted: send the whole set again,
+   with the new ID as `expect_daemon_instance_id`, then `CompleteReplay`.
+3. Apply the events to your view until the stream ends. It ends when the process does; a
+   stream cannot be resumed, so discard the view and go to 1, with a growing pause.
+4. Turn on HTTP/2 keepalives in your gRPC client. A host that loses power ends nothing: the
+   stream stays open and silent, as it does when nothing changes. `ironbgp-client` sends a
+   PING after 30 s of silence while a call is open and gives up 20 s later.
+5. Still run a full comparison now and then. It finds what a controller's own mistakes, or
+   another writer, changed.
 
 `IronbgpClient::connect("http://127.0.0.1:50051")` connects over loopback;
 `IronbgpClient::connect_tls` with a `ClientTls` for mutual TLS
@@ -1205,6 +1234,7 @@ with the exact log line, is in [Troubleshooting](deploy/troubleshooting.md).
 | Route in `list-originated` but not advertised | Its next hop does not resolve in `next_hop_table` | Give the host a route to it, or use the session address as next hop; remove any blackhole route covering it |
 | Router has our address as next hop, not the controller's | `originated_next_hop_v4 = "rewrite"`, the default | Signal blocks by community, or set `"preserve"` on that peer |
 | `OriginateRoute` fails `FAILED_PRECONDITION` | An exact next hop was asked for and some established peer would get another | As above |
+| A write fails `FAILED_PRECONDITION`, `expect_daemon_instance_id is not this process's` | The daemon restarted since the controller read the ID; nothing was applied | Have the controller send its whole set again, with the new ID |
 | `OriginateRoutes` fails `OUT_OF_RANGE` | The request is over 4 MiB | Split the batch |
 | An origination fails `RESOURCE_EXHAUSTED` naming `max_originated_routes_v4`/`_v6` | The call would pass the limit on originated routes; nothing of it was applied | `ironbgp route limits` shows the limit and the count. Withdraw what is no longer needed. If the table is meant to be that large, raise the limit, and the router's maximum-prefix first |
 | A call fails `ABORTED`, `… requests of this kind (…) are in progress` | More calls of that kind at once than the daemon works on; nothing of it was applied | Send it again after a pause; send fewer at once. `ironbgpd_management_requests_refused_total{kind}` counts them |

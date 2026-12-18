@@ -96,7 +96,10 @@ fn batch_of(bytes: usize) -> Vec<OriginateRouteRequest> {
         size += field;
         routes.push(next);
     }
-    let request = OriginateRoutesRequest { routes };
+    let request = OriginateRoutesRequest {
+        routes,
+        expect_daemon_instance_id: None,
+    };
     assert!(request.encoded_len() <= bytes);
     request.routes
 }
@@ -192,7 +195,10 @@ async fn singles_during(routes: Vec<OriginateRouteRequest>, limits: HoldLimits) 
         },
     );
     let response = batch
-        .originate_routes(Request::new(OriginateRoutesRequest { routes }))
+        .originate_routes(Request::new(OriginateRoutesRequest {
+            routes,
+            expect_daemon_instance_id: None,
+        }))
         .await
         .unwrap()
         .into_inner();
@@ -480,6 +486,7 @@ async fn order_case(
             batched
                 .originate_routes(Request::new(OriginateRoutesRequest {
                     routes: entries.iter().map(|&(i, med)| route(i, med)).collect(),
+                    expect_daemon_instance_id: None,
                 }))
                 .await
                 .map(|r| r.into_inner().count)
@@ -487,6 +494,7 @@ async fn order_case(
             batched
                 .withdraw_originated_routes(Request::new(WithdrawOriginatedRoutesRequest {
                     prefixes: entries.iter().map(|&(i, _)| prefix(i)).collect(),
+                    expect_daemon_instance_id: None,
                 }))
                 .await
                 .map(|r| r.into_inner().count)
@@ -517,7 +525,10 @@ async fn order_case(
                     Single::Withdraw(i) => {
                         plain
                             .withdraw_originated_route(Request::new(
-                                WithdrawOriginatedRouteRequest { prefix: prefix(i) },
+                                WithdrawOriginatedRouteRequest {
+                                    prefix: prefix(i),
+                                    expect_daemon_instance_id: None,
+                                },
                             ))
                             .await
                             .unwrap();
@@ -549,12 +560,14 @@ async fn order_case(
         if originate {
             one.originate_routes(Request::new(OriginateRoutesRequest {
                 routes: entries.iter().map(|&(i, med)| route(i, med)).collect(),
+                expect_daemon_instance_id: None,
             }))
             .await
             .unwrap();
         } else {
             one.withdraw_originated_routes(Request::new(WithdrawOriginatedRoutesRequest {
                 prefixes: entries.iter().map(|&(i, _)| prefix(i)).collect(),
+                expect_daemon_instance_id: None,
             }))
             .await
             .unwrap();
@@ -645,6 +658,7 @@ async fn the_later_of_a_batch_entry_and_a_single_change_stays() {
     let plain = OriginationServiceImpl::new(Arc::clone(&state));
     let request = Request::new(OriginateRoutesRequest {
         routes: entries.iter().map(|&(i, med)| route(i, med)).collect(),
+        expect_daemon_instance_id: None,
     });
     // Owns the service, so that the pause channel closes when the call ends.
     let call = async move { batched.originate_routes(request).await };
@@ -711,6 +725,7 @@ async fn a_shutdown_part_way_stops_the_batch_and_says_how_much_was_applied() {
             OriginationServiceImpl::new(Arc::clone(&state))
                 .originate_routes(Request::new(OriginateRoutesRequest {
                     routes: routes.clone(),
+                    expect_daemon_instance_id: None,
                 }))
                 .await
                 .unwrap();
@@ -724,6 +739,7 @@ async fn a_shutdown_part_way_stops_the_batch_and_says_how_much_was_applied() {
                 batched
                     .withdraw_originated_routes(Request::new(WithdrawOriginatedRoutesRequest {
                         prefixes: routes.iter().map(|r| r.prefix.clone()).collect(),
+                        expect_daemon_instance_id: None,
                     }))
                     .await
                     .map(drop)
@@ -731,6 +747,7 @@ async fn a_shutdown_part_way_stops_the_batch_and_says_how_much_was_applied() {
                 batched
                     .originate_routes(Request::new(OriginateRoutesRequest {
                         routes: routes.clone(),
+                        expect_daemon_instance_id: None,
                     }))
                     .await
                     .map(drop)
@@ -788,6 +805,7 @@ async fn a_shutdown_before_the_first_hold_applies_nothing() {
     let status = batched
         .originate_routes(Request::new(OriginateRoutesRequest {
             routes: (0..5).map(entry).collect(),
+            expect_daemon_instance_id: None,
         }))
         .await
         .expect_err("refused");
@@ -817,6 +835,7 @@ async fn a_cancelled_batch_leaves_exactly_its_first_entries() {
     let mut call = Box::pin(
         batched.originate_routes(Request::new(OriginateRoutesRequest {
             routes: routes.clone(),
+            expect_daemon_instance_id: None,
         })),
     );
     let mut pauses = 0;
@@ -927,12 +946,14 @@ async fn a_withdrawal_cut_off_before_it_is_applied_leaves_the_route_in_the_store
             if batch {
                 svc.withdraw_originated_routes(Request::new(WithdrawOriginatedRoutesRequest {
                     prefixes: vec![prefix.clone()],
+                    expect_daemon_instance_id: None,
                 }))
                 .await
                 .map(drop)
             } else {
                 svc.withdraw_originated_route(Request::new(WithdrawOriginatedRouteRequest {
                     prefix: prefix.clone(),
+                    expect_daemon_instance_id: None,
                 }))
                 .await
                 .map(drop)
@@ -1127,6 +1148,7 @@ async fn with_a_store_a_single_change_between_two_holds_does_not_wait_for_the_ba
             plain
                 .originate_routes(Request::new(OriginateRoutesRequest {
                     routes: routes.clone(),
+                    expect_daemon_instance_id: None,
                 }))
                 .await
                 .unwrap();
@@ -1146,12 +1168,16 @@ async fn with_a_store_a_single_change_between_two_holds_does_not_wait_for_the_ba
                 batched
                     .withdraw_originated_routes(Request::new(WithdrawOriginatedRoutesRequest {
                         prefixes: routes.iter().map(|r| r.prefix.clone()).collect(),
+                        expect_daemon_instance_id: None,
                     }))
                     .await
                     .map(drop)
             } else {
                 batched
-                    .originate_routes(Request::new(OriginateRoutesRequest { routes }))
+                    .originate_routes(Request::new(OriginateRoutesRequest {
+                        routes,
+                        expect_daemon_instance_id: None,
+                    }))
                     .await
                     .map(drop)
             }
@@ -1251,6 +1277,7 @@ async fn singles_with_store(routes: Vec<OriginateRouteRequest>, withdraw: bool) 
         stored(&state, &store, batch::Holds::default())
             .originate_routes(Request::new(OriginateRoutesRequest {
                 routes: routes.clone(),
+                expect_daemon_instance_id: None,
             }))
             .await
             .unwrap();
@@ -1307,6 +1334,7 @@ async fn singles_with_store(routes: Vec<OriginateRouteRequest>, withdraw: bool) 
         batch
             .withdraw_originated_routes(Request::new(WithdrawOriginatedRoutesRequest {
                 prefixes: routes.iter().map(|r| r.prefix.clone()).collect(),
+                expect_daemon_instance_id: None,
             }))
             .await
             .unwrap()
@@ -1314,7 +1342,10 @@ async fn singles_with_store(routes: Vec<OriginateRouteRequest>, withdraw: bool) 
             .count
     } else {
         batch
-            .originate_routes(Request::new(OriginateRoutesRequest { routes }))
+            .originate_routes(Request::new(OriginateRoutesRequest {
+                routes,
+                expect_daemon_instance_id: None,
+            }))
             .await
             .unwrap()
             .into_inner()
@@ -1540,6 +1571,7 @@ async fn store_order_case(
                 batched
                     .originate_routes(Request::new(OriginateRoutesRequest {
                         routes: entries.iter().map(|&(i, med)| route(i, med)).collect(),
+                        expect_daemon_instance_id: None,
                     }))
                     .await
                     .map(drop)
@@ -1547,6 +1579,7 @@ async fn store_order_case(
                 batched
                     .withdraw_originated_routes(Request::new(WithdrawOriginatedRoutesRequest {
                         prefixes: entries.iter().map(|&(i, _)| prefix(i)).collect(),
+                        expect_daemon_instance_id: None,
                     }))
                     .await
                     .map(drop)
@@ -1582,7 +1615,7 @@ async fn store_order_case(
                             }
                             Single::Withdraw(i) => plain
                                 .withdraw_originated_route(Request::new(
-                                    WithdrawOriginatedRouteRequest { prefix: prefix(i) },
+                                    WithdrawOriginatedRouteRequest { prefix: prefix(i), expect_daemon_instance_id: None },
                                 ))
                                 .await
                                 .map(drop),
@@ -1743,6 +1776,7 @@ async fn with_a_store_a_batch_stopped_by_a_shutdown_leaves_the_store_the_rib() {
             stored(&state, &store, batch::Holds::default())
                 .originate_routes(Request::new(OriginateRoutesRequest {
                     routes: routes.clone(),
+                    expect_daemon_instance_id: None,
                 }))
                 .await
                 .unwrap();
@@ -1765,12 +1799,16 @@ async fn with_a_store_a_batch_stopped_by_a_shutdown_leaves_the_store_the_rib() {
                 batched
                     .withdraw_originated_routes(Request::new(WithdrawOriginatedRoutesRequest {
                         prefixes: routes_.iter().map(|r| r.prefix.clone()).collect(),
+                        expect_daemon_instance_id: None,
                     }))
                     .await
                     .map(drop)
             } else {
                 batched
-                    .originate_routes(Request::new(OriginateRoutesRequest { routes: routes_ }))
+                    .originate_routes(Request::new(OriginateRoutesRequest {
+                        routes: routes_,
+                        expect_daemon_instance_id: None,
+                    }))
                     .await
                     .map(drop)
             }
@@ -1839,8 +1877,12 @@ async fn with_a_store_a_batch_cut_off_after_writing_leaves_the_store_a_superset(
     );
     let routes: Vec<_> = (0..4).map(|i| route(i, 1)).collect();
     let held = state.write().await;
-    let mut call =
-        Box::pin(batched.originate_routes(Request::new(OriginateRoutesRequest { routes })));
+    let mut call = Box::pin(
+        batched.originate_routes(Request::new(OriginateRoutesRequest {
+            routes,
+            expect_daemon_instance_id: None,
+        })),
+    );
     let end = tokio::time::timeout(Duration::from_secs(30), async {
         tokio::select! {
             biased;
@@ -1867,6 +1909,7 @@ async fn with_a_store_a_batch_cut_off_after_writing_leaves_the_store_a_superset(
     plain
         .withdraw_originated_route(Request::new(WithdrawOriginatedRouteRequest {
             prefix: prefix(0),
+            expect_daemon_instance_id: None,
         }))
         .await
         .unwrap();
@@ -1931,7 +1974,10 @@ fn a_single_change_that_waited_past_one_batch_hold_is_counted_and_logged() {
                 // Two holds of one batch are past the bound.
                 let journal = store.journal().await;
                 let mut single = std::pin::pin!(plain.withdraw_originated_route(Request::new(
-                    WithdrawOriginatedRouteRequest { prefix: prefix(0) }
+                    WithdrawOriginatedRouteRequest {
+                        prefix: prefix(0),
+                        expect_daemon_instance_id: None
+                    }
                 )));
                 let first = std::future::poll_fn(|cx| Poll::Ready(single.as_mut().poll(cx))).await;
                 assert!(first.is_pending(), "precondition: queued for the journal");
@@ -2221,6 +2267,7 @@ async fn applied_before_flush_case() -> Vec<String> {
             service
                 .originate_routes(Request::new(OriginateRoutesRequest {
                     routes: (0..10).map(|i| route(i, 1)).collect(),
+                    expect_daemon_instance_id: None,
                 }))
                 .await
                 .map(drop)
@@ -2273,6 +2320,7 @@ async fn answered_before_flush_case() -> Vec<String> {
     plain
         .originate_routes(Request::new(OriginateRoutesRequest {
             routes: (0..10).map(|i| route(i, 1)).collect(),
+            expect_daemon_instance_id: None,
         }))
         .await
         .unwrap();
@@ -2285,6 +2333,7 @@ async fn answered_before_flush_case() -> Vec<String> {
             service
                 .withdraw_originated_route(Request::new(WithdrawOriginatedRouteRequest {
                     prefix: prefix(200),
+                    expect_daemon_instance_id: None,
                 }))
                 .await
                 .map(drop)
@@ -2303,6 +2352,7 @@ async fn answered_before_flush_case() -> Vec<String> {
             service
                 .withdraw_originated_routes(Request::new(WithdrawOriginatedRoutesRequest {
                     prefixes: (0..10).map(prefix).collect(),
+                    expect_daemon_instance_id: None,
                 }))
                 .await
                 .map(drop)
@@ -2369,6 +2419,7 @@ async fn one_flush_covers_every_write_made_while_the_last_was_under_way() {
             plain
                 .withdraw_originated_route(Request::new(WithdrawOriginatedRouteRequest {
                     prefix: prefix(0),
+                    expect_daemon_instance_id: None,
                 }))
                 .await
                 .unwrap();
@@ -2386,6 +2437,7 @@ async fn one_flush_covers_every_write_made_while_the_last_was_under_way() {
                 plain
                     .withdraw_originated_route(Request::new(WithdrawOriginatedRouteRequest {
                         prefix: prefix(i),
+                        expect_daemon_instance_id: None,
                     }))
                     .await
                     .unwrap();
@@ -2408,6 +2460,7 @@ async fn one_flush_covers_every_write_made_while_the_last_was_under_way() {
     plain
         .withdraw_originated_route(Request::new(WithdrawOriginatedRouteRequest {
             prefix: prefix(9),
+            expect_daemon_instance_id: None,
         }))
         .await
         .unwrap();
@@ -2579,6 +2632,7 @@ async fn failed_flush_case(fail_at: u64) -> Vec<String> {
     )
     .originate_routes(Request::new(OriginateRoutesRequest {
         routes: (0..10).map(|i| route(i, 1)).collect(),
+        expect_daemon_instance_id: None,
     }))
     .await
     .unwrap();
@@ -2605,6 +2659,7 @@ async fn failed_flush_case(fail_at: u64) -> Vec<String> {
     plain
         .withdraw_originated_route(Request::new(WithdrawOriginatedRouteRequest {
             prefix: prefix(200),
+            expect_daemon_instance_id: None,
         }))
         .await
         .unwrap();
@@ -2710,6 +2765,7 @@ async fn power_cut_case(
                     service
                         .withdraw_originated_route(Request::new(WithdrawOriginatedRouteRequest {
                             prefix: prefix(i),
+                            expect_daemon_instance_id: None,
                         }))
                         .await
                         .unwrap();
@@ -2743,12 +2799,14 @@ async fn power_cut_case(
     batched
         .originate_routes(Request::new(OriginateRoutesRequest {
             routes: (0..n).map(|i| route(i, 7)).collect(),
+            expect_daemon_instance_id: None,
         }))
         .await
         .unwrap();
     batched
         .withdraw_originated_routes(Request::new(WithdrawOriginatedRoutesRequest {
             prefixes: (0..n).step_by(2).map(prefix).collect(),
+            expect_daemon_instance_id: None,
         }))
         .await
         .unwrap();
@@ -2816,6 +2874,7 @@ async fn a_power_cut_during_a_load_starts_with_what_was_flushed() {
     stored(&state, &store, batch::Holds::default())
         .originate_routes(Request::new(OriginateRoutesRequest {
             routes: (0..50).map(|i| route(i, 1)).collect(),
+            expect_daemon_instance_id: None,
         }))
         .await
         .unwrap();
@@ -2835,6 +2894,7 @@ async fn a_power_cut_during_a_load_starts_with_what_was_flushed() {
             service
                 .originate_routes(Request::new(OriginateRoutesRequest {
                     routes: (50..120).map(|i| route(i, 2)).collect(),
+                    expect_daemon_instance_id: None,
                 }))
                 .await
                 .map(drop)

@@ -201,7 +201,8 @@ service PeerService {
   rpc GetPeer(GetPeerRequest) returns (PeerState);
   /// Streams peer state changes. Sends the current state of all peers first
   /// (PEER_EVENT_CURRENT per peer, then PEER_EVENT_END_INITIAL), then streams
-  /// live PEER_EVENT_CHANGED events as sessions transition.
+  /// live PEER_EVENT_CHANGED events as sessions transition. The first event
+  /// names the process (PeerEvent.daemon_instance_id), also with no peers.
   rpc WatchPeers(WatchPeersRequest) returns (stream PeerEvent);
 
   /// Adds a new BGP peer at runtime without restarting the daemon.
@@ -279,7 +280,8 @@ service PeerService {
   /// Status codes:
   ///   INVALID_ARGUMENT    — daemon_instance_id is empty
   ///   FAILED_PRECONDITION — daemon_instance_id is not this process's: the
-  ///                         daemon restarted since it was read
+  ///                         daemon restarted since it was read. The detail
+  ///                         WrongDaemonInstance carries this process's
   rpc CompleteReplay(CompleteReplayRequest) returns (CompleteReplayResponse);
 }
 
@@ -378,6 +380,11 @@ message PeerEvent {
   PeerEventType type = 1;
   /// Present for CURRENT, CHANGED and REMOVED; absent for END_INITIAL.
   optional PeerState peer = 2;
+  /// On the first event of the stream, whatever its type, the process that
+  /// serves it: see ListOriginatedRoutesResponse.daemon_instance_id. Empty on
+  /// every later event: a stream never outlives its process. Empty on the
+  /// first event too from a daemon before ADR-100.
+  string daemon_instance_id = 3;
 }
 
 message WatchPeersRequest {}
@@ -532,6 +539,8 @@ service RibService {
   /// streams live ROUTE_EVENT_ANNOUNCED / ROUTE_EVENT_WITHDRAWN deltas.
   /// If peer_address is set, only routes from that peer are included in the
   /// snapshot; all deltas are delivered regardless (client-side filtering).
+  /// The first event names the process (RouteEvent.daemon_instance_id), also
+  /// with no routes.
   rpc WatchRoutes(WatchRoutesRequest) returns (stream RouteEvent);
 }
 
@@ -597,6 +606,11 @@ message RouteEvent {
   optional Route route            = 2;
   /// Present for WITHDRAWN; absent otherwise.
   optional string withdrawn_prefix = 3;
+  /// On the first event of the stream, whatever its type, the process that
+  /// serves it: see ListOriginatedRoutesResponse.daemon_instance_id. Empty on
+  /// every later event: a stream never outlives its process. Empty on the
+  /// first event too from a daemon before ADR-100.
+  string daemon_instance_id = 4;
 }
 
 message WatchRoutesRequest {
@@ -815,6 +829,19 @@ message OriginateRouteRequest {
   /// ListOriginatedRoutes to see the next hop in each peer's Adj-RIB-Out for
   /// the prefix, which may be a learned route's.
   NextHopRequirement next_hop_requirement = 9;
+  /// If set, originate only if this is the daemon process's
+  /// daemon_instance_id, as ListOriginatedRoutes or the first event of a
+  /// watch stream gave it. Otherwise the daemon restarted since, which loses
+  /// every originated route: the call fails with FAILED_PRECONDITION and the
+  /// detail WrongDaemonInstance, and nothing is originated. A controller that
+  /// sends it with every write cannot change one route of a process it has
+  /// not replayed the others to.
+  ///
+  /// Set but empty is an error. So is setting it on an entry of
+  /// OriginateRoutesRequest, which has a field of its own for the batch.
+  ///
+  /// A daemon without FEATURE_EXPECT_DAEMON_INSTANCE ignores it.
+  optional string expect_daemon_instance_id = 10;
 }
 
 message OriginateRouteResponse {
@@ -834,6 +861,9 @@ message OriginateRouteResponse {
 /// Parameters for a batch origination call.
 message OriginateRoutesRequest {
   repeated OriginateRouteRequest routes = 1;
+  /// For the whole batch, as OriginateRouteRequest.expect_daemon_instance_id:
+  /// if it is not this process's, no entry is originated.
+  optional string expect_daemon_instance_id = 2;
 }
 
 /// A few bytes whatever the batch or the number of peers (ADR-061), so a
@@ -864,6 +894,9 @@ message OriginatedRouteResult {
 message WithdrawOriginatedRouteRequest {
   /// Prefix in CIDR notation to withdraw.
   string prefix = 1;
+  /// As OriginateRouteRequest.expect_daemon_instance_id: if it is not this
+  /// process's, nothing is withdrawn.
+  optional string expect_daemon_instance_id = 2;
 }
 
 message WithdrawOriginatedRouteResponse {
@@ -873,6 +906,21 @@ message WithdrawOriginatedRouteResponse {
 
 message WithdrawOriginatedRoutesRequest {
   repeated string prefixes = 1;
+  /// For the whole batch, as OriginateRouteRequest.expect_daemon_instance_id:
+  /// if it is not this process's, nothing is withdrawn.
+  optional string expect_daemon_instance_id = 2;
+}
+
+/// Why a call that names a daemon process was refused with
+/// FAILED_PRECONDITION: the daemon_instance_id it expected is not this
+/// process's. Nothing was applied. The daemon restarted since the caller read
+/// the ID, and its originated routes are gone: replay them.
+///
+/// Carried as a detail of the status, as OriginationLimitExceeded is. No other
+/// FAILED_PRECONDITION carries it.
+message WrongDaemonInstance {
+  /// The process that refused.
+  string daemon_instance_id = 1;
 }
 
 message WithdrawOriginatedRoutesResponse {
@@ -1255,11 +1303,14 @@ service OriginationService {
   /// Status codes:
   ///   INVALID_ARGUMENT — prefix or next_hop is malformed, next_hop cannot be a
   ///                      next hop (see OriginateRouteRequest), an EXACT
-  ///                      request names no address, or an extended_community
-  ///                      entry is not exactly 8 bytes
+  ///                      request names no address, an extended_community
+  ///                      entry is not exactly 8 bytes, or
+  ///                      expect_daemon_instance_id is set but empty
   ///   FAILED_PRECONDITION — next_hop_requirement is EXACT and an established
   ///                      peer would be sent this route with a different next
-  ///                      hop; nothing was originated
+  ///                      hop; or, with the detail WrongDaemonInstance,
+  ///                      expect_daemon_instance_id is not this process's.
+  ///                      Nothing was originated
   ///   RESOURCE_EXHAUSTED — the route is new and would take its family past
   ///                      the daemon's max_originated_routes_v4/_v6; nothing
   ///                      was originated, and the routes originated before
@@ -1297,10 +1348,13 @@ service OriginationService {
   ///   INVALID_ARGUMENT — any entry has a malformed prefix, next_hop, or
   ///                      extended_community, or two entries name the same
   ///                      prefix (host bits ignored) with different routes;
-  ///                      identical repeats are accepted as one route. No
-  ///                      entry of the batch was originated
+  ///                      identical repeats are accepted as one route; or
+  ///                      expect_daemon_instance_id is set but empty, or set
+  ///                      on an entry. No entry of the batch was originated
   ///   FAILED_PRECONDITION — any EXACT entry cannot be honoured (see
-  ///                      OriginateRoute); no entry of the batch was originated
+  ///                      OriginateRoute); or, with the detail
+  ///                      WrongDaemonInstance, expect_daemon_instance_id is not
+  ///                      this process's. No entry of the batch was originated
   ///   RESOURCE_EXHAUSTED — the prefixes of the batch that are not originated
   ///                      yet, each counted once, would take a family past the
   ///                      daemon's max_originated_routes_v4/_v6; no entry of
@@ -1320,7 +1374,11 @@ service OriginationService {
   /// not previously originated.
   ///
   /// Status codes:
-  ///   INVALID_ARGUMENT — prefix is not valid CIDR notation
+  ///   INVALID_ARGUMENT — prefix is not valid CIDR notation, or
+  ///                      expect_daemon_instance_id is set but empty
+  ///   FAILED_PRECONDITION — expect_daemon_instance_id is not this process's
+  ///                      (with the detail WrongDaemonInstance); nothing was
+  ///                      withdrawn
   ///   ABORTED — too many withdrawals are in progress, or the request did not
   ///                      arrive in time; nothing was withdrawn. Send it again
   ///                      after a pause. Originations in progress are never the
@@ -1335,7 +1393,10 @@ service OriginationService {
   /// Status codes:
   ///   OUT_OF_RANGE — the request is over 4 MiB encoded; nothing was
   ///                      withdrawn. Split the batch
-  ///   INVALID_ARGUMENT — any prefix is not valid CIDR notation; nothing was
+  ///   INVALID_ARGUMENT — any prefix is not valid CIDR notation, or
+  ///                      expect_daemon_instance_id is set but empty; nothing
+  ///                      was withdrawn
+  ///   FAILED_PRECONDITION — as for WithdrawOriginatedRoute; nothing was
   ///                      withdrawn
   ///   ABORTED — as for WithdrawOriginatedRoute; nothing was withdrawn
   ///   UNAVAILABLE — the daemon began to shut down while withdrawing: the
@@ -1493,6 +1554,9 @@ enum Feature {
   /// OriginationService.GetOriginationLimits is served, and a refusal for a
   /// limit carries OriginationLimitExceeded (ADR-099).
   FEATURE_ORIGINATION_LIMITS = 5;
+  /// The OriginationService calls that change routes honour
+  /// expect_daemon_instance_id (ADR-100).
+  FEATURE_EXPECT_DAEMON_INSTANCE = 6;
 }
 
 message GetFeaturesRequest {}
