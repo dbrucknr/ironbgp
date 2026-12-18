@@ -56,6 +56,8 @@ pub struct Rig<'a> {
     /// New routes in requests the client was told were refused.
     refused: u64,
     pub checks: Vec<Check>,
+    /// An error the scenario makes ironbgpd log: part of such a line.
+    pub explained: Option<&'static str>,
     /// What the blame for a failure rests on.
     watch: Watch,
     /// Routes the receiver held at the last comparison.
@@ -127,6 +129,7 @@ impl<'a> Rig<'a> {
             ends_allowed: 0,
             refused: 0,
             checks: Vec::new(),
+            explained: None,
             watch: Watch::new(Instant::now(), Duration::ZERO),
             held: 0,
         };
@@ -501,12 +504,13 @@ impl<'a> Rig<'a> {
         self.check("wrong-attributes", phase, d.wrong.count == 0, wrong);
     }
 
-    /// The daemon must not have logged an error or a panic so far.
+    /// The daemon must not have logged an error or a panic so far, but for one
+    /// the scenario makes it log.
     pub fn judge_log(&mut self) {
         let (pass, detail) = match self.daemon.errors() {
-            Ok(errors) => match errors.first() {
+            Ok(errors) => match unexplained(&errors, self.explained).first() {
                 None => (true, "no error, no panic".to_string()),
-                Some(first) => (false, format!("{} such as: {first}", errors.len())),
+                Some(first) => (false, format!("such as: {first}")),
             },
             Err(e) => (false, e),
         };
@@ -671,5 +675,24 @@ impl<'a> Rig<'a> {
 
     pub fn read(&self, how: Reading) {
         self.receiver.read(how);
+    }
+}
+
+/// The log lines in `errors` that the scenario does not account for.
+fn unexplained<'a>(errors: &'a [String], explained: Option<&str>) -> Vec<&'a String> {
+    let accounted = |l: &str| explained.is_some_and(|e| l.contains(e));
+    errors.iter().filter(|l| !accounted(l)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unexplained;
+
+    #[test]
+    fn only_the_error_a_scenario_causes_is_explained() {
+        let log = ["ERROR Send Hold Timer Expired: closing", "ERROR other"].map(String::from);
+        assert_eq!(unexplained(&log, None).len(), 2);
+        let left = unexplained(&log, Some("Send Hold Timer Expired"));
+        assert_eq!(left, [&log[1]]);
     }
 }

@@ -46,7 +46,8 @@ pub enum Reading {
     Full,
     /// At most this many octets a second.
     Slow(u32),
-    /// Not at all. With `keepalives` it still sends its own, as a router whose
+    /// Not at all, until told otherwise or the session ends: the next one is
+    /// read in full, as after a router's restart. With `keepalives` it still sends its own, as a router whose
     /// input is blocked may; without, it is silent, as a hung one is.
     Stopped { keepalives: bool },
 }
@@ -492,8 +493,11 @@ impl Session {
         // When the last message came, or when reading was resumed.
         let mut heard = Instant::now();
         let mut read_from = heard;
+        let mut how = *t.reading.borrow_and_update();
+        if matches!(how, Reading::Stopped { .. }) {
+            how = Reading::Full;
+        }
         loop {
-            let how = *t.reading.borrow_and_update();
             let (max, rate) = match how {
                 Reading::Slow(rate) => (SLOW_CHUNK.min(rate).max(1), Some(rate.max(1))),
                 _ => (u32::try_from(CHUNK).expect("small"), None),
@@ -509,6 +513,7 @@ impl Session {
                     return Ok("reset by the harness".into());
                 }
                 _ = t.reading.changed() => {
+                    how = *t.reading.borrow_and_update();
                     if stopped {
                         heard = Instant::now();
                     }
@@ -808,6 +813,19 @@ mod tests {
         assert_eq!(ends(&r), Vec::<String>::new());
         r.read(Reading::Full);
         assert!(holds(&r, &[1, 2]).await);
+    }
+
+    #[tokio::test]
+    async fn a_stop_ends_with_its_session() {
+        let (r, mut s) = session(30, Faults::default()).await;
+        s.send(wire::UPDATE, &announce(1)).await;
+        assert!(holds(&r, &[1]).await);
+        r.read(Reading::Stopped { keepalives: true });
+        r.reset();
+        assert!(ended(&r).await);
+        let mut s = connect(&r, 30).await;
+        s.send(wire::UPDATE, &announce(2)).await;
+        assert!(holds(&r, &[2]).await);
     }
 
     /// With a Hold Time of 15 s a KEEPALIVE is due every 5 s. One falls due

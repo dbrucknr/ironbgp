@@ -207,6 +207,10 @@ pub async fn reader(
             return vec![setup];
         }
     };
+    if reader == Reader::PausePastSendHold {
+        // Logged as an error, and the point of this reader.
+        rig.explained = Some("Send Hold Timer Expired");
+    }
     let empty = rig.daemon.rss_mib().unwrap_or(f64::NAN);
     let run = base(&mut rig).await;
     finish(&mut rig, &mut setup, run).await;
