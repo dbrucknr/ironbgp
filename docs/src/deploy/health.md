@@ -74,6 +74,7 @@ the next start removes them). Run it under systemd with
 | `replay_incomplete` | degraded | the replay timeout started the sessions and the controller has not called `CompleteReplay` since: [End-of-RIB](../glossary.md#end-of-rib) is withheld (ADR-062) | [Restart and persistence](../how/restart.md) |
 | `originated_store_corrupt`, `originated_store_unusable`, `originated_store_failed` | degraded | with `forwarding_state_after_crash = "store"`, the originated-route store was damaged, could not be read or removed, or a write to it failed; this start (or, for `_failed`, the next) clears the Forwarding State bit (ADR-073) | [Restart and persistence](../how/restart.md) |
 | `restart_detection_unavailable` | degraded | the restart marker (`restart_marker`) could not be read, created or flushed, so this start cannot tell a restart from a first start: the first OPENs have the Restart State bit clear as a fallback, which breaks RFC 4724 §4.1 if this is a restart (#531). `ironbgpd_gr_restart_detection{state="unavailable"}` is 1 | [Troubleshooting](troubleshooting.md#degraded-start-after-a-planned-restart) |
+| `originated_routes_near_limit` | degraded | a family has originated at least `originated_routes_warn_percent` (default 90) of `max_originated_routes_v4`/`_v6`. Nothing is wrong with the routes already originated, and the daemon stays ready; past the limit, new routes are refused (ADR-093) | [Troubleshooting](troubleshooting.md#near-the-limit-on-originated-routes) |
 
 A management call whose handler panics ends the process too (exit 1,
 `management_handler_panicked`): what it was changing may be half-changed. The
@@ -106,6 +107,8 @@ The ones to graph first:
 | `ironbgpd_bgp_sessions_terminated_total` | `peer`, `reason` | why sessions ended: `unclean`, `notification` (the peer sent one), `notification_sent`, `operator_stop`, `send_hold_timer_expired` |
 | `ironbgpd_bgp_adj_rib_in_prefixes` / `_adj_rib_out_prefixes` | `peer` | routes received from / sent to each peer |
 | `ironbgpd_bgp_loc_rib_prefixes`, `ironbgpd_bgp_originated_routes` | `afi` | best routes; routes this daemon originates |
+| `ironbgpd_originated_route_limit` | `afi` | `max_originated_routes_v4`/`_v6`; no series for a family without a limit |
+| `ironbgpd_originated_routes_refused_total` | `afi` | new routes refused because their call would have passed that limit |
 | `ironbgpd_bgp_outbound_pending_prefixes`, `ironbgpd_bgp_outbound_oldest_pending_seconds` | `peer`, `afi` | routes owed to a peer and not yet queued, and how long the oldest has waited |
 | `ironbgpd_watch_routes_pending_prefixes` | — | prefixes changed and not yet sent to `WatchRoutes` clients: how far behind slow watchers are |
 | `ironbgpd_watch_lagged_total` | `stream` | `WatchPeers` streams ended with `DATA_LOSS` for falling behind |
@@ -174,10 +177,20 @@ ironbgpd_replay_incomplete == 1 and ironbgpd_sessions_held == 0
 # API changes not saved: a restart would undo them
 increase(ironbgpd_sidecar_write_failures_total[1h]) > 0
 
+# Originations refused at max_originated_routes_v4/_v6 (page: these blocks are
+# not in place), and a table near the limit
+increase(ironbgpd_originated_routes_refused_total[5m]) > 0
+ironbgpd_bgp_originated_routes / ironbgpd_originated_route_limit >= 0.9
+
 # The RTR cache's answers have come within a quarter of max_answer_records:
 # raise it before one is refused (ADR-077)
 ironbgpd_rpki_answer_records / ironbgpd_rpki_answer_records_limit >= 0.75
 ```
+
+**Don't let `/readyz` restart the daemon.** It is for alerting and for a load
+balancer or an operator to read. A restart withdraws every originated route, or
+leaves them to the router's Graceful Restart timers, and cures none of the
+degraded reasons. A degraded daemon answers `200`.
 
 The thresholds are starting points, not tested recommendations. Also alert on
 the process exiting (from your supervisor), since a required task's loss ends

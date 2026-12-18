@@ -50,6 +50,8 @@ shutdown_mode     = "withdraw"
 shutdown_deadline = 20
 shutdown_message  = "ironbgpd: planned stop"
 fib_install       = false               # only if this host forwards nothing itself
+max_originated_routes_v4 = 1000000      # below the router's maximum-prefix limit
+max_originated_routes_v6 = 200000
 
 [[peers]]
 address         = "192.0.2.1"           # the router

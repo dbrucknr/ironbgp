@@ -49,6 +49,7 @@ pub(super) fn check(config: &DaemonConfig, report: &mut Report) {
     check_fib(config, report);
     check_forwarding_state(config, report);
     check_restart_marker(config, report);
+    check_originated_limit(config, report);
     if let Some(rpki) = &config.rpki {
         if rpki.host.trim().is_empty() {
             report.error(
@@ -192,6 +193,38 @@ fn check_restart_marker(config: &DaemonConfig, report: &mut Report) {
              §4.2). Set it to a path on persistent storage the daemon's user can write, such \
              as restart_marker = \"/var/lib/ironbgpd/restart-marker\"; see PILOT_RUNBOOK.md, \
              \"Where the restart marker goes\"",
+        );
+    }
+}
+
+/// ADR-093 (#621): a table that grows without a limit of its own meets one
+/// that removes every originated route at once, so leaving it unset is worth a
+/// warning; it stays allowed because it is how the daemon has always behaved.
+fn check_originated_limit(config: &DaemonConfig, report: &mut Report) {
+    let unset = match (
+        config.max_originated_routes_v4,
+        config.max_originated_routes_v6,
+    ) {
+        (Some(_), Some(_)) => None,
+        (None, Some(_)) => Some("max_originated_routes_v4"),
+        (Some(_), None) => Some("max_originated_routes_v6"),
+        (None, None) => Some("max_originated_routes_v4/max_originated_routes_v6"),
+    };
+    if let Some(field) = unset {
+        report.warning(
+            daemon(field),
+            "is not set: nothing limits how many routes the management API can originate. A \
+             table that outgrows the receiving router's maximum-prefix limit, or this host's \
+             memory, loses every originated route at once; set a limit below both (ADR-093)",
+        );
+    }
+    if !(1..=100).contains(&config.originated_routes_warn_percent) {
+        report.error(
+            daemon("originated_routes_warn_percent"),
+            format!(
+                "{} is not a percentage from 1 to 100",
+                config.originated_routes_warn_percent
+            ),
         );
     }
 }

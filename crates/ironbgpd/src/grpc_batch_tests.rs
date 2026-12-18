@@ -34,7 +34,7 @@ use crate::daemon::HoldLimits;
 use crate::lock_timing::trace::{self, Hold};
 use crate::shutdown::coordinator::Management as _;
 
-fn state() -> Arc<RwLock<DaemonState>> {
+pub(super) fn state() -> Arc<RwLock<DaemonState>> {
     let cfg: crate::config::Config = toml::from_str(
         "[daemon]\nlocal_as = 65001\nbgp_id = \"10.0.0.1\"\n\
          [[peers]]\naddress = \"10.0.0.2\"\nremote_as = 65002\n",
@@ -62,10 +62,11 @@ fn service(state: &Arc<RwLock<DaemonState>>, holds: batch::Holds) -> Origination
         state: Arc::clone(state),
         holds,
         store: None,
+        limit: OriginatedLimit::unlimited(),
     }
 }
 
-fn limits(prefixes: usize) -> HoldLimits {
+pub(super) fn limits(prefixes: usize) -> HoldLimits {
     HoldLimits {
         prefixes,
         time: Duration::from_secs(3600),
@@ -385,7 +386,7 @@ fn the_order_count_catches_a_wait_through_two_holds() {
 
 /// The prefixes the property draws from: few, so that single changes and
 /// batch entries often name the same one.
-fn prefix(i: u8) -> String {
+pub(super) fn prefix(i: u8) -> String {
     if i % 4 == 3 {
         format!(
             "{}/64",
@@ -396,7 +397,7 @@ fn prefix(i: u8) -> String {
     }
 }
 
-fn route(i: u8, med: u32) -> OriginateRouteRequest {
+pub(super) fn route(i: u8, med: u32) -> OriginateRouteRequest {
     let v6 = i % 4 == 3;
     OriginateRouteRequest {
         prefix: prefix(i),
@@ -414,10 +415,10 @@ enum Single {
 }
 
 /// The model: prefix to MED of every originated route.
-type Model = BTreeMap<String, u32>;
+pub(super) type Model = BTreeMap<String, u32>;
 
 /// What the daemon lists, as the model has it.
-async fn as_model(state: &Arc<RwLock<DaemonState>>) -> Model {
+pub(super) async fn as_model(state: &Arc<RwLock<DaemonState>>) -> Model {
     listing(state)
         .await
         .into_iter()
@@ -908,6 +909,7 @@ async fn a_withdrawal_cut_off_before_it_is_applied_leaves_the_route_in_the_store
             state: Arc::clone(&state),
             holds: batch::Holds::default(),
             store: store.clone(),
+            limit: OriginatedLimit::unlimited(),
         };
         svc.originate_route(Request::new(entry(0))).await.unwrap();
         let prefix = entry(0).prefix;
@@ -972,7 +974,7 @@ async fn a_withdrawal_cut_off_before_it_is_applied_leaves_the_route_in_the_store
 use crate::originated_store::{Opened, OriginatedStore, Waited};
 
 /// A new store at `dir`/store.
-fn new_store(dir: &tempfile::TempDir) -> (std::path::PathBuf, OriginatedStore) {
+pub(super) fn new_store(dir: &tempfile::TempDir) -> (std::path::PathBuf, OriginatedStore) {
     let path = dir.path().join("store");
     let (store, _) = OriginatedStore::open(&path, Arc::new(|_| {}));
     (path, store.expect("a new store"))
@@ -987,6 +989,7 @@ fn stored(
         state: Arc::clone(state),
         holds,
         store: Some(store.clone()),
+        limit: OriginatedLimit::unlimited(),
     }
 }
 
@@ -994,7 +997,7 @@ fn stored(
 /// the test's own reading of the format (ADR-073, "Records"): records in file
 /// order, the last for a prefix wins, a withdrawal removes it, a mark changes
 /// nothing here. Every record's checksum is checked.
-fn replayed(path: &std::path::Path) -> Model {
+pub(super) fn replayed(path: &std::path::Path) -> Model {
     let bytes = std::fs::read(path).unwrap();
     let mut at = crate::originated_store::HEADER_LEN;
     let mut model = Model::new();
@@ -1994,7 +1997,7 @@ fn a_single_change_that_waited_past_one_batch_hold_is_counted_and_logged() {
 /// A disk whose data flushes the test can hold and fail, and which records
 /// how far each finished flush reached: the bytes a power cut leaves.
 #[derive(Default)]
-struct Platter {
+pub(super) struct Platter {
     held: std::sync::Mutex<bool>,
     let_go: std::sync::Condvar,
     /// Flushes begun (past the hold), and whether one is held now.
@@ -2012,11 +2015,11 @@ struct Platter {
 }
 
 impl Platter {
-    fn hold(&self) {
+    pub(super) fn hold(&self) {
         *self.held.lock().unwrap() = true;
     }
 
-    fn let_go(&self) {
+    pub(super) fn let_go(&self) {
         *self.held.lock().unwrap() = false;
         self.let_go.notify_all();
     }
@@ -2062,7 +2065,7 @@ impl crate::owner_only_file::Disk for Platter {
 
 /// A new store at `dir`/store on a [`Platter`], with every failure it
 /// reports.
-fn platter_store(
+pub(super) fn platter_store(
     dir: &tempfile::TempDir,
 ) -> (
     std::path::PathBuf,
@@ -2161,7 +2164,7 @@ async fn lost_by_a_power_cut(
 /// Waits until `n` more tasks than `before` began to wait for a flush, or
 /// every one of `calls` has finished (a mutant that waits for nothing). A
 /// liveness bound only.
-async fn until_waiting(
+pub(super) async fn until_waiting(
     store: &OriginatedStore,
     before: u64,
     n: u64,
