@@ -14,6 +14,7 @@ use super::growth::{Growth, Point, Trend, growth, median};
 use super::latency::{During, Matcher, Summary, percentile, place, summarise};
 use super::logs::{Count, LINES_LOST, reviewed};
 use super::model::{HELD, HELD_CONTROL, TOGGLE, TOGGLE_CONTROL, locate};
+use super::performed;
 use super::plan::{Limits, Params, Plan};
 use super::records::{
     self as rec, Ask, Checkpoint, End, Phase, PhaseKind, ProcessEvent, Request, RouterRead, Sample,
@@ -343,6 +344,8 @@ fn complete(out: &mut Out, p: &Params, end: &End, phases: &[Phase], requests: &[
         bad.push(format!("{} request(s) without an answer", open.len()));
     }
     out.check(COMPLETE, "requests", format!("{n} requests"), &bad);
+    let done = performed::check(p, phases, requests);
+    out.check(COMPLETE, "workload", done.summary, &done.problems);
 }
 
 fn routes(out: &mut Out, dir: &Path, p: &Params, end: &End) {

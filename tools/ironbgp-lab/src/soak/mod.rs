@@ -28,6 +28,7 @@ pub mod logs;
 pub mod model;
 pub mod monitor;
 pub mod mrt;
+pub mod performed;
 pub mod plan;
 pub mod records;
 pub mod router;

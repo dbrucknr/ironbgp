@@ -158,6 +158,20 @@ fn run(name: &str, c: &Change) -> Run {
         }
         let bulk: Vec<Ipv4Addr> = (0..3).map(|i| Ipv4Addr::new(100, 64, 0, i)).collect();
         timed.push((t + 1.95, build::update(&[], &bulk)));
+        // Four bursts of two routes, a second apart.
+        for b in [12.0, 13.0, 14.0, 15.0] {
+            ask(t + b, "bulk", false, 0, 2, 0);
+            ask(
+                t + b + 0.3,
+                "bulk",
+                true,
+                0,
+                2,
+                u16::try_from(k + 1).unwrap(),
+            );
+            timed.push((t + b + 0.05, build::update(&bulk[..2], &[])));
+            timed.push((t + b + 0.35, build::update(&[], &bulk[..2])));
+        }
         timed.sort_by(|a, b| a.0.total_cmp(&b.0));
         for (t, m) in timed {
             send(&mut packets, t, &m);
@@ -615,6 +629,85 @@ fn a_run_stopped_early_is_incomplete() {
         t.replacen("\"error\":null", "\"error\":\"x\"", 1)
     });
     assert_eq!(failed(&j), [judge::COMPLETE]);
+}
+
+/// The planned workload must have been carried out, part by part. Each case
+/// leaves out or changes requests of cycle 2 (from t = 1040), or of all.
+#[test]
+fn a_workload_not_as_planned_is_not_complete() {
+    type Edit = fn(&mut Value) -> bool;
+    fn at(v: &Value) -> f64 {
+        v["t"].as_f64().unwrap()
+    }
+    fn bulk(v: &Value) -> bool {
+        v["set"] == "bulk"
+    }
+    let cases: [(&str, &str, Edit); 10] = [
+        ("no-bursts", "no burst of 2 routes ran", |v| {
+            !(bulk(v) && v["count"] == 2)
+        }),
+        ("a-burst-phase", "no burst in its last 4.0 s", |v| {
+            !(bulk(v) && (1052.0..1056.0).contains(&at(v)))
+        }),
+        // Bursts at 1052 and 1055 only: the second was due at 1053.
+        ("a-late-burst", "2.0 s late", |v| {
+            !(bulk(v) && (1053.0..1055.0).contains(&at(v)))
+        }),
+        ("small-bursts", "is not 2 routes withdrawn", |v| {
+            if bulk(v) && v["count"] == 2 {
+                v["count"] = json!(1);
+            }
+            true
+        }),
+        ("other-routes-back", "is not 2 routes withdrawn", |v| {
+            if bulk(v) && v["count"] == 2 && v["announce"] == true {
+                v["first"] = json!(1);
+            }
+            true
+        }),
+        ("part-of-a-load", "2 of 3 routes announced", |v| {
+            if bulk(v) && v["count"] == 3 && at(v) > 1039.0 {
+                v["count"] = json!(2);
+            }
+            true
+        }),
+        ("an-old-load", "0 of 3 routes announced", |v| {
+            if bulk(v) && v["count"] == 3 && at(v) > 1039.0 {
+                v["version"] = json!(1);
+            }
+            true
+        }),
+        ("no-singles-in-bursts", "0 single changes of 20", |v| {
+            !(v["set"] == "pool" && (1052.0..1056.0).contains(&at(v)))
+        }),
+        ("no-toggles", "0 probe blocks of 1", |v| {
+            v["set"] != "toggle"
+        }),
+        ("not-quiet", "1 request(s) in a quiet phase", |v| {
+            if v["set"] == "pool" && (1055.8..1056.0).contains(&at(v)) {
+                v["t"] = json!(1058.0);
+            }
+            true
+        }),
+    ];
+    for (name, says, keep) in cases {
+        let j = edited(name, rec::REQUESTS, |t| {
+            let mut gone = Vec::new();
+            let mut out = Vec::new();
+            for l in t.lines() {
+                let mut v: Value = serde_json::from_str(l).unwrap();
+                if v["ev"] == "ask" && !keep(&mut v) {
+                    gone.push(v["seq"].clone());
+                } else if !gone.contains(&v["seq"]) {
+                    out.push(v);
+                }
+            }
+            lines(&out)
+        });
+        assert!(failed(&j).contains(&judge::COMPLETE), "{name}");
+        let text = format!("{:#?}", j.findings);
+        assert!(text.contains(says), "{name}: {text}");
+    }
 }
 
 /// No record may be absent, or cut short, and the run pass.
