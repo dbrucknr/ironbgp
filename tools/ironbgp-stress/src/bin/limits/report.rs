@@ -1,7 +1,11 @@
 //! What a run found: its checks, the component a failure points to, and the
 //! report.
 
-use std::{collections::BTreeMap, fmt::Write as _, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fmt::Write as _,
+    time::{Duration, Instant},
+};
 
 /// One verdict on one phase.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -17,6 +21,75 @@ pub struct Check {
 pub struct Blame {
     pub component: &'static str,
     pub why: String,
+}
+
+/// How hard the receiver and the client worked in the current phase, and in
+/// the first one that failed. A case goes on after a failure, and by its end
+/// the figures of the failed phase would be gone.
+#[derive(Debug)]
+pub struct Watch {
+    from: Instant,
+    busy: Duration,
+    delivered: Option<f64>,
+    first: Option<Failure>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Failure {
+    pub phase: String,
+    /// The share of the phase the receiver spent working.
+    pub receiver_load: f64,
+    /// The longest an urgent block of the phase was late in leaving the client.
+    pub client_late: Duration,
+}
+
+impl Watch {
+    /// A phase starts at `from`, the receiver having worked for `busy` so far.
+    pub fn new(from: Instant, busy: Duration) -> Self {
+        Self {
+            from,
+            busy,
+            delivered: None,
+            first: None,
+        }
+    }
+
+    pub fn start(&mut self, from: Instant, busy: Duration) {
+        (self.from, self.busy, self.delivered) = (from, busy, None);
+    }
+
+    pub fn from(&self) -> Instant {
+        self.from
+    }
+
+    /// The share of the phase up to `at` the receiver spent working.
+    pub fn load(&self, at: Instant, busy: Duration) -> f64 {
+        let worked = busy.saturating_sub(self.busy).as_secs_f64();
+        worked / at.duration_since(self.from).as_secs_f64().max(1e-9)
+    }
+
+    /// The phase's routes have arrived, or had their time. What follows in it
+    /// is waiting, and would make a receiver that was the bottleneck look idle.
+    pub fn delivered(&mut self, at: Instant, busy: Duration) {
+        self.delivered = Some(self.load(at, busy));
+    }
+
+    /// A check failed in `phase`. Only the first counts: later ones may follow
+    /// from it.
+    pub fn failed(&mut self, phase: &str, at: Instant, busy: Duration, client_late: Duration) {
+        if self.first.is_none() {
+            let now = self.load(at, busy);
+            self.first = Some(Failure {
+                phase: phase.into(),
+                receiver_load: self.delivered.map_or(now, |d| d.max(now)),
+                client_late,
+            });
+        }
+    }
+
+    pub fn first(&self) -> Option<&Failure> {
+        self.first.as_ref()
+    }
 }
 
 /// What is known when something has failed.
@@ -216,6 +289,28 @@ mod tests {
             ..idle
         };
         assert_eq!(who(&garbled), "ironbgpd or the receiver");
+    }
+
+    /// The receiver is busy for 9.5 of the load's 10 s, then waits 5 s while
+    /// the table is checked. The load fails. Two idle phases follow, of which
+    /// one fails as well.
+    #[test]
+    fn the_blame_rests_on_the_phase_that_failed_first() {
+        let t = Instant::now();
+        let s = Duration::from_secs;
+        let mut w = Watch::new(t, s(0));
+        let busy = Duration::from_millis(9_500);
+        w.delivered(t + s(10), busy);
+        w.failed("load", t + s(15), busy, s(0));
+        w.start(t + s(15), busy);
+        w.failed("rest", t + s(18), busy, s(1));
+        w.start(t + s(20), busy);
+        let f = w.first().expect("it failed");
+        assert_eq!(f.phase, "load");
+        assert!((f.receiver_load - 0.95).abs() < 1e-9, "{f:?}");
+        assert_eq!(f.client_late, s(0));
+        // A new phase starts from what was done before it.
+        assert!(w.load(t + s(21), busy) < 1e-9);
     }
 
     #[test]

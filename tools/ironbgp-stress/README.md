@@ -299,7 +299,7 @@ allowed; on one connection, only one is.
 | `limit` | a request past `max_originated_routes_*` is accepted, or one that fits is refused (ADR-093). The route checks then show that a refused request changed nothing |
 | `refusals-reported` | the daemon counted other refusals than the client was told of |
 | `block-latency` | the p99 of urgent blocks, one every 20 ms, is over 500 ms during a load or burst, or 100 ms at rest, from when each was due to its arrival. Reported, not judged, while the receiver is slow or stopped |
-| `memory` | after a burst, RSS is not back within 5 % plus 16 MiB of its level before |
+| `memory` | after a burst, RSS is not back within 5 % plus 16 MiB of its level before. Growth smaller than that goes unseen here, and is the soak's to find |
 | `daemon-log` | ironbgpd logged an error or a panic |
 
 Each has a negative control, run by `limits controls`: a lost route, a stale

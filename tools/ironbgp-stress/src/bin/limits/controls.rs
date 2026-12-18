@@ -98,7 +98,7 @@ fn all(o: &Options) -> Vec<Control> {
         ),
         control(
             "memory that does not come back",
-            burst(Interference::KeepRoutes),
+            burst(Interference::BeforeAnyRoute),
             none,
             &["memory"],
         ),

@@ -61,7 +61,7 @@ pub struct Update {
 }
 
 /// The type and total length of the message at the start of `buf`, or `None`
-/// until its header is there.
+/// until its header is there. The length must suit the type (RFC 4271 §6.1).
 pub fn header(buf: &[u8]) -> Result<Option<(u8, usize)>, String> {
     let Some(h) = buf.get(..HEADER) else {
         return Ok(None);
@@ -72,6 +72,16 @@ pub fn header(buf: &[u8]) -> Result<Option<(u8, usize)>, String> {
     let len = usize::from(u16::from_be_bytes([h[16], h[17]]));
     if !(HEADER..=MAX_MESSAGE).contains(&len) {
         return Err(format!("message of length {len}"));
+    }
+    let fits = match h[18] {
+        OPEN => len >= 29,
+        UPDATE => len >= 23,
+        NOTIFICATION => len >= 21,
+        KEEPALIVE => len == HEADER,
+        other => return Err(format!("message of type {other}")),
+    };
+    if !fits {
+        return Err(format!("message of type {} and length {len}", h[18]));
     }
     Ok(Some((h[18], len)))
 }
@@ -371,6 +381,21 @@ mod tests {
         let mut long = message(UPDATE, &[0; 4]);
         long[16..18].copy_from_slice(&4097_u16.to_be_bytes());
         assert!(header(&long).is_err(), "4,097 octets");
+        // RFC 4271 §4.2 to §4.5: at least 29, 23 and 21 octets, and 19 exactly.
+        for (kind, body, fits) in [
+            (OPEN, 9, false),
+            (OPEN, 10, true),
+            (UPDATE, 3, false),
+            (UPDATE, 4, true),
+            (NOTIFICATION, 1, false),
+            (NOTIFICATION, 2, true),
+            (KEEPALIVE, 0, true),
+            (KEEPALIVE, 1, false),
+            (5, 4, false),
+        ] {
+            let m = message(kind, &vec![0; body]);
+            assert_eq!(header(&m).is_ok(), fits, "type {kind}, body of {body}");
+        }
     }
 
     /// RFC 4271 §4.2, RFC 5492 §4, RFC 4760 §8 and RFC 6793 §3.

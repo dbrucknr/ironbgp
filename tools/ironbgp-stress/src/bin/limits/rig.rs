@@ -18,7 +18,7 @@ use crate::{
     host::Guard,
     ledger::{Difference, Found, Ledger, Outcome, Request, Set, Want},
     receiver::{self, Faults, Reading, Receiver, SessionChange, Target},
-    report::{Blame, Check, Evidence, blame},
+    report::{Blame, Check, Evidence, Watch, blame},
     urgent::{Latency, Plan, Sample, Urgent, latency},
     wire,
     workload::cidr,
@@ -56,8 +56,8 @@ pub struct Rig<'a> {
     /// New routes in requests the client was told were refused.
     refused: u64,
     pub checks: Vec<Check>,
-    /// Between the last settled state and now: what the blame rests on.
-    busy_since: (Instant, Duration),
+    /// What the blame for a failure rests on.
+    watch: Watch,
     /// Routes the receiver held at the last comparison.
     pub held: usize,
 }
@@ -127,7 +127,7 @@ impl<'a> Rig<'a> {
             ends_allowed: 0,
             refused: 0,
             checks: Vec::new(),
-            busy_since: (Instant::now(), Duration::ZERO),
+            watch: Watch::new(Instant::now(), Duration::ZERO),
             held: 0,
         };
         rig.established(0).await?;
@@ -180,6 +180,8 @@ impl<'a> Rig<'a> {
             })
             .await?;
         }
+        let busy = self.receiver.state().counters.busy;
+        self.watch.delivered(Instant::now(), busy);
         tokio::time::sleep_until((from + MIN_SPAN).into()).await;
         Ok((full, Instant::now()))
     }
@@ -312,6 +314,13 @@ impl<'a> Rig<'a> {
     }
 
     pub fn check(&mut self, name: &'static str, phase: &str, pass: bool, detail: String) {
+        if !pass {
+            let of_phase = self.samples.iter().filter(|s| s.due >= self.watch.from());
+            let late = of_phase.map(|s| s.sent.saturating_duration_since(s.due));
+            let late = late.max().unwrap_or_default();
+            let busy = self.receiver.state().counters.busy;
+            self.watch.failed(phase, Instant::now(), busy, late);
+        }
         self.checks.push(Check {
             name,
             phase: phase.into(),
@@ -628,20 +637,19 @@ impl<'a> Rig<'a> {
         Ok(now)
     }
 
-    /// Starts the span the blame for a failure is worked out over.
+    /// Starts a phase, for the blame should it fail.
     pub fn mark(&mut self) {
-        self.busy_since = (Instant::now(), self.receiver.state().counters.busy);
+        let busy = self.receiver.state().counters.busy;
+        self.watch.start(Instant::now(), busy);
     }
 
-    /// The share of the time since [`mark`](Self::mark) the receiver spent
-    /// working.
+    /// The share of the phase so far the receiver spent working.
     pub fn receiver_load(&self) -> f64 {
-        let (at, busy) = self.busy_since;
-        let worked = self.receiver.state().counters.busy.saturating_sub(busy);
-        worked.as_secs_f64() / at.elapsed().as_secs_f64().max(1e-9)
+        let busy = self.receiver.state().counters.busy;
+        self.watch.load(Instant::now(), busy)
     }
 
-    /// Which component a failure now points to.
+    /// Which component the first failure points to.
     pub fn blame(&mut self) -> Blame {
         let unreadable = {
             let s = self.receiver.state();
@@ -650,14 +658,14 @@ impl<'a> Rig<'a> {
                 SessionChange::Established => false,
             })
         };
-        let late = self.samples.iter().map(|s| s.sent - s.due).max();
+        let first = self.watch.first().cloned();
         blame(&Evidence {
             guard_tripped: self.guard.check().is_err(),
             daemon_exit: self.daemon.exit(),
             receiver_alive: self.receiver.is_alive(),
             unreadable,
-            receiver_load: self.receiver_load(),
-            client_late: late.unwrap_or_default(),
+            receiver_load: first.as_ref().map_or(0.0, |f| f.receiver_load),
+            client_late: first.map_or(Duration::ZERO, |f| f.client_late),
         })
     }
 

@@ -155,8 +155,10 @@ pub enum Interference {
     Kill,
     /// One route gets attributes the client does not have on record.
     WrongAttributes,
-    /// The memory is judged while all of the burst's routes are held.
-    KeepRoutes,
+    /// The memory is judged while all of the burst's routes are held, and
+    /// against its level before the base table was loaded: a control's few
+    /// routes are no more than the allowance otherwise.
+    BeforeAnyRoute,
 }
 
 /// One connection's share of a burst, request after request.
@@ -205,6 +207,7 @@ pub async fn reader(
             return vec![setup];
         }
     };
+    let empty = rig.daemon.rss_mib().unwrap_or(f64::NAN);
     let run = base(&mut rig).await;
     finish(&mut rig, &mut setup, run).await;
     let go_on = setup.error.is_none();
@@ -212,7 +215,11 @@ pub async fn reader(
     if !go_on {
         return cases;
     }
-    let before = rig.daemon.rss_mib().unwrap_or(f64::NAN);
+    let before = if interference == Interference::BeforeAnyRoute {
+        empty
+    } else {
+        rig.daemon.rss_mib().unwrap_or(f64::NAN)
+    };
     let mut sharings = vec![Sharing::One];
     if options.connections > 1 {
         sharings.push(Sharing::Apart(options.connections));
@@ -266,6 +273,7 @@ async fn base(rig: &mut Rig<'_>) -> Result<(), String> {
     rig.stop_urgent().await;
     rig.settle("base table", t).await?;
     rig.start_urgent(None)?;
+    rig.mark();
     let t = Instant::now();
     tokio::time::sleep(REST).await;
     rig.stop_urgent().await;
@@ -365,7 +373,8 @@ impl Burst {
         }
 
         // Clean up: the base table is left, and the memory comes back.
-        let keep = (self.interference == Interference::KeepRoutes).then_some(1);
+        let keep = (self.interference == Interference::BeforeAnyRoute).then_some(1);
+        rig.mark();
         let t = Instant::now();
         rig.send(Set::Burst, 0..self.size, keep).await;
         rig.settle("after", t).await?;
