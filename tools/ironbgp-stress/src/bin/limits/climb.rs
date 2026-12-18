@@ -20,7 +20,7 @@ use crate::{
 
 /// How far above the step's size the route limit is set: room for the urgent
 /// blocks, and for a request that fits exactly.
-const HEADROOM: u32 = 8_000;
+pub const HEADROOM: u32 = 8_000;
 /// Blocks at rest are judged over this long.
 pub const REST: Duration = Duration::from_secs(3);
 
@@ -195,7 +195,6 @@ fn changes(o: &Options, routes: u32) -> u32 {
 /// limit is `routes + HEADROOM`.
 async fn at_the_limit(rig: &mut Rig<'_>, routes: u32, sabotage: Sabotage) -> Result<(), String> {
     let o = rig.options;
-    assert!(o.batch > HEADROOM, "--batch must be over {HEADROOM}");
     let refused = |rig: &Rig| {
         rig.last_outcomes()
             .all(|o| matches!(o, Outcome::Refused(_)))
