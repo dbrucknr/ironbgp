@@ -1416,7 +1416,7 @@ impl OriginationServiceImpl {
     #[cfg(test)]
     fn new(state: Arc<tokio::sync::RwLock<DaemonState>>) -> Self {
         Self {
-            instance: instance_of(&state),
+            instance: NO_INSTANCE.to_owned(),
             state,
             holds: batch::Holds::default(),
             store: None,
@@ -1545,12 +1545,10 @@ impl OriginationServiceImpl {
     }
 }
 
-/// The `daemon_instance_id` of `state`, which no one holds for writing.
+/// The `instance` of a service in a test that does not look at it. A service
+/// may be built while another holds the state lock, which has the real one.
 #[cfg(test)]
-fn instance_of(state: &tokio::sync::RwLock<DaemonState>) -> String {
-    let state = state.try_read().expect("no writer");
-    state.instance_id.to_string()
-}
+const NO_INSTANCE: &str = "not looked at";
 
 /// The store's records for originating `v4` and `v6`, keyed by the prefix
 /// the RIB stores (host bits cleared), each with the route as

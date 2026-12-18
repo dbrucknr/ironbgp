@@ -50,6 +50,9 @@ enum Op {
 /// A daemon with a limit, and the model of what it must originate.
 struct World {
     state: Arc<RwLock<DaemonState>>,
+    /// The state's `daemon_instance_id`, read once: later a batch may hold the
+    /// state lock.
+    instance: String,
     limit: Arc<OriginatedLimit>,
     max: [Option<usize>; 2],
     store: Option<(std::path::PathBuf, OriginatedStore)>,
@@ -82,9 +85,11 @@ impl World {
         let state = state();
         let limit = OriginatedLimit::new(max[0], max[1], 90);
         state.write().await.originated_limit = Arc::clone(&limit);
+        let instance = state.read().await.instance_id.to_string();
         let dir = tempfile::tempdir().unwrap();
         Self {
             state,
+            instance,
             limit,
             max,
             store: with_store.then(|| new_store(&dir)),
@@ -100,7 +105,7 @@ impl World {
     fn service(&self, holds: batch::Holds) -> OriginationServiceImpl {
         OriginationServiceImpl {
             state: Arc::clone(&self.state),
-            instance: instance_of(&self.state),
+            instance: self.instance.clone(),
             holds,
             store: self.store.as_ref().map(|(_, store)| store.clone()),
             limit: Arc::clone(&self.limit),
@@ -158,7 +163,7 @@ impl World {
             Ok(detail) => detail,
             Err(e) => return self.wrong.push(format!("{what}: {e}")),
         };
-        if detail.daemon_instance_id != instance_of(&self.state) {
+        if detail.daemon_instance_id != self.instance {
             self.wrong.push(format!("{what}: the detail: {detail:?}"));
         }
         let new: BTreeSet<String> = names(request)
@@ -344,7 +349,7 @@ impl World {
             .await
             .unwrap()
             .into_inner();
-        if limits.daemon_instance_id != instance_of(&self.state) {
+        if limits.daemon_instance_id != self.instance {
             self.wrong.push(format!("{when}: {limits:?}"));
         }
         for (f, limit) in [limits.ipv4, limits.ipv6].into_iter().enumerate() {
@@ -679,7 +684,7 @@ async fn a_batch_larger_than_the_room_is_told_the_limit_not_the_count() {
         assert_eq!(
             limit_detail(&status),
             Ok(proto::OriginationLimitExceeded {
-                daemon_instance_id: instance_of(&world.state),
+                daemon_instance_id: world.instance.clone(),
                 ipv4: Some(proto::ExceededOriginationLimit {
                     max_routes: 6,
                     originated: held.len() as u64,
