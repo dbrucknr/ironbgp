@@ -114,8 +114,8 @@ pub fn protect_socket<P: TcpMd5Port + ?Sized>(
         }
         Err(TcpMd5Error::Unsupported(reason)) => {
             let refusal = Md5NotEnforceable { peer, reason };
-            // Logged here because the session loop folds every connect error
-            // into `TcpFailed`; this is the only place that knows why.
+            // This host's fault, not the peer's, so at ERROR; the session logs
+            // the failed attempt as well.
             tracing::error!(%peer, reason = reason.label(), "{refusal}");
             Err(io::Error::new(io::ErrorKind::Unsupported, refusal))
         }
