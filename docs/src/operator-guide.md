@@ -339,8 +339,9 @@ third-party next hop toward an eBGP peer only on a shared subnet; the daemon
 does not check the subnet ([#351](https://github.com/dbrucknr/ironbgp/issues/351)).
 The controller can also demand exactly its next hop
 (`NEXT_HOP_REQUIREMENT_EXACT`), which fails the call if any established peer
-would be sent something else. `MULTI_EXIT_DISC` is never sent to an external
-peer.
+would be sent something else. A `MULTI_EXIT_DISC` the controller sets on a
+route it originates is sent to external peers; one on a learned route is not
+(RFC 4271 §5.1.4).
 
 **`graceful_restart_time` and `replay_timeout`.** With a non-zero restart time
 the router keeps our routes as stale while the session is down, for up to that

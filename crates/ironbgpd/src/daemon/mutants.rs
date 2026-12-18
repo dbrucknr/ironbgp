@@ -132,6 +132,9 @@ pub(crate) enum Mutant {
     /// A withdrawal of a prefix a request in flight is to replace frees its
     /// place for others, though the request will fill it again.
     OriginatedLimitForgetsWithdrawals,
+    /// The heartbeat logs what changed about the limit while it holds the
+    /// state lock, so a stalled log reader stops every writer (ADR-080, #623).
+    OriginatedLimitLoggedUnderTheLock,
     /// Every origination is accepted, whatever the limit, as before #621.
     OriginatedLimitUnchecked,
 

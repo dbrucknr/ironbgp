@@ -107,6 +107,56 @@ struct Said {
     near: [bool; 2],
 }
 
+/// One line for [`OriginatedLimit::log_changes`] to write.
+#[derive(Debug)]
+struct Change {
+    family: usize,
+    originated: usize,
+    limit: usize,
+    what: What,
+}
+
+#[derive(Debug)]
+enum What {
+    /// This many new routes were refused since the last line.
+    Refused(u64),
+    Near,
+    NoLongerNear,
+}
+
+impl Change {
+    fn log(self) {
+        let (afi, setting) = FAMILIES[self.family];
+        let Self {
+            originated, limit, ..
+        } = self;
+        match self.what {
+            What::Refused(refused) => tracing::warn!(
+                afi,
+                refused,
+                originated,
+                limit,
+                setting,
+                "originations refused: they would have passed the limit on originated routes"
+            ),
+            What::Near => tracing::warn!(
+                afi,
+                originated,
+                limit,
+                setting,
+                "originated routes are near their limit; past it originations are refused"
+            ),
+            What::NoLongerNear => tracing::info!(
+                afi,
+                originated,
+                limit,
+                setting,
+                "originated routes are no longer near their limit"
+            ),
+        }
+    }
+}
+
 /// A refused request: each limit it would pass, at least one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Refused(Vec<Over>);
@@ -318,55 +368,56 @@ impl OriginatedLimit {
     /// routes were refused since the last line. Called from the heartbeat;
     /// says something at most once per [`SUMMARY_INTERVAL`], so neither a
     /// controller that retries nor a count that hovers can flood the log.
+    ///
+    /// Not under the state lock: the write can wait for the log's reader
+    /// (ADR-080, #623). No lock of its own is held while it writes, either.
     pub(crate) fn log_changes(&self, now: Instant) {
+        for change in self.changes(now) {
+            change.log();
+        }
+    }
+
+    /// What [`Self::log_changes`] has to say at `now`. It counts as said: not
+    /// logging it loses it.
+    fn changes(&self, now: Instant) -> Vec<Change> {
+        let mut changes = Vec::new();
         if !self.is_set() {
-            return;
+            return changes;
         }
         let mut said = lock(&self.said);
         if said
             .at
             .is_some_and(|at| now.saturating_duration_since(at) < SUMMARY_INTERVAL)
         {
-            return;
+            return changes;
         }
-        for (f, (afi, setting)) in FAMILIES.iter().enumerate() {
-            let Some(limit) = self.max[f] else { continue };
-            let originated = self.originated[f].load(Ordering::Relaxed);
-            let refused = self.refused[f].swap(0, Ordering::Relaxed);
-            if refused > 0 {
-                said.at = Some(now);
-                tracing::warn!(
-                    afi,
-                    refused,
+        for family in 0..2 {
+            let Some(limit) = self.max[family] else {
+                continue;
+            };
+            let originated = self.originated[family].load(Ordering::Relaxed);
+            let mut say = |what| {
+                changes.push(Change {
+                    family,
                     originated,
                     limit,
-                    setting,
-                    "originations refused: they would have passed the limit on originated routes"
-                );
+                    what,
+                });
+            };
+            let refused = self.refused[family].swap(0, Ordering::Relaxed);
+            if refused > 0 {
+                say(What::Refused(refused));
             }
-            let near = self.near(f).is_some();
-            if near != said.near[f] {
-                said.at = Some(now);
-                said.near[f] = near;
-                if near {
-                    tracing::warn!(
-                        afi,
-                        originated,
-                        limit,
-                        setting,
-                        "originated routes are near their limit; past it originations are refused"
-                    );
-                } else {
-                    tracing::info!(
-                        afi,
-                        originated,
-                        limit,
-                        setting,
-                        "originated routes are no longer near their limit"
-                    );
-                }
+            let near = self.near(family).is_some();
+            if near != said.near[family] {
+                said.near[family] = near;
+                say(if near { What::Near } else { What::NoLongerNear });
             }
         }
+        if !changes.is_empty() {
+            said.at = Some(now);
+        }
+        changes
     }
 }
 
@@ -542,8 +593,10 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr};
 
     use ironbgp_types::{AsPath, NextHop, Nlri, Origin};
+    use tokio::sync::RwLock;
 
     use super::*;
+    use crate::daemon::mutants::{Mutant, activate};
     use crate::daemon::tests::make_state;
     use crate::log_capture::capture;
     use crate::originated_store::index;
@@ -747,5 +800,70 @@ mod tests {
         let said = captured.lines().len();
         limit.log_changes(t0 + SUMMARY_INTERVAL * 3);
         assert_eq!(captured.lines().len(), said);
+    }
+
+    /// Records for each line whether the state lock, and the limit's own
+    /// record of what it said, were free while it was written.
+    struct LockProbe {
+        state: Arc<RwLock<DaemonState>>,
+        limit: Arc<OriginatedLimit>,
+        free: Arc<Mutex<Vec<[bool; 2]>>>,
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LockProbe {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if event.metadata().target() == module_path!().trim_end_matches("::tests") {
+                self.free.lock().unwrap().push([
+                    self.state.try_write().is_ok(),
+                    self.limit.said.try_lock().is_ok(),
+                ]);
+            }
+        }
+    }
+
+    /// One heartbeat with a refusal and a family near its limit to log, and no
+    /// outbound work: for each of the two lines, which locks were free.
+    async fn locks_free_while_the_heartbeat_logs() -> Vec<[bool; 2]> {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        crate::log_capture::guard_interest();
+        // No peer, so nothing is owed to one.
+        let (mut state, _receivers) = make_state(64497, &[]);
+        let limit = OriginatedLimit::new(Some(1), None, 90);
+        state.originated_limit = Arc::clone(&limit);
+        originate(&mut state, 1);
+        limit.claim_single(&state.rib, key(2)).unwrap_err();
+        assert!(!state.has_outbound_work());
+        let state = Arc::new(RwLock::new(state));
+        let free = Arc::default();
+        let _guard =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(LockProbe {
+                state: Arc::clone(&state),
+                limit,
+                free: Arc::clone(&free),
+            }));
+        crate::daemon::event_loop::on_heartbeat(&state).await;
+        free.lock().unwrap().clone()
+    }
+
+    /// ADR-080, issue #623: a log reader that stalls must not hold up the
+    /// daemon, so the heartbeat writes these lines with no lock held; and it
+    /// writes them when no peer is owed anything, too.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_heartbeat_logs_the_limit_with_no_lock_held() {
+        assert_eq!(locks_free_while_the_heartbeat_logs().await, [[true; 2]; 2]);
+    }
+
+    /// Negative control: logged under the state lock again, the probe says so.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_lock_probe_sees_a_line_logged_under_the_state_lock() {
+        let _mutant = activate(Mutant::OriginatedLimitLoggedUnderTheLock);
+        assert_eq!(
+            locks_free_while_the_heartbeat_logs().await,
+            [[false, true]; 2]
+        );
     }
 }

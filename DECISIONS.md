@@ -6725,7 +6725,8 @@ Two properties of the write path make a plain "count, then apply" wrong:
 7. **Signals.** `ironbgpd_originated_route_limit{afi}`;
    `ironbgpd_originated_routes_refused_total{afi}`, the new routes refused in the family
    whose limit would be passed; a WARN when a family comes near its limit and for
-   refusals, at most once in 10 s.
+   refusals, at most once in 10 s. The heartbeat writes them after it releases the state
+   lock, so a stalled log reader cannot hold it (ADR-080).
 8. **Readiness.** From `originated_routes_warn_percent` (default 90) of a limit,
    `/readyz` reports `originated_routes_near_limit` as **degraded**: it still answers 200
    and is ready. It can never make the daemon not ready. A restart would withdraw every
