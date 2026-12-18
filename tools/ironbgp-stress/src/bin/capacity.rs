@@ -103,6 +103,8 @@ type Res<T> = Result<T, String>;
 
 #[path = "capacity/events.rs"]
 mod events;
+#[path = "capacity/sessions.rs"]
+mod sessions;
 
 // ── Topology ──────────────────────────────────────────────────────────────────
 
@@ -406,6 +408,11 @@ struct Args {
     /// its prefix is still awaited, so the phase must fail at the deadline.
     #[arg(long, hide = true)]
     change_ghost: bool,
+    /// Harness validation only: receiver 0 restarts its session during the
+    /// first dump without the judge being told, so the run must fail and name
+    /// the session's end, and the changes it delayed must be classed `outage`.
+    #[arg(long, hide = true)]
+    change_reset: bool,
     /// gr-expiry: the Restart Time receiver 0 advertises, in seconds.
     #[arg(long, default_value_t = 20)]
     gr_restart_time: u32,
@@ -557,12 +564,14 @@ async fn remove_container(name: &str) -> Res<()> {
 fn bird_config(i: usize, extended: bool, cli: bool) -> String {
     format!(
         "router id 10.255.255.{rid};\n\
-         log stderr {{ info, warning, error, fatal }};\n\
+         {log_time}\
+         log stderr all;\n\
          {cli}\
          protocol device {{ }}\n\
          # Host routes, so the recursive next hop resolves via the default route. Nothing exported.\n\
          {igp}\
          protocol bgp dut {{\n\
+         {debug}\
          \x20 local {addr} port {port} as {asn};\n\
          \x20 neighbor {dut} port {dut_port} as {dut_as};\n\
          \x20 multihop;\n\
@@ -572,6 +581,8 @@ fn bird_config(i: usize, extended: bool, cli: bool) -> String {
          \x20 enable extended messages {ext};\n\
          \x20 {afi} {{ import all; export none; }};\n\
          }}\n",
+        log_time = sessions::BIRD_LOG_TIME,
+        debug = sessions::BIRD_DEBUG,
         afi = afi_label(),
         igp = match afi() {
             Afi::Ipv4 => "protocol kernel { ipv4 { import all; export none; }; learn; }\n",
@@ -1985,6 +1996,7 @@ async fn one_run(
         }
         let mon = Monitor::start();
         let t0 = Instant::now();
+        detail.sessions.open("live advertise", &all_receivers(), t0);
         for i in 0..receivers() {
             start_receiver(args, i, dir).await?;
         }
@@ -2058,6 +2070,7 @@ async fn one_run(
                 return Err(format!("live advertise: {e}"));
             }
         };
+        detail.sessions.close();
         let done = reached.iter().filter_map(|x| x.full).max().expect("full");
         m.insert("live_advertise.secs".into(), secs(done - st.t0));
         m.insert("live_advertise.cpu_secs".into(), st.cpu());
@@ -2110,6 +2123,7 @@ async fn one_run(
             // Lock holds from here to every receiver full are the dump's.
             let lock0 = lock_scrape(dut).await;
             let t0 = Instant::now();
+            detail.sessions.open("advertise", &all_receivers(), t0);
             for i in 0..receivers() {
                 start_receiver(args, i, dir).await?;
             }
@@ -2152,6 +2166,7 @@ async fn one_run(
                 detail.locks.push(("advertise".into(), h));
             }
             sleep(Duration::from_secs(2)).await;
+            detail.sessions.close();
             record_mem(m, pid, "advertised");
             if let (Some(rss), Some(base)) =
                 (m.get("advertised.rss_mib"), m.get("baseline.rss_mib"))
@@ -2204,6 +2219,9 @@ async fn one_run(
 
         // ── 3. Bursts ───────────────────────────────────────────────────────
         if args.phases.contains(&Phase::Burst) && args.burst_scales.contains(&scale) {
+            detail
+                .sessions
+                .open("burst", &all_receivers(), Instant::now());
             for &k in &args.bursts {
                 let extra: Vec<(IpAddr, u8)> = (0..k).map(burst_prefix).collect();
                 for rep in 1..=args.burst_reps {
@@ -2260,6 +2278,8 @@ async fn one_run(
             }
         }
 
+        detail.sessions.close();
+
         // ── 4. Reset receiver 0 ─────────────────────────────────────────────
         if args.phases.contains(&Phase::Reset) {
             // Read before the restart, not found in the wait's window.
@@ -2280,6 +2300,10 @@ async fn one_run(
             let est = r[0].established.expect("est");
             let full = r[0].full.expect("full");
             let full_done = r[0].full_done.expect("full");
+            // Receiver 0's new session, and the others throughout.
+            detail.sessions.open("reset", &[0], est);
+            detail.sessions.open("reset", &all_receivers()[1..], t0);
+            detail.sessions.close();
             m.insert("reset.secs".into(), secs(full - est));
             m.insert("reset.cpu_secs".into(), st.cpu());
             // Both counters are cumulative across the session reset (a
@@ -2896,6 +2920,9 @@ enum DumpClass {
     After,
     /// Neither shown (the dump ended within a scrape of the call).
     Boundary,
+    /// A receiver had no session while the change was under way: its time is
+    /// the outage's, not the daemon's (`sessions.rs`).
+    Outage,
 }
 
 impl DumpClass {
@@ -2904,6 +2931,7 @@ impl DumpClass {
             DumpClass::Mid => "mid-dump",
             DumpClass::After => "after-dump",
             DumpClass::Boundary => "boundary",
+            DumpClass::Outage => "outage",
         }
     }
 }
@@ -3359,6 +3387,7 @@ async fn change_during_dump(
     let mut teardown_api: Vec<f64> = Vec::new();
     let mut k = 0_u32;
     let mut ghost = args.change_ghost;
+    let mut reset = args.change_reset;
     for dump in 1..=args.change_dumps {
         // Every receiver drops its session and empties.
         let t_off = Instant::now();
@@ -3443,6 +3472,11 @@ async fn change_during_dump(
             // A fresh session at every receiver: a full table dump.
             let t_on = Instant::now();
             t_dump = Some(t_on);
+            detail.sessions.open(
+                format!("change-during-dump #{dump}"),
+                &all_receivers(),
+                t_on,
+            );
             for (i, c) in clis.iter_mut().enumerate() {
                 c.cmd("enable dut")
                     .await
@@ -3494,6 +3528,9 @@ async fn change_during_dump(
                 alive(guard, pid)?;
                 spawn(&mut set, permit, std::mem::take(&mut ghost));
                 started += 1;
+                if std::mem::take(&mut reset) {
+                    clis[0].cmd("restart dut").await?;
+                }
                 sleep(interval).await;
             }
             while !ended() {
@@ -3595,9 +3632,14 @@ async fn change_during_dump(
         for r in &mut records[first_record..] {
             r.class = classify(&probes, &up, r.start);
         }
+        let read = detail.sessions.read(&all_receivers()).await;
+        detail.sessions.classify(&mut records[first_record..], 0);
         let _ = std::fs::write(dir.join("dump-probes.tsv"), &probe_log);
         write_changes(dir, &records);
         phase?;
+        read?;
+        // The next dump's `disable dut` ends the sessions.
+        detail.sessions.close();
         let count = |c| {
             records[first_record..]
                 .iter()
@@ -3605,14 +3647,21 @@ async fn change_during_dump(
                 .count()
         };
         println!(
-            "  change-during-dump #{dump}: {} changes mid-dump, {} after, {} at the boundary",
+            "  change-during-dump #{dump}: {} changes mid-dump, {} after, {} at the boundary, \
+             {} during an outage",
             count(DumpClass::Mid),
             count(DumpClass::After),
-            count(DumpClass::Boundary)
+            count(DumpClass::Boundary),
+            count(DumpClass::Outage)
         );
     }
     #[allow(clippy::cast_precision_loss)]
-    for c in [DumpClass::Mid, DumpClass::After, DumpClass::Boundary] {
+    for c in [
+        DumpClass::Mid,
+        DumpClass::After,
+        DumpClass::Boundary,
+        DumpClass::Outage,
+    ] {
         let v = records.iter().filter(|r| r.class == c).count();
         m.insert(format!("change.{}.count", c.name()), v as f64);
     }
@@ -3940,6 +3989,8 @@ struct RunDetail {
     changes: Vec<ChangeRecord>,
     /// Lock histograms per window (`advertise`, `change-during-dump`).
     locks: Vec<(String, LockHists)>,
+    /// The receivers' sessions, and the spans in which they must hold.
+    sessions: sessions::SessionLog,
 }
 
 // ── Main ──────────────────────────────────────────────────────────────────────
@@ -4179,7 +4230,8 @@ fn render_changes(s: &mut String, outcomes: &[RunOutcome]) {
          API: call start to response. Visible at rI: call start until a reading of \
          receiver I that shows the change returned; resolution: the most that reading \
          can be late. Mid-dump: some receiver Established and not yet sent End-of-RIB \
-         when the call started; after-dump: every End-of-RIB sent; boundary: neither shown.\n"
+         when the call started; after-dump: every End-of-RIB sent; boundary: neither shown; outage: a \
+         receiver had no session while the change was under way.\n"
     );
     let mut head = String::from("| daemon | scale | class | op | n | API |");
     let mut rule = String::from("|---|---|---|---|---|---|");
@@ -4201,6 +4253,7 @@ fn render_changes(s: &mut String, outcomes: &[RunOutcome]) {
             (DumpClass::Mid, Some(false)),
             (DumpClass::After, None),
             (DumpClass::Boundary, None),
+            (DumpClass::Outage, None),
         ] {
             let v: Vec<&&ChangeRecord> = all
                 .iter()
@@ -4440,6 +4493,7 @@ async fn main() -> std::process::ExitCode {
                 guard.dut_pid.store(0, Ordering::Relaxed);
                 let exited = slot.as_mut().is_some_and(DutHandle::exited);
                 let res = run_verdict(res, guard.tripped.load(Ordering::Relaxed), exited);
+                let res = sessions::judge_run(res, &mut detail.sessions).await;
                 cleanup_all(&dir, slot).await;
                 if let Err(e) = &res {
                     println!("  FAILED: {e}");
