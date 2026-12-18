@@ -63,7 +63,7 @@ lines a day, and a peer that is simply down about 24. `failures` counts those
 left out too. It is not logged for a stop, for a connection ended with a
 NOTIFICATION, or for one the peer gave up for another connection
 (RFC 4271 §6.8). [Troubleshooting](troubleshooting.md#a-session-wont-establish)
-says what each cause means ([ADR-093](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md)).
+says what each cause means ([ADR-095](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md)).
 
 The NOTIFICATION lines cover sessions that never reach Established: a peer that
 refuses our OPEN with `OPEN Message Error/Bad Peer AS` logs a

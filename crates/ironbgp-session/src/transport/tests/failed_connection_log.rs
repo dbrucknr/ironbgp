@@ -1,5 +1,5 @@
 //! Issue #636: a connection that fails before Established is logged, with its
-//! cause and when the next attempt is due; repeats are bounded (ADR-093).
+//! cause and when the next attempt is due; repeats are bounded (ADR-095).
 //!
 //! What the delays are to be comes from RFC 4271 §8.2.2 and the configured
 //! timers: in Connect and `OpenSent`, `TcpConnectionFails` (Event 18) restarts

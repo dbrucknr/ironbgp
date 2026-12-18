@@ -1,5 +1,5 @@
 //! Which failed connections are logged at INFO, and which only at DEBUG
-//! (issue #636, ADR-093).
+//! (issue #636, ADR-095).
 //!
 //! A connection that fails before the session is Established is reported with
 //! its cause, because nothing else says why the session is down. A peer can

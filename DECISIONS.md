@@ -5360,7 +5360,7 @@ what peers and controllers send. The per-UPDATE summary (`daemon/route.rs`) and 
   §6.8) are logged the same way, with `connection="collision_candidate"` and no
   `fsm_state`: the candidate has no FSM of its own.
 
-*Amended 2026-12-18 (#636, ADR-093):* also `connection to the peer failed`, INFO or DEBUG, for
+*Amended 2026-12-18 (#636, ADR-095):* also `connection to the peer failed`, INFO or DEBUG, for
 a connection that fails before Established.
 
 The names come from RFC 4271 §4.5 ("If no appropriate Error Subcode is defined, then a zero
@@ -6672,7 +6672,7 @@ measurement workload (#589's `import_workload`), SipHash on `IpAddr` was about
 - `peer_maps_are_keyed_at_random` fails if the alias is changed to a hasher
   with fixed keys.
 
-## ADR-093 — A failed connection is logged with its cause; INFO lines that a peer can repeat are bounded by time
+## ADR-095 — A failed connection is logged with its cause; INFO lines that a peer can repeat are bounded by time
 
 **Date:** 2026-12-18
 **Status:** Accepted (issue #636).

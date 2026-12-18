@@ -1,5 +1,5 @@
 //! Issue #636: a peer that refuses the daemon's connection is in the log with
-//! nothing configured, `RUST_LOG` unset (ADR-079's default filter, ADR-093).
+//! nothing configured, `RUST_LOG` unset (ADR-079's default filter, ADR-095).
 //!
 //! The session crate's tests check what the line says and how often it is
 //! written; this one runs the binary, so that the filter is the daemon's own.
