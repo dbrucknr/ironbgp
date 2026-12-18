@@ -2300,8 +2300,9 @@ async fn one_run(
             let est = r[0].established.expect("est");
             let full = r[0].full.expect("full");
             let full_done = r[0].full_done.expect("full");
-            // Receiver 0's new session, and the others throughout.
-            detail.sessions.open("reset", &[0], est);
+            // The harness ends receiver 0's session once; the others must hold
+            // throughout.
+            detail.sessions.open_reset("reset", 0, t0);
             detail.sessions.open("reset", &all_receivers()[1..], t0);
             detail.sessions.close();
             m.insert("reset.secs".into(), secs(full - est));

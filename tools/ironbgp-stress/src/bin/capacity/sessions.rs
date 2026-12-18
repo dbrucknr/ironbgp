@@ -92,6 +92,8 @@ struct Window {
     /// `None` until the phase closes it: a phase that fails leaves its window
     /// open, so a session that ended is still named beside the failure.
     to: Option<Instant>,
+    /// The harness ends the session itself once: the first end is its own.
+    resets: bool,
 }
 
 /// One session of a receiver ending, and the next one starting.
@@ -163,7 +165,16 @@ impl SessionLog {
             receivers: receivers.to_vec(),
             from,
             to: None,
+            resets: false,
         });
+    }
+
+    /// From `from` on the harness ends receiver `i`'s session once, and the next
+    /// one must hold. Which that is comes from the log: the first session a
+    /// reading shows may already be a later one.
+    pub(super) fn open_reset(&mut self, name: impl Into<String>, i: usize, from: Instant) {
+        self.open(name, &[i], from);
+        self.windows.last_mut().expect("just opened").resets = true;
     }
 
     /// Closes every open window: what follows may end a session.
@@ -223,8 +234,9 @@ impl SessionLog {
                         w.name
                     ));
                 }
+                let mut own = w.resets;
                 for o in outages(events) {
-                    if o.down < from || o.down > to {
+                    if o.down < from || o.down > to || std::mem::take(&mut own) {
                         continue;
                     }
                     let back = o.up.map_or_else(
@@ -241,6 +253,12 @@ impl SessionLog {
                         secs(o.down.saturating_sub(from)),
                         w.name,
                         o.cause
+                    ));
+                }
+                if own {
+                    out.push(format!(
+                        "receiver {i}: its log does not show the harness's own reset in {}",
+                        w.name
                     ));
                 }
             }
@@ -378,12 +396,14 @@ bird: 1797623312.872594 [0001] <TRACE> dut: Connection lost (Connection refused)
             receivers: vec![0],
             from: at(t0, 10_000),
             to: Some(at(t0, 14_000)),
+            resets: false,
         });
         s.windows.push(Window {
             name: "dump 2".into(),
             receivers: vec![0],
             from: at(t0, 14_000),
             to: Some(at(t0, 20_000)),
+            resets: false,
         });
         assert_eq!(
             s.judge(),
@@ -405,6 +425,32 @@ bird: 1797623312.872594 [0001] <TRACE> dut: Connection lost (Connection refused)
                 "receiver 0: session ended 5.00 s into burst (Connection closed), not \
                  established again"
             ]
+        );
+    }
+
+    /// The peer's reset at 12.85 s is the harness's. The session after it lasts
+    /// until 20.91 s: an end that a reading of the third session, up at
+    /// 22.59 s, would never show.
+    #[test]
+    fn after_the_harness_s_own_reset_the_very_next_session_must_hold() {
+        let t0 = Instant::now();
+        let mut s = recorded(t0);
+        s.open_reset("reset", 0, at(t0, 12_000));
+        s.windows[0].to = Some(at(t0, 25_000));
+        assert_eq!(
+            s.judge(),
+            vec![
+                "receiver 0: session ended 8.91 s into reset (Shutdown requested), \
+                 established again after 1.68 s"
+            ]
+        );
+        s.windows[0].to = Some(at(t0, 20_000));
+        assert_eq!(s.judge(), Vec::<String>::new());
+        // A reset that the log does not show proves nothing.
+        s.windows[0].from = at(t0, 14_000);
+        assert_eq!(
+            s.judge(),
+            vec!["receiver 0: its log does not show the harness's own reset in reset"]
         );
     }
 
