@@ -598,3 +598,25 @@ the hand-over under the journal, and the same A/B passed 60 of 60.
 - Does the test compare a stamp from one lock or queue with events of another?
 - Is each stamp taken where the event happens, under the lock, rather than
   when a woken thread next runs?
+
+## 26. "Healthy" has to mean what the test does next
+
+**The rule.** A readiness check observes the thing the test relies on next. A
+daemon that answers its CLI, or lists its configuration, may not serve yet.
+
+**What happened.** The FRR image was healthy once `vtysh -c "show bgp summary"`
+succeeded. `bgpd` holds its neighbors for at least 1 s after it reads its
+configuration (`bgp_config_end` in FRR's `bgpd/bgp_vty.c`), and until then
+accepts their connections and closes them. The check went green 0.1 to 0.2 s
+before the hold ended, so an ironbgpd that started quickly lost its only dial,
+and waited 120 s for the next (RFC 4271 §10's ConnectRetryTime). nextest's
+retries, kept for a port race, reported it as `FLAKY`. The first diagnosis was
+that the neighbor was not configured yet. A check for a *listed* neighbor would
+have raced just the same: the neighbor is listed, in Idle, for the whole hold.
+The check now waits for it to leave Idle (#253).
+
+**Check.**
+- Which event does the next step need, and does the readiness check observe
+  that event or only an earlier one?
+- Can the gap between the two be stretched on purpose? Run the old and the new
+  check with it stretched.

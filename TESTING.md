@@ -845,6 +845,11 @@ resolved for every image (`ironbgp-e2e: image <name:tag> is sha256:…`), and
 `just e2e-image-ids` prints them, so a report can name the builds it ran. See
 [docs/src/commands/e2e.md](docs/src/commands/e2e.md#against-images-of-your-own).
 
+`ironbgp-frr-test` is healthy once `bgpd` has a configured neighbor and none is in Idle.
+`bgpd` refuses its neighbors for a second or more after it reads its configuration, so a
+check that it answers `vtysh` passes too early (TESTING_LESSONS.md, entry 26). An FRR
+configuration with no neighbors, or with one that is shut down, never becomes healthy.
+
 All are Linux/arm64 on Apple Silicon and Linux/amd64 on x86 CI runners. The GoBGP
 version is pinned in the `Justfile` (`gobgp-version := "4.12.0"`) and in
 `.github/workflows/ci.yml`. The BIRD and FRR versions are the `BIRD_VERSION` and
