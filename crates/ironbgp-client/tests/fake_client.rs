@@ -15,9 +15,9 @@ use ironbgp_client::{
         AddPeerParams, AdvertisedNextHop, DaemonInstanceId, EndOfRibStatus, ExpectedScope,
         ExportDelivery, ExportEligibility, ExportFamilyScope, ExportPending, ExportReadback,
         ExportScope, ExportStatus, Origin, OriginateRouteParams, OriginateRoutesOutcome,
-        OriginatedRoutes, OriginatedRoutesPage, PeerEvent, PeerState, PeerType, PolicyDirection,
-        Prefix, ReplayOutcome, RoaValidity, Route, RouteEvent, RouteSource, RpkiStatus,
-        StoredPolicy,
+        OriginatedRoutes, OriginatedRoutesPage, OriginationLimits, PeerEvent, PeerState, PeerType,
+        PolicyDirection, Prefix, ReplayOutcome, RoaValidity, Route, RouteEvent, RouteSource,
+        RpkiStatus, StoredPolicy,
     },
 };
 
@@ -88,6 +88,10 @@ impl DaemonClient for Fake {
             routes: self.table[start..end].to_vec(),
             next_page_token: (end < self.table.len()).then(|| end.to_string()),
         })
+    }
+
+    async fn origination_limits(&mut self) -> Result<OriginationLimits, ClientError> {
+        unimplemented!()
     }
 
     async fn get_export_status(

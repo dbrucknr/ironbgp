@@ -60,6 +60,7 @@ pub(super) fn state() -> Arc<RwLock<DaemonState>> {
 fn service(state: &Arc<RwLock<DaemonState>>, holds: batch::Holds) -> OriginationServiceImpl {
     OriginationServiceImpl {
         state: Arc::clone(state),
+        instance: NO_INSTANCE.to_owned(),
         holds,
         store: None,
         limit: OriginatedLimit::unlimited(),
@@ -887,6 +888,13 @@ fn a_refusal_lists_the_count_and_the_first_problems_within_the_budget() {
             .message()
             .ends_with(&format!("({} bytes, cut)", 4 << 20))
     );
+
+    // What the message says to a program is not cut with it.
+    let detailed =
+        tonic::Status::with_details(Code::ResourceExhausted, "x".repeat(2000), vec![7; 9].into());
+    let cut = batch::bounded(detailed);
+    assert!(cut.message().len() <= batch::MESSAGE_BYTES);
+    assert_eq!(cut.details(), [7; 9]);
 }
 
 /// ADR-073: the originated-route store must never lack a route the RIB still
@@ -907,6 +915,7 @@ async fn a_withdrawal_cut_off_before_it_is_applied_leaves_the_route_in_the_store
         let state = state();
         let svc = OriginationServiceImpl {
             state: Arc::clone(&state),
+            instance: NO_INSTANCE.to_owned(),
             holds: batch::Holds::default(),
             store: store.clone(),
             limit: OriginatedLimit::unlimited(),
@@ -987,6 +996,7 @@ fn stored(
 ) -> OriginationServiceImpl {
     OriginationServiceImpl {
         state: Arc::clone(state),
+        instance: NO_INSTANCE.to_owned(),
         holds,
         store: Some(store.clone()),
         limit: OriginatedLimit::unlimited(),

@@ -120,6 +120,7 @@ async fn list_peers(client: &mut impl DaemonClient) -> Result<Vec<PeerState>, Cl
 | `list_originated_routes()` | All currently originated routes |
 | `originated_routes()` | The same, plus `daemon_instance_id`; reads every page into one `Vec` |
 | `originated_routes_page(size, token)` | One page of the originated routes; see [`OriginatedPages`](#reading-a-large-originated-table) |
+| `origination_limits()` | Each family's limit on originated routes, the routes originated and the places held by requests in progress, with `daemon_instance_id` |
 | `get_export_status(peer, prefixes, expect)` | Per-peer export readback (ADR-066) for up to 1,024 prefixes |
 | `list_stored_policies()` | Saved policy changes and what is in force |
 | `clear_stored_policy(peer, direction)` | Delete a saved change |
@@ -287,6 +288,42 @@ have taken effect. Keep them right with a loop that compares `originated_routes(
 want, as in
 [reconciling originated routes](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/PERSISTENCE.md#reconciling-originated-routes).
 `daemon_instance_id` is different after every restart.
+
+### The limit on originated routes
+
+A daemon can have a limit for each family (`max_originated_routes_v4`/`_v6`). Read it when
+your controller starts, and again after a daemon restart. An origination that would pass it is
+refused whole, and the error says by how much:
+
+```rust,no_run
+use ironbgp_client::{DaemonClient, IronbgpClient, types::OriginateRouteParams};
+
+async fn block(
+    client: &mut IronbgpClient,
+    routes: Vec<OriginateRouteParams>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let limits = client.origination_limits().await?;
+    if limits.ipv4.max_routes.is_none() {
+        eprintln!("the daemon has no limit on IPv4 routes");
+    }
+    match client.originate_routes(routes).await {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            // Nothing was applied, and sending it again will not help.
+            if let Some(over) = error.origination_limit_exceeded().and_then(|e| e.ipv4) {
+                let room = over
+                    .max_routes
+                    .saturating_sub(over.originated + over.in_progress);
+                eprintln!("{} routes do not fit in {room} places", over.would_add);
+            }
+            Err(error.into())
+        }
+    }
+}
+```
+
+`origination_limit_exceeded()` returns `None` for every other error. Use it rather than the code
+`RESOURCE_EXHAUSTED`, which the gRPC library can also produce by itself.
 
 ### Reading a large originated table
 
@@ -516,7 +553,8 @@ connection failure (the gRPC channel is lazy).
   response over the client's limit also fails with `OUT_OF_RANGE`, not
   `RESOURCE_EXHAUSTED`: only read-only listings can be that large, so it changes
   nothing. An origination that fails with `RESOURCE_EXHAUSTED` was refused at the daemon's
-  `max_originated_routes_v4`/`_v6`, and none of it was applied. A call that fails with
+  `max_originated_routes_v4`/`_v6`, and none of it was applied, if
+  `ClientError::origination_limit_exceeded()` says so. A call that fails with
   `ABORTED` was refused because too many of its kind were in progress, or because its
   message stopped arriving: nothing was applied, so send it again after a pause. `list_routes(peer)` asks for the whole table in one response, which fails
   that way for a large table ([#115](https://github.com/dbrucknr/ironbgp/issues/115));

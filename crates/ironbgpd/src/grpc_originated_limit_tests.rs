@@ -13,6 +13,10 @@
 //! - While a batch is part way, the prefixes it has still to originate count
 //!   as taken: the batch was accepted, so it must fit when it gets there,
 //!   whatever was originated or withdrawn meanwhile.
+//! - `GetOriginationLimits` (#656, ADR-099) gives each family's limit, the
+//!   distinct prefixes originated, and those that the batch under way has
+//!   still to add; and a refusal carries the same numbers as a detail, for
+//!   exactly the families whose limit would be passed.
 //!
 //! Each check is a function that returns what went wrong, so that the same
 //! check runs against the daemon (nothing may be wrong) and against a mutant
@@ -33,6 +37,11 @@ use super::batch_tests::{
 };
 use super::*;
 use crate::daemon::mutants::{Mutant, activate};
+use crate::daemon::originated_limit::before_publish;
+
+/// The MED of the routes of a batch that others are interleaved with; no other
+/// request uses it.
+const BATCH_MED: u32 = 1_000_000;
 
 /// One request.
 #[derive(Debug, Clone)]
@@ -46,6 +55,9 @@ enum Op {
 /// A daemon with a limit, and the model of what it must originate.
 struct World {
     state: Arc<RwLock<DaemonState>>,
+    /// The state's `daemon_instance_id`, read once: later a batch may hold the
+    /// state lock.
+    instance: String,
     limit: Arc<OriginatedLimit>,
     max: [Option<usize>; 2],
     store: Option<(std::path::PathBuf, OriginatedStore)>,
@@ -53,13 +65,46 @@ struct World {
     model: Model,
     /// What a batch under way has still to originate.
     unapplied: BTreeSet<String>,
+    /// What a batch that was cut off never originated.
+    cut_off: BTreeSet<String>,
     /// Another request originated a prefix of the batch under way: both hold
     /// a place for it, so a request may be refused that would just have
     /// fitted (ADR-093), though never accepted past the limit.
     overlapped: bool,
     /// The MED of the next origination, so that a replacement shows.
     med: u32,
+    racing: Option<Racing>,
     wrong: Vec<String>,
+}
+
+/// Other callers' requests that register and end, without being accepted, just
+/// before a change publishes its count: the one moment at which the state lock
+/// doesn't keep them out and it matters. By turns, one registers at a change
+/// and ends at the next.
+struct Racing {
+    registered: std::rc::Rc<std::cell::RefCell<Option<Claim>>>,
+    _hook: before_publish::Guard,
+}
+
+impl Racing {
+    fn start(limit: &Arc<OriginatedLimit>) -> Self {
+        let registered = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let hook = {
+            let (registered, limit) = (std::rc::Rc::clone(&registered), Arc::clone(limit));
+            let index = originated_store::index(&[StoreKey::v4("10.9.9.0/24".parse().unwrap())]);
+            before_publish::set(move || {
+                let mut registered = registered.borrow_mut();
+                *registered = match registered.take() {
+                    Some(_) => None,
+                    None => Some(limit.claim(Arc::clone(&index))),
+                };
+            })
+        };
+        Self {
+            registered,
+            _hook: hook,
+        }
+    }
 }
 
 /// How many prefixes of family `f` (0 for IPv4, 1 for IPv6) are in `set`.
@@ -78,24 +123,35 @@ impl World {
         let state = state();
         let limit = OriginatedLimit::new(max[0], max[1], 90);
         state.write().await.originated_limit = Arc::clone(&limit);
+        let instance = state.read().await.instance_id.to_string();
         let dir = tempfile::tempdir().unwrap();
         Self {
             state,
+            instance,
             limit,
             max,
             store: with_store.then(|| new_store(&dir)),
             _dir: dir,
             model: Model::new(),
             unapplied: BTreeSet::new(),
+            cut_off: BTreeSet::new(),
             overlapped: false,
             med: 0,
+            racing: None,
             wrong: Vec::new(),
         }
+    }
+
+    /// With [`Racing`] requests from now on, if `racing` and there is a limit.
+    fn racing(mut self, racing: bool) -> Self {
+        self.racing = (racing && self.limit.is_set()).then(|| Racing::start(&self.limit));
+        self
     }
 
     fn service(&self, holds: batch::Holds) -> OriginationServiceImpl {
         OriginationServiceImpl {
             state: Arc::clone(&self.state),
+            instance: self.instance.clone(),
             holds,
             store: self.store.as_ref().map(|(_, store)| store.clone()),
             limit: Arc::clone(&self.limit),
@@ -106,6 +162,83 @@ impl World {
         self.store
             .as_ref()
             .map(|(path, _)| std::fs::read(path).unwrap())
+    }
+
+    /// Places held by the batch under way, by the model: for each prefix it
+    /// has still to originate that is not originated now, if the family has a
+    /// limit. Whether that is exact: not once another request has originated
+    /// one of them, since both hold a place for it then (ADR-093).
+    fn places(&self, f: usize) -> (u64, bool) {
+        let left: BTreeSet<String> = self
+            .unapplied
+            .iter()
+            .filter(|p| !self.model.contains_key(*p))
+            .cloned()
+            .collect();
+        let places = if self.max[f].is_some() {
+            count(&left, f) as u64
+        } else {
+            0
+        };
+        (places, !self.overlapped)
+    }
+
+    /// `(limit, originated, in progress)` of family `f` are the model's.
+    fn check_limits(&mut self, when: &str, f: usize, got: (Option<u64>, u64, u64)) {
+        let originated: BTreeSet<String> = self.model.keys().cloned().collect();
+        let (places, exact) = self.places(f);
+        let expected = (
+            self.max[f].map(|max| max as u64),
+            count(&originated, f) as u64,
+            places,
+        );
+        if (got.0, got.1) != (expected.0, expected.1)
+            || got.2 < places
+            || (exact && got.2 != places)
+        {
+            self.wrong.push(format!(
+                "{when}: the limits of family {f} are {got:?}, expected {expected:?}"
+            ));
+        }
+    }
+
+    /// The detail of a refusal of `request`: the families in `passes`, each
+    /// with the numbers of the model.
+    fn check_detail(&mut self, what: &str, request: &[u8], passes: &[usize], status: &Status) {
+        let detail = match limit_detail(status) {
+            Ok(detail) => detail,
+            Err(e) => return self.wrong.push(format!("{what}: {e}")),
+        };
+        if detail.daemon_instance_id != self.instance {
+            self.wrong.push(format!("{what}: the detail: {detail:?}"));
+        }
+        let new: BTreeSet<String> = names(request)
+            .into_iter()
+            .filter(|p| !self.model.contains_key(p))
+            .collect();
+        for (f, over) in [detail.ipv4, detail.ipv6].into_iter().enumerate() {
+            let Some(over) = over else {
+                if passes.contains(&f) {
+                    self.wrong
+                        .push(format!("{what}: the detail omits family {f}"));
+                }
+                continue;
+            };
+            let within = over.originated + over.in_progress + over.would_add <= over.max_routes;
+            if within || (!passes.contains(&f) && !self.may_be_refused_early(request)) {
+                self.wrong
+                    .push(format!("{what}: the detail names family {f}: {over:?}"));
+            }
+            if over.would_add != count(&new, f) as u64 {
+                self.wrong
+                    .push(format!("{what}: {over:?} would add {}", count(&new, f)));
+            }
+            self.check_limits(
+                what,
+                f,
+                (Some(over.max_routes), over.originated, over.in_progress),
+            );
+        }
     }
 
     /// The families whose limit originating `request` now would pass, by the
@@ -150,6 +283,7 @@ impl World {
                 } else if passes.is_empty() && !self.may_be_refused_early(request) {
                     self.wrong.push(format!("{what}: refused within the limit"));
                 }
+                self.check_detail(what, request, &passes, status);
                 for f in passes {
                     let setting = ["max_originated_routes_v4", "max_originated_routes_v6"][f];
                     let originated = self
@@ -253,6 +387,23 @@ impl World {
             self.wrong
                 .push(format!("{when}: {listed:?}, expected {:?}", self.model));
         }
+        let service = self.service(batch::Holds::default());
+        let limits = service
+            .get_origination_limits(Request::new(proto::GetOriginationLimitsRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        if limits.daemon_instance_id != self.instance {
+            self.wrong.push(format!("{when}: {limits:?}"));
+        }
+        for (f, limit) in [limits.ipv4, limits.ipv6].into_iter().enumerate() {
+            let limit = limit.expect("both families");
+            self.check_limits(
+                when,
+                f,
+                (limit.max_routes, limit.originated, limit.in_progress),
+            );
+        }
         let listed: BTreeSet<String> = listed.into_keys().collect();
         for f in 0..2 {
             if let Some(max) = self.max[f]
@@ -266,20 +417,62 @@ impl World {
         }
     }
 
-    /// With nothing under way: the store replays to the model, and no request
-    /// has kept a claim.
-    fn finish(mut self) -> Vec<String> {
+    /// With nothing under way: the store replays to the model, no request has
+    /// kept a claim, and the count is that of the routes in the RIB.
+    async fn finish(mut self) -> Vec<String> {
+        if let Some(racing) = self.racing.take() {
+            racing.registered.borrow_mut().take();
+        }
         if let Some((path, _)) = &self.store {
-            let replayed = replayed(path);
-            if replayed != self.model {
+            let mut replayed = replayed(path);
+            let mut model = self.model.clone();
+            // A batch is written before it is applied, so the store may have
+            // what a batch that was cut off did not get to (ADR-088).
+            for p in &self.cut_off {
+                if replayed.get(p) == Some(&BATCH_MED) {
+                    replayed.remove(p);
+                    model.remove(p);
+                }
+            }
+            if replayed != model {
                 self.wrong
-                    .push(format!("the store: {replayed:?}, not {:?}", self.model));
+                    .push(format!("the store: {replayed:?}, not {model:?}"));
             }
         }
         if self.limit.claims_held() != 0 {
             self.wrong.push("a claim outlived its request".to_owned());
         }
+        let in_rib = {
+            let state = self.state.read().await;
+            [
+                state.rib.originated_routes.len(),
+                state.rib.originated_routes_v6.len(),
+            ]
+        };
+        let usage = self.limit.usage();
+        if usage.map(|u| (u.originated, u.in_flight)) != in_rib.map(|n| (n, 0)) {
+            self.wrong
+                .push(format!("at rest: {usage:?}, with {in_rib:?} in the RIB"));
+        }
         self.wrong
+    }
+}
+
+/// The detail of `status`, read by the form `management.proto` gives it: one
+/// `Any` with the message's type URL, in a `google.rpc.Status` that agrees with
+/// the status.
+fn limit_detail(status: &Status) -> Result<proto::OriginationLimitExceeded, String> {
+    use prost::Message as _;
+    let wrapped =
+        tonic_types::pb::Status::decode(status.details()).map_err(|e| format!("details: {e}"))?;
+    if (wrapped.code, wrapped.message.as_str()) != (status.code() as i32, status.message()) {
+        return Err(format!("{wrapped:?} is not of {status:?}"));
+    }
+    match &wrapped.details[..] {
+        [any] if any.type_url == "type.googleapis.com/ironbgp.v1.OriginationLimitExceeded" => {
+            proto::OriginationLimitExceeded::decode(any.value.as_slice()).map_err(|e| e.to_string())
+        }
+        other => Err(format!("details: {other:?}")),
     }
 }
 
@@ -292,12 +485,17 @@ fn batch_of(entries: &[u8], med: u32) -> OriginateRoutesRequest {
 // ── One request at a time ───────────────────────────────────────────────────
 
 /// `ops` one after another. What went wrong.
-async fn sequence(max: [Option<usize>; 2], with_store: bool, ops: &[Op]) -> Vec<String> {
-    let mut world = World::new(max, with_store).await;
+async fn sequence(
+    max: [Option<usize>; 2],
+    with_store: bool,
+    racing: bool,
+    ops: &[Op],
+) -> Vec<String> {
+    let mut world = World::new(max, with_store).await.racing(racing);
     for op in ops {
         world.run(op).await;
     }
-    world.finish()
+    world.finish().await
 }
 
 // ── Requests between the holds of a batch ───────────────────────────────────
@@ -311,12 +509,18 @@ struct Interleaved {
     per_hold: usize,
     /// `between[k]`: the requests made after the batch's `k`th hold.
     between: Vec<Vec<Op>>,
+    /// The batch's caller goes away after this hold, if there are that many.
+    cancelled_after: Option<usize>,
+    /// See [`Racing`].
+    racing: bool,
 }
 
 /// Makes `case.before`, then the batch with `case.between` made between its
 /// holds. What went wrong.
 async fn interleaved(case: &Interleaved) -> Vec<String> {
-    let mut world = World::new(case.max, case.with_store).await;
+    let mut world = World::new(case.max, case.with_store)
+        .await
+        .racing(case.racing);
     for op in &case.before {
         world.run(op).await;
     }
@@ -326,18 +530,17 @@ async fn interleaved(case: &Interleaved) -> Vec<String> {
         between: Some(between),
         ..batch::Holds::default()
     });
-    // No other request uses this MED.
-    let med = 1_000_000;
+    let med = BATCH_MED;
     let refused = !world.passes(&case.batch).is_empty();
     let before = world.file();
     let request = Request::new(batch_of(&case.batch, med));
     // Owns the service, so that the pause channel closes when the call ends.
-    let call = async move {
+    let (call, cancel) = futures::future::abortable(async move {
         service
             .originate_routes(request)
             .await
             .map(|r| r.into_inner().count)
-    };
+    });
     let drive = async {
         let mut applied = 0;
         let mut hold = 0;
@@ -351,12 +554,21 @@ async fn interleaved(case: &Interleaved) -> Vec<String> {
             for op in case.between.get(hold).into_iter().flatten() {
                 world.run(op).await;
             }
+            if case.cancelled_after == Some(hold) {
+                cancel.abort();
+            }
             hold += 1;
             let _ = pause.resume.send(());
         }
         applied
     };
     let (answer, applied) = tokio::join!(call, drive);
+    let Ok(answer) = answer else {
+        // Cut off: what was applied stays, and nothing more comes.
+        world.cut_off = std::mem::take(&mut world.unapplied);
+        world.look("after the batch was cut off").await;
+        return world.finish().await;
+    };
     match (&answer, refused) {
         (Ok(n), false) => assert_eq!(*n as usize, case.batch.len()),
         (Ok(_), true) => world
@@ -378,7 +590,7 @@ async fn interleaved(case: &Interleaved) -> Vec<String> {
     }
     world.unapplied.clear();
     world.look("at the end").await;
-    world.finish()
+    world.finish().await
 }
 
 fn runtime() -> tokio::runtime::Runtime {
@@ -417,8 +629,9 @@ fn cases() -> impl Strategy<Value = Interleaved> {
         // Half of the cases keep other originations off the batch's
         // prefixes, where the expected answers are exact.
         prop_oneof![Just(0_u8), Just(12)],
+        (prop::option::weighted(0.3, 0_usize..4), any::<bool>()),
     )
-        .prop_flat_map(|(max, with_store, before, batch, per_hold, from)| {
+        .prop_flat_map(|(max, with_store, before, batch, per_hold, from, ends)| {
             prop::collection::vec(prop::collection::vec(op(from..24, 0..24), 0..4), 0..8).prop_map(
                 move |between| Interleaved {
                     max,
@@ -427,6 +640,8 @@ fn cases() -> impl Strategy<Value = Interleaved> {
                     batch: batch.clone(),
                     per_hold,
                     between,
+                    cancelled_after: ends.0,
+                    racing: ends.1,
                 },
             )
         })
@@ -444,9 +659,10 @@ proptest! {
     fn the_count_never_passes_the_limit_and_a_refusal_changes_nothing(
         max in max(),
         with_store in any::<bool>(),
+        racing in any::<bool>(),
         ops in prop::collection::vec(op(0..20, 0..20), 1..24),
     ) {
-        let wrong = runtime().block_on(sequence(max, with_store, &ops));
+        let wrong = runtime().block_on(sequence(max, with_store, racing, &ops));
         prop_assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
@@ -459,7 +675,7 @@ proptest! {
     }
 }
 
-/// Whether one of the first 200 cases of `strategy` (always the same ones)
+/// Whether one of the first 2000 cases of `strategy` (always the same ones)
 /// goes wrong under `mutant` in the way `expected` says. Stops at the first;
 /// otherwise gives everything that went wrong.
 fn caught<S: Strategy>(
@@ -472,7 +688,7 @@ fn caught<S: Strategy>(
     let mut runner = TestRunner::deterministic();
     let _mutant = activate(mutant);
     let mut others = Vec::new();
-    for _ in 0..200 {
+    for _ in 0..2000 {
         let case = strategy.new_tree(&mut runner).unwrap().current();
         let wrong = run(&runtime, case);
         if wrong.iter().any(|w| w.contains(expected)) {
@@ -486,9 +702,10 @@ fn caught<S: Strategy>(
 /// Negative controls: each part of the check removed is caught by the
 /// property that covers it, for the reason it should be.
 #[test]
-fn the_sequence_check_fails_without_the_limit_or_with_replacements_counted() {
+fn the_sequence_check_fails_without_each_part_of_the_limit() {
     let strategy = (
         max(),
+        any::<bool>(),
         any::<bool>(),
         prop::collection::vec(op(0..20, 0..20), 1..24),
     );
@@ -498,13 +715,42 @@ fn the_sequence_check_fails_without_the_limit_or_with_replacements_counted() {
             Mutant::OriginatedLimitCountsReplacements,
             "refused within the limit",
         ),
+        (
+            Mutant::OriginatedCountLeftToThePublish,
+            ": the limits of family",
+        ),
     ] {
         caught(
             mutant,
             expected,
             &strategy,
-            |runtime, (max, with_store, ops)| runtime.block_on(sequence(max, with_store, &ops)),
+            |runtime, (max, with_store, racing, ops)| {
+                runtime.block_on(sequence(max, with_store, racing, &ops))
+            },
         )
+        .unwrap_or_else(|wrong| panic!("{mutant:?} was not caught: {wrong:#?}"));
+    }
+}
+
+/// Negative controls for the numbers read. A place not given back to a batch
+/// whose route was withdrawn shows in `GetOriginationLimits` between its holds;
+/// a count left stale by a withdrawal shows also once everything has ended.
+#[test]
+fn the_limits_read_go_wrong_when_a_withdrawal_is_forgotten() {
+    for (mutant, expected) in [
+        (
+            Mutant::OriginatedLimitForgetsWithdrawals,
+            ": the limits of family",
+        ),
+        (
+            Mutant::OriginatedCountLeftToThePublish,
+            ": the limits of family",
+        ),
+        (Mutant::OriginatedCountLeftToThePublish, "at rest: "),
+    ] {
+        caught(mutant, expected, &cases(), |runtime, case| {
+            runtime.block_on(interleaved(&case))
+        })
         .unwrap_or_else(|wrong| panic!("{mutant:?} was not caught: {wrong:#?}"));
     }
 }
@@ -516,11 +762,75 @@ fn the_interleaving_check_fails_when_the_batch_under_way_is_forgotten() {
         Mutant::OriginatedLimitForgetsInFlight,
         Mutant::OriginatedLimitForgetsWithdrawals,
     ] {
-        caught(mutant, ", over ", &cases(), |runtime, case| {
+        // A batch that runs to its end is the one that can pass the limit.
+        let whole = cases().prop_map(|case| Interleaved {
+            cancelled_after: None,
+            ..case
+        });
+        caught(mutant, ", over ", &whole, |runtime, case| {
             runtime.block_on(interleaved(&case))
         })
         .unwrap_or_else(|wrong| panic!("{mutant:?} was not caught: {wrong:#?}"));
     }
+}
+
+// ── GetOriginationLimits ────────────────────────────────────────────────────
+
+/// #656: the limit can't be worked out from the routes held when a refusal
+/// comes. With 5 of 6 places taken a batch of 2 is refused, and with none taken
+/// a batch of 7: the answer names the limit, not the count, both in the refusal
+/// and when asked.
+#[tokio::test]
+async fn a_batch_larger_than_the_room_is_told_the_limit_not_the_count() {
+    for (held, batch) in [
+        (vec![0, 1, 2, 4, 5], vec![6, 8]),
+        (vec![], vec![0, 1, 2, 4, 5, 6, 8]),
+    ] {
+        let mut world = World::new([Some(6), None], false).await;
+        world.run(&Op::OriginateBatch(held.clone())).await;
+        let service = world.service(batch::Holds::default());
+        let status = service
+            .originate_routes(Request::new(batch_of(&batch, 9)))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            limit_detail(&status),
+            Ok(proto::OriginationLimitExceeded {
+                daemon_instance_id: world.instance.clone(),
+                ipv4: Some(proto::ExceededOriginationLimit {
+                    max_routes: 6,
+                    originated: held.len() as u64,
+                    in_progress: 0,
+                    would_add: batch.len() as u64,
+                }),
+                ipv6: None,
+            })
+        );
+        world.look("after the refusal").await;
+        assert!(world.finish().await.is_empty());
+    }
+}
+
+/// It is answered at once while something else holds the state lock, as each
+/// hold of a batch does: it never waits for it.
+#[tokio::test]
+async fn the_limits_are_answered_while_the_state_lock_is_held() {
+    use futures::FutureExt as _;
+    let world = World::new([Some(6), None], false).await;
+    let service = world.service(batch::Holds::default());
+    let _held = world.state.write().await;
+    let limits = service
+        .get_origination_limits(Request::new(proto::GetOriginationLimitsRequest {}))
+        .now_or_never()
+        .expect("answered without waiting")
+        .unwrap()
+        .into_inner();
+    assert_eq!(limits.ipv4.unwrap().max_routes, Some(6));
+    // The control: a read that takes the lock does wait.
+    let listed = service
+        .list_originated_routes(Request::new(ListOriginatedRoutesRequest::default()))
+        .now_or_never();
+    assert!(listed.is_none(), "the lock was not held");
 }
 
 // ── The issue's cases, one by one ───────────────────────────────────────────
@@ -549,7 +859,7 @@ async fn a_batch_past_the_limit_is_refused_whole() {
     );
     assert_eq!(as_model(&world.state).await, model);
     assert_eq!(world.file(), file);
-    assert!(world.finish().is_empty());
+    assert!(world.finish().await.is_empty());
 }
 
 /// A batch over both limits names both; over one, that one only.
@@ -736,5 +1046,5 @@ async fn refused_routes_are_counted_by_family() {
         })
         .collect();
     assert_eq!(counted, [("ipv4".to_owned(), 3)]);
-    assert!(world.finish().is_empty());
+    assert!(world.finish().await.is_empty());
 }

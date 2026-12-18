@@ -6,8 +6,8 @@
 
 use crate::stdout::outln;
 use ironbgp_client::types::{
-    AdvertisedNextHop, AsSegment, AsSegmentType, PeerEvent, PeerState, PolicyDirection, Route,
-    RouteEvent, SessionState, StoredPolicy,
+    AdvertisedNextHop, AsSegment, AsSegmentType, OriginationLimit, OriginationLimits, PeerEvent,
+    PeerState, PolicyDirection, Route, RouteEvent, SessionState, StoredPolicy,
 };
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -405,6 +405,44 @@ pub(crate) fn format_origin(origin: ironbgp_client::types::Origin) -> &'static s
     }
 }
 
+// ── Limits on originated routes ──────────────────────────────────────────────
+
+/// Print each family's limit on originated routes and what counts toward it.
+pub fn print_origination_limits(limits: &OriginationLimits) {
+    for line in origination_limit_lines(limits) {
+        outln!("{line}");
+    }
+}
+
+fn origination_limit_lines(limits: &OriginationLimits) -> [String; 3] {
+    let row = |family: &str, limit: &str, originated: &str, in_progress: &str, room: &str| {
+        format!("{family:<7} {limit:>12} {originated:>12} {in_progress:>12} {room:>12}")
+    };
+    let family = |name, l: &OriginationLimit| {
+        let (limit, room) = match l.max_routes {
+            Some(max) => (
+                max.to_string(),
+                max.saturating_sub(l.originated)
+                    .saturating_sub(l.in_progress)
+                    .to_string(),
+            ),
+            None => ("none".to_owned(), "\u{2014}".to_owned()),
+        };
+        row(
+            name,
+            &limit,
+            &l.originated.to_string(),
+            &l.in_progress.to_string(),
+            &room,
+        )
+    };
+    [
+        row("FAMILY", "LIMIT", "ORIGINATED", "IN-PROGRESS", "ROOM"),
+        family("ipv4", &limits.ipv4),
+        family("ipv6", &limits.ipv6),
+    ]
+}
+
 // ── RPKI output ───────────────────────────────────────────────────────────────
 
 /// Print RTR session status and ROA cache statistics.
@@ -800,6 +838,37 @@ mod tests {
             print_peer_event(&event);
         }
         assert_eq!(peer_event_line(&PeerEvent::EndInitial), "END_INITIAL");
+    }
+
+    /// "none" for no limit, and no room given then; the room is what the API
+    /// defines, and never below 0.
+    #[test]
+    fn origination_limits_show_no_limit_and_the_room() {
+        let limit = |max_routes, originated, in_progress| OriginationLimit {
+            max_routes,
+            originated,
+            in_progress,
+        };
+        let lines = |ipv4, ipv6| {
+            origination_limit_lines(&OriginationLimits {
+                daemon_instance_id: ironbgp_client::types::DaemonInstanceId("one".to_owned()),
+                ipv4,
+                ipv6,
+            })
+            .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        };
+        assert_eq!(
+            lines(limit(Some(100), 60, 15), limit(None, 7, 0)),
+            [
+                "FAMILY LIMIT ORIGINATED IN-PROGRESS ROOM",
+                "ipv4 100 60 15 25",
+                "ipv6 none 7 0 \u{2014}",
+            ]
+        );
+        assert_eq!(
+            lines(limit(Some(2), 1, 2), limit(Some(1), 1, 0))[1..],
+            ["ipv4 2 1 2 0", "ipv6 1 1 0 0"]
+        );
     }
 
     #[test]

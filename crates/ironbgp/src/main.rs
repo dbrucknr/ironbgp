@@ -291,6 +291,11 @@ where
                     client.withdraw_originated_route(&prefix).await?;
                     eprintln!("{EPHEMERAL}");
                 }
+                RouteCommands::Limits => {
+                    let limits = client.origination_limits().await?;
+                    output::print_origination_limits(&limits);
+                    eprintln!("daemon instance: {}", limits.daemon_instance_id);
+                }
                 RouteCommands::ListOriginated => {
                     let originated = client.originated_routes().await?;
                     output::print_originated_routes(&originated.routes);
@@ -1005,6 +1010,17 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    // ── route limits ──────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn route_limits_succeeds_and_propagates_an_error() {
+        let args = ["ironbgp", "route", "limits"];
+        run_cmd(&args, MockDaemonClient::new()).await.unwrap();
+        let mut mock = MockDaemonClient::new();
+        mock.force_error = Some(ironbgp_client::error::ClientError::Unsupported("limits"));
+        assert!(run_cmd(&args, mock).await.is_err());
     }
 
     // ── route list-originated ─────────────────────────────────────────────────

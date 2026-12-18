@@ -175,7 +175,7 @@ pub(crate) fn bounded_list(problems: &[String], what: &str) -> String {
     truncated(&message, MESSAGE_BYTES).to_owned()
 }
 
-/// `status` with its message cut to [`MESSAGE_BYTES`] (a message that echoes a
+/// `status`, details included, with its message cut to [`MESSAGE_BYTES`] (a message that echoes a
 /// request's field can be as long as the request).
 pub(crate) fn bounded(status: tonic::Status) -> tonic::Status {
     if status.message().len() <= MESSAGE_BYTES {
@@ -186,7 +186,8 @@ pub(crate) fn bounded(status: tonic::Status) -> tonic::Status {
         truncated(status.message(), MESSAGE_BYTES - 32),
         status.message().len()
     );
-    tonic::Status::new(status.code(), cut)
+    let details = tonic::codegen::Bytes::copy_from_slice(status.details());
+    tonic::Status::with_details(status.code(), cut, details)
 }
 
 /// The longest prefix of `s` of at most `bytes` bytes that ends on a character

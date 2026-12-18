@@ -465,6 +465,68 @@ pub struct OriginatedRoutesPage {
     pub next_page_token: Option<String>,
 }
 
+// ── Limits on originated routes ───────────────────────────────────────────────
+
+/// One address family's limit on originated routes, and what counts toward it.
+///
+/// The room left is `max_routes - originated - in_progress`, or 0 if that is
+/// negative. A request that would add more routes to the family is refused whole;
+/// replacing a route that is originated adds none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct OriginationLimit {
+    /// The daemon's `max_originated_routes_v4` or `_v6`; `None` if the family
+    /// has no limit.
+    pub max_routes: Option<u64>,
+    /// Routes of the family originated now.
+    pub originated: u64,
+    /// Places held by accepted requests that are still being applied, for the
+    /// routes they may yet add. 0 for a family without a limit.
+    pub in_progress: u64,
+}
+
+/// Each family's limit on originated routes and what counts toward it, all as of
+/// one instant: the answer to
+/// [`DaemonClient::origination_limits`](crate::DaemonClient::origination_limits).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct OriginationLimits {
+    /// The process that answered. Its limits are fixed for as long as it runs.
+    pub daemon_instance_id: DaemonInstanceId,
+    /// IPv4 routes.
+    pub ipv4: OriginationLimit,
+    /// IPv6 routes.
+    pub ipv6: OriginationLimit,
+}
+
+/// A limit that a refused origination would have passed, and the numbers it
+/// was judged by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct ExceededOriginationLimit {
+    /// The limit.
+    pub max_routes: u64,
+    /// Routes of the family originated then.
+    pub originated: u64,
+    /// Places held by other requests then.
+    pub in_progress: u64,
+    /// Routes the request would have added to the family.
+    pub would_add: u64,
+}
+
+/// Why an origination was refused for a limit on originated routes: from
+/// [`ClientError::origination_limit_exceeded`](crate::error::ClientError::origination_limit_exceeded).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct OriginationLimitExceeded {
+    /// The process that refused.
+    pub daemon_instance_id: DaemonInstanceId,
+    /// The IPv4 limit, if the request would have passed it.
+    pub ipv4: Option<ExceededOriginationLimit>,
+    /// The IPv6 limit, if the request would have passed it.
+    pub ipv6: Option<ExceededOriginationLimit>,
+}
+
 // ── Stored policy changes ─────────────────────────────────────────────────────
 
 /// Which default policy a stored change is for.

@@ -15,6 +15,27 @@ package ironbgp.v1;
 //     bytes, except OriginateRoute's, which lists one next hop per peer (about
 //     90 bytes each). Listings are read-only, so an oversized one changes
 //     nothing; use a page size (ListRoutes, ListOriginatedRoutes).
+//
+// Requests in progress, for every RPC of every service below:
+//
+//   - The daemon works on a limited number of requests of each kind at once,
+//     over all its connections: 4 OriginateRoutes, 4
+//     WithdrawOriginatedRoutes, 64 OriginateRoute, 64
+//     WithdrawOriginatedRoute, 16 other changes, 48 reads, 8 WatchRoutes
+//     streams, and 16 streams of WatchPeers and reflection together. One more
+//     is refused with ABORTED before its message is read, and is counted in
+//     ironbgpd_management_requests_refused_total{kind}. Withdrawals have
+//     places that no other request can take.
+//   - A request whose message does not arrive within 60 s also fails with
+//     ABORTED.
+//   - ABORTED always means that nothing of the request was applied and that
+//     the same request can be sent again after a pause. It is never the limit
+//     on originated routes, which is RESOURCE_EXHAUSTED.
+//
+// Connections: past [daemon.management] max_connections (default 64) a new
+// connection is closed. The client sees its transport fail, not a status of
+// the daemon's: which code that is depends on the client's library (tonic:
+// UNKNOWN).
 
 // ── Common types ──────────────────────────────────────────────────────────────
 
@@ -506,21 +527,9 @@ service RibService {
   ///   INVALID_ARGUMENT — prefix is not valid CIDR notation
   rpc ListCandidates(ListCandidatesRequest) returns (ListRoutesResponse);
 
-  /// Streams Loc-RIB changes. Sends the current best routes first
+  /// Streams Loc-RIB changes. Sends all current best routes first
   /// (ROUTE_EVENT_CURRENT per prefix, then ROUTE_EVENT_END_INITIAL), then
-  /// ROUTE_EVENT_ANNOUNCED / ROUTE_EVENT_WITHDRAWN deltas for as long as the
-  /// client reads. A client that applies the events in order holds the table
-  /// once it has read what was owed, however fast the table changes; a slow
-  /// client is never cut off for being slow (ADR-083):
-  ///   - Each event gives a prefix's state as the table had it when the
-  ///     event was sent. Changes made while the client was behind are
-  ///     coalesced: per prefix, the client gets the latest, not each one.
-  ///   - Per prefix, events follow the order of the changes. Between
-  ///     prefixes, they go in the order the prefixes were first changed;
-  ///     the address families take turns.
-  ///   - A prefix changed during the snapshot is sent after END_INITIAL,
-  ///     not as CURRENT. WITHDRAWN is sent only for a prefix the stream gave
-  ///     the client; one that came and went unseen is not reported.
+  /// streams live ROUTE_EVENT_ANNOUNCED / ROUTE_EVENT_WITHDRAWN deltas.
   /// If peer_address is set, only routes from that peer are included in the
   /// snapshot; all deltas are delivered regardless (client-side filtering).
   rpc WatchRoutes(WatchRoutesRequest) returns (stream RouteEvent);
@@ -809,7 +818,11 @@ message OriginateRouteRequest {
 }
 
 message OriginateRouteResponse {
-  /// Always EPHEMERAL.
+  /// Always EPHEMERAL: the route is not in the table after a restart, and the
+  /// controller must originate it again. This holds with
+  /// forwarding_state_after_crash too: its originated-route store is read at
+  /// start only as evidence for the Graceful Restart F bit, never put back in
+  /// the table or advertised (ADR-073 decision 5).
   Persistence persistence = 1;
   /// The next hop in each peer's Adj-RIB-Out entry for the prefix as this
   /// call returns: an observation, not a delivery receipt, and possibly a
@@ -902,6 +915,69 @@ message ListOriginatedRoutesResponse {
   string next_page_token = 3;
 }
 
+// ── Limits on originated routes (ADR-093, ADR-099) ───────────────────────────
+
+/// One address family's limit on originated routes, and what counts toward it.
+/// A route adds one however its prefix is written; replacing a route that is
+/// originated adds nothing.
+message OriginationLimit {
+  /// The daemon's max_originated_routes_v4 or _v6. Absent if none is set: the
+  /// family has no limit. It is never 0.
+  optional uint64 max_routes = 1;
+  /// Routes of the family originated now: as many as ListOriginatedRoutes
+  /// would return.
+  uint64 originated = 2;
+  /// Places held by accepted requests that are still being applied, for the
+  /// routes they may yet add. They end with their request. 0 for a family
+  /// without a limit, where no places are held.
+  uint64 in_progress = 3;
+}
+
+message GetOriginationLimitsRequest {}
+
+/// The room left in a family with a limit is max_routes - originated -
+/// in_progress, or 0 if that is negative. A request that would add more than
+/// that to the family is refused.
+message GetOriginationLimitsResponse {
+  /// The process that answered: see
+  /// ListOriginatedRoutesResponse.daemon_instance_id. The limits are read once,
+  /// when it starts, so they hold for as long as this value does.
+  string daemon_instance_id = 1;
+  OriginationLimit ipv4 = 2;
+  OriginationLimit ipv6 = 3;
+}
+
+/// A limit that a refused request would have passed. The first three values are
+/// those the request was judged by.
+message ExceededOriginationLimit {
+  /// See OriginationLimit.
+  uint64 max_routes = 1;
+  uint64 originated = 2;
+  /// Places held by other requests.
+  uint64 in_progress = 3;
+  /// Routes the request would have added to the family: its distinct prefixes
+  /// that were not originated.
+  uint64 would_add = 4;
+}
+
+/// Says that a request was refused for a limit on originated routes, and by how
+/// much. Sent with the status RESOURCE_EXHAUSTED of OriginateRoute and
+/// OriginateRoutes, as a detail: in the trailer `grpc-status-details-bin`, a
+/// google.rpc.Status whose `details` holds one google.protobuf.Any with the
+/// type URL type.googleapis.com/ironbgp.v1.OriginationLimitExceeded.
+///
+/// A client library can produce RESOURCE_EXHAUSTED by itself (for a message
+/// over its own limit, or a connection told to calm down), so this detail, not
+/// the code, says that the daemon refused the request and applied nothing of
+/// it. A daemon that does not list FEATURE_ORIGINATION_LIMITS sends no detail.
+message OriginationLimitExceeded {
+  string daemon_instance_id = 1;
+  /// Each is set if the request would have passed that family's limit, so at
+  /// least one is.
+  ExceededOriginationLimit ipv4 = 2;
+  ExceededOriginationLimit ipv6 = 3;
+}
+
 // ── Export readback (ADR-066) ────────────────────────────────────────────────
 
 /// Where the selected route for a prefix came from.
@@ -943,8 +1019,12 @@ enum ExportSuppression {
   EXPORT_SUPPRESSION_PEERS_OWN_ADDRESS = 4;
   /// An IPv6 route with no next hop to send.
   EXPORT_SUPPRESSION_NO_NEXT_HOP       = 5;
-  /// An IPv6 route toward an eBGP peer, and the daemon has no local_ipv6 to
-  /// send as its next hop.
+  /// An IPv6 route toward an eBGP peer, and the daemon has no IPv6 address of
+  /// its own to send this peer as the next hop (ADR-076): the session's local
+  /// address when the session runs over IPv6 and that address is global (not
+  /// link-local), otherwise local_ipv6. So a session over IPv4, or with a
+  /// link-local local address, needs local_ipv6. The gauge
+  /// ironbgpd_bgp_ipv6_next_hop_missing{peer} is 1 while such a session is up.
   EXPORT_SUPPRESSION_NO_LOCAL_IPV6     = 6;
   /// The selected route was learned from this peer.
   EXPORT_SUPPRESSION_SOURCE_PEER       = 7;
@@ -1183,9 +1263,14 @@ service OriginationService {
   ///   RESOURCE_EXHAUSTED — the route is new and would take its family past
   ///                      the daemon's max_originated_routes_v4/_v6; nothing
   ///                      was originated, and the routes originated before
-  ///                      stay. The message names the limit and the count.
+  ///                      stay. The detail OriginationLimitExceeded carries
+  ///                      the limit and the counts; the message has them in
+  ///                      words.
   ///                      Replacing a route that is already originated is
   ///                      never refused for this
+  ///   ABORTED — too many of these calls are in progress, or the request did
+  ///                      not arrive in time; nothing was originated. Send it
+  ///                      again after a pause
   rpc OriginateRoute(OriginateRouteRequest) returns (OriginateRouteResponse);
 
   /// Batch variant of OriginateRoute. Every entry is checked before any is
@@ -1221,7 +1306,11 @@ service OriginationService {
   ///                      daemon's max_originated_routes_v4/_v6; no entry of
   ///                      the batch, of either family, was originated. Near the
   ///                      limit, what other calls in progress may still add
-  ///                      counts too
+  ///                      counts too. The detail OriginationLimitExceeded
+  ///                      carries the numbers
+  ///   ABORTED — too many of these calls are in progress, or the request did
+  ///                      not arrive in time; nothing was originated. Send it
+  ///                      again after a pause
   ///   UNAVAILABLE — the daemon began to shut down while applying the batch:
   ///                      the message says how many entries, from the first
   ///                      in request order, were originated; the rest were not
@@ -1232,6 +1321,10 @@ service OriginationService {
   ///
   /// Status codes:
   ///   INVALID_ARGUMENT — prefix is not valid CIDR notation
+  ///   ABORTED — too many withdrawals are in progress, or the request did not
+  ///                      arrive in time; nothing was withdrawn. Send it again
+  ///                      after a pause. Originations in progress are never the
+  ///                      reason
   rpc WithdrawOriginatedRoute(WithdrawOriginatedRouteRequest)
       returns (WithdrawOriginatedRouteResponse);
 
@@ -1244,6 +1337,7 @@ service OriginationService {
   ///                      withdrawn. Split the batch
   ///   INVALID_ARGUMENT — any prefix is not valid CIDR notation; nothing was
   ///                      withdrawn
+  ///   ABORTED — as for WithdrawOriginatedRoute; nothing was withdrawn
   ///   UNAVAILABLE — the daemon began to shut down while withdrawing: the
   ///                      message says how many prefixes, from the first in
   ///                      request order, were withdrawn
@@ -1256,6 +1350,26 @@ service OriginationService {
   ///   INVALID_ARGUMENT — page_token is not one this RPC returned
   rpc ListOriginatedRoutes(ListOriginatedRoutesRequest)
       returns (ListOriginatedRoutesResponse);
+
+  /// Returns each family's limit on originated routes, how many are
+  /// originated, and how many places requests in progress hold (ADR-099).
+  /// Read-only. Call it when a controller starts, to check its own limit
+  /// against the daemon's, and after a restart.
+  ///
+  /// All the numbers are of one instant, between two steps of whatever is
+  /// being applied, and are the ones a request arriving at that instant would
+  /// be judged by. They include every change answered before this call was
+  /// made. They can change at once: an origination that would fit can still be
+  /// refused if another took the room first.
+  ///
+  /// It costs the same whatever the number of routes and takes no lock that a
+  /// change holds while it is applied, so it is answered while batches run and
+  /// at the limit.
+  ///
+  /// Status codes:
+  ///   ABORTED — too many reads are in progress; read it again
+  rpc GetOriginationLimits(GetOriginationLimitsRequest)
+      returns (GetOriginationLimitsResponse);
 
   /// Per-peer export readback (ADR-066): for each prefix asked for, whether
   /// the peer is to hold the selected route (eligibility, with the reason if
@@ -1292,7 +1406,8 @@ service OriginationService {
   ///                      expect_session_generation is set and is not the
   ///                      peer's now
   ///   ABORTED — the peer's session or export configuration changed while
-  ///                      the request was read; read it again
+  ///                      the request was read, or too many reads are in
+  ///                      progress; read it again
   rpc GetExportStatus(GetExportStatusRequest) returns (GetExportStatusResponse);
 }
 
@@ -1375,6 +1490,9 @@ enum Feature {
   FEATURE_EXPORT_STATUS = 3;
   /// AddPeer honours advertisement_interval (ADR-091).
   FEATURE_PEER_ADVERTISEMENT_INTERVAL = 4;
+  /// OriginationService.GetOriginationLimits is served, and a refusal for a
+  /// limit carries OriginationLimitExceeded (ADR-099).
+  FEATURE_ORIGINATION_LIMITS = 5;
 }
 
 message GetFeaturesRequest {}
