@@ -121,9 +121,15 @@ touched. Toward an **eBGP** peer it:
 
 Toward an **iBGP** peer the route goes unchanged unless `next_hop_self` is set.
 In every case the route's Graceful Restart staleness is reset: "stale" is our
-private bookkeeping, not something the peer is told. MED is dropped toward
-eBGP peers later, when attributes are built (`route_to_attributes`,
-RFC 4271 §5.1.4).
+private bookkeeping, not something the peer is told.
+
+[MED](../glossary.md#med) is settled after export policy (`egress_med` in
+`crates/ironbgpd/src/outbound.rs`). "The MULTI_EXIT_DISC attribute received
+from a neighboring AS MUST NOT be propagated to other neighboring ASes" (RFC
+4271 §5.1.4), so an eBGP peer is sent the MED of a route originated here and
+of no other. A route from an iBGP peer loses its MED too: that router may have
+received it from another AS, and the UPDATE does not say. iBGP and
+confederation peers are sent every MED.
 
 ### Export policy and the sticky labels
 

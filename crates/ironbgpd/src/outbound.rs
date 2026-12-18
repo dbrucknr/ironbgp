@@ -40,10 +40,8 @@ pub(crate) const UPDATE_FIXED_OVERHEAD: usize = 19 + 2 + 2;
 ///   boundary risks cluster-ID collisions between independently
 ///   administered Member-ASes without serving RR's loop-prevention
 ///   purpose. This is a deliberate choice, not an oversight.
-/// - MED is not sent to eBGP peers. RFC 4271 §5.1.4 bars only a MED
-///   "received from a neighboring AS" from being propagated to other
-///   neighbouring ASes; stripping every MED, a locally set one included, is
-///   stricter (#530). Not applied to `ConfedMember` peers (RFC 5065 §5.2).
+/// - MED is sent as the route has it: a MED an external peer must not be sent
+///   is already gone ([`egress_med`]).
 /// - Non-transitive extended communities are removed for `External` peers
 ///   and kept for `ConfedMember` and iBGP peers (RFC 4360 §6,
 ///   [`egress::advertisable_extended_communities`]).
@@ -57,7 +55,6 @@ pub(crate) fn route_to_attributes(
     peer_type: PeerType,
     peer_four_byte: bool,
 ) -> Vec<PathAttribute> {
-    let strip_med = peer_type == PeerType::External;
     let strip_rr_metadata = matches!(peer_type, PeerType::External | PeerType::ConfedMember);
     let (wire_as_path, as4_path) = if peer_four_byte {
         ((*route.as_path).clone(), None)
@@ -74,13 +71,8 @@ pub(crate) fn route_to_attributes(
     if let Some(lp) = route.local_pref {
         attrs.push(PathAttribute::LocalPref(lp.as_u32()));
     }
-    if !strip_med {
-        // No MED to eBGP peers, stricter than RFC 4271 §5.1.4, which bars
-        // only propagating a MED received from a neighbouring AS (#530).
-        // ConfedMember peers keep it (RFC 5065 §5.2).
-        if let Some(m) = route.med {
-            attrs.push(PathAttribute::Med(m.as_u32()));
-        }
+    if let Some(m) = route.med {
+        attrs.push(PathAttribute::Med(m.as_u32()));
     }
     let rare = route.rare_or_default();
     let aggregator = egress::advertisable_aggregator(rare.aggregator);
@@ -329,6 +321,7 @@ fn finish_export<A: IpAddress>(
         });
     }
     egress_local_pref(&mut route, peer_type);
+    egress_med(&mut route, peer_type);
     Export::Send(route)
 }
 
@@ -366,6 +359,45 @@ fn egress_local_pref<A: IpAddress>(route: &mut Route<A>, peer_type: PeerType) {
         }
         PeerType::External => route.local_pref = None,
         PeerType::Local => {}
+    }
+}
+
+/// Removes the MED a `peer_type` peer must not be sent, once export policy
+/// has run.
+///
+/// RFC 4271 §5.1.4: "The MULTI_EXIT_DISC attribute received from a neighboring
+/// AS MUST NOT be propagated to other neighboring ASes." Toward an external
+/// peer, only a route originated here (`PeerType::Local`) keeps its MED: no
+/// neighbouring AS sent it, and the attribute "is intended to be used on
+/// external (inter-AS) links" (#530).
+///
+/// Every learned route loses it, whatever it was learned from. A route from
+/// an internal or confederation-member peer may carry a MED that router
+/// received from another AS ("MAY be propagated over IBGP"), and nothing in
+/// the UPDATE says so. A MED that policy set on a learned route looks the same
+/// as a received one here, so it is removed too, which the RFC allows.
+///
+/// Internal and confederation-member peers are sent the MED unchanged (RFC
+/// 4271 §5.1.4, RFC 5065 §5.2).
+///
+/// Done here, before the Adj-RIB-Out, rather than when the attributes are
+/// built: the "unchanged" check ([`Route::advertises_same`]) then compares
+/// what the peer is sent, and the packer, which groups routes by their path
+/// attributes and not by where they came from, cannot put a learned route in
+/// an originated one's UPDATE.
+fn egress_med<A: IpAddress>(route: &mut Route<A>, peer_type: PeerType) {
+    #[cfg(test)]
+    {
+        use crate::daemon::mutants::{Mutant, active};
+        if active(Mutant::EgressMedKept) {
+            return;
+        }
+        if active(Mutant::EgressMedAlwaysRemoved) && peer_type == PeerType::External {
+            route.med = None;
+        }
+    }
+    if peer_type == PeerType::External && route.peer_type != PeerType::Local {
+        route.med = None;
     }
 }
 
@@ -2106,9 +2138,7 @@ pub(crate) fn eor_ipv6() -> UpdateMessage {
 /// Builds the path-attribute list for an outbound IPv6 route.
 ///
 /// `peer_type` controls attribute stripping — same rules as [`route_to_attributes`]:
-/// - MED is not sent to eBGP peers, except ConfedMember peers (RFC 5065
-///   §5.2); stricter than RFC 4271 §5.1.4, which bars only propagating a
-///   MED received from a neighbouring AS (#530).
+/// - MED is sent as the route has it ([`egress_med`] has run).
 /// - ORIGINATOR_ID and CLUSTER_LIST MUST be stripped for eBGP peers (RFC
 ///   4456 §8) — and, deliberately, for ConfedMember peers too; see
 ///   [`route_to_attributes`]'s doc comment for why.
@@ -2122,7 +2152,6 @@ pub(crate) fn route_v6_to_attributes(
     peer_type: PeerType,
     peer_four_byte: bool,
 ) -> (Vec<PathAttribute>, MpReachNlri) {
-    let strip_med = peer_type == PeerType::External;
     let strip_rr_metadata = matches!(peer_type, PeerType::External | PeerType::ConfedMember);
     let (wire_as_path, as4_path) = if peer_four_byte {
         ((*route.as_path).clone(), None)
@@ -2136,7 +2165,7 @@ pub(crate) fn route_v6_to_attributes(
     if let Some(lp) = route.local_pref {
         attrs.push(PathAttribute::LocalPref(lp.as_u32()));
     }
-    if !strip_med && let Some(m) = route.med {
+    if let Some(m) = route.med {
         attrs.push(PathAttribute::Med(m.as_u32()));
     }
     let rare = route.rare_or_default();
@@ -2673,20 +2702,6 @@ mod v6_tests {
     }
 
     // ── IPv6 eBGP attribute stripping (findings F and G) ─────────────────────
-
-    /// MED must be stripped for eBGP peers on the IPv6 path (RFC 4271 §5.1.4).
-    #[test]
-    fn test_route_v6_to_attributes_ebgp_strips_med() {
-        let route = RouteBuilder::new(nlri6("2001:db8::/32"), Origin::Igp, AsPath::new())
-            .med(Med::new(100))
-            .next_hop(NextHop::V6("2001:db8::1".parse().unwrap()))
-            .build();
-        let (attrs, _) = route_v6_to_attributes(&route, PeerType::External, true);
-        assert!(
-            !attrs.iter().any(|a| matches!(a, PathAttribute::Med(_))),
-            "MED must be stripped for eBGP IPv6 peers (RFC 4271 §5.1.4)"
-        );
-    }
 
     /// MED must be preserved for iBGP peers on the IPv6 path.
     #[test]
@@ -5958,3 +5973,7 @@ mod grouping_cost_tests;
 #[cfg(test)]
 #[path = "outbound_local_pref_tests.rs"]
 mod local_pref_egress_tests;
+
+#[cfg(test)]
+#[path = "outbound_med_tests.rs"]
+mod med_egress_tests;

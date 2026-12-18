@@ -271,8 +271,8 @@ async fn originated_route_has_correct_attributes() {
         "community 0x0000FFF1 should be present"
     );
 
-    // local_pref and med are stored; eBGP strips local_pref on the wire but
-    // it is visible in the Loc-RIB via gRPC.
+    // local_pref and med are stored. eBGP strips local_pref on the wire but
+    // it is visible in the Loc-RIB via gRPC; med is sent (originated_med.rs).
     assert_eq!(route.local_pref, Some(150));
     assert_eq!(route.med, Some(100));
 }
