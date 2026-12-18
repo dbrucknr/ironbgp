@@ -526,6 +526,12 @@ Know before you deploy:
 - Make the private key readable by the daemon user only.
 - Mutual TLS is not a reason to leave the port open: allow `grpc_port` from
   the controller and monitoring hosts only.
+- The port serves at most `max_connections` (default 64) connections; one more
+  is closed, and those that are open stay. Connections that have not finished
+  the TLS handshake are counted apart, at most 32 with the oldest making way,
+  so a flood without a certificate takes no place from a client. What that does
+  not cover is in
+  [Limits on the management API](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#limits-on-connections-and-requests).
 
 Creating certificates with OpenSSL, the rotation procedures and firewall rules:
 [Securing the management API](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#securing-the-management-api).
@@ -584,6 +590,8 @@ RestartSec=5
 # More than 2 s above shutdown_deadline (20 s in the example), or the stop
 # can be cut short.
 TimeoutStopSec=30
+# Open file descriptors: above what the listeners and the peers can take.
+LimitNOFILE=8192
 # Port 179. Add CAP_NET_ADMIN to both lines only with fib_install = true.
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
@@ -608,6 +616,13 @@ Notes:
   systemd records it as a failure; add `SuccessExitStatus=3` if you would
   rather alert on the log line. `Restart=on-failure` does not restart a unit
   you stopped.
+- `LimitNOFILE` has to cover the most the daemon can have open: 64 of its own,
+  `[daemon.management] max_connections` + 33, 34 for the metrics and health
+  ports, and 3 for each peer (with the defaults, 195 + 3 per peer). Below that
+  it warns when it starts (`the limit on open file descriptors is lower than
+  this configuration can need`), counting the peers it knows then; peers added
+  later need room too. systemd's usual soft limit, 1,024, is enough for some
+  270 peers.
 - Logs go to the journal, each line with its level as its syslog priority.
   The default level is WARN and above plus the session lines (each session up
   or down, each NOTIFICATION) and a summary of origination changes at most
@@ -784,7 +799,7 @@ Six services, in `proto/ironbgp/v1/management.proto`; the rendered reference is
 
 | Service | What a controller uses it for |
 |---|---|
-| `OriginationService` | `OriginateRoute`, `OriginateRoutes` (batch), `WithdrawOriginatedRoute`, `WithdrawOriginatedRoutes` (batch), `ListOriginatedRoutes` (paged, with `daemon_instance_id`), `GetExportStatus` (per-peer readback) |
+| `OriginationService` | `OriginateRoute`, `OriginateRoutes` (batch), `WithdrawOriginatedRoute`, `WithdrawOriginatedRoutes` (batch), `ListOriginatedRoutes` (paged, with `daemon_instance_id`), `GetOriginationLimits`, `GetExportStatus` (per-peer readback) |
 | `PeerService` | `ListPeers`, `GetPeer`, `WatchPeers`, `AddPeer`, `RemovePeer`, `SoftReset`, `StartPeer`, `CompleteReplay` |
 | `RibService` | `GetBestRoute`, `ListRoutes` (paged), `ListCandidates`, `WatchRoutes` |
 | `PolicyService` | `SetImportDefault`, `SetExportDefault`, `ListStoredPolicies`, `ClearStoredPolicy` |
@@ -796,6 +811,18 @@ The rules a controller has to build on:
 - **Success means local acceptance.** An `OriginateRoute` that returns OK means
   the daemon holds the route, subject to best-path selection, export policy and
   next-hop resolution. It does not mean the router has it.
+- **Name the process you write to.** A gRPC channel reconnects by itself, so after
+  a restart your next write can succeed on a new process that has none of your other
+  routes. Read `daemon_instance_id` (from `ListOriginatedRoutes`, or the first event
+  of a watch stream), keep it, and send it with every write as
+  `expect_daemon_instance_id`; on a batch, once, not on its entries. Another process
+  refuses the write whole, with `FAILED_PRECONDITION` and the status detail
+  `WrongDaemonInstance`, which carries its own ID. Then send your whole set again, to
+  that ID. Look for the detail: `FAILED_PRECONDITION` without it is something else (an
+  exact next hop that cannot be honoured). In `ironbgp-client`:
+  `expect_daemon_instance` once, and `ClientError::wrong_daemon_instance()`. An older
+  daemon ignores the field: check `GetFeatures` for `FEATURE_EXPECT_DAEMON_INSTANCE`
+  (`ironbgp-client` does).
 - **Originated routes are lost on every restart.** `daemon_instance_id`
   (returned by `ListOriginatedRoutes`) changes when the process does; a
   controller that sees a new one must send its whole set again.
@@ -815,6 +842,33 @@ The rules a controller has to build on:
   these blocks are **not in place**, and send the ones that matter most in calls
   that fit. During a replay, don't call `CompleteReplay` while part of the set
   is refused: End-of-RIB would have the router drop the blocks that are missing.
+- **Know the limit before you reach it.** `GetOriginationLimits` returns, for
+  each family, `max_routes` (absent if no limit is set), the routes `originated`
+  now, and the places held by requests `in_progress`, all as of one instant, with
+  the `daemon_instance_id`. Call it when the controller starts and after every
+  daemon restart: the limits are read once, when the daemon starts. Check that
+  the controller's own limit is below `max_routes`, and that there is one. A
+  request fits if it adds at most `max_routes - originated - in_progress` new
+  routes, unless another request takes the room first. It is answered while
+  batches are being applied and at the limit.
+- **A refusal for the limit says so to a program.** It carries the same numbers,
+  and how many routes the request `would_add`, in the status detail
+  `OriginationLimitExceeded` (in `ironbgp-client`,
+  `ClientError::origination_limit_exceeded()`), for each family whose limit it
+  would have passed. Check for the detail, not just for the code: gRPC libraries
+  also produce `RESOURCE_EXHAUSTED` by themselves, and then you don't know whether
+  the call was applied. Never parse the text.
+- **`ABORTED`: too many at once.** The daemon works on at most 64
+  `OriginateRoute`, 64 `WithdrawOriginatedRoute` and 4 batches of each kind at a
+  time, over all connections. One more is refused with `ABORTED` before its
+  message is read: nothing of it was applied, so send the same call again after
+  a pause. Withdrawals have places of their own, so one is never refused
+  because originations are at their limit. `RESOURCE_EXHAUSTED` is the limit on
+  originated routes, which sending again does not cure.
+- **A connection that fails** tells you nothing about the calls on it: read
+  `ListOriginatedRoutes` or send the set again. Reconnect with a growing pause.
+  Keep one connection and use it for everything; it may be idle for as long as
+  you like.
 - **Read the inventory a page at a time.** `ListOriginatedRoutes` with
   `page_size` returns `next_page_token` until the last page; a page also ends
   before 3 MiB. Without `page_size` it returns everything in one message, which
@@ -912,6 +966,23 @@ async fn reconcile(
     }
 }
 ```
+
+**Watching instead of asking.** Between full passes, a controller can follow the
+daemon with `WatchRoutes` (`peer_address = "local"` limits the snapshot to originated
+routes) and `WatchPeers`:
+
+1. Open the stream. Its first event carries the `daemon_instance_id`, whatever the event
+   is, also when the table is empty. (`ironbgp-client` gives it as `RouteEvent::Instance`
+   and `PeerEvent::Instance`.)
+2. If it is not the ID you replayed to, the daemon restarted: send the whole set again,
+   with the new ID as `expect_daemon_instance_id`, then `CompleteReplay`.
+3. Apply the events to your view until the stream ends. It ends when the process does; a
+   stream cannot be resumed, so discard the view and go to 1, with a growing pause.
+4. Turn on HTTP/2 keepalives in your gRPC client. A host that loses power ends nothing: the
+   stream stays open and silent, as it does when nothing changes. `ironbgp-client` sends a
+   PING after 30 s of silence while a call is open and gives up 20 s later.
+5. Still run a full comparison now and then. It finds what a controller's own mistakes, or
+   another writer, changed.
 
 `IronbgpClient::connect("http://127.0.0.1:50051")` connects over loopback;
 `IronbgpClient::connect_tls` with a `ClientTls` for mutual TLS
@@ -1163,8 +1234,11 @@ with the exact log line, is in [Troubleshooting](deploy/troubleshooting.md).
 | Route in `list-originated` but not advertised | Its next hop does not resolve in `next_hop_table` | Give the host a route to it, or use the session address as next hop; remove any blackhole route covering it |
 | Router has our address as next hop, not the controller's | `originated_next_hop_v4 = "rewrite"`, the default | Signal blocks by community, or set `"preserve"` on that peer |
 | `OriginateRoute` fails `FAILED_PRECONDITION` | An exact next hop was asked for and some established peer would get another | As above |
+| A write fails `FAILED_PRECONDITION`, `expect_daemon_instance_id is not this process's` | The daemon restarted since the controller read the ID; nothing was applied | Have the controller send its whole set again, with the new ID |
 | `OriginateRoutes` fails `OUT_OF_RANGE` | The request is over 4 MiB | Split the batch |
-| An origination fails `RESOURCE_EXHAUSTED` naming `max_originated_routes_v4`/`_v6` | The call would pass the limit on originated routes; nothing of it was applied | Withdraw what is no longer needed. If the table is meant to be that large, raise the limit, and the router's maximum-prefix first |
+| An origination fails `RESOURCE_EXHAUSTED` naming `max_originated_routes_v4`/`_v6` | The call would pass the limit on originated routes; nothing of it was applied | `ironbgp route limits` shows the limit and the count. Withdraw what is no longer needed. If the table is meant to be that large, raise the limit, and the router's maximum-prefix first |
+| A call fails `ABORTED`, `… requests of this kind (…) are in progress` | More calls of that kind at once than the daemon works on; nothing of it was applied | Send it again after a pause; send fewer at once. `ironbgpd_management_requests_refused_total{kind}` counts them |
+| New management connections are closed at once; `management connections closed before they were served` (WARN) | `reason="max_connections"`: that many are open. `displaced`: more than 32 were starting at once | Find the client that opens them (`ss -tn sport = :50051`) and firewall the port; raise `max_connections` only if the clients are yours |
 | `/readyz` degraded with `originated_routes_near_limit` | A family is within 10 % of its limit | As above, before originations are refused. Don't restart the daemon |
 | A change to an existing route reaches the router seconds late; withdrawals and first announcements are prompt | The peer has an `advertisement_interval` (MRAI); there is none by default | Remove it, or set `0`, on that peer |
 | IPv6 routes reach no eBGP peer over an IPv4 session | No `local_ipv6` (`ironbgpd_bgp_ipv6_next_hop_missing` = 1) | Set `local_ipv6` |

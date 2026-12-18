@@ -641,6 +641,7 @@ async fn measure_the_old_materialised_snapshot() {
                 r#type: RouteEventType::Current as i32,
                 route: Some(super::route_to_proto(peer, nlri, route)),
                 withdrawn_prefix: None,
+                daemon_instance_id: String::new(),
             })
         },
         |_, _, _| None,
@@ -667,6 +668,7 @@ async fn measure_the_old_materialised_snapshot() {
             r#type: RouteEventType::Announced as i32,
             route: Some(super::route_to_proto(peer, nlri, route)),
             withdrawn_prefix: None,
+            daemon_instance_id: String::new(),
         });
     }
     println!(

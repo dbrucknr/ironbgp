@@ -19,6 +19,8 @@
 //     ironbgpd_bgp_fib_routes_uninstalled{afi}                   — selected routes the kernel does not hold
 //     ironbgpd_bgp_fib_routes_blocked{afi}                       — of those, ones another source's route stands in the way of
 //     ironbgpd_bgp_fib_journal_failing                           — 1 while the route journal cannot be written
+//     ironbgpd_management_connections                            — management connections open now, of `[daemon.management]
+//                                                                  max_connections`; those still starting are not counted
 //     ironbgpd_gr_restart_detection{state}                       — 1 for whether the restart marker told a restart from a first start (#531)
 //     ironbgpd_sessions_held                                     — 1 while BGP sessions are held for the controller's replay
 //                                                                      (no series when `replay_timeout` is off)
@@ -147,6 +149,19 @@
 //                                                                      (`grpc::MAX_REQUEST_BYTES`, ADR-061); method is the
 //                                                                      RPC's path, e.g. /ironbgp.v1.OriginationService/
 //                                                                      OriginateRoutes. No series until one is refused
+//     ironbgpd_management_connections_refused_total{reason}     — management connections closed before they were served
+//                                                                      (ADR-096); reason: max_connections (that many are
+//                                                                      open)|displaced (by a newer one, while starting)|
+//                                                                      start_timeout|start_failed (TLS, or not HTTP/2)
+//     ironbgpd_management_accept_errors_total                    — failed accepts on the management port: at the process's
+//                                                                      descriptor limit, about ten a second
+//     ironbgpd_management_requests_refused_total{kind}           — management requests refused with ABORTED because as many
+//                                                                      of the kind as the daemon works on at once were in
+//                                                                      progress (ADR-096); kind: originate|originate_batch|
+//                                                                      withdraw|withdraw_batch|other_write|read|watch|
+//                                                                      watch_routes
+//     ironbgpd_http_connections_refused_total{listener}          — connections over the 16 that /metrics or /livez and
+//                                                                      /readyz serve at once; listener: metrics|health
 //     ironbgpd_watch_lagged_total{stream}                        — watch streams ended with DATA_LOSS for falling behind;
 //                                                                      stream: peers (`WatchPeers`, 1024 events). `WatchRoutes`
 //                                                                      does not lag (ADR-083). No series until one does
@@ -186,17 +201,20 @@
 // dashboard. `register_peer` (below) pre-creates the peer-state gauges at
 // zero so a configured-but-never-established peer is still visible.
 
-use std::net::{IpAddr, SocketAddr};
+use std::future::Future;
+use std::net::IpAddr;
+use std::time::Duration;
 
 use ironbgp_session::transport::TerminationReason;
 use metrics_exporter_prometheus::{
-    BuildError, ExporterFuture, Matcher, PrometheusBuilder, PrometheusRecorder,
+    BuildError, Matcher, PrometheusBuilder, PrometheusHandle, PrometheusRecorder,
 };
 
 use crate::metrics_endpoint::MetricsEndpoint;
 use crate::supervision::{
     Task,
     health::{Condition, Reason, Report},
+    http,
 };
 
 /// Bucket upper bounds (seconds) for every `*_seconds` histogram.
@@ -232,9 +250,20 @@ const BATCH_BUCKETS: &[f64] = &[
     1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0, 1024.0,
 ];
 
+/// Time allowed for a whole scrape: Prometheus's own default `scrape_timeout`.
+const SCRAPE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How often what the histograms have collected is drained, so that it does
+/// not grow while nobody scrapes: the exporter's own default.
+const UPKEEP_INTERVAL: Duration = Duration::from_secs(5);
+
 /// Install the Prometheus recorder and bind the HTTP scrape listener, which
 /// serves once the returned future is polled. The caller spawns it and watches
-/// it: `PrometheusBuilder::install` would spawn it with no handle.
+/// it; it never ends.
+///
+/// The listener is [`http::serve_get`], not the exporter's own, which serves
+/// any number of connections for any length of time, and at the process's
+/// descriptor limit retries `accept` in a loop that logs each failure (#624).
 ///
 /// Must be called from within a Tokio runtime. A failure here degrades the
 /// daemon rather than crashing it: BGP session management and route
@@ -246,16 +275,48 @@ const BATCH_BUCKETS: &[f64] = &[
 /// recorder may be installed per process) or if binding to the endpoint's
 /// address fails (e.g. already in use, or insufficient privilege for a low
 /// port number).
-pub(crate) fn install(endpoint: MetricsEndpoint) -> Result<ExporterFuture, BuildError> {
-    let (recorder, exporter) = build(endpoint.bind())?;
+pub(crate) fn install(
+    endpoint: MetricsEndpoint,
+) -> Result<impl Future<Output = ()> + Send + 'static, BuildError> {
+    let listener = std::net::TcpListener::bind(endpoint.bind())
+        .and_then(|listener| {
+            listener.set_nonblocking(true)?;
+            tokio::net::TcpListener::from_std(listener)
+        })
+        .map_err(|e| BuildError::FailedToCreateHTTPListener(e.to_string()))?;
+    let recorder = recorder()?;
+    let handle = recorder.handle();
     metrics::set_global_recorder(recorder)?;
     endpoint.announce();
-    Ok(exporter)
+    Ok(export(listener, handle))
 }
 
-fn build(bind: SocketAddr) -> Result<(PrometheusRecorder, ExporterFuture), BuildError> {
-    PrometheusBuilder::new()
-        .with_http_listener(bind)
+async fn export(listener: tokio::net::TcpListener, handle: PrometheusHandle) {
+    let upkeep = handle.clone();
+    let upkeep = async move {
+        loop {
+            tokio::time::sleep(UPKEEP_INTERVAL).await;
+            upkeep.run_upkeep();
+        }
+    };
+    // As the exporter's own listener answers: any path but this one is a
+    // scrape.
+    let scrapes = http::serve_get(listener, "metrics", SCRAPE_TIMEOUT, move |path| {
+        http::Response {
+            status: "200 OK",
+            content_type: "text/plain",
+            body: if path == "/health" {
+                "OK".to_owned()
+            } else {
+                handle.render()
+            },
+        }
+    });
+    tokio::join!(upkeep, scrapes);
+}
+
+fn recorder() -> Result<PrometheusRecorder, BuildError> {
+    Ok(PrometheusBuilder::new()
         // Without explicit buckets the exporter renders histograms as
         // summaries (client-side quantiles), which cannot be aggregated across
         // peers or scrapes. The PR-1 latency histograms need real buckets so
@@ -287,7 +348,7 @@ fn build(bind: SocketAddr) -> Result<(PrometheusRecorder, ExporterFuture), Build
             Matcher::Full("ironbgpd_state_lock_wait_seconds".to_string()),
             LOCK_BUCKETS,
         )?
-        .build()
+        .build_recorder())
 }
 
 /// Creates the task-failure counters at zero, so an alert on an increase sees

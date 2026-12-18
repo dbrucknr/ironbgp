@@ -165,6 +165,7 @@ async fn originations_are_ephemeral_and_the_listing_identifies_the_process() {
     let many = service
         .originate_routes(Request::new(OriginateRoutesRequest {
             routes: vec![route()],
+            expect_daemon_instance_id: None,
         }))
         .await
         .unwrap();
@@ -181,6 +182,7 @@ async fn originations_are_ephemeral_and_the_listing_identifies_the_process() {
     let one = service
         .withdraw_originated_route(Request::new(WithdrawOriginatedRouteRequest {
             prefix: "198.51.100.0/24".into(),
+            expect_daemon_instance_id: None,
         }))
         .await
         .unwrap();
@@ -188,6 +190,7 @@ async fn originations_are_ephemeral_and_the_listing_identifies_the_process() {
     let many = service
         .withdraw_originated_routes(Request::new(WithdrawOriginatedRoutesRequest {
             prefixes: vec!["198.51.100.0/24".into()],
+            expect_daemon_instance_id: None,
         }))
         .await
         .unwrap();
@@ -218,6 +221,7 @@ async fn originating_a_duplicate_large_community_keeps_one() {
                 request("198.51.100.0/24", "192.0.2.1"),
                 request("2001:db8::/48", "2001:db8::9"),
             ],
+            expect_daemon_instance_id: None,
         }))
         .await
         .unwrap();
@@ -265,6 +269,7 @@ async fn the_inventory_returns_originated_routes_faithfully_in_pages() {
         local_pref: Some(200),
         med: Some(30),
         next_hop_requirement: Default::default(),
+        expect_daemon_instance_id: None,
     };
     let prefixes = [
         "198.51.100.0/24",
@@ -276,6 +281,7 @@ async fn the_inventory_returns_originated_routes_faithfully_in_pages() {
     service
         .originate_routes(Request::new(OriginateRoutesRequest {
             routes: prefixes.iter().map(|p| request(p)).collect(),
+            expect_daemon_instance_id: None,
         }))
         .await
         .unwrap();

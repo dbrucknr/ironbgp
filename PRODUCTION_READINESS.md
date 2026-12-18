@@ -328,7 +328,16 @@ but no I/O.
 - the certificate-rotation procedures followed against the daemon binary
   (`crates/ironbgpd/tests/certificate_rotation.rs`);
 - firewall, certificate-rotation and upgrade procedures in
-  [crates/ironbgpd/README.md](crates/ironbgpd/README.md#securing-the-management-api).
+  [crates/ironbgpd/README.md](crates/ironbgpd/README.md#securing-the-management-api);
+- bounds on connections and on requests in progress
+  ([#624](https://github.com/dbrucknr/ironbgp/issues/624), ADR-096). Tested against the
+  binary with a limit of 220 descriptors and 260 idle connections to the management, the
+  metrics and the health port, one at a time and together: a configured peer connects, the
+  connected controller goes on working, and a new controller gets in
+  (`crates/ironbgpd/tests/management_flood.rs`). Over real sockets: idle connections
+  without a certificate do not keep a client out, and a withdrawal is accepted while every
+  other kind of request is at its limit
+  (`crates/ironbgpd/src/management/tests/limits.rs`).
 
 **Accepted limits**, which a deployment must plan around:
 
@@ -338,7 +347,13 @@ but no I/O.
   old one, which stays accepted until it expires;
 - the daemon does not warn before its certificate expires;
 - loopback plaintext trusts every local process;
-- no record of permitted mutations by client identity (refusals are logged).
+- no record of permitted mutations by client identity (refusals are logged);
+- a controller that has to *reconnect* can be kept out by clients that hold all of
+  `max_connections` (any certificate from `client_ca`, or anyone without TLS), or by more
+  than 32 new connections within its own handshake; the rate of TLS handshakes, and so
+  their CPU, is not limited. The firewall is what stops these;
+- descriptors are reserved for BGP only if the process's limit covers the configuration: the
+  daemon warns at startup if it does not, and starts.
 
 **Exit criteria:**
 
@@ -607,6 +622,8 @@ blocks in force stay in force.
 - A configured limit per address family on originated routes. A change or batch that
   would cross it is refused whole with `RESOURCE_EXHAUSTED`, naming the limit and the
   current count, and nothing is applied or written to the originated-route store.
+- A controller can read the limit and the counts through the management API, and from
+  the refusal, without parsing text (ADR-099, #656).
 - A withdrawal is always accepted at the limit.
 - Metrics for the limit and for refusals, and a degraded readiness reason above a
   configured fraction of the limit.
