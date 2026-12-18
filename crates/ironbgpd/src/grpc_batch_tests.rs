@@ -60,7 +60,7 @@ pub(super) fn state() -> Arc<RwLock<DaemonState>> {
 fn service(state: &Arc<RwLock<DaemonState>>, holds: batch::Holds) -> OriginationServiceImpl {
     OriginationServiceImpl {
         state: Arc::clone(state),
-        instance: instance_of(state),
+        instance: NO_INSTANCE.to_owned(),
         holds,
         store: None,
         limit: OriginatedLimit::unlimited(),
@@ -915,7 +915,7 @@ async fn a_withdrawal_cut_off_before_it_is_applied_leaves_the_route_in_the_store
         let state = state();
         let svc = OriginationServiceImpl {
             state: Arc::clone(&state),
-            instance: instance_of(&state),
+            instance: NO_INSTANCE.to_owned(),
             holds: batch::Holds::default(),
             store: store.clone(),
             limit: OriginatedLimit::unlimited(),
@@ -996,7 +996,7 @@ fn stored(
 ) -> OriginationServiceImpl {
     OriginationServiceImpl {
         state: Arc::clone(state),
-        instance: instance_of(state),
+        instance: NO_INSTANCE.to_owned(),
         holds,
         store: Some(store.clone()),
         limit: OriginatedLimit::unlimited(),
