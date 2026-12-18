@@ -117,7 +117,7 @@ async fn phases(
     rig.mark();
     let (t0, cpu0) = (Instant::now(), rig.daemon.cpu_secs());
     rig.send(Set::Base, 0..routes, Some(0)).await;
-    let (loaded, end) = rig.until_about(routes, t0).await?;
+    let (loaded, end) = rig.until_about(Some(routes), t0).await?;
     let busy = rig.receiver_load();
     rig.stop_urgent().await;
     rig.settle("load", t0).await?;
@@ -161,7 +161,7 @@ async fn phases(
     rig.receiver.reset();
     let up = rig.established(sessions).await?;
     // Urgent blocks go on until the table is back, or the time is up.
-    let (full, end) = rig.until_about(routes - changed, up).await?;
+    let (full, end) = rig.until_about(Some(routes - changed), up).await?;
     rig.stop_urgent().await;
     rig.settle("reload", up).await?;
     let l = rig.judge_latency("reload", (up, end), Some(o.load_limit_ms));

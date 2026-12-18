@@ -64,8 +64,8 @@ impl Settings<'_> {
         for l in self.extra {
             line(l);
         }
-        // Sessions are lost on purpose. Damping would double the wait before
-        // each new one, up to a minute, and the runs with it.
+        // The bursts lose sessions on purpose. Damping would double the wait
+        // before each new one, up to a minute, and the runs with it.
         line(&format!(
             "\n[[peers]]\naddress = \"{}\"\nport = {}\nremote_as = {}\n\
              import_default = \"reject\"\nexport_default = \"accept\"\n\
@@ -195,6 +195,11 @@ impl Daemon {
         let line = b"2026-12-18T00:00:00.000000Z ERROR limits: planted\n";
         log.and_then(|mut f| f.write_all(line))
             .expect("its log can be written");
+    }
+
+    /// SIGKILL, for the negative control.
+    pub fn kill(&mut self) {
+        let _ = self.child.0.kill();
     }
 }
 

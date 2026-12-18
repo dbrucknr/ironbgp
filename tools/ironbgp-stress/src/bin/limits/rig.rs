@@ -17,7 +17,7 @@ use crate::{
     daemon::{self, Daemon, LOCAL_IPV6},
     host::Guard,
     ledger::{Difference, Found, Ledger, Outcome, Request, Set, Want},
-    receiver::{self, Faults, Receiver, SessionChange, Target},
+    receiver::{self, Faults, Reading, Receiver, SessionChange, Target},
     report::{Blame, Check, Evidence, blame},
     urgent::{Latency, Plan, Sample, Urgent, latency},
     wire,
@@ -158,24 +158,26 @@ impl<'a> Rig<'a> {
     }
 
     /// Waits, with the urgent blocks going on, until the receiver holds about
-    /// `routes` routes and [`MIN_SPAN`] has passed since `from`, or the settling
+    /// `routes` routes (if it is known how many it should) and [`MIN_SPAN`] has passed since `from`, or the settling
     /// time is up. Returns when it held them and when the wait ended. "About", because some urgent blocks are among them.
     pub async fn until_about(
         &mut self,
-        routes: u32,
+        routes: Option<u32>,
         from: Instant,
     ) -> Result<(Option<Instant>, Instant), String> {
         const URGENT: usize = 100;
         let mut full = None;
-        let routes = routes as usize;
-        let deadline = Instant::now() + self.options.settle();
-        let about = routes..=routes + URGENT;
-        self.wait(deadline, |s| {
-            let there = about.contains(&s.table.len());
-            full = s.changed.filter(|_| there);
-            there
-        })
-        .await?;
+        if let Some(routes) = routes {
+            let routes = routes as usize;
+            let deadline = Instant::now() + self.options.settle();
+            let about = routes..=routes + URGENT;
+            self.wait(deadline, |s| {
+                let there = about.contains(&s.table.len());
+                full = s.changed.filter(|_| there);
+                there
+            })
+            .await?;
+        }
         tokio::time::sleep_until((from + MIN_SPAN).into()).await;
         Ok((full, Instant::now()))
     }
@@ -600,6 +602,30 @@ impl<'a> Rig<'a> {
         l
     }
 
+    /// Waits for the daemon's memory to come back to within the tolerance of
+    /// `before`, and checks that it did.
+    pub async fn judge_memory(&mut self, phase: &str, before: f64) -> Result<f64, String> {
+        let o = self.options;
+        let allowed = before * (1.0 + o.memory_tolerance_percent / 100.0) + o.memory_floor_mib;
+        let deadline = Instant::now() + Duration::from_secs(o.memory_secs);
+        let mut now = f64::INFINITY;
+        while now > allowed {
+            self.alive()?;
+            now = self.daemon.rss_mib().unwrap_or(f64::INFINITY);
+            if now <= allowed || Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(LOOK).await;
+        }
+        self.check(
+            "memory",
+            phase,
+            now <= allowed,
+            format!("{now:.0} MiB; {before:.0} MiB before, {allowed:.0} MiB allowed"),
+        );
+        Ok(now)
+    }
+
     /// Starts the span the blame for a failure is worked out over.
     pub fn mark(&mut self) {
         self.busy_since = (Instant::now(), self.receiver.state().counters.busy);
@@ -631,5 +657,9 @@ impl<'a> Rig<'a> {
             receiver_load: self.receiver_load(),
             client_late: late.unwrap_or_default(),
         })
+    }
+
+    pub fn read(&self, how: Reading) {
+        self.receiver.read(how);
     }
 }

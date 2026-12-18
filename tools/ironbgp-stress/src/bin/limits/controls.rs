@@ -5,34 +5,57 @@
 
 use std::{process::ExitCode, time::Duration};
 
-use crate::{Options, climb, host::Guard, ledger::Set, receiver::Faults, report, rig::Sabotage};
+use crate::{
+    Options,
+    bursts::{self, Interference, Reader},
+    climb,
+    host::Guard,
+    ledger::Set,
+    receiver::Faults,
+    report::{self, Case},
+    rig::Sabotage,
+};
 
 const BASE: u32 = 20_000;
+const BURST: u32 = 80_000;
+
+enum Scenario {
+    Climb,
+    Bursts(Interference),
+}
 
 struct Control {
     name: &'static str,
+    scenario: Scenario,
     sabotage: Sabotage,
     /// The checks that must fail, in order of name. `"stopped"` stands for a
     /// case that could not go on.
     fails: &'static [&'static str],
+    /// One that may, depending on when the fault lands.
+    may_fail: &'static [&'static str],
 }
 
 fn all(o: &Options) -> Vec<Control> {
     let none = Sabotage::default();
-    // The first half of the table is replaced and then withdrawn (`--changes`);
-    // the second stays until the end.
-    let stays = Set::Base.prefix(o.family, BASE - 1);
-    let goes = Set::Base.prefix(o.family, 1);
+    // In the second half of the burst, which stays, and in the first, which is
+    // withdrawn at its end.
+    let stays = Set::Burst.prefix(o.family, BURST - 1);
+    let goes = Set::Burst.prefix(o.family, 0);
     let faults = |faults| Sabotage { faults, ..none };
-    let control = |name, sabotage, fails| Control {
+    let control = |name, scenario, sabotage, fails| Control {
         name,
+        scenario,
         sabotage,
         fails,
+        may_fail: &[],
     };
+    let burst = Scenario::Bursts;
     vec![
-        control("nothing", none, &[]),
+        control("nothing (burst)", burst(Interference::None), none, &[]),
+        control("nothing (climb)", Scenario::Climb, none, &[]),
         control(
             "a lost route",
+            burst(Interference::None),
             faults(Faults {
                 lose: Some(stays),
                 ..Faults::default()
@@ -40,7 +63,8 @@ fn all(o: &Options) -> Vec<Control> {
             &["missing-routes", "settled"],
         ),
         control(
-            "a stale route after announce, replace and withdraw",
+            "a stale route after announce and withdraw",
+            burst(Interference::None),
             faults(Faults {
                 keep: Some(goes),
                 ..Faults::default()
@@ -48,7 +72,14 @@ fn all(o: &Options) -> Vec<Control> {
             &["settled", "stale-routes"],
         ),
         control(
+            "a wrong attribute",
+            burst(Interference::WrongAttributes),
+            none,
+            &["settled", "wrong-attributes"],
+        ),
+        control(
             "late blocks",
+            Scenario::Climb,
             Sabotage {
                 hold_back: Some(Duration::from_secs(1)),
                 ..none
@@ -57,6 +88,7 @@ fn all(o: &Options) -> Vec<Control> {
         ),
         control(
             "an error in the daemon's log",
+            Scenario::Climb,
             Sabotage {
                 log_error: true,
                 ..none
@@ -64,20 +96,59 @@ fn all(o: &Options) -> Vec<Control> {
             &["daemon-log"],
         ),
         control(
+            "memory that does not come back",
+            burst(Interference::KeepRoutes),
+            none,
+            &["memory"],
+        ),
+        control(
+            "a session reset nobody reported",
+            burst(Interference::Reset),
+            none,
+            &["session"],
+        ),
+        control(
             "a refusal the client did not report",
+            Scenario::Climb,
             Sabotage {
                 hide_refusals: true,
                 ..none
             },
             &["missing-routes", "refusals-reported", "settled"],
         ),
+        Control {
+            name: "a receiver that never reads again",
+            scenario: burst(Interference::Deaf),
+            sabotage: none,
+            fails: &["block-latency", "missing-routes", "settled"],
+            // An urgent block it took in just before, whose withdrawal it did not.
+            may_fail: &["stale-routes"],
+        },
+        Control {
+            name: "ironbgpd killed",
+            scenario: burst(Interference::Kill),
+            sabotage: none,
+            fails: &["stopped"],
+            may_fail: &["requests"],
+        },
     ]
+}
+
+/// Whether `failed` is what the control calls for.
+fn caught(failed: &[&str], must: &[&str], may: &[&str]) -> bool {
+    must.iter().all(|m| failed.contains(m))
+        && failed.iter().all(|f| must.contains(f) || may.contains(f))
 }
 
 pub async fn run(o: &Options, guard: &Guard, context: &str) -> ExitCode {
     let small = Options {
+        base: BASE,
+        bursts: vec![BURST],
+        connections: 1,
         changes: BASE / 2,
         settle_secs: 8,
+        // Longer than jemalloc's default decay of 10 s (`dirty_decay_ms`).
+        memory_secs: 25,
         ..o.clone()
     };
     let mut cases = Vec::new();
@@ -85,20 +156,28 @@ pub async fn run(o: &Options, guard: &Guard, context: &str) -> ExitCode {
     for (k, c) in all(o).into_iter().enumerate() {
         println!("control: {}", c.name);
         let dir = o.work_dir.join(format!("control-{k}"));
-        let mut case = climb::step(&small, guard, &dir, BASE, c.sabotage).await;
-        let mut failed: Vec<&str> = case.failed();
-        if case.error.is_some() {
+        let ran = match c.scenario {
+            Scenario::Climb => vec![climb::step(&small, guard, &dir, BASE, c.sabotage).await],
+            Scenario::Bursts(i) => {
+                bursts::reader(&small, guard, &dir, Reader::Steady, c.sabotage, i).await
+            }
+        };
+        let mut failed: Vec<&str> = ran.iter().flat_map(Case::failed).collect();
+        if ran.iter().any(|c| c.error.is_some()) {
             failed.push("stopped");
         }
-        let good = failed == c.fails;
+        failed.sort_unstable();
+        let good = caught(&failed, c.fails, c.may_fail);
         ok &= good;
         println!(
             "  {}: failed {failed:?}, expected {:?}",
             if good { "ok" } else { "NOT CAUGHT AS EXPECTED" },
             c.fails
         );
-        case.name = format!("{} / {}", c.name, case.name);
-        cases.push(case);
+        for mut case in ran {
+            case.name = format!("{} / {}", c.name, case.name);
+            cases.push(case);
+        }
     }
     let report = report::render("Negative controls", context, climb::COLUMNS, &cases);
     let _ = std::fs::write(o.work_dir.join("controls.md"), report);
@@ -107,5 +186,20 @@ pub async fn run(o: &Options, guard: &Guard, context: &str) -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::caught;
+
+    #[test]
+    fn a_control_needs_its_own_check_to_fail_and_no_other() {
+        assert!(caught(&["session"], &["session"], &[]));
+        assert!(!caught(&[], &["session"], &[]), "not caught");
+        assert!(!caught(&["memory"], &["session"], &[]), "another check");
+        assert!(!caught(&["memory", "session"], &["session"], &[]));
+        assert!(caught(&["memory", "session"], &["session"], &["memory"]));
+        assert!(caught(&[], &[], &[]), "nothing broken, nothing failed");
     }
 }

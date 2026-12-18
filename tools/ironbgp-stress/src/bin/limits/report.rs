@@ -84,7 +84,7 @@ pub fn blame(e: &Evidence) -> Blame {
     )
 }
 
-/// One climb step.
+/// One climb step or burst case.
 #[derive(Clone, Debug, Default)]
 pub struct Case {
     pub name: String,
