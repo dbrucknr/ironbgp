@@ -8,17 +8,14 @@ use std::{
 
 use futures::future::{Either, Ready, ready};
 use rustls::pki_types::CertificateDer;
-use tonic::{
-    Status,
-    body::Body,
-    transport::server::{TcpConnectInfo, TlsConnectInfo},
-};
+use tonic::{Status, body::Body};
 use tower_layer::Layer;
 use tower_service::Service;
 
 use super::{
     Lifecycle,
     access::{AccessPolicy, ClientIdentity, Denial, RpcAccess, required_access},
+    connections::Client,
 };
 
 /// `None` lets every request through: the plaintext listener, which is only
@@ -75,17 +72,11 @@ where
             return Either::Left(self.inner.call(request));
         };
         let path = request.uri().path();
-        let certificates = request
+        let identities = request
             .extensions()
-            .get::<TlsConnectInfo<TcpConnectInfo>>()
-            .and_then(TlsConnectInfo::peer_certs);
-        // The first certificate is the client's own; TLS has already verified
-        // that it chains to `client_ca`.
-        let identities = certificates
-            .as_deref()
-            .and_then(|chain| chain.first())
-            .map(certificate_identities);
-        let verdict = match &identities {
+            .get::<Client>()
+            .and_then(|client| client.identities.as_deref());
+        let verdict = match identities {
             None => Err(Denial::NoCertificate),
             Some(identities) => policy.authorize(identities, required_access(path)),
         };
@@ -94,7 +85,7 @@ where
         };
 
         let names: Vec<String> = identities
-            .iter()
+            .into_iter()
             .flatten()
             .map(ToString::to_string)
             .collect();

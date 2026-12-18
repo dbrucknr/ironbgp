@@ -29,7 +29,9 @@ use ironbgp_session::{
 };
 use ironbgp_types::{AsPath, Asn, NextHop, Origin, PeerType};
 use tokio::sync::{RwLock, mpsc};
-use tonic::{Code, transport::server::TcpIncoming};
+use tonic::Code;
+
+mod limits;
 
 use super::{ManagementError, ManagementListener};
 use crate::{DaemonState, config, daemon::DaemonCommand, grpc, persistence::DynamicPeerStore};
@@ -103,6 +105,13 @@ fn load_error(toml: &str, base: &Path) -> ManagementError {
         Ok(_) => panic!("accepted:\n{toml}"),
         Err(e) => e,
     }
+}
+
+/// A listener on a free port of loopback.
+fn bind() -> tokio::net::TcpListener {
+    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    socket.set_nonblocking(true).unwrap();
+    tokio::net::TcpListener::from_std(socket).unwrap()
 }
 
 // ── A daemon with something to mutate ───────────────────────────────────────
@@ -210,7 +219,7 @@ export_default = "reject"
         let state = Arc::new(RwLock::new(state));
 
         let listener = load(management, base).expect("management config loads");
-        let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let incoming = bind();
         let address = incoming.local_addr().unwrap();
         let scheme = if listener.tls.is_some() {
             "https"
@@ -880,6 +889,18 @@ async fn reflection_is_served_only_when_enabled() {
 // ── Startup validation ──────────────────────────────────────────────────────
 
 #[test]
+fn the_connection_cap_is_64_unless_set_and_never_0() {
+    let cap = |toml: &str| load(toml, Path::new("")).unwrap().max_connections;
+    assert_eq!(cap(""), 64);
+    assert_eq!(
+        usize::from(config::ManagementConfig::default().max_connections.get()),
+        64
+    );
+    assert_eq!(cap("max_connections = 200"), 200);
+    assert!(toml::from_str::<config::ManagementConfig>("max_connections = 0").is_err());
+}
+
+#[test]
 fn the_default_is_plaintext_on_loopback_without_reflection() {
     let listener = load("", Path::new(".")).unwrap();
     assert_eq!(listener.address, "127.0.0.1:50051".parse().unwrap());
@@ -1024,12 +1045,15 @@ fn gate_cost() {
     let policy = AccessPolicy::new([], ["dns:operator.example".parse().unwrap()]).unwrap();
     let rounds = 200_000;
     let start = std::time::Instant::now();
+    // Read once for each connection, when it starts.
+    let identities = super::gate::certificate_identities(&der);
     for _ in 0..rounds {
-        let identities = super::gate::certificate_identities(std::hint::black_box(&der));
         let access = required_access(std::hint::black_box(
             "/ironbgp.v1.OriginationService/OriginateRoute",
         ));
-        policy.authorize(&identities, access).unwrap();
+        policy
+            .authorize(std::hint::black_box(&identities), access)
+            .unwrap();
     }
     println!("gate: {:?} per request", start.elapsed() / rounds);
 }
