@@ -55,7 +55,7 @@ From a checkout, prefix each command with `cargo run -q -p ironbgp --`.
 | `ironbgp route list` | Best routes in the Loc-RIB; `--peer <ADDRESS>` for one peer's winners |
 | `ironbgp route best 198.51.100.0/24` | Best route for a prefix |
 | `ironbgp route candidates 198.51.100.0/24` | Every candidate for a prefix |
-| `ironbgp route originate 198.51.100.1/32 --next-hop 192.0.2.254 --community 64496:666` | Originates a route. Also `--origin igp\|egp\|incomplete`, `--local-pref`, `--med`, `--exact-next-hop` (fail unless every eligible peer is sent exactly `--next-hop`). For IPv6, `--next-hop ::` means the daemon's `local_ipv6` |
+| `ironbgp route originate 198.51.100.1/32 --next-hop 192.0.2.254 --community 64496:666` | Originates a route. Also `--origin igp\|egp\|incomplete`, `--local-pref`, `--med` (sent to every peer, eBGP included), `--exact-next-hop` (fail unless every eligible peer is sent exactly `--next-hop`). For IPv6, `--next-hop ::` means the daemon's `local_ipv6` |
 | `ironbgp route withdraw 198.51.100.1/32` | Withdraws an originated route (no-op if absent) |
 | `ironbgp route list-originated` | Every originated route |
 | `ironbgp policy set-import 192.0.2.1 reject` | Replaces a peer's import default (soft reconfiguration); saved, and overrides the config file across restarts |

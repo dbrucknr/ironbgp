@@ -394,7 +394,8 @@ pub struct OriginateRouteParams {
     pub extended_communities: Vec<[u8; 8]>,
     /// `LOCAL_PREF`; absent means unset (not advertised to eBGP peers).
     pub local_pref: Option<u32>,
-    /// `MULTI_EXIT_DISC`; absent means unset.
+    /// `MULTI_EXIT_DISC`; absent means unset, which is not the same as 0.
+    /// Sent to every peer, eBGP peers included.
     pub med: Option<u32>,
     /// Whether `next_hop` must be what peers are sent. See
     /// [`NextHopRequirement`].
