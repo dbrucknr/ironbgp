@@ -522,10 +522,16 @@ impl Shared {
                     .await
             }
             Some(Fault::StopSampler) => {
-                self.pause.store(true, Ordering::Relaxed);
-                self.pause(self.plan.limits.sample_gap + 2.0 * self.plan.params.sample)
-                    .await?;
-                self.pause.store(false, Ordering::Relaxed);
+                // Beside the workload, which goes on as planned.
+                let (pause, secs) = (
+                    self.pause.clone(),
+                    self.plan.limits.sample_gap + 2.0 * self.plan.params.sample,
+                );
+                pause.store(true, Ordering::Relaxed);
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs_f64(secs)).await;
+                    pause.store(false, Ordering::Relaxed);
+                });
                 Ok(())
             }
             _ => Ok(()),
