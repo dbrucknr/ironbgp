@@ -75,9 +75,10 @@ router must hold for a requested one is derived from RFC 4271 in
 speaker's own address as next hop (§5.1.3; for IPv6 its global
 `local_ipv6`, RFC 2545 §3), no LOCAL_PREF (§5.1.5: "MUST NOT include this
 attribute in UPDATE messages it sends to external peers"), and the
-communities and large communities asked for. MED is expected absent:
-ironbgpd strips every MED toward eBGP peers by design, which #530 questions;
-`--med-to-ebgp` expects the RFC-permitted behaviour instead.
+MED, communities and large communities asked for. (§5.1.4 bars only a MED
+"received from a neighboring AS", and the speaker originates every route here.
+Before #530 ironbgpd sent no MED to an eBGP peer, so `rejudge` on a run recorded
+with an older build reports the missing MEDs.)
 
 While the export policy toward the router rejects, every prefix's expected
 state is absent; the policy-change scenarios judge that from the ledger,

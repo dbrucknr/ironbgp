@@ -195,10 +195,6 @@ struct JudgeArgs {
     /// Seed of the scenarios' random choices.
     #[arg(long, default_value_t = 1)]
     seed: u64,
-    /// Expect the MED a route was originated with to reach the eBGP peer
-    /// (RFC 4271 permits it; ironbgpd strips it today, #530).
-    #[arg(long)]
-    med_to_ebgp: bool,
     /// Graceful Restart on both ends, with the pilot's settings
     /// (`judge::run::GR_SPEAKER`): the controller calls `CompleteReplay`
     /// after each replay, and the `judge.gr.*` verdicts are judged.
@@ -253,7 +249,6 @@ fn judge_opts(
         soak: a.soak,
         soak_rate: a.soak_rate,
         seed: a.seed,
-        med_to_ebgp: a.med_to_ebgp,
         graceful_restart: a.graceful_restart,
     })
 }

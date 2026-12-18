@@ -303,10 +303,10 @@ async fn a_replay_slower_than_the_timeout_gets_its_end_of_rib_from_complete_repl
 }
 
 /// A replay too large for a session to absorb while its peer does not read:
-/// 16,000 IPv4 and 4,000 IPv6 routes, each made large (300 communities and a
+/// 4,000 IPv4 and 1,000 IPv6 routes, each made large (900 communities and a
 /// MULTI_EXIT_DISC of its own, `med_base + i`, so one per UPDATE), some
-/// 25 MB in all, far more than the session's queue and a 16 KiB receive
-/// buffer hold. The prefixes are in canonical form, as the peer's table
+/// 18 MB in all, far more than the session's queue, the connection's send
+/// buffer (4 MiB at most by Linux's default) and a 16 KiB receive buffer hold. The prefixes are in canonical form, as the peer's table
 /// records them.
 struct BigReplay {
     v4: Vec<String>,
@@ -315,8 +315,8 @@ struct BigReplay {
 
 impl BigReplay {
     fn new() -> Self {
-        const V4: u32 = 16_000;
-        const V6: u16 = 4_000;
+        const V4: u32 = 4_000;
+        const V6: u16 = 1_000;
         let v4 = (0..V4)
             .map(|i| {
                 let [_, _, a, b] = i.to_be_bytes();
@@ -332,7 +332,8 @@ impl BigReplay {
         Self { v4, v6 }
     }
 
-    /// Originates every route, in batches of 1,000.
+    /// Originates every route, in batches of 500 (a request of 1,000 would
+    /// pass the API's 4 MiB message limit).
     async fn originate(&self, daemon: &mut Daemon, med_base: u32) {
         self.originate_first(daemon, usize::MAX, med_base).await;
     }
@@ -348,11 +349,11 @@ impl BigReplay {
             .map(|(prefix, i)| {
                 let mut r = route(prefix);
                 r.med = Some(med_base + i);
-                r.communities = (0..300).map(|k| (65_001 << 16) | k).collect();
+                r.communities = (0..900).map(|k| (65_001 << 16) | k).collect();
                 r
             })
             .collect();
-        for batch in all.chunks(1_000) {
+        for batch in all.chunks(500) {
             daemon
                 .client
                 .originate_routes(batch.to_vec())
@@ -370,7 +371,13 @@ impl BigReplay {
         let want_v4: Announced = self.v4.into_iter().collect();
         let want_v6: Announced = self.v6.into_iter().collect();
         let mut seen = Observed::default();
+        let mut kept_alive = Instant::now();
         while seen.end_of_rib.len() < 2 {
+            // However long the reading takes, the hold time must not end it.
+            if kept_alive.elapsed() > Duration::from_secs(10) {
+                session.keepalive().await;
+                kept_alive = Instant::now();
+            }
             let update = session.next_update().await;
             match end_of_rib(&update) {
                 Some(family) => {

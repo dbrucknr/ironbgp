@@ -109,6 +109,7 @@ fn routes(med: u32) -> Vec<Route<Ipv4Addr>> {
             RouteBuilder::new(nlri(i), Origin::Igp, AsPath::new())
                 .next_hop(NextHop::V4(Ipv4Addr::new(192, 0, 2, 1)))
                 .med(Med::new(med))
+                .peer_type(PeerType::Local)
                 .build()
         })
         .collect()
@@ -278,6 +279,7 @@ fn run(ops: &[Op]) -> Observed {
                         RouteBuilder::new(nlri(i), Origin::Igp, AsPath::new())
                             .next_hop(NextHop::V4(Ipv4Addr::new(192, 0, 2, 1)))
                             .med(Med::new(med))
+                            .peer_type(PeerType::Local)
                             .build()
                     })
                     .collect(),
