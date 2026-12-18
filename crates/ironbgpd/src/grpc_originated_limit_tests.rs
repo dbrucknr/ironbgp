@@ -459,19 +459,28 @@ proptest! {
     }
 }
 
-/// What is wrong with the first 200 cases of `strategy` (always the same
-/// ones), under `mutant`.
+/// Whether one of the first 200 cases of `strategy` (always the same ones)
+/// goes wrong under `mutant` in the way `expected` says. Stops at the first;
+/// otherwise gives everything that went wrong.
 fn caught<S: Strategy>(
     mutant: Mutant,
+    expected: &str,
     strategy: &S,
     run: impl Fn(&tokio::runtime::Runtime, S::Value) -> Vec<String>,
-) -> Vec<String> {
+) -> Result<(), Vec<String>> {
     let runtime = runtime();
     let mut runner = TestRunner::deterministic();
     let _mutant = activate(mutant);
-    (0..200)
-        .flat_map(|_| run(&runtime, strategy.new_tree(&mut runner).unwrap().current()))
-        .collect()
+    let mut others = Vec::new();
+    for _ in 0..200 {
+        let case = strategy.new_tree(&mut runner).unwrap().current();
+        let wrong = run(&runtime, case);
+        if wrong.iter().any(|w| w.contains(expected)) {
+            return Ok(());
+        }
+        others.extend(wrong);
+    }
+    Err(others)
 }
 
 /// Negative controls: each part of the check removed is caught by the
@@ -490,30 +499,27 @@ fn the_sequence_check_fails_without_the_limit_or_with_replacements_counted() {
             "refused within the limit",
         ),
     ] {
-        let wrong = caught(mutant, &strategy, |runtime, (max, with_store, ops)| {
-            runtime.block_on(sequence(max, with_store, &ops))
-        });
-        assert!(
-            wrong.iter().any(|w| w.contains(expected)),
-            "{mutant:?}: {wrong:#?}"
-        );
+        caught(
+            mutant,
+            expected,
+            &strategy,
+            |runtime, (max, with_store, ops)| runtime.block_on(sequence(max, with_store, &ops)),
+        )
+        .unwrap_or_else(|wrong| panic!("{mutant:?} was not caught: {wrong:#?}"));
     }
 }
 
-/// Negative controls for a batch under way.
+/// Negative controls for a batch under way: the count passes the limit.
 #[test]
 fn the_interleaving_check_fails_when_the_batch_under_way_is_forgotten() {
     for mutant in [
         Mutant::OriginatedLimitForgetsInFlight,
         Mutant::OriginatedLimitForgetsWithdrawals,
     ] {
-        let wrong = caught(mutant, &cases(), |runtime, case| {
+        caught(mutant, ", over ", &cases(), |runtime, case| {
             runtime.block_on(interleaved(&case))
-        });
-        assert!(
-            wrong.iter().any(|w| w.contains(", over ")),
-            "{mutant:?}: the count never passed the limit: {wrong:#?}"
-        );
+        })
+        .unwrap_or_else(|wrong| panic!("{mutant:?} was not caught: {wrong:#?}"));
     }
 }
 
