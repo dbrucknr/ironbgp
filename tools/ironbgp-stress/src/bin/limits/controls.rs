@@ -64,6 +64,14 @@ fn all(o: &Options) -> Vec<Control> {
             &["daemon-log"],
         ),
         control(
+            "a limit that does not refuse",
+            Sabotage {
+                no_limit: true,
+                ..none
+            },
+            &["limit"],
+        ),
+        control(
             "a refusal the client did not report",
             Sabotage {
                 hide_refusals: true,

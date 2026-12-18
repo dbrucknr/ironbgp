@@ -68,6 +68,8 @@ pub struct Sabotage {
     pub faults: Faults,
     /// Urgent blocks held back this long at the client.
     pub hold_back: Option<Duration>,
+    /// Leaves the route limit out of the daemon's configuration.
+    pub no_limit: bool,
     /// Adds an error to the daemon's log.
     pub log_error: bool,
     /// Records refusals as if the daemon had applied the request.
@@ -102,7 +104,7 @@ impl<'a> Rig<'a> {
             afi: options.family,
             peer: address,
             peer_asn: RECEIVER_ASN,
-            limit,
+            limit: limit.filter(|_| !sabotage.no_limit),
             memory_cap_mib,
             extra: &options.daemon_setting,
             dir: &dir,

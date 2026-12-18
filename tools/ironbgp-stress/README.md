@@ -265,9 +265,9 @@ Linux only, no Docker. It writes `target/limits/results.md`.
 | `limits controls` | The negative controls, below |
 
 **The receiver** is the harness's own: it holds tens of millions of routes in
-about 100 octets each, can be compared route by route in memory, and (for burst
-tests to come) can be told to read slowly. It runs on a thread of its own in the harness process, so that one
-clock times a block from the call to its arrival. Its decoder was written from
+about 100 octets each, and can be compared route by route in memory. It runs on
+a thread of its own in the harness process, so that one clock times a block from
+the call to its arrival. Its decoder was written from
 the RFCs and shares no code with ironbgpd, but it has the same authors: a
 misreading of an RFC that both share would not show here. `capacity` and the
 interoperability tests, with BIRD, FRR and GoBGP, are the evidence for that.
@@ -291,8 +291,9 @@ allowed; on one connection, only one is.
 | `daemon-log` | ironbgpd logged an error or a panic |
 
 `limits controls` runs the negative controls: a lost route, a stale one, late
-blocks, a refusal not reported, and an error in the daemon's log. A control
-passes only if the checks named for it fail and no other does.
+blocks, a limit that does not refuse, a refusal not reported, and an error in
+the daemon's log. A control passes only if the checks named for it fail and no
+other does.
 
 It can't show: what a router does with the routes; loss or delay on a real
 link, since the session runs over loopback; or, when a step fails with the
