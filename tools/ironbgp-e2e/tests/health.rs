@@ -4,8 +4,8 @@
 //! only a container can show is what the image's `HEALTHCHECK` does
 //! (`ironbgpd-healthcheck.sh`): with a health listener it asks `/livez` at the
 //! address that listener is bound to, and without one it asks the management
-//! API. Healthy means started and answering, not ready, because an
-//! orchestrator may replace an unhealthy container (#516).
+//! API. Healthy means started and answering, or, with
+//! `IRONBGP_HEALTHCHECK=ready`, also ready (#516).
 
 use std::{
     process::Command,
@@ -169,6 +169,7 @@ fn a_daemon_that_does_not_answer_is_unhealthy() {
 
         let (passed, why) = check(&ironbgpd.0);
         assert!(!passed, "port {port}: {why:?}");
+        wait_for_health_log(&ironbgpd.0, 1, why.trim_end());
         assert!(
             !listening(&ironbgpd.0, port).is_empty(),
             "port {port} is no longer listening, so this shows nothing"
@@ -180,12 +181,7 @@ fn a_daemon_that_does_not_answer_is_unhealthy() {
 async fn a_ready_daemon_is_healthy() {
     let h = Harness::new().await;
 
-    let readyz = exec(
-        &h.ironbgpd_id,
-        &format!(
-            "printf 'GET /readyz HTTP/1.0\\r\\n\\r\\n' | nc -w 2 127.0.0.1 {IRONBGPD_HEALTH_PORT}"
-        ),
-    );
+    let readyz = readyz(&h.ironbgpd_id);
     assert!(readyz.starts_with("HTTP/1.1 200 "), "{readyz}");
     assert!(readyz.contains(r#""ready":true"#), "{readyz}");
 
@@ -223,28 +219,54 @@ fn any_health_address_is_asked_where_it_listens() {
     }
 }
 
-/// An orchestrator may replace an unhealthy container, and a restart drops every
-/// session and withdraws every originated route. So a daemon that lacks
-/// something it requires is for an alert on `/readyz`, not unhealthy.
-#[test]
-fn a_started_daemon_that_is_not_ready_is_healthy() {
-    // RPKI rejection with no cache to load from: never ready.
-    let (ironbgpd, _config) = lone_daemon(
-        &format!(
-            "health_port = {IRONBGPD_HEALTH_PORT}\n\
-             [daemon.rpki]\nhost = \"127.0.0.1\"\nport = 1\nreject_invalid = true"
-        ),
-        &[],
-    );
-    wait_container_healthy(&ironbgpd.0, Duration::from_secs(30));
+/// RPKI rejection with no cache to load from: started, and never ready.
+const NEVER_READY: &str =
+    "health_port = 9180\n[daemon.rpki]\nhost = \"127.0.0.1\"\nport = 1\nreject_invalid = true";
 
-    // The premise, after the verdict: it still is not ready, and has started.
-    let readyz = exec(
-        &ironbgpd.0,
+fn readyz(container: &str) -> String {
+    exec(
+        container,
         &format!(
             "printf 'GET /readyz HTTP/1.0\\r\\n\\r\\n' | nc -w 2 127.0.0.1 {IRONBGPD_HEALTH_PORT}"
         ),
+    )
+}
+
+/// Waits for Docker's own log of the health check to show `output` with this
+/// exit code. Docker records its own text, not the check's, for a check that
+/// outlasts the image's timeout.
+fn wait_for_health_log(container: &str, exit_code: u8, output: &str) {
+    let wanted = format!("[{exit_code}] {output}\n");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let log = inspect(
+            container,
+            "{{range .State.Health.Log}}[{{.ExitCode}}] {{.Output}}\n{{end}}",
+        ) + "\n";
+        if log.contains(&wanted) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "no {wanted:?} in {log:?}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// Docker Swarm, and some tools beside Docker, replace or restart an unhealthy
+/// container, and a restart drops every session and withdraws every originated
+/// route. So by default a daemon that lacks something it requires is healthy, and
+/// the health log says what it lacks.
+#[test]
+fn a_started_daemon_that_is_not_ready_is_healthy_and_says_why() {
+    let (ironbgpd, _config) = lone_daemon(NEVER_READY, &[]);
+    wait_container_healthy(&ironbgpd.0, Duration::from_secs(30));
+    wait_for_health_log(
+        &ironbgpd.0,
+        0,
+        "healthy, but not ready: rpki_data_unavailable",
     );
+
+    // The premise, after the verdict: it still is not ready, and has started.
+    let readyz = readyz(&ironbgpd.0);
     assert!(readyz.starts_with("HTTP/1.1 503 "), "{readyz}");
     assert!(
         readyz.contains(r#""not_ready":[{"reason":"rpki_data_unavailable""#),
@@ -252,34 +274,151 @@ fn a_started_daemon_that_is_not_ready_is_healthy() {
     );
 }
 
-/// `/livez` answers 200 from the first moment, before the management API or
-/// any BGP listener is bound. Startup is too short to catch, so `nc` gives the
-/// answer (`ARCHITECTURE.md`, "States") in the daemon's place. The second
-/// answer is the control: not ready for a reason that only a started daemon has
-/// alone.
 #[test]
-fn a_daemon_that_is_starting_is_not_healthy_yet() {
-    for (reason, healthy) in [("starting", false), ("rpki_data_unavailable", true)] {
-        let body = format!(
-            r#"{{"status":"not_ready","live":true,"ready":false,"failed":[],"not_ready":[{{"reason":"{reason}"}}],"degraded":[]}}"#
+fn in_strict_mode_a_daemon_that_is_not_ready_is_unhealthy() {
+    let (ironbgpd, _config) = lone_daemon(
+        NEVER_READY,
+        &["--env=IRONBGP_HEALTHCHECK=ready", "--health-retries=2"],
+    );
+    wait_for_health_log(
+        &ironbgpd.0,
+        1,
+        "unhealthy, not ready: rpki_data_unavailable",
+    );
+    wait_for_health_status(&ironbgpd.0, "unhealthy", Duration::from_secs(30));
+}
+
+/// Strict mode asks for what `/readyz` does, and that is 200 while degraded.
+#[test]
+fn in_strict_mode_a_ready_daemon_is_healthy_also_when_degraded() {
+    for (rpki, status) in [
+        ("", "ok"),
+        (
+            "[daemon.rpki]\nhost = \"127.0.0.1\"\nport = 1\nreject_invalid = false",
+            "degraded",
+        ),
+    ] {
+        let (ironbgpd, _config) = lone_daemon(
+            &format!("health_port = {IRONBGPD_HEALTH_PORT}\n{rpki}"),
+            &["--env=IRONBGP_HEALTHCHECK=ready"],
         );
-        let script = format!(
-            "while :; do printf 'HTTP/1.1 200 OK\\r\\nConnection: close\\r\\n\\r\\n{body}' \
-             | nc -l -N 127.0.0.1 {IRONBGPD_HEALTH_PORT}; done"
+        wait_container_healthy(&ironbgpd.0, Duration::from_secs(30));
+        let readyz = readyz(&ironbgpd.0);
+        assert!(readyz.starts_with("HTTP/1.1 200 "), "{readyz}");
+        assert!(
+            readyz.contains(&format!(r#"{{"status":"{status}""#)),
+            "{readyz}"
         );
-        let image = image_reference(IRONBGPD_IMAGE);
-        let standin = run(&["--no-healthcheck", "--entrypoint=sh", &image, "-c", &script]);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while listening(&standin.0, IRONBGPD_HEALTH_PORT).is_empty() {
-            assert!(Instant::now() < deadline, "nc does not listen");
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        let (passed, why) = check(&standin.0);
-        assert_eq!(passed, healthy, "{reason}: {why:?}");
-        if !healthy {
-            assert!(why.contains("starting"), "{why:?}");
-        }
     }
+}
+
+/// A setting the check cannot honour has to be loud, not a silent default.
+#[test]
+fn a_strict_mode_that_cannot_be_honoured_is_unhealthy_and_says_why() {
+    for (mode, why) in [
+        (
+            "ready",
+            "unhealthy: IRONBGP_HEALTHCHECK=ready needs a health listener, and none is on port \
+             9180: set health_port = 9180",
+        ),
+        (
+            "strict",
+            r#"IRONBGP_HEALTHCHECK must be "live" or "ready", not "strict""#,
+        ),
+        (
+            "",
+            r#"IRONBGP_HEALTHCHECK must be "live" or "ready", not """#,
+        ),
+    ] {
+        let (ironbgpd, _config) = lone_daemon("", &[&format!("--env=IRONBGP_HEALTHCHECK={mode}")]);
+        wait_for_health_log(&ironbgpd.0, 1, why);
+        // The control: the same container is healthy by default.
+        let default = Command::new("docker")
+            .args(["exec", "--env=IRONBGP_HEALTHCHECK=live", &ironbgpd.0])
+            .arg("ironbgpd-healthcheck")
+            .output()
+            .expect("docker exec");
+        assert!(default.status.success(), "{default:?}");
+    }
+}
+
+/// `nc` in the daemon's place, for answers the daemon gives too briefly or not
+/// at all. Serves `answer` on the health port, once per connection.
+fn standin(answer: &str) -> ContainerGuard {
+    let script = format!(
+        "while :; do printf %s \"$ANSWER\" | nc -l -N 127.0.0.1 {IRONBGPD_HEALTH_PORT}; done"
+    );
+    let image = image_reference(IRONBGPD_IMAGE);
+    let standin = run(&[
+        "--no-healthcheck",
+        &format!("--env=ANSWER={answer}"),
+        "--entrypoint=sh",
+        &image,
+        "-c",
+        &script,
+    ]);
+    wait_until_listening(&standin.0, IRONBGPD_HEALTH_PORT);
+    standin
+}
+
+fn wait_until_listening(container: &str, port: u16) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while listening(container, port).is_empty() {
+        assert!(Instant::now() < deadline, "nothing listens on {port}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The bodies follow `ARCHITECTURE.md`, "States". `/livez` answers 200 from the
+/// first moment, before the management API or any BGP listener is bound, so
+/// `starting` has to be read from the body.
+#[test]
+fn the_verdict_and_the_reasons_come_from_the_report() {
+    let cases = [
+        (
+            r#"{"status":"not_ready","live":true,"ready":false,"failed":[],"not_ready":[{"reason":"starting"}],"degraded":[]}"#,
+            false,
+            "unhealthy: ironbgpd is starting\n",
+        ),
+        // Every unmet requirement, no optional impairment, and nothing that a
+        // detail only quotes.
+        (
+            r#"{"status":"not_ready","live":true,"ready":false,"failed":[],"not_ready":[{"reason":"event_loop_unresponsive","detail":"x]}],\"degraded\":[ {\"reason\":\"quoted\"} \"ready\":true"},{"reason":"rpki_data_unavailable"}],"degraded":[{"reason":"rpki_cache_disconnected"}]}"#,
+            true,
+            "healthy, but not ready: event_loop_unresponsive, rpki_data_unavailable\n",
+        ),
+        // Reasons that cannot be read do not change the verdict.
+        (
+            "not the report",
+            true,
+            "healthy, but not ready: the reasons could not be read\n",
+        ),
+    ];
+    for (body, healthy, output) in cases {
+        let standin = standin(&format!(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{body}"
+        ));
+        assert_eq!(check(&standin.0), (healthy, output.to_owned()), "{body}");
+    }
+}
+
+/// The slowest check there is: both default management ports accept and never
+/// answer. It still has to end by itself within the image's timeout, or Docker
+/// kills it and records that instead of the reason.
+#[test]
+fn a_check_that_gets_no_answer_still_reports_in_time() {
+    // Standard input from `sleep`: neither `nc` ever has anything to send.
+    let script = "for p in 50051 51200; do sleep 600 | nc -lk 127.0.0.1 $p & done; wait";
+    let image = image_reference(IRONBGPD_IMAGE);
+    let silent = run(&["--entrypoint=sh", &image, "-c", script]);
+    wait_until_listening(&silent.0, 50_051);
+    wait_until_listening(&silent.0, 51_200);
+    wait_for_health_log(
+        &silent.0,
+        1,
+        "unhealthy: no answer from the management API on port 50051 or 51200: set \
+         IRONBGP_GRPC_PORT to grpc_port, or health_port to 9180",
+    );
 }
 
 /// `[daemon.management] address` need not include 127.0.0.1. 127.0.0.2 stands

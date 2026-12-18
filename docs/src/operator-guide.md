@@ -146,8 +146,28 @@ docker run -d --name ironbgpd --network host \
 
 Set `health_port = 9180` (or change `IRONBGP_HEALTH_PORT`) for the image's
 `HEALTHCHECK`, which then asks `/livez` there. Healthy means started and
-answering, not ready: alert on `/readyz`, because restarting a daemon that is
-only not ready drops its sessions. Without a health listener the check asks the
+answering. A daemon that is not ready is still healthy, and the check's output
+names the reasons:
+
+```sh
+docker inspect --format '{{json .State.Health}}' ironbgpd
+# ... "Output":"healthy, but not ready: rpki_data_unavailable\n" ...
+```
+
+To make not ready unhealthy, run the image with `-e IRONBGP_HEALTHCHECK=ready`
+(strict mode; it needs `health_port`). Choose by what acts on the verdict:
+
+- **Docker and Compose** only mark an unhealthy container; neither restarts it.
+  Compose's `depends_on` with `condition: service_healthy` waits for the daemon
+  to be *ready* only in strict mode. By default it waits for it to have started.
+- **Docker Swarm**, and some tools that watch for unhealthy containers, replace
+  or restart it. Keep the default there: a restart drops every session and
+  withdraws every originated route.
+- **Kubernetes** does not use the image's `HEALTHCHECK`. Run
+  `ironbgpd-healthcheck` as an `exec` liveness probe with `timeoutSeconds: 3`,
+  without strict mode.
+
+In either mode, alert on `/readyz`. Without a health listener the check asks the
 management API on its default port, `50051`; with another `grpc_port`, set
 `IRONBGP_GRPC_PORT` to it. The check runs inside the container and needs no port
 published and no address wider than loopback

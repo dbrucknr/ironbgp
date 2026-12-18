@@ -339,7 +339,8 @@ EXPOSE 50051
 # health_port` to it, or override it to match, e.g.
 # `docker run -e IRONBGP_HEALTH_PORT=...`. With no health listener the check asks
 # the management API, whose port IRONBGP_GRPC_PORT names when it is not the
-# default. What each verdict means is in the script.
+# default. Healthy means started and answering; `-e IRONBGP_HEALTHCHECK=ready`
+# also requires ready. The script says why that is not the default.
 ENV IRONBGP_HEALTH_PORT=9180
 
 HEALTHCHECK --interval=1s --timeout=3s --retries=30 CMD ["ironbgpd-healthcheck"]

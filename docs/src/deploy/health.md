@@ -43,9 +43,10 @@ replay with the `replay_timeout` hold
 ([PERSISTENCE.md](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/PERSISTENCE.md#holding-sessions-until-the-controller-has-replayed)).
 
 **Do not restart the daemon because it is not ready.** A restart drops every
-session and withdraws every originated route. The container image's
+session and withdraws every originated route. By default the container image's
 `HEALTHCHECK` therefore reports unhealthy only a daemon that has not started or
-does not answer ([Container image](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#health-and-supervision)).
+does not answer; `IRONBGP_HEALTHCHECK=ready` makes not ready unhealthy too, for
+setups where nothing restarts an unhealthy container ([Container image](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#health-and-supervision)).
 
 **Nothing restarts the daemon but you.** A lost required task ends the process
 with status 1, abruptly (no NOTIFICATION; installed kernel routes stay until
