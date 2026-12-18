@@ -161,6 +161,15 @@ impl Piped {
             .unwrap_or(0.0) as u64
     }
 
+    /// Originates [`batch`]`(number, n)`; fails if the call does not return.
+    async fn originate(&mut self, number: u32, n: u32) {
+        let routes = self.client.originate_routes(batch(number, n));
+        tokio::time::timeout(TIMEOUT, routes)
+            .await
+            .expect("the call never returned")
+            .unwrap();
+    }
+
     fn stop(&self) {
         let status = Command::new("kill")
             .args(["-TERM", &self.child.id().to_string()])
@@ -329,11 +338,7 @@ async fn a_slow_reader_gets_every_line_up_to_the_last_of_a_stop() {
     site.log_filter = "info,ironbgpd::route=debug";
     let mut daemon = Piped::start(&mut site).await;
     daemon.log.slow_down(Duration::from_millis(2));
-    daemon
-        .client
-        .originate_routes(batch(0, ROUTES))
-        .await
-        .unwrap();
+    daemon.originate(0, ROUTES).await;
     daemon.stop();
     assert_eq!(daemon.exit_code(TIMEOUT).await, Some(0));
 
@@ -364,11 +369,7 @@ async fn a_log_nobody_reads_does_not_hang_a_stop() {
     site.log_filter = "info,ironbgpd::route=debug";
     let mut daemon = Piped::start(&mut site).await;
     daemon.log.set_paused(true);
-    daemon
-        .client
-        .originate_routes(batch(0, 10_000))
-        .await
-        .unwrap();
+    daemon.originate(0, 10_000).await;
     daemon.stop();
     assert_eq!(daemon.exit_code(TIMEOUT).await, Some(0));
 }

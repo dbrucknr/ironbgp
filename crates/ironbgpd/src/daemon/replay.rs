@@ -145,9 +145,11 @@ pub(super) async fn begin_holding(state: &RwLock<DaemonState>) -> Option<tokio::
     crate::metrics::register_replay_timeouts();
     crate::metrics::set_sessions_held(true);
     crate::metrics::set_replay_incomplete(Some(std::time::Duration::ZERO));
+    let instance_id = s.instance_id.clone();
+    drop(s);
     tracing::info!(
         timeout_secs = (deadline - now).as_secs(),
-        daemon_instance_id = %s.instance_id,
+        daemon_instance_id = %instance_id,
         "holding BGP sessions: none is dialled or accepted until CompleteReplay or the \
          replay timeout; End-of-RIB waits for CompleteReplay"
     );
@@ -160,7 +162,7 @@ pub(super) async fn complete_replay(
     stop_senders: &StopSenders,
     cfg: &SpawnConfig,
 ) -> ReplayOutcome {
-    let (outcome, sessions) = {
+    let (outcome, withheld, sessions) = {
         let mut s = crate::lock_timing::write_timed(state, "replay_complete").await;
         let withheld = s.startup_gate.withholds_end_of_rib();
         let outcome = s.startup_gate.complete();
@@ -179,7 +181,6 @@ pub(super) async fn complete_replay(
             s.replay_timed_out.send_replace(None);
         }
         let sessions = if outcome == ReplayOutcome::Released {
-            tracing::info!("replay complete: starting BGP sessions");
             let held = s.on_startup_gate_opened(stop_senders);
             let mut sessions = s.first_open_after_replay(held, cfg);
             // Queued before the lock goes: from then on every other start
@@ -198,16 +199,20 @@ pub(super) async fn complete_replay(
             sessions
         } else {
             if withheld {
-                tracing::info!(
-                    "replay complete after the replay timeout: sending the End-of-RIB that \
-                     was withheld"
-                );
                 s.release_end_of_rib();
             }
             Vec::new()
         };
-        (outcome, sessions)
+        (outcome, withheld, sessions)
     };
+    // After the lock is released (ADR-080).
+    if outcome == ReplayOutcome::Released {
+        tracing::info!("replay complete: starting BGP sessions");
+    } else if withheld {
+        tracing::info!(
+            "replay complete after the replay timeout: sending the End-of-RIB that was withheld"
+        );
+    }
     #[cfg(test)]
     hooks::after_release().await;
     start_with(sessions).await;
@@ -244,7 +249,7 @@ pub(super) async fn expire_replay_timeout(
     stop_senders: &StopSenders,
     cfg: &SpawnConfig,
 ) {
-    let sessions = {
+    let (originated, sessions) = {
         let mut s = crate::lock_timing::write_timed(state, "replay_timeout").await;
         if !s.startup_gate.expire() {
             return;
@@ -253,20 +258,20 @@ pub(super) async fn expire_replay_timeout(
         s.replay_timed_out
             .send_replace(Some(tokio::time::Instant::now()));
         let originated = s.rib.originated_routes.len() + s.rib.originated_routes_v6.len();
-        tracing::warn!(
-            originated,
-            "replay timeout passed without CompleteReplay: starting BGP sessions with the \
-             routes originated so far; End-of-RIB is withheld until CompleteReplay"
-        );
-        if cfg.first_open_forwarding.replayed != cfg.first_open_forwarding.otherwise {
-            tracing::warn!(
-                "forwarding_state_after_crash = \"replay\": the replay did not complete before \
-                 the sessions start, so their first OPENs clear the Forwarding State bit, and \
-                 peers remove the routes they kept from the previous process"
-            );
-        }
-        s.on_startup_gate_opened(stop_senders)
+        (originated, s.on_startup_gate_opened(stop_senders))
     };
+    tracing::warn!(
+        originated,
+        "replay timeout passed without CompleteReplay: starting BGP sessions with the \
+         routes originated so far; End-of-RIB is withheld until CompleteReplay"
+    );
+    if cfg.first_open_forwarding.replayed != cfg.first_open_forwarding.otherwise {
+        tracing::warn!(
+            "forwarding_state_after_crash = \"replay\": the replay did not complete before \
+             the sessions start, so their first OPENs clear the Forwarding State bit, and \
+             peers remove the routes they kept from the previous process"
+        );
+    }
     start(sessions).await;
 }
 
