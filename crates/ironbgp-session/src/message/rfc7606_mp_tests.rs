@@ -132,7 +132,7 @@ fn shapes(broken: &[u8]) -> [(&'static str, Vec<u8>); 2] {
 
 fn decode_malformed(bytes: &[u8]) -> MalformedUpdate {
     match BgpMessage::decode(bytes).expect("an attribute error is not a framing error") {
-        BgpMessage::MalformedUpdate(m) => m,
+        BgpMessage::MalformedUpdate(m) => *m,
         other => panic!("expected a malformed UPDATE, got {other:?}"),
     }
 }
@@ -524,7 +524,7 @@ fn rfc4760_7_an_unimplemented_family_alone_is_not_an_error() {
             let BgpMessage::Update(u) = &msg else {
                 // Report what recovery would have done, as the audit probe did.
                 let reset = matches!(&msg, BgpMessage::MalformedUpdate(m)
-                    if UpdateRecovery::classify(m.clone()).is_session_reset());
+                    if UpdateRecovery::classify((**m).clone()).is_session_reset());
                 panic!("{case}: not a clean UPDATE (session reset: {reset}): {msg:?}");
             };
             assert!(
@@ -761,7 +761,7 @@ proptest::proptest! {
             match BgpMessage::decode(&bytes).unwrap() {
                 BgpMessage::Update(_) => {}
                 BgpMessage::MalformedUpdate(m) => {
-                    let recovery = UpdateRecovery::classify(m);
+                    let recovery = UpdateRecovery::classify(*m);
                     let expected = optional_attribute_error(&broken);
                     proptest::prop_assert_eq!(recovery.notification(), Some(&expected));
                 }
@@ -825,7 +825,7 @@ proptest::proptest! {
             let BgpMessage::MalformedUpdate(m) = msg else {
                 return Err(proptest::test_runner::TestCaseError::fail("misframed, yet clean"));
             };
-            let recovery = UpdateRecovery::classify(m);
+            let recovery = UpdateRecovery::classify(*m);
             let expected = optional_attribute_error(&attribute);
             proptest::prop_assert_eq!(recovery.notification(), Some(&expected));
         }

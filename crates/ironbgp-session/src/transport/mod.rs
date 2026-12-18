@@ -25,6 +25,7 @@ mod failure_log;
 mod late_dial_tests;
 mod link;
 pub mod listener;
+mod malformed_log;
 mod outbox;
 #[cfg(test)]
 mod prop_tests;
@@ -68,6 +69,7 @@ pub use drains::CloseDrains;
 use failure_log::{Failure, FailureLog};
 pub use link::{Acknowledged, BgpReader, BgpTransport, BgpWriter, MessagesWritten};
 use link::{CloseStep, FramedBgpTransport, Link, Outbound, ready_now};
+use malformed_log::MalformedLog;
 use outbox::Outbox;
 use schedule::{
     CLOSE_FLUSH_TIMEOUT, Deadlines, EventBacklogLimit, HoldGrace, Timer, Turns, WriteBatch,
@@ -950,6 +952,7 @@ struct Session<T: BgpTransport> {
     // has not been logged yet (`report_failure`).
     failed: Option<Failure>,
     failure_log: FailureLog,
+    malformed_log: MalformedLog,
     write_batch: WriteBatch,
     event_backlog_limit: EventBacklogLimit,
     // The interval the FSM last armed the KeepaliveTimer with, so that sending
@@ -1088,6 +1091,7 @@ impl<T: BgpTransport> Session<T> {
             refused_by_peer: false,
             failed: None,
             failure_log: FailureLog::default(),
+            malformed_log: MalformedLog::default(),
             write_batch: WriteBatch::DEFAULT,
             event_backlog_limit: EventBacklogLimit::DEFAULT,
             keepalive_interval: None,
@@ -1264,6 +1268,7 @@ impl<T: BgpTransport> Session<T> {
         // Before `Retired` can be seen, so that its receiver can tell this
         // session's senders from those of a replacement.
         self.cmd_rx.close();
+        self.summarise_malformed();
         let closing = self.closing.take();
         // The deadline `keep_closing` set when the connection began to close.
         let deadline = self
@@ -1762,7 +1767,18 @@ impl<T: BgpTransport> Session<T> {
                 self.deadlines.cancel(Timer::CloseFlush);
                 None
             }
+            Timer::MalformedSummary => {
+                self.summarise_malformed();
+                None
+            }
         }
+    }
+
+    /// Logs the malformed path attributes that no line has told of yet.
+    fn summarise_malformed(&mut self) {
+        self.deadlines.cancel(Timer::MalformedSummary);
+        self.malformed_log
+            .summarise(self.config.peer_addr.ip(), Instant::now());
     }
 
     /// The `HoldTimer` is overdue.
@@ -2923,16 +2939,12 @@ impl<T: BgpTransport> Session<T> {
             // then — in Established — lets the RFC 7606 recovery take effect.
             // There is deliberately no path from here to the event channel.
             Some(Ok(BgpMessage::MalformedUpdate(m))) => {
-                for e in &m.errors {
-                    tracing::warn!(
-                        peer = %self.config.peer_addr,
-                        type_code = e.type_code,
-                        detail = e.detail,
-                        policy = ?e.policy,
-                        "RFC 7606: malformed path attribute"
-                    );
+                self.malformed_log
+                    .report(self.config.peer_addr.ip(), &m, Instant::now());
+                if let Some(due) = self.malformed_log.summary_due() {
+                    self.deadlines.arm(Timer::MalformedSummary, due);
                 }
-                FsmInput::MalformedUpdate(UpdateRecovery::classify(m))
+                FsmInput::MalformedUpdate(UpdateRecovery::classify(*m))
             }
             Some(Ok(m)) => FsmInput::MessageReceived(m),
             // RFC 4271 §6: a message that does not decode is a protocol
@@ -3357,6 +3369,7 @@ mod tests {
     mod failed_connection_log;
     mod gr_collision_override;
     mod link_port;
+    mod malformed_update_log;
     mod recovery_damping;
     mod session_log;
 
@@ -4548,7 +4561,7 @@ mod tests {
         let prefix_a: Nlri<StdIpv4Addr> = Nlri::new(StdIpv4Addr::new(10, 1, 0, 0), 24).unwrap();
         let prefix_b: Nlri<StdIpv4Addr> = Nlri::new(StdIpv4Addr::new(10, 2, 0, 0), 24).unwrap();
 
-        let malformed = BgpMessage::MalformedUpdate(MalformedUpdate {
+        let malformed = BgpMessage::from(MalformedUpdate {
             update: UpdateMessage {
                 withdrawn: vec![],
                 attributes: vec![PathAttribute::Med(100)],
@@ -4561,6 +4574,7 @@ mod tests {
             }],
             treat_as_withdraw: true,
             session_reset: false,
+            wire: vec![],
         });
         peer.recv_tx.send(Ok(malformed)).unwrap();
 
@@ -4615,7 +4629,7 @@ mod tests {
 
         drive_to_established(&mut handle, &mut peer).await;
 
-        let malformed = BgpMessage::MalformedUpdate(MalformedUpdate {
+        let malformed = BgpMessage::from(MalformedUpdate {
             update: UpdateMessage {
                 withdrawn: vec![],
                 attributes: vec![],
@@ -4631,6 +4645,7 @@ mod tests {
             }],
             treat_as_withdraw: false,
             session_reset: true,
+            wire: vec![],
         });
         peer.recv_tx.send(Ok(malformed)).unwrap();
 
@@ -4677,7 +4692,7 @@ mod tests {
 
         drive_to_established(&mut handle, &mut peer).await;
 
-        let malformed = BgpMessage::MalformedUpdate(MalformedUpdate {
+        let malformed = BgpMessage::from(MalformedUpdate {
             update: UpdateMessage {
                 withdrawn: vec![],
                 attributes: vec![],
@@ -4695,6 +4710,7 @@ mod tests {
             }],
             treat_as_withdraw: false,
             session_reset: true,
+            wire: vec![],
         });
         peer.recv_tx.send(Ok(malformed)).unwrap();
 
@@ -4751,7 +4767,7 @@ mod tests {
 
         drive_to_established(&mut handle, &mut peer).await;
 
-        let malformed = BgpMessage::MalformedUpdate(MalformedUpdate {
+        let malformed = BgpMessage::from(MalformedUpdate {
             update: UpdateMessage {
                 withdrawn: vec![],
                 // ORIGIN and AS_PATH are both present and valid; NEXT_HOP
@@ -4770,6 +4786,7 @@ mod tests {
             }],
             treat_as_withdraw: true,
             session_reset: false,
+            wire: vec![],
         });
         peer.recv_tx.send(Ok(malformed)).unwrap();
 
@@ -4819,7 +4836,7 @@ mod tests {
 
         drive_to_established(&mut handle, &mut peer).await;
 
-        let malformed = BgpMessage::MalformedUpdate(MalformedUpdate {
+        let malformed = BgpMessage::from(MalformedUpdate {
             update: UpdateMessage {
                 withdrawn: vec![],
                 // NEXT_HOP was the only attribute on the wire, and it was
@@ -4836,6 +4853,7 @@ mod tests {
             }],
             treat_as_withdraw: true,
             session_reset: false,
+            wire: vec![],
         });
         peer.recv_tx.send(Ok(malformed)).unwrap();
 
@@ -4999,7 +5017,7 @@ mod tests {
         // keeps ORIGIN.  The cleaned update still announces a prefix.
         let prefix: Nlri<StdIpv4Addr> = Nlri::new(StdIpv4Addr::new(192, 168, 1, 0), 24).unwrap();
 
-        let malformed = BgpMessage::MalformedUpdate(MalformedUpdate {
+        let malformed = BgpMessage::from(MalformedUpdate {
             update: UpdateMessage {
                 withdrawn: vec![],
                 // MED was bad and has been dropped; only ORIGIN and NEXT_HOP survive.
@@ -5016,6 +5034,7 @@ mod tests {
             }],
             treat_as_withdraw: false,
             session_reset: false,
+            wire: vec![],
         });
         peer.recv_tx.send(Ok(malformed)).unwrap();
 
@@ -5100,7 +5119,7 @@ mod tests {
         let mut handle = spawn_with(test_config(), mock);
         drive_to_established(&mut handle, &mut peer).await;
 
-        let malformed = BgpMessage::MalformedUpdate(MalformedUpdate {
+        let malformed = BgpMessage::from(MalformedUpdate {
             update: UpdateMessage {
                 withdrawn: vec![],
                 attributes: vec![PathAttribute::MpReachNlri(MpReachNlri {
@@ -5117,6 +5136,7 @@ mod tests {
             }],
             treat_as_withdraw: true,
             session_reset: false,
+            wire: vec![],
         });
         peer.recv_tx.send(Ok(malformed)).unwrap();
 

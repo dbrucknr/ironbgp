@@ -129,7 +129,7 @@ fn expect_set_flagged(frame: &[u8], width: AsnWidth) -> UpdateMessage {
 
 fn expect_malformed(frame: &[u8], width: AsnWidth) -> MalformedUpdate {
     match decode(frame, width) {
-        BgpMessage::MalformedUpdate(m) => m,
+        BgpMessage::MalformedUpdate(m) => *m,
         other => panic!("expected a MalformedUpdate, got {other:?}"),
     }
 }
