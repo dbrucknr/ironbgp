@@ -1957,8 +1957,10 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "ironbgp-client",
+ "proptest",
  "prost",
  "prost-types",
+ "socket2",
  "tokio",
  "tokio-stream",
  "tonic",
