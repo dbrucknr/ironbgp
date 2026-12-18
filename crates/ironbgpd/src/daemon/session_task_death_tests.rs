@@ -966,3 +966,34 @@ async fn replacement_and_idle_hold_lines_are_logged_with_the_lock_released() {
     install().await;
     states.assert_released("peer removed before its replacement");
 }
+
+const LOGGED_TEST: &str =
+    "daemon::session_task_death_tests::a_session_task_panic_is_one_line_with_the_peer";
+
+/// ADR-098: the panic is one whole ERROR line with where it was, in the
+/// session's span, so it names the peer; and, as without the hook, the process
+/// goes on and the task is replaced (ADR-032). In a child process, which has
+/// the daemon's own log.
+#[test]
+fn a_session_task_panic_is_one_line_with_the_peer() {
+    use crate::panic_hook::tests::{child, location, run, scenario, the_report};
+    if scenario().is_some() {
+        let _flush = crate::start_log();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let mut daemon = Daemon::start(0, |s| s.session_restarts.set_backoff(QUICK)).await;
+            let (mut doomed, _observer) = daemon.establish_both(vec![]).await;
+            doomed.kill().await;
+            daemon.next_spawn(DOOMED).await;
+        });
+        crate::log_output::exit(0);
+    }
+    let ended = run(child(LOGGED_TEST, "session"));
+    assert_eq!(ended.status.code(), Some(0), "{}", ended.stderr);
+    let source = include_str!("session_task_death_tests.rs");
+    let injected = "assert!(\n            !(msg.is_some()";
+    let report = the_report(&ended.stdout, &location(file!(), source, injected));
+    assert!(report.contains("session{peer=192.0.2.1 "), "{report}");
+    assert!(report.contains("injected session task panic"), "{report}");
+    assert_eq!(ended.stderr, "");
+}
