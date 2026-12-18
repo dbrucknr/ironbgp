@@ -429,6 +429,42 @@ fn a_load_lasts_until_its_last_route_arrives() {
     fails_only("sent-again", &again, judge::LATENCY);
 }
 
+/// A queue that could not be read is not an empty one. Cycle 0's quiet phase
+/// is 1016 to 1020, samples 17 to 21; one incomplete sample is no gap in the
+/// record, so only this check can tell.
+#[test]
+fn an_unread_queue_is_not_an_empty_one() {
+    fn pending(s: &mut Value, v: Option<f64>) {
+        let d = s["daemon"].as_object_mut().unwrap();
+        let k = "ironbgpd_bgp_outbound_pending_prefixes";
+        match v {
+            Some(v) => d[k] = json!(v),
+            None => drop(d.remove(k)),
+        }
+    }
+    let backlog = Change {
+        sample: Some(|i, s| match i {
+            17..=20 => pending(s, Some(5.0)),
+            21 => pending(s, None),
+            _ => {}
+        }),
+        ..Change::default()
+    };
+    fails_only("unread-queue", &backlog, judge::RESOURCES);
+    // Read as empty a second earlier: known, and enough.
+    let one = Change {
+        sample: Some(|i, s| {
+            if i == 21 {
+                pending(s, None);
+            }
+        }),
+        ..Change::default()
+    };
+    let r = run("queue-read-before", &one);
+    let j = judged(&r.dir);
+    assert!(j.passed, "{:#?}", j.failures);
+}
+
 #[test]
 fn a_leaked_probe_fails_blocking() {
     let c = Change {

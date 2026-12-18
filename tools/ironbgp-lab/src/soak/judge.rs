@@ -1053,24 +1053,30 @@ fn resources(
     samples: &[&Sample],
 ) {
     let mut bad = unseen(samples);
+    // What is left to send; unknown unless both were read.
+    let left = |s: &Sample| -> Option<f64> {
+        let get = |k: &str| s.daemon.get(k).copied();
+        Some(
+            get("ironbgpd_bgp_outbound_pending_prefixes")?
+                + get("ironbgpd_bgp_outbound_walk_prefixes_remaining")?,
+        )
+    };
     for p in phases.iter().filter(|p| p.kind == PhaseKind::Quiet) {
-        match samples.iter().rfind(|s| s.t >= p.start && s.t <= p.end) {
-            None => bad.push(format!("no sample in cycle {}'s quiet phase", p.cycle)),
-            Some(s) => {
-                let left: f64 = [
-                    "ironbgpd_bgp_outbound_pending_prefixes",
-                    "ironbgpd_bgp_outbound_walk_prefixes_remaining",
-                ]
-                .iter()
-                .filter_map(|k| s.daemon.get(*k))
-                .sum();
-                if left > 0.0 {
-                    bad.push(format!(
-                        "{left} prefixes still to send at the end of cycle {}",
-                        p.cycle
-                    ));
-                }
-            }
+        let last = samples
+            .iter()
+            .rev()
+            .filter(|s| s.t >= p.start && s.t <= p.end && p.end - s.t <= l.sample_gap)
+            .find_map(|s| left(s));
+        match last {
+            None => bad.push(format!(
+                "the queue was not read in the last {} s of cycle {}'s quiet phase",
+                l.sample_gap, p.cycle
+            )),
+            Some(n) if n > 0.0 => bad.push(format!(
+                "{n} prefixes still to send at the end of cycle {}",
+                p.cycle
+            )),
+            Some(_) => {}
         }
     }
     let oldest = cycles.iter().map(|c| c.oldest_pending).fold(0.0, f64::max);
