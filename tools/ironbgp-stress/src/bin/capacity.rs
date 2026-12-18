@@ -680,7 +680,8 @@ struct Sample {
     done: Instant,
     /// BGP state, e.g. "Established", "Active", "Idle"; "?" if unread.
     state: String,
-    /// The "Since" column: changes whenever the protocol changes state.
+    /// The "Since" column: changes whenever the protocol changes state, and
+    /// by a millisecond without one. Compare with `same_since`.
     since: String,
     imported: u64,
     withdraws_received: u64,
@@ -692,6 +693,63 @@ impl Sample {
     fn established(&self) -> bool {
         self.state == "Established"
     }
+}
+
+/// How far apart two readings of "Since" may be and still count as one
+/// session.
+///
+/// **Why they differ at all.** BIRD 3.4.1 keeps a state change's time `t` on
+/// its monotonic clock and works out the wall time again at each `show
+/// protocols`: `current_real_time() - (current_time() - t)` (`lib/timer.c`,
+/// `tm_format_time`). Those are two global atomics that any BIRD thread
+/// updates, from two `clock_gettime` calls and two compare-and-swaps
+/// (`sysdep/unix/io.c`, `times_update`), so the offset between them varies
+/// slightly, and a few microseconds are enough to change the millisecond shown.
+///
+/// **Too small a value fails a good run**, and is visible. BIRD's source gives
+/// no upper bound (a thread can be descheduled between the two clocks), so
+/// this is a margin over what was seen: 1 ms, in 4 of the 10,997 pairs of
+/// consecutive Established readings in the 47 receiver traces of 2026-12-12 to
+/// 2026-12-15, all 4 in one run.
+///
+/// **Too large a value could hide a replaced session**, but only one that
+/// replaced a session no older than this when it was last read: the new
+/// "Since" is later than the last reading that showed the old session.
+/// Readings start `POLL` apart, so an old session seen in two of them was
+/// older than this by the second. This holds
+/// however fast the two sides reconnect, which BIRD does not bound: with
+/// Graceful Restart it takes a new connection at once
+/// (`bgp_incoming_connection_single`).
+const SINCE_JITTER_MS: u64 = 5;
+
+/// Milliseconds since midnight of a "Since" written `HH:MM:SS.mmm`, BIRD's
+/// default for a protocol (`TM_ISO_SHORT_MS`). `None` for anything else, such
+/// as the date BIRD shows once the change is 20 hours old.
+fn since_ms(s: &str) -> Option<u64> {
+    let b = s.as_bytes();
+    if b.len() != 12 || b[2] != b':' || b[5] != b':' || b[8] != b'.' {
+        return None;
+    }
+    let number = |digits: &[u8]| {
+        digits.iter().try_fold(0, |n, c| {
+            c.is_ascii_digit().then(|| n * 10 + u64::from(c - b'0'))
+        })
+    };
+    let (h, m) = (number(&b[..2])?, number(&b[3..5])?);
+    let (sec, ms) = (number(&b[6..8])?, number(&b[9..])?);
+    (h < 24 && m < 60 && sec < 60).then_some(((h * 60 + m) * 60 + sec) * 1000 + ms)
+}
+
+/// Whether two "Since" readings show the same session: equal, or times of
+/// day at most `SINCE_JITTER_MS` apart, across midnight too. Readings that
+/// are not both times of day must be equal.
+fn same_since(a: &str, b: &str) -> bool {
+    const DAY_MS: u64 = 86_400_000;
+    a == b
+        || since_ms(a).zip(since_ms(b)).is_some_and(|(a, b)| {
+            let apart = a.abs_diff(b);
+            apart.min(DAY_MS - apart) <= SINCE_JITTER_MS
+        })
 }
 
 fn parse_bird(out: &str, at: Instant, done: Instant) -> Sample {
@@ -1467,6 +1525,14 @@ impl Baseline {
     }
 }
 
+/// The first receiver whose session in `after` is not the one in `before`.
+fn first_replaced(before: &[Baseline], after: &[Baseline]) -> Option<usize> {
+    before
+        .iter()
+        .zip(after)
+        .position(|(b, a)| !same_since(&b.since, &a.since))
+}
+
 /// Whether a fresh session's reading `s` proves that `target` announcements
 /// were received again since `base` was read. Either the counter grew by
 /// `target` over the baseline (it kept counting across a Graceful Restart),
@@ -1529,7 +1595,9 @@ fn judge_wait(hist: &[(usize, Vec<Sample>)], spec: &WaitSpec) -> Verdict<Vec<Rea
             if s.at < spec.from || s.state == "?" {
                 continue;
             }
-            let fresh = spec.old.is_none_or(|old| s.since != old[i].since);
+            let fresh = spec
+                .old
+                .is_none_or(|old| !same_since(&s.since, &old[i].since));
             let resent = spec.old.is_none_or(|old| {
                 zeroed |= s.updates_received < old[i].updates;
                 resent(s, old[i].updates, zeroed, target)
@@ -1540,7 +1608,7 @@ fn judge_wait(hist: &[(usize, Vec<Sample>)], spec: &WaitSpec) -> Verdict<Vec<Rea
                         r.established = Some(s.at);
                         up_since = Some(&s.since);
                     }
-                    Some(u) if u != s.since && !spec.allow_drop => {
+                    Some(u) if !same_since(u, &s.since) && !spec.allow_drop => {
                         return Verdict::Failed(format!(
                             "receiver {i}: session dropped (re-established since {}) while \
                              waiting for {target} routes, holding {} at that reading",
@@ -1654,7 +1722,7 @@ fn judge_held(i: usize, held: &[Sample], spec: &WaitSpec, common: Option<Instant
                 offset(s, spec.from)
             ));
         }
-        if !s.established() || s.since != first.since || s.imported != target {
+        if !s.established() || !same_since(&s.since, &first.since) || s.imported != target {
             return Verdict::Failed(format!(
                 "receiver {i}: held {target} routes at +{:.2} s, then {} (since {}) with {} \
                  at +{:.2} s, before every receiver held them",
@@ -1780,7 +1848,7 @@ fn judge_undisturbed(
                 offset(s, from)
             ));
         }
-        if !s.established() || s.since != since {
+        if !s.established() || !same_since(&s.since, since) {
             return Verdict::Failed(format!(
                 "receiver {i}: session disturbed ({} since {})",
                 s.state, s.since
@@ -2172,7 +2240,6 @@ async fn one_run(
                         m.insert(format!("{key}.rep{rep}.secs"), secs(done - t0));
                         m.insert(format!("{key}.rep{rep}.api_secs"), secs(api));
                         m.insert(format!("{key}.rep{rep}.cpu_secs"), st.cpu());
-                        // The sessions must not have been reset by the burst.
                         // The sessions must not have been reset by the burst:
                         // "since" changes with every state change, so a
                         // reading after the wait with the baseline's "since"
@@ -2180,12 +2247,8 @@ async fn one_run(
                         let after = take_baselines(&mon)
                             .await
                             .map_err(|e| format!("burst {k} {label}: {e}"))?;
-                        for (i, (b, a)) in base.iter().zip(&after).enumerate() {
-                            if a.since != b.since {
-                                return Err(format!(
-                                    "burst {k} {label}: receiver {i} session reset"
-                                ));
-                            }
+                        if let Some(i) = first_replaced(&base, &after) {
+                            return Err(format!("burst {k} {label}: receiver {i} session reset"));
                         }
                         println!(
                             "  burst {k} {label} #{rep}: API {:.2} s, every receiver {:.2} s",
@@ -3166,7 +3229,7 @@ fn judge_session_held(i: usize, samples: &[Sample], from: Instant, to: Instant) 
                 offset(s, from)
             ));
         }
-        if !s.established() || s.since != anchor.since {
+        if !s.established() || !same_since(&s.since, &anchor.since) {
             return Verdict::Failed(format!(
                 "receiver {i}: session dropped or replaced ({} since {}) at +{:.2} s",
                 s.state,
@@ -5188,6 +5251,172 @@ mod tests {
         let mut lost = r;
         lost[4] = unread(t0, 800);
         assert!(failed(&judge_session_held(0, &lost, t0, at(t0, 1500))));
+    }
+
+    /// "Since" as recorded on 2026-12-12 (IPv4 3M, run 1), in readings around
+    /// +11.664 s. The packet capture shows one TCP connection, with no FIN or
+    /// RST until 14:59:24.93, so all of these are one session.
+    const RECORDED: [&str; 5] = [
+        "14:59:12.270",
+        "14:59:12.270",
+        "14:59:12.269",
+        "14:59:12.270",
+        "14:59:12.270",
+    ];
+    /// The same receiver's previous session, from the same trace.
+    const RECORDED_BEFORE: &str = "14:59:04.263";
+
+    /// The recorded readings, 200 ms apart from `from_ms`, each holding
+    /// `imported` routes.
+    fn recorded(t0: Instant, from_ms: u64, imported: u64) -> Vec<Sample> {
+        (from_ms..)
+            .step_by(200)
+            .zip(RECORDED)
+            .map(|(ms, since)| up(t0, ms, since, imported))
+            .collect()
+    }
+
+    /// The verdict that failed on 2026-12-12.
+    #[test]
+    fn since_jitter_is_not_a_replaced_session_for_session_held() {
+        let t0 = Instant::now();
+        let mut r = recorded(t0, 0, 0);
+        let judge = |r: &[Sample]| judge_session_held(0, r, t0, at(t0, 800));
+        assert_eq!(judge(&r), Verdict::Done(()));
+        r[2].since = "14:59:13.270".into();
+        assert!(failed(&judge(&r)), "a session a second newer");
+    }
+
+    #[test]
+    fn since_jitter_is_not_a_replaced_session_for_undisturbed() {
+        let t0 = Instant::now();
+        let mut r = recorded(t0, 0, N);
+        let judge =
+            |r: &[Sample]| judge_undisturbed(1, r, N, RECORDED[0], 0, at(t0, 100), at(t0, 800));
+        assert_eq!(judge(&r), Verdict::Done(()));
+        r[2].since = "14:59:13.270".into();
+        assert!(failed(&judge(&r)), "a session a second newer");
+    }
+
+    /// Before a receiver is full.
+    #[test]
+    fn since_jitter_is_not_a_replaced_session_while_filling() {
+        let t0 = Instant::now();
+        let mut r = recorded(t0, 200, 0);
+        r.push(up(t0, 1200, RECORDED[0], N));
+        let judge = |r: &[Sample]| judge_wait(&[(0, r.to_vec())], &spec(t0, 5000));
+        assert!(matches!(judge(&r), Verdict::Done(_)), "{:?}", judge(&r));
+        r[2].since = "14:59:13.270".into();
+        assert!(failed(&judge(&r)), "a session a second newer");
+    }
+
+    /// After a receiver is full, while another is still filling.
+    #[test]
+    fn since_jitter_is_not_a_replaced_session_while_holding() {
+        let t0 = Instant::now();
+        let mut r0 = recorded(t0, 200, N);
+        let r1 = every(200, 1000, |ms| {
+            up(t0, ms, "t2", if ms < 1000 { 0 } else { N })
+        });
+        r0.push(up(t0, 1200, RECORDED[0], N));
+        let judge =
+            |r0: &[Sample]| judge_wait(&[(0, r0.to_vec()), (1, r1.clone())], &spec(t0, 5000));
+        assert!(matches!(judge(&r0), Verdict::Done(_)), "{:?}", judge(&r0));
+        r0[2].since = "14:59:13.270".into();
+        assert!(failed(&judge(&r0)), "a session a second newer");
+    }
+
+    /// After a reset, the old session read once more a millisecond off is
+    /// not the new one: taking it for the new one would put `established`
+    /// too early and then fail the real new session as a drop.
+    #[test]
+    fn since_jitter_is_not_a_new_session_after_a_reset() {
+        let t0 = Instant::now();
+        let old = [Baseline {
+            since: RECORDED_BEFORE.into(),
+            updates: N,
+            withdraws: 0,
+        }];
+        let mut s = spec(t0, 5000);
+        s.old = Some(&old);
+        let mut r = vec![up(t0, 0, "14:59:04.264", N), down(t0, 200, "Active")];
+        r.extend(recorded(t0, 400, N).into_iter().map(|s| Sample {
+            updates_received: 2 * N,
+            ..s
+        }));
+        let Verdict::Done(reached) = judge_wait(&[(0, r)], &s) else {
+            panic!("the new session resent every route");
+        };
+        assert_eq!(reached[0].established, Some(at(t0, 400)));
+    }
+
+    #[test]
+    fn since_jitter_is_not_a_reset_by_a_burst() {
+        let t0 = Instant::now();
+        let base = |since: &str| Baseline::of(&up(t0, 0, since, N));
+        let before = [base(RECORDED[0]), base(RECORDED[0])];
+        assert_eq!(
+            first_replaced(&before, &[base(RECORDED[2]), base(RECORDED[0])]),
+            None
+        );
+        assert_eq!(
+            first_replaced(&before, &[base(RECORDED[2]), base("14:59:13.270")]),
+            Some(1)
+        );
+    }
+
+    /// `HH:MM:SS.mmm`, `ms` after midnight (the next day's, from 24 hours).
+    fn clock(ms: u64) -> String {
+        let (s, ms) = (ms / 1000 % 86_400, ms % 1000);
+        format!("{:02}:{:02}:{:02}.{ms:03}", s / 3600, s / 60 % 60, s % 60)
+    }
+
+    /// Every distance up to 20 ms either way, around a plain time, a second,
+    /// a minute, an hour and midnight.
+    #[test]
+    fn since_readings_are_one_session_up_to_the_jitter_bound() {
+        assert_eq!(clock(53_952_270), RECORDED[0]);
+        for t in [53_952_270, 53_953_000, 53_940_000, 54_000_000, 86_400_000] {
+            for start in t - 20..=t + 20 {
+                for apart in 0..=20 {
+                    let (a, b) = (clock(start), clock(start + apart));
+                    assert_eq!(same_since(&a, &b), apart <= 5, "{a} then {b}");
+                    assert_eq!(same_since(&b, &a), apart <= 5, "{b} then {a}");
+                }
+            }
+        }
+        // Half a day, and a day less a second.
+        assert!(!same_since("00:00:00.000", "12:00:00.000"));
+        assert!(!same_since("00:00:00.000", "23:59:59.000"));
+        assert!(!same_since(RECORDED_BEFORE, RECORDED[0]));
+    }
+
+    /// A reading that is not a time of day has no distance: only an equal one
+    /// matches.
+    #[test]
+    fn since_readings_that_are_not_times_must_be_equal() {
+        for odd in [
+            "",
+            "2026-12-12",
+            "14:59:12",
+            "14:59:12.27",
+            "14:59:12.2701",
+            "14:59:12,270",
+            "14:59:1x.270",
+            "14:59:+2.270",
+            "24:59:12.270",
+            "14:60:12.270",
+            "14:59:60.270",
+        ] {
+            assert!(same_since(odd, odd), "{odd:?}");
+            assert!(!same_since(odd, RECORDED[0]), "{odd:?}");
+            assert!(!same_since(RECORDED[0], odd), "{odd:?}");
+        }
+        assert!(!same_since("2026-12-12", "2026-12-13"));
+        // Out of range, though a millisecond from a time by arithmetic.
+        assert!(!same_since("24:00:00.000", "23:59:59.999"));
+        assert!(!same_since("14:60:00.000", "14:59:59.999"));
+        assert!(!same_since("14:59:60.000", "14:59:59.999"));
     }
 
     /// A saved report must say which family its numbers are for: the
