@@ -180,13 +180,14 @@ impl Args {
     }
 }
 
-/// The lowest originated-route limit that fits the list.
+/// The originated-route limit: the list and half as much again, so that
+/// ironbgpd does not warn of being near it (`originated_routes_warn_percent`).
 fn speaker_config(template: &str, p: &Params) -> Result<String, String> {
     let key = "@MAX_ROUTES_V4@";
     if template.matches(key).count() != 1 {
         return Err(format!("ironbgpd.toml: want one {key}"));
     }
-    let most = p.routes + p.pool + 2;
+    let most = (p.routes + p.pool + 2) / 2 * 3;
     Ok(template.replace(key, &most.to_string()))
 }
 
@@ -641,11 +642,11 @@ mod tests {
     fn the_route_limit_fits_the_whole_list() {
         let p = args(&["--routes", "100", "--pool", "500"]).params();
         let c = speaker_config("a = @MAX_ROUTES_V4@\n", &p).unwrap();
-        assert_eq!(c, "a = 602\n");
+        assert_eq!(c, "a = 903\n");
         assert!(speaker_config("a = 1\n", &p).is_err());
         let lab = include_str!("../../../../lab/soak/speaker/ironbgpd.toml");
         let c = speaker_config(lab, &p).unwrap();
-        assert!(c.contains("max_originated_routes_v4     = 602\n"), "{c}");
+        assert!(c.contains("max_originated_routes_v4     = 903\n"), "{c}");
     }
 
     #[test]
