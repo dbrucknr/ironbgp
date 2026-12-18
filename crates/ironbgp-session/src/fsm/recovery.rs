@@ -522,6 +522,7 @@ mod tests {
             ],
             treat_as_withdraw: true,
             session_reset: true,
+            wire: vec![],
         });
         assert!(r.is_session_reset());
         assert_eq!(r.notification(), Some(&notif));
@@ -536,6 +537,7 @@ mod tests {
             errors: vec![bad(1, AttributeErrorPolicy::TreatAsWithdraw)],
             treat_as_withdraw: true,
             session_reset: false,
+            wire: vec![],
         });
         assert!(!tw.is_session_reset());
         assert_eq!(tw.notification(), None);
@@ -550,6 +552,7 @@ mod tests {
             errors: vec![bad(7, AttributeErrorPolicy::AttributeDiscard)],
             treat_as_withdraw: false,
             session_reset: false,
+            wire: vec![],
         });
         assert_eq!(ad.notification(), None);
         assert_eq!(ad.into_outcome(), Outcome::AttributeDiscard(route()));
@@ -571,6 +574,7 @@ mod tests {
             errors: vec![bad(1, AttributeErrorPolicy::TreatAsWithdraw)],
             treat_as_withdraw: true,
             session_reset: false,
+            wire: vec![],
         });
         assert_eq!(escalated.notification(), Some(&malformed_attribute_list()));
 
@@ -579,6 +583,7 @@ mod tests {
             errors: vec![bad(7, AttributeErrorPolicy::AttributeDiscard)],
             treat_as_withdraw: false,
             session_reset: false,
+            wire: vec![],
         });
         assert!(!discard_only.is_session_reset());
     }

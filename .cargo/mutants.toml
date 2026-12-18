@@ -96,7 +96,7 @@ exclude_re = [
     # Inside `#[cfg(feature = "lab-mutants")]` blocks (see `lab_mutant.rs`
     # above), and the `#[cfg(not(target_os = "linux"))]` variant of
     # `restore_default`, which no test runs (CI only type-checks macOS).
-    'ironbgp-session/src/transport/mod\.rs:2866:12: delete ! in Session<T>::start_idle_hold_timer$',
+    'ironbgp-session/src/transport/mod\.rs:2882:12: delete ! in Session<T>::start_idle_hold_timer$',
     'ironbgp-session/src/transport/sink\.rs:125:57: replace - with (\+|/) in MessageSink<W>::queue$',
     'ironbgp-session/src/transport/ttl\.rs:157:5: replace restore_default -> io::Result<\(\)> with Ok\(\(\)\)$',
     # Only the `reserve` capacity hint changes, never the decoded result.
@@ -123,7 +123,7 @@ exclude_re = [
     'ironbgp-session/src/fsm/recovery\.rs:\d+:\d+: replace match guard !mp\.prefixes\.is_empty\(\) with true in make_treat_as_withdraw$',
     # Choose only which log line is written.
     'ironbgp-session/src/fsm/route_refresh\.rs:42:28: replace != with == in Fsm::on_route_refresh$',
-    'ironbgp-session/src/transport/mod\.rs:1529:20: delete ! in Session<T>::handle_command$',
+    'ironbgp-session/src/transport/mod\.rs:1534:20: delete ! in Session<T>::handle_command$',
     'ironbgp-session/src/transport/mod\.rs:\d+:\d+: delete match arm FsmOutput::SendMessage\(BgpMessage::Open\(_\)\) in Session<T>::adopt_candidate$',
     # Error-chain, Display or Debug text only (`GtsmHops::get` is read only
     # by Display).
@@ -135,30 +135,30 @@ exclude_re = [
     # Tuning sizes (`NOTSENT_LOWAT`, the batch size): only the batch
     # boundaries move.
     'ironbgp-session/src/transport/link\.rs:172:42: replace \* with /$',
-    'ironbgp-session/src/transport/schedule\.rs:179:63: replace \* with \+$',
+    'ironbgp-session/src/transport/schedule\.rs:183:63: replace \* with \+$',
     # `closing` is set exactly when the close flush is armed, so this
     # fallback deadline is never used while a link is held.
-    'ironbgp-session/src/transport/mod\.rs:1272:47: replace \+ with - in Session<T>::finish$',
+    'ironbgp-session/src/transport/mod\.rs:1277:47: replace \+ with - in Session<T>::finish$',
     # Adds one extra turn of the select loop; same outcome.
-    'ironbgp-session/src/transport/mod\.rs:1353:41: replace && with \|\| in Session<T>::wait_for_input$',
+    'ironbgp-session/src/transport/mod\.rs:1358:41: replace && with \|\| in Session<T>::wait_for_input$',
     # `first` is set only while the writer is idle, so the operands agree.
-    'ironbgp-session/src/transport/mod\.rs:1589:28: replace && with \|\| in Session<T>::pump_updates$',
+    'ironbgp-session/src/transport/mod\.rs:1594:28: replace && with \|\| in Session<T>::pump_updates$',
     # A failed first flush is seen again by the candidate's own flush, which
     # drops it: same outcome, one turn later.
-    'ironbgp-session/src/transport/mod\.rs:2121:21: replace && with \|\| in Session<T>::stage_collision_candidate$',
+    'ironbgp-session/src/transport/mod\.rs:2137:21: replace && with \|\| in Session<T>::stage_collision_candidate$',
     # Reachable only if our OPEN changes between staging a candidate and
     # adopting it, and nothing changes it at run time. If reconfiguration
     # ever can, this guard needs a test.
     'ironbgp-session/src/transport/mod\.rs:\d+:\d+: replace match guard o == sent with true in Session<T>::adopt_candidate$',
     # A stale Graceful Restart candidate: mutated, it waits instead of being
     # refused at once; its OPEN deadline still bounds it.
-    'ironbgp-session/src/transport/mod\.rs:(2593:32|2609:35): replace match guard purpose == CollisionPurpose::Collision with true in Session<T>::candidate_decision$',
+    'ironbgp-session/src/transport/mod\.rs:(2609:32|2625:35): replace match guard purpose == CollisionPurpose::Collision with true in Session<T>::candidate_decision$',
     # Races that cannot be set up in a test: a stuck send buffer that drains
     # in the very turn the Send Hold Timer fires, and a fresh candidate whose
     # send buffer is already full when its Cease is queued.
     'ironbgp-session/src/transport/mod\.rs:\d+:\d+: replace match guard !self\.abort_on_close with true in Session<T>::close_connection$',
-    'ironbgp-session/src/transport/mod\.rs:3143:51: replace && with \|\| in Session<T>::close_candidate$',
-    'ironbgp-session/src/transport/mod\.rs:3143:30: replace == with != in Session<T>::close_candidate$',
+    'ironbgp-session/src/transport/mod\.rs:3155:51: replace && with \|\| in Session<T>::close_candidate$',
+    'ironbgp-session/src/transport/mod\.rs:3155:30: replace == with != in Session<T>::close_candidate$',
 
     # --- ironbgp-lab judge ---
     # Message, label and reason text only; the verdict is decided elsewhere.

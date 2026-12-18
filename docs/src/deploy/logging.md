@@ -89,6 +89,33 @@ WARN ironbgpd::session: session down peer=192.0.2.1 peer_as=64496 reason="notifi
 `Unknown`. A Shutdown Communication (RFC 9003) the peer sent is logged on its
 own line, escaped.
 
+## Malformed UPDATEs
+
+When a peer's UPDATE has a malformed path attribute, the daemon handles it as RFC 7606
+says and logs the error at WARN. The peer decides how many there are, so the lines are
+bounded, and `ironbgp_session_malformed_attributes_total` counts every one
+([ADR-097](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md)):
+
+| Message | Level | When |
+|---|---|---|
+| `RFC 7606: malformed path attribute` | WARN for the first five errors in any hour from each peer; DEBUG for the rest | Each error |
+| `RFC 7606: more malformed path attributes, not logged one by one; ...` | WARN | Ten minutes after the first error that was left out, and when the session is removed or the daemon stops: how many there were |
+| `RFC 7606: malformed UPDATE` | DEBUG | Each malformed UPDATE: the whole message and all its prefixes |
+
+```text
+WARN session{peer=192.0.2.1 peer_as=64496}: ironbgp_session::transport::malformed_log: RFC 7606: malformed path attribute peer=192.0.2.1 type_code=1 action="treat_as_withdraw" detail="ORIGIN must be exactly 1 byte" nlri=198.51.100.0/24 nlri_count=1 update_octets=32 update=ffffffffffffffffffffffffffffffff00200200000005400102000018c63364
+WARN session{peer=192.0.2.1 peer_as=64496}: ironbgp_session::transport::malformed_log: RFC 7606: more malformed path attributes, not logged one by one; ironbgp_session_malformed_attributes_total counts them by type and action peer=192.0.2.1 count=203 seconds=600 last_type_code=2 last_action="treat_as_withdraw" last_detail="AS_SET or AS_CONFED_SET in AS_PATH (RFC 9774 §3)"
+```
+
+That is at most 11 lines an hour from each peer, 264 a day, whatever it sends and however
+often it reconnects, and one more when its session is removed or the daemon stops.
+
+The WARN line names up to 8 of the prefixes the UPDATE announced (`nlri_count` is how many
+there were) and holds its first 512 octets in hexadecimal. If `update_octets` is more than
+that, set `RUST_LOG=warn,ironbgp_session::transport::malformed_log=debug` to log the whole
+message the next time, without bound. That replaces the default filter, so add
+`ironbgpd::session=info,ironbgpd::route=info` to keep its lines.
+
 ## Per-route lines
 
 The origination API can log each route it originates or withdraws, as the
@@ -182,6 +209,10 @@ These names are stable; search and alert on them.
 | `cause` | Why a connection failed: the operating system's error, or what the peer did |
 | `next_attempt` | When this daemon tries the connection again: `in 120s` (the time left on the timer that is armed), `under way`, or `not scheduled` |
 | `failures` | Failed connections since the session was started or was last Established, this one included |
+| `type_code` | A malformed path attribute's type code, as received |
+| `action` | What RFC 7606 asks for that error: `treat_as_withdraw`, `attribute_discard` or `session_reset`. The same values as the metric's label |
+| `nlri`, `nlri_count` | The prefixes a malformed UPDATE announced, and how many |
+| `update`, `update_octets` | The malformed UPDATE in hexadecimal, header included, and its length |
 | `connection` | `collision_candidate` on a NOTIFICATION line about a collision candidate; absent for the session's own connection |
 | `prefix`, `next_hop`, `afi` | A route: its prefix, next hop and address family (`ipv4`, `ipv6`) |
 

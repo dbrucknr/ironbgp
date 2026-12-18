@@ -41,10 +41,13 @@ pub(super) enum Timer {
     CandidateOpen,
     /// Waiting for a closing connection to take its last bytes.
     CloseFlush,
+    /// The summary of the malformed path attributes not logged one by one
+    /// (`MalformedLog`).
+    MalformedSummary,
 }
 
 impl Timer {
-    pub(super) const ALL: [Self; 8] = [
+    pub(super) const ALL: [Self; 9] = [
         Self::SendHold,
         Self::SendHoldCheck,
         Self::Keepalive,
@@ -53,6 +56,7 @@ impl Timer {
         Self::IdleHold,
         Self::CandidateOpen,
         Self::CloseFlush,
+        Self::MalformedSummary,
     ];
 }
 
@@ -344,13 +348,13 @@ mod tests {
         None
     }
 
-    /// `CloseFlush` falls due at the first call. `Hold`, serviced there and
+    /// The timer declared last falls due at the first call. `Hold`, serviced there and
     /// re-armed for the same instant, goes ahead of it a second time.
     #[test]
     fn a_zero_interval_rearm_can_delay_an_overdue_timer_by_one_turn() {
         let base = Instant::now();
         let mut d = Deadlines::default();
-        for (t, off) in Timer::ALL.into_iter().zip([6, 6, 6, 0, 0, 0, 0, 96]) {
+        for (t, off) in Timer::ALL.into_iter().zip([6, 6, 6, 0, 0, 0, 0, 0, 96]) {
             d.arm(t, at(base, off));
         }
         assert_eq!(

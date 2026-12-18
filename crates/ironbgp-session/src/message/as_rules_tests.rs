@@ -131,7 +131,7 @@ fn prefix() -> Nlri<Ipv4Addr> {
 
 fn malformed(msg: BgpMessage) -> MalformedUpdate {
     match msg {
-        BgpMessage::MalformedUpdate(m) => m,
+        BgpMessage::MalformedUpdate(m) => *m,
         other => panic!("expected a malformed UPDATE, got {other:?}"),
     }
 }
