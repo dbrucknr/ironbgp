@@ -156,6 +156,13 @@ async fn the_cap_holds(max: u8) {
 
     open.pop();
     connects(|| daemon.client()).await;
+
+    open.clear();
+    let deadline = Instant::now() + WAIT;
+    while metrics.read("ironbgpd_management_connections", None) != Some(0.0) {
+        assert!(Instant::now() < deadline, "the gauge counts closed ones");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 #[tokio::test]

@@ -337,7 +337,7 @@ impl Connections {
         let task = self.starting.spawn(start(stream, self.tls.clone()));
         self.oldest.push_back(task);
         #[cfg(test)]
-        if mutant(Mutant::NewestDisplaced) && self.starting.len() > MAX_STARTING {
+        if mutant(Mutant::NewestDisplaced) {
             self.oldest.rotate_right(1);
         }
         if self.starting.len() > max_starting()
@@ -416,5 +416,107 @@ impl Connections {
             tracing::warn!(%error, errors, "management listener accept error");
         }
         tokio::time::sleep(ACCEPT_RETRY).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use futures::FutureExt as _;
+    use tokio::io::AsyncWriteExt as _;
+
+    use super::*;
+
+    /// A transport that writes down what is asked of it.
+    struct Recorder {
+        calls: Arc<Mutex<Vec<String>>>,
+        vectored: bool,
+    }
+
+    impl Recorder {
+        fn record(&self, call: &str, data: &[u8]) {
+            let data = String::from_utf8_lossy(data);
+            self.calls.lock().unwrap().push(format!("{call} {data}"));
+        }
+    }
+
+    impl AsyncRead for Recorder {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for Recorder {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.record("write", buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_write_vectored(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bufs: &[io::IoSlice<'_>],
+        ) -> Poll<io::Result<usize>> {
+            let all: Vec<u8> = bufs.iter().flat_map(|buf| buf.iter().copied()).collect();
+            self.record("vectored", &all);
+            Poll::Ready(Ok(all.len()))
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            self.vectored
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.record("flush", b"");
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.record("shutdown", b"");
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// The transport under a connection gets every call as it was made. Over
+    /// TLS a flush that is lost leaves data unsent, and a shutdown that is
+    /// lost leaves out `close_notify`.
+    #[test]
+    fn writes_go_to_the_transport_as_they_are() {
+        for vectored in [true, false] {
+            let calls = Arc::default();
+            let mut connection = Connection {
+                io: Box::new(Recorder {
+                    calls: Arc::clone(&calls),
+                    vectored,
+                }),
+                replayed: 0,
+                client: Client::default(),
+                _place: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+                _open: OpenGauge::new(),
+            };
+            assert_eq!(connection.is_write_vectored(), vectored);
+            async {
+                assert_eq!(connection.write(b"one").await.unwrap(), 3);
+                let parts = [io::IoSlice::new(b"tw"), io::IoSlice::new(b"o")];
+                assert_eq!(connection.write_vectored(&parts).await.unwrap(), 3);
+                connection.flush().await.unwrap();
+                connection.shutdown().await.unwrap();
+            }
+            .now_or_never()
+            .expect("the transport is always ready");
+            assert_eq!(
+                *calls.lock().unwrap(),
+                ["write one", "vectored two", "flush ", "shutdown "]
+            );
+        }
     }
 }
