@@ -1,0 +1,581 @@
+//! A small recorded run that passes, then one change of its records for each
+//! way a verdict must fail. The recorded values are written here by hand
+//! from what each record means; nothing is taken from the judge's output.
+
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+
+use super::judge::{self, Judged};
+use super::plan::{Limits, Params, Plan, SCHEMA};
+use super::records as rec;
+use super::wire::build;
+use crate::verdict::Failure;
+
+/// Seconds of one cycle: load 2, steady 10, burst 4, quiet 4.
+const CYCLE: f64 = 20.0;
+const CYCLES: usize = 8;
+const START: f64 = 1000.0;
+const END: f64 = START + CYCLE * 8.0;
+
+fn params() -> Params {
+    Params {
+        routes: 3,
+        duration: CYCLE * 8.0,
+        steady: 10.0,
+        burst: 4.0,
+        quiet: 4.0,
+        settle: 2.0,
+        rate: 5.0,
+        pool: 100,
+        burst_sizes: vec![2],
+        burst_gap: 1.0,
+        batch: 10,
+        seed: 1,
+        sample: 1.0,
+        router_read: 10.0,
+        probe_rate: 10.0,
+        toggle: 2.0,
+    }
+}
+
+/// The records of a run, as files in a directory of their own.
+struct Run {
+    dir: PathBuf,
+    limits: Limits,
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// What a test changes before the records are written.
+#[derive(Default)]
+struct Change {
+    /// Milliseconds a change takes: (time asked, whether in a load).
+    latency: Option<fn(f64, bool) -> f64>,
+    /// Edits sample `i` (at START - 1 + i).
+    sample: Option<fn(usize, &mut Value)>,
+    /// Whether a probe to this address at this time is delivered.
+    delivered: Option<fn(&str, f64) -> bool>,
+    /// More packets at the end of the capture's session.
+    packets: Vec<(f64, Vec<u8>)>,
+    skip_marks: Option<(f64, f64)>,
+    log: &'static str,
+}
+
+const LOG: &str = "2026-12-18T20:00:00.000001Z  WARN ironbgpd::m: plaintext address=0.0.0.0\n\
+2026-12-18T20:00:01.000001Z  INFO ironbgpd::session: session established peer=198.51.100.1\n";
+
+fn lines(v: &[Value]) -> String {
+    v.iter().map(|v| format!("{v}\n")).collect()
+}
+
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+fn run(name: &str, c: &Change) -> Run {
+    let dir = std::env::temp_dir().join(format!("soak-judge-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for d in ["logs", "capture", "probes"] {
+        std::fs::create_dir_all(dir.join(d)).unwrap();
+    }
+    let write = |rel: &str, text: &[u8]| std::fs::write(dir.join(rel), text).unwrap();
+    // 80 changes in 8 s of load would be needed at this rate: the limit on
+    // how few make a p99 is lowered instead, as a short run's plan would.
+    let limits = Limits {
+        latency_samples: 10,
+        ..Limits::agreed(&params())
+    };
+    let plan = Plan {
+        schema: SCHEMA.into(),
+        started: START - 5.0,
+        params: params(),
+        limits: limits.clone(),
+        fault: None,
+        disk: vec![],
+        disk_limit: 1 << 30,
+        facts: json!({}),
+    };
+    write(rec::PLAN, &serde_json::to_vec(&plan).unwrap());
+
+    let (mut phases, mut checkpoints) = (Vec::new(), Vec::new());
+    let (mut requests, mut seq) = (Vec::new(), 0u64);
+    let mut packets = vec![(START - 3.0, build::tcp(START - 3.0, 0, 2, &[]))];
+    let mut at_seq = 1u32;
+    let mut send = |packets: &mut Vec<(f64, Vec<u8>)>, t: f64, m: &[u8]| {
+        packets.push((t, build::tcp(t, at_seq, 16, m)));
+        at_seq += u32::try_from(m.len()).unwrap();
+    };
+    send(&mut packets, START - 2.9, &build::bgp(1, &[4; 10]));
+    let mut ask = |t: f64, set: &str, announce: bool, first: usize, count: usize, version: u16| {
+        requests.push(
+            json!({"ev": "ask", "seq": seq, "t": t, "set": set, "announce": announce,
+            "first": first, "step": 1, "count": count, "version": version}),
+        );
+        requests.push(json!({"ev": "answer", "seq": seq, "t": t + 0.001, "error": null}));
+        seq += 1;
+    };
+    ask(START - 1.0, "held", true, 0, 1, 1);
+    let mut toggles = Vec::new();
+    for k in 0..CYCLES {
+        let t = START + CYCLE * k as f64;
+        for (kind, a, b) in [
+            ("load", 0.0, 2.0),
+            ("steady", 2.0, 12.0),
+            ("burst", 12.0, 16.0),
+            ("quiet", 16.0, 20.0),
+        ] {
+            phases.push(json!({"cycle": k, "kind": kind, "start": t + a, "end": t + b}));
+        }
+        checkpoints.push(
+            json!({"label": format!("cycle {k}"), "t": t + 20.0, "settled": 4.0,
+            "error": null, "expected": 4, "held": 4, "missing": 0, "extra": 0,
+            "wrong_attributes": 0, "examples": [], "originated": 4, "table": null}),
+        );
+        ask(t, "bulk", true, 0, 3, u16::try_from(k + 1).unwrap());
+        // Singles every 0.2 s up to the quiet phase, each with its own
+        // address; the load's last route arrives at 1.9 s.
+        let mut timed: Vec<(f64, Vec<u8>)> = Vec::new();
+        for i in 0..80usize {
+            let asked = t + 0.1 + 0.2 * i as f64;
+            let announce = k % 2 == 0;
+            ask(asked, "pool", announce, i, 1, 1);
+            let took = c
+                .latency
+                .map_or(if asked < t + 2.0 { 100.0 } else { 10.0 }, |f| {
+                    f(asked, asked < t + 2.0)
+                });
+            let a = Ipv4Addr::new(198, 18, 0, u8::try_from(i).unwrap());
+            let m = if announce {
+                build::update(&[], &[a])
+            } else {
+                build::update(&[a], &[])
+            };
+            timed.push((asked + took / 1000.0, m));
+        }
+        let bulk: Vec<Ipv4Addr> = (0..3).map(|i| Ipv4Addr::new(100, 64, 0, i)).collect();
+        timed.push((t + 1.95, build::update(&[], &bulk)));
+        timed.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (t, m) in timed {
+            send(&mut packets, t, &m);
+        }
+        ask(t + 4.0, "toggle", true, 0, 1, 1);
+        ask(t + 6.0, "toggle", false, 0, 1, 0);
+        toggles.push((t + 4.0, t + 6.0));
+    }
+    for (label, n, settled) in [("final", 4, 5.0), ("withdrawn", 0, 5.0)] {
+        checkpoints.push(json!({"label": label, "t": END + 1.0, "settled": settled,
+            "error": null, "expected": n, "held": n, "missing": 0, "extra": 0,
+            "wrong_attributes": 0, "examples": [], "originated": n, "table": null}));
+    }
+    ask(END + 2.0, "held", false, 0, 1, 0);
+    write(rec::PHASES, lines(&phases).as_bytes());
+    write(rec::CHECKPOINTS, lines(&checkpoints).as_bytes());
+    write(rec::REQUESTS, lines(&requests).as_bytes());
+
+    let n = 1 + usize::try_from((END - START) as i64).unwrap() + 2;
+    for i in 0..n + 8 {
+        let t = START - 3.0 + i as f64 + 0.5;
+        if c.skip_marks.is_none_or(|(a, b)| t < a || t > b) {
+            packets.push((t, build::mark(t, t - 0.0001)));
+        }
+    }
+    packets.extend(c.packets.clone());
+    packets.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut cap = build::header();
+    for (_, p) in packets {
+        cap.extend(p);
+    }
+    write(rec::CAPTURE, &cap);
+    write(
+        rec::TCPDUMP,
+        b"9 packets captured\n9 packets received by filter\n0 packets dropped by kernel\n",
+    );
+
+    let samples: Vec<Value> = (0..n)
+        .map(|i| {
+            let t = START - 1.0 + i as f64;
+            let mut s = json!({"t": t, "mono": i as f64,
+                "daemon": {"ironbgpd_bgp_session_up": 1.0,
+                    "ironbgpd_bgp_sessions_established_total": 1.0,
+                    "ironbgpd_bgp_originated_routes": 4.0,
+                    "ironbgpd_bgp_adj_rib_out_prefixes": 4.0,
+                    "ironbgpd_log_queue_bytes": 0.0,
+                    "ironbgpd_bgp_outbound_pending_prefixes": 0.0,
+                    "ironbgpd_bgp_outbound_oldest_pending_seconds": 0.0,
+                    "ironbgpd_bgp_outbound_walk_prefixes_remaining": 0.0,
+                    "ironbgpd_originated_routes_refused_total": 0.0,
+                    "ironbgpd_log_lines_dropped_total": 0.0,
+                    "ironbgpd_task_failures_total": 0.0},
+                "process": {"ironbgp_lab_process_resident_bytes": 100.0 * 1_048_576.0,
+                    "ironbgp_lab_process_cpu_seconds_total": 0.1 * i as f64,
+                    "ironbgp_lab_process_threads": 20.0,
+                    "ironbgp_lab_process_open_fds": 15.0,
+                    "ironbgp_lab_process_found": 1.0},
+                "state_bytes": 4096, "state_files": ["restart-marker"], "errors": []});
+            if let Some(f) = c.sample {
+                f(i, &mut s);
+            }
+            s
+        })
+        .collect();
+    write(rec::SAMPLES, lines(&samples).as_bytes());
+    let reads: Vec<Value> = (0..=CYCLES * 2)
+        .map(|i| {
+            json!({"t": START + 10.0 * i as f64, "error": null, "state": "Established",
+                "established_count": 1, "local_port": 179, "remote_port": 40000,
+                "uptime_secs": 3 + 10 * i})
+        })
+        .collect();
+    write(rec::ROUTER, lines(&reads).as_bytes());
+
+    let (mut sent, mut recv) = (String::new(), String::new());
+    sent.push_str("{\"event\":\"start\",\"t\":995.0}\n");
+    recv.push_str("{\"event\":\"start\",\"t\":994.0}\n");
+    for i in 0..1800u32 {
+        let t = START - 4.0 + f64::from(i) / 10.0;
+        for dst in [
+            "203.0.113.20",
+            "203.0.113.21",
+            "203.0.113.10",
+            "203.0.113.11",
+        ] {
+            sent.push_str(&format!(
+                "{{\"event\":\"sent\",\"dst\":\"{dst}\",\"seq\":{i},\"t\":{t}}}\n"
+            ));
+            let blocked = match dst {
+                "203.0.113.20" => (START - 0.9..END + 2.1).contains(&t),
+                "203.0.113.10" => toggles
+                    .iter()
+                    .any(|(a, b)| (a + 0.05..b + 0.05).contains(&t)),
+                _ => false,
+            };
+            if c.delivered
+                .map_or(!blocked, |f| f(dst, t) || (!blocked && !f("none", t)))
+            {
+                recv.push_str(&format!(
+                    "{{\"event\":\"recv\",\"dst\":\"{dst}\",\"seq\":{i},\"t_sent\":{t},\"t\":{}}}\n",
+                    t + 0.001
+                ));
+            }
+        }
+    }
+    sent.push_str(&format!("{{\"event\":\"stop\",\"t\":{}}}\n", END + 17.0));
+    recv.push_str(&format!("{{\"event\":\"stop\",\"t\":{}}}\n", END + 18.0));
+    write(rec::SENT, sent.as_bytes());
+    write(rec::RECV, recv.as_bytes());
+
+    write(rec::LOG, format!("{LOG}{}", c.log).as_bytes());
+    write(
+        rec::REVIEWED,
+        b"WARN\tironbgpd::m\tplaintext\t1\tthe lab's management network\n",
+    );
+    write(
+        rec::PROCESS,
+        format!(
+            "{{\"t\":990.0,\"event\":\"start\",\"status\":null}}\n{{\"t\":{},\"event\":\"exit\",\"status\":0}}\n",
+            END + 9.0
+        )
+        .as_bytes(),
+    );
+    write(
+        rec::END,
+        format!("{{\"from\":{START},\"until\":{END},\"cycles\":{CYCLES},\"stopped\":null}}")
+            .as_bytes(),
+    );
+    Run { dir, limits }
+}
+
+/// The verdicts that failed, each once.
+fn failed(j: &Judged) -> Vec<&str> {
+    let mut v: Vec<&str> = j.failures.iter().filter_map(Failure::assertion).collect();
+    v.dedup();
+    v
+}
+
+fn judged(dir: &Path) -> Judged {
+    let j = judge::judge(dir).unwrap();
+    // The report renders whatever was found.
+    let plan = rec::read_one(dir, rec::PLAN).unwrap();
+    let text = judge::render(&plan, &j);
+    let want = if j.incomplete {
+        "## Result: INCOMPLETE"
+    } else if j.passed {
+        "## Result: PASS"
+    } else {
+        "## Result: FAIL"
+    };
+    assert!(text.contains(want), "{text}");
+    j
+}
+
+fn fails_only(name: &str, c: &Change, verdict: &str) {
+    let r = run(name, c);
+    let j = judged(&r.dir);
+    assert!(!j.passed);
+    assert_eq!(failed(&j), [verdict], "{:#?}", j.failures);
+}
+
+/// Edits one record file of a passing run.
+fn edited(name: &str, rel: &str, edit: impl Fn(&str) -> String) -> Judged {
+    let r = run(name, &Change::default());
+    let text = std::fs::read_to_string(r.dir.join(rel)).unwrap();
+    let new = edit(&text);
+    assert_ne!(text, new, "the edit changed nothing");
+    std::fs::write(r.dir.join(rel), new).unwrap();
+    judged(&r.dir)
+}
+
+#[test]
+fn a_clean_run_passes() {
+    let r = run("clean", &Change::default());
+    let j = judged(&r.dir);
+    assert!(j.passed, "{:#?}", j.failures);
+    assert_ne!(r.limits, Limits::agreed(&params()));
+    assert!(j.notes.iter().any(|n| n.contains("not the agreed ones")));
+    let s = &j.latency[0];
+    // At rest: the ones asked for in the steady phase, 10 s at 5 a second in
+    // each of 8 cycles, 10 ms each.
+    assert_eq!((s.changes, s.lost), (400, 0));
+    assert!((s.p99_ms - 10.0).abs() < 0.01, "{s:?}");
+    // The marks were stamped 0.1 ms before they were captured.
+    assert!((j.latency_error.capture_p50_ms - 0.1).abs() < 0.01);
+    assert!((j.cycles[3].steady_cpu.unwrap() - 0.1).abs() < 1e-9);
+}
+
+#[test]
+fn slow_changes_fail_by_where_they_were() {
+    let at_rest = Change {
+        latency: Some(|_, load| if load { 100.0 } else { 101.0 }),
+        ..Change::default()
+    };
+    fails_only("slow-rest", &at_rest, judge::LATENCY);
+    // 101 ms is within a load's limit, 501 is not.
+    let load = Change {
+        latency: Some(|_, load| if load { 101.0 } else { 10.0 }),
+        ..Change::default()
+    };
+    let r = run("ok-load", &load);
+    assert!(judged(&r.dir).passed);
+    let load = Change {
+        latency: Some(|_, load| if load { 501.0 } else { 10.0 }),
+        ..Change::default()
+    };
+    fails_only("slow-load", &load, judge::LATENCY);
+}
+
+#[test]
+fn a_leaked_probe_fails_blocking() {
+    let c = Change {
+        delivered: Some(|dst, t| dst == "203.0.113.20" && (t - 1100.0).abs() < 0.01),
+        ..Change::default()
+    };
+    fails_only("leak", &c, judge::BLOCKING);
+}
+
+#[test]
+fn memory_growth_fails_memory_and_warm_up_does_not() {
+    let grow = Change {
+        sample: Some(|i, s| {
+            #[allow(clippy::cast_precision_loss)]
+            let v = (100.0 + i as f64 * 0.1) * 1_048_576.0;
+            s["process"][rec::RSS] = json!(v);
+        }),
+        ..Change::default()
+    };
+    // 2 MiB a cycle on 104: over 5 % from the third cycle to the last.
+    fails_only("grow", &grow, judge::MEMORY);
+    let warm = Change {
+        sample: Some(|i, s| {
+            if i < 38 {
+                s["process"][rec::RSS] = json!(50.0 * 1_048_576.0);
+            }
+        }),
+        ..Change::default()
+    };
+    let r = run("warm", &warm);
+    assert!(judged(&r.dir).passed);
+}
+
+#[test]
+fn descriptor_growth_and_a_store_fail_resources() {
+    let fds = Change {
+        sample: Some(|i, s| s["process"][rec::FDS] = json!(15 + i / 20)),
+        ..Change::default()
+    };
+    fails_only("fds", &fds, judge::RESOURCES);
+    let store = Change {
+        sample: Some(|_, s| s["state_files"] = json!(["ironbgpd.toml.originated"])),
+        ..Change::default()
+    };
+    fails_only("store", &store, judge::RESOURCES);
+    let backlog = Change {
+        sample: Some(|_, s| s["daemon"]["ironbgpd_bgp_outbound_pending_prefixes"] = json!(3)),
+        ..Change::default()
+    };
+    fails_only("backlog", &backlog, judge::RESOURCES);
+}
+
+#[test]
+fn a_reset_fails_sessions_from_each_side() {
+    let daemon = Change {
+        sample: Some(|i, s| {
+            if i > 50 {
+                s["daemon"]["ironbgpd_bgp_sessions_terminated_total"] = json!(1);
+            }
+        }),
+        ..Change::default()
+    };
+    fails_only("reset-daemon", &daemon, judge::SESSIONS);
+    let wire = Change {
+        packets: vec![(1100.0, build::tcp(1100.0, 1, 4, &[]))],
+        ..Change::default()
+    };
+    fails_only("reset-wire", &wire, judge::SESSIONS);
+    let j = edited("reset-router", rec::ROUTER, |t| {
+        t.replace("\"uptime_secs\":103", "\"uptime_secs\":2")
+    });
+    assert_eq!(failed(&j), [judge::SESSIONS]);
+}
+
+#[test]
+fn an_unknown_warning_and_lost_lines_fail_logs() {
+    let warn = Change {
+        log: "2026-12-18T20:00:02.000001Z  WARN ironbgpd: something new x=1\n",
+        ..Change::default()
+    };
+    fails_only("warn", &warn, judge::LOGS);
+    let again = Change {
+        log: "2026-12-18T20:00:02.000001Z  WARN ironbgpd::m: plaintext address=::\n",
+        ..Change::default()
+    };
+    fails_only("warn-again", &again, judge::LOGS);
+    let lost = Change {
+        sample: Some(|_, s| s["daemon"]["ironbgpd_log_lines_dropped_total"] = json!(2)),
+        ..Change::default()
+    };
+    fails_only("lost-lines", &lost, judge::LOGS);
+}
+
+#[test]
+fn a_panic_and_a_second_start_fail_process() {
+    let panic = Change {
+        sample: Some(|_, s| s["daemon"]["ironbgpd_panics_total"] = json!(1)),
+        ..Change::default()
+    };
+    fails_only("panic", &panic, judge::PROCESS);
+    let printed = Change {
+        log: "thread 'x' panicked at a.rs:1:1:\n",
+        ..Change::default()
+    };
+    let r = run("panic-text", &printed);
+    // The line is also one the log check cannot read.
+    assert_eq!(failed(&judged(&r.dir)), [judge::LOGS, judge::PROCESS]);
+    let j = edited("restart", rec::PROCESS, |t| {
+        format!("{{\"t\":1050.0,\"event\":\"start\",\"status\":null}}\n{t}")
+    });
+    assert_eq!(failed(&j), [judge::PROCESS]);
+    let j = edited("early-exit", rec::PROCESS, |t| t.replace("1169", "1069"));
+    assert_eq!(failed(&j), [judge::PROCESS]);
+}
+
+#[test]
+fn a_gap_in_any_record_fails_monitor() {
+    let marks = Change {
+        skip_marks: Some((1050.0, 1056.0)),
+        ..Change::default()
+    };
+    fails_only("gap-capture", &marks, judge::MONITOR);
+    let samples = Change {
+        sample: Some(|i, s| {
+            if (50..54).contains(&i) {
+                s["errors"] = json!(["timeout"]);
+            }
+        }),
+        ..Change::default()
+    };
+    fails_only("gap-samples", &samples, judge::MONITOR);
+    let clock = Change {
+        sample: Some(|i, s| {
+            if i >= 50 {
+                let t = s["t"].as_f64().unwrap();
+                s["t"] = json!(t + 0.05);
+            }
+        }),
+        ..Change::default()
+    };
+    fails_only("clock", &clock, judge::MONITOR);
+    let j = edited("drops", rec::TCPDUMP, |t| {
+        t.replace("0 packets dropped by kernel", "7 packets dropped by kernel")
+    });
+    assert_eq!(failed(&j), [judge::MONITOR]);
+    let j = edited("gap-router", rec::ROUTER, |t| {
+        t.lines()
+            .filter(|l| {
+                !["1050", "1060", "1070"]
+                    .iter()
+                    .any(|x| l.contains(&format!("\"t\":{x}")))
+            })
+            .fold(String::new(), |o, l| o + l + "\n")
+    });
+    assert_eq!(failed(&j), [judge::MONITOR]);
+}
+
+#[test]
+fn a_checkpoint_that_differs_or_is_missing_fails_routes() {
+    let j = edited("differs", rec::CHECKPOINTS, |t| {
+        t.replacen("\"missing\":0", "\"missing\":1", 1)
+    });
+    assert_eq!(failed(&j), [judge::ROUTES]);
+    let j = edited("no-checkpoint", rec::CHECKPOINTS, |t| {
+        t.lines().skip(1).fold(String::new(), |o, l| o + l + "\n")
+    });
+    assert_eq!(failed(&j), [judge::ROUTES]);
+}
+
+#[test]
+fn a_run_stopped_early_is_incomplete() {
+    let j = edited("stopped", rec::END, |t| t.replace("null", "\"asked to\""));
+    assert!(j.incomplete && !j.passed);
+    assert_eq!(failed(&j), [judge::COMPLETE]);
+    let j = edited("refused", rec::REQUESTS, |t| {
+        t.replacen("\"error\":null", "\"error\":\"x\"", 1)
+    });
+    assert_eq!(failed(&j), [judge::COMPLETE]);
+}
+
+/// No record may be absent, or cut short, and the run pass.
+#[test]
+fn a_missing_or_torn_record_never_passes() {
+    for rel in [
+        rec::REQUESTS,
+        rec::PHASES,
+        rec::SAMPLES,
+        rec::ROUTER,
+        rec::CHECKPOINTS,
+        rec::PROCESS,
+        rec::LOG,
+        rec::CAPTURE,
+        rec::TCPDUMP,
+        rec::SENT,
+        rec::RECV,
+        rec::REVIEWED,
+        rec::END,
+    ] {
+        let r = run(
+            &format!("absent-{}", rel.replace('/', "-")),
+            &Change::default(),
+        );
+        let path = r.dir.join(rel);
+        let whole = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(!judged(&r.dir).passed, "{rel} absent");
+        std::fs::write(&path, &whole[..whole.len() / 2]).unwrap();
+        assert!(!judged(&r.dir).passed, "{rel} torn");
+    }
+    let r = run("no-plan", &Change::default());
+    std::fs::remove_file(r.dir.join(rec::PLAN)).unwrap();
+    assert!(judge::judge(&r.dir).is_err());
+}
