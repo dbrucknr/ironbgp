@@ -475,6 +475,42 @@ lab-judge-controls *args:
     cargo run -q -p ironbgp-lab -- judge-controls --speaker-image "$base" \
         --mutant-image "$base-lab-mutants" {{args}}
 
+# The origination soak (#286, lab/soak/README.md): a release image, one run, a
+# report of ten verdicts. The defaults are the 15-minute stage.
+# Usage: just lab-soak --out DIR [--routes N --duration S ...]
+lab-soak *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tag="ironbgp-lab:$(git rev-parse --short HEAD)$(git diff --quiet HEAD || echo -dirty)-$(date +%s)"
+    docker build --build-arg CARGO_PROFILE=release --target ironbgpd -f tools/ironbgp-e2e/Dockerfile.ironbgpd -t "$tag" .
+    cargo run -q --release -p ironbgp-lab -- soak --speaker-image "$tag" {{args}}
+
+# The soak's negative controls: a small run that must pass, then one for each
+# fault, which must fail the verdict that watches for it. About an hour.
+# The latency limits are loose because the runs are small and the machine may
+# be busy: each report says so.
+lab-soak-controls *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tag="ironbgp-lab:$(git rev-parse --short HEAD)$(git diff --quiet HEAD || echo -dirty)-$(date +%s)"
+    docker build --build-arg CARGO_PROFILE=release --target ironbgpd -f tools/ironbgp-e2e/Dockerfile.ironbgpd -t "$tag" .
+    cargo run -q --release -p ironbgp-lab -- soak-controls --speaker-image "$tag" \
+        --routes 20000 --duration 150 --steady 14 --burst 5 --quiet 6 --settle 3 \
+        --toggle 3 --pool 1000 --burst-sizes 100,1000,5000 --burst-gap 1 --router-read 5 \
+        --rest-p99-ms 1000 --load-p99-ms 3000 --latency-samples 20 {{args}}
+
+# Watches a running soak in Grafana (http://127.0.0.1:3000) until Ctrl-C.
+# Usage: just lab-soak-dashboard RUN_DIR
+lab-soak-dashboard run_dir:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export IRONBGP_SOAK_RUN="$(realpath "{{run_dir}}")"
+    export CLAB_LABDIR_BASE="$(mktemp -d)"
+    trap 'containerlab destroy -t lab/soak/dashboard.clab.yml --cleanup; rm -rf "$CLAB_LABDIR_BASE"' EXIT
+    containerlab deploy -t lab/soak/dashboard.clab.yml
+    echo "http://127.0.0.1:${IRONBGP_OBS_GRAFANA_PORT:-3000} - Ctrl-C to stop"
+    sleep infinity
+
 # ── Stress ────────────────────────────────────────────────────────────────────
 
 # Run the full-table stress harness (Stage 1 — no Docker required).

@@ -1,0 +1,675 @@
+//! The controller: cycles of load, steady changes, bursts and quiet, each
+//! request on the list and in the ledger before its RPC is sent.
+//!
+//! The single changes whose latency is judged are sent on time whatever the
+//! daemon is doing: a request does not wait for the answer to the one before
+//! it, so a stall shows in every change it delays and not in one.
+
+use std::future::Future;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use ironbgp_client::types::{NextHopRequirement, Origin, OriginateRouteParams};
+use ironbgp_client::{DaemonClient, IronbgpClient};
+use tokio::sync::watch;
+use tokio::task::JoinSet;
+
+use super::fault::Fault;
+use super::judge::{EMPTY, FINAL};
+use super::model::{List, attrs, members, net};
+use super::monitor::{METRICS, metrics, scrape, series};
+use super::plan::{FAILED_TABLES_KEPT, Plan};
+use super::records::{self as rec, Ask, Checkpoint, Phase, PhaseKind, Request, Set, Writer};
+use super::router::Router;
+use crate::exec::now;
+use crate::judge::model::{SPEAKER_AS, SPEAKER_V4, community};
+use crate::judge::scenarios::Rng;
+
+const RPC: Duration = Duration::from_secs(120);
+
+/// The list, the ledger and the clock of the last request.
+struct Books {
+    list: List,
+    out: Writer,
+    seq: u64,
+    /// When the last request was answered.
+    answered: f64,
+}
+
+/// Everything the tasks share.
+pub struct Shared {
+    books: Mutex<Books>,
+    pub plan: Arc<Plan>,
+    pub fault: Option<Fault>,
+    pub dir: PathBuf,
+    pub ip: String,
+    pub router: Arc<Router>,
+    pub stop: watch::Receiver<Option<String>>,
+    /// Fault: pauses the sampler.
+    pub pause: Arc<AtomicBool>,
+}
+
+/// Why the workload ended before its end.
+pub type Stopped = String;
+
+/// One change of one set: which addresses, and to what.
+#[derive(Clone, Copy)]
+struct Change {
+    set: Set,
+    announce: bool,
+    first: usize,
+    step: usize,
+    count: usize,
+    version: u16,
+}
+
+impl Shared {
+    /// # Errors
+    ///
+    /// When the ledger cannot be created.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        plan: Arc<Plan>,
+        fault: Option<Fault>,
+        dir: PathBuf,
+        ip: String,
+        router: Arc<Router>,
+        stop: watch::Receiver<Option<String>>,
+        pause: Arc<AtomicBool>,
+    ) -> Result<Self, String> {
+        Ok(Shared {
+            books: Mutex::new(Books {
+                list: List::new(plan.params.routes, plan.params.pool),
+                out: Writer::create(&dir.join(rec::REQUESTS))?,
+                seq: 0,
+                answered: now(),
+            }),
+            plan,
+            fault,
+            dir,
+            ip,
+            router,
+            stop,
+            pause,
+        })
+    }
+
+    fn books(&self) -> Result<std::sync::MutexGuard<'_, Books>, Stopped> {
+        self.books
+            .lock()
+            .map_err(|_| "a task of the controller panicked".to_owned())
+    }
+
+    /// # Errors
+    ///
+    /// When the API address is not usable.
+    pub fn client(&self) -> Result<IronbgpClient, String> {
+        IronbgpClient::connect(format!("http://{}:51200", self.ip)).map_err(|e| e.to_string())
+    }
+
+    fn stopped(&self) -> Result<(), Stopped> {
+        self.stop.borrow().clone().map_or(Ok(()), Err)
+    }
+
+    /// Waits, unless the run is stopped.
+    async fn pause(&self, secs: f64) -> Result<(), Stopped> {
+        let mut stop = self.stop.clone();
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_secs_f64(secs.max(0.0))) => {}
+            _ = stop.wait_for(Option::is_some) => {}
+        }
+        self.stopped()
+    }
+
+    /// Writes the request down, puts it on the list, and sends it.
+    async fn request(&self, client: &mut IronbgpClient, c: Change) -> Result<(), Stopped> {
+        let ask = {
+            let mut b = self.books()?;
+            let ask = Ask {
+                seq: b.seq,
+                t: now(),
+                set: c.set,
+                announce: c.announce,
+                first: c.first,
+                step: c.step,
+                count: c.count,
+                version: if c.announce { c.version } else { 0 },
+            };
+            b.seq += 1;
+            b.out.put(&Request::Ask(ask.clone()))?;
+            b.list.apply(&ask);
+            ask
+        };
+        if self.fault == Some(Fault::Delay) && c.set == Set::Pool && ask.seq % 10 == 9 {
+            let late = 1.5 * self.plan.limits.load_p99_ms / 1000.0;
+            tokio::time::sleep(Duration::from_secs_f64(late)).await;
+        }
+        let size = match c.set {
+            Set::Bulk => self.plan.params.routes,
+            Set::Pool => self.plan.params.pool,
+            Set::Held | Set::Toggle => 1,
+        };
+        let error = timed(async {
+            if c.announce {
+                let routes: Vec<_> = members(&ask, size)
+                    .filter_map(|i| self.route(c.set, i, c.version))
+                    .collect();
+                let want = routes.len();
+                let got = client
+                    .originate_routes(routes)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if got.count as usize != want {
+                    return Err(format!("{} of {want} accepted", got.count));
+                }
+            } else {
+                let prefixes: Vec<_> = members(&ask, size)
+                    .map(|i| net(c.set, i).to_string())
+                    .collect();
+                client
+                    .withdraw_originated_routes(prefixes)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })
+        .await
+        .err();
+        let mut b = self.books()?;
+        b.answered = now();
+        let answer = Request::Answer {
+            seq: ask.seq,
+            t: b.answered,
+            error,
+        };
+        b.out.put(&answer)
+    }
+
+    /// What is sent for one announcement; nothing under `drop-route`.
+    fn route(&self, set: Set, i: usize, version: u16) -> Option<OriginateRouteParams> {
+        let mut communities = attrs(version).communities;
+        if set == Set::Bulk && i == 3 {
+            match self.fault {
+                Some(Fault::DropRoute) => return None,
+                Some(Fault::WrongAttribute) => {
+                    communities.push(community(u16::try_from(SPEAKER_AS).unwrap_or(0), 13));
+                }
+                _ => {}
+            }
+        }
+        Some(OriginateRouteParams {
+            prefix: net(set, i).to_string(),
+            next_hop: SPEAKER_V4.to_string(),
+            origin: Origin::Incomplete,
+            communities,
+            large_communities: Vec::new(),
+            extended_communities: Vec::new(),
+            local_pref: None,
+            med: None,
+            next_hop_requirement: NextHopRequirement::default(),
+        })
+    }
+
+    /// Sends `c` in requests of at most `batch` routes.
+    async fn batches(&self, client: &mut IronbgpClient, c: Change) -> Result<(), Stopped> {
+        let batch = self.plan.params.batch.max(1);
+        let size = match c.set {
+            Set::Bulk => self.plan.params.routes,
+            _ => self.plan.params.pool,
+        };
+        for k in (0..c.count).step_by(batch) {
+            self.stopped()?;
+            self.request(
+                client,
+                Change {
+                    first: (c.first + k * c.step) % size.max(1),
+                    count: batch.min(c.count - k),
+                    ..c
+                },
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Single changes at the plan's rate until told to stop, then until each
+    /// is answered. Gives back the client and where in the pool to go on.
+    async fn singles(
+        self: Arc<Self>,
+        client: IronbgpClient,
+        order: Arc<Vec<usize>>,
+        mut at: usize,
+        enough: Arc<AtomicBool>,
+    ) -> Result<usize, Stopped> {
+        let mut tick = tokio::time::interval(Duration::from_secs_f64(
+            1.0 / self.plan.params.rate.max(0.01),
+        ));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Burst);
+        let mut sent: JoinSet<Result<(), Stopped>> = JoinSet::new();
+        loop {
+            tick.tick().await;
+            if enough.load(Ordering::Relaxed) || self.stopped().is_err() {
+                break;
+            }
+            let i = order[at % order.len()];
+            at += 1;
+            let change = Change {
+                set: Set::Pool,
+                // One pass over the pool blocks, the next unblocks.
+                announce: self.books()?.list.version(Set::Pool, i) == 0,
+                first: i,
+                step: 1,
+                count: 1,
+                version: 1,
+            };
+            let (me, mut client) = (self.clone(), client.clone());
+            sent.spawn(async move { me.request(&mut client, change).await });
+            while let Some(r) = sent.try_join_next() {
+                r.map_err(|e| e.to_string())??;
+            }
+        }
+        while let Some(r) = sent.join_next().await {
+            r.map_err(|e| e.to_string())??;
+        }
+        Ok(at)
+    }
+
+    /// Waits until ironbgpd has nothing left to send.
+    async fn drained(&self) -> Result<(), Stopped> {
+        const LEFT: [&str; 2] = [
+            "ironbgpd_bgp_outbound_pending_prefixes",
+            "ironbgpd_bgp_outbound_walk_prefixes_remaining",
+        ];
+        #[allow(clippy::cast_precision_loss)]
+        let give_up = now() + 60.0 + self.plan.params.routes as f64 / 5000.0;
+        loop {
+            self.pause(0.25).await?;
+            let left = scrape(&self.ip, METRICS)
+                .await
+                .and_then(|t| metrics(&t, &LEFT));
+            // Not drained in time: the quiet phase's check says so.
+            if now() > give_up
+                || left.is_ok_and(|m| m.len() == LEFT.len() && m.values().sum::<f64>() < 1.0)
+            {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Compares the router's table with the list, the settling time having
+    /// passed, and keeps the table if it is the first, the last or differs.
+    async fn checkpoint(&self, out: &mut Checks, label: &str, keep: bool) -> Result<(), Stopped> {
+        let (list, answered) = {
+            let b = self.books()?;
+            (b.list.clone(), b.answered)
+        };
+        self.pause(answered + self.plan.params.settle - now())
+            .await?;
+        let t = now();
+        let originated = scrape(&self.ip, METRICS)
+            .await
+            .ok()
+            .and_then(|t| series(&t, "ironbgpd_bgp_originated_routes{afi=\"ipv4\"}"));
+        let name = format!("{}.mrt", label.replace(' ', "-"));
+        let mut c = self
+            .router
+            .compare(&self.dir, &name, list)
+            .await
+            .unwrap_or_else(|e| Checkpoint {
+                error: Some(e),
+                ..Checkpoint::default()
+            });
+        label.clone_into(&mut c.label);
+        c.t = t;
+        c.settled = t - answered;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let originated = originated.map(|v| v as u64);
+        c.originated = originated;
+        let bad = !c.problems().is_empty();
+        if bad {
+            eprintln!("soak: checkpoint {label}: {}", c.problems().join("; "));
+        }
+        if keep || (bad && out.kept < FAILED_TABLES_KEPT) {
+            out.kept += u64::from(bad && !keep);
+            c.table = Some(format!("tables/{name}"));
+        } else {
+            let path = self.dir.join("tables").join(&name);
+            std::fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        out.file.put(&c)
+    }
+
+    /// Blocks the held probe address: before the cycles.
+    ///
+    /// # Errors
+    ///
+    /// When it cannot be recorded.
+    pub async fn hold(&self, announce: bool) -> Result<(), Stopped> {
+        let mut client = self.client()?;
+        self.request(&mut client, one(Set::Held, announce)).await
+    }
+
+    /// Runs the cycles, then the last checkpoint and the withdrawal of every
+    /// route. Returns the cycles completed, and why it stopped early, if so.
+    pub async fn run(self: &Arc<Self>) -> (usize, Option<Stopped>) {
+        let mut cycles = 0;
+        let r = self.all(&mut cycles).await;
+        (cycles, r.err())
+    }
+
+    async fn all(self: &Arc<Self>, cycles: &mut usize) -> Result<(), Stopped> {
+        let p = &self.plan.params;
+        let mut phases = Writer::create(&self.dir.join(rec::PHASES))?;
+        let mut checks = Checks {
+            file: Writer::create(&self.dir.join(rec::CHECKPOINTS))?,
+            kept: 0,
+        };
+        let mut rng = Rng::new(p.seed);
+        let order = Arc::new(shuffled(p.pool, &mut rng));
+        let (mut client, single) = (self.client()?, self.client()?);
+        let (mut at, mut bursts) = (0, 0usize);
+        let begun = now();
+        while now() - begun < p.duration {
+            let cycle = *cycles;
+            let version = u16::try_from(cycle + 1).unwrap_or(u16::MAX);
+            let mut phase = |kind, start: f64| -> Result<f64, String> {
+                let end = now();
+                phases.put(&Phase {
+                    cycle,
+                    kind,
+                    start,
+                    end,
+                })?;
+                Ok(end)
+            };
+            let whole = Change {
+                set: Set::Bulk,
+                announce: true,
+                first: 0,
+                step: 1,
+                count: p.routes,
+                version,
+            };
+            let start = now();
+            let enough = Arc::new(AtomicBool::new(false));
+            let singles = tokio::spawn(self.clone().singles(
+                single.clone(),
+                order.clone(),
+                at,
+                enough.clone(),
+            ));
+            let busy = async {
+                self.batches(&mut client, whole).await?;
+                self.drained().await?;
+                let t = phase(PhaseKind::Load, start)?;
+                self.steady(&mut client, cycle, t).await?;
+                let t = phase(PhaseKind::Steady, t)?;
+                while now() - t < p.burst {
+                    let gap = now() + p.burst_gap;
+                    self.burst(&mut client, &mut rng, &mut bursts, version)
+                        .await?;
+                    self.pause(gap - now()).await?;
+                }
+                Ok::<f64, Stopped>(t)
+            }
+            .await;
+            enough.store(true, Ordering::Relaxed);
+            at = singles.await.map_err(|e| e.to_string())??;
+            let t = phase(PhaseKind::Burst, busy?)?;
+            self.fault_in_quiet(&mut client, cycle).await?;
+            self.pause(t + p.quiet - now()).await?;
+            phase(PhaseKind::Quiet, t)?;
+            self.checkpoint(&mut checks, &format!("cycle {cycle}"), cycle == 0)
+                .await?;
+            *cycles += 1;
+            eprintln!("soak: cycle {cycle} done, {:.0} s", now() - begun);
+            if self.fault == Some(Fault::StopEarly) && cycle == 1 {
+                return Err("asked to (fault stop-early)".into());
+            }
+        }
+        self.checkpoint(&mut checks, FINAL, true).await?;
+        for (set, count) in [(Set::Bulk, p.routes), (Set::Pool, p.pool)] {
+            let gone = Change {
+                announce: false,
+                count,
+                ..one(set, false)
+            };
+            self.batches(&mut client, gone).await?;
+        }
+        self.request(&mut client, one(Set::Held, false)).await?;
+        self.drained().await?;
+        self.checkpoint(&mut checks, EMPTY, false).await
+    }
+
+    /// The steady phase: the toggled probe address, ending unblocked and one
+    /// toggle before the bursts, so that its last change is judged at rest.
+    async fn steady(
+        &self,
+        client: &mut IronbgpClient,
+        cycle: usize,
+        start: f64,
+    ) -> Result<(), Stopped> {
+        let p = &self.plan.params;
+        self.fault_in_steady(cycle).await?;
+        while now() - start + 3.0 * p.toggle < p.steady {
+            for announce in [true, false] {
+                self.pause(p.toggle).await?;
+                self.request(client, one(Set::Toggle, announce)).await?;
+            }
+        }
+        self.pause(start + p.steady - now()).await
+    }
+
+    /// Withdraws a scattered part of the table and announces it again at
+    /// once.
+    async fn burst(
+        &self,
+        client: &mut IronbgpClient,
+        rng: &mut Rng,
+        n: &mut usize,
+        version: u16,
+    ) -> Result<(), Stopped> {
+        let p = &self.plan.params;
+        if p.burst_sizes.is_empty() {
+            return Ok(());
+        }
+        let count = p.burst_sizes[*n % p.burst_sizes.len()].min(p.routes);
+        *n += 1;
+        let first = rng.below(p.routes);
+        // Coprime to the table's size, so no address comes twice.
+        let mut step = 1 + rng.below(p.routes);
+        while gcd(step, p.routes) != 1 {
+            step += 1;
+        }
+        for announce in [false, true] {
+            let part = Change {
+                set: Set::Bulk,
+                announce,
+                first,
+                step,
+                count,
+                version,
+            };
+            self.batches(client, part).await?;
+        }
+        Ok(())
+    }
+
+    async fn fault_in_steady(&self, cycle: usize) -> Result<(), Stopped> {
+        if cycle != 1 {
+            return Ok(());
+        }
+        match self.fault {
+            Some(Fault::LeakProbe) => self.router.leak().await,
+            Some(Fault::SessionReset) => self.router.reset().await,
+            Some(Fault::UnknownWarn) => {
+                // From the host, over the management network.
+                let c = tokio::net::TcpStream::connect((self.ip.as_str(), 179)).await;
+                self.pause(1.0).await?;
+                drop(c);
+                Ok(())
+            }
+            Some(Fault::LogLoss) => {
+                let path = self.dir.join("logs/resume");
+                std::fs::write(&path, "").map_err(|e| format!("{}: {e}", path.display()))
+            }
+            Some(Fault::StopCapture) => self.speaker_side("capture", "pkill -TERM tcpdump").await,
+            Some(Fault::KillDaemon) => {
+                self.speaker_side("speaker", "kill -KILL $(cat /tmp/ironbgpd.pid)")
+                    .await
+            }
+            Some(Fault::StopSampler) => {
+                self.pause.store(true, Ordering::Relaxed);
+                self.pause(self.plan.limits.sample_gap + 2.0 * self.plan.params.sample)
+                    .await?;
+                self.pause.store(false, Ordering::Relaxed);
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    async fn speaker_side(&self, node: &str, script: &str) -> Result<(), String> {
+        let container = self
+            .router
+            .container
+            .replace("-router", &format!("-{node}"));
+        crate::exec::docker_exec(&container, &["sh", "-c", script], Duration::from_secs(20))
+            .await
+            .map(|_| ())
+    }
+
+    async fn fault_in_quiet(
+        &self,
+        client: &mut IronbgpClient,
+        cycle: usize,
+    ) -> Result<(), Stopped> {
+        match self.fault {
+            Some(Fault::RemoveAtRouter) if cycle == 1 => self.router.refuse_one().await,
+            Some(Fault::MemoryGrowth) => {
+                let n = self.plan.params.routes.min(1 << 16);
+                let routes = (0..n)
+                    .map(|i| OriginateRouteParams {
+                        prefix: format!("2001:db8:{:x}:{i:x}::/64", 0x1000 + cycle),
+                        next_hop: String::new(),
+                        origin: Origin::Incomplete,
+                        communities: attrs(1).communities,
+                        large_communities: Vec::new(),
+                        extended_communities: Vec::new(),
+                        local_pref: None,
+                        med: None,
+                        next_hop_requirement: NextHopRequirement::default(),
+                    })
+                    .collect::<Vec<_>>();
+                for part in routes.chunks(self.plan.params.batch.max(1)) {
+                    timed(async {
+                        client
+                            .originate_routes(part.to_vec())
+                            .await
+                            .map_err(|e| e.to_string())
+                    })
+                    .await?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+struct Checks {
+    file: Writer,
+    /// Tables kept because they differed.
+    kept: u64,
+}
+
+fn one(set: Set, announce: bool) -> Change {
+    Change {
+        set,
+        announce,
+        first: 0,
+        step: 1,
+        count: 1,
+        version: 1,
+    }
+}
+
+async fn timed<T>(f: impl Future<Output = Result<T, String>>) -> Result<T, String> {
+    tokio::time::timeout(RPC, f)
+        .await
+        .unwrap_or_else(|_| Err(format!("no answer within {} s", RPC.as_secs())))
+}
+
+/// Ends the replay hold, so that the session starts.
+///
+/// # Errors
+///
+/// When ironbgpd does not answer in time, or not as asked.
+pub async fn complete_replay(client: &mut IronbgpClient) -> Result<(), String> {
+    let give_up = now() + 30.0;
+    loop {
+        match timed(async { client.originated_routes().await.map_err(|e| e.to_string()) }).await {
+            Ok(r) if !r.routes.is_empty() => return Err("routes before the first request".into()),
+            Ok(r) => {
+                let id = r.daemon_instance_id.ok_or("no daemon instance")?;
+                return timed(async {
+                    client
+                        .complete_replay(&id)
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                })
+                .await;
+            }
+            Err(e) if now() > give_up => return Err(format!("ironbgpd's API: {e}")),
+            Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
+        }
+    }
+}
+
+fn gcd(a: usize, b: usize) -> usize {
+    if b == 0 { a } else { gcd(b, a % b) }
+}
+
+fn shuffled(n: usize, rng: &mut Rng) -> Vec<usize> {
+    let mut v: Vec<usize> = (0..n).collect();
+    for i in (1..n).rev() {
+        v.swap(i, rng.below(i + 1));
+    }
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_shuffle_is_a_permutation_and_repeats_with_its_seed() {
+        let of = |seed| shuffled(1000, &mut Rng::new(seed));
+        let mut v = of(7);
+        assert_eq!(v, of(7));
+        assert_ne!(v, of(8));
+        v.sort_unstable();
+        assert!(v.into_iter().eq(0..1000));
+    }
+
+    #[test]
+    fn a_coprime_step_visits_no_address_twice() {
+        assert_eq!((gcd(12, 18), gcd(7, 20), gcd(1, 1)), (6, 1, 1));
+        let ask = Ask {
+            seq: 0,
+            t: 0.0,
+            set: Set::Bulk,
+            announce: true,
+            first: 13,
+            step: 7,
+            count: 20,
+            version: 1,
+        };
+        let mut v: Vec<usize> = members(&ask, 20).collect();
+        v.sort_unstable();
+        assert!(v.into_iter().eq(0..20));
+    }
+}

@@ -1,0 +1,168 @@
+# The origination soak
+
+Hours of work for one ironbgpd with one eBGP router, judged at the end from
+records (#286). It looks for what short tests cannot show: memory that creeps
+up, a queue that does not empty, a route lost once in a million changes, a
+session that drops overnight.
+
+The limits were agreed before any run (#286): single changes reach the router
+within 100 ms (p99) at rest and 500 ms during a full load, and memory grows by
+at most 5 % between similar periods. The rest are in
+`tools/ironbgp-lab/src/soak/plan.rs` and
+in every report. This page is how to run it and how each verdict is reached.
+
+```text
+ controller (the runner, on the host) --gRPC--> speaker: ironbgpd, AS 64496
+                                                  | eth1 198.51.100.2/24
+                                                  |   one eBGP session
+                                                  | eth1 198.51.100.1/24
+ source --eth1-------------------eth2-- router: FRR, AS 64497 --eth3--------eth1-- sink
+ 192.0.2.130/25             192.0.2.129/25              203.0.113.1/24    203.0.113.10, .11, .20, .21
+```
+
+ironbgpd originates only, with Graceful Restart as `PILOT_RUNBOOK.md` has it:
+`forwarding_state_after_crash = "replay"`, a `restart_marker`, and an
+originated-route limit that fits the controller's list. There is no
+route store in this mode.
+
+The runner is `ironbgp-lab soak` (`tools/ironbgp-lab/src/soak`). It is part
+of `ironbgp-lab` because it shares what keeps that tool's route judge
+independent of ironbgpd: the route a peer must receive, the adapters that
+read the router, the probe judgement and the verdict that fails when nothing
+was judged.
+
+## Running it
+
+It needs docker, containerlab and a quiet machine. Nothing else may run on
+it: the latency limits are judged, and other load breaks them.
+
+```sh
+out=/path/with/room        # outside the repository
+
+# 15 minutes, a million routes: does everything work together?
+just lab-soak --out $out
+
+# 1 hour, the full table.
+just lab-soak --out $out --routes 2900000 --duration 3600 \
+    --steady 180 --burst 60 --quiet 60 --settle 30
+
+# 24 hours, the full table: the release gate (PR-6).
+just lab-soak --out $out --routes 2900000 --duration 86400 \
+    --steady 1200 --burst 300 --quiet 120 --settle 30 --pool 10000
+```
+
+The exit status is 0 only for a pass. The run directory is printed first; its
+`report.md` holds the limits and the expected disk use before anything is
+deployed, and the results at the end. SIGINT or SIGTERM ends a run early: it
+is torn down and reported as incomplete, never as a pass.
+
+`just lab-soak-dashboard RUN_DIR` shows a running soak in the observe lab's
+Grafana. It is optional. No verdict reads it.
+
+`ironbgp-lab soak-judge --dir RUN_DIR` judges the records again.
+
+## What a run does
+
+After one block that stays for the whole run, cycles repeat until the time is
+up. A cycle has four phases:
+
+- **load**: every route is announced again with new attributes, until ironbgpd
+  has nothing left to send;
+- **steady**: single blocks and unblocks at a fixed rate, and one probe
+  address blocked and unblocked in turn;
+- **burst**: a scattered part of the table is withdrawn and at once announced
+  again, in sizes from 100 to 100,000 routes;
+- **quiet**: no change. After the settling time the router's table is read.
+
+The single changes go on through load, steady and burst. They are sent on
+time whatever ironbgpd is doing, so that a stall shows in every change it
+delays. `--seed` fixes which addresses and in what order. At the end every
+route is withdrawn, and ironbgpd is stopped.
+
+## The verdicts
+
+| Verdict | Decided from |
+|---|---|
+| `soak.routes` | The router's own dump of its table (MRT, RFC 6396), read with the lab's decoder, against the controller's list: every prefix, with every attribute. At the end of each cycle, at the end, and after the withdrawal |
+| `soak.blocking` | Probes to an address blocked throughout, to one toggled, and to a control beside each, by the observe lab's rules |
+| `soak.latency` | The time a request is sent, against the capture of its UPDATE at the router's interface; p50, p99 and worst, over the run and over every interval |
+| `soak.sessions` | ironbgpd's counters, the router's record of the session, and the capture: any SYN, FIN, RST, OPEN or NOTIFICATION |
+| `soak.memory` | RSS at rest and at its peak, cycle against cycle |
+| `soak.resources` | Descriptors, threads, the outbound queue at rest, refused originations, the state directory |
+| `soak.logs` | Every line of ironbgpd's log, against `reviewed-log-types.tsv` |
+| `soak.process` | Starts, exits, panics, lost tasks |
+| `soak.monitor` | The records themselves: gaps, lost packets, clock steps |
+| `soak.complete` | Every phase and request of the plan |
+
+A record that is missing, torn or has a gap fails. A run whose limits are not
+the agreed ones says so in its report.
+
+**Latency and its error.** Both times come from the host's clock. The start is
+taken before the request is written to the ledger and sent, so the figure
+includes the controller's own client and is never too small for that reason.
+A datagram stamped with its send time crosses the same link once a second:
+the delay the capture gives it is the measurement's own error and is printed
+beside the results, with the largest step of the clock.
+
+**Memory.** The first quarter of the cycles is warm-up: shown, not judged.
+The median of the first third of the rest is compared with the median of the
+last third, so neither warm-up nor one odd cycle decides. A leak too slow for
+the 5 % limit is looked for as a trend: if the cycles rise steadily
+(Mann-Kendall, 1 % significance), the rise (Theil-Sen) is projected over 30
+days and must stay within twice the starting RSS. A trend needs six hours and
+ten judged cycles; a shorter run says it was not judged.
+
+**Logs.** A new WARN or ERROR type fails the run. If it is harmless, add it to
+`reviewed-log-types.tsv` with the reason, in a reviewed change. Lost lines
+cannot be listed.
+
+## If something fails
+
+The first time each kind of problem is seen, what both ends say is saved in
+`evidence/NN/`. The run goes on, unless its results would mean nothing:
+ironbgpd or a container is gone, no sample can be read, the disk limit is
+reached. Router tables that differed are kept (three at most).
+
+## Disk
+
+One capture holds the whole session: a single change takes about 250 octets
+of it, and a load of the full table 10 octets a route. `report.md` gives the
+estimate for a run before it starts. The run is refused if twice that is not
+free, and stopped if it uses more.
+
+## Proving it can fail
+
+`just lab-soak-controls` runs a small soak that must pass, then one for each
+fault, each of which must fail the verdict that watches for it and no other
+but those the fault really breaks. `--fault a,b` picks some.
+
+| Fault | What it does | Must fail |
+|---|---|---|
+| `drop-route` | a route on the list is never sent | `soak.routes` |
+| `wrong-attribute` | a route is sent with one community more | `soak.routes` |
+| `remove-at-router` | the router refuses a route it holds | `soak.routes` |
+| `leak-probe` | the router forwards to the blocked address for a second | `soak.blocking` |
+| `delay` | one change in ten is late | `soak.latency` |
+| `session-reset` | the router resets the session | `soak.sessions` |
+| `memory-growth` | routes nobody listed are added in every cycle | `soak.memory` |
+| `unknown-warn` | a connection from an address that is no peer | `soak.logs` |
+| `log-loss` | the log is not read for a while | `soak.logs` |
+| `stop-capture` | tcpdump ends early | `soak.monitor` |
+| `stop-sampler` | the sampler pauses | `soak.monitor` |
+| `kill-daemon` | ironbgpd is killed | `soak.process` |
+| `stop-early` | the run is stopped | `soak.complete` |
+
+`soak.resources` has no live fault. It, a panic, a second start, a clock step
+and a torn record are shown to fail on recorded data only
+(`src/soak/judge_tests.rs`).
+
+## What it cannot show
+
+- Any other router. FRR keeps the routes in BGP and installs only the probe
+  addresses, so nothing is said about a hardware table. `--router` refuses
+  the others until `src/soak/router.rs` can read their tables.
+- Where a delay arises beyond the router's interface: the latency ends there.
+  The probes cover the rest for one address.
+- A fault that repairs itself between two looks: a route lost and sent again
+  between checkpoints shows only if it was a single change.
+- Recovery: nothing is broken on purpose in a real run.

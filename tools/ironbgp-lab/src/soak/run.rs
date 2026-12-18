@@ -1,0 +1,647 @@
+//! One soak: write the plan, deploy, run the workload under watch, stop
+//! everything in order, destroy the lab, and judge what was recorded.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use serde_json::json;
+use tokio::sync::watch;
+
+use super::fault::Fault;
+use super::judge::{self, Judged};
+use super::logs::reviewed;
+use super::model::{BULK_MAX, HELD, HELD_CONTROL, POOL_MAX, TOGGLE, TOGGLE_CONTROL};
+use super::monitor::{METRICS, Monitor, PROCMON};
+use super::plan::{self, Limits, Params, Plan};
+use super::records::{self as rec, End, ProcessEvent};
+use super::router::Router;
+use super::workload::{Shared, complete_replay};
+use crate::evidence::{RunDir, first_line};
+use crate::exec::{docker_exec, now, run};
+use crate::judge::router::Kind;
+use crate::lab::{Helper, Lab};
+use crate::verdict::Failure;
+
+/// `ironbgp-lab soak`'s parameters. The defaults are the 15-minute stage at
+/// a million routes; `lab/soak/README.md` gives each stage's command.
+#[derive(clap::Args, Clone, Debug)]
+pub struct Args {
+    /// The ironbgpd image to test, a release build, uniquely tagged.
+    #[arg(long, env = "IRONBGP_LAB_SPEAKER_IMAGE")]
+    pub speaker_image: String,
+    /// The receiving router. Only `frr` so far.
+    #[arg(long, value_enum, default_value = "frr")]
+    pub router: Kind,
+    /// Where run directories are created; must be outside the repository.
+    #[arg(long, env = "IRONBGP_LAB_OUT")]
+    pub out: Option<PathBuf>,
+    /// IPv4 routes of the full table, up to 4,194,304.
+    #[arg(long, default_value_t = 1_000_000)]
+    pub routes: usize,
+    /// Seconds of cycles; the one under way at the end is completed.
+    #[arg(long, default_value_t = 900.0)]
+    pub duration: f64,
+    /// Seconds of steady single changes in each cycle.
+    #[arg(long, default_value_t = 45.0)]
+    pub steady: f64,
+    /// Seconds of bursts in each cycle.
+    #[arg(long, default_value_t = 20.0)]
+    pub burst: f64,
+    /// Seconds without changes in each cycle, the settling time included.
+    #[arg(long, default_value_t = 30.0)]
+    pub quiet: f64,
+    /// Seconds from the last request to the reading of the router's table.
+    #[arg(long, default_value_t = 10.0)]
+    pub settle: f64,
+    /// Single blocks and unblocks per second: the latency's samples.
+    #[arg(long, default_value_t = 50.0)]
+    pub rate: f64,
+    /// Addresses the single changes take turns over.
+    #[arg(long, default_value_t = 2000)]
+    pub pool: usize,
+    /// Routes withdrawn and announced again by each burst, taken in turn.
+    #[arg(long, value_delimiter = ',', default_value = "100,1000,10000,100000")]
+    pub burst_sizes: Vec<usize>,
+    /// Seconds between bursts.
+    #[arg(long, default_value_t = 2.0)]
+    pub burst_gap: f64,
+    /// Routes per request in a load or a burst.
+    #[arg(long, default_value_t = 2000)]
+    pub batch: usize,
+    #[arg(long, default_value_t = 1)]
+    pub seed: u64,
+    /// Seconds between samples of the daemon and its process.
+    #[arg(long, default_value_t = 1.0)]
+    pub sample: f64,
+    /// Seconds between reads of the router's session.
+    #[arg(long, default_value_t = 10.0)]
+    pub router_read: f64,
+    /// Probes per second to each probe address.
+    #[arg(long, default_value_t = 20.0)]
+    pub probe_rate: f64,
+    /// Seconds the toggled probe address stays blocked, then unblocked.
+    #[arg(long, default_value_t = 5.0)]
+    pub toggle: f64,
+    /// Another p99 limit at rest, in milliseconds. The report then says the
+    /// limits are not the agreed ones; so for the next two.
+    #[arg(long)]
+    pub rest_p99_ms: Option<f64>,
+    /// Another p99 limit during a load.
+    #[arg(long)]
+    pub load_p99_ms: Option<f64>,
+    /// Another least number of changes to take a p99 over.
+    #[arg(long)]
+    pub latency_samples: Option<usize>,
+}
+
+impl Args {
+    fn params(&self) -> Params {
+        Params {
+            routes: self.routes,
+            duration: self.duration,
+            steady: self.steady,
+            burst: self.burst,
+            quiet: self.quiet,
+            settle: self.settle,
+            rate: self.rate,
+            pool: self.pool,
+            burst_sizes: self.burst_sizes.clone(),
+            burst_gap: self.burst_gap,
+            batch: self.batch,
+            seed: self.seed,
+            sample: self.sample,
+            router_read: self.router_read,
+            probe_rate: self.probe_rate,
+            toggle: self.toggle,
+        }
+    }
+
+    fn limits(&self) -> Limits {
+        let mut l = Limits::agreed(&self.params());
+        l.rest_p99_ms = self.rest_p99_ms.unwrap_or(l.rest_p99_ms);
+        l.load_p99_ms = self.load_p99_ms.unwrap_or(l.load_p99_ms);
+        l.latency_samples = self.latency_samples.unwrap_or(l.latency_samples);
+        l
+    }
+
+    /// What the workload cannot be.
+    ///
+    /// # Errors
+    ///
+    /// On the first such parameter.
+    pub fn check(&self) -> Result<(), String> {
+        let numbers = [
+            self.duration,
+            self.rate,
+            self.burst_gap,
+            self.sample,
+            self.router_read,
+            self.probe_rate,
+            self.toggle,
+            self.settle,
+        ];
+        #[allow(clippy::cast_precision_loss)]
+        let round = self.pool as f64 / self.rate;
+        for (bad, why) in [
+            (
+                numbers.iter().any(|n| !n.is_finite() || *n <= 0.0),
+                "durations and rates must be above 0".to_owned(),
+            ),
+            (
+                !(10..=BULK_MAX).contains(&self.routes),
+                format!("--routes: 10 to {BULK_MAX}"),
+            ),
+            (
+                !(1..=POOL_MAX).contains(&self.pool) || round < 10.0,
+                format!(
+                    "--pool: at most {POOL_MAX}, and at least 10 s of --rate, so that an address's last change has been answered before its next"
+                ),
+            ),
+            (
+                self.quiet < 2.0 * self.settle,
+                "--quiet: at least twice --settle".into(),
+            ),
+            (
+                self.steady < 4.0 * self.toggle,
+                "--steady: at least four times --toggle".into(),
+            ),
+            (
+                self.toggle <= self.limits().traffic_secs,
+                "--toggle: above the limit on a change's effect on traffic (2 s)".into(),
+            ),
+        ] {
+            if bad {
+                return Err(why);
+            }
+        }
+        Router::supported(self.router)
+    }
+}
+
+/// The lowest originated-route limit that fits the list.
+fn speaker_config(template: &str, p: &Params) -> Result<String, String> {
+    let key = "@MAX_ROUTES_V4@";
+    if template.matches(key).count() != 1 {
+        return Err(format!("ironbgpd.toml: want one {key}"));
+    }
+    let most = p.routes + p.pool + 2;
+    Ok(template.replace(key, &most.to_string()))
+}
+
+/// What the optional dashboard scrapes (`lab/soak/dashboard.clab.yml`): the
+/// same two endpoints as the sampler.
+fn dashboard_targets(speaker: &str) -> String {
+    format!(
+        "global:\n  scrape_interval: 1s\n  scrape_timeout: 900ms\nscrape_configs:\n\
+         \x20 - job_name: ironbgpd\n    static_configs:\n\
+         \x20     - targets: [\"{speaker}:{METRICS}\"]\n        labels: {{node: speaker}}\n\
+         \x20 - job_name: procmon\n    static_configs:\n\
+         \x20     - targets: [\"{speaker}:{PROCMON}\"]\n        labels: {{node: speaker}}\n"
+    )
+}
+
+async fn facts(a: &Args, repo: &Path) -> serde_json::Value {
+    let repo = repo.display().to_string();
+    let image = |name: String| async move {
+        first_line("docker", &["inspect", "-f", "{{.Id}}", &name]).await
+    };
+    json!({
+        "revision of the harness": first_line("git", &["-C", &repo, "describe", "--always", "--dirty", "--abbrev=40"]).await,
+        "ironbgpd image": format!("{} {}", a.speaker_image, image(a.speaker_image.clone()).await),
+        "kernel": first_line("uname", &["-sr"]).await,
+        "processors": first_line("nproc", &["--all"]).await,
+        "memory": first_line("grep", &["MemTotal", "/proc/meminfo"]).await,
+    })
+}
+
+/// Runs one soak and judges it.
+///
+/// # Errors
+///
+/// When it could not be set up. A run that began is judged, whatever
+/// happened to it.
+pub async fn soak(
+    a: &Args,
+    repo: &Path,
+    fault: Option<Fault>,
+) -> Result<(Judged, PathBuf), String> {
+    a.check()?;
+    let out = a
+        .out
+        .clone()
+        .unwrap_or_else(|| std::env::temp_dir().join("ironbgp-lab"));
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let name = format!("ironbgp-soak-{}-{}", now() as u64, std::process::id());
+    let lab_dir = repo.join("lab/soak");
+    let mut dir = RunDir::create(&out.join(&name), repo)?;
+    for d in ["state", "logs", "tables", "capture", "probes"] {
+        let path = dir.path(d);
+        std::fs::create_dir(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        // The router writes its tables as its own user.
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o777))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    let params = a.params();
+    let disk = plan::disk(&params);
+    let expected: u64 = disk.iter().map(|d| d.bytes).sum();
+    let plan = Plan {
+        schema: plan::SCHEMA.into(),
+        started: now(),
+        limits: a.limits(),
+        fault: fault.map(Fault::name),
+        disk,
+        disk_limit: 2 * expected + (64 << 20),
+        facts: facts(a, repo).await,
+        params,
+    };
+    let text =
+        |rel: &str| std::fs::read_to_string(lab_dir.join(rel)).map_err(|e| format!("{rel}: {e}"));
+    let list = text(rec::REVIEWED)?;
+    let reviewed = reviewed(&list)?;
+    dir.write(rec::REVIEWED, &list);
+    let config = speaker_config(&text("speaker/ironbgpd.toml")?, &plan.params)?;
+    dir.write("ironbgpd.toml", config);
+    let mut lab = Lab::new(
+        name.clone(),
+        lab_dir.join("topology.clab.yml"),
+        environment(a, &name, &dir.root, fault == Some(Fault::LogLoss)),
+    );
+    dir.write(
+        "prometheus.yml",
+        dashboard_targets(&lab.container("speaker")),
+    );
+    dir.write_json(rec::PLAN, &plan);
+    dir.write(
+        "report.md",
+        format!("{}\n## Result: not judged yet\n", judge::render_plan(&plan)),
+    );
+    if let Some(e) = dir.write_errors.first() {
+        return Err(e.clone());
+    }
+    free_space(&dir.root, plan.disk_limit).await?;
+    eprintln!("soak: run directory {}", dir.root.display());
+
+    let plan = Arc::new(plan);
+    let ended = deployed(&mut lab, &dir, &plan, fault, reviewed).await;
+    let destroyed = lab.destroy().await;
+    if let Err(e) = &ended {
+        // No end.json: the judge reports a run that did not get to its end.
+        eprintln!("soak: {e}");
+        dir.write("error.txt", e);
+    }
+    let root = dir.root.clone();
+    let (judged, root) = tokio::task::spawn_blocking(move || {
+        let j = judge::judge(&root);
+        (j, root)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let judged = judged?;
+    dir.write_json("report.json", &judged);
+    dir.write("report.md", judge::render(&plan, &judged));
+    if let Some(e) = dir.write_errors.first() {
+        return Err(e.clone());
+    }
+    destroyed?;
+    Ok((judged, root))
+}
+
+/// What the topology file reads. `stall` is the log-loss fault's.
+fn environment(a: &Args, name: &str, run: &Path, stall: bool) -> Vec<(String, String)> {
+    let run = run.display().to_string();
+    [
+        ("IRONBGP_LAB_NAME", name),
+        ("IRONBGP_LAB_SPEAKER_IMAGE", &a.speaker_image),
+        ("IRONBGP_SOAK_RUN", &run),
+        ("CLAB_LABDIR_BASE", &run),
+        (
+            "IRONBGP_LAB_RUST_LOG",
+            if stall { "ironbgpd=debug" } else { "info" },
+        ),
+        ("IRONBGP_SOAK_STALL_LOG", if stall { "1" } else { "" }),
+    ]
+    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+    .to_vec()
+}
+
+async fn free_space(dir: &Path, want: u64) -> Result<(), String> {
+    let o = run(
+        "df",
+        &["-B1", "--output=avail", &dir.display().to_string()],
+        Duration::from_secs(10),
+    )
+    .await?;
+    match o.stdout.lines().last().and_then(|l| l.trim().parse().ok()) {
+        Some(free) if want < free => Ok(()),
+        free => Err(format!(
+            "the run may take {want} bytes of disk; free: {free:?}"
+        )),
+    }
+}
+
+async fn signalled() -> String {
+    let term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate());
+    let Ok(mut term) = term else {
+        return std::future::pending().await;
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => "SIGINT".to_owned(),
+        _ = term.recv() => "SIGTERM".to_owned(),
+    }
+}
+
+/// Deploys the lab, runs the workload and stops everything in order, so that
+/// `end.json` is the last record written.
+#[allow(clippy::too_many_lines)]
+async fn deployed(
+    lab: &mut Lab,
+    dir: &RunDir,
+    plan: &Arc<Plan>,
+    fault: Option<Fault>,
+    reviewed: Vec<super::logs::Reviewed>,
+) -> Result<(), String> {
+    let (stop, stopped) = watch::channel(None);
+    let stop = Arc::new(stop);
+    let on_signal = {
+        let stop = stop.clone();
+        tokio::spawn(async move {
+            let s = signalled().await;
+            stop.send_replace(Some(s));
+        })
+    };
+    lab.deploy().await?;
+    let ip = lab.mgmt_ipv4("speaker").await?;
+    let router = Arc::new(Router {
+        container: lab.container("router"),
+    });
+    let (done, pause) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let shared = Arc::new(Shared::new(
+        plan.clone(),
+        fault,
+        dir.root.clone(),
+        ip.clone(),
+        router.clone(),
+        stopped,
+        pause.clone(),
+    )?);
+    let mut client = shared.client()?;
+    complete_replay(&mut client).await?;
+    let give_up = now() + 120.0;
+    while router.session().await.state != "Established" {
+        if now() > give_up {
+            return Err("the session was not established in 120 s".into());
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
+    let rate = plan.params.probe_rate.to_string();
+    let to = [HELD, HELD_CONTROL, TOGGLE, TOGGLE_CONTROL].map(|a| a.to_string());
+    let probe = "/lab/probe.py";
+    let mut sink = Helper::start(
+        "sink",
+        &lab.container("sink"),
+        "probe.py sink",
+        &["python3", probe, "sink"],
+        &dir.path(rec::RECV),
+    )?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let mut args = vec!["python3", probe, "send", "--rate", &rate];
+    args.extend(to.iter().map(String::as_str));
+    let mut source = Helper::start(
+        "source",
+        &lab.container("source"),
+        "probe.py send",
+        &args,
+        &dir.path(rec::SENT),
+    )?;
+    // Some probes first, so that the block is seen to take effect.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    shared.hold(true).await?;
+
+    let monitor = Arc::new(Monitor {
+        plan: plan.clone(),
+        dir: dir.root.clone(),
+        ip,
+        router,
+        containers: [
+            "speaker",
+            "procmon",
+            "heartbeat",
+            "router",
+            "capture",
+            "source",
+            "sink",
+        ]
+        .map(|n| lab.container(n))
+        .to_vec(),
+        reviewed,
+        stop,
+        done: done.clone(),
+        pause,
+    });
+    let samples = tokio::spawn(monitor.clone().samples());
+    let reads = tokio::spawn(monitor.clone().reads());
+    tokio::time::sleep(Duration::from_secs_f64(2.0 * plan.params.sample)).await;
+    let from = now();
+    let (cycles, why) = shared.run().await;
+    if let Some(why) = &why {
+        monitor.evidence(99, &format!("stopped: {why}")).await;
+    }
+    let until = now();
+    done.store(true, Ordering::Relaxed);
+    let mut problems = Vec::new();
+    for (what, task) in [("samples", samples), ("router reads", reads)] {
+        match task.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => problems.push(format!("{what}: {e}")),
+            Err(e) => problems.push(format!("{what}: {e}")),
+        }
+    }
+    on_signal.abort();
+    // The probes' last receipts, then the daemon, then the capture.
+    for h in [&mut source, &mut sink] {
+        if let Err(e) = h.stop().await {
+            problems.push(e);
+        }
+    }
+    if let Err(e) = stop_speaker(&lab.container("speaker"), &dir.root).await {
+        problems.push(e);
+    }
+    if let Err(e) = stop_capture(&lab.container("capture"), &dir.root).await {
+        problems.push(e);
+    }
+    let end = End {
+        from,
+        until,
+        cycles,
+        stopped: why.or_else(|| problems.first().cloned()),
+    };
+    let text = serde_json::to_vec(&end).map_err(|e| e.to_string())?;
+    std::fs::write(dir.path(rec::END), text).map_err(|e| format!("{}: {e}", rec::END))
+}
+
+/// SIGTERM, and up to 30 s for the entrypoint to record the exit.
+async fn stop_speaker(container: &str, dir: &Path) -> Result<(), String> {
+    // Already gone under `kill-daemon`: the judge sees the early exit.
+    let script = "kill -TERM $(cat /tmp/ironbgpd.pid) || true";
+    docker_exec(container, &["sh", "-c", script], Duration::from_secs(20)).await?;
+    for _ in 0..150 {
+        let ev = rec::read::<ProcessEvent>(dir, rec::PROCESS)?;
+        if ev.iter().any(|e| e.event == "exit") {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    Err("ironbgpd did not exit within 30 s of SIGTERM".into())
+}
+
+/// Stops tcpdump and waits for the drop counts it prints last.
+async fn stop_capture(container: &str, dir: &Path) -> Result<(), String> {
+    let script = "pkill -TERM tcpdump || true";
+    docker_exec(container, &["sh", "-c", script], Duration::from_secs(20)).await?;
+    for _ in 0..50 {
+        let text = std::fs::read_to_string(dir.join(rec::TCPDUMP)).unwrap_or_default();
+        if judge::tcpdump_drops(&text).is_some() {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    Err("tcpdump did not stop within 10 s".into())
+}
+
+/// Prints how a run ended.
+pub fn summary(j: &Judged, dir: &Path) {
+    println!(
+        "soak: {} ({})",
+        match (j.passed, j.incomplete) {
+            (_, true) => "INCOMPLETE",
+            (true, _) => "PASS",
+            _ => "FAIL",
+        },
+        dir.join("report.md").display()
+    );
+    for f in &j.findings {
+        if let Some(p) = &f.problem {
+            println!("  {} {}: {p}", f.verdict, f.what);
+        }
+    }
+}
+
+/// What is wrong with a control's outcome: it must fail its own verdict, and
+/// no other but those the fault really breaks too.
+///
+/// # Errors
+///
+/// When it does not.
+pub fn control(fault: Fault, j: &Judged) -> Result<(), String> {
+    let failed: Vec<&str> = j.failures.iter().filter_map(Failure::assertion).collect();
+    if !failed.contains(&fault.must_fail()) {
+        return Err(format!(
+            "{} did not fail; failed: {failed:?}",
+            fault.must_fail()
+        ));
+    }
+    let other: Vec<&&str> = failed
+        .iter()
+        .filter(|f| **f != fault.must_fail() && !fault.may_fail().contains(f))
+        .collect();
+    if other.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("failed besides: {other:?}"))
+    }
+}
+
+/// A run that must pass, then one per fault, each of which must fail its
+/// verdict. Returns whether all did.
+///
+/// # Errors
+///
+/// When a run could not be set up.
+pub async fn controls(a: &Args, repo: &Path, faults: &[Fault]) -> Result<bool, String> {
+    let (base, dir) = soak(a, repo, None).await?;
+    summary(&base, &dir);
+    let mut rows = vec![format!(
+        "baseline: {} ({})",
+        if base.passed {
+            "passed"
+        } else {
+            "WRONG: did not pass"
+        },
+        dir.display()
+    )];
+    let mut ok = base.passed;
+    for f in faults {
+        let (j, dir) = soak(a, repo, Some(*f)).await?;
+        summary(&j, &dir);
+        let outcome = control(*f, &j);
+        ok &= outcome.is_ok();
+        rows.push(format!(
+            "{}: {} ({})",
+            f.name(),
+            outcome.map_or_else(
+                |e| format!("WRONG: {e}"),
+                |()| format!("failed {} as it must", f.must_fail())
+            ),
+            dir.display()
+        ));
+    }
+    println!("\nControls:");
+    for r in &rows {
+        println!("  {r}");
+    }
+    Ok(ok)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(clap::Parser)]
+    struct Cli {
+        #[command(flatten)]
+        a: Args,
+    }
+
+    fn args(more: &[&str]) -> Args {
+        let mut all = vec!["x", "--speaker-image", "i"];
+        all.extend(more);
+        <Cli as clap::Parser>::parse_from(all).a
+    }
+
+    #[test]
+    fn the_defaults_can_run_by_the_agreed_limits() {
+        let a = args(&[]);
+        a.check().unwrap();
+        assert_eq!(a.limits(), Limits::agreed(&a.params()));
+        assert_ne!(args(&["--rest-p99-ms", "200"]).limits(), a.limits());
+    }
+
+    #[test]
+    fn a_workload_that_could_not_be_judged_is_refused() {
+        for bad in [
+            ["--rate", "0"],
+            ["--routes", "5000000"],
+            ["--pool", "100"],
+            ["--quiet", "15"],
+            ["--toggle", "2"],
+            ["--steady", "10"],
+            ["--router", "xrd"],
+        ] {
+            assert!(args(&bad).check().is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_route_limit_fits_the_whole_list() {
+        let p = args(&["--routes", "100", "--pool", "500"]).params();
+        let c = speaker_config("a = @MAX_ROUTES_V4@\n", &p).unwrap();
+        assert_eq!(c, "a = 602\n");
+        assert!(speaker_config("a = 1\n", &p).is_err());
+    }
+}

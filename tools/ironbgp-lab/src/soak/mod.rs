@@ -13,6 +13,7 @@
 //! judgement (`crate::live`) and the fail-closed verdict (`crate::verdict`).
 #![allow(clippy::doc_markdown, clippy::many_single_char_names)]
 
+pub mod fault;
 pub mod growth;
 pub mod judge;
 #[cfg(test)]
@@ -25,7 +26,11 @@ mod judge_tests;
 pub mod latency;
 pub mod logs;
 pub mod model;
+pub mod monitor;
 pub mod mrt;
 pub mod plan;
 pub mod records;
+pub mod router;
+pub mod run;
 pub mod wire;
+pub mod workload;
