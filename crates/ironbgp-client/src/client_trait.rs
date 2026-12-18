@@ -114,7 +114,6 @@ use crate::{
         ListStoredPoliciesRequest, PolicyAction, PolicyDirection as ProtoPolicyDirection,
         RemovePeerRequest, SetExportDefaultRequest, SetImportDefaultRequest, SoftResetRequest,
         StartPeerRequest, ValidateRoaRequest, WatchPeersRequest, WatchRoutesRequest,
-        WithdrawOriginatedRouteRequest, WithdrawOriginatedRoutesRequest,
     },
     types::{
         AddPeerParams, AdvertisedNextHop, DaemonInstanceId, ExpectedScope, ExportReadback,
@@ -728,28 +727,14 @@ impl DaemonClient for IronbgpClient {
     }
 
     async fn withdraw_originated_route(&mut self, prefix: &str) -> Result<(), ClientError> {
-        self.origination
-            .withdraw_originated_route(WithdrawOriginatedRouteRequest {
-                prefix: prefix.into(),
-                expect_daemon_instance_id: None,
-            })
-            .await?;
-        Ok(())
+        IronbgpClient::withdraw_originated_route(self, prefix).await
     }
 
     async fn withdraw_originated_routes(
         &mut self,
         prefixes: Vec<String>,
     ) -> Result<u32, ClientError> {
-        let resp = self
-            .origination
-            .withdraw_originated_routes(WithdrawOriginatedRoutesRequest {
-                prefixes,
-                expect_daemon_instance_id: None,
-            })
-            .await?
-            .into_inner();
-        Ok(resp.count)
+        IronbgpClient::withdraw_originated_routes(self, prefixes).await
     }
 
     async fn list_originated_routes(&mut self) -> Result<Vec<Route>, ClientError> {
