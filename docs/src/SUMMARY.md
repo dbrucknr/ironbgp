@@ -94,6 +94,7 @@
   - [ironbgpd](gen/rfc/ironbgpd.md)
   - [RFC audit log](gen/rfc/audit.md)
 - [Performance and comparisons](performance/index.md)
+  - [How we test ironbgp under load](performance/load-tests.md)
   - [Inbound: a real internet table](performance/inbound.md)
   - [Synthetic stress test and allocator](performance/stress.md)
   - [Capacity data](gen/capacity.md)

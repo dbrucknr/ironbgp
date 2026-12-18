@@ -15,11 +15,14 @@
 //! - **Whole lines.** A line is queued in one step and written by one thread,
 //!   so lines never interleave. A line a failed write cut short is ended
 //!   before the next one starts.
+//! - **A panic on the writing thread** costs the lines it was writing: they are
+//!   counted and reported as lost, and the thread carries on (ADR-098).
 //! - **The end of the process.** [`LogQueue::flush`] waits for what has been
 //!   logged to be written, up to a deadline.
 
 use std::cell::{Cell, RefCell};
 use std::io::{ErrorKind, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -46,6 +49,10 @@ const STALLED: Duration = Duration::from_secs(1);
 /// shared with a process that made it non-blocking) before trying it again.
 const WOULD_BLOCK_RETRY: Duration = Duration::from_millis(10);
 
+/// How long the writing thread pauses after a panic, so that one that repeats
+/// on every batch cannot keep a CPU busy. The queue rides the pause out.
+const AFTER_PANIC: Duration = Duration::from_millis(500);
+
 /// How much of a queue of `limit` bytes a line of `level` may fill: all of it
 /// for ERROR, three quarters for WARN, half for the rest.
 fn room_for(level: Level, limit: usize) -> usize {
@@ -61,7 +68,8 @@ fn room_for(level: Level, limit: usize) -> usize {
 pub(crate) struct Lost {
     /// Dropped because the queue was full.
     pub(crate) queue_full: u64,
-    /// In a write that failed (a closed pipe, a full disk).
+    /// In a write that failed (a closed pipe, a full disk), or that the
+    /// writing thread panicked in.
     pub(crate) write_failed: u64,
 }
 
@@ -94,6 +102,8 @@ struct Queue {
     /// Moves whenever the output takes anything.
     progress: u64,
     lost: Lost,
+    /// The last batch was not all written.
+    failing: bool,
 }
 
 pub(crate) struct LogQueue {
@@ -130,6 +140,34 @@ pub(crate) fn with_back_pressure(log: impl FnOnce()) {
     log();
 }
 
+thread_local! {
+    /// This thread is in the queue's code; see [`in_use_here`].
+    static IN_USE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Sets [`IN_USE`] for as long as it lives.
+struct InUse(bool);
+
+impl InUse {
+    fn enter() -> Self {
+        Self(IN_USE.replace(true))
+    }
+}
+
+impl Drop for InUse {
+    fn drop(&mut self) {
+        IN_USE.set(self.0);
+    }
+}
+
+/// Whether this thread holds the queue's lock, or is the one that empties the
+/// queue. Asked by the panic hook, which runs before anything is unwound: such
+/// a thread would wait for itself, or leave its report to a writer that may
+/// not write again.
+pub(crate) fn in_use_here() -> bool {
+    IN_USE.get()
+}
+
 impl LogQueue {
     pub(crate) fn new(limit: usize) -> Self {
         Self {
@@ -146,34 +184,18 @@ impl LogQueue {
     }
 
     /// Nothing that runs under this lock can leave the queue half changed.
-    fn lock(&self) -> MutexGuard<'_, Queue> {
-        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    /// Keep the first value for as long as the second.
+    fn lock(&self) -> (InUse, MutexGuard<'_, Queue>) {
+        let in_use = InUse::enter();
+        let queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        (in_use, queue)
     }
 
-    /// Queues `line`, or drops and counts it. Never waits for the output,
-    /// unless this thread is in [`with_back_pressure`].
-    fn push(&self, level: Level, line: &[u8]) {
-        let fits = |q: &Queue| {
-            q.lines.is_empty() || q.lines.len() + line.len() <= room_for(level, self.limit)
-        };
-        let mut q = self.lock();
-        while BACK_PRESSURE.get() && !fits(&q) {
-            let seen = q.progress;
-            let (after, waited) = self
-                .moved
-                .wait_timeout_while(q, STALLED, |q| q.progress == seen)
-                .unwrap_or_else(PoisonError::into_inner);
-            q = after;
-            if waited.timed_out() {
-                BACK_PRESSURE.set(false);
-            }
-        }
-        if !fits(&q) {
-            let lines = count_lines(line);
-            q.dropped += lines;
-            q.lost.queue_full += lines;
-            return;
-        }
+    fn fits(&self, q: &Queue, level: Level, line: &[u8]) -> bool {
+        q.lines.is_empty() || q.lines.len() + line.len() <= room_for(level, self.limit)
+    }
+
+    fn append(&self, mut q: MutexGuard<'_, Queue>, line: &[u8]) {
         let was_empty = q.lines.is_empty();
         q.lines.extend_from_slice(line);
         q.queued += line.len() as u64;
@@ -184,15 +206,51 @@ impl LogQueue {
         }
     }
 
+    /// Queues `line`, an ERROR, or returns false: there is no room, or the
+    /// last write failed. Never waits for the output.
+    pub(crate) fn offer(&self, line: &[u8]) -> bool {
+        let (_in_use, q) = self.lock();
+        let taken = !q.failing && self.fits(&q, Level::ERROR, line);
+        if taken {
+            self.append(q, line);
+        }
+        taken
+    }
+
+    /// Queues `line`, or drops and counts it. Never waits for the output,
+    /// unless this thread is in [`with_back_pressure`].
+    fn push(&self, level: Level, line: &[u8]) {
+        let (_in_use, mut q) = self.lock();
+        while BACK_PRESSURE.get() && !self.fits(&q, level, line) {
+            let seen = q.progress;
+            let (after, waited) = self
+                .moved
+                .wait_timeout_while(q, STALLED, |q| q.progress == seen)
+                .unwrap_or_else(PoisonError::into_inner);
+            q = after;
+            if waited.timed_out() {
+                BACK_PRESSURE.set(false);
+            }
+        }
+        if !self.fits(&q, level, line) {
+            let lines = count_lines(line);
+            q.dropped += lines;
+            q.lost.queue_full += lines;
+            return;
+        }
+        self.append(q, line);
+    }
+
     /// Waits for lines and moves them into `batch`. Returns how many were
     /// dropped after the first of them was queued.
     fn take(&self, batch: &mut Vec<u8>) -> u64 {
         batch.clear();
         // One line longer than the limit must not keep its memory for good.
         batch.shrink_to(self.limit);
+        let (_in_use, q) = self.lock();
         let mut q = self
             .arrived
-            .wait_while(self.lock(), |q| q.lines.is_empty())
+            .wait_while(q, |q| q.lines.is_empty())
             .unwrap_or_else(PoisonError::into_inner);
         std::mem::swap(&mut q.lines, batch);
         q.progress += 1;
@@ -202,15 +260,26 @@ impl LogQueue {
 
     /// The output took something.
     fn progressed(&self) {
-        self.lock().progress += 1;
+        self.lock().1.progress += 1;
         self.moved.notify_all();
     }
 
     /// `bytes` of lines are dealt with, `write_failed` lines of them lost.
     fn finished(&self, bytes: usize, write_failed: u64) {
-        let mut q = self.lock();
+        let (_in_use, mut q) = self.lock();
         q.done += bytes as u64;
         q.lost.write_failed += write_failed;
+        q.failing = write_failed > 0;
+        self.moved.notify_all();
+    }
+
+    /// The writing thread panicked with `write_failed` lines not written:
+    /// everything it had taken is dealt with.
+    fn abandoned(&self, write_failed: u64) {
+        let (_in_use, mut q) = self.lock();
+        q.done = q.queued - q.lines.len() as u64;
+        q.lost.write_failed += write_failed;
+        q.failing = true;
         self.moved.notify_all();
     }
 
@@ -218,7 +287,7 @@ impl LogQueue {
     /// lost to a failed write, and whatever was dropped among them reported.
     /// False if that took longer than `within`.
     pub(crate) fn flush(&self, within: Duration) -> bool {
-        let q = self.lock();
+        let (_in_use, q) = self.lock();
         let last = q.queued;
         let (_q, waited) = self
             .moved
@@ -228,7 +297,7 @@ impl LogQueue {
     }
 
     pub(crate) fn usage(&self) -> Usage {
-        let q = self.lock();
+        let (_in_use, q) = self.lock();
         Usage {
             waiting: q.queued - q.done,
             lost: q.lost,
@@ -238,36 +307,89 @@ impl LogQueue {
     /// Writes the queue to `out` for as long as the process runs. `report`
     /// gives the line that says what was lost; it is written where the lines
     /// are missing, or as soon after as the output takes it.
+    ///
+    /// A panic ends only the batch it happened in. Without this, the first one
+    /// would be the end of the log: nothing else empties the queue.
     pub(crate) fn write_to(&self, out: impl Write, report: impl Fn(Lost) -> Vec<u8>) -> ! {
-        let mut out = Output { out, torn: false };
-        let mut batch = Vec::with_capacity(self.limit);
-        let mut unreported = Lost::default();
+        let _in_use = InUse::enter();
+        let mut writing = Writing {
+            out: Output { out, torn: false },
+            batch: Vec::with_capacity(self.limit),
+            written: 0,
+            dropped: 0,
+            failed: 0,
+            unreported: Lost::default(),
+        };
         loop {
-            let dropped = self.take(&mut batch);
-            // Lost to a write that failed, before these lines.
-            out.report(&mut unreported, &report);
-            let write_failed = out.write(&batch, || self.progressed());
-            unreported.add(Lost {
-                queue_full: dropped,
-                write_failed,
-            });
-            out.report(&mut unreported, &report);
-            self.finished(batch.len(), write_failed);
+            let batch = AssertUnwindSafe(|| self.write_batch(&mut writing, &report));
+            if catch_unwind(batch).is_err() {
+                self.abandoned(writing.give_up());
+                std::thread::sleep(AFTER_PANIC);
+            }
         }
+    }
+
+    fn write_batch<W: Write>(&self, w: &mut Writing<W>, report: impl Fn(Lost) -> Vec<u8>) {
+        w.written = 0;
+        w.dropped = self.take(&mut w.batch);
+        // Lost to a write that failed, before these lines.
+        w.out.report(&mut w.unreported, &report);
+        let written = &mut w.written;
+        let write_failed = w.out.write(&w.batch, |n| {
+            *written += n;
+            self.progressed();
+        });
+        // All of it is accounted for, should the report panic.
+        w.written = w.batch.len();
+        w.failed = write_failed;
+        w.unreported.add(Lost {
+            queue_full: std::mem::take(&mut w.dropped),
+            write_failed,
+        });
+        w.out.report(&mut w.unreported, &report);
+        self.finished(w.batch.len(), std::mem::take(&mut w.failed));
+    }
+}
+
+/// What the writing thread is doing, kept apart from its stack so that a panic
+/// does not lose it.
+struct Writing<W> {
+    out: Output<W>,
+    batch: Vec<u8>,
+    /// Bytes of `batch` the output took, or whose loss is in `unreported`.
+    written: usize,
+    /// Lines dropped after `batch`, not yet in `unreported`.
+    dropped: u64,
+    /// Lines of `batch` in `unreported`, not yet in the metric.
+    failed: u64,
+    unreported: Lost,
+}
+
+impl<W> Writing<W> {
+    /// Counts what a panic left unwritten, to be reported with the next batch.
+    /// Returns how many lines of the batch are to be added to the metric.
+    fn give_up(&mut self) -> u64 {
+        let write_failed = count_lines(&self.batch[self.written..]);
+        self.unreported.add(Lost {
+            queue_full: std::mem::take(&mut self.dropped),
+            write_failed,
+        });
+        write_failed + std::mem::take(&mut self.failed)
     }
 }
 
 struct Output<W> {
     out: W,
-    /// The last line written was cut short by an error.
+    /// The last line written was cut short, by an error or a panic.
     torn: bool,
 }
 
 impl<W: Write> Output<W> {
-    /// Writes `lines`, calling `progressed` as the output takes them. Returns
+    /// Writes `lines`, calling `progressed` with each number of bytes the
+    /// output takes. Returns
     /// how many lines were not written whole: an error gives up on the rest,
     /// so an output that is gone costs one failed write each time.
-    fn write(&mut self, lines: &[u8], progressed: impl Fn()) -> u64 {
+    fn write(&mut self, lines: &[u8], mut progressed: impl FnMut(usize)) -> u64 {
         if self.torn && self.write_some(b"\n").is_err() {
             return count_lines(lines);
         }
@@ -276,11 +398,11 @@ impl<W: Write> Output<W> {
         while written < lines.len() {
             let chunk = &lines[written..lines.len().min(written + CHUNK)];
             let Ok(n) = self.write_some(chunk) else {
-                self.torn = written > 0 && lines[written - 1] != b'\n';
                 return count_lines(&lines[written..]);
             };
             written += n;
-            progressed();
+            self.torn = lines[written - 1] != b'\n';
+            progressed(n);
         }
         0
     }
@@ -302,7 +424,7 @@ impl<W: Write> Output<W> {
     /// Writes the report of `unreported`, if there is anything to report, and
     /// clears it once it is written.
     fn report(&mut self, unreported: &mut Lost, report: impl Fn(Lost) -> Vec<u8>) {
-        if *unreported != Lost::default() && self.write(&report(*unreported), || {}) == 0 {
+        if *unreported != Lost::default() && self.write(&report(*unreported), |_| {}) == 0 {
             *unreported = Lost::default();
         }
     }
@@ -313,22 +435,29 @@ fn count_lines(text: &[u8]) -> u64 {
 }
 
 thread_local! {
-    /// On the writing thread, while it formats its report: where the line goes
-    /// instead of the queue.
+    /// While [`formatted`] runs: where its line goes instead of the queue.
     static OWN_LINE: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
 }
 
-/// The line that says what was lost, formatted as every other line is. Empty
-/// if the filter does not let a WARN from this target through.
-pub(crate) fn report_line(lost: Lost) -> Vec<u8> {
+/// The line `log` logs, formatted as every other line is, instead of queueing
+/// it. Empty if the filter does not let it through.
+pub(crate) fn formatted(log: impl FnOnce()) -> Vec<u8> {
     OWN_LINE.set(Some(Vec::new()));
-    tracing::warn!(
-        target: "ironbgpd::log",
-        queue_full = lost.queue_full,
-        write_failed = lost.write_failed,
-        "log lines were lost: standard output was not read fast enough, or could not be written"
-    );
+    log();
     OWN_LINE.take().unwrap_or_default()
+}
+
+/// The line that says what was lost. Empty if the filter does not let a WARN
+/// from this target through.
+pub(crate) fn report_line(lost: Lost) -> Vec<u8> {
+    formatted(|| {
+        tracing::warn!(
+            target: "ironbgpd::log",
+            queue_full = lost.queue_full,
+            write_failed = lost.write_failed,
+            "log lines were lost: standard output was not read fast enough, or could not be written"
+        );
+    })
 }
 
 /// The `fmt` layer's way to the queue.
@@ -376,6 +505,15 @@ impl MakeWriter<'_> for ToQueue {
             queue: self.0,
             level: *meta.level(),
         }
+    }
+}
+
+#[cfg(test)]
+impl LogQueue {
+    /// Panics with the lock held, for the panic hook's tests.
+    pub(crate) fn panic_with_the_lock_held(&self) -> ! {
+        let (_in_use, _q) = self.lock();
+        panic!("injected with the queue locked")
     }
 }
 

@@ -137,6 +137,7 @@ to learn first, with the function that sets each:
 | `ironbgpd_watch_routes_pending_prefixes` | `fn add_watch_routes_pending` | prefixes changed and not yet sent to `WatchRoutes` clients, over all of them: how far behind slow watchers are |
 | `ironbgpd_watch_lagged_total{stream}` | `fn on_watch_lagged` | `WatchPeers` streams ended with `DATA_LOSS` for falling more than 1,024 events behind |
 | `ironbgpd_log_lines_dropped_total{reason}`, `ironbgpd_log_queue_bytes` | `fn set_log_queue` | log lines lost, and bytes of them waiting, because standard output is not being read or cannot be written |
+| `ironbgpd_panics_total` | `fn set_panics` | panics since the start, each one a defect and a line `ironbgpd panicked` in the log |
 | `ironbgpd_sessions_held`, `ironbgpd_replay_incomplete` | `fn set_sessions_held`, `fn set_replay_incomplete` | the replay hold is on; `CompleteReplay` has not come yet. Both exist only when `replay_timeout` is set |
 | `ironbgp_session_close_drain_expired_total` | the session crate | a stop wrote its NOTIFICATION but could not confirm the peer read it (chapter 7) |
 
