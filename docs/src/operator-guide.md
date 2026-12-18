@@ -1028,6 +1028,7 @@ Standard output; under systemd, the journal. Search for these:
 | `originated routes changed originated_ipv4=… total_ipv4=…` | the origination summary, at most every 10 s |
 | `replay timeout passed without CompleteReplay …` | the controller did not replay in time |
 | `log lines were lost … queue_full=… write_failed=…` | the log has a gap: standard output was not read fast enough, or could not be written. Routing is not affected. `ironbgpd_log_lines_dropped_total` counts the same lines ([When the log is not read](deploy/logging.md#when-the-log-is-not-read)) |
+| `ironbgpd panicked panic_message=… location=…` | a defect in the daemon. Keep the whole line and report it; `ironbgpd_panics_total` counts them. Running out of memory, a stack overflow and SIGKILL leave no such line ([Panics](deploy/logging.md#panics)) |
 
 Field names and recipes: [Logging](deploy/logging.md).
 

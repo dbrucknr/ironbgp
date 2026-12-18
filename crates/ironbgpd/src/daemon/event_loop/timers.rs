@@ -151,6 +151,7 @@ pub(super) async fn on_room(state: &Arc<RwLock<DaemonState>>, peer: IpAddr, gene
 /// limit on originated routes.
 pub(in crate::daemon) async fn on_heartbeat(state: &Arc<RwLock<DaemonState>>) {
     crate::log_output::publish_metrics();
+    crate::panic_hook::publish_metrics();
     let (summary, limit, work) = {
         let s = state.read().await;
         crate::daemon::replay::publish_replay_wait(&s);

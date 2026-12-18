@@ -134,6 +134,9 @@
 //                                                                      reason: queue_full (nobody read it, or not fast
 //                                                                      enough) | write_failed (closed pipe, full disk).
 //                                                                      Refreshed each heartbeat, from 0
+//     ironbgpd_panics_total                                      — panics in the daemon since it started, whether or not they
+//                                                                      ended a task, and whether or not each was logged
+//                                                                      (ADR-098). Refreshed each heartbeat, from 0
 //     ironbgpd_sidecar_write_failures_total                      — AddPeer/RemovePeer changes that were not saved
 //     ironbgpd_single_change_waited_past_one_hold_total{kind}    — single changes that waited for the originated-route
 //                                                                      store's journal through more than one hold of a batch,
@@ -394,6 +397,11 @@ pub fn set_log_queue(usage: crate::log_queue::Usage) {
     ] {
         metrics::counter!("ironbgpd_log_lines_dropped_total", "reason" => reason).absolute(lines);
     }
+}
+
+/// Panics since the daemon started (ADR-098).
+pub fn set_panics(count: u64) {
+    metrics::counter!("ironbgpd_panics_total").absolute(count);
 }
 
 /// A dynamic-peer change is in effect but could not be saved.

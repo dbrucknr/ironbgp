@@ -18,6 +18,7 @@ mod originated_store;
 mod otc_drops;
 mod outbound;
 mod owner_only_file;
+mod panic_hook;
 mod persistence;
 mod planned_restart;
 mod preflight;
@@ -73,7 +74,7 @@ async fn main() {
 
     // From here the process ends through `log_output::exit` or `refuse`, or
     // by unwinding, each of which writes out what has been logged (ADR-094).
-    let _flush = log_output::init_queued(log_filter());
+    let _flush = start_log();
 
     #[cfg(feature = "dhat-heap")]
     write_heap_profile_on_signal();
@@ -117,6 +118,13 @@ async fn main() {
     // Returns if startup fails, something required is lost, or it is asked to
     // stop.
     log_output::exit(exit_status(daemon::run(cfg, management, stop).await));
+}
+
+/// Starts the daemon's log. The panic hook comes first, so that a log that
+/// cannot be started is reported like any other panic.
+fn start_log() -> log_output::FlushOnDrop {
+    panic_hook::install();
+    log_output::init_queued(log_filter())
 }
 
 /// The process's exit status for how the daemon ended, logging a failure at

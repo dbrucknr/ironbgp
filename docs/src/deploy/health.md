@@ -121,6 +121,7 @@ The ones to graph first:
 | `ironbgpd_sidecar_write_failures_total` | — | API changes in effect but not saved |
 | `ironbgpd_log_lines_dropped_total` | `reason` | log lines lost: `queue_full` (standard output not read, or too slowly), `write_failed` (closed pipe, full disk). The log has a gap; routing is not affected ([When the log is not read](logging.md#when-the-log-is-not-read)) |
 | `ironbgpd_log_queue_bytes` | — | log lines waiting to be written: near 0 unless standard output is not being read |
+| `ironbgpd_panics_total` | — | panics since the start, each a defect: alert on any. One that ends the process may be gone before it is scraped ([Panics](logging.md#panics)) |
 | `ironbgpd_bgp_ipv6_next_hop_missing` | `peer` | 1 while a session that negotiated IPv6 unicast has no IPv6 next hop of ours to be sent (no global session address and no `local_ipv6`, ADR-076): IPv6 routes that need one are not sent to it |
 | `ironbgpd_rpki_answer_records`, `ironbgpd_rpki_answer_records_limit` | — | the most records one RTR answer has carried since start, and the most it may (`max_answer_records`); past it an answer is refused |
 | `ironbgpd_task_failures_total` | `task` | long-lived tasks lost |

@@ -28,6 +28,8 @@ struct PipeState {
     /// Bytes still taken before every write fails.
     space: Option<usize>,
     writes: usize,
+    /// The write that starts with this panics, once.
+    panics_on: Option<&'static str>,
     text: Vec<u8>,
 }
 
@@ -84,6 +86,13 @@ impl Write for Pipe {
             p = changed.wait(p).unwrap();
         }
         p.blocked = false;
+        if p.panics_on
+            .is_some_and(|text| bytes.starts_with(text.as_bytes()))
+        {
+            p.panics_on = None;
+            drop(p);
+            panic!("injected in the log writer");
+        }
         if !p.errors.is_empty() {
             return Err(p.errors.remove(0).into());
         }
@@ -482,7 +491,7 @@ fn back_pressure_ends_when_the_waiting_lines_are_taken() {
         assert_eq!(batch, b"waiting..\n");
         assert!(logged.join().unwrap(), "the reader was given up on");
     });
-    assert_eq!(queue.lock().lines, b"next\n");
+    assert_eq!(queue.lock().1.lines, b"next\n");
     assert_eq!(queue.usage().lost, lost(0, 0));
 }
 
@@ -522,4 +531,76 @@ fn back_pressure_outlasts_a_slow_reader_of_a_real_pipe() {
         }
         assert_eq!(queue.usage().lost, lost(0, 0), "after {taken} bytes");
     });
+}
+
+/// A panic on the writing thread costs what it had not written of its batch,
+/// counted and reported like any loss, and not the log: later lines come out,
+/// a line cut short is ended first, and nothing counts as still waiting. Until
+/// a batch has been written again the queue takes no panic report (ADR-098).
+#[test]
+fn a_panic_of_the_writing_thread_costs_one_batch() {
+    let pipe = Pipe::closed();
+    let queue = queue(LIMIT, &pipe);
+    log(&queue, Level::INFO, "before");
+    pipe.wait_until_blocked();
+    // One batch. The output takes 15 bytes of it, then panics.
+    log(&queue, Level::INFO, "whole line");
+    log(&queue, Level::INFO, "torn line");
+    log(&queue, Level::INFO, "not begun");
+    pipe.set(|p| {
+        p.closed = false;
+        p.at_most = 15;
+        p.panics_on = Some(" line\nnot begun");
+    });
+    assert!(queue.flush(SOON));
+    let after = Usage {
+        waiting: 0,
+        lost: lost(0, 2),
+    };
+    assert_eq!(queue.usage(), after);
+    assert!(!queue.offer(b"a report\n"));
+
+    log(&queue, Level::INFO, "after");
+    assert!(queue.flush(SOON));
+    assert_eq!(
+        pipe.lines(),
+        ["before", "whole line", "torn", "lost 0 2", "after"]
+    );
+    assert_eq!(queue.usage(), after);
+    assert!(queue.offer(b"a report\n"));
+    assert!(queue.flush(SOON));
+    assert_eq!(pipe.lines().last().unwrap(), "a report");
+}
+
+/// `offer` takes a line as an ERROR is taken, up to all of the queue, and
+/// refuses the next without counting it as lost or waiting.
+#[test]
+fn an_offered_line_is_taken_whole_or_refused() {
+    let pipe = Pipe::closed();
+    let queue = queue(20, &pipe);
+    log(&queue, Level::INFO, "writing..");
+    pipe.wait_until_blocked();
+    assert!(queue.offer(b"123456789\n"));
+    assert!(queue.offer(b"123456789\n"));
+    assert!(!queue.offer(b"\n"));
+    assert_eq!(
+        queue.usage(),
+        Usage {
+            waiting: 30,
+            lost: lost(0, 0)
+        }
+    );
+}
+
+/// The mark the panic hook goes by lasts as long as the lock, no longer.
+#[test]
+fn a_thread_is_marked_while_it_holds_the_lock() {
+    let queue = LogQueue::new(LIMIT);
+    assert!(!in_use_here());
+    let held = queue.lock();
+    assert!(in_use_here());
+    drop(held);
+    assert!(!in_use_here());
+    log(&queue, Level::INFO, "a line");
+    assert!(!in_use_here());
 }
