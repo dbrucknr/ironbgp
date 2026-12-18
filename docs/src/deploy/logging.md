@@ -9,8 +9,10 @@ carry, how to choose what is logged, and what that costs. The decisions are
 [ADR-078](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-078--with-rust_log-unset-the-daemon-logs-warn-and-above)
 ,
 [ADR-079](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-079--logging-conventions-session-lines-on-by-default-nothing-per-route-or-per-message-above-debug)
+,
+[ADR-080](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-080--per-route-lines-at-debug-a-timed-summary-at-info-syslog-through-the-journal)
 and
-[ADR-080](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-080--per-route-lines-at-debug-a-timed-summary-at-info-syslog-through-the-journal).
+[ADR-094](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-094--log-lines-go-through-a-bounded-queue-to-a-thread-of-their-own-at-the-bound-they-are-dropped-counted-and-reported).
 
 ## What is logged by default
 
@@ -156,6 +158,37 @@ with a line saying how many. If you send them to the journal, lift the limit
 for the daemon's unit with `LogRateLimitIntervalSec=0` (systemd.exec(5)), and
 size the journal for them; or send standard output to a file
 (`StandardOutput=append:/var/log/ironbgpd.log`) and rotate it.
+
+## When the log is not read
+
+The daemon never waits for whoever reads its log (the journal, a container
+runtime, a disk) to keep a session up or answer a change. Lines wait in a
+queue in memory, at most 4 MiB, until they are written. If the reader stops or
+falls behind for long enough to fill it, **new lines are dropped**. INFO and
+DEBUG lines are dropped first, at half the queue; WARN at three quarters; ERROR
+only when it is full.
+
+| Sign | Meaning |
+|---|---|
+| `ironbgpd_log_queue_bytes` stays above 0 | Nobody is reading the log, or not fast enough |
+| `ironbgpd_log_lines_dropped_total{reason="queue_full"}` rises | Lines are being dropped for that reason |
+| `ironbgpd_log_lines_dropped_total{reason="write_failed"}` rises | Standard output cannot be written: the pipe is closed, or the disk behind the file is full |
+| Log: `log lines were lost` with `queue_full` and `write_failed`, at WARN on the target `ironbgpd::log` | The log has a gap here of that many lines. Written once the log can be written again |
+
+Both metrics are refreshed each second. Dropped lines mean the log is
+incomplete, **not** that routing was affected: look at the metrics and the API
+for what happened meanwhile. Then repair the reader: `systemctl status
+systemd-journald`, the container runtime's log driver, or the disk. If it is
+healthy, the daemon logs more than it can take: lower `RUST_LOG`.
+
+Per-route lines of a batch wait for a reader that is slow but reading, and the
+batch call waits with them. If the reader takes nothing for a second, the rest
+of that batch's lines can be dropped.
+
+When the daemon stops, or fails to start, it waits up to 2 s for its last lines
+to be read. If the reader is stuck they are lost, and a stop takes those 2 s on
+top of `shutdown_deadline`. A process that is killed (SIGKILL, the kernel's OOM
+killer) or aborts loses the lines it had not written yet.
 
 ## Field names
 

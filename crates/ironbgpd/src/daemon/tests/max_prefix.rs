@@ -1206,3 +1206,47 @@ async fn start_peer_is_ordered_after_a_coalesced_max_prefix_stop() {
 async fn start_peer_is_ordered_after_rejecting_a_held_down_session() {
     start_peer_in_the_stop_gap(HoldDownStop::CoalescedHeldEstablished).await;
 }
+
+/// ADR-080, issue #623: a held-down peer's rejected session is logged with the
+/// state lock released, as a batch's first event and as a coalesced one.
+#[tokio::test(flavor = "current_thread")]
+async fn a_rejected_held_down_session_is_logged_with_the_lock_released() {
+    let peer = IpAddr::V4(PEER_IP);
+    let (state, stop_senders, mut stop_rx) = make_state_for_loop(peer, PEER_AS, 1, 0);
+    state.write().await.max_prefix_latched.insert(peer);
+    let (states, _guard) = crate::log_capture::capture_lock_state(&state);
+    let established = || SessionEvent::Established(peer_established_info(PEER_AS));
+    // Ignored, with the rejected session coalesced behind it.
+    let ignored = SessionEvent::RouteUpdate(announce(&["10.0.0.0/8"]));
+    for (first, queued, message) in [
+        (
+            established(),
+            None,
+            "held down after max-prefix — rejecting session",
+        ),
+        (
+            ignored,
+            Some(established()),
+            "held down after max-prefix — rejecting session (coalesced)",
+        ),
+    ] {
+        let (event_tx, mut event_rx) = mpsc::channel(4);
+        if let Some(queued) = queued {
+            event_tx.send((peer, queued)).await.unwrap();
+        }
+        crate::daemon::event_loop::batch::on_session_events(
+            peer,
+            first,
+            &mut event_rx,
+            &state,
+            &stop_senders,
+            crate::daemon::event_loop::batch::MAX_BATCH_HOLD,
+        )
+        .await;
+        states.assert_released(message);
+        assert!(matches!(
+            stop_rx.try_recv(),
+            Ok(SessionCommand::Notification(_))
+        ));
+    }
+}
