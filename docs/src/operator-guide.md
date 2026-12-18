@@ -949,6 +949,7 @@ Standard output; under systemd, the journal. Search for these:
 | Line | Means |
 |---|---|
 | `session established peer=… hold_time=…` | the session came up |
+| `connection to the peer failed … cause=… next_attempt=…` | a connection failed before the session was up, why, and when the next attempt is due; repeats are limited. See [what to check for each cause](deploy/troubleshooting.md#a-session-wont-establish) |
 | `session down peer=… reason=…` | it ended; `reason` is `notification`, `notification_sent`, `unclean`, `send_hold_timer_expired` or `operator_stop` |
 | `NOTIFICATION sent` / `NOTIFICATION received` with `notification=Code/Subcode` | why, by name |
 | `originated routes changed originated_ipv4=… total_ipv4=…` | the origination summary, at most every 10 s |

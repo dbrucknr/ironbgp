@@ -5360,6 +5360,9 @@ what peers and controllers send. The per-UPDATE summary (`daemon/route.rs`) and 
   §6.8) are logged the same way, with `connection="collision_candidate"` and no
   `fsm_state`: the candidate has no FSM of its own.
 
+*Amended 2026-12-18 (#636, ADR-093):* also `connection to the peer failed`, INFO or DEBUG, for
+a connection that fails before Established.
+
 The names come from RFC 4271 §4.5 ("If no appropriate Error Subcode is defined, then a zero
 (Unspecific) value is used"), RFC 4486 §3, RFC 6608, RFC 7313, RFC 9687 and the IANA BGP
 error registries; a value with no registered name is `Unknown`.
@@ -6668,3 +6671,56 @@ measurement workload (#589's `import_workload`), SipHash on `IpAddr` was about
   `BuildHasher`.
 - `peer_maps_are_keyed_at_random` fails if the alias is changed to a hasher
   with fixed keys.
+
+## ADR-093 — A failed connection is logged with its cause; INFO lines that a peer can repeat are bounded by time
+
+**Date:** 2026-12-18
+**Status:** Accepted (issue #636).
+
+### Context
+
+A connection that failed before Established left nothing in the log: a refused or
+unanswered dial, a peer that accepted and closed, a failed write. The session then waited for
+the ConnectRetryTimer, 120 s by default, with no reason given. Reporting each failure at INFO
+meets ADR-079's "at most once per event", but these events repeat for as long as the peer is
+down. A peer that connects to us in Active and closes at once repeats them as fast as it
+likes: no timer of ours paces it. Logging only a change of cause does not bound them either,
+because a cause can alternate on every attempt. One peer that accepts and closes can show up
+as an end of stream, a reset or a failed write, depending on timing.
+
+### Decision
+
+- **The line.** `connection to the peer failed`, on `ironbgpd::session`, with `peer`,
+  `fsm_state`, `cause`, `next_attempt` and `failures`. `next_attempt` is read from the timer
+  that is armed after the FSM has acted on the failure. If none is, it says `not scheduled`.
+- **INFO or DEBUG.** INFO for the first failure since the session was started or was last
+  Established, for a `cause` or `fsm_state` that differs from the last INFO line's, and for
+  an unchanged one an hour after that line (a reminder, so that a recent stretch of the log
+  shows a peer that has been down for days). Apart from the first, at most five INFO lines in
+  any hour. Every other failure is at DEBUG.
+- **What resets it.** Reaching Established and a start by the operator make the next failure
+  the first again. They do not renew the five lines, so a session that flaps adds one line
+  each time it comes up. A peer that is removed and added again is a new session.
+- **The bound is on time, not on the number of failures**, and its state has a fixed size.
+  Per peer: about 24 lines a day for an unchanged cause, at most 120 a day whatever the peer
+  does, and one more for each time the session was started or Established.
+- **Collisions.** While a collision candidate (RFC 4271 §6.8) is staged, the peer may have
+  closed the connection because it chose the other one. The line then waits until the
+  candidate is gone or the next attempt starts, and is not written if the session carries on
+  over the candidate.
+
+### Consequences
+
+- The five lines and the hour decide how soon a change is seen, not whether: while failures
+  continue, the current cause is at INFO within an hour.
+- A read error before Established is this line and no longer a WARN per attempt, which a peer
+  could repeat without bound. In Established it is still a WARN.
+- A local fault in the socket's setup (TCP MD5, the TTL) keeps its own ERROR line on each
+  attempt, and this line comes after it.
+- Not logged as failures: a stop, a connection closed with a NOTIFICATION by either side, and
+  the end of an Established session, which is `session down`.
+- Other lines that a peer can repeat (#596) can use the same rule.
+- Tests: `transport/failure_log.rs` has a property test of the bound against the full history
+  of lines. `transport/tests/failed_connection_log.rs` checks each failure's line and that the
+  exclusions write none. `ironbgpd/tests/failed_connection_default_log.rs` checks that the
+  line is printed with `RUST_LOG` unset.
