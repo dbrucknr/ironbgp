@@ -513,12 +513,38 @@ The failure policy and every reason code are in
 nothing: run it under systemd (`Restart=on-failure`), a container restart policy or the
 like.
 
-**Container image.** Its `HEALTHCHECK` asks `/readyz` on port `9180`
-(`IRONBGP_HEALTH_PORT`), so set `health_port = 9180`. It asks at the address the
-health listener is bound to, so `health_address` may be any address of the container; a
-wildcard (`0.0.0.0`, `::`) is asked over loopback. With no health listener on that port,
-the check only asks whether something listens on gRPC port `51200`, on any
-`[daemon.management]` address, which shows only that the port is open.
+**Container image.** Its `HEALTHCHECK` reports whether the daemon has started and
+answers, **not whether it is ready**. What an unhealthy container leads to depends on what
+runs it:
+
+- **Docker and Compose** only mark the container. Their restart policies act when it exits.
+- **Docker Swarm**, and some tools that watch for unhealthy containers, replace or restart
+  it. That drops every session and withdraws every originated route, which a daemon that is
+  only not ready seldom deserves.
+- **Kubernetes** does not use an image's `HEALTHCHECK`; it has its own probes.
+
+So alert on `/readyz` or `ironbgpd_health_ready`, and let neither restart the daemon.
+
+| Configuration | What the check asks |
+|---|---|
+| `health_port = 9180` (recommended) | `/livez` must answer 200, with `starting` not among the reasons. If the daemon is not ready, the check still passes and its output says `healthy, but not ready: <reasons>` |
+| No health listener on `9180` (the default) | the management API must answer a new connection, with or without mutual TLS |
+
+- **Strict mode:** `IRONBGP_HEALTHCHECK=ready` also requires the daemon to be ready, as
+  `/readyz` defines it: not ready is unhealthy, and degraded is healthy. It needs
+  `health_port`, and fails without it. The default is `live`; any other value fails.
+- **The output** of the last checks is in
+  `docker inspect --format '{{json .State.Health}}' <container>`.
+
+- **Another `health_port`:** set `IRONBGP_HEALTH_PORT` to it (`docker run -e ...`).
+- **Another `grpc_port`, with no health listener:** set `IRONBGP_GRPC_PORT` to it. Without
+  the variable the check tries `50051`, the default, and `51200`, which the image used to
+  document. On any other port the container is reported unhealthy, and the output says
+  why.
+- Both are asked at the address the listener is bound to, so `health_address` and
+  `[daemon.management] address` may be any address of the container; a wildcard
+  (`0.0.0.0`, `::`) is asked over loopback. Neither needs to be wider than loopback for
+  the check, and no port needs to be published.
 
 ---
 
