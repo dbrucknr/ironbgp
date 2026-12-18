@@ -234,7 +234,9 @@ mod tests {
     use super::*;
     use crate::validation::OsHost;
 
-    const BASE: &str = "[daemon]\nlocal_as = 65001\nbgp_id = \"10.0.0.1\"\n";
+    /// With the limits whose absence is itself a warning (ADR-093).
+    const BASE: &str = "[daemon]\nlocal_as = 65001\nbgp_id = \"10.0.0.1\"\n\
+                        max_originated_routes_v4 = 1000\nmax_originated_routes_v6 = 1000\n";
 
     /// A directory holding `config.toml` and, if given, the sidecar.
     fn site(config: &str, sidecar: Option<&str>) -> (tempfile::TempDir, PathBuf) {

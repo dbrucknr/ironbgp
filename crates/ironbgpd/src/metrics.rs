@@ -10,6 +10,11 @@
 //     ironbgpd_bgp_adj_rib_out_prefixes{peer}                    — routes advertised to peer
 //     ironbgpd_bgp_loc_rib_prefixes{afi}                         — best-path routes in Loc-RIB
 //     ironbgpd_bgp_originated_routes{afi}                        — self-originated routes present in Loc-RIB
+//     ironbgpd_originated_route_limit{afi}                       — `[daemon] max_originated_routes_v4`/`_v6`, the most routes
+//                                                                  the management API may originate (ADR-093; no series for
+//                                                                  a family without a limit)
+//     ironbgpd_originated_routes_refused_total{afi}              — new routes not originated because their call would have
+//                                                                  passed the family's limit; the call is refused whole
 //     ironbgpd_bgp_fib_routes_installed{afi}                     — routes currently installed in the kernel FIB
 //     ironbgpd_bgp_fib_routes_uninstalled{afi}                   — selected routes the kernel does not hold
 //     ironbgpd_bgp_fib_routes_blocked{afi}                       — of those, ones another source's route stands in the way of
@@ -675,6 +680,26 @@ pub fn set_loc_rib_sizes(loc_rib_v4: usize, loc_rib_v6: usize) {
 pub fn update_originated_routes(originated_v4: usize, originated_v6: usize) {
     metrics::gauge!("ironbgpd_bgp_originated_routes", "afi" => "ipv4").set(originated_v4 as f64);
     metrics::gauge!("ironbgpd_bgp_originated_routes", "afi" => "ipv6").set(originated_v6 as f64);
+}
+
+/// Publishes the limits on originated routes (ADR-093), a gauge for each
+/// family that has one, and the refusal counters at 0. Called once at
+/// startup.
+#[allow(clippy::cast_precision_loss)]
+pub fn init_originated_limit(v4: Option<usize>, v6: Option<usize>) {
+    for (afi, limit) in [("ipv4", v4), ("ipv6", v6)] {
+        if let Some(limit) = limit {
+            metrics::gauge!("ironbgpd_originated_route_limit", "afi" => afi).set(limit as f64);
+        }
+        metrics::counter!("ironbgpd_originated_routes_refused_total", "afi" => afi).increment(0);
+    }
+}
+
+/// `routes` new routes of `afi` were refused because their call would have
+/// passed the family's limit.
+pub fn on_originated_routes_refused(afi: &'static str, routes: usize) {
+    metrics::counter!("ironbgpd_originated_routes_refused_total", "afi" => afi)
+        .increment(routes as u64);
 }
 
 /// Kernel FIB write operation, used only to label

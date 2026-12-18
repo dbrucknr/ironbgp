@@ -348,6 +348,46 @@ fn each_family_gets_one_end_of_rib_after_its_dump_one_slot_at_a_time() {
     );
 }
 
+/// The heartbeat sends what a session is still owed when the wake-up that said
+/// its queue has room again was lost.
+#[tokio::test]
+async fn the_heartbeat_sends_what_a_lost_wake_up_left_owed() {
+    let peer_ip: IpAddr = "10.0.0.2".parse().unwrap();
+    let (mut state, mut rx) = make_capped(&[(peer_ip, 1)], 1);
+    let mut rx = rx.remove(&peer_ip).unwrap();
+    let src = PeerId::new(IpAddr::V4("10.0.0.9".parse::<Ipv4Addr>().unwrap()));
+    state.rib_insert_v4(
+        src,
+        base_route(
+            "10.0.0.0/8",
+            "10.0.0.9".parse().unwrap(),
+            PeerType::External,
+        ),
+    );
+    state.on_established(
+        peer_ip,
+        must_v4(peer_ip),
+        PeerType::External,
+        65002,
+        90,
+        &[],
+        None,
+    );
+    // The route fills the queue, so End-of-RIB waits for room; that wait is
+    // taken here and dropped, so nothing will say there is room.
+    assert!(!state.room.take().is_empty());
+    let first = drain(&mut rx);
+    assert_eq!(first.len(), 1);
+    assert!(first[0].announced.contains(&nlri("10.0.0.0/8")));
+    assert!(state.has_outbound_work());
+
+    let state = Arc::new(RwLock::new(state));
+    crate::daemon::event_loop::on_heartbeat(&state).await;
+    let sent = drain(&mut rx);
+    assert!(sent.len() == 1 && is_eor_v4(&sent[0]), "{sent:?}");
+    assert!(!state.read().await.has_outbound_work());
+}
+
 /// With room for the dump and both End-of-RIBs, everything goes at once and
 /// nothing waits.
 #[test]

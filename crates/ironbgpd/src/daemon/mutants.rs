@@ -122,6 +122,22 @@ pub(crate) enum Mutant {
     /// before #509, instead of once and only for a change.
     MraiReadsFirst,
 
+    // daemon/originated_limit.rs
+    /// A prefix that is already originated counts as a new route: a
+    /// replacement at the limit is refused (#621).
+    OriginatedLimitCountsReplacements,
+    /// A request is compared with the routes originated now, not with what
+    /// other requests in flight will still add.
+    OriginatedLimitForgetsInFlight,
+    /// A withdrawal of a prefix a request in flight is to replace frees its
+    /// place for others, though the request will fill it again.
+    OriginatedLimitForgetsWithdrawals,
+    /// The heartbeat logs what changed about the limit while it holds the
+    /// state lock, so a stalled log reader stops every writer (ADR-080, #623).
+    OriginatedLimitLoggedUnderTheLock,
+    /// Every origination is accepted, whatever the limit, as before #621.
+    OriginatedLimitUnchecked,
+
     // daemon/origination.rs
     /// A withdrawal of IPv4 originated routes, single or batch, does nothing:
     /// the routes stay originated, selected and advertised.

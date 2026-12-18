@@ -79,6 +79,9 @@ pub(crate) struct DaemonState {
     /// What the API changed in the originated routes since the last summary
     /// line (ADR-080).
     pub(crate) route_activity: crate::route_log::RouteActivity,
+    /// How many routes the API may originate, and what requests in flight
+    /// have claimed of it (ADR-093).
+    pub(crate) originated_limit: Arc<super::originated_limit::OriginatedLimit>,
     pub(crate) import_policies: PeerMap<Policy<Route<Ipv4Addr>>>,
     pub(crate) import_policies_v6: PeerMap<Policy<Route<Ipv6Addr>>>,
     pub(crate) export_policies: PeerMap<Policy<Route<Ipv4Addr>>>,
@@ -564,6 +567,7 @@ impl DaemonState {
             rib,
             originated_attrs: RareAttrsInterner::new(),
             route_activity: crate::route_log::RouteActivity::default(),
+            originated_limit: super::originated_limit::OriginatedLimit::unlimited(),
             import_policies,
             import_policies_v6,
             export_policies,
