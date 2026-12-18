@@ -6672,6 +6672,180 @@ measurement workload (#589's `import_workload`), SipHash on `IpAddr` was about
 - `peer_maps_are_keyed_at_random` fails if the alias is changed to a hasher
   with fixed keys.
 
+## ADR-093 — Originated routes are limited per family, and a request claims its places before it is applied
+
+**Date:** 2026-12-18
+**Status:** Accepted (issue #621, gate PR-13)
+
+### Context
+
+Nothing limited how many routes the management API could originate. A table that grows
+with external input, as a block list does during an attack, was bounded only by the
+receiving router's maximum-prefix limit, which resets the session, or by the host's
+memory, where the process is killed. Both remove every originated route at once.
+ENGINEERING_PRINCIPLES.md ("Design the overflow") asks that a bound wait, refuse before
+applying anything, or drop and recover.
+
+Two properties of the write path make a plain "count, then apply" wrong:
+
+- a batch is checked whole, then applied in many holds of the state lock, with other
+  changes between them (ADR-064);
+- with the originated-route store, a single change waits for a flush between its check
+  and its apply (ADR-088).
+
+### Decision
+
+1. **Settings** (`[daemon]`): `max_originated_routes_v4` and `max_originated_routes_v6`,
+   each at least 1, each unset by default. Unset means no limit, as before, and
+   `ironbgpd check` and a start warn. `0` is refused: it could be read as "no limit" or
+   as "none". The families are counted apart because the router's limits are.
+2. **What is counted** is distinct prefixes originated (host bits ignored), the routes
+   `ListOriginatedRoutes` returns. Originating a prefix that is already originated, with
+   the same or other attributes, adds nothing, so it works at the limit. Entries of a
+   batch that name one prefix count once.
+3. **A request is refused whole**, with `RESOURCE_EXHAUSTED`, before anything is written
+   to the store or applied. A batch of both families is refused if either would pass its
+   limit; the message names each limit that would be passed, the count now and what the
+   request would add. A family to which the request adds nothing cannot refuse it.
+4. **Withdrawals are never checked.**
+5. **A request claims its places when it is checked, and holds them until it ends**
+   (`daemon/originated_limit.rs`). What is compared with the limit is the routes
+   originated now, plus the *slots* of the other requests in flight, plus what this one
+   would add. A claim's slots are the routes it may yet add:
+   - at the check, one for each distinct prefix that is not originated;
+   - an applied entry that adds a route gives up its slot;
+   - a **withdrawal of a prefix the claim has still to apply** gives it one more. The
+     entry was a replacement and now adds a route; without this, the place the
+     withdrawal freed could go to another request, and the batch would then pass the
+     limit;
+   - a claim that ends, however it ends (done, refused, cancelled, stopped by a
+     shutdown), gives up the rest: it is released when the handler is dropped.
+6. **A batch is looked up in holds of the read lock**, with the batch's usual limits
+   (`grpc_originate_batch_limit` in `ironbgpd_state_lock_hold_seconds`). The claim is
+   registered first, so a withdrawal between two of these holds is seen. Its slots count
+   against others only once it is accepted: a batch that will be refused cannot crowd
+   out a single change.
+7. **Signals.** `ironbgpd_originated_route_limit{afi}`;
+   `ironbgpd_originated_routes_refused_total{afi}`, the new routes refused in the family
+   whose limit would be passed; a WARN when a family comes near its limit and for
+   refusals, at most once in 10 s. The heartbeat writes them after it releases the state
+   lock, so a stalled log reader cannot hold it (ADR-080).
+8. **Readiness.** From `originated_routes_warn_percent` (default 90) of a limit,
+   `/readyz` reports `originated_routes_near_limit` as **degraded**: it still answers 200
+   and is ready. It can never make the daemon not ready. A restart would withdraw every
+   route, the loss this limit prevents, and cure nothing. The probe reads a count kept
+   beside the state, not the state lock.
+
+### Why the count cannot pass the limit
+
+Let *O* be the originated prefixes of a family, *S* the sum of the accepted claims' slots.
+The claim: after every hold of the state lock, *S* is at least the number of prefixes that
+accepted requests have still to apply and that are not in *O*, and |*O*| + *S* ≤ limit
+whenever a request is accepted.
+
+- Accepting is done under the state lock and the limit's mutex, and requires
+  |*O*| + *S* + new ≤ limit. Two requests cannot both be given the last place.
+- Applying an entry that adds a route moves one from *S* to |*O*|. One that adds none
+  changes neither.
+- A withdrawal takes one from |*O*| and gives one slot to each claim that names the prefix
+  and has still to apply it.
+- So the number of prefixes that are originated or still to be applied never grows except
+  at an acceptance, where it stays within the limit; |*O*| is never more than that.
+
+Only the RPCs of `OriginationService` originate, all through these two paths:
+
+| Path | Limited |
+|---|---|
+| `OriginateRoute` | yes, one claim of one prefix |
+| `OriginateRoutes` | yes, one claim for the batch |
+| A controller's replay after a start | yes: it is the two RPCs above; `CompleteReplay` originates nothing |
+| The originated-route store (ADR-073) | originates nothing: read as evidence for the F bit only |
+| Configuration file, sidecar | neither can define a route |
+
+### A limit lowered below the previous table
+
+A restart starts with nothing originated, with or without the store, so there are no routes
+to drop or to keep over the limit at a start, and the count can never be over the limit:
+the limit is read once, when the table is empty. What can go wrong is the replay: the
+calls that would pass the new limit are refused, with the message and signals above, and
+those blocks are not in place. The documents say to check the count before lowering the
+limit, and not to call `CompleteReplay` while part of the set is refused, since End-of-RIB
+has a Graceful Restart peer remove what was not replayed. Refusing to start was rejected: it
+would lose the whole table. If a later change restores routes from disk, it must keep those
+over the limit, refuse growth and report it; `OriginatedLimit` then needs no change, since a
+request that adds nothing is accepted whatever the count.
+
+### Costs
+
+- **No limit set:** one test of two options per call and per withdrawal batch, and two
+  relaxed atomic stores beside the existing gauges.
+- **A batch, with a limit:** the request's prefixes sorted with their positions (24 bytes an
+  entry, one allocation a batch, off the async workers; with the store on it is the
+  array ADR-088 already builds), one lookup per distinct prefix in the originated set in
+  bounded holds of the read lock, and a mutex taken once per 64 entries. Nothing is
+  allocated per route.
+- **A single change, with a limit:** one lookup and one small allocation.
+- **A withdrawal while an origination is in flight:** a binary search per withdrawn prefix
+  in each claim.
+- **A refusal** costs the parse and the lookup, and writes nothing.
+
+Not benchmarked. The load of a full table with a limit set is to be measured in a quiet
+window against the same build without one.
+
+### Consequences
+
+- The sum can overstate. Two requests in flight that both add one prefix hold a slot each
+  until the first ends. A request can then be refused where it would just have fitted, only
+  within the last places of the limit and only while the other is in flight; sent again, it
+  is accepted. The message says how many places requests in progress hold.
+- For the same reason the sum can pass the limit while the count does not: a prefix withdrawn
+  while two requests in flight replace it gives each a slot. New routes are then refused until
+  one of them ends; a request that only replaces routes is still accepted (decision 2).
+- A batch that is larger than the room left is refused even if part of it would fit. The
+  controller decides what matters most; the daemon does not choose blocks for it.
+- A controller must treat `RESOURCE_EXHAUSTED` from an origination as "not in place", not as
+  a transient error.
+
+### Options considered
+
+- **Check each hold of a batch as it is applied.** A batch would be refused part way, with its
+  first entries applied.
+- **Count every entry of a batch as new.** No lookup, but a replay or an update of existing
+  routes would be refused near the limit, when the controller most needs both.
+- **Hold the state lock, or an origination lock, from the check to the end of the batch.** Exact
+  and simple, but a single block would wait for a whole batch (ADR-064, #523).
+- **Hold back every place freed by a withdrawal while any batch is in flight.** No search per
+  withdrawal, but at the limit a controller that withdraws one block to place another would be
+  refused whenever a batch is running.
+- **An exact union of the claims**, a reference count per prefix in flight. Removes the
+  overstatement above at the cost of a hash insert and removal per route of every batch.
+- **Apply as much of a batch as fits.** The caller would not know which routes are in place
+  without reading them back, and a refusal would no longer mean "nothing was applied".
+- **Not ready at the limit.** Invites an automatic restart (decision 8).
+
+### Evidence
+
+`grpc_originated_limit_tests.rs`, through the RPCs, against a model that is a map of prefixes
+and two limits:
+
+- `the_count_never_passes_the_limit_and_a_refusal_changes_nothing` (proptest): random single
+  changes, batches with repeats, withdrawals and replacements in both families, with and
+  without the store: refused exactly when the model says, naming the limit and the count; a
+  refusal leaves the routes and the store's bytes as they were; every withdrawal succeeds.
+- `requests_between_the_holds_of_a_batch_never_pass_the_limit` (proptest): the same requests
+  between the holds of a batch, one to three entries a hold.
+- `a_single_change_waiting_for_its_flush_keeps_its_place`, with the flush held by the test.
+- `a_batch_cut_off_gives_up_the_places_it_had_not_filled`, and the issue's cases one by one.
+- Negative controls (`daemon::mutants`), each failing for the reason it should:
+  `OriginatedLimitUnchecked` (the check removed), `OriginatedLimitCountsReplacements`,
+  `OriginatedLimitForgetsInFlight`, `OriginatedLimitForgetsWithdrawals`.
+
+`daemon/originated_limit.rs`: a withdrawal between two holds of the check, a request not yet
+accepted, a repeated prefix, the threshold, the log. `tests/originated_limit.rs`, against the
+binary: a peer keeps every route while calls are refused, `/readyz` answers 200 and
+`degraded`, and the reason clears; a limit lowered below the stored table refuses the replay
+and not the start. `validation/tests.rs` and `tests/check_command.rs`: the warning.
+
 ## ADR-094 — Log lines go through a bounded queue to a thread of their own; at the bound they are dropped, counted and reported
 
 **Date:** 2026-12-18

@@ -577,18 +577,26 @@ RFC 4271 §5.1.3 prohibits.
 
 ### PR-13: Refuse originations past a configured limit, before any limit removes every route
 
-**Status:** Open, [#621](https://github.com/dbrucknr/ironbgp/issues/621). Added
-2026-12-16 from a read-only audit of behaviour under attack-sized load.
+**Status:** Implemented, [#621](https://github.com/dbrucknr/ironbgp/issues/621),
+[ADR-093](DECISIONS.md#adr-093--originated-routes-are-limited-per-family-and-a-request-claims-its-places-before-it-is-applied).
+Every exit criterion below is met in this repository's tests. Off until the operator
+sets it. Evidence that remains, at the deployment:
 
-Nothing limits the number of originated routes. The per-peer `max_prefixes_v4/v6`
-limits apply only to routes received. A table that grows with external input, as a
-block list does during a large attack, is bounded only by limits that remove
-every originated route at once:
+- the limit chosen below the receiving router's maximum-prefix limit, and that router's
+  behaviour at its own limit, checked on the target router ([#287](https://github.com/dbrucknr/ironbgp/issues/287));
+- the process's memory measured at the chosen count, with the deployment's peers and
+  attribute sets. About 263 B a route at one receiver is an estimate from the code and
+  the 3M-route measurements;
+- the cost of the check on a large load, not yet benchmarked (ADR-093, "Costs").
+
+The per-peer `max_prefixes_v4/v6` limits apply only to routes received. Without
+`max_originated_routes_v4/_v6`, a table that grows with external input, as a block list
+does during a large attack, is bounded only by limits that remove every originated
+route at once:
 
 - the receiving router's maximum-prefix limit for the session, which resets the
   session and drops every advertised route;
-- host memory, where the kernel's OOM killer ends the process (about 263 B a route
-  at one receiver, estimated from the code and the 3M-route measurements).
+- host memory, where the kernel's OOM killer ends the process.
 
 A refusal at the management API, before anything is applied, keeps every route
 already originated: the controller learns that the block was not placed, and the

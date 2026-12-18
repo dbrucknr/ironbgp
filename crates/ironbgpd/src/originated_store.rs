@@ -214,6 +214,26 @@ impl Key {
         }
     }
 
+    /// Whether the key is an IPv6 prefix.
+    pub(crate) fn is_v6(&self) -> bool {
+        self.family == 6
+    }
+
+    /// The IPv4 prefix the key stands for, if it is one.
+    pub(crate) fn as_v4(&self) -> Option<Nlri<Ipv4Addr>> {
+        let [a, b, c, d, ..] = self.addr;
+        (self.family == 4)
+            .then(|| Nlri::new(Ipv4Addr::new(a, b, c, d), self.len).ok())
+            .flatten()
+    }
+
+    /// The IPv6 prefix the key stands for, if it is one.
+    pub(crate) fn as_v6(&self) -> Option<Nlri<Ipv6Addr>> {
+        self.is_v6()
+            .then(|| Nlri::new(Ipv6Addr::from(self.addr), self.len).ok())
+            .flatten()
+    }
+
     fn addr_len(family: u8) -> Option<usize> {
         match family {
             4 => Some(4),

@@ -270,6 +270,12 @@ health_port  = 9180
 metrics_port = 9179
 # metrics_address = "198.51.100.2"   # to be scraped from another host; firewall it
 
+# Refuse an origination that would pass these, before anything is applied.
+# Below the router's maximum-prefix for this session and within this host's
+# memory: reaching either of those loses every block at once.
+max_originated_routes_v4 = 1000000
+max_originated_routes_v6 = 200000
+
 # Stopping: tell the router to flush our routes, give it 20 s to read that,
 # and say why (RFC 9003).
 shutdown_mode     = "withdraw"
@@ -360,8 +366,9 @@ third-party next hop toward an eBGP peer only on a shared subnet; the daemon
 does not check the subnet ([#351](https://github.com/dbrucknr/ironbgp/issues/351)).
 The controller can also demand exactly its next hop
 (`NEXT_HOP_REQUIREMENT_EXACT`), which fails the call if any established peer
-would be sent something else. `MULTI_EXIT_DISC` is never sent to an external
-peer.
+would be sent something else. A `MULTI_EXIT_DISC` the controller sets on a
+route it originates is sent to external peers; one on a learned route is not
+(RFC 4271 §5.1.4).
 
 **`graceful_restart_time` and `replay_timeout`.** With a non-zero restart time
 the router keeps our routes as stale while the session is down, for up to that
@@ -378,6 +385,31 @@ already holds the blocks. The two only help if
 time; it cannot know your downtime. Leave `replay_timeout = 0` if no controller
 will ever call `CompleteReplay`: with it set, End-of-RIB is withheld until that
 call ([Planned restarts](#planned-restarts-and-graceful-restart)).
+
+**`max_originated_routes_v4` and `_v6`.** A block list can grow without warning,
+during a large attack for example. Three limits can stop it, and only this one
+keeps the blocks already in place:
+
+| Reached first | What happens |
+|---|---|
+| The router's maximum-prefix limit for this session | The router resets the session and drops **every** route from it |
+| This host's memory | The process is killed, and **every** originated route goes with it |
+| `max_originated_routes_v4` / `_v6` | The call that would pass it is refused whole with `RESOURCE_EXHAUSTED`; every route already originated stays, and withdrawals are still accepted |
+
+So set it **below the router's maximum-prefix limit** (its teardown value; if the
+router counts other sources against the same limit, leave room for them), and
+**within this host's memory budget**. About 263 bytes a route with one IPv4
+receiver is an estimate from the code and the 3M-route runs (PR-13), not a
+guarantee: measure the process at your expected peak, with your number of peers
+and distinct attribute sets, and leave headroom for a replay. And set it above
+the largest table you expect, since reaching it means new blocks are not placed.
+
+The two families are counted apart. `/readyz` reports
+`originated_routes_near_limit` from 90 % of a limit
+(`originated_routes_warn_percent`), still ready. The file is read at start only.
+**Before lowering a limit, check that it covers the whole table**: a running
+daemon keeps its routes, but after the restart the controller's replay is refused
+past the new limit, and the blocks that do not fit are not placed.
 
 **`connect_retry_time = 5` and `automatic_retry_limit = 0`.** After a lost
 session the daemon dials again after `idle_hold_time` (1 s, doubling to 60 s
@@ -775,6 +807,14 @@ The rules a controller has to build on:
   to **4 MiB** encoded; a larger one is refused with `OUT_OF_RANGE` and nothing
   is applied, so split large sets. Responses are a few bytes, whatever the
   batch size.
+- **Over the limit.** A call that would take a family past
+  `max_originated_routes_v4`/`_v6` is refused whole with `RESOURCE_EXHAUSTED`,
+  and nothing of it is applied. Prefixes already originated do not count again,
+  so updating them works at the limit, and so does withdrawing. Sending the same
+  call again does not help until something is withdrawn: raise an alarm, since
+  these blocks are **not in place**, and send the ones that matter most in calls
+  that fit. During a replay, don't call `CompleteReplay` while part of the set
+  is refused: End-of-RIB would have the router drop the blocks that are missing.
 - **Read the inventory a page at a time.** `ListOriginatedRoutes` with
   `page_size` returns `next_page_token` until the last page; a page also ends
   before 3 MiB. Without `page_size` it returns everything in one message, which
@@ -944,6 +984,11 @@ ironbgpd_bgp_outbound_oldest_pending_seconds > 5
 
 # API peer changes not saved: a restart would undo them
 increase(ironbgpd_sidecar_write_failures_total[1h]) > 0
+
+# Blocks not placed: refused at max_originated_routes_v4/_v6 (page)
+increase(ironbgpd_originated_routes_refused_total[5m]) > 0
+# Near that limit
+ironbgpd_bgp_originated_routes / ironbgpd_originated_route_limit >= 0.9
 
 # The retry bound stopped a session (only with automatic_retry_limit > 0)
 increase(ironbgp_session_automatic_restarts_stopped_total[10m]) > 0
@@ -1118,6 +1163,8 @@ with the exact log line, is in [Troubleshooting](deploy/troubleshooting.md).
 | Router has our address as next hop, not the controller's | `originated_next_hop_v4 = "rewrite"`, the default | Signal blocks by community, or set `"preserve"` on that peer |
 | `OriginateRoute` fails `FAILED_PRECONDITION` | An exact next hop was asked for and some established peer would get another | As above |
 | `OriginateRoutes` fails `OUT_OF_RANGE` | The request is over 4 MiB | Split the batch |
+| An origination fails `RESOURCE_EXHAUSTED` naming `max_originated_routes_v4`/`_v6` | The call would pass the limit on originated routes; nothing of it was applied | Withdraw what is no longer needed. If the table is meant to be that large, raise the limit, and the router's maximum-prefix first |
+| `/readyz` degraded with `originated_routes_near_limit` | A family is within 10 % of its limit | As above, before originations are refused. Don't restart the daemon |
 | A change to an existing route reaches the router seconds late; withdrawals and first announcements are prompt | The peer has an `advertisement_interval` (MRAI); there is none by default | Remove it, or set `0`, on that peer |
 | IPv6 routes reach no eBGP peer over an IPv4 session | No `local_ipv6` (`ironbgpd_bgp_ipv6_next_hop_missing` = 1) | Set `local_ipv6` |
 | After a restart the router has nothing | Originated routes are not saved | The controller must replay after every start |

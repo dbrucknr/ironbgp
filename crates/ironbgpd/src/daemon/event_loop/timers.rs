@@ -146,11 +146,12 @@ pub(super) async fn on_room(state: &Arc<RwLock<DaemonState>>, peer: IpAddr, gene
 /// The heartbeat: shows that the state lock can still be had, pumps any
 /// session with work owed, in case a wake-up was lost, and refreshes how long
 /// the daemon has waited for `CompleteReplay` and how large the RTR cache's
-/// answers have come. It also publishes how the log's queue stands and logs
-/// the originated-route summary when one is due.
-pub(super) async fn on_heartbeat(state: &Arc<RwLock<DaemonState>>) {
+/// answers have come. It also publishes how the log's queue stands, and logs
+/// the originated-route summary when one is due and what has changed about the
+/// limit on originated routes.
+pub(in crate::daemon) async fn on_heartbeat(state: &Arc<RwLock<DaemonState>>) {
     crate::log_output::publish_metrics();
-    let (summary, work) = {
+    let (summary, limit, work) = {
         let s = state.read().await;
         crate::daemon::replay::publish_replay_wait(&s);
         let summary = s.route_activity.summarize(
@@ -158,13 +159,25 @@ pub(super) async fn on_heartbeat(state: &Arc<RwLock<DaemonState>>) {
             s.rib.originated_routes.len(),
             s.rib.originated_routes_v6.len(),
         );
+        #[cfg(test)]
+        if crate::daemon::mutants::active(
+            crate::daemon::mutants::Mutant::OriginatedLimitLoggedUnderTheLock,
+        ) {
+            s.originated_limit.log_changes(Instant::now());
+        }
         s.publish_rpki_answer_records();
-        (summary, s.has_outbound_work())
+        (
+            summary,
+            Arc::clone(&s.originated_limit),
+            s.has_outbound_work(),
+        )
     };
-    // After the lock is released (ADR-080, #623).
+    // After the lock is released: a log reader that stalls must not hold up a
+    // writer of the state (ADR-080, #623).
     if let Some(summary) = summary {
         summary.log();
     }
+    limit.log_changes(Instant::now());
     if !work {
         return;
     }

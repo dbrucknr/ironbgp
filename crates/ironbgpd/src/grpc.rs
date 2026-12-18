@@ -49,6 +49,7 @@ use crate::{
 use tokio_stream::StreamExt as _;
 use tokio_stream::wrappers::BroadcastStream;
 
+use crate::daemon::originated_limit::{Claim, OriginatedLimit, apply_claimed};
 use crate::originated_next_hop::RequestedNextHopV6;
 use crate::originated_store::{
     self, Changes, Journal, Key as StoreKey, OriginatedStore, PendingEntries,
@@ -1396,17 +1397,53 @@ struct OriginationServiceImpl {
     /// Where every change is written, and flushed, before it is applied
     /// (ADR-073). `None` without `forwarding_state_after_crash`.
     store: Option<OriginatedStore>,
+    /// How many routes may be originated (ADR-093); the state's own, kept
+    /// here so that a request without a limit to check takes no lock for it.
+    limit: Arc<OriginatedLimit>,
 }
 
 impl OriginationServiceImpl {
-    /// Over `state`, with [`batch::Holds::default`] and no store.
+    /// Over `state`, with [`batch::Holds::default`], no store and no limit.
     #[cfg(test)]
     fn new(state: Arc<tokio::sync::RwLock<DaemonState>>) -> Self {
         Self {
             state,
             holds: batch::Holds::default(),
             store: None,
+            limit: OriginatedLimit::unlimited(),
         }
+    }
+
+    /// Checks a batch against the limit on originated routes, and claims what
+    /// it would add (ADR-093): looked up in holds of the read lock, the whole
+    /// batch before any of it is written or applied. `None` without a limit.
+    /// `index` is [`originated_store::index`] of the batch's prefixes.
+    async fn claim_in_holds(
+        &self,
+        index: &Arc<[(StoreKey, u32)]>,
+    ) -> Result<Option<Claim>, Status> {
+        if !self.limit.is_set() || index.is_empty() {
+            return Ok(None);
+        }
+        let claim = self.limit.claim(Arc::clone(index));
+        let mut judged = 0;
+        let mut admitted = Ok(());
+        batch::read_in_holds(
+            &self.state,
+            "grpc_originate_batch_limit",
+            self.holds.limits,
+            index.len(),
+            |state, n| {
+                claim.judge(&state.rib, judged..judged + n);
+                judged += n;
+                if judged == index.len() {
+                    admitted = claim.admit(&state.rib);
+                }
+            },
+        )
+        .await;
+        admitted?;
+        Ok(Some(claim))
     }
 
     /// The right to write to the store, if there is one, for a single
@@ -1557,6 +1594,22 @@ fn originations_in_order(
         ends.push(changes.len());
     }
     (changes, ends, keys)
+}
+
+/// The batch's prefixes, `v4` and `v6` in request `order`.
+fn keys_in_order(
+    v4: &[ironbgp_rib::Route<Ipv4Addr>],
+    v6: &[ironbgp_rib::Route<Ipv6Addr>],
+    order: &[Family],
+) -> Vec<StoreKey> {
+    let (mut v4, mut v6) = (v4.iter(), v6.iter());
+    order
+        .iter()
+        .filter_map(|family| match family {
+            Family::V4 => v4.next().map(|r| StoreKey::v4(r.nlri)),
+            Family::V6 => v6.next().map(|r| StoreKey::v6(r.nlri)),
+        })
+        .collect()
 }
 
 /// The store's records for withdrawing `v4` and `v6`.
@@ -2075,12 +2128,14 @@ impl OriginationServiceImpl {
             tracing::debug!(prefix = %route.nlri, "OriginateRoute (IPv6)");
             let records = || originations(&[], std::slice::from_ref(&route));
             let mut pending = None;
+            let mut claim = None;
             if let Some(journal) = journal.as_mut() {
-                refuse_unmet(
-                    &*crate::lock_timing::read_timed(&self.state, "grpc_read").await,
-                    &[],
-                    std::slice::from_ref(&route),
-                )?;
+                let judged = crate::lock_timing::read_timed(&self.state, "grpc_read").await;
+                refuse_unmet(&judged, &[], std::slice::from_ref(&route))?;
+                claim = self
+                    .limit
+                    .claim_single(&judged.rib, StoreKey::v6(route.nlri.masked()))?;
+                drop(judged);
                 pending = self
                     .write_single(journal, StoreKey::v6(route.nlri.masked()), records())
                     .await;
@@ -2091,8 +2146,13 @@ impl OriginationServiceImpl {
                 .await;
             refuse_unmet(&state, &[], std::slice::from_ref(&route))?;
             let nlri = route.nlri.masked();
+            if claim.is_none() {
+                claim = self.limit.claim_single(&state.rib, StoreKey::v6(nlri))?;
+            }
             let logged = log_route.then(|| (true, nlri.to_string(), route.next_hop));
-            state.originate_route_v6(route);
+            apply_claimed(claim.as_ref(), &mut state, 1, |state| {
+                state.originate_route_v6(route);
+            });
             if let Some(pending) = &pending {
                 pending.applied(0..1);
             }
@@ -2102,12 +2162,14 @@ impl OriginationServiceImpl {
             tracing::debug!(prefix = %route.nlri, "OriginateRoute");
             let records = || originations(std::slice::from_ref(&route), &[]);
             let mut pending = None;
+            let mut claim = None;
             if let Some(journal) = journal.as_mut() {
-                refuse_unmet(
-                    &*crate::lock_timing::read_timed(&self.state, "grpc_read").await,
-                    std::slice::from_ref(&route),
-                    &[],
-                )?;
+                let judged = crate::lock_timing::read_timed(&self.state, "grpc_read").await;
+                refuse_unmet(&judged, std::slice::from_ref(&route), &[])?;
+                claim = self
+                    .limit
+                    .claim_single(&judged.rib, StoreKey::v4(route.nlri.masked()))?;
+                drop(judged);
                 pending = self
                     .write_single(journal, StoreKey::v4(route.nlri.masked()), records())
                     .await;
@@ -2118,8 +2180,13 @@ impl OriginationServiceImpl {
                 .await;
             refuse_unmet(&state, std::slice::from_ref(&route), &[])?;
             let nlri = route.nlri.masked();
+            if claim.is_none() {
+                claim = self.limit.claim_single(&state.rib, StoreKey::v4(nlri))?;
+            }
             let logged = log_route.then(|| (false, nlri.to_string(), route.next_hop));
-            state.originate_route(route);
+            apply_claimed(claim.as_ref(), &mut state, 1, |state| {
+                state.originate_route(route);
+            });
             if let Some(pending) = &pending {
                 pending.applied(0..1);
             }
@@ -2147,6 +2214,7 @@ impl OriginationServiceImpl {
         // hundreds of milliseconds of CPU in a debug build, during which a
         // worker would run nothing else (ADR-064).
         let keep = self.store.is_some();
+        let limited = self.limit.is_set();
         let log_routes = crate::route_log::lines_enabled();
         // One time for the batch: its routes were all received with it. Read
         // on this thread, where a test's clock and mutants are set.
@@ -2196,7 +2264,14 @@ impl OriginationServiceImpl {
                 let index = originated_store::index(&keys);
                 (changes, ends, Arc::<[StoreKey]>::from(keys), index)
             } else {
-                (Changes::default(), Vec::new(), Arc::from([]), Arc::from([]))
+                // Without a store, the sorted prefixes are only for the
+                // limit (ADR-093).
+                let index = if limited {
+                    originated_store::index(&keys_in_order(&v4, &v6, &order))
+                } else {
+                    Arc::from([])
+                };
+                (Changes::default(), Vec::new(), Arc::from([]), index)
             };
             // Copied only when the per-route lines are on (ADR-080).
             let logged = log_routes.then(|| {
@@ -2219,6 +2294,9 @@ impl OriginationServiceImpl {
         let (mut v4, mut v6) = (v4.into_iter(), v6.into_iter());
         let mut next = 0;
         let (changes, ends, keys, index) = changes;
+        // The last check: nothing can refuse the batch once it has a claim,
+        // which is held until the batch ends, however it ends.
+        let claim = self.claim_in_holds(&index).await?;
         batch::apply_journalled(
             &self.state,
             "grpc_originate_batch",
@@ -2244,12 +2322,14 @@ impl OriginationServiceImpl {
                 let run_v6: Vec<_> = v6.by_ref().take(n - in_v4).collect();
                 // The two families never name the same prefix, so their
                 // order within a run does not matter.
-                if !run_v4.is_empty() {
-                    state.originate_routes(run_v4);
-                }
-                if !run_v6.is_empty() {
-                    state.originate_routes_v6(run_v6);
-                }
+                apply_claimed(claim.as_ref(), state, n, |state| {
+                    if !run_v4.is_empty() {
+                        state.originate_routes(run_v4);
+                    }
+                    if !run_v6.is_empty() {
+                        state.originate_routes_v6(run_v6);
+                    }
+                });
             },
         )
         .await
@@ -2881,14 +2961,19 @@ pub(crate) async fn serve_on(
         state: Arc::clone(&state),
     })
     .max_decoding_message_size(MAX_REQUEST_BYTES);
-    let (store, panics) = {
+    let (store, limit, panics) = {
         let s = state.read().await;
-        (s.originated_store.clone(), s.handler_panics.clone())
+        (
+            s.originated_store.clone(),
+            Arc::clone(&s.originated_limit),
+            s.handler_panics.clone(),
+        )
     };
     let origination_svc = OriginationServiceServer::new(OriginationServiceImpl {
         state: Arc::clone(&state),
         holds: batch::Holds::daemon(listener.lifecycle.clone()),
         store,
+        limit,
     })
     .max_decoding_message_size(MAX_REQUEST_BYTES);
     let rpki_svc = RpkiServiceServer::new(RpkiServiceImpl {
@@ -2957,6 +3042,11 @@ pub(crate) mod batch;
 #[cfg(test)]
 #[path = "grpc_batch_tests.rs"]
 mod batch_tests;
+
+// #621, ADR-093: the limit on originated routes, through the RPCs.
+#[cfg(test)]
+#[path = "grpc_originated_limit_tests.rs"]
+mod originated_limit_tests;
 
 #[cfg(test)]
 #[path = "grpc_persistence_tests.rs"]

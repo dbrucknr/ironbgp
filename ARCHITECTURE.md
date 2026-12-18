@@ -345,6 +345,7 @@ Startup failures are coded `management_server_bind_failed`,
 | `forwarding_state_after_crash = "store"` and the originated-route store was damaged: this start cleared the F bit; the file was moved to `<path>.corrupt` (ADR-073) | `originated_store_corrupt` | never |
 | The originated-route store could not be read, was not a regular file, could not be started, or, with the setting off, could not be removed; the detail says whether it was invalidated (ADR-073) | `originated_store_unusable` | never |
 | A write to the originated-route store failed (a full disk, say): the change was applied anyway, the store was invalidated and is off until the next start, which clears the F bit (ADR-073) | `originated_store_failed` | never |
+| A family has originated at least `originated_routes_warn_percent` (default 90) of `max_originated_routes_v4`/`_v6`: an origination past the limit is refused, routes already originated stay (ADR-093) | `originated_routes_near_limit` | never |
 | The replay timeout started the BGP sessions and `CompleteReplay` has not come since: End-of-RIB is withheld until it does (ADR-062). The detail says for how long | `replay_incomplete` | never: readiness does not wait for the controller |
 
 The route journal is recovered by the FIB writer itself: it rewrites it on a backoff and
