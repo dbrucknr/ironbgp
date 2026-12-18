@@ -865,6 +865,15 @@ mod tests {
         assert_eq!(read_inside_a_step()[1], (2, 2, 4));
     }
 
+    /// Sets its flag when dropped, by a panic too.
+    struct SetOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+
+    impl Drop for SetOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
     /// The same against a reader on another thread, with withdrawals: a batch
     /// replaces `N` routes one by one, and before each a later one is withdrawn,
     /// which the batch will then add. Every prefix is always originated or still
@@ -892,6 +901,8 @@ mod tests {
                 }
                 (wrong, with_places)
             });
+            // Ends the reader, also if the writer panics: the scope waits for it.
+            let end = SetOnDrop(&done);
             // A mutant is seen on the thread that activates it: the writer's.
             let _mutant = mutant.map(activate);
             // Waits for a read begun after this call: the second to end.
@@ -917,7 +928,7 @@ mod tests {
                     is_read();
                 });
             }
-            done.store(true, Ordering::Release);
+            drop(end);
             reader.join().unwrap()
         })
     }
