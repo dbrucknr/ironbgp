@@ -67,6 +67,7 @@ pub(super) fn handle_session_retired(
                 local_as,
                 ..Default::default()
             }),
+            daemon_instance_id: String::new(),
         });
     }
 }

@@ -120,6 +120,7 @@ fn request(prefix: &str, next_hop: &str) -> OriginateRouteRequest {
         local_pref: None,
         med: None,
         next_hop_requirement: Default::default(),
+        expect_daemon_instance_id: None,
     }
 }
 
@@ -144,6 +145,7 @@ async fn originate_batch(
                 .iter()
                 .map(|(prefix, next_hop)| request(prefix, next_hop))
                 .collect(),
+            expect_daemon_instance_id: None,
         }))
         .await
         .map(|response| response.into_inner().count)

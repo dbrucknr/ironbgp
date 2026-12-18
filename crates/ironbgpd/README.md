@@ -1379,7 +1379,8 @@ succeeds and overrides the config file; see
 [stored policy changes](PERSISTENCE.md#stored-policy-changes) for what happens when the file
 changes later. [PERSISTENCE.md](PERSISTENCE.md) also has the full matrix, how a controller
 [reconciles its originated routes](PERSISTENCE.md#reconciling-originated-routes), and backup and
-restore.
+restore. A controller can name the process a change is for (`expect_daemon_instance_id`), so that a
+restarted daemon refuses it (ADR-100).
 
 The `ironbgp` CLI wraps all services with a human-friendly interface. `grpcurl` works
 for ad-hoc queries or scripting:

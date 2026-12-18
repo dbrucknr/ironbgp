@@ -83,7 +83,10 @@ ironbgp watch routes
 ironbgp_grpc 127.0.0.1:50051 ironbgp.v1.RibService/WatchRoutes
 ```
 
-The stream sends the current table, an `END_INITIAL` marker, then each change.
+The stream sends the current table, an `END_INITIAL` marker, then each change. Its
+first event carries the `daemon_instance_id` (the CLI prints it on standard error):
+another ID after a reconnect means that the daemon restarted and lost its originated
+routes.
 A client that cannot keep up is disconnected with an error saying it fell
 behind; reconnect and start again
 ([Troubleshooting](../deploy/troubleshooting.md)).

@@ -12,11 +12,22 @@ records every change to the daemon and its tools.
   `advertisement_interval: None` keeps the daemon's default (none toward any
   peer from ironbgpd's ADR-091; a fixed 30 s toward eBGP before it). With `serde`, the field defaults to `None` when absent.
 
-- **`DaemonClient` has a new required method**, `origination_limits` (issue #656).
-  Every implementation of the trait, including test fakes, must add it.
+- **`DaemonClient` has two new required methods**, `origination_limits` (issue #656) and
+  `expect_daemon_instance` (issue #644). Every implementation of the trait, including test fakes,
+  must add them.
+- **The first event of a watch stream is now `RouteEvent::Instance` or `PeerEvent::Instance`**
+  (issue #644), from a daemon recent enough to name its process. The enums were already
+  non-exhaustive.
+- **A call on a dead connection fails within 50 seconds**, where a watch stream could stay
+  silent for good: the client sends HTTP/2 PINGs while a call is open.
 
 ### Added
 
+- `expect_daemon_instance()`: originations and withdrawals from then on are for one daemon process
+  only, and one that has restarted refuses them. `ClientError::Unsupported` from a daemon that does
+  not report `FEATURE_EXPECT_DAEMON_INSTANCE`.
+- `ClientError::wrong_daemon_instance()`: whether a call was refused because the daemon
+  restarted, and the process that runs now. Also for `complete_replay()`.
 - `origination_limits()`: each family's limit on originated routes, the routes originated and the
   places held by requests in progress, as of one instant, with the `daemon_instance_id`
   (`OriginationLimits`, `OriginationLimit`). `ClientError::Unsupported` from a daemon that does
@@ -31,8 +42,9 @@ records every change to the daemon and its tools.
 
 ### Upgrading from 0.2
 
-Add `advertisement_interval: None` to every `AddPeerParams` literal, and `origination_limits` to
-every implementation of `DaemonClient`.
+Add `advertisement_interval: None` to every `AddPeerParams` literal, and `origination_limits`
+and `expect_daemon_instance` to every implementation of `DaemonClient`. Code that expects the first
+event of a watch stream to be `Current` or `EndInitial` must let `Instance` pass.
 
 ## 0.2.0
 

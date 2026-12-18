@@ -60,7 +60,7 @@ pub use tls::ClientTls;
 #[doc = include_str!("../README.md")]
 pub struct ReadmeDoctests;
 
-use std::{num::NonZeroU32, pin::Pin};
+use std::{num::NonZeroU32, pin::Pin, time::Duration};
 
 use futures::Stream;
 use tonic::transport::{Channel, Endpoint};
@@ -87,8 +87,22 @@ pub type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, ClientError>> + Send
 /// 4 MiB, so gRPC's default of 4 MiB is not enough.
 const ORIGINATION_DECODE_LIMIT: usize = 8 << 20;
 
+/// While a call is open, a daemon not heard from for this long is sent an
+/// HTTP/2 PING. A watch stream is silent while nothing changes, so without it
+/// the loss of the daemon's host, which sends nothing either, would never show.
+const PING_AFTER: Duration = Duration::from_secs(30);
+
+/// The connection is given up, and its calls fail, if the PING is not answered
+/// for this long. The daemon's runtime answers it, whatever its state lock is
+/// doing.
+const PING_ANSWERED_WITHIN: Duration = Duration::from_secs(20);
+
 fn endpoint(addr: String) -> Result<Endpoint, ConnectError> {
-    Channel::from_shared(addr).map_err(|e| ConnectError::InvalidEndpoint(e.to_string()))
+    let endpoint =
+        Channel::from_shared(addr).map_err(|e| ConnectError::InvalidEndpoint(e.to_string()))?;
+    Ok(endpoint
+        .http2_keep_alive_interval(PING_AFTER)
+        .keep_alive_timeout(PING_ANSWERED_WITHIN))
 }
 
 /// `tonic`'s transport error says only "transport error"; the reason is in its
@@ -114,6 +128,8 @@ pub struct IronbgpClient {
     origination: OriginationServiceClient<Channel>,
     rpki: RpkiServiceClient<Channel>,
     daemon: DaemonServiceClient<Channel>,
+    /// The process every origination and withdrawal is meant for.
+    expected_instance: Option<types::DaemonInstanceId>,
 }
 
 impl IronbgpClient {
@@ -174,6 +190,7 @@ impl IronbgpClient {
                 .max_decoding_message_size(ORIGINATION_DECODE_LIMIT),
             rpki: RpkiServiceClient::new(channel.clone()),
             daemon: DaemonServiceClient::new(channel),
+            expected_instance: None,
         }
     }
 
@@ -201,6 +218,46 @@ impl IronbgpClient {
         } else {
             Err(ClientError::Unsupported(what))
         }
+    }
+
+    /// Send every origination and withdrawal from now on to the daemon process
+    /// `instance` only; `None`, the default, sends them to whichever process
+    /// answers.
+    ///
+    /// The channel reconnects by itself, so after a daemon restart the next
+    /// write reaches a new process, which has none of the routes originated
+    /// before. Without this it succeeds, and hides that the others are gone.
+    /// With it, the daemon refuses the write whole, and
+    /// [`ClientError::wrong_daemon_instance`] names the process that answered:
+    /// originate the whole set again, and expect that one from then on.
+    ///
+    /// The ID is the one that [`originated_routes`](Self::originated_routes) or
+    /// the first event of a watch stream gave. This sends nothing itself. It
+    /// holds for [`originate_route`](Self::originate_route),
+    /// [`originate_routes`](Self::originate_routes),
+    /// [`withdraw_originated_route`](Self::withdraw_originated_route) and
+    /// [`withdraw_originated_routes`](Self::withdraw_originated_routes) on this
+    /// client; a clone made later starts with the same expectation and keeps its
+    /// own.
+    ///
+    /// An older daemon would ignore the expectation, so while one is set each of
+    /// those calls first asks the daemon whether it honours it, and returns
+    /// [`ClientError::Unsupported`], with nothing sent, if it does not.
+    pub fn expect_daemon_instance(&mut self, instance: Option<types::DaemonInstanceId>) {
+        self.expected_instance = instance;
+    }
+
+    /// The expectation for a request, once the daemon is known to honour it.
+    async fn require_expected_instance(&mut self) -> Result<Option<String>, ClientError> {
+        let Some(instance) = self.expected_instance.clone() else {
+            return Ok(None);
+        };
+        self.require(
+            proto::Feature::ExpectDaemonInstance,
+            "expect_daemon_instance_id",
+        )
+        .await?;
+        Ok(Some(instance.0))
     }
 
     /// [`require`](Self::require)s what `routes` depend on.
@@ -294,9 +351,13 @@ impl IronbgpClient {
     ) -> Result<Vec<types::AdvertisedNextHop>, ClientError> {
         self.require_for_origination(std::slice::from_ref(&params))
             .await?;
+        let expected = self.require_expected_instance().await?;
         let response = self
             .origination
-            .originate_route(proto::OriginateRouteRequest::from(params))
+            .originate_route(proto::OriginateRouteRequest {
+                expect_daemon_instance_id: expected,
+                ..params.into()
+            })
             .await?
             .into_inner();
         Ok(response
@@ -338,6 +399,7 @@ impl IronbgpClient {
         routes: Vec<OriginateRouteParams>,
     ) -> Result<types::OriginateRoutesOutcome, ClientError> {
         self.require_for_origination(&routes).await?;
+        let expected = self.require_expected_instance().await?;
         let resp = self
             .origination
             .originate_routes(proto::OriginateRoutesRequest {
@@ -345,6 +407,7 @@ impl IronbgpClient {
                     .into_iter()
                     .map(proto::OriginateRouteRequest::from)
                     .collect(),
+                expect_daemon_instance_id: expected,
             })
             .await?
             .into_inner();
@@ -360,9 +423,11 @@ impl IronbgpClient {
     /// Returns [`ClientError::Rpc`] with `INVALID_ARGUMENT` if `prefix` is not
     /// valid CIDR notation.
     pub async fn withdraw_originated_route(&mut self, prefix: &str) -> Result<(), ClientError> {
+        let expected = self.require_expected_instance().await?;
         self.origination
             .withdraw_originated_route(proto::WithdrawOriginatedRouteRequest {
                 prefix: prefix.into(),
+                expect_daemon_instance_id: expected,
             })
             .await?;
         Ok(())
@@ -380,9 +445,13 @@ impl IronbgpClient {
         &mut self,
         prefixes: Vec<String>,
     ) -> Result<u32, ClientError> {
+        let expected = self.require_expected_instance().await?;
         let resp = self
             .origination
-            .withdraw_originated_routes(proto::WithdrawOriginatedRoutesRequest { prefixes })
+            .withdraw_originated_routes(proto::WithdrawOriginatedRoutesRequest {
+                prefixes,
+                expect_daemon_instance_id: expected,
+            })
             .await?
             .into_inner();
         Ok(resp.count)

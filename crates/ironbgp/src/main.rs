@@ -44,7 +44,10 @@ use clap::Parser;
 use futures::StreamExt as _;
 use ironbgp_client::{
     IronbgpClient,
-    types::{AddPeerParams, NextHopRequirement, OriginateRouteParams, PolicyDirection},
+    types::{
+        AddPeerParams, NextHopRequirement, OriginateRouteParams, PeerEvent, PolicyDirection,
+        RouteEvent,
+    },
 };
 
 use cli::{
@@ -112,6 +115,10 @@ async fn run_watch(client: &mut IronbgpClient, command: WatchCommands) -> Result
                 tokio::select! {
                     item = stream.next() => {
                         match item {
+                            // To stderr, as `route list-originated` does.
+                            Some(Ok(RouteEvent::Instance(id))) => {
+                                eprintln!("daemon instance: {id}");
+                            }
                             Some(Ok(event)) => output::print_route_event(&event),
                             Some(Err(e)) => return Err(CliError::from(e)),
                             None => break,
@@ -127,6 +134,9 @@ async fn run_watch(client: &mut IronbgpClient, command: WatchCommands) -> Result
                 tokio::select! {
                     item = stream.next() => {
                         match item {
+                            Some(Ok(PeerEvent::Instance(id))) => {
+                                eprintln!("daemon instance: {id}");
+                            }
                             Some(Ok(event)) => output::print_peer_event(&event),
                             Some(Err(e)) => return Err(CliError::from(e)),
                             None => break,

@@ -190,6 +190,7 @@ impl PeerService for MockPeerWithEvents {
         let event = PeerEvent {
             r#type: proto::PeerEventType::EndInitial as i32,
             peer: None,
+            daemon_instance_id: String::new(),
         };
         let stream = futures::stream::once(async move { Ok(event) });
         Ok(Response::new(Box::pin(stream)))
@@ -305,6 +306,7 @@ impl RibService for MockRib {
                         r#type,
                         route: None,
                         withdrawn_prefix: None,
+                        daemon_instance_id: String::new(),
                     })
                 })
                 .to_vec()
@@ -360,6 +362,7 @@ impl RibService for MockRibWithEvents {
             r#type: proto::RouteEventType::EndInitial as i32,
             route: None,
             withdrawn_prefix: None,
+            daemon_instance_id: String::new(),
         };
         let stream = futures::stream::once(async move { Ok(event) });
         Ok(Response::new(Box::pin(stream)))
@@ -531,8 +534,13 @@ impl PeerService for MockPeerRemoveOk {
         &self,
         _req: Request<proto::WatchPeersRequest>,
     ) -> Result<Response<Self::WatchPeersStream>, Status> {
-        let events = [99, proto::PeerEventType::EndInitial as i32]
-            .map(|r#type| Ok(PeerEvent { r#type, peer: None }));
+        let events = [99, proto::PeerEventType::EndInitial as i32].map(|r#type| {
+            Ok(PeerEvent {
+                r#type,
+                peer: None,
+                daemon_instance_id: String::new(),
+            })
+        });
         Ok(Response::new(Box::pin(futures::stream::iter(events))))
     }
 

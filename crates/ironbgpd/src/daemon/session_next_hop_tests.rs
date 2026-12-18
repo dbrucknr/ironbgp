@@ -290,6 +290,7 @@ async fn an_originated_route_is_sent_with_each_sessions_own_address() {
             local_pref: None,
             med: None,
             next_hop_requirement: Default::default(),
+            expect_daemon_instance_id: None,
         }))
         .await
         .unwrap();

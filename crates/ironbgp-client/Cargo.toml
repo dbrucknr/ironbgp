@@ -44,6 +44,7 @@ tonic-prost-build = "0.14"
 
 [dev-dependencies]
 proptest = "1"
+tokio = { version = "1", features = ["test-util"] }
 serde_json = "1"
 # Turns on the optional `serde` feature for this crate's own tests. No other
 # workspace member enables it, so without this the serde tests (the TCP MD5

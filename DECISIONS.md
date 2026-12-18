@@ -7367,3 +7367,93 @@ while a test holds the state lock, and with every place for originations taken
 (`management/tests/limits.rs`). `tests/originated_limit.rs`, against the binary: the detail over
 the wire, and another limit and ID after a restart. Negative controls:
 `OriginatedCountAheadOfPlaces`, `OriginatedLimitForgetsWithdrawals`.
+
+---
+
+## ADR-100 — A write can name the daemon process it is for, and a watch stream names the one that serves it
+
+**Date:** 2026-12-18
+**Status:** Accepted (issue #644, gate PR-7).
+
+### Context
+
+Originated routes do not survive a restart, so a controller must notice one and send its
+whole set again. `daemon_instance_id` tells it which process answered, but only
+`ListOriginatedRoutes`, `GetExportStatus` and `CompleteReplay` used it. A gRPC channel
+reconnects by itself: after a restart the next write reached the new process and
+succeeded, and the controller went on believing that its other routes were in place.
+A controller that follows the watch streams had the same gap: a new stream did not say
+whether the process behind it was new.
+
+### Decision
+
+1. **`expect_daemon_instance_id`**, optional, on `OriginateRoute`, `OriginateRoutes`,
+   `WithdrawOriginatedRoute` and `WithdrawOriginatedRoutes`. If it is set and is not this
+   process's ID, the request is refused whole: nothing is applied and nothing is written
+   to the originated-route store. Left out, the calls are as before.
+2. **It is checked once, first.** The ID is fixed for the life of the process, and a
+   request never moves to another one, so the check holds for a batch applied over any
+   number of holds. A batch that a shutdown cuts short is answered `UNAVAILABLE` with the
+   count applied, as before; the next process refuses the old ID.
+3. **The refusal is `FAILED_PRECONDITION` with the detail `WrongDaemonInstance`**, which
+   carries this process's ID. The code is the one `CompleteReplay` already gave for the
+   same mistake and the one for "fix the state, then call again"; the detail (ADR-099)
+   tells it from the other `FAILED_PRECONDITION` of these calls, a next hop required
+   exactly that some peer would not be sent. No other refusal carries it.
+   `CompleteReplay` now carries it too, so a controller has one test for "restarted".
+4. **Set but empty is `INVALID_ARGUMENT`,** as for `CompleteReplay`: a field that was
+   never filled in must not switch the check off.
+5. **A batch names its process once.** The entries are `OriginateRouteRequest` messages
+   and so have the field; setting it on one is `INVALID_ARGUMENT`, even with the right ID.
+   Ignoring it would apply what the caller asked to have refused.
+6. **`FEATURE_EXPECT_DAEMON_INSTANCE`.** An older daemon ignores the field and reports
+   success, so `ironbgp-client` asks for the feature before each such write and sends
+   nothing to a daemon without it.
+7. **In `ironbgp-client` the expectation is set on the client** (`expect_daemon_instance`)
+   and goes with every write from then on. A parameter on four calls can be left out of
+   one of them.
+8. **Both watch streams name the process on their first event,** in a field of their own,
+   `daemon_instance_id`: a `CURRENT`, or `END_INITIAL` where there is nothing to list.
+   The first event rather than `END_INITIAL`, so that a controller can stop before reading
+   a large table. Once is enough, since a stream never outlives its process. It needs no
+   feature: empty means an older daemon. The client gives it as an event of its own,
+   `Instance`, before the one it came with.
+9. **`ironbgp-client` sends HTTP/2 PINGs while a call is open**, after 30 s without a word
+   from the daemon, and gives the connection up 20 s later. A stream whose other end lost
+   power is silent, and so is one on which nothing changes.
+
+### Consequences
+
+- A restart is noticed by the next write or by the end of a stream, not by the next
+  periodic readback. Neither replaces the readback: a controller still compares the whole
+  inventory now and then.
+- It does not fence a late call to the *same* process. A call the controller gave up on
+  carries the right ID. That needs a sequence number, and is left until reconciling is
+  shown not to be enough.
+- Each write with an expectation costs one more round trip, for the feature. The answer is
+  not cached, because the daemon behind a channel can be replaced by an older one. An older
+  daemon that starts between the question and the write still ignores the field.
+- Additive on the wire: an older client never sets the field and skips the new ones; a newer
+  client reads an older daemon's stream without an `Instance` event. Each entry of a batch
+  takes 24 bytes more while the request is decoded.
+
+### Options considered
+
+- **`ABORTED`.** In this API it says that nothing was applied and the same call should be sent
+  again. That is the one thing not to do here.
+- **`FAILED_PRECONDITION` told apart by its text.** Text is for people, and may change.
+- **gRPC metadata** instead of a field. One place for all calls, but outside the schema, so
+  invisible in the reference and to generated clients.
+- **A new event type on the streams.** An older client fails on an event type it does not know,
+  and the stream ends there.
+- **The ID on every event.** 34 bytes on each of millions of events that say the same.
+
+### Evidence
+
+`grpc_expected_instance_tests.rs`: the four calls, with and without the store, each for another
+process, for this one, for none and for an empty ID; the routes against a model and the store's
+file byte for byte; a batch stopped by a shutdown; both streams with and without routes or peers.
+`tests/expected_instance.rs`, against the binary: a restart under a connected controller and
+under a watching one. `ironbgp-client`'s `feature_negotiation.rs` and `dead_connection.rs`.
+Negative controls: `ExpectedInstanceIgnored` in the daemon; in the client, the feature check
+removed and the PINGs removed.

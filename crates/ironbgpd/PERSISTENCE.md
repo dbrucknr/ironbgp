@@ -136,6 +136,12 @@ Run a pass periodically and after any error:
    call `CompleteReplay` with that `daemon_instance_id`. It is safe after every completed pass.
    `FAILED_PRECONDITION` means the daemon has restarted since: start again.
 
+Send the `daemon_instance_id` from step 1 with every change as `expect_daemon_instance_id`
+(ADR-100). A daemon that has restarted since then refuses it, with `FAILED_PRECONDITION` and the
+detail `WrongDaemonInstance`, and applies nothing: start again at once. Without it the change
+succeeds on the new process, and the loss of every other route shows only in step 3 or in the
+next pass.
+
 After a timeout or a lost connection, **assume nothing**: the change may or may not have been made,
 and a late request may still be applied. Read again; convergence comes from repeating the loop.
 

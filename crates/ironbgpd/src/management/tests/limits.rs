@@ -547,6 +547,7 @@ async fn a_withdrawal_gets_through(batch: bool) {
             "/ironbgp.v1.OriginationService/WithdrawOriginatedRoutes",
             proto::WithdrawOriginatedRoutesRequest {
                 prefixes: vec![ORIGINATED.to_owned()],
+                expect_daemon_instance_id: None,
             },
         )
         .await
@@ -557,6 +558,7 @@ async fn a_withdrawal_gets_through(batch: bool) {
             "/ironbgp.v1.OriginationService/WithdrawOriginatedRoute",
             proto::WithdrawOriginatedRouteRequest {
                 prefix: ORIGINATED.to_owned(),
+                expect_daemon_instance_id: None,
             },
         )
         .await
@@ -690,6 +692,7 @@ async fn calls_whose_answers_are_not_read_hold_their_places() {
     let prefix = ORIGINATED.to_owned();
     let withdrawal = || proto::WithdrawOriginatedRouteRequest {
         prefix: prefix.clone(),
+        expect_daemon_instance_id: None,
     };
     for i in 0..=Lane::Withdraw.places() {
         let answer = tokio::time::timeout(WAIT, unread(&slow, withdraw, withdrawal()))
