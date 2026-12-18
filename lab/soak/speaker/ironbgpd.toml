@@ -1,7 +1,7 @@
 # ironbgpd in the origination soak: origination only, with the settings
 # PILOT_RUNBOOK.md reviews for a controller-fed speaker. Lab values only:
-# RFC 5398 AS numbers, RFC 5737 and RFC 3849 addresses. The runner replaces
-# @MAX_ROUTES_V4@ and writes the result into the run directory.
+# RFC 5398 AS numbers, RFC 5737 and RFC 3849 addresses. The runner fills
+# in the originated-route limit and writes the result into the run directory.
 
 [daemon]
 local_as   = 64496

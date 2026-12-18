@@ -208,7 +208,7 @@ async fn facts(a: &Args, repo: &Path) -> serde_json::Value {
         first_line("docker", &["inspect", "-f", "{{.Id}}", &name]).await
     };
     json!({
-        "revision of the harness": first_line("git", &["-C", &repo, "describe", "--always", "--dirty", "--abbrev=40"]).await,
+        "revision of the harness": first_line("git", &["-C", &repo, "describe", "--always", "--dirty", "--abbrev=40", "--exclude=*"]).await,
         "ironbgpd image": format!("{} {}", a.speaker_image, image(a.speaker_image.clone()).await),
         "kernel": first_line("uname", &["-sr"]).await,
         "processors": first_line("nproc", &["--all"]).await,
@@ -643,5 +643,14 @@ mod tests {
         let c = speaker_config("a = @MAX_ROUTES_V4@\n", &p).unwrap();
         assert_eq!(c, "a = 602\n");
         assert!(speaker_config("a = 1\n", &p).is_err());
+        let lab = include_str!("../../../../lab/soak/speaker/ironbgpd.toml");
+        let c = speaker_config(lab, &p).unwrap();
+        assert!(c.contains("max_originated_routes_v4     = 602\n"), "{c}");
+    }
+
+    #[test]
+    fn the_reviewed_list_can_be_read() {
+        let list = include_str!("../../../../lab/soak/reviewed-log-types.tsv");
+        assert!(!reviewed(list).unwrap().is_empty());
     }
 }
