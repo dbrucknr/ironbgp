@@ -156,18 +156,28 @@ impl Daemon {
         if self.exit.is_none()
             && let Ok(Some(status)) = self.child.0.try_wait()
         {
-            let mut how = status.signal().map_or_else(
+            let how = status.signal().map_or_else(
                 || status.to_string(),
                 |signal| format!("killed by signal {signal}"),
             );
-            if let Some(scope) = &self.scope
-                && let Some(result) = scope_result(scope)
-            {
-                how = format!("{how}; its memory cap: {result}");
-            }
             self.exit = Some(how);
         }
         self.exit.clone()
+    }
+
+    /// Whether it was killed for reaching its memory cap, by systemd's account
+    /// of its scope, which can come a moment after the exit.
+    pub async fn ran_out_of_memory(&self) -> bool {
+        let Some(scope) = &self.scope else {
+            return false;
+        };
+        for _ in 0..50 {
+            if scope_result(scope).as_deref() == Some("oom-kill") {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        false
     }
 
     pub fn rss_mib(&self) -> Option<f64> {
@@ -204,7 +214,7 @@ impl Daemon {
             .expect("its log can be written");
     }
 
-    /// SIGKILL, for the negative control.
+    /// SIGKILL, for the negative controls.
     pub fn kill(&mut self) {
         let _ = self.child.0.kill();
     }
@@ -309,8 +319,9 @@ pub async fn refused(afi: Afi) -> Result<u64, String> {
         "ironbgpd_originated_routes_refused_total{{afi=\"{}\"}}",
         afi.label()
     );
+    let count = host::metric(&text, &name).ok_or_else(|| format!("no {name} in its metrics"))?;
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    Ok(host::metric(&text, &name).unwrap_or(0.0) as u64)
+    Ok(count as u64)
 }
 
 #[cfg(test)]

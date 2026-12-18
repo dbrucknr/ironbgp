@@ -283,7 +283,7 @@ Linux only, no Docker. It writes `target/limits/results.md`.
 | Command | What it does |
 |---|---|
 | `limits climb` | Takes one table size after another (`--steps`, then on by `--beyond` until something gives) through: load, replace, withdraw some, lose the session and reload, run into the route limit, withdraw all. Each step has a daemon of its own. Stops at the first that fails and says which component gave out; late urgent blocks fail a step too, but the climb goes on |
-| `limits exhaust --memory-cap-mib N` | No route limit, and the daemon alone under a memory cap (a systemd user scope, no swap). Reports what happens when it runs out; there is no verdict |
+| `limits exhaust --memory-cap-mib N` | No route limit, and the daemon alone under a memory cap (a systemd user scope, no swap). Reports what happens when it runs out, or that it did not by `--exhaust-max` routes; what ironbgpd does is not judged. Fails if the run shows neither: the host's memory guard or the receiver stopped it, or ironbgpd ended for another reason |
 | `limits bursts` | On a full table, bursts of 1k to 1M routes: announce, withdraw, announce with other attributes, withdraw, announce again, withdraw half, with no pause, on one connection, on several with routes of their own, and on several changing the same routes |
 | `limits controls` | The negative controls, below |
 
@@ -330,7 +330,9 @@ one, a wrong attribute, late blocks, memory still in use, a session reset nobody
 reported, one that comes in place of the Hold Timer's, a limit that does not
 refuse, a refusal not reported, an error in the
 daemon's log, a receiver that never reads again, and a killed daemon. A control
-passes only if the checks named for it fail and no other does.
+passes only if the checks named for it fail and no other does. It also runs
+`exhaust` to each of its ends, and confirms that a run that shows nothing fails
+and says why.
 
 It can't show: what a router does with the routes; loss or delay on a real
 link, since the session runs over loopback; or, when a step fails with the
