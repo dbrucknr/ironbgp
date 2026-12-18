@@ -8,7 +8,7 @@
 //! receiver does what a router's session does up to the point of installing a
 //! route, and nothing more, so that ironbgpd gives out first.
 //!
-//! **What that costs the evidence.** The decoder ([`wire`](crate::wire)) is
+//! **What that costs the evidence.** The decoder ([`wire`]) is
 //! written from the RFCs and shares nothing with ironbgp's, but both have the
 //! same authors. Agreement with BIRD, FRR and other implementations is shown by
 //! `capacity`, the interop suite and the lab, not here.

@@ -35,6 +35,7 @@ struct Control {
     may_fail: &'static [&'static str],
 }
 
+#[allow(clippy::too_many_lines)] // a table
 fn all(o: &Options) -> Vec<Control> {
     let none = Sabotage::default();
     // In the second half of the burst, which stays, and in the first, which is
@@ -106,6 +107,15 @@ fn all(o: &Options) -> Vec<Control> {
             burst(Interference::Reset),
             none,
             &["session"],
+        ),
+        control(
+            "a limit that does not refuse",
+            Scenario::Climb,
+            Sabotage {
+                no_limit: true,
+                ..none
+            },
+            &["limit"],
         ),
         control(
             "a refusal the client did not report",

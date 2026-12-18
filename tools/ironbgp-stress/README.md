@@ -304,10 +304,9 @@ allowed; on one connection, only one is.
 
 Each has a negative control, run by `limits controls`: a lost route, a stale
 one, a wrong attribute, late blocks, memory still in use, a session reset nobody
-reported, a refusal not reported, an error in the daemon's log, a
-receiver that never reads again, and a
-killed daemon. A control passes only if the checks named for it fail and no
-other does.
+reported, a limit that does not refuse, a refusal not reported, an error in the
+daemon's log, a receiver that never reads again, and a killed daemon. A control
+passes only if the checks named for it fail and no other does.
 
 It can't show: what a router does with the routes; loss or delay on a real
 link, since the session runs over loopback; or, when a step fails with the
