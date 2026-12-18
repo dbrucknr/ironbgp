@@ -126,6 +126,18 @@ the Forwarding State bit, …` means the record was never written. The
 procedure and its limits:
 [PILOT_RUNBOOK.md, Planned restart and upgrade](https://github.com/dbrucknr/ironbgp/blob/main/PILOT_RUNBOOK.md#5-planned-restart-and-upgrade).
 
+## Near the limit on originated routes
+
+Only with `max_originated_routes_v4` or `max_originated_routes_v6` set
+([ADR-093](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md)).
+**Don't restart the daemon**: nothing is wrong with the routes it has, and a
+restart loses all of them.
+
+| Confirm | Cause | Fix |
+|---|---|---|
+| `/readyz` degraded with `originated_routes_near_limit`; log `originated routes are near their limit; …` (WARN) with `originated` and `limit` | The family is at `originated_routes_warn_percent` (default 90) of its limit or above | Withdraw routes that are no longer needed, or plan a higher limit: raise the router's maximum-prefix first, check the host's memory, then restart when losing the table is acceptable |
+| A call fails with `RESOURCE_EXHAUSTED` naming the setting; `ironbgpd_originated_routes_refused_total` rises; log `originations refused: …` (WARN, at most every 10 s) | The call would have passed the limit, so none of it was applied | The same. These routes are not in place until a call for them succeeds |
+
 ## A watch stream ends with "fell behind"
 
 A client of `WatchPeers` (or `ironbgp watch peers`) gets the error

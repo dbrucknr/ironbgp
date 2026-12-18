@@ -1179,6 +1179,12 @@ service OriginationService {
   ///   FAILED_PRECONDITION — next_hop_requirement is EXACT and an established
   ///                      peer would be sent this route with a different next
   ///                      hop; nothing was originated
+  ///   RESOURCE_EXHAUSTED — the route is new and would take its family past
+  ///                      the daemon's max_originated_routes_v4/_v6; nothing
+  ///                      was originated, and the routes originated before
+  ///                      stay. The message names the limit and the count.
+  ///                      Replacing a route that is already originated is
+  ///                      never refused for this
   rpc OriginateRoute(OriginateRouteRequest) returns (OriginateRouteResponse);
 
   /// Batch variant of OriginateRoute. Every entry is checked before any is
@@ -1209,6 +1215,12 @@ service OriginationService {
   ///                      entry of the batch was originated
   ///   FAILED_PRECONDITION — any EXACT entry cannot be honoured (see
   ///                      OriginateRoute); no entry of the batch was originated
+  ///   RESOURCE_EXHAUSTED — the prefixes of the batch that are not originated
+  ///                      yet, each counted once, would take a family past the
+  ///                      daemon's max_originated_routes_v4/_v6; no entry of
+  ///                      the batch, of either family, was originated. Near the
+  ///                      limit, what other calls in progress may still add
+  ///                      counts too
   ///   UNAVAILABLE — the daemon began to shut down while applying the batch:
   ///                      the message says how many entries, from the first
   ///                      in request order, were originated; the rest were not
