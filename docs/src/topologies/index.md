@@ -47,7 +47,7 @@ The longer walkthrough is
 ```text
  bridge 172.20.0.0/24
  ┌──────────────────────┐   eBGP   ┌───────────────────────────┐
- │ gobgpd  172.20.0.10  │◀────────▶│ ironbgpd     172.20.0.11  │──▶ host 127.0.0.1:51200 (gRPC)
+ │ gobgpd  172.20.0.10  │◀────────▶│ ironbgpd     172.20.0.11  │──▶ host 127.0.0.1:50051 (gRPC)
  └──────────────────────┘          └───────────────────────────┘
 ```
 
@@ -91,7 +91,7 @@ services:
       - ./config.toml:/etc/ironbgpd/config.toml:ro
     command: ["/etc/ironbgpd/config.toml"]
     ports:
-      - "127.0.0.1:51200:51200"   # gRPC management API, host loopback only
+      - "127.0.0.1:50051:50051"   # gRPC management API: host loopback only, never wider without mutual TLS
     cap_add:
       - NET_ADMIN       # required for kernel route installation (RTPROT_BGP)
     networks:
@@ -142,7 +142,7 @@ networks:
 [daemon]
 local_as  = 65002
 bgp_id    = "10.0.0.2"
-grpc_port = 51200
+health_port = 9180   # what the image's HEALTHCHECK asks; loopback, not published
 # Needed for the published port: the default is loopback inside the container.
 # Unauthenticated, so for a throwaway lab only; otherwise use mutual TLS
 # (crates/ironbgpd/README.md, "Securing the management API").
@@ -157,7 +157,7 @@ export_default = "accept"
 
 `NET_ADMIN` is only needed for kernel route installation; omit it when
 ironbgpd only collects routes or applies policy. Then
-`cargo run -q -p ironbgp -- --address http://127.0.0.1:51200 peer list`.
+`cargo run -q -p ironbgp -- --address http://127.0.0.1:50051 peer list`.
 
 ## The end-to-end suite
 
