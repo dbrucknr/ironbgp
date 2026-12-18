@@ -41,6 +41,7 @@ fn cease(subcode: CeaseError) -> BgpMessage {
 /// The peer closes the connection because it keeps the other one (§6.8).
 fn discard(peer: MockPeer) {
     say(&peer, cease(CeaseError::ConnectionCollisionResolution));
+    drop(peer);
 }
 
 /// How a collision leaves the session with one connection of two.
