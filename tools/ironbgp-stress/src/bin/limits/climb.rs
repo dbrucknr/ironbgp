@@ -309,12 +309,14 @@ pub async fn exhaust(options: &Options, guard: &Guard, dir: &Path, cap_mib: u32)
         "{end} after {applied} routes were accepted in {:.1} s",
         (last - t0).as_secs_f64()
     ));
-    case.notes.push(format!(
-        "the receiver held at least {held} routes before, {} after; sessions \
-         ended: {:?}",
-        rig.receiver.state().table.len(),
-        rig.session_ends()
-    ));
+    {
+        let s = rig.receiver.state();
+        case.notes.push(format!(
+            "the receiver held at least {held} routes before, {} after; sessions ended: {:?}",
+            s.table.len(),
+            s.ends()
+        ));
+    }
     case.figures.insert("routes", f64::from(applied));
     case
 }

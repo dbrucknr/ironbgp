@@ -138,6 +138,15 @@ impl State {
         self.attributes.iter().map(|(a, _)| a)
     }
 
+    /// Why each session that ended did.
+    pub fn ends(&self) -> Vec<String> {
+        let ends = self.sessions.iter().filter_map(|e| match &e.change {
+            SessionChange::Ended(why) => Some(why.clone()),
+            SessionChange::Established => None,
+        });
+        ends.collect()
+    }
+
     /// When the table came to equal the target set by [`Receiver::aim`].
     pub fn reached(&self) -> Option<Instant> {
         self.reached
@@ -309,6 +318,8 @@ impl Receiver {
         })
     }
 
+    /// The state, locked: ask for it once in a statement. A second guard taken
+    /// while the first lives would wait for ever.
     pub fn state(&self) -> MutexGuard<'_, State> {
         self.shared.lock()
     }
@@ -629,12 +640,7 @@ mod tests {
     }
 
     fn ends(r: &Receiver) -> Vec<String> {
-        let s = r.state();
-        let ends = s.sessions.iter().filter_map(|e| match &e.change {
-            SessionChange::Ended(why) => Some(why.clone()),
-            SessionChange::Established => None,
-        });
-        ends.collect()
+        r.state().ends()
     }
 
     async fn ended(r: &Receiver) -> bool {
