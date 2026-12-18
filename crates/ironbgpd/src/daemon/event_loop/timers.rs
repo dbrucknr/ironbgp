@@ -149,6 +149,7 @@ pub(super) async fn on_heartbeat(state: &Arc<RwLock<DaemonState>>) {
             s.rib.originated_routes.len(),
             s.rib.originated_routes_v6.len(),
         );
+        s.originated_limit.log_changes(Instant::now());
         s.publish_rpki_answer_records();
         if !s.has_outbound_work() {
             return;

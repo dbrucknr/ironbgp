@@ -4,7 +4,9 @@
 use super::*;
 use crate::config::Config;
 
-const BASE: &str = "[daemon]\nlocal_as = 65001\nbgp_id = \"10.0.0.1\"\n";
+/// With the limits whose absence is itself a warning (ADR-093).
+const BASE: &str = "[daemon]\nlocal_as = 65001\nbgp_id = \"10.0.0.1\"\n\
+                    max_originated_routes_v4 = 1000\nmax_originated_routes_v6 = 1000\n";
 
 /// A configuration from `[daemon]` extras and `[[peers]]` bodies. Each peer
 /// gets `address` and `remote_as` unless it sets them.
@@ -882,4 +884,65 @@ fn negative_control_restart_marker_not_required() {
         outcome.is_err(),
         "the check must catch the dropped requirement"
     );
+}
+
+// ── The limit on originated routes (ADR-093) ────────────────────────────────
+
+/// #621: "`ironbgpd check` warns when no limit is set". The warning names what
+/// is unset, and there is none once both are set.
+#[test]
+fn an_unset_limit_on_originated_routes_is_a_warning() {
+    const MINIMAL: &str = "[daemon]\nlocal_as = 65001\nbgp_id = \"10.0.0.1\"\n";
+    for (set, named) in [
+        (
+            "",
+            Some("[daemon] max_originated_routes_v4/max_originated_routes_v6: is not set"),
+        ),
+        (
+            "max_originated_routes_v4 = 5\n",
+            Some("[daemon] max_originated_routes_v6: is not set"),
+        ),
+        (
+            "max_originated_routes_v6 = 5\n",
+            Some("[daemon] max_originated_routes_v4: is not set"),
+        ),
+        (
+            "max_originated_routes_v4 = 5\nmax_originated_routes_v6 = 5\n",
+            None,
+        ),
+    ] {
+        let config: Config = toml::from_str(&format!("{MINIMAL}{set}")).unwrap();
+        let report = config.validate();
+        assert!(report.is_valid(), "{set:?}: {report}");
+        let found = report.warning_lines();
+        match named {
+            Some(named) => assert!(
+                found.len() == 1 && found[0].contains(named),
+                "{set:?}: {found:?}"
+            ),
+            None => assert!(found.is_empty(), "{set:?}: {found:?}"),
+        }
+    }
+}
+
+/// 0 would read as "no limit" to some and "originate nothing" to others, so
+/// it is refused; the percentage is one.
+#[test]
+fn the_limits_on_originated_routes_are_at_least_one_and_the_fraction_a_percentage() {
+    for field in ["max_originated_routes_v4", "max_originated_routes_v6"] {
+        let text = format!("[daemon]\nlocal_as = 65001\nbgp_id = \"10.0.0.1\"\n{field} = 0\n");
+        let error = toml::from_str::<Config>(&text).err().unwrap().to_string();
+        assert!(error.contains("nonzero"), "{error}");
+    }
+    for bad in [0, 101, 255] {
+        assert_one_error(
+            &format!("originated_routes_warn_percent = {bad}"),
+            &[],
+            "originated_routes_warn_percent: ",
+        );
+    }
+    for ok in [1, 100] {
+        assert!(errors(&format!("originated_routes_warn_percent = {ok}"), &[]).is_empty());
+    }
+    assert_eq!(config("", &[]).daemon.originated_routes_warn_percent, 90);
 }

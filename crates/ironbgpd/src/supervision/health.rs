@@ -109,11 +109,14 @@ pub(crate) enum Condition {
     /// cannot tell a restart from a first start, and clears the R bit as a
     /// fallback (#531).
     RestartDetectionUnavailable,
+    /// A family has originated at least `originated_routes_warn_percent` of
+    /// its limit: new routes will soon be refused (ADR-093).
+    OriginatedRoutesNearLimit,
 }
 
 impl Condition {
     /// Every condition, so that each has a metric series from the start.
-    pub(crate) const ALL: [Self; 21] = [
+    pub(crate) const ALL: [Self; 22] = [
         Self::BgpListenerDown(ListenerFamily::Ipv4),
         Self::BgpListenerDown(ListenerFamily::Ipv6),
         Self::RpkiCacheDisconnected,
@@ -135,6 +138,7 @@ impl Condition {
         Self::OriginatedStoreUnusable,
         Self::OriginatedStoreFailed,
         Self::RestartDetectionUnavailable,
+        Self::OriginatedRoutesNearLimit,
     ];
 
     /// The stable, machine-readable reason code.
@@ -161,6 +165,7 @@ impl Condition {
             Self::OriginatedStoreUnusable => "originated_store_unusable",
             Self::OriginatedStoreFailed => "originated_store_failed",
             Self::RestartDetectionUnavailable => "restart_detection_unavailable",
+            Self::OriginatedRoutesNearLimit => "originated_routes_near_limit",
         }
     }
 }
