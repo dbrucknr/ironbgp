@@ -136,6 +136,7 @@ async fn phases(
 
     // At rest, with the table full.
     rig.start_urgent(None)?;
+    rig.mark();
     let t = Instant::now();
     tokio::time::sleep(REST).await;
     rig.stop_urgent().await;
@@ -203,6 +204,7 @@ async fn at_the_limit(rig: &mut Rig<'_>, routes: u32, sabotage: Sabotage) -> Res
 
     // As many as the step withdrew, so that there is room for `HEADROOM` more.
     let held = changes(o, routes);
+    rig.mark();
     rig.send(Set::Burst, 0..held, Some(2)).await;
     let t = Instant::now();
     // One route more than that, in one request.
