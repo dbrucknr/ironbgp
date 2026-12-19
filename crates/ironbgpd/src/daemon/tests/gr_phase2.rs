@@ -709,8 +709,8 @@ fn eor_prunes_stale_v6_routes_not_refreshed_by_peer() {
 /// `on_gr_deadline_expired` must propagate withdrawals to other
 /// established IPv6-capable peers for IPv6 routes that were only
 /// reachable via the expired peer — regression guard for the gap where
-/// only the v4 side was re-propagated (TODO.md GR known-gaps item 6,
-/// closed 2026-07-03; mirrors `deadline_expiry_propagates_withdrawal_
+/// only the v4 side was re-propagated (closed
+/// 2026-07-03; mirrors `deadline_expiry_propagates_withdrawal_
 /// to_observer` above, for IPv6).
 #[test]
 fn deadline_expiry_propagates_v6_withdrawal_to_observer() {

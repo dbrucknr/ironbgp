@@ -2791,8 +2791,8 @@ impl RoleHarness {
     }
 }
 
-/// Harness for the adversarial-input / fault-injection e2e tests (TODO.md
-/// Tier 3 #11) — three containers: a well-behaved GoBGP **control** peer
+/// Harness for the adversarial-input / fault-injection e2e tests
+/// — three containers: a well-behaved GoBGP **control** peer
 /// (proves ironbgpd stays healthy throughout each scenario) and the
 /// adversarial [`MOCK_BGP_FAULT_PEER_IMAGE`] (see
 /// `src/bin/mock_bgp_fault_peer.rs`), plus ironbgpd itself.

@@ -487,8 +487,7 @@ async fn test_codec_error_emits_terminated() {
 // initiates a fresh TCP connect.
 //
 // Lines 147-148 and 227-228 (TcpFailed recovery when a TCP *send* fails) are not
-// covered here — they require injecting a broken writer, which needs the
-// BgpTransport trait refactor documented in TODO.md.
+// covered here — they require injecting a broken writer.
 
 #[tokio::test(start_paused = true)]
 async fn test_connect_retry_timer_fires_initiates_reconnect() {

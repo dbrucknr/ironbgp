@@ -22,7 +22,7 @@
 //! fails the scenario. (Before #95 this peer silently decoded 4-octet bytes
 //! and proved only the *logical* downgrade decision.) Real interop against a
 //! third-party 2-byte-only implementation (e.g. GoBGP `--as2`) remains
-//! untested; see `TODO.md`.
+//! untested (#191).
 //!
 //! Listens on `:179` and, on the accepted connection, plays one of two roles
 //! selected by its only argument:

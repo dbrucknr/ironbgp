@@ -352,7 +352,7 @@ Measured at 2.9M IPv4 /24s on an NVMe workstation disk: about 9 ms per
   [Set up Graceful Restart](../deploy/graceful-restart.md#the-router-side).
 - **Kernel routes are not kept across a restart.** Startup removes them (log:
   `removing stale BGP routes v4=… v6=…`), so F = 1 is refused with
-  `fib_install = true` (`TODO.md`).
+  `fib_install = true` ([#314](https://github.com/dbrucknr/ironbgp/issues/314)).
 
 ## Where it is tested
 

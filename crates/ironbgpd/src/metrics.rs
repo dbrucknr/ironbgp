@@ -191,8 +191,8 @@
 // (the common case — transit/blackhole upstreams rarely change) this is a
 // non-issue. For deployments that add/remove peers frequently via the
 // dynamic-peer gRPC API, this means the Prometheus registry accumulates one
-// stale zeroed series per removed peer for the lifetime of the process. See
-// TODO.md for the tracked follow-up (prune series on RemovePeer).
+// stale zeroed series per removed peer for the lifetime of the process. Issue
+// #243 tracks removing the series on RemovePeer.
 //
 // Registration note: every gauge/counter above is created lazily — the first
 // time a peer's label value is used. A peer that is *configured* but never
@@ -835,7 +835,7 @@ impl FibOp {
 ///
 /// This reflects only *this process's* FIB bookkeeping since startup; it does
 /// not reconcile against any kernel FIB state a prior ironbgpd process may
-/// have left behind (see TODO.md's documented external-reconciliation gap).
+/// have left behind (#240).
 pub fn init_fib_routes_installed() {
     metrics::gauge!("ironbgpd_bgp_fib_routes_installed", "afi" => "ipv4").set(0.0);
     metrics::gauge!("ironbgpd_bgp_fib_routes_installed", "afi" => "ipv6").set(0.0);
@@ -899,7 +899,7 @@ pub fn on_fib_write(afi: &'static str, op: FibOp, success: bool) {
 ///
 /// Deliberately excludes: RFC 7999 BLACKHOLE-community routes (bypass policy
 /// entirely by design), RFC 4271 transport-level drops, and export-side
-/// policy rejects (not yet instrumented — see TODO.md). This metric answers
+/// policy rejects (not yet instrumented, #242). This metric answers
 /// "is my import policy rejecting routes I expect to accept," not "how many
 /// routes total did I not use."
 ///
