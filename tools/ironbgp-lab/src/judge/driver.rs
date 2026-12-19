@@ -108,6 +108,28 @@ pub enum Mutant {
     /// well-formed JSON with a route taken out. The read must not count as
     /// the router's table: `harness.router_read`.
     ShortRead(u64),
+    /// Not the driver's: the router in a limit scenario has no limit
+    /// (`router-limit:1`), or ends the session at it whatever the scenario
+    /// asks for (`router-limit:2`): `judge.limit.router`.
+    RouterLimit(u64),
+    /// Not the driver's: `limit-own` with ironbgpd's own limits left out of
+    /// its configuration: `judge.limit.own`. `no-own-limit:1`.
+    NoOwnLimit(u64),
+    /// The controller never goes back below the router's limit, though it
+    /// means to: `judge.limit.recovery`. `limit-no-withdraw:1`.
+    LimitNoWithdraw(u64),
+}
+
+/// The answer to a call that may pass ironbgpd's limit on originated routes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Try {
+    Accepted,
+    /// The status code, and the IPv4 limit in the refusal's
+    /// `OriginationLimitExceeded` detail, if it had one.
+    Refused {
+        code: String,
+        limit: Option<u64>,
+    },
 }
 
 impl Mutant {
@@ -143,6 +165,9 @@ impl Mutant {
             "stop-restarts" => Mutant::StopRestarts(n),
             "keep" => Mutant::Keep(n),
             "short-read" if n <= 2 => Mutant::ShortRead(n),
+            "router-limit" if n <= 2 => Mutant::RouterLimit(n),
+            "no-own-limit" => Mutant::NoOwnLimit(n),
+            "limit-no-withdraw" => Mutant::LimitNoWithdraw(n),
             _ => return Err(format!("mutant {s:?}: unknown kind")),
         })
     }
@@ -165,6 +190,9 @@ impl Mutant {
             Mutant::StopRestarts(_) => super::corrected::RECOVERED,
             Mutant::GrWithdrawStop(_) => "judge.gr.retained",
             Mutant::NoCompleteReplay(_) => "judge.gr.eor",
+            Mutant::RouterLimit(_) => super::limit::ROUTER,
+            Mutant::NoOwnLimit(_) => super::limit::OWN,
+            Mutant::LimitNoWithdraw(_) => super::limit::RECOVERY,
         }
     }
 
@@ -182,6 +210,9 @@ impl Mutant {
                 | Mutant::HostLossNoisy(_)
                 | Mutant::StopRestarts(_)
                 | Mutant::ShortRead(_)
+                | Mutant::RouterLimit(_)
+                | Mutant::NoOwnLimit(_)
+                | Mutant::LimitNoWithdraw(_)
         )
     }
 
@@ -658,6 +689,72 @@ impl Driver {
             self.send(phase, chunk.to_vec(), None).await?;
         }
         Ok(())
+    }
+
+    /// Asks for `reqs` (announcements) in one RPC that may pass ironbgpd's
+    /// own limit on originated routes. Refused, nothing of it enters the
+    /// ledger but a note: the controller was told it is not in place, so the
+    /// router must not have it either. Accepted, it is recorded with the time
+    /// before the call, as every request.
+    ///
+    /// # Errors
+    ///
+    /// When the call fails otherwise, or the ledger cannot be written.
+    pub async fn try_announce(&mut self, phase: &str, reqs: Vec<Req>) -> Result<Try, String> {
+        use ironbgp_client::error::ClientError;
+        let t = now();
+        let ps: Vec<_> = reqs
+            .iter()
+            .filter_map(|r| match r {
+                Req::Announce(p, a) => Some(params(p, a)),
+                Req::Withdraw(_) => None,
+            })
+            .collect();
+        let answer = tokio::time::timeout(RPC_TIMEOUT, self.client.originate_routes(ps))
+            .await
+            .map_err(|_| format!("{phase}: no answer"))?;
+        match answer {
+            Ok(_) => {
+                for r in reqs {
+                    let Req::Announce(p, a) = r else { continue };
+                    self.record(
+                        t,
+                        phase,
+                        What::Announce {
+                            prefix: p,
+                            attrs: a.clone(),
+                        },
+                    )?;
+                    self.wanted.insert(p, a);
+                }
+                self.flush()?;
+                Ok(Try::Accepted)
+            }
+            Err(ClientError::Rpc(s)) if format!("{:?}", s.code()) != "Unavailable" => {
+                let code = format!("{:?}", s.code());
+                self.note(phase, &format!("refused, {code}: {}", s.message()))?;
+                let limit = ClientError::Rpc(s)
+                    .origination_limit_exceeded()
+                    .and_then(|d| d.ipv4)
+                    .map(|l| l.max_routes);
+                Ok(Try::Refused { code, limit })
+            }
+            Err(e) => Err(format!("{phase}: {e}")),
+        }
+    }
+
+    /// Whether ironbgpd originates exactly the prefixes the controller wants.
+    ///
+    /// # Errors
+    ///
+    /// When the table cannot be read.
+    pub async fn originated_exact(&mut self) -> Result<bool, String> {
+        let held: std::collections::BTreeSet<String> = rpc(self.client.list_originated_routes())
+            .await?
+            .into_iter()
+            .map(|r| r.prefix.to_string())
+            .collect();
+        Ok(held == self.wanted.keys().map(ToString::to_string).collect())
     }
 
     /// Records a change of the controller's desired set that it cannot send:
@@ -1157,6 +1254,10 @@ mod tests {
         assert!(Mutant::parse("short-read:3").is_err());
         assert_eq!(Mutant::ShortRead(1).must_fail(), "harness.router_read");
         assert!(!Mutant::ShortRead(1).per_family());
+        assert_eq!(Mutant::parse("router-limit:2"), Ok(Mutant::RouterLimit(2)));
+        assert!(Mutant::parse("router-limit:3").is_err());
+        assert_eq!(Mutant::NoOwnLimit(1).must_fail(), "judge.limit.own");
+        assert!(!Mutant::LimitNoWithdraw(1).per_family());
         assert!(Mutant::parse("drop:0").is_err());
         assert!(Mutant::parse("drop").is_err());
         assert!(Mutant::parse("teleport:2").is_err());

@@ -22,6 +22,7 @@ use tokio::io::AsyncReadExt;
 
 use super::bmp;
 use super::junos;
+use super::limit::{self, Counted, Held};
 use super::model::{Family, Net, PeerRoute, SPEAKER_V4, SPEAKER_V6};
 use super::rib::{self, Rib};
 use super::run::TSHARK_IMAGE;
@@ -201,6 +202,144 @@ impl Router {
         self.cli(&format!("clear bgp {SPEAKER_V4}"))
             .await
             .map(|_| ())
+    }
+
+    /// How many sessions the router counts with the speaker since its BGP
+    /// started.
+    ///
+    /// # Errors
+    ///
+    /// When the router cannot be asked or its answer not read.
+    pub async fn sessions_so_far(&self) -> Result<usize, String> {
+        match self.kind {
+            Kind::Frr => {
+                let text = self
+                    .cli(&format!("show bgp neighbors {SPEAKER_V4} json"))
+                    .await?;
+                let v: serde_json::Value =
+                    serde_json::from_str(&text).map_err(|e| format!("neighbor JSON: {e}"))?;
+                v.get(SPEAKER_V4.to_string())
+                    .and_then(|n| n.get("connectionsEstablished"))
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| "no connectionsEstablished".to_owned())
+            }
+            Kind::Xrd => {
+                let text = self.cli(&format!("show bgp neighbor {SPEAKER_V4}")).await?;
+                parse_connections(&text).ok_or_else(|| "no Connections established".to_owned())
+            }
+            Kind::Vjunos => {
+                let n = self
+                    .junos_neighbor()
+                    .await?
+                    .ok_or("Junos lists no such neighbour")?;
+                Ok(n.flaps + usize::from(n.state == "Established"))
+            }
+        }
+    }
+
+    /// Has the router bring its table in line with what the speaker has for
+    /// it, the session staying up: `clear bgp ... soft in`, which asks with a
+    /// ROUTE-REFRESH (RFC 2918) where nothing is kept.
+    ///
+    /// # Errors
+    ///
+    /// When the router refuses or cannot be asked.
+    pub async fn refresh_in(&self) -> Result<(), String> {
+        match self.kind {
+            Kind::Frr => self.cli(&format!("clear bgp {SPEAKER_V4} soft in")).await,
+            Kind::Xrd => {
+                self.cli(&format!("clear bgp ipv4 unicast {SPEAKER_V4} soft in"))
+                    .await
+            }
+            Kind::Vjunos => {
+                self.junos()?
+                    .raw(&format!("clear bgp neighbor {SPEAKER_V4} soft-inbound"))
+                    .await
+            }
+        }
+        .map(|_| ())
+    }
+
+    /// `limit-counts`: the limit that ends the session changed from one that
+    /// counts `old` routes to one that counts `new`.
+    ///
+    /// # Errors
+    ///
+    /// When the router refuses the change, or has only one statement.
+    pub async fn count_instead(&self, old: Counted, new: Counted) -> Result<(), String> {
+        match self.kind {
+            Kind::Frr => {
+                let mut args = vec![
+                    "vtysh",
+                    "-c",
+                    "configure terminal",
+                    "-c",
+                    "router bgp 64497",
+                ];
+                let line = limit::frr_line(new);
+                for af in ["address-family ipv4 unicast", "address-family ipv6 unicast"] {
+                    args.extend(["-c", af, "-c", &line, "-c", "exit-address-family"]);
+                }
+                docker_exec(&self.container, &args, Duration::from_secs(30))
+                    .await
+                    .map(|_| ())
+            }
+            Kind::Xrd => Err("XR has one limit statement".into()),
+            Kind::Vjunos => {
+                self.junos()?
+                    .configure(&limit::junos_change(old, new))
+                    .await
+            }
+        }
+    }
+
+    /// What the router holds from the speaker, per family, read while the
+    /// scenario goes on: the selected routes, and the forwarding table where
+    /// the lab has one. XR's come from its CLI, not BMP, whose advertisement
+    /// interval would put them 15 s behind.
+    ///
+    /// # Errors
+    ///
+    /// When the router cannot be asked or a reply is not whole.
+    pub async fn held(&self) -> Result<BTreeMap<Family, Held>, String> {
+        let mut out = BTreeMap::new();
+        if self.kind == Kind::Xrd {
+            for f in Family::ALL {
+                let afi = f.name();
+                let rib = self.show(&format!("show route {afi} bgp")).await?;
+                let cef = self.show(&format!("show cef {afi}")).await?;
+                out.insert(
+                    f,
+                    Held {
+                        selected: xr_prefixes(f, &rib),
+                        stale: 0,
+                        fib: Some(xr_prefixes(f, &cef)),
+                    },
+                );
+            }
+            return Ok(out);
+        }
+        let (ribs, _) = self.read(None, "held").await?;
+        for (f, rib) in ribs {
+            let fib = if self.kind == Kind::Vjunos {
+                let cli = self.junos()?;
+                let table = cli.json(&junos::forwarding_command(f)).await?;
+                let summary = cli.json(&junos::forwarding_summary_command(f)).await?;
+                Some(junos::discarded(f, &table, &summary)?.0)
+            } else {
+                None
+            };
+            out.insert(
+                f,
+                Held {
+                    selected: rib.routes.into_keys().collect(),
+                    stale: rib.stale.len(),
+                    fib,
+                },
+            );
+        }
+        Ok(out)
     }
 
     /// Restarts the router's BGP process. FRR: bgpd is killed (SIGKILL)
@@ -586,6 +725,21 @@ impl Router {
             Err(problems.into_iter().take(10).collect::<Vec<_>>().join("; "))
         }
     }
+}
+
+/// The scenarios' prefixes of `f` named in `show route <afi> bgp` or `show
+/// cef <afi>`: the lab's own ranges, 198.18.0.0/15 and 2001:db8::/32 less
+/// the link's 2001:db8:100::/48.
+fn xr_prefixes(f: Family, text: &str) -> BTreeSet<Net> {
+    let range = |s: &str| Net::parse(s).expect("a valid range");
+    let (within, link) = match f {
+        Family::Ipv4 => (range("198.18.0.0/15"), None),
+        Family::Ipv6 => (range("2001:db8::/32"), Some(range("2001:db8:100::/48"))),
+    };
+    text.split_whitespace()
+        .filter_map(|w| Net::parse(w).ok())
+        .filter(|p| within.covers(p) && !link.is_some_and(|l| l.covers(p)))
+        .collect()
 }
 
 /// `n` prefixes evenly spaced over `set` (all of them if fewer).

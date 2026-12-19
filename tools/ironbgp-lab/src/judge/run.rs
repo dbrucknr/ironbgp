@@ -11,6 +11,7 @@ use super::bmp;
 use super::checks::{self, Inputs};
 use super::driver::{Driver, Mutant};
 use super::junos;
+use super::limit;
 use super::model::{Expected, Family, Net, refused};
 use super::router::{self, BmpListener, Router};
 use super::scenarios::{Ctx, Scenario};
@@ -342,9 +343,25 @@ pub async fn one(opts: &Opts, tag: &str) -> Result<(Report, PathBuf), String> {
         }
         std::fs::write(p, text).map_err(|e| format!("{}: {e}", p.display()))
     };
-    if opts.graceful_restart {
-        let mut speaker =
-            gr_speaker_config(&read(opts.lab_dir.join("../common/speaker/ironbgpd.toml"))?)?;
+    let limit = opts.scenario.limit();
+    if limit.is_some() {
+        // ironbgpd's default, so that `judge.limit.visible` reads what an
+        // operator who sets nothing gets.
+        env.push((
+            "IRONBGP_LAB_RUST_LOG".to_owned(),
+            "warn,ironbgpd::session=info,ironbgpd::route=info".to_owned(),
+        ));
+    }
+    if opts.graceful_restart || limit.is_some() {
+        let mut speaker = read(opts.lab_dir.join("../common/speaker/ironbgpd.toml"))?;
+        if opts.graceful_restart {
+            speaker = gr_speaker_config(&speaker)?;
+        }
+        if let Some(mode) = limit {
+            let own =
+                mode == limit::Mode::Own && !matches!(opts.mutant, Some(Mutant::NoOwnLimit(_)));
+            speaker = limit::speaker_config(&speaker, own)?;
+        }
         for (k, v) in opts
             .mutant
             .map(Mutant::speaker_settings)
@@ -362,6 +379,7 @@ pub async fn one(opts: &Opts, tag: &str) -> Result<(Report, PathBuf), String> {
     if opts.router == router::Kind::Vjunos
         || opts.graceful_restart
         || opts.scenario == Scenario::CorrectedPeer
+        || limit.is_some()
     {
         let router_file = match opts.router {
             router::Kind::Frr => "router/frr.conf",
@@ -379,6 +397,15 @@ pub async fn one(opts: &Opts, tag: &str) -> Result<(Report, PathBuf), String> {
         }
         if opts.scenario == Scenario::CorrectedPeer {
             router = passive_router_config(&router, opts.router)?;
+        }
+        if let Some(mode) = limit {
+            let want = (mode.router_action(), limit::statements(opts.router)[0]);
+            let set = match opts.mutant {
+                Some(Mutant::RouterLimit(1)) => None,
+                Some(Mutant::RouterLimit(_)) => Some((limit::Action::Teardown, want.1)),
+                _ => Some(want),
+            };
+            router = limit::router_config(&router, opts.router, set)?;
         }
         let rp = dir.path(&format!(
             "config/{}",
@@ -443,7 +470,12 @@ pub async fn one(opts: &Opts, tag: &str) -> Result<(Report, PathBuf), String> {
         opts.scenario.partition(),
         gr_declared,
     ) {
-        rec.verdict.declare(&d);
+        if limit.is_none_or(|m| m.keeps(&d)) {
+            rec.verdict.declare(&d);
+        }
+    }
+    for d in limit.map(limit::Mode::declared).unwrap_or_default() {
+        rec.verdict.declare(d);
     }
     if opts.scenario == Scenario::HostLoss {
         rec.verdict.declare(HOST_LOSS);
@@ -819,6 +851,7 @@ async fn drive_and_judge(opts: &Opts, lab: &Lab, dir: &mut RunDir, rec: &mut Rec
         lost_speaker_logs: String::new(),
         host_loss: None,
         corrected: None,
+        limited: None,
     };
     let t0 = now();
     let drove = opts.scenario.run(&mut ctx).await;
@@ -942,6 +975,9 @@ async fn drive_and_judge(opts: &Opts, lab: &Lab, dir: &mut RunDir, rec: &mut Rec
     if let Some(c) = &ctx.corrected {
         dir.write_json("corrected-peer.json", c);
     }
+    if let Some(c) = &ctx.limited {
+        dir.write_json("limit.json", c);
+    }
     let start_times = run(
         "docker",
         &["logs", &lab.container("speaker")],
@@ -1026,6 +1062,10 @@ async fn drive_and_judge(opts: &Opts, lab: &Lab, dir: &mut RunDir, rec: &mut Rec
     }
     if opts.scenario == Scenario::CorrectedPeer {
         checks.extend(corrected_check(ctx.corrected.as_ref(), &cap));
+    }
+    if let Some(mode) = opts.scenario.limit() {
+        checks.retain(|c| mode.keeps(&c.id));
+        checks.extend(limit::checks(mode, opts.router, ctx.limited.as_ref(), &cap));
     }
     let ev = dir.write_json("judge.json", &checks);
     for c in &checks {
@@ -1144,6 +1184,7 @@ pub async fn rejudge(run_dir: &Path, work: &Path) -> Result<Rejudged, String> {
     let name = o["scenario"].as_str().ok_or("run.json: no scenario")?;
     let scenario = Scenario::ALL
         .into_iter()
+        .chain(Scenario::LIMITS)
         .find(|s| s.name() == name)
         .ok_or_else(|| format!("run.json: unknown scenario {name}"))?;
     let kind = match o["router"].as_str() {
@@ -1287,6 +1328,16 @@ pub async fn rejudge(run_dir: &Path, work: &Path) -> Result<Rejudged, String> {
             notes.push("corrected-peer.json missing: judge.corrected_peer.* fail".into());
         }
         checks.extend(corrected_check(c.as_ref(), &cap));
+    }
+    if let Some(mode) = scenario.limit() {
+        let c: Option<limit::Limited> = std::fs::read_to_string(run_dir.join("limit.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok());
+        if c.is_none() {
+            notes.push("limit.json missing: judge.limit.* fail".into());
+        }
+        checks.retain(|c| mode.keeps(&c.id));
+        checks.extend(limit::checks(mode, kind, c.as_ref(), &cap));
     }
     Ok(Rejudged { checks, notes })
 }

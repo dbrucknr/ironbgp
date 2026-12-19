@@ -116,8 +116,22 @@ pub struct Capture {
     /// Frames whose messages were framed by `delivered` and decoded again
     /// (`replace_frames`), because tshark read fewer bytes in them.
     pub recovered: Vec<u64>,
+    /// Each NOTIFICATION, with its code and subcode.
+    pub notices: Vec<Notice>,
     /// The Hold Time of each side's OPEN, per (stream, from the speaker).
     pub hold_times: BTreeMap<(u64, bool), u64>,
+}
+
+/// A NOTIFICATION (RFC 4271 §4.5).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Notice {
+    pub t: f64,
+    pub stream: u64,
+    pub from_speaker: bool,
+    pub code: u8,
+    pub subcode: u8,
+    /// The code and subcode a Hard Reset carries (RFC 8538 §3.1).
+    pub inner: Option<(u8, u8)>,
 }
 
 /// A message tshark did not decode because it is longer than 4,096 octets.
@@ -639,6 +653,7 @@ fn num(v: &Value, key: &str) -> Option<u64> {
     s(v, key).and_then(|x| x.parse().ok())
 }
 
+#[allow(clippy::too_many_lines)]
 fn frame(v: &Value, cap: &mut Capture) {
     let Some(layers) = v.pointer("/_source/layers") else {
         cap.problems.push("a frame without layers".into());
@@ -726,7 +741,15 @@ fn frame(v: &Value, cap: &mut Capture) {
                     continue;
                 }
             },
-            3 => Kind::Notification,
+            3 => {
+                match notice(m, t, stream, from_speaker) {
+                    Some(n) => cap.notices.push(n),
+                    None => cap
+                        .problems
+                        .push(format!("NOTIFICATION at {t}: no code and subcode")),
+                }
+                Kind::Notification
+            }
             4 => Kind::Keepalive,
             5 => Kind::RouteRefresh(match num(m, "bgp.route_refresh.afi") {
                 Some(1) => Some(Family::Ipv4),
@@ -743,6 +766,34 @@ fn frame(v: &Value, cap: &mut Capture) {
         });
         cap.msg_frames.push(frame_no);
     }
+}
+
+/// The code and subcode of a NOTIFICATION, and those a Hard Reset (6, 9)
+/// carries in its data. tshark names the subcode's field after the code
+/// (`bgp.notify.minor_error_cease`), one per message.
+fn notice(m: &Value, t: f64, stream: u64, from_speaker: bool) -> Option<Notice> {
+    let byte = |n: u64| u8::try_from(n).ok();
+    let code = num(m, "bgp.notify.major_error").and_then(byte)?;
+    let subcode = m
+        .as_object()?
+        .iter()
+        .find(|(k, _)| k.starts_with("bgp.notify.minor_error"))
+        .and_then(|(_, v)| v.as_str()?.parse().ok())?;
+    let inner = ((code, subcode) == (6, 9))
+        .then(|| s(m, "bgp.notify.minor_data"))
+        .flatten()
+        .and_then(|d| {
+            let mut b = d.split(':').map(|x| u8::from_str_radix(x, 16).ok());
+            Some((b.next()??, b.next()??))
+        });
+    Some(Notice {
+        t,
+        stream,
+        from_speaker,
+        code,
+        subcode,
+        inner,
+    })
 }
 
 /// The BGP messages in `bytes` (RFC 4271 §4.1: a 16-octet marker of all
