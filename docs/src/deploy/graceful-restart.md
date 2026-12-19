@@ -168,10 +168,13 @@ the router, your downtime or your controller.
 
 **2. The session.** On `ironbgpd`:
 
-- The log has no `peer does not support RFC 4724 GracefulRestart` WARN at
-  session up. It means that the router will keep nothing.
-- `GetPeer` in the API gives `peer_gr_restart_time` above 0. The CLI does not
-  show it.
+- If the log has the `peer does not support RFC 4724 GracefulRestart` WARN at
+  session up, the router sent no Graceful Restart capability **or** a Restart
+  Time of 0. The first means that it will keep nothing. The second is allowed
+  for a router that helps but does not keep routes through its own restarts
+  (RFC 4724 §3), and it can still keep ours: the router's own output decides.
+  `peer_gr_restart_time` in the API's `GetPeer` is that same time, so a 0 there
+  is no proof either.
 - `/readyz` lists neither `restart_detection_unavailable` nor `replay_incomplete`.
 
 On the router, see that our restart time (120 here) arrived:
@@ -206,7 +209,7 @@ nothing depends on yet:
 
 | Symptom at the router | Cause | Fix |
 |---|---|---|
-| Every route goes the moment `ironbgpd` stops or crashes | `graceful_restart_time` is 0, or the router doesn't help (the WARN above) | Set both sides, then restart the session |
+| Every route goes the moment `ironbgpd` stops or crashes | `graceful_restart_time` is 0, or the router sent no Graceful Restart capability ([check the session](#verify-it-before-you-rely-on-it)) | Set both sides, then restart the session |
 | They go at a planned stop but survive a crash | `shutdown_mode = "withdraw"`, the default | `"retain"`, then one more restart for it to apply |
 | They survive the outage, then go when the session returns | The new session made no claim to have kept them: `forwarding_state_after_crash` is off, or the log has `their first OPENs clear the Forwarding State bit` because the replay outlasted `replay_timeout` | Set it; raise `replay_timeout`; find out why the controller was late |
 | They go during the outage, after about `graceful_restart_time` | The session was not back in time | Shorten the outage or raise the time. Check `connect_retry_time` |
