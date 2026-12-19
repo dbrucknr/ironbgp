@@ -225,6 +225,9 @@ mod deferred_selection_tests;
 // Every feature at once, both families, against an independent model.
 #[cfg(test)]
 mod system_model_tests;
+// Issue #607: no gap in coverage while one block replaces another.
+#[cfg(test)]
+mod transient_coverage_tests;
 // Issue #171: nothing from a session the daemon is ending changes state.
 #[cfg(test)]
 mod closing_session_tests;

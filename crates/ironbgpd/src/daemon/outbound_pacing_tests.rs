@@ -1456,3 +1456,46 @@ async fn the_backlog_check_fails_when_single_changes_wait_behind_the_batch() {
         "the check missed an unblock behind the batch"
     );
 }
+
+/// Issue #607, over a real session: the controller splits a block, making
+/// before it breaks. The halves are the end of an answered `OriginateRoutes`
+/// batch; then one `WithdrawOriginatedRoute` removes the block. Every set the
+/// controller asked for covers the block's addresses, so the peer must hold a
+/// route covering them after every UPDATE.
+#[tokio::test]
+async fn a_split_behind_a_batch_backlog_leaves_no_gap() {
+    const BATCH: u32 = 2 * LONG_DUMP;
+    let nlri = |s: &str| s.parse::<Nlri<Ipv4Addr>>().unwrap();
+    let block = nlri("198.51.100.0/24");
+    let halves = [nlri("198.51.100.0/25"), nlri("198.51.100.128/25")];
+    let daemon = Daemon::start(&[FIRST_PEER], |_| {}).await;
+    daemon.originate(&BTreeMap::from([(block, 5)])).await;
+    let mut peer = daemon.accept(0).await;
+    let _alive = peer.keep_alive();
+    peer.read_initial_update().await;
+    assert_eq!(peer.table, BTreeMap::from([(block, 5)]));
+
+    daemon.originate_large(&distinct_routes(BATCH)).await;
+    daemon
+        .originate(&halves.iter().map(|&h| (h, 5)).collect())
+        .await;
+    drop(daemon.while_owed(FIRST_PEER, halves[1]).await);
+    daemon.state.write().await.withdraw_originated_route(block);
+
+    let (mut read, mut uncovered) = (0_u32, 0_u32);
+    let mut opened = None;
+    while !halves.iter().all(|h| peer.table.contains_key(h)) {
+        peer.next_update().await;
+        read += 1;
+        if !peer.table.contains_key(&block) && !halves.iter().all(|h| peer.table.contains_key(h)) {
+            uncovered += 1;
+            opened.get_or_insert(Instant::now());
+        }
+    }
+    assert_eq!(
+        uncovered,
+        0,
+        "uncovered after {uncovered} of {read} UPDATEs, for {:?}",
+        opened.map(|at| at.elapsed())
+    );
+}
