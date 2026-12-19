@@ -168,13 +168,12 @@ the router, your downtime or your controller.
 
 **2. The session.** On `ironbgpd`:
 
-- If the log has the `peer does not support RFC 4724 GracefulRestart` WARN at
-  session up, the router sent no Graceful Restart capability **or** a Restart
-  Time of 0. The first means that it will keep nothing. The second is allowed
-  for a router that helps but does not keep routes through its own restarts
-  (RFC 4724 §3), and it can still keep ours: the router's own output decides.
+- The log must not have the `peer sent no Graceful Restart capability` WARN at
+  session up: such a router will keep nothing. A router that sends the
+  capability with a Restart Time of 0 gets no WARN: that time is for its own
+  restarts, and it can still keep our routes (RFC 4724 §3).
   `peer_gr_restart_time` in the API's `GetPeer` is that same time, so a 0 there
-  is no proof either.
+  proves nothing.
 - `/readyz` lists neither `restart_detection_unavailable` nor `replay_incomplete`.
 
 On the router, see that our restart time (120 here) arrived:

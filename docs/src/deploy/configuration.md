@@ -62,8 +62,10 @@ max_prefixes_v4 = 100                   # we expect few or no routes from this p
 max_prefixes_v6 = 100
 ```
 
-Every value is illustrative. Both examples on this page pass
-`ironbgpd check`. A fuller example, with mutual TLS and Graceful Restart,
+Every value is illustrative. `ironbgpd check` accepts both examples on this
+page, with warnings: for this one, that Graceful Restart is off, so the router
+drops every route at each stop and crash
+([how to set it up](graceful-restart.md)). A fuller example, with mutual TLS and Graceful Restart,
 is in
 [PILOT_RUNBOOK.md](https://github.com/dbrucknr/ironbgp/blob/main/PILOT_RUNBOOK.md#2-configuration-review).
 

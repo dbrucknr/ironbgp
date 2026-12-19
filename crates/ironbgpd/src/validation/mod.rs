@@ -20,6 +20,7 @@
 
 mod asn;
 mod daemon;
+mod graceful_restart;
 mod host;
 mod listeners;
 mod peer;
@@ -52,6 +53,7 @@ impl Config {
         }
         peer::check_unique(&self.peers, &mut report);
         listeners::check(&self.daemon, &mut report);
+        graceful_restart::check(self, &mut report);
         report
     }
 }

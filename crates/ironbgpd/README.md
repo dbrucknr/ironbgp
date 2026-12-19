@@ -454,11 +454,13 @@ remote_as      = 65001
 port           = 179
 import_default = "accept"
 export_default = "accept"
+connect_retry_time = 5       # well below graceful_restart_time; default 120
 
 # iBGP peer — same AS, accept-by-default
 [[peers]]
 address   = "10.0.0.3"
 remote_as = 65002
+connect_retry_time = 5
 ```
 
 > **Note on `bgp_id`:** use a real interface address, not `127.0.0.1`. Run

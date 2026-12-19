@@ -8,7 +8,9 @@
 
 use std::net::{IpAddr, Ipv4Addr};
 
-use ironbgp_session::message::{Capability, CeaseError, NotificationError, NotificationMessage};
+use ironbgp_session::message::{
+    Capability, CeaseError, GracefulRestartFamily, NotificationError, NotificationMessage,
+};
 use ironbgp_session::transport::{SESSION_LOG_TARGET, TerminationReason};
 use ironbgp_types::{AfiSafi, PeerType};
 use tracing::Level;
@@ -156,4 +158,87 @@ fn session_down_into_graceful_restart_names_the_kept_families_and_time() {
     assert_identifies_the_peer(&line);
     assert_eq!(line.field("routes"), Some("stale_ipv4"));
     assert_eq!(line.field("restart_time"), Some("120"));
+}
+
+/// What `on_established` logs at WARN for a peer whose OPEN has `theirs` as
+/// its Graceful Restart capability, when ours has a Restart Time of `ours`.
+fn warned_at_session_up(ours: u16, theirs: Option<Capability>) -> Vec<Line> {
+    let (mut state, _receivers) = make_state(LOCAL_AS, &[(PEER, PEER_AS)]);
+    state
+        .config_capabilities
+        .retain(|c| !matches!(c, Capability::GracefulRestart { .. }));
+    state
+        .config_capabilities
+        .push(graceful_restart(ours, &[AfiSafi::IPV4_UNICAST]));
+    let mut open = vec![Capability::MultiProtocol(AfiSafi::IPV4_UNICAST)];
+    open.extend(theirs);
+    let (captured, _guard) = capture_all();
+    state.on_established(
+        PEER,
+        Ipv4Addr::new(192, 0, 2, 10),
+        PeerType::External,
+        PEER_AS,
+        90,
+        &open,
+        Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
+    );
+    // The session was set up, so a WARN that is missing was not sent.
+    captured.one("session established");
+    captured
+        .lines()
+        .into_iter()
+        .filter(|l| l.level == Level::WARN)
+        .collect()
+}
+
+fn graceful_restart(restart_time: u16, families: &[AfiSafi]) -> Capability {
+    Capability::GracefulRestart {
+        restart_flags: 0,
+        restart_time,
+        families: families
+            .iter()
+            .map(|&afi_safi| GracefulRestartFamily {
+                afi_safi,
+                forwarding_preserved: false,
+            })
+            .collect(),
+    }
+}
+
+/// RFC 4724 §4.2's retention is the procedure of a peer that "supports
+/// procedures for the Receiving Speaker", which it says by sending the
+/// capability (§3). One that did not send it keeps nothing.
+#[test]
+fn a_peer_without_the_graceful_restart_capability_is_warned_about() {
+    let warned = warned_at_session_up(120, None);
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert_eq!(
+        warned[0].message,
+        "peer sent no Graceful Restart capability (RFC 4724): it will drop our routes as soon \
+         as the session is lost"
+    );
+    assert_eq!(warned[0].field("peer"), Some("192.0.2.10"));
+    // We asked it to keep nothing.
+    assert!(warned_at_session_up(0, None).is_empty());
+}
+
+/// RFC 4724 §3: "When a sender of this capability does not include any <AFI,
+/// SAFI> in the capability, it means that the sender is not capable of
+/// preserving its forwarding state during BGP restart, but supports procedures
+/// for the Receiving Speaker (as defined in Section 4.2 of this document). In
+/// that case, the value of the "Restart Time" field advertised by the sender
+/// is irrelevant." So it keeps our routes, and there is nothing to warn about.
+/// Nor with a family listed: the Restart Time is the sender's estimate for its
+/// own restart.
+#[test]
+fn a_peer_that_sent_the_capability_is_not_warned_about_whatever_its_restart_time() {
+    for families in [&[][..], &[AfiSafi::IPV4_UNICAST]] {
+        for restart_time in [0, 1, 120] {
+            let warned = warned_at_session_up(120, Some(graceful_restart(restart_time, families)));
+            assert!(
+                warned.is_empty(),
+                "{families:?}, {restart_time} s: {warned:?}"
+            );
+        }
+    }
 }
