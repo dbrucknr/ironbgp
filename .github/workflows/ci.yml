@@ -451,7 +451,7 @@ jobs:
           demo() { sg clab_admins -c "./scripts/demo.sh $*"; }
           demo --image ironbgp-e2e:latest
           demo down
-          if IRONBGP_LAB_ROUTER_CONF=router/controls/deny-import.conf demo --image ironbgp-e2e:latest 2>&1 | tee /tmp/refused.log; then
+          if IRONBGP_LAB_ROUTER_CONF=router/controls/deny-import.conf demo --image ironbgp-e2e:latest >/tmp/refused.log 2>&1; then
             echo "the demo passed although the router refused the route"; exit 1
           fi
           grep "FAILED: the route did not reach the router's table" /tmp/refused.log
