@@ -417,8 +417,10 @@ Three things the documentation leaves out:
 
 With `--graceful-restart`, a router that exchanged RFC 8538's "N" bit may send
 the Cease inside a Hard Reset, as §5.1 suggests; the blocks then go as without
-Graceful Restart. FRR does, and ironbgpd logs the Hard Reset without the reason
-it carries, so `judge.limit.visible` fails there until that is fixed.
+Graceful Restart. FRR and Junos do, and ironbgpd logs the Hard Reset without the
+reason it carries, so `judge.limit.visible` fails under `limit-teardown` there
+until that is fixed (and under `limit-timer` at FRR; Junos names the reason again
+when it refuses the next connection).
 
 `just lab-judge-controls --scenario limits` runs the negative controls:
 
