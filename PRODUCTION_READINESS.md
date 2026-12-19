@@ -531,6 +531,13 @@ Its passing runs are not readiness evidence.
 | Combined candidate verified, expected failures required | partly: recovery after protocol errors (#164), a persisted import restriction (#237), next-hop resolution apart from `fib_table` (#300, by fixture) and the #281 part 2 outbound contract are required. The stalled-peer checks were revised for #281 part 2 (PR #379), which removed the reset of a peer with a full queue: a stalled peer's session must now be kept, with nothing it is owed lost, until its RFC 9687 `SendHoldTime`, and closed then (new hook `stalled-peer-closed-by-send-hold-timer`); the batch and table-dump hooks require delivery. No soak has been run with the revised checks yet. #281 is open for part 3; TLS and RIB/FIB are not exercised |
 | **Release gate:** uninterrupted soak of at least 24 hours, and a longer one, run by hand on a dedicated machine, results retained | **outstanding** |
 
+For route origination, the deployment this project aims at first, a second
+harness ([`lab/soak`](lab/soak/README.md), issue #286) runs one ironbgpd
+against one router for up to 24 hours and judges routes, blocked traffic,
+latency, sessions, memory, log lines and its own records. Small runs and its
+negative controls have been run; its 15-minute, 1-hour and 24-hour stages
+have not, so it is no evidence for the release gate yet.
+
 No CI workflow runs the harness yet (one with a pull-request smoke run and
 manual runs, no schedule, is proposed in `tools/ironbgp-loadtest/ci/`).
 RIB/FIB divergence (#240) and task and readiness assertions (#235) are not yet
@@ -622,6 +629,8 @@ blocks in force stay in force.
 - A configured limit per address family on originated routes. A change or batch that
   would cross it is refused whole with `RESOURCE_EXHAUSTED`, naming the limit and the
   current count, and nothing is applied or written to the originated-route store.
+- A controller can read the limit and the counts through the management API, and from
+  the refusal, without parsing text (ADR-099, #656).
 - A withdrawal is always accepted at the limit.
 - Metrics for the limit and for refusals, and a degraded readiness reason above a
   configured fraction of the limit.

@@ -89,6 +89,7 @@ async fn drive(service: &OriginationServiceImpl) {
                 route("198.51.100.1/24", "192.0.2.1"),
                 route("2001:db8:1::/48", "2001:db8::1"),
             ],
+            expect_daemon_instance_id: None,
         }))
         .await
         .unwrap();
@@ -99,12 +100,14 @@ async fn drive(service: &OriginationServiceImpl) {
     service
         .withdraw_originated_routes(Request::new(WithdrawOriginatedRoutesRequest {
             prefixes: vec!["198.51.100.0/24".to_owned(), "2001:db8:1::/48".to_owned()],
+            expect_daemon_instance_id: None,
         }))
         .await
         .unwrap();
     service
         .withdraw_originated_route(Request::new(WithdrawOriginatedRouteRequest {
             prefix: "203.0.113.0/24".to_owned(),
+            expect_daemon_instance_id: None,
         }))
         .await
         .unwrap();
@@ -170,6 +173,7 @@ async fn the_api_calls_are_counted_for_the_summary() {
     service
         .withdraw_originated_route(Request::new(WithdrawOriginatedRouteRequest {
             prefix: "192.0.2.128/25".to_owned(),
+            expect_daemon_instance_id: None,
         }))
         .await
         .unwrap();
@@ -304,7 +308,10 @@ async fn per_route_lines_cost_at_a_full_table() {
                 })
                 .collect();
             service
-                .originate_routes(Request::new(OriginateRoutesRequest { routes }))
+                .originate_routes(Request::new(OriginateRoutesRequest {
+                    routes,
+                    expect_daemon_instance_id: None,
+                }))
                 .await
                 .unwrap();
             first += BATCH;

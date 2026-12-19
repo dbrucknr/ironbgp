@@ -92,7 +92,8 @@ proptest! {
 
 /// The generated server, to read the request exactly as the daemon would.
 mod proto {
-    #![allow(clippy::all, clippy::pedantic, unused_qualifications)]
+    // `dead_code`: a message that only a refusal carries is used by no RPC.
+    #![allow(clippy::all, dead_code, clippy::pedantic, unused_qualifications)]
     tonic::include_proto!("ironbgp.v1");
 }
 

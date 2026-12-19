@@ -1226,7 +1226,7 @@ The management API used to listen on `0.0.0.0` with reflection on. Now:
 | `ironbgp.v1.PeerService` | `ListPeers`, `GetPeer`, `WatchPeers` (stream), `AddPeer`, `RemovePeer`, `SoftReset`, `StartPeer`, `CompleteReplay` |
 | `ironbgp.v1.RibService` | `GetBestRoute`, `ListRoutes`, `ListCandidates`, `WatchRoutes` (stream) |
 | `ironbgp.v1.PolicyService` | `SetImportDefault`, `SetExportDefault`, `ListStoredPolicies`, `ClearStoredPolicy` |
-| `ironbgp.v1.OriginationService` | `OriginateRoute`, `OriginateRoutes`, `WithdrawOriginatedRoute`, `WithdrawOriginatedRoutes`, `ListOriginatedRoutes`, `GetExportStatus` |
+| `ironbgp.v1.OriginationService` | `OriginateRoute`, `OriginateRoutes`, `WithdrawOriginatedRoute`, `WithdrawOriginatedRoutes`, `ListOriginatedRoutes`, `GetOriginationLimits`, `GetExportStatus` |
 | `ironbgp.v1.RpkiService` | `GetRpkiStatus`, `ValidateRoa` |
 | `ironbgp.v1.DaemonService` | `GetFeatures` (read-only: which request behaviours this daemon implements, so a client need not send a field an older daemon would silently ignore) |
 
@@ -1379,7 +1379,8 @@ succeeds and overrides the config file; see
 [stored policy changes](PERSISTENCE.md#stored-policy-changes) for what happens when the file
 changes later. [PERSISTENCE.md](PERSISTENCE.md) also has the full matrix, how a controller
 [reconciles its originated routes](PERSISTENCE.md#reconciling-originated-routes), and backup and
-restore.
+restore. A controller can name the process a change is for (`expect_daemon_instance_id`), so that a
+restarted daemon refuses it (ADR-100).
 
 The `ironbgp` CLI wraps all services with a human-friendly interface. `grpcurl` works
 for ad-hoc queries or scripting:

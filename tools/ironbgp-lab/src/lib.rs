@@ -18,4 +18,5 @@ pub mod live;
 pub mod probe;
 pub mod router;
 pub mod scenario;
+pub mod soak;
 pub mod verdict;

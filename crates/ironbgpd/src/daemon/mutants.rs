@@ -123,6 +123,14 @@ pub(crate) enum Mutant {
     MraiReadsFirst,
 
     // daemon/originated_limit.rs
+    /// The count of routes that `GetOriginationLimits` reads moves as soon as a
+    /// step has added them, before their places are given up: a reader in
+    /// between counts them twice (#656).
+    OriginatedCountAheadOfPlaces,
+    /// A withdrawal with no request in flight leaves the count to be recorded
+    /// when it is published, as at first in #656: a request that registers in
+    /// between leaves the count from before the withdrawal.
+    OriginatedCountLeftToThePublish,
     /// A prefix that is already originated counts as a new route: a
     /// replacement at the limit is refused (#621).
     OriginatedLimitCountsReplacements,
@@ -288,6 +296,9 @@ pub(crate) enum Mutant {
     WholeTableInOneStep,
 
     // grpc.rs
+    /// `expect_daemon_instance_id` is ignored, as by a daemon before #644: a
+    /// write meant for the process before a restart is applied.
+    ExpectedInstanceIgnored,
     /// A whole-table gRPC listing holds a clone of the RIB snapshot from its
     /// start to its end, as before #107: a write meanwhile copies the RIB.
     ListingHoldsSnapshot,

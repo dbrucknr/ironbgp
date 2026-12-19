@@ -720,6 +720,14 @@ impl Live {
         self.rows.iter().cloned().collect()
     }
 
+    /// The same, taken out: whoever judges a whole run takes them after each
+    /// [`Live::advance`], before the oldest of more than `ROWS_KEPT` are
+    /// forgotten.
+    #[must_use]
+    pub fn take_rows(&mut self) -> Vec<Row> {
+        self.rows.drain(..).collect()
+    }
+
     /// Marks not judged yet, per target and op.
     #[must_use]
     pub fn pending(&self) -> BTreeMap<(String, &'static str), usize> {

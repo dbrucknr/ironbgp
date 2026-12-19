@@ -38,7 +38,7 @@ use crate::{
     },
     management::{
         AccessGate, CatchPanic, Connections, CountTooLarge, InProgress, ManagementListener,
-        RequestLimits, request_limits::MAX_STREAMS,
+        RequestLimits, refusal::expect_instance, request_limits::MAX_STREAMS,
     },
     persistence::{Action, Direction, Persistence},
 };
@@ -597,7 +597,7 @@ impl PeerService for PeerServiceImpl {
         // Subscribe and read the initial state under ONE read guard: no delta
         // can land between the two, and no `Arc<RibSnapshot>` clone is held
         // (issue #106).
-        let (rx, mut events) = {
+        let (rx, instance, mut events) = {
             let state = crate::lock_timing::read_timed(&self.state, "grpc_read").await;
             let rx = state.peer_tx.subscribe();
             let events: Vec<PeerEvent> = peer_states(&state.rib)
@@ -605,14 +605,19 @@ impl PeerService for PeerServiceImpl {
                 .map(|ps| PeerEvent {
                     r#type: PeerEventType::Current as i32,
                     peer: Some(ps),
+                    daemon_instance_id: String::new(),
                 })
                 .collect();
-            (rx, events)
+            (rx, state.instance_id.to_string(), events)
         };
         events.push(PeerEvent {
             r#type: PeerEventType::EndInitial as i32,
             peer: None,
+            daemon_instance_id: String::new(),
         });
+        // The stream's first event names the process, whichever event that is
+        // (ADR-100). END_INITIAL is always there.
+        events[0].daemon_instance_id = instance;
         let snapshot = events;
 
         // Hold a Weak so that dropping the last strong Arc (i.e. daemon
@@ -641,6 +646,7 @@ impl PeerService for PeerServiceImpl {
                             .map(|ps| PeerEvent {
                                 r#type: PeerEventType::Changed as i32,
                                 peer: Some(ps),
+                                daemon_instance_id: String::new(),
                             })
                             .collect();
                         for e in changed {
@@ -928,24 +934,16 @@ impl PeerService for PeerServiceImpl {
         &self,
         request: Request<CompleteReplayRequest>,
     ) -> Result<Response<CompleteReplayResponse>, Status> {
-        let claimed = request.into_inner().daemon_instance_id;
-        if claimed.is_empty() {
-            return Err(Status::invalid_argument(
-                "daemon_instance_id is required: read it from ListOriginatedRoutes",
-            ));
-        }
-        // The ID is fixed for the life of the process, so this check cannot
-        // go stale between here and the command processor.
-        if claimed
-            != crate::lock_timing::read_timed(&self.state, "grpc_read")
-                .await
-                .instance_id
-                .to_string()
-        {
-            return Err(Status::failed_precondition(
-                "daemon_instance_id is not this process's: the daemon restarted, so replay again",
-            ));
-        }
+        let instance = crate::lock_timing::read_timed(&self.state, "grpc_read")
+            .await
+            .instance_id
+            .to_string();
+        expect_instance(
+            "daemon_instance_id",
+            &request.into_inner().daemon_instance_id,
+            &instance,
+            "so replay again",
+        )?;
 
         let (reply, outcome) = oneshot::channel();
         let closed = || Status::internal("daemon command channel closed");
@@ -1160,9 +1158,10 @@ impl RibService for RibServiceImpl {
 
         // Subscribe before the walk reads anything, so that every change from
         // here on is marked for this subscriber.
-        let (watch, mut walk) = {
+        let (instance, watch, mut walk) = {
             let guard = crate::lock_timing::read_timed(&self.state, "grpc_read").await;
             (
+                guard.instance_id.to_string(),
                 guard.route_watchers.subscribe(),
                 crate::daemon::route_watch::Walk::new(&guard.rib),
             )
@@ -1177,6 +1176,8 @@ impl RibService for RibServiceImpl {
         // prefixes changed since the subscription, as the table has them
         // when they are sent, for as long as the client reads (ADR-083).
         let stream = async_stream::stream! {
+            // Given to the first event, whichever that is (ADR-100).
+            let mut instance = Some(instance);
             loop {
                 let Some(state) = state.upgrade() else { return };
                 let mut chunk = Vec::new();
@@ -1185,7 +1186,8 @@ impl RibService for RibServiceImpl {
                     watch.walk(&guard.rib, &mut walk, LIST_CHUNK, keep, &mut chunk)
                 };
                 drop(state);
-                for event in chunk {
+                for mut event in chunk {
+                    event.daemon_instance_id = instance.take().unwrap_or_default();
                     yield Ok(event);
                 }
                 if !more {
@@ -1198,6 +1200,7 @@ impl RibService for RibServiceImpl {
                 r#type: RouteEventType::EndInitial as i32,
                 route: None,
                 withdrawn_prefix: None,
+                daemon_instance_id: instance.take().unwrap_or_default(),
             });
             loop {
                 let Some(state) = state.upgrade() else { return };
@@ -1404,6 +1407,8 @@ struct OriginationServiceImpl {
     /// How many routes may be originated (ADR-093); the state's own, kept
     /// here so that a request without a limit to check takes no lock for it.
     limit: Arc<OriginatedLimit>,
+    /// This process's `daemon_instance_id`, for the same reason.
+    instance: String,
 }
 
 impl OriginationServiceImpl {
@@ -1411,6 +1416,7 @@ impl OriginationServiceImpl {
     #[cfg(test)]
     fn new(state: Arc<tokio::sync::RwLock<DaemonState>>) -> Self {
         Self {
+            instance: NO_INSTANCE.to_owned(),
             state,
             holds: batch::Holds::default(),
             store: None,
@@ -1446,8 +1452,15 @@ impl OriginationServiceImpl {
             },
         )
         .await;
-        admitted?;
+        admitted.map_err(|refused| refused.status(&self.instance))?;
         Ok(Some(claim))
+    }
+
+    /// The same for a single change of `key`, in one step.
+    fn claim_single(&self, state: &DaemonState, key: StoreKey) -> Result<Option<Claim>, Status> {
+        self.limit
+            .claim_single(&state.rib, key)
+            .map_err(|refused| refused.status(&self.instance))
     }
 
     /// The right to write to the store, if there is one, for a single
@@ -1531,6 +1544,11 @@ impl OriginationServiceImpl {
         }
     }
 }
+
+/// The `instance` of a service in a test that does not look at it. A service
+/// may be built while another holds the state lock, which has the real one.
+#[cfg(test)]
+const NO_INSTANCE: &str = "not looked at";
 
 /// The store's records for originating `v4` and `v6`, keyed by the prefix
 /// the RIB stores (host bits cleared), each with the route as
@@ -1643,6 +1661,8 @@ pub(crate) const FEATURES: &[proto::Feature] = &[
     proto::Feature::PeerOriginatedNextHop,
     proto::Feature::ExportStatus,
     proto::Feature::PeerAdvertisementInterval,
+    proto::Feature::OriginationLimits,
+    proto::Feature::ExpectDaemonInstance,
 ];
 
 #[derive(Clone, Copy, Default)]
@@ -2113,11 +2133,30 @@ fn is_ipv6_prefix(prefix: &str) -> bool {
 }
 
 impl OriginationServiceImpl {
+    /// Refuses a request that expects another daemon process. Called first, so
+    /// that nothing at all is done for such a request, and never again: see
+    /// [`expect_instance`].
+    fn expect_this_process(&self, expected: Option<&str>) -> Result<(), Status> {
+        #[cfg(test)]
+        if crate::daemon::mutants::active(crate::daemon::mutants::Mutant::ExpectedInstanceIgnored) {
+            return Ok(());
+        }
+        expected.map_or(Ok(()), |expected| {
+            expect_instance(
+                "expect_daemon_instance_id",
+                expected,
+                &self.instance,
+                "which loses every originated route; nothing was applied, so replay them",
+            )
+        })
+    }
+
     async fn originate_route_unbounded(
         &self,
         request: Request<OriginateRouteRequest>,
     ) -> Result<Response<OriginateRouteResponse>, Status> {
         let req = request.into_inner();
+        self.expect_this_process(req.expect_daemon_instance_id.as_deref())?;
         // With a store, the request is judged once before it is written, so
         // that a refusal writes nothing, and again under the lock that
         // applies it (ADR-073).
@@ -2136,9 +2175,7 @@ impl OriginationServiceImpl {
             if let Some(journal) = journal.as_mut() {
                 let judged = crate::lock_timing::read_timed(&self.state, "grpc_read").await;
                 refuse_unmet(&judged, &[], std::slice::from_ref(&route))?;
-                claim = self
-                    .limit
-                    .claim_single(&judged.rib, StoreKey::v6(route.nlri.masked()))?;
+                claim = self.claim_single(&judged, StoreKey::v6(route.nlri.masked()))?;
                 drop(judged);
                 pending = self
                     .write_single(journal, StoreKey::v6(route.nlri.masked()), records())
@@ -2151,7 +2188,7 @@ impl OriginationServiceImpl {
             refuse_unmet(&state, &[], std::slice::from_ref(&route))?;
             let nlri = route.nlri.masked();
             if claim.is_none() {
-                claim = self.limit.claim_single(&state.rib, StoreKey::v6(nlri))?;
+                claim = self.claim_single(&state, StoreKey::v6(nlri))?;
             }
             let logged = log_route.then(|| (true, nlri.to_string(), route.next_hop));
             apply_claimed(claim.as_ref(), &mut state, 1, |state| {
@@ -2170,9 +2207,7 @@ impl OriginationServiceImpl {
             if let Some(journal) = journal.as_mut() {
                 let judged = crate::lock_timing::read_timed(&self.state, "grpc_read").await;
                 refuse_unmet(&judged, std::slice::from_ref(&route), &[])?;
-                claim = self
-                    .limit
-                    .claim_single(&judged.rib, StoreKey::v4(route.nlri.masked()))?;
+                claim = self.claim_single(&judged, StoreKey::v4(route.nlri.masked()))?;
                 drop(judged);
                 pending = self
                     .write_single(journal, StoreKey::v4(route.nlri.masked()), records())
@@ -2185,7 +2220,7 @@ impl OriginationServiceImpl {
             refuse_unmet(&state, std::slice::from_ref(&route), &[])?;
             let nlri = route.nlri.masked();
             if claim.is_none() {
-                claim = self.limit.claim_single(&state.rib, StoreKey::v4(nlri))?;
+                claim = self.claim_single(&state, StoreKey::v4(nlri))?;
             }
             let logged = log_route.then(|| (false, nlri.to_string(), route.next_hop));
             apply_claimed(claim.as_ref(), &mut state, 1, |state| {
@@ -2212,7 +2247,9 @@ impl OriginationServiceImpl {
     ) -> Result<Response<OriginateRoutesResponse>, Status> {
         // Parsing goes on if the caller leaves, and keeps its place meanwhile.
         let place = request.extensions().get::<InProgress>().cloned();
-        let routes_req = request.into_inner().routes;
+        let request = request.into_inner();
+        self.expect_this_process(request.expect_daemon_instance_id.as_deref())?;
+        let routes_req = request.routes;
         let count = u32::try_from(routes_req.len()).unwrap_or(u32::MAX);
         // Split into v4 and v6 batches; process each with its own originate call.
         // `order` keeps the request order, to name an entry by its position.
@@ -2248,6 +2285,14 @@ impl OriginationServiceImpl {
                 received_at
             };
             for (i, req) in routes_req.into_iter().enumerate() {
+                // Ignoring it would apply what the caller asked to have
+                // refused, and entries could differ.
+                if req.expect_daemon_instance_id.is_some() {
+                    return Err(Status::invalid_argument(format!(
+                        "entry {i} ({}) sets expect_daemon_instance_id: set it on the batch",
+                        req.prefix
+                    )));
+                }
                 if is_ipv6_prefix(&req.prefix) {
                     let mut route = parse_originate_request_v6(req)?;
                     route.received_at = stamp(i);
@@ -2365,7 +2410,9 @@ impl OriginationServiceImpl {
         &self,
         request: Request<WithdrawOriginatedRouteRequest>,
     ) -> Result<Response<WithdrawOriginatedRouteResponse>, Status> {
-        let prefix = request.into_inner().prefix;
+        let request = request.into_inner();
+        self.expect_this_process(request.expect_daemon_instance_id.as_deref())?;
+        let prefix = request.prefix;
         tracing::debug!(%prefix, "WithdrawOriginatedRoute");
         let (v4, v6) = if is_ipv6_prefix(&prefix) {
             (None, Some(parse_nlri_v6(&prefix)?))
@@ -2421,7 +2468,9 @@ impl OriginationServiceImpl {
     ) -> Result<Response<WithdrawOriginatedRoutesResponse>, Status> {
         // As for `originate_routes`.
         let place = request.extensions().get::<InProgress>().cloned();
-        let prefixes = request.into_inner().prefixes;
+        let request = request.into_inner();
+        self.expect_this_process(request.expect_daemon_instance_id.as_deref())?;
+        let prefixes = request.prefixes;
         let count = u32::try_from(prefixes.len()).unwrap_or(u32::MAX);
         tracing::debug!(count, "WithdrawOriginatedRoutes (batch)");
         // Every prefix is parsed before any is withdrawn, off the async
@@ -2559,6 +2608,26 @@ impl OriginationService for OriginationServiceImpl {
         self.withdraw_originated_routes_unbounded(request)
             .await
             .map_err(batch::bounded)
+    }
+
+    /// From the limit's own record, without the state lock: a batch, or
+    /// anything else that holds it, does not hold this up (ADR-099).
+    async fn get_origination_limits(
+        &self,
+        _: Request<proto::GetOriginationLimitsRequest>,
+    ) -> Result<Response<proto::GetOriginationLimitsResponse>, Status> {
+        let [ipv4, ipv6] = self.limit.usage().map(|usage| {
+            Some(proto::OriginationLimit {
+                max_routes: usage.max.map(|max| max as u64),
+                originated: usage.originated as u64,
+                in_progress: usage.in_flight as u64,
+            })
+        });
+        Ok(Response::new(proto::GetOriginationLimitsResponse {
+            daemon_instance_id: self.instance.clone(),
+            ipv4,
+            ipv6,
+        }))
     }
 
     async fn get_export_status(
@@ -2974,11 +3043,12 @@ pub(crate) async fn serve_on(
         state: Arc::clone(&state),
     })
     .max_decoding_message_size(MAX_REQUEST_BYTES);
-    let (store, limit, panics) = {
+    let (store, limit, instance, panics) = {
         let s = state.read().await;
         (
             s.originated_store.clone(),
             Arc::clone(&s.originated_limit),
+            s.instance_id.to_string(),
             s.handler_panics.clone(),
         )
     };
@@ -2987,6 +3057,7 @@ pub(crate) async fn serve_on(
         holds: batch::Holds::daemon(listener.lifecycle.clone()),
         store,
         limit,
+        instance,
     })
     .max_decoding_message_size(MAX_REQUEST_BYTES);
     let rpki_svc = RpkiServiceServer::new(RpkiServiceImpl {
@@ -3055,6 +3126,11 @@ mod batch_tests;
 #[cfg(test)]
 #[path = "grpc_originated_limit_tests.rs"]
 mod originated_limit_tests;
+
+// #644, ADR-100: requests for one daemon process, and the streams that name it.
+#[cfg(test)]
+#[path = "grpc_expected_instance_tests.rs"]
+mod expected_instance_tests;
 
 #[cfg(test)]
 #[path = "grpc_persistence_tests.rs"]
@@ -4397,6 +4473,7 @@ mod tests {
                 local_as: 65001,
                 ..Default::default()
             }),
+            daemon_instance_id: String::new(),
         });
 
         let ev = stream.next().await.unwrap().unwrap();
@@ -4454,6 +4531,7 @@ mod tests {
                     local_as: 65001,
                     ..Default::default()
                 }),
+                daemon_instance_id: String::new(),
             });
         }
 
@@ -4468,6 +4546,7 @@ mod tests {
         let _ = state.read().await.peer_tx.send(proto::PeerEvent {
             r#type: proto::PeerEventType::Changed as i32,
             peer: None,
+            daemon_instance_id: String::new(),
         });
 
         // The Changed(None) arm re-reads the snapshot (peer already gone) and
@@ -4883,6 +4962,7 @@ mod tests {
         origination
             .withdraw_originated_route(Request::new(WithdrawOriginatedRouteRequest {
                 prefix: "10.3.3.3/8".into(),
+                expect_daemon_instance_id: None,
             }))
             .await
             .unwrap();
@@ -5348,6 +5428,7 @@ mod tests {
             local_pref: None,
             med: None,
             next_hop_requirement: Default::default(),
+            expect_daemon_instance_id: None,
         }
     }
 
@@ -5437,6 +5518,7 @@ mod tests {
             local_pref: None,
             med: None,
             next_hop_requirement: Default::default(),
+            expect_daemon_instance_id: None,
         }
     }
 
@@ -5878,6 +5960,7 @@ mod tests {
                         ..minimal_originate_req()
                     },
                 ],
+                expect_daemon_instance_id: None,
             }))
             .await
             .expect("originate_routes")
@@ -5898,6 +5981,7 @@ mod tests {
                     prefix: "bad".to_owned(),
                     ..minimal_originate_req()
                 }],
+                expect_daemon_instance_id: None,
             }))
             .await
             .unwrap_err();
@@ -5914,6 +5998,7 @@ mod tests {
             .unwrap();
         svc.withdraw_originated_route(Request::new(WithdrawOriginatedRouteRequest {
             prefix: "192.0.2.0/24".to_owned(),
+            expect_daemon_instance_id: None,
         }))
         .await
         .expect("withdraw_originated_route");
@@ -5930,6 +6015,7 @@ mod tests {
         let err = svc
             .withdraw_originated_route(Request::new(WithdrawOriginatedRouteRequest {
                 prefix: "bad".to_owned(),
+                expect_daemon_instance_id: None,
             }))
             .await
             .unwrap_err();
@@ -5952,6 +6038,7 @@ mod tests {
                     ..minimal_originate_req()
                 },
             ],
+            expect_daemon_instance_id: None,
         }))
         .await
         .unwrap();
@@ -5959,6 +6046,7 @@ mod tests {
         let resp = svc
             .withdraw_originated_routes(Request::new(WithdrawOriginatedRoutesRequest {
                 prefixes: vec!["192.0.2.0/24".to_owned(), "198.51.100.0/24".to_owned()],
+                expect_daemon_instance_id: None,
             }))
             .await
             .expect("withdraw_originated_routes")
@@ -5975,6 +6063,7 @@ mod tests {
         let err = svc
             .withdraw_originated_routes(Request::new(WithdrawOriginatedRoutesRequest {
                 prefixes: vec!["bad".to_owned()],
+                expect_daemon_instance_id: None,
             }))
             .await
             .unwrap_err();
@@ -6087,6 +6176,7 @@ mod tests {
         let _ = state.read().await.peer_tx.send(proto::PeerEvent {
             r#type: proto::PeerEventType::Changed as i32,
             peer: None,
+            daemon_instance_id: String::new(),
         });
 
         // The stream should enrich the signal and emit one Changed event with
@@ -6588,6 +6678,7 @@ mod tests {
             local_pref: None,
             med: None,
             next_hop_requirement: Default::default(),
+            expect_daemon_instance_id: None,
         };
         let err = super::parse_originate_request(req).unwrap_err();
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
@@ -6613,6 +6704,7 @@ mod tests {
             local_pref: None,
             med: None,
             next_hop_requirement: Default::default(),
+            expect_daemon_instance_id: None,
         }))
         .await
         .unwrap();
@@ -6628,6 +6720,7 @@ mod tests {
             local_pref: None,
             med: None,
             next_hop_requirement: Default::default(),
+            expect_daemon_instance_id: None,
         }))
         .await
         .unwrap();

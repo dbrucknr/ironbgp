@@ -63,7 +63,10 @@ fn originate(prefix: &str, next_hop: &str, med: u32) -> OriginateRouteRequest {
 
 async fn originate_all(service: &OriginationServiceImpl, routes: Vec<OriginateRouteRequest>) {
     service
-        .originate_routes(Request::new(OriginateRoutesRequest { routes }))
+        .originate_routes(Request::new(OriginateRoutesRequest {
+            routes,
+            expect_daemon_instance_id: None,
+        }))
         .await
         .unwrap();
 }
@@ -72,6 +75,7 @@ async fn withdraw_all(service: &OriginationServiceImpl, prefixes: &[&str]) {
     service
         .withdraw_originated_routes(Request::new(WithdrawOriginatedRoutesRequest {
             prefixes: prefixes.iter().map(|p| (*p).to_owned()).collect(),
+            expect_daemon_instance_id: None,
         }))
         .await
         .unwrap();

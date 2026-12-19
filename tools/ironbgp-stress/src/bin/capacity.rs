@@ -63,12 +63,12 @@
 use std::{
     collections::BTreeMap,
     fmt::Write as _,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -78,7 +78,7 @@ use ironbgp_client::{
     DaemonClient, IronbgpClient,
     types::{NextHopRequirement, Origin, OriginateRouteParams},
 };
-use tokio::{io::AsyncReadExt, io::AsyncWriteExt, process::Command, time::sleep};
+use tokio::{io::AsyncWriteExt, process::Command, time::sleep};
 use tonic::transport::Channel;
 
 #[allow(
@@ -103,8 +103,17 @@ type Res<T> = Result<T, String>;
 
 #[path = "capacity/events.rs"]
 mod events;
+#[path = "../shared/host.rs"]
+mod host;
 #[path = "capacity/sessions.rs"]
 mod sessions;
+#[path = "../shared/workload.rs"]
+mod workload;
+
+use host::{
+    ChildGuard, Guard, cpu_power_settings, metric, proc_cpu_secs, proc_status_kib, quantile,
+};
+use workload::{Afi, base_prefix_of, burst_prefix_of, change_prefix_of, cidr, v6};
 
 // ── Topology ──────────────────────────────────────────────────────────────────
 
@@ -173,30 +182,10 @@ const GOBGP_CONTAINER: &str = "capacity-gobgp";
 
 // ── Workload ──────────────────────────────────────────────────────────────────
 
-/// The address family of every originated route (`--family`). The sessions
-/// stay on IPv4 transport either way; IPv6 routes travel in `MP_REACH_NLRI`
-/// (RFC 4760).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-enum Afi {
-    Ipv4,
-    Ipv6,
-}
-
 static AFI: std::sync::OnceLock<Afi> = std::sync::OnceLock::new();
 
 fn afi() -> Afi {
     *AFI.get_or_init(|| Afi::Ipv4)
-}
-
-impl Afi {
-    /// The family's name: ironbgpd's `afi` metric label, and the
-    /// `family` column of the report and `results/capacity.csv`.
-    fn label(self) -> &'static str {
-        match self {
-            Afi::Ipv4 => "ipv4",
-            Afi::Ipv6 => "ipv6",
-        }
-    }
 }
 
 /// The family's `afi` label in ironbgpd's metrics.
@@ -212,50 +201,19 @@ fn host_len() -> u8 {
     }
 }
 
-/// The IPv6 address `top` (its first 16 bits) followed by `rest`.
-fn v6(top: u16, rest: u128) -> IpAddr {
-    IpAddr::V6(Ipv6Addr::from((u128::from(top) << 112) | rest))
-}
-
-/// The `i`-th prefix of the base set.
-///
-/// IPv4: one in 32 is a /24 (from 128.0.0.0/7), the rest are host routes
-/// (/32, from 16.0.0.0 up): roughly a blocklist of hosts plus a shorter
-/// denylist.
-///
-/// IPv6, of every 32: 24 /128s (`2a00::/16`, each in its own /64), 7 /64s
-/// (`2b00::/16`) and one /48 (`2c00::/16`): hosts, subscriber subnets and
-/// sites.
+/// See `base_prefix_of`.
 fn base_prefix(i: u32) -> (IpAddr, u8) {
     base_prefix_of(afi(), i)
 }
 
-fn base_prefix_of(afi: Afi, i: u32) -> (IpAddr, u8) {
-    match afi {
-        Afi::Ipv4 if i % 32 == 31 => {
-            let k = i / 32;
-            (IpAddr::V4(Ipv4Addr::from(0x8000_0000_u32 + (k << 8))), 24)
-        }
-        Afi::Ipv4 => (IpAddr::V4(Ipv4Addr::from(0x1000_0000_u32 + i)), 32),
-        Afi::Ipv6 => match i % 32 {
-            31 => (v6(0x2c00, u128::from(i / 32) << 80), 48),
-            24..=30 => (v6(0x2b00, u128::from(i) << 64), 64),
-            _ => (v6(0x2a00, (u128::from(i) << 64) | 1), 128),
-        },
-    }
-}
-
-/// The `j`-th burst prefix, a host route disjoint from the base set
-/// (64.0.0.0 up; `2d00::/16`).
+/// See `burst_prefix_of`.
 fn burst_prefix(j: u32) -> (IpAddr, u8) {
-    match afi() {
-        Afi::Ipv4 => (IpAddr::V4(Ipv4Addr::from(0x4000_0000_u32 + j)), 32),
-        Afi::Ipv6 => (v6(0x2d00, (u128::from(j) << 64) | 1), 128),
-    }
+    burst_prefix_of(afi(), j)
 }
 
-fn cidr((a, l): (IpAddr, u8)) -> String {
-    format!("{a}/{l}")
+/// See `change_prefix_of`.
+fn change_prefix(k: u32) -> IpAddr {
+    change_prefix_of(afi(), k)
 }
 
 // ── Arguments ─────────────────────────────────────────────────────────────────
@@ -426,36 +384,6 @@ struct Args {
 }
 
 // ── Process statistics ────────────────────────────────────────────────────────
-
-fn proc_status_kib(pid: u32, field: &str) -> Option<u64> {
-    let s = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-    s.lines()
-        .find(|l| l.starts_with(field))?
-        .split_whitespace()
-        .nth(1)?
-        .parse()
-        .ok()
-}
-
-/// User plus system CPU seconds of `pid`.
-#[allow(clippy::cast_precision_loss)]
-fn proc_cpu_secs(pid: u32) -> Option<f64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let rest = &stat[stat.rfind(')')? + 2..];
-    let f: Vec<&str> = rest.split_whitespace().collect();
-    let ticks: u64 = f.get(11)?.parse::<u64>().ok()? + f.get(12)?.parse::<u64>().ok()?;
-    Some(ticks as f64 / 100.0)
-}
-
-fn mem_available_kib() -> Option<u64> {
-    let s = std::fs::read_to_string("/proc/meminfo").ok()?;
-    s.lines()
-        .find(|l| l.starts_with("MemAvailable:"))?
-        .split_whitespace()
-        .nth(1)?
-        .parse()
-        .ok()
-}
 
 fn proc_ppid(pid: u32) -> Option<u32> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -896,80 +824,7 @@ impl Drop for Monitor {
     }
 }
 
-// ── Memory guard ──────────────────────────────────────────────────────────────
-
-/// Kills the daemon under test if `MemAvailable` falls below the limit.
-struct Guard {
-    dut_pid: Arc<AtomicU32>,
-    tripped: Arc<AtomicBool>,
-    min_avail_kib: Arc<AtomicU32>,
-}
-
-impl Guard {
-    fn start(min_gib: u64) -> Self {
-        let dut_pid = Arc::new(AtomicU32::new(0));
-        let tripped = Arc::new(AtomicBool::new(false));
-        let min_avail_kib = Arc::new(AtomicU32::new(u32::MAX));
-        let limit_kib = min_gib * 1024 * 1024;
-        {
-            let (dut_pid, tripped, min_avail_kib) = (
-                Arc::clone(&dut_pid),
-                Arc::clone(&tripped),
-                Arc::clone(&min_avail_kib),
-            );
-            tokio::spawn(async move {
-                loop {
-                    if let Some(avail) = mem_available_kib() {
-                        min_avail_kib
-                            .fetch_min(u32::try_from(avail).unwrap_or(u32::MAX), Ordering::Relaxed);
-                        if avail < limit_kib && !tripped.swap(true, Ordering::Relaxed) {
-                            let pid = dut_pid.load(Ordering::Relaxed);
-                            eprintln!(
-                                "MEMORY GUARD: MemAvailable {} MiB < {} GiB; killing pid {pid}",
-                                avail / 1024,
-                                limit_kib / 1024 / 1024
-                            );
-                            if pid != 0 {
-                                let _ = std::process::Command::new("kill")
-                                    .args(["-9", &pid.to_string()])
-                                    .status();
-                            }
-                        }
-                    }
-                    sleep(Duration::from_millis(250)).await;
-                }
-            });
-        }
-        Self {
-            dut_pid,
-            tripped,
-            min_avail_kib,
-        }
-    }
-
-    fn check(&self) -> Res<()> {
-        if self.tripped.load(Ordering::Relaxed) {
-            Err("memory guard tripped: MemAvailable fell below the limit".into())
-        } else {
-            Ok(())
-        }
-    }
-}
-
 // ── Daemon under test ─────────────────────────────────────────────────────────
-
-#[allow(clippy::large_enum_variant)]
-/// Owns an ironbgpd process: dropping it kills and reaps the process, so no
-/// early return or `?` can leave a daemon running that holds the ports and
-/// answers the next run. Dropping a bare `std::process::Child` does neither.
-struct ChildGuard(std::process::Child);
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
 
 /// Owns a container by name: dropping it removes the container.
 struct ContainerGuard(&'static str);
@@ -1395,31 +1250,7 @@ async fn updates_sent(dut: &mut DutHandle, i: usize) -> Option<u64> {
 }
 
 async fn scrape_metrics() -> Res<String> {
-    let fut = async {
-        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", IRONBGP_METRICS_PORT))
-            .await
-            .map_err(|e| e.to_string())?;
-        s.write_all(b"GET /metrics HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
-            .await
-            .map_err(|e| e.to_string())?;
-        let mut body = String::new();
-        s.read_to_string(&mut body)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok::<_, String>(body)
-    };
-    tokio::time::timeout(Duration::from_secs(30), fut)
-        .await
-        .map_err(|_| "metrics: no answer within 30 s".to_string())?
-}
-
-fn metric(text: &str, name: &str) -> Option<f64> {
-    text.lines()
-        .find(|l| l.starts_with(name) && l[name.len()..].starts_with(' '))?
-        .rsplit(' ')
-        .next()?
-        .parse()
-        .ok()
+    host::scrape_metrics(IRONBGP_METRICS_PORT).await
 }
 
 // ── Results ───────────────────────────────────────────────────────────────────
@@ -2583,17 +2414,6 @@ fn cli_dir(i: usize) -> PathBuf {
     cli_root().join(format!("r{i}"))
 }
 
-/// The `k`-th change prefix: a host route from 100.64.0.0/10 (IPv6:
-/// `fd64::/16`), disjoint from the base set (16.0.0.0 up and 128.0.0.0/7;
-/// `2a00::/16` to `2c00::/16`) and the burst set (64.0.0.0 up; `2d00::/16`).
-fn change_prefix(k: u32) -> IpAddr {
-    assert!(k < (1 << 22) - 1, "change prefixes exhausted");
-    match afi() {
-        Afi::Ipv4 => IpAddr::V4(Ipv4Addr::from(0x6440_0001_u32 + k)),
-        Afi::Ipv6 => v6(0xfd64, u128::from(k) + 1),
-    }
-}
-
 /// The `j`-th block made during dump `dump`'s teardown: from 100.127.0.0/16
 /// (IPv6: `fd7f::/16`), disjoint from the change prefixes' first 2^22.
 fn teardown_prefix(dump: u32, j: u32) -> IpAddr {
@@ -3728,21 +3548,6 @@ fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
 }
 
-/// Nearest-rank quantile of `v` (sorted in place); `None` if empty.
-#[allow(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
-)]
-fn quantile(v: &mut [f64], q: f64) -> Option<f64> {
-    if v.is_empty() {
-        return None;
-    }
-    v.sort_by(f64::total_cmp);
-    let rank = ((q * v.len() as f64) - 1e-9).ceil().max(1.0) as usize;
-    Some(v[rank.min(v.len()) - 1])
-}
-
 // ── Prometheus text ──────────────────────────────────────────────────────────
 
 /// One sample line of the Prometheus text format.
@@ -4036,18 +3841,6 @@ fn run_verdict(res: Res<()>, guard_tripped: bool, daemon_exited: bool) -> Res<()
         (Err(e), Some(l)) => Err(format!("{l}; {e}")),
         (Err(e), None) => Err(e),
     }
-}
-
-fn cpu_power_settings() -> String {
-    let read = |f: &str| {
-        std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu0/cpufreq/{f}"))
-            .map_or_else(|_| "unknown".into(), |s| s.trim().to_string())
-    };
-    format!(
-        "governor {}, EPP {}",
-        read("scaling_governor"),
-        read("energy_performance_preference")
-    )
 }
 
 /// What a later run needs to be comparable with this one: the source commit

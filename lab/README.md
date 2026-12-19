@@ -29,6 +29,10 @@ reset, a daemon restart), against FRR (#287), use
 and its RIB and CEF, [`xrd-judge/`](xrd-judge/README.md)
 (`--router xrd`).
 
+For hours of loads, steady changes, bursts and quiet against one router,
+judged for lost routes, leaked traffic, latency, memory growth and log lines
+(#286), use [`soak/`](soak/README.md).
+
 For what XRd does with ironbgpd's routes when ironbgpd stops (SIGTERM,
 SIGKILL, a planned restart with the Forwarding State bit, a controller slower
 than the replay timeout) or the router resets the session (#283), use
