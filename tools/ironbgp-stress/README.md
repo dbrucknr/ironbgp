@@ -273,10 +273,10 @@ one report per run and a [`capacity.csv`](results/capacity.csv) to compare
 them. The first, [2026-12-02](results/2026-12-02-capacity-3m.md), covers
 100k–4M routes and found the table-dump overflow in #281.
 
-## `limits`: the ceiling
+## `limits`: the ceiling and bursts
 
-`limits` looks for where ironbgpd gives out as the table grows, and whether it
-does so safely. The method and its limits:
+`limits` looks for where ironbgpd gives out as the table grows, and checks that
+bursts of changes leave the right routes behind. The method and its limits:
 [How we test ironbgp under load](../../docs/src/performance/load-tests.md).
 Linux only, no Docker. It writes `target/limits/results.md`.
 
@@ -284,12 +284,23 @@ Linux only, no Docker. It writes `target/limits/results.md`.
 |---|---|
 | `limits climb` | Takes one table size after another (`--steps`, then on by `--beyond` until something gives) through: load, replace, withdraw some, lose the session and reload, run into the route limit, withdraw all. Each step has a daemon of its own. Stops at the first that fails and says which component gave out; late urgent blocks fail a step too, but the climb goes on |
 | `limits exhaust --memory-cap-mib N` | No route limit, and the daemon alone under a memory cap (a systemd user scope, no swap). Reports what happens when it runs out, or that it did not by `--exhaust-max` routes; what ironbgpd does is not judged. Fails if the run shows neither: the host's memory guard or the receiver stopped it, or ironbgpd ended for another reason |
+| `limits bursts` | On a full table, bursts of 1k to 1M routes: announce, withdraw, announce with other attributes, withdraw, announce again, withdraw half, with no pause, on one connection, on several with routes of their own, and on several changing the same routes |
 | `limits controls` | The negative controls, below |
 
-**The receiver** is the harness's own: it holds tens of millions of routes in
-about 100 octets each, and can be compared route by route in memory. It runs on
-a thread of its own in the harness process, so that one clock times a block from
-the call to its arrival. Its decoder was written from
+`--readers` sets what the receiver does during a burst:
+
+| Reader | The session |
+|---|---|
+| `steady`, `slow` (`--slow-rate` octets a second) | must hold |
+| `pause-short`: reads and sends nothing for half the Hold Time | must hold |
+| `pause-past-hold`: reads nothing for 1.5 Hold Times, but sends KEEPALIVEs | must hold (RFC 4271 §4.4) |
+| `silent-past-hold`: neither, for as long | must end once (RFC 4271 §6.5), and the next must bring the last state |
+| `pause-past-send-hold`: reads nothing for longer than the Send Hold Time, but sends KEEPALIVEs | must end once (RFC 9687); about 11 minutes, so not in the default list |
+| `during-load`: has just reset its session | is sent the whole table meanwhile |
+
+**The receiver** is the harness's own, because BIRD can't be told to read slowly
+or to stop. It runs on a thread of its own in the harness process, so that one
+clock times a block from the call to its arrival. Its decoder was written from
 the RFCs and shares no code with ironbgpd, but it has the same authors: a
 misreading of an RFC that both share would not show here. `capacity` and the
 interoperability tests, with BIRD, FRR and GoBGP, are the evidence for that.
@@ -306,17 +317,22 @@ allowed; on one connection, only one is.
 | `requests` | a request got no clear answer |
 | `settled` | the receiver does not hold the last requested state within `--settle-secs` |
 | `missing-routes`, `stale-routes`, `wrong-attributes` | it then lacks a route, has one too many, or has one with any attribute that differs |
-| `session` | a session ended that the scenario did not end, or did not end when it had to |
+| `session` | a session ended that the scenario did not end, or one did not end that had to |
+| `session-end` | a session that had to end did so for another cause, or not at its timer's time, by ironbgpd's log: a receiver that isn't reading can't tell |
 | `limit` | a request past `max_originated_routes_*` is accepted, or one that fits is refused (ADR-093). The route checks then show that a refused request changed nothing |
 | `refusals-reported` | the daemon counted other refusals than the client was told of |
-| `block-latency` | the p99 of urgent blocks, one every 20 ms, is over 500 ms during a load, or 100 ms at rest, from when each was due to its arrival |
+| `block-latency` | the p99 of urgent blocks, one every 20 ms, is over 500 ms during a load or burst, or 100 ms at rest, from when each was due to its arrival. Reported, not judged, while the receiver is slow or stopped |
+| `memory` | after a burst, RSS is not back within 5 % plus 16 MiB of its level before. Growth smaller than that goes unseen here, and is the soak's to find |
 | `daemon-log` | ironbgpd logged an error or a panic |
 
-`limits controls` runs the negative controls: a lost route, a stale one, late
-blocks, a limit that does not refuse, a refusal not reported, and an error in
-the daemon's log. A control passes only if the checks named for it fail and no
-other does. It also runs `exhaust` to each of its ends, and confirms that a run
-that shows nothing fails and says why.
+Each has a negative control, run by `limits controls`: a lost route, a stale
+one, a wrong attribute, late blocks, memory still in use, a session reset nobody
+reported, one that comes in place of the Hold Timer's, a limit that does not
+refuse, a refusal not reported, an error in the
+daemon's log, a receiver that never reads again, and a killed daemon. A control
+passes only if the checks named for it fail and no other does. It also runs
+`exhaust` to each of its ends, and confirms that a run that shows nothing fails
+and says why.
 
 It can't show: what a router does with the routes; loss or delay on a real
 link, since the session runs over loopback; or, when a step fails with the

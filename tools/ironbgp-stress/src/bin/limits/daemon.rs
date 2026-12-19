@@ -64,8 +64,8 @@ impl Settings<'_> {
         for l in self.extra {
             line(l);
         }
-        // Sessions are lost on purpose. Damping would double the wait before
-        // each new one, up to a minute, and the runs with it.
+        // The bursts lose sessions on purpose. Damping would double the wait
+        // before each new one, up to a minute, and the runs with it.
         line(&format!(
             "\n[[peers]]\naddress = \"{}\"\nport = {}\nremote_as = {}\n\
              import_default = \"reject\"\nexport_default = \"accept\"\n\
@@ -198,6 +198,13 @@ impl Daemon {
         Ok(errors_in(&String::from_utf8_lossy(&log)))
     }
 
+    /// When each Established session ended by its log, and the line that says
+    /// so. A receiver that has stopped reading can't tell either.
+    pub fn session_ends(&self) -> Result<Vec<(Duration, String)>, String> {
+        let log = std::fs::read(&self.log).map_err(|e| format!("its log: {e}"))?;
+        session_ends_in(&String::from_utf8_lossy(&log))
+    }
+
     /// Adds an error to its log, for the negative control.
     pub fn plant_error(&self) {
         use std::io::Write as _;
@@ -253,6 +260,43 @@ fn errors_in(log: &str) -> Vec<String> {
     lines.map(str::to_string).collect()
 }
 
+fn session_ends_in(log: &str) -> Result<Vec<(Duration, String)>, String> {
+    let downs = log.lines().filter(|l| l.contains(": session down peer="));
+    downs
+        .map(|l| {
+            let stamp = l.split_whitespace().next().unwrap_or_default();
+            let at = unix_time(stamp).ok_or_else(|| format!("no time in its log: {l}"))?;
+            Ok((at, l.to_string()))
+        })
+        .collect()
+}
+
+/// The time since 1970 of a UTC stamp such as `2026-12-18T20:58:37.961688Z`.
+fn unix_time(stamp: &str) -> Option<Duration> {
+    let (date, time) = stamp.strip_suffix('Z')?.split_once('T')?;
+    let mut date = date.splitn(3, '-').map(|x| x.parse::<u64>().ok());
+    let (year, month, day) = (date.next()??, date.next()??, date.next()??);
+    let mut time = time.splitn(3, ':');
+    let hours: u64 = time.next()?.parse().ok()?;
+    let minutes: u64 = time.next()?.parse().ok()?;
+    let seconds: f64 = time.next()?.parse().ok()?;
+    if year < 1970 || !(1..=12).contains(&month) || day == 0 {
+        return None;
+    }
+    // Days before 1 January and before the month, the leap day counted in the
+    // year that begins in March.
+    let y = if month > 2 { year } else { year - 1 };
+    let leaps = |y: u64| y / 4 - y / 100 + y / 400;
+    let before_month = [306, 337, 0, 31, 61, 92, 122, 153, 184, 214, 245, 275];
+    let days = y * 365 + leaps(y) + before_month[usize::try_from(month).ok()? - 1] + day - 1;
+    // 1 March of year 0 to 1 January 1970.
+    let days = days.checked_sub(719_468)?;
+    Some(
+        Duration::from_secs(days * 86_400 + hours * 3600 + minutes * 60)
+            + Duration::try_from_secs_f64(seconds).ok()?,
+    )
+}
+
 /// A new connection to the API.
 pub fn connect() -> Result<IronbgpClient, String> {
     IronbgpClient::connect(format!("http://127.0.0.1:{GRPC_PORT}")).map_err(|e| e.to_string())
@@ -282,7 +326,39 @@ pub async fn refused(afi: Afi) -> Result<u64, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::errors_in;
+    use super::{errors_in, session_ends_in, unix_time};
+    use std::time::Duration;
+
+    /// Seconds from `date -u -d <stamp> +%s`.
+    #[test]
+    fn a_log_s_time_is_read_as_utc() {
+        for (stamp, secs) in [
+            ("1970-01-01T00:00:00Z", 0),
+            ("2000-02-29T12:00:00Z", 951_825_600),
+            ("2000-03-01T00:00:00Z", 951_868_800),
+            ("2026-12-18T20:58:37Z", 1_797_627_517),
+            ("2027-01-01T00:00:00Z", 1_798_761_600),
+        ] {
+            assert_eq!(unix_time(stamp), Some(Duration::from_secs(secs)), "{stamp}");
+        }
+        assert_eq!(
+            unix_time("1970-01-01T00:00:01.5Z"),
+            Some(Duration::from_millis(1500))
+        );
+        assert_eq!(unix_time("thread"), None);
+    }
+
+    #[test]
+    fn session_ends_are_found_with_their_time() {
+        let log = "\
+2026-12-18T20:58:37.960926Z  WARN session{peer=127.0.0.2}: ironbgpd::session: NOTIFICATION sent
+2026-12-18T20:58:38.500000Z  WARN ironbgpd::session: session down peer=127.0.0.2 reason=\"x\"
+";
+        let ends = session_ends_in(log).expect("it has times");
+        assert_eq!(ends.len(), 1);
+        assert_eq!(ends[0].0, Duration::from_millis(1_797_627_518_500));
+        assert!(ends[0].1.contains("reason=\"x\""));
+    }
 
     #[test]
     fn errors_and_panics_are_found_and_the_word_alone_is_not() {

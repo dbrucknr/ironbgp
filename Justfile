@@ -681,8 +681,8 @@ capacity *ARGS:
     cargo build --release -p ironbgpd -p ironbgp-stress
     ./target/release/capacity {{ARGS}}
 
-# Where ironbgpd gives out, and whether it does so safely: `climb`, `exhaust`
-# and `controls`. No Docker. See tools/ironbgp-stress/README.md.
+# Where ironbgpd gives out, and whether it does so safely: `climb`, `exhaust`,
+# `bursts` and `controls`. No Docker. See tools/ironbgp-stress/README.md.
 #   just limits climb --family ipv6
 limits *ARGS:
     cargo build --release -p ironbgpd -p ironbgp-stress

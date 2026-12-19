@@ -30,7 +30,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::{TcpListener, TcpSocket, TcpStream},
-    sync::{Notify, mpsc, oneshot},
+    sync::{Notify, mpsc, oneshot, watch},
     time::{Instant as TokioInstant, sleep_until},
 };
 
@@ -38,6 +38,19 @@ use crate::{
     wire::{self, Attributes, Prefix},
     workload::Afi,
 };
+
+/// How the receiver reads its session.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Reading {
+    /// As fast as it can.
+    Full,
+    /// At most this many octets a second.
+    Slow(u32),
+    /// Not at all, until told otherwise or the session ends: the next one is
+    /// read in full, as after a router's restart. With `keepalives` it still sends its own, as a router whose
+    /// input is blocked may; without, it is silent, as a hung one is.
+    Stopped { keepalives: bool },
+}
 
 /// A fault to inject, for the negative controls: the receiver acts as if the
 /// daemon had not sent it one route's announcement or withdrawal.
@@ -52,7 +65,8 @@ pub struct Config {
     pub asn: u32,
     pub afi: Afi,
     pub hold_secs: u16,
-    /// The socket's receive buffer, in octets.
+    /// The socket's receive buffer, in octets: how much the daemon can send
+    /// into a receiver that has stopped reading.
     pub receive_buffer: u32,
     pub faults: Faults,
 }
@@ -116,6 +130,10 @@ pub enum Seen {
 
 #[derive(Default)]
 pub struct State {
+    /// The Hold Time in force: the smaller of the two offered (RFC 4271 §4.2).
+    pub hold: Duration,
+    /// When the daemon was last sent something that restarts its Hold Timer.
+    pub last_sent: Option<Instant>,
     /// Each route held, with the index of its attributes.
     pub table: HashMap<Prefix, u16>,
     /// Every set of attributes seen, and its digest.
@@ -261,6 +279,7 @@ pub struct Receiver {
     #[cfg_attr(not(test), allow(dead_code))]
     address: SocketAddr,
     shared: Arc<Shared>,
+    reading: watch::Sender<Reading>,
     reset: mpsc::UnboundedSender<()>,
     thread: Option<std::thread::JoinHandle<()>>,
     stop: Mutex<Option<oneshot::Sender<()>>>,
@@ -274,6 +293,7 @@ impl Receiver {
             hasher: Digest::default(),
             news: Notify::new(),
         });
+        let (reading, reading_rx) = watch::channel(Reading::Full);
         let (reset, reset_rx) = mpsc::unbounded_channel();
         let (stop, stop_rx) = oneshot::channel();
         let (bound, bound_rx) = oneshot::channel();
@@ -289,6 +309,7 @@ impl Receiver {
                     let mut task = Task {
                         config,
                         shared,
+                        reading: reading_rx,
                         reset: reset_rx,
                     };
                     runtime.block_on(async {
@@ -312,6 +333,7 @@ impl Receiver {
         Ok(Self {
             address,
             shared,
+            reading,
             reset,
             thread: Some(thread),
             stop: Mutex::new(Some(stop)),
@@ -326,6 +348,10 @@ impl Receiver {
 
     pub fn hasher(&self) -> &Digest {
         &self.shared.hasher
+    }
+
+    pub fn read(&self, how: Reading) {
+        self.reading.send_replace(how);
     }
 
     /// Ends the session with a Cease / Administrative Reset (RFC 4486 §4).
@@ -398,6 +424,7 @@ const ETHERNET_MSS: u32 = 1460;
 struct Task {
     config: Config,
     shared: Arc<Shared>,
+    reading: watch::Receiver<Reading>,
     reset: mpsc::UnboundedReceiver<()>,
 }
 
@@ -443,7 +470,7 @@ struct Session {
 }
 
 enum Input {
-    Data,
+    Data(usize),
     Closed(String),
 }
 
@@ -453,12 +480,14 @@ impl Session {
         sent.map_err(|e| format!("write: {e}"))
     }
 
-    /// Reads once, at most `max` octets.
-    async fn input(stream: &mut TcpStream, buf: &mut Vec<u8>, max: usize) -> Input {
+    /// Reads once, no sooner than `from`, at most `max` octets.
+    async fn input(stream: &mut TcpStream, buf: &mut Vec<u8>, from: Instant, max: usize) -> Input {
+        sleep_until(from.into()).await;
+        let start = buf.len();
         buf.reserve(max);
         match (&mut *stream).take(max as u64).read_buf(buf).await {
             Ok(0) => Input::Closed("connection closed".into()),
-            Ok(_) => Input::Data,
+            Ok(_) => Input::Data(buf.len() - start),
             Err(e) => Input::Closed(format!("connection lost ({e})")),
         }
     }
@@ -472,6 +501,7 @@ impl Session {
 
     async fn drive(&mut self, t: &mut Task) -> Result<String, String> {
         const CHUNK: usize = 1 << 18;
+        const SLOW_CHUNK: u32 = 4096;
         let c = &t.config;
         let IpAddr::V4(id) = c.address.ip() else {
             return Err("the session runs over IPv4".into());
@@ -481,38 +511,65 @@ impl Session {
             .await?;
         let mut hold = Duration::from_secs(u64::from(c.hold_secs));
         let mut keepalive_at = Instant::now() + hold;
-        // When the last message came.
+        // When the last message came, or when reading was resumed.
         let mut heard = Instant::now();
+        let mut read_from = heard;
+        let mut how = *t.reading.borrow_and_update();
+        if matches!(how, Reading::Stopped { .. }) {
+            how = Reading::Full;
+        }
         loop {
+            let (max, rate) = match how {
+                Reading::Slow(rate) => (SLOW_CHUNK.min(rate).max(1), Some(rate.max(1))),
+                _ => (u32::try_from(CHUNK).expect("small"), None),
+            };
+            let stopped = matches!(how, Reading::Stopped { .. });
+            // A KEEPALIVE that falls due meanwhile is sent on resuming: waiting
+            // for the next would add a third of the Hold Time to the silence.
+            let silent = how == Reading::Stopped { keepalives: false };
             tokio::select! {
                 Some(()) = t.reset.recv() => {
                     // Cease (6), Administrative Reset (4): RFC 4486 §4.
                     let _ = self.send(&wire::message(wire::NOTIFICATION, &[6, 4])).await;
                     return Ok("reset by the harness".into());
                 }
-                () = sleep_until(TokioInstant::from_std(keepalive_at)) => {
+                _ = t.reading.changed() => {
+                    how = *t.reading.borrow_and_update();
+                    if stopped {
+                        heard = Instant::now();
+                    }
+                }
+                () = sleep_until(TokioInstant::from_std(keepalive_at)), if !silent => {
                     keepalive_at = Instant::now() + hold / 3;
                     if self.established {
                         self.send(&wire::message(wire::KEEPALIVE, &[])).await?;
+                        t.shared.lock().last_sent = Some(Instant::now());
                     }
                 }
                 // RFC 4271 §6.5, for the daemon's KEEPALIVEs.
-                () = sleep_until((heard + hold).into()) => {
+                () = sleep_until((heard + hold).into()), if !stopped => {
                     let _ = self.send(&wire::message(wire::NOTIFICATION, &[4, 0])).await;
                     return Ok(format!("nothing heard from the daemon for {hold:?}"));
                 }
-                input = Self::input(&mut self.stream, &mut self.buf, CHUNK) => {
+                input = Self::input(&mut self.stream, &mut self.buf, read_from, max as usize),
+                    if !stopped =>
+                {
                     let at = Instant::now();
-                    if let Input::Closed(why) = input {
-                        return Ok(why);
+                    let n = match input {
+                        Input::Data(n) => n,
+                        Input::Closed(why) => return Ok(why),
+                    };
+                    if let Some(rate) = rate {
+                        let n = u32::try_from(n).expect("at most a chunk");
+                        read_from = at + Duration::from_secs(1) * n / rate;
                     }
                     heard = at;
                     let negotiated = self.decode(t, at)?;
-                    if let Some(secs) = negotiated {
-                        // RFC 4271 §4.2: the smaller of the two.
-                        hold = hold.min(Duration::from_secs(u64::from(secs)));
+                    if let Some(negotiated) = negotiated {
+                        hold = negotiated;
                         keepalive_at = at + hold / 3;
                         self.send(&wire::message(wire::KEEPALIVE, &[])).await?;
+                        t.shared.lock().last_sent = Some(Instant::now());
                     }
                 }
             }
@@ -520,8 +577,8 @@ impl Session {
     }
 
     /// Decodes every whole message in the buffer, all of them complete at
-    /// `at`. Returns the daemon's Hold Time if its OPEN was among them.
-    fn decode(&mut self, t: &Task, at: Instant) -> Result<Option<u16>, String> {
+    /// `at`. Returns the Hold Time in force if the daemon's OPEN was among them.
+    fn decode(&mut self, t: &Task, at: Instant) -> Result<Option<Duration>, String> {
         let mut hold = None;
         let mut from = 0;
         let mut s = t.shared.lock();
@@ -531,7 +588,12 @@ impl Session {
             };
             let body = &m[wire::HEADER..];
             match kind {
-                wire::OPEN => hold = Some(wire::open_hold_time(body)?),
+                wire::OPEN => {
+                    // RFC 4271 §4.2: the smaller of the two.
+                    let secs = wire::open_hold_time(body)?.min(t.config.hold_secs);
+                    s.hold = Duration::from_secs(u64::from(secs));
+                    hold = Some(s.hold);
+                }
                 wire::KEEPALIVE if !self.established => {
                     self.established = true;
                     s.peer = self.stream.peer_addr().ok().map(|a| a.ip());
@@ -666,6 +728,7 @@ mod tests {
         s.send(wire::UPDATE, &announce(1)).await;
         s.send(wire::UPDATE, &announce(2)).await;
         assert!(holds(&r, &[1, 2]).await);
+        assert_eq!(r.state().hold, Duration::from_secs(30));
         s.send(wire::UPDATE, &withdraw(1)).await;
         assert!(holds(&r, &[2]).await);
         let (Seen::At(a), Seen::At(b)) = (came.await.unwrap(), went.await.unwrap()) else {
@@ -750,6 +813,62 @@ mod tests {
         s.send(wire::UPDATE, &[0, 2, 33, 1, 0, 0]).await;
         assert!(ended(&r).await);
         assert_eq!(ends(&r), ["unreadable UPDATE: prefix of length 33"]);
+    }
+
+    /// While it is stopped, nothing is taken in, and a daemon it isn't
+    /// listening to is not taken for silent. Afterwards all of it is there.
+    #[tokio::test]
+    async fn a_stopped_receiver_takes_nothing_in_until_it_reads_again() {
+        let (r, mut s) = session(3, Faults::default()).await;
+        s.send(wire::UPDATE, &announce(1)).await;
+        assert!(holds(&r, &[1]).await);
+        r.read(Reading::Stopped { keepalives: true });
+        // Answered by a KEEPALIVE only the running loop sends: it has seen
+        // the change of reading by then, since that is what it selects on.
+        let mut head = [0; wire::HEADER];
+        for _ in 0..2 {
+            s.0.read_exact(&mut head).await.unwrap();
+        }
+        s.send(wire::UPDATE, &announce(2)).await;
+        // Longer than the Hold Time of 3 s.
+        let until = Instant::now() + Duration::from_secs(4);
+        assert!(!r.until(until, |s| s.table.len() > 1).await);
+        assert_eq!(ends(&r), Vec::<String>::new());
+        r.read(Reading::Full);
+        assert!(holds(&r, &[1, 2]).await);
+    }
+
+    #[tokio::test]
+    async fn a_stop_ends_with_its_session() {
+        let (r, mut s) = session(30, Faults::default()).await;
+        s.send(wire::UPDATE, &announce(1)).await;
+        assert!(holds(&r, &[1]).await);
+        r.read(Reading::Stopped { keepalives: true });
+        r.reset();
+        assert!(ended(&r).await);
+        let mut s = connect(&r, 30).await;
+        s.send(wire::UPDATE, &announce(2)).await;
+        assert!(holds(&r, &[2]).await);
+    }
+
+    /// With a Hold Time of 15 s a KEEPALIVE is due every 5 s. One falls due
+    /// during 6 s of silence; left to the next, it would come at 10 s.
+    #[tokio::test]
+    async fn a_receiver_that_was_silent_sends_the_overdue_keepalive_at_once() {
+        let (r, mut s) = session(15, Faults::default()).await;
+        s.send(wire::UPDATE, &announce(1)).await;
+        assert!(holds(&r, &[1]).await);
+        r.read(Reading::Stopped { keepalives: false });
+        // What it sent before: the KEEPALIVE that answered the OPEN.
+        let mut head = [0; wire::HEADER];
+        s.0.read_exact(&mut head).await.unwrap();
+        let next = s.0.read_exact(&mut head);
+        tokio::pin!(next);
+        let silence = tokio::time::timeout(Duration::from_secs(6), &mut next).await;
+        assert!(silence.is_err(), "it was to be silent");
+        r.read(Reading::Full);
+        let resumed = tokio::time::timeout(Duration::from_secs(3), next).await;
+        assert!(resumed.is_ok(), "no KEEPALIVE on resuming");
     }
 
     #[tokio::test]

@@ -4,6 +4,8 @@
 //!   something gives, and says which component it was;
 //! - `limits exhaust` takes away the route limit, caps the daemon's memory,
 //!   and reports what happens when it runs out;
+//! - `limits bursts` makes bursts of changes on a full table, with the
+//!   receiver reading normally, slowly or not at all;
 //! - `limits controls` breaks each thing the checks look for, one at a time,
 //!   and confirms that the right check fails.
 //!
@@ -15,8 +17,10 @@
 
 use std::{path::PathBuf, process::ExitCode, sync::atomic::Ordering, time::Duration};
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum as _};
 
+#[path = "limits/bursts.rs"]
+mod bursts;
 #[path = "limits/client.rs"]
 mod client;
 #[path = "limits/climb.rs"]
@@ -44,6 +48,7 @@ mod wire;
 #[path = "../shared/workload.rs"]
 mod workload;
 
+use bursts::Reader;
 use report::Case;
 use rig::Sabotage;
 use workload::Afi;
@@ -80,6 +85,16 @@ enum What {
         #[arg(long)]
         memory_cap_mib: u32,
     },
+    /// Bursts on a full table.
+    Bursts {
+        /// What the receiver does meanwhile.
+        #[arg(
+            long,
+            value_delimiter = ',',
+            default_value = "steady,slow,pause-short,pause-past-hold,silent-past-hold,during-load"
+        )]
+        readers: Vec<Reader>,
+    },
     /// Each fault the checks look for, made on purpose.
     Controls,
 }
@@ -108,8 +123,8 @@ struct Options {
     /// Milliseconds between two urgent blocks.
     #[arg(long, global = true, default_value_t = 20, value_parser = clap::value_parser!(u64).range(1..))]
     urgent_interval_ms: u64,
-    /// The p99 an urgent block must keep while routes are loaded, in
-    /// milliseconds.
+    /// The p99 an urgent block must keep while routes are loaded or a burst
+    /// runs, in milliseconds.
     #[arg(long, global = true, default_value_t = 500.0)]
     load_limit_ms: f64,
     /// The same on a full table with nothing else going on.
@@ -124,12 +139,44 @@ struct Options {
     /// exhaust: stop after this many routes if nothing has given out.
     #[arg(long, global = true, default_value_t = 100_000_000)]
     exhaust_max: u32,
-    /// The Hold Time the receiver offers (RFC 4271 §4.2: at least 3 s).
+    /// bursts: routes in the table beforehand.
+    #[arg(long, global = true, default_value_t = 2_900_000)]
+    base: u32,
+    /// bursts: the sizes, in routes.
+    #[arg(
+        long,
+        global = true,
+        value_delimiter = ',',
+        default_value = "1000,10000,100000,1000000"
+    )]
+    bursts: Vec<u32>,
+    /// bursts: connections, for the cases with several. 1 leaves those out.
+    #[arg(long, global = true, default_value_t = 4, value_parser = clap::value_parser!(u32).range(1..=16))]
+    connections: u32,
+    /// The Hold Time the receiver offers (RFC 4271 §4.2: at least 3 s). The
+    /// pauses are measured in it.
     #[arg(long, global = true, default_value_t = 15, value_parser = clap::value_parser!(u16).range(3..))]
     hold_secs: u16,
-    /// The receiver's socket buffer, in octets.
+    /// The receiver's socket buffer, in octets: what a receiver that has
+    /// stopped reading still takes.
     #[arg(long, global = true, default_value_t = 131_072)]
     receive_buffer: u32,
+    /// bursts, slow reader: octets a second.
+    #[arg(long, global = true, default_value_t = 1_000_000)]
+    slow_rate: u32,
+    /// bursts, slow reader: how long it stays slow.
+    #[arg(long, global = true, default_value_t = 10)]
+    slow_secs: u64,
+    /// bursts: how far above its level before the bursts the daemon's memory
+    /// may stay, in percent of that level plus `--memory-floor-mib`.
+    #[arg(long, global = true, default_value_t = 5.0)]
+    memory_tolerance_percent: f64,
+    /// Allowed on top, for what doesn't grow with the table.
+    #[arg(long, global = true, default_value_t = 16.0)]
+    memory_floor_mib: f64,
+    /// bursts: how long the memory has to come back.
+    #[arg(long, global = true, default_value_t = 60)]
+    memory_secs: u64,
 }
 
 impl Options {
@@ -236,6 +283,20 @@ async fn main() -> ExitCode {
             let case = exhaust::run(&options, &guard, &dir("exhaust"), memory_cap_mib, None).await;
             cases.push(case);
             write("No route limit, capped memory", climb::COLUMNS, &cases)
+        }
+        What::Bursts { readers } => {
+            let mut report = String::new();
+            for reader in readers {
+                let value = reader.to_possible_value();
+                let name = value.as_ref().map_or("reader", |v| v.get_name());
+                println!("receiver: {name}");
+                let interference = bursts::Interference::None;
+                cases.extend(
+                    bursts::reader(&options, &guard, &dir(name), reader, none, interference).await,
+                );
+                report = write("Bursts", bursts::COLUMNS, &cases);
+            }
+            report
         }
         What::Controls => return controls::run(&options, &guard, &context).await,
     };
