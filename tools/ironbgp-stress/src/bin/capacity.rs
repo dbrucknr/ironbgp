@@ -63,12 +63,12 @@
 use std::{
     collections::BTreeMap,
     fmt::Write as _,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -78,7 +78,7 @@ use ironbgp_client::{
     DaemonClient, IronbgpClient,
     types::{NextHopRequirement, Origin, OriginateRouteParams},
 };
-use tokio::{io::AsyncReadExt, io::AsyncWriteExt, process::Command, time::sleep};
+use tokio::{io::AsyncWriteExt, process::Command, time::sleep};
 use tonic::transport::Channel;
 
 #[allow(
@@ -103,6 +103,17 @@ type Res<T> = Result<T, String>;
 
 #[path = "capacity/events.rs"]
 mod events;
+#[path = "../shared/host.rs"]
+mod host;
+#[path = "capacity/sessions.rs"]
+mod sessions;
+#[path = "../shared/workload.rs"]
+mod workload;
+
+use host::{
+    ChildGuard, Guard, cpu_power_settings, metric, proc_cpu_secs, proc_status_kib, quantile,
+};
+use workload::{Afi, base_prefix_of, burst_prefix_of, change_prefix_of, cidr, v6};
 
 // ── Topology ──────────────────────────────────────────────────────────────────
 
@@ -171,30 +182,10 @@ const GOBGP_CONTAINER: &str = "capacity-gobgp";
 
 // ── Workload ──────────────────────────────────────────────────────────────────
 
-/// The address family of every originated route (`--family`). The sessions
-/// stay on IPv4 transport either way; IPv6 routes travel in `MP_REACH_NLRI`
-/// (RFC 4760).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-enum Afi {
-    Ipv4,
-    Ipv6,
-}
-
 static AFI: std::sync::OnceLock<Afi> = std::sync::OnceLock::new();
 
 fn afi() -> Afi {
     *AFI.get_or_init(|| Afi::Ipv4)
-}
-
-impl Afi {
-    /// The family's name: ironbgpd's `afi` metric label, and the
-    /// `family` column of the report and `results/capacity.csv`.
-    fn label(self) -> &'static str {
-        match self {
-            Afi::Ipv4 => "ipv4",
-            Afi::Ipv6 => "ipv6",
-        }
-    }
 }
 
 /// The family's `afi` label in ironbgpd's metrics.
@@ -210,50 +201,19 @@ fn host_len() -> u8 {
     }
 }
 
-/// The IPv6 address `top` (its first 16 bits) followed by `rest`.
-fn v6(top: u16, rest: u128) -> IpAddr {
-    IpAddr::V6(Ipv6Addr::from((u128::from(top) << 112) | rest))
-}
-
-/// The `i`-th prefix of the base set.
-///
-/// IPv4: one in 32 is a /24 (from 128.0.0.0/7), the rest are host routes
-/// (/32, from 16.0.0.0 up): roughly a blocklist of hosts plus a shorter
-/// denylist.
-///
-/// IPv6, of every 32: 24 /128s (`2a00::/16`, each in its own /64), 7 /64s
-/// (`2b00::/16`) and one /48 (`2c00::/16`): hosts, subscriber subnets and
-/// sites.
+/// See `base_prefix_of`.
 fn base_prefix(i: u32) -> (IpAddr, u8) {
     base_prefix_of(afi(), i)
 }
 
-fn base_prefix_of(afi: Afi, i: u32) -> (IpAddr, u8) {
-    match afi {
-        Afi::Ipv4 if i % 32 == 31 => {
-            let k = i / 32;
-            (IpAddr::V4(Ipv4Addr::from(0x8000_0000_u32 + (k << 8))), 24)
-        }
-        Afi::Ipv4 => (IpAddr::V4(Ipv4Addr::from(0x1000_0000_u32 + i)), 32),
-        Afi::Ipv6 => match i % 32 {
-            31 => (v6(0x2c00, u128::from(i / 32) << 80), 48),
-            24..=30 => (v6(0x2b00, u128::from(i) << 64), 64),
-            _ => (v6(0x2a00, (u128::from(i) << 64) | 1), 128),
-        },
-    }
-}
-
-/// The `j`-th burst prefix, a host route disjoint from the base set
-/// (64.0.0.0 up; `2d00::/16`).
+/// See `burst_prefix_of`.
 fn burst_prefix(j: u32) -> (IpAddr, u8) {
-    match afi() {
-        Afi::Ipv4 => (IpAddr::V4(Ipv4Addr::from(0x4000_0000_u32 + j)), 32),
-        Afi::Ipv6 => (v6(0x2d00, (u128::from(j) << 64) | 1), 128),
-    }
+    burst_prefix_of(afi(), j)
 }
 
-fn cidr((a, l): (IpAddr, u8)) -> String {
-    format!("{a}/{l}")
+/// See `change_prefix_of`.
+fn change_prefix(k: u32) -> IpAddr {
+    change_prefix_of(afi(), k)
 }
 
 // ── Arguments ─────────────────────────────────────────────────────────────────
@@ -406,6 +366,11 @@ struct Args {
     /// its prefix is still awaited, so the phase must fail at the deadline.
     #[arg(long, hide = true)]
     change_ghost: bool,
+    /// Harness validation only: receiver 0 restarts its session during the
+    /// first dump without the judge being told, so the run must fail and name
+    /// the session's end, and the changes it delayed must be classed `outage`.
+    #[arg(long, hide = true)]
+    change_reset: bool,
     /// gr-expiry: the Restart Time receiver 0 advertises, in seconds.
     #[arg(long, default_value_t = 20)]
     gr_restart_time: u32,
@@ -419,36 +384,6 @@ struct Args {
 }
 
 // ── Process statistics ────────────────────────────────────────────────────────
-
-fn proc_status_kib(pid: u32, field: &str) -> Option<u64> {
-    let s = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-    s.lines()
-        .find(|l| l.starts_with(field))?
-        .split_whitespace()
-        .nth(1)?
-        .parse()
-        .ok()
-}
-
-/// User plus system CPU seconds of `pid`.
-#[allow(clippy::cast_precision_loss)]
-fn proc_cpu_secs(pid: u32) -> Option<f64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let rest = &stat[stat.rfind(')')? + 2..];
-    let f: Vec<&str> = rest.split_whitespace().collect();
-    let ticks: u64 = f.get(11)?.parse::<u64>().ok()? + f.get(12)?.parse::<u64>().ok()?;
-    Some(ticks as f64 / 100.0)
-}
-
-fn mem_available_kib() -> Option<u64> {
-    let s = std::fs::read_to_string("/proc/meminfo").ok()?;
-    s.lines()
-        .find(|l| l.starts_with("MemAvailable:"))?
-        .split_whitespace()
-        .nth(1)?
-        .parse()
-        .ok()
-}
 
 fn proc_ppid(pid: u32) -> Option<u32> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -557,12 +492,14 @@ async fn remove_container(name: &str) -> Res<()> {
 fn bird_config(i: usize, extended: bool, cli: bool) -> String {
     format!(
         "router id 10.255.255.{rid};\n\
-         log stderr {{ info, warning, error, fatal }};\n\
+         {log_time}\
+         log stderr all;\n\
          {cli}\
          protocol device {{ }}\n\
          # Host routes, so the recursive next hop resolves via the default route. Nothing exported.\n\
          {igp}\
          protocol bgp dut {{\n\
+         {debug}\
          \x20 local {addr} port {port} as {asn};\n\
          \x20 neighbor {dut} port {dut_port} as {dut_as};\n\
          \x20 multihop;\n\
@@ -572,6 +509,8 @@ fn bird_config(i: usize, extended: bool, cli: bool) -> String {
          \x20 enable extended messages {ext};\n\
          \x20 {afi} {{ import all; export none; }};\n\
          }}\n",
+        log_time = sessions::BIRD_LOG_TIME,
+        debug = sessions::BIRD_DEBUG,
         afi = afi_label(),
         igp = match afi() {
             Afi::Ipv4 => "protocol kernel { ipv4 { import all; export none; }; learn; }\n",
@@ -885,80 +824,7 @@ impl Drop for Monitor {
     }
 }
 
-// ── Memory guard ──────────────────────────────────────────────────────────────
-
-/// Kills the daemon under test if `MemAvailable` falls below the limit.
-struct Guard {
-    dut_pid: Arc<AtomicU32>,
-    tripped: Arc<AtomicBool>,
-    min_avail_kib: Arc<AtomicU32>,
-}
-
-impl Guard {
-    fn start(min_gib: u64) -> Self {
-        let dut_pid = Arc::new(AtomicU32::new(0));
-        let tripped = Arc::new(AtomicBool::new(false));
-        let min_avail_kib = Arc::new(AtomicU32::new(u32::MAX));
-        let limit_kib = min_gib * 1024 * 1024;
-        {
-            let (dut_pid, tripped, min_avail_kib) = (
-                Arc::clone(&dut_pid),
-                Arc::clone(&tripped),
-                Arc::clone(&min_avail_kib),
-            );
-            tokio::spawn(async move {
-                loop {
-                    if let Some(avail) = mem_available_kib() {
-                        min_avail_kib
-                            .fetch_min(u32::try_from(avail).unwrap_or(u32::MAX), Ordering::Relaxed);
-                        if avail < limit_kib && !tripped.swap(true, Ordering::Relaxed) {
-                            let pid = dut_pid.load(Ordering::Relaxed);
-                            eprintln!(
-                                "MEMORY GUARD: MemAvailable {} MiB < {} GiB; killing pid {pid}",
-                                avail / 1024,
-                                limit_kib / 1024 / 1024
-                            );
-                            if pid != 0 {
-                                let _ = std::process::Command::new("kill")
-                                    .args(["-9", &pid.to_string()])
-                                    .status();
-                            }
-                        }
-                    }
-                    sleep(Duration::from_millis(250)).await;
-                }
-            });
-        }
-        Self {
-            dut_pid,
-            tripped,
-            min_avail_kib,
-        }
-    }
-
-    fn check(&self) -> Res<()> {
-        if self.tripped.load(Ordering::Relaxed) {
-            Err("memory guard tripped: MemAvailable fell below the limit".into())
-        } else {
-            Ok(())
-        }
-    }
-}
-
 // ── Daemon under test ─────────────────────────────────────────────────────────
-
-#[allow(clippy::large_enum_variant)]
-/// Owns an ironbgpd process: dropping it kills and reaps the process, so no
-/// early return or `?` can leave a daemon running that holds the ports and
-/// answers the next run. Dropping a bare `std::process::Child` does neither.
-struct ChildGuard(std::process::Child);
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
 
 /// Owns a container by name: dropping it removes the container.
 struct ContainerGuard(&'static str);
@@ -1384,31 +1250,7 @@ async fn updates_sent(dut: &mut DutHandle, i: usize) -> Option<u64> {
 }
 
 async fn scrape_metrics() -> Res<String> {
-    let fut = async {
-        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", IRONBGP_METRICS_PORT))
-            .await
-            .map_err(|e| e.to_string())?;
-        s.write_all(b"GET /metrics HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
-            .await
-            .map_err(|e| e.to_string())?;
-        let mut body = String::new();
-        s.read_to_string(&mut body)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok::<_, String>(body)
-    };
-    tokio::time::timeout(Duration::from_secs(30), fut)
-        .await
-        .map_err(|_| "metrics: no answer within 30 s".to_string())?
-}
-
-fn metric(text: &str, name: &str) -> Option<f64> {
-    text.lines()
-        .find(|l| l.starts_with(name) && l[name.len()..].starts_with(' '))?
-        .rsplit(' ')
-        .next()?
-        .parse()
-        .ok()
+    host::scrape_metrics(IRONBGP_METRICS_PORT).await
 }
 
 // ── Results ───────────────────────────────────────────────────────────────────
@@ -1985,6 +1827,7 @@ async fn one_run(
         }
         let mon = Monitor::start();
         let t0 = Instant::now();
+        detail.sessions.open("live advertise", &all_receivers(), t0);
         for i in 0..receivers() {
             start_receiver(args, i, dir).await?;
         }
@@ -2058,6 +1901,7 @@ async fn one_run(
                 return Err(format!("live advertise: {e}"));
             }
         };
+        detail.sessions.close();
         let done = reached.iter().filter_map(|x| x.full).max().expect("full");
         m.insert("live_advertise.secs".into(), secs(done - st.t0));
         m.insert("live_advertise.cpu_secs".into(), st.cpu());
@@ -2110,6 +1954,7 @@ async fn one_run(
             // Lock holds from here to every receiver full are the dump's.
             let lock0 = lock_scrape(dut).await;
             let t0 = Instant::now();
+            detail.sessions.open("advertise", &all_receivers(), t0);
             for i in 0..receivers() {
                 start_receiver(args, i, dir).await?;
             }
@@ -2152,6 +1997,7 @@ async fn one_run(
                 detail.locks.push(("advertise".into(), h));
             }
             sleep(Duration::from_secs(2)).await;
+            detail.sessions.close();
             record_mem(m, pid, "advertised");
             if let (Some(rss), Some(base)) =
                 (m.get("advertised.rss_mib"), m.get("baseline.rss_mib"))
@@ -2204,6 +2050,9 @@ async fn one_run(
 
         // ── 3. Bursts ───────────────────────────────────────────────────────
         if args.phases.contains(&Phase::Burst) && args.burst_scales.contains(&scale) {
+            detail
+                .sessions
+                .open("burst", &all_receivers(), Instant::now());
             for &k in &args.bursts {
                 let extra: Vec<(IpAddr, u8)> = (0..k).map(burst_prefix).collect();
                 for rep in 1..=args.burst_reps {
@@ -2260,6 +2109,8 @@ async fn one_run(
             }
         }
 
+        detail.sessions.close();
+
         // ── 4. Reset receiver 0 ─────────────────────────────────────────────
         if args.phases.contains(&Phase::Reset) {
             // Read before the restart, not found in the wait's window.
@@ -2280,6 +2131,11 @@ async fn one_run(
             let est = r[0].established.expect("est");
             let full = r[0].full.expect("full");
             let full_done = r[0].full_done.expect("full");
+            // The harness ends receiver 0's session once; the others must hold
+            // throughout.
+            detail.sessions.open_reset("reset", 0, t0);
+            detail.sessions.open("reset", &all_receivers()[1..], t0);
+            detail.sessions.close();
             m.insert("reset.secs".into(), secs(full - est));
             m.insert("reset.cpu_secs".into(), st.cpu());
             // Both counters are cumulative across the session reset (a
@@ -2556,17 +2412,6 @@ fn cli_root() -> PathBuf {
 
 fn cli_dir(i: usize) -> PathBuf {
     cli_root().join(format!("r{i}"))
-}
-
-/// The `k`-th change prefix: a host route from 100.64.0.0/10 (IPv6:
-/// `fd64::/16`), disjoint from the base set (16.0.0.0 up and 128.0.0.0/7;
-/// `2a00::/16` to `2c00::/16`) and the burst set (64.0.0.0 up; `2d00::/16`).
-fn change_prefix(k: u32) -> IpAddr {
-    assert!(k < (1 << 22) - 1, "change prefixes exhausted");
-    match afi() {
-        Afi::Ipv4 => IpAddr::V4(Ipv4Addr::from(0x6440_0001_u32 + k)),
-        Afi::Ipv6 => v6(0xfd64, u128::from(k) + 1),
-    }
 }
 
 /// The `j`-th block made during dump `dump`'s teardown: from 100.127.0.0/16
@@ -2896,6 +2741,9 @@ enum DumpClass {
     After,
     /// Neither shown (the dump ended within a scrape of the call).
     Boundary,
+    /// A receiver had no session while the change was under way: its time is
+    /// the outage's, not the daemon's (`sessions.rs`).
+    Outage,
 }
 
 impl DumpClass {
@@ -2904,6 +2752,7 @@ impl DumpClass {
             DumpClass::Mid => "mid-dump",
             DumpClass::After => "after-dump",
             DumpClass::Boundary => "boundary",
+            DumpClass::Outage => "outage",
         }
     }
 }
@@ -3359,6 +3208,7 @@ async fn change_during_dump(
     let mut teardown_api: Vec<f64> = Vec::new();
     let mut k = 0_u32;
     let mut ghost = args.change_ghost;
+    let mut reset = args.change_reset;
     for dump in 1..=args.change_dumps {
         // Every receiver drops its session and empties.
         let t_off = Instant::now();
@@ -3443,6 +3293,11 @@ async fn change_during_dump(
             // A fresh session at every receiver: a full table dump.
             let t_on = Instant::now();
             t_dump = Some(t_on);
+            detail.sessions.open(
+                format!("change-during-dump #{dump}"),
+                &all_receivers(),
+                t_on,
+            );
             for (i, c) in clis.iter_mut().enumerate() {
                 c.cmd("enable dut")
                     .await
@@ -3494,6 +3349,9 @@ async fn change_during_dump(
                 alive(guard, pid)?;
                 spawn(&mut set, permit, std::mem::take(&mut ghost));
                 started += 1;
+                if std::mem::take(&mut reset) {
+                    clis[0].cmd("restart dut").await?;
+                }
                 sleep(interval).await;
             }
             while !ended() {
@@ -3595,9 +3453,14 @@ async fn change_during_dump(
         for r in &mut records[first_record..] {
             r.class = classify(&probes, &up, r.start);
         }
+        let read = detail.sessions.read(&all_receivers()).await;
+        detail.sessions.classify(&mut records[first_record..], 0);
         let _ = std::fs::write(dir.join("dump-probes.tsv"), &probe_log);
         write_changes(dir, &records);
         phase?;
+        read?;
+        // The next dump's `disable dut` ends the sessions.
+        detail.sessions.close();
         let count = |c| {
             records[first_record..]
                 .iter()
@@ -3605,14 +3468,21 @@ async fn change_during_dump(
                 .count()
         };
         println!(
-            "  change-during-dump #{dump}: {} changes mid-dump, {} after, {} at the boundary",
+            "  change-during-dump #{dump}: {} changes mid-dump, {} after, {} at the boundary, \
+             {} during an outage",
             count(DumpClass::Mid),
             count(DumpClass::After),
-            count(DumpClass::Boundary)
+            count(DumpClass::Boundary),
+            count(DumpClass::Outage)
         );
     }
     #[allow(clippy::cast_precision_loss)]
-    for c in [DumpClass::Mid, DumpClass::After, DumpClass::Boundary] {
+    for c in [
+        DumpClass::Mid,
+        DumpClass::After,
+        DumpClass::Boundary,
+        DumpClass::Outage,
+    ] {
         let v = records.iter().filter(|r| r.class == c).count();
         m.insert(format!("change.{}.count", c.name()), v as f64);
     }
@@ -3676,21 +3546,6 @@ fn write_changes(dir: &Path, records: &[ChangeRecord]) {
 
 fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
-}
-
-/// Nearest-rank quantile of `v` (sorted in place); `None` if empty.
-#[allow(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
-)]
-fn quantile(v: &mut [f64], q: f64) -> Option<f64> {
-    if v.is_empty() {
-        return None;
-    }
-    v.sort_by(f64::total_cmp);
-    let rank = ((q * v.len() as f64) - 1e-9).ceil().max(1.0) as usize;
-    Some(v[rank.min(v.len()) - 1])
 }
 
 // ── Prometheus text ──────────────────────────────────────────────────────────
@@ -3940,6 +3795,8 @@ struct RunDetail {
     changes: Vec<ChangeRecord>,
     /// Lock histograms per window (`advertise`, `change-during-dump`).
     locks: Vec<(String, LockHists)>,
+    /// The receivers' sessions, and the spans in which they must hold.
+    sessions: sessions::SessionLog,
 }
 
 // ── Main ──────────────────────────────────────────────────────────────────────
@@ -3984,18 +3841,6 @@ fn run_verdict(res: Res<()>, guard_tripped: bool, daemon_exited: bool) -> Res<()
         (Err(e), Some(l)) => Err(format!("{l}; {e}")),
         (Err(e), None) => Err(e),
     }
-}
-
-fn cpu_power_settings() -> String {
-    let read = |f: &str| {
-        std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu0/cpufreq/{f}"))
-            .map_or_else(|_| "unknown".into(), |s| s.trim().to_string())
-    };
-    format!(
-        "governor {}, EPP {}",
-        read("scaling_governor"),
-        read("energy_performance_preference")
-    )
 }
 
 /// What a later run needs to be comparable with this one: the source commit
@@ -4179,7 +4024,8 @@ fn render_changes(s: &mut String, outcomes: &[RunOutcome]) {
          API: call start to response. Visible at rI: call start until a reading of \
          receiver I that shows the change returned; resolution: the most that reading \
          can be late. Mid-dump: some receiver Established and not yet sent End-of-RIB \
-         when the call started; after-dump: every End-of-RIB sent; boundary: neither shown.\n"
+         when the call started; after-dump: every End-of-RIB sent; boundary: neither shown; outage: a \
+         receiver had no session while the change was under way.\n"
     );
     let mut head = String::from("| daemon | scale | class | op | n | API |");
     let mut rule = String::from("|---|---|---|---|---|---|");
@@ -4201,6 +4047,7 @@ fn render_changes(s: &mut String, outcomes: &[RunOutcome]) {
             (DumpClass::Mid, Some(false)),
             (DumpClass::After, None),
             (DumpClass::Boundary, None),
+            (DumpClass::Outage, None),
         ] {
             let v: Vec<&&ChangeRecord> = all
                 .iter()
@@ -4440,6 +4287,7 @@ async fn main() -> std::process::ExitCode {
                 guard.dut_pid.store(0, Ordering::Relaxed);
                 let exited = slot.as_mut().is_some_and(DutHandle::exited);
                 let res = run_verdict(res, guard.tripped.load(Ordering::Relaxed), exited);
+                let res = sessions::judge_run(res, &mut detail.sessions).await;
                 cleanup_all(&dir, slot).await;
                 if let Err(e) = &res {
                     println!("  FAILED: {e}");

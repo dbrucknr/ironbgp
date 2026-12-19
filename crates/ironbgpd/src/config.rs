@@ -807,6 +807,11 @@ pub struct ManagementConfig {
     /// host that can reach it can change routing. Default `false`.
     #[serde(default)]
     pub allow_insecure: bool,
+    /// The most connections served at once; one more is closed, and those
+    /// that are open stay. Each costs a file descriptor. Default 64, at least
+    /// 1 (ADR-096).
+    #[serde(default = "default_management_connections")]
+    pub max_connections: NonZeroU16,
     /// Mutual TLS. When present, every client needs a certificate.
     #[serde(default)]
     pub tls: Option<ManagementTlsConfig>,
@@ -818,6 +823,7 @@ impl Default for ManagementConfig {
             address: default_management_address(),
             reflection: false,
             allow_insecure: false,
+            max_connections: default_management_connections(),
             tls: None,
         }
     }
@@ -843,6 +849,12 @@ pub struct ManagementTlsConfig {
     /// Identities that may inspect and change state.
     #[serde(default)]
     pub write_clients: Vec<ClientIdentity>,
+}
+
+/// A controller, its replacement during a hand-over, monitoring and a few
+/// operators, each with several connections.
+fn default_management_connections() -> NonZeroU16 {
+    const { NonZeroU16::new(64).unwrap() }
 }
 
 fn default_management_address() -> IpAddr {

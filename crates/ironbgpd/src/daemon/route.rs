@@ -492,6 +492,7 @@ impl DaemonState {
         let _ = self.peer_tx.send(proto::PeerEvent {
             r#type: proto::PeerEventType::Changed as i32,
             peer: None,
+            daemon_instance_id: String::new(),
         });
         notification
     }
@@ -591,6 +592,7 @@ impl DaemonState {
         let _ = self.peer_tx.send(proto::PeerEvent {
             r#type: proto::PeerEventType::Changed as i32,
             peer: None,
+            daemon_instance_id: String::new(),
         });
     }
 

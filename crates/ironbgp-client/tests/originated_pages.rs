@@ -11,7 +11,8 @@ use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{Request, Response, Status};
 
 mod proto {
-    #![allow(clippy::all, unused_qualifications)]
+    // `dead_code`: a message that only a refusal carries is used by no RPC.
+    #![allow(clippy::all, dead_code, unused_qualifications)]
     tonic::include_proto!("ironbgp.v1");
 }
 
@@ -80,6 +81,13 @@ impl OriginationService for Pages {
         _: Request<proto::WithdrawOriginatedRoutesRequest>,
     ) -> Result<Response<proto::WithdrawOriginatedRoutesResponse>, Status> {
         Err(Status::unimplemented(""))
+    }
+
+    async fn get_origination_limits(
+        &self,
+        _: Request<proto::GetOriginationLimitsRequest>,
+    ) -> Result<Response<proto::GetOriginationLimitsResponse>, Status> {
+        Err(Status::unimplemented("not used"))
     }
 
     async fn get_export_status(

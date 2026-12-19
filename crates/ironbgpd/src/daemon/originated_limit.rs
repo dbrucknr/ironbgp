@@ -35,18 +35,40 @@
 //! just have fitted; it succeeds when sent again.
 //!
 //! Every step is made under the state lock (a read hold is enough to check:
-//! nothing is originated or withdrawn during it) except the drop, which only
-//! lowers the sum. The mutex inside is for the readers and the drop, and is
-//! held for no longer than one step.
+//! nothing is originated or withdrawn during it) except registering a claim,
+//! which has no slots yet, and the drop, which only lowers the sum. The mutex
+//! inside is for the readers and for those two, and is held for no longer than
+//! one step.
+//!
+//! # Reading it without the state lock
+//!
+//! The count of routes is kept beside the claims, under the same mutex, and
+//! moves together with their slots: [`OriginatedLimit::usage`] (for
+//! `GetOriginationLimits`, ADR-099) and `/readyz` see the numbers as they were
+//! between two steps, never a route that is in both or in neither.
+//!
+//! The count can't be left stale, because every change of it is recorded
+//! before the hold of the state lock that made it ends, whatever other
+//! requests register or end meanwhile:
+//!
+//! - a withdrawal records it in [`OriginatedLimit::withdrawn`], always;
+//! - an origination under a limit has a claim of its own, and records it in
+//!   [`apply_claimed`], always;
+//! - without a limit there are no claims, and then
+//!   [`OriginatedLimit::set_originated`] always records it.
+//!
+//! `set_originated` records nothing while any claim is registered, whoever
+//! holds it. So with a limit set, neither of the first two may rely on it.
 
 use std::ops::Range;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use super::{DaemonState, rib_snapshot::RibSnapshot};
 use crate::config::{DEFAULT_ORIGINATED_ROUTES_WARN_PERCENT, DaemonConfig};
 use crate::originated_store::Key;
+use crate::proto;
 use crate::route_log::SUMMARY_INTERVAL;
 
 /// Each family's index in the arrays here, `afi` label and setting.
@@ -67,9 +89,6 @@ pub(crate) struct OriginatedLimit {
     /// [`Self::near_limit`] from this percentage of a limit on.
     warn_percent: u8,
     claims: Mutex<Claims>,
-    /// Routes originated now, for readers that must not take the state lock
-    /// (`/readyz`).
-    originated: [AtomicUsize; 2],
     /// New routes refused since the last log line.
     refused: [AtomicU64; 2],
     said: Mutex<Said>,
@@ -78,7 +97,35 @@ pub(crate) struct OriginatedLimit {
 #[derive(Debug, Default)]
 struct Claims {
     next: u64,
-    claims: Vec<Claimed>,
+    requests: Vec<Claimed>,
+    /// Routes originated now, for readers that must not take the state lock.
+    originated: [usize; 2],
+}
+
+impl Claims {
+    /// The slots of the accepted requests, except the one with the ID
+    /// `except`.
+    fn places(&self, except: Option<u64>) -> [usize; 2] {
+        let mut places = [0; 2];
+        for claim in &self.requests {
+            if claim.admitted && Some(claim.id) != except {
+                places[0] += claim.slots[0];
+                places[1] += claim.slots[1];
+            }
+        }
+        places
+    }
+}
+
+/// One family's limit, and what counts toward it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Usage {
+    /// `None`: no limit.
+    pub(crate) max: Option<usize>,
+    /// Routes originated now.
+    pub(crate) originated: usize,
+    /// Slots of the accepted requests in flight.
+    pub(crate) in_flight: usize,
 }
 
 /// One request's claim.
@@ -189,13 +236,33 @@ impl std::fmt::Display for Over {
     }
 }
 
-impl From<Refused> for tonic::Status {
-    fn from(refused: Refused) -> Self {
-        let over: Vec<String> = refused.0.iter().map(ToString::to_string).collect();
-        Self::resource_exhausted(format!(
-            "{}; nothing was originated, and withdrawals are still accepted",
-            over.join("; ")
-        ))
+impl Refused {
+    /// The answer to the caller of the daemon process `instance`: the message
+    /// for people, the detail for programs (ADR-099).
+    pub(crate) fn status(&self, instance: &str) -> tonic::Status {
+        let over: Vec<String> = self.0.iter().map(ToString::to_string).collect();
+        let exceeded = |family| {
+            let over = self.0.iter().find(|o| o.family == family)?;
+            Some(proto::ExceededOriginationLimit {
+                max_routes: over.limit as u64,
+                originated: over.originated as u64,
+                in_progress: over.in_flight as u64,
+                would_add: over.adds as u64,
+            })
+        };
+        crate::management::refusal::with_detail(
+            tonic::Code::ResourceExhausted,
+            format!(
+                "{}; nothing was originated, and withdrawals are still accepted",
+                over.join("; ")
+            ),
+            "OriginationLimitExceeded",
+            &proto::OriginationLimitExceeded {
+                daemon_instance_id: instance.to_owned(),
+                ipv4: exceeded(0),
+                ipv6: exceeded(1),
+            },
+        )
     }
 }
 
@@ -220,7 +287,6 @@ impl OriginatedLimit {
             max: [v4, v6],
             warn_percent,
             claims: Mutex::default(),
-            originated: Default::default(),
             refused: Default::default(),
             said: Mutex::new(Said {
                 at: None,
@@ -261,7 +327,7 @@ impl OriginatedLimit {
         let mut claims = lock(&self.claims);
         claims.next += 1;
         let id = claims.next;
-        claims.claims.push(Claimed {
+        claims.requests.push(Claimed {
             id,
             index: Arc::clone(&index),
             judged: 0,
@@ -292,9 +358,10 @@ impl OriginatedLimit {
         Ok(Some(claim))
     }
 
-    /// `keys`, each of which was originated, were withdrawn. Under the state
-    /// lock that withdrew them.
-    pub(crate) fn withdrawn(&self, keys: impl IntoIterator<Item = Key>) {
+    /// `keys`, each of which was originated, were withdrawn, which leaves
+    /// `originated` routes of each family. Under the state lock that withdrew
+    /// them.
+    pub(crate) fn withdrawn(&self, keys: impl IntoIterator<Item = Key>, originated: [usize; 2]) {
         if !self.is_set() {
             return;
         }
@@ -303,14 +370,16 @@ impl OriginatedLimit {
             return;
         }
         let mut claims = lock(&self.claims);
-        if claims.claims.is_empty() {
-            return;
+        // Also with no request in flight: one can register before this change
+        // gets to `set_originated`, which then leaves the count alone.
+        if !claims.requests.is_empty() || !leaves_the_count_to_the_publish() {
+            claims.originated = originated;
         }
         for key in keys {
             if self.max[family(&key)].is_none() {
                 continue;
             }
-            for claim in &mut claims.claims {
+            for claim in &mut claims.requests {
                 // The last entry of the prefix: it is still to be applied if
                 // any is.
                 let end = claim.index.partition_point(|(k, _)| *k <= key);
@@ -328,20 +397,40 @@ impl OriginatedLimit {
     /// Test only: how many requests hold a claim.
     #[cfg(test)]
     pub(crate) fn claims_held(&self) -> usize {
-        lock(&self.claims).claims.len()
+        lock(&self.claims).requests.len()
     }
 
-    /// Records how many routes are originated now, after a change.
+    /// Records how many routes are originated now, after a change. Not while a
+    /// request is in flight: the change may be a step of it, which records the
+    /// count together with the slots it gives up ([`apply_claimed`]).
     pub(crate) fn set_originated(&self, v4: usize, v6: usize) {
-        self.originated[0].store(v4, Ordering::Relaxed);
-        self.originated[1].store(v6, Ordering::Relaxed);
+        #[cfg(test)]
+        before_publish::run();
+        let mut claims = lock(&self.claims);
+        if claims.requests.is_empty() || counts_ahead_of_places() {
+            claims.originated = [v4, v6];
+        }
+    }
+
+    /// Each family's limit and what counts toward it, IPv4 first, as of one
+    /// instant between two steps. Takes no state lock.
+    pub(crate) fn usage(&self) -> [Usage; 2] {
+        let (originated, in_flight) = {
+            let claims = lock(&self.claims);
+            (claims.originated, claims.places(None))
+        };
+        std::array::from_fn(|f| Usage {
+            max: self.max[f],
+            originated: originated[f],
+            in_flight: in_flight[f],
+        })
     }
 
     /// The family's count and limit, while the count is at least
     /// `warn_percent` of the limit.
     fn near(&self, family: usize) -> Option<(usize, usize)> {
         let max = self.max[family]?;
-        let originated = self.originated[family].load(Ordering::Relaxed);
+        let originated = lock(&self.claims).originated[family];
         (originated as u128 * 100 >= max as u128 * u128::from(self.warn_percent))
             .then_some((originated, max))
     }
@@ -395,7 +484,7 @@ impl OriginatedLimit {
             let Some(limit) = self.max[family] else {
                 continue;
             };
-            let originated = self.originated[family].load(Ordering::Relaxed);
+            let originated = lock(&self.claims).originated[family];
             let mut say = |what| {
                 changes.push(Change {
                     family,
@@ -425,7 +514,7 @@ impl Claim {
     fn with<T>(&self, f: impl FnOnce(&mut Claimed) -> T) -> T {
         let mut claims = lock(&self.limit.claims);
         let claim = claims
-            .claims
+            .requests
             .iter_mut()
             .find(|c| c.id == self.id)
             .expect("a claim is registered while its handle lives");
@@ -463,17 +552,16 @@ impl Claim {
     pub(crate) fn admit(&self, rib: &RibSnapshot) -> Result<(), Refused> {
         let originated = [rib.originated_routes.len(), rib.originated_routes_v6.len()];
         let mut claims = lock(&self.limit.claims);
-        let mut in_flight = [0; 2];
-        let mut mine = None;
-        for claim in &mut claims.claims {
-            if claim.id == self.id {
-                mine = Some(claim);
-            } else if claim.admitted && !forgets_in_flight() {
-                in_flight[0] += claim.slots[0];
-                in_flight[1] += claim.slots[1];
-            }
-        }
-        let mine = mine.expect("a claim is registered while its handle lives");
+        let in_flight = if forgets_in_flight() {
+            [0; 2]
+        } else {
+            claims.places(Some(self.id))
+        };
+        let mine = claims
+            .requests
+            .iter_mut()
+            .find(|c| c.id == self.id)
+            .expect("a claim is registered while its handle lives");
         debug_assert_eq!(mine.judged, mine.index.len(), "judged whole");
         let over: Vec<Over> = (0..2)
             .filter_map(|f| {
@@ -502,27 +590,36 @@ impl Claim {
         Err(Refused(over))
     }
 
-    /// The next `n` entries in request order were applied, and added `new`
-    /// routes to each family's count. Under the state lock that applied them.
-    fn applied(&self, n: usize, new: [usize; 2]) {
-        self.with(|claim| {
-            claim.applied += n;
-            for (f, new) in new.into_iter().enumerate() {
-                if self.limit.max[f].is_some() {
-                    debug_assert!(
-                        new <= claim.slots[f] || tested_without_slots(),
-                        "an entry added a route without a slot"
-                    );
-                    claim.slots[f] = claim.slots[f].saturating_sub(new);
-                }
+    /// The next `n` entries in request order were applied, and took each
+    /// family's count from `before` to `after`. Under the state lock that
+    /// applied them.
+    fn applied(&self, n: usize, before: [usize; 2], after: [usize; 2]) {
+        let mut claims = lock(&self.limit.claims);
+        claims.originated = after;
+        let claim = claims
+            .requests
+            .iter_mut()
+            .find(|c| c.id == self.id)
+            .expect("a claim is registered while its handle lives");
+        claim.applied += n;
+        for f in 0..2 {
+            if self.limit.max[f].is_some() {
+                let new = after[f] - before[f];
+                debug_assert!(
+                    new <= claim.slots[f] || tested_without_slots(),
+                    "an entry added a route without a slot"
+                );
+                claim.slots[f] = claim.slots[f].saturating_sub(new);
             }
-        });
+        }
     }
 }
 
 impl Drop for Claim {
     fn drop(&mut self) {
-        lock(&self.limit.claims).claims.retain(|c| c.id != self.id);
+        lock(&self.limit.claims)
+            .requests
+            .retain(|c| c.id != self.id);
     }
 }
 
@@ -537,16 +634,9 @@ pub(crate) fn apply_claimed(
     let Some(claim) = claim else {
         return apply(state);
     };
-    let count = |s: &DaemonState| {
-        [
-            s.rib.originated_routes.len(),
-            s.rib.originated_routes_v6.len(),
-        ]
-    };
-    let before = count(state);
+    let before = state.originated_count();
     apply(state);
-    let after = count(state);
-    claim.applied(n, [after[0] - before[0], after[1] - before[1]]);
+    claim.applied(n, before, state.originated_count());
 }
 
 /// Whether the prefix `key` stands for is originated.
@@ -570,6 +660,22 @@ fn unchecked() -> bool {
     false
 }
 
+/// `Mutant::OriginatedCountAheadOfPlaces`.
+fn counts_ahead_of_places() -> bool {
+    #[cfg(test)]
+    return super::mutants::active(super::mutants::Mutant::OriginatedCountAheadOfPlaces);
+    #[cfg(not(test))]
+    false
+}
+
+/// `Mutant::OriginatedCountLeftToThePublish`.
+fn leaves_the_count_to_the_publish() -> bool {
+    #[cfg(test)]
+    return super::mutants::active(super::mutants::Mutant::OriginatedCountLeftToThePublish);
+    #[cfg(not(test))]
+    false
+}
+
 /// `Mutant::OriginatedLimitForgetsInFlight`: a request is compared with the
 /// routes originated now only.
 fn forgets_in_flight() -> bool {
@@ -586,6 +692,43 @@ fn tested_without_slots() -> bool {
     return super::mutants::active(super::mutants::Mutant::OriginatedLimitForgetsWithdrawals);
     #[cfg(not(test))]
     false
+}
+
+/// Test only: something to do on this thread each time a change is about to
+/// publish its count, when another thread could register or end a request.
+#[cfg(test)]
+pub(crate) mod before_publish {
+    use std::cell::RefCell;
+
+    type Action = Box<dyn FnMut()>;
+
+    thread_local! {
+        static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
+    }
+
+    /// Does `action` each time, until the guard is dropped. It must not change
+    /// what is originated.
+    pub(crate) fn set(action: impl FnMut() + 'static) -> Guard {
+        ACTION.with(|a| *a.borrow_mut() = Some(Box::new(action)));
+        Guard
+    }
+
+    pub(super) fn run() {
+        ACTION.with(|a| {
+            if let Some(action) = &mut *a.borrow_mut() {
+                action();
+            }
+        });
+    }
+
+    /// See [`set`].
+    pub(crate) struct Guard;
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ACTION.with(|a| a.borrow_mut().take());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -738,6 +881,188 @@ mod tests {
             originate(s, 1);
             originate(s, 2);
         });
+    }
+
+    /// The routes and places of IPv4 as read without the state lock, and their
+    /// sum.
+    fn read(limit: &OriginatedLimit) -> (usize, usize, usize) {
+        let [v4, _] = limit.usage();
+        (v4.originated, v4.in_flight, v4.originated + v4.in_flight)
+    }
+
+    /// What is read in the middle of a step that adds routes, when they are in
+    /// the RIB and their places are not given up yet, for the two entries of a
+    /// request.
+    fn read_inside_a_step() -> Vec<(usize, usize, usize)> {
+        let (mut state, limit) = state(9, &[7]);
+        let claim = limit.claim(index(&[key(1), key(2)]));
+        claim.judge(&state.rib, 0..2);
+        claim.admit(&state.rib).unwrap();
+        let mut seen = vec![read(&limit)];
+        for i in 1..=2 {
+            apply_claimed(Some(&claim), &mut state, 1, |s| {
+                originate(s, i);
+                seen.push(read(&limit));
+            });
+            seen.push(read(&limit));
+        }
+        seen
+    }
+
+    /// ADR-099: the routes and the places are those of one instant, so a route
+    /// under way is in exactly one of them, also for a reader in the middle of
+    /// a step: it sees the numbers from before the step.
+    #[test]
+    fn a_route_under_way_is_counted_once_by_a_reader() {
+        assert_eq!(
+            read_inside_a_step(),
+            [(1, 2, 3), (1, 2, 3), (2, 1, 3), (2, 1, 3), (3, 0, 3)]
+        );
+    }
+
+    /// Negative control for the above.
+    #[test]
+    fn the_reader_counts_a_route_twice_if_the_count_moves_first() {
+        let _mutant = activate(Mutant::OriginatedCountAheadOfPlaces);
+        assert_eq!(read_inside_a_step()[1], (2, 2, 4));
+    }
+
+    /// Originates two routes of each family and withdraws one, in the family
+    /// `v6` says; a request registers before the withdrawal publishes its count
+    /// and ends, refused or cancelled, without being accepted. The counts read
+    /// while it is registered and after it has ended.
+    fn withdraw_as_a_request_registers(v6: bool) -> [[usize; 2]; 2] {
+        let (mut state, _receivers) = make_state(64497, &[]);
+        let limit = OriginatedLimit::new(Some(2), Some(2), 90);
+        state.originated_limit = Arc::clone(&limit);
+        let v6_nlri = |i: u16| format!("2001:db8:{i}::/48").parse().unwrap();
+        for i in 1..=2 {
+            originate(&mut state, i);
+            state.originate_route_v6(
+                ironbgp_rib::RouteBuilder::new(v6_nlri(i.into()), Origin::Igp, AsPath::new())
+                    .next_hop(NextHop::V6("2001:db8::1".parse().unwrap()))
+                    .build(),
+            );
+        }
+        let registered = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let hook = before_publish::set({
+            let (registered, limit) = (std::rc::Rc::clone(&registered), Arc::clone(&limit));
+            move || {
+                registered
+                    .borrow_mut()
+                    .get_or_insert_with(|| limit.claim(index(&[key(9)])));
+            }
+        });
+        if v6 {
+            state.withdraw_originated_route_v6(v6_nlri(1));
+        } else {
+            state.withdraw_originated_route(nlri(1));
+        }
+        drop(hook);
+        let counts = || limit.usage().map(|usage| usage.originated);
+        let during = counts();
+        assert_eq!(limit.claims_held(), 1, "the request registered in time");
+        registered.borrow_mut().take();
+        [during, counts()]
+    }
+
+    /// #656: a controller at the limit withdraws to make room and reads the
+    /// count. A request that registers while the withdrawal is applied, and is
+    /// then refused, must not leave the count as it was before the withdrawal.
+    #[test]
+    fn a_request_that_registers_during_a_withdrawal_leaves_the_count_right() {
+        assert_eq!(withdraw_as_a_request_registers(false), [[1, 2]; 2]);
+        assert_eq!(withdraw_as_a_request_registers(true), [[2, 1]; 2]);
+    }
+
+    /// Negative control for the above.
+    #[test]
+    fn the_count_goes_stale_if_the_withdrawal_leaves_it_to_the_publish() {
+        let _mutant = activate(Mutant::OriginatedCountLeftToThePublish);
+        assert_eq!(withdraw_as_a_request_registers(false), [[2, 2]; 2]);
+        assert_eq!(withdraw_as_a_request_registers(true), [[2, 2]; 2]);
+    }
+
+    /// Sets its flag when dropped, by a panic too.
+    struct SetOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+
+    impl Drop for SetOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    /// The same against a reader on another thread, with withdrawals: a batch
+    /// replaces `N` routes one by one, and before each a later one is withdrawn,
+    /// which the batch will then add. Every prefix is always originated or still
+    /// to be added, so whenever it is read the sum is `N`. Returns the sums seen
+    /// that are not, and how many reads saw places taken.
+    fn read_from_another_thread(mutant: Option<Mutant>) -> (Vec<usize>, usize) {
+        const N: u8 = 200;
+        let all: Vec<u8> = (0..N).collect();
+        let (mut state, limit) = state(N.into(), &all);
+        let claim = limit.claim(index(&all.iter().map(|&i| key(i)).collect::<Vec<_>>()));
+        claim.judge(&state.rib, 0..N.into());
+        claim.admit(&state.rib).unwrap();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let reads = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                let (mut wrong, mut with_places) = (Vec::new(), 0);
+                while !done.load(Ordering::Acquire) {
+                    let (_, places, sum) = read(&limit);
+                    if sum != usize::from(N) {
+                        wrong.push(sum);
+                    }
+                    with_places += usize::from(places > 0);
+                    reads.fetch_add(1, Ordering::Release);
+                }
+                (wrong, with_places)
+            });
+            // Ends the reader, also if the writer panics: the scope waits for it.
+            let end = SetOnDrop(&done);
+            // A mutant is seen on the thread that activates it: the writer's.
+            let _mutant = mutant.map(activate);
+            // Waits for a read begun after this call: the second to end.
+            let is_read = || {
+                let before = reads.load(Ordering::Acquire);
+                while reads.load(Ordering::Acquire) < before + 2 {
+                    assert!(!reader.is_finished(), "the reader panicked");
+                    std::thread::yield_now();
+                }
+            };
+            let turns = N / 2;
+            for i in 0..turns {
+                state.withdraw_originated_route(nlri(N - 1 - i));
+                is_read();
+                apply_claimed(Some(&claim), &mut state, 1, |s| {
+                    originate(s, i);
+                    is_read();
+                });
+            }
+            for i in turns..N {
+                apply_claimed(Some(&claim), &mut state, 1, |s| {
+                    originate(s, i);
+                    is_read();
+                });
+            }
+            drop(end);
+            reader.join().unwrap()
+        })
+    }
+
+    #[test]
+    fn a_reader_on_another_thread_never_sees_a_route_twice_or_not_at_all() {
+        let (wrong, with_places) = read_from_another_thread(None);
+        assert!(wrong.is_empty(), "{wrong:?}");
+        assert!(with_places > 0, "the reader saw no request in progress");
+    }
+
+    /// Negative control for the above.
+    #[test]
+    fn a_reader_on_another_thread_sees_the_count_move_first() {
+        let (wrong, _) = read_from_another_thread(Some(Mutant::OriginatedCountAheadOfPlaces));
+        assert!(wrong.contains(&201), "{wrong:?}");
     }
 
     /// The threshold: at the percentage, not below it; never without a limit.

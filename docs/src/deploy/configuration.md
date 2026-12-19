@@ -134,6 +134,11 @@ write_clients = ["dns:controller.example"]
 read_clients  = ["dns:monitor.example"]
 ```
 
+`[daemon.management] max_connections` (default 64) is the most connections
+served at once; one more is closed. The process's limit on open files
+(`LimitNOFILE`) has to leave room for BGP beside them
+([The systemd unit](../operator-guide.md#the-systemd-unit)).
+
 The files must exist and agree, or `check` and startup fail; relative paths
 are from the configuration file's directory. Creating certificates, rotating
 them and firewalling the port:

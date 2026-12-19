@@ -128,6 +128,9 @@ pub struct Site {
     /// What becomes of the planned-restart record that a start given up on
     /// because a port was taken used up (see [`RecordBeforeStart`]).
     pub record_on_retry: RecordOnRetry,
+    /// The daemon's limit on open descriptors (`ulimit -n`, soft and hard),
+    /// set in the child only; `None` leaves this process's.
+    pub descriptors: Option<u32>,
     /// Ports to try before any free one, to test the retry.
     offers: std::sync::Mutex<VecDeque<u16>>,
 }
@@ -146,6 +149,7 @@ impl Site {
             choose_health_port: false,
             log_filter: "info",
             record_on_retry: RecordOnRetry::PutBack,
+            descriptors: None,
             offers: std::sync::Mutex::default(),
         }
     }
@@ -292,7 +296,19 @@ impl Site {
     }
 
     pub fn command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_ironbgpd"));
+        let daemon = env!("CARGO_BIN_EXE_ironbgpd");
+        let mut command = match self.descriptors {
+            None => Command::new(daemon),
+            // `exec`, so that the child is the daemon itself.
+            Some(limit) => {
+                let mut shell = Command::new("sh");
+                shell
+                    .arg("-c")
+                    .arg(format!("ulimit -n {limit} && exec \"$0\" \"$@\""))
+                    .arg(daemon);
+                shell
+            }
+        };
         command.arg(self.config()).env("RUST_LOG", self.log_filter);
         command
     }
@@ -729,6 +745,13 @@ impl Daemon {
     /// Sends the process `signal` (`TERM` or `INT`), as an operator or a
     /// service manager would. The tests cannot call `kill(2)`: the crate
     /// forbids `unsafe`.
+    /// How many descriptors the process has open (Linux: `/proc`).
+    pub fn open_descriptors(&self) -> usize {
+        std::fs::read_dir(format!("/proc/{}/fd", self.child.id()))
+            .unwrap()
+            .count()
+    }
+
     pub fn signal(&self, signal: &str) {
         let status = Command::new("kill")
             .arg(format!("-{signal}"))

@@ -172,6 +172,7 @@ impl Req {
             } else {
                 NextHopRequirement::ExportPolicy
             } as i32,
+            expect_daemon_instance_id: None,
         }
     }
 }
@@ -279,6 +280,7 @@ async fn run_script() -> (Arc<RwLock<DaemonState>>, String) {
     service
         .originate_routes(Request::new(OriginateRoutesRequest {
             routes: batch().into_iter().map(Req::into_proto).collect(),
+            expect_daemon_instance_id: None,
         }))
         .await
         .unwrap();
@@ -299,6 +301,7 @@ async fn run_script() -> (Arc<RwLock<DaemonState>>, String) {
     service
         .withdraw_originated_routes(Request::new(WithdrawOriginatedRoutesRequest {
             prefixes: vec!["198.51.100.0/24".into(), "2001:db8:1::/48".into()],
+            expect_daemon_instance_id: None,
         }))
         .await
         .unwrap();
@@ -345,6 +348,7 @@ async fn equal_originated_attribute_sets_share_one_allocation() {
     origination_service(Arc::clone(&state))
         .originate_routes(Request::new(OriginateRoutesRequest {
             routes: batch().into_iter().map(Req::into_proto).collect(),
+            expect_daemon_instance_id: None,
         }))
         .await
         .unwrap();
@@ -417,6 +421,7 @@ async fn sets_no_route_uses_are_freed() {
     service
         .withdraw_originated_routes(Request::new(WithdrawOriginatedRoutesRequest {
             prefixes: vec!["198.51.100.0/24".into()],
+            expect_daemon_instance_id: None,
         }))
         .await
         .unwrap();
@@ -424,6 +429,7 @@ async fn sets_no_route_uses_are_freed() {
     service
         .withdraw_originated_routes(Request::new(WithdrawOriginatedRoutesRequest {
             prefixes: vec!["198.51.101.0/24".into()],
+            expect_daemon_instance_id: None,
         }))
         .await
         .unwrap();
@@ -461,6 +467,7 @@ async fn sets_replaced_by_routes_without_rare_attributes_are_freed() {
         service
             .originate_routes(Request::new(OriginateRoutesRequest {
                 routes: routes(true),
+                expect_daemon_instance_id: None,
             }))
             .await
             .unwrap();
@@ -468,6 +475,7 @@ async fn sets_replaced_by_routes_without_rare_attributes_are_freed() {
         service
             .originate_routes(Request::new(OriginateRoutesRequest {
                 routes: routes(false),
+                expect_daemon_instance_id: None,
             }))
             .await
             .unwrap();
@@ -506,7 +514,10 @@ async fn churn_through_distinct_sets_does_not_grow_the_interner() {
                 })
                 .collect();
             service
-                .originate_routes(Request::new(OriginateRoutesRequest { routes }))
+                .originate_routes(Request::new(OriginateRoutesRequest {
+                    routes,
+                    expect_daemon_instance_id: None,
+                }))
                 .await
                 .unwrap();
             let _ = wire(&state, &mut receivers, "originate").await;
@@ -516,6 +527,7 @@ async fn churn_through_distinct_sets_does_not_grow_the_interner() {
             service
                 .withdraw_originated_routes(Request::new(WithdrawOriginatedRoutesRequest {
                     prefixes: (start..start + BATCH).map(prefix).collect(),
+                    expect_daemon_instance_id: None,
                 }))
                 .await
                 .unwrap();
@@ -533,6 +545,7 @@ async fn churn_through_distinct_sets_does_not_grow_the_interner() {
     service
         .withdraw_originated_routes(Request::new(WithdrawOriginatedRoutesRequest {
             prefixes: (0..LIVE).map(prefix).collect(),
+            expect_daemon_instance_id: None,
         }))
         .await
         .unwrap();
@@ -578,7 +591,10 @@ async fn shared_load_costs() -> SharedLoadCosts {
         })
         .collect();
     origination_service(Arc::clone(&state))
-        .originate_routes(Request::new(OriginateRoutesRequest { routes }))
+        .originate_routes(Request::new(OriginateRoutesRequest {
+            routes,
+            expect_daemon_instance_id: None,
+        }))
         .await
         .unwrap();
     // Until every peer has been sent everything (each read frees room).
