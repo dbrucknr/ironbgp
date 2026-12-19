@@ -138,6 +138,12 @@ capture.
 fault, each of which must fail the verdict that watches for it and no other
 but those the fault really breaks. `--fault a,b` picks some.
 
+Those runs are small, so their limits are loose: 1 and 3 seconds for latency,
+because the machine may be busy, and 25 % for the growth of RSS. With 20,000
+routes ironbgpd takes some 25 MiB, and that moves by a tenth from one cycle to
+the next: too much to judge 5 % by. Whether 5 % can be judged at
+the size of a real run is for the 15-minute stage to show.
+
 | Fault | What it does | Must fail |
 |---|---|---|
 | `drop-route` | a route on the list is never sent | `soak.routes` |

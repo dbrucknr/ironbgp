@@ -149,10 +149,11 @@ impl Router {
     ///
     /// # Errors
     ///
-    /// When the route is not there, or cannot be put back.
+    /// When the rule cannot be added or removed.
     pub async fn leak(&self) -> Result<(), String> {
+        // By a rule, beside the route: FRR puts its own back when it is gone.
         let script = format!(
-            "ip route del blackhole {HELD}/32 && sleep 1 && ip route add blackhole {HELD}/32 proto bgp metric 20"
+            "ip route add {HELD}/32 dev eth3 table 100 && ip rule add to {HELD}/32 table 100 && sleep 1 && ip rule del to {HELD}/32 table 100"
         );
         docker_exec(&self.container, &["sh", "-c", &script], COMMAND)
             .await

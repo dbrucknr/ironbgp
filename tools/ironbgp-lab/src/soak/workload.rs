@@ -34,7 +34,8 @@ struct Books {
     list: List,
     out: Writer,
     seq: u64,
-    /// When the last request was answered.
+    /// When the last request was made, and when one was last answered.
+    asked: f64,
     answered: f64,
 }
 
@@ -84,6 +85,7 @@ impl Shared {
                 list: List::new(plan.params.routes, plan.params.pool),
                 out: Writer::create(&dir.join(rec::REQUESTS))?,
                 seq: 0,
+                asked: now(),
                 answered: now(),
             }),
             plan,
@@ -138,6 +140,7 @@ impl Shared {
                 version: if c.announce { c.version } else { 0 },
             };
             b.seq += 1;
+            b.asked = ask.t;
             b.out.put(&Request::Ask(ask.clone()))?;
             b.list.apply(&ask);
             ask
@@ -235,14 +238,15 @@ impl Shared {
     }
 
     /// Single changes at the plan's rate until told to stop, then until each
-    /// is answered. Gives back the client and where in the pool to go on.
+    /// is answered. Gives back where in the pool to go on, and when it stopped
+    /// asking: late answers are no part of the bursts.
     async fn singles(
         self: Arc<Self>,
         client: IronbgpClient,
         order: Arc<Vec<usize>>,
         mut at: usize,
         enough: Arc<AtomicBool>,
-    ) -> Result<usize, Stopped> {
+    ) -> Result<(usize, f64), Stopped> {
         let mut tick = tokio::time::interval(Duration::from_secs_f64(
             1.0 / self.plan.params.rate.max(0.01),
         ));
@@ -270,10 +274,12 @@ impl Shared {
                 r.map_err(|e| e.to_string())??;
             }
         }
+        let stopped = now();
         while let Some(r) = sent.join_next().await {
             r.map_err(|e| e.to_string())??;
         }
-        Ok(at)
+        // The last of them may have been asked for just after the last tick.
+        Ok((at, stopped.max(self.books()?.asked + 1e-6)))
     }
 
     /// Waits until ironbgpd has nothing left to send.
@@ -374,8 +380,7 @@ impl Shared {
         while now() - begun < p.duration {
             let cycle = *cycles;
             let version = u16::try_from(cycle + 1).unwrap_or(u16::MAX);
-            let mut phase = |kind, start: f64| -> Result<f64, String> {
-                let end = now();
+            let mut phase = |kind, start: f64, end: f64| -> Result<f64, String> {
                 phases.put(&Phase {
                     cycle,
                     kind,
@@ -403,9 +408,9 @@ impl Shared {
             let busy = async {
                 self.batches(&mut client, whole).await?;
                 self.drained().await?;
-                let t = phase(PhaseKind::Load, start)?;
+                let t = phase(PhaseKind::Load, start, now())?;
                 self.steady(&mut client, cycle, t).await?;
-                let t = phase(PhaseKind::Steady, t)?;
+                let t = phase(PhaseKind::Steady, t, now())?;
                 while now() - t < p.burst {
                     let gap = now() + p.burst_gap;
                     self.burst(&mut client, &mut rng, &mut bursts, version)
@@ -416,11 +421,12 @@ impl Shared {
             }
             .await;
             enough.store(true, Ordering::Relaxed);
-            at = singles.await.map_err(|e| e.to_string())??;
-            let t = phase(PhaseKind::Burst, busy?)?;
+            let (next, stopped) = singles.await.map_err(|e| e.to_string())??;
+            at = next;
+            let t = phase(PhaseKind::Burst, busy?, stopped)?;
             self.fault_in_quiet(&mut client, cycle).await?;
             self.pause(t + p.quiet - now()).await?;
-            phase(PhaseKind::Quiet, t)?;
+            phase(PhaseKind::Quiet, t, now())?;
             self.checkpoint(&mut checks, &format!("cycle {cycle}"), cycle == 0)
                 .await?;
             *cycles += 1;

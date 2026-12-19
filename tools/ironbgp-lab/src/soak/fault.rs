@@ -68,10 +68,11 @@ impl Fault {
             // the NOTIFICATION in the log.
             Fault::SessionReset => &[judge::LATENCY, judge::BLOCKING, judge::LOGS],
             Fault::KillDaemon => &judge::ALL,
-            // Not enough cycles for what is judged between cycles, and no
-            // last checkpoint.
+            // Not enough cycles for what is judged between cycles, no last
+            // checkpoint, and the address blocked throughout never unblocked.
             Fault::StopEarly => &[
                 judge::ROUTES,
+                judge::BLOCKING,
                 judge::LATENCY,
                 judge::MEMORY,
                 judge::RESOURCES,

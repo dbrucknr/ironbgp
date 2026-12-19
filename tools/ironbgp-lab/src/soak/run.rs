@@ -95,6 +95,11 @@ pub struct Args {
     /// Another least number of changes to take a p99 over.
     #[arg(long)]
     pub latency_samples: Option<usize>,
+    /// Growth of RSS allowed between similar cycles, in percent. Only for
+    /// small runs: the RSS of some 25 MiB that 20,000 routes take moves by a
+    /// tenth from one cycle to the next.
+    #[arg(long)]
+    pub rss_growth_pct: Option<f64>,
 }
 
 impl Args {
@@ -124,6 +129,7 @@ impl Args {
         l.rest_p99_ms = self.rest_p99_ms.unwrap_or(l.rest_p99_ms);
         l.load_p99_ms = self.load_p99_ms.unwrap_or(l.load_p99_ms);
         l.latency_samples = self.latency_samples.unwrap_or(l.latency_samples);
+        l.rss_growth_pct = self.rss_growth_pct.unwrap_or(l.rss_growth_pct);
         l
     }
 
