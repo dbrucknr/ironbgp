@@ -130,6 +130,12 @@ enum Command {
         #[arg(long)]
         work: PathBuf,
     },
+    /// Judges a soak's run directory again, offline, with this build, and
+    /// prints the report. The directory is left as it is.
+    SoakJudge {
+        #[arg(long)]
+        dir: PathBuf,
+    },
 }
 
 #[derive(Args, Clone)]
@@ -638,6 +644,26 @@ struct Common {
     hold: f64,
 }
 
+/// 0 for a pass, 1 for a failure or an error, which is printed.
+fn status(r: Result<bool, String>) -> ExitCode {
+    match r {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(e) => {
+            eprintln!("ironbgp-lab: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn soak_judge(dir: &Path) -> Result<bool, String> {
+    use ironbgp_lab::soak::{judge, records};
+    let j = judge::judge(dir)?;
+    let plan = records::read_one(dir, records::PLAN)?;
+    print!("{}", judge::render(&plan, &j));
+    Ok(j.passed)
+}
+
 fn repo_root() -> Result<PathBuf, String> {
     let o = std::process::Command::new("git")
         .args(["rev-parse", "--show-toplevel"])
@@ -855,6 +881,7 @@ async fn drive<R: Receiver + Sync>(run: &mut Run, router: &R) -> ironbgp_lab::ve
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
+        Command::SoakJudge { dir } => status(soak_judge(&dir)),
         Command::Run {
             common,
             control,
