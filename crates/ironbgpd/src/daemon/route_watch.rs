@@ -407,6 +407,7 @@ impl<A: IpAddress> Family<A> {
                     r#type: proto::RouteEventType::Current as i32,
                     route: Some(to_proto(peer, nlri, route)),
                     withdrawn_prefix: None,
+                    daemon_instance_id: String::new(),
                 });
                 self.held.insert(nlri, ());
             }
@@ -467,6 +468,7 @@ impl<A: IpAddress> Family<A> {
                         r#type: proto::RouteEventType::Announced as i32,
                         route: Some(to_proto(peer, nlri, route)),
                         withdrawn_prefix: None,
+                        daemon_instance_id: String::new(),
                     });
                     self.held.insert(nlri, ());
                 }
@@ -476,6 +478,7 @@ impl<A: IpAddress> Family<A> {
                             r#type: proto::RouteEventType::Withdrawn as i32,
                             route: None,
                             withdrawn_prefix: Some(nlri.to_string()),
+                            daemon_instance_id: String::new(),
                         });
                     }
                 }

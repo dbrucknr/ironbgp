@@ -300,6 +300,10 @@ async fn a_log_nobody_reads_stops_neither_keepalives_nor_changes() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
+    // The count of panics is there from the start (ADR-098).
+    let panics = metric_value(LOOPBACK, daemon.metrics_port, "ironbgpd_panics_total").await;
+    assert_eq!(panics, Some(0.0));
+
     let before = daemon.log.text().len();
     daemon.log.set_paused(false);
     let deadline = Instant::now() + TIMEOUT;

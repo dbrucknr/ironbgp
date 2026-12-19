@@ -22,7 +22,8 @@ use tonic::{Request, Response, Status};
 // file that the main crate uses.
 
 mod proto {
-    #![allow(clippy::all, unused_qualifications)]
+    // `dead_code`: a message that only a refusal carries is used by no RPC.
+    #![allow(clippy::all, dead_code, unused_qualifications)]
     tonic::include_proto!("ironbgp.v1");
 }
 
@@ -189,6 +190,7 @@ impl PeerService for MockPeerWithEvents {
         let event = PeerEvent {
             r#type: proto::PeerEventType::EndInitial as i32,
             peer: None,
+            daemon_instance_id: String::new(),
         };
         let stream = futures::stream::once(async move { Ok(event) });
         Ok(Response::new(Box::pin(stream)))
@@ -304,6 +306,7 @@ impl RibService for MockRib {
                         r#type,
                         route: None,
                         withdrawn_prefix: None,
+                        daemon_instance_id: String::new(),
                     })
                 })
                 .to_vec()
@@ -359,6 +362,7 @@ impl RibService for MockRibWithEvents {
             r#type: proto::RouteEventType::EndInitial as i32,
             route: None,
             withdrawn_prefix: None,
+            daemon_instance_id: String::new(),
         };
         let stream = futures::stream::once(async move { Ok(event) });
         Ok(Response::new(Box::pin(stream)))
@@ -449,6 +453,13 @@ impl OriginationService for MockOrigination {
         }))
     }
 
+    async fn get_origination_limits(
+        &self,
+        _: Request<proto::GetOriginationLimitsRequest>,
+    ) -> Result<Response<proto::GetOriginationLimitsResponse>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
+
     async fn get_export_status(
         &self,
         _: Request<proto::GetExportStatusRequest>,
@@ -523,8 +534,13 @@ impl PeerService for MockPeerRemoveOk {
         &self,
         _req: Request<proto::WatchPeersRequest>,
     ) -> Result<Response<Self::WatchPeersStream>, Status> {
-        let events = [99, proto::PeerEventType::EndInitial as i32]
-            .map(|r#type| Ok(PeerEvent { r#type, peer: None }));
+        let events = [99, proto::PeerEventType::EndInitial as i32].map(|r#type| {
+            Ok(PeerEvent {
+                r#type,
+                peer: None,
+                daemon_instance_id: String::new(),
+            })
+        });
         Ok(Response::new(Box::pin(futures::stream::iter(events))))
     }
 

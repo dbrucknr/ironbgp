@@ -12,8 +12,28 @@ records every change to the daemon and its tools.
   `advertisement_interval: None` keeps the daemon's default (none toward any
   peer from ironbgpd's ADR-091; a fixed 30 s toward eBGP before it). With `serde`, the field defaults to `None` when absent.
 
+- **`DaemonClient` has two new required methods**, `origination_limits` (issue #656) and
+  `expect_daemon_instance` (issue #644). Every implementation of the trait, including test fakes,
+  must add them.
+- **The first event of a watch stream is now `RouteEvent::Instance` or `PeerEvent::Instance`**
+  (issue #644), from a daemon recent enough to name its process. The enums were already
+  non-exhaustive.
+- **A call on a dead connection fails within 50 seconds**, where a watch stream could stay
+  silent for good: the client sends HTTP/2 PINGs while a call is open.
+
 ### Added
 
+- `expect_daemon_instance()`: originations and withdrawals from then on are for one daemon process
+  only, and one that has restarted refuses them. `ClientError::Unsupported` from a daemon that does
+  not report `FEATURE_EXPECT_DAEMON_INSTANCE`.
+- `ClientError::wrong_daemon_instance()`: whether a call was refused because the daemon
+  restarted, and the process that runs now. Also for `complete_replay()`.
+- `origination_limits()`: each family's limit on originated routes, the routes originated and the
+  places held by requests in progress, as of one instant, with the `daemon_instance_id`
+  (`OriginationLimits`, `OriginationLimit`). `ClientError::Unsupported` from a daemon that does
+  not report `FEATURE_ORIGINATION_LIMITS`.
+- `ClientError::origination_limit_exceeded()`: whether an origination was refused for such a limit,
+  and the numbers it was judged by (`OriginationLimitExceeded`, `ExceededOriginationLimit`).
 - `AddPeerParams::advertisement_interval`: the peer's
   MinRouteAdvertisementInterval in seconds (RFC 4271 §9.2.1.1), 0 to 600.
   `add_peer` sends it only to a daemon that reports the feature
@@ -22,7 +42,9 @@ records every change to the daemon and its tools.
 
 ### Upgrading from 0.2
 
-Add `advertisement_interval: None` to every `AddPeerParams` literal.
+Add `advertisement_interval: None` to every `AddPeerParams` literal, and `origination_limits`
+and `expect_daemon_instance` to every implementation of `DaemonClient`. Code that expects the first
+event of a watch stream to be `Current` or `EndInitial` must let `Instance` pass.
 
 ## 0.2.0
 

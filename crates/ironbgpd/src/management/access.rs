@@ -49,6 +49,7 @@ pub(crate) const RPC_ACCESS: &[(&str, RpcAccess)] = {
             Write,
         ),
         ("/ironbgp.v1.OriginationService/ListOriginatedRoutes", Read),
+        ("/ironbgp.v1.OriginationService/GetOriginationLimits", Read),
         ("/ironbgp.v1.OriginationService/GetExportStatus", Read),
         ("/ironbgp.v1.RpkiService/GetRpkiStatus", Read),
         ("/ironbgp.v1.RpkiService/ValidateRoa", Read),
@@ -266,6 +267,19 @@ mod tests {
                 })
             })
             .collect()
+    }
+
+    /// `ironbgp-client` is published with a copy of the schema, since a crate
+    /// holds only its own files. The two are one schema, comments included:
+    /// they are the API's contract.
+    #[test]
+    fn the_client_crate_has_the_same_schema() {
+        let daemon = include_str!("../../../../proto/ironbgp/v1/management.proto");
+        let client = include_str!("../../../ironbgp-client/proto/ironbgp/v1/management.proto");
+        assert!(
+            daemon == client,
+            "copy proto/ironbgp/v1/management.proto to crates/ironbgp-client/proto"
+        );
     }
 
     #[test]

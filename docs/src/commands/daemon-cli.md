@@ -58,6 +58,7 @@ From a checkout, prefix each command with `cargo run -q -p ironbgp --`.
 | `ironbgp route originate 198.51.100.1/32 --next-hop 192.0.2.254 --community 64496:666` | Originates a route. Also `--origin igp\|egp\|incomplete`, `--local-pref`, `--med` (sent to every peer, eBGP included), `--exact-next-hop` (fail unless every eligible peer is sent exactly `--next-hop`). For IPv6, `--next-hop ::` means the daemon's `local_ipv6` |
 | `ironbgp route withdraw 198.51.100.1/32` | Withdraws an originated route (no-op if absent) |
 | `ironbgp route list-originated` | Every originated route |
+| `ironbgp route limits` | For each family: the limit on originated routes (`none` if not set), the routes originated, the places held by requests in progress, and the room left |
 | `ironbgp policy set-import 192.0.2.1 reject` | Replaces a peer's import default (soft reconfiguration); saved, and overrides the config file across restarts |
 | `ironbgp policy set-export 192.0.2.1 accept` | The same for export |
 | `ironbgp policy list` | Saved policy changes |

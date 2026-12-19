@@ -11,22 +11,26 @@
 use std::{
     net::SocketAddr,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
 use ironbgp_client::{
-    IronbgpClient,
+    DaemonClient, IronbgpClient,
     error::ClientError,
-    types::{AddPeerParams, NextHopRequirement, Origin, OriginateRouteParams, OriginatedNextHop},
+    types::{
+        AddPeerParams, DaemonInstanceId, NextHopRequirement, Origin, OriginateRouteParams,
+        OriginatedNextHop,
+    },
 };
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{Code, Request, Response, Status};
 
 mod proto {
-    #![allow(clippy::all, unused_qualifications)]
+    // `dead_code`: a message that only a refusal carries is used by no RPC.
+    #![allow(clippy::all, dead_code, unused_qualifications)]
     tonic::include_proto!("ironbgp.v1");
 }
 
@@ -36,9 +40,10 @@ use proto::{
     peer_service_server::{PeerService, PeerServiceServer},
 };
 
-/// How many mutating requests reached the daemon.
+/// How many mutating requests reached the daemon, and the process each
+/// origination or withdrawal named.
 #[derive(Clone, Default)]
-struct Received(Arc<AtomicUsize>);
+struct Received(Arc<AtomicUsize>, Arc<Mutex<Vec<Option<String>>>>);
 
 impl Received {
     fn count(&self) -> usize {
@@ -46,6 +51,10 @@ impl Received {
     }
     fn record(&self) {
         self.0.fetch_add(1, Ordering::SeqCst);
+    }
+    fn record_for(&self, expected: Option<String>) {
+        self.record();
+        self.1.lock().unwrap().push(expected);
     }
 }
 
@@ -55,9 +64,9 @@ impl Received {
 impl OriginationService for Received {
     async fn originate_route(
         &self,
-        _: Request<proto::OriginateRouteRequest>,
+        request: Request<proto::OriginateRouteRequest>,
     ) -> Result<Response<proto::OriginateRouteResponse>, Status> {
-        self.record();
+        self.record_for(request.into_inner().expect_daemon_instance_id);
         Ok(Response::new(proto::OriginateRouteResponse::default()))
     }
 
@@ -65,25 +74,39 @@ impl OriginationService for Received {
         &self,
         request: Request<proto::OriginateRoutesRequest>,
     ) -> Result<Response<proto::OriginateRoutesResponse>, Status> {
-        self.record();
+        let request = request.into_inner();
+        assert!(
+            request
+                .routes
+                .iter()
+                .all(|r| r.expect_daemon_instance_id.is_none()),
+            "the schema has the field on the batch, not on an entry"
+        );
+        self.record_for(request.expect_daemon_instance_id);
         Ok(Response::new(proto::OriginateRoutesResponse {
-            count: u32::try_from(request.into_inner().routes.len()).unwrap(),
+            count: u32::try_from(request.routes.len()).unwrap(),
             ..Default::default()
         }))
     }
 
     async fn withdraw_originated_route(
         &self,
-        _: Request<proto::WithdrawOriginatedRouteRequest>,
+        request: Request<proto::WithdrawOriginatedRouteRequest>,
     ) -> Result<Response<proto::WithdrawOriginatedRouteResponse>, Status> {
-        Err(Status::unimplemented("not used"))
+        self.record_for(request.into_inner().expect_daemon_instance_id);
+        Ok(Response::new(
+            proto::WithdrawOriginatedRouteResponse::default(),
+        ))
     }
 
     async fn withdraw_originated_routes(
         &self,
-        _: Request<proto::WithdrawOriginatedRoutesRequest>,
+        request: Request<proto::WithdrawOriginatedRoutesRequest>,
     ) -> Result<Response<proto::WithdrawOriginatedRoutesResponse>, Status> {
-        Err(Status::unimplemented("not used"))
+        self.record_for(request.into_inner().expect_daemon_instance_id);
+        Ok(Response::new(
+            proto::WithdrawOriginatedRoutesResponse::default(),
+        ))
     }
 
     async fn list_originated_routes(
@@ -91,6 +114,23 @@ impl OriginationService for Received {
         _: Request<proto::ListOriginatedRoutesRequest>,
     ) -> Result<Response<proto::ListOriginatedRoutesResponse>, Status> {
         Err(Status::unimplemented("not used"))
+    }
+
+    async fn get_origination_limits(
+        &self,
+        _: Request<proto::GetOriginationLimitsRequest>,
+    ) -> Result<Response<proto::GetOriginationLimitsResponse>, Status> {
+        self.record();
+        let limit = proto::OriginationLimit {
+            max_routes: Some(10),
+            originated: 4,
+            in_progress: 2,
+        };
+        Ok(Response::new(proto::GetOriginationLimitsResponse {
+            daemon_instance_id: "one".to_owned(),
+            ipv4: Some(limit),
+            ipv6: Some(proto::OriginationLimit::default()),
+        }))
     }
 
     async fn get_export_status(
@@ -336,6 +376,89 @@ async fn one_feature_does_not_stand_for_the_other() {
         .expect_err("EXACT is not listed");
     assert!(matches!(error, ClientError::Unsupported(_)), "{error:?}");
     assert_eq!(received.count(), 0);
+}
+
+/// Every originating or withdrawing call, with the outcome of each. Through the
+/// trait, as an application makes them.
+async fn each_write(client: &mut impl DaemonClient) -> [Result<(), ClientError>; 4] {
+    let prefix = "198.51.100.0/24";
+    [
+        client.originate_route(route(POLICY)).await.map(drop),
+        client.originate_routes(vec![route(POLICY)]).await.map(drop),
+        client.withdraw_originated_route(prefix).await,
+        client
+            .withdraw_originated_routes(vec![prefix.to_owned()])
+            .await
+            .map(drop),
+    ]
+}
+
+/// An expected daemon process (#644): named in each of the four writes to a
+/// daemon that honours it, and none of them sent to one that does not, which
+/// would apply them whatever process it is.
+#[tokio::test]
+async fn an_expected_process_is_sent_with_every_write_or_the_write_is_not_sent() {
+    let one = || Some(DaemonInstanceId("one".to_owned()));
+    for features in [
+        None,
+        Some(Features(Ok(vec![]))),
+        // Another feature does not stand for this one.
+        Some(Features(Ok(vec![
+            proto::Feature::OriginateExactNextHop,
+            proto::Feature::OriginationLimits,
+        ]))),
+    ] {
+        let (mut client, received) = daemon(features).await;
+        DaemonClient::expect_daemon_instance(&mut client, one());
+        for outcome in each_write(&mut client).await {
+            assert!(
+                matches!(outcome, Err(ClientError::Unsupported(_))),
+                "{outcome:?}"
+            );
+        }
+        assert_eq!(received.count(), 0, "the daemon was asked anyway");
+
+        // Without it, the writes mean the same to any daemon.
+        DaemonClient::expect_daemon_instance(&mut client, None);
+        for outcome in each_write(&mut client).await {
+            outcome.unwrap();
+        }
+        assert_eq!(*received.1.lock().unwrap(), vec![None; 4]);
+    }
+
+    let listed = Features(Ok(vec![proto::Feature::ExpectDaemonInstance]));
+    let (mut client, received) = daemon(Some(listed)).await;
+    DaemonClient::expect_daemon_instance(&mut client, one());
+    for outcome in each_write(&mut client).await {
+        outcome.unwrap();
+    }
+    assert_eq!(*received.1.lock().unwrap(), vec![Some("one".to_owned()); 4]);
+}
+
+/// The limits on originated routes: from a daemon that serves them, as it gave
+/// them; from an older one, `Unsupported`, which a controller can tell from
+/// "no limit".
+#[tokio::test]
+async fn the_origination_limits_need_their_feature() {
+    for features in [None, Some(Features(Ok(vec![])))] {
+        let (mut client, received) = daemon(features).await;
+        let error = client.origination_limits().await.unwrap_err();
+        assert!(matches!(error, ClientError::Unsupported(_)), "{error:?}");
+        assert_eq!(received.count(), 0);
+    }
+    let listed = Features(Ok(vec![proto::Feature::OriginationLimits]));
+    let (mut client, _) = daemon(Some(listed)).await;
+    let limits = client.origination_limits().await.unwrap();
+    assert_eq!(limits.daemon_instance_id.0, "one");
+    assert_eq!(
+        (
+            limits.ipv4.max_routes,
+            limits.ipv4.originated,
+            limits.ipv4.in_progress
+        ),
+        (Some(10), 4, 2)
+    );
+    assert_eq!(limits.ipv6.max_routes, None);
 }
 
 /// A failure other than UNIMPLEMENTED says nothing about the daemon's

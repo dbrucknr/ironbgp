@@ -158,7 +158,8 @@ procedure and its limits:
 Only with `max_originated_routes_v4` or `max_originated_routes_v6` set
 ([ADR-093](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md)).
 **Don't restart the daemon**: nothing is wrong with the routes it has, and a
-restart loses all of them.
+restart loses all of them. `ironbgp route limits` shows each family's limit,
+count and room left.
 
 | Confirm | Cause | Fix |
 |---|---|---|
