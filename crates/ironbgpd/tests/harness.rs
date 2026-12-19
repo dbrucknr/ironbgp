@@ -113,22 +113,25 @@ async fn a_closed_port_stays_closed() {
     );
 }
 
-/// A shell in the daemon's place: it logs `line`, and a moment later it has
-/// finished its work (`done` exists) and ends.
+/// A shell in the daemon's place: it logs `line`, then runs `then`. Its log is
+/// a FIFO, so it gets past the logging only when `drop` reads that, however
+/// the two are scheduled.
 #[cfg(unix)]
-fn stand_in(dir: &std::path::Path, line: &str) -> Daemon {
+fn stand_in(dir: &std::path::Path, line: &str, then: &str) -> Daemon {
     let log = dir.join("daemon.log");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&log)
+        .status()
+        .unwrap();
+    assert!(made.success());
     let child = std::process::Command::new("sh")
         .arg("-c")
-        .arg(r#"echo "$1"; sleep 0.5; : > "$2""#)
+        .arg(format!(r#"echo "$1" > "$2"; {then}"#))
         .args(["sh", line])
+        .arg(&log)
         .arg(dir.join("done"))
-        .stdout(std::fs::File::create(&log).unwrap())
         .spawn()
         .unwrap();
-    while std::fs::read_to_string(&log).unwrap().is_empty() {
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
     Daemon {
         child,
         client: ironbgp_client::IronbgpClient::connect("http://127.0.0.1:1".to_owned()).unwrap(),
@@ -152,12 +155,19 @@ async fn a_daemon_that_is_ending_by_itself_is_left_to_finish() {
         "ERROR ironbgpd: ironbgpd exiting failure=x",
     ] {
         let dir = tempfile::tempdir().unwrap();
-        drop(stand_in(dir.path(), line));
+        // The sleep decides nothing here: it is there to be cut short.
+        drop(stand_in(dir.path(), line, r#"sleep 0.5; : > "$3""#));
         assert!(dir.path().join("done").exists(), "cut short after {line:?}");
     }
 
     // Any other is killed at once: a running daemon would never end.
     let dir = tempfile::tempdir().unwrap();
-    drop(stand_in(dir.path(), "INFO ironbgpd::grpc: listening"));
-    assert!(!dir.path().join("done").exists(), "waited for");
+    let daemon = stand_in(
+        dir.path(),
+        "INFO ironbgpd::grpc: listening",
+        "exec sleep 600",
+    );
+    let start = std::time::Instant::now();
+    drop(daemon);
+    assert!(start.elapsed() < common::TIMEOUT, "waited for");
 }
