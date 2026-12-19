@@ -72,13 +72,13 @@ COPY proto/               proto/
 # (ironbgpd's own bin target doesn't share any of those names, and cargo
 # does not error when a --bin name simply doesn't apply to a given package).
 RUN if [ "$CARGO_PROFILE" = "release" ]; then \
-        cargo build --release -p ironbgpd -p ironbgp-e2e ${CARGO_FEATURES:+--features $CARGO_FEATURES} \
-            --bin ironbgpd --bin mock_rtr_server --bin mock_bgp_peer --bin mock_bgp_dialer \
+        cargo build --release -p ironbgpd -p ironbgp -p ironbgp-e2e ${CARGO_FEATURES:+--features $CARGO_FEATURES} \
+            --bin ironbgpd --bin ironbgp --bin mock_rtr_server --bin mock_bgp_peer --bin mock_bgp_dialer \
             --bin mock_bgp_fault_peer --bin mock_bgp_collision_peer --bin mock_bgp_gr_peer \
             --bin mock_bgp_attr_peer --bin mock_bgp_as4path_peer; \
     else \
-        cargo build -p ironbgpd -p ironbgp-e2e ${CARGO_FEATURES:+--features $CARGO_FEATURES} \
-            --bin ironbgpd --bin mock_rtr_server --bin mock_bgp_peer --bin mock_bgp_dialer \
+        cargo build -p ironbgpd -p ironbgp -p ironbgp-e2e ${CARGO_FEATURES:+--features $CARGO_FEATURES} \
+            --bin ironbgpd --bin ironbgp --bin mock_rtr_server --bin mock_bgp_peer --bin mock_bgp_dialer \
             --bin mock_bgp_fault_peer --bin mock_bgp_collision_peer --bin mock_bgp_gr_peer \
             --bin mock_bgp_attr_peer --bin mock_bgp_as4path_peer; \
     fi
@@ -158,8 +158,8 @@ ENTRYPOINT ["mock_bgp_dialer"]
 
 # ── mock-bgp-fault-peer runtime ─────────────────────────────────────────────────
 #
-# Adversarial BGP peer for the ironbgp-e2e fault-injection tests
-# (TODO.md Tier 3 #11). Listens like mock-bgp-peer, but on each connection
+# Adversarial BGP peer for the ironbgp-e2e fault-injection tests.
+# Listens like mock-bgp-peer, but on each connection
 # replays one of several corrupt-byte/malformed-message scenarios selected by
 # its CLI argument (see src/bin/mock_bgp_fault_peer.rs). The scenario name is
 # passed at container-start time via `.with_cmd([scenario])`, mirroring how
@@ -327,6 +327,9 @@ RUN apt-get update \
 
 ARG CARGO_PROFILE=debug
 COPY --from=builder /workspace/target/${CARGO_PROFILE}/ironbgpd /usr/local/bin/ironbgpd
+# The client, so that `docker exec <container> ironbgp ...` works without a Rust
+# toolchain; `just demo` relies on it.
+COPY --from=builder /workspace/target/${CARGO_PROFILE}/ironbgp /usr/local/bin/ironbgp
 COPY --chmod=755 tools/ironbgp-e2e/ironbgpd-healthcheck.sh /usr/local/bin/ironbgpd-healthcheck
 
 # 50051 — the gRPC management API, at ironbgpd's default `grpc_port`. It listens

@@ -9,7 +9,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
 };
 
-use super::{Report, Subject, asn};
+use super::{Report, Subject, asn, graceful_restart};
 use crate::config::{DaemonConfig, PeerConfig, TcpMd5EnforcementConfig};
 
 /// What the daemon around a peer decides about whether the peer makes sense.
@@ -64,6 +64,7 @@ pub(super) fn check(peer: &PeerConfig, context: &PeerContext, report: &mut Repor
     check_remote_as(peer, report);
     check_timers(peer, report);
     check_idle_hold(peer, context, report);
+    check_connect_retry(peer, context, report);
     check_md5(peer, context, report);
     check_ttl(peer, context, report);
     check_peer_type(peer, context, report);
@@ -151,7 +152,9 @@ fn check_idle_hold(peer: &PeerConfig, context: &PeerContext, report: &mut Report
     // "Restart Time" that the peer advertised previously, the Receiving
     // Speaker MUST delete all the stale routes from the peer that it is
     // retaining." The first restart after a loss must come before that.
-    let restart_time = u64::from(context.graceful_restart_time.min(4095));
+    let restart_time = u64::from(graceful_restart::advertised_restart_time(
+        context.graceful_restart_time,
+    ));
     if restart_time > 0 && policy.initial.as_secs() >= restart_time {
         report.error(
             field(peer, "idle_hold_time"),
@@ -160,6 +163,30 @@ fn check_idle_hold(peer: &PeerConfig, context: &PeerContext, report: &mut Report
                  delete the routes it keeps for us before the session could start again \
                  (RFC 4724 §4.2)",
                 policy.initial.as_secs()
+            ),
+        );
+    }
+}
+
+/// RFC 4724 §4.2 again, for a dial that fails: the second dial must come while
+/// the peer still keeps our routes, or one lost connection attempt costs them.
+fn check_connect_retry(peer: &PeerConfig, context: &PeerContext, report: &mut Report) {
+    let restart = graceful_restart::advertised_restart_time(context.graceful_restart_time);
+    if let Some(second) = graceful_restart::retry_after_restart_time(peer, restart) {
+        report.warning(
+            field(peer, "connect_retry_time"),
+            format!(
+                "is {}{}: if the first dial after a lost session fails, the next comes {second} s \
+                 after the loss, when the peer has already dropped our routes ({restart} s, \
+                 graceful_restart_time). Set it well below that in the peer's [[peers]] entry, \
+                 such as 5, or raise graceful_restart_time; see {}",
+                peer.connect_retry().as_secs(),
+                if peer.connect_retry_time.is_none() {
+                    " (the default)"
+                } else {
+                    ""
+                },
+                graceful_restart::PAGE
             ),
         );
     }

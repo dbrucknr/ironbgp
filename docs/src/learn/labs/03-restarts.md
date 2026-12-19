@@ -118,9 +118,9 @@ that (`DEFAULT_DEADLINE_SECS` in `policy.rs`).
 
 ## Steps
 
-Run from `lab/frr-block`, with `IRONBGP_LAB_SPEAKER_IMAGE`, `CLAB_LABDIR_BASE` and
-`IRONBGP_ADDRESS` exported as in Lab 1. Destroy any lab still deployed
-from Lab 2 first.
+Remove any lab still deployed from Lab 2 first (`just demo-down`). Run from
+`lab/frr-block`, with `export CLAB_LABDIR_BASE=/tmp` and the `ironbgp`
+function from Lab 1.
 
 ### Step 0: three configuration files
 
@@ -140,8 +140,9 @@ done
 ../../target/debug/ironbgpd check /tmp/ironbgp-labs/retain.toml
 ```
 
-This step needs `cargo build -p ironbgpd` for the `check` command. Each
-check prints `ok (1 peer, 0 warnings)`. **Predict:** what does the check say
+This step needs `cargo build -p ironbgpd` for the `check` command. The
+checks print `ok (1 peer, 3 warnings)` for `withdraw` and 2 for `retain`: the
+one that goes is about what Step 1 shows. **Predict:** what does the check say
 for `shutdown_mode = "keep"`? (It refuses it: `unknown variant `keep`,
 expected `withdraw` or `retain``, and exits 1.)
 

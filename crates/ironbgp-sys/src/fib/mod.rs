@@ -38,8 +38,7 @@
 //!    another BGP route) is a distinct, explicitly opt-in feature not yet
 //!    implemented here.
 //!
-//! Recursive next-hop resolution (tracked in TODO.md) is explicitly not
-//! implemented — see TODO.md § "Recursive next-hop resolution".
+//! Recursive next-hop resolution is explicitly not implemented (#249).
 //!
 //! # Routes the writer did not add
 //!

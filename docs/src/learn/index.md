@@ -196,12 +196,14 @@ Predict first: how many peers does it report, and what is the exit status?
 <summary>Answer</summary>
 
 ```text
-lab/common/speaker/ironbgpd.toml: ok (1 peer, 0 warnings)
+lab/common/speaker/ironbgpd.toml: ok (1 peer, 2 warnings)
 exit 0
 ```
 
 The file has one `[[peers]]` table, for the router at `198.51.100.1` in
-AS 64497. Exit status 0 means a start would be allowed.
+AS 64497. Exit status 0 means a start would be allowed. Above this line,
+`check` prints the two warnings: no limit on originated routes, and no
+Graceful Restart. A lab can do without both; a deployment should not.
 
 </details>
 

@@ -3,21 +3,17 @@
 > **You'll need to know:** [chapter 1](../01-bgp.md) and
 > [chapter 2](../02-session.md) of the course, and the set-up in
 > [the containerlab tutorial](../../tutorials/containerlab/index.md#2-install-and-prerequisites)
-> (Linux, Docker, containerlab, Rust and `protoc`).
+> (Linux, Docker, containerlab and `just`).
 
-> **Verification status.** Every command on this page is taken from the
-> [containerlab tutorial](../../tutorials/containerlab/index.md), sections 2
-> to 5, whose output was recorded from real runs of this lab. This page
-> arranges them as predict-then-observe steps; it has not itself been run end
-> to end as written. Output shown here is the tutorial's, trimmed.
+> **Verification status.** Run end to end as written on 2026-12-19. Output
+> shown here is trimmed.
 
 ## Goal
 
-Bring up ironbgpd next to one FRR router, watch the BGP
-[session](../../glossary.md#session) reach Established, read what the two
+Bring up ironbgpd next to one FRR router, check that the BGP
+[session](../../glossary.md#session) is Established, read what the two
 sides agreed in their [OPEN](../../glossary.md#open) messages, and see one
-[route](../../glossary.md#route) arrive at the router. About 20 minutes, most
-of it the first image build.
+[route](../../glossary.md#route) arrive at the router. About 10 minutes.
 
 ## The analogy
 
@@ -49,7 +45,7 @@ repository. Only the top half matters today:
                           router: FRR, AS 64497
                                │
                (source and sink hosts on the router's other links:
-                used in Lab 2, ignored here)
+                used by the demo and in Lab 2, ignored here)
 ```
 
 [eBGP](../../glossary.md#ebgp-and-ibgp) means the two speakers are in
@@ -58,35 +54,31 @@ different [autonomous systems](../../glossary.md#autonomous-system-as): AS
 
 ## Steps
 
-All commands run from the repository root unless a step says otherwise.
+All commands run from the repository root.
 
-### Step 1: build the speaker image and the client
+### Step 1: start the lab {#step-1-build-the-speaker-image-and-the-client}
 
 ```sh
-docker build --target ironbgpd -f tools/ironbgp-e2e/Dockerfile.ironbgpd -t ironbgp-lab:tutorial .
-cargo build -p ironbgp
-export PATH="$PWD/target/debug:$PATH"
+just demo
+ironbgp() { docker exec clab-ironbgp-frr-block-speaker ironbgp "$@"; }
 ```
 
-The first build compiles ironbgpd inside Docker and takes several minutes.
+The demo starts the lab, blocks one address, unblocks it, and leaves the lab
+running. This page goes back over what happened underneath. The second line
+lets you type `ironbgp` for the client in the speaker's container.
 
-### Step 2: deploy
+### Step 2: look at what was deployed {#step-2-deploy}
 
 **Predict:** containerlab starts one container per node. How many containers
-will the lab have? (Count the nodes in `lab/frr-block/topology.clab.yml`.)
+does the lab have? (Count the nodes in `lab/frr-block/topology.clab.yml`.)
 
 ```sh
-cd lab/frr-block
-export IRONBGP_LAB_SPEAKER_IMAGE=ironbgp-lab:tutorial CLAB_LABDIR_BASE=/tmp
-containerlab deploy -t topology.clab.yml
-export IRONBGP_ADDRESS=http://clab-ironbgp-frr-block-speaker:51200
+docker ps --filter label=containerlab=ironbgp-frr-block
 ```
 
-**What you should see:** a table of six containers, all `running`:
-`capture`, `fibmon`, `router`, `sink`, `source` and `speaker`, each named
-`clab-ironbgp-frr-block-<node>`. `IRONBGP_ADDRESS` points the `ironbgp`
-client at the speaker's management API (port 51200 is `grpc_port` in
-[`lab/common/speaker/ironbgpd.toml`](https://github.com/dbrucknr/ironbgp/blob/main/lab/common/speaker/ironbgpd.toml)).
+**What you should see:** six containers, each named
+`clab-ironbgp-frr-block-<node>`: `capture`, `fibmon`, `router`, `sink`,
+`source` and `speaker`.
 
 The speaker container's entrypoint,
 [`lab/common/speaker/entrypoint.sh`](https://github.com/dbrucknr/ironbgp/blob/main/lab/common/speaker/entrypoint.sh),
@@ -98,8 +90,9 @@ stops. Lab 3 depends on that.
 
 **Predict:** in FRR's summary, the `State/PfxRcd` column shows either a state
 name (the call is still being set up) or a number (it is Established, and the
-number counts the [prefixes](../../glossary.md#prefix) received). ironbgpd
-has been told to announce nothing yet. What will the column say?
+number counts the [prefixes](../../glossary.md#prefix) received). The demo
+withdrew its route, so ironbgpd announces nothing now. What will the column
+say?
 
 ```sh
 docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp summary"
@@ -109,10 +102,7 @@ docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp summary"
 
 **What you should see:** one neighbour, `198.51.100.2`, AS `64496`, with `0`
 in `State/PfxRcd`, once for IPv4 unicast and once for IPv6 unicast: the
-session is Established and nothing has been received. If you see `Idle`,
-`Active` or `Connect`, wait a few seconds and run it again: the lab's
-configuration retries a failed connection every 5 seconds
-(`connect_retry_time = 5`).
+session is Established and the router holds no route from ironbgpd.
 
 ### Step 4: what did the OPENs agree?
 
@@ -250,14 +240,10 @@ ironbgpd sent: FRR's import policy rewrote it. Lab 2 explains why.
 
 ## Cleanup
 
-Withdraw the route, and destroy the lab if you are not going on to Lab 2
+Withdraw the route, and remove the lab if you are not going on to Lab 2
 (Lab 2 starts from this state):
 
 ```sh
 ironbgp route withdraw 203.0.113.10/32
-containerlab destroy -t topology.clab.yml --cleanup
+just demo-down
 ```
-
-`--cleanup` also removes containerlab's working directory. After it,
-`docker ps -aq --filter label=containerlab | wc -l` prints `0` if no other
-lab is running on the machine.

@@ -1,4 +1,4 @@
-//! End-to-end adversarial input / fault-injection tests (TODO.md Tier 3 #11).
+//! End-to-end adversarial input / fault-injection tests.
 //!
 //! Unit tests in `ironbgp-session` prove each piece of error handling in
 //! isolation: RFC 7606 attribute-error policy (`update.rs`, `transport.rs`),

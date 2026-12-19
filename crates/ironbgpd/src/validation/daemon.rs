@@ -5,12 +5,11 @@ use std::net::Ipv4Addr;
 use super::{
     Report, Subject,
     asn::{self, is_last_asn},
+    graceful_restart::{MAX_RESTART_TIME, PAGE, advertised_restart_time},
 };
 use crate::config::DaemonConfig;
 use crate::shutdown::ShutdownMode;
 
-/// RFC 4724 §3: the Restart Time field is 12 bits.
-const MAX_RESTART_TIME: u16 = 4095;
 /// The Linux `local` table, which holds the host's own addresses.
 const KERNEL_LOCAL_TABLE: u32 = 255;
 
@@ -124,7 +123,7 @@ fn check_timers(config: &DaemonConfig, report: &mut Report) {
     // (RFC 4724 §4.2), counted from when the old session dropped, so a hold of
     // the same length cannot be shorter than the time they wait. The time
     // they wait is the one advertised, after the clamp above.
-    let advertised = restart.min(MAX_RESTART_TIME);
+    let advertised = advertised_restart_time(restart);
     if advertised > 0 && config.replay_timeout >= advertised {
         report.warning(
             daemon("replay_timeout"),
@@ -188,11 +187,12 @@ fn check_restart_marker(config: &DaemonConfig, report: &mut Report) {
     if config.graceful_restart_time > 0 && config.restart_marker.is_none() {
         report.error(
             daemon("restart_marker"),
-            "is required when graceful_restart_time > 0: the daemon keeps a marker there to \
+            format!(
+                "is required when graceful_restart_time > 0: the daemon keeps a marker there to \
              tell a restart from a first start for the Restart State bit (RFC 4724 §4.1, \
              §4.2). Set it to a path on persistent storage the daemon's user can write, such \
-             as restart_marker = \"/var/lib/ironbgpd/restart-marker\"; see PILOT_RUNBOOK.md, \
-             \"Where the restart marker goes\"",
+             as restart_marker = \"/var/lib/ironbgpd/restart-marker\"; see {PAGE}"
+            ),
         );
     }
 }
@@ -252,7 +252,7 @@ fn check_forwarding_state_for(setting: &'static str, config: &DaemonConfig, repo
              routes would remove the ones not yet replayed at End-of-RIB (RFC 4724 §4.2)",
         );
     }
-    let advertised = config.graceful_restart_time.min(MAX_RESTART_TIME);
+    let advertised = advertised_restart_time(config.graceful_restart_time);
     if advertised > 0 && config.replay_timeout >= advertised {
         report.error(
             field.clone(),

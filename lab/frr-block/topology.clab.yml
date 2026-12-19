@@ -27,13 +27,15 @@ topology:
   nodes:
     speaker:
       kind: linux
-      image: ${IRONBGP_LAB_SPEAKER_IMAGE:=ironbgp-e2e:latest}
+      image: ${IRONBGP_LAB_SPEAKER_IMAGE:=ghcr.io/dbrucknr/ironbgp:main}
       entrypoint: sh /lab/entrypoint.sh
       binds:
         - ../common/speaker/entrypoint.sh:/lab/entrypoint.sh:ro
         - ${IRONBGP_LAB_SPEAKER_CONF:=../common/speaker/ironbgpd.toml}:/lab/ironbgpd.toml:ro
       env:
         RUST_LOG: ${IRONBGP_LAB_RUST_LOG:=ironbgpd=info,ironbgp_session=info}
+        # For the client in the same image: docker exec <speaker> ironbgp ...
+        IRONBGP_ADDRESS: http://127.0.0.1:51200
 
     router:
       kind: linux

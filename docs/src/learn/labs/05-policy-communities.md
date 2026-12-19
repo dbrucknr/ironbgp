@@ -67,9 +67,9 @@ match.
 Deploy (from `lab/frr-block`):
 
 ```sh
-export IRONBGP_LAB_SPEAKER_IMAGE=ironbgp-lab:tutorial CLAB_LABDIR_BASE=/tmp
+export CLAB_LABDIR_BASE=/tmp
 IRONBGP_LAB_SPEAKER_CONF=../observe/speaker/ironbgpd.toml containerlab deploy -t topology.clab.yml
-export IRONBGP_ADDRESS=http://clab-ironbgp-frr-block-speaker:51200
+ironbgp() { docker exec clab-ironbgp-frr-block-speaker ironbgp "$@"; }
 ironbgp peer list
 ```
 

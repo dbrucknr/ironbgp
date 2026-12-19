@@ -572,7 +572,7 @@ fn a_valid_configuration_starts_and_keeps_running() {
 
 /// #531, the owner's decision: `restart_marker` is required whenever
 /// `graceful_restart_time > 0`. `check` and a start refuse the same way,
-/// naming the key and the runbook section; without Graceful Restart it is not
+/// naming the key and the set-up page; without Graceful Restart it is not
 /// needed; with it set to a directory that does not exist, or that nobody may
 /// write, `check` warns and still accepts.
 #[test]
@@ -585,7 +585,7 @@ fn graceful_restart_needs_a_restart_marker_and_check_warns_about_its_directory()
     assert!(
         text.contains("restart_marker")
             && text.contains("is required when graceful_restart_time > 0")
-            && text.contains("Where the restart marker goes"),
+            && text.contains("docs/src/deploy/graceful-restart.md"),
         "{text}"
     );
     let started = site
@@ -664,4 +664,53 @@ fn a_restart_marker_shared_with_the_planned_restart_record_is_refused_by_both() 
     assert_eq!(started.status.code(), Some(1));
     assert_eq!(stderr(&started), text, "check and start disagree");
     assert!(!shared.exists(), "a refused start created nothing");
+}
+
+/// The Graceful Restart warnings reach the operator from `check` and from a
+/// start, word for word, and refuse neither. The start ends by itself because
+/// the test holds its management port, so its log is complete when read.
+#[test]
+fn check_and_a_start_give_the_same_graceful_restart_warnings() {
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let [bgp, health] = free_ports();
+    let dir = tempfile::tempdir().unwrap();
+    let site = Site::new(&format!(
+        "{BASE}grpc_port = {}\nbgp_port = {bgp}\nhealth_port = {health}\n\
+         fib_install = false\ngraceful_restart_time = 120\nrestart_marker = \"{}\"\n{}",
+        taken.local_addr().unwrap().port(),
+        dir.path().join("marker").display(),
+        peer("192.0.2.1", 65002, "export_default = \"accept\"\n"),
+    ));
+    let checked = site.check();
+    assert_eq!(checked.status.code(), Some(0), "{}", stderr(&checked));
+    assert!(
+        stdout(&checked).contains("ok (1 peer, 3 warnings)"),
+        "{}",
+        stdout(&checked)
+    );
+    let text = stderr(&checked);
+    let warnings: Vec<&str> = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("warning: "))
+        .collect();
+    for subject in [
+        "[daemon] shutdown_mode: ",
+        "[daemon] forwarding_state_after_crash: ",
+        "[[peers]] 192.0.2.1 connect_retry_time: ",
+    ] {
+        assert_eq!(
+            warnings.iter().filter(|w| w.starts_with(subject)).count(),
+            1,
+            "{subject}: {text}"
+        );
+    }
+
+    let started = site
+        .start(Duration::from_secs(30))
+        .expect("the start must fail on the taken management port");
+    let log = stdout(&started);
+    assert!(log.contains("ironbgpd exiting"), "{log}");
+    for warning in warnings {
+        assert!(log.contains(warning), "not logged: {warning}\n{log}");
+    }
 }

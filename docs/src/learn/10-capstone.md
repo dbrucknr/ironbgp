@@ -3,10 +3,8 @@
 > **You'll need to know:** the whole course, especially
 > [restart and persistence](07-restart.md) and
 > [watching it run](09-observe.md). You need the machine set up for the
-> [containerlab tutorial](../tutorials/containerlab/index.md): Linux,
-> Docker, containerlab, and the speaker image built as its
-> [section 2](../tutorials/containerlab/index.md#2-install-and-prerequisites)
-> describes.
+> containerlab tutorial
+> ([section 2](../tutorials/containerlab/index.md#2-install-and-prerequisites)).
 
 **TL;DR**
 
@@ -64,17 +62,16 @@ tests that in a different lab, described at the end.
 
 ## Lab 1: deploy with Graceful Restart and send a sign
 
-From `lab/frr-block`, with the image variables the tutorial's section 3 sets,
-deploy with the lab's Graceful Restart configuration
+Remove any lab that is still running (`just demo-down`), then deploy with the lab's Graceful Restart configuration
 ([`lab/common/speaker/ironbgpd-gr.toml`](https://github.com/dbrucknr/ironbgp/blob/main/lab/common/speaker/ironbgpd-gr.toml)),
-point the client at the speaker, and originate the target with the lab's
+and originate the target with the lab's
 block community:
 
 ```sh
 cd lab/frr-block
-export IRONBGP_LAB_SPEAKER_IMAGE=ironbgp-lab:tutorial CLAB_LABDIR_BASE=/tmp
+export CLAB_LABDIR_BASE=/tmp
 IRONBGP_LAB_SPEAKER_CONF=../common/speaker/ironbgpd-gr.toml containerlab deploy -t topology.clab.yml
-export IRONBGP_ADDRESS=http://clab-ironbgp-frr-block-speaker:51200
+ironbgp() { docker exec clab-ironbgp-frr-block-speaker ironbgp "$@"; }
 ironbgp peer list
 ironbgp route originate 203.0.113.10/32 --next-hop 198.51.100.2 --community 64496:666
 ```
@@ -223,7 +220,8 @@ sed -i 's/^graceful_restart_time = 120$/&\nshutdown_mode = "retain"/' /tmp/ironb
 IRONBGP_LAB_SPEAKER_CONF=/tmp/ironbgp-retain.toml containerlab deploy -t topology.clab.yml
 ```
 
-`check` prints `/tmp/ironbgp-retain.toml: ok (1 peer, 0 warnings)`. Wait for
+`check` prints `/tmp/ironbgp-retain.toml: ok (1 peer, 2 warnings)`: no limit on
+originated routes, and no Forwarding State setting, which this lab does not use. Wait for
 `Established`, originate the target as in Lab 1, then:
 
 ```sh

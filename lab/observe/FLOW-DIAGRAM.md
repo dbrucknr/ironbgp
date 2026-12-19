@@ -135,7 +135,7 @@ as "none") stands for a quantile of no samples.
 ## Stages and arrows with no metric
 
 Drawn grey or dashed. Each would need a daemon metric (later, small PRs; see
-`TODO.md`, "Bounds and flow"):
+#667):
 
 - **TCP receive buffer → session task**: bytes or messages the session read.
 - **Session task's event channel and held events**: their depth. Only
@@ -151,8 +151,9 @@ Drawn grey or dashed. Each would need a daemon metric (later, small PRs; see
 - **Per-peer UPDATE channel [16]**: its depth, and the time it spent full
   (only the number of times it was found full is counted).
 - **UPDATE channel → session writer**: UPDATEs or bytes written.
-- **Management API**: requests per second by RPC, and refusals at its bounds
-  (4 MiB decode limit).
+- **Management API**: requests per second by RPC. (Refusals at its bounds are
+  exported: `ironbgpd_grpc_requests_too_large_total`,
+  `ironbgpd_management_requests_refused_total`.)
 - **Watch streams and the arrow into them**: events published. (The backlog
   of route watchers, `ironbgpd_watch_routes_pending_prefixes`, and
   `WatchPeers` [1024] `DATA_LOSS` endings, `ironbgpd_watch_lagged_total`,

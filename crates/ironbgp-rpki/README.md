@@ -330,8 +330,8 @@ left, and `status().largest_answer_records`, set against `status().max_answer_re
 how close any answer has come. See `DECISIONS.md` ADR-077.
 
 **Not (yet) handled** — tracked separately: an Error Report for a well-formed PDU that
-arrives where it is not allowed and a few wrong Lengths the decoder still accepts (#229,
-`TODO.md` 21a), and TCP keep-alive (RFC 8210 §9 SHOULD).
+arrives where it is not allowed and a few wrong Lengths the decoder still accepts (#229),
+and TCP keep-alive (RFC 8210 §9 SHOULD).
 
 **Scope.** Protocol versions 0 and 1 only (version 2 is an Internet-Draft), over plain
 TCP only, to a single cache: no TCP-AO, SSH or TLS transport and no failover between

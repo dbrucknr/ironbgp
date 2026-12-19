@@ -8,6 +8,13 @@ the recipe takes `*args`.
 CI does not call `just` except in the fuzz job: its jobs run the underlying
 commands, which the pages in this chapter quote exactly.
 
+## Demo
+
+| Recipe | Runs |
+|---|---|
+| `just demo` | `./scripts/demo.sh`: ironbgp blocks and unblocks an address on an FRR router, in containers. `--build` uses this checkout instead of the published image |
+| `just demo-down` | `./scripts/demo.sh down`: removes what the demo started |
+
 ## Standard suite
 
 | Recipe | Runs |

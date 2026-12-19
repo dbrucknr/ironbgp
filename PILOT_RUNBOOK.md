@@ -143,7 +143,7 @@ Decide, and record in the private profile:
 | `restarting` | Leave `false`: it forces the Restart State bit on a first start too, which [RFC 4724] §4.2 forbids |
 | `stale_route_time` (`[[peers]]`) | `ironbgpd`'s own stale timer, for routes **it learned from that peer** ([README](crates/ironbgpd/README.md#the-stale-timer-rfc-8538-41)). Does the null-routing peer send any? If not, it has no effect |
 
-The example below leaves `forwarding_state_after_crash` off, so the router removes the blocks as
+The example below leaves `forwarding_state_after_crash` off (`ironbgpd check` warns), so the router removes the blocks as
 the session returns and the first UPDATE brings back the replayed set. `"replay"` closes that gap;
 the XRd restart scenario it waited for has run (`sigkill-replay`,
 [`lab/xrd-restart`](lab/xrd-restart/README.md), [#569]). Turning it on for the pilot is the
@@ -214,7 +214,7 @@ costs the router one TCP connection and one OPEN a minute.
   `increase(ironbgp_session_automatic_restarts_stopped_total[10m]) > 0`, then call `StartPeer`
   once the router accepts sessions again. The metric is emitted when the bound is reached
   (*source*, `start_idle_hold_timer` in `crates/ironbgp-session/src/transport/mod.rs`); a stopped
-  peer is **not** shown as such in `ListPeers` or `WatchPeers` (`TODO.md`), so the alert is the
+  peer is **not** shown as such in `ListPeers` or `WatchPeers` (#667), so the alert is the
   only signal besides the error log.
 
 **Pilot recommendation 2: `connect_retry_time` of 5 to 10 s,** instead of the 120 s that
@@ -233,7 +233,7 @@ first.
   better retried from scratch.
 - The session never uses less than 1 s (*test* `zero_retry_time_does_not_spin_on_a_rejected_open`).
 - *RFC* §10: "jitter SHOULD be applied to the timers associated with ... ConnectRetryTimer".
-  **Jitter is not implemented** (`TODO.md`); with one peer per daemon there are no peaks to
+  **Jitter is not implemented** (#206); with one peer per daemon there are no peaks to
   spread, but two daemons restarted together dial in step.
 
 ### Shutdown

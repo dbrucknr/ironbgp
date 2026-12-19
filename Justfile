@@ -6,15 +6,26 @@
 # that "cargo" resolves to nightly before Homebrew's stable binary.
 #
 # `rustup which` is the platform-independent way to locate the real nightly
-# binary regardless of what `cargo` points to in PATH. Backtick variables are
-# lazy — evaluated only when a recipe that uses them is invoked, so running
-# `just test` never requires nightly to be installed.
-nightly-bin    := `rustup which --toolchain nightly cargo | xargs dirname`
-cargo-fuzz-bin := `which cargo-fuzz`
+# binary regardless of what `cargo` points to in PATH. just evaluates both
+# variables for every recipe, so neither may fail, or print, on a machine
+# without them: `just demo` needs no Rust at all.
+nightly-bin    := `rustup which --toolchain nightly cargo 2>/dev/null | sed 's|/cargo$||'`
+cargo-fuzz-bin := `which cargo-fuzz 2>/dev/null || echo cargo-fuzz`
 
 # Show available recipes
 default:
     @just --list
+
+# ── Demo ─────────────────────────────────────────────────────────────────────
+
+# Show ironbgp blocking traffic on a real router. Needs Docker and containerlab.
+# Uses the published image; `just demo --build` builds this checkout instead.
+demo *args:
+    @./scripts/demo.sh {{args}}
+
+# Remove everything `just demo` started.
+demo-down:
+    @./scripts/demo.sh down
 
 # ── Local interop (GoBGP + ironbgpd, no Docker) ────────────────────────────
 
@@ -112,10 +123,7 @@ stress-tests filter count='50' load='':
 # purely `cargo metadata` + a grep, no compilation.
 #
 # Lives in scripts/ rather than inline so CI can call it directly with plain
-# bash — invoking it via `just` would eagerly evaluate every top-level
-# backtick-assigned Justfile variable, including nightly-bin/cargo-fuzz-bin
-# (used only by the fuzz recipes), which fail on a runner that hasn't
-# installed cargo-fuzz/nightly.
+# bash, without installing just.
 check-test-bins:
     ./scripts/check-test-bins.sh
 
