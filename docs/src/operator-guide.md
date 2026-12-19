@@ -252,17 +252,13 @@ hold_time = 90                # the default; negotiated down to the router's
 # Install nothing into this host's kernel. See "fib_install" below.
 fib_install = false
 
-# Graceful Restart: the router keeps our routes for up to 120 s after an
-# unclean loss of the session, and while this daemon restarts.
-graceful_restart_time = 120
-# Required with Graceful Restart on: tells a restart from a first start, for
-# the Restart State bit. On persistent storage the daemon's user can write.
-restart_marker = "/var/lib/ironbgpd/restart-marker"
-
-# After a start, hold every session until the controller has replayed its
-# routes (CompleteReplay), or for 30 s, so the router is not first sent an
-# empty table. Keep it well below graceful_restart_time minus your downtime.
-replay_timeout = 30
+# Graceful Restart: the router keeps our routes while this daemon restarts or
+# after it crashes, until the controller has sent them again. The router must
+# be set too: see deploy/graceful-restart.md for both sides and the timers.
+graceful_restart_time        = 120
+restart_marker               = "/var/lib/ironbgpd/restart-marker"
+replay_timeout               = 60
+forwarding_state_after_crash = "replay"
 
 # Health (/livez, /readyz) and Prometheus (/metrics). Both are unauthenticated
 # and bind 127.0.0.1 unless told otherwise.
@@ -276,9 +272,9 @@ metrics_port = 9179
 max_originated_routes_v4 = 1000000
 max_originated_routes_v6 = 200000
 
-# Stopping: tell the router to flush our routes, give it 20 s to read that,
-# and say why (RFC 9003).
-shutdown_mode     = "withdraw"
+# Stopping: let the router keep our routes ("withdraw", the default, makes it
+# drop them), give the sessions up to 20 s to close, and say why (RFC 9003).
+shutdown_mode     = "retain"
 shutdown_deadline = 20
 shutdown_message  = "ironbgpd: planned stop"
 
@@ -370,21 +366,12 @@ would be sent something else. A `MULTI_EXIT_DISC` the controller sets on a
 route it originates is sent to external peers; one on a learned route is not
 (RFC 4271 §5.1.4).
 
-**`graceful_restart_time` and `replay_timeout`.** With a non-zero restart time
-the router keeps our routes as stale while the session is down, for up to that
-long, instead of dropping every block at once. `replay_timeout` makes a
-restarted daemon hold its sessions until the controller has sent its whole set
-and called `CompleteReplay`, so the router's first update after a restart
-already holds the blocks. The two only help if
-
-> time down + time held (at most `replay_timeout`) + time to establish <
-> `graceful_restart_time` of the process that stopped, and < the router's own
-> stale timer.
-
-`ironbgpd check` warns when `replay_timeout` is not shorter than the restart
-time; it cannot know your downtime. Leave `replay_timeout = 0` if no controller
-will ever call `CompleteReplay`: with it set, End-of-RIB is withheld until that
-call ([Planned restarts](#planned-restarts-and-graceful-restart)).
+**The Graceful Restart settings and `shutdown_mode = "retain"`.** With the
+defaults, the router drops every route at each stop and crash. These keep them,
+if the router is set too and the timers fit:
+[Set up Graceful Restart](deploy/graceful-restart.md). If no controller will
+ever call `CompleteReplay`, leave out `replay_timeout` and
+`forwarding_state_after_crash`.
 
 **`max_originated_routes_v4` and `_v6`.** A block list can grow without warning,
 during a large attack for example. Three limits can stop it, and only this one
@@ -680,7 +667,8 @@ The CLI cannot call `CompleteReplay`. A controller does
 when `replay_timeout` passes, with a WARN
 `replay timeout passed without CompleteReplay: starting BGP sessions with the routes originated so far; End-of-RIB is withheld until CompleteReplay`,
 and `/readyz` turns `degraded` with `replay_incomplete` until it is called.
-For a first test without a controller you can leave `replay_timeout = 0`.
+For a first test without a controller, leave out `replay_timeout` and
+`forwarding_state_after_crash`.
 
 ### Verify the session and the routes
 
@@ -1136,7 +1124,7 @@ not sent, and closes every session:
 | `withdraw` (default) | Cease / Hard Reset: it flushes our routes | Cease: it flushes | Cease: it flushes |
 | `retain` | Cease: it keeps our routes as stale | no NOTIFICATION: it keeps them as stale | Cease: it flushes |
 
-In the run above, the stop logged
+In the run above, which used `withdraw`, the stop logged
 `NOTIFICATION sent … notification=Cease/Hard Reset` and the router showed
 `Last reset …, Notification received (Cease/Administrative Shutdown/Hard Reset)`
 with no prefixes left.
@@ -1153,37 +1141,12 @@ Restart router keeps our routes as stale, as for any lost session.
 
 ### Planned restarts and Graceful Restart
 
-A restart costs the originated routes until the controller replays them. What
-the router does meanwhile:
-
-1. While the daemon is down and while it holds its sessions, there is no
-   session: with `retain`, or after a crash, a Graceful Restart router keeps our
-   routes as stale. With `withdraw` it has already flushed them.
-2. When the session returns, the new process's OPEN has the Forwarding State
-   bit clear, so a router that follows RFC 4724 §4.2 **removes the stale routes
-   at once**. With `replay_timeout`, the first UPDATE that follows already holds
-   the replayed set, so the gap lasts as long as that update takes, not as long
-   as the replay.
-3. End-of-RIB is sent only after `CompleteReplay`. It removes, at the router,
-   any stale route the replay did not include.
-
-So for a routine restart: use `shutdown_mode = "retain"` if you want the router
-to keep blocking while the daemon is away (and accept that a block withdrawn
-meanwhile lingers until End-of-RIB), make sure the controller replays and calls
-`CompleteReplay`, and keep the whole restart inside the budget in
-[section 3](#the-api-driven-origination-profile). The router can also keep the
-routes through the session's return, with no gap, if you opt in to
-`forwarding_state_after_restart` (planned restarts) or
-`forwarding_state_after_crash` (any restart: `"replay"` by configuration once the
-controller has completed its replay, or `"store"` on the evidence of a store); both
-need `fib_install = false`,
-`shutdown_mode = "retain"`, a non-zero restart time and `replay_timeout`, and a
-state path the daemon can write
-([Setting the F bit after a planned restart](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/PERSISTENCE.md#setting-the-f-bit-after-a-planned-restart-opt-in)).
-
-Where no gap is acceptable, run two speakers that announce the same set, and
-restart one at a time. Step-by-step procedures, the exact bounds and the open
-questions to put to your router team:
+A restart costs the originated routes until the controller replays them. With
+the configuration of [section 3](#the-api-driven-origination-profile) and a
+router that helps, the router keeps its copy meanwhile. What to set on both
+sides, the time budget, how to rehearse it and what goes wrong:
+[Set up Graceful Restart](deploy/graceful-restart.md). The procedure for a
+pilot:
 [PILOT_RUNBOOK.md, Planned restart and upgrade](https://github.com/dbrucknr/ironbgp/blob/main/PILOT_RUNBOOK.md#5-planned-restart-and-upgrade).
 
 ### Upgrades and rollback
@@ -1242,7 +1205,7 @@ with the exact log line, is in [Troubleshooting](deploy/troubleshooting.md).
 | `/readyz` degraded with `originated_routes_near_limit` | A family is within 10 % of its limit | As above, before originations are refused. Don't restart the daemon |
 | A change to an existing route reaches the router seconds late; withdrawals and first announcements are prompt | The peer has an `advertisement_interval` (MRAI); there is none by default | Remove it, or set `0`, on that peer |
 | IPv6 routes reach no eBGP peer over an IPv4 session | No `local_ipv6` (`ironbgpd_bgp_ipv6_next_hop_missing` = 1) | Set `local_ipv6` |
-| After a restart the router has nothing | Originated routes are not saved | The controller must replay after every start |
+| After a stop, a crash or a restart the router has nothing | Originated routes are not saved, and Graceful Restart is not set on both sides | The controller must replay after every start; then [Set up Graceful Restart](deploy/graceful-restart.md#when-it-goes-wrong) |
 | `/readyz` degraded with `replay_incomplete` | The timeout started the sessions; no `CompleteReplay` since, so no End-of-RIB | Have the controller finish its replay and call it |
 | `/readyz` degraded with `kernel_fib_tracking_unavailable` | The next-hop table snapshot is resynchronising | Usually transient; if it persists, look for netlink errors in the log |
 | A stop exits `3`; the router keeps our routes as stale | The router did not end the connection before the deadline | Clear it on the router or wait for its timer; raise `shutdown_deadline` |
@@ -1262,18 +1225,12 @@ issues are on [GitHub](https://github.com/dbrucknr/ironbgp/issues).
 
 **For the origination profile**
 
-- **Replacing a route can take up to about 45 s** to leave the daemon toward an
-  eBGP router, against a provisional 5 s block target, and there is no setting
-  ([#512](https://github.com/dbrucknr/ironbgp/issues/512)).
-- **Originated routes do not survive a restart**, and a router that follows
-  RFC 4724 removes what it kept when the new session comes up, unless you use
-  the opt-in Forwarding State settings
-  ([#282](https://github.com/dbrucknr/ironbgp/issues/282)). The gap at a real
-  router after a restart has not been measured
-  ([#283](https://github.com/dbrucknr/ironbgp/issues/283)).
+- **Originated routes do not survive a restart.** The router can keep its copy
+  until the controller has sent them again, only if both sides are set
+  ([Set up Graceful Restart](deploy/graceful-restart.md)).
 - **The pilot rollback has not been rehearsed** under load
-  ([#288](https://github.com/dbrucknr/ironbgp/issues/288)), and nothing in the
-  repository has been run against vendor router software
+  ([#288](https://github.com/dbrucknr/ironbgp/issues/288)), and vendor router
+  software has been run only as virtual routers, never on hardware
   ([#287](https://github.com/dbrucknr/ironbgp/issues/287)). The 24-hour soak at
   scale is outstanding ([#286](https://github.com/dbrucknr/ironbgp/issues/286)).
 - **Full-table origination is slow to converge**: about 50 CPU-seconds at 2.9M

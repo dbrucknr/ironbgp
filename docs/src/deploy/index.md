@@ -43,6 +43,7 @@ The pages in this part:
 | Page | Covers |
 |---|---|
 | [Configuration](configuration.md) | The settings to decide, a checked example, management-API security, saved state |
+| [Set up Graceful Restart](graceful-restart.md) | Keeping our routes at the router through a restart or a crash: both sides, the timers, how to verify |
 | [Health and monitoring](health.md) | `/livez`, `/readyz` and their reason codes, metrics, alerts, logs, stopping |
 | [Troubleshooting](troubleshooting.md) | Symptom → how to confirm → cause → fix, for the failures seen so far |
 

@@ -723,7 +723,7 @@ named and reported as such.
   ([#182](https://github.com/dbrucknr/ironbgp/issues/182)).
 - Rolling back to an earlier release drops stored policy (see PR-8).
 - Production-shaped evidence: no restart drill under load, no power-loss test, no
-  supported originated table size, and FRR and hardware peers not observed.
+  supported originated table size, and no hardware router observed.
 
 ### PR-8: Define compatibility, upgrade, and rollback contracts
 
