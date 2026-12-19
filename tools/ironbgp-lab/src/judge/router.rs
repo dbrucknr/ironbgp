@@ -1,4 +1,4 @@
-//! The receiving router, FRR or Cisco XRd: the only part of the judge that
+//! The receiving router, FRR, Cisco XRd or Juniper vJunos: the only part of the judge that
 //! differs between them. The ledger, the session capture and its decoder,
 //! and the verdicts are the same for both.
 //!
@@ -8,6 +8,8 @@
 //!   Adj-RIB-In (RFC 7854) as what it received (`bmp.rs`); and what it
 //!   installed, from `show route`, `show cef` and `show bgp`
 //!   ([`Router::installed`]).
+//! - **vJunos-router** (`lab/vjunos-judge`): Junos's own JSON over SSH
+//!   (`junos.rs`), the forwarding table included.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -19,6 +21,7 @@ use std::time::Duration;
 use tokio::io::AsyncReadExt;
 
 use super::bmp;
+use super::junos;
 use super::model::{Family, Net, PeerRoute, SPEAKER_V4, SPEAKER_V6};
 use super::rib::{self, Rib};
 use super::run::TSHARK_IMAGE;
@@ -35,6 +38,7 @@ pub const WRONG_AS: u32 = 64511;
 pub enum Kind {
     Frr,
     Xrd,
+    Vjunos,
 }
 
 /// Where XRd's BMP client connects: the management network's gateway, the
@@ -45,7 +49,12 @@ pub const BMP_LISTEN: &str = "198.51.100.254:11019";
 pub struct Router {
     pub kind: Kind,
     pub container: String,
+    /// `XRd` only.
     pub bmp: Option<BmpListener>,
+    /// vJunos only.
+    pub junos: Option<junos::Cli>,
+    /// vJunos: the `short-read` control, applied to the final read.
+    pub short_read: Option<u64>,
 }
 
 /// Per family: the session state, and the prefixes the router counts as
@@ -90,10 +99,31 @@ impl Router {
         .stdout)
     }
 
+    /// Junos's CLI. Every vJunos run has one.
+    fn junos(&self) -> Result<&junos::Cli, String> {
+        self.junos
+            .as_ref()
+            .ok_or_else(|| "no SSH connection to the router".to_owned())
+    }
+
+    /// vJunos: the session, if Junos lists the neighbour.
+    ///
+    /// # Errors
+    ///
+    /// When Junos cannot be asked or its answer not read.
+    pub async fn junos_neighbor(&self) -> Result<Option<junos::Neighbor>, String> {
+        let text = self
+            .junos()?
+            .json(&format!("show bgp neighbor {SPEAKER_V4}"))
+            .await?;
+        junos::parse_neighbor(&text)
+    }
+
     async fn cli(&self, cmd: &str) -> Result<String, String> {
         let args: Vec<&str> = match self.kind {
             Kind::Frr => vec!["vtysh", "-c", cmd],
             Kind::Xrd => vec!["/pkg/bin/xr_cli", cmd],
+            Kind::Vjunos => return self.junos()?.raw(cmd).await,
         };
         let out = docker_exec(&self.container, &args, Duration::from_secs(900))
             .await?
@@ -135,6 +165,16 @@ impl Router {
                 }
                 Ok(out)
             }
+            Kind::Vjunos => Ok(self
+                .junos_neighbor()
+                .await?
+                .map(|n| {
+                    n.accepted
+                        .iter()
+                        .map(|(f, c)| (*f, (n.state.clone(), *c)))
+                        .collect()
+                })
+                .unwrap_or_default()),
         }
     }
 
@@ -149,6 +189,15 @@ impl Router {
     ///
     /// When the router refuses or cannot be asked.
     pub async fn clear(&self) -> Result<(), String> {
+        if self.kind == Kind::Vjunos {
+            return self
+                .junos()?
+                .act(
+                    &format!("clear bgp neighbor {SPEAKER_V4}"),
+                    "Cleared 1 connections",
+                )
+                .await;
+        }
         self.cli(&format!("clear bgp {SPEAKER_V4}"))
             .await
             .map(|_| ())
@@ -156,7 +205,8 @@ impl Router {
 
     /// Restarts the router's BGP process. FRR: bgpd is killed (SIGKILL)
     /// and watchfrr starts it again with its configuration. XRd: `process
-    /// restart bgp`.
+    /// restart bgp`. vJunos: `restart routing`, the routing process (rpd),
+    /// which is BGP's.
     ///
     /// # Errors
     ///
@@ -171,6 +221,11 @@ impl Router {
             .await
             .map(|_| ()),
             Kind::Xrd => self.cli("process restart bgp").await.map(|_| ()),
+            Kind::Vjunos => {
+                self.junos()?
+                    .act("restart routing", "Routing protocols process started")
+                    .await
+            }
         }
     }
 
@@ -202,6 +257,13 @@ impl Router {
                     "router bgp 64497\n neighbor {SPEAKER_V4}\n  shutdown\n !\n!\n"
                 ))
                 .await
+            }
+            Kind::Vjunos => {
+                self.junos()?
+                    .configure(&format!(
+                        "set protocols bgp group speaker neighbor {SPEAKER_V4} shutdown"
+                    ))
+                    .await
             }
         }
     }
@@ -273,6 +335,26 @@ impl Router {
                 }
                 return Ok(xr_tables(&t));
             }
+            Kind::Vjunos => {
+                let cli = self.junos()?;
+                for f in Family::ALL {
+                    let afi = f.name();
+                    let mut all = cli.json(&junos::table_command(f)).await?;
+                    if let (Some(how), "final") = (self.short_read, tag) {
+                        all = junos::shorten(&all, how)?;
+                    }
+                    if let Some(d) = dir.as_deref_mut() {
+                        d.write(&format!("router/{tag}-rib-{afi}.json"), &all);
+                    }
+                    let received = cli.json(&junos::received_command(f)).await?;
+                    if let Some(d) = dir.as_deref_mut() {
+                        d.write(&format!("router/{tag}-received-{afi}.json"), &received);
+                    }
+                    let (rib, refused) = junos::tables(f, &all, &received)?;
+                    ribs.insert(f, rib);
+                    filtered.insert(f, refused);
+                }
+            }
         }
         Ok((ribs, filtered))
     }
@@ -321,6 +403,16 @@ impl Router {
                     "router bgp 64497\n neighbor {SPEAKER_V4}\n  {line}\n !\n!\n"
                 ))
                 .await
+            }
+            Kind::Vjunos => {
+                let what = format!("protocols bgp group speaker neighbor {SPEAKER_V4} local-as");
+                self.junos()?
+                    .configure(&if wrong {
+                        format!("set {what} {WRONG_AS}")
+                    } else {
+                        format!("delete {what}")
+                    })
+                    .await
             }
         }
     }
@@ -375,7 +467,24 @@ impl Router {
     /// # Errors
     ///
     /// When XR cannot be asked or its answer not read.
+    ///
+    /// vJunos: the same from `show bgp neighbor` (its flaps and one), once
+    /// the link's IPv6 address is in use too (`junos::has_direct`).
     pub async fn stable_for(&self, secs: u64) -> Result<Option<usize>, String> {
+        if self.kind == Kind::Vjunos {
+            let link = self
+                .junos()?
+                .json("show route 2001:db8:100::/64 exact table inet6.0 detail")
+                .await?;
+            return Ok(match self.junos_neighbor().await? {
+                Some(n)
+                    if n.state == "Established" && n.since >= secs && junos::has_direct(&link)? =>
+                {
+                    Some(n.flaps + 1)
+                }
+                _ => None,
+            });
+        }
         for f in Family::ALL {
             let text = self
                 .cli(&format!("show bgp {} unicast summary", f.name()))
@@ -404,6 +513,8 @@ impl Router {
     /// the table, each in `show bgp`, `show route` and `show cef` with the
     /// speaker's address as next hop.
     ///
+    /// vJunos: the whole forwarding table (`junos::installed`).
+    ///
     /// # Errors
     ///
     /// Per family, why the installed state is not the expected one.
@@ -415,6 +526,14 @@ impl Router {
         dir: &mut RunDir,
     ) -> Result<String, String> {
         let afi = f.name();
+        if self.kind == Kind::Vjunos {
+            let cli = self.junos()?;
+            let table = cli.json(&junos::forwarding_command(f)).await?;
+            let summary = cli.json(&junos::forwarding_summary_command(f)).await?;
+            dir.write(&format!("router/installed-{afi}.json"), &table);
+            dir.write(&format!("router/installed-{afi}-summary.json"), &summary);
+            return junos::installed(f, accepted, &table, &summary);
+        }
         let rib_text = self.cli(&format!("show route {afi} summary")).await?;
         let cef_text = self.cli(&format!("show cef {afi} summary")).await?;
         dir.write(
@@ -470,7 +589,7 @@ impl Router {
 }
 
 /// `n` prefixes evenly spaced over `set` (all of them if fewer).
-fn spread(set: &BTreeSet<Net>, n: usize) -> Vec<Net> {
+pub(crate) fn spread(set: &BTreeSet<Net>, n: usize) -> Vec<Net> {
     let v: Vec<Net> = set.iter().copied().collect();
     if v.len() <= n {
         return v;

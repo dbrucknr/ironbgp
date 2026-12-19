@@ -45,5 +45,4 @@ and "which crate do I edit to add X" is the table at the top of
 | `proto/ironbgp/v1/management.proto` | The gRPC management API schema |
 | `scripts/` | `check-test-bins.sh`, `collect-changelog.sh`, `exchange.sh`, `check-docs.py` |
 | `changelog.d/` | One changelog fragment per pull request |
-| `plans/` | Older design plans; [plans/README.md](https://github.com/dbrucknr/ironbgp/blob/main/plans/README.md) |
 | `docs/` | This book |

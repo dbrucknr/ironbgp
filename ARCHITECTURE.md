@@ -245,7 +245,7 @@ of it release. What keeps both waits short is that every hold is bounded:
 
 - the event loop coalesces session events into one write hold of at most 10 ms
   (`MAX_BATCH_HOLD`), though a single event that touches the whole table, such
-  as tearing down a peer that sent a full table, is still one hold (#107);
+  as tearing down a peer that sent a full table, is still one hold (#666);
 - a whole-table send walks the table, at most 4,096 prefixes or 2 ms per hold
   (ADR-022);
 - an `OriginateRoutes` or `WithdrawOriginatedRoutes` batch is checked whole,

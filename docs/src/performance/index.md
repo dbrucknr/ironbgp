@@ -111,5 +111,4 @@ build.
 - [Results index](../gen/results/index.md) and every dated report under it
 - [Capacity data](../gen/capacity.md)
 - [Head-to-head (inbound)](../gen/results/headtohead.md)
-- Historical: [ironbgp-stress baseline](https://github.com/dbrucknr/ironbgp/blob/main/tools/ironbgp-stress/README.md#baseline-results-2026-06-17-apple-m2-max-release-binary),
-  [plans/performance-history.md](https://github.com/dbrucknr/ironbgp/blob/main/plans/performance-history.md)
+- Historical: [ironbgp-stress baseline](https://github.com/dbrucknr/ironbgp/blob/main/tools/ironbgp-stress/README.md#baseline-results-2026-06-17-apple-m2-max-release-binary)

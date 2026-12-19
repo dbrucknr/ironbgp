@@ -100,7 +100,7 @@ data path remains serial under the event loop write lock — this is correct per
 
 ### Consequences
 
-- Resolves performance items 4 and 5 from TODO.md.
+- A whole-table read over gRPC no longer holds up the event loop.
 - The CoW copy cost (deep clone of `RibSnapshot`) is O(N routes). This triggers only when
   a `ListRoutes` gRPC call is active simultaneously with a BGP UPDATE. At a 1 req/s
   management-plane rate and BGP update rates of ~10k routes/s during convergence, the
@@ -1100,7 +1100,7 @@ the number of consecutive automatic retries" after a refusing Cease.
 Rejected: retrying immediately (no hold): a peer that rejects every OPEN would be dialled
 in a loop. Unbounded retries after a refusing Cease: contrary to RFC 4486 §4's SHOULD.
 Jitter on the hold: §10 asks it for ConnectRetry, not IdleHold; left with the ConnectRetry
-jitter item in `TODO.md`.
+jitter issue, #206.
 
 ### Consequences
 
@@ -1186,7 +1186,7 @@ events and every management request waited (PR-1, ADR-020).
 - The Loc-RIB keeps one more index entry per prefix with a best route.
 - Other whole-table work under the lock is not walked yet: peer teardown propagation, GR
   stale marking, RPKI re-evaluation and dropping an Adj-RIB-Out. These remain PR-1 work
-  (#281 part 4, #107).
+  (#281 part 4, #107; now #666).
 
 ### Amendment (2026-12-04): what may wait ahead of a change, outside the daemon
 
@@ -2397,7 +2397,7 @@ Rejected:
 - The re-run is bounded, but what it changed is propagated in the same hold. When a
   change withdraws or restores every route, building that outbound work made a hold of
   up to 31 ms in the daemon and up to about 100 ms in the in-process survey, against
-  single holds of 7–25 s before. Bounding that propagation is part of #107.
+  single holds of 7–25 s before. Bounding that propagation was part of #107 (now #666).
 - The index costs about 45 MiB at 3M originated routes (RSS +2,074 MiB after
   origination, against +2,029 MiB before).
 - The token is only as complete as the oracle makes it. `DaemonOracle` builds it from
@@ -3725,7 +3725,7 @@ What the RFCs say, read from the text (rfc-editor.org, 2026-12-06):
    mode: a GTSM session that does not drop anything is not one.
 7. **`AddPeer` is unchanged.** Peers added over gRPC get the defaults (TTL 1 for eBGP,
    no GTSM). Carrying the two settings in `AddPeerRequest` and the sidecar is left for
-   when a dynamic multihop peer is needed (`TODO.md`).
+   when a dynamic multihop peer is needed (#170).
 
 ### Why TTL 1 for eBGP, a changed default
 
@@ -4050,7 +4050,7 @@ carries no new data, so its acknowledgement does not move `snd_una`.
 
 - Linux only. macOS has `SO_NWRITE` (`so_snd.sb_cc`, which for TCP holds data until it is
   acknowledged), but nothing has been run there, so a written message still counts as
-  sent on macOS and the issue stands there (`TODO.md`). macOS also sets no
+  sent on macOS and the issue stands there (#204). macOS also sets no
   `TCP_NOTSENT_LOWAT`, so its local buffer is larger.
 - The `SendHoldTimer` restarts up to `SendHoldTime / 8` after the acknowledgement that
   earned it, never before it.
@@ -4434,7 +4434,7 @@ Three causes, each found by timing the piece:
   (and possibly selected) after the session is down, for as many holds as it takes;
   RFC 4271 §9.1 (routes of a peer whose session closed are unfeasible) then needs every
   reader to filter them, which is a larger change. Out of the first deployment's profile,
-  where peers send nothing; it stays open in #107.
+  where peers send nothing; #666 tracks it.
 - **An event batch's first event** runs to completion. Its cost is bounded by the event:
   an UPDATE (at most 4,096 octets, or 65,535 with RFC 8654), an Established (O(1) set-up
   and one pump within budget), a ROUTE-REFRESH (marks a walk, one pump), or a Terminated
@@ -5716,8 +5716,10 @@ changes, and the API documentation (`WatchRoutes` in `management.proto`, the
 
 A client that builds a table from the stream, the use the API documents, is unaffected
 except that it now converges. A client that wanted each change as a log record was
-never served (the stream ended on lag) and is not now; `TODO.md` records what resuming
-would need.
+never served (the stream ended on lag) and is not now. Resuming a stream after a
+reconnect, without a new snapshot, would need a sequence number on every change, a
+bounded record of recent changes, and a defined fallback to a snapshot when the record
+does not reach back far enough (#668).
 
 ### Consequences
 

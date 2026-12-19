@@ -478,8 +478,8 @@ async fn received_hard_reset_flushes_with_and_without_the_n_bit() {
 
 /// An operator stop takes the peer's routes out of service whatever was
 /// negotiated. With the "N" bit exchanged this is only consistent with RFC 8538
-/// if the NOTIFICATION is a Hard Reset, which this speaker does not yet send
-/// (`TODO.md`).
+/// if the NOTIFICATION is a Hard Reset, which `RemovePeer` sends (#217,
+/// `remove_peer_hard_reset_tests`).
 #[tokio::test]
 async fn operator_stop_flushes_with_and_without_the_n_bit() {
     assert_losses(Loss::OperatorStop, Routes::Flushed, Routes::Flushed).await;

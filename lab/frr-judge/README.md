@@ -457,4 +457,5 @@ Forwarding is judged by traffic in `frr-block`.
 
 Not in CI, like the other labs. The XRd version of this judge (XRd's BMP
 stream, RFC 7854 and RFC 9069 Loc-RIB, plus RIB and CEF counts) is
-[`../xrd-judge`](../xrd-judge/README.md).
+[`../xrd-judge`](../xrd-judge/README.md); the Juniper
+vJunos-router version is [`../vjunos-judge`](../vjunos-judge/README.md).

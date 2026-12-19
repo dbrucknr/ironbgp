@@ -5,9 +5,6 @@
 //! `propagate_prefix_v6`, so this must hold after every event-loop operation
 //! — a violation would mean a peer is being told about a route ironbgpd
 //! itself no longer considers valid.
-//!
-//! Flagged as a coverage gap in TODO.md: "`ironbgpd` event-loop
-//! transitions don't have proptests yet."
 
 use std::{collections::HashMap, net::Ipv4Addr};
 

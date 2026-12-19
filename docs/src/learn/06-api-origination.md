@@ -319,7 +319,8 @@ ironbgp route originate 198.51.100.7/32 --next-hop 192.0.2.254 --community 64496
 
 <details><summary>Answer</summary>
 
-`check` prints `course.toml: ok (1 peer, 0 warnings)`. The originate call
+`check` prints `course.toml: ok (1 peer, 2 warnings)`: no limit on originated
+routes, and no Graceful Restart, neither needed here. The originate call
 succeeds:
 
 ```text

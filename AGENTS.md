@@ -27,8 +27,9 @@ the first place below that fits:
      profile.
 
    State which of these it is in the issue body, and give it a priority.
-4. **Otherwise, don't open an issue.** Record the idea in the PR description,
-   or in `TODO.md` if it should outlive the PR.
+4. **Otherwise, don't open a new issue.** Record the idea in the PR
+   description or, if it should outlive the PR, as a line in its area's
+   umbrella issue (#667 metrics, #668 management API, #669 test tooling).
 
 When a PR closes an issue, also close or update the issues it makes obsolete.
 Don't open an issue only to note that a follow-up is possible.
@@ -137,4 +138,4 @@ behavior governed by an RFC:
    RFC's error-handling and security-considerations sections.
 
 See `RFC_AUDIT.md` for the full log of findings this discipline is meant
-to prevent going forward, and `TODO.md` for the specific gaps still open.
+to prevent going forward, and the open GitHub issues for the gaps that remain.

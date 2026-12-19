@@ -143,9 +143,8 @@ exception is settled: RFC 5004 §3 says its rule "SHOULD NOT be applied when
 both paths are from peers with an identical BGP identifier" (parallel sessions
 with one router), so when two routes still in the running share a BGP
 Identifier the rung is skipped for all of them, as rung 8 is for an unknown
-cost. The open question is recorded in
-[`TODO.md`](https://github.com/dbrucknr/ironbgp/blob/main/TODO.md) ("Step 9
-is not an RFC 4271 step").
+cost. The open question is
+[#73](https://github.com/dbrucknr/ironbgp/issues/73).
 
 **Rung 10: [BGP Identifier](../glossary.md#bgp-identifier)**, lowest wins
 (§9.1.2.2 (f)). The BGP Identifier is the 32-bit router ID each speaker sends
@@ -284,7 +283,8 @@ test best_path::tests::test_select_best_prefers_older_ebgp_route ... ok
 
 ironbgp picks peer 2, the older route, at rung 9. Strict RFC 4271 ordering
 has no age step: with no BGP Identifiers known, (g) would pick peer 1, the
-lower address. This is a documented, still-open deviation (see `TODO.md`).
+lower address. This is a documented, still-open deviation
+([#73](https://github.com/dbrucknr/ironbgp/issues/73)).
 When you explain ironbgp's selection to someone who knows the RFC, say so
 up front.
 

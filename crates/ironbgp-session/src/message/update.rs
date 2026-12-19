@@ -816,7 +816,7 @@ fn decode_attr_value(
             // RFC 6793: "The AS4_AGGREGATOR attribute in an UPDATE message
             // SHALL be considered malformed if the attribute length is not
             // 8." (fixed regardless of negotiated capabilities, unlike
-            // plain AGGREGATOR — see TODO.md for that separate gap.)
+            // plain AGGREGATOR, whose length follows the negotiated ASN width.)
             if cur.remaining() != 8 {
                 return Err(CodecError::InvalidAttribute {
                     type_code,

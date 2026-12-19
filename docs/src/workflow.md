@@ -56,8 +56,8 @@ gh pr create --base main --head <topic> --title '<prefix>: <summary>' --body-fil
 ```
 
 The body says what changed and why, which issues it closes, and anything left
-for later (ideas that are not defects go here or in `TODO.md`, not in new
-issues).
+for later. Ideas that are not defects go here or, if they should outlive the
+PR, in the umbrella issue of their area (see AGENTS.md), not in new issues.
 
 ## 5. Ask for a Codex review
 

@@ -321,7 +321,7 @@ fn toml_blocks(text: &str, rust: bool) -> Vec<(usize, String)> {
 /// `config.toml`, the e2e and soak fixtures, and every TOML example in the
 /// documentation and in `config.rs`'s own doc comments. Only files that
 /// describe the current format are read: `CHANGELOG.md` records what was,
-/// `TODO.md` what may be, and the sidecar's documents (`PERSISTENCE.md`,
+/// and the sidecar's documents (`PERSISTENCE.md`,
 /// `persistence/format.rs`) describe another file.
 #[test]
 fn every_example_configuration_in_the_repository_loads() {
@@ -411,6 +411,77 @@ fn every_example_configuration_in_the_repository_loads() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     // config.rs alone has dozens; a parser that found none would pass empty.
     assert!(checked > 50, "only {checked} examples found");
+}
+
+/// The settings the Graceful Restart warnings of a whole configuration name.
+fn graceful_restart_warnings(text: &str) -> Vec<String> {
+    let config: Config = toml::from_str(text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+    let report = config.validate();
+    assert!(report.is_valid(), "{report}");
+    report
+        .warnings()
+        .filter(|w| w.message.contains("docs/src/deploy/graceful-restart.md"))
+        .map(|w| w.subject.to_string())
+        .collect()
+}
+
+/// The set-up page and the operator's guide say that `ironbgpd check` has
+/// nothing to report about their configurations.
+#[test]
+fn the_recommended_graceful_restart_configurations_give_no_warning() {
+    for path in [
+        "docs/src/deploy/graceful-restart.md",
+        "docs/src/operator-guide.md",
+    ] {
+        let text = std::fs::read_to_string(repository().join(path)).unwrap();
+        let whole: Vec<_> = toml_blocks(&text, false)
+            .into_iter()
+            .filter(|(_, b)| b.contains("[daemon]") && b.contains("[[peers]]"))
+            .collect();
+        assert_eq!(whole.len(), 1, "{path}");
+        let config: Config = toml::from_str(&whole[0].1).unwrap();
+        assert!(config.daemon.graceful_restart_time > 0, "{path}");
+        let report = config.validate();
+        assert_eq!(report.issues().count(), 0, "{path}: {report}");
+    }
+}
+
+/// What `check` says of Graceful Restart for every lab's speaker, so that a
+/// new warning on one is a decision. The labs without Graceful Restart
+/// originate only, and the router drops their routes at a stop: the warning is
+/// right, and measuring that is what they are for. `ironbgpd-gr.toml` is the
+/// tutorials' starting point, before `retain`.
+#[test]
+fn the_lab_configurations_give_the_graceful_restart_warnings_they_should() {
+    const OFF: &[&str] = &["[daemon] graceful_restart_time"];
+    let root = repository().join("lab");
+    let mut seen = 0;
+    for lab in std::fs::read_dir(&root).unwrap() {
+        let Ok(files) = std::fs::read_dir(lab.unwrap().path().join("speaker")) else {
+            continue;
+        };
+        for path in files.map(|f| f.unwrap().path()) {
+            if path.extension().is_none_or(|x| x != "toml") {
+                continue;
+            }
+            let name = path.strip_prefix(&root).unwrap().to_str().unwrap();
+            let expected = match name {
+                "soak/speaker/ironbgpd.toml" => &[][..],
+                "common/speaker/ironbgpd-gr.toml" => &[
+                    "[daemon] shutdown_mode",
+                    "[daemon] forwarding_state_after_crash",
+                ],
+                _ => OFF,
+            };
+            // The soak's runner fills the limit in.
+            let text = std::fs::read_to_string(&path)
+                .unwrap()
+                .replace("@MAX_ROUTES_V4@", "1000");
+            assert_eq!(graceful_restart_warnings(&text), expected, "{name}");
+            seen += 1;
+        }
+    }
+    assert!(seen >= 10, "only {seen} lab configurations found");
 }
 
 /// The block reader finds a fenced example and the line it starts on, and

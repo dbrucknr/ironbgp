@@ -1,5 +1,5 @@
 //! A deliberately adversarial BGP peer for `ironbgp-e2e`'s fault-injection
-//! tests (TODO.md Tier 3 #11).
+//! tests.
 //!
 //! Listens on `:179` and, on each accepted connection, replays one of a fixed
 //! set of scenarios selected by its only argument:

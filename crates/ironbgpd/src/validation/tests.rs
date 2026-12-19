@@ -283,6 +283,248 @@ fn the_replay_hold_is_compared_with_the_advertised_restart_time() {
     assert!(!mentions(&found, "replay_timeout"), "{found:?}");
 }
 
+// ── Graceful Restart settings that lose routes ───────────────────────────────
+
+/// The set-up page's configuration (docs/src/deploy/graceful-restart.md), as
+/// `[daemon]` lines and one peer, so that each test can break one setting.
+const GR_DAEMON: &str = "fib_install = false\n\
+                         graceful_restart_time = 120\n\
+                         restart_marker = \"/var/lib/ironbgpd/restart-marker\"\n\
+                         shutdown_mode = \"retain\"\n\
+                         replay_timeout = 60\n\
+                         forwarding_state_after_crash = \"replay\"";
+const GR_PEER: &str = "export_default = \"accept\"\nconnect_retry_time = 5";
+
+/// `text` with `old`, which must be there once, replaced.
+#[track_caller]
+fn with(text: &str, old: &str, new: &str) -> String {
+    assert_eq!(text.matches(old).count(), 1, "{old:?} in {text}");
+    text.replace(old, new)
+}
+
+/// Asserts that the configuration is accepted with exactly one warning, about
+/// `subject`, whose text has each of `needles`.
+#[track_caller]
+fn assert_one_warning(daemon: &str, peers: &[&str], subject: &str, needles: &[&str]) {
+    let report = config(daemon, peers).validate();
+    assert!(report.is_valid(), "{report}");
+    let found = report.warning_lines();
+    assert!(
+        found.len() == 1
+            && found[0].starts_with(&format!("{subject}: "))
+            && found[0].ends_with("docs/src/deploy/graceful-restart.md")
+            && needles.iter().all(|n| found[0].contains(n)),
+        "expected one warning about {subject} with {needles:?}, got {found:#?}"
+    );
+}
+
+#[track_caller]
+fn assert_silent(daemon: &str, peers: &[&str]) {
+    let report = config(daemon, peers).validate();
+    assert_eq!(report.issues().count(), 0, "{report}");
+}
+
+#[test]
+fn the_recommended_graceful_restart_configuration_has_nothing_to_report() {
+    assert_silent(GR_DAEMON, &[GR_PEER]);
+}
+
+/// RFC 8538 §3.1 and RFC 4724 §4: the Hard Reset or the Cease of a `withdraw`
+/// stop has the peer drop our routes, whatever the Restart Time.
+#[test]
+fn a_withdraw_stop_with_graceful_restart_is_a_warning() {
+    // Without the Forwarding State setting, which `withdraw` makes an error.
+    // A peer that accepts routes keeps the other rules out of the way.
+    let daemon = with(GR_DAEMON, "forwarding_state_after_crash = \"replay\"", "");
+    let peer = format!("{GR_PEER}\nimport_default = \"accept\"");
+    assert_silent(&daemon, &[&peer]);
+    for withdraw in ["", "shutdown_mode = \"withdraw\""] {
+        let daemon = with(&daemon, "shutdown_mode = \"retain\"", withdraw);
+        assert_one_warning(
+            &daemon,
+            &[&peer],
+            "[daemon] shutdown_mode",
+            &["every planned stop", "set shutdown_mode = \"retain\""],
+        );
+        // A host that forwards takes its routes away with it.
+        assert_silent(&with(&daemon, "fib_install = false", ""), &[&peer]);
+        // Nothing is kept at any stop without a Restart Time.
+        assert_silent(&with(&daemon, "graceful_restart_time = 120", ""), &[&peer]);
+    }
+    // With it, the error says the same: not twice.
+    let both = with(GR_DAEMON, "shutdown_mode = \"retain\"", "");
+    assert_eq!(errors(&both, &[GR_PEER]).len(), 1);
+    assert!(warnings(&both, &[GR_PEER]).is_empty());
+}
+
+/// RFC 4724 §4.2: "Once the session is re-established, if the "Forwarding
+/// State" bit for a specific address family is not set in the newly received
+/// Graceful Restart Capability, [...] the Receiving Speaker MUST immediately
+/// remove all the stale routes from the peer".
+#[test]
+fn no_forwarding_state_setting_on_an_originating_speaker_is_a_warning() {
+    let without = with(GR_DAEMON, "forwarding_state_after_crash = \"replay\"", "");
+    assert_one_warning(
+        &without,
+        &[GR_PEER],
+        "[daemon] forwarding_state_after_crash",
+        &["as soon as the session returns", "set it to \"replay\""],
+    );
+    // Either of the narrower settings is a choice, not an omission.
+    for set in [
+        "forwarding_state_after_restart = true",
+        "forwarding_state_after_crash = \"store\"",
+    ] {
+        assert_silent(&format!("{without}\n{set}"), &[GR_PEER]);
+    }
+    // On any other speaker the settings may not be usable at all.
+    for (daemon, peer) in NOT_ORIGINATING_ONLY {
+        let daemon = with(&without, "fib_install = false", daemon);
+        let peer = format!("connect_retry_time = 5\n{peer}");
+        assert_silent(&daemon, &[&peer]);
+    }
+}
+
+/// `fib_install` line and peer of speakers that do not only originate, each by
+/// one difference: routes in the kernel; routes accepted, in one family or by
+/// iBGP's default (RFC 8212 covers eBGP only); nothing sent.
+const NOT_ORIGINATING_ONLY: &[(&str, &str)] = &[
+    ("fib_install = true", "export_default = \"accept\""),
+    (
+        "fib_install = false",
+        "export_default = \"accept\"\nimport_default = \"accept\"",
+    ),
+    (
+        "fib_install = false",
+        "export_default = \"accept\"\nimport_default_v6 = \"accept\"",
+    ),
+    ("fib_install = false", "remote_as = 65001"),
+    ("fib_install = false", "import_default = \"reject\""),
+];
+
+/// RFC 4724 §4.2 keeps routes only of a peer that listed their family, and
+/// with a Restart Time of 0 none is listed.
+#[test]
+fn no_graceful_restart_on_an_originating_speaker_is_a_warning() {
+    const PEER: &str = "export_default = \"accept\"";
+    for off in ["", "\ngraceful_restart_time = 0"] {
+        assert_one_warning(
+            &format!("fib_install = false{off}"),
+            &[PEER],
+            "[daemon] graceful_restart_time",
+            &["drop every route we originate", "set it to 120 to 300"],
+        );
+    }
+    for (daemon, peer) in NOT_ORIGINATING_ONLY {
+        assert_silent(daemon, &[peer]);
+    }
+    assert_silent("fib_install = false", &[]);
+    // One peer it learns from is enough.
+    let learns = "address = \"192.0.2.9\"\nimport_default = \"accept\"";
+    assert_silent("fib_install = false", &[PEER, learns]);
+}
+
+/// RFC 4724 §4.2: the peer deletes our routes one Restart Time after the loss.
+/// The second dial is at `idle_hold_time` (1 s by default) plus
+/// `connect_retry_time` (120 s by default, RFC 4271 §10), with no jitter, so
+/// by hand: 1 + 118 = 119 is inside 120, and 1 + 119 = 120 is not.
+#[test]
+fn a_connect_retry_time_that_outlasts_the_restart_time_is_a_warning() {
+    const SUBJECT: &str = "[[peers]] 192.0.2.1 connect_retry_time";
+    let retry = |line: &str| with(GR_PEER, "connect_retry_time = 5", line);
+    assert_one_warning(
+        GR_DAEMON,
+        &[&retry("")],
+        SUBJECT,
+        &["is 120 (the default): ", "121 s after the loss", "(120 s, "],
+    );
+    assert_one_warning(
+        GR_DAEMON,
+        &[&retry("connect_retry_time = 119")],
+        SUBJECT,
+        &["is 119: ", "120 s after the loss"],
+    );
+    // No replay hold, so that only this rule can speak below the boundary.
+    let no_hold = "graceful_restart_time = 120\nrestart_marker = \"/var/lib/ironbgpd/m\"";
+    assert_silent(no_hold, &["connect_retry_time = 118"]);
+    assert_one_warning(no_hold, &["connect_retry_time = 119"], SUBJECT, &[]);
+    // `idle_hold_time` counts: 60 + 59 = 119, 60 + 60 = 120.
+    assert_silent(no_hold, &["idle_hold_time = 60\nconnect_retry_time = 59"]);
+    let late = "idle_hold_time = 60\nconnect_retry_time = 60";
+    assert_one_warning(no_hold, &[late], SUBJECT, &["120 s after the loss"]);
+    // 12 bits (RFC 4724 §3): 5000 is sent as 4095, and 1 + 4094 = 4095.
+    let long = with(no_hold, "120", "5000");
+    let found = warnings(&long, &["connect_retry_time = 4094"]);
+    assert!(mentions(&found, "connect_retry_time: is 4094"), "{found:?}");
+    let found = warnings(&long, &["connect_retry_time = 4093"]);
+    assert!(!mentions(&found, "connect_retry_time"), "{found:?}");
+    // Without a Restart Time there is nothing to outlast.
+    assert_silent("", &[""]);
+    // An idle hold too long by itself is an error, and the only finding.
+    let report = config(no_hold, &["idle_hold_time = 120"]).validate();
+    assert_eq!(report.issues().count(), 1, "{report}");
+}
+
+/// `AddPeer` runs the same rule on the peer alone.
+#[test]
+fn a_peer_added_at_runtime_gets_the_connect_retry_warning() {
+    let config = config(GR_DAEMON, &["export_default = \"accept\""]);
+    let report = validate_peer(&config.peers[0], &PeerContext::of(&config.daemon));
+    assert!(report.is_valid());
+    let found = report.warning_lines();
+    assert!(
+        found.len() == 1 && mentions(&found, "connect_retry_time"),
+        "{found:?}"
+    );
+}
+
+/// With a Restart Time of 120 s and a hold of 114 s, 6 s are left: a failed
+/// dial that costs 5 s still fits. With 115 s, 5 s are left, and it does not.
+#[test]
+fn a_replay_timeout_that_leaves_no_time_to_reconnect_is_a_warning() {
+    const SUBJECT: &str = "[daemon] replay_timeout";
+    let hold = |s: u16| {
+        with(
+            GR_DAEMON,
+            "replay_timeout = 60",
+            &format!("replay_timeout = {s}"),
+        )
+    };
+    assert_silent(&hold(114), &[GR_PEER]);
+    assert_one_warning(
+        &hold(115),
+        &[GR_PEER],
+        SUBJECT,
+        &["leaves 5 s of the 120 s", "192.0.2.1 alone costs 5 s"],
+    );
+    assert_one_warning(&hold(119), &[GR_PEER], SUBJECT, &["leaves 1 s"]);
+    // The slowest peer decides.
+    let slow = "address = \"192.0.2.9\"\nconnect_retry_time = 60";
+    assert_one_warning(
+        &hold(60),
+        &[GR_PEER, slow],
+        SUBJECT,
+        &["leaves 60 s", "192.0.2.9 alone costs 60 s"],
+    );
+    assert_silent(&hold(59), &[GR_PEER, slow]);
+
+    // At the Restart Time the existing warning speaks, alone. (Without the
+    // Forwarding State setting, for which it is an error.)
+    let at = "graceful_restart_time = 120\nrestart_marker = \"/var/lib/ironbgpd/m\"\n\
+              replay_timeout = 120";
+    let found = warnings(at, &[GR_PEER]);
+    assert!(
+        found.len() == 1 && mentions(&found, "120 is not shorter than"),
+        "{found:?}"
+    );
+    // A peer whose own retry is too long is the cause, and the only warning.
+    let found = warnings(&hold(60), &["export_default = \"accept\""]);
+    assert!(
+        found.len() == 1 && mentions(&found, "connect_retry_time: is 120"),
+        "{found:?}"
+    );
+}
+
 // ── TCP MD5 ──────────────────────────────────────────────────────────────────
 
 /// RFC 5925 §8: an endpoint configured to require TCP MD5 must sign and
@@ -847,7 +1089,7 @@ fn both_forwarding_state_settings_are_checked_apart() {
 /// carry the Restart State bit, which must be set after a restart (RFC 4724
 /// §4.1) and clear on a first start (§4.2); only the restart marker tells them
 /// apart, and it has no default. Refused without it, naming the key and the
-/// runbook section.
+/// set-up page.
 #[test]
 fn graceful_restart_without_a_restart_marker_is_refused() {
     for time in [30, 120, 4095] {
@@ -856,7 +1098,7 @@ fn graceful_restart_without_a_restart_marker_is_refused() {
         assert!(
             found[0].contains("restart_marker")
                 && found[0].contains("is required when graceful_restart_time > 0")
-                && found[0].contains("Where the restart marker goes"),
+                && found[0].contains("docs/src/deploy/graceful-restart.md"),
             "{found:?}"
         );
     }

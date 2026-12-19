@@ -170,6 +170,8 @@ impl Router {
             kind: Kind::Frr,
             container: self.container.clone(),
             bmp: None,
+            junos: None,
+            short_read: None,
         }
         .clear()
         .await
