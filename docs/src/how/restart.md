@@ -18,7 +18,8 @@ or an intact on-disk copy of the routes it had originated. Without them, a
 router following RFC 4724 drops our routes the moment the new session opens,
 and gets them back as the replay arrives.
 
-This page follows one process from its stop to the next one's End-of-RIB.
+This page follows one process from its stop to the next one's End-of-RIB. To
+set it up, read [Set up Graceful Restart](../deploy/graceful-restart.md).
 The protocol rules behind each step, with the RFC text, are on
 [Graceful Restart and End-of-RIB](../bgp/graceful-restart.md).
 
@@ -328,11 +329,10 @@ Measured at 2.9M IPv4 /24s on an NVMe workstation disk: about 9 ms per
 10,000-route batch to write, 162 MB on disk, 0.47 s to read back at start
 (ADR-073, Measured).
 
-> **Known gap
-> ([#501](https://github.com/dbrucknr/ironbgp/issues/501)):** a start that
-> begins a new store and then dies before any session can leave a store the
-> next start believes, so that start claims F = 1 for an earlier restart it did
-> not preserve.
+- **A new store is confirmed before it is believed** (#501): only once every
+  configured peer has had a session with the process that began it. Until then
+  the next start has F = 0
+  ([PERSISTENCE.md](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/PERSISTENCE.md#store-or-true-on-the-evidence-of-a-durable-store)).
 
 ## What is not claimed
 
@@ -348,8 +348,11 @@ Measured at 2.9M IPv4 /24s on an NVMe workstation disk: about 9 ms per
   meaning depends on anything that runs only with the daemon, the claim is
   false and no check here can detect it (ADR-027).
 - **Routers differ.** GoBGP 4.5.0 kept stale routes until End-of-RIB with
-  F = 0; nothing here relies on that. Observations at BIRD, GoBGP and an
-  IOS-XR virtual router are recorded in PERSISTENCE.md and ADR-073.
+  F = 0; nothing here relies on that. What each router does:
+  [Set up Graceful Restart](../deploy/graceful-restart.md#the-router-side).
+- **Kernel routes are not kept across a restart.** Startup removes them (log:
+  `removing stale BGP routes v4=… v6=…`), so F = 1 is refused with
+  `fib_install = true` (`TODO.md`).
 
 ## Where it is tested
 
