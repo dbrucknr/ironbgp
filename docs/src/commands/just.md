@@ -49,6 +49,7 @@ commands, which the pages in this chapter quote exactly.
 | Recipe | Runs |
 |---|---|
 | `just capacity <args>` | Release build, then `./target/release/capacity <args>` |
+| `just limits <args>` | Release build, then `./target/release/limits <args>` |
 | `just headtohead-images` | Builds the BIRD and GoBGP images and pulls FRR for `headtohead` and `capacity` |
 | `just headtohead <mrt> <args>` | Those images, a release build, then `./target/release/headtohead --mrt <mrt> <args>` |
 | `just mrt <mrt> [runs]` | Release build, ironbgpd on port 1179, the MRT replayer; with `runs` > 1, median, minimum and maximum |

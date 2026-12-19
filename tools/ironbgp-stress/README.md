@@ -273,6 +273,58 @@ one report per run and a [`capacity.csv`](results/capacity.csv) to compare
 them. The first, [2026-12-02](results/2026-12-02-capacity-3m.md), covers
 100k–4M routes and found the table-dump overflow in #281.
 
+## `limits`: the ceiling
+
+`limits` looks for where ironbgpd gives out as the table grows, and whether it
+does so safely. The method and its limits:
+[How we test ironbgp under load](../../docs/src/performance/load-tests.md).
+Linux only, no Docker. It writes `target/limits/results.md`.
+
+| Command | What it does |
+|---|---|
+| `limits climb` | Takes one table size after another (`--steps`, then on by `--beyond` until something gives) through: load, replace, withdraw some, lose the session and reload, run into the route limit, withdraw all. Each step has a daemon of its own. Stops at the first that fails and says which component gave out; late urgent blocks fail a step too, but the climb goes on |
+| `limits exhaust --memory-cap-mib N` | No route limit, and the daemon alone under a memory cap (a systemd user scope, no swap). Reports what happens when it runs out, or that it did not by `--exhaust-max` routes; what ironbgpd does is not judged. Fails if the run shows neither: the host's memory guard or the receiver stopped it, or ironbgpd ended for another reason |
+| `limits controls` | The negative controls, below |
+
+**The receiver** is the harness's own: it holds tens of millions of routes in
+about 100 octets each, and can be compared route by route in memory. It runs on
+a thread of its own in the harness process, so that one clock times a block from
+the call to its arrival. Its decoder was written from
+the RFCs and shares no code with ironbgpd, but it has the same authors: a
+misreading of an RFC that both share would not show here. `capacity` and the
+interoperability tests, with BIRD, FRR and GoBGP, are the evidence for that.
+
+**The oracle** is the client's record: every request, when it was sent and
+answered, and whether it was applied, refused whole, or neither is known. From
+it follows the state each route may end in. A route may be as some request left
+it, unless another request that was sent after that one's answer was applied
+too. With several connections changing the same routes, several states may be
+allowed; on one connection, only one is.
+
+| Check | Fails when |
+|---|---|
+| `requests` | a request got no clear answer |
+| `settled` | the receiver does not hold the last requested state within `--settle-secs` |
+| `missing-routes`, `stale-routes`, `wrong-attributes` | it then lacks a route, has one too many, or has one with any attribute that differs |
+| `session` | a session ended that the scenario did not end, or did not end when it had to |
+| `limit` | a request past `max_originated_routes_*` is accepted, or one that fits is refused (ADR-093). The route checks then show that a refused request changed nothing |
+| `refusals-reported` | the daemon counted other refusals than the client was told of |
+| `block-latency` | the p99 of urgent blocks, one every 20 ms, is over 500 ms during a load, or 100 ms at rest, from when each was due to its arrival |
+| `daemon-log` | ironbgpd logged an error or a panic |
+
+`limits controls` runs the negative controls: a lost route, a stale one, late
+blocks, a limit that does not refuse, a refusal not reported, and an error in
+the daemon's log. A control passes only if the checks named for it fail and no
+other does. It also runs `exhaust` to each of its ends, and confirms that a run
+that shows nothing fails and says why.
+
+It can't show: what a router does with the routes; loss or delay on a real
+link, since the session runs over loopback; or, when a step fails with the
+receiver, the client and the machine all idle, more than that ironbgpd is what
+is left. IPv4 routes are originated with next hop 192.0.2.1, which must resolve
+on the host; a default route is enough, and the first route's arrival is
+checked before anything else.
+
 ## Baseline results (2026-06-17, Apple M2 Max, release binary)
 
 Historical figures. The handbook's [Performance and comparisons](https://dbrucknr.github.io/ironbgp/performance/index.html) page has later ones,
