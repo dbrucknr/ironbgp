@@ -14,7 +14,7 @@ use super::fault::Fault;
 use super::judge::{self, Judged};
 use super::logs::reviewed;
 use super::model::{BULK_MAX, HELD, HELD_CONTROL, POOL_MAX, TOGGLE, TOGGLE_CONTROL};
-use super::monitor::{METRICS, Monitor, PROCMON};
+use super::monitor::{METRICS, Monitor, PROCMON, watched};
 use super::plan::{self, Limits, Params, Plan};
 use super::records::{self as rec, End, ProcessEvent};
 use super::router::Router;
@@ -448,12 +448,14 @@ async fn deployed(
         .map(|n| lab.container(n))
         .to_vec(),
         reviewed,
-        stop,
+        stop: stop.clone(),
         done: done.clone(),
         pause,
     });
-    let samples = tokio::spawn(monitor.clone().samples());
-    let reads = tokio::spawn(monitor.clone().reads());
+    let tasks = [
+        tokio::spawn(watched("samples", stop.clone(), monitor.clone().samples())),
+        tokio::spawn(watched("router reads", stop, monitor.clone().reads())),
+    ];
     tokio::time::sleep(Duration::from_secs_f64(2.0 * plan.params.sample)).await;
     let from = now();
     let (cycles, why) = shared.run().await;
@@ -463,11 +465,9 @@ async fn deployed(
     let until = now();
     done.store(true, Ordering::Relaxed);
     let mut problems = Vec::new();
-    for (what, task) in [("samples", samples), ("router reads", reads)] {
-        match task.await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => problems.push(format!("{what}: {e}")),
-            Err(e) => problems.push(format!("{what}: {e}")),
+    for task in tasks {
+        if let Err(e) = task.await.unwrap_or_else(|e| Err(e.to_string())) {
+            problems.push(e);
         }
     }
     on_signal.abort();

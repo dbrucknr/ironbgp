@@ -4,6 +4,7 @@
 //! stops a run whose results would mean nothing.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Arc;
@@ -180,15 +181,41 @@ pub struct Monitor {
     pub pause: Arc<AtomicBool>,
 }
 
+/// Asks the run to stop; the first reason stands.
+fn ask_to_stop(stop: &watch::Sender<Option<String>>, why: String) {
+    stop.send_if_modified(|s| {
+        let first = s.is_none();
+        if first {
+            *s = Some(why);
+        }
+        first
+    });
+}
+
+/// Runs one of the monitor's tasks. If it fails or panics, the run stops at
+/// once: without it there is no record, and nothing watches the disk.
+///
+/// # Errors
+///
+/// When the task failed or panicked.
+pub async fn watched(
+    what: &'static str,
+    stop: Arc<watch::Sender<Option<String>>>,
+    task: impl Future<Output = Result<(), String>> + Send + 'static,
+) -> Result<(), String> {
+    let r = tokio::spawn(task)
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()))
+        .map_err(|e| format!("{what}: {e}"));
+    if let Err(e) = &r {
+        ask_to_stop(&stop, e.clone());
+    }
+    r
+}
+
 impl Monitor {
     fn stop_run(&self, why: String) {
-        self.stop.send_if_modified(|s| {
-            let first = s.is_none();
-            if first {
-                *s = Some(why);
-            }
-            first
-        });
+        ask_to_stop(&self.stop, why);
     }
 
     /// Samples until `done`.
@@ -341,6 +368,26 @@ mod tests {
         assert!(body(&ok[..ok.len() - 2]).is_err());
         assert!(body("HTTP/1.0 503 no\r\n\r\nx 1\n").is_err());
         assert!(body("").is_err());
+    }
+
+    #[tokio::test]
+    async fn a_monitor_task_that_ends_badly_stops_the_run() {
+        let (stop, stopped) = watch::channel(None);
+        let stop = Arc::new(stop);
+        watched("a", stop.clone(), async { Ok(()) }).await.unwrap();
+        assert_eq!(*stopped.borrow(), None);
+        let full = async { Err("disk full".to_owned()) };
+        assert!(watched("b", stop.clone(), full).await.is_err());
+        assert_eq!(stopped.borrow().as_deref(), Some("b: disk full"));
+        // The first reason stands.
+        let panics = async { panic!("a bug") };
+        assert!(watched("c", stop.clone(), panics).await.is_err());
+        assert_eq!(stopped.borrow().as_deref(), Some("b: disk full"));
+
+        let (stop, stopped) = watch::channel(None);
+        let panics = async { panic!("a bug") };
+        assert!(watched("c", Arc::new(stop), panics).await.is_err());
+        assert!(stopped.borrow().as_deref().unwrap().starts_with("c: "));
     }
 
     #[test]
