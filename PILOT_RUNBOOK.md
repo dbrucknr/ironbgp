@@ -117,7 +117,9 @@ daemon's; it is a starting point, not a recommendation for this site.
 Router-side guard rails ([#288] scope), configured on the null-routing peer, not here:
 a **maximum-prefix limit** on the `ironbgpd` neighbour, sized from the profile's peak `routes`
 plus headroom, and an **import filter** that accepts only the agreed block scope, prefix lengths
-and community. Their exact form and behaviour on the target router is **unverified** ([#287]).
+and community. Choose a limit action that keeps the session
+([operator guide](docs/src/operator-guide.md#the-api-driven-origination-profile)); the limit's
+behaviour was shown on virtual routers only, and is **unverified** on the target router ([#287]).
 
 ### Limit on originated routes
 

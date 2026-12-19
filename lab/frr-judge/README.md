@@ -364,6 +364,69 @@ It is caught by the missing recovery, not by a short refused phase: with
 the recovery's checks disabled it is not caught
 (`the_no_retry_control_fails_on_the_recovery_alone`).
 
+## The router's maximum-prefix limit (`limits`)
+
+What the blocks already in place go through when the controller's table
+crosses the router's limit, and whether ironbgpd's own limit (ADR-093)
+prevents it. `--scenario limits` runs these; `all` leaves them out. The
+router's limit is 100 routes a family, a value made up for the lab. 80 IPv4 and
+60 IPv6 blocks are in place (140 together, so a limit on both families at once
+would show), then 40 more IPv4 blocks cross it.
+
+| Scenario | The router at its limit | Then |
+|---|---|---|
+| `limit-warn` | logs | the 40 are withdrawn |
+| `limit-teardown` | ends the session, with no time set for its return | the table stays too large for 150 s, the 40 are withdrawn, and the session is cleared at the router only if the table has not come back by itself |
+| `limit-timer` | ends it for one minute (FRR and XR `restart 1`, Junos `idle-timeout 1`) | the same |
+| `limit-discard` (XRd, vJunos), `limit-hide` (vJunos) | keeps the session and drops, or hides, the excess | 30 blocks are withdrawn, the controller announces its table again, and last the router asks for it (a soft clear inbound) |
+| `limit-counts` | ends the session | 40 routes the import policy refuses, then one more it accepts: received routes over the limit, accepted ones below. Once for each limit statement the router has |
+| `limit-own` | ends the session | ironbgpd with `max_originated_routes_v4`/`_v6` = 90: a replacement of 25 blocks announced before it is withdrawn, a burst, the last free place, one more, and the replacement again in halves that fit |
+
+| Verdict | Fails when |
+|---|---|
+| `judge.limit.router` | the session ends where the router was to keep it, or a block in place is lost at any reading; or, where it was to end: no Cease/1 (RFC 4486 §4) from the router, routes left after it that RFC 4271 §8.2.2 has it remove (or not kept, stale, where RFC 8538 §4 has it keep them), or a session back sooner than the router's documentation says |
+| `judge.limit.recovery` | with the table below the limit again, the router does not come back to exactly the controller's table, or comes back without the operator's action its documentation asks for |
+| `judge.limit.visible` | ironbgpd's log at its default level does not name the router's reason, or `/metrics` does not count the session as ended by a NOTIFICATION |
+| `judge.limit.counts` | a statement counts other routes than documented |
+| `judge.limit.own` | a call past ironbgpd's limit is not refused with `RESOURCE_EXHAUSTED` and `OriginationLimitExceeded`, or changes anything; one that fits is refused; or the session ends |
+
+What the three routers do, by their documentation, which the scenarios hold
+them to ([FRR](https://docs.frrouting.org/en/stable-10.4/bgp.html),
+[IOS XR](https://www.cisco.com/c/en/us/td/docs/iosxr/cisco8000/bgp/72x/b-bgp-cg-8k-72x/implementing-bgp.html),
+[Junos](https://www.juniper.net/documentation/us/en/software/junos/cli-reference/topics/ref/statement/prefix-limit-edit-protocols-bgp.html)):
+
+| | FRR | IOS XR | Junos |
+|---|---|---|---|
+| Default action | ends the session | ends the session | logs |
+| After it ends the session, with no time set | down until `clear bgp` | down until `clear bgp` | lets it back at once: it flaps while the table is too large, and recovers by itself |
+| With a time set | back after it, ended again while the table is too large | the same | the same |
+| Keeping the session and refusing the excess | no such action | `discard-extra-paths` | `drop-excess`, `hide-excess` |
+| Counts | accepted routes; with `force`, refused ones too | accepted routes ([draft-sas-idr-maxprefix-inbound-05](https://www.ietf.org/archive/id/draft-sas-idr-maxprefix-inbound-05.txt); Cisco's guide says "received") | `prefix-limit` received, `accepted-prefix-limit` accepted |
+| Per address family | yes | yes | yes |
+
+Three things the documentation leaves out:
+
+- **The limit is per family, the teardown is not**: an IPv4 burst takes the
+  IPv6 blocks down too.
+- **A discarded block does not come back when there is room again**, nor when
+  the controller announces it again: ironbgpd already sent it, and sends an
+  unchanged route again only when asked (ROUTE-REFRESH, RFC 2918). A soft clear
+  inbound at the router brought it back.
+- **FRR's `force` counts refused routes but looks at the count only when an
+  accepted one arrives.**
+
+`just lab-judge-controls --scenario limits` runs the negative controls:
+
+| Control | Defect | Must fail |
+|---|---|---|
+| `limit-baseline`, `own-baseline` | none, under `limit-teardown` and `limit-own` | nothing |
+| `no-router-limit` (`--mutant router-limit:1`, under `limit-teardown`) | the router has no limit | `judge.limit.router` |
+| `warn-ends-session`, `discard-ends-session` (`--mutant router-limit:2`, under `limit-warn` and `limit-discard`) | the router ends the session where it should keep it | `judge.limit.router` |
+| `never-below` (`--mutant limit-no-withdraw:1`, under `limit-timer`) | the controller never withdraws the excess | `judge.limit.recovery` |
+| `no-own-limit` (`--mutant no-own-limit:1`, under `limit-own`) | ironbgpd without `max_originated_routes_*` | `judge.limit.own` |
+
+What to set: [the operator guide](../../docs/src/operator-guide.md#the-api-driven-origination-profile).
+
 ## Running it
 
 Requirements as for the other labs (`../README.md`, "Running it"): Linux,
@@ -375,6 +438,7 @@ just lab-judge                              # the low-pressure scenario
 just lab-judge --scenario all               # every scenario, one deployment each
 just lab-judge --scenario load --routes 200000
 just lab-judge --scenario flips,restart --latency-limit 90
+just lab-judge --scenario limits            # the router's maximum-prefix limit
 just lab-judge-controls                     # baseline, then each negative control
 ```
 
