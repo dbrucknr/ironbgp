@@ -652,11 +652,8 @@ close.
 (see [Health and supervision](#health-and-supervision)) stops at once, without a NOTIFICATION,
 and leaves its kernel routes for the next start ([#343](https://github.com/dbrucknr/ironbgp/issues/343)). So do SIGKILL and a crash. SIGHUP is not handled.
 
-What a peer keeps across a `retain` stop is kept only until the new process's session comes up:
-its first OPEN has the Forwarding State bit clear, so a peer following RFC 4724 §4.2 removes the
-stale routes then, before the replay arrives
-([#282](https://github.com/dbrucknr/ironbgp/issues/282)); see
-[`PERSISTENCE.md`](PERSISTENCE.md#graceful-restart-does-not-preserve-originated-routes).
+What a peer keeps across a `retain` stop goes when the new process's session comes up, unless a
+Forwarding State setting is on: see [Set up Graceful Restart](../../docs/src/deploy/graceful-restart.md).
 
 ---
 
@@ -2073,87 +2070,21 @@ not under it at all.
 
 ## Graceful Restart (RFC 4724)
 
-### What ironbgpd asks of its peers
+To have the router keep our routes while ironbgpd restarts or after it crashes, follow
+**[Set up Graceful Restart](../../docs/src/deploy/graceful-restart.md)**: the settings on both
+sides, the time budget, how to verify it, and symptoms. It is off by default
+(`graceful_restart_time = 0`), and peers then withdraw our routes at once on session loss.
 
-`graceful_restart_time` tells peers how long to hold your routes if the session is lost.
-The Restart State (R) bit says that ironbgpd has restarted (RFC 4724 §4.1), and is clear on a
-first start (§4.2). ironbgpd tells the two apart with a restart marker (`restart_marker`, **required whenever
-`graceful_restart_time > 0`**, with no default): the first start creates it, durably, before any
-session, and nothing removes it, so every later start, after a clean stop or a crash, sets R on
-the first OPEN to each peer. Keep the marker on persistent storage. If it cannot be read,
-created or flushed, restart detection is unavailable: startup warns, `/readyz` reports
-`restart_detection_unavailable` as degraded, `ironbgpd_gr_restart_detection{state="unavailable"}`
-is 1, and R is clear as a fallback, not as a claim that the start is a first one.
-`restarting = true` forces R on every start, a first start included; leave it off unless the
-host cannot keep the marker:
-
-```toml
-[daemon]
-local_as              = 65001
-bgp_id                = "10.0.0.1"
-graceful_restart_time = 120   # seconds
-restart_marker        = "/var/lib/ironbgpd/restart-marker"
-```
-
-R changes the peer's restart coordination: whether it waits for our End-of-RIB before sending
-us its routes (§3). It does not change what we advertise or the F bit.
-
-With `graceful_restart_time > 0`, every OPEN carries the GracefulRestart capability with that
-restart time and the IPv4 and IPv6 unicast families. Peers that support RFC 4724 (GoBGP,
-BIRD, FRR, most production routers) retain your routes as stale entries for up to that long
-instead of withdrawing them at once.
-
-Each family also has a Forwarding State (F) bit, which says that the kernel routes for it were
-preserved. RFC 4724 §4.1 allows it only if they were, so it depends on whether this process has
-already had an Established session with the peer:
-
-| OPEN sent to a peer | R bit | F bit | The peer, on re-establishment |
-|---|---|---|---|
-| before any session with it since ironbgpd started | set if the restart marker was found or `restarting = true` (above), however long the session takes | clear, unless `forwarding_state_after_restart` or `forwarding_state_after_crash` allows it | removes at once whatever it retained for us (RFC 4724 §4.2; GoBGP 4.5.0 waits for our End-of-RIB) |
-| after one (a reconnect, or `RemovePeer` then `AddPeer`) | clear | set | keeps the retained routes until our End-of-RIB |
-
-An attempt that fails before reaching Established changes nothing.
-
-**Recommended values:** 120–300 seconds. The RFC maximum is 4095; values above 4095 are
-silently clamped. Setting `graceful_restart_time = 0` (the default) lists no family: peers
-still receive the GracefulRestart capability (required for EOR signalling) but withdraw your
-routes immediately on session loss.
+What each OPEN carries (the Restart Time, and the R, F and N bits):
+[Graceful Restart and End-of-RIB](../../docs/src/bgp/graceful-restart.md#how-ironbgpd-uses-it).
+What a restart does, step by step: [Restart and persistence](../../docs/src/how/restart.md).
 
 ### Restarting ironbgpd
 
-Do **not** rely on graceful restart to carry your routes across a restart of ironbgpd:
-
-- On Linux, ironbgpd installs kernel routes with protocol tag `RTPROT_BGP`. They survive a
-  crash, and a stop with `shutdown_mode = "retain"`, and keep forwarding while the daemon is
-  down. A stop in the default `"withdraw"` mode removes them first
-  ([Stopping ironbgpd](#stopping-ironbgpd)).
-- When ironbgpd starts again, it removes them before the BGP event loop begins, so that
-  nothing stale persists after an unclean shutdown. The cleanup is logged:
-
-  ```
-  INFO removing stale BGP routes v4=42 v6=0
-  ```
-
-- Its first OPEN to each peer therefore has the F bit clear. A peer keeps your routes while
-  ironbgpd is down (up to the restart time). When the session re-establishes, a peer that
-  follows RFC 4724 removes them at once, and learns them again as ironbgpd advertises them.
-  Two opt-in settings, for `fib_install = false` only, set the F bit instead:
-  `forwarding_state_after_restart` after a planned stop, and `forwarding_state_after_crash`
-  after any restart that read the originated-route store intact (`"store"`) or whose
-  controller completed its replay before any session (`"replay"`) (see
-  [PERSISTENCE.md](PERSISTENCE.md#setting-the-f-bit-after-a-planned-restart-opt-in)).
-
-With `selection_deferral_time` set, that last gap lasts until ironbgpd's deferred
-route selection releases (ADR-089). [`replay_timeout`](PERSISTENCE.md#holding-sessions-until-the-controller-has-replayed)
-(off by default) holds sessions until a controller has replayed its routes, which shortens the
-gap but preserves no forwarding state. For **BGP blackhole advertisement** (RFC 7999), expect upstream peers to stop
-discarding the attacked prefix from re-establishment until the blackhole is advertised again;
-routes originated over gRPC must also be re-added after a restart. See
-[PERSISTENCE.md](PERSISTENCE.md#graceful-restart-does-not-preserve-originated-routes) for what
-two implementations were seen to do, and a proposed design.
-
-Keeping the kernel routes across a restart, which would allow the F bit with
-`fib_install = true`, is not implemented (see `TODO.md`).
+On Linux, startup removes the kernel routes an earlier run left, before any session
+([Routes the daemon did not add](#routes-the-daemon-did-not-add)), and originated routes must be
+sent again ([PERSISTENCE.md](PERSISTENCE.md)). Whether the router keeps its copy meanwhile is the
+page above's subject.
 
 ### When a peer's session is lost
 
