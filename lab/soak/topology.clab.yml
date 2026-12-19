@@ -1,0 +1,98 @@
+# The origination soak (#286): one ironbgpd, one eBGP router, and two hosts
+# whose probes the router forwards or discards.
+#
+#   speaker (ironbgpd, AS 64496) eth1 198.51.100.2/24
+#      |   one eBGP session
+#   router (AS 64497) eth1 198.51.100.1/24
+#      eth2 192.0.2.129/25 -- eth1 192.0.2.130 source
+#      eth3 203.0.113.1/24 -- eth1 203.0.113.10, .11, .20, .21 sink
+#
+# Sidecars: `procmon` (the process's memory, CPU, threads and descriptors)
+# and `heartbeat` share the speaker's network namespace, `capture` the
+# router's. Every record goes to the run directory, IRONBGP_SOAK_RUN, which
+# the runner (`ironbgp-lab soak`) creates; the file is not for deploying by
+# hand. Documentation addresses and AS numbers only (RFC 5737, RFC 5398).
+
+name: ${IRONBGP_LAB_NAME}
+
+topology:
+  nodes:
+    speaker:
+      kind: linux
+      image: ${IRONBGP_LAB_SPEAKER_IMAGE}
+      entrypoint: sh /lab/entrypoint.sh
+      binds:
+        - speaker/entrypoint.sh:/lab/entrypoint.sh:ro
+        - ${IRONBGP_SOAK_RUN}/ironbgpd.toml:/lab/ironbgpd.toml:ro
+        - ${IRONBGP_SOAK_RUN}/state:/var/lib/ironbgpd
+        - ${IRONBGP_SOAK_RUN}/logs:/logs
+      env:
+        RUST_LOG: ${IRONBGP_LAB_RUST_LOG:=info}
+        IRONBGP_SOAK_STALL_LOG: ${IRONBGP_SOAK_STALL_LOG:=}
+
+    procmon:
+      kind: linux
+      image: ${IRONBGP_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}
+      network-mode: container:speaker
+      cmd: python3 /lab/procmon.py --port 9101 --bgp-port 179 --comm ironbgpd
+      binds:
+        - ../observe/hosts/procmon.py:/lab/procmon.py:ro
+        - /proc:/host/proc:ro
+
+    heartbeat:
+      kind: linux
+      image: ${IRONBGP_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}
+      network-mode: container:speaker
+      cmd: python3 /lab/heartbeat.py
+      binds:
+        - hosts/heartbeat.py:/lab/heartbeat.py:ro
+
+    router:
+      kind: linux
+      image: ${IRONBGP_LAB_ROUTER_IMAGE:=quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2}
+      binds:
+        - ../frr-block/router/daemons:/etc/frr/daemons:ro
+        - ../frr-block/router/vtysh.conf:/etc/frr/vtysh.conf:ro
+        - router/frr.conf:/etc/frr/frr.conf:ro
+        - ${IRONBGP_SOAK_RUN}/tables:/tables
+      sysctls:
+        net.ipv4.ip_forward: 1
+
+    capture:
+      kind: linux
+      image: ${IRONBGP_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}
+      network-mode: container:router
+      entrypoint: sh /lab/capture.sh
+      binds:
+        - hosts/capture.sh:/lab/capture.sh:ro
+        - ${IRONBGP_SOAK_RUN}/capture:/capture
+
+    source:
+      kind: linux
+      image: ${IRONBGP_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}
+      cmd: sleep infinity
+      binds:
+        - ../common/hosts/probe.py:/lab/probe.py:ro
+        - ${IRONBGP_SOAK_RUN}/probes:/log
+      exec:
+        - ip addr add 192.0.2.130/25 dev eth1
+        - ip route add 203.0.113.0/24 via 192.0.2.129
+
+    sink:
+      kind: linux
+      image: ${IRONBGP_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}
+      cmd: sleep infinity
+      binds:
+        - ../common/hosts/probe.py:/lab/probe.py:ro
+        - ${IRONBGP_SOAK_RUN}/probes:/log
+      exec:
+        - ip addr add 203.0.113.10/24 dev eth1
+        - ip addr add 203.0.113.11/24 dev eth1
+        - ip addr add 203.0.113.20/24 dev eth1
+        - ip addr add 203.0.113.21/24 dev eth1
+        - ip route add 192.0.2.128/25 via 203.0.113.1
+
+  links:
+    - endpoints: ["speaker:eth1", "router:eth1"]
+    - endpoints: ["source:eth1", "router:eth2"]
+    - endpoints: ["router:eth3", "sink:eth1"]

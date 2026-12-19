@@ -1,0 +1,37 @@
+# ironbgpd in the origination soak: origination only, with the settings
+# PILOT_RUNBOOK.md reviews for a controller-fed speaker. Lab values only:
+# RFC 5398 AS numbers, RFC 5737 and RFC 3849 addresses. The runner fills
+# in the originated-route limit and writes the result into the run directory.
+
+[daemon]
+local_as   = 64496
+bgp_id     = "198.51.100.2"
+local_ipv6 = "2001:db8:100::2"
+grpc_port  = 51200
+# Origination only: nothing is installed in the speaker's own kernel.
+fib_install = false
+# Graceful Restart: sessions wait for the controller's replay, a stop keeps
+# the routes, and a crash is claimed safe by configuration, with no store.
+graceful_restart_time        = 120
+replay_timeout               = 60
+shutdown_mode                = "retain"
+forwarding_state_after_crash = "replay"
+restart_marker               = "/var/lib/ironbgpd/restart-marker"
+planned_restart_record       = "/var/lib/ironbgpd/planned-restart"
+max_originated_routes_v4     = @MAX_ROUTES_V4@
+max_originated_routes_v6     = 1000000
+health_port     = 9180
+health_address  = "0.0.0.0"
+metrics_port    = 9179
+metrics_address = "0.0.0.0"
+# Plaintext on the containerlab management network, which only the host can
+# reach: lab only.
+management = { address = "0.0.0.0", allow_insecure = true }
+
+[[peers]]
+address        = "198.51.100.1"
+remote_as      = 64497
+import_default = "reject"
+export_default = "accept"
+connect_retry_time    = 5
+automatic_retry_limit = 0
