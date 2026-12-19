@@ -129,12 +129,15 @@ clab() { setsid -w containerlab "$@" -t "$topology" >"$log" 2>&1; }
 
 destroy() {
     trap '' INT TERM
-    clab destroy --cleanup || cat "$log" >&2
-    local left
+    local left failed=""
+    clab destroy --cleanup || failed=1
+    [ -z "$failed" ] || cat "$log" >&2
     left=$(containers --format '{{.Names}}')
     [ -z "$left" ] || fail "these containers could not be removed:
 $left
 To remove them by force: docker rm -f" $left
+    [ -z "$failed" ] || fail "the containers are gone, but containerlab reported the error above, so something else
+may be left: the Docker network clab, or entries in /etc/hosts. Its log: $log"
     rm -rf "${state:?}"/{deployed,"clab-$IRONBGP_LAB_NAME"}
     trap interrupted INT TERM
 }
@@ -289,6 +292,8 @@ leftovers() {
     names=$(containers --format '{{.Names}} ({{.State}})' 2>/dev/null) || true
     if [ -n "$names" ]; then
         printf '\nStill here, so that you can look around:\n%s\nTo remove it: %s\n' "$names" "$remove" >&2
+    elif [ -e "$log" ]; then
+        printf '\nNo containers are left. containerlab'"'"'s log: %s\nTo remove what else may remain: %s\n' "$log" "$remove" >&2
     else
         rm -rf "$state"
         printf '\nNothing is left to remove.\n' >&2
