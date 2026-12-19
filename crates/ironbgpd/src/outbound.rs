@@ -4838,10 +4838,9 @@ mod propagate_tests {
     // every peer, internal or external.
     // NO_EXPORT / NO_EXPORT_SUBCONFED: "MUST NOT be advertised outside a BGP
     // confederation boundary" / "MUST NOT be advertised to external BGP
-    // peers" — this project has no confederation-member `PeerType` (see
-    // TODO.md item 22's RFC 5065 gap), so a stand-alone AS's confederation
-    // boundary collapses to its own AS boundary: both block eBGP only,
-    // leaving iBGP unaffected.
+    // peers" — a stand-alone AS's confederation boundary is its own AS
+    // boundary, so here both block eBGP only, leaving iBGP unaffected.
+    // Confederation members: `ironbgp_rib::outbound::is_export_suppressed`.
 
     fn route_v4_with_community(
         n: Nlri<Ipv4Addr>,

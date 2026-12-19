@@ -520,7 +520,7 @@ The full re-propagation loop runs inside `on_terminated`, which holds the daemon
 event loop for the duration. For a peer with a large route table this is a
 multi-millisecond stall during which no other BGP events (including KEEPALIVE
 processing for other sessions) are handled. This is a known architectural constraint
-documented in TODO.md.
+(#666).
 
 ---
 

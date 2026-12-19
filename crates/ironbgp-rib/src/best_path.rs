@@ -35,7 +35,7 @@ use crate::{
 /// | 6 | `MED` (same neighboring AS only; an empty path, one beginning with an `AS_SET` or a confederation-only one is from the local AS) | lower (missing → `0`) | RFC 4271 §9.1.2.2 (c); RFC 5065 §5.3 |
 /// | 3/7 | Source type | `Local` > `External` > `Internal` = `ConfedMember` | eBGP over iBGP: RFC 4271 §9.1.2.2 (d); confederation members as iBGP: RFC 5065 §5.3; locally originated first: local policy, not an RFC step |
 /// | 8 | IGP cost to `NEXT_HOP` (only with an oracle) | lower | RFC 4271 §9.1.2.2 (e) |
-/// | 9 | Route age (eBGP only; skipped for the whole set when two routes still under consideration come from peers with the same BGP Identifier) | older | **None.** RFC 4271 has no age step between (e) and (f). RFC 5004 §3 is the nearest standard and differs: it keeps the *current* best of two external paths, and not for confederation peers or peers with the same BGP Identifier. See `TODO.md` and issue #73. |
+/// | 9 | Route age (eBGP only; skipped for the whole set when two routes still under consideration come from peers with the same BGP Identifier) | older | **None.** RFC 4271 has no age step between (e) and (f). RFC 5004 §3 is the nearest standard and differs: it keeps the *current* best of two external paths, and not for confederation peers or peers with the same BGP Identifier. See issue #73. |
 /// | 10 | BGP Identifier; `ORIGINATOR_ID` replaces it on reflected routes; unknown ranks last | lower | RFC 4271 §9.1.2.2 (f); RFC 4456 §9 |
 /// | 10a | `CLUSTER_LIST` length (absent → 0) | shorter | RFC 4456 §9, "between Steps f) and g)" |
 /// | 11 | Peer IP address, final tie-breaker | lower | RFC 4271 §9.1.2.2 (g) |
@@ -569,7 +569,7 @@ fn prefer_metrics<A: IpAddress>(
     // Step 9: Oldest eBGP route. Not an RFC 4271 step: §9.1.2.2 goes from
     // (e) straight to (f), and RFC 5004 §3, the nearest standard, keeps the
     // current best path rather than the oldest. See the table on
-    // `select_best` and `TODO.md`.
+    // `select_best` and issue #73.
     // Only applies when both routes are eBGP — iBGP and local routes were
     // resolved at step 3/7 — and not when the caller found two routes from
     // peers with the same BGP Identifier (`use_age`, RFC 5004 §3).

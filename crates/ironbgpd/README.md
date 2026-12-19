@@ -343,7 +343,8 @@ that failed counts as not applied for readiness.
 **No kernel route is changed unless the change is on record first.** Each change is written
 and synced to `fib_journal` before the kernel is asked, one sync for a batch of changes. The
 record only has to outlive the process (the routes do not survive a reboot), so a tmpfs such
-as a directory under `/run` is enough and makes the sync free.
+as a directory under `/run` is enough and makes the sync free. On a disk, a change to a single
+route costs one sync: about 0.5 ms, measured on a Docker volume.
 
 **At startup**, with routes to be installed (Linux, `fib_install = true`, the default), the
 daemon exits with status 1 before dialling any peer if the journal cannot be read and
@@ -861,8 +862,8 @@ Metric series are labeled by peer IP and are **zeroed, not removed**, when a pee
 deconfigured via the `RemovePeer` gRPC call. For a static peer set — the common case for
 transit or blackhole upstreams — this has no practical effect. If you add and remove peers
 frequently at runtime via the dynamic-peer API, the Prometheus registry will accumulate one
-stale zeroed series per removed peer for the lifetime of the process. This is tracked as a
-follow-up in `TODO.md`; it is not expected to matter for typical deployments.
+stale zeroed series per removed peer for the lifetime of the process. This is tracked in
+#243; it is not expected to matter for typical deployments.
 
 ---
 

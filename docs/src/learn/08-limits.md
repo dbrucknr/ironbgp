@@ -191,7 +191,7 @@ Stated plainly, from [the flow model](../how/flow-model.md#lanes-what-is-separat
   events and UPDATEs, so a flood from one peer can delay another's events.
   Its depth is not exported as a metric yet.
 - Tearing down a peer that sent N routes withdraws them in one lock hold,
-  proportional to N ([#107](https://github.com/dbrucknr/ironbgp/issues/107)).
+  proportional to N ([#666](https://github.com/dbrucknr/ironbgp/issues/666)).
 - Batches are applied in bounded holds but are not atomic: a watcher or a
   peer can see the first part of a batch before the rest (ADR-064).
 

@@ -321,7 +321,7 @@ fn toml_blocks(text: &str, rust: bool) -> Vec<(usize, String)> {
 /// `config.toml`, the e2e and soak fixtures, and every TOML example in the
 /// documentation and in `config.rs`'s own doc comments. Only files that
 /// describe the current format are read: `CHANGELOG.md` records what was,
-/// `TODO.md` what may be, and the sidecar's documents (`PERSISTENCE.md`,
+/// and the sidecar's documents (`PERSISTENCE.md`,
 /// `persistence/format.rs`) describe another file.
 #[test]
 fn every_example_configuration_in_the_repository_loads() {
