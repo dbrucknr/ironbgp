@@ -367,7 +367,7 @@ it, and would reject it again through `ImportPipeline::classify_gated`.
 ### Exercise 3.4 (lab): why the speaker learns nothing
 
 Needs the [containerlab tutorial](../tutorials/containerlab/index.md) lab
-deployed, with `IRONBGP_ADDRESS` set as in its step 3.
+deployed, with the `ironbgp` function from its section 3.
 
 **Predict.** In `ironbgp peer list`, the `RCV` column counts routes in the
 peer's Adj-RIB-In (before policy) and `ACC` counts this peer's routes that are

@@ -423,6 +423,26 @@ jobs:
       - name: Run e2e tests
         run: cargo nextest run -p ironbgp-e2e --test-threads 4
 
+      - name: Install containerlab
+        run: |
+          curl -fsSLo /tmp/containerlab.deb https://github.com/srl-labs/containerlab/releases/download/v0.83.0/containerlab_0.83.0_linux_amd64.deb
+          echo "679bce04e29f9f96784b6415d04675bb57ab52ffac3a63277f6157ee3635b998  /tmp/containerlab.deb" | sha256sum -c
+          sudo dpkg -i /tmp/containerlab.deb
+
+      # `just demo` on the image built above. Then again with a router that
+      # refuses the route, which the demo must report.
+      - name: Run the demo
+        run: |
+          demo() { sg clab_admins -c "./scripts/demo.sh $*"; }
+          demo --image ironbgp-e2e:latest
+          demo down
+          if IRONBGP_LAB_ROUTER_CONF=router/controls/deny-import.conf demo --image ironbgp-e2e:latest 2>&1 | tee /tmp/refused.log; then
+            echo "the demo passed although the router refused the route"; exit 1
+          fi
+          grep "FAILED: the route did not reach the router's table" /tmp/refused.log
+          demo down
+          test -z "$(docker ps -aq --filter label=containerlab)"
+
   # ── Fuzz ────────────────────────────────────────────────────────────────────
   fuzz:
     name: Fuzz (smoke)

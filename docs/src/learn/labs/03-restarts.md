@@ -118,9 +118,9 @@ that (`DEFAULT_DEADLINE_SECS` in `policy.rs`).
 
 ## Steps
 
-Run from `lab/frr-block`, with `IRONBGP_LAB_SPEAKER_IMAGE`, `CLAB_LABDIR_BASE` and
-`IRONBGP_ADDRESS` exported as in Lab 1. Destroy any lab still deployed
-from Lab 2 first.
+Remove any lab still deployed from Lab 2 first (`just demo-down`). Run from
+`lab/frr-block`, with `export CLAB_LABDIR_BASE=/tmp` and the `ironbgp`
+function from Lab 1.
 
 ### Step 0: three configuration files
 

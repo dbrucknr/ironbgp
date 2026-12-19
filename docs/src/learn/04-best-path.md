@@ -322,7 +322,7 @@ requires C every time.
 ### Exercise 4.4 (lab): one candidate, and who it is
 
 Needs the [containerlab tutorial](../tutorials/containerlab/index.md) lab
-deployed, with `IRONBGP_ADDRESS` set as in its step 3.
+deployed, with the `ironbgp` function from its section 3.
 
 **Predict.** After
 `ironbgp route originate 203.0.113.10/32 --next-hop 198.51.100.2 --community 64496:666`,
