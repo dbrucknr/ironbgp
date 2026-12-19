@@ -92,7 +92,9 @@ impl Net {
         }
     }
 
-    fn masked(&self) -> IpAddr {
+    /// The address with its host bits clear.
+    #[must_use]
+    pub fn masked(&self) -> IpAddr {
         let width = if self.addr.is_ipv4() { 32 } else { 128 };
         let host = width - u32::from(self.len);
         let mask: u128 = if host >= 128 {
