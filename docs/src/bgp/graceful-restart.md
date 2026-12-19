@@ -22,8 +22,8 @@ For ironbgpd the routes in question are mostly the ones it
 them while ironbgpd is away; it does not make ironbgpd remember them.** A
 restarted ironbgpd starts with an empty table and the controller sends the
 routes again. What Graceful Restart decides is whether the router keeps its
-copy in the meantime, and until when. The settings that govern that are at
-the end of [How ironbgpd uses it](#how-ironbgpd-uses-it); the daemon's side of
+copy in the meantime, and until when. To set it up, go to
+[Set up Graceful Restart](../deploy/graceful-restart.md); the daemon's side of
 a restart, step by step, is [Restart and persistence](../how/restart.md).
 
 ## How it works
@@ -217,19 +217,10 @@ restarts (`crates/ironbgpd/src/daemon/gr.rs` and `gr_rules.rs`):
 
 ### The settings
 
-| Setting | Section | Default | Effect |
-|---|---|---|---|
-| `graceful_restart_time` | `[daemon]` | 0 | the Restart Time we advertise; 0 lists no family |
-| `restarting` | `[daemon]` | false | force the R bit on every start, a first start included; only where the restart marker cannot be kept |
-| `restart_marker` | `[daemon]` | none; required when `graceful_restart_time > 0` | the marker that tells a restart from a first start, for the R bit; must be on persistent storage |
-| `selection_deferral_time` | `[daemon]` | 0 | how long to wait for peers' End-of-RIB before selecting, installing and advertising |
-| `shutdown_mode` | `[daemon]` | `withdraw` | what a stop sends, above |
-| `replay_timeout` | `[daemon]` | 0 | hold sessions until `CompleteReplay` or this many seconds; End-of-RIB waits for `CompleteReplay` |
-| `forwarding_state_after_restart` | `[daemon]` | false | F = 1 on the first OPEN after a planned stop |
-| `forwarding_state_after_crash` | `[daemon]` | false | `"store"` (or `true`): F = 1 on the first OPEN when the originated-route store was read intact; `"replay"`: F = 1 when `CompleteReplay` came before any session |
-| `stale_route_time` | `[[peers]]` | 180 | our stale timer for that peer's routes |
-
-[Configuration](../deploy/configuration.md) has the rest of each setting.
+What to set, on ironbgpd and on the router:
+[Set up Graceful Restart](../deploy/graceful-restart.md). Every key and its
+default:
+[crates/ironbgpd/README.md](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#daemon-fields).
 
 ## The precise rules
 

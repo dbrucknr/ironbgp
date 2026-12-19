@@ -271,5 +271,6 @@ The full sequence, the
 NOTIFICATION each kind of peer gets, and what a stop does not cover (SIGKILL,
 a crash, a lost task):
 [Stopping ironbgpd](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#stopping-ironbgpd).
+To have the router keep our routes: [Set up Graceful Restart](graceful-restart.md).
 Planned restarts and upgrades:
 [PILOT_RUNBOOK.md, Planned restart and upgrade](https://github.com/dbrucknr/ironbgp/blob/main/PILOT_RUNBOOK.md#5-planned-restart-and-upgrade).

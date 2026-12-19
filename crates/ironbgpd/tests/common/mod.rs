@@ -816,7 +816,18 @@ impl Daemon {
 }
 
 impl Drop for Daemon {
+    /// Kills the daemon, unless it has said that it is ending by itself: then
+    /// it is left to finish. Under `cargo llvm-cov` a process writes its
+    /// coverage profile last, its management API still answering, and one cut
+    /// off there makes `llvm-profdata` refuse the whole report.
     fn drop(&mut self) {
+        let log = self.log_text();
+        if log.contains("startup failed") || log.contains("ironbgpd exiting") {
+            let deadline = Instant::now() + TIMEOUT;
+            while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
