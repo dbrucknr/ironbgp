@@ -9,6 +9,10 @@ on:
   # PR branch before merging: `gh workflow run ci.yml --ref <branch>`.
   workflow_dispatch:
 
+# Only main saves caches (`save-if`, `cache-to`); every run restores them. A pull
+# request can read main's caches but no other pull request's, and its own copy is
+# about 3 GB of the 10 GB the repository has, past which GitHub evicts main's.
+
 # A new push to a PR cancels that PR's in-flight run. Runs on main (push or
 # workflow_dispatch) are never cancelled, so every merge gets a full run.
 concurrency:
@@ -32,6 +36,8 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install protoc and mold
         run: .github/scripts/apt-install.sh protobuf-compiler mold
       - uses: taiki-e/install-action@cargo-nextest
@@ -78,6 +84,8 @@ jobs:
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install protoc and mold
         run: .github/scripts/apt-install.sh protobuf-compiler mold
       # ironbgp-e2e is excluded here (matching the test/msrv jobs) since it
@@ -108,6 +116,7 @@ jobs:
           targets: aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           key: macos-check
       - name: Install protoc
         run: .github/scripts/apt-install.sh protobuf-compiler
@@ -151,6 +160,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.99.0
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           key: semver
       - name: Install protoc
         run: .github/scripts/apt-install.sh protobuf-compiler
@@ -190,6 +200,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.88
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           key: msrv
       - name: Install protoc and mold
         run: .github/scripts/apt-install.sh protobuf-compiler mold
@@ -210,6 +221,8 @@ jobs:
       # change. Bump deliberately, fixing any new findings in the same PR.
       - uses: dtolnay/rust-toolchain@1.99.0
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install protoc
         run: .github/scripts/apt-install.sh protobuf-compiler
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
@@ -230,6 +243,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.99.0
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           key: book
       - run: cargo install mdbook --version 0.5.4 --locked
       - run: cargo install mdbook-linkcheck2 --version 0.13.0 --locked
@@ -270,6 +284,7 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           key: e2e
 
       - name: Install protoc
@@ -291,7 +306,7 @@ jobs:
             TARGETARCH=amd64
             GOBGP_VERSION=4.12.0
           cache-from: type=gha,scope=gobgpd
-          cache-to: type=gha,mode=max,scope=gobgpd
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=gobgpd' || '' }}
 
       # ironbgpd and the three mock-* images below all share one builder
       # stage in Dockerfile.ironbgpd (compiles all four binaries in a
@@ -307,7 +322,7 @@ jobs:
           load: true
           tags: ironbgp-e2e:latest
           cache-from: type=gha,scope=e2e-rust
-          cache-to: type=gha,mode=max,scope=e2e-rust
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=e2e-rust' || '' }}
 
       - name: Build BIRD image
         uses: docker/build-push-action@v7
@@ -317,7 +332,7 @@ jobs:
           load: true
           tags: ironbgp-bird-test:latest
           cache-from: type=gha,scope=bird
-          cache-to: type=gha,mode=max,scope=bird
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=bird' || '' }}
 
       - name: Build FRR image
         uses: docker/build-push-action@v7
@@ -327,7 +342,7 @@ jobs:
           load: true
           tags: ironbgp-frr-test:latest
           cache-from: type=gha,scope=frr
-          cache-to: type=gha,mode=max,scope=frr
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=frr' || '' }}
 
       - name: Build mock RTR image
         uses: docker/build-push-action@v7
@@ -338,7 +353,7 @@ jobs:
           load: true
           tags: ironbgp-mock-rtr-test:latest
           cache-from: type=gha,scope=e2e-rust
-          cache-to: type=gha,mode=max,scope=e2e-rust
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=e2e-rust' || '' }}
 
       - name: Build mock BGP peer image
         uses: docker/build-push-action@v7
@@ -349,7 +364,7 @@ jobs:
           load: true
           tags: ironbgp-mock-bgp-peer-test:latest
           cache-from: type=gha,scope=e2e-rust
-          cache-to: type=gha,mode=max,scope=e2e-rust
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=e2e-rust' || '' }}
 
       - name: Build mock BGP dialer image
         uses: docker/build-push-action@v7
@@ -360,7 +375,7 @@ jobs:
           load: true
           tags: ironbgp-mock-bgp-dialer-test:latest
           cache-from: type=gha,scope=e2e-rust
-          cache-to: type=gha,mode=max,scope=e2e-rust
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=e2e-rust' || '' }}
 
       - name: Build mock BGP fault peer image
         uses: docker/build-push-action@v7
@@ -371,7 +386,7 @@ jobs:
           load: true
           tags: ironbgp-mock-bgp-fault-peer-test:latest
           cache-from: type=gha,scope=e2e-rust
-          cache-to: type=gha,mode=max,scope=e2e-rust
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=e2e-rust' || '' }}
 
       - name: Build mock BGP collision peer image
         uses: docker/build-push-action@v7
@@ -382,7 +397,7 @@ jobs:
           load: true
           tags: ironbgp-mock-bgp-collision-peer-test:latest
           cache-from: type=gha,scope=e2e-rust
-          cache-to: type=gha,mode=max,scope=e2e-rust
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=e2e-rust' || '' }}
 
       - name: Build mock BGP GR peer image
         uses: docker/build-push-action@v7
@@ -393,7 +408,7 @@ jobs:
           load: true
           tags: ironbgp-mock-bgp-gr-peer-test:latest
           cache-from: type=gha,scope=e2e-rust
-          cache-to: type=gha,mode=max,scope=e2e-rust
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=e2e-rust' || '' }}
 
       - name: Build mock BGP attr peer image
         uses: docker/build-push-action@v7
@@ -404,7 +419,7 @@ jobs:
           load: true
           tags: ironbgp-mock-bgp-attr-peer-test:latest
           cache-from: type=gha,scope=e2e-rust
-          cache-to: type=gha,mode=max,scope=e2e-rust
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=e2e-rust' || '' }}
 
       - name: Build mock BGP AS4_PATH peer image
         uses: docker/build-push-action@v7
@@ -415,7 +430,7 @@ jobs:
           load: true
           tags: ironbgp-mock-bgp-as4path-peer-test:latest
           cache-from: type=gha,scope=e2e-rust
-          cache-to: type=gha,mode=max,scope=e2e-rust
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=e2e-rust' || '' }}
 
       - name: Lint ironbgp-e2e
         run: cargo clippy -p ironbgp-e2e --all-targets -- -D warnings
@@ -458,6 +473,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           key: fuzz
 
       - name: Install just

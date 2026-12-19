@@ -195,33 +195,23 @@ and a restart in the middle of a pass.
 
 ## Graceful Restart does not preserve originated routes
 
-**Do not rely on Graceful Restart to carry originated routes across a daemon restart.** With
-`graceful_restart_time > 0` a peer holds them as stale while the daemon is down, for at most that
-long, and what happens when the session returns depends on the peer:
+A new process starts with none of the routes the old one originated, whatever Graceful Restart
+does; the controller sends them again. What Graceful Restart can do is have the *router* keep its
+copy meanwhile. By default it does not: how to set it up is in
+[Set up Graceful Restart](../../docs/src/deploy/graceful-restart.md), and why, step by step, in
+[Restart and persistence](../../docs/src/how/restart.md).
 
-1. The new process's first OPEN to each peer has the Forwarding State (F) bit **clear**, because
-   startup removes the kernel routes of the previous run, and a stop on SIGTERM removed them
-   already unless `shutdown_mode = "retain"`. The exception is opt-in:
-   [`forwarding_state_after_restart`](#setting-the-f-bit-after-a-planned-restart-opt-in), after a
-   planned restart, and [`forwarding_state_after_crash`](#setting-the-f-bit-after-a-crash-opt-in),
-   after any restart with an intact originated-route store (`"store"`) or whose controller
-   completed its replay before any session (`"replay"`).
-2. [RFC 4724 §4.2](https://www.rfc-editor.org/rfc/rfc4724#section-4.2) then has the peer
-   "immediately remove all the stale routes" as soon as the session is re-established. RFC 8538 §4
-   relies on the same rule: with the bit clear "the relevant routes will be flushed".
-3. ironbgpd sends its initial update, which holds no originated routes yet, and End-of-RIB
-   (required even when there is nothing to send).
-4. The controller replays, and the peers learn the routes again.
-
-Observed:
+With the Forwarding State bit clear (the default), a peer following RFC 4724 §4.2 removes what it
+kept as the session returns. Observed:
 
 | Peer | Session re-established, End-of-RIB held back | How |
 |---|---|---|
 | BIRD 2.0.12 | routes removed **at once** | by hand, one run, `selection_deferral_time = 15` |
 | GoBGP 4.5.0 | routes **kept** until End-of-RIB; it does not read the F bit | `gobgp_keeps_retained_routes_until_end_of_rib` |
 
-FRR and hardware routers were not observed. In both runs the peer retained the routes while the
-daemon was down.
+In both runs the peer retained the routes while the daemon was down. FRR and an IOS-XR virtual
+router were observed later, in [`lab/frr-judge`](../../lab/frr-judge/README.md) and
+[`lab/xrd-restart`](../../lab/xrd-restart/README.md); no hardware router has been.
 
 So **holding End-of-RIB back does not preserve routes** with a peer that follows RFC 4724, though
 it happens to with GoBGP 4.5.0. `selection_deferral_time` is not a way to wait for a controller: it
@@ -308,35 +298,13 @@ Details:
 
 ### What it does for a Graceful Restart peer
 
-It **preserves no forwarding state and claims none**: the Graceful Restart capability is the same
-as without it, with the F bit clear on the first OPEN, unless
-[`forwarding_state_after_restart`](#setting-the-f-bit-after-a-planned-restart-opt-in) is on and
-the restart was planned. What changes is the order of events at a
-peer that retained the routes:
+It **preserves no forwarding state and claims none** by itself: the F bit stays clear on the first
+OPEN unless one of the two settings below is on. It changes the order of events: there is no session
+until the replay is in, so the peer keeps what it retained, and the first update then carries the
+whole replay. With F clear there is still a removal, as short as that update takes.
 
-1. While the daemon is down **and while it holds**, there is no session, so the peer keeps what it
-   retained.
-2. The session returns. A peer following RFC 4724 §4.2 removes the stale routes, and the first
-   update, which follows at once, brings back what was replayed. **There is still a removal**; it
-   is as short as the first update takes, not as long as the replay. If the timeout started the
-   session, what was not yet replayed stays missing until the controller sends it.
-3. With F set (a planned restart with the setting below), the peer instead keeps the stale routes
-   until our End-of-RIB, which waits for `CompleteReplay` even after a timeout, so a slow replay
-   lifts no block the controller then replays.
-
-**The Restart Time still runs while the daemon holds.** RFC 4724 §4.2: "If the session does not get
-re-established within the "Restart Time" that the peer advertised previously, the Receiving Speaker
-MUST delete all the stale routes from the peer that it is retaining." That value is the
-`graceful_restart_time` of the process that stopped. So the routes are retained only if
-
-> time down + time held + time to establish < `graceful_restart_time`
-
-where time held is at most `replay_timeout`. Choose `replay_timeout` well below
-`graceful_restart_time` less the longest downtime you expect. ironbgpd warns at startup if
-`replay_timeout` is not even less than `graceful_restart_time`; it cannot know the downtime.
-`graceful_restart_time` is at most 4095. A peer may bound retention further with its own timers.
-With `graceful_restart_time = 0` nothing is retained, and holding only avoids advertising a
-partial set.
+**The Restart Time still runs while the daemon holds**, so the hold must fit the
+[time budget](../../docs/src/deploy/graceful-restart.md#the-time-budget).
 
 ### What it costs
 
@@ -378,7 +346,7 @@ gone) and a hold outlasting the Restart Time (routes gone while still held).
 [`tests/replay_gate.rs`](tests/replay_gate.rs) checks what a peer is sent, including a replay paced
 to outlast the timeout and no End-of-RIB without `CompleteReplay`;
 [`tests/forwarding_state_after_restart.rs`](tests/forwarding_state_after_restart.rs) checks it
-with F set after a planned restart. FRR and hardware routers were not observed. GoBGP 4.12.0
+with F set after a planned restart. GoBGP 4.12.0
 (the version the e2e image pins) removes retained routes at the OPEN when F is clear, as RFC 4724
 §4.2 says, unlike the 4.5.0 recorded above.
 
@@ -387,31 +355,13 @@ with F set after a planned restart. FRR and hardware routers were not observed. 
 Off by default. ADR-027 in [`DECISIONS.md`](../../DECISIONS.md) has the RFC reasoning, its
 weaknesses, and the open questions.
 
-```toml
-[daemon]
-fib_install                    = false
-graceful_restart_time          = 300
-restart_marker                 = "/var/lib/ironbgpd/restart-marker"
-replay_timeout                 = 60
-shutdown_mode                  = "retain"
-forwarding_state_after_restart = true
-```
-
-With it, the first OPEN to each peer after a **planned restart** sets the Forwarding State bit for
-IPv4 and IPv6 unicast. A router following RFC 4724 §4.2 then keeps the blocks it retained until
-our End-of-RIB, instead of removing them as the session returns, and the replay hold makes
-End-of-RIB follow the replayed set:
-
-1. SIGTERM with `shutdown_mode = "retain"`: the router keeps our blocks stale (with "N" exchanged,
-   through the Cease; without, because no NOTIFICATION is sent). The stop writes the record:
-   `[daemon] planned_restart_record`, by default `<config file>.planned-restart`.
-2. The next start removes that file before any session exists, and holds the sessions.
-3. The controller replays and calls `CompleteReplay`. The session's first OPEN has F set; the
-   router keeps the stale blocks, replaces each as its UPDATE arrives, and at End-of-RIB removes
-   those still stale: the blocks the controller did not replay. If the replay outlasts
-   `replay_timeout`, the session starts at the timeout with what was replayed, and End-of-RIB
-   still waits for `CompleteReplay` (ADR-062): the router keeps the rest stale meanwhile, up to
-   its stale timer.
+`forwarding_state_after_restart = true` needs the same settings as
+[`"replay"`](../../docs/src/deploy/graceful-restart.md#the-ironbgpd-configuration), which covers planned
+restarts and crashes alike and needs no file. With it, the first OPEN to each peer after a
+**planned restart** sets the Forwarding State bit for IPv4 and IPv6 unicast, on the evidence of a
+record (`[daemon] planned_restart_record`, by default `<config file>.planned-restart`) that the
+stop writes and the next start removes before any session exists. What the router then does:
+[Planned restart](../../docs/src/how/restart.md#planned-restart-with-forwarding_state_after_restart).
 
 **What counts as planned.** Only a stop on SIGTERM or SIGINT that ran its shutdown with
 `retain` and the setting on. After a crash, a kill, a second signal, a `withdraw` stop or a stop
@@ -514,28 +464,9 @@ below the advertised Restart Time, `fib_install = false` and `shutdown_mode = "r
 
 #### `"replay"`: by configuration
 
-```toml
-[daemon]
-fib_install                  = false
-graceful_restart_time        = 300
-restart_marker               = "/var/lib/ironbgpd/restart-marker"
-replay_timeout               = 60
-shutdown_mode                = "retain"
-forwarding_state_after_crash = "replay"
-```
-
-RFC 4724 §4.1 lets configuration allow the bit ("Unless allowed via configuration"). With this
-mode the first OPEN to each peer sets F for IPv4 and IPv6 unicast after any restart, a crash
-included, provided the controller's `CompleteReplay` released the replay hold before any
-session started. Nothing is written to disk.
-
-What makes the claim safe is what a Graceful Restart peer relies on when it sees F = 1 (ADR-073's
-amendment):
-
-- **The complete set before End-of-RIB.** The sessions start only after `CompleteReplay`, so each
-  session's initial update is the whole replay, and its End-of-RIB follows it (ADR-062). The
-  peer's End-of-RIB sweep (RFC 4724 §4.2) removes exactly what the controller did not replay.
-- **The peer's stale timer,** which RFC 8538 §4.1 makes mandatory, if End-of-RIB never comes.
+How to set it: [Set up Graceful Restart](../../docs/src/deploy/graceful-restart.md#the-ironbgpd-configuration).
+Why the claim is safe, and what the router does:
+[Restart and persistence](../../docs/src/how/restart.md#crash-with-forwarding_state_after_crash--replay).
 
 | How the replay hold ended | F of every first OPEN | End-of-RIB |
 |---|---|---|
@@ -549,17 +480,6 @@ disable its stale timer, so this mode is safe only where the receiving router's 
 enabled and finite: verify it, and record the value, for each deployment.
 
 #### `"store"` (or `true`): on the evidence of a durable store
-
-```toml
-[daemon]
-fib_install                 = false
-graceful_restart_time       = 300
-restart_marker              = "/var/lib/ironbgpd/restart-marker"
-replay_timeout              = 60
-shutdown_mode               = "retain"
-forwarding_state_after_crash = "store"
-# originated_route_store    = "/var/lib/ironbgpd/originated"   # default: <config>.originated
-```
 
 ADR-073's amendment retires this mode once `"replay"` has been shown in the restart lab (#569).
 With it, every origination and withdrawal the API accepts is appended to the
@@ -582,10 +502,7 @@ peer that never comes up keeps it unconfirmed for the life of the process.
 
 What it does **not** do: the stored routes are not originated again and are not sent to any
 peer. The controller replays as always (the table is empty to it, `daemon_instance_id` changes,
-responses still say `EPHEMERAL`), and End-of-RIB waits for `CompleteReplay` (ADR-062). At a
-Graceful Restart router that kept our routes, the replay replaces them and End-of-RIB removes
-what the replay left out: a block withdrawn while the daemon was down lasts until then, or until
-the router's stale timer if `CompleteReplay` never comes.
+responses still say `EPHEMERAL`), and End-of-RIB waits for `CompleteReplay` (ADR-062).
 
 | At start | F | Log, `/readyz` |
 |---|---|---|
