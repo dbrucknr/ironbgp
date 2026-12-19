@@ -130,6 +130,33 @@ enum Command {
         #[arg(long)]
         work: PathBuf,
     },
+    /// The origination soak (#286, `lab/soak/README.md`): hours of loads,
+    /// steady changes, bursts and quiet against one router, then a report of
+    /// ten verdicts by limits written before the run.
+    Soak {
+        #[command(flatten)]
+        soak: ironbgp_lab::soak::run::Args,
+    },
+    /// The soak's negative controls: a run that must pass, then one run per
+    /// fault, each of which must fail the verdict that watches for it. Give
+    /// it a small workload: each run takes the whole --duration.
+    SoakControls {
+        #[command(flatten)]
+        soak: ironbgp_lab::soak::run::Args,
+        /// Only these faults; default all.
+        #[arg(long, value_enum, value_delimiter = ',')]
+        fault: Vec<ironbgp_lab::soak::fault::Fault>,
+        /// Leaves out the run that must pass: when it has passed already, with
+        /// the same build and parameters, and the faults are run in groups.
+        #[arg(long)]
+        no_baseline: bool,
+    },
+    /// Judges a soak's run directory again, offline, with this build, and
+    /// prints the report. The directory is left as it is.
+    SoakJudge {
+        #[arg(long)]
+        dir: PathBuf,
+    },
 }
 
 #[derive(Args, Clone)]
@@ -666,6 +693,42 @@ struct Common {
     hold: f64,
 }
 
+/// 0 for a pass, 1 for a failure or an error, which is printed.
+fn status(r: Result<bool, String>) -> ExitCode {
+    match r {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(e) => {
+            eprintln!("ironbgp-lab: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn soak_one(a: &ironbgp_lab::soak::run::Args) -> Result<bool, String> {
+    let (j, dir) = ironbgp_lab::soak::run::soak(a, &repo_root()?, None).await?;
+    ironbgp_lab::soak::run::summary(&j, &dir);
+    Ok(j.passed)
+}
+
+async fn soak_controls(
+    a: &ironbgp_lab::soak::run::Args,
+    faults: &[ironbgp_lab::soak::fault::Fault],
+    baseline: bool,
+) -> Result<bool, String> {
+    let all = ironbgp_lab::soak::fault::Fault::value_variants();
+    let faults = if faults.is_empty() { all } else { faults };
+    ironbgp_lab::soak::run::controls(a, &repo_root()?, faults, baseline).await
+}
+
+fn soak_judge(dir: &Path) -> Result<bool, String> {
+    use ironbgp_lab::soak::{judge, records};
+    let j = judge::judge(dir)?;
+    let plan = records::read_one(dir, records::PLAN)?;
+    print!("{}", judge::render(&plan, &j));
+    Ok(j.passed)
+}
+
 fn repo_root() -> Result<PathBuf, String> {
     let o = std::process::Command::new("git")
         .args(["rev-parse", "--show-toplevel"])
@@ -883,6 +946,13 @@ async fn drive<R: Receiver + Sync>(run: &mut Run, router: &R) -> ironbgp_lab::ve
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
+        Command::Soak { soak } => status(soak_one(&soak).await),
+        Command::SoakControls {
+            soak,
+            fault,
+            no_baseline,
+        } => status(soak_controls(&soak, &fault, !no_baseline).await),
+        Command::SoakJudge { dir } => status(soak_judge(&dir)),
         Command::Run {
             common,
             control,

@@ -31,6 +31,10 @@ and its RIB and CEF, [`xrd-judge/`](xrd-judge/README.md)
 forwarding table and pings through it,
 [`vjunos-judge/`](vjunos-judge/README.md) (`--router vjunos`).
 
+For hours of loads, steady changes, bursts and quiet against one router,
+judged for lost routes, leaked traffic, latency, memory growth and log lines
+(#286), use [`soak/`](soak/README.md).
+
 For what XRd does with ironbgpd's routes when ironbgpd stops (SIGTERM,
 SIGKILL, a planned restart with the Forwarding State bit, a controller slower
 than the replay timeout) or the router resets the session (#283), use

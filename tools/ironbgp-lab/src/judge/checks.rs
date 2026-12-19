@@ -397,7 +397,8 @@ fn attrs_check<'a>(
     )
 }
 
-fn percentile(sorted: &[f64], q: f64) -> Option<f64> {
+/// `q` of `sorted` by nearest rank; none of none.
+pub(crate) fn percentile(sorted: &[f64], q: f64) -> Option<f64> {
     if sorted.is_empty() {
         return None;
     }
