@@ -44,7 +44,10 @@ use clap::Parser;
 use futures::StreamExt as _;
 use ironbgp_client::{
     IronbgpClient,
-    types::{AddPeerParams, NextHopRequirement, OriginateRouteParams, PolicyDirection},
+    types::{
+        AddPeerParams, NextHopRequirement, OriginateRouteParams, PeerEvent, PolicyDirection,
+        RouteEvent,
+    },
 };
 
 use cli::{
@@ -112,6 +115,10 @@ async fn run_watch(client: &mut IronbgpClient, command: WatchCommands) -> Result
                 tokio::select! {
                     item = stream.next() => {
                         match item {
+                            // To stderr, as `route list-originated` does.
+                            Some(Ok(RouteEvent::Instance(id))) => {
+                                eprintln!("daemon instance: {id}");
+                            }
                             Some(Ok(event)) => output::print_route_event(&event),
                             Some(Err(e)) => return Err(CliError::from(e)),
                             None => break,
@@ -127,6 +134,9 @@ async fn run_watch(client: &mut IronbgpClient, command: WatchCommands) -> Result
                 tokio::select! {
                     item = stream.next() => {
                         match item {
+                            Some(Ok(PeerEvent::Instance(id))) => {
+                                eprintln!("daemon instance: {id}");
+                            }
                             Some(Ok(event)) => output::print_peer_event(&event),
                             Some(Err(e)) => return Err(CliError::from(e)),
                             None => break,
@@ -290,6 +300,11 @@ where
                 RouteCommands::Withdraw { prefix } => {
                     client.withdraw_originated_route(&prefix).await?;
                     eprintln!("{EPHEMERAL}");
+                }
+                RouteCommands::Limits => {
+                    let limits = client.origination_limits().await?;
+                    output::print_origination_limits(&limits);
+                    eprintln!("daemon instance: {}", limits.daemon_instance_id);
                 }
                 RouteCommands::ListOriginated => {
                     let originated = client.originated_routes().await?;
@@ -1005,6 +1020,17 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    // ── route limits ──────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn route_limits_succeeds_and_propagates_an_error() {
+        let args = ["ironbgp", "route", "limits"];
+        run_cmd(&args, MockDaemonClient::new()).await.unwrap();
+        let mut mock = MockDaemonClient::new();
+        mock.force_error = Some(ironbgp_client::error::ClientError::Unsupported("limits"));
+        assert!(run_cmd(&args, mock).await.is_err());
     }
 
     // ── route list-originated ─────────────────────────────────────────────────

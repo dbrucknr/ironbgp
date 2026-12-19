@@ -136,6 +136,12 @@ Run a pass periodically and after any error:
    call `CompleteReplay` with that `daemon_instance_id`. It is safe after every completed pass.
    `FAILED_PRECONDITION` means the daemon has restarted since: start again.
 
+Send the `daemon_instance_id` from step 1 with every change as `expect_daemon_instance_id`
+(ADR-100). A daemon that has restarted since then refuses it, with `FAILED_PRECONDITION` and the
+detail `WrongDaemonInstance`, and applies nothing: start again at once. Without it the change
+succeeds on the new process, and the loss of every other route shows only in step 3 or in the
+next pass.
+
 After a timeout or a lost connection, **assume nothing**: the change may or may not have been made,
 and a late request may still be applied. Read again; convergence comes from repeating the loop.
 
@@ -167,10 +173,9 @@ why the loop compares the inventory.
 **The inventory and a successful call are not evidence that a peer has the routes.** On Linux a
 route whose next hop does not resolve in
 [`next_hop_table`](README.md#kernel-routing-tables) is held and listed, but not advertised.
-Check at the peers, and allow for the daemon's pacing: a *replacement* of a route already advertised to an
-external peer can wait up to 30 seconds (MinRouteAdvertisementInterval, RFC 4271 §9.2.1.1).
-Withdrawals are not delayed. ironbgpd also sends no `MULTI_EXIT_DISC` to external peers,
-whatever was set.
+Check at the peers, and allow for pacing where you configured it: to a peer with an
+`advertisement_interval` (none by default, ADR-091), a *replacement* of a route advertised to it
+less than that long ago waits until the interval ends. Withdrawals are not delayed.
 
 **At the limit** (`max_originated_routes_v4`/`_v6`, ADR-093) an origination that would pass it
 is refused whole with `RESOURCE_EXHAUSTED`, and nothing of it is applied; withdrawals are always
