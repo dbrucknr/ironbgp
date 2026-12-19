@@ -118,8 +118,11 @@ pub enum Counted {
 ///
 /// - FRR: "If force is set, then ALL prefixes are counted for maximum
 ///   instead of accepted only".
-/// - IOS XR: one statement, on "the number of prefixes that are received from
-///   a neighbor for a given address family".
+/// - IOS XR: one statement. Cisco says "the number of prefixes that are
+///   received from a neighbor for a given address family", without saying
+///   whether refused ones count; draft-sas-idr-maxprefix-inbound-05's table of
+///   implementations has it as a limit after the import policy, and no other.
+///   `limit-teardown` shows that the same statement does end the session.
 /// - Junos: `accepted-prefix-limit` is "identical to the prefix-limit
 ///   functionality except that it operates against accepted prefixes rather
 ///   than received prefixes".
@@ -127,7 +130,7 @@ pub enum Counted {
 pub fn statements(router: Router) -> &'static [Counted] {
     match router {
         Router::Frr => &[Counted::Accepted, Counted::Received],
-        Router::Xrd => &[Counted::Received],
+        Router::Xrd => &[Counted::Accepted],
         Router::Vjunos => &[Counted::Received, Counted::Accepted],
     }
 }
@@ -878,7 +881,7 @@ fn counts(router: Router, c: &Limited, cap: &Capture) -> Check {
             problems.push(format!("{:?}: the limit was not crossed", t.counted));
         }
         let ended = s.end.is_some_and(|e| e < t.below_at);
-        if ended != (t.counted == Counted::Received) || ended != s.limit {
+        if ended != (t.counted == Counted::Received) || (ended && !s.limit) {
             problems.push(format!(
                 "a limit documented to count {:?} routes: ended {ended}, for its limit {}",
                 t.counted, s.limit
@@ -1347,6 +1350,9 @@ mod tests {
     use super::*;
     use crate::judge::wire::{GrCap, Msg, Notice};
 
+    /// A defect put into a run's record.
+    type Broken = fn(&mut Limited);
+
     const V4: Family = Family::Ipv4;
     const V6: Family = Family::Ipv6;
 
@@ -1715,6 +1721,8 @@ mod tests {
             let mut cap = Capture::default();
             session(&mut cap, 1.0, 0, 80, false);
             announced(&mut cap, 20.1, 0, 80..120);
+            // Ended for the limit after its turn: by the next statement.
+            cease(&mut cap, 90.0, 0, 1, None);
             session(&mut cap, 100.0, 1, 120, false);
             if ended {
                 cease(&mut cap, 110.0, 1, 1, None);
@@ -1766,7 +1774,7 @@ mod tests {
         let k = |c: &Limited, cap: &Capture| checks(Mode::Own, Router::Frr, Some(c), cap).remove(0);
         let (c, cap) = own_run();
         assert!(k(&c, &cap).pass, "{}", k(&c, &cap).reason);
-        let broken: [(&str, fn(&mut Limited)); 6] = [
+        let broken: [(&str, Broken); 6] = [
             ("refusal wanted true", |c| c.calls[0].refused = None),
             ("refusal wanted true", |c| {
                 c.calls[0].refused = Some(("ResourceExhausted".into(), false));
