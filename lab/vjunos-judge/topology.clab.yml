@@ -1,0 +1,95 @@
+# The route-by-route judge at Juniper vJunos-router (#287): ironbgpd, one
+# Junos peer, a capture of the session, and a source and sink for probes
+# through the router.
+#
+#   speaker (ironbgpd, AS 64496) eth1 198.51.100.2/24  2001:db8:100::2/64
+#      |   one eBGP session, IPv4 and IPv6 unicast
+#   router  (Junos, AS 64497)    ge-0/0/0 198.51.100.1/24  2001:db8:100::1/64
+#      ge-0/0/1 192.0.2.129/25 2001:db8:300::1/64 -- eth1 source
+#      ge-0/0/2 203.0.113.1/24 2001:db8:200::1/64 -- eth1 sink
+#
+# vrnetlab runs the router as a virtual machine inside its container and
+# redirects the container's eth1, eth2 and eth3 to ge-0/0/0, /1 and /2, so a
+# veth is a data port here, unlike at XRd vRouter. `capture` shares the
+# router container's network namespace and writes eth1 to a pcap; it, the
+# `netns` node (the speaker's network namespace) and the speaker are
+# ../frr-judge's, with the same scripts.
+#
+# The sink answers for every address the scenarios use (AnyIP: the `local`
+# routes below), so a probe that the router does not discard is answered.
+#
+# vJunos-router is Juniper's software under Juniper's licence. There is no
+# default image: IRONBGP_LAB_ROUTER_IMAGE (the runner's --router-image)
+# names the one you built (README.md). Never commit, push or use it in CI.
+#
+# IRONBGP_LAB_SPEAKER_STATE and IRONBGP_LAB_ROUTER_CONF have no default
+# either: the runner sets them. The router's configuration needs the run's
+# SSH key in it (README.md). Addresses are documentation ranges (RFC 5737,
+# RFC 3849) and AS numbers are from RFC 5398.
+
+name: ${IRONBGP_LAB_NAME:=ironbgp-vjunos-judge}
+
+topology:
+  nodes:
+    netns:
+      kind: linux
+      image: ${IRONBGP_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}
+      cmd: sleep infinity
+
+    speaker:
+      kind: linux
+      image: ${IRONBGP_LAB_SPEAKER_IMAGE:=ironbgp-e2e:latest}
+      network-mode: container:netns
+      entrypoint: sh /lab/entrypoint.sh
+      binds:
+        - ../frr-judge/speaker/entrypoint.sh:/lab/entrypoint.sh:ro
+        - ${IRONBGP_LAB_SPEAKER_CONF:=../common/speaker/ironbgpd.toml}:/lab/ironbgpd.toml:ro
+        - ${IRONBGP_LAB_SPEAKER_STATE}:/var/lib/ironbgpd
+      env:
+        RUST_LOG: ${IRONBGP_LAB_RUST_LOG:=ironbgpd=info,ironbgp_session=info}
+        IRONBGP_LAB_MUTANT: ${IRONBGP_LAB_SPEAKER_ENV_MUTANT:=}
+
+    router:
+      kind: juniper_vjunosrouter
+      image: ${IRONBGP_LAB_ROUTER_IMAGE}
+      startup-config: ${IRONBGP_LAB_ROUTER_CONF}
+
+    capture:
+      kind: linux
+      image: ${IRONBGP_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}
+      network-mode: container:router
+      entrypoint: sh /lab/capture.sh
+      binds:
+        - ../frr-judge/capture.sh:/lab/capture.sh:ro
+
+    source:
+      kind: linux
+      image: ${IRONBGP_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}
+      cmd: sleep infinity
+      exec:
+        - ip addr add 192.0.2.130/25 dev eth1
+        - ip -6 addr add 2001:db8:300::2/64 dev eth1 nodad
+        - ip route add 198.18.0.0/15 via 192.0.2.129
+        - ip route add 100.64.0.0/10 via 192.0.2.129
+        - ip route add 203.0.113.0/24 via 192.0.2.129
+        - ip -6 route add 2001:db8::/32 via 2001:db8:300::1
+
+    sink:
+      kind: linux
+      image: ${IRONBGP_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}
+      cmd: sleep infinity
+      exec:
+        - ip addr add 203.0.113.10/24 dev eth1
+        - ip -6 addr add 2001:db8:200::10/64 dev eth1 nodad
+        - ip route add 192.0.2.128/25 via 203.0.113.1
+        - ip -6 route add 2001:db8:300::/64 via 2001:db8:200::1
+        - ip route add local 198.18.0.0/15 dev lo
+        - ip route add local 100.64.0.0/10 dev lo
+        - ip -6 route add local 2001:db8:1000::/36 dev lo
+        - ip -6 route add local 2001:db8:4000::/34 dev lo
+        - ip -6 route add local 2001:db8:ff00::/40 dev lo
+
+  links:
+    - endpoints: ["netns:eth1", "router:eth1"]
+    - endpoints: ["source:eth1", "router:eth2"]
+    - endpoints: ["sink:eth1", "router:eth3"]
