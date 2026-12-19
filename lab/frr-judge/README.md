@@ -415,6 +415,11 @@ Three things the documentation leaves out:
 - **FRR's `force` counts refused routes but looks at the count only when an
   accepted one arrives.**
 
+With `--graceful-restart`, a router that exchanged RFC 8538's "N" bit may send
+the Cease inside a Hard Reset, as §5.1 suggests; the blocks then go as without
+Graceful Restart. FRR does, and ironbgpd logs the Hard Reset without the reason
+it carries, so `judge.limit.visible` fails there until that is fixed.
+
 `just lab-judge-controls --scenario limits` runs the negative controls:
 
 | Control | Defect | Must fail |

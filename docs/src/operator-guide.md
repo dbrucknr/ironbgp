@@ -415,7 +415,9 @@ on FRR, Cisco XRd and Juniper vJunos-router):
   time after which the session may return (`restart`, `idle-timeout`).
 - **Alert on the session being down**: `/readyz` stays ready. The log line
   `NOTIFICATION received … Cease/Maximum Number of Prefixes Reached` names the
-  cause. First withdraw below the router's limit; then clear the session there
+  cause; with Graceful Restart on, the router may send it inside a Hard Reset
+  and the line then says only `Cease/Hard Reset`: the router's log has the
+  reason. First withdraw below the router's limit; then clear the session there
   if it does not return.
 
 **`connect_retry_time = 5` and `automatic_retry_limit = 0`.** After a lost
