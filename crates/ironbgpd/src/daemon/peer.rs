@@ -565,11 +565,15 @@ impl DaemonState {
         // blocking release immediately rather than waiting for the deadline.
         self.recompute_selection_deferral();
 
-        if peer_gr_time.is_none() && we_advertise_gr {
+        // By the capability's absence, not by a Restart Time of 0: that is the
+        // peer's estimate for its own restarts, and a peer that lists no family
+        // "supports procedures for the Receiving Speaker", which are what keep
+        // our routes, its Restart Time being "irrelevant" (RFC 4724 §3).
+        if peer_gr.is_none() && we_advertise_gr {
             tracing::warn!(
                 peer = %peer_ip,
-                "peer does not support RFC 4724 GracefulRestart (restart_time = 0); \
-                 our routes will be withdrawn immediately on session loss"
+                "peer sent no Graceful Restart capability (RFC 4724): it will drop our routes \
+                 as soon as the session is lost"
             );
         }
 

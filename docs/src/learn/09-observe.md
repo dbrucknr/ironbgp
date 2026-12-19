@@ -275,7 +275,8 @@ curl -s http://127.0.0.1:9179/metrics | grep -E '^ironbgpd_(health_ready|bgp_ses
 
 <details><summary>Answer</summary>
 
-`check` prints `ironbgpd.toml: ok (1 peer, 0 warnings)`. Then:
+`check` prints `ironbgpd.toml: ok (1 peer, 2 warnings)`: no limit on originated
+routes, and no Graceful Restart, neither needed here. Then:
 
 ```text
 {"status":"ok","live":true,"ready":true,"failed":[],"not_ready":[],"degraded":[]}

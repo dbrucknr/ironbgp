@@ -141,7 +141,7 @@ Decide, and record in the private profile:
 | `restarting` | Leave `false`: it forces the Restart State bit on a first start too, which [RFC 4724] §4.2 forbids |
 | `stale_route_time` (`[[peers]]`) | `ironbgpd`'s own stale timer, for routes **it learned from that peer** ([README](crates/ironbgpd/README.md#the-stale-timer-rfc-8538-41)). Does the null-routing peer send any? If not, it has no effect |
 
-The example below leaves `forwarding_state_after_crash` off, so the router removes the blocks as
+The example below leaves `forwarding_state_after_crash` off (`ironbgpd check` warns), so the router removes the blocks as
 the session returns and the first UPDATE brings back the replayed set. `"replay"` closes that gap;
 the XRd restart scenario it waited for has run (`sigkill-replay`,
 [`lab/xrd-restart`](lab/xrd-restart/README.md), [#569]). Turning it on for the pilot is the

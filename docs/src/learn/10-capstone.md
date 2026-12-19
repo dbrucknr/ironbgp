@@ -223,7 +223,8 @@ sed -i 's/^graceful_restart_time = 120$/&\nshutdown_mode = "retain"/' /tmp/ironb
 IRONBGP_LAB_SPEAKER_CONF=/tmp/ironbgp-retain.toml containerlab deploy -t topology.clab.yml
 ```
 
-`check` prints `/tmp/ironbgp-retain.toml: ok (1 peer, 0 warnings)`. Wait for
+`check` prints `/tmp/ironbgp-retain.toml: ok (1 peer, 2 warnings)`: no limit on
+originated routes, and no Forwarding State setting, which this lab does not use. Wait for
 `Established`, originate the target as in Lab 1, then:
 
 ```sh

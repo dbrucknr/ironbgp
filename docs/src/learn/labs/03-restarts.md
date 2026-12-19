@@ -140,8 +140,9 @@ done
 ../../target/debug/ironbgpd check /tmp/ironbgp-labs/retain.toml
 ```
 
-This step needs `cargo build -p ironbgpd` for the `check` command. Each
-check prints `ok (1 peer, 0 warnings)`. **Predict:** what does the check say
+This step needs `cargo build -p ironbgpd` for the `check` command. The
+checks print `ok (1 peer, 3 warnings)` for `withdraw` and 2 for `retain`: the
+one that goes is about what Step 1 shows. **Predict:** what does the check say
 for `shutdown_mode = "keep"`? (It refuses it: `unknown variant `keep`,
 expected `withdraw` or `retain``, and exits 1.)
 

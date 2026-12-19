@@ -356,11 +356,7 @@ pub(super) fn peer_session(
         confederation_member: confed_member,
         peer_addr: SocketAddr::new(peer.address, peer.port),
         tcp_md5: session_tcp_md5(peer, cfg.md5_enforcement),
-        connect_retry_time: peer
-            .connect_retry_time
-            .map_or(DEFAULT_CONNECT_RETRY_TIME, |s| {
-                std::time::Duration::from_secs(u64::from(s))
-            }),
+        connect_retry_time: peer.connect_retry(),
         idle_hold: peer.idle_hold_policy(),
         // RFC 9687 §6 RECOMMENDS enabling it without configuration.
         send_hold_time: SendHoldTime::RECOMMENDED,

@@ -352,7 +352,8 @@ error: [daemon] hold_time: 2 is not allowed: the Hold Time MUST be zero or at le
 exit 1
 ```
 
-0 and 3 both print `ok (1 peer, 0 warnings)` and exit 0. 0 is legal: it turns
+0 and 3 both print `ok (1 peer, 2 warnings)` and exit 0 (the warnings are about
+settings a lab can leave out). 0 is legal: it turns
 the hold and keepalive timers off. The check is `fn check_hold_time`.
 
 </details>

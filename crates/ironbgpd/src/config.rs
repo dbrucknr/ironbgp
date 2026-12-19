@@ -8,8 +8,8 @@ use std::{
 
 use ironbgp_policy::DefaultAction;
 pub use ironbgp_rib::next_hop::OriginatedNextHop;
-use ironbgp_session::transport::IdleHoldPolicy;
 use ironbgp_session::transport::tcp_md5::Md5Enforcement;
+use ironbgp_session::transport::{DEFAULT_CONNECT_RETRY_TIME, IdleHoldPolicy};
 use serde::{Deserialize, Serialize};
 
 use crate::management::access::ClientIdentity;
@@ -1645,6 +1645,15 @@ impl PeerConfig {
             None => Some(IdleHoldPolicy::DEFAULT_CEASE_RETRY_LIMIT),
             Some(limit) => NonZeroU32::new(u32::from(limit)),
         }
+    }
+
+    /// How long after a failed dial the session dials again: `connect_retry_time`,
+    /// or its default.
+    pub fn connect_retry(&self) -> Duration {
+        self.connect_retry_time
+            .map_or(DEFAULT_CONNECT_RETRY_TIME, |s| {
+                Duration::from_secs(u64::from(s))
+            })
     }
 
     /// The session's automatic-restart policy, from `idle_hold_time`,
