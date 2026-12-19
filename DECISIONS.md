@@ -3468,6 +3468,11 @@ chunks (ADR-033). What the controller relies on is that an answered batch is ful
 applied, that a refused one changed nothing, and that anything else is an unknown
 outcome it reconciles. All three still hold.
 
+*Amendment proposed 2026-12-19 (#673, ADR-101):* "Nothing reads two prefixes together" is true
+inside this daemon and false at the router, which forwards by longest prefix match over all
+the routes it holds. A batch still need not be atomic, but the order between overlapping
+routes matters: ADR-101 says what a peer is promised.
+
 ### What the `EXACT` check can and cannot promise now
 
 ADR-018 asks that validation run "under the same state and configuration generation that
@@ -5546,6 +5551,11 @@ the matching domains were unregistered. That check was a search, not legal clear
 **Status:** Accepted (issue #281). *Reconfirmed 2026-12-12 (#523):* the figures below were
 measured without the originated-route store; with it, the one-hold bound this ADR builds on
 did not hold until ADR-064's amendment of that date. The decision is unchanged.
+*Amendment proposed 2026-12-19 (#673, ADR-101):* "decides nothing about what a peer ends up
+holding", below, is true of the final table only. A router forwards by longest prefix match
+at every moment, so a withdrawal sent ahead of the routes that replace it uncovers their
+addresses. Under ADR-101 a single withdrawal still goes ahead of the backlog, except of the
+earlier announcements that overlap it, which go with it.
 
 ### Context
 
@@ -7464,3 +7474,292 @@ file byte for byte; a batch stopped by a shutdown; both streams with and without
 under a watching one. `ironbgp-client`'s `feature_negotiation.rs` and `dead_connection.rs`.
 Negative controls: `ExpectedInstanceIgnored` in the daemon; in the client, the feature check
 removed and the PINGs removed.
+
+---
+
+## ADR-101 — Overlapping routes: an address stays covered while one route replaces another
+
+**Date:** 2026-12-19
+**Status:** Proposed (issue #673, found by #607). The promise is the owner's decision of
+2026-12-19; the rule below is under review and not implemented. Amends ADR-064 and ADR-082.
+
+### What prompted it
+
+Issue #607 asked for a check that nothing here had: not only what a peer holds at the end,
+but what it holds after *every* UPDATE. The system model compares final tables, so a block
+that lifts for a moment during a change passes it.
+
+The first version of that check applies each UPDATE as a receiver would and asks whether an
+address is still covered by some prefix. It failed at once, on an ordinary change: a
+controller replaces a /24 by its two /25s, and does it safely. It originates the /25s, waits
+for the answer, then withdraws the /24. With a backlog on the session, the peer was sent the
+withdrawal first. Every table the controller asked for covered those addresses, and the
+router had no route for them until the rest arrived.
+
+**Why the order looked free.** Two decisions rest on the same argument:
+
+- ADR-082: the order in which pending prefixes go "decides nothing about what a peer ends up
+  holding", so a single change may go ahead of a batch.
+- ADR-064: "Nothing reads two prefixes together: best-path selection, export and the kernel
+  are per prefix".
+
+Both are right about the final table, and about this daemon. They miss the reader at the other
+end. A router forwards by longest prefix match, at every moment, over all the prefixes it
+holds. RFC 4271 §9.1.4 describes exactly that relation between overlapping routes: "If a more
+specific route is later withdrawn, the set of destinations described by the overlap will still
+be reachable using the less specific route". That is true only if the less specific route is
+there. Every test compared final tables, so every test agreed with the argument.
+
+**The causes.** Changing 1 and 2, alone and together, showed that they and 3 are separate (debug
+build, loopback; tests in Evidence):
+
+| # | What overtakes the replacement | Where | Seen |
+|---|---|---|---|
+| 1 | Withdrawals are packed ahead of announcements in each window | `outbound.rs`, `UpdatePacker` | 12 of 12 replacements, both families, split and merge, single and batch calls |
+| 2 | A single withdrawal goes ahead of the backlog (ADR-082) | `pump.rs`, `put_single_change_ahead` | 5,985 of 6,002 UPDATEs, 1.1 to 1.4 s; 2 UPDATEs without it |
+| 3 | A withdrawal overtakes the initial walk | `outbound_queue.rs`, `mark_change` | 101 (IPv4) and 100 (IPv6) UPDATEs on a 100-route table |
+| 4 | End-of-RIB overtakes later changes | `outbound_queue.rs`, `end_of_rib_status` | both families; found while writing this |
+
+Cause 4 sends no withdrawal at all. After a Graceful Restart the peer holds the old block
+stale. The controller originates the pieces and withdraws the block before this session has
+sent it, so there is nothing to withdraw; then End-of-RIB goes while the pieces are pending,
+and the peer "MUST immediately remove any routes from the peer that are still marked as stale"
+(RFC 4724 §4.2).
+
+**What the specifications and other speakers do.** RFC 4271 §9.2 requires that changes be
+advertised and says nothing of the order between prefixes. The two cannot be joined in one
+message: an UPDATE "MUST NOT contain more than one of" withdrawn routes, NLRI, MP_REACH_NLRI
+and MP_UNREACH_NLRI (RFC 7606 §5.1). So order is the only tool. No other speaker we read
+promises it; each sends withdrawals first on purpose (source read on 2026-12-19): FRR
+("Always try to push out WITHDRAWs first", `bgpd/bgp_packet.c`), BIRD (the withdraw bucket
+before any other, `proto/bgp/packets.c`), and GoBGP ("the packers emit withdrawals before
+announcements", `internal/pkg/table/message.go`).
+
+### The promise
+
+The owner's decision: **"When routes overlap, a peer receives the changes in the order the
+controller made them."** Its purpose: an address covered by every desired set, from what the
+peer holds to the latest, is covered after every UPDATE.
+
+The daemon keeps prefixes, not versions: a prefix changed five times while it waits is sent
+once, as it is then. Some changes are therefore never sent, and "the order of the changes"
+needs a meaning. It is this, for each peer and address family:
+
+> **An UPDATE or an End-of-RIB never leaves an address uncovered at the peer, unless the
+> table itself left it uncovered at some moment since the newest route the peer held for it
+> was made.**
+
+"The table" is what the daemon is to send that peer: its Adj-RIB-Out. "Covered" means that some
+prefix the peer holds contains the address. A controller that withdraws first makes its own
+gap, and gets it without delay.
+
+**Not promised:**
+
+- *The order of two announcements, or of two withdrawals.* This matters to one pattern: a more
+  specific route that **exempts** an address from a block around it. The block can arrive
+  before the exemption, and an exemption can go before the block. An initial dump does so
+  already, since it runs in prefix order. A controller that must never block an address should
+  not cover it, but announce the pieces around it. See the open questions.
+- *The attributes in between.* An address may meet the latest version of a route where the
+  controller's order would have given an older one.
+- *A route this peer is not sent*: rejected by export policy, with a next hop that does not
+  resolve, or too large for an UPDATE. It is not in the peer's table, so it replaces nothing.
+  As before, a successful call is not evidence that a peer has the route.
+- *Anything past the UPDATE.* How a router orders its own forwarding updates is its own.
+- *A lost session without Graceful Restart*, which removes everything.
+
+### The rule
+
+Every change applied in one step has the same **time**: one single call, one hold of a batch,
+one batch of events. The changes of one step are unordered among themselves.
+
+- The time of an unsent **announcement** is when the prefix last became present in the peer's
+  table. Changing its attributes while it waits does not move it. If the peer already holds an
+  older version, it is when the change that is waiting was made.
+- The time of a **withdrawal** is when the prefix last became absent.
+
+Neither is the time of the first change still pending, which is all the daemon keeps today.
+
+> **Rule 1.** A withdrawal is sent only when no overlapping announcement with the same or an
+> earlier time is unsent. Until then those announcements go ahead, and the withdrawal after
+> them.
+>
+> **Rule 2.** When an announcement is withdrawn before it was sent, whatever was waiting for it
+> waits instead for the unsent announcements that overlap *it*, up to now.
+>
+> **Rule 3.** Until a session's End-of-RIB has gone, a route withdrawn before this session sent
+> it is a withdrawal too, carried out by End-of-RIB. End-of-RIB waits for it by rules 1 and 2.
+
+Announcements never wait. So no cycle of waits is possible.
+
+**Rule 2 is what "only earlier announcements" alone gets wrong.** A /24 is at the peer.
+The controller originates the /25s (1), withdraws the /24 (2), originates the /26s (3),
+withdraws the /25s (4), all before anything is sent. The /25s now owe nothing. Nothing earlier
+than (2) is unsent, so the /24's withdrawal would go, ahead of the /26s. With rule 2 it
+waits for what overlaps the /25s up to (4): the /26s.
+
+The other cases, with the /24 at the peer unless said:
+
+| The controller | What the rule does |
+|---|---|
+| Originates the /25s, withdraws the /24, changes a /25 | The /25 keeps its time. It goes once, with its latest attributes, before the withdrawal |
+| Originates, withdraws and originates a /25, then withdraws the /24 | The /25's time is its last origination, still before the withdrawal, which waits |
+| Withdraws the /24, originates it again, originates other cover, withdraws it again | The withdrawal's time is the last one, so it waits for the other cover. The first mark would be too early |
+| Merges /26s into the /24 | Every /26's withdrawal waits for the one announcement, then they share UPDATEs |
+| Withdraws the /24, then originates the /25s | The withdrawal goes at once: the gap is the controller's |
+
+**Why it holds.** Take an address whose last route at the peer is withdrawn now. If the table
+covered it when that withdrawal was made, some route covered it then. That route has been sent
+(rule 1), or was withdrawn unsent and handed its duty to what covered it next (rule 2), or
+was sent and later withdrawn, and the argument repeats from that later time. It ends at the
+present table or at a moment when nothing covered the address.
+
+**Checked before it was written.** A small abstract model sends any pending change at any
+time, so it covers packing, lanes and walks alike, and judges the promise at every step, over
+random sequences with batches and session restarts:
+
+| Rules | Runs | Runs that broke the promise |
+|---|---|---|
+| none (today) | 500,000 | 38,025 |
+| 1 and 3, not 2 | 500,000 | 459 |
+| 1 and 2, not 3 | 500,000 | 1,224 |
+| **1, 2 and 3** | 500,000 | **0** |
+
+It also checks that every run ends with the right table, so that nothing waits for ever. It is
+evidence for the rule, not for an implementation, and is attached to the pull request.
+
+### How it is kept
+
+One place enforces rule 1: the pump, where it builds an UPDATE. Packing, ADR-082's lane and the
+walk stay as they are, and withdrawals still go first in a window. A withdrawal that must
+wait is left out of the window.
+
+- **Finding what overlaps.** Two routes that overlap have different lengths. Each session
+  counts its unsent announcements by prefix length, so a table of one length (all /32, say)
+  never looks further. Otherwise, shorter prefixes are found by a hash probe for each shorter
+  length in use (at most 32, or 128 for IPv6). Longer ones are found in the Loc-RIB's sorted
+  index, which already exists: every prefix inside a block is one contiguous range of it.
+- **A waiting withdrawal is a short walk.** It keeps its prefix, its time and a cursor, not a
+  list. The walk passes over that range, sends what is unsent and early enough, and then the
+  withdrawal goes. It visits routes the initial walk has not reached in the same way, and
+  records them as changed ahead, so that they are not sent twice (ADR-022). It ends early once
+  no unsent announcement of a longer length is left.
+- **Rule 2** costs one comparison with the walk under way, which then owes a walk of the
+  withdrawn route's range too. Waiting withdrawals whose walk has not begun need only know
+  that it happened. If more than a small fixed number of ranges is owed, the walk starts again
+  at its beginning with the present as its time. That loses no coverage; it repeats
+  visits.
+- **Rule 3** queues the same walk, with no withdrawal at its end, and End-of-RIB waits for it.
+
+**Turns.** Single changes that wait for nothing go first, as now. Then waiting withdrawals with
+what they wait for, oldest first. Then the rest of the later changes. The walk keeps its share
+(ADR-022). So a withdrawal that waits never holds up a change that overlaps nothing.
+
+### Bounds
+
+| | Bound |
+|---|---|
+| Delay of a withdrawal that overlaps nothing unsent | As today: the session's queue and the kernel's unsent data (ADR-082) |
+| Delay of one that does | That, plus the time the peer takes to read the earlier unsent announcements that overlap it, and those of withdrawals already waiting. A /24 split into two: one UPDATE. Not the rest of the backlog |
+| Work in one hold | Each prefix visited is charged to `HoldLimits` like a walk's visit, and gets at most half of what is left while anything else can be sent |
+| Total work for one withdrawal | One visit for each table route inside it. For a /24 at most 510 in IPv4. A route around the whole table visits all of it, as a walk does, and only if something longer is unsent |
+| Memory | Per waiting withdrawal, a prefix, a time and a cursor. One more time per pending prefix. No index of the pending set |
+| Starvation | Announcements made after a withdrawal do not delay it, unless rule 2 applies, and then only those made before that. Each restart is paid for by the controller withdrawing unsent routes inside the block |
+
+**Waiting for something that never goes** is impossible, because only what is in the peer's
+Adj-RIB-Out and unsent is waited for:
+
+- *Policy, an unresolved next hop, suppression:* never in the Adj-RIB-Out, or taken out, which
+  counts as withdrawn unsent (rule 2).
+- *Too large for an UPDATE:* found when it is packed, then taken out, likewise.
+- *MRAI:* a held announcement is not pending. It is held only if the peer has an earlier
+  version of the prefix, or is about to be sent it, so the address is covered. The withdrawal
+  does not wait for the new attributes: the interval can be 600 s. This is the one exception to
+  the controller's order, and only where `advertisement_interval` is set.
+- *A slow peer* delays both. *A closed session* drops both.
+- *End-of-RIB holding back a later pass's prefixes* (ADR-062): what a withdrawal waits for is
+  sent even so, since an extra announcement before End-of-RIB is harmless. Without that there
+  would be a cycle: End-of-RIB waits for the withdrawal, which waits for a prefix that waits
+  for End-of-RIB.
+
+### Where else it applies
+
+- **Initial walk.** A route the walk has not reached is an unsent announcement older than any
+  change of this session.
+- **Replay.** `CompleteReplay`'s barrier (ADR-062) is unchanged; rule 3 adds to it. This is the
+  case where a peer still holds the last session's routes.
+- **ROUTE-REFRESH.** A route sent again is already at the peer, but counts as unsent until it
+  goes. At most a few UPDATEs' worth is pending at a time.
+- **Peers at different speeds.** Everything is per session. One peer may have a withdrawal that
+  another still waits to be sent.
+- **Received routes** follow the same rule, in the order the daemon applied them. One UPDATE, or
+  one batch of events, is one step, so a replacement inside it leaves no gap.
+- **A change of export policy or of ROAs** re-evaluates the table by a walk, which changes the
+  peer's table route by route. The default policy is accept or reject for the whole family, so it
+  never replaces one route by an overlapping one. Egress origin validation (ADR-090) can: a
+  block that becomes Invalid is withdrawn when the walk visits it, perhaps before an overlapping
+  route that becomes Valid. Then the peer's table itself has the gap, so the promise does not
+  cover it. Changes made by a walk are not the controller's.
+
+### What stays as fast
+
+A change that overlaps nothing unsent takes ADR-082's path, with one look at the counts by
+length and, in a table of mixed lengths, a few probes. ADR-082's figures have to be measured
+again, against `main`, on a quiet machine, before this is accepted as done: single changes
+behind a batch, a bulk load and bulk withdrawal of one length and of mixed lengths, and a
+withdrawal of a block around a large part of the table.
+
+### Alternatives
+
+- **A withdrawal waits for any overlapping unsent announcement, whenever it was made.**
+  Simplest: no times and no rule 2, and the model found no gap with it either. It keeps
+  addresses blocked longer than the controller asked. Withdraw a /8, then load 100,000 routes
+  inside it: the withdrawal waits for the whole load, and every address of the /8 outside those
+  routes stays blocked meanwhile. With 5 bytes for each /32 that is 0.5 MB where attributes are
+  shared, and one UPDATE for each route where they are not. A steady stream of such routes
+  holds it for as long as the stream outruns the peer. A withdrawal may be there to free an
+  address that should never have been blocked, so its delay may not depend on what is asked for
+  later. This is the fallback if the rule above proves too intricate.
+- **Announcements first in every window.** Fixes cause 1 only, and an unrelated withdrawal would
+  wait behind every announcement.
+- **Strict order, without ADR-082's lane.** Brings back a wait behind the whole backlog (ADR-082
+  measured 6.6 to 6.9 s at p99), and does not fix causes 3 and 4.
+- **Keep every version of every prefix,** and send them all in order. Literal, but the backlog
+  is then bounded by the number of changes instead of by the table.
+- **Keep a withdrawn unsent route as an entry that others wait for,** in place of rule 2. Two such
+  entries can wait for each other.
+- **A sorted index of the unsent announcements,** in place of visiting the table's. Finds an
+  overlap in O(log n), at the cost of an ordered insert and removal for every prefix of every
+  batch and every session, for a case most withdrawals never meet. Worth it only if visiting a
+  large block proves too slow.
+- **Leave it to the controller,** which can withdraw once the router holds the new routes. That
+  is today's workaround. It makes every controller solve it, for every peer.
+
+### Open questions
+
+1. **Exemptions.** Should an announcement also wait for an earlier overlapping announcement, and
+   a withdrawal for an earlier overlapping withdrawal? The owner's words cover it; the purpose
+   stated with them does not need it, and the initial dump would still not follow it.
+2. **MRAI.** Is letting the withdrawal go, with the older attributes left at the peer, the right
+   exception?
+3. **A very large block.** Is one visit for each route inside it acceptable, or is the sorted
+   index needed?
+
+### Evidence
+
+`daemon/transient_coverage_tests.rs`, judged from the UPDATEs alone, in both families. On `main`
+these fail:
+
+- `no_gap_behind_a_full_session_queue` (causes 1 and 2);
+- `no_gap_when_the_old_route_is_withdrawn_during_the_initial_walk` (3);
+- `no_gap_when_end_of_rib_removes_the_old_route` (4);
+- `no_gap_when_unsent_changes_change_again`: the sequences of the table above;
+- `outbound_pacing_tests::a_split_behind_a_batch_backlog_leaves_no_gap`, over TCP (2).
+
+These pass and must go on passing: `no_gap_while_the_session_queue_has_room`;
+`the_oracle_sees_a_controller_that_breaks_before_it_makes` (the control for the check itself);
+and `a_withdrawal_does_not_wait_for_routes_originated_after_it`, which the simplest alternative
+would fail.
+
+The implementation adds the check to the system model, over random sequences, with a mutant for
+each rule.

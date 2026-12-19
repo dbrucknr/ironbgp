@@ -1,4 +1,4 @@
-// daemon/transient_coverage_tests.rs — issue #607: an address that stays
+// daemon/transient_coverage_tests.rs — issues #607, #673, ADR-101: an address that stays
 // blocked through a change must not be uncovered at the receiver, not even
 // between two UPDATEs.
 //
@@ -14,6 +14,11 @@
 // withdrawals are applied before announcements. §9.1.4: overlapping routes are
 // both installed, so an address is covered if any held prefix contains it.
 // Nothing here reads the daemon's own tables.
+//
+// RFC 4724 §4.2 adds a removal with no UPDATE for the prefix: "Once the
+// End-of-RIB marker for an address family is received from the peer, it MUST
+// immediately remove any routes from the peer that are still marked as stale".
+// A receiver that kept our routes across a session loss is modelled so.
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr};
@@ -21,7 +26,7 @@ use std::time::Duration;
 
 use ironbgp_rib::RouteBuilder;
 use ironbgp_session::message::{Capability, PathAttribute, Prefix, UpdateMessage};
-use ironbgp_session::transport::{UPDATE_CHANNEL, UpdateSender};
+use ironbgp_session::transport::{TerminationReason, UPDATE_CHANNEL, UpdateSender};
 use ironbgp_types::{AfiSafi, AsPath, NextHop, Nlri, Origin, PeerType};
 use tokio::sync::mpsc;
 
@@ -72,9 +77,10 @@ impl Fam {
 
 // ── The receiver ─────────────────────────────────────────────────────────────
 
-/// (address, length) pairs the receiver holds.
+/// (address, length) pairs the receiver holds: from this session, and kept
+/// stale from the last (RFC 4724 §4.2).
 #[derive(Default)]
-struct Receiver(BTreeSet<(IpAddr, u8)>);
+struct Receiver(BTreeSet<(IpAddr, u8)>, BTreeSet<(IpAddr, u8)>);
 
 impl Receiver {
     fn apply(&mut self, update: &UpdateMessage) {
@@ -83,13 +89,31 @@ impl Receiver {
             Prefix::V6(n) => (IpAddr::V6(n.prefix().ip()), n.prefix_len()),
         };
         let v4 = |n: &Nlri<Ipv4Addr>| (IpAddr::V4(n.prefix().ip()), n.prefix_len());
+        // End-of-RIB (RFC 4724 §2), IPv4: the empty UPDATE; IPv6: only an
+        // MP_UNREACH_NLRI with no prefixes.
+        let end_of_rib = update.withdrawn.is_empty()
+            && update.announced.is_empty()
+            && match update.attributes.as_slice() {
+                [] => Some(true),
+                [PathAttribute::MpUnreachNlri(u)] if u.prefixes.is_empty() => Some(false),
+                _ => None,
+            }
+            .is_some_and(|v4| {
+                self.1.retain(|(a, _)| a.is_ipv4() != v4);
+                true
+            });
+        if end_of_rib {
+            return;
+        }
         for n in &update.withdrawn {
             self.0.remove(&v4(n));
+            self.1.remove(&v4(n));
         }
         for a in &update.attributes {
             if let PathAttribute::MpUnreachNlri(u) = a {
                 for p in &u.prefixes {
                     self.0.remove(&mp(p));
+                    self.1.remove(&mp(p));
                 }
             }
         }
@@ -107,7 +131,7 @@ impl Receiver {
             IpAddr::V6(a) => (u128::from(a), 128),
         };
         let (address, width) = bits(address.parse().unwrap());
-        self.0.iter().any(|&(net, len)| {
+        self.0.iter().chain(&self.1).any(|&(net, len)| {
             let (net, w) = bits(net);
             w == width && (len == 0 || (net ^ address) >> (128 - u32::from(len)) == 0)
         })
@@ -157,6 +181,21 @@ impl World {
             ],
             None,
         );
+    }
+
+    /// The session is lost and Established again, with a queue of `capacity`;
+    /// `graceful`: the peer keeps our routes, stale.
+    fn restart(&mut self, capacity: usize, graceful: bool) {
+        let ip = IpAddr::V4(PEER);
+        super::handle_session_terminated(&mut self.state, ip, TerminationReason::Unclean);
+        let (tx, rx) = mpsc::channel(capacity);
+        self.rx = rx;
+        let held = std::mem::take(&mut self.peer.0);
+        if graceful {
+            self.peer.1.extend(held);
+        }
+        self.state.adopt_update_queue(ip, Some(UpdateSender(tx)));
+        self.establish();
     }
 
     /// The peer reads everything it is owed, judged after every UPDATE.
@@ -361,44 +400,306 @@ fn no_gap_behind_a_full_session_queue() {
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
-/// The new routes are in the table and the old is withdrawn while a new
-/// session's initial walk has sent the old and not yet reached the new. (The
-/// peer keeps nothing from the last session: no Graceful Restart.)
-#[test]
-fn no_gap_when_the_old_route_is_withdrawn_during_the_initial_walk() {
-    let mut world = World::new(2);
-    // A hold visits a few prefixes, so a short table is a long walk.
+// ── A walk, and End-of-RIB ───────────────────────────────────────────────────
+
+/// Blocks that sort before (`true`) or after the block under test, so that a
+/// walk visits them before it, or never (its range ends at the block).
+fn beside(fam: Fam, before: bool, i: u32) -> String {
+    match (fam, before) {
+        (Fam::V4, true) => format!("10.{}.{}.0/24", i >> 8, i & 255),
+        (Fam::V4, false) => format!("203.0.113.{i}/32"),
+        (Fam::V6, true) => format!("2001:db8:0:{i:x}::/64"),
+        (Fam::V6, false) => format!("2001:db8:f:{i:x}::/64"),
+    }
+}
+
+/// A hold visits a few prefixes, so a short table is a long walk.
+fn short_holds(world: &mut World) {
     world.state.hold_limits = HoldLimits {
         prefixes: 8,
         time: Duration::from_secs(3600),
     };
-    let ip = IpAddr::V4(PEER);
-    // Covers the watched address, and sorts first; then the rest of the
-    // table; then the host route that replaces it.
-    world.originate("10.0.0.0/8", 5);
-    let table: Vec<_> = (0..100).map(|i| (Fam::V4.other(i), 1000 + i)).collect();
-    world.originate_batch(Fam::V4, &table);
-    world.originate("10.200.0.1/32", 6);
-    world.drain();
+}
 
-    // The session restarts; its table is the one above.
-    let (tx, rx) = mpsc::channel(2);
-    world.rx = rx;
-    world.state.adopt_update_queue(ip, Some(UpdateSender(tx)));
-    world.establish();
-    world.peer = Receiver::default();
-    while !world.peer.covers("10.200.0.1") {
-        let update = world.rx.try_recv().expect("the walk sends the /8 first");
-        world.peer.apply(&update);
+/// The new route is in the table and the old one is withdrawn while a new
+/// session's initial walk has sent the old and not yet reached the new. (The
+/// peer keeps nothing from the last session: no Graceful Restart.)
+#[test]
+fn no_gap_when_the_old_route_is_withdrawn_during_the_initial_walk() {
+    let mut failed = vec![];
+    for (fam, old, new, address) in [
+        (Fam::V4, "10.0.0.0/8", "10.200.0.1/32", "10.200.0.1"),
+        (
+            Fam::V6,
+            "2001:db8::/32",
+            "2001:db8:ffff::1/128",
+            "2001:db8:ffff::1",
+        ),
+    ] {
+        let mut world = World::new(2);
+        short_holds(&mut world);
+        world.originate(old, 5);
+        let table: Vec<_> = (0..100).map(|i| (fam.other(i), 1000 + i)).collect();
+        world.originate_batch(fam, &table);
+        world.originate(new, 6);
+        world.drain();
+
+        world.restart(2, false);
+        while !world.peer.covers(address) {
+            match world.rx.try_recv() {
+                Ok(update) => world.peer.apply(&update),
+                Err(_) => world.state.pump_all(),
+            }
+        }
+        // The premise: one route, the old one, covers the address.
+        let addr: IpAddr = address.parse().unwrap();
+        assert!(!world.peer.0.iter().any(|&(a, _)| a == addr));
+        world.watched = vec![address];
+        world.withdraw(old);
+        world.drain();
+        assert!(world.peer.covers(address), "final state");
+        if let Some(first) = world.gaps.first() {
+            failed.push(format!(
+                "{fam:?}: {} UPDATEs, from {first}",
+                world.gaps.len()
+            ));
+        }
     }
-    assert!(!world.peer.0.contains(&("10.200.0.1".parse().unwrap(), 32)));
-    world.watched = vec!["10.200.0.1"];
-    world.withdraw("10.0.0.0/8");
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// End-of-RIB removes whatever the peer still holds stale, so it must not
+/// overtake the routes that replace one the new session never sent. The peer
+/// holds the block stale; during the initial walk, before the block's turn, the
+/// controller originates its halves, then withdraws it. Nothing is sent for the
+/// block (this session never announced it), and End-of-RIB removes it.
+#[test]
+fn no_gap_when_end_of_rib_removes_the_old_route() {
+    let mut failed = vec![];
+    for fam in [Fam::V4, Fam::V6] {
+        let names = fam.names();
+        let mut world = World::new(2);
+        short_holds(&mut world);
+        let table: Vec<_> = (0..40).map(|i| (beside(fam, true, i), 1000 + i)).collect();
+        world.originate_batch(fam, &table);
+        world.originate(names.whole, 5);
+        world.drain();
+
+        world.restart(2, true);
+        world.watched = names.addresses.to_vec();
+        let backlog: Vec<_> = (0..200)
+            .map(|i| (beside(fam, false, i), 2000 + i))
+            .collect();
+        world.originate_batch(fam, &backlog);
+        let halves = names.halves.map(|p| (p.to_owned(), 5));
+        world.originate_batch(fam, &halves);
+        world.withdraw(names.whole);
+        world.drain();
+        // The premise: End-of-RIB came, and the halves are there.
+        assert!(world.peer.1.is_empty());
+        for address in names.addresses {
+            assert!(world.peer.covers(address), "final state");
+        }
+        if let Some(first) = world.gaps.first() {
+            failed.push(format!(
+                "{fam:?}: {} in all, from {first}",
+                world.gaps.len()
+            ));
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+// ── Changes to what is still unsent ──────────────────────────────────────────
+
+/// The block and its parts: `(depth, k)` is the `k`th of the block's
+/// 2^`depth` equal parts.
+type Part = (u8, u16);
+
+const WHOLE: &[Part] = &[(0, 0)];
+const HALVES: &[Part] = &[(1, 0), (1, 1)];
+const QUARTERS: &[Part] = &[(2, 0), (2, 1), (2, 2), (2, 3)];
+
+fn part(fam: Fam, (depth, k): Part) -> String {
+    match fam {
+        Fam::V4 => format!("198.51.100.{}/{}", k << (8 - depth), 24 + depth),
+        Fam::V6 => format!(
+            "2001:db8:1:{:x}::/{}",
+            u32::from(k) << (16 - depth),
+            48 + depth
+        ),
+    }
+}
+
+/// One request's worth of changes.
+#[derive(Clone, Copy)]
+enum Step {
+    Originate(&'static [Part], u32),
+    Withdraw(&'static [Part]),
+}
+use Step::{Originate, Withdraw};
+
+/// What the peer holds first, then what the controller does while nothing can
+/// be sent. Every desired set on the way covers the whole block. Named by what
+/// a rule must get right.
+const SEQUENCES: &[(&str, &[Part], &[Step])] = &[
+    (
+        "an unsent piece changes after the old block is withdrawn",
+        WHOLE,
+        &[Originate(HALVES, 5), Withdraw(WHOLE), Originate(HALVES, 6)],
+    ),
+    (
+        "the pieces are replaced by smaller ones before they are sent",
+        WHOLE,
+        &[
+            Originate(HALVES, 5),
+            Withdraw(WHOLE),
+            Originate(QUARTERS, 5),
+            Withdraw(HALVES),
+        ],
+    ),
+    (
+        "the covering route is replaced by a larger part before it is sent",
+        QUARTERS,
+        &[
+            Originate(HALVES, 5),
+            Withdraw(QUARTERS),
+            Originate(WHOLE, 5),
+            Withdraw(HALVES),
+        ],
+    ),
+    (
+        "a piece is withdrawn and originated again before it is sent",
+        WHOLE,
+        &[
+            Originate(HALVES, 5),
+            Withdraw(HALVES),
+            Originate(HALVES, 5),
+            Withdraw(WHOLE),
+        ],
+    ),
+    (
+        "a block first withdrawn early, then originated again, is withdrawn for good",
+        &[(0, 0), (1, 0), (1, 1)],
+        &[
+            Withdraw(WHOLE),
+            Originate(WHOLE, 5),
+            Originate(QUARTERS, 5),
+            Withdraw(HALVES),
+            Withdraw(WHOLE),
+        ],
+    ),
+    (
+        "several withdrawals wait for one announcement",
+        QUARTERS,
+        &[Originate(WHOLE, 5), Withdraw(QUARTERS)],
+    ),
+];
+
+/// Runs a sequence behind a session queue that is full, with one request per
+/// step or one per prefix.
+fn run_sequence(fam: Fam, held: &[Part], steps: &[Step], batches: bool) -> Vec<String> {
+    let mut world = World::new(1);
+    for &p in held {
+        world.originate(&part(fam, p), 5);
+    }
     world.drain();
-    assert!(
-        world.gaps.is_empty(),
-        "{} UPDATEs: {:?}",
-        world.gaps.len(),
-        world.gaps
-    );
+    world.watched = fam.names().addresses.to_vec();
+    // Fills the queue, which the peer does not read until the end.
+    world.originate(&fam.other(0), 1000);
+    let mut desired: BTreeSet<Part> = held.iter().copied().collect();
+    for step in steps {
+        match *step {
+            Originate(parts, med) => {
+                let batch: Vec<_> = parts.iter().map(|&p| (part(fam, p), med)).collect();
+                if batches {
+                    world.originate_batch(fam, &batch);
+                } else {
+                    for (p, med) in &batch {
+                        world.originate(p, *med);
+                    }
+                }
+                desired.extend(parts);
+            }
+            Withdraw(parts) => {
+                let prefixes: Vec<_> = parts.iter().map(|&p| part(fam, p)).collect();
+                if batches {
+                    let prefixes: Vec<_> = prefixes.iter().map(String::as_str).collect();
+                    world.withdraw_batch(fam, &prefixes);
+                } else {
+                    for p in &prefixes {
+                        world.withdraw(p);
+                    }
+                }
+                for p in parts {
+                    desired.remove(p);
+                }
+            }
+        }
+        // The premise: the controller never asked for less than the block.
+        assert!(
+            [WHOLE, HALVES, QUARTERS]
+                .iter()
+                .any(|all| all.iter().all(|p| desired.contains(p))),
+            "the sequence opens a gap of its own"
+        );
+    }
+    world.drain();
+    let parsed = |p: String| {
+        let (a, len) = p.split_once('/').unwrap();
+        (a.parse().unwrap(), len.parse().unwrap())
+    };
+    let mut expected: BTreeSet<(IpAddr, u8)> =
+        desired.iter().map(|&p| parsed(part(fam, p))).collect();
+    expected.insert(parsed(fam.other(0)));
+    assert_eq!(world.peer.0, expected, "final state");
+    world.gaps
+}
+
+#[test]
+fn no_gap_when_unsent_changes_change_again() {
+    let mut failed = vec![];
+    for &(name, held, steps) in SEQUENCES {
+        for fam in [Fam::V4, Fam::V6] {
+            for batches in [false, true] {
+                let gaps = run_sequence(fam, held, steps, batches);
+                if !gaps.is_empty() {
+                    failed.push(format!("{fam:?} batches={batches} {name}: {gaps:?}"));
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+// ── What a fix must not slow down ────────────────────────────────────────────
+
+/// A withdrawal does not wait for overlapping routes originated after it: they
+/// replace nothing, and the rest of the block is to be unblocked now. (It is
+/// the first UPDATE after the one already in the session's queue.)
+#[test]
+fn a_withdrawal_does_not_wait_for_routes_originated_after_it() {
+    for fam in [Fam::V4, Fam::V6] {
+        let mut world = World::new(1);
+        world.originate(fam.names().whole, 5);
+        world.drain();
+        world.originate(&fam.other(0), 1000);
+        world.withdraw(fam.names().whole);
+        let later: Vec<_> = QUARTERS
+            .iter()
+            .zip(0..)
+            .map(|(&p, i)| (part(fam, p), 2000 + i))
+            .collect();
+        world.originate_batch(fam, &later);
+
+        let queued = world.rx.try_recv().expect("the queue was full");
+        world.peer.apply(&queued);
+        world.state.pump_all();
+        let next = world.rx.try_recv().expect("room for one UPDATE");
+        world.peer.apply(&next);
+        assert!(
+            !world.peer.covers(fam.names().addresses[0]),
+            "{fam:?}: the block outlived {next:?}"
+        );
+    }
 }
