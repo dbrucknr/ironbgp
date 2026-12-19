@@ -27,7 +27,9 @@ boundaries, a controller disconnecting, export policy changes, a session
 reset, a daemon restart), against FRR (#287), use
 [`frr-judge/`](frr-judge/README.md); against Cisco XRd, from its BMP Loc-RIB
 and its RIB and CEF, [`xrd-judge/`](xrd-judge/README.md)
-(`--router xrd`).
+(`--router xrd`); against Juniper vJunos-router, from Junos's JSON, its
+forwarding table and pings through it,
+[`vjunos-judge/`](vjunos-judge/README.md) (`--router vjunos`).
 
 For hours of loads, steady changes, bursts and quiet against one router,
 judged for lost routes, leaked traffic, latency, memory growth and log lines
