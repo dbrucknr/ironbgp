@@ -55,7 +55,7 @@ async fn route_withheld_from_observer_until_deferral_timer_expires() {
     // a wall-clock mitigation, not a true fix — a fully deterministic
     // version would need an explicit synchronization point (e.g. a
     // gRPC-exposed deferral-pending status) instead of inferring "still
-    // pending" from a single timed snapshot; see TODO.md.
+    // pending" from a single timed snapshot (#253).
     const DEFERRAL_SECS: u16 = 20;
     let mut h = SelectionDeferralHarness::new("withhold-eor", DEFERRAL_SECS).await;
 

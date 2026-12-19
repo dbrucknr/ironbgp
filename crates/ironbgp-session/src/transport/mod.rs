@@ -1956,7 +1956,7 @@ impl<T: BgpTransport> Session<T> {
     /// the session's connection attempt: success is RFC 4271 Event 16
     /// (`Tcp_CR_Acked`) and returns `TcpConnected`; failure is Event 18 and
     /// returns `TcpFailed`. (A `link` can be left over in those states — a
-    /// candidate adopted after the primary failed into Idle, see `TODO.md` —
+    /// candidate adopted after the primary failed into Idle, #165 —
     /// but the FSM never sent an OPEN on it, so it is not the session's
     /// connection, and the dial replaces it as before.)
     ///

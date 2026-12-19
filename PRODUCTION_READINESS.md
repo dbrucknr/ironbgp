@@ -5,7 +5,8 @@ deployment gate, not a second protocol backlog:
 
 - [`RFC_REQUIREMENTS.md`](RFC_REQUIREMENTS.md) tracks protocol coverage.
 - [`RFC_AUDIT.md`](RFC_AUDIT.md) records clause-by-clause correctness evidence.
-- [`TODO.md`](TODO.md) tracks implementation work and optional features.
+- [GitHub issues](https://github.com/dbrucknr/ironbgp/issues) track implementation
+  work and optional features.
 - This document asks whether the daemon can be operated safely, recovered
   predictably, and trusted under the intended production load.
 
@@ -79,8 +80,7 @@ before a high-consequence deployment.
 
 ### PR-1: Bound control-plane stalls under production load
 
-**Status:** Open; underlying architecture and several hot paths are already
-tracked in [`TODO.md`](TODO.md). Lock-hold, event-batch, session-send-blocked
+**Status:** Open; #666 tracks the whole-table work that remains. Lock-hold, event-batch, session-send-blocked
 and keepalive-lateness histograms landed 2026-11-23, along with the
 `ironbgp-loadtest` harness and first single-loader full-table measurements
 (see CHANGELOG.md: a full-table peer teardown holds the write lock for
@@ -108,7 +108,7 @@ duration. Two such events measured then have changed since:
   waited at most 121 ms, against 531–579 ms before #412. The teardown of a peer
   that *sent* a full table (about 2.3 s in the 2026-12-01 `loadtest
   teardown` runs) still withdraws every prefix it won in one hold; it has not
-  been re-measured (#107).
+  been re-measured (#666).
 
 ADR-071 (2026-12-08) removed three more. Measured with the loopback harness
 `daemon/hold_envelope_tests.rs` (3M routes, interleaved with `main`, two rounds):
@@ -118,7 +118,7 @@ nothing is torn down without scanning the Loc-RIB (52–56 ms per session, 1.5�
 ms after); and an event batch's flush pumps all sessions for one hold's budget.
 Every pump hold at 1 and 8 receivers was at most 2.33 ms. Costs: the phases take
 5–14 % longer, and the daemon's allocator now purges on background threads (it
-did so inline, under the lock, for up to 28.5 ms). Still open in #107: the
+did so inline, under the lock, for up to 28.5 ms). Still open (#666): the
 teardown of a peer that *sent* N routes, O(N) in one hold.
 
 **Full-table outbound works but is not qualified (issue #281).** Until
@@ -243,7 +243,7 @@ namespace at 3M originated routes, 2 interleaved runs per build:
 - a blackhole that makes every route unresolvable, and its removal (1 run per
   build): longest hold 31 ms, against 24.7 s. The re-run is bounded, but the
   propagation of 3M withdrawals or re-advertisements is built in the same
-  holds; bounding it stays with #107.
+  holds; bounding it is part of #666.
 
 Still open:
 
@@ -265,7 +265,7 @@ Still open:
       snapshot: 0.5 s → none (ADR-033);
   - in the origination profile, within budget: stale marking 5–15 ms, RPKI
     re-evaluation with nothing received ~0 ms;
-  - still over budget:
+  - still over budget (#666):
     - with 3M *received* routes, RPKI re-evaluation takes 9.2 s, GR stale
       marking 6.4 s, the End-of-RIB stale sweep 6.9 s, and expiry 5.4 s;
     - any kernel routing-table change takes 1.7 s (#421);
@@ -927,7 +927,7 @@ operation, recoverability, and deployment history.
 ## Maintaining this document
 
 - Keep this file focused on release/deployment gates. Put implementation detail
-  and optional feature design in [`TODO.md`](TODO.md) or `plans/`.
+  and optional feature design in GitHub issues.
 - A gate is closed only when both implementation and production-shaped evidence
   exist.
 - If a gate is mitigated rather than fixed, record the exact supported deployment

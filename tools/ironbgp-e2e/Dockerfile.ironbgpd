@@ -158,8 +158,8 @@ ENTRYPOINT ["mock_bgp_dialer"]
 
 # ── mock-bgp-fault-peer runtime ─────────────────────────────────────────────────
 #
-# Adversarial BGP peer for the ironbgp-e2e fault-injection tests
-# (TODO.md Tier 3 #11). Listens like mock-bgp-peer, but on each connection
+# Adversarial BGP peer for the ironbgp-e2e fault-injection tests.
+# Listens like mock-bgp-peer, but on each connection
 # replays one of several corrupt-byte/malformed-message scenarios selected by
 # its CLI argument (see src/bin/mock_bgp_fault_peer.rs). The scenario name is
 # passed at container-start time via `.with_cmd([scenario])`, mirroring how
