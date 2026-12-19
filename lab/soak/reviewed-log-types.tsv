@@ -1,0 +1,6 @@
+# WARN and ERROR lines of ironbgpd that a soak may contain, each reviewed.
+# Fields, separated by tabs: level, target, message (no fields, digits as N),
+# most per run, why it is no fault. Any other type, or more of one, fails the
+# run until it is explained here. Lost log lines cannot be listed.
+WARN	ironbgpd::metrics_endpoint	Prometheus metrics are served on http://N.N.N.N:N/metrics, which is not a loopback address: the endpoint has no authentication or TLS and its series name every peer, so anything that can reach this port can read them. Restrict it with a firewall, or set [daemon] metrics_address to a loopback address	1	Startup. The lab's management network; the sampler reads it from the host.
+WARN	ironbgpd::grpc	management API is exposed in plaintext without authentication (allow_insecure): any host that can reach it can change routing	1	Startup. The lab's management network; the controller is on the host.

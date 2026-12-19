@@ -49,12 +49,16 @@ commands, which the pages in this chapter quote exactly.
 | Recipe | Runs |
 |---|---|
 | `just capacity <args>` | Release build, then `./target/release/capacity <args>` |
+| `just limits <args>` | Release build, then `./target/release/limits <args>` |
 | `just headtohead-images` | Builds the BIRD and GoBGP images and pulls FRR for `headtohead` and `capacity` |
 | `just headtohead <mrt> <args>` | Those images, a release build, then `./target/release/headtohead --mrt <mrt> <args>` |
 | `just mrt <mrt> [runs]` | Release build, ironbgpd on port 1179, the MRT replayer; with `runs` > 1, median, minimum and maximum |
 | `just loadtest <mrt> <args>` | Release build, then `./target/release/loadtest --mrt <mrt> <args>` |
 | `just equivalence <mrt> [ref] <args>` | Builds `ref` (default `main`) in a temporary worktree and this tree, then compares them |
 | `just soak <args>` | Release build, then `./target/release/soak <args>` (smoke by default) |
+| `just lab-soak <args>` | Release image, then the [origination soak](https://github.com/dbrucknr/ironbgp/blob/main/lab/soak/README.md) against an FRR router in containerlab (15 minutes by default) |
+| `just lab-soak-controls <args>` | A small soak that must pass, then one per injected fault that must fail |
+| `just lab-soak-dashboard <run dir>` | Grafana on a running soak, until Ctrl-C |
 | `just stress` / `just stress-release` | The older synthetic origination harness, debug or release |
 
 ## Fuzzing

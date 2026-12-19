@@ -59,6 +59,25 @@ receivers' own tables. Linux and Docker only; it needs the images that
 Phases, verdict rules and negative controls:
 [tools/ironbgp-stress/README.md, capacity](https://github.com/dbrucknr/ironbgp/blob/main/tools/ironbgp-stress/README.md#capacity-origination-capacity-with-receiving-peers).
 
+## Ceiling and bursts (`limits`)
+
+Where ironbgpd gives out as the table grows, and whether bursts of changes
+leave the right routes behind, against a lightweight receiver built into the
+harness. Linux only, no Docker. Results go to `target/limits/results.md`.
+
+| Command | What it does |
+|---|---|
+| `just limits climb` | 2.9M, 4M, 6M, 8M and 10M IPv4 routes, stopping at the first size that fails other than by late urgent blocks |
+| `just limits climb --beyond 2000000` | The same, then on in steps of 2M until something gives |
+| `just limits climb --family ipv6` | The IPv6 climb |
+| `just limits exhaust --memory-cap-mib 2048` | No route limit, and 2 GiB for the daemon alone (a systemd user scope): what happens when it runs out |
+| `just limits bursts` | Bursts of 1k to 1M changes on 2.9M routes, with the receiver reading normally, slowly, or not at all |
+| `just limits bursts --readers pause-past-send-hold` | The receiver stops reading for longer than the Send Hold Time (RFC 9687): about 11 minutes |
+| `just limits controls` | Breaks each thing the checks look for, and confirms that the right check fails |
+
+The checks, and what they can't show:
+[tools/ironbgp-stress/README.md, limits](https://github.com/dbrucknr/ironbgp/blob/main/tools/ironbgp-stress/README.md#limits-the-ceiling-and-bursts).
+
 ## Against BIRD, FRR and GoBGP (`headtohead`)
 
 | Command | What it does |
