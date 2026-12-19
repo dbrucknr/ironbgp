@@ -18,7 +18,7 @@ the command that starts each one.
 | [End-to-end suite](#the-end-to-end-suite) | GoBGP, BIRD, FRR, mock peers | yes | `just e2e` |
 | [Load and soak](#load-and-soak-loopback-peers) | simulated peers | no | `just loadtest`, `just soak` |
 | [Comparison harnesses](#comparison-harnesses-host-network) | BIRD, FRR, GoBGP | yes | `just headtohead`, `just capacity` |
-| [containerlab](#containerlab) | FRR or cEOS, traffic hosts | yes | `just lab`; by hand: [the tutorial](../tutorials/containerlab/index.md) |
+| [containerlab](#containerlab) | FRR or cEOS, traffic hosts | yes | `just demo`; `just lab`; by hand: [the tutorial](../tutorials/containerlab/index.md) |
 
 ## Local interop, without Docker
 
@@ -204,7 +204,7 @@ routes, with hosts on either side of the router to send traffic through it.
 walks through it by hand. `just lab` runs the automated scenario, which
 blocks and unblocks a target and judges the result from the router's BGP
 table, its kernel FIB and the traffic; `just lab-controls` shows that each of
-those checks can fail. Not in CI yet. What a run asserts, its negative
+those checks can fail. What a run asserts, its negative
 controls and its evidence:
 [lab/README.md](https://github.com/dbrucknr/ironbgp/blob/main/lab/README.md).
 

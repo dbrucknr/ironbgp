@@ -90,6 +90,7 @@ crates/ironbgpd/README.md. The schema is `proto/ironbgp/v1/management.proto`.
 docker pull ghcr.io/dbrucknr/ironbgp:main
 ```
 
+It holds `ironbgpd` and the `ironbgp` client.
 Every push to `main` publishes `:main` and an immutable `:sha-<commit>`, not
 `:latest`; `v*.*.*` tags publish version tags
 ([RELEASING.md](https://github.com/dbrucknr/ironbgp/blob/main/RELEASING.md)). A Compose example with

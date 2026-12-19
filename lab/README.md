@@ -167,11 +167,10 @@ IRONBGP_LAB_NAME=dbg CLAB_LABDIR_BASE=/tmp containerlab destroy -t topology.clab
 
 ### CI
 
-Not in CI yet. containerlab needs root (or a setuid binary and a group) and
-creates veth pairs and network namespaces; GitHub-hosted runners do allow
-`sudo`, so a job is possible, but it has not been tried and a flaky lab job
-would cost more than it gives until the runs are known to be stable. [#276]
-stays open for that; the record format is to be agreed with [#291].
+CI's End-to-end job runs `just demo`'s script on `frr-block`, and once with a
+router that refuses the route, which must fail. The harness itself is not in
+CI yet: [#276] stays open for that; the record format is to be agreed with
+[#291].
 
 ## What a run asserts, and from where
 

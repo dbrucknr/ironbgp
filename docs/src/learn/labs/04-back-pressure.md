@@ -57,13 +57,12 @@ topology unchanged.
 
 ### 1. Deploy with metrics turned on
 
-From `lab/frr-block`, with the image and client built as in the
-[tutorial](../../tutorials/containerlab/index.md#2-install-and-prerequisites):
+From `lab/frr-block`:
 
 ```sh
-export IRONBGP_LAB_SPEAKER_IMAGE=ironbgp-lab:tutorial CLAB_LABDIR_BASE=/tmp
+export CLAB_LABDIR_BASE=/tmp
 IRONBGP_LAB_SPEAKER_CONF=../observe/speaker/ironbgpd.toml containerlab deploy -t topology.clab.yml
-export IRONBGP_ADDRESS=http://clab-ironbgp-frr-block-speaker:51200
+ironbgp() { docker exec clab-ironbgp-frr-block-speaker ironbgp "$@"; }
 ironbgp peer list
 ```
 
