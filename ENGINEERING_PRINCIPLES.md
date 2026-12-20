@@ -120,7 +120,7 @@ with integration tests for interactions such as persistence, cancellation,
 replay, queue pressure, and restart. Preserve enough logs and observations to
 explain a failed verdict.
 
-[TESTING_LESSONS.md](TESTING_LESSONS.md) records the concrete cases where these
+[TESTING.md](TESTING.md#lessons) records the concrete cases where these
 principles were broken, and the check that would have caught each one.
 
 ## Make confidence claims reproducible and scoped

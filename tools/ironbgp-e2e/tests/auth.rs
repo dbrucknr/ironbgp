@@ -162,6 +162,7 @@ async fn md5_key_mismatch_session_never_establishes() {
 
 /// GoBGP dials ironbgpd with the shared key: the listener has the key, so
 /// the kernel accepts the signed handshake and the session establishes.
+/// RFC 2385 §2.0 — the receiver validates each signed segment with its own key; RFC 5925 §8 restates it.
 #[tokio::test]
 async fn md5_inbound_matching_key_session_establishes() {
     if skip_without_native_linux_md5("md5_inbound_matching_key_session_establishes") {
@@ -178,6 +179,7 @@ async fn md5_inbound_matching_key_session_establishes() {
 /// unsigned connection was accepted and the session established
 /// unauthenticated. Now the listener's kernel drops the unsigned SYN
 /// (`TCP_MD5NOTFOUND`) and the session never establishes.
+/// RFC 5925 §8 — where TCP MD5 is required it must be "validated on all incoming segments" (RFC 2385 §2.0).
 #[tokio::test]
 async fn md5_inbound_unsigned_peer_never_establishes() {
     if skip_without_native_linux_md5("md5_inbound_unsigned_peer_never_establishes") {
@@ -193,6 +195,7 @@ async fn md5_inbound_unsigned_peer_never_establishes() {
 
 /// GoBGP dials ironbgpd with the wrong key: the digest check fails
 /// (`TCP_MD5FAILURE`) and the session never establishes.
+/// RFC 2385 §2.0 — "A failing comparison must result in the segment being dropped".
 #[tokio::test]
 async fn md5_inbound_wrong_key_never_establishes() {
     if skip_without_native_linux_md5("md5_inbound_wrong_key_never_establishes") {

@@ -6,7 +6,7 @@
 //! consecutive announcements that share their path attributes, so
 //! `runs`, not one per route. The control (`Mutant::EncodeEveryRoute`) puts
 //! back an encoding per route. Mutants are thread-local, and these tests run
-//! on the test thread (TESTING_LESSONS 22).
+//! on the test thread (TESTING.md lesson 22).
 //!
 //! What is sent must not change: the property test packs random batches with
 //! and without the shortcut and compares the UPDATEs.

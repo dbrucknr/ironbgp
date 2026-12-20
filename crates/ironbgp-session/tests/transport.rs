@@ -1419,7 +1419,7 @@ async fn required_md5_failure_is_logged_by_running_session() {
     // and its connect task on this thread.
     //
     // A thread-local subscriber misses a callsite that another thread, with
-    // no subscriber, reaches first (TESTING_LESSONS.md lesson 20). That cannot
+    // no subscriber, reaches first (TESTING.md lesson 20). That cannot
     // happen to what this test asserts on: the peer and reason are fields of
     // the refusal event itself (`tcp_md5::protect_socket`), and no other test
     // in this binary configures a required MD5 key, so no other thread
