@@ -53,7 +53,8 @@ enum Command {
     Judge {
         #[command(flatten)]
         judge: JudgeArgs,
-        /// Scenarios to run, one deployment each; `all` for every one.
+        /// Scenarios to run, one deployment each; `all` for every one but
+        /// the router's maximum-prefix limit, and `limits` for those.
         #[arg(long, value_delimiter = ',', default_value = "low")]
         scenario: Vec<String>,
         /// A deliberate defect the run must catch: drop:N, community:N,
@@ -71,7 +72,8 @@ enum Command {
         /// duplicate-UPDATE control (`just lab-judge-controls` builds it).
         #[arg(long)]
         mutant_image: String,
-        /// The scenario the controls run.
+        /// The scenario the controls run; `limits` for the controls of the
+        /// maximum-prefix scenarios instead.
         #[arg(long, default_value = "low")]
         scenario: String,
     },
@@ -345,7 +347,9 @@ async fn judge_controls(a: &JudgeArgs, mutant_image: &str, scenario: &str) -> Ex
     use ironbgp_lab::judge::driver::Mutant;
     use ironbgp_lab::judge::scenarios::Scenario;
     let run = async {
-        let s = ironbgp_lab::judge::scenarios::select(&[scenario.to_owned()], a.router)?;
+        let limits = scenario == "limits";
+        let s = if limits { "low" } else { scenario };
+        let s = ironbgp_lab::judge::scenarios::select(&[s.to_owned()], a.router)?;
         let [s] = s[..] else {
             return Err("--scenario: one".to_owned());
         };
@@ -502,6 +506,44 @@ async fn judge_controls(a: &JudgeArgs, mutant_image: &str, scenario: &str) -> Ex
                 ("short-read-cut", Some(Mutant::ShortRead(1)), s, &[]),
                 ("short-read-route", Some(Mutant::ShortRead(2)), s, &[]),
             ]);
+        }
+        if limits {
+            // The router's maximum-prefix limit: a router without the limit,
+            // one that ends the session where it should not, a controller
+            // that never goes below the limit again, and ironbgpd without
+            // its own.
+            let case = |name, m, s| (name, m, s, &[][..]);
+            cases = vec![
+                case("limit-baseline", None, Scenario::LimitTeardown),
+                case(
+                    "no-router-limit",
+                    Some(Mutant::RouterLimit(1)),
+                    Scenario::LimitTeardown,
+                ),
+                case(
+                    "warn-ends-session",
+                    Some(Mutant::RouterLimit(2)),
+                    Scenario::LimitWarn,
+                ),
+                case(
+                    "never-below",
+                    Some(Mutant::LimitNoWithdraw(1)),
+                    Scenario::LimitTimer,
+                ),
+                case("own-baseline", None, Scenario::LimitOwn),
+                case(
+                    "no-own-limit",
+                    Some(Mutant::NoOwnLimit(1)),
+                    Scenario::LimitOwn,
+                ),
+            ];
+            if Scenario::LimitDiscard.runs_on(a.router) {
+                cases.push(case(
+                    "discard-ends-session",
+                    Some(Mutant::RouterLimit(2)),
+                    Scenario::LimitDiscard,
+                ));
+            }
         }
         let mut table = Vec::new();
         let mut ok = true;
