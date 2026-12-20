@@ -71,7 +71,7 @@ pub(crate) const WAITING_CHECKS: usize = 64;
 pub(super) const LOSS_LOOKS: usize = 64;
 
 /// The deliberate defects read here, each a part of ADR-101's mechanism left
-/// out. See [`mutants`](super::mutants) for what each does.
+/// out. See `daemon/mutants.rs` for what each does.
 #[derive(Clone, Copy)]
 pub(super) enum Fault {
     ChangeAheadTimedNow,
