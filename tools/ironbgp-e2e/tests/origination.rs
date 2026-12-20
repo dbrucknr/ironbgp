@@ -502,7 +502,7 @@ async fn batch_withdraw_removes_specified_prefixes() {
     let listed: BTreeSet<String> = listed
         .expect("list_originated_routes failed")
         .into_iter()
-        .map(|route| route.prefix)
+        .map(|route| route.prefix.to_string())
         .collect();
     let want = KEPT.iter().chain(&AFTER).map(|p| (*p).to_owned());
     assert_eq!(listed, want.collect());

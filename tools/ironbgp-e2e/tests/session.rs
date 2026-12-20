@@ -524,13 +524,13 @@ async fn sigterm_shutdown_has_a_gr_helper_drop_our_routes_at_once() {
     );
 }
 
-/// RFC 4724 §4.2 has a peer retain our routes only if we "advertised the
-/// Graceful Restart Capability". Without `graceful_restart_time` we do not,
-/// so when the session is lost GoBGP drops our routes, although it would
-/// itself do Graceful Restart.
+/// RFC 4724 §4.2 has a peer retain our routes only "for all the address families
+/// that were previously received in the Graceful Restart Capability". Without
+/// `graceful_restart_time` ours names none, so when the session is lost GoBGP
+/// drops our routes, although it would itself do Graceful Restart.
 ///
 /// SIGKILL, so no NOTIFICATION explains it: after one GoBGP drops the routes
-/// with Graceful Restart too. With the capability GoBGP keeps them for the
+/// with Graceful Restart too. With the families named GoBGP keeps them for the
 /// whole restart time after the same SIGKILL, as
 /// [`gr_helper_gobgp_holds_routes_during_restart_window`] shows over 20 s.
 #[tokio::test]
@@ -546,12 +546,15 @@ async fn no_gr_gobgp_drops_our_routes_when_the_session_is_lost() {
     wait_for_gobgp_rib_entry(&h.gobgpd_id, "192.0.2.0/24", Duration::from_secs(15))
         .await
         .expect("GoBGP did not receive 192.0.2.0/24 from ironbgpd within 15 s");
+    // The capability is there for End-of-RIB (RFC 4724 §4), with no family in it
+    // and a Restart Time of 0, which GoBGP leaves out.
     let at_gobgp = gobgp_neighbor(&h.gobgpd_id, h.ironbgpd_ip.into());
-    assert_eq!(
-        gobgp_received_restart_flags(&at_gobgp),
-        None,
-        "Graceful Restart is not configured, so it must not be advertised"
-    );
+    let capabilities = at_gobgp["state"]["remote_cap"].as_array().expect("a list");
+    let restart: Vec<_> = capabilities
+        .iter()
+        .filter_map(|cap| cap["Cap"].get("GracefulRestart"))
+        .collect();
+    assert_eq!(restart, [&serde_json::json!({})], "{at_gobgp}");
 
     let killed_at = tokio::time::Instant::now();
     let killed = Command::new("docker")
