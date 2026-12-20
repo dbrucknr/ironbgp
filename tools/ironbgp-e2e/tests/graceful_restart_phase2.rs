@@ -31,8 +31,8 @@ use ironbgp_client::{
 };
 use ironbgp_e2e::{
     FrrHarness, GR_DROPPED_PREFIX, GR_KEPT_PREFIX, GrReconnectHarness, Harness, docker_output,
-    wait_for_gobgp_rib_entry, wait_for_gobgp_rib_withdrawn, wait_for_log_lines, wait_for_route,
-    wait_for_route_withdrawn,
+    gobgp_neighbor, gobgp_received_restart_flags, wait_for_gobgp_rib_entry,
+    wait_for_gobgp_rib_withdrawn, wait_for_log_lines, wait_for_route, wait_for_route_withdrawn,
 };
 
 /// RFC 4724 §4.2 — when a GR-capable peer disconnects via unclean TCP
@@ -143,100 +143,77 @@ async fn gr_phase2_eor_prunes_stale_routes_not_refreshed_by_peer() {
         .expect("the re-announced route did not survive End-of-RIB");
 }
 
-/// RFC 4724 §4.2 — a clean peer termination (BGP NOTIFICATION) must flush
-/// routes immediately, not enter the GR hold-window.
-///
-/// Sequence:
-/// 1. GoBGP announces 203.0.113.1/32.
-/// 2. ironbgpd sends a CEASE NOTIFICATION by removing the peer via gRPC
-///    (`remove_peer`), which triggers a clean BGP session teardown.
-/// 3. The route must be withdrawn immediately — the GR window must NOT open
-///    because the session ended cleanly.
-///
-/// Note: `docker stop` (SIGTERM) causes GoBGP to send a Cease NOTIFICATION
-/// before exiting, so it qualifies as a clean termination from ironbgpd's
-/// perspective.
-#[tokio::test]
-async fn gr_phase2_clean_disconnect_flushes_routes_immediately() {
-    let mut h = Harness::new_gr_peer(10).await;
+/// The Restart Time of a peer whose routes must go at once: if ironbgpd opened
+/// the restart window instead, they would stay for this long, far beyond
+/// [`FLUSHED_WITHIN`].
+const LONG_RESTART: u16 = 120;
+const FLUSHED_WITHIN: Duration = Duration::from_secs(15);
 
-    h.gobgp_announce("203.0.113.1/32", "10.0.0.1");
-    wait_for_route(&mut h.client, "203.0.113.1/32", Duration::from_secs(10))
+/// GoBGP announces `prefix`, then stops on SIGTERM with a NOTIFICATION of
+/// `error_subcode`, and ironbgpd flushes the route without a restart window.
+async fn flushed_after_gobgp_stops(mut h: Harness, prefix: &str, error_subcode: u8) {
+    h.gobgp_announce(prefix, "10.0.0.1");
+    wait_for_route(&mut h.client, prefix, Duration::from_secs(10))
         .await
-        .expect("203.0.113.1/32 did not appear in Loc-RIB within 10 s");
+        .expect("the route did not appear in the Loc-RIB within 10 s");
+    let peer = h.client.get_peer(h.peer.into()).await.expect("get_peer");
+    assert_eq!(
+        peer.peer_gr_restart_time,
+        u32::from(LONG_RESTART),
+        "without Graceful Restart every session loss flushes"
+    );
 
-    // `docker stop` (no --time=0) sends SIGTERM; GoBGP sends a CEASE
-    // NOTIFICATION before exiting → ironbgpd receives TerminationReason::Notification.
-    //
-    // Safety invariant: this harness uses write_daemon_config (graceful_restart_time = 0),
-    // so we_have_n_bit = false and the RFC 8538 notification-mode GR path never fires.
-    // The GoBGP config also lacks `notification-enabled = true`, so GoBGP is not in
-    // notification_capable_peers.  Both layers independently ensure routes flush immediately.
-    // If you add RFC 8538 e2e coverage, use a separate harness that enables GR on both sides.
-    Command::new("docker")
+    let stopped_at = tokio::time::Instant::now();
+    let stopped = Command::new("docker")
         .args(["stop", &h.gobgpd_id])
         .status()
         .expect("docker stop gobgpd");
+    assert!(stopped.success(), "docker stop gobgpd failed: {stopped}");
 
-    // Route must be withdrawn quickly — no GR window should be opened.
-    // Allow 10 s for hold-timer to fire and for ironbgpd to process the
-    // clean disconnect.
-    wait_for_route_withdrawn(&mut h.client, "203.0.113.1/32", Duration::from_secs(15))
+    let left = (stopped_at + FLUSHED_WITHIN) - tokio::time::Instant::now();
+    wait_for_route_withdrawn(&mut h.client, prefix, left)
         .await
-        .expect(
-            "203.0.113.1/32 was not withdrawn after a clean BGP disconnect; \
-             ironbgpd should not have opened a GR window for a NOTIFICATION-terminated session",
-        );
+        .expect("ironbgpd kept the route of a peer that closed with this NOTIFICATION");
+    // Not another kind of loss: the NOTIFICATION this test is about.
+    let expected = format!("error_code=6 error_subcode={error_subcode}");
+    wait_for_log_lines(&h.ironbgpd_id, &expected, 1, Duration::from_secs(5))
+        .await
+        .expect("the session did not end with the expected Cease");
 }
 
-/// RFC 8538 §5 — `CEASE/Hard Reset` bypasses the GR window even when both
-/// sides have negotiated the N-bit.
+/// RFC 4724 §4 — "the normal BGP procedures MUST be followed when the TCP
+/// session terminates due to the sending or receiving of a BGP NOTIFICATION
+/// message": no restart window, although the peer does Graceful Restart.
 ///
-/// GoBGP correctly sends `CEASE/Hard Reset` (subcode 9) on any
-/// shutdown when `notification-enabled = true` is configured — this is the
-/// RFC 8538 §5 "permanent shutdown" signal meaning "do not enter GR for me."
-/// ironbgpd must detect the Hard Reset subcode and flush routes immediately
-/// despite the N-bit being set on both sides.
+/// GoBGP stops with Cease / Peer De-configured (RFC 4486 §4, subcode 3). The
+/// "N" bit, which would change the rule (RFC 8538 §4), is set by neither side:
+/// ironbgpd has no `graceful_restart_time` here, GoBGP no
+/// `notification-enabled`.
+#[tokio::test]
+async fn gr_phase2_clean_disconnect_flushes_routes_immediately() {
+    let h = Harness::new_gr_peer(LONG_RESTART).await;
+    flushed_after_gobgp_stops(h, "203.0.113.1/32", 3).await;
+}
+
+/// RFC 8538 §3.2 — on a Hard Reset "the speaker MUST terminate the BGP session
+/// following the standard procedures in [RFC4271]", so without a restart
+/// window, even with the "N" bit exchanged.
 ///
-/// This test validates the end-to-end RFC 8538 Hard Reset path:
-/// 1. Both GoBGP and ironbgpd negotiate the N-bit (GoBGP via
-///    `notification-enabled = true`; ironbgpd via `graceful_restart_time > 0`).
-/// 2. GoBGP announces 203.0.113.3/32.
-/// 3. `docker stop` → GoBGP sends `CEASE/Hard Reset` (subcode 9).
-///    ironbgpd sees `TerminationReason::Notification(HardReset)`.
-///    Per RFC 8538 §5, Hard Reset MUST NOT open a GR window regardless of
-///    N-bit negotiation.
-/// 4. Route must be flushed immediately — the N-bit does NOT prevent flush on
-///    Hard Reset.
-///
-/// The positive path (non-HardReset CEASE + N-bit → GR window opens) is
-/// covered by the unit tests and by `ironbgpd`'s `tests/gr_notification.rs`
-/// (the real binary against a scripted peer): no container peer sends such a
-/// NOTIFICATION on stop. See `gr_phase2_frr_stop_without_notification_opens_gr_window`.
+/// GoBGP stops with Cease / Hard Reset (subcode 9, RFC 8538 §3.1) when "N" was
+/// exchanged. Any other NOTIFICATION would open the window (§4): the unit
+/// tests and `ironbgpd`'s `tests/gr_notification.rs` (the real binary against a
+/// scripted peer) cover that, as no container peer sends one on stop. See
+/// `gr_phase2_frr_stop_without_notification_opens_gr_window`.
 #[tokio::test]
 async fn gr_phase2_rfc8538_hard_reset_bypasses_gr_window() {
-    let mut h = Harness::new_rfc8538_gr(10).await;
-
-    h.gobgp_announce("203.0.113.3/32", "10.0.0.1");
-    wait_for_route(&mut h.client, "203.0.113.3/32", Duration::from_secs(10))
-        .await
-        .expect("203.0.113.3/32 did not appear in Loc-RIB within 10 s");
-
-    // docker stop → GoBGP sends CEASE/Hard Reset (subcode 9).
-    // Both sides have N-bit, but Hard Reset MUST NOT open a GR window.
-    Command::new("docker")
-        .args(["stop", &h.gobgpd_id])
-        .status()
-        .expect("docker stop gobgpd");
-
-    // Route must be withdrawn quickly — Hard Reset overrides the N-bit.
-    // Allow 10 s for ironbgpd to process the Hard Reset and flush.
-    wait_for_route_withdrawn(&mut h.client, "203.0.113.3/32", Duration::from_secs(10))
-        .await
-        .expect(
-            "203.0.113.3/32 was not flushed after CEASE/Hard Reset; \
-             RFC 8538 §5 requires Hard Reset to bypass the GR window regardless of N-bit",
-        );
+    let h = Harness::new_rfc8538_gr(LONG_RESTART).await;
+    let at_gobgp = gobgp_neighbor(&h.gobgpd_id, h.ironbgpd_ip.into());
+    assert_eq!(
+        gobgp_received_restart_flags(&at_gobgp),
+        Some(4),
+        "GoBGP did not receive the \"N\" bit: {at_gobgp}"
+    );
+    flushed_after_gobgp_stops(h, "203.0.113.3/32", 9).await;
 }
 
 /// RFC 4724 §4.2 with the RFC 8538 "N" bit exchanged — end-to-end check that
