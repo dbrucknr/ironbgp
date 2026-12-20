@@ -132,7 +132,9 @@ fn batch_prefixes(routes: u32, mixed: bool, random: bool) -> Vec<String> {
     };
     let n = u64::from(routes);
     let step = if random {
-        (n * 618 / 1000..).find(|&s| s > 0 && gcd(s, n) == 1).unwrap()
+        (n * 618 / 1000..=n)
+            .find(|&s| s > 0 && gcd(s, n) == 1)
+            .unwrap_or(1)
     } else {
         1
     };
