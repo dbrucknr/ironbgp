@@ -49,6 +49,12 @@ pub(crate) enum Mutant {
     /// selection after an insert or a withdrawal looks it up once more, as
     /// before #522.
     PrefixLookedUpAgain,
+    /// An `UnsentIndex` drops a time taken over a whole subtree when a change
+    /// passes through, instead of handing it to the nodes below (ADR-101).
+    UnsentCapNotPassedDown,
+    /// An `UnsentIndex` forgets that part of a route has been waiting longer
+    /// than the rest (ADR-101).
+    UnsentPartForgotten,
 }
 
 #[cfg(test)]

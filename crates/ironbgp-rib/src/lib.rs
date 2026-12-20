@@ -17,6 +17,7 @@ pub mod outbound;
 mod peer;
 mod resolution_watch;
 mod route;
+pub mod unsent;
 
 #[cfg(test)]
 mod prop_tests;
@@ -31,3 +32,4 @@ pub use intern::RareAttrsInterner;
 pub use loc_rib::{BestPathChange, LocRib, RibView};
 pub use peer::PeerId;
 pub use route::{EffectiveRouterId, RareAttrs, Route, RouteBuilder, Staleness};
+pub use unsent::UnsentIndex;
