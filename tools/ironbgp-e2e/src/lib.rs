@@ -4290,6 +4290,102 @@ pub async fn wait_for_gobgp_rib_entry_v6(
     }
 }
 
+/// One path GoBGP holds for a prefix, as it decoded it from the UPDATE: what
+/// the peer has, not what ironbgpd says it sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GobgpPath {
+    /// The type code of every path attribute GoBGP kept, sorted: comparing it
+    /// shows one that should not be there. GoBGP drops some on receipt, such
+    /// as a LOCAL_PREF from an external peer, so it says nothing about those.
+    pub attribute_types: Vec<u64>,
+    /// RFC 4271 §4.3: 0 is IGP, 1 is EGP, 2 is INCOMPLETE.
+    pub origin: u64,
+    /// From `NEXT_HOP`, or from `MP_REACH_NLRI` (RFC 4760 §3).
+    pub next_hop: IpAddr,
+    pub med: Option<u64>,
+    /// Sorted; empty without the attribute.
+    pub communities: Vec<u64>,
+}
+
+/// Every path `container`'s GoBGP holds for `prefix`, from
+/// `gobgp global rib -j`.
+///
+/// # Panics
+///
+/// Panics if the RIB cannot be read, or a path in it lacks a mandatory
+/// attribute: neither says anything about the route.
+#[must_use]
+pub fn gobgp_paths(container: &str, prefix: &str) -> Vec<GobgpPath> {
+    let family = if prefix.contains(':') { "ipv6" } else { "ipv4" };
+    let out = std::process::Command::new("docker")
+        .args(["exec", container])
+        .args(["gobgp", "global", "rib", "-j", "-a", family])
+        .output()
+        .expect("docker exec gobgp global rib");
+    assert!(out.status.success(), "gobgp global rib failed: {out:?}");
+    let rib: serde_json::Value = serde_json::from_slice(&out.stdout).expect("gobgp prints JSON");
+    let Some(paths) = rib.as_object().expect("a RIB object").get(prefix) else {
+        return Vec::new();
+    };
+    let paths = paths.as_array().expect("a list of paths");
+    paths.iter().map(gobgp_path).collect()
+}
+
+fn gobgp_path(path: &serde_json::Value) -> GobgpPath {
+    let attributes = path["attrs"].as_array().expect("path attributes");
+    let attribute = |code: u64| attributes.iter().find(|a| a["type"] == code);
+    let mut attribute_types: Vec<u64> = attributes
+        .iter()
+        .map(|a| a["type"].as_u64().expect("an attribute has a type"))
+        .collect();
+    attribute_types.sort_unstable();
+    let mut communities: Vec<u64> = attribute(8).map_or_else(Vec::new, |a| {
+        let values = a["communities"].as_array().expect("a list of communities");
+        let values = values.iter().map(|c| c.as_u64().expect("a number"));
+        values.collect()
+    });
+    communities.sort_unstable();
+    GobgpPath {
+        attribute_types,
+        origin: attribute(1)
+            .and_then(|a| a["value"].as_u64())
+            .unwrap_or_else(|| panic!("no ORIGIN: {path}")),
+        next_hop: attribute(3)
+            .or_else(|| attribute(14))
+            .and_then(|a| a["nexthop"].as_str())
+            .and_then(|a| a.parse().ok())
+            .unwrap_or_else(|| panic!("no next hop: {path}")),
+        med: attribute(4).map(|a| a["metric"].as_u64().expect("a MED has a metric")),
+        communities,
+    }
+}
+
+/// Waits until `want` is the one path `container`'s GoBGP holds for `prefix`.
+///
+/// # Panics
+///
+/// Panics with what GoBGP holds if that is not so within `timeout`, and as
+/// [`gobgp_paths`] does.
+pub async fn wait_for_only_gobgp_path(
+    container: &str,
+    prefix: &str,
+    want: &GobgpPath,
+    timeout: Duration,
+) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let held = gobgp_paths(container, prefix);
+        if held == std::slice::from_ref(want) {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{prefix}: after {timeout:?} GoBGP holds {held:#?}, expected only {want:#?}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
 /// Reads one `gobgp [-a FAMILY] global rib -j` observation: whether `prefix`
 /// is in GoBGP's global RIB.
 ///
