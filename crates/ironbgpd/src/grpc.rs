@@ -1728,19 +1728,19 @@ fn parse_originate_request(
     })?;
     let required = next_hop_required(&req)?;
 
-    let next_hop_ip: Ipv4Addr = req.next_hop.parse().map_err(|_| {
-        Status::invalid_argument(format!("'{}' is not a valid IPv4 next-hop", req.next_hop))
-    })?;
+    let next_hop_ip =
+        crate::originated_next_hop::parse_next_hop_v4(&req.next_hop).map_err(|why| {
+            Status::invalid_argument(format!(
+                "'{}' is not a valid IPv4 next-hop: {why}",
+                req.next_hop
+            ))
+        })?;
 
     let origin = match proto::Origin::try_from(req.origin) {
         Ok(proto::Origin::Igp) => Origin::Igp,
         Ok(proto::Origin::Egp) => Origin::Egp,
         _ => Origin::Incomplete,
     };
-
-    if next_hop_ip.is_unspecified() {
-        return Err(Status::invalid_argument("next_hop must not be 0.0.0.0"));
-    }
 
     let communities: Vec<Community> = req.communities.into_iter().map(Community::from).collect();
 
