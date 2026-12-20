@@ -582,7 +582,7 @@ message ListRoutesResponse {
 }
 
 message ListCandidatesRequest {
-  /// Prefix in CIDR notation for which to list all candidate routes.
+  /// IPv4 or IPv6 prefix in CIDR notation for which to list all candidate routes.
   string prefix = 1;
 }
 
