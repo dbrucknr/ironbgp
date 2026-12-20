@@ -405,7 +405,8 @@ on FRR, Cisco XRd and Juniper vJunos-router):
 - **Here**: both limits below the router's, by more than the largest
   replacement. A controller that announces new blocks before it withdraws the
   old ones needs room for both at once, or the call is refused; it can also
-  withdraw first, or replace in smaller calls. Keep `automatic_retry_limit = 0`.
+  replace in smaller calls, or withdraw first and leave the addresses uncovered
+  for a moment. Keep `automatic_retry_limit = 0`.
 - **On the router**, as a second line of defence, an action that keeps the
   session: `maximum-prefix N discard-extra-paths` on IOS XR (not together with
   `soft-reconfiguration inbound`), `accepted-prefix-limit { maximum N;
