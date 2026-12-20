@@ -27,4 +27,5 @@ others that never existed under those names.
 - `scripts/check-docs.py` (the CI Book job) now fails when one of these
   documents cites a test that no `fn` in the workspace defines. Deliberate
   exceptions (a fix's history, BIRD and kernel functions) are listed per
-  document in the script, and an entry no longer cited fails too.
+  document in the script; an entry for an `RFC.md` that is no longer cited
+  fails too.

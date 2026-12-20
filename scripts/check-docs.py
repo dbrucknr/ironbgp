@@ -267,8 +267,10 @@ PROTO_FIELD = re.compile(r"\b([a-z_]\w*)\s*=\s*\d+;")
 TEST_NAME = re.compile(r"(?:test|prop)_[a-z0-9_]+|[a-z][a-z0-9]*(?:_[a-z0-9]+){2,}")
 # Names cited on purpose although nothing in the workspace defines them, per
 # document: the history of a fix (the test or function it replaced), code
-# outside this repository, a proposal. Every entry must still be cited, so the
-# list cannot outlive what it excuses.
+# outside this repository, a proposal. An entry for an RFC.md must still be
+# cited, so the list cannot outlive what it excuses. RFC_AUDIT.md is an
+# append-only log, which open pull requests add to, so its entries may come
+# before the text that cites them.
 CITATION_ALLOWLIST = {
     # The status key's placeholder in every RFC.md.
     "*": {"test_name"},
@@ -297,6 +299,21 @@ CITATION_ALLOWLIST = {
         # Outside this repository: BIRD, and the Linux kernel.
         "bgp_decode_attrs",
         "fib_table_delete",
+        # The pilot-profile pass (PR #685) records the stale citations it
+        # found, by name; and a setting's row label in docs/src/deploy/pilot.md.
+        "missing_origin_returns_notification_data_type_code_1",
+        "test_capability_route_refresh_in_open",
+        "test_cease_subcodes_all_defined",
+        "test_capability_tlv_roundtrip",
+        "test_unsupported_capability_notification",
+        "test_fsm_error_subcodes_all_defined",
+        "test_capability_four_byte_asn_in_open",
+        "test_open_my_as_uses_as_trans_for_4byte_asn",
+        "test_route_refresh_subtype_*",
+        "test_capability_extended_message_parsed",
+        "test_attr_*",
+        "test_on_established_ipv6_capable_peer_receives_both_eors",
+        "well_known_communities",
     },
     "crates/ironbgp-rib/RFC.md": {
         # History: the test that asserted the corrected behaviour.
@@ -383,6 +400,8 @@ def citation_checks() -> list:
                         "(or, for a name not starting test_/prop_, no other "
                         "item) in the workspace defines"
                     )
+        if rel == "RFC_AUDIT.md":
+            continue
         for name in sorted(allowed - used):
             errors.append(f"{rel}: allowlisted `{name}` is no longer cited; remove the entry")
     return errors
