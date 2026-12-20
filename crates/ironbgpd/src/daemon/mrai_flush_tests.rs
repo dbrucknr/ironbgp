@@ -518,3 +518,101 @@ fn suppressed_replacement_then_withdrawal_sends_only_withdrawal_v6() {
     expire_mrai_and_flush(&mut state);
     assert!(sent_to_b(&mut state, &mut rx).is_empty());
 }
+
+// ── A peer that holds nothing is made to wait for nothing (#673) ─────────────
+//
+// RFC 4271 §9.2.1.1 separates "two UPDATE messages sent by a BGP speaker to a
+// peer" for one destination, and a withdrawal resets it here (the recorded
+// deviation of `crates/ironbgpd/RFC.md`: "announce, withdraw, announce within
+// the interval sends all three at once"). That is so whatever withdrew the
+// route, not only an UPDATE from its source.
+
+/// How A's route is taken from B.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Gone {
+    /// A withdraws it: the path that always cleared the stamp.
+    Withdrawn,
+    /// A's session is lost (`repropagate_peer_prefixes_v4`/`_v6`).
+    SessionLost,
+    /// It was stale and A did not send it again (`prune_stale_nlri`).
+    Pruned,
+}
+
+/// A's route reaches B, goes, and the prefix is announced again inside B's
+/// interval, by this daemon. `None` if B is told at once.
+fn held_back_after(gone: Gone, v6: bool) -> Option<String> {
+    let (mut state, mut rx) = established();
+    let a = IpAddr::V4(PEER_A);
+    let announces = |told: &[UpdateMessage]| {
+        if v6 {
+            !announced_paths_v6(told).is_empty()
+        } else {
+            told.iter().any(|u| u.announced.contains(&n4()))
+        }
+    };
+    state.on_route_update(
+        a,
+        if v6 {
+            announce_v6(&[])
+        } else {
+            announce_v4(&[])
+        },
+    );
+    assert!(announces(&sent_to_b(&mut state, &mut rx)));
+    match (gone, v6) {
+        (Gone::Withdrawn, false) => drop(state.on_route_update(a, withdraw_v4())),
+        (Gone::Withdrawn, true) => drop(state.on_route_update(a, withdraw_v6())),
+        (Gone::SessionLost, _) => {
+            state.on_terminated(a, super::TerminationReason::Unclean, true);
+        }
+        (Gone::Pruned, false) => state.prune_stale_nlri(a, &[n4()].into()),
+        (Gone::Pruned, true) => state.prune_stale_nlri_v6(a, &[n6()].into()),
+    }
+    // The premise: B was told that it is gone.
+    let told = sent_to_b(&mut state, &mut rx);
+    assert!(
+        withdraws_v6(&told) || told.iter().any(|u| u.withdrawn.contains(&n4())),
+        "{told:?}"
+    );
+    if v6 {
+        state.originate_route_v6(
+            ironbgp_rib::RouteBuilder::new(n6(), Origin::Igp, AsPath::new())
+                .next_hop(NextHop::V6(NH_V6))
+                .peer_type(PeerType::Local)
+                .build(),
+        );
+    } else {
+        state.originate_route(
+            ironbgp_rib::RouteBuilder::new(n4(), Origin::Igp, AsPath::new())
+                .next_hop(NextHop::V4(NH_V4))
+                .peer_type(PeerType::Local)
+                .build(),
+        );
+    }
+    let told = sent_to_b(&mut state, &mut rx);
+    (!announces(&told)).then(|| format!("{gone:?} v6={v6}: held={}", state.has_mrai_pending()))
+}
+
+fn held_back(ways: &[Gone]) -> Vec<String> {
+    ways.iter()
+        .flat_map(|&gone| [false, true].map(|v6| held_back_after(gone, v6)))
+        .flatten()
+        .collect()
+}
+
+#[test]
+fn an_announcement_is_not_held_once_the_peers_route_is_gone() {
+    let held = held_back(&[Gone::Withdrawn, Gone::SessionLost, Gone::Pruned]);
+    assert!(held.is_empty(), "{held:#?}");
+}
+
+/// Negative control: with the stamp alone deciding, as before, the two paths
+/// that do not go through the gate fail, in both families, and the one that
+/// does is not affected.
+#[test]
+fn control_a_trusted_stamp_holds_the_announcement() {
+    let _mutant = super::mutants::activate(super::mutants::Mutant::MraiTrustsStamp);
+    assert_eq!(held_back(&[Gone::Withdrawn]), Vec::<String>::new());
+    assert_eq!(held_back(&[Gone::SessionLost]).len(), 2);
+    assert_eq!(held_back(&[Gone::Pruned]).len(), 2);
+}
