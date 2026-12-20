@@ -505,8 +505,7 @@ fn status<A: IpAddress>(
     let send = matches!(verdict, Verdict::Send(_));
     let revisit = queue.revisits(&nlri).find(|&r| {
         let (Revisit::Walk(mode) | Revisit::FollowUp(mode)) = r;
-        let was_held = mode != WalkMode::Initial && held.is_some();
-        visit_owes(mode, was_held, verdict_kind(&verdict, held), send)
+        visit_owes(mode, held.is_some(), verdict_kind(&verdict, held), send)
     });
     match (queue.pending_entry(&nlri), revisit) {
         // The pump builds the UPDATE from the Adj-RIB-Out when it sends: the

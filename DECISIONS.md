@@ -7694,8 +7694,9 @@ list, no cursor and nothing to keep up to date: each time its turn comes, it ask
    waits. The removal remembers how far it has looked, so it looks at each route once, unless a
    walk begins or takes an earlier time meanwhile. This is needed for more than speed: a route
    too large for an UPDATE leaves the Adj-RIB-Out again, and a removal that went back to it would
-   do so for ever. The walk finds such a route decided when it
-   gets there.
+   do so for ever. The walk finds such a route decided when it gets there,
+   and owes only what has changed since: export policy may refuse by then what was sent. The system
+   model found a draft in which the initial walk missed that, so that the peer kept the route.
    A change ahead of a walk takes the walk's time. A loss lowers the time of a walk only if the
    walk has yet to reach a route that overlaps it and that the peer does not hold. A visit that
    finds a route the peer is not to have is a loss too. A withdrawal older than the last policy
@@ -7713,7 +7714,6 @@ list, no cursor and nothing to keep up to date: each time its turn comes, it ask
    holds back only a change to a route in the Adj-RIB-Out (ADR-091's amendment): a route that any
    path has taken out leaves nothing to wait for, whatever its stamp says. Four paths left one:
    the too-large route, a lost session, stale routes pruned, and a re-evaluation walk.
-
 7. **ROUTE-REFRESH.** A route whose withdrawal is pending when the peer asks for a refresh, and
    which comes back before that is sent, is sent again (RFC 2918 §4). The peer held it, so nothing
    was owed before, and evaluating an old withdrawal again (3) makes the sequence likely. Found by

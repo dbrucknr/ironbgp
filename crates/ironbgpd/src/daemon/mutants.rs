@@ -340,6 +340,10 @@ pub(crate) enum Mutant {
     EndOfRibAtTimeout,
 
     // daemon/walk.rs
+    /// The initial walk forgets that a withdrawal that waited has visited a
+    /// prefix ahead of it: if export policy refuses the route by then, the peer
+    /// keeps it.
+    EarlyVisitForgotten,
     /// An export re-evaluation pass (a policy or VRP change) owes nothing for
     /// a prefix it withdraws from the Adj-RIB-Out: the withdrawal is never
     /// sent, so the peer keeps a route the new policy refuses.
