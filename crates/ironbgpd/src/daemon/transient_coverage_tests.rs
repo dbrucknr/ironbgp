@@ -24,10 +24,11 @@ use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
+use ironbgp_policy::DefaultAction;
 use ironbgp_rib::RouteBuilder;
 use ironbgp_session::message::{Capability, PathAttribute, Prefix, UpdateMessage};
 use ironbgp_session::transport::{TerminationReason, UPDATE_CHANNEL, UpdateSender};
-use ironbgp_types::{AfiSafi, AsPath, NextHop, Nlri, Origin, PeerType};
+use ironbgp_types::{AfiSafi, AsPath, Community, NextHop, Nlri, Origin, PeerType};
 use tokio::sync::mpsc;
 
 use super::DaemonState;
@@ -421,11 +422,10 @@ fn short_holds(world: &mut World) {
     };
 }
 
-/// The new route is in the table and the old one is withdrawn while a new
-/// session's initial walk has sent the old and not yet reached the new. (The
-/// peer keeps nothing from the last session: no Graceful Restart.)
-#[test]
-fn no_gap_when_the_old_route_is_withdrawn_during_the_initial_walk() {
+/// The old and the new route are in the table, far apart, and `begin` starts a
+/// walk of it. The old one is withdrawn when the walk has sent it and has not
+/// yet reached the new.
+fn withdrawn_during_a_walk(begin: fn(&mut World)) -> Vec<String> {
     let mut failed = vec![];
     for (fam, old, new, address) in [
         (Fam::V4, "10.0.0.0/8", "10.200.0.1/32", "10.200.0.1"),
@@ -444,7 +444,9 @@ fn no_gap_when_the_old_route_is_withdrawn_during_the_initial_walk() {
         world.originate(new, 6);
         world.drain();
 
-        world.restart(2, false);
+        begin(&mut world);
+        // The premise: the peer holds nothing when the walk starts.
+        assert!(!world.peer.covers(address));
         while !world.peer.covers(address) {
             match world.rx.try_recv() {
                 Ok(update) => world.peer.apply(&update),
@@ -465,6 +467,28 @@ fn no_gap_when_the_old_route_is_withdrawn_during_the_initial_walk() {
             ));
         }
     }
+    failed
+}
+
+/// A new session's initial walk. (The peer keeps nothing from the last
+/// session: no Graceful Restart.)
+#[test]
+fn no_gap_when_the_old_route_is_withdrawn_during_the_initial_walk() {
+    let failed = withdrawn_during_a_walk(|world| world.restart(2, false));
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// The walk after export policy changes from reject to accept: from that
+/// moment the whole table is to be at the peer, so what the walk has not
+/// reached is as unsent as in an initial walk.
+#[test]
+fn no_gap_when_the_old_route_is_withdrawn_during_a_policy_walk() {
+    let failed = withdrawn_during_a_walk(|world| {
+        let peer = IpAddr::V4(PEER);
+        world.state.set_export_default(peer, DefaultAction::Reject);
+        world.drain();
+        world.state.set_export_default(peer, DefaultAction::Accept);
+    });
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
@@ -667,6 +691,102 @@ fn no_gap_when_unsent_changes_change_again() {
                     failed.push(format!("{fam:?} batches={batches} {name}: {gaps:?}"));
                 }
             }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+// ── Routes too large for one UPDATE ──────────────────────────────────────────
+
+impl World {
+    /// `OriginateRoute` with more communities than a 4096-octet UPDATE holds
+    /// (1,100 of 4 octets each).
+    fn originate_too_large(&mut self, prefix: &str) {
+        fn grown<A: ironbgp_types::IpAddress>(
+            mut route: ironbgp_rib::Route<A>,
+        ) -> ironbgp_rib::Route<A> {
+            route.rare_mut().communities = (0..1100)
+                .map(|c| Community::new(0xFC00_0000 + c))
+                .collect::<Vec<_>>()
+                .into();
+            route
+        }
+        match prefix.parse() {
+            Ok(n) => self.state.originate_route(grown(route(n, "192.0.2.1", 5))),
+            Err(_) => self.state.originate_route_v6(grown(route(
+                prefix.parse().unwrap(),
+                "2001:db8::1",
+                5,
+            ))),
+        }
+    }
+}
+
+/// RFC 4271 §9.2: a route that does not fit "MUST not" be advertised, and RFC
+/// 8654 §4: "if the NLRI was previously advertised to that peer, it must be
+/// withdrawn from service". That withdrawal is made after the halves, which
+/// cover the block, so it must not be sent before them.
+#[test]
+fn no_gap_when_the_old_route_grows_too_large() {
+    let mut failed = vec![];
+    for fam in [Fam::V4, Fam::V6] {
+        let names = fam.names();
+        let mut world = World::new(1);
+        world.originate(names.whole, 5);
+        world.drain();
+        world.watched = names.addresses.to_vec();
+        // Fills the queue, which the peer does not read until the end.
+        world.originate(&fam.other(0), 1000);
+        for half in names.halves {
+            world.originate(half, 5);
+        }
+        world.originate_too_large(names.whole);
+        world.drain();
+        // The premise: the old route was withdrawn. The halves and the other
+        // block are what is left.
+        assert_eq!(world.peer.0.len(), 3, "final state");
+        for address in names.addresses {
+            assert!(world.peer.covers(address), "final state");
+        }
+        if !world.gaps.is_empty() {
+            failed.push(format!("{fam:?}: {:?}", world.gaps));
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// RFC 4271 §9.2.1.1 separates "two UPDATE messages sent" for a destination.
+/// None was sent for halves that did not fit, so their corrected versions are
+/// not held for `advertisement_interval`: they must be there before the block
+/// they replace goes.
+#[test]
+fn no_gap_when_a_route_once_too_large_replaces_the_old_one() {
+    let mut failed = vec![];
+    for fam in [Fam::V4, Fam::V6] {
+        let names = fam.names();
+        let mut world = World::new(64);
+        world.originate(names.whole, 5);
+        world.drain();
+        world.state.set_advertisement_interval(IpAddr::V4(PEER), 30);
+        for half in names.halves {
+            world.originate_too_large(half);
+        }
+        world.drain();
+        // The premise: the peer was sent nothing for the halves.
+        assert_eq!(world.peer.0.len(), 1);
+        for half in names.halves {
+            world.originate(half, 5);
+        }
+        world.drain();
+        world.watched = names.addresses.to_vec();
+        world.withdraw(names.whole);
+        world.drain();
+        if !world.gaps.is_empty() || !names.addresses.iter().all(|a| world.peer.covers(a)) {
+            failed.push(format!(
+                "{fam:?}: {:?}; held: {}",
+                world.gaps,
+                world.state.has_mrai_pending()
+            ));
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
