@@ -119,6 +119,7 @@ Read each gate's current state at the link, not here.
 | [PR-8], compatibility | None is promised between versions. This page doesn't meet that gate |
 | [PR-12], kernel routes | Only with `fib_install = true` |
 | [PR-13], limit on originated routes | Off until set. Not shown at the pilot's router |
+| [#277], block and unblock | Shown on a virtual FRR router, judged by traffic. Not at your router: that is #287 |
 | [#287], the router | The critical scenarios have not run on its hardware |
 | [#285], two speakers | [Rollback beside the incumbent](#beside-the-incumbent) relies on a block staying while either announces it |
 | [#284], comparison with the incumbent | The shadow phase is a manual version of it |
@@ -132,6 +133,8 @@ Go only when each box is ticked; record who ticked it and when.
       ([evidence checklist][checklist]).
 - [ ] Peak blocks < `max_originated_routes_v4`/`_v6` < the router's maximum-prefix limit, with
       headroom you chose, and memory **measured** at that count fits the host.
+- [ ] At the pilot's router, or the same software, traffic to a test address has been seen to stop on a
+      block and return on the unblock. If not, accept it in writing as part of [#287].
 - [ ] The rollback has been rehearsed in a lab, under load, and the [record](#rehearsal-record)
       kept. **Not done.**
 - [ ] `ironbgpd check <config>` exits `0` on the pilot host, as the daemon's user.
@@ -348,6 +351,7 @@ private.
 [#188]: https://github.com/dbrucknr/ironbgp/issues/188
 [#205]: https://github.com/dbrucknr/ironbgp/issues/205
 [#206]: https://github.com/dbrucknr/ironbgp/issues/206
+[#277]: https://github.com/dbrucknr/ironbgp/issues/277
 [#284]: https://github.com/dbrucknr/ironbgp/issues/284
 [#285]: https://github.com/dbrucknr/ironbgp/issues/285
 [#286]: https://github.com/dbrucknr/ironbgp/issues/286
