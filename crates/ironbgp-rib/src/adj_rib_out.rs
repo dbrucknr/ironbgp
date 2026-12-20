@@ -1912,6 +1912,17 @@ mod tests {
                     Owed::Nothing => "nothing",
                 };
                 proptest::prop_assert_eq!(got, want, "after {:?}: desired {:?}, peer {:?}", op, desired, peer);
+                let owes = match rib.owes(&n) {
+                    Owes::Announcement => "announce",
+                    Owes::Withdrawal => "withdraw",
+                    Owes::Nothing => "nothing",
+                };
+                proptest::prop_assert_eq!(owes, want, "owes, after {:?}", op);
+                proptest::prop_assert_eq!(
+                    rib.peer_holds(&n),
+                    peer.is_some(),
+                    "after {:?}: desired {:?}, peer {:?}", op, desired, peer
+                );
                 proptest::prop_assert!(rib.held_aside() <= 1);
                 if seen(desired) == seen(peer) && !refresh || desired.is_none() && peer.is_none() {
                     proptest::prop_assert_eq!(rib.held_aside(), 0, "kept aside with nothing owed");
