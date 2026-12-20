@@ -14,11 +14,11 @@ use std::{net::IpAddr, time::Duration};
 
 use ironbgp_client::{
     DaemonClient,
-    types::{Origin, OriginateRouteParams},
+    types::{LargeCommunity, Origin, OriginateRouteParams},
 };
 use ironbgp_e2e::{
-    Harness, wait_for_gobgp_rib_entry, wait_for_gobgp_rib_withdrawn, wait_for_route,
-    wait_for_route_withdrawn,
+    GobgpPath, Harness, wait_for_gobgp_rib_entry, wait_for_gobgp_rib_withdrawn,
+    wait_for_only_gobgp_path, wait_for_route, wait_for_route_withdrawn,
 };
 
 fn basic_params(prefix: &str) -> OriginateRouteParams {
@@ -33,6 +33,73 @@ fn basic_params(prefix: &str) -> OriginateRouteParams {
         med: None,
         next_hop_requirement: ironbgp_client::types::NextHopRequirement::default(),
     }
+}
+
+/// How long a change may take to show at the peer.
+const AT_PEER: Duration = Duration::from_secs(15);
+
+// Path attribute type codes: RFC 4271 §5.1, RFC 1997, RFC 4760 §3, RFC 8092 §3.
+const ORIGIN: u64 = 1;
+const AS_PATH: u64 = 2;
+const NEXT_HOP: u64 = 3;
+const MED: u64 = 4;
+const COMMUNITIES: u64 = 8;
+const MP_REACH_NLRI: u64 = 14;
+const LARGE_COMMUNITY: u64 = 32;
+
+/// A host route to originate over [`Harness::new_v6`], which carries both
+/// families over one external session.
+struct OriginatedFamily {
+    prefix: &'static str,
+    requested_next_hop: &'static str,
+    /// What the external peer is sent: our address, never the requested one.
+    sent_next_hop: IpAddr,
+}
+
+impl OriginatedFamily {
+    fn params(&self) -> OriginateRouteParams {
+        OriginateRouteParams {
+            next_hop: self.requested_next_hop.parse().unwrap(),
+            ..basic_params(self.prefix)
+        }
+    }
+
+    /// The attributes every route of this family has at an external peer
+    /// (RFC 4271 §5, RFC 4760 §3), with `others`; sorted.
+    fn attribute_types(&self, others: &[u64]) -> Vec<u64> {
+        let next_hop = match self.sent_next_hop {
+            IpAddr::V4(_) => NEXT_HOP,
+            IpAddr::V6(_) => MP_REACH_NLRI,
+        };
+        let mut types = vec![ORIGIN, AS_PATH, next_hop];
+        types.extend(others);
+        types.sort_unstable();
+        types
+    }
+}
+
+fn originated_families(h: &Harness) -> [OriginatedFamily; 2] {
+    let families = [
+        OriginatedFamily {
+            prefix: "192.0.2.128/32",
+            requested_next_hop: "10.0.0.1",
+            sent_next_hop: h.ironbgpd_ip.into(),
+        },
+        OriginatedFamily {
+            prefix: "2001:db8:1::80/128",
+            requested_next_hop: "::",
+            // `local_ipv6` in the harness's configuration.
+            sent_next_hop: "2001:db8::2".parse().unwrap(),
+        },
+    ];
+    for family in &families {
+        assert_ne!(
+            family.requested_next_hop.parse::<IpAddr>().unwrap(),
+            family.sent_next_hop,
+            "the test could not tell the two next hops apart"
+        );
+    }
+    families
 }
 
 /// An originated route must appear immediately in ironbgpd's own Loc-RIB.
@@ -202,48 +269,77 @@ async fn list_originated_routes_tracks_state() {
     assert_eq!(after_withdraw[0].prefix, "10.20.1.0/24");
 }
 
-/// Re-originating the same prefix replaces the previous route (idempotent
-/// upsert) in the Loc-RIB. GoBGP is checked for the first route only.
-/// RFC 4271 §9.1.2 — the selected route replaces "any route to the same destination" in the Loc-RIB.
+/// Re-originating a prefix with other attributes leaves the peer with one path,
+/// which has the new attributes and nothing of the old.
+///
+/// RFC 4271 §3.1: "Changing the attribute(s) of a route is accomplished by
+/// advertising a replacement route. The replacement route carries new (changed)
+/// attributes and has the same address prefix as the original route." §9: the
+/// new route "SHALL replace the older route in the Adj-RIB-In". So what only the
+/// first route had (its MED, its community, its large communities) has to go.
+///
+/// Our own Loc-RIB has the new route too, and `ListOriginatedRoutes` lists it once.
 #[tokio::test]
 async fn re_originate_same_prefix_replaces_route() {
-    let mut h = Harness::new().await;
+    const OLD_COMMUNITY: u32 = 0xFBF0_0001; // 64496:1
+    const NEW_COMMUNITY: u32 = 0xFBF0_0002; // 64496:2
+    let mut h = Harness::new_v6().await;
 
-    h.client
-        .originate_route(basic_params("10.30.0.0/24"))
-        .await
-        .expect("first originate failed");
-    wait_for_gobgp_rib_entry(&h.gobgpd_id, "10.30.0.0/24", Duration::from_secs(10))
-        .await
-        .expect("initial route did not appear in GoBGP");
+    for family in originated_families(&h) {
+        let prefix = family.prefix;
+        let mut old = family.params();
+        old.origin = Origin::Igp;
+        old.med = Some(50);
+        old.communities = vec![OLD_COMMUNITY];
+        old.large_communities = vec![LargeCommunity {
+            global_admin: 64496,
+            local_data1: 1,
+            local_data2: 1,
+        }];
+        h.client
+            .originate_route(old)
+            .await
+            .expect("first originate failed");
+        let old_path = GobgpPath {
+            attribute_types: family.attribute_types(&[MED, COMMUNITIES, LARGE_COMMUNITY]),
+            origin: 0,
+            next_hop: family.sent_next_hop,
+            med: Some(50),
+            communities: vec![OLD_COMMUNITY.into()],
+        };
+        wait_for_only_gobgp_path(&h.gobgpd_id, prefix, &old_path, AT_PEER).await;
 
-    // Re-originate with EGP origin.
-    let mut updated = basic_params("10.30.0.0/24");
-    updated.origin = Origin::Egp;
-    h.client
-        .originate_route(updated)
-        .await
-        .expect("second originate failed");
+        let mut new = family.params();
+        new.origin = Origin::Egp;
+        new.communities = vec![NEW_COMMUNITY];
+        h.client
+            .originate_route(new)
+            .await
+            .expect("second originate failed");
+        let new_path = GobgpPath {
+            attribute_types: family.attribute_types(&[COMMUNITIES]),
+            origin: 1,
+            next_hop: family.sent_next_hop,
+            med: None,
+            communities: vec![NEW_COMMUNITY.into()],
+        };
+        wait_for_only_gobgp_path(&h.gobgpd_id, prefix, &new_path, AT_PEER).await;
 
-    // The route remains in the Loc-RIB (not a withdrawal + re-add gap).
-    let route = wait_for_route(&mut h.client, "10.30.0.0/24", Duration::from_secs(5))
-        .await
-        .expect("route disappeared after re-origination");
-    assert_eq!(route.origin, Origin::Egp);
-
-    // Only one entry in list_originated_routes (upsert, not duplicate).
-    let listed = h
-        .client
-        .list_originated_routes()
-        .await
-        .expect("list_originated_routes failed");
-    assert_eq!(listed.len(), 1);
-
-    // Verify peer_address is the "local" sentinel.
-    assert_eq!(
-        route.peer_address, None,
-        "originated route should have no peer (local origin)"
-    );
+        let route = h
+            .client
+            .get_best_route(prefix)
+            .await
+            .expect("get_best_route failed")
+            .expect("the route is in the Loc-RIB");
+        assert_eq!(route.origin, Origin::Egp);
+        assert_eq!(route.peer_address, None, "locally originated");
+        let listed = h
+            .client
+            .list_originated_routes()
+            .await
+            .expect("list_originated_routes failed");
+        assert_eq!(listed.iter().filter(|r| r.prefix == prefix).count(), 1);
+    }
 }
 
 /// An originated route carries the communities it was created with.
@@ -389,44 +485,41 @@ async fn batch_withdraw_removes_specified_prefixes() {
     assert_eq!(listed[0].prefix, "10.70.2.0/24");
 }
 
-/// An originated route with the BLACKHOLE community (65535:666, RFC 7999 §5)
-/// must propagate to the peer. The community is checked in our Loc-RIB only.
+/// The peer gets a block as it was asked for: a host route with the BLACKHOLE
+/// community and no other, and our address as its next hop. Without the
+/// community, a peer that blocks by community would not discard anything.
+///
+/// - RFC 7999 §5: BLACKHOLE is `0xFFFF029A`. §3.3: "The blackhole prefix length is
+///   typically as specific as possible, /32 for IPv4 or /128 for IPv6."
+/// - RFC 1997: COMMUNITIES is transitive, and "All routes with this attribute
+///   belong to the communities listed in the attribute." ironbgpd has no policy
+///   here that would change the list.
+/// - RFC 4271 §5.1.3: by default an external peer gets "the IP address of the
+///   interface that the speaker uses to establish the BGP connection". The
+///   session is over IPv4, so for IPv6 it is the configured `local_ipv6`
+///   (RFC 4760 §3 has the same rules for that next hop).
 #[tokio::test]
 async fn originated_route_with_blackhole_community_propagates() {
-    let mut h = Harness::new().await;
+    const BLACKHOLE: u32 = 0xFFFF_029A;
+    let mut h = Harness::new_v6().await;
 
-    // RFC 7999: BLACKHOLE = 0xFFFF029A (65535:666)
-    let params = OriginateRouteParams {
-        prefix: "192.0.2.128/32".to_owned(),
-        next_hop: "10.0.0.1".parse().unwrap(),
-        origin: Origin::Igp,
-        communities: vec![0xFFFF_029A],
-        large_communities: vec![],
-        extended_communities: vec![],
-        local_pref: None,
-        med: None,
-        next_hop_requirement: ironbgp_client::types::NextHopRequirement::default(),
-    };
-    h.client
-        .originate_route(params)
-        .await
-        .expect("originate_route failed");
+    for family in originated_families(&h) {
+        let mut block = family.params();
+        block.communities = vec![BLACKHOLE];
+        h.client
+            .originate_route(block)
+            .await
+            .expect("originate_route failed");
 
-    wait_for_gobgp_rib_entry(&h.gobgpd_id, "192.0.2.128/32", Duration::from_secs(10))
-        .await
-        .expect("blackhole route did not appear in GoBGP RIB");
-
-    // Verify the community survives the round-trip through the Loc-RIB API.
-    let route = h
-        .client
-        .get_best_route("192.0.2.128/32")
-        .await
-        .expect("get_best_route failed")
-        .expect("route should be present");
-    assert!(
-        route.communities.contains(&0xFFFF_029A),
-        "BLACKHOLE community must survive origination → Loc-RIB"
-    );
+        let want = GobgpPath {
+            attribute_types: family.attribute_types(&[COMMUNITIES]),
+            origin: 0,
+            next_hop: family.sent_next_hop,
+            med: None,
+            communities: vec![BLACKHOLE.into()],
+        };
+        wait_for_only_gobgp_path(&h.gobgpd_id, family.prefix, &want, AT_PEER).await;
+    }
 }
 
 /// Originated routes coexist with peer-learned routes: both appear in
