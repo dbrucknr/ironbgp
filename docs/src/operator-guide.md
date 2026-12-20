@@ -413,12 +413,11 @@ on FRR, Cisco XRd and Juniper vJunos-router):
   says so**: it stays missing, even announced again, until the router asks for
   the routes (a soft clear inbound). Where policy requires a teardown, give it a
   time after which the session may return (`restart`, `idle-timeout`).
-- **Alert on the session being down**: `/readyz` stays ready. The log line
-  `NOTIFICATION received … Cease/Maximum Number of Prefixes Reached` names the
-  cause; with Graceful Restart on, the router may send it inside a Hard Reset
-  and the line then says only `Cease/Hard Reset`: the router's log has the
-  reason. First withdraw below the router's limit; then clear the session there
-  if it does not return.
+- **Alert on the session being down**: `/readyz` stays ready. The log lines
+  `NOTIFICATION received` and `session down` name the cause, `Cease/Maximum
+  Number of Prefixes Reached`; with Graceful Restart on, it may come inside a
+  Hard Reset and is then shown in parentheses after it. First withdraw below the
+  router's limit; then clear the session there if it does not return.
 
 **`connect_retry_time = 5` and `automatic_retry_limit = 0`.** After a lost
 session the daemon dials again after `idle_hold_time` (1 s, doubling to 60 s
