@@ -218,6 +218,14 @@ pub(crate) enum Mutant {
     /// A route that comes back while its withdrawal waits leaves the lane of the
     /// withdrawals, and is not offered with the other pending prefixes again.
     RestoredStaysAside,
+    /// A withdrawal that stops waiting now and then looks at the record of
+    /// every turn, as the compaction did before the review of #674 once more
+    /// than half had stopped: a pause that grows with how many wait.
+    WaitingRebuiltOnRemoval,
+    /// The withdrawal whose turn was served is found by a search from the
+    /// front, and moved back after every UPDATE of the turn, as before the
+    /// review of #674: after the first, a walk over every one that waits.
+    WaitingServedSearches,
     /// A walk keeps its own time when a route that it has yet to replace is lost.
     WalkDoesNotInherit,
     /// A withdrawal does not ask what a walk has yet to visit.

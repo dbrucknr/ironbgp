@@ -11,7 +11,7 @@ use ironbgp_types::{AsPath, NextHop, Nlri, Origin, PeerType};
 
 use super::mutants::{self, Mutant};
 use super::outbound_queue::{FamilyQueue, HoldBudget, HoldLimits, WalkMode};
-use super::overlap::{LOSS_LOOKS, Table, takes_over};
+use super::overlap::{LOSS_LOOKS, Table, WAITING_CHECKS, WaitingTurn, takes_over, turn_trace};
 use crate::outbound::{DecisionKind, PrefixDecision};
 
 type Route = ironbgp_rib::Route<Ipv4Addr>;
@@ -80,6 +80,11 @@ impl Side {
 
     /// A turn of the withdrawals that wait: what it would send.
     fn turn(&mut self) -> Vec<Nlri<Ipv4Addr>> {
+        self.whole_turn().prefixes
+    }
+
+    /// A turn of the withdrawals that wait, as the pump is given it.
+    fn whole_turn(&mut self) -> WaitingTurn<Ipv4Addr> {
         let evaluated = &mut self.evaluated;
         let loc_rib = &self.loc_rib;
         let mut evaluate = |nlri: Nlri<Ipv4Addr>, adj: &mut AdjRibOut<Ipv4Addr>| {
@@ -101,7 +106,6 @@ impl Side {
         let mut budget = HoldBudget::new(HoldLimits::default());
         self.queue
             .waiting_turn(&mut self.adj, &mut table, 100, &mut budget)
-            .prefixes
     }
 }
 
@@ -202,4 +206,122 @@ fn a_loss_gives_up_looking_on_the_safe_side() {
     let mut side = Side::new();
     side.in_table("198.51.0.0/16");
     assert!(takes_over(&side.adj, &side.loc_rib, n(BLOCK), None));
+}
+
+/// How many withdrawals wait in the tests of the work their turns take: enough
+/// that work that grows with their number stands out from any constant.
+const MANY: u32 = 20_000;
+
+/// The peer holds `MANY` host routes inside a block that is announced and not
+/// yet sent; then they are withdrawn, later, so each waits for the block
+/// (ADR-101, rule 1). Returns them, in the order they began to wait.
+fn many_waiting() -> (Side, Vec<Nlri<Ipv4Addr>>) {
+    let mut side = Side::new();
+    let first = u32::from(Ipv4Addr::new(198, 18, 0, 0));
+    let hosts: Vec<String> = (0..MANY)
+        .map(|i| format!("{}/32", Ipv4Addr::from(first + i)))
+        .collect();
+    for host in &hosts {
+        side.at_peer(host);
+    }
+    side.step(&["198.18.0.0/15"], &[], false);
+    let withdrawn: Vec<&str> = hosts.iter().map(String::as_str).collect();
+    side.step(&[], &withdrawn, false);
+    let hosts: Vec<Nlri<Ipv4Addr>> = hosts.iter().map(|host| n(host)).collect();
+    for host in &hosts {
+        side.queue.wait(*host);
+    }
+    assert_eq!(
+        side.queue.waiting.order().len(),
+        hosts.len(),
+        "precondition: every withdrawal waits"
+    );
+    (side, hosts)
+}
+
+/// The most records of the turns that any one call may look at, whatever the
+/// number waiting: what ADR-101 means by bounded work per pump step, for the
+/// bookkeeping of whose turn it is.
+const MOST_PER_CALL: usize = 4;
+
+/// Codex review of #674: once more than half of the waiting withdrawals had
+/// stopped waiting, sent or cancelled, the next one to stop rebuilt the order
+/// of the turns from all of them, a pause under the state lock that grew with
+/// their number. Each stop now looks at its own record only.
+#[test]
+fn a_withdrawal_that_stops_waiting_costs_the_same_however_many_wait() {
+    let (mut side, hosts) = many_waiting();
+    let mut most = 0;
+    turn_trace::take();
+    for host in &hosts {
+        side.queue.remove(host);
+        most = most.max(turn_trace::take());
+    }
+    assert!(side.queue.waiting.is_empty());
+    assert!(
+        most <= MOST_PER_CALL,
+        "one withdrawal that stopped waiting looked at {most} records of {MANY}"
+    );
+}
+
+/// Codex review of #674: the pump says a waiting turn was served after each
+/// UPDATE it sends, and the withdrawal whose turn it was then went to the back
+/// once more, found by a search from the front: after the first UPDATE, a walk
+/// over every withdrawal that waits. It now goes to the back once a turn, and
+/// is found by its ticket.
+#[test]
+fn a_turn_that_sends_several_updates_moves_its_withdrawal_back_once_cheaply() {
+    let (mut side, hosts) = many_waiting();
+    turn_trace::take();
+    let turn = side.whole_turn();
+    let looked = turn_trace::take();
+    assert_eq!(
+        turn.prefixes,
+        [n("198.18.0.0/15")],
+        "precondition: the turn sends what they wait for"
+    );
+    assert!(
+        looked <= 2 * WAITING_CHECKS,
+        "the turn looked at {looked} records"
+    );
+    for update in 1..=4 {
+        side.queue.waiting_served(&turn);
+        let looked = turn_trace::take();
+        assert!(
+            looked <= MOST_PER_CALL,
+            "UPDATE {update} of the turn: {looked} records of {MANY} looked at"
+        );
+        if update > 1 {
+            assert_eq!(looked, 0, "UPDATE {update} of the turn moved it back again");
+        }
+    }
+    let order = side.queue.waiting.order();
+    assert_eq!(
+        order.first(),
+        Some(&hosts[1]),
+        "the next one's turn is next"
+    );
+    assert_eq!(order.last(), Some(&hosts[0]), "the one served is last");
+    assert_eq!(order.len(), hosts.len());
+}
+
+/// Negative controls: with the order of the turns rebuilt from all of them as
+/// withdrawals stop waiting, or the withdrawal served found by a search and
+/// moved back after every UPDATE, the checks above fail.
+#[test]
+fn the_turn_cost_checks_fail_with_a_rebuild_or_a_search() {
+    for (mutant, check) in [
+        (
+            Mutant::WaitingRebuiltOnRemoval,
+            a_withdrawal_that_stops_waiting_costs_the_same_however_many_wait as fn(),
+        ),
+        (
+            Mutant::WaitingServedSearches,
+            a_turn_that_sends_several_updates_moves_its_withdrawal_back_once_cheaply,
+        ),
+    ] {
+        let _on = mutants::activate(mutant);
+        let failed = std::panic::catch_unwind(check).is_err();
+        assert!(failed, "the check passed with {mutant:?}");
+    }
 }

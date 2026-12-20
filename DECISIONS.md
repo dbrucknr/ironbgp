@@ -7685,7 +7685,9 @@ list, no cursor and nothing to keep up to date: each time its turn comes, it ask
    stand in the way of the changes behind it. In turn, each waiting withdrawal is checked: free,
    it goes, packed with the others that are free; else one UPDATE of what it waits for goes, and
    the next has its turn. A turn checks a bounded number of them. Where the rotation stands is kept
-   from one hold to the next, and so is whose turn it is. The lane alternates between the families
+   from one hold to the next, and so is whose turn it is. The turns are kept by ticket, one each,
+   so a withdrawal that stops waiting, or goes to the back once its turn is served, costs the
+   same however many wait. The lane alternates between the families
    by a count of its own: with one shared by all lanes, two lanes that alternate fall into step,
    and each serves one family only. While both are pending, waiting withdrawals and later changes
    alternate, one UPDATE each, and a single change that need not wait is still the first of the later

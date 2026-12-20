@@ -50,7 +50,8 @@
 //! it would do so for ever. And one made before the export policy last changed is
 //! evaluated again, once, before it goes: the change may have put the route back.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet};
+use std::ops::Bound;
 use std::time::Instant;
 
 use ironbgp_rib::growing::GrowingMap;
@@ -86,6 +87,8 @@ pub(super) enum Fault {
     RejectedVisitNoLoss,
     RemovalsDoNotWait,
     RestoredStaysAside,
+    WaitingRebuiltOnRemoval,
+    WaitingServedSearches,
     WalkDoesNotInherit,
     WalkNotConsulted,
     WithdrawalLooksAgain,
@@ -108,6 +111,8 @@ impl From<Fault> for super::mutants::Mutant {
             Fault::RejectedVisitNoLoss => Self::RejectedVisitNoLoss,
             Fault::RemovalsDoNotWait => Self::RemovalsDoNotWait,
             Fault::RestoredStaysAside => Self::RestoredStaysAside,
+            Fault::WaitingRebuiltOnRemoval => Self::WaitingRebuiltOnRemoval,
+            Fault::WaitingServedSearches => Self::WaitingServedSearches,
             Fault::WalkDoesNotInherit => Self::WalkDoesNotInherit,
             Fault::WalkNotConsulted => Self::WalkNotConsulted,
             Fault::WithdrawalLooksAgain => Self::WithdrawalLooksAgain,
@@ -194,11 +199,43 @@ pub(super) fn may_go<A: IpAddress>(
             && unsent.blocking(nlri, time).next().is_none()
 }
 
+/// Notes `n` records of [`Waiting`]'s turns looked at. Nothing outside test
+/// builds, where `turn_trace` counts them.
+#[inline]
+fn examined(n: usize) {
+    #[cfg(test)]
+    turn_trace::examined(n);
+    #[cfg(not(test))]
+    let _ = n;
+}
+
+/// Test builds' count of the records of [`Waiting`]'s turns looked at, on this
+/// thread: the work under the state lock that grows with how many wait.
+#[cfg(test)]
+pub(super) mod turn_trace {
+    use std::cell::Cell;
+
+    thread_local! {
+        static EXAMINED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn examined(n: usize) {
+        EXAMINED.set(EXAMINED.get() + n);
+    }
+
+    /// The records looked at since the last call; starts counting again.
+    pub(crate) fn take() -> usize {
+        EXAMINED.replace(0)
+    }
+}
+
 /// The withdrawals of one family that wait, in the order of their turns.
 #[derive(Debug)]
 pub(crate) struct Waiting<A: IpAddress> {
-    /// An item whose ticket is not the withdrawal's is stale and skipped.
-    turns: VecDeque<(u64, Nlri<A>)>,
+    /// Each withdrawal that waits, by its ticket: the order of their turns.
+    /// Exactly one item for each entry, so that a withdrawal leaves it, or
+    /// goes to the back, without a search; and nothing is left to compact.
+    turns: BTreeMap<u64, Nlri<A>>,
     entries: GrowingMap<Nlri<A>, Look<A>>,
     next_ticket: u64,
     /// The next turn is for what the first one waits for, not for those that
@@ -225,7 +262,7 @@ struct Look<A: IpAddress> {
 impl<A: IpAddress> Default for Waiting<A> {
     fn default() -> Self {
         Self {
-            turns: VecDeque::new(),
+            turns: BTreeMap::new(),
             entries: GrowingMap::new(),
             next_ticket: 0,
             needed_next: false,
@@ -236,6 +273,12 @@ impl<A: IpAddress> Default for Waiting<A> {
 impl<A: IpAddress> Waiting<A> {
     pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// The withdrawals that wait, in the order of their turns.
+    #[cfg(test)]
+    pub(super) fn order(&self) -> Vec<Nlri<A>> {
+        self.turns.values().copied().collect()
     }
 
     fn contains(&self, nlri: &Nlri<A>) -> bool {
@@ -257,13 +300,21 @@ impl<A: IpAddress> Waiting<A> {
             done: false,
         };
         self.entries.insert(nlri, look);
-        self.turns.push_back((ticket, nlri));
+        self.turns.insert(ticket, nlri);
     }
 
     /// `nlri` does not wait any more, if it did.
     pub(crate) fn remove(&mut self, nlri: &Nlri<A>) {
-        if self.entries.is_empty() || self.entries.remove(nlri).is_none() {
+        if self.entries.is_empty() {
             return;
+        }
+        let Some(look) = self.entries.remove(nlri) else {
+            return;
+        };
+        examined(1);
+        self.turns.remove(&look.ticket);
+        if fault(Fault::WaitingRebuiltOnRemoval) && self.entries.len().is_power_of_two() {
+            examined(self.turns.len());
         }
         if self.entries.is_empty() {
             // As `DirtySet::release`: what a burst took is given back.
@@ -272,32 +323,41 @@ impl<A: IpAddress> Waiting<A> {
                 needed_next: self.needed_next,
                 ..Self::default()
             };
-        } else if self.turns.len() > 2 * self.entries.len() + 64 {
-            let entries = &self.entries;
-            self.turns
-                .retain(|(ticket, nlri)| entries.get(nlri).is_some_and(|e| e.ticket == *ticket));
         }
     }
 
-    /// The withdrawal whose turn comes after `at` others, dropping stale items
-    /// on the way.
-    fn at(&mut self, at: usize) -> Option<Nlri<A>> {
-        loop {
-            let &(ticket, nlri) = self.turns.get(at)?;
-            if self.entries.get(&nlri).is_some_and(|e| e.ticket == ticket) {
-                return Some(nlri);
-            }
-            self.turns.remove(at);
-        }
+    /// The withdrawal whose turn comes next after the one with ticket `after`,
+    /// or first; and its ticket.
+    fn next_after(&self, after: Option<u64>) -> Option<(u64, Nlri<A>)> {
+        let from = after.map_or(Bound::Unbounded, Bound::Excluded);
+        let (&ticket, &nlri) = self.turns.range((from, Bound::Unbounded)).next()?;
+        examined(1);
+        Some((ticket, nlri))
     }
 
-    /// `nlri`, which is near the front, has had its turn.
-    fn rotate(&mut self, nlri: &Nlri<A>) {
-        if let Some(at) = self.turns.iter().position(|(_, n)| n == nlri)
-            && let Some(item) = self.turns.remove(at)
-        {
-            self.turns.push_back(item);
+    /// `nlri` has had its turn, with `ticket`: it goes behind the others. Once:
+    /// if it has gone already, or has stopped waiting since, or waits again
+    /// with a newer ticket, nothing changes.
+    fn rotate(&mut self, nlri: &Nlri<A>, ticket: u64) {
+        let searched = fault(Fault::WaitingServedSearches);
+        if searched {
+            let at = self.turns.values().position(|n| n == nlri);
+            examined(at.map_or(self.turns.len(), |at| at + 1));
         }
+        let Some(look) = self
+            .entries
+            .get_mut(nlri)
+            .filter(|e| e.ticket == ticket || searched)
+        else {
+            return;
+        };
+        if !searched {
+            examined(1);
+        }
+        self.turns.remove(&look.ticket);
+        look.ticket = self.next_ticket;
+        self.next_ticket += 1;
+        self.turns.insert(look.ticket, *nlri);
     }
 }
 
@@ -306,8 +366,9 @@ impl<A: IpAddress> Waiting<A> {
 pub(super) struct WaitingTurn<A: IpAddress> {
     /// Either withdrawals that are free to go, or announcements.
     pub(super) prefixes: Vec<Nlri<A>>,
-    /// They are announcements, the first of which this withdrawal waits for.
-    needed_by: Option<Nlri<A>>,
+    /// They are announcements, the first of which this withdrawal, with this
+    /// ticket, waits for.
+    needed_by: Option<(Nlri<A>, u64)>,
 }
 
 impl<A: IpAddress> FamilyQueue<A> {
@@ -567,9 +628,9 @@ impl<A: IpAddress> FamilyQueue<A> {
         let mut needed = Vec::new();
         let mut seen = HashSet::new();
         let mut needed_by = None;
-        let (mut at, mut blocked) = (0, 0);
+        let (mut after, mut blocked) = (None, 0);
         while free.len() < most && blocked < WAITING_CHECKS {
-            let Some(nlri) = self.waiting.at(at) else {
+            let Some((ticket, nlri)) = self.waiting.next_after(after) else {
                 break;
             };
             if self.withdrawn(&nlri) < self.policy_at
@@ -581,7 +642,7 @@ impl<A: IpAddress> FamilyQueue<A> {
                 }
                 continue;
             }
-            at += 1;
+            after = Some(ticket);
             let time = self.withdrawn(&nlri);
             let looked = self.look(adj, table, nlri, time, most, budget);
             let mut waits = false;
@@ -599,7 +660,7 @@ impl<A: IpAddress> FamilyQueue<A> {
             }
             if waits {
                 blocked += 1;
-                needed_by.get_or_insert(nlri);
+                needed_by.get_or_insert((nlri, ticket));
             } else if looked {
                 free.push(nlri);
             }
@@ -637,11 +698,12 @@ impl<A: IpAddress> FamilyQueue<A> {
         !self.waiting.contains(&nlri)
     }
 
-    /// Some of `turn`'s prefixes were sent.
+    /// Some of `turn`'s prefixes were sent. The pump says so after each UPDATE;
+    /// the withdrawal whose turn it was goes to the back after the first only.
     pub(super) fn waiting_served(&mut self, turn: &WaitingTurn<A>) {
         self.waiting.needed_next = turn.needed_by.is_none();
-        if let Some(nlri) = turn.needed_by {
-            self.waiting.rotate(&nlri);
+        if let Some((nlri, ticket)) = turn.needed_by {
+            self.waiting.rotate(&nlri, ticket);
         }
     }
 
