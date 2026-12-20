@@ -95,6 +95,33 @@ fn session_down_by_a_received_notification_is_warn_with_its_names() {
     assert_eq!(line.field("routes"), Some("withdrawn"));
 }
 
+/// A peer's maximum-prefix Cease inside a Hard Reset (RFC 8538 §3.1 and §5.1),
+/// and one that carries nothing: the line gives the reason where there is one,
+/// and the limit RFC 4486 §4 lets it state.
+#[test]
+fn session_down_by_a_hard_reset_names_the_reason_it_carries() {
+    for (data, named, limit) in [
+        (
+            vec![6, 1, 0, 1, 1, 0, 0, 0, 100],
+            "Cease/Hard Reset (Cease/Maximum Number of Prefixes Reached)",
+            Some("IPv4 unicast 100"),
+        ),
+        (vec![], "Cease/Hard Reset (no reason given)", None),
+    ] {
+        let line = session_down_line(TerminationReason::Notification(NotificationMessage {
+            error: NotificationError::Cease(CeaseError::HardReset),
+            data,
+        }));
+
+        assert_eq!(line.level, Level::WARN);
+        assert_identifies_the_peer(&line);
+        assert_eq!(line.field("error_code"), Some("6"));
+        assert_eq!(line.field("error_subcode"), Some("9"));
+        assert_eq!(line.field("notification"), Some(named));
+        assert_eq!(line.field("prefix_limit"), limit);
+    }
+}
+
 /// This side's Hold Timer expired: WARN, named by RFC 4271 §4.5.
 #[test]
 fn session_down_by_a_sent_notification_is_warn_with_its_names() {
