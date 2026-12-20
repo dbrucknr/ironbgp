@@ -4589,6 +4589,93 @@ pub async fn wait_for_gobgp_rib_withdrawn_v6(
     .await
 }
 
+/// GoBGP's view of its session with `neighbor`: `gobgp neighbor ADDR -j`.
+///
+/// # Panics
+///
+/// Panics if GoBGP cannot be asked or does not answer in JSON.
+#[must_use]
+pub fn gobgp_neighbor(container: &str, neighbor: IpAddr) -> serde_json::Value {
+    let json = docker_output(
+        container,
+        &["gobgp", "neighbor", &neighbor.to_string(), "-j"],
+    );
+    serde_json::from_str(&json).unwrap_or_else(|e| panic!("{e}: {json}"))
+}
+
+/// Polls [`gobgp_neighbor`] until `done`, and returns that answer. GoBGP
+/// forgets a dynamic neighbor whose session ended, and then has none to give:
+/// that is not an answer either way.
+///
+/// # Panics
+///
+/// Panics with GoBGP's last answer if `what` has not happened in `timeout`.
+pub async fn wait_for_gobgp_neighbor(
+    container: &str,
+    neighbor: IpAddr,
+    what: &str,
+    timeout: Duration,
+    done: impl Fn(&serde_json::Value) -> bool,
+) -> serde_json::Value {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let out = Command::new("docker")
+            .args(["exec", container, "gobgp", "neighbor"])
+            .args([&neighbor.to_string(), "-j"])
+            .output()
+            .expect("docker exec gobgp neighbor");
+        if let Ok(seen) = serde_json::from_slice(&out.stdout)
+            && done(&seen)
+        {
+            return seen;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "GoBGP did not show {what} within {timeout:?}: {out:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Whether GoBGP has received End-of-RIB for unicast routes of `afi`
+/// (1 is IPv4, 2 is IPv6).
+#[must_use]
+pub fn gobgp_end_of_rib_received(neighbor: &serde_json::Value, afi: u64) -> bool {
+    neighbor["afi_safis"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|family| family["config"]["family"]["afi"] == afi)
+        .any(|family| family["mp_graceful_restart"]["state"]["end_of_rib_received"] == true)
+}
+
+/// How many messages of `kind` ("update", "refresh", ...) GoBGP counts in one
+/// direction ("sent" or "received"). GoBGP leaves out a count of zero.
+#[must_use]
+pub fn gobgp_messages(neighbor: &serde_json::Value, direction: &str, kind: &str) -> u64 {
+    neighbor["state"]["messages"][direction][kind]
+        .as_u64()
+        .unwrap_or(0)
+}
+
+/// The four Restart Flags of the Graceful Restart capability GoBGP received
+/// in this session's OPEN, or `None` if there was no such capability. The
+/// Restart State bit is the most significant, 8 (RFC 4724 §3); "N" is the
+/// second, 4 (RFC 8538 §2). GoBGP leaves out a value of zero.
+///
+/// # Panics
+///
+/// Panics if there is no session to have received capabilities in.
+#[must_use]
+pub fn gobgp_received_restart_flags(neighbor: &serde_json::Value) -> Option<u64> {
+    neighbor["state"]["remote_cap"]
+        .as_array()
+        .expect("the capabilities GoBGP received")
+        .iter()
+        .find_map(|cap| cap["Cap"].get("GracefulRestart"))
+        .map(|gr| gr["flags"].as_u64().unwrap_or(0))
+}
+
 /// Checks `gobgp neighbor ADDR -j` output for a negotiated Graceful Restart
 /// in which GoBGP is the Receiving Speaker for IPv4 unicast: GoBGP advertised
 /// the capability itself, and received it from the neighbor with IPv4 unicast
