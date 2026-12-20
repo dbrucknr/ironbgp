@@ -617,7 +617,7 @@ SIGTERM and SIGINT are the same request. The daemon does this, in this order, in
    costs more than a stale route for the seconds that the daemon is away.
 6. The process exits.
 
-**Did the peer read the NOTIFICATION?** Only the peer ending its side of the connection
+<a id="did-the-peer-read-the-notification"></a>**Did the peer read the NOTIFICATION?** Only the peer ending its side of the connection
 says so. Until then the daemon keeps reading the connection, for every peer at once and
 beside the kernel step, until 250 ms before `shutdown_deadline` (ADR-075). A connection
 closed while the peer can still send is reset by the first thing the peer sends next (RFC
@@ -1199,7 +1199,7 @@ ufw allow from 192.0.2.0/28 to any port 50051 proto tcp
 ```
 
 BGP (`bgp_port`, default 179) should likewise accept only your peers, and the
-unauthenticated [metrics endpoint](#security-note) only your Prometheus server.
+unauthenticated [metrics endpoint](#where-metrics-listens) only your Prometheus server.
 
 **Containers.** The loopback default is loopback *inside the container*, so a
 published port reaches nothing. Set `address = "0.0.0.0"` with mutual TLS. For
