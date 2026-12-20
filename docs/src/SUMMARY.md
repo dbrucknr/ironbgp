@@ -71,6 +71,7 @@
   - [Set up Graceful Restart](deploy/graceful-restart.md)
   - [Health and monitoring](deploy/health.md)
   - [Logging](deploy/logging.md)
+  - [Pilot](deploy/pilot.md)
   - [Troubleshooting](deploy/troubleshooting.md)
 
 # Reference
