@@ -5,11 +5,12 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Instant;
 
-use ironbgp_rib::{AdjRibOut, LocRib};
-use ironbgp_types::{IpAddress, Nlri};
+use ironbgp_policy::Policy;
+use ironbgp_rib::{AdjRibOut, LocRib, Route};
+use ironbgp_types::{IpAddress, Nlri, PeerType};
 
-use super::DaemonState;
 use super::outbound_queue::{FamilyQueue, HoldBudget, WalkMode};
+use super::{DaemonState, RibSnapshot};
 use crate::outbound::{DecisionKind, OutboundDecision, propagate_prefix, propagate_prefix_v6};
 
 /// What one family's walk step did.
@@ -64,35 +65,11 @@ impl DaemonState {
         ) else {
             return Stepped::default();
         };
-        let rib = &*self.rib;
-        let local_as = rib.local_as;
-        let public_as = rib.confederation_id.unwrap_or(local_as);
-        let local_next_hop = rib.own_next_hop_v4(&peer_ip);
-        let treatment = rib.next_hop_treatment_v4(&peer_ip);
-        let loc_rib: &LocRib<Ipv4Addr> = &rib.loc_rib;
         step(
             &mut queue.v4,
-            loc_rib,
+            &self.rib.loc_rib,
             adj,
-            |nlri, adj| {
-                propagate_prefix(
-                    nlri,
-                    loc_rib,
-                    adj,
-                    &rib.rr_clients,
-                    export_policy,
-                    peer_type,
-                    local_as,
-                    public_as,
-                    &rib.confederation_members,
-                    local_next_hop,
-                    treatment,
-                    // Walks start only once the family's selection-deferral
-                    // gate is open (RFC 4724 §4.1), and it never closes again.
-                    false,
-                )
-                .kind()
-            },
+            evaluator_v4(&self.rib, export_policy, peer_ip, peer_type),
             want,
             budget,
         )
@@ -115,36 +92,78 @@ impl DaemonState {
         ) else {
             return Stepped::default();
         };
-        let rib = &*self.rib;
-        let local_as = rib.local_as;
-        let public_as = rib.confederation_id.unwrap_or(local_as);
-        let local_ipv6 = rib.own_next_hop_v6(&peer_ip);
-        let treatment = rib.next_hop_treatment_v6(&peer_ip);
-        let loc_rib: &LocRib<Ipv6Addr> = &rib.loc_rib_v6;
         step(
             &mut queue.v6,
-            loc_rib,
+            &self.rib.loc_rib_v6,
             adj,
-            |nlri, adj| {
-                propagate_prefix_v6(
-                    nlri,
-                    loc_rib,
-                    adj,
-                    &rib.rr_clients,
-                    export_policy,
-                    peer_type,
-                    local_as,
-                    public_as,
-                    &rib.confederation_members,
-                    local_ipv6,
-                    treatment,
-                    false,
-                )
-                .kind()
-            },
+            evaluator_v6(&self.rib, export_policy, peer_ip, peer_type),
             want,
             budget,
         )
+    }
+}
+
+/// What a visit to an IPv4 prefix does first: applies `export_policy` and the
+/// other rules of the send path to what the table holds for it, updates
+/// `peer_ip`'s Adj-RIB-Out, and says what changed.
+pub(super) fn evaluator_v4<'a>(
+    rib: &'a RibSnapshot,
+    export_policy: &'a Policy<Route<Ipv4Addr>>,
+    peer_ip: IpAddr,
+    peer_type: PeerType,
+) -> impl FnMut(Nlri<Ipv4Addr>, &mut AdjRibOut<Ipv4Addr>) -> DecisionKind + 'a {
+    let local_as = rib.local_as;
+    let public_as = rib.confederation_id.unwrap_or(local_as);
+    let local_next_hop = rib.own_next_hop_v4(&peer_ip);
+    let treatment = rib.next_hop_treatment_v4(&peer_ip);
+    move |nlri, adj| {
+        propagate_prefix(
+            nlri,
+            &rib.loc_rib,
+            adj,
+            &rib.rr_clients,
+            export_policy,
+            peer_type,
+            local_as,
+            public_as,
+            &rib.confederation_members,
+            local_next_hop,
+            treatment,
+            // Walks start only once the family's selection-deferral gate is
+            // open (RFC 4724 §4.1), and it never closes again.
+            false,
+        )
+        .kind()
+    }
+}
+
+/// IPv6 counterpart of [`evaluator_v4`].
+pub(super) fn evaluator_v6<'a>(
+    rib: &'a RibSnapshot,
+    export_policy: &'a Policy<Route<Ipv6Addr>>,
+    peer_ip: IpAddr,
+    peer_type: PeerType,
+) -> impl FnMut(Nlri<Ipv6Addr>, &mut AdjRibOut<Ipv6Addr>) -> DecisionKind + 'a {
+    let local_as = rib.local_as;
+    let public_as = rib.confederation_id.unwrap_or(local_as);
+    let local_ipv6 = rib.own_next_hop_v6(&peer_ip);
+    let treatment = rib.next_hop_treatment_v6(&peer_ip);
+    move |nlri, adj| {
+        propagate_prefix_v6(
+            nlri,
+            &rib.loc_rib_v6,
+            adj,
+            &rib.rr_clients,
+            export_policy,
+            peer_type,
+            local_as,
+            public_as,
+            &rib.confederation_members,
+            local_ipv6,
+            treatment,
+            false,
+        )
+        .kind()
     }
 }
 

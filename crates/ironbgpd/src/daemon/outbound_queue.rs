@@ -215,12 +215,14 @@
 //!
 //! The pump that sends this work is in `pump.rs`; walk steps are in `walk.rs`.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
 use ironbgp_rib::UnsentIndex;
 use ironbgp_types::{IpAddress, Nlri};
+
+use super::overlap::Waiting;
 
 /// T: the longest a pump, walk steps included, keeps the state lock. See the
 /// module documentation.
@@ -531,17 +533,28 @@ pub(crate) struct Entry {
     /// Put ahead of the rest ([`DirtySet::put_ahead`]): it is offered from
     /// `ahead`, and skipped in `order`.
     ahead: bool,
+    /// Taken out of `order` ([`DirtySet::set_aside`]): a withdrawal that
+    /// waits (ADR-101), offered from nowhere here; or, if also `ahead`, a
+    /// prefix that waited and is offered again.
+    aside: bool,
     /// If what is owed is a withdrawal, the time of the step that last took
     /// the prefix out of the Adj-RIB-Out ([`FamilyQueue::clock`]).
     pub(crate) withdrawn: u64,
+}
+
+impl Entry {
+    /// Whether the prefix waits ([`DirtySet::set_aside`]).
+    fn is_waiting(&self) -> bool {
+        self.aside && !self.ahead
+    }
 }
 
 /// The prefixes of one family whose state at the peer may differ from the
 /// Adj-RIB-Out. See the module documentation.
 #[derive(Debug)]
 pub(crate) struct DirtySet<A: IpAddress> {
-    /// Prefixes in the order first marked. An item whose entry is gone, or has
-    /// another `seq`, is stale and skipped.
+    /// Prefixes in the order first marked. An item whose entry is gone, has
+    /// another `seq` or is `aside`, is stale and skipped.
     order: VecDeque<(u64, Nlri<A>)>,
     /// Prefixes put ahead of the order ([`put_ahead`](Self::put_ahead)), in
     /// the order they were put there: offered before anything in `order`.
@@ -551,6 +564,12 @@ pub(crate) struct DirtySet<A: IpAddress> {
     /// it where it was first marked.
     ahead: VecDeque<(u64, Nlri<A>)>,
     entries: ironbgp_rib::growing::GrowingMap<Nlri<A>, Entry>,
+    /// The `seq` of every entry that is `aside`: not in `order`, so that a
+    /// search of it never passes many that wait, but still part of the age of
+    /// the set.
+    aside: BTreeSet<u64>,
+    /// How many entries wait.
+    waiting: usize,
     next_seq: u64,
     /// When marks were made: the first `seq` of each batch, and its time. For
     /// the age of the oldest pending prefix without a time per prefix.
@@ -567,6 +586,8 @@ impl<A: IpAddress> Default for DirtySet<A> {
             order: VecDeque::new(),
             ahead: VecDeque::new(),
             entries: ironbgp_rib::growing::GrowingMap::new(),
+            aside: BTreeSet::new(),
+            waiting: 0,
             next_seq: 0,
             marked_at: VecDeque::new(),
             #[cfg(test)]
@@ -605,6 +626,7 @@ impl<A: IpAddress> DirtySet<A> {
                 seq,
                 was_advertised,
                 ahead: false,
+                aside: false,
                 withdrawn: 0,
             },
         );
@@ -634,16 +656,46 @@ impl<A: IpAddress> DirtySet<A> {
         let Some(entry) = self.entries.get_mut(nlri) else {
             return;
         };
-        if entry.ahead {
+        if entry.ahead || entry.aside {
             return;
         }
         entry.ahead = true;
         self.ahead.push_back((entry.seq, *nlri));
     }
 
+    /// `nlri`, if it is pending, is a withdrawal that waits (ADR-101): it is
+    /// not offered any more, but keeps its entry and its `seq`.
+    pub(crate) fn set_aside(&mut self, nlri: &Nlri<A>) {
+        let Some(entry) = self.entries.get_mut(nlri) else {
+            return;
+        };
+        if !entry.is_waiting() {
+            entry.ahead = false;
+            entry.aside = true;
+            self.aside.insert(entry.seq);
+            self.waiting += 1;
+        }
+    }
+
+    /// `nlri`, if it waits, does not any more. It is offered ahead of the
+    /// rest: it had its place among them long ago.
+    pub(crate) fn offer_again(&mut self, nlri: &Nlri<A>) {
+        if let Some(entry) = self.entries.get_mut(nlri)
+            && entry.is_waiting()
+        {
+            entry.ahead = true;
+            self.ahead.push_back((entry.seq, *nlri));
+            self.waiting -= 1;
+        }
+    }
+
     /// Takes `nlri` out: its UPDATE was accepted, or none is owed.
     pub(crate) fn remove(&mut self, nlri: &Nlri<A>) -> Option<Entry> {
         let removed = self.entries.remove(nlri);
+        if let Some(entry) = removed.filter(|entry| entry.aside) {
+            self.aside.remove(&entry.seq);
+            self.waiting -= usize::from(entry.is_waiting());
+        }
         if removed.is_some() && self.entries.is_empty() {
             self.release();
         } else {
@@ -661,6 +713,7 @@ impl<A: IpAddress> DirtySet<A> {
         self.order.clear();
         self.ahead.clear();
         self.marked_at.clear();
+        self.aside.clear();
         if self.entries.capacity() > KEEP {
             self.entries = ironbgp_rib::growing::GrowingMap::new();
         }
@@ -673,6 +726,11 @@ impl<A: IpAddress> DirtySet<A> {
         self.entries.len()
     }
 
+    /// How many prefixes are offered: those pending that do not wait.
+    pub(crate) fn offered(&self) -> usize {
+        self.entries.len() - self.waiting
+    }
+
     pub(crate) fn contains(&self, nlri: &Nlri<A>) -> bool {
         self.entries.contains_key(nlri)
     }
@@ -682,6 +740,7 @@ impl<A: IpAddress> DirtySet<A> {
         self.entries.get(nlri).map(|e| e.seq)
     }
 
+    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -693,7 +752,9 @@ impl<A: IpAddress> DirtySet<A> {
     }
 
     fn is_live(&self, seq: u64, nlri: &Nlri<A>) -> bool {
-        self.entries.get(nlri).is_some_and(|e| e.seq == seq)
+        self.entries
+            .get(nlri)
+            .is_some_and(|e| e.seq == seq && !e.aside)
     }
 
     /// Whether `(seq, nlri)` is a live item of `ahead`.
@@ -717,7 +778,7 @@ impl<A: IpAddress> DirtySet<A> {
             }
             self.order.pop_front();
         }
-        let front = self.order.front().map_or(self.next_seq, |&(seq, _)| seq);
+        let front = self.peek_oldest_seq().unwrap_or(self.next_seq);
         // Keep the checkpoint that covers `front`.
         while self.marked_at.len() > 1 && self.marked_at[1].0 <= front {
             self.marked_at.pop_front();
@@ -740,10 +801,12 @@ impl<A: IpAddress> DirtySet<A> {
     /// prefixes ([`HoldLimits::prefixes`]), so it passes at most that many
     /// once a pump has run.
     pub(crate) fn peek_oldest_seq(&self) -> Option<u64> {
-        self.order
+        let offered = self
+            .order
             .iter()
             .find(|&&(seq, nlri)| self.is_live(seq, &nlri))
-            .map(|&(seq, _)| seq)
+            .map(|&(seq, _)| seq);
+        offered.into_iter().chain(self.aside.first().copied()).min()
     }
 
     /// `nlri`, if it is pending, left the Adj-RIB-Out at `time`.
@@ -802,7 +865,7 @@ impl<A: IpAddress> DirtySet<A> {
             .filter_map(move |&(seq, nlri)| {
                 entries
                     .get(&nlri)
-                    .filter(|e| e.seq == seq && !e.ahead)
+                    .filter(|e| e.seq == seq && !e.ahead && !e.aside)
                     .map(|&e| (nlri, e))
             });
         ahead.chain(rest)
@@ -820,8 +883,9 @@ impl<A: IpAddress> DirtySet<A> {
     fn compact(&mut self) {
         if self.order.len() > 2 * self.entries.len() + 64 {
             let entries = &self.entries;
-            self.order
-                .retain(|&(seq, nlri)| entries.get(&nlri).is_some_and(|e| e.seq == seq));
+            self.order.retain(|&(seq, nlri)| {
+                entries.get(&nlri).is_some_and(|e| e.seq == seq && !e.aside)
+            });
         }
         if self.ahead.len() > 2 * self.entries.len() + 64 {
             let entries = &self.entries;
@@ -892,6 +956,9 @@ pub(crate) enum Work {
     Walk,
     /// Changes made outside a walk ([`FamilyQueue::changes`]).
     Later,
+    /// Withdrawals that wait, and what they wait for
+    /// ([`FamilyQueue::waiting`], ADR-101).
+    Waiting,
 }
 
 /// What a pass over the table is for. A follow-up pass is the larger of
@@ -1025,6 +1092,11 @@ pub(crate) struct FamilyQueue<A: IpAddress> {
     /// Exactly the prefixes for which `AdjRibOut::owes` says so, whenever the
     /// coalescing buffers have been applied.
     pub(crate) unsent: UnsentIndex<A>,
+    /// The withdrawals that wait for overlapping announcements, taking turns.
+    pub(crate) waiting: Waiting<A>,
+    /// Changes whenever a pass begins: what there is to visit for a
+    /// withdrawal that waits is then to be looked at afresh.
+    pub(crate) passes_seen: u64,
     /// Prefixes changed, and so marked as changes, while the initial walk had
     /// yet to reach them. When it does, it does not send them again: one
     /// still pending moves to `walked`, so it goes before End-of-RIB; one
@@ -1064,6 +1136,8 @@ impl<A: IpAddress> Default for FamilyQueue<A> {
             follow_up_since: 0,
             clock: 0,
             unsent: UnsentIndex::new(),
+            waiting: Waiting::default(),
+            passes_seen: 0,
             changed_ahead: ironbgp_rib::growing::GrowingMap::new(),
             end_of_rib: EndOfRib::NotDue,
             awaiting_replay: false,
@@ -1085,6 +1159,7 @@ impl<A: IpAddress> FamilyQueue<A> {
             // A pass already under way (none can be, before the initial
             // update, but if so) is redone after it.
             let now = self.tick();
+            self.passes_seen += 1;
             if let Some(walk) = self.walk.take() {
                 self.queue_follow_up(walk.mode, walk.since);
             }
@@ -1100,6 +1175,7 @@ impl<A: IpAddress> FamilyQueue<A> {
     pub(crate) fn request_walk(&mut self, mode: WalkMode, end: Option<Nlri<A>>) {
         debug_assert_ne!(mode, WalkMode::Initial, "use start_initial_walk");
         let now = self.tick();
+        self.passes_seen += 1;
         match self.walk.as_mut() {
             None => self.walk = Some(TableWalk::new(mode, end, now)),
             #[cfg(test)]
@@ -1181,11 +1257,19 @@ impl<A: IpAddress> FamilyQueue<A> {
         if self.changed_ahead.remove(&nlri).is_none() {
             return false;
         }
+        self.move_to_walked(nlri);
+        true
+    }
+
+    /// Moves `nlri`, if it is pending as a change, to `walked`.
+    fn move_to_walked(&mut self, nlri: Nlri<A>) {
         if let Some(entry) = self.changes.remove(&nlri) {
             self.walked.mark(nlri, entry.was_advertised);
             self.walked.set_withdrawn(&nlri, entry.withdrawn);
+            if entry.is_waiting() {
+                self.walked.set_aside(&nlri);
+            }
         }
-        true
     }
 
     /// Marks `nlri`, visited by the walk, as owed; `held` says whether the
@@ -1202,10 +1286,8 @@ impl<A: IpAddress> FamilyQueue<A> {
                 .changes
                 .seq_of(&nlri)
                 .is_some_and(|seq| seq >= barrier.changes)
-            && let Some(entry) = self.changes.remove(&nlri)
         {
-            self.walked.mark(nlri, entry.was_advertised);
-            self.walked.set_withdrawn(&nlri, entry.withdrawn);
+            self.move_to_walked(nlri);
             return;
         }
         if !self.changes.contains(&nlri) {
@@ -1235,6 +1317,7 @@ impl<A: IpAddress> FamilyQueue<A> {
             barrier.walks -= 1;
             barrier.walked = self.walked.next_seq();
         }
+        self.passes_seen += 1;
         self.walk = self
             .follow_up
             .take()
@@ -1362,29 +1445,42 @@ impl<A: IpAddress> FamilyQueue<A> {
     }
 
     /// The pending prefixes of `work` that can be sent now, oldest first, as an
-    /// iterator: what the pump reads, one paced step at a time.
+    /// iterator.
+    #[cfg(test)]
     pub(crate) fn pending_of(&mut self, work: Work) -> impl Iterator<Item = (Nlri<A>, Entry)> + '_ {
-        match (work, self.end_of_rib) {
-            (Work::Walk, EndOfRib::Due { after }) if !self.awaiting_replay => {
-                let horizon = self.end_of_rib_horizon(after);
-                self.walked.pending_before(horizon)
-            }
-            (Work::Walk, _) => self.walked.pending_before(None),
-            (Work::Later, _) => self.changes.pending_before(None),
-        }
+        let (set, horizon, _) = self.source(work);
+        set.pending_before(horizon)
     }
 
-    /// Whether [`pending_of`](Self::pending_of) would offer anything of `work` now:
+    /// The set that the prefixes of `work` are read from, oldest first, and the
+    /// `seq` before which they may be sent now (see [`can_send`](Self::can_send)); and the index, which its reader asks about
+    /// each withdrawal meanwhile.
+    pub(crate) fn source(
+        &mut self,
+        work: Work,
+    ) -> (&mut DirtySet<A>, Option<u64>, &UnsentIndex<A>) {
+        let horizon = match (work, self.end_of_rib) {
+            (Work::Walk, EndOfRib::Due { after }) if !self.awaiting_replay => {
+                self.end_of_rib_horizon(after)
+            }
+            _ => None,
+        };
+        let set = match work {
+            Work::Walk => &mut self.walked,
+            Work::Later | Work::Waiting => &mut self.changes,
+        };
+        (set, horizon, &self.unsent)
+    }
+
+    /// Whether [`source`](Self::source) would offer anything of `work` now:
     /// [`has`](Self::has), less walked prefixes that must wait for
     /// End-of-RIB. What the pump chooses to send by, so that it never
     /// chooses work it cannot send.
     pub(crate) fn can_send(&mut self, work: Work) -> bool {
         match (work, self.end_of_rib) {
             (Work::Walk, EndOfRib::Due { after }) if !self.awaiting_replay => {
-                match self.end_of_rib_horizon(after) {
-                    Some(horizon) => self.walked.oldest_seq().is_some_and(|seq| seq < horizon),
-                    None => !self.walked.is_empty(),
-                }
+                let horizon = self.end_of_rib_horizon(after);
+                self.walked.pending_before(horizon).next().is_some()
             }
             _ => self.has(work),
         }
@@ -1392,7 +1488,7 @@ impl<A: IpAddress> FamilyQueue<A> {
 
     /// Whether what the walk marks next can join a window of walked prefixes:
     /// a walk is under way, and End-of-RIB holds none of `walked` back
-    /// ([`pending_of`](Self::pending_of)'s horizon). The pump's flush rule holds an
+    /// ([`source`](Self::source)'s horizon). The pump's flush rule holds an
     /// open UPDATE of walked prefixes back only then: otherwise nothing more
     /// can join it, and it goes (`pump.rs`).
     pub(crate) fn walk_feeds_window(&self) -> bool {
@@ -1408,16 +1504,19 @@ impl<A: IpAddress> FamilyQueue<A> {
     /// Takes `nlri` out of whichever set has it: its UPDATE was accepted, or
     /// none is owed.
     pub(crate) fn remove(&mut self, nlri: &Nlri<A>) {
+        self.waiting.remove(nlri);
         if self.walked.remove(nlri).is_none() {
             self.changes.remove(nlri);
         }
     }
 
-    /// Whether any prefix of `work` is pending.
+    /// Whether any prefix of `work` is pending. A withdrawal that waits counts
+    /// as [`Work::Waiting`] only.
     pub(crate) fn has(&self, work: Work) -> bool {
         match work {
-            Work::Walk => !self.walked.is_empty(),
-            Work::Later => !self.changes.is_empty(),
+            Work::Walk => self.walked.offered() > 0,
+            Work::Later => self.changes.offered() > 0,
+            Work::Waiting => !self.waiting.is_empty(),
         }
     }
 
@@ -1465,7 +1564,11 @@ pub(crate) struct PeerQueue {
     /// Per [`Work`] kind, whether its next turn serves IPv6 first: the
     /// family that was not served last in a turn of that kind. See
     /// [`PeerQueue::next_first`].
-    v6_first: [bool; 2],
+    v6_first: [bool; 3],
+    /// Whether, while both are pending, the next UPDATE that is not the
+    /// walks' is for a withdrawal that waits ([`Work::Waiting`]) and not of
+    /// [`Work::Later`]: they alternate.
+    pub(crate) waiting_next: bool,
     /// UPDATEs of walked prefixes sent, across both families, since the last
     /// UPDATE of later changes. While both are pending, later changes get the
     /// next UPDATE once this reaches [`WALK_RUN`]; while none are pending it
@@ -1487,7 +1590,8 @@ impl PeerQueue {
             v4: FamilyQueue::default(),
             v6: FamilyQueue::default(),
             waiting: false,
-            v6_first: [false; 2],
+            v6_first: [false; 3],
+            waiting_next: false,
             walk_run: WALK_RUN,
             closed: false,
         }

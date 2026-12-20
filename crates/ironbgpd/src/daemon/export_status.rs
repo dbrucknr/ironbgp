@@ -517,7 +517,8 @@ fn status<A: IpAddress>(
         (Some((work, _)), _) if owes || revisit.is_some() => {
             let stage = match work {
                 Work::Walk => proto::ExportQueue::Walked,
-                Work::Later => proto::ExportQueue::Changes,
+                // A withdrawal that waits is still listed with the changes.
+                Work::Later | Work::Waiting => proto::ExportQueue::Changes,
             };
             let announce = if revisit.is_some() {
                 send

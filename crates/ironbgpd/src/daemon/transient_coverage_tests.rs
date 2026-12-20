@@ -707,8 +707,7 @@ impl World {
         ) -> ironbgp_rib::Route<A> {
             route.rare_mut().communities = (0..1100)
                 .map(|c| Community::new(0xFC00_0000 + c))
-                .collect::<Vec<_>>()
-                .into();
+                .collect::<Vec<_>>();
             route
         }
         match prefix.parse() {

@@ -95,6 +95,8 @@ use super::mrai::{MraiInstant, MraiTracker};
 use super::outbound_queue::{
     EndOfRib, FamilyQueue, HoldBudget, HoldUnit, PeerQueue, WALK_RUN, Work, hold_work,
 };
+use super::overlap::{Table, may_go};
+use super::walk::{evaluator_v4, evaluator_v6};
 use crate::outbound::{
     Grouping, GroupingV4, GroupingV6, OutboundDecision, PackedUpdate, PrefixDecision,
     PrefixDecisionV6, UPDATE_FIXED_OVERHEAD, UpdatePacker, eor_ipv4, eor_ipv6,
@@ -174,6 +176,9 @@ struct Pumped {
     withheld: bool,
     /// UPDATEs of prefixes sent (End-of-RIB not counted).
     sent: usize,
+    /// A withdrawal was set aside to wait (`overlap`): there may be more to
+    /// send now than there was, though nothing was sent.
+    set_aside: bool,
 }
 
 /// Where one pump (one hold, for one session) is with one family's walked
@@ -532,7 +537,9 @@ impl DaemonState {
         // their run) goes before the walks are stepped.
         let later_owed = self.outbound.get(&peer_ip).is_some_and(|queue| {
             (queue.v4.walk.is_some() || queue.v6.walk.is_some())
-                && (queue.v4.has(Work::Later) || queue.v6.has(Work::Later))
+                && [Work::Later, Work::Waiting]
+                    .iter()
+                    .any(|&work| queue.v4.has(work) || queue.v6.has(work))
                 && queue.walk_run >= WALK_RUN
         });
         // Starved: a step that spends the hold leaves nothing for sending.
@@ -557,7 +564,7 @@ impl DaemonState {
                 let fills = f.walk_feeds_window();
                 (
                     f.walk.is_some(),
-                    f.walked.len(),
+                    f.walked.offered(),
                     f.prefixes_per_update,
                     fills,
                 )
@@ -566,7 +573,7 @@ impl DaemonState {
                 let fills = f.walk_feeds_window();
                 (
                     f.walk.is_some(),
-                    f.walked.len(),
+                    f.walked.offered(),
                     f.prefixes_per_update,
                     fills,
                 )
@@ -611,6 +618,8 @@ impl DaemonState {
                     || (q.v6.has(Work::Walk) && !packing[1].done)
                     || q.v4.has(Work::Later)
                     || q.v6.has(Work::Later)
+                    || q.v4.has(Work::Waiting)
+                    || q.v6.has(Work::Waiting)
             });
             let mut part = if sendable && !starved {
                 Some(budget.half())
@@ -650,6 +659,16 @@ impl DaemonState {
         let walk = (queue.v4.can_send(Work::Walk) && !packing[0].done)
             || (queue.v6.can_send(Work::Walk) && !packing[1].done);
         let later = queue.v4.can_send(Work::Later) || queue.v6.can_send(Work::Later);
+        // Withdrawals that wait (ADR-101) share the later changes' turns, one
+        // UPDATE each.
+        let waiting = queue.v4.can_send(Work::Waiting) || queue.v6.can_send(Work::Waiting);
+        let (other, share) = match (later, waiting) {
+            (true, true) if queue.waiting_next => (Work::Waiting, 1),
+            (true, true) => (Work::Later, 1),
+            (false, true) => (Work::Waiting, usize::MAX),
+            _ => (Work::Later, usize::MAX),
+        };
+        let later = later || waiting;
         if !later {
             queue.walk_run = WALK_RUN;
         }
@@ -669,13 +688,14 @@ impl DaemonState {
             (true, false) => (Work::Walk, usize::MAX),
             // An owed turn, taken before the walks were stepped: one
             // UPDATE, as below, so that the families keep taking turns.
-            (false, true) if later_owed => (Work::Later, 1),
-            (false, true) => (Work::Later, usize::MAX),
+            (false, true) if later_owed => (other, 1),
+            (false, true) => (other, share),
             (true, true) if queue.walk_run < WALK_RUN => (Work::Walk, WALK_RUN - queue.walk_run),
-            (true, true) => (Work::Later, 1),
+            (true, true) => (other, 1),
         };
         let first_v6 = queue.v6_first(work);
         let mut sent = 0;
+        let mut set_aside = false;
         let mut last_v6 = None;
         let done_before = packing.map(|p| p.done);
         for v6 in [first_v6, !first_v6] {
@@ -694,6 +714,7 @@ impl DaemonState {
             ) {
                 Ok(pumped) => {
                     *withheld |= pumped.withheld;
+                    set_aside |= pumped.set_aside;
                     if pumped.sent > 0 {
                         sent += pumped.sent;
                         last_v6 = Some(v6);
@@ -704,15 +725,22 @@ impl DaemonState {
         }
         if let Some(queue) = self.outbound.get_mut(&peer_ip) {
             queue.next_first(work, last_v6);
-            queue.walk_run = match work {
-                Work::Walk => queue.walk_run.saturating_add(sent),
-                Work::Later => 0,
-            };
+            match work {
+                Work::Walk => queue.walk_run = queue.walk_run.saturating_add(sent),
+                Work::Later | Work::Waiting => {
+                    queue.waiting_next = work == Work::Later;
+                    // A turn that only set withdrawals aside has not used the
+                    // later changes' share.
+                    if sent > 0 || !set_aside {
+                        queue.walk_run = 0;
+                    }
+                }
+            }
         }
         // A family the flush rule has just done with goes round once more,
         // so that later changes still get this pump.
         let newly_done = packing.map(|p| p.done) != done_before;
-        if sent == 0 && !newly_done {
+        if sent == 0 && !newly_done && !set_aside {
             Turn::Stop
         } else {
             Turn::More
@@ -751,8 +779,15 @@ impl DaemonState {
         let established_at = queue.established_at;
         let packing = &mut packing[usize::from(v6)];
         if v6 {
-            let Some(adj) = self.adj_ribs_out_v6.get_mut(&peer_ip) else {
+            let (Some(adj), Some(policy)) = (
+                self.adj_ribs_out_v6.get_mut(&peer_ip),
+                self.export_policies_v6.get(&peer_ip),
+            ) else {
                 return Ok(Pumped::default());
+            };
+            let mut table = Table {
+                loc_rib: &self.rib.loc_rib_v6,
+                evaluate: &mut evaluator_v6(&self.rib, policy, peer_ip, peer_type),
             };
             let family = Family::<PrefixDecisionV6, _> {
                 afi: "ipv6",
@@ -766,6 +801,7 @@ impl DaemonState {
                 &family,
                 &mut queue.v6,
                 adj,
+                &mut table,
                 &mut self.mrai_v6,
                 sender,
                 room,
@@ -776,8 +812,15 @@ impl DaemonState {
                 packing,
             )
         } else {
-            let Some(adj) = self.adj_ribs_out.get_mut(&peer_ip) else {
+            let (Some(adj), Some(policy)) = (
+                self.adj_ribs_out.get_mut(&peer_ip),
+                self.export_policies.get(&peer_ip),
+            ) else {
                 return Ok(Pumped::default());
+            };
+            let mut table = Table {
+                loc_rib: &self.rib.loc_rib,
+                evaluate: &mut evaluator_v4(&self.rib, policy, peer_ip, peer_type),
             };
             let family = Family::<PrefixDecision, _> {
                 afi: "ipv4",
@@ -791,6 +834,7 @@ impl DaemonState {
                 &family,
                 &mut queue.v4,
                 adj,
+                &mut table,
                 &mut self.mrai,
                 sender,
                 room,
@@ -821,6 +865,7 @@ fn pump_family<D, G, Gr, P>(
     family: &Family<D, P>,
     queue: &mut FamilyQueue<D::Addr>,
     adj: &mut AdjRibOut<D::Addr>,
+    table: &mut Table<'_, D::Addr>,
     mrai: &mut MraiTracker<D::Addr>,
     sender: &mpsc::Sender<UpdateMessage>,
     room: &mut usize,
@@ -883,7 +928,7 @@ where
             // left to the next pump, once this one has sent an UPDATE of
             // walked prefixes (so every pump sends one).
             let unit = queue.prefixes_per_update;
-            if packing.sent && n.min(queue.walked.len()) < unit {
+            if packing.sent && n.min(queue.walked.offered()) < unit {
                 packing.done = true;
                 break;
             }
@@ -895,7 +940,18 @@ where
         // is a lookup in a table-sized set, a cache miss at 1M prefixes, so a
         // window read whole before the first clock reading ran unpaced
         // (ADR-068).
-        let mut batch = queue.pending_of(work).take(n).peekable();
+        let passes = queue.passes();
+        let turn = (work == Work::Waiting).then(|| queue.waiting_turn(adj, table, n, budget));
+        let served: Vec<_> = turn.iter().flat_map(|turn| &turn.prefixes).collect();
+        let served: Vec<_> = served
+            .into_iter()
+            .filter_map(|nlri| queue.pending_entry(nlri).map(|(_, entry)| (*nlri, entry)))
+            .collect();
+        let (set, horizon, unsent) = queue.source(work);
+        let offered = set
+            .pending_before(horizon)
+            .take(if turn.is_some() { 0 } else { n });
+        let mut batch = offered.chain(served).peekable();
         if batch.peek().is_none() {
             break;
         }
@@ -914,6 +970,7 @@ where
         let mut oldest = None;
         let mut built = 0_usize;
         let mut never_held = Vec::new();
+        let mut set_aside = Vec::new();
         for (nlri, entry) in batch {
             // Building a decision (a lookup in a table-sized Adj-RIB-Out and
             // a route copy) and grouping it (encoding its attributes) is
@@ -930,6 +987,15 @@ where
             // §9.2; `AdjRibOut`'s "what the peer holds").
             let decision = match owed(adj, &nlri, entry.was_advertised) {
                 Owed::Announce(route) => (family.announce)(route),
+                // Rule 1 (ADR-101): not before what overlaps it and is as
+                // old. In a turn of those that wait, this has been asked.
+                Owed::Withdraw
+                    if work != Work::Waiting && !may_go(unsent, &passes, nlri, entry.withdrawn) =>
+                {
+                    set_aside.push(nlri);
+                    budget.spend(1);
+                    continue;
+                }
                 Owed::Withdraw => (family.withdraw)(nlri),
                 Owed::Nothing => {
                     never_held.push(nlri);
@@ -949,6 +1015,10 @@ where
         }
         for nlri in &never_held {
             queue.remove(nlri);
+        }
+        for nlri in set_aside {
+            queue.wait(nlri);
+            pumped.set_aside = true;
         }
         for decision in ungrouped {
             hold_work(HoldUnit::Grouped, 1);
@@ -1000,6 +1070,9 @@ where
                         }
                         *room -= 1;
                         pumped.sent += 1;
+                        if let Some(turn) = &turn {
+                            queue.waiting_served(turn);
+                        }
                         prefixes += carried.len();
                         if !open {
                             most_full = most_full.max(carried.len());
