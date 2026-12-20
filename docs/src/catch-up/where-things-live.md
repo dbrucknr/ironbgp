@@ -26,8 +26,7 @@ does not copy them, so they stay the single source of truth.
 
 | Question | Document |
 |---|---|
-| What shape of deployment is being prepared, and its failure policy and latency targets? | [ROUTE_ORIGINATION_PROFILE.md](https://github.com/dbrucknr/ironbgp/blob/main/ROUTE_ORIGINATION_PROFILE.md) |
-| How is the pilot run beside the existing daemon, and rolled back? | [PILOT_RUNBOOK.md](https://github.com/dbrucknr/ironbgp/blob/main/PILOT_RUNBOOK.md) |
+| How is a deployment described, and the pilot run beside the existing daemon and rolled back? | [Pilot](../deploy/pilot.md) |
 
 ## Testing and release
 

@@ -61,10 +61,9 @@ addresses, probes and sidecars are identical.
 ```
 
 `203.0.113.10` and `2001:db8:200::10` are the targets; `.11` and `::11` are
-controls that are never blocked. Addresses and AS numbers follow the lab
-table in [`ROUTE_ORIGINATION_PROFILE.md`](../ROUTE_ORIGINATION_PROFILE.md#lab-addressing);
-the source link (`192.0.2.128/25`, `2001:db8:300::/64`) is the lab's own
-choice. Deployment values never go in this directory.
+controls that are never blocked. Addresses and AS numbers are from the
+documentation ranges (RFC 5737, RFC 3849, RFC 5398). Deployment values never
+go in this directory.
 
 Files:
 

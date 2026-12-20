@@ -151,7 +151,7 @@ up keeps the store unconfirmed (#501).
 On the stop side, `cannot record the planned restart: the next start clears
 the Forwarding State bit, …` means the record was never written. The
 procedure and its limits:
-[PILOT_RUNBOOK.md, Planned restart and upgrade](https://github.com/dbrucknr/ironbgp/blob/main/PILOT_RUNBOOK.md#5-planned-restart-and-upgrade).
+[PERSISTENCE.md](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/PERSISTENCE.md#setting-the-f-bit-after-a-planned-restart-opt-in).
 
 ## Near the limit on originated routes
 
@@ -197,4 +197,4 @@ blocking on other work. Details:
   [PRODUCTION_READINESS.md](https://github.com/dbrucknr/ironbgp/blob/main/PRODUCTION_READINESS.md)
   and the [open issues](https://github.com/dbrucknr/ironbgp/issues).
 - Rolling back to the previous daemon:
-  [PILOT_RUNBOOK.md, Rollback](https://github.com/dbrucknr/ironbgp/blob/main/PILOT_RUNBOOK.md#4-rollback-to-the-incumbent-daemon).
+  [Pilot, Roll back](pilot.md#roll-back).

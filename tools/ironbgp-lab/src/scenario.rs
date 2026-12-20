@@ -29,7 +29,7 @@ pub const RECORD_SCHEMA: &str = "ironbgp-lab.run/1";
 pub const SCENARIO: &str = "block-unblock";
 pub const SCENARIO_VERSION: u32 = 1;
 
-/// Lab values (`ROUTE_ORIGINATION_PROFILE.md`, lab addressing).
+/// Lab values (`lab/README.md`, the topology).
 pub const SPEAKER_AS: u32 = 64496;
 pub const BLOCK_COMMUNITY: &str = "64496:666";
 const BLOCK_COMMUNITY_RAW: u32 = (64496 << 16) | 0x029a; // 64496:666

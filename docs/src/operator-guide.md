@@ -429,7 +429,7 @@ the session with a Cease ten times in a row (say, during maintenance), the
 daemon stops trying until someone calls `StartPeer`. With one router per
 daemon, `0` keeps it trying; this departs from RFC 4486 §4's SHOULD, so pair
 it with a session-down alert
-([PILOT_RUNBOOK.md, Configuration review](https://github.com/dbrucknr/ironbgp/blob/main/PILOT_RUNBOOK.md#2-configuration-review)
+([Pilot, Reconnecting](deploy/pilot.md#reconnecting)
 has the reasoning).
 
 **`max_prefixes_v4/_v6`.** Over the limit, the session is closed with Cease /
@@ -1169,7 +1169,7 @@ router that helps, the router keeps its copy meanwhile. What to set on both
 sides, the time budget, how to rehearse it and what goes wrong:
 [Set up Graceful Restart](deploy/graceful-restart.md). The procedure for a
 pilot:
-[PILOT_RUNBOOK.md, Planned restart and upgrade](https://github.com/dbrucknr/ironbgp/blob/main/PILOT_RUNBOOK.md#5-planned-restart-and-upgrade).
+[Pilot, Planned restart and upgrade](deploy/pilot.md#planned-restart-and-upgrade).
 
 ### Upgrades and rollback
 
@@ -1308,7 +1308,6 @@ issues are on [GitHub](https://github.com/dbrucknr/ironbgp/issues).
 |---|---|
 | Every configuration key | [crates/ironbgpd/README.md](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#configuration) |
 | What survives a restart, the reconcile loop, the replay hold | [PERSISTENCE.md](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/PERSISTENCE.md) |
-| Running beside an existing speaker: go/no-go, rollout, rollback | [PILOT_RUNBOOK.md](https://github.com/dbrucknr/ironbgp/blob/main/PILOT_RUNBOOK.md) |
-| Describing your deployment's parameters | [ROUTE_ORIGINATION_PROFILE.md](https://github.com/dbrucknr/ironbgp/blob/main/ROUTE_ORIGINATION_PROFILE.md) |
+| Describing your deployment, and running beside an existing speaker: go/no-go, rollout, rollback | [Pilot](deploy/pilot.md) |
 | Why it behaves as it does | [DECISIONS.md](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md) |
 | A hands-on course with a lab router | [Learn ironbgp](learn/index.md) |

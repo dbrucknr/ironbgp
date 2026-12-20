@@ -31,12 +31,9 @@ Before a deployment:
   says what has and has not been shown, and which gates are still open. Read
   its [current assessment](https://github.com/dbrucknr/ironbgp/blob/main/PRODUCTION_READINESS.md#current-assessment)
   first.
-- [PILOT_RUNBOOK.md](https://github.com/dbrucknr/ironbgp/blob/main/PILOT_RUNBOOK.md)
-  is the go/no-go list, configuration review, rollout, rollback and planned
-  restart procedure for running ironbgpd beside an existing daemon.
-- [ROUTE_ORIGINATION_PROFILE.md](https://github.com/dbrucknr/ironbgp/blob/main/ROUTE_ORIGINATION_PROFILE.md)
-  describes the route-origination deployment the project is preparing for,
-  its failure policy and its latency targets.
+- [Pilot](pilot.md) is how to describe a route-origination deployment, its
+  failure policy and its latency targets, and how to run ironbgpd beside an
+  existing daemon: go/no-go, rollout and rollback.
 
 The pages in this part:
 
@@ -45,6 +42,7 @@ The pages in this part:
 | [Configuration](configuration.md) | The settings to decide, a checked example, management-API security, saved state |
 | [Set up Graceful Restart](graceful-restart.md) | Keeping our routes at the router through a restart or a crash: both sides, the timers, how to verify |
 | [Health and monitoring](health.md) | `/livez`, `/readyz` and their reason codes, metrics, alerts, logs, stopping |
+| [Pilot](pilot.md) | Running beside an existing daemon: describing the deployment, go/no-go, rollout, rollback |
 | [Troubleshooting](troubleshooting.md) | Symptom → how to confirm → cause → fix, for the failures seen so far |
 
 ## Requirements

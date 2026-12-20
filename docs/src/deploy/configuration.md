@@ -16,7 +16,7 @@ This page is the short list of what to decide for a deployment; the
 [Operator's guide](../operator-guide.md#3-configure) walks through a complete,
 annotated configuration for the origination profile. The pilot's
 own walk through each setting, with the question to ask for each, is
-[PILOT_RUNBOOK.md, Configuration review](https://github.com/dbrucknr/ironbgp/blob/main/PILOT_RUNBOOK.md#2-configuration-review).
+[Pilot, Configure for the pilot](pilot.md#configure-for-the-pilot).
 
 ## Minimal
 
@@ -65,9 +65,9 @@ max_prefixes_v6 = 100
 Every value is illustrative. `ironbgpd check` accepts both examples on this
 page, with warnings: for this one, that Graceful Restart is off, so the router
 drops every route at each stop and crash
-([how to set it up](graceful-restart.md)). A fuller example, with mutual TLS and Graceful Restart,
-is in
-[PILOT_RUNBOOK.md](https://github.com/dbrucknr/ironbgp/blob/main/PILOT_RUNBOOK.md#2-configuration-review).
+([how to set it up](graceful-restart.md)). A fuller example, with Graceful Restart,
+is in the
+[operator's guide](../operator-guide.md#the-api-driven-origination-profile).
 
 ## What to decide
 

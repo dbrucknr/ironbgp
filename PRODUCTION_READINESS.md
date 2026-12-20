@@ -60,13 +60,11 @@ sustained production-shaped load.
 | Sole critical internet-edge speaker | Not ready | All blocking and required gates, operational history, independent interoperability evidence |
 
 The controlled route origination profile has no stated parameters of its own yet:
-[`ROUTE_ORIGINATION_PROFILE.md`](ROUTE_ORIGINATION_PROFILE.md) is the template an operator fills in
-(families, enforcement, session, scale, block lifecycle, failure policy, latency targets), with
-what this repository already knows about each. Its pass/fail limits come from that profile, not
-from this table; readiness work for it is tracked in
-[#275](https://github.com/dbrucknr/ironbgp/issues/275). The pilot procedure for it, with
-a rollback to the incumbent speaker that has **not yet been rehearsed**, is
-[`PILOT_RUNBOOK.md`](PILOT_RUNBOOK.md) ([#288](https://github.com/dbrucknr/ironbgp/issues/288)).
+the [pilot page](docs/src/deploy/pilot.md#describe-the-deployment) has the template an operator
+fills in, and its pass/fail limits come from that, not from this table. The same page has the
+pilot procedure, with a rollback to the incumbent speaker that has **not yet been rehearsed**
+([#288](https://github.com/dbrucknr/ironbgp/issues/288)). Readiness work is tracked in
+[#275](https://github.com/dbrucknr/ironbgp/issues/275).
 
 "Suitable" here is not a warranty. Operators must still validate their exact
 peer mix, policy, kernel, route scale, and failure model.
@@ -736,7 +734,7 @@ tests using the previous released config and sidecar formats; state protobuf
 field-evolution rules; and publish an operator runbook for rolling upgrade,
 failed upgrade, and rollback while peers are active.
 
-[`PILOT_RUNBOOK.md`](PILOT_RUNBOOK.md) covers rolling a route-origination pilot back to
+The [pilot page](docs/src/deploy/pilot.md#roll-back) covers rolling a route-origination pilot back to
 the speaker it replaces, not version compatibility, so it does not meet this criterion.
 
 ### PR-9: Harden release artifacts and runtime packaging
@@ -814,7 +812,7 @@ session returns, and the first UPDATE restores them (ADR-026, ADR-027). Blocking
 across a planned restart only with a Forwarding State setting enabled and the restart inside the
 router's retention budget. The failure modes, the drill measurement and
 the condition for building a bounded retry policy are in
-[`PILOT_RUNBOOK.md`](PILOT_RUNBOOK.md#known-gaps). The pilot is judged on the length and extent
+the [pilot page](docs/src/deploy/pilot.md#accepted-for-the-pilot-recovery-gaps). The pilot is judged on the length and extent
 of each lapse against the incumbent, not on the absence of lapses. The longest acceptable
 restoration time is set from the drill results: _not yet set_. Related: #283, #611.
 
