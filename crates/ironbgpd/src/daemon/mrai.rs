@@ -80,9 +80,9 @@ pub(crate) struct MraiTracker<A: IpAddress> {
     /// held destination and no other: a hold is entered with its end when it
     /// is made, and its entry removed when it is released or cancelled
     /// ([`cancel_pending`](Self::cancel_pending), [`remove_peer`](Self::remove_peer)).
-    /// A hold's end never moves while it is held (the stamp it is measured
-    /// from moves only when an announcement goes or a withdrawal clears it,
-    /// and either cancels the hold). The first key is then the first true
+    /// A hold's end moves only in [`end_hold`](Self::end_hold), with its entry
+    /// (the stamp it is measured from moves only when an announcement goes or
+    /// a withdrawal clears it, and either cancels the hold). The first key is then the first true
     /// release, and the index cannot outgrow the holds however often a
     /// destination is cancelled and held again (#576 review: before, each
     /// such cycle left an entry behind).
@@ -128,6 +128,14 @@ impl<A: IpAddress> MraiTracker<A> {
     /// announcement. Committing the held-back route instead would make that
     /// diff `NoChange` and strand the peer on a stale path.
     ///
+    /// Only a change to a route the peer has, or is about to be sent, is held.
+    /// RFC 4271 §9.2.1.1 separates "two UPDATE messages sent": with no route in
+    /// the Adj-RIB-Out there is nothing to restore, and the announcement goes
+    /// at once whatever the stamp says. So a stamp left behind by a path that
+    /// takes a route out without coming through here (a lost session, stale
+    /// routes pruned, a re-evaluation walk, a route too large for an UPDATE)
+    /// holds nothing back.
+    ///
     /// A withdrawal is passed through immediately and cancels any pending
     /// announcement for the destination.
     /// `propagate` returns its decision and, for an announcement, the route it
@@ -155,7 +163,9 @@ impl<A: IpAddress> MraiTracker<A> {
             DecisionKind::Announce => {
                 let stamps = self.last_sent.entry(peer).or_default();
                 match stamps.get_mut(&nlri) {
-                    Some(sent) if now < *sent + interval => {
+                    Some(sent)
+                        if now < *sent + interval && (replaced.is_some() || stamp_trusted()) =>
+                    {
                         let window_end = *sent + interval;
                         restore(adj_rib_out, nlri, replaced);
                         self.hold(peer, interval, nlri, now, window_end);
@@ -206,8 +216,9 @@ impl<A: IpAddress> MraiTracker<A> {
                     .or_default()
                     .insert(nlri);
             }
-            // Held already: the same stamp, so the same end.
-            Entry::Occupied(e) => debug_assert_eq!(e.get().end, window_end),
+            // Held already: the same stamp, so the same end, unless the hold
+            // was ended early and is about to be released.
+            Entry::Occupied(e) => debug_assert!(e.get().end <= window_end),
         }
         self.intervals.insert(peer, interval);
     }
@@ -235,17 +246,10 @@ impl<A: IpAddress> MraiTracker<A> {
         let (decision, _) = propagate(adj_rib_out);
         match decision.kind() {
             DecisionKind::Announce => {
-                if let (Some(sent), Some(window_end)) = (sent, window_end) {
-                    match sent {
-                        // eBGP Adj-RIB-Out: `insert` always accepts, and its
-                        // confed-segment strip is idempotent on a stored route.
-                        Some(route) => {
-                            let _ = adj_rib_out.insert(route);
-                        }
-                        None => {
-                            let _ = adj_rib_out.withdraw(&nlri);
-                        }
-                    }
+                if let (Some(Some(route)), Some(window_end)) = (sent, window_end) {
+                    // eBGP Adj-RIB-Out: `insert` always accepts, and its
+                    // confed-segment strip is idempotent on a stored route.
+                    let _ = adj_rib_out.insert(route);
                     match self.pending.entry(peer).or_default().entry(nlri) {
                         Entry::Vacant(e) => {
                             e.insert(Hold {
@@ -333,6 +337,19 @@ impl<A: IpAddress> MraiTracker<A> {
             return;
         }
         self.unindex(hold.end, peer, nlri);
+    }
+
+    /// Ends `peer`'s hold of `nlri`, if any, at `now`: the route the peer was
+    /// to keep meanwhile will not be sent (it does not fit an UPDATE), so there
+    /// is nothing to wait for. The caller wakes the event loop, which releases
+    /// it as any other.
+    pub(crate) fn end_hold(&mut self, peer: IpAddr, nlri: &Nlri<A>, now: MraiInstant) {
+        let Some(hold) = self.pending.get_mut(&peer).and_then(|p| p.get_mut(nlri)) else {
+            return;
+        };
+        let was = std::mem::replace(&mut hold.end, now);
+        self.unindex(was, peer, nlri);
+        self.releases.entry((now, peer)).or_default().insert(*nlri);
     }
 
     /// Removes `nlri`'s entry under `(end, peer)`, and the key if it empties.
@@ -510,6 +527,16 @@ impl<A: IpAddress> MraiTracker<A> {
         }
     }
 }
+
+/// `Mutant::MraiTrustsStamp` (test builds only): a stamp alone holds an
+/// announcement back, as before #673.
+fn stamp_trusted() -> bool {
+    #[cfg(test)]
+    return super::mutants::active(super::mutants::Mutant::MraiTrustsStamp);
+    #[cfg(not(test))]
+    false
+}
+
 /// Puts back what the peer has for `nlri`, `sent`, after the gate held an
 /// announcement that replaced it.
 fn restore<A: IpAddress>(adj_rib_out: &mut AdjRibOut<A>, nlri: Nlri<A>, sent: Option<Route<A>>) {

@@ -91,6 +91,7 @@ use ironbgp_types::{Nlri, PeerType};
 use tokio::sync::{Notify, mpsc, mpsc::error::TrySendError};
 
 use super::DaemonState;
+use super::mrai::{MraiInstant, MraiTracker};
 use super::outbound_queue::{
     EndOfRib, FamilyQueue, HoldBudget, HoldUnit, PeerQueue, WALK_RUN, Work, hold_work,
 };
@@ -434,6 +435,7 @@ impl DaemonState {
         let mut withheld = false;
         let mut walked = false;
         let mut packing = [WalkPacking::default(); 2];
+        let release_before = self.next_mrai_release();
         let gone = loop {
             match self.pump_turn(
                 peer_ip,
@@ -465,6 +467,10 @@ impl DaemonState {
         }
         if let Some(queue) = self.outbound.get_mut(&peer_ip) {
             publish(peer_ip, queue, tables, Instant::now());
+        }
+        if withheld {
+            // A change held behind a route that was too large is due now.
+            self.wake_for_earlier_release(release_before);
         }
         if withheld || walked {
             self.sync_advertised(peer_ip);
@@ -756,6 +762,7 @@ impl DaemonState {
                 &family,
                 &mut queue.v6,
                 adj,
+                &mut self.mrai_v6,
                 sender,
                 room,
                 budget,
@@ -780,6 +787,7 @@ impl DaemonState {
                 &family,
                 &mut queue.v4,
                 adj,
+                &mut self.mrai,
                 sender,
                 room,
                 budget,
@@ -809,6 +817,7 @@ fn pump_family<D, G, Gr, P>(
     family: &Family<D, P>,
     queue: &mut FamilyQueue<D::Addr>,
     adj: &mut AdjRibOut<D::Addr>,
+    mrai: &mut MraiTracker<D::Addr>,
     sender: &mpsc::Sender<UpdateMessage>,
     room: &mut usize,
     budget: &mut HoldBudget,
@@ -1009,8 +1018,18 @@ where
             // not advertised. Out of the Adj-RIB-Out, so the prefix (still
             // pending unless its withdrawal went out) is withdrawn if the peer
             // holds it, or dropped.
+            // A later version held back by `advertisement_interval` has no
+            // earlier UPDATE to keep its distance from (§9.2.1.1), so its hold
+            // ends here.
             for nlri in packer.into_withheld().0 {
                 adj.withdraw(&nlri);
+                #[cfg(test)]
+                let keep = super::mutants::active(super::mutants::Mutant::MraiHoldOutlivesWithheld);
+                #[cfg(not(test))]
+                let keep = false;
+                if !keep {
+                    mrai.end_hold(peer_ip, &nlri, MraiInstant::now());
+                }
                 pumped.withheld = true;
             }
         }

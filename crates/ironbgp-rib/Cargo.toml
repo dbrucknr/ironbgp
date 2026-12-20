@@ -50,5 +50,9 @@ harness = false
 name    = "prefix_keyed_ops"
 harness = false
 
+[[bench]]
+name    = "unsent_index"
+harness = false
+
 [lints]
 workspace = true

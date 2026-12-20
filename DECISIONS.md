@@ -6488,6 +6488,14 @@ existing non-validating outbound policies." RFC 8481 §5 (unchanged by RFC 9324)
 **Status:** Accepted. The default, at first left open, was decided by the owner on
 2026-12-14: none toward every peer (decision 3)
 
+*Amendment 2026-12-19 (#673):* a destination's stamp holds an announcement back only while the
+peer's Adj-RIB-Out has a route for it. Four paths take a route out without passing the gate, and
+left the stamp: a lost session (`repropagate_peer_prefixes_v4`/`_v6`), stale routes pruned, a
+re-evaluation walk, and a route too large for an UPDATE. An announcement inside the interval then
+waited for its end at a peer that held nothing. The gate now asks the Adj-RIB-Out, which every
+path keeps, rather than have each path clear the stamp. A change held behind a route that then
+proves too large to send is released at once.
+
 ### Context
 
 A changed route toward an eBGP peer could wait up to about 45 s (issue #512): the
