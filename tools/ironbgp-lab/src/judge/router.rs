@@ -309,14 +309,9 @@ impl Router {
                 let afi = f.name();
                 let rib = self.show(&format!("show route {afi} bgp")).await?;
                 let cef = self.show(&format!("show cef {afi}")).await?;
-                out.insert(
-                    f,
-                    Held {
-                        selected: xr_prefixes(f, &rib),
-                        stale: 0,
-                        fib: Some(xr_prefixes(f, &cef)),
-                    },
-                );
+                let rib_count = self.show(&format!("show route {afi} summary")).await?;
+                let cef_count = self.show(&format!("show cef {afi} summary")).await?;
+                out.insert(f, xr_held(f, &rib, &cef, &rib_count, &cef_count)?);
             }
             return Ok(out);
         }
@@ -725,6 +720,33 @@ impl Router {
             Err(problems.into_iter().take(10).collect::<Vec<_>>().join("; "))
         }
     }
+}
+
+/// XR's two tables, each with as many of the speaker's prefixes as XR's own
+/// count of it: a list that is an error, or cut short, is not an empty table.
+fn xr_held(
+    f: Family,
+    rib: &str,
+    cef: &str,
+    rib_count: &str,
+    cef_count: &str,
+) -> Result<Held, String> {
+    let (selected, fib) = (xr_prefixes(f, rib), xr_prefixes(f, cef));
+    let (bgp, total) = parse_route_summary(rib_count)?;
+    let in_cef = parse_cef_summary(cef_count)?.checked_sub(total - bgp);
+    if selected.len() as u64 != bgp || Some(fib.len() as u64) != in_cef {
+        return Err(format!(
+            "{}: {} routes listed where XR counts {bgp}, and {} in CEF where it counts {in_cef:?}: not the whole table",
+            f.name(),
+            selected.len(),
+            fib.len()
+        ));
+    }
+    Ok(Held {
+        selected,
+        stale: 0,
+        fib: Some(fib),
+    })
 }
 
 /// The scenarios' prefixes of `f` named in `show route <afi> bgp` or `show
@@ -1142,6 +1164,27 @@ mod tests {
         let cef = "  Prefixes: 1010 total\n    1002 rib, 0 lsd, 0:0 aib, 0 internal, 8 default, 0 lsm, 0 ipv6\n";
         assert_eq!(parse_cef_summary(cef).unwrap(), 1002);
         assert!(parse_cef_summary("").is_err());
+    }
+
+    #[test]
+    fn a_list_short_of_xrs_count_is_not_an_empty_table() {
+        let rib = "B    198.18.0.1/32 [20/0] via 198.51.100.2, 00:00:05\nB    198.18.0.2/32 [20/0] via 198.51.100.2, 00:00:05\n";
+        let cef = "198.18.0.1/32  198.51.100.2/32  <recursive>\n198.18.0.2/32  198.51.100.2/32  <recursive>\n";
+        let routes = |bgp: u64| format!("bgp 64497   {bgp} 0 0 0\nTotal   {} 0 0 0\n", bgp + 2);
+        let in_cef = |n: u64| format!("    {n} rib, 0 lsd, 2 aib\n");
+        let held = |rib: &str, cef: &str, bgp: u64, n: u64| {
+            xr_held(Family::Ipv4, rib, cef, &routes(bgp), &in_cef(n))
+        };
+        let h = held(rib, cef, 2, 4).unwrap();
+        assert_eq!((h.selected.len(), h.fib.unwrap().len()), (2, 2));
+        // Nothing held, and XR counts nothing.
+        let gone = held("% No matching routes found\n", "", 0, 2).unwrap();
+        assert!(gone.selected.is_empty() && gone.fib.unwrap().is_empty());
+        // A refused command, and a reply cut short, in either table.
+        assert!(held("% Invalid input\n", cef, 2, 4).is_err());
+        assert!(held(rib, "", 2, 4).is_err());
+        assert!(held(rib.lines().next().unwrap(), cef, 2, 4).is_err());
+        assert!(xr_held(Family::Ipv4, "", "", "", "").is_err());
     }
 
     #[test]

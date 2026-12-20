@@ -397,7 +397,13 @@ pub struct Limited {
     pub by_itself_at: Option<f64>,
     pub after_act_at: Option<f64>,
     pub readings: Vec<Reading>,
+    /// Readings that failed after every attempt. Any fails the verdicts: what
+    /// the router held then is not known.
     pub errors: Vec<String>,
+    /// Attempts that failed, the ones a later attempt made good included: a
+    /// table that changes between a reply and its count is read again.
+    #[serde(default)]
+    pub retried: Vec<String>,
     pub turns: Vec<Turn>,
     pub calls: Vec<Call>,
     pub told: Option<Told>,
@@ -568,6 +574,12 @@ fn base_problems(c: &Limited) -> Vec<String> {
             "the base table ({total} routes) does not show that the families are counted apart"
         ));
     }
+    if let Some(e) = c.errors.first() {
+        out.push(format!(
+            "{} reading(s) of the router failed; first: {e}",
+            c.errors.len()
+        ));
+    }
     out
 }
 
@@ -659,16 +671,30 @@ fn ended(back: Returns, c: &Limited, cap: &Capture) -> Check {
             "the session came back {} time(s) with the table too large: the flap is not shown",
             later.len()
         )),
-        Returns::AfterTimer => match later.first() {
-            None => problems.push("the session did not come back after the configured time".into()),
-            // The router's clock starts when it ends the session, so its
-            // NOTIFICATION's arrival is at most a moment late.
-            Some(s) if s.up < end + TIMER_S - 2.0 => problems.push(format!(
-                "the session came back {:.1} s after it ended, before the configured {TIMER_S} s",
-                s.up - end
-            )),
-            Some(_) => {}
-        },
+        Returns::AfterTimer => {
+            if later.is_empty() {
+                problems.push("the session did not come back after the configured time".into());
+            }
+            // After every teardown, the last one's return below the limit
+            // included, until an operator clears it. The router's clock starts
+            // when it ends the session, so its NOTIFICATION's arrival is at
+            // most a moment late.
+            for w in all.windows(2) {
+                let (Some(ended), next) = (w[0].end, w[1].up) else {
+                    continue;
+                };
+                if w[0].limit
+                    && ended >= end
+                    && next < ended + TIMER_S - 2.0
+                    && c.acted_at.is_none_or(|t| next < t)
+                {
+                    problems.push(format!(
+                        "the session came back {:.1} s after it ended, before the configured {TIMER_S} s",
+                        next - ended
+                    ));
+                }
+            }
+        }
         _ => {}
     }
     for s in &later {
@@ -946,6 +972,9 @@ fn own(c: &Limited, cap: &Capture) -> Check {
     verdict(OWN, &problems, detail)
 }
 
+/// How often a reading of the router is tried before it counts as failed.
+const ATTEMPTS: usize = 3;
+
 // ── Driving the lab ──────────────────────────────────────────────────────────
 
 /// What the router holds from the speaker in one family.
@@ -1013,13 +1042,20 @@ impl Ctx<'_> {
             .filter(|p| !refused(p))
             .copied()
             .collect();
-        let from = now();
-        let read = async {
+        let mut from;
+        let mut left = ATTEMPTS;
+        let read = loop {
+            from = now();
             let established = self.router.established().await;
             let (held, probes) = tokio::join!(self.router.held(), probes(self));
-            Ok::<_, String>((established, held?, probes?))
+            let read = held.and_then(|h| Ok((established, h, probes?)));
+            left -= 1;
+            match &read {
+                Err(e) if left > 0 => c.retried.push(format!("{phase} at {from:.3}: {e}")),
+                _ => break read,
+            }
         };
-        match read.await {
+        match read {
             Err(e) => c.errors.push(format!("{phase} at {from:.3}: {e}")),
             Ok((established, held, probes)) => {
                 let families = BASE
@@ -1488,6 +1524,30 @@ mod tests {
         let (c, cap) = torn_down(&[90.0]);
         let k = router(Router::Xrd, Action::Teardown, &c, &cap);
         fails(&k, "before anyone cleared");
+    }
+
+    #[test]
+    fn every_return_waits_for_the_timer() {
+        let early = |later: &[f64]| {
+            let (c, cap) = torn_down(later);
+            router(Router::Frr, Action::Timer, &c, &cap)
+        };
+        let k = early(&[81.0, 142.0]);
+        assert!(k.pass, "{}", k.reason);
+        // The first waits, the second does not; nor does the one that comes
+        // after the withdrawal (at 200 s).
+        fails(&early(&[81.0, 90.0]), "before the configured");
+        fails(&early(&[81.0, 190.0, 201.0]), "before the configured");
+    }
+
+    #[test]
+    fn a_reading_that_failed_shows_nothing() {
+        let (mut c, cap) = torn_down(&[]);
+        c.retried = vec!["over at 30: the table changed".into()];
+        assert!(router(Router::Frr, Action::Teardown, &c, &cap).pass);
+        c.errors = vec!["over at 31: refused".into()];
+        let k = router(Router::Frr, Action::Teardown, &c, &cap);
+        fails(&k, "1 reading(s) of the router failed");
     }
 
     #[test]
