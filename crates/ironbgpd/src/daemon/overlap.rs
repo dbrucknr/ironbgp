@@ -28,6 +28,14 @@
 //! too. A route that is found to have no business at the peer, when a walk or a
 //! waiting withdrawal visits it, is lost in the same way.
 //!
+//! # End-of-RIB
+//!
+//! It removes every route the peer still holds from before the session, so it is
+//! a removal that overlaps everything, and rule 1 applies to it, with the time
+//! [`FamilyQueue::end_of_rib_at`]. It waits for a pass as old as that instead of
+//! visiting what the pass has yet to reach: that is all part of the initial
+//! update.
+//!
 //! # What a walk has yet to visit
 //!
 //! That is unsent too, since the walk was asked for, but is not in the index. A
@@ -49,7 +57,7 @@ use ironbgp_rib::growing::GrowingMap;
 use ironbgp_rib::{AdjRibOut, LocRib, Owes, UnsentIndex};
 use ironbgp_types::{IpAddress, Nlri};
 
-use super::outbound_queue::{FamilyQueue, HoldBudget, HoldUnit, TableWalk, hold_work};
+use super::outbound_queue::{EndOfRib, FamilyQueue, HoldBudget, HoldUnit, TableWalk, hold_work};
 use crate::outbound::{DecisionKind, OutboundDecision};
 
 /// How many withdrawals that still have to wait one turn looks at. For the
@@ -379,6 +387,37 @@ impl<A: IpAddress> FamilyQueue<A> {
             self.follow_up_since = since;
             self.passes_seen += 1;
         }
+    }
+
+    /// What End-of-RIB, if it is owed, waits for (rule 1): announcements unsent
+    /// since its time or earlier.
+    pub(super) fn end_of_rib_needs(&self) -> impl Iterator<Item = Nlri<A>> + '_ {
+        let owed = matches!(self.end_of_rib, EndOfRib::Due { .. }) && !self.awaiting_replay;
+        let everything = Nlri::new(A::from_u128(0), 0).expect("a valid length");
+        owed.then(|| self.unsent.blocking(everything, self.end_of_rib_at))
+            .into_iter()
+            .flatten()
+    }
+
+    /// Whether a pass under way or to come is part of the initial update: it is
+    /// as old as End-of-RIB's time.
+    pub(super) fn initial_pass(&self) -> bool {
+        let passes = self.passes();
+        passes
+            .walk
+            .map(|walk| walk.since)
+            .into_iter()
+            .chain(passes.follow_up)
+            .any(|since| since <= self.end_of_rib_at)
+    }
+
+    /// Whether rule 1 holds End-of-RIB back.
+    pub(super) fn end_of_rib_waits(&self) -> bool {
+        self.initial_pass()
+            || self
+                .unsent
+                .oldest()
+                .is_some_and(|since| since <= self.end_of_rib_at)
     }
 
     /// Whether `nlri`, in canonical form, is pending.

@@ -136,6 +136,14 @@
 //! follows "the initial routing update"); a steady stream of changes would
 //! otherwise put End-of-RIB off for good.
 //!
+//! End-of-RIB also removes: the peer drops what it still holds from before the
+//! session. So it follows ADR-101's rule for a removal as well (`overlap.rs`): it
+//! waits for every announcement unsent since the initial walk began or
+//! `CompleteReplay`, whichever was later. That includes a route made since that
+//! took over from one of that age which was withdrawn before it was sent, and a
+//! later pass that has such a route to visit. They go as walked prefixes do, in
+//! the walk's share of the session.
+//!
 //! # Walks and later changes share the session
 //!
 //! A later change does not wait for a whole walk (some 11 s for 3M routes):
@@ -928,7 +936,8 @@ pub(crate) enum EndOfRibStatus {
     /// `CompleteReplay` was called; End-of-RIB waits for what was owed
     /// before it ([`ReplayBarrier`]).
     ReplayBarrier,
-    /// What the initial walk marked is not all sent yet.
+    /// What the initial walk marked is not all sent yet, or a route that takes
+    /// over from one of the initial update is not (ADR-101).
     InitialUpdate,
     /// It goes with the next pump.
     Ready,
@@ -1088,6 +1097,9 @@ pub(crate) struct FamilyQueue<A: IpAddress> {
     /// count of steps. Everything marked from one set of buffers is one step
     /// ([`apply`](Self::apply)), and so is each walk asked for.
     pub(crate) clock: u64,
+    /// The time of End-of-RIB as a removal (ADR-101): the later of when the
+    /// initial walk began and `CompleteReplay` ([`clock`](Self::clock)).
+    pub(crate) end_of_rib_at: u64,
     /// When the export policy last changed, which began a re-evaluation
     /// ([`clock`](Self::clock)).
     pub(crate) policy_at: u64,
@@ -1138,6 +1150,7 @@ impl<A: IpAddress> Default for FamilyQueue<A> {
             follow_up: None,
             follow_up_since: 0,
             clock: 0,
+            end_of_rib_at: 0,
             policy_at: 0,
             unsent: UnsentIndex::new(),
             waiting: Waiting::default(),
@@ -1168,6 +1181,7 @@ impl<A: IpAddress> FamilyQueue<A> {
                 self.queue_follow_up(walk.mode, walk.since);
             }
             self.walk = Some(TableWalk::new(WalkMode::Initial, end, now));
+            self.end_of_rib_at = now;
         }
     }
 
@@ -1353,7 +1367,9 @@ impl<A: IpAddress> FamilyQueue<A> {
                 EndOfRibStatus::ReplayBarrier
             }
             EndOfRib::Due { after } => {
-                if self.walked.peek_oldest_seq().is_none_or(|seq| seq >= after) {
+                if self.walked.peek_oldest_seq().is_none_or(|seq| seq >= after)
+                    && !self.end_of_rib_waits()
+                {
                     EndOfRibStatus::Ready
                 } else {
                     EndOfRibStatus::InitialUpdate
@@ -1399,6 +1415,10 @@ impl<A: IpAddress> FamilyQueue<A> {
                 walked: self.walked.next_seq(),
                 changes: self.changes.next_seq(),
             });
+            let now = self.tick();
+            if !barrier_ignored() {
+                self.end_of_rib_at = now;
+            }
         }
         self.awaiting_replay = false;
     }
@@ -1430,7 +1450,12 @@ impl<A: IpAddress> FamilyQueue<A> {
     /// While End-of-RIB is owed, the `seq` before which walked prefixes go
     /// ahead of it: what the initial walk marked, and what the passes asked
     /// for before `CompleteReplay` mark (all of `walked`, while they run).
+    /// All of `walked` too while a pass is part of the initial update
+    /// ([`initial_pass`](Self::initial_pass)).
     fn end_of_rib_horizon(&self, after: u64) -> Option<u64> {
+        if self.initial_pass() {
+            return None;
+        }
         match self.replay_barrier {
             Some(barrier) if barrier.walks > 0 => None,
             Some(barrier) => Some(after.max(barrier.walked)),
@@ -1453,7 +1478,6 @@ impl<A: IpAddress> FamilyQueue<A> {
 
     /// The pending prefixes of `work` that can be sent now, oldest first, as an
     /// iterator.
-    #[cfg(test)]
     pub(crate) fn pending_of(&mut self, work: Work) -> impl Iterator<Item = (Nlri<A>, Entry)> + '_ {
         let (set, horizon, _) = self.source(work);
         set.pending_before(horizon)
@@ -1487,7 +1511,8 @@ impl<A: IpAddress> FamilyQueue<A> {
         match (work, self.end_of_rib) {
             (Work::Walk, EndOfRib::Due { after }) if !self.awaiting_replay => {
                 let horizon = self.end_of_rib_horizon(after);
-                self.walked.pending_before(horizon).next().is_some()
+                self.end_of_rib_needs().next().is_some()
+                    || self.walked.pending_before(horizon).next().is_some()
             }
             _ => self.has(work),
         }

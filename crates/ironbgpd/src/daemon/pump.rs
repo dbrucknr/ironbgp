@@ -943,11 +943,26 @@ where
         // window read whole before the first clock reading ran unpaced
         // (ADR-068).
         let passes = queue.passes();
+        // Not from the front of a set: a turn of the withdrawals that wait, or,
+        // with no walked prefix to send, what End-of-RIB waits for (`overlap`).
         let turn = (work == Work::Waiting).then(|| queue.waiting_turn(adj, table, n, budget));
-        let served: Vec<_> = turn.iter().flat_map(|turn| &turn.prefixes).collect();
+        let served: Vec<_> = match &turn {
+            Some(turn) => turn.prefixes.clone(),
+            None if work == Work::Walk && queue.pending_of(work).next().is_none() => {
+                let mut needed = Vec::new();
+                for nlri in queue.end_of_rib_needs().take(n) {
+                    needed.push(nlri);
+                    if budget.pace(1) {
+                        break;
+                    }
+                }
+                needed
+            }
+            None => Vec::new(),
+        };
         let served: Vec<_> = served
             .into_iter()
-            .filter_map(|nlri| queue.pending_entry(nlri).map(|(_, entry)| (*nlri, entry)))
+            .filter_map(|nlri| queue.pending_entry(&nlri).map(|(_, entry)| (nlri, entry)))
             .collect();
         let (set, horizon, unsent) = queue.source(work);
         let offered = set
@@ -1049,6 +1064,7 @@ where
                     if super::mutants::active(super::mutants::Mutant::HeldBackLost) {
                         for nlri in &carried {
                             queue.remove(nlri);
+                            queue.unsent.remove(*nlri);
                         }
                     }
                     #[cfg(test)]
