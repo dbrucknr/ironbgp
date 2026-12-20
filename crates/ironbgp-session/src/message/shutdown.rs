@@ -9,8 +9,6 @@ const CEASE: u8 = 6;
 /// 4 ("Administrative Reset")."
 const ADMINISTRATIVE_SHUTDOWN: u8 = 2;
 const ADMINISTRATIVE_RESET: u8 = 4;
-/// Cease / Hard Reset (RFC 8538 §3.1).
-const HARD_RESET: u8 = 9;
 
 /// What the data of an Administrative Shutdown or Administrative Reset holds:
 /// a Length octet and that many octets of UTF-8 (RFC 9003 §2).
@@ -65,12 +63,10 @@ impl NotificationMessage {
     /// specification, now RFC 9003).
     #[must_use]
     pub fn shutdown_communication(&self) -> Option<ShutdownCommunication<'_>> {
-        let (code, subcode) = self.error.as_codes();
-        // RFC 8538 §3.1: a Hard Reset's data is ErrCode, Subcode, Data.
-        let (code, subcode, data) = match (code, subcode, self.data.as_slice()) {
-            (CEASE, HARD_RESET, [code, subcode, data @ ..]) => (*code, *subcode, data),
-            (code, subcode, data) => (code, subcode, data),
-        };
+        let (error, data) = self
+            .encapsulated()
+            .unwrap_or_else(|| (self.error.clone(), &self.data));
+        let (code, subcode) = error.as_codes();
         (code == CEASE && matches!(subcode, ADMINISTRATIVE_SHUTDOWN | ADMINISTRATIVE_RESET))
             .then(|| ShutdownCommunication::parse(data))
     }

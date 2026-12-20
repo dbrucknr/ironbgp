@@ -122,6 +122,49 @@ async fn a_received_notification_is_logged_at_warn_with_its_names() {
     );
 }
 
+/// RFC 8538 §3.1: a Hard Reset's data is the code, subcode and data of the
+/// NOTIFICATION it carries, the reason. The line names both, keeps the codes
+/// on the wire in its fields, and gives the limit RFC 4486 §4 lets a
+/// maximum-prefix Cease state. One that carries nothing is still a Hard Reset.
+#[tokio::test(flavor = "current_thread")]
+async fn a_received_hard_reset_is_logged_with_the_reason_it_carries() {
+    for (data, named, limit) in [
+        (
+            vec![6, 1, 0, 1, 1, 0, 0, 0, 100],
+            "notification=Cease/Hard Reset (Cease/Maximum Number of Prefixes Reached)",
+            Some("prefix_limit=IPv4 unicast 100"),
+        ),
+        (
+            vec![6],
+            "notification=Cease/Hard Reset (no reason given)",
+            None,
+        ),
+    ] {
+        let (buffer, _guard) = capture();
+        let (mock, mut peer) = MockTransport::pair();
+        let mut handle = spawn_with(config(), mock);
+        handle.start().await;
+        complete_handshake(&mut handle, &mut peer, peer_open_from(64496)).await;
+
+        peer.recv_tx
+            .send(Ok(BgpMessage::Notification(NotificationMessage {
+                error: NotificationError::Cease(CeaseError::HardReset),
+                data,
+            })))
+            .unwrap();
+        let _ = expect_terminated(&mut handle, Duration::from_secs(1)).await;
+
+        let line = buffer.line("NOTIFICATION received");
+        assert!(line.contains(" WARN "), "{line}");
+        assert!(line.contains("error_code=6 error_subcode=9"), "{line}");
+        assert!(line.contains(named), "{line}");
+        match limit {
+            Some(limit) => assert!(line.contains(limit), "{line}"),
+            None => assert!(!line.contains("prefix_limit"), "{line}"),
+        }
+    }
+}
+
 /// An OPEN from the wrong AS: this side sends OPEN Message Error / Bad Peer
 /// AS, an error, so WARN. Before Established, so no session-down line could
 /// report it.

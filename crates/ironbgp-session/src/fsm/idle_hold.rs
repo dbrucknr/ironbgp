@@ -108,23 +108,15 @@ impl Default for IdleHoldPolicy {
 /// wraps.
 #[must_use]
 pub fn refuses_retry(notification: &NotificationMessage) -> bool {
-    let subcode = match &notification.error {
-        NotificationError::Cease(CeaseError::HardReset) => match notification.data.as_slice() {
-            [code, subcode, ..] => match NotificationError::from_codes(*code, *subcode) {
-                NotificationError::Cease(inner) => inner,
-                _ => return false,
-            },
-            _ => return false,
-        },
-        NotificationError::Cease(subcode) => *subcode,
-        _ => return false,
-    };
+    let carried = notification.encapsulated().map(|(error, _)| error);
     matches!(
-        subcode,
-        CeaseError::AdministrativeShutdown
-            | CeaseError::PeerDeconfigured
-            | CeaseError::ConnectionRejected
-            | CeaseError::OutOfResources
+        carried.as_ref().unwrap_or(&notification.error),
+        NotificationError::Cease(
+            CeaseError::AdministrativeShutdown
+                | CeaseError::PeerDeconfigured
+                | CeaseError::ConnectionRejected
+                | CeaseError::OutOfResources
+        )
     )
 }
 

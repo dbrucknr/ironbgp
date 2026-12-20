@@ -19,6 +19,7 @@ mod open;
 mod outbound_bounds_tests;
 #[cfg(test)]
 mod prop_tests;
+mod reason;
 #[cfg(test)]
 mod rfc7606_attribute_tests;
 #[cfg(test)]
@@ -42,6 +43,7 @@ pub use notification::{
 };
 pub(crate) use open::encode_capability_value;
 pub use open::{Capability, GracefulRestartFamily, OpenMessage};
+pub use reason::{NotificationNames, PrefixLimit};
 pub use route_refresh::{RouteRefreshMessage, RouteRefreshSubtype};
 pub use shutdown::ShutdownCommunication;
 pub use size::{EncodeError, MessageSizeLimit};
