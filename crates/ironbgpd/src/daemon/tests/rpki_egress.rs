@@ -625,7 +625,7 @@ async fn egress_validation_follows_vrp_changes_with_withdrawals_and_announcement
 }
 
 /// Reads `rx` into `wire` until `done` holds of it, or five seconds pass
-/// without it; the wait is on the UPDATEs themselves (TESTING_LESSONS §7).
+/// without it; the wait is on the UPDATEs themselves (TESTING.md lesson 7).
 async fn wait_for(
     rx: &mut mpsc::Receiver<UpdateMessage>,
     wire: &mut Wire,

@@ -16,7 +16,7 @@
 //! unsent data, `NOTSENT_LOWAT`) at one per `KeepaliveTime`.
 //!
 //! The peers here behave as real peers do in every way but the one under test
-//! (`TESTING_LESSONS.md`, entry 4): they send KEEPALIVEs throughout, so the
+//! (`TESTING.md` lesson 4): they send KEEPALIVEs throughout, so the
 //! `HoldTimer` never expires, and the only thing wrong is that they read too
 //! slowly or not at all.
 

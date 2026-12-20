@@ -1,8 +1,8 @@
 # End-to-end tests (Docker)
 
 The e2e suite runs ironbgpd and real peers (GoBGP, BIRD, FRR, and purpose-built
-mock peers) as Docker containers, one isolated bridge network per test. The
-scenario tables, with the RFC clause each test proves, are in
+mock peers) as Docker containers, one isolated bridge network per test. What
+to know before writing one is in
 [TESTING.md, End-to-end tests](https://github.com/dbrucknr/ironbgp/blob/main/TESTING.md#end-to-end-tests).
 Docker must be running.
 

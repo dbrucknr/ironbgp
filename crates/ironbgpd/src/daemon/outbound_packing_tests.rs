@@ -595,7 +595,7 @@ fn the_delivery_check_fails_when_held_back_prefixes_are_lost() {
 // ── Counted cost: UPDATEs per change ─────────────────────────────────────
 //
 // These count UPDATE messages, not time, so they are deterministic and cheap
-// enough for every PR (TESTING_LESSONS.md entries 5 and 13). Each bound is
+// enough for every PR (TESTING.md lessons 5 and 13). Each bound is
 // derived from the RFC's wire format and the ADRs, not from today's counts.
 
 /// An established session with `table` sent and End-of-RIB received, the
