@@ -197,9 +197,9 @@ From what the lab showed; none of it is needed for the scenarios to pass.
   route accepted without it is forwarded toward the speaker.
 - **`show route receive-protocol bgp <speaker> hidden`** lists what the
   policy refused; `show route ... all detail` gives the reason.
-- **`prefix-limit`**: with `teardown`, reaching the limit ends the session
-  (Juniper's documentation; the lab sets no limit and did not try it). Set it
-  above the largest table the controller may announce.
+- **`prefix-limit`**: above ironbgpd's own limit, and with `drop-excess`, not
+  `teardown`, which removes every block and then flaps
+  ([frr-judge](../frr-judge/README.md#the-routers-maximum-prefix-limit-limits)).
 
 ## Running it
 
@@ -210,6 +210,7 @@ an SSH client and the image above.
 export IRONBGP_LAB_ROUTER_IMAGE=<the tag you built>   # e.g. vrnetlab/juniper_vjunos-router:26.2R1.7
 just lab-judge --router vjunos                        # low
 just lab-judge --router vjunos --scenario all
+just lab-judge --router vjunos --scenario limits      # the maximum-prefix limit
 just lab-judge --router vjunos --graceful-restart --scenario restart,host-loss
 just lab-judge-controls --router vjunos               # baselines and controls
 ```

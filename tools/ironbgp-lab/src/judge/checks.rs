@@ -117,7 +117,10 @@ pub struct Gr<'a> {
 }
 
 /// Whether both OPENs of `stream` carried the "N" bit (RFC 8538 §2).
-fn n_exchanged(opens: &BTreeMap<(u64, bool), (f64, Option<GrCap>)>, stream: u64) -> bool {
+pub(crate) fn n_exchanged(
+    opens: &BTreeMap<(u64, bool), (f64, Option<GrCap>)>,
+    stream: u64,
+) -> bool {
     [true, false].iter().all(|side| {
         opens
             .get(&(stream, *side))

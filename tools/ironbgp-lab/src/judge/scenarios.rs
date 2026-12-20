@@ -14,6 +14,7 @@ use clap::ValueEnum;
 use serde::Serialize;
 
 use super::driver::{Cut, Driver, Mutant, Req};
+use super::limit::{Action, Mode};
 use super::model::{Attrs, Family, Net, Origin, What, community};
 use super::run::Opts;
 use crate::exec::{docker_exec, now, run};
@@ -96,6 +97,23 @@ pub enum Scenario {
     /// retry can bring the session back; the router must end with exactly
     /// the controller's table (`judge.corrected_peer`).
     CorrectedPeer,
+    /// The router's maximum-prefix limit crossed by a burst, the router set
+    /// to log only (`limit.rs`).
+    LimitWarn,
+    /// The same, the router set to end the session.
+    LimitTeardown,
+    /// The same, with a time after which the session may come back.
+    LimitTimer,
+    /// The same, the router set to drop what is over the limit (XR, Junos).
+    LimitDiscard,
+    /// The same, the router set to hide it (Junos).
+    LimitHide,
+    /// Routes the import policy refuses take the received count, and not the
+    /// accepted one, over the limit.
+    LimitCounts,
+    /// ironbgpd's own limit (`max_originated_routes_v4`) below the router's,
+    /// and a controller that asks for more.
+    LimitOwn,
 }
 
 impl Scenario {
@@ -136,16 +154,47 @@ impl Scenario {
                 | Scenario::SpeakerOutage
                 | Scenario::HostLoss
                 | Scenario::CorrectedPeer
-        )
+        ) || self.limit().is_some_and(Mode::ends_sessions)
     }
 
-    /// Whether the scenario can run against `router`: every one can since
-    /// the partitions cut BGP alone at `XRd` (`link_qdisc`).
+    /// The limit scenarios, and what each tries.
+    #[must_use]
+    pub fn limit(self) -> Option<Mode> {
+        Some(match self {
+            Scenario::LimitWarn => Mode::At(Action::Warn),
+            Scenario::LimitTeardown => Mode::At(Action::Teardown),
+            Scenario::LimitTimer => Mode::At(Action::Timer),
+            Scenario::LimitDiscard => Mode::At(Action::Discard),
+            Scenario::LimitHide => Mode::At(Action::Hide),
+            Scenario::LimitCounts => Mode::Counts,
+            Scenario::LimitOwn => Mode::Own,
+            _ => return None,
+        })
+    }
+
+    /// Whether the scenario can run against `router`: the limits that keep
+    /// the session need a router with that action.
     #[must_use]
     pub fn runs_on(self, router: super::router::Kind) -> bool {
-        let _ = router;
-        true
+        use super::router::Kind;
+        match self {
+            Scenario::LimitDiscard => router != Kind::Frr,
+            Scenario::LimitHide => router == Kind::Vjunos,
+            _ => true,
+        }
     }
+
+    /// The scenarios `--scenario limits` runs, in order. `all` leaves them
+    /// out: each is about the router's configuration as much as ironbgpd.
+    pub const LIMITS: [Scenario; 7] = [
+        Scenario::LimitWarn,
+        Scenario::LimitTeardown,
+        Scenario::LimitTimer,
+        Scenario::LimitDiscard,
+        Scenario::LimitHide,
+        Scenario::LimitCounts,
+        Scenario::LimitOwn,
+    ];
 
     /// The scenarios `--scenario all` runs, in order.
     pub const ALL: [Scenario; 22] = [
@@ -203,6 +252,16 @@ impl Scenario {
             Scenario::SpeakerOutage => speaker_outage(ctx).await,
             Scenario::HostLoss => host_loss(ctx).await,
             Scenario::CorrectedPeer => corrected_peer(ctx).await,
+            Scenario::LimitWarn
+            | Scenario::LimitTeardown
+            | Scenario::LimitTimer
+            | Scenario::LimitDiscard
+            | Scenario::LimitHide
+            | Scenario::LimitCounts
+            | Scenario::LimitOwn => match self.limit() {
+                Some(mode) => super::limit::drive(ctx, mode).await,
+                None => Err("not a limit scenario".into()),
+            },
         }
     }
 }
@@ -232,6 +291,8 @@ pub struct Ctx<'a> {
     /// `corrected-peer`: what the harness did and saw
     /// (`judge.corrected_peer`).
     pub corrected: Option<super::corrected::Corrected>,
+    /// The limit scenarios: what the harness did and saw (`judge.limit.*`).
+    pub limited: Option<super::limit::Limited>,
 }
 
 impl Ctx<'_> {
@@ -589,7 +650,7 @@ fn net(s: &str) -> Net {
 
 /// Small-scenario prefix `i` of `f`: IPv4 /32s from 198.18.0.0/17, IPv6
 /// /64s from 2001:db8:1000::/36.
-fn small(f: Family, i: usize) -> Net {
+pub(super) fn small(f: Family, i: usize) -> Net {
     match f {
         Family::Ipv4 => net("198.18.0.0/17").nth(32, i as u128),
         Family::Ipv6 => net("2001:db8:1000::/36").nth(64, i as u128),
@@ -597,7 +658,7 @@ fn small(f: Family, i: usize) -> Net {
 }
 
 /// Refused prefix `i` (inside the router's refusal ranges).
-fn refused_prefix(f: Family, i: usize) -> Net {
+pub(super) fn refused_prefix(f: Family, i: usize) -> Net {
     match f {
         Family::Ipv4 => net("198.18.255.0/24").nth(32, i as u128),
         Family::Ipv6 => net("2001:db8:ff00::/40").nth(48, i as u128),
@@ -1962,7 +2023,7 @@ fn cut_after_batch(phase: &str, cut: Cut, announce: bool) -> Result<(), String> 
 }
 
 /// The scenarios `--scenario` names, in order: `all` is every one the
-/// router can run; naming one it cannot is an error.
+/// router can run but the limits, and `limits` is those; naming one it cannot is an error.
 ///
 /// # Errors
 ///
@@ -1972,6 +2033,8 @@ pub fn select(names: &[String], router: super::router::Kind) -> Result<Vec<Scena
     for n in names {
         if n == "all" {
             out.extend(Scenario::ALL.into_iter().filter(|s| s.runs_on(router)));
+        } else if n == "limits" {
+            out.extend(Scenario::LIMITS.into_iter().filter(|s| s.runs_on(router)));
         } else {
             let s = Scenario::from_str(n, true).map_err(|e| format!("--scenario {n}: {e}"))?;
             if !s.runs_on(router) {
@@ -2058,6 +2121,12 @@ mod tests {
         assert!(select(&["partition-short".to_owned()], Kind::Xrd).is_ok());
         assert!(select(&["partition-long".to_owned()], Kind::Frr).is_ok());
         assert!(select(&["nonsense".to_owned()], Kind::Frr).is_err());
+        // The limits, where the router has the action.
+        let limits = ["limits".to_owned()];
+        assert_eq!(select(&limits, Kind::Frr).unwrap().len(), 5);
+        assert_eq!(select(&limits, Kind::Xrd).unwrap().len(), 6);
+        assert_eq!(select(&limits, Kind::Vjunos).unwrap().len(), 7);
+        assert!(select(&["limit-hide".to_owned()], Kind::Xrd).is_err());
     }
 
     /// Codex review of #603: with tables of fewer than four routes a

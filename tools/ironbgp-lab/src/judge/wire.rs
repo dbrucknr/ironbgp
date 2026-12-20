@@ -116,8 +116,22 @@ pub struct Capture {
     /// Frames whose messages were framed by `delivered` and decoded again
     /// (`replace_frames`), because tshark read fewer bytes in them.
     pub recovered: Vec<u64>,
+    /// Each NOTIFICATION, with its code and subcode.
+    pub notices: Vec<Notice>,
     /// The Hold Time of each side's OPEN, per (stream, from the speaker).
     pub hold_times: BTreeMap<(u64, bool), u64>,
+}
+
+/// A NOTIFICATION (RFC 4271 §4.5).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Notice {
+    pub t: f64,
+    pub stream: u64,
+    pub from_speaker: bool,
+    pub code: u8,
+    pub subcode: u8,
+    /// The code and subcode a Hard Reset carries (RFC 8538 §3.1).
+    pub inner: Option<(u8, u8)>,
 }
 
 /// A message tshark did not decode because it is longer than 4,096 octets.
@@ -533,11 +547,14 @@ pub fn short_frames(
 /// Replaces what tshark decoded in each of the `short` frames of one side with
 /// `kinds`: for each message `delivered` framed there, in order, what it
 /// decoded to again (more than one for a message `split_update` split). Frame numbers grow with time, so each goes before the first
-/// message of a later frame.
+/// message of a later frame. `notices` are the codes of the NOTIFICATIONs
+/// among `kinds`, in order; they take the place of those frames' own.
 ///
 /// # Errors
 ///
-/// `kinds` not holding one entry per framed message of those frames.
+/// `kinds` not holding one entry per framed message of those frames, or
+/// `notices` one per NOTIFICATION.
+#[allow(clippy::too_many_lines)]
 pub fn replace_frames(
     cap: &mut Capture,
     stream: u64,
@@ -545,6 +562,7 @@ pub fn replace_frames(
     framed: &[Framed],
     short: &BTreeSet<u64>,
     kinds: Vec<Vec<Kind>>,
+    notices: Vec<Notice>,
 ) -> Result<(), String> {
     let chosen: Vec<&Framed> = framed.iter().filter(|f| short.contains(&f.frame)).collect();
     if chosen.len() != kinds.len() {
@@ -557,6 +575,20 @@ pub fn replace_frames(
     }
     if cap.msg_frames.len() != cap.msgs.len() {
         return Err("messages without their short".into());
+    }
+    let told: Vec<f64> = chosen
+        .iter()
+        .zip(&kinds)
+        .flat_map(|(x, ks)| ks.iter().map(|k| (x.t, k)))
+        .filter(|(_, k)| matches!(k, Kind::Notification))
+        .map(|(t, _)| t)
+        .collect();
+    if told.len() != notices.len() {
+        return Err(format!(
+            "{} NOTIFICATION(s) decoded, {} with their codes",
+            told.len(),
+            notices.len()
+        ));
     }
     let mut msgs = Vec::with_capacity(cap.msgs.len() + kinds.len());
     let mut at = Vec::with_capacity(msgs.capacity());
@@ -590,6 +622,10 @@ pub fn replace_frames(
             }
         }
         if short.contains(&f) && m.stream == stream && m.from_speaker == from_speaker {
+            cap.notices.retain(|n| {
+                (n.t, n.stream, n.from_speaker) != (m.t, stream, from_speaker)
+                    || !matches!(m.kind, Kind::Notification)
+            });
             continue;
         }
         msgs.push(m);
@@ -609,6 +645,14 @@ pub fn replace_frames(
     }
     cap.msgs = msgs;
     cap.msg_frames = at;
+    cap.notices
+        .extend(told.into_iter().zip(notices).map(|(t, n)| Notice {
+            t,
+            stream,
+            from_speaker,
+            ..n
+        }));
+    cap.notices.sort_by(|a, b| a.t.total_cmp(&b.t));
     for f in short {
         let n: u64 = framed
             .iter()
@@ -639,6 +683,7 @@ fn num(v: &Value, key: &str) -> Option<u64> {
     s(v, key).and_then(|x| x.parse().ok())
 }
 
+#[allow(clippy::too_many_lines)]
 fn frame(v: &Value, cap: &mut Capture) {
     let Some(layers) = v.pointer("/_source/layers") else {
         cap.problems.push("a frame without layers".into());
@@ -726,7 +771,15 @@ fn frame(v: &Value, cap: &mut Capture) {
                     continue;
                 }
             },
-            3 => Kind::Notification,
+            3 => {
+                match notice(m, t, stream, from_speaker) {
+                    Some(n) => cap.notices.push(n),
+                    None => cap
+                        .problems
+                        .push(format!("NOTIFICATION at {t}: no code and subcode")),
+                }
+                Kind::Notification
+            }
             4 => Kind::Keepalive,
             5 => Kind::RouteRefresh(match num(m, "bgp.route_refresh.afi") {
                 Some(1) => Some(Family::Ipv4),
@@ -743,6 +796,34 @@ fn frame(v: &Value, cap: &mut Capture) {
         });
         cap.msg_frames.push(frame_no);
     }
+}
+
+/// The code and subcode of a NOTIFICATION, and those a Hard Reset (6, 9)
+/// carries in its data. tshark names the subcode's field after the code
+/// (`bgp.notify.minor_error_cease`), one per message.
+fn notice(m: &Value, t: f64, stream: u64, from_speaker: bool) -> Option<Notice> {
+    let byte = |n: u64| u8::try_from(n).ok();
+    let code = num(m, "bgp.notify.major_error").and_then(byte)?;
+    let subcode = m
+        .as_object()?
+        .iter()
+        .find(|(k, _)| k.starts_with("bgp.notify.minor_error"))
+        .and_then(|(_, v)| v.as_str()?.parse().ok())?;
+    let inner = ((code, subcode) == (6, 9))
+        .then(|| s(m, "bgp.notify.minor_data"))
+        .flatten()
+        .and_then(|d| {
+            let mut b = d.split(':').map(|x| u8::from_str_radix(x, 16).ok());
+            Some((b.next()??, b.next()??))
+        });
+    Some(Notice {
+        t,
+        stream,
+        from_speaker,
+        code,
+        subcode,
+        inner,
+    })
 }
 
 /// The BGP messages in `bytes` (RFC 4271 §4.1: a 16-octet marker of all
@@ -1630,10 +1711,10 @@ mod tests {
         // One decoded entry per framed message is required, and a wrong
         // count changes nothing.
         let before = format!("{:?}", cap.msgs);
-        assert!(replace_frames(&mut cap, 7, true, &framed, &short, vec![vec![]]).is_err());
+        assert!(replace_frames(&mut cap, 7, true, &framed, &short, vec![vec![]], vec![]).is_err());
         assert_eq!(format!("{:?}", cap.msgs), before);
         let kinds = vec![vec![Kind::Other(30)], vec![Kind::Other(23)]];
-        replace_frames(&mut cap, 7, true, &framed, &short, kinds).unwrap();
+        replace_frames(&mut cap, 7, true, &framed, &short, kinds, vec![]).unwrap();
         let got: Vec<String> = cap
             .msgs
             .iter()
@@ -2448,6 +2529,51 @@ mod tests {
         assert!(e.contains("a 100-octet message at sequence 1"), "{e}");
     }
 
+    /// A frame of which tshark read nothing, or only its NOTIFICATION, whose
+    /// messages are decoded again: the NOTIFICATION keeps its codes, at the
+    /// frame's time, once; another session's stays.
+    #[test]
+    fn a_recovered_notification_keeps_its_codes() {
+        let all = [bgp(19, 4), bgp(28, 3)].concat();
+        let framed = delivered(&[seg(5, 1, &all)]).unwrap();
+        let t = framed[0].t;
+        let notice = |t: f64, stream: u64, subcode: u8| Notice {
+            t,
+            stream,
+            from_speaker: false,
+            code: 6,
+            subcode,
+            inner: None,
+        };
+        let kinds = || vec![vec![Kind::Keepalive], vec![Kind::Notification]];
+        for read in [false, true] {
+            let mut cap = Capture {
+                notices: vec![notice(t, 8, 2)],
+                ..Capture::default()
+            };
+            if read {
+                cap.notices.push(notice(t, 7, 1));
+                cap.msgs.push(Msg {
+                    t,
+                    stream: 7,
+                    from_speaker: false,
+                    kind: Kind::Notification,
+                });
+                cap.msg_frames.push(5);
+                cap.frame_bytes.insert((7, false, 5), 28);
+                cap.decoded_bytes.insert((7, false), 28);
+            }
+            let short = short_frames(&cap, 7, false, &framed);
+            assert_eq!(short, BTreeSet::from([5]));
+            // Its codes missing is an error, and changes nothing.
+            assert!(replace_frames(&mut cap, 7, false, &framed, &short, kinds(), vec![]).is_err());
+            // The time and stream are those of the file it was decoded from.
+            let again = vec![notice(0.0, 0, 1)];
+            replace_frames(&mut cap, 7, false, &framed, &short, kinds(), again).unwrap();
+            assert_eq!(cap.notices, [notice(t, 8, 2), notice(t, 7, 1)]);
+        }
+    }
+
     /// The octets `replace_frames` puts in place count as decoded however
     /// the replaced frame sits among the others: a frame after it holding
     /// another message of the same side, or none.
@@ -2485,7 +2611,7 @@ mod tests {
         let short = short_frames(&cap, 7, true, &framed);
         assert_eq!(short, BTreeSet::from([3]));
         let kinds = vec![vec![Kind::Other(30)], vec![Kind::Other(23)]];
-        replace_frames(&mut cap, 7, true, &framed, &short, kinds).unwrap();
+        replace_frames(&mut cap, 7, true, &framed, &short, kinds, vec![]).unwrap();
         assert_eq!(cap.msg_frames, [1, 3, 3, 4]);
         let payload = PayloadBytes::from([((7, SPEAKER_V4.to_string()), all.len() as u64)]);
         assert_eq!(undecoded(&cap, &payload), Vec::<String>::new());
@@ -2510,6 +2636,7 @@ mod tests {
             &framed,
             &short,
             vec![vec![Kind::Other(30)]],
+            vec![],
         )
         .unwrap();
         assert_eq!(cap.msg_frames, [1, 5]);
