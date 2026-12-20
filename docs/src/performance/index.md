@@ -89,7 +89,7 @@ figures above.
 Whether the measured envelope is enough for a deployment is decided in
 [PRODUCTION_READINESS.md](https://github.com/dbrucknr/ironbgp/blob/main/PRODUCTION_READINESS.md);
 the latency targets come from
-[ROUTE_ORIGINATION_PROFILE.md](https://github.com/dbrucknr/ironbgp/blob/main/ROUTE_ORIGINATION_PROFILE.md#latency-targets).
+[Pilot, Parameters](../deploy/pilot.md#parameters).
 
 ## Method
 

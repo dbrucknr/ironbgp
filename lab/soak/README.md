@@ -20,7 +20,8 @@ in every report. This page is how to run it and how each verdict is reached.
  192.0.2.130/25             192.0.2.129/25              203.0.113.1/24    203.0.113.10, .11, .20, .21
 ```
 
-ironbgpd originates only, with Graceful Restart as `PILOT_RUNBOOK.md` has it:
+ironbgpd originates only, with Graceful Restart set up as the
+[operator's guide](../../docs/src/operator-guide.md#the-api-driven-origination-profile) has it:
 `forwarding_state_after_crash = "replay"`, a `restart_marker`, and an
 originated-route limit that fits the controller's list. There is no
 route store in this mode.
