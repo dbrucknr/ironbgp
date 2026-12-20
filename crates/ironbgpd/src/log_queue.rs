@@ -24,7 +24,7 @@ use std::cell::{Cell, RefCell};
 use std::io::{ErrorKind, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tracing::{Level, Metadata};
 use tracing_subscriber::fmt::MakeWriter;
@@ -223,12 +223,10 @@ impl LogQueue {
         let (_in_use, mut q) = self.lock();
         while BACK_PRESSURE.get() && !self.fits(&q, level, line) {
             let seen = q.progress;
-            let (after, waited) = self
-                .moved
-                .wait_timeout_while(q, STALLED, |q| q.progress == seen)
-                .unwrap_or_else(PoisonError::into_inner);
+            let (after, timed_out) =
+                wait_while(&self.moved, q, Some(STALLED), |q| q.progress == seen);
             q = after;
-            if waited.timed_out() {
+            if timed_out {
                 BACK_PRESSURE.set(false);
             }
         }
@@ -248,10 +246,7 @@ impl LogQueue {
         // One line longer than the limit must not keep its memory for good.
         batch.shrink_to(self.limit);
         let (_in_use, q) = self.lock();
-        let mut q = self
-            .arrived
-            .wait_while(q, |q| q.lines.is_empty())
-            .unwrap_or_else(PoisonError::into_inner);
+        let (mut q, _) = wait_while(&self.arrived, q, None, |q| q.lines.is_empty());
         std::mem::swap(&mut q.lines, batch);
         q.progress += 1;
         self.moved.notify_all();
@@ -289,11 +284,8 @@ impl LogQueue {
     pub(crate) fn flush(&self, within: Duration) -> bool {
         let (_in_use, q) = self.lock();
         let last = q.queued;
-        let (_q, waited) = self
-            .moved
-            .wait_timeout_while(q, within, |q| q.done < last)
-            .unwrap_or_else(PoisonError::into_inner);
-        !waited.timed_out()
+        let (_q, timed_out) = wait_while(&self.moved, q, Some(within), |q| q.done < last);
+        !timed_out
     }
 
     pub(crate) fn usage(&self) -> Usage {
@@ -428,6 +420,39 @@ impl<W: Write> Output<W> {
             *unreported = Lost::default();
         }
     }
+}
+
+/// Waits on `changed` while `condition` holds, for at most `within` if given.
+/// Returns the guard, and whether the time ran out with `condition` still true.
+///
+/// Not [`Condvar::wait_while`] or [`Condvar::wait_timeout_while`]: once the
+/// lock is poisoned (a panic while it was held, ADR-098) they return at the
+/// first wake-up, whatever `condition` says, because each wait in their loop
+/// returns the poison as an error. A flush would then end when the writing
+/// thread took the lines, before it wrote them, and the process exit with them
+/// unwritten.
+fn wait_while<'a>(
+    changed: &Condvar,
+    mut q: MutexGuard<'a, Queue>,
+    within: Option<Duration>,
+    mut condition: impl FnMut(&Queue) -> bool,
+) -> (MutexGuard<'a, Queue>, bool) {
+    let deadline = within.map(|within| (Instant::now(), within));
+    while condition(&q) {
+        q = match deadline {
+            None => changed.wait(q).unwrap_or_else(PoisonError::into_inner),
+            Some((start, within)) => {
+                let Some(left) = within.checked_sub(start.elapsed()) else {
+                    return (q, true);
+                };
+                changed
+                    .wait_timeout(q, left)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0
+            }
+        };
+    }
+    (q, false)
 }
 
 fn count_lines(text: &[u8]) -> u64 {
