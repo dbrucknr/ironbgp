@@ -383,11 +383,15 @@ impl<A: IpAddress> AdjRibOut<A> {
     /// Owes the peer the stored route for `nlri` again, although it holds it:
     /// a ROUTE-REFRESH (RFC 2918 §4: "re-advertise to that peer the
     /// Adj-RIB-Out"). Owed until sent, even if the prefix changes and changes
-    /// back meanwhile: also when a change is pending, so that a change back
-    /// to the route the peer holds does not cancel the refresh.
+    /// back meanwhile: also when a change is pending, even the withdrawal of
+    /// a route this table has no more, so that a change back to the route the
+    /// peer holds does not cancel the refresh.
     pub fn resend(&mut self, nlri: &Nlri<A>) {
         let key = CanonicalNlri::new(*nlri);
         let Some(stored) = self.routes.get_mut(key) else {
+            if let Some(aside) = self.held.get_mut(&key.nlri()) {
+                aside.resend = true;
+            }
             return;
         };
         if stored.sent {
@@ -1793,6 +1797,28 @@ mod tests {
         assert_eq!(rib.held_aside(), 0);
     }
 
+    /// A ROUTE-REFRESH while a withdrawal is pending: the peer holds A, A is
+    /// withdrawn, the refresh comes, and A is back before anything is sent. The
+    /// peer asked for A again after it had A, so it is sent (RFC 2918 §4).
+    #[test]
+    fn a_refresh_during_a_pending_withdrawal_survives_a_change_back() {
+        let mut rib: AdjRibOut<Ipv4Addr> = AdjRibOut::new(ebgp_peer(), PeerType::External);
+        let n = nlri("192.0.2.0/24");
+        rib.insert(variant(0));
+        rib.sent(&n);
+        rib.withdraw(&n);
+        rib.resend(&n);
+        assert!(matches!(rib.owed(&n), Owed::Withdraw));
+        rib.insert(variant(0));
+        assert!(
+            matches!(rib.owed(&n), Owed::Announce(_)),
+            "the refresh is lost"
+        );
+        rib.sent(&n);
+        assert!(matches!(rib.owed(&n), Owed::Nothing));
+        assert_eq!(rib.held_aside(), 0);
+    }
+
     #[derive(Debug, Clone, Copy)]
     enum Op {
         Insert(u8),
@@ -1865,9 +1891,10 @@ mod tests {
                     }
                     Op::Resend => {
                         rib.resend(&n);
-                        // The refresh walk visits what is stored: that route
-                        // is owed until sent, whatever changes meanwhile.
-                        if desired.is_some() {
+                        // The refresh walk visits what is stored, or what the
+                        // peer holds and is to lose: whatever changes
+                        // meanwhile, the peer is sent the prefix again.
+                        if desired.is_some() || peer.is_some() {
                             refresh = true;
                         }
                     }
