@@ -37,8 +37,15 @@
 //!   (`ironbgp_session::transport::UpdateSender`): it is made when the
 //!   session is Established and dropped when it ends. Nothing marked for one
 //!   session, no walk, no End-of-RIB state and no wake-up, outlives it.
+//! - **A withdrawal waits for what takes over from it** (ADR-101, `overlap.rs`).
+//!   [`FamilyQueue::unsent`] lists every announcement owed, with the step of
+//!   [`FamilyQueue::clock`] since which it has been: exactly what
+//!   `AdjRibOut::owes` says, whenever the coalescing buffers are applied. A
+//!   withdrawal that overlaps one as old as itself is set aside in its set
+//!   ([`DirtySet::set_aside`]), still pending, and waits its turn in
+//!   [`FamilyQueue::waiting`].
 //! - **Both families get their turns.** Each kind of work (walked prefixes,
-//!   later changes) keeps its own rotation between the families
+//!   later changes, withdrawals that wait) keeps its own rotation between the families
 //!   ([`PeerQueue::next_first`]): a turn starts with the family that was not
 //!   served last in a turn of that kind. A later turn sends one UPDATE, so
 //!   while both families have later changes pending they get every other
@@ -118,7 +125,8 @@
 //! owed once per session and family ([`EndOfRib::Due`]), when the initial walk
 //! finishes, after what the walk marked; and then it goes at once: it is the
 //! family's next UPDATE, ahead of any later change still pending, or the
-//! session's next once there is room. A follow-up pass does not delay it.
+//! session's next once there is room. A follow-up pass delays it only if it has a
+//! route to send that took over from one of the initial update (below).
 //!
 //! The originated part of the table is complete only when the controller says
 //! so (`CompleteReplay`, ADR-062). Until then a session's End-of-RIB is
@@ -159,6 +167,13 @@
 //! prefix the walk marked and changed before it is sent is sent once, as the
 //! Adj-RIB-Out then holds it; one changed after it is sent is a later change.
 //! No prefix is sent twice for one change, or out of order.
+//!
+//! The later changes' turns are shared in turn with the withdrawals that wait
+//! ([`Work::Waiting`]): while both are pending they alternate, one UPDATE each
+//! ([`PeerQueue::waiting_next`]). A turn of the latter sends the withdrawals that
+//! are free to go, packed together, or else what the first one waits for. Whose
+//! turn it is, the families' rotation and the place among the withdrawals that
+//! wait are all kept from one hold to the next.
 //!
 //! # Bounded holds
 //!
@@ -216,6 +231,9 @@
 //! is refilled only below [`WALK_RUN`] UPDATEs at the last packing density),
 //! not the table;
 //! `changes` at most one entry per prefix of the table and of the Adj-RIB-Out.
+//! The index has at most two nodes for each announcement owed, and one more for
+//! one that has a part ([`ironbgp_rib::UnsentIndex`]); a withdrawal that waits has
+//! one more entry.
 //! Each order list is at most a constant factor more ([`DirtySet::compact`]),
 //! and a set that empties gives back what a burst made it take.
 //! A walk is a few words. The Loc-RIB's sorted index is shared by every

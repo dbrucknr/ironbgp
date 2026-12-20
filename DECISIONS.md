@@ -7489,8 +7489,9 @@ removed and the PINGs removed.
 
 **Date:** 2026-12-19
 **Status:** Proposed (issue #673, found by #607). The promise is the owner's decision of
-2026-12-19, with two exceptions still to be decided. The rules are approved and being
-implemented. Amends ADR-064 and ADR-082.
+2026-12-19, with two exceptions still to be decided. The rules are approved and implemented, the
+two exceptions as proposed. The cost of the index is still to be measured (open question 3). Amends
+ADR-064 and ADR-082.
 
 ### What prompted it
 
@@ -7681,8 +7682,9 @@ list, no cursor and nothing to keep up to date: each time its turn comes, it ask
    the next has its turn. A turn checks a bounded number of them. Where the rotation stands is kept
    from one hold to the next, and so is whose turn it is. The lane alternates between the families
    by a count of its own: with one shared by all lanes, two lanes that alternate fall into step,
-   and each serves one family only. Single changes that need not wait still go first; waiting
-   withdrawals and the other later changes alternate; a walk keeps its share (ADR-022).
+   and each serves one family only. While both are pending, waiting withdrawals and later changes
+   alternate, one UPDATE each, and a single change that need not wait is still the first of the later
+   changes: at most one such turn goes before it. A walk keeps its share (ADR-022).
 3. **Walks.** The initial walk and a re-evaluation have a time, and what they have yet to reach is
    unsent since then. A removal does not wait for the walk to come by. When its turn comes, it
    **visits** those routes itself: the ones that overlap it, that a walk as old as it has yet to
@@ -7712,6 +7714,11 @@ list, no cursor and nothing to keep up to date: each time its turn comes, it ask
    path has taken out leaves nothing to wait for, whatever its stamp says. Four paths left one:
    the too-large route, a lost session, stale routes pruned, and a re-evaluation walk.
 
+7. **ROUTE-REFRESH.** A route whose withdrawal is pending when the peer asks for a refresh, and
+   which comes back before that is sent, is sent again (RFC 2918 §4). The peer held it, so nothing
+   was owed before, and evaluating an old withdrawal again (3) makes the sequence likely. Found by
+   the outbound model during the implementation.
+
 Packing, the single-change lane, the walk and the flush rule stay as they are.
 
 ### Bounds
@@ -7723,7 +7730,7 @@ Packing, the single-change lane, the walk and the flush rule stay as they are.
 | Delay during a walk | The same: what it waits for is the routes overlapping it that the peer does not hold, wherever the walk is. For a block withdrawn early in a dump, around older routes, that is all of them, at most the dump itself for a block that covers the table |
 | Work to decide on a withdrawal | One path of the trie each time it is asked. During a walk also one pass, in paces, over the routes of the Loc-RIB that overlap it, the routes the peer holds included, which are only looked at. Charged to `HoldLimits` |
 | Work for each pending announcement | One insertion and one removal in the trie, also for tables that never overlap. This is the mechanism's cost, and is to be measured |
-| Memory | At most two trie nodes for each pending announcement, for each session, and one more for a route with an older part: 48 bytes a node for IPv4, 56 for IPv6; none for routes a walk has yet to reach. So at most 288 MB, without parts, if 3M IPv4 changes are pending to one peer that does not read. The storage is dropped outside the lock once nothing is pending. A withdrawal that waits: a prefix, a time and how far it has looked |
+| Memory | At most two trie nodes for each pending announcement, for each session, and one more for a route with an older part: 48 bytes a node for IPv4, 56 for IPv6; none for routes a walk has yet to reach. So at most 288 MB, without parts, if 3M IPv4 changes are pending to one peer that does not read. Each pending entry also grows by 8 bytes, for a withdrawal's time. The storage is dropped outside the lock once nothing is pending. A withdrawal that waits: a prefix, a time and how far it has looked |
 | Starvation of a withdrawal | Routes made after it delay it only where they stand in for a route that was withdrawn unsent and was to take over from it, and only in that route's place. Such churn holds it back while the controller keeps withdrawing the replacement faster than the peer reads one UPDATE, as it must: at each moment the peer would be left without a route the table has. Merging two parts can add the prefix around them, inside the route that has them |
 | Starvation of End-of-RIB | Likewise. Its time is fixed. In the model, with six changes for each UPDATE read, one of the initial routes withdrawn at each step and a block around everything made and withdrawn too, it went after 20 steps (34 with no such churn); before rule 2 was confined to the part, not within 1,500 |
 
@@ -7860,7 +7867,7 @@ differ. These models are evidence for the design, not for an implementation, and
 not times.
 
 **The daemon.** `daemon/transient_coverage_tests.rs`, judged from the UPDATEs alone, in both
-families. On `main` these fail:
+families. Before the implementation these failed:
 
 - `no_gap_behind_a_full_session_queue` (causes 1 and 2);
 - `no_gap_when_the_old_route_is_withdrawn_during_the_initial_walk` (3);
@@ -7876,6 +7883,10 @@ These pass and must go on passing: `no_gap_while_the_session_queue_has_room`;
 and `a_withdrawal_does_not_wait_for_routes_originated_after_it`, which the simplest alternative
 would fail.
 
-The implementation adds the check to the system model, over random sequences; compares the trie
-with a plain map in a property test; and has a mutant for each numbered part of "How it is
-kept".
+The same file has a scenario for each part of "How it is kept", and
+`each_scenario_fails_without_the_part_it_is_for` switches that part off and requires the scenario
+to fail. After every pump the index is compared with what the Adj-RIB-Out owes (`check_unsent`).
+`daemon/overlap_tests.rs` has the parts that no scenario shows, among them the limits on how far a
+withdrawal looks. `daemon/system_model_tests.rs` checks the promise after every UPDATE and
+End-of-RIB, over random sequences of everything that changes a route (invariant 9), and
+`ironbgp-rib` compares the trie with a plain map in a property test.

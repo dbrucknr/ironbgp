@@ -16,9 +16,10 @@
 //!   on re-evaluation), and must not take every hold until the walk ends;
 //! - walked prefixes and later changes take turns: every [`WALK_RUN`] UPDATEs
 //!   of walked prefixes, of either family, are followed by one of later
-//!   changes, so neither waits for the other to run out. Each End-of-RIB goes
-//!   the moment the last prefix of its initial walk is accepted, before
-//!   anything else. Within each kind of turn the families take turns
+//!   changes, so neither waits for the other to run out. Withdrawals that wait
+//!   for an overlapping route (`overlap.rs`, ADR-101) have every other turn of
+//!   the later changes. Each End-of-RIB goes the moment the last prefix of its
+//!   initial update is accepted, before anything else. Within each kind of turn the families take turns
 //!   ([`PeerQueue::next_first`]);
 //! - it stops once its hold has done what [`HoldLimits`](super::outbound_queue::HoldLimits) allows (a time and
 //!   a prefix count), or the session's queue is full. If work is left, it asks

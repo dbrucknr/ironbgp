@@ -186,6 +186,22 @@ that passes it is refused. Those blocks are not in place. Don't call `CompleteRe
 of the set is refused, unless the peers are meant to drop it: End-of-RIB removes what was not
 replayed.
 
+**Replacing a block by others that overlap it** (a /24 by its halves, or the reverse): originate
+the new routes, wait for the answer, then withdraw the old. The daemon sends a peer the withdrawal
+after the new routes, so no address is uncovered on the way, however far behind the peer is
+([ADR-101](../../DECISIONS.md#adr-101--overlapping-routes-an-address-stays-covered-while-one-route-replaces-another)).
+In the other order the gap is yours, and is sent as you made it. Two limits have to leave room,
+because the old and the new routes are there together for a while:
+
+- **the router's maximum-prefix limit.** A router over it may close the session, and then drops
+  everything. Leave room for the larger of the two tables plus the routes being replaced: 256 more
+  for a /24 split into /32s, as many again as the table if you replace all of it at once. Smaller
+  batches need less, but only if the router has read one before you make the next;
+- **the daemon's own** (above), as both are originated until you withdraw the old ones.
+
+A more specific route that *exempts* an address from the block around it is not covered: the block
+can arrive first, and the exemption can leave first.
+
 **Also replay what else is not saved**, and check `ListPeers` for dynamic peers you added, since a
 failed write for those is not reported to the caller.
 

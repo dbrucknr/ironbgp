@@ -213,6 +213,10 @@ Work of different urgency should not wait in one queue. Today:
   changes a session still owes, so it does not wait behind a batch's backlog
   for a peer that reads slower than the batch was applied
   ([ADR-082](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-082--a-single-change-goes-ahead-of-the-later-changes-a-session-still-owes)).
+  One change does wait for others, at that peer: a withdrawal goes after the
+  overlapping routes that took over before it was made, and brings them
+  forward with it, so that no address is uncovered on the way
+  ([ADR-101](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-101--overlapping-routes-an-address-stays-covered-while-one-route-replaces-another)).
 - **Not separated.** The shared event channel carries every session's control
   events and UPDATEs in one queue. A management write waits for the lock
   behind whatever holds it (the event loop row says which holds are not yet
