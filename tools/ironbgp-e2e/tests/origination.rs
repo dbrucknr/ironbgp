@@ -1,7 +1,7 @@
 //! End-to-end tests for the route origination API (OriginationService).
 //!
-//! RFC 4271 §9.1 — locally originated routes are injected directly into the
-//! Loc-RIB and propagated to established peers via normal export policy.
+//! RFC 4271 §9.4 — locally originated routes pass through the Decision Process
+//! into the Loc-RIB and are propagated to established peers via normal export policy.
 //! Scenarios covered:
 //!   - Originated route appears in ironbgpd's Loc-RIB
 //!   - Originated route is propagated to a GoBGP peer
@@ -36,6 +36,7 @@ fn basic_params(prefix: &str) -> OriginateRouteParams {
 }
 
 /// An originated route must appear immediately in ironbgpd's own Loc-RIB.
+/// RFC 4271 §9.4 — originated routes pass through the Decision Process; §9.1.2 — the only route is selected.
 #[tokio::test]
 async fn originated_route_appears_in_rib() {
     let mut h = Harness::new().await;
@@ -55,6 +56,7 @@ async fn originated_route_appears_in_rib() {
 }
 
 /// An originated route must be advertised to the established GoBGP peer.
+/// RFC 4271 §9.2 — newly installed routes "SHALL be advertised to its peers by means of an UPDATE message".
 #[tokio::test]
 async fn originated_route_propagates_to_gobgp() {
     let mut h = Harness::new().await;
@@ -70,6 +72,7 @@ async fn originated_route_propagates_to_gobgp() {
 }
 
 /// Withdrawing an originated route must remove it from the Loc-RIB.
+/// RFC 4271 §9.2 — "Any routes in the Loc-RIB marked as unfeasible SHALL be removed."
 #[tokio::test]
 async fn withdrawn_originated_route_removed_from_rib() {
     let mut h = Harness::new().await;
@@ -93,6 +96,7 @@ async fn withdrawn_originated_route_removed_from_rib() {
 }
 
 /// Withdrawing an originated route must remove it from the GoBGP peer's RIB.
+/// RFC 4271 §9.2 — newly unfeasible routes with no replacement "SHALL be advertised" as withdrawn.
 #[tokio::test]
 async fn withdrawn_originated_route_removed_from_gobgp() {
     let mut h = Harness::new().await;
@@ -117,6 +121,7 @@ async fn withdrawn_originated_route_removed_from_gobgp() {
 
 /// Batch origination: all prefixes in a single OriginateRoutes call must
 /// appear in both the Loc-RIB and the GoBGP peer's RIB.
+/// RFC 4271 §9.2 — "All newly installed routes" are advertised.
 #[tokio::test]
 async fn batch_originate_all_propagate() {
     let mut h = Harness::new().await;
@@ -198,7 +203,8 @@ async fn list_originated_routes_tracks_state() {
 }
 
 /// Re-originating the same prefix replaces the previous route (idempotent
-/// upsert). The updated route must reach GoBGP.
+/// upsert) in the Loc-RIB. GoBGP is checked for the first route only.
+/// RFC 4271 §9.1.2 — the selected route replaces "any route to the same destination" in the Loc-RIB.
 #[tokio::test]
 async fn re_originate_same_prefix_replaces_route() {
     let mut h = Harness::new().await;
@@ -241,6 +247,7 @@ async fn re_originate_same_prefix_replaces_route() {
 }
 
 /// An originated route carries the communities it was created with.
+/// No RFC clause: this reads back from the Loc-RIB what the API was given, not what a peer is sent.
 #[tokio::test]
 async fn originated_route_has_correct_attributes() {
     let mut h = Harness::new().await;
@@ -278,6 +285,7 @@ async fn originated_route_has_correct_attributes() {
 }
 
 /// Withdraw-then-re-originate cycle: route must reappear in the peer's RIB.
+/// RFC 4271 §9.2 — both the withdrawal and the newly installed route are advertised.
 #[tokio::test]
 async fn withdraw_then_reoriginate_reappears_in_gobgp() {
     let mut h = Harness::new().await;
@@ -334,6 +342,7 @@ async fn withdraw_nonexistent_is_noop() {
 }
 
 /// Batch withdrawal removes all specified prefixes and leaves others intact.
+/// RFC 4271 §9.2 — "Any routes in the Loc-RIB marked as unfeasible SHALL be removed."
 #[tokio::test]
 async fn batch_withdraw_removes_specified_prefixes() {
     let mut h = Harness::new().await;
@@ -380,8 +389,8 @@ async fn batch_withdraw_removes_specified_prefixes() {
     assert_eq!(listed[0].prefix, "10.70.2.0/24");
 }
 
-/// An originated route with the BLACKHOLE community (65535:666, RFC 7999)
-/// must propagate to the peer with the community intact.
+/// An originated route with the BLACKHOLE community (65535:666, RFC 7999 §5)
+/// must propagate to the peer. The community is checked in our Loc-RIB only.
 #[tokio::test]
 async fn originated_route_with_blackhole_community_propagates() {
     let mut h = Harness::new().await;
@@ -422,6 +431,7 @@ async fn originated_route_with_blackhole_community_propagates() {
 
 /// Originated routes coexist with peer-learned routes: both appear in
 /// list_routes and are independent — withdrawing one does not affect the other.
+/// RFC 4271 §9.1.2 — a route is selected for each set of destinations separately.
 #[tokio::test]
 async fn originated_and_peer_routes_coexist() {
     let mut h = Harness::new().await;
