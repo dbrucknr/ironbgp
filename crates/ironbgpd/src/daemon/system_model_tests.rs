@@ -207,7 +207,7 @@
 // `outbound_model_tests` and the counted-cost tests cover them), and
 // `EndOfRibGateOff` (every mock peer negotiates both families).
 //
-// Of the parts of ADR-101 it finds, at a bearable cost, the four below. The
+// Of the parts of ADR-101 it finds, at a bearable cost, the three below. The
 // others matter in a few sequences out of many thousands (the record gives the
 // rates), so `transient_coverage_tests` and `overlap_tests` have a scenario for
 // each, with its mutant.
@@ -2403,6 +2403,11 @@ proptest! {
         }
     }
 
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(4 * cases()))]
+
     /// The same model and invariants, with overlapping routes that replace
     /// each other behind a backlog (#607, ADR-101).
     #[test]
@@ -2427,6 +2432,7 @@ fn find(
         Config {
             cases,
             failure_persistence: None,
+            max_shrink_iters: 1_000,
             ..Config::default()
         },
         TestRng::deterministic_rng(RngAlgorithm::ChaCha),
@@ -2892,29 +2898,29 @@ fn negative_control_early_visit_forgotten() {
     assert!(found.contains("P0 V4 holds {5:"), "{found}");
 }
 
+// The sequences are the same in every run, but not the order in which a hash map
+// gives the peers, so neither is the case that finds a mutant. Over twelve seeds
+// it took 24 cases on average for the first of these, and some 600 to 700 for
+// the other two; the limits are more than ten times that, and cost nothing
+// unless the mutant is missed.
+
 #[test]
 fn negative_control_removals_do_not_wait() {
     // #673: the withdrawal of a block went ahead of what replaced it.
     let mutant = Mutant::RemovalsDoNotWait;
-    expect_found_in(&replacing(), mutant, 200, &["left uncovered"]);
+    expect_found_in(&replacing(), mutant, 400, &["left uncovered"]);
 }
 
 #[test]
 fn negative_control_loss_not_inherited() {
     // ADR-101, rule 2: what replaces an unsent replacement takes its time.
     let mutant = Mutant::LossNotInherited;
-    expect_found_in(&replacing(), mutant, 1500, &["left uncovered"]);
+    expect_found_in(&replacing(), mutant, 8000, &["left uncovered"]);
 }
 
 #[test]
 fn negative_control_walk_not_consulted() {
     // A withdrawal overtook the walk that was to send what replaced it.
     let mutant = Mutant::WalkNotConsulted;
-    expect_found_in(&replacing(), mutant, 200, &["left uncovered"]);
-}
-
-#[test]
-fn negative_control_change_ahead_timed_now() {
-    let mutant = Mutant::ChangeAheadTimedNow;
-    expect_found_in(&replacing(), mutant, 200, &["left uncovered"]);
+    expect_found_in(&replacing(), mutant, 8000, &["left uncovered"]);
 }
