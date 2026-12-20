@@ -368,6 +368,26 @@ impl<A: IpAddress> FamilyQueue<A> {
         }
     }
 
+    /// The route of `nlri` is too large for an UPDATE, and `adj` does not hold it
+    /// any more: a withdrawal made now. It is owed if the peer holds an older
+    /// version, and otherwise the route is lost unsent.
+    pub(super) fn too_large(&mut self, adj: &AdjRibOut<A>, loc_rib: &LocRib<A>, nlri: Nlri<A>) {
+        let time = self.tick();
+        let mut lost = Vec::new();
+        self.track(adj, nlri, time, &mut lost);
+        if let Some(come) = self.passes().unvisited_since(nlri) {
+            lost.push((nlri, come));
+        }
+        if adj.owes(&nlri) == Owes::Nothing {
+            self.remove(&nlri);
+        } else {
+            self.set_withdrawn(&nlri, time);
+        }
+        for loss in lost {
+            self.lose(adj, loc_rib, loss);
+        }
+    }
+
     /// Rule 2: `loss` was withdrawn while unsent, and what overlaps it, and is
     /// unsent, takes over. That may be a route a pass has yet to visit: then the
     /// pass takes its time.

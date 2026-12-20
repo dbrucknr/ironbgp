@@ -398,6 +398,9 @@ pub(crate) enum Mutant {
     /// The packer puts one prefix in each UPDATE, however many more fit
     /// (counted-cost).
     OneRoutePerUpdate,
+    /// The packer withdraws a route too large for an UPDATE itself, ahead of
+    /// the announcements, as before ADR-101.
+    TooLargeWithdrawnAtOnce,
     /// The Adj-RIB-Out's "unchanged" check is skipped: a route the peer
     /// already holds, unchanged, is sent again (#440's shape; counted-cost).
     UnchangedResent,

@@ -1111,15 +1111,15 @@ where
                 }
             }
             // RFC 4271 §9.2, RFC 8654 §4: a route too large for one UPDATE is
-            // not advertised. Out of the Adj-RIB-Out, so the prefix (still
-            // pending unless its withdrawal went out) is withdrawn if the peer
-            // holds it, or dropped.
+            // not advertised. Out of the Adj-RIB-Out, so the prefix is
+            // withdrawn if the peer holds it, like any other (ADR-101), or
+            // dropped.
             // A later version held back by `advertisement_interval` has no
             // earlier UPDATE to keep its distance from (§9.2.1.1), so its hold
             // ends here.
             for nlri in packer.into_withheld().0 {
                 adj.withdraw(&nlri);
-                queue.unsent.remove(nlri);
+                queue.too_large(adj, table.loc_rib, nlri);
                 #[cfg(test)]
                 let keep = super::mutants::active(super::mutants::Mutant::MraiHoldOutlivesWithheld);
                 #[cfg(not(test))]
