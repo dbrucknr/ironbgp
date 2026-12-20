@@ -54,7 +54,7 @@ use ironbgp_e2e::{Harness, TwoPeerHarness, wait_for_gobgp_rib_entry, wait_for_ro
 
 // ── Import policy ─────────────────────────────────────────────────────────────
 
-/// RFC 8212 §4: an eBGP session with no explicit import policy MUST NOT
+/// RFC 8212 §3: an eBGP session with no explicit import policy MUST NOT
 /// install received routes into the Loc-RIB.
 ///
 /// The session itself is fully established — ironbgpd and GoBGP exchange
@@ -90,6 +90,7 @@ async fn no_import_policy_rejects_ebgp_prefix() {
 /// This test confirms that the topology itself works and that the RFC 8212
 /// test above fails for the right reason (policy default), not because of a
 /// broken session or timing issue.
+/// RFC 8212 §3 — the default rejection applies only "if no explicit Import Policy has been applied".
 #[tokio::test]
 async fn explicit_import_accept_installs_ebgp_prefix() {
     let mut h = Harness::new().await;
@@ -103,7 +104,7 @@ async fn explicit_import_accept_installs_ebgp_prefix() {
 
 // ── Export policy ─────────────────────────────────────────────────────────────
 
-/// RFC 8212 §4: an eBGP session with no explicit export policy MUST NOT
+/// RFC 8212 §3: an eBGP session with no explicit export policy MUST NOT
 /// advertise routes to the peer.
 ///
 /// The two-peer harness is configured with `import_default = "accept"` on
@@ -150,6 +151,7 @@ async fn no_export_policy_suppresses_advertisement_to_peer() {
 ///
 /// This is the basic happy-path covered by `outbound.rs`; we include one
 /// representative case here so this file is self-contained.
+/// RFC 8212 §3 — the default rejection applies only "if no explicit Export Policy has been applied".
 #[tokio::test]
 async fn explicit_export_accept_propagates_to_sink() {
     let h = TwoPeerHarness::new().await;

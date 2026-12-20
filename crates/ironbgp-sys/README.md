@@ -454,8 +454,8 @@ kernel without `CONFIG_TCP_MD5SIG` (Docker Desktop) these tests check that `Unsu
 was reported and skip the rest; with `CI` set (GitHub Actions) an unsupported kernel fails
 them instead.
 
-See [TESTING.md](../../TESTING.md#tcp-md5-authentication-safety-ironbgp-sys) for the
-full validation layer description.
+See [TESTING.md](../../TESTING.md#tcp-md5-authentication-safety-ironbgp-sys) for how
+each layer is checked.
 
 ---
 

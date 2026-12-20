@@ -1,6 +1,6 @@
 //! End-to-end tests for route import, withdrawal, and import policy.
 //!
-//! RFC 4271 §9.2 — route advertisement and withdrawal.
+//! RFC 4271 §9    — handling of received routes and withdrawals.
 //! RFC 8212        — eBGP import/export default reject.
 //! RFC 2918        — Route Refresh: soft reset triggers re-advertisement.
 //! Scenarios covered:
@@ -24,7 +24,7 @@ use ironbgp_e2e::{
     Harness, wait_for_route, wait_for_route_with_diagnostics, wait_for_route_withdrawn,
 };
 
-/// RFC 4271 §9.2 — a route announced by GoBGP must appear in the Loc-RIB and
+/// RFC 4271 §9, §9.1.2 — a route announced by GoBGP must appear in the Loc-RIB and
 /// be returned by get_best_route.
 #[tokio::test]
 async fn announced_route_appears_in_rib() {
@@ -41,7 +41,7 @@ async fn announced_route_appears_in_rib() {
     assert_eq!(route.origin, Origin::Igp);
 }
 
-/// RFC 4271 §9.3 — withdrawing a route must remove it from the Loc-RIB.
+/// RFC 4271 §9 — withdrawing a route must remove it from the Loc-RIB.
 #[tokio::test]
 async fn withdrawn_route_removed_from_rib() {
     let mut h = Harness::new().await;
@@ -58,6 +58,7 @@ async fn withdrawn_route_removed_from_rib() {
 }
 
 /// Multiple prefixes announced in sequence must all appear in the RIB.
+/// RFC 4271 §9 — each new route "SHALL be placed in the Adj-RIB-In"; §9.1.2 — the only route is selected.
 #[tokio::test]
 async fn multiple_routes_all_installed() {
     let mut h = Harness::new().await;
@@ -83,6 +84,7 @@ async fn multiple_routes_all_installed() {
 }
 
 /// Withdraw of one prefix must not disturb others.
+/// RFC 4271 §9 — only the destinations in WITHDRAWN ROUTES are removed from the Adj-RIB-In.
 #[tokio::test]
 async fn partial_withdrawal_leaves_others_intact() {
     let mut h = Harness::new().await;
@@ -111,6 +113,7 @@ async fn partial_withdrawal_leaves_others_intact() {
 
 /// list_candidates returns all candidate routes for a prefix (just the one
 /// peer in this topology, so length == 1).
+/// No RFC clause: this checks the management API.
 #[tokio::test]
 async fn list_candidates_returns_peer_route() {
     let mut h = Harness::new().await;
@@ -126,6 +129,7 @@ async fn list_candidates_returns_peer_route() {
 }
 
 /// get_best_route for an unknown prefix returns None.
+/// No RFC clause: this checks the management API.
 #[tokio::test]
 async fn unknown_prefix_returns_none() {
     let h = Harness::new().await;
@@ -143,7 +147,7 @@ async fn unknown_prefix_returns_none() {
 
 // ── IPv6 inbound ─────────────────────────────────────────────────────────────
 
-/// RFC 4760 — GoBGP announces an IPv6 prefix via MP_REACH_NLRI; ironbgpd
+/// RFC 4760 §3 — GoBGP announces an IPv6 prefix via MP_REACH_NLRI; ironbgpd
 /// must install it in LocRib_v6 and surface it through list_routes.
 #[tokio::test]
 async fn announced_v6_route_appears_in_rib() {
@@ -178,7 +182,7 @@ async fn announced_v6_route_appears_in_rib() {
     assert_eq!(route.peer_type, PeerType::External);
 }
 
-/// RFC 4760 — an IPv6 route withdrawn by GoBGP (MP_UNREACH_NLRI) must be
+/// RFC 4760 §4 — an IPv6 route withdrawn by GoBGP (MP_UNREACH_NLRI) must be
 /// removed from ironbgpd's LocRib_v6.
 #[tokio::test]
 async fn withdrawn_v6_route_removed_from_rib() {
