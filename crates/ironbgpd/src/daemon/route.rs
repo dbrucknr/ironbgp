@@ -638,7 +638,7 @@ impl DaemonState {
     /// [`next_mrai_release`](Self::next_mrai_release) then) moved the next
     /// release sooner: the loop may be asleep until the old moment, or with
     /// no MRAI wake-up at all.
-    fn wake_for_earlier_release(&self, before: Option<MraiInstant>) {
+    pub(super) fn wake_for_earlier_release(&self, before: Option<MraiInstant>) {
         #[cfg(test)]
         if super::mutants::active(super::mutants::Mutant::MraiLoopNotWoken) {
             return;

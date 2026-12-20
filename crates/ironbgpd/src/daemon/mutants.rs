@@ -121,6 +121,12 @@ pub(crate) enum Mutant {
     /// interval copies the Adj-RIB-Out's route, ahead of every diff, as
     /// before #509, instead of once and only for a change.
     MraiReadsFirst,
+    /// A last-sent stamp holds an announcement back though the peer has no
+    /// route for it, as before #673.
+    MraiTrustsStamp,
+    /// A change held back behind a route that turns out too large to send
+    /// waits for the interval all the same.
+    MraiHoldOutlivesWithheld,
 
     // daemon/originated_limit.rs
     /// The count of routes that `GetOriginationLimits` reads moves as soon as a
