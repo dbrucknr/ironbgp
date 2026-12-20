@@ -467,7 +467,7 @@ impl DaemonState {
         };
         if gone {
             // Its `Terminated` is on the way; the next session starts over.
-            queue.close();
+            super::peering::retire_off_lock(queue.close());
         } else if queue.has_work() && !queue.waiting {
             if room == 0 {
                 crate::metrics::on_outbound_queue_full(peer_ip);
@@ -475,6 +475,9 @@ impl DaemonState {
             self.ask_for_turn(peer_ip, true);
         }
         if let Some(queue) = self.outbound.get_mut(&peer_ip) {
+            if let Some(spare) = queue.take_spare() {
+                super::peering::retire_off_lock(spare);
+            }
             publish(peer_ip, queue, tables, Instant::now());
         }
         #[cfg(test)]

@@ -68,7 +68,62 @@ pub(crate) const WAITING_CHECKS: usize = 64;
 /// visit one that takes over ([`FamilyQueue::lose`]). If there are more, it is
 /// taken that there is one: the walk is then treated as older than it has to be,
 /// which can only make a withdrawal wait longer.
-const LOSS_LOOKS: usize = 64;
+pub(super) const LOSS_LOOKS: usize = 64;
+
+/// The deliberate defects read here, each a part of ADR-101's mechanism left
+/// out. See [`mutants`](super::mutants) for what each does.
+#[derive(Clone, Copy)]
+pub(super) enum Fault {
+    ChangeAheadTimedNow,
+    EndOfRibDoesNotWait,
+    EndOfRibTimeNotMoved,
+    InheritedMidStep,
+    LossNotInherited,
+    NeededHeldByEndOfRib,
+    NoChangeIgnored,
+    OldWithdrawalNotRenewed,
+    PartNotHandedOn,
+    RejectedVisitNoLoss,
+    RemovalsDoNotWait,
+    RestoredStaysAside,
+    WalkDoesNotInherit,
+    WalkNotConsulted,
+    WithdrawalLooksAgain,
+    WithdrawalTimedFirst,
+}
+
+#[cfg(test)]
+impl From<Fault> for super::mutants::Mutant {
+    fn from(fault: Fault) -> Self {
+        match fault {
+            Fault::ChangeAheadTimedNow => Self::ChangeAheadTimedNow,
+            Fault::EndOfRibDoesNotWait => Self::EndOfRibDoesNotWait,
+            Fault::EndOfRibTimeNotMoved => Self::EndOfRibTimeNotMoved,
+            Fault::InheritedMidStep => Self::InheritedMidStep,
+            Fault::LossNotInherited => Self::LossNotInherited,
+            Fault::NeededHeldByEndOfRib => Self::NeededHeldByEndOfRib,
+            Fault::NoChangeIgnored => Self::NoChangeIgnored,
+            Fault::OldWithdrawalNotRenewed => Self::OldWithdrawalNotRenewed,
+            Fault::PartNotHandedOn => Self::PartNotHandedOn,
+            Fault::RejectedVisitNoLoss => Self::RejectedVisitNoLoss,
+            Fault::RemovalsDoNotWait => Self::RemovalsDoNotWait,
+            Fault::RestoredStaysAside => Self::RestoredStaysAside,
+            Fault::WalkDoesNotInherit => Self::WalkDoesNotInherit,
+            Fault::WalkNotConsulted => Self::WalkNotConsulted,
+            Fault::WithdrawalLooksAgain => Self::WithdrawalLooksAgain,
+            Fault::WithdrawalTimedFirst => Self::WithdrawalTimedFirst,
+        }
+    }
+}
+
+/// Whether `fault` is on (test builds only; always `false` in the daemon).
+#[cfg_attr(not(test), allow(unused_variables))]
+pub(super) fn fault(fault: Fault) -> bool {
+    #[cfg(test)]
+    return super::mutants::active(fault.into());
+    #[cfg(not(test))]
+    false
+}
 
 /// A family's table, and what export policy makes of a prefix of it now:
 /// `evaluate` puts that in the Adj-RIB-Out and says what changed.
@@ -105,6 +160,9 @@ impl<A: IpAddress> Passes<A> {
     /// Whether a pass as old as `time` may have yet to visit something that
     /// overlaps `nlri`.
     fn may_overlap(&self, nlri: Nlri<A>, time: u64) -> bool {
+        if fault(Fault::WalkNotConsulted) {
+            return false;
+        }
         self.follow_up.is_some_and(|since| since <= time)
             || self
                 .walk
@@ -130,9 +188,10 @@ pub(super) fn may_go<A: IpAddress>(
     nlri: Nlri<A>,
     time: u64,
 ) -> bool {
-    time >= passes.policy_at
-        && !passes.may_overlap(nlri, time)
-        && unsent.blocking(nlri, time).next().is_none()
+    fault(Fault::RemovalsDoNotWait)
+        || (time >= passes.policy_at || fault(Fault::OldWithdrawalNotRenewed))
+            && !passes.may_overlap(nlri, time)
+            && unsent.blocking(nlri, time).next().is_none()
 }
 
 /// The withdrawals of one family that wait, in the order of their turns.
@@ -294,12 +353,17 @@ impl<A: IpAddress> FamilyQueue<A> {
             let nlri = decision.prefix().masked();
             let kind = decision.kind();
             let come = passes.unvisited_since(nlri);
+            if kind == DecisionKind::NoChange && fault(Fault::NoChangeIgnored) {
+                continue;
+            }
             if kind != DecisionKind::NoChange {
                 self.mark_change(nlri);
             } else if come.is_none() && !self.is_pending(&nlri) {
                 continue;
             }
-            let since = come.map_or(time, |come| come.min(time));
+            let since = come
+                .filter(|_| !fault(Fault::ChangeAheadTimedNow))
+                .map_or(time, |come| come.min(time));
             self.track(adj, nlri, since, &mut lost);
             if let Some(come) = come
                 && !adj.contains(&nlri)
@@ -308,6 +372,11 @@ impl<A: IpAddress> FamilyQueue<A> {
             }
             if kind == DecisionKind::Withdraw {
                 self.set_withdrawn(&nlri, time);
+            }
+            if fault(Fault::InheritedMidStep) {
+                for loss in lost.drain(..) {
+                    self.lose(adj, loc_rib, loss);
+                }
             }
         }
         for loss in lost {
@@ -327,7 +396,9 @@ impl<A: IpAddress> FamilyQueue<A> {
     ) {
         if kind == DecisionKind::NoChange && !adj.contains(&nlri) {
             // It was to be sent, as far as anything knew, since `since`.
-            self.lose(adj, loc_rib, (nlri, since));
+            if !fault(Fault::RejectedVisitNoLoss) {
+                self.lose(adj, loc_rib, (nlri, since));
+            }
             return;
         }
         if kind == DecisionKind::NoChange && !self.is_pending(&nlri) {
@@ -359,10 +430,15 @@ impl<A: IpAddress> FamilyQueue<A> {
             && !adj.contains(&nlri)
         {
             lost.push((nlri, was.since));
-            lost.extend(was.part.map(|part| (part.prefix, part.since)));
+            if !fault(Fault::PartNotHandedOn) {
+                lost.extend(was.part.map(|part| (part.prefix, part.since)));
+            }
         }
         if owes != Owes::Withdrawal && self.waiting.contains(&nlri) {
             self.waiting.remove(&nlri);
+            if fault(Fault::RestoredStaysAside) {
+                return;
+            }
             self.walked.offer_again(&nlri);
             self.changes.offer_again(&nlri);
         }
@@ -393,7 +469,13 @@ impl<A: IpAddress> FamilyQueue<A> {
     /// pass takes its time.
     fn lose(&mut self, adj: &AdjRibOut<A>, loc_rib: &LocRib<A>, loss: Loss<A>) {
         let (gone, since) = loss;
+        if fault(Fault::LossNotInherited) {
+            return;
+        }
         self.unsent.inherit(gone, since);
+        if fault(Fault::WalkDoesNotInherit) {
+            return;
+        }
         if let Some(walk) = self.walk.filter(|walk| walk.since > since)
             && takes_over(adj, loc_rib, gone, Some(&walk))
         {
@@ -412,7 +494,9 @@ impl<A: IpAddress> FamilyQueue<A> {
     /// What End-of-RIB, if it is owed, waits for (rule 1): announcements unsent
     /// since its time or earlier.
     pub(super) fn end_of_rib_needs(&self) -> impl Iterator<Item = Nlri<A>> + '_ {
-        let owed = matches!(self.end_of_rib, EndOfRib::Due { .. }) && !self.awaiting_replay;
+        let owed = matches!(self.end_of_rib, EndOfRib::Due { .. })
+            && !self.awaiting_replay
+            && !fault(Fault::NeededHeldByEndOfRib);
         let everything = Nlri::new(A::from_u128(0), 0).expect("a valid length");
         owed.then(|| self.unsent.blocking(everything, self.end_of_rib_at))
             .into_iter()
@@ -433,11 +517,12 @@ impl<A: IpAddress> FamilyQueue<A> {
 
     /// Whether rule 1 holds End-of-RIB back.
     pub(super) fn end_of_rib_waits(&self) -> bool {
-        self.initial_pass()
-            || self
-                .unsent
-                .oldest()
-                .is_some_and(|since| since <= self.end_of_rib_at)
+        !fault(Fault::EndOfRibDoesNotWait)
+            && (self.initial_pass()
+                || self
+                    .unsent
+                    .oldest()
+                    .is_some_and(|since| since <= self.end_of_rib_at))
     }
 
     /// Whether `nlri`, in canonical form, is pending.
@@ -446,6 +531,9 @@ impl<A: IpAddress> FamilyQueue<A> {
     }
 
     fn set_withdrawn(&mut self, nlri: &Nlri<A>, time: u64) {
+        if fault(Fault::WithdrawalTimedFirst) && self.withdrawn(nlri) > 0 {
+            return;
+        }
         self.walked.set_withdrawn(nlri, time);
         self.changes.set_withdrawn(nlri, time);
     }
@@ -484,7 +572,10 @@ impl<A: IpAddress> FamilyQueue<A> {
             let Some(nlri) = self.waiting.at(at) else {
                 break;
             };
-            if self.withdrawn(&nlri) < self.policy_at && self.renew(adj, table, nlri) {
+            if self.withdrawn(&nlri) < self.policy_at
+                && !fault(Fault::OldWithdrawalNotRenewed)
+                && self.renew(adj, table, nlri)
+            {
                 if budget.pace(1) {
                     break;
                 }
@@ -575,7 +666,9 @@ impl<A: IpAddress> FamilyQueue<A> {
         let Some(&(mut look)) = self.waiting.entries.get(&nlri) else {
             return true;
         };
-        if (look.time, look.passes) != (time, self.passes_seen) {
+        if (look.time, look.passes) != (time, self.passes_seen)
+            || fault(Fault::WithdrawalLooksAgain)
+        {
             (look.time, look.passes) = (time, self.passes_seen);
             (look.after, look.done) = (None, false);
         }
@@ -641,7 +734,9 @@ impl<A: IpAddress> FamilyQueue<A> {
         hold_work(HoldUnit::Visited, 1);
         budget.spend(1);
         if (table.evaluate)(nlri, adj) != DecisionKind::Announce {
-            self.lose(adj, table.loc_rib, (nlri, come));
+            if !fault(Fault::RejectedVisitNoLoss) {
+                self.lose(adj, table.loc_rib, (nlri, come));
+            }
             return 0;
         }
         self.mark_walked(nlri, false);
@@ -653,7 +748,7 @@ impl<A: IpAddress> FamilyQueue<A> {
 /// Whether a pass has yet to visit a route that overlaps `gone` and that the
 /// peer does not hold: `walk`, or the pass to follow, which visits everything.
 /// `true` also if that takes more than [`LOSS_LOOKS`] looks to find out.
-fn takes_over<A: IpAddress>(
+pub(super) fn takes_over<A: IpAddress>(
     adj: &AdjRibOut<A>,
     loc_rib: &LocRib<A>,
     gone: Nlri<A>,

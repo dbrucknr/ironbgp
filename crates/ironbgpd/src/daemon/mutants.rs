@@ -181,6 +181,53 @@ pub(crate) enum Mutant {
     /// later changes already pending: it waits behind a batch's backlog, as
     /// before ADR-082.
     SingleChangesNotAhead,
+    /// Turns of the waiting withdrawals and of the later changes share one
+    /// rotation of which family goes first, and so may lock in step.
+    WaitingSharesRotation,
+
+    // daemon/overlap.rs
+    /// A change ahead of a walk is timed by the change, not by the walk.
+    ChangeAheadTimedNow,
+    /// End-of-RIB goes once what the initial walk marked is sent, as before ADR-101,
+    /// whatever took over from a route of it that was withdrawn unsent.
+    EndOfRibDoesNotWait,
+    /// `CompleteReplay` does not move End-of-RIB's time: it stays that of the
+    /// initial walk.
+    EndOfRibTimeNotMoved,
+    /// A loss takes effect at once, not at the end of its step: a replacement
+    /// announced later in the same step does not inherit.
+    InheritedMidStep,
+    /// Nothing takes over the time of a route withdrawn unsent: no rule 2.
+    LossNotInherited,
+    /// What End-of-RIB waits for is held back until End-of-RIB has gone, like the
+    /// other changes made after the initial walk.
+    NeededHeldByEndOfRib,
+    /// A decision that changes nothing is dropped, though it took a pending
+    /// announcement back, or a route that a walk was to send.
+    NoChangeIgnored,
+    /// A withdrawal from before the last change of export policy goes without
+    /// being evaluated again.
+    OldWithdrawalNotRenewed,
+    /// A route withdrawn unsent hands on its own time only, not the older one it
+    /// had for a part.
+    PartNotHandedOn,
+    /// A visit that finds a route the peer is not to have is not taken for a loss.
+    RejectedVisitNoLoss,
+    /// A withdrawal goes whatever overlaps it: no rule 1.
+    RemovalsDoNotWait,
+    /// A route that comes back while its withdrawal waits leaves the lane of the
+    /// withdrawals, and is not offered with the other pending prefixes again.
+    RestoredStaysAside,
+    /// A walk keeps its own time when a route that it has yet to replace is lost.
+    WalkDoesNotInherit,
+    /// A withdrawal does not ask what a walk has yet to visit.
+    WalkNotConsulted,
+    /// A waiting withdrawal looks at the routes a walk has yet to reach again on
+    /// every turn, not once.
+    WithdrawalLooksAgain,
+    /// A withdrawal keeps the time of its first mark, though the route came back
+    /// and was withdrawn again.
+    WithdrawalTimedFirst,
 
     // daemon/peer.rs
     /// The command processor drops `AddPeer` and `RemovePeer` without

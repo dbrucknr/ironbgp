@@ -230,7 +230,7 @@ use std::time::{Duration, Instant};
 use ironbgp_rib::UnsentIndex;
 use ironbgp_types::{IpAddress, Nlri};
 
-use super::overlap::Waiting;
+use super::overlap::{Fault, Waiting, fault};
 
 /// T: the longest a pump, walk steps included, keeps the state lock. See the
 /// module documentation.
@@ -1109,8 +1109,8 @@ pub(crate) struct FamilyQueue<A: IpAddress> {
     pub(crate) unsent: UnsentIndex<A>,
     /// The withdrawals that wait for overlapping announcements, taking turns.
     pub(crate) waiting: Waiting<A>,
-    /// Changes whenever a pass begins or takes an earlier time: what there is to visit for a
-    /// withdrawal that waits is then to be looked at afresh.
+    /// Changes whenever a pass begins or takes an earlier time: what there is
+    /// to visit for a withdrawal that waits is then to be looked at afresh.
     pub(crate) passes_seen: u64,
     /// Prefixes changed, and so marked as changes, while the initial walk had
     /// yet to reach them. When it does, it does not send them again: one
@@ -1416,7 +1416,7 @@ impl<A: IpAddress> FamilyQueue<A> {
                 changes: self.changes.next_seq(),
             });
             let now = self.tick();
-            if !barrier_ignored() {
+            if !barrier_ignored() && !fault(Fault::EndOfRibTimeNotMoved) {
                 self.end_of_rib_at = now;
             }
         }
@@ -1453,7 +1453,7 @@ impl<A: IpAddress> FamilyQueue<A> {
     /// All of `walked` too while a pass is part of the initial update
     /// ([`initial_pass`](Self::initial_pass)).
     fn end_of_rib_horizon(&self, after: u64) -> Option<u64> {
-        if self.initial_pass() {
+        if self.initial_pass() && !fault(Fault::NeededHeldByEndOfRib) {
             return None;
         }
         match self.replay_barrier {
@@ -1484,8 +1484,9 @@ impl<A: IpAddress> FamilyQueue<A> {
     }
 
     /// The set that the prefixes of `work` are read from, oldest first, and the
-    /// `seq` before which they may be sent now (see [`can_send`](Self::can_send)); and the index, which its reader asks about
-    /// each withdrawal meanwhile.
+    /// `seq` before which they may be sent now (see
+    /// [`can_send`](Self::can_send)); and the index, which its reader asks
+    /// about each withdrawal meanwhile.
     pub(crate) fn source(
         &mut self,
         work: Work,
@@ -1579,6 +1580,9 @@ impl<A: IpAddress> FamilyQueue<A> {
 /// sent for each UPDATE of later changes. See [`PeerQueue::walk_run`].
 pub(crate) const WALK_RUN: usize = 3;
 
+/// See [`PeerQueue::take_spare`].
+pub(crate) type Spare = (Option<UnsentIndex<Ipv4Addr>>, Option<UnsentIndex<Ipv6Addr>>);
+
 /// What one Established session still owes its peer. See the module
 /// documentation.
 #[derive(Debug)]
@@ -1631,7 +1635,18 @@ impl PeerQueue {
 
     /// Whether a turn of `work` serves IPv6 first.
     pub(crate) fn v6_first(&self, work: Work) -> bool {
-        self.v6_first[work as usize]
+        self.v6_first[Self::rotation(work)]
+    }
+
+    /// Which of `v6_first` is `work`'s.
+    fn rotation(work: Work) -> usize {
+        #[cfg(test)]
+        if work == Work::Waiting
+            && super::mutants::active(super::mutants::Mutant::WaitingSharesRotation)
+        {
+            return Work::Later as usize;
+        }
+        work as usize
     }
 
     /// A turn of `work` ended; `last_v6` is the family it sent an UPDATE of
@@ -1643,7 +1658,7 @@ impl PeerQueue {
     /// take every later slot.
     pub(crate) fn next_first(&mut self, work: Work, last_v6: Option<bool>) {
         if let Some(last_v6) = last_v6 {
-            self.v6_first[work as usize] = !last_v6;
+            self.v6_first[Self::rotation(work)] = !last_v6;
         }
     }
 
@@ -1651,11 +1666,21 @@ impl PeerQueue {
         !self.closed && (self.v4.has_work() || self.v6.has_work())
     }
 
-    /// The session is over: drop what it was owed, walks included.
-    pub(crate) fn close(&mut self) {
+    /// The session is over: nothing is owed any more, walks included. Returns
+    /// what was, for the caller to drop off the lock: it can hold an entry for
+    /// every prefix of the table.
+    #[must_use]
+    pub(crate) fn close(&mut self) -> (FamilyQueue<Ipv4Addr>, FamilyQueue<Ipv6Addr>) {
         self.closed = true;
-        self.v4 = FamilyQueue::default();
-        self.v6 = FamilyQueue::default();
+        (std::mem::take(&mut self.v4), std::mem::take(&mut self.v6))
+    }
+
+    /// What the indexes of unsent announcements keep from a large load that has
+    /// been sent, if they do, for the caller to drop off the lock.
+    #[must_use]
+    pub(crate) fn take_spare(&mut self) -> Option<Spare> {
+        let spare = (self.v4.unsent.take_spare(), self.v6.unsent.take_spare());
+        (spare.0.is_some() || spare.1.is_some()).then_some(spare)
     }
 }
 
