@@ -21,10 +21,14 @@
 //! and no others. Taking a time over a whole subtree is written at its top
 //! (`cap`) and passed down when a later change goes that way. Every change
 //! costs at most one visit per bit of prefix length; a query, that for each
-//! prefix it yields. Nodes are kept in chunks, so growing never moves them
-//! (ADR-071).
-
-use std::collections::HashMap;
+//! prefix it yields.
+//!
+//! **Memory.** Nodes, parts and the list of free places all live in chunks of
+//! one size, so no operation moves or frees what is already there, however
+//! much that is (ADR-071); the largest allocation is a chunk, or the list of
+//! chunks, 24 bytes for 1,024 nodes. A place given up is used again, but the
+//! chunks stay: once the index is empty, [`take_spare`](UnsentIndex::take_spare)
+//! hands them over, to be dropped where that may take its time.
 
 use ipnetx::interfaces::IpAddress;
 use ironbgp_types::Nlri;
@@ -62,8 +66,10 @@ pub struct Part<A: IpAddress> {
 #[derive(Debug, Clone, Copy)]
 struct Node<A: IpAddress> {
     prefix: Nlri<A>,
-    /// Whether `parts` has an entry for `prefix`.
-    has_part: bool,
+    /// The place of the route's [`Part`], which has a place of its own with
+    /// only `prefix` and `since` in use; [`NIL`] if it has none.
+    part: u32,
+    /// In a place that is free, the first is the next free one.
     kids: [u32; 2],
     /// Since when `prefix` has been waiting; [`NEVER`] if it is not in the
     /// index and the node only joins its two branches.
@@ -80,8 +86,8 @@ struct Node<A: IpAddress> {
 pub struct UnsentIndex<A: IpAddress> {
     root: u32,
     chunks: Vec<Vec<Node<A>>>,
-    free: Vec<u32>,
-    parts: HashMap<Nlri<A>, Part<A>, ahash::RandomState>,
+    /// The first free place.
+    free: u32,
     len: usize,
     /// The nodes from the root to where a change is made; kept for its
     /// allocation.
@@ -96,8 +102,7 @@ impl<A: IpAddress> Default for UnsentIndex<A> {
         Self {
             root: NIL,
             chunks: Vec::new(),
-            free: Vec::new(),
-            parts: HashMap::default(),
+            free: NIL,
             len: 0,
             path: Vec::new(),
             #[cfg(test)]
@@ -216,23 +221,20 @@ impl<A: IpAddress> UnsentIndex<A> {
         }
         self.pass_down(at);
         self.path.push(at);
-        let part = self.node(at).has_part.then(|| self.parts.remove(&prefix));
-        let node = self.node_mut(at);
-        node.since = NEVER;
-        node.has_part = false;
+        let part = self.part(at);
+        self.drop_part(at);
+        self.node_mut(at).since = NEVER;
         self.len -= 1;
         self.refresh_path();
-        if self.is_empty() {
-            // Nothing to keep the room for: a pending load can be large.
-            self.chunks.truncate(1);
-            self.chunks.iter_mut().for_each(Vec::clear);
-            self.free = Vec::new();
-            self.parts = HashMap::default();
-        }
-        Some(Waiting {
-            since,
-            part: part.flatten(),
-        })
+        Some(Waiting { since, part })
+    }
+
+    /// What an index that is now empty keeps from a large load, if it keeps
+    /// more than a chunk: to be dropped outside any lock, as that takes time
+    /// in proportion to the load. `None` while anything is waiting.
+    #[must_use]
+    pub fn take_spare(&mut self) -> Option<Self> {
+        (self.is_empty() && self.chunks.len() > 1).then(|| std::mem::take(self))
     }
 
     /// A route for `gone` that had been waiting since `since` was withdrawn:
@@ -257,7 +259,6 @@ impl<A: IpAddress> UnsentIndex<A> {
             at = self.step_down(at, gone);
         }
         if let Some(at) = nearest.filter(|&at| since < self.node(at).since) {
-            let outer = self.node(at).prefix;
             let part = match self.part(at) {
                 None => Part {
                     prefix: gone,
@@ -268,8 +269,14 @@ impl<A: IpAddress> UnsentIndex<A> {
                     since: old.since.min(since),
                 },
             };
-            self.parts.insert(outer, part);
-            self.node_mut(at).has_part = true;
+            let slot = self.node(at).part;
+            if slot == NIL {
+                let slot = self.alloc(part.prefix, part.since, [NIL; 2]);
+                self.node_mut(at).part = slot;
+            } else {
+                let slot = self.node_mut(slot);
+                (slot.prefix, slot.since) = (part.prefix, part.since);
+            }
         }
         self.refresh_path();
     }
@@ -325,23 +332,39 @@ impl<A: IpAddress> UnsentIndex<A> {
     }
 
     fn part(&self, at: u32) -> Option<Part<A>> {
-        let node = self.node(at);
-        if active(Mutant::UnsentPartForgotten) {
+        let slot = self.node(at).part;
+        if slot == NIL || active(Mutant::UnsentPartForgotten) {
             return None;
         }
-        node.has_part.then(|| self.parts[&node.prefix])
+        let Node { prefix, since, .. } = *self.node(slot);
+        Some(Part { prefix, since })
+    }
+
+    fn drop_part(&mut self, at: u32) {
+        let slot = std::mem::replace(&mut self.node_mut(at).part, NIL);
+        if slot != NIL {
+            self.give_up(slot);
+        }
+    }
+
+    /// `at`'s place is free.
+    fn give_up(&mut self, at: u32) {
+        self.node_mut(at).kids[0] = self.free;
+        self.free = at;
     }
 
     fn alloc(&mut self, prefix: Nlri<A>, since: u64, kids: [u32; 2]) -> u32 {
         let node = Node {
             prefix,
-            has_part: false,
+            part: NIL,
             kids,
             since,
             low: since,
             cap: NEVER,
         };
-        if let Some(at) = self.free.pop() {
+        if self.free != NIL {
+            let at = self.free;
+            self.free = self.node(at).kids[0];
             *self.node_mut(at) = node;
             return at;
         }
@@ -383,11 +406,10 @@ impl<A: IpAddress> UnsentIndex<A> {
     fn take(&mut self, at: u32, since: u64) {
         let node = self.node_mut(at);
         node.since = node.since.min(since);
-        let (prefix, since, has_part) = (node.prefix, node.since, node.has_part);
+        let (since, part) = (node.since, node.part);
         // A part that has not waited longer than the whole says nothing.
-        if has_part && self.parts[&prefix].since >= since {
-            self.parts.remove(&prefix);
-            self.node_mut(at).has_part = false;
+        if part != NIL && self.node(part).since >= since {
+            self.drop_part(at);
         }
     }
 
@@ -427,7 +449,7 @@ impl<A: IpAddress> UnsentIndex<A> {
             let kids = || node.kids.into_iter().filter(|&kid| kid != NIL);
             if node.since == NEVER && kids().count() < 2 {
                 self.hang(node.prefix, kids().next().unwrap_or(NIL));
-                self.free.push(at);
+                self.give_up(at);
                 continue;
             }
             let own = self.part(at).map_or(node.since, |part| part.since);

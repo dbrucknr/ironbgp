@@ -135,9 +135,10 @@ fn the_route_around_a_withdrawn_one_takes_its_time_for_that_part_only() {
     assert_eq!(index.get(n("198.51.0.0/16")).unwrap().part, None);
 }
 
-/// A pending load of any size leaves no more than a chunk behind.
+/// A pending load of any size leaves nothing behind once its storage is
+/// taken, which a small one need not be.
 #[test]
-fn an_empty_index_gives_its_memory_back() {
+fn an_empty_index_hands_over_the_memory_of_a_large_load() {
     let mut index = UnsentIndex::new();
     let all: Vec<_> = (0..100_000_u32)
         .map(|i| Nlri::new(Ipv4Addr::from(0x0a00_0000 + i), 32).unwrap())
@@ -145,13 +146,19 @@ fn an_empty_index_gives_its_memory_back() {
     for &prefix in &all {
         index.insert(prefix, 1);
     }
-    assert!(index.chunks.len() * CHUNK <= 2 * all.len() + CHUNK);
+    let full = index.chunks.len();
+    assert!(full * CHUNK <= 2 * all.len() + CHUNK);
     for &prefix in &all {
+        assert!(index.take_spare().is_none(), "in use");
         index.remove(prefix);
     }
-    assert!(index.is_empty());
-    assert_eq!(index.oldest(), None);
-    assert!(index.chunks.len() <= 1 && index.free.capacity() == 0);
+    assert_eq!((index.len(), index.oldest()), (0, None));
+    let spare = index.take_spare().expect("the load's storage");
+    assert_eq!((spare.chunks.len(), index.chunks.len()), (full, 0));
+
+    index.insert(all[0], 1);
+    index.remove(all[0]);
+    assert!(index.take_spare().is_none(), "a chunk is kept");
 }
 
 /// Nodes removed are used again: a small set that changes for ever does not
@@ -170,10 +177,10 @@ fn a_set_that_keeps_changing_does_not_grow_the_index() {
 }
 
 /// A node joins two routes or holds one, so the index of `n` routes is under
-/// `2n` nodes; this is their size.
+/// `2n` nodes, and one more for each route with a part; this is their size.
 #[test]
 fn a_node_is_small() {
-    assert_eq!(std::mem::size_of::<Node<Ipv4Addr>>(), 40);
+    assert_eq!(std::mem::size_of::<Node<Ipv4Addr>>(), 48);
     assert!(std::mem::size_of::<Node<Ipv6Addr>>() <= 56);
 }
 
