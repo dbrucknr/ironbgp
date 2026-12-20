@@ -440,8 +440,10 @@ async fn withdraw_nonexistent_is_noop() {
 /// Unblocking a batch takes exactly the named prefixes away, here and at the
 /// peer, in both families. At the peer the block would otherwise go on.
 ///
-/// RFC 4271 §9.1.3: a route removed from the Loc-RIB is withdrawn from a peer
-/// it was advertised to; §4.3 and RFC 4760 §4: the withdrawal names the prefix.
+/// RFC 4271 §9.2: "all newly unfeasible routes for which there is no
+/// replacement route SHALL be advertised to its peers by means of an UPDATE
+/// message"; §4.3 and RFC 4760 §4: the withdrawal names the prefix. The routes
+/// still originated stay feasible, so nothing withdraws them.
 #[tokio::test]
 async fn batch_withdraw_removes_specified_prefixes() {
     const UNBLOCKED: [&str; 4] = [

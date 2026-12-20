@@ -8,5 +8,5 @@ Two end-to-end tests now check what the peer receives, not only what ironbgpd ho
   one (RFC 1997: "All routes with this attribute belong to the communities listed in the
   attribute").
 - `batch_withdraw_removes_specified_prefixes` unblocks a batch of IPv4 and IPv6 host routes and
-  checks that GoBGP loses exactly those, and keeps the others (RFC 4271 §9.1.3, RFC 4760 §4). Routes
+  checks that GoBGP loses exactly those, and keeps the others (RFC 4271 §9.2, RFC 4760 §4). Routes
   originated afterwards arrive first, so a missing or extra withdrawal is not merely late.
