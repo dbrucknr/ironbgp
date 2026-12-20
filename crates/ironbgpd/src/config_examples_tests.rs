@@ -430,7 +430,6 @@ fn graceful_restart_warnings(text: &str) -> Vec<String> {
 fn the_recommended_graceful_restart_configurations_give_no_warning() {
     for path in [
         "docs/src/deploy/graceful-restart.md",
-        "docs/src/deploy/pilot.md",
         "docs/src/operator-guide.md",
     ] {
         let text = std::fs::read_to_string(repository().join(path)).unwrap();

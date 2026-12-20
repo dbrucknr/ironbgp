@@ -14,8 +14,8 @@ Every field, its default and its rules are in
 [crates/ironbgpd/README.md, Configuration](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#configuration).
 This page is the short list of what to decide for a deployment; the
 [Operator's guide](../operator-guide.md#3-configure) walks through a complete,
-annotated configuration for the origination profile. The pilot's
-own walk through each setting, with the question to ask for each, is
+annotated configuration for the origination profile. What a
+pilot sets differently, and why:
 [Pilot, Configure for the pilot](pilot.md#configure-for-the-pilot).
 
 ## Minimal
