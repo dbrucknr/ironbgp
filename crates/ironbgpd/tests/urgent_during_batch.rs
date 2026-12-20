@@ -31,9 +31,12 @@
 //! fast as it can; otherwise at most this many bytes a second, a slower
 //! router), `IRONBGP_281_RCVBUF` (0: autotuned; otherwise the peer's socket
 //! receive buffer in bytes), `IRONBGP_281_OUT` (a TSV of every change),
-//! `IRONBGP_281_STORE` (0; 1: `forwarding_state_after_crash` on, so every
+//! `IRONBGP_281_MIXED` (0; 1: every fourth batch route is a block of /30 to /24
+//! around its neighbours, so that most overlap), `IRONBGP_281_RANDOM` (0; 1: the
+//! batches are in no order), `IRONBGP_281_STORE` (0; 1: `forwarding_state_after_crash` on, so every
 //! change also goes to the originated-route store, and the store's metrics
-//! are printed at the end).
+//! are printed at the end). The daemon's peak memory after each load is
+//! printed too; with a slow peer, most of the load is then pending.
 
 mod common;
 
@@ -106,11 +109,44 @@ fn slash32(a: u32) -> String {
 }
 
 fn entry(a: u32) -> Entry {
+    entry_for(slash32(a))
+}
+
+fn entry_for(prefix: String) -> Entry {
     Entry {
-        prefix: slash32(a),
+        prefix,
         next_hop: NEXT_HOP.to_owned(),
         communities: vec![COMMUNITY],
     }
+}
+
+/// The batch routes, in the order they are sent. Each is a different prefix: a
+/// shorter one starts at its own index.
+fn batch_prefixes(routes: u32, mixed: bool, random: bool) -> Vec<String> {
+    // A step without a common factor with `routes` visits each index once.
+    let gcd = |mut a: u64, mut b: u64| {
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a
+    };
+    let n = u64::from(routes);
+    let step = if random {
+        (n * 618 / 1000..).find(|&s| s > 0 && gcd(s, n) == 1).unwrap()
+    } else {
+        1
+    };
+    (0..n)
+        .map(|k| {
+            let i = u32::try_from(k * step % n).unwrap();
+            let shorter = if mixed && i.is_multiple_of(4) {
+                i.trailing_zeros().min(8)
+            } else {
+                0
+            };
+            format!("{}/{}", Ipv4Addr::from(BATCH_BASE + i), 32 - shorter)
+        })
+        .collect()
 }
 
 // ── gRPC, as bytes ──────────────────────────────────────────────────────────
@@ -209,8 +245,7 @@ struct Wire {
 }
 
 /// IPv4 prefixes in an NLRI field (RFC 4271 §4.3: length in bits, then the
-/// fewest octets that hold it). Only /32s are expected; anything else is
-/// passed to `f` with its length so that it is noticed.
+/// fewest octets that hold it), each passed to `f` with its length.
 fn prefixes(mut field: &[u8], mut f: impl FnMut(u32, u8)) {
     while let Some((&bits, rest)) = field.split_first() {
         let octets = usize::from(bits).div_ceil(8);
@@ -230,8 +265,8 @@ impl Wire {
         let nlri = &body[attrs_at + 2 + attrs_len..];
         let mut touched = false;
         let mut note = |a: u32, bits: u8, announce: bool| {
-            assert_eq!(bits, 32, "only /32s are originated");
             if (SINGLE_BASE..SINGLE_BASE + SINGLE_SPAN).contains(&a) {
+                assert_eq!(bits, 32, "every single change is a /32");
                 let mut singles = self.singles.lock().unwrap();
                 let seen = singles.entry(a).or_default();
                 let slot = if announce { &mut seen.0 } else { &mut seen.1 };
@@ -577,28 +612,30 @@ async fn urgent_changes_during_a_large_origination_load() {
     let batch = u32::try_from(env_or("IRONBGP_281_BATCH", 100_000)).unwrap();
     let steady = env_or("IRONBGP_281_STEADY", 100);
 
-    let originate: Vec<Vec<u8>> = (0..routes)
-        .step_by(batch as usize)
-        .map(|from| {
+    let prefixes = batch_prefixes(
+        routes,
+        env_or("IRONBGP_281_MIXED", 0) == 1,
+        env_or("IRONBGP_281_RANDOM", 0) == 1,
+    );
+    let originate: Vec<Vec<u8>> = prefixes
+        .chunks(batch as usize)
+        .map(|some| {
             Batch {
-                routes: (from..routes.min(from + batch))
-                    .map(|i| entry(BATCH_BASE + i))
-                    .collect(),
+                routes: some.iter().cloned().map(entry_for).collect(),
             }
             .encode_to_vec()
         })
         .collect();
-    let withdraw: Vec<Vec<u8>> = (0..routes)
-        .step_by(batch as usize)
-        .map(|from| {
+    let withdraw: Vec<Vec<u8>> = prefixes
+        .chunks(batch as usize)
+        .map(|some| {
             Prefixes {
-                prefixes: (from..routes.min(from + batch))
-                    .map(|i| slash32(BATCH_BASE + i))
-                    .collect(),
+                prefixes: some.to_vec(),
             }
             .encode_to_vec()
         })
         .collect();
+    drop(prefixes);
     let largest = originate.iter().map(Vec::len).max().unwrap();
     assert!(largest <= 4 * 1024 * 1024, "a batch of {largest} bytes");
 
@@ -703,6 +740,13 @@ async fn urgent_changes_during_a_large_origination_load() {
             ms(longest),
             t_wire.as_secs_f64()
         );
+        let status = std::fs::read_to_string(format!("/proc/{}/status", daemon.child.id()));
+        if let Some(peak) = status.ok().and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("VmHWM:").map(|v| v.trim().to_owned()))
+        }) {
+            eprintln!("{name}: the daemon's peak memory so far: {peak}");
+        }
         let after = if name == "originate" {
             "steady-full"
         } else {
