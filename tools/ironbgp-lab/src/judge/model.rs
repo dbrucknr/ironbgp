@@ -92,6 +92,21 @@ impl Net {
         }
     }
 
+    /// The first and last address of the prefix, as integers (IPv4 in the
+    /// low 32 bits).
+    #[must_use]
+    pub fn range(&self) -> (u128, u128) {
+        let width = if self.addr.is_ipv4() { 32 } else { 128 };
+        let host = width - u32::from(self.len);
+        let low = Self::bits(self.masked());
+        let span = if host >= 128 {
+            u128::MAX
+        } else {
+            (1u128 << host) - 1
+        };
+        (low, low | span)
+    }
+
     /// The address with its host bits clear.
     #[must_use]
     pub fn masked(&self) -> IpAddr {
@@ -315,6 +330,16 @@ pub enum What {
     Link {
         up: bool,
     },
+    /// The answer to the RPC that carried the entries `seqs` (inclusive
+    /// ranges), recorded once it came, with the host time then: `ok` when
+    /// the call succeeded, not when it failed or the driver cancelled it. A
+    /// request answered `ok` was in the daemon's table by `t`, so this is
+    /// what "acknowledged" means to `judge.wire.coverage` (`coverage.rs`).
+    /// Ledgers written before it have none; see `coverage::answers`.
+    Answered {
+        seqs: Vec<[u64; 2]>,
+        ok: bool,
+    },
 }
 
 /// What the router must hold for a prefix.
@@ -410,7 +435,7 @@ impl Expected {
                         out.outages.push((c, e.t));
                     }
                 }
-                What::Note { .. } => {}
+                What::Note { .. } | What::Answered { .. } => {}
             }
         }
         if let Some(c) = cut {
