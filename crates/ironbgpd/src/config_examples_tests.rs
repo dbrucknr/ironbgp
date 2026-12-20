@@ -386,8 +386,6 @@ fn every_example_configuration_in_the_repository_loads() {
 
     for path in [
         "README.md",
-        "PILOT_RUNBOOK.md",
-        "ROUTE_ORIGINATION_PROFILE.md",
         "ARCHITECTURE.md",
         "crates/ironbgpd/README.md",
         "crates/ironbgpd/tests/fib_table_next_hop/README.md",
@@ -395,6 +393,7 @@ fn every_example_configuration_in_the_repository_loads() {
         "docs/src/operator-guide.md",
         "docs/src/deploy/configuration.md",
         "docs/src/deploy/graceful-restart.md",
+        "docs/src/deploy/pilot.md",
     ] {
         let blocks = toml_blocks(
             &read(path),

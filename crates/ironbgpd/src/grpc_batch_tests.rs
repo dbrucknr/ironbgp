@@ -1854,7 +1854,7 @@ async fn with_a_store_a_batch_stopped_by_a_shutdown_leaves_the_store_the_rib() {
 /// next changes to those prefixes are written in order after them, and the
 /// store is the RIB again.
 ///
-/// The cut is made at an observed point (TESTING_LESSONS entry 7): the batch
+/// The cut is made at an observed point (TESTING.md lesson 7): the batch
 /// says, through `Holds::written`, that it has written its entries (all
 /// four, one write: ADR-088) and is about to wait for their flush and the
 /// state lock, which the test holds. Its write has returned by then, so no
@@ -2581,8 +2581,8 @@ async fn a_load_of_2_9m_routes_flushes_far_fewer_times_than_it_holds_the_lock() 
 /// and flushed before it is applied, as #536 did, there is a flush a hold,
 /// and both bounds fail. 300,000 routes (three batches of 84 holds and 7
 /// writes) are enough: the bounds are ratios. A current-thread runtime, so that the mutant,
-/// which is thread-local, is seen where the batch runs (TESTING_LESSONS.md
-/// entry 22).
+/// which is thread-local, is seen where the batch runs (TESTING.md
+/// lesson 22).
 #[tokio::test(flavor = "current_thread")]
 async fn the_flush_count_check_fails_with_a_flush_per_hold() {
     let _mutant =

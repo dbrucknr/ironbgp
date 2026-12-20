@@ -97,7 +97,7 @@ impl<S: Subscriber> Layer<S> for ToChannel {
 
 /// Every thread's fallback subscriber: it logs nothing, and keeps a thread
 /// without a capture from having a callsite cached as never wanted
-/// (`TESTING_LESSONS.md` lesson 20; the same as ironbgpd's `log_capture`).
+/// (`TESTING.md` lesson 20; the same as ironbgpd's `log_capture`).
 struct InterestGuard;
 
 impl Subscriber for InterestGuard {

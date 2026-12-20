@@ -72,7 +72,7 @@ impl Captured {
 /// reached it first (`Rebuilder::JustOne`). Another test, with no subscriber,
 /// reaching a span or event first would cache it as never wanted. With this
 /// as every thread's fallback, no thread can answer "never".
-/// `TESTING_LESSONS.md` lesson 20.
+/// `TESTING.md` lesson 20.
 struct InterestGuard;
 
 impl Subscriber for InterestGuard {

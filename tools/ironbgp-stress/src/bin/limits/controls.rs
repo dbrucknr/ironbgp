@@ -1,7 +1,7 @@
 //! The negative controls: each fault a check exists to catch, made on purpose
 //! in a small run, with the checks that must fail named beforehand. A control
 //! passes if those fail and no other does. A check nobody has seen fail is not
-//! known to work (entry 2 of `TESTING_LESSONS.md`).
+//! known to work (`TESTING.md` lesson 2).
 
 use std::{process::ExitCode, sync::atomic::Ordering, time::Duration};
 

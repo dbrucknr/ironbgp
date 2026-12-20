@@ -572,7 +572,7 @@ fn failed(exit: Result<Exit, tokio::task::JoinError>, health: &Health) -> (Fatal
 /// How long a test waits on the daemon before calling it hung. Not a latency
 /// bound: each wait it limits ends on an observation (a health report, or
 /// the run ending), and the limit only keeps a hung daemon from hanging the
-/// test run (TESTING_LESSONS.md entries 7 and 13). Startup takes about
+/// test run (TESTING.md lessons 7 and 13). Startup takes about
 /// 100 ms in a debug build, and about as long with 32 copies sharing two
 /// cores; a fixed 10 s limit was still seen to expire under load, so this
 /// one is far past anything a working daemon needs.

@@ -37,7 +37,7 @@ fn prefix(n: u32) -> Nlri<Ipv4Addr> {
 }
 
 /// Peer `i`'s route to prefix `n`. Its receipt time is pinned: two runs
-/// compared across a second would otherwise differ in it (`TESTING_LESSONS.md` entry 3).
+/// compared across a second would otherwise differ in it (`TESTING.md` lesson 3).
 fn route(i: u8, n: u32, local_pref: u32) -> Route<Ipv4Addr> {
     let mut route = RouteBuilder::new(
         prefix(n),

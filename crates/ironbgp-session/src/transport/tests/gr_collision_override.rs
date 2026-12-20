@@ -189,7 +189,7 @@ async fn a_new_connection_from_a_peer_without_a_listed_family_is_closed() {
 }
 
 /// The mutant is thread-local: the session task runs on this thread
-/// (current-thread runtime, `TESTING_LESSONS.md` entry 22).
+/// (current-thread runtime, `TESTING.md` lesson 22).
 #[tokio::test(flavor = "current_thread")]
 async fn negative_control_collision_override_on_any_graceful_restart() {
     let _mutant =

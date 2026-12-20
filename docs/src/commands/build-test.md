@@ -3,7 +3,7 @@
 Tool setup (Rust, the 1.88 toolchain, `protoc`, `just`, `cargo-nextest`,
 Docker, `jq`) is listed in
 [CONTRIBUTING.md, Prerequisites](https://github.com/dbrucknr/ironbgp/blob/main/CONTRIBUTING.md#prerequisites).
-The testing philosophy, the seven test layers, and which kind of test to write
+Which kind of test to write, and the lessons from past ones,
 are in [TESTING.md](https://github.com/dbrucknr/ironbgp/blob/main/TESTING.md).
 
 ## Build

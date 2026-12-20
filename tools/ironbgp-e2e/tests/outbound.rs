@@ -26,6 +26,7 @@ use ironbgp_e2e::{TwoPeerHarness, wait_for_gobgp_rib_entry, wait_for_gobgp_rib_w
 
 /// A route announced at the source must propagate through ironbgpd and
 /// appear in the sink's global RIB.
+/// RFC 4271 §9.2 — newly installed routes "SHALL be advertised to its peers by means of an UPDATE message".
 #[tokio::test]
 async fn announced_route_propagates_to_sink() {
     let h = TwoPeerHarness::new().await;
@@ -38,6 +39,7 @@ async fn announced_route_propagates_to_sink() {
 }
 
 /// Multiple prefixes announced at the source must all appear in the sink's RIB.
+/// RFC 4271 §9.2 — "All newly installed routes" are advertised.
 #[tokio::test]
 async fn multiple_routes_all_propagate_to_sink() {
     let h = TwoPeerHarness::new().await;
@@ -56,6 +58,7 @@ async fn multiple_routes_all_propagate_to_sink() {
 
 /// When the source withdraws a prefix, ironbgpd must propagate the
 /// withdrawal and the route must disappear from the sink's RIB.
+/// RFC 4271 §9.2 — newly unfeasible routes with no replacement "SHALL be advertised" as withdrawn.
 #[tokio::test]
 async fn withdrawn_route_removed_from_sink() {
     let h = TwoPeerHarness::new().await;
@@ -75,6 +78,7 @@ async fn withdrawn_route_removed_from_sink() {
 /// A route announced by the source is also visible in ironbgpd's own
 /// Loc-RIB via the management API.  This is an invariant — if ironbgpd
 /// can't see the route itself it certainly can't advertise it.
+/// RFC 4271 §9.1.2 — the only route to a destination is installed in the Loc-RIB.
 #[tokio::test]
 async fn source_route_visible_in_ironbgpd_rib() {
     let mut h = TwoPeerHarness::new().await;
@@ -91,7 +95,7 @@ async fn source_route_visible_in_ironbgpd_rib() {
 use ironbgp_client::types::OriginateRouteParams;
 use ironbgp_e2e::{Harness, wait_for_gobgp_rib_entry_v6};
 
-/// RFC 4760 — ironbgpd originates an IPv6 prefix and advertises it to a
+/// RFC 4760 §3 — ironbgpd originates an IPv6 prefix and advertises it to a
 /// GoBGP eBGP peer via MP_REACH_NLRI.  GoBGP must install it in its IPv6 RIB.
 ///
 /// ironbgpd rewrites the NEXT_HOP to `local_ipv6` (2001:db8::2) before

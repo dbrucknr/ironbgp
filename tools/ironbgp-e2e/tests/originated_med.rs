@@ -10,8 +10,7 @@
 use std::{process::Command, time::Duration};
 
 use ironbgp_client::types::{NextHopRequirement, Origin, OriginateRouteParams};
-use ironbgp_e2e::{Harness, TwoPeerHarness, wait_for_route};
-use serde_json::Value;
+use ironbgp_e2e::{Harness, TwoPeerHarness, gobgp_paths, wait_for_route};
 
 const WAIT: Duration = Duration::from_secs(15);
 
@@ -44,28 +43,10 @@ enum Held {
 /// Panics if the RIB cannot be read, or holds other than one path for the
 /// prefix: neither says anything about the MED.
 fn rib_med(container: &str, prefix: &str) -> Held {
-    let family = if prefix.contains(':') { "ipv6" } else { "ipv4" };
-    let out = Command::new("docker")
-        .args(["exec", container])
-        .args(["gobgp", "global", "rib", "-j", "-a", family])
-        .output()
-        .expect("docker exec gobgp global rib");
-    assert!(out.status.success(), "gobgp global rib failed: {out:?}");
-    let rib: Value = serde_json::from_slice(&out.stdout).expect("gobgp prints JSON");
-    let Some(paths) = rib.as_object().expect("a RIB object").get(prefix) else {
-        return Held::Nothing;
-    };
-    let [path] = paths.as_array().expect("a list of paths").as_slice() else {
-        panic!("expected one path for {prefix}: {paths}");
-    };
-    let attributes = path["attrs"].as_array().expect("path attributes");
-    // ORIGIN (type 1) is mandatory: a list without it was misread.
-    assert!(attributes.iter().any(|a| a["type"] == 1), "{path}");
-    Held::Route {
-        med: attributes
-            .iter()
-            .find(|a| a["type"] == 4)
-            .map(|a| a["metric"].as_u64().expect("a MED has a metric")),
+    match gobgp_paths(container, prefix).as_slice() {
+        [] => Held::Nothing,
+        [path] => Held::Route { med: path.med },
+        paths => panic!("expected one path for {prefix}: {paths:?}"),
     }
 }
 
