@@ -218,6 +218,10 @@ pub(crate) enum Mutant {
     /// A route that comes back while its withdrawal waits leaves the lane of the
     /// withdrawals, and is not offered with the other pending prefixes again.
     RestoredStaysAside,
+    /// The storage of a burst of waiting withdrawals is freed where the last
+    /// one stops waiting, under the state lock, as before the review of #674:
+    /// in time that grows with the most that waited.
+    WaitingDroppedInPlace,
     /// A withdrawal that stops waiting now and then looks at the record of
     /// every turn, as the compaction did before the review of #674 once more
     /// than half had stopped: a pause that grows with how many wait.

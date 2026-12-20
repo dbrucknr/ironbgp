@@ -1700,6 +1700,14 @@ impl PeerQueue {
         let spare = (self.v4.unsent.take_spare(), self.v6.unsent.take_spare());
         (spare.0.is_some() || spare.1.is_some()).then_some(spare)
     }
+
+    /// What the waiting withdrawals of a burst that is over took, if anything
+    /// is kept, for the caller to drop off the lock (ADR-101).
+    #[must_use]
+    pub(crate) fn take_waiting_spare(&mut self) -> Option<super::overlap::WaitingSpare> {
+        let spare = (self.v4.waiting.take_spare(), self.v6.waiting.take_spare());
+        (!spare.0.is_empty() || !spare.1.is_empty()).then_some(spare)
+    }
 }
 
 #[cfg(test)]

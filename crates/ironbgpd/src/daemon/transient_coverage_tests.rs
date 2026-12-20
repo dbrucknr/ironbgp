@@ -38,7 +38,7 @@ use super::DaemonState;
 use super::deferral::SelectionDeferral;
 use super::mutants::{self, Mutant};
 use super::outbound_queue::{FamilyQueue, HoldLimits, Spare};
-use super::overlap::WAITING_CHECKS;
+use super::overlap::{WAITING_CHECKS, WaitingSpare};
 use super::peering::{install_rov_import_term, retired};
 use super::startup_gate::StartupGate;
 use super::tests::make_state;
@@ -1612,6 +1612,38 @@ fn what_a_large_load_took_is_freed_off_the_lock() {
         FamilyQueue<Ipv4Addr>,
         FamilyQueue<Ipv6Addr>
     )>());
+}
+
+/// What a burst of waiting withdrawals took is retired by the pump off the
+/// state lock (Codex review of #674), not freed where the last one stops
+/// waiting. The burst is made directly in the session's queue: a table of more
+/// than one segment needs more than `SEGMENT_ENTRIES` waiting at once.
+fn a_burst_of_waiting_is_retired() -> bool {
+    let mut world = World::new(1);
+    world.originate(&Fam::V4.other(1), 5);
+    world.drain();
+    let size = u32::try_from(3 * ironbgp_rib::growing::SEGMENT_ENTRIES).unwrap();
+    let burst: Vec<Nlri<Ipv4Addr>> = (0..size)
+        .map(|i| Fam::V4.other(1_000 + i).parse().unwrap())
+        .collect();
+    let queue = world.state.outbound.get_mut(&IpAddr::V4(PEER)).unwrap();
+    for nlri in &burst {
+        queue.v4.wait(*nlri);
+    }
+    for nlri in &burst {
+        queue.v4.remove(nlri);
+    }
+    retired::take::<()>();
+    world.originate(&Fam::V4.other(2), 5);
+    world.drain();
+    retired::take::<WaitingSpare>()
+}
+
+#[test]
+fn what_a_burst_of_waiting_took_is_freed_off_the_lock() {
+    assert!(a_burst_of_waiting_is_retired());
+    let _on = mutants::activate(Mutant::WaitingDroppedInPlace);
+    assert!(!a_burst_of_waiting_is_retired(), "negative control");
 }
 
 #[test]

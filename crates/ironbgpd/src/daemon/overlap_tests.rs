@@ -325,3 +325,34 @@ fn the_turn_cost_checks_fail_with_a_rebuild_or_a_search() {
         assert!(failed, "the check passed with {mutant:?}");
     }
 }
+
+/// Codex review of #674: when the last of a burst of waiting withdrawals
+/// stopped waiting, the table sized for the burst was freed there, under the
+/// state lock, in time that grows with the most that waited. It is now kept
+/// aside for the pump to retire off the lock (`take_waiting_spare`), and only
+/// once.
+fn a_burst_of_waiting_is_kept_for_the_pump_to_free() {
+    let (mut side, hosts) = many_waiting();
+    for host in &hosts {
+        side.queue.remove(host);
+    }
+    assert!(side.queue.waiting.is_empty());
+    let spare = side.queue.waiting.take_spare();
+    assert!(
+        spare.capacity() >= hosts.len(),
+        "the storage of {MANY} waiting withdrawals was freed in place"
+    );
+    assert!(side.queue.waiting.take_spare().is_empty(), "kept once");
+}
+
+#[test]
+fn a_burst_of_waiting_is_freed_off_the_lock_not_in_place() {
+    a_burst_of_waiting_is_kept_for_the_pump_to_free();
+    // Negative control: freed where the last one stops waiting.
+    let _on = mutants::activate(Mutant::WaitingDroppedInPlace);
+    let failed = std::panic::catch_unwind(a_burst_of_waiting_is_kept_for_the_pump_to_free);
+    assert!(
+        failed.is_err(),
+        "the check passed with the storage dropped in place"
+    );
+}

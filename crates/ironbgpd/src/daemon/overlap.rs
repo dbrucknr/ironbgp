@@ -54,7 +54,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::ops::Bound;
 use std::time::Instant;
 
-use ironbgp_rib::growing::GrowingMap;
+use ironbgp_rib::growing::{GrowingMap, SEGMENT_ENTRIES};
 use ironbgp_rib::{AdjRibOut, LocRib, Owes, UnsentIndex};
 use ironbgp_types::{IpAddress, Nlri};
 
@@ -87,6 +87,7 @@ pub(super) enum Fault {
     RejectedVisitNoLoss,
     RemovalsDoNotWait,
     RestoredStaysAside,
+    WaitingDroppedInPlace,
     WaitingRebuiltOnRemoval,
     WaitingServedSearches,
     WalkDoesNotInherit,
@@ -111,6 +112,7 @@ impl From<Fault> for super::mutants::Mutant {
             Fault::RejectedVisitNoLoss => Self::RejectedVisitNoLoss,
             Fault::RemovalsDoNotWait => Self::RemovalsDoNotWait,
             Fault::RestoredStaysAside => Self::RestoredStaysAside,
+            Fault::WaitingDroppedInPlace => Self::WaitingDroppedInPlace,
             Fault::WaitingRebuiltOnRemoval => Self::WaitingRebuiltOnRemoval,
             Fault::WaitingServedSearches => Self::WaitingServedSearches,
             Fault::WalkDoesNotInherit => Self::WalkDoesNotInherit,
@@ -241,7 +243,40 @@ pub(crate) struct Waiting<A: IpAddress> {
     /// The next turn is for what the first one waits for, not for those that
     /// are free: while there are both, they alternate.
     needed_next: bool,
+    /// What bursts that are over took, for the pump to drop off the state lock
+    /// ([`take_spare`](Self::take_spare)).
+    spare: WaitingStorage<A>,
 }
+
+/// The storage of waiting withdrawals that do not wait any more: tables sized
+/// to the most that waited at once, so that freeing them takes time in
+/// proportion (`GrowingMap::remove` keeps its segments). Nothing reads them.
+#[derive(Debug)]
+pub(crate) struct WaitingStorage<A: IpAddress>(Vec<GrowingMap<Nlri<A>, Look<A>>>);
+
+impl<A: IpAddress> Default for WaitingStorage<A> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<A: IpAddress> WaitingStorage<A> {
+    /// How many waiting withdrawals the storage had room for.
+    #[cfg(test)]
+    pub(super) fn capacity(&self) -> usize {
+        self.0.iter().map(GrowingMap::capacity).sum()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// See [`PeerQueue::take_waiting_spare`](super::outbound_queue::PeerQueue::take_waiting_spare).
+pub(crate) type WaitingSpare = (
+    WaitingStorage<std::net::Ipv4Addr>,
+    WaitingStorage<std::net::Ipv6Addr>,
+);
 
 /// How far a waiting withdrawal has looked for what walks have yet to visit.
 #[derive(Debug, Clone, Copy)]
@@ -266,6 +301,7 @@ impl<A: IpAddress> Default for Waiting<A> {
             entries: GrowingMap::new(),
             next_ticket: 0,
             needed_next: false,
+            spare: WaitingStorage::default(),
         }
     }
 }
@@ -317,13 +353,28 @@ impl<A: IpAddress> Waiting<A> {
             examined(self.turns.len());
         }
         if self.entries.is_empty() {
-            // As `DirtySet::release`: what a burst took is given back.
+            // As `DirtySet::release`: what a burst took is given back, but not
+            // here, under the state lock. A table of one segment is freed in
+            // bounded time; a larger one goes to the pump, which drops it off
+            // the lock. `turns` gave back its nodes one by one as its items
+            // left, so it is empty and costs nothing to drop.
+            let entries = std::mem::take(&mut self.entries);
+            let mut spare = std::mem::take(&mut self.spare);
+            if entries.capacity() > SEGMENT_ENTRIES && !fault(Fault::WaitingDroppedInPlace) {
+                spare.0.push(entries);
+            }
             *self = Self {
                 next_ticket: self.next_ticket,
                 needed_next: self.needed_next,
+                spare,
                 ..Self::default()
             };
         }
+    }
+
+    /// What bursts that are over took, to be dropped outside any lock.
+    pub(crate) fn take_spare(&mut self) -> WaitingStorage<A> {
+        std::mem::take(&mut self.spare)
     }
 
     /// The withdrawal whose turn comes next after the one with ticket `after`,
