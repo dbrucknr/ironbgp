@@ -272,7 +272,8 @@ impl DaemonState {
 
     /// Marks what `peer_ip`'s coalescing buffers hold as owed to its session.
     /// The decisions have already been applied to the peer's Adj-RIB-Out;
-    /// only their prefixes matter here. Called by the pump before anything
+    /// only their prefixes and kinds matter here. All of them are one step, for
+    /// the order of overlapping routes (ADR-101). Called by the pump before anything
     /// else, so the walk's cursor has not moved since they were made.
     fn mark_buffered(&mut self, peer_ip: IpAddr) {
         let decisions = self.pending_decisions.remove(&peer_ip).unwrap_or_default();
@@ -284,16 +285,17 @@ impl DaemonState {
             return;
         }
         let now = Instant::now();
-        let Some(queue) = self.peer_queue(peer_ip) else {
+        if self.peer_queue(peer_ip).is_none() {
+            return;
+        }
+        let Some(queue) = self.outbound.get_mut(&peer_ip) else {
             return;
         };
-        queue.v4.changes.begin_batch(now);
-        for nlri in decisions.iter().filter_map(OutboundDecision::nlri) {
-            queue.v4.mark_change(nlri);
+        if let Some(adj) = self.adj_ribs_out.get(&peer_ip) {
+            queue.v4.apply(adj, &decisions, now);
         }
-        queue.v6.changes.begin_batch(now);
-        for nlri in decisions_v6.iter().filter_map(OutboundDecision::nlri) {
-            queue.v6.mark_change(nlri);
+        if let Some(adj) = self.adj_ribs_out_v6.get(&peer_ip) {
+            queue.v6.apply(adj, &decisions_v6, now);
         }
     }
 
@@ -468,6 +470,8 @@ impl DaemonState {
         if let Some(queue) = self.outbound.get_mut(&peer_ip) {
             publish(peer_ip, queue, tables, Instant::now());
         }
+        #[cfg(test)]
+        self.check_unsent(peer_ip);
         if withheld {
             // A change held behind a route that was too large is due now.
             self.wake_for_earlier_release(release_before);
@@ -991,6 +995,7 @@ where
                     Ok(()) => {
                         for nlri in &carried {
                             queue.remove(nlri);
+                            queue.unsent.remove(*nlri);
                             adj.sent(nlri);
                         }
                         *room -= 1;
@@ -1023,6 +1028,7 @@ where
             // ends here.
             for nlri in packer.into_withheld().0 {
                 adj.withdraw(&nlri);
+                queue.unsent.remove(nlri);
                 #[cfg(test)]
                 let keep = super::mutants::active(super::mutants::Mutant::MraiHoldOutlivesWithheld);
                 #[cfg(not(test))]

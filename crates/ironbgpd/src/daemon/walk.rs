@@ -222,6 +222,7 @@ fn step<A: IpAddress>(
             }
             queue.mark_walked(nlri, held);
         }
+        queue.visited(adj, nlri, kind, walk.since);
         walk.cursor = Some(nlri);
         walk.walked += 1;
         stepped.visited += 1;

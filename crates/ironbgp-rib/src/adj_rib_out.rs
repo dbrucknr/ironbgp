@@ -36,6 +36,17 @@ pub enum InsertOutcome<A: IpAddress> {
     Held(Option<Route<A>>),
 }
 
+/// What a peer is owed for a prefix ([`AdjRibOut::owes`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Owes {
+    /// The peer holds what the table holds.
+    Nothing,
+    /// An announcement of the stored route.
+    Announcement,
+    /// A withdrawal: the peer holds a route and the table has none.
+    Withdrawal,
+}
+
 /// What a peer is owed for one prefix: the difference between what the
 /// [`AdjRibOut`] holds for it and what the peer was last sent (see [what the
 /// peer holds](AdjRibOut#what-the-peer-holds)).
@@ -404,6 +415,27 @@ impl<A: IpAddress> AdjRibOut<A> {
             None if self.held.contains_key(&key.nlri()) => Owed::Withdraw,
             None => Owed::Nothing,
         }
+    }
+
+    /// [`owed`](Self::owed), without the route.
+    #[must_use]
+    pub fn owes(&self, nlri: &Nlri<A>) -> Owes {
+        let key = CanonicalNlri::new(*nlri);
+        match self.routes.get(key) {
+            Some(stored) if stored.sent => Owes::Nothing,
+            Some(_) => Owes::Announcement,
+            None if self.held.contains_key(&key.nlri()) => Owes::Withdrawal,
+            None => Owes::Nothing,
+        }
+    }
+
+    /// Whether the peer holds a route for `nlri`, the stored one or an older
+    /// one (see [what the peer holds](AdjRibOut#what-the-peer-holds)).
+    #[must_use]
+    pub fn peer_holds(&self, nlri: &Nlri<A>) -> bool {
+        let key = CanonicalNlri::new(*nlri);
+        self.routes.get(key).is_some_and(|stored| stored.sent)
+            || self.held.contains_key(&key.nlri())
     }
 
     /// The number of prefixes whose route the peer holds is kept aside

@@ -880,7 +880,8 @@ pub(crate) fn export_verdict_v6(
 pub(crate) enum PrefixDecision {
     Announce(Route<Ipv4Addr>),
     Withdraw(Nlri<Ipv4Addr>),
-    NoChange,
+    /// Nothing to send for this prefix.
+    NoChange(Nlri<Ipv4Addr>),
 }
 
 /// Determines the outbound decision for `nlri` for one peer.
@@ -974,7 +975,7 @@ pub(crate) fn propagate_prefix_replacing(
     ) {
         Applied::Announce(route, replaced) => (PrefixDecision::Announce(route), replaced),
         Applied::Withdraw(nlri) => (PrefixDecision::Withdraw(nlri), None),
-        Applied::NoChange => (PrefixDecision::NoChange, None),
+        Applied::NoChange => (PrefixDecision::NoChange(nlri), None),
     }
 }
 
@@ -1521,7 +1522,7 @@ impl Grouping for GroupingV4 {
                     nlris.push(nlri);
                 }
             }
-            PrefixDecision::NoChange => {}
+            PrefixDecision::NoChange(_) => {}
         }
     }
 
@@ -1581,7 +1582,8 @@ impl UpdatePackerV4 {
 pub(crate) enum PrefixDecisionV6 {
     Announce(Route<Ipv6Addr>),
     Withdraw(Nlri<Ipv6Addr>),
-    NoChange,
+    /// Nothing to send for this prefix.
+    NoChange(Nlri<Ipv6Addr>),
 }
 
 /// What a per-prefix outbound decision would put on the wire, independent of
@@ -1600,8 +1602,11 @@ pub(crate) trait OutboundDecision {
     /// The address family's address type.
     type Addr: IpAddress;
 
-    /// The "send nothing" decision for this family.
-    const NO_CHANGE: Self;
+    /// The "send nothing" decision for a prefix.
+    fn no_change(nlri: Nlri<Self::Addr>) -> Self;
+
+    /// The destination this decision was made for, whatever it changes.
+    fn prefix(&self) -> Nlri<Self::Addr>;
 
     /// Classifies this decision.
     fn kind(&self) -> DecisionKind;
@@ -1636,13 +1641,22 @@ fn retain_last_per_nlri<D: OutboundDecision>(decisions: &mut Vec<D>) {
 impl OutboundDecision for PrefixDecision {
     type Addr = Ipv4Addr;
 
-    const NO_CHANGE: Self = Self::NoChange;
+    fn no_change(nlri: Nlri<Ipv4Addr>) -> Self {
+        Self::NoChange(nlri)
+    }
+
+    fn prefix(&self) -> Nlri<Ipv4Addr> {
+        match self {
+            Self::Announce(route) => route.nlri,
+            Self::Withdraw(nlri) | Self::NoChange(nlri) => *nlri,
+        }
+    }
 
     fn kind(&self) -> DecisionKind {
         match self {
             Self::Announce(_) => DecisionKind::Announce,
             Self::Withdraw(_) => DecisionKind::Withdraw,
-            Self::NoChange => DecisionKind::NoChange,
+            Self::NoChange(_) => DecisionKind::NoChange,
         }
     }
 
@@ -1650,7 +1664,7 @@ impl OutboundDecision for PrefixDecision {
         match self {
             Self::Announce(route) => Some(route.nlri),
             Self::Withdraw(nlri) => Some(*nlri),
-            Self::NoChange => None,
+            Self::NoChange(_) => None,
         }
     }
 }
@@ -1658,13 +1672,22 @@ impl OutboundDecision for PrefixDecision {
 impl OutboundDecision for PrefixDecisionV6 {
     type Addr = Ipv6Addr;
 
-    const NO_CHANGE: Self = Self::NoChange;
+    fn no_change(nlri: Nlri<Ipv6Addr>) -> Self {
+        Self::NoChange(nlri)
+    }
+
+    fn prefix(&self) -> Nlri<Ipv6Addr> {
+        match self {
+            Self::Announce(route) => route.nlri,
+            Self::Withdraw(nlri) | Self::NoChange(nlri) => *nlri,
+        }
+    }
 
     fn kind(&self) -> DecisionKind {
         match self {
             Self::Announce(_) => DecisionKind::Announce,
             Self::Withdraw(_) => DecisionKind::Withdraw,
-            Self::NoChange => DecisionKind::NoChange,
+            Self::NoChange(_) => DecisionKind::NoChange,
         }
     }
 
@@ -1672,7 +1695,7 @@ impl OutboundDecision for PrefixDecisionV6 {
         match self {
             Self::Announce(route) => Some(route.nlri),
             Self::Withdraw(nlri) => Some(*nlri),
-            Self::NoChange => None,
+            Self::NoChange(_) => None,
         }
     }
 }
@@ -1762,7 +1785,7 @@ pub(crate) fn propagate_prefix_v6_replacing(
     ) {
         Applied::Announce(route, replaced) => (PrefixDecisionV6::Announce(route), replaced),
         Applied::Withdraw(nlri) => (PrefixDecisionV6::Withdraw(nlri), None),
-        Applied::NoChange => (PrefixDecisionV6::NoChange, None),
+        Applied::NoChange => (PrefixDecisionV6::NoChange(nlri), None),
     }
 }
 
@@ -1989,7 +2012,7 @@ impl Grouping for GroupingV6 {
                     nlris.push(nlri);
                 }
             }
-            PrefixDecisionV6::NoChange => {}
+            PrefixDecisionV6::NoChange(_) => {}
         }
     }
 
@@ -2404,7 +2427,10 @@ mod flush_updates_tests {
     /// NoChange decisions produce no messages.
     #[test]
     fn test_flush_no_change_produces_nothing() {
-        let decisions = vec![PrefixDecision::NoChange, PrefixDecision::NoChange];
+        let decisions = vec![
+            PrefixDecision::NoChange(nlri("10.0.0.0/8")),
+            PrefixDecision::NoChange(nlri("192.168.0.0/16")),
+        ];
         let (tx, mut rx) = mpsc::channel(16);
         assert!(
             flush_updates(TEST_PEER, decisions, MAX_LEN, &tx, PeerType::External, true).is_ok()
@@ -2980,7 +3006,7 @@ mod prop_tests {
                 RouteBuilder::new(nlri, Origin::Igp, AsPath::new()).build()
             )),
             arb_nlri_v4().prop_map(PrefixDecision::Withdraw),
-            Just(PrefixDecision::NoChange),
+            arb_nlri_v4().prop_map(PrefixDecision::NoChange),
         ]
     }
 
@@ -2993,7 +3019,7 @@ mod prop_tests {
                     .build()
             )),
             arb_nlri_v6().prop_map(PrefixDecisionV6::Withdraw),
-            Just(PrefixDecisionV6::NoChange),
+            arb_nlri_v6().prop_map(PrefixDecisionV6::NoChange),
         ]
     }
 
@@ -3014,7 +3040,7 @@ mod prop_tests {
         match d {
             PrefixDecision::Announce(r) => Some((r.nlri, true)),
             PrefixDecision::Withdraw(n) => Some((*n, false)),
-            PrefixDecision::NoChange => None,
+            PrefixDecision::NoChange(_) => None,
         }
     }
 
@@ -3022,7 +3048,7 @@ mod prop_tests {
         match d {
             PrefixDecisionV6::Announce(r) => Some((r.nlri, true)),
             PrefixDecisionV6::Withdraw(n) => Some((*n, false)),
-            PrefixDecisionV6::NoChange => None,
+            PrefixDecisionV6::NoChange(_) => None,
         }
     }
 
@@ -3448,7 +3474,7 @@ mod packer_tests {
                 Spec::WithdrawMany { first, count } => (first..first + count)
                     .map(|prefix| PrefixDecision::Withdraw(nlri_v4(prefix)))
                     .collect(),
-                Spec::NoChange => vec![PrefixDecision::NoChange],
+                Spec::NoChange => vec![PrefixDecision::NoChange(nlri_v4(0))],
             })
             .collect()
     }
@@ -3471,7 +3497,7 @@ mod packer_tests {
                 Spec::WithdrawMany { first, count } => (first..first + count)
                     .map(|prefix| PrefixDecisionV6::Withdraw(nlri_v6(prefix)))
                     .collect(),
-                Spec::NoChange => vec![PrefixDecisionV6::NoChange],
+                Spec::NoChange => vec![PrefixDecisionV6::NoChange(nlri_v6(0))],
             })
             .collect()
     }
@@ -4635,7 +4661,7 @@ mod propagate_tests {
             false,
         );
         assert!(
-            matches!(decision, PrefixDecisionV6::NoChange),
+            matches!(decision, PrefixDecisionV6::NoChange(_)),
             "a rejecting export policy must suppress the v6 announcement, not send it"
         );
     }
@@ -4736,7 +4762,7 @@ mod propagate_tests {
             false,
         );
         assert!(
-            matches!(decision, PrefixDecisionV6::NoChange),
+            matches!(decision, PrefixDecisionV6::NoChange(_)),
             "re-propagating the same route must produce NoChange"
         );
     }
@@ -4827,7 +4853,7 @@ mod propagate_tests {
             false,
         );
         assert!(
-            matches!(decision, PrefixDecisionV6::NoChange),
+            matches!(decision, PrefixDecisionV6::NoChange(_)),
             "iBGP split-horizon with no prior entry must produce NoChange"
         );
     }
@@ -4892,7 +4918,7 @@ mod propagate_tests {
             false,
         );
         assert!(
-            matches!(decision, PrefixDecision::NoChange),
+            matches!(decision, PrefixDecision::NoChange(_)),
             "RFC 1997: NO_ADVERTISE must suppress advertisement to an eBGP peer"
         );
     }
@@ -4925,7 +4951,7 @@ mod propagate_tests {
             false,
         );
         assert!(
-            matches!(decision, PrefixDecision::NoChange),
+            matches!(decision, PrefixDecision::NoChange(_)),
             "RFC 1997: NO_ADVERTISE must suppress advertisement to an iBGP peer too"
         );
     }
@@ -4959,7 +4985,7 @@ mod propagate_tests {
             false,
         );
         assert!(
-            matches!(ebgp_decision, PrefixDecision::NoChange),
+            matches!(ebgp_decision, PrefixDecision::NoChange(_)),
             "RFC 1997: NO_EXPORT must suppress advertisement to an eBGP peer"
         );
 
@@ -5014,7 +5040,7 @@ mod propagate_tests {
             false,
         );
         assert!(
-            matches!(ebgp_decision, PrefixDecision::NoChange),
+            matches!(ebgp_decision, PrefixDecision::NoChange(_)),
             "RFC 1997: NO_EXPORT_SUBCONFED must suppress advertisement to an eBGP peer"
         );
 
@@ -5124,7 +5150,7 @@ mod propagate_tests {
             false,
         );
         assert!(
-            matches!(decision, PrefixDecisionV6::NoChange),
+            matches!(decision, PrefixDecisionV6::NoChange(_)),
             "RFC 1997: NO_ADVERTISE must suppress v6 advertisement to an eBGP peer"
         );
     }
@@ -5158,7 +5184,7 @@ mod propagate_tests {
             false,
         );
         assert!(
-            matches!(ebgp_decision, PrefixDecisionV6::NoChange),
+            matches!(ebgp_decision, PrefixDecisionV6::NoChange(_)),
             "RFC 1997: NO_EXPORT must suppress v6 advertisement to an eBGP peer"
         );
 
@@ -5231,7 +5257,7 @@ mod propagate_tests {
             false,
         );
         assert!(
-            matches!(decision, PrefixDecision::NoChange),
+            matches!(decision, PrefixDecision::NoChange(_)),
             "RFC 8642: a NO_ADVERTISE community added by export policy must suppress \
              the announcement, not just one already present on the Loc-RIB route"
         );
@@ -5315,7 +5341,7 @@ mod propagate_tests {
             true, // deferred
         );
         assert!(
-            matches!(decision, PrefixDecision::NoChange),
+            matches!(decision, PrefixDecision::NoChange(_)),
             "deferred must return NoChange even though this would otherwise Announce"
         );
         assert_eq!(
@@ -5356,7 +5382,7 @@ mod propagate_tests {
             true, // deferred
         );
         assert!(
-            matches!(decision, PrefixDecision::NoChange),
+            matches!(decision, PrefixDecision::NoChange(_)),
             "deferred must return NoChange even though this would otherwise Withdraw"
         );
         assert_eq!(
@@ -5393,7 +5419,7 @@ mod propagate_tests {
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             true, // deferred
         );
-        assert!(matches!(decision, PrefixDecisionV6::NoChange));
+        assert!(matches!(decision, PrefixDecisionV6::NoChange(_)));
         assert_eq!(adj_out.len(), 0);
         assert!(adj_out.get(&n).is_none());
     }
@@ -5423,7 +5449,7 @@ mod propagate_tests {
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             true, // deferred
         );
-        assert!(matches!(decision, PrefixDecisionV6::NoChange));
+        assert!(matches!(decision, PrefixDecisionV6::NoChange(_)));
         assert_eq!(adj_out.len(), 1);
         assert!(adj_out.get(&n).is_some());
     }
@@ -5551,7 +5577,7 @@ mod egress_rules_tests {
 
             let (_, only) =
                 advertise_then_replace_v4(peer_type, route(n4(), &[0]), route(n4(), &[0]));
-            assert!(matches!(only, PrefixDecision::NoChange), "{only:?}");
+            assert!(matches!(only, PrefixDecision::NoChange(_)), "{only:?}");
         }
     }
 
@@ -5588,7 +5614,7 @@ mod egress_rules_tests {
         let (_, external) =
             advertise_then_replace_v4(PeerType::External, with(vec![seq()]), confed_set());
         match external {
-            PrefixDecision::NoChange => {}
+            PrefixDecision::NoChange(_) => {}
             PrefixDecision::Announce(r) => assert!(!r.as_path.contains_as_set(), "{r:?}"),
             PrefixDecision::Withdraw(_) => panic!("stripped path is advertisable"),
         }

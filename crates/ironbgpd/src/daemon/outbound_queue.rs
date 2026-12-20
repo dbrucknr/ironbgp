@@ -219,6 +219,7 @@ use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
+use ironbgp_rib::UnsentIndex;
 use ironbgp_types::{IpAddress, Nlri};
 
 /// T: the longest a pump, walk steps included, keeps the state lock. See the
@@ -530,6 +531,9 @@ pub(crate) struct Entry {
     /// Put ahead of the rest ([`DirtySet::put_ahead`]): it is offered from
     /// `ahead`, and skipped in `order`.
     ahead: bool,
+    /// If what is owed is a withdrawal, the time of the step that last took
+    /// the prefix out of the Adj-RIB-Out ([`FamilyQueue::clock`]).
+    pub(crate) withdrawn: u64,
 }
 
 /// The prefixes of one family whose state at the peer may differ from the
@@ -601,6 +605,7 @@ impl<A: IpAddress> DirtySet<A> {
                 seq,
                 was_advertised,
                 ahead: false,
+                withdrawn: 0,
             },
         );
         self.order.push_back((seq, nlri));
@@ -739,6 +744,13 @@ impl<A: IpAddress> DirtySet<A> {
             .iter()
             .find(|&&(seq, nlri)| self.is_live(seq, &nlri))
             .map(|&(seq, _)| seq)
+    }
+
+    /// `nlri`, if it is pending, left the Adj-RIB-Out at `time`.
+    pub(crate) fn set_withdrawn(&mut self, nlri: &Nlri<A>, time: u64) {
+        if let Some(entry) = self.entries.get_mut(nlri) {
+            entry.withdrawn = time;
+        }
     }
 
     /// `nlri`'s entry, if it is pending.
@@ -914,16 +926,21 @@ pub(crate) struct TableWalk<A: IpAddress> {
     pub(crate) end: Option<Nlri<A>>,
     /// Prefixes visited so far, for the progress metrics.
     pub(crate) walked: usize,
+    /// When the walk was asked for ([`FamilyQueue::clock`]): what it has yet
+    /// to reach is unsent since then (ADR-101).
+    pub(crate) since: u64,
 }
 
 impl<A: IpAddress> TableWalk<A> {
-    /// A walk over the table whose last prefix is now `end`.
-    pub(crate) fn new(mode: WalkMode, end: Option<Nlri<A>>) -> Self {
+    /// A walk over the table whose last prefix is now `end`, asked for at
+    /// `since`.
+    pub(crate) fn new(mode: WalkMode, end: Option<Nlri<A>>, since: u64) -> Self {
         Self {
             mode,
             cursor: None,
             end: end.map(Nlri::masked),
             walked: 0,
+            since,
         }
     }
 
@@ -997,6 +1014,17 @@ pub(crate) struct FamilyQueue<A: IpAddress> {
     /// The pass to start once this one ends: a ROUTE-REFRESH or an export
     /// policy change that came during it.
     pub(crate) follow_up: Option<WalkMode>,
+    /// When the follow-up was first asked for ([`clock`](Self::clock)).
+    /// Meaningless while there is none.
+    pub(crate) follow_up_since: u64,
+    /// The time, for the order of changes to overlapping routes (ADR-101): a
+    /// count of steps. Everything marked from one set of buffers is one step
+    /// ([`apply`](Self::apply)), and so is each walk asked for.
+    pub(crate) clock: u64,
+    /// The announcements owed, each with since when, for [`super::overlap`].
+    /// Exactly the prefixes for which `AdjRibOut::owes` says so, whenever the
+    /// coalescing buffers have been applied.
+    pub(crate) unsent: UnsentIndex<A>,
     /// Prefixes changed, and so marked as changes, while the initial walk had
     /// yet to reach them. When it does, it does not send them again: one
     /// still pending moves to `walked`, so it goes before End-of-RIB; one
@@ -1033,6 +1061,9 @@ impl<A: IpAddress> Default for FamilyQueue<A> {
             changes: DirtySet::default(),
             walk: None,
             follow_up: None,
+            follow_up_since: 0,
+            clock: 0,
+            unsent: UnsentIndex::new(),
             changed_ahead: ironbgp_rib::growing::GrowingMap::new(),
             end_of_rib: EndOfRib::NotDue,
             awaiting_replay: false,
@@ -1053,10 +1084,11 @@ impl<A: IpAddress> FamilyQueue<A> {
         {
             // A pass already under way (none can be, before the initial
             // update, but if so) is redone after it.
+            let now = self.tick();
             if let Some(walk) = self.walk.take() {
-                self.queue_follow_up(walk.mode);
+                self.queue_follow_up(walk.mode, walk.since);
             }
-            self.walk = Some(TableWalk::new(WalkMode::Initial, end));
+            self.walk = Some(TableWalk::new(WalkMode::Initial, end, now));
         }
     }
 
@@ -1067,8 +1099,9 @@ impl<A: IpAddress> FamilyQueue<A> {
     /// `end` is the last prefix of the table now.
     pub(crate) fn request_walk(&mut self, mode: WalkMode, end: Option<Nlri<A>>) {
         debug_assert_ne!(mode, WalkMode::Initial, "use start_initial_walk");
+        let now = self.tick();
         match self.walk.as_mut() {
-            None => self.walk = Some(TableWalk::new(mode, end)),
+            None => self.walk = Some(TableWalk::new(mode, end, now)),
             #[cfg(test)]
             // The defect: the rest of the current pass answers the refresh.
             Some(walk)
@@ -1079,12 +1112,16 @@ impl<A: IpAddress> FamilyQueue<A> {
                     walk.mode = WalkMode::Refresh;
                 }
             }
-            Some(_) => self.queue_follow_up(mode),
+            Some(_) => self.queue_follow_up(mode, now),
         }
     }
 
-    fn queue_follow_up(&mut self, mode: WalkMode) {
+    fn queue_follow_up(&mut self, mode: WalkMode, since: u64) {
         let mode = mode.max(WalkMode::Reevaluate);
+        // One pass serves every request, so it is as old as the first.
+        if self.follow_up.is_none() {
+            self.follow_up_since = since;
+        }
         self.follow_up = Some(self.follow_up.map_or(mode, |f| f.max(mode)));
     }
 
@@ -1146,6 +1183,7 @@ impl<A: IpAddress> FamilyQueue<A> {
         }
         if let Some(entry) = self.changes.remove(&nlri) {
             self.walked.mark(nlri, entry.was_advertised);
+            self.walked.set_withdrawn(&nlri, entry.withdrawn);
         }
         true
     }
@@ -1167,6 +1205,7 @@ impl<A: IpAddress> FamilyQueue<A> {
             && let Some(entry) = self.changes.remove(&nlri)
         {
             self.walked.mark(nlri, entry.was_advertised);
+            self.walked.set_withdrawn(&nlri, entry.withdrawn);
             return;
         }
         if !self.changes.contains(&nlri) {
@@ -1196,7 +1235,10 @@ impl<A: IpAddress> FamilyQueue<A> {
             barrier.walks -= 1;
             barrier.walked = self.walked.next_seq();
         }
-        self.walk = self.follow_up.take().map(|mode| TableWalk::new(mode, end));
+        self.walk = self
+            .follow_up
+            .take()
+            .map(|mode| TableWalk::new(mode, end, self.follow_up_since));
     }
 
     /// Whether End-of-RIB may go now: it is owed, nothing the initial walk

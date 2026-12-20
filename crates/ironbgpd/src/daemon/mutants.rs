@@ -430,6 +430,11 @@ pub(crate) fn active(mutant: Mutant) -> bool {
     ACTIVE.with(|a| a.get() == Some(mutant))
 }
 
+/// Whether any mutant is on for this thread.
+pub(crate) fn any() -> bool {
+    ACTIVE.with(|a| a.get().is_some())
+}
+
 /// Switches `mutant` on for this thread until the guard is dropped.
 pub(crate) fn activate(mutant: Mutant) -> Guard {
     ACTIVE.with(|a| a.set(Some(mutant)));

@@ -119,7 +119,12 @@ enum Fake {
 
 impl crate::outbound::OutboundDecision for Fake {
     type Addr = Ipv4Addr;
-    const NO_CHANGE: Self = Fake::NoChange;
+    fn no_change(_: Nlri<Ipv4Addr>) -> Self {
+        Fake::NoChange
+    }
+    fn prefix(&self) -> Nlri<Ipv4Addr> {
+        unreachable!("the gate does not ask for it")
+    }
     fn kind(&self) -> crate::outbound::DecisionKind {
         match self {
             Fake::Announce => crate::outbound::DecisionKind::Announce,
