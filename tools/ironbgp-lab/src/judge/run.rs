@@ -1903,7 +1903,16 @@ async fn recover_undecoded(
             .iter()
             .map(|n| kinds.by_ref().take(*n).collect())
             .collect();
-        wire::replace_frames(cap, *stream, from_speaker, &framed, &short, grouped)?;
+        let notices = decoded.notices;
+        wire::replace_frames(
+            cap,
+            *stream,
+            from_speaker,
+            &framed,
+            &short,
+            grouped,
+            notices,
+        )?;
     }
     Ok(())
 }
