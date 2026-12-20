@@ -2383,6 +2383,30 @@ fn replacing() -> impl Strategy<Value = (Setup, Vec<Event>)> {
     })
 }
 
+/// [`case`], with a hold of three prefixes and a daemon restart somewhere in the
+/// sequence: what a table walk sends during the replay, in windows of a few
+/// prefixes, much more often. The flush rule holds back only a walk's last
+/// UPDATE with room for more, in a window of two or more UPDATEs that has sent
+/// the oldest prefix already; a hold of one prefix makes every window one
+/// UPDATE. Every case of `case` that exposed `HeldBackLost` had a hold of three
+/// and a restart; it gives them in about 1 case in 200, and then only for a
+/// session that the pump reaches with the hold's budget whole, which depends on
+/// the order of a hash map (`pump_all`). Here about 1 case in 11 exposes it.
+fn holding_back() -> impl Strategy<Value = (Setup, Vec<Event>)> {
+    let restart = (any::<bool>(), any::<u16>())
+        .prop_map(|(timeout, replayed)| Event::DaemonRestart { timeout, replayed });
+    (case(), any::<prop::sample::Index>(), restart).prop_map(
+        |((setup, mut events), at, restart)| {
+            events.insert(at.index(events.len() + 1), restart);
+            let setup = Setup {
+                hold_prefixes: 3,
+                ..setup
+            };
+            (setup, events)
+        },
+    )
+}
+
 /// The number of cases: `IRONBGP_SYSTEM_MODEL_CASES`, or a default sized for
 /// the PR budget.
 fn cases() -> u32 {
@@ -2554,7 +2578,11 @@ fn negative_control_end_of_rib_at_timeout() {
 
 #[test]
 fn negative_control_held_back_lost() {
-    expect_found(
+    // Among the 200 cases of `case`, one exposed this, in 94% of runs (#674).
+    // Among those of `holding_back`, 13 or more did in each of 300 runs, and 8
+    // did in every run.
+    expect_found_in(
+        &holding_back(),
         Mutant::HeldBackLost,
         200,
         &["End-of-RIB without", "holds", "left uncovered"],
@@ -2580,9 +2608,13 @@ fn negative_control_end_of_rib_ignores_refresh() {
 }
 
 #[test]
-#[ignore = "takes about 12 s in a debug build; run with --ignored"]
+#[ignore = "takes about 8 s in a debug build; run with --ignored"]
 fn negative_control_end_of_rib_ignores_barrier() {
-    expect_found(
+    // Among the 2000 cases of `case`, none exposed this after the generator
+    // gained `Stall` (#674). Among those of `holding_back`, cases 778, 862,
+    // 1346 and 1715 did, in each of 64 runs.
+    expect_found_in(
+        &holding_back(),
         Mutant::EndOfRibIgnoresBarrier,
         2000,
         &["End-of-RIB without"],
