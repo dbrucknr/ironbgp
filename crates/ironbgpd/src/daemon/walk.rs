@@ -167,9 +167,24 @@ pub(super) fn evaluator_v6<'a>(
     }
 }
 
-/// Whether a walk's visit to a prefix owes the peer an UPDATE: `held`, the
-/// Adj-RIB-Out held it before the visit; `kind`, what the visit changed in
-/// the Adj-RIB-Out; `holds`, whether the Adj-RIB-Out holds it after. The walk's rule, and the export readback's, for a prefix
+/// Whether the peer held `nlri` before a walk's visit, as [`visit_owes`] asks
+/// it. After the initial walk the Adj-RIB-Out is what the peer holds or has
+/// pending. During it, only what was sent counts.
+pub(super) fn held_before<A: IpAddress>(
+    mode: WalkMode,
+    adj: &AdjRibOut<A>,
+    nlri: &Nlri<A>,
+) -> bool {
+    if mode == WalkMode::Initial {
+        adj.peer_holds(nlri)
+    } else {
+        adj.contains(nlri)
+    }
+}
+
+/// Whether a walk's visit to a prefix owes the peer an UPDATE: `held`
+/// ([`held_before`]); `kind`, what the visit changed in the Adj-RIB-Out;
+/// `holds`, whether the Adj-RIB-Out holds it after. The walk's rule, and the export readback's, for a prefix
 /// a pass has yet to visit (`export_status.rs`).
 ///
 /// Initial: the route, if there is one to hold; or only what changed, if a
@@ -222,10 +237,9 @@ fn step<A: IpAddress>(
             stepped.finished = true;
             break;
         };
-        // The Adj-RIB-Out is what the peer holds or has pending. What the
-        // initial walk has yet to visit is in it only if a change sent it
-        // (dealt with here) or a withdrawal visited it ahead of the walk
-        // (`FamilyQueue::visit_early`).
+        // The peer holds nothing the initial walk has yet to visit but what
+        // changes sent (dealt with here) and what a withdrawal visited ahead
+        // of the walk (`FamilyQueue::visit_early`).
         if walk.mode == WalkMode::Initial && queue.reach_changed_ahead(nlri) {
             // Its change has sent it, or will before End-of-RIB; the
             // Adj-RIB-Out has been up to date since.
@@ -236,7 +250,7 @@ fn step<A: IpAddress>(
             budget.spend(1);
             continue;
         }
-        let held = adj.contains(&nlri);
+        let held = held_before(walk.mode, adj, &nlri);
         #[cfg(test)]
         let held = held
             && !(walk.mode == WalkMode::Initial

@@ -57,7 +57,7 @@ use super::mrai::MraiTracker;
 use super::outbound_queue::{
     EndOfRibStatus, FamilyQueue, HOLD_TIME, HoldBudget, HoldLimits, Revisit, WalkMode, Work,
 };
-use super::walk::visit_owes;
+use super::walk::{held_before, visit_owes};
 use crate::outbound::{
     NotSent, OutboundDecision, Verdict, WithheldBy, export_verdict_v4, export_verdict_v6,
     verdict_kind,
@@ -505,7 +505,8 @@ fn status<A: IpAddress>(
     let send = matches!(verdict, Verdict::Send(_));
     let revisit = queue.revisits(&nlri).find(|&r| {
         let (Revisit::Walk(mode) | Revisit::FollowUp(mode)) = r;
-        visit_owes(mode, held.is_some(), verdict_kind(&verdict, held), send)
+        let was_held = held_before(mode, adj, &nlri);
+        visit_owes(mode, was_held, verdict_kind(&verdict, held), send)
     });
     match (queue.pending_entry(&nlri), revisit) {
         // The pump builds the UPDATE from the Adj-RIB-Out when it sends: the
