@@ -124,9 +124,6 @@ pub(crate) enum Mutant {
     /// A last-sent stamp holds an announcement back though the peer has no
     /// route for it, as before #673.
     MraiTrustsStamp,
-    /// A change held back behind a route that turns out too large to send
-    /// waits for the interval all the same.
-    MraiHoldOutlivesWithheld,
 
     // daemon/originated_limit.rs
     /// The count of routes that `GetOriginationLimits` reads moves as soon as a
@@ -229,6 +226,9 @@ pub(crate) enum Mutant {
     /// prefixes is held back for the prefixes the walk marks next, and a
     /// window too small to fill one is started anyway, as before ADR-068.
     OpenUpdatesFlushed,
+    /// A change held back behind a route that turns out too large to send
+    /// waits for the interval all the same.
+    MraiHoldOutlivesWithheld,
     /// The pump sets a session's outbound gauges by name after every turn,
     /// as before #509: eight series looked up, and the peer's address
     /// formatted, each time.
