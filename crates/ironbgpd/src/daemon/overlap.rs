@@ -18,15 +18,29 @@
 //! goes, ahead of its place in the queue. Announcements never wait, so no two
 //! routes can wait for each other.
 //!
+//! # Rule 2: a replacement inherits
+//!
+//! When a route is withdrawn while unsent, what overlaps it takes over from it,
+//! and takes its time, if that is earlier ([`FamilyQueue::lose`]): the routes
+//! inside it as a whole, the nearest one around it for that part only
+//! (`UnsentIndex::inherit`). Losses take effect once everything announced in the
+//! same step is in the index, so that a replacement made with the loss inherits
+//! too. A route that is found to have no business at the peer, when a walk or a
+//! waiting withdrawal visits it, is lost in the same way.
+//!
 //! # What a walk has yet to visit
 //!
 //! That is unsent too, since the walk was asked for, but is not in the index. A
 //! withdrawal does not wait for the walk to come by: in its turn it visits the
 //! routes that overlap it, that a walk as old as it has yet to reach, and that
 //! the peer does not hold ([`FamilyQueue::look`]). Found owed, they are in the
-//! index. It looks at each route once, for each walk: a route too large for an
+//! index. A walk takes the time of a route that is lost, as an unsent route does,
+//! if it has yet to visit something that takes over.
+//!
+//! A withdrawal looks at each route once, for each walk: a route too large for an
 //! UPDATE leaves the Adj-RIB-Out again, and a withdrawal that kept going back to
-//! it would do so for ever.
+//! it would do so for ever. And one made before the export policy last changed is
+//! evaluated again, once, before it goes: the change may have put the route back.
 
 use std::collections::{HashSet, VecDeque};
 use std::time::Instant;
@@ -42,6 +56,12 @@ use crate::outbound::{DecisionKind, OutboundDecision};
 /// work per turn only: the next turn goes on with the next one.
 pub(crate) const WAITING_CHECKS: usize = 64;
 
+/// How many routes of the table a loss looks at to see whether a walk has yet to
+/// visit one that takes over ([`FamilyQueue::lose`]). If there are more, it is
+/// taken that there is one: the walk is then treated as older than it has to be,
+/// which can only make a withdrawal wait longer.
+const LOSS_LOOKS: usize = 64;
+
 /// A family's table, and what export policy makes of a prefix of it now:
 /// `evaluate` puts that in the Adj-RIB-Out and says what changed.
 pub(super) struct Table<'a, A: IpAddress> {
@@ -56,7 +76,12 @@ pub(super) struct Passes<A: IpAddress> {
     walk: Option<TableWalk<A>>,
     /// When the pass to follow was asked for.
     follow_up: Option<u64>,
+    /// When the export policy last changed.
+    policy_at: u64,
 }
+
+/// A route withdrawn while unsent, and since when it was.
+type Loss<A> = (Nlri<A>, u64);
 
 impl<A: IpAddress> Passes<A> {
     /// Since when `nlri` has been unsent because a pass has yet to visit it:
@@ -97,7 +122,9 @@ pub(super) fn may_go<A: IpAddress>(
     nlri: Nlri<A>,
     time: u64,
 ) -> bool {
-    !passes.may_overlap(nlri, time) && unsent.blocking(nlri, time).next().is_none()
+    time >= passes.policy_at
+        && !passes.may_overlap(nlri, time)
+        && unsent.blocking(nlri, time).next().is_none()
 }
 
 /// The withdrawals of one family that wait, in the order of their turns.
@@ -228,17 +255,24 @@ impl<A: IpAddress> FamilyQueue<A> {
         Passes {
             walk: self.walk,
             follow_up: self.follow_up.map(|_| self.follow_up_since),
+            policy_at: self.policy_at,
         }
     }
 
     /// Marks `decisions`, made outside a walk and already applied to `adj`, as
     /// owed: one step. `at` is now, for the age of what is pending.
     ///
-    /// A decision that changes nothing can still concern a prefix that is
-    /// pending: the change took it back to the route the peer holds, so the
-    /// announcement is not owed any more.
-    pub(crate) fn apply<D>(&mut self, adj: &AdjRibOut<A>, decisions: &[D], at: Instant)
-    where
+    /// A decision that changes nothing matters too, if the prefix is pending:
+    /// the change took it back to the route the peer holds, so the announcement
+    /// is not owed any more. Or if a walk has yet to visit it: a route that was
+    /// to be sent then is gone.
+    pub(crate) fn apply<D>(
+        &mut self,
+        adj: &AdjRibOut<A>,
+        loc_rib: &LocRib<A>,
+        decisions: &[D],
+        at: Instant,
+    ) where
         D: OutboundDecision<Addr = A>,
     {
         if decisions.is_empty() {
@@ -246,21 +280,30 @@ impl<A: IpAddress> FamilyQueue<A> {
         }
         let time = self.tick();
         let passes = self.passes();
+        let mut lost = Vec::new();
         self.changes.begin_batch(at);
         for decision in decisions {
             let nlri = decision.prefix().masked();
             let kind = decision.kind();
+            let come = passes.unvisited_since(nlri);
             if kind != DecisionKind::NoChange {
                 self.mark_change(nlri);
-            } else if !self.is_pending(&nlri) {
+            } else if come.is_none() && !self.is_pending(&nlri) {
                 continue;
             }
-            let come = passes.unvisited_since(nlri);
             let since = come.map_or(time, |come| come.min(time));
-            self.track(adj, nlri, since);
+            self.track(adj, nlri, since, &mut lost);
+            if let Some(come) = come
+                && !adj.contains(&nlri)
+            {
+                lost.push((nlri, come));
+            }
             if kind == DecisionKind::Withdraw {
                 self.set_withdrawn(&nlri, time);
             }
+        }
+        for loss in lost {
+            self.lose(adj, loc_rib, loss);
         }
     }
 
@@ -269,14 +312,24 @@ impl<A: IpAddress> FamilyQueue<A> {
     pub(crate) fn visited(
         &mut self,
         adj: &AdjRibOut<A>,
+        loc_rib: &LocRib<A>,
         nlri: Nlri<A>,
         kind: DecisionKind,
         since: u64,
     ) {
+        if kind == DecisionKind::NoChange && !adj.contains(&nlri) {
+            // It was to be sent, as far as anything knew, since `since`.
+            self.lose(adj, loc_rib, (nlri, since));
+            return;
+        }
         if kind == DecisionKind::NoChange && !self.is_pending(&nlri) {
             return;
         }
-        self.track(adj, nlri, since);
+        let mut lost = Vec::new();
+        self.track(adj, nlri, since, &mut lost);
+        for loss in lost {
+            self.lose(adj, loc_rib, loss);
+        }
         if kind == DecisionKind::Withdraw {
             let now = self.tick();
             self.set_withdrawn(&nlri, now);
@@ -287,17 +340,44 @@ impl<A: IpAddress> FamilyQueue<A> {
     /// announcement, if so since `since` or whatever it was owed since before.
     /// A withdrawal that waits and is not owed any more is offered again, as
     /// whatever is owed in its place.
-    fn track(&mut self, adj: &AdjRibOut<A>, nlri: Nlri<A>, since: u64) {
+    ///
+    /// If an announcement was owed and the route is gone, adds it to `lost`, and
+    /// the part of it that had been unsent for longer, if there was one.
+    fn track(&mut self, adj: &AdjRibOut<A>, nlri: Nlri<A>, since: u64, lost: &mut Vec<Loss<A>>) {
         let owes = adj.owes(&nlri);
         if owes == Owes::Announcement {
             self.unsent.insert(nlri, since);
-        } else {
-            self.unsent.remove(nlri);
+        } else if let Some(was) = self.unsent.remove(nlri)
+            && !adj.contains(&nlri)
+        {
+            lost.push((nlri, was.since));
+            lost.extend(was.part.map(|part| (part.prefix, part.since)));
         }
         if owes != Owes::Withdrawal && self.waiting.contains(&nlri) {
             self.waiting.remove(&nlri);
             self.walked.offer_again(&nlri);
             self.changes.offer_again(&nlri);
+        }
+    }
+
+    /// Rule 2: `loss` was withdrawn while unsent, and what overlaps it, and is
+    /// unsent, takes over. That may be a route a pass has yet to visit: then the
+    /// pass takes its time.
+    fn lose(&mut self, adj: &AdjRibOut<A>, loc_rib: &LocRib<A>, loss: Loss<A>) {
+        let (gone, since) = loss;
+        self.unsent.inherit(gone, since);
+        if let Some(walk) = self.walk.filter(|walk| walk.since > since)
+            && takes_over(adj, loc_rib, gone, Some(&walk))
+        {
+            self.walk = Some(TableWalk { since, ..walk });
+            self.passes_seen += 1;
+        }
+        if self.follow_up.is_some()
+            && self.follow_up_since > since
+            && takes_over(adj, loc_rib, gone, None)
+        {
+            self.follow_up_since = since;
+            self.passes_seen += 1;
         }
     }
 
@@ -345,6 +425,12 @@ impl<A: IpAddress> FamilyQueue<A> {
             let Some(nlri) = self.waiting.at(at) else {
                 break;
             };
+            if self.withdrawn(&nlri) < self.policy_at && self.renew(adj, table, nlri) {
+                if budget.pace(1) {
+                    break;
+                }
+                continue;
+            }
             at += 1;
             let time = self.withdrawn(&nlri);
             let looked = self.look(adj, table, nlri, time, most, budget);
@@ -382,6 +468,23 @@ impl<A: IpAddress> FamilyQueue<A> {
                 needed_by: None,
             }
         }
+    }
+
+    /// The withdrawal of `nlri`, which waits, was made before the export policy
+    /// last changed: whether the change put the route back is asked now, as the
+    /// walk that the change began may not have come by. Returns whether the
+    /// withdrawal is not owed any more; if it is, it was made now.
+    fn renew(&mut self, adj: &mut AdjRibOut<A>, table: &mut Table<'_, A>, nlri: Nlri<A>) -> bool {
+        let now = self.tick();
+        self.set_withdrawn(&nlri, now);
+        if table.loc_rib.best(&nlri).is_none() {
+            return false;
+        }
+        (table.evaluate)(nlri, adj);
+        let come = self.passes().unvisited_since(nlri);
+        let since = come.map_or(self.policy_at, |come| come.min(self.policy_at));
+        self.track(adj, nlri, since, &mut Vec::new());
+        !self.waiting.contains(&nlri)
     }
 
     /// Some of `turn`'s prefixes were sent.
@@ -479,12 +582,46 @@ impl<A: IpAddress> FamilyQueue<A> {
         hold_work(HoldUnit::Visited, 1);
         budget.spend(1);
         if (table.evaluate)(nlri, adj) != DecisionKind::Announce {
+            self.lose(adj, table.loc_rib, (nlri, come));
             return 0;
         }
         self.mark_walked(nlri, false);
-        self.track(adj, nlri, come);
+        self.track(adj, nlri, come, &mut Vec::new());
         1
     }
+}
+
+/// Whether a pass has yet to visit a route that overlaps `gone` and that the
+/// peer does not hold: `walk`, or the pass to follow, which visits everything.
+/// `true` also if that takes more than [`LOSS_LOOKS`] looks to find out.
+fn takes_over<A: IpAddress>(
+    adj: &AdjRibOut<A>,
+    loc_rib: &LocRib<A>,
+    gone: Nlri<A>,
+    walk: Option<&TableWalk<A>>,
+) -> bool {
+    let ahead = |nlri| walk.is_none_or(|walk| walk.is_ahead(nlri));
+    let around = (0..=gone.prefix_len()).any(|len| {
+        let nlri = Nlri::new(gone.prefix().ip(), len)
+            .expect("no longer than a valid length")
+            .masked();
+        ahead(nlri) && loc_rib.best(&nlri).is_some() && !adj.peer_holds(&nlri)
+    });
+    if around {
+        return true;
+    }
+    let from = walk.and_then(|walk| walk.cursor).max(Some(gone.masked()));
+    let mut looks = 0;
+    for nlri in loc_rib
+        .best_prefixes_after(from)
+        .take_while(|nlri| gone.prefix().covers(&nlri.prefix()) && ahead(*nlri))
+    {
+        looks += 1;
+        if looks > LOSS_LOOKS || !adj.peer_holds(&nlri) {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]

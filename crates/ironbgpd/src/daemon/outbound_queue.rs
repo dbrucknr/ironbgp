@@ -1088,13 +1088,16 @@ pub(crate) struct FamilyQueue<A: IpAddress> {
     /// count of steps. Everything marked from one set of buffers is one step
     /// ([`apply`](Self::apply)), and so is each walk asked for.
     pub(crate) clock: u64,
+    /// When the export policy last changed, which began a re-evaluation
+    /// ([`clock`](Self::clock)).
+    pub(crate) policy_at: u64,
     /// The announcements owed, each with since when, for [`super::overlap`].
     /// Exactly the prefixes for which `AdjRibOut::owes` says so, whenever the
     /// coalescing buffers have been applied.
     pub(crate) unsent: UnsentIndex<A>,
     /// The withdrawals that wait for overlapping announcements, taking turns.
     pub(crate) waiting: Waiting<A>,
-    /// Changes whenever a pass begins: what there is to visit for a
+    /// Changes whenever a pass begins or takes an earlier time: what there is to visit for a
     /// withdrawal that waits is then to be looked at afresh.
     pub(crate) passes_seen: u64,
     /// Prefixes changed, and so marked as changes, while the initial walk had
@@ -1135,6 +1138,7 @@ impl<A: IpAddress> Default for FamilyQueue<A> {
             follow_up: None,
             follow_up_since: 0,
             clock: 0,
+            policy_at: 0,
             unsent: UnsentIndex::new(),
             waiting: Waiting::default(),
             passes_seen: 0,
@@ -1176,6 +1180,9 @@ impl<A: IpAddress> FamilyQueue<A> {
         debug_assert_ne!(mode, WalkMode::Initial, "use start_initial_walk");
         let now = self.tick();
         self.passes_seen += 1;
+        if mode == WalkMode::Reevaluate {
+            self.policy_at = now;
+        }
         match self.walk.as_mut() {
             None => self.walk = Some(TableWalk::new(mode, end, now)),
             #[cfg(test)]

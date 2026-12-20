@@ -297,10 +297,12 @@ impl DaemonState {
             return;
         };
         if let Some(adj) = self.adj_ribs_out.get(&peer_ip) {
-            queue.v4.apply(adj, &decisions, now);
+            queue.v4.apply(adj, &self.rib.loc_rib, &decisions, now);
         }
         if let Some(adj) = self.adj_ribs_out_v6.get(&peer_ip) {
-            queue.v6.apply(adj, &decisions_v6, now);
+            queue
+                .v6
+                .apply(adj, &self.rib.loc_rib_v6, &decisions_v6, now);
         }
     }
 

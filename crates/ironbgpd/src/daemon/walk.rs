@@ -241,9 +241,12 @@ fn step<A: IpAddress>(
             }
             queue.mark_walked(nlri, held);
         }
-        queue.visited(adj, nlri, kind, walk.since);
         walk.cursor = Some(nlri);
         walk.walked += 1;
+        queue.walk = Some(walk);
+        queue.visited(adj, loc_rib, nlri, kind, walk.since);
+        // The visit can have made the walk older (`FamilyQueue::lose`).
+        walk = queue.walk.unwrap_or(walk);
         stepped.visited += 1;
         super::outbound_queue::hold_work(super::outbound_queue::HoldUnit::Visited, 1);
         budget.spend(1);
