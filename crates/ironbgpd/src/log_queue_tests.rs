@@ -653,3 +653,42 @@ fn a_thread_is_marked_while_it_holds_the_lock() {
     log(&queue, Level::INFO, "a line");
     assert!(!in_use_here());
 }
+
+/// After a panic with the queue's lock held, a flush still waits for the lines
+/// to be written (ADR-098: the log goes on). `Condvar::wait_timeout_while`
+/// returns at the first wake-up once the lock is poisoned, so a flush ended as
+/// soon as the writing thread took the lines or wrote part of them, and the
+/// process exited with the rest unwritten.
+///
+/// There is no writing thread: the line stays queued, and the test wakes the
+/// flush as the writing thread does, with each piece of progress, until the
+/// flush ends.
+#[test]
+fn after_a_panic_with_the_lock_held_a_flush_still_waits_for_the_lines() {
+    let queue = LogQueue::new(LIMIT);
+    let panicked = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        queue.panic_with_the_lock_held();
+    }));
+    assert!(panicked.is_err());
+    assert!(
+        queue.queue.is_poisoned(),
+        "the control: the lock is poisoned"
+    );
+    log(&queue, Level::INFO, "not written");
+
+    let within = Duration::from_millis(200);
+    let (flushed, took) = std::thread::scope(|threads| {
+        let flush = threads.spawn(|| {
+            let start = Instant::now();
+            (queue.flush(within), start.elapsed())
+        });
+        while !flush.is_finished() {
+            queue.progressed();
+            std::thread::yield_now();
+        }
+        flush.join().unwrap()
+    });
+    assert!(!flushed, "flushed a line nothing wrote, after {took:?}");
+    assert!(took >= within, "gave up early");
+    assert_eq!(queue.usage().waiting, "not written\n".len() as u64);
+}
