@@ -114,11 +114,13 @@ Read each gate's current state at the link, not here.
 | [PR-1], full-table outbound | A large table works but isn't qualified |
 | [PR-2], management plane | Certificates and client lists are read only at startup, so rotating one is a restart |
 | [PR-3], shutdown | How long the router takes to read a Cease at full table isn't measured. A lost required task sends no NOTIFICATION ([#343]); kernel routes at a stop are proved only in-process ([#342]) |
+| [PR-5], supervision | A dead session task is replaced, but some background tasks aren't watched yet, and failure injection on a deployed daemon is outstanding |
 | [PR-6] and [#286], soak | The 24-hour run is outstanding |
 | [PR-7], restart | Originated routes are lost, and no hardware router has been observed |
 | [PR-8], compatibility | None is promised between versions. This page doesn't meet that gate |
 | [PR-12], kernel routes | Only with `fib_install = true` |
 | [PR-13], limit on originated routes | Off until set. Not shown at the pilot's router |
+| Next hop at the router ([ADR-018]) | Shown at receiving FRR and BIRD, [not at your router][interop]. `GetExportStatus` shows what each peer was sent, not what it installed |
 | [#277], block and unblock | Shown on a virtual FRR router, judged by traffic. Not at your router: that is #287 |
 | [#287], the router | The critical scenarios have not run on its hardware |
 | [#285], two speakers | [Rollback beside the incumbent](#beside-the-incumbent) relies on a block staying while either announces it |
@@ -126,9 +128,10 @@ Read each gate's current state at the link, not here.
 
 Go only when each box is ticked; record who ticked it and when.
 
-- [ ] The private description is filled in: at least `speakers`, `failure_policy` (speaker and
-      router rows), `block_latency`, `unblock_latency`, `management_exposure`, `router_software`,
-      `routes`, `router_limits` and `graceful_restart`.
+- [ ] Every row of the private description is answered, by the network team where it is about the
+      router. A remaining `unknown` is accepted in writing, and there is none in `speakers`,
+      `failure_policy` (speaker and router rows), `block_latency`, `unblock_latency`,
+      `management_exposure`, `router_software` or `routes`.
 - [ ] Every open gate above is closed, or accepted in writing with an owner and an expiry date
       ([evidence checklist][checklist]).
 - [ ] Peak blocks < `max_originated_routes_v4`/`_v6` < the router's maximum-prefix limit, with
@@ -326,6 +329,8 @@ private.
 [PR-1]: https://github.com/dbrucknr/ironbgp/blob/main/PRODUCTION_READINESS.md#pr-1-bound-control-plane-stalls-under-production-load
 [PR-2]: https://github.com/dbrucknr/ironbgp/blob/main/PRODUCTION_READINESS.md#pr-2-secure-the-management-plane
 [PR-3]: https://github.com/dbrucknr/ironbgp/blob/main/PRODUCTION_READINESS.md#pr-3-implement-coordinated-startup-and-graceful-shutdown
+[PR-5]: https://github.com/dbrucknr/ironbgp/blob/main/PRODUCTION_READINESS.md#pr-5-supervise-required-background-tasks-and-expose-meaningful-readiness
+[interop]: https://github.com/dbrucknr/ironbgp/blob/main/PRODUCTION_READINESS.md#interoperability-evidence-on-record
 [PR-6]: https://github.com/dbrucknr/ironbgp/blob/main/PRODUCTION_READINESS.md#pr-6-produce-sustained-churn-and-soak-evidence
 [PR-7]: https://github.com/dbrucknr/ironbgp/blob/main/PRODUCTION_READINESS.md#pr-7-define-persistence-and-restart-semantics-for-operator-mutations
 [PR-8]: https://github.com/dbrucknr/ironbgp/blob/main/PRODUCTION_READINESS.md#pr-8-define-compatibility-upgrade-and-rollback-contracts
