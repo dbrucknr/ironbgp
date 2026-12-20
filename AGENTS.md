@@ -8,8 +8,9 @@ oracles, and evidence. Keep deployment claims and remaining gates in
 `PRODUCTION_READINESS.md`; record durable design decisions in `DECISIONS.md`.
 
 Before writing or reviewing a test that involves time, concurrency, a peer, a
-port or a negative control, read [TESTING_LESSONS.md](TESTING_LESSONS.md): the
-mistakes this project's tests actually made, and how to check for each.
+port or a negative control, read the matching
+[lessons in TESTING.md](TESTING.md#lessons): the mistakes this project's tests
+actually made, and how to check for each. A table there says which ones apply.
 
 ## When to open an issue
 

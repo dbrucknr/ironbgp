@@ -748,21 +748,19 @@ pub fn forwarding_summary_command(f: Family) -> String {
     format!("{} summary", forwarding_command(f))
 }
 
-/// Compares the forwarding table's routes from the routing process (type
-/// `user`) with `accepted`: exactly those prefixes discard, and the only
-/// other routes are the lab's default route to the sink and Junos's own
-/// multicast group.
+/// The forwarding table's routes from the routing process (type `user`)
+/// with a discard next hop, and any other that is neither the default route
+/// nor Junos's own multicast group.
 ///
 /// # Errors
 ///
-/// When a reply is not whole (the table must hold as many `user` routes as
-/// its summary counts), or the routes are not those.
-pub fn installed(
+/// When a reply is not whole: the table must hold as many `user` routes as
+/// its summary counts.
+pub fn discarded(
     f: Family,
-    accepted: &BTreeSet<Net>,
     table_text: &str,
     summary_text: &str,
-) -> Result<String, String> {
+) -> Result<(BTreeSet<Net>, Vec<String>), String> {
     let parse = |what: &str, text: &str| -> Result<Value, String> {
         let v: Value =
             serde_json::from_str(text).map_err(|e| format!("{what}: not one JSON reply: {e}"))?;
@@ -831,6 +829,25 @@ pub fn installed(
             "the forwarding table reply holds {held} user routes, Junos counts {counted}: not the whole table"
         ));
     }
+    Ok((discard, other))
+}
+
+/// Compares the forwarding table's routes from the routing process (type
+/// `user`) with `accepted`: exactly those prefixes discard, and the only
+/// other routes are the lab's default route to the sink and Junos's own
+/// multicast group.
+///
+/// # Errors
+///
+/// When a reply is not whole (the table must hold as many `user` routes as
+/// its summary counts), or the routes are not those.
+pub fn installed(
+    f: Family,
+    accepted: &BTreeSet<Net>,
+    table_text: &str,
+    summary_text: &str,
+) -> Result<String, String> {
+    let (discard, other) = discarded(f, table_text, summary_text)?;
     let missing: Vec<String> = accepted
         .difference(&discard)
         .map(ToString::to_string)
@@ -880,7 +897,7 @@ fn control(f: Family) -> IpAddr {
 }
 
 /// The first usable address of `p`.
-fn address_in(p: &Net) -> IpAddr {
+pub(crate) fn address_in(p: &Net) -> IpAddr {
     match p.addr {
         IpAddr::V4(a) if p.len < 32 => IpAddr::V4((u32::from(a) | 1).into()),
         IpAddr::V6(a) if p.len < 128 => IpAddr::V6((u128::from(a) | 1).into()),

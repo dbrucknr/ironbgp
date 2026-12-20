@@ -73,7 +73,7 @@ are here to do.
 - **Contributor route** (about three hours, plus the lab): every chapter in
   order, with the code tours. Before your first change, also read the
   project's [engineering principles](https://github.com/dbrucknr/ironbgp/blob/main/ENGINEERING_PRINCIPLES.md),
-  the [testing lessons](https://github.com/dbrucknr/ironbgp/blob/main/TESTING_LESSONS.md)
+  the [testing lessons](https://github.com/dbrucknr/ironbgp/blob/main/TESTING.md#lessons)
   and the [contributing guide](https://github.com/dbrucknr/ironbgp/blob/main/CONTRIBUTING.md).
 
 ## How each chapter works

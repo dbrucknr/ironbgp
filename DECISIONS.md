@@ -1711,7 +1711,7 @@ flush), and BIRD logged no removal of a wanted block only with the setting after
 
 **The budget.** `D + S + P + C` must fit comfortably inside `RT` (validation refuses
 `replay_timeout ≥ RT` with the setting on, but cannot know `D`, `S` or `C`), and `R + E` inside
-`ST`. The operator questions are in `PILOT_RUNBOOK.md` section 6.
+`ST`. The operator questions are in `docs/src/deploy/pilot.md`.
 
 ### Alternatives
 
@@ -1761,7 +1761,7 @@ Accepted by the owner. It is recorded here and as an operational boundary in
   raises an alarm.
 - **Mitigation.** It needs an operator to act. On `planned_restart_record_stuck` with "NOT
   tainted", delete the record before the next start, or turn the setting off until it is gone
-  (`PILOT_RUNBOOK.md` section 5).
+  (`docs/src/deploy/pilot.md`).
 
 ### Consequences
 
@@ -1796,7 +1796,7 @@ the restart window is removed.
 
 **The defect.** R came from `[daemon] restarting` alone, for `graceful_restart_time` seconds after
 startup. With the pilot's `forwarding_state_after_crash = "replay"` and `restarting = false`
-(`PILOT_RUNBOOK.md`), the first OPEN after a crash carried F = 1 with R = 0: a claim that the
+(`docs/src/deploy/pilot.md`), the first OPEN after a crash carried F = 1 with R = 0: a claim that the
 forwarding state was preserved "during the previous BGP restart" (RFC 4724 §3) from a speaker that
 said it had not restarted. The same held after a recorded planned restart (decision 1 above) and
 after a crash with an intact store (ADR-073).
@@ -5377,6 +5377,11 @@ what peers and controllers send. The per-UPDATE summary (`daemon/route.rs`) and 
   §6.8) are logged the same way, with `connection="collision_candidate"` and no
   `fsm_state`: the candidate has no FSM of its own.
 
+*Amended 2026-12-19:* after a Hard Reset, `notification` also names the NOTIFICATION it
+carries, in both lines (`Cease/Hard Reset (Cease/Maximum Number of Prefixes Reached)`);
+`error_code` and `error_subcode` stay those on the wire. `prefix_limit` gives the family and
+bound a maximum-prefix Cease states (RFC 4486 §4).
+
 *Amended 2026-12-18 (#636, ADR-095):* also `connection to the peer failed`, INFO or DEBUG, for
 a connection that fails before Established.
 
@@ -6491,7 +6496,7 @@ proves too large to send is released at once.
 A changed route toward an eBGP peer could wait up to about 45 s (issue #512): the
 interval was a constant 30 s, and held routes were released by a timer that ticked
 every 15 s, so a hold that ended just after a tick waited for the next. There was no
-setting. The API-driven origination profile (`ROUTE_ORIGINATION_PROFILE.md`) has a
+setting. The API-driven origination profile (`docs/src/deploy/pilot.md`) has a
 provisional `block_latency` target of 5 s. The owner's direction for the issue:
 "follow the RFCs, or what other daemons do."
 
@@ -6589,7 +6594,7 @@ provisional `block_latency` target of 5 s. The owner's direction for the issue:
      announcement of its prefix, and the profile's target for a new block or a
      changed one is 5 s. The controller is the only source of change, so the
      flapping that MRAI damps is a controller problem, which
-     `ROUTE_ORIGINATION_PROFILE.md` addresses where the controller is.
+     `docs/src/deploy/pilot.md` addresses where the controller is.
    - None toward iBGP is also §9.2.1.1's option (b), "SHOULD NOT apply to routes
      sent to internal peers".
 

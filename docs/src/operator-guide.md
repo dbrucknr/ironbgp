@@ -379,7 +379,7 @@ keeps the blocks already in place:
 
 | Reached first | What happens |
 |---|---|
-| The router's maximum-prefix limit for this session | The router resets the session and drops **every** route from it |
+| The router's maximum-prefix limit for this session | By default Cisco IOS XR and FRR end the session, drop **every** route from it, both families, and stay down until someone runs `clear bgp` there. Junos only logs; with `teardown` it drops every route and then flaps |
 | This host's memory | The process is killed, and **every** originated route goes with it |
 | `max_originated_routes_v4` / `_v6` | The call that would pass it is refused whole with `RESOURCE_EXHAUSTED`; every route already originated stays, and withdrawals are still accepted |
 
@@ -398,6 +398,27 @@ The two families are counted apart. `/readyz` reports
 daemon keeps its routes, but after the restart the controller's replay is refused
 past the new limit, and the blocks that do not fit are not placed.
 
+What to set on both sides, so that too many blocks never cost the ones in place
+([shown in the lab](https://github.com/dbrucknr/ironbgp/blob/main/lab/frr-judge/README.md#the-routers-maximum-prefix-limit-limits)
+on FRR, Cisco XRd and Juniper vJunos-router):
+
+- **Here**: both limits below the router's, by more than the largest
+  replacement. A controller that announces new blocks before it withdraws the
+  old ones needs room for both at once, or the call is refused; it can also
+  withdraw first, or replace in smaller calls. Keep `automatic_retry_limit = 0`.
+- **On the router**, as a second line of defence, an action that keeps the
+  session: `maximum-prefix N discard-extra-paths` on IOS XR (not together with
+  `soft-reconfiguration inbound`), `accepted-prefix-limit { maximum N;
+  drop-excess P; }` on Junos. A dropped block is **not placed, and nothing here
+  says so**: it stays missing, even announced again, until the router asks for
+  the routes (a soft clear inbound). Where policy requires a teardown, give it a
+  time after which the session may return (`restart`, `idle-timeout`).
+- **Alert on the session being down**: `/readyz` stays ready. The log lines
+  `NOTIFICATION received` and `session down` name the cause, `Cease/Maximum
+  Number of Prefixes Reached`; with Graceful Restart on, it may come inside a
+  Hard Reset and is then shown in parentheses after it. First withdraw below the
+  router's limit; then clear the session there if it does not return.
+
 **`connect_retry_time = 5` and `automatic_retry_limit = 0`.** After a lost
 session the daemon dials again after `idle_hold_time` (1 s, doubling to 60 s
 for a session that keeps failing). A dial that fails waits
@@ -407,7 +428,7 @@ the session with a Cease ten times in a row (say, during maintenance), the
 daemon stops trying until someone calls `StartPeer`. With one router per
 daemon, `0` keeps it trying; this departs from RFC 4486 §4's SHOULD, so pair
 it with a session-down alert
-([PILOT_RUNBOOK.md, Configuration review](https://github.com/dbrucknr/ironbgp/blob/main/PILOT_RUNBOOK.md#2-configuration-review)
+([Pilot, Reconnecting](deploy/pilot.md#reconnecting)
 has the reasoning).
 
 **`max_prefixes_v4/_v6`.** Over the limit, the session is closed with Cease /
@@ -1147,7 +1168,7 @@ router that helps, the router keeps its copy meanwhile. What to set on both
 sides, the time budget, how to rehearse it and what goes wrong:
 [Set up Graceful Restart](deploy/graceful-restart.md). The procedure for a
 pilot:
-[PILOT_RUNBOOK.md, Planned restart and upgrade](https://github.com/dbrucknr/ironbgp/blob/main/PILOT_RUNBOOK.md#5-planned-restart-and-upgrade).
+[Pilot, Planned restart and upgrade](deploy/pilot.md#planned-restart-and-upgrade).
 
 ### Upgrades and rollback
 
@@ -1286,7 +1307,6 @@ issues are on [GitHub](https://github.com/dbrucknr/ironbgp/issues).
 |---|---|
 | Every configuration key | [crates/ironbgpd/README.md](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#configuration) |
 | What survives a restart, the reconcile loop, the replay hold | [PERSISTENCE.md](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/PERSISTENCE.md) |
-| Running beside an existing speaker: go/no-go, rollout, rollback | [PILOT_RUNBOOK.md](https://github.com/dbrucknr/ironbgp/blob/main/PILOT_RUNBOOK.md) |
-| Describing your deployment's parameters | [ROUTE_ORIGINATION_PROFILE.md](https://github.com/dbrucknr/ironbgp/blob/main/ROUTE_ORIGINATION_PROFILE.md) |
+| Describing your deployment, and running beside an existing speaker: go/no-go, rollout, rollback | [Pilot](deploy/pilot.md) |
 | Why it behaves as it does | [DECISIONS.md](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md) |
 | A hands-on course with a lab router | [Learn ironbgp](learn/index.md) |

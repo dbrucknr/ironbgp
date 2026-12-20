@@ -196,7 +196,7 @@ pub(crate) fn route_to_proto(
     }
 }
 
-/// A Loc-RIB prefix, for `list_routes` to page through.
+/// A Loc-RIB prefix of either family.
 #[derive(Clone, Copy)]
 enum Key {
     V4(ironbgp_types::Nlri<Ipv4Addr>),
@@ -1227,20 +1227,31 @@ impl RibService for RibServiceImpl {
         request: Request<ListCandidatesRequest>,
     ) -> Result<Response<ListRoutesResponse>, Status> {
         let prefix = request.into_inner().prefix;
-        let nlri = parse_nlri(&prefix)?;
+        let nlri = if is_ipv6_prefix(&prefix) {
+            Key::V6(parse_nlri_v6(&prefix)?)
+        } else {
+            Key::V4(parse_nlri(&prefix)?)
+        };
 
         // Under the guard, as in `get_best_route`.
         let guard = crate::lock_timing::read_timed(&self.state, "grpc_read").await;
         let snap = &guard.rib;
-        let routes: Vec<Route> = snap
-            .loc_rib
-            .candidates(&nlri)
-            .map(|map| {
-                map.iter()
-                    .map(|(peer_id, route)| route_to_proto(*peer_id, route.nlri, route))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let routes: Vec<Route> = match nlri {
+            Key::V4(nlri) => snap
+                .loc_rib
+                .candidates(&nlri)
+                .into_iter()
+                .flatten()
+                .map(|(peer_id, route)| route_to_proto(peer_id, route.nlri, route))
+                .collect(),
+            Key::V6(nlri) => snap
+                .loc_rib_v6
+                .candidates(&nlri)
+                .into_iter()
+                .flatten()
+                .map(|(peer_id, route)| route_v6_to_proto(peer_id, route.nlri, route))
+                .collect(),
+        };
 
         Ok(Response::new(ListRoutesResponse {
             routes,
@@ -5024,18 +5035,109 @@ mod tests {
         assert_eq!(routes[0].peer_address, "10.0.0.2");
     }
 
-    #[tokio::test]
-    async fn test_list_candidates_invalid_cidr_returns_invalid_argument() {
+    /// Both families, each with two peers' routes for one prefix, so that a
+    /// route that is not the best is there to be missed.
+    async fn two_candidates_per_family() -> RibServiceImpl {
         let state = arc_state(65001, &[]);
-        let svc = RibServiceImpl { state };
+        {
+            let mut s = state.write().await;
+            for ip in ["10.0.0.2", "10.0.0.3"] {
+                let v4 = route_igp(nlri("198.51.100.0/24"), PeerType::External);
+                s.rib_insert_v4(peer(ip), v4);
+                let v6 = route_v6_igp(nlri6("2001:db8:1::/48"), PeerType::External);
+                s.rib_insert_v6(peer6(ip), v6);
+            }
+        }
+        RibServiceImpl { state }
+    }
 
-        let err = svc
-            .list_candidates(Request::new(ListCandidatesRequest {
-                prefix: "bad".into(),
-            }))
-            .await
-            .unwrap_err();
-        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    async fn candidates(
+        svc: &RibServiceImpl,
+        prefix: &str,
+    ) -> Result<Vec<proto::Route>, tonic::Status> {
+        let request = ListCandidatesRequest {
+            prefix: prefix.into(),
+        };
+        let mut routes = svc
+            .list_candidates(Request::new(request))
+            .await?
+            .into_inner()
+            .routes;
+        routes.sort_by(|a, b| a.peer_address.cmp(&b.peer_address));
+        Ok(routes)
+    }
+
+    /// Every peer's route, for a prefix of either family. With host bits set
+    /// it names the same destination: "the value of the trailing bits is
+    /// irrelevant" (RFC 4271 §4.3; RFC 4760 §5 says the same).
+    #[tokio::test]
+    async fn list_candidates_returns_every_peers_route_in_both_families() {
+        let svc = two_candidates_per_family().await;
+        for (asked, stored, next_hop) in [
+            ("198.51.100.0/24", "198.51.100.0/24", "10.0.0.1"),
+            ("198.51.100.77/24", "198.51.100.0/24", "10.0.0.1"),
+            ("2001:db8:1::/48", "2001:db8:1::/48", "2001:db8::1"),
+            ("2001:db8:1::77/48", "2001:db8:1::/48", "2001:db8::1"),
+        ] {
+            let routes = candidates(&svc, asked).await.expect(asked);
+            let got: Vec<_> = routes
+                .iter()
+                .map(|r| {
+                    (
+                        r.peer_address.as_str(),
+                        r.prefix.as_str(),
+                        r.next_hop.as_str(),
+                    )
+                })
+                .collect();
+            let want = [
+                ("10.0.0.2", stored, next_hop),
+                ("10.0.0.3", stored, next_hop),
+            ];
+            assert_eq!(got, want, "{asked}");
+        }
+    }
+
+    /// A valid prefix nobody announced is an empty list, not an error: also
+    /// one that only covers, or is covered by, an announced prefix.
+    #[tokio::test]
+    async fn list_candidates_of_an_absent_prefix_is_empty_in_both_families() {
+        let svc = two_candidates_per_family().await;
+        for prefix in [
+            "203.0.113.0/24",
+            "198.51.100.0/25",
+            "198.51.0.0/16",
+            "2001:db8:2::/48",
+            "2001:db8:1::/64",
+            "2001:db8::/32",
+        ] {
+            assert_eq!(
+                candidates(&svc, prefix).await.expect(prefix),
+                [],
+                "{prefix}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn list_candidates_refuses_a_malformed_prefix_and_names_it() {
+        let svc = two_candidates_per_family().await;
+        for prefix in [
+            "",
+            "bad",
+            "198.51.100.0",
+            "198.51.100.0/33",
+            "2001:db8:1::",
+            "2001:db8:1::/129",
+            "2001:db8:1:::/48",
+        ] {
+            let refused = candidates(&svc, prefix).await.expect_err(prefix);
+            assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{prefix}");
+            assert!(
+                refused.message().contains(&format!("'{prefix}'")),
+                "{refused}"
+            );
+        }
     }
 
     // ── route_to_proto — aggregator ──────────────────────────────────────────

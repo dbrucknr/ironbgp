@@ -726,23 +726,17 @@ pub fn session_span(config: &SessionConfig) -> tracing::Span {
 /// an error or a limit. A Hard Reset is judged by the NOTIFICATION it carries
 /// (RFC 8538 §3.1: its data is that message's code, subcode and data).
 fn administrative(n: &NotificationMessage) -> bool {
-    match n.error {
-        NotificationError::Cease(CeaseError::HardReset) => match n.data.as_slice() {
-            [code, subcode, ..] => administrative(&NotificationMessage {
-                error: NotificationError::from_codes(*code, *subcode),
-                data: Vec::new(),
-            }),
-            _ => false,
-        },
+    let carried = n.encapsulated().map(|(error, _)| error);
+    matches!(
+        carried.as_ref().unwrap_or(&n.error),
         NotificationError::Cease(
             CeaseError::AdministrativeShutdown
-            | CeaseError::PeerDeconfigured
-            | CeaseError::AdministrativeReset
-            | CeaseError::OtherConfigurationChange
-            | CeaseError::ConnectionCollisionResolution,
-        ) => true,
-        _ => false,
-    }
+                | CeaseError::PeerDeconfigured
+                | CeaseError::AdministrativeReset
+                | CeaseError::OtherConfigurationChange
+                | CeaseError::ConnectionCollisionResolution
+        )
+    )
 }
 
 /// Counts an Established session replaced under RFC 4724 §5's Graceful
@@ -780,7 +774,7 @@ fn log_notification_sent(peer: IpAddr, n: &NotificationMessage, on: Connection) 
             connection,
             error_code,
             error_subcode,
-            notification = format_args!("{}/{}", n.error.code_name(), n.error.subcode_name()),
+            notification = %n.names(),
             "NOTIFICATION sent"
         );
     } else {
@@ -790,7 +784,7 @@ fn log_notification_sent(peer: IpAddr, n: &NotificationMessage, on: Connection) 
             connection,
             error_code,
             error_subcode,
-            notification = format_args!("{}/{}", n.error.code_name(), n.error.subcode_name()),
+            notification = %n.names(),
             "NOTIFICATION sent"
         );
     }
@@ -828,7 +822,8 @@ fn log_notification_received(peer: IpAddr, n: &NotificationMessage, on: Connecti
         fsm_state,
         error_code,
         error_subcode,
-        notification = format_args!("{}/{}", n.error.code_name(), n.error.subcode_name()),
+        notification = %n.names(),
+        prefix_limit = n.prefix_limit().map(tracing::field::display),
         "NOTIFICATION received"
     );
 }

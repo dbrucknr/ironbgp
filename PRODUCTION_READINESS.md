@@ -60,13 +60,11 @@ sustained production-shaped load.
 | Sole critical internet-edge speaker | Not ready | All blocking and required gates, operational history, independent interoperability evidence |
 
 The controlled route origination profile has no stated parameters of its own yet:
-[`ROUTE_ORIGINATION_PROFILE.md`](ROUTE_ORIGINATION_PROFILE.md) is the template an operator fills in
-(families, enforcement, session, scale, block lifecycle, failure policy, latency targets), with
-what this repository already knows about each. Its pass/fail limits come from that profile, not
-from this table; readiness work for it is tracked in
-[#275](https://github.com/dbrucknr/ironbgp/issues/275). The pilot procedure for it, with
-a rollback to the incumbent speaker that has **not yet been rehearsed**, is
-[`PILOT_RUNBOOK.md`](PILOT_RUNBOOK.md) ([#288](https://github.com/dbrucknr/ironbgp/issues/288)).
+the [pilot page](docs/src/deploy/pilot.md#describe-the-deployment) has the template an operator
+fills in, and its pass/fail limits come from that, not from this table. The same page has the
+pilot procedure, with a rollback to the incumbent speaker that has **not yet been rehearsed**
+([#288](https://github.com/dbrucknr/ironbgp/issues/288)). Readiness work is tracked in
+[#275](https://github.com/dbrucknr/ironbgp/issues/275).
 
 "Suitable" here is not a warranty. Operators must still validate their exact
 peer mix, policy, kernel, route scale, and failure model.
@@ -214,8 +212,8 @@ interleaved runs):
   is the session's queue and the sockets, and it grows as the peer slows: the
   target holds for peers that take in about 1 MB/s or more. Not covered: a
   real router (#287), more than one peer.
-- All of the above ran without the originated-route store. With
-  `forwarding_state_after_crash` on (the pilot's setting) a single change
+- All of the above ran without the originated-route store. With the store on
+  (`forwarding_state_after_crash = "store"`) a single change
   waited for every hold of a batch until #523; it now waits for one hold and
   that hold's store write, shown in process by count and against the binary by
   `ironbgpd_single_change_waited_past_one_hold_total`. Measured with the store
@@ -253,8 +251,8 @@ Still open:
   at the BIRD CLI before #411. The receiver's own import adds to this;
 - rare holds of up to 10–25 ms (one or two per 3M run, against
   p99 ≤ 4 ms), cause not yet identified;
-- other whole-table work under the lock is not walked: peer teardown
-  propagation (dropping a 3M-route Adj-RIB-Out), GR stale marking and RPKI
+- other whole-table work under the lock is not walked: the teardown of
+  a peer that sent a full table (#666), GR stale marking and RPKI
   re-evaluation; nor is growing a non-empty Adj-RIB-Out during
   re-evaluation. The #107 survey (`daemon/lock_hold_survey_tests.rs`, 3M
   routes) measured the state of this list on 2026-12-04:
@@ -263,12 +261,13 @@ Still open:
       0.06 s in the capacity harness;
     - the RIB copy that a write paid while a route listing or watch held a
       snapshot: 0.5 s → none (ADR-033);
+    - any kernel routing-table change: 1.7 s → at most 2 ms when no selection
+      changes (#421, ADR-034, measured above);
   - in the origination profile, within budget: stale marking 5–15 ms, RPKI
     re-evaluation with nothing received ~0 ms;
-  - still over budget (#666):
-    - with 3M *received* routes, RPKI re-evaluation takes 9.2 s, GR stale
-      marking 6.4 s, the End-of-RIB stale sweep 6.9 s, and expiry 5.4 s;
-    - any kernel routing-table change takes 1.7 s (#421);
+  - still over budget (#666): with 3M *received* routes, RPKI re-evaluation
+    takes 9.2 s, GR stale marking 6.4 s, the End-of-RIB stale sweep 6.9 s, and
+    expiry 5.4 s;
 - no deployment-scale soak has been run.
 
 Teardown, GR recovery, route refresh, RPKI cache replacement and export
@@ -373,8 +372,8 @@ but no I/O.
 
 ### PR-3: Implement coordinated startup and graceful shutdown
 
-**Status:** Implemented in issue #233 (PR pending review); see the exit criteria below
-for what is covered and what is not.
+**Status:** Implemented (issue #233, PR #349, merged 2026-12-03); see the exit criteria
+below for what is covered and what is not.
 
 SIGINT and SIGTERM stop the daemon in an orderly sequence (`crates/ironbgpd/README.md`,
 "Stopping ironbgpd"): management changes are refused, every session gets
@@ -528,7 +527,7 @@ Its passing runs are not readiness evidence.
 |---|---|
 | Harness implemented | yes |
 | Smoke and bounded runs | smoke and 5- and 15-minute long runs pass against `main` at `d07b3d1c` with formerly expected failures required. Earlier passes stay invalid for the re-advertisement check and did not check some message lengths or the RSS peak after the cycles. Remaining known failures are reported as expected failures and preserved as fixtures |
-| Combined candidate verified, expected failures required | partly: recovery after protocol errors (#164), a persisted import restriction (#237), next-hop resolution apart from `fib_table` (#300, by fixture) and the #281 part 2 outbound contract are required. The stalled-peer checks were revised for #281 part 2 (PR #379), which removed the reset of a peer with a full queue: a stalled peer's session must now be kept, with nothing it is owed lost, until its RFC 9687 `SendHoldTime`, and closed then (new hook `stalled-peer-closed-by-send-hold-timer`); the batch and table-dump hooks require delivery. No soak has been run with the revised checks yet. #281 is open for part 3; TLS and RIB/FIB are not exercised |
+| Combined candidate verified, expected failures required | partly: recovery after protocol errors (#164), a persisted import restriction (#237), next-hop resolution apart from `fib_table` (#300, by fixture) and the #281 part 2 outbound contract are required. The stalled-peer checks were revised for #281 part 2 (PR #379), which removed the reset of a peer with a full queue: a stalled peer's session must now be kept, with nothing it is owed lost, until its RFC 9687 `SendHoldTime`, and closed then (new hook `stalled-peer-closed-by-send-hold-timer`); the batch and table-dump hooks require delivery. No soak has been run with the revised checks yet. #281 is closed, part 3 included (PR #386); what it left to other issues is the soaks (#236, #286) and the target router (#287). TLS and RIB/FIB are not exercised |
 | **Release gate:** uninterrupted soak of at least 24 hours, and a longer one, run by hand on a dedicated machine, results retained | **outstanding** |
 
 For route origination, the deployment this project aims at first, a second
@@ -540,8 +539,9 @@ have not, so it is no evidence for the release gate yet.
 
 No CI workflow runs the harness yet (one with a pull-request smoke run and
 manual runs, no schedule, is proposed in `tools/ironbgp-loadtest/ci/`).
-RIB/FIB divergence (#240) and task and readiness assertions (#235) are not yet
-covered.
+The harness does not yet cover RIB/FIB divergence (#240, open). Nor does it test
+task supervision and readiness: it only checks that `/readyz` answers and that a task
+metric exists. Those are implemented (#235, closed) and tested elsewhere (PR-5).
 
 Short correctness and replay benchmarks do not expose leaks, timer starvation,
 counter drift, reconnect storms, allocator fragmentation, or rare races that
@@ -645,8 +645,9 @@ advertising the daemon as a general replacement for mature routing suites.
 
 ### PR-7: Define persistence and restart semantics for operator mutations
 
-**Status:** open. The persistence contract is implemented; restart preservation of
-originated routes is not, and is not claimed.
+**Status:** open. The persistence contract is implemented. ironbgpd does not restore
+originated routes after a restart. Having the router keep them meanwhile is opt-in (#282,
+closed), and shown at software and virtual routers only.
 [`crates/ironbgpd/PERSISTENCE.md`](crates/ironbgpd/PERSISTENCE.md) holds the matrix for
 every mutating RPC, the stored-policy rules, the controller reconcile loop and the
 backup and restore commands.
@@ -703,9 +704,16 @@ named and reported as such.
   = "replay"` claims F = 1 by configuration when `CompleteReplay` comes before
   any session, and F = 0 when the replay timeout releases the hold (#569 part 1;
   shown at a loopback peer, `tests/forwarding_state_after_crash_replay.rs`).
-  **Gate before the pilot switches to it:** the XRd restart scenario with
-  SIGKILL and `"replay"`, showing no block lifted at the router; then the
-  store is removed (#569).
+  **The gate before a pilot uses it has passed, on a virtual router only:**
+  SIGKILL with `"replay"` at XRd vRouter 25.2.21, one run at 100k and one at
+  2.9M routes (2026-12-14, PR #586,
+  [results](lab/xrd-restart/README.md#forwarding_state_after_crash--replay-xrd-vrouter-25221-2026-12-14)).
+  No block was lifted: the table stayed whole in XR's RIB and CEF, and blocks
+  withdrawn during the outage went at End-of-RIB. When the replay timeout
+  released the hold, F was 0 and XR removed what had not been replayed yet. Not
+  shown: a hardware router, its forwarding hardware, or another release. The
+  target router's stale timer still has to be checked on that router. Removing
+  the store remains (#569, open).
 - Operational boundary for `forwarding_state_after_restart` (ADR-027,
   "Accepted limitation"):
   - **Condition.** A start cannot remove or taint the planned-restart record (a
@@ -722,7 +730,8 @@ named and reported as such.
 - `AddPeer` and `RemovePeer` answer before the sidecar is written
   ([#182](https://github.com/dbrucknr/ironbgp/issues/182)).
 - Rolling back to an earlier release drops stored policy (see PR-8).
-- Production-shaped evidence: no restart drill under load, no power-loss test, no
+- Production-shaped evidence: restart drills with routes changing have run in the lab
+  only, at FRR and at virtual XRd routers (#283, closed). There is no power-loss test, no
   supported originated table size, and no hardware router observed.
 
 ### PR-8: Define compatibility, upgrade, and rollback contracts
@@ -736,7 +745,7 @@ tests using the previous released config and sidecar formats; state protobuf
 field-evolution rules; and publish an operator runbook for rolling upgrade,
 failed upgrade, and rollback while peers are active.
 
-[`PILOT_RUNBOOK.md`](PILOT_RUNBOOK.md) covers rolling a route-origination pilot back to
+The [pilot page](docs/src/deploy/pilot.md#roll-back) covers rolling a route-origination pilot back to
 the speaker it replaces, not version compatibility, so it does not meet this criterion.
 
 ### PR-9: Harden release artifacts and runtime packaging
@@ -762,11 +771,12 @@ policy; and test external deletion/replacement of installed routes.
 
 ### PR-11: Close remaining error-path ambiguity
 
-The protocol audit records some body-decoding errors that are still dropped
-without the most precise RFC NOTIFICATION mapping. Capability fallback for
-older peers is also incomplete. These are narrower than the operational gates
-above but matter for diagnosing and recovering from unusual interoperability
-failures.
+Messages that do not decode now get the NOTIFICATION the RFCs name
+([#101](https://github.com/dbrucknr/ironbgp/issues/101), closed 2026-12-04;
+[what is sent](crates/ironbgp-session/RFC.md#rfc-4271-6264--messages-that-do-not-decode)).
+Still open: a peer that refuses the Capabilities parameter is not retried without it
+(RFC 5492 §3). This is narrower than the operational gates above but matters for
+diagnosing and recovering from unusual interoperability failures.
 
 **Exit criteria:** map every externally reachable decode failure to a tested
 session outcome; verify NOTIFICATION code/subcode/data on the wire; and document
@@ -814,7 +824,7 @@ session returns, and the first UPDATE restores them (ADR-026, ADR-027). Blocking
 across a planned restart only with a Forwarding State setting enabled and the restart inside the
 router's retention budget. The failure modes, the drill measurement and
 the condition for building a bounded retry policy are in
-[`PILOT_RUNBOOK.md`](PILOT_RUNBOOK.md#known-gaps). The pilot is judged on the length and extent
+the [pilot page](docs/src/deploy/pilot.md#accepted-for-the-pilot-recovery-gaps). The pilot is judged on the length and extent
 of each lapse against the incumbent, not on the absence of lapses. The longest acceptable
 restoration time is set from the drill results: _not yet set_. Related: #283, #611.
 
@@ -910,7 +920,7 @@ Qualifications:
 | Local | Linux x86_64, run twice by the author: 167/168 before the BIRD 3 next-hop parser fix, then 168/168 with 1 test passing on retry. linux/arm64: images built and runtime versions checked by the reviewer; the full suite was not run there |
 | CI evidence versus manual capture | CI shows that the suite's assertions hold against these images. It records no packets. These came from separate by-hand captures, which CI does not repeat: FRR 10.7.1 sends **no** NOTIFICATION on `docker stop`, only a TCP FIN (N bit exchanged, restart time 10 s); and FRR 10.7.1's OPEN shows GR flags `0xc0` (R, N) with IPv4 unicast F=0. The ironbgpd log line "session terminated uncleanly" is also written for a notification-triggered GR window, so it does not tell the two apart; the capture does. (Since #360 the line reads "session terminated — entering GR helper mode" with a `reason` field.) |
 | RFC 8538 §4 (was a gap) | The non-Hard-Reset NOTIFICATION path now runs through the real binary against a scripted wire peer: `crates/ironbgpd/tests/gr_notification.rs` (#360). A Graceful Cease with "N" both ways is counted `reason="notification"`, the route is kept, and it is removed no earlier than the peer's Restart Time after the NOTIFICATION; without the peer's "N", and on a Hard Reset, it is removed at once; a TCP termination is counted `unclean`. Still no container peer sends such a NOTIFICATION, so there is no interoperability evidence for this clause |
-| Qualification: subnet clash | In both runs of the final code, one test failed its first attempt at `docker network create --subnet` and passed on retry: `bird_peer_state_fields_correct` (`172.31.211.0/24`) in CI, and an FRR GR reconnect test (`172.31.191.0/24`) locally. Per-test subnets can collide across concurrent test processes, and retries hide it. Treat a pass that needed a retry as qualified until [#361](https://github.com/dbrucknr/ironbgp/issues/361) is fixed |
+| Qualification: subnet clash | In both runs of the final code, one test failed its first attempt at `docker network create --subnet` and passed on retry: `bird_peer_state_fields_correct` (`172.31.211.0/24`) in CI, and an FRR GR reconnect test (`172.31.191.0/24`) locally. Per-test subnets can collide across concurrent test processes, and retries hide it. [#361](https://github.com/dbrucknr/ironbgp/issues/361) fixed it on 2026-12-03, after these runs, so a pass here that needed a retry stays qualified |
 
 Earlier by-hand observations keep their original peer versions until repeated:
 the Forwarding State bit table in [`crates/ironbgpd/RFC.md`](crates/ironbgpd/RFC.md)

@@ -15,7 +15,7 @@ says what has and has not been shown.
 
 | Use | What you run | Read |
 |---|---|---|
-| **Route origination**: a controller adds and removes routes, ironbgpd announces them | `ironbgpd` and its gRPC API | [Start here](../start/index.md), [Management API](../dev/api.md), [ROUTE_ORIGINATION_PROFILE.md](https://github.com/dbrucknr/ironbgp/blob/main/ROUTE_ORIGINATION_PROFILE.md) |
+| **Route origination**: a controller adds and removes routes, ironbgpd announces them | `ironbgpd` and its gRPC API | [Start here](../start/index.md), [Management API](../dev/api.md), [Pilot](../deploy/pilot.md) |
 | **BGP daemon** on a Linux server: peer with routers, choose best paths, install them in the kernel | `ironbgpd` | [Deploying ironbgp](../deploy/index.md) |
 | **Embedded BGP speaker**, for example a load balancer announcing service addresses | `ironbgp-session` and `ironbgp-types` as libraries | [ironbgp-session](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgp-session/README.md) |
 | **BGP monitoring**: receive a router's BMP stream without taking part in routing | `ironbgp-bmp` as a library | [BMP](../dev/bmp.md) |

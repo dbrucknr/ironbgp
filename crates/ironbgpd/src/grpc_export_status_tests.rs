@@ -130,7 +130,7 @@ async fn each_refusal_has_its_documented_code() {
 /// A request of the most prefixes, against an established peer and a
 /// table of 100,000 originated routes, is read in several holds of the
 /// shared lock, each within the pump's 2 ms (CPU time: a loaded machine can
-/// deschedule the thread mid-hold, TESTING_LESSONS 5), with a tolerance for
+/// deschedule the thread mid-hold, TESTING.md lesson 5), with a tolerance for
 /// an unoptimised build.
 #[tokio::test]
 async fn a_full_request_is_read_in_bounded_holds() {

@@ -38,7 +38,7 @@ fn gr_blackhole_params(prefix: &str) -> OriginateRouteParams {
     }
 }
 
-/// RFC 4271 §8 — verify the FSM reaches Established and the management API
+/// RFC 4271 §8.2.2 — verify the FSM reaches Established and the management API
 /// reflects the correct session state.
 #[tokio::test]
 async fn session_reaches_established() {
@@ -54,6 +54,7 @@ async fn session_reaches_established() {
 }
 
 /// The peer state should expose the correct AS numbers and peer type.
+/// RFC 4271 §4.2 — the AS number and Hold Time come from the OPEN; §1.1 — a peer in another AS is external.
 #[tokio::test]
 async fn peer_state_fields_correct_after_established() {
     let h = Harness::new().await;
@@ -77,6 +78,7 @@ async fn peer_state_fields_correct_after_established() {
 }
 
 /// list_peers must include the GoBGP peer.
+/// No RFC clause: this checks the management API.
 #[tokio::test]
 async fn list_peers_includes_gobgp_peer() {
     let h = Harness::new().await;

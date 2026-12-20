@@ -151,7 +151,7 @@ up keeps the store unconfirmed (#501).
 On the stop side, `cannot record the planned restart: the next start clears
 the Forwarding State bit, …` means the record was never written. The
 procedure and its limits:
-[PILOT_RUNBOOK.md, Planned restart and upgrade](https://github.com/dbrucknr/ironbgp/blob/main/PILOT_RUNBOOK.md#5-planned-restart-and-upgrade).
+[PERSISTENCE.md](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/PERSISTENCE.md#setting-the-f-bit-after-a-planned-restart-opt-in).
 
 ## Near the limit on originated routes
 
@@ -164,6 +164,7 @@ count and room left.
 | Confirm | Cause | Fix |
 |---|---|---|
 | `/readyz` degraded with `originated_routes_near_limit`; log `originated routes are near their limit; …` (WARN) with `originated` and `limit` | The family is at `originated_routes_warn_percent` (default 90) of its limit or above | Withdraw routes that are no longer needed, or plan a higher limit: raise the router's maximum-prefix first, check the host's memory, then restart when losing the table is acceptable |
+| Log `NOTIFICATION received … Cease/Maximum Number of Prefixes Reached`, with Graceful Restart perhaps as `Cease/Hard Reset (Cease/Maximum Number of Prefixes Reached)`, and the limit in `prefix_limit` if the router states it; `ironbgpd_bgp_session_up` 0; `/readyz` still ready | The **router's** own maximum-prefix limit was reached first, and it dropped every block | Withdraw below the router's limit. If the session does not return by itself, clear it at the router (`clear bgp`). Then set the limit here below the router's |
 | A call fails with `RESOURCE_EXHAUSTED` naming the setting; `ironbgpd_originated_routes_refused_total` rises; log `originations refused: …` (WARN, at most every 10 s) | The call would have passed the limit, so none of it was applied | The same. These routes are not in place until a call for them succeeds |
 
 ## A watch stream ends with "fell behind"
@@ -196,4 +197,4 @@ blocking on other work. Details:
   [PRODUCTION_READINESS.md](https://github.com/dbrucknr/ironbgp/blob/main/PRODUCTION_READINESS.md)
   and the [open issues](https://github.com/dbrucknr/ironbgp/issues).
 - Rolling back to the previous daemon:
-  [PILOT_RUNBOOK.md, Rollback](https://github.com/dbrucknr/ironbgp/blob/main/PILOT_RUNBOOK.md#4-rollback-to-the-incumbent-daemon).
+  [Pilot, Roll back](pilot.md#roll-back).
