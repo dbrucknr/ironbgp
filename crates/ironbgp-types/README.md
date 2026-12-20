@@ -341,8 +341,8 @@ narrow: `AsPath` is a single `AS_SEQUENCE` of up to 8 two-octet ASNs (only the
 downgrade property mixes segment types), and `Nlri` is a masked IPv4 prefix.
 `ExtendedCommunity`, `Afi`/`Safi`, `NextHop`, `Aggregator`, `SpeakerAsn`,
 `Role`, `PeerType`, IPv6 NLRI and 255-plus-ASN or confederation-heavy paths
-have unit tests and doctests only. See
-[TESTING.md](../../TESTING.md#ironbgp-types) for the invariant list.
+have unit tests and doctests only. The
+invariants are in [`src/prop_tests.rs`](src/prop_tests.rs).
 
 ```bash
 cargo test -p ironbgp-types prop_

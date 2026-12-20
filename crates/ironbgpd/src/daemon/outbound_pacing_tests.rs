@@ -1419,8 +1419,8 @@ async fn single_changes_during_a_batch_backlog() -> Backlog {
 /// that reads slower than the batch was applied goes ahead of the batch's
 /// backlog, not behind it. It waits only for what is already in the
 /// session's queue and the connection; on `main` before ADR-082 it waited
-/// for the whole batch. Counted in UPDATEs read, not in time (TESTING_LESSONS
-/// 5, 13).
+/// for the whole batch. Counted in UPDATEs read, not in time (TESTING.md
+/// lessons 5 and 13).
 #[tokio::test]
 async fn a_single_change_during_a_batch_backlog_goes_ahead_of_it() {
     let seen = single_changes_during_a_batch_backlog().await;

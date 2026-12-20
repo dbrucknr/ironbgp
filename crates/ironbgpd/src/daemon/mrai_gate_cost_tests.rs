@@ -311,7 +311,7 @@ fn run(ops: &[Op]) -> Observed {
         while rx.get_mut(&IpAddr::V4(IBGP)).unwrap().try_recv().is_ok() {}
         let out = &state.adj_ribs_out[&peer];
         // `received_at` is when the route was built, to the second: two runs
-        // may straddle a second (TESTING_LESSONS.md entry 3). Every other
+        // may straddle a second (TESTING.md lesson 3). Every other
         // field is compared.
         let held = (0..4)
             .map(|i| {

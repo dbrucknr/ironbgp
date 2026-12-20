@@ -321,7 +321,7 @@ impl Daemon {
     }
 
     /// Lets the daemon's tasks run until `seen` holds: an observation, not a
-    /// count of yields (TESTING_LESSONS.md, entry 7). Time is paused, so the
+    /// count of yields (TESTING.md lesson 7). Time is paused, so the
     /// only way it does not come is that the daemon never does it.
     async fn wait_for(&self, what: &str, mut seen: impl FnMut(&mut HashMap<IpAddr, Told>) -> bool) {
         for _ in 0..100_000 {
@@ -379,7 +379,7 @@ async fn negative_control_the_replay_mode_claim_not_given() {
 /// Runs `check` with the active mutant and requires it to fail at the
 /// assertion whose message contains `expected`, not anywhere else. The mutant
 /// is thread-local: the test runtime is current-thread, so the spawned task
-/// runs on this thread (TESTING_LESSONS.md, entry 22).
+/// runs on this thread (TESTING.md lesson 22).
 async fn fails_at(check: impl Future<Output = ()> + Send + 'static, expected: &str) {
     let failed = tokio::spawn(check)
         .await

@@ -7645,7 +7645,7 @@ pub fn gobgp_reset_neighbor(container_id: &str, neighbor: IpAddr) {
 /// Evidence that ironbgpd's sessions with some peers stayed up, without a
 /// reset, from [`begin`](Self::begin) to [`check`](Self::check): a test that
 /// judges a route's absence needs it, because a dropped session also removes
-/// routes (TESTING_LESSONS.md lesson 2).
+/// routes (TESTING.md lesson 2).
 ///
 /// The oracle is ironbgpd's `uptime_seconds`, whole seconds since the session
 /// reached Established. A session that stayed up gains at least the whole
