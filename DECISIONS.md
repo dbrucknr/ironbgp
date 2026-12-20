@@ -5382,6 +5382,11 @@ what peers and controllers send. The per-UPDATE summary (`daemon/route.rs`) and 
   §6.8) are logged the same way, with `connection="collision_candidate"` and no
   `fsm_state`: the candidate has no FSM of its own.
 
+*Amended 2026-12-19:* after a Hard Reset, `notification` also names the NOTIFICATION it
+carries, in both lines (`Cease/Hard Reset (Cease/Maximum Number of Prefixes Reached)`);
+`error_code` and `error_subcode` stay those on the wire. `prefix_limit` gives the family and
+bound a maximum-prefix Cease states (RFC 4486 §4).
+
 *Amended 2026-12-18 (#636, ADR-095):* also `connection to the peer failed`, INFO or DEBUG, for
 a connection that fails before Established.
 

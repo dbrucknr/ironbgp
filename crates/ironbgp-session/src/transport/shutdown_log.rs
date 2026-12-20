@@ -25,6 +25,7 @@ pub(super) fn log_shutdown_communication(peer: SocketAddr, notification: &Notifi
                 target: super::SESSION_LOG_TARGET,
                 %peer,
                 error = ?error,
+                notification = %notification.names(),
                 communication = ?text,
                 "the peer sent a shutdown communication"
             );
@@ -37,6 +38,7 @@ pub(super) fn log_shutdown_communication(peer: SocketAddr, notification: &Notifi
                 target: super::SESSION_LOG_TARGET,
                 %peer,
                 error = ?error,
+                notification = %notification.names(),
                 declared,
                 data = %hex(available),
                 "the peer's shutdown communication is shorter than its length says"
@@ -47,6 +49,7 @@ pub(super) fn log_shutdown_communication(peer: SocketAddr, notification: &Notifi
                 target: super::SESSION_LOG_TARGET,
                 %peer,
                 error = ?error,
+                notification = %notification.names(),
                 data = %hex(octets),
                 "the peer's shutdown communication is not valid UTF-8"
             );

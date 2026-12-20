@@ -4,7 +4,8 @@
 //! ([`SESSION_LOG_TARGET`]), naming the peer, why it ended and what became of
 //! its routes. A NOTIFICATION's code and subcode are written as numbers and as
 //! their registered names (RFC 4271 §4.5, RFC 4486 §3), so that an operator
-//! does not have to look them up.
+//! does not have to look them up. A Hard Reset's names are followed by those of
+//! the NOTIFICATION it carries (RFC 8538 §3.1), the reason the session ended.
 //!
 //! The level says whether to look: INFO when this daemon was asked to stop the
 //! session (`OperatorStop`), WARN for every other end, since the session went
@@ -45,7 +46,10 @@ pub(super) fn session_down(
     let (error_code, error_subcode) = notification
         .map(|n| n.error.codes())
         .map_or((None, None), |(c, s)| (Some(c), Some(s)));
-    let notification = notification.map(|n| tracing::field::display(Named(n)));
+    let prefix_limit = notification
+        .and_then(NotificationMessage::prefix_limit)
+        .map(tracing::field::display);
+    let notification = notification.map(|n| tracing::field::display(n.names()));
     let reason_label = crate::metrics::termination_reason_label(reason);
     let (routes, restart_time) = match routes {
         RoutesKept::None => ("withdrawn", None),
@@ -81,23 +85,10 @@ pub(super) fn session_down(
             error_code,
             error_subcode,
             notification,
+            prefix_limit,
             routes,
             restart_time,
             "session down"
         );
-    }
-}
-
-/// "Cease/Administrative Shutdown".
-struct Named<'a>(&'a NotificationMessage);
-
-impl std::fmt::Display for Named<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{}/{}",
-            self.0.error.code_name(),
-            self.0.error.subcode_name()
-        )
     }
 }

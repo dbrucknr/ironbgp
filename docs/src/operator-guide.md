@@ -379,7 +379,7 @@ keeps the blocks already in place:
 
 | Reached first | What happens |
 |---|---|
-| The router's maximum-prefix limit for this session | The router resets the session and drops **every** route from it |
+| The router's maximum-prefix limit for this session | By default Cisco IOS XR and FRR end the session, drop **every** route from it, both families, and stay down until someone runs `clear bgp` there. Junos only logs; with `teardown` it drops every route and then flaps |
 | This host's memory | The process is killed, and **every** originated route goes with it |
 | `max_originated_routes_v4` / `_v6` | The call that would pass it is refused whole with `RESOURCE_EXHAUSTED`; every route already originated stays, and withdrawals are still accepted |
 
@@ -397,6 +397,27 @@ The two families are counted apart. `/readyz` reports
 **Before lowering a limit, check that it covers the whole table**: a running
 daemon keeps its routes, but after the restart the controller's replay is refused
 past the new limit, and the blocks that do not fit are not placed.
+
+What to set on both sides, so that too many blocks never cost the ones in place
+([shown in the lab](https://github.com/dbrucknr/ironbgp/blob/main/lab/frr-judge/README.md#the-routers-maximum-prefix-limit-limits)
+on FRR, Cisco XRd and Juniper vJunos-router):
+
+- **Here**: both limits below the router's, by more than the largest
+  replacement. A controller that announces new blocks before it withdraws the
+  old ones needs room for both at once, or the call is refused; it can also
+  withdraw first, or replace in smaller calls. Keep `automatic_retry_limit = 0`.
+- **On the router**, as a second line of defence, an action that keeps the
+  session: `maximum-prefix N discard-extra-paths` on IOS XR (not together with
+  `soft-reconfiguration inbound`), `accepted-prefix-limit { maximum N;
+  drop-excess P; }` on Junos. A dropped block is **not placed, and nothing here
+  says so**: it stays missing, even announced again, until the router asks for
+  the routes (a soft clear inbound). Where policy requires a teardown, give it a
+  time after which the session may return (`restart`, `idle-timeout`).
+- **Alert on the session being down**: `/readyz` stays ready. The log lines
+  `NOTIFICATION received` and `session down` name the cause, `Cease/Maximum
+  Number of Prefixes Reached`; with Graceful Restart on, it may come inside a
+  Hard Reset and is then shown in parentheses after it. First withdraw below the
+  router's limit; then clear the session there if it does not return.
 
 **`connect_retry_time = 5` and `automatic_retry_limit = 0`.** After a lost
 session the daemon dials again after `idle_hold_time` (1 s, doubling to 60 s

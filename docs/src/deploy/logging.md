@@ -86,7 +86,9 @@ WARN ironbgpd::session: session down peer=192.0.2.1 peer_as=64496 reason="notifi
 
 `notification` is the code and subcode by their registered names (RFC 4271
 §4.5, RFC 4486 §3 and the IANA registries); a value with no name is
-`Unknown`. A Shutdown Communication (RFC 9003) the peer sent is logged on its
+`Unknown`. A Hard Reset (RFC 8538) carries the NOTIFICATION that gives the
+reason, and the names of both are shown: `Cease/Hard Reset (Cease/Maximum Number
+of Prefixes Reached)`. A Shutdown Communication (RFC 9003) the peer sent is logged on its
 own line, escaped.
 
 ## Malformed UPDATEs
@@ -255,7 +257,8 @@ These names are stable; search and alert on them.
 | `hold_time` | The negotiated hold time, in seconds |
 | `reason` | Why a session ended: `notification` (received), `notification_sent`, `unclean` (the connection was lost with no NOTIFICATION), `send_hold_timer_expired`, `operator_stop`. The same values as the `reason` label of `ironbgpd_bgp_sessions_terminated_total` |
 | `error_code`, `error_subcode` | A NOTIFICATION's code and subcode, as numbers |
-| `notification` | The same, by name: `Cease/Administrative Shutdown` |
+| `notification` | The same, by name: `Cease/Administrative Shutdown`. After a Hard Reset, in parentheses, the reason it carries (`no reason given` if none) |
+| `prefix_limit` | The address family and limit a peer's maximum-prefix Cease stated, if it did: `IPv4 unicast 1000` |
 | `routes` | What became of the peer's routes at `session down`: `withdrawn`, or kept as stale for Graceful Restart (`stale_ipv4`, `stale_ipv6`, `stale_ipv4_ipv6`, with `restart_time` in seconds) |
 | `fsm_state` | The session's state when a NOTIFICATION was received on its own connection, or when a connection failed |
 | `cause` | Why a connection failed: the operating system's error, or what the peer did |
