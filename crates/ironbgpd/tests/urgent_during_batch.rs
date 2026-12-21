@@ -376,7 +376,7 @@ async fn daemon_and_peer() -> (Site, Daemon, Arc<Wire>) {
     }
     socket.bind((address, 0).into()).unwrap();
     let listener = socket.listen(16).unwrap();
-    let peer = FakePeer(Arc::new(listener));
+    let peer = FakePeer::new(listener);
     let mut site =
         Site::new(peer.table("export_default = \"accept\"\noriginated_next_hop_v4 = \"preserve\""));
     site.choose_metrics_port = true;

@@ -207,13 +207,40 @@ async fn a_dead_daemons_connection_is_not_the_peers_session() {
     assert!(!peer.is_dialled_within(QUIET).await, "a third connection");
 }
 
+/// The same for a peer on a listener the test made, at another address, and a
+/// metrics port that is taken. The daemon keeps running without its metrics
+/// port, so the start that is given up on has always had time to dial.
+#[tokio::test]
+async fn a_dead_daemons_connection_is_not_the_session_of_a_peer_on_its_own_listener() {
+    let (_held, port) = held_on_loopback();
+    let address = Ipv4Addr::new(127, 0, 0, 31);
+    let listener = tokio::net::TcpListener::bind((address, 0))
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "cannot listen on {address}: {e}\n\
+                 On macOS add it first: sudo ifconfig lo0 alias {address} up"
+            )
+        });
+    let peer = FakePeer::new(listener);
+    let mut site = Site::new(peer.table("export_default = \"accept\"\nconnect_retry_time = 1"));
+    site.choose_metrics_port = true;
+    site.offer_first([free_port(), port]);
+
+    let daemon = site.start().await;
+    assert_ne!(daemon.metrics_port, port);
+
+    let mut session = peer.accept().await;
+    assert!(session.initial_update().await.is_empty());
+}
+
 /// What the daemon that is kept dials is never discarded, however soon it
 /// closes the connection: a held peer that is dialled and hung up on is still
 /// dialled.
 #[tokio::test]
 async fn a_dial_that_is_closed_at_once_is_still_a_dial() {
     let peer = FakePeer::bind().await;
-    let port = peer.0.local_addr().unwrap().port();
+    let port = peer.listener().local_addr().unwrap().port();
     let dialler = tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         drop(tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await);
