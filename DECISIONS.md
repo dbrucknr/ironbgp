@@ -5167,9 +5167,12 @@ The clauses, read from the RFC text:
    `GetExportStatus` for an IPv4 peer with no session judges it as the session over IPv4 it
    will have, so an eligible route stays ELIGIBLE, with `export_next_hop` "" (our address on
    that session is not known yet; it used to show the router ID, which the session then never
-   sent). Unit tests' injected transports report no local address; for an established peer
-   there the router ID stands in (`cfg(test)` only), so the rule is tested with real session
-   addresses in `daemon/session_next_hop_tests.rs`.
+   sent). The 0.0.0.0 that stands for that unknown address inside the readback never leaves
+   it: the readback holds the state read-only, and a debug assertion refuses a route with
+   NEXT_HOP 0.0.0.0 at the Adj-RIB-Out. Production code has no test-only branch here: the
+   unit-test harness gives a session a local address of the peer's family (203.0.113.254 or
+   2001:db8::fe) when a test names none, as every TCP session has, and an injected transport
+   can report one (`BgpTransport::local_addr`).
 3. **IPv6 route:** the session's local address when the session runs over IPv6 and that
    address may stand alone in the next hop (not `::`, multicast or link-local); otherwise
    `[daemon] local_ipv6`. The session's address wins over `local_ipv6`: RFC 4271 §5.1.3's

@@ -212,33 +212,8 @@ impl RibSnapshot {
     pub(crate) fn own_next_hop_v4(&self, peer: &IpAddr) -> Option<Ipv4Addr> {
         match self.local_addrs.get(peer).map(IpAddr::to_canonical) {
             Some(IpAddr::V4(address)) => Some(address),
-            Some(IpAddr::V6(_)) => None,
-            None => self.injected_session_next_hop_v4(peer),
+            Some(IpAddr::V6(_)) | None => None,
         }
-    }
-
-    /// No session address is known: the peer has no session, or its
-    /// transport did not report one (`SessionInfo::local_addr`). There is
-    /// then no address of ours to send.
-    #[cfg(not(test))]
-    #[allow(clippy::unused_self)]
-    fn injected_session_next_hop_v4(&self, _peer: &IpAddr) -> Option<Ipv4Addr> {
-        None
-    }
-
-    /// In unit tests an established session comes from an injected transport,
-    /// which reports no local address (`SessionInfo::local_addr` is `None`
-    /// "for injected (test) transports that bypass real TCP"). The tests
-    /// written before #686 model such a session as running over IPv4 from the
-    /// router ID, so it stands in for the address a real TCP session always
-    /// has. Only for an established peer: the rule for one with no session,
-    /// and for a session over IPv6, is the production one. Tests of the rule
-    /// itself give their sessions addresses.
-    #[cfg(test)]
-    fn injected_session_next_hop_v4(&self, peer: &IpAddr) -> Option<Ipv4Addr> {
-        self.peer_types
-            .contains_key(peer)
-            .then_some(self.local_bgp_id)
     }
 
     /// The address of ours that `peer` is sent as the next hop of an IPv6

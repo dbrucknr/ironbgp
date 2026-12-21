@@ -262,7 +262,7 @@ impl DaemonState {
 
     /// The outbound state of `peer_ip`'s Established session, or `None` if it
     /// has none (not Established, or its queue closed). Made on first use for
-    /// a session registered without [`on_established`](Self::on_established),
+    /// a session registered without [`on_session_established`](Self::on_session_established),
     /// as some tests do.
     pub(super) fn peer_queue(&mut self, peer_ip: IpAddr) -> Option<&mut PeerQueue> {
         if !self.outbound.contains_key(&peer_ip) {

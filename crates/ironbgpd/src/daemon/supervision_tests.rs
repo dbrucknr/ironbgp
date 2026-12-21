@@ -223,7 +223,9 @@ fn established() -> SessionEvent {
         hold_time: 90,
         peer_capabilities: vec![Capability::FourByteAsn(65002)],
         peer_type: PeerType::External,
-        local_addr: None,
+        local_addr: Some(std::net::IpAddr::V4(
+            crate::daemon::tests::INJECTED_LOCAL_V4,
+        )),
         updates: None,
     })
 }

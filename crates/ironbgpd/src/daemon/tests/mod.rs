@@ -142,6 +142,55 @@ fn fresh_ari() -> AdjRibIn<Ipv4Addr> {
     AdjRibIn::new(peer())
 }
 
+/// Our end of a session whose test did not give one: an injected transport
+/// has no socket to ask (`SessionInfo::local_addr` is `None` unless the
+/// transport reports one, `BgpTransport::local_addr`), but every real TCP
+/// session has a local address, of the peer's family. Documentation
+/// addresses (RFC 5737, RFC 3849) that no test uses for anything else.
+pub(crate) const INJECTED_LOCAL_V4: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 254);
+/// See [`INJECTED_LOCAL_V4`].
+pub(crate) const INJECTED_LOCAL_V6: std::net::Ipv6Addr =
+    std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0xfe);
+
+/// The local address a test session gets when its test names none: one of
+/// the peer's family, as a TCP session's always is.
+pub(crate) fn injected_local_addr(peer: IpAddr) -> IpAddr {
+    match peer.to_canonical() {
+        IpAddr::V4(_) => IpAddr::V4(INJECTED_LOCAL_V4),
+        IpAddr::V6(_) => IpAddr::V6(INJECTED_LOCAL_V6),
+    }
+}
+
+impl DaemonState {
+    /// [`on_session_established`](DaemonState::on_session_established) as the
+    /// session tests drive it. A test that gives no local address gets
+    /// [`injected_local_addr`], so that the daemon's own next-hop rule
+    /// (`RibSnapshot::own_next_hop_v4`/`_v6`) runs as it does for a real
+    /// session. A test that needs a session with no local address calls
+    /// `on_session_established` with `None`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn on_established(
+        &mut self,
+        peer_ip: IpAddr,
+        peer_bgp_id: Ipv4Addr,
+        peer_type: PeerType,
+        peer_as: u32,
+        hold_time: u16,
+        peer_capabilities: &[Capability],
+        local_addr: Option<IpAddr>,
+    ) {
+        self.on_session_established(
+            peer_ip,
+            peer_bgp_id,
+            peer_type,
+            peer_as,
+            hold_time,
+            peer_capabilities,
+            Some(local_addr.unwrap_or_else(|| injected_local_addr(peer_ip))),
+        );
+    }
+}
+
 /// Builds a `DaemonState` with explicit accept-all policies for every peer.
 /// Returns the state and a map of receivers for asserting on outbound messages.
 pub(super) fn make_state(
