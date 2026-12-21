@@ -2237,12 +2237,9 @@ mod tests {
                 "an empty block kept"
             );
             if step % 97 == 0 {
-                let before = Some(seq.saturating_sub(next() % 40));
-                let got: Vec<_> = order.iter_before(before).collect();
-                let want: Vec<_> = oracle
-                    .range(..before.unwrap())
-                    .map(|(&s, &n)| (s, n))
-                    .collect();
+                let before = seq.saturating_sub(next() % 40);
+                let got: Vec<_> = order.iter_before(Some(before)).collect();
+                let want: Vec<_> = oracle.range(..before).map(|(&s, &n)| (s, n)).collect();
                 assert_eq!(got, want, "step {step}");
                 let all: Vec<_> = order.iter_before(None).collect();
                 assert_eq!(
