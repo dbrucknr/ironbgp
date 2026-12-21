@@ -55,8 +55,8 @@
 //!   `|held| ≤ |Loc-RIB at t|`.
 //!
 //! So `|held|` never exceeds the largest the Loc-RIB has been since the
-//! subscription, and `|pending|` twice that. The DirtySet's order list is
-//! within a constant factor of `pending` (`DirtySet::compact`).
+//! subscription, and `|pending|` twice that. The DirtySet keeps one record
+//! for each pending prefix, and no stale ones.
 //!
 //! # What a client sees (the wire contract, ADR-083)
 //!
@@ -209,7 +209,12 @@ impl RouteWatch {
         let before = p.len();
         let out = f(&mut p);
         let after = p.len();
+        // What an emptied set left is freed off the locks (`DirtySet::release`).
+        let spare = (p.v4.pending.take_spare(), p.v6.pending.take_spare());
         drop(p);
+        if !spare.0.is_empty() || !spare.1.is_empty() {
+            super::peering::retire_off_lock(spare);
+        }
         crate::metrics::add_watch_routes_pending(before, after);
         if after > 0 {
             self.wake.notify_one();
