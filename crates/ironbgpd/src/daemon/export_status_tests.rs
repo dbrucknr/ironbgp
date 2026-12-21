@@ -742,6 +742,62 @@ fn the_initial_walk_is_reported_as_it_goes() {
     assert_eq!(end_of_rib(&scope(&state)), EndOfRibStatus::Sent);
 }
 
+/// ADR-101: a withdrawal that waits sends the routes it waits for ahead of the
+/// initial walk. Such a route is SENT, though the walk has yet to reach it: the
+/// walk will owe nothing for it.
+#[test]
+fn a_route_sent_ahead_of_the_initial_walk_is_sent() {
+    let (mut state, _) = daemon(1);
+    let n = 40;
+    let block: Nlri<Ipv4Addr> = "203.0.113.0/24".parse().unwrap();
+    let mut routes: Vec<_> = (0..n).map(|i| route(i, u16::from(i) + 1)).collect();
+    routes.push(
+        RouteBuilder::new(block, Origin::Igp, AsPath::new())
+            .next_hop(NextHop::V4(REQUESTED))
+            .community(version_community(1))
+            .peer_type(PeerType::Local)
+            .build(),
+    );
+    state.originate_routes(routes);
+    state.hold_limits = HoldLimits {
+        prefixes: 1,
+        time: Duration::from_secs(3600),
+    };
+    let mut rx = establish(&mut state, 1);
+    let mut wire = Wire::default();
+    for _ in 0..10 {
+        wire.take_one(&mut rx);
+        if wire.held.contains_key(&block) {
+            break;
+        }
+        state.pump_peer(peer());
+    }
+    assert!(wire.held.contains_key(&block), "the premise");
+    state.withdraw_originated_route(block);
+    let mut early = 0;
+    for _ in 0..1000 {
+        let read_any = wire.take_one(&mut rx);
+        for nlri in (0..n).map(prefix) {
+            let walk = state.outbound[&peer()].v4.walk;
+            if wire.held.contains_key(&nlri) && walk.is_some_and(|walk| walk.is_ahead(nlri)) {
+                early += 1;
+                let status = one(&state, nlri);
+                assert_eq!(
+                    delivery(&status),
+                    ExportDelivery::Sent,
+                    "{nlri}: {status:?}"
+                );
+            }
+        }
+        if !read_any && !state.has_outbound_work() {
+            break;
+        }
+        state.pump_peer(peer());
+    }
+    assert!(early > 0, "nothing went ahead of the walk");
+    assert_eq!(wire.held.len(), usize::from(n));
+}
+
 // ── End-of-RIB and the replay barrier (ADR-062) ─────────────────────────────
 
 /// ADR-062: End-of-RIB waits for `CompleteReplay`, then for every change

@@ -5,11 +5,12 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Instant;
 
-use ironbgp_rib::{AdjRibOut, LocRib};
-use ironbgp_types::{IpAddress, Nlri};
+use ironbgp_policy::Policy;
+use ironbgp_rib::{AdjRibOut, LocRib, Route};
+use ironbgp_types::{IpAddress, Nlri, PeerType};
 
-use super::DaemonState;
 use super::outbound_queue::{FamilyQueue, HoldBudget, WalkMode};
+use super::{DaemonState, RibSnapshot};
 use crate::outbound::{DecisionKind, OutboundDecision, propagate_prefix, propagate_prefix_v6};
 
 /// What one family's walk step did.
@@ -64,35 +65,11 @@ impl DaemonState {
         ) else {
             return Stepped::default();
         };
-        let rib = &*self.rib;
-        let local_as = rib.local_as;
-        let public_as = rib.confederation_id.unwrap_or(local_as);
-        let local_next_hop = rib.own_next_hop_v4(&peer_ip);
-        let treatment = rib.next_hop_treatment_v4(&peer_ip);
-        let loc_rib: &LocRib<Ipv4Addr> = &rib.loc_rib;
         step(
             &mut queue.v4,
-            loc_rib,
+            &self.rib.loc_rib,
             adj,
-            |nlri, adj| {
-                propagate_prefix(
-                    nlri,
-                    loc_rib,
-                    adj,
-                    &rib.rr_clients,
-                    export_policy,
-                    peer_type,
-                    local_as,
-                    public_as,
-                    &rib.confederation_members,
-                    local_next_hop,
-                    treatment,
-                    // Walks start only once the family's selection-deferral
-                    // gate is open (RFC 4724 §4.1), and it never closes again.
-                    false,
-                )
-                .kind()
-            },
+            evaluator_v4(&self.rib, export_policy, peer_ip, peer_type),
             want,
             budget,
         )
@@ -115,46 +92,104 @@ impl DaemonState {
         ) else {
             return Stepped::default();
         };
-        let rib = &*self.rib;
-        let local_as = rib.local_as;
-        let public_as = rib.confederation_id.unwrap_or(local_as);
-        let local_ipv6 = rib.own_next_hop_v6(&peer_ip);
-        let treatment = rib.next_hop_treatment_v6(&peer_ip);
-        let loc_rib: &LocRib<Ipv6Addr> = &rib.loc_rib_v6;
         step(
             &mut queue.v6,
-            loc_rib,
+            &self.rib.loc_rib_v6,
             adj,
-            |nlri, adj| {
-                propagate_prefix_v6(
-                    nlri,
-                    loc_rib,
-                    adj,
-                    &rib.rr_clients,
-                    export_policy,
-                    peer_type,
-                    local_as,
-                    public_as,
-                    &rib.confederation_members,
-                    local_ipv6,
-                    treatment,
-                    false,
-                )
-                .kind()
-            },
+            evaluator_v6(&self.rib, export_policy, peer_ip, peer_type),
             want,
             budget,
         )
     }
 }
 
-/// Whether a walk's visit to a prefix owes the peer an UPDATE: `held`, the
-/// peer held it before the visit (never, for the initial walk); `kind`, what
-/// the visit changed in the Adj-RIB-Out; `holds`, whether the Adj-RIB-Out
-/// holds it after. The walk's rule, and the export readback's, for a prefix
+/// What a visit to an IPv4 prefix does first: applies `export_policy` and the
+/// other rules of the send path to what the table holds for it, updates
+/// `peer_ip`'s Adj-RIB-Out, and says what changed.
+pub(super) fn evaluator_v4<'a>(
+    rib: &'a RibSnapshot,
+    export_policy: &'a Policy<Route<Ipv4Addr>>,
+    peer_ip: IpAddr,
+    peer_type: PeerType,
+) -> impl FnMut(Nlri<Ipv4Addr>, &mut AdjRibOut<Ipv4Addr>) -> DecisionKind + 'a {
+    let local_as = rib.local_as;
+    let public_as = rib.confederation_id.unwrap_or(local_as);
+    let local_next_hop = rib.own_next_hop_v4(&peer_ip);
+    let treatment = rib.next_hop_treatment_v4(&peer_ip);
+    move |nlri, adj| {
+        propagate_prefix(
+            nlri,
+            &rib.loc_rib,
+            adj,
+            &rib.rr_clients,
+            export_policy,
+            peer_type,
+            local_as,
+            public_as,
+            &rib.confederation_members,
+            local_next_hop,
+            treatment,
+            // Walks start only once the family's selection-deferral gate is
+            // open (RFC 4724 §4.1), and it never closes again.
+            false,
+        )
+        .kind()
+    }
+}
+
+/// IPv6 counterpart of [`evaluator_v4`].
+pub(super) fn evaluator_v6<'a>(
+    rib: &'a RibSnapshot,
+    export_policy: &'a Policy<Route<Ipv6Addr>>,
+    peer_ip: IpAddr,
+    peer_type: PeerType,
+) -> impl FnMut(Nlri<Ipv6Addr>, &mut AdjRibOut<Ipv6Addr>) -> DecisionKind + 'a {
+    let local_as = rib.local_as;
+    let public_as = rib.confederation_id.unwrap_or(local_as);
+    let local_ipv6 = rib.own_next_hop_v6(&peer_ip);
+    let treatment = rib.next_hop_treatment_v6(&peer_ip);
+    move |nlri, adj| {
+        propagate_prefix_v6(
+            nlri,
+            &rib.loc_rib_v6,
+            adj,
+            &rib.rr_clients,
+            export_policy,
+            peer_type,
+            local_as,
+            public_as,
+            &rib.confederation_members,
+            local_ipv6,
+            treatment,
+            false,
+        )
+        .kind()
+    }
+}
+
+/// Whether the peer held `nlri` before a walk's visit, as [`visit_owes`] asks
+/// it. After the initial walk the Adj-RIB-Out is what the peer holds or has
+/// pending. During it, only what was sent counts.
+pub(super) fn held_before<A: IpAddress>(
+    mode: WalkMode,
+    adj: &AdjRibOut<A>,
+    nlri: &Nlri<A>,
+) -> bool {
+    if mode == WalkMode::Initial {
+        adj.peer_holds(nlri)
+    } else {
+        adj.contains(nlri)
+    }
+}
+
+/// Whether a walk's visit to a prefix owes the peer an UPDATE: `held`
+/// ([`held_before`]); `kind`, what the visit changed in the Adj-RIB-Out;
+/// `holds`, whether the Adj-RIB-Out holds it after. The walk's rule, and the export readback's, for a prefix
 /// a pass has yet to visit (`export_status.rs`).
 ///
-/// Initial: the route, if there is one to hold. Refresh: what the
+/// Initial: the route, if there is one to hold; or only what changed, if a
+/// withdrawal that waited for the prefix has visited it already
+/// (`overlap.rs`), and export policy may have changed since. Refresh: what the
 /// Adj-RIB-Out holds, changed or not, or a withdrawal of what the peer
 /// held (RFC 2918 §4). Re-evaluate: what changed.
 pub(super) fn visit_owes(mode: WalkMode, held: bool, kind: DecisionKind, holds: bool) -> bool {
@@ -167,7 +202,9 @@ pub(super) fn visit_owes(mode: WalkMode, held: bool, kind: DecisionKind, holds: 
     }
     match mode {
         WalkMode::Reevaluate => kind != DecisionKind::NoChange,
-        WalkMode::Initial | WalkMode::Refresh => held || holds,
+        WalkMode::Initial if held => kind != DecisionKind::NoChange,
+        WalkMode::Initial => holds,
+        WalkMode::Refresh => held || holds,
     }
 }
 
@@ -201,8 +238,8 @@ fn step<A: IpAddress>(
             break;
         };
         // The peer holds nothing the initial walk has yet to visit but what
-        // changes sent (dealt with above). After it, the Adj-RIB-Out is what
-        // the peer holds or has pending.
+        // changes sent (dealt with here) and what a withdrawal visited ahead
+        // of the walk (`FamilyQueue::visit_early`).
         if walk.mode == WalkMode::Initial && queue.reach_changed_ahead(nlri) {
             // Its change has sent it, or will before End-of-RIB; the
             // Adj-RIB-Out has been up to date since.
@@ -213,7 +250,11 @@ fn step<A: IpAddress>(
             budget.spend(1);
             continue;
         }
-        let held = walk.mode != WalkMode::Initial && adj.contains(&nlri);
+        let held = held_before(walk.mode, adj, &nlri);
+        #[cfg(test)]
+        let held = held
+            && !(walk.mode == WalkMode::Initial
+                && super::mutants::active(super::mutants::Mutant::EarlyVisitForgotten));
         let kind = evaluate(nlri, adj);
         if visit_owes(walk.mode, held, kind, adj.contains(&nlri)) {
             if walk.mode == WalkMode::Refresh {
@@ -224,6 +265,10 @@ fn step<A: IpAddress>(
         }
         walk.cursor = Some(nlri);
         walk.walked += 1;
+        queue.walk = Some(walk);
+        queue.visited(adj, loc_rib, nlri, kind, walk.since);
+        // The visit can have made the walk older (`FamilyQueue::lose`).
+        walk = queue.walk.unwrap_or(walk);
         stepped.visited += 1;
         super::outbound_queue::hold_work(super::outbound_queue::HoldUnit::Visited, 1);
         budget.spend(1);

@@ -181,6 +181,65 @@ pub(crate) enum Mutant {
     /// later changes already pending: it waits behind a batch's backlog, as
     /// before ADR-082.
     SingleChangesNotAhead,
+    /// Turns of the waiting withdrawals and of the later changes share one
+    /// rotation of which family goes first, and so may lock in step.
+    WaitingSharesRotation,
+
+    // daemon/overlap.rs
+    /// A change ahead of a walk is timed by the change, not by the walk.
+    ChangeAheadTimedNow,
+    /// End-of-RIB goes once what the initial walk marked is sent, as before ADR-101,
+    /// whatever took over from a route of it that was withdrawn unsent.
+    EndOfRibDoesNotWait,
+    /// `CompleteReplay` does not move End-of-RIB's time: it stays that of the
+    /// initial walk.
+    EndOfRibTimeNotMoved,
+    /// A loss takes effect at once, not at the end of its step: a replacement
+    /// announced later in the same step does not inherit.
+    InheritedMidStep,
+    /// Nothing takes over the time of a route withdrawn unsent: no rule 2.
+    LossNotInherited,
+    /// What End-of-RIB waits for is held back until End-of-RIB has gone, like the
+    /// other changes made after the initial walk.
+    NeededHeldByEndOfRib,
+    /// A decision that changes nothing is dropped, though it took a pending
+    /// announcement back, or a route that a walk was to send.
+    NoChangeIgnored,
+    /// A withdrawal from before the last change of export policy goes without
+    /// being evaluated again.
+    OldWithdrawalNotRenewed,
+    /// A route withdrawn unsent hands on its own time only, not the older one it
+    /// had for a part.
+    PartNotHandedOn,
+    /// A visit that finds a route the peer is not to have is not taken for a loss.
+    RejectedVisitNoLoss,
+    /// A withdrawal goes whatever overlaps it: no rule 1.
+    RemovalsDoNotWait,
+    /// A route that comes back while its withdrawal waits leaves the lane of the
+    /// withdrawals, and is not offered with the other pending prefixes again.
+    RestoredStaysAside,
+    /// The storage of a burst of waiting withdrawals is freed where the last
+    /// one stops waiting, under the state lock, as before the review of #674:
+    /// in time that grows with the most that waited.
+    WaitingDroppedInPlace,
+    /// A withdrawal that stops waiting now and then looks at the record of
+    /// every turn, as the compaction did before the review of #674 once more
+    /// than half had stopped: a pause that grows with how many wait.
+    WaitingRebuiltOnRemoval,
+    /// The withdrawal whose turn was served is found by a search from the
+    /// front, and moved back after every UPDATE of the turn, as before the
+    /// review of #674: after the first, a walk over every one that waits.
+    WaitingServedSearches,
+    /// A walk keeps its own time when a route that it has yet to replace is lost.
+    WalkDoesNotInherit,
+    /// A withdrawal does not ask what a walk has yet to visit.
+    WalkNotConsulted,
+    /// A waiting withdrawal looks at the routes a walk has yet to reach again on
+    /// every turn, not once.
+    WithdrawalLooksAgain,
+    /// A withdrawal keeps the time of its first mark, though the route came back
+    /// and was withdrawn again.
+    WithdrawalTimedFirst,
 
     // daemon/peer.rs
     /// The command processor drops `AddPeer` and `RemovePeer` without
@@ -293,6 +352,10 @@ pub(crate) enum Mutant {
     EndOfRibAtTimeout,
 
     // daemon/walk.rs
+    /// The initial walk forgets that a withdrawal that waited has visited a
+    /// prefix ahead of it: if export policy refuses the route by then, the peer
+    /// keeps it.
+    EarlyVisitForgotten,
     /// An export re-evaluation pass (a policy or VRP change) owes nothing for
     /// a prefix it withdraws from the Adj-RIB-Out: the withdrawal is never
     /// sent, so the peer keeps a route the new policy refuses.
@@ -398,6 +461,9 @@ pub(crate) enum Mutant {
     /// The packer puts one prefix in each UPDATE, however many more fit
     /// (counted-cost).
     OneRoutePerUpdate,
+    /// The packer withdraws a route too large for an UPDATE itself, ahead of
+    /// the announcements, as before ADR-101.
+    TooLargeWithdrawnAtOnce,
     /// The Adj-RIB-Out's "unchanged" check is skipped: a route the peer
     /// already holds, unchanged, is sent again (#440's shape; counted-cost).
     UnchangedResent,
@@ -428,6 +494,11 @@ thread_local! {
 /// Whether `mutant` is on for this thread.
 pub(crate) fn active(mutant: Mutant) -> bool {
     ACTIVE.with(|a| a.get() == Some(mutant))
+}
+
+/// Whether any mutant is on for this thread.
+pub(crate) fn any() -> bool {
+    ACTIVE.with(|a| a.get().is_some())
 }
 
 /// Switches `mutant` on for this thread until the guard is dropped.
