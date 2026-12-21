@@ -79,6 +79,9 @@ enum Loss {
     CeaseReceived,
     /// The peer sends a Hard Reset.
     HardResetReceived,
+    /// The peer sends Hold Timer Expired with this Error Subcode. RFC 4271
+    /// §4.5 defines none for code 4, so a non-zero one is unregistered.
+    HoldTimerExpiredReceived(u8),
     /// An operator stops the session.
     OperatorStop,
 }
@@ -372,6 +375,11 @@ async fn lose(loss: Loss, n_bit: bool) -> Routes {
             peer.send(&BgpMessage::Notification(cease(CeaseError::HardReset)))
                 .await;
         }
+        Loss::HoldTimerExpiredReceived(subcode) => {
+            let mut bytes = vec![0xFF; 16];
+            bytes.extend([0, 21, 3, 4, subcode]);
+            peer.send_raw(&bytes).await;
+        }
         Loss::OperatorStop => session.stop().await,
     }
 
@@ -399,6 +407,13 @@ async fn lose(loss: Loss, n_bit: bool) -> Routes {
             break reason;
         }
     };
+    if let Loss::HoldTimerExpiredReceived(subcode) = loss {
+        // The peer's subcode reaches the daemon as sent.
+        let TerminationReason::Notification(n) = &reason else {
+            panic!("{loss:?}: {reason:?}");
+        };
+        assert_eq!(n.error.codes(), (4, subcode), "{loss:?}");
+    }
     state.on_terminated(PEER_IP, reason, false);
     routes(&state)
 }
@@ -469,6 +484,22 @@ async fn tcp_failure_retains_with_and_without_the_n_bit() {
 #[tokio::test]
 async fn received_cease_retains_only_with_the_n_bit() {
     assert_losses(Loss::CeaseReceived, Routes::Flushed, Routes::Retained).await;
+}
+
+/// A received Hold Timer Expired with an unregistered subcode is kept with that
+/// subcode, and the daemon reacts to it exactly as to subcode 0: flushed
+/// without the "N" bit (RFC 4724 §4), retained with it (RFC 8538 §4), with the
+/// a Graceful Restart deadline in both cases.
+#[tokio::test]
+async fn received_hold_timer_expired_is_handled_alike_whatever_its_subcode() {
+    for subcode in [0, 1] {
+        assert_losses(
+            Loss::HoldTimerExpiredReceived(subcode),
+            Routes::Flushed,
+            Routes::Retained,
+        )
+        .await;
+    }
 }
 
 #[tokio::test]
