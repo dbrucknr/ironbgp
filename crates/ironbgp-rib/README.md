@@ -210,6 +210,7 @@ assert_eq!(winner, peer_b);
 | [`AdjRibIn<A>`] | Per-peer inbound routing table (pre-policy) |
 | [`LocRib<A>`] | Local routing table with best-path selection |
 | [`AdjRibOut<A>`] | Per-peer outbound routing table (post-policy) |
+| [`UnsentIndex<A>`] | The announcements a peer has not been sent yet, by prefix and time: what a withdrawal has to wait for (ADR-101) |
 
 ---
 
@@ -227,6 +228,7 @@ To run a single group:
 cargo bench -p ironbgp-rib -- select_best
 cargo bench -p ironbgp-rib -- loc_rib_insert
 cargo bench -p ironbgp-rib -- outbound_pipeline
+cargo bench -p ironbgp-rib -- unsent_index
 ```
 
 HTML reports are written to `target/criterion/` when gnuplot or the plotters backend

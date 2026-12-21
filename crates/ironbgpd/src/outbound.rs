@@ -880,7 +880,8 @@ pub(crate) fn export_verdict_v6(
 pub(crate) enum PrefixDecision {
     Announce(Route<Ipv4Addr>),
     Withdraw(Nlri<Ipv4Addr>),
-    NoChange,
+    /// Nothing to send for this prefix.
+    NoChange(Nlri<Ipv4Addr>),
 }
 
 /// Determines the outbound decision for `nlri` for one peer.
@@ -974,7 +975,7 @@ pub(crate) fn propagate_prefix_replacing(
     ) {
         Applied::Announce(route, replaced) => (PrefixDecision::Announce(route), replaced),
         Applied::Withdraw(nlri) => (PrefixDecision::Withdraw(nlri), None),
-        Applied::NoChange => (PrefixDecision::NoChange, None),
+        Applied::NoChange => (PrefixDecision::NoChange(nlri), None),
     }
 }
 
@@ -985,8 +986,10 @@ pub(crate) fn propagate_prefix_replacing(
 pub(crate) struct PeerStalled;
 
 /// The prefixes a flush could not advertise because the route does not fit one
-/// UPDATE toward the peer. They were sent as withdrawals; the caller must take
-/// them out of the peer's Adj-RIB-Out.
+/// UPDATE toward the peer. Nothing was sent for them: the caller must take them
+/// out of the peer's Adj-RIB-Out, which then owes a withdrawal if the peer holds
+/// an older version. That one is made then, and waits its turn like any other
+/// (ADR-101).
 #[must_use = "withheld routes must be removed from the Adj-RIB-Out"]
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Withheld<A: IpAddress>(pub(crate) Vec<Nlri<A>>);
@@ -997,7 +1000,7 @@ const MAX_NLRI_V4_LEN: usize = 5;
 /// The longest IPv6 NLRI on the wire: a length octet and sixteen of prefix.
 const MAX_NLRI_V6_LEN: usize = 17;
 
-/// Whether the counted-cost mutant `mutant` is on (test builds only; always
+/// Whether `mutant` is on (test builds only; always
 /// `false` in the daemon).
 #[cfg_attr(not(test), allow(unused_variables))]
 fn cost_mutant(mutant: CostMutant) -> bool {
@@ -1016,13 +1019,14 @@ fn communities_sent() -> bool {
     true
 }
 
-/// The counted-cost mutants read in this module.
+/// The mutants read in this module.
 #[derive(Clone, Copy)]
 enum CostMutant {
     OneRoutePerUpdate,
     AnnounceWithdrawsFirst,
     UnchangedResent,
     EncodeEveryRoute,
+    TooLargeWithdrawnAtOnce,
 }
 
 #[cfg(test)]
@@ -1033,6 +1037,7 @@ impl From<CostMutant> for crate::daemon::mutants::Mutant {
             CostMutant::AnnounceWithdrawsFirst => Self::AnnounceWithdrawsFirst,
             CostMutant::UnchangedResent => Self::UnchangedResent,
             CostMutant::EncodeEveryRoute => Self::EncodeEveryRoute,
+            CostMutant::TooLargeWithdrawnAtOnce => Self::TooLargeWithdrawnAtOnce,
         }
     }
 }
@@ -1076,7 +1081,8 @@ fn warn_withheld(peer: IpAddr, family: &str, prefixes: usize, max_len: usize) {
         family,
         prefixes,
         max_len,
-        "routes too large for one UPDATE: withdrawn instead of advertised (RFC 4271 §9.2)"
+        "routes too large for one UPDATE: not advertised, and withdrawn if the peer holds an older \
+         version (RFC 4271 §9.2)"
     );
 }
 
@@ -1100,12 +1106,11 @@ pub(crate) struct PackedUpdate<A: IpAddress> {
 pub(crate) struct Packed<D: OutboundDecision> {
     /// The UPDATEs, in the order they are to be sent.
     pub(crate) updates: Vec<PackedUpdate<D::Addr>>,
-    /// Every prefix whose route does not fit one UPDATE, whether its
-    /// withdrawal is in `updates` or in `remainder`.
+    /// Every prefix whose route does not fit one UPDATE: in neither `updates`
+    /// nor `remainder`.
     pub(crate) withheld: Withheld<D::Addr>,
     /// What the message limit left out, as decisions: packing them gives the
-    /// UPDATEs that would have followed `updates`. A withheld route left out
-    /// is a `Withdraw` here. An announcement left out is rebuilt from a route
+    /// UPDATEs that would have followed `updates`. An announcement left out is rebuilt from a route
     /// of its attribute group, so it may differ from the decision it came
     /// from in what does not go on the wire.
     pub(crate) remainder: Vec<D>,
@@ -1173,8 +1178,7 @@ impl<D: OutboundDecision, G> UpdatePacker<D, G> {
             && self.groups.len() == 0
     }
 
-    /// The prefixes whose route does not fit one UPDATE. They are among the
-    /// withdrawals, whether or not those have been packed yet.
+    /// The prefixes whose route does not fit one UPDATE. None is in any UPDATE.
     pub(crate) fn into_withheld(self) -> Withheld<D::Addr> {
         Withheld(self.withheld)
     }
@@ -1513,7 +1517,7 @@ impl Grouping for GroupingV4 {
                 self.last = Some(i);
                 let (group, nlris) = &mut self.groups[i];
                 // RFC 4271 §9.2: a route too large for one UPDATE even on its
-                // own is set aside, to become a withdrawal. (Never so while
+                // own is set aside, and reported. (Never so while
                 // the estimate above leaves room for the longest NLRI.)
                 if group.base + nlri_encoded_len(&nlri) > self.max_len {
                     self.withheld.push(nlri);
@@ -1521,14 +1525,16 @@ impl Grouping for GroupingV4 {
                     nlris.push(nlri);
                 }
             }
-            PrefixDecision::NoChange => {}
+            PrefixDecision::NoChange(_) => {}
         }
     }
 
     fn finish(mut self) -> UpdatePackerV4 {
         if !self.withheld.is_empty() {
             warn_withheld(self.peer_ip, "IPv4", self.withheld.len(), self.max_len);
-            self.withdrawals.extend_from_slice(&self.withheld);
+            if cost_mutant(CostMutant::TooLargeWithdrawnAtOnce) {
+                self.withdrawals.extend_from_slice(&self.withheld);
+            }
         }
         // A group whose every route was withheld sends nothing.
         self.groups.retain(|(_, nlris)| !nlris.is_empty());
@@ -1555,8 +1561,8 @@ impl UpdatePackerV4 {
     /// Withdrawals come before announcements (conventional BGP practice).
     ///
     /// A route too large for `max_len` even on its own is not advertised
-    /// (RFC 4271 §9.2) and its prefix joins the withdrawals, so the peer does
-    /// not keep an earlier version of it (RFC 8654 §4). Removing attributes to
+    /// (RFC 4271 §9.2); it is reported ([`into_withheld`](UpdatePacker::into_withheld)), so that the peer
+    /// does not keep an earlier version of it (RFC 8654 §4). Removing attributes to
     /// make it fit (RFC 8654 §4, "attribute discard") is not done; see
     /// `RFC.md`.
     pub(crate) fn new(
@@ -1581,7 +1587,8 @@ impl UpdatePackerV4 {
 pub(crate) enum PrefixDecisionV6 {
     Announce(Route<Ipv6Addr>),
     Withdraw(Nlri<Ipv6Addr>),
-    NoChange,
+    /// Nothing to send for this prefix.
+    NoChange(Nlri<Ipv6Addr>),
 }
 
 /// What a per-prefix outbound decision would put on the wire, independent of
@@ -1600,8 +1607,11 @@ pub(crate) trait OutboundDecision {
     /// The address family's address type.
     type Addr: IpAddress;
 
-    /// The "send nothing" decision for this family.
-    const NO_CHANGE: Self;
+    /// The "send nothing" decision for a prefix.
+    fn no_change(nlri: Nlri<Self::Addr>) -> Self;
+
+    /// The destination this decision was made for, whatever it changes.
+    fn prefix(&self) -> Nlri<Self::Addr>;
 
     /// Classifies this decision.
     fn kind(&self) -> DecisionKind;
@@ -1636,13 +1646,22 @@ fn retain_last_per_nlri<D: OutboundDecision>(decisions: &mut Vec<D>) {
 impl OutboundDecision for PrefixDecision {
     type Addr = Ipv4Addr;
 
-    const NO_CHANGE: Self = Self::NoChange;
+    fn no_change(nlri: Nlri<Ipv4Addr>) -> Self {
+        Self::NoChange(nlri)
+    }
+
+    fn prefix(&self) -> Nlri<Ipv4Addr> {
+        match self {
+            Self::Announce(route) => route.nlri,
+            Self::Withdraw(nlri) | Self::NoChange(nlri) => *nlri,
+        }
+    }
 
     fn kind(&self) -> DecisionKind {
         match self {
             Self::Announce(_) => DecisionKind::Announce,
             Self::Withdraw(_) => DecisionKind::Withdraw,
-            Self::NoChange => DecisionKind::NoChange,
+            Self::NoChange(_) => DecisionKind::NoChange,
         }
     }
 
@@ -1650,7 +1669,7 @@ impl OutboundDecision for PrefixDecision {
         match self {
             Self::Announce(route) => Some(route.nlri),
             Self::Withdraw(nlri) => Some(*nlri),
-            Self::NoChange => None,
+            Self::NoChange(_) => None,
         }
     }
 }
@@ -1658,13 +1677,22 @@ impl OutboundDecision for PrefixDecision {
 impl OutboundDecision for PrefixDecisionV6 {
     type Addr = Ipv6Addr;
 
-    const NO_CHANGE: Self = Self::NoChange;
+    fn no_change(nlri: Nlri<Ipv6Addr>) -> Self {
+        Self::NoChange(nlri)
+    }
+
+    fn prefix(&self) -> Nlri<Ipv6Addr> {
+        match self {
+            Self::Announce(route) => route.nlri,
+            Self::Withdraw(nlri) | Self::NoChange(nlri) => *nlri,
+        }
+    }
 
     fn kind(&self) -> DecisionKind {
         match self {
             Self::Announce(_) => DecisionKind::Announce,
             Self::Withdraw(_) => DecisionKind::Withdraw,
-            Self::NoChange => DecisionKind::NoChange,
+            Self::NoChange(_) => DecisionKind::NoChange,
         }
     }
 
@@ -1672,7 +1700,7 @@ impl OutboundDecision for PrefixDecisionV6 {
         match self {
             Self::Announce(route) => Some(route.nlri),
             Self::Withdraw(nlri) => Some(*nlri),
-            Self::NoChange => None,
+            Self::NoChange(_) => None,
         }
     }
 }
@@ -1762,7 +1790,7 @@ pub(crate) fn propagate_prefix_v6_replacing(
     ) {
         Applied::Announce(route, replaced) => (PrefixDecisionV6::Announce(route), replaced),
         Applied::Withdraw(nlri) => (PrefixDecisionV6::Withdraw(nlri), None),
-        Applied::NoChange => (PrefixDecisionV6::NoChange, None),
+        Applied::NoChange => (PrefixDecisionV6::NoChange(nlri), None),
     }
 }
 
@@ -1989,14 +2017,16 @@ impl Grouping for GroupingV6 {
                     nlris.push(nlri);
                 }
             }
-            PrefixDecisionV6::NoChange => {}
+            PrefixDecisionV6::NoChange(_) => {}
         }
     }
 
     fn finish(mut self) -> UpdatePackerV6 {
         if !self.withheld.is_empty() {
             warn_withheld(self.peer_ip, "IPv6", self.withheld.len(), self.max_len);
-            self.withdrawals.extend_from_slice(&self.withheld);
+            if cost_mutant(CostMutant::TooLargeWithdrawnAtOnce) {
+                self.withdrawals.extend_from_slice(&self.withheld);
+            }
         }
         self.groups.retain(|(_, nlris)| !nlris.is_empty());
         UpdatePacker {
@@ -2404,7 +2434,10 @@ mod flush_updates_tests {
     /// NoChange decisions produce no messages.
     #[test]
     fn test_flush_no_change_produces_nothing() {
-        let decisions = vec![PrefixDecision::NoChange, PrefixDecision::NoChange];
+        let decisions = vec![
+            PrefixDecision::NoChange(nlri("10.0.0.0/8")),
+            PrefixDecision::NoChange(nlri("192.168.0.0/16")),
+        ];
         let (tx, mut rx) = mpsc::channel(16);
         assert!(
             flush_updates(TEST_PEER, decisions, MAX_LEN, &tx, PeerType::External, true).is_ok()
@@ -2980,7 +3013,7 @@ mod prop_tests {
                 RouteBuilder::new(nlri, Origin::Igp, AsPath::new()).build()
             )),
             arb_nlri_v4().prop_map(PrefixDecision::Withdraw),
-            Just(PrefixDecision::NoChange),
+            arb_nlri_v4().prop_map(PrefixDecision::NoChange),
         ]
     }
 
@@ -2993,7 +3026,7 @@ mod prop_tests {
                     .build()
             )),
             arb_nlri_v6().prop_map(PrefixDecisionV6::Withdraw),
-            Just(PrefixDecisionV6::NoChange),
+            arb_nlri_v6().prop_map(PrefixDecisionV6::NoChange),
         ]
     }
 
@@ -3014,7 +3047,7 @@ mod prop_tests {
         match d {
             PrefixDecision::Announce(r) => Some((r.nlri, true)),
             PrefixDecision::Withdraw(n) => Some((*n, false)),
-            PrefixDecision::NoChange => None,
+            PrefixDecision::NoChange(_) => None,
         }
     }
 
@@ -3022,7 +3055,7 @@ mod prop_tests {
         match d {
             PrefixDecisionV6::Announce(r) => Some((r.nlri, true)),
             PrefixDecisionV6::Withdraw(n) => Some((*n, false)),
-            PrefixDecisionV6::NoChange => None,
+            PrefixDecisionV6::NoChange(_) => None,
         }
     }
 
@@ -3448,7 +3481,7 @@ mod packer_tests {
                 Spec::WithdrawMany { first, count } => (first..first + count)
                     .map(|prefix| PrefixDecision::Withdraw(nlri_v4(prefix)))
                     .collect(),
-                Spec::NoChange => vec![PrefixDecision::NoChange],
+                Spec::NoChange => vec![PrefixDecision::NoChange(nlri_v4(0))],
             })
             .collect()
     }
@@ -3471,7 +3504,7 @@ mod packer_tests {
                 Spec::WithdrawMany { first, count } => (first..first + count)
                     .map(|prefix| PrefixDecisionV6::Withdraw(nlri_v6(prefix)))
                     .collect(),
-                Spec::NoChange => vec![PrefixDecisionV6::NoChange],
+                Spec::NoChange => vec![PrefixDecisionV6::NoChange(nlri_v6(0))],
             })
             .collect()
     }
@@ -3585,6 +3618,15 @@ mod packer_tests {
         Ok(())
     }
 
+    /// What the packer's caller owes the peer for the routes reported too large:
+    /// a withdrawal of each that it holds (RFC 8654 §4: "if the NLRI was
+    /// previously advertised to that peer, it must be withdrawn from service").
+    fn withdraw_withheld<A: IpAddress>(table: &mut Table<A>, withheld: &super::Withheld<A>) {
+        for nlri in &withheld.0 {
+            table.remove(nlri);
+        }
+    }
+
     /// `pack(limit = k)` followed by packing its remainder gives exactly
     /// the unlimited packing, split after its first `k` UPDATEs.
     fn check_limit<D: OutboundDecision + Clone>(
@@ -3624,6 +3666,7 @@ mod packer_tests {
             deliver(&mut peer, &first.updates, max_len, apply_v4)?;
             let rest = pack(first.remainder, None);
             deliver(&mut peer, &rest.updates, max_len, apply_v4)?;
+            withdraw_withheld(&mut peer, &first.withheld);
             prop_assert_eq!(peer, want);
         }
 
@@ -3638,6 +3681,7 @@ mod packer_tests {
             deliver(&mut peer, &first.updates, max_len, apply_v6)?;
             let rest = pack(first.remainder, None);
             deliver(&mut peer, &rest.updates, max_len, apply_v6)?;
+            withdraw_withheld(&mut peer, &first.withheld);
             prop_assert_eq!(peer, want);
         }
 
@@ -3762,10 +3806,11 @@ mod packer_tests {
         }
     }
 
-    /// A withheld route the limit leaves out is still reported, so the
-    /// caller can forget it now, and is owed to the peer as a withdrawal.
+    /// A route too large to send is reported, whatever the limit, so that the
+    /// caller can forget it now; and the packer makes no withdrawal of it, which
+    /// would overtake the routes that take over (ADR-101).
     #[test]
-    fn a_withheld_route_left_out_by_the_limit_is_a_withdrawal_in_the_remainder() {
+    fn a_withheld_route_is_reported_and_not_withdrawn_by_the_packer() {
         let huge = route(nlri_v4(1), next_hop_v4(1), 1, Size::Huge);
         let decisions = vec![
             PrefixDecision::Withdraw(nlri_v4(0)),
@@ -3788,10 +3833,7 @@ mod packer_tests {
             .collect();
         assert_eq!(
             remainder,
-            vec![
-                (super::DecisionKind::Withdraw, Some(nlri_v4(0))),
-                (super::DecisionKind::Withdraw, Some(nlri_v4(1))),
-            ]
+            vec![(super::DecisionKind::Withdraw, Some(nlri_v4(0))),]
         );
     }
 
@@ -3844,7 +3886,7 @@ mod v6_size_tests {
     use proptest::prelude::*;
     use tokio::sync::mpsc;
 
-    use super::{PrefixDecisionV6, flush_updates_v6};
+    use super::{PrefixDecisionV6, Withheld, flush_updates_v6};
 
     const TEST_PEER: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
     const GLOBAL: NextHop = NextHop::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
@@ -3876,19 +3918,29 @@ mod v6_size_tests {
         max_len: usize,
         four_byte: bool,
     ) -> Vec<UpdateMessage> {
+        flush_reporting(decisions, max_len, four_byte).0
+    }
+
+    /// [`flush`], and the prefixes reported too large.
+    fn flush_reporting(
+        decisions: Vec<PrefixDecisionV6>,
+        max_len: usize,
+        four_byte: bool,
+    ) -> (Vec<UpdateMessage>, Withheld<Ipv6Addr>) {
         let (tx, mut rx) = mpsc::channel(4096);
-        assert!(
-            flush_updates_v6(
-                TEST_PEER,
-                decisions,
-                max_len,
-                &tx,
-                PeerType::External,
-                four_byte
-            )
-            .is_ok()
-        );
-        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+        let withheld = flush_updates_v6(
+            TEST_PEER,
+            decisions,
+            max_len,
+            &tx,
+            PeerType::External,
+            four_byte,
+        )
+        .unwrap();
+        (
+            std::iter::from_fn(|| rx.try_recv().ok()).collect(),
+            withheld,
+        )
     }
 
     fn wire_len(msg: &UpdateMessage, width: AsnWidth) -> usize {
@@ -4021,16 +4073,18 @@ mod v6_size_tests {
     }
 
     /// RFC 4271 §9.2: when "a single route doesn't fit into the message, the
-    /// BGP speaker MUST not advertise the route to its peers". RFC 8654 §4: "if
-    /// the NLRI was previously advertised to that peer, it must be withdrawn
-    /// from service". Routes that do fit are unaffected.
+    /// BGP speaker MUST not advertise the route to its peers". It is reported, and
+    /// the packer sends nothing for it: whether the peer has to be sent a
+    /// withdrawal (RFC 8654 §4) depends on what it holds, and when, on what
+    /// overlaps it (ADR-101; `transient_coverage_tests`). Routes that do fit are
+    /// unaffected.
     #[test]
-    fn route_too_large_for_one_message_is_not_advertised_but_withdrawn() {
+    fn route_too_large_for_one_message_is_reported_and_not_sent() {
         // 1,100 communities alone are 4,400 octets.
         let mut decisions = vec![with_communities(0, 0, 1100)];
         decisions.extend(announce(1..4, GLOBAL));
         decisions.push(PrefixDecisionV6::Withdraw(p48(4)));
-        let msgs = flush(decisions, MAX_LEN, true);
+        let (msgs, withheld) = flush_reporting(decisions, MAX_LEN, true);
         assert!(
             sizes(&msgs).iter().all(|&s| s <= MAX_LEN),
             "{:?}",
@@ -4039,9 +4093,8 @@ mod v6_size_tests {
         let sent = announced(&msgs);
         assert_eq!(sent.len(), 3);
         assert!(!sent.contains_key(&p48(0)));
-        let mut gone = withdrawn(&msgs);
-        gone.sort_by_key(|n| n.prefix().ip());
-        assert_eq!(gone, vec![p48(0), p48(4)]);
+        assert_eq!(withdrawn(&msgs), vec![p48(4)]);
+        assert_eq!(withheld.0, vec![p48(0)]);
     }
 
     /// The same route fits within the Extended Message limit.
@@ -4061,9 +4114,9 @@ mod v6_size_tests {
         assert_eq!(announced(&two).len(), 1);
         assert_eq!(wire_len(&two[0], AsnWidth::Two), 3868);
 
-        let four = flush(vec![with_communities(0, 200, 850)], MAX_LEN, true);
-        assert!(announced(&four).is_empty());
-        assert_eq!(withdrawn(&four), vec![p48(0)]);
+        let (four, withheld) = flush_reporting(vec![with_communities(0, 200, 850)], MAX_LEN, true);
+        assert!(four.is_empty(), "{four:?}");
+        assert_eq!(withheld.0, vec![p48(0)]);
     }
 
     proptest! {
@@ -4635,7 +4688,7 @@ mod propagate_tests {
             false,
         );
         assert!(
-            matches!(decision, PrefixDecisionV6::NoChange),
+            matches!(decision, PrefixDecisionV6::NoChange(_)),
             "a rejecting export policy must suppress the v6 announcement, not send it"
         );
     }
@@ -4736,7 +4789,7 @@ mod propagate_tests {
             false,
         );
         assert!(
-            matches!(decision, PrefixDecisionV6::NoChange),
+            matches!(decision, PrefixDecisionV6::NoChange(_)),
             "re-propagating the same route must produce NoChange"
         );
     }
@@ -4827,7 +4880,7 @@ mod propagate_tests {
             false,
         );
         assert!(
-            matches!(decision, PrefixDecisionV6::NoChange),
+            matches!(decision, PrefixDecisionV6::NoChange(_)),
             "iBGP split-horizon with no prior entry must produce NoChange"
         );
     }
@@ -4892,7 +4945,7 @@ mod propagate_tests {
             false,
         );
         assert!(
-            matches!(decision, PrefixDecision::NoChange),
+            matches!(decision, PrefixDecision::NoChange(_)),
             "RFC 1997: NO_ADVERTISE must suppress advertisement to an eBGP peer"
         );
     }
@@ -4925,7 +4978,7 @@ mod propagate_tests {
             false,
         );
         assert!(
-            matches!(decision, PrefixDecision::NoChange),
+            matches!(decision, PrefixDecision::NoChange(_)),
             "RFC 1997: NO_ADVERTISE must suppress advertisement to an iBGP peer too"
         );
     }
@@ -4959,7 +5012,7 @@ mod propagate_tests {
             false,
         );
         assert!(
-            matches!(ebgp_decision, PrefixDecision::NoChange),
+            matches!(ebgp_decision, PrefixDecision::NoChange(_)),
             "RFC 1997: NO_EXPORT must suppress advertisement to an eBGP peer"
         );
 
@@ -5014,7 +5067,7 @@ mod propagate_tests {
             false,
         );
         assert!(
-            matches!(ebgp_decision, PrefixDecision::NoChange),
+            matches!(ebgp_decision, PrefixDecision::NoChange(_)),
             "RFC 1997: NO_EXPORT_SUBCONFED must suppress advertisement to an eBGP peer"
         );
 
@@ -5124,7 +5177,7 @@ mod propagate_tests {
             false,
         );
         assert!(
-            matches!(decision, PrefixDecisionV6::NoChange),
+            matches!(decision, PrefixDecisionV6::NoChange(_)),
             "RFC 1997: NO_ADVERTISE must suppress v6 advertisement to an eBGP peer"
         );
     }
@@ -5158,7 +5211,7 @@ mod propagate_tests {
             false,
         );
         assert!(
-            matches!(ebgp_decision, PrefixDecisionV6::NoChange),
+            matches!(ebgp_decision, PrefixDecisionV6::NoChange(_)),
             "RFC 1997: NO_EXPORT must suppress v6 advertisement to an eBGP peer"
         );
 
@@ -5231,7 +5284,7 @@ mod propagate_tests {
             false,
         );
         assert!(
-            matches!(decision, PrefixDecision::NoChange),
+            matches!(decision, PrefixDecision::NoChange(_)),
             "RFC 8642: a NO_ADVERTISE community added by export policy must suppress \
              the announcement, not just one already present on the Loc-RIB route"
         );
@@ -5315,7 +5368,7 @@ mod propagate_tests {
             true, // deferred
         );
         assert!(
-            matches!(decision, PrefixDecision::NoChange),
+            matches!(decision, PrefixDecision::NoChange(_)),
             "deferred must return NoChange even though this would otherwise Announce"
         );
         assert_eq!(
@@ -5356,7 +5409,7 @@ mod propagate_tests {
             true, // deferred
         );
         assert!(
-            matches!(decision, PrefixDecision::NoChange),
+            matches!(decision, PrefixDecision::NoChange(_)),
             "deferred must return NoChange even though this would otherwise Withdraw"
         );
         assert_eq!(
@@ -5393,7 +5446,7 @@ mod propagate_tests {
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             true, // deferred
         );
-        assert!(matches!(decision, PrefixDecisionV6::NoChange));
+        assert!(matches!(decision, PrefixDecisionV6::NoChange(_)));
         assert_eq!(adj_out.len(), 0);
         assert!(adj_out.get(&n).is_none());
     }
@@ -5423,7 +5476,7 @@ mod propagate_tests {
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             true, // deferred
         );
-        assert!(matches!(decision, PrefixDecisionV6::NoChange));
+        assert!(matches!(decision, PrefixDecisionV6::NoChange(_)));
         assert_eq!(adj_out.len(), 1);
         assert!(adj_out.get(&n).is_some());
     }
@@ -5551,7 +5604,7 @@ mod egress_rules_tests {
 
             let (_, only) =
                 advertise_then_replace_v4(peer_type, route(n4(), &[0]), route(n4(), &[0]));
-            assert!(matches!(only, PrefixDecision::NoChange), "{only:?}");
+            assert!(matches!(only, PrefixDecision::NoChange(_)), "{only:?}");
         }
     }
 
@@ -5588,7 +5641,7 @@ mod egress_rules_tests {
         let (_, external) =
             advertise_then_replace_v4(PeerType::External, with(vec![seq()]), confed_set());
         match external {
-            PrefixDecision::NoChange => {}
+            PrefixDecision::NoChange(_) => {}
             PrefixDecision::Announce(r) => assert!(!r.as_path.contains_as_set(), "{r:?}"),
             PrefixDecision::Withdraw(_) => panic!("stripped path is advertisable"),
         }
@@ -5694,9 +5747,7 @@ mod v4_size_tests {
         // The same attributes with a /16, one octet more.
         let (msgs, withheld) = flush(vec![route("10.1.0.0/16", 0, 1015)], MAX_LEN, true);
         assert_eq!(withheld.0, [nlri("10.1.0.0/16")]);
-        assert_eq!(msgs.len(), 1, "only the withdrawal");
-        assert_eq!(msgs[0].withdrawn, [nlri("10.1.0.0/16")]);
-        assert!(msgs[0].announced.is_empty());
+        assert!(msgs.is_empty(), "nothing is sent for it: {msgs:?}");
     }
 
     /// Prefixes sharing attributes are judged one by one, and the rest of the
@@ -5713,7 +5764,7 @@ mod v4_size_tests {
         let announced: Vec<_> = msgs.iter().flat_map(|m| m.announced.clone()).collect();
         assert_eq!(announced.len(), 2, "{announced:?}");
         assert!(msgs.iter().all(|m| wire_len(m, AsnWidth::Four) <= MAX_LEN));
-        assert_eq!(msgs[0].withdrawn, [nlri("10.1.0.0/16")]);
+        assert!(msgs.iter().all(|m| m.withdrawn.is_empty()));
     }
 
     #[test]
