@@ -1305,6 +1305,17 @@ service OriginationService {
   /// route to win best-path selection. Whether a receiving router accepts the
   /// route, or discards traffic for it, has to be checked at that router.
   ///
+  /// Overlapping routes: an UPDATE never leaves an address uncovered at a peer
+  /// unless the routes this daemon had for that peer left it uncovered at some
+  /// moment since the newest route the peer held for it was made. So a block
+  /// can be replaced without a gap by originating the new routes, waiting for
+  /// this call's answer, and only then withdrawing the old one: the daemon
+  /// sends the withdrawal after the new routes, however far behind the peer is.
+  /// Not promised: that a more specific route reaches a peer before the block
+  /// around it, nor that it leaves after it; nor anything for a route the peer
+  /// is not sent (see above). Until the block is withdrawn the peer holds both,
+  /// which counts toward its maximum-prefix limit (ADR-101).
+  ///
   /// Status codes:
   ///   INVALID_ARGUMENT — prefix or next_hop is malformed, next_hop cannot be a
   ///                      next hop (not a unicast host address of the
@@ -1379,6 +1390,10 @@ service OriginationService {
 
   /// Withdraws a single locally originated route.  No-op if the prefix was
   /// not previously originated.
+  ///
+  /// A peer is sent the withdrawal after the overlapping routes that took over
+  /// before it was made, and without waiting for any made later: see
+  /// OriginateRoute.
   ///
   /// Status codes:
   ///   INVALID_ARGUMENT — prefix is not valid CIDR notation, or

@@ -143,7 +143,7 @@ impl<A: IpAddress> MraiTracker<A> {
     /// announcement puts back. So the gate reads nothing of the Adj-RIB-Out,
     /// and looks the destination up in the stamps once, only for an
     /// announcement or a withdrawal (#509).
-    pub(crate) fn gate<D: OutboundDecision>(
+    pub(crate) fn gate<D: OutboundDecision<Addr = A>>(
         &mut self,
         peer: IpAddr,
         interval: Duration,
@@ -169,7 +169,7 @@ impl<A: IpAddress> MraiTracker<A> {
                         let window_end = *sent + interval;
                         restore(adj_rib_out, nlri, replaced);
                         self.hold(peer, interval, nlri, now, window_end);
-                        D::NO_CHANGE
+                        D::no_change(nlri)
                     }
                     Some(sent) => {
                         *sent = now;
@@ -227,7 +227,7 @@ impl<A: IpAddress> MraiTracker<A> {
     /// `Mutant::MraiHoldsWithdrawals`: the stamp and a copy of the
     /// Adj-RIB-Out's route read ahead of every diff.
     #[cfg(test)]
-    fn gate_reading_first<D: OutboundDecision>(
+    fn gate_reading_first<D: OutboundDecision<Addr = A>>(
         &mut self,
         peer: IpAddr,
         interval: Duration,
@@ -266,7 +266,7 @@ impl<A: IpAddress> MraiTracker<A> {
                         Entry::Occupied(e) => debug_assert_eq!(e.get().end, window_end),
                     }
                     self.intervals.insert(peer, interval);
-                    D::NO_CHANGE
+                    D::no_change(nlri)
                 } else {
                     self.last_sent.entry(peer).or_default().insert(nlri, now);
                     self.cancel_pending(peer, &nlri);
@@ -292,7 +292,7 @@ impl<A: IpAddress> MraiTracker<A> {
                     }
                     self.intervals.insert(peer, interval);
                 }
-                D::NO_CHANGE
+                D::no_change(nlri)
             }
             DecisionKind::Withdraw => {
                 self.cancel_pending(peer, &nlri);
