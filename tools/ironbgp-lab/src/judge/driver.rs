@@ -12,7 +12,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use ironbgp_client::types::{
-    EndOfRibStatus, ExpectedScope, LargeCommunity, NextHopRequirement, OriginateRouteParams,
+    DaemonInstanceId, EndOfRibStatus, ExpectedScope, ExportDelivery, ExportReadback,
+    LargeCommunity, NextHopRequirement, OriginateRouteParams,
 };
 use ironbgp_client::{DaemonClient, IronbgpClient};
 use serde::Serialize;
@@ -319,6 +320,109 @@ pub struct Driver {
 }
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The most prefixes one `GetExportStatus` takes.
+const STATUS_PAGE: usize = 1024;
+
+/// What one `GetExportStatus` answer says about the table's way out.
+#[derive(Debug, PartialEq, Eq)]
+enum Sending {
+    Done,
+    /// This page is all handed over; ask for the next at once.
+    NextPage,
+    /// Something is still owed: ask again later.
+    Waiting(String),
+}
+
+/// Whether ironbgpd has handed one session the whole table, from
+/// `GetExportStatus` answers: every prefix of it owed nothing, End-of-RIB
+/// sent in both families, and the session's queue empty.
+///
+/// The prefixes are read, all of them, because the scope alone does not
+/// show what is owed. End-of-RIB belongs to the session's first table: the
+/// judge's first session is Established before `bulk` asks for anything, so
+/// it is `Sent` from the start. And `session_queue_depth` counts only what
+/// was handed over, not what waits for MRAI, coalescing or room.
+struct TableSent {
+    prefixes: Vec<String>,
+    /// The first prefix not yet seen handed over.
+    next: usize,
+    session: Option<(DaemonInstanceId, u64)>,
+    /// The `no-complete-replay` mutant: End-of-RIB never goes, so waiting
+    /// only for `CompleteReplay` is as far as the session gets.
+    no_complete_replay: bool,
+}
+
+impl TableSent {
+    fn new(prefixes: Vec<String>, no_complete_replay: bool) -> Self {
+        Self {
+            prefixes,
+            next: 0,
+            session: None,
+            no_complete_replay,
+        }
+    }
+
+    /// The prefixes to ask for: never none, which the call refuses.
+    fn page(&self) -> Vec<String> {
+        let from = self.next.min(self.prefixes.len().saturating_sub(1));
+        let page: Vec<String> = self.prefixes[from..]
+            .iter()
+            .take(STATUS_PAGE)
+            .cloned()
+            .collect();
+        if page.is_empty() {
+            return vec!["192.0.2.0/24".to_owned()];
+        }
+        page
+    }
+
+    /// Takes the answer for the last [`Self::page`].
+    fn observe(&mut self, r: &ExportReadback) -> Sending {
+        let s = &r.scope;
+        if !s.established {
+            return Sending::Waiting("no Established session".into());
+        }
+        let session = (s.daemon_instance_id.clone(), s.session_generation);
+        if self.session.as_ref().is_some_and(|x| *x != session) {
+            // What the last session was handed says nothing about this one.
+            self.next = 0;
+            self.session = Some(session);
+            return Sending::Waiting("a new session".into());
+        }
+        self.session = Some(session);
+        let mut owed = r.statuses.iter().filter(|x| {
+            !matches!(
+                x.delivery,
+                ExportDelivery::Sent | ExportDelivery::NotAdvertised
+            )
+        });
+        if let Some(first) = owed.next() {
+            return Sending::Waiting(format!(
+                "{} of {} prefixes asked about still owed, e.g. {} {:?}",
+                1 + owed.count(),
+                r.statuses.len(),
+                first.prefix,
+                first.delivery
+            ));
+        }
+        self.next = (self.next + r.statuses.len()).min(self.prefixes.len());
+        if self.next < self.prefixes.len() {
+            return Sending::NextPage;
+        }
+        let done = |e: EndOfRibStatus| {
+            e == EndOfRibStatus::Sent
+                || (e == EndOfRibStatus::AwaitingReplay && self.no_complete_replay)
+        };
+        if s.session_queue_depth == 0 && done(s.ipv4.end_of_rib) && done(s.ipv6.end_of_rib) {
+            return Sending::Done;
+        }
+        Sending::Waiting(format!(
+            "End-of-RIB {:?}/{:?}, {} UPDATEs queued",
+            s.ipv4.end_of_rib, s.ipv6.end_of_rib, s.session_queue_depth
+        ))
+    }
+}
 
 async fn rpc<T, E: std::fmt::Display>(
     f: impl std::future::Future<Output = Result<T, E>>,
@@ -641,14 +745,11 @@ impl Driver {
         }
     }
 
-    /// Waits until ironbgpd says it has handed the router's session all it
-    /// owes: the session Established, End-of-RIB sent in both families (or,
-    /// under the `no-complete-replay` mutant, waiting only for
-    /// `CompleteReplay`), and nothing queued for the socket
-    /// (`GetExportStatus`). A pacing step, not a verdict: a scenario that
-    /// stops ironbgpd before then cuts the table short, and the next
-    /// session's verdicts judge a table that was never whole. Returns the
-    /// seconds it took.
+    /// Waits until ironbgpd says it has handed the router's session the
+    /// whole wanted table ([`TableSent`]). A pacing step, not a verdict: a
+    /// scenario that stops ironbgpd before then cuts the table short, and
+    /// the next session's verdicts judge a table that was never whole.
+    /// Returns the seconds it took.
     ///
     /// # Errors
     ///
@@ -656,42 +757,34 @@ impl Driver {
     pub async fn wait_table_sent(&mut self, timeout: f64) -> Result<f64, String> {
         let start = now();
         let peer: std::net::IpAddr = ROUTER_V4.parse().map_err(|e| format!("{e}"))?;
-        // GetExportStatus needs a prefix; its own answer is not used.
-        let probe = vec!["192.0.2.0/24".to_owned()];
-        let mut last;
+        let mut table = TableSent::new(
+            self.wanted.keys().map(ToString::to_string).collect(),
+            matches!(self.mutant, Some(Mutant::NoCompleteReplay(_))),
+        );
         loop {
-            match rpc(self
-                .client
-                .get_export_status(peer, probe.clone(), ExpectedScope::default()))
-            .await
-            {
-                Ok(r) => {
-                    let s = &r.scope;
-                    let done = |e: EndOfRibStatus| {
-                        e == EndOfRibStatus::Sent
-                            || (e == EndOfRibStatus::AwaitingReplay
-                                && matches!(self.mutant, Some(Mutant::NoCompleteReplay(_))))
-                    };
-                    if s.established
-                        && s.session_queue_depth == 0
-                        && done(s.ipv4.end_of_rib)
-                        && done(s.ipv6.end_of_rib)
-                    {
-                        return Ok(now() - start);
-                    }
-                    last = format!(
-                        "established {}, End-of-RIB {:?}/{:?}, {} queued",
-                        s.established, s.ipv4.end_of_rib, s.ipv6.end_of_rib, s.session_queue_depth
-                    );
-                }
-                Err(e) => last = e,
-            }
+            let page = table.page();
+            let last =
+                match rpc(self
+                    .client
+                    .get_export_status(peer, page, ExpectedScope::default()))
+                .await
+                {
+                    Ok(r) => match table.observe(&r) {
+                        Sending::Done => return Ok(now() - start),
+                        Sending::NextPage => None,
+                        Sending::Waiting(why) => Some(why),
+                    },
+                    Err(e) => Some(e),
+                };
             if now() - start > timeout {
                 return Err(format!(
-                    "ironbgpd had not sent the router its table within {timeout} s: {last}"
+                    "ironbgpd had not sent the router its table within {timeout} s: {}",
+                    last.unwrap_or_else(|| "still reading the prefixes' export status".into())
                 ));
             }
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            if last.is_some() {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
         }
     }
 
@@ -1167,6 +1260,125 @@ impl Driver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ironbgpd's answer for `page` on session `generation`, End-of-RIB sent
+    /// and the session's queue empty: the state of a session that was
+    /// Established before the table was asked for. `owed` are the prefixes
+    /// still held back.
+    fn readback(
+        page: &[String],
+        generation: u64,
+        owed: &std::collections::BTreeSet<String>,
+    ) -> ExportReadback {
+        use ironbgp_client::types::{
+            ExportAction, ExportEligibility, ExportFamilyScope, ExportQueue, ExportScope,
+            ExportStatus,
+        };
+        let family = ExportFamilyScope {
+            negotiated: true,
+            selection_deferred: false,
+            end_of_rib: EndOfRibStatus::Sent,
+        };
+        ExportReadback {
+            scope: ExportScope {
+                peer: ROUTER_V4.parse().unwrap(),
+                daemon_instance_id: DaemonInstanceId("a".into()),
+                config_generation: 1,
+                established: true,
+                session_generation: generation,
+                ipv4: family,
+                ipv6: family,
+                session_queue_depth: 0,
+            },
+            statuses: page
+                .iter()
+                .map(|p| ExportStatus {
+                    prefix: p.parse().unwrap(),
+                    selected: None,
+                    selected_next_hop: None,
+                    originated: None,
+                    eligibility: ExportEligibility::Eligible,
+                    export_next_hop: None,
+                    delivery: if owed.contains(p) {
+                        ExportDelivery::Queued {
+                            queue: ExportQueue::Mrai,
+                            action: ExportAction::Announce,
+                            walk: None,
+                        }
+                    } else {
+                        ExportDelivery::Sent
+                    },
+                    outbound_next_hop: None,
+                })
+                .collect(),
+        }
+    }
+
+    fn table(n: u128) -> Vec<String> {
+        let net = Net::parse("198.18.0.0/15").unwrap();
+        (0..n).map(|i| net.nth(32, i).to_string()).collect()
+    }
+
+    /// The first stop follows `bulk` on a session whose End-of-RIB went
+    /// before it: with nothing in the session's queue for a moment, one
+    /// prefix held by MRAI, on the last page, still keeps the table unsent.
+    #[test]
+    fn a_prefix_still_owed_keeps_the_table_unsent_after_end_of_rib() {
+        let prefixes = table(2500);
+        let mut t = TableSent::new(prefixes.clone(), false);
+        let owed = std::iter::once(prefixes[2499].clone()).collect();
+        for _ in 0..2 {
+            let page = t.page();
+            assert_eq!(page.len(), STATUS_PAGE);
+            assert_eq!(t.observe(&readback(&page, 1, &owed)), Sending::NextPage);
+        }
+        let page = t.page();
+        assert_eq!(page, prefixes[2048..]);
+        let r = t.observe(&readback(&page, 1, &owed));
+        assert!(
+            matches!(&r, Sending::Waiting(w) if w.contains("1 of 452")),
+            "{r:?}"
+        );
+        let page = t.page();
+        assert_eq!(page, prefixes[2048..], "asked about again");
+        let none = std::collections::BTreeSet::new();
+        assert_eq!(t.observe(&readback(&page, 1, &none)), Sending::Done);
+    }
+
+    /// Pages seen handed to one session count for nothing on the next.
+    #[test]
+    fn a_new_session_starts_the_table_again() {
+        let none = std::collections::BTreeSet::new();
+        let mut t = TableSent::new(table(1500), false);
+        let page = t.page();
+        assert_eq!(t.observe(&readback(&page, 1, &none)), Sending::NextPage);
+        let page = t.page();
+        let r = t.observe(&readback(&page, 2, &none));
+        assert!(matches!(r, Sending::Waiting(_)), "{r:?}");
+        assert_eq!(t.page(), table(1024));
+    }
+
+    /// The scope still counts: End-of-RIB owed, or UPDATEs in the queue.
+    #[test]
+    fn end_of_rib_and_the_session_queue_keep_the_table_unsent() {
+        let none = std::collections::BTreeSet::new();
+        let see = |mutant: bool, f: &dyn Fn(&mut ExportReadback)| {
+            let mut t = TableSent::new(table(3), mutant);
+            let mut r = readback(&t.page(), 1, &none);
+            f(&mut r);
+            t.observe(&r) == Sending::Done
+        };
+        assert!(see(false, &|_| ()));
+        assert!(!see(false, &|r| r.scope.session_queue_depth = 1));
+        assert!(!see(false, &|r| r.scope.established = false));
+        let awaiting = |r: &mut ExportReadback| {
+            r.scope.ipv6.end_of_rib = EndOfRibStatus::AwaitingReplay;
+        };
+        assert!(!see(false, &awaiting));
+        assert!(see(true, &awaiting));
+        // Nothing wanted: the call still needs a prefix.
+        assert_eq!(TableSent::new(vec![], false).page().len(), 1);
+    }
 
     /// A victim is a prefix, so a later request for it cannot repair the
     /// defect: the control's verdict does not depend on the scenario.

@@ -203,20 +203,21 @@ over `replay_timeout` and 30 s more). `all` leaves them out.
 family. `--restart-routes N` gives them a table of N IPv4 routes instead (up
 to 4,194,304), and IPv6 `--routes-v6` or a quarter as many. Before each stop
 the scenario waits until ironbgpd reports the whole table sent
-(`GetExportStatus`: End-of-RIB sent, nothing queued), within
-`--latency-limit`. The time the judge spends reading the router while the
-session is down is not counted against the speaker. Two limits need raising
-with the table:
+(`GetExportStatus`: no wanted prefix still owed, End-of-RIB sent, the
+session's queue empty), within `--latency-limit`. The time the judge spends
+reading the router while the session is down is not counted against the
+speaker. At FRR, 500,000 IPv4 and 125,000 IPv6 routes took about 7 minutes a
+scenario (`--batch 10000`).
 
-- `--withdraw-limit`: a withdrawal asked for while a new session sends its
-  first table takes effect at End-of-RIB, after the whole table (about 19 s
-  for 625,000 routes at FRR, debug build).
-- `--replay-timeout` (default 60, below the Restart Time of 120): the replay
-  to a new process must finish within it, or the restart becomes a
-  `slow-replay`.
-
-At FRR, 500,000 IPv4 and 125,000 IPv6 routes took about 7 minutes a scenario
-(`--batch 10000`, `--withdraw-limit 30`).
+- **`--withdraw-limit` stays at its default.** A withdrawal asked for while a
+  new session sends its first table takes effect only at End-of-RIB, after
+  the whole table: 17 to 19 s in `restart` with 625,000 routes at FRR (debug
+  build), so `judge.latency.wire` fails. That is ironbgpd's delay
+  ([#703](https://github.com/dbrucknr/ironbgp/issues/703)): its fix is an
+  explicit withdrawal before End-of-RIB, not a larger limit.
+- **`--replay-timeout`** (default 60, below the Restart Time of 120) is a
+  setting of the speaker: the replay to a new process must finish within it,
+  or the restart becomes a `slow-replay`.
 
 ### What the router must do
 

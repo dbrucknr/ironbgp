@@ -480,7 +480,7 @@ impl Ctx<'_> {
         self.driver.mark(phase, What::Paused { since: t })
     }
 
-    /// Waits until ironbgpd has sent the router the whole table
+    /// Waits until ironbgpd has handed the router's session the whole table
     /// (`Driver::wait_table_sent`), within the latency limit, and notes how
     /// long that took. Before a stop: a large table takes longer to send
     /// than the scenarios' soaks.
@@ -1332,15 +1332,38 @@ async fn withdraw_stop(ctx: &mut Ctx<'_>) -> Result<(), String> {
     soak(ctx, &mut rng, n4, n6, 3.0, "after-sigterm").await
 }
 
+/// Steps of `slow-replay`'s replay.
+const SLOW_CHUNKS: usize = 30;
+
+/// `slow-replay`'s replay: the table in `SLOW_CHUNKS` steps, each family
+/// spread evenly over them and ending in the last, however few its routes.
+/// So the last step always has routes of both families to send.
+fn slow_parts(wanted: &BTreeMap<Net, Attrs>) -> Vec<Vec<Req>> {
+    let mut parts: Vec<Vec<Req>> = vec![Vec::new(); SLOW_CHUNKS];
+    for f in Family::ALL {
+        let table: Vec<Req> = wanted
+            .iter()
+            .filter(|(p, _)| p.family() == f)
+            .map(|(p, a)| Req::Announce(*p, a.clone()))
+            .collect();
+        let n = table.len();
+        for (j, req) in table.into_iter().enumerate() {
+            // Counted from the end, so that the last route is in the last step.
+            parts[SLOW_CHUNKS - 1 - (n - 1 - j) * SLOW_CHUNKS / n].push(req);
+        }
+    }
+    parts
+}
+
 /// `slow-replay`: a table, then ironbgpd killed (SIGKILL). The controller
 /// replays the table to the new process in `SLOW_CHUNKS` even steps over
-/// `replay_timeout` and 30 s more, both families in each, so the timeout
-/// starts the session part way through (ADR-019); then `CompleteReplay`,
-/// which must answer `TIMED_OUT`. The run fails (`harness.driver`) unless
-/// the router saw the session Established before the last step: otherwise
-/// nothing was slow. Changes follow on the new session.
+/// `replay_timeout` and 30 s more (`slow_parts`), so the timeout starts the
+/// session part way through (ADR-019); then `CompleteReplay`, which must
+/// answer `TIMED_OUT`. The run fails (`harness.driver`) unless routes of
+/// both families were still to be replayed when the router was seen
+/// Established: otherwise the timeout cut nothing short. Changes follow on
+/// the new session.
 async fn slow_replay(ctx: &mut Ctx<'_>) -> Result<(), String> {
-    const SLOW_CHUNKS: usize = 30;
     let (n4, n6) = restart_sizes(ctx, 2000);
     bulk(ctx, n4, n6).await?;
     ctx.table_sent("bulk").await?;
@@ -1349,25 +1372,12 @@ async fn slow_replay(ctx: &mut Ctx<'_>) -> Result<(), String> {
     ctx.read_outage("outage").await?;
     ctx.driver
         .note("outage", "ironbgpd answering again; replaying slowly")?;
-    let mut parts: Vec<Vec<Req>> = vec![Vec::new(); SLOW_CHUNKS];
-    for f in Family::ALL {
-        let table: Vec<Req> = ctx
-            .driver
-            .wanted
-            .iter()
-            .filter(|(p, _)| p.family() == f)
-            .map(|(p, a)| Req::Announce(*p, a.clone()))
-            .collect();
-        let per = table.len().div_ceil(SLOW_CHUNKS).max(1);
-        for (i, c) in table.chunks(per).enumerate() {
-            parts[i].extend_from_slice(c);
-        }
-    }
+    let parts = slow_parts(&ctx.driver.wanted);
     #[allow(clippy::cast_precision_loss)]
     let pace = (ctx.opts.replay_timeout as f64 + 30.0) / SLOW_CHUNKS as f64;
     let start = now();
     let mut opened = None;
-    for (i, part) in parts.into_iter().enumerate() {
+    for (i, part) in parts.iter().enumerate() {
         #[allow(clippy::cast_precision_loss)]
         let wait = start + pace * i as f64 - now();
         if wait > 0.0 {
@@ -1375,14 +1385,30 @@ async fn slow_replay(ctx: &mut Ctx<'_>) -> Result<(), String> {
         }
         if opened.is_none() && ctx.router.established().await {
             opened = Some(i);
+            let left = |f: Family| {
+                parts[i..]
+                    .iter()
+                    .flatten()
+                    .filter(|r| r.prefix().family() == f)
+                    .count()
+            };
+            let (v4, v6) = (left(Family::Ipv4), left(Family::Ipv6));
             ctx.driver.note(
                 "outage",
                 &format!(
-                    "session Established at the router before replay step {i} of {SLOW_CHUNKS}"
+                    "session Established at the router before replay step {i} of {SLOW_CHUNKS}, \
+                     with {v4} IPv4 and {v6} IPv6 routes still to replay"
                 ),
             )?;
+            if v4 == 0 || v6 == 0 {
+                return Err(
+                    "nothing was left to replay in a family when replay_timeout started the \
+                     session: the timeout cut no replay short"
+                        .into(),
+                );
+            }
         }
-        ctx.step("outage-replay", part).await?;
+        ctx.step("outage-replay", part.clone()).await?;
     }
     if opened.is_none() {
         return Err(
@@ -2441,6 +2467,37 @@ mod tests {
         assert!(check_restart_routes(Scenario::HostLoss, 1, None).is_err());
         let e = check_restart_routes(Scenario::Load, 500_000, None).unwrap_err();
         assert!(e.contains("only the restart scenarios"), "{e}");
+    }
+
+    /// However small the table, both families have routes left for the last
+    /// step, so the timeout (at 60 of the 90 s) always finds the replay
+    /// unfinished; and the steps are even, in order, and the whole table.
+    #[test]
+    fn a_slow_replay_has_routes_left_until_its_last_step() {
+        for n in (1..=100_usize).chain([500, 2000, 2011]) {
+            let n6 = n.div_ceil(4);
+            let mut wanted = BTreeMap::new();
+            for (f, n) in [(Family::Ipv4, n), (Family::Ipv6, n6)] {
+                wanted.extend((0..n).map(|i| (large(f, i), attrs(i, 0))));
+            }
+            let parts = slow_parts(&wanted);
+            assert_eq!(parts.len(), SLOW_CHUNKS);
+            for (f, n) in [(Family::Ipv4, n), (Family::Ipv6, n6)] {
+                let of = |p: &[Req]| -> Vec<Net> {
+                    p.iter()
+                        .map(Req::prefix)
+                        .filter(|p| p.family() == f)
+                        .collect()
+                };
+                let sizes: Vec<usize> = parts.iter().map(|p| of(p).len()).collect();
+                assert!(sizes[SLOW_CHUNKS - 1] > 0, "{n} {f:?}: {sizes:?}");
+                let (least, most) = (sizes.iter().min(), sizes.iter().max());
+                assert!(most.unwrap() - least.unwrap() <= 1, "{n} {f:?}: {sizes:?}");
+                let all: Vec<Net> = parts.iter().flat_map(|p| of(p)).collect();
+                let want: Vec<Net> = wanted.keys().copied().filter(|p| p.family() == f).collect();
+                assert_eq!(all, want, "{n} {f:?}");
+            }
+        }
     }
 
     #[test]
