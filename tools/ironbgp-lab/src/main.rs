@@ -235,6 +235,19 @@ struct JudgeArgs {
     /// after each replay, and the `judge.gr.*` verdicts are judged.
     #[arg(long)]
     graceful_restart: bool,
+    /// IPv4 routes in the table of the restart scenarios (`restart`,
+    /// `speaker-outage`, `host-loss` and the `restarts`), past their usual
+    /// cap of 2,000 or 5,000: a full table, up to 4,194,304. IPv6:
+    /// --routes-v6, or a quarter. Raise --batch and, if the replay takes
+    /// longer than 60 s, --replay-timeout.
+    #[arg(long)]
+    restart_routes: Option<usize>,
+    /// The speaker's `replay_timeout` with --graceful-restart, in seconds,
+    /// below the Restart Time of 120: how long a restarted ironbgpd holds
+    /// its sessions for the controller's replay. `slow-replay` replays for
+    /// this and 30 s more.
+    #[arg(long, default_value_t = ironbgp_lab::judge::run::GR_REPLAY_TIMEOUT)]
+    replay_timeout: u64,
 }
 
 fn judge_opts(
@@ -300,6 +313,8 @@ fn judge_opts(
         soak_rate: a.soak_rate,
         seed: a.seed,
         graceful_restart: a.graceful_restart,
+        restart_routes: a.restart_routes,
+        replay_timeout: a.replay_timeout,
     })
 }
 

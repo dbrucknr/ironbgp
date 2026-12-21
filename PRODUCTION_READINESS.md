@@ -712,8 +712,12 @@ named and reported as such.
   withdrawn during the outage went at End-of-RIB. When the replay timeout
   released the hold, F was 0 and XR removed what had not been replayed yet. That
   lab is retired; the judge's `speaker-outage` and `slow-replay` scenarios
-  (`just lab-judge --router xrd --graceful-restart --scenario speaker-outage,slow-replay`)
-  repeat the two cases with at most 2,000 routes per family, not at 2.9M. Not
+  repeat the two cases, at full size with `--restart-routes` (shown at FRR
+  with 500,000 routes; not yet run at XRd). To confirm at XRd, locally:
+  `just lab-judge --router xrd --router-image "$IRONBGP_LAB_ROUTER_IMAGE"
+  --graceful-restart --scenario speaker-outage,slow-replay --restart-routes
+  2900000 --batch 10000 --replay-timeout 110 --withdraw-limit 300
+  --latency-limit 600` (limits: `lab/frr-judge/README.md`, "Large tables"). Not
   shown: a hardware router, its forwarding hardware, or another release. The
   target router's stale timer still has to be checked on that router. Removing
   the store remains (#569, open).

@@ -578,12 +578,21 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
             json!({ "outages": detail }),
         ));
     }
-    // Seconds of [a, b] the link was cut, up to when it carried traffic again.
+    // Seconds of [a, b] the link was cut, up to when it carried traffic
+    // again, and the lab held the controller's replay to read the router
+    // (`What::Paused`).
     let excused = |a: f64, b: f64| -> f64 {
-        outages
+        let cut: f64 = outages
             .iter()
             .map(|&(cut, _, resumed)| (b.min(resumed) - a.max(cut)).max(0.0))
-            .sum()
+            .sum();
+        let paused: f64 = inp
+            .expected
+            .pauses
+            .iter()
+            .map(|&(since, until)| (b.min(until) - a.max(since)).max(0.0))
+            .sum();
+        cut + paused
     };
 
     // The speaker's own timers, as far as a capture on the router's side of
@@ -2921,6 +2930,33 @@ mod tests {
         c.send(delivered, 0, "198.18.0.1/32", None);
         c.rib.get_mut(&Family::Ipv4).unwrap().routes.clear();
         c
+    }
+
+    /// The time the lab held the replay to read the router is not the
+    /// speaker's: a withdrawal delivered 13 s after it was asked for, 10 s
+    /// of it in such a pause, is 3 s late for a 5 s limit. Control: the
+    /// same delivery with no pause recorded is 13 s and fails.
+    #[test]
+    fn the_time_the_lab_held_the_replay_is_not_counted_against_the_speaker() {
+        let case = |paused: bool| {
+            let mut c = good();
+            c.ask(
+                31.0,
+                What::Withdraw {
+                    prefix: n("198.18.0.1/32"),
+                },
+            );
+            if paused {
+                c.ask(42.0, What::Paused { since: 32.0 });
+            }
+            c.send(44.0, 0, "198.18.0.1/32", None);
+            c.rib.get_mut(&Family::Ipv4).unwrap().routes.clear();
+            c.run(1)
+        };
+        let r = case(true);
+        assert_eq!(failed(&r), Vec::<&str>::new(), "{r:#?}");
+        let r = case(false);
+        assert_eq!(failed(&r), vec!["judge.latency.wire.ipv4"], "{r:#?}");
     }
 
     /// While the link is cut nothing crosses it: the time from the cut to

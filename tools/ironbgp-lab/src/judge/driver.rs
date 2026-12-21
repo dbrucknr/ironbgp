@@ -11,7 +11,9 @@ use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
 
-use ironbgp_client::types::{LargeCommunity, NextHopRequirement, OriginateRouteParams};
+use ironbgp_client::types::{
+    EndOfRibStatus, ExpectedScope, LargeCommunity, NextHopRequirement, OriginateRouteParams,
+};
 use ironbgp_client::{DaemonClient, IronbgpClient};
 use serde::Serialize;
 
@@ -636,6 +638,60 @@ impl Driver {
                 Err(e) if now() > deadline => return Err(format!("API: {e}")),
                 Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
             }
+        }
+    }
+
+    /// Waits until ironbgpd says it has handed the router's session all it
+    /// owes: the session Established, End-of-RIB sent in both families (or,
+    /// under the `no-complete-replay` mutant, waiting only for
+    /// `CompleteReplay`), and nothing queued for the socket
+    /// (`GetExportStatus`). A pacing step, not a verdict: a scenario that
+    /// stops ironbgpd before then cuts the table short, and the next
+    /// session's verdicts judge a table that was never whole. Returns the
+    /// seconds it took.
+    ///
+    /// # Errors
+    ///
+    /// When it does not within `timeout` seconds.
+    pub async fn wait_table_sent(&mut self, timeout: f64) -> Result<f64, String> {
+        let start = now();
+        let peer: std::net::IpAddr = ROUTER_V4.parse().map_err(|e| format!("{e}"))?;
+        // GetExportStatus needs a prefix; its own answer is not used.
+        let probe = vec!["192.0.2.0/24".to_owned()];
+        let mut last;
+        loop {
+            match rpc(self
+                .client
+                .get_export_status(peer, probe.clone(), ExpectedScope::default()))
+            .await
+            {
+                Ok(r) => {
+                    let s = &r.scope;
+                    let done = |e: EndOfRibStatus| {
+                        e == EndOfRibStatus::Sent
+                            || (e == EndOfRibStatus::AwaitingReplay
+                                && matches!(self.mutant, Some(Mutant::NoCompleteReplay(_))))
+                    };
+                    if s.established
+                        && s.session_queue_depth == 0
+                        && done(s.ipv4.end_of_rib)
+                        && done(s.ipv6.end_of_rib)
+                    {
+                        return Ok(now() - start);
+                    }
+                    last = format!(
+                        "established {}, End-of-RIB {:?}/{:?}, {} queued",
+                        s.established, s.ipv4.end_of_rib, s.ipv6.end_of_rib, s.session_queue_depth
+                    );
+                }
+                Err(e) => last = e,
+            }
+            if now() - start > timeout {
+                return Err(format!(
+                    "ironbgpd had not sent the router its table within {timeout} s: {last}"
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
     }
 

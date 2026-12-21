@@ -198,6 +198,26 @@ Three restarts each change one of those settings, so they run only with
 `forwarding_state_after_crash`) and `slow-replay` (SIGKILL, then a replay paced
 over `replay_timeout` and 30 s more). `all` leaves them out.
 
+**Large tables.** The restart scenarios (`restart`, `speaker-outage`,
+`host-loss` and the three above) use at most 2,000 or 5,000 routes per
+family. `--restart-routes N` gives them a table of N IPv4 routes instead (up
+to 4,194,304), and IPv6 `--routes-v6` or a quarter as many. Before each stop
+the scenario waits until ironbgpd reports the whole table sent
+(`GetExportStatus`: End-of-RIB sent, nothing queued), within
+`--latency-limit`. The time the judge spends reading the router while the
+session is down is not counted against the speaker. Two limits need raising
+with the table:
+
+- `--withdraw-limit`: a withdrawal asked for while a new session sends its
+  first table takes effect at End-of-RIB, after the whole table (about 19 s
+  for 625,000 routes at FRR, debug build).
+- `--replay-timeout` (default 60, below the Restart Time of 120): the replay
+  to a new process must finish within it, or the restart becomes a
+  `slow-replay`.
+
+At FRR, 500,000 IPv4 and 125,000 IPv6 routes took about 7 minutes a scenario
+(`--batch 10000`, `--withdraw-limit 30`).
+
 ### What the router must do
 
 Clauses re-read from <https://www.rfc-editor.org/rfc/rfc4724.txt> and

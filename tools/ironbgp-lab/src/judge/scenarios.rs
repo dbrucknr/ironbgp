@@ -185,6 +185,15 @@ impl Scenario {
         Self::RESTARTS.contains(&self)
     }
 
+    /// The scenarios whose table `--restart-routes` sizes.
+    #[must_use]
+    pub fn takes_restart_routes(self) -> bool {
+        matches!(
+            self,
+            Scenario::Restart | Scenario::SpeakerOutage | Scenario::HostLoss
+        ) || self.needs_graceful_restart()
+    }
+
     /// The scenarios `--scenario restarts` runs, in order.
     pub const RESTARTS: [Scenario; 3] = [
         Scenario::WithdrawStop,
@@ -467,7 +476,20 @@ impl Ctx<'_> {
             ),
         )?;
         self.outage_reads.push((t, ribs));
-        Ok(())
+        // The replay waited for this read, which a real controller does not.
+        self.driver.mark(phase, What::Paused { since: t })
+    }
+
+    /// Waits until ironbgpd has sent the router the whole table
+    /// (`Driver::wait_table_sent`), within the latency limit, and notes how
+    /// long that took. Before a stop: a large table takes longer to send
+    /// than the scenarios' soaks.
+    async fn table_sent(&mut self, phase: &str) -> Result<(), String> {
+        let s = self.driver.wait_table_sent(self.opts.latency_limit).await?;
+        self.driver.note(
+            phase,
+            &format!("ironbgpd's table all sent, {s:.1} s after asking"),
+        )
     }
 
     /// Stops ironbgpd with `signal`, waits for the entrypoint to start it
@@ -741,6 +763,46 @@ fn large(f: Family, i: usize) -> Net {
 
 fn sizes(ctx: &Ctx<'_>, cap: usize) -> (usize, usize) {
     sizes_for(ctx.opts.routes, ctx.opts.routes_v6, cap)
+}
+
+/// A restart scenario's table: `--restart-routes` when given, uncapped,
+/// else `sizes` with the scenario's own cap.
+fn restart_sizes(ctx: &Ctx<'_>, cap: usize) -> (usize, usize) {
+    match ctx.opts.restart_routes {
+        Some(n) => sizes_for(n, ctx.opts.routes_v6, usize::MAX),
+        None => sizes(ctx, cap),
+    }
+}
+
+/// `--restart-routes`: only for the restart scenarios, at least the
+/// scenario's minimum, and within the load pool.
+///
+/// # Errors
+///
+/// When any of those does not hold.
+pub fn check_restart_routes(
+    scenario: Scenario,
+    n: usize,
+    routes_v6: Option<usize>,
+) -> Result<(), String> {
+    if !scenario.takes_restart_routes() {
+        return Err(format!(
+            "--restart-routes: not for {}, only the restart scenarios",
+            scenario.name()
+        ));
+    }
+    check_sizes(scenario, n, routes_v6)?;
+    let (n4, n6) = sizes_for(n, routes_v6, usize::MAX);
+    for ((f, pool), n) in POOL.into_iter().zip([n4, n6]) {
+        // churn_step's new prefix is n + v; a few spare.
+        if n + 16 > pool {
+            return Err(format!(
+                "--restart-routes: {n} {} routes; the pool holds {pool}",
+                f.name()
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn sizes_for(routes: usize, routes_v6: Option<usize>, cap: usize) -> (usize, usize) {
@@ -1238,8 +1300,9 @@ async fn flap(ctx: &mut Ctx<'_>) -> Result<(), String> {
 }
 
 async fn restart(ctx: &mut Ctx<'_>) -> Result<(), String> {
-    let (n4, n6) = sizes(ctx, 5000);
+    let (n4, n6) = restart_sizes(ctx, 5000);
     bulk(ctx, n4, n6).await?;
+    ctx.table_sent("bulk").await?;
     let mut rng = Rng::new(ctx.opts.seed);
     soak(ctx, &mut rng, n4, n6, 3.0, "before-restart").await?;
     ctx.restart_daemon("sigterm", "TERM").await?;
@@ -1248,6 +1311,7 @@ async fn restart(ctx: &mut Ctx<'_>) -> Result<(), String> {
     // after a Cease and takes a connect retry to come back, longer than
     // the soak (lab/xrd-judge/README.md).
     ctx.wait_session(120.0).await?;
+    ctx.table_sent("sigterm").await?;
     soak(ctx, &mut rng, n4, n6, 3.0, "after-sigterm").await?;
     ctx.restart_daemon("sigkill", "KILL").await?;
     ctx.wait_session(120.0).await?;
@@ -1258,8 +1322,9 @@ async fn restart(ctx: &mut Ctx<'_>) -> Result<(), String> {
 /// under `shutdown_mode = "withdraw"` (`Scenario::gr_settings`), and the
 /// controller's replay to the new process; churn after.
 async fn withdraw_stop(ctx: &mut Ctx<'_>) -> Result<(), String> {
-    let (n4, n6) = sizes(ctx, 5000);
+    let (n4, n6) = restart_sizes(ctx, 5000);
     bulk(ctx, n4, n6).await?;
+    ctx.table_sent("bulk").await?;
     let mut rng = Rng::new(ctx.opts.seed);
     soak(ctx, &mut rng, n4, n6, 3.0, "before-stop").await?;
     ctx.restart_daemon("sigterm", "TERM").await?;
@@ -1276,8 +1341,9 @@ async fn withdraw_stop(ctx: &mut Ctx<'_>) -> Result<(), String> {
 /// nothing was slow. Changes follow on the new session.
 async fn slow_replay(ctx: &mut Ctx<'_>) -> Result<(), String> {
     const SLOW_CHUNKS: usize = 30;
-    let (n4, n6) = sizes(ctx, 2000);
+    let (n4, n6) = restart_sizes(ctx, 2000);
     bulk(ctx, n4, n6).await?;
+    ctx.table_sent("bulk").await?;
     tokio::time::sleep(Duration::from_secs(2)).await;
     ctx.stop_daemon("outage", "KILL").await?;
     ctx.read_outage("outage").await?;
@@ -1298,7 +1364,7 @@ async fn slow_replay(ctx: &mut Ctx<'_>) -> Result<(), String> {
         }
     }
     #[allow(clippy::cast_precision_loss)]
-    let pace = (super::run::GR_REPLAY_TIMEOUT as f64 + 30.0) / SLOW_CHUNKS as f64;
+    let pace = (ctx.opts.replay_timeout as f64 + 30.0) / SLOW_CHUNKS as f64;
     let start = now();
     let mut opened = None;
     for (i, part) in parts.into_iter().enumerate() {
@@ -1541,8 +1607,9 @@ async fn speaker_outage(ctx: &mut Ctx<'_>) -> Result<(), String> {
     // Seconds from origination to expiry: past the kill (3 s later) and
     // the new process's start.
     const LIFETIME: f64 = 8.0;
-    let (n4, n6) = sizes(ctx, 2000);
+    let (n4, n6) = restart_sizes(ctx, 2000);
     bulk(ctx, n4, n6).await?;
+    ctx.table_sent("bulk").await?;
     // The routes that expire: originated now, with a lifetime that ends
     // inside the outage.
     let mut expiring = Vec::new();
@@ -1765,8 +1832,9 @@ async fn host_loss(ctx: &mut Ctx<'_>) -> Result<(), String> {
     // Seconds from origination to expiry: past the loss (3 s later), well
     // before the host is back.
     const LIFETIME: f64 = 20.0;
-    let (n4, n6) = sizes(ctx, 2000);
+    let (n4, n6) = restart_sizes(ctx, 2000);
     bulk(ctx, n4, n6).await?;
+    ctx.table_sent("bulk").await?;
     let mut expiring = Vec::new();
     for f in Family::ALL {
         let reqs: Vec<Req> = (0..2)
@@ -2360,6 +2428,19 @@ mod tests {
         assert_eq!(parse_hold_ms(j), Ok(90_000.0));
         assert!(parse_hold_ms("{}").is_err());
         assert!(parse_hold_ms(r#"{"198.51.100.2":{"bgpTimerHoldTimeMsecs":0}}"#).is_err());
+    }
+
+    #[test]
+    fn restart_routes_size_only_the_restart_scenarios_within_the_pool() {
+        for s in [Scenario::Restart, Scenario::RetainNoF, Scenario::HostLoss] {
+            assert!(check_restart_routes(s, 2_900_000, None).is_ok(), "{s:?}");
+            // 100.64.0.0/10 holds 4,194,304; churn names a few past the table.
+            assert!(check_restart_routes(s, 4_194_304, None).is_err(), "{s:?}");
+        }
+        // host-loss withdraws the table's last two while the speaker is down.
+        assert!(check_restart_routes(Scenario::HostLoss, 1, None).is_err());
+        let e = check_restart_routes(Scenario::Load, 500_000, None).unwrap_err();
+        assert!(e.contains("only the restart scenarios"), "{e}");
     }
 
     #[test]

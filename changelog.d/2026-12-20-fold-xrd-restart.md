@@ -24,6 +24,16 @@ not retain (`Reset::SpeakerWithdraw`). New negative controls, in
 `no-complete-replay` under `slow-replay` (fails `judge.gr.eor`). Each passed,
 and each control failed only its named verdict, against FRR 10.7.1.
 
+Large tables, which `lab/xrd-restart` ran: `--restart-routes N` sizes the
+restart scenarios' table (up to 4,194,304 IPv4 routes), and
+`--replay-timeout` sets the speaker's replay timeout. Before each stop the
+scenarios now wait until ironbgpd reports the whole table sent
+(`GetExportStatus`); at 500,000 routes `restart` used to SIGKILL the speaker
+part way through its table. The time the judge spends reading the router
+during an outage (a new `paused` ledger entry) is no longer counted against
+the speaker. `restart` and `retain-no-f` passed at FRR with 500,000 IPv4
+and 125,000 IPv6 routes.
+
 Removed: `lab/xrd-restart` (`restart.py`, `test_restart.py`, its topology
 and router configuration) and `cargo test -p ironbgp-lab --test xrd_restart`.
 Its recorded XRd results stay reachable at commit `66dc78f3`, which the

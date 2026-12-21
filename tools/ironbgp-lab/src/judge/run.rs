@@ -62,6 +62,12 @@ pub struct Opts {
     /// (`GR_SPEAKER`, `gr_router_config`), and the Graceful Restart
     /// verdicts (`checks::Gr`).
     pub graceful_restart: bool,
+    /// IPv4 routes in the restart scenarios' table, past their caps
+    /// (`Scenario::takes_restart_routes`); IPv6 `routes_v6` or a quarter.
+    pub restart_routes: Option<usize>,
+    /// The speaker's `replay_timeout` with Graceful Restart, below
+    /// `GR_RESTART_TIME`.
+    pub replay_timeout: u64,
 }
 
 /// The pilot's Graceful Restart settings (#283), added to the speaker's
@@ -88,8 +94,8 @@ planned_restart_record       = \"/var/lib/ironbgpd/planned-restart\"
 /// The Restart Time `GR_SPEAKER` sets.
 pub const GR_RESTART_TIME: u64 = 120;
 
-/// The `replay_timeout` `GR_SPEAKER` sets, in seconds: `slow-replay`
-/// replays for longer than this.
+/// The `replay_timeout` `GR_SPEAKER` sets, in seconds, unless
+/// `--replay-timeout` says otherwise: `slow-replay` replays for longer.
 pub const GR_REPLAY_TIMEOUT: u64 = 60;
 
 /// The speaker's configuration with `GR_SPEAKER` in its `[daemon]` section.
@@ -288,6 +294,16 @@ async fn run_to_file(
 #[allow(clippy::too_many_lines)]
 pub async fn one(opts: &Opts, tag: &str) -> Result<(Report, PathBuf), String> {
     super::scenarios::check_sizes(opts.scenario, opts.routes, opts.routes_v6)?;
+    if let Some(n) = opts.restart_routes {
+        super::scenarios::check_restart_routes(opts.scenario, n, opts.routes_v6)?;
+    }
+    if opts.replay_timeout == 0 || opts.replay_timeout >= GR_RESTART_TIME {
+        return Err(format!(
+            "--replay-timeout {}: from 1 to {} s, below the Restart Time",
+            opts.replay_timeout,
+            GR_RESTART_TIME - 1
+        ));
+    }
     if opts.scenario.needs_graceful_restart() && !opts.graceful_restart {
         return Err(format!(
             "--scenario {}: only with --graceful-restart",
@@ -375,6 +391,14 @@ pub async fn one(opts: &Opts, tag: &str) -> Result<(Report, PathBuf), String> {
             let note = format!("scenario {}", opts.scenario.name());
             for (k, v) in opts.scenario.gr_settings() {
                 speaker = set_setting_noted(&speaker, k, v, &note);
+            }
+            if opts.replay_timeout != GR_REPLAY_TIMEOUT {
+                speaker = set_setting_noted(
+                    &speaker,
+                    "replay_timeout",
+                    &opts.replay_timeout.to_string(),
+                    "--replay-timeout",
+                );
             }
         }
         if let Some(mode) = limit {
