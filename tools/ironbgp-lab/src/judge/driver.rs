@@ -648,6 +648,23 @@ impl Driver {
         Ok(seq)
     }
 
+    /// Records the answer to an RPC that carried the entries `seqs`
+    /// (`What::Answered`), at the current time.
+    fn answered(&mut self, phase: &str, seqs: &[u64], ok: bool) -> Result<(), String> {
+        if seqs.is_empty() {
+            return Ok(());
+        }
+        let mut ranges: Vec<[u64; 2]> = Vec::new();
+        for &s in seqs {
+            match ranges.last_mut() {
+                Some(r) if r[1] + 1 == s => r[1] = s,
+                _ => ranges.push([s, s]),
+            }
+        }
+        self.record(now(), phase, What::Answered { seqs: ranges, ok })?;
+        self.flush()
+    }
+
     /// Flushes the ledger to disk.
     ///
     /// # Errors
@@ -857,6 +874,59 @@ impl Driver {
         Ok(())
     }
 
+    /// As `apply`, but one RPC per route: `OriginateRoute` and
+    /// `WithdrawOriginatedRoute`, the single calls whose changes go ahead
+    /// of a pending batch (ADR-082). Announcements first, each answered
+    /// before the next is sent, then withdrawals.
+    ///
+    /// # Errors
+    ///
+    /// When an RPC fails or the ledger cannot be written.
+    pub async fn apply_singly(&mut self, phase: &str, reqs: Vec<Req>) -> Result<(), String> {
+        let (ann, wd): (Vec<Req>, Vec<Req>) = reqs
+            .into_iter()
+            .partition(|r| matches!(r, Req::Announce(..)));
+        for r in ann.into_iter().chain(wd) {
+            let t = now();
+            let (what, op) = match &r {
+                Req::Announce(p, a) => (
+                    What::Announce {
+                        prefix: *p,
+                        attrs: a.clone(),
+                    },
+                    "originate_route",
+                ),
+                Req::Withdraw(p) => (What::Withdraw { prefix: *p }, "withdraw_originated_route"),
+            };
+            let seq = self.record(t, phase, what)?;
+            self.flush()?;
+            let result = match &r {
+                Req::Announce(p, a) => {
+                    self.wanted.insert(*p, a.clone());
+                    rpc(self.client.originate_route(params(p, a)))
+                        .await
+                        .map(|_| ())
+                }
+                Req::Withdraw(p) => {
+                    self.wanted.remove(p);
+                    rpc(self.client.withdraw_originated_route(&p.to_string())).await
+                }
+            };
+            self.sent.insert(r.prefix(), seq);
+            self.rpcs.push(Rpc {
+                phase: phase.to_owned(),
+                op,
+                routes: 1,
+                t,
+                seconds: now() - t,
+                error: result.as_ref().err().cloned(),
+            });
+            self.answered(phase, &[seq], result.is_ok())?;
+            result.map_err(|e| format!("{phase}: {}: {e}", r.prefix()))?;
+        }
+        Ok(())
+    }
+
     /// Asks for `reqs` (announcements) in one RPC that may pass ironbgpd's
     /// own limit on originated routes. Refused, nothing of it enters the
     /// ledger but a note: the controller was told it is not in place, so the
@@ -881,19 +951,20 @@ impl Driver {
             .map_err(|_| format!("{phase}: no answer"))?;
         match answer {
             Ok(_) => {
+                let mut seqs = Vec::new();
                 for r in reqs {
                     let Req::Announce(p, a) = r else { continue };
-                    self.record(
+                    seqs.push(self.record(
                         t,
                         phase,
                         What::Announce {
                             prefix: p,
                             attrs: a.clone(),
                         },
-                    )?;
+                    )?);
                     self.wanted.insert(p, a);
                 }
-                self.flush()?;
+                self.answered(phase, &seqs, true)?;
                 Ok(Try::Accepted)
             }
             Err(ClientError::Rpc(s)) if format!("{:?}", s.code()) != "Unavailable" => {
@@ -965,9 +1036,11 @@ impl Driver {
         phase: &str,
         reqs: Vec<Req>,
         cut: Option<CutAt>,
-    ) -> Result<bool, String> {
+    ) -> Result<(bool, Vec<u64>), String> {
         let t = now();
         let mut out = Vec::new();
+        let mut recorded = Vec::new();
+        let mut sent = Vec::new();
         for r in reqs {
             let seq = self.record(
                 t,
@@ -993,12 +1066,16 @@ impl Driver {
                 Some(Err(())) => self.late.push((t + self.latency_limit + 5.0, seq, r)),
                 Some(Ok(m)) => {
                     self.sent.insert(m.prefix(), seq);
+                    sent.push(seq);
                     out.push(m);
                 }
             }
+            recorded.push(seq);
         }
         self.flush()?;
-        self.rpc(phase, out, cut).await
+        let result = self.rpc(phase, out, cut).await;
+        self.answered(phase, &sent, matches!(result, Ok(true)))?;
+        result.map(|finished| (finished, recorded))
     }
 
     /// One RPC for `reqs` (all of one kind). `Ok(false)` if it was cancelled.
@@ -1149,7 +1226,7 @@ impl Driver {
         } else {
             CutAt::At(before.saturating_sub(reqs.len()))
         };
-        let finished = self.send(phase, reqs, Some(at)).await?;
+        let (finished, seqs) = self.send(phase, reqs, Some(at)).await?;
         self.reconnect()?;
         // What the daemon holds after the disconnect, before the resend: how
         // far the cancelled batch got.
@@ -1170,9 +1247,12 @@ impl Driver {
             ),
         )?;
         // The same requests again: not new intents, so not recorded again.
-        for chunk in again.chunks(self.batch.max(1)) {
-            self.rpc(&format!("{phase}-resend"), chunk.to_vec(), None)
-                .await?;
+        let size = self.batch.max(1);
+        for (chunk, seqs) in again.chunks(size).zip(seqs.chunks(size)) {
+            let resend = format!("{phase}-resend");
+            let result = self.rpc(&resend, chunk.to_vec(), None).await;
+            self.answered(&resend, seqs, result.is_ok())?;
+            result?;
         }
         Ok(cut)
     }
@@ -1198,9 +1278,10 @@ impl Driver {
     /// When the RPC fails.
     pub async fn set_export(&mut self, phase: &str, accept: bool) -> Result<(), String> {
         let t = now();
-        self.record(t, phase, What::ExportPolicy { accept })?;
+        let seq = self.record(t, phase, What::ExportPolicy { accept })?;
         self.flush()?;
         let r = rpc(self.client.set_export_default(ROUTER_V4, accept)).await;
+        self.answered(phase, &[seq], r.is_ok())?;
         self.rpcs.push(Rpc {
             phase: phase.to_owned(),
             op: "set_export_default",
@@ -1245,7 +1326,9 @@ impl Driver {
                 tokio::time::sleep(Duration::from_secs_f64(wait)).await;
             }
             self.sent.insert(r.prefix(), seq);
-            self.rpc("delayed", vec![r], None).await?;
+            let result = self.rpc("delayed", vec![r], None).await;
+            self.answered("delayed", &[seq], result.is_ok())?;
+            result?;
         }
         Ok(())
     }

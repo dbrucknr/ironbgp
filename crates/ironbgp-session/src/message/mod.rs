@@ -7,6 +7,8 @@ mod asn_width_tests;
 mod attr_frame;
 #[cfg(test)]
 mod attribute_flags_encode_tests;
+#[cfg(test)]
+mod attribute_wire_values_tests;
 mod decode_failure;
 mod error;
 mod header;

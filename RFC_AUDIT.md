@@ -1762,7 +1762,7 @@ worktree and removed; their inputs and outputs are quoted in the rows.
 | Clause | Confidence | Notes | What would close this out |
 |---|---|---|---|
 | RFC 1997: "All routes received carrying a communities attribute containing this value [NO_EXPORT] MUST NOT be advertised outside a BGP confederation boundary"; NO_ADVERTISE, NO_EXPORT_SUBCONFED likewise | Confirmed correct for received routes | `is_export_suppressed`; `test_propagate_prefix_no_export_suppresses_ebgp_but_allows_ibgp`, `test_propagate_prefix_v6_no_export_suppresses_ebgp_but_allows_ibgp` | — |
-| The same rule applied to a route this speaker **originated**, or to a well-known community its own export policy **added** toward that peer | **Needs investigation** | `finish_export` (`crates/ironbgpd/src/outbound.rs`) calls `is_export_suppressed` after export policy, for every route. So an origination carrying NO_EXPORT is never sent to the eBGP router, and an export policy cannot tag a route NO_EXPORT for the router either (`test_propagate_prefix_export_policy_added_no_advertise_suppresses_announcement`). The clause speaks of routes "received carrying" the value; it does not require this, and remote-triggered blackhole practice often sends NO_EXPORT to the neighbour precisely so that it keeps the route (RFC 7999 §3.2 asks the receiver to add one). The behaviour is documented (`docs/src/deploy/pilot.md`, `well_known_communities`; `crates/ironbgpd/RFC.md`) but its scope was never decided against the clause | Owner decision: keep, or apply the rule only to routes received carrying the value (and to originations only by an explicit setting) |
+| The same rule applied to a route this speaker **originated**, or to a well-known community its own export policy **added** toward that peer | ~~Needs investigation~~ **Fixed 2026-12-20 — [#695](https://github.com/dbrucknr/ironbgp/issues/695)** | Was: `finish_export` (`crates/ironbgpd/src/outbound.rs`) called `is_export_suppressed` after export policy, for every route, so an origination carrying NO_EXPORT never reached the eBGP router and a policy-added one suppressed the route. The clause speaks of routes "received carrying" the value, and RFC 7999 §3.2 asks the receiver to add one. Owner decision: an originated route is sent with these communities intact; a received route is judged on its Loc-RIB communities **before** export policy (so policy can no longer lift the restriction by removing one); a community export policy adds travels with the route. `received_restriction_applies`; tests `an_originated_route_is_sent_with_its_well_known_community`, `a_received_well_known_community_keeps_the_route_in_whatever_policy_removes`, `a_well_known_community_added_by_export_policy_is_sent`, `every_combination_is_sent_as_rfc_1997_says`, `well_known_communities_readback_agrees_with_the_wire`; controls `OriginatedWellKnownSuppressed`, `WellKnownJudgedAfterPolicy` | — |
 | RFC 7999 §3.1: use of BLACKHOLE "MUST be agreed upon by the two networks before advertising it" | Not a code requirement | Operational; the pilot uses an agreed private community, not 65535:666 | — |
 
 ## RFC 4724 §2–§4 — clauses the earlier passes did not cover
@@ -1801,9 +1801,10 @@ checked in any commit), in the sections for RFC 2918 (`test_capability_route_ref
 50 rows — 36 confirmed correct (one by reading only, one with no test
 asserting the exact behaviour, one with a recorded interpretation), 4
 confirmed gaps (attribute order; originated IPv4 next hop not checked; two
-documentation gaps), 3 needs investigation (over-long capability values;
-NO_EXPORT on originated and policy-tagged routes; the RFC 6793 flags
-question, carried over), 5 not applicable or not claimed, 2 recorded
+documentation gaps), 2 needs investigation (over-long capability values;
+the RFC 6793 flags question, carried over), 1 fixed since (NO_EXPORT on
+originated and policy-tagged routes, #695), 5 not applicable or not
+claimed, 2 recorded
 deviations re-confirmed: retry without capabilities and the pilot's
 `automatic_retry_limit = 0`. None of the gaps can lift a block on
 its own; the originated next-hop gap can make the router withdraw blocks the

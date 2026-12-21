@@ -90,6 +90,11 @@ impl BgpTransport for Wire {
     fn into_split(self) -> (PanickingReader, Writer) {
         (self.reader, self.writer)
     }
+
+    /// The loopback socket's own address, as a TCP session reports it.
+    fn local_addr(&self) -> Option<std::net::IpAddr> {
+        self.writer.io.local_addr().ok().map(|a| a.ip())
+    }
 }
 
 impl BgpReader for PanickingReader {

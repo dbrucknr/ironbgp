@@ -44,7 +44,7 @@ where a test starts, not a recommendation.
 | `prefix_lengths` | Shortest, longest and distribution? | [RFC 7999] §3.3: longer than `/24` or `/48` is usually refused across AS boundaries. Lab: host routes and one covering `/24` |
 | `direction` | Block by destination, by source, or both? | Source blocks need uRPF at the router, and a community and policy **of their own** ([RFC 5635] §4.1). Both uRPF modes can drop legitimate traffic (§4); check whether yours rejects a source whose route points at the discard. They must not leave the AS and should carry `NO_EXPORT` |
 | `recognition` | By community, next hop, or both? If by next hop, is the discard address on the shared subnet ([RFC 4271] §5.1.3)? | An agreed community is preferred ([ADR-018]). The next hop the controller gives reaches an eBGP router only with `"preserve"`, and the subnet isn't checked ([#351]) |
-| `well_known_communities` | `NO_EXPORT`, `NO_ADVERTISE`, `BLACKHOLE`? | A `NO_EXPORT` route is **not sent to an eBGP router** (*test* `test_propagate_prefix_no_export_suppresses_ebgp_but_allows_ibgp`). A receiver honours `65535:666` only if it agreed to on that session ([RFC 7999] §3.3) |
+| `well_known_communities` | `NO_EXPORT`, `NO_ADVERTISE`, `BLACKHOLE`? | A route the controller originates is **sent with them**, to eBGP and iBGP routers alike, and the router applies them ([RFC 1997] restricts routes *received* with one; *test* `an_originated_route_is_sent_with_its_well_known_community`). At the router, `NO_EXPORT` keeps the block inside its AS (or confederation), and `NO_ADVERTISE` also stops it passing the block to its own iBGP neighbours, so only that router uses it. A route ironbgpd *learned* with one stays contained, whatever its export policy removes. A receiver honours `65535:666` only if it agreed to on that session ([RFC 7999] §3.3) |
 | `session_type`, `hop_count` | iBGP or eBGP? How many hops? GTSM? | eBGP sends at TTL 1 unless `ebgp_multihop` is set |
 | `tcp_md5` | Authentication? | IPv4 sessions on Linux only ([#188]) |
 | `timers` | Hold, keepalive and reconnect times the router uses? A required keepalive? What detection time for silent loss is acceptable? | Keepalive is a third of the negotiated hold time and can't be set apart |
@@ -344,6 +344,7 @@ private.
 [ADR-023]: https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-023--automatic-restarts-a-damped-idleholdtimer-bounded-per-rfc-4486-4
 [ADR-024]: https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-024--removepeer-sends-cease--peer-de-configured-without-the-shutdown-message
 [ADR-091]: https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-091--minrouteadvertisementinterval-is-a-per-peer-setting-released-when-the-interval-ends
+[RFC 1997]: https://www.rfc-editor.org/rfc/rfc1997.html
 [RFC 4271]: https://www.rfc-editor.org/rfc/rfc4271.html
 [RFC 4486]: https://www.rfc-editor.org/rfc/rfc4486.html#section-4
 [RFC 4724]: https://www.rfc-editor.org/rfc/rfc4724.html#section-4.2

@@ -31,6 +31,14 @@ pub trait BgpTransport: Send + 'static {
 
     /// Split into the two directions.
     fn into_split(self) -> (Self::Reader, Self::Writer);
+
+    /// This end's address on the connection, reported as
+    /// `SessionInfo::local_addr` for a transport injected with `spawn_with`
+    /// (a TCP session reports its socket's). The daemon sends it to the peer
+    /// as its own next hop (RFC 4271 §5.1.3). Default: `None`, no address.
+    fn local_addr(&self) -> Option<std::net::IpAddr> {
+        None
+    }
 }
 
 /// The receiving direction of a [`BgpTransport`].

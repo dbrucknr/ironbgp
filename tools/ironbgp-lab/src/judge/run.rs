@@ -518,6 +518,12 @@ pub async fn one(opts: &Opts, tag: &str) -> Result<(Report, PathBuf), String> {
             rec.verdict.declare(&d);
         }
     }
+    for f in Family::ALL {
+        let d = super::coverage::id(f);
+        if limit.is_none_or(|m| m.keeps(&d)) {
+            rec.verdict.declare(&d);
+        }
+    }
     for d in limit.map(limit::Mode::declared).unwrap_or_default() {
         rec.verdict.declare(d);
     }
@@ -1096,6 +1102,12 @@ async fn drive_and_judge(opts: &Opts, lab: &Lab, dir: &mut RunDir, rec: &mut Rec
         }),
     });
     let mut checks = checks;
+    checks.extend(super::coverage::checks(
+        &ctx.driver.entries,
+        &cap,
+        start_times.as_deref().unwrap_or_default(),
+        opts.scenario == Scenario::Replace,
+    ));
     if opts.scenario == Scenario::HostLoss {
         checks.extend(host_loss_checks(
             ctx.host_loss.as_ref(),
@@ -1352,6 +1364,12 @@ pub async fn rejudge(run_dir: &Path, work: &Path) -> Result<Rejudged, String> {
         }),
     });
     let mut checks = checks;
+    checks.extend(super::coverage::checks(
+        &entries,
+        &cap,
+        &starts,
+        scenario == Scenario::Replace,
+    ));
     if scenario == Scenario::HostLoss {
         let h: Option<super::recovery::HostLoss> =
             std::fs::read_to_string(run_dir.join("host-loss.json"))

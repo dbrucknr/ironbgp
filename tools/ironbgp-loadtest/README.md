@@ -6,8 +6,10 @@ Four harnesses against a real `ironbgpd`:
 - `equivalence`: one multi-peer workload replayed into two builds, requiring
   identical state, for changes meant to leave behaviour alone. See
   [`equivalence`](#equivalence-does-a-change-alter-behaviour).
-- `soak`: seeded, synthetic churn judged by what the peers receive (**PR-6**).
-  See [Churn and soak harness](#churn-and-soak-harness-soak).
+- `soak`: seeded, synthetic multi-peer churn judged by what the peers receive
+  (**PR-6**'s multi-peer criteria; the 24-hour release-gate run is
+  [`lab/soak`](../../lab/soak/README.md)'s). See
+  [Churn and soak harness](#churn-and-soak-harness-soak).
 - `headtohead`: the same full-table workload against `ironbgpd`, BIRD, FRR
   and GoBGP. See [`HEADTOHEAD.md`](HEADTOHEAD.md).
 
@@ -188,7 +190,7 @@ separate, and the issue and the gate stay open until the last two are done:
 |---|---|---|
 | Harness implemented | seeded workload, tested assertions | yes |
 | Smoke and bounded runs pass | today's required checks, with known failures reported as expected | passes against today's `main`; says nothing about readiness |
-| Combined candidate verified | the open fixes merged, their hooks required, runs passing | outstanding: #164, #237 and, since PR #379, the four #281 hooks are required; see [the release gate](#c-release-gate-the-uninterrupted-soak) |
+| Combined candidate verified | the open fixes merged, their hooks required, runs passing | partly: the #164 and #237 hooks (both issues closed) and the four #281 hooks are required; no run with the revised #281 checks yet; see [the release gate](#c-release-gate-the-uninterrupted-soak) |
 | [Release gate](#c-release-gate-the-uninterrupted-soak) | an uninterrupted soak of at least 24 hours, and a longer one, by hand on a dedicated machine | outstanding |
 
 No MRT file is needed: the workload is synthetic
@@ -377,9 +379,7 @@ does not for its gRPC port.
 it gets promoted to a required check. `SIGINT`/`SIGTERM` still write the
 evidence, marked aborted.
 
-No CI workflow runs the harness yet. One is proposed in [`ci/`](ci/README.md),
-not active: a bounded smoke run on pull requests and runs started by hand, with
-no schedule.
+No CI workflow runs the harness.
 
 ### Evidence
 
@@ -700,8 +700,10 @@ sent to external peers, change `workload::expected`.
 
 ### (c) Release gate: the uninterrupted soak
 
-**Not run.** This is its own gate: smoke runs, bounded runs and the CI workflow
-do not satisfy it. It is run **by hand on a dedicated machine** (a GitHub-hosted
+**Not run.** This is its own gate: smoke runs and bounded runs do not satisfy
+it. It covers PR-6's multi-peer criteria; the origination soak against a router,
+[`lab/soak`](../../lab/soak/README.md), is the 24-hour run for the deployment
+profile. It is run **by hand on a dedicated machine** (a GitHub-hosted
 job ends after [6 hours](https://docs.github.com/en/actions/reference/limits)).
 
 First, what the combined candidate still needs: #281 fixed (its hooks are

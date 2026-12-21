@@ -6,7 +6,7 @@
 //!   - Session reaches Established (OPEN + KEEPALIVE exchange)
 //!   - Peer state fields are populated correctly after establishment
 //!   - list_peers returns the correct peer
-//!   - Session stays Established after the EOR marker is sent (GoBGP did not reject it)
+//!   - GoBGP receives our EOR marker, and the session goes on
 //!
 //! NEXT_HOP is outside every announced prefix: a route that covers its own next
 //! hop, resolved only by the container's default route, would resolve itself once
@@ -16,12 +16,16 @@ use std::{process::Command, time::Duration};
 
 use ironbgp_client::{
     DaemonClient,
-    types::{Origin, OriginateRouteParams, PeerType, SessionState},
+    types::{
+        AddPeerParams, Origin, OriginateRouteParams, OriginatedNextHop, PeerType, SessionState,
+    },
 };
 use ironbgp_e2e::{
-    Harness, gobgp_gr_negotiated_for_ipv4_unicast, wait_for_established, wait_for_gobgp_rib_entry,
-    wait_for_gobgp_rib_withdrawn, wait_for_gobgp_rib_withdrawn_by, wait_for_route,
-    wait_for_route_withdrawn,
+    GOBGPD_BGP_PORT, Harness, container_logs_plain, gobgp_end_of_rib_received,
+    gobgp_gr_negotiated_for_ipv4_unicast, gobgp_messages, gobgp_neighbor, gobgp_paths,
+    gobgp_received_restart_flags, wait_for_established, wait_for_gobgp_neighbor,
+    wait_for_gobgp_rib_entry, wait_for_gobgp_rib_withdrawn, wait_for_gobgp_rib_withdrawn_by,
+    wait_for_route, wait_for_route_withdrawn,
 };
 
 fn gr_blackhole_params(prefix: &str) -> OriginateRouteParams {
@@ -161,63 +165,110 @@ async fn wait_for_route_withdrawn_respects_deadline() {
 
 // ── RFC 4724 §2 — End-of-RIB send and receive ────────────────────────────────
 //
-// Send-side strategy: GoBGP sends a NOTIFICATION and drops the session if it
-// receives a malformed UPDATE (including a malformed EOR). Tests verify the
-// session stays Established after we send our EOR.
+// Send side: GoBGP records the End-of-RIB it received, per address family.
+// Receive side: ironbgpd records GoBGP's, and exposes it in PeerState.
 //
-// Receive-side strategy: GoBGP also sends an EOR to us after its initial table
-// dump. Tests verify ironbgpd records the EOR and exposes it via PeerState.
+// That End-of-RIB comes after every route of its family cannot be seen in
+// GoBGP, which records only that it came. `crates/ironbgpd/tests/replay_gate.rs`
+// reads the messages themselves and checks the order.
 
-/// RFC 4724 §2 — An empty-RIB EOR (minimum-length UPDATE, 23 bytes) must be
-/// accepted by GoBGP without causing a NOTIFICATION or session reset.
-///
-/// This is the simplest EOR scenario: ironbgpd has nothing to dump, so the
-/// first and only message after KEEPALIVE is the IPv4 EOR.
+/// GoBGP has our End-of-RIB for both families, and the session that carried it
+/// goes on: a route originated afterwards arrives, and ironbgpd has
+/// established `sessions` sessions and no more. GoBGP answers an UPDATE it
+/// cannot read with a NOTIFICATION, which would end the session.
+async fn end_of_rib_accepted(h: &mut Harness, sessions: usize) -> serde_json::Value {
+    let timeout = Duration::from_secs(15);
+    let at_gobgp = wait_for_gobgp_neighbor(
+        &h.gobgpd_id,
+        h.ironbgpd_ip.into(),
+        "End-of-RIB for both families",
+        timeout,
+        |seen| gobgp_end_of_rib_received(seen, 1) && gobgp_end_of_rib_received(seen, 2),
+    )
+    .await;
+
+    h.client
+        .originate_route(gr_blackhole_params("203.0.113.0/24"))
+        .await
+        .expect("originate 203.0.113.0/24");
+    wait_for_gobgp_rib_entry(&h.gobgpd_id, "203.0.113.0/24", timeout)
+        .await
+        .expect("nothing arrives after End-of-RIB");
+    let established = container_logs_plain(&h.ironbgpd_id)
+        .matches("session established")
+        .count();
+    assert_eq!(established, sessions, "the session was reset");
+    at_gobgp
+}
+
+/// RFC 4724 §4: "The End-of-RIB marker MUST be sent by a BGP speaker to its
+/// peer once it completes the initial routing update (including the case when
+/// there is no update to send)". ironbgpd advertises the capability without
+/// Graceful Restart too, with no family, as §4 recommends for that purpose.
+/// With nothing to advertise we still send it, and GoBGP accepts it.
 #[tokio::test]
 async fn eor_on_empty_rib_does_not_cause_session_reset() {
-    let h = Harness::new().await;
+    let mut h = Harness::new().await;
 
-    // Harness::new() already waited for Established.  Wait an additional 3 s
-    // and re-check — if GoBGP rejected the EOR it would have sent a
-    // NOTIFICATION and the session would have dropped by now.
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    let at_gobgp = end_of_rib_accepted(&mut h, 1).await;
 
-    let peer = h.client.clone().get_peer(h.peer.into()).await.unwrap();
     assert_eq!(
-        peer.session_state,
-        ironbgp_client::types::SessionState::Established,
-        "session must remain Established after the IPv4 EOR — GoBGP rejected it (NOTIFICATION)"
+        gobgp_messages(&at_gobgp, "received", "update"),
+        2,
+        "the two End-of-RIBs and no route: {at_gobgp}"
     );
 }
 
-/// RFC 4724 §2 — A non-empty-RIB full-table dump followed by an EOR must
-/// be accepted by GoBGP without causing a session reset.
+/// RFC 4724 §4 — a table is dumped, then End-of-RIB "once it completes the
+/// initial routing update", and GoBGP accepts both.
 ///
-/// GoBGP pre-announces a route so that ironbgpd's Adj-RIB-Out is non-empty.
-/// After the dump and EOR, the route must be visible in ironbgpd's Loc-RIB
-/// AND the session must still be Established.
+/// The routes are originated while ironbgpd has no peer, so what GoBGP gets of
+/// them is the initial dump. Their MEDs differ, so each needs an UPDATE of its
+/// own (RFC 4271 §4.3: an UPDATE's attributes apply to all its routes).
 #[tokio::test]
 async fn eor_after_full_table_dump_does_not_cause_session_reset() {
+    const DUMPED: [&str; 3] = ["192.0.2.0/26", "192.0.2.64/26", "192.0.2.128/26"];
     let mut h = Harness::new().await;
-
-    // Pre-announce a route so the dump sends at least one UPDATE before the EOR.
-    h.gobgp_announce("10.0.0.0/8", "192.0.2.1");
-
-    // Wait for ironbgpd to receive the route — this confirms the session is
-    // active and the dump UPDATE was accepted.
-    wait_for_route(&mut h.client, "10.0.0.0/8", Duration::from_secs(10))
+    h.client
+        .remove_peer(h.peer.into())
         .await
-        .expect("10.0.0.0/8 did not appear in ironbgpd's Loc-RIB within 10 s");
+        .expect("remove_peer");
+    for (med, prefix) in (1..).zip(DUMPED) {
+        h.client
+            .originate_route(OriginateRouteParams {
+                med: Some(med),
+                ..gr_blackhole_params(prefix)
+            })
+            .await
+            .expect("originate");
+    }
+    h.client
+        .add_peer(AddPeerParams {
+            address: h.peer.into(),
+            remote_as: 65001,
+            port: Some(GOBGPD_BGP_PORT),
+            import_default: Some(true),
+            export_default: Some(true),
+            md5_password: None,
+            originated_next_hop_v4: OriginatedNextHop::Rewrite,
+            originated_next_hop_v6: OriginatedNextHop::Rewrite,
+            advertisement_interval: None,
+        })
+        .await
+        .expect("add_peer");
+    wait_for_established(&mut h.client, h.peer, Duration::from_secs(30))
+        .await
+        .expect("the second session");
 
-    // Wait another 3 s then verify Established — gives GoBGP time to process
-    // and potentially reject a malformed EOR.
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    let at_gobgp = end_of_rib_accepted(&mut h, 2).await;
 
-    let peer = h.client.clone().get_peer(h.peer.into()).await.unwrap();
+    for prefix in DUMPED {
+        assert_eq!(gobgp_paths(&h.gobgpd_id, prefix).len(), 1, "{prefix}");
+    }
     assert_eq!(
-        peer.session_state,
-        ironbgp_client::types::SessionState::Established,
-        "session must remain Established after a full-table dump + EOR — GoBGP rejected the EOR"
+        gobgp_messages(&at_gobgp, "received", "update"),
+        5,
+        "three routes and two End-of-RIBs: {at_gobgp}"
     );
 }
 
@@ -475,13 +526,17 @@ async fn sigterm_shutdown_has_a_gr_helper_drop_our_routes_at_once() {
     );
 }
 
-/// RFC 4724 §3 — Without `graceful_restart_time` (default 0), GoBGP must
-/// withdraw our routes immediately on session loss — no stale-route window.
+/// RFC 4724 §4.2 has a peer retain our routes only "for all the address families
+/// that were previously received in the Graceful Restart Capability". Without
+/// `graceful_restart_time` ours names none, so when the session is lost GoBGP
+/// drops our routes, although it would itself do Graceful Restart.
 ///
-/// This is the baseline / regression test: verifies that when we do NOT
-/// configure GR, the peer behaves as it always did (immediate withdrawal).
+/// SIGKILL, so no NOTIFICATION explains it: after one GoBGP drops the routes
+/// with Graceful Restart too. With the families named GoBGP keeps them for the
+/// whole restart time after the same SIGKILL, as
+/// [`gr_helper_gobgp_holds_routes_during_restart_window`] shows over 20 s.
 #[tokio::test]
-async fn no_gr_gobgp_withdraws_routes_immediately_on_session_loss() {
+async fn no_gr_gobgp_drops_our_routes_when_the_session_is_lost() {
     // Default Harness — no graceful_restart_time configured.
     let h = Harness::new().await;
 
@@ -490,99 +545,65 @@ async fn no_gr_gobgp_withdraws_routes_immediately_on_session_loss() {
         .originate_route(gr_blackhole_params("192.0.2.0/24"))
         .await
         .expect("originate 192.0.2.0/24");
-
     wait_for_gobgp_rib_entry(&h.gobgpd_id, "192.0.2.0/24", Duration::from_secs(15))
         .await
         .expect("GoBGP did not receive 192.0.2.0/24 from ironbgpd within 15 s");
+    // The capability is there for End-of-RIB (RFC 4724 §4), with no family in it
+    // and a Restart Time of 0, which GoBGP leaves out.
+    let at_gobgp = gobgp_neighbor(&h.gobgpd_id, h.ironbgpd_ip.into());
+    let capabilities = at_gobgp["state"]["remote_cap"].as_array().expect("a list");
+    let restart: Vec<_> = capabilities
+        .iter()
+        .filter_map(|cap| cap["Cap"].get("GracefulRestart"))
+        .collect();
+    assert_eq!(restart, [&serde_json::json!({})], "{at_gobgp}");
 
-    // Stop ironbgpd.
-    Command::new("docker")
-        .args(["stop", "--time=1", &h.ironbgpd_id])
+    let killed_at = tokio::time::Instant::now();
+    let killed = Command::new("docker")
+        .args(["kill", &h.ironbgpd_id])
         .status()
-        .expect("docker stop ironbgpd");
+        .expect("docker kill ironbgpd");
+    assert!(killed.success(), "docker kill ironbgpd failed: {killed}");
 
-    // Without GR, GoBGP must withdraw the route within a few seconds.
-    wait_for_gobgp_rib_withdrawn(&h.gobgpd_id, "192.0.2.0/24", Duration::from_secs(15))
-        .await
-        .expect("GoBGP must withdraw 192.0.2.0/24 immediately when ironbgpd has no GR configured");
+    wait_for_gobgp_rib_withdrawn_by(
+        &h.gobgpd_id,
+        "192.0.2.0/24",
+        killed_at + Duration::from_secs(15),
+    )
+    .await
+    .expect("GoBGP must drop 192.0.2.0/24 when a session without Graceful Restart is lost");
 }
 
-/// RFC 4724 §3 — When `restarting = true` is set, ironbgpd sends R=1 in OPEN.
-/// We verify this via GoBGP's `remote_cap` JSON: the GracefulRestart capability
-/// must appear in the negotiated remote capabilities, confirming the capability
-/// was parsed and the restart_time is non-zero.
-///
-/// Note: GoBGP's `peer_restarting` field is only set transiently — between
-/// receiving OPEN with R=1 and receiving EOR — making it impractical to observe
-/// via polling after Established.  The authoritative proof that the R-bit encoding
-/// is correct is the unit test suite (`test_build_local_capabilities_r_bit_*`).
-/// This e2e test confirms the capability is successfully negotiated end-to-end
-/// with a real GoBGP peer when `restarting = true` is configured.
+/// The Restart State bit of our OPEN, as GoBGP received it.
+/// RFC 4724 §3: "The most significant bit is defined as the Restart State (R)
+/// bit". RFC 8538 §2: the second is "N", which ironbgpd always sets with
+/// `graceful_restart_time`, so the flags are never absent here.
+const R_BIT: u64 = 8;
+const N_BIT: u64 = 4;
+
+/// RFC 4724 §3 — R is set when the speaker has restarted: `restarting = true`.
 #[tokio::test]
 async fn gr_r_bit_set_in_open_when_restarting() {
     let h = Harness::new_gr_restarting(120).await;
-    let mut client = h.client.clone();
-    wait_for_established(&mut client, h.peer, Duration::from_secs(15))
-        .await
-        .expect("session did not reach Established within 15 s");
 
-    // Query GoBGP's neighbor state to confirm GR capability was negotiated.
-    let gobgp_peer_addr = h.ironbgpd_ip.to_string();
-    let out = Command::new("docker")
-        .args([
-            "exec",
-            &h.gobgpd_id,
-            "gobgp",
-            "neighbor",
-            &gobgp_peer_addr,
-            "-j",
-        ])
-        .output()
-        .expect("gobgp neighbor -j");
-    let json = String::from_utf8_lossy(&out.stdout);
+    let at_gobgp = gobgp_neighbor(&h.gobgpd_id, h.ironbgpd_ip.into());
 
-    // GoBGP must show GracefulRestart in remote_cap, and the graceful_restart
-    // block must have restart_time = 120 (our configured value).
-    assert!(
-        json.contains(r#""GracefulRestart""#),
-        "GracefulRestart must appear in GoBGP's remote_cap when restarting=true; \
-         actual JSON:\n{json}"
-    );
-    assert!(
-        json.contains(r#""restart_time":120"#),
-        "restart_time must be 120 in GoBGP's graceful_restart state; \
-         actual JSON:\n{json}"
+    let flags = gobgp_received_restart_flags(&at_gobgp);
+    assert_eq!(flags, Some(R_BIT | N_BIT), "{at_gobgp}");
+    assert_eq!(
+        at_gobgp["graceful_restart"]["peer_restart_time"], 120,
+        "{at_gobgp}"
     );
 }
 
-/// RFC 4724 §3 — Without `restarting = true`, ironbgpd must NOT set the R-bit.
-/// GoBGP's `peer_restarting` must be false (or absent) in this case.
+/// RFC 4724 §4.2 — the "Restart State" bit "MUST NOT be set unless the
+/// Receiving Speaker has restarted": not without `restarting = true`.
 #[tokio::test]
 async fn gr_r_bit_not_set_in_open_when_not_restarting() {
     let h = Harness::new_gr(120).await; // graceful_restart_time set, but restarting=false
-    let mut client = h.client.clone();
-    wait_for_established(&mut client, h.peer, Duration::from_secs(15))
-        .await
-        .expect("session did not reach Established within 15 s");
 
-    let gobgp_peer_addr = h.ironbgpd_ip.to_string();
-    let out = Command::new("docker")
-        .args([
-            "exec",
-            &h.gobgpd_id,
-            "gobgp",
-            "neighbor",
-            &gobgp_peer_addr,
-            "-j",
-        ])
-        .output()
-        .expect("gobgp neighbor -j");
-    let json = String::from_utf8_lossy(&out.stdout);
+    let at_gobgp = gobgp_neighbor(&h.gobgpd_id, h.ironbgpd_ip.into());
 
-    let peer_restarting = json.contains(r#""peer_restarting":true"#);
-    assert!(
-        !peer_restarting,
-        "GoBGP must see peer_restarting=false when restarting=false in ironbgpd config; \
-         actual JSON:\n{json}"
-    );
+    let flags = gobgp_received_restart_flags(&at_gobgp);
+    assert_eq!(flags, Some(N_BIT), "{at_gobgp}");
 }
