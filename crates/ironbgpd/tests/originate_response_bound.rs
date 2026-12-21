@@ -232,7 +232,7 @@ async fn bind_peers(n: usize) -> Vec<FakePeer> {
                  On macOS add it first: sudo ifconfig lo0 alias {address} up"
             )
         });
-        peers.push(FakePeer(std::sync::Arc::new(listener)));
+        peers.push(FakePeer::new(listener));
     }
     peers
 }

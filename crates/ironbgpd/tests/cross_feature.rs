@@ -261,7 +261,7 @@ async fn a_read_only_client_cannot_release_held_sessions() {
 
     let outcome = operator.complete_replay(&instance).await.unwrap();
     assert_eq!(outcome, ReplayOutcome::Released);
-    tokio::time::timeout(TIMEOUT, peer.0.accept())
+    tokio::time::timeout(TIMEOUT, peer.listener().accept())
         .await
         .expect("the released session was never dialled")
         .unwrap();
@@ -272,7 +272,7 @@ async fn a_read_only_client_cannot_release_held_sessions() {
 /// Accepts the daemon's next connection and rejects it with an OPEN from the
 /// wrong AS, which #164 retries.
 async fn accept_and_provoke_rejection(peer: &FakePeer) {
-    let (stream, _) = tokio::time::timeout(TIMEOUT, peer.0.accept())
+    let (stream, _) = tokio::time::timeout(TIMEOUT, peer.listener().accept())
         .await
         .expect("the daemon never dialled the peer")
         .unwrap();
@@ -328,7 +328,7 @@ async fn a_removed_dynamic_peer_is_not_dialled_after_a_restart() {
     daemon
         .client
         .add_peer(AddPeerParams {
-            port: Some(peer.0.local_addr().unwrap().port()),
+            port: Some(peer.listener().local_addr().unwrap().port()),
             ..dynamic_peer("127.0.0.1", u32::from(PEER_AS))
         })
         .await
