@@ -2733,7 +2733,9 @@ impl<T: BgpTransport> Session<T> {
                         // TcpConnected so the FSM advances on the next loop tick.
                         // No real TcpStream here, so no endpoints to capture —
                         // harmless, since this test/mock-only path never stages
-                        // a real collision candidate to compare against.
+                        // a real collision candidate to compare against. The
+                        // transport says what its local address is, if any.
+                        self.local_addr = t.local_addr();
                         self.link = Some(Link::new(t));
                         self.pending_input = Some(FsmInput::TcpConnected);
                     } else if self.connect_factory.is_some() {

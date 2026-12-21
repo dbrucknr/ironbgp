@@ -124,6 +124,7 @@ The ones to graph first:
 | `ironbgpd_log_queue_bytes` | — | log lines waiting to be written: near 0 unless standard output is not being read |
 | `ironbgpd_panics_total` | — | panics since the start, each a defect: alert on any. One that ends the process may be gone before it is scraped ([Panics](logging.md#panics)) |
 | `ironbgpd_bgp_ipv6_next_hop_missing` | `peer` | 1 while a session that negotiated IPv6 unicast has no IPv6 next hop of ours to be sent (no global session address and no `local_ipv6`, ADR-076): IPv6 routes that need one are not sent to it |
+| `ironbgpd_bgp_ipv4_next_hop_missing` | `peer` | 1 while a session that negotiated IPv4 unicast has no IPv4 local address of ours (a session over IPv6): IPv4 routes that need our address as next hop are not sent to it. The BGP Identifier is not used in its place (ADR-076, #686) |
 | `ironbgpd_rpki_answer_records`, `ironbgpd_rpki_answer_records_limit` | — | the most records one RTR answer has carried since start, and the most it may (`max_answer_records`); past it an answer is refused |
 | `ironbgpd_task_failures_total` | `task` | long-lived tasks lost |
 | `ironbgpd_state_lock_hold_seconds`, `ironbgpd_state_lock_wait_seconds` | `kind` | histograms of how long the routing state was held and waited for |

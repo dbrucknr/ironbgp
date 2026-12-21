@@ -773,6 +773,9 @@ pub enum ExportSuppression {
     OriginatorUnknown,
     /// The session did not negotiate the family.
     FamilyNotNegotiated,
+    /// An IPv4 route that needs our address as next hop, toward a peer whose
+    /// session has no IPv4 address of ours (a session over IPv6).
+    NoLocalIpv4,
 }
 
 /// Whether a peer is to hold the selected route, by the export rules as they

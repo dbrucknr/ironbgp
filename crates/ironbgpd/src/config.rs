@@ -20,7 +20,7 @@ use crate::shutdown::{ShutdownDeadline, ShutdownMessage, ShutdownMode};
 /// ```toml
 /// [daemon]
 /// local_as     = 65002
-/// bgp_id       = "127.0.0.2"
+/// bgp_id       = "127.0.0.2"  # any non-zero value (RFC 6286); never a next hop
 /// hold_time    = 90          # optional, default 90 s
 /// grpc_port    = 50051       # optional, default 50051; see [daemon.management]
 /// bgp_port     = 179         # optional, default 179 (use 1179+ without CAP_NET_BIND_SERVICE)
@@ -131,6 +131,12 @@ pub struct DaemonConfig {
     pub local_as: u32,
     /// This speaker's BGP Identifier. 0.0.0.0 is refused by
     /// [`Config::validate`] (RFC 6286 §2.1), not when the file is read.
+    ///
+    /// It identifies the speaker and is never sent as a next hop: RFC 6286
+    /// §2.1 lets it be any non-zero value, a loopback one included, and a
+    /// `NEXT_HOP` must be "a valid IP host address" (RFC 4271 §6.3). An IPv4
+    /// route that needs our address is sent only over a session with an IPv4
+    /// local address (ADR-076, #686).
     pub bgp_id: Ipv4Addr,
     #[serde(default = "default_hold_time")]
     pub hold_time: u16,

@@ -5,6 +5,7 @@
 use std::net::Ipv4Addr;
 use std::time::Instant;
 
+use ironbgp_rib::growing::SEGMENT_ENTRIES;
 use ironbgp_rib::oracle::AlwaysReachable;
 use ironbgp_rib::{AdjRibOut, LocRib, Owes, PeerId, RouteBuilder};
 use ironbgp_types::{AsPath, NextHop, Nlri, Origin, PeerType};
@@ -339,7 +340,7 @@ fn a_burst_of_waiting_is_kept_for_the_pump_to_free() {
     assert!(side.queue.waiting.is_empty());
     let spare = side.queue.waiting.take_spare();
     assert!(
-        spare.capacity() >= hosts.len(),
+        spare.segments() >= hosts.len().div_ceil(SEGMENT_ENTRIES),
         "the storage of {MANY} waiting withdrawals was freed in place"
     );
     assert!(side.queue.waiting.take_spare().is_empty(), "kept once");

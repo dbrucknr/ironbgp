@@ -78,7 +78,7 @@ pub(in crate::daemon) async fn on_session_events(
                 return;
             }
             s.adopt_update_queue(peer_ip, info.updates);
-            s.on_established(
+            s.on_session_established(
                 peer_ip,
                 info.peer_bgp_id,
                 info.peer_type,
@@ -187,7 +187,7 @@ async fn drain_and_flush(
                     continue;
                 }
                 s.adopt_update_queue(extra_ip, info.updates);
-                s.on_established(
+                s.on_session_established(
                     extra_ip,
                     info.peer_bgp_id,
                     info.peer_type,

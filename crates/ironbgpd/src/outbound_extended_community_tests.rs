@@ -232,7 +232,7 @@ fn sent_v4(
         speaker.local_as,
         speaker.public_as,
         &std::collections::BTreeSet::new(),
-        Ipv4Addr::new(192, 0, 2, 1),
+        Some(Ipv4Addr::new(192, 0, 2, 1)),
         NextHopTreatment::from(false),
         false,
     );

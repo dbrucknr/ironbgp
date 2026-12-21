@@ -466,3 +466,115 @@ async fn withdrawing_what_was_not_originated_tells_a_watch_nothing() {
     assert!(drain(&mut stream).is_empty());
     assert_eq!(watched.len(), 1);
 }
+
+/// Issue #686. RFC 4271 §6.3: "Syntactic correctness means that the NEXT_HOP
+/// attribute represents a valid IP host address", and RFC 7606 §3(e) makes the
+/// receiver treat-as-withdraw the whole UPDATE otherwise. So `OriginateRoute`
+/// and `OriginateRoutes` refuse, with INVALID_ARGUMENT, every IPv4 address
+/// that is not one, and a batch holding one originates nothing, whichever
+/// family its other entries are. The classes, at both ends of their blocks:
+/// RFC 1122 §3.2.1.3 (a), (b) this network; (g) loopback; (c) the limited
+/// broadcast; RFC 1112 §4 class D (multicast) and class E (reserved).
+#[tokio::test]
+async fn an_ipv4_next_hop_that_is_not_a_host_address_is_refused_by_both_rpcs() {
+    let state = state();
+    let service = OriginationServiceImpl::new(Arc::clone(&state));
+    // Every class is tried before the verdict, so a failure lists them all.
+    let mut wrong = Vec::new();
+    for (bad, why) in [
+        ("0.0.0.0", "0.0.0.0/8"),
+        ("0.0.0.1", "0.0.0.0/8"),
+        ("0.255.255.255", "0.0.0.0/8"),
+        ("127.0.0.1", "loopback"),
+        ("127.255.255.254", "loopback"),
+        ("224.0.0.1", "multicast"),
+        ("239.255.255.255", "multicast"),
+        ("255.255.255.255", "limited broadcast"),
+        ("240.0.0.1", "240.0.0.0/4"),
+        ("255.255.255.254", "240.0.0.0/4"),
+    ] {
+        match service
+            .originate_route(Request::new(originate("198.51.100.0/24", bad, 1)))
+            .await
+        {
+            Err(e)
+                if e.code() == tonic::Code::InvalidArgument
+                    && e.message().contains(bad)
+                    && e.message().contains(why) => {}
+            other => wrong.push(format!("OriginateRoute {bad}: {other:?}")),
+        }
+
+        let batch = service
+            .originate_routes(Request::new(OriginateRoutesRequest {
+                routes: vec![
+                    originate("203.0.113.0/24", "192.0.2.1", 1),
+                    originate("2001:db8:1::/48", "2001:db8::9", 1),
+                    originate("198.51.100.0/24", bad, 1),
+                ],
+                expect_daemon_instance_id: None,
+            }))
+            .await;
+        match batch {
+            Err(e) if e.code() == tonic::Code::InvalidArgument && e.message().contains(bad) => {}
+            other => wrong.push(format!("OriginateRoutes {bad}: {other:?}")),
+        }
+        withdraw_all(
+            &service,
+            &["198.51.100.0/24", "203.0.113.0/24", "2001:db8:1::/48"],
+        )
+        .await;
+    }
+    assert_eq!(wrong, Vec::<String>::new(), "accepted or wrongly refused");
+    assert_eq!(listing(&service, 0).await, vec![], "nothing was originated");
+    let state = state.read().await;
+    assert!(state.rib.originated_routes.is_empty());
+    assert!(state.rib.originated_routes_v6.is_empty());
+}
+
+/// Issue #686, the other side: unicast host addresses next to each refused
+/// block, and unicast blocks that are special only in where they may be routed
+/// (shared, link-local, documentation; the labs' next hops are
+/// documentation addresses), are originated by both RPCs as given.
+#[tokio::test]
+async fn ipv4_unicast_next_hops_are_originated_by_both_rpcs() {
+    let state = state();
+    let service = OriginationServiceImpl::new(Arc::clone(&state));
+    let accepted = [
+        ("10.1.0.0/24", "1.0.0.0"),
+        ("10.2.0.0/24", "126.255.255.255"),
+        ("10.3.0.0/24", "128.0.0.0"),
+        ("10.4.0.0/24", "223.255.255.255"),
+        ("10.5.0.0/24", "100.64.1.1"),
+        ("10.6.0.0/24", "169.254.0.1"),
+        ("10.7.0.0/24", "192.0.2.1"),
+        ("10.8.0.0/24", "198.51.100.2"),
+        ("10.9.0.0/24", "203.0.113.10"),
+    ];
+    let (single, batch) = accepted.split_at(4);
+    for (prefix, next_hop) in single {
+        service
+            .originate_route(Request::new(originate(prefix, next_hop, 1)))
+            .await
+            .unwrap_or_else(|e| panic!("{next_hop}: {e}"));
+    }
+    originate_all(
+        &service,
+        batch
+            .iter()
+            .map(|(prefix, next_hop)| originate(prefix, next_hop, 1))
+            .collect(),
+    )
+    .await;
+
+    let mut listed: Vec<(String, String)> = listing(&service, 0)
+        .await
+        .into_iter()
+        .map(|r| (r.prefix, r.next_hop))
+        .collect();
+    listed.sort();
+    let expected: Vec<(String, String)> = accepted
+        .iter()
+        .map(|(p, n)| ((*p).to_owned(), (*n).to_owned()))
+        .collect();
+    assert_eq!(listed, expected);
+}

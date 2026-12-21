@@ -225,6 +225,21 @@
 //! initial walk starts, while it is still empty (`deferral.rs`); a
 //! re-evaluation that grows a non-empty one still pays for that once.
 //!
+//! Nor may the bookkeeping of what is pending have a cost that is cheap on
+//! average but not per call. A [`DirtySet`] keeps exactly one record for each
+//! pending prefix, in B-trees keyed by its place (the mark order in blocks of
+//! 16 `seq`s with a bitmap each, [`SeqOrder`]), so every mark, move and
+//! removal acts on that record alone, and the age of the set is the first
+//! record of two of them (review of #286). Before, the order lists kept a
+//! stale record for every prefix sent out of order, and were rebuilt from all
+//! of their records once stale ones outnumbered live ones two to one: in one
+//! call, a pass over up to millions of records when a full-table set drained,
+//! outside the budget. The entries table of a set that empties is sized to
+//! the most that was pending, and freeing it takes time in proportion, so the
+//! pump drops it off the lock ([`PeerQueue::take_pending_spare`]), as it does
+//! the waiting withdrawals' (ADR-101). The counted-cost test is
+//! `a_pending_set_drains_at_the_same_cost_however_many_are_pending`.
+//!
 //! # Bounded memory
 //!
 //! `walked` holds at most what one hold marks plus a few UPDATEs' worth (it
@@ -234,14 +249,16 @@
 //! The index has at most two nodes for each announcement owed, and one more for
 //! one that has a part ([`ironbgp_rib::UnsentIndex`]); a withdrawal that waits has
 //! one more entry.
-//! Each order list is at most a constant factor more ([`DirtySet::compact`]),
-//! and a set that empties gives back what a burst made it take.
+//! Each set's lists hold one record for each prefix it offers, and give their
+//! nodes back as prefixes leave; a set that empties gives back what a burst
+//! made its entries table take, freed off the lock.
 //! A walk is a few words. The Loc-RIB's sorted index is shared by every
 //! session (one entry per prefix with a best route).
 //!
 //! The pump that sends this work is in `pump.rs`; walk steps are in `walk.rs`.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::btree_map::OccupiedEntry;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
@@ -557,12 +574,14 @@ pub(crate) struct Entry {
     /// leaves a stale route.
     pub(crate) was_advertised: bool,
     /// Put ahead of the rest ([`DirtySet::put_ahead`]): it is offered from
-    /// `ahead`, and skipped in `order`.
+    /// `ahead`, under `ticket`, and is not in `order`.
     ahead: bool,
     /// Taken out of `order` ([`DirtySet::set_aside`]): a withdrawal that
     /// waits (ADR-101), offered from nowhere here; or, if also `ahead`, a
     /// prefix that waited and is offered again.
     aside: bool,
+    /// Its place in `ahead`, if it is there.
+    ticket: u64,
     /// If what is owed is a withdrawal, the time of the step that last took
     /// the prefix out of the Adj-RIB-Out ([`FamilyQueue::clock`]).
     pub(crate) withdrawn: u64,
@@ -573,33 +592,247 @@ impl Entry {
     fn is_waiting(&self) -> bool {
         self.aside && !self.ahead
     }
+
+    /// Whether it is in `order`: neither put ahead nor set aside.
+    fn in_order(&self) -> bool {
+        !self.ahead && !self.aside
+    }
+}
+
+/// Notes `n` records of a [`DirtySet`] looked at, or `n` entries' room freed,
+/// under the state lock. Nothing outside test builds, where `pending_trace`
+/// counts them.
+#[inline]
+fn examined(n: usize) {
+    #[cfg(test)]
+    pending_trace::examined(n);
+    #[cfg(not(test))]
+    let _ = n;
+}
+
+/// Test builds' count of the work a [`DirtySet`] does that could grow with
+/// what is pending, on this thread: records of its lists looked at, and the
+/// room of an entries table freed in place.
+#[cfg(test)]
+pub(crate) mod pending_trace {
+    use std::cell::Cell;
+
+    thread_local! {
+        static EXAMINED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn examined(n: usize) {
+        EXAMINED.set(EXAMINED.get() + n);
+    }
+
+    /// The work counted since the last call; starts counting again.
+    pub(crate) fn take() -> usize {
+        EXAMINED.replace(0)
+    }
+}
+
+/// The storage of pending sets that emptied: entries tables sized to the most
+/// that was pending at once, so that freeing them takes time in proportion
+/// (`GrowingMap::remove` keeps its segments). Nothing reads them.
+#[derive(Debug)]
+pub(crate) struct PendingStorage<A: IpAddress>(
+    Vec<ironbgp_rib::growing::GrowingMap<Nlri<A>, Entry>>,
+);
+
+impl<A: IpAddress> Default for PendingStorage<A> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<A: IpAddress> PendingStorage<A> {
+    /// How many segments the storage has: each holds at most
+    /// `SEGMENT_ENTRIES` entries.
+    #[cfg(test)]
+    pub(crate) fn segments(&self) -> usize {
+        self.0
+            .iter()
+            .map(ironbgp_rib::growing::GrowingMap::segments)
+            .sum()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn append(&mut self, other: Self) {
+        self.0.extend(other.0);
+    }
+}
+
+/// See [`PeerQueue::take_pending_spare`].
+pub(crate) type PendingSpare = (PendingStorage<Ipv4Addr>, PendingStorage<Ipv6Addr>);
+
+/// How many consecutive `seq`s one block of a [`SeqOrder`] covers.
+const BLOCK: u64 = 16;
+/// [`BLOCK`], as a length.
+const BLOCK_LEN: usize = 16;
+const _: () = assert!(BLOCK_LEN as u64 == BLOCK);
+
+/// Consecutive `seq`s and their prefixes, and which of them are present.
+#[derive(Debug, Clone)]
+struct Block<A: IpAddress> {
+    /// Bit `i` is set if `seq` `key * BLOCK + i` is present.
+    live: u16,
+    /// The prefix of each present `seq`; the others hold any prefix.
+    nlris: [Nlri<A>; BLOCK_LEN],
+}
+
+/// A set of `(seq, prefix)` records in `seq` order, exactly one for each,
+/// for [`DirtySet::order`]: a B-tree of blocks of [`BLOCK`] consecutive
+/// `seq`s, each with a bitmap of those present. Marks take ascending `seq`s,
+/// so a mark fills the last block, and the B-tree changes once a block; the
+/// pump removes from the front, which is found without a search. Each insert,
+/// removal or first look touches one block, whatever the number present, and
+/// a block is freed as soon as it empties. A scan skips absent `seq`s a word
+/// at a time. A block holds at least one record, so the storage is at most
+/// [`BLOCK`] slots a record, and close to one when the records are dense, as
+/// in a dump.
+#[derive(Debug)]
+struct SeqOrder<A: IpAddress> {
+    blocks: BTreeMap<u64, Block<A>>,
+    len: usize,
+}
+
+impl<A: IpAddress> Default for SeqOrder<A> {
+    fn default() -> Self {
+        Self {
+            blocks: BTreeMap::new(),
+            len: 0,
+        }
+    }
+}
+
+impl<A: IpAddress> SeqOrder<A> {
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[allow(clippy::cast_possible_truncation)] // below `BLOCK`
+    fn split(seq: u64) -> (u64, u32) {
+        (seq / BLOCK, (seq % BLOCK) as u32)
+    }
+
+    /// Adds `seq`, which is not present and higher than any present so far
+    /// (or in a block still present).
+    fn insert(&mut self, seq: u64, nlri: Nlri<A>) {
+        let (key, bit) = Self::split(seq);
+        self.len += 1;
+        if let Some(mut last) = self.blocks.last_entry()
+            && *last.key() == key
+        {
+            let block = last.get_mut();
+            block.live |= 1 << bit;
+            block.nlris[bit as usize] = nlri;
+            return;
+        }
+        let mut block = Block {
+            live: 1 << bit,
+            nlris: [nlri; BLOCK_LEN],
+        };
+        block.nlris[bit as usize] = nlri;
+        self.blocks.insert(key, block);
+    }
+
+    /// Removes `seq`, which is present.
+    fn remove(&mut self, seq: u64) {
+        let (key, bit) = Self::split(seq);
+        // The pump sends from the front: found without comparing keys.
+        let front = self
+            .blocks
+            .first_key_value()
+            .is_some_and(|(&k, _)| k == key);
+        let block = if front {
+            self.blocks.first_entry().map(OccupiedEntry::into_mut)
+        } else {
+            self.blocks.get_mut(&key)
+        };
+        let Some(block) = block else {
+            debug_assert!(false, "seq {seq} is not present");
+            return;
+        };
+        block.live &= !(1 << bit);
+        if block.live == 0 {
+            if front {
+                self.blocks.pop_first();
+            } else {
+                self.blocks.remove(&key);
+            }
+        }
+        self.len -= 1;
+    }
+
+    /// The lowest `seq` present.
+    fn first(&self) -> Option<u64> {
+        let (key, block) = self.blocks.first_key_value()?;
+        Some(key * BLOCK + u64::from(block.live.trailing_zeros()))
+    }
+
+    /// The records, in `seq` order, of `seq`s below `before` if it is given.
+    fn iter_before(&self, before: Option<u64>) -> impl Iterator<Item = (u64, Nlri<A>)> + '_ {
+        self.blocks
+            .iter()
+            .flat_map(|(&key, block)| {
+                let mut live = block.live;
+                std::iter::from_fn(move || {
+                    if live == 0 {
+                        return None;
+                    }
+                    let bit = live.trailing_zeros();
+                    live &= live - 1;
+                    Some((key * BLOCK + u64::from(bit), block.nlris[bit as usize]))
+                })
+            })
+            .take_while(move |&(seq, _)| before.is_none_or(|b| seq < b))
+    }
 }
 
 /// The prefixes of one family whose state at the peer may differ from the
 /// Adj-RIB-Out. See the module documentation.
+///
+/// Each pending prefix has exactly one record in one of the three lists below,
+/// by what it is, and every change moves or removes that record by its key: so
+/// no list holds stale records, none needs compacting, and no call looks at
+/// more than a few records, however many are pending. The lists are B-trees
+/// (`order` of blocks of records), which free their nodes as records leave;
+/// only the entries table is sized to
+/// the most that was pending, and is handed to the pump to free off the lock
+/// once the set empties ([`take_spare`](Self::take_spare)).
 #[derive(Debug)]
 pub(crate) struct DirtySet<A: IpAddress> {
-    /// Prefixes in the order first marked. An item whose entry is gone, has
-    /// another `seq` or is `aside`, is stale and skipped.
-    order: VecDeque<(u64, Nlri<A>)>,
-    /// Prefixes put ahead of the order ([`put_ahead`](Self::put_ahead)), in
-    /// the order they were put there: offered before anything in `order`.
-    /// An item whose entry is gone, has another `seq` or is not `ahead` is
-    /// stale and skipped. Each keeps its `seq`, and its item in `order`, so
-    /// what reads the age of the set (`oldest_seq`, the replay barrier) sees
-    /// it where it was first marked.
-    ahead: VecDeque<(u64, Nlri<A>)>,
+    /// The prefixes offered in the order first marked, by `seq`: every entry
+    /// neither put ahead nor set aside.
+    order: SeqOrder<A>,
+    /// The prefixes put ahead of the order ([`put_ahead`](Self::put_ahead),
+    /// [`offer_again`](Self::offer_again)), by their `ticket`: in the order
+    /// they were put there, offered before anything in `order`. Each keeps
+    /// its `seq`, which `apart` lists, so what reads the age of the set
+    /// (`oldest_seq`, the replay barrier) sees it where it was first marked.
+    ahead: BTreeMap<u64, Nlri<A>>,
+    next_ticket: u64,
     entries: ironbgp_rib::growing::GrowingMap<Nlri<A>, Entry>,
-    /// The `seq` of every entry that is `aside`: not in `order`, so that a
-    /// search of it never passes many that wait, but still part of the age of
-    /// the set.
-    aside: BTreeSet<u64>,
+    /// The `seq` of every entry not in `order` (put ahead or set aside): so
+    /// that a search of `order` never passes many that wait, but they are
+    /// still part of the age of the set.
+    apart: BTreeSet<u64>,
     /// How many entries wait.
     waiting: usize,
     next_seq: u64,
     /// When marks were made: the first `seq` of each batch, and its time. For
     /// the age of the oldest pending prefix without a time per prefix.
     marked_at: VecDeque<(u64, Instant)>,
+    /// What emptied sets left, for the pump to drop off the state lock.
+    spare: PendingStorage<A>,
     /// The longest the order list has been: what one window search may have
     /// to look through (tests' measure of the work per pump).
     #[cfg(test)]
@@ -609,13 +842,15 @@ pub(crate) struct DirtySet<A: IpAddress> {
 impl<A: IpAddress> Default for DirtySet<A> {
     fn default() -> Self {
         Self {
-            order: VecDeque::new(),
-            ahead: VecDeque::new(),
+            order: SeqOrder::default(),
+            ahead: BTreeMap::new(),
+            next_ticket: 0,
             entries: ironbgp_rib::growing::GrowingMap::new(),
-            aside: BTreeSet::new(),
+            apart: BTreeSet::new(),
             waiting: 0,
             next_seq: 0,
             marked_at: VecDeque::new(),
+            spare: PendingStorage::default(),
             #[cfg(test)]
             peak_order: 0,
         }
@@ -653,11 +888,12 @@ impl<A: IpAddress> DirtySet<A> {
                 was_advertised,
                 ahead: false,
                 aside: false,
+                ticket: 0,
                 withdrawn: 0,
             },
         );
-        self.order.push_back((seq, nlri));
-        self.compact();
+        self.order.insert(seq, nlri);
+        examined(1);
         #[cfg(test)]
         {
             self.peak_order = self.peak_order.max(self.order.len());
@@ -682,11 +918,16 @@ impl<A: IpAddress> DirtySet<A> {
         let Some(entry) = self.entries.get_mut(nlri) else {
             return;
         };
-        if entry.ahead || entry.aside {
+        if !entry.in_order() {
             return;
         }
+        self.order.remove(entry.seq);
+        self.apart.insert(entry.seq);
         entry.ahead = true;
-        self.ahead.push_back((entry.seq, *nlri));
+        entry.ticket = self.next_ticket;
+        self.next_ticket += 1;
+        self.ahead.insert(entry.ticket, *nlri);
+        examined(1);
     }
 
     /// `nlri`, if it is pending, is a withdrawal that waits (ADR-101): it is
@@ -695,12 +936,19 @@ impl<A: IpAddress> DirtySet<A> {
         let Some(entry) = self.entries.get_mut(nlri) else {
             return;
         };
-        if !entry.is_waiting() {
-            entry.ahead = false;
-            entry.aside = true;
-            self.aside.insert(entry.seq);
-            self.waiting += 1;
+        if entry.is_waiting() {
+            return;
         }
+        if entry.ahead {
+            self.ahead.remove(&entry.ticket);
+        } else {
+            self.order.remove(entry.seq);
+            self.apart.insert(entry.seq);
+        }
+        examined(1);
+        entry.ahead = false;
+        entry.aside = true;
+        self.waiting += 1;
     }
 
     /// `nlri`, if it waits, does not any more. It is offered ahead of the
@@ -709,43 +957,84 @@ impl<A: IpAddress> DirtySet<A> {
         if let Some(entry) = self.entries.get_mut(nlri)
             && entry.is_waiting()
         {
+            #[cfg(test)]
+            if super::mutants::active(super::mutants::Mutant::LaneItemTwice) {
+                // As before #700: a second item for the entry, as when the
+                // one it had before it waited turned live again.
+                self.ahead.insert(self.next_ticket, *nlri);
+                self.next_ticket += 1;
+            }
             entry.ahead = true;
-            self.ahead.push_back((entry.seq, *nlri));
+            entry.ticket = self.next_ticket;
+            self.next_ticket += 1;
+            self.ahead.insert(entry.ticket, *nlri);
+            examined(1);
             self.waiting -= 1;
         }
     }
 
     /// Takes `nlri` out: its UPDATE was accepted, or none is owed.
     pub(crate) fn remove(&mut self, nlri: &Nlri<A>) -> Option<Entry> {
-        let removed = self.entries.remove(nlri);
-        if let Some(entry) = removed.filter(|entry| entry.aside) {
-            self.aside.remove(&entry.seq);
+        let entry = self.entries.remove(nlri)?;
+        examined(1);
+        if entry.in_order() {
+            self.order.remove(entry.seq);
+        } else {
+            self.apart.remove(&entry.seq);
+            if entry.ahead {
+                self.ahead.remove(&entry.ticket);
+            }
             self.waiting -= usize::from(entry.is_waiting());
         }
-        if removed.is_some() && self.entries.is_empty() {
-            self.release();
-        } else {
-            self.compact();
+        #[cfg(test)]
+        if super::mutants::active(super::mutants::Mutant::PendingRebuiltOnDrain)
+            && self.entries.len().is_power_of_two()
+        {
+            // As before: the order rebuilt from every record once it had
+            // drained enough.
+            let order = std::mem::take(&mut self.order);
+            examined(order.len());
+            for (seq, nlri) in order.iter_before(None) {
+                self.order.insert(seq, nlri);
+            }
         }
-        removed
+        if self.entries.is_empty() {
+            self.release();
+        }
+        Some(entry)
     }
 
-    /// Nothing is pending: every item of the order is stale. Drops them, and
-    /// gives back the memory a large burst left behind (a hash map keeps its
-    /// capacity when emptied: 61 B per prefix of a 3M-route table, kept for
-    /// the session's life, before the walk).
+    /// Nothing is pending: the lists are empty, their nodes freed one by one
+    /// as their records left. Gives back the entries table a large burst left
+    /// behind (a hash table keeps its room when emptied: 61 B per prefix of a
+    /// 3M-route table, kept for the session's life, before the walk), but not
+    /// here, under the state lock, where freeing it takes time in proportion
+    /// to its size: a table of one segment is kept for reuse, a larger one
+    /// goes to the pump, which drops it off the lock
+    /// ([`PeerQueue::take_pending_spare`]).
     fn release(&mut self) {
         const KEEP: usize = 1024;
-        self.order.clear();
-        self.ahead.clear();
+        debug_assert!(self.order.is_empty() && self.ahead.is_empty() && self.apart.is_empty());
         self.marked_at.clear();
-        self.aside.clear();
-        if self.entries.capacity() > KEEP {
-            self.entries = ironbgp_rib::growing::GrowingMap::new();
+        if self.marked_at.capacity() > KEEP {
+            self.marked_at = VecDeque::new();
         }
-        if self.order.capacity() > KEEP {
-            self.order = VecDeque::new();
+        // Not `capacity`, which counts only the room deleted slots left.
+        if self.entries.segments() > 1 {
+            let entries = std::mem::take(&mut self.entries);
+            #[cfg(test)]
+            if super::mutants::active(super::mutants::Mutant::PendingDroppedInPlace) {
+                examined(entries.segments() * ironbgp_rib::growing::SEGMENT_ENTRIES);
+                drop(entries);
+                return;
+            }
+            self.spare.0.push(entries);
         }
+    }
+
+    /// What emptied sets left, to be dropped outside any lock.
+    pub(crate) fn take_spare(&mut self) -> PendingStorage<A> {
+        std::mem::take(&mut self.spare)
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -777,41 +1066,18 @@ impl<A: IpAddress> DirtySet<A> {
         self.next_seq
     }
 
-    fn is_live(&self, seq: u64, nlri: &Nlri<A>) -> bool {
-        self.entries
-            .get(nlri)
-            .is_some_and(|e| e.seq == seq && !e.aside)
-    }
-
-    /// Whether `(seq, nlri)` is a live item of `ahead`.
-    fn is_ahead(&self, seq: u64, nlri: &Nlri<A>) -> bool {
-        self.entries
-            .get(nlri)
-            .is_some_and(|e| e.seq == seq && e.ahead)
-    }
-
-    /// Drops stale items from the front of the order.
+    /// Drops the batch checkpoints before the one that covers the oldest
+    /// pending prefix: found by a binary search, and dropped at once, however
+    /// many batches went since the last call.
     fn trim_front(&mut self) {
-        while let Some(&(seq, nlri)) = self.ahead.front() {
-            if self.is_ahead(seq, &nlri) {
-                break;
-            }
-            self.ahead.pop_front();
-        }
-        while let Some(&(seq, nlri)) = self.order.front() {
-            if self.is_live(seq, &nlri) {
-                break;
-            }
-            self.order.pop_front();
-        }
-        let front = self.peek_oldest_seq().unwrap_or(self.next_seq);
-        // Keep the checkpoint that covers `front`.
-        while self.marked_at.len() > 1 && self.marked_at[1].0 <= front {
-            self.marked_at.pop_front();
-        }
-        if self.entries.is_empty() {
+        let Some(front) = self.peek_oldest_seq() else {
             self.marked_at.clear();
-        }
+            return;
+        };
+        // Keep the checkpoint that covers `front`: the last at or before it.
+        let after = self.marked_at.partition_point(|&(seq, _)| seq <= front);
+        examined(1);
+        self.marked_at.drain(..after.saturating_sub(1));
     }
 
     /// The lowest `seq` still pending.
@@ -820,19 +1086,12 @@ impl<A: IpAddress> DirtySet<A> {
         self.peek_oldest_seq()
     }
 
-    /// [`oldest_seq`](Self::oldest_seq) without dropping stale items, for a
-    /// reader that holds the state lock shared. The stale items it passes are
-    /// those removed since the last trim: every pump trims (each window and
-    /// End-of-RIB check does), and a pump removes at most one hold's
-    /// prefixes ([`HoldLimits::prefixes`]), so it passes at most that many
-    /// once a pump has run.
+    /// [`oldest_seq`](Self::oldest_seq) without changing anything, for a
+    /// reader that holds the state lock shared. The first record of two
+    /// lists.
     pub(crate) fn peek_oldest_seq(&self) -> Option<u64> {
-        let offered = self
-            .order
-            .iter()
-            .find(|&&(seq, nlri)| self.is_live(seq, &nlri))
-            .map(|&(seq, _)| seq);
-        offered.into_iter().chain(self.aside.first().copied()).min()
+        let offered = self.order.first();
+        offered.into_iter().chain(self.apart.first().copied()).min()
     }
 
     /// `nlri`, if it is pending, left the Adj-RIB-Out at `time`.
@@ -873,27 +1132,20 @@ impl<A: IpAddress> DirtySet<A> {
     ) -> impl Iterator<Item = (Nlri<A>, Entry)> + '_ {
         self.trim_front();
         let entries = &self.entries;
-        let before_horizon = move |&&(seq, _): &&(u64, Nlri<A>)| before.is_none_or(|b| seq < b);
+        let lookup = move |nlri: &Nlri<A>| {
+            let entry = entries.get(nlri).copied();
+            debug_assert!(entry.is_some(), "a record without an entry");
+            entry.map(|e| (*nlri, e))
+        };
         let ahead = self
             .ahead
-            .iter()
-            .filter(before_horizon)
-            .filter_map(move |&(seq, nlri)| {
-                entries
-                    .get(&nlri)
-                    .filter(|e| e.seq == seq && e.ahead)
-                    .map(|&e| (nlri, e))
-            });
+            .values()
+            .filter_map(lookup)
+            .filter(move |(_, e)| before.is_none_or(|b| e.seq < b));
         let rest = self
             .order
-            .iter()
-            .take_while(before_horizon)
-            .filter_map(move |&(seq, nlri)| {
-                entries
-                    .get(&nlri)
-                    .filter(|e| e.seq == seq && !e.ahead && !e.aside)
-                    .map(|&e| (nlri, e))
-            });
+            .iter_before(before)
+            .filter_map(move |(_, nlri)| lookup(&nlri));
         ahead.chain(rest)
     }
 
@@ -904,26 +1156,10 @@ impl<A: IpAddress> DirtySet<A> {
         self.pending_before(before).take(n).collect()
     }
 
-    /// Rebuilds the order without stale items once they outnumber live ones, so
-    /// it stays within a constant factor of the number pending.
-    fn compact(&mut self) {
-        if self.order.len() > 2 * self.entries.len() + 64 {
-            let entries = &self.entries;
-            self.order.retain(|&(seq, nlri)| {
-                entries.get(&nlri).is_some_and(|e| e.seq == seq && !e.aside)
-            });
-        }
-        if self.ahead.len() > 2 * self.entries.len() + 64 {
-            let entries = &self.entries;
-            self.ahead
-                .retain(|&(seq, nlri)| entries.get(&nlri).is_some_and(|e| e.seq == seq && e.ahead));
-        }
-    }
-
-    /// The length of the order list, stale items included.
+    /// How many records the lists hold: exactly one for each prefix offered.
     #[cfg(test)]
     pub(crate) fn order_len(&self) -> usize {
-        self.order.len()
+        self.order.len() + self.ahead.len()
     }
 }
 
@@ -1366,8 +1602,7 @@ impl<A: IpAddress> FamilyQueue<A> {
     /// Whether End-of-RIB may go now: it is owed, nothing the initial walk
     /// marked is still pending, and the replay is not awaited.
     pub(crate) fn end_of_rib_ready(&mut self) -> bool {
-        // Drop stale items first, so that the check below finds the oldest
-        // pending prefix of each set at once.
+        // Drop the batch times before the oldest pending prefix of each set.
         self.walked.oldest_seq();
         self.changes.oldest_seq();
         self.end_of_rib_status() == EndOfRibStatus::Ready
@@ -1701,6 +1936,17 @@ impl PeerQueue {
         (spare.0.is_some() || spare.1.is_some()).then_some(spare)
     }
 
+    /// What the pending sets of a burst that has been sent took, if anything
+    /// is kept, for the caller to drop off the lock ([`DirtySet::release`]).
+    #[must_use]
+    pub(crate) fn take_pending_spare(&mut self) -> Option<PendingSpare> {
+        let mut v4 = self.v4.walked.take_spare();
+        v4.append(self.v4.changes.take_spare());
+        let mut v6 = self.v6.walked.take_spare();
+        v6.append(self.v6.changes.take_spare());
+        (!v4.is_empty() || !v6.is_empty()).then_some((v4, v6))
+    }
+
     /// What the waiting withdrawals of a burst that is over took, if anything
     /// is kept, for the caller to drop off the lock (ADR-101).
     #[must_use]
@@ -1835,8 +2081,8 @@ mod tests {
         assert_eq!(names(set.window(10)), vec![p(2), p(1)]);
     }
 
-    /// Many puts ahead of prefixes then sent leave the lane within a constant
-    /// factor of what is pending.
+    /// Many puts ahead of prefixes then sent leave one record in the lists
+    /// for each prefix offered, none stale.
     #[test]
     fn the_ahead_lane_stays_bounded_by_what_is_pending() {
         let mut set = DirtySet::default();
@@ -1847,8 +2093,203 @@ mod tests {
             set.put_ahead(&n);
             set.remove(&n);
         }
-        assert!(set.ahead.len() <= 2 * set.len() + 64, "{}", set.ahead.len());
+        assert!(set.ahead.is_empty(), "{}", set.ahead.len());
+        assert_eq!(set.order_len(), set.offered());
         assert_eq!(names(set.window(10)), vec![p(0)]);
+    }
+
+    /// #700: a prefix is offered at most once in a pass over the set, also
+    /// after it waited (ADR-101) and was offered again. In the lane before
+    /// #286, `set_aside` left the prefix's item there, stale, and
+    /// `offer_again` added a second one with the same `seq`, which made the
+    /// first live again: the window held the prefix twice, and the pump packed
+    /// it twice into one UPDATE. The lane now takes the item out in
+    /// `set_aside`. Both ways in: put ahead (ADR-082) and then waited, and
+    /// offered again twice. The set is the same for both families; both are
+    /// checked.
+    #[test]
+    fn a_prefix_that_waited_is_offered_once() {
+        offered_once(p);
+        offered_once(|i| {
+            Nlri::new(
+                std::net::Ipv6Addr::new(0x2001, 0xdb8, u16::from(i), 0, 0, 0, 0, 0),
+                48,
+            )
+            .unwrap()
+        });
+    }
+
+    fn offered_once<A: IpAddress>(p: impl Fn(u8) -> Nlri<A>) {
+        // Put ahead by a single change, then a withdrawal that waits, then
+        // not owed any more.
+        let mut set = DirtySet::default();
+        for i in 1..=3 {
+            set.mark(p(i), true);
+        }
+        set.put_ahead(&p(2));
+        set.set_aside(&p(2));
+        // No window between (each trims the lane's stale front items, which
+        // would hide the defect).
+        assert_eq!(set.offered(), 2);
+        set.offer_again(&p(2));
+        assert_eq!(names(set.window(10)), vec![p(2), p(1), p(3)]);
+        assert_eq!(set.offered(), 3);
+        // Waited, offered again, waited and offered again.
+        let mut set = DirtySet::default();
+        for i in 1..=3 {
+            set.mark(p(i), true);
+        }
+        for _ in 0..3 {
+            set.set_aside(&p(3));
+            set.offer_again(&p(3));
+        }
+        assert_eq!(names(set.window(10)), vec![p(3), p(1), p(2)]);
+        assert_eq!(set.offered(), 3);
+        // The lane holds one item for it, and none once it is sent.
+        assert_eq!(set.ahead.len(), 1, "{:?}", set.ahead);
+        set.remove(&p(3));
+        assert_eq!(names(set.window(10)), vec![p(1), p(2)]);
+    }
+
+    /// One operation on a [`DirtySet`], on prefix `.0` where there is one.
+    #[derive(Clone, Debug)]
+    enum SetOp {
+        Mark(u8),
+        PutAhead(u8),
+        SetAside(u8),
+        OfferAgain(u8),
+        Remove(u8),
+        /// Reads a window, and checks it. Only here and at the end: each read
+        /// trims the lane's stale front items, which may hide a defect.
+        Window,
+    }
+
+    fn set_op() -> impl proptest::strategy::Strategy<Value = SetOp> {
+        use proptest::prelude::*;
+        prop_oneof![
+            3 => (0..3u8).prop_map(SetOp::Mark),
+            2 => (0..3u8).prop_map(SetOp::PutAhead),
+            2 => (0..3u8).prop_map(SetOp::SetAside),
+            2 => (0..3u8).prop_map(SetOp::OfferAgain),
+            2 => (0..3u8).prop_map(SetOp::Remove),
+            2 => Just(SetOp::Window),
+        ]
+    }
+
+    /// The contract of a pass over the set (#700), against a plain model of
+    /// which prefixes are pending and which wait: after any sequence of
+    /// operations, a window offers each pending prefix that does not wait
+    /// exactly once, those put ahead (or offered again) before the rest, and
+    /// nothing else. `Err` names the first operation after which it did not.
+    fn offers_each_once(ops: &[SetOp]) -> Result<(), String> {
+        // Per prefix: (ahead, aside), the flags' meaning as documented on
+        // `Entry`; it waits if aside and not ahead.
+        let mut model: std::collections::BTreeMap<u8, (bool, bool)> = Default::default();
+        let mut set = DirtySet::default();
+        let check = |set: &mut DirtySet<Ipv4Addr>,
+                     model: &std::collections::BTreeMap<u8, (bool, bool)>,
+                     after: &str| {
+            let offered = names(set.window_before(usize::MAX, None));
+            let unique: BTreeSet<_> = offered.iter().copied().collect();
+            let expected: BTreeSet<_> = model
+                .iter()
+                .filter(|(_, (ahead, aside))| *ahead || !*aside)
+                .map(|(&i, _)| p(i))
+                .collect();
+            let ahead_first = offered
+                .iter()
+                .map(|n| model[&(n.prefix().ip().octets()[1])].0)
+                .collect::<Vec<_>>()
+                .windows(2)
+                .all(|w| w[0] || !w[1]);
+            if offered.len() == unique.len()
+                && unique == expected
+                && ahead_first
+                && set.offered() == expected.len()
+            {
+                Ok(())
+            } else {
+                Err(format!(
+                    "after {after}: offered {offered:?}, expected each of {expected:?} once"
+                ))
+            }
+        };
+        for (k, op) in ops.iter().enumerate() {
+            match *op {
+                SetOp::Mark(i) => {
+                    set.mark(p(i), true);
+                    model.entry(i).or_insert((false, false));
+                }
+                SetOp::PutAhead(i) => {
+                    set.put_ahead(&p(i));
+                    if let Some(e) = model.get_mut(&i).filter(|e| !e.0 && !e.1) {
+                        e.0 = true;
+                    }
+                }
+                SetOp::SetAside(i) => {
+                    set.set_aside(&p(i));
+                    if let Some(e) = model.get_mut(&i) {
+                        *e = (false, true);
+                    }
+                }
+                SetOp::OfferAgain(i) => {
+                    set.offer_again(&p(i));
+                    if let Some(e) = model.get_mut(&i).filter(|e| e.1 && !e.0) {
+                        e.0 = true;
+                    }
+                }
+                SetOp::Remove(i) => {
+                    set.remove(&p(i));
+                    model.remove(&i);
+                }
+                SetOp::Window => check(&mut set, &model, &format!("{k} ({op:?})"))?,
+            }
+        }
+        check(&mut set, &model, "the end")
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(512))]
+
+        #[test]
+        fn a_window_offers_each_prefix_that_does_not_wait_once(
+            ops in proptest::collection::vec(set_op(), 1..40)
+        ) {
+            if let Err(e) = offers_each_once(&ops) {
+                proptest::prop_assert!(false, "{}", e);
+            }
+        }
+    }
+
+    /// Negative control: with a second lane item for a prefix that goes
+    /// ahead again, as before #700, the property fails, at a fixed seed, in
+    /// the cases the property test runs.
+    #[test]
+    fn the_offered_once_property_fails_with_two_lane_items() {
+        let _on = super::super::mutants::activate(super::super::mutants::Mutant::LaneItemTwice);
+        let mut runner = proptest::test_runner::TestRunner::new_with_rng(
+            proptest::prelude::ProptestConfig {
+                cases: 512,
+                failure_persistence: None,
+                ..proptest::prelude::ProptestConfig::default()
+            },
+            proptest::test_runner::TestRng::deterministic_rng(
+                proptest::test_runner::RngAlgorithm::ChaCha,
+            ),
+        );
+        let found = runner.run(&proptest::collection::vec(set_op(), 1..40), |ops| {
+            offers_each_once(&ops).map_err(proptest::test_runner::TestCaseError::fail)
+        });
+        assert!(found.is_err(), "the property passed with two lane items");
+    }
+
+    /// Negative control: with a second lane item for a prefix that goes
+    /// ahead again, as before #700, the check fails.
+    #[test]
+    fn the_offered_once_check_fails_with_two_lane_items() {
+        let _on = super::super::mutants::activate(super::super::mutants::Mutant::LaneItemTwice);
+        let failed = std::panic::catch_unwind(a_prefix_that_waited_is_offered_once).is_err();
+        assert!(failed, "the check passed with two lane items");
     }
 
     #[test]
@@ -1889,6 +2330,175 @@ mod tests {
         }
         assert!(set.is_empty());
         assert!(set.window(10).is_empty());
+    }
+
+    /// How many records of a pending set's lists one call may look at, entries
+    /// table room freed in place counted too, whatever the number pending:
+    /// one record to add, move or remove, and one binary search of the batch
+    /// times when the age is read, each counted once.
+    const MOST_PER_CALL: usize = 4;
+
+    /// Enough pending prefixes that a pass over them, or freeing their room,
+    /// stands out from any constant: some ten times `HOLD_PREFIXES`.
+    const MANY: u32 = 50_000;
+
+    fn host(i: u32) -> Nlri<Ipv4Addr> {
+        Nlri::new(Ipv4Addr::from(0x0a00_0000 + i), 32).unwrap()
+    }
+
+    /// Review of #286 (the pauses after #674): once stale records outnumbered
+    /// live ones two to one, the next mark or removal rebuilt the order, or
+    /// the lane of those put ahead, from all of its records; and when the set
+    /// emptied, its entries table, sized to the most that was ever pending,
+    /// was freed there. Both under the state lock, outside `HoldBudget`, in
+    /// one call whose cost grew with the backlog. Each call now looks at its
+    /// own record, and the age at one search.
+    ///
+    /// The set drains in the order that left the most stale records before:
+    /// the newest first, the oldest kept until last but one, with some put
+    /// ahead and some set aside, each in a batch of its own. After every
+    /// removal the age read is the time of the oldest pending prefix's batch,
+    /// derived here from the marks, not from the set.
+    #[test]
+    fn a_pending_set_drains_at_the_same_cost_however_many_are_pending() {
+        let mut set = DirtySet::default();
+        let t0 = Instant::now();
+        let at = |i: u32| t0 + Duration::from_micros(u64::from(i));
+        for i in 0..MANY {
+            set.begin_batch(at(i));
+            set.mark(host(i), false);
+            match i % 10 {
+                3 => set.put_ahead(&host(i)),
+                7 => set.set_aside(&host(i)),
+                9 if i % 20 == 9 => {
+                    set.set_aside(&host(i));
+                    set.offer_again(&host(i));
+                }
+                _ => {}
+            }
+        }
+        let last = MANY - 1;
+        let order = (1..last).rev().chain([0, last]);
+        pending_trace::take();
+        let mut most = 0;
+        for (left, i) in order.enumerate() {
+            set.remove(&host(i));
+            let oldest = match MANY - 1 - u32::try_from(left).unwrap() {
+                0 => None,
+                1 => Some(at(last)),
+                _ => Some(t0),
+            };
+            assert_eq!(set.oldest_marked_at(), oldest, "after {i} went");
+            most = most.max(pending_trace::take());
+        }
+        assert!(set.is_empty());
+        assert!(
+            most <= MOST_PER_CALL,
+            "one call did {most} units of work with up to {MANY} pending"
+        );
+    }
+
+    /// `SeqOrder` against a plain ordered map, the oracle: inserts in rising
+    /// `seq` with gaps, removals from the front, the back and the middle,
+    /// emptied blocks, horizons inside a block and between blocks. After
+    /// every step the records, the first and the length agree, and every
+    /// record left is in a block that has one.
+    #[test]
+    fn the_mark_order_agrees_with_an_ordered_map() {
+        let mut order = SeqOrder::<Ipv4Addr>::default();
+        let mut oracle = BTreeMap::new();
+        let mut state = 0x2545_f491_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut seq = 0;
+        for step in 0..20_000_u32 {
+            let roll = next() % 10;
+            if roll < 5 || oracle.is_empty() {
+                seq += 1 + next() % 3;
+                order.insert(seq, host(step));
+                oracle.insert(seq, host(step));
+            } else {
+                let keys: Vec<u64> = oracle.keys().copied().collect();
+                let at = match roll {
+                    5 | 6 => 0,
+                    7 => keys.len() - 1,
+                    _ => usize::try_from(next()).unwrap() % keys.len(),
+                };
+                order.remove(keys[at]);
+                oracle.remove(&keys[at]);
+            }
+            assert_eq!(order.len(), oracle.len());
+            assert_eq!(order.first(), oracle.keys().next().copied());
+            assert!(
+                order.blocks.values().all(|b| b.live != 0),
+                "an empty block kept"
+            );
+            if step % 97 == 0 {
+                let before = seq.saturating_sub(next() % 40);
+                let got: Vec<_> = order.iter_before(Some(before)).collect();
+                let want: Vec<_> = oracle.range(..before).map(|(&s, &n)| (s, n)).collect();
+                assert_eq!(got, want, "step {step}");
+                let all: Vec<_> = order.iter_before(None).collect();
+                assert_eq!(
+                    all,
+                    oracle.iter().map(|(&s, &n)| (s, n)).collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+
+    /// Review of #286: the entries table of a large set that empties is kept
+    /// for the pump to free off the state lock (`PeerQueue::take_pending_spare`),
+    /// once, not freed in place; a table of one segment is kept for reuse.
+    #[test]
+    fn an_emptied_set_keeps_its_storage_for_the_pump() {
+        let mut set = DirtySet::<Ipv4Addr>::default();
+        for i in 0..MANY {
+            set.mark(host(i), false);
+        }
+        for i in 0..MANY {
+            set.remove(&host(i));
+        }
+        assert!(set.is_empty());
+        let spare = set.take_spare();
+        let least = (MANY as usize).div_ceil(ironbgp_rib::growing::SEGMENT_ENTRIES);
+        assert!(
+            spare.segments() >= least,
+            "the storage of {MANY} entries, at least {least} segments, was freed in place"
+        );
+        assert!(set.take_spare().is_empty(), "kept once");
+        set.mark(host(1), false);
+        set.remove(&host(1));
+        assert!(set.take_spare().is_empty(), "one segment is kept for reuse");
+    }
+
+    /// Negative controls: with the order rebuilt as the set drains, or the
+    /// storage of an emptied set freed in place, the checks above fail.
+    #[test]
+    fn the_pending_cost_checks_fail_with_a_rebuild_or_a_free_in_place() {
+        use super::super::mutants::{self, Mutant};
+        for (mutant, check) in [
+            (
+                Mutant::PendingRebuiltOnDrain,
+                a_pending_set_drains_at_the_same_cost_however_many_are_pending as fn(),
+            ),
+            (
+                Mutant::PendingDroppedInPlace,
+                a_pending_set_drains_at_the_same_cost_however_many_are_pending,
+            ),
+            (
+                Mutant::PendingDroppedInPlace,
+                an_emptied_set_keeps_its_storage_for_the_pump,
+            ),
+        ] {
+            let _on = mutants::activate(mutant);
+            let failed = std::panic::catch_unwind(check).is_err();
+            assert!(failed, "the check passed with {mutant:?}");
+        }
     }
 
     /// RFC 4724 §2: after the initial update, not before, and once.
@@ -2266,11 +2876,11 @@ mod tests {
         }
         assert!(set.is_empty());
         assert!(
-            set.entries.capacity() <= 1024 && set.order.capacity() <= 1024,
-            "kept {} entries' and {} order items' room",
+            set.entries.capacity() <= 1024,
+            "kept {} entries' room",
             set.entries.capacity(),
-            set.order.capacity()
         );
+        assert!(set.take_spare().segments() > 1, "handed to the pump");
         // And it still works, in order, after.
         set.mark(burst[1], false);
         set.mark(burst[0], false);

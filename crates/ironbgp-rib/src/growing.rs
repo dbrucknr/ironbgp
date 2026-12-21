@@ -467,6 +467,15 @@ impl<K: Hash + Eq, V> GrowingMap<K, V> {
         self.table.capacity()
     }
 
+    /// The number of segments: the size of the map's storage, whatever it
+    /// holds. Removals keep them all, so a map emptied by removals is as large
+    /// as it ever was, while [`capacity`](Self::capacity) counts only the room
+    /// their deleted slots left.
+    #[must_use]
+    pub fn segments(&self) -> usize {
+        self.table.segments()
+    }
+
     /// The value of `key`.
     pub fn get(&self, key: &K) -> Option<&V> {
         self.table
