@@ -436,6 +436,13 @@ impl Shared {
             }
         }
         self.checkpoint(&mut checks, FINAL, true).await?;
+        // The held address is unblocked at rest, and judged so, before the
+        // table goes. Sent after the withdrawal of the whole table, which is
+        // no phase of its own, it waited behind it at the router and was
+        // judged at rest all the same: 8.6 s at a million routes (2026-12-21).
+        self.request(&mut client, one(Set::Held, false)).await?;
+        self.drained().await?;
+        self.pause(p.settle).await?;
         for (set, count) in [(Set::Bulk, p.routes), (Set::Pool, p.pool)] {
             let gone = Change {
                 announce: false,
@@ -444,7 +451,6 @@ impl Shared {
             };
             self.batches(&mut client, gone).await?;
         }
-        self.request(&mut client, one(Set::Held, false)).await?;
         self.drained().await?;
         self.checkpoint(&mut checks, EMPTY, false).await
     }
