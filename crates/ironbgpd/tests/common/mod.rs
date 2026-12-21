@@ -840,16 +840,27 @@ impl Drop for Daemon {
 static FAKE_PEERS: std::sync::Mutex<Vec<std::sync::Weak<TcpListener>>> =
     std::sync::Mutex::new(Vec::new());
 
-pub struct FakePeer(pub std::sync::Arc<TcpListener>);
+/// A BGP peer that the daemon dials. Its listener is private so that every
+/// peer is made by [`FakePeer::new`], which registers it in [`FAKE_PEERS`]: one
+/// that is not registered can be handed the connection of a start that was
+/// given up on, whose daemon has gone.
+pub struct FakePeer(std::sync::Arc<TcpListener>);
 
 impl FakePeer {
-    fn new(listener: TcpListener) -> Self {
+    /// A peer that accepts on `listener`, for a test that needs its own address
+    /// or socket options.
+    pub fn new(listener: TcpListener) -> Self {
         let listener = std::sync::Arc::new(listener);
         FAKE_PEERS
             .lock()
             .unwrap()
             .push(std::sync::Arc::downgrade(&listener));
         Self(listener)
+    }
+
+    /// Where the daemon dials this peer.
+    pub fn listener(&self) -> &TcpListener {
+        &self.0
     }
 
     pub async fn bind() -> Self {
