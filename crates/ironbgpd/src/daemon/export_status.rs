@@ -125,8 +125,19 @@ pub(crate) fn next_hop_text(next_hop: NextHop) -> String {
 }
 
 fn opt_next_hop_text(next_hop: Option<NextHop>) -> String {
-    next_hop.map(next_hop_text).unwrap_or_default()
+    match next_hop {
+        // `UNKNOWN_OWN_V4`: our session address, not known before the session.
+        Some(NextHop::V4(address)) if address == UNKNOWN_OWN_V4 => String::new(),
+        next_hop => next_hop.map(next_hop_text).unwrap_or_default(),
+    }
 }
+
+/// Stands in for this daemon's IPv4 next hop toward an IPv4 peer that has no
+/// session: the session will run over IPv4 and be sent its own local address
+/// (ADR-076), which is not known until then. Never a real next hop, since
+/// 0.0.0.0 is not "a valid IP host address" (RFC 4271 §6.3) and nothing
+/// sends it; shown as "".
+const UNKNOWN_OWN_V4: Ipv4Addr = Ipv4Addr::UNSPECIFIED;
 
 /// The send path's export verdict for one family (`outbound::export_verdict_v4`/`_v6`).
 type VerdictFn<'a, A> = dyn Fn(Nlri<A>, &AdjRibOut<A>, bool) -> Verdict<A> + 'a;
@@ -233,8 +244,12 @@ impl DaemonState {
             .or_else(|| self.peer_config_types.get(&peer))
             .copied()
             .unwrap_or(PeerType::External);
-        // As `propagate_to_all_peers` and the walk take it.
-        let local_next_hop = rib.own_next_hop_v4(&peer);
+        // As `propagate_to_all_peers` and the walk take it. A peer with no
+        // session at an IPv4 address will have one over IPv4, and so an
+        // address of ours: it is judged as such, with the address unknown.
+        let local_next_hop = rib
+            .own_next_hop_v4(&peer)
+            .or_else(|| (session.is_none() && peer.is_ipv4()).then_some(UNKNOWN_OWN_V4));
         let local_ipv6 = rib.own_next_hop_v6(&peer);
         let treatment_v4 = rib.next_hop_treatment_v4(&peer);
         let treatment_v6 = rib.next_hop_treatment_v6(&peer);
@@ -562,6 +577,7 @@ fn suppression_to_proto(why: WithheldBy) -> proto::ExportSuppression {
         WithheldBy::Export(NotSent::PeersOwnAddress) => S::PeersOwnAddress,
         WithheldBy::Export(NotSent::NextHopRequired { .. }) => S::NextHopRequired,
         WithheldBy::Export(NotSent::NoNextHop) => S::NoNextHop,
+        WithheldBy::Export(NotSent::NoLocalIpv4) => S::NoLocalIpv4,
         WithheldBy::OriginatorUnknown => S::OriginatorUnknown,
         WithheldBy::IbgpSplitHorizon => S::IbgpSplitHorizon,
     }

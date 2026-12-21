@@ -431,7 +431,8 @@ pub struct SessionInfo {
     /// Local TCP address for this session (RFC 4271 §5.1.3 `NEXT_HOP` source).
     ///
     /// Set by the transport layer from `TcpStream::local_addr()` at connect
-    /// time. `None` for injected (test) transports that bypass real TCP.
+    /// time. For a transport injected with `spawn_with`, what its
+    /// `BgpTransport::local_addr` reports (by default `None`).
     /// Carries the full address family (v4 or v6, matching the session's own
     /// transport) — the daemon decides how to use it per address family.
     pub local_addr: Option<IpAddr>,

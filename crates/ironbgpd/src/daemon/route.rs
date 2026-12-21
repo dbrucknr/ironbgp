@@ -66,7 +66,7 @@ impl DaemonState {
     ///   which stays registered until its `Terminated`;
     /// - a peer being removed, which has been sent its stop.
     ///
-    /// [`on_established`]: DaemonState::on_established
+    /// [`on_established`]: DaemonState::on_session_established
     /// [`on_terminated`]: DaemonState::on_terminated
     fn update_peer_type(&self, peer_ip: IpAddr) -> Option<PeerType> {
         if self.closing.is_closing(peer_ip) || self.pending_removal.contains(&peer_ip) {

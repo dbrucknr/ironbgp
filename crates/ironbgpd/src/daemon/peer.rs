@@ -352,7 +352,7 @@ impl DaemonState {
     /// subject to export policy.
     #[allow(clippy::similar_names)]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn on_established(
+    pub(crate) fn on_session_established(
         &mut self,
         peer_ip: IpAddr,
         peer_bgp_id: Ipv4Addr,
