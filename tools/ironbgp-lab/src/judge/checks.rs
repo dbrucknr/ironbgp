@@ -213,6 +213,23 @@ pub const VERDICTS: [&str; 8] = [
     "churn",
 ];
 
+/// Seconds of `[a, b]` that lie in at least one of `intervals`, which may
+/// overlap: time in two of them is counted once.
+fn seconds_within(intervals: &[(f64, f64)], a: f64, b: f64) -> f64 {
+    let mut clipped: Vec<(f64, f64)> = intervals
+        .iter()
+        .map(|&(from, to)| (from.max(a), to.min(b)))
+        .filter(|(from, to)| from < to)
+        .collect();
+    clipped.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let (mut total, mut counted_to) = (0.0, a);
+    for (from, to) in clipped {
+        total += (to - from.max(counted_to)).max(0.0);
+        counted_to = counted_to.max(to);
+    }
+    total
+}
+
 /// Seconds a BGP message may take to cross the lab's link between the
 /// speaker and the capture's tap on the router's side, either way. The
 /// capture dates what the router received, not what the speaker heard or
@@ -579,21 +596,18 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
         ));
     }
     // Seconds of [a, b] the link was cut, up to when it carried traffic
-    // again, and the lab held the controller's replay to read the router
-    // (`What::Paused`).
-    let excused = |a: f64, b: f64| -> f64 {
-        let cut: f64 = outages
-            .iter()
-            .map(|&(cut, _, resumed)| (b.min(resumed) - a.max(cut)).max(0.0))
-            .sum();
-        let paused: f64 = inp
-            .expected
-            .pauses
-            .iter()
-            .map(|&(since, until)| (b.min(until) - a.max(since)).max(0.0))
-            .sum();
-        cut + paused
-    };
+    // again. Nothing else excuses the speaker's silence: it owes KEEPALIVEs
+    // whether or not the controller has replayed.
+    let cuts: Vec<(f64, f64)> = outages
+        .iter()
+        .map(|&(cut, _, resumed)| (cut, resumed))
+        .collect();
+    let cut_off = |a: f64, b: f64| seconds_within(&cuts, a, b);
+    // The same, and the time the lab held the controller's replay to read the
+    // router (`What::Paused`). A read made while the link is cut lies inside
+    // the cut, and is counted once.
+    let waits: Vec<(f64, f64)> = cuts.iter().chain(&inp.expected.pauses).copied().collect();
+    let excused = |a: f64, b: f64| seconds_within(&waits, a, b);
 
     // The speaker's own timers, as far as a capture on the router's side of
     // the link can show them (#606). Per session, with its negotiated Hold
@@ -634,7 +648,7 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
             let mut spoke: Vec<f64> = on.iter().filter(|m| m.from_speaker).map(|m| m.t).collect();
             spoke.push(stream_end);
             for p in spoke.windows(2) {
-                let gap = p[1] - p[0] - excused(p[0], p[1]);
+                let gap = p[1] - p[0] - cut_off(p[0], p[1]);
                 longest_keepalive_gap =
                     Some(longest_keepalive_gap.map_or(gap, |g: f64| g.max(gap)));
                 if gap >= h {
@@ -651,7 +665,7 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
                     continue;
                 }
                 let expiry = p[0] + h;
-                if excused(p[0], p[1]) > 0.0 {
+                if cut_off(p[0], p[1]) > 0.0 {
                     unproven.push(format!(
                         "session {s}: the router silent from {:.3} to {:.3} across a link cut",
                         p[0], p[1]
@@ -2957,6 +2971,44 @@ mod tests {
         assert_eq!(failed(&r), Vec::<&str>::new(), "{r:#?}");
         let r = case(false);
         assert_eq!(failed(&r), vec!["judge.latency.wire.ipv4"], "{r:#?}");
+    }
+
+    /// The router is read while the link is cut (`partition-long`), so that
+    /// pause lies inside the cut and excuses nothing more: a withdrawal the
+    /// speaker held for 6 s after the link carried traffic again is late for
+    /// a 5 s limit, pause or no pause.
+    #[test]
+    fn a_pause_inside_a_link_cut_is_not_excused_twice() {
+        let mut c = partitioned(true, 64.0);
+        keepalive(&mut c, 58.0);
+        c.ask(48.0, What::Paused { since: 40.0 });
+        let r = c.run(1);
+        assert_eq!(failed(&r), vec!["judge.latency.wire.ipv4"], "{r:#?}");
+    }
+
+    /// A controller that waits to replay is no reason for the speaker to stop
+    /// sending KEEPALIVEs: #606's silent speaker still fails `judge.timers`
+    /// when the lab held the replay for most of its silence.
+    #[test]
+    fn a_held_replay_does_not_excuse_missing_keepalives() {
+        let mut c = counterexample(true, false);
+        c.ask(29.0, What::Paused { since: 5.0 });
+        let r = c.run(2);
+        assert!(failed(&r).contains(&"judge.timers"), "{r:#?}");
+    }
+
+    #[test]
+    fn overlapping_waits_are_counted_once() {
+        let within = |i: &[(f64, f64)], a, b| seconds_within(i, a, b);
+        // Nested, partly overlapping, apart, touching, out of order.
+        assert_eq!(within(&[(2.0, 8.0), (3.0, 5.0)], 0.0, 10.0), 6.0);
+        assert_eq!(within(&[(2.0, 5.0), (4.0, 8.0)], 0.0, 10.0), 6.0);
+        assert_eq!(within(&[(6.0, 8.0), (1.0, 2.0)], 0.0, 10.0), 3.0);
+        assert_eq!(within(&[(1.0, 2.0), (2.0, 3.0)], 0.0, 10.0), 2.0);
+        // Only what lies in the window counts; an open cut never ends.
+        assert_eq!(within(&[(2.0, f64::INFINITY)], 4.0, 10.0), 6.0);
+        assert_eq!(within(&[(2.0, 3.0)], 4.0, 10.0), 0.0);
+        assert_eq!(within(&[], 4.0, 10.0), 0.0);
     }
 
     /// While the link is cut nothing crosses it: the time from the cut to
