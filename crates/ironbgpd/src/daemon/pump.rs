@@ -482,6 +482,9 @@ impl DaemonState {
             if let Some(spare) = queue.take_waiting_spare() {
                 super::peering::retire_off_lock(spare);
             }
+            if let Some(spare) = queue.take_pending_spare() {
+                super::peering::retire_off_lock(spare);
+            }
             publish(peer_ip, queue, tables, Instant::now());
         }
         #[cfg(test)]

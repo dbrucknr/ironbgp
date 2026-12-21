@@ -1409,3 +1409,44 @@ fn the_hold_time_check_fails_when_decisions_are_untimed() {
         "only {sent} sent with the decisions untimed"
     );
 }
+
+/// Regression (#700): the outbound model's shrunk case, as fixed steps (no
+/// seed, nothing drawn). 10.3/16 is put ahead by a single change; after the
+/// second policy flip its withdrawal waits (ADR-101), and the next
+/// announcement offers it again. The lane then held two live items for it,
+/// and the next window of later changes packed it twice into one UPDATE
+/// (the test-build check in `GroupingV4::push`).
+#[test]
+fn issue_700_a_prefix_is_not_pushed_twice_in_one_batch() {
+    use Step::{Announce, FlipExport, Room, SingleAnnounce, SingleWithdraw};
+    let initial: Table = [(prefix(2), 3), (prefix(3), 1), (prefix(6), 2)].into();
+    let steps = [
+        SingleWithdraw(6),
+        SingleAnnounce(2, 1),
+        SingleAnnounce(5, 1),
+        SingleAnnounce(1, 1),
+        SingleAnnounce(0, 2),
+        FlipExport,
+        Announce(2, 1),
+        Room(1),
+        Announce(5, 1),
+        SingleAnnounce(3, 1),
+        FlipExport,
+        Room(1),
+        Announce(3, 2),
+        SingleAnnounce(0, 1),
+        Announce(0, 1),
+    ];
+    converges(&initial, 4096, &steps).unwrap();
+}
+
+/// Negative control for [`issue_700_a_prefix_is_not_pushed_twice_in_one_batch`]:
+/// with the lane keeping a second item for a prefix that goes ahead again, as
+/// before the fix, the same steps fail.
+#[test]
+fn the_issue_700_check_fails_with_two_lane_items() {
+    let _on = mutants::activate(Mutant::LaneItemTwice);
+    let failed =
+        std::panic::catch_unwind(issue_700_a_prefix_is_not_pushed_twice_in_one_batch).is_err();
+    assert!(failed, "the #700 steps passed with two lane items");
+}

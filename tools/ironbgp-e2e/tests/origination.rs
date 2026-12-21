@@ -10,14 +10,14 @@
 //!   - list_originated_routes reflects the current originated set
 //!   - Re-originating the same prefix (idempotent update) replaces attributes
 
-use std::{net::IpAddr, time::Duration};
+use std::{collections::BTreeSet, net::IpAddr, time::Duration};
 
 use ironbgp_client::{
     DaemonClient,
     types::{LargeCommunity, Origin, OriginateRouteParams},
 };
 use ironbgp_e2e::{
-    GobgpPath, Harness, wait_for_gobgp_rib_entry, wait_for_gobgp_rib_withdrawn,
+    GobgpPath, Harness, gobgp_paths, wait_for_gobgp_rib_entry, wait_for_gobgp_rib_withdrawn,
     wait_for_only_gobgp_path, wait_for_route, wait_for_route_withdrawn,
 };
 
@@ -437,52 +437,93 @@ async fn withdraw_nonexistent_is_noop() {
     assert!(originated.is_empty());
 }
 
-/// Batch withdrawal removes all specified prefixes and leaves others intact.
-/// RFC 4271 §9.2 — "Any routes in the Loc-RIB marked as unfeasible SHALL be removed."
+/// Unblocking a batch takes exactly the named prefixes away, here and at the
+/// peer, in both families. At the peer the block would otherwise go on.
+///
+/// RFC 4271 §9.2: "all newly unfeasible routes for which there is no
+/// replacement route SHALL be advertised to its peers by means of an UPDATE
+/// message"; §4.3 and RFC 4760 §4: the withdrawal names the prefix. The routes
+/// still originated stay feasible, so nothing withdraws them.
 #[tokio::test]
 async fn batch_withdraw_removes_specified_prefixes() {
-    let mut h = Harness::new().await;
+    const UNBLOCKED: [&str; 4] = [
+        "192.0.2.10/32",
+        "192.0.2.11/32",
+        "2001:db8:1::10/128",
+        "2001:db8:1::11/128",
+    ];
+    const KEPT: [&str; 2] = ["192.0.2.12/32", "2001:db8:1::12/128"];
+    const AFTER: [&str; 2] = ["192.0.2.13/32", "2001:db8:1::13/128"];
+    let mut h = Harness::new_v6().await;
+    let [_, v6] = originated_families(&h);
+    let params = |prefix: &&str| {
+        let next_hop = if prefix.contains(':') {
+            v6.requested_next_hop
+        } else {
+            "10.0.0.1"
+        };
+        OriginateRouteParams {
+            next_hop: next_hop.parse().unwrap(),
+            ..basic_params(prefix)
+        }
+    };
 
-    let all = ["10.70.0.0/24", "10.70.1.0/24", "10.70.2.0/24"];
     h.client
-        .originate_routes(all.iter().map(|p| basic_params(p)).collect())
+        .originate_routes(UNBLOCKED.iter().chain(&KEPT).map(params).collect())
         .await
         .expect("originate_routes failed");
-
-    for prefix in all {
-        wait_for_route(&mut h.client, prefix, Duration::from_secs(5))
-            .await
-            .unwrap_or_else(|e| panic!("{e}"));
+    for prefix in UNBLOCKED.iter().chain(&KEPT) {
+        wait_for_gobgp_paths(&h.gobgpd_id, prefix, 1).await;
     }
 
-    // Withdraw the first two; keep the third.
     h.client
-        .withdraw_originated_routes(vec!["10.70.0.0/24".to_owned(), "10.70.1.0/24".to_owned()])
+        .withdraw_originated_routes(UNBLOCKED.map(str::to_owned).to_vec())
         .await
         .expect("withdraw_originated_routes failed");
+    for prefix in UNBLOCKED {
+        wait_for_gobgp_paths(&h.gobgpd_id, prefix, 0).await;
+        let held = h.client.get_best_route(prefix).await;
+        assert!(held.expect("get_best_route").is_none(), "{prefix}");
+    }
 
-    wait_for_route_withdrawn(&mut h.client, "10.70.0.0/24", Duration::from_secs(5))
+    // Routes sent later have arrived, so a withdrawal of the kept ones is not
+    // merely late.
+    h.client
+        .originate_routes(AFTER.iter().map(params).collect())
         .await
-        .expect("10.70.0.0/24 was not withdrawn");
-    wait_for_route_withdrawn(&mut h.client, "10.70.1.0/24", Duration::from_secs(5))
-        .await
-        .expect("10.70.1.0/24 was not withdrawn");
+        .expect("originate_routes failed");
+    for prefix in AFTER {
+        wait_for_gobgp_paths(&h.gobgpd_id, prefix, 1).await;
+    }
+    for prefix in KEPT {
+        assert_eq!(gobgp_paths(&h.gobgpd_id, prefix).len(), 1, "{prefix}");
+        let held = h.client.get_best_route(prefix).await;
+        assert!(held.expect("get_best_route").is_some(), "{prefix}");
+    }
+    let listed = h.client.list_originated_routes().await;
+    let listed: BTreeSet<String> = listed
+        .expect("list_originated_routes failed")
+        .into_iter()
+        .map(|route| route.prefix.to_string())
+        .collect();
+    let want = KEPT.iter().chain(&AFTER).map(|p| (*p).to_owned());
+    assert_eq!(listed, want.collect());
+}
 
-    // Third prefix must remain.
-    let route = h
-        .client
-        .get_best_route("10.70.2.0/24")
-        .await
-        .expect("get_best_route failed");
-    assert!(route.is_some(), "10.70.2.0/24 should still be present");
-
-    let listed = h
-        .client
-        .list_originated_routes()
-        .await
-        .expect("list_originated_routes failed");
-    assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].prefix, "10.70.2.0/24");
+/// Waits until GoBGP holds `count` paths for `prefix`.
+async fn wait_for_gobgp_paths(container: &str, prefix: &str, count: usize) {
+    let deadline = tokio::time::Instant::now() + AT_PEER;
+    loop {
+        let held = gobgp_paths(container, prefix);
+        if held.len() == count {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{prefix}: expected {count} path(s) at GoBGP within {AT_PEER:?}, it has {held:#?}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
 }
 
 /// The peer gets a block as it was asked for: a host route with the BLACKHOLE
