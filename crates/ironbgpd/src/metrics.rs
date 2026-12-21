@@ -34,6 +34,9 @@
 //     ironbgpd_bgp_ipv6_next_hop_missing{peer}                    — 1 while the session is established with IPv6 unicast and
 //                                                                      this daemon has no IPv6 next hop to give the peer
 //                                                                      (ADR-076): IPv6 routes that need one are not sent to it
+//     ironbgpd_bgp_ipv4_next_hop_missing{peer}                    — 1 while the session is established with IPv4 unicast over a
+//                                                                      session with no IPv4 local address (ADR-076, #686): IPv4
+//                                                                      routes that need this daemon's address are not sent to it
 //     ironbgpd_rpki_answer_records                               — the most records one answer from the RTR cache has
 //                                                                      staged since the daemon started (ADR-077): completed
 //                                                                      answers, and an unfinished one when it crossed three
@@ -647,6 +650,13 @@ pub fn set_ipv6_next_hop_missing(peer: IpAddr, missing: bool) {
         .set(if missing { 1.0_f64 } else { 0.0 });
 }
 
+/// Whether `peer`'s established session negotiated IPv4 unicast without an
+/// IPv4 next hop of ours to send it: no IPv4 local address (ADR-076, #686).
+pub fn set_ipv4_next_hop_missing(peer: IpAddr, missing: bool) {
+    metrics::gauge!("ironbgpd_bgp_ipv4_next_hop_missing", "peer" => peer.to_string())
+        .set(if missing { 1.0_f64 } else { 0.0 });
+}
+
 /// The `reason` label of `ironbgpd_bgp_sessions_terminated_total`, which
 /// logs that report a session's end also use.
 #[must_use]
@@ -675,6 +685,7 @@ pub fn on_session_terminated(peer: IpAddr, reason: &TerminationReason) {
     metrics::gauge!("ironbgpd_bgp_adj_rib_in_prefixes", "peer" => p.clone()).set(0.0_f64);
     metrics::gauge!("ironbgpd_bgp_adj_rib_out_prefixes", "peer" => p).set(0.0_f64);
     set_ipv6_next_hop_missing(peer, false);
+    set_ipv4_next_hop_missing(peer, false);
 }
 
 pub fn on_route_update(peer: IpAddr) {

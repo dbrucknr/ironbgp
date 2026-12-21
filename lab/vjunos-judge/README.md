@@ -161,7 +161,7 @@ drops every block and waits for the new table.
 
 **Compared with the other two routers this repository judges:**
 
-| | Junos 26.2R1 | FRR 10.7.1 ([frr-judge](../frr-judge/README.md)) | XRd 25.2.21 ([xrd-judge](../xrd-judge/README.md), [xrd-restart](../xrd-restart/README.md)) |
+| | Junos 26.2R1 | FRR 10.7.1 ([frr-judge](../frr-judge/README.md)) | XRd 25.2.21 ([xrd-judge](../xrd-judge/README.md)) |
 |---|---|---|---|
 | Helper | by default | configured in the lab (`bgp graceful-restart`) | configured in the lab |
 | "N" bit (RFC 8538) | yes | yes | no |

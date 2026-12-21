@@ -21,7 +21,15 @@
 // with an IPv6 next hop to a BGP peer if the BGP speaker has first ascertained
 // via the BGP Capability Advertisement that the BGP peer supports the Extended
 // Next Hop Encoding capability". ironbgpd does not negotiate it, so an IPv4
-// route over an IPv6 session needs an IPv4 address of ours: the BGP Identifier.
+// route over an IPv6 session needs an IPv4 address of ours, and the session
+// has none.
+//
+// RFC 4271 §6.3: "Syntactic correctness means that the NEXT_HOP attribute
+// represents a valid IP host address", and RFC 7606 §3(e) makes the receiver
+// treat-as-withdraw an UPDATE that breaks it. RFC 6286 §2.1 makes the BGP
+// Identifier "a 4-octet, unsigned, non-zero integer", so it is not one to send
+// in its place (issue #686): such a session is sent no IPv4 route that needs
+// our address, and the gauge `ironbgpd_bgp_ipv4_next_hop_missing` shows it.
 //
 // Every expected address below is derived from those clauses and the test's
 // own topology, not from the implementation: each session's local address is
@@ -209,14 +217,16 @@ fn expected(local_ipv6: Option<Ipv6Addr>) -> [(Vec<Ipv4Addr>, Vec<NextHop>); 4] 
     let configured: Vec<NextHop> = local_ipv6.map(NextHop::V6).into_iter().collect();
     [
         // IPv6 sessions: the session's address for IPv6, whatever
-        // `local_ipv6` is; the BGP Identifier for IPv4 (no RFC 8950).
-        (vec![BGP_ID], v6(peers[V6_A].local)),
-        (vec![BGP_ID], v6(peers[V6_B].local)),
+        // `local_ipv6` is; no IPv4 route (no RFC 8950, and the BGP
+        // Identifier is not a next hop, #686).
+        (vec![], v6(peers[V6_A].local)),
+        (vec![], v6(peers[V6_B].local)),
         // IPv4 session: its address for IPv4; for IPv6, `local_ipv6`, or
         // nothing at all when there is none.
         (v4(peers[V4].local), configured.clone()),
-        // Link-local session: may not stand alone (RFC 2545 §3).
-        (vec![BGP_ID], configured),
+        // Link-local session: may not stand alone (RFC 2545 §3); no IPv4
+        // address of ours either.
+        (vec![], configured),
     ]
 }
 
@@ -303,6 +313,10 @@ async fn an_originated_route_is_sent_with_each_sessions_own_address() {
 }
 
 fn gauge(metrics: &Snapshotter, peer: IpAddr) -> Option<f64> {
+    gauge_named(metrics, "ironbgpd_bgp_ipv6_next_hop_missing", peer)
+}
+
+fn gauge_named(metrics: &Snapshotter, name: &str, peer: IpAddr) -> Option<f64> {
     metrics
         .snapshot()
         .into_vec()
@@ -313,11 +327,7 @@ fn gauge(metrics: &Snapshotter, peer: IpAddr) -> Option<f64> {
                 .labels()
                 .any(|l| l.key() == "peer" && l.value() == peer.to_string());
             match value {
-                DebugValue::Gauge(g)
-                    if key.name() == "ironbgpd_bgp_ipv6_next_hop_missing" && is_peer =>
-                {
-                    Some(g.into_inner())
-                }
+                DebugValue::Gauge(g) if key.name() == name && is_peer => Some(g.into_inner()),
                 _ => None,
             }
         })
@@ -377,7 +387,7 @@ fn a_session_with_no_ipv6_next_hop_is_shown() {
 type Case = (
     Option<&'static str>,
     Option<Ipv6Addr>,
-    Ipv4Addr,
+    Option<Ipv4Addr>,
     Option<Ipv6Addr>,
 );
 
@@ -390,25 +400,25 @@ fn our_address_for_each_kind_of_session() {
     let session_v6: Ipv6Addr = "2001:db8:5::1".parse().unwrap();
     let session_v4 = Ipv4Addr::new(192, 0, 2, 1);
     let cases: [Case; 9] = [
-        (None, None, BGP_ID, None),
-        (None, Some(LOCAL_V6), BGP_ID, Some(LOCAL_V6)),
-        (Some("192.0.2.1"), None, session_v4, None),
+        (None, None, None, None),
+        (None, Some(LOCAL_V6), None, Some(LOCAL_V6)),
+        (Some("192.0.2.1"), None, Some(session_v4), None),
         (
             Some("::ffff:192.0.2.1"),
             Some(LOCAL_V6),
-            session_v4,
+            Some(session_v4),
             Some(LOCAL_V6),
         ),
-        (Some("2001:db8:5::1"), None, BGP_ID, Some(session_v6)),
+        (Some("2001:db8:5::1"), None, None, Some(session_v6)),
         (
             Some("2001:db8:5::1"),
             Some(LOCAL_V6),
-            BGP_ID,
+            None,
             Some(session_v6),
         ),
-        (Some("fe80::1"), Some(LOCAL_V6), BGP_ID, Some(LOCAL_V6)),
-        (Some("::"), None, BGP_ID, None),
-        (Some("ff02::1"), Some(LOCAL_V6), BGP_ID, Some(LOCAL_V6)),
+        (Some("fe80::1"), Some(LOCAL_V6), None, Some(LOCAL_V6)),
+        (Some("::"), None, None, None),
+        (Some("ff02::1"), Some(LOCAL_V6), None, Some(LOCAL_V6)),
     ];
     for (session, local_ipv6, want_v4, want_v6) in cases {
         let (mut state, _receivers) = daemon(local_ipv6);
@@ -422,4 +432,97 @@ fn our_address_for_each_kind_of_session() {
             "session {session:?}, local_ipv6 {local_ipv6:?}"
         );
     }
+}
+
+/// Issue #686. IPv4 unicast over an IPv6-only session, with `bgp_id` a
+/// loopback address, which RFC 6286 §2.1 allows ("a 4-octet, unsigned,
+/// non-zero integer"). The session has no IPv4 address of ours, and RFC 8950
+/// is not negotiated, so a route that needs our address as its NEXT_HOP has
+/// none to carry. Sending the BGP Identifier would put 127.0.0.2 on the wire,
+/// which is not "a valid IP host address" (RFC 4271 §6.3; RFC 1122 §3.2.1.3
+/// (g): loopback "MUST NOT appear outside a host"), and the receiver would
+/// treat the whole UPDATE as withdrawn (RFC 7606 §3(e)).
+///
+/// So the eBGP peer is sent no IPv4 route, and the gauge shows it. An iBGP
+/// peer over IPv6 without `next_hop_self` keeps the learned next hop (RFC 4271
+/// §5.1.3 (1): "SHOULD NOT modify the NEXT_HOP"), so it is still sent the
+/// route: only routes that need our address are withheld.
+#[test]
+fn ipv4_over_an_ipv6_session_is_never_sent_the_bgp_identifier() {
+    let recorder: &'static DebuggingRecorder = Box::leak(Box::default());
+    let metrics = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(recorder);
+
+    let ebgp = Peer {
+        address: ip("2001:db8:1::2"),
+        asn: 64497,
+        local: ip("2001:db8:1::1"),
+    };
+    let ibgp = Peer {
+        address: ip("2001:db8:3::2"),
+        asn: LOCAL_AS,
+        local: ip("2001:db8:3::1"),
+    };
+    let loopback_id = Ipv4Addr::new(127, 0, 0, 2);
+    let (mut state, mut receivers) = make_state(
+        LOCAL_AS,
+        &[(ebgp.address, ebgp.asn), (ibgp.address, ibgp.asn)],
+    );
+    Arc::make_mut(&mut state.rib).local_bgp_id = loopback_id;
+    let caps = [Capability::MultiProtocol(AfiSafi::IPV4_UNICAST)];
+    for (peer, peer_type) in [(&ebgp, PeerType::External), (&ibgp, PeerType::Internal)] {
+        state.on_established(
+            peer.address,
+            Ipv4Addr::new(192, 0, 2, 100),
+            peer_type,
+            peer.asn,
+            90,
+            &caps,
+            Some(peer.local),
+        );
+    }
+    drain(&mut state, &mut receivers);
+
+    let source = PeerId::new(ip(SOURCE));
+    state.rib_insert_v4(source, learned_v4());
+    state.propagate_to_all_peers(&[V4_PREFIX.parse().unwrap()]);
+
+    let v4: Nlri<Ipv4Addr> = V4_PREFIX.parse().unwrap();
+    let to_ebgp = sent(&mut state, &mut receivers, ebgp.address);
+    assert_eq!(
+        next_hops(&to_ebgp).0,
+        Vec::<Ipv4Addr>::new(),
+        "the eBGP peer over IPv6 must not be sent the BGP Identifier {loopback_id} as next hop"
+    );
+    assert!(
+        to_ebgp.iter().all(|m| !m.announced.contains(&v4)),
+        "no IPv4 announcement at all: {to_ebgp:?}"
+    );
+    assert_eq!(
+        next_hops(&sent(&mut state, &mut receivers, ibgp.address)).0,
+        vec![Ipv4Addr::new(198, 51, 100, 9)],
+        "an iBGP peer is sent the learned next hop, unchanged"
+    );
+
+    for peer in [&ebgp, &ibgp] {
+        assert_eq!(
+            gauge_named(&metrics, "ironbgpd_bgp_ipv4_next_hop_missing", peer.address),
+            Some(1.0),
+            "{}: IPv4 unicast with no IPv4 address of ours",
+            peer.address
+        );
+    }
+    // An IPv4 session is missing nothing, and an ended session is reset.
+    let peers = peers();
+    let (mut state, mut receivers) = daemon(None);
+    establish_all(&mut state, &mut receivers);
+    let ipv4_missing =
+        |peer: &Peer| gauge_named(&metrics, "ironbgpd_bgp_ipv4_next_hop_missing", peer.address);
+    assert_eq!(ipv4_missing(&peers[V4]), Some(0.0));
+    assert_eq!(ipv4_missing(&peers[V6_A]), Some(1.0));
+    crate::metrics::on_session_terminated(
+        peers[V6_A].address,
+        &ironbgp_session::transport::TerminationReason::Unclean,
+    );
+    assert_eq!(ipv4_missing(&peers[V6_A]), Some(0.0));
 }

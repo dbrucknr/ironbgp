@@ -15,11 +15,11 @@
 ## Goal
 
 Attach [communities](../../glossary.md#community) to a route ironbgpd
-originates, and see three different places a route can be stopped:
+originates, and see where each one acts:
 
 1. the **router's import policy** drops it (ironbgpd sent it);
-2. a **well-known community** makes ironbgpd itself hold it back (it is
-   never sent);
+2. a **well-known community** travels with it, and the **router** obeys it
+   (ironbgpd sent it, and the router keeps it to itself);
 3. **ironbgpd's export policy** for the peer rejects it (it is withdrawn).
 
 Then change the router's policy so it honours the well-known
@@ -31,8 +31,9 @@ without resetting the session.
 A [community](../../glossary.md#community) is a **sticky label** on a route's
 road sign. Labels change nothing by themselves; policy on either side reads
 them and decides. `NO_EXPORT` is a label that says **"don't pass this on"**
-outside your own network, and ironbgpd obeys it before the sign ever
-leaves. `BLACKHOLE` (`65535:666`, RFC 7999) is a label that says "please
+outside your own network. ironbgpd puts it on a sign it makes and sends the
+sign; the router that receives it is the one that must not pass it on. (On a
+sign ironbgpd *received* with that label, ironbgpd is the one that must not.) `BLACKHOLE` (`65535:666`, RFC 7999) is a label that says "please
 drop traffic to this address", which a receiver honours only if it has
 agreed to.
 
@@ -44,7 +45,7 @@ The standard `lab/frr-block` topology, deployed with
 ```text
                        speaker: ironbgpd, AS 64496
                          export policy for 198.51.100.1 (step 5)
-                         NO_EXPORT check before sending   (step 3)
+                         NO_EXPORT sent with the route    (step 3)
                          eth1 198.51.100.2
                             │  eBGP
                          eth1 198.51.100.1
@@ -123,7 +124,7 @@ this router's policy does not read it. That is what RFC 7999 §3.1 asks of a
 network not using it: "The community SHOULD be ignored, if it is received
 by a network that it not using it."
 
-### 3. NO_EXPORT: ironbgpd holds the sign back
+### 3. NO_EXPORT: the router keeps the sign to itself
 
 `NO_EXPORT` is `65535:65281` (`0xFFFFFF01`, RFC 1997). Originate a second
 address with both the router's label and NO_EXPORT:
@@ -131,35 +132,24 @@ address with both the router's label and NO_EXPORT:
 ```sh
 ironbgp route originate 203.0.113.11/32 --next-hop 198.51.100.2 \
   --community 64496:666 --community 65535:65281
+docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.11/32"
 ```
 
-**Predict:** what does the command print under "Originated with next hop"?
-Will FRR see it?
+**Predict:** the router is an [eBGP](../../glossary.md#ebgp-and-ibgp) peer,
+outside ironbgpd's AS. Does ironbgpd send it the route?
 
-**What you should see:**
+**What you should see:** yes. The originate command lists the router under
+"Originated with next hop", and FRR shows the route with `Community:
+64496:666 no-export` and `Not advertised to any peer`. RFC 1997 defines
+NO_EXPORT for "All routes **received** carrying a communities attribute
+containing this value": they "MUST NOT be advertised outside a BGP
+confederation boundary". ironbgpd received nothing here; the router did, so
+the router keeps it inside its own AS. This is how a blackhole stays local:
+RFC 7999 §3.2 has the receiving network add NO_EXPORT or NO_ADVERTISE.
+`NO_ADVERTISE` (`65535:65282`) goes further: the router keeps the route from
+every neighbour, its own iBGP ones included.
 
-```text
-Originated with next hop 198.51.100.2.
-  no established peer has the route yet
-```
-
-and `% Network not in table` on the router. ironbgpd accepted the route
-into its own table but never sent it. RFC 1997 says routes carrying
-NO_EXPORT "MUST NOT be advertised outside a BGP confederation boundary",
-and the router is an [eBGP](../../glossary.md#ebgp-and-ibgp) peer. The
-check is `fn is_export_suppressed` in
-[`crates/ironbgp-rib/src/outbound.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgp-rib/src/outbound.rs),
-applied in `fn finish_export` in
-[`crates/ironbgpd/src/outbound.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/outbound.rs)
-after the export policy, "regardless of what the export policy decided".
-The CLI line comes from `fn originated_lines` in
-[`crates/ironbgp/src/output.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgp/src/output.rs):
-the daemon lists the peers whose [Adj-RIB-Out](../../glossary.md#adj-rib-out)
-holds the prefix (`fn advertised_next_hops_v4` in
-[`crates/ironbgpd/src/daemon/advertised_next_hop.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/daemon/advertised_next_hop.rs)),
-and here there are none.
-
-Ask the daemon why:
+Ask the daemon what it did for that peer:
 
 ```sh
 docker run --rm -i --network clab \
@@ -168,17 +158,17 @@ docker run --rm -i --network clab \
   clab-ironbgp-frr-block-speaker:51200 ironbgp.v1.OriginationService/GetExportStatus
 ```
 
-**What you should see:** `"eligibility": "EXPORT_ELIGIBILITY_SUPPRESSED"`
-and `"suppression": "EXPORT_SUPPRESSION_EXPORT_POLICY"`, which the API
-defines as "The peer's export policy rejects it, a well-known community
-forbids it (RFC 1997), or it may not be sent to this peer at all"
-(`enum ExportSuppression` in
-[`proto/ironbgp/v1/management.proto`](https://github.com/dbrucknr/ironbgp/blob/main/proto/ironbgp/v1/management.proto)).
+**What you should see:** `"eligibility": "EXPORT_ELIGIBILITY_ELIGIBLE"` and
+`"delivery": "EXPORT_DELIVERY_SENT"`. A route ironbgpd *learned* from a peer
+with NO_EXPORT would be `EXPORT_ELIGIBILITY_SUPPRESSED`, with
+`EXPORT_SUPPRESSION_EXPORT_POLICY`, toward this router, whatever its export
+policy removed. The rule is `fn received_restriction_applies` in
+[`crates/ironbgpd/src/outbound.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/outbound.rs),
+checked in `fn finish_export` before the export policy runs.
 
-Compare with step 2: there the sender's view (`ADV 1`) said "in the outbox",
-the router's `Inbound filtered` count showed it arrived, and only the router
-knew it was dropped. Here the sender itself withheld it. Always
-check both ends.
+Compare with step 2: in both, ironbgpd sent the route and the router
+decided. There the router's policy dropped it; here the router kept it and
+obeys the label. Always check both ends.
 
 ```sh
 ironbgp route withdraw 203.0.113.11/32
@@ -272,10 +262,10 @@ and the per-peer default actions, set by `import_default`,
 - **A label changes nothing until a policy reads it.** BLACKHOLE travelled
   untouched through ironbgpd and was ignored by the router until the
   router's policy was changed.
-- **Three filters, three places, three symptoms.** Router import policy:
+- **Each filter has its place and its symptom.** Router import policy:
   ironbgpd says advertised, the router's `Inbound filtered` rises.
-  Well-known community: ironbgpd never puts the route in the peer's
-  outbox. Export policy: ironbgpd withdraws it.
+  Well-known community on a route ironbgpd originated: sent, and the
+  router keeps it inside its AS. Export policy: ironbgpd withdraws it.
 - **Policy changes apply without a reset.** On the router, a ROUTE-REFRESH
   re-delivers the routes; on ironbgpd, `set-export` re-walks the table.
 
@@ -285,11 +275,11 @@ and the per-peer default actions, set by `import_default`,
   `no_export_policy_suppresses_advertisement_to_peer`,
   `soft_reconfig_export_accept_propagates_to_sink` and their neighbours run
   the export-default and soft-reconfiguration cases against real daemons.
-- The unit test
-  `test_propagate_prefix_no_export_suppresses_ebgp_but_allows_ibgp` in
-  [`crates/ironbgpd/src/outbound.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/outbound.rs)
-  proves the NO_EXPORT rule for both kinds of peer. Run it with
-  `cargo test -p ironbgpd test_propagate_prefix_no_export_suppresses_ebgp_but_allows_ibgp`.
+- The unit tests in
+  [`crates/ironbgpd/src/outbound_well_known_tests.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/outbound_well_known_tests.rs)
+  prove the well-known community rules for originated and received routes,
+  every kind of peer and every export policy edit. Run them with
+  `cargo test -p ironbgpd well_known_egress_tests`.
 - `just lab-controls` runs the lab with the router's import policy replaced
   by [`router/controls/deny-import.conf`](https://github.com/dbrucknr/ironbgp/blob/main/lab/frr-block/router/controls/deny-import.conf),
   and checks that the harness notices the block did not happen

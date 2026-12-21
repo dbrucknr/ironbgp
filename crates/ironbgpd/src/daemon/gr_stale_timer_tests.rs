@@ -555,7 +555,9 @@ impl Loop {
             hold_time: 90,
             peer_capabilities: a_capabilities(0, self.restart_time),
             peer_type: PeerType::External,
-            local_addr: None,
+            local_addr: Some(std::net::IpAddr::V4(
+                crate::daemon::tests::INJECTED_LOCAL_V4,
+            )),
             updates: None,
         }))
         .await;

@@ -113,8 +113,8 @@ Run it unprivileged.
 | `./target/release/soak --require 164` | Also require the hooks waiting on an issue |
 | `./target/release/soak --reproduce tools/ironbgp-loadtest/fixtures/<fixture>.toml` | Rerun exactly a recorded failing workload |
 
-A GitHub Actions workflow for it exists but is not active:
-[tools/ironbgp-loadtest/ci/README.md](https://github.com/dbrucknr/ironbgp/blob/main/tools/ironbgp-loadtest/ci/README.md).
+No CI workflow runs it. The 24-hour origination soak against a router is
+`just lab-soak` ([lab/soak](https://github.com/dbrucknr/ironbgp/blob/main/lab/soak/README.md)).
 
 ## Older synthetic harness (`stress`)
 

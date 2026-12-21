@@ -35,10 +35,9 @@ For hours of loads, steady changes, bursts and quiet against one router,
 judged for lost routes, leaked traffic, latency, memory growth and log lines
 (#286), use [`soak/`](soak/README.md).
 
-For what XRd does with ironbgpd's routes when ironbgpd stops (SIGTERM,
-SIGKILL, a planned restart with the Forwarding State bit, a controller slower
-than the replay timeout) or the router resets the session (#283), use
-[`xrd-restart/`](xrd-restart/README.md).
+For what the router does with ironbgpd's routes when ironbgpd stops or the
+router resets the session (#283), run the judge with `--graceful-restart`
+([`frr-judge/`](frr-judge/README.md#graceful-restart---graceful-restart)).
 
 ## Topologies: `frr-block` and `ceos-block`
 

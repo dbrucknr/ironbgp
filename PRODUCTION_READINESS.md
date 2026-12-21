@@ -416,7 +416,7 @@ router kept our routes as stale after a `withdraw` stop. Since ADR-075 the drain
 **Open gate:** measure how long the target router takes to end its side after a Cease at full
 table, and set `shutdown_deadline` (and the unit's `TimeoutStopSec`) above it; until then a
 `withdraw` stop may exit 3 and leave the routes stale for the restart time. Against XRd
-vRouter 25.2 as the Graceful Restart helper (`lab/xrd-restart`, #283), each mode did what it
+vRouter 25.2 as the Graceful Restart helper ([`lab/xrd-restart`](https://github.com/dbrucknr/ironbgp/blob/66dc78f314324601b81850afa0ba6c6941ba7433/lab/xrd-restart/README.md#results), #283), each mode did what it
 intends: `withdraw` had XR remove our routes at the stop, `retain` had it keep them while the
 daemon was down. What XR then did on the new session depended on the Forwarding State bit
 (PR-7 below). This is one software release of the target router's OS, not the target router.
@@ -518,28 +518,33 @@ state.
 
 ### PR-6: Produce sustained-churn and soak evidence
 
-**Status:** Open. A first-stage harness exists
-([`ironbgp-loadtest`, `soak`](tools/ironbgp-loadtest/README.md#churn-and-soak-harness-soak),
-issue #236): a seeded multi-peer workload judged by what the peers receive.
-Its passing runs are not readiness evidence.
+**Status:** Open. Two harnesses, with different scopes:
+
+- **The release-gate soak is [`lab/soak`](lab/soak/README.md)** (`just lab-soak`,
+  #286): one ironbgpd originating to one router for up to 24 hours, the
+  deployment profile. See the paragraph after the table.
+- [`ironbgp-loadtest`, `soak`](tools/ironbgp-loadtest/README.md#churn-and-soak-harness-soak)
+  (`just soak`, #236) covers the multi-peer exit criteria below that
+  `lab/soak` does not: malformed-peer isolation, RPKI changes, a slow
+  outbound peer and several peers. It also re-runs each recorded failing
+  workload (`--reproduce`). Its passing runs are not readiness evidence.
+
+The first three rows are for `ironbgp-loadtest`'s `soak`.
 
 | State | Status |
 |---|---|
 | Harness implemented | yes |
 | Smoke and bounded runs | smoke and 5- and 15-minute long runs pass against `main` at `d07b3d1c` with formerly expected failures required. Earlier passes stay invalid for the re-advertisement check and did not check some message lengths or the RSS peak after the cycles. Remaining known failures are reported as expected failures and preserved as fixtures |
-| Combined candidate verified, expected failures required | partly: recovery after protocol errors (#164), a persisted import restriction (#237), next-hop resolution apart from `fib_table` (#300, by fixture) and the #281 part 2 outbound contract are required. The stalled-peer checks were revised for #281 part 2 (PR #379), which removed the reset of a peer with a full queue: a stalled peer's session must now be kept, with nothing it is owed lost, until its RFC 9687 `SendHoldTime`, and closed then (new hook `stalled-peer-closed-by-send-hold-timer`); the batch and table-dump hooks require delivery. No soak has been run with the revised checks yet. #281 is closed, part 3 included (PR #386); what it left to other issues is the soaks (#236, #286) and the target router (#287). TLS and RIB/FIB are not exercised |
-| **Release gate:** uninterrupted soak of at least 24 hours, and a longer one, run by hand on a dedicated machine, results retained | **outstanding** |
+| Combined candidate verified, expected failures required | partly: recovery after protocol errors (#164, closed), a persisted import restriction (#237, closed), next-hop resolution apart from `fib_table` (#300, by fixture) and the #281 part 2 outbound contract are required. The stalled-peer checks were revised for #281 part 2 (PR #379), which removed the reset of a peer with a full queue: a stalled peer's session must now be kept, with nothing it is owed lost, until its RFC 9687 `SendHoldTime`, and closed then (new hook `stalled-peer-closed-by-send-hold-timer`); the batch and table-dump hooks require delivery. No soak has been run with the revised checks yet. #281 is closed, part 3 included (PR #386); what it left to other issues is the soaks (#236, #286) and the target router (#287). TLS and RIB/FIB are not exercised |
+| **Release gate:** `lab/soak`'s uninterrupted soak of at least 24 hours, and a longer one, run by hand on a dedicated machine, results retained | **outstanding** |
 
-For route origination, the deployment this project aims at first, a second
-harness ([`lab/soak`](lab/soak/README.md), issue #286) runs one ironbgpd
-against one router for up to 24 hours and judges routes, blocked traffic,
-latency, sessions, memory, log lines and its own records. Small runs and its
+For route origination, the deployment this project aims at first,
+[`lab/soak`](lab/soak/README.md) judges routes, blocked traffic, latency,
+sessions, memory, log lines and its own records. Small runs and its
 negative controls have been run; its 15-minute, 1-hour and 24-hour stages
 have not, so it is no evidence for the release gate yet.
 
-No CI workflow runs the harness yet (one with a pull-request smoke run and
-manual runs, no schedule, is proposed in `tools/ironbgp-loadtest/ci/`).
-The harness does not yet cover RIB/FIB divergence (#240, open). Nor does it test
+No CI workflow runs either harness. `ironbgp-loadtest` does not yet cover RIB/FIB divergence (#240, open). Nor does it test
 task supervision and readiness: it only checks that `/readyz` answers and that a task
 metric exists. Those are implemented (#235, closed) and tested elsewhere (PR-5).
 
@@ -676,7 +681,7 @@ named and reported as such.
   removes originated routes as the session returns. Holding sessions shortens
   the gap to the first update; it does not remove it, and the daemon's downtime
   plus the hold must stay within the peer's Restart Time. Against XRd vRouter
-  25.2 (`lab/xrd-restart`, #283), with the Forwarding State bit clear (a crash,
+  25.2 ([`lab/xrd-restart`](https://github.com/dbrucknr/ironbgp/blob/66dc78f314324601b81850afa0ba6c6941ba7433/lab/xrd-restart/README.md#results), #283), with the Forwarding State bit clear (a crash,
   or `retain` without `forwarding_state_after_restart`) XR purged every stale
   route it had not yet received again shortly after the session came back: at
   the deployment's table size, most of the table, missing until the replay
@@ -693,7 +698,7 @@ named and reported as such.
   store a start began without believing its predecessor is believed only once
   every configured peer has had a session with that process (#501).
   Shown at a loopback peer (`tests/forwarding_state_after_crash.rs`) and at
-  XRd (`lab/xrd-restart`, `sigkill-retain`). **Gate before the pilot relies
+  XRd (`lab/xrd-restart`, `sigkill-retain`, linked above). **Gate before the pilot relies
   on it:** confirm the target router's stale timer (RFC 8538 §4.1), which is
   the only bound on a block withdrawn during the outage when `CompleteReplay`
   never comes; run `sigkill-retain` on the target hardware; size the store's
@@ -707,10 +712,20 @@ named and reported as such.
   **The gate before a pilot uses it has passed, on a virtual router only:**
   SIGKILL with `"replay"` at XRd vRouter 25.2.21, one run at 100k and one at
   2.9M routes (2026-12-14, PR #586,
-  [results](lab/xrd-restart/README.md#forwarding_state_after_crash--replay-xrd-vrouter-25221-2026-12-14)).
+  [results](https://github.com/dbrucknr/ironbgp/blob/66dc78f314324601b81850afa0ba6c6941ba7433/lab/xrd-restart/README.md#forwarding_state_after_crash--replay-xrd-vrouter-25221-2026-12-14)).
   No block was lifted: the table stayed whole in XR's RIB and CEF, and blocks
   withdrawn during the outage went at End-of-RIB. When the replay timeout
-  released the hold, F was 0 and XR removed what had not been replayed yet. Not
+  released the hold, F was 0 and XR removed what had not been replayed yet. That
+  lab is retired; the judge's `speaker-outage` and `slow-replay` scenarios
+  repeat the two cases, at full size with `--restart-routes` (`restart` and
+  `retain-no-f` run at FRR with 500,000 IPv4 routes; these two not yet at
+  that size, nor any at XRd). To confirm at XRd, locally:
+  `just lab-judge --router xrd --router-image "$IRONBGP_LAB_ROUTER_IMAGE"
+  --graceful-restart --scenario speaker-outage,slow-replay --restart-routes
+  2900000 --batch 10000 --replay-timeout 110 --latency-limit 600`. The two
+  times are estimates from FRR. A withdrawal that waits for End-of-RIB fails
+  `judge.latency.wire` at this size: see #703 and `lab/frr-judge/README.md`,
+  "Large tables", and don't raise `--withdraw-limit` for it. Not
   shown: a hardware router, its forwarding hardware, or another release. The
   target router's stale timer still has to be checked on that router. Removing
   the store remains (#569, open).

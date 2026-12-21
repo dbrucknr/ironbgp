@@ -328,8 +328,8 @@ neighbor `Active` or `Idle`.
   up), and checks that the harness fails on the right assertion
   ([lab/README.md](https://github.com/dbrucknr/ironbgp/blob/main/lab/README.md)).
 
-**Optional extra.** `lab/xrd-restart` runs restart drills against Cisco
-XRd ([its README](https://github.com/dbrucknr/ironbgp/blob/main/lab/xrd-restart/README.md)).
+**Optional extra.** `just lab-judge --router xrd --graceful-restart --scenario restart,speaker-outage,restarts` runs restart drills against Cisco
+XRd ([lab/xrd-judge](https://github.com/dbrucknr/ironbgp/blob/main/lab/xrd-judge/README.md)).
 The XRd image is proprietary and not redistributable: you need your own
 licensed copy, and nothing in this lab depends on it.
 

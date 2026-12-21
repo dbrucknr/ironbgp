@@ -73,6 +73,15 @@ pub enum Reset {
     /// stale"; RFC 8538 §4 makes the router follow the same rules after a
     /// NOTIFICATION other than a Hard Reset once "N" was exchanged.
     SpeakerRestart,
+    /// The speaker's process stops with SIGTERM under `shutdown_mode =
+    /// "withdraw"` (ADR-026): a Hard Reset carrying a Cease to a peer that
+    /// exchanged the "N" bit, a Cease otherwise. RFC 8538 §3.2: "Whenever a
+    /// BGP speaker receives a Hard Reset, the speaker MUST terminate the BGP
+    /// session following the standard procedures in \[RFC4271\]"; without
+    /// "N", RFC 4724 §4: "the normal BGP procedures MUST be followed when
+    /// the TCP session terminates due to the sending or receiving of a BGP
+    /// NOTIFICATION message". Either way the router removes the routes.
+    SpeakerWithdraw,
     /// Both hold timers expire (a partition longer than the hold time).
     /// RFC 8538 §4: "When a BGP speaker resets its session due to a
     /// HOLDTIME expiry, it should generate the relevant BGP NOTIFICATION
@@ -111,6 +120,15 @@ pub struct Gr<'a> {
     /// Each `CompleteReplay` that answered: when, and its outcome.
     pub replays: &'a [(f64, String)],
     pub reset: Reset,
+    /// Whether the speaker's configuration allows the Forwarding State bit
+    /// on a process's first session (`forwarding_state_after_crash =
+    /// "replay"`, ADR-073's amendment). Without it RFC 4724 §4.1 applies
+    /// alone: "Unless allowed via configuration, the "Forwarding State" bit
+    /// ... can be set only if the forwarding state has indeed been
+    /// preserved", which an originate-only speaker with no route store
+    /// never shows (ADR-027 and ADR-073 are both opt-in). The scenario's
+    /// configuration decides it, never a mutant's.
+    pub replay_f: bool,
     /// The router's table read while the session was down, with the time
     /// of the read: what it retained.
     pub outage_reads: &'a [(f64, BTreeMap<Family, Rib>)],
@@ -137,7 +155,7 @@ pub(crate) fn retains(
     stream: u64,
 ) -> bool {
     match gr.map(|g| g.reset) {
-        None | Some(Reset::None | Reset::RouterRestart) => false,
+        None | Some(Reset::None | Reset::RouterRestart | Reset::SpeakerWithdraw) => false,
         Some(Reset::SpeakerRestart) => true,
         Some(Reset::HoldExpiry) => n_exchanged(opens, stream),
     }
@@ -194,6 +212,23 @@ pub const VERDICTS: [&str; 8] = [
     "latency.session_end",
     "churn",
 ];
+
+/// Seconds of `[a, b]` that lie in at least one of `intervals`, which may
+/// overlap: time in two of them is counted once.
+fn seconds_within(intervals: &[(f64, f64)], a: f64, b: f64) -> f64 {
+    let mut clipped: Vec<(f64, f64)> = intervals
+        .iter()
+        .map(|&(from, to)| (from.max(a), to.min(b)))
+        .filter(|(from, to)| from < to)
+        .collect();
+    clipped.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let (mut total, mut counted_to) = (0.0, a);
+    for (from, to) in clipped {
+        total += (to - from.max(counted_to)).max(0.0);
+        counted_to = counted_to.max(to);
+    }
+    total
+}
 
 /// Seconds a BGP message may take to cross the lab's link between the
 /// speaker and the capture's tap on the router's side, either way. The
@@ -560,13 +595,19 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
             json!({ "outages": detail }),
         ));
     }
-    // Seconds of [a, b] the link was cut, up to when it carried traffic again.
-    let excused = |a: f64, b: f64| -> f64 {
-        outages
-            .iter()
-            .map(|&(cut, _, resumed)| (b.min(resumed) - a.max(cut)).max(0.0))
-            .sum()
-    };
+    // Seconds of [a, b] the link was cut, up to when it carried traffic
+    // again. Nothing else excuses the speaker's silence: it owes KEEPALIVEs
+    // whether or not the controller has replayed.
+    let cuts: Vec<(f64, f64)> = outages
+        .iter()
+        .map(|&(cut, _, resumed)| (cut, resumed))
+        .collect();
+    let cut_off = |a: f64, b: f64| seconds_within(&cuts, a, b);
+    // The same, and the time the lab held the controller's replay to read the
+    // router (`What::Paused`). A read made while the link is cut lies inside
+    // the cut, and is counted once.
+    let waits: Vec<(f64, f64)> = cuts.iter().chain(&inp.expected.pauses).copied().collect();
+    let excused = |a: f64, b: f64| seconds_within(&waits, a, b);
 
     // The speaker's own timers, as far as a capture on the router's side of
     // the link can show them (#606). Per session, with its negotiated Hold
@@ -607,7 +648,7 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
             let mut spoke: Vec<f64> = on.iter().filter(|m| m.from_speaker).map(|m| m.t).collect();
             spoke.push(stream_end);
             for p in spoke.windows(2) {
-                let gap = p[1] - p[0] - excused(p[0], p[1]);
+                let gap = p[1] - p[0] - cut_off(p[0], p[1]);
                 longest_keepalive_gap =
                     Some(longest_keepalive_gap.map_or(gap, |g: f64| g.max(gap)));
                 if gap >= h {
@@ -624,7 +665,7 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
                     continue;
                 }
                 let expiry = p[0] + h;
-                if excused(p[0], p[1]) > 0.0 {
+                if cut_off(p[0], p[1]) > 0.0 {
                     unproven.push(format!(
                         "session {s}: the router silent from {:.3} to {:.3} across a link cut",
                         p[0], p[1]
@@ -1323,9 +1364,10 @@ fn stream_end_state(w: &Wire, stream: u64, f: Family) -> BTreeMap<Net, Arc<PeerR
 ///     the session is re-established, both BGP speakers SHOULD set their
 ///     Forwarding State bit to 1"; ADR-073 decision 1); on a process's first
 ///     session, set when a `CompleteReplay` of that process released the
-///     replay hold before it (`forwarding_state_after_crash = "replay"`,
-///     ADR-073's amendment), clear otherwise (RFC 4724 §4.1: "can be set
-///     only if the forwarding state has indeed been preserved").
+///     replay hold before it and the configuration allows it
+///     (`forwarding_state_after_crash = "replay"`, ADR-073's amendment,
+///     `Gr::replay_f`), clear otherwise (RFC 4724 §4.1: "can be set only if
+///     the forwarding state has indeed been preserved").
 /// - `judge.gr.eor.<f>`: every session carries one End-of-RIB for `f` from
 ///   the speaker (RFC 4724 §4.1: "Once the initial update is complete for an
 ///   address family ... the End-of-RIB marker MUST be sent"), not before its
@@ -1390,7 +1432,7 @@ fn gr_checks(
             .iter()
             .any(|(s, a)| s != stream && *a >= from && *a < *t);
         let want_r = k > 0 && !had_session;
-        let want_f = had_session || replayed(k, *t);
+        let want_f = had_session || (g.replay_f && replayed(k, *t));
         let mut bad = Vec::new();
         if cap.restart != want_r {
             bad.push(format!(
@@ -2904,6 +2946,71 @@ mod tests {
         c
     }
 
+    /// The time the lab held the replay to read the router is not the
+    /// speaker's: a withdrawal delivered 13 s after it was asked for, 10 s
+    /// of it in such a pause, is 3 s late for a 5 s limit. Control: the
+    /// same delivery with no pause recorded is 13 s and fails.
+    #[test]
+    fn the_time_the_lab_held_the_replay_is_not_counted_against_the_speaker() {
+        let case = |paused: bool| {
+            let mut c = good();
+            c.ask(
+                31.0,
+                What::Withdraw {
+                    prefix: n("198.18.0.1/32"),
+                },
+            );
+            if paused {
+                c.ask(42.0, What::Paused { since: 32.0 });
+            }
+            c.send(44.0, 0, "198.18.0.1/32", None);
+            c.rib.get_mut(&Family::Ipv4).unwrap().routes.clear();
+            c.run(1)
+        };
+        let r = case(true);
+        assert_eq!(failed(&r), Vec::<&str>::new(), "{r:#?}");
+        let r = case(false);
+        assert_eq!(failed(&r), vec!["judge.latency.wire.ipv4"], "{r:#?}");
+    }
+
+    /// The router is read while the link is cut (`partition-long`), so that
+    /// pause lies inside the cut and excuses nothing more: a withdrawal the
+    /// speaker held for 6 s after the link carried traffic again is late for
+    /// a 5 s limit, pause or no pause.
+    #[test]
+    fn a_pause_inside_a_link_cut_is_not_excused_twice() {
+        let mut c = partitioned(true, 64.0);
+        keepalive(&mut c, 58.0);
+        c.ask(48.0, What::Paused { since: 40.0 });
+        let r = c.run(1);
+        assert_eq!(failed(&r), vec!["judge.latency.wire.ipv4"], "{r:#?}");
+    }
+
+    /// A controller that waits to replay is no reason for the speaker to stop
+    /// sending KEEPALIVEs: #606's silent speaker still fails `judge.timers`
+    /// when the lab held the replay for most of its silence.
+    #[test]
+    fn a_held_replay_does_not_excuse_missing_keepalives() {
+        let mut c = counterexample(true, false);
+        c.ask(29.0, What::Paused { since: 5.0 });
+        let r = c.run(2);
+        assert!(failed(&r).contains(&"judge.timers"), "{r:#?}");
+    }
+
+    #[test]
+    fn overlapping_waits_are_counted_once() {
+        let within = |i: &[(f64, f64)], a, b| seconds_within(i, a, b);
+        // Nested, partly overlapping, apart, touching, out of order.
+        assert_eq!(within(&[(2.0, 8.0), (3.0, 5.0)], 0.0, 10.0), 6.0);
+        assert_eq!(within(&[(2.0, 5.0), (4.0, 8.0)], 0.0, 10.0), 6.0);
+        assert_eq!(within(&[(6.0, 8.0), (1.0, 2.0)], 0.0, 10.0), 3.0);
+        assert_eq!(within(&[(1.0, 2.0), (2.0, 3.0)], 0.0, 10.0), 2.0);
+        // Only what lies in the window counts; an open cut never ends.
+        assert_eq!(within(&[(2.0, f64::INFINITY)], 4.0, 10.0), 6.0);
+        assert_eq!(within(&[(2.0, 3.0)], 4.0, 10.0), 0.0);
+        assert_eq!(within(&[], 4.0, 10.0), 0.0);
+    }
+
     /// While the link is cut nothing crosses it: the time from the cut to
     /// the first message after the restore is not the speaker's. The same
     /// delivery without the cut recorded is 27 s for a 5 s limit.
@@ -3026,6 +3133,7 @@ mod tests {
         starts: Vec<f64>,
         replays: Vec<(f64, String)>,
         reset: Reset,
+        replay_f: bool,
         reads: Vec<(f64, BTreeMap<Family, Rib>)>,
     }
 
@@ -3098,6 +3206,7 @@ mod tests {
                 starts: vec![0.0, 31.5],
                 replays: vec![(0.2, "Released".into()), (33.0, "Released".into())],
                 reset: Reset::SpeakerRestart,
+                replay_f: true,
                 reads: vec![(32.0, read)],
             }
         }
@@ -3110,6 +3219,7 @@ mod tests {
                     starts: &self.starts,
                     replays: &self.replays,
                     reset: self.reset,
+                    replay_f: self.replay_f,
                     outage_reads: &self.reads,
                 }),
             )
@@ -3226,6 +3336,7 @@ mod tests {
                     starts: &g.starts,
                     replays: &g.replays,
                     reset: g.reset,
+                    replay_f: g.replay_f,
                     outage_reads: &g.reads,
                 }),
             )
@@ -3447,6 +3558,66 @@ mod tests {
             *rib = Rib::default();
         }
         assert_eq!(failed(&g.run()), Vec::<&str>::new());
+    }
+
+    /// RFC 4724 §4.1: "Unless allowed via configuration, the "Forwarding
+    /// State" bit ... can be set only if the forwarding state has indeed
+    /// been preserved". Without `forwarding_state_after_crash = "replay"`
+    /// (`retain-no-f`, `withdraw-stop`) a process's first session has F = 0,
+    /// a `CompleteReplay` that released the hold notwithstanding; a
+    /// re-established session still has F = 1 (RFC 8538 §4).
+    #[test]
+    fn without_the_replay_setting_a_first_session_has_no_forwarding_state_bit() {
+        let mut g = GrFix::new();
+        g.replay_f = false;
+        // Both processes' first sessions sent F = 1 after a release.
+        assert_eq!(failed(&g.run()), vec!["judge.gr.open"]);
+        for s in [0, 1] {
+            g.open(s).afs = vec![(1, 1, false), (2, 1, false)];
+        }
+        // F = 0 there, so the router flushed the stale routes at the OPEN
+        // (§4.2) and the withdrawal made in the outage is taken then.
+        let r = g.run();
+        assert_eq!(failed(&r), Vec::<&str>::new(), "{r:#?}");
+        // Only the restarted process's F out of place still fails.
+        g.open(1).afs[1].2 = true;
+        assert_eq!(failed(&g.run()), vec!["judge.gr.open"]);
+        // A session re-established within one process: F = 1 all the same.
+        let mut g = GrFix::new();
+        g.replay_f = false;
+        g.starts = vec![0.0];
+        g.replays.truncate(1);
+        g.open(0).afs = vec![(1, 1, false), (2, 1, false)];
+        g.open(1).restart = false;
+        assert_eq!(failed(&g.run()), Vec::<&str>::new());
+        g.open(1).afs[0].2 = false;
+        assert_eq!(failed(&g.run()), vec!["judge.gr.open"]);
+    }
+
+    /// RFC 8538 §3.2 and RFC 4724 §4: a `withdraw` stop ends the session
+    /// with a Hard Reset (a Cease without "N"), so the router must hold
+    /// nothing of the speaker's during the outage; routes it kept fail.
+    #[test]
+    fn a_withdraw_stop_must_leave_the_router_empty() {
+        let mut g = GrFix::new();
+        g.reset = Reset::SpeakerWithdraw;
+        let r = g.run();
+        assert_eq!(
+            failed(&r),
+            vec!["judge.gr.retained.ipv4", "judge.gr.retained.ipv6"],
+            "{r:#?}"
+        );
+        for rib in g.reads[0].1.values_mut() {
+            *rib = Rib::default();
+        }
+        let r = g.run();
+        assert_eq!(failed(&r), Vec::<&str>::new(), "{r:#?}");
+        // The session's end took the routes, so it stands in for the
+        // withdrawal made while the speaker was down.
+        assert_eq!(
+            r["judge.latency.session_end.ipv4"].detail["satisfied_by_session_end"],
+            1
+        );
     }
 
     // ---- Survivors of cargo-mutants (#617): each test pins what a verdict
