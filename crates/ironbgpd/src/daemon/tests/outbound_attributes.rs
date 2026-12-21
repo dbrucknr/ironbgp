@@ -208,6 +208,77 @@ fn test_route_to_attributes_ebgp_strips_originator_id_and_cluster_list() {
     );
 }
 
+/// Toward a peer in another Member-AS of our confederation, ORIGINATOR_ID and
+/// CLUSTER_LIST are left out, as toward an external peer.
+///
+/// RFC 4456 §8 makes both "optional, non-transitive", and ORIGINATOR_ID
+/// "will carry the BGP Identifier of the originator of the route in the local
+/// AS". RFC 5065 §4: "A member of a BGP confederation MUST use its Member-AS
+/// Number in all transactions with peers that are members of the same
+/// confederation", so toward a `ConfedMember` peer the local AS is our
+/// Member-AS, and that peer is outside it. RFC 5065 §5.2 lifts the
+/// AS-boundary rules for exactly three attributes, "an unchanged NEXT_HOP and
+/// MULTI_EXIT_DISC" and LOCAL_PREF ("the restriction against sending the
+/// LOCAL_PREF attribute to peers in a neighboring autonomous system within
+/// the same confederation is removed"); it says nothing of ORIGINATOR_ID or
+/// CLUSTER_LIST, and neither does RFC 4456. So nothing requires them to
+/// cross the boundary, and route reflection gives them no meaning beyond it:
+/// RFC 4456 §5, "The internal peers of an RR are divided into two groups",
+/// and "An RR along with its client peers form a cluster". LOCAL_PREF and
+/// MED, which §5.2
+/// does let across, are checked alongside to show the route is otherwise
+/// sent as to an internal peer.
+#[test]
+fn route_to_attributes_strips_rr_attributes_toward_a_confed_member() {
+    let mut route = RouteBuilder::new(
+        nlri("10.0.0.0/8"),
+        Origin::Igp,
+        AsPath::from_sequence(vec![Asn::new(65001)]),
+    )
+    .next_hop(NextHop::V4(Ipv4Addr::new(10, 0, 0, 1)))
+    .local_pref(LP::new(150))
+    .med(Med::new(20))
+    .build();
+    route.rare_mut().originator_id = Some(Ipv4Addr::new(192, 0, 2, 7));
+    route.rare_mut().cluster_list = vec![1, 2];
+
+    let attrs = route_to_attributes(&route, PeerType::ConfedMember, true);
+
+    assert!(
+        !attrs.iter().any(|a| matches!(
+            a,
+            PathAttribute::OriginatorId(_) | PathAttribute::ClusterList(_)
+        )),
+        "{attrs:?}"
+    );
+    assert!(attrs.contains(&PathAttribute::LocalPref(150)), "{attrs:?}");
+    assert!(attrs.contains(&PathAttribute::Med(20)), "{attrs:?}");
+}
+
+/// The same for an IPv6 route.
+#[test]
+fn route_v6_to_attributes_strips_rr_attributes_toward_a_confed_member() {
+    let mut route = RouteBuilder::new(nlri_v6("2001:db8::/32"), Origin::Igp, AsPath::new())
+        .next_hop(NextHop::V6("2001:db8::1".parse().unwrap()))
+        .local_pref(LP::new(150))
+        .med(Med::new(20))
+        .build();
+    route.rare_mut().originator_id = Some(Ipv4Addr::new(192, 0, 2, 7));
+    route.rare_mut().cluster_list = vec![1, 2];
+
+    let (attrs, _) = crate::outbound::route_v6_to_attributes(&route, PeerType::ConfedMember, true);
+
+    assert!(
+        !attrs.iter().any(|a| matches!(
+            a,
+            PathAttribute::OriginatorId(_) | PathAttribute::ClusterList(_)
+        )),
+        "{attrs:?}"
+    );
+    assert!(attrs.contains(&PathAttribute::LocalPref(150)), "{attrs:?}");
+    assert!(attrs.contains(&PathAttribute::Med(20)), "{attrs:?}");
+}
+
 #[test]
 fn test_route_to_attributes_ibgp_preserves_rr_attributes() {
     let mut route = RouteBuilder::new(
