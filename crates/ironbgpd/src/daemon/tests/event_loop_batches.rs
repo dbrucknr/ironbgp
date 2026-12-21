@@ -55,7 +55,9 @@ fn established_info(peer_as: u32) -> SessionInfo {
         hold_time: 90,
         peer_capabilities: vec![Capability::FourByteAsn(peer_as)],
         peer_type: PeerType::External,
-        local_addr: None,
+        local_addr: Some(std::net::IpAddr::V4(
+            crate::daemon::tests::INJECTED_LOCAL_V4,
+        )),
         updates: None,
     }
 }
@@ -1951,7 +1953,9 @@ async fn on_established_tracks_route_refresh_when_both_sides_negotiated() {
         hold_time: 90,
         peer_capabilities: vec![Capability::FourByteAsn(65020), Capability::RouteRefresh],
         peer_type: PeerType::External,
-        local_addr: None,
+        local_addr: Some(std::net::IpAddr::V4(
+            crate::daemon::tests::INJECTED_LOCAL_V4,
+        )),
         updates: None,
     };
 
@@ -1990,7 +1994,9 @@ async fn on_established_does_not_track_route_refresh_when_peer_omits_capability(
         hold_time: 90,
         peer_capabilities: vec![Capability::FourByteAsn(65021)],
         peer_type: PeerType::External,
-        local_addr: None,
+        local_addr: Some(std::net::IpAddr::V4(
+            crate::daemon::tests::INJECTED_LOCAL_V4,
+        )),
         updates: None,
     };
 
@@ -2027,7 +2033,9 @@ async fn on_terminated_clears_route_refresh_peers() {
         hold_time: 90,
         peer_capabilities: vec![Capability::FourByteAsn(65022), Capability::RouteRefresh],
         peer_type: PeerType::External,
-        local_addr: None,
+        local_addr: Some(std::net::IpAddr::V4(
+            crate::daemon::tests::INJECTED_LOCAL_V4,
+        )),
         updates: None,
     };
 

@@ -780,7 +780,12 @@ message OriginateRouteRequest {
   /// Adj-RIB-Out entry for the prefix (see Route.advertised_next_hops); the
   /// success of this call does not by itself say any peer has this address.
   ///
-  /// IPv4 prefix: required, in dotted-decimal notation, not "0.0.0.0".
+  /// IPv4 prefix: required, in dotted-decimal notation, and a unicast host
+  /// address (RFC 4271 section 6.3: "a valid IP host address"; a receiver
+  /// treats an UPDATE with any other as withdrawn, RFC 7606 section 3(e)). Not
+  /// in 0.0.0.0/8 or 127.0.0.0/8, not multicast (224.0.0.0/4), not
+  /// 255.255.255.255 and not in 240.0.0.0/4. Private, shared, link-local and
+  /// documentation addresses are accepted.
   ///
   /// IPv6 prefix: "" or "::" means this speaker. Every peer is then sent the
   /// daemon's `local_ipv6`, and no peer is sent the route while that is unset;
@@ -1087,6 +1092,13 @@ enum ExportSuppression {
   /// The session did not negotiate the prefix's address family (RFC 4760
   /// section 8).
   EXPORT_SUPPRESSION_FAMILY_NOT_NEGOTIATED = 11;
+  /// An IPv4 route that needs this daemon's own address as its next hop
+  /// (toward an eBGP peer, or under next_hop_self), toward a peer whose
+  /// session has no IPv4 local address of this daemon's: a session over IPv6
+  /// (ADR-076). The BGP Identifier is not used instead, since it need not be a
+  /// host address (RFC 6286 section 2.1, RFC 4271 section 6.3). The gauge
+  /// ironbgpd_bgp_ipv4_next_hop_missing{peer} is 1 while such a session is up.
+  EXPORT_SUPPRESSION_NO_LOCAL_IPV4 = 12;
 }
 
 /// How far this daemon has got with what a peer is to hold for a prefix.
@@ -1247,7 +1259,9 @@ message ExportStatus {
   ExportEligibility eligibility = 9;
   ExportSuppression suppression = 10;
   /// ELIGIBLE: the next hop the peer is to be sent. NEXT_HOP_REQUIRED: the
-  /// one it would be sent instead of requested_next_hop. Otherwise "".
+  /// one it would be sent instead of requested_next_hop. Otherwise "". Also ""
+  /// where it is this daemon's own address toward an IPv4 peer with no session
+  /// yet: the session's local address, not known until it is up (ADR-076).
   string export_next_hop = 11;
 
   // ── Delivery: how far this daemon has got ──
@@ -1315,7 +1329,8 @@ service OriginationService {
   ///
   /// Status codes:
   ///   INVALID_ARGUMENT — prefix or next_hop is malformed, next_hop cannot be a
-  ///                      next hop (see OriginateRouteRequest), an EXACT
+  ///                      next hop (not a unicast host address of the
+  ///                      prefix's family; see OriginateRouteRequest), an EXACT
   ///                      request names no address, an extended_community
   ///                      entry is not exactly 8 bytes, or
   ///                      expect_daemon_instance_id is set but empty
@@ -1359,7 +1374,8 @@ service OriginationService {
   ///   OUT_OF_RANGE — the request is over 4 MiB encoded; nothing was
   ///                      originated. Split the batch
   ///   INVALID_ARGUMENT — any entry has a malformed prefix, next_hop, or
-  ///                      extended_community, or two entries name the same
+  ///                      extended_community, a next_hop that cannot be a next
+  ///                      hop (as for OriginateRoute), or two entries name the same
   ///                      prefix (host bits ignored) with different routes;
   ///                      identical repeats are accepted as one route; or
   ///                      expect_daemon_instance_id is set but empty, or set

@@ -162,7 +162,7 @@ fn sent_v4(
         LOCAL_AS,
         PUBLIC_AS,
         &BTreeSet::new(),
-        Ipv4Addr::new(192, 0, 2, 1),
+        Some(Ipv4Addr::new(192, 0, 2, 1)),
         NextHopTreatment::from(false),
         false,
     );

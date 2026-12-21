@@ -647,6 +647,7 @@ fn suppression(value: i32) -> Result<ExportSuppression, ConvertError> {
             P::IbgpSplitHorizon => ExportSuppression::IbgpSplitHorizon,
             P::OriginatorUnknown => ExportSuppression::OriginatorUnknown,
             P::FamilyNotNegotiated => ExportSuppression::FamilyNotNegotiated,
+            P::NoLocalIpv4 => ExportSuppression::NoLocalIpv4,
             P::Unspecified => return Err(unknown("ExportSuppression", value)),
         },
     )

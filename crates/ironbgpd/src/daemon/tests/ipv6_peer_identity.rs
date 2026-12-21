@@ -193,7 +193,7 @@ fn export_reject_blocks_propagation_to_ipv6_identified_peer() {
             ttl_security_hops: None,
             address: peer_v6,
             port: 179,
-            remote_as: 65003,
+            remote_as: 65001,
             import_default: Some(config::ImportDefault::Accept),
             export_default: Some(config::ExportDefault::Reject),
             import_default_v6: None,
@@ -245,11 +245,15 @@ fn export_reject_blocks_propagation_to_ipv6_identified_peer() {
         &[],
         None,
     );
+    // An iBGP peer: the session runs over IPv6, so an eBGP peer would be sent
+    // no IPv4 route that needs our address whatever the policy said (issue
+    // #686), while an iBGP peer keeps the learned next hop and is held back by
+    // the export policy alone.
     state.on_established(
         peer_v6,
         Ipv4Addr::new(10, 0, 0, 3),
-        PeerType::External,
-        65003,
+        PeerType::Internal,
+        65001,
         90,
         &[],
         None,

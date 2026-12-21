@@ -10,7 +10,9 @@ use ironbgp_policy::{BgpRoute, Decision, Policy};
 use ironbgp_rib::{
     AdjRibOut, InsertOutcome, LocRib, PeerId, RibView, Route,
     next_hop::NextHopTreatment,
-    outbound::{is_export_suppressed, prepare_outbound, prepare_outbound_v6},
+    outbound::{
+        is_export_suppressed, needs_own_next_hop_v4, prepare_outbound_own, prepare_outbound_v6,
+    },
 };
 use ironbgp_session::message::{
     AsnWidth, BgpMessage, MpReachNlri, MpUnreachNlri, PathAttribute, Prefix, UpdateMessage,
@@ -252,6 +254,13 @@ pub(crate) enum NotSent {
     NextHopRequired { instead: Option<NextHop> },
     /// An IPv6 route with no next hop to send.
     NoNextHop,
+    /// An IPv4 route that needs this speaker's own address as its `NEXT_HOP`
+    /// (toward an eBGP peer, or under `next_hop_self`), toward a peer whose
+    /// session has no IPv4 local address (`RibSnapshot::own_next_hop_v4`,
+    /// ADR-076). The BGP Identifier is not used in its place: RFC 6286 §2.1
+    /// lets it be any non-zero value, not "a valid IP host address" (RFC 4271
+    /// §6.3; issue #686).
+    NoLocalIpv4,
     /// RFC 9234 §5: "on egress from the AS Confederation, an UPDATE MUST NOT
     /// contain an OTC Attribute with a value corresponding to any Member-AS
     /// Number other than the AS Confederation Identifier", and the OTC may not
@@ -267,7 +276,7 @@ pub(crate) enum Export<A: IpAddress> {
 }
 
 /// The rest of the outbound pipeline for `best`, once transformed for a
-/// peer: what [`prepare_outbound`] and the export policy make of it, and the
+/// peer: what [`prepare_outbound_own`] and the export policy make of it, and the
 /// rules that no peer or policy may override. RFC 1997's well-known
 /// communities are judged first, on `best` ([`received_restriction_applies`]),
 /// so export policy can neither lift nor impose that restriction. Shared by the send path
@@ -276,8 +285,11 @@ pub(crate) enum Export<A: IpAddress> {
 /// about what a peer would be sent.
 ///
 /// `own` is the address of ours to use where the originated next hop is the
-/// peer's ([`keep_peer_out_of_next_hop`]). `needs_next_hop` is set for IPv6,
-/// whose `MP_REACH_NLRI` must not carry `::` in place of one (RFC 4271 §6.3).
+/// peer's ([`keep_peer_out_of_next_hop`]). `missing_next_hop` is the verdict
+/// for a route left with no next hop once the policy has run, where it needs
+/// one: IPv6, whose `MP_REACH_NLRI` must not carry `::` in place of one, and
+/// IPv4 toward a peer we have no address for (RFC 4271 §6.3). It comes after
+/// the policy, so a route the policy refuses is reported as such.
 ///
 /// `confederation` is `Some(`[`Confederation`]`)` when the peer is outside
 /// the confederation we are a member of: the route then leaves the
@@ -291,7 +303,7 @@ fn finish_export<A: IpAddress>(
     peer_type: PeerType,
     own: Option<NextHop>,
     peer: PeerId,
-    needs_next_hop: bool,
+    missing_next_hop: Option<NotSent>,
     confederation: Option<Confederation<'_>>,
 ) -> Export<A> {
     #[cfg(test)]
@@ -315,8 +327,10 @@ fn finish_export<A: IpAddress>(
     {
         return Export::NotSent(NotSent::OtcMemberAs { otc });
     }
-    if needs_next_hop && route.next_hop.is_none() {
-        return Export::NotSent(NotSent::NoNextHop);
+    if let Some(not_sent) = missing_next_hop
+        && route.next_hop.is_none()
+    {
+        return Export::NotSent(not_sent);
     }
     if !keep_peer_out_of_next_hop(&mut route, own, peer) {
         return Export::NotSent(NotSent::PeersOwnAddress);
@@ -552,10 +566,16 @@ pub(crate) fn export_route_v4(
     local_as: u32,
     public_as: u32,
     confederation_members: &BTreeSet<u32>,
-    local_next_hop: Ipv4Addr,
+    local_next_hop: Option<Ipv4Addr>,
     treatment: NextHopTreatment,
 ) -> Export<Ipv4Addr> {
-    let route = prepare_outbound(
+    // `local_next_hop` is this peer's own-next-hop address
+    // (`RibSnapshot::own_next_hop_v4`, ADR-076): the session's IPv4 local
+    // address, or none. A route that would carry it is not sent without it
+    // (RFC 4271 §6.3: "a valid IP host address"; issue #686): it is left with
+    // no next hop, and `finish_export` withholds it after the policy.
+    let missing_own = local_next_hop.is_none() && needs_own_next_hop_v4(best, peer_type, treatment);
+    let mut route = prepare_outbound_own(
         best.clone(),
         peer_type,
         local_as,
@@ -563,14 +583,17 @@ pub(crate) fn export_route_v4(
         local_next_hop,
         treatment,
     );
+    if missing_own {
+        route.next_hop = None;
+    }
     finish_export(
         best,
         route,
         export_policy,
         peer_type,
-        Some(NextHop::V4(local_next_hop)),
+        local_next_hop.map(NextHop::V4),
         peer,
-        false,
+        missing_own.then_some(NotSent::NoLocalIpv4),
         leaving_confederation(peer_type, local_as, public_as, confederation_members),
     )
 }
@@ -603,7 +626,7 @@ pub(crate) fn export_route_v6(
         peer_type,
         local_ipv6.map(NextHop::V6),
         peer,
-        true,
+        Some(NotSent::NoNextHop),
         leaving_confederation(peer_type, local_as, public_as, confederation_members),
     )
 }
@@ -786,28 +809,48 @@ pub(crate) fn apply_verdict<A: IpAddress>(
             }
             withdraw(adj_rib_out)
         }
-        Verdict::Send(route) => match adj_rib_out.insert(route.clone()) {
-            InsertOutcome::Accepted(prev) => {
-                if prev
-                    .as_ref()
-                    .is_some_and(|prev| prev.advertises_same(&route))
-                {
-                    if !cost_mutant(CostMutant::UnchangedResent) {
-                        return Applied::NoChange;
-                    }
-                    adj_rib_out.resend(&nlri);
+        Verdict::Send(route) => {
+            // 0.0.0.0 is never a next hop (RFC 4271 §6.3), and is the readback's
+            // stand-in for an address of ours not known yet
+            // (`export_status::UNKNOWN_OWN_V4`): it must never get here, on
+            // its way to an UPDATE.
+            debug_assert!(
+                !matches!(route.next_hop, Some(NextHop::V4(a)) if a.is_unspecified()),
+                "a route for {nlri} toward {} with NEXT_HOP 0.0.0.0 reached the Adj-RIB-Out",
+                adj_rib_out.peer()
+            );
+            apply_send(nlri, route, adj_rib_out)
+        }
+    }
+}
+
+/// [`apply_verdict`] for a route the peer is to hold.
+fn apply_send<A: IpAddress>(
+    nlri: Nlri<A>,
+    route: Route<A>,
+    adj_rib_out: &mut AdjRibOut<A>,
+) -> Applied<A> {
+    match adj_rib_out.insert(route.clone()) {
+        InsertOutcome::Accepted(prev) => {
+            if prev
+                .as_ref()
+                .is_some_and(|prev| prev.advertises_same(&route))
+            {
+                if !cost_mutant(CostMutant::UnchangedResent) {
+                    return Applied::NoChange;
                 }
-                Applied::Announce(route, prev)
+                adj_rib_out.resend(&nlri);
             }
-            // The verdict asks `AdjRibOut::filters` first, so this is not
-            // reached; if it were, the peer must not keep the route.
-            InsertOutcome::Filtered(Some(_)) => Applied::Withdraw(nlri),
-            // `Held`: a change back to the route the peer holds, before the
-            // change away from it was sent. The peer is owed nothing (RFC
-            // 4271 §9.2, `AdjRibOut`'s "what the peer holds"), and the
-            // pending change is not sent (`AdjRibOut::owed`).
-            InsertOutcome::Held(_) | InsertOutcome::Filtered(None) => Applied::NoChange,
-        },
+            Applied::Announce(route, prev)
+        }
+        // The verdict asks `AdjRibOut::filters` first, so this is not
+        // reached; if it were, the peer must not keep the route.
+        InsertOutcome::Filtered(Some(_)) => Applied::Withdraw(nlri),
+        // `Held`: a change back to the route the peer holds, before the
+        // change away from it was sent. The peer is owed nothing (RFC
+        // 4271 §9.2, `AdjRibOut`'s "what the peer holds"), and the
+        // pending change is not sent (`AdjRibOut::owed`).
+        InsertOutcome::Held(_) | InsertOutcome::Filtered(None) => Applied::NoChange,
     }
 }
 
@@ -859,7 +902,7 @@ pub(crate) fn export_verdict_v4(
     local_as: u32,
     public_as: u32,
     confederation_members: &BTreeSet<u32>,
-    local_next_hop: Ipv4Addr,
+    local_next_hop: Option<Ipv4Addr>,
     treatment: NextHopTreatment,
     deferred: bool,
 ) -> Verdict<Ipv4Addr> {
@@ -978,7 +1021,7 @@ pub(crate) fn propagate_prefix(
     local_as: u32,
     public_as: u32,
     confederation_members: &BTreeSet<u32>,
-    local_next_hop: Ipv4Addr,
+    local_next_hop: Option<Ipv4Addr>,
     treatment: NextHopTreatment,
     deferred: bool,
 ) -> PrefixDecision {
@@ -1015,7 +1058,7 @@ pub(crate) fn propagate_prefix_replacing(
     local_as: u32,
     public_as: u32,
     confederation_members: &BTreeSet<u32>,
-    local_next_hop: Ipv4Addr,
+    local_next_hop: Option<Ipv4Addr>,
     treatment: NextHopTreatment,
     deferred: bool,
 ) -> (PrefixDecision, Option<Route<Ipv4Addr>>) {
@@ -4630,7 +4673,7 @@ mod propagate_tests {
             65001,
             65001,
             &std::collections::BTreeSet::new(),
-            Ipv4Addr::new(10, 0, 0, 1),
+            Some(Ipv4Addr::new(10, 0, 0, 1)),
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             false,
         );
@@ -4654,6 +4697,52 @@ mod propagate_tests {
     }
 
     // ── propagate_prefix ─────────────────────────────────────────────────────
+
+    /// Issue #686: a route that needs our IPv4 address, toward a peer we have
+    /// none for, is withheld as `NoLocalIpv4`, after the export policy, as an
+    /// IPv6 route with no next hop is (`NoNextHop`): one the policy refuses is
+    /// reported as refused by policy, which is what the operator controls.
+    #[test]
+    fn no_local_ipv4_is_judged_after_the_export_policy() {
+        let best = route_v4(nlri4("10.0.0.0/8"));
+        let export = |policy: DefaultAction| {
+            super::export_route_v4(
+                &best,
+                &Policy::new(policy),
+                peer("10.0.0.3"),
+                PeerType::External,
+                65001,
+                65001,
+                &std::collections::BTreeSet::new(),
+                None,
+                ironbgp_rib::next_hop::NextHopTreatment::from(false),
+            )
+        };
+        assert_eq!(
+            export(DefaultAction::Reject),
+            super::Export::NotSent(super::NotSent::Policy)
+        );
+        assert_eq!(
+            export(DefaultAction::Accept),
+            super::Export::NotSent(super::NotSent::NoLocalIpv4)
+        );
+    }
+
+    /// Issue #686: 0.0.0.0 is the export readback's stand-in for an address of
+    /// ours not known before a session (`export_status::UNKNOWN_OWN_V4`), and
+    /// never "a valid IP host address" (RFC 4271 §6.3). A route carrying it
+    /// does not get into an Adj-RIB-Out, from which UPDATEs are built. This
+    /// is the control for that assertion: every other test that sends runs
+    /// with it on.
+    #[test]
+    #[should_panic(expected = "NEXT_HOP 0.0.0.0 reached the Adj-RIB-Out")]
+    fn a_route_with_next_hop_0_0_0_0_never_reaches_the_adj_rib_out() {
+        let n = nlri4("10.0.0.0/8");
+        let mut route = route_v4(n);
+        route.next_hop = Some(NextHop::V4(Ipv4Addr::UNSPECIFIED));
+        let mut adj_out = AdjRibOut::new(peer("10.0.0.2"), PeerType::External);
+        let _ = super::apply_verdict(n, super::Verdict::Send(route), &mut adj_out);
+    }
 
     /// Split-horizon Withdraw: when the best route came from the target peer and
     /// there was a previously advertised route, propagate_prefix must withdraw it.
@@ -4680,7 +4769,7 @@ mod propagate_tests {
             65001,
             65001,
             &std::collections::BTreeSet::new(),
-            Ipv4Addr::new(10, 1, 0, 1),
+            Some(Ipv4Addr::new(10, 1, 0, 1)),
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             false,
         );
@@ -5007,7 +5096,7 @@ mod propagate_tests {
             65001,
             65001,
             &std::collections::BTreeSet::new(),
-            Ipv4Addr::new(10, 1, 0, 1),
+            Some(Ipv4Addr::new(10, 1, 0, 1)),
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             false,
         );
@@ -5040,7 +5129,7 @@ mod propagate_tests {
             65001,
             65001,
             &std::collections::BTreeSet::new(),
-            Ipv4Addr::new(10, 1, 0, 1),
+            Some(Ipv4Addr::new(10, 1, 0, 1)),
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             false,
         );
@@ -5074,7 +5163,7 @@ mod propagate_tests {
             65001,
             65001,
             &std::collections::BTreeSet::new(),
-            Ipv4Addr::new(10, 1, 0, 1),
+            Some(Ipv4Addr::new(10, 1, 0, 1)),
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             false,
         );
@@ -5095,7 +5184,7 @@ mod propagate_tests {
             65001,
             65001,
             &std::collections::BTreeSet::new(),
-            Ipv4Addr::new(10, 1, 0, 1),
+            Some(Ipv4Addr::new(10, 1, 0, 1)),
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             false,
         );
@@ -5129,7 +5218,7 @@ mod propagate_tests {
             65001,
             65001,
             &std::collections::BTreeSet::new(),
-            Ipv4Addr::new(10, 1, 0, 1),
+            Some(Ipv4Addr::new(10, 1, 0, 1)),
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             false,
         );
@@ -5150,7 +5239,7 @@ mod propagate_tests {
             65001,
             65001,
             &std::collections::BTreeSet::new(),
-            Ipv4Addr::new(10, 1, 0, 1),
+            Some(Ipv4Addr::new(10, 1, 0, 1)),
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             false,
         );
@@ -5184,7 +5273,7 @@ mod propagate_tests {
             65001,
             65001,
             &std::collections::BTreeSet::new(),
-            Ipv4Addr::new(10, 1, 0, 1),
+            Some(Ipv4Addr::new(10, 1, 0, 1)),
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             false,
         );
@@ -5206,7 +5295,7 @@ mod propagate_tests {
             65001,
             65001,
             &std::collections::BTreeSet::new(),
-            Ipv4Addr::new(10, 1, 0, 1),
+            Some(Ipv4Addr::new(10, 1, 0, 1)),
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             false,
         );
@@ -5346,7 +5435,7 @@ mod propagate_tests {
             65001,
             65001,
             &std::collections::BTreeSet::new(),
-            Ipv4Addr::new(10, 1, 0, 1),
+            Some(Ipv4Addr::new(10, 1, 0, 1)),
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             false,
         );
@@ -5397,7 +5486,7 @@ mod propagate_tests {
             65001,
             65001,
             &std::collections::BTreeSet::new(),
-            Ipv4Addr::new(10, 1, 0, 1),
+            Some(Ipv4Addr::new(10, 1, 0, 1)),
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             false,
         );
@@ -5434,7 +5523,7 @@ mod propagate_tests {
             65001,
             65001,
             &std::collections::BTreeSet::new(),
-            Ipv4Addr::new(10, 1, 0, 1),
+            Some(Ipv4Addr::new(10, 1, 0, 1)),
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             true, // deferred
         );
@@ -5475,7 +5564,7 @@ mod propagate_tests {
             65001,
             65001,
             &std::collections::BTreeSet::new(),
-            Ipv4Addr::new(10, 1, 0, 1),
+            Some(Ipv4Addr::new(10, 1, 0, 1)),
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             true, // deferred
         );
@@ -5613,7 +5702,7 @@ mod egress_rules_tests {
                 65001,
                 65001,
                 &std::collections::BTreeSet::new(),
-                Ipv4Addr::new(10, 0, 0, 1),
+                Some(Ipv4Addr::new(10, 0, 0, 1)),
                 ironbgp_rib::next_hop::NextHopTreatment::from(false),
                 false,
             )
@@ -6013,7 +6102,7 @@ mod shared_as_path_wire_tests {
                 LOCAL_AS,
                 LOCAL_AS,
                 &std::collections::BTreeSet::new(),
-                LOCAL_NEXT_HOP,
+                Some(LOCAL_NEXT_HOP),
                 ironbgp_rib::next_hop::NextHopTreatment::from(false),
                 false,
             );
