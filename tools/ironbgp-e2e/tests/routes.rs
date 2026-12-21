@@ -21,7 +21,8 @@ use ironbgp_client::{
     types::{Origin, PeerType},
 };
 use ironbgp_e2e::{
-    Harness, wait_for_route, wait_for_route_with_diagnostics, wait_for_route_withdrawn,
+    Harness, container_logs_plain, gobgp_messages, gobgp_neighbor, wait_for_gobgp_neighbor,
+    wait_for_route, wait_for_route_with_diagnostics, wait_for_route_withdrawn,
 };
 
 /// RFC 4271 §9, §9.1.2 — a route announced by GoBGP must appear in the Loc-RIB and
@@ -210,32 +211,50 @@ async fn withdrawn_v6_route_removed_from_rib() {
     .expect("IPv6 route was not withdrawn from ironbgpd LocRib within 15 s");
 }
 
-/// RFC 2918 §4 — after a ROUTE-REFRESH, the peer re-advertises its routes and
-/// the session remains Established.
+/// RFC 2918 §4 — a speaker that gets a ROUTE-REFRESH "shall re-advertise to that
+/// peer the Adj-RIB-Out" of the family, and the session goes on.
 ///
-/// This is the end-to-end smoke test for `SoftReset`:
-///   1. GoBGP announces a prefix → wait for it in the Loc-RIB.
-///   2. Call `soft_reset` via gRPC → must succeed (proves `route_refresh_peers`
-///      was populated: both sides negotiated RFC 2918 on this session).
-///   3. The route is still present in the Loc-RIB after the refresh → GoBGP
-///      re-advertised in response to our ROUTE-REFRESH and the session did not
-///      drop.
+/// The route is in the Loc-RIB before and after, so it shows nothing. GoBGP's
+/// counts do: it received a ROUTE-REFRESH, and sent an UPDATE more than before.
+/// A second announcement then arrives, in the session that began the test.
 #[tokio::test]
 async fn soft_reset_triggers_readvertisement_and_session_survives() {
     let mut h = Harness::new().await;
+    let timeout = Duration::from_secs(10);
+    let daemon = h.ironbgpd_ip.into();
 
     h.gobgp_announce("10.99.0.0/16", "10.0.0.1");
-    wait_for_route(&mut h.client, "10.99.0.0/16", Duration::from_secs(10))
+    wait_for_route(&mut h.client, "10.99.0.0/16", timeout)
         .await
         .expect("10.99.0.0/16 did not appear in RIB before soft reset");
+    let before = gobgp_neighbor(&h.gobgpd_id, daemon);
+    let sent_before = gobgp_messages(&before, "sent", "update");
+    assert_eq!(gobgp_messages(&before, "received", "refresh"), 0);
 
     h.client
         .soft_reset(h.peer.into(), "ipv4")
         .await
         .expect("soft_reset must succeed when RFC 2918 was negotiated");
 
-    // Give GoBGP a moment to receive the ROUTE-REFRESH and re-send the UPDATE.
-    wait_for_route(&mut h.client, "10.99.0.0/16", Duration::from_secs(10))
-        .await
-        .expect("10.99.0.0/16 must still be in RIB after soft reset — GoBGP re-advertised");
+    wait_for_gobgp_neighbor(
+        &h.gobgpd_id,
+        daemon,
+        "a ROUTE-REFRESH received and an UPDATE sent for it",
+        timeout,
+        |seen| {
+            gobgp_messages(seen, "received", "refresh") == 1
+                && gobgp_messages(seen, "sent", "update") > sent_before
+        },
+    )
+    .await;
+    h.gobgp_announce("10.98.0.0/16", "10.0.0.1");
+    for prefix in ["10.98.0.0/16", "10.99.0.0/16"] {
+        wait_for_route(&mut h.client, prefix, timeout)
+            .await
+            .unwrap_or_else(|e| panic!("{prefix} after the refresh: {e}"));
+    }
+    let established = container_logs_plain(&h.ironbgpd_id)
+        .matches("session established")
+        .count();
+    assert_eq!(established, 1, "the session was reset");
 }
