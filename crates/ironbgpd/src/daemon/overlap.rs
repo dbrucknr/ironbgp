@@ -54,7 +54,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::ops::Bound;
 use std::time::Instant;
 
-use ironbgp_rib::growing::{GrowingMap, SEGMENT_ENTRIES};
+use ironbgp_rib::growing::GrowingMap;
 use ironbgp_rib::{AdjRibOut, LocRib, Owes, UnsentIndex};
 use ironbgp_types::{IpAddress, Nlri};
 
@@ -261,10 +261,11 @@ impl<A: IpAddress> Default for WaitingStorage<A> {
 }
 
 impl<A: IpAddress> WaitingStorage<A> {
-    /// How many waiting withdrawals the storage had room for.
+    /// How many segments the storage has: each holds at most
+    /// `SEGMENT_ENTRIES` waiting withdrawals.
     #[cfg(test)]
-    pub(super) fn capacity(&self) -> usize {
-        self.0.iter().map(GrowingMap::capacity).sum()
+    pub(super) fn segments(&self) -> usize {
+        self.0.iter().map(GrowingMap::segments).sum()
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -360,7 +361,8 @@ impl<A: IpAddress> Waiting<A> {
             // left, so it is empty and costs nothing to drop.
             let entries = std::mem::take(&mut self.entries);
             let mut spare = std::mem::take(&mut self.spare);
-            if entries.capacity() > SEGMENT_ENTRIES && !fault(Fault::WaitingDroppedInPlace) {
+            // Not `capacity`, which counts only the room deleted slots left.
+            if entries.segments() > 1 && !fault(Fault::WaitingDroppedInPlace) {
                 spare.0.push(entries);
             }
             *self = Self {
