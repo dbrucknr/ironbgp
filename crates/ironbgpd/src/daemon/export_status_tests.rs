@@ -58,9 +58,6 @@ const PEER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 10);
 /// The daemon's own address on the session: the eBGP NEXT_HOP (RFC 4271
 /// §5.1.3).
 const LOCAL_ADDR: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 20);
-/// The daemon's router ID in `make_state`: what the send path uses when the
-/// session's own address is not known.
-const ROUTER_ID: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
 /// A next hop a controller asks for (a discard address, say).
 const REQUESTED: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 1);
 /// A next hop that does not resolve.
@@ -262,7 +259,9 @@ fn a_disconnected_eligible_peer_is_pending() {
         ExportEligibility::Eligible,
         "{status:?}"
     );
-    assert_eq!(status.export_next_hop, ROUTER_ID.to_string());
+    // Our address on the session, which is not known before the session
+    // (ADR-076); the router ID is never a next hop (#686).
+    assert_eq!(status.export_next_hop, "");
     assert_eq!(delivery(&status), ExportDelivery::Pending, "{status:?}");
     assert_eq!(
         ExportPending::try_from(status.pending).unwrap(),

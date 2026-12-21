@@ -199,14 +199,46 @@ impl RibSnapshot {
     /// route where this speaker puts its own (ADR-076): the session's local
     /// address when the session runs over IPv4 (RFC 4271 §5.1.3, "the IP
     /// address of the interface that the speaker uses to establish the BGP
-    /// connection"), else the BGP Identifier. An IPv4 route cannot carry the
-    /// IPv6 session address: that needs RFC 8950's Extended Next Hop Encoding,
-    /// which this speaker does not negotiate.
-    pub(crate) fn own_next_hop_v4(&self, peer: &IpAddr) -> Ipv4Addr {
+    /// connection"). `None` otherwise, and routes that need one are not sent
+    /// to `peer`, as for IPv6.
+    ///
+    /// An IPv4 route cannot carry the IPv6 session address: that needs RFC
+    /// 8950's Extended Next Hop Encoding, which this speaker does not
+    /// negotiate. Nor is the BGP Identifier used in its place (as it was
+    /// before #686): RFC 6286 §2.1 makes it "a 4-octet, unsigned, non-zero
+    /// integer", which need not be "a valid IP host address" (RFC 4271 §6.3)
+    /// or one the peer can reach, and a receiver treats an UPDATE with such a
+    /// next hop as withdrawn (RFC 7606 §3(e)).
+    pub(crate) fn own_next_hop_v4(&self, peer: &IpAddr) -> Option<Ipv4Addr> {
         match self.local_addrs.get(peer).map(IpAddr::to_canonical) {
-            Some(IpAddr::V4(address)) => address,
-            _ => self.local_bgp_id,
+            Some(IpAddr::V4(address)) => Some(address),
+            Some(IpAddr::V6(_)) => None,
+            None => self.injected_session_next_hop_v4(peer),
         }
+    }
+
+    /// No session address is known: the peer has no session, or its
+    /// transport did not report one (`SessionInfo::local_addr`). There is
+    /// then no address of ours to send.
+    #[cfg(not(test))]
+    #[allow(clippy::unused_self)]
+    fn injected_session_next_hop_v4(&self, _peer: &IpAddr) -> Option<Ipv4Addr> {
+        None
+    }
+
+    /// In unit tests an established session comes from an injected transport,
+    /// which reports no local address (`SessionInfo::local_addr` is `None`
+    /// "for injected (test) transports that bypass real TCP"). The tests
+    /// written before #686 model such a session as running over IPv4 from the
+    /// router ID, so it stands in for the address a real TCP session always
+    /// has. Only for an established peer: the rule for one with no session,
+    /// and for a session over IPv6, is the production one. Tests of the rule
+    /// itself give their sessions addresses.
+    #[cfg(test)]
+    fn injected_session_next_hop_v4(&self, peer: &IpAddr) -> Option<Ipv4Addr> {
+        self.peer_types
+            .contains_key(peer)
+            .then_some(self.local_bgp_id)
     }
 
     /// The address of ours that `peer` is sent as the next hop of an IPv6

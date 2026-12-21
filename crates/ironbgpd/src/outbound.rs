@@ -10,7 +10,9 @@ use ironbgp_policy::{BgpRoute, Decision, Policy};
 use ironbgp_rib::{
     AdjRibOut, InsertOutcome, LocRib, PeerId, RibView, Route,
     next_hop::NextHopTreatment,
-    outbound::{is_export_suppressed, prepare_outbound, prepare_outbound_v6},
+    outbound::{
+        is_export_suppressed, needs_own_next_hop_v4, prepare_outbound_own, prepare_outbound_v6,
+    },
 };
 use ironbgp_session::message::{
     AsnWidth, BgpMessage, MpReachNlri, MpUnreachNlri, PathAttribute, Prefix, UpdateMessage,
@@ -251,6 +253,13 @@ pub(crate) enum NotSent {
     NextHopRequired { instead: Option<NextHop> },
     /// An IPv6 route with no next hop to send.
     NoNextHop,
+    /// An IPv4 route that needs this speaker's own address as its `NEXT_HOP`
+    /// (toward an eBGP peer, or under `next_hop_self`), toward a peer whose
+    /// session has no IPv4 local address (`RibSnapshot::own_next_hop_v4`,
+    /// ADR-076). The BGP Identifier is not used in its place: RFC 6286 §2.1
+    /// lets it be any non-zero value, not "a valid IP host address" (RFC 4271
+    /// §6.3; issue #686).
+    NoLocalIpv4,
     /// RFC 9234 §5: "on egress from the AS Confederation, an UPDATE MUST NOT
     /// contain an OTC Attribute with a value corresponding to any Member-AS
     /// Number other than the AS Confederation Identifier", and the OTC may not
@@ -488,10 +497,17 @@ pub(crate) fn export_route_v4(
     local_as: u32,
     public_as: u32,
     confederation_members: &BTreeSet<u32>,
-    local_next_hop: Ipv4Addr,
+    local_next_hop: Option<Ipv4Addr>,
     treatment: NextHopTreatment,
 ) -> Export<Ipv4Addr> {
-    let route = prepare_outbound(
+    // `local_next_hop` is this peer's own-next-hop address
+    // (`RibSnapshot::own_next_hop_v4`, ADR-076): the session's IPv4 local
+    // address, or none. A route that would carry it is not sent without it
+    // (RFC 4271 §6.3: "a valid IP host address"; issue #686).
+    if local_next_hop.is_none() && needs_own_next_hop_v4(best, peer_type, treatment) {
+        return Export::NotSent(NotSent::NoLocalIpv4);
+    }
+    let route = prepare_outbound_own(
         best.clone(),
         peer_type,
         local_as,
@@ -504,7 +520,7 @@ pub(crate) fn export_route_v4(
         route,
         export_policy,
         peer_type,
-        Some(NextHop::V4(local_next_hop)),
+        local_next_hop.map(NextHop::V4),
         peer,
         false,
         leaving_confederation(peer_type, local_as, public_as, confederation_members),
@@ -795,7 +811,7 @@ pub(crate) fn export_verdict_v4(
     local_as: u32,
     public_as: u32,
     confederation_members: &BTreeSet<u32>,
-    local_next_hop: Ipv4Addr,
+    local_next_hop: Option<Ipv4Addr>,
     treatment: NextHopTreatment,
     deferred: bool,
 ) -> Verdict<Ipv4Addr> {
@@ -914,7 +930,7 @@ pub(crate) fn propagate_prefix(
     local_as: u32,
     public_as: u32,
     confederation_members: &BTreeSet<u32>,
-    local_next_hop: Ipv4Addr,
+    local_next_hop: Option<Ipv4Addr>,
     treatment: NextHopTreatment,
     deferred: bool,
 ) -> PrefixDecision {
@@ -951,7 +967,7 @@ pub(crate) fn propagate_prefix_replacing(
     local_as: u32,
     public_as: u32,
     confederation_members: &BTreeSet<u32>,
-    local_next_hop: Ipv4Addr,
+    local_next_hop: Option<Ipv4Addr>,
     treatment: NextHopTreatment,
     deferred: bool,
 ) -> (PrefixDecision, Option<Route<Ipv4Addr>>) {
@@ -4566,7 +4582,7 @@ mod propagate_tests {
             65001,
             65001,
             &std::collections::BTreeSet::new(),
-            Ipv4Addr::new(10, 0, 0, 1),
+            Some(Ipv4Addr::new(10, 0, 0, 1)),
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             false,
         );
@@ -4616,7 +4632,7 @@ mod propagate_tests {
             65001,
             65001,
             &std::collections::BTreeSet::new(),
-            Ipv4Addr::new(10, 1, 0, 1),
+            Some(Ipv4Addr::new(10, 1, 0, 1)),
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             false,
         );
@@ -4940,7 +4956,7 @@ mod propagate_tests {
             65001,
             65001,
             &std::collections::BTreeSet::new(),
-            Ipv4Addr::new(10, 1, 0, 1),
+            Some(Ipv4Addr::new(10, 1, 0, 1)),
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             false,
         );
@@ -4973,7 +4989,7 @@ mod propagate_tests {
             65001,
             65001,
             &std::collections::BTreeSet::new(),
-            Ipv4Addr::new(10, 1, 0, 1),
+            Some(Ipv4Addr::new(10, 1, 0, 1)),
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             false,
         );
@@ -5007,7 +5023,7 @@ mod propagate_tests {
             65001,
             65001,
             &std::collections::BTreeSet::new(),
-            Ipv4Addr::new(10, 1, 0, 1),
+            Some(Ipv4Addr::new(10, 1, 0, 1)),
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             false,
         );
@@ -5028,7 +5044,7 @@ mod propagate_tests {
             65001,
             65001,
             &std::collections::BTreeSet::new(),
-            Ipv4Addr::new(10, 1, 0, 1),
+            Some(Ipv4Addr::new(10, 1, 0, 1)),
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             false,
         );
@@ -5062,7 +5078,7 @@ mod propagate_tests {
             65001,
             65001,
             &std::collections::BTreeSet::new(),
-            Ipv4Addr::new(10, 1, 0, 1),
+            Some(Ipv4Addr::new(10, 1, 0, 1)),
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             false,
         );
@@ -5083,7 +5099,7 @@ mod propagate_tests {
             65001,
             65001,
             &std::collections::BTreeSet::new(),
-            Ipv4Addr::new(10, 1, 0, 1),
+            Some(Ipv4Addr::new(10, 1, 0, 1)),
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             false,
         );
@@ -5117,7 +5133,7 @@ mod propagate_tests {
             65001,
             65001,
             &std::collections::BTreeSet::new(),
-            Ipv4Addr::new(10, 1, 0, 1),
+            Some(Ipv4Addr::new(10, 1, 0, 1)),
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             false,
         );
@@ -5139,7 +5155,7 @@ mod propagate_tests {
             65001,
             65001,
             &std::collections::BTreeSet::new(),
-            Ipv4Addr::new(10, 1, 0, 1),
+            Some(Ipv4Addr::new(10, 1, 0, 1)),
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             false,
         );
@@ -5279,7 +5295,7 @@ mod propagate_tests {
             65001,
             65001,
             &std::collections::BTreeSet::new(),
-            Ipv4Addr::new(10, 1, 0, 1),
+            Some(Ipv4Addr::new(10, 1, 0, 1)),
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             false,
         );
@@ -5326,7 +5342,7 @@ mod propagate_tests {
             65001,
             65001,
             &std::collections::BTreeSet::new(),
-            Ipv4Addr::new(10, 1, 0, 1),
+            Some(Ipv4Addr::new(10, 1, 0, 1)),
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             false,
         );
@@ -5363,7 +5379,7 @@ mod propagate_tests {
             65001,
             65001,
             &std::collections::BTreeSet::new(),
-            Ipv4Addr::new(10, 1, 0, 1),
+            Some(Ipv4Addr::new(10, 1, 0, 1)),
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             true, // deferred
         );
@@ -5404,7 +5420,7 @@ mod propagate_tests {
             65001,
             65001,
             &std::collections::BTreeSet::new(),
-            Ipv4Addr::new(10, 1, 0, 1),
+            Some(Ipv4Addr::new(10, 1, 0, 1)),
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             true, // deferred
         );
@@ -5542,7 +5558,7 @@ mod egress_rules_tests {
                 65001,
                 65001,
                 &std::collections::BTreeSet::new(),
-                Ipv4Addr::new(10, 0, 0, 1),
+                Some(Ipv4Addr::new(10, 0, 0, 1)),
                 ironbgp_rib::next_hop::NextHopTreatment::from(false),
                 false,
             )
@@ -5942,7 +5958,7 @@ mod shared_as_path_wire_tests {
                 LOCAL_AS,
                 LOCAL_AS,
                 &std::collections::BTreeSet::new(),
-                LOCAL_NEXT_HOP,
+                Some(LOCAL_NEXT_HOP),
                 ironbgp_rib::next_hop::NextHopTreatment::from(false),
                 false,
             );

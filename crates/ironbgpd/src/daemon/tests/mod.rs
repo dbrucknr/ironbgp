@@ -518,7 +518,7 @@ fn propagate_and_flush(
         local_as,
         local_as,
         &std::collections::BTreeSet::new(),
-        bgp_id,
+        Some(bgp_id),
         ironbgp_rib::next_hop::NextHopTreatment::from(false),
         false,
     );

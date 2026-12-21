@@ -1090,6 +1090,13 @@ enum ExportSuppression {
   /// The session did not negotiate the prefix's address family (RFC 4760
   /// section 8).
   EXPORT_SUPPRESSION_FAMILY_NOT_NEGOTIATED = 11;
+  /// An IPv4 route that needs this daemon's own address as its next hop
+  /// (toward an eBGP peer, or under next_hop_self), toward a peer whose
+  /// session has no IPv4 local address of this daemon's: a session over IPv6
+  /// (ADR-076). The BGP Identifier is not used instead, since it need not be a
+  /// host address (RFC 6286 section 2.1, RFC 4271 section 6.3). The gauge
+  /// ironbgpd_bgp_ipv4_next_hop_missing{peer} is 1 while such a session is up.
+  EXPORT_SUPPRESSION_NO_LOCAL_IPV4 = 12;
 }
 
 /// How far this daemon has got with what a peer is to hold for a prefix.
@@ -1250,7 +1257,9 @@ message ExportStatus {
   ExportEligibility eligibility = 9;
   ExportSuppression suppression = 10;
   /// ELIGIBLE: the next hop the peer is to be sent. NEXT_HOP_REQUIRED: the
-  /// one it would be sent instead of requested_next_hop. Otherwise "".
+  /// one it would be sent instead of requested_next_hop. Otherwise "". Also ""
+  /// where it is this daemon's own address toward an IPv4 peer with no session
+  /// yet: the session's local address, not known until it is up (ADR-076).
   string export_next_hop = 11;
 
   // ── Delivery: how far this daemon has got ──
