@@ -115,14 +115,16 @@ pub enum Admission {
     Reject,
 }
 
-/// What a router stored as the route's next hop.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What a router stored of a route.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Received {
     /// The `NEXT_HOP`, or for IPv6 the global address of the `MP_REACH_NLRI`
     /// next hop (RFC 2545 §3).
     pub next_hop: IpAddr,
     /// The link-local address that RFC 2545 §3 lets follow the global one.
     pub link_local: Option<Ipv6Addr>,
+    /// COMMUNITIES (RFC 1997), as `(AS, value)`; empty without the attribute.
+    pub communities: Vec<(u16, u16)>,
 }
 
 /// One receiving router.
@@ -222,9 +224,15 @@ impl Receiver {
             }
         }
         let next_hop = next_hop.unwrap_or_else(|| panic!("{prefix}: no next hop in:\n{text}"));
+        // `"community": {"string": "64496:666 ..."}`, absent without any.
+        let communities = path["community"]["string"].as_str().unwrap_or_default();
         Some(Received {
             next_hop,
             link_local,
+            communities: communities
+                .split_whitespace()
+                .map(|community| parse_community(community, ':'))
+                .collect(),
         })
     }
 
@@ -268,9 +276,20 @@ impl Receiver {
             addresses.next().is_none(),
             "{prefix}: too many next hops:\n{text}"
         );
+        // `bgp_community: (64496,666) ...` (BIRD 3) or `BGP.community:`
+        // (BIRD 2), absent without any.
+        let communities = text.lines().map(str::trim).find_map(|line| {
+            line.strip_prefix("bgp_community:")
+                .or_else(|| line.strip_prefix("BGP.community:"))
+        });
         Some(Received {
             next_hop,
             link_local,
+            communities: communities
+                .unwrap_or_default()
+                .split_whitespace()
+                .map(|community| parse_community(community.trim_matches(|c| "()".contains(c)), ','))
+                .collect(),
         })
     }
 
@@ -423,7 +442,7 @@ impl NextHopHarness {
         }
     }
 
-    /// Originates `prefix` with `next_hop`.
+    /// Originates `prefix` with `next_hop` and no communities.
     ///
     /// # Errors
     ///
@@ -434,12 +453,31 @@ impl NextHopHarness {
         next_hop: IpAddr,
         requirement: NextHopRequirement,
     ) -> Result<Vec<AdvertisedNextHop>, ClientError> {
+        self.originate_with(prefix, next_hop, requirement, &[])
+            .await
+    }
+
+    /// Originates `prefix` with `next_hop` and `communities`.
+    ///
+    /// # Errors
+    ///
+    /// As [`IronbgpClient::originate_route`].
+    pub async fn originate_with(
+        &mut self,
+        prefix: &str,
+        next_hop: IpAddr,
+        requirement: NextHopRequirement,
+        communities: &[(u16, u16)],
+    ) -> Result<Vec<AdvertisedNextHop>, ClientError> {
         self.client
             .originate_route(OriginateRouteParams {
                 prefix: prefix.to_owned(),
                 next_hop: next_hop.to_string(),
                 origin: Origin::Igp,
-                communities: vec![],
+                communities: communities
+                    .iter()
+                    .map(|&(asn, value)| u32::from(asn) << 16 | u32::from(value))
+                    .collect(),
                 large_communities: vec![],
                 extended_communities: vec![],
                 local_pref: None,
@@ -510,6 +548,12 @@ impl NextHopHarness {
 #[must_use]
 pub fn is_failed_precondition(error: &ClientError) -> bool {
     matches!(error, ClientError::Rpc(status) if status.code() == tonic::Code::FailedPrecondition)
+}
+
+fn parse_community(text: &str, separator: char) -> (u16, u16) {
+    text.split_once(separator)
+        .and_then(|(asn, value)| Some((asn.parse().ok()?, value.parse().ok()?)))
+        .unwrap_or_else(|| panic!("unreadable community {text:?}"))
 }
 
 fn router_id(address: IpAddr) -> String {
