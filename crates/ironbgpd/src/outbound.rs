@@ -275,7 +275,7 @@ pub(crate) enum Export<A: IpAddress> {
 }
 
 /// The rest of the outbound pipeline for `best`, once transformed for a
-/// peer: what [`prepare_outbound`] and the export policy make of it, and the
+/// peer: what [`prepare_outbound_own`] and the export policy make of it, and the
 /// rules that no peer or policy may override. Shared by the send path
 /// ([`propagate_prefix`], [`propagate_prefix_v6`]) and by the check an
 /// `EXACT` origination makes before committing, so the two cannot disagree
