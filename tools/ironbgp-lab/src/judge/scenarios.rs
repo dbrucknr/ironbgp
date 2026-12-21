@@ -33,6 +33,11 @@ pub enum Scenario {
     Flips,
     /// Covering and overlapping prefixes changed independently.
     Overlap,
+    /// Blocks replaced by overlapping ones, make before break, behind a
+    /// large batch: a /24 split into /25s, into /32s, into /25s then /26s,
+    /// and by single calls, then each merged back, behind a large
+    /// withdrawal (`judge.wire.coverage`, #673).
+    Replace,
     /// Changes that land on batch boundaries (the daemon's and the driver's).
     BatchBoundary,
     /// The controller disconnects mid-batch, reconnects and sends again.
@@ -197,12 +202,13 @@ impl Scenario {
     ];
 
     /// The scenarios `--scenario all` runs, in order.
-    pub const ALL: [Scenario; 22] = [
+    pub const ALL: [Scenario; 23] = [
         Scenario::Low,
         Scenario::V4Only,
         Scenario::V6Only,
         Scenario::Refusal,
         Scenario::Overlap,
+        Scenario::Replace,
         Scenario::Flips,
         Scenario::BatchBoundary,
         Scenario::Reconnect,
@@ -236,6 +242,7 @@ impl Scenario {
             Scenario::Load => load(ctx).await,
             Scenario::Flips => flips(ctx).await,
             Scenario::Overlap => overlap(ctx).await,
+            Scenario::Replace => replace(ctx).await,
             Scenario::BatchBoundary => batch_boundary(ctx).await,
             Scenario::Reconnect => reconnect(ctx).await,
             Scenario::Flap => flap(ctx).await,
@@ -1050,6 +1057,129 @@ async fn overlap(ctx: &mut Ctx<'_>) -> Result<(), String> {
             .await?;
     }
     Ok(())
+}
+
+/// One block's replacement: what it becomes, and how the calls are made.
+struct Split {
+    block: Net,
+    /// The routes that replace the block, step by step: each step is
+    /// announced, answered, and only then is the step before it withdrawn.
+    steps: Vec<Vec<Net>>,
+    /// One RPC per route (`OriginateRoute`, `WithdrawOriginatedRoute`),
+    /// whose changes go ahead of a pending batch (ADR-082), else batch calls.
+    singly: bool,
+}
+
+/// Every prefix of length `len` inside `p`.
+fn pieces(p: Net, len: u8) -> Vec<Net> {
+    (0..1u128 << (len - p.len)).map(|i| p.nth(len, i)).collect()
+}
+
+/// The blocks `replace` works on, per family: block `k` is IPv4
+/// 198.18.(64 + k).0/24 or IPv6 2001:db8:104k::/48, and what each
+/// becomes.
+fn splits(f: Family) -> Vec<Split> {
+    let block = |k: u8| match f {
+        Family::Ipv4 => net("198.18.64.0/18").nth(24, u128::from(k)),
+        Family::Ipv6 => net("2001:db8:1040::/44").nth(48, u128::from(k)),
+    };
+    // A /24 into its /25s, into its 256 /32s; the IPv6 counterparts are a
+    // /48 into /49s, into 256 /56s.
+    let (half, hosts, quarter) = match f {
+        Family::Ipv4 => (25, 32, 26),
+        Family::Ipv6 => (49, 56, 50),
+    };
+    vec![
+        Split {
+            block: block(0),
+            steps: vec![pieces(block(0), half)],
+            singly: false,
+        },
+        Split {
+            block: block(1),
+            steps: vec![pieces(block(1), hosts)],
+            singly: false,
+        },
+        Split {
+            block: block(2),
+            steps: vec![pieces(block(2), half), pieces(block(2), quarter)],
+            singly: false,
+        },
+        Split {
+            block: block(3),
+            steps: vec![pieces(block(3), half)],
+            singly: true,
+        },
+    ]
+}
+
+/// Each block's routes from one step to the next, announcing before
+/// withdrawing, all at once and as soon as each call is answered.
+async fn replace_all(ctx: &mut Ctx<'_>, phase: &str, back: bool) -> Result<(), String> {
+    let mut chains: Vec<(Vec<Vec<Net>>, bool)> = Vec::new();
+    for f in Family::ALL {
+        for s in splits(f) {
+            let mut chain = vec![vec![s.block]];
+            chain.extend(s.steps);
+            if back {
+                chain.reverse();
+            }
+            chains.push((chain, s.singly));
+        }
+    }
+    let longest = chains.iter().map(|(c, _)| c.len()).max().unwrap_or(0);
+    for step in 1..longest {
+        for (chain, singly) in &chains {
+            let Some(new) = chain.get(step) else { continue };
+            let old = &chain[step - 1];
+            let reqs: Vec<Req> = new
+                .iter()
+                .enumerate()
+                .map(|(i, p)| Req::Announce(*p, attrs(i, 0)))
+                .chain(old.iter().map(|p| Req::Withdraw(*p)))
+                .collect();
+            if *singly {
+                ctx.driver.apply_singly(phase, reqs).await?;
+            } else {
+                // `apply` sends the announcements, waits for the answer, then
+                // sends the withdrawals.
+                ctx.step(phase, reqs).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// #673: replacing a block by overlapping routes must not uncover it at the
+/// router, however far behind the session is. The blocks first, delivered;
+/// then a large batch, and while the session is still sending it, every
+/// block replaced (make before break: the new routes answered before the
+/// old one's withdrawal is asked for); then the large batch withdrawn, and
+/// while those withdrawals are still going out, everything replaced back.
+/// `judge.wire.coverage` judges every UPDATE; it fails the run if no
+/// replacement was made while its new routes were still on their way.
+async fn replace(ctx: &mut Ctx<'_>) -> Result<(), String> {
+    for f in Family::ALL {
+        let reqs = splits(f)
+            .iter()
+            .enumerate()
+            .map(|(i, s)| Req::Announce(s.block, attrs(i, 0)))
+            .collect();
+        ctx.step("blocks", reqs).await?;
+    }
+    ctx.gap().await;
+    let (n4, n6) = sizes(ctx, POOL[0].1.min(POOL[1].1));
+    bulk(ctx, n4, n6).await?;
+    replace_all(ctx, "replace-behind-load", false).await?;
+    ctx.gap().await;
+    let b = ctx.opts.batch.max(1);
+    for (f, n) in [(Family::Ipv4, n4), (Family::Ipv6, n6)] {
+        let all: Vec<Req> = (0..n).map(|i| Req::Withdraw(large(f, i))).collect();
+        for chunk in all.chunks(b) {
+            ctx.step("unload", chunk.to_vec()).await?;
+        }
+    }
+    replace_all(ctx, "replace-back-behind-unload", true).await
 }
 
 /// ironbgpd applies a batch in runs of 16 entries
