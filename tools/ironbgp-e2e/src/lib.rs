@@ -4440,23 +4440,42 @@ async fn observe_gobgp_rib(
     ipv6: bool,
     budget: Duration,
 ) -> Result<bool, String> {
-    use tokio::io::AsyncReadExt as _;
-
-    let (program, leading) = command.split_first().expect("a command to run");
-    let mut args = leading.to_vec();
-    args.extend(["exec", container_id, "gobgp", "global", "rib", "-j"]);
+    let mut args = vec!["exec", container_id, "gobgp", "global", "rib", "-j"];
     if ipv6 {
         args.extend(["-a", "ipv6"]);
     }
+    let (success, out, err) = run_bounded(command, &args, budget)
+        .await
+        .map_err(|e| format!("observing {prefix} in {container_id}: {e}"))?;
+    gobgp_rib_holds(success, &out, &err, prefix)
+        .map_err(|e| format!("observing {prefix} in {container_id}: {e}"))
+}
+
+/// Runs `command` (normally [`DOCKER`]) followed by `args`, and returns
+/// whether it succeeded, with its standard output and error.
+///
+/// The run is given `budget`. If it has not finished by then, it is killed and
+/// reaped, and the result is an error: an observer that cannot answer in time
+/// says nothing about the state it was asked for.
+async fn run_bounded(
+    command: &[&str],
+    args: &[&str],
+    budget: Duration,
+) -> Result<(bool, Vec<u8>, Vec<u8>), String> {
+    use tokio::io::AsyncReadExt as _;
+
+    let (program, leading) = command.split_first().expect("a command to run");
+    let shown = args.join(" ");
     let mut child = tokio::process::Command::new(program)
-        .args(&args)
+        .args(leading)
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         // Should this future itself be dropped mid-run.
         .kill_on_drop(true)
         .spawn()
-        .map_err(|e| format!("could not run docker exec in {container_id}: {e}"))?;
+        .map_err(|e| format!("could not run `{program} {shown}`: {e}"))?;
     let (Some(mut stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take()) else {
         unreachable!("both are piped");
     };
@@ -4477,14 +4496,13 @@ async fn observe_gobgp_rib(
         // Kill and reap; the run's own outcome no longer matters.
         let _ = child.kill().await;
         return Err(format!(
-            "observing {prefix} in {container_id}: `docker exec gobgp global rib` did not \
-             finish within the {budget:?} left before the deadline; killed it"
+            "`{program} {shown}` did not finish within the {budget:?} left before the \
+             deadline; killed it"
         ));
     };
     let (status, out, err) =
-        finished.map_err(|e| format!("could not run docker exec in {container_id}: {e}"))?;
-    gobgp_rib_holds(status.success(), &out, &err, prefix)
-        .map_err(|e| format!("observing {prefix} in {container_id}: {e}"))
+        finished.map_err(|e| format!("could not run `{program} {shown}`: {e}"))?;
+    Ok((status.success(), out, err))
 }
 
 /// Polls through `command` until an observation shows `prefix` absent.
@@ -4607,9 +4625,14 @@ pub fn gobgp_neighbor(container: &str, neighbor: IpAddr) -> serde_json::Value {
 /// forgets a dynamic neighbor whose session ended, and then has none to give:
 /// that is not an answer either way.
 ///
+/// Only an answer that both started and finished within `timeout` counts.
+/// Each query is killed if it is still running when `timeout` runs out, so a
+/// stalled Docker or GoBGP cannot hold the wait past it (TESTING.md lessons 7
+/// and 17).
+///
 /// # Panics
 ///
-/// Panics with GoBGP's last answer if `what` has not happened in `timeout`.
+/// Panics with GoBGP's last answer if `what` has not been seen in time.
 pub async fn wait_for_gobgp_neighbor(
     container: &str,
     neighbor: IpAddr,
@@ -4618,22 +4641,49 @@ pub async fn wait_for_gobgp_neighbor(
     done: impl Fn(&serde_json::Value) -> bool,
 ) -> serde_json::Value {
     let deadline = tokio::time::Instant::now() + timeout;
+    wait_for_neighbor_by(DOCKER, container, neighbor, deadline, done)
+        .await
+        .unwrap_or_else(|e| panic!("GoBGP did not show {what} within {timeout:?}: {e}"))
+}
+
+/// [`wait_for_gobgp_neighbor`] through `command` (normally [`DOCKER`]), until
+/// `deadline`. The error carries the last answer, or why there was none.
+async fn wait_for_neighbor_by(
+    command: &[&str],
+    container: &str,
+    neighbor: IpAddr,
+    deadline: tokio::time::Instant,
+    done: impl Fn(&serde_json::Value) -> bool,
+) -> Result<serde_json::Value, String> {
+    let neighbor = neighbor.to_string();
+    let args = ["exec", container, "gobgp", "neighbor", &neighbor, "-j"];
+    let mut last = "no query finished".to_owned();
     loop {
-        let out = Command::new("docker")
-            .args(["exec", container, "gobgp", "neighbor"])
-            .args([&neighbor.to_string(), "-j"])
-            .output()
-            .expect("docker exec gobgp neighbor");
-        if let Ok(seen) = serde_json::from_slice(&out.stdout)
+        let started = tokio::time::Instant::now();
+        if started >= deadline {
+            return Err(format!("at the deadline; last answer: {last}"));
+        }
+        let (success, out, err) = run_bounded(command, &args, deadline - started).await?;
+        let finished = tokio::time::Instant::now();
+        if finished > deadline {
+            // Not evidence of the state by the deadline.
+            return Err(format!(
+                "a query finished {:?} after the deadline; last answer before it: {last}",
+                finished - deadline
+            ));
+        }
+        if success
+            && let Ok(seen) = serde_json::from_slice(&out)
             && done(&seen)
         {
-            return seen;
+            return Ok(seen);
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "GoBGP did not show {what} within {timeout:?}: {out:?}"
+        last = format!(
+            "success {success}, stdout {:?}, stderr {:?}",
+            String::from_utf8_lossy(&out).trim(),
+            String::from_utf8_lossy(&err).trim()
         );
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(Duration::from_millis(200).min(deadline - finished)).await;
     }
 }
 
@@ -9576,6 +9626,111 @@ mod tests {
             .await
             .expect_err("a failed exec is not a withdrawal");
             assert!(err.contains("No such container"), "{err}");
+        }
+    }
+
+    /// The deadline contract of `wait_for_neighbor_by` (`wait_for_gobgp_neighbor`):
+    /// a stalled query is killed at the deadline, and an answer that comes
+    /// only after it does not count. GoBGP is replaced by `sh -c SCRIPT`.
+    mod neighbor_deadline {
+        use std::net::{IpAddr, Ipv4Addr};
+        use std::path::Path;
+        use std::time::Duration;
+
+        use tokio::time::Instant;
+
+        use super::super::wait_for_neighbor_by;
+
+        const NEIGHBOR: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        const DONE: &str = r#"{"state":{"done":true}}"#;
+
+        async fn wait(script: &str, deadline: Instant) -> Result<serde_json::Value, String> {
+            wait_for_neighbor_by(
+                &["sh", "-c", script, "fake-docker"],
+                "gobgpd",
+                NEIGHBOR,
+                deadline,
+                |seen| seen["state"]["done"] == true,
+            )
+            .await
+        }
+
+        /// Codex's case on #690: a query that hangs. Before, the wait ran
+        /// `std::process::Command::output()` and blocked until it returned.
+        #[tokio::test]
+        async fn a_hung_query_is_killed_at_the_deadline() {
+            let dir = tempfile::tempdir().unwrap();
+            let pid_file = dir.path().join("pid");
+            let script = format!("echo $$ > '{}'; exec sleep 30", pid_file.display());
+            let start = Instant::now();
+            let err = wait(&script, start + Duration::from_millis(500))
+                .await
+                .expect_err("a hung query is no answer");
+            assert!(err.contains("killed"), "{err}");
+            assert!(
+                start.elapsed() < Duration::from_secs(3),
+                "{:?}",
+                start.elapsed()
+            );
+            let pid = std::fs::read_to_string(&pid_file).unwrap();
+            if cfg!(target_os = "linux") {
+                assert!(
+                    !Path::new("/proc").join(pid.trim()).exists(),
+                    "the query process {} is still there",
+                    pid.trim()
+                );
+            }
+        }
+
+        /// The second half of the finding: the right answer, but late.
+        #[tokio::test]
+        async fn an_answer_after_the_deadline_does_not_count() {
+            let start = Instant::now();
+            let script = format!("sleep 2; echo '{DONE}'");
+            let err = wait(&script, start + Duration::from_millis(300))
+                .await
+                .expect_err("an answer after the deadline is not on time");
+            assert!(err.contains("did not finish"), "{err}");
+            assert!(start.elapsed() < Duration::from_millis(1500), "not cut off");
+        }
+
+        #[tokio::test]
+        async fn an_expired_deadline_fails_without_querying() {
+            let dir = tempfile::tempdir().unwrap();
+            let ran = dir.path().join("ran");
+            let script = format!("touch '{}'; echo '{DONE}'", ran.display());
+            let err = wait(&script, Instant::now() - Duration::from_millis(1))
+                .await
+                .expect_err("no query, no answer");
+            assert!(err.contains("at the deadline"), "{err}");
+            assert!(!ran.exists(), "a query was started after the deadline");
+        }
+
+        #[tokio::test]
+        async fn not_yet_then_done_before_the_deadline_is_returned() {
+            let dir = tempfile::tempdir().unwrap();
+            let count = dir.path().join("count");
+            // Not done on the first two queries, done on the third.
+            let script = format!(
+                "echo x >> '{c}'; if [ $(wc -l < '{c}') -ge 3 ]; then echo '{DONE}'; \
+                 else echo '{{\"state\":{{}}}}'; fi",
+                c = count.display()
+            );
+            let seen = wait(&script, Instant::now() + Duration::from_secs(10))
+                .await
+                .expect("done before the deadline");
+            assert_eq!(seen["state"]["done"], true);
+        }
+
+        #[tokio::test]
+        async fn never_done_reports_the_last_answer() {
+            let err = wait(
+                "echo 'no such neighbor' >&2; exit 1",
+                Instant::now() + Duration::from_millis(600),
+            )
+            .await
+            .expect_err("never done");
+            assert!(err.contains("no such neighbor"), "{err}");
         }
     }
 
