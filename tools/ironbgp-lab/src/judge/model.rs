@@ -330,6 +330,15 @@ pub enum What {
     Link {
         up: bool,
     },
+    /// The lab held the controller's replay from `since` to this entry's
+    /// time, to read the router's table while the session was down
+    /// (`run::reads_outage`). A real controller replays at once; the read
+    /// takes longer the larger the table (12 s at FRR with 625,000 routes),
+    /// so the judge does not count that time against the speaker
+    /// (`Expected::pauses`).
+    Paused {
+        since: f64,
+    },
     /// The answer to the RPC that carried the entries `seqs` (inclusive
     /// ranges), recorded once it came, with the host time then: `ok` when
     /// the call succeeded, not when it failed or the driver cancelled it. A
@@ -369,6 +378,8 @@ pub struct Expected {
     /// When the lab had cut the link: from each `Link { up: false }` to the
     /// next `Link { up: true }` (or forever, if it was never restored).
     pub outages: Vec<(f64, f64)>,
+    /// When the lab held the controller's replay (`What::Paused`).
+    pub pauses: Vec<(f64, f64)>,
 }
 
 impl Expected {
@@ -435,6 +446,7 @@ impl Expected {
                         out.outages.push((c, e.t));
                     }
                 }
+                What::Paused { since } => out.pauses.push((*since, e.t)),
                 What::Note { .. } | What::Answered { .. } => {}
             }
         }

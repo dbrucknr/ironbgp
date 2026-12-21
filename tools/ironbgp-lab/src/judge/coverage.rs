@@ -356,7 +356,12 @@ impl Table {
                         }
                     }
                 }
-                What::Note { .. } | What::Link { .. } | What::Answered { .. } => {}
+                // `Paused` only dates a wait: the replay after it is asked for,
+                // and answered, in entries of its own.
+                What::Note { .. }
+                | What::Link { .. }
+                | What::Answered { .. }
+                | What::Paused { .. } => {}
             }
         }
         let mut index: BTreeMap<Family, BTreeMap<(u128, u8), Net>> = BTreeMap::new();

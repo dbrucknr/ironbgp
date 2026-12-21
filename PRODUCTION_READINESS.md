@@ -416,7 +416,7 @@ router kept our routes as stale after a `withdraw` stop. Since ADR-075 the drain
 **Open gate:** measure how long the target router takes to end its side after a Cease at full
 table, and set `shutdown_deadline` (and the unit's `TimeoutStopSec`) above it; until then a
 `withdraw` stop may exit 3 and leave the routes stale for the restart time. Against XRd
-vRouter 25.2 as the Graceful Restart helper (`lab/xrd-restart`, #283), each mode did what it
+vRouter 25.2 as the Graceful Restart helper ([`lab/xrd-restart`](https://github.com/dbrucknr/ironbgp/blob/66dc78f314324601b81850afa0ba6c6941ba7433/lab/xrd-restart/README.md#results), #283), each mode did what it
 intends: `withdraw` had XR remove our routes at the stop, `retain` had it keep them while the
 daemon was down. What XR then did on the new session depended on the Forwarding State bit
 (PR-7 below). This is one software release of the target router's OS, not the target router.
@@ -681,7 +681,7 @@ named and reported as such.
   removes originated routes as the session returns. Holding sessions shortens
   the gap to the first update; it does not remove it, and the daemon's downtime
   plus the hold must stay within the peer's Restart Time. Against XRd vRouter
-  25.2 (`lab/xrd-restart`, #283), with the Forwarding State bit clear (a crash,
+  25.2 ([`lab/xrd-restart`](https://github.com/dbrucknr/ironbgp/blob/66dc78f314324601b81850afa0ba6c6941ba7433/lab/xrd-restart/README.md#results), #283), with the Forwarding State bit clear (a crash,
   or `retain` without `forwarding_state_after_restart`) XR purged every stale
   route it had not yet received again shortly after the session came back: at
   the deployment's table size, most of the table, missing until the replay
@@ -698,7 +698,7 @@ named and reported as such.
   store a start began without believing its predecessor is believed only once
   every configured peer has had a session with that process (#501).
   Shown at a loopback peer (`tests/forwarding_state_after_crash.rs`) and at
-  XRd (`lab/xrd-restart`, `sigkill-retain`). **Gate before the pilot relies
+  XRd (`lab/xrd-restart`, `sigkill-retain`, linked above). **Gate before the pilot relies
   on it:** confirm the target router's stale timer (RFC 8538 §4.1), which is
   the only bound on a block withdrawn during the outage when `CompleteReplay`
   never comes; run `sigkill-retain` on the target hardware; size the store's
@@ -712,10 +712,20 @@ named and reported as such.
   **The gate before a pilot uses it has passed, on a virtual router only:**
   SIGKILL with `"replay"` at XRd vRouter 25.2.21, one run at 100k and one at
   2.9M routes (2026-12-14, PR #586,
-  [results](lab/xrd-restart/README.md#forwarding_state_after_crash--replay-xrd-vrouter-25221-2026-12-14)).
+  [results](https://github.com/dbrucknr/ironbgp/blob/66dc78f314324601b81850afa0ba6c6941ba7433/lab/xrd-restart/README.md#forwarding_state_after_crash--replay-xrd-vrouter-25221-2026-12-14)).
   No block was lifted: the table stayed whole in XR's RIB and CEF, and blocks
   withdrawn during the outage went at End-of-RIB. When the replay timeout
-  released the hold, F was 0 and XR removed what had not been replayed yet. Not
+  released the hold, F was 0 and XR removed what had not been replayed yet. That
+  lab is retired; the judge's `speaker-outage` and `slow-replay` scenarios
+  repeat the two cases, at full size with `--restart-routes` (`restart` and
+  `retain-no-f` run at FRR with 500,000 IPv4 routes; these two not yet at
+  that size, nor any at XRd). To confirm at XRd, locally:
+  `just lab-judge --router xrd --router-image "$IRONBGP_LAB_ROUTER_IMAGE"
+  --graceful-restart --scenario speaker-outage,slow-replay --restart-routes
+  2900000 --batch 10000 --replay-timeout 110 --latency-limit 600`. The two
+  times are estimates from FRR. A withdrawal that waits for End-of-RIB fails
+  `judge.latency.wire` at this size: see #703 and `lab/frr-judge/README.md`,
+  "Large tables", and don't raise `--withdraw-limit` for it. Not
   shown: a hardware router, its forwarding hardware, or another release. The
   target router's stale timer still has to be checked on that router. Removing
   the store remains (#569, open).

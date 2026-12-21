@@ -119,7 +119,7 @@ restarts. It does not change how long it waits for us.
 
 Lab records:
 [FRR](https://github.com/dbrucknr/ironbgp/blob/main/lab/frr-judge/README.md#graceful-restart---graceful-restart),
-[XRd restarts](https://github.com/dbrucknr/ironbgp/blob/main/lab/xrd-restart/README.md),
+[XRd restarts](https://github.com/dbrucknr/ironbgp/blob/66dc78f314324601b81850afa0ba6c6941ba7433/lab/xrd-restart/README.md#results) (a lab since retired),
 [XRd](https://github.com/dbrucknr/ironbgp/blob/main/lab/xrd-judge/README.md);
 Junos: [PR #659](https://github.com/dbrucknr/ironbgp/pull/659).
 

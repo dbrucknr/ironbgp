@@ -192,7 +192,34 @@ holds its sessions until the controller says its replay is complete
 (ADR-019), so it calls `CompleteReplay` at the first start (with nothing to
 replay) and after each replay to a new process, before any session. A
 `CompleteReplay` that does not answer `Released` fails the run
-(`harness.driver`).
+(`harness.driver`), except in `slow-replay`, where it must answer `TIMED_OUT`.
+
+Three restarts each change one of those settings, so they run only with
+`--graceful-restart`: `--scenario restarts` runs `withdraw-stop`
+(`shutdown_mode = "withdraw"`), `retain-no-f` (`restart` without
+`forwarding_state_after_crash`) and `slow-replay` (SIGKILL, then a replay paced
+over `replay_timeout` and 30 s more). `all` leaves them out.
+
+**Large tables.** The restart scenarios (`restart`, `speaker-outage`,
+`host-loss` and the three above) use at most 2,000 or 5,000 routes per
+family. `--restart-routes N` gives them a table of N IPv4 routes instead (up
+to 4,194,304), and IPv6 `--routes-v6` or a quarter as many. Before each stop
+the scenario waits until ironbgpd reports the whole table sent
+(`GetExportStatus`: no wanted prefix still owed, End-of-RIB sent, the
+session's queue empty), within `--latency-limit`. The time the judge spends
+reading the router while the session is down is not counted against the
+speaker. At FRR, 500,000 IPv4 and 125,000 IPv6 routes took about 7 minutes a
+scenario (`--batch 10000`).
+
+- **`--withdraw-limit` stays at its default.** A withdrawal asked for while a
+  new session sends its first table takes effect only at End-of-RIB, after
+  the whole table: 17 to 19 s in `restart` with 625,000 routes at FRR (debug
+  build), so `judge.latency.wire` fails. That is ironbgpd's delay
+  ([#703](https://github.com/dbrucknr/ironbgp/issues/703)): its fix is an
+  explicit withdrawal before End-of-RIB, not a larger limit.
+- **`--replay-timeout`** (default 60, below the Restart Time of 120) is a
+  setting of the speaker: the replay to a new process must finish within it,
+  or the restart becomes a `slow-replay`.
 
 ### What the router must do
 
@@ -208,6 +235,9 @@ updated only by RFC 8538. Both ends advertise the "N" bit at FRR (RFC 8538
 | `router-restart` | The router's BGP process restarts | It is the Restarting Speaker and kept no table from the speaker | R = 0, F = 1; the whole table, then End-of-RIB (§4.2: "The Receiving Speaker MUST send the End-of-RIB marker once it completes the initial update") |
 | `host-loss` | The speaker's host goes silent: the router's Hold Timer expires (it sends a NOTIFICATION to nobody) | As `partition-long`: with "N" exchanged (FRR) it **keeps every route, stale** (RFC 8538 §4); without (XR) it **removes them** | As `speaker-outage`: R = 1, because the restart marker is on storage that outlived the host; F = 1; the replay, then End-of-RIB |
 | `restart`, `speaker-outage` | ironbgpd stops: SIGTERM with `retain` (a Cease that is not a Hard Reset where "N" was exchanged, no NOTIFICATION otherwise; ADR-026) or SIGKILL | **Keeps every route, stale**: §4.2, "it MUST retain the routes received from the peer ... and MUST mark them as stale" (RFC 8538 §4 for the Cease). The Restart Time (120 s) bounds this while the session is down | The new process's OPEN has R = 1 (§4.1: "the Restarting Speaker MUST set the "Restart State" bit"; the restart marker, #531) and F = 1 (`CompleteReplay` came before any session, ADR-073's amendment). The replay replaces the stale routes; End-of-RIB comes only after `CompleteReplay` (ADR-062) and removes what is still stale (§4.2): the routes withdrawn, or past their expiry, while the speaker was down |
+| `withdraw-stop` | SIGTERM with `withdraw`: a Hard Reset carrying a Cease where "N" was exchanged, a Cease otherwise (ADR-026) | RFC 8538 §3.2: "Whenever a BGP speaker receives a Hard Reset, the speaker MUST terminate the BGP session following the standard procedures in [RFC4271]"; RFC 4724 §4 without "N". It **removes every route** at the stop | R = 1; F = 0, since nothing allows it ("Unless allowed via configuration", §4.1); the replay, then End-of-RIB after `CompleteReplay` |
+| `retain-no-f` | As `restart` | **Keeps every route, stale**, as for `restart` | R = 1, F = 0 (§4.1), so it "MUST immediately remove all the stale routes" at that OPEN (§4.2), and the replay installs them again; End-of-RIB after `CompleteReplay` |
+| `slow-replay` | SIGKILL | **Keeps every route, stale** | The replay timeout starts the session part way through the replay: R = 1, F = 0 (ADR-073's amendment), so the stale routes go at the OPEN (§4.2) and the rest of the replay follows. The late `CompleteReplay` answers `TIMED_OUT`; End-of-RIB comes only after it (ADR-062) |
 | `controller-restart`, `cuts`, `reconnect`, `duplicates` | It does not | nothing changes | none |
 
 So after every outage the router must hold exactly the controller's table,
@@ -227,9 +257,9 @@ and on the same conditions (`by` in `judge.json` counts what removed each).
 
 | Verdict | Fails when |
 |---|---|
-| `judge.gr.open` | an OPEN of the speaker lacks the capability, has a Restart Time other than 120, no "N" bit, families other than exactly IPv4 and IPv6 unicast, or R or F other than the table above derives (R set exactly on the OPENs a restarted process sends before its first session; F set on a re-established session, and on a process's first session when a `CompleteReplay` of that process answered `Released` before it, clear otherwise); or an OPEN of the router lacks the capability (the lab then tests nothing) |
+| `judge.gr.open` | an OPEN of the speaker lacks the capability, has a Restart Time other than 120, no "N" bit, families other than exactly IPv4 and IPv6 unicast, or R or F other than the table above derives (R set exactly on the OPENs a restarted process sends before its first session; F set on a re-established session, and on a process's first session when a `CompleteReplay` of that process answered `Released` before it and the scenario keeps `forwarding_state_after_crash`, clear otherwise); or an OPEN of the router lacks the capability (the lab then tests nothing) |
 | `judge.gr.eor.<f>` | a session has no End-of-RIB for the family from the speaker, or one sent before its process's `CompleteReplay` (ADR-062), or before every route of the table the session started with (RFC 4724 §4.1: "Once the initial update is complete ... the End-of-RIB marker MUST be sent") |
-| `judge.gr.retained.<f>` | (FRR: `restart`, `speaker-outage`, `partition-long`, `host-loss`) the router's table, read while the session was down, is not exactly what the last session left on the wire, every route marked stale, where the table above says it keeps them, or holds anything from the speaker where it says it removes them; or the final table still has a stale route |
+| `judge.gr.retained.<f>` | (FRR: `restart`, `speaker-outage`, `partition-long`, `host-loss` and the three `restarts`) the router's table, read while the session was down, is not exactly what the last session left on the wire, every route marked stale, where the table above says it keeps them, or holds anything from the speaker where it says it removes them; or the final table still has a stale route |
 
 `XRd`'s table is its BMP stream, read at the end, so `judge.gr.retained`
 runs at FRR only; at `XRd` the other verdicts hold.
@@ -247,6 +277,10 @@ it is per family, and nothing but judge verdicts:
 | `gr-no-crash-f` | the speaker without `forwarding_state_after_crash`: F = 0 after the crash though the replay was complete | `judge.gr.open` |
 | `no-complete-replay` | the controller never calls `CompleteReplay` after the restart: the replay timeout starts the session, with F = 0 (ADR-073's amendment), so the router drops the stale routes when it opens, and no End-of-RIB is ever sent (ADR-062) | `judge.gr.eor.*` (and `judge.gr.open` passes: F = 0 is what the RFC asks for there) |
 | `gr-withdraw-stop` (FRR, under `restart`) | the speaker stops with `shutdown_mode = "withdraw"`, so the router drops what it must keep | `judge.gr.retained.*` |
+| `slow-replay-baseline`, `retain-no-f-baseline`, `withdraw-stop-baseline` | none | nothing |
+| `slow-replay-no-complete` (`no-complete-replay`, under `slow-replay`) | the controller never makes the late `CompleteReplay` call, so no End-of-RIB is sent (ADR-062) | `judge.gr.eor.*` |
+| `gr-unexpected-f` (under `retain-no-f`) | the speaker with `forwarding_state_after_crash = "replay"`, which the scenario leaves out: F = 1 on a restarted process's first session | `judge.gr.open` |
+| `gr-retain-stop` (FRR, under `withdraw-stop`) | the speaker stops with `retain`, so the router keeps what it must remove | `judge.gr.retained.*` |
 | `host-loss-baseline` | none, under `host-loss` | nothing |
 | `host-loss-fresh-state` (`--mutant host-loss-fresh-state:1`, under `host-loss`) | the new container gets a new, empty state directory: the restart marker kept on storage that does not outlive the host. The new process cannot tell that it restarted, so its OPEN has R = 0 | `judge.gr.open` |
 | `host-loss-noisy` (`--mutant host-loss-noisy:1`, under `host-loss`) | the container is destroyed without silencing its side first, so the dying process's FIN or RST reaches the router: a process kill, not a host loss | `judge.host_loss` |
