@@ -190,6 +190,10 @@ pub(crate) enum Mutant {
     /// later changes already pending: it waits behind a batch's backlog, as
     /// before ADR-082.
     SingleChangesNotAhead,
+    /// A prefix offered again after it waited gets a second item in the lane:
+    /// it is offered twice in one window, as before #700 (when the item it
+    /// had before it waited turned live again beside the new one).
+    LaneItemTwice,
     /// Turns of the waiting withdrawals and of the later changes share one
     /// rotation of which family goes first, and so may lock in step.
     WaitingSharesRotation,

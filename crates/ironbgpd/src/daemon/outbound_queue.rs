@@ -957,6 +957,13 @@ impl<A: IpAddress> DirtySet<A> {
         if let Some(entry) = self.entries.get_mut(nlri)
             && entry.is_waiting()
         {
+            #[cfg(test)]
+            if super::mutants::active(super::mutants::Mutant::LaneItemTwice) {
+                // As before #700: a second item for the entry, as when the
+                // one it had before it waited turned live again.
+                self.ahead.insert(self.next_ticket, *nlri);
+                self.next_ticket += 1;
+            }
             entry.ahead = true;
             entry.ticket = self.next_ticket;
             self.next_ticket += 1;
@@ -2089,6 +2096,200 @@ mod tests {
         assert!(set.ahead.is_empty(), "{}", set.ahead.len());
         assert_eq!(set.order_len(), set.offered());
         assert_eq!(names(set.window(10)), vec![p(0)]);
+    }
+
+    /// #700: a prefix is offered at most once in a pass over the set, also
+    /// after it waited (ADR-101) and was offered again. In the lane before
+    /// #286, `set_aside` left the prefix's item there, stale, and
+    /// `offer_again` added a second one with the same `seq`, which made the
+    /// first live again: the window held the prefix twice, and the pump packed
+    /// it twice into one UPDATE. The lane now takes the item out in
+    /// `set_aside`. Both ways in: put ahead (ADR-082) and then waited, and
+    /// offered again twice. The set is the same for both families; both are
+    /// checked.
+    #[test]
+    fn a_prefix_that_waited_is_offered_once() {
+        offered_once(p);
+        offered_once(|i| {
+            Nlri::new(
+                std::net::Ipv6Addr::new(0x2001, 0xdb8, u16::from(i), 0, 0, 0, 0, 0),
+                48,
+            )
+            .unwrap()
+        });
+    }
+
+    fn offered_once<A: IpAddress>(p: impl Fn(u8) -> Nlri<A>) {
+        // Put ahead by a single change, then a withdrawal that waits, then
+        // not owed any more.
+        let mut set = DirtySet::default();
+        for i in 1..=3 {
+            set.mark(p(i), true);
+        }
+        set.put_ahead(&p(2));
+        set.set_aside(&p(2));
+        // No window between (each trims the lane's stale front items, which
+        // would hide the defect).
+        assert_eq!(set.offered(), 2);
+        set.offer_again(&p(2));
+        assert_eq!(names(set.window(10)), vec![p(2), p(1), p(3)]);
+        assert_eq!(set.offered(), 3);
+        // Waited, offered again, waited and offered again.
+        let mut set = DirtySet::default();
+        for i in 1..=3 {
+            set.mark(p(i), true);
+        }
+        for _ in 0..3 {
+            set.set_aside(&p(3));
+            set.offer_again(&p(3));
+        }
+        assert_eq!(names(set.window(10)), vec![p(3), p(1), p(2)]);
+        assert_eq!(set.offered(), 3);
+        // The lane holds one item for it, and none once it is sent.
+        assert_eq!(set.ahead.len(), 1, "{:?}", set.ahead);
+        set.remove(&p(3));
+        assert_eq!(names(set.window(10)), vec![p(1), p(2)]);
+    }
+
+    /// One operation on a [`DirtySet`], on prefix `.0` where there is one.
+    #[derive(Clone, Debug)]
+    enum SetOp {
+        Mark(u8),
+        PutAhead(u8),
+        SetAside(u8),
+        OfferAgain(u8),
+        Remove(u8),
+        /// Reads a window, and checks it. Only here and at the end: each read
+        /// trims the lane's stale front items, which may hide a defect.
+        Window,
+    }
+
+    fn set_op() -> impl proptest::strategy::Strategy<Value = SetOp> {
+        use proptest::prelude::*;
+        prop_oneof![
+            3 => (0..3u8).prop_map(SetOp::Mark),
+            2 => (0..3u8).prop_map(SetOp::PutAhead),
+            2 => (0..3u8).prop_map(SetOp::SetAside),
+            2 => (0..3u8).prop_map(SetOp::OfferAgain),
+            2 => (0..3u8).prop_map(SetOp::Remove),
+            2 => Just(SetOp::Window),
+        ]
+    }
+
+    /// The contract of a pass over the set (#700), against a plain model of
+    /// which prefixes are pending and which wait: after any sequence of
+    /// operations, a window offers each pending prefix that does not wait
+    /// exactly once, those put ahead (or offered again) before the rest, and
+    /// nothing else. `Err` names the first operation after which it did not.
+    fn offers_each_once(ops: &[SetOp]) -> Result<(), String> {
+        // Per prefix: (ahead, aside), the flags' meaning as documented on
+        // `Entry`; it waits if aside and not ahead.
+        let mut model: std::collections::BTreeMap<u8, (bool, bool)> = Default::default();
+        let mut set = DirtySet::default();
+        let check = |set: &mut DirtySet<Ipv4Addr>,
+                     model: &std::collections::BTreeMap<u8, (bool, bool)>,
+                     after: &str| {
+            let offered = names(set.window_before(usize::MAX, None));
+            let unique: BTreeSet<_> = offered.iter().copied().collect();
+            let expected: BTreeSet<_> = model
+                .iter()
+                .filter(|(_, (ahead, aside))| *ahead || !*aside)
+                .map(|(&i, _)| p(i))
+                .collect();
+            let ahead_first = offered
+                .iter()
+                .map(|n| model[&(n.prefix().ip().octets()[1])].0)
+                .collect::<Vec<_>>()
+                .windows(2)
+                .all(|w| w[0] || !w[1]);
+            if offered.len() == unique.len()
+                && unique == expected
+                && ahead_first
+                && set.offered() == expected.len()
+            {
+                Ok(())
+            } else {
+                Err(format!(
+                    "after {after}: offered {offered:?}, expected each of {expected:?} once"
+                ))
+            }
+        };
+        for (k, op) in ops.iter().enumerate() {
+            match *op {
+                SetOp::Mark(i) => {
+                    set.mark(p(i), true);
+                    model.entry(i).or_insert((false, false));
+                }
+                SetOp::PutAhead(i) => {
+                    set.put_ahead(&p(i));
+                    if let Some(e) = model.get_mut(&i).filter(|e| !e.0 && !e.1) {
+                        e.0 = true;
+                    }
+                }
+                SetOp::SetAside(i) => {
+                    set.set_aside(&p(i));
+                    if let Some(e) = model.get_mut(&i) {
+                        *e = (false, true);
+                    }
+                }
+                SetOp::OfferAgain(i) => {
+                    set.offer_again(&p(i));
+                    if let Some(e) = model.get_mut(&i).filter(|e| e.1 && !e.0) {
+                        e.0 = true;
+                    }
+                }
+                SetOp::Remove(i) => {
+                    set.remove(&p(i));
+                    model.remove(&i);
+                }
+                SetOp::Window => check(&mut set, &model, &format!("{k} ({op:?})"))?,
+            }
+        }
+        check(&mut set, &model, "the end")
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(512))]
+
+        #[test]
+        fn a_window_offers_each_prefix_that_does_not_wait_once(
+            ops in proptest::collection::vec(set_op(), 1..40)
+        ) {
+            if let Err(e) = offers_each_once(&ops) {
+                proptest::prop_assert!(false, "{}", e);
+            }
+        }
+    }
+
+    /// Negative control: with a second lane item for a prefix that goes
+    /// ahead again, as before #700, the property fails, at a fixed seed, in
+    /// the cases the property test runs.
+    #[test]
+    fn the_offered_once_property_fails_with_two_lane_items() {
+        let _on = super::super::mutants::activate(super::super::mutants::Mutant::LaneItemTwice);
+        let mut runner = proptest::test_runner::TestRunner::new_with_rng(
+            proptest::prelude::ProptestConfig {
+                cases: 512,
+                failure_persistence: None,
+                ..proptest::prelude::ProptestConfig::default()
+            },
+            proptest::test_runner::TestRng::deterministic_rng(
+                proptest::test_runner::RngAlgorithm::ChaCha,
+            ),
+        );
+        let found = runner.run(&proptest::collection::vec(set_op(), 1..40), |ops| {
+            offers_each_once(&ops).map_err(proptest::test_runner::TestCaseError::fail)
+        });
+        assert!(found.is_err(), "the property passed with two lane items");
+    }
+
+    /// Negative control: with a second lane item for a prefix that goes
+    /// ahead again, as before #700, the check fails.
+    #[test]
+    fn the_offered_once_check_fails_with_two_lane_items() {
+        let _on = super::super::mutants::activate(super::super::mutants::Mutant::LaneItemTwice);
+        let failed = std::panic::catch_unwind(a_prefix_that_waited_is_offered_once).is_err();
+        assert!(failed, "the check passed with two lane items");
     }
 
     #[test]
