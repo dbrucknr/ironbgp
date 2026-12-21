@@ -37,7 +37,7 @@ use tokio::sync::mpsc;
 use super::DaemonState;
 use super::deferral::SelectionDeferral;
 use super::mutants::{self, Mutant};
-use super::outbound_queue::{FamilyQueue, HoldLimits, Spare};
+use super::outbound_queue::{FamilyQueue, HoldLimits, PendingSpare, Spare};
 use super::overlap::{WAITING_CHECKS, WaitingSpare};
 use super::peering::{install_rov_import_term, retired};
 use super::startup_gate::StartupGate;
@@ -1612,6 +1612,31 @@ fn what_a_large_load_took_is_freed_off_the_lock() {
         FamilyQueue<Ipv4Addr>,
         FamilyQueue<Ipv6Addr>
     )>());
+}
+
+/// What the pending set of a large load took is retired by the pump off the
+/// state lock (review of #286), not freed where the load's last prefix is
+/// sent: freeing it takes time in proportion to the most that was pending.
+fn a_large_pending_set_is_retired() -> bool {
+    let load: Vec<_> = (0..5_000).map(|i| (Fam::V4.other(i), 5)).collect();
+    let mut world = World::new(1);
+    world.originate_batch(Fam::V4, &load);
+    let pending = world.state.outbound[&IpAddr::V4(PEER)].v4.changes.len();
+    assert!(
+        pending > 2 * ironbgp_rib::growing::SEGMENT_ENTRIES,
+        "the premise: {pending} pending at once, more than one segment"
+    );
+    retired::take::<()>();
+    world.drain();
+    assert!(!world.state.has_outbound_work(), "the premise: all sent");
+    retired::take::<PendingSpare>()
+}
+
+#[test]
+fn what_a_large_pending_set_took_is_freed_off_the_lock() {
+    assert!(a_large_pending_set_is_retired());
+    let _on = mutants::activate(Mutant::PendingDroppedInPlace);
+    assert!(!a_large_pending_set_is_retired(), "negative control");
 }
 
 /// What a burst of waiting withdrawals took is retired by the pump off the
