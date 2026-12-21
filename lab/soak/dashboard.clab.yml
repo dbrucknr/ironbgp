@@ -1,8 +1,8 @@
-# A live view of a soak: the observe lab's Prometheus and Grafana, on the
-# same management network, reading the run's speaker. Started and stopped by
-# `just lab-soak-dashboard RUN_DIR`. Optional: no verdict reads it, and the
-# run neither knows nor needs it. Panels of the observe lab's own router and
-# probe exporter stay empty.
+# A live view of a soak: Prometheus and Grafana on the same management
+# network, reading the run's speaker and its procmon sidecar. Started and
+# stopped by `just lab-soak-dashboard RUN_DIR`. Optional: no verdict reads it,
+# and the run neither knows nor needs it. The flow diagram's router-side
+# figures stay empty: the soak's router has no exporter.
 
 name: ironbgp-soak-dashboard
 
@@ -26,8 +26,8 @@ topology:
       image: ${IRONBGP_OBS_GRAFANA_IMAGE:=grafana/grafana@sha256:70d9599b186ce287be0d2c5ba9a78acb2e86c1a68c9c41449454d0fc3eeb84e8}
       binds:
         - grafana/datasource.yml:/etc/grafana/provisioning/datasources/prometheus.yml:ro
-        - ../observe/grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
-        - ../observe/grafana/dashboards:/var/lib/grafana/dashboards:ro
+        - grafana/dashboards.yml:/etc/grafana/provisioning/dashboards/dashboards.yml:ro
+        - grafana/dashboards:/var/lib/grafana/dashboards:ro
       env:
         GF_AUTH_ANONYMOUS_ENABLED: "true"
         GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer

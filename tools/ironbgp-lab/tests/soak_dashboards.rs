@@ -1,7 +1,7 @@
-//! The observe lab's provisioned Grafana dashboards (`lab/observe/grafana/`)
+//! The soak dashboard's provisioned Grafana dashboards (`lab/soak/grafana/`)
 //! are valid JSON, use the provisioned datasource, and the flow diagram's
 //! canvas refers only to fields its own queries produce. Each of those
-//! queries appears, verbatim, in `lab/observe/FLOW-DIAGRAM.md`'s mapping
+//! queries appears, verbatim, in `lab/soak/FLOW-DIAGRAM.md`'s mapping
 //! table, so the document cannot drift from what the panel shows. That
 //! Grafana renders the panels is checked in the lab itself (FLOW-DIAGRAM.md,
 //! "How it was checked").
@@ -11,12 +11,12 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-fn observe() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lab/observe")
+fn soak() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lab/soak")
 }
 
 fn dashboards() -> Vec<(String, Value)> {
-    let dir = observe().join("grafana/dashboards");
+    let dir = soak().join("grafana/dashboards");
     let mut out: Vec<(String, Value)> = std::fs::read_dir(&dir)
         .unwrap()
         .map(|e| e.unwrap().path())
@@ -32,11 +32,9 @@ fn dashboards() -> Vec<(String, Value)> {
     out
 }
 
-/// The uid of the datasource `grafana/provisioning/datasources/` provisions.
+/// The uid of the datasource `grafana/datasource.yml` provisions.
 fn provisioned_datasource_uid() -> String {
-    let yml =
-        std::fs::read_to_string(observe().join("grafana/provisioning/datasources/prometheus.yml"))
-            .unwrap();
+    let yml = std::fs::read_to_string(soak().join("grafana/datasource.yml")).unwrap();
     let uids: Vec<&str> = yml
         .lines()
         .filter_map(|l| l.trim().strip_prefix("uid:"))
@@ -81,6 +79,61 @@ fn dashboards_parse_and_use_the_provisioned_datasource() {
             }
         }
     }
+}
+
+/// Every string in `v`, at any depth.
+fn strings<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
+    match v {
+        Value::String(s) => out.push(s),
+        Value::Array(a) => a.iter().for_each(|x| strings(x, out)),
+        Value::Object(o) => o.values().for_each(|x| strings(x, out)),
+        _ => {}
+    }
+}
+
+/// The dashboard uids `text` links to: Grafana's `/d/<uid>` path.
+fn linked_uids(text: &str) -> Vec<String> {
+    text.split("/d/")
+        .skip(1)
+        .map(|rest| {
+            rest.chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                .collect()
+        })
+        .collect()
+}
+
+/// Every link to a dashboard, in the dashboards themselves (dashboard,
+/// panel and data links, text panels) and in the soak's documents, names one
+/// that is provisioned.
+#[test]
+fn links_to_dashboards_name_a_provisioned_one() {
+    let all = dashboards();
+    let uids: BTreeSet<&str> = all
+        .iter()
+        .map(|(_, d)| d["uid"].as_str().unwrap())
+        .collect();
+    let mut links = Vec::new();
+    for (file, dash) in &all {
+        let mut found = Vec::new();
+        strings(dash, &mut found);
+        for uid in found.into_iter().flat_map(linked_uids) {
+            links.push((file.clone(), uid));
+        }
+    }
+    assert!(!links.is_empty(), "the flow dashboard links to the other");
+    for doc in ["FLOW-DIAGRAM.md", "README.md"] {
+        let text = std::fs::read_to_string(soak().join(doc)).unwrap();
+        links.extend(linked_uids(&text).into_iter().map(|u| (doc.to_owned(), u)));
+    }
+    let stale: Vec<_> = links
+        .iter()
+        .filter(|(_, uid)| !uids.contains(uid.as_str()))
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "links to no dashboard of {uids:?}: {stale:?}"
+    );
 }
 
 /// Every field name an element of `el` (and the elements inside it) reads,
@@ -237,7 +290,7 @@ fn the_flow_canvas_reads_only_its_own_queries() {
 /// its exact query, and nothing else.
 #[test]
 fn flow_diagram_doc_lists_every_query_verbatim() {
-    let doc = std::fs::read_to_string(observe().join("FLOW-DIAGRAM.md")).unwrap();
+    let doc = std::fs::read_to_string(soak().join("FLOW-DIAGRAM.md")).unwrap();
     let dash = flow();
     let canvas = panels(&dash)
         .into_iter()

@@ -81,7 +81,7 @@ topology:
       network-mode: container:bulk
       cmd: python3 /lab/procmon.py --port 9101 --bgp-port 179 --comm ironbgpd
       binds:
-        - ../observe/hosts/procmon.py:/lab/procmon.py:ro
+        - ../common/hosts/procmon.py:/lab/procmon.py:ro
         - /proc:/host/proc:ro
 
     urgentmon:
@@ -90,7 +90,7 @@ topology:
       network-mode: container:urgent
       cmd: python3 /lab/procmon.py --port 9101 --bgp-port 179 --comm ironbgpd
       binds:
-        - ../observe/hosts/procmon.py:/lab/procmon.py:ro
+        - ../common/hosts/procmon.py:/lab/procmon.py:ro
         - /proc:/host/proc:ro
 
     prometheus:

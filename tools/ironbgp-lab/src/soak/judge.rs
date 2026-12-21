@@ -397,7 +397,7 @@ pub(super) struct Probes {
     pub received: BTreeMap<String, Vec<f64>>,
 }
 
-/// Feeds the probe logs to the observe lab's judgement in the order of their
+/// Feeds the probe logs to the live probe judgement (`crate::live`) in the order of their
 /// times, each mark before the probes sent after it.
 pub(super) fn probes(dir: &Path, asks: &[Ask], settle: f64) -> Result<Probes, String> {
     let pairs = [

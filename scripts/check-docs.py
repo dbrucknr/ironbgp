@@ -233,20 +233,31 @@ def figure_checks() -> list:
 
 
 def lab_build_checks() -> list:
-    """The observe lab measures the daemon, so its image must be a release
-    build: the Dockerfile defaults to debug, and a debug daemon's pump and lock
-    figures describe the build, not the daemon. Every documented build of the
-    ironbgpd stage in its README must ask for the release profile."""
-    readme = ROOT / "lab/observe/README.md"
-    text = readme.read_text(encoding="utf-8").replace("\\\n", " ")
-    builds = [line for line in text.splitlines() if "docker build" in line and "ironbgpd" in line]
-    if not builds:
-        return [f"{readme.relative_to(ROOT)}: no `docker build` of ironbgpd found"]
-    return [
-        f"{readme.relative_to(ROOT)}: `{line.strip()}` lacks --build-arg CARGO_PROFILE=release"
-        for line in builds
-        if "CARGO_PROFILE=release" not in line
-    ]
+    """The soak measures the daemon (latency, memory, the dashboard's pump and
+    lock figures), so its image must be a release build: the Dockerfile
+    defaults to debug, and a debug daemon's figures describe the build, not
+    the daemon (TESTING.md lesson 14). Every `docker build` of the ironbgpd
+    stage in the `lab-soak` recipes must ask for the release profile."""
+    justfile = ROOT / "Justfile"
+    recipes, current = {}, None
+    for line in justfile.read_text(encoding="utf-8").splitlines():
+        m = re.match(r"^([a-z][\w-]*)\b[^=]*:(?!=)", line)
+        if m:
+            current = m.group(1)
+            recipes[current] = []
+        elif current and line.startswith((" ", "\t")):
+            recipes[current].append(line)
+    errors = []
+    for name in ("lab-soak", "lab-soak-controls"):
+        builds = [l for l in recipes.get(name, []) if "docker build" in l and "ironbgpd" in l]
+        if not builds:
+            errors.append(f"Justfile: recipe {name} has no `docker build` of ironbgpd")
+        errors += [
+            f"Justfile: {name}: `{l.strip()}` lacks --build-arg CARGO_PROFILE=release"
+            for l in builds
+            if "CARGO_PROFILE=release" not in l
+        ]
+    return errors
 
 
 # Rust items a citation may name. A name that starts with `test_` or `prop_`

@@ -1,5 +1,5 @@
 //! Replays of probe logs through the live judgement (`ironbgp_lab::live`,
-//! the observe lab's exporter), each requiring its results to equal what a
+//! the soak's and the probe exporter's), each requiring its results to equal what a
 //! run's report computes from the same logs (`live::offline`: `probe::parse`,
 //! `block_window`, `unblock_window`).
 //!

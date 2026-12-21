@@ -39,8 +39,8 @@ agreed to.
 
 ## Topology
 
-The standard `lab/frr-block` topology, deployed with the observe lab's
-speaker configuration so that `grpcurl` can ask the daemon about a prefix:
+The standard `lab/frr-block` topology, deployed with
+`lab/common/speaker/ironbgpd-metrics.toml` so that `grpcurl` can ask the daemon about a prefix:
 
 ```text
                        speaker: ironbgpd, AS 64496
@@ -69,7 +69,7 @@ Deploy (from `lab/frr-block`):
 
 ```sh
 export CLAB_LABDIR_BASE=/tmp
-IRONBGP_LAB_SPEAKER_CONF=../observe/speaker/ironbgpd.toml containerlab deploy -t topology.clab.yml
+IRONBGP_LAB_SPEAKER_CONF=../common/speaker/ironbgpd-metrics.toml containerlab deploy -t topology.clab.yml
 ironbgp() { docker exec clab-ironbgp-frr-block-speaker ironbgp "$@"; }
 ironbgp peer list
 ```

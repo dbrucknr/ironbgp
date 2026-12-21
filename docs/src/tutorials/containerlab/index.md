@@ -641,14 +641,10 @@ Linux, Cisco XRd, BIRD) are not in the lab yet.
 
 ### Watch it live
 
-`lab/observe` is this cEOS lab with Prometheus, Grafana and gnmic beside it:
-ironbgpd's metrics scraped every second, its process and BGP socket from
-`/proc` and `ss`, block and unblock latency judged live from the probe logs
-as the automated run judges them, and the router's
-BGP state and prefix counts pushed over gNMI as they change, all on one
-dashboard at `http://127.0.0.1:3000`. Its
-[README](https://github.com/dbrucknr/ironbgp/blob/main/lab/observe/README.md)
-explains each panel and how to keep a run's data.
+`just lab-soak-dashboard RUN_DIR` puts a running soak on a Grafana dashboard
+at `http://127.0.0.1:3000`: ironbgpd's metrics scraped every second, and its
+process and BGP socket from `/proc` and `ss`
+([lab/soak](https://github.com/dbrucknr/ironbgp/blob/main/lab/soak/README.md)).
 
 ## 9. Clean up
 

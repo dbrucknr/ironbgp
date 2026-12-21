@@ -40,8 +40,8 @@ rather than start half right.
 
 ## Topology
 
-The standard `lab/frr-block` topology, with the observe lab's speaker
-configuration so that metrics are reachable:
+The standard `lab/frr-block` topology, with
+`lab/common/speaker/ironbgpd-metrics.toml` so that metrics are reachable:
 
 ```text
                         speaker: ironbgpd, AS 64496
@@ -58,7 +58,7 @@ Deploy (from `lab/frr-block`):
 
 ```sh
 export CLAB_LABDIR_BASE=/tmp
-IRONBGP_LAB_SPEAKER_CONF=../observe/speaker/ironbgpd.toml containerlab deploy -t topology.clab.yml
+IRONBGP_LAB_SPEAKER_CONF=../common/speaker/ironbgpd-metrics.toml containerlab deploy -t topology.clab.yml
 ironbgp() { docker exec clab-ironbgp-frr-block-speaker ironbgp "$@"; }
 ironbgp peer list
 ```
