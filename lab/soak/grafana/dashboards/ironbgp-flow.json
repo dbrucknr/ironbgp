@@ -1,7 +1,7 @@
 {
   "uid": "ironbgp-soak-flow",
   "title": "ironbgp lab: flow",
-  "description": "lab/observe: the flow model's stages, live (FLOW-DIAGRAM.md).",
+  "description": "lab/soak: the flow model's stages, live (FLOW-DIAGRAM.md).",
   "tags": [
     "ironbgp",
     "lab"
@@ -34,14 +34,14 @@
     {
       "title": "daemon, host and router",
       "type": "link",
-      "url": "/d/ironbgp-observe"
+      "url": "/d/ironbgp-soak"
     }
   ],
   "panels": [
     {
       "type": "canvas",
       "title": "Flow: where the work is waiting (live)",
-      "description": "The flow model's chain (docs: How ironbgp works > The flow model), drawn live. Each box is a stage, coloured by the fraction of the last 5 s it spent at its bound (saturation boxes) or by whether it holds work (backlog boxes); grey boxes and dashed arrows have no metric today. Each arrow is coloured blue when work moved through it in the last 5 s and labelled with its rate. The blockage is the last red box going downstream. lab/observe/FLOW-DIAGRAM.md gives each value's metric, query and threshold.",
+      "description": "The flow model's chain (docs: How ironbgp works > The flow model), drawn live. Each box is a stage, coloured by the fraction of the last 5 s it spent at its bound (saturation boxes) or by whether it holds work (backlog boxes); grey boxes and dashed arrows have no metric today. Each arrow is coloured blue when work moved through it in the last 5 s and labelled with its rate. The blockage is the last red box going downstream. lab/soak/FLOW-DIAGRAM.md gives each value's metric, query and threshold.",
       "datasource": {
         "type": "prometheus",
         "uid": "ironbgp-soak-prometheus"
@@ -1520,7 +1520,7 @@
               "config": {
                 "text": {
                   "mode": "fixed",
-                  "fixed": "Box colour, over the last 5 s.  Saturation boxes: green = never at the stage's bound, amber = at it some of the time, red = at it at least half the time (the stage limited the flow more often than not).  Backlog boxes (no enforced bound): green = empty, amber = holding work; never red.  Grey = no metric for the box (or no data).  Arrows: blue = something flowed in the last 5 s, grey = nothing; dashed = no metric.  Read downstream: the blockage is the last red box; boxes upstream of it fill, boxes after it idle.  lab/observe/FLOW-DIAGRAM.md maps every value to its metric."
+                  "fixed": "Box colour, over the last 5 s.  Saturation boxes: green = never at the stage's bound, amber = at it some of the time, red = at it at least half the time (the stage limited the flow more often than not).  Backlog boxes (no enforced bound): green = empty, amber = holding work; never red.  Grey = no metric for the box (or no data).  Arrows: blue = something flowed in the last 5 s, grey = nothing; dashed = no metric.  Read downstream: the blockage is the last red box; boxes upstream of it fill, boxes after it idle.  lab/soak/FLOW-DIAGRAM.md maps every value to its metric."
                 },
                 "align": "left",
                 "valign": "top",

@@ -15,7 +15,9 @@ the soak:
 - `procmon.py` and `burst.py`, which the soak, the xrd lab and the learning
   labs use, are in `lab/common/hosts/`; observe's speaker configuration
   (metrics and reflection on) is `lab/common/speaker/ironbgpd-metrics.toml`;
-- `observe_dashboards.rs` is `soak_dashboards.rs`, on `lab/soak`;
+- `observe_dashboards.rs` is `soak_dashboards.rs`, on `lab/soak`; it now also
+  checks that every link to a dashboard names a provisioned one;
+- `burst.py` defaults to `lab/frr-block`'s speaker, not observe's;
 - `scripts/check-docs.py` checks that the `lab-soak` recipes build ironbgpd
   release (TESTING.md lesson 14), instead of observe's README.
 

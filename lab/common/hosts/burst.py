@@ -30,7 +30,7 @@ are /32s from --range: by default 198.18.0.0/15 (RFC 2544, benchmarking;
 131,070 routes), or for more a larger range such as 100.64.0.0/10 (RFC 6598,
 shared address space), so nothing here names a real network.
 
-Environment: IRONBGP_ADDRESS (default http://clab-ironbgp-observe-speaker:51200),
+Environment: IRONBGP_ADDRESS (default http://clab-ironbgp-frr-block-speaker:51200),
 IRONBGP_OBS_CLI (default `ironbgp`), IRONBGP_OBS_PROBE_URL (default
 http://127.0.0.1:9102). Lab only.
 """
@@ -52,7 +52,7 @@ BLOCK_COMMUNITY = "64496:666"
 BLOCK_COMMUNITY_U32 = 64496 << 16 | 666
 NEXT_HOP = {4: "198.51.100.2", 6: "::"}
 
-ADDRESS = os.environ.get("IRONBGP_ADDRESS", "http://clab-ironbgp-observe-speaker:51200")
+ADDRESS = os.environ.get("IRONBGP_ADDRESS", "http://clab-ironbgp-frr-block-speaker:51200")
 CLI = os.environ.get("IRONBGP_OBS_CLI", "ironbgp")
 PROBE = os.environ.get("IRONBGP_OBS_PROBE_URL", "http://127.0.0.1:9102")
 

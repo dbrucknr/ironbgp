@@ -72,7 +72,7 @@ lock.
   router's RIB → FIB box: gNMI gives the router's installed count (a gauge)
   and no add or remove counters, so that arrow is labelled "net Δ installed"
   with its sign (negative while withdrawing) and coloured by its absolute
-  value. `observe_dashboards.rs` rejects a colour taken from `deriv()`,
+  value. `soak_dashboards.rs` rejects a colour taken from `deriv()`,
   `delta()` or `idelta()` without `abs()`.
 - **The event loop + state lock box** is coloured by **waiting for the lock,
   not by how long it was held**, and says so. A lock held 98 % of the time
