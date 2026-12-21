@@ -825,25 +825,52 @@ fn describe(
 /// Counts, per family, removals made while a route that replaces them was
 /// still on its way: a `Withdraw` of `h` requested after an announcement of
 /// another prefix overlapping `h` was answered, and while that prefix was in
-/// the table, but before the router received it. Only then could a
-/// withdrawal overtake its replacement (#673).
+/// the table, but before the router received it; and the router held `h`
+/// when the withdrawal was asked for and later received its withdrawal on
+/// the same session. Only then could a withdrawal overtake its replacement
+/// (#673): a block the router never got, or got only after, tests nothing.
 fn replacements(table: &Table, cap: &Capture, tally: &mut BTreeMap<Family, Tally>) {
     let mut arrivals: HashMap<Net, Vec<f64>> = HashMap::new();
+    // Each prefix's UPDATEs from the speaker, in order: (time, stream,
+    // announced).
+    let mut events: HashMap<Net, Vec<(f64, u64, bool)>> = HashMap::new();
     for m in &cap.msgs {
-        if let Kind::Update { announced, .. } = &m.kind
+        if let Kind::Update {
+            withdrawn,
+            announced,
+        } = &m.kind
             && m.from_speaker
         {
+            for p in withdrawn {
+                events.entry(*p).or_default().push((m.t, m.stream, false));
+            }
             for (p, _) in announced {
                 arrivals.entry(*p).or_default().push(m.t);
+                events.entry(*p).or_default().push((m.t, m.stream, true));
             }
         }
     }
+    // The router held `h` at `t` (its last UPDATE before `t` announced it)
+    // and then received a withdrawal of it on that session.
+    let held_then_withdrawn = |h: &Net, t: f64| {
+        let Some(ev) = events.get(h) else {
+            return false;
+        };
+        let Some(&(_, stream, true)) = ev.iter().rev().find(|e| e.0 < t) else {
+            return false;
+        };
+        ev.iter().any(|e| e.0 >= t && e.1 == stream && !e.2)
+    };
     for (h, hist) in &table.hist {
         let f = h.family();
         let Some(index) = table.index.get(&f) else {
             continue;
         };
-        for w in hist.intents.iter().filter(|i| !i.add) {
+        for w in hist
+            .intents
+            .iter()
+            .filter(|i| !i.add && held_then_withdrawn(h, i.req))
+        {
             let pending = overlapping(index, h)
                 .into_iter()
                 .map(|k| key_net(f, k))
@@ -1305,6 +1332,25 @@ mod tests {
         let c = one(&busy);
         assert!(c.pass, "{c:?}");
         assert_eq!(c.detail["replacements_with_pieces_pending"], 1);
+        // The block never reached the router (its announcement merged away
+        // before it was sent): the /24's withdrawal had nothing to overtake,
+        // so the run tested nothing. Likewise when the router got the block
+        // only after the withdrawal was asked for, or never got the
+        // withdrawal.
+        let never = capture(&[(21.0, &[], &["198.18.1.0/25", "198.18.1.128/25"])]);
+        let late = capture(&[
+            (20.5, &[], &["198.18.1.0/24"]),
+            (21.0, &[], &["198.18.1.0/25", "198.18.1.128/25"]),
+            (21.5, &["198.18.1.0/24"], &[]),
+        ]);
+        let kept = capture(&[
+            (1.0, &[], &["198.18.1.0/24"]),
+            (21.0, &[], &["198.18.1.0/25", "198.18.1.128/25"]),
+        ]);
+        for cap in [&never, &late, &kept] {
+            let c = one(cap);
+            assert!(!c.pass && c.reason.contains("tested nothing"), "{c:?}");
+        }
     }
 
     #[test]
