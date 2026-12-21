@@ -746,7 +746,7 @@ impl Driver {
     }
 
     /// Waits until ironbgpd says it has handed the router's session the
-    /// whole wanted table ([`TableSent`]). A pacing step, not a verdict: a
+    /// whole wanted table (`TableSent`). A pacing step, not a verdict: a
     /// scenario that stops ironbgpd before then cuts the table short, and
     /// the next session's verdicts judge a table that was never whole.
     /// Returns the seconds it took.
