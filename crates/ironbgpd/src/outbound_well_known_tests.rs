@@ -314,7 +314,7 @@ fn sent_v4(specs: &[Spec], edit: Edit, peer_type: PeerType) -> BTreeMap<String, 
             LOCAL_AS,
             PUBLIC_AS,
             &BTreeSet::new(),
-            Ipv4Addr::new(192, 0, 2, 1),
+            Some(Ipv4Addr::new(192, 0, 2, 1)),
             NextHopTreatment::from(false),
             false,
         );
@@ -549,7 +549,7 @@ fn a_change_in_eligibility_is_sent() {
             LOCAL_AS,
             PUBLIC_AS,
             &BTreeSet::new(),
-            Ipv4Addr::new(192, 0, 2, 1),
+            Some(Ipv4Addr::new(192, 0, 2, 1)),
             NextHopTreatment::from(false),
             false,
         );
