@@ -65,6 +65,7 @@ has a control beside it: a mutant that puts the regression back and must make th
 | Loc-RIB searches for an insert or withdrawal | One, and one more to remove the last candidate (#522) | `ironbgp_rib::loc_rib::probe_tests` |
 | Attribute encodings while grouping | One for each run of routes with the same attributes (#509) | `outbound::grouping_cost_tests` |
 | Outbound gauge registrations for a session | Eight at its start, none per pump turn (#509) | `daemon::outbound_gauge_cost_tests` |
+| Records of the waiting withdrawals' turns looked at, 20,000 waiting | One for each that stops waiting; one when a turn is first served, none after (ADR-101, review of #674) | `daemon::overlap_tests` |
 
 ## Tests that start the daemon
 

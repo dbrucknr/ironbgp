@@ -57,7 +57,7 @@ use super::mrai::MraiTracker;
 use super::outbound_queue::{
     EndOfRibStatus, FamilyQueue, HOLD_TIME, HoldBudget, HoldLimits, Revisit, WalkMode, Work,
 };
-use super::walk::visit_owes;
+use super::walk::{held_before, visit_owes};
 use crate::outbound::{
     NotSent, OutboundDecision, Verdict, WithheldBy, export_verdict_v4, export_verdict_v6,
     verdict_kind,
@@ -505,7 +505,7 @@ fn status<A: IpAddress>(
     let send = matches!(verdict, Verdict::Send(_));
     let revisit = queue.revisits(&nlri).find(|&r| {
         let (Revisit::Walk(mode) | Revisit::FollowUp(mode)) = r;
-        let was_held = mode != WalkMode::Initial && held.is_some();
+        let was_held = held_before(mode, adj, &nlri);
         visit_owes(mode, was_held, verdict_kind(&verdict, held), send)
     });
     match (queue.pending_entry(&nlri), revisit) {
@@ -517,7 +517,8 @@ fn status<A: IpAddress>(
         (Some((work, _)), _) if owes || revisit.is_some() => {
             let stage = match work {
                 Work::Walk => proto::ExportQueue::Walked,
-                Work::Later => proto::ExportQueue::Changes,
+                // A withdrawal that waits is still listed with the changes.
+                Work::Later | Work::Waiting => proto::ExportQueue::Changes,
             };
             let announce = if revisit.is_some() {
                 send
