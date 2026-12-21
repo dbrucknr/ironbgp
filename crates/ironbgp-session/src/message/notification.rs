@@ -71,9 +71,13 @@ pub enum NotificationError {
     OpenMessage(OpenMsgError),
     /// Error code 3 — problems with an UPDATE message.
     UpdateMessage(UpdateMsgError),
-    /// Error code 4 — no KEEPALIVE or UPDATE received within the hold time.
+    /// Error code 4 subcode 0 — no KEEPALIVE or UPDATE received within the
+    /// hold time. A received code 4 with any other subcode is
+    /// [`Self::Unknown`], so the peer's subcode is logged as sent.
     HoldTimerExpired,
-    /// Error code 5 subcode 0 — FSM error, unspecified.
+    /// Error code 5 subcode 0 — FSM error, unspecified. A received code 5
+    /// with a subcode RFC 6608 does not register (4 to 255) is
+    /// [`Self::Unknown`].
     FsmError,
     /// Error code 5 subcode 1 — unexpected message received in `OpenSent`
     /// state (RFC 4271 §6.5).
@@ -91,7 +95,9 @@ pub enum NotificationError {
     /// `SendHoldTime` (RFC 9687). The subcode "is set to 0 and is not used",
     /// and no data is appended (§6).
     SendHoldTimerExpired,
-    /// Any (code, subcode) pair not recognised above.
+    /// Any (code, subcode) pair not recognised above, including an
+    /// unregistered subcode of Hold Timer Expired or Finite State Machine
+    /// Error.
     Unknown { code: u8, subcode: u8 },
 }
 
@@ -101,12 +107,16 @@ impl NotificationError {
             1 => Self::MessageHeader(MsgHeaderError::from_u8(subcode)),
             2 => Self::OpenMessage(OpenMsgError::from_u8(subcode)),
             3 => Self::UpdateMessage(UpdateMsgError::from_u8(subcode)),
-            4 => Self::HoldTimerExpired,
+            // RFC 4271 §4.5 defines no subcode for Hold Timer Expired, so only
+            // 0 (Unspecific) is the variant; any other is kept as received.
+            4 if subcode == 0 => Self::HoldTimerExpired,
+            // RFC 6608 §3 registers 0 to 3; 4 to 255 are kept as received.
             5 => match subcode {
+                0 => Self::FsmError,
                 1 => Self::FsmErrorOpenSent,
                 2 => Self::FsmErrorOpenConfirm,
                 3 => Self::FsmErrorEstablished,
-                _ => Self::FsmError,
+                _ => Self::Unknown { code, subcode },
             },
             6 => Self::Cease(CeaseError::from_u8(subcode)),
             8 => Self::SendHoldTimerExpired,
@@ -962,22 +972,34 @@ mod tests {
         }
     }
 
-    /// The same documented promise for the two codes whose unassigned
-    /// subcodes are not kept today: Hold Timer Expired defines none (RFC 4271
-    /// §4.5) and the FSM registry stops at 3 (RFC 6608 §3). A received (4, 5)
-    /// is read as `HoldTimerExpired` and a (5, 4) as `FsmError`, so both are
-    /// logged and re-encoded with subcode 0, not the octet the peer sent.
-    /// RFC 4271 says only what a sender uses; nothing in it is broken, but
-    /// the type's documentation is.
+    /// The same documented promise for Hold Timer Expired, which defines no
+    /// subcode (RFC 4271 §4.5), and the FSM Error subcodes RFC 6608 §3 does
+    /// not register (4 to 255). Until 2026-12-20 a received (4, 1) was read as
+    /// `HoldTimerExpired` and a (5, 4) as `FsmError`, so both were logged and
+    /// re-encoded with subcode 0: this test failed with `left: (4, 0)` and
+    /// `right: (4, 1)`.
     #[test]
-    #[ignore = "possible defect: unassigned subcodes of codes 4 and 5 are read as subcode 0, \
-                against NotificationError's documented promise to keep them"]
     fn unassigned_hold_timer_and_fsm_subcodes_are_kept_as_received() {
         for wire in [[4, 1], [4, 255], [5, 4], [5, 255]] {
             let mut cur = Cursor::new(&wire);
             let received = NotificationMessage::decode(&mut cur).unwrap();
+            assert_eq!(
+                received.error,
+                NotificationError::Unknown {
+                    code: wire[0],
+                    subcode: wire[1]
+                },
+                "{wire:?}"
+            );
             assert_eq!(received.error.codes(), (wire[0], wire[1]), "{wire:?}");
+            assert_eq!(&received.encode()[19..], &wire, "{wire:?}");
         }
+        // The code is still named, so the log line says what kind of error.
+        let wire = [4, 1];
+        let mut cur = Cursor::new(&wire);
+        let n = NotificationMessage::decode(&mut cur).unwrap();
+        assert_eq!(n.error.code_name(), "Hold Timer Expired");
+        assert_eq!(n.names().to_string(), "Hold Timer Expired/Unknown");
     }
 
     // ── RFC 9003 shutdown message helpers ─────────────────────────────────────

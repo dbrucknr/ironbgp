@@ -1,9 +1,10 @@
-## 2026-12-20 (tests: NOTIFICATION codes and path attribute flags pinned to the IANA registries; the max-prefix latch and confederation RR stripping tested)
+## 2026-12-20 (ironbgp-session: a received NOTIFICATION keeps an unregistered Hold Timer Expired or FSM Error subcode; NOTIFICATION codes and path attribute flags pinned to the IANA registries; the max-prefix latch and confederation RR stripping tested)
 
 The NOTIFICATION codes and subcodes were tested only by round trips, and
 decode mirrors encode, so a variant given the wrong number would still pass.
 The rows the RFC tables marked "wire value untested" or "untested" now cite
-tests. No production code changed.
+tests. One defect the new tests found is fixed; nothing else in production
+code changed.
 
 - `ironbgp-session`: every NOTIFICATION variant is compared with a table
   typed in by hand from the IANA "BGP Error (Notification) Codes" registry and
@@ -13,10 +14,20 @@ tests. No production code changed.
   (unassigned, deprecated or reserved subcodes, codes 7 and 9, unassigned
   codes) are kept in `Unknown` and re-encoded unchanged; Send Hold Timer
   Expired ignores its subcode, as RFC 9687 §6 says.
-- Found: a received Hold Timer Expired with a non-zero subcode, or an FSM
-  Error with an unassigned subcode (4 to 255), is read as subcode 0, against
-  `NotificationError`'s promise to keep unlisted values. Logged and pinned by
-  an ignored test, `unassigned_hold_timer_and_fsm_subcodes_are_kept_as_received`.
+- Fixed: a received Hold Timer Expired with a non-zero subcode, or an FSM
+  Error with a subcode RFC 6608 does not register (4 to 255), was read as
+  subcode 0, against `NotificationError`'s promise to keep unlisted values,
+  so the log's `error_subcode` and a re-encoding showed 0 instead of what the
+  peer sent. Both are now `NotificationError::Unknown` with the peer's code
+  and subcode (named "Hold Timer Expired/Unknown" and so on). Nothing reacts
+  to them differently: the RFC 4486 §4 retry bound and Graceful Restart
+  retention treat them as they treat subcode 0. Send Hold Timer Expired
+  still ignores its subcode (RFC 9687 §6, "not used").
+  `unassigned_hold_timer_and_fsm_subcodes_are_kept_as_received` failed before
+  the fix (`left: (4, 0)`, `right: (4, 1)`);
+  `an_unregistered_hold_timer_or_fsm_subcode_refuses_retry_as_subcode_0_does`
+  and `received_hold_timer_expired_is_handled_alike_whatever_its_subcode`
+  check that the reactions are unchanged.
 - `ironbgp-session`: each of the 18 path attribute variants the encoder writes
   is checked as exact octets (Attribute Flags, Type Code, length, value)
   against the IANA "BGP Path Attributes" registry and the flags each RFC
