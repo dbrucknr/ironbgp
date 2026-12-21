@@ -77,7 +77,7 @@ pub enum Reset {
     /// "withdraw"` (ADR-026): a Hard Reset carrying a Cease to a peer that
     /// exchanged the "N" bit, a Cease otherwise. RFC 8538 §3.2: "Whenever a
     /// BGP speaker receives a Hard Reset, the speaker MUST terminate the BGP
-    /// session following the standard procedures in [RFC4271]"; without
+    /// session following the standard procedures in \[RFC4271\]"; without
     /// "N", RFC 4724 §4: "the normal BGP procedures MUST be followed when
     /// the TCP session terminates due to the sending or receiving of a BGP
     /// NOTIFICATION message". Either way the router removes the routes.
