@@ -3,7 +3,8 @@
 //
 // The oracle is independent of the readback: the expected eligibility comes
 // from a model of what was originated and of the RFC rules that apply
-// (export policy; RFC 1997 NO_EXPORT toward an eBGP peer; RFC 4271 §5.1.3
+// (export policy; RFC 1997 NO_EXPORT on a received route toward an eBGP
+// peer, not on one originated here (#695); RFC 4271 §5.1.3
 // and ADR-018 for an EXACT next hop; RFC 4271 §9.1.2 for a next hop that
 // does not resolve), and the delivery is checked against the UPDATEs the
 // session's queue has accepted, read off the receiving end of that queue.
@@ -27,6 +28,10 @@
 // - `EndOfRibIgnoresBarrier`: the_replay_barrier_is_reported_while_it_holds.
 // - `ReadbackIgnoresScopeChange`: a_session_change_between_chunks_refuses_the_read,
 //   a_config_change_between_chunks_refuses_the_read.
+// - `OriginatedWellKnownSuppressed`: well_known_communities_readback_agrees_with_the_wire,
+//   an_exact_origination_with_no_export_is_judged_on_its_next_hop, and the model test.
+// - `WellKnownJudgedAfterPolicy`: see `outbound_well_known_tests.rs`; the
+//   daemon has no export policy here that edits communities.
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -58,9 +63,6 @@ const PEER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 10);
 /// The daemon's own address on the session: the eBGP NEXT_HOP (RFC 4271
 /// §5.1.3).
 const LOCAL_ADDR: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 20);
-/// The daemon's router ID in `make_state`: what the send path uses when the
-/// session's own address is not known.
-const ROUTER_ID: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
 /// A next hop a controller asks for (a discard address, say).
 const REQUESTED: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 1);
 /// A next hop that does not resolve.
@@ -167,6 +169,8 @@ fn scope(state: &DaemonState) -> proto::ExportScope {
 #[derive(Debug, Default)]
 struct Wire {
     held: BTreeMap<Nlri<Ipv4Addr>, (u16, Ipv4Addr)>,
+    /// The RFC 1997 well-known communities each held prefix was sent with.
+    well_known: BTreeMap<Nlri<Ipv4Addr>, Vec<Community>>,
     end_of_rib: bool,
     /// Prefixes announced after End-of-RIB, in order.
     log: Vec<String>,
@@ -197,8 +201,20 @@ impl Wire {
         }
         for nlri in &update.withdrawn {
             self.held.remove(nlri);
+            self.well_known.remove(nlri);
             self.log.push(format!("-{nlri}"));
         }
+        let well_known: Vec<Community> = update
+            .attributes
+            .iter()
+            .find_map(|a| match a {
+                PathAttribute::Communities(c) => Some(c.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|c| c.high() == 0xFFFF)
+            .collect();
         let version = update.attributes.iter().find_map(|a| match a {
             PathAttribute::Communities(c) => c.iter().find(|c| c.high() == 64496).map(|c| c.low()),
             _ => None,
@@ -215,6 +231,7 @@ impl Wire {
                     next_hop.expect("an IPv4 announcement carries NEXT_HOP"),
                 ),
             );
+            self.well_known.insert(*nlri, well_known.clone());
             self.log.push(format!("+{nlri}"));
         }
     }
@@ -262,7 +279,9 @@ fn a_disconnected_eligible_peer_is_pending() {
         ExportEligibility::Eligible,
         "{status:?}"
     );
-    assert_eq!(status.export_next_hop, ROUTER_ID.to_string());
+    // Our address on the session, which is not known before the session
+    // (ADR-076); the router ID is never a next hop (#686).
+    assert_eq!(status.export_next_hop, "");
     assert_eq!(delivery(&status), ExportDelivery::Pending, "{status:?}");
     assert_eq!(
         ExportPending::try_from(status.pending).unwrap(),
@@ -299,12 +318,11 @@ fn control_a_disconnected_peer_read_from_its_adj_rib_out() {
     a_disconnected_eligible_peer_is_pending();
 }
 
-/// RFC 1997: a route carrying NO_EXPORT "MUST NOT be advertised outside a
-/// BGP confederation boundary", so not to this eBGP peer; and a peer whose
-/// export policy rejects everything is sent nothing. Both are SUPPRESSED,
-/// with EXPORT_POLICY, and never reach the wire. A route the peer was sent
-/// before its policy changed is QUEUED for withdrawal until the withdrawal
-/// is handed over.
+/// A peer whose export policy rejects everything is sent nothing: SUPPRESSED,
+/// with EXPORT_POLICY. A route the peer was sent before its policy changed
+/// is QUEUED for withdrawal until the withdrawal is handed over. (A received
+/// route RFC 1997 keeps from the peer, never sent at all, is
+/// `well_known_communities_readback_agrees_with_the_wire`.)
 #[test]
 fn a_policy_suppressed_route_says_why() {
     let (mut state, _) = daemon(2);
@@ -312,28 +330,9 @@ fn a_policy_suppressed_route_says_why() {
     let mut wire = Wire::default();
     wire.take(&mut rx);
 
-    state.originate_route(
-        RouteBuilder::new(prefix(2), Origin::Igp, AsPath::new())
-            .next_hop(NextHop::V4(REQUESTED))
-            .community(version_community(1))
-            .community(Community::NO_EXPORT)
-            .peer_type(PeerType::Local)
-            .build(),
-    );
     state.originate_route(route(3, 1));
     wire.take(&mut rx);
-    assert!(!wire.held.contains_key(&prefix(2)), "{wire:?}");
     assert!(wire.held.contains_key(&prefix(3)), "{wire:?}");
-
-    let status = one(&state, prefix(2));
-    assert_eq!(
-        eligibility(&status),
-        ExportEligibility::Suppressed,
-        "{status:?}"
-    );
-    assert_eq!(suppression(&status), ExportSuppression::ExportPolicy);
-    assert_eq!(delivery(&status), ExportDelivery::NotAdvertised);
-    assert_eq!(status.export_next_hop, "");
 
     // The peer stops reading; its export policy changes to reject.
     fill(&mut state, &mut rx, 10);
@@ -1068,6 +1067,264 @@ fn the_largest_status_is_within_its_bound() {
     eprintln!("largest status {size} B, largest response {total} B");
 }
 
+// ── RFC 1997 well-known communities (#695) ──────────────────────────────────
+
+/// A second external peer, which the received routes come from. Its export
+/// policy rejects everything, so the routes it is sent never matter here.
+const SOURCE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 30);
+const SOURCE_AS: u32 = 64498;
+
+fn source() -> IpAddr {
+    IpAddr::V4(SOURCE)
+}
+
+/// [`daemon`] with the source peer too, both sessions established. Returns
+/// the peer's queue and the source's.
+fn daemon_with_source(
+    capacity: usize,
+) -> (
+    DaemonState,
+    mpsc::Receiver<UpdateMessage>,
+    mpsc::Receiver<UpdateMessage>,
+) {
+    let (mut state, _) =
+        make_state_configured(LOCAL_AS, &[(peer(), PEER_AS), (source(), SOURCE_AS)], |p| {
+            if p.address == source() {
+                p.export_default = Some(crate::config::ExportDefault::Reject);
+            }
+        });
+    state.set_oracles(Oracle, Oracle);
+    let rx = establish(&mut state, capacity);
+    let (tx, source_rx) = mpsc::channel(1024);
+    state.adopt_update_queue(source(), Some(UpdateSender(tx)));
+    state.on_established(
+        source(),
+        SOURCE,
+        PeerType::External,
+        SOURCE_AS,
+        90,
+        &[Capability::MultiProtocol(AfiSafi::IPV4_UNICAST)],
+        Some(IpAddr::V4(LOCAL_ADDR)),
+    );
+    (state, rx, source_rx)
+}
+
+/// The source peer announces prefix `i`, at `version`, with `well_known`.
+fn receive(state: &mut DaemonState, i: u8, version: u16, well_known: &[Community]) {
+    let mut communities = vec![version_community(version)];
+    communities.extend_from_slice(well_known);
+    let notification = state.on_route_update(
+        source(),
+        UpdateMessage {
+            withdrawn: vec![],
+            attributes: vec![
+                PathAttribute::Origin(Origin::Igp),
+                PathAttribute::AsPath(AsPath::from_sequence(vec![ironbgp_types::Asn::new(
+                    SOURCE_AS,
+                )])),
+                PathAttribute::NextHop(REQUESTED),
+                PathAttribute::Communities(communities),
+            ],
+            announced: vec![prefix(i)],
+        },
+    );
+    assert!(notification.is_none(), "{notification:?}");
+}
+
+/// Originates prefix `i`, at `version`, with `well_known`.
+fn originate(state: &mut DaemonState, i: u8, version: u16, well_known: &[Community]) {
+    let mut builder = RouteBuilder::new(prefix(i), Origin::Igp, AsPath::new())
+        .next_hop(NextHop::V4(REQUESTED))
+        .community(version_community(version))
+        .peer_type(PeerType::Local);
+    for &c in well_known {
+        builder = builder.community(c);
+    }
+    state.originate_route(builder.build());
+}
+
+/// [`settle`] for both sessions, through the MRAI interval.
+fn settle_both(
+    state: &mut DaemonState,
+    rx: &mut mpsc::Receiver<UpdateMessage>,
+    source_rx: &mut mpsc::Receiver<UpdateMessage>,
+    wire: &mut Wire,
+) {
+    for round in 0..2 {
+        for _ in 0..10_000 {
+            wire.take(rx);
+            while source_rx.try_recv().is_ok() {}
+            state.pump_peer(peer());
+            state.pump_peer(source());
+            if rx.is_empty() && !state.has_outbound_work() {
+                break;
+            }
+        }
+        if round == 0 {
+            expire_mrai(state);
+        }
+    }
+    assert!(rx.is_empty() && !state.has_outbound_work(), "never settled");
+}
+
+/// Asserts that the peer holds exactly the prefixes `want` gives, with the
+/// well-known communities it gives, and that the readback says the same:
+/// ELIGIBLE and SENT for each one held, SUPPRESSED (EXPORT_POLICY) and
+/// NOT_ADVERTISED, with no export next hop, for each one not.
+fn agree(state: &DaemonState, wire: &Wire, want: &[(u8, Option<Vec<Community>>)], at: &str) {
+    for (i, want) in want {
+        let status = one(state, prefix(*i));
+        let held = wire.well_known.get(&prefix(*i));
+        assert_eq!(held, want.as_ref(), "{at}: prefix {i} on the wire");
+        if want.is_some() {
+            assert_eq!(
+                eligibility(&status),
+                ExportEligibility::Eligible,
+                "{at}: prefix {i}: {status:?}"
+            );
+            assert_eq!(delivery(&status), ExportDelivery::Sent, "{at}: prefix {i}");
+        } else {
+            assert_eq!(
+                eligibility(&status),
+                ExportEligibility::Suppressed,
+                "{at}: prefix {i}: {status:?}"
+            );
+            assert_eq!(
+                suppression(&status),
+                ExportSuppression::ExportPolicy,
+                "{at}: prefix {i}"
+            );
+            assert_eq!(
+                delivery(&status),
+                ExportDelivery::NotAdvertised,
+                "{at}: prefix {i}"
+            );
+            assert_eq!(status.export_next_hop, "", "{at}: prefix {i}");
+        }
+    }
+}
+
+/// RFC 1997: a route *received* carrying NO_EXPORT, NO_ADVERTISE or
+/// NO_EXPORT_SUBCONFED "MUST NOT be advertised" to an external peer; one this
+/// speaker originated with any of them is sent, with it (#695). The wire and
+/// the readback agree throughout: at first; after the peer's export policy
+/// rejects everything and then accepts again (a re-evaluation walk: a
+/// received route stays contained); and after the routes change whether they
+/// may be sent (a received route losing its community is announced, one
+/// gaining one is withdrawn, an originated one losing it is sent without it).
+#[test]
+fn well_known_communities_readback_agrees_with_the_wire() {
+    use Community as C;
+    let (mut state, mut rx, mut source_rx) = daemon_with_source(64);
+    let mut wire = Wire::default();
+    receive(&mut state, 10, 1, &[C::NO_EXPORT]);
+    receive(&mut state, 11, 1, &[C::NO_ADVERTISE]);
+    receive(&mut state, 12, 1, &[C::NO_EXPORT_SUBCONFED]);
+    receive(&mut state, 13, 1, &[]);
+    originate(&mut state, 20, 1, &[C::NO_EXPORT]);
+    originate(&mut state, 21, 1, &[C::NO_ADVERTISE]);
+    originate(&mut state, 22, 1, &[C::NO_EXPORT_SUBCONFED]);
+    settle_both(&mut state, &mut rx, &mut source_rx, &mut wire);
+    let first = [
+        (10, None),
+        (11, None),
+        (12, None),
+        (13, Some(vec![])),
+        (20, Some(vec![C::NO_EXPORT])),
+        (21, Some(vec![C::NO_ADVERTISE])),
+        (22, Some(vec![C::NO_EXPORT_SUBCONFED])),
+    ];
+    agree(&state, &wire, &first, "first");
+
+    state.set_export_default(peer(), ironbgp_policy::DefaultAction::Reject);
+    settle_both(&mut state, &mut rx, &mut source_rx, &mut wire);
+    assert!(wire.held.is_empty(), "{wire:?}");
+    state.set_export_default(peer(), ironbgp_policy::DefaultAction::Accept);
+    settle_both(&mut state, &mut rx, &mut source_rx, &mut wire);
+    agree(&state, &wire, &first, "after re-evaluation");
+
+    receive(&mut state, 10, 2, &[]);
+    receive(&mut state, 13, 2, &[C::NO_ADVERTISE]);
+    originate(&mut state, 20, 2, &[]);
+    settle_both(&mut state, &mut rx, &mut source_rx, &mut wire);
+    agree(
+        &state,
+        &wire,
+        &[
+            (10, Some(vec![])),
+            (13, None),
+            (20, Some(vec![])),
+            (21, Some(vec![C::NO_ADVERTISE])),
+        ],
+        "after the changes",
+    );
+    assert_eq!(wire.held[&prefix(20)].0, 2, "the new version of 20");
+}
+
+#[test]
+#[should_panic(expected = "first: prefix 20 on the wire")]
+fn control_well_known_readback_originated_suppressed() {
+    let _mutant = activate(Mutant::OriginatedWellKnownSuppressed);
+    well_known_communities_readback_agrees_with_the_wire();
+}
+
+/// ADR-018: an `EXACT` origination is refused when a peer would be sent
+/// another next hop. NO_EXPORT on the route does not hide such a peer: the
+/// route is to be sent to it (#695), so its next hop is judged. Before, the
+/// check took the route for one the peer is not sent, and committed it.
+#[test]
+fn an_exact_origination_with_no_export_is_judged_on_its_next_hop() {
+    let exact = RouteBuilder::new(prefix(6), Origin::Igp, AsPath::new())
+        .next_hop(NextHop::V4(REQUESTED))
+        .community(version_community(1))
+        .community(Community::NO_EXPORT)
+        .next_hop_required()
+        .peer_type(PeerType::Local)
+        .build();
+    let (mut state, _) = daemon(64);
+    let _rx = establish(&mut state, 64);
+    let unmet = state.unmet_required_next_hop_v4(&exact);
+    assert_eq!(
+        unmet.len(),
+        1,
+        "the eBGP peer rewrites the next hop: {unmet:?}"
+    );
+    assert_eq!(unmet[0].peer, peer());
+
+    // A peer that preserves it is sent the route with NO_EXPORT.
+    let (mut state, _) = daemon_with(64, |p| {
+        p.originated_next_hop_v4 = crate::config::OriginatedNextHop::Preserve;
+    });
+    let mut rx = establish(&mut state, 64);
+    assert!(state.unmet_required_next_hop_v4(&exact).is_empty());
+    state.originate_route(exact);
+    let mut wire = Wire::default();
+    wire.take(&mut rx);
+    assert_eq!(wire.held[&prefix(6)], (1, REQUESTED), "{wire:?}");
+    assert_eq!(wire.well_known[&prefix(6)], vec![Community::NO_EXPORT]);
+    let status = one(&state, prefix(6));
+    assert_eq!(
+        eligibility(&status),
+        ExportEligibility::Eligible,
+        "{status:?}"
+    );
+    assert_eq!(delivery(&status), ExportDelivery::Sent);
+}
+
+#[test]
+#[should_panic(expected = "the eBGP peer rewrites the next hop")]
+fn control_exact_with_no_export_originated_suppressed() {
+    let _mutant = activate(Mutant::OriginatedWellKnownSuppressed);
+    an_exact_origination_with_no_export_is_judged_on_its_next_hop();
+}
+
+#[test]
+#[should_panic(expected = "seed 1")]
+fn control_random_run_originated_suppressed() {
+    let _mutant = activate(Mutant::OriginatedWellKnownSuppressed);
+    random_run(1);
+}
+
 // ── The model ───────────────────────────────────────────────────────────────
 
 /// What the test did, independent of the daemon: what is originated (a
@@ -1081,16 +1338,29 @@ struct Model {
 }
 
 impl Model {
-    /// The version the peer is to hold, if any.
+    /// The version the peer is to hold, if any. NO_EXPORT does not keep an
+    /// originated route back: RFC 1997 restricts routes "received carrying"
+    /// it (#695). It is sent with the route.
     fn desired(&self, i: u8) -> Option<u16> {
-        let &(version, no_export) = self.originated.get(&i)?;
-        (!self.reject && !no_export).then_some(version)
+        let &(version, _no_export) = self.originated.get(&i)?;
+        (!self.reject).then_some(version)
+    }
+
+    /// The well-known communities the peer is to hold the route with.
+    fn desired_well_known(&self, i: u8) -> Option<Vec<Community>> {
+        self.desired(i)?;
+        let &(_, no_export) = self.originated.get(&i)?;
+        Some(if no_export {
+            vec![Community::NO_EXPORT]
+        } else {
+            vec![]
+        })
     }
 
     fn expected_suppression(&self, i: u8) -> ExportSuppression {
         match self.originated.get(&i) {
             None => ExportSuppression::NoSelectedRoute,
-            // RFC 1997 NO_EXPORT toward an eBGP peer, or the policy.
+            // The policy.
             Some(_) => ExportSuppression::ExportPolicy,
         }
     }
@@ -1270,6 +1540,11 @@ fn random_run(seed: u64) {
             wire.held.get(&prefix(i)).map(|h| h.0),
             want,
             "seed {seed}, {i}"
+        );
+        assert_eq!(
+            wire.well_known.get(&prefix(i)),
+            model.desired_well_known(i).as_ref(),
+            "seed {seed}, {i}: the well-known communities sent"
         );
         let expected = if want.is_some() {
             ExportDelivery::Sent

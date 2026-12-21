@@ -146,18 +146,22 @@ reason a newly configured eBGP peer receives nothing.
 
 A route that policy accepts can still be stopped by its
 [communities](../glossary.md#community), the sticky labels from earlier
-chapters. `is_export_suppressed` (in `ironbgp-rib/src/outbound.rs`) applies
-RFC 1997's well-known ones ([NO_EXPORT and NO_ADVERTISE](../glossary.md#no_export-and-no_advertise)):
+chapters, if ironbgpd *received* it with them. `is_export_suppressed` (in
+`ironbgp-rib/src/outbound.rs`) applies RFC 1997's well-known ones
+([NO_EXPORT and NO_ADVERTISE](../glossary.md#no_export-and-no_advertise)):
 
 - `NO_ADVERTISE`: "don't pass this on to anyone"; blocks every peer;
 - `NO_EXPORT`: "don't pass this outside our AS"; blocks `External` peers only;
 - `NO_EXPORT_SUBCONFED`: blocks `External` and confederation-member peers.
 
-**Subtle, and deliberate:** the labels are checked on the route *after* export
-policy has run. So an export policy that removes `NO_EXPORT` lets the route
-go to an eBGP peer. The test
-`test_propagate_prefix_export_policy_removes_no_export_allows_ebgp_announcement`
-in `outbound.rs` pins this down.
+**Subtle, and deliberate:** RFC 1997 defines each one for "All routes
+received carrying" it. So the labels are checked on the route as it was
+received (the Loc-RIB route), *before* export policy runs, and only for a
+learned route (`received_restriction_applies` in `outbound.rs`). A route
+ironbgpd originated is sent with them, for the receiving router to obey; a
+label an export policy adds is sent too; and an export policy that removes
+`NO_EXPORT` from a learned route does not let it out. The tests in
+`outbound_well_known_tests.rs` pin this down (#695).
 
 Two more rules that no policy can override, in `finish_export`:
 
@@ -346,21 +350,26 @@ in any way (one with a NEXT_HOP, one without, in
 
 </details>
 
-### Exercise 3: the label that policy can peel off
+### Exercise 3: the label that policy cannot peel off
 
 ```sh
-cargo test -p ironbgpd --bin ironbgpd no_export
+cargo test -p ironbgpd --bin ironbgpd well_known_egress_tests
 ```
 
-**Predict:** four tests run. One of them says an export policy can make a
-`NO_EXPORT` route go to an eBGP peer. Is that a bug?
+**Predict:** the controller originates a block with `NO_EXPORT`. Does the
+eBGP router get it? And if a peer sends ironbgpd a route with `NO_EXPORT`,
+can an export policy that strips the label send it to the eBGP router?
 
 <details><summary>Answer</summary>
 
-Four pass. It is not a bug: `finish_export` runs `export_policy.evaluate(&mut
-route)` first, and checks `is_export_suppressed` on the *edited* route. A
-policy that strips `NO_EXPORT` is an operator saying "this one may leave".
-The label is applied to what would actually go out, not to what came in.
+Yes, and no. `finish_export` asks `received_restriction_applies` first,
+before `export_policy.evaluate(&mut route)`. An originated route
+(`PeerType::Local`) is never held back for its labels: the router gets it,
+and keeps it inside its own AS. A learned route with `NO_EXPORT` is held back
+from the eBGP router, whatever the policy does to the copy it edits. RFC 1997
+puts the duty on whoever *received* the label. Until #695 the check ran on
+the edited route, for every route, so an originated `NO_EXPORT` block never
+reached the router.
 
 </details>
 

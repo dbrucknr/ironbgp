@@ -906,8 +906,8 @@ struct LargeDump {
     block_mid_dump: bool,
     /// The initial walk had yet to reach the block's prefix when it was made.
     block_ahead: bool,
-    /// The longest the walk's pending list (its order list, stale items
-    /// included) was: what one window search looks through.
+    /// The longest the walk's pending list (its order list) was: what one
+    /// window search may look through.
     walked_peak: usize,
     /// Prefixes of the dump the peer had received when the block was made,
     /// and when it arrived.

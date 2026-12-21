@@ -354,6 +354,27 @@ mod tests {
         assert!((0..1000).all(|_| d.idle_hold(now, true).is_some()));
     }
 
+    /// A received Hold Timer Expired or FSM Error is kept with the peer's
+    /// subcode (an unregistered one in `NotificationError::Unknown`), and is
+    /// judged as subcode 0 is: neither starts the RFC 4486 §4 bound, alone or
+    /// inside a Hard Reset.
+    #[test]
+    fn an_unregistered_hold_timer_or_fsm_subcode_refuses_retry_as_subcode_0_does() {
+        let received = |code, subcode| NotificationMessage {
+            error: NotificationError::from_codes(code, subcode),
+            data: vec![],
+        };
+        for (code, subcode) in [(4, 0), (4, 1), (4, 255), (5, 0), (5, 4), (5, 255)] {
+            let n = received(code, subcode);
+            assert_eq!(n.error.codes(), (code, subcode));
+            assert!(!refuses_retry(&n), "({code}, {subcode})");
+            assert!(
+                !refuses_retry(&n.into_hard_reset()),
+                "Hard Reset wrapping ({code}, {subcode})"
+            );
+        }
+    }
+
     /// RFC 4486 §4 names four subcodes; no other Cease, and no other error,
     /// starts the bound. RFC 8538 §3.1: a Hard Reset carries the "`ErrCode`"
     /// and "Subcode" of the message it wraps, which decides.

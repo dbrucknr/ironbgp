@@ -302,15 +302,11 @@ pub(crate) fn treat_as_withdraw(msg: UpdateMessage) -> UpdateMessage {
 }
 
 /// RFC 4271 §6.3: "Syntactic correctness means that the NEXT_HOP attribute
-/// represents a valid IP host address." RFC 1122 §3.2.1.3 excludes "this
-/// host" (0.0.0.0), the loopback network (127/8: "MUST NOT appear outside a
-/// host"), the limited broadcast address, and class D (multicast) addresses
-/// as host addresses.
+/// represents a valid IP host address." The same test origination applies
+/// (issue #686): not 0.0.0.0/8, 127/8, multicast, the limited broadcast or
+/// 240/4 ([`crate::originated_next_hop::InvalidNextHopV4`] cites each).
 fn is_valid_host_v4(addr: Ipv4Addr) -> bool {
-    !addr.is_unspecified()
-        && !addr.is_loopback()
-        && !addr.is_multicast()
-        && addr != Ipv4Addr::BROADCAST
+    crate::originated_next_hop::host_next_hop_v4(addr).is_ok()
 }
 
 /// RFC 4291 §2.5.2 (unspecified) and §2.7 (multicast): neither identifies a
@@ -392,6 +388,10 @@ mod tests {
             Ipv4Addr::LOCALHOST,
             Ipv4Addr::new(224, 0, 0, 5),
             Ipv4Addr::BROADCAST,
+            // Issue #686: RFC 1122 §3.2.1.3 (b) "{ 0, <Host-number> } ...
+            // MUST NOT be sent"; RFC 1112 §4 class E, "reserved".
+            Ipv4Addr::new(0, 1, 2, 3),
+            Ipv4Addr::new(240, 0, 0, 1),
         ] {
             assert_eq!(
                 gate().check_next_hop(&NextHop::V4(addr)),
@@ -399,10 +399,13 @@ mod tests {
                 "{addr}"
             );
         }
-        assert_eq!(
-            gate().check_next_hop(&NextHop::V4(Ipv4Addr::new(192, 0, 2, 1))),
-            None
-        );
+        for addr in [
+            Ipv4Addr::new(192, 0, 2, 1),
+            Ipv4Addr::new(169, 254, 0, 1),
+            Ipv4Addr::new(223, 255, 255, 255),
+        ] {
+            assert_eq!(gate().check_next_hop(&NextHop::V4(addr)), None, "{addr}");
+        }
     }
 
     /// RFC 4271 §6.3 (a): our own address is semantically, not syntactically,

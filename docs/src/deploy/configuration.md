@@ -73,7 +73,7 @@ is in the
 
 | Decision | Setting | Default | Why it matters |
 |---|---|---|---|
-| Who we are | `local_as`, `bgp_id` | required | `bgp_id = "0.0.0.0"` is refused. Some peers refuse a loopback identifier |
+| Who we are | `local_as`, `bgp_id` | required | `bgp_id = "0.0.0.0"` is refused. Some peers refuse a loopback identifier. It is never sent as a next hop: IPv4 routes that need our address go only over sessions with an IPv4 local address (`ironbgpd_bgp_ipv4_next_hop_missing{peer}` is 1 for one without) |
 | IPv6 next hop | `local_ipv6` | none | Needed for IPv6 routes over an IPv4 session: a session over IPv6 is sent its own local address. Without it, **an IPv4 session is sent no IPv6 route to an eBGP peer**, and `ironbgpd_bgp_ipv6_next_hop_missing{peer}` is 1 |
 | What we accept | `import_default` per peer | eBGP `reject`, iBGP `accept` | RFC 8212: an eBGP peer's routes are dropped unless policy accepts them |
 | What we send | `export_default` per peer | eBGP `reject`, iBGP `accept` | RFC 8212: an eBGP peer is sent **nothing** unless policy allows it. The most common reason a new deployment advertises nothing |

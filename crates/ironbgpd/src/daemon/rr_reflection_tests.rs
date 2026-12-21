@@ -590,3 +590,84 @@ fn a_route_with_no_known_originator_is_not_reflected() {
         assert!(msgs.is_empty(), "{family:?}: {msgs:?}");
     }
 }
+
+/// The daemon as a configuration file makes it: `[daemon]` with `extra_daemon`
+/// added, and one iBGP peer with `extra_peer`.
+fn state_from_config(extra_daemon: &str, extra_peer: &str) -> DaemonState {
+    let text = format!(
+        "[daemon]\nlocal_as = {LOCAL_AS}\nbgp_id = \"10.0.0.1\"\n{extra_daemon}\n\n\
+         [[peers]]\naddress = \"10.0.0.2\"\nremote_as = {LOCAL_AS}\n{extra_peer}\n"
+    );
+    let cfg: crate::config::Config = toml::from_str(&text).unwrap();
+    DaemonState::new(
+        cfg.daemon.local_as,
+        cfg.daemon.bgp_id,
+        cfg.daemon.local_ipv6,
+        cfg.daemon.cluster_id,
+        cfg.daemon.confederation_id,
+        &cfg.peers,
+        HashMap::new(),
+        vec![],
+    )
+}
+
+/// RFC 4456 §11: "The BGP protocol provides no way for a Client to identify
+/// itself dynamically as a Client of an RR. The simplest way to achieve this
+/// is by manual configuration." So a peer is a client only when configured as
+/// one (`is_rr_client` defaults to `false`), and with no client this speaker
+/// reflects nothing: it has no `CLUSTER_ID` to reflect with.
+///
+/// RFC 4456 §7: "Usually, a cluster of clients will have a single RR. In that
+/// case, the cluster will be identified by the BGP Identifier of the RR.
+/// However ... all RRs in the same cluster can be configured with a 4-byte
+/// CLUSTER_ID". So with a client the `CLUSTER_ID` is the BGP Identifier
+/// unless `cluster_id` is configured, and then it is that.
+#[test]
+fn a_peer_is_a_client_only_if_configured_and_the_cluster_id_defaults_to_the_bgp_id() {
+    let cfg: crate::config::Config = toml::from_str(&format!(
+        "[daemon]\nlocal_as = {LOCAL_AS}\nbgp_id = \"10.0.0.1\"\n\n\
+         [[peers]]\naddress = \"10.0.0.2\"\nremote_as = {LOCAL_AS}\n"
+    ))
+    .unwrap();
+    assert!(!cfg.peers[0].is_rr_client);
+    assert_eq!(cfg.daemon.cluster_id, None);
+
+    for (daemon, peer, expected) in [
+        ("", "", None),
+        ("cluster_id = 7", "", None),
+        ("", "is_rr_client = false", None),
+        // 10.0.0.1 as a 32-bit number.
+        ("", "is_rr_client = true", Some(0x0A00_0001)),
+        ("cluster_id = 7", "is_rr_client = true", Some(7)),
+    ] {
+        let state = state_from_config(daemon, peer);
+        assert_eq!(
+            state.rib.reflector_cluster_id(),
+            expected,
+            "[{daemon}] [{peer}]"
+        );
+    }
+}
+
+/// The same through what is sent: with no peer configured as a client, a route
+/// from one iBGP peer is not passed to another, so neither ORIGINATOR_ID nor
+/// CLUSTER_LIST is ever added. RFC 4271 §9.2: "When a BGP speaker receives an
+/// UPDATE message from an internal peer, the receiving BGP speaker SHALL NOT
+/// re-distribute the routing information contained in that UPDATE message to
+/// other internal peers (unless the speaker acts as a BGP Route Reflector
+/// [RFC2796])." The peer named `CLIENT` is configured as a non-client here.
+#[test]
+fn without_a_configured_client_no_route_is_reflected() {
+    let (mut state, mut rxs) = make_rr_state(LOCAL_AS, CLUSTER_ID, &[], &[CLIENT, NON_CLIENT]);
+    for (ip, id) in [(CLIENT, CLIENT_ID), (NON_CLIENT, NON_CLIENT_ID)] {
+        establish(&mut state, ip, id, PeerType::Internal);
+    }
+    drain(&mut state, &mut rxs);
+    assert_eq!(state.rib.reflector_cluster_id(), None);
+    for family in FAMILIES {
+        state.on_route_update(IpAddr::V4(CLIENT), announce(family));
+        assert!(is_installed(&state, CLIENT, family));
+        let msgs = sent_to(&mut state, &mut rxs, NON_CLIENT);
+        assert!(msgs.is_empty(), "{family:?}: {msgs:?}");
+    }
+}
