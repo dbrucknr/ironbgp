@@ -518,28 +518,33 @@ state.
 
 ### PR-6: Produce sustained-churn and soak evidence
 
-**Status:** Open. A first-stage harness exists
-([`ironbgp-loadtest`, `soak`](tools/ironbgp-loadtest/README.md#churn-and-soak-harness-soak),
-issue #236): a seeded multi-peer workload judged by what the peers receive.
-Its passing runs are not readiness evidence.
+**Status:** Open. Two harnesses, with different scopes:
+
+- **The release-gate soak is [`lab/soak`](lab/soak/README.md)** (`just lab-soak`,
+  #286): one ironbgpd originating to one router for up to 24 hours, the
+  deployment profile. See the paragraph after the table.
+- [`ironbgp-loadtest`, `soak`](tools/ironbgp-loadtest/README.md#churn-and-soak-harness-soak)
+  (`just soak`, #236) covers the multi-peer exit criteria below that
+  `lab/soak` does not: malformed-peer isolation, RPKI changes, a slow
+  outbound peer and several peers. It also re-runs each recorded failing
+  workload (`--reproduce`). Its passing runs are not readiness evidence.
+
+The first three rows are for `ironbgp-loadtest`'s `soak`.
 
 | State | Status |
 |---|---|
 | Harness implemented | yes |
 | Smoke and bounded runs | smoke and 5- and 15-minute long runs pass against `main` at `d07b3d1c` with formerly expected failures required. Earlier passes stay invalid for the re-advertisement check and did not check some message lengths or the RSS peak after the cycles. Remaining known failures are reported as expected failures and preserved as fixtures |
-| Combined candidate verified, expected failures required | partly: recovery after protocol errors (#164), a persisted import restriction (#237), next-hop resolution apart from `fib_table` (#300, by fixture) and the #281 part 2 outbound contract are required. The stalled-peer checks were revised for #281 part 2 (PR #379), which removed the reset of a peer with a full queue: a stalled peer's session must now be kept, with nothing it is owed lost, until its RFC 9687 `SendHoldTime`, and closed then (new hook `stalled-peer-closed-by-send-hold-timer`); the batch and table-dump hooks require delivery. No soak has been run with the revised checks yet. #281 is closed, part 3 included (PR #386); what it left to other issues is the soaks (#236, #286) and the target router (#287). TLS and RIB/FIB are not exercised |
-| **Release gate:** uninterrupted soak of at least 24 hours, and a longer one, run by hand on a dedicated machine, results retained | **outstanding** |
+| Combined candidate verified, expected failures required | partly: recovery after protocol errors (#164, closed), a persisted import restriction (#237, closed), next-hop resolution apart from `fib_table` (#300, by fixture) and the #281 part 2 outbound contract are required. The stalled-peer checks were revised for #281 part 2 (PR #379), which removed the reset of a peer with a full queue: a stalled peer's session must now be kept, with nothing it is owed lost, until its RFC 9687 `SendHoldTime`, and closed then (new hook `stalled-peer-closed-by-send-hold-timer`); the batch and table-dump hooks require delivery. No soak has been run with the revised checks yet. #281 is closed, part 3 included (PR #386); what it left to other issues is the soaks (#236, #286) and the target router (#287). TLS and RIB/FIB are not exercised |
+| **Release gate:** `lab/soak`'s uninterrupted soak of at least 24 hours, and a longer one, run by hand on a dedicated machine, results retained | **outstanding** |
 
-For route origination, the deployment this project aims at first, a second
-harness ([`lab/soak`](lab/soak/README.md), issue #286) runs one ironbgpd
-against one router for up to 24 hours and judges routes, blocked traffic,
-latency, sessions, memory, log lines and its own records. Small runs and its
+For route origination, the deployment this project aims at first,
+[`lab/soak`](lab/soak/README.md) judges routes, blocked traffic, latency,
+sessions, memory, log lines and its own records. Small runs and its
 negative controls have been run; its 15-minute, 1-hour and 24-hour stages
 have not, so it is no evidence for the release gate yet.
 
-No CI workflow runs the harness yet (one with a pull-request smoke run and
-manual runs, no schedule, is proposed in `tools/ironbgp-loadtest/ci/`).
-The harness does not yet cover RIB/FIB divergence (#240, open). Nor does it test
+No CI workflow runs either harness. `ironbgp-loadtest` does not yet cover RIB/FIB divergence (#240, open). Nor does it test
 task supervision and readiness: it only checks that `/readyz` answers and that a task
 metric exists. Those are implemented (#235, closed) and tested elsewhere (PR-5).
 
