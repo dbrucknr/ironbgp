@@ -470,12 +470,20 @@ pub(crate) enum Mutant {
     /// The packer puts one prefix in each UPDATE, however many more fit
     /// (counted-cost).
     OneRoutePerUpdate,
+    /// A route this speaker originated is not sent to a peer that one of its
+    /// RFC 1997 well-known communities names, judged after export policy, as
+    /// before #695.
+    OriginatedWellKnownSuppressed,
     /// The packer withdraws a route too large for an UPDATE itself, ahead of
     /// the announcements, as before ADR-101.
     TooLargeWithdrawnAtOnce,
     /// The Adj-RIB-Out's "unchanged" check is skipped: a route the peer
     /// already holds, unchanged, is sent again (#440's shape; counted-cost).
     UnchangedResent,
+    /// A received route is judged for RFC 1997's well-known communities on
+    /// the communities export policy leaves it, as before #695: a policy that
+    /// removes one lets the route out, and one that adds one keeps it in.
+    WellKnownJudgedAfterPolicy,
 
     // restart_marker.rs
     /// A new restart marker's directory is not flushed, so a failure to

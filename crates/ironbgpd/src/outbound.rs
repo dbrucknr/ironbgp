@@ -242,8 +242,9 @@ fn keep_peer_out_of_next_hop<A: IpAddress>(
 /// Adj-RIB-Out rule.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum NotSent {
-    /// The export policy rejected it, or a well-known community forbids it, or
-    /// it may not go on the wire at all.
+    /// The export policy rejected it, or it was received with a well-known
+    /// community that forbids it ([`received_restriction_applies`]), or it may
+    /// not go on the wire at all.
     Policy,
     /// RFC 4271 §5.1.3: its `NEXT_HOP` is the peer's own address and there is
     /// no other address of ours to use.
@@ -276,7 +277,9 @@ pub(crate) enum Export<A: IpAddress> {
 
 /// The rest of the outbound pipeline for `best`, once transformed for a
 /// peer: what [`prepare_outbound_own`] and the export policy make of it, and the
-/// rules that no peer or policy may override. Shared by the send path
+/// rules that no peer or policy may override. RFC 1997's well-known
+/// communities are judged first, on `best` ([`received_restriction_applies`]),
+/// so export policy can neither lift nor impose that restriction. Shared by the send path
 /// ([`propagate_prefix`], [`propagate_prefix_v6`]) and by the check an
 /// `EXACT` origination makes before committing, so the two cannot disagree
 /// about what a peer would be sent.
@@ -303,13 +306,18 @@ fn finish_export<A: IpAddress>(
     missing_next_hop: Option<NotSent>,
     confederation: Option<Confederation<'_>>,
 ) -> Export<A> {
+    #[cfg(test)]
+    let judged_after_policy =
+        crate::daemon::mutants::active(crate::daemon::mutants::Mutant::WellKnownJudgedAfterPolicy);
+    #[cfg(not(test))]
+    let judged_after_policy = false;
+    if !judged_after_policy && received_restriction_applies(best, peer_type) {
+        return Export::NotSent(NotSent::Policy);
+    }
     match export_policy.evaluate(&mut route) {
-        // RFC 1997: a well-known community (NO_ADVERTISE/NO_EXPORT/
-        // NO_EXPORT_SUBCONFED) can forbid advertising to this peer
-        // regardless of what the export policy decided.
         Decision::Accept
-            if !is_export_suppressed(&route.rare_or_default().communities, peer_type)
-                && permitted_on_wire(&route, peer) => {}
+            if permitted_on_wire(&route, peer)
+                && !mutated_well_known_check(best, &route, peer_type) => {}
         Decision::Accept | Decision::Reject | Decision::Next => {
             return Export::NotSent(NotSent::Policy);
         }
@@ -337,6 +345,62 @@ fn finish_export<A: IpAddress>(
     egress_local_pref(&mut route, peer_type);
     egress_med(&mut route, peer_type);
     Export::Send(route)
+}
+
+/// Whether RFC 1997 keeps `best`, the selected route, from a `peer_type` peer
+/// for a well-known community it carries.
+///
+/// RFC 1997 defines each of the three as applying to "All routes received
+/// carrying a communities attribute containing this value": NO_EXPORT "MUST
+/// NOT be advertised outside a BGP confederation boundary", NO_ADVERTISE
+/// "MUST NOT be advertised to other BGP peers", NO_EXPORT_SUBCONFED "MUST NOT
+/// be advertised to external BGP peers (this includes peers in other members
+/// autonomous systems inside a BGP confederation)" (the peer types each
+/// blocks: [`is_export_suppressed`]). So (#695):
+///
+/// - A route this speaker originated (`PeerType::Local`, set only by the
+///   origination API; a learned route has its session's type, which is never
+///   `Local`) was not received, and is sent with the communities it carries:
+///   the receiving router applies them. RFC 7999 §3.2 has the receiver add
+///   NO_EXPORT or NO_ADVERTISE to a blackhole, which needs the route to reach
+///   it.
+/// - A received route is judged on the communities it has in the Loc-RIB, as
+///   received and accepted by import policy, and before export policy runs.
+///   A peer's export policy cannot lift the restriction by removing the
+///   community, and a community it adds ("Operation": a speaker "may append"
+///   or "modify" communities when propagating a route) was not received, so
+///   it travels with the route for that peer to apply.
+///
+/// The judgement follows the selected route, not the prefix: when a learned
+/// route is selected in place of an originated one, its own communities
+/// apply.
+fn received_restriction_applies<A: IpAddress>(best: &Route<A>, peer_type: PeerType) -> bool {
+    best.peer_type != PeerType::Local
+        && is_export_suppressed(&best.rare_or_default().communities, peer_type)
+}
+
+/// The well-known community checks of before #695, made after export policy
+/// on `route`, for the negative controls (`mutants.rs`). Always `false` in a
+/// daemon.
+#[cfg(test)]
+fn mutated_well_known_check<A: IpAddress>(
+    best: &Route<A>,
+    route: &Route<A>,
+    peer_type: PeerType,
+) -> bool {
+    use crate::daemon::mutants::{Mutant, active};
+    let originated = best.peer_type == PeerType::Local;
+    let mutant = if originated {
+        Mutant::OriginatedWellKnownSuppressed
+    } else {
+        Mutant::WellKnownJudgedAfterPolicy
+    };
+    active(mutant) && is_export_suppressed(&route.rare_or_default().communities, peer_type)
+}
+
+#[cfg(not(test))]
+fn mutated_well_known_check<A: IpAddress>(_: &Route<A>, _: &Route<A>, _: PeerType) -> bool {
+    false
 }
 
 /// Settles LOCAL_PREF for a `peer_type` peer, once export policy has run.
@@ -4983,6 +5047,9 @@ mod propagate_tests {
     // peers" — a stand-alone AS's confederation boundary is its own AS
     // boundary, so here both block eBGP only, leaving iBGP unaffected.
     // Confederation members: `ironbgp_rib::outbound::is_export_suppressed`.
+    // Each rule is for "routes received carrying" the value, so these routes
+    // are learned ones (`PeerType::External`); originated routes, and the
+    // full table, are in `outbound_well_known_tests.rs` (#695).
 
     fn route_v4_with_community(
         n: Nlri<Ipv4Addr>,
@@ -5326,22 +5393,22 @@ mod propagate_tests {
         );
     }
 
-    // ── RFC 1997 / RFC 8642 ordering: suppression reflects post-policy state ───
+    // ── RFC 1997: received routes are judged before export policy (#695) ─────
     //
-    // RFC 8642 (Policy Behavior for Well-Known BGP Communities) confirms
-    // operators routinely add/remove/replace well-known communities via
-    // export policy ("set"/"add"/"delete community" directives). Since
-    // `is_export_suppressed()` is checked after `export_policy.evaluate()`
-    // mutates the route, it must reflect communities *as policy leaves
-    // them*, not the pre-policy state from Loc-RIB — otherwise an operator
-    // couldn't use policy to either impose or lift a well-known-community
-    // restriction.
+    // RFC 1997 restricts "routes received carrying" a well-known community,
+    // and lets a speaker "append" or "modify" communities "according to the
+    // local policy" when propagating a route ("Operation"). So the
+    // restriction is judged on the route as it was received (the Loc-RIB
+    // route), before export policy runs: a community export policy adds was
+    // not received, and travels with the route for the peer to apply; one it
+    // removes was received, and still keeps the route in. RFC 8642 governs
+    // only which communities a "set" directive removes, not when the check is
+    // made. The full table is in `outbound_well_known_tests.rs`.
 
-    /// A policy that unconditionally adds `NO_ADVERTISE` and accepts must
-    /// suppress the announcement, even though the Loc-RIB route never
-    /// carried the community itself.
+    /// A policy that adds `NO_ADVERTISE` and accepts sends the route, with
+    /// the community: the Loc-RIB route was not received carrying it.
     #[test]
-    fn test_propagate_prefix_export_policy_added_no_advertise_suppresses_announcement() {
+    fn test_propagate_prefix_export_policy_added_no_advertise_is_sent_with_it() {
         let n = nlri4("10.0.0.0/8");
         let src = peer("10.0.0.2");
         let dest = peer("10.0.0.3");
@@ -5372,19 +5439,23 @@ mod propagate_tests {
             ironbgp_rib::next_hop::NextHopTreatment::from(false),
             false,
         );
+        let PrefixDecision::Announce(route) = decision else {
+            panic!("RFC 1997: a community export policy adds does not suppress: {decision:?}");
+        };
         assert!(
-            matches!(decision, PrefixDecision::NoChange(_)),
-            "RFC 8642: a NO_ADVERTISE community added by export policy must suppress \
-             the announcement, not just one already present on the Loc-RIB route"
+            route
+                .rare_or_default()
+                .communities
+                .contains(&Community::NO_ADVERTISE),
+            "the added community travels with the route: {route:?}"
         );
     }
 
-    /// A policy that removes `NO_EXPORT` before accepting must allow the
-    /// announcement to an eBGP peer, even though the Loc-RIB route carried
-    /// the community — suppression must reflect policy's final say, not the
-    /// pre-policy attribute set.
+    /// A policy that removes `NO_EXPORT` before accepting does not let a
+    /// route received carrying it out to an eBGP peer: RFC 1997's "MUST NOT"
+    /// is judged on the route as received.
     #[test]
-    fn test_propagate_prefix_export_policy_removes_no_export_allows_ebgp_announcement() {
+    fn test_propagate_prefix_export_policy_removing_no_export_keeps_route_from_ebgp() {
         let n = nlri4("10.0.0.0/8");
         let src = peer("10.0.0.2");
         let dest = peer("10.0.0.3");
@@ -5420,9 +5491,9 @@ mod propagate_tests {
             false,
         );
         assert!(
-            matches!(decision, PrefixDecision::Announce(_)),
-            "RFC 8642: removing NO_EXPORT via export policy must lift the RFC 1997 \
-             suppression, since the check reflects post-policy communities"
+            matches!(decision, PrefixDecision::NoChange(_)),
+            "RFC 1997: removing NO_EXPORT in export policy must not lift the restriction \
+             on a route received carrying it: {decision:?}"
         );
     }
 
@@ -6116,3 +6187,7 @@ mod local_pref_egress_tests;
 #[cfg(test)]
 #[path = "outbound_med_tests.rs"]
 mod med_egress_tests;
+
+#[cfg(test)]
+#[path = "outbound_well_known_tests.rs"]
+mod well_known_egress_tests;
