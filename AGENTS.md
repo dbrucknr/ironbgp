@@ -35,6 +35,27 @@ the first place below that fits:
 When a PR closes an issue, also close or update the issues it makes obsolete.
 Don't open an issue only to note that a follow-up is possible.
 
+## Link work to its issue
+
+An issue tells the truth only if the work done on it is recorded there. In a
+triage on 2026-12-21, 21 of 126 open issues were partly done and none of them
+said so, because no PR had named them.
+
+- **Before starting**, search open and recently closed issues for the area
+  (`gh issue list --search ...`, then read the likely ones). Work that changes
+  behaviour should have an issue, or a line in an umbrella issue.
+- **Every PR names its issues** in the description, one per line:
+  - `Closes #N` when the PR finishes the issue, so it closes on merge;
+  - `Part of #N` when it does only some of it. When it merges, comment on the
+    issue with what is now done and what is left;
+  - `No issue:` and a reason, for changes with nothing to track, such as typos
+    or CI housekeeping.
+- **Check the issues a change touches.** A fix often settles, overtakes or
+  changes the priority of an issue next to it. Close or update those issues in
+  the same PR, with a sentence saying why.
+- **Keep the title's priority (`[P1]`, `[P2]`, `[P3]`) and the body's
+  priority the same.** Change both, and say why in a comment.
+
 ## Tests that come with a change
 
 - **A bug fix includes a regression test that fails without the fix.** Run
