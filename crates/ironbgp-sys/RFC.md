@@ -21,10 +21,10 @@ route lives in `ironbgpd`. The `is_blackhole()` predicate lives in `ironbgp-type
 
 | Requirement | File | Status | Verified by |
 |---|---|---|---|
-| `RTN_BLACKHOLE` route type used (not `RTN_UNICAST`) | `src/fib/linux.rs` | ✅ | `install_blackhole_v4_message_has_blackhole_type_and_bgp_protocol`, `install_blackhole_v6_message_has_blackhole_type_and_bgp_protocol` |
-| No gateway attribute in blackhole route message | `src/fib/linux.rs` | ✅ | `install_blackhole_v4_message_has_blackhole_type_and_bgp_protocol` |
-| Blackhole route tagged `RTPROT_BGP` so withdrawal can match it | `src/fib/linux.rs` | ✅ | `install_blackhole_v4_message_has_blackhole_type_and_bgp_protocol` |
-| Withdrawal uses same `RTM_DELROUTE` path as unicast routes | `src/fib/linux.rs` | ✅ | shared `withdraw_route_v4/v6` helpers |
+| `RTN_BLACKHOLE` route type used (not `RTN_UNICAST`) | `src/fib/linux.rs` | ✅ | `a_null_route_request_is_a_blackhole_without_a_next_hop` (IPv4 and IPv6) |
+| No gateway attribute in blackhole route message | `src/fib/linux.rs` | ✅ | `a_null_route_request_is_a_blackhole_without_a_next_hop` |
+| Blackhole route tagged `RTPROT_BGP` so withdrawal can match it | `src/fib/linux.rs` | ✅ | `a_null_route_request_is_a_blackhole_without_a_next_hop` |
+| Withdrawal uses same `RTM_DELROUTE` path as unicast routes | `src/fib/linux.rs` | ✅ | `a_delete_request_names_exactly_what_the_add_named` (a null route among the cases) |
 | Non-Linux stub returns `Ok(())` for all blackhole methods | `src/fib/stub.rs` | ✅ | `fib_write_trait_install_blackhole_v4_is_noop`, `fib_write_trait_withdraw_blackhole_v4_is_noop`, `fib_write_trait_install_blackhole_v6_is_noop`, `fib_write_trait_withdraw_blackhole_v6_is_noop` |
 
 ---

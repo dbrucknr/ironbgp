@@ -36,6 +36,17 @@ pub enum InsertOutcome<A: IpAddress> {
     Held(Option<Route<A>>),
 }
 
+/// What a peer is owed for a prefix ([`AdjRibOut::owes`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Owes {
+    /// The peer holds what the table holds.
+    Nothing,
+    /// An announcement of the stored route.
+    Announcement,
+    /// A withdrawal: the peer holds a route and the table has none.
+    Withdrawal,
+}
+
 /// What a peer is owed for one prefix: the difference between what the
 /// [`AdjRibOut`] holds for it and what the peer was last sent (see [what the
 /// peer holds](AdjRibOut#what-the-peer-holds)).
@@ -372,11 +383,15 @@ impl<A: IpAddress> AdjRibOut<A> {
     /// Owes the peer the stored route for `nlri` again, although it holds it:
     /// a ROUTE-REFRESH (RFC 2918 §4: "re-advertise to that peer the
     /// Adj-RIB-Out"). Owed until sent, even if the prefix changes and changes
-    /// back meanwhile: also when a change is pending, so that a change back
-    /// to the route the peer holds does not cancel the refresh.
+    /// back meanwhile: also when a change is pending, even the withdrawal of
+    /// a route this table has no more, so that a change back to the route the
+    /// peer holds does not cancel the refresh.
     pub fn resend(&mut self, nlri: &Nlri<A>) {
         let key = CanonicalNlri::new(*nlri);
         let Some(stored) = self.routes.get_mut(key) else {
+            if let Some(aside) = self.held.get_mut(&key.nlri()) {
+                aside.resend = true;
+            }
             return;
         };
         if stored.sent {
@@ -404,6 +419,27 @@ impl<A: IpAddress> AdjRibOut<A> {
             None if self.held.contains_key(&key.nlri()) => Owed::Withdraw,
             None => Owed::Nothing,
         }
+    }
+
+    /// [`owed`](Self::owed), without the route.
+    #[must_use]
+    pub fn owes(&self, nlri: &Nlri<A>) -> Owes {
+        let key = CanonicalNlri::new(*nlri);
+        match self.routes.get(key) {
+            Some(stored) if stored.sent => Owes::Nothing,
+            Some(_) => Owes::Announcement,
+            None if self.held.contains_key(&key.nlri()) => Owes::Withdrawal,
+            None => Owes::Nothing,
+        }
+    }
+
+    /// Whether the peer holds a route for `nlri`, the stored one or an older
+    /// one (see [what the peer holds](AdjRibOut#what-the-peer-holds)).
+    #[must_use]
+    pub fn peer_holds(&self, nlri: &Nlri<A>) -> bool {
+        let key = CanonicalNlri::new(*nlri);
+        self.routes.get(key).is_some_and(|stored| stored.sent)
+            || self.held.contains_key(&key.nlri())
     }
 
     /// The number of prefixes whose route the peer holds is kept aside
@@ -1761,6 +1797,28 @@ mod tests {
         assert_eq!(rib.held_aside(), 0);
     }
 
+    /// A ROUTE-REFRESH while a withdrawal is pending: the peer holds A, A is
+    /// withdrawn, the refresh comes, and A is back before anything is sent. The
+    /// peer asked for A again after it had A, so it is sent (RFC 2918 §4).
+    #[test]
+    fn a_refresh_during_a_pending_withdrawal_survives_a_change_back() {
+        let mut rib: AdjRibOut<Ipv4Addr> = AdjRibOut::new(ebgp_peer(), PeerType::External);
+        let n = nlri("192.0.2.0/24");
+        rib.insert(variant(0));
+        rib.sent(&n);
+        rib.withdraw(&n);
+        rib.resend(&n);
+        assert!(matches!(rib.owed(&n), Owed::Withdraw));
+        rib.insert(variant(0));
+        assert!(
+            matches!(rib.owed(&n), Owed::Announce(_)),
+            "the refresh is lost"
+        );
+        rib.sent(&n);
+        assert!(matches!(rib.owed(&n), Owed::Nothing));
+        assert_eq!(rib.held_aside(), 0);
+    }
+
     #[derive(Debug, Clone, Copy)]
     enum Op {
         Insert(u8),
@@ -1833,9 +1891,10 @@ mod tests {
                     }
                     Op::Resend => {
                         rib.resend(&n);
-                        // The refresh walk visits what is stored: that route
-                        // is owed until sent, whatever changes meanwhile.
-                        if desired.is_some() {
+                        // The refresh walk visits what is stored, or what the
+                        // peer holds and is to lose: whatever changes
+                        // meanwhile, the peer is sent the prefix again.
+                        if desired.is_some() || peer.is_some() {
                             refresh = true;
                         }
                     }
@@ -1853,6 +1912,17 @@ mod tests {
                     Owed::Nothing => "nothing",
                 };
                 proptest::prop_assert_eq!(got, want, "after {:?}: desired {:?}, peer {:?}", op, desired, peer);
+                let owes = match rib.owes(&n) {
+                    Owes::Announcement => "announce",
+                    Owes::Withdrawal => "withdraw",
+                    Owes::Nothing => "nothing",
+                };
+                proptest::prop_assert_eq!(owes, want, "owes, after {:?}", op);
+                proptest::prop_assert_eq!(
+                    rib.peer_holds(&n),
+                    peer.is_some(),
+                    "after {:?}: desired {:?}, peer {:?}", op, desired, peer
+                );
                 proptest::prop_assert!(rib.held_aside() <= 1);
                 if seen(desired) == seen(peer) && !refresh || desired.is_none() && peer.is_none() {
                     proptest::prop_assert_eq!(rib.held_aside(), 0, "kept aside with nothing owed");
