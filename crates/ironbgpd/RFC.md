@@ -524,35 +524,60 @@ reload yet, so the agreement is fixed at `add_peer`.
 
 **Owns:** Enforcing the propagation restriction each well-known community
 carries. The `Community` type and `is_no_advertise()`/`is_no_export()`/
-`is_no_export_subconfed()` predicates live in `ironbgp-types`; the
-enforcement point — `ironbgp_rib::outbound::is_export_suppressed()`,
-called from `propagate_prefix`/`propagate_prefix_v6` right after export
-policy evaluates a route as `Accept` — lives here and in `ironbgp-rib`.  
+`is_no_export_subconfed()` predicates live in `ironbgp-types`; the rule
+(`received_restriction_applies` in `src/outbound.rs`, which calls
+`ironbgp_rib::outbound::is_export_suppressed()` for the peer types each
+community blocks) is applied in `finish_export`, which every export decision
+goes through: the send path and its initial, refresh and re-evaluation walks,
+the export readback (`GetExportStatus`), and the check an `EXACT` origination
+makes before committing.  
 **Boundary:** Community match/mutation policy conditions and actions live in
 `ironbgp-policy`. Wire encoding lives in `ironbgp-session`.  
 **Datatracker:** https://datatracker.ietf.org/doc/html/rfc1997
 
+RFC 1997 defines each well-known community for "All routes **received**
+carrying a communities attribute containing this value", and lets a speaker
+"append" or "modify" communities "according to the local policy" when it
+propagates a route ("Operation"). RFC 7999 §3.2 has the *receiver* of a
+blackhole add NO_EXPORT or NO_ADVERTISE. So (#695):
+
+- a route this speaker **originated** is sent with NO_EXPORT, NO_ADVERTISE
+  and NO_EXPORT_SUBCONFED intact, to every kind of peer; the receiving router
+  applies them;
+- a **received** route carrying one is kept from the peers RFC 1997 names,
+  judged on the communities it has in the Loc-RIB (as received, and as import
+  policy accepted it), **before** export policy: an export policy that removes
+  the community does not lift the restriction;
+- a community **export policy adds** travels with the route to that peer and
+  does not suppress it.
+
+"Originated" is `PeerType::Local`, which only the origination API sets; a
+learned route carries its session's type, which is never `Local`. The rule
+follows the selected route: when a peer's tagged route is selected in place of
+an originated one, the peer's route is judged.
+
 | Requirement | File | Status | Verified by |
 |---|---|---|---|
-| `NO_ADVERTISE`: "MUST NOT be advertised to other BGP peers" — suppressed for both iBGP and eBGP peers | `crates/ironbgp-rib/src/outbound.rs`, `src/outbound.rs` | ✅ | `test_propagate_prefix_no_advertise_suppresses_ebgp_announcement`, `test_propagate_prefix_no_advertise_suppresses_ibgp_announcement`, `test_propagate_prefix_v6_no_advertise_suppresses_ebgp_announcement` |
-| `NO_EXPORT`: "MUST NOT be advertised outside a BGP confederation boundary" — suppressed for `External` peers, not `Internal`/`ConfedMember` | `crates/ironbgp-rib/src/outbound.rs`, `src/outbound.rs` | ✅ | `test_propagate_prefix_no_export_suppresses_ebgp_but_allows_ibgp`, `test_propagate_prefix_v6_no_export_suppresses_ebgp_but_allows_ibgp` |
-| `NO_EXPORT_SUBCONFED`: "MUST NOT be advertised to external BGP peers (this includes peers in other members autonomous systems inside a BGP confederation)" — suppressed for `External` **and** `ConfedMember` peers, not `Internal` | `crates/ironbgp-rib/src/outbound.rs`, `src/outbound.rs` | ✅ | `test_propagate_prefix_no_export_subconfed_suppresses_ebgp_but_allows_ibgp` |
-| A route already advertised is withdrawn once it starts carrying a suppressing community | `src/outbound.rs` | ✅ | `test_propagate_prefix_no_advertise_withdraws_previously_announced` |
-| Suppression reflects communities *after* export policy runs, not the pre-policy Loc-RIB state — a policy-added well-known community suppresses; a policy-removed one lifts suppression | `src/outbound.rs` | ✅ | `test_propagate_prefix_export_policy_added_no_advertise_suppresses_announcement`, `test_propagate_prefix_export_policy_removes_no_export_allows_ebgp_announcement` |
+| `NO_ADVERTISE`: "MUST NOT be advertised to other BGP peers" — a received route is suppressed for every peer type | `crates/ironbgp-rib/src/outbound.rs`, `src/outbound.rs` | ✅ | `test_propagate_prefix_no_advertise_suppresses_ebgp_announcement`, `test_propagate_prefix_no_advertise_suppresses_ibgp_announcement`, `test_propagate_prefix_v6_no_advertise_suppresses_ebgp_announcement`, `every_combination_is_sent_as_rfc_1997_says` |
+| `NO_EXPORT`: "MUST NOT be advertised outside a BGP confederation boundary" — a received route is suppressed for `External` peers, not `Internal`/`ConfedMember` | `crates/ironbgp-rib/src/outbound.rs`, `src/outbound.rs` | ✅ | `test_propagate_prefix_no_export_suppresses_ebgp_but_allows_ibgp`, `test_propagate_prefix_v6_no_export_suppresses_ebgp_but_allows_ibgp`, `every_combination_is_sent_as_rfc_1997_says` |
+| `NO_EXPORT_SUBCONFED`: "MUST NOT be advertised to external BGP peers (this includes peers in other members autonomous systems inside a BGP confederation)" — a received route is suppressed for `External` **and** `ConfedMember` peers, not `Internal` | `crates/ironbgp-rib/src/outbound.rs`, `src/outbound.rs` | ✅ | `test_propagate_prefix_no_export_subconfed_suppresses_ebgp_but_allows_ibgp`, `a_received_no_export_subconfed_route_stays_out_of_other_member_ases` |
+| The restriction is on routes "received carrying" the value: an originated route is sent with it, to external, member and internal peers | `src/outbound.rs` (`received_restriction_applies`) | ✅ | `an_originated_route_is_sent_with_its_well_known_community` (`src/outbound_well_known_tests.rs`), `well_known_communities_readback_agrees_with_the_wire`, `the_readback_agrees_with_the_wire_in_a_random_run` |
+| A received route is judged before export policy: removing the community, or setting the list to empty, does not let it out | `src/outbound.rs` | ✅ | `a_received_well_known_community_keeps_the_route_in_whatever_policy_removes`, `test_propagate_prefix_export_policy_removing_no_export_keeps_route_from_ebgp` |
+| A community export policy adds ("Operation": "may append") is sent with the route and does not suppress it | `src/outbound.rs` | ✅ | `a_well_known_community_added_by_export_policy_is_sent`, `test_propagate_prefix_export_policy_added_no_advertise_is_sent_with_it` |
+| When the selected route's eligibility changes, the peer is sent the withdrawal or the announcement | `src/outbound.rs` | ✅ | `test_propagate_prefix_no_advertise_withdraws_previously_announced`, `a_change_in_eligibility_is_sent`, `well_known_communities_readback_agrees_with_the_wire` |
+| The export readback and the `EXACT` origination check use the same rule as the wire | `src/daemon/export_status.rs`, `src/daemon/advertised_next_hop.rs` | ✅ | `well_known_communities_readback_agrees_with_the_wire`, `an_exact_origination_with_no_export_is_judged_on_its_next_hop` |
 
-**RFC 8642 (Policy Behavior for Well-Known BGP Communities) ordering note:**
-raised by a PR #42 review comment — RFC 8642 (which updates RFC 1997)
-confirms operators routinely add/remove/replace well-known communities via
-export policy. `propagate_prefix`/`propagate_prefix_v6` call
-`is_export_suppressed()` *after* `export_policy.evaluate(&mut route)` has
-already mutated `route` in place, so the check inherently sees post-policy
-communities — a `NO_ADVERTISE` added by a policy action suppresses the
-announcement even if the Loc-RIB route never carried it, and a `NO_EXPORT`
-present on the Loc-RIB route but removed by a policy action no longer
-suppresses. This was already the natural consequence of the check's
-placement, not a new code change; the two tests above make the ordering an
-explicit, regression-guarded contract rather than an implicit accident.
-See `crates/ironbgp-policy/RFC.md`'s RFC 1997 section for how `SetCommunities`
+Negative controls (`daemon/mutants.rs`): `OriginatedWellKnownSuppressed`
+puts back the check after export policy for originated routes;
+`WellKnownJudgedAfterPolicy` judges received routes on what export policy
+leaves. The tests each one fails are named in `src/outbound_well_known_tests.rs`
+and `src/daemon/export_status_tests.rs`.
+
+**History:** until #695 the check ran *after* export policy, on every route,
+originated ones included, and an earlier version of this section cited
+RFC 8642 for that ordering. RFC 8642 is about which communities a "set"
+directive removes; it does not say when the restriction is judged. See
+`crates/ironbgp-policy/RFC.md`'s RFC 1997 section for how `SetCommunities`
 (replaces the entire list, well-known or not) relates to RFC 8642's
 documentation requirement for the "set" directive.
 

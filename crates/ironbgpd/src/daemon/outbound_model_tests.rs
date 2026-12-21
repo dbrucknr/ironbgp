@@ -1205,9 +1205,10 @@ proptest! {
 // ── A walk that visits only what it need not send ───────────────────────────
 
 /// Later changes of both families are sent within a few holds while each
-/// family's walk is visiting routes its export rejects (here NO_ADVERTISE,
-/// RFC 1997: "All routes received carrying a communities attribute
-/// containing this value MUST NOT be advertised to other BGP peers"). Each
+/// family's walk is visiting routes its export rejects (here AS 0 in the
+/// AS_PATH, which RFC 7607 §2 says a speaker "MUST NOT originate or
+/// propagate"; until #695 these were originated routes tagged NO_ADVERTISE,
+/// which RFC 1997 does not keep back). Each
 /// step then visits a hold's worth of prefixes and leaves nothing pending to
 /// send; if it may spend the whole hold, so does every hold after it until
 /// the walk ends, and the later changes wait for that with room in the
@@ -1216,7 +1217,7 @@ proptest! {
 #[test]
 fn later_changes_are_sent_while_the_walks_visit_only_rejected_routes() {
     use ironbgp_session::message::Capability;
-    use ironbgp_types::Community;
+    use ironbgp_types::Asn;
 
     const DUMP: u16 = 2_000;
     const HOLD: usize = 64;
@@ -1225,17 +1226,16 @@ fn later_changes_are_sent_while_the_walks_visit_only_rejected_routes() {
     const MOST_HOLDS: usize = 4;
 
     // The initial routes of `v4_route` and `v6_route`, each with its own
-    // attributes, tagged NO_ADVERTISE.
+    // attributes, with AS 0 in the AS_PATH.
     let rejected_v4 = |i: u16| {
         let [hi, lo] = i.to_be_bytes();
         RouteBuilder::new(
             Nlri::new(Ipv4Addr::new(11, hi, lo, 0), 24).unwrap(),
             Origin::Igp,
-            AsPath::from_sequence(vec![]),
+            AsPath::from_sequence(vec![Asn::ZERO]),
         )
         .next_hop(NextHop::V4(Ipv4Addr::new(192, 0, 2, 1)))
         .med((V4_INITIAL + u32::from(i)).into())
-        .community(Community::NO_ADVERTISE)
         .peer_type(PeerType::Local)
         .build()
     };
@@ -1243,11 +1243,10 @@ fn later_changes_are_sent_while_the_walks_visit_only_rejected_routes() {
         RouteBuilder::new(
             Nlri::new(std::net::Ipv6Addr::new(0x2001, 0xdb8, 3, i, 0, 0, 0, 0), 64).unwrap(),
             Origin::Igp,
-            AsPath::from_sequence(vec![]),
+            AsPath::from_sequence(vec![Asn::ZERO]),
         )
         .next_hop(NextHop::V6("2001:db8::99".parse().unwrap()))
         .med((V6_INITIAL + u32::from(i)).into())
-        .community(Community::NO_ADVERTISE)
         .peer_type(PeerType::Local)
         .build()
     };
