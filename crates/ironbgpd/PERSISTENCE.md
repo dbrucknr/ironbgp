@@ -228,7 +228,7 @@ kept as the session returns. Observed:
 
 In both runs the peer retained the routes while the daemon was down. FRR and an IOS-XR virtual
 router were observed later, in [`lab/frr-judge`](../../lab/frr-judge/README.md) and
-[`lab/xrd-restart`](../../lab/xrd-restart/README.md); no hardware router has been.
+[`lab/xrd-restart`](https://github.com/dbrucknr/ironbgp/blob/66dc78f314324601b81850afa0ba6c6941ba7433/lab/xrd-restart/README.md#results) (since retired); no hardware router has been.
 
 So **holding End-of-RIB back does not preserve routes** with a peer that follows RFC 4724, though
 it happens to with GoBGP 4.5.0. `selection_deferral_time` is not a way to wait for a controller: it

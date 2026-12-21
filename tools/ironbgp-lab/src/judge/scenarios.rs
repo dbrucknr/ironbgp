@@ -114,6 +114,23 @@ pub enum Scenario {
     /// ironbgpd's own limit (`max_originated_routes_v4`) below the router's,
     /// and a controller that asks for more.
     LimitOwn,
+    /// `--graceful-restart` only: as `restart`'s first stop, with
+    /// `shutdown_mode = "withdraw"`. The SIGTERM ends the session with a
+    /// Hard Reset (a Cease without "N", ADR-026), so the router must remove
+    /// the routes at the stop (RFC 8538 §3.2, RFC 4724 §4).
+    WithdrawStop,
+    /// `--graceful-restart` only: `restart` (SIGTERM, then SIGKILL) without
+    /// `forwarding_state_after_crash`. The router keeps the routes stale
+    /// while the speaker is down; the new process's OPEN has F = 0 (RFC 4724
+    /// §4.1), so the router removes them at that OPEN (§4.2) and the replay
+    /// installs them again.
+    RetainNoF,
+    /// `--graceful-restart` only: ironbgpd killed (SIGKILL), and the
+    /// controller's replay paced over `replay_timeout` and 30 s more, so the
+    /// timeout starts the session with part of the table (F = 0, ADR-073's
+    /// amendment), the rest follows, and the late `CompleteReplay` answers
+    /// `TIMED_OUT`. End-of-RIB comes only after it (ADR-062).
+    SlowReplay,
 }
 
 impl Scenario {
@@ -154,7 +171,52 @@ impl Scenario {
                 | Scenario::SpeakerOutage
                 | Scenario::HostLoss
                 | Scenario::CorrectedPeer
+                | Scenario::WithdrawStop
+                | Scenario::RetainNoF
+                | Scenario::SlowReplay
         ) || self.limit().is_some_and(Mode::ends_sessions)
+    }
+
+    /// Restarts that try one of the speaker's Graceful Restart settings, so
+    /// they mean nothing without it. `all` leaves them out; `restarts`
+    /// runs them.
+    #[must_use]
+    pub fn needs_graceful_restart(self) -> bool {
+        Self::RESTARTS.contains(&self)
+    }
+
+    /// The scenarios `--scenario restarts` runs, in order.
+    pub const RESTARTS: [Scenario; 3] = [
+        Scenario::WithdrawStop,
+        Scenario::RetainNoF,
+        Scenario::SlowReplay,
+    ];
+
+    /// Settings this scenario changes in the speaker's `--graceful-restart`
+    /// configuration (`run::GR_SPEAKER`): `(key, value)`, applied before a
+    /// mutant's. `forwarding_state_after_crash` needs `retain`, so a
+    /// `withdraw` stop turns it off too.
+    #[must_use]
+    pub fn gr_settings(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Scenario::WithdrawStop => &[
+                ("shutdown_mode", "\"withdraw\""),
+                ("forwarding_state_after_crash", "false"),
+            ],
+            Scenario::RetainNoF => &[("forwarding_state_after_crash", "false")],
+            _ => &[],
+        }
+    }
+
+    /// Whether this scenario's speaker has `forwarding_state_after_crash =
+    /// "replay"` (`checks::Gr::replay_f`): what its configuration says, not
+    /// what a mutant makes of it.
+    #[must_use]
+    pub fn replay_f(self) -> bool {
+        !self
+            .gr_settings()
+            .iter()
+            .any(|(k, v)| *k == "forwarding_state_after_crash" && *v == "false")
     }
 
     /// The limit scenarios, and what each tries.
@@ -239,7 +301,8 @@ impl Scenario {
             Scenario::BatchBoundary => batch_boundary(ctx).await,
             Scenario::Reconnect => reconnect(ctx).await,
             Scenario::Flap => flap(ctx).await,
-            Scenario::Restart => restart(ctx).await,
+            // `retain-no-f` is `restart` with one setting changed.
+            Scenario::Restart | Scenario::RetainNoF => restart(ctx).await,
             Scenario::Refusal => refusal(ctx).await,
             Scenario::PolicyReject => policy(ctx, false).await,
             Scenario::PolicyAccept => policy(ctx, true).await,
@@ -252,6 +315,8 @@ impl Scenario {
             Scenario::SpeakerOutage => speaker_outage(ctx).await,
             Scenario::HostLoss => host_loss(ctx).await,
             Scenario::CorrectedPeer => corrected_peer(ctx).await,
+            Scenario::WithdrawStop => withdraw_stop(ctx).await,
+            Scenario::SlowReplay => slow_replay(ctx).await,
             Scenario::LimitWarn
             | Scenario::LimitTeardown
             | Scenario::LimitTimer
@@ -1189,6 +1254,94 @@ async fn restart(ctx: &mut Ctx<'_>) -> Result<(), String> {
     soak(ctx, &mut rng, n4, n6, 3.0, "after-sigkill").await
 }
 
+/// `withdraw-stop`: a table and churn, then ironbgpd stopped with SIGTERM
+/// under `shutdown_mode = "withdraw"` (`Scenario::gr_settings`), and the
+/// controller's replay to the new process; churn after.
+async fn withdraw_stop(ctx: &mut Ctx<'_>) -> Result<(), String> {
+    let (n4, n6) = sizes(ctx, 5000);
+    bulk(ctx, n4, n6).await?;
+    let mut rng = Rng::new(ctx.opts.seed);
+    soak(ctx, &mut rng, n4, n6, 3.0, "before-stop").await?;
+    ctx.restart_daemon("sigterm", "TERM").await?;
+    ctx.wait_session(120.0).await?;
+    soak(ctx, &mut rng, n4, n6, 3.0, "after-sigterm").await
+}
+
+/// `slow-replay`: a table, then ironbgpd killed (SIGKILL). The controller
+/// replays the table to the new process in `SLOW_CHUNKS` even steps over
+/// `replay_timeout` and 30 s more, both families in each, so the timeout
+/// starts the session part way through (ADR-019); then `CompleteReplay`,
+/// which must answer `TIMED_OUT`. The run fails (`harness.driver`) unless
+/// the router saw the session Established before the last step: otherwise
+/// nothing was slow. Changes follow on the new session.
+async fn slow_replay(ctx: &mut Ctx<'_>) -> Result<(), String> {
+    const SLOW_CHUNKS: usize = 30;
+    let (n4, n6) = sizes(ctx, 2000);
+    bulk(ctx, n4, n6).await?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    ctx.stop_daemon("outage", "KILL").await?;
+    ctx.read_outage("outage").await?;
+    ctx.driver
+        .note("outage", "ironbgpd answering again; replaying slowly")?;
+    let mut parts: Vec<Vec<Req>> = vec![Vec::new(); SLOW_CHUNKS];
+    for f in Family::ALL {
+        let table: Vec<Req> = ctx
+            .driver
+            .wanted
+            .iter()
+            .filter(|(p, _)| p.family() == f)
+            .map(|(p, a)| Req::Announce(*p, a.clone()))
+            .collect();
+        let per = table.len().div_ceil(SLOW_CHUNKS).max(1);
+        for (i, c) in table.chunks(per).enumerate() {
+            parts[i].extend_from_slice(c);
+        }
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let pace = (super::run::GR_REPLAY_TIMEOUT as f64 + 30.0) / SLOW_CHUNKS as f64;
+    let start = now();
+    let mut opened = None;
+    for (i, part) in parts.into_iter().enumerate() {
+        #[allow(clippy::cast_precision_loss)]
+        let wait = start + pace * i as f64 - now();
+        if wait > 0.0 {
+            tokio::time::sleep(Duration::from_secs_f64(wait)).await;
+        }
+        if opened.is_none() && ctx.router.established().await {
+            opened = Some(i);
+            ctx.driver.note(
+                "outage",
+                &format!(
+                    "session Established at the router before replay step {i} of {SLOW_CHUNKS}"
+                ),
+            )?;
+        }
+        ctx.step("outage-replay", part).await?;
+    }
+    if opened.is_none() {
+        return Err(
+            "the replay ended before replay_timeout started the session: nothing was slow".into(),
+        );
+    }
+    if matches!(ctx.opts.mutant, Some(Mutant::NoCompleteReplay(_))) {
+        ctx.driver
+            .note("outage", "lab mutant: no CompleteReplay after the replay")?;
+    } else {
+        let outcome = ctx.driver.complete_replay("outage-complete").await?;
+        if outcome != "TimedOut" {
+            return Err(format!(
+                "outage: CompleteReplay answered {outcome}, not TimedOut: the timeout did not release the session"
+            ));
+        }
+    }
+    ctx.wait_session(120.0).await?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    for (_, reqs) in churn_step(n4, n6, 1, 0) {
+        ctx.step("after-outage", reqs).await?;
+    }
+    Ok(())
+}
+
 async fn policy(ctx: &mut Ctx<'_>, accept_again: bool) -> Result<(), String> {
     let (n4, n6) = sizes(ctx, 400);
     bulk(ctx, n4, n6).await?;
@@ -2035,6 +2188,8 @@ pub fn select(names: &[String], router: super::router::Kind) -> Result<Vec<Scena
             out.extend(Scenario::ALL.into_iter().filter(|s| s.runs_on(router)));
         } else if n == "limits" {
             out.extend(Scenario::LIMITS.into_iter().filter(|s| s.runs_on(router)));
+        } else if n == "restarts" {
+            out.extend(Scenario::RESTARTS);
         } else {
             let s = Scenario::from_str(n, true).map_err(|e| format!("--scenario {n}: {e}"))?;
             if !s.runs_on(router) {
@@ -2127,6 +2282,54 @@ mod tests {
         assert_eq!(select(&limits, Kind::Xrd).unwrap().len(), 6);
         assert_eq!(select(&limits, Kind::Vjunos).unwrap().len(), 7);
         assert!(select(&["limit-hide".to_owned()], Kind::Xrd).is_err());
+    }
+
+    /// The restarts that try a Graceful Restart setting run by name or as
+    /// `restarts`, never in `all`, and say what they change: the judge's
+    /// model of the Forwarding State bit follows the scenario's settings.
+    #[test]
+    fn the_setting_restarts_are_their_own_group() {
+        use super::super::router::Kind;
+        let all = select(&["all".to_owned()], Kind::Frr).unwrap();
+        let restarts = select(&["restarts".to_owned()], Kind::Frr).unwrap();
+        assert_eq!(restarts, Scenario::RESTARTS);
+        assert!(restarts.iter().all(|s| !all.contains(s)));
+        assert!(
+            restarts
+                .iter()
+                .all(|s| s.needs_graceful_restart() && s.ends_sessions())
+        );
+        assert!(!Scenario::Restart.needs_graceful_restart());
+        assert!(!Scenario::WithdrawStop.replay_f());
+        assert!(!Scenario::RetainNoF.replay_f());
+        assert!(Scenario::SlowReplay.replay_f());
+        assert!(Scenario::SpeakerOutage.replay_f());
+        assert!(
+            Scenario::WithdrawStop
+                .gr_settings()
+                .contains(&("shutdown_mode", "\"withdraw\""))
+        );
+    }
+
+    /// A mutant's settings go on top of the scenario's: `gr-unexpected-f`
+    /// puts back what `retain-no-f` takes out.
+    #[test]
+    fn a_mutant_setting_overrides_the_scenario_setting() {
+        use super::super::run::{gr_speaker_config, set_setting, set_setting_noted};
+        let common = "[daemon]\nlocal_as = 64496\n\n[[peers]]\n";
+        let mut c = gr_speaker_config(common).unwrap();
+        for (k, v) in Scenario::RetainNoF.gr_settings() {
+            c = set_setting_noted(&c, k, v, "scenario retain-no-f");
+        }
+        assert!(c.contains("forwarding_state_after_crash = false # scenario retain-no-f"));
+        for (k, v) in Mutant::GrUnexpectedF(1).speaker_settings() {
+            c = set_setting(&c, k, v);
+        }
+        assert!(
+            c.contains("forwarding_state_after_crash = \"replay\" # lab mutant"),
+            "{c}"
+        );
+        assert_eq!(c.matches("forwarding_state_after_crash").count(), 1, "{c}");
     }
 
     /// Codex review of #603: with tables of fewer than four routes a

@@ -357,14 +357,13 @@ rm -f /tmp/ironbgp-retain.toml
 
 ## Where the project tests what this lab cannot
 
-[`lab/xrd-restart`](https://github.com/dbrucknr/ironbgp/blob/main/lab/xrd-restart/README.md)
-runs the session over a management network that survives the speaker's
-restart, against a commercial router image you must obtain separately. Its
-`restart.py` stops ironbgpd with SIGTERM in each mode, with SIGKILL, and
-as a planned restart, replays the table as a controller would, and judges
-from the router's own tables whether the routes were kept or flushed, and
-for how long they were missing. Its README lists each scenario and how each
-verdict is taken.
+The judge's [Graceful Restart scenarios](https://github.com/dbrucknr/ironbgp/blob/main/lab/frr-judge/README.md#graceful-restart---graceful-restart) run the session over a
+link that survives the speaker's restart, against FRR or a commercial router
+image you must obtain separately. They stop ironbgpd with SIGTERM in each
+mode and with SIGKILL, replay the table as a controller would, and judge from
+the router's own table, read while the speaker is down, whether the routes
+were kept or flushed. The README lists each scenario and how each verdict is
+taken.
 
 ## You've got it if you can…
 

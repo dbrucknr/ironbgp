@@ -79,6 +79,17 @@ pub enum Mutant {
     /// withdrawn in the outage stay stale at the router. Under
     /// `speaker-outage`: `judge.gr.eor`. `no-complete-replay:1`.
     NoCompleteReplay(u64),
+    /// `--graceful-restart`, under `withdraw-stop`: the speaker stops with
+    /// `shutdown_mode = "retain"` where the scenario has `withdraw`, so the
+    /// router keeps, stale, the routes it must remove at the stop:
+    /// `judge.gr.retained`. `gr-retain-stop:1`.
+    GrRetainStop(u64),
+    /// `--graceful-restart`, under `retain-no-f`: the speaker with
+    /// `forwarding_state_after_crash = "replay"` where the scenario has it
+    /// off, so its first OPEN after a restart sets the Forwarding State bit
+    /// that, by the scenario's configuration, it may not (RFC 4724 §4.1):
+    /// `judge.gr.open`. `gr-unexpected-f:1`.
+    GrUnexpectedF(u64),
     /// Not the driver's: `host-loss` creates the speaker's new container
     /// with a new, empty state directory, as if the restart marker were
     /// kept on storage that does not outlive the host. The new process
@@ -160,6 +171,8 @@ impl Mutant {
             "gr-no-crash-f" => Mutant::GrNoCrashF(n),
             "gr-withdraw-stop" => Mutant::GrWithdrawStop(n),
             "no-complete-replay" => Mutant::NoCompleteReplay(n),
+            "gr-retain-stop" => Mutant::GrRetainStop(n),
+            "gr-unexpected-f" => Mutant::GrUnexpectedF(n),
             "host-loss-fresh-state" => Mutant::HostLossFreshState(n),
             "host-loss-noisy" => Mutant::HostLossNoisy(n),
             "stop-restarts" => Mutant::StopRestarts(n),
@@ -183,12 +196,13 @@ impl Mutant {
             Mutant::DuplicateUpdates(_) => "judge.churn",
             Mutant::LostSession(_) | Mutant::PartitionOverrun(_) => "judge.sessions",
             Mutant::PartitionNoop(_) => "judge.partition",
-            Mutant::GrForceR(_) | Mutant::GrNoCrashF(_) | Mutant::HostLossFreshState(_) => {
-                "judge.gr.open"
-            }
+            Mutant::GrForceR(_)
+            | Mutant::GrNoCrashF(_)
+            | Mutant::GrUnexpectedF(_)
+            | Mutant::HostLossFreshState(_) => "judge.gr.open",
             Mutant::HostLossNoisy(_) => "judge.host_loss",
             Mutant::StopRestarts(_) => super::corrected::RECOVERED,
-            Mutant::GrWithdrawStop(_) => "judge.gr.retained",
+            Mutant::GrWithdrawStop(_) | Mutant::GrRetainStop(_) => "judge.gr.retained",
             Mutant::NoCompleteReplay(_) => "judge.gr.eor",
             Mutant::RouterLimit(_) => super::limit::ROUTER,
             Mutant::NoOwnLimit(_) => super::limit::OWN,
@@ -206,6 +220,7 @@ impl Mutant {
                 | Mutant::PartitionOverrun(_)
                 | Mutant::GrForceR(_)
                 | Mutant::GrNoCrashF(_)
+                | Mutant::GrUnexpectedF(_)
                 | Mutant::HostLossFreshState(_)
                 | Mutant::HostLossNoisy(_)
                 | Mutant::StopRestarts(_)
@@ -223,6 +238,8 @@ impl Mutant {
         match self {
             Mutant::GrForceR(_) => &[("restarting", "true")],
             Mutant::GrNoCrashF(_) => &[("forwarding_state_after_crash", "false")],
+            Mutant::GrUnexpectedF(_) => &[("forwarding_state_after_crash", "\"replay\"")],
+            Mutant::GrRetainStop(_) => &[("shutdown_mode", "\"retain\"")],
             Mutant::GrWithdrawStop(_) => &[
                 ("shutdown_mode", "\"withdraw\""),
                 ("forwarding_state_after_crash", "false"),
@@ -1248,6 +1265,18 @@ mod tests {
         assert_eq!(Mutant::PartitionNoop(1).must_fail(), "judge.partition");
         assert_eq!(Mutant::PartitionOverrun(1).must_fail(), "judge.sessions");
         assert!(!Mutant::PartitionOverrun(1).per_family());
+        assert_eq!(
+            Mutant::parse("gr-retain-stop:1"),
+            Ok(Mutant::GrRetainStop(1))
+        );
+        assert_eq!(Mutant::GrRetainStop(1).must_fail(), "judge.gr.retained");
+        assert!(Mutant::GrRetainStop(1).per_family());
+        assert_eq!(
+            Mutant::parse("gr-unexpected-f:1"),
+            Ok(Mutant::GrUnexpectedF(1))
+        );
+        assert_eq!(Mutant::GrUnexpectedF(1).must_fail(), "judge.gr.open");
+        assert!(!Mutant::GrUnexpectedF(1).per_family());
         assert_eq!(Mutant::parse("keep:2"), Ok(Mutant::Keep(2)));
         assert_eq!(Mutant::Keep(2).must_fail(), "judge.rib.set");
         assert_eq!(Mutant::parse("short-read:2"), Ok(Mutant::ShortRead(2)));

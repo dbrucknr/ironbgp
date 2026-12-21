@@ -54,7 +54,9 @@ enum Command {
         #[command(flatten)]
         judge: JudgeArgs,
         /// Scenarios to run, one deployment each; `all` for every one but
-        /// the router's maximum-prefix limit, and `limits` for those.
+        /// the router's maximum-prefix limit, and `limits` for those;
+        /// `restarts` for the restarts that change a Graceful Restart
+        /// setting (with --graceful-restart only).
         #[arg(long, value_delimiter = ',', default_value = "low")]
         scenario: Vec<String>,
         /// A deliberate defect the run must catch: drop:N, community:N,
@@ -462,12 +464,40 @@ async fn judge_controls(a: &JudgeArgs, mutant_image: &str, scenario: &str) -> Ex
                     &[],
                 ),
             ];
+            // The restarts that try one setting (`restarts`), each with the
+            // defect that its own verdict must catch: a late replay whose
+            // `CompleteReplay` never comes (no End-of-RIB, ADR-062), and an
+            // F bit the configuration does not allow (RFC 4724 §4.1).
+            cases.extend([
+                ("slow-replay-baseline", None, Scenario::SlowReplay, &[][..]),
+                (
+                    "slow-replay-no-complete",
+                    Some(Mutant::NoCompleteReplay(1)),
+                    Scenario::SlowReplay,
+                    &[],
+                ),
+                ("retain-no-f-baseline", None, Scenario::RetainNoF, &[]),
+                (
+                    "gr-unexpected-f",
+                    Some(Mutant::GrUnexpectedF(1)),
+                    Scenario::RetainNoF,
+                    &[],
+                ),
+                ("withdraw-stop-baseline", None, Scenario::WithdrawStop, &[]),
+            ]);
             if a.router != ironbgp_lab::judge::router::Kind::Xrd {
-                // `judge.gr.retained` reads the table during the outage.
+                // `judge.gr.retained` reads the table during the outage: a
+                // `withdraw` stop must empty it, a `retain` stop keep it.
                 cases.push((
                     "gr-withdraw-stop",
                     Some(Mutant::GrWithdrawStop(1)),
                     Scenario::Restart,
+                    &[],
+                ));
+                cases.push((
+                    "gr-retain-stop",
+                    Some(Mutant::GrRetainStop(1)),
+                    Scenario::WithdrawStop,
                     &[],
                 ));
             }

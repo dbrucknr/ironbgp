@@ -88,6 +88,10 @@ planned_restart_record       = \"/var/lib/ironbgpd/planned-restart\"
 /// The Restart Time `GR_SPEAKER` sets.
 pub const GR_RESTART_TIME: u64 = 120;
 
+/// The `replay_timeout` `GR_SPEAKER` sets, in seconds: `slow-replay`
+/// replays for longer than this.
+pub const GR_REPLAY_TIMEOUT: u64 = 60;
+
 /// The speaker's configuration with `GR_SPEAKER` in its `[daemon]` section.
 ///
 /// # Errors
@@ -105,7 +109,13 @@ pub fn gr_speaker_config(common: &str) -> Result<String, String> {
 /// that line added after the Graceful Restart settings when none does.
 #[must_use]
 pub fn set_setting(text: &str, key: &str, value: &str) -> String {
-    let line = format!("{key} = {value} # lab mutant");
+    set_setting_noted(text, key, value, "lab mutant")
+}
+
+/// `set_setting`, with `note` as the line's comment.
+#[must_use]
+pub fn set_setting_noted(text: &str, key: &str, value: &str, note: &str) -> String {
+    let line = format!("{key} = {value} # {note}");
     let mut found = false;
     let mut out: Vec<String> = text
         .lines()
@@ -278,6 +288,12 @@ async fn run_to_file(
 #[allow(clippy::too_many_lines)]
 pub async fn one(opts: &Opts, tag: &str) -> Result<(Report, PathBuf), String> {
     super::scenarios::check_sizes(opts.scenario, opts.routes, opts.routes_v6)?;
+    if opts.scenario.needs_graceful_restart() && !opts.graceful_restart {
+        return Err(format!(
+            "--scenario {}: only with --graceful-restart",
+            opts.scenario.name()
+        ));
+    }
     let topology = opts.lab_dir.join("topology.clab.yml");
     if !topology.is_file() {
         return Err(format!("no topology at {}", topology.display()));
@@ -356,6 +372,10 @@ pub async fn one(opts: &Opts, tag: &str) -> Result<(Report, PathBuf), String> {
         let mut speaker = read(opts.lab_dir.join("../common/speaker/ironbgpd.toml"))?;
         if opts.graceful_restart {
             speaker = gr_speaker_config(&speaker)?;
+            let note = format!("scenario {}", opts.scenario.name());
+            for (k, v) in opts.scenario.gr_settings() {
+                speaker = set_setting_noted(&speaker, k, v, &note);
+            }
         }
         if let Some(mode) = limit {
             let own =
@@ -1047,6 +1067,7 @@ async fn drive_and_judge(opts: &Opts, lab: &Lab, dir: &mut RunDir, rec: &mut Rec
             starts: start_times.as_deref().unwrap_or_default(),
             replays: &ctx.driver.replays,
             reset: reset_of(opts.scenario),
+            replay_f: opts.scenario.replay_f(),
             outage_reads: &ctx.outage_reads,
         }),
     });
@@ -1116,6 +1137,7 @@ fn host_loss_checks(
         starts,
         replays,
         reset: checks::Reset::HoldExpiry,
+        replay_f: true,
         outage_reads: &[],
     };
     let retains =
@@ -1275,7 +1297,9 @@ pub async fn rejudge(run_dir: &Path, work: &Path) -> Result<Rejudged, String> {
     if opts_gr
         && matches!(
             reset_of(scenario),
-            checks::Reset::SpeakerRestart | checks::Reset::HoldExpiry
+            checks::Reset::SpeakerRestart
+                | checks::Reset::SpeakerWithdraw
+                | checks::Reset::HoldExpiry
         )
     {
         notes.push(
@@ -1299,6 +1323,7 @@ pub async fn rejudge(run_dir: &Path, work: &Path) -> Result<Rejudged, String> {
             starts: &starts,
             replays: &replays,
             reset: reset_of(scenario),
+            replay_f: scenario.replay_f(),
             outage_reads: &[],
         }),
     });
@@ -1367,7 +1392,11 @@ fn start_times(log: &str) -> Vec<f64> {
 /// How the scenario ends sessions, for the Graceful Restart verdicts.
 fn reset_of(s: Scenario) -> checks::Reset {
     match s {
-        Scenario::Restart | Scenario::SpeakerOutage => checks::Reset::SpeakerRestart,
+        Scenario::Restart
+        | Scenario::SpeakerOutage
+        | Scenario::RetainNoF
+        | Scenario::SlowReplay => checks::Reset::SpeakerRestart,
+        Scenario::WithdrawStop => checks::Reset::SpeakerWithdraw,
         Scenario::PartitionLong | Scenario::HostLoss => checks::Reset::HoldExpiry,
         Scenario::RouterRestart => checks::Reset::RouterRestart,
         _ => checks::Reset::None,
@@ -1383,7 +1412,9 @@ pub fn reads_outage(opts: &Opts) -> bool {
         && opts.router != router::Kind::Xrd
         && matches!(
             reset_of(opts.scenario),
-            checks::Reset::SpeakerRestart | checks::Reset::HoldExpiry
+            checks::Reset::SpeakerRestart
+                | checks::Reset::SpeakerWithdraw
+                | checks::Reset::HoldExpiry
         )
 }
 
@@ -2071,10 +2102,14 @@ mod tests {
             "forwarding_state_after_crash = \"replay\"",
             "restart_marker",
             "shutdown_mode                = \"retain\"",
-            "replay_timeout               = 60",
         ] {
             assert!(daemon.contains(k), "{k} not in [daemon]: {gr}");
         }
+        let timeout = format!(
+            "replay_timeout               = {}\n",
+            super::GR_REPLAY_TIMEOUT
+        );
+        assert!(daemon.contains(&timeout), "{timeout} not in [daemon]: {gr}");
         assert!(gr_speaker_config("no daemon").is_err());
         let m = set_setting(&gr, "forwarding_state_after_crash", "false");
         assert!(m.contains("forwarding_state_after_crash = false # lab mutant"));
