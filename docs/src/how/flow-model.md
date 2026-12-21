@@ -270,10 +270,9 @@ growing; the stage below that one is the narrow one.
   `WatchRoutes` does not end this way: a slow route watcher shows as
   `ironbgpd_watch_routes_pending_prefixes`, and catches up as it reads.
 
-The lab observability stack (`lab/observe`) puts these metrics on one timeline
-with the socket queues and the router's own state. It also draws this page's
-chain live, as
-[the flow diagram](https://github.com/dbrucknr/ironbgp/blob/main/lab/observe/FLOW-DIAGRAM.md).
+The soak's dashboard (`just lab-soak-dashboard`) puts these metrics on one
+timeline with the socket queues. It also draws this page's chain live, as
+[the flow diagram](https://github.com/dbrucknr/ironbgp/blob/main/lab/soak/FLOW-DIAGRAM.md).
 Each stage is coloured by how much of the last 5 s it spent at its bound,
 and each arrow shows its rate. That page maps every box and arrow to its
 metric and query, and lists the stages that have no metric yet.

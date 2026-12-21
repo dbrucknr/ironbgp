@@ -32,8 +32,8 @@ to wait long.
 
 ## Topology
 
-The `lab/frr-block` topology, with the speaker started from the observe
-lab's configuration so that its metrics endpoint is reachable from your
+The `lab/frr-block` topology, with the speaker started from
+`lab/common/speaker/ironbgpd-metrics.toml` so that its metrics endpoint is reachable from your
 machine:
 
 ```text
@@ -47,7 +47,7 @@ machine:
                         router: FRR, AS 64497
 ```
 
-[`lab/observe/speaker/ironbgpd.toml`](https://github.com/dbrucknr/ironbgp/blob/main/lab/observe/speaker/ironbgpd.toml)
+[`lab/common/speaker/ironbgpd-metrics.toml`](https://github.com/dbrucknr/ironbgp/blob/main/lab/common/speaker/ironbgpd-metrics.toml)
 is the frr-block speaker configuration plus `metrics_port = 9179` on all
 addresses and gRPC reflection (which lets `grpcurl` call the API without a
 `.proto` file). Its addresses and peer are the same, so it drops into this
@@ -61,7 +61,7 @@ From `lab/frr-block`:
 
 ```sh
 export CLAB_LABDIR_BASE=/tmp
-IRONBGP_LAB_SPEAKER_CONF=../observe/speaker/ironbgpd.toml containerlab deploy -t topology.clab.yml
+IRONBGP_LAB_SPEAKER_CONF=../common/speaker/ironbgpd-metrics.toml containerlab deploy -t topology.clab.yml
 ironbgp() { docker exec clab-ironbgp-frr-block-speaker ironbgp "$@"; }
 ironbgp peer list
 ```
@@ -105,7 +105,7 @@ the note at the end.
 
 ### 3. Send a large table across the slow link
 
-[`lab/observe/burst.py`](https://github.com/dbrucknr/ironbgp/blob/main/lab/observe/burst.py)
+[`lab/common/hosts/burst.py`](https://github.com/dbrucknr/ironbgp/blob/main/lab/common/hosts/burst.py)
 loads many routes through `OriginateRoutes`, the batch API call, using a
 pinned `grpcurl` container on containerlab's management network. Each route
 is a `/32` from `198.18.0.0/15` (a range reserved for benchmarking, RFC 2544)
@@ -114,7 +114,7 @@ this lab's speaker and load 50,000 routes:
 
 ```sh
 IRONBGP_ADDRESS=http://clab-ironbgp-frr-block-speaker:51200 \
-  python3 ../observe/burst.py load --count 50000
+  python3 ../common/hosts/burst.py load --count 50000
 ```
 
 **Predict:** the call returns in seconds. Has the router received the routes
@@ -261,9 +261,8 @@ docker exec clab-ironbgp-frr-block-speaker tc qdisc del dev eth1 root
 - [`stalled-peer-closed-by-send-hold-timer.toml`](https://github.com/dbrucknr/ironbgp/blob/main/tools/ironbgp-loadtest/fixtures/stalled-peer-closed-by-send-hold-timer.toml)
   is the extreme of this lab: a peer that stops reading for good, closed by
   the SendHoldTimer and not earlier.
-- [`lab/observe`](https://github.com/dbrucknr/ironbgp/blob/main/lab/observe/README.md)
-  draws the same metrics live in Grafana, with the router's own state beside
-  them.
+- `just lab-soak-dashboard` ([lab/soak](https://github.com/dbrucknr/ironbgp/blob/main/lab/soak/README.md))
+  draws the same metrics live in Grafana during a soak.
 
 Run a fixture as its header says, for example:
 
@@ -280,7 +279,7 @@ Remove the routes, then the lab:
 
 ```sh
 IRONBGP_ADDRESS=http://clab-ironbgp-frr-block-speaker:51200 \
-  python3 ../observe/burst.py unload --count 50000
+  python3 ../common/hosts/burst.py unload --count 50000
 ironbgp route withdraw 203.0.113.10/32
 containerlab destroy -t topology.clab.yml --cleanup
 ```

@@ -98,7 +98,7 @@ pub struct Sample {
     pub mono: f64,
     /// ironbgpd's own metrics, summed over their labels.
     pub daemon: BTreeMap<String, f64>,
-    /// `lab/observe/hosts/procmon.py`'s, for the ironbgpd process.
+    /// `lab/common/hosts/procmon.py`'s, for the ironbgpd process.
     pub process: BTreeMap<String, f64>,
     /// Bytes in ironbgpd's state directory, and the files there.
     pub state_bytes: Option<u64>,

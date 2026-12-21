@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Drives the observe lab from the host: bulk routes, and block/unblock bursts.
+"""Drives a lab from the host: bulk routes, and block/unblock bursts.
 
     burst.py load --count 3000          originate 3000 /32s from 198.18.0.0/15
     burst.py load --count 1000000 --range 100.64.0.0/10

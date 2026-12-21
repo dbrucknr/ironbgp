@@ -77,9 +77,9 @@ enum Command {
         #[arg(long, default_value = "low")]
         scenario: String,
     },
-    /// The observe lab's live probe judgement: tails the sender's and the
+    /// The live probe judgement (`live.rs`): tails the sender's and the
     /// sink's logs and serves block and unblock latency as Prometheus
-    /// metrics (`lab/observe/README.md`).
+    /// metrics.
     ProbeExporter {
         /// Directory holding sent.log and recv.log (and marks.log, written).
         #[arg(long)]
@@ -101,7 +101,7 @@ enum Command {
         #[arg(long, default_value_t = 20, hide = true)]
         poll_ms: u64,
     },
-    /// Judges a directory written by the observe lab (sent.log, recv.log,
+    /// Judges a directory of probe logs (sent.log, recv.log,
     /// marks.log) offline, by the exporter's rules, and prints it as JSON.
     /// Only marks of the run sent.log holds are judged; a snapshot of logs
     /// still being written is judged as far as it is final.

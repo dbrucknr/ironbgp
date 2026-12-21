@@ -1,5 +1,5 @@
-//! The probe judgement of [`crate::probe`], made live: the observe lab's
-//! probe exporter (`ironbgp-lab probe-exporter`, `lab/observe/README.md`).
+//! The probe judgement of [`crate::probe`], made live: the soak's
+//! `soak.blocking` and the probe exporter (`ironbgp-lab probe-exporter`).
 //!
 //! It reads the same two logs a run's report reads, the sender's (every
 //! datagram sent: dst, seq, send time) and the sink's (every datagram

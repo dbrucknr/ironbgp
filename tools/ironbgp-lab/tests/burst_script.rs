@@ -1,4 +1,4 @@
-//! `lab/observe/burst.py cycles` against an exporter that refuses every mark
+//! `lab/common/hosts/burst.py cycles` against an exporter that refuses every mark
 //! (HTTP 503 forever, as when `marks.log` cannot be replayed): it must stop
 //! within its `--mark-deadline` with the exporter's reason, withdraw the
 //! target's route it blocked, and exit non-zero, never retry for good with
@@ -82,7 +82,7 @@ fn fake_cli(dir: &Path, fail_withdraw: bool) -> PathBuf {
 /// Runs `burst.py cycles` (one cycle, `--mark-deadline 1`); kills it at 30 s.
 /// Returns (exit success, stderr, calls made, elapsed).
 fn burst(dir: &Path, cli: &Path, url: &str) -> (bool, String, String, Duration) {
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lab/observe/burst.py");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lab/common/hosts/burst.py");
     let t0 = Instant::now();
     let mut child = Command::new("python3")
         .arg(script)
@@ -193,7 +193,7 @@ print(json.dumps({{"count": len(items)}}))
 /// Runs `burst.py <args>` with the fake `docker` first on `PATH`. Returns
 /// (exit success, stdout, stderr, the requests applied).
 fn burst_load(dir: &Path, bin: &Path, args: &[&str]) -> (bool, String, String, Vec<String>) {
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lab/observe/burst.py");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lab/common/hosts/burst.py");
     let path = format!(
         "{}:{}",
         bin.display(),

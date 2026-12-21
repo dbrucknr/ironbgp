@@ -1,9 +1,12 @@
 # The flow diagram: where the work is waiting, live
 
 `grafana/dashboards/ironbgp-flow.json` ("ironbgp lab: flow",
-<http://127.0.0.1:3000/d/ironbgp-observe-flow>) draws the chain of
+<http://127.0.0.1:3000/d/ironbgp-soak-flow>) draws the chain of
 [the flow model](../../docs/src/how/flow-model.md) as boxes joined by arrows,
-from this lab's metrics, refreshed every second. Each box is a stage, coloured
+from the soak's metrics, refreshed every second (`just lab-soak-dashboard`).
+In the soak only the speaker is scraped: the router's side (its socket,
+`Bgp-main` CPU, gNMI counts) and the probe figures came from the cEOS observe
+lab, since retired, and stay empty. Each box is a stage, coloured
 by how much of the last 5 s it spent at its bound; each arrow shows how fast
 work moved through it. A stage with no metric is drawn grey and says so: no
 box borrows another stage's metric.
@@ -27,8 +30,7 @@ OUTBOUND  router RIB→FIB ◀─ peer router (reads) ◀─ writer + kernel sen
 
 Below the canvas, two time series show the same values over time: the
 saturation of each coloured stage, and the arrows' rates with the outbound
-backlog. The "daemon, host and router" dashboard has the rest of the lab's
-panels.
+backlog. The "daemon and host" dashboard has the rest of the soak's panels.
 
 ## Reading it
 
@@ -128,7 +130,7 @@ as "none") stands for a quantile of no samples.
 | `rtr_not_installed` | router RIB → FIB | `sum(last_over_time(gnmic_bgp_prefixes_received[12h])) - sum(last_over_time(gnmic_bgp_prefixes_installed[12h]))` | backlog: accepted, not installed. Both counters refresh about every 2 s, separately, so it can read non-zero, either sign, for a refresh. A level, not a rate. Never red: no bound |
 | `rtr_install_net` | label of the arrow peer router → router RIB → FIB ("net Δ installed") | `sum(deriv(last_over_time(gnmic_bgp_prefixes_installed[12h])[10s:1s]))` | text: net change of installed prefixes per second over 10 s, signed (negative while withdrawing). Not a throughput: adds and removes in the same window cancel |
 | `rtr_install_activity` | colour of that arrow | `abs(sum(deriv(last_over_time(gnmic_bgp_prefixes_installed[12h])[10s:1s])))` | blue while the installed count is changing either way, grey while it is not |
-| `probe_block` | probe | `max(ironbgp_lab_probe_last_seconds{op="block"})` | text: the latest cycle's block latency (README.md, "The probe latencies") |
+| `probe_block` | probe | `max(ironbgp_lab_probe_last_seconds{op="block"})` | text: the latest cycle's block latency (`ironbgp-lab probe-exporter`, `src/live.rs`) |
 | `probe_unblock` | probe | `max(ironbgp_lab_probe_last_seconds{op="unblock"})` | text: the latest unblock latency |
 | `probe_ready` | probe | `min(ironbgp_lab_probe_ready)` | text: 1 while the exporter judges the run. The probe box is a measurement, not a stage: it has no bound, so no colour |
 
@@ -174,9 +176,9 @@ not the daemon's behaviour. A release build, same host, sending 3M routes to
 one fast reader, held the lock for p99 2.06–2.09 ms per pump pass, longest
 2.42 ms. A release build sending 3M routes to BIRD is in
 [the flow model's measured figures](../../docs/src/how/flow-model.md#measured-2026-12-06).
-The README's build command now builds release.
+`just lab-soak` builds release.
 
-2026-12-06, this lab on one x86-64 host with 32 CPUs, cEOS 4.32.0F. A
+2026-12-06, the observe lab (cEOS, since retired) on one x86-64 host with 32 CPUs, cEOS 4.32.0F. A
 script ran every canvas query through Grafana's `/api/ds/query` once a
 second, as the panel does, and applied each value's thresholds (227
 samples, no query errors). In order:

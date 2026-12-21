@@ -57,8 +57,9 @@ The exit status is 0 only for a pass. The run directory is printed first; its
 deployed, and the results at the end. SIGINT or SIGTERM ends a run early: it
 is torn down and reported as incomplete, never as a pass.
 
-`just lab-soak-dashboard RUN_DIR` shows a running soak in the observe lab's
-Grafana. It is optional. No verdict reads it.
+`just lab-soak-dashboard RUN_DIR` shows a running soak in Grafana: the
+daemon and host dashboard, and the [flow diagram](FLOW-DIAGRAM.md). It is
+optional. No verdict reads it.
 
 `ironbgp-lab soak-judge --dir RUN_DIR` judges the records again.
 
@@ -85,7 +86,7 @@ route is withdrawn, and ironbgpd is stopped.
 | Verdict | Decided from |
 |---|---|
 | `soak.routes` | The router's own dump of its table (MRT, RFC 6396), read with the lab's decoder, against the controller's list: every prefix, with every attribute. At the end of each cycle, at the end, and after the withdrawal |
-| `soak.blocking` | Probes to an address blocked throughout, to one toggled, and to a control beside each, by the observe lab's rules |
+| `soak.blocking` | Probes to an address blocked throughout, to one toggled, and to a control beside each, by the live probe judgement's rules (`src/live.rs`) |
 | `soak.latency` | The time a request is sent, against the capture of its UPDATE at the router's interface; p50, p99 and worst, over the run and over every interval |
 | `soak.sessions` | ironbgpd's counters, the router's record of the session, and the capture: any SYN, FIN, RST, OPEN or NOTIFICATION |
 | `soak.memory` | RSS at rest and at its peak, cycle against cycle |
