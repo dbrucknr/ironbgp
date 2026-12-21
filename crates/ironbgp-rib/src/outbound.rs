@@ -11,6 +11,13 @@ use crate::{Route, Staleness, next_hop::NextHopTreatment};
 /// Returns `true` if `communities` carries an RFC 1997 well-known community
 /// that forbids advertising the route to a peer of `peer_type`.
 ///
+/// RFC 1997 applies each rule to "All routes received carrying a communities
+/// attribute containing this value". Call it with the communities a
+/// *received* route has in the Loc-RIB, before export policy: a route this
+/// speaker originated is not restricted, and a community export policy adds
+/// travels with the route rather than suppressing it (ironbgpd's
+/// `received_restriction_applies`, #695).
+///
 /// - `NO_ADVERTISE`: "MUST NOT be advertised to other BGP peers" — blocks
 ///   every peer, internal or external.
 /// - `NO_EXPORT`: "MUST NOT be advertised outside a BGP confederation
@@ -129,35 +136,67 @@ pub(crate) mod paths_made {
 /// configured.
 #[must_use]
 pub fn prepare_outbound(
-    mut route: Route<Ipv4Addr>,
+    route: Route<Ipv4Addr>,
     peer_type: PeerType,
     local_as: u32,
     public_as: u32,
     local_next_hop: Ipv4Addr,
     treatment: impl Into<NextHopTreatment>,
 ) -> Route<Ipv4Addr> {
+    prepare_outbound_own(
+        route,
+        peer_type,
+        local_as,
+        public_as,
+        Some(local_next_hop),
+        treatment,
+    )
+}
+
+/// Whether [`prepare_outbound`] puts this speaker's own address in the
+/// `NEXT_HOP` of `route` toward a `peer_type` peer: always toward an external
+/// peer, and under `next_hop_self` toward the others, unless `treatment`
+/// keeps an originated route's next hop.
+#[must_use]
+pub fn needs_own_next_hop_v4(
+    route: &Route<Ipv4Addr>,
+    peer_type: PeerType,
+    treatment: impl Into<NextHopTreatment>,
+) -> bool {
     let treatment = treatment.into();
     let keeps_next_hop = treatment.keeps_next_hop(route.peer_type) && route.next_hop.is_some();
+    !keeps_next_hop && (peer_type == PeerType::External || treatment.next_hop_self())
+}
+
+/// [`prepare_outbound`] with this speaker's own address optional. When
+/// `local_next_hop` is `None` and [`needs_own_next_hop_v4`] holds, the
+/// `NEXT_HOP` is left as it was: the caller must not send such a route (RFC
+/// 4271 §6.3 wants "a valid IP host address", and the one it has is not ours
+/// to give this peer).
+#[must_use]
+pub fn prepare_outbound_own(
+    mut route: Route<Ipv4Addr>,
+    peer_type: PeerType,
+    local_as: u32,
+    public_as: u32,
+    local_next_hop: Option<Ipv4Addr>,
+    treatment: impl Into<NextHopTreatment>,
+) -> Route<Ipv4Addr> {
+    let treatment = treatment.into();
+    let rewrite = needs_own_next_hop_v4(&route, peer_type, treatment);
     route.staleness = Staleness::Fresh;
     match peer_type {
         PeerType::External => {
             route.as_path = ebgp_as_path(&route.as_path, public_as);
-            if !keeps_next_hop {
-                route.next_hop = Some(NextHop::V4(local_next_hop));
-            }
             route.local_pref = None;
         }
         PeerType::ConfedMember => {
             Arc::make_mut(&mut route.as_path).prepend_confed(Asn::new(local_as));
-            if treatment.next_hop_self() && !keeps_next_hop {
-                route.next_hop = Some(NextHop::V4(local_next_hop));
-            }
         }
-        PeerType::Internal | PeerType::Local => {
-            if treatment.next_hop_self() && !keeps_next_hop {
-                route.next_hop = Some(NextHop::V4(local_next_hop));
-            }
-        }
+        PeerType::Internal | PeerType::Local => {}
+    }
+    if rewrite && let Some(address) = local_next_hop {
+        route.next_hop = Some(NextHop::V4(address));
     }
     route
 }

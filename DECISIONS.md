@@ -5152,6 +5152,27 @@ The clauses, read from the RFC text:
    RFC 6286 §2.1 made the BGP Identifier "a 4-octet, unsigned, non-zero integer", not
    necessarily an address, so this fallback is right only where `bgp_id` is an IPv4 address
    of this speaker that the peer can reach. An IPv4 session needs no such care.
+   **Amended 2026-12-20 (#686):** the router ID is no longer a fallback. With a loopback or
+   otherwise non-host `bgp_id`, which RFC 6286 allows, the fallback put a NEXT_HOP on the
+   wire that is not "a valid IP host address" (RFC 4271 §6.3), and the receiver treats such
+   an UPDATE as withdrawn (RFC 7606 §3(e)), with nothing in ironbgpd to show it. Now a session
+   with no IPv4 local address has no IPv4 next hop of ours, as item 4 does for IPv6: IPv4
+   routes that need one are not sent to it (`GetExportStatus`:
+   `EXPORT_SUPPRESSION_NO_LOCAL_IPV4`), the daemon logs a WARN at session up, and
+   `ironbgpd_bgp_ipv4_next_hop_missing{peer}` is 1 until the session ends. Routes that keep
+   their next hop (toward an iBGP peer without `next_hop_self`, or an originated route under
+   `preserve`) are still sent. Not chosen: a `local_ipv4` setting like `local_ipv6`. No
+   deployment carries IPv4 over an IPv6 session, and peering over IPv4 gives the session
+   address, the RFC 4271 §5.1.3 default; one can be added if a deployment needs it.
+   `GetExportStatus` for an IPv4 peer with no session judges it as the session over IPv4 it
+   will have, so an eligible route stays ELIGIBLE, with `export_next_hop` "" (our address on
+   that session is not known yet; it used to show the router ID, which the session then never
+   sent). The 0.0.0.0 that stands for that unknown address inside the readback never leaves
+   it: the readback holds the state read-only, and a debug assertion refuses a route with
+   NEXT_HOP 0.0.0.0 at the Adj-RIB-Out. Production code has no test-only branch here: the
+   unit-test harness gives a session a local address of the peer's family (203.0.113.254 or
+   2001:db8::fe) when a test names none, as every TCP session has, and an injected transport
+   can report one (`BgpTransport::local_addr`).
 3. **IPv6 route:** the session's local address when the session runs over IPv6 and that
    address may stand alone in the next hop (not `::`, multicast or link-local); otherwise
    `[daemon] local_ipv6`. The session's address wins over `local_ipv6`: RFC 4271 §5.1.3's

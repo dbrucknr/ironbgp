@@ -1205,9 +1205,10 @@ proptest! {
 // ── A walk that visits only what it need not send ───────────────────────────
 
 /// Later changes of both families are sent within a few holds while each
-/// family's walk is visiting routes its export rejects (here NO_ADVERTISE,
-/// RFC 1997: "All routes received carrying a communities attribute
-/// containing this value MUST NOT be advertised to other BGP peers"). Each
+/// family's walk is visiting routes its export rejects (here AS 0 in the
+/// AS_PATH, which RFC 7607 §2 says a speaker "MUST NOT originate or
+/// propagate"; until #695 these were originated routes tagged NO_ADVERTISE,
+/// which RFC 1997 does not keep back). Each
 /// step then visits a hold's worth of prefixes and leaves nothing pending to
 /// send; if it may spend the whole hold, so does every hold after it until
 /// the walk ends, and the later changes wait for that with room in the
@@ -1216,7 +1217,7 @@ proptest! {
 #[test]
 fn later_changes_are_sent_while_the_walks_visit_only_rejected_routes() {
     use ironbgp_session::message::Capability;
-    use ironbgp_types::Community;
+    use ironbgp_types::Asn;
 
     const DUMP: u16 = 2_000;
     const HOLD: usize = 64;
@@ -1225,17 +1226,16 @@ fn later_changes_are_sent_while_the_walks_visit_only_rejected_routes() {
     const MOST_HOLDS: usize = 4;
 
     // The initial routes of `v4_route` and `v6_route`, each with its own
-    // attributes, tagged NO_ADVERTISE.
+    // attributes, with AS 0 in the AS_PATH.
     let rejected_v4 = |i: u16| {
         let [hi, lo] = i.to_be_bytes();
         RouteBuilder::new(
             Nlri::new(Ipv4Addr::new(11, hi, lo, 0), 24).unwrap(),
             Origin::Igp,
-            AsPath::from_sequence(vec![]),
+            AsPath::from_sequence(vec![Asn::ZERO]),
         )
         .next_hop(NextHop::V4(Ipv4Addr::new(192, 0, 2, 1)))
         .med((V4_INITIAL + u32::from(i)).into())
-        .community(Community::NO_ADVERTISE)
         .peer_type(PeerType::Local)
         .build()
     };
@@ -1243,11 +1243,10 @@ fn later_changes_are_sent_while_the_walks_visit_only_rejected_routes() {
         RouteBuilder::new(
             Nlri::new(std::net::Ipv6Addr::new(0x2001, 0xdb8, 3, i, 0, 0, 0, 0), 64).unwrap(),
             Origin::Igp,
-            AsPath::from_sequence(vec![]),
+            AsPath::from_sequence(vec![Asn::ZERO]),
         )
         .next_hop(NextHop::V6("2001:db8::99".parse().unwrap()))
         .med((V6_INITIAL + u32::from(i)).into())
-        .community(Community::NO_ADVERTISE)
         .peer_type(PeerType::Local)
         .build()
     };
@@ -1409,4 +1408,45 @@ fn the_hold_time_check_fails_when_decisions_are_untimed() {
         sent > TIME_CHECK,
         "only {sent} sent with the decisions untimed"
     );
+}
+
+/// Regression (#700): the outbound model's shrunk case, as fixed steps (no
+/// seed, nothing drawn). 10.3/16 is put ahead by a single change; after the
+/// second policy flip its withdrawal waits (ADR-101), and the next
+/// announcement offers it again. The lane then held two live items for it,
+/// and the next window of later changes packed it twice into one UPDATE
+/// (the test-build check in `GroupingV4::push`).
+#[test]
+fn issue_700_a_prefix_is_not_pushed_twice_in_one_batch() {
+    use Step::{Announce, FlipExport, Room, SingleAnnounce, SingleWithdraw};
+    let initial: Table = [(prefix(2), 3), (prefix(3), 1), (prefix(6), 2)].into();
+    let steps = [
+        SingleWithdraw(6),
+        SingleAnnounce(2, 1),
+        SingleAnnounce(5, 1),
+        SingleAnnounce(1, 1),
+        SingleAnnounce(0, 2),
+        FlipExport,
+        Announce(2, 1),
+        Room(1),
+        Announce(5, 1),
+        SingleAnnounce(3, 1),
+        FlipExport,
+        Room(1),
+        Announce(3, 2),
+        SingleAnnounce(0, 1),
+        Announce(0, 1),
+    ];
+    converges(&initial, 4096, &steps).unwrap();
+}
+
+/// Negative control for [`issue_700_a_prefix_is_not_pushed_twice_in_one_batch`]:
+/// with the lane keeping a second item for a prefix that goes ahead again, as
+/// before the fix, the same steps fail.
+#[test]
+fn the_issue_700_check_fails_with_two_lane_items() {
+    let _on = mutants::activate(Mutant::LaneItemTwice);
+    let failed =
+        std::panic::catch_unwind(issue_700_a_prefix_is_not_pushed_twice_in_one_batch).is_err();
+    assert!(failed, "the #700 steps passed with two lane items");
 }
