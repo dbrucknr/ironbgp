@@ -25,12 +25,17 @@ because the book links to repository files on GitHub instead of copying them:
    file that holds that ANCHOR.
 7. If the book has been built (docs/book/html), every relative link and asset
    in the HTML resolves to a file and every #fragment to an id in it.
+8. Every test the RFC compliance documents cite (each crate's RFC.md,
+   RFC_REQUIREMENTS.md, RFC_AUDIT.md) is defined in the workspace, so a
+   renamed or deleted test cannot go on being cited as evidence. See
+   citation_checks.
 
 Run scripts/gen-docs.py first, then this, from anywhere. Exits 1 on any
 failure.
 """
 
 import csv
+import os
 import re
 import sys
 from html.parser import HTMLParser
@@ -244,6 +249,164 @@ def lab_build_checks() -> list:
     ]
 
 
+# Rust items a citation may name. A name that starts with `test_` or `prop_`
+# must be a function; any other must be a function, module, source file,
+# struct field, local binding or string literal (a metric or config key), or a
+# protobuf field.
+RUST_FN = re.compile(r"\bfn\s+([A-Za-z_]\w*)")
+RUST_OTHER = [
+    re.compile(r"\bmod\s+([a-z_]\w*)"),
+    re.compile(r"^\s*(?:pub(?:\([\w:]+\))?\s+)?([a-z_]\w*)\s*:\s*[A-Za-z&(\[]", re.M),
+    re.compile(r"\blet\s+(?:mut\s+)?([a-z_]\w*)"),
+    re.compile(r"\"([a-z_][a-z0-9_]*)\""),
+]
+PROTO_FIELD = re.compile(r"\b([a-z_]\w*)\s*=\s*\d+;")
+# What a citation of a test looks like: `test_x`/`prop_x`, or a snake_case
+# name of three or more words; optionally module-qualified, with a trailing
+# `*` (any function with that prefix) or a `{a, b}` group.
+TEST_NAME = re.compile(r"(?:test|prop)_[a-z0-9_]+|[a-z][a-z0-9]*(?:_[a-z0-9]+){2,}")
+# Names cited on purpose although nothing in the workspace defines them, per
+# document: the history of a fix (the test or function it replaced), code
+# outside this repository, a proposal. An entry for an RFC.md must still be
+# cited, so the list cannot outlive what it excuses. RFC_AUDIT.md is an
+# append-only log, which open pull requests add to, so its entries may come
+# before the text that cites them.
+CITATION_ALLOWLIST = {
+    # The status key's placeholder in every RFC.md.
+    "*": {"test_name"},
+    "RFC_AUDIT.md": {
+        # History: tests and functions as they were when the finding was made.
+        "cache_reset_mid_stream_triggers_full_resync_on_same_connection",
+        "duplicate_gr_capabilities_do_not_panic_and_first_wins",
+        "zero_gr_then_nonzero_gr_uses_first_nonzero",
+        "extract_gr_capability",
+        "selection_deferral_tests",
+        "header_error_notification",
+        "is_valid_next_hop_v4",
+        "mrai_passes_after_window_elapsed",
+        "mrai_suppresses_ebgp_announcement_within_window",
+        "set_extended_message",
+        "should_close_outbound",
+        "spawn_config_r_bit_set_within_restart_window",
+        "test_broadcast_bgp_id_rejected",
+        "test_multicast_bgp_id_rejected",
+        "test_build_local_capabilities_f_bit_true_when_stable",
+        "test_collision_in_open_confirm_peer_bgp_id_higher_rejects_incoming",
+        "test_rfc7606_missing_mandatory_resets_session",
+        "test_rr_originator_id_falls_back_to_local_bgp_id_when_peer_bgp_id_unknown",
+        # A proposal that was not built.
+        "is_confederation_member",
+        # Outside this repository: BIRD, and the Linux kernel.
+        "bgp_decode_attrs",
+        "fib_table_delete",
+        # The pilot-profile pass (PR #685) records the stale citations it
+        # found, by name; and a setting's row label in docs/src/deploy/pilot.md.
+        "missing_origin_returns_notification_data_type_code_1",
+        "test_capability_route_refresh_in_open",
+        "test_cease_subcodes_all_defined",
+        "test_capability_tlv_roundtrip",
+        "test_unsupported_capability_notification",
+        "test_fsm_error_subcodes_all_defined",
+        "test_capability_four_byte_asn_in_open",
+        "test_open_my_as_uses_as_trans_for_4byte_asn",
+        "test_route_refresh_subtype_*",
+        "test_capability_extended_message_parsed",
+        "test_attr_*",
+        "test_on_established_ipv6_capable_peer_receives_both_eors",
+        "well_known_communities",
+    },
+    "crates/ironbgp-rib/RFC.md": {
+        # History: the test that asserted the corrected behaviour.
+        "stale_loses_to_non_stale_before_all_other_criteria",
+    },
+    "crates/ironbgp-rpki/RFC.md": {
+        # History: the tests that were replaced or renamed by the fix.
+        "cache_reset_mid_stream_triggers_full_resync_on_same_connection",
+        "empty_as_path_never_matches_and_never_panics",
+    },
+    "crates/ironbgp-session/RFC.md": {
+        # Outside this repository: BIRD, and the Linux kernel.
+        "bgp_decode_attrs",
+        "inet_csk_listen_stop",
+        "inet_csk_reqsk_queue_add",
+        "tcp_v4_syn_recv_sock",
+    },
+    "crates/ironbgpd/RFC.md": {
+        # Outside this repository: the Linux kernel.
+        "fib_table_delete",
+    },
+}
+
+
+def cited_names(span: str):
+    """The test-like names one backticked span cites."""
+    span = span.strip()
+    group = re.fullmatch(r"(?:[\w:]*::)?\{([^}]*)\}", span)
+    parts = [p.strip() for p in group.group(1).split(",")] if group else [span]
+    for part in parts:
+        name = part.split("::")[-1]
+        if name.endswith("()"):
+            name = name[:-2]
+        if name.endswith("*"):
+            # A prefix: any function whose name starts with it.
+            if re.fullmatch(r"[a-z][a-z0-9]*_[a-z0-9_]*", name[:-1]):
+                yield name
+        elif TEST_NAME.fullmatch(name):
+            yield name
+
+
+def citation_checks() -> list:
+    fns, other = set(), set()
+    for directory, subdirs, files in os.walk(ROOT):
+        subdirs[:] = [d for d in subdirs if d != "target" and not d.startswith(".")]
+        for file in files:
+            path = Path(directory) / file
+            if file.endswith(".rs"):
+                text = path.read_text(encoding="utf-8", errors="replace")
+                fns.update(RUST_FN.findall(text))
+                other.add(path.stem)
+                for pattern in RUST_OTHER:
+                    other.update(pattern.findall(text))
+            elif file.endswith(".proto"):
+                other.update(PROTO_FIELD.findall(path.read_text(encoding="utf-8")))
+
+    def defined(name: str) -> bool:
+        if name.endswith("*"):
+            return any(f.startswith(name[:-1]) for f in fns)
+        if name in fns:
+            return True
+        return not name.startswith(("test_", "prop_")) and name in other
+
+    docs = sorted(ROOT.glob("crates/*/RFC.md")) + [
+        ROOT / "RFC_REQUIREMENTS.md",
+        ROOT / "RFC_AUDIT.md",
+    ]
+    errors = []
+    for doc in docs:
+        rel = doc.relative_to(ROOT).as_posix()
+        allowed = CITATION_ALLOWLIST.get(rel, set())
+        placeholders = CITATION_ALLOWLIST["*"]
+        used = set()
+        for number, line in enumerate(doc.read_text(encoding="utf-8").splitlines(), 1):
+            for span in INLINE_CODE.findall(line):
+                for name in cited_names(span):
+                    if defined(name) or name in placeholders:
+                        continue
+                    if name in allowed:
+                        used.add(name)
+                        continue
+                    errors.append(
+                        f"{rel}:{number}: cites `{name}`, which no function "
+                        "(or, for a name not starting test_/prop_, no other "
+                        "item) in the workspace defines"
+                    )
+        if rel == "RFC_AUDIT.md":
+            continue
+        for name in sorted(allowed - used):
+            errors.append(f"{rel}: allowlisted `{name}` is no longer cited; remove the entry")
+    return errors
+
+
 def include_errors(page: Path, target: str) -> list:
     """An `{{#include path[:anchor or lines]}}` whose file or anchor is missing.
 
@@ -331,6 +494,7 @@ def main() -> int:
     errors += figure_checks()
     errors += html_checks()
     errors += lab_build_checks()
+    errors += citation_checks()
 
     for error in errors:
         print(error, file=sys.stderr)

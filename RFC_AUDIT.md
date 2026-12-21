@@ -46,14 +46,28 @@ exhaustively) and blast radius, not by RFC number:
    alongside an otherwise well-built core leak-detection mechanism.
 4. RFC 7606 (revised UPDATE error handling) — directly adjacent to the
    §6.1 fix; worth confirming there's no similar gap between them.
+   §3, §4 and part of §7 in 2026-07; the rest of §5 and §7 in the
+   pilot-profile pass (2026-12-20, below).
 5. The already-flagged ⚠️ items in `RFC_REQUIREMENTS.md`: RFC 5492
    (capabilities), RFC 6793 (4-octet AS), RFC 4271 §9.1/§9.2 (decision
    process/MRAI — partially covered by #1), RFC 6396 (MRT write side).
+   RFC 5492, RFC 6793 (as a NEW-NEW session uses it) and RFC 4271 §9.2
+   beyond MRAI, with §9.4, had a fresh pass in the pilot-profile pass
+   (2026-12-20, below). RFC 6396 is still not done.
 6. RPKI (RFC 6810/6811/8210) and the BMP scaffold (RFC 7854) — lower
    priority; less state-machine-shaped.
 7. Attribute/encode-only RFCs (1997, 4360, 8092, SAFI-constant RFCs, 6996,
    1930, 5065) — lowest audit value; mostly static encode/decode already
    covered by round-trip tests and proptests. Quick pass, not deep.
+8. **Pilot profile (2026-12-20)** — every claimed RFC on the path an
+   origination-only eBGP speaker uses (IPv4 and IPv6 unicast, Graceful
+   Restart with `retain`, ROUTE-REFRESH, Cease and shutdown
+   communication): RFC 4271 §5 (sending), §5.1.2–§5.1.3 (originating),
+   §9.2, §9.4; RFC 7606 §5–§7; RFC 5492; RFC 6793; RFC 2918 and RFC 7313;
+   RFC 4486, RFC 8203/9003; RFC 8538; RFC 4760; RFC 8654; RFC 1997 and
+   RFC 7999 (sending); RFC 6608; RFC 4724 §2–§4. Four gaps (two in
+   documentation), three items to investigate. See
+   [the pilot-profile pass](#pilot-profile-pass-2026-12-20).
 
 ---
 
@@ -84,7 +98,7 @@ not yet covered by this pass.
 | Clause | Confidence | Notes | What would close this out |
 |---|---|---|---|
 | Hold Time MUST be either zero or at least three seconds (i.e. 1 and 2 are the only invalid non-zero values) | Confirmed correct | `fsm/mod.rs:680` — `if peer.hold_time == 1 \|\| peer.hold_time == 2` sends `NotificationError::OpenMessage(OpenMsgError::UnacceptableHoldTime)`; code read directly, single unambiguous condition covering both invalid values symmetrically | `test_unacceptable_hold_time_sends_notification` (`fsm/mod.rs:1144`) exercises hold_time=1 only, not 2 — code inspection makes a typo-style asymmetry unlikely here (one `if` condition, not two separate match arms like the `HoldTimerExpired` bug), but a second test asserting hold_time=2 is also rejected would make this fully test-proven rather than proven-by-inspection |
-| BGP Identifier MUST be assigned to the sender and the same for every local interface and peer | Confirmed correct | `crates/ironbgpd/src/daemon/mod.rs:701,974` — `local_bgp_id` is read once from `cfg.daemon.bgp_id` at startup and threaded through to RIB/session construction (`local_bgp_id` field, `daemon/mod.rs:163`); every peer session is built from the same `DaemonState`/`Rib` instance, so all peers see the same value | `test_rr_originator_id_falls_back_to_local_bgp_id_when_peer_bgp_id_unknown` and the broader RR/OriginatorId test suite indirectly confirm a single consistent value; no test explicitly spins up 2+ peers and asserts identical `bgp_id` in both OPENs, but the single-assignment-point code structure makes this low-risk |
+| BGP Identifier MUST be assigned to the sender and the same for every local interface and peer | Confirmed correct | `crates/ironbgpd/src/daemon/mod.rs:701,974` — `local_bgp_id` is read once from `cfg.daemon.bgp_id` at startup and threaded through to RIB/session construction (`local_bgp_id` field, `daemon/mod.rs:163`); every peer session is built from the same `DaemonState`/`Rib` instance, so all peers see the same value | The RR/OriginatorId test suite (the test first cited here, `test_rr_originator_id_falls_back_to_local_bgp_id_when_peer_bgp_id_unknown`, was removed 2026-11-25 with that fallback) indirectly confirm a single consistent value; no test explicitly spins up 2+ peers and asserts identical `bgp_id` in both OPENs, but the single-assignment-point code structure makes this low-risk |
 | Minimum OPEN message length is 29 octets | Confirmed correct | Not an explicit checked constant — enforced structurally: `OpenMessage::decode` (`open.rs:39-49`) reads version(1)+my_as(2)+hold_time(2)+bgp_id(4)+opt_len(1) = 10 fixed bytes; header(19)+10 = 29. Any declared header Length below 29 leaves too few body bytes, so a fixed-field `read_u16`/`read_ipv4addr` call hits `CodecError::Truncated` before the message can be assembled | `test_decode_header_length_too_small` combined with the field-level `Cursor::read_*` truncation checks; no single test constructs a 20-28 byte OPEN specifically, but the mechanism is structural rather than a fallible explicit check, so the residual risk is low |
 
 **§4.2 summary:** 3 clauses reviewed — all confirmed correct (2 with a minor
@@ -98,7 +112,7 @@ test-coverage caveat noted above, not a code concern).
 | Withdrawn Routes and NLRI SHOULD NOT contain the same prefix in one UPDATE; if they do, a BGP speaker MUST be able to process it and SHOULD treat it as if WITHDRAWN did not contain that prefix (i.e., net effect = announced) | ~~Needs investigation~~ **Confirmed correct (2026-12-02, issue #231)** | `handle_update` (`crates/ironbgpd/src/daemon/route.rs`) processes `msg.withdrawn` first (line 904, calling `adj_rib_in.withdraw`/`loc_rib.withdraw`) and applies `msg.announced` afterward in a later, unified loop (line 1133, via `all_announced`) — this ordering means a same-prefix overlap would naturally resolve to "announced," matching the RFC's SHOULD. However, this is a byproduct of code order, not an explicit same-prefix check, and no test exercises this exact scenario (a single UPDATE with the same prefix in both `withdrawn` and `announced`) — so per this audit's own standard, "looks right by inspection" isn't enough to mark it confirmed. **Resolved 2026-12-02:** `process_update` still withdraws the traditional Withdrawn Routes before it applies any announcement, so the prefix ends up announced with the UPDATE's attributes; tests now prove it in the RIBs, in the FIB writer's last instruction and toward another peer (sent the replacement, never a withdrawal). RFC 4760 §3 says the same overlap involving MP_REACH_NLRI / MP_UNREACH_NLRI "is undefined", so nothing is required there. | `daemon/tests/withdrawn_and_announced.rs`: `a_prefix_both_withdrawn_and_announced_is_announced`, `…_replaces_the_earlier_route`, `…_stays_installed_and_advertised` |
 | "Note that the value of [the] trailing bits is irrelevant" (Withdrawn Routes and NLRI; repeated by RFC 4760 §5 for MP_REACH/MP_UNREACH) | **Confirmed gap outside the wire decoder. Fixed 2026-11-25 (issue #71)** | Not on the original 2026-07-16 clause list; added after the 2026-11-23 review (RIB-5). The decoders (`decode_nlri_v4`/`_v6`, `message/update.rs`) did mask, but `Nlri::new`/`parse` keep host bits and `LocRib`/`AdjRibIn`/`AdjRibOut` keyed hash maps on the value as supplied while the best-path prefix tree masked it: one destination could be stored twice, never compete with itself, and be invisible to `longest_match`. Reachable in the daemon through `OriginateRoute`, which parses the operator's prefix unmasked. Every RIB now keys on a `CanonicalNlri` whose only constructor masks; `originate_routes`/`withdraw_originated_routes` (both families) mask at the management boundary. | `crates/ironbgp-rib/tests/canonical_prefix.rs` (unit + property, confirmed failing before the fix), `canonical::tests`, `issue_71_*` tests in `ironbgpd` |
 | Minimum UPDATE message length is 23 octets | Confirmed correct | Same structural argument as OPEN's 29-octet minimum (§4.2): `withdrawn_len`/`attrs_len` reads (`update.rs:148,154`) require 2+2 bytes to exist in the body; insufficient bytes surface as `CodecError::Truncated` before a message can be assembled. No explicit constant-check, but no code path can produce a message shorter than 23 octets and have it parse successfully. | — |
-| NLRI length is derived by subtraction (`total_len - 23 - attrs_len - withdrawn_len`), not an explicit field | Confirmed correct | `decode_nlri_list_v4(cur)` (`update.rs:159,206-212`) consumes the outer cursor until `cur.remaining() == 0` — since `withdrawn`/`attributes` are parsed via bounded `fork()` sub-cursors that advance the parent cursor by exactly their declared lengths, whatever remains in the parent cursor after both forks *is* exactly the RFC's subtraction formula, by construction rather than by explicit arithmetic | `test_update_roundtrip`, `test_update_empty`, interop:gobgp (per `crates/ironbgp-session/RFC.md` §4) |
+| NLRI length is derived by subtraction (`total_len - 23 - attrs_len - withdrawn_len`), not an explicit field | Confirmed correct | `decode_nlri_list_v4(cur)` (`update.rs:159,206-212`) consumes the outer cursor until `cur.remaining() == 0` — since `withdrawn`/`attributes` are parsed via bounded `fork()` sub-cursors that advance the parent cursor by exactly their declared lengths, whatever remains in the parent cursor after both forks *is* exactly the RFC's subtraction formula, by construction rather than by explicit arithmetic | `test_update_roundtrip`, `test_empty_update_roundtrip`, interop:gobgp (per `crates/ironbgp-session/RFC.md` §4) |
 
 **§4.3 summary:** 5 clauses reviewed — 3 confirmed correct (one resolved from
 needs-investigation on 2026-12-02, issue #231), 2 confirmed gaps (both since
@@ -116,7 +130,7 @@ fixed).
 
 | Clause | Confidence | Notes | What would close this out |
 |---|---|---|---|
-| Error Code / Error Subcode / Data layout; Data length derivable as `Message Length - 21` | Confirmed correct | `notification.rs:19-23` reads code(1)+subcode(1) then `read_remaining()` for Data — Data is defined as "whatever's left," so full-cursor consumption here is correct by design (not incidental, unlike OPEN/ROUTE_REFRESH's now-fixed §4.1 gap) | `test_notification_roundtrip`, `test_notification_cease` |
+| Error Code / Error Subcode / Data layout; Data length derivable as `Message Length - 21` | Confirmed correct | `notification.rs:19-23` reads code(1)+subcode(1) then `read_remaining()` for Data — Data is defined as "whatever's left," so full-cursor consumption here is correct by design (not incidental, unlike OPEN/ROUTE_REFRESH's now-fixed §4.1 gap) | `test_notification_roundtrip`, `test_cease_admin_shutdown_roundtrip` |
 | Minimum NOTIFICATION length is 21 octets | Correct by interpretation | Same structural argument as §4.2/§4.3: code+subcode reads require 2 bytes to exist in the body; insufficient bytes error out via `Truncated` before assembly. No Bad Message Length (§6.1) is sent for a short NOTIFICATION: it is classed as a malformed NOTIFICATION and nothing is sent back (`DecodeFailureClass::Notification`, `message/decode_failure.rs`), reading §6.4 ("the receiver cannot use a NOTIFICATION message to report this error back to the peer") as taking precedence over §6.1. A defensible reading, not §6.1 conformance as worded | — |
 | Error Code/Subcode enumeration (Message Header 1, OPEN 2, UPDATE 3, Hold Timer Expired 4, FSM Error 5, Cease 6) matches RFC table | Confirmed correct | Cross-checked `notification.rs`'s `NotificationError`/`*Error` enums and `from_u8`/`as_u8` mappings against the RFC 4271 §4.5 table verbatim — codes and subcodes match, including the RFC-noted gaps (subcode 5 under OPEN Message Error is `[Deprecated]` and subcode 7 under UPDATE Message Error is `[Deprecated]`, both correctly absent from the active mapping) | `test_notification_roundtrip` plus the various `*_sends_notification` tests across `fsm/mod.rs` exercising individual subcodes |
 
@@ -476,7 +490,7 @@ never being tracked as a gap.
 
 | Clause | Confidence | Notes | What would close this out |
 |---|---|---|---|
-| IPv4 unicast EOR = minimum-length UPDATE; other AFI/SAFI EOR = UPDATE with only MP_UNREACH_NLRI, empty withdrawn, for that AFI/SAFI | Confirmed correct (cross-referenced, not re-derived fresh) | Already extensively tested per `crates/ironbgpd/RFC.md`: `test_on_established_empty_rib_sends_eor_only`, `test_on_established_ipv6_capable_peer_receives_both_eors`, `test_ipv4_eor_received_is_recorded`, `test_ipv6_eor_received_is_recorded` — this pass read the RFC text directly and confirms the format description matches what these tests exercise | Existing test suite |
+| IPv4 unicast EOR = minimum-length UPDATE; other AFI/SAFI EOR = UPDATE with only MP_UNREACH_NLRI, empty withdrawn, for that AFI/SAFI | Confirmed correct (cross-referenced, not re-derived fresh) | Already extensively tested per `crates/ironbgpd/RFC.md`: `test_on_established_empty_rib_sends_eor_only`, `test_on_established_dual_family_peer_receives_both_eors`, `test_ipv4_eor_received_is_recorded`, `test_ipv6_eor_received_is_recorded` — this pass read the RFC text directly and confirms the format description matches what these tests exercise | Existing test suite |
 
 **§2 summary:** 1 clause reviewed, confirmed correct (well pre-existing
 test coverage).
@@ -1640,3 +1654,157 @@ rfc-editor.org; checked RFC 7606, RFC 8538 and RFC 8810 for amendments.
 | No RFC prescribes what a receiver does with a well-formed route of an un-negotiated family; RFC 7606 covers malformed UPDATEs only, and its §5.4 is about NLRI types within an advertised family | Interpretation | Discard, not reset or treat-as-withdraw; malformed handling judged on the UPDATE as received (`WireShape`). Three tests fail if it is judged after the discard |
 
 | A well-formed `MP_REACH_NLRI` of a family whose encoding is not implemented (EVPN 25/70, VPN-IPv4 1/128, labelled unicast 1/4) failed to decode and was treat-as-withdraw: the IPv4 routes beside it were withdrawn, and the MP-only shape reset the session via RFC 7606 §5.2. `MP_UNREACH_NLRI` of AFI 1 / 2 with such a SAFI read its NLRI as plain prefixes. Found by the 2026-12-12 audit (issue #525) | Confirmed gap (the session-crate and daemon regressions fail on `main`) | Fixed 2026-12-12: kept undecoded as its family, discarded and counted by the gate as `other` (ADR-057 item 5); framing and flags still judged for every family; RFC 4760 §7 and RFC 7606 §3(j), §5.3, §7.11 re-read, RFC 7606 is the only RFC updating RFC 4760 |
+
+---
+
+# Pilot-profile pass (2026-12-20)
+
+**Scope.** What the pilot uses: `ironbgpd` as an origination-only speaker, one
+eBGP session per daemon to a commercial router, IPv4 and IPv6 unicast,
+Graceful Restart with `shutdown_mode = "retain"`, ROUTE-REFRESH, a capped
+number of originated routes, and the NOTIFICATIONs it sends and receives.
+Clauses already settled by an earlier pass are cited, not re-derived, unless
+the earlier verdict rested on a test that does not assert it.
+
+**Method.** Fetched from rfc-editor.org: RFC 4271, 7606, 5492, 6793, 2918,
+7313, 4486, 8203, 9003, 8538, 4760, 8950, 8654, 7999, 1997, 8642, 6608,
+4724, 9072 and 8810. Errata read at `rfc-editor.org/errata/rfcNNNN` for
+4271, 4724, 7606, 5492, 6793, 2918, 4486, 9003, 8203, 8538, 4760, 8654,
+1997, 6608 and 7999. Errata that bear on this pass: RFC 4271 errata 9422
+(Reported, 2026-12-16), which would add the RFC 7606 §5.1 exception to §5's
+attribute order and nothing else; RFC 4724 erratum 6217 (Held), which
+describes the downgrade attack that retrying without capabilities allows;
+RFC 4760 erratum 1778 (Held, editorial). RFC 1997 is updated by RFC 8642,
+which `crates/ironbgp-policy/RFC.md` already covers. Each verdict below
+names the code and the test that asserts the behaviour; where no test
+asserts it, the row says so. Throwaway probe tests were run in a scratch
+worktree and removed; their inputs and outputs are quoted in the rows.
+
+## RFC 4271 §5, §5.1.2, §5.1.3, §9.2, §9.4 — what an originating speaker sends
+
+| Clause | Confidence | Notes | What would close this out |
+|---|---|---|---|
+| §5: "The sender of an UPDATE message SHOULD order path attributes within the UPDATE message in ascending order of attribute type." (RFC 7606 §5.1 puts `MP_REACH_NLRI` / `MP_UNREACH_NLRI` first; erratum 9422 would make that the only exception) | **Confirmed gap (SHOULD)** | `route_to_attributes` (`crates/ironbgpd/src/outbound.rs`) pushes LOCAL_PREF (5) before MULTI_EXIT_DISC (4), COMMUNITIES (8) and LARGE_COMMUNITY (32) before EXTENDED COMMUNITIES (16), then ATOMIC_AGGREGATE, AGGREGATOR, ORIGINATOR_ID, CLUSTER_LIST, ONLY_TO_CUSTOMER (35), unrecognized attributes and AS4_PATH (17) last. The session encoder (`encode_path_attributes`, `crates/ironbgp-session/src/message/update.rs`) moves only the MP attributes. Probe: an originated route with LOCAL_PREF, MED, a community, a large community and an extended community, encoded through `route_to_attributes` and `BgpMessage::encode`, gave type codes `[1, 2, 3, 5, 4, 8, 32, 16]` toward an internal peer. Toward an external peer LOCAL_PREF is gone (`egress_local_pref`), leaving `[1, 2, 3, 4, 8, 32, 16]`. A receiver "MUST be prepared to handle path attributes ... out of order", so nothing breaks; the pilot's usual route (ORIGIN, AS_PATH, NEXT_HOP, COMMUNITIES) is already in order | Sort the non-MP attributes by type code in `encode_path_attributes`, with a test over every `PathAttribute` variant |
+| §5.1.2: an originated route carries, toward an external peer, "its own AS number in a path segment, of type AS_SEQUENCE ... the only entry ... the only segment", and toward an internal peer "an empty AS_PATH attribute" | Confirmed correct in code; **no test asserts the exact path** | Origination builds `AsPath::new()` (`parse_originate_request`, `crates/ironbgpd/src/grpc.rs`); `ebgp_as_path` (`crates/ironbgp-rib/src/outbound.rs`) prepends the public AS. Probe through `prepare_outbound`: External → `[Sequence([64496])]`, Internal → `[]`. But `test_prepare_outbound_ebgp_transforms_route` asserts only `path_length() == 1`, which another AS or an AS_SET would also pass, and `test_originate_routes_v6_peer_receives_announces` asserts the Loc-RIB only, nothing the peer receives, despite its name. The FRR table in the `frr-block` lab shows the path as the local AS alone | A test that asserts the exact segment list on the wire toward each peer type, for both families |
+| §5.1.3: "A route originated by a BGP speaker SHALL NOT be advertised to a peer using an address of that peer as NEXT_HOP" | Confirmed correct | `keep_peer_out_of_next_hop` and `egress::originated_next_hop`; an `EXACT` origination is refused up front (`unmet_required_next_hop_v4`/`_v6`). Tests: `daemon/originated_peer_next_hop_tests.rs`, `the_peers_address_is_replaced_by_our_own_or_nothing` | — |
+| §5.1.3 with §6.3: the receiver treats a NEXT_HOP that is not "a valid IP host address" as syntactically incorrect (Invalid NEXT_HOP Attribute, which RFC 7606 §3(e) turns into treat-as-withdraw) | **Confirmed gap** | `parse_originate_request` (`crates/ironbgpd/src/grpc.rs`) refuses only `0.0.0.0`. `parse_originate_request_v6` refuses multicast, loopback, link-local and IPv4-mapped addresses (`RequestedNextHopV6::parse`). Probe through the origination service (`OriginationServiceImpl`): next hops `224.0.0.1`, `255.255.255.255`, `127.0.0.1` and `240.0.0.1` were all ACCEPTED; `ff02::1` and `::1` were refused. By reading (not run on the wire): such a route is selected when its next hop resolves (`DaemonOracle`, against the configured `next_hop_table`, where a default route covers 224/4 and 240/4), and it is sent with that next hop wherever the next hop is kept: `originated_next_hop = "preserve"`, an `EXACT` origination, or an internal peer. The router then withdraws every prefix of that UPDATE, which is every route sharing that attribute set; an implementation without RFC 7606 resets the session. Nothing in the daemon would show that the router dropped it | Refuse multicast, limited broadcast, loopback and 240/4 (and decide on 0/8) in `parse_originate_request`, as the IPv6 parser does, with a test per class |
+| §9.2: "If, due to the limits on the maximum size of an UPDATE message ..., a single route doesn't fit into the message, the BGP speaker MUST NOT advertise the route" (erratum 5766 capitalizes it) | Confirmed correct | Applies to originated routes through the same packers (`UpdatePackerV4`, `UpdatePackerV6`): an origination with enough communities to exceed 4,096 octets is accepted, withheld from a peer without Extended Message, and logged (`warn_withheld`). Tests: `daemon::oversized_route_tests` (learned routes, same path) | — |
+| §9.2: "All newly installed routes and all newly unfeasible routes for which there is no replacement route SHALL be advertised"; "Changes to the reachable destinations within its own autonomous system SHALL also be advertised" | Confirmed correct | Origination and withdrawal go through the Loc-RIB and the per-peer queues like any change. Tests: `an_originated_med_is_sent_to_an_external_peer` (RPC to UPDATE), `test_withdraw_originated_routes_v6_removes_from_rib_and_notifies_peer`, `tests/rib_gauges.rs`, and the RFC 4271 §9.2 rows above | — |
+| §9.4: originated routes are passed "through the Decision Process"; distributing them "SHOULD be controlled via configuration" | Confirmed correct | Originated routes compete in the Loc-RIB (`an_originated_ipv4_route_that_loses_best_path_does_not_hide_the_winner`, `an_originated_ipv6_route_that_loses_best_path_does_not_hide_the_winner`) and pass export policy per peer (`finish_export`) | — |
+| RFC 7606 §5.1: "An UPDATE message MUST NOT contain more than one of the following: non-empty Withdrawn Routes field, non-empty Network Layer Reachability Information field, MP_REACH_NLRI attribute, and MP_UNREACH_NLRI attribute" (on sending) | Confirmed correct by reading | `UpdatePackerV4::next` returns withdrawals and announcements in separate UPDATEs; `UpdatePackerV6::next` builds `mp_unreach_v6` and `mp_reach_v6` separately; End-of-RIB is its own message. `test_flush_withdrawals_before_announces` sees two messages but does not assert that neither carries the other's field | — |
+| RFC 4760 §3: "An UPDATE message SHOULD NOT include the same address prefix (of the same <AFI, SAFI>) in more than one of" those fields | Confirmed correct | Follows from the row above and `retain_last_per_nlri` | — |
+
+## RFC 7606 §5–§7 — the sections the 2026-07 pass did not derive
+
+| Clause | Confidence | Notes | What would close this out |
+|---|---|---|---|
+| §5.2 Missing NLRI: an UPDATE with attributes other than `MP_UNREACH_NLRI` and no reachable NLRI, and an error whose approach is not attribute discard → "session reset" | Confirmed correct | `rfc7606_5_2_no_reachable_nlri_resets_the_session`, `rfc7606_5_2_a_malformed_community_without_nlri_resets_the_session` | — |
+| §5.3: NLRI longer than the family allows, a last NLRI overrunning the field or attribute, wrong MP flags, `MP_UNREACH_NLRI` shorter than 3 or `MP_REACH_NLRI` shorter than 5 | Confirmed correct | `rfc7606_5_3_*` in `src/message/rfc7606_mp_tests.rs`; IPv4 NLRI and Withdrawn Routes share `decode_nlri_list_v4` | — |
+| §5.4: a typed address family "MUST handle routes with unrecognized NLRI types within that address family by discarding them" | Not applicable | No typed family (EVPN, MCAST-VPN) is advertised; a family not negotiated is discarded (ADR-057) | — |
+| §6: "logging an error listing the NLRI involved and containing the entire malformed UPDATE message" | Confirmed correct | `src/transport/malformed_log.rs` (issue #596, ADR-097): rate-limited WARN with the NLRI and up to 512 octets, the whole message at DEBUG | — |
+| §7.1 ORIGIN: length not 1 or undefined value → treat-as-withdraw | Confirmed correct | `test_invalid_origin_is_treat_as_withdraw`, `test_origin_too_short_is_treat_as_withdraw` | — |
+| §7.2 AS_PATH: unrecognized segment type, overrun, single-octet underrun, zero-length segment → treat-as-withdraw | Confirmed correct | `rfc7606_zero_length_segment_is_treat_as_withdraw_at_both_widths`, `rfc7606_unknown_segment_type_is_treat_as_withdraw_at_both_widths`, `rfc7606_single_trailing_octet_underrun_is_treat_as_withdraw` | — |
+| §7.2: the optional leftmost-AS check (RFC 4271 §6.3 "MAY") "SHOULD also" be treat-as-withdraw | Not applicable | The check is not implemented, so nothing violates it | — |
+| §7.3 NEXT_HOP: length not 4 → treat-as-withdraw | Confirmed correct | `test_next_hop_too_short_is_treat_as_withdraw`, `rfc7606_policy` | — |
+| §7.12 `MP_UNREACH_NLRI` (by §3 and §5) | Confirmed correct | Covered by the §5.3 rows and #353 | — |
+| §7.13 Traffic Engineering (24), §7.15 IPv6 Address Specific Extended Community (25), §7.16 ATTR_SET (128): malformed → treat-as-withdraw | Not applicable | Not recognized, so they are unrecognized optional attributes under RFC 4271 §5: a transitive one is kept with the Partial bit set, a non-transitive one dropped. Nothing can judge them malformed | — |
+
+## RFC 5492 — capabilities, fresh pass
+
+| Clause | Confidence | Notes | What would close this out |
+|---|---|---|---|
+| §3: a speaker that receives Unsupported Optional Parameter in response to an OPEN with capabilities "SHOULD attempt to re-establish a BGP connection with the peer without sending to the peer the Capabilities Optional Parameter" | Recorded deviation (already listed ❌ in `crates/ironbgp-session/RFC.md`) | Not implemented. RFC 4724 erratum 6217 (Held) describes how this retry lets an attacker strip capabilities, Graceful Restart included. A commercial router supports capabilities, so the pilot never reaches it | — |
+| §3: "If a BGP speaker receives from its peer a capability that it does not itself support or recognize, it MUST ignore that capability" | Confirmed correct | `Capability::Unknown`, inert. Tests: `test_unknown_capability_preserved`, `rfc5492_3_unsupported_enhanced_route_refresh_capability_is_ignored` (code 70, which a commercial router is likely to send) | — |
+| §4: identical instances "MUST be prepared to accept"; differing instances are "specific to the Capability Code" | Confirmed correct | Per-capability table in `crates/ironbgp-session/RFC.md`: Multiprotocol any match, Graceful Restart last instance (`only_the_last_capability_instance_counts`, `restart_flags_and_time_are_read_from_the_last_instance`), Role mismatch on differing values, four-octet AS first instance (an interpretation recorded under RFC 6286). Test: `rfc5492_4_identical_copies_change_nothing` | — |
+| §4: several Capabilities Optional Parameters "MUST be prepared to receive"; sending "SHOULD only be included in the OPEN message once" | Confirmed correct | `decode_capabilities` merges them (`test_multiple_opt_param_blocks_merged`); `OpenMessage::encode` writes one parameter | — |
+| §4 Capability Length: "the length of the Capability Value field in octets"; RFC 2918 §2 and RFC 8654 §3 give lengths of 0, RFC 4760 §8 of 4, RFC 6793 of 4, RFC 9234 §4.1 of 1 | **Needs investigation** | `decode_capability` (`crates/ironbgp-session/src/message/open.rs`) refuses a value shorter than its definition (OPEN Message Error / Unspecific) but accepts a longer one and ignores the extra octets. Probe: Multiprotocol of length 5, Route Refresh of length 2, Extended Message of length 1, four-octet AS of length 6 and Role of length 2 all decoded as the capability. No RFC says what to do; RFC 4271 §6.2's "recognized, but is malformed" → Unspecific could be read to apply. Only Graceful Restart's leniency is tested and documented (`gr_capability_trailing_bytes_ignored`). Pilot impact: none expected; a router does not send these. Already reported as item 3 of #529 | #529 |
+| §5: Unsupported Capability Data "encoded in the same way as it would be encoded in the OPEN message" | Confirmed correct | `test_unsupported_capability_notification_encodes_full_capability_tlv`; `ironbgpd` requires no capability, so it is never sent in the pilot | — |
+
+## RFC 6793 — a NEW speaker peering with a NEW speaker
+
+| Clause | Confidence | Notes | What would close this out |
+|---|---|---|---|
+| §3: "the Capability Value field ... MUST" carry the speaker's AS; §4.1 the receiver "MUST use the AS number encoded in the Capability Value field ... in lieu of" My AS | Confirmed correct | `resolve_as` / `peer_speaker_as` (`crates/ironbgp-session/src/fsm/mod.rs`); `test_four_byte_asn_preferred_over_my_as` asserts AS_TRANS in our My AS and the capability preferred | — |
+| §4.1: AS numbers "MUST" be four-octet in AS_PATH and AGGREGATOR between NEW speakers; AS4_PATH / AS4_AGGREGATOR "MUST NOT be carried" and a received one "MUST" be discarded | Confirmed correct | `four_octets_only_when_both_sides_advertise_the_capability`, `as4_attributes_are_never_sent_on_a_four_octet_session`, `as4_attributes_from_a_four_octet_peer_are_discarded_and_logged` | — |
+| AS4_PATH / AS4_AGGREGATOR with wrong flags from a NEW speaker | Needs investigation (open since 2026-12-12, see the RFC 6793 section above) | Not re-decided here | Owner decision, recorded above |
+
+## RFC 2918 and RFC 7313 — ROUTE-REFRESH
+
+| Clause | Confidence | Notes | What would close this out |
+|---|---|---|---|
+| §4: a ROUTE-REFRESH is sent "only if it has received the Route Refresh Capability from its peer" | Confirmed correct | `SoftReset` refuses with `FAILED_PRECONDITION` unless both negotiated (`soft_reset_returns_failed_precondition_when_route_refresh_not_negotiated`) | — |
+| §4: a request for a family not advertised "shall ignore"; otherwise "shall re-advertise to that peer the Adj-RIB-Out ... based on its outbound route filtering policy" | Confirmed correct | `fsm/route_refresh.rs`, `daemon/route_refresh.rs`. Tests: `rfc2918_4_request_for_a_family_we_did_not_advertise_is_ignored`, `rfc2918_4_ipv4_request_re_advertises_the_ipv4_adj_rib_out`, `rfc2918_4_ipv6_request_re_advertises_the_ipv6_adj_rib_out`, `rfc2918_4_re_advertisement_follows_the_export_policy`, `a_refresh_during_selection_deferral_is_covered_by_the_gate_open_dump` | — |
+| §3: Reserved "ignored by the receiver" | Confirmed correct | `rfc2918_3_a_nonzero_reserved_octet_is_ignored`. With RFC 7313 unsupported, a stray BoRR or EoRR from a peer is read as a request and answered with a refresh, which RFC 2918 allows | — |
+| RFC 7313 | Not claimed (❌) | Code 70 is not advertised and a peer's is ignored, so §4 and §5 do not apply (both are scoped to a speaker that "has received" the capability) | — |
+
+## RFC 4486, RFC 8203 / RFC 9003, RFC 8538 — Cease, shutdown communication, Hard Reset
+
+| Clause | Confidence | Notes | What would close this out |
+|---|---|---|---|
+| RFC 4486 §4, each subcode the daemon sends | Confirmed correct | Audited 2026-12-03 (the "Cease subcodes the daemon sends" section above, issue #226); re-read, nothing changed since. Subcode values: `test_cease_all_variants_roundtrip` | — |
+| RFC 4486 §4: "An implementation SHOULD impose an upper bound on the number of consecutive automatic retries" | Recorded deviation for the pilot | The default bound is 10; the pilot sets `automatic_retry_limit = 0` with a session-down alert (`docs/src/deploy/pilot.md`, "Reconnecting") | — |
+| RFC 9003 §2: subcode 2 or 4 only; UTF-8, shortest form; receiver "MUST NOT interpret invalid UTF-8"; reporting "SHOULD include methods such as syslog"; §3 "SHOULD NOT be longer than 128 octets" unless the peer is known to support RFC 9003 | Confirmed correct | `src/message/shutdown.rs`, `src/transport/shutdown_log.rs`. Tests: `rfc9003_2_shutdown_and_reset_carry_a_communication`, `rfc9003_2_invalid_and_overlong_utf8_is_not_interpreted`, `test_rfc9003_message_truncated_to_128_bytes`, `tests/shutdown_communication_log.rs`; removal sends none with subcode 3 (`remove_peer_with_shutdown_message_sends_peer_deconfigured_without_it`) | — |
+| RFC 8538 §2: the N bit; "these new parameters apply once the session has transitioned into ESTABLISHED state" | Confirmed correct | `build_local_capabilities` sets N whenever the Restart Time is not 0; `both_speakers_must_have_set_the_n_bit`, `the_last_established_session_decides` | — |
+| RFC 8538 §3.1 / §5.2: Hard Reset encapsulates; with a shutdown communication "the subcode of the outermost Cease MUST be Hard Reset"; §3.2 a received Hard Reset ends the session; §6 report Cease / Hard Reset with the data | Confirmed correct | `removal_is_a_hard_reset_exactly_when_the_n_bit_was_exchanged`, `a_hard_reset_is_not_encapsulated_again`, `rfc8538_5_2_a_hard_reset_carries_the_encapsulated_communication`, `a_hard_reset_is_named_with_what_it_carries` | — |
+| RFC 8538 §4: after a Graceful NOTIFICATION "both BGP speakers SHOULD set their Forwarding State bit to 1" | Confirmed correct | `LocalRestartBits::RE_ESTABLISHING` (`crates/ironbgpd/src/daemon/gr_local.rs`) | — |
+
+## RFC 4760, RFC 8654, RFC 6608
+
+| Clause | Confidence | Notes | What would close this out |
+|---|---|---|---|
+| RFC 4760 §3: an UPDATE with `MP_REACH_NLRI` "MUST also carry the ORIGIN and the AS_PATH", and toward an internal peer LOCAL_PREF; one with no other NLRI "SHOULD NOT carry the NEXT_HOP attribute" | Confirmed correct | `route_v6_to_attributes`; NEXT_HOP is only written for an IPv4 next hop; LOCAL_PREF by `egress_local_pref`. `v6_prefixes_with_different_next_hops_keep_their_own` (one next hop per attribute) | — |
+| RFC 4760 §8: Reserved "SHOULD be set to 0 by the sender and ignored by the receiver"; each speaker "MUST advertise" a family for it to be exchanged | Confirmed correct | `decode_capability` ignores it; ADR-055 / ADR-057 gate sending and receiving on both sides' capabilities | — |
+| RFC 8654 §4, §5: receive up to 65,535 once advertised; send extended only if the peer advertised it; OPEN and KEEPALIVE never extended; a NOTIFICATION to a peer without it "MUST NOT exceed 4,096 octets" | Confirmed correct | `what_is_accepted_follows_only_our_own_advertisement`, `what_is_sent_follows_only_the_peer_advertisement`, `open_and_keepalive_never_use_the_extended_limit`, `notification_data_is_cut_to_the_limit` | — |
+| RFC 6608 §4: the subcode per state, and "The Data field is a 1-octet, unsigned integer that indicates the type of the unexpected message" | Confirmed correct | `fsm_error`; `test_unexpected_message_in_open_sent_sends_fsm_error_subcode_1`, `test_unexpected_message_in_open_confirm_sends_fsm_error_subcode_2`, `test_unexpected_message_in_established_sends_fsm_error_subcode_3`, `rfc6608_4_fsm_error_data_is_the_unexpected_message_type`. A NOTIFICATION other than a version error in OpenSent also gets one, by RFC 4271 §8.2.2's literal list (Event 25); the reasoning is in `on_open_sent` | — |
+
+## RFC 1997 and RFC 7999 — on routes this speaker sends
+
+| Clause | Confidence | Notes | What would close this out |
+|---|---|---|---|
+| RFC 1997: "All routes received carrying a communities attribute containing this value [NO_EXPORT] MUST NOT be advertised outside a BGP confederation boundary"; NO_ADVERTISE, NO_EXPORT_SUBCONFED likewise | Confirmed correct for received routes | `is_export_suppressed`; `test_propagate_prefix_no_export_suppresses_ebgp_but_allows_ibgp`, `test_propagate_prefix_v6_no_export_suppresses_ebgp_but_allows_ibgp` | — |
+| The same rule applied to a route this speaker **originated**, or to a well-known community its own export policy **added** toward that peer | **Needs investigation** | `finish_export` (`crates/ironbgpd/src/outbound.rs`) calls `is_export_suppressed` after export policy, for every route. So an origination carrying NO_EXPORT is never sent to the eBGP router, and an export policy cannot tag a route NO_EXPORT for the router either (`test_propagate_prefix_export_policy_added_no_advertise_suppresses_announcement`). The clause speaks of routes "received carrying" the value; it does not require this, and remote-triggered blackhole practice often sends NO_EXPORT to the neighbour precisely so that it keeps the route (RFC 7999 §3.2 asks the receiver to add one). The behaviour is documented (`docs/src/deploy/pilot.md`, `well_known_communities`; `crates/ironbgpd/RFC.md`) but its scope was never decided against the clause | Owner decision: keep, or apply the rule only to routes received carrying the value (and to originations only by an explicit setting) |
+| RFC 7999 §3.1: use of BLACKHOLE "MUST be agreed upon by the two networks before advertising it" | Not a code requirement | Operational; the pilot uses an agreed private community, not 65535:666 | — |
+
+## RFC 4724 §2–§4 — clauses the earlier passes did not cover
+
+| Clause | Confidence | Notes | What would close this out |
+|---|---|---|---|
+| §3: reserved Restart Flags and address-family flag bits "MUST be set to zero by the sender and ignored by the receiver"; "MUST NOT include more than one instance" | Confirmed correct | `build_local_capabilities` sets R and N only, F only; one instance. The decoder reads R, N and F alone | — |
+| §3: R set means "its peer MUST NOT wait for the End-of-RIB marker from the speaker before advertising routing information to the speaker" | Confirmed correct | `deferral.rs` excludes a peer whose R bit is set (`established_restarting_peer_does_not_block`) | — |
+| §4, §4.1: "The End-of-RIB marker MUST be sent ... once it completes the initial routing update (including the case when there is no update to send)" | Confirmed correct, with a recorded interpretation | `test_on_established_dual_family_peer_receives_both_eors`. For an originated table only the controller knows when the update is complete, so End-of-RIB waits for `CompleteReplay` however long that takes (ADR-062, `end_of_rib_waits_for_the_controller_not_the_timeout`); the router's stale timer (mandatory since RFC 8538 §4.1) bounds what that withholds | — |
+
+## Evidence: test names cited that do not exist
+
+Checking each "Verified by" cell of `crates/ironbgp-session/RFC.md` and
+`crates/ironbgpd/RFC.md` for the RFCs above against every identifier in
+the tracked `.rs` files:
+
+| Finding | Confidence | Notes | What would close this out |
+|---|---|---|---|
+| `crates/ironbgpd/RFC.md`, RFC 4271 §9.2 table, first row: "Mandatory attributes ... absent → NOTIFICATION with RFC 4271 §6.3 data field", marked ✅ | **Confirmed gap (documentation)** | RFC 7606 §3(d) makes this treat-as-withdraw, which the code has done since 2026-07-16 (this file's RFC 7606 §3 row). The row claims the old, now non-compliant behaviour as met, and its five tests (`missing_origin_returns_notification_data_type_code_1` and four others) no longer exist | Rewrite the row as treat-as-withdraw and cite the RFC 7606 tests |
+| `crates/ironbgp-session/RFC.md` cites test names that are not in the tree (`git log --all -S` finds none of the twelve
+checked in any commit), in the sections for RFC 2918 (`test_capability_route_refresh_in_open`), RFC 4486 (`test_cease_subcodes_all_defined`), RFC 5492 (`test_capability_tlv_roundtrip`, `test_unsupported_capability_notification`), RFC 6608 (`test_fsm_error_subcodes_all_defined`), RFC 6793 (`test_capability_four_byte_asn_in_open`, `test_open_my_as_uses_as_trans_for_4byte_asn`), RFC 7313 (four `test_route_refresh_subtype_*`), RFC 8654 (`test_capability_extended_message_parsed`), RFC 4724 (five), and RFC 4271 §4 (nineteen: `test_attr_*`, `test_header_*` and others) | **Confirmed gap (documentation)** | Most of the behaviour is tested under other names (`test_cease_all_variants_roundtrip`, `test_fsm_error_subcodes_roundtrip`, `test_four_byte_asn_preferred_over_my_as`, `test_unsupported_capability_notification_encodes_full_capability_tlv`, `test_extended_message_capability_roundtrip`); `crates/ironbgpd/RFC.md` has a few more (`test_on_established_ipv6_capable_peer_receives_both_eors` is now `test_on_established_dual_family_peer_receives_both_eors`). Whether every cited behaviour has a test under some name was not checked one by one | Replace each name with the test that asserts the row, or mark the row unverified; a CI check that every cited identifier exists would stop it recurring |
+
+## RFCs the pilot touches that are not claimed
+
+* **RFC 2545** (IPv6 next hop): the link-local address is not sent where §3
+  says it "shall be included"; tracked in #384.
+* **RFC 8950** (IPv4 NLRI with an IPv6 next hop): not needed. IPv4 routes
+  over an IPv6 session carry the BGP Identifier as next hop (ADR-076), a
+  recorded deviation from RFC 4271 §5.1.3's default.
+* **RFC 9072**: a router sends extended optional parameters only past 255
+  octets of them; an old speaker's answer is recorded in `RFC_REQUIREMENTS.md`.
+* **RFC 7313**: see above; a router's capability 70 is ignored safely.
+
+### Pilot-profile pass running total
+
+50 rows — 36 confirmed correct (one by reading only, one with no test
+asserting the exact behaviour, one with a recorded interpretation), 4
+confirmed gaps (attribute order; originated IPv4 next hop not checked; two
+documentation gaps), 3 needs investigation (over-long capability values;
+NO_EXPORT on originated and policy-tagged routes; the RFC 6793 flags
+question, carried over), 5 not applicable or not claimed, 2 recorded
+deviations re-confirmed: retry without capabilities and the pilot's
+`automatic_retry_limit = 0`. None of the gaps can lift a block on
+its own; the originated next-hop gap can make the router withdraw blocks the
+controller gave a bad next hop, with nothing in the daemon to show it.

@@ -108,7 +108,7 @@ fn test_propagate_prefix_v6_ebgp_without_local_ipv6_is_no_announce() {
     );
 
     assert!(
-        matches!(decision, PrefixDecisionV6::NoChange),
+        matches!(decision, PrefixDecisionV6::NoChange(_)),
         "eBGP peer without local_ipv6 must not receive v6 announcement"
     );
 }
