@@ -773,6 +773,213 @@ mod tests {
         }
     }
 
+    // ── Wire values, from the registries ──────────────────────────────────────
+    //
+    // The round trips above pass whatever number a variant is given, because
+    // decode mirrors encode. These pin each variant to the octets the IANA
+    // registries assign, typed in by hand from
+    // <https://www.iana.org/assignments/bgp-parameters/bgp-parameters.xhtml>
+    // (last updated 2026-12-10), never derived from the enums:
+    //
+    // - "BGP Error (Notification) Codes": 1 Message Header Error, 2 OPEN
+    //   Message Error, 3 UPDATE Message Error, 4 Hold Timer Expired, 5 Finite
+    //   State Machine Error, 6 Cease [RFC 4271]; 7 ROUTE-REFRESH Message Error
+    //   [RFC 7313]; 8 Send Hold Timer Expired [RFC 9687].
+    // - "Message Header Error subcodes", "OPEN Message Error subcodes" and
+    //   "UPDATE Message Error subcodes": RFC 4271 §4.5, plus OPEN 7
+    //   Unsupported Capability [RFC 5492 §5: "The value of this Subcode is 7"]
+    //   and OPEN 11 Role Mismatch [RFC 9234].
+    // - "BGP Finite State Machine Error Subcodes": 0 Unspecified Error, 1
+    //   Receive Unexpected Message in OpenSent State, 2 ... in OpenConfirm
+    //   State, 3 ... in Established State [RFC 6608 §3].
+    // - "BGP Cease NOTIFICATION message subcodes": 1 Maximum Number of
+    //   Prefixes Reached, 2 Administrative Shutdown, 3 Peer De-configured, 4
+    //   Administrative Reset, 5 Connection Rejected, 6 Other Configuration
+    //   Change, 7 Connection Collision Resolution, 8 Out of Resources [RFC
+    //   4486 §3]; 9 Hard Reset [RFC 8538]; 10 BFD Down [RFC 9384].
+    // - RFC 4271 §4.5: "If no appropriate Error Subcode is defined, then a zero
+    //   (Unspecific) value is used for the Error Subcode field" (codes 4, 8).
+
+    /// (Error Code, Error Subcode) as the registry assigns them, and the
+    /// variant that stands for each.
+    fn registered_wire_values() -> Vec<([u8; 2], NotificationError)> {
+        use CeaseError as C;
+        use MsgHeaderError as H;
+        use NotificationError as N;
+        use OpenMsgError as O;
+        use UpdateMsgError as U;
+        vec![
+            ([1, 1], N::MessageHeader(H::ConnectionNotSynchronized)),
+            ([1, 2], N::MessageHeader(H::BadMessageLength)),
+            ([1, 3], N::MessageHeader(H::BadMessageType)),
+            ([2, 1], N::OpenMessage(O::UnsupportedVersionNumber)),
+            ([2, 2], N::OpenMessage(O::BadPeerAs)),
+            ([2, 3], N::OpenMessage(O::BadBgpIdentifier)),
+            ([2, 4], N::OpenMessage(O::UnsupportedOptionalParameter)),
+            ([2, 6], N::OpenMessage(O::UnacceptableHoldTime)),
+            ([2, 7], N::OpenMessage(O::UnsupportedCapability)),
+            ([2, 11], N::OpenMessage(O::RoleMismatch)),
+            ([3, 1], N::UpdateMessage(U::MalformedAttributeList)),
+            ([3, 2], N::UpdateMessage(U::UnrecognizedWellKnownAttribute)),
+            ([3, 3], N::UpdateMessage(U::MissingWellKnownAttribute)),
+            ([3, 4], N::UpdateMessage(U::AttributeFlagsError)),
+            ([3, 5], N::UpdateMessage(U::AttributeLengthError)),
+            ([3, 6], N::UpdateMessage(U::InvalidOriginAttribute)),
+            ([3, 8], N::UpdateMessage(U::InvalidNextHopAttribute)),
+            ([3, 9], N::UpdateMessage(U::OptionalAttributeError)),
+            ([3, 10], N::UpdateMessage(U::InvalidNetworkField)),
+            ([3, 11], N::UpdateMessage(U::MalformedAsPath)),
+            ([4, 0], N::HoldTimerExpired),
+            ([5, 0], N::FsmError),
+            ([5, 1], N::FsmErrorOpenSent),
+            ([5, 2], N::FsmErrorOpenConfirm),
+            ([5, 3], N::FsmErrorEstablished),
+            ([6, 1], N::Cease(C::MaximumNumberOfPrefixesReached)),
+            ([6, 2], N::Cease(C::AdministrativeShutdown)),
+            ([6, 3], N::Cease(C::PeerDeconfigured)),
+            ([6, 4], N::Cease(C::AdministrativeReset)),
+            ([6, 5], N::Cease(C::ConnectionRejected)),
+            ([6, 6], N::Cease(C::OtherConfigurationChange)),
+            ([6, 7], N::Cease(C::ConnectionCollisionResolution)),
+            ([6, 8], N::Cease(C::OutOfResources)),
+            ([6, 9], N::Cease(C::HardReset)),
+            ([6, 10], N::Cease(C::BfdDown)),
+            ([8, 0], N::SendHoldTimerExpired),
+        ]
+    }
+
+    /// Each variant is sent as exactly the registered octets: the 19-octet
+    /// header (RFC 4271 §4.1: Marker all ones, Length 21, Type 3), then Error
+    /// Code and Error Subcode (§4.5).
+    #[test]
+    fn every_variant_is_sent_as_its_registered_code_and_subcode() {
+        for (wire, error) in registered_wire_values() {
+            let sent = NotificationMessage {
+                error: error.clone(),
+                data: vec![],
+            }
+            .encode();
+            let mut expected = vec![0xFF; 16];
+            expected.extend_from_slice(&[0x00, 0x15, 0x03, wire[0], wire[1]]);
+            assert_eq!(sent, expected, "{error:?} must be sent as {wire:?}");
+            assert_eq!(error.codes(), (wire[0], wire[1]), "{error:?}");
+        }
+    }
+
+    /// The registered octets are read as the variant they stand for.
+    #[test]
+    fn every_registered_code_and_subcode_is_read_as_its_variant() {
+        for (wire, error) in registered_wire_values() {
+            let mut cur = Cursor::new(&wire);
+            let received = NotificationMessage::decode(&mut cur).unwrap();
+            assert_eq!(received.error, error, "{wire:?}");
+            assert!(received.data.is_empty());
+        }
+    }
+
+    /// Values with no variant of their own: subcodes the registries leave
+    /// unassigned, mark "Deprecated" or reserve, the Unspecific subcode 0 of
+    /// codes 1 to 3 (RFC Errata 4493), the assigned codes 7 (RFC 7313) and 9
+    /// (RFC 9815, BGP-LS) that have no variant, and unassigned codes. The
+    /// `NotificationError` documentation: "Codes and subcodes not listed in
+    /// the RFCs are preserved in the `Unknown` variant so that diagnostic data
+    /// is never silently discarded." So each is read as an `Unknown` holding
+    /// the octet, and sent back as the same two octets.
+    #[test]
+    fn unassigned_values_are_kept_as_received() {
+        use NotificationError as N;
+        let mut cases: Vec<([u8; 2], NotificationError)> = vec![
+            ([1, 0], N::MessageHeader(MsgHeaderError::Unknown(0))),
+            ([2, 0], N::OpenMessage(OpenMsgError::Unknown(0))),
+            // OPEN 5 "[Deprecated]" (RFC 4271); 8, 9, 10 "Deprecated" (RFC 9234).
+            ([2, 5], N::OpenMessage(OpenMsgError::Unknown(5))),
+            ([2, 8], N::OpenMessage(OpenMsgError::Unknown(8))),
+            ([2, 9], N::OpenMessage(OpenMsgError::Unknown(9))),
+            ([2, 10], N::OpenMessage(OpenMsgError::Unknown(10))),
+            ([3, 0], N::UpdateMessage(UpdateMsgError::Unknown(0))),
+            // UPDATE 7 "[Deprecated]" (RFC 4271).
+            ([3, 7], N::UpdateMessage(UpdateMsgError::Unknown(7))),
+            // Cease 0 "Reserved".
+            ([6, 0], N::Cease(CeaseError::Unknown(0))),
+            // ROUTE-REFRESH Message Error / Invalid Message Length (RFC 7313).
+            (
+                [7, 1],
+                N::Unknown {
+                    code: 7,
+                    subcode: 1,
+                },
+            ),
+            (
+                [9, 0],
+                N::Unknown {
+                    code: 9,
+                    subcode: 0,
+                },
+            ),
+            (
+                [0, 0],
+                N::Unknown {
+                    code: 0,
+                    subcode: 0,
+                },
+            ),
+        ];
+        // The first unassigned subcode of each registry, and the last octet.
+        for sub in [4, 255] {
+            cases.push(([1, sub], N::MessageHeader(MsgHeaderError::Unknown(sub))));
+        }
+        for sub in [12, 255] {
+            cases.push(([2, sub], N::OpenMessage(OpenMsgError::Unknown(sub))));
+            cases.push(([3, sub], N::UpdateMessage(UpdateMsgError::Unknown(sub))));
+        }
+        for sub in [11, 255] {
+            cases.push(([6, sub], N::Cease(CeaseError::Unknown(sub))));
+        }
+        for code in [10, 255] {
+            cases.push(([code, 3], N::Unknown { code, subcode: 3 }));
+        }
+        for (wire, error) in cases {
+            let mut cur = Cursor::new(&wire);
+            let received = NotificationMessage::decode(&mut cur).unwrap();
+            assert_eq!(received.error, error, "{wire:?}");
+            assert_eq!(&received.encode()[19..], &wire, "{wire:?}");
+        }
+    }
+
+    /// RFC 9687 §6: the Send Hold Timer Expired subcode "is set to 0 and is
+    /// not used", so whatever a peer puts there it is that error, and it is
+    /// sent with 0. Pinned for every octet.
+    #[test]
+    fn send_hold_timer_expired_ignores_any_subcode() {
+        for sub in 0..=u8::MAX {
+            let wire = [8, sub];
+            let mut cur = Cursor::new(&wire);
+            assert_eq!(
+                NotificationMessage::decode(&mut cur).unwrap().error,
+                NotificationError::SendHoldTimerExpired,
+                "subcode {sub}"
+            );
+        }
+    }
+
+    /// The same documented promise for the two codes whose unassigned
+    /// subcodes are not kept today: Hold Timer Expired defines none (RFC 4271
+    /// §4.5) and the FSM registry stops at 3 (RFC 6608 §3). A received (4, 5)
+    /// is read as `HoldTimerExpired` and a (5, 4) as `FsmError`, so both are
+    /// logged and re-encoded with subcode 0, not the octet the peer sent.
+    /// RFC 4271 says only what a sender uses; nothing in it is broken, but
+    /// the type's documentation is.
+    #[test]
+    #[ignore = "possible defect: unassigned subcodes of codes 4 and 5 are read as subcode 0, \
+                against NotificationError's documented promise to keep them"]
+    fn unassigned_hold_timer_and_fsm_subcodes_are_kept_as_received() {
+        for wire in [[4, 1], [4, 255], [5, 4], [5, 255]] {
+            let mut cur = Cursor::new(&wire);
+            let received = NotificationMessage::decode(&mut cur).unwrap();
+            assert_eq!(received.error.codes(), (wire[0], wire[1]), "{wire:?}");
+        }
+    }
+
     // ── RFC 9003 shutdown message helpers ─────────────────────────────────────
 
     #[test]
