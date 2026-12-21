@@ -1061,8 +1061,10 @@ enum ExportSuppression {
   /// ExportStatus.requested_next_hop_resolves: a route whose next hop does
   /// not resolve is not selected (RFC 4271 section 9.1.2).
   EXPORT_SUPPRESSION_NO_SELECTED_ROUTE = 1;
-  /// The peer's export policy rejects it, a well-known community forbids it
-  /// (RFC 1997), or it may not be sent to this peer at all (RFC 9234 OTC).
+  /// The peer's export policy rejects it, it was received with a well-known
+  /// community that forbids it (RFC 1997; a route originated here is sent
+  /// with its communities), or it may not be sent to this peer at all
+  /// (RFC 9234 OTC).
   EXPORT_SUPPRESSION_EXPORT_POLICY     = 2;
   /// It was originated with NEXT_HOP_REQUIREMENT_EXACT and this peer would be
   /// sent export_next_hop instead, so it is not sent at all (ADR-018).

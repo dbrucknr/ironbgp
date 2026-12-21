@@ -11,6 +11,13 @@ use crate::{Route, Staleness, next_hop::NextHopTreatment};
 /// Returns `true` if `communities` carries an RFC 1997 well-known community
 /// that forbids advertising the route to a peer of `peer_type`.
 ///
+/// RFC 1997 applies each rule to "All routes received carrying a communities
+/// attribute containing this value". Call it with the communities a
+/// *received* route has in the Loc-RIB, before export policy: a route this
+/// speaker originated is not restricted, and a community export policy adds
+/// travels with the route rather than suppressing it (ironbgpd's
+/// `received_restriction_applies`, #695).
+///
 /// - `NO_ADVERTISE`: "MUST NOT be advertised to other BGP peers" — blocks
 ///   every peer, internal or external.
 /// - `NO_EXPORT`: "MUST NOT be advertised outside a BGP confederation
