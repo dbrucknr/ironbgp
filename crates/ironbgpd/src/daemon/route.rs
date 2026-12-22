@@ -586,12 +586,12 @@ impl DaemonState {
                 ?counts,
                 "invariant violated: the originated-route sets differ from the local-origin candidates"
             );
+            ironbgp_rib::invariants::check(false, || {
+                format!(
+                    "originated sets vs local candidates: missing {missing_v4:?} {missing_v6:?}, counts (set, Loc-RIB) {counts:?}"
+                )
+            });
         }
-        ironbgp_rib::invariants::check(holds, || {
-            format!(
-                "originated sets vs local candidates: missing {missing_v4:?} {missing_v6:?}, counts (set, Loc-RIB) {counts:?}"
-            )
-        });
     }
 
     /// Propagates best-path decisions for `nlris` to every currently established
