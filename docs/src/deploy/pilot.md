@@ -140,6 +140,9 @@ Go only when each box is ticked; record who ticked it and when.
       block and return on the unblock. If not, accept it in writing as part of [#287].
 - [ ] The rollback has been rehearsed in a lab, under load, and the [record](#rehearsal-record)
       kept. **Not done.**
+- [ ] With `forwarding_state_after_crash = "replay"`: the router's stale-route timer is finite, the
+      crash-to-`CompleteReplay` time measured at peak fits inside it, and the controller orders its
+      replay against live changes ([conditions](#crash-replay-conditions)). **Not done.**
 - [ ] `ironbgpd check <config>` exits `0` on the pilot host, as the daemon's user.
 
 ## Configure for the pilot
@@ -151,7 +154,7 @@ controller is remote. Review these even where you keep the value:
 | Setting | For the pilot | Why |
 |---|---|---|
 | `shutdown_mode` | `"retain"` (owner decision, 2026-12-15) | Lifting blocks is the costly error, and `"withdraw"` lifts them all for every planned restart. The cost: a block withdrawn while the daemon is down stays until End-of-RIB, or until the Restart Time if it never returns |
-| `forwarding_state_after_crash` | **Not decided.** The operator's guide sets `"replay"`; the pilot's reviewed configuration left it off | Off, the router drops the blocks when the session returns and the first update brings them back. `"replay"` closes that gap, and its gate has passed on a virtual router ([#569]) |
+| `forwarding_state_after_crash` | `"replay"` (owner decision, 2026-12-21). The default stays off | Off, the router drops the blocks as soon as the session returns after a crash, and they lapse until the controller's first update. `"replay"` keeps them through that, and its gate has passed on a virtual router ([#569]). It stores nothing itself: it is safe only because the controller replays, so it needs both [conditions below](#crash-replay-conditions) |
 | `restarting` | `false` | `true` sets the Restart State bit on a first start too, which [RFC 4724] §4.2 forbids |
 | `automatic_retry_limit` | `0`, **with a session-down alert** | [Below](#reconnecting) |
 | `connect_retry_time` | 5 to 10 s | [Below](#reconnecting) |
@@ -166,6 +169,18 @@ hold time if longer, and can't be set ([#205]). Decide whether that is acceptabl
 
 On the router: a maximum-prefix limit whose action keeps the session, and an
 [import filter](../operator-guide.md#on-the-router) for the agreed scope, lengths and community.
+
+### Crash replay conditions
+
+`"replay"` is used in the pilot only when both hold. Both are one box in the [go/no-go](#gono-go) list.
+
+1. **A measured recovery budget inside the router's stale-route timer.** The timer must be finite:
+   if ironbgpd never completes its replay, a router that never ends the timer keeps every stale block,
+   withdrawn ones included, indefinitely. Measure the crash-to-`CompleteReplay` time at peak and check it against
+   [the time budget](graceful-restart.md#the-time-budget).
+2. **The controller orders its replay against live changes.** A replay that started before a
+   withdrawal must not announce the withdrawn block again after it. ironbgpd can't tell an old
+   replay's announcement from a new one, so this is the controller's job.
 
 ### Reconnecting
 

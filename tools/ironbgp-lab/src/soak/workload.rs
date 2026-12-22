@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use ironbgp_client::error::ClientError;
 use ironbgp_client::types::{NextHopRequirement, Origin, OriginateRouteParams};
 use ironbgp_client::{DaemonClient, IronbgpClient};
 use tokio::sync::watch;
@@ -28,6 +29,30 @@ use crate::judge::model::{SPEAKER_AS, SPEAKER_V4, community};
 use crate::judge::scenarios::Rng;
 
 const RPC: Duration = Duration::from_secs(120);
+
+/// The waits before each resend of a refused request: 3.15 s in all, more
+/// than the one second a stalled log reader holds the request places for
+/// (ADR-094, #709), and short against a pass over the pool, so a resent
+/// single cannot overtake the next change of its address.
+const RESEND_MS: [u64; 6] = [50, 100, 200, 400, 800, 1600];
+
+/// Why one send of a request did not succeed.
+enum Sent {
+    /// `ABORTED`: nothing was applied; send it again.
+    Refused(String),
+    Failed(String),
+}
+
+impl From<ClientError> for Sent {
+    fn from(e: ClientError) -> Self {
+        match &e {
+            ClientError::Rpc(s) if s.code() == tonic::Code::Aborted => {
+                Sent::Refused(s.message().to_owned())
+            }
+            _ => Sent::Failed(e.to_string()),
+        }
+    }
+}
 
 /// The list, the ledger and the clock of the last request.
 struct Books {
@@ -154,29 +179,24 @@ impl Shared {
             Set::Pool => self.plan.params.pool,
             Set::Held | Set::Toggle => 1,
         };
+        // Sent again while it is refused (ADR-096): `ABORTED` means nothing of
+        // it was applied. Its latency still counts from `ask.t`, so the delay
+        // shows; the count is in its answer.
+        let mut refused = 0u32;
         let error = timed(async {
-            if c.announce {
-                let routes: Vec<_> = members(&ask, size)
-                    .filter_map(|i| self.route(c.set, i, c.version))
-                    .collect();
-                let want = routes.len();
-                let got = client
-                    .originate_routes(routes)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if got.count as usize != want {
-                    return Err(format!("{} of {want} accepted", got.count));
+            loop {
+                match self.send(client, &ask, c, size).await {
+                    Err(Sent::Refused(why)) => {
+                        let Some(ms) = RESEND_MS.get(refused as usize) else {
+                            return Err(format!("refused {} times: {why}", refused + 1));
+                        };
+                        refused += 1;
+                        tokio::time::sleep(Duration::from_millis(*ms)).await;
+                    }
+                    Err(Sent::Failed(e)) => return Err(e),
+                    Ok(()) => return Ok(()),
                 }
-            } else {
-                let prefixes: Vec<_> = members(&ask, size)
-                    .map(|i| net(c.set, i).to_string())
-                    .collect();
-                client
-                    .withdraw_originated_routes(prefixes)
-                    .await
-                    .map_err(|e| e.to_string())?;
             }
-            Ok(())
         })
         .await
         .err();
@@ -186,8 +206,38 @@ impl Shared {
             seq: ask.seq,
             t: b.answered,
             error,
+            refused,
         };
         b.out.put(&answer)
+    }
+
+    /// Sends one request once.
+    async fn send(
+        &self,
+        client: &mut IronbgpClient,
+        ask: &Ask,
+        c: Change,
+        size: usize,
+    ) -> Result<(), Sent> {
+        if c.announce {
+            let routes: Vec<_> = members(ask, size)
+                .filter_map(|i| self.route(c.set, i, c.version))
+                .collect();
+            let want = routes.len();
+            let got = client.originate_routes(routes).await.map_err(Sent::from)?;
+            if got.count as usize != want {
+                return Err(Sent::Failed(format!("{} of {want} accepted", got.count)));
+            }
+        } else {
+            let prefixes: Vec<_> = members(ask, size)
+                .map(|i| net(c.set, i).to_string())
+                .collect();
+            client
+                .withdraw_originated_routes(prefixes)
+                .await
+                .map_err(Sent::from)?;
+        }
+        Ok(())
     }
 
     /// What is sent for one announcement; nothing under `drop-route`.
@@ -436,6 +486,13 @@ impl Shared {
             }
         }
         self.checkpoint(&mut checks, FINAL, true).await?;
+        // The held address is unblocked at rest, and judged so, before the
+        // table goes. Sent after the withdrawal of the whole table, which is
+        // no phase of its own, it waited behind it at the router and was
+        // judged at rest all the same: 8.6 s at a million routes (2026-12-21).
+        self.request(&mut client, one(Set::Held, false)).await?;
+        self.drained().await?;
+        self.pause(p.settle).await?;
         for (set, count) in [(Set::Bulk, p.routes), (Set::Pool, p.pool)] {
             let gone = Change {
                 announce: false,
@@ -444,7 +501,6 @@ impl Shared {
             };
             self.batches(&mut client, gone).await?;
         }
-        self.request(&mut client, one(Set::Held, false)).await?;
         self.drained().await?;
         self.checkpoint(&mut checks, EMPTY, false).await
     }
@@ -657,6 +713,24 @@ fn shuffled(n: usize, rng: &mut Rng) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only `ABORTED` is sent again: it alone means nothing was applied
+    /// (ADR-096). The origination limit and a batch stopped part way are not.
+    #[test]
+    fn only_aborted_is_sent_again() {
+        let sent = |s| Sent::from(ClientError::Rpc(s));
+        assert!(matches!(
+            sent(tonic::Status::aborted("busy")),
+            Sent::Refused(m) if m == "busy"
+        ));
+        for s in [
+            tonic::Status::resource_exhausted("limit"),
+            tonic::Status::unavailable("stopped"),
+            tonic::Status::failed_precondition("instance"),
+        ] {
+            assert!(matches!(sent(s), Sent::Failed(_)));
+        }
+    }
 
     #[test]
     fn a_shuffle_is_a_permutation_and_repeats_with_its_seed() {
