@@ -526,13 +526,14 @@ impl DaemonState {
                 .filter_map(|(n, r)| Some((n.to_string(), r.rare.as_ref()?)))
         });
         for (nlri, rare) in sets_v4.chain(sets_v6) {
-            let held = self.received_attrs.holds(rare);
-            if !held {
+            if !self.received_attrs.holds(rare) {
                 tracing::error!(prefix = %nlri, ?rare, "invariant violated: a received route's attribute set is not the interned one");
+                ironbgp_rib::invariants::check(false, || {
+                    format!(
+                        "{nlri}: received attribute set {rare:?} is not the interned allocation"
+                    )
+                });
             }
-            ironbgp_rib::invariants::check(held, || {
-                format!("{nlri}: received attribute set {rare:?} is not the interned allocation")
-            });
         }
     }
 
@@ -547,8 +548,8 @@ impl DaemonState {
         ] {
             if let Err(what) = &audit {
                 tracing::error!(afi, %what, "invariant violated: the Loc-RIB's peer slots or win counts");
+                ironbgp_rib::invariants::check(false, || format!("{afi} Loc-RIB: {what}"));
             }
-            ironbgp_rib::invariants::check(audit.is_ok(), || format!("{afi} Loc-RIB: {audit:?}"));
         }
         self.check_originated_routes();
     }
