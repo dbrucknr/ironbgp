@@ -7,7 +7,8 @@ lists. Run it before `mdbook build docs` (`just docs-build` and CI do):
 
 - gen/rfc/*.md       RFC_REQUIREMENTS.md, every crates/<crate>/RFC.md, RFC_AUDIT.md
 - gen/results/*.md   tools/ironbgp-stress/results/*.md, tools/ironbgp-loadtest/HEADTOHEAD.md,
-                     and extracts of their "Headline" / "Results" sections
+                     and extracts of their "Headline", "Compared with other
+                     open-source daemons" and "Caveats" sections
 - gen/capacity.md    tables of tools/ironbgp-stress/results/capacity.csv
 - gen/api.md         the gRPC reference, parsed from proto/ironbgp/v1/*.proto
 
@@ -135,17 +136,34 @@ def render_markdown(pages):
 def render_extracts(pages):
     """Sections that the performance page includes. Links are rewritten for
     docs/src/performance/index.md, the page that includes them."""
+    # The last field demotes the section's own headings by that many levels,
+    # so that its `###` subsections sit under the page's `###` heading.
     extracts = [
-        ("tools/ironbgp-stress/results/2026-12-11-remeasure.md", "Headline", "gen/extract/capacity-2026-12-11-headline.md"),
-        ("tools/ironbgp-stress/results/2026-12-04-capacity-ipv4-ipv6.md", "Headline", "gen/extract/capacity-2026-12-04-headline.md"),
-        ("tools/ironbgp-loadtest/HEADTOHEAD.md", "Results", "gen/extract/headtohead-results.md"),
-        ("tools/ironbgp-loadtest/HEADTOHEAD.md", "Caveats", "gen/extract/headtohead-caveats.md"),
+        ("tools/ironbgp-stress/results/2026-12-22-remeasure.md", "Compared with other open-source daemons", "gen/extract/comparison-2026-12-22.md", 1),
+        ("tools/ironbgp-stress/results/2026-12-22-remeasure.md", "Headline", "gen/extract/capacity-2026-12-22-headline.md", 0),
+        ("tools/ironbgp-stress/results/2026-12-04-capacity-ipv4-ipv6.md", "Headline", "gen/extract/capacity-2026-12-04-headline.md", 0),
+        ("tools/ironbgp-loadtest/HEADTOHEAD.md", "Caveats", "gen/extract/headtohead-caveats.md", 0),
     ]
-    for source, heading, out in extracts:
+    for source, heading, out, demote in extracts:
         body = section((ROOT / source).read_text(encoding="utf-8"), heading)
         if body is None:
             sys.exit(f"{source} has no '## {heading}' section, which docs/src/performance/index.md includes")
-        write(out, rewrite_links(body, source, "performance/index.md", pages))
+        write(out, demote_headings(rewrite_links(body, source, "performance/index.md", pages), demote))
+
+
+def demote_headings(text, levels):
+    """Adds `levels` to the level of every heading outside a code fence."""
+    if levels == 0:
+        return text
+    out = []
+    in_fence = False
+    for line in text.splitlines():
+        if re.match(r"^\s*(```|~~~)", line):
+            in_fence = not in_fence
+        if not in_fence and re.match(r"^#{1,5} ", line):
+            line = "#" * levels + line
+        out.append(line)
+    return "\n".join(out) + "\n"
 
 
 CAPACITY_COLUMNS = [
