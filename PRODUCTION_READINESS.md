@@ -774,7 +774,7 @@ the container as a non-root user where feasible. Pin base images by digest for
 reproducible releases and document the minimum writable filesystem paths.
 
 **Status:** Open, [#239](https://github.com/dbrucknr/ironbgp/issues/239). The
-least-privilege runtime part is done: the image runs as `10179:10179`, not
+least-privilege runtime part is done ([ADR-102](DECISIONS.md#adr-102--the-container-image-runs-as-a-non-root-user-and-raises-two-file-capabilities-itself)): the image runs as `10179:10179`, not
 root; its binary holds `CAP_NET_BIND_SERVICE` and `CAP_NET_ADMIN` as permitted
 file capabilities, which the daemon makes effective only where the runtime
 grants them; and the [deploy guide](docs/src/deploy/index.md#privileges)

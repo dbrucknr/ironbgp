@@ -7918,3 +7918,77 @@ to fail. After every pump the index is compared with what the Adj-RIB-Out owes (
 withdrawal looks. `daemon/system_model_tests.rs` checks the promise after every UPDATE and
 End-of-RIB, over random sequences of everything that changes a route (invariant 9), and
 `ironbgp-rib` compares the trie with a plain map in a property test.
+
+---
+
+## ADR-102 — The container image runs as a non-root user and raises two file capabilities itself
+
+**Date:** 2026-12-22
+**Status:** Accepted (owner decision 2026-12-22; issue #239, gate PR-9).
+
+### Context
+
+The image's `ironbgpd` stage set no `USER`, so the daemon ran as root with every capability
+the container runtime grants. It needs two:
+
+- `CAP_NET_BIND_SERVICE`, to listen on port 179 where low ports are privileged (the host
+  network, or `net.ipv4.ip_unprivileged_port_start` at its default of 1024);
+- `CAP_NET_ADMIN`, to write kernel routes over rtnetlink when `fib_install = true`, the
+  default.
+
+TCP MD5, `IP_MINTTL` and reading routes need neither (checked as a user with none).
+
+Granting them to a non-root process in a container is the hard part. `docker run --cap-add`
+and Kubernetes' `capabilities.add` put a capability in the bounding set only, so a non-root
+process does not hold it; ambient capabilities have no stable Kubernetes setting. A file
+capability with the effective bit (`setcap ...=ep`) is made effective at `execve`, but
+capabilities(7) refuses to start such a binary at all ("execve(2) fails with the error
+EPERM") wherever one of its capabilities is not in the bounding set, so a container without
+`--cap-add=NET_ADMIN`, which `fib_install = false` does not need, could not start.
+
+### Decision
+
+1. **The image runs as `10179:10179`** (`ironbgpd`), which owns `/etc/ironbgpd` (a config
+   file mounted alone there has a writable directory for the state kept beside it) and
+   `/var/lib/ironbgpd`, the working directory.
+2. **The binary carries both capabilities as permitted-only file capabilities**
+   (`setcap cap_net_admin,cap_net_bind_service=p`). At `execve` the process gains each one
+   that the runtime left in its bounding set, permitted but not effective.
+3. **`main` makes them effective before the Tokio runtime starts a thread**
+   (`ironbgp_sys::raise_capabilities`, capget/capset). Capabilities belong to each thread
+   and a new thread copies its creator's, so this must come first; `main` builds the runtime
+   itself instead of `#[tokio::main]`. It logs `effective capabilities` at INFO, and a WARN if
+   the raise fails.
+4. **As root, or with systemd's `AmbientCapabilities=`, the raise changes nothing.** A host
+   install is unaffected.
+5. **The e2e harnesses and labs run the daemon as root explicitly** (`HARNESS_DAEMON_USER`,
+   `user: "0"`), because their scripts address interfaces and read owner-only temporary
+   configs. Only the image's default changes.
+
+### Options considered
+
+- **A non-root image that documents root for kernel routes.** No new code, but with
+  `fib_install` on by default most containers would run as root anyway.
+- **`setcap ...=ep`.** No raise needed, but the container fails to start without
+  `NET_ADMIN` (above).
+- **The `caps` crate for capget/capset.** Safe API, but a dependency in place of two
+  syscalls in `ironbgp-sys`, the crate that holds this project's `unsafe` code.
+
+### Consequences
+
+- About 70 lines of `unsafe`-using code in `ironbgp-sys` (`capabilities.rs`), with its
+  safety argument at each call and unit tests of the capability arithmetic and of a raise
+  on the running kernel.
+- Whether `--security-opt no-new-privileges` disables the file capabilities depends on the
+  runtime and kernel: prctl(2) says it does, but the Docker used to test kept both. The
+  deploy guide says to check the INFO line.
+
+### Evidence
+
+`tools/ironbgp-e2e/tests/image_user.rs`: the configured user; every thread's uid, gid and
+capabilities as capabilities(7) predicts under `--cap-add=NET_ADMIN`, the defaults and
+`--cap-drop=ALL`; binding 179 with `ip_unprivileged_port_start=1024`, with a control that
+drops the capability and must fail; a route installed in the kernel by the unprivileged
+daemon. Negative controls, each failing those tests: no `USER`; `=ep`; a daemon that never
+raises; a raise after the runtime starts. Required capabilities for operators:
+[deploy guide, Privileges](docs/src/deploy/index.md#privileges).
