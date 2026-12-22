@@ -1900,6 +1900,8 @@ impl Driver {
                     .owed_before
                     .insert((j, fam, p), now.into_iter().collect());
             }
+            // A withdrawal clears the stamp (ADR-091's recorded deviation).
+            self.peers[j].decided_after[fam.i()].remove(&p);
             if self.peers[j].held[fam.i()].remove(&p).is_none() {
                 self.stats.needless_withdrawals += 1;
             }
@@ -1976,8 +1978,12 @@ impl Driver {
                 ));
             }
             self.peers[j].announced_at[fam.i()].insert(p, self.model.tick);
+            // Decided after the target became `want`, and before it was sent.
+            // A target set after `sent_at` says nothing of an older UPDATE
+            // that carries the same route (one read late, by a peer that did
+            // not read): its decision time is not known, so it is not checked.
             match self.model.targets.get(&(j, fam, p)) {
-                Some((Some(want), changed)) if *want == attrs => {
+                Some((Some(want), changed)) if *want == attrs && *changed <= sent_at => {
                     self.peers[j].decided_after[fam.i()].insert(p, *changed);
                 }
                 _ => {
@@ -2609,6 +2615,59 @@ fn a_walk_does_not_send_a_change_mrai_holds_back() {
     let _on = activate(Mutant::MraiOnChangesOnly);
     let err = run_case(setup, &events).expect_err("the control");
     assert!(err.contains("inside its MRAI interval"), "{err}");
+}
+
+/// A model error `the_daemon_matches_the_system_model` found on CI (#180):
+/// P0, which does not read, is sent a route, its withdrawal and another route.
+/// When it reads them, the first route is the target again, set at a tick
+/// after it was sent. The check took that tick for its decision, and so held
+/// the next announcement to an interval the daemon never started, though a
+/// withdrawal had cleared it. Invariant 10 now takes a target's tick only when
+/// it is no later than the UPDATE was sent, and a withdrawal read clears it.
+#[test]
+fn an_old_announcement_read_late_starts_no_interval() {
+    let ann = Ann {
+        v: 0,
+        otc: Otc::None,
+        lp: false,
+        looped: false,
+    };
+    expect_pass(
+        Setup {
+            capacity: 2,
+            hold_prefixes: 3,
+            intervals: [Some(5), None, None, None, None],
+            ..PLAIN
+        },
+        &[
+            Event::Stall {
+                peer: 0,
+                stalled: true,
+            },
+            Event::Announce {
+                peer: 4,
+                fam: Fam::V4,
+                p: 0,
+                ann,
+            },
+            Event::Down {
+                peer: 4,
+                unclean: false,
+            },
+            Event::Announce {
+                peer: 1,
+                fam: Fam::V4,
+                p: 0,
+                ann,
+            },
+            Event::Up { peer: 4 },
+            Event::Down {
+                peer: 1,
+                unclean: false,
+            },
+        ],
+        Strict::default(),
+    );
 }
 
 #[test]
