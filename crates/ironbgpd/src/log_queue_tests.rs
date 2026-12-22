@@ -429,6 +429,41 @@ fn back_pressure_gives_up_on_a_reader_that_has_stopped() {
     assert_eq!(queue.usage().lost, lost(99, 0));
 }
 
+/// Once back-pressure has given up on a stalled reader, later calls do not
+/// wait for it again until it takes something: each batch of per-route lines
+/// waited a second of its own, so a reader stalled for a minute cost every
+/// batch a second and filled the API's in-flight slots (#709).
+#[test]
+fn back_pressure_gives_up_on_a_stalled_reader_once_and_not_per_call() {
+    let pipe = Pipe::closed();
+    let queue = queue(20, &pipe);
+    log(&queue, Level::DEBUG, "writing");
+    pipe.wait_until_blocked();
+    let first = Instant::now();
+    with_back_pressure(|| log(&queue, Level::DEBUG, "line 0001"));
+    with_back_pressure(|| log(&queue, Level::DEBUG, "line 0002"));
+    assert!(first.elapsed() >= STALLED, "the first call did not wait");
+    let later = Instant::now();
+    for n in 0..5 {
+        with_back_pressure(|| log(&queue, Level::DEBUG, &format!("line {n:04}")));
+    }
+    let waited = later.elapsed();
+    assert!(waited < STALLED / 2, "later calls waited again: {waited:?}");
+    assert_eq!(queue.usage().lost, lost(6, 0));
+
+    // Once the reader takes something, back-pressure holds again: a reader
+    // that reads loses nothing.
+    pipe.set(|p| p.closed = false);
+    assert!(queue.flush(SOON));
+    with_back_pressure(|| {
+        for n in 0..50 {
+            log(&queue, Level::DEBUG, &format!("again {n:04}"));
+        }
+    });
+    assert!(queue.flush(SOON));
+    assert_eq!(queue.usage().lost, lost(6, 0));
+}
+
 /// A reader that takes longer than `STALLED` over what is ahead of a line is
 /// still a reader: each chunk it takes is progress, and the line waits for it.
 #[test]
