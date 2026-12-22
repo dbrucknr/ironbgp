@@ -434,7 +434,17 @@ peer that negotiated it). Timings, all from the receiver:
   with its event loop's time, so messages read in one loop pass share a
   time.
 - Peak RSS (VmHWM) of the sender's processes, summed, and their CPU time
-  during the load and during the send.
+  during the load and during the send. For the senders loaded by
+  configuration the load's CPU counts from process start, so parsing the
+  configuration is in it; for the API-loaded ones, from just before the
+  first call.
+
+Every wait in the load (the API calls, a configuration-loaded sender's
+first answer, its own table filling) is bounded by `--timeout-secs` from
+the start of the load; a stalled call fails the run there. After the wait
+for End-of-RIB the receiver is checked once more: still Established, still
+exactly N routes, so a surplus that arrives after the first full poll fails
+the run.
 
 **Verdicts.** A run fails, with its cause, if the receiver holds more than
 N routes, its session leaves Established, the sender's process exits, or

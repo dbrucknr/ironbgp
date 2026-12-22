@@ -30,7 +30,7 @@ use crate::{
     Args, Cooling, POLL, QUERY_TIMEOUT, Res, bounded,
     configs::{DAEMON_AS, File, Kind, PORT, file},
     cool_down, ensure_port_free, exec_in, exited, label, launch, proc_cpu, proc_status,
-    remove_container, run_ok, save_container_log, stop, table_size, wait_pids, wait_ready,
+    remove_container, run_ok, save_container_log, stop, table_size, wait_pids, wait_ready_until,
     workload::{Afi, base_prefix_of, cidr},
 };
 
@@ -545,23 +545,25 @@ async fn send(
     let addr = args.daemon_addr.unwrap_or(Ipv4Addr::LOCALHOST);
     let timeout = Duration::from_secs(args.timeout_secs);
     if kind != Kind::Exabgp {
-        wait_ready(kind).await?;
+        // A sender loaded by configuration answers only once it has read
+        // every route: it has the whole load deadline, not a fixed wait.
+        wait_ready_until(kind, tokio::time::Instant::from_std(started + timeout)).await?;
     }
     let pids = wait_pids(kind, kind.process()).await?;
     let cpu = |pids: &[u32]| -> f64 { pids.iter().map(|&p| proc_cpu(p).unwrap_or(0.0)).sum() };
-    let cpu0 = cpu(&pids);
+    let cpu0 = load_cpu_baseline(kind, cpu(&pids));
 
     // Load: the API calls, or the static configuration, until the sender's
-    // own table holds every route.
+    // own table holds every route. A stalled call fails at the deadline.
     let load_from = match kind {
         Kind::Ironbgpd => {
             let t = Instant::now();
-            originate_ironbgpd(routes, args.batch).await?;
+            within(t + timeout, originate_ironbgpd(routes, args.batch)).await?;
             Some(t)
         }
         Kind::Gobgp | Kind::Rustybgp => {
             let t = Instant::now();
-            add_paths(routes, args.batch).await?;
+            within(t + timeout, add_paths(routes, args.batch)).await?;
             Some(t)
         }
         Kind::Bird | Kind::Frr | Kind::Openbgpd => Some(started),
@@ -623,6 +625,16 @@ async fn send(
         return Err(e);
     }
     let log = wait_end_of_rib().await;
+    // After End-of-RIB (or its wait): the count must still be exactly N on
+    // an Established session, so a transient N with a surplus after it
+    // fails.
+    let out = exec_in(
+        RECEIVER_CONTAINER,
+        &["birdc", "show", "protocols", "all", "dut"],
+    )
+    .await?;
+    let (state, imported) = parse_protocol(&out);
+    settled(u64::from(n), &state, imported)?;
     let times = times(u64::from(n), &polls, full, &log)?;
     if let Some(e) = exited(kind, &pids) {
         return Err(e);
@@ -637,6 +649,42 @@ async fn send(
         cpu_load: cpu1 - cpu0,
         cpu_send: cpu2 - cpu1,
     })
+}
+
+/// The CPU a sender's load is measured from: for one loaded by
+/// configuration, its process start (0 s), since it parses its
+/// configuration and loads every route before it answers; for one loaded
+/// over its API, the CPU `sampled` just before the first call.
+fn load_cpu_baseline(kind: Kind, sampled: f64) -> f64 {
+    match kind {
+        Kind::Bird | Kind::Frr | Kind::Openbgpd => 0.0,
+        _ => sampled,
+    }
+}
+
+/// `fut`, failed if it has not finished by `deadline`.
+async fn within(deadline: Instant, fut: impl Future<Output = Res<()>>) -> Res<()> {
+    tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), fut)
+        .await
+        .map_err(|_| {
+            "the sender's API did not finish loading the routes by the deadline".to_string()
+        })?
+}
+
+/// The receiver after End-of-RIB: still Established with exactly `n`
+/// routes.
+fn settled(n: u64, state: &str, imported: u64) -> Res<()> {
+    if state != "Established" {
+        return Err(format!(
+            "after End-of-RIB the receiver's session is {state}, with {imported} of {n} routes"
+        ));
+    }
+    if imported != n {
+        return Err(format!(
+            "after End-of-RIB the receiver holds {imported} routes, not the {n} sent"
+        ));
+    }
+    Ok(())
 }
 
 /// How long a receiver that holds every route is given to log End-of-RIB,
@@ -1204,6 +1252,60 @@ bird: 1766400004.000000 [0001] <TRACE> dut: Got KEEPALIVE
             "no load time for ExaBGP: {exa}"
         );
         assert!(r.contains("- FRR 10.7.1 × 100 routes, run 1: not sent after 60s: the receiver holds 99 of 100 routes"), "{r}");
+    }
+
+    /// Negative control: a table that was full at one poll but takes an
+    /// extra route after it fails the run, as does a session gone down.
+    #[test]
+    fn an_extra_route_after_the_full_table_fails_the_run() {
+        let ps = [poll(0.0, "Established", 100)];
+        assert_eq!(step(100, &ps), Step::Full(0));
+        let e = settled(100, "Established", 101).unwrap_err();
+        assert!(e.contains("holds 101 routes, not the 100 sent"), "{e}");
+        assert!(
+            settled(100, "Active", 0)
+                .unwrap_err()
+                .contains("session is Active")
+        );
+        assert_eq!(settled(100, "Established", 100), Ok(()));
+    }
+
+    /// Senders loaded by configuration count their load CPU from process
+    /// start, so parsing the configuration is in it; API-loaded senders
+    /// from just before their first call.
+    #[test]
+    fn config_loaded_senders_count_load_cpu_from_process_start() {
+        for kind in [Kind::Bird, Kind::Frr, Kind::Openbgpd] {
+            assert!(
+                load_cpu_baseline(kind, 2.5).abs() < f64::EPSILON,
+                "{kind:?}"
+            );
+        }
+        for kind in [Kind::Ironbgpd, Kind::Gobgp, Kind::Rustybgp, Kind::Exabgp] {
+            assert!(
+                (load_cpu_baseline(kind, 2.5) - 2.5).abs() < f64::EPSILON,
+                "{kind:?}"
+            );
+        }
+    }
+
+    /// A sender whose API never completes a request fails at the load
+    /// deadline instead of holding the run; a finished load passes.
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_load_call_fails_at_the_deadline() {
+        let deadline = Instant::now() + Duration::from_secs(900);
+        let e = within(deadline, std::future::pending::<Res<()>>())
+            .await
+            .unwrap_err();
+        assert!(
+            e.contains("did not finish loading the routes by the deadline"),
+            "{e}"
+        );
+        assert_eq!(within(deadline, async { Ok(()) }).await, Ok(()));
+        let failed = within(deadline, async {
+            Err("OriginateRoutes: refused".to_string())
+        });
+        assert_eq!(failed.await, Err("OriginateRoutes: refused".to_string()));
     }
 
     /// End-of-RIB is recorded, not required: a sender that never sends

@@ -64,6 +64,8 @@ tonic-prost-build = "0.14"
 [dev-dependencies]
 # The mock RTR cache is checked against the daemon's own RTR client.
 ironbgp-rpki = { workspace = true }
+# Paused time, for the harness's deadline tests.
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

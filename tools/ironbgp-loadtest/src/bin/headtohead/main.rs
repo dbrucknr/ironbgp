@@ -1117,16 +1117,35 @@ fn proc_ppid(pid: u32) -> Option<u32> {
 }
 
 async fn wait_ready(kind: Kind) -> Res<()> {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    wait_ready_until(kind, tokio::time::Instant::now() + Duration::from_secs(30)).await
+}
+
+/// Retries `probe` every 100 ms until it answers `Ok` or `deadline` passes;
+/// the last error otherwise.
+async fn wait_answer<F, Fut>(deadline: tokio::time::Instant, mut probe: F) -> Result<(), String>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Res<()>>,
+{
     let mut last = String::from("no attempt finished");
-    while Instant::now() < deadline {
-        match timeout_at(deadline.into(), answers(kind)).await {
+    while tokio::time::Instant::now() < deadline {
+        match timeout_at(deadline, probe()).await {
             Ok(Ok(())) => return Ok(()),
             Ok(Err(e)) => last = e,
             Err(_) => last = "the last attempt was still waiting".into(),
         }
         sleep(Duration::from_millis(100)).await;
     }
+    Err(last)
+}
+
+/// [`wait_ready`] with a caller's deadline: outbound senders loaded by
+/// configuration answer only once they have read every route.
+async fn wait_ready_until(kind: Kind, deadline: tokio::time::Instant) -> Res<()> {
+    let waited = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let Err(last) = wait_answer(deadline, || answers(kind)).await else {
+        return Ok(());
+    };
     let exited = if kind == Kind::Ironbgpd {
         IRONBGPD
             .lock()
@@ -1137,7 +1156,8 @@ async fn wait_ready(kind: Kind) -> Res<()> {
         container_pid(kind).await.is_none()
     };
     Err(format!(
-        "{kind:?} control interface never answered within 30 s{}: {}",
+        "{kind:?} control interface never answered within {} s{}: {}",
+        waited.as_secs(),
         if exited {
             " (the process exited; its output is in daemon.log)"
         } else {
@@ -1853,6 +1873,37 @@ mod tests {
         assert_eq!(incomplete(1_097_774, 1_097_777), None);
         assert_eq!(incomplete(1_097_779, 1_097_777), None);
         assert!(incomplete(1_086_799, 1_097_777).is_some());
+    }
+
+    fn answers_after(
+        t0: tokio::time::Instant,
+        after: Duration,
+    ) -> impl FnMut() -> std::future::Ready<Res<()>> {
+        move || {
+            std::future::ready(if tokio::time::Instant::now() - t0 >= after {
+                Ok(())
+            } else {
+                Err("not yet".to_string())
+            })
+        }
+    }
+
+    /// A control interface that answers only after 40 s is ready within a
+    /// 60 s deadline, and not within 30 s (the fixed wait it replaces).
+    #[tokio::test(start_paused = true)]
+    async fn wait_answer_waits_until_the_given_deadline() {
+        let t0 = tokio::time::Instant::now();
+        let probe = answers_after(t0, Duration::from_secs(40));
+        assert_eq!(
+            wait_answer(t0 + Duration::from_secs(60), probe).await,
+            Ok(())
+        );
+        let t0 = tokio::time::Instant::now();
+        let probe = answers_after(t0, Duration::from_secs(40));
+        assert_eq!(
+            wait_answer(t0 + Duration::from_secs(30), probe).await,
+            Err("not yet".to_string())
+        );
     }
 
     /// Each mode runs its own daemons by default and refuses the others:
