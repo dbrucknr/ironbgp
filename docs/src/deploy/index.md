@@ -82,10 +82,53 @@ use the image's `:main` or `:sha-<commit>` tag
 |---|---|---|
 | Listening on BGP port 179 (`bgp_port`, the default) | `CAP_NET_BIND_SERVICE` (or root) | no BGP listener can bind, and the daemon exits at startup. Use a port above 1024 only where the peer can dial it |
 | Writing kernel routes (`fib_install = true`, the default, on Linux) | `CAP_NET_ADMIN` | every install fails (EPERM), and each is logged; with `fib_required = true` the daemon is not ready |
-| TCP MD5 | none | — |
+| TCP MD5, GTSM (`IP_MINTTL`), reading the kernel's routes for next hops | none | — |
 
-The container image runs `ironbgpd` as its entrypoint; add `NET_ADMIN`
-(`cap_add`) only when it should install kernel routes.
+Nothing else needs privilege: the daemon writes only its own state files
+(below) and listens on unprivileged ports otherwise.
+
+**The container image does not run as root.** It runs `ironbgpd` as its
+entrypoint, as user and group `10179:10179` (`ironbgpd`), from
+`/var/lib/ironbgpd`. Its binary carries the two capabilities above as file
+capabilities that are permitted but not effective
+(`cap_net_admin,cap_net_bind_service=p`), and the daemon makes effective,
+at startup, those the container runtime leaves it. A runtime's `--cap-add` or
+`cap_add` alone gives a process that is not root nothing to use, so this is
+what lets the grant work:
+
+| Run with | The daemon holds |
+|---|---|
+| Docker's defaults | `CAP_NET_BIND_SERVICE` only: enough unless it should install kernel routes |
+| `--cap-add=NET_ADMIN` (`cap_add: [NET_ADMIN]`) | both: for `fib_install = true` |
+| `--cap-drop=ALL` | none. Fine with `fib_install = false` and a container network, where Docker makes every port unprivileged (`net.ipv4.ip_unprivileged_port_start = 0`). With `--network host` it cannot bind 179, so add back `NET_BIND_SERVICE` |
+
+A grant the runtime does not make cannot be raised, and the daemon logs at
+INFO which of the two it holds (`effective capabilities`). Missing one fails
+as in the table above. Limits:
+
+- `--security-opt no-new-privileges` (in Kubernetes,
+  `allowPrivilegeEscalation: false`): prctl(2) says it renders file
+  capabilities non-functional, although with Docker 29.10 the daemon kept
+  both in a test for #239. Check the `effective capabilities` line. If it
+  holds none, use `fib_install = false` and a container network, or run it as
+  root (`--user 0`) with every capability dropped but the ones it needs.
+- Another user (`--user <uid>:<gid>`, `runAsUser`) keeps the capabilities.
+  The user must own the directories below.
+
+The daemon keeps its state beside its configuration file unless told
+otherwise (the route journal, the planned-restart record, the originated-route
+store, and the sidecar of dynamic peers, which has no setting). The image's
+user owns two directories for that:
+
+| Directory | For |
+|---|---|
+| `/etc/ironbgpd` | The configuration file, mounted on its own (`-v ./ironbgpd.toml:/etc/ironbgpd/ironbgpd.toml:ro`), with the state beside it. That state lasts as long as the container |
+| `/var/lib/ironbgpd` | A volume, for state that must outlive the container: `restart_marker` (required with Graceful Restart), and the sidecar if the configuration lives here too |
+
+A host directory mounted over either must be writable by `10179:10179`
+(`chown 10179:10179 <dir>`), or the container run as the directory's owner.
+The configuration file must be readable by the same user. The e2e suite runs
+the image this way (`tools/ironbgp-e2e/tests/image_user.rs`).
 [Topologies](../topologies/index.md#ironbgpd-and-gobgp-in-docker-compose)
 has a Compose example.
 

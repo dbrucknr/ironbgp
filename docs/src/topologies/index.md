@@ -94,6 +94,9 @@ services:
       - "127.0.0.1:50051:50051"   # gRPC management API: host loopback only, never wider without mutual TLS
     cap_add:
       - NET_ADMIN       # required for kernel route installation (RTPROT_BGP)
+    # The image runs as 10179:10179, not root; it owns /etc/ironbgpd, where the
+    # route journal is kept beside config.toml. config.toml must be readable
+    # by that user (deploy/index.md, "Privileges").
     networks:
       bgp:
         ipv4_address: 172.30.0.11

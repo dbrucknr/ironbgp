@@ -13,8 +13,8 @@ use std::{
 };
 
 use ironbgp_e2e::{
-    ContainerGuard, Harness, IRONBGPD_GRPC_PORT, IRONBGPD_HEALTH_PORT, IRONBGPD_IMAGE,
-    alloc_test_id, image_reference, wait_container_healthy,
+    ContainerGuard, HARNESS_DAEMON_USER, Harness, IRONBGPD_GRPC_PORT, IRONBGPD_HEALTH_PORT,
+    IRONBGPD_IMAGE, alloc_test_id, image_reference, wait_container_healthy,
 };
 use tempfile::NamedTempFile;
 
@@ -79,6 +79,7 @@ fn wait_for_health_status(container: &str, wanted: &str, timeout: Duration) {
 fn run(args: &[&str]) -> ContainerGuard {
     let output = Command::new("docker")
         .args(["run", "--detach", "--network=none"])
+        .arg(format!("--user={HARNESS_DAEMON_USER}"))
         .arg(format!("--name=ironbgpd-health-{}", alloc_test_id()))
         .args(args)
         .output()

@@ -1842,8 +1842,8 @@ async fn silence_speaker(lab: &Lab, router: super::router::Kind, on: bool) -> Re
 }
 
 /// The `docker run` arguments that create `inspect`'s container again
-/// (as containerlab created it: name, labels, network namespace, privileges,
-/// entrypoint, environment, binds), with the bind of `/var/lib/ironbgpd`
+/// (as containerlab created it: name, labels, network namespace, user,
+/// privileges, entrypoint, environment, binds), with the bind of `/var/lib/ironbgpd`
 /// pointed at `state`.
 ///
 /// # Errors
@@ -1883,6 +1883,11 @@ pub fn recreate_args(
         ));
     }
     args.extend(["--network".into(), net.to_owned()]);
+    // The topology's `user`: without it the image's own, which is not root
+    // (#239), and the speaker's entrypoint could not address its link.
+    if let Some(user) = cfg["User"].as_str().filter(|u| !u.is_empty()) {
+        args.extend(["--user".into(), user.to_owned()]);
+    }
     if host["Privileged"].as_bool() == Some(true) {
         args.push("--privileged".into());
     }
@@ -2439,6 +2444,7 @@ mod tests {
             "Name": "/clab-x-speaker",
             "Config": {
                 "Image": "ironbgp-lab:t",
+                "User": "0",
                 "Entrypoint": ["sh", "/lab/entrypoint.sh"],
                 "Cmd": null,
                 "Env": ["RUST_LOG=info", "IRONBGP_LAB_MUTANT="],
@@ -2457,7 +2463,9 @@ mod tests {
         let a = recreate_args(&inspect, std::path::Path::new("/runs/x/fresh")).unwrap();
         let line = a.join(" ");
         assert!(
-            line.starts_with("run -d --name clab-x-speaker --network container:def --privileged"),
+            line.starts_with(
+                "run -d --name clab-x-speaker --network container:def --user 0 --privileged"
+            ),
             "{line}"
         );
         assert!(line.contains("--label containerlab=x"), "{line}");

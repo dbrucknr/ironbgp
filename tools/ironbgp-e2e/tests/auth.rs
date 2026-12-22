@@ -1,12 +1,14 @@
 //! End-to-end tests for TCP MD5 authentication (RFC 2385).
 //!
 //! These tests verify that ironbgpd correctly enforces TCP MD5SIG at the
-//! kernel level.  Both containers run as Linux processes inside Docker and
-//! require `CAP_NET_ADMIN` so the kernel accepts `setsockopt(TCP_MD5SIG)`.
+//! kernel level.  Both containers run as Linux processes inside Docker. The
+//! harnesses grant `CAP_NET_ADMIN`, but `setsockopt(TCP_MD5SIG)` needs no
+//! capability: a process with none sets it (checked for #239, Linux 7.2), as
+//! `TESTING.md` records.
 //!
 //! **CI note**: These tests run only in the `e2e` GitHub Actions job, which
 //! builds the Docker images and provides a native Linux Docker environment
-//! where `CAP_NET_ADMIN` works without additional configuration.
+//! whose kernel has `CONFIG_TCP_MD5SIG`.
 //!
 //! **Docker Desktop cannot run them.** Its `LinuxKit` kernel is built without
 //! `CONFIG_TCP_MD5SIG`, so `setsockopt(TCP_MD5SIG)` fails with `ENOPROTOOPT`.
@@ -68,7 +70,7 @@ async fn md5_matching_key_session_establishes() {
 /// SYN.  The BGP session must never reach `Established`.
 ///
 /// This test uses the **existing dynamic-neighbor GoBGP config** (no MD5) and
-/// starts ironbgpd with `md5_password` configured.  Only ironbgpd needs
+/// starts ironbgpd with `md5_password` configured.  Only ironbgpd is granted
 /// `CAP_NET_ADMIN` here — GoBGP's container runs with its normal privileges.
 ///
 /// **Requires a native Linux Docker host** (see the module docs). On Docker
@@ -97,7 +99,7 @@ async fn md5_key_mismatch_session_never_establishes() {
         GOBGPD_IMAGE,
         &network_name,
         None,  // No fixed IP — GoBGP uses dynamic neighbors, ironbgpd's IP unknown at start.
-        false, // GoBGP does not set TCP_MD5SIG — no CAP_NET_ADMIN needed.
+        false, // GoBGP does not set TCP_MD5SIG here.
         &gobgpd_config_path,
         "/etc/gobgp/gobgpd.conf",
         None,
@@ -131,7 +133,7 @@ async fn md5_key_mismatch_session_never_establishes() {
         IRONBGPD_IMAGE,
         &network_name,
         None, // Auto-assigned IP; GoBGP uses dynamic neighbors.
-        true, // CAP_NET_ADMIN required for setsockopt(TCP_MD5SIG).
+        true, // CAP_NET_ADMIN, as the other harnesses; TCP_MD5SIG needs none.
         &ironbgpd_config_path,
         "/etc/ironbgpd.toml",
         Some(grpc_host_port),

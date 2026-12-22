@@ -45,9 +45,9 @@ use ironbgp_client::{
 use tempfile::NamedTempFile;
 
 use crate::{
-    BIRD_IMAGE, ContainerGuard, DockerNetwork, FRR_IMAGE, IRONBGPD_GRPC_PORT, IRONBGPD_IMAGE,
-    MANAGEMENT_OVER_MAPPED_PORT, Subnet, SubnetPool, alloc_grpc_port, alloc_test_id,
-    image_reference, wait_container_healthy, wait_for_established,
+    BIRD_IMAGE, ContainerGuard, DockerNetwork, FRR_IMAGE, HARNESS_DAEMON_USER, IRONBGPD_GRPC_PORT,
+    IRONBGPD_IMAGE, MANAGEMENT_OVER_MAPPED_PORT, Subnet, SubnetPool, alloc_grpc_port,
+    alloc_test_id, image_reference, wait_container_healthy, wait_for_established,
 };
 
 /// Names the ironbgpd image (`name` or `name:tag`) to run instead of
@@ -166,6 +166,7 @@ impl Receiver {
             network,
             address,
             privileged,
+            user: None,
             config: &config,
             mount_at,
             publish: None,
@@ -407,6 +408,7 @@ impl NextHopHarness {
             network: &network,
             address: daemon,
             privileged: false,
+            user: Some(HARNESS_DAEMON_USER),
             config: &config,
             mount_at: "/etc/ironbgpd.toml",
             publish: Some(grpc_port),
@@ -672,6 +674,8 @@ struct RunSpec<'a> {
     network: &'a DockerNetwork,
     address: IpAddr,
     privileged: bool,
+    /// `docker run --user`, or the image's own user.
+    user: Option<&'a str>,
     config: &'a NamedTempFile,
     mount_at: &'a str,
     publish: Option<u16>,
@@ -695,6 +699,9 @@ fn run(spec: &RunSpec<'_>) -> ContainerGuard {
     ];
     if spec.privileged {
         args.push("--privileged".to_owned());
+    }
+    if let Some(user) = spec.user {
+        args.push(format!("--user={user}"));
     }
     if spec.log {
         args.push("--env=RUST_LOG=info".to_owned());

@@ -36,6 +36,10 @@ topology:
     bulk:
       kind: linux
       image: ${IRONBGP_LAB_SPEAKER_IMAGE:=ironbgp-e2e:latest}
+      # Root, not the image's own user (#239): the lab keeps the daemon's
+      # state beside /lab/ironbgpd.toml, and its scripts change the
+      # container's interfaces.
+      user: "0"
       mgmt-ipv4: 198.51.100.2
       entrypoint: ironbgpd /lab/ironbgpd.toml
       binds:
@@ -46,6 +50,10 @@ topology:
     urgent:
       kind: linux
       image: ${IRONBGP_LAB_SPEAKER_IMAGE:=ironbgp-e2e:latest}
+      # Root, not the image's own user (#239): the lab keeps the daemon's
+      # state beside /lab/ironbgpd.toml, and its scripts change the
+      # container's interfaces.
+      user: "0"
       mgmt-ipv4: 198.51.100.3
       entrypoint: ironbgpd /lab/ironbgpd.toml
       binds:
