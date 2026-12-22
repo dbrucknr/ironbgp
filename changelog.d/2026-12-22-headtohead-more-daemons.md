@@ -10,9 +10,15 @@ configuration and every setting that differs from its defaults is explained in
 `HEADTOHEAD.md`, including what Holo cannot be configured to match (it listens
 on port 179 only, attempts a kernel installation for every best route, and its
 by-key state lookups walk the Loc-RIB, so the harness gates them on its table
-size). Holo 0.9.0 cannot take the replayed tables in: it always enforces the
-first AS of an eBGP route's AS_PATH, which the collector's paths do not meet,
-so its runs are reported as failures with that cause.
+size).
+
+Each simulated peer now prepends its own AS to every replayed AS_PATH, as a
+real eBGP neighbour does (RFC 4271 §5.1.2), so every daemon runs with its
+default first-AS check (RFC 4271 §6.3): FRR's `enforce-first-as` and
+OpenBGPD's `enforce neighbor-as` are no longer turned off, and Holo, which
+always makes the check, takes the table in. Paths are one AS longer, so
+earlier results are not strictly comparable. The harness refuses to start if
+a peer's route does not begin with that peer's AS.
 
 A run now counts only if the daemon's table holds at least 99 % of the
 distinct prefixes sent, so a daemon that discards the workload cannot read as

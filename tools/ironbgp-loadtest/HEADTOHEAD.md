@@ -8,8 +8,9 @@ machine, inbound only: how fast each daemon takes in full tables from 1, 4 and
 The harness also runs OpenBGPD 9.3, RustyBGP 0.2.0 and Holo 0.9.0 (added
 2026-12-22; [versions](#method) and [configuration](#method) below). They have
 not been measured yet: the results below cover ironbgpd, BIRD, FRR and GoBGP
-only. Holo cannot take the replayed tables in (it enforces the first AS of
-every eBGP route; [caveats](#caveats)), so its runs are reported as failures.
+only. Since the same day each peer prepends its own AS to every path
+([workload change](#workload-change-2026-12-22)), so the figures below are
+not strictly comparable with new runs.
 
 The other direction, sending an originated table to one receiver, is the
 [outbound mode](#outbound-sending-a-table---mode-outbound), added 2026-12-22
@@ -202,11 +203,32 @@ see below) and is not included.
 
 ## Method
 
+### Workload change (2026-12-22)
+
+Until 2026-12-22 the peers replayed each path exactly as the collector
+recorded it, so its leftmost AS was the collector peer's, not the simulated
+peer's. RFC 4271 §6.3 lets a receiver check that the leftmost AS is the
+sending peer's ("MAY check"; RFC 7606 §7.2 makes the reaction
+treat-as-withdraw). FRR and OpenBGPD make the check by default and had it
+turned off; Holo 0.9.0 always makes it, with no setting
+(`holo-bgp/src/packet/attribute.rs`), and dropped every replayed route.
+
+Since then each peer prepends its own AS to every path, as RFC 4271 §5.1.2 b
+says a real eBGP neighbour does (`src/bin/headtohead/aspath.rs`), and the
+harness refuses to start if any route of a peer does not begin with that
+peer's AS. Every daemon runs with its default first-AS check. Every path is
+one AS longer than before (4 more octets per UPDATE's `AS_PATH`, and one more
+AS in each best-path comparison), so **results before this change, including
+every figure on this page, are not strictly comparable** with results after
+it.
+
 **Input.** RIPE RIS rrc00 `latest-bview.gz` of 2026-07-12 16:00 UTC (SHA-256
 prefix `fccd1adb0aeff2a0`), 1,131,289 IPv4 prefixes. Peer `i` replays the
 table of the collector peer with the `i`-th most IPv4 routes in the dump: every
 RIB entry carrying that peer's Peer Index (RFC 6396 §4.3.4), and nothing for
-the prefixes that peer has no route for. Each simulated peer is thus one real
+the prefixes that peer has no route for. Each simulated peer prepends its own
+AS to every path, as a real eBGP neighbour does (RFC 4271 §5.1.2 b; see
+[the workload change](#workload-change-2026-12-22)). Each simulated peer is thus one real
 collector peer, and best-path selection sees real differences in AS path,
 ORIGIN, MED and next hop. The UPDATEs are built once, before any daemon
 starts, and the same bytes go to every daemon.
@@ -282,17 +304,9 @@ daemon's log):
   through its own RIB, which does not learn the kernel's routes, so it is
   given a static default route to a blackhole (`static-routes ipv4 route
   0.0.0.0/0 next-hop special-next-hop blackhole`) in place of the host's.
-- FRR: `no neighbor ... enforce-first-as`, and OpenBGPD: `enforce
-  neighbor-as no`. The replayed routes keep the AS_PATH the collector
-  recorded, so their first AS is not the simulated peer's; the default
-  first-AS check of both (RFC 4271 §6.3, a MAY) rejects every route. GoBGP,
-  RustyBGP, BIRD and ironbgpd do not make the check by default. Holo 0.9.0
-  always makes it, with no setting to turn it off (`holo-bgp/src/packet/
-  attribute.rs`, "First AS check for eBGP peers"), and treats each such
-  route as withdrawn: it keeps only the sentinels, which carry the simulated
-  peer's AS, and its runs fail the table check above. Replaying the tables
-  with the peer's AS prepended would let Holo in but change the workload for
-  every daemon, so it is not done.
+- The first-AS check (RFC 4271 §6.3) stays at each daemon's default: on for
+  FRR (`enforce-first-as`), OpenBGPD (`enforce neighbor-as`) and Holo, off
+  for the others. The peers' paths start with their own AS, so it passes.
 - OpenBGPD: `allow from any`, since its filter default is deny. Its own
   route-collector setup (`rde rib ... no evaluate`) turns route selection
   off; it is not used, because every other daemon here selects best routes.
@@ -474,6 +488,10 @@ Results are written to `target/headtohead/outbound-results.md`.
   across threads (GoBGP averaged about 11 of the 16 threads it was given at
   eight peers on 2026-12-11, and about 15 of 32 on 2026-12-02). On a machine
   with fewer cores, GoBGP's lead at eight peers would shrink.
+- The figures here predate the AS prepend of 2026-12-22 (see "Workload
+  change" under
+  [Method](https://github.com/dbrucknr/ironbgp/blob/main/tools/ironbgp-loadtest/HEADTOHEAD.md#workload-change-2026-12-22)):
+  every path is one AS longer now.
 - **The two dates are not measured alike.** On 2026-12-11 the daemons had 16
   hardware threads, not 32, and the host carried other work on its remaining
   cores (1-minute load average 2.8–16 during the runs, against an idle host on
@@ -491,10 +509,7 @@ Results are written to `target/headtohead/outbound-results.md`.
   its read flow control, not its route processing; the tuned rows show the
   latter. Other FRR settings were not explored.
 - BIRD 2.x, still widely deployed, was not tested.
-- Holo 0.9.0 cannot take this workload in: it always enforces the first AS
-  of each eBGP route's AS_PATH, which the replayed tables do not meet (see
-  Configuration), so its runs fail. It is configured as closely as it
-  allows otherwise, with three differences the others do not have: it
+- Holo is configured as closely as it allows, with three differences the others do not have: it
   attempts (and fails) a kernel installation for every best route, it
   listens on port 179, and its completion check waits for its table size to
   hold before looking up the sentinels (see Method).
