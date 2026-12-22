@@ -192,7 +192,9 @@ identical.
 ```bash
 # This tree against main, full table (about 2 minutes):
 just equivalence ./latest-bview.gz
-# Everything a peer is sent, through the churn phases, against main:
+# Everything a peer is sent, through the churn phases, against main
+# (200k prefixes: about 2 minutes; full table, 4 loaders: about 8 minutes
+# and 5 GB in the harness, plus the builds):
 just wire-diff ./latest-bview.gz main --limit 200000
 # The negative control, which must report DIFFERENT:
 just wire-diff-control ./latest-bview.gz HEAD --limit 2000
