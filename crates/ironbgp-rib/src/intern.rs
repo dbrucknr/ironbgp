@@ -70,7 +70,7 @@ const ALWAYS_SWEEP_BELOW: usize = 1024;
 /// heartbeat, about a minute.
 pub const SETTLE_RETRY_MAX: u64 = 64;
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct RareAttrsInterner<S = ahash::RandomState> {
     entries: HashSet<Arc<RareAttrs>, S>,
     /// Interned or released routes since the last sweep.
@@ -95,7 +95,13 @@ impl RareAttrsInterner {
     /// An empty interner.
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self::with_hasher()
+    }
+}
+
+impl<S: BuildHasher + Default> Default for RareAttrsInterner<S> {
+    fn default() -> Self {
+        Self::with_hasher()
     }
 }
 
