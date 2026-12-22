@@ -1107,6 +1107,9 @@ fn add_peer_params(import_default: Option<bool>, export_default: Option<bool>) -
         md5_password: None,
         originated_next_hop_v6: Default::default(),
         advertisement_interval: None,
+        max_prefixes_v4: None,
+        max_prefixes_v6: None,
+        max_prefixes_restart: None,
         originated_next_hop_v4: Default::default(),
     }
 }

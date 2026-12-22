@@ -213,7 +213,8 @@ service PeerService {
   ///
   /// Status codes:
   ///   INVALID_ARGUMENT — address is not a valid IP address, remote_as is 0,
-  ///                      or remote_as is 23456 (AS_TRANS, RFC 6793)
+  ///                      remote_as is 23456 (AS_TRANS, RFC 6793), or a
+  ///                      setting is out of its range
   rpc AddPeer(AddPeerRequest) returns (AddPeerResponse);
 
   /// Removes a BGP peer at runtime.
@@ -438,6 +439,22 @@ message AddPeerRequest {
   /// toward any peer (ADR-091; RFC 4271 section 10 suggests 30 toward eBGP).
   /// At most 600, else INVALID_ARGUMENT.
   optional uint32 advertisement_interval = 9;
+  /// The most IPv4 prefixes this peer may send, as the config file's
+  /// max_prefixes_v4: one more and the session is closed with a NOTIFICATION
+  /// Cease, subcode Maximum Number of Prefixes Reached (RFC 4271 section 6.7,
+  /// RFC 4486 section 4). Unset: no IPv4 limit. 0 closes the session at the
+  /// first IPv4 prefix (logged as a warning, as for the config file).
+  optional uint32 max_prefixes_v4 = 10;
+  /// The same for IPv6 (max_prefixes_v6), checked independently.
+  optional uint32 max_prefixes_v6 = 11;
+  /// Seconds after closing the session for a prefix limit at which it is
+  /// started again, as max_prefixes_restart. Unset or 0: it stays down until
+  /// StartPeer. At most 65535, else INVALID_ARGUMENT.
+  ///
+  /// AddPeer takes none of the three from the config file. A peer the file
+  /// names, removed and added again, has the limits this request gives, or
+  /// none, until the daemon restarts and reads the file.
+  optional uint32 max_prefixes_restart = 12;
 }
 
 message AddPeerResponse {
@@ -1590,6 +1607,9 @@ enum Feature {
   /// The OriginationService calls that change routes honour
   /// expect_daemon_instance_id (ADR-100).
   FEATURE_EXPECT_DAEMON_INSTANCE = 6;
+  /// AddPeer honours max_prefixes_v4, max_prefixes_v6 and
+  /// max_prefixes_restart (RFC 4486 section 4).
+  FEATURE_PEER_MAX_PREFIXES = 7;
 }
 
 message GetFeaturesRequest {}

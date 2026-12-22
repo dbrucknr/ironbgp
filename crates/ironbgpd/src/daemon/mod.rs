@@ -244,6 +244,9 @@ mod max_prefix_teardown_tests;
 // And with the RFC 8538 "N" bit, says so with a Hard Reset.
 #[cfg(test)]
 mod max_prefix_hard_reset_tests;
+// Issue #170: a peer added through AddPeer is held to the limits it gives.
+#[cfg(test)]
+mod addpeer_max_prefix_tests;
 // Issue #216: the RFC 8538 stale timer.
 #[cfg(test)]
 mod gr_stale_timer_tests;

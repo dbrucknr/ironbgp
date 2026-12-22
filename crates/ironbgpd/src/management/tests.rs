@@ -367,6 +367,9 @@ async fn every_mutation(client: &mut IronbgpClient) -> Outcomes {
                     originated_next_hop_v4: Default::default(),
                     originated_next_hop_v6: Default::default(),
                     advertisement_interval: None,
+                    max_prefixes_v4: None,
+                    max_prefixes_v6: None,
+                    max_prefixes_restart: None,
                 },
             )
             .await,
@@ -809,8 +812,8 @@ async fn plaintext_on_loopback_keeps_working() {
 }
 
 /// The served daemon lists the features a client checks for, so a current
-/// client sends it EXACT originations and PRESERVE peers instead of refusing
-/// them as it does for an older daemon. Read-only access is enough to ask.
+/// client sends it EXACT originations and PRESERVE or prefix-limited peers
+/// instead of refusing them as it does for an older daemon. Read-only access is enough to ask.
 #[tokio::test]
 async fn the_daemon_lists_the_features_the_client_checks_for() {
     let pki = Pki::new();
@@ -839,10 +842,14 @@ async fn the_daemon_lists_the_features_the_client_checks_for() {
             originated_next_hop_v4: ironbgp_client::types::OriginatedNextHop::Preserve,
             originated_next_hop_v6: ironbgp_client::types::OriginatedNextHop::Preserve,
             advertisement_interval: None,
+            // Refused by the client unless FEATURE_PEER_MAX_PREFIXES is listed.
+            max_prefixes_v4: Some(1_000),
+            max_prefixes_v6: None,
+            max_prefixes_restart: None,
         },
     )
     .await
-    .expect("PRESERVE");
+    .expect("PRESERVE and a prefix limit");
     assert_eq!(
         daemon.emitted().peer_commands,
         1,

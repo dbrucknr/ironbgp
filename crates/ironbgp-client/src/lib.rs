@@ -283,10 +283,22 @@ impl IronbgpClient {
     /// # Errors
     ///
     /// [`ClientError::Unsupported`], with nothing sent, if `params` sets an
-    /// originated next-hop mode other than the default, or an
-    /// `advertisement_interval`, and the daemon does not implement it;
-    /// otherwise as the RPC fails.
+    /// originated next-hop mode other than the default, an
+    /// `advertisement_interval`, or a `max_prefixes_*` setting, and the daemon
+    /// does not implement it; otherwise as the RPC fails.
     pub async fn add_peer(&mut self, params: AddPeerParams) -> Result<(), ClientError> {
+        // An older daemon would ignore the limits and add the peer without
+        // them: a peer meant to be limited would not be.
+        if params.max_prefixes_v4.is_some()
+            || params.max_prefixes_v6.is_some()
+            || params.max_prefixes_restart.is_some()
+        {
+            self.require(
+                proto::Feature::PeerMaxPrefixes,
+                "max_prefixes_v4/_v6/_restart",
+            )
+            .await?;
+        }
         if params.advertisement_interval.is_some() {
             self.require(
                 proto::Feature::PeerAdvertisementInterval,

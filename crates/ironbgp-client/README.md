@@ -287,6 +287,9 @@ field and report success, so the client returns `ClientError::Unsupported` and s
 sent for an originated route; `PeerState` reports them, and `Route::advertised_next_hops` and
 `Route::next_hop_required` are filled by `originated_routes()`. See
 [the daemon README](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#services).
+The same check is made for an `AddPeer` that sets `max_prefixes_v4`, `max_prefixes_v6` or
+`max_prefixes_restart` (`FEATURE_PEER_MAX_PREFIXES`): an older daemon would add the peer with no
+limit at all.
 
 **Originated routes do not survive a daemon restart**, and a call that times out may or may not
 have taken effect. Keep them right with a loop that compares `originated_routes()` with what you
@@ -425,6 +428,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         originated_next_hop_v4: OriginatedNextHop::Preserve,
         originated_next_hop_v6: OriginatedNextHop::Rewrite,
         advertisement_interval: None,
+        // RFC 4486 §4: one IPv4 prefix over 1,000 closes the session with a
+        // Cease, and it stays down until start_peer (no restart wait given).
+        max_prefixes_v4:      Some(1_000),
+        max_prefixes_v6:      None,     // no IPv6 limit
+        max_prefixes_restart: None,
     }).await?;
 
     println!("Peer added.");

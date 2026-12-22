@@ -260,8 +260,9 @@ not reconnect, and a connection from the peer does not bring it back. It
 comes back on `StartPeer`, or a daemon restart (the hold-down is not
 persisted, `a_max_prefix_latch_is_cleared_by_a_restart` in
 `crates/ironbgpd/tests/restart.rs`). Removing and re-adding the peer also
-clears it, but the re-added peer has no prefix limit until the next restart,
-because `AddPeer` does not carry one.
+clears it, but the re-added peer has only the limits the `AddPeer` request
+gives until the next restart: `AddPeer` takes nothing from the config file's
+entry, so the request has to repeat them.
 
 </details>
 

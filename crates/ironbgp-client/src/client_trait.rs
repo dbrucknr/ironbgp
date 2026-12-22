@@ -1124,6 +1124,9 @@ mod tests {
                 originated_next_hop_v4: Default::default(),
                 originated_next_hop_v6: Default::default(),
                 advertisement_interval: None,
+                max_prefixes_v4: None,
+                max_prefixes_v6: None,
+                max_prefixes_restart: None,
             })
             .await
             .is_ok()
@@ -1262,6 +1265,9 @@ mod tests {
                 originated_next_hop_v4: Default::default(),
                 originated_next_hop_v6: Default::default(),
                 advertisement_interval: None,
+                max_prefixes_v4: None,
+                max_prefixes_v6: None,
+                max_prefixes_restart: None,
             })
             .await,
             Err(ClientError::Rpc(_))
@@ -1516,6 +1522,9 @@ mod tests {
                     originated_next_hop_v4: Default::default(),
                     originated_next_hop_v6: Default::default(),
                     advertisement_interval: None,
+                    max_prefixes_v4: None,
+                    max_prefixes_v6: None,
+                    max_prefixes_restart: None,
                 })
                 .await
                 .is_ok()
