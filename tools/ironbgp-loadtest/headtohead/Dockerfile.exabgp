@@ -1,0 +1,12 @@
+# ExaBGP release zipapp, for the head-to-head benchmark's outbound mode
+# (tools/ironbgp-loadtest/HEADTOHEAD.md). Pinned by version and by the
+# SHA-256 the release publishes (SHA256SUMS).
+FROM debian:bookworm-slim
+ARG EXABGP_VERSION=5.0.15
+ARG EXABGP_SHA256=543a8831a38d5896d818a5a6bcd2deeed771efd2d83dc8ba3ec7d293b21a272e
+RUN apt-get update && apt-get install -y --no-install-recommends python3 ca-certificates wget \
+ && rm -rf /var/lib/apt/lists/* \
+ && wget -q -O /usr/local/lib/exabgp.pyz \
+      "https://github.com/Exa-Networks/exabgp/releases/download/${EXABGP_VERSION}/exabgp-${EXABGP_VERSION}.pyz" \
+ && echo "${EXABGP_SHA256}  /usr/local/lib/exabgp.pyz" | sha256sum -c -
+CMD ["python3", "/usr/local/lib/exabgp.pyz", "/etc/exabgp/exabgp.conf"]

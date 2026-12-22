@@ -1,6 +1,10 @@
 //! `headtohead` — the same full-table workload against `ironbgpd`, BIRD,
 //! FRR, `GoBGP`, `OpenBGPD`, `RustyBGP` and Holo.
 //!
+//! `--mode outbound` measures the other direction instead: how long each
+//! daemon (`ironbgpd`, BIRD, FRR, `GoBGP`, `OpenBGPD`, `ExaBGP`, `RustyBGP`)
+//! takes to send N originated routes to one BIRD receiver (`outbound.rs`).
+//!
 //! Every daemon gets the same input: `--peers` simulated eBGP peers, each
 //! replaying a different collector peer's table from an MRT dump (the
 //! fullest ones; peer `i` sends every route whose RIB entry carries the `i`-th
@@ -46,7 +50,24 @@
 #![forbid(unsafe_code)]
 
 mod configs;
+mod outbound;
 mod parse;
+// `capacity`'s route generator, shared rather than copied.
+#[allow(dead_code)]
+#[path = "../../../../ironbgp-stress/src/shared/workload.rs"]
+mod workload;
+
+/// `GoBGP`'s gRPC API (build.rs), which `RustyBGP` also serves.
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    dead_code,
+    unused_imports,
+    non_camel_case_types
+)]
+mod gobgp_api {
+    include!(concat!(env!("OUT_DIR"), "/api.rs"));
+}
 
 use std::{
     collections::BTreeSet,
@@ -78,12 +99,27 @@ use tokio::{
 #[derive(Parser, Debug)]
 #[command(
     name = "headtohead",
-    about = "Full-table workload against ironbgpd, BIRD, FRR, GoBGP, OpenBGPD, RustyBGP and Holo"
+    about = "Full-table workload against ironbgpd, BIRD, FRR, GoBGP, OpenBGPD, RustyBGP and Holo; \
+             --mode outbound: sending N routes to a BIRD receiver"
 )]
 struct Args {
-    /// MRT `TABLE_DUMP_V2` file (.mrt or .gz)
-    #[arg(long)]
-    mrt: PathBuf,
+    /// inbound: take in full tables from `--peers` peers. outbound: send
+    /// `--routes` originated routes to one BIRD receiver.
+    #[arg(long, value_enum, default_value_t = Mode::Inbound)]
+    mode: Mode,
+
+    /// MRT `TABLE_DUMP_V2` file (.mrt or .gz); inbound only
+    #[arg(long, required_if_eq("mode", "inbound"))]
+    mrt: Option<PathBuf>,
+
+    /// Outbound only: comma-separated table sizes to send, e.g. 100000,1000000
+    #[arg(long, default_value = "1000000", value_delimiter = ',')]
+    routes: Vec<u32>,
+
+    /// Outbound only: routes per `OriginateRoutes` call or `AddPathStream`
+    /// message (as `capacity`)
+    #[arg(long, default_value_t = 10_000)]
+    batch: usize,
 
     /// Comma-separated peer counts to run, e.g. 1,4,8
     #[arg(long, default_value = "1,4,8", value_delimiter = ',')]
@@ -98,13 +134,11 @@ struct Args {
     #[arg(long)]
     routes_per_peer: Option<usize>,
 
-    /// Comma-separated daemons: ironbgpd,bird,frr,gobgp,openbgpd,rustybgp,holo
-    #[arg(
-        long,
-        default_value = "ironbgpd,bird,frr,gobgp,openbgpd,rustybgp,holo",
-        value_delimiter = ','
-    )]
-    daemons: Vec<String>,
+    /// Comma-separated daemons. Inbound (default): ironbgpd,bird,frr,gobgp,
+    /// openbgpd,rustybgp,holo. Outbound (default): ironbgpd,bird,frr,gobgp,
+    /// openbgpd,exabgp,rustybgp
+    #[arg(long, value_delimiter = ',')]
+    daemons: Option<Vec<String>>,
 
     #[arg(long, default_value = "target/release/ironbgpd")]
     ironbgpd_bin: PathBuf,
@@ -120,6 +154,8 @@ struct Args {
     rustybgp_image: String,
     #[arg(long, default_value = "h2h-holo:0.9.0")]
     holo_image: String,
+    #[arg(long, default_value = "h2h-exabgp:5.0.15")]
+    exabgp_image: String,
 
     /// FRR only: set `bgp input-queue-limit` (default 10000 messages). With
     /// the default, FRR stops reading a peer while its input queue is full
@@ -151,6 +187,12 @@ struct Args {
     /// within 5 °C of its idle temperature
     #[arg(long, default_value_t = 300)]
     cooldown_max_secs: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum Mode {
+    Inbound,
+    Outbound,
 }
 
 type Res<T> = Result<T, String>;
@@ -218,13 +260,16 @@ async fn run(mut args: Args) -> Res<bool> {
         configs::PORT,
         configs::HOLO_PORT
     );
-    let kinds: Vec<Kind> = args
-        .daemons
-        .iter()
-        .map(|d| Kind::parse(d))
-        .collect::<Res<_>>()?;
+    let kinds = kinds(args.mode, args.daemons.as_deref())?;
+    if args.mode == Mode::Outbound {
+        return outbound::run(&args, &kinds, idle_c, power).await;
+    }
+    let mrt = args
+        .mrt
+        .clone()
+        .ok_or("--mrt is required in inbound mode")?;
     let max_peers = usize::from(*args.peers.iter().max().ok_or("no --peers")?);
-    let (views, msgs) = load_workload(&args.mrt, max_peers, args.routes_per_peer)?;
+    let (views, msgs) = load_workload(&mrt, max_peers, args.routes_per_peer)?;
 
     std::fs::create_dir_all(&args.work_dir).map_err(|e| e.to_string())?;
     let mut results = Vec::new();
@@ -296,6 +341,29 @@ async fn run(mut args: Args) -> Res<bool> {
         );
     }
     Ok(failures.is_empty())
+}
+
+/// The daemons `--daemons` names, or the mode's default; each must be one
+/// the mode runs.
+fn kinds(mode: Mode, names: Option<&[String]>) -> Res<Vec<Kind>> {
+    let allowed: &[Kind] = match mode {
+        Mode::Inbound => &Kind::INBOUND,
+        Mode::Outbound => &Kind::OUTBOUND,
+    };
+    let Some(names) = names else {
+        return Ok(allowed.to_vec());
+    };
+    names
+        .iter()
+        .map(|d| {
+            let k = Kind::parse(d)?;
+            if allowed.contains(&k) {
+                Ok(k)
+            } else {
+                Err(format!("{d} does not run in {mode:?} mode"))
+            }
+        })
+        .collect()
 }
 
 /// The `max_peers` fullest collector peers' tables, and each one's UPDATEs
@@ -735,6 +803,7 @@ fn label(args: &Args, kind: Kind) -> String {
         Kind::Openbgpd => format!("OpenBGPD {}", tag(&args.openbgpd_image)),
         Kind::Rustybgp => format!("RustyBGP {}", tag(&args.rustybgp_image)),
         Kind::Holo => format!("Holo {}", tag(&args.holo_image)),
+        Kind::Exabgp => format!("ExaBGP {}", tag(&args.exabgp_image)),
     }
 }
 
@@ -746,9 +815,22 @@ async fn start(args: &Args, kind: Kind, peers: usize, dir: &Path) -> Res<()> {
         peers,
         frr_input_queue_limit: args.frr_input_queue_limit,
     };
-    let files = configs::files(kind, &setup);
-    for f in &files {
+    launch(args, kind, dir, &configs::files(kind, &setup)).await
+}
+
+/// Writes `files` into `dir` and starts `kind` from them: the ironbgpd
+/// child, or its container.
+async fn launch(args: &Args, kind: Kind, dir: &Path, files: &[configs::File]) -> Res<()> {
+    for f in files {
         std::fs::write(dir.join(f.name), &f.text).map_err(|e| e.to_string())?;
+        if Path::new(f.name)
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("sh"))
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.join(f.name), std::fs::Permissions::from_mode(0o755))
+                .map_err(|e| e.to_string())?;
+        }
     }
     let abs = std::fs::canonicalize(dir).map_err(|e| e.to_string())?;
     if kind == Kind::Ironbgpd {
@@ -782,6 +864,15 @@ async fn start(args: &Args, kind: Kind, peers: usize, dir: &Path) -> Res<()> {
         Kind::Holo => {
             c.args(["--cap-drop", "NET_ADMIN", "-e", HOLO_LOG]);
         }
+        Kind::Exabgp => {
+            let bind = format!(
+                "exabgp_tcp_bind={}",
+                args.daemon_addr.unwrap_or(Ipv4Addr::LOCALHOST)
+            );
+            for e in outbound::EXABGP_ENV.iter().copied().chain([bind.as_str()]) {
+                c.args(["-e", e]);
+            }
+        }
         _ => {}
     }
     for f in files.iter().filter(|f| f.mount.is_some()) {
@@ -796,7 +887,7 @@ async fn start(args: &Args, kind: Kind, peers: usize, dir: &Path) -> Res<()> {
     run_ok(c).await
 }
 
-/// holod's log filter: warnings and errors, as BIRD's `log stderr { warning,
+/// holod's log filter: warnings and errors, as `BIRD's` `log stderr { warning,
 /// error, fatal }`, without holo-routing's netlink errors, one per best route
 /// whose kernel installation fails (see `start`).
 const HOLO_LOG: &str = "RUST_LOG=holo=warn,holo_routing::netlink=off";
@@ -810,6 +901,7 @@ fn image(args: &Args, kind: Kind) -> &str {
         Kind::Openbgpd => &args.openbgpd_image,
         Kind::Rustybgp => &args.rustybgp_image,
         Kind::Holo => &args.holo_image,
+        Kind::Exabgp => &args.exabgp_image,
     }
 }
 
@@ -1113,10 +1205,15 @@ async fn table_size(kind: Kind) -> Res<u64> {
 /// Runs `cmd` in the container, killing the `docker exec` if it does not
 /// finish within [`QUERY_TIMEOUT`] or the caller gives up on it.
 async fn exec(kind: Kind, cmd: &[&str]) -> Res<String> {
+    exec_in(kind.container(), cmd).await
+}
+
+/// Runs `cmd` in `container`, as [`exec`].
+async fn exec_in(container: &str, cmd: &[&str]) -> Res<String> {
     let out = bounded(
         Command::new("docker")
             .arg("exec")
-            .arg(kind.container())
+            .arg(container)
             .args(cmd)
             .kill_on_drop(true)
             .output(),
@@ -1686,6 +1783,26 @@ mod tests {
         assert_eq!(incomplete(1_097_774, 1_097_777), None);
         assert_eq!(incomplete(1_097_779, 1_097_777), None);
         assert!(incomplete(1_086_799, 1_097_777).is_some());
+    }
+
+    /// Each mode runs its own daemons by default and refuses the others:
+    /// `ExaBGP` keeps no RIB to converge, Holo does not run outbound.
+    #[test]
+    fn each_mode_runs_only_its_daemons() {
+        assert_eq!(kinds(Mode::Inbound, None).unwrap(), Kind::INBOUND.to_vec());
+        assert_eq!(
+            kinds(Mode::Outbound, None).unwrap(),
+            Kind::OUTBOUND.to_vec()
+        );
+        let names = |v: &[&str]| v.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(
+            kinds(Mode::Outbound, Some(&names(&["exabgp", "bird"]))).unwrap(),
+            vec![Kind::Exabgp, Kind::Bird]
+        );
+        let e = kinds(Mode::Inbound, Some(&names(&["bird", "exabgp"]))).unwrap_err();
+        assert_eq!(e, "exabgp does not run in Inbound mode");
+        let e = kinds(Mode::Outbound, Some(&names(&["holo"]))).unwrap_err();
+        assert_eq!(e, "holo does not run in Outbound mode");
     }
 
     #[test]

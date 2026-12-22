@@ -11,6 +11,10 @@ not been measured yet: the results below cover ironbgpd, BIRD, FRR and GoBGP
 only. Holo cannot take the replayed tables in (it enforces the first AS of
 every eBGP route; [caveats](#caveats)), so its runs are reported as failures.
 
+The other direction, sending an originated table to one receiver, is the
+[outbound mode](#outbound-sending-a-table---mode-outbound), added 2026-12-22
+and not yet measured.
+
 ## Findings
 
 From the 2026-12-11 runs, ironbgpd at `c6866d0`:
@@ -355,15 +359,109 @@ Holo publishes no image of 0.9.0 (its registry has 0.8.0 and `latest`), so
 holod is built from the tag. holo-cli's last release, 0.5.0 (2025-04),
 predates holod 0.9.0's API; it is pinned to the commit merged the same day as
 holod 0.9.0 (2026-02-21), the first with `show bgp`. ExaBGP is not in the
-inbound comparison: it keeps no RIB to converge.
+inbound comparison: it keeps no RIB to converge. It is in the outbound one
+([below](#outbound-sending-a-table---mode-outbound)).
+
+## Outbound: sending a table (`--mode outbound`)
+
+Added 2026-12-22, not yet measured. How long each daemon takes to send N
+routes it originates to one eBGP receiver, and what that costs: ironbgpd,
+BIRD, FRR, GoBGP, OpenBGPD, ExaBGP and RustyBGP. Holo is not included in
+this mode.
+
+**Routes.** `capacity`'s base set (`tools/ironbgp-stress/src/shared/
+workload.rs`, shared, not copied): of every 32 routes one is a /24 from
+128.0.0.0 up and the rest /32 host routes from 16.0.0.0 up, ORIGIN IGP, no
+communities, next hop the sender's own address on the session.
+
+**Loading methods differ, as each daemon is used.** The sender is started
+with its session to the receiver configured but not yet up, and given the N
+routes the way it is normally given originated routes:
+
+| Daemon | Loaded by |
+|---|---|
+| ironbgpd | gRPC `OriginateRoutes`, 10,000 routes a call (`--batch`) |
+| GoBGP, RustyBGP | GoBGP's gRPC `AddPathStream`, 10,000 paths a message, as `capacity` loads GoBGP |
+| ExaBGP | its process API: a helper process writes one `announce route <p> next-hop self` line per route to ExaBGP's input, as controllers drive it |
+| BIRD | static configuration: one `route <p> blackhole;` per route in a `protocol static` |
+| FRR | static configuration: one `network <p>` per route, `no bgp network import-check` |
+| OpenBGPD | static configuration: one `network <p>` per route |
+
+So "Load" is not one quantity: for the API-loaded daemons it runs from the
+first call until the daemon's own table holds all N; for the
+configuration-loaded ones, from the container's start (parsing included)
+until then. ExaBGP has no load time: the harness has no query of what it
+holds, so the receiver is started as soon as ExaBGP's process runs, and
+ExaBGP may still be taking routes in from its helper while it sends. The
+send times below start only once the load is complete, so they compare like
+with like, except that ExaBGP's may include part of its load.
+
+**Receiver.** BIRD 3.4.1 (the same image as inbound), at 127.0.0.2, AS
+65101, connecting to the sender at the host's primary address, port 1179,
+importing everything and exporting nothing. It starts only after the
+sender's table is full. Its log records, with microsecond times
+(`timeformat log "%s.%6f"`, `debug { states, events, packets }`), the
+session's establishment, the first UPDATE and End-of-RIB.
+
+**Timings**, all from the receiver:
+
+- Established → End-of-RIB, from the log: the headline figure. BIRD stamps
+  log lines with its event loop's time, so messages read in one loop pass
+  share a time: on small tables this figure is coarse.
+- First UPDATE → End-of-RIB, from the log.
+- Established → all routes: the first 100 ms poll of `birdc show protocols
+  all dut` that shows N imported routes, to the moment that poll returned;
+  an upper bound within one poll.
+- Peak RSS (VmHWM) of the sender's processes, summed, and their CPU time
+  during the load and during the send.
+
+**Verdicts.** A run fails, with its cause, if the receiver holds more than
+N routes, its session leaves Established, the sender's process exits, the
+receiver does not hold N within `--timeout-secs`, or the receiver holds all
+N but its log shows no End-of-RIB within 10 s. A sender whose End-of-RIB
+arrives before its last route (a poll launched after End-of-RIB still
+showed fewer than N) is flagged in the table, not failed.
+
+**Sender configuration.** One passive eBGP session to the receiver, eBGP
+multihop where the daemon needs it for a non-connected neighbour, export
+everything (the receiver sends nothing back), no kernel installation (ironbgpd
+`fib_install = false`, FRR `bgp no-rib`, OpenBGPD `fib-update no`; BIRD,
+GoBGP, RustyBGP and ExaBGP install nothing without further configuration).
+Non-default settings:
+
+- FRR `no bgp network import-check`: by default FRR announces a `network`
+  only if the prefix is in its RIB; the originated prefixes are not.
+- OpenBGPD `allow to any`: its filter default is deny.
+- ExaBGP `exabgp_api_ack=false`: the helper writes its lines without
+  reading ExaBGP's acknowledgement of each.
+- GoBGP: graceful restart enabled on the session (`[neighbors.graceful-restart.config]`).
+  GoBGP sends End-of-RIB only to a peer with graceful restart
+  (`getBestFromLocal`, `pkg/server/server.go`); without it every run fails
+  the End-of-RIB check, as the first smoke run did. RustyBGP sends
+  End-of-RIB without it and keeps GoBGP's file otherwise unchanged.
+- GoBGP and RustyBGP keep the default global import policy: GoBGP applies
+  its global import policy to paths added over the API, so a reject would
+  discard every originated route.
+- FRR runs as configured for the inbound runs (`frr defaults traditional`).
+  It waits its `coalesce-time` (1000 ms by default, "the time ... BGP will
+  delay before deciding what peers can be put into an update-group
+  together") before sending, which shows on small tables; it is not tuned.
+- BIRD routes are `blackhole` static routes, the simplest that BIRD exports
+  without a real next hop.
+
+ExaBGP 5.0.15 is the latest stable release on 2026-12-22: the release
+zipapp <https://github.com/Exa-Networks/exabgp/releases/tag/5.0.15>,
+SHA-256 pinned, on Debian bookworm's Python (`headtohead/Dockerfile.exabgp`).
+
+Results are written to `target/headtohead/outbound-results.md`.
 
 ## Caveats
 
 - One machine, one dump, loopback transport. Absolute numbers will differ
   elsewhere; the comparison is the point.
-- Inbound only, no kernel installation, no policy beyond accept-all. Daemons
-  that are slower to take routes in may be faster at other work (outbound
-  dumps, FIB programming, policy).
+- The results are inbound only, with no kernel installation and no policy
+  beyond accept-all. Daemons that are slower to take routes in may be faster
+  at other work (outbound dumps, FIB programming, policy).
 - ironbgpd's event loop runs on one core; BIRD 3 and GoBGP spread work
   across threads (GoBGP averaged about 11 of the 16 threads it was given at
   eight peers on 2026-12-11, and about 15 of 32 on 2026-12-02). On a machine
@@ -402,6 +500,9 @@ just headtohead ./latest-bview.gz --daemons frr --frr-input-queue-limit 1000000
 just headtohead ./latest-bview.gz --daemons openbgpd,rustybgp,holo
 # A quick check that every daemon runs, not a measurement:
 just headtohead ./latest-bview.gz --peers 1 --runs 1 --routes-per-peer 20000 --cooldown-secs 0
+just headtohead-outbound --routes 100000,1000000 --runs 3
+# A quick check that every sender runs, not a measurement:
+just headtohead-outbound --routes 20000 --runs 1 --cooldown-secs 0
 ```
 
 Results are printed and written to `target/headtohead/results.md`. A run that

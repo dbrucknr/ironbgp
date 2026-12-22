@@ -48,7 +48,7 @@ receivers' own tables. Linux and Docker only; it needs the images that
 
 | Command | What it does |
 |---|---|
-| `just headtohead-images` | Builds `h2h-bird:3.4.1`, `h2h-gobgp:4.12.0`, `h2h-openbgpd:9.3`, `h2h-rustybgp:0.2.0` and `h2h-holo:0.9.0` and pulls FRR. Once, before `capacity` or `headtohead` |
+| `just headtohead-images` | Builds `h2h-bird:3.4.1`, `h2h-gobgp:4.12.0`, `h2h-openbgpd:9.3`, `h2h-rustybgp:0.2.0`, `h2h-holo:0.9.0` and `h2h-exabgp:5.0.15` and pulls FRR. Once, before `capacity` or either `headtohead` |
 | `just capacity --scales 3000000 --receivers 1 --extended-messages` | 3M routes, one receiver offering RFC 8654 Extended Messages |
 | `just capacity --scales 1000000,3000000 --runs 2` | Both daemons, two scales, two runs each (default phases: advertise, reset, burst, replay) |
 | `just capacity --receivers 1 --extended-messages --daemons ironbgpd` | ironbgpd only |
@@ -86,6 +86,8 @@ The checks, and what they can't show:
 | `just headtohead ./latest-bview.gz --peers 1 --runs 1` | A quick single run |
 | `just headtohead ./latest-bview.gz --peers 1 --runs 1 --routes-per-peer 20000 --cooldown-secs 0` | A check that every daemon runs, with a small table; not a measurement |
 | `just headtohead ./latest-bview.gz --daemons frr --frr-input-queue-limit 1000000` | FRR alone with a larger input queue |
+| `just headtohead-outbound --routes 1000000` | The other direction: ironbgpd, BIRD, FRR, GoBGP, OpenBGPD, ExaBGP and RustyBGP each send N originated routes to one BIRD receiver; time to End-of-RIB and to the last route, memory, CPU |
+| `just headtohead-outbound --routes 20000 --runs 1 --cooldown-secs 0` | A check that every sender runs; not a measurement |
 
 Method and results: [tools/ironbgp-loadtest/HEADTOHEAD.md](https://github.com/dbrucknr/ironbgp/blob/main/tools/ironbgp-loadtest/HEADTOHEAD.md).
 

@@ -23,6 +23,7 @@ pub fn number_after(text: &str, key: &str) -> Option<u64> {
 pub fn table_size(kind: Kind, out: &str) -> Result<u64, String> {
     let n = match kind {
         Kind::Ironbgpd => unreachable!("ironbgpd is read over gRPC"),
+        Kind::Exabgp => return Err("ExaBGP has no table to read".into()),
         // "N of M routes for K networks in table master4"
         Kind::Bird => out
             .lines()
@@ -63,7 +64,7 @@ pub fn table_size(kind: Kind, out: &str) -> Result<u64, String> {
 pub fn table_size_command(kind: Kind) -> Vec<String> {
     let v = |s: &[&str]| s.iter().map(ToString::to_string).collect();
     match kind {
-        Kind::Ironbgpd => Vec::new(),
+        Kind::Ironbgpd | Kind::Exabgp => Vec::new(),
         Kind::Bird => v(&["birdc", "show", "route", "count"]),
         Kind::Frr => v(&["vtysh", "-c", "show bgp ipv4 unicast summary json"]),
         Kind::Gobgp | Kind::Rustybgp => v(&["gobgp", "global", "rib", "summary"]),
@@ -133,7 +134,7 @@ pub fn sentinel_script(kind: Kind, peers: usize) -> String {
                     "holo-cli --no-pager -c \"show state xpath {HOLO_BGP}/rib/afi-safis/afi-safi[name='iana-bgp-types:ipv4-unicast']/ipv4-unicast/loc-rib/routes/route[prefix='{p}'][origin='{}'][path-id='0'] format json\";",
                     loader_addr(i)
                 ),
-                Kind::Ironbgpd => unreachable!("ironbgpd is read over gRPC"),
+                Kind::Ironbgpd | Kind::Exabgp => unreachable!("no sentinel lookups for {kind:?}"),
             }
         })
         .collect();
