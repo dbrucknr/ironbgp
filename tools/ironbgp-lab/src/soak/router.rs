@@ -17,8 +17,31 @@ use crate::judge::router::{Kind, Router as Judge};
 use crate::router::Receiver;
 
 const COMMAND: Duration = Duration::from_secs(30);
-/// The table's dump: bgpd writes it before the command returns.
+/// The table's dump: how long bgpd may take to write it.
 const DUMP: Duration = Duration::from_secs(300);
+
+/// Waits, in the router's container, until no process there holds `$1` open,
+/// seen on two reads a second apart, for at most `$2` seconds.
+///
+/// The dump command returning says nothing about the file. bgpd opens it
+/// within the command, but writes it later from an event of its own, and
+/// closes it only once both families are in (`bgp_dump_set` and
+/// `bgp_dump_interval_func` in FRR's `bgpd/bgp_dump.c`). Read before then, it
+/// ends early on a whole record and looks like a table missing routes: at a
+/// million routes, most of them (2026-12-21). The event opens the file again
+/// before writing, so one read that finds it closed could fall in between.
+const UNTIL_CLOSED: &str = r#"f=$1; end=$(( $(date +%s) + $2 )); closed=0
+while [ "$closed" -lt 2 ]; do
+  if ls -l /proc/[0-9]*/fd 2>/dev/null | awk -v f="$f" '$NF == f { h = 1 } END { exit !h }'; then
+    closed=0
+  else
+    closed=$((closed + 1))
+  fi
+  if [ "$closed" -lt 2 ]; then
+    if [ "$(date +%s)" -ge "$end" ]; then echo "still being written after $2 s: $f" >&2; exit 1; fi
+    sleep 1
+  fi
+done"#;
 
 pub struct Router {
     pub container: String,
@@ -89,6 +112,13 @@ impl Router {
                 &format!("dump bgp routes-mrt {there}"),
             ],
             DUMP,
+        )
+        .await?;
+        let within = DUMP.as_secs().to_string();
+        docker_exec(
+            &self.container,
+            &["sh", "-c", UNTIL_CLOSED, "sh", &there, &within],
+            DUMP + COMMAND,
         )
         .await?;
         docker_exec(&self.container, &["chmod", "644", &there], COMMAND).await?;
@@ -175,5 +205,93 @@ impl Router {
         }
         .clear()
         .await
+    }
+}
+
+// `UNTIL_CLOSED` runs in the router's Linux container and reads `/proc`, so
+// these run it on a Linux host only.
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::process::{Child, Command};
+    use std::time::{Duration, Instant};
+
+    use super::UNTIL_CLOSED;
+
+    /// A process that holds `path` open for `secs`, as bgpd holds its dump.
+    fn holder(path: &std::path::Path, secs: u32) -> Child {
+        let child = Command::new("sh")
+            .args(["-c", "exec 3>>\"$1\"; sleep \"$2\"", "sh"])
+            .arg(path)
+            .arg(secs.to_string())
+            .spawn()
+            .unwrap();
+        // Until it has the file open.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !std::fs::read_dir(format!("/proc/{}/fd", child.id()))
+            .unwrap()
+            .any(|fd| std::fs::read_link(fd.unwrap().path()).is_ok_and(|l| l == path))
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the holder never opened the file"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        child
+    }
+
+    /// A file of its own for each test, in a directory removed first.
+    fn file(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("soak-router-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("table.mrt")
+    }
+
+    fn wait(path: &std::path::Path, within: u32) -> (bool, Duration) {
+        let start = Instant::now();
+        let ok = Command::new("sh")
+            .args(["-c", UNTIL_CLOSED, "sh"])
+            .arg(path)
+            .arg(within.to_string())
+            .status()
+            .unwrap()
+            .success();
+        (ok, start.elapsed())
+    }
+
+    /// The defect of 2026-12-21: the table was read while bgpd still wrote it.
+    #[test]
+    fn the_wait_ends_only_once_the_writer_has_closed_the_file() {
+        let path = file("closed");
+        let mut child = holder(&path, 4);
+        let (ok, took) = wait(&path, 60);
+        let _ = child.wait();
+        assert!(ok);
+        assert!(
+            took >= Duration::from_secs(3),
+            "returned while the file was open: {took:?}"
+        );
+    }
+
+    /// Its control: a file nobody holds is waited for only the two reads.
+    #[test]
+    fn a_file_nobody_holds_is_not_waited_for() {
+        let path = file("nobody");
+        std::fs::write(&path, b"").unwrap();
+        let (ok, took) = wait(&path, 60);
+        assert!(ok);
+        assert!(took < Duration::from_secs(3), "{took:?}");
+    }
+
+    #[test]
+    fn a_file_held_past_the_limit_is_an_error() {
+        let path = file("limit");
+        let mut child = holder(&path, 10);
+        let (ok, took) = wait(&path, 2);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(!ok);
+        assert!(took < Duration::from_secs(6), "{took:?}");
     }
 }
