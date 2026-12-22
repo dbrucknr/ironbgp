@@ -1294,8 +1294,12 @@ bird: 1766400004.000000 [0001] <TRACE> dut: Got KEEPALIVE
     #[tokio::test(start_paused = true)]
     async fn a_stalled_load_call_fails_at_the_deadline() {
         let deadline = Instant::now() + Duration::from_secs(900);
-        let e = within(deadline, std::future::pending::<Res<()>>())
+        // Bounded from outside too, so a `within` that does not time out
+        // fails this test instead of hanging it.
+        let stalled = within(deadline, std::future::pending::<Res<()>>());
+        let e = tokio::time::timeout(Duration::from_secs(1000), stalled)
             .await
+            .expect("a stalled load must end at its deadline")
             .unwrap_err();
         assert!(
             e.contains("did not finish loading the routes by the deadline"),

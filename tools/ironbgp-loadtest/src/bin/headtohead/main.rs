@@ -1142,8 +1142,17 @@ where
 /// [`wait_ready`] with a caller's deadline: outbound senders loaded by
 /// configuration answer only once they have read every route.
 async fn wait_ready_until(kind: Kind, deadline: tokio::time::Instant) -> Res<()> {
+    wait_ready_with(kind, deadline, || answers(kind)).await
+}
+
+/// [`wait_ready_until`] with the control-interface `probe` given.
+async fn wait_ready_with<F, Fut>(kind: Kind, deadline: tokio::time::Instant, probe: F) -> Res<()>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Res<()>>,
+{
     let waited = deadline.saturating_duration_since(tokio::time::Instant::now());
-    let Err(last) = wait_answer(deadline, || answers(kind)).await else {
+    let Err(last) = wait_answer(deadline, probe).await else {
         return Ok(());
     };
     let exited = if kind == Kind::Ironbgpd {
@@ -1904,6 +1913,18 @@ mod tests {
             wait_answer(t0 + Duration::from_secs(30), probe).await,
             Err("not yet".to_string())
         );
+    }
+
+    /// The readiness wait an outbound sender gets runs to the deadline it
+    /// is given: a sender that answers only after 40 s is ready within a
+    /// 60 s load deadline (the fixed 30 s wait it replaces would fail it).
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_starting_sender_is_ready_within_the_load_deadline() {
+        let t0 = tokio::time::Instant::now();
+        let probe = answers_after(t0, Duration::from_secs(40));
+        let r = wait_ready_with(Kind::Bird, t0 + Duration::from_secs(60), probe).await;
+        assert_eq!(r, Ok(()));
+        assert!(tokio::time::Instant::now() - t0 >= Duration::from_secs(40));
     }
 
     /// Each mode runs its own daemons by default and refuses the others:
