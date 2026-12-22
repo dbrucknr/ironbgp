@@ -54,8 +54,10 @@ const ALWAYS_SWEEP_BELOW: usize = 1024;
 /// (a reader's snapshot, an Adj-RIB-Out not yet updated) is not unused, and a
 /// later sweep frees it: the next one due by count, or a
 /// [`settle`](Self::settle), which a periodic caller makes once work stops
-/// ([`settle_due`](Self::settle_due)). So once routes stop changing and
-/// those tables let go, the interner holds only sets in use.
+/// ([`settle_due`](Self::settle_due)), and again, less and less often (at
+/// most every [`SETTLE_RETRY_MAX`] ticks), while it still holds entries. So
+/// once routes stop changing and those tables let go, however much later,
+/// the interner holds only sets in use within that many ticks.
 ///
 /// # Scope
 ///
@@ -63,6 +65,11 @@ const ALWAYS_SWEEP_BELOW: usize = 1024;
 /// each shared by every peer and both families. `S` is the table's hasher;
 /// tests give it one that sends every value to one bucket, to show that
 /// values with equal hashes are still told apart by `Eq`.
+/// The most quiet ticks between the settles of an interner that still
+/// holds entries ([`RareAttrsInterner::settle_due`]): at the daemon's
+/// heartbeat, about a minute.
+pub const SETTLE_RETRY_MAX: u64 = 64;
+
 #[derive(Debug, Default)]
 pub struct RareAttrsInterner<S = ahash::RandomState> {
     entries: HashSet<Arc<RareAttrs>, S>,
@@ -76,6 +83,12 @@ pub struct RareAttrsInterner<S = ahash::RandomState> {
     settled_at: u64,
     /// `ops_total` as the last [`settle_due`](Self::settle_due) saw it.
     seen_by_tick: AtomicU64,
+    /// Quiet ticks left before a settled interner settles again.
+    retry_in: AtomicU64,
+    /// Quiet ticks between those retries: 1 after work or a retry that
+    /// freed something, doubled by one that freed nothing, up to
+    /// [`SETTLE_RETRY_MAX`].
+    retry_every: u64,
 }
 
 impl RareAttrsInterner {
@@ -97,6 +110,8 @@ impl<S: BuildHasher + Default> RareAttrsInterner<S> {
             ops_total: 0,
             settled_at: 0,
             seen_by_tick: AtomicU64::new(0),
+            retry_in: AtomicU64::new(1),
+            retry_every: 1,
         }
     }
 
@@ -136,17 +151,43 @@ impl<S: BuildHasher + Default> RareAttrsInterner<S> {
     /// table that lets go of it a little later (an Adj-RIB-Out updated when
     /// its peer is sent the change, a table dropped off the lock), and the
     /// next sweep due by operation count may then be far off. A settle a
-    /// tick after the work stops frees those sets. Takes `&self`, so it can
-    /// be asked under a read lock.
+    /// tick after the work stops frees those sets. A table can hold on longer
+    /// (an Adj-RIB-Out whose peer is not reading), and its letting go is not
+    /// work the interner sees, so while it holds entries a settled interner
+    /// settles again on quiet ticks: after 1, then after twice as many each
+    /// time a retry frees nothing, up to [`SETTLE_RETRY_MAX`]. Takes `&self`,
+    /// so it can be asked under a read lock.
     pub fn settle_due(&self) -> bool {
         let now = self.ops_total;
         let before = self.seen_by_tick.swap(now, Ordering::Relaxed);
-        now != self.settled_at && before == now
+        if before != now {
+            return false;
+        }
+        if now != self.settled_at {
+            return true;
+        }
+        if self.entries.is_empty() {
+            return false;
+        }
+        let left = self.retry_in.load(Ordering::Relaxed);
+        if left <= 1 {
+            return true;
+        }
+        self.retry_in.store(left - 1, Ordering::Relaxed);
+        false
     }
 
     /// Sweeps, and records that the interner settled at this point.
     pub fn settle(&mut self) {
+        let held = self.entries.len();
         self.sweep();
+        let retry = self.settled_at == self.ops_total;
+        self.retry_every = if retry && self.entries.len() == held {
+            (self.retry_every * 2).min(SETTLE_RETRY_MAX)
+        } else {
+            1
+        };
+        self.retry_in.store(self.retry_every, Ordering::Relaxed);
         self.settled_at = self.ops_total;
     }
 
@@ -460,7 +501,10 @@ mod tests {
         assert!(interner.settle_due(), "a tick with no work");
         interner.settle();
         assert!(interner.is_empty());
-        assert!(!interner.settle_due(), "settled: nothing new");
+        assert!(
+            !interner.settle_due(),
+            "settled and empty: nothing to retry"
+        );
         assert!(!interner.settle_due());
         // Work again: due once more only after a quiet tick.
         drop(interner.intern(with_community(2)));
@@ -470,6 +514,44 @@ mod tests {
         assert!(interner.settle_due());
         interner.settle();
         assert!(interner.is_empty());
+    }
+
+    /// A set let go only after the settle, with no work in between (an
+    /// Adj-RIB-Out whose peer was slow), is freed by a retry: after 1 quiet
+    /// tick, then 2, 4 and so on while retries free nothing, never more than
+    /// [`SETTLE_RETRY_MAX`] apart, and back to 1 once one frees something.
+    #[test]
+    fn a_set_let_go_after_the_settle_is_freed_by_a_retry() {
+        let mut interner = RareAttrsInterner::new();
+        let kept = interner.intern(with_community(1));
+        let late = interner.intern(with_community(2));
+        assert!(!interner.settle_due());
+        assert!(interner.settle_due());
+        interner.settle();
+        assert_eq!(interner.len(), 2, "both still held");
+        // Retries that free nothing back off.
+        let mut gaps = Vec::new();
+        for _ in 0..8 {
+            let mut ticks = 1;
+            while !interner.settle_due() {
+                ticks += 1;
+                assert!(ticks <= SETTLE_RETRY_MAX, "a retry within the cap");
+            }
+            gaps.push(ticks);
+            interner.settle();
+        }
+        assert_eq!(gaps, [1, 2, 4, 8, 16, 32, 64, 64]);
+        // The late holder lets go; the next retry frees its set.
+        drop(late);
+        let mut ticks = 1;
+        while !interner.settle_due() {
+            ticks += 1;
+        }
+        assert!(ticks <= SETTLE_RETRY_MAX);
+        interner.settle();
+        assert_eq!(interner.len(), 1);
+        assert!(interner.settle_due(), "back to 1 tick");
+        drop(kept);
     }
 
     /// A fresh interner, or one that has done nothing, never settles.

@@ -40,7 +40,8 @@
 //     ironbgpd_rib_shared_attribute_sets{kind}                   — distinct rare-attribute sets (communities and the like)
 //                                                                      held once and shared by every route that carries one
 //                                                                      (kind: received|originated; ADR-025, ADR-103). Returns
-//                                                                      to its earlier level a heartbeat after withdrawals stop.
+//                                                                      to its earlier level within two heartbeats of the last
+//                                                                      table letting go of a set (64 at most).
 //                                                                      Refreshed each heartbeat
 //     ironbgpd_rib_peer_slots{afi, state}                        — Loc-RIB peer indices (ADR-104): state=in_use, peers
 //                                                                      holding a candidate now; state=allocated, the most
