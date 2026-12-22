@@ -55,6 +55,13 @@ pub(crate) enum Mutant {
     /// An `UnsentIndex` forgets that part of a route has been waiting longer
     /// than the rest (ADR-101).
     UnsentPartForgotten,
+    /// A peer slot is freed at any candidate's removal, not the last, so a
+    /// new peer can be given an index candidates still name (ADR-104).
+    PeerSlotFreedWhileHeld,
+    /// Selection compares candidates by a stand-in address made from their
+    /// peer index, so the final tie-breaker follows index order, not peer
+    /// address (ADR-104).
+    SelectionComparesIndices,
 }
 
 #[cfg(test)]

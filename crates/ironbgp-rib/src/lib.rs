@@ -10,12 +10,16 @@ pub mod growing;
 mod intern;
 pub mod invariants;
 pub mod loc_rib;
+#[cfg(any(test, feature = "model"))]
+#[doc(hidden)]
+pub mod model;
 mod mutants;
 pub mod next_hop;
 pub mod oracle;
 pub mod outbound;
 
 mod peer;
+mod peer_slots;
 mod resolution_watch;
 mod route;
 pub mod unsent;

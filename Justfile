@@ -715,7 +715,7 @@ fuzz-build:
 # Corpus dirs aren't committed (see .gitignore) — cargo-fuzz errors if the
 # target directory doesn't exist, so create it on a fresh clone / cache miss.
 fuzz-smoke: fuzz-build
-    mkdir -p tools/ironbgp-fuzz/corpus/session_framing tools/ironbgp-fuzz/corpus/session_message tools/ironbgp-fuzz/corpus/rtr_pdu tools/ironbgp-fuzz/corpus/bmp_stream tools/ironbgp-fuzz/corpus/client_convert tools/ironbgp-fuzz/corpus/update_rfc7606 tools/ironbgp-fuzz/corpus/open_negotiation tools/ironbgp-fuzz/corpus/prefix_text tools/ironbgp-fuzz/corpus/originated_store tools/ironbgp-fuzz/corpus/fib_journal tools/ironbgp-fuzz/corpus/rib_interner
+    mkdir -p tools/ironbgp-fuzz/corpus/session_framing tools/ironbgp-fuzz/corpus/session_message tools/ironbgp-fuzz/corpus/rtr_pdu tools/ironbgp-fuzz/corpus/bmp_stream tools/ironbgp-fuzz/corpus/client_convert tools/ironbgp-fuzz/corpus/update_rfc7606 tools/ironbgp-fuzz/corpus/open_negotiation tools/ironbgp-fuzz/corpus/prefix_text tools/ironbgp-fuzz/corpus/originated_store tools/ironbgp-fuzz/corpus/fib_journal tools/ironbgp-fuzz/corpus/rib_interner tools/ironbgp-fuzz/corpus/loc_rib_peer_index
     PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir tools/ironbgp-fuzz session_framing tools/ironbgp-fuzz/corpus/session_framing -- -max_total_time=60
     PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir tools/ironbgp-fuzz session_message tools/ironbgp-fuzz/corpus/session_message -- -max_total_time=60
     PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir tools/ironbgp-fuzz rtr_pdu tools/ironbgp-fuzz/corpus/rtr_pdu -- -max_total_time=60
@@ -727,6 +727,7 @@ fuzz-smoke: fuzz-build
     PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir tools/ironbgp-fuzz originated_store tools/ironbgp-fuzz/corpus/originated_store -- -max_total_time=60
     PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir tools/ironbgp-fuzz fib_journal tools/ironbgp-fuzz/corpus/fib_journal -- -max_total_time=60
     PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir tools/ironbgp-fuzz rib_interner tools/ironbgp-fuzz/corpus/rib_interner -- -max_total_time=60
+    PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir tools/ironbgp-fuzz loc_rib_peer_index tools/ironbgp-fuzz/corpus/loc_rib_peer_index -- -max_total_time=60
 
 # Extended fuzzing of the framing decode path — runs until Ctrl-C, grows corpus
 fuzz-framing corpus="tools/ironbgp-fuzz/corpus/session_framing":

@@ -536,6 +536,22 @@ impl DaemonState {
         }
     }
 
+    /// Checks each Loc-RIB's peer slots against a recount of the candidates
+    /// naming them, and its win counts against its winners (ADR-104): every
+    /// heartbeat, in a build with the `invariants` feature. O(table). Logs a
+    /// violation at ERROR, then panics.
+    pub(crate) fn check_loc_ribs(&self) {
+        for (afi, audit) in [
+            ("ipv4", self.rib.loc_rib.consistency()),
+            ("ipv6", self.rib.loc_rib_v6.consistency()),
+        ] {
+            if let Err(what) = &audit {
+                tracing::error!(afi, %what, "invariant violated: the Loc-RIB's peer slots or win counts");
+            }
+            ironbgp_rib::invariants::check(audit.is_ok(), || format!("{afi} Loc-RIB: {audit:?}"));
+        }
+    }
+
     /// Propagates best-path decisions for `nlris` to every currently established
     /// peer and flushes the resulting BGP UPDATE messages.
     ///

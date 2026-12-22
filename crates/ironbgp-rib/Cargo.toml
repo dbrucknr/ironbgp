@@ -23,6 +23,9 @@ smallvec          = { workspace = true }
 # Consistency checks in a running daemon (src/invariants.rs): a violation
 # panics. For labs and soaks; never in a default or published build.
 invariants = []
+# The reference model of the Loc-RIB's storage and its operation driver
+# (src/model.rs), for the fuzz target. Not a stable API.
+model = []
 
 [dev-dependencies]
 criterion         = { workspace = true }

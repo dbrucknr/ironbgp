@@ -42,6 +42,12 @@
 //                                                                      (kind: received|originated; ADR-025, ADR-103). Returns
 //                                                                      to its earlier level a heartbeat after withdrawals stop.
 //                                                                      Refreshed each heartbeat
+//     ironbgpd_rib_peer_slots{afi, state}                        — Loc-RIB peer indices (ADR-104): state=in_use, peers
+//                                                                      holding a candidate now; state=allocated, the most
+//                                                                      that have at once. In use returns to its earlier
+//                                                                      level once a removed peer's routes are gone;
+//                                                                      allocated never passes the peers configured, plus
+//                                                                      one for local origin. Refreshed each heartbeat
 //     ironbgpd_rpki_answer_records                               — the most records one answer from the RTR cache has
 //                                                                      staged since the daemon started (ADR-077): completed
 //                                                                      answers, and an unfinished one when it crossed three
@@ -797,6 +803,18 @@ pub fn set_shared_attribute_sets(received: usize, originated: usize) {
         .set(originated as f64);
 }
 
+/// Publishes each Loc-RIB's peer slots (ADR-104): `(in use, allocated)`
+/// for IPv4 and IPv6. Called each heartbeat.
+#[allow(clippy::cast_precision_loss)]
+pub fn set_peer_slots(v4: (usize, usize), v6: (usize, usize)) {
+    for (afi, (in_use, allocated)) in [("ipv4", v4), ("ipv6", v6)] {
+        metrics::gauge!("ironbgpd_rib_peer_slots", "afi" => afi, "state" => "in_use")
+            .set(in_use as f64);
+        metrics::gauge!("ironbgpd_rib_peer_slots", "afi" => afi, "state" => "allocated")
+            .set(allocated as f64);
+    }
+}
+
 /// Publishes the limits on originated routes (ADR-093), a gauge for each
 /// family that has one, and the refusal counters at 0. Called once at
 /// startup.
@@ -1229,6 +1247,29 @@ mod tests {
                 )),
                 Some(&DebugValue::Gauge(value.into())),
                 "{kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn peer_slots_are_published_per_family_and_state() {
+        let snap = capture(|| set_peer_slots((3, 4), (1, 2)));
+        for (afi, state, value) in [
+            ("ipv4", "in_use", 3.0),
+            ("ipv4", "allocated", 4.0),
+            ("ipv6", "in_use", 1.0),
+            ("ipv6", "allocated", 2.0),
+        ] {
+            assert_eq!(
+                snap.get(&(
+                    "ironbgpd_rib_peer_slots".to_string(),
+                    vec![
+                        ("afi".to_string(), afi.to_string()),
+                        ("state".to_string(), state.to_string())
+                    ]
+                )),
+                Some(&DebugValue::Gauge(value.into())),
+                "{afi} {state}"
             );
         }
     }
