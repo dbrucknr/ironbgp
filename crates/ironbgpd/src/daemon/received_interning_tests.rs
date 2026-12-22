@@ -808,3 +808,83 @@ fn the_invariant_check_fails_for_sets_that_were_not_interned() {
     });
     world.state.check_received_attrs();
 }
+
+/// The count rule of ADR-025 through the daemon (ADR-103 decision 3): above
+/// 1,024 sets, an UPDATE naming at least as many routes as the interner kept
+/// at its last sweep sweeps at its end, without waiting for a heartbeat. So
+/// every route an UPDATE announces or withdraws, in either field, must be
+/// counted. One peer, so no Adj-RIB-Out holds the sets.
+#[test]
+fn an_update_naming_as_many_routes_as_the_interner_holds_sweeps_it() {
+    const N: u16 = 1_100;
+    let prefixes: Vec<Nlri<Ipv4Addr>> = (0..N)
+        .map(|i| {
+            {
+                let [hi, lo] = i.to_be_bytes();
+                Nlri::new(Ipv4Addr::new(198, 18, hi, lo), 32)
+            }
+            .unwrap()
+        })
+        .collect();
+    let fill = || {
+        let (mut state, receivers) =
+            crate::daemon::tests::make_state(LOCAL_AS, &[(ip(0), PEERS[0].1)]);
+        state.set_oracles(FixedOracle, FixedOracle);
+        establish(&mut state, 0);
+        for (i, nlri) in prefixes.iter().enumerate() {
+            let mut msg = announce_v4(
+                0,
+                &[],
+                0,
+                Rare {
+                    community: 0,
+                    large: false,
+                },
+            );
+            msg.announced = vec![*nlri];
+            msg.attributes
+                .push(PathAttribute::Communities(vec![Community::from(
+                    0xFC00_0000 | u32::try_from(i).unwrap(),
+                )]));
+            state.on_route_update(ip(0), msg);
+        }
+        state.received_attrs.sweep();
+        assert_eq!(state.received_attrs.len(), usize::from(N));
+        (state, receivers)
+    };
+
+    // Withdrawn in the WITHDRAWN ROUTES field.
+    let (mut state, _r) = fill();
+    state.on_route_update(
+        ip(0),
+        UpdateMessage {
+            withdrawn: prefixes.clone(),
+            attributes: vec![],
+            announced: vec![],
+        },
+    );
+    assert!(
+        state.received_attrs.is_empty(),
+        "{} left",
+        state.received_attrs.len()
+    );
+
+    // Replaced by one announcement without communities.
+    let (mut state, _r) = fill();
+    let mut msg = announce_v4(
+        0,
+        &[],
+        0,
+        Rare {
+            community: 0,
+            large: false,
+        },
+    );
+    msg.announced = prefixes.clone();
+    state.on_route_update(ip(0), msg);
+    assert!(
+        state.received_attrs.is_empty(),
+        "{} left",
+        state.received_attrs.len()
+    );
+}
