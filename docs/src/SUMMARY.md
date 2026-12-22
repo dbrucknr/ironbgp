@@ -101,6 +101,7 @@
   - [Synthetic stress test and allocator](performance/stress.md)
   - [Capacity data](gen/capacity.md)
   - [Recorded results](gen/results/index.md)
+    - [2026-12-22: re-measurement and comparison with other daemons](gen/results/2026-12-22-remeasure.md)
     - [2026-12-15: quiet-window measurements](gen/results/2026-12-15-quiet-window.md)
     - [2026-12-11: re-measurement on current main](gen/results/2026-12-11-remeasure.md)
     - [2026-12-04: IPv4 and IPv6, 1M and 3M](gen/results/2026-12-04-capacity-ipv4-ipv6.md)
