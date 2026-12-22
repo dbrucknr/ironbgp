@@ -208,7 +208,9 @@ impl Router {
     }
 }
 
-#[cfg(test)]
+// `UNTIL_CLOSED` runs in the router's Linux container and reads `/proc`, so
+// these run it on a Linux host only.
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use std::process::{Child, Command};
     use std::time::{Duration, Instant};
