@@ -27,24 +27,20 @@ impl ObservedRib {
     ///
     /// A body whose lengths do not add up.
     pub fn apply(&mut self, body: &[u8]) -> Result<(), String> {
-        let withdrawn_len = usize::from(read_u16(body, 0)?);
-        let withdrawn = body
-            .get(2..2 + withdrawn_len)
-            .ok_or("withdrawn routes overrun the UPDATE")?;
-        let attr_at = 2 + withdrawn_len;
-        let attr_len = usize::from(read_u16(body, attr_at)?);
-        let attrs = body
-            .get(attr_at + 2..attr_at + 2 + attr_len)
-            .ok_or("path attributes overrun the UPDATE")?;
-        let nlri = &body[attr_at + 2 + attr_len..];
-
-        for p in prefixes(withdrawn)? {
+        let u = Update::parse(body)?;
+        for p in u.withdrawn {
             self.routes.remove(&p);
         }
-        for p in prefixes(nlri)? {
-            self.routes.insert(p, attrs.to_vec());
+        for p in u.nlri {
+            self.routes.insert(p, u.attrs.to_vec());
         }
         Ok(())
+    }
+
+    /// Whether the prefixes held are exactly `expected`.
+    #[must_use]
+    pub fn holds_exactly(&self, expected: &BTreeSet<(Ipv4Addr, u8)>) -> bool {
+        self.routes.len() == expected.len() && self.routes.keys().eq(expected.iter())
     }
 
     #[must_use]
@@ -124,6 +120,205 @@ impl ExportCheck {
     pub fn is_ok(&self) -> bool {
         self.missing.is_empty() && self.unexpected.is_empty()
     }
+}
+
+/// The three variable fields of one UPDATE body (RFC 4271 §4.3), decoded.
+struct Update<'a> {
+    withdrawn: Vec<(Ipv4Addr, u8)>,
+    attrs: &'a [u8],
+    nlri: Vec<(Ipv4Addr, u8)>,
+}
+
+impl<'a> Update<'a> {
+    fn parse(body: &'a [u8]) -> Result<Self, String> {
+        let withdrawn_len = usize::from(read_u16(body, 0)?);
+        let withdrawn = body
+            .get(2..2 + withdrawn_len)
+            .ok_or("withdrawn routes overrun the UPDATE")?;
+        let attr_at = 2 + withdrawn_len;
+        let attr_len = usize::from(read_u16(body, attr_at)?);
+        let attrs = body
+            .get(attr_at + 2..attr_at + 2 + attr_len)
+            .ok_or("path attributes overrun the UPDATE")?;
+        let nlri = &body[attr_at + 2 + attr_len..];
+        Ok(Self {
+            withdrawn: prefixes(withdrawn)?,
+            attrs,
+            nlri: prefixes(nlri)?,
+        })
+    }
+}
+
+/// One thing a peer was sent about one prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sent {
+    /// Announced with the attributes whose [`fnv1a`] hash this is.
+    Announce(u64),
+    Withdraw,
+}
+
+/// Everything a peer was sent, normalised for comparison between two runs of
+/// one workload: for each prefix, the ordered list of what it was sent
+/// (announced with these exact path-attribute bytes, or withdrawn), each
+/// tagged with the step of the workload during which it arrived; the steps at
+/// which an End-of-RIB arrived; and the attribute sets, by hash.
+///
+/// What this leaves out, because it may differ between two correct runs:
+/// how prefixes are packed into UPDATE messages (which share one, how many
+/// messages there are), the order of prefixes within a message, and the
+/// order between different prefixes. Everything about one prefix is kept,
+/// including an announcement repeated with the same attributes, which a
+/// correct daemon does not send (RFC 4271 §9.2), and a withdrawal of a prefix
+/// the peer does not hold. Attribute bytes are compared exactly, so their
+/// order within an UPDATE counts: the daemon encodes them in one fixed
+/// order, and RFC 4271 §5 says they SHOULD be in ascending type order.
+///
+/// The step tags are only meaningful if each step ends when the peer has
+/// received everything the daemon owes it for that step; the caller decides
+/// that ([`holds_exactly`](Self::holds_exactly) is the usual check).
+#[derive(Debug, Default)]
+pub struct UpdateStream {
+    steps: Vec<String>,
+    sent: BTreeMap<(Ipv4Addr, u8), Vec<(u16, Sent)>>,
+    attrs: BTreeMap<u64, Vec<u8>>,
+    end_of_rib: Vec<u16>,
+    updates: u64,
+    held: ObservedRib,
+}
+
+impl UpdateStream {
+    /// Starts a new step: UPDATEs applied from now on are tagged `name`.
+    ///
+    /// # Panics
+    ///
+    /// More than 65,535 steps.
+    pub fn begin_step(&mut self, name: &str) {
+        assert!(self.steps.len() < usize::from(u16::MAX), "too many steps");
+        self.steps.push(name.to_string());
+    }
+
+    /// Applies one UPDATE body (everything after the 19-byte header),
+    /// tagged with the current step: withdrawals first, then announcements,
+    /// as the fields come.
+    ///
+    /// # Errors
+    ///
+    /// A body whose lengths do not add up, or no step begun.
+    pub fn apply(&mut self, body: &[u8]) -> Result<(), String> {
+        let step = u16::try_from(self.steps.len().checked_sub(1).ok_or("no step begun")?)
+            .map_err(|_| "too many steps")?;
+        let u = Update::parse(body)?;
+        self.updates += 1;
+        if u.withdrawn.is_empty() && u.nlri.is_empty() && u.attrs.is_empty() {
+            // RFC 4724 §2: the IPv4 unicast End-of-RIB marker.
+            self.end_of_rib.push(step);
+            return Ok(());
+        }
+        for p in &u.withdrawn {
+            self.sent
+                .entry(*p)
+                .or_default()
+                .push((step, Sent::Withdraw));
+        }
+        if !u.nlri.is_empty() {
+            let h = fnv1a(u.attrs);
+            match self.attrs.get(&h) {
+                Some(seen) if seen.as_slice() != u.attrs => {
+                    return Err(format!("attribute hash collision on {h:016x}"));
+                }
+                Some(_) => {}
+                None => {
+                    self.attrs.insert(h, u.attrs.to_vec());
+                }
+            }
+            for p in &u.nlri {
+                self.sent
+                    .entry(*p)
+                    .or_default()
+                    .push((step, Sent::Announce(h)));
+            }
+        }
+        self.held.apply(body)
+    }
+
+    /// What the peer holds now, rebuilt from everything applied.
+    #[must_use]
+    pub fn held(&self) -> &ObservedRib {
+        &self.held
+    }
+
+    /// Whether the peer holds exactly the prefixes `expected`.
+    #[must_use]
+    pub fn holds_exactly(&self, expected: &BTreeSet<(Ipv4Addr, u8)>) -> bool {
+        self.held.holds_exactly(expected)
+    }
+
+    /// End-of-RIB markers received so far.
+    #[must_use]
+    pub fn end_of_rib_count(&self) -> usize {
+        self.end_of_rib.len()
+    }
+
+    /// UPDATE messages applied so far (packing-dependent: not compared).
+    #[must_use]
+    pub fn updates(&self) -> u64 {
+        self.updates
+    }
+
+    /// The normalised stream, one line each, in a fixed order: an
+    /// `end-of-rib <step>` line per marker, then per prefix in address order
+    /// `<prefix> <step>:A:<hash> <step>:W …`, in the order they arrived.
+    #[must_use]
+    pub fn lines(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .end_of_rib
+            .iter()
+            .map(|s| format!("end-of-rib {}", self.steps[usize::from(*s)]))
+            .collect();
+        for ((addr, len), sent) in &self.sent {
+            let mut line = format!("{addr}/{len}");
+            for (step, what) in sent {
+                let step = &self.steps[usize::from(*step)];
+                match what {
+                    Sent::Announce(h) => {
+                        let _ = write!(line, " {step}:A:{h:016x}");
+                    }
+                    Sent::Withdraw => {
+                        let _ = write!(line, " {step}:W");
+                    }
+                }
+            }
+            out.push(line);
+        }
+        out
+    }
+
+    /// Every attribute set announced, one line each in hash order:
+    /// `attrs <hash> <hex bytes>`.
+    #[must_use]
+    pub fn attribute_lines(&self) -> Vec<String> {
+        self.attrs
+            .iter()
+            .map(|(h, bytes)| {
+                let mut line = format!("attrs {h:016x} ");
+                for b in bytes {
+                    let _ = write!(line, "{b:02x}");
+                }
+                line
+            })
+            .collect()
+    }
+}
+
+/// 64-bit FNV-1a: a fixed function, so two processes name the same
+/// attributes alike (`std`'s hasher is seeded per process).
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
 }
 
 fn read_u16(b: &[u8], at: usize) -> Result<u16, String> {
@@ -209,6 +404,116 @@ mod tests {
             rib.apply(&update(&[], ATTRS_A, &[24, 10])).is_err(),
             "truncated NLRI"
         );
+    }
+
+    fn stream(steps: &[(&str, Vec<Vec<u8>>)]) -> UpdateStream {
+        let mut s = UpdateStream::default();
+        for (name, bodies) in steps {
+            s.begin_step(name);
+            for b in bodies {
+                s.apply(b).unwrap();
+            }
+        }
+        s
+    }
+
+    /// Packing and the order of prefixes, within a message and between
+    /// messages, are normalised away.
+    #[test]
+    fn packing_and_prefix_order_do_not_count() {
+        let packed = stream(&[(
+            "1",
+            vec![
+                update(&[], ATTRS_A, &[8, 10, 24, 192, 0, 2]),
+                update(&[], &[], &[]),
+            ],
+        )]);
+        let split = stream(&[(
+            "1",
+            vec![
+                update(&[], ATTRS_A, &[24, 192, 0, 2]),
+                update(&[], ATTRS_A, &[8, 10]),
+                update(&[], &[], &[]),
+            ],
+        )]);
+        assert_eq!(packed.lines(), split.lines());
+        assert_eq!(packed.attribute_lines(), split.attribute_lines());
+        assert_ne!(packed.updates(), split.updates(), "counted, not compared");
+        assert_eq!(packed.end_of_rib_count(), 1);
+        assert_eq!(packed.lines()[0], "end-of-rib 1");
+    }
+
+    /// Negative controls: each thing that is compared, changed alone, changes
+    /// the lines.
+    #[test]
+    fn what_one_prefix_was_sent_counts() {
+        let base = stream(&[
+            ("1", vec![update(&[], ATTRS_A, &[8, 10])]),
+            ("2", vec![update(&[8, 10], &[], &[])]),
+        ]);
+        // Other attributes.
+        let attrs = stream(&[
+            ("1", vec![update(&[], ATTRS_B, &[8, 10])]),
+            ("2", vec![update(&[8, 10], &[], &[])]),
+        ]);
+        assert_ne!(base.lines(), attrs.lines());
+        assert_ne!(base.attribute_lines(), attrs.attribute_lines());
+        // The same events in another step.
+        let late = stream(&[
+            ("1", vec![]),
+            (
+                "2",
+                vec![update(&[], ATTRS_A, &[8, 10]), update(&[8, 10], &[], &[])],
+            ),
+        ]);
+        assert_ne!(base.lines(), late.lines());
+        // An announcement repeated.
+        let repeated = stream(&[
+            (
+                "1",
+                vec![
+                    update(&[], ATTRS_A, &[8, 10]),
+                    update(&[], ATTRS_A, &[8, 10]),
+                ],
+            ),
+            ("2", vec![update(&[8, 10], &[], &[])]),
+        ]);
+        assert_ne!(base.lines(), repeated.lines());
+        // The order of one prefix's events (withdraw, then announce).
+        let reversed = stream(&[(
+            "1",
+            vec![update(&[8, 10], &[], &[]), update(&[], ATTRS_A, &[8, 10])],
+        )]);
+        let forward = stream(&[(
+            "1",
+            vec![update(&[], ATTRS_A, &[8, 10]), update(&[8, 10], &[], &[])],
+        )]);
+        assert_ne!(reversed.lines(), forward.lines());
+        assert_eq!(
+            base.lines()[0],
+            "10.0.0.0/8 1:A:".to_string() + &format!("{:016x}", fnv1a(ATTRS_A)) + " 2:W"
+        );
+    }
+
+    #[test]
+    fn the_held_view_follows_the_stream() {
+        let s = stream(&[(
+            "1",
+            vec![
+                update(&[], ATTRS_A, &[8, 10, 24, 192, 0, 2]),
+                update(&[24, 192, 0, 2], &[], &[]),
+            ],
+        )]);
+        let want: BTreeSet<_> = [(Ipv4Addr::new(10, 0, 0, 0), 8)].into();
+        assert!(s.holds_exactly(&want));
+        assert!(!s.holds_exactly(&BTreeSet::new()));
+        assert_eq!(s.held().len(), 1);
+    }
+
+    #[test]
+    fn an_update_before_any_step_is_an_error() {
+        let mut s = UpdateStream::default();
+        assert!(s.apply(&update(&[], ATTRS_A, &[8, 10])).is_err());
     }
 
     const NO_EXPORT: u32 = 0xFFFF_FF01;

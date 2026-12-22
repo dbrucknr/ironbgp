@@ -152,25 +152,53 @@ and a candidate build and requires identical state after every phase:
    prefixes; 5. loader 2 re-announces with another collector peer's routes.
 
 Compared after each phase: every Loc-RIB best route with its attributes, and
-every peer's received / accepted / advertised counters. With `--observer`, a
-peer with an accepting export policy also records every UPDATE it is sent, and
-its byte-exact final view is compared (it must also hold exactly the
-Loc-RIB's prefixes). The observer was limited to a small `--limit` (a few
-hundred prefixes) because a flush larger than the outbound queue reset its
-session. Since #379 a full queue waits for room instead, but `equivalence`
-has not been re-run with a full-table observer; if the observer's session
-ends, the harness still says to lower `--limit`.
+every peer's received / accepted / advertised counters.
 
-Each phase ends when the daemon reports it done (a sentinel route sent after
-the phase's UPDATEs reaches the Loc-RIB; a session reported down), never on a
-timer. The workload is deterministic: run a build against itself
-(`--candidate-bin` equal to `--baseline-bin`) to confirm on your machine.
+### What a peer is sent (`--observer`, `--churn`, `just wire-diff`)
+
+With `--observer`, a further peer with an accepting export policy records
+every UPDATE it is sent, and the two builds must have sent it the same
+thing: per prefix, the ordered list of announcements (exact path-attribute
+bytes) and withdrawals, each tagged with the step it arrived in, the steps
+of its End-of-RIB markers, and its byte-exact final view (which must also
+hold exactly the Loc-RIB's exportable prefixes). How prefixes are packed into
+UPDATEs, their order within a message, and the order between prefixes are
+not compared: two correct runs may differ in them. The order of attributes
+within an UPDATE, an unchanged route sent again, and a needless withdrawal
+are compared. Each step ends at a barrier: the observer holds exactly the
+exportable Loc-RIB prefixes, including a sentinel route the daemon queued
+after everything the step changed (the reasoning is in the module
+documentation of `src/bin/equivalence.rs`). No timer is involved, and the
+observer has no MRAI (the daemon's default), so nothing waits for one.
+
+`--churn` (implies `--observer`) adds five phases: 6. the observer's export
+policy rejects everything, 7. then accepts again; 8. loader 0, which has
+advertised Graceful Restart since phase 3, drops, and the daemon keeps its
+routes as stale (RFC 4724 §4.2); 9. it returns with the Restart State bit and
+re-sends three quarters of its view; 10. its End-of-RIB removes the rest. The
+only export-policy change the management API offers is the default action,
+so phases 6 and 7 toggle it; no API or configuration reaches a policy term
+that rewrites communities.
+
+`just wire-diff` is `just equivalence … --churn`. `just wire-diff-control`
+is its negative control: it builds a throwaway worktree of `HEAD` with one
+line added to the daemon's outbound encoding, so that 198.18.0.1/32 (a
+sentinel route) is announced with one extra community, 64512:1, and passes
+only if the comparison reports `DIFFERENT`. The route is withdrawn when
+loader 0 drops in phase 2 and never sent again, so only `observer-stream`
+and `observer-attrs` catch it; the Loc-RIB and the final view are
+identical.
 
 ```bash
 # This tree against main, full table (about 2 minutes):
 just equivalence ./latest-bview.gz
-# Against the previous commit, also comparing what a peer is sent:
-just equivalence ./latest-bview.gz HEAD~1 --limit 300 --observer
+# Everything a peer is sent, through the churn phases, against main:
+just wire-diff ./latest-bview.gz main --limit 200000
+# The negative control, which must report DIFFERENT:
+just wire-diff-control ./latest-bview.gz HEAD --limit 2000
+# A build against itself: the workload and its barriers are deterministic.
+./target/release/equivalence --mrt ./latest-bview.gz --churn \
+    --baseline-bin target/release/ironbgpd --candidate-bin target/release/ironbgpd
 ```
 
 A deliberately broken build (ORIGIN preference reversed) is reported as
