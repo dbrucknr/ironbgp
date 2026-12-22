@@ -323,14 +323,27 @@ fn complete(out: &mut Out, p: &Params, end: &End, phases: &[Phase], requests: &[
 
     let mut open = BTreeSet::new();
     let (mut n, mut bad) = (0, Vec::new());
+    // Requests refused with `ABORTED` and sent again: a cost the summary
+    // shows, not a failure. One never accepted has an error.
+    let (mut resent, mut refusals, mut most) = (0, 0, 0);
     for r in requests {
         match r {
             Request::Ask(a) => {
                 n += 1;
                 open.insert(a.seq);
             }
-            Request::Answer { seq, error, .. } => {
+            Request::Answer {
+                seq,
+                error,
+                refused,
+                ..
+            } => {
                 open.remove(seq);
+                if *refused > 0 {
+                    resent += 1;
+                    refusals += refused;
+                    most = most.max(*refused);
+                }
                 if let Some(e) = error {
                     bad.push(format!("request {seq}: {e}"));
                 }
@@ -343,7 +356,14 @@ fn complete(out: &mut Out, p: &Params, end: &End, phases: &[Phase], requests: &[
     if !open.is_empty() {
         bad.push(format!("{} request(s) without an answer", open.len()));
     }
-    out.check(COMPLETE, "requests", format!("{n} requests"), &bad);
+    let summary = if resent == 0 {
+        format!("{n} requests")
+    } else {
+        format!(
+            "{n} requests; {resent} refused and sent again ({refusals} refusals, at most {most} for one)"
+        )
+    };
+    out.check(COMPLETE, "requests", summary, &bad);
     let done = performed::check(p, phases, requests);
     out.check(COMPLETE, "workload", done.summary, &done.problems);
 }

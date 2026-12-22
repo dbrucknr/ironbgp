@@ -7,3 +7,9 @@ every later batch waited another second for as long as the stall lasted. With
 at most four batches in progress, the API then answered about four a second
 and refused the rest. The queue now remembers the stall, and no line waits for
 the reader again until it takes something (#709, ADR-094).
+
+The lab soak's controller now sends a request again when it is refused with
+`ABORTED`, as the API asks clients to, after waits of 50 ms doubling up to
+1.6 s (3.15 s in all). Before, a refusal counted as a change that never
+arrived. The report gives how many requests were refused and sent again; one
+still refused after the last wait fails the run.
