@@ -1010,6 +1010,10 @@ pub(crate) enum PrefixDecision {
 /// immediately without touching `loc_rib`/`adj_rib_out`/`export_policy` at
 /// all — nothing is written until the gate genuinely opens, so there is
 /// nothing to reconcile once it does (see `daemon/deferral.rs`).
+///
+/// Outside tests, every caller takes [`propagate_prefix_replacing`], whose
+/// replaced route the MRAI gate needs to hold an announcement back (#180).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn propagate_prefix(
     nlri: Nlri<Ipv4Addr>,
@@ -1839,6 +1843,7 @@ impl OutboundDecision for PrefixDecisionV6 {
 /// `NEXT_HOP`, which RFC 4271 §6.3 requires to be "a valid IP host address").
 ///
 /// `deferred` — see [`propagate_prefix`]'s doc comment; same semantics.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn propagate_prefix_v6(
     nlri: Nlri<Ipv6Addr>,

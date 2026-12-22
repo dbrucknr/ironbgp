@@ -369,6 +369,12 @@ pub(crate) enum Mutant {
     /// subscription too, instead of leaving it to the pending prefixes.
     WatchWalkSendsPending,
 
+    // daemon/mrai.rs (#180)
+    /// `MraiTracker::decide` passes every decision through at once, as before
+    /// #180: only the route-change paths in `route.rs` are gated, so a lost
+    /// session's replacement, the Graceful Restart paths and a walk's visits
+    /// are neither held nor recorded.
+    MraiOnChangesOnly,
     // daemon/stale_window.rs
     /// A change that leaves the table with no route for a prefix the peer may
     /// hold stale owes nothing, as before #703: End-of-RIB removes it.

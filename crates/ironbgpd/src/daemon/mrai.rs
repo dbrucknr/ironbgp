@@ -195,6 +195,34 @@ impl<A: IpAddress> MraiTracker<A> {
         }
     }
 
+    /// `propagate` for `nlri` toward `peer`: under the [`gate`](Self::gate)
+    /// if `peer` has an interval, else at once, keeping no stamp. Every path
+    /// that changes a peer's Adj-RIB-Out outside the pump decides through
+    /// here or the gate (#180): a change, a lost session's replacements, the
+    /// Graceful Restart paths and a walk's visits, so each records what it
+    /// announced and is held like any other.
+    pub(crate) fn decide<D: OutboundDecision<Addr = A>>(
+        &mut self,
+        peer: IpAddr,
+        interval: Duration,
+        nlri: Nlri<A>,
+        now: MraiInstant,
+        adj_rib_out: &mut AdjRibOut<A>,
+        propagate: impl FnOnce(&mut AdjRibOut<A>) -> (D, Option<Route<A>>),
+    ) -> D {
+        #[cfg(test)]
+        let interval = if super::mutants::active(super::mutants::Mutant::MraiOnChangesOnly) {
+            Duration::ZERO
+        } else {
+            interval
+        };
+        if interval.is_zero() {
+            propagate(adj_rib_out).0
+        } else {
+            self.gate(peer, interval, nlri, now, adj_rib_out, propagate)
+        }
+    }
+
     /// Holds `nlri` back for `peer` until `window_end`.
     fn hold(
         &mut self,

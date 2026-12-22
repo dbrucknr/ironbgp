@@ -980,8 +980,12 @@ fn a_valid_route_is_not_held_after_a_reevaluation_withdrew_the_invalid_one() {
     assert_eq!(held_after_a_reevaluation_withdrew(), Vec::<&str>::new());
 }
 
+/// With the stamp alone deciding (`MraiTrustsStamp`), the valid route is not
+/// held either. Until #180 the re-evaluation walk withdrew without the gate
+/// and left the stamp, which then held it, in both families; since #180 the
+/// walk decides through the gate, whose withdrawal clears the stamp.
 #[test]
-fn control_a_trusted_stamp_holds_the_valid_route() {
+fn a_reevaluation_withdrawal_clears_the_stamp() {
     let _mutant = crate::daemon::mutants::activate(crate::daemon::mutants::Mutant::MraiTrustsStamp);
-    assert_eq!(held_after_a_reevaluation_withdrew().len(), 2);
+    assert_eq!(held_after_a_reevaluation_withdrew(), Vec::<&str>::new());
 }

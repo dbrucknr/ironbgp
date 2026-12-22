@@ -6522,6 +6522,27 @@ waited for its end at a peer that held nothing. The gate now asks the Adj-RIB-Ou
 path keeps, rather than have each path clear the stamp. A change held behind a route that then
 proves too large to send is released at once.
 
+*Amendment 2026-12-22 (#180, the owner's decision of 2026-12-21):* replacements wait for the
+interval like any other change. Until then only `propagate_to_all_peers`/`_v6` passed the gate.
+A lost session's replacements and the Graceful Restart paths (`repropagate_peer_prefixes_v4`/`_v6`,
+`prune_stale_nlri`/`_v6`), and every walk's visit (the initial table dump, a ROUTE-REFRESH, an
+export re-evaluation), were neither held nor recorded. So the first change after a dump went at
+once, and a walk sent a change the gate was holding. RFC 4271 §9.2.1.1 ("Two UPDATE messages
+sent by a BGP speaker to a peer that advertise feasible routes [...] MUST be separated by at
+least MinRouteAdvertisementIntervalTimer") has no exception for them, and none of the RFCs that
+update 4271 amends it. Every path now decides through `MraiTracker::decide`, which is the gate
+when the peer has an interval and nothing otherwise. A visit's announcement is recorded, and its
+change to a route the peer holds is held like any change. A ROUTE-REFRESH re-sends the route the
+peer holds (RFC 2918 §4), and the held change follows when the interval ends. Withdrawals on
+every path still bypass the gate (decision 4), including those owed to a peer that holds our
+routes stale (ADR-103). With no interval, the default, nothing changes. The costs, toward a
+peer with an interval only: a convergence replacement waits up to the interval after the route it
+replaces was announced; and the table dump keeps a stamp for every prefix it announces, where
+only changed prefixes had one before. That is one map entry per prefix per such peer, freed when
+the session ends (`MraiTracker::remove_peer`). Tests: `daemon::mrai_all_paths_tests`, both families, with control
+`MraiOnChangesOnly`; and `a_stale_withdrawal_is_not_held_by_mrai`, with control
+`MraiHoldsWithdrawals`.
+
 ### Context
 
 A changed route toward an eBGP peer could wait up to about 45 s (issue #512): the

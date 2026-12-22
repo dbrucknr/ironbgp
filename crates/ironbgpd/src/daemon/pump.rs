@@ -92,7 +92,7 @@ use ironbgp_types::{Nlri, PeerType};
 use tokio::sync::{Notify, mpsc, mpsc::error::TrySendError};
 
 use super::DaemonState;
-use super::mrai::{MraiInstant, MraiTracker};
+use super::mrai::MraiInstant;
 use super::outbound_queue::{
     EndOfRib, FamilyQueue, HoldBudget, HoldUnit, PeerQueue, WALK_RUN, Work, hold_work,
 };
@@ -785,6 +785,7 @@ impl DaemonState {
             .copied()
             .unwrap_or(MAX_LEN);
         let four_byte = self.four_byte_peers.contains(&peer_ip);
+        let interval = self.mrai_interval(peer_ip);
         let Some(queue) = self.outbound.get_mut(&peer_ip) else {
             return Ok(Pumped::default());
         };
@@ -797,9 +798,11 @@ impl DaemonState {
             ) else {
                 return Ok(Pumped::default());
             };
+            let mut evaluate = evaluator_v6(&self.rib, policy, peer_ip, peer_type, interval);
             let mut table = Table {
                 loc_rib: &self.rib.loc_rib_v6,
-                evaluate: &mut evaluator_v6(&self.rib, policy, peer_ip, peer_type),
+                evaluate: &mut evaluate,
+                mrai: &mut self.mrai_v6,
             };
             let family = Family::<PrefixDecisionV6, _> {
                 afi: "ipv6",
@@ -814,7 +817,6 @@ impl DaemonState {
                 &mut queue.v6,
                 adj,
                 &mut table,
-                &mut self.mrai_v6,
                 sender,
                 room,
                 budget,
@@ -830,9 +832,11 @@ impl DaemonState {
             ) else {
                 return Ok(Pumped::default());
             };
+            let mut evaluate = evaluator_v4(&self.rib, policy, peer_ip, peer_type, interval);
             let mut table = Table {
                 loc_rib: &self.rib.loc_rib,
-                evaluate: &mut evaluator_v4(&self.rib, policy, peer_ip, peer_type),
+                evaluate: &mut evaluate,
+                mrai: &mut self.mrai,
             };
             let family = Family::<PrefixDecision, _> {
                 afi: "ipv4",
@@ -847,7 +851,6 @@ impl DaemonState {
                 &mut queue.v4,
                 adj,
                 &mut table,
-                &mut self.mrai,
                 sender,
                 room,
                 budget,
@@ -878,7 +881,6 @@ fn pump_family<D, G, Gr, P>(
     queue: &mut FamilyQueue<D::Addr>,
     adj: &mut AdjRibOut<D::Addr>,
     table: &mut Table<'_, D::Addr>,
-    mrai: &mut MraiTracker<D::Addr>,
     sender: &mpsc::Sender<UpdateMessage>,
     room: &mut usize,
     budget: &mut HoldBudget,
@@ -1138,7 +1140,7 @@ where
                 #[cfg(not(test))]
                 let keep = false;
                 if !keep {
-                    mrai.end_hold(peer_ip, &nlri, MraiInstant::now());
+                    table.mrai.end_hold(peer_ip, &nlri, MraiInstant::now());
                 }
                 pumped.withheld = true;
             }

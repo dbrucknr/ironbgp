@@ -2037,9 +2037,20 @@ fn a_prefix_withdrawn_before_the_walk_reaches_it_is_withdrawn_before_end_of_rib(
 /// pending in `walked`, the queue full) when the controller withdraws it. The
 /// peer holds it stale: it is to be sent the withdrawal, before End-of-RIB.
 fn withdrawn_while_the_walk_has_it_pending() -> Vec<String> {
+    withdrawn_while_the_walk_has_it_pending_with(None)
+}
+
+/// [`withdrawn_while_the_walk_has_it_pending`], toward a peer with an
+/// `advertisement_interval` of `interval` seconds, if any.
+fn withdrawn_while_the_walk_has_it_pending_with(interval: Option<u16>) -> Vec<String> {
     let mut failed = vec![];
     for fam in [Fam::V4, Fam::V6] {
         let mut world = World::graceful(2);
+        if let Some(secs) = interval {
+            world
+                .state
+                .set_advertisement_interval(IpAddr::V4(PEER), secs);
+        }
         let table = table_before(fam, 40);
         world.originate_batch(fam, &table);
         world.drain();
@@ -2081,6 +2092,19 @@ fn withdrawn_while_the_walk_has_it_pending() -> Vec<String> {
 #[test]
 fn a_prefix_the_walk_has_pending_is_withdrawn_before_end_of_rib() {
     passes(withdrawn_while_the_walk_has_it_pending);
+}
+
+/// The same toward a peer with a 30 s `advertisement_interval`. The walk's
+/// visit announced the prefix, which starts its interval (#180), but the
+/// withdrawal is not held (ADR-091's recorded deviation: RFC 1771 exempted
+/// withdrawals), so it still goes before End-of-RIB.
+fn withdrawn_while_the_walk_has_it_pending_under_mrai() -> Vec<String> {
+    withdrawn_while_the_walk_has_it_pending_with(Some(30))
+}
+
+#[test]
+fn a_stale_withdrawal_is_not_held_by_mrai() {
+    passes(withdrawn_while_the_walk_has_it_pending_under_mrai);
 }
 
 /// How many UPDATEs of the backlog may go before the block's withdrawal. The
@@ -2543,6 +2567,13 @@ fn a_lost_session_drops_the_withdrawals_it_owed() {
 type Scenario = fn() -> Vec<String>;
 
 const CONTROLS: &[(Mutant, Scenario, &str)] = &[
+    // #180 with #703: a gate that held withdrawals holds this one, and the
+    // walk then announces the route held back from withdrawal.
+    (
+        Mutant::MraiHoldsWithdrawals,
+        withdrawn_while_the_walk_has_it_pending_under_mrai,
+        "final state",
+    ),
     (
         Mutant::StaleWithdrawalSuppressed,
         withdrawn_before_the_walk_reaches_it,

@@ -179,6 +179,11 @@
 //    was complete and selection had run, since the new process starts from
 //    nothing. A change within one event is not seen, so the tick before
 //    selection was complete counts too.
+// 10. toward a peer with an `advertisement_interval`, no announcement of a
+//     prefix whose previous announcement in this session was decided after
+//     the last MRAI expiry, unless its target went to none since (RFC 4271
+//     §9.2.1.1, ADR-091's recorded deviation for withdrawals), whatever path
+//     sends it: a change, a lost session, Graceful Restart, a walk (#180).
 //
 // Known open defects are tolerated narrowly, each behind a constant and
 // with a strict `#[ignore]` test: #323 (an originated IPv4 route leaves the
@@ -379,6 +384,15 @@ struct Setup {
     /// The selection step budget, in prefixes.
     step: usize,
     mix: Mix,
+    /// Each peer's `advertisement_interval`, in seconds (ADR-091: none by
+    /// default; 0 is none too). The model's clock never runs an interval out:
+    /// only `MraiExpired` ends one.
+    intervals: [Option<u16>; PEERS],
+}
+
+/// Whether peer `k`'s changes are rate-limited (RFC 4271 §9.2.1.1).
+fn limited(setup: &Setup, k: usize) -> bool {
+    setup.intervals[k].is_some_and(|s| s > 0)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -637,6 +651,9 @@ struct Model {
     owed_before: BTreeMap<(usize, Fam, usize), Vec<Attrs>>,
     /// Every target each peer has had for a prefix, with the tick since which.
     history: BTreeMap<(usize, Fam, usize), Vec<(u64, Attrs)>>,
+    /// When each (peer, family, prefix)'s target last went to none: a
+    /// withdrawal, which clears the MRAI stamp (ADR-091's recorded deviation).
+    none_at: BTreeMap<(usize, Fam, usize), u64>,
     /// The ticks at which a peer's table left a cell uncovered.
     uncovered_at: BTreeMap<(usize, Fam, usize), BTreeSet<u64>>,
     /// The last tick after which a family's selection was deferred or incomplete.
@@ -666,6 +683,7 @@ impl Model {
             targets: BTreeMap::new(),
             owed_before: BTreeMap::new(),
             history: BTreeMap::new(),
+            none_at: BTreeMap::new(),
             uncovered_at: BTreeMap::new(),
             unselected_at: [0; 2],
         }
@@ -865,6 +883,8 @@ impl Model {
                                 .or_default()
                                 .push((tick, a.clone()));
                             self.owed_before.entry((j, fam, p)).or_default().push(a);
+                        } else {
+                            self.none_at.insert((j, fam, p), tick);
                         }
                     }
                 }
@@ -1084,6 +1104,9 @@ struct MockPeer {
     /// announcement less than an MRAI interval later is held back (RFC 4271
     /// §9.2.1.1).
     announced_at: [BTreeMap<usize, u64>; 2],
+    /// For each prefix it holds, when the target it was last sent was set:
+    /// that announcement was decided no earlier (invariant 10).
+    decided_after: [BTreeMap<usize, u64>; 2],
     /// It does not read its session for now.
     stalled: bool,
     /// It has not read all that came while it did not.
@@ -1163,7 +1186,7 @@ fn peer_config(setup: &Setup, k: usize) -> config::PeerConfig {
         hold_time: None,
         shutdown_message: None,
         connect_retry_time: None,
-        advertisement_interval: None,
+        advertisement_interval: setup.intervals[k],
         max_prefixes_v4: None,
         max_prefixes_v6: None,
         max_prefixes_restart: None,
@@ -1400,6 +1423,7 @@ impl Driver {
         peer.behind = peer.stalled;
         peer.sent_at.clear();
         peer.announced_at = Default::default();
+        peer.decided_after = Default::default();
         for held in &mut peer.held {
             if unclean && graceful(k) {
                 for g in held.values_mut() {
@@ -1926,7 +1950,40 @@ impl Driver {
             {
                 v.drain(..=pos);
             }
+            // Invariant 10, RFC 4271 §9.2.1.1: "Two UPDATE messages sent by
+            // a BGP speaker to a peer that advertise feasible routes and/or
+            // withdrawal of unfeasible routes to some common set of
+            // destinations MUST be separated by at least
+            // MinRouteAdvertisementIntervalTimer", on every path that sends
+            // (#180). The interval runs from the decision (ADR-091's recorded
+            // limitation), so a second announcement is checked only when the
+            // first was certainly decided after the last expiry; and a
+            // withdrawal clears the stamp (ADR-091's recorded deviation), so
+            // not one after the target went to none.
+            if limited(&self.setup, j)
+                && let Some(after) = self.peers[j].decided_after[fam.i()].get(&p).copied()
+                && after > self.mrai_expired_at
+                && self
+                    .model
+                    .none_at
+                    .get(&(j, fam, p))
+                    .is_none_or(|&n| n < after)
+            {
+                return Err(format!(
+                    "event {at}: P{j} was sent {fam:?} {p} {attrs:?} inside its MRAI interval: \
+                     the last announcement was decided after tick {after}, and the interval has \
+                     not ended since (RFC 4271 §9.2.1.1)"
+                ));
+            }
             self.peers[j].announced_at[fam.i()].insert(p, self.model.tick);
+            match self.model.targets.get(&(j, fam, p)) {
+                Some((Some(want), changed)) if *want == attrs => {
+                    self.peers[j].decided_after[fam.i()].insert(p, *changed);
+                }
+                _ => {
+                    self.peers[j].decided_after[fam.i()].remove(&p);
+                }
+            }
             let Some(made) = self.model.made(j, fam, p, &attrs, sent_at) else {
                 return Err(format!(
                     "event {at}: P{j} was sent {fam:?} {p} {attrs:?}, which was never to be sent to it"
@@ -2313,15 +2370,24 @@ fn setup() -> impl Strategy<Value = Setup> {
         prop_oneof![Just(1usize), Just(3), Just(4096)],
         1..5usize,
         prop_oneof![Just(Mix::Both), Just(Mix::OnlyV4), Just(Mix::OnlyV6)],
+        prop::array::uniform5(prop_oneof![
+            2 => Just(None),
+            1 => Just(Some(0u16)),
+            1 => Just(Some(5)),
+            2 => Just(Some(30)),
+        ]),
     )
-        .prop_map(|(confed, rov, capacity, hold_prefixes, step, mix)| Setup {
-            confed,
-            rov,
-            capacity,
-            hold_prefixes,
-            step,
-            mix,
-        })
+        .prop_map(
+            |(confed, rov, capacity, hold_prefixes, step, mix, intervals)| Setup {
+                confed,
+                rov,
+                capacity,
+                hold_prefixes,
+                step,
+                mix,
+                intervals,
+            },
+        )
 }
 
 fn case() -> impl Strategy<Value = (Setup, Vec<Event>)> {
@@ -2376,6 +2442,7 @@ fn replacing() -> impl Strategy<Value = (Setup, Vec<Event>)> {
             hold_prefixes,
             step: 1,
             mix,
+            intervals: [None; PEERS],
         });
     (setup, proptest::collection::vec(event, 10..60)).prop_map(|(setup, events)| {
         let events = events.into_iter().map(|e| setup.mix.apply(e)).collect();
@@ -2500,6 +2567,71 @@ fn expect_found_in(
 // Each switches on one deliberate defect and shows the randomized model finds
 // it, by the check meant to: the deterministic runner makes the case count a
 // fixed cost, chosen as a few times what finding it took.
+
+/// #180, found by the extended model: P3 (iBGP, `advertisement_interval =
+/// 5`) is sent a route; a change to it inside the interval is held; a ROA's
+/// re-evaluation walk then sent it at once. Now the walk decides under the
+/// gate, and the change waits for the interval.
+#[test]
+fn a_walk_does_not_send_a_change_mrai_holds_back() {
+    let ann = |otc| Ann {
+        v: 0,
+        otc,
+        lp: false,
+        looped: false,
+    };
+    let setup = Setup {
+        rov: true,
+        hold_prefixes: 4096,
+        intervals: [None, None, None, Some(5), None],
+        ..PLAIN
+    };
+    let events = [
+        Event::Announce {
+            peer: 1,
+            fam: Fam::V6,
+            p: 4,
+            ann: ann(Otc::None),
+        },
+        Event::Announce {
+            peer: 1,
+            fam: Fam::V6,
+            p: 4,
+            ann: ann(Otc::Member),
+        },
+        Event::RoaAdded {
+            fam: Fam::V4,
+            p: 0,
+            asn: 0,
+        },
+    ];
+    expect_pass(setup, &events, Strict::default());
+    let _on = activate(Mutant::MraiOnChangesOnly);
+    let err = run_case(setup, &events).expect_err("the control");
+    assert!(err.contains("inside its MRAI interval"), "{err}");
+}
+
+#[test]
+fn negative_control_mrai_interval_ignored() {
+    // #576: a peer's `advertisement_interval` ignored, so nothing is held
+    // (RFC 4271 §9.2.1.1, invariant 10).
+    expect_found(
+        Mutant::MraiIntervalIgnored,
+        400,
+        &["inside its MRAI interval"],
+    );
+}
+
+#[test]
+fn negative_control_mrai_on_changes_only() {
+    // #180: only the route-change paths gated, as before; the others send a
+    // change inside the interval (invariant 10).
+    expect_found(
+        Mutant::MraiOnChangesOnly,
+        400,
+        &["inside its MRAI interval"],
+    );
+}
 
 #[test]
 fn negative_control_selection_not_deferred() {
@@ -2634,6 +2766,7 @@ const PLAIN: Setup = Setup {
     hold_prefixes: 1,
     step: 1,
     mix: Mix::Both,
+    intervals: [None; PEERS],
 };
 
 fn plain(v: usize) -> Ann {
@@ -2894,6 +3027,7 @@ fn refused_after_it_was_sent_ahead_of_the_walk() -> Result<Stats, String> {
         hold_prefixes: 1,
         step: 1,
         mix: Mix::OnlyV4,
+        intervals: [None; PEERS],
     };
     let fam = Fam::V4;
     let events = [
