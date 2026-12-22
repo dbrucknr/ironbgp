@@ -706,6 +706,37 @@ fn a_run_stopped_early_is_incomplete() {
     assert_eq!(failed(&j), [judge::COMPLETE]);
 }
 
+/// A request refused with `ABORTED` and then accepted is complete, and the
+/// report counts it; one never accepted has an error and is not (#709).
+#[test]
+fn a_request_sent_again_after_refusals_is_counted_and_complete() {
+    let j = edited("resent", rec::REQUESTS, |t| {
+        t.replacen("\"error\":null", "\"error\":null,\"refused\":3", 1)
+    });
+    assert!(j.passed, "{:#?}", j.failures);
+    let r = run("resent-text", &Change::default());
+    let text = std::fs::read_to_string(r.dir.join(rec::REQUESTS)).unwrap();
+    std::fs::write(
+        r.dir.join(rec::REQUESTS),
+        text.replacen("\"error\":null", "\"error\":null,\"refused\":3", 2),
+    )
+    .unwrap();
+    let plan = rec::read_one(r.dir.as_path(), rec::PLAN).unwrap();
+    let report = judge::render(&plan, &judged(&r.dir));
+    assert!(
+        report.contains("2 refused and sent again (6 refusals, at most 3 for one)"),
+        "{report}"
+    );
+    let j = edited("never-accepted", rec::REQUESTS, |t| {
+        t.replacen(
+            "\"error\":null",
+            "\"error\":\"refused 7 times: busy\",\"refused\":6",
+            1,
+        )
+    });
+    assert_eq!(failed(&j), [judge::COMPLETE]);
+}
+
 /// The planned workload must have been carried out, part by part. Each case
 /// leaves out or changes requests of cycle 2 (from t = 1040), or of all.
 #[test]
