@@ -11,7 +11,10 @@ mod common;
 
 use std::{
     process::{Child, Command, Stdio},
-    sync::{Arc, Condvar, Mutex},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -36,6 +39,9 @@ struct Reading {
     pause_after_read: Duration,
     ended: bool,
     text: Vec<u8>,
+    /// The longest time between one read's return and the next read: how long
+    /// this reader itself, not the daemon, kept the pipe from being read.
+    longest_gap: Duration,
 }
 
 impl LogReader {
@@ -45,6 +51,7 @@ impl LogReader {
         std::thread::spawn(move || {
             let (state, changed) = &*shared;
             let mut chunk = [0; 16 * 1024];
+            let mut returned: Option<Instant> = None;
             loop {
                 let s = changed
                     .wait_while(state.lock().unwrap(), |s| s.paused)
@@ -54,8 +61,13 @@ impl LogReader {
                 }
                 let delay = s.pause_after_read;
                 drop(s);
+                let reading = Instant::now();
                 let n = pipe.read(&mut chunk).unwrap();
+                let read = Instant::now();
                 let mut s = state.lock().unwrap();
+                if let Some(at) = returned {
+                    s.longest_gap = s.longest_gap.max(reading - at);
+                }
                 s.text.extend_from_slice(&chunk[..n]);
                 s.ended = n == 0;
                 changed.notify_all();
@@ -63,10 +75,15 @@ impl LogReader {
                     return;
                 }
                 drop(s);
+                returned = Some(read);
                 std::thread::sleep(delay);
             }
         });
         reader
+    }
+
+    fn longest_gap(&self) -> Duration {
+        self.0.0.lock().unwrap().longest_gap
     }
 
     fn set_paused(&self, paused: bool) {
@@ -336,37 +353,98 @@ async fn a_log_nobody_reads_stops_neither_keepalives_nor_changes() {
     assert!(kept > 2 * 1024 * 1024, "only {kept} bytes were kept");
 }
 
+/// Records how late a thread that sleeps 10 ms at a time wakes: how long the
+/// whole machine stopped running this process (a loaded CI runner, a paused
+/// VM), whatever the daemon does.
+struct Watchdog {
+    stop: Arc<AtomicBool>,
+    thread: std::thread::JoinHandle<Duration>,
+}
+
+impl Watchdog {
+    const TICK: Duration = Duration::from_millis(10);
+
+    fn start() -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            let mut latest = Duration::ZERO;
+            while !stopped.load(Ordering::Relaxed) {
+                let asleep = Instant::now();
+                std::thread::sleep(Self::TICK);
+                latest = latest.max(asleep.elapsed().saturating_sub(Self::TICK));
+            }
+            latest
+        });
+        Self { stop, thread }
+    }
+
+    /// The latest it woke.
+    fn finish(self) -> Duration {
+        self.stop.store(true, Ordering::Relaxed);
+        self.thread.join().unwrap()
+    }
+}
+
+/// A gap this long in reading, or in running at all, means the run did not
+/// have "a reader that reads": the daemon stops waiting for one that takes
+/// nothing for a second (`log_queue::STALLED`, ADR-094), and is right to.
+const STALL_EVIDENCE: Duration = Duration::from_millis(500);
+
 /// A reader that is slow, but reads, gets every line: those of a batch far
 /// larger than the queue (the call waits for it, ADR-094), and then, though
 /// the daemon is told to stop at once, the last line of a normal stop.
+///
+/// That a reader reads is observed, not assumed (TESTING.md lesson 13): a run
+/// in which this reader, or the machine, stopped for [`STALL_EVIDENCE`] proves
+/// nothing about lost lines and is run again, up to three times. Lines lost in
+/// a run without such a stop fail the test, and so does a torn line or a
+/// failed stop in any run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_slow_reader_gets_every_line_up_to_the_last_of_a_stop() {
     const ROUTES: u32 = 40_000;
-    let mut site = Site::new("");
-    site.log_filter = "info,ironbgpd::route=debug";
-    let mut daemon = Piped::start(&mut site).await;
-    daemon.log.slow_down(Duration::from_millis(2));
-    daemon.originate(0, ROUTES).await;
-    daemon.stop();
-    assert_eq!(daemon.exit_code(TIMEOUT).await, Some(0));
+    let mut stalls = Vec::new();
+    for _ in 0..3 {
+        let watchdog = Watchdog::start();
+        let mut site = Site::new("");
+        site.log_filter = "info,ironbgpd::route=debug";
+        let mut daemon = Piped::start(&mut site).await;
+        daemon.log.slow_down(Duration::from_millis(2));
+        daemon.originate(0, ROUTES).await;
+        daemon.stop();
+        assert_eq!(daemon.exit_code(TIMEOUT).await, Some(0));
 
-    let text = daemon.log.to_the_end();
-    assert_whole_lines(&text);
-    assert!(!text.contains(REPORT), "lines were dropped");
-    assert!(
-        text.len() > 4 * 1024 * 1024,
-        "the queue could have held it all: {} bytes",
-        text.len()
-    );
-    let originated: Vec<&str> = text
-        .lines()
-        .filter(|l| l.contains("route originated"))
-        .collect();
-    assert_eq!(originated.len(), ROUTES as usize);
-    for (line, sent) in originated.iter().zip(batch(0, ROUTES)) {
-        assert!(line.contains(&format!("prefix={} ", sent.prefix)), "{line}");
+        let text = daemon.log.to_the_end();
+        let (gap, late) = (daemon.log.longest_gap(), watchdog.finish());
+        assert_whole_lines(&text);
+        if text.contains(REPORT) {
+            assert!(
+                gap >= STALL_EVIDENCE || late >= STALL_EVIDENCE,
+                "lines were dropped, though the reader never stopped for {STALL_EVIDENCE:?} \
+                 (longest gap between reads {gap:?}, the machine at most {late:?} late)"
+            );
+            let stall = format!("reader gap {gap:?}, machine {late:?} late");
+            eprintln!("lines were lost to a stall ({stall}); running again");
+            stalls.push(stall);
+            continue;
+        }
+        assert!(
+            text.len() > 4 * 1024 * 1024,
+            "the queue could have held it all: {} bytes",
+            text.len()
+        );
+        let originated: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("route originated"))
+            .collect();
+        assert_eq!(originated.len(), ROUTES as usize);
+        for (line, sent) in originated.iter().zip(batch(0, ROUTES)) {
+            assert!(line.contains(&format!("prefix={} ", sent.prefix)), "{line}");
+        }
+        assert!(text.lines().last().unwrap().contains("ironbgpd stopped"));
+        return;
     }
-    assert!(text.lines().last().unwrap().contains("ironbgpd stopped"));
+    panic!("every run lost lines to a stalled reader or machine: {stalls:?}");
 }
 
 /// Nobody reads the log, and the daemon is told to stop: it stops. The wait
