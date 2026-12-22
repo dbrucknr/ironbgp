@@ -30,9 +30,9 @@ test = false
 
 [[bin]]
 name = "headtohead"
-path = "src/bin/headtohead.rs"
-# Its main starts real daemons (ironbgpd and BIRD, FRR, GoBGP containers);
-# its unit tests (the report, process lookup) start none.
+path = "src/bin/headtohead/main.rs"
+# Its main starts real daemons (ironbgpd and the other daemons' containers);
+# its unit tests (configs, parsers, the report, process lookup) start none.
 
 # The churn and soak harness (PR-6). Same reason for `test = false`.
 [[bin]]

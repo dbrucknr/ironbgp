@@ -48,7 +48,7 @@ receivers' own tables. Linux and Docker only; it needs the images that
 
 | Command | What it does |
 |---|---|
-| `just headtohead-images` | Builds `h2h-bird:3.4.1` and `h2h-gobgp:4.12.0` and pulls FRR. Once, before `capacity` or `headtohead` |
+| `just headtohead-images` | Builds `h2h-bird:3.4.1`, `h2h-gobgp:4.12.0`, `h2h-openbgpd:9.3`, `h2h-rustybgp:0.2.0` and `h2h-holo:0.9.0` and pulls FRR. Once, before `capacity` or `headtohead` |
 | `just capacity --scales 3000000 --receivers 1 --extended-messages` | 3M routes, one receiver offering RFC 8654 Extended Messages |
 | `just capacity --scales 1000000,3000000 --runs 2` | Both daemons, two scales, two runs each (default phases: advertise, reset, burst, replay) |
 | `just capacity --receivers 1 --extended-messages --daemons ironbgpd` | ironbgpd only |
@@ -78,12 +78,13 @@ harness. Linux only, no Docker. Results go to `target/limits/results.md`.
 The checks, and what they can't show:
 [tools/ironbgp-stress/README.md, limits](https://github.com/dbrucknr/ironbgp/blob/main/tools/ironbgp-stress/README.md#limits-the-ceiling-and-bursts).
 
-## Against BIRD, FRR and GoBGP (`headtohead`)
+## Against other open-source daemons (`headtohead`)
 
 | Command | What it does |
 |---|---|
-| `just headtohead ./latest-bview.gz` | Builds the images, then the same full-table workload against all four daemons (defaults: 1, 4 and 8 peers, 3 runs) |
+| `just headtohead ./latest-bview.gz` | Builds the images, then the same full-table workload against ironbgpd, BIRD, FRR, GoBGP, OpenBGPD, RustyBGP and Holo (defaults: 1, 4 and 8 peers, 3 runs) |
 | `just headtohead ./latest-bview.gz --peers 1 --runs 1` | A quick single run |
+| `just headtohead ./latest-bview.gz --peers 1 --runs 1 --routes-per-peer 20000 --cooldown-secs 0` | A check that every daemon runs, with a small table; not a measurement |
 | `just headtohead ./latest-bview.gz --daemons frr --frr-input-queue-limit 1000000` | FRR alone with a larger input queue |
 
 Method and results: [tools/ironbgp-loadtest/HEADTOHEAD.md](https://github.com/dbrucknr/ironbgp/blob/main/tools/ironbgp-loadtest/HEADTOHEAD.md).

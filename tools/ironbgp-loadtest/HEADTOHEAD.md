@@ -1,9 +1,15 @@
-# Head-to-head: ironbgpd, BIRD, FRR and GoBGP on a real table
+# Head-to-head: ironbgpd and other open-source BGP daemons on a real table
 
-Measured 2026-12-11 with `just headtohead` (`src/bin/headtohead.rs`), and
+Measured 2026-12-11 with `just headtohead` (`src/bin/headtohead/`), and
 first on 2026-12-02 ([earlier results](#earlier-results-2026-12-02)). One
 machine, inbound only: how fast each daemon takes in full tables from 1, 4 and
 8 eBGP peers, and what that costs in memory and CPU.
+
+The harness also runs OpenBGPD 9.3, RustyBGP 0.2.0 and Holo 0.9.0 (added
+2026-12-22; [versions](#method) and [configuration](#method) below). They have
+not been measured yet: the results below cover ironbgpd, BIRD, FRR and GoBGP
+only. Holo cannot take the replayed tables in (it enforces the first AS of
+every eBGP route; [caveats](#caveats)), so its runs are reported as failures.
 
 ## Findings
 
@@ -215,46 +221,104 @@ within that margin.
 
 **Completion.** Polled every 100 ms with one exact lookup per sentinel —
 `birdc show route <p>`, `vtysh -c 'show bgp ipv4 unicast <p>'`,
-`gobgp global rib <p>`, and ironbgpd's `GetBestRoute` over gRPC — so the
-poll itself does not walk the table. The first version of this harness used
+`gobgp global rib <p>` (GoBGP and RustyBGP), `bgpctl show rib <p>`, and
+ironbgpd's `GetBestRoute` over gRPC — so the poll itself does not walk the
+table. Holo has no such lookup: asked for one route by its key, holod
+searches its Loc-RIB in order (`lookup_list_entry` in
+`holo-northbound/src/state.rs`). For Holo the harness therefore reads only the
+table size (`total-prefixes`, a count holod keeps) until the peers have sent
+everything and the size has held between two polls, and only then looks up
+the sentinels in the Loc-RIB (keyed by prefix, origin and path ID); if a
+lookup misses, it waits for the size to hold again. Holo's completion time thus includes up to one extra poll
+interval, and the last lookups add their own cost to its CPU figure. The first version of this harness used
 table-walking queries (`where` filters, `longer-prefixes`), which slowed BIRD
 by about 0.8 s and added about 150 MiB to its peak at one peer; those numbers
 were discarded. Resolution is the poll interval plus a `docker exec`, roughly
 0.1–0.2 s.
+
+A run counts only if, once converged, the daemon's table ("Best routes")
+holds at least 99 % of the distinct prefixes sent, sentinels included. The
+daemons' RFC differences keep them under 0.01 % apart (below); a daemon far
+under has discarded the workload, and its sentinels' quick arrival says
+nothing about taking in a table. Such a run is listed as failed with the two
+counts.
 
 **Configuration**, matched as far as each daemon allows (the generated configs
 are in `target/headtohead/<daemon>-<peers>p-run<n>/` after a run, with each
 daemon's log):
 
 - Listen on the host's primary address, port 1179; peers connect to it from
-  their loopback addresses, so traffic stays on the host. Not 127.0.0.1: FRR's
+  their loopback addresses, so traffic stays on the host. Holo listens on
+  port 179 on all addresses: its port is not configurable (`BGP_PORT` in
+  `holo-bgp/src/network.rs`). Not 127.0.0.1: FRR's
   zebra does not track loopback addresses, and bgpd then refuses the session
   ("No path to specified Neighbor").
 - Passive sessions, eBGP multihop (BIRD `multihop`, FRR `ebgp-multihop 2`,
-  GoBGP `ebgp-multihop`), import everything, export nothing.
+  GoBGP and RustyBGP `ebgp-multihop`, OpenBGPD `multihop 2`, Holo
+  `transport ebgp-multihop`), import everything, export nothing (OpenBGPD
+  `export none`).
 - No kernel route installation: ironbgpd `fib_install = false`; BIRD has no
-  kernel export; FRR `bgp no-rib`; GoBGP does not install routes.
+  kernel export; FRR `bgp no-rib`; GoBGP does not install routes; OpenBGPD
+  `fib-update no`; RustyBGP installs only with a `zebra` section, which is
+  not configured. Holo has no such setting: it installs every best route
+  through netlink and turns IP forwarding on at startup
+  (`holo-routing/src/rib.rs`, `lib.rs`). Its container runs with Docker's
+  default capabilities, without `NET_ADMIN` (dropped explicitly) and with
+  `/proc/sys` read-only, so in the host's network namespace each attempt
+  fails and nothing on the host changes; holod still builds and sends one
+  netlink request per best route. Its log filter
+  (`RUST_LOG=holo=warn,holo_routing::netlink=off`) leaves out the one error
+  line each failed installation would write; everything else at warning and
+  above is kept, as for BIRD.
 - Next hops resolvable through the host's default route: BIRD learns the
   kernel table (`protocol kernel { learn; ... export none; }`), FRR uses
-  `ip nht resolve-via-default`, GoBGP does not check, ironbgpd reads the
-  kernel table.
-- FRR: `no neighbor ... enforce-first-as`. The replayed routes keep the
-  AS_PATH the collector recorded, so their first AS is not the simulated
-  peer's; FRR's default first-AS check (RFC 4271 §6.3, a MAY) rejected every
-  route. The others do not make the check by default.
+  `ip nht resolve-via-default`, OpenBGPD `nexthop qualify via default` (by
+  default only static and IGP routes qualify), GoBGP and RustyBGP do not
+  check, ironbgpd reads the kernel table. Holo resolves next hops only
+  through its own RIB, which does not learn the kernel's routes, so it is
+  given a static default route to a blackhole (`static-routes ipv4 route
+  0.0.0.0/0 next-hop special-next-hop blackhole`) in place of the host's.
+- FRR: `no neighbor ... enforce-first-as`, and OpenBGPD: `enforce
+  neighbor-as no`. The replayed routes keep the AS_PATH the collector
+  recorded, so their first AS is not the simulated peer's; the default
+  first-AS check of both (RFC 4271 §6.3, a MAY) rejects every route. GoBGP,
+  RustyBGP, BIRD and ironbgpd do not make the check by default. Holo 0.9.0
+  always makes it, with no setting to turn it off (`holo-bgp/src/packet/
+  attribute.rs`, "First AS check for eBGP peers"), and treats each such
+  route as withdrawn: it keeps only the sentinels, which carry the simulated
+  peer's AS, and its runs fail the table check above. Replaying the tables
+  with the peer's AS prepended would let Holo in but change the workload for
+  every daemon, so it is not done.
+- OpenBGPD: `allow from any`, since its filter default is deny. Its own
+  route-collector setup (`rde rib ... no evaluate`) turns route selection
+  off; it is not used, because every other daemon here selects best routes.
+- RustyBGP reads GoBGP's configuration format and runs from GoBGP's file
+  unchanged; GoBGP's CLI queries it over the same gRPC API.
+- Holo takes its configuration over its northbound interface, not from a
+  file at startup: once holod answers, `holo-cli --file` commits the
+  generated configuration (YANG `ietf-routing`, `ietf-bgp`), and a line it
+  rejects fails the run. holod's gRPC listens on 127.0.0.1 only and its
+  gNMI server is off (`holod.toml`).
 - FRR runs with `CAP_NET_ADMIN` and `CAP_SYS_ADMIN`, without which its daemons
   do not start. The host's routing tables, rules and forwarding settings were
   compared before and after every session and did not change.
 - Everything else at defaults, except FRR's input-queue limit in the rows
   that say so.
+- "Best routes" counts best routes for ironbgpd, BIRD, FRR, GoBGP and
+  RustyBGP. For OpenBGPD and Holo it counts destinations holding any route
+  (`bgpctl show rib memory`, Holo's `total-prefixes`): neither reports a
+  count of best routes without walking the table.
 
 **Environment.** Intel Core i9-13900K (32 threads), 125 GiB RAM, Pop!_OS 24.04,
 Linux 7.2.15, Docker 29.10.1, system76-power profile Performance (cpufreq
 governor `performance`, EPP `performance`; the harness prints both in its
 report). BIRD, FRR and GoBGP run in Docker with host networking; ironbgpd
 runs natively. Memory and CPU are read from `/proc/<pid>` of the BGP process in
-each case (`bird`, `bgpd`, `gobgpd`, `ironbgpd`), so the container adds
-nothing to them. The process is the one the run started — the spawned
+each case (`bird`, `bgpd`, `gobgpd`, `rustybgpd`, `holod`, `ironbgpd`), so the
+container adds nothing to them. OpenBGPD runs as several `bgpd` processes
+(parent, session engine, route decision engine, RTR); their peaks and CPU
+times are summed, which overstates its peak by whatever the processes'
+peaks do not coincide. The process is the one the run started — the spawned
 ironbgpd, or the named process descended from the run's container — never a
 same-named process elsewhere on the host. ironbgpd is this repository at
 `c6866d0` for the 2026-12-11 results and `a42b6ba` for the 2026-12-02 ones
@@ -277,6 +341,21 @@ suite's images are older Debian packages and were not used. The same versions
 ran on 2026-12-11; the BIRD and GoBGP images were rebuilt from the same
 Dockerfiles that day (image IDs `7b360ba902fa` and `34e6ed8c7f8b`), and FRR's
 image is the same (`e995beaa50fd`).
+
+Added 2026-12-22, each the latest stable release that day:
+
+| Daemon | Version | Source | Image |
+|---|---|---|---|
+| OpenBGPD (portable) | 9.3 | release tarball <https://cdn.openbsd.org/pub/OpenBSD/OpenBGPD/openbgpd-9.3.tar.gz>, SHA-256 checked | `headtohead/Dockerfile.openbgpd`, Debian bookworm, default options, with `libmnl` for kernel route reads |
+| RustyBGP | 0.2.0 | release binary <https://github.com/osrg/rustybgp/releases/tag/v0.2.0>, SHA-256 pinned (none is published) | `headtohead/Dockerfile.rustybgp`, with GoBGP 4.12.0's CLI |
+| Holo | 0.9.0 | tag `v0.9.0` (`947daeb`) of <https://github.com/holo-routing/holo>, built with Holo's own steps | `headtohead/Dockerfile.holo` |
+| holo-cli | commit `6cffb9c` | <https://github.com/holo-routing/holo-cli> | same image |
+
+Holo publishes no image of 0.9.0 (its registry has 0.8.0 and `latest`), so
+holod is built from the tag. holo-cli's last release, 0.5.0 (2025-04),
+predates holod 0.9.0's API; it is pinned to the commit merged the same day as
+holod 0.9.0 (2026-02-21), the first with `show bgp`. ExaBGP is not in the
+inbound comparison: it keeps no RIB to converge.
 
 ## Caveats
 
@@ -306,6 +385,13 @@ image is the same (`e995beaa50fd`).
   its read flow control, not its route processing; the tuned rows show the
   latter. Other FRR settings were not explored.
 - BIRD 2.x, still widely deployed, was not tested.
+- Holo 0.9.0 cannot take this workload in: it always enforces the first AS
+  of each eBGP route's AS_PATH, which the replayed tables do not meet (see
+  Configuration), so its runs fail. It is configured as closely as it
+  allows otherwise, with three differences the others do not have: it
+  attempts (and fails) a kernel installation for every best route, it
+  listens on port 179, and its completion check waits for its table size to
+  hold before looking up the sentinels (see Method).
 
 ## Reproduce
 
@@ -313,10 +399,13 @@ image is the same (`e995beaa50fd`).
 curl -O https://data.ris.ripe.net/rrc00/latest-bview.gz
 just headtohead ./latest-bview.gz --peers 1,4,8 --runs 3
 just headtohead ./latest-bview.gz --daemons frr --frr-input-queue-limit 1000000
+just headtohead ./latest-bview.gz --daemons openbgpd,rustybgp,holo
+# A quick check that every daemon runs, not a measurement:
+just headtohead ./latest-bview.gz --peers 1 --runs 1 --routes-per-peer 20000 --cooldown-secs 0
 ```
 
 Results are printed and written to `target/headtohead/results.md`. A run that
-fails (a daemon that does not start, a send error, no convergence within
-`--timeout-secs`, a container Docker does not remove within 30 s) is listed
-there with its error, the "Runs" column counts only the successful runs a
+fails (a daemon that does not start, a send error, a daemon process that
+exits during the run, no convergence within `--timeout-secs`, a container
+Docker does not remove within 30 s) is listed there with its error, the "Runs" column counts only the successful runs a
 median covers, and the command exits 1.
