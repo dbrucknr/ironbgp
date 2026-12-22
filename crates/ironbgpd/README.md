@@ -1466,9 +1466,13 @@ daemon. Other sessions are never interrupted.
 | `export_default` | — | Same semantics as `import_default` |
 | `originated_next_hop_v4`, `originated_next_hop_v6` | — | `ORIGINATED_NEXT_HOP_MODE_REWRITE` (also when unspecified) or `ORIGINATED_NEXT_HOP_MODE_PRESERVE`; see [what a peer is sent](#services). `GetPeer` returns them |
 | `advertisement_interval` | — | MinRouteAdvertisementInterval in seconds, 0–600 (more → `INVALID_ARGUMENT`); unset is the default (none), as for the config key. Listed in `GetFeatures` as `FEATURE_PEER_ADVERTISEMENT_INTERVAL` |
+| `max_prefixes_v4`, `max_prefixes_v6` | — | The most prefixes of that family the peer may send; one more closes the session with Cease / Maximum Number of Prefixes Reached (RFC 4486 §4), as for the config keys. Unset: no limit; `0` is accepted with a logged warning. Listed in `GetFeatures` as `FEATURE_PEER_MAX_PREFIXES` |
+| `max_prefixes_restart` | — | Seconds after such a Cease at which the session starts again; unset or `0` keeps it down until `StartPeer`. Over 65535 → `INVALID_ARGUMENT` |
 | `md5_password` | — | RFC 2385 TCP MD5 authentication key, 1–80 bytes (longer → `INVALID_ARGUMENT`). Empty or omitted means no MD5, because proto3 cannot tell an empty string from an unset one; `ironbgp-client` takes an `Md5Password`, which cannot be empty, and the CLI rejects `--md5-password ""` |
 
 `AddPeer` is idempotent — calling it for an already-configured peer is a no-op.
+It takes nothing from the config file: a peer the file names, removed and added again,
+has only the settings the request gives (its prefix limits included) until the next restart.
 `RemovePeer` returns `NOT_FOUND` if the address is not a configured peer.
 `AddPeer` returns `FAILED_PRECONDITION` if a `RemovePeer` for the same address is still
 in progress; poll `ListPeers` until the peer disappears before retrying.

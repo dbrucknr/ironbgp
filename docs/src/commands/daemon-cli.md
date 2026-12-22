@@ -50,7 +50,7 @@ From a checkout, prefix each command with `cargo run -q -p ironbgp --`.
 |---|---|
 | `ironbgp peer list` | Every configured peer and its session state |
 | `ironbgp peer get 192.0.2.1` | One peer in detail |
-| `ironbgp peer add 192.0.2.1 --remote-as 64500` | Adds a peer at runtime. Options: `--port`, `--import-default accept\|reject`, `--export-default accept\|reject` (RFC 8212 defaults: reject for eBGP, accept for iBGP), `--md5-password`, `--originated-next-hop-v4 rewrite\|preserve`, `--originated-next-hop-v6 rewrite\|preserve` |
+| `ironbgp peer add 192.0.2.1 --remote-as 64500` | Adds a peer at runtime. Options: `--port`, `--import-default accept\|reject`, `--export-default accept\|reject` (RFC 8212 defaults: reject for eBGP, accept for iBGP), `--md5-password`, `--originated-next-hop-v4 rewrite\|preserve`, `--originated-next-hop-v6 rewrite\|preserve`, `--advertisement-interval`, `--max-prefixes-v4`, `--max-prefixes-v6`, `--max-prefixes-restart` (as the config keys; nothing is taken from the config file's entry) |
 | `ironbgp peer remove 192.0.2.1` | Removes it; its routes are withdrawn first |
 | `ironbgp route list` | Best routes in the Loc-RIB; `--peer <ADDRESS>` for one peer's winners |
 | `ironbgp route best 198.51.100.0/24` | Best route for a prefix |

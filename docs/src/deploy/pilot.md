@@ -162,7 +162,7 @@ controller is remote. Review these even where you keep the value:
 | `selection_deferral_time` | `0` | It lengthens the gap after a restart |
 | `shutdown_deadline` | above the time the router takes to read a Cease at full table | Not measured yet; the unit's `TimeoutStopSec` goes above it |
 | `stale_route_time` | any | It covers routes learned **from** that peer, so it does nothing if the router sends none |
-| Peers | in the file, not `AddPeer` | `AddPeer` can't set the hold time, reconnect timers, prefix limits, stale timer or multihop, and it answers before the peer is saved ([#182]) |
+| Peers | in the file, not `AddPeer` | `AddPeer` can't set the hold time, reconnect timers, stale timer or multihop, and it answers before the peer is saved ([#182]) |
 
 The Send Hold Timer closes a session to a router that stops reading after 8 minutes, or twice the
 hold time if longer, and can't be set ([#205]). Decide whether that is acceptable.

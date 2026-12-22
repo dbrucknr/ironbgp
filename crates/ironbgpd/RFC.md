@@ -774,6 +774,7 @@ wire encoding live in `ironbgp-session`.
 | Clear idle-hold deadline when timer expires (event loop) | `src/daemon/event_loop/timers.rs` | ✅ | `event_loop_idle_hold_timer_clears_expired_deadline` |
 | `add_peer` populates `peer_max_prefixes_v4/v6` + `peer_max_prefixes_restart` | `src/daemon/peer.rs` | ✅ | `add_peer_populates_max_prefix_maps` |
 | `remove_peer` clears all max-prefix maps | `src/daemon/peer.rs` | ✅ | `remove_peer_clears_max_prefix_maps` |
+| `AddPeer` sets the same three limits, per family, and a peer added with one is sent the Cease one prefix past it; a restart wait over 16 bits is refused with nothing added. **Added 2026-12-22 (issue #170)** | `src/grpc.rs` | ✅ | `add_peer_passes_the_maximum_prefix_limits_to_the_daemon` (fails with the limits written as unset, the code before), `add_peer_refuses_a_maximum_prefix_restart_past_16_bits`, `daemon::addpeer_max_prefix_tests` |
 | No limit enforced when `max_prefixes_v4`/`v6` is not configured | `src/daemon/route.rs` | ✅ | `no_limit_when_unconfigured` |
 | LocRib reverts correctly when over-limit peer displaces an existing best path | `src/daemon/peer.rs` | ✅ | `displaced_best_path_reverts_after_termination` |
 | §4: "An implementation SHOULD impose an upper bound on the number of consecutive automatic retries. Once this bound is reached, the implementation would stop re-trying any BGP connections until some administrative intervention". After `automatic_retry_limit` (default 10; `0` for none) consecutive `max_prefixes_restart` restarts, the next time over the limit latches the peer. A session that ends for any other reason starts the count again. **Added 2026-12-03 (issue #225)** | `src/daemon/prefix_restarts.rs`, `src/daemon/route.rs`, `src/daemon/event_loop/session_control.rs` | ✅ | `rfc4486_4_prefix_limit_restarts_stop_at_the_bound` (fails with the bound removed), `a_session_lost_for_another_reason_starts_the_count_again`, `zero_restarts_without_bound`, `prefix_restarts::tests` |
@@ -781,8 +782,8 @@ wire encoding live in `ironbgp-session`.
 
 **Clearing a latched peer**: `StartPeer`, which keeps the peer's settings; or restart the daemon,
 which reads the peer's limits from the config again; or `RemovePeer` then `AddPeer`. A peer
-re-added that way has only the settings `AddPeer` carries, which do not include a prefix limit,
-until the daemon restarts. `AddPeer` on its own and `SoftReset` do not clear it. The latch is held
+re-added that way has only the settings the `AddPeer` request gives, its prefix limits included,
+until the daemon restarts: nothing is taken from the config file's entry. `AddPeer` on its own and `SoftReset` do not clear it. The latch is held
 in memory only.
 
 ---
