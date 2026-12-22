@@ -36,6 +36,10 @@ Runs so far:
   on a quiet host: a single change during a 2.9M-route load with the
   originated-route store on, the one-receiver 3M capacity rows for IPv4 and
   IPv6, and a 900 s churn soak used as a drift check.
+- [2026-12-22-remeasure.md](2026-12-22-remeasure.md): `main` at `5c71cc0`
+  (after #713 and #714), repeating the 2026-12-11 scenarios on a quiet host;
+  with the inbound head-to-head, a same-session comparison with `c6866d0`,
+  and a comparison with other open-source daemons.
 
 ## Adding a run
 
