@@ -2,15 +2,18 @@
 
 `headtohead --mode outbound` (`just headtohead-outbound`) times how long
 ironbgpd, BIRD, FRR, GoBGP, OpenBGPD, ExaBGP and RustyBGP each take to send N
-originated routes to one BIRD receiver: session established to End-of-RIB and
-first UPDATE to End-of-RIB from the receiver's log, established to the last
-route from polls of the receiver, plus load time, peak RSS and CPU. Routes are
+originated routes to one BIRD receiver: session established and first UPDATE
+to the last route at the receiver, End-of-RIB
+where the sender sends it, plus load time, peak RSS and CPU. Routes are
 `capacity`'s base set. ironbgpd, GoBGP and RustyBGP are loaded through their
 gRPC APIs, ExaBGP through its process API, and BIRD, FRR and OpenBGPD through
 generated static configuration; `HEADTOHEAD.md` states the difference. ExaBGP
 5.0.15 joins `just headtohead-images`.
 
-A run fails, with its cause, if the receiver never logs End-of-RIB, holds more
-routes than were sent, loses its session, or does not get every route in time,
-or if the sender exits. GoBGP gets graceful restart on its session, since it
-sends End-of-RIB only with it. No figures yet.
+A send ends when the receiver holds every prefix sent, measured at the
+receiver; End-of-RIB is recorded where a sender sends it, and does not decide
+the run (GoBGP, at its defaults, sends none). A run fails, with its cause, if
+the receiver's table is not exactly the prefixes sent (one missing fails it),
+it holds more routes than were sent, its session drops, it does not get every
+route in time, or the sender exits. Holo is left out of outbound for now. No
+figures yet.

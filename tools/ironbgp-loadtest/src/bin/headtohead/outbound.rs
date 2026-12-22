@@ -7,8 +7,10 @@
 //! read), the receiver starts and connects. The receiver's log, written with
 //! microsecond times (`debug { states, events, packets }`), gives the
 //! session's establishment, the first UPDATE and End-of-RIB; polls of its
-//! protocol give the moment it holds all N. The verdicts rest on the
-//! receiver, never on the sender's own account.
+//! protocol give the moment it holds all N, which ends the send; its table,
+//! read once after that, must be exactly the N prefixes sent. End-of-RIB is
+//! recorded where the sender sends it, not required. The verdicts rest on
+//! the receiver, never on the sender's own account.
 //!
 //! The routes are `capacity`'s base set (`tools/ironbgp-stress/src/shared/
 //! workload.rs`): one /24 in 32 from 128.0.0.0 up, the rest /32 host routes
@@ -80,22 +82,13 @@ pub fn sender_files(kind: Kind, addr: Ipv4Addr, routes: &[String]) -> Vec<File> 
         Kind::Gobgp | Kind::Rustybgp => vec![file(
             "gobgpd.conf",
             Some("/etc/gobgp/gobgpd.conf"),
-            // GoBGP sends End-of-RIB only to a peer with graceful restart
-            // enabled (`getBestFromLocal` in `pkg/server/server.go`), so it
-            // is enabled for GoBGP; RustyBGP sends it without, and keeps
-            // its defaults.
             format!(
                 "[global.config]\n  as = {DAEMON_AS}\n  router-id = \"10.255.255.2\"\n  port = {PORT}\n\
                  \x20 local-address-list = [\"{addr}\"]\n\
                  [global.apply-policy.config]\n  default-export-policy = \"accept-route\"\n\n\
                  [[neighbors]]\n  [neighbors.config]\n    neighbor-address = \"{rx}\"\n    peer-as = {rx_as}\n\
                  \x20 [neighbors.transport.config]\n    passive-mode = true\n    local-address = \"{addr}\"\n\
-                 \x20 [neighbors.ebgp-multihop.config]\n    enabled = true\n    multihop-ttl = 2\n{}",
-                if kind == Kind::Gobgp {
-                    "  [neighbors.graceful-restart.config]\n    enabled = true\n"
-                } else {
-                    ""
-                }
+                 \x20 [neighbors.ebgp-multihop.config]\n    enabled = true\n    multihop-ttl = 2\n"
             ),
         )],
         Kind::Openbgpd => {
@@ -337,25 +330,27 @@ pub fn step(n: u64, polls: &[Poll]) -> Step {
     Step::Waiting
 }
 
-/// The measured times of one send, in seconds.
+/// The measured times of one send, in seconds. A send ends when the
+/// receiver holds every prefix; End-of-RIB is recorded where the sender
+/// sends it, and does not decide the run.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SendTimes {
-    /// Session established to End-of-RIB (receiver's log).
-    pub to_eor: f64,
-    /// First UPDATE to End-of-RIB (receiver's log).
-    pub first_to_eor: f64,
-    /// Session established (log) to the first poll that showed all N
-    /// returning: an upper bound, within one poll.
+    /// Session established (receiver's log) to the return of the first
+    /// poll that showed all N: an upper bound, within one poll. The
+    /// headline figure.
     pub to_full: f64,
+    /// First UPDATE (receiver's log) to the same poll.
+    pub first_to_full: f64,
+    /// Session established to End-of-RIB (receiver's log), if it came.
+    pub to_eor: Option<f64>,
     /// End-of-RIB came before the last route: a poll launched after it
     /// still showed fewer than N.
     pub eor_early: bool,
 }
 
 /// The times of a send that ended with poll `full` showing all N, or why
-/// it cannot count: no session, no UPDATE, or no End-of-RIB in the log (a
-/// sender that never sends End-of-RIB fails, rather than being timed to its
-/// last route).
+/// it cannot count: the session ended, or the log shows no session or no
+/// UPDATE.
 pub fn times(n: u64, polls: &[Poll], full: usize, log: &ReceiverLog) -> Result<SendTimes, String> {
     if let Some(why) = &log.closed {
         return Err(format!("the receiver's session ended: {why}"));
@@ -366,16 +361,52 @@ pub fn times(n: u64, polls: &[Poll], full: usize, log: &ReceiverLog) -> Result<S
     let first = log
         .first_update
         .ok_or("the receiver's log shows no UPDATE")?;
-    let eor = log.end_of_rib.ok_or_else(|| {
-        format!("the receiver holds all {n} routes but its log shows no End-of-RIB")
-    })?;
-    let eor_early = polls[..full].iter().any(|p| p.at > eor && p.imported < n);
+    let done = polls[full].done;
     Ok(SendTimes {
-        to_eor: eor - est,
-        first_to_eor: eor - first,
-        to_full: polls[full].done - est,
-        eor_early,
+        to_full: done - est,
+        first_to_full: done - first,
+        to_eor: log.end_of_rib.map(|eor| eor - est),
+        eor_early: log
+            .end_of_rib
+            .is_some_and(|eor| polls[..full].iter().any(|p| p.at > eor && p.imported < n)),
     })
+}
+
+/// Reads `birdc show route protocol dut` (one network per line, first
+/// word, "Table master4:" and the banner aside) into prefixes.
+pub fn parse_routes(out: &str) -> std::collections::BTreeSet<String> {
+    out.lines()
+        .filter_map(|l| l.split_whitespace().next())
+        .filter(|w| w.contains('/') && w.chars().next().is_some_and(|c| c.is_ascii_digit()))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Why a receiver whose table is `got` does not hold exactly the prefixes
+/// sent, if it does not: a count can match while a prefix is missing and
+/// another one is there in its place.
+pub fn wrong_prefixes(sent: &[String], got: &std::collections::BTreeSet<String>) -> Option<String> {
+    let missing: Vec<&String> = sent.iter().filter(|p| !got.contains(*p)).collect();
+    let sent_set: std::collections::BTreeSet<&String> = sent.iter().collect();
+    let extra: Vec<&String> = got.iter().filter(|p| !sent_set.contains(p)).collect();
+    if missing.is_empty() && extra.is_empty() {
+        return None;
+    }
+    let show = |v: &[&String]| {
+        v.iter()
+            .take(3)
+            .map(|p| p.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    Some(format!(
+        "the receiver's table is not the {} prefixes sent: {} missing ({}), {} not sent ({})",
+        sent.len(),
+        missing.len(),
+        show(&missing),
+        extra.len(),
+        show(&extra)
+    ))
 }
 
 // ── Runs ─────────────────────────────────────────────────────────────────────
@@ -432,14 +463,16 @@ pub async fn run(args: &Args, kinds: &[Kind], idle_c: Option<f64>, power: String
                 match o {
                     Ok(o) => {
                         println!(
-                            "{:.2}s to End-of-RIB{}, {:.2}s to all routes, load {}, peak RSS {} MiB, CPU {:.1}s",
-                            o.times.to_eor,
+                            "{:.2}s to all routes, End-of-RIB {}{}, load {}, peak RSS {} MiB, CPU {:.1}s",
+                            o.times.to_full,
+                            o.times
+                                .to_eor
+                                .map_or("not sent".into(), |t| format!("at {t:.2}s")),
                             if o.times.eor_early {
                                 " (before the last route)"
                             } else {
                                 ""
                             },
-                            o.times.to_full,
                             o.load.map_or("—".into(), |l| format!("{l:.2}s")),
                             o.peak_rss_kib / 1024,
                             o.cpu_send
@@ -580,6 +613,15 @@ async fn send(
         .iter()
         .map(|&p| proc_status(p, "VmHWM:").unwrap_or(0))
         .sum();
+    // Every prefix, not only the count: read once, after the timing.
+    let table = exec_in(
+        RECEIVER_CONTAINER,
+        &["birdc", "show", "route", "protocol", "dut"],
+    )
+    .await?;
+    if let Some(e) = wrong_prefixes(routes, &parse_routes(&table)) {
+        return Err(e);
+    }
     let log = wait_end_of_rib().await;
     let times = times(u64::from(n), &polls, full, &log)?;
     if let Some(e) = exited(kind, &pids) {
@@ -597,8 +639,9 @@ async fn send(
     })
 }
 
-/// How long a receiver that holds every route is given to log End-of-RIB.
-const EOR_WAIT: Duration = Duration::from_secs(10);
+/// How long a receiver that holds every route is given to log End-of-RIB,
+/// which is recorded but not required.
+const EOR_WAIT: Duration = Duration::from_secs(5);
 
 /// The receiver's log, read again until it shows End-of-RIB or an ended
 /// session, for at most [`EOR_WAIT`].
@@ -794,8 +837,8 @@ async fn remove_receiver() -> Res<()> {
 
 fn render(results: &[Outcome], failures: &[Failure], runs: u32, cooling: &Cooling) -> String {
     let mut s = String::from(
-        "| Daemon | Loaded by | Routes | Established → End-of-RIB (median) | First UPDATE → End-of-RIB | \
-         Established → all routes (poll) | Runs | Load | Peak RSS | CPU (send) | CPU (load) |\n\
+        "| Daemon | Loaded by | Routes | Established → all routes (median) | First UPDATE → all routes | \
+         Established → End-of-RIB | Runs | Load | Peak RSS | CPU (send) | CPU (load) |\n\
          |---|---|---|---|---|---|---|---|---|---|---|\n",
     );
     let mut seen = std::collections::BTreeSet::new();
@@ -811,27 +854,35 @@ fn render(results: &[Outcome], failures: &[Failure], runs: u32, cooling: &Coolin
             .iter()
             .filter(|x| x.routes == o.routes && x.daemon == o.daemon)
             .collect();
-        let eor: Vec<f64> = rs.iter().map(|o| o.times.to_eor).collect();
+        let full: Vec<f64> = rs.iter().map(|o| o.times.to_full).collect();
         let (lo, hi) = (
-            eor.iter().copied().fold(f64::INFINITY, f64::min),
-            eor.iter().copied().fold(0.0, f64::max),
+            full.iter().copied().fold(f64::INFINITY, f64::min),
+            full.iter().copied().fold(0.0, f64::max),
         );
+        let eors: Vec<f64> = rs.iter().filter_map(|o| o.times.to_eor).collect();
+        let eor = if eors.len() < rs.len() {
+            format!("not sent in {} of {} runs", rs.len() - eors.len(), rs.len())
+        } else {
+            format!(
+                "{:.2} s{}",
+                med(eors),
+                if rs.iter().any(|o| o.times.eor_early) {
+                    " (before the last route)"
+                } else {
+                    ""
+                }
+            )
+        };
         let loads: Vec<f64> = rs.iter().filter_map(|o| o.load).collect();
         #[allow(clippy::cast_precision_loss)]
         let _ = writeln!(
             s,
-            "| {} | {} | {} | {:.2} s ({lo:.2}–{hi:.2}){} | {:.2} s | {:.2} s | {} of {runs} | {} | {:.0} MiB | {:.1} s | {:.1} s |",
+            "| {} | {} | {} | {:.2} s ({lo:.2}–{hi:.2}) | {:.2} s | {eor} | {} of {runs} | {} | {:.0} MiB | {:.1} s | {:.1} s |",
             o.daemon,
             loading(o.kind),
             o.routes,
-            med(eor.clone()),
-            if rs.iter().any(|o| o.times.eor_early) {
-                " (End-of-RIB before the last route)"
-            } else {
-                ""
-            },
-            med(rs.iter().map(|o| o.times.first_to_eor).collect()),
-            med(rs.iter().map(|o| o.times.to_full).collect()),
+            med(full.clone()),
+            med(rs.iter().map(|o| o.times.first_to_full).collect()),
             rs.len(),
             if loads.is_empty() {
                 "—".to_string()
@@ -947,12 +998,10 @@ mod tests {
         // GoBGP applies its global import policy to paths added over the
         // API too: a reject would discard every originated route.
         assert!(!go.contains("default-import-policy"), "{go}");
-        // Graceful restart for GoBGP only, which sends End-of-RIB only
-        // with it; otherwise RustyBGP runs from GoBGP's file.
-        let gr = "  [neighbors.graceful-restart.config]\n    enabled = true\n";
-        assert!(go.ends_with(gr), "{go}");
-        let rusty = text(Kind::Rustybgp, "gobgpd.conf", &r);
-        assert_eq!(rusty, go.replace(gr, ""));
+        // GoBGP runs at its defaults (no graceful restart), and RustyBGP
+        // from GoBGP's file unchanged.
+        assert!(!go.contains("graceful-restart"), "{go}");
+        assert_eq!(text(Kind::Rustybgp, "gobgpd.conf", &r), go);
         let ob = text(Kind::Openbgpd, "bgpd.conf", &r);
         assert!(
             ob.contains("neighbor 127.0.0.2 {\n\tremote-as 65101\n\tpassive\n"),
@@ -1081,9 +1130,9 @@ bird: 1766400004.000000 [0001] <TRACE> dut: Got KEEPALIVE
             poll(1_766_400_003.6, "Established", 100),
         ];
         let t = times(100, &ps, 2, &log).unwrap();
-        assert!((t.to_eor - 2.3).abs() < 1e-6, "{t:?}");
-        assert!((t.first_to_eor - 2.2).abs() < 1e-6, "{t:?}");
         assert!((t.to_full - 2.41).abs() < 1e-6, "{t:?}");
+        assert!((t.first_to_full - 2.31).abs() < 1e-6, "{t:?}");
+        assert!((t.to_eor.unwrap() - 2.3).abs() < 1e-6, "{t:?}");
         assert!(!t.eor_early);
         // A poll launched after End-of-RIB that still lacked routes.
         let ps = [
@@ -1094,17 +1143,17 @@ bird: 1766400004.000000 [0001] <TRACE> dut: Got KEEPALIVE
         assert!(times(100, &ps, 2, &log).unwrap().eor_early);
     }
 
-    fn outcome(daemon: &str, kind: Kind, to_eor: f64, early: bool) -> Outcome {
+    fn outcome(daemon: &str, kind: Kind, to_full: f64, eor: Option<bool>) -> Outcome {
         Outcome {
             daemon: daemon.into(),
             kind,
             routes: 100,
             load: (kind != Kind::Exabgp).then_some(1.5),
             times: SendTimes {
-                to_eor,
-                first_to_eor: to_eor - 0.1,
-                to_full: to_eor + 0.05,
-                eor_early: early,
+                to_full,
+                first_to_full: to_full - 0.1,
+                to_eor: eor.map(|_| to_full - 0.05),
+                eor_early: eor == Some(true),
             },
             peak_rss_kib: 2048,
             cpu_load: 1.0,
@@ -1121,15 +1170,16 @@ bird: 1766400004.000000 [0001] <TRACE> dut: Got KEEPALIVE
             power: "governor performance, EPP performance".into(),
         };
         let results = [
-            outcome("BIRD 3.4.1", Kind::Bird, 2.0, false),
-            outcome("BIRD 3.4.1", Kind::Bird, 3.0, false),
-            outcome("ExaBGP 5.0.15", Kind::Exabgp, 9.0, true),
+            outcome("BIRD 3.4.1", Kind::Bird, 2.0, Some(false)),
+            outcome("BIRD 3.4.1", Kind::Bird, 3.0, Some(false)),
+            outcome("ExaBGP 5.0.15", Kind::Exabgp, 9.0, Some(true)),
+            outcome("GoBGP 4.12.0", Kind::Gobgp, 4.0, None),
         ];
         let failures = [Failure {
             daemon: "FRR 10.7.1".into(),
             routes: 100,
             run: 1,
-            error: "the receiver holds all 100 routes but its log\nshows no End-of-RIB".into(),
+            error: "not sent after 60s: the receiver\nholds 99 of 100 routes".into(),
         }];
         let r = render(&results, &failures, 2, &cooling);
         let bird = r.lines().find(|l| l.starts_with("| BIRD")).unwrap();
@@ -1139,31 +1189,81 @@ bird: 1766400004.000000 [0001] <TRACE> dut: Got KEEPALIVE
         );
         assert!(bird.contains("| 2 of 2 | 1.50 s |"), "{bird}");
         let exa = r.lines().find(|l| l.starts_with("| ExaBGP")).unwrap();
-        assert!(exa.contains("(End-of-RIB before the last route)"), "{exa}");
+        assert!(
+            bird.contains("| 2.95 s | 2 of 2"),
+            "End-of-RIB recorded: {bird}"
+        );
+        assert!(exa.contains("| 8.95 s (before the last route) |"), "{exa}");
+        let go = r.lines().find(|l| l.starts_with("| GoBGP")).unwrap();
+        assert!(
+            go.contains("| 4.00 s (4.00–4.00) | 3.90 s | not sent in 1 of 1 runs |"),
+            "{go}"
+        );
         assert!(
             exa.contains("| 1 of 2 | — |"),
             "no load time for ExaBGP: {exa}"
         );
-        assert!(r.contains("- FRR 10.7.1 × 100 routes, run 1: the receiver holds all 100 routes but its log shows no End-of-RIB"), "{r}");
+        assert!(r.contains("- FRR 10.7.1 × 100 routes, run 1: not sent after 60s: the receiver holds 99 of 100 routes"), "{r}");
     }
 
-    /// Negative control for the End-of-RIB verdict: a receiver that holds
-    /// every route but never saw End-of-RIB fails the run; it is not timed
-    /// to its last route.
+    /// End-of-RIB is recorded, not required: a sender that never sends
+    /// it (GoBGP without graceful restart) is timed to its last prefix. A
+    /// log without the session or an UPDATE still fails.
     #[test]
-    fn a_send_without_end_of_rib_fails() {
+    fn a_send_without_end_of_rib_counts_to_its_last_prefix() {
         let log = parse_receiver_log(&LOG.replace("Got END-OF-RIB", "Got KEEPALIVE"));
         let ps = [poll(1_766_400_003.6, "Established", 100)];
-        let e = times(100, &ps, 0, &log).unwrap_err();
-        assert!(
-            e.contains("holds all 100 routes but its log shows no End-of-RIB"),
-            "{e}"
-        );
+        let t = times(100, &ps, 0, &log).unwrap();
+        assert_eq!(t.to_eor, None);
+        assert!(!t.eor_early);
+        assert!((t.to_full - 2.41).abs() < 1e-6, "{t:?}");
         let none = parse_receiver_log("");
         assert!(
             times(100, &ps, 0, &none)
                 .unwrap_err()
                 .contains("no session established")
         );
+    }
+
+    fn sent(n: u32) -> Vec<String> {
+        prefixes(n)
+    }
+
+    /// `birdc show route protocol dut`, BIRD 3.4.1.
+    #[test]
+    fn parse_routes_reads_each_network() {
+        let out = "BIRD 3.4.1 ready.\nTable master4:\n16.0.0.0/32          unicast [dut 12:00:01.200] * (100) [AS65002i]\n\
+                   \tvia 192.0.2.10 on eth0\n128.0.0.0/24         unicast [dut 12:00:01.200] * (100) [AS65002i]\n\
+                   \tvia 192.0.2.10 on eth0\n";
+        let got = parse_routes(out);
+        assert_eq!(
+            got.into_iter().collect::<Vec<_>>(),
+            vec!["128.0.0.0/24".to_string(), "16.0.0.0/32".to_string()]
+        );
+    }
+
+    /// Negative control for the end of a send: a receiver missing one
+    /// prefix fails the run, also when another prefix stands in its place
+    /// and the count matches.
+    #[test]
+    fn a_receiver_missing_one_prefix_fails_the_run() {
+        let routes = sent(40);
+        let all: std::collections::BTreeSet<String> = routes.iter().cloned().collect();
+        assert_eq!(wrong_prefixes(&routes, &all), None);
+        let mut short = all.clone();
+        short.remove("16.0.0.5/32");
+        let e = wrong_prefixes(&routes, &short).unwrap();
+        assert!(e.contains("1 missing (16.0.0.5/32), 0 not sent"), "{e}");
+        let mut swapped = short;
+        swapped.insert("203.0.113.0/24".into());
+        let e = wrong_prefixes(&routes, &swapped).unwrap();
+        assert!(
+            e.contains("1 missing (16.0.0.5/32), 1 not sent (203.0.113.0/24)"),
+            "{e}"
+        );
+        // Short by one by count: the polls never show all N, so the run
+        // ends at its deadline, failed, never Full.
+        let ps = [poll(0.0, "Established", 39), poll(1.0, "Established", 39)];
+        assert_eq!(step(40, &ps), Step::Waiting);
     }
 }

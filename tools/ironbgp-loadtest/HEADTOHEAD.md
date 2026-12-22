@@ -366,8 +366,10 @@ inbound comparison: it keeps no RIB to converge. It is in the outbound one
 
 Added 2026-12-22, not yet measured. How long each daemon takes to send N
 routes it originates to one eBGP receiver, and what that costs: ironbgpd,
-BIRD, FRR, GoBGP, OpenBGPD, ExaBGP and RustyBGP. Holo is not included in
-this mode.
+BIRD, FRR, GoBGP, OpenBGPD, ExaBGP and RustyBGP. Holo is left out of this
+mode for now: its kernel installation of every route cannot be turned off,
+and its outbound path has not been checked against this harness. It may be
+added later.
 
 **Routes.** `capacity`'s base set (`tools/ironbgp-stress/src/shared/
 workload.rs`, shared, not copied): of every 32 routes one is a /24 from
@@ -403,24 +405,31 @@ sender's table is full. Its log records, with microsecond times
 (`timeformat log "%s.%6f"`, `debug { states, events, packets }`), the
 session's establishment, the first UPDATE and End-of-RIB.
 
-**Timings**, all from the receiver:
+**A send ends when the receiver holds every prefix**, measured at the
+receiver, whether or not the sender sends End-of-RIB (RFC 4724 makes
+End-of-RIB part of graceful restart, and GoBGP, for one, sends it only to a
+peer that negotiated it). Timings, all from the receiver:
 
-- Established → End-of-RIB, from the log: the headline figure. BIRD stamps
-  log lines with its event loop's time, so messages read in one loop pass
-  share a time: on small tables this figure is coarse.
-- First UPDATE → End-of-RIB, from the log.
-- Established → all routes: the first 100 ms poll of `birdc show protocols
-  all dut` that shows N imported routes, to the moment that poll returned;
-  an upper bound within one poll.
+- Established → all routes: the headline figure. From the session's
+  establishment in the receiver's log to the return of the first 100 ms
+  poll of `birdc show protocols all dut` that shows N imported routes: an
+  upper bound, within one poll and one `docker exec` (roughly 0.1–0.2 s).
+- First UPDATE → all routes: the same, from the first UPDATE in the log.
+- Established → End-of-RIB, from the log, where the sender sends it: a
+  secondary figure, shown as "not sent" otherwise. BIRD stamps log lines
+  with its event loop's time, so messages read in one loop pass share a
+  time.
 - Peak RSS (VmHWM) of the sender's processes, summed, and their CPU time
   during the load and during the send.
 
 **Verdicts.** A run fails, with its cause, if the receiver holds more than
-N routes, its session leaves Established, the sender's process exits, the
-receiver does not hold N within `--timeout-secs`, or the receiver holds all
-N but its log shows no End-of-RIB within 10 s. A sender whose End-of-RIB
-arrives before its last route (a poll launched after End-of-RIB still
-showed fewer than N) is flagged in the table, not failed.
+N routes, its session leaves Established, the sender's process exits, or
+the receiver does not hold N within `--timeout-secs`. Once the count reaches
+N, the receiver's table is read once (`birdc show route protocol dut`, after
+the timing) and compared with the N prefixes sent: one missing, or one in
+another's place, fails the run. A sender whose End-of-RIB arrives before its
+last route (a poll launched after End-of-RIB still showed fewer than N) is
+flagged in the table, not failed.
 
 **Sender configuration.** One passive eBGP session to the receiver, eBGP
 multihop where the daemon needs it for a non-connected neighbour, export
@@ -434,11 +443,10 @@ Non-default settings:
 - OpenBGPD `allow to any`: its filter default is deny.
 - ExaBGP `exabgp_api_ack=false`: the helper writes its lines without
   reading ExaBGP's acknowledgement of each.
-- GoBGP: graceful restart enabled on the session (`[neighbors.graceful-restart.config]`).
-  GoBGP sends End-of-RIB only to a peer with graceful restart
-  (`getBestFromLocal`, `pkg/server/server.go`); without it every run fails
-  the End-of-RIB check, as the first smoke run did. RustyBGP sends
-  End-of-RIB without it and keeps GoBGP's file otherwise unchanged.
+- GoBGP and RustyBGP run from the same file, at GoBGP's defaults: no
+  graceful restart. GoBGP then sends no End-of-RIB (`getBestFromLocal`,
+  `pkg/server/server.go`), so its End-of-RIB column reads "not sent"; its
+  send is timed to its last prefix like every other.
 - GoBGP and RustyBGP keep the default global import policy: GoBGP applies
   its global import policy to paths added over the API, so a reject would
   discard every originated route.
