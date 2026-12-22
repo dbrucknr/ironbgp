@@ -202,8 +202,7 @@ fn frr(s: &Setup) -> String {
          route-map DENY deny 10\n!\n\
          router bgp 65002\n bgp router-id 10.255.255.2\n no bgp ebgp-requires-policy\n\
          \x20neighbor LOADERS peer-group\n neighbor LOADERS remote-as external\n\
-         \x20neighbor LOADERS passive\n neighbor LOADERS ebgp-multihop 2\n\
-         \x20no neighbor LOADERS enforce-first-as\n",
+         \x20neighbor LOADERS passive\n neighbor LOADERS ebgp-multihop 2\n",
     )
     .replace(
         "INPUTQ",
@@ -248,16 +247,13 @@ fn gobgp(s: &Setup) -> String {
 /// - `nexthop qualify via default`: next hops resolve through the host's
 ///   default route (by default only static or IGP routes qualify), as BIRD's
 ///   kernel `learn` and FRR's `ip nht resolve-via-default` do.
-/// - `enforce neighbor-as no`: the replayed `AS_PATH`s start with the
-///   collector peer's AS, not the simulated peer's; the default for eBGP
-///   (`yes`) would reject every route, as FRR's `enforce-first-as` would.
 /// - `export none`: send nothing, like the others' export filters.
 /// - `allow from any`: `OpenBGPD`'s filter default is deny.
 fn openbgpd(s: &Setup) -> String {
     let mut c = format!(
         "AS {DAEMON_AS}\nrouter-id 10.255.255.2\nlisten on {} port {PORT}\n\
          fib-update no\nnexthop qualify via default\n\n\
-         group \"loaders\" {{\n\tpassive\n\tmultihop 2\n\tenforce neighbor-as no\n\texport none\n",
+         group \"loaders\" {{\n\tpassive\n\tmultihop 2\n\texport none\n",
         s.addr
     );
     for i in 0..s.peers {
@@ -395,10 +391,13 @@ mod tests {
         ), "{frr}");
         assert!(
             frr.contains(
-                " no neighbor LOADERS enforce-first-as\n neighbor 127.0.0.2 peer-group LOADERS\n"
+                " neighbor LOADERS ebgp-multihop 2\n neighbor 127.0.0.2 peer-group LOADERS\n"
             ),
             "{frr}"
         );
+        // The first-AS check stays at FRR's default (on): the peers'
+        // paths start with their own AS.
+        assert!(!frr.contains("enforce-first-as"), "{frr}");
         let tuned = Setup {
             frr_input_queue_limit: Some(1_000_000),
             ..setup(1)
@@ -429,7 +428,8 @@ mod tests {
 
     /// The settings HEADTOHEAD.md explains for `OpenBGPD`, each present: a
     /// missing `allow from any` filters every route (the default is deny), a
-    /// missing `enforce neighbor-as no` rejects every replayed route.
+    /// `enforce neighbor-as` stays at its default (`yes` for eBGP): the
+    /// peers' paths start with their own AS.
     #[test]
     fn openbgpd_config_has_each_documented_setting() {
         let c = text(Kind::Openbgpd, "bgpd.conf", &setup(2));
@@ -440,7 +440,6 @@ mod tests {
             "nexthop qualify via default\n",
             "\tpassive\n",
             "\tmultihop 2\n",
-            "\tenforce neighbor-as no\n",
             "\texport none\n",
             "\tneighbor 127.0.0.2 { remote-as 65101 }\n",
             "\tneighbor 127.0.0.3 { remote-as 65102 }\n",
@@ -450,6 +449,7 @@ mod tests {
         }
         assert!(!c.contains("route-collector"), "{c}");
         assert!(!c.contains("no evaluate"), "route selection stays on: {c}");
+        assert!(!c.contains("enforce"), "{c}");
     }
 
     /// Holo: the blackhole default its next hops resolve through, and each

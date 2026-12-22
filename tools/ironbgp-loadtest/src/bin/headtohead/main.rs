@@ -11,11 +11,9 @@
 //! table shows every sentinel: each daemon applies one peer's UPDATEs in
 //! order, so by then it has taken in every route before it.
 //!
-//! The replayed routes keep the `AS_PATH` the collector recorded, so its first
-//! AS is not the simulated peer's; FRR's default `enforce-first-as` (an
-//! optional check, RFC 4271 §6.3 "MAY") would reject them all and is turned
-//! off (`OpenBGPD`'s `enforce neighbor-as` likewise), matching the others,
-//! which do not make the check by default.
+//! Each peer prepends its own AS to the `AS_PATH` the collector recorded
+//! (`aspath.rs`), as a real eBGP neighbour does, so a daemon's first-AS
+//! check (RFC 4271 §6.3, a MAY) passes at its default.
 //!
 //! Configuration is matched as closely as each daemon allows (`configs.rs`):
 //! listen on the host's address, port 1179 (Holo: 179, which it cannot
@@ -45,6 +43,7 @@
 
 #![forbid(unsafe_code)]
 
+mod aspath;
 mod configs;
 mod parse;
 
@@ -320,12 +319,21 @@ fn load_workload(
         if let Some(n) = routes_per_peer {
             v.truncate(n);
         }
+        for e in &mut v {
+            e.attrs = aspath::prepend_as(&e.attrs, loader_as(i)).ok_or_else(|| {
+                format!(
+                    "view {i}: truncated attributes for {}/{}",
+                    e.prefix, e.prefix_len
+                )
+            })?;
+        }
         println!(
             "  view {i}: collector peer {peer_index}, {} prefixes",
             v.len()
         );
         views.push(v);
     }
+    check_first_as(&views)?;
     // Built once: the same bytes for every daemon.
     let msgs: Vec<Arc<Vec<Vec<u8>>>> = views
         .iter()
@@ -338,6 +346,26 @@ fn load_workload(
         })
         .collect();
     Ok((views, msgs))
+}
+
+/// Every route of view `i` must start its `AS_PATH` with peer `i`'s AS, as
+/// a real eBGP neighbour's do, or a daemon that makes RFC 4271 §6.3's
+/// first-AS check discards it.
+fn check_first_as(views: &[Vec<RibEntry>]) -> Res<()> {
+    for (i, v) in views.iter().enumerate() {
+        if let Some(e) = v
+            .iter()
+            .find(|e| aspath::first_as(&e.attrs) != Some(loader_as(i)))
+        {
+            return Err(format!(
+                "view {i}: {}/{} does not start its AS_PATH with the peer's AS {}",
+                e.prefix,
+                e.prefix_len,
+                loader_as(i)
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Waits before a run: `--cooldown-secs`, then until the CPU package is within
@@ -1661,6 +1689,48 @@ mod tests {
             prefix_len: len,
             attrs: vec![],
         }
+    }
+
+    fn with_path(a: [u8; 4], first: u32) -> RibEntry {
+        let mut attrs = vec![0x40, 1, 1, 0, 0x40, 2, 6, 2, 1];
+        attrs.extend(first.to_be_bytes());
+        RibEntry {
+            attrs,
+            ..entry(a, 24)
+        }
+    }
+
+    /// Each peer's paths start with its own AS once prepended; negative
+    /// control: a view left as the collector recorded it (or given another
+    /// peer's AS) fails the run before it starts.
+    #[test]
+    fn each_peers_paths_start_with_its_own_as() {
+        let raw = |first| {
+            vec![
+                with_path([192, 0, 2, 0], first),
+                with_path([198, 51, 100, 0], first),
+            ]
+        };
+        let prepend = |v: Vec<RibEntry>, asn| -> Vec<RibEntry> {
+            v.into_iter()
+                .map(|e| RibEntry {
+                    attrs: aspath::prepend_as(&e.attrs, asn).unwrap(),
+                    ..e
+                })
+                .collect()
+        };
+        let good = [
+            prepend(raw(64_496), loader_as(0)),
+            prepend(raw(64_497), loader_as(1)),
+        ];
+        assert_eq!(check_first_as(&good), Ok(()));
+        let e = check_first_as(&[raw(64_496)]).unwrap_err();
+        assert!(
+            e.contains("does not start its AS_PATH with the peer's AS 65101"),
+            "{e}"
+        );
+        let swapped = [prepend(raw(64_496), loader_as(1))];
+        assert!(check_first_as(&swapped).is_err());
     }
 
     /// Prefixes two peers both send count once; each peer's sentinel once.
