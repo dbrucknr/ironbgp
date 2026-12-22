@@ -1,6 +1,7 @@
 // daemon/route.rs — Route processing: import/export, propagation, MRAI, process_update.
 #[allow(clippy::wildcard_imports)]
 use super::*;
+use ironbgp_rib::RareAttrsInterner;
 use ironbgp_types::IpAddress;
 
 impl DaemonState {
@@ -359,6 +360,7 @@ impl DaemonState {
             blackhole,
             &mut self.blackholes,
             wire,
+            &mut self.received_attrs,
         );
         if let Some(book) = live_book_v4 {
             self.blackholes.v4 = book;
@@ -494,7 +496,44 @@ impl DaemonState {
             peer: None,
             daemon_instance_id: String::new(),
         });
+        // Last: the routes this UPDATE replaced or withdrew are gone from
+        // every table by now, the Adj-RIBs-Out included.
+        self.received_attrs.maybe_sweep();
         notification
+    }
+
+    /// The heartbeat's settle of the received-attribute interner (ADR-103):
+    /// frees the sets every table has let go of since the last sweep. In an
+    /// `invariants` build, then checks that every route in an Adj-RIB-In
+    /// points at the interned allocation for its value, so no two stored
+    /// allocations are equal and none was freed under a route.
+    pub(crate) fn settle_received_attrs(&mut self) {
+        self.received_attrs.settle();
+        if ironbgp_rib::invariants::ENABLED {
+            self.check_received_attrs();
+        }
+    }
+
+    /// See [`settle_received_attrs`](Self::settle_received_attrs). Logs a
+    /// violation at ERROR, then panics.
+    pub(crate) fn check_received_attrs(&self) {
+        let sets_v4 = self.adj_ribs_in.values().flat_map(|rib| {
+            rib.routes()
+                .filter_map(|(n, r)| Some((n.to_string(), r.rare.as_ref()?)))
+        });
+        let sets_v6 = self.adj_ribs_in_v6.values().flat_map(|rib| {
+            rib.routes()
+                .filter_map(|(n, r)| Some((n.to_string(), r.rare.as_ref()?)))
+        });
+        for (nlri, rare) in sets_v4.chain(sets_v6) {
+            let held = self.received_attrs.holds(rare);
+            if !held {
+                tracing::error!(prefix = %nlri, ?rare, "invariant violated: a received route's attribute set is not the interned one");
+            }
+            ironbgp_rib::invariants::check(held, || {
+                format!("{nlri}: received attribute set {rare:?} is not the interned allocation")
+            });
+        }
     }
 
     /// Propagates best-path decisions for `nlris` to every currently established
@@ -961,6 +1000,7 @@ pub(super) fn process_update(
     blackhole: &PeerBlackhole,
     books: &mut BlackholeBooks,
     wire: family_gate::WireShape,
+    received_attrs: &mut RareAttrsInterner,
 ) -> UpdateResult {
     // One time for the UPDATE: all its routes are received with it (ADR-084).
     let received = received_clock::Received::now();
@@ -1142,6 +1182,9 @@ pub(super) fn process_update(
     // them to be removed from the Adj-RIB-In" — so any prefix this UPDATE
     // would have announced is actively withdrawn (not merely left
     // un-inserted), and the session stays up with no NOTIFICATION sent.
+    // Routes this UPDATE announces, before any is turned into a withdrawal
+    // below: each counts toward the received-attribute interner's sweep.
+    let announced_count = msg.announced.len() + mp_v4_announced.len() + mp_v6_announced.len();
     let has_v4_announces = !msg.announced.is_empty() || !mp_v4_announced.is_empty();
     let has_any_announces = has_v4_announces || !mp_v6_announced.is_empty();
     // Whether the *wire message* encodes reachable NLRI at all, independent
@@ -1495,6 +1538,19 @@ pub(super) fn process_update(
         next_hop_required: false,
     }
     .into_shared();
+    // Shared with every stored route that carries an equal value, from any
+    // peer and of either family (ADR-025, ADR-103): communities repeat
+    // across UPDATEs and peers far more than whole attribute sets do.
+    #[cfg(test)]
+    let shared_rare = if super::mutants::active(super::mutants::Mutant::ReceivedNotInterned) {
+        shared_rare
+    } else if super::mutants::active(super::mutants::Mutant::ReceivedInternIgnoresLarge) {
+        merged_ignoring_large(received_attrs.intern(shared_rare))
+    } else {
+        received_attrs.intern(shared_rare)
+    };
+    #[cfg(not(test))]
+    let shared_rare = received_attrs.intern(shared_rare);
 
     let all_announced = msg
         .announced
@@ -1678,6 +1734,14 @@ pub(super) fn process_update(
         ));
     }
 
+    // Every route this UPDATE named may have stopped using the set it held
+    // (withdrawn, or replaced): counted toward the next sweep. `intern`
+    // counted one already.
+    received_attrs.released(
+        (withdrawn_count + mp_withdrawn_count + mp_v6_withdrawn_count + announced_count)
+            .saturating_sub(1),
+    );
+
     crate::metrics::on_import_reject(peer.ip(), import_v4.rejected);
     crate::metrics::on_import_reject(peer.ip(), import_v6.rejected);
     // A refused BLACKHOLE request is silent on the wire and in the FIB, so say
@@ -1717,6 +1781,27 @@ pub(super) fn process_update(
         v6: fx_v6,
         notification,
     }
+}
+
+/// `Mutant::ReceivedInternIgnoresLarge`: the first set seen on this thread
+/// with the same standard communities stands in for `rare`.
+#[cfg(test)]
+fn merged_ignoring_large(
+    rare: Option<Arc<ironbgp_rib::RareAttrs>>,
+) -> Option<Arc<ironbgp_rib::RareAttrs>> {
+    thread_local! {
+        static SEEN: std::cell::RefCell<Vec<Arc<ironbgp_rib::RareAttrs>>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let rare = rare?;
+    SEEN.with(|seen| {
+        let mut seen = seen.borrow_mut();
+        if let Some(first) = seen.iter().find(|s| s.communities == rare.communities) {
+            return Some(Arc::clone(first));
+        }
+        seen.push(Arc::clone(&rare));
+        Some(rare)
+    })
 }
 
 /// [`process_update`] for a session with **no** BLACKHOLE agreement (the
@@ -1763,6 +1848,7 @@ pub(super) fn handle_update(
         &PeerBlackhole::denied(),
         &mut BlackholeBooks::default(),
         wire,
+        &mut RareAttrsInterner::new(),
     )
 }
 

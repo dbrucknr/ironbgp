@@ -1423,6 +1423,9 @@ UPDATE decoder or `AdjRibIn::insert`). That would share sets across UPDATEs and 
 puts a lookup on the receive path and a peer could fill it with distinct sets, so it needs
 its own bound and measurement. Not decided; the origination-only deployment does not need it.
 
+*Amendment 2026-12-22 (ADR-103):* decided. Received routes are interned too, by a second
+interner of the same type, with a heartbeat "settle" added to the eviction rule.
+
 ---
 
 ## ADR-026 — A `retain` shutdown closes a Graceful Restart peer without "N" with no NOTIFICATION
@@ -8061,3 +8064,78 @@ drops the capability and must fail; a route installed in the kernel by the unpri
 daemon. Negative controls, each failing those tests: no `USER`; `=ep`; a daemon that never
 raises; a raise after the runtime starts. Required capabilities for operators:
 [deploy guide, Privileges](docs/src/deploy/index.md#privileges).
+
+---
+
+## ADR-103 — Received routes share one attribute set per distinct value, across UPDATEs and peers
+
+**Date:** 2026-12-22  
+**Status:** Accepted (#506, memory study of 2026-12-22). Settles ADR-025's open question.
+
+### Context
+
+Every route of one UPDATE shares one `RareAttrs` (communities, large and extended
+communities, CLUSTER_LIST, AGGREGATOR, OTC, unknown attributes), and its Adj-RIB-In,
+Loc-RIB and Adj-RIB-Out copies share it. UPDATEs with equal values each made their own.
+With a full table from 8 peers the study counted 958,378 sets (168 bytes each, plus their
+vectors: 153.5 MiB, 8.1% of the heap) holding 224,350 distinct values, 253,214 when counted
+per peer. Communities repeat across UPDATEs and across peers; whole attribute sets and
+AS_PATHs do not (every eBGP peer's paths start with its own AS), so only the rare
+attributes are worth sharing beyond the UPDATE.
+
+### Decision
+
+1. **Where.** `process_update` passes each UPDATE's set through
+   `DaemonState::received_attrs`, a `RareAttrsInterner` (ADR-025) separate from the
+   originated one, before building its routes: one lookup per UPDATE, not per route.
+   Daemon-wide, not per peer: the study found 11% fewer distinct values that way, and a set
+   is attribute values only, nothing about its source.
+2. **What is shared.** The set as received. A route that import policy changes copies it
+   first (`Arc::make_mut`; the interner's own reference guarantees a copy), and that copy
+   is not interned. The Adj-RIB-In always holds the received set, so the policy's copy
+   never reaches another route.
+3. **Counting work.** Every route an UPDATE names counts toward the next sweep, as do the
+   routes deleted at a session's end (`delete_connection_routes`), a family flush and a
+   Graceful Restart sweep (End-of-RIB or Restart Time). The sweep runs after each UPDATE
+   when due, by ADR-025's rule, so the interner keeps its bound: after a batch, fewer than
+   1,024 entries or fewer than twice the sets in use at the last sweep.
+4. **Settling.** A sweep right after an UPDATE can find a set still referenced by a table
+   that lets go of it later: an Adj-RIB-Out updated when its peer is sent the change, or a
+   session's tables, dropped off the lock (`retire_off_lock`). The next sweep due by count
+   may then be far off. So the heartbeat asks `settle_due()` under its read lock: true once
+   there has been interner work since the last settle and none since the previous
+   heartbeat. It then sweeps once under the write lock. Once routes stop changing, within
+   two heartbeats, the interner holds only sets in use; under continuous churn it never
+   settles and the count rule applies.
+5. **Observability.** `ironbgpd_rib_shared_attribute_sets{kind}` (received, originated) each
+   heartbeat. The soak judge requires it not to grow between rest phases.
+6. **Checks.** With the `invariants` feature, after each settle every Adj-RIB-In route's set
+   must be the interned allocation for its value (`RareAttrsInterner::holds`); a violation is
+   logged at ERROR and panics.
+
+### Options considered
+
+- **Per-peer interners.** 13% more sets, and a peer's interner could be dropped with it; but
+  the daemon-wide one is freed the same way by its sweep, so nothing gained.
+- **Intern every route after import policy.** Would also share policy-changed sets (an
+  import policy that adds a community to a whole table), at one lookup per route instead of
+  per UPDATE. Not measured; the study's workload has no import policy. Left open.
+- **`Weak` entries.** As in ADR-025: a dead `Weak` pins its allocation, so a sweep is needed
+  anyway.
+- **Sweep only on the heartbeat.** Simpler, but a sweep of 224,000 entries every second of
+  churn, under the write lock; the count rule makes it O(1) per route amortized.
+
+### Consequences
+
+- About 16 bytes per route-peer at 8 full-table peers (the study's counts: 734,000 fewer
+  sets of about 192 bytes each with their vectors, about 134 MiB); measured per route in
+  `crates/ironbgp-rib/tests/memory_received_attrs.rs`, 192 to 0.7 bytes for one-route
+  UPDATEs over 64 distinct values.
+- One hash lookup per UPDATE on the receive path. A peer sending ever-new values grows the
+  interner only with the routes it holds: an unused set is freed by the next sweep or settle.
+- No change in what is selected, stored or sent. A differential test drives a daemon with
+  the interner and one without it through the same random announcements, withdrawals,
+  session losses with and without Graceful Restart, End-of-RIBs and policy re-runs, with
+  import and export policies that rewrite communities, and requires the same Adj-RIBs-In,
+  Loc-RIB candidates and best routes, attribute values included, and the same UPDATEs per
+  prefix to every peer (`daemon/received_interning_tests.rs`).

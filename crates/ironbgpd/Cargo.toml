@@ -69,6 +69,10 @@ dhat-heap = ["dep:dhat"]
 # crates/ironbgp-session/src/lab_mutant.rs. Never in a default or published
 # build.
 lab-mutants = ["ironbgp-session/lab-mutants"]
+# The RIB's consistency checks (crates/ironbgp-rib/src/invariants.rs) and the
+# daemon's own over it: a violation is logged at ERROR and panics. For labs
+# and soaks; never in a default or published build.
+invariants = ["ironbgp-rib/invariants"]
 
 [build-dependencies]
 tonic-prost-build = "0.14"

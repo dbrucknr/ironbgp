@@ -165,6 +165,8 @@ mod unnegotiated_family_tests;
 // ADR-025: originated routes share equal attribute sets; the wire is unchanged.
 #[cfg(test)]
 mod origination_interning_tests;
+#[cfg(test)]
+mod received_interning_tests;
 // Issue #160: session loss must withdraw or replace routes in both families.
 #[cfg(test)]
 mod session_log_tests;

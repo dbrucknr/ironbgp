@@ -8,6 +8,7 @@ mod best_table;
 mod canonical;
 pub mod growing;
 mod intern;
+pub mod invariants;
 pub mod loc_rib;
 mod mutants;
 pub mod next_hop;

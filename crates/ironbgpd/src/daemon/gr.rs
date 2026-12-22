@@ -607,6 +607,7 @@ impl DaemonState {
         // and — for an authorized BLACKHOLE request, which has no Loc-RIB
         // entry — the null-route book, so no kernel null route outlives the
         // route that justified it.
+        self.received_attrs.released(stale.len());
         let oracle = Arc::clone(&self.oracle_v4);
         let effects = retire_routes(
             stale_peer,
@@ -677,6 +678,7 @@ impl DaemonState {
         let stale_peer = PeerId::from(peer_ip);
 
         // Same sweep as `prune_stale_nlri` (RFC 4724 §4.2).
+        self.received_attrs.released(stale.len());
         let oracle = Arc::clone(&self.oracle_v6);
         let effects = retire_routes(
             stale_peer,

@@ -37,6 +37,11 @@
 //     ironbgpd_bgp_ipv4_next_hop_missing{peer}                    — 1 while the session is established with IPv4 unicast over a
 //                                                                      session with no IPv4 local address (ADR-076, #686): IPv4
 //                                                                      routes that need this daemon's address are not sent to it
+//     ironbgpd_rib_shared_attribute_sets{kind}                   — distinct rare-attribute sets (communities and the like)
+//                                                                      held once and shared by every route that carries one
+//                                                                      (kind: received|originated; ADR-025, ADR-103). Returns
+//                                                                      to its earlier level a heartbeat after withdrawals stop.
+//                                                                      Refreshed each heartbeat
 //     ironbgpd_rpki_answer_records                               — the most records one answer from the RTR cache has
 //                                                                      staged since the daemon started (ADR-077): completed
 //                                                                      answers, and an unfinished one when it crossed three
@@ -782,6 +787,16 @@ pub fn update_originated_routes(originated_v4: usize, originated_v6: usize) {
     metrics::gauge!("ironbgpd_bgp_originated_routes", "afi" => "ipv6").set(originated_v6 as f64);
 }
 
+/// Publishes how many distinct rare-attribute sets the received and the
+/// originated interners hold (ADR-025, ADR-103). Called each heartbeat.
+#[allow(clippy::cast_precision_loss)]
+pub fn set_shared_attribute_sets(received: usize, originated: usize) {
+    metrics::gauge!("ironbgpd_rib_shared_attribute_sets", "kind" => "received")
+        .set(received as f64);
+    metrics::gauge!("ironbgpd_rib_shared_attribute_sets", "kind" => "originated")
+        .set(originated as f64);
+}
+
 /// Publishes the limits on originated routes (ADR-093), a gauge for each
 /// family that has one, and the refusal counters at 0. Called once at
 /// startup.
@@ -1201,6 +1216,21 @@ mod tests {
             snap.get(&("ironbgpd_bgp_updates_sent_total".to_string(), labels)),
             Some(&DebugValue::Counter(3))
         );
+    }
+
+    #[test]
+    fn shared_attribute_sets_are_published_per_kind() {
+        let snap = capture(|| set_shared_attribute_sets(7, 2));
+        for (kind, value) in [("received", 7.0), ("originated", 2.0)] {
+            assert_eq!(
+                snap.get(&(
+                    "ironbgpd_rib_shared_attribute_sets".to_string(),
+                    vec![("kind".to_string(), kind.to_string())]
+                )),
+                Some(&DebugValue::Gauge(value.into())),
+                "{kind}"
+            );
+        }
     }
 
     #[test]

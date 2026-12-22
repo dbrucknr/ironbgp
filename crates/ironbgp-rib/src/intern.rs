@@ -12,9 +12,14 @@
 //! them), and a route that changes its attributes copies them first
 //! ([`Route::rare_mut`](crate::Route::rare_mut) is copy-on-write).
 
-use std::sync::Arc;
-
-use ahash::AHashSet;
+use std::{
+    collections::HashSet,
+    hash::BuildHasher,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 use crate::RareAttrs;
 
@@ -47,14 +52,30 @@ const ALWAYS_SWEEP_BELOW: usize = 1024;
 ///
 /// An entry whose routes are gone but that some other table still references
 /// (a reader's snapshot, an Adj-RIB-Out not yet updated) is not unused, and a
-/// later sweep frees it.
+/// later sweep frees it: the next one due by count, or a
+/// [`settle`](Self::settle), which a periodic caller makes once work stops
+/// ([`settle_due`](Self::settle_due)). So once routes stop changing and
+/// those tables let go, the interner holds only sets in use.
+///
+/// # Scope
+///
+/// The daemon keeps one for originated routes and one for received routes,
+/// each shared by every peer and both families. `S` is the table's hasher;
+/// tests give it one that sends every value to one bucket, to show that
+/// values with equal hashes are still told apart by `Eq`.
 #[derive(Debug, Default)]
-pub struct RareAttrsInterner {
-    entries: AHashSet<Arc<RareAttrs>>,
+pub struct RareAttrsInterner<S = ahash::RandomState> {
+    entries: HashSet<Arc<RareAttrs>, S>,
     /// Interned or released routes since the last sweep.
     ops_since_sweep: usize,
     /// Entries the last sweep kept.
     kept_by_last_sweep: usize,
+    /// Interned or released routes ever, for [`settle_due`](Self::settle_due).
+    ops_total: u64,
+    /// `ops_total` at the last [`settle`](Self::settle).
+    settled_at: u64,
+    /// `ops_total` as the last [`settle_due`](Self::settle_due) saw it.
+    seen_by_tick: AtomicU64,
 }
 
 impl RareAttrsInterner {
@@ -62,6 +83,21 @@ impl RareAttrsInterner {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+}
+
+impl<S: BuildHasher + Default> RareAttrsInterner<S> {
+    /// An empty interner with hasher `S`.
+    #[must_use]
+    pub fn with_hasher() -> Self {
+        Self {
+            entries: HashSet::with_hasher(S::default()),
+            ops_since_sweep: 0,
+            kept_by_last_sweep: 0,
+            ops_total: 0,
+            settled_at: 0,
+            seen_by_tick: AtomicU64::new(0),
+        }
     }
 
     /// The shared allocation equal to `rare`, or `rare` itself, now shared,
@@ -72,6 +108,7 @@ impl RareAttrsInterner {
     /// may replace one whose set it no longer uses.
     pub fn intern(&mut self, rare: Option<Arc<RareAttrs>>) -> Option<Arc<RareAttrs>> {
         self.ops_since_sweep = self.ops_since_sweep.saturating_add(1);
+        self.ops_total = self.ops_total.wrapping_add(1);
         let rare = rare?;
         if let Some(shared) = self.entries.get(&*rare) {
             return Some(Arc::clone(shared));
@@ -85,6 +122,32 @@ impl RareAttrsInterner {
     /// with or without rare attributes, needs no separate report.
     pub fn released(&mut self, routes: usize) {
         self.ops_since_sweep = self.ops_since_sweep.saturating_add(routes);
+        self.ops_total = self
+            .ops_total
+            .wrapping_add(u64::try_from(routes).unwrap_or(u64::MAX));
+    }
+
+    /// For a periodic tick (the daemon's heartbeat): whether a
+    /// [`settle`](Self::settle) is due. It is due once there has been work
+    /// since the last settle and none since the previous call, so once per
+    /// quiet spell after activity, never while routes keep coming.
+    ///
+    /// A sweep made right after a batch can find a set still in use by a
+    /// table that lets go of it a little later (an Adj-RIB-Out updated when
+    /// its peer is sent the change, a table dropped off the lock), and the
+    /// next sweep due by operation count may then be far off. A settle a
+    /// tick after the work stops frees those sets. Takes `&self`, so it can
+    /// be asked under a read lock.
+    pub fn settle_due(&self) -> bool {
+        let now = self.ops_total;
+        let before = self.seen_by_tick.swap(now, Ordering::Relaxed);
+        now != self.settled_at && before == now
+    }
+
+    /// Sweeps, and records that the interner settled at this point.
+    pub fn settle(&mut self) {
+        self.sweep();
+        self.settled_at = self.ops_total;
     }
 
     /// Sweeps if the policy in the type's documentation calls for it. Returns
@@ -109,6 +172,17 @@ impl RareAttrsInterner {
         }
         self.ops_since_sweep = 0;
         self.kept_by_last_sweep = kept;
+    }
+
+    /// Whether `rare` is the allocation this interner holds for its value:
+    /// what every route that went through [`intern`](Self::intern), and is
+    /// still stored, must point at. For consistency checks
+    /// ([`invariants`](crate::invariants)).
+    #[must_use]
+    pub fn holds(&self, rare: &Arc<RareAttrs>) -> bool {
+        self.entries
+            .get(&**rare)
+            .is_some_and(|held| Arc::ptr_eq(held, rare))
     }
 
     /// Distinct values held, including any no longer used that the next sweep
@@ -149,6 +223,80 @@ mod tests {
         assert!(Arc::ptr_eq(&a, &b));
         assert_eq!(interner.len(), 1);
         assert!(!interner.is_empty());
+    }
+
+    /// A hasher that gives every value the same hash, so every lookup lands
+    /// in one bucket and only `Eq` can tell values apart.
+    #[derive(Default, Clone)]
+    struct OneBucket;
+    struct ConstantHasher;
+    impl std::hash::Hasher for ConstantHasher {
+        fn finish(&self) -> u64 {
+            7
+        }
+        fn write(&mut self, _: &[u8]) {}
+    }
+    impl BuildHasher for OneBucket {
+        type Hasher = ConstantHasher;
+        fn build_hasher(&self) -> ConstantHasher {
+            ConstantHasher
+        }
+    }
+
+    /// Values whose hashes collide are still distinct: each keeps its own
+    /// allocation and value, and an equal value finds the right one.
+    #[test]
+    fn colliding_hashes_never_merge_unequal_values() {
+        let mut interner = RareAttrsInterner::<OneBucket>::with_hasher();
+        let shared: Vec<_> = (0..64)
+            .map(|c| interner.intern(with_community(c)).unwrap())
+            .collect();
+        assert_eq!(interner.len(), 64);
+        for (c, a) in (0..).zip(&shared) {
+            assert_eq!(a.communities, vec![Community::from(c)]);
+            let again = interner.intern(with_community(c)).unwrap();
+            assert!(Arc::ptr_eq(&again, a), "community {c}");
+        }
+        drop(shared);
+        interner.sweep();
+        assert!(interner.is_empty());
+    }
+
+    /// Changing one holder's copy, as `Route::rare_mut` and policy actions do
+    /// (`Arc::make_mut`), copies it first: the interned value, and every
+    /// other holder, keep the old one, and a later intern of the old value
+    /// still finds it unchanged.
+    #[test]
+    fn changing_one_holder_never_changes_the_interned_value() {
+        let mut interner = RareAttrsInterner::new();
+        let first = interner.intern(with_community(1)).unwrap();
+        let mut second = interner.intern(with_community(1)).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        Arc::make_mut(&mut second)
+            .communities
+            .push(Community::from(2));
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(first.communities, vec![Community::from(1)]);
+        let again = interner.intern(with_community(1)).unwrap();
+        assert!(Arc::ptr_eq(&again, &first));
+        assert_eq!(again.communities, vec![Community::from(1)]);
+    }
+
+    /// `holds` is true for the interned allocation only: an equal value in
+    /// another allocation, or a value never interned, is not held.
+    #[test]
+    fn holds_only_the_interned_allocation() {
+        let mut interner = RareAttrsInterner::new();
+        let shared = interner.intern(with_community(1)).unwrap();
+        assert!(interner.holds(&shared));
+        assert!(
+            !interner.holds(&with_community(1).unwrap()),
+            "equal, not the same"
+        );
+        assert!(
+            !interner.holds(&with_community(2).unwrap()),
+            "never interned"
+        );
     }
 
     #[test]
@@ -295,6 +443,42 @@ mod tests {
             "the replacement is work since the sweep"
         );
         assert!(interner.is_empty());
+    }
+
+    /// A set still held elsewhere when the batch's sweep runs is freed by
+    /// the settle a tick after work stops, not before: one tick with no work
+    /// is needed, and one settle per quiet spell.
+    #[test]
+    fn a_settle_frees_sets_let_go_after_the_last_sweep() {
+        let mut interner = RareAttrsInterner::new();
+        let held = interner.intern(with_community(1));
+        interner.released(1);
+        assert!(interner.maybe_sweep());
+        assert_eq!(interner.len(), 1, "still held at the sweep");
+        drop(held);
+        assert!(!interner.settle_due(), "work since the previous tick");
+        assert!(interner.settle_due(), "a tick with no work");
+        interner.settle();
+        assert!(interner.is_empty());
+        assert!(!interner.settle_due(), "settled: nothing new");
+        assert!(!interner.settle_due());
+        // Work again: due once more only after a quiet tick.
+        drop(interner.intern(with_community(2)));
+        assert!(!interner.settle_due());
+        interner.released(1);
+        assert!(!interner.settle_due(), "still working");
+        assert!(interner.settle_due());
+        interner.settle();
+        assert!(interner.is_empty());
+    }
+
+    /// A fresh interner, or one that has done nothing, never settles.
+    #[test]
+    fn an_idle_interner_is_never_due_to_settle() {
+        let interner = RareAttrsInterner::new();
+        for _ in 0..3 {
+            assert!(!interner.settle_due());
+        }
     }
 
     /// `n` distinct sets, interned and held by the returned routes, then swept,

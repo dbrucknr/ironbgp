@@ -344,6 +344,12 @@ pub(crate) enum Mutant {
     /// waits for whatever wakes the loop next (up to the 1 s heartbeat), and
     /// a change made in between overtakes it.
     MraiLoopNotWoken,
+    /// The received-attribute interner treats two sets as equal when their
+    /// standard communities are, whatever their other fields: a broken `Eq`.
+    ReceivedInternIgnoresLarge,
+    /// Received routes keep the rare-attribute set of their UPDATE, shared
+    /// with no other UPDATE's routes, as before ADR-103.
+    ReceivedNotInterned,
     /// RFC 4724 §4.1 deferral holds back advertisement only, as before #546:
     /// a deferred family's routes are selected into the Loc-RIB as they
     /// arrive.
