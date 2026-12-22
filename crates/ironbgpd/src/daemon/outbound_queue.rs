@@ -248,7 +248,8 @@
 //! `changes` at most one entry per prefix of the table and of the Adj-RIB-Out.
 //! The index has at most two nodes for each announcement owed, and one more for
 //! one that has a part ([`ironbgp_rib::UnsentIndex`]); a withdrawal that waits has
-//! one more entry.
+//! one more entry. A walk's own announcements are noted instead, until something
+//! asks, at most [`NOTED_MOST`](super::overlap::NOTED_MOST) of them (#706).
 //! Each set's lists hold one record for each prefix it offers, and give their
 //! nodes back as prefixes leave; a set that empties gives back what a burst
 //! made its entries table take, freed off the lock.
