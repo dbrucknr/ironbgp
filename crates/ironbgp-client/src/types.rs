@@ -586,6 +586,9 @@ pub struct StoredPolicy {
 ///     originated_next_hop_v4: Default::default(),
 ///     originated_next_hop_v6: Default::default(),
 ///     advertisement_interval: None,
+///     max_prefixes_v4: Some(1_000),
+///     max_prefixes_v6: None,
+///     max_prefixes_restart: None,
 /// };
 /// assert!(!format!("{params:?}").contains("s3cr3t"));
 ///
@@ -625,6 +628,21 @@ pub struct AddPeerParams {
     /// changes toward eBGP for 30 s and cannot be configured).
     #[cfg_attr(feature = "serde", serde(default))]
     pub advertisement_interval: Option<u16>,
+    /// The most IPv4 prefixes this peer may send: one more and the daemon
+    /// closes the session with a NOTIFICATION Cease, subcode "Maximum Number
+    /// of Prefixes Reached" (RFC 4486 §4). `None`: no IPv4 limit. As the
+    /// config file's `max_prefixes_v4`; nothing is taken from the file's entry
+    /// for the same address.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub max_prefixes_v4: Option<u32>,
+    /// The same for IPv6, checked independently.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub max_prefixes_v6: Option<u32>,
+    /// Seconds after closing the session for a prefix limit at which the
+    /// daemon starts it again. `None` or `Some(0)`: it stays down until
+    /// [`start_peer`](crate::DaemonClient::start_peer).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub max_prefixes_restart: Option<u16>,
 }
 
 // ── Streaming watch events ────────────────────────────────────────────────────

@@ -1248,6 +1248,9 @@ async fn a_command_processor_panic_is_fatal_and_named() {
         originated_next_hop_v4: Default::default(),
         originated_next_hop_v6: Default::default(),
         advertisement_interval: None,
+        max_prefixes_v4: None,
+        max_prefixes_v6: None,
+        max_prefixes_restart: None,
     };
     // Retried while the server is still starting to accept.
     while client.add_peer(doomed.clone()).await.is_err() {
@@ -1868,6 +1871,9 @@ async fn a_session_that_never_closes_is_reported_at_the_deadline() {
             originated_next_hop_v4: Default::default(),
             originated_next_hop_v6: Default::default(),
             advertisement_interval: None,
+            max_prefixes_v4: None,
+            max_prefixes_v6: None,
+            max_prefixes_restart: None,
         })
         .await
         .expect_err("a change was accepted during shutdown");

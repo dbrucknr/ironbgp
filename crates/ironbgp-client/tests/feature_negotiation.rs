@@ -263,6 +263,9 @@ fn peer(v4: OriginatedNextHop, v6: OriginatedNextHop) -> AddPeerParams {
         originated_next_hop_v4: v4,
         originated_next_hop_v6: v6,
         advertisement_interval: None,
+        max_prefixes_v4: None,
+        max_prefixes_v6: None,
+        max_prefixes_restart: None,
     }
 }
 
@@ -312,6 +315,28 @@ async fn each_dependent_request(features: impl Fn() -> Option<Features>) -> Vec<
             received.count() > 0,
         ));
     }
+
+    // Each maximum-prefix setting on its own (RFC 4486 §4): an older daemon
+    // would ignore it and add the peer with no limit at all. A restart of 0
+    // too, which on its own changes nothing, so that the rule stays simple.
+    let limits: [(Option<u32>, Option<u32>, Option<u16>); 4] = [
+        (Some(100), None, None),
+        (None, Some(100), None),
+        (None, None, Some(30)),
+        (None, None, Some(0)),
+    ];
+    for (v4, v6, restart) in limits {
+        let (mut client, received) = daemon(features()).await;
+        let mut params = peer(REWRITE, REWRITE);
+        params.max_prefixes_v4 = v4;
+        params.max_prefixes_v6 = v6;
+        params.max_prefixes_restart = restart;
+        let result = client.add_peer(params).await;
+        outcomes.push((
+            format!("AddPeer max_prefixes {v4:?}/{v6:?}/{restart:?}: {result:?}"),
+            received.count() > 0,
+        ));
+    }
     outcomes
 }
 
@@ -348,6 +373,7 @@ async fn a_daemon_that_lists_the_features_is_sent_the_requests() {
             proto::Feature::OriginateExactNextHop,
             proto::Feature::PeerOriginatedNextHop,
             proto::Feature::PeerAdvertisementInterval,
+            proto::Feature::PeerMaxPrefixes,
         ])))
     };
     for (outcome, sent) in each_dependent_request(all).await {

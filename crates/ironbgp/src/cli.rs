@@ -210,6 +210,24 @@ pub enum PeerCommands {
         /// toward eBGP.
         #[arg(long, value_name = "SECONDS")]
         advertisement_interval: Option<u16>,
+
+        /// The most IPv4 prefixes the peer may send. One more and the daemon
+        /// closes the session with a Cease NOTIFICATION, "Maximum Number of
+        /// Prefixes Reached" (RFC 4486 section 4). Omit for no IPv4 limit.
+        ///
+        /// As the config file's key of the same name: nothing is taken from
+        /// the file's entry for this address.
+        #[arg(long, value_name = "COUNT")]
+        max_prefixes_v4: Option<u32>,
+
+        /// The same for IPv6, checked independently.
+        #[arg(long, value_name = "COUNT")]
+        max_prefixes_v6: Option<u32>,
+
+        /// Seconds after a prefix limit closes the session at which it is
+        /// started again. Omit, or 0, to keep it down until the `StartPeer` RPC.
+        #[arg(long, value_name = "SECONDS")]
+        max_prefixes_restart: Option<u16>,
     },
 
     /// Remove a BGP peer at runtime without restarting the daemon.
@@ -494,6 +512,9 @@ mod tests {
                     originated_next_hop_v4,
                     originated_next_hop_v6,
                     advertisement_interval,
+                    max_prefixes_v4,
+                    max_prefixes_v6,
+                    max_prefixes_restart,
                 },
         } = cli.command
         {
@@ -516,6 +537,11 @@ mod tests {
             assert!(
                 advertisement_interval.is_none(),
                 "omitted means the daemon's default"
+            );
+            assert_eq!(
+                (max_prefixes_v4, max_prefixes_v6, max_prefixes_restart),
+                (None, None, None),
+                "omitted means no limit"
             );
         } else {
             panic!("expected peer add");
@@ -545,6 +571,12 @@ mod tests {
             "rewrite",
             "--advertisement-interval",
             "0",
+            "--max-prefixes-v4",
+            "1000",
+            "--max-prefixes-v6",
+            "200",
+            "--max-prefixes-restart",
+            "300",
         ]);
         if let Commands::Peer {
             command:
@@ -558,12 +590,18 @@ mod tests {
                     originated_next_hop_v4,
                     originated_next_hop_v6,
                     advertisement_interval,
+                    max_prefixes_v4,
+                    max_prefixes_v6,
+                    max_prefixes_restart,
                 },
         } = cli.command
         {
             assert_eq!(originated_next_hop_v4, Some(OriginatedNextHop::Preserve));
             assert_eq!(originated_next_hop_v6, Some(OriginatedNextHop::Rewrite));
             assert_eq!(advertisement_interval, Some(0));
+            assert_eq!(max_prefixes_v4, Some(1000));
+            assert_eq!(max_prefixes_v6, Some(200));
+            assert_eq!(max_prefixes_restart, Some(300));
             assert_eq!(peer, "10.0.0.3");
             assert_eq!(remote_as, 65003);
             assert_eq!(port, Some(1179));

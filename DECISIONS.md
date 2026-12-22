@@ -6959,8 +6959,12 @@ It is one comparison, not a second queue, so the order of lines is kept.
 writer the call waited for them. It still does: those lines are logged on the
 blocking pool with no lock held, so the thread may wait for room
 (`with_back_pressure`). If the reader takes nothing at all for 1 s, the rest of
-the batch's lines are handled like any other, so a stalled reader costs a batch
-about a second and not its answer. A blocking write shows no progress until all
+the batch's lines are handled like any other, and so are the lines of later
+batches until the reader takes something again. A stalled reader costs one
+batch about a second, and not its answer, however long the stall lasts. (Until
+#709 it cost every batch a second while the reader stayed stalled. At four
+batches in progress at most, that kept the API to about four answers a
+second, and refused the rest.) A blocking write shows no progress until all
 of it is taken, so lines are written at most 4 KiB at a time: a reader of a pipe
 that takes less than that in 1 s counts as stalled.
 

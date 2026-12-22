@@ -397,6 +397,9 @@ impl From<AddPeerParams> for proto::AddPeerRequest {
             originated_next_hop_v4: p.originated_next_hop_v4.into(),
             originated_next_hop_v6: p.originated_next_hop_v6.into(),
             advertisement_interval: p.advertisement_interval.map(u32::from),
+            max_prefixes_v4: p.max_prefixes_v4,
+            max_prefixes_v6: p.max_prefixes_v6,
+            max_prefixes_restart: p.max_prefixes_restart.map(u32::from),
         }
     }
 }
@@ -1707,7 +1710,11 @@ mod tests {
     // ── AddPeerParams → proto::AddPeerRequest ─────────────────────────────────
 
     fn add_peer_request(md5_password: Option<Md5Password>) -> proto::AddPeerRequest {
-        proto::AddPeerRequest::from(AddPeerParams {
+        proto::AddPeerRequest::from(add_peer_params(md5_password))
+    }
+
+    fn add_peer_params(md5_password: Option<Md5Password>) -> AddPeerParams {
+        AddPeerParams {
             address: "10.0.0.1".parse().unwrap(),
             remote_as: 65001,
             port: Some(1179),
@@ -1717,7 +1724,10 @@ mod tests {
             originated_next_hop_v4: Default::default(),
             originated_next_hop_v6: Default::default(),
             advertisement_interval: None,
-        })
+            max_prefixes_v4: None,
+            max_prefixes_v6: None,
+            max_prefixes_restart: None,
+        }
     }
 
     #[test]
@@ -1730,6 +1740,30 @@ mod tests {
         assert_eq!(req.export_default, proto::PolicyAction::Unspecified as i32);
         assert_eq!(req.md5_password, "");
         assert!(format!("{req:?}").contains("md5_password: <unset>"));
+        assert_eq!(
+            (
+                req.max_prefixes_v4,
+                req.max_prefixes_v6,
+                req.max_prefixes_restart
+            ),
+            (None, None, None),
+            "unset is sent as unset: no limit"
+        );
+    }
+
+    /// Issue #170: each maximum-prefix setting reaches the request in its own
+    /// field, the restart widened from 16 bits without change.
+    #[test]
+    fn add_peer_request_carries_the_maximum_prefix_limits() {
+        let req = proto::AddPeerRequest::from(AddPeerParams {
+            max_prefixes_v4: Some(500_000),
+            max_prefixes_v6: Some(100_000),
+            max_prefixes_restart: Some(u16::MAX),
+            ..add_peer_params(None)
+        });
+        assert_eq!(req.max_prefixes_v4, Some(500_000));
+        assert_eq!(req.max_prefixes_v6, Some(100_000));
+        assert_eq!(req.max_prefixes_restart, Some(u32::from(u16::MAX)));
     }
 
     proptest! {

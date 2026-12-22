@@ -101,6 +101,12 @@ struct Queue {
     done: u64,
     /// Moves whenever the output takes anything.
     progress: u64,
+    /// `progress` when a line under back-pressure last gave up on the reader.
+    /// Until it moves, the reader is still stalled, and no other such line
+    /// waits for it: without this each batch's lines waited `STALLED` again,
+    /// and a reader that stopped for a minute cost every batch a second
+    /// (#709).
+    stalled_at: Option<u64>,
     lost: Lost,
     /// The last batch was not all written.
     failing: bool,
@@ -123,7 +129,8 @@ thread_local! {
 /// Runs `log`, whose lines wait for room in the queue instead of being
 /// dropped, as long as the log's reader keeps reading. Once it has taken
 /// nothing for a second (`STALLED`) the rest of `log`'s lines are treated as
-/// any other.
+/// any other, and so are the lines of later calls until the reader takes
+/// something again.
 ///
 /// For a bulk of lines an operator asked for, written off the async workers
 /// and with no lock held (the per-route lines of a batch, ADR-080): they are
@@ -223,10 +230,15 @@ impl LogQueue {
         let (_in_use, mut q) = self.lock();
         while BACK_PRESSURE.get() && !self.fits(&q, level, line) {
             let seen = q.progress;
+            if q.stalled_at == Some(seen) {
+                BACK_PRESSURE.set(false);
+                break;
+            }
             let (after, timed_out) =
                 wait_while(&self.moved, q, Some(STALLED), |q| q.progress == seen);
             q = after;
             if timed_out {
+                q.stalled_at = Some(seen);
                 BACK_PRESSURE.set(false);
             }
         }

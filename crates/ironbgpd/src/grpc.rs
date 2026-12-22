@@ -401,6 +401,21 @@ struct PeerServiceImpl {
     stop_senders: Arc<Mutex<HashMap<IpAddr, mpsc::Sender<SessionCommand>>>>,
 }
 
+/// The peer service over `state` and `cmd_tx`, for tests elsewhere in the
+/// crate that drive an RPC into the real command processor.
+#[cfg(test)]
+pub(crate) fn peer_service_for_tests(
+    state: Arc<tokio::sync::RwLock<DaemonState>>,
+    cmd_tx: mpsc::Sender<DaemonCommand>,
+    stop_senders: Arc<Mutex<HashMap<IpAddr, mpsc::Sender<SessionCommand>>>>,
+) -> impl PeerService {
+    PeerServiceImpl {
+        state,
+        cmd_tx,
+        stop_senders,
+    }
+}
+
 /// Renders an RFC 9234 [`ironbgp_types::Role`] the same way as `PeerConfig.role`'s TOML
 /// values (`"provider"`, `"rs"`, `"rs_client"`, `"customer"`, `"peer"`), so
 /// gRPC/CLI output matches what an operator wrote in config.
@@ -723,6 +738,21 @@ impl PeerService for PeerServiceImpl {
             })
             .transpose()?;
 
+        // RFC 4486 §4, as the config file's keys of the same names. The
+        // restart wait is 16 bits there, so a larger one is refused here
+        // rather than cut short.
+        let max_prefixes_restart = req
+            .max_prefixes_restart
+            .map(|secs| {
+                u16::try_from(secs).map_err(|_| {
+                    Status::invalid_argument(format!(
+                        "max_prefixes_restart: {secs} is over the {} seconds allowed",
+                        u16::MAX
+                    ))
+                })
+            })
+            .transpose()?;
+
         let peer = crate::config::PeerConfig {
             ebgp_multihop: None,
             ttl_security_hops: None,
@@ -741,9 +771,9 @@ impl PeerService for PeerServiceImpl {
             shutdown_message: None,
             connect_retry_time: None,
             advertisement_interval,
-            max_prefixes_v4: None,
-            max_prefixes_v6: None,
-            max_prefixes_restart: None,
+            max_prefixes_v4: req.max_prefixes_v4,
+            max_prefixes_v6: req.max_prefixes_v6,
+            max_prefixes_restart,
             idle_hold_time: None,
             max_idle_hold_time: None,
             automatic_retry_limit: None,
@@ -1674,6 +1704,7 @@ pub(crate) const FEATURES: &[proto::Feature] = &[
     proto::Feature::PeerAdvertisementInterval,
     proto::Feature::OriginationLimits,
     proto::Feature::ExpectDaemonInstance,
+    proto::Feature::PeerMaxPrefixes,
 ];
 
 #[derive(Clone, Copy, Default)]
@@ -4148,6 +4179,96 @@ mod tests {
                 err.message()
             );
             assert_eq!(sent, None, "{interval}: no peer may be added");
+        }
+    }
+
+    /// Issue #170: the maximum-prefix limits (RFC 4486 §4, "a locally
+    /// configured upper bound") reach the daemon as the request gives them,
+    /// per family, and unset stays unset (no limit). Before the fix the
+    /// handler wrote `None` for all three whatever the request said.
+    #[tokio::test]
+    async fn add_peer_passes_the_maximum_prefix_limits_to_the_daemon() {
+        type Limits = (Option<u32>, Option<u32>, Option<u16>);
+        let add = |v4: Option<u32>, v6: Option<u32>, restart: Option<u32>| async move {
+            let (cmd_tx, mut cmd_rx) = mpsc::channel(4);
+            let svc = PeerServiceImpl {
+                state: arc_state(65001, &[]),
+                cmd_tx,
+                stop_senders: noop_stop_senders(),
+            };
+            let result = svc
+                .add_peer(Request::new(AddPeerRequest {
+                    address: "10.0.0.2".into(),
+                    remote_as: 65002,
+                    max_prefixes_v4: v4,
+                    max_prefixes_v6: v6,
+                    max_prefixes_restart: restart,
+                    ..Default::default()
+                }))
+                .await;
+            let sent: Option<Limits> = match cmd_rx.try_recv() {
+                Ok(DaemonCommand::AddPeer(cfg)) => Some((
+                    cfg.max_prefixes_v4,
+                    cfg.max_prefixes_v6,
+                    cfg.max_prefixes_restart,
+                )),
+                _ => None,
+            };
+            (result.map(|_| ()), sent)
+        };
+        // Each family on its own, so that one cannot stand in for the other;
+        // 0 and the widest values the config file's types hold pass as given.
+        for (v4, v6, restart, expected) in [
+            (None, None, None, (None, None, None)),
+            (Some(10), None, None, (Some(10), None, None)),
+            (None, Some(20), None, (None, Some(20), None)),
+            (Some(10), Some(20), Some(30), (Some(10), Some(20), Some(30))),
+            (Some(0), Some(0), Some(0), (Some(0), Some(0), Some(0))),
+            (
+                Some(u32::MAX),
+                Some(u32::MAX),
+                Some(u32::from(u16::MAX)),
+                (Some(u32::MAX), Some(u32::MAX), Some(u16::MAX)),
+            ),
+        ] {
+            let (result, sent) = add(v4, v6, restart).await;
+            result.expect("accepted");
+            assert_eq!(sent, Some(expected), "{v4:?} {v6:?} {restart:?}");
+        }
+    }
+
+    /// `max_prefixes_restart` is 16 bits in the config file (u16 seconds), so
+    /// a larger value is refused, not cut to a shorter wait, and nothing is
+    /// added: the error path of #170.
+    #[tokio::test]
+    async fn add_peer_refuses_a_maximum_prefix_restart_past_16_bits() {
+        for restart in [u32::from(u16::MAX) + 1, u32::MAX] {
+            let (cmd_tx, mut cmd_rx) = mpsc::channel(4);
+            let svc = PeerServiceImpl {
+                state: arc_state(65001, &[]),
+                cmd_tx,
+                stop_senders: noop_stop_senders(),
+            };
+            let err = svc
+                .add_peer(Request::new(AddPeerRequest {
+                    address: "10.0.0.2".into(),
+                    remote_as: 65002,
+                    max_prefixes_v4: Some(10),
+                    max_prefixes_restart: Some(restart),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument, "{restart}");
+            assert!(
+                err.message().contains("max_prefixes_restart"),
+                "{restart}: {}",
+                err.message()
+            );
+            assert!(
+                cmd_rx.try_recv().is_err(),
+                "{restart}: no peer may be added"
+            );
         }
     }
 

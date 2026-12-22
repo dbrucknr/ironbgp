@@ -435,7 +435,9 @@ has the reasoning).
 **`max_prefixes_v4/_v6`.** Over the limit, the session is closed with Cease /
 Maximum Number of Prefixes Reached (inside a Hard Reset where both sides set
 "N") and **stays down** until `StartPeer` or a
-daemon restart, unless `max_prefixes_restart` (seconds) is set.
+daemon restart, unless `max_prefixes_restart` (seconds) is set. `AddPeer` takes
+the same three settings (`FEATURE_PEER_MAX_PREFIXES`); a peer removed and added
+again over the API has only the limits that request gives.
 
 **Settings to add when they apply:**
 
@@ -1273,7 +1275,7 @@ issues are on [GitHub](https://github.com/dbrucknr/ironbgp/issues).
 - `AddPeer` answers before the peer is applied and saved, so a save failure is
   seen only in the log and `ironbgpd_sidecar_write_failures_total`
   ([#182](https://github.com/dbrucknr/ironbgp/issues/182)). It cannot set hold
-  time, ConnectRetry, prefix limits, the stale timer, multihop or GTSM: such
+  time, ConnectRetry, the stale timer, multihop or GTSM: such
   peers must be in the file ([#170](https://github.com/dbrucknr/ironbgp/issues/170)).
 - There is no configuration reload or `UpdatePeer`
   ([#244](https://github.com/dbrucknr/ironbgp/issues/244)): changes are
