@@ -773,6 +773,22 @@ scan release images/dependencies, document required Linux capabilities, and run
 the container as a non-root user where feasible. Pin base images by digest for
 reproducible releases and document the minimum writable filesystem paths.
 
+**Status:** Open, [#239](https://github.com/dbrucknr/ironbgp/issues/239). The
+least-privilege runtime part is done ([ADR-102](DECISIONS.md#adr-102--the-container-image-runs-as-a-non-root-user-and-raises-two-file-capabilities-itself)): the image runs as `10179:10179`, not
+root; its binary holds `CAP_NET_BIND_SERVICE` and `CAP_NET_ADMIN` as permitted
+file capabilities, which the daemon makes effective only where the runtime
+grants them; and the [deploy guide](docs/src/deploy/index.md#privileges)
+documents the capabilities and the writable directories (`/etc/ironbgpd`,
+`/var/lib/ironbgpd`). `tools/ironbgp-e2e/tests/image_user.rs` checks the
+image's user, each thread's capabilities under three grants, binding 179 where
+ports below 1024 are privileged, and a kernel route installed as that user.
+Not settled: whether `no-new-privileges` withholds the file capabilities
+(prctl(2) says so; one Docker 29.10 test kept them). The e2e harnesses and the
+labs still run the daemon as root.
+
+Remaining: checksums, signed provenance, an SBOM and scanning for the
+release binaries and image, and base images pinned by digest.
+
 ### PR-10: Reconcile observed and actual kernel forwarding state
 
 The existing FIB metric is derived from operations the daemon believes

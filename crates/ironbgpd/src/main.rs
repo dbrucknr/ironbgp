@@ -43,8 +43,23 @@ const USAGE: &str = "usage: ironbgpd <config.toml>\n       \
                      ironbgpd check <config.toml>\n       \
                      ironbgpd sidecar check|export|restore ...";
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    // Before the runtime starts a thread: capabilities belong to a thread,
+    // and a thread starts with those of the thread that made it
+    // (`ironbgp_sys::capabilities`). The container image grants these as
+    // permitted, not effective, file capabilities (#239).
+    let capabilities = ironbgp_sys::raise_capabilities(&[
+        ironbgp_sys::Capability::NetBindService,
+        ironbgp_sys::Capability::NetAdmin,
+    ]);
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("build the Tokio runtime")
+        .block_on(run(capabilities));
+}
+
+async fn run(capabilities: std::io::Result<ironbgp_sys::CapabilitySets>) {
     let mut args = std::env::args().skip(1);
     let path = args.next().unwrap_or_else(|| {
         eprintln!("{USAGE}");
@@ -75,6 +90,7 @@ async fn main() {
     // From here the process ends through `log_output::exit` or `refuse`, or
     // by unwinding, each of which writes out what has been logged (ADR-094).
     let _flush = start_log();
+    log_capabilities(&capabilities);
 
     #[cfg(feature = "dhat-heap")]
     write_heap_profile_on_signal();
@@ -118,6 +134,24 @@ async fn main() {
     // Returns if startup fails, something required is lost, or it is asked to
     // stop.
     log_output::exit(exit_status(daemon::run(cfg, management, stop).await));
+}
+
+/// Says which of the capabilities the daemon uses it holds. INFO: without
+/// one, the bind or kernel write that needs it fails and says so itself.
+fn log_capabilities(capabilities: &std::io::Result<ironbgp_sys::CapabilitySets>) {
+    use ironbgp_sys::Capability::{NetAdmin, NetBindService};
+    match capabilities {
+        Ok(sets) => tracing::info!(
+            net_bind_service = sets.is_effective(NetBindService),
+            net_admin = sets.is_effective(NetAdmin),
+            "effective capabilities"
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {}
+        Err(e) => tracing::warn!(
+            "could not make the permitted capabilities effective ({e}); binding \
+             port 179 or writing kernel routes may fail"
+        ),
+    }
 }
 
 /// Starts the daemon's log. The panic hook comes first, so that a log that

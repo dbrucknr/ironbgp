@@ -59,9 +59,9 @@ use ironbgp_client::{
     types::{Origin, OriginateRouteParams, ReplayOutcome},
 };
 use ironbgp_e2e::{
-    BIRD_IMAGE, ContainerGuard, DockerNetwork, IRONBGPD_GRPC_PORT, IRONBGPD_IMAGE, SubnetPool,
-    alloc_grpc_port, alloc_test_id, bird_ip, bird_ironbgpd_ip, docker_start, image_reference,
-    wait_container_healthy, wait_for_established,
+    BIRD_IMAGE, ContainerGuard, DockerNetwork, HARNESS_DAEMON_USER, IRONBGPD_GRPC_PORT,
+    IRONBGPD_IMAGE, SubnetPool, alloc_grpc_port, alloc_test_id, bird_ip, bird_ironbgpd_ip,
+    docker_start, image_reference, wait_container_healthy, wait_for_established,
 };
 use tempfile::NamedTempFile;
 
@@ -564,6 +564,7 @@ fn start_daemon(
             &format!("--name=ironbgpd-fstate-{test_id}"),
             &format!("--network={}", network.name()),
             &format!("--ip={address}"),
+            &format!("--user={HARNESS_DAEMON_USER}"),
             &format!(
                 "--volume={}:/etc/ironbgpd.toml",
                 cfg.path().to_str().unwrap()

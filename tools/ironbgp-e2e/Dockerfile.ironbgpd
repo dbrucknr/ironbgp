@@ -332,6 +332,34 @@ COPY --from=builder /workspace/target/${CARGO_PROFILE}/ironbgpd /usr/local/bin/i
 COPY --from=builder /workspace/target/${CARGO_PROFILE}/ironbgp /usr/local/bin/ironbgp
 COPY --chmod=755 tools/ironbgp-e2e/ironbgpd-healthcheck.sh /usr/local/bin/ironbgpd-healthcheck
 
+# Not root (#239): a fixed numeric user and group, so that a volume's owner
+# can be set before the container first starts and `runAsUser` and
+# `runAsNonRoot` checks have a number to compare. The daemon writes its state
+# beside its configuration file unless told otherwise (`fib_journal`,
+# `planned_restart_record`, `originated_route_store`, and the sidecar of
+# dynamic peers, which has no setting), so the user owns /etc/ironbgpd, where
+# a configuration file mounted on its own then keeps that state, and
+# /var/lib/ironbgpd, for state that must outlive the container
+# (`restart_marker`).
+#
+# Capabilities: CAP_NET_BIND_SERVICE to listen on 179, CAP_NET_ADMIN to write
+# kernel routes. A process that is not root gets none from the runtime's
+# --cap-add or cap_add (they reach only its bounding set), so the binary
+# carries them as file capabilities, permitted but not effective (`=p`), and
+# raises them itself at startup (ironbgp_sys::capabilities). With the
+# effective bit (`=ep`) instead, the kernel would refuse to start it in any
+# container whose bounding set lacks NET_ADMIN, which a daemon with
+# `fib_install = false` does not need. The runtime still decides: only what
+# it leaves in the bounding set can be raised. setcap comes from libcap2-bin,
+# which iproute2 depends on.
+RUN groupadd --system --gid 10179 ironbgpd \
+    && useradd --system --uid 10179 --gid ironbgpd \
+        --home-dir /var/lib/ironbgpd --no-create-home --shell /usr/sbin/nologin ironbgpd \
+    && install -d -o ironbgpd -g ironbgpd -m 0750 /etc/ironbgpd /var/lib/ironbgpd \
+    && setcap cap_net_admin,cap_net_bind_service=p /usr/local/bin/ironbgpd
+USER 10179:10179
+WORKDIR /var/lib/ironbgpd
+
 # 50051 — the gRPC management API, at ironbgpd's default `grpc_port`. It listens
 # on loopback inside the container unless `[daemon.management] address` says
 # otherwise, and refuses any other address without mutual TLS or an explicit

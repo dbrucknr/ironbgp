@@ -35,6 +35,10 @@ topology:
     speaker:
       kind: linux
       image: ${IRONBGP_LAB_SPEAKER_IMAGE:=ironbgp-e2e:latest}
+      # Root, not the image's own user (#239): the lab keeps the daemon's
+      # state beside /lab/ironbgpd.toml, and its scripts change the
+      # container's interfaces.
+      user: "0"
       network-mode: container:netns
       entrypoint: sh /lab/entrypoint.sh
       binds:

@@ -36,9 +36,11 @@ services:
       context: ../..
       dockerfile: tools/ironbgp-e2e/Dockerfile.ironbgpd
     image: ironbgp-e2e:${IRONBGP_E2E_IMAGE_TAG:-latest}
+    # Into /etc/ironbgpd, which the image's (unprivileged) user owns: the
+    # daemon keeps its route journal and other state beside the file.
     volumes:
-      - ./fixtures/ironbgpd.toml:/etc/ironbgpd.toml:ro
-    command: ["/etc/ironbgpd.toml"]
+      - ./fixtures/ironbgpd.toml:/etc/ironbgpd/ironbgpd.toml:ro
+    command: ["/etc/ironbgpd/ironbgpd.toml"]
     ports:
       # Expose the gRPC management API to the host for manual inspection.
       # HTTP/2 is unaffected by the macOS Docker Desktop TCP proxy.

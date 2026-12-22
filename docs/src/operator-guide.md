@@ -140,6 +140,7 @@ so its argument is the configuration path:
 
 ```sh
 docker run -d --name ironbgpd --network host \
+  --user "$(id -u ironbgpd):$(id -g ironbgpd)" \
   -v /etc/ironbgpd:/etc/ironbgpd \
   ghcr.io/dbrucknr/ironbgp:main /etc/ironbgpd/ironbgpd.toml
 ```
@@ -174,9 +175,13 @@ published and no address wider than loopback
 ([details](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#health-and-supervision)).
 The directory is
 mounted read-write because the daemon writes its
-[saved state](#persistent-state) beside the configuration. Add `NET_ADMIN`
-only if the container should install kernel routes; binding port 179 inside a
-container is allowed by Docker's default capabilities. More:
+[saved state](#persistent-state) beside the configuration. The image does not
+run as root: its own user is `10179:10179`, and `--user` above runs it as the
+host's `ironbgpd` user ([below](#user-directories-permissions)) instead, which
+owns the directory. Add `NET_ADMIN` only if the container should install kernel
+routes; Docker's default capabilities include the one for binding port 179.
+Which capabilities the image can use, and when it cannot:
+[Privileges](deploy/index.md#privileges). More:
 [Topologies](topologies/index.md#ironbgpd-and-gobgp-in-docker-compose).
 
 ### User, directories, permissions
