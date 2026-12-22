@@ -197,6 +197,21 @@ fn the_originated_sets_follow_the_local_candidates() {
     state.check_originated_routes();
     state.withdraw_originated_routes(&[Nlri::new(Ipv4Addr::new(203, 0, 113, 1), 32).unwrap()]);
     state.check_originated_routes();
+
+    // A local candidate the set does not name: every set entry has its
+    // candidate, but the counts differ.
+    let mut extra = daemon(|a| a);
+    extra.originate_route(route(2));
+    let _ = extra.rib_insert_v4(PeerId::from(super::LOCAL_ORIGIN_PEER), route(7));
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        extra.check_originated_routes();
+    }));
+    assert!(
+        caught.is_err(),
+        "a local candidate the set misses is reported"
+    );
+
+    // A set entry with no candidate behind it.
     std::sync::Arc::make_mut(&mut state.rib)
         .originated_routes
         .insert(Nlri::new(Ipv4Addr::new(203, 0, 113, 9), 32).unwrap());
