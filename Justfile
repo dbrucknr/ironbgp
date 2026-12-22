@@ -618,7 +618,7 @@ loadtest mrt_file='' *args:
 # replays a different collector peer's view, then a peer drops and returns,
 # withdraws, and replaces its routes), and requires identical Loc-RIB and peer
 # counters after every phase. See tools/ironbgp-loadtest/src/bin/equivalence.rs.
-# Extra arguments pass through, e.g. to also compare what a peer is sent:
+# Extra arguments pass through, e.g. to also compare everything a peer is sent:
 #   just equivalence ./latest-bview.gz main --limit 300 --observer
 #
 # Check that this tree behaves exactly like a git ref (default main) on a real table
@@ -638,6 +638,30 @@ equivalence mrt_file='' ref='main' *args:
     ./target/release/equivalence --mrt "{{mrt_file}}" \
         --baseline-bin target/equivalence/baseline-target/release/ironbgpd \
         --candidate-bin target/release/ironbgpd {{args}}
+
+# `just equivalence … --churn`: the observer peer's whole UPDATE stream is
+# compared (per prefix, every announcement's exact attribute bytes and every
+# withdrawal, step by step), through extra phases: an export-policy change
+# toward it and a Graceful Restart of a loader. A full table takes minutes;
+# `--limit 200000` is quicker. See tools/ironbgp-loadtest/README.md.
+#
+# Check that this tree sends peers exactly what a git ref (default main) sends
+wire-diff mrt_file='' ref='main' *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ -z "{{mrt_file}}" ]; then
+        echo "Usage: just wire-diff ./latest-bview.gz [git-ref] [equivalence options…]"
+        exit 1
+    fi
+    just equivalence "{{mrt_file}}" "{{ref}}" --churn {{args}}
+
+# Patches one community onto one prefix in a throwaway worktree of `ref`
+# (default HEAD) and passes only if `wire-diff`'s comparison reports it.
+# See scripts/wire-diff-control.sh.
+#
+# Negative control: show that wire-diff catches one changed community
+wire-diff-control mrt_file='' ref='HEAD' *args:
+    ./scripts/wire-diff-control.sh "{{mrt_file}}" "{{ref}}" {{args}}
 
 # The current releases, not the e2e suite's Debian packages.
 #

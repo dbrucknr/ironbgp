@@ -106,7 +106,7 @@ test = false
 doc = false
 
 # The received-attribute interner against routes keeping their own sets
-# (ADR-102): values, aliasing under in-place rewrites, and release
+# (ADR-103): values, aliasing under in-place rewrites, and release
 [[bin]]
 name = "rib_interner"
 path = "fuzz_targets/rib_interner.rs"
