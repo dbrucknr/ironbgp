@@ -1115,6 +1115,17 @@ mod tests {
         assert_eq!(rib.len(), 0);
     }
 
+    /// The corruption the daemon's negative control uses is seen by the
+    /// audit.
+    #[test]
+    fn a_corrupted_peer_slot_fails_the_audit() {
+        let mut rib: LocRib<Ipv4Addr> = LocRib::new();
+        rib.insert(peer(1), route("10.0.0.0/8"), &AlwaysReachable);
+        assert_eq!(rib.consistency(), Ok(()));
+        rib.corrupt_peer_slot_for_test(&peer(1));
+        assert!(rib.consistency().is_err());
+    }
+
     /// ADR-104: a prefix's only candidate is stored inline, a second spills
     /// the list to the heap, and removing it brings the list back inline.
     #[test]
