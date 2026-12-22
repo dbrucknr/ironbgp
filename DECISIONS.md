@@ -3468,7 +3468,7 @@ chunks (ADR-033). What the controller relies on is that an answered batch is ful
 applied, that a refused one changed nothing, and that anything else is an unknown
 outcome it reconciles. All three still hold.
 
-*Amendment proposed 2026-12-19 (#673, ADR-101):* "Nothing reads two prefixes together" is true
+*Amendment 2026-12-19, accepted 2026-12-21 (#673, ADR-101):* "Nothing reads two prefixes together" is true
 inside this daemon and false at the router, which forwards by longest prefix match over all
 the routes it holds. A batch still need not be atomic, but the order between overlapping
 routes matters: ADR-101 says what a peer is promised.
@@ -5577,7 +5577,7 @@ the matching domains were unregistered. That check was a search, not legal clear
 **Status:** Accepted (issue #281). *Reconfirmed 2026-12-12 (#523):* the figures below were
 measured without the originated-route store; with it, the one-hold bound this ADR builds on
 did not hold until ADR-064's amendment of that date. The decision is unchanged.
-*Amendment proposed 2026-12-19 (#673, ADR-101):* "decides nothing about what a peer ends up
+*Amendment 2026-12-19, accepted 2026-12-21 (#673, ADR-101):* "decides nothing about what a peer ends up
 holding", below, is true of the final table only. A router forwards by longest prefix match
 at every moment, so a withdrawal sent ahead of the routes that replace it uncovers their
 addresses. Under ADR-101 a single withdrawal still goes ahead of the backlog, except of the
@@ -7514,10 +7514,17 @@ removed and the PINGs removed.
 ## ADR-101 — Overlapping routes: an address stays covered while one route replaces another
 
 **Date:** 2026-12-19
-**Status:** Proposed (issue #673, found by #607). The promise is the owner's decision of
-2026-12-19, with two exceptions still to be decided. The rules are approved and implemented, the
-two exceptions as proposed. The cost of the index is still to be measured (open question 3). Amends
-ADR-064 and ADR-082.
+**Status:** Accepted (issue #673, found by #607). The promise is the owner's decision of
+2026-12-19, reworded and its two exceptions decided by the owner on 2026-12-21. The rules are
+implemented. The cost of the index is measured, and its fix (#706) is still to be measured (open
+question 3). Amends ADR-064 and ADR-082.
+
+> **What this promises, and what it does not.** Coverage never lapses: a covering route is in
+> place at the peer before a more-specific route that relied on it is withdrawn or replaced.
+> **There is no ordering between changes of the same type beyond what that needs**: two
+> announcements, or two withdrawals, can reach the peer in either order (the owner decided against
+> adding it). So an exemption (a more-specific route that lets an address through a block around
+> it) can arrive after the block, or the block after the exemption is withdrawn. See "Not promised".
 
 ### What prompted it
 
@@ -7578,9 +7585,12 @@ announcements", `internal/pkg/table/message.go`).
 
 ### The promise
 
-The owner's decision: **"When routes overlap, a peer receives the changes in the order the
-controller made them."** Its purpose: an address covered by every desired set, from what the
-peer holds to the latest, is covered after every UPDATE.
+The owner's decision, reworded on 2026-12-21: **coverage never lapses. A covering route is in
+place at the peer before a more-specific route that relied on it is withdrawn or replaced.** An
+address covered by every desired set, from what the peer holds to the latest, is covered after
+every UPDATE. The first wording, that a peer receives the changes to overlapping routes "in the
+order the controller made them", promised more than this: it would also have ordered two
+announcements, or two withdrawals, which the owner decided not to do.
 
 The daemon keeps prefixes, not versions: a prefix changed five times while it waits is sent
 once, as it is then. Some changes are therefore never sent, and "the order of the changes"
@@ -7598,17 +7608,28 @@ first makes its own gap, and gets it without delay.
 
 **Not promised:**
 
-- *The order of two announcements, or of two withdrawals.* **Awaiting the owner's decision.**
-  This matters to one pattern: a more specific route that **exempts** an address from a block
+- *The order of two announcements, or of two withdrawals.* **Decided by the owner (2026-12-21):
+  not promised**, and no ordering is added for it. This matters to one pattern: a more specific route that **exempts** an address from a block
   around it. The block can arrive before the exemption, and an exemption can go before the
   block. An initial dump does so already, since it runs in prefix order. A controller that must
   never block an address should not cover it, but announce the pieces around it.
-- *New attributes held by `advertisement_interval`.* **Awaiting the owner's decision.** Where a
-  peer has that setting (none has by default), a change to a route it holds can wait up to the
-  interval, 600 s at most. A withdrawal does not wait for it: the peer still holds the older
-  version, so the address is covered. Plainly: **if that older version does not block, the
-  address is not blocked for up to the interval**, although the controller made the covering
-  route block first.
+- *New attributes held by `advertisement_interval`.* **Decided by the owner (2026-12-21): a
+  withdrawal does not wait for them.** Where a peer has that setting (none has by default: the
+  default is 0, ADR-091, so default setups are unaffected), a change to a route it holds can wait
+  up to the interval, 600 s at most. A withdrawal of a more-specific route does not wait for it:
+  the peer still holds the older version of the covering route, so the address is covered.
+  Plainly: **if that older version does not block, the address is not blocked for up to the
+  interval**, although the controller made the covering route block first.
+
+  This rests on withdrawals not being held by the interval at all (ADR-091), which is a
+  **documented deviation from RFC 4271**, not compliance with it. RFC 4271 §9.2.1.1 applies the
+  interval to withdrawals too: "Two UPDATE messages sent by a BGP speaker to a peer that advertise
+  feasible routes and/or withdrawal of unfeasible routes to some common set of destinations MUST
+  be separated by at least MinRouteAdvertisementIntervalTimer." It was RFC 1771 §9.2.3.1 that
+  exempted them: "To avoid long-lived black holes, the procedure does not apply to the explicit
+  withdrawal of unfeasible routes (that is, routes whose destinations (expressed as IP prefixes)
+  are listed in the WITHDRAWN ROUTES field of an UPDATE message)." RFC 4271 dropped that sentence
+  (both texts read 2026-12-22). The deviation is recorded in `crates/ironbgpd/RFC.md` §9.2.1.1.
 - *The attributes in between.* An address may meet the latest version of a route where the
   controller's order would have given an older one.
 - *A route this peer is not sent*: rejected by export policy, with a next hop that does not
@@ -7876,10 +7897,11 @@ and memory with a large load pending. No figure is claimed here.
 ### Open questions
 
 1. **Exemptions** (owner). Should an announcement also wait for an earlier overlapping announcement,
-   and a withdrawal for an earlier overlapping withdrawal? The owner's words cover it; the purpose
-   stated with them does not need it. Proposed: no.
+   and a withdrawal for an earlier overlapping withdrawal? **Decided 2026-12-21: no.** The promise
+   was reworded to the coverage invariant, which does not need it.
 2. **`advertisement_interval`** (owner). May a withdrawal go while the covering route's new
-   attributes are held? Proposed: yes, as stated under "Not promised".
+   attributes are held? **Decided 2026-12-21: yes**, as stated under "Not promised", where the
+   deviation from RFC 4271 §9.2.1.1 it rests on is recorded.
 3. **The cost of the index.** Measured (#706): 9–10% of a full-table send, from the walk's own
    prefixes. Those are now noted instead (see "What a walk marks"). Acceptable if the
    measurements of that change, on a quiet machine, bring the send back within noise.
