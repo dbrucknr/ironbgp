@@ -134,8 +134,8 @@ At 1M routes the table reached both receivers in 1.21 s from ironbgpd and
   21.3 s. To do it, it uses 7 times ironbgpd's CPU (198 s against 28.3 s) and
   3 times its memory (7,185 MiB against 2,369 MiB). ironbgpd's event loop
   runs on one core. GoBGP spreads its work over many: on average, more than
-  10 of the 16 hardware threads it was given. On a machine with fewer cores,
-  its lead would shrink.
+  10 of the 16 hardware threads it was given. How its lead changes with fewer
+  cores was not measured.
 - **ironbgpd uses the least CPU at every peer count**: 1.2 s, 10.9 s and
   28.3 s. BIRD, the next lowest, uses 1.6 s, 15.4 s and 45.8 s.
 - **BIRD uses the least memory at every peer count**: 401 MiB, 844 MiB and
