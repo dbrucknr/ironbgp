@@ -265,7 +265,7 @@ use std::time::{Duration, Instant};
 use ironbgp_rib::UnsentIndex;
 use ironbgp_types::{IpAddress, Nlri};
 
-use super::overlap::{Fault, Waiting, fault};
+use super::overlap::{Fault, Unsent, UnsentView, Waiting, fault};
 
 /// T: the longest a pump, walk steps included, keeps the state lock. See the
 /// module documentation.
@@ -1069,7 +1069,7 @@ impl<A: IpAddress> DirtySet<A> {
     /// Drops the batch checkpoints before the one that covers the oldest
     /// pending prefix: found by a binary search, and dropped at once, however
     /// many batches went since the last call.
-    fn trim_front(&mut self) {
+    pub(crate) fn trim_front(&mut self) {
         let Some(front) = self.peek_oldest_seq() else {
             self.marked_at.clear();
             return;
@@ -1131,6 +1131,15 @@ impl<A: IpAddress> DirtySet<A> {
         before: Option<u64>,
     ) -> impl Iterator<Item = (Nlri<A>, Entry)> + '_ {
         self.trim_front();
+        self.offered_before(before)
+    }
+
+    /// [`pending_before`](Self::pending_before) without dropping the batch
+    /// times first ([`trim_front`](Self::trim_front)).
+    pub(crate) fn offered_before(
+        &self,
+        before: Option<u64>,
+    ) -> impl Iterator<Item = (Nlri<A>, Entry)> + '_ {
         let entries = &self.entries;
         let lookup = move |nlri: &Nlri<A>| {
             let entry = entries.get(nlri).copied();
@@ -1359,8 +1368,9 @@ pub(crate) struct FamilyQueue<A: IpAddress> {
     pub(crate) policy_at: u64,
     /// The announcements owed, each with since when, for [`super::overlap`].
     /// Exactly the prefixes for which `AdjRibOut::owes` says so, whenever the
-    /// coalescing buffers have been applied.
-    pub(crate) unsent: UnsentIndex<A>,
+    /// coalescing buffers have been applied: in the index, or noted by a walk
+    /// and taken in when anything asks ([`Unsent`]).
+    pub(crate) unsent: Unsent<A>,
     /// The withdrawals that wait for overlapping announcements, taking turns.
     pub(crate) waiting: Waiting<A>,
     /// Changes whenever a pass begins or takes an earlier time: what there is
@@ -1406,7 +1416,7 @@ impl<A: IpAddress> Default for FamilyQueue<A> {
             clock: 0,
             end_of_rib_at: 0,
             policy_at: 0,
-            unsent: UnsentIndex::new(),
+            unsent: Unsent::default(),
             waiting: Waiting::default(),
             passes_seen: 0,
             changed_ahead: ironbgp_rib::growing::GrowingMap::new(),
@@ -1733,28 +1743,33 @@ impl<A: IpAddress> FamilyQueue<A> {
     /// iterator.
     pub(crate) fn pending_of(&mut self, work: Work) -> impl Iterator<Item = (Nlri<A>, Entry)> + '_ {
         let (set, horizon, _) = self.source(work);
-        set.pending_before(horizon)
+        set.offered_before(horizon)
     }
 
     /// The set that the prefixes of `work` are read from, oldest first, and the
     /// `seq` before which they may be sent now (see
     /// [`can_send`](Self::can_send)); and the index, which its reader asks
     /// about each withdrawal meanwhile.
-    pub(crate) fn source(
-        &mut self,
-        work: Work,
-    ) -> (&mut DirtySet<A>, Option<u64>, &UnsentIndex<A>) {
+    pub(crate) fn source(&mut self, work: Work) -> (&DirtySet<A>, Option<u64>, UnsentView<'_, A>) {
         let horizon = match (work, self.end_of_rib) {
             (Work::Walk, EndOfRib::Due { after }) if !self.awaiting_replay => {
                 self.end_of_rib_horizon(after)
             }
             _ => None,
         };
+        match work {
+            Work::Walk => self.walked.trim_front(),
+            Work::Later | Work::Waiting => self.changes.trim_front(),
+        }
         let set = match work {
-            Work::Walk => &mut self.walked,
-            Work::Later | Work::Waiting => &mut self.changes,
+            Work::Walk => &self.walked,
+            Work::Later | Work::Waiting => &self.changes,
         };
-        (set, horizon, &self.unsent)
+        let view = UnsentView {
+            walked: &self.walked,
+            unsent: &mut self.unsent,
+        };
+        (set, horizon, view)
     }
 
     /// Whether [`source`](Self::source) would offer anything of `work` now:
@@ -1764,9 +1779,11 @@ impl<A: IpAddress> FamilyQueue<A> {
     pub(crate) fn can_send(&mut self, work: Work) -> bool {
         match (work, self.end_of_rib) {
             (Work::Walk, EndOfRib::Due { after }) if !self.awaiting_replay => {
+                // Walked prefixes first: what End-of-RIB needs is asked of
+                // the index, which takes in what the walk noted (`Unsent`).
                 let horizon = self.end_of_rib_horizon(after);
-                self.end_of_rib_needs().next().is_some()
-                    || self.walked.pending_before(horizon).next().is_some()
+                self.walked.pending_before(horizon).next().is_some()
+                    || self.end_of_rib_needs().next().is_some()
             }
             _ => self.has(work),
         }
@@ -1791,7 +1808,9 @@ impl<A: IpAddress> FamilyQueue<A> {
     /// none is owed.
     pub(crate) fn remove(&mut self, nlri: &Nlri<A>) {
         self.waiting.remove(nlri);
-        if self.walked.remove(nlri).is_none() {
+        if self.walked.remove(nlri).is_some() {
+            self.unsent.left(&self.walked);
+        } else {
             self.changes.remove(nlri);
         }
     }

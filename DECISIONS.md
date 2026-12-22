@@ -7697,7 +7697,9 @@ list, no cursor and nothing to keep up to date: each time its turn comes, it ask
    a later operation goes that way. So both rules cost at most one path, 32 steps or 128,
    whatever the number of routes inside the block or pending.
    A prefix enters when it is marked as owed an announcement, and leaves when that is sent or
-   withdrawn. A step's announcements enter before its withdrawals take effect, so that a
+   withdrawn. *Except what a walk marks* (#706): its visit only notes the prefix, with its place
+   in `walked`, and the prefix enters the index only when something reads or changes the index;
+   most are sent before that, and never enter (see "What a walk marks", below). A step's announcements enter before its withdrawals take effect, so that a
    replacement made in the same step inherits. A withdrawn route hands on its part as well as its
    own time.
 2. **A withdrawal that must wait** keeps its entry and its place among the pending prefixes, and is
@@ -7757,7 +7759,7 @@ Packing, the single-change lane, the walk and the flush rule stay as they are.
 | Delay of one that does | That, plus the time the peer takes to read what it waits for, sharing the session in turns with the other waiting withdrawals. A /24 split into two: one UPDATE. Not the rest of the backlog |
 | Delay during a walk | The same: what it waits for is the routes overlapping it that the peer does not hold, wherever the walk is. For a block withdrawn early in a dump, around older routes, that is all of them, at most the dump itself for a block that covers the table |
 | Work to decide on a withdrawal | One path of the trie each time it is asked. During a walk also one pass, in paces, over the routes of the Loc-RIB that overlap it, the routes the peer holds included, which are only looked at. Charged to `HoldLimits` |
-| Work for each pending announcement | One insertion and one removal in the trie, also for tables that never overlap. This is the mechanism's cost, and is to be measured |
+| Work for each pending announcement | A later change: one insertion and one removal in the trie, also for tables that never overlap. A walked one: a note and a lookup in `walked`, and the trie's two only if something asks while it is pending (#706) |
 | Memory | At most two trie nodes for each pending announcement, for each session, and one more for a route with an older part: 48 bytes a node for IPv4, 56 for IPv6; none for routes a walk has yet to reach. So at most 288 MB, without parts, if 3M IPv4 changes are pending to one peer that does not read. Each pending entry also grows by 8 bytes, for a withdrawal's time. The storage is dropped outside the lock once nothing is pending. A withdrawal that waits: a prefix, a time and how far it has looked |
 | Starvation of a withdrawal | Routes made after it delay it only where they stand in for a route that was withdrawn unsent and was to take over from it, and only in that route's place. Such churn holds it back while the controller keeps withdrawing the replacement faster than the peer reads one UPDATE, as it must: at each moment the peer would be left without a route the table has. Merging two parts can add the prefix around them, inside the route that has them |
 | Starvation of End-of-RIB | Likewise. Its time is fixed. In the model, with six changes for each UPDATE read, one of the initial routes withdrawn at each step and a block around everything made and withdrawn too, it went after 20 steps (34 with no such churn); before rule 2 was confined to the part, not within 1,500 |
@@ -7780,6 +7782,45 @@ the index too. A slow peer delays everything alike; a closed session drops it al
 - **Peers at different speeds.** Everything is per session.
 - **Received routes** follow the same rules, in the order the daemon applied them. One UPDATE, or
   one batch of events, is one step, so a replacement inside it leaves no gap.
+
+### What a walk marks (#706)
+
+Measured on a quiet machine at 3M IPv4 routes, the index as first built (one insertion and one
+removal for every walked prefix) took 9–10% of a full-table send's samples, and the advertise and
+reset phases about 26% more CPU than before this record (issue #706). A walk's prefixes are now
+**noted** instead (`overlap::Unsent`): the visit that finds an announcement owed records the prefix
+and its `seq` in `walked`, and the time the walk gave it, one time for all the notes. The index
+proper holds later changes, and walked prefixes that something asked about while they were pending.
+
+- **Every reader asks through one door.** `Unsent::index` first puts in the index every note whose
+  entry in `walked` is still the same (`seq` equal), with its time, and only then hands out the
+  index. Rule 1's question (`may_go`, `blocking`), rule 2 (`inherit`), End-of-RIB's question and
+  every insertion and removal outside a walk's visit go through it. Two do not: a removal for an
+  UPDATE sent, which takes the note with the entry in `walked`; and End-of-RIB's oldest time, which
+  counts the notes' time while there is one. A note of another time puts the earlier notes in
+  first, so each keeps its own.
+- **Why the rules still hold.** The index that any reader sees is the one that putting each walked
+  prefix in at its visit would have made. Between a visit and the moment a note is put in, the
+  only changes made to the index were by readers or changes that would themselves have put the
+  note in first, and a sent prefix, which the index would have lost anyway. A note counts only
+  while its entry is pending, so it never stands for a prefix sent since; and the first note is
+  always one that counts (`Unsent::left` drops those before it), so End-of-RIB's oldest time is
+  exact. The proof under "Why it holds" therefore applies unchanged.
+- **Bound.** At most `NOTED_MOST` notes (twice `HOLD_PREFIXES`); past that they go into the
+  index, which changes no answer, only the cost. In the common case the notes follow `walked`,
+  which holds a few UPDATEs' worth, so the bound is not reached.
+- **Why this is not the rejected "keep the index only when needed".** That would build the index
+  from everything pending, 3M in the worst case, while a withdrawal waits. Here only walked
+  prefixes are noted, and at most `NOTED_MOST` of them are put in at once.
+- **Checks.** `check_unsent`, after every pump of every test, counts the notes with the index and
+  checks that the first note counts. Negative controls: `Mutant::WalkedLeftOut` (a note is dropped
+  when the index is asked) fails
+  `transient_coverage_tests::no_gap_when_the_old_route_is_withdrawn_while_the_walk_has_the_new_one_pending`
+  and the system model (`negative_control_walked_left_out`); `Mutant::WalkedNotBounded` fails
+  `overlap_tests::the_notes_of_a_walk_are_bounded`; `Mutant::WalkedIndexedAtOnce`, the index as
+  before, fails the counted-cost test
+  `transient_coverage_tests::a_walk_that_nothing_overlaps_leaves_the_index_alone` (no insertion
+  while a 5,000-route initial walk is sent; 5,000 or more before).
 
 ### What stays as fast
 
@@ -7839,7 +7880,9 @@ and memory with a large load pending. No figure is claimed here.
    stated with them does not need it. Proposed: no.
 2. **`advertisement_interval`** (owner). May a withdrawal go while the covering route's new
    attributes are held? Proposed: yes, as stated under "Not promised".
-3. **The cost of the index.** Acceptable if the measurements above say so.
+3. **The cost of the index.** Measured (#706): 9–10% of a full-table send, from the walk's own
+   prefixes. Those are now noted instead (see "What a walk marks"). Acceptable if the
+   measurements of that change, on a quiet machine, bring the send back within noise.
 
 ### Evidence
 

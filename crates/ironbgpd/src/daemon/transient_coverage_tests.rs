@@ -38,7 +38,7 @@ use super::DaemonState;
 use super::deferral::SelectionDeferral;
 use super::mutants::{self, Mutant};
 use super::outbound_queue::{FamilyQueue, HoldLimits, PendingSpare, Spare};
-use super::overlap::{WAITING_CHECKS, WaitingSpare};
+use super::overlap::{WAITING_CHECKS, WaitingSpare, index_trace};
 use super::peering::{install_rov_import_term, retired};
 use super::startup_gate::StartupGate;
 use super::tests::make_state;
@@ -517,6 +517,83 @@ fn withdrawn_during_a_walk(begin: fn(&mut World)) -> Vec<String> {
         }
     }
     failed
+}
+
+/// The walk has marked the new route, which is inside the old one and next to
+/// it in the table, and has sent the old one; the peer has read only that when
+/// the old one is withdrawn. The new route is then pending in `walked`, noted
+/// and not yet in the index (#706): the withdrawal must wait for it all the
+/// same.
+fn withdrawn_while_the_walk_has_the_new_route_pending() -> Vec<String> {
+    let mut failed = vec![];
+    for (fam, old, new, address) in [
+        (
+            Fam::V4,
+            "198.51.100.0/24",
+            "198.51.100.0/25",
+            "198.51.100.1",
+        ),
+        (
+            Fam::V6,
+            "2001:db8:1::/48",
+            "2001:db8:1::/49",
+            "2001:db8:1::1",
+        ),
+    ] {
+        let mut world = World::new(1);
+        let table: Vec<_> = (0..40).map(|i| (fam.other(i), 1000 + i)).collect();
+        world.originate_batch(fam, &table);
+        world.originate(old, 5);
+        world.originate(new, 6);
+        world.drain();
+
+        world.restart(1, false);
+        while !world.peer.covers(address) {
+            match world.rx.try_recv() {
+                Ok(update) => world.peer.apply(&update),
+                Err(_) => world.state.pump_all(),
+            }
+        }
+        // The premise: the old route alone covers the address, and the new
+        // one is noted by the walk, not in the index.
+        let addr: IpAddr = address.parse().unwrap();
+        assert!(!world.peer.0.iter().any(|&(a, len)| a == addr && len > 24));
+        let queue = &world.state.outbound[&IpAddr::V4(PEER)];
+        let noted = match fam {
+            Fam::V4 => queue
+                .v4
+                .unsent
+                .is_noted(&queue.v4.walked, new.parse().unwrap()),
+            Fam::V6 => queue
+                .v6
+                .unsent
+                .is_noted(&queue.v6.walked, new.parse().unwrap()),
+        };
+        let pending = match fam {
+            Fam::V4 => queue.v4.walked.contains(&new.parse().unwrap()),
+            Fam::V6 => queue.v6.walked.contains(&new.parse().unwrap()),
+        };
+        assert!(
+            noted,
+            "{fam:?}: the new route is noted (pending: {pending})"
+        );
+        world.watched = vec![address];
+        world.withdraw(old);
+        world.drain();
+        assert!(world.peer.covers(address), "final state");
+        if let Some(first) = world.gaps.first() {
+            failed.push(format!(
+                "{fam:?}: {} UPDATEs, from {first}",
+                world.gaps.len()
+            ));
+        }
+    }
+    failed
+}
+
+#[test]
+fn no_gap_when_the_old_route_is_withdrawn_while_the_walk_has_the_new_one_pending() {
+    passes(withdrawn_while_the_walk_has_the_new_route_pending);
 }
 
 fn withdrawn_during_the_initial_walk() -> Vec<String> {
@@ -1571,7 +1648,8 @@ fn the_index_check_sees_a_difference() {
         let mut world = World::new(1);
         world.originate("10.0.0.0/8", 1);
         world.originate("10.0.0.0/9", 2);
-        spoil(&mut world.state.outbound.get_mut(&peer).unwrap().v4.unsent);
+        let queue = &mut world.state.outbound.get_mut(&peer).unwrap().v4;
+        spoil(queue.unsent.index(&queue.walked));
         let check = std::panic::AssertUnwindSafe(|| world.state.check_unsent(peer));
         std::panic::catch_unwind(check).is_err()
     };
@@ -1582,6 +1660,35 @@ fn the_index_check_sees_a_difference() {
     assert!(differs(|index| {
         assert!(index.remove("10.0.0.0/9".parse().unwrap()).is_some());
     }));
+}
+
+// ── Cost ─────────────────────────────────────────────────────────────────────
+
+/// Insertions into the index while a new session's initial walk sends a table
+/// of `ROUTES` routes that do not overlap, to a peer that reads as it comes.
+fn insertions_during_a_walk() -> usize {
+    const ROUTES: u32 = 5_000;
+    let table: Vec<_> = (0..ROUTES).map(|i| (Fam::V4.other(i), 5)).collect();
+    let mut world = World::new(4);
+    world.originate_batch(Fam::V4, &table);
+    world.drain();
+    index_trace::take();
+    world.restart(4, false);
+    world.drain();
+    assert_eq!(world.peer.0.len(), ROUTES as usize, "the table was sent");
+    index_trace::take()
+}
+
+/// #706: the walk's own announcements do not go through the index, which ADR-101
+/// put on every prefix of a dump. What the last steps marked may, once End-of-RIB
+/// asks what it waits for.
+#[test]
+fn a_walk_that_nothing_overlaps_leaves_the_index_alone() {
+    let inserted = insertions_during_a_walk();
+    assert!(inserted < 500, "{inserted} insertions");
+    let _on = mutants::activate(Mutant::WalkedIndexedAtOnce);
+    let eager = insertions_during_a_walk();
+    assert!(eager >= 5_000, "negative control: {eager}");
 }
 
 // ── Memory ───────────────────────────────────────────────────────────────────
@@ -1722,6 +1829,11 @@ const CONTROLS: &[(Mutant, Scenario, &str)] = &[
     (
         Mutant::WalkNotConsulted,
         roas_move_the_cover_during_a_refresh,
+        "uncovered",
+    ),
+    (
+        Mutant::WalkedLeftOut,
+        withdrawn_while_the_walk_has_the_new_route_pending,
         "uncovered",
     ),
     (
