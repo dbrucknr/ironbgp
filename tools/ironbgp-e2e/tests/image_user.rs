@@ -11,9 +11,10 @@
 //! so at execve(2) a process that is not root gets `P'(permitted) =
 //! F(permitted) & P(bounding)` (its inheritable and ambient sets are empty
 //! under Docker) and an empty effective set, which the daemon then raises to
-//! its permitted set. Each thread must end with effective = permitted =
-//! bounding & {`CAP_NET_BIND_SERVICE`, `CAP_NET_ADMIN`}, whatever the
-//! runtime's defaults.
+//! its permitted set. Each thread must end with permitted = bounding &
+//! {`CAP_NET_BIND_SERVICE`, `CAP_NET_ADMIN`}, whatever the runtime's
+//! defaults, and effective the same (none for jemalloc's threads, which start
+//! before the raise; see [`JEMALLOC_THREAD`]).
 
 use std::{
     fs,
