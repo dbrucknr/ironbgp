@@ -165,6 +165,10 @@ pub(crate) struct DaemonState {
     /// How much one pump, walk steps included, may do under the lock (see
     /// `outbound_queue`).
     pub(crate) hold_limits: HoldLimits,
+    /// The most withdrawals of stale routes a session's family owes at once
+    /// (#703): [`STALE_WITHDRAWALS_MOST`](super::stale_window::STALE_WITHDRAWALS_MOST),
+    /// smaller in tests that drive past it.
+    pub(crate) stale_withdrawals_most: usize,
     /// Hold-down stops decided but not yet queued to their session; see
     /// `unqueued_stops.rs` for the ordering contract `StartPeer` relies on.
     pub(crate) unqueued_stops: super::unqueued_stops::UnqueuedStops,
@@ -302,6 +306,11 @@ pub(crate) struct DaemonState {
     /// configured peer has had a session with this process (#501). Cleared
     /// when that is asked for.
     pub(crate) store_awaits_confirmation: bool,
+    /// Whether an OPEN to a peer this process has not yet had a session with
+    /// may set the Forwarding State bit (ADR-027, ADR-073): only then can such
+    /// a peer still hold routes of an earlier process stale (RFC 4724 §4.2),
+    /// and is that session's window for their withdrawals opened (#703).
+    pub(crate) first_open_may_preserve: bool,
     /// Peers' definitions and the stored policy changes.
     pub(crate) policy_ledger: PolicyLedger,
     /// This process, for clients that must notice a restart.
@@ -600,6 +609,7 @@ impl DaemonState {
             export_config_generation: peers.len() as u64,
             room: Arc::default(),
             hold_limits: HoldLimits::default(),
+            stale_withdrawals_most: super::stale_window::STALE_WITHDRAWALS_MOST,
             unqueued_stops: Default::default(),
             pending_decisions: Default::default(),
             pending_decisions_v6: Default::default(),
@@ -630,6 +640,7 @@ impl DaemonState {
             originated_store: None,
             handler_panics: crate::management::HandlerPanics::default(),
             store_awaits_confirmation: false,
+            first_open_may_preserve: false,
             policy_ledger,
             instance_id: DaemonInstanceId::generate(),
             fib_manager: None,

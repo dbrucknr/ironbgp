@@ -369,6 +369,17 @@ pub(crate) enum Mutant {
     /// subscription too, instead of leaving it to the pending prefixes.
     WatchWalkSendsPending,
 
+    // daemon/stale_window.rs
+    /// A change that leaves the table with no route for a prefix the peer may
+    /// hold stale owes nothing, as before #703: End-of-RIB removes it.
+    StaleWithdrawalSuppressed,
+    /// A session's window opens with no bound on the withdrawals of stale
+    /// routes it owes.
+    StaleWithdrawalsUnbounded,
+    /// The window stays open after End-of-RIB: withdrawals of stale routes are
+    /// still owed when the peer holds none.
+    StaleWindowNeverCloses,
+
     // daemon/startup_gate.rs
     /// The replay timeout lets End-of-RIB go, as before ADR-062.
     EndOfRibAtTimeout,

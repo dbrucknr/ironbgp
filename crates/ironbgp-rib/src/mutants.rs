@@ -49,6 +49,10 @@ pub(crate) enum Mutant {
     /// selection after an insert or a withdrawal looks it up once more, as
     /// before #522.
     PrefixLookedUpAgain,
+    /// An Adj-RIB-Out owes the withdrawal of a route the peer may hold stale
+    /// even once a route for the prefix is stored again (#703): it looks at
+    /// the stale routes first.
+    StaleShadowsRoute,
     /// An `UnsentIndex` drops a time taken over a whole subtree when a change
     /// passes through, instead of handing it to the nodes below (ADR-101).
     UnsentCapNotPassedDown,

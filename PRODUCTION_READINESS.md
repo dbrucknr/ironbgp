@@ -723,9 +723,10 @@ named and reported as such.
   `just lab-judge --router xrd --router-image "$IRONBGP_LAB_ROUTER_IMAGE"
   --graceful-restart --scenario speaker-outage,slow-replay --restart-routes
   2900000 --batch 10000 --replay-timeout 110 --latency-limit 600`. The two
-  times are estimates from FRR. A withdrawal that waits for End-of-RIB fails
-  `judge.latency.wire` at this size: see #703 and `lab/frr-judge/README.md`,
-  "Large tables", and don't raise `--withdraw-limit` for it. Not
+  times are estimates from FRR. A withdrawal asked for during the new
+  session's first table now goes before End-of-RIB (#703, ADR-103); the judge
+  has not been run again at this size since, so don't raise `--withdraw-limit`
+  for it (`lab/frr-judge/README.md`, "Large tables"). Not
   shown: a hardware router, its forwarding hardware, or another release. The
   target router's stale timer still has to be checked on that router. Removing
   the store remains (#569, open).

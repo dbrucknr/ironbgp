@@ -109,6 +109,7 @@ mod session_log;
 mod session_restarts;
 mod shutdown;
 mod stale_timer;
+mod stale_window;
 mod start_peer;
 mod startup_gate;
 mod state;

@@ -77,6 +77,16 @@ at the router until the replay is complete, or until a router timer ends. To
 stop announcing on purpose, withdraw the routes or call `RemovePeer` first and
 check the router; then stop the daemon.
 
+The new process does not know what the controller removed meanwhile. A
+controller that calls `WithdrawOriginatedRoute(s)` for those prefixes during
+its replay has them withdrawn at once, before End-of-RIB, although the daemon
+never announced them (ADR-103). The call answers `OK` either way. Until
+End-of-RIB, any route withdrawn before the session announced it again is sent
+as a withdrawal at once, not left to End-of-RIB. At most 262,144 of these are
+owed at a time per session and family; past that,
+`ironbgpd_bgp_stale_withdrawals_deferred_total{peer,afi}` counts them, and
+End-of-RIB removes them as before.
+
 ## The router side
 
 "Lab" is what this project saw on one virtual router of each kind:

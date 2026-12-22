@@ -115,6 +115,9 @@
 //                                                                      selections it collapses. No series until one is held
 //     ironbgpd_bgp_outbound_queue_full_total{peer}                — times work was left waiting for room in the session's
 //                                                                      UPDATE queue (back-pressure, not an error)
+//     ironbgpd_bgp_stale_withdrawals_deferred_total{peer, afi}    — withdrawals of routes a peer may hold stale (RFC 4724
+//                                                                      §4.2) left to End-of-RIB: the session's family owed
+//                                                                      STALE_WITHDRAWALS_MOST already (#703, ADR-103)
 //     ironbgpd_bgp_fib_write_failures_total{afi, op}             — op: install|blackhole|withdraw|withdraw_blackhole
 //     ironbgpd_bgp_import_policy_rejected_total{peer}            — routes rejected by import policy (excludes RFC 7999 BLACKHOLE)
 //     ironbgpd_bgp_unnegotiated_family_discarded_total{peer, family, kind}
@@ -595,6 +598,17 @@ impl OutboundGauges {
 pub fn on_outbound_queue_full(peer: IpAddr) {
     metrics::counter!("ironbgpd_bgp_outbound_queue_full_total", "peer" => peer.to_string())
         .increment(1);
+}
+
+/// A withdrawal of a route `peer` may hold stale was left to End-of-RIB: its
+/// session's family owed as many as it may (#703, `STALE_WITHDRAWALS_MOST`).
+pub fn on_stale_withdrawal_deferred(peer: IpAddr, v6: bool) {
+    metrics::counter!(
+        "ironbgpd_bgp_stale_withdrawals_deferred_total",
+        "peer" => peer.to_string(),
+        "afi" => if v6 { "ipv6" } else { "ipv4" }
+    )
+    .increment(1);
 }
 
 /// MRAI held back the announcement of `held` more destinations to `peer`.
