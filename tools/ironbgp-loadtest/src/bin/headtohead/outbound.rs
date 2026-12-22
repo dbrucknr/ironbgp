@@ -1207,7 +1207,7 @@ bird: 1766400004.000000 [0001] <TRACE> dut: Got KEEPALIVE
     }
 
     /// End-of-RIB is recorded, not required: a sender that never sends
-    /// it (GoBGP without graceful restart) is timed to its last prefix. A
+    /// it (`GoBGP` without graceful restart) is timed to its last prefix. A
     /// log without the session or an UPDATE still fails.
     #[test]
     fn a_send_without_end_of_rib_counts_to_its_last_prefix() {
