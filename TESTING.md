@@ -432,7 +432,11 @@ delay may be real, in another stage.
 
 **Seen.** "One change waits little behind a batch" passed locally at 40 ms and failed in CI at 580 ms. The
 lock was fair; the batch was parsing 4 MiB on an async worker (#469, ADR-064). The test now counts the
-holds a change waits through.
+holds a change waits through. "A slow reader gets every line" failed once in CI with lines dropped: the
+daemon rightly stops waiting for a reader that takes nothing for a second (ADR-094), and on a loaded
+runner the test's own reader, or the whole machine, had stopped that long. Freezing the test for 1.5 s
+reproduces it. The test now measures its premise (its reader's longest gap, and how late a 10 ms
+watchdog wakes) and runs again only when that shows a stop (#253).
 
 **Check.** Which order or count does the time stand for? Is the precondition ("the writer is queued")
 observed, or assumed from the order of two lines? On a failure, re-run with pinned CPUs and busy loops.
