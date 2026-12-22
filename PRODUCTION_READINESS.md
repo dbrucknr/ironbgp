@@ -185,9 +185,27 @@ What is shown, with peer-observed checks:
 
   With two receivers, a 3M table reached both in 6.3 s, at 941 MiB, and a
   second receiver cost 85 MiB at 2.9M. Taking routes in from 4 and 8 peers
-  costs 23–24 % more CPU than on 2026-12-02 (cause not identified). One
+  costs 23–24 % more CPU than on 2026-12-02 (cause not identified; the
+  2026-12-22 run below puts most of it down to that day's busy host). One
   receiver reset its session during an IPv6 3M dump without a NOTIFICATION
   (1 run of 12, cause not identified).
+- re-measured on `main` at `5c71cc0`, after #713 and #714
+  ([results](tools/ironbgp-stress/results/2026-12-22-remeasure.md)): the same
+  matrix, method and 16 threads as 2026-12-11, on a quiet host, 3 runs per
+  point. At 3M with one receiver:
+  - steady RSS 848 MiB (IPv4) and 1,089 MiB (IPv6);
+  - originate → End-of-RIB 6.06 s (IPv4) and 6.41 s (IPv6);
+  - a block made during a full send reached the wire in 272 ms (IPv4) and
+    292 ms (IPv6) at p99; in steady state in under 1 ms (p99). Both targets
+    were met in every run; the highest p99 during a full send was 330 ms. A
+    same-session A/B with `c6866d0` puts the IPv6 rise from 182 ms down to
+    run-to-run spread.
+
+  With two receivers, a 3M table reached both in 4.12 s, at 939 MiB, and a
+  second receiver cost 92 MiB at 2.9M. Part of these gains belongs to the
+  quieter host. Taking routes in from 4 and 8 peers, `5c71cc0` used 8–9 %
+  less CPU than `c6866d0` in the same session; `c6866d0` itself used 31.1 s
+  at 8 peers, against 36.1 s on the busy host of 2026-12-11. No run failed.
 - by [`lab/xrd`](lab/xrd/README.md#results) (#287), against Cisco XRd vRouter
   in a container, control plane only (no data port), release build. The
   figures are not published; the lab reproduces them for anyone with an XRd

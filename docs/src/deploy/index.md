@@ -168,8 +168,8 @@ runtime's log driver) and rotate it. Details: [Logging](logging.md).
 
 The only figures to size from are recorded results, each tied to a commit,
 host and workload. The current ones are in
-[2026-12-11-remeasure.md](https://github.com/dbrucknr/ironbgp/blob/main/tools/ironbgp-stress/results/2026-12-11-remeasure.md):
-ironbgpd at commit `c6866d0`, release build with jemalloc, on a 13th Gen
+[2026-12-22-remeasure.md](https://github.com/dbrucknr/ironbgp/blob/main/tools/ironbgp-stress/results/2026-12-22-remeasure.md):
+ironbgpd at commit `5c71cc0`, release build with jemalloc, on a 13th Gen
 Intel Core i9-13900K (governor `performance`; the measurement confined to 16
 of its 32 threads) with 125.6 GiB of RAM, originating routes through its API
 and sending them to **one** BIRD receiver over loopback. Steady-state memory
@@ -177,12 +177,12 @@ after the table was sent, median of 3 runs:
 
 | Family | Routes | Steady RSS | Bytes per route |
 |---|---|---|---|
-| IPv4 | 1M | 352 MiB | 354 |
-| IPv4 | 3M | 853 MiB | 293 |
-| IPv6 | 1M | 456 MiB | 462 |
-| IPv6 | 3M | 1,080 MiB | 372 |
+| IPv4 | 1M | 352 MiB | 352 |
+| IPv4 | 3M | 848 MiB | 291 |
+| IPv6 | 1M | 465 MiB | 471 |
+| IPv6 | 3M | 1,089 MiB | 375 |
 
-A second receiver added 85 MiB at 2.9M IPv4 routes (838 → 923 MiB) in the
+A second receiver added 92 MiB at 2.9M IPv4 routes (829 → 921 MiB) in the
 same report.
 
 Bytes per route are (RSS − the empty process's RSS) / routes, so they fall
@@ -192,5 +192,5 @@ attributes, or routes learned from peers (Adj-RIB-In) cost more and have not
 been measured in this shape. Leave headroom for the peak during the first send, which the
 same file reports. Per-run CPU time (`originate_cpu_s`, `dump_cpu_s`) is in
 [capacity.csv](https://github.com/dbrucknr/ironbgp/blob/main/tools/ironbgp-stress/results/capacity.csv),
-rows dated 2026-12-11 with scenario `R-main`. For everything measured and not
+rows dated 2026-12-22 with scenario `R-main`. For everything measured and not
 yet measured, see [Performance results](../performance/index.md).
