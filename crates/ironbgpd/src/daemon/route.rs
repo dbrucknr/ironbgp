@@ -547,8 +547,8 @@ impl DaemonState {
         ] {
             if let Err(what) = &audit {
                 tracing::error!(afi, %what, "invariant violated: the Loc-RIB's peer slots or win counts");
+                ironbgp_rib::invariants::check(false, || format!("{afi} Loc-RIB: {what}"));
             }
-            ironbgp_rib::invariants::check(audit.is_ok(), || format!("{afi} Loc-RIB: {audit:?}"));
         }
     }
 
