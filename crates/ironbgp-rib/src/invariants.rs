@@ -21,3 +21,21 @@ pub const ENABLED: bool = cfg!(feature = "invariants");
 pub fn check(holds: bool, what: impl FnOnce() -> String) {
     assert!(holds, "invariant violated: {}", what());
 }
+
+#[cfg(test)]
+mod tests {
+    use super::check;
+
+    #[test]
+    fn a_check_that_holds_passes() {
+        check(true, || {
+            unreachable!("the message is built only on failure")
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "invariant violated: the counts differ")]
+    fn a_check_that_fails_panics_with_its_message() {
+        check(false, || "the counts differ".to_owned());
+    }
+}

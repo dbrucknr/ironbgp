@@ -730,6 +730,16 @@ fn unused_sets_are_freed() {
         rare: SHARED,
     });
     assert_eq!(world.state.received_attrs.len(), 1);
+    // Settled, and quiet for long enough that retries are far apart: the
+    // session's end must count as work, so the set is freed by the settle
+    // two heartbeats later, not by a retry up to 64 later.
+    quiesce(&mut world);
+    for _ in 0..200 {
+        if world.state.received_attrs.settle_due() {
+            world.state.settle_received_attrs();
+        }
+    }
+    assert_eq!(world.state.received_attrs.len(), 1, "still in use");
     world.apply(&Op::LoseOperator { peer: 2 });
     quiesce(&mut world);
     assert!(
