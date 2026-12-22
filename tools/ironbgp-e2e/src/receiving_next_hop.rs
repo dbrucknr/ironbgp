@@ -537,6 +537,9 @@ impl NextHopHarness {
                 originated_next_hop_v4: OriginatedNextHop::Rewrite,
                 originated_next_hop_v6: OriginatedNextHop::Rewrite,
                 advertisement_interval: None,
+                max_prefixes_v4: None,
+                max_prefixes_v6: None,
+                max_prefixes_restart: None,
             })
             .await
             .expect("add_peer");

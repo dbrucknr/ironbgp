@@ -11,6 +11,10 @@ records every change to the daemon and its tools.
   Option<u16>`** (issue #512, ADR-091). A struct literal must add it;
   `advertisement_interval: None` keeps the daemon's default (none toward any
   peer from ironbgpd's ADR-091; a fixed 30 s toward eBGP before it). With `serde`, the field defaults to `None` when absent.
+- **`AddPeerParams` has three more public fields, `max_prefixes_v4: Option<u32>`,
+  `max_prefixes_v6: Option<u32>` and `max_prefixes_restart: Option<u16>`** (issue #170). A
+  struct literal must add them; `None` for all three adds the peer with no prefix limit, as
+  before. With `serde`, each defaults to `None` when absent.
 
 - **`DaemonClient` has two new required methods**, `origination_limits` (issue #656) and
   `expect_daemon_instance` (issue #644). Every implementation of the trait, including test fakes,
@@ -39,10 +43,16 @@ records every change to the daemon and its tools.
   `add_peer` sends it only to a daemon that reports the feature
   (`FEATURE_PEER_ADVERTISEMENT_INTERVAL` in `GetFeatures`), and otherwise
   returns `ClientError::Unsupported` with nothing sent.
+- `AddPeerParams::max_prefixes_v4` / `_v6` / `_restart`: the peer's maximum-prefix limits per
+  family, and the wait before its session starts again after one closes it (RFC 4486 §4), as the
+  daemon's config keys of the same names. `add_peer` sends them only to a daemon that reports
+  `FEATURE_PEER_MAX_PREFIXES`, and otherwise returns `ClientError::Unsupported` with nothing
+  sent: an older daemon would add the peer with no limit.
 
 ### Upgrading from 0.2
 
-Add `advertisement_interval: None` to every `AddPeerParams` literal, and `origination_limits`
+Add `advertisement_interval: None`, `max_prefixes_v4: None`, `max_prefixes_v6: None` and
+`max_prefixes_restart: None` to every `AddPeerParams` literal, and `origination_limits`
 and `expect_daemon_instance` to every implementation of `DaemonClient`. Code that expects the first
 event of a watch stream to be `Current` or `EndInitial` must let `Instance` pass.
 

@@ -2956,3 +2956,11 @@ fn negative_control_walk_not_consulted() {
     let mutant = Mutant::WalkNotConsulted;
     expect_found_in(&replacing(), mutant, 8000, &["left uncovered"]);
 }
+
+#[test]
+fn negative_control_walked_left_out() {
+    // #706: a walked announcement not yet sent was left out of the index, so a
+    // withdrawal went ahead of it.
+    let mutant = Mutant::WalkedLeftOut;
+    expect_found_in(&replacing(), mutant, 8000, &["left uncovered"]);
+}

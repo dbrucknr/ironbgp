@@ -66,6 +66,7 @@ has a control beside it: a mutant that puts the regression back and must make th
 | Attribute encodings while grouping | One for each run of routes with the same attributes (#509) | `outbound::grouping_cost_tests` |
 | Outbound gauge registrations for a session | Eight at its start, none per pump turn (#509) | `daemon::outbound_gauge_cost_tests` |
 | Records of the waiting withdrawals' turns looked at, 20,000 waiting | One for each that stops waiting; one when a turn is first served, none after (ADR-101, review of #674) | `daemon::overlap_tests` |
+| Insertions into the index of unsent announcements while an initial walk sends 5,000 routes that do not overlap | Under 500, as the walk's own prefixes are only noted; 5,000 or more with them indexed at their visit (#706, ADR-101) | `daemon::transient_coverage_tests::a_walk_that_nothing_overlaps_leaves_the_index_alone` |
 | Records of a pending set looked at, and its storage freed in place, as 50,000 pending prefixes drain | At most 4 per call: one record to add, move or remove, one search of the batch times; none freed in place (review of #286) | `daemon::outbound_queue::tests::a_pending_set_drains_at_the_same_cost_however_many_are_pending` |
 
 ## Tests that start the daemon
@@ -432,7 +433,11 @@ delay may be real, in another stage.
 
 **Seen.** "One change waits little behind a batch" passed locally at 40 ms and failed in CI at 580 ms. The
 lock was fair; the batch was parsing 4 MiB on an async worker (#469, ADR-064). The test now counts the
-holds a change waits through.
+holds a change waits through. "A slow reader gets every line" failed once in CI with lines dropped: the
+daemon rightly stops waiting for a reader that takes nothing for a second (ADR-094), and on a loaded
+runner the test's own reader, or the whole machine, had stopped that long. Freezing the test for 1.5 s
+reproduces it. The test now measures its premise (its reader's longest gap, and how late a 10 ms
+watchdog wakes) and runs again only when that shows a stop (#253).
 
 **Check.** Which order or count does the time stand for? Is the precondition ("the writer is queued")
 observed, or assumed from the order of two lines? On a failure, re-run with pinned CPUs and busy loops.

@@ -1531,9 +1531,10 @@ pub struct PeerConfig {
     ///   again (the held-down state is not persisted).
     ///
     /// Removing the peer and adding it again also clears it, but the re-added
-    /// peer has only the settings `AddPeer` carries, which do not include a
-    /// prefix limit, until the daemon restarts. `SoftReset` does not clear it,
-    /// nor does `AddPeer` on its own. When to restart is local policy (RFC
+    /// peer has only the settings `AddPeer` carries until the daemon restarts:
+    /// the request must give `max_prefixes_v4` / `_v6` / `_restart` again,
+    /// since nothing is taken from this file's entry. `SoftReset` does not
+    /// clear it, nor does `AddPeer` on its own. When to restart is local policy (RFC
     /// 4271 §8.1.1); no RFC defines it.
     ///
     /// ```toml

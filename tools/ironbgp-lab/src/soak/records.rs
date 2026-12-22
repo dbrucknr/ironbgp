@@ -64,6 +64,9 @@ pub enum Request {
         seq: u64,
         t: f64,
         error: Option<String>,
+        /// How many times it was refused with `ABORTED` and sent again.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        refused: u32,
     },
 }
 
@@ -300,6 +303,11 @@ pub fn longest_gap(times: impl IntoIterator<Item = f64>, from: f64, until: f64) 
         worst = (until - last, last);
     }
     worst
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 #[cfg(test)]

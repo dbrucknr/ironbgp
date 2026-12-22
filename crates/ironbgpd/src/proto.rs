@@ -19,6 +19,9 @@ impl std::fmt::Debug for AddPeerRequest {
             originated_next_hop_v4,
             originated_next_hop_v6,
             advertisement_interval,
+            max_prefixes_v4,
+            max_prefixes_v6,
+            max_prefixes_restart,
         } = self;
         let md5_password = if md5_password.is_empty() {
             "<unset>"
@@ -35,6 +38,9 @@ impl std::fmt::Debug for AddPeerRequest {
             .field("originated_next_hop_v4", originated_next_hop_v4)
             .field("originated_next_hop_v6", originated_next_hop_v6)
             .field("advertisement_interval", advertisement_interval)
+            .field("max_prefixes_v4", max_prefixes_v4)
+            .field("max_prefixes_v6", max_prefixes_v6)
+            .field("max_prefixes_restart", max_prefixes_restart)
             .finish()
     }
 }

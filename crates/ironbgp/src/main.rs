@@ -198,6 +198,9 @@ where
                     originated_next_hop_v4,
                     originated_next_hop_v6,
                     advertisement_interval,
+                    max_prefixes_v4,
+                    max_prefixes_v6,
+                    max_prefixes_restart,
                 } => {
                     let ip: IpAddr = peer.parse().map_err(|_| {
                         ironbgp_client::error::ClientError::Rpc(tonic::Status::invalid_argument(
@@ -215,6 +218,9 @@ where
                             originated_next_hop_v4: originated_next_hop_v4.unwrap_or_default(),
                             originated_next_hop_v6: originated_next_hop_v6.unwrap_or_default(),
                             advertisement_interval,
+                            max_prefixes_v4,
+                            max_prefixes_v6,
+                            max_prefixes_restart,
                         })
                         .await?;
                     outln!("Peer {ip} added.");
