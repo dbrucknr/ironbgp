@@ -49,8 +49,18 @@
 //! UPDATE leaves the Adj-RIB-Out again, and a withdrawal that kept going back to
 //! it would do so for ever. And one made before the export policy last changed is
 //! evaluated again, once, before it goes: the change may have put the route back.
+//!
+//! # What a walk has marked and not yet sent
+//!
+//! That is in the index too, but only once something asks ([`Unsent`], #706). A
+//! walk's visit that finds an announcement owed only notes the prefix's place in
+//! `walked`; most go to the peer before anything reads the index, and so never
+//! enter it. Every read or change of the index, other than a removal for an
+//! UPDATE sent, first puts in all that are noted and still pending, with the
+//! time the walk gave them. So whatever reads the index finds exactly what it
+//! would have found had each gone in at its visit.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::ops::Bound;
 use std::time::Instant;
 
@@ -58,7 +68,9 @@ use ironbgp_rib::growing::GrowingMap;
 use ironbgp_rib::{AdjRibOut, LocRib, Owes, UnsentIndex};
 use ironbgp_types::{IpAddress, Nlri};
 
-use super::outbound_queue::{EndOfRib, FamilyQueue, HoldBudget, HoldUnit, TableWalk, hold_work};
+use super::outbound_queue::{
+    DirtySet, EndOfRib, FamilyQueue, HoldBudget, HoldUnit, TableWalk, hold_work,
+};
 use crate::outbound::{DecisionKind, OutboundDecision};
 
 /// How many withdrawals that still have to wait one turn looks at. For the
@@ -92,6 +104,9 @@ pub(super) enum Fault {
     WaitingServedSearches,
     WalkDoesNotInherit,
     WalkNotConsulted,
+    WalkedIndexedAtOnce,
+    WalkedLeftOut,
+    WalkedNotBounded,
     WithdrawalLooksAgain,
     WithdrawalTimedFirst,
 }
@@ -117,6 +132,9 @@ impl From<Fault> for super::mutants::Mutant {
             Fault::WaitingServedSearches => Self::WaitingServedSearches,
             Fault::WalkDoesNotInherit => Self::WalkDoesNotInherit,
             Fault::WalkNotConsulted => Self::WalkNotConsulted,
+            Fault::WalkedIndexedAtOnce => Self::WalkedIndexedAtOnce,
+            Fault::WalkedLeftOut => Self::WalkedLeftOut,
+            Fault::WalkedNotBounded => Self::WalkedNotBounded,
             Fault::WithdrawalLooksAgain => Self::WithdrawalLooksAgain,
             Fault::WithdrawalTimedFirst => Self::WithdrawalTimedFirst,
         }
@@ -130,6 +148,174 @@ pub(super) fn fault(fault: Fault) -> bool {
     return super::mutants::active(fault.into());
     #[cfg(not(test))]
     false
+}
+
+/// How many walked announcements [`Unsent`] notes before it puts them in the
+/// index anyway. For memory only: a noted prefix is as good as one in the
+/// index, so any value of at least one gives the same answers; one that is
+/// too small puts more in the index than need be. Twice what one hold may
+/// visit (`HOLD_PREFIXES`), so that the walk's own marks never reach it while
+/// the peer reads.
+pub(crate) const NOTED_MOST: usize = 2 * super::outbound_queue::HOLD_PREFIXES;
+
+/// The announcements one session and family is owed, and since when
+/// (ADR-101): the index, and the walked prefixes it has yet to take in.
+///
+/// A walk's visit notes a prefix it found owed ([`note`](Self::note)) instead
+/// of putting it in the index, which costs a trie path to put in and another
+/// to take out; the pump sends most before anything asks. Each is noted with
+/// its `seq` in `walked`, so that it counts only while that entry is pending:
+/// an UPDATE that sends it removes the entry, and the note with it. All the
+/// noted ones have one time, that of the walk ([`Unsent::noted_since`]); a
+/// note of another time puts the earlier ones in first.
+///
+/// [`index`](Self::index) puts every noted prefix still pending in the index
+/// before it hands it out. Every reader and every change goes through it but
+/// two: [`sent`](Self::sent), for which a noted prefix is removed with its
+/// entry, and [`oldest`](Self::oldest), which counts the noted ones itself.
+/// So the index each of them sees is the one that putting each prefix in at
+/// its visit would have made: the same insertions, in the same order relative
+/// to every other change of it.
+#[derive(Debug)]
+pub(crate) struct Unsent<A: IpAddress> {
+    index: UnsentIndex<A>,
+    /// Walked prefixes found owed, with their `seq` in `walked`, in the order
+    /// they were noted. The first, if any, is always still pending
+    /// ([`left`](Self::left)); later ones may not be.
+    noted: VecDeque<(Nlri<A>, u64)>,
+    /// Since when every noted prefix has been unsent. Meaningless while none
+    /// is.
+    noted_since: u64,
+}
+
+impl<A: IpAddress> Default for Unsent<A> {
+    fn default() -> Self {
+        Self {
+            index: UnsentIndex::new(),
+            noted: VecDeque::new(),
+            noted_since: 0,
+        }
+    }
+}
+
+impl<A: IpAddress> Unsent<A> {
+    /// The index, with every noted prefix that is still pending put in it.
+    pub(crate) fn index(&mut self, walked: &DirtySet<A>) -> &mut UnsentIndex<A> {
+        if !self.noted.is_empty() {
+            self.take_in(walked);
+        }
+        &mut self.index
+    }
+
+    fn take_in(&mut self, walked: &DirtySet<A>) {
+        let since = self.noted_since;
+        for (nlri, seq) in self.noted.drain(..) {
+            if walked.seq_of(&nlri) == Some(seq) && !fault(Fault::WalkedLeftOut) {
+                index_trace::inserted(1);
+                self.index.insert(nlri, since);
+            }
+        }
+    }
+
+    /// A walk found an announcement of `nlri` owed since `since`; `nlri` is
+    /// pending in `walked` with `seq`.
+    pub(super) fn note(&mut self, walked: &DirtySet<A>, nlri: Nlri<A>, seq: u64, since: u64) {
+        let full = self.noted.len() >= NOTED_MOST && !fault(Fault::WalkedNotBounded);
+        if !self.noted.is_empty() && (since != self.noted_since || full) {
+            self.take_in(walked);
+        }
+        self.noted_since = since;
+        self.noted.push_back((nlri, seq));
+    }
+
+    /// `nlri`'s announcement is in the index since `since`, if not earlier.
+    fn insert(&mut self, walked: &DirtySet<A>, nlri: Nlri<A>, since: u64) {
+        index_trace::inserted(1);
+        self.index(walked).insert(nlri, since);
+    }
+
+    /// An entry of `walked` was removed: drops the notes at the front that no
+    /// longer count, so that the first counts, if there is one.
+    pub(crate) fn left(&mut self, walked: &DirtySet<A>) {
+        while let Some(&(nlri, seq)) = self.noted.front()
+            && walked.seq_of(&nlri) != Some(seq)
+        {
+            self.noted.pop_front();
+        }
+    }
+
+    /// An UPDATE carrying `nlri` was accepted: it is not unsent any more. A
+    /// note of it went with its entry in `walked`.
+    pub(crate) fn sent(&mut self, nlri: Nlri<A>) {
+        if !self.index.is_empty() {
+            self.index.remove(nlri);
+        }
+    }
+
+    /// The earliest time anything here has been unsent since. The first note
+    /// counts (`left`), so the notes' time counts while there is one.
+    pub(crate) fn oldest(&self) -> Option<u64> {
+        let noted = (!self.noted.is_empty()).then_some(self.noted_since);
+        self.index.oldest().into_iter().chain(noted).min()
+    }
+
+    /// See [`UnsentIndex::take_spare`].
+    pub(crate) fn take_spare(&mut self) -> Option<UnsentIndex<A>> {
+        self.index.take_spare()
+    }
+
+    /// How many prefixes are noted, pending or not.
+    #[cfg(test)]
+    pub(crate) fn noted(&self) -> usize {
+        self.noted.len()
+    }
+
+    /// Whether `nlri` is noted and still pending.
+    #[cfg(test)]
+    pub(crate) fn is_noted(&self, walked: &DirtySet<A>, nlri: Nlri<A>) -> bool {
+        self.noted
+            .iter()
+            .any(|&(n, seq)| n == nlri && walked.seq_of(&n) == Some(seq))
+    }
+}
+
+/// What reads the index while a set of pending prefixes is read too: the
+/// index, put up to date only if it is asked ([`Unsent::index`]).
+pub(crate) struct UnsentView<'a, A: IpAddress> {
+    pub(super) walked: &'a DirtySet<A>,
+    pub(super) unsent: &'a mut Unsent<A>,
+}
+
+impl<A: IpAddress> UnsentView<'_, A> {
+    pub(crate) fn index(&mut self) -> &UnsentIndex<A> {
+        self.unsent.index(self.walked)
+    }
+}
+
+/// Notes `n` insertions into an [`UnsentIndex`]. Nothing outside test builds,
+/// where `index_trace` counts them.
+pub(super) mod index_trace {
+    #[cfg(test)]
+    use std::cell::Cell;
+
+    #[cfg(test)]
+    thread_local! {
+        static INSERTED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[inline]
+    pub(super) fn inserted(n: usize) {
+        #[cfg(test)]
+        INSERTED.set(INSERTED.get() + n);
+        #[cfg(not(test))]
+        let _ = n;
+    }
+
+    /// The insertions since the last call, on this thread; starts again.
+    #[cfg(test)]
+    pub(crate) fn take() -> usize {
+        INSERTED.replace(0)
+    }
 }
 
 /// A family's table, and what export policy makes of a prefix of it now:
@@ -478,7 +664,7 @@ impl<A: IpAddress> FamilyQueue<A> {
             let since = come
                 .filter(|_| !fault(Fault::ChangeAheadTimedNow))
                 .map_or(time, |come| come.min(time));
-            self.track(adj, nlri, since, &mut lost);
+            self.track(adj, nlri, since, &mut lost, false);
             if let Some(come) = come
                 && !adj.contains(&nlri)
             {
@@ -519,7 +705,7 @@ impl<A: IpAddress> FamilyQueue<A> {
             return;
         }
         let mut lost = Vec::new();
-        self.track(adj, nlri, since, &mut lost);
+        self.track(adj, nlri, since, &mut lost, true);
         for loss in lost {
             self.lose(adj, loc_rib, loss);
         }
@@ -536,11 +722,26 @@ impl<A: IpAddress> FamilyQueue<A> {
     ///
     /// If an announcement was owed and the route is gone, adds it to `lost`, and
     /// the part of it that had been unsent for longer, if there was one.
-    fn track(&mut self, adj: &AdjRibOut<A>, nlri: Nlri<A>, since: u64, lost: &mut Vec<Loss<A>>) {
+    ///
+    /// `walk`: a walk's visit, which only notes an announcement pending in
+    /// `walked` ([`Unsent`]).
+    fn track(
+        &mut self,
+        adj: &AdjRibOut<A>,
+        nlri: Nlri<A>,
+        since: u64,
+        lost: &mut Vec<Loss<A>>,
+        walk: bool,
+    ) {
         let owes = adj.owes(&nlri);
+        let walked = &self.walked;
+        let noted = walk && !fault(Fault::WalkedIndexedAtOnce);
         if owes == Owes::Announcement {
-            self.unsent.insert(nlri, since);
-        } else if let Some(was) = self.unsent.remove(nlri)
+            match walked.seq_of(&nlri).filter(|_| noted) {
+                Some(seq) => self.unsent.note(walked, nlri, seq, since),
+                None => self.unsent.insert(walked, nlri, since),
+            }
+        } else if let Some(was) = self.unsent.index(walked).remove(nlri)
             && !adj.contains(&nlri)
         {
             lost.push((nlri, was.since));
@@ -564,7 +765,7 @@ impl<A: IpAddress> FamilyQueue<A> {
     pub(super) fn too_large(&mut self, adj: &AdjRibOut<A>, loc_rib: &LocRib<A>, nlri: Nlri<A>) {
         let time = self.tick();
         let mut lost = Vec::new();
-        self.track(adj, nlri, time, &mut lost);
+        self.track(adj, nlri, time, &mut lost, false);
         if let Some(come) = self.passes().unvisited_since(nlri) {
             lost.push((nlri, come));
         }
@@ -586,7 +787,7 @@ impl<A: IpAddress> FamilyQueue<A> {
         if fault(Fault::LossNotInherited) {
             return;
         }
-        self.unsent.inherit(gone, since);
+        self.unsent.index(&self.walked).inherit(gone, since);
         if fault(Fault::WalkDoesNotInherit) {
             return;
         }
@@ -607,12 +808,14 @@ impl<A: IpAddress> FamilyQueue<A> {
 
     /// What End-of-RIB, if it is owed, waits for (rule 1): announcements unsent
     /// since its time or earlier.
-    pub(super) fn end_of_rib_needs(&self) -> impl Iterator<Item = Nlri<A>> + '_ {
+    pub(super) fn end_of_rib_needs(&mut self) -> impl Iterator<Item = Nlri<A>> + '_ {
         let owed = matches!(self.end_of_rib, EndOfRib::Due { .. })
             && !self.awaiting_replay
             && !fault(Fault::NeededHeldByEndOfRib);
         let everything = Nlri::new(A::from_u128(0), 0).expect("a valid length");
-        owed.then(|| self.unsent.blocking(everything, self.end_of_rib_at))
+        let at = self.end_of_rib_at;
+        owed.then(|| &*self.unsent.index(&self.walked))
+            .map(|index| index.blocking(everything, at))
             .into_iter()
             .flatten()
     }
@@ -699,7 +902,7 @@ impl<A: IpAddress> FamilyQueue<A> {
             let time = self.withdrawn(&nlri);
             let looked = self.look(adj, table, nlri, time, most, budget);
             let mut waits = false;
-            for unsent in self.unsent.blocking(nlri, time) {
+            for unsent in self.unsent.index(&self.walked).blocking(nlri, time) {
                 waits = true;
                 if needed.len() == most {
                     break;
@@ -747,7 +950,7 @@ impl<A: IpAddress> FamilyQueue<A> {
         (table.evaluate)(nlri, adj);
         let come = self.passes().unvisited_since(nlri);
         let since = come.map_or(self.policy_at, |come| come.min(self.policy_at));
-        self.track(adj, nlri, since, &mut Vec::new());
+        self.track(adj, nlri, since, &mut Vec::new(), false);
         !self.waiting.contains(&nlri)
     }
 
@@ -787,7 +990,14 @@ impl<A: IpAddress> FamilyQueue<A> {
             (look.time, look.passes) = (time, self.passes_seen);
             (look.after, look.done) = (None, false);
         }
-        if look.done || self.unsent.blocking(nlri, time).next().is_some() {
+        if look.done
+            || self
+                .unsent
+                .index(&self.walked)
+                .blocking(nlri, time)
+                .next()
+                .is_some()
+        {
             return look.done;
         }
         self.walked.begin_batch(Instant::now());
@@ -855,7 +1065,7 @@ impl<A: IpAddress> FamilyQueue<A> {
             return 0;
         }
         self.mark_walked(nlri, false);
-        self.track(adj, nlri, come, &mut Vec::new());
+        self.track(adj, nlri, come, &mut Vec::new(), false);
         1
     }
 }
@@ -910,18 +1120,38 @@ impl super::DaemonState {
                 .map(|(nlri, _)| nlri.masked())
                 .filter(|nlri| adj.owes(nlri) == Owes::Announcement)
                 .collect();
+            let unsent = &queue.unsent;
+            let noted = |nlri| unsent.is_noted(&queue.walked, nlri);
             for nlri in &owed {
                 assert!(
-                    queue.unsent.get(*nlri).is_some(),
+                    unsent.index.get(*nlri).is_some() || noted(*nlri),
                     "an announcement of {nlri} is owed and not in the index"
                 );
                 assert!(queue.is_pending(nlri), "{nlri} is owed and not pending");
             }
+            let indexed = owed
+                .iter()
+                .filter(|nlri| unsent.index.get(**nlri).is_some())
+                .count();
             assert_eq!(
-                queue.unsent.len(),
-                owed.len(),
+                unsent.index.len(),
+                indexed,
                 "the index has announcements that are not owed"
             );
+            for &(nlri, seq) in &unsent.noted {
+                assert!(
+                    queue.walked.seq_of(&nlri) != Some(seq)
+                        || adj.owes(&nlri) == Owes::Announcement,
+                    "{nlri} is noted as owed and is not"
+                );
+            }
+            if let Some(&(first, seq)) = unsent.noted.front() {
+                assert_eq!(
+                    queue.walked.seq_of(&first),
+                    Some(seq),
+                    "the first note of {first} does not count"
+                );
+            }
         }
         if super::mutants::any() {
             return;

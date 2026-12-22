@@ -11,8 +11,10 @@ use ironbgp_rib::{AdjRibOut, LocRib, Owes, PeerId, RouteBuilder};
 use ironbgp_types::{AsPath, NextHop, Nlri, Origin, PeerType};
 
 use super::mutants::{self, Mutant};
-use super::outbound_queue::{FamilyQueue, HoldBudget, HoldLimits, WalkMode};
-use super::overlap::{LOSS_LOOKS, Table, WAITING_CHECKS, WaitingTurn, takes_over, turn_trace};
+use super::outbound_queue::{DirtySet, FamilyQueue, HoldBudget, HoldLimits, WalkMode};
+use super::overlap::{
+    LOSS_LOOKS, NOTED_MOST, Table, Unsent, WAITING_CHECKS, WaitingTurn, takes_over, turn_trace,
+};
 use crate::outbound::{DecisionKind, PrefixDecision};
 
 type Route = ironbgp_rib::Route<Ipv4Addr>;
@@ -168,7 +170,9 @@ fn replaced_in_one_step() -> u64 {
     let mut side = Side::new();
     side.step(&[BLOCK], &[], false);
     side.step(&[HALF], &[BLOCK], true);
-    side.queue.unsent.get(n(HALF)).expect("owed").since
+    let queue = &mut side.queue;
+    let index = queue.unsent.index(&queue.walked);
+    index.get(n(HALF)).expect("owed").since
 }
 
 #[test]
@@ -356,4 +360,82 @@ fn a_burst_of_waiting_is_freed_off_the_lock_not_in_place() {
         failed.is_err(),
         "the check passed with the storage dropped in place"
     );
+}
+
+// ── What a walk has marked and not yet sent (#706) ──────────────────────────
+
+fn nth(i: usize) -> Nlri<Ipv4Addr> {
+    let i = u32::try_from(i).unwrap();
+    Nlri::new(Ipv4Addr::from(0x0a00_0000 | (i << 8)), 24).unwrap()
+}
+
+/// Notes `count` walked prefixes, owed since `since`, none of them sent.
+fn noted(count: usize, since: u64) -> (DirtySet<Ipv4Addr>, Unsent<Ipv4Addr>) {
+    let mut walked = DirtySet::default();
+    let mut unsent = Unsent::default();
+    for i in 0..count {
+        walked.mark(nth(i), false);
+        let seq = walked.seq_of(&nth(i)).unwrap();
+        unsent.note(&walked, nth(i), seq, since);
+    }
+    (walked, unsent)
+}
+
+/// The notes are bounded: past `NOTED_MOST` they are put in the index, and
+/// none is lost or changes its time for it.
+fn notes_kept_past_the_bound() -> usize {
+    let count = 3 * NOTED_MOST;
+    let (walked, mut unsent) = noted(count, 7);
+    let kept = unsent.noted();
+    let index = unsent.index(&walked);
+    assert_eq!(index.len(), count, "every noted prefix is in the index");
+    for i in [0, NOTED_MOST, count - 1] {
+        assert_eq!(index.get(nth(i)).unwrap().since, 7);
+    }
+    kept
+}
+
+#[test]
+fn the_notes_of_a_walk_are_bounded() {
+    assert!(notes_kept_past_the_bound() <= NOTED_MOST);
+    let _on = mutants::activate(Mutant::WalkedNotBounded);
+    assert_eq!(
+        notes_kept_past_the_bound(),
+        3 * NOTED_MOST,
+        "negative control"
+    );
+}
+
+/// Each noted prefix keeps the time it was noted with, though a later note
+/// has another; and one that was sent is not put in the index.
+#[test]
+fn a_note_keeps_its_time_and_goes_with_its_entry() {
+    let (mut walked, mut unsent) = noted(2, 5);
+    walked.mark(nth(2), false);
+    let seq = walked.seq_of(&nth(2)).unwrap();
+    unsent.note(&walked, nth(2), seq, 3);
+    assert_eq!(unsent.oldest(), Some(3));
+    // The first is sent: its note does not count any more.
+    walked.remove(&nth(0));
+    unsent.left(&walked);
+    unsent.sent(nth(0));
+    let index = unsent.index(&walked);
+    assert!(index.get(nth(0)).is_none(), "sent");
+    assert_eq!(index.get(nth(1)).unwrap().since, 5);
+    assert_eq!(index.get(nth(2)).unwrap().since, 3);
+    assert_eq!(index.len(), 2);
+}
+
+/// What `oldest` says from the notes alone: only a note whose entry is still
+/// pending counts, as the first always is.
+#[test]
+fn the_oldest_counts_only_notes_still_pending() {
+    let (mut walked, mut unsent) = noted(2, 4);
+    assert_eq!(unsent.oldest(), Some(4));
+    for i in 0..2 {
+        walked.remove(&nth(i));
+        unsent.left(&walked);
+    }
+    assert_eq!(unsent.noted(), 0);
+    assert_eq!(unsent.oldest(), None);
 }

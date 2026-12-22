@@ -247,6 +247,15 @@ pub(crate) enum Mutant {
     WalkDoesNotInherit,
     /// A withdrawal does not ask what a walk has yet to visit.
     WalkNotConsulted,
+    /// Every announcement a walk finds owed goes into the index at its visit,
+    /// as before #706, instead of being noted until something asks.
+    WalkedIndexedAtOnce,
+    /// A walked announcement that was noted and not sent is left out of the
+    /// index when something asks for it.
+    WalkedLeftOut,
+    /// The notes of walked announcements are never put in the index for
+    /// their number: they grow while one at the front stays pending.
+    WalkedNotBounded,
     /// A waiting withdrawal looks at the routes a walk has yet to reach again on
     /// every turn, not once.
     WithdrawalLooksAgain,

@@ -974,9 +974,9 @@ where
             .into_iter()
             .filter_map(|nlri| queue.pending_entry(&nlri).map(|(_, entry)| (nlri, entry)))
             .collect();
-        let (set, horizon, unsent) = queue.source(work);
+        let (set, horizon, mut unsent) = queue.source(work);
         let offered = set
-            .pending_before(horizon)
+            .offered_before(horizon)
             .take(if turn.is_some() { 0 } else { n });
         let mut batch = offered.chain(served).peekable();
         if batch.peek().is_none() {
@@ -1017,7 +1017,8 @@ where
                 // Rule 1 (ADR-101): not before what overlaps it and is as
                 // old. In a turn of those that wait, this has been asked.
                 Owed::Withdraw
-                    if work != Work::Waiting && !may_go(unsent, &passes, nlri, entry.withdrawn) =>
+                    if work != Work::Waiting
+                        && !may_go(unsent.index(), &passes, nlri, entry.withdrawn) =>
                 {
                     set_aside.push(nlri);
                     budget.spend(1);
@@ -1074,7 +1075,7 @@ where
                     if super::mutants::active(super::mutants::Mutant::HeldBackLost) {
                         for nlri in &carried {
                             queue.remove(nlri);
-                            queue.unsent.remove(*nlri);
+                            queue.unsent.sent(*nlri);
                         }
                     }
                     #[cfg(test)]
@@ -1093,7 +1094,7 @@ where
                     Ok(()) => {
                         for nlri in &carried {
                             queue.remove(nlri);
-                            queue.unsent.remove(*nlri);
+                            queue.unsent.sent(*nlri);
                             adj.sent(nlri);
                         }
                         *room -= 1;
