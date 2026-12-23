@@ -192,10 +192,13 @@ daemon does not say, and its stream begins with the snapshot.
   from the new snapshot. The error is a `ClientError::Rpc` from the daemon or the
   connection, or a `ClientError::Convert` for a message that breaks the schema's rules
   (a missing or extra payload, a prefix that is not CIDR, an unknown enum value).
-- **A slow reader is not cut off by `watch_routes`.** It catches up with the table as it
-  reads: the daemon keeps, per subscriber, which prefixes it owes, never more than twice
-  the table. `watch_peers` keeps the last 1024 changes; a reader that falls further
-  behind gets one `ClientError::Rpc` with code `DATA_LOSS`.
+- **A slow reader is not cut off.** It catches up with the table as it reads: the daemon
+  keeps, per subscriber, which prefixes it owes, never more than twice the table. For
+  `watch_peers` it compares the peers with what the subscriber was last sent. A daemon from
+  before 2026-12-23 ended `watch_peers` with `DATA_LOSS` for a reader over 1024 signals
+  behind, and a route change was a signal.
+- **`watch_peers` sends a peer when it changed**: its session, its settings or a prefix
+  count. `uptime_seconds` alone is not a change, so count it on from the last event.
 - **A stream is not a durable log.** It cannot be resumed: after a reconnect or a daemon
   restart, start again from the new snapshot. `watch_peers` behaves the same way.
 
@@ -445,7 +448,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`add_peer` is idempotent — calling it for an existing peer is a no-op. `remove_peer`
+`add_peer` is idempotent — calling it for an existing peer is a no-op. It returns once the
+daemon has added and saved the peer, or an error naming why it added nothing. After
+`UNAVAILABLE` or a timeout the peer may have been added: call again. A daemon that does not
+list `FEATURE_PEER_ADD_CONFIRMED` answers `Ok` first and only logs a failure. `remove_peer`
 returns an error with `NOT_FOUND` if the address is not a configured peer.
 
 `import_default` / `export_default`:
@@ -597,7 +603,7 @@ connection failure (the gRPC channel is lazy).
   if that is not answered for 20 s the call fails.
 - **Message size.** The daemon takes requests up to 4 MiB encoded; a larger one fails
   with `OUT_OF_RANGE` before the method runs, so nothing is applied. The client accepts
-  responses up to gRPC's default 4 MiB, and 8 MiB from the Origination service (one
+  responses up to gRPC's default 4 MiB, and 8 MiB from the services that list routes (one
   originated route can list as slightly more than the 4 MiB request that made it). A
   response over the client's limit also fails with `OUT_OF_RANGE`, not
   `RESOURCE_EXHAUSTED`: only read-only listings can be that large, so it changes
@@ -605,12 +611,17 @@ connection failure (the gRPC channel is lazy).
   `max_originated_routes_v4`/`_v6`, and none of it was applied, if
   `ClientError::origination_limit_exceeded()` says so. A call that fails with
   `ABORTED` was refused because too many of its kind were in progress, or because its
-  message stopped arriving: nothing was applied, so send it again after a pause. `list_routes(peer)` asks for the whole table in one response, which fails
-  that way for a large table ([#115](https://github.com/dbrucknr/ironbgp/issues/115));
-  `list_all_routes` asks for 5000 routes at a time. Each stream event is a separate
-  message.
+  message stopped arriving: nothing was applied, so send it again after a pause. Each
+  stream event is a separate message.
+- **Listings are whole or fail.** `list_routes` and `list_all_routes` are the same call: they
+  read the table in pages of at most 5000 routes, which the daemon ends before 3 MiB, and
+  return it only if every page arrived. A daemon from before #115 counts routes only; a page
+  over the client's limit is then asked for again in smaller ones, and fails with
+  `OUT_OF_RANGE` only if one route alone is over it. A daemon that names the same next page
+  twice fails the listing with `ConvertError::RepeatedPageToken`. For originated routes,
+  `OriginatedPages` gives a page at a time, so the table need not fit in memory.
 - **Pages are not a snapshot.** `list_all_routes` reads each page from the table as it is
-  then, ordered by prefix: a route that changes during the listing may be missed or
+  then, ordered by address, IPv4 first: a route that changes during the listing may be missed or
   shown in its later state, and a daemon restart between pages is not detected.
   `originated_routes` does detect a restart (it compares `daemon_instance_id` across
   pages and starts again), but changes made while it reads may or may not be included.

@@ -647,7 +647,7 @@ async fn add_peer_wires_md5_key_and_enforcement_into_session_config() {
             .peers
             .remove(0);
         peer.md5_password = Some("dyn-key".parse().unwrap());
-        cmd_tx.send(DaemonCommand::AddPeer(peer)).await.unwrap();
+        cmd_tx.send(DaemonCommand::add_peer(peer)).await.unwrap();
         drop(cmd_tx);
         processor.await.unwrap();
 

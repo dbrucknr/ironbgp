@@ -14,7 +14,7 @@
 //! **write** lock because it mutates import/export policy maps and re-evaluates
 //! RIB state.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 
@@ -25,7 +25,7 @@ use ironbgp_rib::PeerId;
 use ironbgp_types::{AsPathSegment, LocalPref, Med, NextHop, Origin, PeerType};
 
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 use ironbgp_session::{message::RouteRefreshMessage, transport::SessionCommand};
 use ironbgp_types::AfiSafi;
@@ -33,7 +33,7 @@ use ironbgp_types::AfiSafi;
 use crate::{
     DaemonState, RibSnapshot,
     daemon::{
-        DaemonCommand, PolicyChange, PolicyChangeError, ReplayOutcome, change_policy,
+        AddPeerError, DaemonCommand, PolicyChange, PolicyChangeError, ReplayOutcome, change_policy,
         list_stored_policies,
     },
     management::{
@@ -49,9 +49,6 @@ use crate::{
 // file-level `#![allow(clippy::all)]` can suppress lints on prost-generated
 // code without affecting the rest of this module.  Inner attributes cannot
 // appear inside an `include!` expansion in an inline `mod { }` block.
-
-use tokio_stream::StreamExt as _;
-use tokio_stream::wrappers::BroadcastStream;
 
 use crate::daemon::originated_limit::{Claim, OriginatedLimit, apply_claimed};
 use crate::originated_next_hop::RequestedNextHopV6;
@@ -271,59 +268,114 @@ fn export_status_chunk() -> crate::daemon::outbound_queue::HoldLimits {
     crate::daemon::export_status::HOLD
 }
 
-/// Maps every Loc-RIB best route, IPv4 then IPv6, each family in prefix
-/// order, through `v4` / `v6`, `chunk` prefixes per hold of the read lock
-/// (see [`read_in_chunks`]).
-///
-/// A prefix changed during the walk appears as it was when its chunk was
-/// read, or not at all if it was removed before. Each prefix appears at most
-/// once: the walk resumes after the last prefix it read.
-pub(crate) async fn best_routes_chunked<T>(
-    state: &tokio::sync::RwLock<DaemonState>,
-    chunk: usize,
-    mut v4: impl FnMut(
-        PeerId,
-        ironbgp_types::Nlri<Ipv4Addr>,
-        &ironbgp_rib::Route<Ipv4Addr>,
-    ) -> Option<T>,
-    mut v6: impl FnMut(
-        PeerId,
-        ironbgp_types::Nlri<Ipv6Addr>,
-        &ironbgp_rib::Route<Ipv6Addr>,
-    ) -> Option<T>,
-) -> Vec<T> {
-    let mut after_v4 = None;
-    let mut after_v6 = None;
-    let mut v4_done = false;
-    read_in_chunks(state, chunk, |s, limit, page| {
-        let rib = &s.rib;
-        let mut read = 0;
-        if v4_done {
-            for nlri in rib.loc_rib_v6.best_prefixes_after(after_v6).take(limit) {
-                read += 1;
-                after_v6 = Some(nlri);
+/// How far a page of `ListRoutes` has been read. IPv4 prefixes come first, then
+/// IPv6, each in address order.
+struct RoutePage {
+    /// The last prefix visited, whether or not its route was taken.
+    cursor: ListCursor,
+    /// The most routes, and the most encoded bytes of them, to take.
+    want: usize,
+    budget: usize,
+    taken: usize,
+    bytes: usize,
+    /// The last route taken.
+    last: Option<ListCursor>,
+    /// A route that belongs to the listing follows the last one taken.
+    more: bool,
+}
+
+impl RoutePage {
+    /// Visits at most `limit` prefixes, and returns whether to go on. Stops at
+    /// the first route that does not fit, except that a page takes its first
+    /// route whatever its size: a page is never empty while routes remain.
+    fn step(
+        &mut self,
+        rib: &RibSnapshot,
+        limit: usize,
+        keep: impl Fn(PeerId) -> bool,
+        page: &mut Vec<Route>,
+    ) -> bool {
+        let after_v4 = match self.cursor {
+            ListCursor::Start => Some(None),
+            ListCursor::V4(nlri) => Some(Some(nlri)),
+            ListCursor::V6(_) | ListCursor::StartV6 => None,
+        };
+        if let Some(after) = after_v4 {
+            let mut visited = 0;
+            for nlri in rib.loc_rib.best_prefixes_after(after).take(limit) {
+                visited += 1;
+                self.cursor = ListCursor::V4(nlri);
                 if let (Some(peer), Some(route)) =
-                    (rib.loc_rib_v6.best_peer(&nlri), rib.loc_rib_v6.best(&nlri))
+                    (rib.loc_rib.best_peer(&nlri), rib.loc_rib.best(&nlri))
+                    && keep(peer)
+                    && !self.take(page, || route_to_proto(peer, nlri, route))
                 {
-                    page.extend(v6(peer, nlri, route));
+                    return false;
                 }
             }
-            return read == limit;
+            if visited < limit {
+                // IPv6 starts in the next hold.
+                self.cursor = ListCursor::StartV6;
+            }
+            return true;
         }
-        for nlri in rib.loc_rib.best_prefixes_after(after_v4).take(limit) {
-            read += 1;
-            after_v4 = Some(nlri);
+        let after = match self.cursor {
+            ListCursor::V6(nlri) => Some(nlri),
+            _ => None,
+        };
+        let mut visited = 0;
+        for nlri in rib.loc_rib_v6.best_prefixes_after(after).take(limit) {
+            visited += 1;
+            self.cursor = ListCursor::V6(nlri);
             if let (Some(peer), Some(route)) =
-                (rib.loc_rib.best_peer(&nlri), rib.loc_rib.best(&nlri))
+                (rib.loc_rib_v6.best_peer(&nlri), rib.loc_rib_v6.best(&nlri))
+                && keep(peer)
+                && !self.take(page, || route_v6_to_proto(peer, nlri, route))
             {
-                page.extend(v4(peer, nlri, route));
+                return false;
             }
         }
-        // IPv6 starts in the next hold.
-        v4_done = read < limit;
-        true
-    })
-    .await
+        visited == limit
+    }
+
+    /// Adds the route at the cursor, or notes that it is left for the next
+    /// page and returns `false`.
+    fn take(&mut self, page: &mut Vec<Route>, route: impl FnOnce() -> Route) -> bool {
+        if self.taken < self.want {
+            let route = route();
+            let total = self.bytes.saturating_add(listed_len(&route));
+            if self.taken == 0 || total <= self.budget {
+                self.bytes = total;
+                self.taken += 1;
+                self.last = Some(self.cursor);
+                page.push(route);
+                return true;
+            }
+        }
+        self.more = true;
+        false
+    }
+}
+
+/// The bytes `route` adds to a listing: one element of the repeated field, so
+/// tag, length and message.
+fn listed_len(route: &Route) -> usize {
+    use prost::Message as _;
+    let size = route.encoded_len();
+    1 + prost::length_delimiter_len(size) + size
+}
+
+/// Fails an unpaged listing that a gRPC client would not decode by default.
+/// `more` says that the read stopped at [`UNPAGED_BYTES`] with routes left. A
+/// response that leaves routes out is never sent.
+fn refuse_oversized(response: &impl prost::Message, more: bool) -> Result<(), Status> {
+    if more || response.encoded_len() > UNPAGED_BYTES {
+        return Err(Status::failed_precondition(
+            "the table does not fit in one 4 MiB response: set page_size and follow \
+             next_page_token",
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn route_v6_to_proto(
@@ -426,6 +478,16 @@ fn role_to_str(role: ironbgp_types::Role) -> &'static str {
         ironbgp_types::Role::RsClient => "rs_client",
         ironbgp_types::Role::Customer => "customer",
         ironbgp_types::Role::Peer => "peer",
+    }
+}
+
+/// The status for an `AddPeer` that added nothing. `FAILED_PRECONDITION` is
+/// kept for the one refusal that waiting cures.
+fn add_peer_refused(addr: IpAddr, why: &AddPeerError) -> Status {
+    let message = format!("peer {addr} was not added: {why}");
+    match why {
+        AddPeerError::Removing => Status::failed_precondition(message),
+        AddPeerError::Md5Key(_) | AddPeerError::NotSaved(_) => Status::internal(message),
     }
 }
 
@@ -567,6 +629,84 @@ fn proto_persistence(class: Persistence) -> i32 {
     }
 }
 
+fn peer_event(kind: PeerEventType, peer: Option<PeerState>) -> PeerEvent {
+    PeerEvent {
+        r#type: kind as i32,
+        peer,
+        daemon_instance_id: String::new(),
+    }
+}
+
+/// A peer's state, and when its session was Established: a session that was
+/// lost and came back between two reads is a change.
+type PeerView = (PeerState, Option<std::time::Instant>);
+
+fn peer_views(snap: &RibSnapshot) -> Vec<PeerView> {
+    peer_states(snap)
+        .into_iter()
+        .map(|peer| {
+            let since = peer
+                .address
+                .parse()
+                .ok()
+                .and_then(|a: IpAddr| snap.established_at.get(&a).copied());
+            (peer, since)
+        })
+        .collect()
+}
+
+/// What a `WatchPeers` subscriber was last sent of each peer, by address.
+#[derive(Default)]
+struct SentPeers(HashMap<String, PeerView>);
+
+impl SentPeers {
+    /// The peers that are not as they were last sent, which they now are.
+    /// Uptime does not count: it changes every second by itself.
+    fn changes(&mut self, now: Vec<PeerView>) -> Vec<PeerState> {
+        let mut changed = Vec::new();
+        for (peer, since) in now {
+            let same = self.0.get(&peer.address).is_some_and(|(sent, sent_since)| {
+                *sent_since == since
+                    && PeerState {
+                        uptime_seconds: sent.uptime_seconds,
+                        ..peer.clone()
+                    } == *sent
+            });
+            if !same {
+                self.0.insert(peer.address.clone(), (peer.clone(), since));
+                changed.push(peer);
+            }
+        }
+        changed
+    }
+
+    /// The removals to send: those `announced`, then any peer the subscriber
+    /// has that is gone although its own signal was lost. Each carries the
+    /// peer's identity only.
+    fn removals(&mut self, announced: Vec<PeerState>, now: &[PeerView]) -> Vec<PeerState> {
+        let mut removed = announced;
+        for peer in &removed {
+            self.0.remove(&peer.address);
+        }
+        let configured: HashSet<&str> = now.iter().map(|(p, _)| p.address.as_str()).collect();
+        let first_missing = removed.len();
+        self.0.retain(|address, (sent, _)| {
+            let kept = configured.contains(address.as_str());
+            if !kept {
+                removed.push(PeerState {
+                    address: address.clone(),
+                    remote_as: sent.remote_as,
+                    local_as: sent.local_as,
+                    ..Default::default()
+                });
+            }
+            kept
+        });
+        removed[first_missing..].sort_by(|a, b| a.address.cmp(&b.address));
+        removed
+    }
+}
+
 #[tonic::async_trait]
 impl PeerService for PeerServiceImpl {
     type WatchPeersStream = PeerEventStream;
@@ -610,79 +750,68 @@ impl PeerService for PeerServiceImpl {
         &self,
         _request: Request<WatchPeersRequest>,
     ) -> Result<Response<Self::WatchPeersStream>, Status> {
-        // Subscribe and read the initial state under ONE read guard: no delta
+        // Subscribe and read the initial state under ONE read guard: no change
         // can land between the two, and no `Arc<RibSnapshot>` clone is held
         // (issue #106).
-        let (rx, instance, mut events) = {
+        let (mut signals, instance, views) = {
             let state = crate::lock_timing::read_timed(&self.state, "grpc_read").await;
-            let rx = state.peer_tx.subscribe();
-            let events: Vec<PeerEvent> = peer_states(&state.rib)
-                .into_iter()
-                .map(|ps| PeerEvent {
-                    r#type: PeerEventType::Current as i32,
-                    peer: Some(ps),
-                    daemon_instance_id: String::new(),
-                })
-                .collect();
-            (rx, state.instance_id.to_string(), events)
+            (
+                state.peer_tx.subscribe(),
+                state.instance_id.to_string(),
+                peer_views(&state.rib),
+            )
         };
-        events.push(PeerEvent {
-            r#type: PeerEventType::EndInitial as i32,
-            peer: None,
-            daemon_instance_id: String::new(),
-        });
+        let mut sent = SentPeers::default();
+        let mut snapshot: Vec<PeerEvent> = sent
+            .changes(views)
+            .into_iter()
+            .map(|peer| peer_event(PeerEventType::Current, Some(peer)))
+            .collect();
+        snapshot.push(peer_event(PeerEventType::EndInitial, None));
         // The stream's first event names the process, whichever event that is
         // (ADR-100). END_INITIAL is always there.
-        events[0].daemon_instance_id = instance;
-        let snapshot = events;
+        snapshot[0].daemon_instance_id = instance;
 
         // Hold a Weak so that dropping the last strong Arc (i.e. daemon
         // shutdown) closes peer_tx and naturally terminates the stream, while
-        // still allowing snapshot reads for state-change signals.
+        // still allowing reads of the state for change signals.
         let state_weak = Arc::downgrade(&self.state);
 
         let stream = async_stream::stream! {
             for event in snapshot {
                 yield Ok(event);
             }
-            // Forward live deltas; reconnect on lag.
-            let mut live = BroadcastStream::new(rx);
-            while let Some(item) = live.next().await {
-                match item {
-                    Ok(PeerEvent { peer: None, .. }) => {
-                        // on_terminated / on_established broadcast a signal
-                        // without the peer payload.  Re-read the snapshot and
-                        // emit one Changed event per configured peer so every
-                        // subscriber gets a consistent view.  Peer removals are
-                        // not detected here — the daemon broadcasts an explicit
-                        // Removed event (with peer: Some) for those.
-                        let Some(state) = state_weak.upgrade() else { break };
-                        let changed: Vec<PeerEvent> = peer_states(&crate::lock_timing::read_timed(&state, "grpc_read").await.rib)
-                            .into_iter()
-                            .map(|ps| PeerEvent {
-                                r#type: PeerEventType::Changed as i32,
-                                peer: Some(ps),
-                                daemon_instance_id: String::new(),
-                            })
-                            .collect();
-                        for e in changed {
-                            yield Ok(e);
+            // A signal says only that something may have changed: the state
+            // and what this subscriber was last sent decide what it is sent.
+            // So every signal waiting is answered by one read, and losing
+            // signals to the channel's bound loses no state (issue #625).
+            loop {
+                let first = match signals.recv().await {
+                    Ok(event) => Some(event),
+                    Err(broadcast::error::RecvError::Lagged(_)) => None,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                };
+                let Some(state) = state_weak.upgrade() else { break };
+                let (removed, views) = {
+                    let guard = crate::lock_timing::read_timed(&state, "grpc_read").await;
+                    // Signals are sent under the write lock, so under this
+                    // guard the queue ends where the state is.
+                    let mut removed = Vec::from_iter(first.and_then(|e| e.peer));
+                    loop {
+                        match signals.try_recv() {
+                            Ok(event) => removed.extend(event.peer),
+                            Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+                            Err(_) => break,
                         }
                     }
-                    Ok(event) => {
-                        // Direct event — the daemon built the full payload.
-                        // Currently used for Removed (carries last-known
-                        // remote_as / local_as so subscribers can identify
-                        // the peer without re-reading the snapshot).
-                        yield Ok(event);
-                    }
-                    Err(_lagged) => {
-                        crate::metrics::on_watch_lagged("peers");
-                        yield Err(Status::data_loss(
-                            "watch stream fell behind; reconnect to receive a fresh snapshot",
-                        ));
-                        break;
-                    }
+                    (removed, peer_views(&guard.rib))
+                };
+                drop(state);
+                for peer in sent.removals(removed, &views) {
+                    yield Ok(peer_event(PeerEventType::Removed, Some(peer)));
+                }
+                for peer in sent.changes(views) {
+                    yield Ok(peer_event(PeerEventType::Changed, Some(peer)));
                 }
             }
         };
@@ -801,30 +930,34 @@ impl PeerService for PeerServiceImpl {
             return Err(Status::invalid_argument(refusal));
         }
 
-        // Reject the add if the peer is currently being torn down.  The command
-        // processor drops AddPeer silently when `pending_removal` contains the
-        // address, so returning FAILED_PRECONDITION here gives the caller a
-        // meaningful error rather than a silent OK that never takes effect.
-        //
-        // Note: this is a snapshot-based pre-check; a concurrent RemovePeer that
-        // races after this point will still cause the add to be dropped with a
-        // warn! in the command processor.  Callers should poll list_peers until
-        // the peer is absent before retrying add_peer after a remove.
+        // Refuse at once if the peer is being torn down, without queueing
+        // behind other commands. A RemovePeer that comes after this is caught
+        // by the command processor, which decides, with the same answer.
         let persistence = {
             let s = crate::lock_timing::read_timed(&self.state, "grpc_read").await;
             if s.pending_removal.contains(&addr) {
-                return Err(Status::failed_precondition(format!(
-                    "peer {addr} removal is in progress; \
-                     retry add_peer after the peer disappears from list_peers"
-                )));
+                return Err(add_peer_refused(addr, &AddPeerError::Removing));
             }
             s.peer_persistence.of_peer_change(addr)
         };
 
+        // Nothing a peer controls is waited for: earlier commands, the state
+        // lock and the sidecar's disk are. A caller that gives up meanwhile
+        // drops this future, and the processor finishes the add without it.
+        let (reply, outcome) = oneshot::channel();
         self.cmd_tx
-            .send(DaemonCommand::AddPeer(peer))
+            .send(DaemonCommand::AddPeer(peer, reply))
             .await
             .map_err(|_| Status::internal("daemon command channel closed"))?;
+        outcome
+            .await
+            .map_err(|_| {
+                Status::unavailable(format!(
+                    "ironbgpd stopped before it answered; \
+                     peer {addr} may or may not have been added"
+                ))
+            })?
+            .map_err(|e| add_peer_refused(addr, &e))?;
 
         Ok(Response::new(AddPeerResponse {
             persistence: proto_persistence(persistence),
@@ -1078,7 +1211,7 @@ impl RibService for RibServiceImpl {
         let req = request.into_inner();
         let peer_filter_str = req.peer_address;
         let page_size = req.page_size as usize;
-        let page_token = req.page_token;
+        let paged = page_size != 0;
 
         // Parse the optional peer filter; error early on a bad address.
         let peer_filter: Option<PeerId> = if peer_filter_str.is_empty() {
@@ -1091,82 +1224,39 @@ impl RibService for RibServiceImpl {
         };
 
         let keep = |peer: PeerId| peer_filter.is_none_or(|f| f == peer);
-        let (routes, next_page_token) = if page_size == 0 {
-            // No pagination requested — return everything, unsorted, read a
-            // chunk at a time (see `best_routes_chunked`).
-            let routes = best_routes_chunked(
-                &self.state,
-                LIST_CHUNK,
-                |peer, nlri, route| keep(peer).then(|| route_to_proto(peer, nlri, route)),
-                |peer, nlri, route| keep(peer).then(|| route_v6_to_proto(peer, nlri, route)),
-            )
-            .await;
-            (routes, String::new())
-        } else {
-            // Sorted by prefix so the cursor (the last prefix returned) orders
-            // the pages. The page starts at the first prefix after the cursor,
-            // found by its position in that order rather than by looking the
-            // cursor up: a cursor whose route has since left the table then
-            // still resumes in the right place, instead of starting over and
-            // returning every route again.
-            //
-            // Only the keys are collected; only the page's routes are
-            // converted to proto. A full table is over a million routes, and
-            // converting all of them for every page made listing one
-            // quadratic.
-            let mut all: Vec<(String, Key)> = best_routes_chunked(
-                &self.state,
-                LIST_CHUNK,
-                |peer, nlri, _| keep(peer).then(|| (nlri.to_string(), Key::V4(nlri))),
-                |peer, nlri, _| keep(peer).then(|| (nlri.to_string(), Key::V6(nlri))),
-            )
-            .await;
-            all.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-            let start = if page_token.is_empty() {
-                0
+        let mut read = RoutePage {
+            cursor: if paged {
+                ListCursor::parse(&req.page_token)?
             } else {
-                all.partition_point(|(prefix, _)| prefix.as_str() <= page_token.as_str())
-            };
-            let end = start.saturating_add(page_size).min(all.len());
-            // The page's routes as they are now, a chunk per hold whatever
-            // `page_size` asks for: one that left the table since its key was
-            // read is left out.
-            let keys = &all[start..end];
-            let chunk = page_chunk();
-            let mut next = 0;
-            let page: Vec<Route> = read_in_chunks(&self.state, chunk, |s, limit, page| {
-                let rib = &s.rib;
-                let take = limit.min(keys.len() - next);
-                page.extend(
-                    keys[next..next + take]
-                        .iter()
-                        .filter_map(|(_, key)| match *key {
-                            Key::V4(nlri) => {
-                                let peer = rib.loc_rib.best_peer(&nlri).filter(|&p| keep(p))?;
-                                Some(route_to_proto(peer, nlri, rib.loc_rib.best(&nlri)?))
-                            }
-                            Key::V6(nlri) => {
-                                let peer = rib.loc_rib_v6.best_peer(&nlri).filter(|&p| keep(p))?;
-                                Some(route_v6_to_proto(peer, nlri, rib.loc_rib_v6.best(&nlri)?))
-                            }
-                        }),
-                );
-                next += take;
-                next < keys.len()
-            })
-            .await;
-            let next_token = if end < all.len() {
-                all[end - 1].0.clone()
-            } else {
-                String::new()
-            };
-            (page, next_token)
+                ListCursor::Start
+            },
+            want: if paged { page_size } else { usize::MAX },
+            budget: if paged { PAGE_BYTES } else { UNPAGED_BYTES },
+            taken: 0,
+            bytes: 0,
+            last: None,
+            more: false,
         };
-
-        Ok(Response::new(ListRoutesResponse {
+        // A chunk per hold of the read lock, whatever `page_size` asks for.
+        let routes = read_in_chunks(&self.state, page_chunk(), |s, limit, page| {
+            read.step(&s.rib, limit, keep, page)
+        })
+        .await;
+        // The token is the last prefix returned, so a page resumes after it
+        // whether or not its route is still in the table.
+        let next_page_token = read
+            .last
+            .filter(|_| read.more && paged)
+            .map(|last| last.to_string())
+            .unwrap_or_default();
+        let response = ListRoutesResponse {
             routes,
             next_page_token,
-        }))
+        };
+        if !paged {
+            refuse_oversized(&response, read.more)?;
+        }
+        Ok(Response::new(response))
     }
 
     async fn watch_routes(
@@ -1706,6 +1796,7 @@ pub(crate) const FEATURES: &[proto::Feature] = &[
     proto::Feature::OriginationLimits,
     proto::Feature::ExpectDaemonInstance,
     proto::Feature::PeerMaxPrefixes,
+    proto::Feature::PeerAddConfirmed,
 ];
 
 #[derive(Clone, Copy, Default)]
@@ -2742,16 +2833,16 @@ impl OriginationService for OriginationServiceImpl {
     ) -> Result<Response<ListOriginatedRoutesResponse>, Status> {
         let req = request.into_inner();
         let page_size = req.page_size as usize;
-        let after = OriginCursor::parse(&req.page_token)?;
+        let after = ListCursor::parse(&req.page_token)?;
 
-        // Everything at once (`page_size` 0), or one page, bounded in encoded
-        // bytes: either way a chunk per hold of the read lock (see
+        // Everything at once (`page_size` 0), or one page, both bounded in
+        // encoded bytes: either way a chunk per hold of the read lock (see
         // `read_in_chunks`), never one hold that reads every peer's
         // Adj-RIB-Out for a whole page.
         let (want, budget) = if page_size == 0 {
-            (usize::MAX, usize::MAX)
+            (usize::MAX, UNPAGED_BYTES)
         } else {
-            (page_size, ORIGINATED_PAGE_BYTES)
+            (page_size, PAGE_BYTES)
         };
         let chunk = page_chunk();
         let mut cursor = after;
@@ -2767,7 +2858,7 @@ impl OriginationService for OriginationServiceImpl {
             more = read.more;
             taken += read.routes.len();
             if let Some(last) = read.routes.last() {
-                match OriginCursor::parse(&last.prefix) {
+                match ListCursor::parse(&last.prefix) {
                     Ok(c) => cursor = c,
                     Err(e) => {
                         bad_cursor = Some(e);
@@ -2787,11 +2878,15 @@ impl OriginationService for OriginationServiceImpl {
             .filter(|_| more && page_size != 0)
             .map(|r| r.prefix.clone())
             .unwrap_or_default();
-        Ok(Response::new(ListOriginatedRoutesResponse {
+        let response = ListOriginatedRoutesResponse {
             routes,
             daemon_instance_id,
             next_page_token,
-        }))
+        };
+        if page_size == 0 {
+            refuse_oversized(&response, more)?;
+        }
+        Ok(Response::new(response))
     }
 }
 
@@ -2810,16 +2905,18 @@ impl AdvertisedLookup for DaemonState {
     }
 }
 
-/// Where a page of originated routes starts: after this prefix. IPv4 prefixes
-/// come first, then IPv6.
+/// Where a listing goes on: after this prefix. IPv4 prefixes come first, then
+/// IPv6.
 #[derive(Debug, Clone, Copy)]
-enum OriginCursor {
+enum ListCursor {
     Start,
     V4(ironbgp_types::Nlri<Ipv4Addr>),
+    /// After the last IPv4 prefix. Never in a token.
+    StartV6,
     V6(ironbgp_types::Nlri<Ipv6Addr>),
 }
 
-impl OriginCursor {
+impl ListCursor {
     fn parse(token: &str) -> Result<Self, Status> {
         Ok(if token.is_empty() {
             Self::Start
@@ -2831,10 +2928,24 @@ impl OriginCursor {
     }
 }
 
-/// What a page of originated routes holds at most, in encoded bytes, unless its
-/// one route is larger. Under the 4 MiB a gRPC client takes by default, with
-/// room for the rest of the response.
-const ORIGINATED_PAGE_BYTES: usize = 3 << 20;
+impl std::fmt::Display for ListCursor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Start | Self::StartV6 => Ok(()),
+            Self::V4(nlri) => nlri.fmt(f),
+            Self::V6(nlri) => nlri.fmt(f),
+        }
+    }
+}
+
+/// What a page of a listing holds at most, in encoded bytes, unless its one
+/// route is larger. Under the 4 MiB a gRPC client takes by default, with room
+/// for the rest of the response.
+const PAGE_BYTES: usize = 3 << 20;
+
+/// What a listing without a page size holds at most: the largest response a
+/// gRPC client takes by default. A larger table is refused, not cut short.
+const UNPAGED_BYTES: usize = 4 << 20;
 
 /// Up to `limit` originated routes after `after`, and whether more follow.
 /// The read also ends before `bytes` (what the page already holds) passes
@@ -2846,23 +2957,22 @@ const ORIGINATED_PAGE_BYTES: usize = 3 << 20;
 fn originated_page(
     rib: &RibSnapshot,
     advertised: &dyn AdvertisedLookup,
-    after: OriginCursor,
+    after: ListCursor,
     limit: usize,
     byte_budget: usize,
     bytes: &mut usize,
     first_of_page: bool,
 ) -> OriginatedRead {
-    use prost::Message as _;
     use std::ops::Bound::{Excluded, Unbounded};
 
     let local = PeerId::from(crate::LOCAL_ORIGIN_PEER);
     let v4_from = match after {
-        OriginCursor::Start => Some(Unbounded),
-        OriginCursor::V4(nlri) => Some(Excluded(nlri)),
-        OriginCursor::V6(_) => None,
+        ListCursor::Start => Some(Unbounded),
+        ListCursor::V4(nlri) => Some(Excluded(nlri)),
+        ListCursor::StartV6 | ListCursor::V6(_) => None,
     };
     let v6_from = match after {
-        OriginCursor::V6(nlri) => Excluded(nlri),
+        ListCursor::V6(nlri) => Excluded(nlri),
         _ => Unbounded,
     };
     let v4 = v4_from
@@ -2889,9 +2999,7 @@ fn originated_page(
     let mut full = false;
     while page.len() < limit {
         let fits = |route: &Route| {
-            // As one element of the repeated field: tag, length, message.
-            let size = route.encoded_len();
-            let total = bytes.saturating_add(1 + prost::length_delimiter_len(size) + size);
+            let total = bytes.saturating_add(listed_len(route));
             let fits = (first_of_page && page.is_empty()) || total <= byte_budget;
             if fits {
                 *bytes = total;
@@ -3204,6 +3312,10 @@ mod export_status_tests;
 mod watch_tests;
 
 #[cfg(test)]
+#[path = "grpc_peer_watch_tests.rs"]
+mod peer_watch_tests;
+
+#[cfg(test)]
 mod tests {
     use std::collections::HashMap;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -3254,7 +3366,39 @@ mod tests {
         policy_service_server::PolicyService, rib_service_server::RibService,
     };
 
-    fn make_state(local_as: u32, peers: &[(Ipv4Addr, u32)]) -> DaemonState {
+    pub(super) fn peer_config(address: Ipv4Addr, remote_as: u32) -> config::PeerConfig {
+        config::PeerConfig {
+            ebgp_multihop: None,
+            ttl_security_hops: None,
+            address: IpAddr::V4(address),
+            port: 179,
+            remote_as,
+            import_default: Some(ImportDefault::Accept),
+            export_default: Some(ExportDefault::Accept),
+            import_default_v6: None,
+            md5_password: None,
+            is_rr_client: false,
+            next_hop_self: false,
+            originated_next_hop_v4: Default::default(),
+            originated_next_hop_v6: Default::default(),
+            hold_time: None,
+            shutdown_message: None,
+            connect_retry_time: None,
+            advertisement_interval: None,
+            max_prefixes_v4: None,
+            max_prefixes_v6: None,
+            max_prefixes_restart: None,
+            idle_hold_time: None,
+            max_idle_hold_time: None,
+            automatic_retry_limit: None,
+            role: None,
+            confederation_member: false,
+            stale_route_time: Default::default(),
+            blackhole_authorized_prefixes: None,
+        }
+    }
+
+    pub(super) fn make_state(local_as: u32, peers: &[(Ipv4Addr, u32)]) -> DaemonState {
         let mut senders = HashMap::new();
         for &(ip, _) in peers {
             let (tx, _rx) = mpsc::channel(64);
@@ -3262,35 +3406,7 @@ mod tests {
         }
         let peer_configs: Vec<config::PeerConfig> = peers
             .iter()
-            .map(|&(address, remote_as)| config::PeerConfig {
-                ebgp_multihop: None,
-                ttl_security_hops: None,
-                address: IpAddr::V4(address),
-                port: 179,
-                remote_as,
-                import_default: Some(ImportDefault::Accept),
-                export_default: Some(ExportDefault::Accept),
-                import_default_v6: None,
-                md5_password: None,
-                is_rr_client: false,
-                next_hop_self: false,
-                originated_next_hop_v4: Default::default(),
-                originated_next_hop_v6: Default::default(),
-                hold_time: None,
-                shutdown_message: None,
-                connect_retry_time: None,
-                advertisement_interval: None,
-                max_prefixes_v4: None,
-                max_prefixes_v6: None,
-                max_prefixes_restart: None,
-                idle_hold_time: None,
-                max_idle_hold_time: None,
-                automatic_retry_limit: None,
-                role: None,
-                confederation_member: false,
-                stale_route_time: Default::default(),
-                blackhole_authorized_prefixes: None,
-            })
+            .map(|&(address, remote_as)| peer_config(address, remote_as))
             .collect();
         DaemonState::new(
             local_as,
@@ -3981,7 +4097,7 @@ mod tests {
     #[tokio::test]
     async fn add_peer_applies_the_same_rules_as_the_config_file() {
         let state = arc_state(65001, &[]);
-        let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
+        let (cmd_tx, mut cmd_rx) = crate::daemon::accepting_processor();
         let svc = PeerServiceImpl {
             state: Arc::clone(&state),
             cmd_tx,
@@ -4032,7 +4148,7 @@ mod tests {
     #[tokio::test]
     async fn test_add_peer_sends_command_on_valid_request() {
         let state = arc_state(65001, &[]);
-        let (cmd_tx, mut cmd_rx) = mpsc::channel(4);
+        let (cmd_tx, mut cmd_rx) = crate::daemon::accepting_processor();
         let svc = PeerServiceImpl {
             state,
             cmd_tx,
@@ -4054,7 +4170,7 @@ mod tests {
         );
 
         let cmd = cmd_rx.try_recv().expect("command must have been sent");
-        let DaemonCommand::AddPeer(cfg) = cmd else {
+        let DaemonCommand::AddPeer(cfg, _) = cmd else {
             panic!("expected AddPeer command")
         };
         assert_eq!(
@@ -4090,7 +4206,7 @@ mod tests {
             ),
         ] {
             let state = arc_state(65001, &[]);
-            let (cmd_tx, mut cmd_rx) = mpsc::channel(4);
+            let (cmd_tx, mut cmd_rx) = crate::daemon::accepting_processor();
             let svc = PeerServiceImpl {
                 state,
                 cmd_tx,
@@ -4105,7 +4221,7 @@ mod tests {
             }))
             .await
             .expect("add_peer must succeed");
-            let Ok(DaemonCommand::AddPeer(cfg)) = cmd_rx.try_recv() else {
+            let Ok(DaemonCommand::AddPeer(cfg, _)) = cmd_rx.try_recv() else {
                 panic!("expected AddPeer command")
             };
             assert_eq!(
@@ -4115,7 +4231,7 @@ mod tests {
         }
 
         let state = arc_state(65001, &[]);
-        let (cmd_tx, mut cmd_rx) = mpsc::channel(4);
+        let (cmd_tx, mut cmd_rx) = crate::daemon::accepting_processor();
         let svc = PeerServiceImpl {
             state,
             cmd_tx,
@@ -4145,7 +4261,7 @@ mod tests {
     #[tokio::test]
     async fn test_add_peer_advertisement_interval() {
         let add = |interval: Option<u32>| async move {
-            let (cmd_tx, mut cmd_rx) = mpsc::channel(4);
+            let (cmd_tx, mut cmd_rx) = crate::daemon::accepting_processor();
             let svc = PeerServiceImpl {
                 state: arc_state(65001, &[]),
                 cmd_tx,
@@ -4160,7 +4276,7 @@ mod tests {
                 }))
                 .await;
             let sent = match cmd_rx.try_recv() {
-                Ok(DaemonCommand::AddPeer(cfg)) => Some(cfg.advertisement_interval),
+                Ok(DaemonCommand::AddPeer(cfg, _)) => Some(cfg.advertisement_interval),
                 _ => None,
             };
             (result.map(|_| ()), sent)
@@ -4191,7 +4307,7 @@ mod tests {
     async fn add_peer_passes_the_maximum_prefix_limits_to_the_daemon() {
         type Limits = (Option<u32>, Option<u32>, Option<u16>);
         let add = |v4: Option<u32>, v6: Option<u32>, restart: Option<u32>| async move {
-            let (cmd_tx, mut cmd_rx) = mpsc::channel(4);
+            let (cmd_tx, mut cmd_rx) = crate::daemon::accepting_processor();
             let svc = PeerServiceImpl {
                 state: arc_state(65001, &[]),
                 cmd_tx,
@@ -4208,7 +4324,7 @@ mod tests {
                 }))
                 .await;
             let sent: Option<Limits> = match cmd_rx.try_recv() {
-                Ok(DaemonCommand::AddPeer(cfg)) => Some((
+                Ok(DaemonCommand::AddPeer(cfg, _)) => Some((
                     cfg.max_prefixes_v4,
                     cfg.max_prefixes_v6,
                     cfg.max_prefixes_restart,
@@ -4244,7 +4360,7 @@ mod tests {
     #[tokio::test]
     async fn add_peer_refuses_a_maximum_prefix_restart_past_16_bits() {
         for restart in [u32::from(u16::MAX) + 1, u32::MAX] {
-            let (cmd_tx, mut cmd_rx) = mpsc::channel(4);
+            let (cmd_tx, mut cmd_rx) = crate::daemon::accepting_processor();
             let svc = PeerServiceImpl {
                 state: arc_state(65001, &[]),
                 cmd_tx,
@@ -4279,7 +4395,7 @@ mod tests {
     #[tokio::test]
     async fn test_add_peer_rejects_md5_password_over_80_bytes() {
         let state = arc_state(65001, &[]);
-        let (cmd_tx, mut cmd_rx) = mpsc::channel(4);
+        let (cmd_tx, mut cmd_rx) = crate::daemon::accepting_processor();
         let svc = PeerServiceImpl {
             state,
             cmd_tx,
@@ -4311,7 +4427,7 @@ mod tests {
             (String::new(), None),
         ] {
             let state = arc_state(65001, &[]);
-            let (cmd_tx, mut cmd_rx) = mpsc::channel(4);
+            let (cmd_tx, mut cmd_rx) = crate::daemon::accepting_processor();
             let svc = PeerServiceImpl {
                 state,
                 cmd_tx,
@@ -4325,7 +4441,7 @@ mod tests {
             }))
             .await
             .expect("add_peer must succeed");
-            let Ok(DaemonCommand::AddPeer(cfg)) = cmd_rx.try_recv() else {
+            let Ok(DaemonCommand::AddPeer(cfg, _)) = cmd_rx.try_recv() else {
                 panic!("expected AddPeer command")
             };
             assert_eq!(cfg.md5_password, expected);
@@ -4598,6 +4714,7 @@ mod tests {
 
         // Simulate the event loop broadcasting an explicit Removed event with
         // fully-populated identity fields (as the daemon does after remove_peer).
+        state.write().await.remove_peer(IpAddr::V4(addr));
         let _ = state.read().await.peer_tx.send(proto::PeerEvent {
             r#type: proto::PeerEventType::Removed as i32,
             peer: Some(proto::PeerState {
@@ -6396,7 +6513,10 @@ mod tests {
             }
         }
 
-        // Simulate on_terminated / on_established broadcasting peer: None.
+        // Simulate on_established broadcasting peer: None.
+        Arc::make_mut(&mut state.write().await.rib)
+            .peer_types
+            .insert(IpAddr::V4(addr), PeerType::External);
         let _ = state.read().await.peer_tx.send(proto::PeerEvent {
             r#type: proto::PeerEventType::Changed as i32,
             peer: None,
@@ -6404,7 +6524,7 @@ mod tests {
         });
 
         // The stream should enrich the signal and emit one Changed event with
-        // the current peer state (Idle, since peer_types has no entry).
+        // the current peer state.
         let ev = stream.next().await.unwrap().unwrap();
         assert_eq!(ev.r#type, proto::PeerEventType::Changed as i32);
         let ps = ev
@@ -6412,7 +6532,7 @@ mod tests {
             .expect("peer payload must be present after enrichment");
         assert_eq!(ps.address, "10.0.0.2");
         assert_eq!(ps.remote_as, 65002);
-        assert_eq!(ps.session_state, proto::SessionState::Idle as i32);
+        assert_eq!(ps.session_state, proto::SessionState::Established as i32);
 
         // Close the sender so the stream terminates.
         drop(state);

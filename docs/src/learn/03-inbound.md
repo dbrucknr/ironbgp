@@ -159,9 +159,10 @@ is the entry point. In order:
 3. **End-of-RIB.** An empty UPDATE (IPv4) or one with only an empty
    MP_UNREACH_NLRI (IPv6) is the [End-of-RIB](../glossary.md#end-of-rib) marker
    (RFC 4724 §2), handled here and not as routes. Chapter 7 covers it.
-4. **Route-reflection loops**, only when this speaker is a
-   [route reflector](../glossary.md#route-reflector) and the peer is internal
-   (RFC 4456 §8).
+4. **Route-reflection loops**, from an internal peer only (RFC 4456 §8). A route
+   whose ORIGINATOR_ID is our own BGP Identifier started here, so it is treated
+   as withdrawn. A [route reflector](../glossary.md#route-reflector) does the
+   same when its CLUSTER_ID is in the CLUSTER_LIST.
 5. **The real work**: `fn process_update`, in the same file.
 
 `process_update` reads every attribute once and applies these rules. Each is

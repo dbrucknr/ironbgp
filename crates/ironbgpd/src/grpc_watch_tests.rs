@@ -624,6 +624,61 @@ fn big_state(n: u32) -> Arc<RwLock<DaemonState>> {
     Arc::new(RwLock::new(s))
 }
 
+/// Maps every Loc-RIB best route, IPv4 then IPv6, each family in prefix
+/// order, through `v4` / `v6`, `chunk` prefixes per hold of the read lock
+/// (see [`super::read_in_chunks`]).
+///
+/// A prefix changed during the walk appears as it was when its chunk was
+/// read, or not at all if it was removed before. Each prefix appears at most
+/// once: the walk resumes after the last prefix it read.
+async fn best_routes_chunked<T>(
+    state: &tokio::sync::RwLock<DaemonState>,
+    chunk: usize,
+    mut v4: impl FnMut(
+        ironbgp_rib::PeerId,
+        ironbgp_types::Nlri<Ipv4Addr>,
+        &ironbgp_rib::Route<Ipv4Addr>,
+    ) -> Option<T>,
+    mut v6: impl FnMut(
+        ironbgp_rib::PeerId,
+        ironbgp_types::Nlri<Ipv6Addr>,
+        &ironbgp_rib::Route<Ipv6Addr>,
+    ) -> Option<T>,
+) -> Vec<T> {
+    let mut after_v4 = None;
+    let mut after_v6 = None;
+    let mut v4_done = false;
+    super::read_in_chunks(state, chunk, |s, limit, page| {
+        let rib = &s.rib;
+        let mut read = 0;
+        if v4_done {
+            for nlri in rib.loc_rib_v6.best_prefixes_after(after_v6).take(limit) {
+                read += 1;
+                after_v6 = Some(nlri);
+                if let (Some(peer), Some(route)) =
+                    (rib.loc_rib_v6.best_peer(&nlri), rib.loc_rib_v6.best(&nlri))
+                {
+                    page.extend(v6(peer, nlri, route));
+                }
+            }
+            return read == limit;
+        }
+        for nlri in rib.loc_rib.best_prefixes_after(after_v4).take(limit) {
+            read += 1;
+            after_v4 = Some(nlri);
+            if let (Some(peer), Some(route)) =
+                (rib.loc_rib.best_peer(&nlri), rib.loc_rib.best(&nlri))
+            {
+                page.extend(v4(peer, nlri, route));
+            }
+        }
+        // IPv6 starts in the next hold.
+        v4_done = read < limit;
+        true
+    })
+    .await
+}
+
 /// What a subscriber held before #462: the whole snapshot as events, built
 /// before the first was sent.
 #[tokio::test]
@@ -633,7 +688,7 @@ async fn measure_the_old_materialised_snapshot() {
     let state = big_state(n);
     let before = rss_mib();
     let started = std::time::Instant::now();
-    let events: Vec<proto::RouteEvent> = super::best_routes_chunked(
+    let events: Vec<proto::RouteEvent> = best_routes_chunked(
         &state,
         super::LIST_CHUNK,
         |peer, nlri, route| {

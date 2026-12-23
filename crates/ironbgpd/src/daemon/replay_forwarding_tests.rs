@@ -275,7 +275,7 @@ impl Daemon {
     /// would itself release End-of-RIB.
     async fn add_peer(&self, address: &str) {
         self.commands
-            .send(DaemonCommand::AddPeer(peer(address)))
+            .send(DaemonCommand::add_peer(peer(address)))
             .await
             .ok()
             .unwrap();

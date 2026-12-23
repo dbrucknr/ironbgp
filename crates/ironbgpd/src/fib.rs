@@ -763,18 +763,20 @@ impl ApplyFibChange for FibManager {
     /// Record the desired FIB state for the prefix in `change`.
     ///
     /// For `Announced`: records `Install { next_hop }`. For `Withdrawn`: records
-    /// `Withdraw`. For `Unchanged`: no-op. Routes with no usable IPv4 next-hop
-    /// are silently skipped.
+    /// `Withdraw`. For `Unchanged`: no-op. A route with no usable IPv4 next hop
+    /// cannot be installed, so it records `Withdraw` too: the kernel does not
+    /// keep the route this daemon added for one no longer selected (ADR-109).
     ///
     /// If a pending entry already exists for this NLRI, it is overwritten —
     /// only the latest desired state is retained.
     fn apply_v4(&self, change: BestPathChange<Ipv4Addr>) {
         let (nlri, op) = match change {
             BestPathChange::Announced(nlri, route) => {
-                let Some(NextHop::V4(next_hop)) = route.next_hop else {
-                    return;
+                let op = match route.next_hop {
+                    Some(NextHop::V4(next_hop)) => PendingV4::Install { next_hop },
+                    _ => PendingV4::Withdraw,
                 };
-                (nlri, PendingV4::Install { next_hop })
+                (nlri, op)
             }
             BestPathChange::Withdrawn(nlri) => (nlri, PendingV4::Withdraw),
             BestPathChange::Unchanged => return,
@@ -785,25 +787,28 @@ impl ApplyFibChange for FibManager {
 
     /// Record the desired FIB state for the IPv6 prefix in `change`.
     ///
-    /// Routes with no usable IPv6 global next-hop are silently skipped.
+    /// A route with no usable IPv6 next hop records `Withdraw`, as for IPv4.
     fn apply_v6(&self, change: BestPathChange<Ipv6Addr>) {
         let (nlri, op) = match change {
             BestPathChange::Announced(nlri, route) => {
                 let next_hop = match route.next_hop {
-                    Some(NextHop::V6(address)) => Ipv6NextHop::from(address),
+                    Some(NextHop::V6(address)) => Some(Ipv6NextHop::from(address)),
                     Some(NextHop::V6WithLinkLocal { global, link_local }) => {
-                        if global.is_unspecified() {
+                        Some(if global.is_unspecified() {
                             Ipv6NextHop::from(link_local)
                         } else {
                             Ipv6NextHop {
                                 address: global,
                                 link_local: Some(link_local),
                             }
-                        }
+                        })
                     }
-                    _ => return,
+                    _ => None,
                 };
-                (nlri, PendingV6::Install { next_hop })
+                let op = next_hop.map_or(PendingV6::Withdraw, |next_hop| PendingV6::Install {
+                    next_hop,
+                });
+                (nlri, op)
             }
             BestPathChange::Withdrawn(nlri) => (nlri, PendingV6::Withdraw),
             BestPathChange::Unchanged => return,
@@ -1107,22 +1112,12 @@ where
     // A unicast route supersedes whatever null route was waiting.
     book.set_null_blocked(nlri, false);
     let previous = book.written(&nlri);
-    let was_installed = matches!(previous, Some(Written::Via(_)));
     let prefix = format_args!("{}/{}", nlri.prefix().ip(), nlri.prefix_len()).to_string();
     let resolved = A::resolve(resolver, next_hop);
     let written = if let Some(via) = usable(resolver, nlri, next_hop, resolved) {
         book.this_host.remove(&next_hop);
         match A::install(writer, nlri, via).await {
-            Ok(()) => {
-                // A replacement leaves the number of kernel routes as it was.
-                let op = if was_installed {
-                    FibOp::Replace
-                } else {
-                    FibOp::Install
-                };
-                crate::metrics::on_fib_write(A::AFI, op, true);
-                Written::Via(via)
-            }
+            Ok(()) => Written::Via(via),
             Err(e) if is_unrecorded(&e) => return Err(Unrecorded(e)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 // The writer holds nothing here now.
@@ -1132,10 +1127,7 @@ where
                         %next_hop,
                         "not installed, though selected and advertised: {e}"
                     );
-                    crate::metrics::on_fib_write(A::AFI, FibOp::Install, false);
-                    if was_installed {
-                        crate::metrics::on_fib_write(A::AFI, FibOp::Withdraw, true);
-                    }
+                    crate::metrics::on_fib_write_failed(A::AFI, FibOp::Install);
                 }
                 book.insert(
                     nlri,
@@ -1158,7 +1150,7 @@ where
                         "FIB install failed; the route is selected and advertised but not installed: {e}"
                     );
                 }
-                crate::metrics::on_fib_write(A::AFI, FibOp::Install, false);
+                crate::metrics::on_fib_write_failed(A::AFI, FibOp::Install);
                 Written::Refused
             }
         }
@@ -1184,27 +1176,13 @@ where
         }
         Written::Unresolved
     };
-    match written {
-        Written::Unresolved => {
-            // Nothing was asked of the kernel, so what this route supersedes
-            // (a unicast or a null route) has to be removed here.
-            let result = A::withdraw(writer, nlri).await;
-            let result = recorded(result)?;
-            if let Err(e) = &result {
-                tracing::warn!(%prefix, "FIB withdraw failed: {e}");
-            }
-            let op = if was_installed {
-                FibOp::Withdraw
-            } else {
-                FibOp::Clear
-            };
-            crate::metrics::on_fib_write(A::AFI, op, result.is_ok());
+    if written == Written::Unresolved {
+        // Nothing was asked of the kernel, so what this route supersedes
+        // (a unicast or a null route) has to be removed here.
+        if let Err(e) = recorded(A::withdraw(writer, nlri).await)? {
+            tracing::warn!(%prefix, "FIB withdraw failed: {e}");
+            crate::metrics::on_fib_write_failed(A::AFI, FibOp::Withdraw);
         }
-        // A failed install leaves the writer holding nothing (`FibWrite`).
-        Written::Refused if was_installed => {
-            crate::metrics::on_fib_write(A::AFI, FibOp::Withdraw, true);
-        }
-        _ => {}
     }
     book.insert(nlri, Unicast { next_hop, written });
     Ok(())
@@ -1226,16 +1204,16 @@ where
     let waiting = book.blocked_null.contains(&nlri);
     let result = recorded(A::install_null(writer, nlri).await)?;
     let blocked = matches!(&result, Err(e) if e.kind() == io::ErrorKind::AlreadyExists);
-    if let Err(e) = &result
-        && !waiting
-    {
-        tracing::warn!(
-            prefix = %format!("{}/{}", nlri.prefix().ip(), nlri.prefix_len()),
-            "FIB blackhole install failed: {e}"
-        );
-    }
-    if !(waiting && blocked) {
-        crate::metrics::on_fib_write(A::AFI, crate::metrics::FibOp::Blackhole, result.is_ok());
+    if let Err(e) = &result {
+        if !waiting {
+            tracing::warn!(
+                prefix = %format!("{}/{}", nlri.prefix().ip(), nlri.prefix_len()),
+                "FIB blackhole install failed: {e}"
+            );
+        }
+        if !(waiting && blocked) {
+            crate::metrics::on_fib_write_failed(A::AFI, crate::metrics::FibOp::Blackhole);
+        }
     }
     book.set_null_blocked(nlri, blocked);
     Ok(())
@@ -1488,8 +1466,8 @@ where
                     prefix = %format!("{dst}/{prefix_len}"),
                     "FIB withdraw failed: {e}"
                 );
+                crate::metrics::on_fib_write_failed("ipv4", crate::metrics::FibOp::Withdraw);
             }
-            crate::metrics::on_fib_write("ipv4", crate::metrics::FibOp::Withdraw, result.is_ok());
         }
         PendingV4::WithdrawBlackhole => {
             book.v4.remove(&nlri);
@@ -1500,12 +1478,11 @@ where
                     prefix = %format!("{dst}/{prefix_len}"),
                     "FIB blackhole withdraw failed: {e}"
                 );
+                crate::metrics::on_fib_write_failed(
+                    "ipv4",
+                    crate::metrics::FibOp::WithdrawBlackhole,
+                );
             }
-            crate::metrics::on_fib_write(
-                "ipv4",
-                crate::metrics::FibOp::WithdrawBlackhole,
-                result.is_ok(),
-            );
         }
     }
     Ok(())
@@ -1539,8 +1516,8 @@ where
                     prefix = %format!("{dst}/{prefix_len}"),
                     "FIB withdraw (v6) failed: {e}"
                 );
+                crate::metrics::on_fib_write_failed("ipv6", crate::metrics::FibOp::Withdraw);
             }
-            crate::metrics::on_fib_write("ipv6", crate::metrics::FibOp::Withdraw, result.is_ok());
         }
         PendingV6::WithdrawBlackhole => {
             book.v6.remove(&nlri);
@@ -1551,12 +1528,11 @@ where
                     prefix = %format!("{dst}/{prefix_len}"),
                     "FIB blackhole withdraw (v6) failed: {e}"
                 );
+                crate::metrics::on_fib_write_failed(
+                    "ipv6",
+                    crate::metrics::FibOp::WithdrawBlackhole,
+                );
             }
-            crate::metrics::on_fib_write(
-                "ipv6",
-                crate::metrics::FibOp::WithdrawBlackhole,
-                result.is_ok(),
-            );
         }
     }
     Ok(())
@@ -1877,6 +1853,17 @@ pub(crate) enum FibStatusEvent {
 /// Retry counts at or above this, at each power of two, repeat the warning.
 const FIRST_REMINDER: u32 = 4;
 
+/// Whether becoming stale for this reason is part of normal running, and so not
+/// worth a WARN until retries fail too: the table changed in a way that has to
+/// be read again. On a host with containers that can be every few seconds.
+fn is_routine(cause: DegradedCause, attempts: u32) -> bool {
+    attempts < FIRST_REMINDER
+        && matches!(
+            cause,
+            DegradedCause::RoutesFlushed | DegradedCause::DumpInconsistent
+        )
+}
+
 /// The number of bits needed to write `n`; grows by one at each power of two.
 fn bit_length(n: u32) -> u32 {
     u32::BITS - n.leading_zeros()
@@ -1968,6 +1955,9 @@ fn log_fib_event(event: FibStatusEvent, status: &FibStatus) {
     let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
     match event {
         FibStatusEvent::Loaded => tracing::info!("kernel FIB snapshot loaded"),
+        FibStatusEvent::Degraded { cause, attempts } if is_routine(cause, attempts) => {
+            tracing::info!(%cause, attempts, "kernel FIB snapshot is being read again");
+        }
         FibStatusEvent::Degraded { cause, attempts } => tracing::warn!(
             %cause,
             attempts,
@@ -2086,7 +2076,7 @@ mod tests {
         fail_v6: bool,
         /// Makes *every* op fail, including ones `fail_v4`/`fail_v6` don't
         /// gate today (`withdraw_v4`, both blackhole install ops, both
-        /// blackhole withdraw ops) — used only by the `on_fib_write` metrics
+        /// blackhole withdraw ops) — used only by the kernel write metrics
         /// tests, which need to force a failure on every op in isolation.
         fail_all: bool,
     }
@@ -2550,6 +2540,50 @@ mod tests {
             v4: HashMap<Nlri<Ipv4Addr>, PendingV4>,
         ) {
             super::super::process_batch(writer, table, book, v4, HashMap::new()).await;
+        }
+
+        /// A route whose next hop is lost is removed from the kernel. If that
+        /// fails the kernel still forwards on it, so the failure is counted
+        /// and the prefix stays outstanding, which readiness reports.
+        #[test]
+        fn a_removal_that_fails_when_the_next_hop_is_lost_is_reported() {
+            use crate::supervision::fib::{FibFailures, ObservedFibWriter};
+
+            let table = Table::default();
+            table.route(NEXT_HOP, "10.0.0.9");
+            let failures = FibFailures::default();
+            let observed = |writer| ObservedFibWriter {
+                writer,
+                failures: failures.clone(),
+            };
+            let (works, _) = MockFibWriter::new();
+            let (fails, _) = MockFibWriter::failing_all();
+            let (works, fails) = (observed(works), observed(fails));
+            let mut book = RouteBook::default();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let mut write = |writer| {
+                let batch = install_v4("10.0.0.0/8");
+                let write =
+                    super::super::process_batch(writer, &table, &mut book, batch, HashMap::new());
+                super::capture(|| drop(runtime.block_on(write)))
+            };
+            let removals_failed = |snap| match super::fib_failure_counter(&snap, "ipv4", "withdraw")
+            {
+                Some(super::DebugValue::Counter(n)) => *n,
+                None => 0,
+                Some(other) => panic!("a counter, not {other:?}"),
+            };
+
+            assert_eq!(removals_failed(write(&works)), 0);
+            assert_eq!(failures.describe(), None, "installed");
+            table.lose(NEXT_HOP);
+            assert_eq!(removals_failed(write(&fails)), 1);
+            assert_eq!(
+                failures.describe().as_deref(),
+                Some("1 prefixes not applied to the kernel")
+            );
         }
 
         #[tokio::test]
@@ -3326,14 +3360,7 @@ mod tests {
         assert!(c.withdrawn_v6.is_empty());
     }
 
-    // ── on_fib_write metrics wiring (Gap 1) ─────────────────────────────────
-
-    fn fib_gauge<'a>(snap: &'a MetricsSnapshot, afi: &str) -> Option<&'a DebugValue> {
-        snap.get(&(
-            "ironbgpd_bgp_fib_routes_installed".to_string(),
-            vec![("afi".to_string(), afi.to_string())],
-        ))
-    }
+    // ── Kernel write metrics ─────────────────────────────────────────────────
 
     fn fib_failure_counter<'a>(
         snap: &'a MetricsSnapshot,
@@ -3369,20 +3396,6 @@ mod tests {
     }
 
     #[test]
-    fn test_process_batch_install_v4_success_increments_fib_gauge() {
-        let (mock, _calls) = MockFibWriter::new();
-        let nlri: Nlri<Ipv4Addr> = "10.0.0.0/8".parse().unwrap();
-        let mut v4 = HashMap::new();
-        v4.insert(nlri, v4_install("192.0.2.1"));
-        let snap = capture_batch(&mock, v4, HashMap::new());
-        assert_eq!(
-            fib_gauge(&snap, "ipv4"),
-            Some(&DebugValue::Gauge(1.0.into()))
-        );
-        assert_eq!(fib_failure_counter(&snap, "ipv4", "install"), None);
-    }
-
-    #[test]
     fn test_process_batch_install_v4_failure_increments_failure_counter() {
         let (mock, _calls) = MockFibWriter::failing();
         let nlri: Nlri<Ipv4Addr> = "10.0.0.0/8".parse().unwrap();
@@ -3392,25 +3405,6 @@ mod tests {
         assert_eq!(
             fib_failure_counter(&snap, "ipv4", "install"),
             Some(&DebugValue::Counter(1))
-        );
-        assert_eq!(
-            fib_gauge(&snap, "ipv4"),
-            None,
-            "a failed install must not move the routes-installed gauge"
-        );
-    }
-
-    #[test]
-    fn test_process_batch_withdraw_v4_success_decrements_fib_gauge() {
-        let (mock, _calls) = MockFibWriter::new();
-        let nlri: Nlri<Ipv4Addr> = "10.0.0.0/8".parse().unwrap();
-        let mut v4 = HashMap::new();
-        v4.insert(nlri, PendingV4::Withdraw);
-        let snap = capture_batch(&mock, v4, HashMap::new());
-        assert_eq!(
-            fib_gauge(&snap, "ipv4"),
-            Some(&DebugValue::Gauge((-1.0).into())),
-            "one withdraw with no prior install nets to -1 in this isolated recorder"
         );
     }
 
@@ -3425,26 +3419,6 @@ mod tests {
             fib_failure_counter(&snap, "ipv4", "withdraw"),
             Some(&DebugValue::Counter(1))
         );
-        assert_eq!(fib_gauge(&snap, "ipv4"), None);
-    }
-
-    #[test]
-    fn test_process_batch_install_v6_success_increments_fib_gauge() {
-        let (mock, _calls) = MockFibWriter::new();
-        let nlri: Nlri<Ipv6Addr> = "2001:db8::/32".parse().unwrap();
-        let gw: Ipv6Addr = "2001:db8::1".parse().unwrap();
-        let mut v6 = HashMap::new();
-        v6.insert(
-            nlri,
-            PendingV6::Install {
-                next_hop: gw.into(),
-            },
-        );
-        let snap = capture_batch(&mock, HashMap::new(), v6);
-        assert_eq!(
-            fib_gauge(&snap, "ipv6"),
-            Some(&DebugValue::Gauge(1.0.into()))
-        );
     }
 
     #[test]
@@ -3458,7 +3432,6 @@ mod tests {
             fib_failure_counter(&snap, "ipv6", "withdraw"),
             Some(&DebugValue::Counter(1))
         );
-        assert_eq!(fib_gauge(&snap, "ipv6"), None);
     }
 
     #[test]
@@ -3584,15 +3557,21 @@ mod tests {
     }
 
     #[test]
-    fn test_apply_v4_no_next_hop_skipped() {
+    fn an_ipv4_route_with_no_next_hop_removes_what_it_displaced() {
+        // ADR-109: the kernel holds the selected route where it can be
+        // installed, and otherwise none of ours.
         let fm = make_fm();
+        fm.apply_v4(BestPathChange::Announced(
+            nlri4("10.0.0.0/8"),
+            route4("10.0.0.0/8", "192.0.2.1"),
+        ));
         fm.apply_v4(BestPathChange::Announced(
             nlri4("10.0.0.0/8"),
             route4_no_nh("10.0.0.0/8"),
         ));
-        assert!(
-            fm.pending_v4_snapshot().is_empty(),
-            "route without next-hop must not be recorded"
+        assert_eq!(
+            fm.pending_v4_snapshot(),
+            HashMap::from([(nlri4("10.0.0.0/8"), PendingV4::Withdraw)])
         );
     }
 
@@ -3736,25 +3715,23 @@ mod tests {
     }
 
     #[test]
-    fn test_apply_v6_non_v6_next_hop_skipped() {
-        let fm = make_fm();
-        // A route with a V4 next-hop applied to apply_v6 should be silently dropped.
-        let route = RouteBuilder::new(nlri6("2001:db8::/32"), Origin::Igp, AsPath::new())
-            .next_hop(NextHop::V4(Ipv4Addr::new(192, 0, 2, 1)))
-            .build();
-        fm.apply_v6(BestPathChange::Announced(nlri6("2001:db8::/32"), route));
-        assert!(
-            fm.pending_v6_snapshot().is_empty(),
-            "V4 next-hop on a V6 change must be silently skipped"
-        );
-    }
-
-    #[test]
-    fn test_apply_v6_no_next_hop_skipped() {
-        let fm = make_fm();
-        let route = RouteBuilder::new(nlri6("2001:db8::/32"), Origin::Igp, AsPath::new()).build();
-        fm.apply_v6(BestPathChange::Announced(nlri6("2001:db8::/32"), route));
-        assert!(fm.pending_v6_snapshot().is_empty());
+    fn an_ipv6_route_with_no_ipv6_next_hop_removes_what_it_displaced() {
+        // As for IPv4: with no next hop, or one of the other family.
+        let prefix = nlri6("2001:db8::/32");
+        let route = || RouteBuilder::new(prefix, Origin::Igp, AsPath::new());
+        let v4 = NextHop::V4(Ipv4Addr::new(192, 0, 2, 1));
+        for unusable in [route().build(), route().next_hop(v4).build()] {
+            let fm = make_fm();
+            fm.apply_v6(BestPathChange::Announced(
+                prefix,
+                route6("2001:db8::/32", "2001:db8:1::1"),
+            ));
+            fm.apply_v6(BestPathChange::Announced(prefix, unusable));
+            assert_eq!(
+                fm.pending_v6_snapshot(),
+                HashMap::from([(prefix, PendingV6::Withdraw)])
+            );
+        }
     }
 
     // ── DaemonOracle ─────────────────────────────────────────────────────────
@@ -4055,6 +4032,32 @@ mod tests {
             Some(FibStatusEvent::StillDegraded { attempts: 9, .. })
         ));
         assert_eq!(fib_status_event((degraded(9), 0), (degraded(9), 0)), None);
+    }
+
+    /// A link going down is routine, and the default log starts at WARN; a
+    /// snapshot that stays stale, for whatever reason, is not.
+    #[test]
+    fn a_routine_reread_of_the_kernel_table_is_not_a_warning() {
+        use ironbgp_sys::fib::{DegradedCause, FibStatus};
+        use tracing::Level;
+
+        use super::{FibStatusEvent, log_fib_event};
+
+        let (log, _on) = crate::log_capture::capture_all();
+        for (cause, attempts, level) in [
+            (DegradedCause::RoutesFlushed, 0, Level::INFO),
+            (DegradedCause::DumpInconsistent, 1, Level::INFO),
+            (DegradedCause::DumpInconsistent, 4, Level::WARN),
+            (DegradedCause::NotificationsLost, 0, Level::WARN),
+            (DegradedCause::ConnectionLost, 0, Level::WARN),
+        ] {
+            log_fib_event(
+                FibStatusEvent::Degraded { cause, attempts },
+                &FibStatus::default(),
+            );
+            let line = log.lines().pop().unwrap();
+            assert_eq!(line.level, level, "{cause:?} after {attempts}");
+        }
     }
 
     /// PR #125 review: the logger must not treat the status it finds on

@@ -145,8 +145,8 @@
 //    left stale;
 // 2. the FIB the daemon programmed equals the model's Loc-RIB, per family,
 //    except that a prefix whose best route is originated has no FIB entry
-//    (an originated route is not installed, and the route it displaced is
-//    removed: #305, RFC 4271 §9.1.2);
+//    (an originated route is not installed, and the route the daemon added
+//    for the one it displaced is removed: #305, #323, ADR-109);
 // 3. each session was sent exactly one End-of-RIB per family.
 //
 // During the run, at every UPDATE a peer receives:
@@ -187,9 +187,8 @@
 //     the send, so a decision that waited in a stalled queue is held from
 //     when it went.
 //
-// Known open defects are tolerated narrowly, each behind a constant and
-// with a strict `#[ignore]` test: #323 (an originated IPv4 route leaves the
-// displaced route in the FIB).
+// No known open defect is tolerated. One that has to be goes behind a constant,
+// with a strict `#[ignore]` test beside it.
 //
 // # Deliberately out of scope
 //
@@ -260,13 +259,6 @@ const FILLER_AS: u32 = 64505;
 const INTERNAL_FIRST_AS: u32 = 64506;
 /// An AS on no session.
 const FAR_AS: u32 = 64507;
-
-/// Issue #323 is open: an originated IPv4 route never reaches the FIB port,
-/// so a learned route it displaces stays installed. While it is open, the
-/// final check does not judge the IPv4 FIB entry of a prefix whose best route
-/// is originated; `issue_323_*` keeps the strict check. Set to `false` when
-/// #323 is fixed.
-const TOLERATE_ISSUE_323: bool = true;
 
 const PEERS: usize = 5;
 const PREFIXES: usize = 6;
@@ -1164,8 +1156,6 @@ struct Driver {
     stats: Stats,
     /// The event being applied, for messages.
     at: usize,
-    /// See [`TOLERATE_ISSUE_323`].
-    tolerate_323: bool,
     /// When MRAI last expired for every session (the model's clock).
     mrai_expired_at: u64,
 }
@@ -1293,7 +1283,6 @@ impl Driver {
             model,
             stats: Stats::default(),
             at: 0,
-            tolerate_323: TOLERATE_ISSUE_323,
             mrai_expired_at: 0,
         };
         for k in 0..PEERS {
@@ -2193,12 +2182,8 @@ impl Driver {
                     None => held.is_none(),
                     // An originated route says what to advertise; it is not
                     // installed, and the route it displaced is removed (#305,
-                    // RFC 4271 §9.1.2). IPv4's choice is #323's to make:
-                    // installed or not, never the displaced route.
-                    Some(b) if b.source == Source::Local => match fam {
-                        Fam::V6 => held.is_none(),
-                        Fam::V4 => self.tolerate_323 || held.is_none_or(Vec::is_empty),
-                    },
+                    // #323, RFC 4271 §9.1.2).
+                    Some(b) if b.source == Source::Local => held.is_none(),
                     Some(b) => held == Some(&b.path),
                 };
                 if !ok {
@@ -2256,18 +2241,7 @@ fn fib_table(fib: &RecordingFib, fam: Fam) -> BTreeMap<usize, Vec<Seg>> {
 
 /// Runs `events` from a fresh daemon and checks every invariant.
 fn run_case(setup: Setup, events: &[Event]) -> Result<Stats, String> {
-    run_case_with(setup, events, Strict::default())
-}
-
-/// The tolerances of the known open defects to drop.
-#[derive(Clone, Copy, Default)]
-struct Strict {
-    issue_323: bool,
-}
-
-fn run_case_with(setup: Setup, events: &[Event], strict: Strict) -> Result<Stats, String> {
     let mut driver = Driver::new(setup)?;
-    driver.tolerate_323 = TOLERATE_ISSUE_323 && !strict.issue_323;
     driver
         .state
         .selection_deferral
@@ -2604,7 +2578,7 @@ fn a_walk_does_not_send_a_change_mrai_holds_back() {
             asn: 0,
         },
     ];
-    expect_pass(setup, &events, Strict::default());
+    expect_pass(setup, &events);
     let _on = activate(Mutant::MraiOnChangesOnly);
     let err = run_case(setup, &events).expect_err("the control");
     assert!(err.contains("inside its MRAI interval"), "{err}");
@@ -2648,7 +2622,7 @@ fn a_route_that_overtakes_an_unsent_withdrawal_does_not_wait() {
         Event::Originate { fam: Fam::V6, p: 2 },
         Event::Pump,
     ];
-    expect_pass(setup, &events, Strict::default());
+    expect_pass(setup, &events);
 }
 
 /// Codex review of #180, found by the model with the stamp taken at the
@@ -2682,7 +2656,7 @@ fn a_decision_sent_after_an_expiry_starts_the_interval() {
         },
         Event::Originate { fam: Fam::V4, p: 2 },
     ];
-    expect_pass(setup, &events, Strict::default());
+    expect_pass(setup, &events);
     let _on = activate(Mutant::MraiStampsAtDecision);
     let err = run_case(setup, &events).expect_err("the control");
     assert!(err.contains("inside its MRAI interval"), "{err}");
@@ -2737,7 +2711,6 @@ fn an_old_announcement_read_late_starts_no_interval() {
                 unclean: false,
             },
         ],
-        Strict::default(),
     );
 }
 
@@ -2781,6 +2754,12 @@ fn negative_control_forwarding_not_held() {
         200,
         &["FIB programmed while selection is deferred"],
     );
+}
+
+#[test]
+fn negative_control_ipv4_origination_skips_fib() {
+    // #323: a route displaced by an originated IPv4 one stayed installed.
+    expect_found(Mutant::Ipv4OriginationSkipsFib, 200, &["the V4 FIB holds"]);
 }
 
 #[test]
@@ -2908,8 +2887,8 @@ fn plain(v: usize) -> Ann {
     }
 }
 
-fn expect_pass(setup: Setup, events: &[Event], strict: Strict) {
-    if let Err(e) = run_case_with(setup, events, strict) {
+fn expect_pass(setup: Setup, events: &[Event]) {
+    if let Err(e) = run_case(setup, events) {
         panic!("{e}");
     }
 }
@@ -2922,7 +2901,7 @@ fn expect_pass(setup: Setup, events: &[Event], strict: Strict) {
 #[test]
 fn an_originated_route_reaches_every_peer() {
     for fam in FAMS {
-        expect_pass(PLAIN, &[Event::Originate { fam, p: 0 }], Strict::default());
+        expect_pass(PLAIN, &[Event::Originate { fam, p: 0 }]);
     }
 }
 
@@ -2935,7 +2914,7 @@ fn an_originated_route_reaches_every_peer() {
 #[test]
 fn issue_369_local_pref_is_sent_to_internal_peers() {
     for fam in FAMS {
-        expect_pass(PLAIN, &[Event::Originate { fam, p: 0 }], Strict::default());
+        expect_pass(PLAIN, &[Event::Originate { fam, p: 0 }]);
     }
 }
 
@@ -2956,7 +2935,6 @@ fn an_announcement_pending_at_an_export_change_goes_out_and_is_withdrawn() {
                 accept: false,
             },
         ],
-        Strict::default(),
     );
     expect_pass(
         PLAIN,
@@ -2979,7 +2957,6 @@ fn an_announcement_pending_at_an_export_change_goes_out_and_is_withdrawn() {
                 accept: false,
             },
         ],
-        Strict::default(),
     );
     expect_pass(
         Setup {
@@ -3005,7 +2982,6 @@ fn an_announcement_pending_at_an_export_change_goes_out_and_is_withdrawn() {
                 accept: false,
             },
         ],
-        Strict::default(),
     );
 }
 
@@ -3037,7 +3013,6 @@ fn end_of_rib_may_pass_a_route_mrai_holds_back() {
             },
             Event::Up { peer: 4 },
         ],
-        Strict::default(),
     );
 }
 
@@ -3083,7 +3058,7 @@ const COALESCED: &[Event] = &[
 
 #[test]
 fn coalesced_change_back_to_the_held_route_sends_nothing() {
-    expect_pass(PLAIN, COALESCED, Strict::default());
+    expect_pass(PLAIN, COALESCED);
 }
 
 /// The withdrawal variant: an announcement the peer was never sent, still
@@ -3118,18 +3093,12 @@ fn a_withdrawn_announcement_never_sent_sends_no_withdrawal() {
     assert!(stats.needless_withdrawals > 0, "the control: {stats:?}");
 }
 
-// ── Open defects: the strict checks ─────────────────────────────────────────
-//
-// Each fails on the code this model was written against. Run with
-// `--ignored`; when one passes, its defect is fixed: drop its tolerance.
-
-/// #323. An originated IPv4 route never reaches the FIB port
-/// (`originate_routes` drops `rib_insert_v4`'s best-path change), so a
-/// learned route it displaces stays installed. RFC 4271 §9.1.2: routes "now
-/// considered invalid are removed from the Routing Table". IPv6 removes it
-/// (#305).
+/// #323. An originated IPv4 route never reached the FIB port
+/// (`originate_routes` dropped `rib_insert_v4`'s best-path change), so a
+/// learned route it displaced stayed installed. The kernel holds the selected
+/// route where it is installable, and otherwise none of ours (ADR-109). IPv6
+/// removed it already (#305).
 #[test]
-#[ignore = "open defect #323: an originated IPv4 route leaves the displaced route in the FIB"]
 fn issue_323_an_originated_ipv4_route_displaces_the_installed_one() {
     expect_pass(
         PLAIN,
@@ -3142,7 +3111,6 @@ fn issue_323_an_originated_ipv4_route_displaces_the_installed_one() {
             },
             Event::Originate { fam: Fam::V4, p: 0 },
         ],
-        Strict { issue_323: true },
     );
 }
 
@@ -3168,6 +3136,10 @@ fn refused_after_it_was_sent_ahead_of_the_walk() -> Result<Stats, String> {
         Event::Originate { fam, p: 0 },
         Event::Originate { fam, p: 5 },
         Event::DeferralTimer,
+        // Selects the two pending prefixes (ADR-089), so that the session's
+        // initial walk starts at once.
+        Event::Step,
+        Event::Step,
         Event::Up { peer: 0 },
         Event::Originate { fam, p: 2 },
         Event::WithdrawOriginated { fam, p: 2 },

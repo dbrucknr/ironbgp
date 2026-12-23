@@ -21,7 +21,7 @@ use ironbgp_client::{
 };
 use ironbgp_e2e::{
     ContainerGuard, DockerNetwork, GOBGPD_IMAGE, IRONBGPD_GRPC_PORT, IRONBGPD_IMAGE, SubnetPool,
-    alloc_grpc_port, alloc_test_id, container_network_ip, docker_start, wait_container_healthy,
+    alloc_test_id, container_network_ip, docker_start, published_port, wait_container_healthy,
     wait_for_established, wait_for_gobgp_rib_entry, wait_for_gobgp_rib_withdrawn,
     write_gobgp_config,
 };
@@ -74,7 +74,6 @@ struct Setup {
 impl Setup {
     fn start(management: &str, pki: &Pki) -> Self {
         let test_id = alloc_test_id();
-        let port = alloc_grpc_port();
         let network_name = format!("ironbgp-mgmt-test-{test_id}");
         let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::TEN);
 
@@ -130,19 +129,19 @@ export_default = "accept"
             false,
             config_dir.path().to_str().expect("UTF-8 path"),
             "/etc/ironbgp",
-            Some(port),
+            Some(IRONBGPD_GRPC_PORT),
             Some("/etc/ironbgp/ironbgpd.toml"),
         );
         wait_container_healthy(&ironbgpd.0, Duration::from_secs(30));
 
         Self {
             gobgpd,
+            port: published_port(&ironbgpd.0, IRONBGPD_GRPC_PORT),
             _ironbgpd: ironbgpd,
             _gobgpd_config: gobgpd_config,
             _config_dir: config_dir,
             _network: network,
             peer,
-            port,
         }
     }
 

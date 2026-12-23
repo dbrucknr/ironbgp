@@ -226,6 +226,7 @@ async fn malformed_update_origin_treated_as_withdraw_session_stays_up() {
     wait_for_route(&mut h.client, "10.99.0.0/24", Duration::from_secs(15))
         .await
         .expect("10.99.0.0/24 did not appear in Loc-RIB within 15 s");
+    h.send_fault();
 
     // The second, malformed UPDATE (invalid ORIGIN) must be treated as a
     // withdraw per RFC 7606 — the route disappears, but the session and the
@@ -255,6 +256,7 @@ async fn missing_mandatory_origin_treated_as_withdraw_session_stays_up() {
     wait_for_route(&mut h.client, "10.99.0.0/24", Duration::from_secs(15))
         .await
         .expect("10.99.0.0/24 did not appear in Loc-RIB within 15 s");
+    h.send_fault();
 
     // The second UPDATE (missing ORIGIN) must be treated as a withdraw per
     // RFC 7606 §3(d)/§2 — the route disappears, but the session and the
@@ -298,6 +300,7 @@ async fn attribute_flags_conflict_treated_as_withdraw_session_stays_up() {
     wait_for_route(&mut h.client, "10.99.0.0/24", Duration::from_secs(15))
         .await
         .expect("10.99.0.0/24 did not appear in Loc-RIB within 15 s");
+    h.send_fault();
 
     // The second UPDATE (ORIGIN with conflicting flags) must be treated as a
     // withdraw per RFC 7606 §3(c) — the route disappears, but the session
@@ -340,6 +343,7 @@ async fn malformed_otc_treated_as_withdraw_session_stays_up() {
     wait_for_route(&mut h.client, "10.99.0.0/24", Duration::from_secs(15))
         .await
         .expect("10.99.0.0/24 did not appear in Loc-RIB within 15 s");
+    h.send_fault();
 
     // The second UPDATE (3-byte OTC instead of 4) must be treated as a
     // withdraw per RFC 9234 §5 — the route disappears, but the session and
@@ -429,6 +433,7 @@ async fn duplicate_mp_reach_nlri_resets_session() {
     wait_for_established(&mut h.client, fault_peer, Duration::from_secs(15))
         .await
         .expect("fault peer session did not reach Established before the fault UPDATE");
+    h.send_fault();
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
@@ -472,6 +477,7 @@ async fn unrecognized_well_known_attribute_resets_session() {
     wait_for_established(&mut h.client, fault_peer, Duration::from_secs(15))
         .await
         .expect("fault peer session did not reach Established before the fault UPDATE");
+    h.send_fault();
 
     wait_for_docker_log(
         &h.fault_peer_container_id,
@@ -527,6 +533,7 @@ async fn rfc5065_confed_segment_with_nlri_treated_as_withdraw_session_stays_up()
     wait_for_route(&mut h.client, "10.99.0.0/24", Duration::from_secs(15))
         .await
         .expect("10.99.0.0/24 did not appear in Loc-RIB within 15 s");
+    h.send_fault();
 
     // The second UPDATE (AS_CONFED_SEQUENCE from an External peer) must be
     // treated as a withdraw per RFC 5065 §5 / RFC 7606 §3(e) — the route
@@ -574,6 +581,7 @@ async fn rfc5065_confed_segment_no_nlri_resets_session() {
     wait_for_established(&mut h.client, fault_peer, Duration::from_secs(15))
         .await
         .expect("fault peer session did not reach Established before the fault UPDATE");
+    h.send_fault();
 
     wait_for_docker_log(
         &h.fault_peer_container_id,
@@ -630,6 +638,7 @@ async fn rfc5065_confed_member_wrong_first_segment_with_nlri_treated_as_withdraw
     wait_for_route(&mut h.client, "10.99.0.0/24", Duration::from_secs(15))
         .await
         .expect("10.99.0.0/24 did not appear in Loc-RIB within 15 s");
+    h.send_fault();
 
     // The second UPDATE (AS_SEQUENCE-first AS_PATH from a confed-member
     // peer) must be treated as a withdraw per RFC 5065 §5 condition 2 / RFC
@@ -671,6 +680,7 @@ async fn rfc5065_confed_member_wrong_first_segment_no_nlri_resets_session() {
     wait_for_established(&mut h.client, fault_peer, Duration::from_secs(15))
         .await
         .expect("fault peer session did not reach Established before the fault UPDATE");
+    h.send_fault();
 
     wait_for_docker_log(
         &h.fault_peer_container_id,
@@ -810,6 +820,7 @@ async fn as_loop_replacement_withdraws_the_older_route_session_stays_up() {
     wait_for_route(&mut h.client, "10.99.0.0/24", Duration::from_secs(15))
         .await
         .expect("10.99.0.0/24 did not appear in Loc-RIB within 15 s");
+    h.send_fault();
 
     wait_for_route_withdrawn(&mut h.client, "10.99.0.0/24", Duration::from_secs(15))
         .await
@@ -844,6 +855,7 @@ async fn invalid_next_hop_replacement_withdraws_the_older_route_session_stays_up
     wait_for_route(&mut h.client, "10.99.0.0/24", Duration::from_secs(15))
         .await
         .expect("10.99.0.0/24 did not appear in Loc-RIB within 15 s");
+    h.send_fault();
 
     wait_for_route_withdrawn(&mut h.client, "10.99.0.0/24", Duration::from_secs(15))
         .await

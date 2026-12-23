@@ -34,8 +34,8 @@ use std::{net::IpAddr, time::Duration};
 
 use ironbgp_client::{DaemonClient, types::SessionState};
 use ironbgp_e2e::{
-    DockerNetwork, GOBGPD_IMAGE, IRONBGPD_IMAGE, Md5Harness, Md5InboundHarness, alloc_grpc_port,
-    alloc_test_id, docker_start, wait_container_healthy, wait_for_established,
+    DockerNetwork, GOBGPD_IMAGE, IRONBGPD_IMAGE, Md5Harness, Md5InboundHarness, alloc_test_id,
+    docker_start, management_url, wait_container_healthy, wait_for_established,
     write_daemon_config_md5, write_gobgp_config,
 };
 
@@ -83,7 +83,6 @@ async fn md5_key_mismatch_session_never_establishes() {
         return;
     }
     let test_id = alloc_test_id();
-    let grpc_host_port = alloc_grpc_port();
     let network_name = format!("ironbgp-md5-mismatch-test-{test_id}");
 
     // Isolated network — no subnet override needed; dynamic IPs are fine here
@@ -128,7 +127,7 @@ async fn md5_key_mismatch_session_never_establishes() {
     let ironbgpd_config = write_daemon_config_md5(&[(gobgpd_ip, 65001)], "ironbgp-only-key");
     let ironbgpd_config_path = ironbgpd_config.path().to_str().unwrap().to_owned();
 
-    let _ironbgpd = docker_start(
+    let ironbgpd = docker_start(
         &format!("ironbgpd-mismatch-{test_id}"),
         IRONBGPD_IMAGE,
         &network_name,
@@ -136,13 +135,12 @@ async fn md5_key_mismatch_session_never_establishes() {
         true, // CAP_NET_ADMIN, as the other harnesses; TCP_MD5SIG needs none.
         &ironbgpd_config_path,
         "/etc/ironbgpd.toml",
-        Some(grpc_host_port),
+        Some(ironbgp_e2e::IRONBGPD_GRPC_PORT),
         Some("/etc/ironbgpd.toml"),
     );
 
-    let mut client =
-        ironbgp_client::IronbgpClient::connect(format!("http://127.0.0.1:{grpc_host_port}"))
-            .expect("connect IronbgpClient");
+    let mut client = ironbgp_client::IronbgpClient::connect(management_url(&ironbgpd.0))
+        .expect("connect IronbgpClient");
 
     // Allow 15 s — longer than a normal TCP retry but short enough for the
     // test suite to complete quickly.  If the session DOES establish, that is a

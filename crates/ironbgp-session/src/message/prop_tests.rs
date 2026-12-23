@@ -220,11 +220,13 @@ proptest! {
             .filter(|a| seen.insert(a.type_code()))
             .collect();
         // RFC 7606 §5.1: MP_REACH_NLRI "SHALL be encoded as the very first
-        // path attribute", so it comes back first; the rest keep their order.
-        let (mut expected, rest): (Vec<_>, Vec<_>) = attributes
+        // path attribute", so it comes back first; the rest come back "in
+        // ascending order of attribute type" (RFC 4271 §5).
+        let (mut expected, mut rest): (Vec<_>, Vec<_>) = attributes
             .iter()
             .cloned()
             .partition(|a| matches!(a, PathAttribute::MpReachNlri(_)));
+        rest.sort_by_key(PathAttribute::type_code);
         expected.extend(rest);
         let msg = BgpMessage::Update(UpdateMessage {
             withdrawn: withdrawn.clone(),

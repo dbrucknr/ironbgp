@@ -26,7 +26,7 @@ Every mutating RPC, what its response reports in `persistence`, and what the nex
 
 | RPC | Reports | After a restart | Restart test |
 |---|---|---|---|
-| `AddPeer`, address not in the config file | `DURABLE` (not confirmed) | the peer is back, with the settings `AddPeer` gave | `dynamic_peer_changes_survive_a_restart` |
+| `AddPeer`, address not in the config file | `DURABLE` (saved before the reply) | the peer is back, with the settings `AddPeer` gave | `dynamic_peer_changes_survive_a_restart` |
 | `AddPeer`, address in the config file | `EPHEMERAL` | the config file's settings apply | same |
 | `RemovePeer`, dynamic peer | `DURABLE` (not confirmed) | stays removed, and its stored policy changes are gone | same |
 | `RemovePeer`, peer in the config file | `EPHEMERAL` | **the peer returns**, with its stored policy changes | same, and `removing_a_static_peer_keeps_its_stored_restriction` |
@@ -45,11 +45,16 @@ Not RPCs, but runtime state an operator may rely on: a peer held down by a maxim
 **not** held after a restart (`a_max_prefix_latch_is_cleared_by_a_restart`). Received routes,
 counters and sessions are rebuilt from the peers.
 
-**`AddPeer` and `RemovePeer` are not confirmed.** They answer before the daemon has applied them
-([#182](https://github.com/dbrucknr/ironbgp/issues/182)). If the sidecar then cannot be
-written, the change is in effect but will be undone by a restart. The only signs are an `ERROR`
+**`AddPeer` is confirmed.** The peer is saved, then added, and only then answered. If it cannot be
+saved the call fails with `INTERNAL` and nothing is added, so in a directory the daemon cannot write
+no peer can be added at runtime. The exception is an address the config file names: the reply says
+`EPHEMERAL` and the next start uses the file's entry whatever was saved, so a failed write is only
+logged and counted.
+
+**`RemovePeer` is not confirmed.** It answers before the daemon has applied it. If the sidecar then
+cannot be written, the peer is gone but returns at the next restart. The only signs are an `ERROR`
 log line naming the peer and the counter `ironbgpd_sidecar_write_failures_total`. Alert on that
-counter. Policy changes are different: the call fails if they cannot be saved.
+counter.
 
 **Removing a peer the config file names does not last, by design.** The config file remains the
 record of those peers. The response says `EPHEMERAL` and the daemon logs a warning. To remove such
@@ -69,8 +74,8 @@ and are in force before any session starts.
   The client cannot tell which happened: read `ListStoredPolicies` before assuming either.
 - **The listing never shows half a change.** `ListStoredPolicies` waits for a write in progress,
   then lists what the sidecar holds and the daemon uses; a write that fails changes neither. It can
-  therefore take as long as the writes ahead of it. `RemovePeer` answers before it is applied
-  ([#182](https://github.com/dbrucknr/ironbgp/issues/182)), so a dynamic peer's entries leave
+  therefore take as long as the writes ahead of it. `RemovePeer` answers before it is applied,
+  so a dynamic peer's entries leave
   the listing only once its removal has been saved, which can be after `ListPeers` has stopped
   showing the peer: poll the listing itself.
 - **A stored change overrides the peer's definition**: its entry in the config file or, for a peer

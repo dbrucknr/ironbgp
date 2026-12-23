@@ -60,8 +60,9 @@ use ironbgp_client::{
 };
 use ironbgp_e2e::{
     BIRD_IMAGE, ContainerGuard, DockerNetwork, HARNESS_DAEMON_USER, IRONBGPD_GRPC_PORT,
-    IRONBGPD_IMAGE, SubnetPool, alloc_grpc_port, alloc_test_id, bird_ip, bird_ironbgpd_ip,
-    docker_start, image_reference, wait_container_healthy, wait_for_established,
+    IRONBGPD_IMAGE, SubnetPool, alloc_test_id, bird_ip, bird_ironbgpd_ip, docker_run, docker_start,
+    image_reference, management_url, publish_argument, wait_container_healthy,
+    wait_for_established,
 };
 use tempfile::NamedTempFile;
 
@@ -349,10 +350,13 @@ enum Stop {
     Crash,
 }
 
-async fn connect(port: u16) -> IronbgpClient {
+/// Connects to the daemon in `container` once its API answers. Call it again
+/// after a restart, which moves the published port.
+async fn connect(container: &str) -> IronbgpClient {
+    let url = management_url(container);
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        let mut client = IronbgpClient::connect(format!("http://127.0.0.1:{port}")).unwrap();
+        let mut client = IronbgpClient::connect(url.clone()).unwrap();
         if client.originated_routes().await.is_ok() {
             return client;
         }
@@ -466,7 +470,6 @@ async fn wait_for_window(bird: &str, since: &str) -> String {
 /// Runs the scenario and returns what BIRD showed.
 async fn restart(setting: Setting, stop: Stop) -> Observed {
     let test_id = alloc_test_id();
-    let grpc_port = alloc_grpc_port();
     let network =
         DockerNetwork::create_in(format!("ironbgp-fstate-{test_id}"), SubnetPool::INTEROP);
     let bird_addr = bird_ip(network.subnet());
@@ -487,10 +490,10 @@ async fn restart(setting: Setting, stop: Stop) -> Observed {
     wait_container_healthy(&bird.0, Duration::from_secs(30));
 
     let ironbgp_cfg = daemon_config(&bird_addr, setting);
-    let ironbgp = start_daemon(test_id, &network, &ironbgp_addr, &ironbgp_cfg, grpc_port);
+    let ironbgp = start_daemon(test_id, &network, &ironbgp_addr, &ironbgp_cfg);
 
     let bird_peer: Ipv4Addr = bird_addr.parse().unwrap();
-    let mut client = connect(grpc_port).await;
+    let mut client = connect(&ironbgp.0).await;
     replay(&mut client, &[KEPT[0], KEPT[1], WITHDRAWN_WHILE_DOWN]).await;
     wait_for_established(&mut client, bird_peer, Duration::from_secs(30))
         .await
@@ -509,7 +512,7 @@ async fn restart(setting: Setting, stop: Stop) -> Observed {
     }
     tokio::time::sleep(DOWN).await;
     docker(&["start", &ironbgp.0]);
-    let mut client = connect(grpc_port).await;
+    let mut client = connect(&ironbgp.0).await;
     // The controller replays what it still wants: not the withdrawn block.
     replay(&mut client, &KEPT).await;
     wait_for_established(&mut client, bird_peer, Duration::from_secs(30))
@@ -555,32 +558,20 @@ fn start_daemon(
     network: &DockerNetwork,
     address: &str,
     cfg: &NamedTempFile,
-    grpc_port: u16,
 ) -> ContainerGuard {
-    let out = Command::new("docker")
-        .args([
-            "run",
-            "--detach",
-            &format!("--name=ironbgpd-fstate-{test_id}"),
-            &format!("--network={}", network.name()),
-            &format!("--ip={address}"),
-            &format!("--user={HARNESS_DAEMON_USER}"),
-            &format!(
-                "--volume={}:/etc/ironbgpd.toml",
-                cfg.path().to_str().unwrap()
-            ),
-            &format!("--publish={grpc_port}:{IRONBGPD_GRPC_PORT}"),
-            &daemon_image(),
-            "/etc/ironbgpd.toml",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "docker run: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    ContainerGuard(String::from_utf8(out.stdout).unwrap().trim().to_owned())
+    docker_run(&[
+        format!("--name=ironbgpd-fstate-{test_id}"),
+        format!("--network={}", network.name()),
+        format!("--ip={address}"),
+        format!("--user={HARNESS_DAEMON_USER}"),
+        format!(
+            "--volume={}:/etc/ironbgpd.toml",
+            cfg.path().to_str().unwrap()
+        ),
+        publish_argument(IRONBGPD_GRPC_PORT),
+        daemon_image(),
+        "/etc/ironbgpd.toml".to_owned(),
+    ])
 }
 
 /// Reads BIRD's table as fast as `docker exec` allows until `done`.

@@ -205,7 +205,10 @@ restarts (`crates/ironbgpd/src/daemon/gr.rs` and `gr_rules.rs`):
 - If the peer is not back within the Restart Time it advertised, all its
   stale routes are deleted.
 - When it returns, a family's stale routes are kept only if the new OPEN lists
-  the family with F = 1; otherwise they are removed at once.
+  the family with F = 1 and the new session negotiated the family; otherwise
+  they are removed at once. The second condition is ironbgpd's own (ADR-110):
+  without it the peer could neither send those routes again nor end the
+  retention with End-of-RIB.
 - Each route the peer sends again replaces its stale copy; its End-of-RIB
   removes what is still stale.
 - Per peer, `stale_route_time` (default 180 s, `0` disables) bounds how long

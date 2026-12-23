@@ -62,7 +62,7 @@ the next start removes them). Run it under systemd with
 | `event_loop_unresponsive` | not ready | the event loop made no progress for 10 s (busy or stuck); the daemon stays live so that sessions are not dropped | lock-hold metrics below |
 | `kernel_fib_journal_unwritable` | not ready (with `fib_install`) | kernel route changes cannot be recorded, so none are made: **the kernel is frozen** | [Troubleshooting](troubleshooting.md#fib-errors) |
 | `kernel_fib_routes_not_applied` | not ready with `fib_required`, else degraded | some prefixes' latest kernel write failed, or another route blocks them | [Troubleshooting](troubleshooting.md#fib-errors) |
-| `kernel_fib_tracking_unavailable` | not ready with `fib_required`, else degraded | the kernel route snapshot is resynchronising or not loaded | |
+| `kernel_fib_tracking_unavailable` | not ready with `fib_required`, else degraded | the kernel route snapshot is not loaded, or is resynchronising: after a netlink error, or a link going down or an address being removed | |
 | `kernel_fib_unavailable` | degraded | `fib_required = false` and the route writer could not be opened | |
 | `rpki_data_unavailable` | not ready when RPKI rejects invalid routes | no usable validation data | |
 | `rpki_cache_disconnected` | degraded | the RTR cache is unreachable; data is kept while still usable | |
@@ -113,9 +113,9 @@ The ones to graph first:
 | `ironbgpd_originated_routes_refused_total` | `afi` | new routes refused because their call would have passed that limit |
 | `ironbgpd_bgp_outbound_pending_prefixes`, `ironbgpd_bgp_outbound_oldest_pending_seconds` | `peer`, `afi` | routes owed to a peer and not yet queued, and how long the oldest has waited |
 | `ironbgpd_watch_routes_pending_prefixes` | — | prefixes changed and not yet sent to `WatchRoutes` clients: how far behind slow watchers are |
-| `ironbgpd_watch_lagged_total` | `stream` | `WatchPeers` streams ended with `DATA_LOSS` for falling behind |
 | `ironbgpd_bgp_initial_export_seconds` | `peer`, `afi` | Established to [End-of-RIB](../glossary.md#end-of-rib) sent: how long a full send took |
-| `ironbgpd_bgp_fib_routes_installed`, `_uninstalled`, `_blocked` | `afi` | kernel state; uninstalled routes are still advertised |
+| `ironbgpd_bgp_fib_routes_installed`, `_uninstalled`, `_blocked` | `afi` | routes held in the kernel, null routes included; selected routes it does not hold; of those, the ones another route stands in the way of. Uninstalled routes are still advertised |
+| `ironbgpd_bgp_fib_displacement_removals_requested_total` | `afi` | learned routes the kernel was asked to remove because an originated route was selected over them |
 | `ironbgpd_bgp_fib_journal_failing` | — | 1 while the journal cannot be written |
 | `ironbgpd_bgp_fib_write_failures_total` | `afi`, `op` | kernel writes that failed |
 | `ironbgpd_sessions_held`, `ironbgpd_replay_timeouts_total` | — | the replay hold is on; the hold ended by timeout instead of `CompleteReplay` |

@@ -551,29 +551,87 @@ fn originating_a_blackholed_prefix_does_not_overwrite_the_null_route() {
 }
 
 /// Releasing a null route restores the best route, unless that is an originated
-/// IPv6 route, which is never installed.
+/// one, which is never installed (IPv4: #323).
 #[test]
-fn releasing_a_null_route_does_not_install_an_originated_ipv6_route() {
+fn releasing_a_null_route_does_not_install_an_originated_route() {
     use ironbgp_rib::RouteBuilder;
     use ironbgp_types::{AsPath, NextHop, Origin};
 
     let (mut state, mut receivers, fib) = established_gr();
     agree(&mut state, a(), &SCOPE);
+    state.originate_route(
+        RouteBuilder::new(p4(HOST_V4), Origin::Igp, AsPath::new())
+            .next_hop(NextHop::V4(Ipv4Addr::new(192, 0, 2, 1)))
+            .peer_type(ironbgp_types::PeerType::Local)
+            .build(),
+    );
     state.originate_route_v6(
         RouteBuilder::new(p6(HOST_V6), Origin::Igp, AsPath::new())
             .next_hop(NextHop::V6("2001:db8::1".parse().unwrap()))
             .peer_type(ironbgp_types::PeerType::Local)
             .build(),
     );
+    state.on_route_update(a(), v4_update(HOST_V4, &[BH]));
     state.on_route_update(a(), v6_update(HOST_V6, &[BH]));
     drain(&mut state, &mut receivers);
+    assert_eq!(bh4(&fib), vec![(p4(HOST_V4), true)], "precondition");
     assert_eq!(bh6(&fib), vec![(p6(HOST_V6), true)], "precondition");
+    fib.v4.lock().unwrap().clear();
     fib.v6.lock().unwrap().clear();
 
+    state.on_route_update(a(), v4_withdraw(HOST_V4));
     state.on_route_update(a(), v6_withdraw(HOST_V6));
 
+    assert_eq!(bh4(&fib), vec![(p4(HOST_V4), true), (p4(HOST_V4), false)]);
+    assert_eq!(*fib.v4.lock().unwrap(), []);
     assert_eq!(bh6(&fib), vec![(p6(HOST_V6), true), (p6(HOST_V6), false)]);
     assert_eq!(*fib.v6.lock().unwrap(), []);
+}
+
+/// A null route has the prefix, so the kernel was not last asked for the
+/// learned route: originating the prefix then displaces nothing, and is not
+/// recorded as doing so (#323). Once the null route has gone and the learned
+/// one is back, it is.
+#[test]
+fn a_learned_route_under_a_null_route_is_not_noted_as_asked_for() {
+    use ironbgp_rib::RouteBuilder;
+    use ironbgp_types::{AsPath, NextHop, Origin};
+
+    let (mut state, mut receivers, _fib) = established_gr();
+    agree(&mut state, a(), &SCOPE);
+    let kept =
+        |state: &crate::DaemonState| [state.displacements.v4.len(), state.displacements.v6.len()];
+    // Low preference: the learned routes stay best, so what is kept is seen.
+    let originate = |state: &mut crate::DaemonState| {
+        state.originate_route(
+            RouteBuilder::new(p4(HOST_V4), Origin::Igp, AsPath::new())
+                .next_hop(NextHop::V4(Ipv4Addr::new(192, 0, 2, 1)))
+                .local_pref(1.into())
+                .peer_type(ironbgp_types::PeerType::Local)
+                .build(),
+        );
+        state.originate_route_v6(
+            RouteBuilder::new(p6(HOST_V6), Origin::Igp, AsPath::new())
+                .next_hop(NextHop::V6("2001:db8::1".parse().unwrap()))
+                .local_pref(1.into())
+                .peer_type(ironbgp_types::PeerType::Local)
+                .build(),
+        );
+    };
+    state.on_route_update(b(), v4_update(HOST_V4, &[]));
+    state.on_route_update(b(), v6_update(HOST_V6, &[]));
+    state.on_route_update(a(), v4_update(HOST_V4, &[BH]));
+    state.on_route_update(a(), v6_update(HOST_V6, &[BH]));
+    drain(&mut state, &mut receivers);
+
+    originate(&mut state);
+    assert_eq!(kept(&state), [0, 0], "the null routes have the prefixes");
+    state.on_route_update(a(), v4_withdraw(HOST_V4));
+    state.on_route_update(a(), v6_withdraw(HOST_V6));
+    assert_eq!(kept(&state), [1, 1], "the learned routes were asked for");
+    state.on_route_update(a(), v4_update(HOST_V4, &[BH]));
+    state.on_route_update(a(), v6_update(HOST_V6, &[BH]));
+    assert_eq!(kept(&state), [0, 0], "the null routes again");
 }
 
 // ── Session lifecycle ────────────────────────────────────────────────────────

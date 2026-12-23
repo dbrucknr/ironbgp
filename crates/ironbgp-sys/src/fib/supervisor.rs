@@ -25,9 +25,13 @@
 //!   clears it only when a read leaves the queue empty. `sock_error` is
 //!   checked before the queue (`__skb_try_recv_datagram`), so the `ENOBUFS`
 //!   arrives ahead of anything already queued.
-//! - **Connection loss.** Any other receive error, a send error or an
-//!   undecodable datagram makes `netlink-proto`'s `Connection` future finish,
-//!   which drops the sender of the multicast channel: the feed ends
+//! - **Unnotified flushes.** The kernel removes IPv4 routes without
+//!   `RTM_DELROUTE` when a link goes down, an interface loses its last address
+//!   or a nexthop object is deleted. The adapter reports the messages that
+//!   imply it as [`Notification::Flushed`] (see `flush.rs`). Which routes went
+//!   is not said, so the table is dumped again.
+//! - **Connection loss.** Any other receive error or a send error makes
+//!   `netlink-proto`'s `Connection` future finish, which drops the sender of the multicast channel: the feed ends
 //!   ([`RouteFeed::next`] returns `None`).
 //! - **A dump cut short.** A request's response channel is also closed when
 //!   the connection finishes, so a dump that loses its connection simply stops.
@@ -88,6 +92,8 @@
 //! 4. Otherwise the fresh snapshot replaces the old one in a single move under
 //!    the write lock; the old one is freed after the lock is released, so
 //!    lookups are never blocked for longer than that move.
+//!    A flush reported while a dump runs, or after it, may have removed routes
+//!    the dump lists, so it makes the attempt inconsistent.
 //! 5. If the dumps were consistent the health becomes
 //!    [`Ready`](SnapshotHealth::Ready); otherwise it stays degraded and the
 //!    supervisor tries again after the next delay. An inconsistent snapshot is
@@ -176,12 +182,15 @@ pub(crate) trait RouteUpdate: Send + 'static {
 }
 
 /// What a feed delivers.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) enum Notification<U> {
     /// A route was added, replaced or deleted.
     Route(U),
     /// The kernel dropped notifications for this socket (`ENOBUFS`).
     Overrun,
+    /// The kernel removes, or has just removed, IPv4 routes without notifying
+    /// them.
+    Flushed,
 }
 
 /// The result of polling a feed without waiting.
@@ -239,6 +248,9 @@ pub(crate) trait RouteFeed: Send {
     /// succeeds only if the kernel ends the dump with `NLMSG_DONE`. Dropping
     /// it before then leaves the dump running in the kernel; the feed must
     /// not be asked for another dump afterwards.
+    ///
+    /// An IPv4 dump shows the result of every flush reported
+    /// ([`Notification::Flushed`]) before this call.
     fn dump(
         &mut self,
         family: Family,
@@ -556,6 +568,15 @@ async fn run_connection<F: RouteFeed>(
                     return;
                 }
             }
+            Followed::Flushed => {
+                shared.degrade(DegradedCause::RoutesFlushed);
+                // The wait also folds the many links of one failure into one
+                // dump, and bounds what a flapping link costs.
+                if settle(&mut feed, shared, retry.next_delay()).await.is_err() {
+                    shared.degrade(DegradedCause::ConnectionLost);
+                    return;
+                }
+            }
             Followed::Closed => {
                 shared.degrade(DegradedCause::ConnectionLost);
                 return;
@@ -567,6 +588,7 @@ async fn run_connection<F: RouteFeed>(
 /// Why [`follow`] stopped.
 enum Followed {
     Overrun,
+    Flushed,
     Closed,
 }
 
@@ -587,6 +609,7 @@ async fn follow<F: RouteFeed>(
         let update = match feed.next().await {
             Some(Notification::Route(update)) => update,
             Some(Notification::Overrun) => return Followed::Overrun,
+            Some(Notification::Flushed) => return Followed::Flushed,
             None => return Followed::Closed,
         };
         let mut reread: HashSet<RouteSlotV6> = shared.apply(&update).into_iter().collect();
@@ -597,6 +620,8 @@ async fn follow<F: RouteFeed>(
                         reread.extend(shared.apply(&update));
                     }
                     Received::Notification(Notification::Overrun) => return Followed::Overrun,
+                    // The dump that follows describes every set afresh.
+                    Received::Notification(Notification::Flushed) => return Followed::Flushed,
                     Received::Empty => break,
                     Received::Closed => return Followed::Closed,
                 }
@@ -662,6 +687,8 @@ async fn settle<F: RouteFeed>(
                     shared.apply(&update);
                 }
                 Some(Notification::Overrun) => shared.degrade(DegradedCause::NotificationsLost),
+                // The dump that follows shows its result.
+                Some(Notification::Flushed) => {}
                 None => return Err(Closed),
             },
         }
@@ -710,6 +737,8 @@ async fn resync<F: RouteFeed>(feed: &mut F, shared: &Shared, dump_timeout: DumpT
             Received::Notification(Notification::Overrun) => {
                 return Attempt::Retry(DegradedCause::NotificationsLost);
             }
+            // The IPv4 dump, not yet requested, shows its result.
+            Received::Notification(Notification::Flushed) => {}
             Received::Empty => break,
             Received::Closed => return Attempt::Reconnect(DegradedCause::ConnectionLost),
         }
@@ -749,6 +778,7 @@ async fn resync<F: RouteFeed>(feed: &mut F, shared: &Shared, dump_timeout: DumpT
                         shared.apply(&update);
                         during.push(update);
                     }
+                    Some(Notification::Flushed) => consistent = false,
                     // Step 3: the dump may also have stopped for good.
                     Some(Notification::Overrun) => {
                         return Attempt::Reconnect(DegradedCause::NotificationsLost);
@@ -805,6 +835,7 @@ async fn resync<F: RouteFeed>(feed: &mut F, shared: &Shared, dump_timeout: DumpT
                 Received::Notification(Notification::Overrun) => {
                     return Attempt::Retry(DegradedCause::NotificationsLost);
                 }
+                Received::Notification(Notification::Flushed) => consistent = false,
                 Received::Notification(Notification::Route(update)) => {
                     replay(&update, &mut consistent);
                     shared.apply(&update);

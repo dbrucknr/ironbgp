@@ -252,7 +252,7 @@ impl Daemon {
     }
 
     async fn add(&self, peer: config::PeerConfig) {
-        self.send(DaemonCommand::AddPeer(peer)).await;
+        self.send(DaemonCommand::add_peer(peer)).await;
         wait_until(&self.state, |s| s.adj_ribs_in.contains_key(&PEER_IP)).await;
     }
 
@@ -502,7 +502,7 @@ async fn address_stays_taken_until_the_removed_session_is_retired() {
         assert!(s.pending_removal.contains(&PEER_IP));
     }
 
-    p.send(DaemonCommand::AddPeer(peer_config(179))).await;
+    p.send(DaemonCommand::add_peer(peer_config(179))).await;
     drop(p.commands);
     p.task.await.expect("AddPeer was not ignored");
 
@@ -617,7 +617,7 @@ async fn dead_session_is_retired_after_the_events_it_left_behind() {
         None,
     ));
     commands
-        .send(DaemonCommand::AddPeer(peer_config(179)))
+        .send(DaemonCommand::add_peer(peer_config(179)))
         .await
         .ok()
         .unwrap();

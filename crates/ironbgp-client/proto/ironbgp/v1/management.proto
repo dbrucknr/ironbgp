@@ -179,10 +179,11 @@ enum Persistence {
   PERSISTENCE_EPHEMERAL = 1;
   /// Saved in the sidecar and applied again at startup.
   ///
-  /// For a policy change the response is sent after the sidecar is written, so
-  /// this confirms it. For AddPeer and RemovePeer it is not a confirmation:
-  /// the response is sent before the sidecar is written, and a write that fails
-  /// is only logged and counted (ironbgpd_sidecar_write_failures_total).
+  /// For a policy change and for AddPeer the response is sent after the
+  /// sidecar is written, so this confirms it (for AddPeer, from a daemon with
+  /// FEATURE_PEER_ADD_CONFIRMED). For RemovePeer it is not a confirmation: the
+  /// response is sent before the sidecar is written, and a write that fails is
+  /// only logged and counted (ironbgpd_sidecar_write_failures_total).
   PERSISTENCE_DURABLE = 2;
   /// The RPC changes no state, so there is nothing to keep.
   PERSISTENCE_NONE = 3;
@@ -201,20 +202,41 @@ service PeerService {
   rpc GetPeer(GetPeerRequest) returns (PeerState);
   /// Streams peer state changes. Sends the current state of all peers first
   /// (PEER_EVENT_CURRENT per peer, then PEER_EVENT_END_INITIAL), then streams
-  /// live PEER_EVENT_CHANGED events as sessions transition. The first event
-  /// names the process (PeerEvent.daemon_instance_id), also with no peers.
+  /// live PEER_EVENT_CHANGED events as peers change. The first event names the
+  /// process (PeerEvent.daemon_instance_id), also with no peers.
+  ///
+  /// A slow reader is not cut off: it is sent each changed peer as it is when
+  /// it reads. (An older daemon ends the stream with DATA_LOSS once the reader
+  /// is 1024 signals behind, and sends every peer for each signal.)
   rpc WatchPeers(WatchPeersRequest) returns (stream PeerEvent);
 
   /// Adds a new BGP peer at runtime without restarting the daemon.
   ///
-  /// The peer is immediately added to the routing state and a BGP session is
-  /// dialled.  Idempotent: calling AddPeer for an already-configured address
-  /// returns OK without modifying the existing session.
+  /// OK means the peer is in the routing state, and saved if the response says
+  /// DURABLE; a BGP session is then dialled (or held until CompleteReplay).
+  /// It says nothing about the session coming up.  Idempotent: calling AddPeer
+  /// for an already-configured address returns OK without modifying the
+  /// existing session.
   ///
-  /// Status codes:
+  /// The call waits for changes queued before it and for the sidecar to be
+  /// written, never for a peer.  A daemon without FEATURE_PEER_ADD_CONFIRMED
+  /// answers OK before it applies the peer, and only logs a refusal.
+  ///
+  /// Status codes (nothing is added, unless said otherwise):
   ///   INVALID_ARGUMENT — address is not a valid IP address, remote_as is 0,
   ///                      remote_as is 23456 (AS_TRANS, RFC 6793), or a
   ///                      setting is out of its range
+  ///   FAILED_PRECONDITION — the address is still being removed (RemovePeer);
+  ///                      retry once ListPeers no longer shows it
+  ///   INTERNAL         — the peer could not be saved, or its TCP MD5 key could
+  ///                      not be put on the BGP listener; the message says
+  ///                      which.  Also if the daemon takes no more changes
+  ///   UNAVAILABLE      — the daemon is shutting down.  If it stopped with the
+  ///                      call waiting, the peer may or may not have been
+  ///                      added and saved
+  ///
+  /// The same is unknown after a deadline or a lost connection: a call given
+  /// up on is still carried out, whole.  Call AddPeer again to find out.
   rpc AddPeer(AddPeerRequest) returns (AddPeerResponse);
 
   /// Removes a BGP peer at runtime.
@@ -374,7 +396,10 @@ enum PeerEventType {
   PEER_EVENT_TYPE_CURRENT     = 1;
   /// Snapshot complete; live deltas follow.
   PEER_EVENT_TYPE_END_INITIAL = 2;
-  /// A peer's session state changed.
+  /// A peer is not as this stream last sent it: its session, its settings or
+  /// a prefix count changed, or its session was lost and came back. Changes
+  /// the reader was too slow for arrive as one event, with the peer as it is
+  /// then. uptime_seconds alone is not a change.
   PEER_EVENT_TYPE_CHANGED     = 3;
   /// A peer was removed from the daemon (via RemovePeer or config reload).
   /// The `peer` field is always present and carries `address`, `remote_as`,
@@ -546,7 +571,9 @@ service RibService {
   /// peer are returned.
   ///
   /// Status codes:
-  ///   INVALID_ARGUMENT — peer_address is non-empty and not a valid IP address
+  ///   INVALID_ARGUMENT — peer_address is non-empty and not a valid IP address,
+  ///                      or page_token is not one this RPC returned
+  ///   FAILED_PRECONDITION — page_size is 0 and the routes do not fit in 4 MiB
   rpc ListRoutes(ListRoutesRequest) returns (ListRoutesResponse);
 
   /// Returns all candidate routes (from all peers) for a single prefix.
@@ -587,10 +614,14 @@ message ListRoutesRequest {
   string peer_address = 1;
 
   /// Maximum number of routes to return in this response.
-  /// 0 (default) means no limit — the server returns all matching routes in
-  /// one response, which fails with OUT_OF_RANGE at the client once it is
-  /// larger than the client's receive limit (4 MiB by default).
-  /// Use a non-zero value (e.g. 5000) to enable pagination.
+  /// 0 (default) returns all matching routes in one response, or fails with
+  /// FAILED_PRECONDITION if that is over 4 MiB, what a gRPC client accepts by
+  /// default. An older daemon sends it whatever its size.
+  ///
+  /// With a page size (e.g. 5000), the daemon also ends a page before its
+  /// routes pass 3 MiB encoded, so a page can hold fewer: follow
+  /// next_page_token until it is empty. A route larger than that is returned
+  /// alone. An older daemon counts routes only.
   uint32 page_size = 2;
 
   /// Cursor returned by a previous ListRoutes call.
@@ -599,6 +630,8 @@ message ListRoutesRequest {
 }
 
 message ListRoutesResponse {
+  /// IPv4 prefixes, then IPv6, each in address order. An older daemon orders
+  /// pages by the text of the prefix.
   repeated Route routes = 1;
 
   /// Cursor for the next page.  Empty when this is the last page.
@@ -783,7 +816,14 @@ enum NextHopRequirement {
 message OriginateRouteRequest {
   /// Prefix in CIDR notation, e.g. "1.2.3.4/32".
   string prefix   = 1;
-  /// Forwarding next-hop, an address of the prefix's family.
+  /// The next hop to advertise, an address of the prefix's family. It must
+  /// resolve for the route to be selected and advertised, but this host does
+  /// not forward by it: an originated route is not installed in the kernel, of
+  /// either family. While it is selected, a learned route to the same prefix is
+  /// not installed either: the kernel route the daemon added for it is removed,
+  /// and installed again when the originated route is withdrawn or its next hop
+  /// stops resolving. A host that forwards needs a route of its own for the
+  /// prefix.
   ///
   /// What a peer is sent depends on the peer, unless `next_hop_requirement` is
   /// EXACT (then it is this address, or the RPC fails):
@@ -817,7 +857,7 @@ message OriginateRouteRequest {
   /// an EXACT request must name an address. Any other value must be an IPv6
   /// address that is not link-local, loopback, multicast or IPv4-mapped
   /// (RFC 2545 section 3: the global address). It must resolve for the route to
-  /// be advertised. An originated IPv6 route is not installed in the kernel.
+  /// be advertised.
   string next_hop = 2;
   /// ORIGIN attribute.
   Origin origin   = 3;
@@ -962,8 +1002,9 @@ message WithdrawOriginatedRoutesResponse {
 
 message ListOriginatedRoutesRequest {
   /// Maximum number of routes in this response. 0 (default) returns all of
-  /// them, which fails for tables larger than the client's message limit
-  /// (4 MiB by default in gRPC); use a page size for those.
+  /// them, or fails with FAILED_PRECONDITION if that is over 4 MiB, what a gRPC
+  /// client accepts by default; use a page size for those. An older daemon sends it
+  /// whatever its size.
   ///
   /// With a page size, the daemon also ends a page before its routes pass
   /// 3 MiB encoded, so a page can hold fewer: follow `next_page_token` until it
@@ -1467,6 +1508,7 @@ service OriginationService {
   ///
   /// Status codes:
   ///   INVALID_ARGUMENT — page_token is not one this RPC returned
+  ///   FAILED_PRECONDITION — page_size is 0 and the routes do not fit in 4 MiB
   rpc ListOriginatedRoutes(ListOriginatedRoutesRequest)
       returns (ListOriginatedRoutesResponse);
 
@@ -1618,6 +1660,9 @@ enum Feature {
   /// AddPeer honours max_prefixes_v4, max_prefixes_v6 and
   /// max_prefixes_restart (RFC 4486 section 4).
   FEATURE_PEER_MAX_PREFIXES = 7;
+  /// AddPeer answers once the peer is added and saved, or fails and says why.
+  /// Without it OK means only that the request was accepted.
+  FEATURE_PEER_ADD_CONFIRMED = 8;
 }
 
 message GetFeaturesRequest {}
