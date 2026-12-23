@@ -202,24 +202,27 @@ impl DaemonState {
         // #308). Nothing of the looped route is kept, and the older route
         // leaves the Adj-RIB-In and the Loc-RIB.
         //
+        // The ORIGINATOR_ID check applies to every "router that recognizes the
+        // ORIGINATOR_ID attribute"; the CLUSTER_LIST check only to a
+        // reflector, the only speaker with a CLUSTER_ID (issue #356).
+        //
         // Only `Internal` peers: RFC 7606 §7.9 / §7.10 discard both
         // attributes from an external neighbor. Only an UPDATE that announces
         // a route: one that announces none has no route to ignore, so it is
         // processed as sent, and RFC 7606 §5.2 still judges its attributes.
-        let is_rr = !self.rib.rr_clients.is_empty();
+        let cluster_id = self.rib.reflector_cluster_id();
         let announces = !msg.announced.is_empty()
             || msg
                 .attributes
                 .iter()
                 .any(|a| matches!(a, PathAttribute::MpReachNlri(mp) if !mp.prefixes.is_empty()));
-        let msg = if is_rr && peer_type == PeerType::Internal && announces {
-            match ReflectionLoop::find(&msg.attributes, self.rib.local_bgp_id, self.rib.cluster_id)
-            {
+        let msg = if peer_type == PeerType::Internal && announces {
+            match ReflectionLoop::find(&msg.attributes, self.rib.local_bgp_id, cluster_id) {
                 Some(found) => {
                     tracing::debug!(
                         peer = %peer_ip,
-                        cluster_id = self.rib.cluster_id,
-                        "RR loop: {} — announcements treated as withdrawn",
+                        cluster_id,
+                        "route-reflection loop: {} — announcements treated as withdrawn",
                         found.describe()
                     );
                     treat_as_withdraw(msg)

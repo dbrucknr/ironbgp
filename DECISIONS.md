@@ -536,8 +536,11 @@ error case: the looped UPDATE is well formed, and RFC 7606 does not revise RFC 4
 - An AS_PATH-looped route stays in the Adj-RIB-In, ineligible, counted toward
   max-prefix, and re-judged on soft reconfiguration.
 - Aligning the two, in either direction, would be a separate decision.
-- The check runs only on a reflector; applying the ORIGINATOR_ID check on other iBGP
-  speakers is issue #356.
+- The ORIGINATOR_ID check runs on every internal session, on a reflector's client or a
+  plain iBGP speaker too (issue #356, 2026-12-23): §8 addresses it to any "router that
+  recognizes the ORIGINATOR_ID attribute". The CLUSTER_LIST check runs only on a
+  reflector (a daemon with at least one `is_rr_client` peer): no other speaker has a
+  CLUSTER_ID, whatever `cluster_id` says.
 
 ---
 
