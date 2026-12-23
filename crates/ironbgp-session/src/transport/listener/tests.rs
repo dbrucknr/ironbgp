@@ -1005,3 +1005,80 @@ async fn flood_negative_controls_fail_their_checks() {
     let _mutant = activate(Mutant::RefusalUncounted);
     assert_eq!(flood(&mut refusing(), 20).await.counted, vec![]);
 }
+
+// ── a replacement that cannot be bound (issue #312) ──────────────────────────
+
+/// A listener, and a socket beside it that keeps its address from being bound
+/// again. Linux lets the two share an address while both have `SO_REUSEADDR`
+/// and only one listens (`inet_csk_bind_conflict`); once this one no longer
+/// has the option, it conflicts with any later bind.
+#[cfg(target_os = "linux")]
+fn bind_blocked(keys: &Arc<ListenerKeys<FakePort>>) -> (BgpListener<FakePort>, Socket) {
+    let blocker = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+    blocker.set_reuse_address(true).unwrap();
+    let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    blocker.bind(&any.into()).unwrap();
+    let addr = blocker.local_addr().unwrap().as_socket().unwrap();
+    let listener = BgpListener::bind(addr, Arc::clone(keys)).unwrap();
+    blocker.set_reuse_address(false).unwrap();
+    (listener, blocker)
+}
+
+/// What the listener's observer has been told.
+#[cfg(target_os = "linux")]
+fn observed(l: &mut BgpListener<FakePort>) -> impl Fn() -> Vec<Result<(), io::ErrorKind>> + use<> {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let writer = Arc::clone(&seen);
+    l.on_replacement(move |outcome| {
+        writer
+            .lock()
+            .unwrap()
+            .push(outcome.map_err(io::Error::kind));
+    });
+    move || seen.lock().unwrap().clone()
+}
+
+/// Every failed attempt is reported, and the success as soon as it happens,
+/// not when somebody next connects.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn each_failed_replacement_and_the_recovery_are_reported() {
+    const IN_USE: Result<(), io::ErrorKind> = Err(io::ErrorKind::AddrInUse);
+    let keys = keys(Outcome::Ok);
+    let (mut l, blocker) = bind_blocked(&keys);
+    let seen = observed(&mut l);
+    assert!(l.is_listening());
+
+    let _ = keys.set_peer(OTHER_V4, required("k")).unwrap();
+    for attempts in 1..=2 {
+        let error = l.accept().await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
+        assert!(!l.is_listening());
+        assert_eq!(seen(), vec![IN_USE; attempts]);
+    }
+
+    drop(blocker);
+    // One poll: it binds, then waits for a connection.
+    let accepted = tokio::time::timeout(Duration::ZERO, l.accept()).await;
+    assert!(accepted.is_err(), "nobody connected");
+    assert!(l.is_listening());
+    assert_eq!(seen(), [IN_USE, IN_USE, Ok(())]);
+    assert_eq!(keys.admission(OTHER_V4), Admission::Authenticated);
+}
+
+/// A connection taken off the old socket is handed over although the new one
+/// could not be bound, so `accept` succeeds: the failure is reported anyway.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_failed_replacement_is_reported_though_accept_succeeds() {
+    let keys = keys(Outcome::Ok);
+    let (mut l, _blocker) = bind_blocked(&keys);
+    let seen = observed(&mut l);
+    let client = queued_connection(l.local_addr()).await;
+    let _ = keys.set_peer(OTHER_V4, required("k")).unwrap();
+
+    let inbound = l.accept().await.expect("the queued connection");
+    assert_eq!(inbound.peer(), client.local_addr().unwrap());
+    assert_eq!(seen(), [Err(io::ErrorKind::AddrInUse)]);
+    assert!(!l.is_listening());
+}

@@ -76,6 +76,14 @@
 //! causes a replacement: added or rotated keys, not removals and not keys
 //! that could not be installed.
 //!
+//! The new socket cannot be bound before the old one is shut down: Linux
+//! refuses a second bind to the address of a listening socket, `SO_REUSEADDR`
+//! or not (`inet_csk_bind_conflict`), and `SO_REUSEPORT` is ruled out above.
+//! Nor can the old one be set listening again if the bind fails: a connection
+//! from before the key change, still on its way to the queue, would then be
+//! accepted. So after a failed bind nothing listens until a retry succeeds.
+//! [`BgpListener::on_replacement`] reports both.
+//!
 //! # Connections accepted around a key change
 //!
 //! Each connection [`BgpListener::accept`] returns carries an [`AuthStamp`]:
@@ -721,7 +729,11 @@ pub struct BgpListener<P: TcpMd5Port = KernelTcpMd5> {
     /// Admitted connections taken off the old socket while replacing it.
     ready: VecDeque<Inbound>,
     log: ListenerLog,
+    on_replacement: Option<ReplacementObserver>,
 }
+
+/// See [`BgpListener::on_replacement`].
+type ReplacementObserver = Box<dyn FnMut(Result<(), &io::Error>) + Send + Sync>;
 
 impl<P: TcpMd5Port> fmt::Debug for BgpListener<P> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -759,7 +771,30 @@ impl<P: TcpMd5Port> BgpListener<P> {
             notify,
             ready: VecDeque::new(),
             log: ListenerLog::default(),
+            on_replacement: None,
         })
+    }
+
+    /// Calls `observer` with the outcome of every attempt to replace the
+    /// socket after a key change, as it happens. After an error nothing
+    /// listens at the address until an attempt succeeds; each
+    /// [`accept`](Self::accept) makes one. `accept`'s own result is not
+    /// enough to tell: it hands over connections taken off the old socket
+    /// before it returns the error, and a later success only shows once
+    /// somebody connects.
+    pub fn on_replacement(
+        &mut self,
+        observer: impl FnMut(Result<(), &io::Error>) + Send + Sync + 'static,
+    ) {
+        self.on_replacement = Some(Box::new(observer));
+    }
+
+    /// Whether there is a listening socket: `false` from a failed replacement
+    /// until one succeeds. An error from [`accept`](Self::accept) while this
+    /// is `true` is about one connection or the process's resources.
+    #[must_use]
+    pub fn is_listening(&self) -> bool {
+        self.listener.is_some()
     }
 
     /// The local address the socket is bound to.
@@ -848,10 +883,14 @@ impl<P: TcpMd5Port> BgpListener<P> {
         }
         // Drops the table's duplicate descriptor, so the old socket closes.
         self.keys.detach(self.family);
-        let new = bind_socket(self.addr, &self.keys, &self.notify)?;
-        tracing::debug!(addr = %self.addr, "replaced BGP listening socket after a TCP MD5 key change");
-        self.listener = Some(new);
-        Ok(())
+        let bound = bind_socket(self.addr, &self.keys, &self.notify).map(|new| {
+            tracing::debug!(addr = %self.addr, "replaced BGP listening socket after a TCP MD5 key change");
+            self.listener = Some(new);
+        });
+        if let Some(observer) = &mut self.on_replacement {
+            observer(bound.as_ref().copied());
+        }
+        bound
     }
 
     /// Takes up to [`MAX_QUEUED`] connections off `old`'s queue, keeping the
