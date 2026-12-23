@@ -2072,7 +2072,8 @@ recommends:
   connections; it counts once however many of them the peer refuses, and not at all if the
   session establishes over the other;
 - a peer that exceeds `max_prefixes_v4` or `max_prefixes_v6` after that many
-  `max_prefixes_restart` restarts in a row (a session ending for another reason starts the count
+  `max_prefixes_restart` restarts in a row (a session that stays up for an hour, or ends for another
+  reason, starts the count
   again).
 
 Past the bound the session stays down, neither dialling nor accepting, and an error is logged

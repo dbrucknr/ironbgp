@@ -536,8 +536,11 @@ error case: the looped UPDATE is well formed, and RFC 7606 does not revise RFC 4
 - An AS_PATH-looped route stays in the Adj-RIB-In, ineligible, counted toward
   max-prefix, and re-judged on soft reconfiguration.
 - Aligning the two, in either direction, would be a separate decision.
-- The check runs only on a reflector; applying the ORIGINATOR_ID check on other iBGP
-  speakers is issue #356.
+- The ORIGINATOR_ID check runs on every internal session, on a reflector's client or a
+  plain iBGP speaker too (issue #356, 2026-12-23): §8 addresses it to any "router that
+  recognizes the ORIGINATOR_ID attribute". The CLUSTER_LIST check runs only on a
+  reflector (a daemon with at least one `is_rr_client` peer): no other speaker has a
+  CLUSTER_ID, whatever `cluster_id` says.
 
 ---
 
@@ -1121,6 +1124,16 @@ jitter issue, #206.
   carries on too or that one fails otherwise, and not at all if it establishes. So the attempt that
   reaches the bound waits for its candidate, at most the candidate's OPEN timeout, before the
   session stops. As before, a refusal of the candidate alone does not count.
+- *2026-12-23 (#737):* the count of `max_prefixes_restart` restarts is also cleared by a session
+  that was Established for an hour. Before, only an operator, a new configuration or a session that
+  ended for another reason cleared it, so overruns months apart added up to a hold-down. RFC 4486 §4
+  bounds "consecutive automatic retries" and does not say what ends a run. Clearing at Established
+  would remove the bound: a peer over its limit establishes every time. The 60 s of the session's
+  damping would remove it for a peer that needs longer than that to send its table, so it is not
+  reused. The hour is local policy. A peer that overruns within an hour of each start is
+  held down after `automatic_retry_limit` restarts, as before. Accepted limitation: one that takes
+  longer each time is never held down, but restarted about once an hour at most; the limit still
+  ends each of those sessions, and without `max_prefixes_restart` the first overrun holds it down.
 - A lost session redials after about 1 s; a dial that then fails waits
   `connect_retry_time` in Active, accepting the peer's connection.
 - A peer that answers every OPEN with Administrative Shutdown stops being dialled after
@@ -8509,3 +8522,59 @@ in what order, never matters.
 selection over random candidates with random times of receipt; the lower identifier wins whichever
 route came first; the best route announced again as an equal stays best. All of these fail with the
 step in place.
+
+---
+
+## ADR-110 — Stale routes of a family the new session did not negotiate are removed at once
+
+**Date:** 2026-12-23
+**Status:** Accepted (owner decision 2026-12-23; issue #315).
+
+### Context
+
+RFC 4724 §4.2 removes a family's stale routes when the session is re-established if the F bit "is
+not set in the newly received Graceful Restart Capability, or if a specific address family is not
+included" there, or if the capability is not received at all. A peer can come back with an OPEN that
+passes all three for a family and still not negotiate it: IPv6 unicast listed in Graceful Restart with
+F set, and no Multiprotocol capability for it. The likely causes are a changed configuration, a
+software change, or an OPEN sent after the peer had refused capabilities.
+
+RFC 4724 does not name the case. Its §3 only says that listing IPv4 unicast "does not imply that the
+IPv4 unicast routing information should be carried by using the BGP multiprotocol extensions". RFC
+8538, which updates it, and the errata of both are silent too.
+
+What §4.2 keeps stale routes *for* is that the peer replaces them ("MUST replace the stale routes by
+the routing updates received from the peer") and then sends the End-of-RIB that removes the rest. In
+a family that was not negotiated, neither can happen: RFC 5492 §3, "If either peer has not advertised
+it, the capability cannot be used", and ironbgpd discards that family's routes, withdrawals and
+End-of-RIB (ADR-057). The routes stayed for `stale_route_time` (180 s by default). With that set to
+`0` nothing bounded it: with the N bit exchanged (RFC 8538), even losing the session again could
+keep them. All that time they forwarded to a peer that could not even withdraw them.
+
+### Decision
+
+A family's stale routes are kept at re-establishment only if the F bit says so **and** the new session
+negotiated the family. Otherwise they are removed at once, before the initial table is sent, as for a
+clear F bit (`gr_rules::stale_routes_on_reestablishment`).
+
+"Negotiated" is ADR-055's definition, for both families: IPv4 unicast also when the OPEN lists no
+Multiprotocol capability at all, IPv6 unicast only when it is listed.
+
+### Options considered
+
+- **Keep them until the stale timer.** What happened before, and what §4.2 says if read by its three
+  conditions alone. The F bit does claim that forwarding was preserved, so traffic may go on working
+  for that time, but nothing can confirm a route or take a wrong one back.
+- **Keep them, but always for a bounded time.** RFC 8538 §4.1 lets an operator disable the timer, so
+  this would be a local rule too, and wrong routes would still stay for up to that time.
+- **Refuse the session.** No RFC asks for it, and the family that was negotiated would suffer.
+
+### Consequences
+
+- A peer that drops a family while it restarts loses that family's routes here when it returns, not
+  up to three minutes later. If it was a mistake that another restart would have corrected within
+  that time, traffic on them now stops where it might have been carried through.
+- By their sources, BIRD, FRR and GoBGP also remove such routes at once (read by a reviewer on
+  2026-12-23, not tested against them).
+- The same holds for IPv4 unicast toward a peer that comes back listing other families only.
+- The log line for the re-establishment gives the verdict per family, as for a clear F bit.

@@ -374,8 +374,11 @@ pub(crate) enum ReflectionLoop {
 }
 
 impl ReflectionLoop {
-    /// Checks an UPDATE's attributes against our BGP Identifier and
-    /// CLUSTER_ID.
+    /// Checks an UPDATE's attributes against our BGP Identifier and, on a
+    /// route reflector, our CLUSTER_ID.
+    ///
+    /// `cluster_id` is `None` when this speaker reflects nothing: it then has
+    /// no CLUSTER_ID, and only the ORIGINATOR_ID check applies (issue #356).
     ///
     /// Only the first ORIGINATOR_ID and the first CLUSTER_LIST count: RFC
     /// 7606 §3(g) says that for an attribute that "appears more than once in
@@ -388,7 +391,7 @@ impl ReflectionLoop {
     pub(crate) fn find(
         attributes: &[PathAttribute],
         local_bgp_id: Ipv4Addr,
-        cluster_id: u32,
+        cluster_id: Option<u32>,
     ) -> Option<Self> {
         let originator = attributes.iter().find_map(|a| match a {
             PathAttribute::OriginatorId(id) => Some(*id),
@@ -400,7 +403,10 @@ impl ReflectionLoop {
         });
         if originator == Some(local_bgp_id) {
             Some(Self::OriginatorId)
-        } else if cluster_list.is_some_and(|list| list.contains(&cluster_id)) {
+        } else if cluster_id
+            .zip(cluster_list)
+            .is_some_and(|(id, list)| list.contains(&id))
+        {
             Some(Self::ClusterList)
         } else {
             None
@@ -648,7 +654,7 @@ mod tests {
     const OUR_CLUSTER: u32 = 42;
 
     fn find(attributes: &[PathAttribute]) -> Option<ReflectionLoop> {
-        ReflectionLoop::find(attributes, OUR_ID, OUR_CLUSTER)
+        ReflectionLoop::find(attributes, OUR_ID, Some(OUR_CLUSTER))
     }
 
     /// RFC 4456 §8: "SHOULD ignore a route received with its BGP Identifier
@@ -673,6 +679,23 @@ mod tests {
             None
         );
         assert_eq!(find(&[]), None);
+    }
+
+    /// RFC 4456 §8: the ORIGINATOR_ID check is for any "router that recognizes
+    /// the ORIGINATOR_ID attribute"; with the CLUSTER_LIST, "an RR can identify"
+    /// a loop, and a speaker that reflects nothing is not one.
+    #[test]
+    fn without_a_cluster_id_only_the_originator_id_is_checked() {
+        let cluster_list = PathAttribute::ClusterList(vec![OUR_CLUSTER, u32::from(OUR_ID)]);
+        assert_eq!(
+            ReflectionLoop::find(
+                &[cluster_list.clone(), PathAttribute::OriginatorId(OUR_ID)],
+                OUR_ID,
+                None
+            ),
+            Some(ReflectionLoop::OriginatorId)
+        );
+        assert_eq!(ReflectionLoop::find(&[cluster_list], OUR_ID, None), None);
     }
 
     /// RFC 7606 §3(g): every occurrence of a repeated attribute "other than

@@ -123,9 +123,12 @@ pub(in crate::daemon) fn handle_session_terminated(
     termination_reason: TerminationReason,
 ) {
     // RFC 4486 §4 bounds *consecutive* restarts after a max-prefix CEASE. A
-    // session that ended for another reason breaks the run. The limit's own
+    // session that stayed up long enough to have recovered breaks the run
+    // (#737), and so does one that ended for another reason. The limit's own
     // stop, and the stop of a session held down after it, are the daemon's
     // NOTIFICATION, reported as `OperatorStop`.
+    s.prefix_restarts
+        .session_over(peer_ip, tokio::time::Instant::now());
     if termination_reason != TerminationReason::OperatorStop && !s.is_max_prefix_held(peer_ip) {
         s.prefix_restarts.clear(peer_ip);
     }
