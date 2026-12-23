@@ -1,0 +1,31 @@
+# Holo (holod) and its CLI built from source, for the head-to-head benchmark
+# (tools/ironbgp-loadtest/HEADTOHEAD.md). Holo publishes no image for its
+# latest release (ghcr.io/holo-routing/holod has v0.8.0 and latest), so holod
+# is built from the v0.9.0 tag with Holo's own docker/Dockerfile.holod steps.
+# holo-cli has no release after v0.5.0 (2025-04), which predates holod's
+# current API; it is pinned to the commit merged the same day as holod v0.9.0,
+# the first with `show bgp`.
+FROM rust:1.93.1-trixie AS build
+ARG HOLO_VERSION=v0.9.0
+ARG HOLO_COMMIT=947daeb2811b0cb90f457458f35c3b1a3c989b6b
+ARG HOLO_CLI_COMMIT=6cffb9c0369b7359c00072da0d3f4b7f5631970e
+# The packages of Holo's own Dockerfile (recommended ones included: protoc
+# needs libprotobuf-dev's well-known types).
+RUN apt-get update && apt-get install -y \
+      build-essential cmake libpcre2-dev protobuf-compiler git \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+RUN git clone -q --branch "${HOLO_VERSION}" https://github.com/holo-routing/holo.git \
+ && test "$(git -C holo rev-parse HEAD)" = "${HOLO_COMMIT}" \
+ && git clone -q https://github.com/holo-routing/holo-cli.git \
+ && git -C holo-cli checkout -q "${HOLO_CLI_COMMIT}"
+RUN cd holo && cargo build --release --locked --bin holod
+# Not --locked: this commit's Cargo.lock does not match its Cargo.toml, so
+# cargo updates the entries that differ.
+RUN cd holo-cli && cargo build --release
+FROM debian:trixie-slim
+RUN groupadd -r holo \
+ && useradd --system --shell /sbin/nologin --home-dir /var/opt/holo/ -g holo holo \
+ && mkdir -p /var/opt/holo && chown holo:holo /var/opt/holo
+COPY --from=build /src/holo/target/release/holod /src/holo-cli/target/release/holo-cli /usr/local/sbin/
+ENTRYPOINT ["holod"]
