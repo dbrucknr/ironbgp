@@ -2288,8 +2288,8 @@ in the deployment profile, a block.
    runs appears as it was when its chunk was read, and one removed before its chunk is
    absent. No prefix appears twice.
 4. Pagination keeps its guarantees across pages and across the chunks of a page:
-   - pages follow the listing's order: prefix string for `ListRoutes`, address (IPv4,
-     then IPv6) for `ListOriginatedRoutes`;
+   - pages follow the listing's order: prefix string for `ListRoutes` (address since #115,
+     see ADR-112), address (IPv4, then IPv6) for `ListOriginatedRoutes`;
    - the page token is the last prefix returned, and the next page starts at the first
      prefix after it, whether or not the token's prefix still exists;
    - a prefix present for the whole listing appears in exactly one page;
@@ -2309,6 +2309,7 @@ in the deployment profile, a block.
   subscription, which follow `EndInitial` with their state then, once each.)
 * A paged `ListRoutes` call reads every key to sort by prefix string, then converts its page
   a chunk per hold. A route removed in between is left out of the page.
+  (Superseded by ADR-112: a page starts at its token and reads no further than it needs.)
 * Other users of `snapshot()` that keep the clone only while the read guard is held (route
   refresh, metrics) never overlap a write and are unchanged.
 
@@ -5748,7 +5749,10 @@ each UPDATE from the table when it is sent.
    route subscribers. `WatchPeers` keeps its 1,024-event broadcast (a peer change is a few
    events per session event, and its snapshot is one event per peer, so a reconnect is
    cheap); its `DATA_LOSS` endings are now counted in
-   `ironbgpd_watch_lagged_total{stream="peers"}`.
+   `ironbgpd_watch_lagged_total{stream="peers"}`. (Superseded by #625: every route change
+   sent a peer event, so a busy table ended these streams. A subscriber now reads the peers
+   once for all the events waiting and is sent those that differ from what it was last sent;
+   it is never cut off, and the counter is gone.)
 
 ### The wire contract
 
@@ -8578,3 +8582,76 @@ Multiprotocol capability at all, IPv6 unicast only when it is listed.
   2026-12-23, not tested against them).
 - The same holds for IPv4 unicast toward a peer that comes back listing other families only.
 - The log line for the re-establishment gives the verdict per family, as for a clear F bit.
+
+---
+
+## ADR-111 — `AddPeer` saves the peer, adds it, then answers; a failure adds nothing
+
+**Date:** 2026-12-23
+**Status:** Accepted.
+
+Issue #182. `AddPeer` answered `OK` once its command was queued, so a refusal by the command
+processor, or a sidecar that could not be written, reached only the log.
+
+### Decision
+
+1. **The command carries a reply**, and the RPC waits for it. `OK` means the peer is in the routing
+   state and, if the response says `DURABLE`, on disk.
+2. **Save first, then add**, as a policy change does. Every definite failure therefore leaves
+   nothing behind: no session, no routing state, no listener key, no sidecar entry.
+3. **A TCP MD5 key the listener cannot take refuses the peer.** A static peer in the same position
+   is kept, with its inbound connections rejected, because no caller is there to be told.
+4. **An address the config file names is added even if it cannot be saved.** The response says
+   `EPHEMERAL` and the next start uses the file's entry either way. Refusing would keep a static
+   peer that was removed at runtime out until a restart.
+5. **Only `UNAVAILABLE`, or no answer at all, leaves the outcome open.** A caller that gives up does
+   not stop the add. `AddPeer` is idempotent, so calling again settles it.
+
+### Options considered
+
+- **Add first, and fail the call if the save fails.** The error would describe a peer that is
+  running, and the retry, finding the peer configured, would answer `OK` for one still not saved.
+- **Answer `OK` with `EPHEMERAL` when the save fails.** True, but `ironbgp-client` and the CLI do
+  not show that field, so the failure would stay as hidden as before.
+
+### Consequences
+
+- With a directory the daemon cannot write, no dynamic peer can be added.
+- The call takes as long as the peer changes queued before it and one flush of the sidecar. It never
+  waits for a peer.
+- `RemovePeer` still answers before it is applied.
+
+---
+
+## ADR-112 — A listing is whole or it fails, whatever the size of its routes
+
+**Date:** 2026-12-23
+**Status:** Accepted.
+
+Issue #115. `ListRoutes` pages were counted in routes, so 5,000 routes of 256 communities (6.6 MB)
+were one page that a gRPC client, which decodes 4 MiB by default, could not read. Without a page
+size the whole table was built in memory, however large, for a client that would refuse it.
+
+### Decision
+
+1. **A page ends by encoded size too**, before 3 MiB, for `ListRoutes` as for
+   `ListOriginatedRoutes`. A larger route comes alone, so a page is never empty while routes remain.
+2. **`ListRoutes` is in address order**, IPv4 then IPv6, and a page starts at its token instead of
+   sorting every key. The token is still the last prefix returned.
+3. **Without a page size, a table over 4 MiB is refused** with `FAILED_PRECONDITION` and a
+   message that names `page_size`. Not with `OUT_OF_RANGE`, what a default client makes of such a
+   response itself: from the daemon that means a request that was too large (ADR-061), and is
+   counted as one.
+4. **The client reads pages in every call that lists**, fails if any page fails, and fails if a page
+   token comes back. Given `OUT_OF_RANGE` by an older daemon's page, it asks for half as many routes
+   from the same token, down to one.
+
+The sizes decide how many calls a listing takes, never whether it is complete.
+
+### Consequences
+
+- A client that raised its own decode limit to read a large table without a page size must now page.
+- A client that relied on the order of `ListRoutes` pages sees address order. The order without a
+  page size has not changed.
+- A page of a filtered listing reads on until it finds the first route of the next page, so the last
+  page is known to be the last. One call can read the whole table, a chunk per hold.

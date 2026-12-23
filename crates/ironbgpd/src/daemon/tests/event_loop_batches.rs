@@ -1788,7 +1788,7 @@ async fn add_peer_while_pending_removal_is_dropped() {
     ));
 
     cmd_tx
-        .send(DaemonCommand::AddPeer(peer_cfg(peer_ip, 65099)))
+        .send(DaemonCommand::add_peer(peer_cfg(peer_ip, 65099)))
         .await
         .unwrap();
     drop(cmd_tx);
@@ -2315,7 +2315,10 @@ async fn add_peer_wires_per_peer_hold_time_into_session_config() {
         blackhole_authorized_prefixes: None,
     };
 
-    cmd_tx.send(DaemonCommand::AddPeer(peer_cfg)).await.unwrap();
+    cmd_tx
+        .send(DaemonCommand::add_peer(peer_cfg))
+        .await
+        .unwrap();
     drop(cmd_tx);
 
     // Give the command processor a moment to call spawn_fn.

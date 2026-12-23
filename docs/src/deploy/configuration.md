@@ -171,8 +171,9 @@ controller reconciles its routes:
 The sidecar (`dynamic_peers.toml`) and, by default, the route journal
 (`<config>.fib-journal`) live beside the configuration file, and are replaced
 by writing a new file and renaming it, so it is the **directory** that must be
-writable. If the sidecar cannot be replaced, `check` warns and API changes are
-not saved (`ironbgpd_sidecar_write_failures_total`). With
+writable. If the sidecar cannot be replaced, `check` warns, `AddPeer` and
+policy changes are refused, and a `RemovePeer` lasts only until the next start
+(`ironbgpd_sidecar_write_failures_total`). With
 `fib_install = true` an unusable journal stops the start; point `fib_journal`
 at a writable path (a tmpfs such as a directory under `/run` is enough), for
 example when the configuration is mounted read-only.

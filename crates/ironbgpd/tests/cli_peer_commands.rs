@@ -170,3 +170,34 @@ async fn the_old_peer_add_spelling_is_refused_and_says_what_to_use() {
     );
     assert!(daemon.peers().await.is_empty());
 }
+
+/// Issue #182: a peer the daemon cannot save is not added, and the CLI says so
+/// and fails. The sidecar's temporary file cannot be created because a
+/// directory has its name, which holds for any user, root included.
+#[tokio::test]
+async fn a_peer_the_daemon_refuses_fails_the_command_and_says_why() {
+    let site = Site::new("");
+    let mut daemon = site.start().await;
+    let url = format!("http://127.0.0.1:{}", daemon.grpc_port);
+    let in_the_way = site.sidecar().with_extension("tmp");
+    std::fs::create_dir(&in_the_way).unwrap();
+    let add = ["peer", "add", "192.0.2.50", "--remote-as", "65050"];
+
+    let out = ironbgp(Endpoint::Environment, &url, &add);
+
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("192.0.2.50 was not added") && stderr.contains("could not be saved"),
+        "the error does not say why:\n{stderr}"
+    );
+    assert!(out.stdout.is_empty(), "{out:?}");
+    assert!(daemon.peers().await.is_empty());
+
+    std::fs::remove_dir(&in_the_way).unwrap();
+    succeeded(
+        Endpoint::Environment,
+        &ironbgp(Endpoint::Environment, &url, &add),
+    );
+    assert!(daemon.peers().await.contains(&(ip("192.0.2.50"), 65050)));
+}

@@ -128,7 +128,7 @@ async fn add_peer_with_a_port_beyond_16_bits_is_refused() {
 /// by the iBGP default.
 #[tokio::test]
 async fn add_peer_passes_an_explicit_reject_to_the_daemon() {
-    let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
+    let (cmd_tx, mut cmd_rx) = crate::daemon::accepting_processor();
     let peers = peers_with(state(), cmd_tx, StopSenders::default());
 
     peers
@@ -140,7 +140,7 @@ async fn add_peer_passes_an_explicit_reject_to_the_daemon() {
         .await
         .unwrap();
 
-    let Ok(DaemonCommand::AddPeer(peer)) = cmd_rx.try_recv() else {
+    let Ok(DaemonCommand::AddPeer(peer, _)) = cmd_rx.try_recv() else {
         panic!("AddPeer did not reach the daemon");
     };
     assert!(matches!(

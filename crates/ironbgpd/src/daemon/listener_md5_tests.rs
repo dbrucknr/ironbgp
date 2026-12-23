@@ -427,7 +427,7 @@ async fn add_peer_installs_listener_key_before_routing_inbound() {
     };
 
     cmd_tx
-        .send(DaemonCommand::AddPeer(peer_config(LOOPBACK, Some("k"))))
+        .send(DaemonCommand::add_peer(peer_config(LOOPBACK, Some("k"))))
         .await
         .unwrap();
     applied(&cmd_tx).await;
@@ -446,23 +446,16 @@ async fn add_peer_installs_listener_key_before_routing_inbound() {
 /// Issue #66: a required key that the host cannot enforce on the listener
 /// must not leave the inbound path open. The handshake completes (nothing
 /// in the kernel checks it), but the connection never reaches the session.
+/// Such a session is one from the config file, which is kept (set up here as
+/// `build_started_daemon` does); `AddPeer` is refused (`addpeer_reply_tests`).
 #[tokio::test]
-async fn add_peer_with_unenforceable_required_key_refuses_inbound() {
+async fn a_peer_with_an_unenforceable_required_key_has_inbound_refused() {
     let keys: Md5Keys<FakePort> = Arc::new(ListenerKeys::new(FakePort::new(false)));
     let incoming: Incoming = Arc::default();
     let addr = start_listener(Arc::clone(&incoming), Arc::clone(&keys));
-    let (cmd_tx, mut session_rx, _state) =
-        start_processor(Arc::clone(&incoming), Arc::clone(&keys), || {}).await;
-
-    cmd_tx
-        .send(DaemonCommand::AddPeer(peer_config(LOOPBACK, Some("k"))))
-        .await
-        .unwrap();
-    applied(&cmd_tx).await;
-    assert!(
-        incoming.read().await.contains_key(&LOOPBACK),
-        "the peer is configured; only its inbound path is refused"
-    );
+    let (session_tx, mut session_rx) = mpsc::channel(4);
+    set_listener_key(&keys, LOOPBACK, TcpMd5Auth::required(key("k"))).unwrap_err();
+    incoming.write().await.insert(LOOPBACK, session_tx);
 
     let client = TcpStream::connect(addr).await.unwrap();
     assert!(
@@ -482,7 +475,7 @@ async fn remove_peer_removes_the_listener_key() {
         start_processor(Arc::clone(&incoming), Arc::clone(&keys), || {}).await;
 
     cmd_tx
-        .send(DaemonCommand::AddPeer(peer_config(LOOPBACK, Some("k"))))
+        .send(DaemonCommand::add_peer(peer_config(LOOPBACK, Some("k"))))
         .await
         .unwrap();
     applied(&cmd_tx).await;
@@ -543,7 +536,7 @@ async fn accepted_before_add_peer_body() {
     // The race: accepted before AddPeer, routed after it.
     let client = TcpStream::connect(listener.local_addr()).await.unwrap();
     let inbound = listener.accept().await.unwrap();
-    set_listener_key(&keys, LOOPBACK, TcpMd5Auth::required(key("k")));
+    set_listener_key(&keys, LOOPBACK, TcpMd5Auth::required(key("k"))).unwrap();
     incoming.write().await.insert(LOOPBACK, tx);
     super::peer::route_inbound(&listener, inbound, &incoming).await;
 
@@ -577,7 +570,7 @@ async fn without_password_body() {
         start_processor(Arc::clone(&incoming), Arc::clone(&keys), || {}).await;
 
     cmd_tx
-        .send(DaemonCommand::AddPeer(peer_config(LOOPBACK, None)))
+        .send(DaemonCommand::add_peer(peer_config(LOOPBACK, None)))
         .await
         .unwrap();
     applied(&cmd_tx).await;
@@ -639,7 +632,7 @@ async fn dynamic_peer_inbound_requires_the_key_until_removed() {
         start_processor(Arc::clone(&incoming), Arc::clone(&keys), || {}).await;
 
     cmd_tx
-        .send(DaemonCommand::AddPeer(peer_config(
+        .send(DaemonCommand::add_peer(peer_config(
             LOOPBACK,
             Some("dynamic-key"),
         )))
