@@ -18,10 +18,12 @@
 // (`reapply_import_policy`) ask the same gate, so a route is judged the same
 // way however it reaches the Loc-RIB.
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
 use std::time::Instant;
 
 use ironbgp_rib::Route;
 use ironbgp_session::message::{MpReachNlri, MpUnreachNlri, PathAttribute, UpdateMessage};
+use ironbgp_sys::fib::OwnAddresses;
 use ironbgp_types::{AfiSafi, AsPath, Asn, IpAddress, NextHop, Nlri};
 
 use super::family_gate::{Discard, DiscardLog, Kind, LogLine, SUMMARY_INTERVAL};
@@ -53,7 +55,8 @@ pub(crate) enum IngressDrop {
     /// loopback, multicast or broadcast. RFC 7606 §3(e) replaces the session
     /// reset with treat-as-withdraw for NEXT_HOP errors.
     NextHopSyntax,
-    /// NEXT_HOP is the receiving speaker's own address (RFC 4271 §6.3 (a)).
+    /// NEXT_HOP is an address of the receiving speaker's own (RFC 4271 §6.3
+    /// (a)): on this session, or any other the host has.
     /// "The route SHOULD be ignored" and no session reset is specified, so
     /// RFC 7606 §3(e) does not apply.
     NextHopOwnAddress,
@@ -119,16 +122,18 @@ impl IngressDrop {
 }
 
 /// The local identity an announcement is checked against: our AS, our
-/// Confederation Identifier, and our address toward the sending peer.
+/// Confederation Identifier, our address toward the sending peer, and the
+/// host's other addresses.
 ///
 /// Built once per UPDATE (or per re-evaluation pass) from daemon state; holds
 /// no RIB reference, so every check is a pure function of its arguments.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct IngressGate {
     local_as: Asn,
     confederation_id: Option<Asn>,
     local_v4: Option<Ipv4Addr>,
     local_v6: Option<Ipv6Addr>,
+    own_addresses: Arc<OwnAddresses>,
 }
 
 impl IngressGate {
@@ -147,7 +152,24 @@ impl IngressGate {
             confederation_id: confederation_id.map(Asn::new),
             local_v4,
             local_v6,
+            own_addresses: Arc::default(),
         }
+    }
+
+    /// The host's addresses, as the kernel had them when last read. RFC 4271
+    /// §6.3 (a) rules out "the IP address of the receiving speaker", which has
+    /// more than the one on this session.
+    pub(crate) fn with_own_addresses(mut self, own: &Arc<OwnAddresses>) -> Self {
+        self.own_addresses = Arc::clone(own);
+        self
+    }
+
+    fn is_own(&self, addr: IpAddr) -> bool {
+        #[cfg(test)]
+        if super::mutants::active(super::mutants::Mutant::OnlySessionAddressIsOwn) {
+            return false;
+        }
+        self.own_addresses.contains(addr)
     }
 
     /// Checks an AS_PATH. Shared by every NLRI of an UPDATE, so
@@ -174,7 +196,8 @@ impl IngressGate {
         match *next_hop {
             NextHop::V4(addr) => {
                 if is_valid_host_v4(addr) {
-                    (self.local_v4 == Some(addr)).then_some(IngressDrop::NextHopOwnAddress)
+                    (self.local_v4 == Some(addr) || self.is_own(addr.into()))
+                        .then_some(IngressDrop::NextHopOwnAddress)
                 } else {
                     Some(IngressDrop::NextHopSyntax)
                 }
@@ -195,7 +218,8 @@ impl IngressGate {
 
     fn check_global_v6(&self, addr: Ipv6Addr) -> Option<IngressDrop> {
         if is_valid_host_v6(addr) {
-            (self.local_v6 == Some(addr)).then_some(IngressDrop::NextHopOwnAddress)
+            (self.local_v6 == Some(addr) || self.is_own(addr.into()))
+                .then_some(IngressDrop::NextHopOwnAddress)
         } else {
             Some(IngressDrop::NextHopSyntax)
         }

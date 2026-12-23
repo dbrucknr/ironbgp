@@ -44,6 +44,23 @@ Interoperability is tested in containers against GoBGP, BIRD and FRR
 capture. It has not yet been tested against the target router software
 ([#287](https://github.com/dbrucknr/ironbgp/issues/287)).
 
+### Compared with other BGP daemons
+
+Two harnesses put ironbgpd beside BIRD, FRR and GoBGP. Both reports are on
+[one page](../gen/results/headtohead.md), with versions, method and caveats.
+
+- **Behaviour.** The same scripted events go to each daemon, and what it sends
+  on is compared with what the RFCs require, not with the other daemons.
+  On 2026-12-23 (ironbgpd `f21f055`, 53 scenarios) ironbgpd matched 48,
+  differed in 3 and could not run 2, which need export policy terms it does not
+  have. BIRD 3.4.1 and FRR 10.7.1 matched all 53, and GoBGP 4.12.0 matched 46.
+  FRR and GoBGP needed settings to follow RFC 4271's tie-breakers.
+  ironbgpd's three differences have one cause: it prefers the older of two equal
+  external routes ([#73](https://github.com/dbrucknr/ironbgp/issues/73),
+  [best path](../bgp/best-path.md)). Graceful Restart and iBGP are not covered.
+- **Speed.** Time, CPU and memory to take in full tables from 1, 4 and 8 peers:
+  [Performance](../performance/index.md#inbound-against-bird-frr-and-gobgp).
+
 ## Foundations
 
 ironbgp builds on two separately published crates, which have

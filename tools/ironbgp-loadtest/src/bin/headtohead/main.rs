@@ -5,7 +5,11 @@
 //! daemon (`ironbgpd`, BIRD, FRR, `GoBGP`, `OpenBGPD`, `ExaBGP`, `RustyBGP`)
 //! takes to send N originated routes to one BIRD receiver (`outbound.rs`).
 //!
-//! Every daemon gets the same input: `--peers` simulated eBGP peers, each
+//! `--mode reference` compares outcomes instead of speed: scripted BGP events
+//! into `ironbgpd`, BIRD, FRR and `GoBGP`, and what each sends on, against what
+//! the RFCs fix (`reference/`).
+//!
+//! In the inbound mode every daemon gets the same input: `--peers` simulated eBGP peers, each
 //! replaying a different collector peer's table from an MRT dump (the
 //! fullest ones; peer `i` sends every route whose RIB entry carries the `i`-th
 //! fullest Peer Index, RFC 6396 §4.3.4), all at once, followed
@@ -51,6 +55,7 @@ mod aspath;
 mod configs;
 mod outbound;
 mod parse;
+mod reference;
 // `capacity`'s route generator, shared rather than copied.
 #[allow(dead_code)]
 #[path = "../../../../ironbgp-stress/src/shared/workload.rs"]
@@ -99,11 +104,13 @@ use tokio::{
 #[command(
     name = "headtohead",
     about = "Full-table workload against ironbgpd, BIRD, FRR, GoBGP, OpenBGPD, RustyBGP and Holo; \
-             --mode outbound: sending N routes to a BIRD receiver"
+             --mode outbound: sending N routes to a BIRD receiver; \
+             --mode reference: scripted events, outcomes compared with the RFCs"
 )]
 struct Args {
     /// inbound: take in full tables from `--peers` peers. outbound: send
-    /// `--routes` originated routes to one BIRD receiver.
+    /// `--routes` originated routes to one BIRD receiver. reference: compare
+    /// what each daemon sends on after scripted events with what the RFCs fix.
     #[arg(long, value_enum, default_value_t = Mode::Inbound)]
     mode: Mode,
 
@@ -135,12 +142,19 @@ struct Args {
 
     /// Comma-separated daemons. Inbound (default): ironbgpd,bird,frr,gobgp,
     /// openbgpd,rustybgp,holo. Outbound (default): ironbgpd,bird,frr,gobgp,
-    /// openbgpd,exabgp,rustybgp
+    /// openbgpd,exabgp,rustybgp. Reference (default): ironbgpd,bird,frr,gobgp
     #[arg(long, value_delimiter = ',')]
     daemons: Option<Vec<String>>,
 
     #[arg(long, default_value = "target/release/ironbgpd")]
     ironbgpd_bin: PathBuf,
+    /// Reference only: the image ironbgpd's binary is mounted into. Its glibc
+    /// must be at least as new as the build host's.
+    #[arg(long, default_value = "ubuntu:24.04")]
+    ironbgpd_image: String,
+    /// Reference only: run only the scenarios whose name contains this
+    #[arg(long)]
+    scenario: Option<String>,
     #[arg(long, default_value = "h2h-bird:3.4.1")]
     bird_image: String,
     #[arg(long, default_value = "quay.io/frrouting/frr:10.7.1")]
@@ -192,6 +206,7 @@ struct Args {
 enum Mode {
     Inbound,
     Outbound,
+    Reference,
 }
 
 type Res<T> = Result<T, String>;
@@ -279,6 +294,10 @@ const MAX_PEERS: u8 = 250;
 
 async fn run(mut args: Args) -> Res<bool> {
     validate(&args)?;
+    if args.mode == Mode::Reference {
+        let kinds = kinds(args.mode, args.daemons.as_deref())?;
+        return reference::run(&args, &kinds).await;
+    }
     // Read first, before parsing the dump heats anything up.
     let idle_c = package_temp_c();
     let power = cpu_power_settings();
@@ -385,6 +404,7 @@ fn kinds(mode: Mode, names: Option<&[String]>) -> Res<Vec<Kind>> {
     let allowed: &[Kind] = match mode {
         Mode::Inbound => &Kind::INBOUND,
         Mode::Outbound => &Kind::OUTBOUND,
+        Mode::Reference => &Kind::REFERENCE,
     };
     let Some(names) = names else {
         return Ok(allowed.to_vec());
@@ -566,7 +586,7 @@ async fn one_run(
     let outcome = measure(args, kind, peers, msgs, views).await;
     // The container's output, whatever happened (it is kept until `stop`).
     if kind != Kind::Ironbgpd {
-        save_container_log(kind, &dir).await;
+        save_container_log(kind.container(), &dir).await;
     }
     outcome
 }
@@ -934,6 +954,18 @@ async fn start_process(args: &Args, kind: Kind, dir: &Path, mounts: &[Mount]) ->
     // output can be saved.
     let mut c = Command::new("docker");
     c.args(["run", "-d", "--network", "host", "--name", kind.container()]);
+    run_container(args, kind, c, &abs, mounts).await
+}
+
+/// Completes `c`, a `docker run` with its name and network given, with what
+/// `kind` needs, and runs it with `mounts` from `dir` (an absolute path).
+async fn run_container(
+    args: &Args,
+    kind: Kind,
+    mut c: Command,
+    dir: &Path,
+    mounts: &[Mount],
+) -> Res<()> {
     match kind {
         // FRR's daemons refuse to start without these. `bgp no-rib` keeps
         // BGP routes out of zebra, so nothing is installed in the host's
@@ -961,9 +993,12 @@ async fn start_process(args: &Args, kind: Kind, dir: &Path, mounts: &[Mount]) ->
     }
     for (name, mount) in mounts {
         c.arg("-v")
-            .arg(format!("{}/{name}:{mount}:ro", abs.display()));
+            .arg(format!("{}/{name}:{mount}:ro", dir.display()));
     }
     c.arg(image(args, kind));
+    if kind == Kind::Ironbgpd {
+        c.args(reference::IRONBGPD_COMMAND);
+    }
     run_ok(c).await
 }
 
@@ -974,7 +1009,8 @@ const HOLO_LOG: &str = "RUST_LOG=holo=warn,holo_routing::netlink=off";
 
 fn image(args: &Args, kind: Kind) -> &str {
     match kind {
-        Kind::Ironbgpd => "",
+        // The other modes run ironbgpd as a child process, not from an image.
+        Kind::Ironbgpd => &args.ironbgpd_image,
         Kind::Bird => &args.bird_image,
         Kind::Frr => &args.frr_image,
         Kind::Gobgp => &args.gobgp_image,
@@ -1017,10 +1053,10 @@ async fn configure(kind: Kind) -> Res<()> {
 }
 
 /// Saves the container's output as `daemon.log` in the run's directory.
-async fn save_container_log(kind: Kind, dir: &Path) {
+async fn save_container_log(container: &str, dir: &Path) {
     if let Ok(Ok(out)) = bounded(
         Command::new("docker")
-            .args(["logs", kind.container()])
+            .args(["logs", container])
             .kill_on_drop(true)
             .output(),
     )

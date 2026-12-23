@@ -176,7 +176,7 @@ there because an RFC says so, and each has a test you can run.
 | AS 0 in AS_PATH; an AS_SET | treat-as-withdraw | RFC 7607 §2; RFC 9774 §3 | `IngressGate::check_as_path` |
 | Our own AS in AS_PATH (a loop) | route kept in the inbox but **ineligible**: no Loc-RIB candidate | RFC 4271 §9.1.2 | `IngressDrop::AsLoop` |
 | NEXT_HOP not a valid host address (0.0.0.0, loopback, multicast, broadcast) | treat-as-withdraw | RFC 4271 §6.3 amended by RFC 7606 §3(e) | `IngressGate::check_next_hop` |
-| NEXT_HOP is our own address (IPv4: our address on that session; IPv6: the configured `local_ipv6`) | ineligible | RFC 4271 §6.3 | `IngressDrop::NextHopOwnAddress` |
+| NEXT_HOP is our own address (ours on that session, the configured `local_ipv6`, or any other address of the host) | ineligible | RFC 4271 §6.3 | `IngressDrop::NextHopOwnAddress` |
 | Unrecognised optional transitive attribute | kept and passed on later | RFC 4271 §5 | `PathAttribute::Unknown` arm |
 
 The checks on AS_PATH and next hop live in

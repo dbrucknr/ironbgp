@@ -32,6 +32,17 @@
 //! `ironbgpd_bgp_fib_routes_uninstalled`, each one is logged, and it is tried
 //! again on the next change of the resolving table.
 //!
+//! # This host as the next hop
+//!
+//! RFC 4271 §5.1.3: "A BGP speaker SHALL NOT install a route with itself as the
+//! next hop." A route whose `NEXT_HOP` is one of this host's addresses, or
+//! resolves through a gateway that is, is not installed, in either family
+//! ([`ironbgp_sys::KernelOracle::next_hop_v4`]). Addresses added and removed at
+//! run time are followed like any change of the resolving table. Selection
+//! treats such a next hop as resolvable, because a route originated here
+//! normally has it and is advertised with it; a *received* route with it is
+//! ruled out before selection (`daemon::own_addresses`).
+//!
 //! # Another source's route
 //!
 //! The writer never replaces or deletes a route it did not add
@@ -102,7 +113,7 @@ use ironbgp_rib::{
 };
 use ironbgp_sys::{
     FibStatus, FibWrite, Forwarding, KernelOracle as SysOracle, RouteLedger, SnapshotHealth,
-    fib::{Change, DegradedCause, ImmediateNextHop, Resolution, is_unrecorded},
+    fib::{Change, DegradedCause, ImmediateNextHop, NoNextHop, Resolution, is_unrecorded},
 };
 use ironbgp_types::{IpAddress, NextHop, Nlri};
 use tokio::{
@@ -476,12 +487,21 @@ pub(crate) trait ApplyFibChange: Send + Sync {
 
 // ── Resolving the immediate next hop ─────────────────────────────────────────
 
+/// How many next hops that lead to this host are remembered as logged.
+const LOGGED_NEXT_HOPS: usize = 1024;
+
 /// Resolves a `NEXT_HOP` for the writer (RFC 4271 §5.1.3).
 pub(crate) trait ResolveImmediate: Send + Sync + 'static {
-    /// `None` when `next_hop` does not resolve.
+    /// `None` when `next_hop` does not resolve, or not to another host.
     fn resolve_v4(&self, next_hop: Ipv4Addr) -> Option<Resolution>;
     /// IPv6 counterpart of [`resolve_v4`](Self::resolve_v4).
     fn resolve_v6(&self, next_hop: Ipv6NextHop) -> Option<Resolution>;
+    /// Whether `next_hop` leads to this host itself, which is then why it is
+    /// not resolved.
+    fn is_this_host(&self, next_hop: IpAddr) -> bool {
+        let _ = next_hop;
+        false
+    }
     /// Where routes are written, if a write there can disturb resolution.
     fn install_slot(&self) -> Option<InstallSlot>;
 }
@@ -537,6 +557,10 @@ impl ResolveImmediate for Option<KernelResolver> {
         }
     }
 
+    fn is_this_host(&self, next_hop: IpAddr) -> bool {
+        self.as_ref().is_some_and(|k| k.is_this_host(next_hop))
+    }
+
     fn install_slot(&self) -> Option<InstallSlot> {
         self.as_ref().and_then(ResolveImmediate::install_slot)
     }
@@ -544,12 +568,14 @@ impl ResolveImmediate for Option<KernelResolver> {
 
 impl ResolveImmediate for KernelResolver {
     fn resolve_v4(&self, next_hop: Ipv4Addr) -> Option<Resolution> {
-        self.oracle.resolve_v4(next_hop)
+        self.oracle.next_hop_v4(next_hop).ok()
     }
 
     fn resolve_v6(&self, next_hop: Ipv6NextHop) -> Option<Resolution> {
-        if let Some(resolution) = self.oracle.resolve_v6(next_hop.address) {
-            return Some(resolution);
+        match self.oracle.next_hop_v6(next_hop.address) {
+            Ok(resolution) => return Some(resolution),
+            Err(NoNextHop::ThisHost) => return None,
+            Err(NoNextHop::Unresolved) => {}
         }
         // Selected on the strength of the link-local address, whose interface
         // is not known here: leave the kernel to judge the global one.
@@ -557,6 +583,14 @@ impl ResolveImmediate for KernelResolver {
             .link_local
             .filter(|link_local| self.oracle.resolve_v6(*link_local).is_some())
             .map(|_| unrouted(next_hop.address.into()))
+    }
+
+    fn is_this_host(&self, next_hop: IpAddr) -> bool {
+        let resolved = match next_hop {
+            IpAddr::V4(a) => self.oracle.next_hop_v4(a),
+            IpAddr::V6(a) => self.oracle.next_hop_v6(a),
+        };
+        resolved == Err(NoNextHop::ThisHost)
     }
 
     fn install_slot(&self) -> Option<InstallSlot> {
@@ -823,7 +857,7 @@ impl ApplyFibChange for FibManager {
 enum Written {
     /// The kernel has the route, through this immediate next hop.
     Via(ImmediateNextHop),
-    /// `NEXT_HOP` did not resolve.
+    /// `NEXT_HOP` did not resolve, or is this host.
     Unresolved,
     /// The kernel refused the route.
     Refused,
@@ -847,6 +881,10 @@ struct Unicasts<A: Family> {
     blocked: usize,
     /// Null routes (RFC 7999) another route stands in the way of.
     blocked_null: HashSet<Nlri<A>>,
+    /// The next hops logged as leading to this host: one line each, however
+    /// many routes have them. At [`LOGGED_NEXT_HOPS`] it is started over, which
+    /// costs repeated lines and nothing else.
+    this_host: HashSet<A::NextHop>,
 }
 
 impl<A: Family> Default for Unicasts<A> {
@@ -856,6 +894,7 @@ impl<A: Family> Default for Unicasts<A> {
             uninstalled: 0,
             blocked: 0,
             blocked_null: HashSet::new(),
+            this_host: HashSet::new(),
         }
     }
 }
@@ -1072,6 +1111,7 @@ where
     let prefix = format_args!("{}/{}", nlri.prefix().ip(), nlri.prefix_len()).to_string();
     let resolved = A::resolve(resolver, next_hop);
     let written = if let Some(via) = usable(resolver, nlri, next_hop, resolved) {
+        book.this_host.remove(&next_hop);
         match A::install(writer, nlri, via).await {
             Ok(()) => {
                 // A replacement leaves the number of kernel routes as it was.
@@ -1123,7 +1163,19 @@ where
             }
         }
     } else {
-        if previous != Some(Written::Unresolved) {
+        if resolver.is_this_host(A::address(next_hop)) {
+            if book.this_host.len() >= LOGGED_NEXT_HOPS {
+                book.this_host.clear();
+            }
+            if book.this_host.insert(next_hop) {
+                tracing::warn!(
+                    %prefix,
+                    %next_hop,
+                    "next hop is this host itself; no route with it is installed \
+                     (RFC 4271 §5.1.3)"
+                );
+            }
+        } else if previous != Some(Written::Unresolved) {
             tracing::warn!(
                 %prefix,
                 %next_hop,
@@ -4066,6 +4118,40 @@ mod tests {
         );
         assert_eq!(events_for((ready, 1), None).await, [FibStatusEvent::Loaded]);
         assert_eq!(events_for((SnapshotHealth::Starting, 0), None).await, []);
+    }
+
+    /// RFC 4271 §5.1.3: "A BGP speaker SHALL NOT install a route with itself as
+    /// the next hop." 127.0.0.1 is every Linux host's own (its route is in
+    /// table `local`), so this reads the real tables and changes nothing.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_kernels_own_addresses_are_not_resolved_for_the_writer() {
+        use ironbgp_sys::KernelFib;
+
+        use super::ResolveImmediate;
+        let (kernel, _changes) = KernelFib::new(254);
+        let resolver = super::KernelResolver {
+            oracle: kernel.oracle(),
+            slot: SLOT,
+        };
+        let mut status = kernel.status();
+        tokio::spawn(kernel.spawn());
+        status.wait_for(|s| s.health().is_ready()).await.unwrap();
+        let own = Ipv4Addr::LOCALHOST;
+        assert!(resolver.is_this_host(own.into()));
+        assert_eq!(resolver.resolve_v4(own), None);
+        // An address this host does not have. A documentation address may be
+        // assigned to it (TESTING.md, lesson 24), so ask the kernel: it binds
+        // whatever its `local` table covers.
+        let foreign = ["192.0.2.1", "198.51.100.1", "203.0.113.1"]
+            .into_iter()
+            .map(|a| a.parse::<Ipv4Addr>().unwrap())
+            .find(|a| {
+                std::net::UdpSocket::bind((*a, 0))
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::AddrNotAvailable)
+            })
+            .expect("every candidate address can be bound on this host: add another");
+        assert!(!resolver.is_this_host(foreign.into()));
     }
 
     #[test]
