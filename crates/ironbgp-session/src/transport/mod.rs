@@ -1518,7 +1518,8 @@ impl<T: BgpTransport> Session<T> {
             }
             Some(SessionCommand::RouteRefresh(rr)) => {
                 if self.fsm.is_established() && !self.send_message(BgpMessage::RouteRefresh(rr)) {
-                    return Some(FsmInput::TcpFailed);
+                    // What the FSM is to hear of it, as in `write_failed`.
+                    return Some(self.failed_send.take().unwrap_or(FsmInput::TcpFailed));
                 }
                 None
             }

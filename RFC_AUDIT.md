@@ -1082,11 +1082,26 @@ errata found and no RFC updates RFC 8210).
 Design points the RFCs leave open: terminating rather than downgrading on an
 unrecognized version during negotiation (§7 allows either); forgetting the resume
 serial after codes 0 and 5, keeping it after 4, 8 and a broken Error Report.
-Still open: see #229.
+Then still open: #229, fixed in the update of 2026-12-23 below.
 
 **Update 2026-12-04 — #92 fixed.** RFC 8210 §§5.3, 5.5, 5.6, 12 and RFC 6810 §§5.6, 10 re-read
 from rfc-editor.org (RFC 8210 has no updating RFC). A duplicate announcement or a withdrawal of
 an unknown record was tolerated; it is now reported as code 7 or 6. See `DECISIONS.md` ADR-028.
+
+**Update 2026-12-23 — #229 fixed.** RFC 8210 §§5.1–5.11, 7, 8, 12 and RFC 6810 §§5, 10
+re-read from rfc-editor.org (no errata listed for either).
+
+| Area | What was wrong | Resolution |
+|---|---|---|
+| §12, a known PDU where it is not allowed | The session was dropped without a report. | Error Report 0. No §12 code names the case: 5 is for a type "not known by the receiver", 3 for a client's request, and 0 for what is "not specified by another error code". RTRlib sends 0 too (`rtrlib/rtr/packets.c`, read 2026-12-23). |
+| §7, the same at another version | In a later exchange of a connection, only a Cache Response, Cache Reset, Serial Notify or Error Report had its version checked. | Code 8 once the version is agreed. |
+| §5.10, §5.11 Lengths | A Router Key of 8 bytes and up, and an Error Report with bytes after its text, were accepted. | Both are wrong Lengths; the second is never answered. |
+| RFC 6810 §5 | A version 0 Router Key was ignored. | An unknown type, code 5. |
+| Delivery of the report | The connection was closed with input unread, which resets it. | The client drains the connection, for at most 1 s. |
+
+Design point the RFCs leave open: the resume serial is forgotten after an unexpected PDU,
+as after the other code 0 refusals. It used to be kept, so a cache that answered one
+Serial Query wrongly was asked the same again until the data expired.
 
 ---
 

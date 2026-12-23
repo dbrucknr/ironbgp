@@ -28,13 +28,16 @@ enum Fails {
     Later,
     /// When a message of the FSM's own is written: a KEEPALIVE.
     Keepalive,
+    /// When a ROUTE-REFRESH the daemon asked for is written.
+    RouteRefresh,
 }
 
-const EVERY_FAILURE: [Fails; 4] = [
+const EVERY_FAILURE: [Fails; 5] = [
     Fails::Queuing,
     Fails::Writing,
     Fails::Later,
     Fails::Keepalive,
+    Fails::RouteRefresh,
 ];
 
 struct Failing(MockReader, Arc<Mutex<Option<Fails>>>);
@@ -108,8 +111,16 @@ async fn ends_with(
     }
     *switch.lock().unwrap() = Some(fails);
     let updates = info.updates.unwrap().0;
-    if fails != Fails::Keepalive {
-        updates.send(announcement()).await.unwrap();
+    match fails {
+        Fails::Queuing | Fails::Writing | Fails::Later => {
+            updates.send(announcement()).await.unwrap();
+        }
+        Fails::RouteRefresh => {
+            let family = ironbgp_types::AfiSafi::IPV4_UNICAST;
+            let refresh = crate::message::RouteRefreshMessage::new(family);
+            handle.send_route_refresh(refresh).await;
+        }
+        Fails::Keepalive => {}
     }
     // Past the KeepaliveTimer (30 s), short of the HoldTimer (90 s).
     tokio::time::sleep(Duration::from_secs(40)).await;
@@ -218,8 +229,18 @@ async fn a_notification_followed_by_a_tcp_reset_is_not_lost() {
     for _ in 0..UPDATES {
         peer.send(BgpMessage::Update(announcement())).await.unwrap();
     }
-    // The channel is full once the session has stopped reading.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // With its event channel full, the session reads one more UPDATE at most
+    // before it stops: the NOTIFICATION, behind the rest, stays unread until
+    // the write fails.
+    let events = &handle.event_rx;
+    assert!(events.max_capacity() + 1 < UPDATES);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while events.len() < events.max_capacity() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the session kept reading");
     peer.send(BgpMessage::Notification(reset())).await.unwrap();
     socket.set_linger(Some(Duration::ZERO)).unwrap();
     drop(socket);
