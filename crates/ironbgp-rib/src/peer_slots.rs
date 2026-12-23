@@ -17,7 +17,8 @@
 //! each time it is taken back, which tests use to tell one tenant of a slot
 //! from the next. [`PeerSlots::consistent_with`] checks the counts, mapping
 //! and free list against a recount of the table: `LocRib::consistency`, run
-//! by the daemon each heartbeat in a build with the `invariants` feature.
+//! by the daemon one heartbeat in 64 in a build with the `invariants`
+//! feature ([`invariants::tick_due`](crate::invariants::tick_due)).
 //!
 //! The number of slots is the most peers that have held candidates at once:
 //! bounded by the configured peers (plus the local-origin peer), not by the

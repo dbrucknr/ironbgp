@@ -28,6 +28,18 @@ use crate::RareAttrs;
 /// an unused set at the end of the batch that released it.
 const ALWAYS_SWEEP_BELOW: usize = 1024;
 
+/// The table is split by hash into this many shards, so that a settle can
+/// sweep a bounded part of it per tick.
+const SHARDS: usize = 64;
+
+/// Shards one [`RareAttrsInterner::settle`] sweeps: an eighth of the table
+/// per tick, so a settle holds the write lock for an eighth of a full sweep.
+const SHARDS_PER_SETTLE: usize = 8;
+
+/// Settles in one pass over the table: the ticks a settle takes, after the
+/// first quiet one, to have swept every shard.
+pub const SETTLE_TICKS: u64 = (SHARDS / SHARDS_PER_SETTLE) as u64;
+
 /// The most quiet ticks between the settles of an interner that still
 /// holds entries ([`RareAttrsInterner::settle_due`]): at the daemon's
 /// heartbeat, about a minute.
@@ -62,7 +74,10 @@ pub const SETTLE_RETRY_MAX: u64 = 64;
 /// ([`settle_due`](Self::settle_due)), and again, less and less often (at
 /// most every [`SETTLE_RETRY_MAX`] ticks), while it still holds entries. So
 /// once routes stop changing and those tables let go, however much later,
-/// the interner holds only sets in use within that many ticks.
+/// the interner holds only sets in use within that many ticks, plus the
+/// [`SETTLE_TICKS`] a pass takes. A settle sweeps one eighth of the table
+/// (its shards, split by hash), so no tick holds the caller's lock for a
+/// whole sweep.
 ///
 /// # Scope
 ///
@@ -72,7 +87,21 @@ pub const SETTLE_RETRY_MAX: u64 = 64;
 /// values with equal hashes are still told apart by `Eq`.
 #[derive(Debug)]
 pub struct RareAttrsInterner<S = ahash::RandomState> {
-    entries: HashSet<Arc<RareAttrs>, S>,
+    /// The values, in [`SHARDS`] tables by `shard_hasher`.
+    entries: Vec<HashSet<Arc<RareAttrs>, S>>,
+    shard_hasher: S,
+    /// Entries in all shards.
+    len: usize,
+    /// The next shard a settle sweeps.
+    cursor: usize,
+    /// Shards the current settle pass has still to sweep; 0 between passes.
+    pass_left: usize,
+    /// Whether the current pass started from a retry, not from work.
+    pass_is_retry: bool,
+    /// Entries the current pass has freed.
+    pass_freed: usize,
+    /// Entries visited by sweeps and settles ever, for tests of their cost.
+    visited: u64,
     /// Interned or released routes since the last sweep.
     ops_since_sweep: usize,
     /// Entries the last sweep kept.
@@ -110,7 +139,16 @@ impl<S: BuildHasher + Default> RareAttrsInterner<S> {
     #[must_use]
     pub fn with_hasher() -> Self {
         Self {
-            entries: HashSet::with_hasher(S::default()),
+            entries: (0..SHARDS)
+                .map(|_| HashSet::with_hasher(S::default()))
+                .collect(),
+            shard_hasher: S::default(),
+            len: 0,
+            cursor: 0,
+            pass_left: 0,
+            pass_is_retry: false,
+            pass_freed: 0,
+            visited: 0,
             ops_since_sweep: 0,
             kept_by_last_sweep: 0,
             ops_total: 0,
@@ -131,10 +169,12 @@ impl<S: BuildHasher + Default> RareAttrsInterner<S> {
         self.ops_since_sweep = self.ops_since_sweep.saturating_add(1);
         self.ops_total = self.ops_total.wrapping_add(1);
         let rare = rare?;
-        if let Some(shared) = self.entries.get(&*rare) {
+        let shard = &mut self.entries[shard_of(&self.shard_hasher, &rare)];
+        if let Some(shared) = shard.get(&*rare) {
             return Some(Arc::clone(shared));
         }
-        self.entries.insert(Arc::clone(&rare));
+        shard.insert(Arc::clone(&rare));
+        self.len += 1;
         Some(rare)
     }
 
@@ -161,18 +201,20 @@ impl<S: BuildHasher + Default> RareAttrsInterner<S> {
     /// (an Adj-RIB-Out whose peer is not reading), and its letting go is not
     /// work the interner sees, so while it holds entries a settled interner
     /// settles again on quiet ticks: after 1, then after twice as many each
-    /// time a retry frees nothing, up to [`SETTLE_RETRY_MAX`]. Takes `&self`,
-    /// so it can be asked under a read lock.
+    /// time a retry frees nothing, up to [`SETTLE_RETRY_MAX`]. Each settle
+    /// sweeps an eighth of the table, so a pass, once due, is due on each
+    /// quiet tick until it has swept every shard ([`SETTLE_TICKS`]). Takes
+    /// `&self`, so it can be asked under a read lock.
     pub fn settle_due(&self) -> bool {
         let now = self.ops_total;
         let before = self.seen_by_tick.swap(now, Ordering::Relaxed);
         if before != now {
             return false;
         }
-        if now != self.settled_at {
+        if now != self.settled_at || self.pass_left > 0 {
             return true;
         }
-        if self.entries.is_empty() {
+        if self.len == 0 {
             return false;
         }
         let left = self.retry_in.load(Ordering::Relaxed);
@@ -183,26 +225,40 @@ impl<S: BuildHasher + Default> RareAttrsInterner<S> {
         false
     }
 
-    /// Sweeps, and records that the interner settled at this point.
+    /// Sweeps the next eighth of the table, starting a pass over all of it
+    /// if work has been done since the last began, or if none is under way
+    /// (a retry). At the end of a pass, sets when the next retry is due.
     pub fn settle(&mut self) {
-        let held = self.entries.len();
-        self.sweep();
-        let retry = self.settled_at == self.ops_total;
-        self.retry_every = if retry && self.entries.len() == held {
-            (self.retry_every * 2).min(SETTLE_RETRY_MAX)
-        } else {
-            1
-        };
-        self.retry_in.store(self.retry_every, Ordering::Relaxed);
-        self.settled_at = self.ops_total;
+        if self.settled_at != self.ops_total {
+            self.settled_at = self.ops_total;
+            self.pass_left = SHARDS;
+            self.pass_is_retry = false;
+            self.pass_freed = 0;
+        } else if self.pass_left == 0 {
+            self.pass_left = SHARDS;
+            self.pass_is_retry = true;
+            self.pass_freed = 0;
+        }
+        for _ in 0..SHARDS_PER_SETTLE.min(self.pass_left) {
+            self.pass_freed += self.sweep_shard(self.cursor);
+            self.cursor = (self.cursor + 1) % SHARDS;
+            self.pass_left -= 1;
+        }
+        if self.pass_left == 0 {
+            self.retry_every = if self.pass_is_retry && self.pass_freed == 0 {
+                (self.retry_every * 2).min(SETTLE_RETRY_MAX)
+            } else {
+                1
+            };
+            self.retry_in.store(self.retry_every, Ordering::Relaxed);
+        }
     }
 
     /// Sweeps if the policy in the type's documentation calls for it. Returns
     /// whether it swept.
     pub fn maybe_sweep(&mut self) -> bool {
         let due = self.ops_since_sweep > 0
-            && (self.entries.len() < ALWAYS_SWEEP_BELOW
-                || self.ops_since_sweep >= self.kept_by_last_sweep);
+            && (self.len < ALWAYS_SWEEP_BELOW || self.ops_since_sweep >= self.kept_by_last_sweep);
         if due {
             self.sweep();
         }
@@ -212,13 +268,31 @@ impl<S: BuildHasher + Default> RareAttrsInterner<S> {
     /// Frees every entry that only the interner references, and the table
     /// space a large release leaves unused.
     pub fn sweep(&mut self) {
-        self.entries.retain(|shared| Arc::strong_count(shared) > 1);
-        let kept = self.entries.len();
-        if self.entries.capacity() > 4 * kept.max(ALWAYS_SWEEP_BELOW) {
-            self.entries.shrink_to(2 * kept);
+        for shard in 0..SHARDS {
+            self.sweep_shard(shard);
         }
         self.ops_since_sweep = 0;
-        self.kept_by_last_sweep = kept;
+        self.kept_by_last_sweep = self.len;
+    }
+
+    /// Frees the unused entries of one shard, and returns how many.
+    fn sweep_shard(&mut self, shard: usize) -> usize {
+        let table = &mut self.entries[shard];
+        let before = table.len();
+        self.visited += before as u64;
+        table.retain(|shared| Arc::strong_count(shared) > 1);
+        let kept = table.len();
+        if table.capacity() > 4 * kept.max(ALWAYS_SWEEP_BELOW / SHARDS) {
+            table.shrink_to(2 * kept);
+        }
+        self.len -= before - kept;
+        before - kept
+    }
+
+    /// Entries visited by sweeps and settles so far: their cost, for tests.
+    #[cfg(test)]
+    fn visited(&self) -> u64 {
+        self.visited
     }
 
     /// Whether `rare` is the allocation this interner holds for its value:
@@ -227,7 +301,7 @@ impl<S: BuildHasher + Default> RareAttrsInterner<S> {
     /// ([`invariants`](crate::invariants)).
     #[must_use]
     pub fn holds(&self, rare: &Arc<RareAttrs>) -> bool {
-        self.entries
+        self.entries[shard_of(&self.shard_hasher, rare)]
             .get(&**rare)
             .is_some_and(|held| Arc::ptr_eq(held, rare))
     }
@@ -236,14 +310,20 @@ impl<S: BuildHasher + Default> RareAttrsInterner<S> {
     /// will free.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.len
     }
 
     /// Whether no value is held.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.len == 0
     }
+}
+
+/// The shard `rare`'s value belongs in.
+fn shard_of<S: BuildHasher>(hasher: &S, rare: &RareAttrs) -> usize {
+    // The high bits: the shard's own table uses the low ones of its hash.
+    (hasher.hash_one(rare) >> 58) as usize % SHARDS
 }
 
 #[cfg(test)]
@@ -492,9 +572,25 @@ mod tests {
         assert!(interner.is_empty());
     }
 
+    /// Quiet ticks, settling when due, until a settle is no longer due or
+    /// `limit` ticks have passed. Returns the ticks on which it settled.
+    fn ticks(interner: &mut RareAttrsInterner, limit: u64) -> Vec<u64> {
+        let mut settled = Vec::new();
+        for tick in 1..=limit {
+            if interner.settle_due() {
+                interner.settle();
+                settled.push(tick);
+            } else if !settled.is_empty() && interner.pass_left == 0 {
+                break;
+            }
+        }
+        settled
+    }
+
     /// A set still held elsewhere when the batch's sweep runs is freed by
-    /// the settle a tick after work stops, not before: one tick with no work
-    /// is needed, and one settle per quiet spell.
+    /// the settle pass that starts a tick after work stops, not before: one
+    /// tick with no work is needed, then [`SETTLE_TICKS`] settles each sweep
+    /// an eighth of the table.
     #[test]
     fn a_settle_frees_sets_let_go_after_the_last_sweep() {
         let mut interner = RareAttrsInterner::new();
@@ -504,36 +600,103 @@ mod tests {
         assert_eq!(interner.len(), 1, "still held at the sweep");
         drop(held);
         assert!(!interner.settle_due(), "work since the previous tick");
-        assert!(interner.settle_due(), "a tick with no work");
-        interner.settle();
+        let settled = ticks(&mut interner, 100);
+        assert_eq!(settled, (1..=SETTLE_TICKS).collect::<Vec<_>>(), "one pass");
         assert!(interner.is_empty());
         assert!(
             !interner.settle_due(),
             "settled and empty: nothing to retry"
         );
-        assert!(!interner.settle_due());
         // Work again: due once more only after a quiet tick.
         drop(interner.intern(with_community(2)));
         assert!(!interner.settle_due());
         interner.released(1);
         assert!(!interner.settle_due(), "still working");
-        assert!(interner.settle_due());
-        interner.settle();
+        assert_eq!(ticks(&mut interner, 100).len() as u64, SETTLE_TICKS);
         assert!(interner.is_empty());
     }
 
-    /// A set let go only after the settle, with no work in between (an
-    /// Adj-RIB-Out whose peer was slow), is freed by a retry: after 1 quiet
-    /// tick, then 2, 4 and so on while retries free nothing, never more than
-    /// [`SETTLE_RETRY_MAX`] apart, and back to 1 once one frees something.
+    /// Work during a pass restarts it: every shard is swept after the last
+    /// work, not only those the pass had left.
+    #[test]
+    fn work_during_a_pass_restarts_it() {
+        let mut interner = RareAttrsInterner::new();
+        let held: Vec<_> = (0..512)
+            .map(|c| interner.intern(with_community(c)))
+            .collect();
+        interner.sweep();
+        assert!(!interner.settle_due(), "work since the previous tick");
+        assert!(interner.settle_due());
+        // One eighth of a pass, then work.
+        interner.settle();
+        assert!(interner.pass_left > 0);
+        drop(held);
+        interner.released(512);
+        assert!(!interner.settle_due(), "work since the previous tick");
+        let settled = ticks(&mut interner, 100);
+        assert_eq!(settled.len() as u64, SETTLE_TICKS);
+        assert!(interner.is_empty(), "{} left", interner.len());
+    }
+
+    /// No settle sweeps more than an eighth of the table, and a quiet tick
+    /// that is not due sweeps nothing: what a heartbeat holds the lock for is
+    /// bounded, however large the table.
+    #[test]
+    fn a_settle_sweeps_an_eighth_of_the_table_and_an_idle_tick_none() {
+        let mut interner = RareAttrsInterner::new();
+        let held: Vec<_> = (0..20_000)
+            .map(|c| interner.intern(with_community(c)))
+            .collect();
+        interner.sweep();
+        let mut most = 0;
+        for _ in 0..300 {
+            let before = interner.visited();
+            if interner.settle_due() {
+                interner.settle();
+            }
+            most = most.max(interner.visited() - before);
+        }
+        // Shards are filled by hash, so an eighth is an eighth on average.
+        assert!(
+            most > 0 && most < 20_000 / 6,
+            "a settle visited {most} of 20,000"
+        );
+        // Retries are at most every SETTLE_RETRY_MAX ticks by now: a stretch
+        // shorter than that, not due, visits nothing.
+        let quiet_from = interner.visited();
+        let mut due = 0;
+        for _ in 0..SETTLE_RETRY_MAX - 1 {
+            if interner.settle_due() {
+                due += 1;
+                interner.settle();
+            }
+        }
+        assert!(due <= SETTLE_TICKS, "{due}");
+        if due == 0 {
+            assert_eq!(interner.visited(), quiet_from);
+        }
+        drop(held);
+    }
+
+    /// A set let go only after a settle pass, with no work in between (an
+    /// Adj-RIB-Out whose peer was slow), is freed by a retry pass: passes
+    /// start 1 quiet tick apart, then 2, 4 and so on while retries free
+    /// nothing, never more than [`SETTLE_RETRY_MAX`] apart, and back to 1
+    /// once one frees something.
     #[test]
     fn a_set_let_go_after_the_settle_is_freed_by_a_retry() {
         let mut interner = RareAttrsInterner::new();
         let kept = interner.intern(with_community(1));
         let late = interner.intern(with_community(2));
         assert!(!interner.settle_due());
+        let pass = |i: &mut RareAttrsInterner| {
+            while i.pass_left > 0 && i.settle_due() {
+                i.settle();
+            }
+        };
         assert!(interner.settle_due());
         interner.settle();
+        pass(&mut interner);
         assert_eq!(interner.len(), 2, "both still held");
         // Retries that free nothing back off.
         let mut gaps = Vec::new();
@@ -545,9 +708,10 @@ mod tests {
             }
             gaps.push(ticks);
             interner.settle();
+            pass(&mut interner);
         }
         assert_eq!(gaps, [1, 2, 4, 8, 16, 32, 64, 64]);
-        // The late holder lets go; the next retry frees its set.
+        // The late holder lets go; the next retry pass frees its set.
         drop(late);
         let mut ticks = 1;
         while !interner.settle_due() {
@@ -555,6 +719,7 @@ mod tests {
         }
         assert!(ticks <= SETTLE_RETRY_MAX);
         interner.settle();
+        pass(&mut interner);
         assert_eq!(interner.len(), 1);
         assert!(interner.settle_due(), "back to 1 tick");
         drop(kept);
@@ -607,16 +772,18 @@ mod tests {
     fn a_sweep_after_a_large_release_gives_back_the_table_space() {
         let mut interner = RareAttrsInterner::new();
         let held = holding(&mut interner, 20_000);
-        let before = interner.entries.capacity();
+        let capacity =
+            |i: &RareAttrsInterner| i.entries.iter().map(HashSet::capacity).sum::<usize>();
+        let before = capacity(&interner);
         assert!(before >= 20_000);
         drop(held);
         interner.released(20_000);
         assert!(interner.maybe_sweep());
         assert!(interner.is_empty());
         assert!(
-            interner.entries.capacity() < before / 4,
+            capacity(&interner) < before / 4,
             "{} of {before} slots kept for no entries",
-            interner.entries.capacity()
+            capacity(&interner)
         );
     }
 
@@ -657,5 +824,55 @@ mod tests {
         interner.released(n);
         interner.maybe_sweep();
         assert!(interner.is_empty(), "{} entries left", interner.len());
+    }
+}
+
+/// What a heartbeat's settle holds the write lock for, at the size the
+/// memory study found (224,350 distinct sets at 8 full-table peers), every
+/// set still in use: the worst case, since nothing is freed. Run with
+/// `cargo test --release -p ironbgp-rib --lib -- --ignored --nocapture
+/// settle_cost`.
+#[cfg(test)]
+mod cost {
+    use std::{sync::Arc, time::Instant};
+
+    use ironbgp_types::Community;
+
+    use super::RareAttrsInterner;
+    use crate::RareAttrs;
+
+    #[test]
+    #[ignore = "timing, for the record: run in release"]
+    fn settle_cost() {
+        let mut interner = RareAttrsInterner::new();
+        let held: Vec<_> = (0..224_350u32)
+            .map(|c| {
+                interner.intern(Some(Arc::new(RareAttrs {
+                    communities: vec![Community::from(c)],
+                    ..RareAttrs::default()
+                })))
+            })
+            .collect();
+        interner.sweep();
+        let mut worst = std::time::Duration::ZERO;
+        let mut total = std::time::Duration::ZERO;
+        let mut ticks = 0;
+        // Work, then quiet ticks until the settle is no longer due.
+        interner.released(1);
+        for _ in 0..200 {
+            if interner.settle_due() {
+                let t = Instant::now();
+                interner.settle();
+                let d = t.elapsed();
+                worst = worst.max(d);
+                total += d;
+                ticks += 1;
+            }
+        }
+        println!(
+            "settle at {} sets: {ticks} settles, longest {worst:?}, total {total:?}",
+            interner.len()
+        );
+        drop(held);
     }
 }

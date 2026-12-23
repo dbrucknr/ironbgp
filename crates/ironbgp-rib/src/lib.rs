@@ -33,7 +33,7 @@ mod size_model_tests;
 
 pub use adj_rib_in::AdjRibIn;
 pub use adj_rib_out::{AdjRibOut, InsertOutcome, Owed, Owes};
-pub use intern::{RareAttrsInterner, SETTLE_RETRY_MAX};
+pub use intern::{RareAttrsInterner, SETTLE_RETRY_MAX, SETTLE_TICKS};
 pub use loc_rib::{BestPathChange, LocRib, RibView};
 pub use peer::PeerId;
 pub use route::{EffectiveRouterId, RareAttrs, Route, RouteBuilder, Staleness};
