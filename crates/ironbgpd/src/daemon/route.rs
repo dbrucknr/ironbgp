@@ -360,6 +360,9 @@ impl DaemonState {
             &mut self.blackholes,
             wire,
         );
+        for ignored in &result.ignored_nlri {
+            ignored.report(&mut self.ignored_nlri_log, peer_ip, Instant::now());
+        }
         if let Some(book) = live_book_v4 {
             self.blackholes.v4 = book;
             result.v4 = RibEffects::default();
@@ -947,6 +950,9 @@ pub(super) struct UpdateResult {
     pub(super) v4: RibEffects<Ipv4Addr>,
     pub(super) v6: RibEffects<Ipv6Addr>,
     pub(super) notification: Option<NotificationMessage>,
+    /// Prefixes ignored as semantically incorrect (RFC 4271 §6.3), at most
+    /// one entry per family, for the caller to log and count.
+    pub(super) ignored_nlri: Vec<IgnoredNlri>,
 }
 
 /// Applies one UPDATE from `peer` to its Adj-RIBs-In and the Loc-RIBs, for
@@ -1492,6 +1498,7 @@ pub(super) fn process_update(
     // reports the sum of the ingress and policy rejections.
     let mut rejected = 0usize;
     let mut import_v4 = ImportTally::default();
+    let mut ignored_v4: Option<IgnoredNlri> = None;
 
     // Wrap once; every route in this UPDATE shares the same Arc<AsPath>.
     let shared_as_path = Arc::new(as_path);
@@ -1536,7 +1543,13 @@ pub(super) fn process_update(
             tracing::warn!(peer = %peer, prefix = %nlri, next_hop = ?nh,
                 "dropping route: {}", drop.describe());
         }
-        let drop = IngressDrop::most_severe(as_path_drop, nh_drop);
+        // RFC 4271 §6.3: a multicast or reserved prefix is ignored.
+        let nlri_drop = IngressGate::check_nlri(&nlri);
+        if nlri_drop.is_some() {
+            IgnoredNlri::add(&mut ignored_v4, AfiSafi::IPV4_UNICAST, &nlri);
+        }
+        let drop =
+            IngressDrop::most_severe(as_path_drop, IngressDrop::most_severe(nh_drop, nlri_drop));
         if let Some(drop) = drop {
             rejected += 1;
             if drop.disposition() == Disposition::TreatAsWithdraw {
@@ -1575,10 +1588,11 @@ pub(super) fn process_update(
 
         let raw = builder.build();
 
-        // An ineligible announcement (AS loop, own NEXT_HOP) replaces the
-        // peer's older route in the Adj-RIB-In and is not a Phase 2 input
-        // (RFC 4271 §9, §9.1.2). It is never honored as a blackhole either,
-        // and retires the null route the peer's older request held.
+        // An ineligible announcement (AS loop, own NEXT_HOP, a multicast or
+        // reserved prefix) replaces the peer's older route in the Adj-RIB-In
+        // and is not a Phase 2 input (RFC 4271 §9, §9.1.2). It is never
+        // honored as a blackhole either, and retires the null route the
+        // peer's older request held.
         if drop.is_some() {
             fx.push(import_ineligible(
                 peer,
@@ -1625,6 +1639,7 @@ pub(super) fn process_update(
     // Same split as `rejected` / `import_v4` above.
     let mut rejected_v6 = 0usize;
     let mut import_v6 = ImportTally::default();
+    let mut ignored_v6: Option<IgnoredNlri> = None;
     for (nlri, nh) in mp_v6_announced {
         // RFC 4271 §5.1.3 / §6.3, RFC 4291 §2.5 / §2.7, RFC 2545 §3: validate
         // the IPv6 next hop; the AS_PATH verdict was decided once above.
@@ -1635,7 +1650,13 @@ pub(super) fn process_update(
             tracing::warn!(peer = %peer, prefix = %nlri, next_hop = ?nh,
                 "dropping IPv6 route: {}", drop.describe());
         }
-        let drop = IngressDrop::most_severe(as_path_drop, nh_drop);
+        // RFC 4271 §6.3: a multicast or reserved prefix is ignored.
+        let nlri_drop = IngressGate::check_nlri(&nlri);
+        if nlri_drop.is_some() {
+            IgnoredNlri::add(&mut ignored_v6, AfiSafi::IPV6_UNICAST, &nlri);
+        }
+        let drop =
+            IngressDrop::most_severe(as_path_drop, IngressDrop::most_severe(nh_drop, nlri_drop));
         if let Some(drop) = drop {
             rejected_v6 += 1;
             if drop.disposition() == Disposition::TreatAsWithdraw {
@@ -1736,6 +1757,7 @@ pub(super) fn process_update(
         v4: fx,
         v6: fx_v6,
         notification,
+        ignored_nlri: ignored_v4.into_iter().chain(ignored_v6).collect(),
     }
 }
 

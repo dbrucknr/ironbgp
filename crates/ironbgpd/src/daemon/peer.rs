@@ -165,6 +165,7 @@ impl DaemonState {
         self.ipv4_capable_peers.remove(&peer_ip);
         self.ipv6_capable_peers.remove(&peer_ip);
         self.unnegotiated_log.forget(peer_ip);
+        self.ignored_nlri_log.forget(peer_ip);
         #[cfg(test)]
         let keep = super::mutants::active(super::mutants::Mutant::RibGaugesKeptOnRemoval);
         #[cfg(not(test))]
@@ -533,6 +534,7 @@ impl DaemonState {
         // Both sets also decide which received routes are applied (ADR-057);
         // a new session logs its own first discard.
         self.unnegotiated_log.forget(peer_ip);
+        self.ignored_nlri_log.forget(peer_ip);
 
         // RFC 4724 §4.1: each family's initial dump is independently gated
         // by the Restarting-Speaker selection-deferral state. A deferred
@@ -782,6 +784,7 @@ impl DaemonState {
         self.ipv4_capable_peers.remove(&peer_ip);
         self.ipv6_capable_peers.remove(&peer_ip);
         self.unnegotiated_log.forget(peer_ip);
+        self.ignored_nlri_log.forget(peer_ip);
         self.four_byte_peers.remove(&peer_ip);
         self.route_refresh_peers.remove(&peer_ip);
         self.rib_mut().gr_capable_peers.remove(&peer_ip);

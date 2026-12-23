@@ -110,6 +110,16 @@ pub(crate) enum Mutant {
     /// A first start (no restart marker) sets the first-open R bit.
     RestartWithoutMarker,
 
+    // daemon/ingress.rs
+    /// A multicast or reserved prefix is ignored on arrival but not when its
+    /// route is read back from the Adj-RIB-In.
+    IgnoredNlriNotRechecked,
+    /// An ignored multicast or reserved prefix is not counted in the metric.
+    IgnoredNlriUncounted,
+    /// A multicast or reserved prefix is imported like any other, as before
+    /// #529.
+    SemanticNlriAccepted,
+
     // daemon/mrai.rs
     /// A withdrawal inside the interval is held back like an announcement
     /// (RFC 4271's literal §9.2.1.1), not sent at once.
