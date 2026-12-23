@@ -89,6 +89,28 @@ async fn sigterm_closes_an_idle_session_with_administrative_shutdown() {
     assert!(!log.contains("close drain expired"), "{log}");
 }
 
+/// Issue #415: a heap-profiling build stops like any other, which the rest of
+/// this file shows when it is run with the feature, and still leaves its
+/// profile. CI does not build the feature:
+/// `cargo nextest run -p ironbgpd --features dhat-heap --test shutdown`.
+#[cfg(feature = "dhat-heap")]
+#[tokio::test]
+async fn a_heap_profiling_build_writes_its_profile_after_the_shutdown() {
+    let peer = FakePeer::bind().await;
+    let site = site(&peer, &format!("shutdown_message = \"{REASON}\""));
+    let mut daemon = site.start().await;
+    let mut session = peer.accept().await;
+
+    daemon.signal("TERM");
+
+    assert_administrative_shutdown(&session.notification().await, REASON);
+    assert!(session.closed_by_daemon().await);
+    let status = daemon.exit_status(within_the_deadline()).await;
+    assert_eq!(status.code(), Some(0), "{}", daemon.log_text());
+    let profile = std::fs::read_to_string(site.dir.path().join("dhat-heap.json")).unwrap();
+    assert!(profile.contains("\"dhatFileVersion\""), "{profile:.200}");
+}
+
 #[tokio::test]
 async fn sigint_is_the_same_stop() {
     let peer = FakePeer::bind().await;
