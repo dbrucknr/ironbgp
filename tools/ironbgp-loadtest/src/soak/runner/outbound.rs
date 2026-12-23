@@ -46,10 +46,8 @@ pub(super) const OUT_OF_RESOURCES: (u8, u8) = (6, 8);
 /// The text RFC 9687 §5 requires the error logged with names.
 pub(super) const SEND_HOLD_LOGGED: &str = "Send Hold Timer Expired";
 
-/// How long after the stall began its session may still end. The daemon
-/// cannot have sent anything after its queue backed up, so the timer runs out
-/// at most one `SendHoldTime` after that; this allows for the once-a-second
-/// polling and a loaded host.
+/// Allows for the once-a-second polling and a loaded host, after
+/// [`send_hold_bound`].
 pub(super) const SEND_HOLD_MARGIN: Duration = Duration::from_secs(30);
 
 /// How long after the session ends, by a NOTIFICATION or otherwise, the
@@ -76,13 +74,24 @@ pub(super) async fn observe<T>(
     (value, at, at.saturating_duration_since(stopped))
 }
 
+/// How long after a peer took its last message the daemon may close it. It
+/// looks for acknowledgements every eighth of the `SendHoldTime`, and so may
+/// restart the timer that much late: "between `SendHoldTime` and
+/// `SendHoldTime × 9/8` after the last one it took" (ADR-067). RFC 9687 has
+/// the connection closed when the timer expires, and leaves its precision
+/// open.
+fn send_hold_bound() -> Duration {
+    send_hold_time() * 9 / 8
+}
+
 /// How long after a peer stopped reading the harness watches its session, as
-/// a function of when its queue was first seen backed up: one `SendHoldTime`
-/// and the margin after that. A queue never seen backed up gets the bound it
-/// would have had if it backed up at once, so the watch always ends.
+/// a function of when its queue was first seen backed up: the
+/// [`send_hold_bound`] and the margin after that. A queue never seen backed up
+/// gets the bound it would have had if it backed up at once, so the watch
+/// always ends.
 #[must_use]
 pub(super) fn watch_until(backed_up: Option<Duration>) -> Duration {
-    backed_up.unwrap_or(Duration::ZERO) + send_hold_time() + SEND_HOLD_MARGIN
+    backed_up.unwrap_or(Duration::ZERO) + send_hold_bound() + SEND_HOLD_MARGIN
 }
 
 /// RFC 9687 §6: "the greater of: 8 minutes or 2 times the negotiated
@@ -390,10 +399,12 @@ pub(super) fn long_stall_verdict(s: &LongStall) -> Result<String, String> {
             s.watched, backed_up
         ));
     };
-    if ended > backed_up + hold + SEND_HOLD_MARGIN {
+    if ended > backed_up + send_hold_bound() + SEND_HOLD_MARGIN {
         return Err(format!(
-            "ended {ended:?} after it stopped reading, more than {SEND_HOLD_MARGIN:?} past one \
-             SendHoldTime ({hold:?}) after its queue backed up at {backed_up:?}"
+            "ended {ended:?} after it stopped reading, more than {SEND_HOLD_MARGIN:?} past the \
+             {:?} the daemon may take from when its queue backed up, at {backed_up:?} \
+             (SendHoldTime {hold:?}, ADR-067)",
+            send_hold_bound()
         ));
     }
     if let Some(n) = s.notification
@@ -447,10 +458,10 @@ mod tests {
     /// The watch is bounded whether or not the queue is ever seen backed up.
     #[test]
     fn the_watch_ends_even_if_the_queue_never_backs_up() {
-        assert_eq!(watch_until(None), Duration::from_secs(480 + 30));
+        assert_eq!(watch_until(None), Duration::from_secs(540 + 30));
         assert_eq!(
             watch_until(Some(Duration::from_secs(91))),
-            Duration::from_secs(91 + 480 + 30)
+            Duration::from_secs(91 + 540 + 30)
         );
     }
 
@@ -651,6 +662,27 @@ mod tests {
             long_stall_verdict(&s)
         );
         assert_eq!(ended, Duration::from_secs(492));
+    }
+
+    /// ADR-067: the daemon closes the session 480 to 540 s after the peer took
+    /// its last message, so a close at 540 s is no failure, on a loaded host
+    /// either. One well past it is.
+    #[test]
+    fn a_close_within_the_documented_bound_passes() {
+        let ended = |secs: u64| {
+            let at = Some(Duration::from_secs(2 + secs));
+            long_stall_verdict(&LongStall {
+                backed_up: Some(Duration::from_secs(2)),
+                ended: at,
+                closed: at,
+                ..long_ok()
+            })
+        };
+        for secs in [480, 511, 540, 570] {
+            assert!(ended(secs).is_ok(), "{secs}: {:?}", ended(secs));
+        }
+        let late = ended(571).unwrap_err();
+        assert!(late.contains("540s"), "{late}");
     }
 
     fn long_ok() -> LongStall {

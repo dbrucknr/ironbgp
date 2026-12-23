@@ -16,3 +16,8 @@ Controls: a daemon that drops pending work at a full queue fails the hook, and a
 fill the queue ends `NOT MET`. `distinct_batch_verdict` has unit tests for both, for a session that
 is reset and for a reader that misses routes; a broken contract is a failure even if no queue was
 full.
+
+The hook `stalled-peer-closed-by-send-hold-timer` allowed the daemon 480 s and a 30 s margin to
+close a peer that stopped reading. The daemon looks for acknowledgements every 60 s and is
+documented to take up to 540 s (ADR-067), so the hook failed on a correct daemon in 3 of 3 smoke
+runs. It now allows the documented bound and the same margin.
