@@ -1005,3 +1005,60 @@ fn a_prefix_is_linked_to_a_next_hop_once_however_many_candidates_use_it() {
     assert_eq!(rib.watch_links(), 1);
     assert_eq!(rib.dependents_of(&NextHop::V4(X.parse().unwrap())), 1);
 }
+
+/// #506 step 3 proposed not tracking the next hops of locally originated
+/// routes. It is not safe (ADR-106): an originated route carries the next hop
+/// its caller gave, a helper address for null routing for instance, and that
+/// resolves through the kernel like any peer's. RFC 4271 §9.1.2: a route whose
+/// `NEXT_HOP` does not resolve is excluded from selection, and "If either the
+/// immediate next-hop or the IGP cost to the `NEXT_HOP` [...] changes, Phase 2
+/// Route Selection MUST be performed again". So when the helper's kernel route
+/// goes, a peer's route for the prefix must take over, and when it returns the
+/// originated route must win again (it is preferred: shorter `AS_PATH`).
+fn check_originated_route_follows_its_helper_next_hop() -> Result<(), String> {
+    let k = Kernel::new(&[("10.1.0.0/16", FWD), ("172.16.0.0/16", FWD)]);
+    let local = PeerId::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    let n = nlri("198.51.100.0/24");
+    let mut rib = LocRib::new();
+    let originated = RouteBuilder::new(n, Origin::Igp, AsPath::new())
+        .next_hop(NextHop::V4(X.parse().unwrap()))
+        .peer_type(ironbgp_types::PeerType::Local)
+        .build();
+    let _ = rib.insert(local, originated, &k);
+    let learned = RouteBuilder::new(
+        n,
+        Origin::Igp,
+        AsPath::from_sequence(vec![ironbgp_types::Asn::new(64601)]),
+    )
+    .next_hop(NextHop::V4(Y.parse().unwrap()))
+    .build();
+    let _ = rib.insert(peer(1), learned, &k);
+    let expect = |rib: &LocRib<Ipv4Addr>, want: PeerId, when: &str| {
+        let got = rib.best_peer(&n);
+        if got == Some(want) {
+            Ok(())
+        } else {
+            Err(format!("{when}: best is {got:?}, want {want:?}"))
+        }
+    };
+    expect(&rib, local, "both resolve")?;
+    k.remove("10.1.0.0/16");
+    let _ = settle(&mut rib, &k);
+    expect(&rib, peer(1), "the helper's route is gone")?;
+    k.add("10.1.0.0/16", FWD);
+    let _ = settle(&mut rib, &k);
+    expect(&rib, local, "the helper's route is back")
+}
+
+#[test]
+fn an_originated_route_follows_its_helper_next_hop() {
+    check_originated_route_follows_its_helper_next_hop().unwrap();
+}
+
+/// Negative control: a Loc-RIB that does not watch originated routes' next
+/// hops keeps the originated route selected after its helper stops resolving.
+#[test]
+fn not_watching_originated_routes_fails_the_helper_check() {
+    let _m = activate(Mutant::LocalRoutesNotWatched);
+    assert!(check_originated_route_follows_its_helper_next_hop().is_err());
+}
