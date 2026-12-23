@@ -139,11 +139,58 @@ fn old_tree<A: IpAddress>(routes: &[Arc<Route<A>>]) -> RouteMap<A, PeerId> {
 }
 
 /// Budgets, bytes per prefix of Loc-RIB state at 20,000 prefixes with one
-/// candidate each. Measured: 113 (IPv4), 161 (IPv6 mix), 154 (IPv6 random). The map's
+/// candidate each. Measured: 81.6 (IPv4), 129 (IPv6 mix), 122 (IPv6 random); 113, 161
+/// and 154 with a candidate list allocated per prefix, before ADR-105. The map's
 /// capacity is a power of two, so it sits between 1.14× and 2.3× its length
 /// depending on the count; the budgets leave room for that, not for a tree.
 const BUDGET_V4: f64 = 200.0;
 const BUDGET_V6: f64 = 250.0;
+
+fn peer_n(n: u8) -> PeerId {
+    PeerId::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10 + n)))
+}
+
+/// A Loc-RIB holding every route from each of `peers` peers.
+fn loc_rib_from<A: IpAddress>(routes: &[Arc<Route<A>>], peers: u8) -> LocRib<A> {
+    let mut rib = LocRib::new();
+    for p in 0..peers {
+        for route in routes {
+            rib.insert(peer_n(p), Arc::clone(route), &AlwaysReachable);
+        }
+    }
+    assert_eq!(rib.best_len(), routes.len());
+    rib
+}
+
+/// The candidate lists as they were before ADR-105: per prefix, a `Vec` of
+/// `(PeerId, Arc<Route>)`, 32 bytes a candidate, grown one at a time.
+fn old_candidate_lists<A: IpAddress>(
+    routes: &[Arc<Route<A>>],
+    peers: u8,
+) -> Vec<Vec<(PeerId, Arc<Route<A>>)>> {
+    routes
+        .iter()
+        .map(|route| {
+            let mut list = Vec::new();
+            for p in 0..peers {
+                list.reserve_exact(1);
+                list.push((peer_n(p), Arc::clone(route)));
+            }
+            list
+        })
+        .collect()
+}
+
+/// Loc-RIB state per route per peer at 8 peers, each with every route.
+/// Measured: 26.2 (IPv4; 42.2 before ADR-105). A candidate is a 4-byte peer index and a pointer,
+/// 16 bytes; the rest is the map entry and the order, shared by the 8. The
+/// old candidates, 32 bytes each, cannot meet it on their own.
+const BUDGET_V4_8_PEERS: f64 = 28.0;
+
+/// One candidate per prefix: it is stored inline, so the Loc-RIB costs its
+/// map entry and order, no list. Measured: 81.6 (IPv4); 113.6 with the old
+/// list, whose own allocation was 32 bytes.
+const BUDGET_V4_ONE: f64 = 96.0;
 
 /// One test: dhat's counts are per process.
 #[test]
@@ -167,6 +214,38 @@ fn loc_rib_bytes_per_prefix_stay_within_budget() {
     for (name, per, budget) in measured {
         assert!(per <= budget, "{name}: {per:.1} bytes a prefix > {budget}");
     }
+
+    // ADR-105: one candidate needs no list of its own.
+    let one = bytes_per_prefix(n, || loc_rib(&v4));
+    assert!(
+        one <= BUDGET_V4_ONE,
+        "one candidate: {one:.1} > {BUDGET_V4_ONE}"
+    );
+    // Negative control: the old list, one allocation per prefix, made in the
+    // window, breaks it.
+    let with_old_list = bytes_per_prefix(n, || (loc_rib(&v4), old_candidate_lists(&v4, 1)));
+    println!("one candidate: {one:.1}; with the old list beside it {with_old_list:.1}");
+    assert!(
+        with_old_list > BUDGET_V4_ONE,
+        "the old list measured {with_old_list:.1} with the table; the count is not seeing it"
+    );
+
+    // ADR-105: at 8 peers, per route per peer.
+    let route_peers = 8 * n;
+    let eight = bytes_per_prefix(route_peers, || loc_rib_from(&v4, 8));
+    let old_lists = bytes_per_prefix(route_peers, || old_candidate_lists(&v4, 8));
+    println!(
+        "8 peers: Loc-RIB {eight:.1} bytes a route-peer; the old candidate lists alone {old_lists:.1}"
+    );
+    assert!(
+        eight <= BUDGET_V4_8_PEERS,
+        "8 peers: {eight:.1} bytes a route-peer > {BUDGET_V4_8_PEERS}"
+    );
+    // Negative control: the old candidates alone exceed the whole budget.
+    assert!(
+        old_lists > BUDGET_V4_8_PEERS,
+        "the old lists measured {old_lists:.1}; the count is not seeing them"
+    );
 
     // Negative control: the prefix tree that held the winners, alone, breaks
     // the IPv6 budget by an order of magnitude.

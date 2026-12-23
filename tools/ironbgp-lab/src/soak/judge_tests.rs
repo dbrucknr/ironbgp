@@ -596,6 +596,23 @@ fn shared_sets_that_grow_at_rest_fail_resources() {
     assert!(judged(&r.dir).passed);
 }
 
+/// Peer slots that grow at rest fail resources, as a slot never freed
+/// after a peer's routes go would; a steady count passes.
+#[test]
+fn peer_slots_that_grow_at_rest_fail_resources() {
+    let grow = Change {
+        sample: Some(|i, s| s["daemon"][rec::PEER_SLOTS] = json!(4 + i / 20)),
+        ..Change::default()
+    };
+    fails_only("slots-grow", &grow, judge::RESOURCES);
+    let steady = Change {
+        sample: Some(|_, s| s["daemon"][rec::PEER_SLOTS] = json!(4)),
+        ..Change::default()
+    };
+    let r = run("slots-steady", &steady);
+    assert!(judged(&r.dir).passed);
+}
+
 #[test]
 fn a_reset_fails_sessions_from_each_side() {
     let daemon = Change {

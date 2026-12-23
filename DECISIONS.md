@@ -8441,6 +8441,81 @@ attributes are worth sharing beyond the UPDATE.
 
 ---
 
+## ADR-105 — Loc-RIB candidates name their peer by a reused 4-byte index, and one candidate is stored inline
+
+**Date:** 2026-12-22  
+**Status:** Accepted (#506, memory study of 2026-12-22). Amends ADR-050's rejection of an
+inline candidate.
+
+### Context
+
+Each Loc-RIB prefix held its candidates in a `Vec<(PeerId, Arc<Route>)>`: a `PeerId` is
+the peer's address, 17 bytes, so a candidate took 32 after padding, and every prefix,
+even one with a single candidate, had a list allocation of its own. ADR-050 rejected
+storing one candidate inline because, with 32-byte candidates, it grew every map bucket
+by 8 bytes. At 8 full-table peers the candidate lists were the largest Loc-RIB structure
+in the study's profile. A second map, `held: AHashMap<PeerId, usize>`, counted each
+peer's candidates.
+
+### Decision
+
+1. **A peer index.** Each Loc-RIB has a `PeerSlots` registry (`ironbgp-rib/src/
+   peer_slots.rs`): slots holding a peer, its candidate count and a generation, a map from
+   peer to slot, and a free list. A candidate is `(PeerIdx, Arc<Route>)`, 16 bytes. The
+   slot's count replaces `held`.
+2. **Reuse without ABA.** A peer is given a slot when it stores its first candidate and
+   gives it back when its last goes, never earlier. A slot is therefore reused only when
+   no candidate names it, so a candidate can never be attributed to a later tenant. The
+   generation is raised at each release, for checks and tests. Debug assertions refuse to
+   read a free slot or to remove from an empty one.
+3. **Selection reads identity, not the index.** `select` passes each candidate's `&PeerId`
+   from its slot to `select_best_among`, so RFC 4271 §9.1.2.2 (f) and (g) and the RFC
+   4456 §9 ORIGINATOR_ID substitution see the same values as before. Index order follows
+   the order peers first stored routes and means nothing.
+4. **One candidate inline.** `SmallVec<[(PeerIdx, Arc<Route>); 1]>` (with `union`) is 24
+   bytes, as the `Vec` was, so the map bucket keeps its size; the winner index uses a
+   `u32::MAX` sentinel instead of `Option<u32>`. A list shrinks back inline when one
+   candidate is left.
+5. **The public API is unchanged.** `best_peer`, `candidates`, `candidate_count`,
+   `best_win_count` and `BestPathChange` still speak `PeerId`; the index stays inside the
+   crate.
+6. **Observability and checks.** `LocRib::peer_slots()` is published as
+   `ironbgpd_rib_peer_slots{afi, state=in_use|allocated}` each heartbeat and judged by
+   the soak (no growth at rest). `LocRib::consistency()` recounts the candidates naming
+   each slot against its count, the mapping and the free list; with the `invariants`
+   feature the daemon runs it one heartbeat in 64 on tables of at most 100,000 prefixes
+   (it is O(table) under the read lock: 0.67 s at 1M prefixes from 4 peers, release build),
+   and on other heartbeats `consistency_slice`, which checks that the candidates of 8,192
+   prefixes name slots in use that map back to them; it logs a violation at ERROR and
+   panics (`ironbgp_rib::invariants`).
+
+### Options considered
+
+- **A generation tag in each candidate.** Would detect a stale index rather than prevent
+  it, at 4 more bytes per candidate. Prevention by releasing only at zero costs nothing.
+- **A daemon-wide peer index.** One registry instead of one per Loc-RIB, but its slots
+  would be released only when both families let go, and the IPv4 and IPv6 tables would
+  share state they do not otherwise share.
+- **`u16` indices.** Would not make the candidate smaller (the `Arc` aligns it to 8).
+
+### Consequences
+
+- At 20,000 prefixes (dhat, requested bytes, `crates/ironbgp-rib/tests/memory_per_prefix.rs`):
+  a Loc-RIB with one candidate a prefix is 81.6 bytes a prefix for IPv4 (113.6 before),
+  129 for the IPv6 mix (161) and 122 for random /128s (154). With 8 peers each sending
+  every route, 26.2 bytes a route-peer (42.2 before). The test's budgets fail the old
+  lists as a negative control.
+- Selection maps an index to its peer through the slot vector, one indexed load per
+  candidate.
+- `ironbgp-rib/src/model.rs` keeps the structure it replaced as a reference model; a
+  property test and the `loc_rib_peer_index` fuzz target compare the two through
+  announcements, withdrawals, session losses, slot reuse, Graceful Restart stale marking
+  and sweeps, and next hops that change.
+
+---
+
+---
+
 ## ADR-107 — A peer that refuses the Capabilities parameter gets one OPEN without it, unless that would drop something configured
 
 **Date:** 2026-12-23

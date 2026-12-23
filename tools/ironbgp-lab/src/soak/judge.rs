@@ -103,6 +103,9 @@ pub struct CycleRow {
     pub threads: Option<f64>,
     /// `ironbgpd_rib_shared_attribute_sets` at rest, when the build has it.
     pub shared_sets: Option<f64>,
+    /// `ironbgpd_rib_peer_slots` at rest, in use plus allocated, when the
+    /// build has it.
+    pub peer_slots: Option<f64>,
     /// CPU seconds per second in the steady phase.
     pub steady_cpu: Option<f64>,
     /// The oldest change waiting to be sent, worst in the cycle, in seconds.
@@ -935,6 +938,7 @@ fn cycles(phases: &[Phase], samples: &[&Sample]) -> Vec<CycleRow> {
             row.fds = median(&values(from, p.end, rec::FDS));
             row.threads = median(&values(from, p.end, rec::THREADS));
             row.shared_sets = median(&values(from, p.end, rec::SHARED_SETS));
+            row.peer_slots = median(&values(from, p.end, rec::PEER_SLOTS));
         } else {
             let peak = values(p.start, p.end, rec::RSS)
                 .into_iter()
@@ -1057,8 +1061,10 @@ fn grow(
     }
     // Structure counts the daemon publishes, when its build has them: at
     // rest the table is the same in every cycle, and so must they be.
-    let structures: [(&str, &str, Pick); 1] =
-        [("shared attribute sets", rec::SHARED_SETS, |c| c.shared_sets)];
+    let structures: [(&str, &str, Pick); 2] = [
+        ("shared attribute sets", rec::SHARED_SETS, |c| c.shared_sets),
+        ("Loc-RIB peer slots", rec::PEER_SLOTS, |c| c.peer_slots),
+    ];
     for (what, metric, pick) in structures {
         if cycles.iter().all(|c| pick(c).is_none()) {
             out.notes.push(format!(

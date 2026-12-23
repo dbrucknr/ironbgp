@@ -479,7 +479,9 @@ jobs:
     # workflow_dispatch. Test/Lint/MSRV/Docs still gate PRs.
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # `just fuzz-smoke` runs each target for 60 s: 12 targets, plus the
+    # build, no longer fit in 15 minutes. Raise this with each new target.
+    timeout-minutes: 22
     steps:
       - uses: actions/checkout@v7
 

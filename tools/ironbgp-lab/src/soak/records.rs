@@ -125,14 +125,18 @@ pub const DAEMON_NEEDED: [&str; 11] = [
 ];
 /// Kept when present: the first appears with its first event, the others
 /// with a build that has them.
-pub const DAEMON_OPTIONAL: [&str; 3] = [
+pub const DAEMON_OPTIONAL: [&str; 4] = [
     "ironbgpd_bgp_sessions_terminated_total",
     "ironbgpd_panics_total",
     SHARED_SETS,
+    PEER_SLOTS,
 ];
 /// Distinct shared attribute sets, received and originated (ADR-025,
 /// ADR-104): at rest, the same in every cycle.
 pub const SHARED_SETS: &str = "ironbgpd_rib_shared_attribute_sets";
+/// Loc-RIB peer slots, in use and allocated, summed over both families
+/// (ADR-105): at rest, the same in every cycle.
+pub const PEER_SLOTS: &str = "ironbgpd_rib_peer_slots";
 pub const RSS: &str = "ironbgp_lab_process_resident_bytes";
 pub const CPU: &str = "ironbgp_lab_process_cpu_seconds_total";
 pub const THREADS: &str = "ironbgp_lab_process_threads";
