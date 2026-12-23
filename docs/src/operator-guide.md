@@ -66,7 +66,7 @@ client generated from
 
 | Shape | What it looks like | Status |
 |---|---|---|
-| **API-driven route origination** (this chapter's main example) | A controller adds and removes routes over gRPC; `ironbgpd` announces them to one or a few eBGP routers; the host installs nothing. Typical use: a DDoS block or blackhole speaker, where the routers discard traffic for what is announced | "Pilot-ready" beside a redundant fallback ([deployment profiles](https://github.com/dbrucknr/ironbgp/blob/main/PRODUCTION_READINESS.md#deployment-profiles)) |
+| **API-driven route origination** (this chapter's main example) | A controller adds and removes routes over gRPC; `ironbgpd` announces them to one or a few eBGP routers; the host installs nothing. Typical use: a DDoS block or blackhole speaker, where the routers discard traffic for what is announced | "Pilot-ready" beside a redundant fallback ([deployment profiles](https://github.com/dbrucknr/ironbgp/blob/main/PRODUCTION_READINESS.md#current-assessment)) |
 | Internal BGP with bounded route counts | iBGP peers, route reflection (`is_rr_client`), confederations | Candidate: needs a soak test and failure drill of your own |
 | Receiving routes and forwarding on them | `ironbgpd` learns routes and installs them in the kernel (`fib_install = true`, the default) | Full-table edge use is not yet pilot-ready |
 | Sole internet-edge speaker | — | Not ready |
