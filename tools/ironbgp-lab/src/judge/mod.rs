@@ -14,6 +14,7 @@ pub mod driver;
 pub mod junos;
 pub mod limit;
 pub mod model;
+pub mod outage;
 pub mod recovery;
 pub mod rib;
 pub mod router;

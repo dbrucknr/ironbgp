@@ -4455,6 +4455,89 @@ mod tests {
         assert_eq!(failed(&g.run()), vec!["judge.gr.retained.ipv4"]);
     }
 
+    /// `rib` as FRR prints it (`show bgp <afi> unicast detail json`).
+    fn as_frr_prints(rib: &Rib) -> String {
+        let routes: serde_json::Map<String, serde_json::Value> = rib
+            .routes
+            .iter()
+            .map(|(p, r)| {
+                let path = json!([{
+                    "aspath": {"string": r.as_path},
+                    "origin": "IGP",
+                    "metric": r.med,
+                    "valid": true,
+                    "bestpath": {"overall": true},
+                    "stale": rib.stale.contains(p),
+                    "community": {"list": r.communities.iter()
+                        .map(|c| format!("{}:{}", c >> 16, c & 0xffff)).collect::<Vec<_>>()},
+                    "largeCommunity": {"list": r.large.iter()
+                        .map(|[a, b, c]| format!("{a}:{b}:{c}")).collect::<Vec<_>>()},
+                    "nexthops": [{"ip": r.next_hop.to_string()}],
+                    "peer": {"peerId": super::super::model::SPEAKER_V4.to_string()},
+                }]);
+                (p.to_string(), path)
+            })
+            .collect();
+        json!({ "routes": routes }).to_string()
+    }
+
+    /// #614: what was read during the outage is saved with the run, and a
+    /// re-judge from the saved files gives the verdicts of the run, passing or
+    /// not. Without a saved read, or with one altered, they change.
+    #[test]
+    fn a_saved_outage_read_is_judged_again_as_it_was() {
+        use super::super::{outage, router::Kind};
+        use crate::evidence::RunDir;
+
+        let retained = |g: &GrFix| -> BTreeMap<String, (bool, String, serde_json::Value)> {
+            g.run()
+                .into_iter()
+                .filter(|(id, _)| id.starts_with("judge.gr.retained"))
+                .map(|(id, c)| (id, (c.pass, c.reason, c.detail)))
+                .collect()
+        };
+        let mut lost = GrFix::new();
+        let v4 = lost.reads[0].1.get_mut(&Family::Ipv4).unwrap();
+        v4.routes.remove(&n("198.18.0.2/32"));
+        v4.stale.remove(&n("198.18.0.2/32"));
+        for (case, g) in [("kept", GrFix::new()), ("lost", lost)] {
+            let was = retained(&g);
+            assert_eq!(was.len(), 2);
+            let root = std::env::temp_dir().join(format!("judge-{case}-{}", std::process::id()));
+            std::fs::create_dir_all(&root).unwrap();
+            assert!(outage::recorded(&root, Kind::Frr).unwrap().is_none());
+            let mut dir = RunDir::existing(&root);
+            for (i, (_, ribs)) in g.reads.iter().enumerate() {
+                for (f, rib) in ribs {
+                    let file = |what| format!("router/{}-{what}-{}.json", outage::tag(i), f.name());
+                    dir.write(&file("rib"), as_frr_prints(rib));
+                    dir.write(&file("filtered"), "{}");
+                }
+            }
+            outage::save_index(&mut dir, &g.reads);
+            assert_eq!(dir.write_errors, Vec::<String>::new());
+
+            let again = || {
+                let (reads, problems) = outage::recorded(&root, Kind::Frr).unwrap().unwrap();
+                let mut g = GrFix::new();
+                g.reads = reads;
+                (retained(&g), problems)
+            };
+            assert_eq!(again(), (was.clone(), vec![]));
+
+            let saved = root.join("router/outage-1-rib-ipv4.json");
+            let text = std::fs::read_to_string(&saved).unwrap();
+            std::fs::write(&saved, text.replace("198.18.0.1/32", "198.18.0.9/32")).unwrap();
+            assert_ne!(again().0, was, "an altered read");
+            std::fs::remove_file(&saved).unwrap();
+            let (now, problems) = again();
+            assert!(!now["judge.gr.retained.ipv4"].0, "a missing table passes");
+            assert_eq!(now["judge.gr.retained.ipv6"], was["judge.gr.retained.ipv6"]);
+            assert_eq!(problems.len(), 1, "{problems:?}");
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
     /// RFC 4724 §4 and RFC 8538 §4: a hold-timer expiry is a graceful end
     /// only once "N" was exchanged. Without it the router must flush, the
     /// close stands in for the withdrawal, and retained routes fail.
