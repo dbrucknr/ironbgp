@@ -8891,3 +8891,119 @@ The sizes decide how many calls a listing takes, never whether it is complete.
   page size has not changed.
 - A page of a filtered listing reads on until it finds the first route of the next page, so the last
   page is known to be the last. One call can read the whole table, a chunk per hold.
+
+---
+
+## ADR-113 — The tables hold a prefix and a shared, read-only attribute record, not a route object each
+
+**Date:** 2026-12-23  
+**Status:** Proposed (#506). Accepted once the measurements under "Gates" are in.
+
+### Context
+
+At 2.9M originated routes and one receiver, a heap profile shows 640 MiB live, 231 bytes
+per route. The largest part is one allocated `Route` per route: 88 bytes and a 16-byte
+`Arc` header, 288 MiB, 45% of the heap. In that workload everything in it but the prefix is
+the same for every route.
+
+What is shared today:
+
+- **Adj-RIB-Out** stores a prefix and a pointer to an attribute set, one per distinct value
+  in that table (`adj_rib_out.rs`, `Stored` and `AttrSets`): 16 bytes an IPv4 entry.
+- **Adj-RIB-In and Loc-RIB** store an `Arc<Route>` each, the same one when import policy
+  changed nothing (`share_if_unchanged`).
+- Inside a `Route`, the AS_PATH is shared by the routes of one UPDATE and the rare
+  attributes by every route with an equal value (ADR-025, ADR-104).
+
+BIRD 3.4.1, which used the least memory in the head-to-head measurements, works this way
+throughout: a route holds its per-route fields and a pointer to an attribute list, and the
+table looks the list up in a daemon-wide cache as the route enters it, after the import
+filter (`nest/rt-attr.c`, `nest/rt-table.c`). Only the approach is taken from it, no code.
+
+### Decision
+
+1. **One attribute record.** `RouteAttrs` holds ORIGIN, AS_PATH, NEXT_HOP, LOCAL_PREF, MED,
+   peer type, the peer's BGP Identifier and the rare attributes. It is held as
+   `Arc<RouteAttrs>`.
+2. **No route object in the tables.** An Adj-RIB-In entry is the prefix, the record and
+   whether the route is stale. A Loc-RIB candidate is the peer index and the record. Both fit
+   in the 16 bytes an IPv4 entry takes today with a pointer to a `Route`, so the whole
+   `Route` allocation goes, not only the repeated part of it.
+3. **A stored record is never changed.** Tables give out a `RouteRef`: a small `Copy` view
+   with the prefix and read access to the record. There is no `&mut` to a stored record and
+   no `Arc::make_mut` on one. Code that changes a route (import policy, export) builds an
+   owned `Route` from the view, edits that, and stores the result as a new record. `Route`
+   stays as the type for building and editing.
+4. **Staleness is per route, never in the record.** `mark_all_stale` writes it for one
+   peer's routes (RFC 4724 §4.2). In a shared record it would copy a record for each route,
+   or mark routes that are not that peer's.
+5. **The time of receipt is not stored.** Nothing in the daemon reads `received_at` from a
+   table. It is part of the Adj-RIB-Out's set key today, so equal attributes received in
+   different seconds are held as different sets. It stays on `Route` for library users.
+   Before removing it, the first PR confirms that no API or export returns it.
+6. **Which records are shared.** Originated routes: one record per distinct value, by lookup,
+   as their rare attributes are now. Received routes: one per UPDATE, which needs no lookup.
+   Whether received records are also shared across UPDATEs by a daemon-wide lookup after
+   import policy, as BIRD does, is decided by measurement (Gates, 3).
+
+### What must not change
+
+Selection, what is stored and what is sent. In particular:
+
+- Two routes share a record only when every field of it is equal. The key is built by
+  destructuring, so a new field does not compile until it is placed.
+- Replacing or withdrawing one route leaves every other route of its record as it was.
+- A replaced record is freed when its last route goes; a lookup table's own reference does
+  not keep it beyond the bound ADR-025 sets.
+- The work done under the state lock for one UPDATE does not grow with the size of the table
+  or of the record's sharing.
+
+### Options considered
+
+- **Keep a `Route` allocation, with the shared fields behind a pointer in it.** First
+  proposal on #506. About 40 bytes a route in place of 104, but a route that shares with no
+  other costs about 24 more than today, which a table updated one prefix at a time could
+  drift towards. Without the allocation such a route costs its record alone, about what a
+  `Route` costs now.
+- **Copy-on-write records (`Arc::make_mut`).** Less code to change, and correct while every
+  writer remembers it. A view with no way to write is checked by the compiler.
+- **Leave it.** Most speakers originate far fewer routes than 2.9M. The project owner chose
+  to do it: memory is the figure on which BIRD is ahead at every size measured.
+
+### Steps, one PR each
+
+1. **Reads go through accessors and `RouteRef`.** No storage change and no behaviour change.
+   Also `received_at` out of the Adj-RIB-Out's key.
+2. **Loc-RIB and Adj-RIB-In store records.** Originated records by lookup, received ones per
+   UPDATE.
+3. **Received records across UPDATEs**, only if measurement supports it.
+
+### Gates
+
+1. **Old against new.** The current storage is kept as a test-only model. Random announcements,
+   withdrawals, replacements, policy changes, session losses with and without Graceful
+   Restart, and End-of-RIBs run through both, for both families. The Adj-RIBs-In, candidates,
+   best routes and the UPDATEs sent must be equal.
+2. **Mutants that must fail a test:** each field of the record left out of the key; a record
+   edited in place; staleness kept in the record; a withdrawal that frees a record still in
+   use.
+3. **Memory, before and after:** 2.9M originated routes; full tables from 1, 4 and 8 peers;
+   the same tables after long churn in one-prefix UPDATEs; and with an import policy that
+   changes attributes. None may use more than before.
+4. **Speed, before and after:** converge time and CPU for the same tables, and lock hold
+   times.
+5. **Against other daemons:** the reference scenarios give the same result as before, with new
+   ones in which routes that share attributes are changed, replaced and withdrawn one at a
+   time.
+6. **A 15-minute soak** with the `invariants` checks, then the owner's lab. Drift from churn
+   shows only with time, so the count of records and of routes is exported as a metric.
+
+### Consequences
+
+- Estimate, from the sizes and not measured: about 288 MiB less at 2.9M originated routes,
+  which would bring resident memory from 745 to about 460 MiB, within #506's 450–550 MiB.
+  Received tables gain according to how many routes an UPDATE carries.
+- Reading an attribute stays one pointer away, as it is now through `Arc<Route>`.
+- Around 800 lines in three crates read these fields. Most change mechanically in step 1.
+- `ironbgp-rib` is a library: its tables return `RouteRef` where they returned `&Route`, a
+  breaking change to its API.
