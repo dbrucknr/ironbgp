@@ -345,6 +345,9 @@ so a process that stops anywhere leaves a record naming every route it may hold.
 `FibWrite::prepare` records a batch in one step, and `recover` rewrites a failed ledger from
 what the writer holds.
 
+`FibWrite::held_count` is how many routes the writer holds, by family, counted as it adds and
+removes them; a route whose delete failed counts until `cleanup` removes it.
+
 **Operations.** `NLM_F_REPLACE` is never used. A new route is added with `NLM_F_EXCL`,
 which checks and writes in one step. The writer's own route is changed by appending the new
 one and then deleting the old by all its attributes, so the prefix is never without a route

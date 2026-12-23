@@ -284,9 +284,8 @@ async fn authorized_ipv6_host_blackhole_is_installed_withdrawn_and_scoped() {
 
 /// `ironbgpd_bgp_fib_routes_installed{afi="ipv4"}` must increment after a
 /// real netlink install and decrement after a real netlink withdraw — proving
-/// `on_fib_write` is wired into `fib::process_batch`'s real success arms, not
-/// just correct in isolation (covered by `fib.rs`'s own unit tests against a
-/// `MockFibWriter`).
+/// the writer's count is published as it writes to a real kernel (each
+/// transition is covered by ironbgpd's `fib::kernel_tests`, by hand).
 #[tokio::test]
 async fn fib_routes_installed_gauge_tracks_real_kernel_install_and_withdraw() {
     let h = FibHarness::new_with_metrics().await;
@@ -356,7 +355,7 @@ async fn fib_routes_installed_gauge_counts_real_blackhole_install() {
 
 /// No FIB write failures are expected on the happy path — the
 /// `ironbgpd_bgp_fib_write_failures_total` series must not appear at all
-/// when every real netlink write has succeeded, matching `on_fib_write`'s
+/// when every real netlink write has succeeded, matching `on_fib_write_failed`'s
 /// documented "never move both" invariant (gauge moves on success, counter on
 /// failure, never both).
 #[tokio::test]

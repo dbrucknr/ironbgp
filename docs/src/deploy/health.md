@@ -114,7 +114,7 @@ The ones to graph first:
 | `ironbgpd_watch_routes_pending_prefixes` | — | prefixes changed and not yet sent to `WatchRoutes` clients: how far behind slow watchers are |
 | `ironbgpd_watch_lagged_total` | `stream` | `WatchPeers` streams ended with `DATA_LOSS` for falling behind |
 | `ironbgpd_bgp_initial_export_seconds` | `peer`, `afi` | Established to [End-of-RIB](../glossary.md#end-of-rib) sent: how long a full send took |
-| `ironbgpd_bgp_fib_routes_installed`, `_uninstalled`, `_blocked` | `afi` | kernel state; uninstalled routes are still advertised |
+| `ironbgpd_bgp_fib_routes_installed`, `_uninstalled`, `_blocked` | `afi` | routes held in the kernel, null routes included; selected routes it does not hold; of those, the ones another route stands in the way of. Uninstalled routes are still advertised |
 | `ironbgpd_bgp_fib_displacement_removals_requested_total` | `afi` | learned routes the kernel was asked to remove because an originated route was selected over them |
 | `ironbgpd_bgp_fib_journal_failing` | — | 1 while the journal cannot be written |
 | `ironbgpd_bgp_fib_write_failures_total` | `afi`, `op` | kernel writes that failed |

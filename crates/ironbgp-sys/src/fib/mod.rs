@@ -135,7 +135,7 @@ pub use stub::FibWriter;
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 mod owned;
 pub use owned::{
-    Change, Forwarding, OwnedRoute, RouteLedger, Unrecorded, is_unrecorded, unrecorded,
+    Change, Forwarding, OwnedRoute, RouteCount, RouteLedger, Unrecorded, is_unrecorded, unrecorded,
 };
 
 /// `(network, prefix_len)` pairs of `RTPROT_BGP` routes, by family. See
@@ -213,6 +213,16 @@ pub trait FibWrite {
     /// A writer that does not track what it installs returns none.
     fn held_prefixes(&self) -> Vec<(IpAddr, u8)> {
         Vec::new()
+    }
+
+    /// How many routes the writer holds in the kernel, by family: every one it
+    /// installed, null routes included, until it is removed. One it has [still
+    /// to remove](Self::unfinished) counts.
+    ///
+    /// Cheap enough to ask after every write. A writer that does not track
+    /// what it installs returns none.
+    fn held_count(&self) -> RouteCount {
+        RouteCount::default()
     }
 
     /// Install or replace an IPv4 prefix route via `next_hop`.

@@ -769,6 +769,135 @@ async fn an_originated_route_removes_what_it_displaces() {
     assert_eq!(held(), [Kernel::Absent, Kernel::Absent]);
 }
 
+/// The BGP routes the kernel holds for one family.
+fn bgp_routes(family: &str) -> usize {
+    ip(&[family, "route", "show", "proto", "bgp"])
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count()
+}
+
+/// Issue #319: `ironbgpd_bgp_fib_routes_installed` is the number of routes the
+/// daemon holds in the kernel, whatever became of each. After every step it is
+/// compared with what `ip route` lists.
+async fn the_installed_gauge_is_what_the_kernel_holds<F: Family>(case: usize) {
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    let metrics = recorder.snapshotter();
+    // The writer task runs on this thread.
+    let _recording = metrics::set_default_local_recorder(&recorder);
+    let afi = if F::FLAG == "-4" { "ipv4" } else { "ipv6" };
+    let gauge = || {
+        let all = metrics.snapshot().into_vec();
+        let found = all.into_iter().find_map(|(key, _, _, value)| {
+            let key = key.key();
+            (key.name() == "ironbgpd_bgp_fib_routes_installed"
+                && key.labels().any(|l| l.value() == afi))
+            .then_some(value)
+        });
+        match found {
+            Some(metrics_util::debugging::DebugValue::Gauge(g)) => g.into_inner(),
+            _ => 0.0,
+        }
+    };
+
+    setup();
+    let others = bgp_routes(F::FLAG);
+    let (free, taken, unresolved) = (F::prefix(case), F::prefix(case + 1), F::prefix(case + 2));
+    let metric = METRIC.to_string();
+    let theirs = [
+        F::FLAG,
+        "route",
+        "replace",
+        "blackhole",
+        &taken,
+        "metric",
+        &metric,
+        "proto",
+        "static",
+    ];
+    ip(&theirs);
+    let fib = manager().await;
+
+    let nowhere = if F::FLAG == "-4" {
+        "203.0.113.9"
+    } else {
+        "2001:db8:ffff::9"
+    };
+    // The name, the prefix, and the calls made before the writer runs.
+    // `None` announces a next hop that does not resolve.
+    let steps: [(&str, &String, &[Option<Op>]); 18] = [
+        ("a withdrawal of nothing", &free, &[Some(Op::Withdraw)]),
+        ("installed", &free, &[Some(Op::Announce(1))]),
+        ("blocked", &taken, &[Some(Op::Announce(1))]),
+        ("the blocked one withdrawn", &taken, &[Some(Op::Withdraw)]),
+        ("a blocked null route", &taken, &[Some(Op::Blackhole)]),
+        ("it is released", &taken, &[Some(Op::WithdrawBlackhole)]),
+        ("replaced", &free, &[Some(Op::Announce(2))]),
+        ("unresolved", &unresolved, &[None]),
+        (
+            "the unresolved one withdrawn",
+            &unresolved,
+            &[Some(Op::Withdraw)],
+        ),
+        (
+            "a null route over a unicast one",
+            &free,
+            &[Some(Op::Blackhole)],
+        ),
+        ("the null route again", &free, &[Some(Op::Blackhole)]),
+        (
+            "released and announced at once",
+            &free,
+            &[Some(Op::WithdrawBlackhole), Some(Op::Announce(1))],
+        ),
+        ("no longer resolved", &free, &[None]),
+        ("resolved again", &free, &[Some(Op::Announce(1))]),
+        ("withdrawn", &free, &[Some(Op::Withdraw)]),
+        ("withdrawn again", &free, &[Some(Op::Withdraw)]),
+        ("a null route", &free, &[Some(Op::Blackhole)]),
+        ("released", &free, &[Some(Op::WithdrawBlackhole)]),
+    ];
+    let mut wrong = Vec::new();
+    for (step, prefix, ops) in steps {
+        for op in ops {
+            match op {
+                Some(op) => F::apply(&fib, prefix, *op),
+                None => F::apply_via(&fib, prefix, nowhere),
+            }
+        }
+        settle(&fib).await;
+        // The marker is in the kernel, so its acknowledgement is in the
+        // socket: the call that wrote it ran on this thread. A few turns of
+        // the runtime let the writer read it.
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let held = (bgp_routes(F::FLAG) - others) as f64;
+        if (gauge() - held).abs() > f64::EPSILON {
+            wrong.push(format!(
+                "{step}: the gauge says {}, the kernel holds {held}",
+                gauge()
+            ));
+        }
+    }
+    // The shutdown that removes every route, the markers included.
+    fib.finish(crate::shutdown::ShutdownMode::Withdraw).await;
+    if gauge() != 0.0 || bgp_routes(F::FLAG) != others {
+        wrong.push(format!("withdrawn at shutdown: the gauge says {}", gauge()));
+    }
+    ip(&[
+        F::FLAG,
+        "route",
+        "del",
+        "blackhole",
+        &taken,
+        "proto",
+        "static",
+    ]);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 macro_rules! kernel_test {
     ($name:ident, $body:expr) => {
         #[tokio::test(flavor = "current_thread")]
@@ -802,6 +931,14 @@ kernel_test!(
 kernel_test!(
     an_originated_route_removes_the_kernel_route_it_displaces,
     an_originated_route_removes_what_it_displaces()
+);
+kernel_test!(
+    ipv4_installed_gauge_is_what_the_kernel_holds,
+    the_installed_gauge_is_what_the_kernel_holds::<V4>(400)
+);
+kernel_test!(
+    ipv6_installed_gauge_is_what_the_kernel_holds,
+    the_installed_gauge_is_what_the_kernel_holds::<V6>(400)
 );
 kernel_test!(
     ipv4_moved_gateway_is_followed,

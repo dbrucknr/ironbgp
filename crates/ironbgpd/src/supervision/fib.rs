@@ -6,6 +6,9 @@
 //! before (the [`FibWrite`] contract), so that later success is enough to
 //! settle it. A failed withdrawal is also settled once
 //! [`FibWrite::cleanup`] removes the route it left.
+//!
+//! Every write passes through here, so this is also where the number of routes
+//! held in the kernel is published.
 
 use std::{
     collections::HashMap,
@@ -16,7 +19,7 @@ use std::{
 
 use ironbgp_sys::{
     FibWrite,
-    fib::{Change, ImmediateNextHop},
+    fib::{Change, ImmediateNextHop, RouteCount},
 };
 
 /// What a call asked the kernel to hold for a prefix.
@@ -68,7 +71,12 @@ impl FibFailures {
     }
 }
 
-/// A [`FibWrite`] that records the outcome of every call to another.
+/// A [`FibWrite`] that records the outcome of every call to another, and
+/// publishes `ironbgpd_bgp_fib_routes_installed` after it.
+///
+/// The gauge is the writer's own count, set and not adjusted: what a call did
+/// to the kernel depends on what the writer held, and on whether its deletes
+/// succeeded, which only the writer knows (#319).
 ///
 /// Every method of the trait is forwarded, those with a default included: one
 /// left to its default answers for the wrapped writer, wrongly (the daemon
@@ -78,6 +86,13 @@ pub(crate) struct ObservedFibWriter<W> {
     pub(crate) failures: FibFailures,
 }
 
+impl<W: FibWrite> ObservedFibWriter<W> {
+    fn publish_held(&self) {
+        let held = self.writer.held_count();
+        crate::metrics::set_fib_routes_installed(held.v4, held.v6);
+    }
+}
+
 /// One method of the trait: forward the call, record its outcome.
 macro_rules! observed {
     ($wanted:ident, $name:ident($addr:ty $(, $gateway:ident: $gw:ty)?)) => {
@@ -85,6 +100,7 @@ macro_rules! observed {
             let result = self.writer.$name(dst, prefix_len $(, $gateway)?).await;
             self.failures
                 .record(IpAddr::from(dst), prefix_len, Wanted::$wanted, &result);
+            self.publish_held();
             result
         }
     };
@@ -104,13 +120,19 @@ impl<W: FibWrite + Send + Sync> FibWrite for ObservedFibWriter<W> {
     }
 
     async fn cleanup(&self) -> io::Result<Vec<(IpAddr, u8)>> {
-        let cleared = self.writer.cleanup().await?;
+        let cleared = self.writer.cleanup().await;
+        self.publish_held();
+        let cleared = cleared?;
         self.failures.cleared(&cleared);
         Ok(cleared)
     }
 
     fn held_prefixes(&self) -> Vec<(IpAddr, u8)> {
         self.writer.held_prefixes()
+    }
+
+    fn held_count(&self) -> RouteCount {
+        self.writer.held_count()
     }
 
     observed!(Route, install_v4(Ipv4Addr, next_hop: ImmediateNextHop));
@@ -146,6 +168,9 @@ mod tests {
         }
         fn held_prefixes(&self) -> Vec<(IpAddr, u8)> {
             vec![(IpAddr::from([192, 0, 2, 0]), 24)]
+        }
+        fn held_count(&self) -> RouteCount {
+            RouteCount { v4: 7, v6: 9 }
         }
         async fn install_v4(&self, _: Ipv4Addr, _: u8, _: ImmediateNextHop) -> io::Result<()> {
             Ok(())
@@ -185,6 +210,7 @@ mod tests {
             observed.held_prefixes(),
             vec![(IpAddr::from([192, 0, 2, 0]), 24)]
         );
+        assert_eq!(observed.held_count(), RouteCount { v4: 7, v6: 9 });
         assert!(observed.prepare(&[]).is_err());
         assert!(observed.recover().is_err());
         assert!(observed.unfinished());
@@ -192,6 +218,123 @@ mod tests {
             observed.cleanup().await.unwrap(),
             vec![(IpAddr::from([10, 9, 0, 0]), 16)]
         );
+    }
+
+    /// A writer that holds the routes the test says, and fails when told to.
+    #[derive(Default)]
+    struct Holds {
+        count: Mutex<RouteCount>,
+        failing: std::sync::atomic::AtomicBool,
+    }
+
+    impl Holds {
+        fn result(&self) -> io::Result<()> {
+            if self.failing.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(io::Error::other("netlink"));
+            }
+            Ok(())
+        }
+    }
+
+    impl FibWrite for Holds {
+        fn held_count(&self) -> RouteCount {
+            *self.count.lock().unwrap()
+        }
+        async fn cleanup(&self) -> io::Result<Vec<(IpAddr, u8)>> {
+            self.result().map(|()| Vec::new())
+        }
+        async fn install_v4(&self, _: Ipv4Addr, _: u8, _: ImmediateNextHop) -> io::Result<()> {
+            self.result()
+        }
+        async fn withdraw_v4(&self, _: Ipv4Addr, _: u8) -> io::Result<()> {
+            self.result()
+        }
+        async fn install_v6(&self, _: Ipv6Addr, _: u8, _: ImmediateNextHop) -> io::Result<()> {
+            self.result()
+        }
+        async fn withdraw_v6(&self, _: Ipv6Addr, _: u8) -> io::Result<()> {
+            self.result()
+        }
+        async fn install_blackhole_v4(&self, _: Ipv4Addr, _: u8) -> io::Result<()> {
+            self.result()
+        }
+        async fn withdraw_blackhole_v4(&self, _: Ipv4Addr, _: u8) -> io::Result<()> {
+            self.result()
+        }
+        async fn install_blackhole_v6(&self, _: Ipv6Addr, _: u8) -> io::Result<()> {
+            self.result()
+        }
+        async fn withdraw_blackhole_v6(&self, _: Ipv6Addr, _: u8) -> io::Result<()> {
+            self.result()
+        }
+    }
+
+    /// Issue #319: after every call that can change what the writer holds, and
+    /// whether or not it succeeds, the gauge is the writer's count.
+    #[tokio::test]
+    async fn every_call_publishes_how_many_routes_the_writer_holds() {
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _recording = metrics::set_default_local_recorder(&recorder);
+        let published = || {
+            let mut gauges: Vec<(String, f64)> = snapshotter
+                .snapshot()
+                .into_vec()
+                .into_iter()
+                .filter(|(key, ..)| key.key().name() == "ironbgpd_bgp_fib_routes_installed")
+                .map(|(key, _, _, value)| {
+                    let DebugValue::Gauge(value) = value else {
+                        panic!("a gauge")
+                    };
+                    let afi = key.key().labels().next().unwrap().value().to_owned();
+                    (afi, value.into_inner())
+                })
+                .collect();
+            gauges.sort_by(|a, b| a.0.cmp(&b.0));
+            gauges
+        };
+        let observed = ObservedFibWriter {
+            writer: Holds::default(),
+            failures: FibFailures::default(),
+        };
+        let (v4, v6) = (Ipv4Addr::new(10, 0, 0, 0), Ipv6Addr::LOCALHOST);
+        let via = ImmediateNextHop::direct(v4.into());
+        let mut held = 0_u32;
+        for failing in [false, true] {
+            observed
+                .writer
+                .failing
+                .store(failing, std::sync::atomic::Ordering::Relaxed);
+            for call in 0..9 {
+                held += 1;
+                *observed.writer.count.lock().unwrap() = RouteCount {
+                    v4: held as usize,
+                    v6: 2 * held as usize,
+                };
+                let result = match call {
+                    0 => observed.install_v4(v4, 8, via).await,
+                    1 => observed.withdraw_v4(v4, 8).await,
+                    2 => observed.install_v6(v6, 8, via).await,
+                    3 => observed.withdraw_v6(v6, 8).await,
+                    4 => observed.install_blackhole_v4(v4, 8).await,
+                    5 => observed.withdraw_blackhole_v4(v4, 8).await,
+                    6 => observed.install_blackhole_v6(v6, 8).await,
+                    7 => observed.withdraw_blackhole_v6(v6, 8).await,
+                    _ => observed.cleanup().await.map(drop),
+                };
+                assert_eq!(result.is_err(), failing);
+                assert_eq!(
+                    published(),
+                    [
+                        ("ipv4".to_owned(), f64::from(held)),
+                        ("ipv6".to_owned(), f64::from(2 * held))
+                    ],
+                    "call {call}, failing {failing}"
+                );
+            }
+        }
     }
 
     #[test]

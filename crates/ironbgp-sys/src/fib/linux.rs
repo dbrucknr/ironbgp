@@ -36,7 +36,7 @@ use super::{
     BgpRoutes, Change, FibSnapshot, FibWrite, Forwarding, ImmediateNextHop, Ipv4Prefix, Ipv6Prefix,
     KernelRouteV4, KernelRouteV6, MultipathLeg, NextHopPath, NextHopV4, NextHopV6, Position,
     RT_TABLE_LOCAL, RouteMirror, RoutePreference, RouteSlotV4, RouteSlotV6, TableId,
-    owned::{OwnedRoute, Ownership, RouteLedger, RouteOps},
+    owned::{OwnedRoute, Ownership, RouteCount, RouteLedger, RouteOps},
     supervisor::{
         DumpError, DumpReport, Family, Notification, Received, RereadFilter, RouteFeed,
         RouteSource, RouteUpdate,
@@ -193,6 +193,10 @@ impl FibWrite for FibWriter {
         prefixes.sort_unstable();
         prefixes.dedup();
         prefixes
+    }
+
+    fn held_count(&self) -> RouteCount {
+        self.own.held_count()
     }
 
     async fn install_v4(

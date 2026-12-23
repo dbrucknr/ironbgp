@@ -1112,22 +1112,12 @@ where
     // A unicast route supersedes whatever null route was waiting.
     book.set_null_blocked(nlri, false);
     let previous = book.written(&nlri);
-    let was_installed = matches!(previous, Some(Written::Via(_)));
     let prefix = format_args!("{}/{}", nlri.prefix().ip(), nlri.prefix_len()).to_string();
     let resolved = A::resolve(resolver, next_hop);
     let written = if let Some(via) = usable(resolver, nlri, next_hop, resolved) {
         book.this_host.remove(&next_hop);
         match A::install(writer, nlri, via).await {
-            Ok(()) => {
-                // A replacement leaves the number of kernel routes as it was.
-                let op = if was_installed {
-                    FibOp::Replace
-                } else {
-                    FibOp::Install
-                };
-                crate::metrics::on_fib_write(A::AFI, op, true);
-                Written::Via(via)
-            }
+            Ok(()) => Written::Via(via),
             Err(e) if is_unrecorded(&e) => return Err(Unrecorded(e)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 // The writer holds nothing here now.
@@ -1137,10 +1127,7 @@ where
                         %next_hop,
                         "not installed, though selected and advertised: {e}"
                     );
-                    crate::metrics::on_fib_write(A::AFI, FibOp::Install, false);
-                    if was_installed {
-                        crate::metrics::on_fib_write(A::AFI, FibOp::Withdraw, true);
-                    }
+                    crate::metrics::on_fib_write_failed(A::AFI, FibOp::Install);
                 }
                 book.insert(
                     nlri,
@@ -1163,7 +1150,7 @@ where
                         "FIB install failed; the route is selected and advertised but not installed: {e}"
                     );
                 }
-                crate::metrics::on_fib_write(A::AFI, FibOp::Install, false);
+                crate::metrics::on_fib_write_failed(A::AFI, FibOp::Install);
                 Written::Refused
             }
         }
@@ -1189,27 +1176,13 @@ where
         }
         Written::Unresolved
     };
-    match written {
-        Written::Unresolved => {
-            // Nothing was asked of the kernel, so what this route supersedes
-            // (a unicast or a null route) has to be removed here.
-            let result = A::withdraw(writer, nlri).await;
-            let result = recorded(result)?;
-            if let Err(e) = &result {
-                tracing::warn!(%prefix, "FIB withdraw failed: {e}");
-            }
-            let op = if was_installed {
-                FibOp::Withdraw
-            } else {
-                FibOp::Clear
-            };
-            crate::metrics::on_fib_write(A::AFI, op, result.is_ok());
+    if written == Written::Unresolved {
+        // Nothing was asked of the kernel, so what this route supersedes
+        // (a unicast or a null route) has to be removed here.
+        if let Err(e) = recorded(A::withdraw(writer, nlri).await)? {
+            tracing::warn!(%prefix, "FIB withdraw failed: {e}");
+            crate::metrics::on_fib_write_failed(A::AFI, FibOp::Withdraw);
         }
-        // A failed install leaves the writer holding nothing (`FibWrite`).
-        Written::Refused if was_installed => {
-            crate::metrics::on_fib_write(A::AFI, FibOp::Withdraw, true);
-        }
-        _ => {}
     }
     book.insert(nlri, Unicast { next_hop, written });
     Ok(())
@@ -1231,16 +1204,16 @@ where
     let waiting = book.blocked_null.contains(&nlri);
     let result = recorded(A::install_null(writer, nlri).await)?;
     let blocked = matches!(&result, Err(e) if e.kind() == io::ErrorKind::AlreadyExists);
-    if let Err(e) = &result
-        && !waiting
-    {
-        tracing::warn!(
-            prefix = %format!("{}/{}", nlri.prefix().ip(), nlri.prefix_len()),
-            "FIB blackhole install failed: {e}"
-        );
-    }
-    if !(waiting && blocked) {
-        crate::metrics::on_fib_write(A::AFI, crate::metrics::FibOp::Blackhole, result.is_ok());
+    if let Err(e) = &result {
+        if !waiting {
+            tracing::warn!(
+                prefix = %format!("{}/{}", nlri.prefix().ip(), nlri.prefix_len()),
+                "FIB blackhole install failed: {e}"
+            );
+        }
+        if !(waiting && blocked) {
+            crate::metrics::on_fib_write_failed(A::AFI, crate::metrics::FibOp::Blackhole);
+        }
     }
     book.set_null_blocked(nlri, blocked);
     Ok(())
@@ -1493,8 +1466,8 @@ where
                     prefix = %format!("{dst}/{prefix_len}"),
                     "FIB withdraw failed: {e}"
                 );
+                crate::metrics::on_fib_write_failed("ipv4", crate::metrics::FibOp::Withdraw);
             }
-            crate::metrics::on_fib_write("ipv4", crate::metrics::FibOp::Withdraw, result.is_ok());
         }
         PendingV4::WithdrawBlackhole => {
             book.v4.remove(&nlri);
@@ -1505,12 +1478,11 @@ where
                     prefix = %format!("{dst}/{prefix_len}"),
                     "FIB blackhole withdraw failed: {e}"
                 );
+                crate::metrics::on_fib_write_failed(
+                    "ipv4",
+                    crate::metrics::FibOp::WithdrawBlackhole,
+                );
             }
-            crate::metrics::on_fib_write(
-                "ipv4",
-                crate::metrics::FibOp::WithdrawBlackhole,
-                result.is_ok(),
-            );
         }
     }
     Ok(())
@@ -1544,8 +1516,8 @@ where
                     prefix = %format!("{dst}/{prefix_len}"),
                     "FIB withdraw (v6) failed: {e}"
                 );
+                crate::metrics::on_fib_write_failed("ipv6", crate::metrics::FibOp::Withdraw);
             }
-            crate::metrics::on_fib_write("ipv6", crate::metrics::FibOp::Withdraw, result.is_ok());
         }
         PendingV6::WithdrawBlackhole => {
             book.v6.remove(&nlri);
@@ -1556,12 +1528,11 @@ where
                     prefix = %format!("{dst}/{prefix_len}"),
                     "FIB blackhole withdraw (v6) failed: {e}"
                 );
+                crate::metrics::on_fib_write_failed(
+                    "ipv6",
+                    crate::metrics::FibOp::WithdrawBlackhole,
+                );
             }
-            crate::metrics::on_fib_write(
-                "ipv6",
-                crate::metrics::FibOp::WithdrawBlackhole,
-                result.is_ok(),
-            );
         }
     }
     Ok(())
@@ -2091,7 +2062,7 @@ mod tests {
         fail_v6: bool,
         /// Makes *every* op fail, including ones `fail_v4`/`fail_v6` don't
         /// gate today (`withdraw_v4`, both blackhole install ops, both
-        /// blackhole withdraw ops) — used only by the `on_fib_write` metrics
+        /// blackhole withdraw ops) — used only by the kernel write metrics
         /// tests, which need to force a failure on every op in isolation.
         fail_all: bool,
     }
@@ -3331,14 +3302,7 @@ mod tests {
         assert!(c.withdrawn_v6.is_empty());
     }
 
-    // ── on_fib_write metrics wiring (Gap 1) ─────────────────────────────────
-
-    fn fib_gauge<'a>(snap: &'a MetricsSnapshot, afi: &str) -> Option<&'a DebugValue> {
-        snap.get(&(
-            "ironbgpd_bgp_fib_routes_installed".to_string(),
-            vec![("afi".to_string(), afi.to_string())],
-        ))
-    }
+    // ── Kernel write metrics ─────────────────────────────────────────────────
 
     fn fib_failure_counter<'a>(
         snap: &'a MetricsSnapshot,
@@ -3374,20 +3338,6 @@ mod tests {
     }
 
     #[test]
-    fn test_process_batch_install_v4_success_increments_fib_gauge() {
-        let (mock, _calls) = MockFibWriter::new();
-        let nlri: Nlri<Ipv4Addr> = "10.0.0.0/8".parse().unwrap();
-        let mut v4 = HashMap::new();
-        v4.insert(nlri, v4_install("192.0.2.1"));
-        let snap = capture_batch(&mock, v4, HashMap::new());
-        assert_eq!(
-            fib_gauge(&snap, "ipv4"),
-            Some(&DebugValue::Gauge(1.0.into()))
-        );
-        assert_eq!(fib_failure_counter(&snap, "ipv4", "install"), None);
-    }
-
-    #[test]
     fn test_process_batch_install_v4_failure_increments_failure_counter() {
         let (mock, _calls) = MockFibWriter::failing();
         let nlri: Nlri<Ipv4Addr> = "10.0.0.0/8".parse().unwrap();
@@ -3397,25 +3347,6 @@ mod tests {
         assert_eq!(
             fib_failure_counter(&snap, "ipv4", "install"),
             Some(&DebugValue::Counter(1))
-        );
-        assert_eq!(
-            fib_gauge(&snap, "ipv4"),
-            None,
-            "a failed install must not move the routes-installed gauge"
-        );
-    }
-
-    #[test]
-    fn test_process_batch_withdraw_v4_success_decrements_fib_gauge() {
-        let (mock, _calls) = MockFibWriter::new();
-        let nlri: Nlri<Ipv4Addr> = "10.0.0.0/8".parse().unwrap();
-        let mut v4 = HashMap::new();
-        v4.insert(nlri, PendingV4::Withdraw);
-        let snap = capture_batch(&mock, v4, HashMap::new());
-        assert_eq!(
-            fib_gauge(&snap, "ipv4"),
-            Some(&DebugValue::Gauge((-1.0).into())),
-            "one withdraw with no prior install nets to -1 in this isolated recorder"
         );
     }
 
@@ -3430,26 +3361,6 @@ mod tests {
             fib_failure_counter(&snap, "ipv4", "withdraw"),
             Some(&DebugValue::Counter(1))
         );
-        assert_eq!(fib_gauge(&snap, "ipv4"), None);
-    }
-
-    #[test]
-    fn test_process_batch_install_v6_success_increments_fib_gauge() {
-        let (mock, _calls) = MockFibWriter::new();
-        let nlri: Nlri<Ipv6Addr> = "2001:db8::/32".parse().unwrap();
-        let gw: Ipv6Addr = "2001:db8::1".parse().unwrap();
-        let mut v6 = HashMap::new();
-        v6.insert(
-            nlri,
-            PendingV6::Install {
-                next_hop: gw.into(),
-            },
-        );
-        let snap = capture_batch(&mock, HashMap::new(), v6);
-        assert_eq!(
-            fib_gauge(&snap, "ipv6"),
-            Some(&DebugValue::Gauge(1.0.into()))
-        );
     }
 
     #[test]
@@ -3463,7 +3374,6 @@ mod tests {
             fib_failure_counter(&snap, "ipv6", "withdraw"),
             Some(&DebugValue::Counter(1))
         );
-        assert_eq!(fib_gauge(&snap, "ipv6"), None);
     }
 
     #[test]
