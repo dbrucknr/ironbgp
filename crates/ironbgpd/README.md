@@ -866,12 +866,11 @@ e.g. `--publish 127.0.0.1:9179:9179` for a collector on the host.
 
 ### Cardinality note for dynamic peers
 
-Metric series are labeled by peer IP and are **zeroed, not removed**, when a peer is
-deconfigured via the `RemovePeer` gRPC call. For a static peer set — the common case for
-transit or blackhole upstreams — this has no practical effect. If you add and remove peers
-frequently at runtime via the dynamic-peer API, the Prometheus registry will accumulate one
-stale zeroed series per removed peer for the lifetime of the process. This is tracked in
-#243; it is not expected to matter for typical deployments.
+Series are labeled by peer IP and exist while the peer is configured: when the removal of a
+peer (`RemovePeer`) completes, every series with its `peer` label is gone, counters and
+histograms included. A peer added again starts from zero, which `rate()` and `increase()` read
+as a counter reset. An alert that fires on a value (`ironbgpd_bgp_session_up == 0`) is
+therefore silent for a removed peer.
 
 ---
 

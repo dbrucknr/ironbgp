@@ -143,7 +143,8 @@ Not every series exists from the start:
   `_adj_rib_in_prefixes` and `_adj_rib_out_prefixes` at zero from the moment it is configured. Its
   other series (terminations, UPDATE counts, outbound backlog,
   `ironbgpd_bgp_ipv6_next_hop_missing`, …) appear with the first event that
-  sets them. Per-peer series are zeroed, not removed, when a peer is removed.
+  sets them. When a peer is removed, all its series are removed with it; if it is added again,
+  its counters start from zero.
 - `ironbgpd_sessions_held`, `ironbgpd_replay_incomplete` and
   `ironbgpd_replay_incomplete_seconds` exist only when `replay_timeout` is
   set; without it there is no hold and no series. An alert on them is silent,

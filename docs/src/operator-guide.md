@@ -1098,7 +1098,7 @@ finding work on several passes in a row. Enforcement latency, from the RPC to
 traffic dropping, can only be measured with probes across the router.
 
 A series for `replay_timeout` exists only when it is set; per-peer series are
-zeroed, not removed, when a peer is removed. More:
+removed with the peer. More:
 [Health and monitoring](deploy/health.md).
 
 ### Health and readiness

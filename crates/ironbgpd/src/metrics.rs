@@ -210,13 +210,10 @@
 //                                                                      the same peer, under RFC 4724 §5's Graceful Restart
 //                                                                      override (#531). No series until one is
 //
-// Cardinality note: series are keyed by peer IP and are never removed, only
-// zeroed, when a peer is deconfigured (RemovePeer). For a static peer set
-// (the common case — transit/blackhole upstreams rarely change) this is a
-// non-issue. For deployments that add/remove peers frequently via the
-// dynamic-peer gRPC API, this means the Prometheus registry accumulates one
-// stale zeroed series per removed peer for the lifetime of the process. Issue
-// #243 tracks removing the series on RemovePeer.
+// Cardinality note: a peer's series exist while it is configured. RemovePeer
+// removes every series with its `peer` label, those of ironbgp-session too, and
+// none is created for an address that is no configured peer (#243,
+// `metrics/peer_series.rs`). The label is the address without a port.
 //
 // Registration note: every gauge/counter above is created lazily — the first
 // time a peer's label value is used. A peer that is *configured* but never
@@ -225,15 +222,16 @@
 // dashboard. `register_peer` (below) pre-creates the peer-state gauges at
 // zero so a configured-but-never-established peer is still visible.
 
+mod peer_series;
+
 use std::future::Future;
 use std::net::IpAddr;
 use std::time::Duration;
 
 use ironbgp_session::transport::TerminationReason;
-use metrics_exporter_prometheus::{
-    BuildError, Matcher, PrometheusBuilder, PrometheusHandle, PrometheusRecorder,
-};
+use metrics_exporter_prometheus::{BuildError, Matcher, PrometheusBuilder, PrometheusRecorder};
 
+use self::peer_series::PeerSeries;
 use crate::metrics_endpoint::MetricsEndpoint;
 use crate::supervision::{
     Task,
@@ -301,22 +299,21 @@ const UPKEEP_INTERVAL: Duration = Duration::from_secs(5);
 /// port number).
 pub(crate) fn install(
     endpoint: MetricsEndpoint,
-) -> Result<impl Future<Output = ()> + Send + 'static, BuildError> {
+) -> Result<impl Future<Output = ()> + Send + 'static, String> {
     let listener = std::net::TcpListener::bind(endpoint.bind())
         .and_then(|listener| {
             listener.set_nonblocking(true)?;
             tokio::net::TcpListener::from_std(listener)
         })
-        .map_err(|e| BuildError::FailedToCreateHTTPListener(e.to_string()))?;
-    let recorder = recorder()?;
-    let handle = recorder.handle();
-    metrics::set_global_recorder(recorder)?;
+        .map_err(|e| format!("failed to create HTTP listener: {e}"))?;
+    let series = PeerSeries::new(recorder).map_err(|e| e.to_string())?;
+    peer_series::install(&series)?;
     endpoint.announce();
-    Ok(export(listener, handle))
+    Ok(export(listener, series))
 }
 
-async fn export(listener: tokio::net::TcpListener, handle: PrometheusHandle) {
-    let upkeep = handle.clone();
+async fn export(listener: tokio::net::TcpListener, series: PeerSeries) {
+    let upkeep = series.clone();
     let upkeep = async move {
         loop {
             tokio::time::sleep(UPKEEP_INTERVAL).await;
@@ -332,7 +329,7 @@ async fn export(listener: tokio::net::TcpListener, handle: PrometheusHandle) {
             body: if path == "/health" {
                 "OK".to_owned()
             } else {
-                handle.render()
+                series.render()
             },
         }
     });
@@ -409,7 +406,8 @@ pub fn publish_health(report: &Report) {
     }
 }
 
-/// Pre-creates the peer-state gauges at zero so a configured peer that never
+/// Accepts metrics of `peer`, which are dropped for an address that is no
+/// configured peer, and pre-creates the peer-state gauges at zero so a configured peer that never
 /// reaches Established is still visible on a dashboard (as "down"), rather
 /// than having no series at all until its first Established/Terminated
 /// event. Call once per peer, after `install` — at daemon startup for every
@@ -417,11 +415,18 @@ pub fn publish_health(report: &Report) {
 /// before that peer's session task is spawned (so there is no session yet
 /// that could have already set `session_up` to a nonzero value).
 pub fn register_peer(peer: IpAddr) {
+    peer_series::add_peer(peer);
     let p = peer.to_string();
     metrics::gauge!("ironbgpd_bgp_session_up", "peer" => p.clone()).set(0.0_f64);
     metrics::gauge!("ironbgpd_bgp_adj_rib_in_prefixes", "peer" => p.clone()).set(0.0_f64);
     metrics::gauge!("ironbgpd_bgp_adj_rib_out_prefixes", "peer" => p).set(0.0_f64);
     set_session_without_capabilities(peer, false);
+}
+
+/// Removes every series of `peer`, in whichever crate it is recorded. What is
+/// still recorded for the peer afterwards goes nowhere ([`peer_series`]).
+pub fn remove_peer(peer: IpAddr) {
+    peer_series::remove_peer(peer);
 }
 
 /// Whether BGP sessions are being held until the controller has replayed

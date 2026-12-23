@@ -216,6 +216,9 @@ impl DaemonState {
         self.recompute_selection_deferral();
         // Nor can it keep the originated-route store unconfirmed (#501).
         self.confirm_store_if_every_peer_was_told();
+        // Last, under the state lock: whatever is recorded for the peer after
+        // this is dropped, and `AddPeer` waits for the lock.
+        crate::metrics::remove_peer(peer_ip);
         true
     }
 
@@ -1115,6 +1118,11 @@ pub(super) async fn run_command_processor<H, F, P>(
 
                 let (session_cfg, reconnect) = peer_session(&peer, &cfg, history, replay);
 
+                // Before the session and the listener can record anything of the
+                // peer, which would be dropped, and before the session can be
+                // Established — see `register_peer`'s doc comment.
+                crate::metrics::register_peer(peer.address);
+
                 // Before the peer can appear in incoming_senders (below).
                 if let Some(auth) = &session_cfg.tcp_md5 {
                     set_listener_key(&listener_keys, peer.address, auth.clone());
@@ -1141,10 +1149,6 @@ pub(super) async fn run_command_processor<H, F, P>(
                 crate::lock_timing::write_timed(&state, "peer_add")
                     .await
                     .add_defined_peer(&peer, update_sender);
-                // Pre-register metrics gauges before the session-event forwarding
-                // task (spawned below) can possibly deliver an Established event —
-                // see metrics.rs's `register_peer` doc comment for why this matters.
-                crate::metrics::register_peer(peer.address);
 
                 // Forward session events to the main event channel.
                 tokio::spawn(forward_events(handle, peer.address, event_tx.clone()));
