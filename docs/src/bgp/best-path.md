@@ -21,27 +21,21 @@ peers. It keeps everything it hears, then picks one
   cannot be reached, own AS in the path) drop out; ties are broken by AS_PATH
   length, ORIGIN, MED within one neighbouring AS, eBGP over iBGP, interior cost
   to the next hop, lowest BGP Identifier, lowest peer address.
-- Outline: ironbgp's own numbering of these steps and its two additions that
-  are not RFC 4271 steps (locally originated routes first; older eBGP route
-  preferred), from the
+- Outline: ironbgp's own numbering of these steps and its one addition that
+  is not an RFC 4271 step (locally originated routes first), from the
   [ironbgp-rib compliance table](../gen/rfc/ironbgp-rib.md).
 - Outline: how ironbgpd resolves next hops through the kernel routing table
   (`next_hop_table`), linking
   [crates/ironbgpd/README.md, Kernel routing tables](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#kernel-routing-tables).
 
-**Where ironbgp differs from other daemons.** ironbgp prefers the older of two
-otherwise equal eBGP routes before it compares BGP Identifiers. RFC 4271 has no
-such step, and ironbgpd has no setting to turn it off
-([#73](https://github.com/dbrucknr/ironbgp/issues/73)). Two consequences,
-measured beside BIRD, FRR and GoBGP
-([reference scenarios](../gen/results/headtohead.md#reference-scenarios---mode-reference)):
-
-- The route that arrived first stays best, whatever the identifiers. RFC 5004 §3
-  allows that. FRR and GoBGP do the same by default, and have a setting for
-  RFC 4271's order.
-- If the best route is announced again and now ties with an older one, ironbgp
-  moves to the older one. Neither RFC allows that: it is a defect. GoBGP does
-  the same by default; FRR keeps the route it had selected.
+**Where other daemons differ.** Between two external routes equal through
+interior cost, ironbgp follows RFC 4271: the lower BGP Identifier wins,
+whichever arrived first. FRR and GoBGP keep the route that arrived first by
+default, which RFC 5004 §3 allows, and have a setting for RFC 4271's order;
+ironbgp has no setting for RFC 5004's. So a new equal route with a lower
+identifier replaces the best path here and is announced to peers
+([ADR-108](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-108--best-path-selection-has-no-age-step-rfc-4271s-order-and-nothing-else-breaks-a-tie),
+[reference scenarios](../gen/results/headtohead.md#reference-scenarios---mode-reference)).
 
 ## The precise rules
 
@@ -66,5 +60,5 @@ Already verified against the RFC text, to be expanded:
   Identifier; lowest peer address.
 - Amendments to cite: RFC 4456 §9 (ORIGINATOR_ID as the identifier in (f), and
   shorter CLUSTER_LIST between (f) and (g)); RFC 8212 §3 (eBGP routes without an
-  import policy are not eligible); RFC 5065 §5.3 (confederations); RFC 5004 (the
-  route-age step ironbgp deviates on, #73).
+  import policy are not eligible); RFC 5065 §5.3 (confederations); RFC 5004
+  (optional, not implemented: keep the current best of two external paths).
