@@ -68,8 +68,8 @@ pub fn requires(id: &str, p: &Params, l: &Limits) -> String {
             l.rss_growth_pct, l.operating_days, l.rss_budget_factor
         ),
         RESOURCES => format!(
-            "Between the same thirds, open descriptors grow by at most {} and threads by at most {}. Nothing is left to send at the end of a quiet phase. No origination is refused. The state directory stays under {} bytes and holds no route store.",
-            l.fd_growth, l.thread_growth, l.state_bytes
+            "Between the same thirds, open descriptors grow by at most {} and threads by at most {}, and the shared attribute sets at rest by at most {} (when the build publishes them). Nothing is left to send at the end of a quiet phase. No origination is refused. The state directory stays under {} bytes and holds no route store.",
+            l.fd_growth, l.thread_growth, l.structure_growth, l.state_bytes
         ),
         LOGS => "Every WARN and ERROR type is on the reviewed list, within its count; no line was lost; every line can be read.".into(),
         PROCESS => "ironbgpd starts once, never panics, loses no task, and exits 0 when stopped at the end.".into(),
@@ -101,6 +101,11 @@ pub struct CycleRow {
     pub peak_rss: Option<f64>,
     pub fds: Option<f64>,
     pub threads: Option<f64>,
+    /// `ironbgpd_rib_shared_attribute_sets` at rest, when the build has it.
+    pub shared_sets: Option<f64>,
+    /// `ironbgpd_rib_peer_slots` at rest, in use plus allocated, when the
+    /// build has it.
+    pub peer_slots: Option<f64>,
     /// CPU seconds per second in the steady phase.
     pub steady_cpu: Option<f64>,
     /// The oldest change waiting to be sent, worst in the cycle, in seconds.
@@ -932,6 +937,8 @@ fn cycles(phases: &[Phase], samples: &[&Sample]) -> Vec<CycleRow> {
             row.rest_rss = median(&values(from, p.end, rec::RSS));
             row.fds = median(&values(from, p.end, rec::FDS));
             row.threads = median(&values(from, p.end, rec::THREADS));
+            row.shared_sets = median(&values(from, p.end, rec::SHARED_SETS));
+            row.peer_slots = median(&values(from, p.end, rec::PEER_SLOTS));
         } else {
             let peak = values(p.start, p.end, rec::RSS)
                 .into_iter()
@@ -1044,6 +1051,31 @@ fn grow(
         let Some(g) = out.need(RESOURCES, column(cycles, phases, pick)) else {
             continue;
         };
+        let bad = if g.growth > limit {
+            vec![format!("grew by {}, over {limit}", g.growth)]
+        } else {
+            vec![]
+        };
+        out.check(RESOURCES, what, format!("{} to {}", g.first, g.last), &bad);
+        all.insert(what.to_owned(), g);
+    }
+    // Structure counts the daemon publishes, when its build has them: at
+    // rest the table is the same in every cycle, and so must they be.
+    let structures: [(&str, &str, Pick); 2] = [
+        ("shared attribute sets", rec::SHARED_SETS, |c| c.shared_sets),
+        ("Loc-RIB peer slots", rec::PEER_SLOTS, |c| c.peer_slots),
+    ];
+    for (what, metric, pick) in structures {
+        if cycles.iter().all(|c| pick(c).is_none()) {
+            out.notes.push(format!(
+                "Not judged: {what} (`{metric}`), which this build does not publish."
+            ));
+            continue;
+        }
+        let Some(g) = out.need(RESOURCES, column(cycles, phases, pick)) else {
+            continue;
+        };
+        let limit = l.structure_growth;
         let bad = if g.growth > limit {
             vec![format!("grew by {}, over {limit}", g.growth)]
         } else {

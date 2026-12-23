@@ -1423,6 +1423,9 @@ UPDATE decoder or `AdjRibIn::insert`). That would share sets across UPDATEs and 
 puts a lookup on the receive path and a peer could fill it with distinct sets, so it needs
 its own bound and measurement. Not decided; the origination-only deployment does not need it.
 
+*Amendment 2026-12-22 (ADR-104):* decided. Received routes are interned too, by a second
+interner of the same type, with a heartbeat "settle" added to the eviction rule.
+
 ---
 
 ## ADR-026 — A `retain` shutdown closes a Graceful Restart peer without "N" with no NOTIFICATION
@@ -8314,3 +8317,160 @@ limit should follow from this, not be raised to pass.
   `Mutant::StaleWithdrawalsUnbounded` (more owed than the bound), `Mutant::StaleWindowNeverCloses`
   (an UPDATE after End-of-RIB), and in `ironbgp-rib` `Mutant::StaleShadowsRoute` (a route
   announced again owes its withdrawal).
+
+---
+
+## ADR-104 — Received routes share one attribute set per distinct value, across UPDATEs and peers
+
+**Date:** 2026-12-22  
+**Status:** Accepted (#506, memory study of 2026-12-22). Settles ADR-025's open question.
+
+### Context
+
+Every route of one UPDATE shares one `RareAttrs` (communities, large and extended
+communities, CLUSTER_LIST, AGGREGATOR, OTC, unknown attributes), and its Adj-RIB-In,
+Loc-RIB and Adj-RIB-Out copies share it. UPDATEs with equal values each made their own.
+With a full table from 8 peers the study counted 958,378 sets (168 bytes each, plus their
+vectors: 153.5 MiB, 8.1% of the heap) holding 224,350 distinct values, 253,214 when counted
+per peer. Communities repeat across UPDATEs and across peers; whole attribute sets and
+AS_PATHs do not (every eBGP peer's paths start with its own AS), so only the rare
+attributes are worth sharing beyond the UPDATE.
+
+### Decision
+
+1. **Where.** `process_update` passes each UPDATE's set through
+   `DaemonState::received_attrs`, a `RareAttrsInterner` (ADR-025) separate from the
+   originated one, before building its routes: one lookup per UPDATE, not per route.
+   Daemon-wide, not per peer: the study found 11% fewer distinct values that way, and a set
+   is attribute values only, nothing about its source.
+2. **What is shared.** The set as received. A route that import policy changes copies it
+   first (`Arc::make_mut`; the interner's own reference guarantees a copy), and that copy
+   is not interned. The Adj-RIB-In always holds the received set, so the policy's copy
+   never reaches another route.
+3. **Counting work.** Every route an UPDATE names counts toward the next sweep, as do the
+   routes deleted at a session's end (`delete_connection_routes`), a family flush and a
+   Graceful Restart sweep (End-of-RIB or Restart Time). The sweep runs after each UPDATE
+   when due, by ADR-025's rule, so the interner keeps its bound: after a batch, fewer than
+   1,024 entries or fewer than twice the sets in use at the last sweep.
+4. **Settling.** A sweep right after an UPDATE can find a set still referenced by a table
+   that lets go of it later: an Adj-RIB-Out updated when its peer is sent the change, or a
+   session's tables, dropped off the lock (`retire_off_lock`). The next sweep due by count
+   may then be far off. So the heartbeat asks `settle_due()` under its read lock: true once
+   there has been interner work since the last settle and none since the previous
+   heartbeat. A settle sweeps one eighth of the table under the write lock (the table is
+   split into 64 shards by hash, and a settle sweeps 8), and a pass over all of it is due on
+   each quiet heartbeat until it is done (`SETTLE_TICKS`, 8): measured in release at
+   224,350 sets, every one in use, 0.23 ms a settle, against 1.6 ms for a whole sweep. Work
+   during a pass restarts it. A table can hold a set longer
+   than that (an Adj-RIB-Out whose peer is not reading), and its letting go is not work
+   the interner sees, so while the interner holds entries it settles again on quiet
+   heartbeats: after 1, then after twice as many each time a retry frees nothing, at most
+   `SETTLE_RETRY_MAX` (64) apart, and after 1 again once one frees something. Once routes
+   stop changing, within 9 heartbeats of the last holder letting go (72 at most), the
+   interner holds only sets in use; under continuous churn it never settles and the count
+   rule applies. A retry is a pass, an eighth of the table a heartbeat.
+5. **Observability.** `ironbgpd_rib_shared_attribute_sets{kind}` (received, originated) each
+   heartbeat. The soak judge requires it not to grow between rest phases.
+6. **Checks.** With the `invariants` feature, every Adj-RIB-In route's set must be the
+   interned allocation for its value (`RareAttrsInterner::holds`); a violation is logged at
+   ERROR and panics. Each heartbeat checks 8,192 routes of one Adj-RIB-In in turn, under the
+   read lock; the whole walk runs one heartbeat in 64 when the tables hold at most 100,000
+   routes (`ironbgp_rib::invariants`).
+
+### Options considered
+
+- **Per-peer interners.** 13% more sets, and a peer's interner could be dropped with it; but
+  the daemon-wide one is freed the same way by its sweep, so nothing gained.
+- **Intern every route after import policy.** Would also share policy-changed sets (an
+  import policy that adds a community to a whole table), at one lookup per route instead of
+  per UPDATE. Not measured; the study's workload has no import policy. Left open.
+- **`Weak` entries.** As in ADR-025: a dead `Weak` pins its allocation, so a sweep is needed
+  anyway.
+- **Sweep only on the heartbeat.** Simpler, but a sweep of 224,000 entries every second of
+  churn, under the write lock; the count rule makes it O(1) per route amortized.
+
+### Consequences
+
+- About 16 bytes per route-peer at 8 full-table peers (the study's counts: 734,000 fewer
+  sets of about 192 bytes each with their vectors, about 134 MiB); measured per route in
+  `crates/ironbgp-rib/tests/memory_received_attrs.rs`, 192 to 0.7 bytes for one-route
+  UPDATEs over 64 distinct values.
+- One hash lookup per UPDATE on the receive path. A peer sending ever-new values grows the
+  interner only with the routes it holds: an unused set is freed by the next sweep or settle.
+- No change in what is selected, stored or sent. A differential test drives a daemon with
+  the interner and one without it through the same random announcements, withdrawals,
+  session losses with and without Graceful Restart, End-of-RIBs and policy re-runs, with
+  import and export policies that rewrite communities, and requires the same Adj-RIBs-In,
+  Loc-RIB candidates and best routes, attribute values included, and the same UPDATEs per
+  prefix to every peer (`daemon/received_interning_tests.rs`).
+
+## ADR-105 — Loc-RIB candidates name their peer by a reused 4-byte index, and one candidate is stored inline
+
+**Date:** 2026-12-22  
+**Status:** Accepted (#506, memory study of 2026-12-22). Amends ADR-050's rejection of an
+inline candidate.
+
+### Context
+
+Each Loc-RIB prefix held its candidates in a `Vec<(PeerId, Arc<Route>)>`: a `PeerId` is
+the peer's address, 17 bytes, so a candidate took 32 after padding, and every prefix,
+even one with a single candidate, had a list allocation of its own. ADR-050 rejected
+storing one candidate inline because, with 32-byte candidates, it grew every map bucket
+by 8 bytes. At 8 full-table peers the candidate lists were the largest Loc-RIB structure
+in the study's profile. A second map, `held: AHashMap<PeerId, usize>`, counted each
+peer's candidates.
+
+### Decision
+
+1. **A peer index.** Each Loc-RIB has a `PeerSlots` registry (`ironbgp-rib/src/
+   peer_slots.rs`): slots holding a peer, its candidate count and a generation, a map from
+   peer to slot, and a free list. A candidate is `(PeerIdx, Arc<Route>)`, 16 bytes. The
+   slot's count replaces `held`.
+2. **Reuse without ABA.** A peer is given a slot when it stores its first candidate and
+   gives it back when its last goes, never earlier. A slot is therefore reused only when
+   no candidate names it, so a candidate can never be attributed to a later tenant. The
+   generation is raised at each release, for checks and tests. Debug assertions refuse to
+   read a free slot or to remove from an empty one.
+3. **Selection reads identity, not the index.** `select` passes each candidate's `&PeerId`
+   from its slot to `select_best_among`, so RFC 4271 §9.1.2.2 (f) and (g) and the RFC
+   4456 §9 ORIGINATOR_ID substitution see the same values as before. Index order follows
+   the order peers first stored routes and means nothing.
+4. **One candidate inline.** `SmallVec<[(PeerIdx, Arc<Route>); 1]>` (with `union`) is 24
+   bytes, as the `Vec` was, so the map bucket keeps its size; the winner index uses a
+   `u32::MAX` sentinel instead of `Option<u32>`. A list shrinks back inline when one
+   candidate is left.
+5. **The public API is unchanged.** `best_peer`, `candidates`, `candidate_count`,
+   `best_win_count` and `BestPathChange` still speak `PeerId`; the index stays inside the
+   crate.
+6. **Observability and checks.** `LocRib::peer_slots()` is published as
+   `ironbgpd_rib_peer_slots{afi, state=in_use|allocated}` each heartbeat and judged by
+   the soak (no growth at rest). `LocRib::consistency()` recounts the candidates naming
+   each slot against its count, the mapping and the free list; with the `invariants`
+   feature the daemon runs it one heartbeat in 64 on tables of at most 100,000 prefixes
+   (it is O(table) under the read lock: 0.67 s at 1M prefixes from 4 peers, release build),
+   and on other heartbeats `consistency_slice`, which checks that the candidates of 8,192
+   prefixes name slots in use that map back to them; it logs a violation at ERROR and
+   panics (`ironbgp_rib::invariants`).
+
+### Options considered
+
+- **A generation tag in each candidate.** Would detect a stale index rather than prevent
+  it, at 4 more bytes per candidate. Prevention by releasing only at zero costs nothing.
+- **A daemon-wide peer index.** One registry instead of one per Loc-RIB, but its slots
+  would be released only when both families let go, and the IPv4 and IPv6 tables would
+  share state they do not otherwise share.
+- **`u16` indices.** Would not make the candidate smaller (the `Arc` aligns it to 8).
+
+### Consequences
+
+- At 20,000 prefixes (dhat, requested bytes, `crates/ironbgp-rib/tests/memory_per_prefix.rs`):
+  a Loc-RIB with one candidate a prefix is 81.6 bytes a prefix for IPv4 (113.6 before),
+  129 for the IPv6 mix (161) and 122 for random /128s (154). With 8 peers each sending
+  every route, 26.2 bytes a route-peer (42.2 before). The test's budgets fail the old
+  lists as a negative control.
+- Selection maps an index to its peer through the slot vector, one indexed load per
+  candidate.
+- `ironbgp-rib/src/model.rs` keeps the structure it replaced as a reference model; a
+  property test and the `loc_rib_peer_index` fuzz target compare the two through
+  announcements, withdrawals, session losses, slot reuse, Graceful Restart stale marking
+  and sweeps, and next hops that change.

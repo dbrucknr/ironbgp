@@ -578,6 +578,41 @@ fn descriptor_growth_and_a_store_fail_resources() {
     fails_only("backlog", &backlog, judge::RESOURCES);
 }
 
+/// Shared attribute sets that do not return to their level at rest fail
+/// resources; a steady count passes, and a build without the metric is not
+/// judged on it.
+#[test]
+fn shared_sets_that_grow_at_rest_fail_resources() {
+    let grow = Change {
+        sample: Some(|i, s| s["daemon"][rec::SHARED_SETS] = json!(3 + i / 20)),
+        ..Change::default()
+    };
+    fails_only("sets-grow", &grow, judge::RESOURCES);
+    let steady = Change {
+        sample: Some(|_, s| s["daemon"][rec::SHARED_SETS] = json!(3)),
+        ..Change::default()
+    };
+    let r = run("sets-steady", &steady);
+    assert!(judged(&r.dir).passed);
+}
+
+/// Peer slots that grow at rest fail resources, as a slot never freed
+/// after a peer's routes go would; a steady count passes.
+#[test]
+fn peer_slots_that_grow_at_rest_fail_resources() {
+    let grow = Change {
+        sample: Some(|i, s| s["daemon"][rec::PEER_SLOTS] = json!(4 + i / 20)),
+        ..Change::default()
+    };
+    fails_only("slots-grow", &grow, judge::RESOURCES);
+    let steady = Change {
+        sample: Some(|_, s| s["daemon"][rec::PEER_SLOTS] = json!(4)),
+        ..Change::default()
+    };
+    let r = run("slots-steady", &steady);
+    assert!(judged(&r.dir).passed);
+}
+
 #[test]
 fn a_reset_fails_sessions_from_each_side() {
     let daemon = Change {

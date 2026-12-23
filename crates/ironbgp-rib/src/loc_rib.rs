@@ -11,6 +11,7 @@ use crate::{
     growing::GrowingMap,
     oracle::NextHopOracle,
     peer::PeerId,
+    peer_slots::{PeerIdx, PeerSlots},
     resolution_watch::ResolutionWatch,
     route::Route,
 };
@@ -87,9 +88,9 @@ enum BestTransition {
     /// A selected route existed and none does now (RFC 4271 §9.2 "newly
     /// unfeasible routes for which there is no replacement route").
     Lost,
-    /// `PeerId`'s route is now selected and differs from what was selected
+    /// That peer's route is now selected and differs from what was selected
     /// before — a new winner, or the same winner with replaced attributes.
-    Selected(PeerId),
+    Selected(PeerIdx),
 }
 
 impl BestTransition {
@@ -100,7 +101,11 @@ impl BestTransition {
     /// content changed (RFC 4271 §3.1: "Changing the attribute(s) of a route
     /// is accomplished by advertising a replacement route"), so the
     /// transition is `Selected`, not `Kept`.
-    fn between(previous: Option<PeerId>, next: Option<PeerId>, replaced: Option<PeerId>) -> Self {
+    fn between(
+        previous: Option<PeerIdx>,
+        next: Option<PeerIdx>,
+        replaced: Option<PeerIdx>,
+    ) -> Self {
         match (previous, next) {
             (None, None) => Self::NeverSelected,
             (Some(_), None) => Self::Lost,
@@ -225,12 +230,13 @@ pub struct LocRib<A: IpAddress> {
     /// Which prefixes depend on which next hop, and the re-runs owed after a
     /// change in how next hops resolve ([`reresolve`](Self::reresolve)).
     watch: ResolutionWatch<A>,
-    /// How many candidates each peer has. A peer with none has no entry, so
-    /// the map is bounded by the number of peers. Lets
-    /// [`withdraw_peer`](Self::withdraw_peer) return at once for a peer that
-    /// contributed nothing, and stop once it has found all a peer did
-    /// (ADR-071).
-    held: AHashMap<PeerId, usize>,
+    /// Each candidate's peer as a 4-byte index (ADR-105), and how many
+    /// candidates each peer has. A peer with none has no slot in use, and
+    /// slots are reused, so they are bounded by the number of peers. The
+    /// count lets [`withdraw_peer`](Self::withdraw_peer) return at once for
+    /// a peer that contributed nothing, and stop once it has found all a peer
+    /// did (ADR-071).
+    peers: PeerSlots,
 }
 
 impl<A: IpAddress> LocRib<A> {
@@ -241,7 +247,7 @@ impl<A: IpAddress> LocRib<A> {
             candidates: GrowingMap::new(),
             best: BestTable::new(),
             watch: ResolutionWatch::new(),
-            held: AHashMap::new(),
+            peers: PeerSlots::default(),
         }
     }
 
@@ -290,6 +296,7 @@ impl<A: IpAddress> LocRib<A> {
             Arc::make_mut(&mut route).nlri = key.nlri();
         }
         let next_hop = route.next_hop;
+        let idx = self.peers.find_or_assign(peer);
         let entry = self.candidates.get_or_insert_with(key, Candidates::default);
         let previous = entry.winner();
         // The watch links a prefix to a next hop exactly while one of its
@@ -299,7 +306,7 @@ impl<A: IpAddress> LocRib<A> {
         // large as the table (#522).
         let linked =
             next_hop.is_some_and(|nh| entry.routes().iter().any(|(_, r)| r.next_hop == Some(nh)));
-        let replaced = entry.upsert(peer, route).map(|old| old.next_hop);
+        let replaced = entry.upsert(idx, route).map(|old| old.next_hop);
         #[cfg(test)]
         let linked = if crate::mutants::active(crate::mutants::Mutant::LinkCheckSeesNewCandidate) {
             next_hop.is_some_and(|nh| entry.routes().iter().any(|(_, r)| r.next_hop == Some(nh)))
@@ -307,7 +314,7 @@ impl<A: IpAddress> LocRib<A> {
             linked
         };
         if replaced.is_none() {
-            *self.held.entry(peer).or_insert(0) += 1;
+            self.peers.add(idx);
         }
         #[cfg(test)]
         let replaced = if crate::mutants::active(crate::mutants::Mutant::ReplaceKeepsOldNextHopLink)
@@ -329,7 +336,7 @@ impl<A: IpAddress> LocRib<A> {
         }
         if crate::mutants::active(crate::mutants::Mutant::PrefixLookedUpAgain) {
             let next = self.recompute_best(key, previous, oracle);
-            return self.change_for(key, BestTransition::between(previous, next, Some(peer)));
+            return self.change_for(key, BestTransition::between(previous, next, Some(idx)));
         }
         // Selection, and the change it makes, run on the entry in hand:
         // looking the prefix up again for each was a further search of a
@@ -341,11 +348,12 @@ impl<A: IpAddress> LocRib<A> {
             oracle,
             &mut self.watch,
             &mut self.best,
+            &self.peers,
         );
         change_in(
             Some(entry),
             key,
-            BestTransition::between(previous, next, Some(peer)),
+            BestTransition::between(previous, next, Some(idx)),
         )
     }
 
@@ -378,19 +386,21 @@ impl<A: IpAddress> LocRib<A> {
         key: CanonicalNlri<A>,
         oracle: &dyn NextHopOracle,
     ) -> BestPathChange<A> {
+        // A peer with no slot has no candidate anywhere.
+        let Some(idx) = self.peers.find(peer) else {
+            return BestPathChange::Unchanged;
+        };
         let Some(entry) = self.candidates.get_mut(&key) else {
             return BestPathChange::Unchanged;
         };
         let previous = entry.winner();
-        let Some(removed) = entry.remove(peer) else {
+        let Some(removed) = entry.remove(idx) else {
             return BestPathChange::Unchanged;
         };
-        if let Some(count) = self.held.get_mut(&peer) {
-            *count -= 1;
-            if *count == 0 {
-                self.held.remove(&peer);
-            }
-        }
+        // Its last candidate gone, the slot is free for another peer. Nothing
+        // names it any more: `previous`, if it is `idx`, is only compared and
+        // its win count taken back below, before any slot is assigned again.
+        self.peers.remove(idx);
         if let Some(old) = removed.next_hop
             && !entry.routes().iter().any(|(_, r)| r.next_hop == Some(old))
         {
@@ -414,6 +424,7 @@ impl<A: IpAddress> LocRib<A> {
             oracle,
             &mut self.watch,
             &mut self.best,
+            &self.peers,
         );
         change_in(
             Some(entry),
@@ -473,10 +484,13 @@ impl<A: IpAddress> LocRib<A> {
         if crate::mutants::active(crate::mutants::Mutant::WithdrawPeerTrustsLikely) {
             return changes;
         }
+        let Some(idx) = self.peers.find(*peer) else {
+            return changes;
+        };
         let affected: Vec<CanonicalNlri<A>> = self
             .candidates
             .iter()
-            .filter(|(_, entry)| entry.routes().iter().any(|(p, _)| p == peer))
+            .filter(|(_, entry)| entry.routes().iter().any(|(p, _)| *p == idx))
             .map(|(key, _)| *key)
             .collect();
         changes.extend(
@@ -490,7 +504,7 @@ impl<A: IpAddress> LocRib<A> {
     /// How many prefixes `peer` has a candidate for. O(1).
     #[must_use]
     pub fn candidate_count(&self, peer: &PeerId) -> usize {
-        self.held.get(peer).copied().unwrap_or(0)
+        self.peers.held(*peer)
     }
 
     /// Returns the current best route for `nlri`, if any.
@@ -507,6 +521,7 @@ impl<A: IpAddress> LocRib<A> {
     #[must_use]
     pub fn best_peer(&self, nlri: &Nlri<A>) -> Option<PeerId> {
         self.winner(CanonicalNlri::new(*nlri))
+            .map(|idx| self.peers.peer(idx))
     }
 
     /// Returns how many prefixes currently have `peer` as their best-path
@@ -519,7 +534,9 @@ impl<A: IpAddress> LocRib<A> {
     /// `get_peer`) use this instead of walking a full table per peer.
     #[must_use]
     pub fn best_win_count(&self, peer: &PeerId) -> usize {
-        self.best.win_count(*peer)
+        self.peers
+            .find(*peer)
+            .map_or(0, |idx| self.best.win_count(idx))
     }
 
     /// Audits the incremental win counts, and the per-peer candidate counts,
@@ -529,13 +546,69 @@ impl<A: IpAddress> LocRib<A> {
     /// drift through the public API, and this is how that is verified.
     #[must_use]
     pub fn best_win_counts_consistent(&self) -> bool {
-        let mut held: AHashMap<PeerId, usize> = AHashMap::new();
+        self.consistency().is_ok()
+    }
+
+    /// [`best_win_counts_consistent`](Self::best_win_counts_consistent),
+    /// saying what is wrong: the peer slots against a recount of the
+    /// candidates naming each (so no candidate names a free slot, and a slot
+    /// is free exactly when nothing names it), and the win counts and order
+    /// against the winners. O(table).
+    ///
+    /// # Errors
+    ///
+    /// What does not match.
+    pub fn consistency(&self) -> Result<(), String> {
+        let mut held: AHashMap<PeerIdx, usize> = AHashMap::new();
         for (_, entry) in self.candidates.iter() {
             for (peer, _) in entry.routes() {
                 *held.entry(*peer).or_insert(0) += 1;
             }
         }
-        held == self.held && self.best.consistent_with(&self.candidates)
+        self.peers.consistent_with(&held)?;
+        if self.best.consistent_with(&self.candidates) {
+            Ok(())
+        } else {
+            Err("win counts or order differ from a recount of the winners".into())
+        }
+    }
+
+    /// A bounded part of [`consistency`](Self::consistency), for a check run
+    /// often on a large table: the candidates of [`invariants::SLICE`]
+    /// prefixes, from slice `round` on (successive rounds cover the table),
+    /// each name a slot in use whose peer maps back to it. No recount, so a
+    /// wrong count shows only once it frees a slot still named.
+    ///
+    /// # Errors
+    ///
+    /// What the first inconsistency found is.
+    ///
+    /// [`invariants::SLICE`]: crate::invariants::SLICE
+    pub fn consistency_slice(&self, round: u64) -> Result<(), String> {
+        use crate::invariants::{SLICE, slice_start};
+        let start = slice_start(round, self.candidates.len());
+        for (_, entry) in self.candidates.iter().skip(start).take(SLICE) {
+            for (peer, _) in entry.routes() {
+                self.peers.in_use_by_one_peer(*peer)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Counts one more candidate for `peer` than it holds, so that
+    /// [`consistency`](Self::consistency) fails: for the negative controls of
+    /// checks built on it. Not for use outside tests.
+    #[doc(hidden)]
+    pub fn corrupt_peer_slot_for_test(&mut self, peer: &PeerId) {
+        let idx = self.peers.find(*peer).expect("the peer holds a candidate");
+        self.peers.add(idx);
+    }
+
+    /// Peer slots in use, and allocated: how many peers hold candidates now,
+    /// and the most that have at once (ADR-105).
+    #[must_use]
+    pub fn peer_slots(&self) -> (usize, usize) {
+        (self.peers.in_use(), self.peers.allocated())
     }
 
     /// Iterates over all `(prefix, best_route)` pairs, in the order of
@@ -618,7 +691,7 @@ impl<A: IpAddress> LocRib<A> {
             .get(&key)?
             .routes()
             .iter()
-            .map(|(p, r)| (*p, r.as_ref()))
+            .map(|(p, r)| (self.peers.peer(*p), r.as_ref()))
             .collect();
         if routes.is_empty() {
             None
@@ -661,7 +734,7 @@ impl<A: IpAddress> LocRib<A> {
     }
 
     /// The peer winning `key`, if any.
-    fn winner(&self, key: CanonicalNlri<A>) -> Option<PeerId> {
+    fn winner(&self, key: CanonicalNlri<A>) -> Option<PeerIdx> {
         self.candidates.get(&key).and_then(Candidates::winner)
     }
 
@@ -737,7 +810,7 @@ impl<A: IpAddress> LocRib<A> {
 
     /// `peer`'s candidate for `key`, if it has one.
     fn candidate(&self, key: CanonicalNlri<A>, peer: PeerId) -> Option<&Route<A>> {
-        self.candidates.get(&key)?.get(peer)
+        self.candidates.get(&key)?.get(self.peers.find(peer)?)
     }
 
     /// Maps a [`BestTransition`] for `key` to the public [`BestPathChange`].
@@ -759,9 +832,9 @@ impl<A: IpAddress> LocRib<A> {
     fn recompute_best(
         &mut self,
         key: CanonicalNlri<A>,
-        previous: Option<PeerId>,
+        previous: Option<PeerIdx>,
         oracle: &dyn NextHopOracle,
-    ) -> Option<PeerId> {
+    ) -> Option<PeerIdx> {
         let Some(entry) = self.candidates.get_mut(&key) else {
             debug_assert!(previous.is_none(), "a winner without candidates");
             let before = oracle.generation();
@@ -775,6 +848,7 @@ impl<A: IpAddress> LocRib<A> {
             oracle,
             &mut self.watch,
             &mut self.best,
+            &self.peers,
         )
     }
 }
@@ -806,23 +880,47 @@ fn change_in<A: IpAddress>(
 fn select<A: IpAddress>(
     entry: &mut Candidates<A>,
     key: CanonicalNlri<A>,
-    previous: Option<PeerId>,
+    previous: Option<PeerIdx>,
     oracle: &dyn NextHopOracle,
     watch: &mut ResolutionWatch<A>,
     best: &mut BestTable<A>,
-) -> Option<PeerId> {
+    peers: &PeerSlots,
+) -> Option<PeerIdx> {
     let before = oracle.generation();
     // The prefix's candidates are compared in place: this runs on every
     // insert and withdrawal, and copying k routes each time made a
-    // full-table load cost O(k²) per prefix.
+    // full-table load cost O(k²) per prefix. Each is compared with its
+    // peer's address, which the final tie-breakers read (RFC 4271
+    // §9.1.2.2), never its index, whose order means nothing.
     let routes = entry.routes();
-    let winner =
-        select_best_among(routes.iter().map(|(p, r)| (p, r.as_ref())), oracle).map(|(peer, _)| {
-            routes
-                .iter()
-                .position(|(p, _)| *p == peer)
-                .expect("the winner is a candidate")
-        });
+    #[cfg(test)]
+    let stand_ins: Vec<PeerId> = routes
+        .iter()
+        .map(|(p, _)| {
+            if crate::mutants::active(crate::mutants::Mutant::SelectionComparesIndices) {
+                let n = u32::try_from(p.get()).expect("few peers");
+                PeerId::new(std::net::IpAddr::V4(std::net::Ipv4Addr::from(n)))
+            } else {
+                *peers.peer_ref(*p)
+            }
+        })
+        .collect();
+    #[cfg(test)]
+    let id = |i: usize| &stand_ins[i];
+    #[cfg(not(test))]
+    let id = |i: usize| peers.peer_ref(routes[i].0);
+    let winner = select_best_among(
+        routes
+            .iter()
+            .enumerate()
+            .map(|(i, (_, r))| (id(i), r.as_ref())),
+        oracle,
+    )
+    .map(|(peer, _)| {
+        (0..routes.len())
+            .find(|&i| *id(i) == peer)
+            .expect("the winner is a candidate")
+    });
     watch.evaluated(key, before, oracle.generation());
     best.set(key, entry, previous, winner);
     entry.winner()
@@ -1028,6 +1126,34 @@ mod tests {
         assert_eq!(rib.len(), 0);
     }
 
+    /// The corruption the daemon's negative control uses is seen by the
+    /// audit.
+    #[test]
+    fn a_corrupted_peer_slot_fails_the_audit() {
+        let mut rib: LocRib<Ipv4Addr> = LocRib::new();
+        rib.insert(peer(1), route("10.0.0.0/8"), &AlwaysReachable);
+        assert_eq!(rib.consistency(), Ok(()));
+        rib.corrupt_peer_slot_for_test(&peer(1));
+        assert!(rib.consistency().is_err());
+    }
+
+    /// ADR-105: a prefix's only candidate is stored inline, a second spills
+    /// the list to the heap, and removing it brings the list back inline.
+    #[test]
+    fn one_candidate_is_held_inline() {
+        let mut rib: LocRib<Ipv4Addr> = LocRib::new();
+        let n = nlri("10.0.0.0/8");
+        let key = CanonicalNlri::new(n);
+        rib.insert(peer(1), route("10.0.0.0/8"), &AlwaysReachable);
+        assert!(rib.candidates.get(&key).unwrap().inline());
+        rib.insert(peer(2), route("10.0.0.0/8"), &AlwaysReachable);
+        assert!(!rib.candidates.get(&key).unwrap().inline());
+        rib.withdraw(&peer(1), &n, &AlwaysReachable);
+        assert!(rib.candidates.get(&key).unwrap().inline());
+        assert_eq!(rib.best_peer(&n), Some(peer(2)));
+        assert!(rib.best_win_counts_consistent());
+    }
+
     #[test]
     fn test_recompute_best_clears_best_when_candidates_empty() {
         // Covers the defensive else-branch in recompute_best where select_best
@@ -1041,9 +1167,11 @@ mod tests {
 
         let key = CanonicalNlri::new(n);
         let previous = rib.best_peer(&n);
-        rib.candidates.get_mut(&key).unwrap().remove(peer(1));
+        let idx = rib.peers.find(peer(1)).unwrap();
+        let previous = previous.map(|_| idx);
+        rib.candidates.get_mut(&key).unwrap().remove(idx);
         // As `withdraw_key` does with the candidate it removes.
-        rib.held.remove(&peer(1));
+        rib.peers.remove(idx);
         rib.recompute_best(key, previous, &AlwaysReachable);
 
         assert!(rib.best(&n).is_none());
@@ -1755,7 +1883,8 @@ mod tests {
         assert!(rib.best_win_counts_consistent());
 
         let mut held_off = rib.clone();
-        *held_off.held.get_mut(&peer(2)).unwrap() += 1;
+        let two = held_off.peers.find(peer(2)).unwrap();
+        held_off.peers.add(two);
         assert!(
             !held_off.best_win_counts_consistent(),
             "a candidate count one too high"
@@ -1763,9 +1892,12 @@ mod tests {
 
         let mut wins_off = rib.clone();
         let key = CanonicalNlri::new(nlri("10.0.0.0/8"));
-        wins_off
-            .best
-            .set(key, &mut Candidates::default(), Some(peer(1)), None);
+        wins_off.best.set(
+            key,
+            &mut Candidates::default(),
+            rib.peers.find(peer(1)),
+            None,
+        );
         assert!(
             !wins_off.best_win_counts_consistent(),
             "peer 1's win dropped"
@@ -1848,7 +1980,7 @@ mod tests {
 
     #[test]
     fn test_best_transition_truth_table() {
-        let (a, b) = (peer(1), peer(2));
+        let (a, b) = (PeerIdx::from_raw(0), PeerIdx::from_raw(1));
         let cases = [
             // previous, next, replaced => expected
             (None, None, None, BestTransition::NeverSelected),
@@ -1965,3 +2097,72 @@ mod tests {
 #[cfg(test)]
 #[path = "loc_rib_probe_tests.rs"]
 mod probe_tests;
+
+/// The bounded consistency check, and what [`LocRib::consistency`] costs at
+/// a full table, for the `invariants`
+/// feature's documentation. Run with `cargo test --release -p ironbgp-rib
+/// --lib -- --ignored --nocapture consistency_cost`.
+#[cfg(test)]
+mod consistency_checks {
+    use std::{
+        net::{IpAddr, Ipv4Addr},
+        sync::Arc,
+        time::Instant,
+    };
+
+    use ironbgp_types::{AsPath, Nlri, Origin};
+
+    use crate::{
+        LocRib, PeerId, RouteBuilder,
+        invariants::SLICE,
+        mutants::{Mutant, activate},
+        oracle::AlwaysReachable,
+    };
+
+    fn route(i: u32) -> Arc<crate::Route<Ipv4Addr>> {
+        let nlri = Nlri::new(Ipv4Addr::from(0x0a00_0000 + (i << 8)), 24).unwrap();
+        Arc::new(RouteBuilder::new(nlri, Origin::Igp, AsPath::new()).build())
+    }
+
+    /// A slot freed while candidates still name it (the mutant): every
+    /// slice that reaches one of them fails, and over enough rounds one
+    /// does. Without the mutant every slice passes.
+    #[test]
+    fn slices_find_a_candidate_naming_a_free_slot() {
+        let a = PeerId::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
+        let n = 3 * u32::try_from(SLICE).unwrap();
+        let build = |rib: &mut LocRib<Ipv4Addr>| {
+            for i in 0..n {
+                rib.insert(a, route(i), &AlwaysReachable);
+            }
+            rib.withdraw(&a, &route(0).nlri, &AlwaysReachable);
+        };
+        let mut rib = LocRib::new();
+        build(&mut rib);
+        assert!((0..4).all(|r| rib.consistency_slice(r).is_ok()));
+        let mut rib = LocRib::new();
+        {
+            let _defect = activate(Mutant::PeerSlotFreedWhileHeld);
+            build(&mut rib);
+        }
+        assert!((0..4).any(|r| rib.consistency_slice(r).is_err()));
+        assert!(rib.consistency().is_err());
+    }
+
+    #[test]
+    #[ignore = "timing, for the record: run in release"]
+    fn consistency_cost() {
+        let mut rib = LocRib::new();
+        for i in 0..1_000_000u32 {
+            let nlri = Nlri::new(Ipv4Addr::from(0x0a00_0000 + (i << 8)), 24).unwrap();
+            let route = Arc::new(RouteBuilder::new(nlri, Origin::Igp, AsPath::new()).build());
+            for p in 0..4u8 {
+                let peer = PeerId::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, p + 1)));
+                rib.insert(peer, Arc::clone(&route), &AlwaysReachable);
+            }
+        }
+        let t = Instant::now();
+        assert_eq!(rib.consistency(), Ok(()));
+        println!("consistency at 1M prefixes x 4 peers: {:?}", t.elapsed());
+    }
+}

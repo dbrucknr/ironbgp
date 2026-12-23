@@ -62,6 +62,11 @@ pub struct Limits {
     /// Growth of open descriptors and of threads between similar phases.
     pub fd_growth: f64,
     pub thread_growth: f64,
+    /// Growth of the daemon's shared attribute sets (and other structure
+    /// counts that must return to their level at rest) between similar
+    /// phases. Absent from plans written before it: 0.
+    #[serde(default)]
+    pub structure_growth: f64,
     /// Bytes of ironbgpd's state directory. With
     /// `forwarding_state_after_crash = "replay"` there is no route store.
     pub state_bytes: u64,
@@ -94,6 +99,7 @@ impl Limits {
             operating_days: 30.0,
             fd_growth: 2.0,
             thread_growth: 2.0,
+            structure_growth: 0.0,
             state_bytes: 1024 * 1024,
             traffic_secs: 2.0,
             sample_gap: 3.0 * p.sample,

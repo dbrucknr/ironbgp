@@ -16,6 +16,7 @@ ironbgp-rpki    = { path = "../../crates/ironbgp-rpki", features = ["test-util"]
 ironbgp-bmp     = { path = "../../crates/ironbgp-bmp" }
 ironbgp-client  = { path = "../../crates/ironbgp-client" }
 ironbgp-sys     = { path = "../../crates/ironbgp-sys" }
+ironbgp-rib     = { path = "../../crates/ironbgp-rib", features = ["model"] }
 bytes              = "1"
 tokio-util         = { version = "0.7", features = ["codec"] }
 
@@ -104,5 +105,21 @@ path = "fuzz_targets/prefix_text.rs"
 test = false
 doc = false
 
+# The received-attribute interner against routes keeping their own sets
+# (ADR-104): values, aliasing under in-place rewrites, and release
+[[bin]]
+name = "rib_interner"
+path = "fuzz_targets/rib_interner.rs"
+test = false
+doc = false
+
 # Fuzz crates must not be part of the workspace.
 [workspace]
+
+# The Loc-RIB's peer index and inline candidate against the structure they
+# replaced (ADR-105): crates/ironbgp-rib/src/model.rs.
+[[bin]]
+name = "loc_rib_peer_index"
+path = "fuzz_targets/loc_rib_peer_index.rs"
+test = false
+doc = false

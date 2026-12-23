@@ -573,6 +573,7 @@ dependencies = [
  "crc32fast",
  "ironbgp-bmp",
  "ironbgp-client",
+ "ironbgp-rib",
  "ironbgp-rpki",
  "ironbgp-session",
  "ironbgp-sys",

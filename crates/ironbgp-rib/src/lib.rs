@@ -8,13 +8,18 @@ mod best_table;
 mod canonical;
 pub mod growing;
 mod intern;
+pub mod invariants;
 pub mod loc_rib;
+#[cfg(any(test, feature = "model"))]
+#[doc(hidden)]
+pub mod model;
 mod mutants;
 pub mod next_hop;
 pub mod oracle;
 pub mod outbound;
 
 mod peer;
+mod peer_slots;
 mod resolution_watch;
 mod route;
 pub mod unsent;
@@ -30,7 +35,7 @@ pub use adj_rib_in::AdjRibIn;
 pub use adj_rib_out::{
     AdjRibOut, DEFERRED_SEEN_MOST, InsertOutcome, Owed, Owes, StaleDeferred, StaleWithdrawal,
 };
-pub use intern::RareAttrsInterner;
+pub use intern::{RareAttrsInterner, SETTLE_RETRY_MAX, SETTLE_TICKS};
 pub use loc_rib::{BestPathChange, LocRib, RibView};
 pub use peer::PeerId;
 pub use route::{EffectiveRouterId, RareAttrs, Route, RouteBuilder, Staleness};

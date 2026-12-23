@@ -157,7 +157,7 @@ impl PeerHandle {
         hold: u16,
         record_arrivals: bool,
     ) -> io::Result<Self> {
-        Self::connect_inner(name, src, dst, my_as, hold, record_arrivals, false).await
+        Self::connect_inner(name, src, dst, my_as, hold, record_arrivals, false, &[]).await
     }
 
     /// [`connect`](Self::connect), also keeping every UPDATE body the daemon
@@ -173,9 +173,29 @@ impl PeerHandle {
         my_as: u32,
         hold: u16,
     ) -> io::Result<Self> {
-        Self::connect_inner(name, src, dst, my_as, hold, false, true).await
+        Self::connect_inner(name, src, dst, my_as, hold, false, true, &[]).await
     }
 
+    /// [`connect`](Self::connect), with `extra` capabilities in the OPEN
+    /// after the four-octet AS and IPv4 unicast ones: e.g. a Graceful Restart
+    /// capability (RFC 4724 §3), which makes the daemon retain this peer's
+    /// routes when the session is lost.
+    ///
+    /// # Errors
+    ///
+    /// As [`connect`](Self::connect).
+    pub async fn connect_with_capabilities(
+        name: &str,
+        src: Ipv4Addr,
+        dst: SocketAddr,
+        my_as: u32,
+        hold: u16,
+        extra: &[Capability],
+    ) -> io::Result<Self> {
+        Self::connect_inner(name, src, dst, my_as, hold, false, false, extra).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn connect_inner(
         name: &str,
         src: Ipv4Addr,
@@ -184,6 +204,7 @@ impl PeerHandle {
         hold: u16,
         record_arrivals: bool,
         capture_updates: bool,
+        extra: &[Capability],
     ) -> io::Result<Self> {
         let sock = TcpSocket::new_v4()?;
         sock.bind(SocketAddr::from((src, 0)))?;
@@ -193,7 +214,7 @@ impl PeerHandle {
 
         timeout(
             HANDSHAKE_TIMEOUT,
-            handshake(&mut rd, &mut wr, src, my_as, hold),
+            handshake(&mut rd, &mut wr, src, my_as, hold, extra),
         )
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "BGP handshake timed out"))??;
@@ -270,17 +291,20 @@ async fn handshake(
     router_id: Ipv4Addr,
     my_as: u32,
     hold: u16,
+    extra: &[Capability],
 ) -> io::Result<()> {
     let my_as_wire = u16::try_from(my_as).unwrap_or(AS_TRANS);
+    let mut capabilities = vec![
+        Capability::FourByteAsn(my_as),
+        Capability::MultiProtocol(AfiSafi::IPV4_UNICAST),
+    ];
+    capabilities.extend_from_slice(extra);
     let open = BgpMessage::Open(OpenMessage {
         version: 4,
         my_as: my_as_wire,
         hold_time: hold,
         bgp_id: router_id,
-        capabilities: vec![
-            Capability::FourByteAsn(my_as),
-            Capability::MultiProtocol(AfiSafi::IPV4_UNICAST),
-        ],
+        capabilities,
     });
     wr.write_all(&open.encode()).await?;
 
