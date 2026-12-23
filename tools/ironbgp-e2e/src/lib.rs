@@ -200,36 +200,68 @@ pub fn alloc_test_id() -> u32 {
     pid_component ^ counter
 }
 
-/// Asks the OS for a genuinely free TCP port by binding to port 0 and
-/// reading back what the kernel assigned, then immediately releasing it.
+// ── Published ports ───────────────────────────────────────────────────────────
+
+/// The host port to give testcontainers' `with_mapped_port` so that Docker
+/// chooses one ([`published_port`] reads it back).
+pub const DOCKER_CHOOSES: u16 = 0;
+
+/// The `docker run` argument that publishes `container_port` on a loopback
+/// port of the host that Docker chooses and binds in one step.
 ///
-/// This replaced a static incrementing counter for the same reason
-/// `alloc_test_id` now folds in the PID: a counter that always starts at
-/// 51_200 (or 59_300) in every process nextest spawns guarantees a
-/// collision the moment two test binaries run concurrently — this happened
-/// in practice ("port is already allocated" in CI). Querying the OS's live
-/// port table instead means two concurrent processes essentially never get
-/// told the same port. There's a small window between this check and
-/// Docker actually binding the port where another process could grab it —
-/// an accepted, standard tradeoff for this pattern (the same one used by
-/// most "give me a free port" test helpers); a collision here is now a
-/// rare, transient race rather than a guaranteed failure.
-fn alloc_free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("OS must be able to bind an ephemeral port")
-        .local_addr()
-        .expect("bound socket must have a local address")
-        .port()
+/// No harness picks a host port itself: a number that was free when it was
+/// looked up can be taken before Docker binds it (#598).
+#[must_use]
+pub fn publish_argument(container_port: u16) -> String {
+    format!("--publish=127.0.0.1::{container_port}")
 }
 
+/// The host port on which `container`'s `container_port` can be reached now.
+///
+/// Docker chooses again each time the container starts, so read it again after
+/// a `docker start` or `docker restart`.
+///
+/// # Panics
+///
+/// Panics with the container's logs if the port is not published, which is
+/// also what Docker says of a container that has exited.
 #[must_use]
-pub fn alloc_grpc_port() -> u16 {
-    alloc_free_port()
+pub fn published_port(container: &str, container_port: u16) -> u16 {
+    let output = Command::new("docker")
+        .args(["port", container, &format!("{container_port}/tcp")])
+        .output()
+        .expect("docker port");
+    let said = String::from_utf8_lossy(&output.stdout);
+    ipv4_host_port(&said).unwrap_or_else(|| {
+        panic!(
+            "container {container} does not publish port {container_port}: {said}{}\n{}",
+            String::from_utf8_lossy(&output.stderr),
+            container_logs(&[container]),
+        )
+    })
 }
 
+/// The port in the first IPv4 line of `docker port`'s output
+/// (`127.0.0.1:32768`). An IPv6 line (`[::]:32768`) may name another port.
+fn ipv4_host_port(docker_port: &str) -> Option<u16> {
+    docker_port
+        .lines()
+        .filter(|line| !line.starts_with('['))
+        .find_map(|line| line.rsplit_once(':')?.1.trim().parse().ok())
+}
+
+/// The URL of ironbgpd's management API in `container`, as reached from the
+/// host now ([`published_port`]).
+///
+/// # Panics
+///
+/// As [`published_port`].
 #[must_use]
-pub fn alloc_metrics_port() -> u16 {
-    alloc_free_port()
+pub fn management_url(container: &str) -> String {
+    format!(
+        "http://127.0.0.1:{}",
+        published_port(container, IRONBGPD_GRPC_PORT)
+    )
 }
 
 // ── Binary / workspace paths ──────────────────────────────────────────────────
@@ -259,6 +291,7 @@ pub fn daemon_binary() -> PathBuf {
 
 // ── Docker network management ─────────────────────────────────────────────────
 
+pub mod cue;
 pub mod images;
 pub mod keepalive;
 pub mod receiving_next_hop;
@@ -1648,11 +1681,83 @@ md5_password   = "{key}"
 
 // ── Low-level container helpers (CLI-based) ───────────────────────────────────
 
+/// `docker run --detach` with `args`, as `docker create` and then
+/// `docker start`: a container that is created but cannot start is removed
+/// too, where a failed `docker run` leaves it behind (#598).
+///
+/// # Panics
+///
+/// Panics with Docker's message if the container cannot be created or started.
+#[must_use]
+pub fn docker_run<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> ContainerGuard {
+    let docker = |command: &str, args: &[&std::ffi::OsStr]| {
+        let output = Command::new("docker")
+            .arg(command)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap_or_else(|e| panic!("cannot run docker {command}: {e}"));
+        assert!(
+            output.status.success(),
+            "docker {command} {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    };
+    let args: Vec<_> = args.iter().map(AsRef::as_ref).collect();
+    let container = ContainerGuard(docker("create", &args));
+    docker("start", &[container.0.as_ref()]);
+    container
+}
+
+/// The end of each container's log, for the message of a failed setup.
+fn container_logs(containers: &[&str]) -> String {
+    containers
+        .iter()
+        .map(|id| {
+            let logs = Command::new("docker")
+                .args(["logs", "--tail", "80", id])
+                .output()
+                .map_or_else(
+                    |e| format!("<docker logs failed: {e}>"),
+                    |o| {
+                        format!(
+                            "{}{}",
+                            String::from_utf8_lossy(&o.stdout),
+                            String::from_utf8_lossy(&o.stderr)
+                        )
+                    },
+                );
+            format!("--- docker logs {id} (last 80 lines) ---\n{logs}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// [`wait_for_established`], with the logs of `containers` in the error.
+///
+/// # Errors
+///
+/// As [`wait_for_established`].
+pub async fn wait_for_established_or_logs(
+    client: &mut IronbgpClient,
+    peer: impl Into<IpAddr>,
+    timeout: Duration,
+    containers: &[&str],
+) -> Result<(), String> {
+    wait_for_established(client, peer, timeout)
+        .await
+        .map_err(|e| format!("{e}\n{}", container_logs(containers)))
+}
+
 /// Start a Docker container via the CLI and return its container ID.
 ///
 /// This is the escape hatch for features testcontainers does not expose:
 /// `--ip` for fixed IP assignment and `--cap-add` for Linux capabilities.
 /// Both are required for TCP MD5SIG tests.
+///
+/// `publish` is a port of the container to publish on the host, on a port
+/// Docker chooses: [`published_port`] or [`management_url`] says which.
 ///
 /// # Panics
 ///
@@ -1667,7 +1772,7 @@ pub fn docker_start(
     cap_net_admin: bool,
     volume_src: &str,
     volume_dst: &str,
-    host_grpc_port: Option<u16>,
+    publish: Option<u16>,
     cmd: Option<&str>,
 ) -> ContainerGuard {
     docker_start_with_caps(
@@ -1679,7 +1784,7 @@ pub fn docker_start(
         false,
         volume_src,
         volume_dst,
-        host_grpc_port,
+        publish,
         cmd,
     )
 }
@@ -1702,7 +1807,7 @@ pub fn docker_start_with_caps(
     privileged: bool,
     volume_src: &str,
     volume_dst: &str,
-    host_grpc_port: Option<u16>,
+    publish: Option<u16>,
     cmd: Option<&str>,
 ) -> ContainerGuard {
     docker_start_as(
@@ -1715,7 +1820,7 @@ pub fn docker_start_with_caps(
         privileged,
         volume_src,
         volume_dst,
-        host_grpc_port,
+        publish,
         cmd,
     )
 }
@@ -1735,7 +1840,7 @@ pub fn docker_start_daemon_as_image_user(
     cap_net_admin: bool,
     volume_src: &str,
     volume_dst: &str,
-    host_grpc_port: Option<u16>,
+    publish: Option<u16>,
     cmd: Option<&str>,
 ) -> ContainerGuard {
     docker_start_as(
@@ -1748,7 +1853,7 @@ pub fn docker_start_daemon_as_image_user(
         false,
         volume_src,
         volume_dst,
-        host_grpc_port,
+        publish,
         cmd,
     )
 }
@@ -1764,15 +1869,10 @@ fn docker_start_as(
     privileged: bool,
     volume_src: &str,
     volume_dst: &str,
-    host_grpc_port: Option<u16>,
+    publish: Option<u16>,
     cmd: Option<&str>,
 ) -> ContainerGuard {
-    let mut args: Vec<String> = vec![
-        "run".into(),
-        "--detach".into(),
-        format!("--name={name}"),
-        format!("--network={network}"),
-    ];
+    let mut args: Vec<String> = vec![format!("--name={name}"), format!("--network={network}")];
     args.extend(user);
     if let Some(fixed_ip) = ip {
         args.push(format!("--ip={fixed_ip}"));
@@ -1784,28 +1884,13 @@ fn docker_start_as(
         args.push("--privileged".into());
     }
     args.push(format!("--volume={volume_src}:{volume_dst}"));
-    if let Some(host_port) = host_grpc_port {
-        args.push(format!("--publish={host_port}:{IRONBGPD_GRPC_PORT}"));
-    }
+    args.extend(publish.map(publish_argument));
     args.push(image_reference(image));
     if let Some(c) = cmd {
         args.push(c.into());
     }
 
-    let output = Command::new("docker")
-        .args(&args)
-        .output()
-        .expect("docker run");
-    assert!(
-        output.status.success(),
-        "docker run {image} failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let id = std::str::from_utf8(&output.stdout)
-        .expect("docker run output is UTF-8")
-        .trim()
-        .to_owned();
-    ContainerGuard(id)
+    docker_run(&args)
 }
 
 /// Like [`docker_start`] but also publishes ironbgpd's metrics port to the
@@ -1823,39 +1908,19 @@ pub fn docker_start_with_metrics(
     network: &str,
     volume_src: &str,
     volume_dst: &str,
-    host_grpc_port: u16,
-    host_metrics_port: u16,
     cmd: &str,
 ) -> ContainerGuard {
-    let mut args: Vec<String> = vec![
-        "run".into(),
-        "--detach".into(),
-        format!("--name={name}"),
-        format!("--network={network}"),
-    ];
+    let mut args: Vec<String> = vec![format!("--name={name}"), format!("--network={network}")];
     args.extend(harness_user_argument(image));
     args.extend([
         format!("--volume={volume_src}:{volume_dst}"),
-        format!("--publish={host_grpc_port}:{IRONBGPD_GRPC_PORT}"),
-        format!("--publish={host_metrics_port}:{IRONBGPD_METRICS_PORT}"),
+        publish_argument(IRONBGPD_GRPC_PORT),
+        publish_argument(IRONBGPD_METRICS_PORT),
         image_reference(image),
         cmd.into(),
     ]);
 
-    let output = Command::new("docker")
-        .args(&args)
-        .output()
-        .expect("docker run");
-    assert!(
-        output.status.success(),
-        "docker run {image} failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let id = std::str::from_utf8(&output.stdout)
-        .expect("docker run output is UTF-8")
-        .trim()
-        .to_owned();
-    ContainerGuard(id)
+    docker_run(&args)
 }
 
 /// Like [`docker_start_with_caps`] but always grants `CAP_NET_ADMIN` and also
@@ -1878,41 +1943,21 @@ pub fn docker_start_with_net_admin_and_metrics(
     ip: &str,
     volume_src: &str,
     volume_dst: &str,
-    host_grpc_port: u16,
-    host_metrics_port: u16,
     cmd: &str,
 ) -> ContainerGuard {
-    let mut args: Vec<String> = vec![
-        "run".into(),
-        "--detach".into(),
-        format!("--name={name}"),
-        format!("--network={network}"),
-    ];
+    let mut args: Vec<String> = vec![format!("--name={name}"), format!("--network={network}")];
     args.extend(harness_user_argument(image));
     args.extend([
         format!("--ip={ip}"),
         "--cap-add=NET_ADMIN".into(),
         format!("--volume={volume_src}:{volume_dst}"),
-        format!("--publish={host_grpc_port}:{IRONBGPD_GRPC_PORT}"),
-        format!("--publish={host_metrics_port}:{IRONBGPD_METRICS_PORT}"),
+        publish_argument(IRONBGPD_GRPC_PORT),
+        publish_argument(IRONBGPD_METRICS_PORT),
         image_reference(image),
         cmd.into(),
     ]);
 
-    let output = Command::new("docker")
-        .args(&args)
-        .output()
-        .expect("docker run");
-    assert!(
-        output.status.success(),
-        "docker run {image} failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let id = std::str::from_utf8(&output.stdout)
-        .expect("docker run output is UTF-8")
-        .trim()
-        .to_owned();
-    ContainerGuard(id)
+    docker_run(&args)
 }
 
 /// Block (synchronously, with short sleeps) until the container's Docker
@@ -1999,7 +2044,6 @@ impl Md5Harness {
     /// See the struct-level documentation.
     pub async fn new(key: &str) -> Self {
         let test_id = alloc_test_id();
-        let grpc_host_port = alloc_grpc_port();
         let network_name = format!("ironbgp-md5-test-{test_id}");
         let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::MD5);
         let gobgp_ip_str = md5_gobgp_ip(network.subnet());
@@ -2039,11 +2083,11 @@ impl Md5Harness {
             true,
             &ironbgpd_config_path,
             "/etc/ironbgpd.toml",
-            Some(grpc_host_port),
+            Some(IRONBGPD_GRPC_PORT),
             Some("/etc/ironbgpd.toml"),
         );
 
-        let mut client = IronbgpClient::connect(format!("http://127.0.0.1:{grpc_host_port}"))
+        let mut client = IronbgpClient::connect(management_url(&ironbgpd.0))
             .expect("connect IronbgpClient for Md5Harness");
 
         let gobgp_ip: Ipv4Addr = gobgp_ip_str.parse().unwrap();
@@ -2173,7 +2217,6 @@ impl Md5InboundHarness {
     #[must_use]
     pub fn new(ironbgpd_key: &str, gobgp_key: Option<&str>) -> Self {
         let test_id = alloc_test_id();
-        let grpc_host_port = alloc_grpc_port();
         let network_name = format!("ironbgp-md5-inbound-test-{test_id}");
         let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::MD5);
         let gobgp_ip_str = md5_gobgp_ip(network.subnet());
@@ -2193,10 +2236,10 @@ impl Md5InboundHarness {
             true,
             &ironbgpd_config_path,
             "/etc/ironbgpd.toml",
-            Some(grpc_host_port),
+            Some(IRONBGPD_GRPC_PORT),
             Some("/etc/ironbgpd.toml"),
         );
-        let client = IronbgpClient::connect(format!("http://127.0.0.1:{grpc_host_port}"))
+        let client = IronbgpClient::connect(management_url(&ironbgpd.0))
             .expect("connect IronbgpClient for Md5InboundHarness");
 
         let gobgpd = docker_start(
@@ -2261,7 +2304,6 @@ fn start_fib_daemon_as_image_user(
     network: &str,
     ip: &str,
     config: &NamedTempFile,
-    grpc_port: u16,
 ) -> ContainerGuard {
     // The temporary file is its owner's alone; the daemon's user must read it.
     std::fs::set_permissions(
@@ -2276,7 +2318,7 @@ fn start_fib_daemon_as_image_user(
         true,
         config.path().to_str().expect("UTF-8 config path"),
         IMAGE_CONFIG_PATH,
-        Some(grpc_port),
+        Some(IRONBGPD_GRPC_PORT),
         Some(IMAGE_CONFIG_PATH),
     )
 }
@@ -2378,8 +2420,6 @@ impl FibHarness {
         as_image_user: bool,
     ) -> Self {
         let test_id = alloc_test_id();
-        let grpc_host_port = alloc_grpc_port();
-        let metrics_host_port = metrics.then(alloc_metrics_port);
         let tag = if metrics { "fib-metrics" } else { "fib" };
         let network_name = format!("ironbgp-{tag}-test-{test_id}");
 
@@ -2433,9 +2473,8 @@ impl FibHarness {
                 &network_name,
                 &ironbgpd_ip_str,
                 &ironbgpd_config,
-                grpc_host_port,
             )
-        } else if let Some(metrics_host_port) = metrics_host_port {
+        } else if metrics {
             docker_start_with_net_admin_and_metrics(
                 &format!("ironbgpd-{tag}-{test_id}"),
                 IRONBGPD_IMAGE,
@@ -2443,8 +2482,6 @@ impl FibHarness {
                 &ironbgpd_ip_str,
                 &ironbgpd_config_path,
                 "/etc/ironbgpd.toml",
-                grpc_host_port,
-                metrics_host_port,
                 "/etc/ironbgpd.toml",
             )
         } else {
@@ -2456,7 +2493,7 @@ impl FibHarness {
                 true,
                 &ironbgpd_config_path,
                 "/etc/ironbgpd.toml",
-                Some(grpc_host_port),
+                Some(IRONBGPD_GRPC_PORT),
                 Some("/etc/ironbgpd.toml"),
             )
         };
@@ -2464,7 +2501,7 @@ impl FibHarness {
         let gobgpd_id = gobgpd.0.clone();
         let ironbgpd_id = ironbgpd.0.clone();
 
-        let mut client = IronbgpClient::connect(format!("http://127.0.0.1:{grpc_host_port}"))
+        let mut client = IronbgpClient::connect(management_url(&ironbgpd.0))
             .expect("connect IronbgpClient for FibHarness");
 
         wait_for_established(&mut client, gobgp_ip, Duration::from_secs(30))
@@ -2478,9 +2515,9 @@ impl FibHarness {
             _ironbgpd_config: ironbgpd_config,
             client,
             gobgpd_id,
+            metrics_host_port: metrics.then(|| published_port(&ironbgpd_id, IRONBGPD_METRICS_PORT)),
             ironbgpd_id,
             gobgp_ip,
-            metrics_host_port,
             _network: network,
         }
     }
@@ -2653,8 +2690,6 @@ impl MetricsHarness {
     /// See the struct-level documentation.
     pub async fn new() -> Self {
         let test_id = alloc_test_id();
-        let grpc_host_port = alloc_grpc_port();
-        let metrics_host_port = alloc_metrics_port();
         let network_name = format!("ironbgp-metrics-test-{test_id}");
 
         let network = DockerNetwork::create(network_name.clone());
@@ -2688,14 +2723,13 @@ impl MetricsHarness {
             &network_name,
             &ironbgpd_config_path,
             "/etc/ironbgpd.toml",
-            grpc_host_port,
-            metrics_host_port,
             "/etc/ironbgpd.toml",
         );
 
-        let mut client = IronbgpClient::connect(format!("http://127.0.0.1:{grpc_host_port}"))
+        let mut client = IronbgpClient::connect(management_url(&ironbgpd.0))
             .expect("connect IronbgpClient for MetricsHarness");
 
+        let metrics_host_port = published_port(&ironbgpd.0, IRONBGPD_METRICS_PORT);
         wait_for_established(&mut client, gobgp_ip, Duration::from_secs(30))
             .await
             .expect("BGP session did not reach Established within 30 s");
@@ -2779,7 +2813,6 @@ impl RpkiHarness {
     /// As [`RpkiHarness::new`].
     pub async fn with_policy(rov: &str) -> Self {
         let test_id = alloc_test_id();
-        let grpc_host_port = alloc_grpc_port();
 
         let network_name = format!("ironbgp-rpki-test-{test_id}");
         let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::TEN);
@@ -2820,7 +2853,7 @@ impl RpkiHarness {
             .with_user(HARNESS_DAEMON_USER)
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-rpki-{test_id}"))
-            .with_mapped_port(grpc_host_port, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
+            .with_mapped_port(DOCKER_CHOOSES, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
             .with_mount(Mount::bind_mount(
                 ironbgpd_config_path,
                 "/etc/ironbgpd.toml",
@@ -2829,7 +2862,7 @@ impl RpkiHarness {
             .await
             .expect("start ironbgpd container");
 
-        let mut client = IronbgpClient::connect(format!("http://127.0.0.1:{grpc_host_port}"))
+        let mut client = IronbgpClient::connect(management_url(ironbgpd.id()))
             .expect("connect IronbgpClient for RpkiHarness");
 
         wait_for_established(&mut client, gobgpd_addr, Duration::from_secs(30))
@@ -2891,7 +2924,6 @@ impl RoleHarness {
         const MOCK_PEER_AS: u32 = 65099;
 
         let test_id = alloc_test_id();
-        let grpc_host_port = alloc_grpc_port();
 
         let network_name = format!("ironbgp-role-test-{test_id}");
         let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::TEN);
@@ -2915,7 +2947,7 @@ impl RoleHarness {
             .with_user(HARNESS_DAEMON_USER)
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-role-{test_id}"))
-            .with_mapped_port(grpc_host_port, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
+            .with_mapped_port(DOCKER_CHOOSES, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
             .with_mount(Mount::bind_mount(
                 ironbgpd_config_path,
                 "/etc/ironbgpd.toml",
@@ -2924,7 +2956,7 @@ impl RoleHarness {
             .await
             .expect("start ironbgpd container");
 
-        let mut client = IronbgpClient::connect(format!("http://127.0.0.1:{grpc_host_port}"))
+        let mut client = IronbgpClient::connect(management_url(ironbgpd.id()))
             .expect("connect IronbgpClient for RoleHarness");
 
         wait_for_established(&mut client, mock_peer_addr, Duration::from_secs(30))
@@ -2961,6 +2993,16 @@ pub struct FaultInjectionHarness {
 }
 
 impl FaultInjectionHarness {
+    /// Lets the fault peer send its fault, now that the test has seen the state
+    /// it ends ([`cue`]).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the fault peer cannot be told.
+    pub fn send_fault(&self) {
+        cue::give_cue(&self.fault_peer_container_id);
+    }
+
     /// Starts ironbgpd, a GoBGP control peer, and the adversarial mock
     /// peer running `scenario` (see `mock_bgp_fault_peer.rs`'s module doc for
     /// the full scenario list), then waits for the control peer's session to
@@ -3031,7 +3073,6 @@ impl FaultInjectionHarness {
         make_gobgp_cfg: fn() -> NamedTempFile,
     ) -> Self {
         let test_id = alloc_test_id();
-        let grpc_host_port = alloc_grpc_port();
 
         let network_name = format!("ironbgp-fault-injection-test-{test_id}");
         let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::TEN);
@@ -3073,7 +3114,7 @@ impl FaultInjectionHarness {
             .with_user(HARNESS_DAEMON_USER)
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-fault-injection-{test_id}"))
-            .with_mapped_port(grpc_host_port, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
+            .with_mapped_port(DOCKER_CHOOSES, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
             .with_mount(Mount::bind_mount(
                 ironbgpd_config_path,
                 "/etc/ironbgpd.toml",
@@ -3082,7 +3123,7 @@ impl FaultInjectionHarness {
             .await
             .expect("start ironbgpd container");
 
-        let mut client = IronbgpClient::connect(format!("http://127.0.0.1:{grpc_host_port}"))
+        let mut client = IronbgpClient::connect(management_url(ironbgpd.id()))
             .expect("connect IronbgpClient for FaultInjectionHarness");
 
         wait_for_established(&mut client, control_peer_addr, Duration::from_secs(30))
@@ -3118,7 +3159,7 @@ impl FaultInjectionHarness {
 /// time the mock dials back ironbgpd is already up and network-attached,
 /// so no pre-assigned static IP is needed).
 pub struct CollisionHarness {
-    _mock_peer: ContainerAsync<GenericImage>,
+    mock: ContainerAsync<GenericImage>,
     _ironbgpd: ContainerAsync<GenericImage>,
     _ironbgpd_config: NamedTempFile,
     pub client: IronbgpClient,
@@ -3127,6 +3168,16 @@ pub struct CollisionHarness {
 }
 
 impl CollisionHarness {
+    /// Lets the `gr-established-override` mock abandon its first connection,
+    /// now that the test has seen the route announced on it ([`cue`]).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the mock cannot be told.
+    pub fn abandon_first_connection(&self) {
+        cue::give_cue(self.mock.id());
+    }
+
     /// Starts the collision mock peer (running `scenario` — see
     /// `mock_bgp_collision_peer.rs`'s module doc for the full scenario list)
     /// and ironbgpd, then waits for ironbgpd's session to reach
@@ -3138,7 +3189,6 @@ impl CollisionHarness {
     /// `Established` within 30s.
     pub async fn new(scenario: &str) -> Self {
         let test_id = alloc_test_id();
-        let grpc_host_port = alloc_grpc_port();
 
         let network_name = format!("ironbgp-collision-test-{test_id}");
         let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::TEN);
@@ -3172,7 +3222,7 @@ impl CollisionHarness {
             .with_user(HARNESS_DAEMON_USER)
             .with_network(&network_name)
             .with_container_name(ironbgpd_name)
-            .with_mapped_port(grpc_host_port, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
+            .with_mapped_port(DOCKER_CHOOSES, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
             .with_mount(Mount::bind_mount(
                 ironbgpd_config_path,
                 "/etc/ironbgpd.toml",
@@ -3181,7 +3231,7 @@ impl CollisionHarness {
             .await
             .expect("start ironbgpd container");
 
-        let mut client = IronbgpClient::connect(format!("http://127.0.0.1:{grpc_host_port}"))
+        let mut client = IronbgpClient::connect(management_url(ironbgpd.id()))
             .expect("connect IronbgpClient for CollisionHarness");
 
         wait_for_established(&mut client, mock_peer_addr, Duration::from_secs(30))
@@ -3189,7 +3239,7 @@ impl CollisionHarness {
             .expect("session did not reach Established within 30 s");
 
         Self {
-            _mock_peer: mock_peer,
+            mock: mock_peer,
             _ironbgpd: ironbgpd,
             _ironbgpd_config: ironbgpd_config,
             client,
@@ -4085,7 +4135,6 @@ impl Harness {
         make_cfg: impl Fn(&[(Ipv4Addr, u32)]) -> NamedTempFile,
     ) -> Self {
         let test_id = alloc_test_id();
-        let grpc_host_port = alloc_grpc_port();
 
         // Create an isolated network for this test so containers from
         // different tests don't interfere.  Use an explicit subnet so that
@@ -4130,17 +4179,18 @@ impl Harness {
             .expect("ironbgpd config path is valid UTF-8")
             .to_owned();
 
-        // Start ironbgpd.  Map its internal gRPC port to a fixed host port
-        // using with_mapped_port so we bypass the PortNotExposed issue that
-        // testcontainers exhibits on macOS (Docker Desktop returns HostIp=""
-        // in port bindings, which the library cannot parse).
+        // Start ironbgpd, with its gRPC port on a host port that Docker
+        // chooses. `published_port` reads it from the CLI rather than with
+        // testcontainers' `get_host_port_ipv4`, which fails on macOS: Docker
+        // Desktop returns HostIp="" in port bindings and the library cannot
+        // parse that.
         let ironbgpd = ironbgpd_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
             .with_cmd(["/etc/ironbgpd.toml"])
             .with_user(HARNESS_DAEMON_USER)
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-{test_id}"))
-            .with_mapped_port(grpc_host_port, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
+            .with_mapped_port(DOCKER_CHOOSES, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
             .with_mount(Mount::bind_mount(
                 ironbgpd_config_path,
                 "/etc/ironbgpd.toml",
@@ -4150,8 +4200,8 @@ impl Harness {
             .expect("start ironbgpd container");
 
         // Connect the management client to ironbgpd's host-mapped gRPC port.
-        let mut client = IronbgpClient::connect(format!("http://127.0.0.1:{grpc_host_port}"))
-            .expect("connect IronbgpClient");
+        let mut client =
+            IronbgpClient::connect(management_url(ironbgpd.id())).expect("connect IronbgpClient");
 
         // Wait for the BGP session.  gobgpd is passive (never initiates), so
         // ironbgpd dials it.  Both containers are on the same bridge network
@@ -4186,7 +4236,6 @@ impl Harness {
     /// use `gobgp_link_local_v6()` as a BGP next-hop.
     async fn new_inner_v6(make_cfg: impl Fn(&[(Ipv4Addr, u32)]) -> NamedTempFile) -> Self {
         let test_id = alloc_test_id();
-        let grpc_host_port = alloc_grpc_port();
 
         let network_name = format!("ironbgp-test-{test_id}");
         // Use a per-test ULA prefix so parallel tests don't collide.
@@ -4227,7 +4276,7 @@ impl Harness {
             .with_user(HARNESS_DAEMON_USER)
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-v6-{test_id}"))
-            .with_mapped_port(grpc_host_port, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
+            .with_mapped_port(DOCKER_CHOOSES, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
             .with_mount(Mount::bind_mount(
                 ironbgpd_config_path,
                 "/etc/ironbgpd.toml",
@@ -4236,8 +4285,8 @@ impl Harness {
             .await
             .expect("start ironbgpd container");
 
-        let mut client = IronbgpClient::connect(format!("http://127.0.0.1:{grpc_host_port}"))
-            .expect("connect IronbgpClient");
+        let mut client =
+            IronbgpClient::connect(management_url(ironbgpd.id())).expect("connect IronbgpClient");
 
         wait_for_established(&mut client, gobgpd_addr, Duration::from_secs(30))
             .await
@@ -4999,7 +5048,6 @@ impl TwoPeerHarness {
     /// TOML.  The caller chooses the policy variant.
     async fn new_inner(make_cfg: fn(&[(Ipv4Addr, u32)]) -> NamedTempFile) -> Self {
         let test_id = alloc_test_id();
-        let grpc_host_port = alloc_grpc_port();
 
         let network_name = format!("ironbgp-test-{test_id}");
         let network = DockerNetwork::create(network_name.clone());
@@ -5052,14 +5100,14 @@ impl TwoPeerHarness {
             .with_user(HARNESS_DAEMON_USER)
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-{test_id}"))
-            .with_mapped_port(grpc_host_port, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
+            .with_mapped_port(DOCKER_CHOOSES, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
             .with_mount(Mount::bind_mount(daemon_config_path, "/etc/ironbgpd.toml"))
             .start()
             .await
             .expect("start ironbgpd container");
 
-        let mut client = IronbgpClient::connect(format!("http://127.0.0.1:{grpc_host_port}"))
-            .expect("connect IronbgpClient");
+        let mut client =
+            IronbgpClient::connect(management_url(ironbgpd.id())).expect("connect IronbgpClient");
 
         // Wait for both BGP sessions to establish.
         wait_for_established(&mut client, sink_addr, Duration::from_secs(30))
@@ -5251,7 +5299,6 @@ impl RrHarness {
     /// See the struct-level documentation.
     pub async fn new() -> Self {
         let test_id = alloc_test_id();
-        let grpc_host_port = alloc_grpc_port();
 
         let network_name = format!("ironbgp-test-rr-{test_id}");
         let network = DockerNetwork::create(network_name.clone());
@@ -5305,7 +5352,7 @@ impl RrHarness {
             .with_user(HARNESS_DAEMON_USER)
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-rr-{test_id}"))
-            .with_mapped_port(grpc_host_port, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
+            .with_mapped_port(DOCKER_CHOOSES, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
             .with_mount(Mount::bind_mount(daemon_config_path, "/etc/ironbgpd.toml"))
             .start()
             .await
@@ -5314,8 +5361,8 @@ impl RrHarness {
         let ironbgpd_id = ironbgpd.id().to_owned();
         let ironbgpd_addr = container_network_ip(&ironbgpd_id, &network_name);
 
-        let mut management = IronbgpClient::connect(format!("http://127.0.0.1:{grpc_host_port}"))
-            .expect("connect IronbgpClient");
+        let mut management =
+            IronbgpClient::connect(management_url(ironbgpd.id())).expect("connect IronbgpClient");
 
         wait_for_established(&mut management, client_addr, Duration::from_secs(30))
             .await
@@ -5471,7 +5518,6 @@ impl GrIpv6ObserverHarness {
     /// See the struct-level documentation.
     pub async fn new(restart_secs: u16) -> Self {
         let test_id = alloc_test_id();
-        let grpc_host_port = alloc_grpc_port();
 
         let network_name = format!("ironbgp-gr-v6-obs-test-{test_id}");
         let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::ULA);
@@ -5542,7 +5588,7 @@ impl GrIpv6ObserverHarness {
             .with_user(HARNESS_DAEMON_USER)
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-gr-v6-obs-{test_id}"))
-            .with_mapped_port(grpc_host_port, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
+            .with_mapped_port(DOCKER_CHOOSES, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
             .with_mount(Mount::bind_mount(daemon_config_path, "/etc/ironbgpd.toml"))
             .start()
             .await
@@ -5550,7 +5596,7 @@ impl GrIpv6ObserverHarness {
 
         let ironbgpd_id = ironbgpd.id().to_owned();
 
-        let mut client = IronbgpClient::connect(format!("http://127.0.0.1:{grpc_host_port}"))
+        let mut client = IronbgpClient::connect(management_url(ironbgpd.id()))
             .expect("connect IronbgpClient for GrIpv6ObserverHarness");
 
         wait_for_established(&mut client, source_addr, Duration::from_secs(30))
@@ -5610,7 +5656,6 @@ impl Ipv6TransportHarness {
     /// See the struct-level documentation.
     pub async fn new() -> Self {
         let test_id = alloc_test_id();
-        let grpc_host_port = alloc_grpc_port();
 
         let network_name = format!("ironbgp-v6-transport-test-{test_id}");
         // Use a per-test ULA prefix so parallel tests don't collide.
@@ -5653,7 +5698,7 @@ impl Ipv6TransportHarness {
             .with_user(HARNESS_DAEMON_USER)
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-v6-transport-{test_id}"))
-            .with_mapped_port(grpc_host_port, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
+            .with_mapped_port(DOCKER_CHOOSES, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
             .with_mount(Mount::bind_mount(
                 ironbgpd_config_path,
                 "/etc/ironbgpd.toml",
@@ -5662,7 +5707,7 @@ impl Ipv6TransportHarness {
             .await
             .expect("start ironbgpd container");
 
-        let mut client = IronbgpClient::connect(format!("http://127.0.0.1:{grpc_host_port}"))
+        let mut client = IronbgpClient::connect(management_url(ironbgpd.id()))
             .expect("connect IronbgpClient for Ipv6TransportHarness");
 
         wait_for_established(&mut client, peer_v6, Duration::from_secs(30))
@@ -5736,8 +5781,9 @@ export_default = "accept"
 /// container-then-discover-IP can't satisfy. `docker run --ip6 <addr>` lets
 /// both be chosen up front instead of discovered afterward.
 pub struct Ipv6AcceptHarness {
-    ironbgpd_id: String,
-    dialer_id: String,
+    // Containers must drop before the network.
+    _ironbgpd: ContainerGuard,
+    _dialer: ContainerGuard,
     _network: DockerNetwork,
     _ironbgpd_config: NamedTempFile,
     pub client: IronbgpClient,
@@ -5759,7 +5805,6 @@ impl Ipv6AcceptHarness {
     #[must_use]
     pub async fn new() -> Self {
         let test_id = alloc_test_id();
-        let grpc_host_port = alloc_grpc_port();
 
         let network_name = format!("ironbgp-v6-accept-test-{test_id}");
         let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::ULA);
@@ -5773,54 +5818,27 @@ impl Ipv6AcceptHarness {
             .to_str()
             .expect("ironbgpd config path is valid UTF-8")
             .to_owned();
-        let ironbgpd_name = format!("ironbgpd-v6-accept-{test_id}");
 
-        let status = Command::new("docker")
-            .args([
-                "run",
-                "-d",
-                "--network",
-                &network_name,
-                "--ip6",
-                &ironbgpd_addr.to_string(),
-                "--name",
-                &ironbgpd_name,
-                "-p",
-                &format!("{grpc_host_port}:{IRONBGPD_GRPC_PORT}"),
-                &format!("--user={HARNESS_DAEMON_USER}"),
-                "-v",
-                &format!("{ironbgpd_config_path}:/etc/ironbgpd.toml"),
-                &image_reference(IRONBGPD_IMAGE),
-                "/etc/ironbgpd.toml",
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .status()
-            .expect("docker run ironbgpd");
-        assert!(status.success(), "docker run ironbgpd failed");
+        let ironbgpd = docker_run(&[
+            format!("--network={network_name}"),
+            format!("--ip6={ironbgpd_addr}"),
+            format!("--name=ironbgpd-v6-accept-{test_id}"),
+            publish_argument(IRONBGPD_GRPC_PORT),
+            format!("--user={HARNESS_DAEMON_USER}"),
+            format!("--volume={ironbgpd_config_path}:/etc/ironbgpd.toml"),
+            image_reference(IRONBGPD_IMAGE),
+            "/etc/ironbgpd.toml".to_owned(),
+        ]);
 
-        let dialer_name = format!("mock-bgp-dialer-{test_id}");
-        let dial_target = format!("[{ironbgpd_addr}]:{GOBGPD_BGP_PORT}");
-        let status = Command::new("docker")
-            .args([
-                "run",
-                "-d",
-                "--network",
-                &network_name,
-                "--ip6",
-                &dialer_addr.to_string(),
-                "--name",
-                &dialer_name,
-                &image_reference(MOCK_BGP_DIALER_IMAGE),
-                &dial_target,
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .status()
-            .expect("docker run mock_bgp_dialer");
-        assert!(status.success(), "docker run mock_bgp_dialer failed");
+        let dialer = docker_run(&[
+            format!("--network={network_name}"),
+            format!("--ip6={dialer_addr}"),
+            format!("--name=mock-bgp-dialer-{test_id}"),
+            image_reference(MOCK_BGP_DIALER_IMAGE),
+            format!("[{ironbgpd_addr}]:{GOBGPD_BGP_PORT}"),
+        ]);
 
-        let mut client = IronbgpClient::connect(format!("http://127.0.0.1:{grpc_host_port}"))
+        let mut client = IronbgpClient::connect(management_url(&ironbgpd.0))
             .expect("connect IronbgpClient for Ipv6AcceptHarness");
 
         wait_for_established(&mut client, dialer_addr, Duration::from_secs(30))
@@ -5828,28 +5846,13 @@ impl Ipv6AcceptHarness {
             .expect("BGP session over the accept path did not reach Established within 30 s");
 
         Self {
-            ironbgpd_id: ironbgpd_name,
-            dialer_id: dialer_name,
+            _ironbgpd: ironbgpd,
+            _dialer: dialer,
             _network: network,
             _ironbgpd_config: ironbgpd_config,
             client,
             peer_v6: dialer_addr,
         }
-    }
-}
-
-impl Drop for Ipv6AcceptHarness {
-    fn drop(&mut self) {
-        for id in [&self.ironbgpd_id, &self.dialer_id] {
-            Command::new("docker")
-                .args(["rm", "-f", id])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .ok();
-        }
-        // `self.network`'s own Drop impl runs after this method returns
-        // (containers must be gone before the network can be removed).
     }
 }
 
@@ -5901,7 +5904,6 @@ impl RrHarness {
     /// See the struct-level documentation.
     pub async fn new_with_next_hop_self() -> Self {
         let test_id = alloc_test_id();
-        let grpc_host_port = alloc_grpc_port();
 
         let network_name = format!("ironbgp-test-rr-nhs-{test_id}");
         let network = DockerNetwork::create(network_name.clone());
@@ -5952,7 +5954,7 @@ impl RrHarness {
             .with_user(HARNESS_DAEMON_USER)
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-rr-nhs-{test_id}"))
-            .with_mapped_port(grpc_host_port, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
+            .with_mapped_port(DOCKER_CHOOSES, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
             .with_mount(Mount::bind_mount(daemon_config_path, "/etc/ironbgpd.toml"))
             .start()
             .await
@@ -5961,8 +5963,8 @@ impl RrHarness {
         let ironbgpd_id = ironbgpd.id().to_owned();
         let ironbgpd_addr = container_network_ip(&ironbgpd_id, &network_name);
 
-        let mut management = IronbgpClient::connect(format!("http://127.0.0.1:{grpc_host_port}"))
-            .expect("connect IronbgpClient");
+        let mut management =
+            IronbgpClient::connect(management_url(ironbgpd.id())).expect("connect IronbgpClient");
 
         wait_for_established(&mut management, client_addr, Duration::from_secs(30))
             .await
@@ -6317,7 +6319,6 @@ impl BirdHarness {
         daemon_config: impl FnOnce(&[(Ipv4Addr, u32)]) -> NamedTempFile,
     ) -> Self {
         let test_id = alloc_test_id();
-        let grpc_host_port = alloc_grpc_port();
         let network_name = format!("ironbgp-bird-test-{test_id}");
 
         // Per-test IPs derived from test_id so concurrent tests get
@@ -6361,11 +6362,11 @@ impl BirdHarness {
             false,
             &ironbgpd_config_path,
             "/etc/ironbgpd.toml",
-            Some(grpc_host_port),
+            Some(IRONBGPD_GRPC_PORT),
             Some("/etc/ironbgpd.toml"),
         );
 
-        let mut client = IronbgpClient::connect(format!("http://127.0.0.1:{grpc_host_port}"))
+        let mut client = IronbgpClient::connect(management_url(&ironbgpd.0))
             .expect("IronbgpClient::connect for BirdHarness");
 
         let bird_ip: Ipv4Addr = bird_ip_str.parse().unwrap();
@@ -6834,7 +6835,6 @@ impl FrrHarness {
     /// Panics if any Docker or network setup step fails.
     pub async fn new_rfc8538_gr(routes: &'static [&'static str], restart_secs: u16) -> Self {
         let test_id = alloc_test_id();
-        let grpc_host_port = alloc_grpc_port();
         let network_name = format!("ironbgp-frr-rfc8538-{test_id}");
 
         let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::INTEROP);
@@ -6873,17 +6873,24 @@ impl FrrHarness {
             false,
             &ironbgpd_config_path,
             "/etc/ironbgpd.toml",
-            Some(grpc_host_port),
+            Some(IRONBGPD_GRPC_PORT),
             Some("/etc/ironbgpd.toml"),
         );
 
-        let mut client = IronbgpClient::connect(format!("http://127.0.0.1:{grpc_host_port}"))
+        let mut client = IronbgpClient::connect(management_url(&ironbgpd.0))
             .expect("IronbgpClient::connect for FrrHarness::new_rfc8538_gr");
 
         let frr_ip: Ipv4Addr = frr_ip_str.parse().unwrap();
-        wait_for_established(&mut client, frr_ip, Duration::from_secs(30))
-            .await
-            .expect("BGP session with FRR (RFC 8538) did not reach Established within 30 s");
+        wait_for_established_or_logs(
+            &mut client,
+            frr_ip,
+            Duration::from_secs(30),
+            &[&frr.0, &ironbgpd.0],
+        )
+        .await
+        .unwrap_or_else(|e| {
+            panic!("BGP session with FRR (RFC 8538) did not reach Established within 30 s: {e}")
+        });
 
         let frr_container_id = frr.0.clone();
         let ironbgp_container_id = ironbgpd.0.clone();
@@ -6914,7 +6921,6 @@ impl FrrHarness {
     /// not reach `Established` within 30 s.
     pub async fn new_gr_restarting(restart_secs: u16) -> Self {
         let test_id = alloc_test_id();
-        let grpc_host_port = alloc_grpc_port();
         let network_name = format!("ironbgp-frr-gr-test-{test_id}");
 
         let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::INTEROP);
@@ -6953,17 +6959,26 @@ impl FrrHarness {
             false,
             &ironbgpd_config_path,
             "/etc/ironbgpd.toml",
-            Some(grpc_host_port),
+            Some(IRONBGPD_GRPC_PORT),
             Some("/etc/ironbgpd.toml"),
         );
 
-        let mut client = IronbgpClient::connect(format!("http://127.0.0.1:{grpc_host_port}"))
+        let mut client = IronbgpClient::connect(management_url(&ironbgpd.0))
             .expect("IronbgpClient::connect for FrrHarness::new_gr_restarting");
 
         let frr_ip: Ipv4Addr = frr_ip_str.parse().unwrap();
-        wait_for_established(&mut client, frr_ip, Duration::from_secs(30))
-            .await
-            .expect("BGP session with FRR (GR restarting) did not reach Established within 30 s");
+        wait_for_established_or_logs(
+            &mut client,
+            frr_ip,
+            Duration::from_secs(30),
+            &[&frr.0, &ironbgpd.0],
+        )
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "BGP session with FRR (GR restarting) did not reach Established within 30 s: {e}"
+            )
+        });
 
         let frr_container_id = frr.0.clone();
         let ironbgp_container_id = ironbgpd.0.clone();
@@ -7025,7 +7040,6 @@ impl FrrHarness {
     /// and the time from starting the FRR container until it was healthy.
     async fn start(write_config: impl FnOnce(&str) -> NamedTempFile) -> (Self, Duration) {
         let test_id = alloc_test_id();
-        let grpc_host_port = alloc_grpc_port();
         let network_name = format!("ironbgp-frr-test-{test_id}");
 
         let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::INTEROP);
@@ -7063,17 +7077,24 @@ impl FrrHarness {
             false,
             &ironbgpd_config_path,
             "/etc/ironbgpd.toml",
-            Some(grpc_host_port),
+            Some(IRONBGPD_GRPC_PORT),
             Some("/etc/ironbgpd.toml"),
         );
 
-        let mut client = IronbgpClient::connect(format!("http://127.0.0.1:{grpc_host_port}"))
+        let mut client = IronbgpClient::connect(management_url(&ironbgpd.0))
             .expect("IronbgpClient::connect for FrrHarness");
 
         let frr_ip: Ipv4Addr = frr_ip_str.parse().unwrap();
-        wait_for_established(&mut client, frr_ip, Duration::from_secs(30))
-            .await
-            .expect("BGP session with FRR did not reach Established within 30 s");
+        wait_for_established_or_logs(
+            &mut client,
+            frr_ip,
+            Duration::from_secs(30),
+            &[&frr.0, &ironbgpd.0],
+        )
+        .await
+        .unwrap_or_else(|e| {
+            panic!("BGP session with FRR did not reach Established within 30 s: {e}")
+        });
 
         let frr_container_id = frr.0.clone();
         let ironbgp_container_id = ironbgpd.0.clone();
@@ -7362,7 +7383,6 @@ impl ConfederationHarness {
     /// reach `Established` within 30s.
     pub async fn new() -> Self {
         let test_id = alloc_test_id();
-        let grpc_host_port = alloc_grpc_port();
         let network_name = format!("ironbgp-confederation-test-{test_id}");
 
         let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::CONFEDERATION);
@@ -7419,11 +7439,11 @@ impl ConfederationHarness {
             false,
             &ironbgpd_config_path,
             "/etc/ironbgpd.toml",
-            Some(grpc_host_port),
+            Some(IRONBGPD_GRPC_PORT),
             Some("/etc/ironbgpd.toml"),
         );
 
-        let mut client = IronbgpClient::connect(format!("http://127.0.0.1:{grpc_host_port}"))
+        let mut client = IronbgpClient::connect(management_url(&ironbgpd.0))
             .expect("IronbgpClient::connect for ConfederationHarness");
 
         wait_for_established(&mut client, frr_ip, Duration::from_secs(30))
@@ -7815,7 +7835,6 @@ impl ConfederationRoleHarness {
     /// `Established` within 30s.
     pub async fn new() -> Self {
         let test_id = alloc_test_id();
-        let grpc_host_port = alloc_grpc_port();
         let network_name = format!("ironbgp-confederation-role-test-{test_id}");
         let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::CONFEDERATION);
         let frr_ip_str = confederation_frr_ip(network.subnet());
@@ -7875,11 +7894,11 @@ impl ConfederationRoleHarness {
             false,
             ironbgpd_config.path().to_str().unwrap(),
             "/etc/ironbgpd.toml",
-            Some(grpc_host_port),
+            Some(IRONBGPD_GRPC_PORT),
             Some("/etc/ironbgpd.toml"),
         );
 
-        let mut client = IronbgpClient::connect(format!("http://127.0.0.1:{grpc_host_port}"))
+        let mut client = IronbgpClient::connect(management_url(&ironbgpd.0))
             .expect("IronbgpClient::connect for ConfederationRoleHarness");
         for (ip, who) in [
             (frr_ip, "the FRR member"),
@@ -8134,7 +8153,6 @@ impl SelectionDeferralHarness {
         const OBSERVER_AS: u32 = 65003;
 
         let test_id = alloc_test_id();
-        let grpc_host_port = alloc_grpc_port();
         let network_name = format!("ironbgp-selection-deferral-test-{test_id}");
         let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::TEN);
 
@@ -8184,14 +8202,14 @@ impl SelectionDeferralHarness {
             .with_user(HARNESS_DAEMON_USER)
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-selection-deferral-{test_id}"))
-            .with_mapped_port(grpc_host_port, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
+            .with_mapped_port(DOCKER_CHOOSES, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
             .with_mount(Mount::bind_mount(daemon_config_path, "/etc/ironbgpd.toml"))
             .start()
             .await
             .expect("start ironbgpd container");
         let ironbgpd_id = ironbgpd.id().to_owned();
 
-        let mut client = IronbgpClient::connect(format!("http://127.0.0.1:{grpc_host_port}"))
+        let mut client = IronbgpClient::connect(management_url(ironbgpd.id()))
             .expect("IronbgpClient::connect for SelectionDeferralHarness");
 
         wait_for_established(&mut client, source_addr, Duration::from_secs(30))
@@ -8375,7 +8393,6 @@ impl TwoSourceSelectionDeferralHarness {
         const OBSERVER_AS: u32 = 65003;
 
         let test_id = alloc_test_id();
-        let grpc_host_port = alloc_grpc_port();
         let network_name = format!("ironbgp-selection-deferral-2src-test-{test_id}");
         let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::TEN);
 
@@ -8438,13 +8455,13 @@ impl TwoSourceSelectionDeferralHarness {
             .with_user(HARNESS_DAEMON_USER)
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-selection-deferral-2src-{test_id}"))
-            .with_mapped_port(grpc_host_port, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
+            .with_mapped_port(DOCKER_CHOOSES, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
             .with_mount(Mount::bind_mount(daemon_config_path, "/etc/ironbgpd.toml"))
             .start()
             .await
             .expect("start ironbgpd container");
 
-        let mut client = IronbgpClient::connect(format!("http://127.0.0.1:{grpc_host_port}"))
+        let mut client = IronbgpClient::connect(management_url(ironbgpd.id()))
             .expect("IronbgpClient::connect for TwoSourceSelectionDeferralHarness");
 
         wait_for_established(&mut client, source_first_addr, Duration::from_secs(30))
@@ -8574,7 +8591,6 @@ impl UnknownTransitiveAttrHarness {
         const OBSERVER_AS: u32 = 65001;
 
         let test_id = alloc_test_id();
-        let grpc_host_port = alloc_grpc_port();
         let network_name = format!("ironbgp-unknown-transitive-attr-test-{test_id}");
         let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::TEN);
 
@@ -8617,13 +8633,13 @@ impl UnknownTransitiveAttrHarness {
             .with_user(HARNESS_DAEMON_USER)
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-unknown-transitive-attr-{test_id}"))
-            .with_mapped_port(grpc_host_port, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
+            .with_mapped_port(DOCKER_CHOOSES, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
             .with_mount(Mount::bind_mount(daemon_config_path, "/etc/ironbgpd.toml"))
             .start()
             .await
             .expect("start ironbgpd container");
 
-        let mut client = IronbgpClient::connect(format!("http://127.0.0.1:{grpc_host_port}"))
+        let mut client = IronbgpClient::connect(management_url(ironbgpd.id()))
             .expect("IronbgpClient::connect for UnknownTransitiveAttrHarness");
 
         wait_for_established(&mut client, source_addr, Duration::from_secs(30))
@@ -8737,7 +8753,6 @@ impl As4PathConfedHarness {
         const OBSERVER_AS: u32 = 65020;
 
         let test_id = alloc_test_id();
-        let grpc_host_port = alloc_grpc_port();
         let network_name = format!("ironbgp-as4path-confed-test-{test_id}");
         let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::TEN);
 
@@ -8776,13 +8791,13 @@ impl As4PathConfedHarness {
             .with_user(HARNESS_DAEMON_USER)
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-as4path-confed-{test_id}"))
-            .with_mapped_port(grpc_host_port, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
+            .with_mapped_port(DOCKER_CHOOSES, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
             .with_mount(Mount::bind_mount(daemon_config_path, "/etc/ironbgpd.toml"))
             .start()
             .await
             .expect("start ironbgpd container");
 
-        let mut client = IronbgpClient::connect(format!("http://127.0.0.1:{grpc_host_port}"))
+        let mut client = IronbgpClient::connect(management_url(ironbgpd.id()))
             .expect("IronbgpClient::connect for As4PathConfedHarness");
 
         wait_for_established(&mut client, source_addr, Duration::from_secs(30))
@@ -8860,7 +8875,6 @@ impl DynamicPeerHarness {
     /// Panics if Docker is not running or either image is missing.
     pub async fn new() -> Self {
         let test_id = alloc_test_id();
-        let grpc_host_port = alloc_grpc_port();
 
         let network_name = format!("ironbgp-dynamic-test-{test_id}");
         let network = DockerNetwork::create(network_name.clone());
@@ -8893,7 +8907,7 @@ impl DynamicPeerHarness {
             .with_user(HARNESS_DAEMON_USER)
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-dynamic-{test_id}"))
-            .with_mapped_port(grpc_host_port, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
+            .with_mapped_port(DOCKER_CHOOSES, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
             .with_mount(Mount::bind_mount(
                 ironbgpd_config_path,
                 "/etc/ironbgpd.toml",
@@ -8902,7 +8916,7 @@ impl DynamicPeerHarness {
             .await
             .expect("start ironbgpd container for DynamicPeerHarness");
 
-        let client = IronbgpClient::connect(format!("http://127.0.0.1:{grpc_host_port}"))
+        let client = IronbgpClient::connect(management_url(ironbgpd.id()))
             .expect("connect IronbgpClient for DynamicPeerHarness");
 
         Self {
@@ -9079,33 +9093,21 @@ fn start_logged_ironbgpd(
     network: &str,
     ip: Option<&str>,
     config_path: &str,
-    grpc_port: u16,
 ) -> ContainerGuard {
     let mut args = vec![
-        "run".to_owned(),
-        "--detach".to_owned(),
         format!("--name={name}"),
         format!("--network={network}"),
         "--env=RUST_LOG=info".to_owned(),
         format!("--user={HARNESS_DAEMON_USER}"),
         format!("--volume={config_path}:/etc/ironbgpd.toml"),
-        format!("--publish={grpc_port}:{IRONBGPD_GRPC_PORT}"),
+        publish_argument(IRONBGPD_GRPC_PORT),
     ];
     if let Some(ip) = ip {
         args.push(format!("--ip={ip}"));
     }
     args.push(image_reference(IRONBGPD_IMAGE));
     args.push("/etc/ironbgpd.toml".to_owned());
-    let output = Command::new("docker")
-        .args(&args)
-        .output()
-        .expect("docker run ironbgpd");
-    assert!(
-        output.status.success(),
-        "docker run ironbgpd failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    ContainerGuard(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    docker_run(&args)
 }
 
 fn docker_exec(container_id: &str, command: &[&str]) {
@@ -9322,24 +9324,27 @@ impl GrReconnectHarness {
         peer_id: String,
         speaker_id: String,
     ) -> Self {
-        let grpc_port = alloc_grpc_port();
         let config = write_daemon_config_gr_reconnect(peer);
         let ironbgpd = start_logged_ironbgpd(
             &format!("ironbgpd-gr-reconnect-{test_id}"),
             network.name(),
             ironbgpd_ip.as_deref(),
             config.path().to_str().expect("UTF-8 path"),
-            grpc_port,
         );
         let daemon_id = ironbgpd.0.clone();
         containers.push(ironbgpd);
         configs.push(config);
 
-        let mut client = IronbgpClient::connect(format!("http://127.0.0.1:{grpc_port}"))
+        let mut client = IronbgpClient::connect(management_url(&daemon_id))
             .expect("IronbgpClient::connect for GrReconnectHarness");
-        wait_for_established(&mut client, peer, Duration::from_secs(30))
-            .await
-            .expect("BGP session did not reach Established within 30 s");
+        wait_for_established_or_logs(
+            &mut client,
+            peer,
+            Duration::from_secs(30),
+            &[&speaker_id, &daemon_id],
+        )
+        .await
+        .unwrap_or_else(|e| panic!("BGP session did not reach Established within 30 s: {e}"));
 
         Self {
             _containers: containers,
@@ -9478,18 +9483,10 @@ impl GrReconnectHarness {
 }
 
 fn docker_start_mock_gr_peer(name: &str, network: &str, args: &[&str]) -> ContainerGuard {
-    let output = Command::new("docker")
-        .args(["run", "--detach", "--name", name, "--network", network])
-        .arg(image_reference(MOCK_BGP_GR_PEER_IMAGE))
-        .args(args)
-        .output()
-        .expect("docker run mock_bgp_gr_peer");
-    assert!(
-        output.status.success(),
-        "docker run {MOCK_BGP_GR_PEER_IMAGE} failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    ContainerGuard(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    let image = image_reference(MOCK_BGP_GR_PEER_IMAGE);
+    let mut all = vec!["--name", name, "--network", network, &image];
+    all.extend(args);
+    docker_run(&all)
 }
 
 /// FRR announcing [`GR_KEPT_PREFIX`] and [`GR_DROPPED_PREFIX`] with Graceful
@@ -9927,6 +9924,19 @@ mod tests {
             has_target || has_override,
             "target_dir must contain a 'target' component unless overridden — got {dir:?}"
         );
+    }
+
+    /// `docker port` lists a mapping per address family, in either order; the
+    /// client connects over IPv4, and an unpublished port lists nothing.
+    #[test]
+    fn the_ipv4_host_port_is_read_from_docker_port() {
+        assert_eq!(super::ipv4_host_port("127.0.0.1:32768\n"), Some(32768));
+        assert_eq!(
+            super::ipv4_host_port("[::]:40001\n0.0.0.0:40002\n"),
+            Some(40002)
+        );
+        assert_eq!(super::ipv4_host_port("[::]:40001\n"), None);
+        assert_eq!(super::ipv4_host_port(""), None);
     }
 
     /// `daemon_binary()` always appends `debug/ironbgpd` to `target_dir()`.

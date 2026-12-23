@@ -240,26 +240,40 @@ only value refused. Try `local_as = 0` too: it is refused with RFC 7607 §2
 
 </details>
 
-### Exercise 0.3: the daemon has no `--help`
+### Exercise 0.3: what the daemon does with its arguments
 
-Predict what `target/debug/ironbgpd --help` prints. Then read the top of
-`fn main` in
-[`crates/ironbgpd/src/main.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/main.rs)
-and run it.
+Predict what each of these prints, and its exit status. Then read `fn parse`
+in
+[`crates/ironbgpd/src/command_line.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/command_line.rs)
+and run them.
+
+```bash
+target/debug/ironbgpd --version
+target/debug/ironbgpd --verbose
+target/debug/ironbgpd verbose
+```
 
 <details>
 <summary>Answer</summary>
 
+The first prints `ironbgpd` and the version, with exit status 0. The other two
+exit with status 1:
+
 ```text
-failed to read --help: No such file or directory (os error 2)
+unknown option '--verbose'
+usage: ironbgpd <config.toml>
+       ironbgpd check <config.toml>
+       ironbgpd sidecar check|export|restore ...
+       ironbgpd --help | --version
 ```
 
-with exit status 1. `ironbgpd` takes exactly one of `<config.toml>`,
-`check <config.toml>` or `sidecar …` (the `USAGE` constant in `main.rs`).
-Anything that is not `check` or `sidecar` is treated as the path of a
-configuration file, so `--help` is a file name that does not exist. Running
-it with no argument at all prints the usage. The client, `ironbgp`, does
-have `--help`.
+```text
+failed to read verbose: No such file or directory (os error 2)
+```
+
+An argument that starts with `-` is an option. A first argument that is
+neither an option, `check` nor `sidecar` is the path of a configuration file,
+so `verbose` is a file name that does not exist. `--help` lists every form.
 
 </details>
 

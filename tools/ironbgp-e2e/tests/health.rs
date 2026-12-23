@@ -14,7 +14,7 @@ use std::{
 
 use ironbgp_e2e::{
     ContainerGuard, HARNESS_DAEMON_USER, Harness, IRONBGPD_GRPC_PORT, IRONBGPD_HEALTH_PORT,
-    IRONBGPD_IMAGE, alloc_test_id, image_reference, wait_container_healthy,
+    IRONBGPD_IMAGE, alloc_test_id, docker_run, image_reference, wait_container_healthy,
 };
 use tempfile::NamedTempFile;
 
@@ -77,19 +77,11 @@ fn wait_for_health_status(container: &str, wanted: &str, timeout: Duration) {
 }
 
 fn run(args: &[&str]) -> ContainerGuard {
-    let output = Command::new("docker")
-        .args(["run", "--detach", "--network=none"])
-        .arg(format!("--user={HARNESS_DAEMON_USER}"))
-        .arg(format!("--name=ironbgpd-health-{}", alloc_test_id()))
-        .args(args)
-        .output()
-        .expect("docker run");
-    assert!(
-        output.status.success(),
-        "docker run {args:?}: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    ContainerGuard(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    let user = format!("--user={HARNESS_DAEMON_USER}");
+    let name = format!("--name=ironbgpd-health-{}", alloc_test_id());
+    let mut all = vec!["--network=none", &user, &name];
+    all.extend(args);
+    docker_run(&all)
 }
 
 /// A daemon with no peers and no network but its own loopback, with `daemon`

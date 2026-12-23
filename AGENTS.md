@@ -103,7 +103,9 @@ of them merges.
      merged itself.
 2. **Stack a PR on the one it builds on.** If PR B needs PR A, base B on A's
    branch rather than on `main`, and say so in B's description. Review stays
-   small, and the merge order is explicit.
+   small, and the merge order is explicit. CI runs on B against A's branch, and
+   again when B's base changes; merge B only after that second run
+   (`Base changed / ...`) passes.
 3. **One agent or contributor owns each area at a time.** Parallel work should
    go to different areas. Changes in one area then arrive as a stack that has
    already been tested together, instead of as parallel PRs that conflict.

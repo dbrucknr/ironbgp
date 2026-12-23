@@ -21,11 +21,14 @@
 
 use std::{
     num::NonZeroUsize,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Once},
 };
 
 use tokio::io::DuplexStream;
-use tracing::subscriber::DefaultGuard;
+use tracing::{
+    Event, Metadata, Subscriber, span,
+    subscriber::{DefaultGuard, Interest},
+};
 use tracing_subscriber::fmt::MakeWriter;
 
 use super::deadlines::{Harness, query, sleep_secs};
@@ -68,8 +71,39 @@ impl<'a> MakeWriter<'a> for Log {
     }
 }
 
+/// Every thread's fallback subscriber: it logs nothing, and keeps a thread
+/// without a capture from having a callsite cached as never wanted
+/// (`TESTING.md` lesson 20; the same as ironbgpd's `log_capture`).
+struct InterestGuard;
+
+impl Subscriber for InterestGuard {
+    fn register_callsite(&self, _: &'static Metadata<'static>) -> Interest {
+        Interest::sometimes()
+    }
+    fn enabled(&self, _: &Metadata<'_>) -> bool {
+        false
+    }
+    fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+        span::Id::from_u64(1)
+    }
+    fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+    fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+    fn event(&self, _: &Event<'_>) {}
+    fn enter(&self, _: &span::Id) {}
+    fn exit(&self, _: &span::Id) {}
+}
+
+fn guard_interest() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        tracing::subscriber::set_global_default(InterestGuard).unwrap();
+        tracing::callsite::rebuild_interest_cache();
+    });
+}
+
 impl Log {
     fn capture() -> (Self, DefaultGuard) {
+        guard_interest();
         let log = Self::default();
         let subscriber = tracing_subscriber::fmt()
             .with_writer(log.clone())
@@ -297,4 +331,39 @@ async fn an_answer_below_three_quarters_of_the_bound_does_not_warn() {
     assert_eq!((status.roa_count, status.serial), (5, Some(1)));
     assert_eq!(status.largest_answer_records, 5);
     assert_eq!(log.warnings(), Vec::<String>::new());
+}
+
+/// Drives one answer that reaches three quarters of the bound.
+async fn answer_that_warns() {
+    let mut h = Harness::start(warned_config(), &[]);
+    let (_, mut s) = h.accept().await;
+    query(&h, &mut s).await;
+    send(&mut s, &Pdu::CacheResponse { session_id: 1 }).await;
+    for n in 0..6 {
+        send(&mut s, &record(n)).await;
+    }
+    send(&mut s, &eod(1, 1)).await;
+    sleep_secs(1).await;
+    assert_eq!(h.handle.status().largest_answer_records, 6);
+}
+
+/// The capture sees the warning though a thread without one reached it first,
+/// as another test in the same process can (`TESTING.md` lesson 20). Without
+/// [`guard_interest`] this fails when it is run alone, as nextest does.
+#[tokio::test(start_paused = true)]
+async fn a_warning_another_thread_reached_first_is_captured() {
+    let (log, _guard) = Log::capture();
+    std::thread::spawn(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(answer_that_warns());
+    })
+    .join()
+    .unwrap();
+    assert_eq!(log.warnings(), Vec::<String>::new(), "not this thread's");
+    answer_that_warns().await;
+    assert_eq!(log.warnings().len(), 1, "{:?}", log.warnings());
 }

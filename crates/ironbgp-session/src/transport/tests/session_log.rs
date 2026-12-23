@@ -55,6 +55,7 @@ impl Buffer {
 }
 
 fn capture() -> (Buffer, tracing::subscriber::DefaultGuard) {
+    super::failed_connection_log::guard_interest();
     let buffer = Buffer::default();
     let subscriber = tracing_subscriber::fmt()
         .with_writer(buffer.clone())
@@ -343,6 +344,7 @@ async fn a_collision_candidates_notifications_are_logged_at_warn() {
             .with_ansi(false)
             .with_max_level(tracing::Level::WARN)
             .finish();
+        super::failed_connection_log::guard_interest();
         let _guard = tracing::subscriber::set_default(subscriber);
 
         let (handle, _existing_peer) = spawn_to_open_confirm(Ipv4Addr::new(10, 0, 0, 2)).await;
@@ -430,6 +432,7 @@ async fn a_rejected_candidates_open_error_is_logged_at_warn() {
         .with_ansi(false)
         .with_max_level(tracing::Level::WARN)
         .finish();
+    super::failed_connection_log::guard_interest();
     let _guard = tracing::subscriber::set_default(subscriber);
 
     let (handle, _existing_peer) = spawn_to_open_confirm(Ipv4Addr::new(10, 0, 0, 2)).await;

@@ -379,19 +379,22 @@ impl DaemonState {
         let history = self.established_peers.history(peer_ip);
         // From here on our OPENs to this peer may claim preserved forwarding.
         self.established_peers.record(peer_ip);
+        self.prefix_restarts
+            .established(peer_ip, tokio::time::Instant::now());
         self.confirm_store_if_every_peer_was_told();
         // A replacement for a dead session task has recovered (ADR-032).
         self.clear_dead_session(peer_ip);
 
         // RFC 4724 §3: the capability this session's OPEN carried, if any.
         let peer_gr = PeerGracefulRestart::from_capabilities(peer_capabilities);
+        let negotiated = capabilities::negotiated_families(peer_capabilities);
 
         // RFC 4724 §4.2 — GR re-establishment: if we were holding stale routes
         // from this peer, cancel the deadline and settle them by the newly
-        // received capability. Ahead of the initial table dump below, so that
+        // received OPEN. Ahead of the initial table dump below, so that
         // no peer is sent a best path that is about to be removed.
         let gr_verdict = self.gr.deadlines.remove(&peer_ip).map(|_| {
-            let verdict = stale_routes_on_reestablishment(peer_gr);
+            let verdict = stale_routes_on_reestablishment(peer_gr, negotiated);
             self.apply_stale_route_verdict(peer_ip, verdict);
             verdict
         });
@@ -516,21 +519,19 @@ impl DaemonState {
         // (RFC 4760): sending MP_REACH_NLRI to a peer that did not advertise the
         // Multi-Protocol capability for IPv6 unicast violates the capability
         // negotiation contract and the peer would silently discard the routes.
-        let peer_supports_ipv6 =
-            peer_capabilities.contains(&Capability::MultiProtocol(AfiSafi::IPV6_UNICAST));
-        if peer_supports_ipv6 {
+        if negotiated.ipv6_unicast {
             self.ipv6_capable_peers.insert(peer_ip);
         } else {
             self.ipv6_capable_peers.remove(&peer_ip);
         }
         // Likewise IPv4 unicast (RFC 4760 §8, ADR-055): no IPv4 UPDATE and no
         // IPv4 End-of-RIB to a peer whose Multiprotocol capabilities omit <1, 1>.
-        if capabilities::negotiates_ipv4_unicast(peer_capabilities) {
+        if negotiated.ipv4_unicast {
             self.ipv4_capable_peers.insert(peer_ip);
         } else {
             self.ipv4_capable_peers.remove(&peer_ip);
         }
-        self.report_own_next_hops(peer_ip, peer_supports_ipv6);
+        self.report_own_next_hops(peer_ip, negotiated.ipv6_unicast);
         // Both sets also decide which received routes are applied (ADR-057);
         // a new session logs its own first discard.
         self.unnegotiated_log.forget(peer_ip);

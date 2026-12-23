@@ -51,6 +51,7 @@ Every read is a Junos command over SSH with `| display json | no-more`
 |---|---|---|
 | `router/final-rib-<f>.json` | `show route table inet.0 all detail` (`inet6.0`) | the whole table, every protocol, hidden routes included: what Junos selected, and what it refused and why |
 | `router/final-received-<f>.json` | `show route receive-protocol bgp 198.51.100.2 table inet.0 all detail` | the speaker's routes as received, before the import policy, refused ones included |
+| `router/outage-<n>-rib-<f>.json`, `-received-<f>.json` | the same two commands | the tables read while the session was down, with Graceful Restart; `outage-reads.json` says when |
 | `router/installed-<f>.json`, `-summary.json` | `show route forwarding-table family inet table default`, and its `summary` | the forwarding table, and Junos's count of it |
 
 **Why the CLI's JSON and not BMP.** Each of these replies states its own
