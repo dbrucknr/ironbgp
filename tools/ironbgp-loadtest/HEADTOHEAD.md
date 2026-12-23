@@ -111,8 +111,16 @@ to the same input. With one peer:
 | FRR 10.7.1 | 1,097,778 | accepted |
 | GoBGP 4.12.0 | 1,097,778 | accepted |
 
-Each count includes one sentinel per peer; BIRD's also includes the host's
-default route, which it learns from the kernel to resolve next hops. This
+Each count includes one sentinel per peer. BIRD's count above also includes
+the host's default route, which BIRD learns from the kernel to resolve next
+hops; its BGP routes number 1,097,778. The route does not change any timing,
+because a run converges when every sentinel is in the table, not at a count.
+It also cannot hide a missing route from the 99 % table check. Since
+2026-12-22, the harness counts only BIRD's best routes learned over BGP or
+configured (`show route primary where source ~ [ RTS_BGP, RTS_STATIC ]
+count`). The default route appears about a second after BIRD starts, so a
+run shorter than that used to see the count change during its stability
+check. This
 peer's table has no `AS_SET` routes (which ironbgpd, BIRD and FRR withdraw,
 RFC 9774 §3); other peers' tables have a few. The differences are under
 0.01 % of the table and do not affect the timings materially.
