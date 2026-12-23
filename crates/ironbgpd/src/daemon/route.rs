@@ -511,12 +511,50 @@ impl DaemonState {
         self.received_attrs.settle();
     }
 
-    /// The full-table checks of an `invariants` build (ADR-104): every Adj-RIB-In
-    /// route's attribute set is the interned one. O(routes) under the read
-    /// lock, so the heartbeat runs them only when
-    /// [`invariants::tick_due`](ironbgp_rib::invariants::tick_due).
-    pub(crate) fn check_invariants(&self) {
-        self.check_received_attrs();
+    /// The checks of an `invariants` build, for heartbeat `tick`
+    /// ([`invariants::tick`](ironbgp_rib::invariants::tick)): every
+    /// Adj-RIB-In route's attribute set is the interned one (ADR-104). Each
+    /// tick checks a bounded slice; the whole walk runs when
+    /// [`invariants::full_due`](ironbgp_rib::invariants::full_due).
+    pub(crate) fn check_invariants(&self, tick: u64) {
+        let routes = self.adj_ribs_in.values().map(AdjRibIn::len).sum::<usize>()
+            + self
+                .adj_ribs_in_v6
+                .values()
+                .map(AdjRibIn::len)
+                .sum::<usize>();
+        if ironbgp_rib::invariants::full_due(tick, routes) {
+            self.check_received_attrs();
+        } else {
+            self.check_received_slice(tick);
+        }
+    }
+
+    /// One Adj-RIB-In's slice: tick `tick` takes the tables in turn, IPv4
+    /// then IPv6, and each time round them the next slice of each.
+    pub(crate) fn check_received_slice(&self, tick: u64) {
+        use ironbgp_rib::invariants::{SLICE, slice_start};
+        let tables = (self.adj_ribs_in.len() + self.adj_ribs_in_v6.len()) as u64;
+        if tables == 0 {
+            return;
+        }
+        let which = usize::try_from(tick % tables).unwrap_or(0);
+        let round = tick / tables;
+        if let Some(rib) = self.adj_ribs_in.values().nth(which) {
+            let start = slice_start(round, rib.len());
+            for (nlri, route) in rib.routes().skip(start).take(SLICE) {
+                self.check_received_set(nlri, route.rare.as_ref());
+            }
+        } else if let Some(rib) = self
+            .adj_ribs_in_v6
+            .values()
+            .nth(which - self.adj_ribs_in.len())
+        {
+            let start = slice_start(round, rib.len());
+            for (nlri, route) in rib.routes().skip(start).take(SLICE) {
+                self.check_received_set(nlri, route.rare.as_ref());
+            }
+        }
     }
 
     /// See [`check_invariants`](Self::check_invariants). Logs a violation at

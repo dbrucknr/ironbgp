@@ -809,6 +809,37 @@ fn the_invariant_check_fails_for_sets_that_were_not_interned() {
     world.state.check_received_attrs();
 }
 
+/// The bounded check finds the same violation: some heartbeat's slice
+/// reaches the route, here on the third peer's table. And it passes while
+/// every set is interned.
+#[test]
+fn the_sliced_check_finds_a_set_that_was_not_interned() {
+    let mut world = World::new(true);
+    world.apply(&Op::AnnounceV4 {
+        peer: 2,
+        prefixes: vec![1],
+        extra: 0,
+        rare: SHARED,
+    });
+    for tick in 0..12 {
+        world.state.check_received_slice(tick);
+        world.state.check_invariants(tick);
+    }
+    let mut world = World::with_mutant(Some(Mutant::ReceivedNotInterned));
+    world.apply(&Op::AnnounceV4 {
+        peer: 2,
+        prefixes: vec![1],
+        extra: 0,
+        rare: SHARED,
+    });
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        for tick in 1..12 {
+            world.state.check_received_slice(tick);
+        }
+    }));
+    assert!(caught.is_err(), "no slice reached the route");
+}
+
 /// The count rule of ADR-025 through the daemon (ADR-104 decision 3): above
 /// 1,024 sets, an UPDATE naming at least as many routes as the interner kept
 /// at its last sweep sweeps at its end, without waiting for a heartbeat. So

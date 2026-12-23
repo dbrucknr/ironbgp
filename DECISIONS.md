@@ -8118,10 +8118,11 @@ attributes are worth sharing beyond the UPDATE.
    rule applies. A retry is a pass, an eighth of the table a heartbeat.
 5. **Observability.** `ironbgpd_rib_shared_attribute_sets{kind}` (received, originated) each
    heartbeat. The soak judge requires it not to grow between rest phases.
-6. **Checks.** With the `invariants` feature, every 64th heartbeat every Adj-RIB-In route's
-   set must be the interned allocation for its value (`RareAttrsInterner::holds`); a violation
-   is logged at ERROR and panics. The check is O(routes) under the read lock, so it is rate
-   limited: see `ironbgp_rib::invariants`.
+6. **Checks.** With the `invariants` feature, every Adj-RIB-In route's set must be the
+   interned allocation for its value (`RareAttrsInterner::holds`); a violation is logged at
+   ERROR and panics. Each heartbeat checks 8,192 routes of one Adj-RIB-In in turn, under the
+   read lock; the whole walk runs one heartbeat in 64 when the tables hold at most 100,000
+   routes (`ironbgp_rib::invariants`).
 
 ### Options considered
 
