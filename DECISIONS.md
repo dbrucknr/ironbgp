@@ -6522,6 +6522,64 @@ waited for its end at a peer that held nothing. The gate now asks the Adj-RIB-Ou
 path keeps, rather than have each path clear the stamp. A change held behind a route that then
 proves too large to send is released at once.
 
+*Amendment 2026-12-22 (#180, the owner's decision of 2026-12-21):* replacements wait for the
+interval like any other change. Until then only `propagate_to_all_peers`/`_v6` passed the gate.
+A lost session's replacements and the Graceful Restart paths (`repropagate_peer_prefixes_v4`/`_v6`,
+`prune_stale_nlri`/`_v6`), and every walk's visit (the initial table dump, a ROUTE-REFRESH, an
+export re-evaluation), were neither held nor recorded. So the first change after a dump went at
+once, and a walk sent a change the gate was holding. RFC 4271 §9.2.1.1 ("Two UPDATE messages
+sent by a BGP speaker to a peer that advertise feasible routes [...] MUST be separated by at
+least MinRouteAdvertisementIntervalTimer") has no exception for them, and none of the RFCs that
+update 4271 amends it. Every path now decides through `MraiTracker::decide`, which is the gate
+when the peer has an interval and nothing otherwise. A visit's announcement is recorded, and its
+change to a route the peer holds is held like any change. A ROUTE-REFRESH re-sends the route the
+peer holds (RFC 2918 §4), and the held change follows when the interval ends. Withdrawals on
+every path still bypass the gate (decision 4), including those owed to a peer that holds our
+routes stale (ADR-103). With no interval, the default, nothing changes. The costs, toward a
+peer with an interval only: a convergence replacement waits up to the interval after the route it
+replaces was announced; and the table dump keeps a stamp for every prefix it announces, where
+only changed prefixes had one before. That is one map entry per prefix per such peer, freed when
+the session ends (`MraiTracker::remove_peer`). Tests: `daemon::mrai_all_paths_tests`, both families, with control
+`MraiOnChangesOnly`; and `a_stale_withdrawal_is_not_held_by_mrai`, with control
+`MraiHoldsWithdrawals`.
+
+*The interval starts at the send (2026-12-22, #180, Codex review via the owner).* The stamp was
+taken when the gate passed an announcement. A decision can wait in a full session queue: decided
+at 0, sent at 31 s, its change at 31 s then went at once toward a 30 s peer, two UPDATEs for the
+destination 0 s apart. §9.2.1.1 measures between "UPDATE messages sent", so the stamp is now taken
+where the pump hands the UPDATE to the session (`MraiTracker::sent`), on every path. The gate only reads the stamp. A consequence:
+two routes selected before either is sent are one UPDATE, of the last, at once, since no UPDATE
+was sent before it. Each announcement sent now searches the stamps
+once more (`mrai_gate_cost_tests`). A walk's step that makes a hold now wakes the event loop
+for its release, as a change's does (#721 review: a re-evaluation's hold waited for the 1 s
+heartbeat). No path now leaves an unsent route under a stamp inside its interval, so the release
+of a hold behind a route too large (`end_hold`) is a safeguard. Tests:
+`mrai_all_paths_tests::{a_dump_stalled_past_the_interval_starts_it_at_the_send,
+changes_stalled_past_the_interval_start_it_at_the_send, control_a_short_stall_holds_every_change}`,
+both families, a stall of 31 s and the 1 s control; `system_model_tests::
+a_decision_sent_after_an_expiry_starts_the_interval`, with invariant 10 now measured from the
+send; `mrai_timing_tests::a_reevaluation_late_in_the_interval_is_released_at_its_end`, through the
+event loop. Controls: `MraiStampsAtDecision` (`control_a_stamp_at_the_decision_is_caught`, the
+model case) and `MraiLoopNotWoken` (`control_an_unwoken_loop_after_a_walk_is_caught`).
+
+*A repeat does not postpone a held change (2026-12-23, #721 review).* The first version of the
+above had a ROUTE-REFRESH's re-send start the interval again and move the end of a hold with it, so
+a peer with a 30 s interval that asked every 20 s was never sent the change. §9.2.1.1: "the last
+route selected SHALL be advertised at the end of MinRouteAdvertisementIntervalTimer". While a change
+is held, a re-send of the route the peer holds now moves neither the stamp nor the hold, and the
+change goes when the interval that held it ends. It can so follow the repeat by less than the
+interval. That is a recorded deviation from the section's "separated by at least", which RFC 2918
+§4's re-advertisement on request already is: the repeat is itself sent inside the interval, and
+says nothing new. The other ways were rejected: leaving a held prefix out of the refresh would leave
+the peer's request unanswered for it, and sending the change with the refresh would let a peer's
+requests bypass the interval. With no change held, a re-send still starts the interval. Test:
+`mrai_all_paths_tests::refreshes_do_not_postpone_a_held_change`; control
+`MraiResendRestartsInterval`.
+
+*Not covered, with ADR-103:* toward a peer with an interval, a replay after a restart that
+changes a route the table dump already sent is held. The peer gets the older version first, its
+End-of-RIB may go before the newer one arrives, and the newer one follows when the interval ends.
+
 ### Context
 
 A changed route toward an eBGP peer could wait up to about 45 s (issue #512): the
@@ -6640,15 +6698,20 @@ provisional `block_latency` target of 5 s. The owner's direction for the issue:
      the destination's stamp, so announce, withdraw, announce sends three UPDATEs at
      once. RFC 4271 limits the third ("and/or withdrawal"). For origination this is
      what is wanted: a block lifted by mistake and put back must return at once.
+     The withdrawal counts from its decision, not its send (2026-12-23, found by the
+     system model): if a new route is selected before the withdrawal has gone, the peer
+     gets the new route at once and no withdrawal, so two announcements can be closer
+     than the interval. Holding the new route would leave the peer on one already
+     rejected, and sending the withdrawal first would leave it with none
+     (`a_route_that_overtakes_an_unsent_withdrawal_does_not_wait`).
    - MinASOriginationIntervalTimer (§9.2.1.2) is not implemented. An originated
      change is limited only by its peer's `advertisement_interval`. A 15 s delay on
      every originated change would defeat the profile's targets, and the section
      states no requirement beyond defining the parameter.
 5. **Recorded limitations, not fixed here** (`RFC_AUDIT.md` §9.2.1.1):
-   - The stamp is taken when the outbound decision is made, not when the UPDATE is
-     handed to the session. Behind a backlog (a full-table dump), two UPDATEs for a
-     destination can reach the wire less than the interval apart. With no interval
-     (the default) there is none to keep.
+   - ~~The stamp is taken when the outbound decision is made, not when the UPDATE is
+     handed to the session.~~ Fixed 2026-12-22 (#180, Codex review): the stamp is taken
+     where the UPDATE is handed to the session (see the #180 amendment above).
    - A released route is queued as an ordinary later change, not put ahead of a
      backlog as a single management change is (ADR-082), so it can wait behind a
      large batch. With no interval nothing is released.
@@ -8206,6 +8269,9 @@ initial update, and after `CompleteReplay` (ADR-062).
   changes, so one may still go after it, to no effect. From End-of-RIB on, the Adj-RIB-Out no
   longer counts such a prefix as held by the peer (`peer_holds`), so ADR-101's ordering does not
   wait on it.
+- **A replay that changes a route the dump already sent, toward a peer with an MRAI
+  interval** (#180, ADR-091). The change is held: the peer gets the older version first, End-of-RIB
+  may go before the newer one arrives, and the newer one follows when the interval ends.
 - **Our OPEN without Graceful Restart, or with a Restart Time of 0.** No window opens, whatever
   the peer advertised: it keeps nothing of ours (RFC 4724 §4.2).
 - **A first OPEN that may set F only once the replay completes.** The window is decided at start

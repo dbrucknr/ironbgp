@@ -231,19 +231,34 @@ deprecated §10's suggested values and allowed withdrawals to be exempted; it ex
 | Withdrawals bypass MRAI; a withdrawal cancels a held-back announcement | `src/daemon/mrai.rs` | ⚠️ | `withdrawal_within_window_is_sent_immediately_v4`/`_v6`, `suppressed_replacement_then_withdrawal_sends_only_withdrawal_v4`/`_v6`, `a_withdrawal_inside_the_interval_is_sent_at_once`; control `control_held_withdrawals_are_caught` — **deliberate deviation.** RFC 4271 §9.2.1.1 applies the interval to "advertise feasible routes **and/or withdrawal of unfeasible routes**" (see `RFC_AUDIT.md` §9.2.1.1). The behaviour follows RFC 1771 §9.2.3.1, which RFC 4271 replaced: "To avoid long-lived black holes, the procedure does not apply to the explicit withdrawal of unfeasible routes." Holding back a withdrawal keeps a blackholed path alive at the peer, so ironbgpd accepts the deviation. |
 | iBGP MRAI (SHOULD be shorter than eBGP, or not applied, per RFC 4271 §9.2.1.1) | `src/daemon/mrai.rs` | ✅ | `ibgp_peer_is_not_rate_limited_v4` — option (b), "the procedure [...] SHOULD NOT apply to routes sent to internal peers": by default the gate is skipped for every peer, iBGP and confederation members included. An iBGP peer given an `advertisement_interval` is limited by it (option (a) is then the operator's to keep) |
 | An announcement after a withdrawal is limited too ("advertise feasible routes and/or withdrawal of unfeasible routes to some common set of destinations") | `src/daemon/mrai.rs` | ⚠️ | `a_withdrawal_and_the_announcement_after_it_are_not_held` — **deliberate deviation (ADR-091).** A withdrawal clears the destination's stamp, so announce, withdraw, announce within the interval sends all three at once. For origination this is wanted: a block lifted by mistake and put back returns at once |
-| The interval separates "two UPDATE messages sent by a BGP speaker to a peer": an announcement to a peer that has no route for the destination is not held, whatever took the route away | `src/daemon/mrai.rs`, `src/daemon/pump.rs` | ✅ | `an_announcement_is_not_held_once_the_peers_route_is_gone` (the source withdrew it, its session was lost, it was pruned as stale), `a_valid_route_is_not_held_after_a_reevaluation_withdrew_the_invalid_one`, `a_route_that_fits_is_not_held_behind_one_that_did_not`, `a_hold_ends_when_the_route_before_it_does_not_fit`; controls `control_a_trusted_stamp_holds_the_announcement`, `control_a_trusted_stamp_holds_the_valid_route`, `control_a_trusted_stamp_holds_the_route_that_fits`, `control_a_hold_that_outlives_the_route_before_it_is_caught` — **fixed 2026-12-19 (#673):** only a withdrawal through `propagate_to_all_peers` ended the interval; after any other the announcement could wait up to `advertisement_interval` at a peer that held nothing |
-| "Two UPDATE messages sent [...] MUST be separated by at least MinRouteAdvertisementIntervalTimer": measured on the UPDATEs sent | `src/daemon/mrai.rs` | ⚠️ | **Recorded limitation (ADR-091).** The stamp is taken when the outbound decision is made (`MraiTracker::gate`), not when the UPDATE is handed to the session; behind a backlog two UPDATEs for a destination can reach the wire less than the interval apart. A released route is also queued as an ordinary later change, not put ahead of a backlog (ADR-082). Neither arises with no interval, the default |
+| The interval separates "two UPDATE messages sent by a BGP speaker to a peer": an announcement to a peer that has no route for the destination is not held, whatever took the route away | `src/daemon/mrai.rs`, `src/daemon/pump.rs` | ✅ | `an_announcement_is_not_held_once_the_peers_route_is_gone` (the source withdrew it, its session was lost, it was pruned as stale), `a_valid_route_is_not_held_after_a_reevaluation_withdrew_the_invalid_one`, `a_route_that_fits_is_not_held_behind_one_that_did_not`, `a_hold_ends_when_the_route_before_it_does_not_fit`; controls `control_a_trusted_stamp_holds_the_route_that_fits`, `control_a_hold_that_outlives_the_route_before_it_is_caught` — **fixed 2026-12-19 (#673):** only a withdrawal through `propagate_to_all_peers` ended the interval; after any other the announcement could wait up to `advertisement_interval` at a peer that held nothing. Since #180 a lost session, stale routes pruned and a re-evaluation walk withdraw through the gate, which clears the stamp (`every_way_the_route_goes_clears_the_stamp`, `a_reevaluation_withdrawal_clears_the_stamp`, with the stamp trusted); the Adj-RIB-Out check still covers a route too large for an UPDATE |
+| "Two UPDATE messages sent [...] MUST be separated by at least MinRouteAdvertisementIntervalTimer": measured on the UPDATEs sent | `src/daemon/mrai.rs` (`MraiTracker::sent`), `src/daemon/pump.rs` | ✅ | **Fixed 2026-12-22 (#180, Codex review).** The stamp was taken when the outbound decision was made; behind a full queue two UPDATEs for a destination could reach the wire less than the interval apart. It is now taken where the UPDATE is handed to the session, on every path. Tests: `daemon::mrai_all_paths_tests::{a_dump_stalled_past_the_interval_starts_it_at_the_send, changes_stalled_past_the_interval_start_it_at_the_send, control_a_short_stall_holds_every_change}` (both families), `daemon::system_model_tests::a_decision_sent_after_an_expiry_starts_the_interval`; control `MraiStampsAtDecision`. **Recorded limitation (ADR-091):** a released route is queued as an ordinary later change, not put ahead of a backlog (ADR-082); it does not arise with no interval, the default |
 | §9.2.1.2 MinASOriginationIntervalTimer: "the minimum amount of time that must elapse between successive advertisements of UPDATE messages that report changes within the advertising BGP speaker's own autonomous systems" (suggested 15 s, §10) | — | ⚠️ | **Not implemented (ADR-091).** An originated change is limited only by its peer's `advertisement_interval`. A 15 s delay on every originated change would defeat the origination profile's 5 s target; the section states no requirement beyond defining the parameter |
 
-**Not covered:** only `propagate_to_all_peers`/`_v6` (UPDATE processing, policy
-changes, origination, FIB-driven next-hop changes, and the MRAI release itself) pass
-through the gate. Announcements made by the session-termination
-(`on_terminated`), graceful-restart, and selection-deferral release paths call
-`propagate_prefix` directly. They are neither rate-limited nor recorded as starting an
-interval, and neither is the initial table dump. They commit exactly what they send,
-so they cannot strand a peer on a stale path. A re-announcement right after a withdrawal
-goes out immediately, whichever path withdrew (rows above): the gate holds back only a
-change to a route that is in the peer's Adj-RIB-Out. No jitter is applied to the interval (§10 SHOULD; #206).
+**Every send path is gated (2026-12-22, #180).** Every path that changes a peer's
+Adj-RIB-Out decides through `MraiTracker::gate` (via `MraiTracker::decide`). That covers a
+change through `propagate_to_all_peers`/`_v6`, a lost session's replacements and the
+Graceful Restart paths (`gr.rs`: `repropagate_peer_prefixes_v4`/`_v6`,
+`prune_stale_nlri`/`_v6`), and every walk's visit (`walk.rs`: the initial table dump, a
+ROUTE-REFRESH, an export re-evaluation). So each records what it announced, and a change
+after it is held, and each holds a change to a route the peer holds that was announced
+less than the interval ago. A ROUTE-REFRESH then re-sends the route the peer holds, and
+the change follows when the interval that held it ends, however often the peer asks: a
+repeat of the route it holds does not start the interval again while a change waits, so the
+change may follow the repeat by less than the interval (recorded in ADR-091;
+`refreshes_do_not_postpone_a_held_change`, control `MraiResendRestartsInterval`). Before, only the first of these paths was
+gated, and the others were neither held nor recorded; this was a defect, not a recorded
+exception (the owner's decision of 2026-12-21, after §9.2.1.1 was read again and no
+amending RFC was found). Withdrawals on every path still bypass the gate (the deviation
+above), including the withdrawals of routes a peer holds stale during Graceful Restart
+(ADR-103). Verified by `daemon::mrai_all_paths_tests` (a session loss, the first change
+after the table dump, stale routes removed after the peer's End-of-RIB, a ROUTE-REFRESH
+and an export re-evaluation, each in both families; control
+`each_case_fails_with_only_changes_gated`, `Mutant::MraiOnChangesOnly`) and
+`daemon::transient_coverage_tests::a_stale_withdrawal_is_not_held_by_mrai` (control
+`MraiHoldsWithdrawals`). A re-announcement right after a withdrawal goes out immediately,
+whichever path withdrew (rows above): the gate holds back only a change to a route that is
+in the peer's Adj-RIB-Out. No jitter is applied to the interval (§10 SHOULD; #206).
 
 ---
 

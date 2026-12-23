@@ -606,13 +606,19 @@ fn an_announcement_is_not_held_once_the_peers_route_is_gone() {
     assert!(held.is_empty(), "{held:#?}");
 }
 
-/// Negative control: with the stamp alone deciding, as before, the two paths
-/// that do not go through the gate fail, in both families, and the one that
-/// does is not affected.
+/// With the stamp alone deciding (`MraiTrustsStamp`, the gate before #673),
+/// no way fails any more. Until #180 a lost session and stale routes pruned
+/// took the route out without the gate, so the stamp stayed and held the next
+/// announcement, and this check failed both of them in both families. Since
+/// #180 they withdraw through the gate, which clears the stamp, as the
+/// source's withdrawal always did. #673's reading of the Adj-RIB-Out remains
+/// what keeps a route too large for an UPDATE from holding the next one
+/// (`control_a_trusted_stamp_holds_the_route_that_fits`).
 #[test]
-fn control_a_trusted_stamp_holds_the_announcement() {
+fn every_way_the_route_goes_clears_the_stamp() {
     let _mutant = super::mutants::activate(super::mutants::Mutant::MraiTrustsStamp);
-    assert_eq!(held_back(&[Gone::Withdrawn]), Vec::<String>::new());
-    assert_eq!(held_back(&[Gone::SessionLost]).len(), 2);
-    assert_eq!(held_back(&[Gone::Pruned]).len(), 2);
+    assert_eq!(
+        held_back(&[Gone::Withdrawn, Gone::SessionLost, Gone::Pruned]),
+        Vec::<String>::new()
+    );
 }
