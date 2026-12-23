@@ -46,7 +46,7 @@ use super::tests::make_state;
 const LOCAL_AS: u32 = 64496;
 const PEER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 10);
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum Fam {
     V4,
     V6,
@@ -165,6 +165,12 @@ struct World {
 
 impl World {
     fn new(capacity: usize) -> Self {
+        Self::new_with(capacity, |_| {})
+    }
+
+    /// [`new`](Self::new), with `setup` applied before the first session is
+    /// Established.
+    fn new_with(capacity: usize, setup: impl FnOnce(&mut Self)) -> Self {
         let ip = IpAddr::V4(PEER);
         let (mut state, _) = make_state(LOCAL_AS, &[(ip, LOCAL_AS)]);
         let rtr = ironbgp_rpki::for_testing(std::iter::empty(), std::iter::empty());
@@ -184,6 +190,7 @@ impl World {
                 Capability::MultiProtocol(AfiSafi::IPV6_UNICAST),
             ],
         };
+        setup(&mut world);
         world.establish();
         world
     }
@@ -1783,6 +1790,839 @@ fn the_waiting_withdrawals_of_both_families_take_turns() {
     passes(both_families_wait);
 }
 
+// ── Withdrawals while the peer holds our routes stale (#703) ─────────────────
+//
+// RFC 4724 §4.2: the peer "MUST replace the stale routes by the routing updates
+// received from the peer", and removes those still stale only "Once the
+// End-of-RIB marker for an address family is received". RFC 4271 §9: a
+// withdrawal removes "the previously advertised routes, whose destinations ...
+// are contained in this field" from the Adj-RIB-In, and §3.1 (a) marks the
+// route "as being no longer available for use". Nothing in either RFC forbids
+// withdrawing a prefix this session has not announced: at a peer that holds it
+// stale, it removes the stale route; at one that holds nothing, it has no
+// effect. So until End-of-RIB, a prefix withdrawn before this session announced
+// it is to be withdrawn explicitly, not left to End-of-RIB (owner's decision on
+// #703, option A).
+
+/// A Graceful Restart capability for both families, as the daemon's
+/// `graceful_restart_time` makes one (`capabilities.rs`), and as a peer that
+/// retains our routes sends one.
+fn graceful_restart() -> Capability {
+    Capability::GracefulRestart {
+        restart_flags: 0,
+        restart_time: 120,
+        families: vec![
+            GracefulRestartFamily {
+                afi_safi: AfiSafi::IPV4_UNICAST,
+                forwarding_preserved: true,
+            },
+            GracefulRestartFamily {
+                afi_safi: AfiSafi::IPV6_UNICAST,
+                forwarding_preserved: true,
+            },
+        ],
+    }
+}
+
+impl World {
+    /// A world in which both sides advertise Graceful Restart (RFC 4724 §3), so
+    /// that the peer may hold our routes stale after a lost session.
+    fn graceful(capacity: usize) -> Self {
+        let mut world = Self::new(capacity);
+        world.state.config_capabilities.push(graceful_restart());
+        world.capabilities.push(graceful_restart());
+        world.restart(capacity, false);
+        world
+    }
+
+    /// Whether the peer holds `prefix` from this session, and stale.
+    fn holds_both(&self, prefix: &str) -> (bool, bool) {
+        let key = key(prefix);
+        (self.peer.0.contains(&key), self.peer.1.contains(&key))
+    }
+}
+
+/// `prefix` as the receiver keys it.
+fn key(prefix: &str) -> (IpAddr, u8) {
+    let (a, len) = prefix.split_once('/').unwrap();
+    (a.parse().unwrap(), len.parse().unwrap())
+}
+
+/// The prefixes `update` withdraws, as the receiver keys them, and whether it
+/// is End-of-RIB, and of which family.
+fn withdrawals(update: &UpdateMessage) -> (Vec<(IpAddr, u8)>, Option<Fam>) {
+    let mut withdrawn: Vec<_> = update
+        .withdrawn
+        .iter()
+        .map(|n| (IpAddr::V4(n.prefix().ip()), n.prefix_len()))
+        .collect();
+    let mut unreach = None;
+    for a in &update.attributes {
+        if let PathAttribute::MpUnreachNlri(u) = a {
+            unreach = Some(u.afi_safi);
+            withdrawn.extend(u.prefixes.iter().map(|p| match p {
+                Prefix::V4(n) => (IpAddr::V4(n.prefix().ip()), n.prefix_len()),
+                Prefix::V6(n) => (IpAddr::V6(n.prefix().ip()), n.prefix_len()),
+            }));
+        }
+    }
+    let end_of_rib = (withdrawn.is_empty() && update.announced.is_empty())
+        .then(|| match (update.attributes.len(), unreach) {
+            (0, _) => Some(Fam::V4),
+            (1, Some(afi_safi)) if afi_safi == AfiSafi::IPV6_UNICAST => Some(Fam::V6),
+            _ => None,
+        })
+        .flatten();
+    (withdrawn, end_of_rib)
+}
+
+/// What the peer read while it drained the session, from now on: for each
+/// UPDATE, in order, what it withdrew, whether it was End-of-RIB, and how many
+/// prefixes it announced.
+struct Read {
+    updates: Vec<ReadUpdate>,
+}
+
+/// One UPDATE the peer read: withdrawn, End-of-RIB of, announced.
+type ReadUpdate = (Vec<(IpAddr, u8)>, Option<Fam>, Vec<(IpAddr, u8)>);
+
+impl Read {
+    /// The index of the first UPDATE that withdraws `prefix`.
+    fn withdrawal_of(&self, prefix: &str) -> Option<usize> {
+        let key = key(prefix);
+        self.updates.iter().position(|(w, _, _)| w.contains(&key))
+    }
+
+    /// The index of `fam`'s End-of-RIB.
+    fn end_of_rib(&self, fam: Fam) -> Option<usize> {
+        self.updates
+            .iter()
+            .position(|(_, eor, _)| *eor == Some(fam))
+    }
+
+    /// How many UPDATEs before `at` announced something.
+    fn announcing_before(&self, at: usize) -> usize {
+        self.updates[..at]
+            .iter()
+            .filter(|u| !u.2.is_empty())
+            .count()
+    }
+
+    /// How many UPDATEs before `at` announced one of `prefixes`.
+    fn announcing_of_before(&self, at: usize, prefixes: &[(String, u32)]) -> usize {
+        let keys: BTreeSet<_> = prefixes.iter().map(|(p, _)| key(p)).collect();
+        self.updates[..at]
+            .iter()
+            .filter(|u| u.2.iter().any(|k| keys.contains(k)))
+            .count()
+    }
+}
+
+impl World {
+    /// [`drain`](Self::drain), keeping what was read.
+    fn drain_read(&mut self) -> Read {
+        let mut updates = vec![];
+        let mut idle = 0;
+        for _ in 0..100_000 {
+            while let Some(update) = self.read_one() {
+                idle = 0;
+                let (withdrawn, eor) = withdrawals(&update);
+                let mut announced: Vec<_> = update
+                    .announced
+                    .iter()
+                    .map(|n| (IpAddr::V4(n.prefix().ip()), n.prefix_len()))
+                    .collect();
+                for a in &update.attributes {
+                    if let PathAttribute::MpReachNlri(r) = a {
+                        announced.extend(r.prefixes.iter().map(|p| match p {
+                            Prefix::V4(n) => (IpAddr::V4(n.prefix().ip()), n.prefix_len()),
+                            Prefix::V6(n) => (IpAddr::V6(n.prefix().ip()), n.prefix_len()),
+                        }));
+                    }
+                }
+                updates.push((withdrawn, eor, announced));
+            }
+            if !self.state.has_outbound_work() {
+                return Read { updates };
+            }
+            if idle == 2_000 {
+                break;
+            }
+            idle += 1;
+            self.state.pump_all();
+        }
+        self.gaps.push("the session never settles".to_owned());
+        Read { updates }
+    }
+
+    /// Reads UPDATEs, pumping as needed, until the peer has read `n` more.
+    fn read_n(&mut self, n: usize) {
+        let mut read = 0;
+        for _ in 0..100_000 {
+            if read == n {
+                return;
+            }
+            if self.read_one().is_some() {
+                read += 1;
+            } else {
+                self.state.pump_all();
+            }
+        }
+        panic!("the peer read {read} UPDATEs of {n}");
+    }
+}
+
+/// How many announcing UPDATEs a later change may wait behind once it is
+/// marked: the walk's run before a later-change turn ([`WALK_RUN`](super::outbound_queue::WALK_RUN)),
+/// and what the session's queue (of 2) already holds, twice over for the other
+/// family's turn. The walk still has some 300 to send.
+const BEHIND_AT_MOST: usize = 2 * (super::outbound_queue::WALK_RUN + 2);
+
+/// The table the walks below send: `n` unrelated blocks that sort before the
+/// block under test, each with attributes of its own, so one UPDATE each.
+fn table_before(fam: Fam, n: u32) -> Vec<(String, u32)> {
+    (0..n).map(|i| (beside(fam, true, i), 1000 + i)).collect()
+}
+
+/// The peer holds `target` stale from the last session. The new session's
+/// initial walk has sent a few UPDATEs and has yet to reach it when the
+/// controller withdraws it. The peer is to be sent the withdrawal before
+/// End-of-RIB, and not behind the rest of the walk.
+fn withdrawn_before_the_walk_reaches_it() -> Vec<String> {
+    let mut failed = vec![];
+    for fam in [Fam::V4, Fam::V6] {
+        let target = beside(fam, false, 7);
+        let mut world = World::graceful(2);
+        short_holds(&mut world);
+        world.originate_batch(fam, &table_before(fam, 300));
+        world.originate(&target, 5);
+        world.drain();
+        assert_eq!(world.holds_both(&target), (true, false), "{fam:?}: premise");
+
+        world.restart(2, true);
+        world.read_n(4);
+        // The premise: the walk has not reached it; the peer holds it stale.
+        assert_eq!(world.holds_both(&target), (false, true), "{fam:?}: premise");
+        world.withdraw(&target);
+        let read = world.drain_read();
+        assert_eq!(
+            world.holds_both(&target),
+            (false, false),
+            "{fam:?}: final state"
+        );
+        match (read.withdrawal_of(&target), read.end_of_rib(fam)) {
+            (None, eor) => failed.push(format!(
+                "{fam:?}: no explicit withdrawal; End-of-RIB removed it, UPDATE {eor:?} of {}",
+                read.updates.len()
+            )),
+            (Some(at), Some(eor)) if at > eor => failed.push(format!(
+                "{fam:?}: withdrawn after End-of-RIB ({at} > {eor})"
+            )),
+            (Some(at), _) if read.announcing_before(at) > BEHIND_AT_MOST => failed.push(format!(
+                "{fam:?}: withdrawn behind the walk: {} announcing UPDATEs first",
+                read.announcing_before(at)
+            )),
+            _ => {}
+        }
+    }
+    failed
+}
+
+#[test]
+fn a_prefix_withdrawn_before_the_walk_reaches_it_is_withdrawn_before_end_of_rib() {
+    passes(withdrawn_before_the_walk_reaches_it);
+}
+
+/// The walk has marked the prefix and not yet handed it to the session (it is
+/// pending in `walked`, the queue full) when the controller withdraws it. The
+/// peer holds it stale: it is to be sent the withdrawal, before End-of-RIB.
+fn withdrawn_while_the_walk_has_it_pending() -> Vec<String> {
+    let mut failed = vec![];
+    for fam in [Fam::V4, Fam::V6] {
+        let mut world = World::graceful(2);
+        let table = table_before(fam, 40);
+        world.originate_batch(fam, &table);
+        world.drain();
+
+        world.restart(2, true);
+        world.state.pump_all();
+        let queue = &world.state.outbound[&IpAddr::V4(PEER)];
+        let pending = |p: &str| match fam {
+            Fam::V4 => queue.v4.walked.contains(&p.parse().unwrap()),
+            Fam::V6 => queue.v6.walked.contains(&p.parse().unwrap()),
+        };
+        // The premise: the walk has one pending, which the peer holds stale.
+        let Some((target, _)) = table.iter().find(|(p, _)| pending(p)) else {
+            failed.push(format!("{fam:?}: premise: nothing pending in the walk"));
+            continue;
+        };
+        let target = target.clone();
+        assert_eq!(world.holds_both(&target), (false, true), "{fam:?}: premise");
+        world.withdraw(&target);
+        let read = world.drain_read();
+        assert_eq!(
+            world.holds_both(&target),
+            (false, false),
+            "{fam:?}: final state"
+        );
+        match (read.withdrawal_of(&target), read.end_of_rib(fam)) {
+            (None, eor) => failed.push(format!(
+                "{fam:?}: no explicit withdrawal; End-of-RIB removed it, UPDATE {eor:?}"
+            )),
+            (Some(at), Some(eor)) if at > eor => failed.push(format!(
+                "{fam:?}: withdrawn after End-of-RIB ({at} > {eor})"
+            )),
+            _ => {}
+        }
+    }
+    failed
+}
+
+#[test]
+fn a_prefix_the_walk_has_pending_is_withdrawn_before_end_of_rib() {
+    passes(withdrawn_while_the_walk_has_it_pending);
+}
+
+/// How many UPDATEs of the backlog may go before the block's withdrawal. The
+/// withdrawal waits for the halves, which go in its turns (ADR-101), one UPDATE
+/// each: three turns, each after one UPDATE of later changes (they alternate),
+/// and one more that the session's queue may hold already. Of 200.
+const BACKLOG_AT_MOST: usize = 4;
+
+/// The peer holds the block stale. During the initial walk, before the block's
+/// turn and behind a backlog of unrelated later changes, the controller
+/// originates its halves, then withdraws it. ADR-101: the halves go first, and
+/// no watched address is uncovered after any UPDATE; and the block's own
+/// withdrawal goes before End-of-RIB, not behind the backlog.
+fn a_stale_block_is_replaced() -> Vec<String> {
+    let mut failed = vec![];
+    for fam in [Fam::V4, Fam::V6] {
+        let names = fam.names();
+        let mut world = World::graceful(2);
+        short_holds(&mut world);
+        world.originate_batch(fam, &table_before(fam, 40));
+        world.originate(names.whole, 5);
+        world.drain();
+
+        world.restart(2, true);
+        world.watched = names.addresses.to_vec();
+        let backlog: Vec<_> = (0..200)
+            .map(|i| (beside(fam, false, i), 2000 + i))
+            .collect();
+        world.originate_batch(fam, &backlog);
+        let halves = names.halves.map(|p| (p.to_owned(), 5));
+        world.originate_batch(fam, &halves);
+        world.withdraw(names.whole);
+        let read = world.drain_read();
+        assert!(world.peer.1.is_empty(), "{fam:?}: End-of-RIB came");
+        for address in names.addresses {
+            assert!(world.peer.covers(address), "{fam:?}: final state");
+        }
+        if let Some(first) = world.gaps.first() {
+            failed.push(format!(
+                "{fam:?}: {} uncovered in all, from {first}",
+                world.gaps.len()
+            ));
+        }
+        match (read.withdrawal_of(names.whole), read.end_of_rib(fam)) {
+            (None, eor) => failed.push(format!(
+                "{fam:?}: no explicit withdrawal; End-of-RIB removed it, UPDATE {eor:?} of {}",
+                read.updates.len()
+            )),
+            (Some(at), Some(eor)) if at > eor => failed.push(format!(
+                "{fam:?}: withdrawn after End-of-RIB ({at} > {eor})"
+            )),
+            (Some(at), _) if read.announcing_of_before(at, &backlog) > BACKLOG_AT_MOST => {
+                failed.push(format!(
+                    "{fam:?}: withdrawn behind the backlog: {} of its UPDATEs first",
+                    read.announcing_of_before(at, &backlog)
+                ));
+            }
+            _ => {}
+        }
+    }
+    failed
+}
+
+#[test]
+fn a_stale_block_replaced_during_the_walk_goes_after_its_halves_and_before_end_of_rib() {
+    passes(a_stale_block_is_replaced);
+}
+
+/// The controller removed the block while the session was down, so this
+/// process does not know it when the session is back; the peer holds it
+/// stale. A controller that withdraws it again during the new session's
+/// initial update has it withdrawn before End-of-RIB (#703's comment). One
+/// that only replays leaves it to End-of-RIB (`only_replays`).
+fn removed_while_the_session_was_down(only_replays: bool) -> Vec<String> {
+    let mut failed = vec![];
+    for fam in [Fam::V4, Fam::V6] {
+        let target = beside(fam, false, 7);
+        let mut world = World::graceful(2);
+        short_holds(&mut world);
+        world.originate_batch(fam, &table_before(fam, 300));
+        world.originate(&target, 5);
+        world.drain();
+
+        world.lose(true);
+        world.withdraw(&target);
+        world.reconnect(2);
+        world.read_n(4);
+        assert_eq!(world.holds_both(&target), (false, true), "{fam:?}: premise");
+        if !only_replays {
+            world.withdraw(&target);
+        }
+        let read = world.drain_read();
+        assert_eq!(
+            world.holds_both(&target),
+            (false, false),
+            "{fam:?}: final state"
+        );
+        match (
+            read.withdrawal_of(&target),
+            read.end_of_rib(fam),
+            only_replays,
+        ) {
+            (Some(at), _, true) => failed.push(format!(
+                "{fam:?}: withdrawn at UPDATE {at} although nothing asked"
+            )),
+            (None, eor, false) => failed.push(format!(
+                "{fam:?}: no explicit withdrawal; End-of-RIB removed it, UPDATE {eor:?} of {}",
+                read.updates.len()
+            )),
+            (Some(at), Some(eor), false) if at > eor => failed.push(format!(
+                "{fam:?}: withdrawn after End-of-RIB ({at} > {eor})"
+            )),
+            (Some(at), _, false) if read.announcing_before(at) > BEHIND_AT_MOST => {
+                failed.push(format!(
+                    "{fam:?}: withdrawn behind the walk: {} announcing UPDATEs first",
+                    read.announcing_before(at)
+                ));
+            }
+            _ => {}
+        }
+    }
+    failed
+}
+
+fn an_unknown_prefix_is_withdrawn() -> Vec<String> {
+    removed_while_the_session_was_down(false)
+}
+
+#[test]
+fn a_prefix_removed_while_the_session_was_down_is_withdrawn_when_asked() {
+    passes(an_unknown_prefix_is_withdrawn);
+}
+
+/// What a lab judge should expect of a controller that only replays: the
+/// router keeps the stale route until End-of-RIB.
+#[test]
+fn a_prefix_removed_while_the_session_was_down_waits_for_end_of_rib_unless_asked() {
+    assert_eq!(
+        removed_while_the_session_was_down(true),
+        Vec::<String>::new()
+    );
+}
+
+/// The controller withdraws a prefix the peer holds stale and originates it
+/// again before the withdrawal is sent (the session's queue is full): the
+/// withdrawal is not sent, the route is, and the peer holds it from this
+/// session, so End-of-RIB does not remove it.
+fn originated_again_while_the_withdrawal_waits() -> Vec<String> {
+    let mut failed = vec![];
+    for fam in [Fam::V4, Fam::V6] {
+        let target = beside(fam, false, 7);
+        let mut world = World::graceful(2);
+        short_holds(&mut world);
+        world.originate_batch(fam, &table_before(fam, 40));
+        world.originate(&target, 5);
+        world.drain();
+
+        world.restart(2, true);
+        world.state.pump_all();
+        // The premise: the session's queue is full, so nothing more goes.
+        assert_eq!(world.rx.len(), 2, "{fam:?}: premise");
+        world.withdraw(&target);
+        world.originate(&target, 6);
+        let read = world.drain_read();
+        if let Some(at) = read.withdrawal_of(&target) {
+            failed.push(format!("{fam:?}: withdrawn at UPDATE {at}"));
+        }
+        if world.holds_both(&target) != (true, false) {
+            failed.push(format!(
+                "{fam:?}: final state {:?}",
+                world.holds_both(&target)
+            ));
+        }
+    }
+    failed
+}
+
+#[test]
+fn a_prefix_originated_again_before_its_withdrawal_goes_is_announced() {
+    passes(originated_again_while_the_withdrawal_waits);
+}
+
+/// The table has another route for the prefix, received from a second peer,
+/// when the controller withdraws its own: the peer is sent that route, never a
+/// withdrawal, and keeps the prefix past End-of-RIB.
+fn another_route_supplies_it() -> Vec<String> {
+    let mut failed = vec![];
+    for fam in [Fam::V4, Fam::V6] {
+        let target = beside(fam, false, 7);
+        let source = (Ipv4Addr::new(192, 0, 2, 20), 64510_u32);
+        let peer = IpAddr::V4(PEER);
+        let mut world = World::new(2);
+        let (state, _) = make_state(LOCAL_AS, &[(peer, LOCAL_AS), (source.0.into(), source.1)]);
+        world.state = state;
+        world.state.config_capabilities.push(graceful_restart());
+        world.capabilities.push(graceful_restart());
+        let (tx, source_rx) = mpsc::channel(64);
+        let ip = IpAddr::V4(source.0);
+        world.state.adopt_update_queue(ip, Some(UpdateSender(tx)));
+        let capabilities = world.capabilities.clone();
+        world.state.on_established(
+            ip,
+            source.0,
+            PeerType::External,
+            source.1,
+            90,
+            &capabilities,
+            None,
+        );
+        world.reconnect(2);
+        short_holds(&mut world);
+        world.originate_batch(fam, &table_before(fam, 40));
+        world.originate(&target, 5);
+        world.drain();
+
+        world.restart(2, true);
+        world.read_n(2);
+        assert!(
+            world
+                .state
+                .on_route_update(ip, received(&target, source.1))
+                .is_none()
+        );
+        world.state.flush_pending();
+        world.withdraw(&target);
+        let read = world.drain_read();
+        if let Some(at) = read.withdrawal_of(&target) {
+            failed.push(format!("{fam:?}: withdrawn at UPDATE {at}"));
+        }
+        if world.holds_both(&target) != (true, false) {
+            failed.push(format!(
+                "{fam:?}: final state {:?}",
+                world.holds_both(&target)
+            ));
+        }
+        drop(source_rx);
+    }
+    failed
+}
+
+#[test]
+fn a_prefix_another_route_supplies_is_announced_not_withdrawn() {
+    passes(another_route_supplies_it);
+}
+
+/// Unknown prefixes the controller withdraws during the window, more than the
+/// window may owe while the peer reads nothing: at most the bound are owed at
+/// once, the rest are counted and left to End-of-RIB, and every one is gone
+/// from the peer at the end.
+fn more_than_the_window_owes() -> Vec<String> {
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+    const MOST: usize = 4;
+    const ASKED: u32 = 10;
+    let mut failed = vec![];
+    for fam in [Fam::V4, Fam::V6] {
+        let gone = |i: u32| beside(fam, false, 100 + i);
+        let mut world = World::graceful(2);
+        world.state.stale_withdrawals_most = MOST;
+        world.originate_batch(fam, &table_before(fam, 20));
+        let removed: Vec<_> = (0..ASKED).map(|i| (gone(i), 5)).collect();
+        world.originate_batch(fam, &removed);
+        world.drain();
+        world.lose(true);
+        for (p, _) in &removed {
+            world.withdraw(p);
+        }
+        world.reconnect(2);
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let (logs, log_guard) = crate::log_capture::capture(tracing_subscriber::EnvFilter::new(
+            "ironbgpd::daemon::stale_window=warn",
+        ));
+        let most = {
+            let _guard = metrics::set_default_local_recorder(&recorder);
+            // Twice: a prefix asked for again is counted once.
+            for _ in 0..2 {
+                for (p, _) in &removed {
+                    world.withdraw(p);
+                }
+            }
+            let queue_adj = |w: &World| match fam {
+                Fam::V4 => w.state.adj_ribs_out[&IpAddr::V4(PEER)].stale_owed(),
+                Fam::V6 => w.state.adj_ribs_out_v6[&IpAddr::V4(PEER)].stale_owed(),
+            };
+            queue_adj(&world)
+        };
+        if most > MOST {
+            failed.push(format!("{fam:?}: {most} owed, more than {MOST}"));
+        }
+        let deferred: u64 = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(key, ..)| key.key().name() == "ironbgpd_bgp_stale_withdrawals_deferred_total")
+            .map(|(.., value)| match value {
+                DebugValue::Counter(n) => n,
+                _ => 0,
+            })
+            .sum();
+        let read = world.drain_read();
+        drop(log_guard);
+        let explicit = removed
+            .iter()
+            .filter(|(p, _)| read.withdrawal_of(p).is_some())
+            .count();
+        let expected = ASKED as usize - MOST;
+        // One WARN at the first deferral, naming the limit; one at End-of-RIB
+        // with the count.
+        let lines = logs.lines();
+        let limit = lines
+            .iter()
+            .filter(|l| l.message.contains("reached their limit"))
+            .collect::<Vec<_>>();
+        let summary = lines
+            .iter()
+            .filter(|l| l.message.contains("End-of-RIB sent"))
+            .collect::<Vec<_>>();
+        let afi = if fam == Fam::V4 { "ipv4" } else { "ipv6" };
+        let peer = PEER.to_string();
+        let limit_ok = matches!(limit.as_slice(), [l]
+            if l.field("limit") == Some(&*MOST.to_string())
+                && l.field("afi") == Some(afi)
+                && l.field("peer") == Some(&*peer));
+        let summary_ok = matches!(summary.as_slice(), [l]
+            if l.field("deferred") == Some(&*expected.to_string()) && l.field("afi") == Some(afi));
+        if !limit_ok || !summary_ok {
+            failed.push(format!(
+                "{fam:?}: logs: {limit} limit WARNs, {summary} End-of-RIB summaries: {lines:#?}",
+                limit = limit.len(),
+                summary = summary.len()
+            ));
+        }
+        if deferred != expected as u64 || explicit != MOST {
+            failed.push(format!(
+                "{fam:?}: {explicit} withdrawn, {deferred} counted left to End-of-RIB; \
+                 expected {MOST} and {expected}"
+            ));
+        }
+        for (p, _) in &removed {
+            if world.holds_both(p) != (false, false) {
+                failed.push(format!("{fam:?}: {p} still held at the end"));
+            }
+        }
+    }
+    failed
+}
+
+#[test]
+fn the_withdrawals_a_window_owes_are_bounded() {
+    passes(more_than_the_window_owes);
+}
+
+/// Once End-of-RIB has gone, the peer holds nothing stale: a withdrawal of a
+/// prefix this session never announced sends nothing.
+fn withdrawn_after_end_of_rib() -> Vec<String> {
+    let mut failed = vec![];
+    for fam in [Fam::V4, Fam::V6] {
+        let target = beside(fam, false, 7);
+        let mut world = World::graceful(2);
+        world.originate_batch(fam, &table_before(fam, 20));
+        world.originate(&target, 5);
+        world.drain();
+        world.lose(true);
+        world.withdraw(&target);
+        world.reconnect(2);
+        world.drain();
+        // The premise: End-of-RIB went, and removed it.
+        assert_eq!(
+            world.holds_both(&target),
+            (false, false),
+            "{fam:?}: premise"
+        );
+        world.withdraw(&target);
+        let read = world.drain_read();
+        if !read.updates.is_empty() {
+            failed.push(format!(
+                "{fam:?}: {} UPDATEs after End-of-RIB for a prefix the peer does not hold",
+                read.updates.len()
+            ));
+        }
+    }
+    failed
+}
+
+#[test]
+fn after_end_of_rib_an_unknown_prefix_is_not_withdrawn() {
+    passes(withdrawn_after_end_of_rib);
+}
+
+/// A peer that sent no Graceful Restart capability keeps nothing of ours (RFC
+/// 4724 §4.2), so a withdrawal of a prefix this session never announced sends
+/// nothing, even during the initial update.
+#[test]
+fn without_graceful_restart_an_unknown_prefix_is_not_withdrawn() {
+    for fam in [Fam::V4, Fam::V6] {
+        let target = beside(fam, false, 7);
+        let mut world = World::new(2);
+        world.state.config_capabilities.push(graceful_restart());
+        short_holds(&mut world);
+        world.originate_batch(fam, &table_before(fam, 40));
+        world.drain();
+        world.restart(2, false);
+        world.read_n(2);
+        world.withdraw(&target);
+        let read = world.drain_read();
+        assert_eq!(read.withdrawal_of(&target), None, "{fam:?}");
+    }
+}
+
+/// The peer advertises Graceful Restart and holds the prefix stale, but our
+/// OPEN carries no Graceful Restart capability, or one with a Restart Time of
+/// 0. RFC 4724 §4.2 has a peer retain routes only from "a peer that has
+/// advertised the Graceful Restart Capability", and a Restart Time of 0 asks
+/// for none to be kept (`advertises_graceful_restart`), so no window opens.
+/// `ours`: our capability's Restart Time, if we send one.
+fn without_ours_nothing_is_owed() -> Vec<String> {
+    let mut failed = vec![];
+    for fam in [Fam::V4, Fam::V6] {
+        for ours in [None, Some(0)] {
+            let target = beside(fam, false, 7);
+            let mut world = World::new_with(2, |world| {
+                if let Some(time) = ours {
+                    let Capability::GracefulRestart {
+                        restart_flags,
+                        families,
+                        ..
+                    } = graceful_restart()
+                    else {
+                        unreachable!()
+                    };
+                    world
+                        .state
+                        .config_capabilities
+                        .push(Capability::GracefulRestart {
+                            restart_flags,
+                            restart_time: time,
+                            families,
+                        });
+                }
+                world.capabilities.push(graceful_restart());
+                world.state.first_open_may_preserve = true;
+                short_holds(world);
+                world.peer.1.insert(key(&target));
+                world.originate_batch(fam, &table_before(fam, 40));
+            });
+            world.read_n(2);
+            world.withdraw(&target);
+            let read = world.drain_read();
+            if let Some(at) = read.withdrawal_of(&target) {
+                failed.push(format!(
+                    "{fam:?}, our Restart Time {ours:?}: withdrawn at UPDATE {at} \
+                     though we do not ask the peer to keep routes"
+                ));
+            }
+        }
+    }
+    failed
+}
+
+#[test]
+fn without_our_graceful_restart_no_stale_withdrawal_is_owed() {
+    passes(without_ours_nothing_is_owed);
+}
+
+/// A new process's first session with the peer, which holds the prefix stale
+/// from the process before. Its OPEN set the Forwarding State bit only where
+/// configuration allows it (ADR-027, ADR-073); with it clear, the peer removed
+/// its stale routes at once (RFC 4724 §4.2), so nothing is owed for them.
+#[test]
+fn a_new_process_owes_stale_withdrawals_only_if_its_first_open_may_set_f() {
+    for fam in [Fam::V4, Fam::V6] {
+        for may_preserve in [true, false] {
+            let target = beside(fam, false, 7);
+            let mut world = World::new_with(2, |world| {
+                world.state.config_capabilities.push(graceful_restart());
+                world.capabilities.push(graceful_restart());
+                world.state.first_open_may_preserve = may_preserve;
+                short_holds(world);
+                // What the peer kept of the process before.
+                world.peer.1.insert(key(&target));
+                // The replay, before the session.
+                world.originate_batch(fam, &table_before(fam, 40));
+            });
+            world.read_n(2);
+            assert_eq!(world.holds_both(&target), (false, true), "{fam:?}: premise");
+            world.withdraw(&target);
+            let read = world.drain_read();
+            let sent = read.withdrawal_of(&target);
+            match (may_preserve, sent, read.end_of_rib(fam)) {
+                (true, Some(at), Some(eor)) => assert!(at < eor, "{fam:?}: {at} > {eor}"),
+                (false, None, _) => {}
+                other => panic!("{fam:?}, may preserve {may_preserve}: {other:?}"),
+            }
+        }
+    }
+}
+
+/// The session is lost while withdrawals of stale routes are owed and unsent:
+/// they go with it, and the next session owes none of them, starting with a
+/// window of its own (RFC 4271 §3.1: the routes of a session are its own).
+#[test]
+fn a_lost_session_drops_the_withdrawals_it_owed() {
+    for fam in [Fam::V4, Fam::V6] {
+        let gone = |i: u32| beside(fam, false, 100 + i);
+        let mut world = World::graceful(1);
+        world.originate_batch(fam, &table_before(fam, 20));
+        let removed: Vec<_> = (0..3).map(|i| (gone(i), 5)).collect();
+        world.originate_batch(fam, &removed);
+        world.drain();
+        world.lose(true);
+        world.reconnect(1);
+        world.state.pump_all();
+        for (p, _) in &removed {
+            world.withdraw(p);
+        }
+        let owed = |w: &World| match fam {
+            Fam::V4 => w.state.adj_ribs_out[&IpAddr::V4(PEER)].stale_owed(),
+            Fam::V6 => w.state.adj_ribs_out_v6[&IpAddr::V4(PEER)].stale_owed(),
+        };
+        assert_eq!(owed(&world), 3, "{fam:?}: premise");
+        // The session's queue closes under the pump: the session is gone.
+        let (tx, rx) = mpsc::channel(1);
+        drop(rx);
+        world
+            .state
+            .adopt_update_queue(IpAddr::V4(PEER), Some(UpdateSender(tx)));
+        world.state.pump_all();
+        world.lose(true);
+        world.reconnect(1);
+        assert_eq!(owed(&world), 0, "{fam:?}: the new session owes nothing");
+        let read = world.drain_read();
+        for (p, _) in &removed {
+            assert_eq!(read.withdrawal_of(p), None, "{fam:?}: {p}");
+            assert_eq!(
+                world.holds_both(p),
+                (false, false),
+                "{fam:?}: {p}: End-of-RIB"
+            );
+        }
+    }
+}
+
 // ── Negative controls ────────────────────────────────────────────────────────
 
 /// Each part of the mechanism left out, and a scenario that then fails, with
@@ -1791,6 +2631,46 @@ fn the_waiting_withdrawals_of_both_families_take_turns() {
 type Scenario = fn() -> Vec<String>;
 
 const CONTROLS: &[(Mutant, Scenario, &str)] = &[
+    (
+        Mutant::StaleWindowIgnoresOurCapability,
+        without_ours_nothing_is_owed,
+        "though we do not ask",
+    ),
+    (
+        Mutant::StaleWithdrawalSuppressed,
+        withdrawn_before_the_walk_reaches_it,
+        "no explicit withdrawal",
+    ),
+    (
+        Mutant::StaleWithdrawalSuppressed,
+        withdrawn_while_the_walk_has_it_pending,
+        "no explicit withdrawal",
+    ),
+    (
+        Mutant::StaleWithdrawalSuppressed,
+        a_stale_block_is_replaced,
+        "no explicit withdrawal",
+    ),
+    (
+        Mutant::StaleWithdrawalSuppressed,
+        an_unknown_prefix_is_withdrawn,
+        "no explicit withdrawal",
+    ),
+    (
+        Mutant::RemovalsDoNotWait,
+        a_stale_block_is_replaced,
+        "uncovered",
+    ),
+    (
+        Mutant::StaleWithdrawalsUnbounded,
+        more_than_the_window_owes,
+        "more than",
+    ),
+    (
+        Mutant::StaleWindowNeverCloses,
+        withdrawn_after_end_of_rib,
+        "after End-of-RIB",
+    ),
     (
         Mutant::RemovalsDoNotWait,
         behind_a_full_session_queue,

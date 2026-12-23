@@ -60,6 +60,38 @@ pub enum Owed<A: IpAddress> {
     Nothing,
 }
 
+/// What [`AdjRibOut::owe_stale_withdrawal`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StaleWithdrawal {
+    /// A withdrawal is now owed: the peer may hold the prefix stale.
+    Owed,
+    /// Nothing changed: the table stores a route for the prefix, or already
+    /// owes its withdrawal.
+    Unneeded,
+    /// Nothing changed: no window is open ([`AdjRibOut::open_stale_window`]).
+    Closed,
+    /// Nothing changed: the window owes as many withdrawals as it may. The peer
+    /// keeps the stale route until End-of-RIB removes it, if End-of-RIB comes
+    /// (see [routes the peer may hold stale](AdjRibOut#routes-the-peer-may-hold-stale)).
+    Full(StaleDeferred),
+}
+
+/// A withdrawal [`AdjRibOut::owe_stale_withdrawal`] left to End-of-RIB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StaleDeferred {
+    /// The first this window: the time to say so.
+    pub first: bool,
+    /// Counted in [`AdjRibOut::stale_deferred`]: the first time this window
+    /// for this prefix, or any time once [`DEFERRED_SEEN_MOST`] prefixes have
+    /// been.
+    pub counted: bool,
+}
+
+/// The most prefixes a window remembers as deferred, so that each is counted
+/// once ([`StaleDeferred::counted`]). Past it, every request is counted: the count
+/// may then exceed the prefixes, never fall short of them.
+pub const DEFERRED_SEEN_MOST: usize = 4096;
+
 /// Per-peer outbound routing table — best routes after export policy.
 ///
 /// `AdjRibOut` records what will be (or has been) advertised to a specific
@@ -139,6 +171,27 @@ pub enum Owed<A: IpAddress> {
 /// prefix, freed when the change is sent, or undone. A set kept aside stays
 /// allocated until then.
 ///
+/// # Routes the peer may hold stale
+///
+/// After a session is lost, a peer that keeps our routes for Graceful Restart
+/// holds them stale until End-of-RIB (RFC 4724 §4.2: "The Receiving Speaker
+/// MUST replace the stale routes by the routing updates received from the
+/// peer. Once the End-of-RIB marker for an address family is received from
+/// the peer, it MUST immediately remove any routes from the peer that are
+/// still marked as stale"). This table is made empty for the new session and
+/// knows nothing of them. While a window is open
+/// ([`open_stale_window`](Self::open_stale_window)), the caller may say that
+/// the peer may hold a prefix stale ([`owe_stale_withdrawal`](Self::owe_stale_withdrawal)):
+/// a withdrawal is then owed for it, as for a route the peer was sent, until
+/// one is sent or the prefix is announced, and the peer is taken to hold a
+/// route for it ([`peer_holds`](Self::peer_holds)). Such a route never
+/// settles a change back ([`InsertOutcome::Held`]): this table does not know
+/// its attributes, and a stale route must be replaced by an UPDATE to stop
+/// being stale. At most the window's bound are owed at once, one entry each,
+/// freed as each is sent; closing the window (End-of-RIB) owes no more, and
+/// those still owed go as they are, harmless at a peer that holds nothing
+/// (RFC 4271 §9).
+///
 /// # Examples
 ///
 /// ```
@@ -175,6 +228,18 @@ pub struct AdjRibOut<A: IpAddress> {
     /// sent while the peer held one (see [what the peer
     /// holds](AdjRibOut#what-the-peer-holds)).
     held: GrowingMap<Nlri<A>, Aside>,
+    /// Prefixes the peer may hold stale from an earlier session, each owed a
+    /// withdrawal (see [routes the peer may hold
+    /// stale](AdjRibOut#routes-the-peer-may-hold-stale)). None is stored or
+    /// in `held`.
+    stale: GrowingMap<Nlri<A>, ()>,
+    /// The most `stale` may hold while the window is open; `None` once it is
+    /// closed, or before it is opened.
+    stale_most: Option<usize>,
+    /// The prefixes this window left to End-of-RIB, up to
+    /// [`DEFERRED_SEEN_MOST`], and how many it counted ([`StaleDeferred`]).
+    deferred: GrowingMap<Nlri<A>, ()>,
+    deferred_count: u64,
 }
 
 /// The route a peer holds for a prefix, kept while a change to it is owed
@@ -202,6 +267,10 @@ impl<A: IpAddress> AdjRibOut<A> {
             sets: AttrSets::default(),
             last_as_path: None,
             held: GrowingMap::new(),
+            stale: GrowingMap::new(),
+            stale_most: None,
+            deferred: GrowingMap::new(),
+            deferred_count: 0,
         }
     }
 
@@ -224,6 +293,10 @@ impl<A: IpAddress> AdjRibOut<A> {
             sets: AttrSets::default(),
             last_as_path: None,
             held: GrowingMap::new(),
+            stale: GrowingMap::new(),
+            stale_most: None,
+            deferred: GrowingMap::new(),
+            deferred_count: 0,
         }
     }
 
@@ -378,6 +451,9 @@ impl<A: IpAddress> AdjRibOut<A> {
         if !self.held.is_empty() {
             self.held.remove(&key.nlri());
         }
+        if !self.stale.is_empty() {
+            self.stale.remove(&key.nlri());
+        }
     }
 
     /// Owes the peer the stored route for `nlri` again, although it holds it:
@@ -413,10 +489,15 @@ impl<A: IpAddress> AdjRibOut<A> {
     #[must_use]
     pub fn owed(&self, nlri: &Nlri<A>) -> Owed<A> {
         let key = CanonicalNlri::new(*nlri);
+        if active(Mutant::StaleShadowsRoute) && self.stale.contains_key(&key.nlri()) {
+            return Owed::Withdraw;
+        }
         match self.routes.get(key) {
             Some(stored) if stored.sent => Owed::Nothing,
             Some(stored) => Owed::Announce(stored.route()),
-            None if self.held.contains_key(&key.nlri()) => Owed::Withdraw,
+            None if self.held.contains_key(&key.nlri()) || self.stale.contains_key(&key.nlri()) => {
+                Owed::Withdraw
+            }
             None => Owed::Nothing,
         }
     }
@@ -425,21 +506,108 @@ impl<A: IpAddress> AdjRibOut<A> {
     #[must_use]
     pub fn owes(&self, nlri: &Nlri<A>) -> Owes {
         let key = CanonicalNlri::new(*nlri);
+        if active(Mutant::StaleShadowsRoute) && self.stale.contains_key(&key.nlri()) {
+            return Owes::Withdrawal;
+        }
         match self.routes.get(key) {
             Some(stored) if stored.sent => Owes::Nothing,
             Some(_) => Owes::Announcement,
-            None if self.held.contains_key(&key.nlri()) => Owes::Withdrawal,
+            None if self.held.contains_key(&key.nlri()) || self.stale.contains_key(&key.nlri()) => {
+                Owes::Withdrawal
+            }
             None => Owes::Nothing,
         }
     }
 
     /// Whether the peer holds a route for `nlri`, the stored one or an older
-    /// one (see [what the peer holds](AdjRibOut#what-the-peer-holds)).
+    /// one (see [what the peer holds](AdjRibOut#what-the-peer-holds)). A
+    /// route it may hold stale counts only while the window is open: once
+    /// End-of-RIB has gone, the peer has removed it (RFC 4724 §4.2), though
+    /// its withdrawal may still be owed, and goes, to no effect.
     #[must_use]
     pub fn peer_holds(&self, nlri: &Nlri<A>) -> bool {
         let key = CanonicalNlri::new(*nlri);
+        let stale_held = (self.stale_most.is_some() || active(Mutant::StaleHeldPastWindow))
+            && self.stale.contains_key(&key.nlri());
         self.routes.get(key).is_some_and(|stored| stored.sent)
             || self.held.contains_key(&key.nlri())
+            || stale_held
+    }
+
+    /// Opens the window in which the peer may hold routes stale from an
+    /// earlier session (see [routes the peer may hold
+    /// stale](AdjRibOut#routes-the-peer-may-hold-stale)): until it closes, at
+    /// most `most` withdrawals of such routes are owed at once.
+    pub fn open_stale_window(&mut self, most: usize) {
+        self.stale_most = Some(most);
+    }
+
+    /// Closes the window: the peer has been sent End-of-RIB, and holds no
+    /// route stale any more. The withdrawals still owed stay owed until sent.
+    /// Returns how many withdrawals the window left to End-of-RIB
+    /// ([`stale_deferred`](Self::stale_deferred)).
+    pub fn close_stale_window(&mut self) -> u64 {
+        self.stale_most = None;
+        self.deferred = GrowingMap::new();
+        std::mem::take(&mut self.deferred_count)
+    }
+
+    /// How many withdrawals the open window has left to End-of-RIB, each
+    /// prefix once ([`StaleDeferred::counted`]).
+    #[must_use]
+    pub fn stale_deferred(&self) -> u64 {
+        self.deferred_count
+    }
+
+    /// Whether the window is open ([`open_stale_window`](Self::open_stale_window)).
+    #[must_use]
+    pub fn stale_window(&self) -> bool {
+        self.stale_most.is_some()
+    }
+
+    /// The open window's bound: the most withdrawals it owes at once.
+    #[must_use]
+    pub fn stale_window_bound(&self) -> Option<usize> {
+        self.stale_most
+    }
+
+    /// The peer may hold `nlri` stale, and the table has no route for it: owes
+    /// its withdrawal, if the window is open and has room (see [routes the
+    /// peer may hold stale](AdjRibOut#routes-the-peer-may-hold-stale)).
+    pub fn owe_stale_withdrawal(&mut self, nlri: &Nlri<A>) -> StaleWithdrawal {
+        let key = CanonicalNlri::new(*nlri);
+        let Some(most) = self.stale_most else {
+            return StaleWithdrawal::Closed;
+        };
+        if self.routes.get(key).is_some()
+            || self.held.contains_key(&key.nlri())
+            || self.stale.contains_key(&key.nlri())
+        {
+            return StaleWithdrawal::Unneeded;
+        }
+        if self.stale.len() >= most {
+            let first = self.deferred_count == 0;
+            let counted = if self.deferred.contains_key(&key.nlri()) {
+                false
+            } else {
+                if self.deferred.len() < DEFERRED_SEEN_MOST {
+                    self.deferred.insert(key.nlri(), ());
+                }
+                true
+            };
+            if counted {
+                self.deferred_count += 1;
+            }
+            return StaleWithdrawal::Full(StaleDeferred { first, counted });
+        }
+        self.stale.insert(key.nlri(), ());
+        StaleWithdrawal::Owed
+    }
+
+    /// How many withdrawals of routes the peer may hold stale are owed.
+    #[must_use]
+    pub fn stale_owed(&self) -> usize {
+        self.stale.len()
     }
 
     /// The number of prefixes whose route the peer holds is kept aside
@@ -1929,6 +2097,126 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The rules of [routes the peer may hold
+    /// stale](AdjRibOut#routes-the-peer-may-hold-stale), from RFC 4724 §4.2 (a
+    /// stale route stays until replaced by an UPDATE or removed by End-of-RIB)
+    /// and RFC 4271 §9 (a withdrawal removes the route; a peer that holds none
+    /// is unaffected). Step by step, what is owed.
+    fn stale_window_rules() -> Result<(), String> {
+        let mut rib: AdjRibOut<Ipv4Addr> = AdjRibOut::new(ebgp_peer(), PeerType::External);
+        let check = |what: &str, got: Owes, want: Owes| {
+            if got == want {
+                Ok(())
+            } else {
+                Err(format!("{what}: owes {got:?}, expected {want:?}"))
+            }
+        };
+        let p = nlri("192.0.2.0/24");
+        let below = [
+            nlri("198.51.100.0/24"),
+            nlri("203.0.113.0/24"),
+            nlri("203.0.113.0/25"),
+        ];
+        let past = nlri("203.0.113.128/25");
+        if rib.owe_stale_withdrawal(&p) != StaleWithdrawal::Closed {
+            return Err("owed before the window opened".into());
+        }
+        check("before the window", rib.owes(&p), Owes::Nothing)?;
+        rib.open_stale_window(3);
+        if rib.owe_stale_withdrawal(&p) != StaleWithdrawal::Owed {
+            return Err("not owed in the window".into());
+        }
+        check("in the window", rib.owes(&p), Owes::Withdrawal)?;
+        if !rib.peer_holds(&p) {
+            return Err("the peer is not taken to hold it".into());
+        }
+        if rib.owe_stale_withdrawal(&p) != StaleWithdrawal::Unneeded {
+            return Err("owed twice".into());
+        }
+        // Announced again: the route is owed, never settled against the stale
+        // one, whose attributes the table does not know.
+        if !matches!(
+            rib.insert(ebgp_route("192.0.2.0/24")),
+            InsertOutcome::Accepted(None)
+        ) {
+            return Err("the route announced again is not accepted as new".into());
+        }
+        check("announced again", rib.owes(&p), Owes::Announcement)?;
+        if !matches!(rib.owed(&p), Owed::Announce(_)) {
+            return Err("owed() disagrees with owes()".into());
+        }
+        if rib.owe_stale_withdrawal(&p) != StaleWithdrawal::Unneeded {
+            return Err("a stored route's withdrawal owed".into());
+        }
+        rib.sent(&p);
+        check("sent", rib.owes(&p), Owes::Nothing)?;
+        if rib.stale_owed() != 0 {
+            return Err(format!("{} still owed once sent", rib.stale_owed()));
+        }
+        // Withdrawn after it was sent: an ordinary withdrawal.
+        rib.withdraw(&p);
+        check("withdrawn once sent", rib.owes(&p), Owes::Withdrawal)?;
+        if rib.owe_stale_withdrawal(&p) != StaleWithdrawal::Unneeded || rib.stale_owed() != 0 {
+            return Err("a withdrawal owed for a route sent is owed again as stale".into());
+        }
+        // The bound.
+        for n in below {
+            if rib.owe_stale_withdrawal(&n) != StaleWithdrawal::Owed {
+                return Err(format!("{n} not owed below the bound"));
+            }
+        }
+        let full = |first, counted| StaleWithdrawal::Full(StaleDeferred { first, counted });
+        if rib.owe_stale_withdrawal(&past) != full(true, true) {
+            return Err("owed past the bound, or not the first deferred".into());
+        }
+        // The same prefix again: deferred, not counted again.
+        if rib.owe_stale_withdrawal(&past) != full(false, false) {
+            return Err("a prefix deferred twice is counted twice".into());
+        }
+        if rib.stale_deferred() != 1 {
+            return Err(format!("{} deferred, expected 1", rib.stale_deferred()));
+        }
+        check("past the bound", rib.owes(&past), Owes::Nothing)?;
+        // End-of-RIB: no more, and those owed stay owed until sent.
+        if rib.close_stale_window() != 1 {
+            return Err("closing does not report the one deferred".into());
+        }
+        rib.sent(&below[0]);
+        if rib.owe_stale_withdrawal(&past) != StaleWithdrawal::Closed {
+            return Err("owed after the window closed".into());
+        }
+        check("closed, owed before", rib.owes(&below[1]), Owes::Withdrawal)?;
+        // ADR-101 reads `peer_holds`: End-of-RIB swept the stale route.
+        if rib.peer_holds(&below[1]) {
+            return Err("the peer is taken to hold a route End-of-RIB swept".into());
+        }
+        check("closed, sent", rib.owes(&below[0]), Owes::Nothing)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_stale_route_is_owed_its_withdrawal_until_announced_or_sent() {
+        stale_window_rules().unwrap();
+    }
+
+    /// Negative control: a table that takes the peer to hold a stale route
+    /// after End-of-RIB fails the check.
+    #[test]
+    fn a_stale_route_held_past_the_window_is_caught() {
+        let _m = activate(Mutant::StaleHeldPastWindow);
+        let err = stale_window_rules().unwrap_err();
+        assert!(err.contains("End-of-RIB swept"), "{err}");
+    }
+
+    /// Negative control: a table that looks at the stale routes first owes the
+    /// withdrawal of a route announced again, and the check sees it.
+    #[test]
+    fn a_stale_route_shadowing_the_one_announced_is_caught() {
+        let _m = activate(Mutant::StaleShadowsRoute);
+        let err = stale_window_rules().unwrap_err();
+        assert!(err.contains("announced again"), "{err}");
     }
 
     /// The flag that says whether the peer has been sent a route costs no

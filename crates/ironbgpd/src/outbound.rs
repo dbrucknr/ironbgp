@@ -1717,6 +1717,9 @@ pub(crate) trait OutboundDecision {
     /// The "send nothing" decision for a prefix.
     fn no_change(nlri: Nlri<Self::Addr>) -> Self;
 
+    /// The withdrawal of a prefix.
+    fn withdraw(nlri: Nlri<Self::Addr>) -> Self;
+
     /// The destination this decision was made for, whatever it changes.
     fn prefix(&self) -> Nlri<Self::Addr>;
 
@@ -1757,6 +1760,10 @@ impl OutboundDecision for PrefixDecision {
         Self::NoChange(nlri)
     }
 
+    fn withdraw(nlri: Nlri<Ipv4Addr>) -> Self {
+        Self::Withdraw(nlri)
+    }
+
     fn prefix(&self) -> Nlri<Ipv4Addr> {
         match self {
             Self::Announce(route) => route.nlri,
@@ -1786,6 +1793,10 @@ impl OutboundDecision for PrefixDecisionV6 {
 
     fn no_change(nlri: Nlri<Ipv6Addr>) -> Self {
         Self::NoChange(nlri)
+    }
+
+    fn withdraw(nlri: Nlri<Ipv6Addr>) -> Self {
+        Self::Withdraw(nlri)
     }
 
     fn prefix(&self) -> Nlri<Ipv6Addr> {
