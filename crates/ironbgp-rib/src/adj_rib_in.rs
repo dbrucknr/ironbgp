@@ -167,8 +167,8 @@ impl<A: IpAddress> AdjRibIn<A> {
         self.routes.is_empty()
     }
 
-    /// Marks all held routes [`Staleness::GrStale`](crate::Staleness::GrStale) (RFC 4724 §4.2) in place and
-    /// returns how many were marked.
+    /// Marks all held routes [`Staleness::GrStale`](crate::Staleness::GrStale)
+    /// (RFC 4724 §4.2) in place and returns how many were marked.
     ///
     /// Called when a Graceful-Restart-capable peer's session ends while GR
     /// is in effect: the Receiving Speaker "MUST retain the routes received

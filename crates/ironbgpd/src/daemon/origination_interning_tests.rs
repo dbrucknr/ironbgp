@@ -688,12 +688,12 @@ fn clock_crossing_a_second(before: u32) -> crate::grpc::batch_clock::Clock {
 }
 
 /// Regression (#571's flake): a batch whose parsing crosses a second boundary
-/// still holds one attribute set in each Adj-RIB-Out. An `OriginateRoutes`
-/// batch is received at one time, so its routes carry one `received_at`;
-/// stamped as each was parsed, a batch crossing a second carried two, and
-/// its routes, alike in every attribute, kept two sets (the Adj-RIB-Out's
-/// sets include `received_at`, ADR-084). The clock here crosses the boundary
-/// halfway through the batch, so the check does not depend on when it runs.
+/// carries one time and holds one attribute set in each Adj-RIB-Out. An
+/// `OriginateRoutes` batch is received at one time, so its routes carry one
+/// `received_at`; stamped as each was parsed, a batch crossing a second carried
+/// two, and its routes kept two sets while the sets included the time (until
+/// ADR-113). The clock here crosses the boundary halfway through the batch, so
+/// the check does not depend on when it runs.
 #[tokio::test(flavor = "current_thread")]
 async fn a_batch_that_crosses_a_second_holds_one_attribute_set() {
     let _clock = crate::grpc::batch_clock::set(clock_crossing_a_second(SHARED_LOAD / 2));
@@ -705,7 +705,8 @@ async fn a_batch_that_crosses_a_second_holds_one_attribute_set() {
 }
 
 /// Negative control: stamped route by route, as before the fix, the same
-/// batch across the same boundary keeps two sets in each Adj-RIB-Out.
+/// batch across the same boundary carries two times. Its routes still share
+/// one set in each Adj-RIB-Out, which does not keep the time (ADR-113).
 #[tokio::test(flavor = "current_thread")]
 async fn the_crossing_check_fails_when_routes_are_stamped_one_by_one() {
     let _clock = crate::grpc::batch_clock::set(clock_crossing_a_second(SHARED_LOAD / 2));
@@ -713,5 +714,5 @@ async fn the_crossing_check_fails_when_routes_are_stamped_one_by_one() {
     let costs = shared_load_costs().await;
     assert_eq!(costs.adj_rib_out, vec![SHARED_LOAD as usize; PEERS.len()]);
     assert_eq!(costs.stamps, [1_000, 1_001]);
-    assert_eq!(costs.out_sets, vec![2; PEERS.len()]);
+    assert_eq!(costs.out_sets, vec![1; PEERS.len()]);
 }

@@ -2408,9 +2408,7 @@ impl OriginationServiceImpl {
             let mut order = Vec::with_capacity(routes_req.len());
             // Every route of the batch is stamped with the batch's time, not
             // the time it was parsed: a batch parsed across a second boundary
-            // would otherwise carry two times, and its routes, alike in every
-            // attribute, would not share an Adj-RIB-Out attribute set
-            // (ADR-084), which keeps `received_at`.
+            // would otherwise carry two times.
             let stamp = |_: usize| {
                 #[cfg(test)]
                 if per_route {

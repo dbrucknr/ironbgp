@@ -830,7 +830,8 @@ proptest! {
 // ── AdjRibOut ────────────────────────────────────────────────────────────────
 
 proptest! {
-    /// After inserting a route, `get()` returns that exact route.
+    /// After inserting a route, `get()` returns that exact route, but for the
+    /// time it was received, which the table does not keep (ADR-113).
     ///
     /// A lossy insert would cause a different UPDATE to be sent to the peer
     /// than the one export policy produced.
@@ -843,7 +844,8 @@ proptest! {
         let mut rib: AdjRibOut<Ipv4Addr> = AdjRibOut::new(peer, PeerType::External);
         let nlri = route.nlri;
         rib.insert(route.clone());
-        prop_assert_eq!(rib.get(&nlri), Some(route));
+        let want = Route { received_at: 0, ..route };
+        prop_assert_eq!(rib.get(&nlri), Some(want));
     }
 
     /// After `withdraw`, `get()` returns None for that prefix.
