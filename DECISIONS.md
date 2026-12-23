@@ -8259,8 +8259,10 @@ Neither is taken.
    filter. Keeping the listing resumable and ordered would need an index the size of
    the set, so the memory would only move.
 3. **The equality is checked.** With the `invariants` feature the daemon checks each
-   heartbeat that each set equals the local-origin candidates, by count and by
-   membership (`check_originated_routes`), and logs at ERROR and panics if not.
+   heartbeat that each set equals the local-origin candidates, by count (O(1)) and by
+   membership (`check_originated_routes`), and logs at ERROR and panics if not. The
+   membership walk covers a slice of 8,192 entries a heartbeat, and the whole set one
+   heartbeat in 64 when it holds at most 100,000 (`ironbgp_rib::invariants`).
 
 ### Consequences
 

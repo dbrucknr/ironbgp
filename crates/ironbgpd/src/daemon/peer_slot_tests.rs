@@ -194,9 +194,9 @@ fn the_originated_sets_follow_the_local_candidates() {
     };
     state.originate_route(route(1));
     state.originate_route(route(2));
-    state.check_originated_routes();
+    state.check_originated_routes(0);
     state.withdraw_originated_routes(&[Nlri::new(Ipv4Addr::new(203, 0, 113, 1), 32).unwrap()]);
-    state.check_originated_routes();
+    state.check_originated_routes(0);
 
     // A local candidate the set does not name: every set entry has its
     // candidate, but the counts differ.
@@ -204,7 +204,7 @@ fn the_originated_sets_follow_the_local_candidates() {
     extra.originate_route(route(2));
     let _ = extra.rib_insert_v4(PeerId::from(super::LOCAL_ORIGIN_PEER), route(7));
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        extra.check_originated_routes();
+        extra.check_originated_routes(1);
     }));
     assert!(
         caught.is_err(),
@@ -216,7 +216,12 @@ fn the_originated_sets_follow_the_local_candidates() {
         .originated_routes
         .insert(Nlri::new(Ipv4Addr::new(203, 0, 113, 9), 32).unwrap());
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        state.check_originated_routes();
+        state.check_originated_routes(0);
     }));
     assert!(caught.is_err(), "a set entry with no candidate is reported");
+    // And by a bounded slice, on a tick that is not a full check's.
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        state.check_originated_routes(1);
+    }));
+    assert!(caught.is_err(), "a slice reports it too");
 }
