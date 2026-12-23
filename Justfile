@@ -656,6 +656,8 @@ headtohead-images:
         -f tools/ironbgp-loadtest/headtohead/Dockerfile.rustybgp tools/ironbgp-loadtest/headtohead
     docker build -t h2h-holo:0.9.0 \
         -f tools/ironbgp-loadtest/headtohead/Dockerfile.holo tools/ironbgp-loadtest/headtohead
+    docker build -t h2h-exabgp:5.0.15 \
+        -f tools/ironbgp-loadtest/headtohead/Dockerfile.exabgp tools/ironbgp-loadtest/headtohead
 
 # Linux and Docker. Method and results: tools/ironbgp-loadtest/HEADTOHEAD.md.
 # Extra arguments pass through, e.g. `--peers 1 --runs 1`.
@@ -670,6 +672,14 @@ headtohead mrt_file='' *args: headtohead-images
     fi
     cargo build --release -p ironbgpd -p ironbgp-loadtest
     ./target/release/headtohead --mrt "{{mrt_file}}" {{args}}
+
+# Linux and Docker. Method and results: tools/ironbgp-loadtest/HEADTOHEAD.md.
+# Extra arguments pass through, e.g. `--routes 100000 --runs 1`.
+#
+# Time ironbgpd, BIRD, FRR, GoBGP, OpenBGPD, ExaBGP and RustyBGP sending N routes to a BIRD receiver
+headtohead-outbound *args: headtohead-images
+    cargo build --release -p ironbgpd -p ironbgp-loadtest
+    ./target/release/headtohead --mode outbound {{args}}
 
 # A seeded, synthetic multi-peer workload against a real ironbgpd, judged by
 # what the peers receive. Needs 127.0.0.2-9 (Linux has them; on macOS see

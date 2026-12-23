@@ -23,11 +23,14 @@ pub fn number_after(text: &str, key: &str) -> Option<u64> {
 pub fn table_size(kind: Kind, out: &str) -> Result<u64, String> {
     let n = match kind {
         Kind::Ironbgpd => unreachable!("ironbgpd is read over gRPC"),
-        // "N of M routes for K networks in table master4"
+        Kind::Exabgp => return Err("ExaBGP has no table to read".into()),
+        // "N of M routes for K networks in table master4": N, the best
+        // routes the command's filter selects. K would also count a route
+        // BIRD learns from the kernel.
         Kind::Bird => out
             .lines()
             .find(|l| l.contains("master4"))
-            .and_then(|l| number_after(l, "routes for")),
+            .and_then(|l| l.split_whitespace().next()?.parse().ok()),
         Kind::Frr => number_after(out, "\"ribCount\":"),
         Kind::Gobgp | Kind::Rustybgp => number_after(out, "Destination:"),
         // "RDE memory statistics", then per address family
@@ -63,8 +66,26 @@ pub fn table_size(kind: Kind, out: &str) -> Result<u64, String> {
 pub fn table_size_command(kind: Kind) -> Vec<String> {
     let v = |s: &[&str]| s.iter().map(ToString::to_string).collect();
     match kind {
-        Kind::Ironbgpd => Vec::new(),
-        Kind::Bird => v(&["birdc", "show", "route", "count"]),
+        Kind::Ironbgpd | Kind::Exabgp => Vec::new(),
+        // Best routes learned over BGP (inbound) or configured (an
+        // outbound sender), not the host's routes, such as its default
+        // route, which the inbound configuration learns from the kernel to
+        // resolve next hops. That route appears about a second after start,
+        // so counting it would change the count during a run.
+        Kind::Bird => v(&[
+            "birdc",
+            "show",
+            "route",
+            "primary",
+            "where",
+            "source",
+            "~",
+            "[",
+            "RTS_BGP,",
+            "RTS_STATIC",
+            "]",
+            "count",
+        ]),
         Kind::Frr => v(&["vtysh", "-c", "show bgp ipv4 unicast summary json"]),
         Kind::Gobgp | Kind::Rustybgp => v(&["gobgp", "global", "rib", "summary"]),
         Kind::Openbgpd => v(&["bgpctl", "show", "rib", "memory"]),
@@ -133,7 +154,7 @@ pub fn sentinel_script(kind: Kind, peers: usize) -> String {
                     "holo-cli --no-pager -c \"show state xpath {HOLO_BGP}/rib/afi-safis/afi-safi[name='iana-bgp-types:ipv4-unicast']/ipv4-unicast/loc-rib/routes/route[prefix='{p}'][origin='{}'][path-id='0'] format json\";",
                     loader_addr(i)
                 ),
-                Kind::Ironbgpd => unreachable!("ironbgpd is read over gRPC"),
+                Kind::Ironbgpd | Kind::Exabgp => unreachable!("no sentinel lookups for {kind:?}"),
             }
         })
         .collect();
@@ -166,14 +187,35 @@ mod tests {
         assert_eq!(number_after("Destination: none", "Destination:"), None);
     }
 
+    /// BIRD's count is the BGP routes alone: the host's default route,
+    /// learned from the kernel about a second after start, is in the
+    /// table's totals but not in the count. BIRD 3.4.1's answer, read during
+    /// a 20,000-route inbound run (20,000 routes and one sentinel), after the
+    /// default route had appeared.
+    #[test]
+    fn bird_count_leaves_out_the_kernel_default_route() {
+        let after = "BIRD 3.4.1 ready.\n20001 of 20002 routes for 20002 networks in table master4\n\
+                     0 of 0 routes for 0 networks in table master6\n\
+                     Total: 20001 of 20002 routes for 20002 networks in 2 tables\n";
+        let before =
+            "BIRD 3.4.1 ready.\n20001 of 20001 routes for 20001 networks in table master4\n";
+        assert_eq!(table_size(Kind::Bird, after), Ok(20_001));
+        assert_eq!(table_size(Kind::Bird, before), Ok(20_001));
+        let cmd = table_size_command(Kind::Bird).join(" ");
+        assert!(
+            cmd.contains("primary where source ~ [ RTS_BGP, RTS_STATIC ] count"),
+            "{cmd}"
+        );
+    }
+
     /// Each daemon's real output format (BIRD 3.4.1, FRR 10.7.1, `GoBGP`
     /// 4.12.0, `OpenBGPD` 9.3, Holo 0.9.0), and an error message, which must
     /// not read as a size.
     #[test]
     fn table_size_reads_each_daemons_format() {
-        let bird = "BIRD 3.4.1 ready.\n1097779 of 1097779 routes for 1097779 networks in table master4\n\
-                    0 of 0 routes for 0 networks in table master6\nTotal: 1097779 of 1097779 routes for 1097779 networks in 2 tables\n";
-        assert_eq!(table_size(Kind::Bird, bird), Ok(1_097_779));
+        let bird = "BIRD 3.4.1 ready.\n1097778 of 1097779 routes for 1097779 networks in table master4\n\
+                    0 of 0 routes for 0 networks in table master6\nTotal: 1097778 of 1097779 routes for 1097779 networks in 2 tables\n";
+        assert_eq!(table_size(Kind::Bird, bird), Ok(1_097_778));
         let frr = r#"{"ipv4Unicast":{"routerId":"10.255.255.2","as":65002,"ribCount":1097778,"ribMemory":1}}"#;
         assert_eq!(table_size(Kind::Frr, frr), Ok(1_097_778));
         let gobgp = "Table ipv4-unicast\nDestination: 1097778, Path: 1097778\n";

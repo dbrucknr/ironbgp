@@ -39,10 +39,12 @@ pub enum Kind {
     Openbgpd,
     Rustybgp,
     Holo,
+    /// Outbound only: `ExaBGP` keeps no RIB of what it receives.
+    Exabgp,
 }
 
 impl Kind {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Ironbgpd,
         Self::Bird,
         Self::Frr,
@@ -50,6 +52,30 @@ impl Kind {
         Self::Openbgpd,
         Self::Rustybgp,
         Self::Holo,
+        Self::Exabgp,
+    ];
+    /// The daemons the inbound mode runs: every one that keeps a RIB of
+    /// what it receives.
+    pub const INBOUND: [Self; 7] = [
+        Self::Ironbgpd,
+        Self::Bird,
+        Self::Frr,
+        Self::Gobgp,
+        Self::Openbgpd,
+        Self::Rustybgp,
+        Self::Holo,
+    ];
+    /// The daemons the outbound mode runs. Holo is left out: its by-key
+    /// state lookups walk the table (see `parse.rs`), and it was not in the
+    /// outbound scope.
+    pub const OUTBOUND: [Self; 7] = [
+        Self::Ironbgpd,
+        Self::Bird,
+        Self::Frr,
+        Self::Gobgp,
+        Self::Openbgpd,
+        Self::Exabgp,
+        Self::Rustybgp,
     ];
 
     pub fn parse(s: &str) -> Result<Self, String> {
@@ -73,6 +99,7 @@ impl Kind {
             Self::Openbgpd => "openbgpd",
             Self::Rustybgp => "rustybgp",
             Self::Holo => "holo",
+            Self::Exabgp => "exabgp",
         }
     }
     pub fn container(self) -> &'static str {
@@ -84,6 +111,7 @@ impl Kind {
             Self::Openbgpd => "h2h-openbgpd",
             Self::Rustybgp => "h2h-rustybgp",
             Self::Holo => "h2h-holo",
+            Self::Exabgp => "h2h-exabgp",
         }
     }
     /// The BGP process's name (`/proc/<pid>/comm`). `OpenBGPD` runs several
@@ -97,6 +125,8 @@ impl Kind {
             Self::Gobgp => "gobgpd",
             Self::Rustybgp => "rustybgpd",
             Self::Holo => "holod",
+            // ExaBGP's zipapp runs in the interpreter.
+            Self::Exabgp => "python3",
         }
     }
     pub fn port(self) -> u16 {
@@ -123,7 +153,7 @@ pub struct File {
     pub text: String,
 }
 
-fn file(name: &'static str, mount: Option<&'static str>, text: String) -> File {
+pub fn file(name: &'static str, mount: Option<&'static str>, text: String) -> File {
     File { name, mount, text }
 }
 
@@ -156,10 +186,11 @@ pub fn files(kind: Kind, s: &Setup) -> Vec<File> {
             file("holod.toml", Some("/etc/holod.toml"), HOLOD_TOML.into()),
             file("holo.conf", Some("/etc/holo-h2h.conf"), holo(s)),
         ],
+        Kind::Exabgp => unreachable!("ExaBGP runs outbound only (outbound.rs)"),
     }
 }
 
-fn ironbgpd(s: &Setup) -> String {
+pub fn ironbgpd(s: &Setup) -> String {
     let mut c = format!(
         "[daemon]\nlocal_as = {DAEMON_AS}\nbgp_id = \"10.255.255.2\"\nbgp_port = {PORT}\n\
          grpc_port = 51200\nfib_install = false\n"
@@ -245,7 +276,7 @@ fn gobgp(s: &Setup) -> String {
 ///
 /// - `fib-update no`: keep routes out of the kernel, like the others.
 /// - `nexthop qualify via default`: next hops resolve through the host's
-///   default route (by default only static or IGP routes qualify), as BIRD's
+///   default route (by default only static or IGP routes qualify), as `BIRD's`
 ///   kernel `learn` and FRR's `ip nht resolve-via-default` do.
 /// - `export none`: send nothing, like the others' export filters.
 /// - `allow from any`: `OpenBGPD`'s filter default is deny.
@@ -344,7 +375,7 @@ mod tests {
     #[test]
     fn every_daemon_configures_every_peer_with_its_as() {
         let s = setup(3);
-        for kind in Kind::ALL {
+        for kind in Kind::INBOUND {
             let all: String = files(kind, &s).into_iter().map(|f| f.text).collect();
             for i in 0..3 {
                 let addr = loader_addr(i).to_string();
@@ -485,7 +516,7 @@ mod tests {
         }
         let e = Kind::parse("quagga").unwrap_err();
         assert!(
-            e.contains("ironbgpd,bird,frr,gobgp,openbgpd,rustybgp,holo"),
+            e.contains("ironbgpd,bird,frr,gobgp,openbgpd,rustybgp,holo,exabgp"),
             "{e}"
         );
     }

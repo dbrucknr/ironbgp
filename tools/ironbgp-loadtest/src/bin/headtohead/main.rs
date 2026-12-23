@@ -1,6 +1,10 @@
 //! `headtohead` — the same full-table workload against `ironbgpd`, BIRD,
 //! FRR, `GoBGP`, `OpenBGPD`, `RustyBGP` and Holo.
 //!
+//! `--mode outbound` measures the other direction instead: how long each
+//! daemon (`ironbgpd`, BIRD, FRR, `GoBGP`, `OpenBGPD`, `ExaBGP`, `RustyBGP`)
+//! takes to send N originated routes to one BIRD receiver (`outbound.rs`).
+//!
 //! Every daemon gets the same input: `--peers` simulated eBGP peers, each
 //! replaying a different collector peer's table from an MRT dump (the
 //! fullest ones; peer `i` sends every route whose RIB entry carries the `i`-th
@@ -45,7 +49,24 @@
 
 mod aspath;
 mod configs;
+mod outbound;
 mod parse;
+// `capacity`'s route generator, shared rather than copied.
+#[allow(dead_code)]
+#[path = "../../../../ironbgp-stress/src/shared/workload.rs"]
+mod workload;
+
+/// `GoBGP`'s gRPC API (build.rs), which `RustyBGP` also serves.
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    dead_code,
+    unused_imports,
+    non_camel_case_types
+)]
+mod gobgp_api {
+    include!(concat!(env!("OUT_DIR"), "/api.rs"));
+}
 
 use std::{
     collections::BTreeSet,
@@ -77,12 +98,27 @@ use tokio::{
 #[derive(Parser, Debug)]
 #[command(
     name = "headtohead",
-    about = "Full-table workload against ironbgpd, BIRD, FRR, GoBGP, OpenBGPD, RustyBGP and Holo"
+    about = "Full-table workload against ironbgpd, BIRD, FRR, GoBGP, OpenBGPD, RustyBGP and Holo; \
+             --mode outbound: sending N routes to a BIRD receiver"
 )]
 struct Args {
-    /// MRT `TABLE_DUMP_V2` file (.mrt or .gz)
-    #[arg(long)]
-    mrt: PathBuf,
+    /// inbound: take in full tables from `--peers` peers. outbound: send
+    /// `--routes` originated routes to one BIRD receiver.
+    #[arg(long, value_enum, default_value_t = Mode::Inbound)]
+    mode: Mode,
+
+    /// MRT `TABLE_DUMP_V2` file (.mrt or .gz); inbound only
+    #[arg(long, required_if_eq("mode", "inbound"))]
+    mrt: Option<PathBuf>,
+
+    /// Outbound only: comma-separated table sizes to send, e.g. 100000,1000000
+    #[arg(long, default_value = "1000000", value_delimiter = ',')]
+    routes: Vec<u32>,
+
+    /// Outbound only: routes per `OriginateRoutes` call or `AddPathStream`
+    /// message (as `capacity`)
+    #[arg(long, default_value_t = 10_000)]
+    batch: usize,
 
     /// Comma-separated peer counts to run, e.g. 1,4,8
     #[arg(long, default_value = "1,4,8", value_delimiter = ',')]
@@ -97,13 +133,11 @@ struct Args {
     #[arg(long)]
     routes_per_peer: Option<usize>,
 
-    /// Comma-separated daemons: ironbgpd,bird,frr,gobgp,openbgpd,rustybgp,holo
-    #[arg(
-        long,
-        default_value = "ironbgpd,bird,frr,gobgp,openbgpd,rustybgp,holo",
-        value_delimiter = ','
-    )]
-    daemons: Vec<String>,
+    /// Comma-separated daemons. Inbound (default): ironbgpd,bird,frr,gobgp,
+    /// openbgpd,rustybgp,holo. Outbound (default): ironbgpd,bird,frr,gobgp,
+    /// openbgpd,exabgp,rustybgp
+    #[arg(long, value_delimiter = ',')]
+    daemons: Option<Vec<String>>,
 
     #[arg(long, default_value = "target/release/ironbgpd")]
     ironbgpd_bin: PathBuf,
@@ -119,6 +153,8 @@ struct Args {
     rustybgp_image: String,
     #[arg(long, default_value = "h2h-holo:0.9.0")]
     holo_image: String,
+    #[arg(long, default_value = "h2h-exabgp:5.0.15")]
+    exabgp_image: String,
 
     /// FRR only: set `bgp input-queue-limit` (default 10000 messages). With
     /// the default, FRR stops reading a peer while its input queue is full
@@ -150,6 +186,12 @@ struct Args {
     /// within 5 °C of its idle temperature
     #[arg(long, default_value_t = 300)]
     cooldown_max_secs: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum Mode {
+    Inbound,
+    Outbound,
 }
 
 type Res<T> = Result<T, String>;
@@ -199,7 +241,44 @@ async fn main() -> ExitCode {
 }
 
 /// `Ok(false)` if any run failed.
+/// The numeric options a run cannot use, refused before anything starts: a
+/// bad value found later would stop the harness with a daemon running.
+fn validate(args: &Args) -> Res<()> {
+    let bad = |what: &str| Err(format!("--{what}"));
+    if args.batch == 0 {
+        return bad("batch must be at least 1");
+    }
+    if args.runs == 0 {
+        return bad("runs must be at least 1");
+    }
+    if args.timeout_secs == 0 {
+        return bad("timeout-secs must be at least 1");
+    }
+    if args.routes_per_peer == Some(0) {
+        return bad("routes-per-peer must be at least 1");
+    }
+    if args.frr_input_queue_limit == Some(0) {
+        return bad("frr-input-queue-limit must be at least 1");
+    }
+    if args.peers.is_empty() || args.peers.iter().any(|&p| p == 0 || p > MAX_PEERS) {
+        return Err(format!("--peers must each be 1 to {MAX_PEERS}"));
+    }
+    if args.routes.is_empty()
+        || args
+            .routes
+            .iter()
+            .any(|&n| n == 0 || n > workload::MAX_BASE)
+    {
+        return Err(format!("--routes must each be 1 to {}", workload::MAX_BASE));
+    }
+    Ok(())
+}
+
+/// The most simulated peers: their addresses are 127.0.0.2 up, one octet.
+const MAX_PEERS: u8 = 250;
+
 async fn run(mut args: Args) -> Res<bool> {
+    validate(&args)?;
     // Read first, before parsing the dump heats anything up.
     let idle_c = package_temp_c();
     let power = cpu_power_settings();
@@ -217,13 +296,16 @@ async fn run(mut args: Args) -> Res<bool> {
         configs::PORT,
         configs::HOLO_PORT
     );
-    let kinds: Vec<Kind> = args
-        .daemons
-        .iter()
-        .map(|d| Kind::parse(d))
-        .collect::<Res<_>>()?;
+    let kinds = kinds(args.mode, args.daemons.as_deref())?;
+    if args.mode == Mode::Outbound {
+        return outbound::run(&args, &kinds, idle_c, power).await;
+    }
+    let mrt = args
+        .mrt
+        .clone()
+        .ok_or("--mrt is required in inbound mode")?;
     let max_peers = usize::from(*args.peers.iter().max().ok_or("no --peers")?);
-    let (views, msgs) = load_workload(&args.mrt, max_peers, args.routes_per_peer)?;
+    let (views, msgs) = load_workload(&mrt, max_peers, args.routes_per_peer)?;
 
     std::fs::create_dir_all(&args.work_dir).map_err(|e| e.to_string())?;
     let mut results = Vec::new();
@@ -295,6 +377,29 @@ async fn run(mut args: Args) -> Res<bool> {
         );
     }
     Ok(failures.is_empty())
+}
+
+/// The daemons `--daemons` names, or the mode's default; each must be one
+/// the mode runs.
+fn kinds(mode: Mode, names: Option<&[String]>) -> Res<Vec<Kind>> {
+    let allowed: &[Kind] = match mode {
+        Mode::Inbound => &Kind::INBOUND,
+        Mode::Outbound => &Kind::OUTBOUND,
+    };
+    let Some(names) = names else {
+        return Ok(allowed.to_vec());
+    };
+    names
+        .iter()
+        .map(|d| {
+            let k = Kind::parse(d)?;
+            if allowed.contains(&k) {
+                Ok(k)
+            } else {
+                Err(format!("{d} does not run in {mode:?} mode"))
+            }
+        })
+        .collect()
 }
 
 /// The `max_peers` fullest collector peers' tables, and each one's UPDATEs
@@ -763,6 +868,7 @@ fn label(args: &Args, kind: Kind) -> String {
         Kind::Openbgpd => format!("OpenBGPD {}", tag(&args.openbgpd_image)),
         Kind::Rustybgp => format!("RustyBGP {}", tag(&args.rustybgp_image)),
         Kind::Holo => format!("Holo {}", tag(&args.holo_image)),
+        Kind::Exabgp => format!("ExaBGP {}", tag(&args.exabgp_image)),
     }
 }
 
@@ -774,10 +880,42 @@ async fn start(args: &Args, kind: Kind, peers: usize, dir: &Path) -> Res<()> {
         peers,
         frr_input_queue_limit: args.frr_input_queue_limit,
     };
-    let files = configs::files(kind, &setup);
-    for f in &files {
+    launch(args, kind, dir, &configs::files(kind, &setup)).await
+}
+
+/// Writes `files` into `dir` and starts `kind` from them: the ironbgpd
+/// child, or its container.
+async fn launch(args: &Args, kind: Kind, dir: &Path, files: &[configs::File]) -> Res<()> {
+    let mounts = write_files(dir, files)?;
+    start_process(args, kind, dir, &mounts).await
+}
+
+/// Where a written file is mounted in the daemon's container: its name in
+/// the run's directory, and its path inside.
+pub type Mount = (&'static str, &'static str);
+
+/// Writes a daemon's files into `dir`; their container mounts.
+fn write_files(dir: &Path, files: &[configs::File]) -> Res<Vec<Mount>> {
+    for f in files {
         std::fs::write(dir.join(f.name), &f.text).map_err(|e| e.to_string())?;
+        if Path::new(f.name)
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("sh"))
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.join(f.name), std::fs::Permissions::from_mode(0o755))
+                .map_err(|e| e.to_string())?;
+        }
     }
+    Ok(files
+        .iter()
+        .filter_map(|f| f.mount.map(|m| (f.name, m)))
+        .collect())
+}
+
+/// Starts `kind` from the files already in `dir`: the ironbgpd child, or
+/// its container with `mounts`.
+async fn start_process(args: &Args, kind: Kind, dir: &Path, mounts: &[Mount]) -> Res<()> {
     let abs = std::fs::canonicalize(dir).map_err(|e| e.to_string())?;
     if kind == Kind::Ironbgpd {
         let log = std::fs::File::create(dir.join("daemon.log")).map_err(|e| e.to_string())?;
@@ -810,21 +948,26 @@ async fn start(args: &Args, kind: Kind, peers: usize, dir: &Path) -> Res<()> {
         Kind::Holo => {
             c.args(["--cap-drop", "NET_ADMIN", "-e", HOLO_LOG]);
         }
+        Kind::Exabgp => {
+            let bind = format!(
+                "exabgp_tcp_bind={}",
+                args.daemon_addr.unwrap_or(Ipv4Addr::LOCALHOST)
+            );
+            for e in outbound::EXABGP_ENV.iter().copied().chain([bind.as_str()]) {
+                c.args(["-e", e]);
+            }
+        }
         _ => {}
     }
-    for f in files.iter().filter(|f| f.mount.is_some()) {
-        c.arg("-v").arg(format!(
-            "{}/{}:{}:ro",
-            abs.display(),
-            f.name,
-            f.mount.unwrap_or_default()
-        ));
+    for (name, mount) in mounts {
+        c.arg("-v")
+            .arg(format!("{}/{name}:{mount}:ro", abs.display()));
     }
     c.arg(image(args, kind));
     run_ok(c).await
 }
 
-/// holod's log filter: warnings and errors, as BIRD's `log stderr { warning,
+/// holod's log filter: warnings and errors, as `BIRD's` `log stderr { warning,
 /// error, fatal }`, without holo-routing's netlink errors, one per best route
 /// whose kernel installation fails (see `start`).
 const HOLO_LOG: &str = "RUST_LOG=holo=warn,holo_routing::netlink=off";
@@ -838,6 +981,7 @@ fn image(args: &Args, kind: Kind) -> &str {
         Kind::Openbgpd => &args.openbgpd_image,
         Kind::Rustybgp => &args.rustybgp_image,
         Kind::Holo => &args.holo_image,
+        Kind::Exabgp => &args.exabgp_image,
     }
 }
 
@@ -1025,16 +1169,44 @@ fn proc_ppid(pid: u32) -> Option<u32> {
 }
 
 async fn wait_ready(kind: Kind) -> Res<()> {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    wait_ready_until(kind, tokio::time::Instant::now() + Duration::from_secs(30)).await
+}
+
+/// Retries `probe` every 100 ms until it answers `Ok` or `deadline` passes;
+/// the last error otherwise.
+async fn wait_answer<F, Fut>(deadline: tokio::time::Instant, mut probe: F) -> Result<(), String>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Res<()>>,
+{
     let mut last = String::from("no attempt finished");
-    while Instant::now() < deadline {
-        match timeout_at(deadline.into(), answers(kind)).await {
+    while tokio::time::Instant::now() < deadline {
+        match timeout_at(deadline, probe()).await {
             Ok(Ok(())) => return Ok(()),
             Ok(Err(e)) => last = e,
             Err(_) => last = "the last attempt was still waiting".into(),
         }
         sleep(Duration::from_millis(100)).await;
     }
+    Err(last)
+}
+
+/// [`wait_ready`] with a caller's deadline: outbound senders loaded by
+/// configuration answer only once they have read every route.
+async fn wait_ready_until(kind: Kind, deadline: tokio::time::Instant) -> Res<()> {
+    wait_ready_with(kind, deadline, || answers(kind)).await
+}
+
+/// [`wait_ready_until`] with the control-interface `probe` given.
+async fn wait_ready_with<F, Fut>(kind: Kind, deadline: tokio::time::Instant, probe: F) -> Res<()>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Res<()>>,
+{
+    let waited = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let Err(last) = wait_answer(deadline, probe).await else {
+        return Ok(());
+    };
     let exited = if kind == Kind::Ironbgpd {
         IRONBGPD
             .lock()
@@ -1045,7 +1217,8 @@ async fn wait_ready(kind: Kind) -> Res<()> {
         container_pid(kind).await.is_none()
     };
     Err(format!(
-        "{kind:?} control interface never answered within 30 s{}: {}",
+        "{kind:?} control interface never answered within {} s{}: {}",
+        waited.as_secs(),
         if exited {
             " (the process exited; its output is in daemon.log)"
         } else {
@@ -1141,10 +1314,15 @@ async fn table_size(kind: Kind) -> Res<u64> {
 /// Runs `cmd` in the container, killing the `docker exec` if it does not
 /// finish within [`QUERY_TIMEOUT`] or the caller gives up on it.
 async fn exec(kind: Kind, cmd: &[&str]) -> Res<String> {
+    exec_in(kind.container(), cmd).await
+}
+
+/// Runs `cmd` in `container`, as [`exec`].
+async fn exec_in(container: &str, cmd: &[&str]) -> Res<String> {
     let out = bounded(
         Command::new("docker")
             .arg("exec")
-            .arg(kind.container())
+            .arg(container)
             .args(cmd)
             .kill_on_drop(true)
             .output(),
@@ -1371,6 +1549,25 @@ fn render(results: &[Outcome], failures: &[Failure], runs: u32, cooling: &Coolin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A process that burns CPU is charged for it: a shell spinning for
+    /// 0.5 s of wall time on an idle core reports at least 0.3 s, and its
+    /// figure grows while it spins.
+    #[test]
+    fn proc_cpu_reports_cpu_a_process_burned() {
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "while :; do :; done"])
+            .spawn()
+            .expect("sh");
+        std::thread::sleep(Duration::from_millis(100));
+        let early = proc_cpu(child.id()).expect("readable");
+        std::thread::sleep(Duration::from_millis(400));
+        let late = proc_cpu(child.id()).expect("readable");
+        child.kill().expect("kill");
+        child.wait().expect("wait");
+        assert!(late >= 0.3, "spun 0.5 s, charged {late} s");
+        assert!(late > early, "{early} s then {late} s");
+    }
 
     fn outcome(daemon: &str, peers: usize, secs: u64) -> Outcome {
         Outcome {
@@ -1756,6 +1953,104 @@ mod tests {
         assert_eq!(incomplete(1_097_774, 1_097_777), None);
         assert_eq!(incomplete(1_097_779, 1_097_777), None);
         assert!(incomplete(1_086_799, 1_097_777).is_some());
+    }
+
+    fn answers_after(
+        t0: tokio::time::Instant,
+        after: Duration,
+    ) -> impl FnMut() -> std::future::Ready<Res<()>> {
+        move || {
+            std::future::ready(if tokio::time::Instant::now() - t0 >= after {
+                Ok(())
+            } else {
+                Err("not yet".to_string())
+            })
+        }
+    }
+
+    /// A control interface that answers only after 40 s is ready within a
+    /// 60 s deadline, and not within 30 s (the fixed wait it replaces).
+    #[tokio::test(start_paused = true)]
+    async fn wait_answer_waits_until_the_given_deadline() {
+        let t0 = tokio::time::Instant::now();
+        let probe = answers_after(t0, Duration::from_secs(40));
+        assert_eq!(
+            wait_answer(t0 + Duration::from_secs(60), probe).await,
+            Ok(())
+        );
+        let t0 = tokio::time::Instant::now();
+        let probe = answers_after(t0, Duration::from_secs(40));
+        assert_eq!(
+            wait_answer(t0 + Duration::from_secs(30), probe).await,
+            Err("not yet".to_string())
+        );
+    }
+
+    /// The readiness wait an outbound sender gets runs to the deadline it
+    /// is given: a sender that answers only after 40 s is ready within a
+    /// 60 s load deadline (the fixed 30 s wait it replaces would fail it).
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_starting_sender_is_ready_within_the_load_deadline() {
+        let t0 = tokio::time::Instant::now();
+        let probe = answers_after(t0, Duration::from_secs(40));
+        let r = wait_ready_with(Kind::Bird, t0 + Duration::from_secs(60), probe).await;
+        assert_eq!(r, Ok(()));
+        assert!(tokio::time::Instant::now() - t0 >= Duration::from_secs(40));
+    }
+
+    fn args(extra: &[&str]) -> Args {
+        let mut v = vec!["headtohead", "--mrt", "x.gz"];
+        v.extend(extra);
+        Args::try_parse_from(v).expect("parses")
+    }
+
+    /// A zero batch (`chunks(0)` panics), zero runs, peers, routes or
+    /// timeout, and a peer count past the address range are refused before
+    /// any daemon starts; the defaults and the limits pass.
+    #[test]
+    fn numeric_options_are_checked_before_anything_starts() {
+        assert_eq!(validate(&args(&[])), Ok(()));
+        assert_eq!(
+            validate(&args(&["--peers", "1,250", "--routes", "1,201326592"])),
+            Ok(())
+        );
+        for bad in [
+            &["--batch", "0"][..],
+            &["--runs", "0"],
+            &["--timeout-secs", "0"],
+            &["--routes-per-peer", "0"],
+            &["--frr-input-queue-limit", "0"],
+            &["--peers", "0"],
+            &["--peers", "1,251"],
+            &["--routes", "0"],
+            &["--routes", "201326593"],
+        ] {
+            assert!(validate(&args(bad)).is_err(), "{bad:?} passed");
+        }
+        assert_eq!(
+            validate(&args(&["--batch", "0"])),
+            Err("--batch must be at least 1".into())
+        );
+    }
+
+    /// Each mode runs its own daemons by default and refuses the others:
+    /// `ExaBGP` keeps no RIB to converge, Holo does not run outbound.
+    #[test]
+    fn each_mode_runs_only_its_daemons() {
+        assert_eq!(kinds(Mode::Inbound, None).unwrap(), Kind::INBOUND.to_vec());
+        assert_eq!(
+            kinds(Mode::Outbound, None).unwrap(),
+            Kind::OUTBOUND.to_vec()
+        );
+        let names = |v: &[&str]| v.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(
+            kinds(Mode::Outbound, Some(&names(&["exabgp", "bird"]))).unwrap(),
+            vec![Kind::Exabgp, Kind::Bird]
+        );
+        let e = kinds(Mode::Inbound, Some(&names(&["bird", "exabgp"]))).unwrap_err();
+        assert_eq!(e, "exabgp does not run in Inbound mode");
+        let e = kinds(Mode::Outbound, Some(&names(&["holo"]))).unwrap_err();
+        assert_eq!(e, "holo does not run in Outbound mode");
     }
 
     #[test]
