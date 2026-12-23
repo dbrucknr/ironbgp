@@ -63,6 +63,7 @@ RFC 4271 §8.2.2 leaves a failed session in Idle and §8.1.1 leaves restarting i
 | `SessionCommand::AutomaticStop` (Established only) | Retried |
 | `SessionCommand::Stop` | Stays down until `Start` |
 | `SessionCommand::Notification` (maximum-prefix hold-down) or `HardStop` (peer removal) | Stays down until `Start`; cancels a retry already pending |
+| The peer refused our Capabilities parameter (Unsupported Optional Parameter) | Retried as any failure, with one OPEN that omits it (RFC 5492 §3), unless an AS number, Role, Graceful Restart or a required capability needs it |
 | We rejected the peer for lacking a required capability | Stays down until `Start`: RFC 5492 §3, "such peering SHOULD NOT be re-established automatically" |
 | We rejected the peer for sending no Role although one is required | Retried (RFC 9234 §4.2 strict mode sends Role Mismatch, not Unsupported Capability) |
 | Local AS configured as 0 | Not started (RFC 7607 §2) |

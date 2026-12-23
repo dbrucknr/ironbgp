@@ -8061,3 +8061,64 @@ drops the capability and must fail; a route installed in the kernel by the unpri
 daemon. Negative controls, each failing those tests: no `USER`; `=ep`; a daemon that never
 raises; a raise after the runtime starts. Required capabilities for operators:
 [deploy guide, Privileges](docs/src/deploy/index.md#privileges).
+
+---
+
+## ADR-XXX — A peer that refuses the Capabilities parameter gets one OPEN without it, unless that would drop something configured
+
+**Date:** 2026-12-23
+**Status:** Proposed (issue #224).
+
+### Context
+
+RFC 5492 §3: when an OPEN with the Capabilities parameter draws a NOTIFICATION with subcode
+Unsupported Optional Parameter, "the speaker SHOULD attempt to re-establish a BGP connection with
+the peer without sending to the peer the Capabilities Optional Parameter." ironbgp never did.
+
+A session without the parameter loses every capability at once and still reports Established. RFC
+4724 erratum 6217 (Held for Document Update) adds that a forged refusal can "downgrade the
+session". Whether to retry is ours to decide: erratum 3882 to RFC 5492, which asked for text saying
+so, was rejected because the clause "is a SHOULD, and thus an implementation decision".
+
+### Decision
+
+1. **One refusal, one OPEN without the parameter.** Only (2, 4) counts, received in `OpenSent` or
+   `OpenConfirm`, for an OPEN that carried the parameter. Every other OPEN carries it. The retry
+   waits the damped `IdleHoldTime`, so a peer that refuses both is offered them in turn, at most
+   once per second and falling to once per 60 s by default.
+2. **The capabilities are kept, and the session stays down, when a session without them would
+   not be the one configured:**
+   - the local or the expected peer AS number needs four octets (RFC 6793 §4.2.1: possible "only
+     if the NEW BGP speaker has a two-octet AS number");
+   - a BGP Role is configured (RFC 9234 §4.1: the speaker "MUST advertise the BGP Role
+     Capability"), strict mode or not;
+   - Graceful Restart lists a family with a non-zero Restart Time: a peer holding our routes as
+     stale "MUST immediately remove" them if the capability "is not received in the re-established
+     session at all" (RFC 4724 §4.2), including routes held from before this process started;
+   - a capability is required of the peer, or the OPEN offers families without IPv4 unicast;
+   - the peer has established a session with our capabilities since the last `ManualStart`, so the
+     refusal does not show that it lacks support.
+3. **A session without our capabilities uses none of the peer's** (§3: "If either peer has not
+   advertised it, the capability cannot be used"): `SessionInfo::peer_capabilities` is empty.
+4. **Both outcomes log a WARN**, at most once per attempt.
+
+IPv6 unicast is the loss this accepts. `ironbgpd` offers it to every peer and has no setting that
+says one needs it, so treating it as required would switch the retry off altogether. The WARN names
+it.
+
+### Options considered
+
+- **Stay without capabilities until an operator restarts the session.** Saves a refused attempt
+  per reconnect, but one forged or mistaken NOTIFICATION would then downgrade the peering for good.
+- **Always retry, as the RFC's text alone suggests.** Brings up sessions that break a MUST (Role)
+  or claim AS_TRANS, and flushes routes that Graceful Restart was configured to keep.
+- **Never retry.** The previous behaviour: a plain RFC 4271 peer never comes up.
+
+### Consequences
+
+- A peer without capability support costs one refused connection before each session: about 3 s
+  after a stable one with the default `IdleHoldTime` (1 s, then 2 s).
+- With Graceful Restart configured, such a peer does not come up until it is turned off.
+- A peer that did accept capabilities and then really lost support stays down until its session is
+  started again.
+- TCP MD5, GTSM and the hold time are not capabilities and are unaffected.

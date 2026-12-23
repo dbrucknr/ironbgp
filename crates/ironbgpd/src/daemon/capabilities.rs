@@ -276,7 +276,9 @@ pub(super) fn build_local_capabilities(
 /// speaker, whose only family is IPv4 unicast: it is treated as negotiated,
 /// the rule the session applies to our own OPEN (`advertised_family` in
 /// `ironbgp-session`). Our side is not checked: every OPEN we send lists
-/// <1, 1> (`build_local_capabilities`).
+/// <1, 1> (`build_local_capabilities`), except one sent without capabilities
+/// because the peer refused them (RFC 5492 §3). The session then reports none
+/// for the peer either, which gives IPv4 unicast and nothing else.
 pub(super) fn negotiates_ipv4_unicast(peer_capabilities: &[Capability]) -> bool {
     let mut families = peer_capabilities
         .iter()

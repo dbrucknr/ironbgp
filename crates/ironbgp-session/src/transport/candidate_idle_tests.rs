@@ -271,6 +271,10 @@ enum Failure {
     /// `OpenSent`, Event 25, among "any other event": "changes its state to
     /// Idle".
     PeerResolvedCollision,
+    /// The peer refuses the Capabilities parameter: OPEN Message Error /
+    /// Unsupported Optional Parameter. RFC 5492 §3 has the *next* connection's
+    /// OPEN omit it; the candidate already has an OPEN that carries it.
+    CapabilitiesRefused,
 }
 
 impl Failure {
@@ -282,6 +286,7 @@ impl Failure {
                 bytes
             }
             Self::PeerResolvedCollision => raw_message(21, 3, &[6, 7]),
+            Self::CapabilitiesRefused => raw_message(21, 3, &[2, 4]),
         };
         primary.write_all(&bytes).await.unwrap();
     }
@@ -423,6 +428,16 @@ async fn decode_error_after_the_candidates_open_lets_the_candidate_complete() {
 #[tokio::test]
 async fn decode_error_before_the_candidates_open_lets_the_candidate_complete() {
     expect_candidate_completes(Failure::DecodeError, Order::FailureFirst).await;
+}
+
+/// #224: what the refusal asks of the next OPEN must not change the one the
+/// candidate has had, or it would get a second, "unexpected message" there
+/// (RFC 6608 §4).
+#[tokio::test]
+async fn a_candidate_completes_after_the_peer_refuses_our_capabilities() {
+    for order in [Order::CandidateOpenFirst, Order::FailureFirst] {
+        expect_candidate_completes(Failure::CapabilitiesRefused, order).await;
+    }
 }
 
 /// A candidate that cannot complete: after our KEEPALIVE it sends an UPDATE.

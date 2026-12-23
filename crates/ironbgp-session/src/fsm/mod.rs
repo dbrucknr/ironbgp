@@ -57,6 +57,9 @@ mod idle_hold;
 mod idle_hold_tests;
 #[cfg(test)]
 mod open_as_zero_tests;
+mod open_retry;
+#[cfg(test)]
+mod open_retry_tests;
 mod recovery;
 mod required_capability;
 #[cfg(test)]
@@ -421,7 +424,9 @@ pub struct SessionInfo {
     pub peer_bgp_id: Ipv4Addr,
     /// Negotiated hold time (`min(local, peer)`; `0` means disabled).
     pub hold_time: u16,
-    /// Capabilities advertised by the peer in its OPEN.
+    /// Capabilities advertised by the peer in its OPEN. Empty if ours was sent
+    /// without the Capabilities parameter (RFC 5492 §3, after the peer refused
+    /// it), whatever the peer's carried: none can be used then.
     pub peer_capabilities: Vec<Capability>,
     /// Whether this is an iBGP or eBGP session.
     ///
@@ -519,6 +524,13 @@ pub struct Fsm {
     reconnect_capabilities: Option<Vec<Capability>>,
     /// Whether this session has ever reached [`State::Established`].
     has_been_established: bool,
+    /// What the next OPEN carries (RFC 5492 §3, see `open_retry`).
+    next_open: open_retry::NextOpen,
+    /// Whether the last OPEN sent carried the Capabilities parameter.
+    open_form: open_retry::OpenForm,
+    /// Whether a session has been Established, since the last `ManualStart`,
+    /// by an OPEN of ours that carried the Capabilities parameter.
+    capabilities_accepted: bool,
     /// What the last session to reach [`State::Established`] negotiated about
     /// Graceful Restart. Kept after it ends: RFC 8538 §2, new Graceful Restart
     /// parameters "apply once the session has transitioned into ESTABLISHED
@@ -548,6 +560,9 @@ impl Fsm {
             send_hold_running: false,
             reconnect_capabilities: None,
             has_been_established: false,
+            next_open: open_retry::NextOpen::default(),
+            open_form: open_retry::OpenForm::default(),
+            capabilities_accepted: false,
             last_established: Negotiated::default(),
         }
     }
@@ -582,13 +597,6 @@ impl Fsm {
         true
     }
 
-    /// The capability set of the current OPEN, or of the next one before it is
-    /// sent. [`SessionConfig::capabilities`](crate::transport::SessionConfig)
-    /// is only where it starts.
-    pub(crate) fn local_capabilities(&self) -> &[crate::message::Capability] {
-        &self.config.capabilities
-    }
-
     /// BGP Identifier received in the peer's OPEN message.
     ///
     /// `None` until the peer's OPEN has been validated (i.e., before
@@ -615,7 +623,7 @@ impl Fsm {
     /// one [`Fsm::validate_open`] checked against the expected peer AS.
     pub(crate) fn collision_as_numbers(&self, peer: &OpenMessage) -> (u32, u32) {
         match (
-            four_octet_as(&self.config.capabilities),
+            four_octet_as(self.local_capabilities()),
             four_octet_as(&peer.capabilities),
         ) {
             (Some(ours), Some(theirs)) => (ours, theirs),
@@ -683,8 +691,9 @@ impl Fsm {
     ///
     /// The transport sends this same OPEN on a second connection it tracks
     /// for RFC 4271 §6.8 collision detection. If that connection is adopted,
-    /// [`FsmInput::TcpConnected`] builds the same message again, because the
-    /// capability set was fixed when this OPEN was built.
+    /// [`FsmInput::TcpConnected`] builds the same message again: the capability
+    /// set was fixed when this OPEN was built, and
+    /// [`Self::next_open_was_sent`] says whether it was sent.
     #[must_use]
     pub(crate) fn current_open(&self) -> Option<OpenMessage> {
         if !matches!(self.state, State::OpenSent | State::OpenConfirm) {
@@ -711,12 +720,16 @@ impl Fsm {
     /// the Receiving Speaker"), and a new connection from it is an ordinary
     /// collision.
     ///
-    /// `false` before the peer's OPEN has been validated.
+    /// `false` before the peer's OPEN has been validated, and if ours carried no
+    /// capabilities: RFC 5492 §3, "If either peer has not advertised it, the
+    /// capability cannot be used."
     #[must_use]
     pub fn peer_has_graceful_restart(&self) -> bool {
-        self.peer_open
-            .as_ref()
-            .is_some_and(|o| lists_graceful_restart_families(&o.capabilities))
+        self.open_form == open_retry::OpenForm::Full
+            && self
+                .peer_open
+                .as_ref()
+                .is_some_and(|o| lists_graceful_restart_families(&o.capabilities))
     }
 
     /// Feed one input event, advance the FSM, and return the ordered list of
@@ -731,6 +744,15 @@ impl Fsm {
             }
             other => other,
         };
+        match &input {
+            FsmInput::MessageReceived(message) => self.note_refused_capabilities(message),
+            // The operator starts afresh, and so does what is known of the peer.
+            FsmInput::ManualStart if self.state == State::Idle => {
+                self.next_open = open_retry::NextOpen::default();
+                self.capabilities_accepted = false;
+            }
+            _ => {}
+        }
         let mut outputs = match self.state {
             State::Idle => self.on_idle(&input),
             State::Connect => self.on_connect(&input),
@@ -1024,11 +1046,12 @@ impl Fsm {
                 };
                 self.state = State::Established;
                 self.has_been_established = true;
+                self.capabilities_accepted |= !self.local_capabilities().is_empty();
                 self.last_established = Negotiated {
-                    n_bit_exchanged: sets_n_bit(&self.config.capabilities)
+                    n_bit_exchanged: sets_n_bit(self.local_capabilities())
                         && sets_n_bit(&info.peer_capabilities),
                     retains_on_tcp_failure: retains_on_tcp_failure(
-                        &self.config.capabilities,
+                        self.local_capabilities(),
                         &info.peer_capabilities,
                     ),
                 };
@@ -1264,7 +1287,9 @@ impl Fsm {
             // from its peer." So whether one is allowed here depends on our
             // OPEN alone; without it, the arm below sends an FSM Error.
             FsmInput::MessageReceived(BgpMessage::RouteRefresh(request))
-                if self.config.capabilities.contains(&Capability::RouteRefresh) =>
+                if self
+                    .local_capabilities()
+                    .contains(&Capability::RouteRefresh) =>
             {
                 self.on_route_refresh(&request)
             }
@@ -1400,6 +1425,7 @@ impl Fsm {
                 return self.do_stop_pre_open();
             }
         };
+        self.choose_open();
         let open = self.make_open(public_as);
         self.state = State::OpenSent;
         vec![
@@ -1454,7 +1480,7 @@ impl Fsm {
             my_as,
             hold_time: self.config.hold_time,
             bgp_id: self.config.local_bgp_id,
-            capabilities: self.config.capabilities.clone(),
+            capabilities: self.local_capabilities().to_vec(),
         }
     }
 
@@ -1536,7 +1562,7 @@ impl Fsm {
         for required in &self.config.required_capabilities {
             if !required.is_met_by(&peer.capabilities)
                 && let Some(capability) =
-                    required.reported(&self.config.capabilities, self.config.public_as)
+                    required.reported(self.local_capabilities(), self.config.public_as)
                 && !unsupported.contains(&capability)
             {
                 unsupported.push(capability);
@@ -1556,7 +1582,7 @@ impl Fsm {
         // speaker MUST reject the connection using the Role Mismatch
         // Notification." Under the non-strict default, a side that advertises
         // no Role is not a mismatch; only a pair outside Table 2 is.
-        let local_role = self.config.capabilities.iter().find_map(|c| match c {
+        let local_role = self.local_capabilities().iter().find_map(|c| match c {
             Capability::Role(r) => Some(*r),
             _ => None,
         });
@@ -1628,7 +1654,12 @@ impl Fsm {
             peer_as,
             peer_bgp_id: peer.bgp_id,
             hold_time: self.negotiated_hold_time,
-            peer_capabilities: peer.capabilities.clone(),
+            // RFC 5492 §3: "a given capability can be used on a peering if
+            // that capability has been advertised by both peers."
+            peer_capabilities: match self.open_form {
+                open_retry::OpenForm::Full => peer.capabilities.clone(),
+                open_retry::OpenForm::WithoutCapabilities => Vec::new(),
+            },
             peer_type,
             local_addr: None,
             updates: None,
