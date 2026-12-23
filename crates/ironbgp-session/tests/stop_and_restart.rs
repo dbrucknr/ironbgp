@@ -20,7 +20,7 @@ use ironbgp_session::message::{
 };
 use ironbgp_session::transport::{
     NotificationDelivery, SessionCommand, SessionConfig, SessionEvent, SessionHandle,
-    SpawnedSessionHandle, TerminationReason, spawn,
+    SpawnedSessionHandle, TerminationReason, UpdateSender, spawn,
 };
 
 const CONNECT_RETRY: Duration = Duration::from_millis(100);
@@ -61,11 +61,34 @@ fn config(peer_addr: SocketAddr) -> SessionConfig {
 
 /// A session that has dialled `listener` and reached Established.
 async fn established() -> (SpawnedSessionHandle, TcpListener, Reader, Writer) {
+    let (handle, listener, reader, writer, _) = established_with_queue().await;
+    (handle, listener, reader, writer)
+}
+
+/// [`established`], with the UPDATE queue that names the session.
+async fn established_with_queue() -> (
+    SpawnedSessionHandle,
+    TcpListener,
+    Reader,
+    Writer,
+    UpdateSender,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut handle = spawn(config(listener.local_addr().unwrap()));
     handle.start().await;
+    let (reader, writer, queue) = establish(&mut handle, &listener).await;
+    (handle, listener, reader, writer, queue)
+}
 
-    let (stream, _) = listener.accept().await.unwrap();
+/// Accepts the session's next dial and brings it to Established.
+async fn establish(
+    handle: &mut SpawnedSessionHandle,
+    listener: &TcpListener,
+) -> (Reader, Writer, UpdateSender) {
+    let (stream, _) = tokio::time::timeout(TIMEOUT, listener.accept())
+        .await
+        .expect("the session did not dial")
+        .unwrap();
     let (r, w) = stream.into_split();
     let mut reader = FramedRead::new(r, BgpCodec::new());
     let mut writer = FramedWrite::new(w, BgpCodec::new());
@@ -85,11 +108,10 @@ async fn established() -> (SpawnedSessionHandle, TcpListener, Reader, Writer) {
         Some(BgpMessage::Keepalive)
     ));
     writer.send(BgpMessage::Keepalive).await.unwrap();
-    assert!(matches!(
-        handle.next_event().await,
-        Some(SessionEvent::Established(_))
-    ));
-    (handle, listener, reader, writer)
+    let Some(SessionEvent::Established(info)) = handle.next_event().await else {
+        panic!("expected Established");
+    };
+    (reader, writer, info.updates.expect("the session's queue"))
 }
 
 async fn assert_terminated(handle: &mut SpawnedSessionHandle) {
@@ -188,7 +210,7 @@ async fn hard_stop_without_the_n_bit_sends_the_notification_as_given_and_stays_d
 /// A second reset sent while the first one's restart is pending is ignored.
 #[tokio::test]
 async fn automatic_stop_reconnects() {
-    let (mut handle, listener, mut reader, _writer) = established().await;
+    let (mut handle, listener, mut reader, _writer, session) = established_with_queue().await;
     let reset = NotificationMessage {
         error: NotificationError::Cease(CeaseError::OutOfResources),
         data: vec![],
@@ -196,7 +218,10 @@ async fn automatic_stop_reconnects() {
     for _ in 0..2 {
         handle
             .stop_sender()
-            .send(SessionCommand::AutomaticStop(reset.clone()))
+            .send(SessionCommand::AutomaticStop {
+                session: session.clone(),
+                notification: reset.clone(),
+            })
             .await
             .unwrap();
     }
@@ -211,17 +236,56 @@ async fn automatic_stop_reconnects() {
         .unwrap();
 }
 
+/// A reset is for the session it names (issue #173). Two are queued for a
+/// session that is Established for the second time: one that names the session
+/// before it, and one that names it. RFC 4271 §8.2.1, "Each FSM corresponds to
+/// exactly one TCP connection": the first is no event of this connection, so
+/// the NOTIFICATION the peer gets is the second's.
+#[tokio::test]
+async fn a_reset_applies_only_to_the_session_it_names() {
+    let (mut handle, listener, reader, writer, ended) = established_with_queue().await;
+    drop((reader, writer));
+    assert_terminated(&mut handle).await;
+    let (mut reader, _writer, current) = establish(&mut handle, &listener).await;
+
+    let cease = |subcode| NotificationMessage {
+        error: NotificationError::Cease(subcode),
+        data: vec![],
+    };
+    for (session, subcode) in [
+        (ended, CeaseError::AdministrativeReset),
+        (current, CeaseError::OutOfResources),
+    ] {
+        handle
+            .stop_sender()
+            .send(SessionCommand::AutomaticStop {
+                session,
+                notification: cease(subcode),
+            })
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        recv(&mut reader).await,
+        Some(BgpMessage::Notification(cease(CeaseError::OutOfResources)))
+    );
+    assert_terminated(&mut handle).await;
+}
+
 /// An operator or latching NOTIFICATION arriving while a reset's restart is
 /// pending cancels it.
 #[tokio::test]
 async fn notification_after_automatic_stop_cancels_the_restart() {
-    let (mut handle, listener, _reader, _writer) = established().await;
+    let (mut handle, listener, _reader, _writer, session) = established_with_queue().await;
     let cease = |subcode| NotificationMessage {
         error: NotificationError::Cease(subcode),
         data: vec![],
     };
     for command in [
-        SessionCommand::AutomaticStop(cease(CeaseError::OutOfResources)),
+        SessionCommand::AutomaticStop {
+            session,
+            notification: cease(CeaseError::OutOfResources),
+        },
         SessionCommand::Notification(cease(CeaseError::MaximumNumberOfPrefixesReached)),
     ] {
         handle.stop_sender().send(command).await.unwrap();
