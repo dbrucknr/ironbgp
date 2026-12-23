@@ -90,6 +90,10 @@ For a port that must be taken, hold `taken_port()` for the whole test. For one t
 connections, use `ClosedPort`: on Linux it holds the port bound without listening. macOS drops such
 connections instead of refusing them, so there it is a released port and not reserved.
 
+A port chosen on one address can be in use on another. To check that the daemon does *not* answer at an
+address, hold the port closed there (`hold_closed`, `Site::metrics_closed_at`), or another process can
+answer for it.
+
 A retry must be the start the test asked for (lesson 18). `Site::start` puts back the planned-restart
 record and the originated-route store; a new state file needs the same.
 
@@ -510,12 +514,13 @@ batch on the store's journal, 386 ms against 3 ms, and the state lock's trace sh
 ### 20. A thread-local log subscriber sees only callsites its thread reached first
 
 **Rule.** A test that asserts on logs can't rely on `set_default` if another test in the process reaches
-the same spans or events. Give it a binary with one test, or install a global subscriber first: in
-ironbgpd, `log_capture::guard_interest`.
+the same spans or events. Give it a binary with one test, or install a global subscriber first:
+`guard_interest`, in ironbgpd's `log_capture` and in the log tests of ironbgp-session and ironbgp-rpki.
 
 **Seen.** `tracing` caches per process whether a callsite is wanted, and with one subscriber registered it
 asks the thread that gets there first. A control test with no subscriber got there first, and the WARN
-lost its `peer=`: 4 of 2,000 runs under `cargo test`, never under nextest (#535, #541).
+lost its `peer=`: 4 of 2,000 runs under `cargo test`, never under nextest (#535, #541). The RPKI tests had
+no guard, and lost a whole warning the same way (2026-12-23).
 
 **Check.** Which callsites do the assertions need, a span's included? Does a test force the bad order by
 having another thread reach them first?
