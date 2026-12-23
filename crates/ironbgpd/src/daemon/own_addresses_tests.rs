@@ -227,6 +227,36 @@ fn negative_control_a_change_of_addresses_is_ignored() {
     assert!(check_address_added_and_removed().is_err());
 }
 
+/// A `WatchRoutes` subscriber follows the Loc-RIB in both families: without
+/// an event it would show the route as it was, or never show it again.
+#[test]
+fn route_watchers_are_told_of_a_change_of_addresses_in_both_families() {
+    let (mut state, _rx, _fib, host) = daemon();
+    from_a(&mut state);
+    let events = state.route_watchers.subscribe_synced(&state.rib);
+    let mut told = |assigned| {
+        host.assign(&mut state, assigned);
+        let mut told: Vec<_> = events
+            .drain(&state.rib)
+            .into_iter()
+            .map(|e| match (e.route, e.withdrawn_prefix) {
+                (Some(route), None) => (route.prefix, true),
+                (None, Some(prefix)) => (prefix, false),
+                other => panic!("a route or a withdrawn prefix, not {other:?}"),
+            })
+            .collect();
+        told.sort();
+        told
+    };
+    let both = |selected| {
+        let mut both = vec![(n4().to_string(), selected), (n6().to_string(), selected)];
+        both.sort();
+        both
+    };
+    assert_eq!(told(true), both(false), "added");
+    assert_eq!(told(false), both(true), "removed");
+}
+
 /// §9.1.2: selection runs again without the ignored route, so another peer's
 /// takes over, and nothing is withdrawn.
 #[test]
