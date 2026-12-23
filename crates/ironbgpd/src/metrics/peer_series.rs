@@ -117,7 +117,9 @@ impl PeerSeries {
         {
             match (self.inner.build)() {
                 Ok(exporter) => {
-                    descriptions.iter().for_each(|d| d.give(&exporter));
+                    for description in descriptions.iter() {
+                        description.give(&exporter);
+                    }
                     entry.insert(exporter);
                 }
                 // The same build has worked for `daemon`.
@@ -143,7 +145,9 @@ impl PeerSeries {
             .write()
             .unwrap_or_else(PoisonError::into_inner);
         description.give(&self.inner.daemon);
-        peers.exporters.values().for_each(|e| description.give(e));
+        for exporter in peers.exporters.values() {
+            description.give(exporter);
+        }
         peers.descriptions.push(description);
     }
 
