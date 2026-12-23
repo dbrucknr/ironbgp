@@ -29,6 +29,7 @@ use std::{
     time::Duration,
 };
 
+use socket2::{SockRef, TcpKeepalive};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
@@ -290,10 +291,40 @@ impl RtrClient {
         let shared = Arc::new(Shared::new(limits.max_answer_records()));
         let handle = RtrHandle(Arc::clone(&shared));
         let (host, port) = (config.host.clone(), config.port);
-        let connect = move || TcpStream::connect((host.clone(), port));
+        let connect = move || {
+            let host = host.clone();
+            async move { connect_to_cache(&host, port).await }
+        };
         let join = tokio::spawn(run(config, limits, shared, connect));
         (handle, join)
     }
+}
+
+/// Keep-alive on the connection to the cache, which RFC 8210 §9 says routers
+/// SHOULD enable "to reduce exposure to dropped but non-terminated sessions".
+/// The RFC gives no times. The kernel sends a probe after a minute without
+/// traffic and ends the connection when six, ten seconds apart, go
+/// unanswered: two minutes in all, as for a management connection of
+/// `ironbgpd`. The operating system's own times would be of little use here:
+/// Linux waits two hours, longer than the default Refresh Interval.
+///
+/// Times that are too short cost a reconnect after an outage a longer wait
+/// would have ridden out, never data: that is kept until it expires (§6).
+fn keepalive() -> TcpKeepalive {
+    TcpKeepalive::new()
+        .with_time(Duration::from_secs(60))
+        .with_interval(Duration::from_secs(10))
+        .with_retries(6)
+}
+
+/// Opens the TCP connection to the cache.
+pub(crate) async fn connect_to_cache(host: &str, port: u16) -> std::io::Result<TcpStream> {
+    let stream = TcpStream::connect((host, port)).await?;
+    // The session works without it, and the clause is a SHOULD.
+    if let Err(error) = SockRef::from(&stream).set_tcp_keepalive(&keepalive()) {
+        warn!(host, port, %error, "could not enable TCP keep-alive on the RTR connection");
+    }
+    Ok(stream)
 }
 
 /// Builds an `RtrHandle` with a fixed set of ROAs already loaded, and

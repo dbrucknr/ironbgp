@@ -10,6 +10,7 @@
 
 mod answer_bound;
 mod deadlines;
+mod keepalive;
 mod record_conflicts;
 mod unexpected_pdus;
 

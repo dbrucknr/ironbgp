@@ -322,6 +322,13 @@ session is idle between queries. On a timeout the client drops the connection wi
 Error Report, keeps its data and serial, retries after the Retry Interval, and
 `status().last_error` says what stalled. See `DECISIONS.md` ADR-029.
 
+**A connection that dies while idle.** TCP keep-alive (RFC 8210 §9, a SHOULD) is on: the
+kernel probes after 60 s of silence, every 10 s, and ends the connection after 6
+unanswered probes, about two minutes in all. The operating system's own times are not
+used, because Linux waits two hours before the first probe. The client then treats it as
+any lost connection: data and serial kept, retry after the Retry Interval. If keep-alive
+cannot be set, it logs a warning and carries on.
+
 **A cache that never finishes an answer.** The deadlines above bound silence, not size. The
 records one answer stages are bounded by `RtrConfig::max_answer_records`: the distinct
 records of a full load, or the distinct records an update mentions, so a record repeated in
@@ -336,8 +343,6 @@ larger cannot update this router until the bound is raised. Before that, an answ
 reaches three quarters of the bound (1 500 000 at the default) logs one WARN giving the room
 left, and `status().largest_answer_records`, set against `status().max_answer_records`, says
 how close any answer has come. See `DECISIONS.md` ADR-077.
-
-**Not (yet) handled** — tracked separately: TCP keep-alive (RFC 8210 §9 SHOULD).
 
 **Scope.** Protocol versions 0 and 1 only (version 2 is an Internet-Draft), over plain
 TCP only, to a single cache: no TCP-AO, SSH or TLS transport and no failover between
