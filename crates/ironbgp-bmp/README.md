@@ -93,6 +93,10 @@ cargo run -p ironbgp-bmp --example bmp_station -- 0.0.0.0:11019
   `AS4_PATH` into `AS_PATH`, and treats AS 0 and `AS_SET` as withdraw, before
   the route is stored. Route Monitoring itself may be state-compressed by the
   router (RFC 7854 §5); Route Mirroring is the message for exact copies.
+- **Self-originated routes in the pre-policy Adj-RIB-Out are marked.** There, and
+  only there, a mandatory attribute the router doesn't know yet is sent zero or
+  empty (RFC 8671 §5.2). The route is kept with `peer_type` `Local` and, for an
+  empty next hop, no next hop.
 - **ADD-PATH Route Monitoring is refused, not misread.** The session codec cannot
   read Path Identifiers, so UPDATEs in a direction where ADD-PATH is in use are
   reported as `Anomaly::AddPathUnsupported`. The check is per direction, not

@@ -116,6 +116,9 @@ pub(crate) struct DaemonState {
     /// negotiated (ADR-057). Forgotten per peer at each `on_established`, so
     /// each session logs its first discard of a family.
     pub(crate) unnegotiated_log: super::family_gate::DiscardLog,
+    /// The same rate limit, with the same lifecycle, for announced prefixes
+    /// ignored as semantically incorrect (RFC 4271 §6.3, `IgnoredNlri`).
+    pub(crate) ignored_nlri_log: super::family_gate::DiscardLog,
     /// Each configured peer's Adj-RIB gauges, made at its first count and
     /// dropped when it is removed (`sync_received`, #522).
     pub(crate) rib_gauges: PeerMap<crate::metrics::PeerRibGauges>,
@@ -595,6 +598,7 @@ impl DaemonState {
             ipv4_capable_peers: Default::default(),
             ipv6_capable_peers: Default::default(),
             unnegotiated_log: super::family_gate::DiscardLog::default(),
+            ignored_nlri_log: super::family_gate::DiscardLog::default(),
             rib_gauges: Default::default(),
             four_byte_peers: Default::default(),
             route_refresh_peers: Default::default(),

@@ -476,6 +476,108 @@ async fn truncated_optional_parameters_are_open_error_unspecific() {
     }
 }
 
+/// An OPEN in the RFC 9072 §2 extended encoding: Non-Ext OP Len., Non-Ext OP
+/// Type (255), the two-octet Extended Opt. Parm. Length, then parameters whose
+/// own lengths have two octets.
+fn extended_open(non_ext_len: u8, params: &[u8]) -> Vec<u8> {
+    let mut rest = vec![255];
+    rest.extend(u16::try_from(params.len()).unwrap().to_be_bytes());
+    rest.extend(params);
+    frame(OPEN, &open_body(4, non_ext_len, &rest))
+}
+
+/// RFC 9072 §3: a speaker without that specification "will not recognize that
+/// type code by definition", and "is expected to close the connection with a
+/// NOTIFICATION with an error code of "OPEN Message Error" and an error
+/// subcode of "Unsupported Optional Parameters"". §2 has the Non-Ext OP Len.
+/// "ignored on receipt", so it says nothing about how many octets follow; a
+/// sender SHOULD make it 255 and "MUST NOT" make it 0.
+#[tokio::test]
+async fn an_extended_format_open_is_an_unsupported_optional_parameter() {
+    // One Capabilities parameter (type 2, length 6): Four-Octet AS 65002.
+    let capability = [2, 0, 6, 65, 4, 0, 0, 0xFD, 0xEA];
+    for bytes in [
+        extended_open(255, &capability),
+        // Fewer octets than follow, down to less than the Extended Length.
+        extended_open(9, &capability),
+        extended_open(1, &capability),
+        // "If the value of this field is zero, no Optional Parameters are
+        // present."
+        extended_open(255, &[]),
+    ] {
+        open_sent_rejects(
+            bytes,
+            NotificationError::OpenMessage(OpenMsgError::UnsupportedOptionalParameter),
+            &[],
+        )
+        .await;
+    }
+}
+
+/// RFC 9072 §2 reads the next octet only "if the one-octet Optional Parameters
+/// Length field ... is non-zero". After a zero there are no parameters, so the
+/// octets that follow are padding, which RFC 4271 §4.1 does not allow: "The
+/// Length field MUST have the smallest value required, given the rest of the
+/// message." (§6.1: Bad Message Length, with the Length: 29 + 3.)
+#[tokio::test]
+async fn a_zero_parameters_length_is_never_the_extended_format() {
+    open_sent_rejects(
+        frame(OPEN, &open_body(4, 0, &[255, 0, 0])),
+        NotificationError::MessageHeader(MsgHeaderError::BadMessageLength),
+        &[0, 32],
+    )
+    .await;
+}
+
+/// RFC 4271 §6.2, as above, for a capability one octet longer than its RFC
+/// defines. Lengths: Multiprotocol 4 (RFC 4760 §8), Route Refresh 0 (RFC 2918
+/// §2), Extended Message 0 (RFC 8654 §3), BGP Role 1 (RFC 9234 §4.1),
+/// Four-Octet AS 4 (RFC 6793 §3).
+#[tokio::test]
+async fn an_overlong_capability_is_open_error_unspecific() {
+    for capability in [
+        &[1, 5, 0, 1, 0, 1, 0][..],
+        &[2, 1, 0],
+        &[6, 1, 0],
+        &[9, 2, 0, 0],
+        &[65, 5, 0, 0, 0xFD, 0xEA, 0],
+    ] {
+        open_sent_rejects(
+            open_with_capabilities(capability),
+            NotificationError::OpenMessage(OpenMsgError::Unknown(0)),
+            &[],
+        )
+        .await;
+    }
+}
+
+/// RFC 4271 §6.1: "If the Marker field of the message header is not as
+/// expected, then a synchronization error has occurred and the Error Subcode
+/// MUST be set to Connection Not Synchronized." Without synchronization the
+/// octets in the Length position are not a Length, whatever they say: over the
+/// maximum, under the minimum, or valid with the rest of the message missing.
+#[tokio::test]
+async fn a_bad_marker_is_not_synchronized_whatever_the_length_says() {
+    for length in [5000_u16, 18, 4096] {
+        let mut header = vec![0; 16];
+        header.extend(length.to_be_bytes());
+        header.push(OPEN);
+        open_sent_rejects(
+            header,
+            NotificationError::MessageHeader(MsgHeaderError::ConnectionNotSynchronized),
+            &[],
+        )
+        .await;
+    }
+    // What a mistaken port answers with.
+    open_sent_rejects(
+        b"HTTP/1.1 400 Bad Request\r\n\r\n".to_vec(),
+        NotificationError::MessageHeader(MsgHeaderError::ConnectionNotSynchronized),
+        &[],
+    )
+    .await;
+}
+
 /// RFC 4271 §6.1: "if the Length field of an OPEN message is less than the
 /// minimum length of the OPEN message" (29, §4.2), "the Error Subcode MUST be
 /// set to Bad Message Length. The Data field MUST contain the erroneous Length

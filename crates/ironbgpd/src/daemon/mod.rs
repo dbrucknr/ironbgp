@@ -136,6 +136,8 @@ mod as_content_tests;
 #[cfg(test)]
 mod fib_change_tests;
 #[cfg(test)]
+mod ignored_nlri_tests;
+#[cfg(test)]
 mod ingress_drop_tests;
 #[cfg(test)]
 mod ipv4_afi_gate_tests;
@@ -341,7 +343,9 @@ use import::{
     ImportPipeline, ImportTally, RibEffects, import_announcement, import_ineligible,
     reapply_import_policy_except, retire_routes, withdraw_route,
 };
-use ingress::{Disposition, IngressDrop, IngressGate, ReflectionLoop, treat_as_withdraw};
+use ingress::{
+    Disposition, IgnoredNlri, IngressDrop, IngressGate, ReflectionLoop, treat_as_withdraw,
+};
 use max_prefix_cease::max_prefix_cease;
 use peering::{
     config_peer_type, effective_confederation_member, effective_role, effective_session_as,

@@ -244,8 +244,16 @@ locks for ≈ 1.9 ms. The price is memory — old and new tables coexist during 
 | Unrecognized protocol version during version negotiation (§7) | Error Report 4 "Unsupported Protocol Version", drop the session; data and serial are left alone |
 | Unrecognized protocol version after negotiation, or a malformed PDU of the other version (§7) | Error Report 8, drop the session; data and serial are left alone |
 | Serial Notify of an unrecognized version during negotiation (§7) | ignored, the session continues |
-| Any broken Error Report (bad lengths, bad UTF-8, unknown version) | **no** Error Report (§5.11), drop the session; data and serial are left alone |
+| Known PDU type where it is not allowed: a query from the cache, a payload PDU outside an answer, a stray Cache Reset or Cache Response (§12 names no code for it) | Error Report 0 "Corrupt Data" carrying the PDU, drop the session; VRPs kept, next query is a Reset Query |
+| Router Key in a version 0 session (RFC 6810 has no such type) | as an unknown PDU type |
+| Any broken Error Report (bad lengths, bytes after its text, bad UTF-8, unknown version) | **no** Error Report (§5.11), drop the session; data and serial are left alone |
 | An answer that would stage more than `max_answer_records` records (default 2 000 000) before its End of Data | Error Report 1 "Internal Error" with no PDU copied (§12, §5.11), drop the session; nothing of that answer is published, the completed data and serial are left alone and still expire when their own End of Data said, and the next query resumes from that serial |
+
+**Delivering an Error Report.** A connection closed with unread input is reset, and the
+reset can destroy the report on its way to a cache that is still sending. So after an
+Error Report the client ends its own direction and discards what still arrives until the
+cache closes, for at most 1 s. The session already counts as failed by then, and the
+Retry Interval is already running.
 
 **Which records are accepted.** A Prefix PDU decodes straight into a `Vrp<A>`
 (`src/vrp.rs`), whose only constructor requires `prefix_len <= max_len <=` the family
@@ -314,6 +322,13 @@ session is idle between queries. On a timeout the client drops the connection wi
 Error Report, keeps its data and serial, retries after the Retry Interval, and
 `status().last_error` says what stalled. See `DECISIONS.md` ADR-029.
 
+**A connection that dies while idle.** TCP keep-alive (RFC 8210 §9, a SHOULD) is on: the
+kernel probes after 60 s of silence, every 10 s, and ends the connection after 6
+unanswered probes, about two minutes in all. The operating system's own times are not
+used, because Linux waits two hours before the first probe. The client then treats it as
+any lost connection: data and serial kept, retry after the Retry Interval. If keep-alive
+cannot be set, it logs a warning and carries on.
+
 **A cache that never finishes an answer.** The deadlines above bound silence, not size. The
 records one answer stages are bounded by `RtrConfig::max_answer_records`: the distinct
 records of a full load, or the distinct records an update mentions, so a record repeated in
@@ -328,10 +343,6 @@ larger cannot update this router until the bound is raised. Before that, an answ
 reaches three quarters of the bound (1 500 000 at the default) logs one WARN giving the room
 left, and `status().largest_answer_records`, set against `status().max_answer_records`, says
 how close any answer has come. See `DECISIONS.md` ADR-077.
-
-**Not (yet) handled** — tracked separately: an Error Report for a well-formed PDU that
-arrives where it is not allowed and a few wrong Lengths the decoder still accepts (#229),
-and TCP keep-alive (RFC 8210 §9 SHOULD).
 
 **Scope.** Protocol versions 0 and 1 only (version 2 is an Internet-Draft), over plain
 TCP only, to a single cache: no TCP-AO, SSH or TLS transport and no failover between

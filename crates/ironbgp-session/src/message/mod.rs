@@ -38,6 +38,7 @@ mod update;
 pub use asn_width::AsnWidth;
 pub use decode_failure::{DecodeFailure, DecodeFailureClass};
 pub use error::CodecError;
+pub(crate) use header::MARKER;
 pub use header::{MAX_LEN, MAX_LEN_EXTENDED, MessageType};
 pub use notification::{
     CeaseError, MsgHeaderError, NotificationError, NotificationMessage, OpenMsgError,
@@ -92,6 +93,11 @@ impl<'a> Cursor<'a> {
         let v = self.data[self.pos];
         self.pos += 1;
         Ok(v)
+    }
+
+    /// The next octet, without consuming it.
+    fn peek_u8(&self) -> Option<u8> {
+        self.data.get(self.pos).copied()
     }
 
     fn read_u16(&mut self) -> Result<u16, CodecError> {

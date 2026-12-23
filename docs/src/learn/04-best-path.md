@@ -7,14 +7,14 @@
 **TL;DR**
 
 1. For each prefix, every peer can offer one candidate route; ironbgp picks exactly one, the best path.
-2. It walks a fixed tie-break ladder (RFC 4271 §9.1.2.2, plus RFC 4456 and two local additions) and stops at the first rung that separates the candidates.
+2. It walks a fixed tie-break ladder (RFC 4271 §9.1.2.2, plus RFC 4456 and one local addition) and stops at the first rung that separates the candidates.
 3. The ladder must give the same answer whatever order the candidates arrive in; two of its trickiest rules exist only to guarantee that.
 
 **What you'll be able to do after this**
 
 - Recite the ladder in ironbgp's order and name the RFC clause behind each rung.
 - Work out the winner among a handful of candidates by hand, and check yourself against the unit tests.
-- Name the two rungs that are ironbgp's own choices rather than RFC steps, and the known gaps.
+- Name the rung that is ironbgp's own choice rather than an RFC step, and the known gaps.
 - Explain why MED is compared only within one neighbouring AS, and why that forces a grouped algorithm.
 
 ## The picture: the tie-break ladder
@@ -35,7 +35,6 @@ ladder is never consulted.
   rung 6   MED, same neighbouring AS  ── lowest wins (missing = 0)
   rung 3/7 where it came from         ── local > eBGP > iBGP = confed member
   rung 8   cost to reach the next hop ── lowest wins (if every cost is known)
-  rung 9   age, eBGP only             ── oldest wins        (not an RFC step)
   rung 10  BGP Identifier             ── lowest wins (ORIGINATOR_ID if present)
   rung 10a CLUSTER_LIST length        ── shortest wins
   rung 11  peer address               ── lowest wins: always decides
@@ -44,7 +43,7 @@ ladder is never consulted.
    one winner, recorded in the Loc-RIB
 ```
 
-The odd numbering (no 3 between 2 and 4; "3/7" after 6) is ironbgp's own,
+The odd numbering (no 3 between 2 and 4; "3/7" after 6; no 9) is ironbgp's own,
 kept stable so that code comments, tests and the
 [ironbgp-rib compliance table](../gen/rfc/ironbgp-rib.md) all agree.
 What counts is the *order*, and RFC 4271 §9.1.2.2 is explicit: "The criteria
@@ -132,19 +131,14 @@ determined, then this step should be skipped (equivalently, consider all
 routes to have equal costs)." See exercise 4.3 for why "for all of them"
 matters.
 
-**Rung 9: age, eBGP only.** Of two eBGP routes still tied, the one received
-earlier wins (`received_at`, Unix seconds). **This is not an RFC 4271 step.**
-The RFC goes from (e) straight to (f). The nearest standard, RFC 5004 §3, keeps
-the *currently selected* route instead, which is not always the oldest. Three
-consequences to know: two routes received in the same second tie here; a
-re-announcement builds a new route with a new timestamp, so "age" means "time
-since the last announcement"; and selection can depend on arrival timing. One
-exception is settled: RFC 5004 §3 says its rule "SHOULD NOT be applied when
-both paths are from peers with an identical BGP identifier" (parallel sessions
-with one router), so when two routes still in the running share a BGP
-Identifier the rung is skipped for all of them, as rung 8 is for an unknown
-cost. The open question is
-[#73](https://github.com/dbrucknr/ironbgp/issues/73).
+**There is no rung 9.** Until 2026-12-23 it preferred the older of two eBGP
+routes. RFC 4271 goes from (e) straight to (f), so it was removed
+([#73](https://github.com/dbrucknr/ironbgp/issues/73)): the winner depends on
+the candidates and their next hops, never on when they arrived. RFC 5004 §3
+describes an optional rule that ironbgp does not implement: keep the *currently
+selected* route of two external ones. Other daemons do something like it by
+default, which avoids a change of path at the price of a result that depends on
+history.
 
 **Rung 10: [BGP Identifier](../glossary.md#bgp-identifier)**, lowest wins
 (§9.1.2.2 (f)). The BGP Identifier is the 32-bit router ID each speaker sends
@@ -255,38 +249,34 @@ test best_path::tests::test_med_ignored_for_different_neighboring_as ... ok
 <details><summary>Answer</summary>
 
 Peer 1, despite its MED of 500. The neighbouring ASes differ, so rung 6 is
-skipped. Both routes are eBGP (`RouteBuilder` defaults to `External`), so rung 9
-compares their ages: they are normally built within the same second and tie
-(if a second boundary falls between them, peer 1's route, built first, is the
-older and wins there instead); neither has a BGP Identifier, so
-rung 10 ties; neither has a CLUSTER_LIST. Rung 11 decides: peer 1 has the
+skipped. Both routes are eBGP (`RouteBuilder` defaults to `External`) and
+neither has a BGP Identifier, so rung 10 ties; neither has a CLUSTER_LIST. Rung 11 decides: peer 1 has the
 lower address.
 
 </details>
 
-### Exercise 4.2: the rung that is not in the RFC
+### Exercise 4.2: does it matter who came first?
 
-**Read** `fn test_select_best_prefers_older_ebgp_route`. The older route comes
-from peer 2 (the higher address); the newer one from peer 1.
+**Read** `fn test_select_best_ignores_when_a_route_arrived`. Two eBGP routes are
+equal in every attribute. The one from peer 2 (the higher address) is a minute
+older; neither has a known BGP Identifier.
 
-**Predict** which wins under ironbgp, and which would win under strict
-RFC 4271 ordering, (a) through (g) only.
+**Predict** which wins, and what a daemon that applies RFC 5004 §3 could do
+instead.
 
 **Check.**
 
 ```console
-$ CARGO_BUILD_JOBS=4 cargo test -p ironbgp-rib --lib -- test_select_best_prefers_older_ebgp_route
-test best_path::tests::test_select_best_prefers_older_ebgp_route ... ok
+$ CARGO_BUILD_JOBS=4 cargo test -p ironbgp-rib --lib -- test_select_best_ignores_when_a_route_arrived
+test best_path::tests::test_select_best_ignores_when_a_route_arrived ... ok
 ```
 
 <details><summary>Answer</summary>
 
-ironbgp picks peer 2, the older route, at rung 9. Strict RFC 4271 ordering
-has no age step: with no BGP Identifiers known, (g) would pick peer 1, the
-lower address. This is a documented, still-open deviation
-([#73](https://github.com/dbrucknr/ironbgp/issues/73)).
-When you explain ironbgp's selection to someone who knows the RFC, say so
-up front.
+Peer 1, at rung 11: no rung reads the time, and it has the lower address. RFC
+5004 §3 would keep peer 2's route if that was already the best path. When you
+compare ironbgp with FRR or GoBGP, set those to RFC 4271's order first, or
+equal routes will come out differently.
 
 </details>
 
@@ -352,7 +342,7 @@ too, and reports the reason in its own words.
 
 ## You've got it if you can…
 
-- List the rungs in ironbgp's order, mark the two that are not RFC 4271 steps (locally originated first; oldest eBGP route), and give the RFC clause for each of the others.
+- List the rungs in ironbgp's order, mark the one that is not an RFC 4271 step (locally originated first), and give the RFC clause for each of the others.
 - Pick the winner of the worked example and of exercise 4.3 without looking, and explain why C's MED of 0 did not help it.
 - Explain to a reviewer why `select_best_among` groups by neighbouring AS before comparing, and why rung 8 is decided for the whole set.
 

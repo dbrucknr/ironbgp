@@ -129,6 +129,9 @@
 //                                                                      MP_UNREACH_NLRI or End-of-RIB. family: ipv4_unicast|
 //                                                                      ipv6_unicast|ipv4_multicast|ipv6_multicast|other;
 //                                                                      kind: announcement|withdrawal|end_of_rib
+//     ironbgpd_bgp_nlri_ignored_total{peer, reason}             — announced prefixes ignored for what they are, IPv4 and IPv6
+//                                                                      together; reason: semantic (multicast or reserved, RFC
+//                                                                      4271 §6.3). No series until the first
 //     ironbgpd_bgp_otc_leak_rejected_total{peer, afi}            — routes from the peer made ineligible as RFC 9234 §5 leaks
 //                                                                      (ingress 1 and 2), counted per decision (`otc_drops`)
 //     ironbgpd_bgp_otc_egress_blocked_total{peer, afi, reason}   — routes RFC 9234 §5 kept from the peer, per applied export
@@ -959,6 +962,17 @@ pub fn on_unnegotiated_discard(peer: IpAddr, family: &'static str, kind: &'stati
         "kind" => kind
     )
     .increment(1);
+}
+
+/// Increment `ironbgpd_bgp_nlri_ignored_total` for `count` announced prefixes
+/// from `peer`. `reason` is `semantic` (RFC 4271 §6.3, `daemon::ingress`).
+pub fn on_nlri_ignored(peer: IpAddr, reason: &'static str, count: usize) {
+    metrics::counter!(
+        "ironbgpd_bgp_nlri_ignored_total",
+        "peer" => peer.to_string(),
+        "reason" => reason
+    )
+    .increment(count as u64);
 }
 
 /// Increment `ironbgpd_bgp_otc_leak_rejected_total` for one route from `peer`
