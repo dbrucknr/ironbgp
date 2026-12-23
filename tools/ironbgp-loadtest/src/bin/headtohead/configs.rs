@@ -77,6 +77,8 @@ impl Kind {
         Self::Exabgp,
         Self::Rustybgp,
     ];
+    /// The daemons the reference mode compares.
+    pub const REFERENCE: [Self; 4] = [Self::Ironbgpd, Self::Bird, Self::Frr, Self::Gobgp];
 
     pub fn parse(s: &str) -> Result<Self, String> {
         Self::ALL
@@ -162,19 +164,7 @@ pub fn files(kind: Kind, s: &Setup) -> Vec<File> {
     match kind {
         Kind::Ironbgpd => vec![file("ironbgpd.toml", None, ironbgpd(s))],
         Kind::Bird => vec![file("bird.conf", Some("/etc/bird/bird.conf"), bird(s))],
-        Kind::Frr => {
-            let daemons = "bgpd=yes\nvtysh_enable=yes\nzebra_options=\"  -A 127.0.0.1 -s 90000000\"\n\
-                           mgmtd_options=\"  -A 127.0.0.1\"\nbgpd_options=\"   -A 127.0.0.1 -p 1179\"\n";
-            vec![
-                file("daemons", Some("/etc/frr/daemons"), daemons.into()),
-                file("frr.conf", Some("/etc/frr/frr.conf"), frr(s)),
-                file(
-                    "vtysh.conf",
-                    Some("/etc/frr/vtysh.conf"),
-                    "service integrated-vtysh-config\n".into(),
-                ),
-            ]
-        }
+        Kind::Frr => frr_files(frr(s)),
         // RustyBGP reads GoBGP's configuration format: the same file.
         Kind::Gobgp | Kind::Rustybgp => vec![file(
             "gobgpd.conf",
@@ -188,6 +178,21 @@ pub fn files(kind: Kind, s: &Setup) -> Vec<File> {
         ],
         Kind::Exabgp => unreachable!("ExaBGP runs outbound only (outbound.rs)"),
     }
+}
+
+/// The files FRR runs from, `conf` being its `frr.conf`.
+pub fn frr_files(conf: String) -> Vec<File> {
+    let daemons = "bgpd=yes\nvtysh_enable=yes\nzebra_options=\"  -A 127.0.0.1 -s 90000000\"\n\
+                   mgmtd_options=\"  -A 127.0.0.1\"\nbgpd_options=\"   -A 127.0.0.1 -p 1179\"\n";
+    vec![
+        file("daemons", Some("/etc/frr/daemons"), daemons.into()),
+        file("frr.conf", Some("/etc/frr/frr.conf"), conf),
+        file(
+            "vtysh.conf",
+            Some("/etc/frr/vtysh.conf"),
+            "service integrated-vtysh-config\n".into(),
+        ),
+    ]
 }
 
 pub fn ironbgpd(s: &Setup) -> String {

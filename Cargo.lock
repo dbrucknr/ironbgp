@@ -1936,6 +1936,7 @@ dependencies = [
  "ironbgp-types",
  "proptest",
  "routemap",
+ "socket2",
  "tokio",
  "tracing",
  "tracing-subscriber",

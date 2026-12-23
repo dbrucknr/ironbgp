@@ -13,6 +13,10 @@ use std::cell::Cell;
 /// append to the end of the enum conflict with one another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mutant {
+    /// A ROUTE-REFRESH does not stop a change back to the route the peer
+    /// holds from settling, so a route withdrawn as the pass goes by, and
+    /// back before its withdrawal is sent, is not sent again (#702).
+    RefreshLetsChangesSettle,
     // daemon/deferral.rs
     /// A selection step charges its budget for looking at a family before
     /// it knows the family has a prefix pending, as before #570: at a budget
@@ -105,6 +109,16 @@ pub(crate) enum Mutant {
     RestartWhenDetectionUnavailable,
     /// A first start (no restart marker) sets the first-open R bit.
     RestartWithoutMarker,
+
+    // daemon/ingress.rs
+    /// A multicast or reserved prefix is ignored on arrival but not when its
+    /// route is read back from the Adj-RIB-In.
+    IgnoredNlriNotRechecked,
+    /// An ignored multicast or reserved prefix is not counted in the metric.
+    IgnoredNlriUncounted,
+    /// A multicast or reserved prefix is imported like any other, as before
+    /// #529.
+    SemanticNlriAccepted,
 
     // daemon/mrai.rs
     /// A withdrawal inside the interval is held back like an announcement

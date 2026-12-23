@@ -266,6 +266,12 @@ pub struct PeerState {
     /// The same for an originated IPv6 route.
     #[cfg_attr(feature = "serde", serde(default))]
     pub originated_next_hop_v6: OriginatedNextHop,
+    /// True while the session is Established and the daemon's OPEN on it was
+    /// sent without capabilities, because the peer had refused them (RFC 5492
+    /// §3). It carries IPv4 unicast only and uses no capability. Always false
+    /// from a daemon that predates the field.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub opened_without_capabilities: bool,
 }
 
 /// A BGP route as the management API reports it.

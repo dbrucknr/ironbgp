@@ -279,6 +279,7 @@ impl DaemonState {
         if !nlris_v6.is_empty() {
             self.program_fib_v6(effects_v6);
             self.propagate_to_all_peers_v6(&nlris_v6);
+            self.emit_route_events_v6(&nlris_v6);
         }
         if !finished {
             self.own_addresses.walk = Some(walk);

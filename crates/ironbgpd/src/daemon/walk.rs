@@ -320,6 +320,13 @@ fn step<A: IpAddress>(
     queue.walk = Some(walk);
     if stepped.finished {
         queue.finish_walk(loc_rib.last_best_prefix());
+        // Answered, unless another ROUTE-REFRESH came during the pass: its own
+        // starts now.
+        if walk.mode == WalkMode::Refresh
+            && queue.walk.is_none_or(|next| next.mode != WalkMode::Refresh)
+        {
+            adj.end_refresh();
+        }
     }
     stepped
 }

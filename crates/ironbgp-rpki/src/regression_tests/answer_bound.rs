@@ -123,7 +123,8 @@ async fn a_full_load_past_the_limit_is_refused() {
     let (_, mut s) = h.accept().await;
     assert_eq!(query(&h, &mut s).await.1, Pdu::ResetQuery);
     send(&mut s, &Pdu::CacheResponse { session_id: 1 }).await;
-    // An endless answer: the client must stop reading it.
+    // An endless answer. The client may read on after refusing it, to let its
+    // Error Report through, but not keep any of it.
     let cache = async {
         for n in 0..65_536 {
             if write_pdu(&mut s, RtrVersion::V1, &record(n)).await.is_err() {

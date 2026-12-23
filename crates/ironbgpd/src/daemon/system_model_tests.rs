@@ -82,8 +82,7 @@
 //   received from an external peer "MUST be ignored" (§5.1.5). Then (a), the
 //   shortest AS_PATH, confederation segments not counted (RFC 5065 §5.3).
 //   The generator gives every (peer, variant) its own path length, so (a)
-//   always decides and the later tie-breakers (and the daemon's route-age
-//   step, which no RFC has) are deliberately out of scope. A locally
+//   always decides and the later tie-breakers are deliberately out of scope. A locally
 //   originated route has an empty path and degree 100.
 // - Advertisement, RFC 4271 §9.2 and §5.1.2, RFC 5065 §4.1: to an external
 //   peer the path with confederation segments removed and our public AS

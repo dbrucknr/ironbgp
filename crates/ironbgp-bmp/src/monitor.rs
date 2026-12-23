@@ -24,6 +24,7 @@ use crate::message::{
     BmpMessage, CommonHeader, DecodeError, Initiation, MessageType, MirrorTlv, PeerDownReason,
     PeerType, PeerUp, PerPeerHeader, Stat, Termination,
 };
+use crate::unknown_attrs::{UnknownAttributes, take_empty};
 use crate::update::{AppliedUpdate, UpdateError, UpdateResult, apply_update};
 
 // ── Keys ─────────────────────────────────────────────────────────────────────
@@ -82,6 +83,14 @@ pub enum RibKind {
     /// Post-policy Adj-RIB-In: L flag 1, O flag 0.
     AdjRibInPost,
     /// Pre-policy Adj-RIB-Out: L flag 0, O flag 1 (RFC 8671 §5.2).
+    ///
+    /// The one view whose routes may have mandatory attributes the router did
+    /// not know yet, sent zero or empty: "The BMP receiver will treat zero or
+    /// empty mandatory attributes as self-originated". Such a route has
+    /// [`PeerType::Local`](ironbgp_types::PeerType::Local) as its `peer_type`.
+    /// An empty next hop is `None`, an empty `ORIGIN` is INCOMPLETE. The rule
+    /// covers a zero next hop and an empty `AS_PATH`, but not an `ORIGIN` of
+    /// zero, which is a known value, IGP (RFC 4271 §5.1.1).
     AdjRibOutPre,
     /// Post-policy Adj-RIB-Out: L flag 1, O flag 1 (RFC 8671 §5.1).
     AdjRibOutPost,
@@ -796,8 +805,16 @@ impl RouterMonitor {
         // RFC 7606 §7.5, §7.9, §7.10: the monitored router judged a
         // malformed LOCAL_PREF, ORIGINATOR_ID or CLUSTER_LIST by the kind of
         // neighbor that sent it; so does this view of its Adj-RIB-In.
+        // RFC 8671 §5.2: in this view alone, a mandatory attribute may be
+        // empty.
+        let pre_policy_out = rib == RibKind::AdjRibOutPre;
+        let completed = pre_policy_out.then(|| take_empty(update)).flatten();
+        let (to_decode, unknown) = match &completed {
+            Some((pdu, unknown)) => (pdu.as_slice(), *unknown),
+            None => (update, UnknownAttributes::default()),
+        };
         let result = match BgpMessage::decode_with_limit_and_caps(
-            update,
+            to_decode,
             MAX_LEN_EXTENDED,
             asn_width,
             bgp_peer_type,
@@ -807,6 +824,7 @@ impl RouterMonitor {
                 msg,
                 header,
                 bgp_peer_type,
+                pre_policy_out.then_some(unknown),
                 &mut view.v4,
                 &mut view.v6,
             ),

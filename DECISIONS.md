@@ -1116,6 +1116,12 @@ jitter issue, #206.
   that a Graceful Restart candidate replaces (RFC 4724 §5) is not a duplicate's, and counts.
   Before, a peer that resolved the collision first had each attempt counted twice: 2 s, 8 s,
   32 s where 1 s, 2 s, 4 s was meant.
+- *2026-12-23 (#647):* the RFC 4486 §4 bound counts the same attempts. What it bounds is
+  "consecutive automatic retries", and a retry with two colliding connections is one. An attempt
+  whose own connection the peer refuses counts once, whether the peer refuses the candidate that
+  carries on too or that one fails otherwise, and not at all if it establishes. So the attempt that
+  reaches the bound waits for its candidate, at most the candidate's OPEN timeout, before the
+  session stops. As before, a refusal of the candidate alone does not count.
 - A lost session redials after about 1 s; a dial that then fails waits
   `connect_retry_time` in Active, accepting the peer's connection.
 - A peer that answers every OPEN with Administrative Shutdown stops being dialled after
@@ -8321,6 +8327,189 @@ limit should follow from this, not be raised to pass.
   `Mutant::StaleWithdrawalsUnbounded` (more owed than the bound), `Mutant::StaleWindowNeverCloses`
   (an UPDATE after End-of-RIB), and in `ironbgp-rib` `Mutant::StaleShadowsRoute` (a route
   announced again owes its withdrawal).
+
+---
+
+## ADR-107 — A peer that refuses the Capabilities parameter gets one OPEN without it, unless that would drop something configured
+
+**Date:** 2026-12-23
+**Status:** Accepted (issue #224; Graceful Restart by the owner's decision of 2026-12-23).
+
+### Context
+
+RFC 5492 §3: when an OPEN with the Capabilities parameter draws a NOTIFICATION with subcode
+Unsupported Optional Parameter, "the speaker SHOULD attempt to re-establish a BGP connection with
+the peer without sending to the peer the Capabilities Optional Parameter." ironbgp never did.
+
+A session without the parameter loses every capability at once and still reports Established. RFC
+4724 erratum 6217 (Held for Document Update) adds that a forged refusal can "downgrade the
+session". Whether to retry is ours to decide: erratum 3882 to RFC 5492, which asked for text saying
+so, was rejected because the clause "is a SHOULD, and thus an implementation decision".
+
+### Decision
+
+1. **One refusal, one OPEN without the parameter.** Only (2, 4) counts, received in `OpenSent` or
+   `OpenConfirm`, for an OPEN that carried the parameter. Every other OPEN carries it. The retry
+   waits the damped `IdleHoldTime`, so a peer that refuses both is offered them in turn, at most
+   once per second and falling to once per 60 s by default. A refusal of our OPEN on a collision
+   candidate counts too, unless the session's own connection is then established.
+2. **The capabilities are kept, and the session stays down, when a session without them would
+   not be the one configured:**
+   - the local or the expected peer AS number needs four octets (RFC 6793 §4.2.1: possible "only
+     if the NEW BGP speaker has a two-octet AS number");
+   - a BGP Role is configured (RFC 9234 §4.1: the speaker "MUST advertise the BGP Role
+     Capability"), strict mode or not;
+   - Graceful Restart lists a family with a non-zero Restart Time (an operator-policy choice;
+     see below);
+   - a capability is required of the peer, or the OPEN offers families without IPv4 unicast;
+   - the peer has established a session with our capabilities since the last `ManualStart`, so the
+     refusal does not show that it lacks support.
+3. **A session without our capabilities uses none of the peer's** (§3: "If either peer has not
+   advertised it, the capability cannot be used"): `SessionInfo::peer_capabilities` is empty.
+4. **It is visible for as long as it lasts**, because it can stay Established for months:
+   `PeerState.opened_without_capabilities`, a line in `ironbgp peer get` and a note in
+   `ironbgp peer list`, and the gauge `ironbgpd_bgp_session_without_capabilities{peer}`. Both
+   outcomes also log a WARN, at most once per attempt. The reason a retry was *declined* is only in
+   that WARN: such a session is not Established, and the session task reports nothing to the daemon
+   about one that is not.
+
+### What such a session loses
+
+Every capability `ironbgpd` offers a peer that qualifies for the retry:
+
+| Capability | Without it |
+|---|---|
+| Multiprotocol, IPv6 unicast (RFC 4760) | No IPv6 route in either direction |
+| Multiprotocol, IPv4 unicast | Nothing: IPv4 unicast is base BGP-4 |
+| Route Refresh (RFC 2918) | Neither side can ask for the table again; a new import policy cannot be applied by asking the peer to resend |
+| Four-octet AS (RFC 6793) | AS numbers are two octets on the wire: one above 65535 shows as AS_TRANS in `AS_PATH`, with the real path in `AS4_PATH` |
+| Extended Message (RFC 8654) | Messages are at most 4,096 octets |
+| Graceful Restart, no families (RFC 4724) | It retained nothing, so nothing is retained either way; the peer is not told we send End-of-RIB |
+
+`ironbgpd` offers IPv6 to every peer and has no setting that says one needs it, so treating it as
+required would switch the retry off altogether. A BGP Role and Graceful Restart with families are
+never lost this way: configuring either rules the retry out.
+
+### Graceful Restart: no retry, by the owner's decision
+
+RFC 4724 does not require staying down. §4.2 only says what the peer does if a session comes back
+without the capability: it "MUST immediately remove" the stale routes it holds from us. Declining
+the retry avoids that, but **not for long**: the same section has the peer delete them once the
+session has not been re-established within our Restart Time, so after `graceful_restart_time`
+seconds staying down protects nothing, and the peer has no session either. The rule also covers a
+peer that holds nothing, which is any peer that never supported capabilities.
+
+**Decided 2026-12-23: no retry.** In the first deployment the router is known to support
+capabilities, so a refusal there is a mistake or a forgery. One that came just after a crash, when
+this process has no memory of an earlier session, would have the router drop every block it is
+keeping. The next attempt with capabilities can still save them. The cost is that a peer that
+really cannot take capabilities stays down while Graceful Restart is configured for it.
+
+Not built: a per-peer choice between Graceful Restart *enabled* (retry, and report that nothing is
+retained) and *required* (no retry), the likely shape for general use. Allowing the retry always,
+after several refusals in a row, or once the Restart Time has passed were the other options.
+
+### When "the peer has accepted capabilities" is forgotten
+
+The evidence is one flag in the session's state machine, in memory only. It is cleared by a
+`ManualStart` from Idle (`StartPeer`, and the automatic restart after a maximum-prefix hold), and
+does not exist in a new state machine:
+
+- **a daemon restart** starts every session without it;
+- **the replacement of a dead session task** (ADR-032) is a new session, without it;
+- **removing and re-adding a peer** likewise.
+
+After any of these, one refusal is enough for one OPEN without capabilities, also from a peer that
+had accepted them. The guard therefore narrows the window for a forged refusal; it does not close
+it. TCP MD5 is what keeps others from sending one.
+
+### An OPEN without capabilities that fails for another reason
+
+It is used up when it is sent. If its connection then fails, or the peer closes it with any
+NOTIFICATION, the next OPEN carries the capabilities again: a peer that does not know them sees
+the full OPEN, refuses it once more, and gets the next one without. That costs one more refused
+connection and the damped wait, not the session. A dial that fails before an OPEN is sent uses
+nothing up.
+
+In a collision (RFC 4271 §6.8) both connections carry the same OPEN, so the one that survives has
+none either and the session goes on over it. If the peer closes the connection as a collision's loser
+and no other takes over here, the session starts again with the full OPEN, as above.
+
+### Options considered
+
+- **Stay without capabilities until an operator restarts the session.** Saves a refused attempt
+  per reconnect, but one forged or mistaken NOTIFICATION would then downgrade the peering for good.
+- **Always retry, as the RFC's text alone suggests.** Brings up sessions that break a MUST (Role)
+  or claim AS_TRANS, and has the peer drop at once what Graceful Restart was to keep a while longer.
+- **Never retry.** The previous behaviour: a plain RFC 4271 peer never comes up.
+
+### Consequences
+
+- A peer without capability support costs one refused connection before each session: about 3 s
+  after a stable one with the default `IdleHoldTime` (1 s, then 2 s).
+- With Graceful Restart configured, such a peer does not come up until it is turned off.
+- A peer that did accept capabilities and then really lost support stays down until its session is
+  started again.
+- TCP MD5, GTSM and the hold time are not capabilities and are unaffected.
+
+---
+
+## ADR-108 — Best-path selection has no age step: RFC 4271's order, and nothing else, breaks a tie
+
+**Date:** 2026-12-23
+**Status:** Accepted (owner decision 2026-12-23; issue #73).
+
+### Context
+
+Between two eBGP routes equal through interior cost, ironbgp preferred the one received earlier,
+before it compared BGP Identifiers. RFC 4271 §9.1.2.2 has no such step: "The criteria MUST be
+applied in the order specified", and (f), the BGP Identifier, follows (e), the interior cost.
+
+RFC 5004 §3 is the standard rule nearby: if neither path is eliminated before step (f), "we propose
+that the existing best path (Path A) be kept as the best path". The age step was taken for that
+rule and is not: it kept the *oldest* path, not the best one.
+
+Running the same events through ironbgpd, BIRD, FRR and GoBGP (#669) showed the difference. A is
+best; B arrives with a shorter path and becomes best; B then announces the prefix again with a path
+as long as A's. RFC 4271 chooses B if it has the lower identifier, and RFC 5004 chooses B in any
+case. ironbgpd chose A, because B's route was now the newer. It was the cause of all three of
+ironbgpd's differences in 51 scenarios.
+
+### Decision
+
+The step is removed. Selection is (a) to (g) of RFC 4271 §9.1.2.2, with what RFC 4456 §9 and RFC
+5065 §5.3 amend, and one local rule: a locally originated route comes first.
+
+The winner is therefore a function of the candidates and their next hops. When routes arrived, and
+in what order, never matters.
+
+### Options considered
+
+- **RFC 5004 §3 instead.** FRR and GoBGP come close to it by default, and it avoids changing path
+  for a new route that is no better. But the result depends on history, so two routers with the same
+  routes can differ, and a test cannot derive the winner from the routes alone. It also needs the
+  incumbent as an input, and two exceptions (confederation peers; peers with one BGP Identifier). It
+  can be added as a setting, off by default, if a deployment needs it.
+- **Keep the age step.** Follows neither RFC.
+
+### Consequences
+
+- **More changes of path in one case:** a new external route that ties with the best through (e) and
+  has the lower identifier now replaces it, and is announced to peers and written to the kernel. A
+  peer that flaps while it holds the lower identifier moves the path each time. Before, it did so
+  only when its route was the older.
+- RFC 5004 §4 describes route oscillations with MED and route reflection that its rule would stop.
+  The age step may have stopped some of them; nothing does now.
+- An upgrade changes the best path of prefixes that were decided by age.
+- `Route::received_at` is no longer read by any decision. It still separates otherwise equal
+  attribute sets (ADR-084), which costs memory for nothing: for #506.
+
+### Evidence
+
+`crates/ironbgp-rib/tests/decision_process.rs`: a reference model written from the RFC, compared with
+selection over random candidates with random times of receipt; the lower identifier wins whichever
+route came first; the best route announced again as an equal stays best. All of these fail with the
+step in place.
 
 ---
 

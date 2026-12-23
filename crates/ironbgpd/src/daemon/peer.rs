@@ -166,6 +166,7 @@ impl DaemonState {
         self.ipv6_capable_peers.remove(&peer_ip);
         self.unnegotiated_log.forget(peer_ip);
         self.displacements.forget(peer_ip);
+        self.ignored_nlri_log.forget(peer_ip);
         #[cfg(test)]
         let keep = super::mutants::active(super::mutants::Mutant::RibGaugesKeptOnRemoval);
         #[cfg(not(test))]
@@ -207,6 +208,7 @@ impl DaemonState {
         rib.originated_next_hop.remove(&peer_ip);
         rib.peer_roles.remove(&peer_ip);
         rib.negotiated_roles.remove(&peer_ip);
+        rib.opened_without_capabilities.remove(&peer_ip);
         self.refresh_confederation_members();
         // RFC 4724 §4.1: a permanently-removed peer can no longer block
         // release — unlike ordinary disconnect-with-reconnect-expected
@@ -534,6 +536,7 @@ impl DaemonState {
         // a new session logs its own first discard.
         self.unnegotiated_log.forget(peer_ip);
         self.displacements.forget(peer_ip);
+        self.ignored_nlri_log.forget(peer_ip);
 
         // RFC 4724 §4.1: each family's initial dump is independently gated
         // by the Restarting-Speaker selection-deferral state. A deferred
@@ -775,6 +778,7 @@ impl DaemonState {
             rib.eor_received.remove(&peer_ip);
             rib.eor_received_v6.remove(&peer_ip);
             rib.negotiated_roles.remove(&peer_ip);
+            rib.opened_without_capabilities.remove(&peer_ip);
             rib.gr_advertised_peers.remove(&peer_ip);
             rib.gr_peer_restarting.remove(&peer_ip);
         }
@@ -783,6 +787,7 @@ impl DaemonState {
         self.ipv6_capable_peers.remove(&peer_ip);
         self.unnegotiated_log.forget(peer_ip);
         self.displacements.forget(peer_ip);
+        self.ignored_nlri_log.forget(peer_ip);
         self.four_byte_peers.remove(&peer_ip);
         self.route_refresh_peers.remove(&peer_ip);
         self.rib_mut().gr_capable_peers.remove(&peer_ip);

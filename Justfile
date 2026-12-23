@@ -466,7 +466,7 @@ lab-judge *args:
     #!/usr/bin/env bash
     set -euo pipefail
     tag="ironbgp-lab:$(git rev-parse --short HEAD)$(git diff --quiet HEAD || echo -dirty)-$(date +%s)"
-    docker build --target ironbgpd -f tools/ironbgp-e2e/Dockerfile.ironbgpd -t "$tag" .
+    docker build --build-arg CARGO_PROFILE=release --target ironbgpd -f tools/ironbgp-e2e/Dockerfile.ironbgpd -t "$tag" .
     cargo run -q -p ironbgp-lab -- judge --speaker-image "$tag" {{args}}
 
 # The judge's negative controls: a passing baseline, then each mutant (drop,
@@ -477,8 +477,8 @@ lab-judge-controls *args:
     #!/usr/bin/env bash
     set -euo pipefail
     base="ironbgp-lab:$(git rev-parse --short HEAD)$(git diff --quiet HEAD || echo -dirty)-$(date +%s)"
-    docker build --target ironbgpd -f tools/ironbgp-e2e/Dockerfile.ironbgpd -t "$base" .
-    docker build --target ironbgpd --build-arg CARGO_FEATURES=ironbgpd/lab-mutants \
+    docker build --build-arg CARGO_PROFILE=release --target ironbgpd -f tools/ironbgp-e2e/Dockerfile.ironbgpd -t "$base" .
+    docker build --build-arg CARGO_PROFILE=release --target ironbgpd --build-arg CARGO_FEATURES=ironbgpd/lab-mutants \
         -f tools/ironbgp-e2e/Dockerfile.ironbgpd -t "$base-lab-mutants" .
     cargo run -q -p ironbgp-lab -- judge-controls --speaker-image "$base" \
         --mutant-image "$base-lab-mutants" {{args}}
@@ -680,6 +680,15 @@ headtohead mrt_file='' *args: headtohead-images
 headtohead-outbound *args: headtohead-images
     cargo build --release -p ironbgpd -p ironbgp-loadtest
     ./target/release/headtohead --mode outbound {{args}}
+
+# Linux and Docker. Method: tools/ironbgp-loadtest/HEADTOHEAD.md. Needs the
+# BIRD, FRR and GoBGP images of `just headtohead-images`. Extra arguments pass
+# through, e.g. `--scenario "best path"` or `--daemons ironbgpd,bird`.
+#
+# Scripted BGP events into ironbgpd, BIRD, FRR and GoBGP, each outcome compared with the RFCs
+headtohead-reference *args:
+    cargo build --release -p ironbgpd -p ironbgp-loadtest
+    ./target/release/headtohead --mode reference {{args}}
 
 # A seeded, synthetic multi-peer workload against a real ironbgpd, judged by
 # what the peers receive. Needs 127.0.0.2-9 (Linux has them; on macOS see

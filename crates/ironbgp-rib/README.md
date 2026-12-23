@@ -106,7 +106,6 @@ RFC 4271 §9.1. The step numbers are this crate's own, in the order applied;
 | 6 | `MED`, within one neighboring AS | lower (missing → treated as 0) |
 | 3/7 | Route source | locally originated > eBGP > iBGP = confederation member |
 | 8 | IGP cost to `NEXT_HOP`, per the oracle (RFC 4271 §9.1.2.2 (e)) | lower; skipped for the whole set if any remaining route's cost is unknown |
-| 9 | Route age (not an RFC 4271 step; see `RFC.md`) | oldest eBGP route (only when both candidates are eBGP) |
 | 10 | BGP Identifier, or `ORIGINATOR_ID` if the route carries one (RFC 4456 §9) | lower (unknown ranks after every known identifier) |
 | 10a | `CLUSTER_LIST` length (RFC 4456 §9; absent counts as 0) | shorter |
 | 11 | Peer IP address | lower (final tie-breaker) |

@@ -474,6 +474,7 @@ mod tests {
             peer_gr_restart_time: 0,
             configured_role: None,
             negotiated_role: None,
+            opened_without_capabilities: false,
             originated_next_hop_v6: ironbgp_client::types::OriginatedNextHop::default(),
             originated_next_hop_v4: ironbgp_client::types::OriginatedNextHop::default(),
         }

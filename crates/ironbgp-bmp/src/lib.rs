@@ -50,6 +50,7 @@ pub mod codec;
 pub mod message;
 pub mod monitor;
 pub mod station;
+mod unknown_attrs;
 mod update;
 
 pub use codec::{BmpCodec, FrameError};

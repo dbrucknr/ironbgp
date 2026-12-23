@@ -619,6 +619,7 @@ dependencies = [
  "ipnetx",
  "ironbgp-types",
  "routemap",
+ "socket2",
  "tokio",
  "tracing",
 ]
