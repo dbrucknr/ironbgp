@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use tonic::{Request, Response, Status};
 
 use ironbgp_policy::DefaultAction;
-use ironbgp_rib::PeerId;
+use ironbgp_rib::{PeerId, RouteRef};
 use ironbgp_types::{AsPathSegment, LocalPref, Med, NextHop, Origin, PeerType};
 
 use tokio::net::TcpListener;
@@ -131,15 +131,15 @@ fn proto_as_segment(seg: &AsPathSegment) -> AsSegment {
 pub(crate) fn route_to_proto(
     peer_id: PeerId,
     nlri: ironbgp_types::Nlri<Ipv4Addr>,
-    route: &ironbgp_rib::Route<Ipv4Addr>,
+    route: RouteRef<'_, Ipv4Addr>,
 ) -> Route {
-    let peer_address = if route.peer_type == PeerType::Local {
+    let peer_address = if route.peer_type() == PeerType::Local {
         "local".to_string()
     } else {
         peer_id.ip().to_string()
     };
 
-    let next_hop = match route.next_hop {
+    let next_hop = match route.next_hop() {
         Some(NextHop::V4(ip)) => ip.to_string(),
         Some(NextHop::V6(ip)) => ip.to_string(),
         Some(NextHop::V6WithLinkLocal { global, .. }) => global.to_string(),
@@ -147,7 +147,7 @@ pub(crate) fn route_to_proto(
     };
 
     let as_path: Vec<AsSegment> = route
-        .as_path
+        .as_path()
         .segments()
         .iter()
         .map(proto_as_segment)
@@ -177,12 +177,12 @@ pub(crate) fn route_to_proto(
     Route {
         prefix: nlri.to_string(),
         peer_address,
-        peer_type: proto_peer_type(route.peer_type),
+        peer_type: proto_peer_type(route.peer_type()),
         next_hop,
         as_path,
-        origin: proto_origin(route.origin),
-        local_pref: route.local_pref.map(LocalPref::as_u32),
-        med: route.med.map(Med::as_u32),
+        origin: proto_origin(route.origin()),
+        local_pref: route.local_pref().map(LocalPref::as_u32),
+        med: route.med().map(Med::as_u32),
         communities,
         large_communities,
         extended_communities,
@@ -381,15 +381,15 @@ fn refuse_oversized(response: &impl prost::Message, more: bool) -> Result<(), St
 pub(crate) fn route_v6_to_proto(
     peer_id: PeerId,
     nlri: ironbgp_types::Nlri<std::net::Ipv6Addr>,
-    route: &ironbgp_rib::Route<std::net::Ipv6Addr>,
+    route: RouteRef<'_, std::net::Ipv6Addr>,
 ) -> Route {
-    let peer_address = if route.peer_type == PeerType::Local {
+    let peer_address = if route.peer_type() == PeerType::Local {
         "local".to_string()
     } else {
         peer_id.ip().to_string()
     };
 
-    let next_hop = match route.next_hop {
+    let next_hop = match route.next_hop() {
         Some(NextHop::V4(ip)) => ip.to_string(),
         Some(NextHop::V6(ip)) => ip.to_string(),
         Some(NextHop::V6WithLinkLocal { global, .. }) => global.to_string(),
@@ -397,7 +397,7 @@ pub(crate) fn route_v6_to_proto(
     };
 
     let as_path: Vec<AsSegment> = route
-        .as_path
+        .as_path()
         .segments()
         .iter()
         .map(proto_as_segment)
@@ -427,12 +427,12 @@ pub(crate) fn route_v6_to_proto(
     Route {
         prefix: nlri.to_string(),
         peer_address,
-        peer_type: proto_peer_type(route.peer_type),
+        peer_type: proto_peer_type(route.peer_type()),
         next_hop,
         as_path,
-        origin: proto_origin(route.origin),
-        local_pref: route.local_pref.map(LocalPref::as_u32),
-        med: route.med.map(Med::as_u32),
+        origin: proto_origin(route.origin()),
+        local_pref: route.local_pref().map(LocalPref::as_u32),
+        med: route.med().map(Med::as_u32),
         communities,
         large_communities,
         extended_communities,
@@ -1169,7 +1169,7 @@ impl RibService for RibServiceImpl {
                     });
                     RouteResponse {
                         found: true,
-                        route: Some(route_to_proto(peer_id, route.nlri, route)),
+                        route: Some(route_to_proto(peer_id, route.nlri(), route)),
                     }
                 }
                 None => RouteResponse {
@@ -1188,7 +1188,7 @@ impl RibService for RibServiceImpl {
                     });
                     RouteResponse {
                         found: true,
-                        route: Some(route_v6_to_proto(peer_id, route.nlri, route)),
+                        route: Some(route_v6_to_proto(peer_id, route.nlri(), route)),
                     }
                 }
                 None => RouteResponse {
@@ -1363,14 +1363,14 @@ impl RibService for RibServiceImpl {
                 .candidates(&nlri)
                 .into_iter()
                 .flatten()
-                .map(|(peer_id, route)| route_to_proto(peer_id, route.nlri, route))
+                .map(|(peer_id, route)| route_to_proto(peer_id, route.nlri(), route))
                 .collect(),
             Key::V6(nlri) => snap
                 .loc_rib_v6
                 .candidates(&nlri)
                 .into_iter()
                 .flatten()
-                .map(|(peer_id, route)| route_v6_to_proto(peer_id, route.nlri, route))
+                .map(|(peer_id, route)| route_v6_to_proto(peer_id, route.nlri(), route))
                 .collect(),
         };
 
@@ -1696,14 +1696,14 @@ fn originations(
         let nlri = route.nlri.masked();
         changes.originate(
             StoreKey::v4(nlri),
-            &route_to_proto(local, nlri, route).encode_to_vec(),
+            &route_to_proto(local, nlri, route.view()).encode_to_vec(),
         );
     }
     for route in v6 {
         let nlri = route.nlri.masked();
         changes.originate(
             StoreKey::v6(nlri),
-            &route_v6_to_proto(local, nlri, route).encode_to_vec(),
+            &route_v6_to_proto(local, nlri, route.view()).encode_to_vec(),
         );
     }
     changes
@@ -1732,7 +1732,7 @@ fn originations_in_order(
                 keys.push(StoreKey::v4(nlri));
                 changes.originate(
                     StoreKey::v4(nlri),
-                    &route_to_proto(local, nlri, route).encode_to_vec(),
+                    &route_to_proto(local, nlri, route.view()).encode_to_vec(),
                 );
             }
             Family::V6 => {
@@ -1741,7 +1741,7 @@ fn originations_in_order(
                 keys.push(StoreKey::v6(nlri));
                 changes.originate(
                     StoreKey::v6(nlri),
-                    &route_v6_to_proto(local, nlri, route).encode_to_vec(),
+                    &route_v6_to_proto(local, nlri, route.view()).encode_to_vec(),
                 );
             }
         }
@@ -3778,7 +3778,7 @@ mod tests {
         .peer_type(PeerType::External)
         .build();
 
-        let r = route_to_proto(peer("10.0.0.2"), n, &route);
+        let r = route_to_proto(peer("10.0.0.2"), n, route.view());
         assert_eq!(r.prefix, "192.168.0.0/24");
         assert_eq!(r.peer_address, "10.0.0.2");
         assert_eq!(r.next_hop, "10.0.0.1");
@@ -3801,7 +3801,7 @@ mod tests {
             .peer_type(PeerType::Internal)
             .build();
 
-        let r = route_to_proto(peer("10.0.0.3"), n, &route);
+        let r = route_to_proto(peer("10.0.0.3"), n, route.view());
         assert_eq!(r.local_pref, Some(200));
         assert_eq!(r.med, Some(100));
         assert_eq!(
@@ -3819,7 +3819,7 @@ mod tests {
             .large_community(lc)
             .build();
 
-        let r = route_to_proto(peer("10.0.0.2"), n, &route);
+        let r = route_to_proto(peer("10.0.0.2"), n, route.view());
         assert_eq!(r.large_communities.len(), 1);
         assert_eq!(r.large_communities[0].global_admin, 65000);
         assert_eq!(r.large_communities[0].local_data1, 1);
@@ -5394,7 +5394,7 @@ mod tests {
             .peer_type(PeerType::External)
             .build();
 
-        let r = route_to_proto(peer("10.0.0.2"), n, &route);
+        let r = route_to_proto(peer("10.0.0.2"), n, route.view());
         let agg = r.aggregator.expect("aggregator must be present");
         assert_eq!(agg.asn, 65000);
         assert_eq!(agg.address, "192.0.2.1");
@@ -5413,7 +5413,7 @@ mod tests {
             .peer_type(PeerType::External)
             .build();
 
-        let r = route_to_proto(peer("10.0.0.2"), n, &route);
+        let r = route_to_proto(peer("10.0.0.2"), n, route.view());
         assert_eq!(r.next_hop, "2001:db8::1");
     }
 
@@ -5430,7 +5430,7 @@ mod tests {
             .build();
 
         // V6WithLinkLocal renders as the global address.
-        let r = route_to_proto(peer("10.0.0.2"), n, &route);
+        let r = route_to_proto(peer("10.0.0.2"), n, route.view());
         assert_eq!(r.next_hop, "2001:db8::1");
     }
 
@@ -6039,7 +6039,7 @@ mod tests {
     fn test_route_v6_to_proto_basic_fields() {
         let n = nlri6("2001:db8::/32");
         let route = route_v6_igp(n, PeerType::External);
-        let r = route_v6_to_proto(peer6("10.0.0.2"), n, &route);
+        let r = route_v6_to_proto(peer6("10.0.0.2"), n, route.view());
         assert_eq!(r.prefix, "2001:db8::/32");
         assert_eq!(r.peer_address, "10.0.0.2");
         assert_eq!(r.next_hop, "2001:db8::1");
@@ -6054,7 +6054,7 @@ mod tests {
             .next_hop(NextHop::V4(Ipv4Addr::new(10, 0, 0, 1)))
             .peer_type(PeerType::External)
             .build();
-        let r = route_v6_to_proto(peer6("10.0.0.2"), n, &route);
+        let r = route_v6_to_proto(peer6("10.0.0.2"), n, route.view());
         assert_eq!(r.next_hop, "10.0.0.1");
     }
 
@@ -6068,7 +6068,7 @@ mod tests {
             .next_hop(NextHop::V6WithLinkLocal { global, link_local })
             .peer_type(PeerType::External)
             .build();
-        let r = route_v6_to_proto(peer6("10.0.0.2"), n, &route);
+        let r = route_v6_to_proto(peer6("10.0.0.2"), n, route.view());
         assert_eq!(r.next_hop, "2001:db8::1");
     }
 
@@ -6080,7 +6080,7 @@ mod tests {
             .aggregator(Aggregator::new(Asn::new(65001), Ipv4Addr::new(10, 0, 0, 1)))
             .peer_type(PeerType::External)
             .build();
-        let r = route_v6_to_proto(peer6("10.0.0.2"), n, &route);
+        let r = route_v6_to_proto(peer6("10.0.0.2"), n, route.view());
         let agg = r.aggregator.expect("aggregator must be set");
         assert_eq!(agg.asn, 65001);
         assert_eq!(agg.address, "10.0.0.1");
@@ -6100,7 +6100,7 @@ mod tests {
             .extended_community(ExtendedCommunity::from_bytes([0u8; 8]))
             .peer_type(PeerType::External)
             .build();
-        let r = route_v6_to_proto(peer6("10.0.0.2"), n, &route);
+        let r = route_v6_to_proto(peer6("10.0.0.2"), n, route.view());
         assert_eq!(r.communities.len(), 1);
         assert_eq!(r.large_communities.len(), 1);
         assert_eq!(r.extended_communities.len(), 1);

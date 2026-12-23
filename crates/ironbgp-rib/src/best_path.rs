@@ -12,12 +12,13 @@ use crate::{
     oracle::{AlwaysReachable, NextHopOracle},
     peer::PeerId,
     route::{EffectiveRouterId, Route},
+    route_ref::RouteRef,
 };
 
 /// Selects the best route from a set of candidates using the BGP decision
 /// process (RFC 4271 §9.1).
 ///
-/// Returns the winning `(PeerId, &Route)` pair, or `None` if the map is empty.
+/// Returns the winning `(PeerId, RouteRef)` pair, or `None` if the map is empty.
 ///
 /// # Decision steps implemented
 ///
@@ -93,7 +94,7 @@ use crate::{
 #[must_use]
 pub fn select_best<A: IpAddress, S: std::hash::BuildHasher>(
     candidates: &HashMap<PeerId, Route<A>, S>,
-) -> Option<(PeerId, &Route<A>)> {
+) -> Option<(PeerId, RouteRef<'_, A>)> {
     select_best_with_oracle(candidates, &AlwaysReachable)
 }
 
@@ -114,10 +115,10 @@ fn ip_addr<A: IpAddress>(address: A) -> IpAddr {
 /// own prefix. The one check selection makes, for a reader that must say why
 /// a route is not selected.
 #[must_use]
-pub fn next_hop_resolves<A: IpAddress>(route: &Route<A>, oracle: &dyn NextHopOracle) -> bool {
-    route.next_hop.as_ref().is_none_or(|nh| {
-        let prefix = route.nlri.prefix();
-        oracle.is_resolvable_for(nh, ip_addr(prefix.ip()), route.nlri.prefix_len())
+pub fn next_hop_resolves<A: IpAddress>(route: RouteRef<'_, A>, oracle: &dyn NextHopOracle) -> bool {
+    route.next_hop().is_none_or(|nh| {
+        let nlri = route.nlri();
+        oracle.is_resolvable_for(&nh, ip_addr(nlri.prefix().ip()), nlri.prefix_len())
     })
 }
 
@@ -163,8 +164,8 @@ pub fn next_hop_resolves<A: IpAddress>(route: &Route<A>, oracle: &dyn NextHopOra
 pub fn select_best_with_oracle<'a, A: IpAddress, S: std::hash::BuildHasher>(
     candidates: &'a HashMap<PeerId, Route<A>, S>,
     oracle: &dyn NextHopOracle,
-) -> Option<(PeerId, &'a Route<A>)> {
-    select_best_among(candidates.iter(), oracle)
+) -> Option<(PeerId, RouteRef<'a, A>)> {
+    select_best_among(candidates.iter().map(|(p, r)| (p, r.view())), oracle)
 }
 
 /// [`select_best_with_oracle`] over borrowed `(peer, route)` pairs, so a
@@ -173,13 +174,13 @@ pub fn select_best_with_oracle<'a, A: IpAddress, S: std::hash::BuildHasher>(
 /// order of `candidates`: the preference order is total.
 #[must_use]
 pub fn select_best_among<'a, A: IpAddress>(
-    candidates: impl IntoIterator<Item = (&'a PeerId, &'a Route<A>)>,
+    candidates: impl IntoIterator<Item = (&'a PeerId, RouteRef<'a, A>)>,
     oracle: &dyn NextHopOracle,
-) -> Option<(PeerId, &'a Route<A>)> {
+) -> Option<(PeerId, RouteRef<'a, A>)> {
     // Step 1: exclude routes with unreachable next-hops.
     let mut reachable: Set<Candidate<'a, A>> = candidates
         .into_iter()
-        .filter(|(_, route)| next_hop_resolves(route, oracle))
+        .filter(|(_, route)| next_hop_resolves(*route, oracle))
         .map(|(peer, route)| Candidate {
             peer,
             route,
@@ -198,12 +199,8 @@ pub fn select_best_among<'a, A: IpAddress>(
     // `prefer` would ask the oracle twice per comparison. The neighboring AS
     // likewise, which (c) and the grouping below read for every pair.
     for c in &mut reachable {
-        c.igp_metric = c
-            .route
-            .next_hop
-            .as_ref()
-            .and_then(|nh| oracle.igp_metric(nh));
-        c.neighbor = neighbor_as(&c.route.as_path);
+        c.igp_metric = c.route.next_hop().and_then(|nh| oracle.igp_metric(&nh));
+        c.neighbor = neighbor_as(c.route.as_path());
     }
 
     // RFC 4271 §9.1.2.2 (c): MED is only comparable within routes from the
@@ -310,7 +307,7 @@ type Set<T> = SmallVec<[T; INLINE_CANDIDATES]>;
 /// already looked up.
 struct Candidate<'a, A: IpAddress> {
     peer: &'a PeerId,
-    route: &'a Route<A>,
+    route: RouteRef<'a, A>,
     igp_metric: Option<u32>,
     neighbor: NeighborAs,
 }
@@ -340,13 +337,15 @@ fn contenders<'s, 'a, A: IpAddress>(set: &'s [Candidate<'a, A>]) -> Set<&'s Cand
     let mut left: Set<&Candidate<'a, A>> = set.iter().collect();
     // LOCAL_PREF, (a) and (b): keep the routes tied for best on each in turn.
     for step in [
-        |a: &Route<A>, b: &Route<A>| {
-            a.local_pref
+        |a: RouteRef<'_, A>, b: RouteRef<'_, A>| {
+            a.local_pref()
                 .unwrap_or(LocalPref::DEFAULT)
-                .cmp(&b.local_pref.unwrap_or(LocalPref::DEFAULT))
+                .cmp(&b.local_pref().unwrap_or(LocalPref::DEFAULT))
         },
-        |a: &Route<A>, b: &Route<A>| b.as_path.path_length().cmp(&a.as_path.path_length()),
-        |a: &Route<A>, b: &Route<A>| b.origin.cmp(&a.origin),
+        |a: RouteRef<'_, A>, b: RouteRef<'_, A>| {
+            b.as_path().path_length().cmp(&a.as_path().path_length())
+        },
+        |a: RouteRef<'_, A>, b: RouteRef<'_, A>| b.origin().cmp(&a.origin()),
     ] {
         let Some(best) = left
             .iter()
@@ -360,7 +359,7 @@ fn contenders<'s, 'a, A: IpAddress>(set: &'s [Candidate<'a, A>]) -> Set<&'s Cand
     // (c): "if (neighborAS(m) == neighborAS(n)) and (MED(n) < MED(m)) remove
     // route m", with a missing MED as 0 and `neighborAS` as [`neighbor_as`],
     // as in `prefer_before_cost`.
-    let med = |c: &Candidate<'a, A>| c.route.med.map_or(0, ironbgp_types::Med::as_u32);
+    let med = |c: &Candidate<'a, A>| c.route.med().map_or(0, ironbgp_types::Med::as_u32);
     let snapshot = left.clone();
     left.retain(|m| {
         !snapshot
@@ -368,8 +367,12 @@ fn contenders<'s, 'a, A: IpAddress>(set: &'s [Candidate<'a, A>]) -> Set<&'s Cand
             .any(|n| n.neighbor == m.neighbor && med(n) < med(m))
     });
     // (d) and local origin: keep the best source type.
-    if let Some(best) = left.iter().map(|c| peer_type_rank(c.route.peer_type)).max() {
-        left.retain(|c| peer_type_rank(c.route.peer_type) == best);
+    if let Some(best) = left
+        .iter()
+        .map(|c| peer_type_rank(c.route.peer_type()))
+        .max()
+    {
+        left.retain(|c| peer_type_rank(c.route.peer_type()) == best);
     }
     left
 }
@@ -404,32 +407,40 @@ fn prefer<A: IpAddress>(
     let metric = |r: &Route<A>| r.next_hop.as_ref().and_then(|nh| oracle.igp_metric(nh));
     // For two routes the set rule and the pairwise one agree: the cost step
     // is skipped if either cost is unknown.
-    prefer_metrics(peer_a, a, metric(a), peer_b, b, metric(b), true)
+    prefer_metrics(
+        peer_a,
+        a.view(),
+        metric(a),
+        peer_b,
+        b.view(),
+        metric(b),
+        true,
+    )
 }
 
 /// The steps before interior cost — 2, 4, 5, 6 and 3/7 (`LOCAL_PREF`, RFC
 /// 4271 §9.1.2.2 (a)–(d)) — as a pairwise order. Shared by the comparison and
 /// by [`contenders`], so the two cannot disagree about which routes reach
 /// step 8.
-fn prefer_before_cost<A: IpAddress>(a: &Route<A>, b: &Route<A>) -> Ordering {
+fn prefer_before_cost<A: IpAddress>(a: RouteRef<'_, A>, b: RouteRef<'_, A>) -> Ordering {
     // Step 2: Highest LOCAL_PREF, the degree of preference (RFC 4271 §9.1.1,
     // §9.1.2); missing is treated as the conventional default of 100.
     let lp = a
-        .local_pref
+        .local_pref()
         .unwrap_or(LocalPref::DEFAULT)
-        .cmp(&b.local_pref.unwrap_or(LocalPref::DEFAULT));
+        .cmp(&b.local_pref().unwrap_or(LocalPref::DEFAULT));
     if lp != Ordering::Equal {
         return lp; // higher LOCAL_PREF → Greater → preferred
     }
 
     // Step 4: Shortest AS path length (RFC 4271 §9.1.2.2 (a)).
-    let path_len = b.as_path.path_length().cmp(&a.as_path.path_length());
+    let path_len = b.as_path().path_length().cmp(&a.as_path().path_length());
     if path_len != Ordering::Equal {
         return path_len; // reverse: shorter path_len(a) → Greater → preferred
     }
 
     // Step 5: Lowest ORIGIN value (RFC 4271 §9.1.2.2 (b)).
-    let origin = b.origin.cmp(&a.origin);
+    let origin = b.origin().cmp(&a.origin());
     if origin != Ordering::Equal {
         return origin; // reverse: lower origin → Greater → preferred
     }
@@ -439,9 +450,9 @@ fn prefer_before_cost<A: IpAddress>(a: &Route<A>, b: &Route<A>) -> Ordering {
     // neighboring AS ([`neighbor_as`]; the local AS for an empty or
     // confederation-only path). Routes from different ASes skip this step —
     // MED is not a meaningful cross-AS metric.
-    if neighbor_as(&a.as_path) == neighbor_as(&b.as_path) {
-        let med_a = a.med.map_or(0, ironbgp_types::Med::as_u32);
-        let med_b = b.med.map_or(0, ironbgp_types::Med::as_u32);
+    if neighbor_as(a.as_path()) == neighbor_as(b.as_path()) {
+        let med_a = a.med().map_or(0, ironbgp_types::Med::as_u32);
+        let med_b = b.med().map_or(0, ironbgp_types::Med::as_u32);
         let med = med_b.cmp(&med_a);
         if med != Ordering::Equal {
             return med; // reverse: lower MED → Greater → preferred
@@ -455,7 +466,7 @@ fn prefer_before_cost<A: IpAddress>(a: &Route<A>, b: &Route<A>) -> Ordering {
     // with Internal here, which `PeerType`'s derived `Ord` cannot express
     // (it has its own, unrelated discriminant). Use an explicit rank
     // instead of comparing the enum directly.
-    let session = peer_type_rank(a.peer_type).cmp(&peer_type_rank(b.peer_type));
+    let session = peer_type_rank(a.peer_type()).cmp(&peer_type_rank(b.peer_type()));
     if session != Ordering::Equal {
         return session;
     }
@@ -480,10 +491,10 @@ fn prefer_before_cost<A: IpAddress>(a: &Route<A>, b: &Route<A>) -> Ordering {
 /// up once per candidate (see [`select_best_among`]).
 fn prefer_metrics<A: IpAddress>(
     peer_a: &PeerId,
-    a: &Route<A>,
+    a: RouteRef<'_, A>,
     metric_a: Option<u32>,
     peer_b: &PeerId,
-    b: &Route<A>,
+    b: RouteRef<'_, A>,
     metric_b: Option<u32>,
     use_cost: bool,
 ) -> Ordering {
@@ -541,13 +552,12 @@ impl TieBreakKey {
     /// (checked by `reflection_tests::prop_tie_break_key_matches_route_accessors`),
     /// but dereferences the boxed rare attributes once instead of twice.
     #[inline]
-    fn of<A: IpAddress>(route: &Route<A>) -> Self {
+    fn of<A: IpAddress>(route: RouteRef<'_, A>) -> Self {
         let (originator_id, cluster_list_len) = route
-            .rare
-            .as_deref()
+            .rare()
             .map_or((None, 0), |r| (r.originator_id, r.cluster_list.len()));
         Self {
-            router_id: EffectiveRouterId::for_route(route.peer_bgp_id, originator_id),
+            router_id: EffectiveRouterId::for_route(route.peer_bgp_id(), originator_id),
             cluster_list_len,
         }
     }
@@ -656,7 +666,7 @@ mod prop_tests {
                 .local_pref(LocalPref::new(lp_b)).build());
 
             let (winner, winning_route) = select_best(&candidates).unwrap();
-            let winning_lp = winning_route.local_pref.unwrap().as_u32();
+            let winning_lp = winning_route.local_pref().unwrap().as_u32();
 
             prop_assert!(winning_lp >= lp_a, "winner LP {} < lp_a {}", winning_lp, lp_a);
             prop_assert!(winning_lp >= lp_b, "winner LP {} < lp_b {}", winning_lp, lp_b);
@@ -719,7 +729,7 @@ mod prop_tests {
                 .local_pref(LocalPref::new(100)).build());
 
             let (winner, winning_route) = select_best(&candidates).unwrap();
-            let winning_len = winning_route.as_path.path_length();
+            let winning_len = winning_route.as_path().path_length();
 
             prop_assert!(winning_len <= len_a,
                 "winner path len {} > len_a {}", winning_len, len_a);
@@ -752,10 +762,10 @@ mod prop_tests {
 
             let (winner, winning_route) = select_best(&candidates).unwrap();
 
-            prop_assert!(winning_route.origin <= origin_a,
-                "winner origin {:?} > origin_a {:?}", winning_route.origin, origin_a);
-            prop_assert!(winning_route.origin <= origin_b,
-                "winner origin {:?} > origin_b {:?}", winning_route.origin, origin_b);
+            prop_assert!(winning_route.origin() <= origin_a,
+                "winner origin {:?} > origin_a {:?}", winning_route.origin(), origin_a);
+            prop_assert!(winning_route.origin() <= origin_b,
+                "winner origin {:?} > origin_b {:?}", winning_route.origin(), origin_b);
 
             match origin_a.cmp(&origin_b) {
                 std::cmp::Ordering::Less => { prop_assert_eq!(winner, peer(1), "peer(1) has lower origin"); }
@@ -793,7 +803,7 @@ mod prop_tests {
             candidates.insert(peer(2), rb.build());
 
             let (winner, winning_route) = select_best(&candidates).unwrap();
-            let winning_med = winning_route.med.map_or(0, Med::as_u32);
+            let winning_med = winning_route.med().map_or(0, Med::as_u32);
 
             prop_assert!(winning_med <= eff_a,
                 "winner MED {} > eff_a {}", winning_med, eff_a);
@@ -1093,7 +1103,11 @@ mod prop_tests {
                 .map(|(i, c)| (peer(u8::try_from(i + 1).unwrap()), build(c)))
                 .collect();
             let cmp = |i: usize, j: usize| {
-                prefer_metrics(&cands[i].0, &cands[i].1, None, &cands[j].0, &cands[j].1, None, true)
+                prefer_metrics(
+                    &cands[i].0, cands[i].1.view(), None,
+                    &cands[j].0, cands[j].1.view(), None,
+                    true,
+                )
             };
             let n = cands.len();
             for i in 0..n {
@@ -1431,7 +1445,7 @@ mod tests {
         candidates.insert(peer(1), basic(Origin::Igp, 2, Some(200), None));
         candidates.insert(peer(2), basic(Origin::Igp, 2, Some(100), None));
         let (_, route) = select_best(&candidates).unwrap();
-        assert_eq!(route.local_pref, Some(LocalPref::new(200)));
+        assert_eq!(route.local_pref(), Some(LocalPref::new(200)));
     }
 
     // ── Step 7: eBGP preferred over iBGP (RFC 4271 §9.1) ─────────────────────
@@ -1658,7 +1672,7 @@ mod tests {
             peer(2),
             "RFC 9494 §1: a conventional-GR stale route keeps its LOCAL_PREF preference"
         );
-        assert_eq!(route.staleness, Staleness::GrStale);
+        assert_eq!(route.staleness(), Staleness::GrStale);
     }
 
     /// The reverse direction: a stale route with *lower* preference still
@@ -2350,7 +2364,7 @@ mod reflection_tests {
             if allocate_rare {
                 let _ = route.rare_mut(); // allocated but possibly all-default
             }
-            let key = super::TieBreakKey::of(&route);
+            let key = super::TieBreakKey::of(route.view());
             proptest::prop_assert_eq!(key.router_id, route.effective_router_id());
             proptest::prop_assert_eq!(key.cluster_list_len, route.cluster_list_len());
         }
@@ -2440,7 +2454,7 @@ mod cost_step_tests {
         let winners: Vec<PeerId> = permutations(cands)
             .iter()
             .map(|order| {
-                select_best_among(order.iter().map(|(p, r)| (p, r)), &MixedCostOracle)
+                select_best_among(order.iter().map(|(p, r)| (p, r.view())), &MixedCostOracle)
                     .unwrap()
                     .0
             })

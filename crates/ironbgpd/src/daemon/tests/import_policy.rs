@@ -75,7 +75,7 @@ fn test_policy_modifies_route_before_insert() {
     );
 
     let route = rib.best(&nlri("10.0.0.0/8")).unwrap();
-    assert_eq!(route.local_pref, Some(LP::new(200)));
+    assert_eq!(route.local_pref(), Some(LP::new(200)));
 }
 
 #[test]
@@ -150,7 +150,7 @@ fn test_peer_type_tagged_on_route() {
         PeerType::Internal,
     );
     let route = rib.best(&nlri("10.0.0.0/8")).unwrap();
-    assert_eq!(route.peer_type, PeerType::Internal);
+    assert_eq!(route.peer_type(), PeerType::Internal);
 }
 
 // ── Adj-RIB-In pre-policy store ───────────────────────────────────────────
@@ -208,7 +208,7 @@ fn test_adj_rib_in_stores_raw_attributes_before_policy_modification() {
     );
 
     assert_eq!(
-        rib.best(&nlri("10.0.0.0/8")).unwrap().local_pref,
+        rib.best(&nlri("10.0.0.0/8")).unwrap().local_pref(),
         Some(LP::new(200))
     );
     assert_eq!(ari.get(&nlri("10.0.0.0/8")).unwrap().local_pref, None);
@@ -337,7 +337,7 @@ fn test_reapply_applies_new_policy_modifications() {
         &accept_all(),
         PeerType::External,
     );
-    assert_eq!(rib.best(&nlri("10.0.0.0/8")).unwrap().local_pref, None);
+    assert_eq!(rib.best(&nlri("10.0.0.0/8")).unwrap().local_pref(), None);
 
     let mut new_policy: Policy<Route<Ipv4Addr>> = Policy::new(DefaultAction::Reject);
     new_policy.add_term(Term::new(
@@ -356,7 +356,7 @@ fn test_reapply_applies_new_policy_modifications() {
         &AlwaysReachable,
     );
     assert_eq!(
-        rib.best(&nlri("10.0.0.0/8")).unwrap().local_pref,
+        rib.best(&nlri("10.0.0.0/8")).unwrap().local_pref(),
         Some(LP::new(300))
     );
     assert_eq!(ari.get(&nlri("10.0.0.0/8")).unwrap().local_pref, None);
@@ -560,7 +560,7 @@ fn unchanged_route_is_stored_once_for_both_tables() {
     let in_adj = ari.get(&n).unwrap();
     let in_loc = rib.best(&n).unwrap();
     assert!(
-        std::ptr::eq(in_adj, in_loc),
+        in_adj.view().ptr_eq(in_loc),
         "one allocation for both tables"
     );
     assert_eq!(
@@ -596,9 +596,9 @@ fn policy_change_is_not_shared_with_the_adj_rib_in() {
     let n = nlri("10.0.0.0/8");
     let in_adj = ari.get(&n).unwrap();
     let in_loc = rib.best(&n).unwrap();
-    assert!(!std::ptr::eq(in_adj, in_loc));
+    assert!(!in_adj.view().ptr_eq(in_loc));
     assert_eq!(
-        in_loc.local_pref,
+        in_loc.local_pref(),
         Some(LP::new(200)),
         "post-policy in the Loc-RIB"
     );
@@ -631,5 +631,5 @@ fn reapplied_unchanged_route_is_stored_once() {
         &AlwaysReachable,
     );
     let n = nlri("10.0.0.0/8");
-    assert!(std::ptr::eq(ari.get(&n).unwrap(), rib.best(&n).unwrap()));
+    assert!(ari.get(&n).unwrap().view().ptr_eq(rib.best(&n).unwrap()));
 }

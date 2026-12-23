@@ -80,7 +80,7 @@ fn receive_one_update() -> (Vec<u32>, usize, usize) {
         .rib
         .loc_rib
         .best_routes()
-        .map(|(_, r)| r.received_at)
+        .map(|(_, r)| r.received_at())
         .collect();
     let out = &state.adj_ribs_out[&IpAddr::V4(RECEIVER)];
     (

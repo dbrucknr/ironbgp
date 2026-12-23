@@ -406,12 +406,12 @@ mod tests {
         adj.insert(Arc::clone(&shared));
         let _ = loc.insert(adj.peer(), shared, &AlwaysReachable);
         let n = nlri("10.0.0.0/8");
-        assert!(std::ptr::eq(adj.get(&n).unwrap(), loc.best(&n).unwrap()));
+        assert!(adj.get(&n).unwrap().view().ptr_eq(loc.best(&n).unwrap()));
 
         assert_eq!(adj.mark_all_stale(), 1);
         assert_eq!(adj.get(&n).unwrap().staleness, Staleness::GrStale);
         assert_eq!(
-            loc.best(&n).unwrap().staleness,
+            loc.best(&n).unwrap().staleness(),
             Staleness::Fresh,
             "Loc-RIB unchanged"
         );
@@ -436,15 +436,18 @@ mod tests {
         let (held_adj, held_loc) = (adj.clone(), loc.clone());
         let n = nlri("10.0.0.0/8");
 
-        let mut changed = loc.best(&n).unwrap().clone();
+        let mut changed = loc.best(&n).unwrap().to_route();
         changed.local_pref = Some(LocalPref::new(300));
         let _ = loc.insert(peer, changed, &AlwaysReachable);
         adj.mark_all_stale();
 
-        assert_eq!(loc.best(&n).unwrap().local_pref, Some(LocalPref::new(300)));
+        assert_eq!(
+            loc.best(&n).unwrap().local_pref(),
+            Some(LocalPref::new(300))
+        );
         assert_eq!(adj.get(&n).unwrap().staleness, Staleness::GrStale);
         assert_eq!(
-            held_loc.best(&n).unwrap().local_pref,
+            held_loc.best(&n).unwrap().local_pref(),
             None,
             "held Loc-RIB unchanged"
         );

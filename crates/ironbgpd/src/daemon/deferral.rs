@@ -819,7 +819,7 @@ impl DaemonState {
         if let Some(best) = self.rib.loc_rib.best(&nlri) {
             effects
                 .best
-                .push(BestPathChange::Announced(nlri, best.clone()));
+                .push(BestPathChange::Announced(nlri, best.to_route()));
         }
         if self.blackholes.v4.is_blackholed(&nlri) {
             effects.blackhole.push(BlackholeChange::Install(nlri));
@@ -869,7 +869,7 @@ impl DaemonState {
         if let Some(best) = self.rib.loc_rib_v6.best(&nlri) {
             effects
                 .best
-                .push(BestPathChange::Announced(nlri, best.clone()));
+                .push(BestPathChange::Announced(nlri, best.to_route()));
         }
         if self.blackholes.v6.is_blackholed(&nlri) {
             effects.blackhole.push(BlackholeChange::Install(nlri));

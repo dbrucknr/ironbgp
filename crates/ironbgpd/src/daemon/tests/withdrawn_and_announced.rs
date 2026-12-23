@@ -54,7 +54,7 @@ fn a_prefix_both_withdrawn_and_announced_is_announced() {
     let best = rib
         .best(&nlri("10.1.0.0/16"))
         .expect("the prefix must be announced, as if WITHDRAWN ROUTES did not name it");
-    assert_eq!(best.med, Some(Med::new(20)));
+    assert_eq!(best.med(), Some(Med::new(20)));
 }
 
 /// With an earlier route, the UPDATE replaces it: the new attributes stand.
@@ -83,7 +83,7 @@ fn a_prefix_both_withdrawn_and_announced_replaces_the_earlier_route() {
         .best(&nlri("10.1.0.0/16"))
         .expect("the prefix must still be announced");
     assert_eq!(
-        best.med,
+        best.med(),
         Some(Med::new(20)),
         "the UPDATE's attributes apply"
     );

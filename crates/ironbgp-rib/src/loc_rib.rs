@@ -14,6 +14,7 @@ use crate::{
     peer_slots::{PeerIdx, PeerSlots},
     resolution_watch::ResolutionWatch,
     route::Route,
+    route_ref::RouteRef,
 };
 
 /// Describes how the best path for a prefix changed after a `LocRib` mutation.
@@ -124,7 +125,7 @@ impl BestTransition {
 /// be tested without constructing a full [`LocRib`] with real route data.
 pub trait RibView<A: IpAddress> {
     /// Returns the current best route for `nlri`, or `None` if no route exists.
-    fn best(&self, nlri: &Nlri<A>) -> Option<&Route<A>>;
+    fn best(&self, nlri: &Nlri<A>) -> Option<RouteRef<'_, A>>;
 
     /// Returns the peer whose route is currently best for `nlri`.
     ///
@@ -138,7 +139,7 @@ pub trait RibView<A: IpAddress> {
 }
 
 impl<A: IpAddress> RibView<A> for LocRib<A> {
-    fn best(&self, nlri: &Nlri<A>) -> Option<&Route<A>> {
+    fn best(&self, nlri: &Nlri<A>) -> Option<RouteRef<'_, A>> {
         LocRib::best(self, nlri)
     }
 
@@ -215,7 +216,7 @@ type CandidateMap<A> = GrowingMap<CanonicalNlri<A>, Candidates<A>>;
 ///
 /// // peer_a wins — higher LOCAL_PREF
 /// assert_eq!(rib.best_peer(&nlri), Some(peer_a));
-/// assert_eq!(rib.best(&nlri).unwrap().local_pref, Some(LocalPref::new(200)));
+/// assert_eq!(rib.best(&nlri).unwrap().local_pref(), Some(LocalPref::new(200)));
 /// ```
 #[derive(Clone)]
 pub struct LocRib<A: IpAddress> {
@@ -315,12 +316,11 @@ impl<A: IpAddress> LocRib<A> {
         // link. Most updates re-announce through a next hop the prefix
         // already has, and the link they skip is an insert into a set as
         // large as the table (#522).
-        let linked =
-            next_hop.is_some_and(|nh| entry.routes().iter().any(|(_, r)| r.next_hop == Some(nh)));
+        let linked = next_hop.is_some_and(|nh| entry.uses(nh));
         let replaced = entry.upsert(idx, route).map(|old| old.next_hop);
         #[cfg(test)]
         let linked = if crate::mutants::active(crate::mutants::Mutant::LinkCheckSeesNewCandidate) {
-            next_hop.is_some_and(|nh| entry.routes().iter().any(|(_, r)| r.next_hop == Some(nh)))
+            next_hop.is_some_and(|nh| entry.uses(nh))
         } else {
             linked
         };
@@ -336,7 +336,7 @@ impl<A: IpAddress> LocRib<A> {
         };
         if let Some(Some(old)) = replaced
             && Some(old) != next_hop
-            && !entry.routes().iter().any(|(_, r)| r.next_hop == Some(old))
+            && !entry.uses(old)
         {
             self.watch.unlink(key, old);
         }
@@ -413,7 +413,7 @@ impl<A: IpAddress> LocRib<A> {
         // its win count taken back below, before any slot is assigned again.
         self.peers.remove(idx);
         if let Some(old) = removed.next_hop
-            && !entry.routes().iter().any(|(_, r)| r.next_hop == Some(old))
+            && !entry.uses(old)
         {
             self.watch.unlink(key, old);
         }
@@ -501,7 +501,7 @@ impl<A: IpAddress> LocRib<A> {
         let affected: Vec<CanonicalNlri<A>> = self
             .candidates
             .iter()
-            .filter(|(_, entry)| entry.routes().iter().any(|(p, _)| *p == idx))
+            .filter(|(_, entry)| entry.get(idx).is_some())
             .map(|(key, _)| *key)
             .collect();
         changes.extend(
@@ -520,7 +520,7 @@ impl<A: IpAddress> LocRib<A> {
 
     /// Returns the current best route for `nlri`, if any.
     #[must_use]
-    pub fn best(&self, nlri: &Nlri<A>) -> Option<&Route<A>> {
+    pub fn best(&self, nlri: &Nlri<A>) -> Option<RouteRef<'_, A>> {
         let key = CanonicalNlri::new(*nlri);
         self.candidates
             .get(&key)?
@@ -573,7 +573,7 @@ impl<A: IpAddress> LocRib<A> {
         let mut held: AHashMap<PeerIdx, usize> = AHashMap::new();
         for (_, entry) in self.candidates.iter() {
             for (peer, _) in entry.routes() {
-                *held.entry(*peer).or_insert(0) += 1;
+                *held.entry(peer).or_insert(0) += 1;
             }
         }
         self.peers.consistent_with(&held)?;
@@ -600,7 +600,7 @@ impl<A: IpAddress> LocRib<A> {
         let start = slice_start(round, self.candidates.len());
         for (_, entry) in self.candidates.iter().skip(start).take(SLICE) {
             for (peer, _) in entry.routes() {
-                self.peers.in_use_by_one_peer(*peer)?;
+                self.peers.in_use_by_one_peer(peer)?;
             }
         }
         Ok(())
@@ -628,7 +628,7 @@ impl<A: IpAddress> LocRib<A> {
     ///
     /// Useful for building `AdjRibOut` — iterate this, apply export policy,
     /// and insert accepted routes into the peer's outbound table.
-    pub fn best_routes(&self) -> impl Iterator<Item = (Nlri<A>, &Route<A>)> {
+    pub fn best_routes(&self) -> impl Iterator<Item = (Nlri<A>, RouteRef<'_, A>)> {
         self.best.after(None).filter_map(|key| {
             let (_, route) = self.candidates.get(&key)?.selected()?;
             Some((key.nlri(), route))
@@ -677,7 +677,7 @@ impl<A: IpAddress> LocRib<A> {
     /// and 129 for IPv6. Nothing in the daemon forwards through the Loc-RIB,
     /// so the table keeps no prefix tree for this (ADR-050).
     #[must_use]
-    pub fn longest_match(&self, addr: A) -> Option<&Route<A>> {
+    pub fn longest_match(&self, addr: A) -> Option<RouteRef<'_, A>> {
         (0..=A::BITS).rev().find_map(|len| {
             let nlri = Nlri::new(addr, len).ok()?;
             let entry = self.candidates.get(&CanonicalNlri::new(nlri))?;
@@ -687,7 +687,7 @@ impl<A: IpAddress> LocRib<A> {
 
     /// Returns `peer`'s candidate route for `nlri`, selected or not.
     #[must_use]
-    pub fn candidate_of(&self, nlri: &Nlri<A>, peer: PeerId) -> Option<&Route<A>> {
+    pub fn candidate_of(&self, nlri: &Nlri<A>, peer: PeerId) -> Option<RouteRef<'_, A>> {
         self.candidate(CanonicalNlri::new(*nlri), peer)
     }
 
@@ -695,14 +695,13 @@ impl<A: IpAddress> LocRib<A> {
     ///
     /// Useful for diagnostics and "show bgp detail" output.
     #[must_use]
-    pub fn candidates(&self, nlri: &Nlri<A>) -> Option<AHashMap<PeerId, &Route<A>>> {
+    pub fn candidates(&self, nlri: &Nlri<A>) -> Option<AHashMap<PeerId, RouteRef<'_, A>>> {
         let key = CanonicalNlri::new(*nlri);
-        let routes: AHashMap<PeerId, &Route<A>> = self
+        let routes: AHashMap<PeerId, RouteRef<'_, A>> = self
             .candidates
             .get(&key)?
             .routes()
-            .iter()
-            .map(|(p, r)| (self.peers.peer(*p), r.as_ref()))
+            .map(|(p, r)| (self.peers.peer(p), r))
             .collect();
         if routes.is_empty() {
             None
@@ -820,7 +819,7 @@ impl<A: IpAddress> LocRib<A> {
     }
 
     /// `peer`'s candidate for `key`, if it has one.
-    fn candidate(&self, key: CanonicalNlri<A>, peer: PeerId) -> Option<&Route<A>> {
+    fn candidate(&self, key: CanonicalNlri<A>, peer: PeerId) -> Option<RouteRef<'_, A>> {
         self.candidates.get(&key)?.get(self.peers.find(peer)?)
     }
 
@@ -879,7 +878,7 @@ fn change_in<A: IpAddress>(
             entry
                 .and_then(|e| e.get(winner))
                 .expect("a selected winner has a candidate")
-                .clone(),
+                .to_route(),
         ),
     }
 }
@@ -903,32 +902,28 @@ fn select<A: IpAddress>(
     // full-table load cost O(k²) per prefix. Each is compared with its
     // peer's address, which the final tie-breakers read (RFC 4271
     // §9.1.2.2), never its index, whose order means nothing.
-    let routes = entry.routes();
     #[cfg(test)]
-    let stand_ins: Vec<PeerId> = routes
-        .iter()
+    let stand_ins: Vec<PeerId> = entry
+        .routes()
         .map(|(p, _)| {
             if crate::mutants::active(crate::mutants::Mutant::SelectionComparesIndices) {
                 let n = u32::try_from(p.get()).expect("few peers");
                 PeerId::new(std::net::IpAddr::V4(std::net::Ipv4Addr::from(n)))
             } else {
-                *peers.peer_ref(*p)
+                *peers.peer_ref(p)
             }
         })
         .collect();
     #[cfg(test)]
     let id = |i: usize| &stand_ins[i];
     #[cfg(not(test))]
-    let id = |i: usize| peers.peer_ref(routes[i].0);
+    let id = |i: usize| peers.peer_ref(entry.peer_at(i));
     let winner = select_best_among(
-        routes
-            .iter()
-            .enumerate()
-            .map(|(i, (_, r))| (id(i), r.as_ref())),
+        entry.routes().enumerate().map(|(i, (_, r))| (id(i), r)),
         oracle,
     )
     .map(|(peer, _)| {
-        (0..routes.len())
+        (0..entry.routes().len())
             .find(|&i| *id(i) == peer)
             .expect("the winner is a candidate")
     });
@@ -1238,7 +1233,10 @@ mod tests {
 
         let candidates = rib.candidates(&n).unwrap();
         assert_eq!(candidates.len(), 1); // still only one candidate for peer(1)
-        assert_eq!(rib.best(&n).unwrap().local_pref, Some(LocalPref::new(200)));
+        assert_eq!(
+            rib.best(&n).unwrap().local_pref(),
+            Some(LocalPref::new(200))
+        );
     }
 
     // BestPathChange tests — verify the return-value contract that FibManager

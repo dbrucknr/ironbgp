@@ -8,7 +8,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use ironbgp_policy::{BgpRoute, Decision, Policy};
 use ironbgp_rib::{
-    AdjRibOut, InsertOutcome, LocRib, PeerId, RibView, Route,
+    AdjRibOut, InsertOutcome, LocRib, PeerId, RibView, Route, RouteRef,
     next_hop::NextHopTreatment,
     outbound::{
         is_export_suppressed, needs_own_next_hop_v4, prepare_outbound_own, prepare_outbound_v6,
@@ -297,7 +297,7 @@ pub(crate) enum Export<A: IpAddress> {
 /// ([`member_as_otc`]).
 #[allow(clippy::too_many_arguments)]
 fn finish_export<A: IpAddress>(
-    best: &Route<A>,
+    best: RouteRef<'_, A>,
     mut route: Route<A>,
     export_policy: &Policy<Route<A>>,
     peer_type: PeerType,
@@ -335,7 +335,7 @@ fn finish_export<A: IpAddress>(
     if !keep_peer_out_of_next_hop(&mut route, own, peer) {
         return Export::NotSent(NotSent::PeersOwnAddress);
     }
-    if best.next_hop_required() && route.next_hop != best.next_hop {
+    if best.next_hop_required() && route.next_hop != best.next_hop() {
         // Logged where the verdict is applied (`apply_verdict`), not here:
         // reads (the EXACT check, export readback) ask this too.
         return Export::NotSent(NotSent::NextHopRequired {
@@ -374,8 +374,8 @@ fn finish_export<A: IpAddress>(
 /// The judgement follows the selected route, not the prefix: when a learned
 /// route is selected in place of an originated one, its own communities
 /// apply.
-fn received_restriction_applies<A: IpAddress>(best: &Route<A>, peer_type: PeerType) -> bool {
-    best.peer_type != PeerType::Local
+fn received_restriction_applies<A: IpAddress>(best: RouteRef<'_, A>, peer_type: PeerType) -> bool {
+    best.peer_type() != PeerType::Local
         && is_export_suppressed(&best.rare_or_default().communities, peer_type)
 }
 
@@ -384,12 +384,12 @@ fn received_restriction_applies<A: IpAddress>(best: &Route<A>, peer_type: PeerTy
 /// daemon.
 #[cfg(test)]
 fn mutated_well_known_check<A: IpAddress>(
-    best: &Route<A>,
+    best: RouteRef<'_, A>,
     route: &Route<A>,
     peer_type: PeerType,
 ) -> bool {
     use crate::daemon::mutants::{Mutant, active};
-    let originated = best.peer_type == PeerType::Local;
+    let originated = best.peer_type() == PeerType::Local;
     let mutant = if originated {
         Mutant::OriginatedWellKnownSuppressed
     } else {
@@ -399,7 +399,7 @@ fn mutated_well_known_check<A: IpAddress>(
 }
 
 #[cfg(not(test))]
-fn mutated_well_known_check<A: IpAddress>(_: &Route<A>, _: &Route<A>, _: PeerType) -> bool {
+fn mutated_well_known_check<A: IpAddress>(_: RouteRef<'_, A>, _: &Route<A>, _: PeerType) -> bool {
     false
 }
 
@@ -515,7 +515,7 @@ struct Confederation<'a> {
 /// A member we neither peer with nor see in the path is unknown here:
 /// ironbgpd has no list of the confederation's other members.
 fn member_as_otc<A: IpAddress>(
-    best: &Route<A>,
+    best: RouteRef<'_, A>,
     route: &Route<A>,
     confederation: &Confederation<'_>,
 ) -> Option<Asn> {
@@ -530,7 +530,7 @@ fn member_as_otc<A: IpAddress>(
     #[cfg(not(test))]
     let configured = confederation.members.contains(&otc.as_u32());
     let crossed = best
-        .as_path
+        .as_path()
         .segments()
         .iter()
         .filter(|segment| segment.is_confed())
@@ -559,7 +559,7 @@ fn leaving_confederation(
 /// session settings.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn export_route_v4(
-    best: &Route<Ipv4Addr>,
+    best: RouteRef<'_, Ipv4Addr>,
     export_policy: &Policy<Route<Ipv4Addr>>,
     peer: PeerId,
     peer_type: PeerType,
@@ -576,7 +576,7 @@ pub(crate) fn export_route_v4(
     // no next hop, and `finish_export` withholds it after the policy.
     let missing_own = local_next_hop.is_none() && needs_own_next_hop_v4(best, peer_type, treatment);
     let mut route = prepare_outbound_own(
-        best.clone(),
+        best.to_route(),
         peer_type,
         local_as,
         public_as,
@@ -601,7 +601,7 @@ pub(crate) fn export_route_v4(
 /// [`finish_export`] for an IPv6 route.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn export_route_v6(
-    best: &Route<Ipv6Addr>,
+    best: RouteRef<'_, Ipv6Addr>,
     export_policy: &Policy<Route<Ipv6Addr>>,
     peer: PeerId,
     peer_type: PeerType,
@@ -612,7 +612,7 @@ pub(crate) fn export_route_v6(
     treatment: NextHopTreatment,
 ) -> Export<Ipv6Addr> {
     let route = prepare_outbound_v6(
-        best.clone(),
+        best.to_route(),
         peer_type,
         local_as,
         public_as,
@@ -683,13 +683,13 @@ fn add_reflection_attributes<A: IpAddress>(
 /// peer type comes from the route, not from the live sessions: a route retained
 /// for Graceful Restart is still a non-client's route.
 fn excluded_by_reflection<A: IpAddress>(
-    best: &Route<A>,
+    best: RouteRef<'_, A>,
     source: Option<PeerId>,
     adj_rib_out: &AdjRibOut<A>,
     rr_clients: &HashSet<IpAddr>,
 ) -> bool {
     adj_rib_out.reflects()
-        && best.peer_type == PeerType::Internal
+        && best.peer_type() == PeerType::Internal
         && !rr_clients.contains(&adj_rib_out.peer().ip())
         && source.is_some_and(|source| !rr_clients.contains(&source.ip()))
 }
@@ -858,10 +858,10 @@ fn apply_send<A: IpAddress>(
 /// peer split horizon, reflection, the family's export (`export`, its
 /// [`finish_export`]), reflection attributes and iBGP split horizon.
 fn verdict_for<A: IpAddress>(
-    best: Option<(&Route<A>, Option<PeerId>)>,
+    best: Option<(RouteRef<'_, A>, Option<PeerId>)>,
     adj_rib_out: &AdjRibOut<A>,
     rr_clients: &HashSet<IpAddr>,
-    export: impl FnOnce(&Route<A>) -> Export<A>,
+    export: impl FnOnce(RouteRef<'_, A>) -> Export<A>,
 ) -> Verdict<A> {
     let Some((best, best_peer)) = best else {
         return Verdict::Withheld(WithheldBy::NoRoute);
@@ -957,7 +957,7 @@ pub(crate) fn export_verdict_v6(
     // address.
     let can_announce = peer_type != PeerType::External
         || local_ipv6.is_some()
-        || (treatment.keeps_next_hop(best.peer_type) && best.next_hop.is_some());
+        || (treatment.keeps_next_hop(best.peer_type()) && best.next_hop().is_some());
     if !can_announce {
         return Verdict::Withheld(WithheldBy::NoLocalIpv6);
     }
@@ -4730,7 +4730,7 @@ mod propagate_tests {
         let best = route_v4(nlri4("10.0.0.0/8"));
         let export = |policy: DefaultAction| {
             super::export_route_v4(
-                &best,
+                best.view(),
                 &Policy::new(policy),
                 peer("10.0.0.3"),
                 PeerType::External,

@@ -3038,7 +3038,7 @@ async fn outcome_with_budget(
         .rib
         .loc_rib
         .best_routes()
-        .map(|(n, r)| format!("{n} {:?} {:?}", r.as_path, r.next_hop))
+        .map(|(n, r)| format!("{n} {:?} {:?}", r.as_path(), r.next_hop()))
         .collect();
     loc_rib.sort();
     let mut held = std::collections::BTreeSet::new();

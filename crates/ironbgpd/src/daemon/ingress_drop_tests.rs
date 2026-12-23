@@ -45,7 +45,7 @@ use std::sync::Arc;
 
 use ironbgp_policy::{DefaultAction, Policy};
 use ironbgp_rib::oracle::AlwaysReachable;
-use ironbgp_rib::{AdjRibIn, BestPathChange, LocRib, PeerId, Route};
+use ironbgp_rib::{AdjRibIn, BestPathChange, LocRib, PeerId, Route, RouteRef};
 use ironbgp_session::message::{MpReachNlri, MpUnreachNlri, PathAttribute, Prefix, UpdateMessage};
 use ironbgp_types::{AfiSafi, AsPath, Asn, Community, NextHop, Nlri, Origin, PeerType};
 use proptest::prelude::*;
@@ -617,7 +617,11 @@ fn invalid_mp_reach_next_hop_withdraws_only_its_own_nlri_v4_good_v6_bad() {
         vec![BestPathChange::Withdrawn(n6())]
     );
     assert_eq!(
-        state.rib.loc_rib.best(&n4()).and_then(|r| r.next_hop),
+        state
+            .rib
+            .loc_rib
+            .best(&n4())
+            .and_then(ironbgp_rib::RouteRef::next_hop),
         Some(NextHop::V4(RESOLVABLE_V4_ALT)),
         "the IPv4 route in the same UPDATE is replaced normally"
     );
@@ -1091,12 +1095,20 @@ fn unused_classic_next_hop_is_ignored_when_mp_reach_is_the_only_nlri() {
     state.on_route_update(IpAddr::V4(PEER_A), replacement);
 
     assert_eq!(
-        state.rib.loc_rib_v6.best(&n6()).and_then(|r| r.next_hop),
+        state
+            .rib
+            .loc_rib_v6
+            .best(&n6())
+            .and_then(ironbgp_rib::RouteRef::next_hop),
         Some(NextHop::V6(alt_v6)),
         "RFC 4760 §3: the unused NEXT_HOP is ignored; the IPv6 route is replaced"
     );
     assert_eq!(
-        state.rib.loc_rib.best(&n4()).and_then(|r| r.next_hop),
+        state
+            .rib
+            .loc_rib
+            .best(&n4())
+            .and_then(ironbgp_rib::RouteRef::next_hop),
         Some(NextHop::V4(RESOLVABLE_V4_ALT)),
         "RFC 4760 §3: the MP_REACH IPv4 route is replaced too"
     );
@@ -1312,8 +1324,8 @@ fn model_update(s: &Step, seq: u32) -> UpdateMessage {
 /// `(v6, prefix) → peer → MED (sequence number)`.
 type Model = std::collections::HashMap<(bool, usize), std::collections::HashMap<usize, u32>>;
 
-fn med_of<A: ironbgp_types::IpAddress>(r: &Route<A>) -> u32 {
-    r.med.map(ironbgp_types::Med::as_u32).unwrap()
+fn med_of<A: ironbgp_types::IpAddress>(r: RouteRef<'_, A>) -> u32 {
+    r.med().map(ironbgp_types::Med::as_u32).unwrap()
 }
 
 fn check_prefix<A: ironbgp_types::IpAddress>(
@@ -1342,7 +1354,7 @@ fn check_prefix<A: ironbgp_types::IpAddress>(
     for (i, adj_rib_in) in adj.iter().enumerate() {
         let want_raw = adj_model.get(&key).and_then(|m| m.get(&i)).copied();
         prop_assert_eq!(
-            adj_rib_in.get(nlri).map(med_of),
+            adj_rib_in.get(nlri).map(|r| med_of(r.view())),
             want_raw,
             "Adj-RIB-In of peer {} for {}: ineligible routes are kept, treat-as-withdraw routes are not",
             i,
@@ -1431,8 +1443,8 @@ proptest! {
             }
         }
 
-        let mut before: Vec<_> = loc_rib.best_routes().map(|(n, r)| (n, r.clone())).collect();
-        let mut before_v6: Vec<_> = loc_rib_v6.best_routes().map(|(n, r)| (n, r.clone())).collect();
+        let mut before: Vec<_> = loc_rib.best_routes().map(|(n, r)| (n, r.to_route())).collect();
+        let mut before_v6: Vec<_> = loc_rib_v6.best_routes().map(|(n, r)| (n, r.to_route())).collect();
         for i in 0..3 {
             let _ = super::import::reapply_without_blackholes(
                 model_peer(i), &adj[i], &mut loc_rib, &policy, &gate, &AlwaysReachable,
@@ -1445,8 +1457,8 @@ proptest! {
             check_prefix(&model_v4(p), (false, p), &loc_rib, &adj, &candidates_model, &adj_model)?;
             check_prefix(&model_v6(p), (true, p), &loc_rib_v6, &adj_v6, &candidates_model, &adj_model)?;
         }
-        let mut after: Vec<_> = loc_rib.best_routes().map(|(n, r)| (n, r.clone())).collect();
-        let mut after_v6: Vec<_> = loc_rib_v6.best_routes().map(|(n, r)| (n, r.clone())).collect();
+        let mut after: Vec<_> = loc_rib.best_routes().map(|(n, r)| (n, r.to_route())).collect();
+        let mut after_v6: Vec<_> = loc_rib_v6.best_routes().map(|(n, r)| (n, r.to_route())).collect();
         before.sort_by_key(|(n, _)| *n);
         after.sort_by_key(|(n, _)| *n);
         before_v6.sort_by_key(|(n, _)| *n);

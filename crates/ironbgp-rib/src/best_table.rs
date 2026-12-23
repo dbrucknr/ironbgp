@@ -36,10 +36,11 @@ use std::sync::Arc;
 
 use ahash::AHashMap;
 use ipnetx::interfaces::IpAddress;
+use ironbgp_types::NextHop;
 
 use smallvec::SmallVec;
 
-use crate::{canonical::CanonicalNlri, peer_slots::PeerIdx, route::Route};
+use crate::{canonical::CanonicalNlri, peer_slots::PeerIdx, route::Route, route_ref::RouteRef};
 
 /// One prefix's candidate routes, one per peer, and which of them is
 /// selected.
@@ -68,8 +69,24 @@ const NO_WINNER: u32 = u32::MAX;
 
 impl<A: IpAddress> Candidates<A> {
     /// The candidates, in no particular order.
-    pub(crate) fn routes(&self) -> &[(PeerIdx, Arc<Route<A>>)] {
-        &self.routes
+    pub(crate) fn routes(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (PeerIdx, RouteRef<'_, A>)> + Clone {
+        self.routes
+            .iter()
+            .map(|(peer, route)| (*peer, route.view()))
+    }
+
+    /// The peer of the `i`th of [`routes`](Self::routes). Test builds select
+    /// over stand-ins (see `select` in `loc_rib.rs`) and do not call it.
+    #[cfg(not(test))]
+    pub(crate) fn peer_at(&self, i: usize) -> PeerIdx {
+        self.routes[i].0
+    }
+
+    /// Whether any candidate's `NEXT_HOP` is `next_hop`.
+    pub(crate) fn uses(&self, next_hop: NextHop) -> bool {
+        self.routes().any(|(_, r)| r.next_hop() == Some(next_hop))
     }
 
     fn winner_index(&self) -> Option<usize> {
@@ -82,19 +99,19 @@ impl<A: IpAddress> Candidates<A> {
     }
 
     /// The selected candidate and its peer.
-    pub(crate) fn selected(&self) -> Option<(PeerIdx, &Route<A>)> {
+    pub(crate) fn selected(&self) -> Option<(PeerIdx, RouteRef<'_, A>)> {
         self.winner_index().map(|i| {
             let (peer, route) = &self.routes[i];
-            (*peer, route.as_ref())
+            (*peer, route.view())
         })
     }
 
     /// `peer`'s candidate, if it has one.
-    pub(crate) fn get(&self, peer: PeerIdx) -> Option<&Route<A>> {
+    pub(crate) fn get(&self, peer: PeerIdx) -> Option<RouteRef<'_, A>> {
         self.routes
             .iter()
             .find(|(p, _)| *p == peer)
-            .map(|(_, r)| r.as_ref())
+            .map(|(_, r)| r.view())
     }
 
     /// Stores `route` as `peer`'s candidate and returns the one it replaces.

@@ -25,7 +25,7 @@ fn net_effects<A: IpAddress>(changes: RibEffects<A>, loc_rib: &LocRib<A>) -> Rib
         .into_iter()
         .filter(|nlri| seen.insert(*nlri))
         .map(|nlri| match loc_rib.best(&nlri) {
-            Some(route) => BestPathChange::Announced(nlri, route.clone()),
+            Some(route) => BestPathChange::Announced(nlri, route.to_route()),
             None => BestPathChange::Withdrawn(nlri),
         })
         .collect();
@@ -187,7 +187,7 @@ mod tests {
             &loc_rib,
         );
 
-        let held = loc_rib.best(&nlri(kept)).unwrap().clone();
+        let held = loc_rib.best(&nlri(kept)).unwrap().to_route();
         assert_eq!(
             net.best,
             vec![

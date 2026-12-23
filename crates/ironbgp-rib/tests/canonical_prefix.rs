@@ -27,7 +27,7 @@ use std::{
 
 use ironbgp_rib::{
     AdjRibIn, AdjRibOut, BestPathChange, InsertOutcome, LocRib, PeerId, Route, RouteBuilder,
-    oracle::AlwaysReachable,
+    RouteRef, oracle::AlwaysReachable,
 };
 use ironbgp_types::{AsPath, IpAddress, LocalPref, Nlri, Origin, PeerType};
 use proptest::prelude::*;
@@ -100,7 +100,7 @@ fn issue_71_longest_match_finds_a_route_inserted_with_host_bits() {
     let found = rib
         .longest_match(Ipv4Addr::new(10, 9, 8, 7))
         .expect("10.0.0.0/8 covers 10.9.8.7");
-    assert_eq!(found.nlri, v4("10.0.0.0/8"));
+    assert_eq!(found.nlri(), v4("10.0.0.0/8"));
 }
 
 /// The follow-up comment on issue #71: `192.0.2.129/24` was reported as
@@ -165,16 +165,19 @@ fn loc_rib_treats_variants_as_one_destination<A: IpAddress>(
         assert_eq!(rib.best_peer(&form), Some(peer(2)), "best_peer({form})");
         assert_eq!(
             rib.best(&form),
-            Some(&route(canonical, 200)),
+            Some(route(canonical, 200).view()),
             "best({form})"
         );
         let candidates = rib.candidates(&form).expect("candidates");
         assert_eq!(candidates.len(), 2, "candidates({form})");
-        assert!(candidates.values().all(|r| r.nlri == canonical));
+        assert!(candidates.values().all(|r| r.nlri() == canonical));
     }
-    let best: Vec<_> = rib.best_routes().map(|(n, r)| (n, r.nlri)).collect();
+    let best: Vec<_> = rib.best_routes().map(|(n, r)| (n, r.nlri())).collect();
     assert_eq!(best, vec![(canonical, canonical)]);
-    assert_eq!(rib.longest_match(covered), Some(&route(canonical, 200)));
+    assert_eq!(
+        rib.longest_match(covered),
+        Some(route(canonical, 200).view())
+    );
     assert_eq!(rib.best_win_count(&peer(2)), 1);
 
     // Withdrawal through a non-canonical form: the other candidate takes over.
@@ -543,8 +546,8 @@ fn check_loc_rib<A: IpAddress>(
     let mut tree = BTreeMap::new();
     for (nlri, r) in rib.best_routes() {
         assert_canonical(nlri);
-        prop_assert_eq!(nlri, r.nlri);
-        let lp = r.local_pref.map(LocalPref::as_u32);
+        prop_assert_eq!(nlri, r.nlri());
+        let lp = r.local_pref().map(LocalPref::as_u32);
         prop_assert!(tree.insert(dest(nlri), lp).is_none(), "duplicate {}", nlri);
     }
     let expected: BTreeMap<_, _> = model
@@ -565,7 +568,7 @@ fn check_loc_rib<A: IpAddress>(
                 );
                 prop_assert_eq!(
                     rib.best(&nlri)
-                        .and_then(|r| r.local_pref)
+                        .and_then(RouteRef::local_pref)
                         .map(LocalPref::as_u32),
                     want.map(|peers| model_best(peers).1)
                 );
@@ -574,7 +577,7 @@ fn check_loc_rib<A: IpAddress>(
                     .into_iter()
                     .flat_map(|map| {
                         map.into_iter().map(|(p, r)| {
-                            assert_canonical(r.nlri);
+                            assert_canonical(r.nlri());
                             p
                         })
                     })
@@ -599,7 +602,7 @@ fn check_loc_rib<A: IpAddress>(
                 .map(|(&d, peers)| (d, Some(model_best(peers).1)));
             let got = rib
                 .longest_match(A::from_u128(addr))
-                .map(|r| (dest(r.nlri), r.local_pref.map(LocalPref::as_u32)));
+                .map(|r| (dest(r.nlri()), r.local_pref().map(LocalPref::as_u32)));
             prop_assert_eq!(got, want);
         }
     }

@@ -83,7 +83,7 @@ fn candidates(k: usize, groups: u32) -> Vec<(PeerId, Route<Ipv4Addr>)> {
 /// `extra` allocates one more inside the window (the negative control).
 fn blocks(set: &[(PeerId, Route<Ipv4Addr>)], extra: bool) -> (Option<PeerId>, u64) {
     let before = dhat::HeapStats::get().total_blocks;
-    let winner = select_best_among(set.iter().map(|(p, r)| (p, r)), &Costed).map(|(p, _)| p);
+    let winner = select_best_among(set.iter().map(|(p, r)| (p, r.view())), &Costed).map(|(p, _)| p);
     let held = extra.then(|| Box::new(winner));
     let after = dhat::HeapStats::get().total_blocks;
     drop(held);

@@ -41,7 +41,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use ironbgp_policy::{CommunityCondition, DefaultAction, Policy, Reject, Term};
 use ironbgp_rib::oracle::AlwaysReachable;
-use ironbgp_rib::{AdjRibIn, BestPathChange, LocRib, PeerId, Route};
+use ironbgp_rib::{AdjRibIn, BestPathChange, LocRib, PeerId, Route, RouteRef};
 use ironbgp_session::message::{MpReachNlri, MpUnreachNlri, PathAttribute, Prefix, UpdateMessage};
 use ironbgp_types::{AfiSafi, AsPath, Asn, Community, NextHop, Nlri, Origin, PeerType, Role};
 use proptest::prelude::*;
@@ -121,8 +121,8 @@ fn tagged() -> [PathAttribute; 1] {
     [PathAttribute::Communities(vec![REJECT_TAG])]
 }
 
-fn as_path_of<A: ironbgp_types::IpAddress>(route: Option<&Route<A>>) -> Option<AsPath> {
-    route.map(|r| (*r.as_path).clone())
+fn as_path_of<A: ironbgp_types::IpAddress>(route: Option<RouteRef<'_, A>>) -> Option<AsPath> {
+    route.map(|r| (**r.as_path()).clone())
 }
 
 fn candidate_peers_v4(state: &DaemonState) -> Vec<PeerId> {
@@ -284,7 +284,12 @@ fn rejected_replacement_promotes_other_peers_route_v4() {
         "B must receive C's path as a replacement at MRAI expiry, got {to_b:?}"
     );
     assert_eq!(
-        as_path_of(state.adj_ribs_out[&IpAddr::V4(PEER_B)].get(&n4()).as_ref()),
+        as_path_of(
+            state.adj_ribs_out[&IpAddr::V4(PEER_B)]
+                .get(&n4())
+                .as_ref()
+                .map(Route::view)
+        ),
         Some(AsPath::from_sequence(vec![
             Asn::new(LOCAL_AS),
             Asn::new(AS_C),
@@ -721,8 +726,8 @@ fn model_update(s: &Step, seq: u32) -> UpdateMessage {
 /// `(v6, prefix) → peer → MED (sequence number)`.
 type Model = HashMap<(bool, usize), HashMap<usize, u32>>;
 
-fn med_of<A: ironbgp_types::IpAddress>(r: &Route<A>) -> u32 {
-    r.med.map(ironbgp_types::Med::as_u32).unwrap()
+fn med_of<A: ironbgp_types::IpAddress>(r: RouteRef<'_, A>) -> u32 {
+    r.med().map(ironbgp_types::Med::as_u32).unwrap()
 }
 
 /// Checks one prefix of the real RIBs against both models.
@@ -757,7 +762,7 @@ fn check_prefix<A: ironbgp_types::IpAddress>(
     for (i, adj_rib_in) in adj.iter().enumerate() {
         let want_raw = latest.get(&key).and_then(|m| m.get(&i)).copied();
         prop_assert_eq!(
-            adj_rib_in.get(nlri).map(med_of),
+            adj_rib_in.get(nlri).map(|r| med_of(r.view())),
             want_raw,
             "Adj-RIB-In of peer {} for {} must hold its latest advertisement, accepted or not",
             i,
@@ -845,8 +850,8 @@ proptest! {
             }
         }
 
-        let before: Vec<_> = loc_rib.best_routes().map(|(n, r)| (n, r.clone())).collect();
-        let before_v6: Vec<_> = loc_rib_v6.best_routes().map(|(n, r)| (n, r.clone())).collect();
+        let before: Vec<_> = loc_rib.best_routes().map(|(n, r)| (n, r.to_route())).collect();
+        let before_v6: Vec<_> = loc_rib_v6.best_routes().map(|(n, r)| (n, r.to_route())).collect();
         for i in 0..3 {
             let gate = super::ingress::IngressGate::new(MODEL_LOCAL_AS, None, None, None);
             let _ = reapply_without_blackholes(model_peer(i), &adj[i], &mut loc_rib, &policy, &gate, &AlwaysReachable);
@@ -858,8 +863,8 @@ proptest! {
             check_prefix(&model_v4(p), (false, p), &loc_rib, &adj, &accepted, &latest)?;
             check_prefix(&model_v6(p), (true, p), &loc_rib_v6, &adj_v6, &accepted, &latest)?;
         }
-        let mut after: Vec<_> = loc_rib.best_routes().map(|(n, r)| (n, r.clone())).collect();
-        let mut after_v6: Vec<_> = loc_rib_v6.best_routes().map(|(n, r)| (n, r.clone())).collect();
+        let mut after: Vec<_> = loc_rib.best_routes().map(|(n, r)| (n, r.to_route())).collect();
+        let mut after_v6: Vec<_> = loc_rib_v6.best_routes().map(|(n, r)| (n, r.to_route())).collect();
         let mut before = before;
         let mut before_v6 = before_v6;
         before.sort_by_key(|(n, _)| *n);

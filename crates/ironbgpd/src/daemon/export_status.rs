@@ -364,7 +364,7 @@ fn status<A: IpAddress>(
     // Selection: the same for every peer.
     let local = PeerId::from(crate::LOCAL_ORIGIN_PEER);
     if let Some(best) = view.loc_rib.best(&nlri) {
-        out.selected_next_hop = opt_next_hop_text(best.next_hop);
+        out.selected_next_hop = opt_next_hop_text(best.next_hop());
         match view.loc_rib.best_peer(&nlri) {
             Some(source) if source == local => {
                 out.selected_source = proto::RouteSource::Originated as i32;
@@ -378,7 +378,7 @@ fn status<A: IpAddress>(
     }
     if let Some(originated) = view.loc_rib.candidate_of(&nlri, local) {
         out.originated = true;
-        out.requested_next_hop = opt_next_hop_text(originated.next_hop);
+        out.requested_next_hop = opt_next_hop_text(originated.next_hop());
         out.next_hop_requirement = if originated.next_hop_required() {
             proto::NextHopRequirement::Exact
         } else {
@@ -404,7 +404,11 @@ fn status<A: IpAddress>(
     #[cfg(test)]
     let verdict = match verdict {
         Verdict::Withheld(_) if mutant(Mutant::ReadbackIgnoresSuppression) => {
-            match adj.get(&nlri).or_else(|| view.loc_rib.best(&nlri).cloned()) {
+            match adj.get(&nlri).or_else(|| {
+                view.loc_rib
+                    .best(&nlri)
+                    .map(ironbgp_rib::RouteRef::to_route)
+            }) {
                 Some(route) => Verdict::Send(route),
                 None => verdict,
             }

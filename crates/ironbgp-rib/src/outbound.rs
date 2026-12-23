@@ -6,7 +6,7 @@ use std::{
 use ironbgp_types::{AsPath, Asn, Community, NextHop, PeerType};
 
 use crate::mutants::{Mutant, active};
-use crate::{Route, Staleness, next_hop::NextHopTreatment};
+use crate::{Route, RouteRef, Staleness, next_hop::NextHopTreatment};
 
 /// Returns `true` if `communities` carries an RFC 1997 well-known community
 /// that forbids advertising the route to a peer of `peer_type`.
@@ -159,12 +159,12 @@ pub fn prepare_outbound(
 /// keeps an originated route's next hop.
 #[must_use]
 pub fn needs_own_next_hop_v4(
-    route: &Route<Ipv4Addr>,
+    route: RouteRef<'_, Ipv4Addr>,
     peer_type: PeerType,
     treatment: impl Into<NextHopTreatment>,
 ) -> bool {
     let treatment = treatment.into();
-    let keeps_next_hop = treatment.keeps_next_hop(route.peer_type) && route.next_hop.is_some();
+    let keeps_next_hop = treatment.keeps_next_hop(route.peer_type()) && route.next_hop().is_some();
     !keeps_next_hop && (peer_type == PeerType::External || treatment.next_hop_self())
 }
 
@@ -183,7 +183,7 @@ pub fn prepare_outbound_own(
     treatment: impl Into<NextHopTreatment>,
 ) -> Route<Ipv4Addr> {
     let treatment = treatment.into();
-    let rewrite = needs_own_next_hop_v4(&route, peer_type, treatment);
+    let rewrite = needs_own_next_hop_v4(route.view(), peer_type, treatment);
     route.staleness = Staleness::Fresh;
     match peer_type {
         PeerType::External => {

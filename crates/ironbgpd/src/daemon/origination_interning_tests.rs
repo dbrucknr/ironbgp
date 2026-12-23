@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ironbgp_rib::oracle::NextHopOracle;
-use ironbgp_rib::{RareAttrs, Route};
+use ironbgp_rib::{RareAttrs, RouteRef};
 use ironbgp_session::message::{AsnWidth, BgpMessage, Capability, UpdateMessage};
 use ironbgp_types::{AfiSafi, NextHop, Nlri, PeerType};
 use tokio::sync::{RwLock, mpsc};
@@ -327,8 +327,8 @@ async fn originated_updates_are_byte_identical_to_before_interning() {
 
 fn rare_v4(state: &DaemonState, prefix: &str) -> Option<Arc<RareAttrs>> {
     let nlri: Nlri<Ipv4Addr> = prefix.parse().unwrap();
-    let route: &Route<Ipv4Addr> = state.rib.loc_rib.best(&nlri).expect("originated");
-    route.rare.clone()
+    let route = state.rib.loc_rib.best(&nlri).expect("originated");
+    route.rare().cloned()
 }
 
 fn rare_v6(state: &DaemonState, prefix: &str) -> Option<Arc<RareAttrs>> {
@@ -338,8 +338,8 @@ fn rare_v6(state: &DaemonState, prefix: &str) -> Option<Arc<RareAttrs>> {
         .loc_rib_v6
         .best(&nlri)
         .expect("originated")
-        .rare
-        .clone()
+        .rare()
+        .cloned()
 }
 
 /// Routes whose rare attributes are equal share one allocation, whatever
@@ -608,7 +608,8 @@ async fn shared_load_costs() -> SharedLoadCosts {
             .collect::<std::collections::HashSet<_>>()
             .len()
     };
-    let best: Vec<&Route<Ipv4Addr>> = state.rib.loc_rib.best_routes().map(|(_, r)| r).collect();
+    let best: Vec<RouteRef<'_, Ipv4Addr>> =
+        state.rib.loc_rib.best_routes().map(|(_, r)| r).collect();
     SharedLoadCosts {
         loc_rib: best.len(),
         adj_rib_out: PEERS
@@ -617,12 +618,12 @@ async fn shared_load_costs() -> SharedLoadCosts {
             .collect(),
         loc_rare: distinct(
             best.iter()
-                .map(|r| r.rare.as_ref().map_or(0, |a| Arc::as_ptr(a) as usize))
+                .map(|r| r.rare().as_ref().map_or(0, |a| Arc::as_ptr(a) as usize))
                 .collect(),
         ),
         loc_as_path: distinct(
             best.iter()
-                .map(|r| Arc::as_ptr(&r.as_path) as usize)
+                .map(|r| Arc::as_ptr(r.as_path()) as usize)
                 .collect(),
         ),
         out_sets: PEERS
@@ -631,7 +632,7 @@ async fn shared_load_costs() -> SharedLoadCosts {
             .collect(),
         stamps: best
             .iter()
-            .map(|r| r.received_at)
+            .map(|r| r.received_at())
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect(),

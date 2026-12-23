@@ -33,7 +33,7 @@ use std::sync::Arc;
 use ironbgp_types::{AsPath, Asn, LocalPref, Med, NextHop, Nlri, Origin};
 
 use crate::{
-    LocRib, PeerId, Route, RouteBuilder, Staleness, best_path::select_best_among,
+    LocRib, PeerId, Route, RouteBuilder, RouteRef, Staleness, best_path::select_best_among,
     oracle::NextHopOracle,
 };
 
@@ -150,9 +150,13 @@ struct Model {
 }
 
 impl Model {
-    fn best(&self, nlri: Nlri<Ipv4Addr>, oracle: &Oracle) -> Option<(PeerId, &Route<Ipv4Addr>)> {
+    fn best(
+        &self,
+        nlri: Nlri<Ipv4Addr>,
+        oracle: &Oracle,
+    ) -> Option<(PeerId, RouteRef<'_, Ipv4Addr>)> {
         let c = self.prefixes.get(&nlri)?;
-        select_best_among(c.iter().map(|(p, r)| (p, r.as_ref())), oracle)
+        select_best_among(c.iter().map(|(p, r)| (p, r.view())), oracle)
     }
 
     fn of(&self, peer: PeerId) -> Vec<Nlri<Ipv4Addr>> {
@@ -255,12 +259,12 @@ fn compare(rib: &LocRib<Ipv4Addr>, model: &Model, oracle: &Oracle, step: usize, 
             at()
         );
         assert_eq!(rib.best(&n), want.map(|(_, r)| r), "{}: best of {n}", at());
-        let held: Option<BTreeMap<PeerId, &Route<Ipv4Addr>>> =
+        let held: Option<BTreeMap<PeerId, RouteRef<'_, Ipv4Addr>>> =
             rib.candidates(&n).map(|c| c.into_iter().collect());
-        let wanted: Option<BTreeMap<PeerId, &Route<Ipv4Addr>>> = model
+        let wanted: Option<BTreeMap<PeerId, RouteRef<'_, Ipv4Addr>>> = model
             .prefixes
             .get(&n)
-            .map(|c| c.iter().map(|(p, r)| (*p, r.as_ref())).collect());
+            .map(|c| c.iter().map(|(p, r)| (*p, r.view())).collect());
         assert_eq!(held, wanted, "{}: candidates of {n}", at());
         for p in 0..6 {
             let want = wanted.as_ref().and_then(|c| c.get(&peer(p)).copied());

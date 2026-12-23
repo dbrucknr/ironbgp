@@ -288,7 +288,11 @@ fn unresolvable_replacement_promotes_feasible_alternative_v4() {
         announce_v4(&[AS_C, 65005], RESOLVABLE_V4_ALT),
     );
     assert_eq!(
-        state.rib.loc_rib.best(&n4()).and_then(|r| r.next_hop),
+        state
+            .rib
+            .loc_rib
+            .best(&n4())
+            .and_then(ironbgp_rib::RouteRef::next_hop),
         Some(NextHop::V4(RESOLVABLE_V4)),
         "A's shorter AS_PATH must win before the replacement"
     );
