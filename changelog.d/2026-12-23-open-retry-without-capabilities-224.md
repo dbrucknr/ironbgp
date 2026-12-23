@@ -14,7 +14,7 @@ The capabilities are still sent, so the session stays down as before, where one 
 silently not be what was configured: a local or peer AS number above 65535 (RFC 6793 §4.2.1), a BGP
 Role (RFC 9234 §4.1), Graceful Restart with a Restart Time (RFC 4724 §4.2), a required capability,
 no IPv4 unicast, or a peer that has accepted them since the session was started (RFC 4724 erratum
-6217). Each case logs a WARN. See ADR-XXX.
+6217). Each case logs a WARN. See ADR-107.
 
 Tests: `tests/open_retry_without_capabilities.rs` (bytes over TCP; both fail without the change),
 `tests/open_retry_log.rs`, `src/fsm/open_retry_tests.rs`,

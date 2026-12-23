@@ -8064,7 +8064,7 @@ raises; a raise after the runtime starts. Required capabilities for operators:
 
 ---
 
-## ADR-XXX — A peer that refuses the Capabilities parameter gets one OPEN without it, unless that would drop something configured
+## ADR-107 — A peer that refuses the Capabilities parameter gets one OPEN without it, unless that would drop something configured
 
 **Date:** 2026-12-23
 **Status:** Proposed (issue #224).
