@@ -127,6 +127,9 @@ pub enum HookOutcome {
     Xpass(String),
     /// Not exercised, and why.
     Skipped(String),
+    /// The state the behaviour is for was never reached, so nothing was shown
+    /// either way: neither a pass nor a failure of the daemon.
+    NotMet(String),
     /// Failed in some other way.
     Fail(String),
 }
@@ -138,6 +141,7 @@ impl HookOutcome {
             Self::Xfail(_) => "XFAIL",
             Self::Xpass(_) => "XPASS",
             Self::Skipped(_) => "SKIPPED",
+            Self::NotMet(_) => "NOT MET",
             Self::Fail(_) => "FAIL",
         }
     }
@@ -145,7 +149,11 @@ impl HookOutcome {
     #[must_use]
     pub fn detail(&self) -> &str {
         match self {
-            Self::Xfail(d) | Self::Xpass(d) | Self::Skipped(d) | Self::Fail(d) => d,
+            Self::Xfail(d)
+            | Self::Xpass(d)
+            | Self::Skipped(d)
+            | Self::NotMet(d)
+            | Self::Fail(d) => d,
         }
     }
 }
@@ -201,11 +209,13 @@ impl CheckBook {
         });
     }
 
-    /// How a hook counts in this run: a required one either passes or fails.
+    /// How a hook counts in this run: a required one passes or fails, or says
+    /// that its precondition was not met, which fails the run all the same.
     #[must_use]
     pub fn label(&self, hook: &Hook) -> &'static str {
         match (&hook.outcome, self.required.contains(hook.name)) {
             (HookOutcome::Xpass(_), true) => "PASS",
+            (HookOutcome::NotMet(_), true) => "NOT MET",
             (_, true) => "FAIL",
             (outcome, false) => outcome.label(),
         }
@@ -228,7 +238,11 @@ impl CheckBook {
         check.or_else(|| {
             self.hooks
                 .iter()
-                .find(|h| self.label(h) == "FAIL")
+                .find(|h| {
+                    self.label(h) == "FAIL"
+                        || (self.required.contains(h.name)
+                            && matches!(h.outcome, HookOutcome::NotMet(_)))
+                })
                 .map(|h| format!("{}: {:?}", h.name, h.outcome))
         })
     }
@@ -264,7 +278,9 @@ impl CheckBook {
                 match h.outcome {
                     HookOutcome::Fail(_) => false,
                     HookOutcome::Xpass(_) => required || !strict_xfail,
-                    HookOutcome::Xfail(_) | HookOutcome::Skipped(_) => !required,
+                    HookOutcome::Xfail(_) | HookOutcome::Skipped(_) | HookOutcome::NotMet(_) => {
+                        !required
+                    }
                 }
             })
     }
@@ -624,6 +640,7 @@ mod tests {
         for failing in [
             None,
             Some(HookOutcome::Xfail("still broken".into())),
+            Some(HookOutcome::NotMet("no queue was full".into())),
             Some(HookOutcome::Skipped("not run".into())),
         ] {
             assert!(!with(failing.clone()).passed(false), "{failing:?}");
@@ -631,6 +648,10 @@ mod tests {
         let works = with(Some(HookOutcome::Xpass("delivered".into())));
         assert!(works.passed(true), "even under strict_xfail");
         assert_eq!(works.label(works.hooks.last().unwrap()), "PASS");
+        // It fails the run, but does not say that the daemon failed (#609).
+        let not_met = with(Some(HookOutcome::NotMet("no queue was full".into())));
+        assert_eq!(not_met.label(not_met.hooks.last().unwrap()), "NOT MET");
+        assert!(not_met.first_failure().is_some());
         let broken = with(Some(HookOutcome::Xfail("still".into())));
         assert_eq!(broken.label(broken.hooks.last().unwrap()), "FAIL");
     }

@@ -20,6 +20,9 @@ rendered at [RFC compliance: ironbgp-bmp](../gen/rfc/ironbgp-bmp.md).
 - **Views per monitored peer:** the pre-policy Adj-RIB-In and, when the router
   sends them, the post-policy Adj-RIB-In, the Adj-RIB-Out (RFC 8671) and the
   Loc-RIB (RFC 9069). Peer Up namespace (RFC 9736).
+- **Self-originated routes** in the pre-policy Adj-RIB-Out, those whose next hop
+  or other mandatory attribute the router sent zero or empty (RFC 8671 §5.2), are
+  kept and marked: their `peer_type` is `Local`.
 - **IPv4 and IPv6 unicast** are stored; other families are counted.
 - **An allow-list of routers** (`StationConfig::allowed_routers`, RFC 7854 §11).
 - **Events** on a channel (`Station::with_events`): peer up and down, routes
@@ -37,7 +40,6 @@ Tested by unit and message tests, a replay of a GoBGP 4.12.0 capture
 |---|---|
 | Route Monitoring that uses ADD-PATH is refused (`Anomaly::AddPathUnsupported`), not applied; GoBGP's Loc-RIB stream is one such case | [#331](https://github.com/dbrucknr/ironbgp/issues/331) |
 | The station only listens; it cannot connect out to a router that waits for the station | [#332](https://github.com/dbrucknr/ironbgp/issues/332) |
-| Empty mandatory attributes in a pre-policy Adj-RIB-Out are not treated as self-originated (RFC 8671 §5.2) | [#333](https://github.com/dbrucknr/ironbgp/issues/333) |
 | Interop is tested against GoBGP only, not FRR | [#334](https://github.com/dbrucknr/ironbgp/issues/334) |
 | ironbgpd cannot send BMP to a station (the router side) | [#335](https://github.com/dbrucknr/ironbgp/issues/335) |
 

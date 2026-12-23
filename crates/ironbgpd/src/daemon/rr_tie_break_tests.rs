@@ -356,10 +356,6 @@ fn assert_rr_attributes_discarded_from(peer_type: PeerType) {
         }
     };
 
-    // The honest route arrives first. If a second boundary fell between the
-    // two inserts, step 9 (oldest eBGP route, External only) would also pick
-    // the honest route, so the selection assertion below can never fail
-    // spuriously; the stored-attribute assertions are deterministic.
     state.on_route_update(IpAddr::V4(honest), v4(honest, false));
     state.on_route_update(IpAddr::V4(attacker), v4(attacker, true));
     state.on_route_update(

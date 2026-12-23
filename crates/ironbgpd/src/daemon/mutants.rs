@@ -13,6 +13,10 @@ use std::cell::Cell;
 /// append to the end of the enum conflict with one another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mutant {
+    /// A ROUTE-REFRESH does not stop a change back to the route the peer
+    /// holds from settling, so a route withdrawn as the pass goes by, and
+    /// back before its withdrawal is sent, is not sent again (#702).
+    RefreshLetsChangesSettle,
     // daemon/deferral.rs
     /// A selection step charges its budget for looking at a family before
     /// it knows the family has a prefix pending, as before #570: at a budget
@@ -106,6 +110,16 @@ pub(crate) enum Mutant {
     /// A first start (no restart marker) sets the first-open R bit.
     RestartWithoutMarker,
 
+    // daemon/ingress.rs
+    /// A multicast or reserved prefix is ignored on arrival but not when its
+    /// route is read back from the Adj-RIB-In.
+    IgnoredNlriNotRechecked,
+    /// An ignored multicast or reserved prefix is not counted in the metric.
+    IgnoredNlriUncounted,
+    /// A multicast or reserved prefix is imported like any other, as before
+    /// #529.
+    SemanticNlriAccepted,
+
     // daemon/mrai.rs
     /// A withdrawal inside the interval is held back like an announcement
     /// (RFC 4271's literal §9.2.1.1), not sent at once.
@@ -124,6 +138,11 @@ pub(crate) enum Mutant {
     /// A last-sent stamp holds an announcement back though the peer has no
     /// route for it, as before #673.
     MraiTrustsStamp,
+
+    // daemon/ingress.rs
+    /// Only our address on the session a route arrived on is ours, as before
+    /// #318: a route through another address of this host is a candidate.
+    OnlySessionAddressIsOwn,
 
     // daemon/originated_limit.rs
     /// The count of routes that `GetOriginationLimits` reads moves as soon as a
@@ -197,6 +216,23 @@ pub(crate) enum Mutant {
     /// Turns of the waiting withdrawals and of the later changes share one
     /// rotation of which family goes first, and so may lock in step.
     WaitingSharesRotation,
+
+    // daemon/own_addresses.rs
+    /// A change of the host's own addresses is not looked at: a route received
+    /// before keeps the verdict it got then, as before #318.
+    OwnAddressChangeIgnored,
+    /// Every route a change of the host's addresses touches is found and
+    /// imported again in one hold.
+    OwnAddressImportInOneHold,
+    /// The walk for those routes reads every received route in one hold, as at
+    /// first in #318.
+    OwnAddressScanInOneHold,
+    /// A second change during the walk starts it again for that change alone: a
+    /// route the walk had not reached keeps the verdict from before the first.
+    OwnAddressWalkForgetsFirstChange,
+    /// A second change during the walk does not start it again: a route it had
+    /// passed keeps the verdict from before the second.
+    OwnAddressWalkNotRestarted,
 
     // daemon/overlap.rs
     /// A change ahead of a walk is timed by the change, not by the walk.
@@ -374,6 +410,33 @@ pub(crate) enum Mutant {
     /// A `WatchRoutes` snapshot walk sends a prefix changed since the
     /// subscription too, instead of leaving it to the pending prefixes.
     WatchWalkSendsPending,
+
+    // daemon/mrai.rs (#180)
+    /// `MraiTracker::decide` passes every decision through at once, as before
+    /// #180: only the route-change paths in `route.rs` are gated, so a lost
+    /// session's replacement, the Graceful Restart paths and a walk's visits
+    /// are neither held nor recorded.
+    MraiOnChangesOnly,
+    /// The MRAI stamp is taken when an announcement is decided, not when its
+    /// UPDATE is handed to the session (Codex review of #180).
+    MraiStampsAtDecision,
+    /// A ROUTE-REFRESH's repeat of the route a peer holds starts the MRAI
+    /// interval again, so a change held meanwhile waits for as long as the
+    /// peer keeps asking.
+    MraiResendRestartsInterval,
+    // daemon/stale_window.rs
+    /// The window for stale withdrawals opens whatever our own OPEN says of
+    /// Graceful Restart: only the peer's capability and the F bit count.
+    StaleWindowIgnoresOurCapability,
+    /// A change that leaves the table with no route for a prefix the peer may
+    /// hold stale owes nothing, as before #703: End-of-RIB removes it.
+    StaleWithdrawalSuppressed,
+    /// A session's window opens with no bound on the withdrawals of stale
+    /// routes it owes.
+    StaleWithdrawalsUnbounded,
+    /// The window stays open after End-of-RIB: withdrawals of stale routes are
+    /// still owed when the peer holds none.
+    StaleWindowNeverCloses,
 
     // daemon/startup_gate.rs
     /// The replay timeout lets End-of-RIB go, as before ADR-062.

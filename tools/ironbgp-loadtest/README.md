@@ -572,15 +572,16 @@ port (both `38363` in that run's configuration). See "Ports" under "Running".
 
 These were expected failures until #292, #295, #297, #304 and #379 merged. Each
 is now a check like any other: anything but `PASS` fails the run, so a daemon
-from before those changes fails.
+from before those changes fails. `NOT MET` fails it too, but says that the run
+never reached the state the hook is for, not that the daemon is wrong.
 
 | Hook | Issue | What passing shows |
 |---|---|---|
 | `recovery-after-rejected-open` | [#164](https://github.com/dbrucknr/ironbgp/issues/164) | after a NOTIFICATION for a wrong AS, a corrected OPEN from the same peer establishes within 15 s |
 | `recovery-after-fsm-error` | #164 | the same after a second OPEN in Established. Inbound connections only: what the daemon dials is not watched |
 | `overflow-from-management-changes-acted-on` | [#281](https://github.com/dbrucknr/ironbgp/issues/281) (PR #379); first #297 | a peer stops reading while only the management API changes routes, for far less than its `SendHoldTime`, then reads again. Its session stays up with no NOTIFICATION, its queue backs up, and it reaches the exact current table, withdrawals included, on the same session; the daemon then reports nothing pending for it. Until #379 this hook required the opposite, that the session end |
-| `batch-larger-than-update-channel` | #281 (PR #379) | one originate batch of 1000 routes with distinct attributes, more UPDATEs than a session's queue holds, reaches every reading observer on the session it already had; some queue is full meanwhile, which shows the batch exceeded it |
-| `table-dump-larger-than-update-channel` | #281 (PR #379) | with 1000 distinct attribute sets in the table, each of 3 new sessions receives the whole table and stays up; its queue is full meanwhile |
+| `batch-larger-than-update-channel` | #281 (PR #379) | one observer stops reading, and its queue is filled until nothing leaves it any more. One originate batch of 1000 routes with distinct attributes, more UPDATEs than a session's queue holds, then reaches the reading observers, and that one once it reads again, each on the session it already had. If its queue could not be filled the hook is `NOT MET`: nothing was shown |
+| `table-dump-larger-than-update-channel` | #281 (PR #379) | with 1000 distinct attribute sets in the table, each of 3 new sessions receives the whole table and stays up; its queue is full meanwhile (`NOT MET` if it never was) |
 | `stalled-peer-closed-by-send-hold-timer` | #281 (PR #379), RFC 9687 | a peer that stops reading for good stays Established until its `SendHoldTime` (480 s here) runs out, then is closed, as the peer itself sees once it reads again (end-of-file or a reset on its socket, recorded within 10 s of the first recorded sign of the end; a NOTIFICATION on a connection left open fails): NOTIFICATION 8/0 if one is read, never Cease / Out of Resources; an error naming Send Hold Timer Expired is logged and the reason reported. The others receive every change meanwhile, and the peer, reconnected, the current table. It adds about 8.5 minutes to every full run |
 | `restart-keeps-acknowledged-restriction` | [#237](https://github.com/dbrucknr/ironbgp/issues/237) | an acknowledged import rejection still holds after the daemon is killed and started again. Failed writes and a changed config file are not covered |
 | `empty-fib-table-advertises-nothing` (`--reproduce` only) | [#300](https://github.com/dbrucknr/ironbgp/issues/300) | with routes installed into a table of their own and next hops resolved with `next_hop_table`, observers receive every route and `ListOriginatedRoutes` lists every origination. Installation into that table is not checked |
@@ -635,6 +636,14 @@ stopped and 510 s after the queue was first seen full. Each verdict is
 also a pure function (`src/soak/runner/outbound.rs`), with unit tests that
 reject each of these failures and a close too early or too late.
 
+**The batch hook makes its own full queue** (#609, 2026-12-23). It used to send
+the batch to peers that were all reading and to fail if no queue happened to
+fill, which depended on how fast they read: 3 of 12 `--reproduce` runs failed on
+a correct daemon. Now one peer stops reading first. On the same daemon (release
+build, x86_64 Linux, shared host) 15 of 15 runs passed; a copy that drops what is
+pending when a queue is full failed 2 of 2 (1036 and 1038 routes missing); and with
+`burst_max_rounds = 0`, so that nothing fills the queue, the run ended `NOT MET`.
+
 Full `smoke` runs, seed 236, same host (functional, not a baseline):
 
 | Daemon | Verdict | Elapsed | What failed |
@@ -652,7 +661,8 @@ existed.
 ### Not yet required
 
 None of these passes silently: each is reported as `XFAIL` (failed as expected),
-`SKIPPED` (not exercised, with the reason), `XPASS` or `FAIL`.
+`SKIPPED` (not exercised, with the reason), `NOT MET` (exercised, but the state
+it is for was never reached), `XPASS` or `FAIL`.
 
 | Hook | Waits on | Today | To promote |
 |---|---|---|---|
@@ -691,8 +701,8 @@ installed and the harness says nothing about the installed routes (#302, #240).
 ### Promoting an expected failure
 
 Hooks live in one table, [`src/soak/hooks.rs`](src/soak/hooks.rs). A required
-hook passes only if the behaviour works; `XFAIL` and `SKIPPED` then fail the
-run. When the fix for an issue is in the daemon under test:
+hook passes only if the behaviour works; `XFAIL`, `SKIPPED` and `NOT MET` then
+fail the run. When the fix for an issue is in the daemon under test:
 
 1. Run its fixture: `soak --reproduce fixtures/<hook>.toml --daemon-bin <daemon>`.
    Exit 3, `NO LONGER FAILS`, is the signal.

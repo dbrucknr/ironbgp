@@ -1,10 +1,26 @@
-# Head-to-head: ironbgpd, BIRD, FRR and GoBGP on a real table
+# Head-to-head: ironbgpd and other open-source BGP daemons on a real table
 
-Measured 2026-12-22 with `just headtohead` (`src/bin/headtohead.rs`), and
+Measured 2026-12-22 with `just headtohead` (`src/bin/headtohead/`), and
 before that on 2026-12-11 ([earlier results](#earlier-results-2026-12-11))
 and 2026-12-02 ([earlier results](#earlier-results-2026-12-02)). One
 machine, inbound only: how fast each daemon takes in full tables from 1, 4 and
 8 eBGP peers, and what that costs in memory and CPU.
+
+The harness also runs OpenBGPD 9.3, RustyBGP 0.2.0 and Holo 0.9.0 (added
+2026-12-22; [versions](#method) and [configuration](#method) below). They have
+not been measured yet: the results below cover ironbgpd, BIRD, FRR and GoBGP
+only. The 2026-12-22 results below were measured before each peer began
+prepending its own AS to every path, the last run without it
+([workload change](#workload-change-2026-12-22)); later runs are not strictly
+comparable with them.
+
+The other direction, sending an originated table to one receiver, is the
+[outbound mode](#outbound-sending-a-table---mode-outbound), added 2026-12-22
+and not yet measured.
+
+A third mode compares outcomes instead of speed: the
+[reference scenarios](#reference-scenarios---mode-reference), added
+2026-12-23.
 
 ## Findings
 
@@ -45,7 +61,10 @@ compares ironbgpd with GoBGP there.
 
 ## Results
 
-2026-12-22. Medians of 3 runs in one session (range in brackets); every
+2026-12-22, before the AS prepend (the last run without it; see "Workload
+change" under
+[Method](https://github.com/dbrucknr/ironbgp/blob/main/tools/ironbgp-loadtest/HEADTOHEAD.md#workload-change-2026-12-22)).
+Medians of 3 runs in one session (range in brackets); every
 requested run completed. Every run started with the CPU cooled (see Method).
 "Converge" is from the first UPDATE written until a poll of the daemon's own
 table shows every peer's sentinel route. Memory is the BGP process's peak
@@ -96,8 +115,16 @@ to the same input. With one peer:
 | FRR 10.7.1 | 1,097,778 | accepted |
 | GoBGP 4.12.0 | 1,097,778 | accepted |
 
-Each count includes one sentinel per peer; BIRD's also includes the host's
-default route, which it learns from the kernel to resolve next hops. This
+Each count includes one sentinel per peer. BIRD's count above also includes
+the host's default route, which BIRD learns from the kernel to resolve next
+hops; its BGP routes number 1,097,778. The route does not change any timing,
+because a run converges when every sentinel is in the table, not at a count.
+It also cannot hide a missing route from the 99 % table check. Since
+2026-12-22, the harness counts only BIRD's best routes learned over BGP or
+configured (`show route primary where source ~ [ RTS_BGP, RTS_STATIC ]
+count`). The default route appears about a second after BIRD starts, so a
+run shorter than that used to see the count change during its stability
+check. This
 peer's table has no `AS_SET` routes (which ironbgpd, BIRD and FRR withdraw,
 RFC 9774 §3); other peers' tables have a few. The differences are under
 0.01 % of the table and do not affect the timings materially.
@@ -275,11 +302,33 @@ see below) and is not included.
 
 ## Method
 
+### Workload change (2026-12-22)
+
+Until 2026-12-22 the peers replayed each path exactly as the collector
+recorded it, so its leftmost AS was the collector peer's, not the simulated
+peer's. RFC 4271 §6.3 lets a receiver check that the leftmost AS is the
+sending peer's ("MAY check"; RFC 7606 §7.2 makes the reaction
+treat-as-withdraw). FRR and OpenBGPD make the check by default and had it
+turned off; Holo 0.9.0 always makes it, with no setting
+(`holo-bgp/src/packet/attribute.rs`), and dropped every replayed route.
+
+Since then each peer prepends its own AS to every path, as RFC 4271 §5.1.2 b
+says a real eBGP neighbour does (`src/bin/headtohead/aspath.rs`), and the
+harness refuses to start if any route of a peer does not begin with that
+peer's AS. Every daemon runs with its default first-AS check. Every path is
+one AS longer than before (4 more octets per UPDATE's `AS_PATH`, and one more
+AS in each best-path comparison), so **results before this change are not
+strictly comparable** with results after it. The 2026-12-22 runs were the
+last without the prepend; every figure on this page comes from them or
+earlier.
+
 **Input.** RIPE RIS rrc00 `latest-bview.gz` of 2026-07-12 16:00 UTC (SHA-256
 prefix `fccd1adb0aeff2a0`), 1,131,289 IPv4 prefixes. Peer `i` replays the
 table of the collector peer with the `i`-th most IPv4 routes in the dump: every
 RIB entry carrying that peer's Peer Index (RFC 6396 §4.3.4), and nothing for
-the prefixes that peer has no route for. Each simulated peer is thus one real
+the prefixes that peer has no route for. Each simulated peer prepends its own
+AS to every path, as a real eBGP neighbour does (RFC 4271 §5.1.2 b; see
+[the workload change](#workload-change-2026-12-22)). Each simulated peer is thus one real
 collector peer, and best-path selection sees real differences in AS path,
 ORIGIN, MED and next hop. The UPDATEs are built once, before any daemon
 starts, and the same bytes go to every daemon.
@@ -298,46 +347,96 @@ within that margin.
 
 **Completion.** Polled every 100 ms with one exact lookup per sentinel —
 `birdc show route <p>`, `vtysh -c 'show bgp ipv4 unicast <p>'`,
-`gobgp global rib <p>`, and ironbgpd's `GetBestRoute` over gRPC — so the
-poll itself does not walk the table. The first version of this harness used
+`gobgp global rib <p>` (GoBGP and RustyBGP), `bgpctl show rib <p>`, and
+ironbgpd's `GetBestRoute` over gRPC — so the poll itself does not walk the
+table. Holo has no such lookup: asked for one route by its key, holod
+searches its Loc-RIB in order (`lookup_list_entry` in
+`holo-northbound/src/state.rs`). For Holo the harness therefore reads only the
+table size (`total-prefixes`, a count holod keeps) until the peers have sent
+everything and the size has held between two polls, and only then looks up
+the sentinels in the Loc-RIB (keyed by prefix, origin and path ID); if a
+lookup misses, it waits for the size to hold again. Holo's completion time thus includes up to one extra poll
+interval, and the last lookups add their own cost to its CPU figure. The first version of this harness used
 table-walking queries (`where` filters, `longer-prefixes`), which slowed BIRD
 by about 0.8 s and added about 150 MiB to its peak at one peer; those numbers
 were discarded. Resolution is the poll interval plus a `docker exec`, roughly
 0.1–0.2 s.
+
+A run counts only if, once converged, the daemon's table ("Best routes")
+holds at least 99 % of the distinct prefixes sent, sentinels included. The
+daemons' RFC differences keep them under 0.01 % apart (below); a daemon far
+under has discarded the workload, and its sentinels' quick arrival says
+nothing about taking in a table. Such a run is listed as failed with the two
+counts.
 
 **Configuration**, matched as far as each daemon allows (the generated configs
 are in `target/headtohead/<daemon>-<peers>p-run<n>/` after a run, with each
 daemon's log):
 
 - Listen on the host's primary address, port 1179; peers connect to it from
-  their loopback addresses, so traffic stays on the host. Not 127.0.0.1: FRR's
+  their loopback addresses, so traffic stays on the host. Holo listens on
+  port 179 on all addresses: its port is not configurable (`BGP_PORT` in
+  `holo-bgp/src/network.rs`). Not 127.0.0.1: FRR's
   zebra does not track loopback addresses, and bgpd then refuses the session
   ("No path to specified Neighbor").
 - Passive sessions, eBGP multihop (BIRD `multihop`, FRR `ebgp-multihop 2`,
-  GoBGP `ebgp-multihop`), import everything, export nothing.
+  GoBGP and RustyBGP `ebgp-multihop`, OpenBGPD `multihop 2`, Holo
+  `transport ebgp-multihop`), import everything, export nothing (OpenBGPD
+  `export none`).
 - No kernel route installation: ironbgpd `fib_install = false`; BIRD has no
-  kernel export; FRR `bgp no-rib`; GoBGP does not install routes.
+  kernel export; FRR `bgp no-rib`; GoBGP does not install routes; OpenBGPD
+  `fib-update no`; RustyBGP installs only with a `zebra` section, which is
+  not configured. Holo has no such setting: it installs every best route
+  through netlink and turns IP forwarding on at startup
+  (`holo-routing/src/rib.rs`, `lib.rs`). Its container runs with Docker's
+  default capabilities, without `NET_ADMIN` (dropped explicitly) and with
+  `/proc/sys` read-only, so in the host's network namespace each attempt
+  fails and nothing on the host changes; holod still builds and sends one
+  netlink request per best route. Its log filter
+  (`RUST_LOG=holo=warn,holo_routing::netlink=off`) leaves out the one error
+  line each failed installation would write; everything else at warning and
+  above is kept, as for BIRD.
 - Next hops resolvable through the host's default route: BIRD learns the
   kernel table (`protocol kernel { learn; ... export none; }`), FRR uses
-  `ip nht resolve-via-default`, GoBGP does not check, ironbgpd reads the
-  kernel table.
-- FRR: `no neighbor ... enforce-first-as`. The replayed routes keep the
-  AS_PATH the collector recorded, so their first AS is not the simulated
-  peer's; FRR's default first-AS check (RFC 4271 §6.3, a MAY) rejected every
-  route. The others do not make the check by default.
+  `ip nht resolve-via-default`, OpenBGPD `nexthop qualify via default` (by
+  default only static and IGP routes qualify), GoBGP and RustyBGP do not
+  check, ironbgpd reads the kernel table. Holo resolves next hops only
+  through its own RIB, which does not learn the kernel's routes, so it is
+  given a static default route to a blackhole (`static-routes ipv4 route
+  0.0.0.0/0 next-hop special-next-hop blackhole`) in place of the host's.
+- The first-AS check (RFC 4271 §6.3) stays at each daemon's default: on for
+  FRR (`enforce-first-as`), OpenBGPD (`enforce neighbor-as`) and Holo, off
+  for the others. The peers' paths start with their own AS, so it passes.
+- OpenBGPD: `allow from any`, since its filter default is deny. Its own
+  route-collector setup (`rde rib ... no evaluate`) turns route selection
+  off; it is not used, because every other daemon here selects best routes.
+- RustyBGP reads GoBGP's configuration format and runs from GoBGP's file
+  unchanged; GoBGP's CLI queries it over the same gRPC API.
+- Holo takes its configuration over its northbound interface, not from a
+  file at startup: once holod answers, `holo-cli --file` commits the
+  generated configuration (YANG `ietf-routing`, `ietf-bgp`), and a line it
+  rejects fails the run. holod's gRPC listens on 127.0.0.1 only and its
+  gNMI server is off (`holod.toml`).
 - FRR runs with `CAP_NET_ADMIN` and `CAP_SYS_ADMIN`, without which its daemons
   do not start. The host's routing tables, rules and forwarding settings were
   compared before and after every session and did not change.
 - Everything else at defaults, except FRR's input-queue limit in the rows
   that say so.
+- "Best routes" counts best routes for ironbgpd, BIRD, FRR, GoBGP and
+  RustyBGP. For OpenBGPD and Holo it counts destinations holding any route
+  (`bgpctl show rib memory`, Holo's `total-prefixes`): neither reports a
+  count of best routes without walking the table.
 
 **Environment.** Intel Core i9-13900K (32 threads), 125 GiB RAM, Pop!_OS 24.04,
 Linux 7.2.15, Docker 29.10.2 (29.10.1 before 2026-12-22), system76-power profile Performance (cpufreq
 governor `performance`, EPP `performance`; the harness prints both in its
 report). BIRD, FRR and GoBGP run in Docker with host networking; ironbgpd
 runs natively. Memory and CPU are read from `/proc/<pid>` of the BGP process in
-each case (`bird`, `bgpd`, `gobgpd`, `ironbgpd`), so the container adds
-nothing to them. The process is the one the run started — the spawned
+each case (`bird`, `bgpd`, `gobgpd`, `rustybgpd`, `holod`, `ironbgpd`), so the
+container adds nothing to them. OpenBGPD runs as several `bgpd` processes
+(parent, session engine, route decision engine, RTR); their peaks and CPU
+times are summed, which overstates its peak by whatever the processes'
+peaks do not coincide. The process is the one the run started — the spawned
 ironbgpd, or the named process descended from the run's container — never a
 same-named process elsewhere on the host. ironbgpd is this repository at
 `5c71cc0` for the 2026-12-22 results, `c6866d0` for the 2026-12-11 ones and
@@ -366,18 +465,222 @@ image is the same (`e995beaa50fd`). On 2026-12-22 the BIRD and GoBGP images
 were rebuilt again from the same Dockerfiles (`c380ecebff0c` and
 `1084d7dabdc2`), and FRR's image is still `e995beaa50fd`.
 
+Added 2026-12-22, each the latest stable release that day:
+
+| Daemon | Version | Source | Image |
+|---|---|---|---|
+| OpenBGPD (portable) | 9.3 | release tarball <https://cdn.openbsd.org/pub/OpenBSD/OpenBGPD/openbgpd-9.3.tar.gz>, SHA-256 checked | `headtohead/Dockerfile.openbgpd`, Debian bookworm, default options, with `libmnl` for kernel route reads |
+| RustyBGP | 0.2.0 | release binary <https://github.com/osrg/rustybgp/releases/tag/v0.2.0>, SHA-256 pinned (none is published) | `headtohead/Dockerfile.rustybgp`, with GoBGP 4.12.0's CLI |
+| Holo | 0.9.0 | tag `v0.9.0` (`947daeb`) of <https://github.com/holo-routing/holo>, built with Holo's own steps | `headtohead/Dockerfile.holo` |
+| holo-cli | commit `6cffb9c` | <https://github.com/holo-routing/holo-cli> | same image |
+
+Holo publishes no image of 0.9.0 (its registry has 0.8.0 and `latest`), so
+holod is built from the tag. holo-cli's last release, 0.5.0 (2025-04),
+predates holod 0.9.0's API; it is pinned to the commit merged the same day as
+holod 0.9.0 (2026-02-21), the first with `show bgp`. ExaBGP is not in the
+inbound comparison: it keeps no RIB to converge. It is in the outbound one
+([below](#outbound-sending-a-table---mode-outbound)).
+
+## Outbound: sending a table (`--mode outbound`)
+
+Added 2026-12-22, not yet measured. How long each daemon takes to send N
+routes it originates to one eBGP receiver, and what that costs: ironbgpd,
+BIRD, FRR, GoBGP, OpenBGPD, ExaBGP and RustyBGP. Holo is left out of this
+mode for now: its kernel installation of every route cannot be turned off,
+and its outbound path has not been checked against this harness. It may be
+added later.
+
+**Routes.** `capacity`'s base set (`tools/ironbgp-stress/src/shared/
+workload.rs`, shared, not copied): of every 32 routes one is a /24 from
+128.0.0.0 up and the rest /32 host routes from 16.0.0.0 up, ORIGIN IGP, no
+communities, next hop the sender's own address on the session.
+
+**Loading methods differ, as each daemon is used.** The sender is started
+with its session to the receiver configured but not yet up, and given the N
+routes the way it is normally given originated routes:
+
+| Daemon | Loaded by |
+|---|---|
+| ironbgpd | gRPC `OriginateRoutes`, 10,000 routes a call (`--batch`) |
+| GoBGP, RustyBGP | GoBGP's gRPC `AddPathStream`, 10,000 paths a message, as `capacity` loads GoBGP |
+| ExaBGP | its process API: a helper process writes one `announce route <p> next-hop self` line per route to ExaBGP's input, as controllers drive it |
+| BIRD | static configuration: one `route <p> blackhole;` per route in a `protocol static` |
+| FRR | static configuration: one `network <p>` per route, `no bgp network import-check` |
+| OpenBGPD | static configuration: one `network <p>` per route |
+
+So "Load" is not one quantity: for the API-loaded daemons it runs from the
+first call until the daemon's own table holds all N; for the
+configuration-loaded ones, from the container's start (parsing included)
+until then. ExaBGP has no load time: the harness has no query of what it
+holds, so the receiver is started as soon as ExaBGP's process runs, and
+ExaBGP may still be taking routes in from its helper while it sends. The
+send times below start only once the load is complete, so they compare like
+with like, except that ExaBGP's may include part of its load.
+
+**Receiver.** BIRD 3.4.1 (the same image as inbound), at 127.0.0.2, AS
+65101, connecting to the sender at the host's primary address, port 1179,
+importing everything and exporting nothing. It starts only after the
+sender's table is full. Its log records, with microsecond times
+(`timeformat log "%s.%6f"`, `debug { states, events, packets }`), the
+session's establishment, the first UPDATE and End-of-RIB.
+
+**A send ends when the receiver holds every prefix**, measured at the
+receiver, whether or not the sender sends End-of-RIB (RFC 4724 makes
+End-of-RIB part of graceful restart, and GoBGP, for one, sends it only to a
+peer that negotiated it). Timings, all from the receiver:
+
+- Established → all routes: the headline figure. From the session's
+  establishment in the receiver's log to the return of the first 100 ms
+  poll of `birdc show protocols all dut` that shows N imported routes: an
+  upper bound, within one poll and one `docker exec` (roughly 0.1–0.2 s).
+- First UPDATE → all routes: the same, from the first UPDATE in the log.
+- Established → End-of-RIB, from the log, where the sender sends it: a
+  secondary figure, shown as "not sent" otherwise. BIRD stamps log lines
+  with its event loop's time, so messages read in one loop pass share a
+  time.
+- Peak RSS (VmHWM) of the sender's processes, summed, and their CPU time
+  during the load and during the send. For the senders loaded by
+  configuration the load's CPU counts from process start, so parsing the
+  configuration is in it; for the API-loaded ones, from just before the
+  first call.
+
+Every wait in the load (the API calls, a configuration-loaded sender's
+first answer, its own table filling) is bounded by `--timeout-secs` from
+the start of the load; a stalled call fails the run there. After the wait
+for End-of-RIB the receiver is checked once more: still Established, still
+exactly N routes, so a surplus that arrives after the first full poll fails
+the run.
+
+**Verdicts.** A run fails, with its cause, if the receiver holds more than
+N routes, its session leaves Established, the sender's process exits, or
+the receiver does not hold N within `--timeout-secs`. Once the count reaches
+N, the receiver's table is read once (`birdc show route protocol dut`, after
+the timing) and compared with the N prefixes sent: one missing, or one in
+another's place, fails the run. A sender whose End-of-RIB arrives before its
+last route (a poll launched after End-of-RIB still showed fewer than N) is
+flagged in the table, not failed.
+
+**Sender configuration.** One passive eBGP session to the receiver, eBGP
+multihop where the daemon needs it for a non-connected neighbour, export
+everything (the receiver sends nothing back), no kernel installation (ironbgpd
+`fib_install = false`, FRR `bgp no-rib`, OpenBGPD `fib-update no`; BIRD,
+GoBGP, RustyBGP and ExaBGP install nothing without further configuration).
+Non-default settings:
+
+- FRR `no bgp network import-check`: by default FRR announces a `network`
+  only if the prefix is in its RIB; the originated prefixes are not.
+- OpenBGPD `allow to any`: its filter default is deny.
+- ExaBGP `exabgp_api_ack=false`: the helper writes its lines without
+  reading ExaBGP's acknowledgement of each.
+- GoBGP and RustyBGP run from the same file, at GoBGP's defaults: no
+  graceful restart. GoBGP then sends no End-of-RIB (`getBestFromLocal`,
+  `pkg/server/server.go`), so its End-of-RIB column reads "not sent"; its
+  send is timed to its last prefix like every other.
+- GoBGP and RustyBGP keep the default global import policy: GoBGP applies
+  its global import policy to paths added over the API, so a reject would
+  discard every originated route.
+- FRR runs as configured for the inbound runs (`frr defaults traditional`).
+  It waits its `coalesce-time` (1000 ms by default, "the time ... BGP will
+  delay before deciding what peers can be put into an update-group
+  together") before sending, which shows on small tables; it is not tuned.
+- BIRD routes are `blackhole` static routes, the simplest that BIRD exports
+  without a real next hop.
+
+ExaBGP 5.0.15 is the latest stable release on 2026-12-22: the release
+zipapp <https://github.com/Exa-Networks/exabgp/releases/tag/5.0.15>,
+SHA-256 pinned, on Debian bookworm's Python (`headtohead/Dockerfile.exabgp`).
+
+Results are written to `target/headtohead/outbound-results.md`.
+
+## Reference scenarios (`--mode reference`)
+
+Differential testing of behaviour, not speed (#669): the same scripted BGP
+events into ironbgpd, BIRD, FRR and GoBGP, and what each sends on compared
+with the outcome the RFCs fix. Run it with `just headtohead-reference`
+(about 12 minutes).
+
+**Setup.** Three eBGP senders and one receiver, all played by the harness,
+around one fresh daemon per scenario. Each session is one hop over a Docker
+network of its own, IPv4 transport, IPv4 and IPv6 unicast, no graceful
+restart. ironbgpd runs in a container too (`--ironbgpd-image`).
+
+**Verdict.** The receiver's table is read from the UPDATEs on the wire:
+prefixes, ORIGIN, AS_PATH, MED, LOCAL_PREF, communities and every other
+attribute except the next hop, which depends on the topology. Each
+expectation comes from RFC text quoted beside it in
+`src/bin/headtohead/reference/cases.rs`, never from what a daemon does.
+After each step every sender announces a marker route, and the step counts
+only once the markers have arrived and the outcome has held for a second. A
+scenario in which no test route was seen fails. `reference-results.md` in the
+work directory holds the table, and each scenario's directory holds the
+configuration, the daemon's log and every UPDATE in hexadecimal.
+
+**Reading a difference.** It is a prompt to read the RFC, not a verdict. The
+command exits 1 if ironbgpd differs, a control is missed or something could
+not run; another daemon's difference is only reported.
+
+**Scenarios.** RFC 4271 §9.1.2.2's tie-breakers, one each; withdraw with and
+without a fallback; a peer flap; export policy that rewrites communities; and
+RFC 7606's reactions to malformed attributes. The tie-breaker routes arrive in
+both orders. Eight negative controls (a wrong expectation or an altered event
+stream) run every time and must be reported as differences.
+
+**Settings that bring a daemon to the RFC's behaviour**, or let it run:
+
+| Daemon | Setting | Without it |
+|---|---|---|
+| FRR | `bgp bestpath compare-routerid` | keeps the external route already selected (RFC 5004) and never compares identifiers |
+| GoBGP | `external-compare-router-id = true` | prefers the older external route and never compares identifiers; it leaves a best route that is announced again as an equal |
+| GoBGP | `treat-as-withdraw = true` per neighbour | nothing changed: with `false`, 4.12.0 gave the same result in every malformed-attribute scenario; set to state the intent |
+| FRR | `no bgp ebgp-requires-policy` | sends and accepts nothing without a policy (RFC 8212) |
+| ironbgpd | `import_default` and `export_default` `"accept"` | the same (RFC 8212) |
+| ironbgpd | `local_ipv6` | no IPv6 next hop for a session over IPv4 |
+
+BIRD needs none. ironbgpd has no setting for policy terms, so the policy
+scenarios do not run on it.
+
+**Results, 2026-12-23**, one run, ironbgpd at `72cdd602`, 53 scenarios and 8
+controls per daemon. Every control a daemon could run was caught. ironbgpd
+could not run the two policy scenarios or their control.
+
+| Daemon | Matches | Differs |
+|---|---|---|
+| ironbgpd | 51 | 0 |
+| BIRD 3.4.1 | 53 | 0 |
+| FRR 10.7.1 | 53 | 0 |
+| GoBGP 4.12.0 | 46 | 7 |
+
+- **ironbgpd: none now.** An earlier run the same day, at `f21f055`, differed
+  in three best-path scenarios: ironbgpd preferred the older of two equal
+  external routes, a step RFC 4271 §9.1.2.2 does not have. #73 removed it. The
+  other daemons' results were the same in both runs.
+- **GoBGP, LOCAL_PREF, ORIGINATOR_ID and CLUSTER_LIST of length 3 from an
+  external peer, IPv4 and IPv6** (six): it withdraws the route where RFC 7606
+  §7.5, §7.9 and §7.10 say to discard the attribute.
+- **GoBGP, a last attribute that overruns the attributes, IPv4** (one): it
+  logs "treated as withdraw", but the receiver keeps the earlier route
+  (RFC 7606 §4).
+
+**Not covered:** graceful restart, iBGP and interior cost, the AFI/SAFI
+disable reaction (RFC 7606 §7.11), the value of the next hop, and timing.
+
 ## Caveats
 
 - One machine, one dump, loopback transport. Absolute numbers will differ
   elsewhere; the comparison is the point.
-- Inbound only, no kernel installation, no policy beyond accept-all. Daemons
-  that are slower to take routes in may be faster at other work (outbound
-  dumps, FIB programming, policy).
+- The results are inbound only, with no kernel installation and no policy
+  beyond accept-all. Daemons that are slower to take routes in may be faster
+  at other work (outbound dumps, FIB programming, policy).
 - ironbgpd's event loop runs on one core; BIRD 3 and GoBGP spread work
   across threads (at eight peers GoBGP averaged more than 10 of the 16
   threads it was given on 2026-12-22, about 11 on 2026-12-11, and about 15 of
   32 on 2026-12-02). On a machine
   with fewer cores, GoBGP's lead at eight peers would shrink.
+- **Every figure on this page predates the AS prepend.** The 2026-12-22 runs
+  were the last without it (see "Workload change" under
+  [Method](https://github.com/dbrucknr/ironbgp/blob/main/tools/ironbgp-loadtest/HEADTOHEAD.md#workload-change-2026-12-22)):
+  every path is one AS longer in runs after them, so those are not strictly
+  comparable with these.
 - **The three dates are not measured alike.**
   - On 2026-12-11 and 2026-12-22 the daemons had 16 hardware threads, not 32.
   - On 2026-12-11 the host carried other work on its remaining cores
@@ -400,6 +703,10 @@ were rebuilt again from the same Dockerfiles (`c380ecebff0c` and
   its read flow control, not its route processing; the tuned rows show the
   latter. Other FRR settings were not explored.
 - BIRD 2.x, still widely deployed, was not tested.
+- Holo is configured as closely as it allows, with three differences the others do not have: it
+  attempts (and fails) a kernel installation for every best route, it
+  listens on port 179, and its completion check waits for its table size to
+  hold before looking up the sentinels (see Method).
 
 ## Reproduce
 
@@ -407,10 +714,18 @@ were rebuilt again from the same Dockerfiles (`c380ecebff0c` and
 curl -O https://data.ris.ripe.net/rrc00/latest-bview.gz
 just headtohead ./latest-bview.gz --peers 1,4,8 --runs 3
 just headtohead ./latest-bview.gz --daemons frr --frr-input-queue-limit 1000000
+just headtohead ./latest-bview.gz --daemons openbgpd,rustybgp,holo
+# A quick check that every daemon runs, not a measurement:
+just headtohead ./latest-bview.gz --peers 1 --runs 1 --routes-per-peer 20000 --cooldown-secs 0
+just headtohead-outbound --routes 100000,1000000 --runs 3
+# A quick check that every sender runs, not a measurement:
+just headtohead-outbound --routes 20000 --runs 1 --cooldown-secs 0
+just headtohead-reference
+just headtohead-reference --scenario 'best path' --daemons ironbgpd,bird
 ```
 
 Results are printed and written to `target/headtohead/results.md`. A run that
-fails (a daemon that does not start, a send error, no convergence within
-`--timeout-secs`, a container Docker does not remove within 30 s) is listed
-there with its error, the "Runs" column counts only the successful runs a
+fails (a daemon that does not start, a send error, a daemon process that
+exits during the run, no convergence within `--timeout-secs`, a container
+Docker does not remove within 30 s) is listed there with its error, the "Runs" column counts only the successful runs a
 median covers, and the command exits 1.

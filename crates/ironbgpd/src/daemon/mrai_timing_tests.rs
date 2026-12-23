@@ -404,6 +404,55 @@ async fn change_late_in_the_interval() -> Result<(), String> {
     })
 }
 
+/// [`change_late_in_the_interval`], with the change made by a re-evaluation
+/// walk (#721 review): at 5.05 s every peer's export policy is set to give
+/// the route a MED, as a management call does, so the walk's visit is the
+/// change, and MRAI holds it (`MraiTracker::decide`).
+///
+/// Expected, for interval I: the changed route at 0.3 s + I if that is after
+/// 5.05 s, else at 5.05 s. A walk's hold left to the heartbeat would go at
+/// 6 s for the 5 s peer.
+async fn reevaluation_late_in_the_interval() -> Result<(), String> {
+    use ironbgp_policy::{
+        Accept, ActionSequence, AnyCondition, DefaultAction, Policy, SetMed, Term,
+    };
+    use ironbgp_types::Med;
+    let daemon = Daemon::start().await;
+    daemon.at(Duration::from_millis(300)).await;
+    daemon.announce(P1, community(1)).await;
+    daemon.at(Duration::from_millis(5_050)).await;
+    {
+        let mut state = daemon.state.write().await;
+        for (peer, ..) in PEERS {
+            let mut policy = Policy::new(DefaultAction::Accept);
+            policy.add_term(Term::new(
+                AnyCondition,
+                ActionSequence::new()
+                    .then(SetMed::new(Med::new(70)))
+                    .then(Accept),
+            ));
+            state.export_policies.insert(peer, policy);
+        }
+        state.reevaluate_all_exports();
+    }
+    daemon.at(secs(60)).await;
+    check_all(&daemon, P1, |interval| {
+        let first = Duration::from_millis(300);
+        vec![
+            (first, Wire::Announce(community(1))),
+            (
+                (first + interval).max(Duration::from_millis(5_050)),
+                Wire::Announce(community(1)),
+            ),
+        ]
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reevaluation_late_in_the_interval_is_released_at_its_end() {
+    reevaluation_late_in_the_interval().await.unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_change_late_in_the_interval_is_released_at_its_end() {
     change_late_in_the_interval().await.unwrap();
@@ -479,6 +528,21 @@ async fn control_an_unwoken_loop_is_caught() {
     let line = format!(
         "{EBGP_FIVE}: Announce({}) reached the session at 6s, expected at 5.3s",
         community(2)
+    );
+    assert_eq!(why, line);
+}
+
+/// The loop not woken for a hold a re-evaluation walk made: the 5 s peer's
+/// release waits for the heartbeat at 6 s.
+#[tokio::test(start_paused = true)]
+async fn control_an_unwoken_loop_after_a_walk_is_caught() {
+    let _on = mutants::activate(Mutant::MraiLoopNotWoken);
+    let why = reevaluation_late_in_the_interval()
+        .await
+        .expect_err("caught");
+    let line = format!(
+        "{EBGP_FIVE}: Announce({}) reached the session at 6s, expected at 5.3s",
+        community(1)
     );
     assert_eq!(why, line);
 }

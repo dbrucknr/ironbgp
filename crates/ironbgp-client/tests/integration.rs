@@ -59,6 +59,7 @@ fn proto_peer() -> ProtoPeerState {
         peer_gr_restart_time: 0,
         configured_role: String::new(),
         negotiated_role: String::new(),
+        opened_without_capabilities: false,
         originated_next_hop_v6: Default::default(),
         originated_next_hop_v4: Default::default(),
     }

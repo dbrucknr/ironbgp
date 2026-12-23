@@ -104,6 +104,7 @@ The ones to graph first:
 | `ironbgpd_health_unmet_requirement` | `reason` | 1 while that requirement is unmet |
 | `ironbgpd_health_degraded` | `reason` | 1 while that optional impairment holds |
 | `ironbgpd_bgp_session_up` | `peer` | 1 while Established |
+| `ironbgpd_bgp_session_without_capabilities` | `peer` | 1 while a session is up without BGP capabilities, because the peer refused them: IPv4 unicast only, no IPv6. `ironbgp peer get` says so too |
 | `ironbgpd_bgp_sessions_terminated_total` | `peer`, `reason` | why sessions ended: `unclean`, `notification` (the peer sent one), `notification_sent`, `operator_stop`, `send_hold_timer_expired` |
 | `ironbgp_session_malformed_attributes_total` | `peer`, `type_code`, `action` | malformed path attributes the decoder found in the peer's UPDATEs (RFC 7606), every one, also those [not logged](logging.md#malformed-updates). `type_code` is the attribute's number, or `other` for one the daemon does not know; `action` is `treat_as_withdraw`, `attribute_discard` or `session_reset`. No series until one is found |
 | `ironbgpd_bgp_adj_rib_in_prefixes` / `_adj_rib_out_prefixes` | `peer` | routes received from / sent to each peer |
@@ -137,8 +138,8 @@ The ones to graph first:
 
 Not every series exists from the start:
 
-- A configured peer has `ironbgpd_bgp_session_up`, `_adj_rib_in_prefixes`
-  and `_adj_rib_out_prefixes` at zero from the moment it is configured. Its
+- A configured peer has `ironbgpd_bgp_session_up`, `_session_without_capabilities`,
+  `_adj_rib_in_prefixes` and `_adj_rib_out_prefixes` at zero from the moment it is configured. Its
   other series (terminations, UPDATE counts, outbound backlog,
   `ironbgpd_bgp_ipv6_next_hop_missing`, …) appear with the first event that
   sets them. Per-peer series are zeroed, not removed, when a peer is removed.
@@ -161,6 +162,9 @@ ironbgpd_health_degraded == 1
 
 # A session is down
 ironbgpd_bgp_session_up == 0
+
+# A session is up but carries IPv4 unicast only: the peer refused capabilities
+ironbgpd_bgp_session_without_capabilities == 1
 
 # Sessions flapping
 increase(ironbgpd_bgp_sessions_terminated_total[15m]) > 3

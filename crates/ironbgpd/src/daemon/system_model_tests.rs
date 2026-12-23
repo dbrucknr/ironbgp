@@ -82,8 +82,7 @@
 //   received from an external peer "MUST be ignored" (§5.1.5). Then (a), the
 //   shortest AS_PATH, confederation segments not counted (RFC 5065 §5.3).
 //   The generator gives every (peer, variant) its own path length, so (a)
-//   always decides and the later tie-breakers (and the daemon's route-age
-//   step, which no RFC has) are deliberately out of scope. A locally
+//   always decides and the later tie-breakers are deliberately out of scope. A locally
 //   originated route has an empty path and degree 100.
 // - Advertisement, RFC 4271 §9.2 and §5.1.2, RFC 5065 §4.1: to an external
 //   peer the path with confederation segments removed and our public AS
@@ -179,6 +178,14 @@
 //    was complete and selection had run, since the new process starts from
 //    nothing. A change within one event is not seen, so the tick before
 //    selection was complete counts too.
+// 10. toward a peer with an `advertisement_interval`, no announcement of a
+//     prefix whose previous announcement in this session was sent (handed to
+//     the session) after the last MRAI expiry, unless its target went to none
+//     since or the peer read a withdrawal of it (RFC 4271 §9.2.1.1, ADR-091's
+//     recorded deviation for withdrawals), whatever path sends it: a change, a
+//     lost session, Graceful Restart, a walk (#180). The interval runs from
+//     the send, so a decision that waited in a stalled queue is held from
+//     when it went.
 //
 // Known open defects are tolerated narrowly, each behind a constant and
 // with a strict `#[ignore]` test: #323 (an originated IPv4 route leaves the
@@ -379,6 +386,15 @@ struct Setup {
     /// The selection step budget, in prefixes.
     step: usize,
     mix: Mix,
+    /// Each peer's `advertisement_interval`, in seconds (ADR-091: none by
+    /// default; 0 is none too). The model's clock never runs an interval out:
+    /// only `MraiExpired` ends one.
+    intervals: [Option<u16>; PEERS],
+}
+
+/// Whether peer `k`'s changes are rate-limited (RFC 4271 §9.2.1.1).
+fn limited(setup: &Setup, k: usize) -> bool {
+    setup.intervals[k].is_some_and(|s| s > 0)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -637,6 +653,9 @@ struct Model {
     owed_before: BTreeMap<(usize, Fam, usize), Vec<Attrs>>,
     /// Every target each peer has had for a prefix, with the tick since which.
     history: BTreeMap<(usize, Fam, usize), Vec<(u64, Attrs)>>,
+    /// When each (peer, family, prefix)'s target last went to none: a
+    /// withdrawal, which clears the MRAI stamp (ADR-091's recorded deviation).
+    none_at: BTreeMap<(usize, Fam, usize), u64>,
     /// The ticks at which a peer's table left a cell uncovered.
     uncovered_at: BTreeMap<(usize, Fam, usize), BTreeSet<u64>>,
     /// The last tick after which a family's selection was deferred or incomplete.
@@ -666,6 +685,7 @@ impl Model {
             targets: BTreeMap::new(),
             owed_before: BTreeMap::new(),
             history: BTreeMap::new(),
+            none_at: BTreeMap::new(),
             uncovered_at: BTreeMap::new(),
             unselected_at: [0; 2],
         }
@@ -865,6 +885,8 @@ impl Model {
                                 .or_default()
                                 .push((tick, a.clone()));
                             self.owed_before.entry((j, fam, p)).or_default().push(a);
+                        } else {
+                            self.none_at.insert((j, fam, p), tick);
                         }
                     }
                 }
@@ -1084,6 +1106,9 @@ struct MockPeer {
     /// announcement less than an MRAI interval later is held back (RFC 4271
     /// §9.2.1.1).
     announced_at: [BTreeMap<usize, u64>; 2],
+    /// For each prefix, the tick its last announcement on this session was
+    /// sent at (invariant 10).
+    last_sent_at: [BTreeMap<usize, u64>; 2],
     /// It does not read its session for now.
     stalled: bool,
     /// It has not read all that came while it did not.
@@ -1163,7 +1188,7 @@ fn peer_config(setup: &Setup, k: usize) -> config::PeerConfig {
         hold_time: None,
         shutdown_message: None,
         connect_retry_time: None,
-        advertisement_interval: None,
+        advertisement_interval: setup.intervals[k],
         max_prefixes_v4: None,
         max_prefixes_v6: None,
         max_prefixes_restart: None,
@@ -1400,6 +1425,7 @@ impl Driver {
         peer.behind = peer.stalled;
         peer.sent_at.clear();
         peer.announced_at = Default::default();
+        peer.last_sent_at = Default::default();
         for held in &mut peer.held {
             if unclean && graceful(k) {
                 for g in held.values_mut() {
@@ -1876,6 +1902,8 @@ impl Driver {
                     .owed_before
                     .insert((j, fam, p), now.into_iter().collect());
             }
+            // A withdrawal clears the stamp (ADR-091's recorded deviation).
+            self.peers[j].last_sent_at[fam.i()].remove(&p);
             if self.peers[j].held[fam.i()].remove(&p).is_none() {
                 self.stats.needless_withdrawals += 1;
             }
@@ -1926,7 +1954,35 @@ impl Driver {
             {
                 v.drain(..=pos);
             }
+            // Invariant 10, RFC 4271 §9.2.1.1: "Two UPDATE messages sent by
+            // a BGP speaker to a peer that advertise feasible routes and/or
+            // withdrawal of unfeasible routes to some common set of
+            // destinations MUST be separated by at least
+            // MinRouteAdvertisementIntervalTimer", on every path that sends
+            // (#180). The interval runs from the send of the first (the
+            // Codex review of #180), whenever it was decided; a withdrawal
+            // clears the stamp when it is decided (ADR-091's recorded
+            // deviation), so not one after the target went to none, though the
+            // withdrawal itself was never sent. It may have gone to none while
+            // the first still waited to be sent: so since the first was made.
+            let first_made = self.peers[j].held[fam.i()].get(&p).and_then(|g| g.made);
+            if limited(&self.setup, j)
+                && let Some(after) = self.peers[j].last_sent_at[fam.i()].get(&p).copied()
+                && after > self.mrai_expired_at
+                && self
+                    .model
+                    .none_at
+                    .get(&(j, fam, p))
+                    .is_none_or(|&n| n < first_made.unwrap_or(after))
+            {
+                return Err(format!(
+                    "event {at}: P{j} was sent {fam:?} {p} {attrs:?} inside its MRAI interval: \
+                     the last announcement was sent at tick {after}, and the interval has \
+                     not ended since (RFC 4271 §9.2.1.1)"
+                ));
+            }
             self.peers[j].announced_at[fam.i()].insert(p, self.model.tick);
+            self.peers[j].last_sent_at[fam.i()].insert(p, sent_at);
             let Some(made) = self.model.made(j, fam, p, &attrs, sent_at) else {
                 return Err(format!(
                     "event {at}: P{j} was sent {fam:?} {p} {attrs:?}, which was never to be sent to it"
@@ -2313,15 +2369,24 @@ fn setup() -> impl Strategy<Value = Setup> {
         prop_oneof![Just(1usize), Just(3), Just(4096)],
         1..5usize,
         prop_oneof![Just(Mix::Both), Just(Mix::OnlyV4), Just(Mix::OnlyV6)],
+        prop::array::uniform5(prop_oneof![
+            2 => Just(None),
+            1 => Just(Some(0u16)),
+            1 => Just(Some(5)),
+            2 => Just(Some(30)),
+        ]),
     )
-        .prop_map(|(confed, rov, capacity, hold_prefixes, step, mix)| Setup {
-            confed,
-            rov,
-            capacity,
-            hold_prefixes,
-            step,
-            mix,
-        })
+        .prop_map(
+            |(confed, rov, capacity, hold_prefixes, step, mix, intervals)| Setup {
+                confed,
+                rov,
+                capacity,
+                hold_prefixes,
+                step,
+                mix,
+                intervals,
+            },
+        )
 }
 
 fn case() -> impl Strategy<Value = (Setup, Vec<Event>)> {
@@ -2376,6 +2441,7 @@ fn replacing() -> impl Strategy<Value = (Setup, Vec<Event>)> {
             hold_prefixes,
             step: 1,
             mix,
+            intervals: [None; PEERS],
         });
     (setup, proptest::collection::vec(event, 10..60)).prop_map(|(setup, events)| {
         let events = events.into_iter().map(|e| setup.mix.apply(e)).collect();
@@ -2500,6 +2566,202 @@ fn expect_found_in(
 // Each switches on one deliberate defect and shows the randomized model finds
 // it, by the check meant to: the deterministic runner makes the case count a
 // fixed cost, chosen as a few times what finding it took.
+
+/// #180, found by the extended model: P3 (iBGP, `advertisement_interval =
+/// 5`) is sent a route; a change to it inside the interval is held; a ROA's
+/// re-evaluation walk then sent it at once. Now the walk decides under the
+/// gate, and the change waits for the interval.
+#[test]
+fn a_walk_does_not_send_a_change_mrai_holds_back() {
+    let ann = |otc| Ann {
+        v: 0,
+        otc,
+        lp: false,
+        looped: false,
+    };
+    let setup = Setup {
+        rov: true,
+        hold_prefixes: 4096,
+        intervals: [None, None, None, Some(5), None],
+        ..PLAIN
+    };
+    let events = [
+        Event::Announce {
+            peer: 1,
+            fam: Fam::V6,
+            p: 4,
+            ann: ann(Otc::None),
+        },
+        Event::Announce {
+            peer: 1,
+            fam: Fam::V6,
+            p: 4,
+            ann: ann(Otc::Member),
+        },
+        Event::RoaAdded {
+            fam: Fam::V4,
+            p: 0,
+            asn: 0,
+        },
+    ];
+    expect_pass(setup, &events, Strict::default());
+    let _on = activate(Mutant::MraiOnChangesOnly);
+    let err = run_case(setup, &events).expect_err("the control");
+    assert!(err.contains("inside its MRAI interval"), "{err}");
+}
+
+/// Found by the model at 20,000 cases: P4 (5 s) is owed P3's route when a ROA
+/// rejects it. The route goes out before the walk reaches the prefix and
+/// decides the withdrawal; our own route is originated before that is sent.
+/// P4 gets one route and then the other, with no withdrawal between and no
+/// wait: the withdrawal cleared the stamp when it was decided (ADR-091's
+/// recorded deviation). Waiting would leave P4 on a route already rejected.
+#[test]
+fn a_route_that_overtakes_an_unsent_withdrawal_does_not_wait() {
+    let setup = Setup {
+        rov: true,
+        capacity: 2,
+        hold_prefixes: 3,
+        intervals: [None, None, None, None, Some(5)],
+        ..PLAIN
+    };
+    let withdraw = Event::WithdrawOriginated { fam: Fam::V4, p: 0 };
+    let events = [
+        Event::Announce {
+            peer: 3,
+            fam: Fam::V6,
+            p: 2,
+            ann: Ann {
+                v: 0,
+                otc: Otc::None,
+                lp: false,
+                looped: false,
+            },
+        },
+        Event::RoaAdded {
+            fam: Fam::V6,
+            p: 2,
+            asn: 1,
+        },
+        withdraw.clone(),
+        withdraw,
+        Event::Originate { fam: Fam::V6, p: 2 },
+        Event::Pump,
+    ];
+    expect_pass(setup, &events, Strict::default());
+}
+
+/// Codex review of #180, found by the model with the stamp taken at the
+/// decision (`Mutant::MraiStampsAtDecision`): P0 (5 s) has room for one
+/// UPDATE, so its route for p2 is decided behind p0's and sent only after an
+/// MRAI expiry; p2's change then is inside the interval of that send. With the
+/// stamp taken at the send it is held; at the decision, it went at once.
+#[test]
+fn a_decision_sent_after_an_expiry_starts_the_interval() {
+    let setup = Setup {
+        intervals: [Some(5), None, None, None, None],
+        ..PLAIN
+    };
+    let events = [
+        Event::Announce {
+            peer: 2,
+            fam: Fam::V4,
+            p: 0,
+            ann: plain(0),
+        },
+        Event::Announce {
+            peer: 1,
+            fam: Fam::V4,
+            p: 2,
+            ann: plain(0),
+        },
+        Event::MraiExpired,
+        Event::Down {
+            peer: 2,
+            unclean: false,
+        },
+        Event::Originate { fam: Fam::V4, p: 2 },
+    ];
+    expect_pass(setup, &events, Strict::default());
+    let _on = activate(Mutant::MraiStampsAtDecision);
+    let err = run_case(setup, &events).expect_err("the control");
+    assert!(err.contains("inside its MRAI interval"), "{err}");
+}
+
+/// A model error `the_daemon_matches_the_system_model` found on CI (#180):
+/// P0, which does not read, is sent a route, its withdrawal and another route.
+/// When it reads them, the first route is the target again, set at a tick
+/// after it was sent. The check took that tick for its decision, and so held
+/// the next announcement to an interval the daemon never started, though a
+/// withdrawal had cleared it. Invariant 10 now measures from the tick the
+/// UPDATE was sent, and a withdrawal read clears it.
+#[test]
+fn an_old_announcement_read_late_starts_no_interval() {
+    let ann = Ann {
+        v: 0,
+        otc: Otc::None,
+        lp: false,
+        looped: false,
+    };
+    expect_pass(
+        Setup {
+            capacity: 2,
+            hold_prefixes: 3,
+            intervals: [Some(5), None, None, None, None],
+            ..PLAIN
+        },
+        &[
+            Event::Stall {
+                peer: 0,
+                stalled: true,
+            },
+            Event::Announce {
+                peer: 4,
+                fam: Fam::V4,
+                p: 0,
+                ann,
+            },
+            Event::Down {
+                peer: 4,
+                unclean: false,
+            },
+            Event::Announce {
+                peer: 1,
+                fam: Fam::V4,
+                p: 0,
+                ann,
+            },
+            Event::Up { peer: 4 },
+            Event::Down {
+                peer: 1,
+                unclean: false,
+            },
+        ],
+        Strict::default(),
+    );
+}
+
+#[test]
+fn negative_control_mrai_interval_ignored() {
+    // #576: a peer's `advertisement_interval` ignored, so nothing is held
+    // (RFC 4271 §9.2.1.1, invariant 10).
+    expect_found(
+        Mutant::MraiIntervalIgnored,
+        400,
+        &["inside its MRAI interval"],
+    );
+}
+
+#[test]
+fn negative_control_mrai_on_changes_only() {
+    // #180: only the route-change paths gated, as before; the others send a
+    // change inside the interval (invariant 10).
+    expect_found(
+        Mutant::MraiOnChangesOnly,
+        400,
+        &["inside its MRAI interval"],
+    );
+}
 
 #[test]
 fn negative_control_selection_not_deferred() {
@@ -2634,6 +2896,7 @@ const PLAIN: Setup = Setup {
     hold_prefixes: 1,
     step: 1,
     mix: Mix::Both,
+    intervals: [None; PEERS],
 };
 
 fn plain(v: usize) -> Ann {
@@ -2894,6 +3157,7 @@ fn refused_after_it_was_sent_ahead_of_the_walk() -> Result<Stats, String> {
         hold_prefixes: 1,
         step: 1,
         mix: Mix::OnlyV4,
+        intervals: [None; PEERS],
     };
     let fam = Fam::V4;
     let events = [

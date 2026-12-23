@@ -98,6 +98,38 @@ pub const GR_RESTART_TIME: u64 = 120;
 /// `--replay-timeout` says otherwise: `slow-replay` replays for longer.
 pub const GR_REPLAY_TIMEOUT: u64 = 60;
 
+/// The cargo profile `image`'s ironbgpd was built with, from the binary's
+/// COPY step in the image's history (`Dockerfile.ironbgpd`); "unknown" when
+/// the history does not say.
+async fn image_profile(image: &str) -> String {
+    let args = ["history", "--no-trunc", "--format", "{{.CreatedBy}}", image];
+    output("docker", &args)
+        .await
+        .map_or_else(|_| "unknown".to_owned(), |h| profile_in(&h).to_owned())
+}
+
+/// `image_profile`, from the text of `docker history`.
+fn profile_in(history: &str) -> &'static str {
+    let built = |p: &str| history.contains(&format!("/target/{p}/ironbgpd "));
+    match (built("release"), built("debug")) {
+        (true, false) => "release",
+        (false, true) => "debug",
+        _ => "unknown",
+    }
+}
+
+/// A large table needs a release build: a debug one replays it several times
+/// slower, so its replay outlasts `replay_timeout` and the run tests the
+/// expired hold (F clear, the router's routes flushed), not the restart.
+fn check_profile(restart_routes: Option<usize>, profile: &str) -> Result<(), String> {
+    if restart_routes.is_some() && profile != "release" {
+        return Err(format!(
+            "--restart-routes needs a release image, and this one's profile is {profile}: build it with --build-arg CARGO_PROFILE=release (`just lab-judge` does)"
+        ));
+    }
+    Ok(())
+}
+
 /// The speaker's configuration with `GR_SPEAKER` in its `[daemon]` section.
 ///
 /// # Errors
@@ -333,6 +365,8 @@ pub async fn one(opts: &Opts, tag: &str) -> Result<(Report, PathBuf), String> {
             opts.speaker_image
         ));
     }
+    let profile = image_profile(&opts.speaker_image).await;
+    check_profile(opts.restart_routes, &profile)?;
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|e| e.to_string())?
@@ -469,6 +503,7 @@ pub async fn one(opts: &Opts, tag: &str) -> Result<(Report, PathBuf), String> {
         "dirty_files": output("git", &["-C", &repo, "status", "--porcelain"]).await.unwrap_or_else(|e| e),
         "speaker_image": opts.speaker_image,
         "speaker_image_id": first_line("docker", &["image", "inspect", "-f", "{{.Id}}", &opts.speaker_image]).await,
+        "speaker_profile": profile,
         "router": opts.router,
         "router_image_id": match &opts.router_image {
             Some(i) => first_line("docker", &["image", "inspect", "-f", "{{.Id}}", i]).await,
@@ -508,6 +543,8 @@ pub async fn one(opts: &Opts, tag: &str) -> Result<(Report, PathBuf), String> {
     }
     let gr_declared = opts.graceful_restart.then_some(checks::GrDeclared {
         outage_reads: reads_outage(opts),
+        reconcile: opts.scenario.reconciles(),
+        replay_margin: opts.scenario != Scenario::SlowReplay,
     });
     for d in checks::declared(
         opts.scenario.refusal(),
@@ -1099,6 +1136,9 @@ async fn drive_and_judge(opts: &Opts, lab: &Lab, dir: &mut RunDir, rec: &mut Rec
             reset: reset_of(opts.scenario),
             replay_f: opts.scenario.replay_f(),
             outage_reads: &ctx.outage_reads,
+            reconcile: opts.scenario.reconciles(),
+            replay_timeout: opts.replay_timeout,
+            replay_margin: opts.scenario != Scenario::SlowReplay,
         }),
     });
     let mut checks = checks;
@@ -1175,6 +1215,9 @@ fn host_loss_checks(
         reset: checks::Reset::HoldExpiry,
         replay_f: true,
         outage_reads: &[],
+        reconcile: false,
+        replay_timeout: GR_REPLAY_TIMEOUT,
+        replay_margin: false,
     };
     let retains =
         graceful_restart.then(|| old.is_some_and(|s| checks::retains(Some(&gr), &opens, s)));
@@ -1222,7 +1265,8 @@ pub struct Rejudged {
 /// Graceful Restart), the ledger (and the `CompleteReplay` calls noted in
 /// it), the session capture (decoded again by tshark in `work`, so the
 /// recorded `captures/summary.json` is left alone), the speaker's log (its
-/// starts), the router's final tables (FRR's JSON, or XRd's BMP stream) and
+/// starts), the router's final tables (FRR's or Junos's JSON, or XRd's BMP
+/// stream), its tables during an outage ([`outage`](super::outage)) and
 /// the session count the scenario expected (the recorded `judge.sessions`).
 /// Needs docker for tshark; starts no lab.
 ///
@@ -1240,9 +1284,9 @@ pub async fn rejudge(run_dir: &Path, work: &Path) -> Result<Rejudged, String> {
         serde_json::from_str(&read("run.json")?).map_err(|e| format!("run.json: {e}"))?;
     let o = &meta["opts"];
     let name = o["scenario"].as_str().ok_or("run.json: no scenario")?;
-    let scenario = Scenario::ALL
-        .into_iter()
-        .chain(Scenario::LIMITS)
+    let scenario = <Scenario as clap::ValueEnum>::value_variants()
+        .iter()
+        .copied()
         .find(|s| s.name() == name)
         .ok_or_else(|| format!("run.json: unknown scenario {name}"))?;
     let kind = match o["router"].as_str() {
@@ -1285,41 +1329,17 @@ pub async fn rejudge(run_dir: &Path, work: &Path) -> Result<Rejudged, String> {
         std::fs::read_to_string(run_dir.join("logs/speaker-lost.log")).unwrap_or_default(),
         read("logs/speaker.log")?
     ));
-    let (ribs, filtered) = match kind {
-        router::Kind::Frr => {
-            let mut ribs = BTreeMap::new();
-            let mut filtered = BTreeMap::new();
-            for f in Family::ALL {
-                let afi = f.name();
-                ribs.insert(
-                    f,
-                    super::rib::parse_rib(&read(&format!("router/final-rib-{afi}.json"))?)?,
-                );
-                filtered.insert(
-                    f,
-                    super::rib::parse_filtered(&read(&format!(
-                        "router/final-filtered-{afi}.json"
-                    ))?)?,
-                );
-            }
-            (ribs, filtered)
+    let (ribs, filtered) = if kind == router::Kind::Xrd {
+        router::recorded_xr_tables(&run_dir.join("bmp")).await?
+    } else {
+        let mut ribs = BTreeMap::new();
+        let mut filtered = BTreeMap::new();
+        for f in Family::ALL {
+            let (rib, refused) = router::recorded_family(run_dir, kind, "final", f)?;
+            ribs.insert(f, rib);
+            filtered.insert(f, refused);
         }
-        router::Kind::Xrd => router::recorded_xr_tables(&run_dir.join("bmp")).await?,
-        router::Kind::Vjunos => {
-            let mut ribs = BTreeMap::new();
-            let mut filtered = BTreeMap::new();
-            for f in Family::ALL {
-                let afi = f.name();
-                let (rib, refused) = junos::tables(
-                    f,
-                    &read(&format!("router/final-rib-{afi}.json"))?,
-                    &read(&format!("router/final-received-{afi}.json"))?,
-                )?;
-                ribs.insert(f, rib);
-                filtered.insert(f, refused);
-            }
-            (ribs, filtered)
-        }
+        (ribs, filtered)
     };
     let recorded: Vec<serde_json::Value> =
         serde_json::from_str(&read("judge.json")?).map_err(|e| format!("judge.json: {e}"))?;
@@ -1329,19 +1349,19 @@ pub async fn rejudge(run_dir: &Path, work: &Path) -> Result<Rejudged, String> {
         .and_then(|c| c["detail"]["expected"].as_u64())
         .and_then(|n| usize::try_from(n).ok())
         .ok_or("judge.json: no judge.sessions expected count")?;
-    let opts_gr = graceful_restart && kind != router::Kind::Xrd;
-    if opts_gr
-        && matches!(
-            reset_of(scenario),
-            checks::Reset::SpeakerRestart
-                | checks::Reset::SpeakerWithdraw
-                | checks::Reset::HoldExpiry
-        )
-    {
-        notes.push(
-            "the router's reads during the outage are not recorded: judge.gr.retained.* judges none"
-                .into(),
-        );
+    let mut outage_reads = Vec::new();
+    if outage_is_read(graceful_restart, kind, scenario) {
+        match super::outage::recorded(run_dir, kind)? {
+            Some((reads, problems)) => {
+                outage_reads = reads;
+                notes.extend(problems);
+            }
+            None => notes.push(format!(
+                "{} missing: the router's reads during the outage are not recorded, and \
+                 judge.gr.retained.* judges none",
+                super::outage::INDEX
+            )),
+        }
     }
     let checks = checks::judge(&Inputs {
         expected: &expected,
@@ -1360,7 +1380,10 @@ pub async fn rejudge(run_dir: &Path, work: &Path) -> Result<Rejudged, String> {
             replays: &replays,
             reset: reset_of(scenario),
             replay_f: scenario.replay_f(),
-            outage_reads: &[],
+            outage_reads: &outage_reads,
+            reconcile: scenario.reconciles(),
+            replay_timeout: o["replay_timeout"].as_u64().unwrap_or(GR_REPLAY_TIMEOUT),
+            replay_margin: scenario != Scenario::SlowReplay,
         }),
     });
     let mut checks = checks;
@@ -1436,6 +1459,7 @@ fn reset_of(s: Scenario) -> checks::Reset {
     match s {
         Scenario::Restart
         | Scenario::SpeakerOutage
+        | Scenario::OutageReconcile
         | Scenario::RetainNoF
         | Scenario::SlowReplay => checks::Reset::SpeakerRestart,
         Scenario::WithdrawStop => checks::Reset::SpeakerWithdraw,
@@ -1450,10 +1474,14 @@ fn reset_of(s: Scenario) -> checks::Reset {
 /// `judge.gr.retained.*`. `XRd`'s table is its BMP stream, read at the end.
 #[must_use]
 pub fn reads_outage(opts: &Opts) -> bool {
-    opts.graceful_restart
-        && opts.router != router::Kind::Xrd
+    outage_is_read(opts.graceful_restart, opts.router, opts.scenario)
+}
+
+fn outage_is_read(graceful_restart: bool, kind: router::Kind, scenario: Scenario) -> bool {
+    graceful_restart
+        && kind != router::Kind::Xrd
         && matches!(
-            reset_of(opts.scenario),
+            reset_of(scenario),
             checks::Reset::SpeakerRestart
                 | checks::Reset::SpeakerWithdraw
                 | checks::Reset::HoldExpiry
@@ -1476,24 +1504,38 @@ fn print_summary(checks: &[checks::Check]) {
                     .map_or("-".into(), |x| format!("{x:.3}"))
             };
             println!(
-                "    {}: judged {}, p50 {} s, p99 {} s, max {} s on the wire (limit {} s; a correctness bound, not a performance figure)",
+                "    {}: judged {}, p50 {} s, p99 {} s, max {} s on the wire, withdrawals' max {} s (limits {} s, {} s; correctness bounds, not performance figures); {} left to End-of-RIB",
                 c.id,
                 d["judged"],
                 f("p50_s"),
                 f("p99_s"),
                 f("max_s"),
-                d["limit_s"]
+                f("withdraw_max_s"),
+                d["limit_s"],
+                d["withdraw_limit_s"],
+                d["left_to_end_of_rib"]
             );
         }
         if c.id.starts_with("judge.churn") {
             println!(
-                "    {}: {} prefix changes on the wire for {} requests; duplicates {}, unrequested {}, excess {}",
+                "    {}: {} prefix changes on the wire for {} requests; duplicates {}, unrequested {}, excess {}; stale routes withdrawn {}",
                 c.id,
                 d["prefix_changes_on_wire"],
                 d["requests"],
                 d["duplicates"],
                 d["unrequested"],
-                d["excess"]
+                d["excess"],
+                d["withdrawals_of_stale_routes"]
+            );
+        }
+        if c.id.starts_with("judge.gr.reconciled") {
+            println!(
+                "    {}: {} asked for again before End-of-RIB, {} after; p50 {} s, max {} s",
+                c.id,
+                d["asked_before_end_of_rib"],
+                d["asked_after_end_of_rib"],
+                d["p50_s"],
+                d["max_s"]
             );
         }
     }
@@ -2036,6 +2078,26 @@ pub fn control_case(
 #[cfg(test)]
 mod tests {
     use super::{control_case, gr_router_config, gr_speaker_config, set_setting};
+
+    /// The binary's COPY step decides, not another step that names a profile;
+    /// a large table is refused on anything but a release build.
+    #[test]
+    fn a_large_table_needs_a_release_image() {
+        use super::{check_profile, profile_in};
+
+        let copy = |p: &str| {
+            format!(
+                "RUN |1 CARGO_PROFILE=debug /bin/sh -c useradd\nCOPY /workspace/target/{p}/ironbgpd /usr/local/bin/ironbgpd # buildkit\n"
+            )
+        };
+        assert_eq!(profile_in(&copy("release")), "release");
+        assert_eq!(profile_in(&copy("debug")), "debug");
+        assert_eq!(profile_in("ENTRYPOINT [\"ironbgpd\"]"), "unknown");
+        assert!(check_profile(Some(500_000), "release").is_ok());
+        assert!(check_profile(Some(500_000), "debug").is_err());
+        assert!(check_profile(Some(500_000), "unknown").is_err());
+        assert!(check_profile(None, "debug").is_ok());
+    }
     use crate::verdict::Failure;
 
     fn failed(id: &str) -> Failure {

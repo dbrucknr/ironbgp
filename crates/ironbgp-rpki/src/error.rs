@@ -12,15 +12,16 @@ use crate::pdu::RtrVersion;
 pub enum PduError {
     /// The byte slice is shorter than required to read the next field.
     Truncated { needed: usize, available: usize },
-    /// The PDU type byte does not match any known RTR PDU type. Error Report
-    /// code 5 ("Unsupported PDU Type").
+    /// The PDU type byte does not match any RTR PDU type of the PDU's protocol
+    /// version. Error Report code 5 ("Unsupported PDU Type").
     UnknownPduType(u8),
     /// The protocol version byte is neither 0 (RFC 6810) nor 1 (RFC 8210).
     /// Error Report code 4 ("Unsupported Protocol Version") during version
     /// negotiation, 8 after it; a Serial Notify is ignored during it (§7).
     UnknownVersion(u8),
     /// The PDU's declared length field does not match the expected length
-    /// for its type (and, for v0/v1-variable PDUs like End of Data, version).
+    /// for its type (and, for v0/v1-variable PDUs like End of Data, version),
+    /// or the lengths inside it.
     /// Error Report code 0 ("Corrupt Data").
     InvalidLength { pdu_type: u8, len: u32 },
     /// An Error Report PDU's text field is not valid UTF-8.
@@ -197,7 +198,8 @@ pub enum RtrError {
     /// A malformed PDU was received.
     Pdu(PduError),
     /// A PDU of an unexpected type arrived at this point in the session
-    /// lifecycle (e.g. a Prefix PDU before a Cache Response).
+    /// lifecycle (e.g. a Prefix PDU before a Cache Response). Error Report
+    /// code 0 ("Corrupt Data").
     UnexpectedPdu { expected: &'static str, got: String },
     /// A Prefix PDU contradicted the records already held; `record` names it.
     RecordConflict {

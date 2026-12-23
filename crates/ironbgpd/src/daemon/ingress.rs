@@ -4,9 +4,10 @@
 // This module decides; it never touches a RIB. Three layers, kept apart
 // (issue #138):
 //
-// 1. Verdict (here, pure): `IngressGate` looks at an announcement's AS_PATH and
-//    next hop and returns `Option<IngressDrop>`. `IngressDrop::disposition`
-//    maps the reason to what must happen to the peer's route.
+// 1. Verdict (here, pure): `IngressGate` looks at an announcement's prefix,
+//    AS_PATH and next hop and returns `Option<IngressDrop>`.
+//    `IngressDrop::disposition` maps the reason to what must happen to the
+//    peer's route.
 // 2. RIB (`import.rs`, `route.rs`): applies the disposition to the Adj-RIB-In
 //    and Loc-RIB — the same reconciliation an import-policy rejection uses
 //    (issue #80).
@@ -16,11 +17,16 @@
 // Both arrival (`process_update`) and soft reconfiguration
 // (`reapply_import_policy`) ask the same gate, so a route is judged the same
 // way however it reaches the Loc-RIB.
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
+use std::time::Instant;
 
 use ironbgp_rib::Route;
 use ironbgp_session::message::{MpReachNlri, MpUnreachNlri, PathAttribute, UpdateMessage};
-use ironbgp_types::{AsPath, Asn, IpAddress, NextHop};
+use ironbgp_sys::fib::OwnAddresses;
+use ironbgp_types::{AfiSafi, AsPath, Asn, IpAddress, NextHop, Nlri};
+
+use super::family_gate::{Discard, DiscardLog, Kind, LogLine, SUMMARY_INTERVAL};
 
 /// Why an announcement is not usable as received, before import policy runs.
 ///
@@ -49,10 +55,18 @@ pub(crate) enum IngressDrop {
     /// loopback, multicast or broadcast. RFC 7606 §3(e) replaces the session
     /// reset with treat-as-withdraw for NEXT_HOP errors.
     NextHopSyntax,
-    /// NEXT_HOP is the receiving speaker's own address (RFC 4271 §6.3 (a)).
+    /// NEXT_HOP is an address of the receiving speaker's own (RFC 4271 §6.3
+    /// (a)): on this session, or any other the host has.
     /// "The route SHOULD be ignored" and no session reset is specified, so
     /// RFC 7606 §3(e) does not apply.
     NextHopOwnAddress,
+    /// The prefix itself cannot be a unicast destination
+    /// ([`is_unicast_destination`]). RFC 4271 §6.3: "If a prefix in the NLRI
+    /// field is semantically incorrect (e.g., an unexpected multicast IP
+    /// address), an error SHOULD be logged locally, and the prefix SHOULD be
+    /// ignored." It concerns that prefix alone: the others of its UPDATE
+    /// stand, and the session stays up.
+    NlriSemantic,
 }
 
 /// What an [`IngressDrop`] does to the peer's older route for the same NLRI.
@@ -74,7 +88,7 @@ impl IngressDrop {
     pub(crate) const fn disposition(self) -> Disposition {
         match self {
             Self::AsZero | Self::AsSet | Self::NextHopSyntax => Disposition::TreatAsWithdraw,
-            Self::AsLoop | Self::NextHopOwnAddress => Disposition::Ineligible,
+            Self::AsLoop | Self::NextHopOwnAddress | Self::NlriSemantic => Disposition::Ineligible,
         }
     }
 
@@ -88,6 +102,7 @@ impl IngressDrop {
             }
             Self::NextHopSyntax => "NEXT_HOP is not a valid host address (RFC 4271 §6.3)",
             Self::NextHopOwnAddress => "NEXT_HOP is the receiver's own address (RFC 4271 §6.3 (a))",
+            Self::NlriSemantic => "prefix is multicast or reserved (RFC 4271 §6.3)",
         }
     }
 
@@ -107,16 +122,18 @@ impl IngressDrop {
 }
 
 /// The local identity an announcement is checked against: our AS, our
-/// Confederation Identifier, and our address toward the sending peer.
+/// Confederation Identifier, our address toward the sending peer, and the
+/// host's other addresses.
 ///
 /// Built once per UPDATE (or per re-evaluation pass) from daemon state; holds
 /// no RIB reference, so every check is a pure function of its arguments.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct IngressGate {
     local_as: Asn,
     confederation_id: Option<Asn>,
     local_v4: Option<Ipv4Addr>,
     local_v6: Option<Ipv6Addr>,
+    own_addresses: Arc<OwnAddresses>,
 }
 
 impl IngressGate {
@@ -135,7 +152,24 @@ impl IngressGate {
             confederation_id: confederation_id.map(Asn::new),
             local_v4,
             local_v6,
+            own_addresses: Arc::default(),
         }
+    }
+
+    /// The host's addresses, as the kernel had them when last read. RFC 4271
+    /// §6.3 (a) rules out "the IP address of the receiving speaker", which has
+    /// more than the one on this session.
+    pub(crate) fn with_own_addresses(mut self, own: &Arc<OwnAddresses>) -> Self {
+        self.own_addresses = Arc::clone(own);
+        self
+    }
+
+    fn is_own(&self, addr: IpAddr) -> bool {
+        #[cfg(test)]
+        if super::mutants::active(super::mutants::Mutant::OnlySessionAddressIsOwn) {
+            return false;
+        }
+        self.own_addresses.contains(addr)
     }
 
     /// Checks an AS_PATH. Shared by every NLRI of an UPDATE, so
@@ -162,7 +196,8 @@ impl IngressGate {
         match *next_hop {
             NextHop::V4(addr) => {
                 if is_valid_host_v4(addr) {
-                    (self.local_v4 == Some(addr)).then_some(IngressDrop::NextHopOwnAddress)
+                    (self.local_v4 == Some(addr) || self.is_own(addr.into()))
+                        .then_some(IngressDrop::NextHopOwnAddress)
                 } else {
                     Some(IngressDrop::NextHopSyntax)
                 }
@@ -183,24 +218,141 @@ impl IngressGate {
 
     fn check_global_v6(&self, addr: Ipv6Addr) -> Option<IngressDrop> {
         if is_valid_host_v6(addr) {
-            (self.local_v6 == Some(addr)).then_some(IngressDrop::NextHopOwnAddress)
+            (self.local_v6 == Some(addr) || self.is_own(addr.into()))
+                .then_some(IngressDrop::NextHopOwnAddress)
         } else {
             Some(IngressDrop::NextHopSyntax)
         }
     }
 
-    /// Checks a stored route: its AS_PATH and its next hop. Used when a
+    /// Checks an announced prefix of a unicast family.
+    pub(crate) fn check_nlri<A: IpAddress>(nlri: &Nlri<A>) -> Option<IngressDrop> {
+        if mutant(Mutant::SemanticNlriAccepted) {
+            return None;
+        }
+        (!is_unicast_destination(nlri)).then_some(IngressDrop::NlriSemantic)
+    }
+
+    /// Checks a stored route: its prefix, AS_PATH and next hop. Used when a
     /// route comes from the Adj-RIB-In (re-evaluation) rather than from a
     /// fresh UPDATE.
     pub(crate) fn check_route<A: IpAddress>(&self, route: &Route<A>) -> Option<IngressDrop> {
+        let nlri = if mutant(Mutant::IgnoredNlriNotRechecked) {
+            None
+        } else {
+            Self::check_nlri(&route.nlri)
+        };
         IngressDrop::most_severe(
             self.check_as_path(&route.as_path),
-            route
-                .next_hop
-                .as_ref()
-                .and_then(|nh| self.check_next_hop(nh)),
+            IngressDrop::most_severe(
+                route
+                    .next_hop
+                    .as_ref()
+                    .and_then(|nh| self.check_next_hop(nh)),
+                nlri,
+            ),
         )
     }
+}
+
+/// Whether `nlri` can be the destination of a unicast route.
+///
+/// Not when it lies in IPv4 class D (224.0.0.0/4, multicast) or class E
+/// (240.0.0.0/4, "reserved for future addressing modes": RFC 1112 §4; not
+/// forwardable: RFC 6890 Table 15), or in IPv6 multicast (ff00::/8, RFC 4291
+/// §2.4). A shorter prefix that merely covers one of these, a default route
+/// included, is an ordinary aggregate.
+///
+/// Only the prefix's own bits are looked at, so 224.0.0.0/2 is 192.0.0.0/2:
+/// "the value of the trailing bits is irrelevant" (RFC 4271 §4.3).
+fn is_unicast_destination<A: IpAddress>(nlri: &Nlri<A>) -> bool {
+    let bits = nlri.masked().prefix().ip().to_u128();
+    if A::BITS == 32 {
+        // Classes D and E are the addresses that begin 111.
+        bits >> 29 != 0b111
+    } else {
+        bits >> 120 != 0xff
+    }
+}
+
+/// The announced prefixes of one family that one UPDATE had ignored as
+/// [`IngressDrop::NlriSemantic`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IgnoredNlri {
+    family: AfiSafi,
+    prefixes: usize,
+    /// The first of them, for the log.
+    first: String,
+}
+
+impl IgnoredNlri {
+    /// Adds `nlri` of `family` to `ignored`.
+    pub(crate) fn add<A: IpAddress>(ignored: &mut Option<Self>, family: AfiSafi, nlri: &Nlri<A>) {
+        match ignored {
+            Some(i) => i.prefixes += 1,
+            None => {
+                *ignored = Some(Self {
+                    family,
+                    prefixes: 1,
+                    first: nlri.to_string(),
+                });
+            }
+        }
+    }
+
+    /// Counts and logs these prefixes from `peer`: RFC 4271 §6.3's "an error
+    /// SHOULD be logged locally". Every prefix is counted. The log has the
+    /// session's first UPDATE with one, per family, and then a summary at most
+    /// every [`SUMMARY_INTERVAL`], so a peer cannot flood it.
+    pub(crate) fn report(&self, log: &mut DiscardLog, peer: IpAddr, now: Instant) {
+        if !mutant(Mutant::IgnoredNlriUncounted) {
+            crate::metrics::on_nlri_ignored(peer, "semantic", self.prefixes);
+        }
+        let discard = Discard {
+            family: self.family,
+            kind: Kind::Announcement,
+            prefixes: self.prefixes,
+        };
+        match log.record(peer, discard, now) {
+            LogLine::First => tracing::warn!(
+                %peer,
+                afi_safi = %self.family,
+                prefix = %self.first,
+                prefixes = self.prefixes,
+                "ignoring announcement: {}; further ones are summarised at most every {}s",
+                IngressDrop::NlriSemantic.describe(),
+                SUMMARY_INTERVAL.as_secs()
+            ),
+            LogLine::Summary { parts, prefixes } => tracing::warn!(
+                %peer,
+                afi_safi = %self.family,
+                last_prefix = %self.first,
+                updates = parts,
+                prefixes,
+                "still ignoring announcements: {}",
+                IngressDrop::NlriSemantic.describe()
+            ),
+            LogLine::Quiet => {}
+        }
+    }
+}
+
+// Negative controls: see `super::mutants`.
+
+#[cfg(test)]
+use super::mutants::{Mutant, active as mutant};
+
+#[cfg(not(test))]
+#[derive(Clone, Copy)]
+enum Mutant {
+    SemanticNlriAccepted,
+    IgnoredNlriNotRechecked,
+    IgnoredNlriUncounted,
+}
+
+#[cfg(not(test))]
+const fn mutant(_: Mutant) -> bool {
+    false
 }
 
 /// A route-reflection loop (RFC 4456 §8) found in a received UPDATE.

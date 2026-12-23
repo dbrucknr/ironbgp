@@ -3,10 +3,19 @@ name: CI
 on:
   push:
     branches: [main]
+  # Every base branch, not only main: a stacked pull request is tested against
+  # the branch it targets (issue #176). When its base changes, ci-base-changed.yml
+  # calls this workflow again. `edited` is not handled here: it also covers title
+  # and description edits, whose skipped jobs would report success under the
+  # names of the real checks.
   pull_request:
-    branches: [main]
-  # Manual trigger, mainly to run the heavy jobs (e2e, fuzz, coverage) on a
-  # PR branch before merging: `gh workflow run ci.yml --ref <branch>`.
+  workflow_call:
+    secrets:
+      # Absent on pull requests from forks, which get no secrets.
+      CODECOV_TOKEN:
+        required: false
+  # Manual trigger, mainly to run Fuzz, the one job pull requests skip, on a
+  # branch before merging: `gh workflow run ci.yml --ref <branch>`.
   workflow_dispatch:
 
 # Only main saves caches (`save-if`, `cache-to`); every run restores them. A pull
@@ -15,9 +24,12 @@ on:
 
 # A new push to a PR cancels that PR's in-flight run. Runs on main (push or
 # workflow_dispatch) are never cancelled, so every merge gets a full run.
+# A run for a changed base (`edited`) shares the PR's group but waits for the run
+# in flight: cancelling it would leave failed checks on a head commit that no
+# later run replaces. In that call, `github` is the calling workflow's context.
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action != 'edited' }}
 
 env:
   CARGO_TERM_COLOR: always

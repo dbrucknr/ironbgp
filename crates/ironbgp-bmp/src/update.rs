@@ -12,6 +12,7 @@ use ironbgp_types::{
 };
 
 use crate::message::PerPeerHeader;
+use crate::unknown_attrs::UnknownAttributes;
 
 /// What one UPDATE did to a view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -137,7 +138,7 @@ struct Nlris {
     withdrawn_v4: Vec<Nlri<Ipv4Addr>>,
     withdrawn_v6: Vec<Nlri<Ipv6Addr>>,
     announced_v4: Vec<(Nlri<Ipv4Addr>, Option<NextHop>)>,
-    announced_v6: Vec<(Nlri<Ipv6Addr>, NextHop)>,
+    announced_v6: Vec<(Nlri<Ipv6Addr>, Option<NextHop>)>,
     other_families: usize,
 }
 
@@ -166,11 +167,17 @@ struct Nlris {
 /// reset ([`UpdateError::SessionResetError`]) cannot reset anything here:
 /// the prefixes the decoder found are withdrawn, and the error reports that
 /// the view may no longer match the router ([`UpdateError::loses_sync`]).
+///
+/// `pre_policy_out` is `Some` for the pre-policy Adj-RIB-Out, with the
+/// mandatory attributes that were empty in the UPDATE and that `msg` was
+/// decoded without (RFC 8671 §5.2). They are not missing, and a route they
+/// belong to is self-originated: its `peer_type` is [`PeerType::Local`].
 pub(crate) fn apply_update(
     pdu: &[u8],
     msg: BgpMessage,
     header: &PerPeerHeader,
     peer_type: PeerType,
+    pre_policy_out: Option<UnknownAttributes>,
     v4: &mut AdjRibIn<Ipv4Addr>,
     v6: &mut AdjRibIn<Ipv6Addr>,
 ) -> UpdateResult {
@@ -210,10 +217,11 @@ pub(crate) fn apply_update(
         return result;
     }
 
-    let mut nlris = collect_nlris(&msg);
+    let unknown = pre_policy_out.unwrap_or_default();
+    let mut nlris = collect_nlris(&msg, unknown);
     let has_announcements = !nlris.announced_v4.is_empty() || !nlris.announced_v6.is_empty();
     if failure.is_none() && has_announcements {
-        failure = missing_mandatory(&msg).map(|code| UpdateError::TreatedAsWithdraw {
+        failure = missing_mandatory(&msg, unknown).map(|code| UpdateError::TreatedAsWithdraw {
             reason: format!("well-known mandatory attribute {code} is missing (RFC 7606 §3(d))"),
         });
     }
@@ -239,12 +247,16 @@ pub(crate) fn apply_update(
     }
 
     let attrs = Attributes::from_update(&msg);
+    let source = |next_hop| match pre_policy_out {
+        Some(unknown) if unknown.self_originated(&attrs.as_path, next_hop) => PeerType::Local,
+        _ => peer_type,
+    };
     for (nlri, next_hop) in nlris.announced_v4 {
-        v4.insert(attrs.route(nlri, next_hop, header, peer_type));
+        v4.insert(attrs.route(nlri, next_hop, header, source(next_hop)));
         a.announced += 1;
     }
     for (nlri, next_hop) in nlris.announced_v6 {
-        v6.insert(attrs.route(nlri, Some(next_hop), header, peer_type));
+        v6.insert(attrs.route(nlri, next_hop, header, source(next_hop)));
         a.announced += 1;
     }
     result
@@ -264,7 +276,7 @@ fn withdraw_all<A: IpAddress>(
     }
 }
 
-fn collect_nlris(msg: &UpdateMessage) -> Nlris {
+fn collect_nlris(msg: &UpdateMessage, unknown: UnknownAttributes) -> Nlris {
     let mut n = Nlris {
         withdrawn_v4: msg.withdrawn.clone(),
         ..Nlris::default()
@@ -277,13 +289,14 @@ fn collect_nlris(msg: &UpdateMessage) -> Nlris {
     for attr in &msg.attributes {
         match attr {
             PathAttribute::MpReachNlri(mp) => {
+                let next_hop = (!unknown.mp_next_hop).then_some(mp.next_hop);
                 for prefix in &mp.prefixes {
                     match prefix {
                         Prefix::V4(p) if mp.afi_safi == AfiSafi::IPV4_UNICAST => {
-                            n.announced_v4.push((*p, Some(mp.next_hop)));
+                            n.announced_v4.push((*p, next_hop));
                         }
                         Prefix::V6(p) if mp.afi_safi == AfiSafi::IPV6_UNICAST => {
-                            n.announced_v6.push((*p, mp.next_hop));
+                            n.announced_v6.push((*p, next_hop));
                         }
                         _ => n.other_families += 1,
                     }
@@ -311,14 +324,18 @@ fn collect_nlris(msg: &UpdateMessage) -> Nlris {
 /// The type code of the first well-known mandatory attribute an UPDATE that
 /// announces routes lacks (RFC 4271 §5: `ORIGIN`, `AS_PATH`, and `NEXT_HOP`
 /// when IPv4 prefixes are announced in the NLRI field; RFC 4760 §3 moves the
-/// next hop of `MP_REACH_NLRI` prefixes into that attribute).
-fn missing_mandatory(msg: &UpdateMessage) -> Option<u8> {
+/// next hop of `MP_REACH_NLRI` prefixes into that attribute). One that was
+/// there but empty (`unknown`) is not lacking.
+fn missing_mandatory(msg: &UpdateMessage, unknown: UnknownAttributes) -> Option<u8> {
     let has = |f: fn(&PathAttribute) -> bool| msg.attributes.iter().any(f);
-    if !has(|a| matches!(a, PathAttribute::Origin(_))) {
+    if !unknown.origin && !has(|a| matches!(a, PathAttribute::Origin(_))) {
         Some(1)
     } else if !has(|a| matches!(a, PathAttribute::AsPath(_))) {
         Some(2)
-    } else if !msg.announced.is_empty() && !has(|a| matches!(a, PathAttribute::NextHop(_))) {
+    } else if !msg.announced.is_empty()
+        && !unknown.next_hop
+        && !has(|a| matches!(a, PathAttribute::NextHop(_)))
+    {
         Some(3)
     } else {
         None

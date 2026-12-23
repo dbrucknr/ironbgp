@@ -781,8 +781,7 @@ fn stale_marking_keeps_equally_preferred_route_selected() {
     );
 
     // Both peers announce the same prefix with the same attributes;
-    // PEER_IP wins on the ordinary tie-breakers (older eBGP route, lower
-    // peer address).
+    // PEER_IP wins on the last tie-breaker, the lower peer address.
     state.on_route_update(IpAddr::V4(PEER_IP), announce(&["10.0.0.0/8"]));
     state.on_route_update(IpAddr::V4(PEER2_IP), announce(&["10.0.0.0/8"]));
 

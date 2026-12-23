@@ -192,6 +192,14 @@ the session does **not** retry by itself. RFC 5492 §3 says such a peering
 "SHOULD NOT be re-established automatically", and `fn
 restarts_after_rejecting_open` encodes exactly that one exception.
 
+The peer can refuse *our* capabilities too. A speaker too old to know the
+Capabilities parameter answers with subcode 4, Unsupported Optional Parameter,
+and RFC 5492 §3 says to try again without it. ironbgp sends one such OPEN, unless
+the session would then lack something you configured, such as a BGP Role or
+Graceful Restart. A session it brings up carries IPv4 unicast only, and
+`ironbgp peer get` says so (`fn reason_to_keep_capabilities` in
+[`crates/ironbgp-session/src/fsm/open_retry.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgp-session/src/fsm/open_retry.rs)).
+
 Not every capability problem rejects the session. If the peer advertises at
 least one Multiprotocol capability but not IPv4 unicast, the session still
 comes up, and ironbgpd does not exchange IPv4 routes on it. A peer that

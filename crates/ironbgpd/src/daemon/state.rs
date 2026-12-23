@@ -122,6 +122,9 @@ pub(crate) struct DaemonState {
     /// negotiated (ADR-057). Forgotten per peer at each `on_established`, so
     /// each session logs its first discard of a family.
     pub(crate) unnegotiated_log: super::family_gate::DiscardLog,
+    /// The same rate limit, with the same lifecycle, for announced prefixes
+    /// ignored as semantically incorrect (RFC 4271 §6.3, `IgnoredNlri`).
+    pub(crate) ignored_nlri_log: super::family_gate::DiscardLog,
     /// Each configured peer's Adj-RIB gauges, made at its first count and
     /// dropped when it is removed (`sync_received`, #522).
     pub(crate) rib_gauges: PeerMap<crate::metrics::PeerRibGauges>,
@@ -171,6 +174,10 @@ pub(crate) struct DaemonState {
     /// How much one pump, walk steps included, may do under the lock (see
     /// `outbound_queue`).
     pub(crate) hold_limits: HoldLimits,
+    /// The most withdrawals of stale routes a session's family owes at once
+    /// (#703): [`STALE_WITHDRAWALS_MOST`](super::stale_window::STALE_WITHDRAWALS_MOST),
+    /// smaller in tests that drive past it.
+    pub(crate) stale_withdrawals_most: usize,
     /// Hold-down stops decided but not yet queued to their session; see
     /// `unqueued_stops.rs` for the ordering contract `StartPeer` relies on.
     pub(crate) unqueued_stops: super::unqueued_stops::UnqueuedStops,
@@ -308,6 +315,11 @@ pub(crate) struct DaemonState {
     /// configured peer has had a session with this process (#501). Cleared
     /// when that is asked for.
     pub(crate) store_awaits_confirmation: bool,
+    /// Whether an OPEN to a peer this process has not yet had a session with
+    /// may set the Forwarding State bit (ADR-027, ADR-073): only then can such
+    /// a peer still hold routes of an earlier process stale (RFC 4724 §4.2),
+    /// and is that session's window for their withdrawals opened (#703).
+    pub(crate) first_open_may_preserve: bool,
     /// Peers' definitions and the stored policy changes.
     pub(crate) policy_ledger: PolicyLedger,
     /// This process, for clients that must notice a restart.
@@ -341,6 +353,9 @@ pub(crate) struct DaemonState {
     pub(super) oracle_v4: Arc<dyn NextHopOracle + Send + Sync>,
     /// Next-hop oracle for IPv6 best-path recompute.
     pub(super) oracle_v6: Arc<dyn NextHopOracle + Send + Sync>,
+    /// The host's own addresses, which no received route may have as its next
+    /// hop (RFC 4271 §6.3 (a)).
+    pub(super) own_addresses: super::own_addresses::OwnAddressWatch,
     /// What a peer added at run time is validated against: the same rules the
     /// configuration file's peers pass at startup.
     pub(crate) peer_context: crate::validation::PeerContext,
@@ -562,6 +577,7 @@ impl DaemonState {
             gr_peer_restarting: HashSet::new(),
             peer_roles,
             negotiated_roles: HashMap::new(),
+            opened_without_capabilities: HashSet::new(),
         });
 
         let mut policy_ledger = PolicyLedger::default();
@@ -590,6 +606,7 @@ impl DaemonState {
             ipv4_capable_peers: Default::default(),
             ipv6_capable_peers: Default::default(),
             unnegotiated_log: super::family_gate::DiscardLog::default(),
+            ignored_nlri_log: super::family_gate::DiscardLog::default(),
             rib_gauges: Default::default(),
             four_byte_peers: Default::default(),
             route_refresh_peers: Default::default(),
@@ -607,6 +624,7 @@ impl DaemonState {
             export_config_generation: peers.len() as u64,
             room: Arc::default(),
             hold_limits: HoldLimits::default(),
+            stale_withdrawals_most: super::stale_window::STALE_WITHDRAWALS_MOST,
             unqueued_stops: Default::default(),
             pending_decisions: Default::default(),
             pending_decisions_v6: Default::default(),
@@ -637,6 +655,7 @@ impl DaemonState {
             originated_store: None,
             handler_panics: crate::management::HandlerPanics::default(),
             store_awaits_confirmation: false,
+            first_open_may_preserve: false,
             policy_ledger,
             instance_id: DaemonInstanceId::generate(),
             fib_manager: None,
@@ -647,6 +666,7 @@ impl DaemonState {
             blackholes: BlackholeBooks::default(),
             oracle_v4: Arc::new(AlwaysReachable),
             oracle_v6: Arc::new(AlwaysReachable),
+            own_addresses: super::own_addresses::OwnAddressWatch::default(),
             // The daemon sets the rest from its configuration; see
             // `bootstrap`.
             peer_context: crate::validation::PeerContext {

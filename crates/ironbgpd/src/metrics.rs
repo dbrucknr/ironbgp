@@ -5,6 +5,8 @@
 //
 //   Gauges
 //     ironbgpd_bgp_session_up{peer}                              — 1 while established
+//     ironbgpd_bgp_session_without_capabilities{peer}            — 1 while established by an OPEN without capabilities, which
+//                                                                      the peer had refused (ADR-107): IPv4 unicast only
 //     ironbgpd_bgp_session_established_timestamp_seconds{peer}   — Unix timestamp of last establishment
 //     ironbgpd_bgp_adj_rib_in_prefixes{peer}                     — routes received from peer
 //     ironbgpd_bgp_adj_rib_out_prefixes{peer}                    — routes advertised to peer
@@ -127,6 +129,9 @@
 //                                                                      selections it collapses. No series until one is held
 //     ironbgpd_bgp_outbound_queue_full_total{peer}                — times work was left waiting for room in the session's
 //                                                                      UPDATE queue (back-pressure, not an error)
+//     ironbgpd_bgp_stale_withdrawals_deferred_total{peer, afi}    — withdrawals of routes a peer may hold stale (RFC 4724
+//                                                                      §4.2) left to End-of-RIB: the session's family owed
+//                                                                      STALE_WITHDRAWALS_MOST already (#703, ADR-103)
 //     ironbgpd_bgp_fib_write_failures_total{afi, op}             — op: install|blackhole|withdraw|withdraw_blackhole
 //     ironbgpd_bgp_import_policy_rejected_total{peer}            — routes rejected by import policy (excludes RFC 7999 BLACKHOLE)
 //     ironbgpd_bgp_unnegotiated_family_discarded_total{peer, family, kind}
@@ -136,6 +141,9 @@
 //                                                                      MP_UNREACH_NLRI or End-of-RIB. family: ipv4_unicast|
 //                                                                      ipv6_unicast|ipv4_multicast|ipv6_multicast|other;
 //                                                                      kind: announcement|withdrawal|end_of_rib
+//     ironbgpd_bgp_nlri_ignored_total{peer, reason}             — announced prefixes ignored for what they are, IPv4 and IPv6
+//                                                                      together; reason: semantic (multicast or reserved, RFC
+//                                                                      4271 §6.3). No series until the first
 //     ironbgpd_bgp_otc_leak_rejected_total{peer, afi}            — routes from the peer made ineligible as RFC 9234 §5 leaks
 //                                                                      (ingress 1 and 2), counted per decision (`otc_drops`)
 //     ironbgpd_bgp_otc_egress_blocked_total{peer, afi, reason}   — routes RFC 9234 §5 kept from the peer, per applied export
@@ -412,6 +420,7 @@ pub fn register_peer(peer: IpAddr) {
     metrics::gauge!("ironbgpd_bgp_session_up", "peer" => p.clone()).set(0.0_f64);
     metrics::gauge!("ironbgpd_bgp_adj_rib_in_prefixes", "peer" => p.clone()).set(0.0_f64);
     metrics::gauge!("ironbgpd_bgp_adj_rib_out_prefixes", "peer" => p).set(0.0_f64);
+    set_session_without_capabilities(peer, false);
 }
 
 /// Whether BGP sessions are being held until the controller has replayed
@@ -609,6 +618,19 @@ pub fn on_outbound_queue_full(peer: IpAddr) {
         .increment(1);
 }
 
+/// A withdrawal of a route `peer` may hold stale was left to End-of-RIB: its
+/// session's family owed as many as it may (#703, `STALE_WITHDRAWALS_MOST`).
+/// Each prefix once per window, for the first `DEFERRED_SEEN_MOST` (4,096)
+/// prefixes; past that, each request.
+pub fn on_stale_withdrawal_deferred(peer: IpAddr, v6: bool) {
+    metrics::counter!(
+        "ironbgpd_bgp_stale_withdrawals_deferred_total",
+        "peer" => peer.to_string(),
+        "afi" => if v6 { "ipv6" } else { "ipv4" }
+    )
+    .increment(1);
+}
+
 /// MRAI held back the announcement of `held` more destinations to `peer`.
 pub fn on_mrai_held(peer: IpAddr, held: u64) {
     if held > 0 {
@@ -655,6 +677,13 @@ pub fn on_session_established(peer: IpAddr) {
     .set(ts);
 }
 
+/// Whether `peer`'s established session began with an OPEN of ours without the
+/// Capabilities parameter (RFC 5492 §3, ADR-107).
+pub fn set_session_without_capabilities(peer: IpAddr, without: bool) {
+    metrics::gauge!("ironbgpd_bgp_session_without_capabilities", "peer" => peer.to_string())
+        .set(if without { 1.0_f64 } else { 0.0 });
+}
+
 /// Whether `peer`'s established session negotiated IPv6 unicast without an
 /// IPv6 next hop of ours to send it (ADR-076).
 pub fn set_ipv6_next_hop_missing(peer: IpAddr, missing: bool) {
@@ -696,6 +725,7 @@ pub fn on_session_terminated(peer: IpAddr, reason: &TerminationReason) {
     // Zero out per-peer RIB gauges so they don't show stale values.
     metrics::gauge!("ironbgpd_bgp_adj_rib_in_prefixes", "peer" => p.clone()).set(0.0_f64);
     metrics::gauge!("ironbgpd_bgp_adj_rib_out_prefixes", "peer" => p).set(0.0_f64);
+    set_session_without_capabilities(peer, false);
     set_ipv6_next_hop_missing(peer, false);
     set_ipv4_next_hop_missing(peer, false);
 }
@@ -974,6 +1004,17 @@ pub fn on_unnegotiated_discard(peer: IpAddr, family: &'static str, kind: &'stati
         "kind" => kind
     )
     .increment(1);
+}
+
+/// Increment `ironbgpd_bgp_nlri_ignored_total` for `count` announced prefixes
+/// from `peer`. `reason` is `semantic` (RFC 4271 §6.3, `daemon::ingress`).
+pub fn on_nlri_ignored(peer: IpAddr, reason: &'static str, count: usize) {
+    metrics::counter!(
+        "ironbgpd_bgp_nlri_ignored_total",
+        "peer" => peer.to_string(),
+        "reason" => reason
+    )
+    .increment(count as u64);
 }
 
 /// Increment `ironbgpd_bgp_otc_leak_rejected_total` for one route from `peer`

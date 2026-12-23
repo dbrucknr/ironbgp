@@ -1066,6 +1066,34 @@ async fn decode_bmp_pcap(dir: &Path, tag: &str) -> Result<wire::Capture, String>
     wire::decode(out.stdout.as_bytes())
 }
 
+/// One family's table and refused routes as [`Router::read`] saved them under
+/// `tag` in a run directory, for a router read by its CLI's JSON. For
+/// `ironbgp-lab rejudge`.
+///
+/// # Errors
+///
+/// A file that is missing or does not parse, or a router read over BMP, whose
+/// tables are not saved ([`recorded_xr_tables`]).
+pub fn recorded_family(
+    run_dir: &Path,
+    kind: Kind,
+    tag: &str,
+    f: Family,
+) -> Result<(Rib, BTreeMap<Net, PeerRoute>), String> {
+    let afi = f.name();
+    let read = |what: &str| {
+        let name = format!("router/{tag}-{what}-{afi}.json");
+        std::fs::read_to_string(run_dir.join(&name)).map_err(|e| format!("{name}: {e}"))
+    };
+    let tables = match kind {
+        Kind::Frr => rib::parse_rib(&read("rib")?)
+            .and_then(|rib| Ok((rib, rib::parse_filtered(&read("filtered")?)?))),
+        Kind::Vjunos => junos::tables(f, &read("rib")?, &read("received")?),
+        Kind::Xrd => Err("XRd's tables are its BMP stream".into()),
+    };
+    tables.map_err(|e| format!("router/{tag}, {afi}: {e}"))
+}
+
 /// XR's tables as a recorded run's BMP stream (`bmp/` of its run
 /// directory) gave them at its final read: Loc-RIB from `final-bgp.pcap`
 /// and the pre-policy view from `final-pre-bgp.pcap`, each folded with the

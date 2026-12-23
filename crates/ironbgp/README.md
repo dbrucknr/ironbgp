@@ -105,6 +105,14 @@ Accepted:   4 prefix(es)
 Advertised: 3 prefix(es)
 ```
 
+A session that came up without BGP capabilities, because the peer refused ours
+(RFC 5492 §3), has one more line under `State`; `peer list` marks it at the end
+of its row:
+
+```
+            no capabilities: IPv4 unicast only; the peer refused ours
+```
+
 Exits with an error if the address is not a configured peer.
 
 ---
