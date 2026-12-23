@@ -241,7 +241,44 @@ async fn main() -> ExitCode {
 }
 
 /// `Ok(false)` if any run failed.
+/// The numeric options a run cannot use, refused before anything starts: a
+/// bad value found later would stop the harness with a daemon running.
+fn validate(args: &Args) -> Res<()> {
+    let bad = |what: &str| Err(format!("--{what}"));
+    if args.batch == 0 {
+        return bad("batch must be at least 1");
+    }
+    if args.runs == 0 {
+        return bad("runs must be at least 1");
+    }
+    if args.timeout_secs == 0 {
+        return bad("timeout-secs must be at least 1");
+    }
+    if args.routes_per_peer == Some(0) {
+        return bad("routes-per-peer must be at least 1");
+    }
+    if args.frr_input_queue_limit == Some(0) {
+        return bad("frr-input-queue-limit must be at least 1");
+    }
+    if args.peers.is_empty() || args.peers.iter().any(|&p| p == 0 || p > MAX_PEERS) {
+        return Err(format!("--peers must each be 1 to {MAX_PEERS}"));
+    }
+    if args.routes.is_empty()
+        || args
+            .routes
+            .iter()
+            .any(|&n| n == 0 || n > workload::MAX_BASE)
+    {
+        return Err(format!("--routes must each be 1 to {}", workload::MAX_BASE));
+    }
+    Ok(())
+}
+
+/// The most simulated peers: their addresses are 127.0.0.2 up, one octet.
+const MAX_PEERS: u8 = 250;
+
 async fn run(mut args: Args) -> Res<bool> {
+    validate(&args)?;
     // Read first, before parsing the dump heats anything up.
     let idle_c = package_temp_c();
     let power = cpu_power_settings();
@@ -849,6 +886,16 @@ async fn start(args: &Args, kind: Kind, peers: usize, dir: &Path) -> Res<()> {
 /// Writes `files` into `dir` and starts `kind` from them: the ironbgpd
 /// child, or its container.
 async fn launch(args: &Args, kind: Kind, dir: &Path, files: &[configs::File]) -> Res<()> {
+    let mounts = write_files(dir, files)?;
+    start_process(args, kind, dir, &mounts).await
+}
+
+/// Where a written file is mounted in the daemon's container: its name in
+/// the run's directory, and its path inside.
+pub type Mount = (&'static str, &'static str);
+
+/// Writes a daemon's files into `dir`; their container mounts.
+fn write_files(dir: &Path, files: &[configs::File]) -> Res<Vec<Mount>> {
     for f in files {
         std::fs::write(dir.join(f.name), &f.text).map_err(|e| e.to_string())?;
         if Path::new(f.name)
@@ -860,6 +907,15 @@ async fn launch(args: &Args, kind: Kind, dir: &Path, files: &[configs::File]) ->
                 .map_err(|e| e.to_string())?;
         }
     }
+    Ok(files
+        .iter()
+        .filter_map(|f| f.mount.map(|m| (f.name, m)))
+        .collect())
+}
+
+/// Starts `kind` from the files already in `dir`: the ironbgpd child, or
+/// its container with `mounts`.
+async fn start_process(args: &Args, kind: Kind, dir: &Path, mounts: &[Mount]) -> Res<()> {
     let abs = std::fs::canonicalize(dir).map_err(|e| e.to_string())?;
     if kind == Kind::Ironbgpd {
         let log = std::fs::File::create(dir.join("daemon.log")).map_err(|e| e.to_string())?;
@@ -903,13 +959,9 @@ async fn launch(args: &Args, kind: Kind, dir: &Path, files: &[configs::File]) ->
         }
         _ => {}
     }
-    for f in files.iter().filter(|f| f.mount.is_some()) {
-        c.arg("-v").arg(format!(
-            "{}/{}:{}:ro",
-            abs.display(),
-            f.name,
-            f.mount.unwrap_or_default()
-        ));
+    for (name, mount) in mounts {
+        c.arg("-v")
+            .arg(format!("{}/{name}:{mount}:ro", abs.display()));
     }
     c.arg(image(args, kind));
     run_ok(c).await
@@ -1925,6 +1977,41 @@ mod tests {
         let r = wait_ready_with(Kind::Bird, t0 + Duration::from_secs(60), probe).await;
         assert_eq!(r, Ok(()));
         assert!(tokio::time::Instant::now() - t0 >= Duration::from_secs(40));
+    }
+
+    fn args(extra: &[&str]) -> Args {
+        let mut v = vec!["headtohead", "--mrt", "x.gz"];
+        v.extend(extra);
+        Args::try_parse_from(v).expect("parses")
+    }
+
+    /// A zero batch (`chunks(0)` panics), zero runs, peers, routes or
+    /// timeout, and a peer count past the address range are refused before
+    /// any daemon starts; the defaults and the limits pass.
+    #[test]
+    fn numeric_options_are_checked_before_anything_starts() {
+        assert_eq!(validate(&args(&[])), Ok(()));
+        assert_eq!(
+            validate(&args(&["--peers", "1,250", "--routes", "1,201326592"])),
+            Ok(())
+        );
+        for bad in [
+            &["--batch", "0"][..],
+            &["--runs", "0"],
+            &["--timeout-secs", "0"],
+            &["--routes-per-peer", "0"],
+            &["--frr-input-queue-limit", "0"],
+            &["--peers", "0"],
+            &["--peers", "1,251"],
+            &["--routes", "0"],
+            &["--routes", "201326593"],
+        ] {
+            assert!(validate(&args(bad)).is_err(), "{bad:?} passed");
+        }
+        assert_eq!(
+            validate(&args(&["--batch", "0"])),
+            Err("--batch must be at least 1".into())
+        );
     }
 
     /// Each mode runs its own daemons by default and refuses the others:

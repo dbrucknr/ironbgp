@@ -32,9 +32,10 @@ use tokio::{
 use crate::{
     Args, Cooling, POLL, QUERY_TIMEOUT, Res, bounded,
     configs::{DAEMON_AS, File, Kind, PORT, file},
-    cool_down, ensure_port_free, exec_in, exited, label, launch, proc_cpu, proc_status,
-    remove_container, run_ok, save_container_log, stop, table_size, wait_pids, wait_ready_until,
+    cool_down, ensure_port_free, exec_in, exited, label, proc_cpu, proc_status, remove_container,
+    run_ok, save_container_log, start_process, stop, table_size, wait_pids, wait_ready_until,
     workload::{Afi, base_prefix_of, cidr},
+    write_files,
 };
 
 /// The receiver: BIRD, connecting from this address and port.
@@ -525,8 +526,14 @@ async fn one_send(args: &Args, kind: Kind, n: u32, routes: &[String], run: u32) 
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let addr = args.daemon_addr.unwrap_or(Ipv4Addr::LOCALHOST);
     ensure_port_free(addr, PORT).await?;
-    let started = Instant::now();
-    launch(args, kind, &dir, &sender_files(kind, addr, routes)).await?;
+    // The files (every route, for the senders loaded by configuration) are
+    // the harness's work: the load starts when the sender does.
+    let at = dir.as_path();
+    let started = prepare_then_start(
+        || write_files(at, &sender_files(kind, addr, routes)),
+        |mounts| async move { start_process(args, kind, at, &mounts).await },
+    )
+    .await?;
     let r = send(args, kind, n, routes, &dir, started).await;
     if kind != Kind::Ironbgpd {
         save_container_log(kind, &dir).await;
@@ -636,6 +643,21 @@ async fn send(
         cpu_load: cpu1 - cpu0,
         cpu_send: cpu2 - cpu1,
     })
+}
+
+/// Runs `prepare`, then `start`, and returns the moment between the two:
+/// where a sender's load, and its deadline, begin.
+async fn prepare_then_start<T, Fut>(
+    prepare: impl FnOnce() -> Res<T>,
+    start: impl FnOnce(T) -> Fut,
+) -> Res<Instant>
+where
+    Fut: Future<Output = Res<()>>,
+{
+    let prepared = prepare()?;
+    let started = Instant::now();
+    start(prepared).await?;
+    Ok(started)
 }
 
 /// The CPU a sender's load is measured from: for one loaded by
@@ -1412,6 +1434,29 @@ bird: 1766400004.000000 [0001] <TRACE> dut: Got KEEPALIVE
             wait_table(100, deadline, || async { Ok(100) }, || None).await,
             Ok(())
         );
+    }
+
+    /// Slow file preparation (formatting and writing N routes) is not in
+    /// the load: the load starts after it, just before the sender.
+    #[tokio::test]
+    async fn file_preparation_is_not_counted_in_the_load() {
+        let started = prepare_then_start(
+            || {
+                std::thread::sleep(Duration::from_millis(300));
+                Ok(())
+            },
+            |()| async { Ok(()) },
+        )
+        .await
+        .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "{:?}",
+            started.elapsed()
+        );
+        let e =
+            prepare_then_start(|| Err::<(), _>("disk full".into()), |()| async { Ok(()) }).await;
+        assert_eq!(e, Err("disk full".to_string()));
     }
 
     /// End-of-RIB is recorded, not required: a sender that never sends
