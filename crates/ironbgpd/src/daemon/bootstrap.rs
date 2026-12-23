@@ -669,12 +669,12 @@ where
         Err(e) => {
             tracing::warn!(
                 "FIB integration unavailable: {e} — running without kernel route install: \
-                 selected routes are advertised but not installed, and any a previous run left \
+                 learned routes are advertised but not installed, and any a previous run left \
                  in the kernel stay there. Resolving next hops does not need the route writer"
             );
             health.degrade(
                 Condition::KernelFibUnavailable,
-                format!("{e}; selected routes are advertised but not installed"),
+                format!("{e}; learned routes are advertised but not installed"),
             );
             None
         }
@@ -1122,7 +1122,8 @@ where
             tracking.await.map_err(|e| {
                 format!(
                     "{e}; the kernel routing table was not read, so no next hop but an \
-                     IPv6 link-local one resolves, and other received routes are not selected"
+                     IPv6 link-local one resolves, and routes with any other are not selected or \
+                     advertised"
                 )
             })
         }));

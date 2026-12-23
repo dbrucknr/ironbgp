@@ -1595,6 +1595,23 @@ async fn learn(daemon: &Daemon, routes: &[(&str, &str)]) {
     }
 }
 
+/// Originates `prefix` with `next_hop` through the management API.
+#[cfg(target_os = "linux")]
+async fn originate(client: &mut IronbgpClient, prefix: &str, next_hop: &str) {
+    let params = ironbgp_client::types::OriginateRouteParams {
+        prefix: prefix.into(),
+        next_hop: next_hop.into(),
+        origin: ironbgp_client::types::Origin::Igp,
+        communities: vec![],
+        large_communities: vec![],
+        extended_communities: vec![],
+        local_pref: None,
+        med: None,
+        next_hop_requirement: Default::default(),
+    };
+    client.originate_route(params).await.unwrap();
+}
+
 /// Waits until the daemon has a route for each of `prefixes` and has selected
 /// those for `selected` and no others.
 #[cfg(target_os = "linux")]
@@ -1622,9 +1639,11 @@ async fn wait_for_selection(client: &mut IronbgpClient, prefixes: &[&str], selec
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     };
-    if tokio::time::timeout(HANG_GUARD, wait).await.is_err() {
-        panic!("wanted {selected:?} of {prefixes:?}; last received and selected: {seen:?}");
-    }
+    let settled = tokio::time::timeout(HANG_GUARD, wait).await.is_ok();
+    assert!(
+        settled,
+        "wanted {selected:?} of {prefixes:?}; last received and selected: {seen:?}"
+    );
 }
 
 /// A next hop on an attached subnet resolves and one no route covers does not,
@@ -1652,6 +1671,8 @@ async fn next_hops_resolve_in_the_kernel_table_without_a_route_writer() {
         ],
     )
     .await;
+    originate(&mut client, "203.0.112.0/24", "192.0.2.3").await;
+    originate(&mut client, "2001:db8:3::/48", "2001:db8::3").await;
     wait_for_selection(
         &mut client,
         &[
@@ -1659,8 +1680,15 @@ async fn next_hops_resolve_in_the_kernel_table_without_a_route_writer() {
             "2001:db8:1::/48",
             "198.51.100.0/24",
             "2001:db8:2::/48",
+            "203.0.112.0/24",
+            "2001:db8:3::/48",
         ],
-        &["203.0.113.0/24", "2001:db8:1::/48"],
+        &[
+            "203.0.113.0/24",
+            "2001:db8:1::/48",
+            "203.0.112.0/24",
+            "2001:db8:3::/48",
+        ],
     )
     .await;
 }
@@ -1723,10 +1751,7 @@ async fn without_a_route_writer_or_a_kernel_table_no_route_is_selected() {
     assert!(degraded(&report, "kernel_fib_unavailable"), "{report:?}");
     let why = detail(&report, REASON);
     assert!(why.contains("injected: no netlink"), "{why}");
-    assert!(
-        why.contains("other received routes are not selected"),
-        "{why}"
-    );
+    assert!(why.contains("not selected or advertised"), "{why}");
 
     learn(
         &daemon,
@@ -1736,7 +1761,19 @@ async fn without_a_route_writer_or_a_kernel_table_no_route_is_selected() {
         ],
     )
     .await;
-    wait_for_selection(&mut client, &["203.0.113.0/24", "2001:db8:1::/48"], &[]).await;
+    originate(&mut client, "198.51.100.0/24", "192.0.2.1").await;
+    originate(&mut client, "2001:db8:2::/48", "2001:db8::1").await;
+    wait_for_selection(
+        &mut client,
+        &[
+            "203.0.113.0/24",
+            "2001:db8:1::/48",
+            "198.51.100.0/24",
+            "2001:db8:2::/48",
+        ],
+        &[],
+    )
+    .await;
 }
 
 /// On a real table: a next hop on a link resolves and one no route covers does
