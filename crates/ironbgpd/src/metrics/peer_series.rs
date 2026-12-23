@@ -18,7 +18,7 @@ use std::net::IpAddr;
 use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 use metrics::{Counter, Gauge, Histogram, Key, KeyName, Metadata, Recorder, SharedString, Unit};
-use metrics_exporter_prometheus::{BuildError, PrometheusRecorder};
+use metrics_exporter_prometheus::{BuildError, PrometheusHandle, PrometheusRecorder};
 
 /// The label whose value is the peer's address, without a port.
 const PEER_LABEL: &str = "peer";
@@ -125,20 +125,27 @@ impl PeerSeries {
         peers.get(peer.value()).map(register)
     }
 
+    /// Every exporter's handle, the daemon's own first. Rendering and upkeep
+    /// work on these with the lock released: `remove_peer` waits for the lock
+    /// while it holds the daemon's state, and must not wait for a scrape.
+    fn handles(&self) -> Vec<PrometheusHandle> {
+        let peers = self
+            .inner
+            .peers
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        std::iter::once(&self.inner.daemon)
+            .chain(peers.values())
+            .map(PrometheusRecorder::handle)
+            .collect()
+    }
+
     /// Every series, in the Prometheus text format, which wants all samples of
     /// a metric in one group.
     pub(super) fn render(&self) -> String {
         let mut metrics = BTreeMap::new();
-        merge(&mut metrics, &self.inner.daemon.handle().render());
-        {
-            let peers = self
-                .inner
-                .peers
-                .read()
-                .unwrap_or_else(PoisonError::into_inner);
-            for exporter in peers.values() {
-                merge(&mut metrics, &exporter.handle().render());
-            }
+        for exporter in self.handles() {
+            merge(&mut metrics, &exporter.render());
         }
         let mut output = String::new();
         for (header, samples) in metrics {
@@ -149,14 +156,8 @@ impl PeerSeries {
 
     /// Drains what the histograms have collected.
     pub(super) fn run_upkeep(&self) {
-        self.inner.daemon.handle().run_upkeep();
-        let peers = self
-            .inner
-            .peers
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
-        for exporter in peers.values() {
-            exporter.handle().run_upkeep();
+        for exporter in self.handles() {
+            exporter.run_upkeep();
         }
     }
 }
