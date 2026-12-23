@@ -229,8 +229,18 @@ async fn a_notification_followed_by_a_tcp_reset_is_not_lost() {
     for _ in 0..UPDATES {
         peer.send(BgpMessage::Update(announcement())).await.unwrap();
     }
-    // The channel is full once the session has stopped reading.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // With its event channel full, the session reads one more UPDATE at most
+    // before it stops: the NOTIFICATION, behind the rest, stays unread until
+    // the write fails.
+    let events = &handle.event_rx;
+    assert!(events.max_capacity() + 1 < UPDATES);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while events.len() < events.max_capacity() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the session kept reading");
     peer.send(BgpMessage::Notification(reset())).await.unwrap();
     socket.set_linger(Some(Duration::ZERO)).unwrap();
     drop(socket);
