@@ -170,9 +170,6 @@
 //                                                                      watch_routes
 //     ironbgpd_http_connections_refused_total{listener}          — connections over the 16 that /metrics or /livez and
 //                                                                      /readyz serve at once; listener: metrics|health
-//     ironbgpd_watch_lagged_total{stream}                        — watch streams ended with DATA_LOSS for falling behind;
-//                                                                      stream: peers (`WatchPeers`, 1024 events). `WatchRoutes`
-//                                                                      does not lag (ADR-083). No series until one does
 //     ironbgpd_replay_timeouts_total                             — replay holds ended by `replay_timeout` rather than
 //                                                                      `CompleteReplay`: sessions started, End-of-RIB withheld
 //     ironbgp_session_event_backlog_resets_total{peer}           — sessions reset (Cease / Out of Resources) because their
@@ -502,11 +499,6 @@ pub fn add_watch_routes_pending(before: usize, after: usize) {
     } else {
         gauge.decrement((before - after) as f64);
     }
-}
-
-/// A watch stream ended with `DATA_LOSS` for falling behind.
-pub fn on_watch_lagged(stream: &'static str) {
-    metrics::counter!("ironbgpd_watch_lagged_total", "stream" => stream).increment(1);
 }
 
 /// [`OutboundGauges::set_pending`] by name, as before #509: for the negative

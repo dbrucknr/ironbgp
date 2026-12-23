@@ -157,9 +157,8 @@ Drawn grey or dashed. Each would need a daemon metric (later, small PRs; see
   exported: `ironbgpd_grpc_requests_too_large_total`,
   `ironbgpd_management_requests_refused_total`.)
 - **Watch streams and the arrow into them**: events published. (The backlog
-  of route watchers, `ironbgpd_watch_routes_pending_prefixes`, and
-  `WatchPeers` [1024] `DATA_LOSS` endings, `ironbgpd_watch_lagged_total`,
-  are now exported, ADR-083.)
+  of route watchers, `ironbgpd_watch_routes_pending_prefixes`, is now
+  exported, ADR-083. `WatchPeers` has none and is never cut off, #625.)
 - **State lock waits in progress**: a wait is recorded when it ends, so the
   lock box shows a long wait only once it is over.
 

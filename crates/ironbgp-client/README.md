@@ -192,10 +192,13 @@ daemon does not say, and its stream begins with the snapshot.
   from the new snapshot. The error is a `ClientError::Rpc` from the daemon or the
   connection, or a `ClientError::Convert` for a message that breaks the schema's rules
   (a missing or extra payload, a prefix that is not CIDR, an unknown enum value).
-- **A slow reader is not cut off by `watch_routes`.** It catches up with the table as it
-  reads: the daemon keeps, per subscriber, which prefixes it owes, never more than twice
-  the table. `watch_peers` keeps the last 1024 changes; a reader that falls further
-  behind gets one `ClientError::Rpc` with code `DATA_LOSS`.
+- **A slow reader is not cut off.** It catches up with the table as it reads: the daemon
+  keeps, per subscriber, which prefixes it owes, never more than twice the table. For
+  `watch_peers` it compares the peers with what the subscriber was last sent. A daemon from
+  before 2026-12-23 ended `watch_peers` with `DATA_LOSS` for a reader over 1024 signals
+  behind, and a route change was a signal.
+- **`watch_peers` sends a peer when it changed**: its session, its settings or a prefix
+  count. `uptime_seconds` alone is not a change, so count it on from the last event.
 - **A stream is not a durable log.** It cannot be resumed: after a reconnect or a daemon
   restart, start again from the new snapshot. `watch_peers` behaves the same way.
 

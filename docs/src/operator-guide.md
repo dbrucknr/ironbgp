@@ -1244,7 +1244,6 @@ with the exact log line, is in [Troubleshooting](deploy/troubleshooting.md).
 | `/readyz` degraded with `replay_incomplete` | The timeout started the sessions; no `CompleteReplay` since, so no End-of-RIB | Have the controller finish its replay and call it |
 | `/readyz` degraded with `kernel_fib_tracking_unavailable` | The next-hop table snapshot is resynchronising | Usually transient; if it persists, look for netlink errors in the log |
 | A stop exits `3`; the router keeps our routes as stale | The router did not end the connection before the deadline | Clear it on the router or wait for its timer; raise `shutdown_deadline` |
-| `watch stream fell behind` (`DATA_LOSS`) on `WatchPeers` | The reader was more than 1,024 changes behind | Reconnect and rebuild from the snapshot |
 
 When the daemon is not the problem, it is usually the router's import policy,
 its maximum-prefix action, or the forwarding of the discard next hop. Check

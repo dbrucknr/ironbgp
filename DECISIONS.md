@@ -5730,7 +5730,10 @@ each UPDATE from the table when it is sent.
    route subscribers. `WatchPeers` keeps its 1,024-event broadcast (a peer change is a few
    events per session event, and its snapshot is one event per peer, so a reconnect is
    cheap); its `DATA_LOSS` endings are now counted in
-   `ironbgpd_watch_lagged_total{stream="peers"}`.
+   `ironbgpd_watch_lagged_total{stream="peers"}`. (Superseded by #625: every route change
+   sent a peer event, so a busy table ended these streams. A subscriber now reads the peers
+   once for all the events waiting and is sent those that differ from what it was last sent;
+   it is never cut off, and the counter is gone.)
 
 ### The wire contract
 

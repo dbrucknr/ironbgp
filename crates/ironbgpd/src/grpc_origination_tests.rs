@@ -22,6 +22,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use tokio::sync::{RwLock, mpsc};
+use tokio_stream::StreamExt as _;
 use tonic::Request;
 
 use super::*;

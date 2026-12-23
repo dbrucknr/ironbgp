@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use prost::Message as _;
 use tokio::sync::{RwLock, mpsc};
+use tokio_stream::StreamExt as _;
 use tonic::{Code, Request, Status};
 
 use super::batch_tests::{Model, as_model, limits, new_store, prefix, replayed, route, state};
