@@ -14,7 +14,7 @@ are in [TESTING.md](https://github.com/dbrucknr/ironbgp/blob/main/TESTING.md).
 | `cargo build -p ironbgpd -p ironbgp` | Just the daemon and the CLI |
 | `cargo build --release -p ironbgpd` | Release daemon; use it for anything you will measure |
 | `cargo build --profile profiling -p ironbgpd` | Release code with line tables, so `samply` or `perf` can name inlined functions |
-| `cargo build --release -p ironbgpd --features dhat-heap` | Heap profiling build: writes `dhat-heap.json` on SIGINT/SIGTERM. Much slower; never for production |
+| `cargo build --release -p ironbgpd --features dhat-heap` | Heap profiling build: writes `dhat-heap.json` once the daemon has stopped (SIGINT/SIGTERM). Much slower; never for production |
 
 ## Tests
 
