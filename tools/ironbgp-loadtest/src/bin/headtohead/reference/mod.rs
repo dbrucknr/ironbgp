@@ -528,19 +528,24 @@ fn render(args: &Args, columns: &[Column], builds: &str) -> String {
         }
         out.push('\n');
     }
-    out.push_str("## Details\n\n");
-    for c in columns {
-        for r in &c.rows {
-            if r.verdict != Verdict::Matches {
-                let _ = writeln!(
-                    out,
-                    "- {}, {}: {}",
-                    label(args, c.kind),
-                    r.scenario.name,
-                    describe(&r.scenario, &r.verdict)
-                );
+    for (title, controls) in [("Details", false), ("Details of the controls", true)] {
+        let _ = write!(out, "## {title}\n\n");
+        for c in columns {
+            for r in &c.rows {
+                if r.verdict != Verdict::Matches && r.scenario.control.is_some() == controls {
+                    let _ = writeln!(
+                        out,
+                        "- {}, {}: {}",
+                        label(args, c.kind),
+                        r.scenario.name,
+                        describe(&r.scenario, &r.verdict)
+                    );
+                }
             }
         }
+        out.push('\n');
+    }
+    for c in columns {
         if let Some(e) = &c.leftover {
             let _ = writeln!(out, "- {}: left behind: {e}", label(args, c.kind));
         }
