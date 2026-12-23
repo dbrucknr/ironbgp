@@ -306,8 +306,20 @@ pub(crate) struct DiscardLog {
 impl DiscardLog {
     /// Records `discard` from `peer` at `now` and says what to log.
     pub(crate) fn record(&mut self, peer: IpAddr, discard: Discard, now: Instant) -> LogLine {
-        let key = (peer, FamilyLabel::of(discard.family));
-        let prefixes = discard.prefixes as u64;
+        self.note(peer, discard.family, discard.prefixes, now)
+    }
+
+    /// [`record`](Self::record) for any event about `prefixes` prefixes of
+    /// `peer` and `family`.
+    pub(crate) fn note(
+        &mut self,
+        peer: IpAddr,
+        family: AfiSafi,
+        prefixes: usize,
+        now: Instant,
+    ) -> LogLine {
+        let key = (peer, FamilyLabel::of(family));
+        let prefixes = prefixes as u64;
         let Some(p) = self.pending.get_mut(&key) else {
             self.pending.insert(
                 key,

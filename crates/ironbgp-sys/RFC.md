@@ -26,6 +26,18 @@ NEXT_HOP is not selected (§6.3 (a)).
 
 ---
 
+## RFC 4271 §9.1.2.1 — Resolvability Follows the Interface
+
+**Owns:** Keeping the snapshot next hops are resolved against as the kernel's table is.  
+**Boundary:** `ironbgp-rib` excludes routes whose NEXT_HOP does not resolve.  
+
+| Requirement | File | Status | Verified by |
+|---|---|---|---|
+| "Routes referencing interfaces [...] are considered resolvable if the state of the referenced interface is up and if IP processing is enabled on this interface": the IPv4 routes the kernel drops without a notification when a link goes down, or loses its last address, or a nexthop object is deleted, leave the snapshot (#184) | `src/fib/flush.rs`, `src/fib/supervisor.rs` | ✅ | `kernel_fib_flush_netns` (live, CI), `flushed_routes_leave_with_the_dump_that_follows`, `a_flush_after_a_dump_listed_the_route_forces_a_redump`, `any_history_of_changes_and_faults_converges_to_the_kernel_table` |
+| The same for a link that is set up but has no carrier: the kernel keeps its routes, marked `linkdown`, and the snapshot does not read the mark | `src/fib/linux.rs` | ⚠️ | — |
+
+---
+
 ## RFC 7999 — BLACKHOLE Community (Kernel Programming)
 
 **Owns:** The kernel half of BLACKHOLE route handling: install and remove

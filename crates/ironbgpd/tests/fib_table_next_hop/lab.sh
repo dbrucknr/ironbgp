@@ -783,10 +783,13 @@ check_invariants() {
             fail "$row is resolvable in the main table but not advertised"
         fi
         # RFC 4271 §5.1.3: a selected route is installed with the immediate
-        # next hop, so one received from a peer is in a table. (Originated
-        # IPv4 routes are not installed when originated; not covered here.)
+        # next hop, so one received from a peer is in a table. An originated
+        # one never is (#323).
         if [[ $source != orig && $sel == yes && $installed == - ]]; then
             fail "$row is selected but not installed"
+        fi
+        if [[ $source == orig && $installed != - ]]; then
+            fail "$row is originated but installed"
         fi
         # RFC 4271 §9.1.2: a route covering its own NEXT_HOP more specifically
         # than what resolves it "would become unresolvable if installed". Only

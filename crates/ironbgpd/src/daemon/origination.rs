@@ -43,6 +43,7 @@ impl DaemonState {
     pub(crate) fn originate_routes(&mut self, routes: Vec<Route<Ipv4Addr>>) {
         self.route_activity.originated(false, routes.len());
         let mut nlris = Vec::with_capacity(routes.len());
+        let mut fib_changes = Vec::new();
         for mut route in routes {
             // Bits beyond the prefix length are irrelevant (RFC 4271 §4.3):
             // track, report and advertise the one canonical spelling, which
@@ -52,10 +53,17 @@ impl DaemonState {
                 route.rare = self.originated_attrs.intern(route.rare.take());
             }
             let nlri = route.nlri;
+            self.note_asked_v4(nlri);
             self.rib_mut().originated_routes.insert(nlri);
-            self.rib_insert_v4(PeerId::from(LOCAL_ORIGIN_PEER), route);
+            let fib_change = self.rib_insert_v4(PeerId::from(LOCAL_ORIGIN_PEER), route);
+            if self.fib_manager.is_some() && !origination_skips_fib() {
+                fib_changes.push(fib_change);
+            }
             nlris.push(nlri);
         }
+        // The kernel route the daemon added for a learned route that one of
+        // these displaced is removed (local policy, ADR-109).
+        self.program_fib_v4(RibEffects::from_best(fib_changes));
         // WatchRoutes streams Loc-RIB best routes: report each prefix as
         // the table now has it, which is not this route when a learned one
         // wins best-path (issue #120).
@@ -83,6 +91,7 @@ impl DaemonState {
             route.nlri = route.nlri.masked();
             route.rare = self.originated_attrs.intern(route.rare.take());
             let nlri = route.nlri;
+            self.note_asked_v6(nlri);
             self.rib_mut().originated_routes_v6.insert(nlri);
             let fib_change = self.rib_insert_v6(PeerId::from(LOCAL_ORIGIN_PEER), route);
             self.program_fib_v6(RibEffects::from_best(vec![fib_change]));
@@ -121,6 +130,7 @@ impl DaemonState {
             if self.rib_mut().originated_routes.remove(nlri) {
                 withdrawn.push(*nlri);
             }
+            self.displacements.v4.clear(nlri);
             let fib_change = self.rib_withdraw_v4(&PeerId::from(LOCAL_ORIGIN_PEER), nlri);
             self.program_fib_v4(RibEffects::from_best(vec![fib_change]));
         }
@@ -158,6 +168,7 @@ impl DaemonState {
             if self.rib_mut().originated_routes_v6.remove(nlri) {
                 withdrawn.push(*nlri);
             }
+            self.displacements.v6.clear(nlri);
             let fib_change = self.rib_withdraw_v6(&PeerId::from(LOCAL_ORIGIN_PEER), nlri);
             self.program_fib_v6(RibEffects::from_best(vec![fib_change]));
         }
@@ -182,6 +193,15 @@ impl DaemonState {
 fn not_interned() -> bool {
     #[cfg(test)]
     return super::mutants::active(super::mutants::Mutant::OriginationNotInterned);
+    #[cfg(not(test))]
+    false
+}
+
+/// `Mutant::Ipv4OriginationSkipsFib` (test builds only): what an IPv4
+/// origination displaces is not reported to the FIB, as before #323.
+fn origination_skips_fib() -> bool {
+    #[cfg(test)]
+    return super::mutants::active(super::mutants::Mutant::Ipv4OriginationSkipsFib);
     #[cfg(not(test))]
     false
 }

@@ -90,8 +90,11 @@ pub enum DegradedCause {
     /// The kernel dropped route notifications because the socket's receive
     /// buffer was full: `recvmsg(2)` failed with `ENOBUFS`.
     NotificationsLost,
+    /// The kernel may have removed IPv4 routes without notifying them: a link
+    /// went down, or an IPv4 address or a nexthop object was removed.
+    RoutesFlushed,
     /// The netlink connection ended. The socket failed with an error other
-    /// than `ENOBUFS`, or a datagram could not be decoded, and the connection
+    /// than `ENOBUFS`, and the connection
     /// shut down.
     ConnectionLost,
     /// Opening or subscribing a new netlink socket failed.
@@ -118,6 +121,10 @@ impl fmt::Display for DegradedCause {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotificationsLost => f.write_str("route notifications lost (ENOBUFS)"),
+            Self::RoutesFlushed => f.write_str(
+                "a link went down, or an address or nexthop was removed: \
+                 the kernel may have dropped IPv4 routes without notifying them",
+            ),
             Self::ConnectionLost => f.write_str("netlink connection lost"),
             Self::ConnectFailed(e) => write!(f, "opening a netlink socket failed: {e}"),
             Self::DumpFailed(e) => write!(f, "route dump failed: {e}"),
@@ -387,6 +394,7 @@ mod tests {
         assert!(DegradedCause::ConnectionLost.is_loss());
         assert!(!DegradedCause::ConnectFailed(failure).is_loss());
         assert!(!DegradedCause::DumpFailed(failure).is_loss());
+        assert!(!DegradedCause::RoutesFlushed.is_loss());
         assert!(!DegradedCause::DumpInconsistent.is_loss());
         assert!(!DegradedCause::DumpStalled.is_loss());
     }

@@ -11,6 +11,8 @@
 //!   (`ENOBUFS`), then every notification is dropped until the reader has
 //!   read the queue to the end (`netlink_overrun`, `netlink_broadcast_deliver`
 //!   and `netlink_rcv_wake` in `net/netlink/af_netlink.c`);
+//! - a flush removes an IPv4 route and says only that there was one
+//!   (`fib_table_flush`);
 //! - a terminated connection ends the feed;
 //! - a dump can fail with an errno, stop without `NLMSG_DONE`, carry
 //!   `NLM_F_DUMP_INTR`, race a change, or (like `fib6_dump_table` restarting
@@ -155,6 +157,10 @@ enum DumpAct {
     /// The table changes while the dump runs, but its notification is
     /// dropped (`ENOBUFS`).
     OverrunDuring(Change),
+    /// This route is flushed after the dump has listed it.
+    FlushAfter(Route),
+    /// The dump lists the table, and ends only when the sender says so.
+    ListThenGate(oneshot::Receiver<()>),
     /// Waits for the sender before answering.
     Gate(oneshot::Receiver<()>),
     /// Never answers: `netlink_dump` could not queue its next chunk and
@@ -226,6 +232,20 @@ impl Kernel {
         if size(&self.truth) == before {
             return false;
         }
+        self.notify(&Notification::Route(change.clone()));
+        true
+    }
+
+    /// Removes an IPv4 route as `fib_table_flush` does: what is notified does
+    /// not name it.
+    fn flush(&mut self, route: &Route) {
+        assert_eq!(Change::Del(route.clone()).family(), Family::V4);
+        Change::Del(route.clone()).apply(&mut self.truth);
+        self.notify(&Notification::Flushed);
+    }
+
+    /// Sends this to every live socket that is not congested.
+    fn notify(&mut self, notification: &Notification<Change>) {
         for slot in &mut self.feeds {
             let Some(tx) = &slot.tx else { continue };
             if slot.dropping > 0 || slot.congested {
@@ -235,10 +255,9 @@ impl Kernel {
                     let _ = tx.send(Notification::Overrun);
                 }
             } else {
-                let _ = tx.send(Notification::Route(change.clone()));
+                let _ = tx.send(notification.clone());
             }
         }
-        true
     }
 
     /// `netlink_rcv_wake`: a read that leaves the queue empty ends congestion.
@@ -301,6 +320,10 @@ impl FakeKernel {
 
     fn del(&self, r: &Route) -> bool {
         self.change(&Change::Del(r.clone()))
+    }
+
+    fn flush(&self, r: &Route) {
+        self.lock().flush(r);
     }
 
     /// The next `n` notifications to every live socket are dropped.
@@ -446,7 +469,15 @@ impl RouteFeed for FakeFeed {
             if busy {
                 return Err(DumpError::Failed(io::Error::from_raw_os_error(EBUSY)));
             }
+            let mut listed = None;
             let act = match act {
+                DumpAct::ListThenGate(rx) => {
+                    let mut routes = FibSnapshot::new();
+                    kernel.lock().copy(family, &mut routes, None);
+                    listed = Some(routes);
+                    let _ = rx.await;
+                    DumpAct::Normal
+                }
                 DumpAct::Gate(rx) => {
                     let _ = rx.await;
                     DumpAct::Normal
@@ -461,9 +492,15 @@ impl RouteFeed for FakeFeed {
                 return Err(DumpError::ConnectionLost);
             }
             let mut report = DumpReport::default();
+            if let Some(routes) = listed {
+                report.routes = routes;
+                return Ok(report);
+            }
             let into = &mut report.routes;
             match act {
-                DumpAct::Normal | DumpAct::Gate(_) | DumpAct::Stall => k.copy(family, into, None),
+                DumpAct::Normal | DumpAct::Gate(_) | DumpAct::ListThenGate(_) | DumpAct::Stall => {
+                    k.copy(family, into, None);
+                }
                 DumpAct::FloodDuring(changes) => {
                     k.flood = changes.into();
                     k.flood_in_try_next = true;
@@ -496,6 +533,10 @@ impl RouteFeed for FakeFeed {
                         None
                     };
                     k.copy(family, into, skip.as_ref());
+                }
+                DumpAct::FlushAfter(r) => {
+                    k.copy(family, into, None);
+                    k.flush(&r);
                 }
                 DumpAct::OverrunDuring(c) => {
                     k.feeds[id].dropping += 1;
@@ -708,6 +749,75 @@ async fn lost_notification_degrades_then_a_resync_restores_agreement() {
     assert!(reachable(&h.snapshot(), "192.0.2.1"));
     assert_eq!((status.resyncs(), status.losses()), (2, 1));
     assert_eq!(kernel.connects(), 1, "an overrun keeps the connection");
+}
+
+/// Issue #184: `fib_table_flush` removes routes and names none of them.
+#[tokio::test(start_paused = true)]
+async fn flushed_routes_leave_with_the_dump_that_follows() {
+    let (gone, kept) = (v4("192.0.2.0", 24, 0), v6("2001:db8::", 32, 1024));
+    let kernel = FakeKernel::with(&[gone.clone(), kept]);
+    let mut h = Harness::ready(&kernel).await;
+    let _ = h.changes.borrow_and_update();
+    let losses = h.status().losses();
+
+    kernel.flush(&gone);
+    h.wait_degraded(DegradedCause::RoutesFlushed).await;
+    assert!(reachable(&h.snapshot(), "192.0.2.1"), "stale but flagged");
+    h.wait_ready().await;
+    assert!(h.agrees() && !reachable(&h.snapshot(), "192.0.2.1"));
+    assert!(h.changes.has_changed().unwrap(), "signalled");
+    assert_eq!(h.status().losses(), losses, "no notification was lost");
+    assert_eq!(kernel.connects(), 1, "the connection is kept");
+}
+
+/// One failure can take many links down.
+#[tokio::test(start_paused = true)]
+async fn a_burst_of_flushes_costs_one_resync() {
+    let kernel = FakeKernel::with(&universe());
+    let mut h = Harness::ready(&kernel).await;
+    let dumps = kernel.dumps();
+    for r in &universe()[..FLUSHABLE] {
+        kernel.flush(r);
+        h.quiesce(Duration::from_millis(1)).await;
+    }
+    h.wait_ready().await;
+    assert!(h.agrees());
+    assert_eq!(kernel.dumps(), dumps + 2, "one per family");
+}
+
+/// The IPv4 half of the fresh snapshot is as old as its dump, so a flush during
+/// the IPv6 dump spoils it as much as one during its own.
+#[tokio::test(start_paused = true)]
+async fn a_flush_after_a_dump_listed_the_route_forces_a_redump() {
+    let route = v4("192.0.2.0", 24, 0);
+    for ipv4_dumps_first in [0, 1] {
+        let kernel = FakeKernel::with(std::slice::from_ref(&route));
+        for _ in 0..ipv4_dumps_first {
+            kernel.script(DumpAct::Normal);
+        }
+        kernel.script(DumpAct::FlushAfter(route.clone()));
+        let mut h = Harness::start(&kernel);
+        h.wait_degraded(DegradedCause::DumpInconsistent).await;
+        h.wait_ready().await;
+        assert!(h.agrees(), "flushed in dump {ipv4_dumps_first}");
+    }
+}
+
+/// The same with the flush read while the dump is still running.
+#[tokio::test(start_paused = true)]
+async fn a_flush_read_during_a_dump_forces_a_redump() {
+    let route = v4("192.0.2.0", 24, 0);
+    let kernel = FakeKernel::with(std::slice::from_ref(&route));
+    let (finish, gate) = oneshot::channel();
+    kernel.script(DumpAct::ListThenGate(gate));
+    let mut h = Harness::start(&kernel);
+    h.quiesce(Duration::from_millis(1)).await;
+    kernel.flush(&route);
+    h.quiesce(Duration::from_millis(1)).await;
+    finish.send(()).unwrap();
+    h.wait_degraded(DegradedCause::DumpInconsistent).await;
+    h.wait_ready().await;
+    assert!(h.agrees());
 }
 
 #[tokio::test(start_paused = true)]
@@ -1363,6 +1473,8 @@ enum Op {
     Toggle(usize),
     /// Drop the next `n` notifications.
     Lose(usize),
+    /// Flush an IPv4 route of the universe, present or not.
+    Flush(usize),
     Terminate,
     FailConnects(usize),
     Dump(Fault),
@@ -1378,8 +1490,12 @@ enum Fault {
     ChangeDuring(usize),
     SkipDuring(usize),
     OverrunDuring(usize),
+    FlushAfter(usize),
     Stall,
 }
+
+/// The IPv4 routes of the universe that a flush can remove.
+const FLUSHABLE: usize = 4;
 
 fn toggle(kernel: &FakeKernel, i: usize) -> Change {
     let r = universe()[i].clone();
@@ -1405,11 +1521,13 @@ fn op() -> impl Strategy<Value = Op> {
         (0..n).prop_map(Fault::ChangeDuring),
         (0..n).prop_map(Fault::SkipDuring),
         (0..n).prop_map(Fault::OverrunDuring),
+        (0..FLUSHABLE).prop_map(Fault::FlushAfter),
         Just(Fault::Stall),
     ];
     prop_oneof![
         6 => (0..n).prop_map(Op::Toggle),
         2 => (1..4usize).prop_map(Op::Lose),
+        2 => (0..FLUSHABLE).prop_map(Op::Flush),
         1 => Just(Op::Terminate),
         1 => (1..4usize).prop_map(Op::FailConnects),
         2 => fault.prop_map(Op::Dump),
@@ -1471,6 +1589,7 @@ async fn run_model(initial: Vec<usize>, ops: Vec<Op>) {
                 kernel.change(&toggle(&kernel, *i));
             }
             Op::Lose(n) => kernel.lose_next(*n),
+            Op::Flush(i) => kernel.flush(&routes[*i]),
             Op::Terminate => kernel.terminate(),
             Op::FailConnects(n) => kernel.fail_connects(&vec![EMFILE; *n]),
             Op::Dump(fault) => kernel.script(match fault {
@@ -1480,6 +1599,7 @@ async fn run_model(initial: Vec<usize>, ops: Vec<Op>) {
                 Fault::ChangeDuring(i) => DumpAct::ChangeDuring(toggle(&kernel, *i)),
                 Fault::SkipDuring(i) => DumpAct::SkipDuring(toggle(&kernel, *i)),
                 Fault::OverrunDuring(i) => DumpAct::OverrunDuring(toggle(&kernel, *i)),
+                Fault::FlushAfter(i) => DumpAct::FlushAfter(routes[*i].clone()),
                 Fault::Stall => DumpAct::Stall,
             }),
             Op::Wait(ms) => h.quiesce(Duration::from_millis(*ms)).await,
