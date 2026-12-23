@@ -29,6 +29,19 @@ peers. It keeps everything it hears, then picks one
   (`next_hop_table`), linking
   [crates/ironbgpd/README.md, Kernel routing tables](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#kernel-routing-tables).
 
+**Where ironbgp differs from other daemons.** ironbgp prefers the older of two
+otherwise equal eBGP routes before it compares BGP Identifiers. RFC 4271 has no
+such step, and ironbgpd has no setting to turn it off
+([#73](https://github.com/dbrucknr/ironbgp/issues/73)). Two consequences,
+measured beside BIRD, FRR and GoBGP
+([reference scenarios](../gen/results/headtohead.md#reference-scenarios---mode-reference)):
+
+- The route that arrived first stays best, whatever the identifiers. RFC 5004 §3
+  allows that. FRR and GoBGP do the same by default, and have a setting for
+  RFC 4271's order.
+- If the best route is announced again and now ties with an older one, ironbgp
+  moves to the older one. Neither RFC allows that: it is a defect.
+
 ## The precise rules
 
 Already verified against the RFC text, to be expanded:
