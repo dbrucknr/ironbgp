@@ -89,6 +89,8 @@ pub(crate) async fn run(
         cfg.daemon.fib_metric,
         RouteInstall::configured(&cfg.daemon),
         requirements(&cfg).fib,
+        ironbgp_sys::FibWriter::new,
+        ironbgp_sys::KernelFib::spawn,
     );
     run_until(
         cfg,
@@ -666,12 +668,22 @@ where
         }
         Err(e) => {
             tracing::warn!(
-                "FIB integration unavailable: {e} — running without kernel route install"
+                "FIB integration unavailable: {e} — running without kernel route install: \
+                 selected routes are advertised but not installed, and any a previous run left \
+                 in the kernel stay there. Resolving next hops does not need the route writer"
             );
-            health.degrade(Condition::KernelFibUnavailable, e.to_string());
+            health.degrade(
+                Condition::KernelFibUnavailable,
+                format!("{e}; selected routes are advertised but not installed"),
+            );
             None
         }
     };
+    // Without a writer nothing counts them, and a 0 would say that every
+    // selected route is installed.
+    if fib_writer.is_some() || kernel.disabled {
+        crate::metrics::init_fib_routes_not_installed();
+    }
     if let Some(snapshot) = kernel.snapshot {
         probe_snapshot(snapshot, needs.fib, &health);
     }
@@ -993,12 +1005,24 @@ impl RouteInstall {
 
 /// Starts kernel FIB tracking and opens the route writer, after removing the
 /// routes a previous run recorded as its own and left behind.
-async fn open_kernel_fib(
+///
+/// The two are independent: the table is tracked whether or not the writer
+/// opens, because the oracles answer from it either way, and over a table
+/// nobody reads they would call every next hop unresolvable (#313).
+///
+/// `open_writer` and `track` are `FibWriter::new` and `KernelFib::spawn`,
+/// which a test replaces to make either fail.
+pub(super) async fn open_kernel_fib<T>(
     tables: config::FibTables,
     fib_metric: u32,
     install: RouteInstall,
     need: Need,
-) -> KernelFibParts<ironbgp_sys::FibWriter> {
+    open_writer: impl FnOnce(u32, u32) -> std::io::Result<ironbgp_sys::FibWriter>,
+    track: impl FnOnce(ironbgp_sys::KernelFib) -> T,
+) -> KernelFibParts<ironbgp_sys::FibWriter>
+where
+    T: Future<Output = std::io::Result<()>> + Send + 'static,
+{
     // Spawn the kernel FIB tracker and install the FibManager.
     //
     // KernelFib dumps the initial routing table and then tracks RTM_NEWROUTE /
@@ -1048,7 +1072,7 @@ async fn open_kernel_fib(
             "kernel FIB integration is only available on Linux",
         ))
     } else {
-        ironbgp_sys::FibWriter::new(tables.install, fib_metric)
+        open_writer(tables.install, fib_metric)
     };
 
     // Gap 4: remove what a previous run left behind, before the event loop
@@ -1075,28 +1099,33 @@ async fn open_kernel_fib(
 
     let mut tracker = None;
     let mut snapshot: Option<Box<dyn Fn() -> SnapshotState + Send + Sync>> = None;
-    // The table is tracked wherever next hops are resolved, installing or not.
-    if writer.is_ok() || disabled {
+    // Elsewhere there is no table to track: `spawn` is a stub that returns at
+    // once, and no oracle was built.
+    if cfg!(target_os = "linux") {
         // The supervisor recovers from netlink loss on its own and reports
         // through the status channel; it returns only if no netlink socket
         // can be opened at all.
         tokio::spawn(crate_fib::log_fib_status(kernel_fib.status()));
-        // Elsewhere `spawn` is a stub that returns at once.
-        if cfg!(target_os = "linux") {
-            let status = kernel_fib.status();
-            snapshot = Some(Box::new(move || match status.borrow().health() {
-                SnapshotHealth::Ready { .. } => SnapshotState::Current,
-                SnapshotHealth::Degraded { cause, .. } => {
-                    SnapshotState::Stale(format!("resynchronizing: {cause}"))
-                }
-                _ => SnapshotState::Loading,
-            }));
-            tracker = Some(tokio::spawn(async move {
-                kernel_fib.spawn().await.map_err(|e| {
-                    format!("{e}; next-hop reachability will not reflect the kernel routing table")
-                })
-            }));
-        }
+        let status = kernel_fib.status();
+        snapshot = Some(Box::new(move || match status.borrow().health() {
+            SnapshotHealth::Ready { .. } => SnapshotState::Current,
+            SnapshotHealth::Degraded { cause, .. } => {
+                SnapshotState::Stale(format!("resynchronizing: {cause}"))
+            }
+            _ => SnapshotState::Loading,
+        }));
+        let tracking = track(kernel_fib);
+        tracker = Some(tokio::spawn(async move {
+            // The table was never read. RFC 4271 §9.1.2 keeps a route whose
+            // NEXT_HOP is not resolvable out of selection, and nothing here
+            // can say that one is.
+            tracking.await.map_err(|e| {
+                format!(
+                    "{e}; the kernel routing table was not read, so no next hop but an \
+                     IPv6 link-local one resolves, and other received routes are not selected"
+                )
+            })
+        }));
     }
 
     KernelFibParts {

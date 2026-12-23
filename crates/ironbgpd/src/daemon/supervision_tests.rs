@@ -440,12 +440,21 @@ struct Daemon {
 }
 
 fn start_with(cfg: config::Config, kernel: Kernel) -> Daemon {
+    let table = kernel.clone();
+    start_on(cfg, std::future::ready(kernel.parts()), table)
+}
+
+/// A daemon on the kernel `parts` describe. `kernel` is only what the test
+/// can control of it.
+fn start_on<W: FibWrite + Send + Sync + 'static>(
+    cfg: config::Config,
+    parts: impl Future<Output = KernelFibParts<W>> + Send + 'static,
+    kernel: Kernel,
+) -> Daemon {
     let (spawn, sessions, starts, told) = mock_sessions_recording();
     let health = Health::new();
     let stopped = StopRequests::none();
     let stop = stopped.sender();
-    let table = kernel.clone();
-    let kernel = std::future::ready(kernel.parts());
     let management =
         ManagementListener::load(&cfg.daemon.management, cfg.daemon.grpc_port, Path::new("."))
             .unwrap();
@@ -454,7 +463,7 @@ fn start_with(cfg: config::Config, kernel: Kernel) -> Daemon {
         management,
         spawn,
         health.clone(),
-        kernel,
+        parts,
         stopped,
     ));
     Daemon {
@@ -464,7 +473,7 @@ fn start_with(cfg: config::Config, kernel: Kernel) -> Daemon {
         starts,
         told,
         stop,
-        kernel: table,
+        kernel,
     }
 }
 
@@ -498,6 +507,15 @@ async fn start_free_after(
     extra: impl Fn(&Ports) -> String,
     kernel: Kernel,
 ) -> (Daemon, Ports) {
+    start_free_by(first, extra, |cfg| start_with(cfg, kernel.clone())).await
+}
+
+/// [`start_free_after`], with each daemon started by `start`.
+async fn start_free_by(
+    first: Vec<Ports>,
+    extra: impl Fn(&Ports) -> String,
+    start: impl Fn(config::Config) -> Daemon,
+) -> (Daemon, Ports) {
     let mut first = first.into_iter();
     let mut conflicts = Vec::new();
     for attempt in 1..=START_ATTEMPTS {
@@ -506,7 +524,7 @@ async fn start_free_after(
             !extra(&ports).contains("metrics_port"),
             "a metrics exporter installs the process's only recorder: see `in_fresh_process`"
         );
-        match start_once(ports, &extra, kernel.clone()).await {
+        match start_once(ports, &extra, &start).await {
             Ok(started) => return started,
             Err(conflict) => {
                 eprintln!("start {attempt}: {conflict}; trying other ports");
@@ -525,10 +543,10 @@ async fn start_free_after(
 async fn start_once(
     ports: Ports,
     extra: &impl Fn(&Ports) -> String,
-    kernel: Kernel,
+    start: &impl Fn(config::Config) -> Daemon,
 ) -> Result<(Daemon, Ports), String> {
     let lines = extra(&ports);
-    let daemon = start_with(config_with(&ports, &lines), kernel);
+    let daemon = start(config_with(&ports, &lines));
     let report = daemon.settled().await;
     match port_conflict(&report, lines.contains("metrics_port")) {
         None => Ok((daemon, ports)),
@@ -1264,7 +1282,7 @@ async fn start_with_metrics() -> Daemon {
         ports.grpc = taken;
     }
     let lines = |p: &Ports| format!("metrics_port = {}", p.metrics);
-    match start_once(ports, &lines, Kernel::healthy()).await {
+    match start_once(ports, &lines, &start).await {
         Ok((daemon, _)) => daemon,
         Err(conflict) => panic!("{PORT_CONFLICT}: {conflict}"),
     }
@@ -1478,6 +1496,329 @@ async fn failed_kernel_writes_are_reported_until_a_later_write_succeeds() {
             .wait_for("recovered", |r| r.status == Status::Ok)
             .await;
         assert!(!daemon.run.is_finished());
+    }
+}
+
+// ── No route writer (issue #313) ─────────────────────────────────────────
+//
+// The daemon runs on what `open_kernel_fib` itself hands it. Expected results
+// come from RFC 4271 §9.1.2, "If the NEXT_HOP attribute of a BGP route depicts
+// an address that is not resolvable [...] the BGP route MUST be excluded from
+// the Phase 2 decision function", and §9.1.2.1, resolvable "if the Routing
+// Table contains at least one resolvable route" that matches it. Neither asks
+// whether the speaker can write to that table.
+
+/// What the kernel integration hands the daemon when the route writer cannot
+/// be opened and the table is read by `track`.
+#[cfg(target_os = "linux")]
+async fn parts_without_writer<T>(
+    track: impl FnOnce(ironbgp_sys::KernelFib) -> T,
+) -> KernelFibParts<ironbgp_sys::FibWriter>
+where
+    T: Future<Output = io::Result<()>> + Send + 'static,
+{
+    super::bootstrap::open_kernel_fib(
+        config::FibTables {
+            install: 254,
+            next_hop: 254,
+        },
+        20,
+        // Not reached: the record is for a writer.
+        super::bootstrap::RouteInstall::Recorded(None),
+        crate::supervision::health::Need::Optional,
+        |_, _| Err(io::Error::other("injected: no route writer")),
+        track,
+    )
+    .await
+}
+
+/// A daemon on [`parts_without_writer`].
+#[cfg(target_os = "linux")]
+async fn daemon_without_writer<T>(track: fn(ironbgp_sys::KernelFib) -> T) -> (Daemon, IronbgpClient)
+where
+    T: Future<Output = io::Result<()>> + Send + 'static,
+{
+    let (daemon, ports) = start_free_by(
+        Vec::new(),
+        |_| String::new(),
+        |cfg| start_on(cfg, parts_without_writer(track), Kernel::without_writer()),
+    )
+    .await;
+    (daemon, client(&ports))
+}
+
+#[cfg(target_os = "linux")]
+fn detail<'a>(report: &'a Report, reason: &str) -> &'a str {
+    let found = report.degraded.iter().find(|r| r.reason == reason);
+    found.and_then(|r| r.detail.as_deref()).unwrap_or("")
+}
+
+/// The peer comes up with both families and announces each prefix with the
+/// next hop beside it.
+#[cfg(target_os = "linux")]
+async fn learn(daemon: &Daemon, routes: &[(&str, &str)]) {
+    use ironbgp_session::message::{MpReachNlri, Prefix};
+    use ironbgp_types::{AfiSafi, NextHop};
+
+    let SessionEvent::Established(mut info) = established() else {
+        unreachable!()
+    };
+    info.peer_capabilities.extend([
+        Capability::MultiProtocol(AfiSafi::IPV4_UNICAST),
+        Capability::MultiProtocol(AfiSafi::IPV6_UNICAST),
+    ]);
+    daemon.emit(SessionEvent::Established(info)).await;
+    for (prefix, next_hop) in routes {
+        let mut attributes = vec![
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath::from_sequence(vec![Asn::new(65002)])),
+        ];
+        let mut announced = vec![];
+        match next_hop.parse().unwrap() {
+            IpAddr::V4(next_hop) => {
+                attributes.push(PathAttribute::NextHop(next_hop));
+                announced.push(prefix.parse().unwrap());
+            }
+            IpAddr::V6(next_hop) => attributes.push(PathAttribute::MpReachNlri(MpReachNlri {
+                afi_safi: AfiSafi::IPV6_UNICAST,
+                next_hop: NextHop::V6(next_hop),
+                prefixes: vec![Prefix::V6(prefix.parse().unwrap())],
+            })),
+        }
+        daemon
+            .emit(SessionEvent::RouteUpdate(UpdateMessage {
+                withdrawn: vec![],
+                attributes,
+                announced,
+            }))
+            .await;
+    }
+}
+
+/// Waits until the daemon has a route for each of `prefixes` and has selected
+/// those for `selected` and no others.
+#[cfg(target_os = "linux")]
+async fn wait_for_selection(client: &mut IronbgpClient, prefixes: &[&str], selected: &[&str]) {
+    let mut seen = None;
+    let wait = async {
+        loop {
+            // Candidates first: a route is one from the same step that decides
+            // whether it is selected, so none is taken for unselected early.
+            let mut received = 0;
+            for prefix in prefixes {
+                let candidates = client.list_candidates(prefix).await;
+                received += usize::from(candidates.is_ok_and(|c| c.len() == 1));
+            }
+            let mut best = Vec::new();
+            for prefix in prefixes {
+                if let Ok(Some(_)) = client.get_best_route(prefix).await {
+                    best.push(*prefix);
+                }
+            }
+            if received == prefixes.len() && best == selected {
+                return;
+            }
+            seen = Some((received, best));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    if tokio::time::timeout(HANG_GUARD, wait).await.is_err() {
+        panic!("wanted {selected:?} of {prefixes:?}; last received and selected: {seen:?}");
+    }
+}
+
+/// A next hop on an attached subnet resolves and one no route covers does not,
+/// in both families, whether or not routes can be written.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn next_hops_resolve_in_the_kernel_table_without_a_route_writer() {
+    let (daemon, mut client) = daemon_without_writer(|table| async move {
+        table.load_attached(
+            &[("192.0.2.0".parse().unwrap(), 24)],
+            &[("2001:db8::".parse().unwrap(), 64)],
+        );
+        std::future::pending::<()>().await;
+        drop(table);
+        Ok(())
+    })
+    .await;
+    learn(
+        &daemon,
+        &[
+            ("203.0.113.0/24", "192.0.2.2"),
+            ("2001:db8:1::/48", "2001:db8::2"),
+            ("198.51.100.0/24", "10.31.4.2"),
+            ("2001:db8:2::/48", "2001:db8:0:4::2"),
+        ],
+    )
+    .await;
+    wait_for_selection(
+        &mut client,
+        &[
+            "203.0.113.0/24",
+            "2001:db8:1::/48",
+            "198.51.100.0/24",
+            "2001:db8:2::/48",
+        ],
+        &["203.0.113.0/24", "2001:db8:1::/48"],
+    )
+    .await;
+}
+
+/// The host's own table is read, over a real netlink socket: the daemon's
+/// tracker is `KernelFib::spawn`, and its first complete read of both families
+/// is signalled.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_kernel_table_is_read_without_a_route_writer() {
+    let mut parts = parts_without_writer(ironbgp_sys::KernelFib::spawn).await;
+    assert!(parts.writer.is_err());
+    let (v4, v6) = parts.oracles.expect("next hops are resolved on Linux");
+    tokio::time::timeout(HANG_GUARD, parts.changes.changed())
+        .await
+        .expect("the kernel table was never read")
+        .expect("nothing reads the kernel table");
+    for oracle in [v4, v6] {
+        assert!(oracle.0.generation() > 0, "over a table nobody reads");
+    }
+}
+
+/// The report says what is missing, the writer, and nothing else: the table is
+/// read, by a task that is watched.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_missing_route_writer_is_the_only_thing_reported() {
+    let (daemon, _) = daemon_without_writer(ironbgp_sys::KernelFib::spawn).await;
+    let report = daemon.ready().await;
+    assert!(
+        daemon.health.watched().contains(&Task::KernelFibTracking),
+        "{:?}",
+        daemon.health.watched()
+    );
+    let why = detail(&report, "kernel_fib_unavailable");
+    assert!(why.contains("injected: no route writer"), "{why}");
+    assert!(why.contains("advertised but not installed"), "{why}");
+    // Waited for: a link going down on this host has the table read again,
+    // which is reported for as long as it takes.
+    daemon
+        .wait_for("degraded by the writer alone", |r| {
+            r.degraded_codes() == ["kernel_fib_unavailable"]
+        })
+        .await;
+}
+
+/// The table cannot be read either, as where the process may not open a
+/// netlink socket. No next hop is known to resolve, so no route is selected,
+/// in either family, and the report says so beside the missing writer.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn without_a_route_writer_or_a_kernel_table_no_route_is_selected() {
+    const REASON: &str = "kernel_fib_tracking_unavailable";
+    let (daemon, mut client) = daemon_without_writer(|_| {
+        std::future::ready(Err(io::Error::other("injected: no netlink")))
+    })
+    .await;
+    let report = daemon.wait_for("reported", |r| degraded(r, REASON)).await;
+    assert!(report.ready, "the FIB is optional: {report:?}");
+    assert!(degraded(&report, "kernel_fib_unavailable"), "{report:?}");
+    let why = detail(&report, REASON);
+    assert!(why.contains("injected: no netlink"), "{why}");
+    assert!(
+        why.contains("other received routes are not selected"),
+        "{why}"
+    );
+
+    learn(
+        &daemon,
+        &[
+            ("203.0.113.0/24", "192.0.2.1"),
+            ("2001:db8:1::/48", "2001:db8::1"),
+        ],
+    )
+    .await;
+    wait_for_selection(&mut client, &["203.0.113.0/24", "2001:db8:1::/48"], &[]).await;
+}
+
+/// On a real table: a next hop on a link resolves and one no route covers does
+/// not, in both families, and the routes go when the link does.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "needs CAP_NET_ADMIN in a disposable network namespace; see fib::kernel_tests"]
+async fn next_hops_resolve_and_follow_the_kernel_without_a_route_writer() {
+    const LINK: &str = "ironbgptest313";
+    const ROUTES: [(&str, &str); 4] = [
+        ("203.0.113.0/24", "10.31.3.2"),
+        ("2001:db8:1::/48", "fd31:3::2"),
+        ("198.51.100.0/24", "10.31.4.2"),
+        ("2001:db8:2::/48", "fd31:4::2"),
+    ];
+    let ip = |args: &str| {
+        let out = std::process::Command::new("ip")
+            .args(args.split(' '))
+            .output()
+            .expect("run ip");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "ip {args}: {stderr}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for line in ip("-o link show up").lines() {
+        let name = line.split(": ").nth(1).unwrap_or_default();
+        assert!(
+            name == "lo" || name.starts_with("ironbgptest"),
+            "refusing to add a link: interface {name:?} is up; run in a disposable network \
+             namespace"
+        );
+    }
+    ip(&format!("link add {LINK} type dummy"));
+    ip(&format!("link set {LINK} up"));
+    ip(&format!("addr add 10.31.3.1/24 dev {LINK}"));
+    ip(&format!("-6 addr add fd31:3::1/64 dev {LINK} nodad"));
+
+    let (daemon, mut client) = daemon_without_writer(ironbgp_sys::KernelFib::spawn).await;
+    learn(&daemon, &ROUTES).await;
+    let prefixes = ROUTES.map(|(prefix, _)| prefix);
+    wait_for_selection(&mut client, &prefixes, &prefixes[..2]).await;
+    ip(&format!("link set {LINK} down"));
+    wait_for_selection(&mut client, &prefixes, &[]).await;
+    ip(&format!("link del {LINK}"));
+}
+
+/// The gauges of selected routes the kernel does not hold are the writer's
+/// counts. Without one there is no series, not a 0 that says every selected
+/// route is installed.
+#[test]
+fn routes_not_installed_are_not_counted_as_zero_without_a_writer() {
+    for writer in [true, false] {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // The daemon runs on this thread alone, so on this recorder.
+        metrics::with_local_recorder(&recorder, || {
+            runtime.block_on(async {
+                let kernel = if writer {
+                    Kernel::healthy()
+                } else {
+                    Kernel::without_writer()
+                };
+                let (daemon, _) = start_free_with(|_| String::new(), kernel).await;
+                daemon.ready().await;
+            });
+        });
+        let series = snapshotter.snapshot().into_vec();
+        for gauge in [
+            "ironbgpd_bgp_fib_routes_uninstalled",
+            "ironbgpd_bgp_fib_routes_blocked",
+        ] {
+            let count = series.iter().filter(|s| s.0.key().name() == gauge).count();
+            assert_eq!(
+                count,
+                if writer { 2 } else { 0 },
+                "{gauge}, writer={writer}"
+            );
+        }
     }
 }
 
