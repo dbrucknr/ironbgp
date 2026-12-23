@@ -1221,9 +1221,9 @@ fn routes_of_one_update_share_their_rare_attributes() {
     );
     let adj = &state.adj_ribs_in[&a];
     let rare = |r: RouteRef<'_, Ipv4Addr>| r.rare().cloned().expect("communities were carried");
-    let first = rare(adj.get(&nlri("203.0.113.0/24")).unwrap().view());
+    let first = rare(adj.get(&nlri("203.0.113.0/24")).unwrap());
     for prefix in ["203.0.113.0/24", "198.51.100.0/24"] {
-        let in_adj = rare(adj.get(&nlri(prefix)).unwrap().view());
+        let in_adj = rare(adj.get(&nlri(prefix)).unwrap());
         let in_loc = rare(state.rib.loc_rib.best(&nlri(prefix)).unwrap());
         assert!(Arc::ptr_eq(&first, &in_adj), "{prefix}: Adj-RIB-In shares");
         assert!(Arc::ptr_eq(&first, &in_loc), "{prefix}: Loc-RIB shares");

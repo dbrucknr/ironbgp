@@ -28,13 +28,12 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::Arc;
 
 use ironbgp_types::{AsPath, Asn, LocalPref, Med, NextHop, Nlri, Origin};
 
 use crate::{
-    LocRib, PeerId, Route, RouteBuilder, RouteRef, Staleness, best_path::select_best_among,
-    oracle::NextHopOracle,
+    LocRib, PeerId, Route, RouteBuilder, RouteRef, SharedRoute, Staleness,
+    best_path::select_best_among, oracle::NextHopOracle,
 };
 
 /// Peers by address. Indices are given in order of first insert, which the
@@ -146,7 +145,7 @@ fn decode(data: &[u8]) -> Vec<Op> {
 /// The structure before ADR-105: candidates keyed by peer address.
 #[derive(Default)]
 struct Model {
-    prefixes: BTreeMap<Nlri<Ipv4Addr>, BTreeMap<PeerId, Arc<Route<Ipv4Addr>>>>,
+    prefixes: BTreeMap<Nlri<Ipv4Addr>, BTreeMap<PeerId, SharedRoute<Ipv4Addr>>>,
 }
 
 impl Model {
@@ -185,8 +184,8 @@ pub fn run(data: &[u8]) {
                 prefix: n,
                 variant,
             } => {
-                let r = Arc::new(route(n, variant));
-                rib.insert(peer(p), Arc::clone(&r), &oracle);
+                let r = SharedRoute::from(route(n, variant));
+                rib.insert(peer(p), r.clone(), &oracle);
                 model
                     .prefixes
                     .entry(prefix(n))
@@ -207,16 +206,16 @@ pub fn run(data: &[u8]) {
             Op::MarkStale { peer: p } => {
                 for n in model.of(peer(p)) {
                     let c = model.prefixes.get_mut(&n).expect("held");
-                    let mut r = Route::clone(&c[&peer(p)]);
+                    let mut r = c[&peer(p)].view().to_route();
                     r.staleness = Staleness::GrStale;
-                    let r = Arc::new(r);
-                    c.insert(peer(p), Arc::clone(&r));
+                    let r = SharedRoute::from(r);
+                    c.insert(peer(p), r.clone());
                     rib.insert(peer(p), r, &oracle);
                 }
             }
             Op::SweepStale { peer: p } => {
                 for n in model.of(peer(p)) {
-                    if model.prefixes[&n][&peer(p)].staleness == Staleness::GrStale {
+                    if model.prefixes[&n][&peer(p)].view().staleness() == Staleness::GrStale {
                         rib.withdraw(&peer(p), &n, &oracle);
                         withdraw(&mut model, peer(p), n);
                     }

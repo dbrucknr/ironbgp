@@ -805,7 +805,7 @@ impl DaemonState {
                 policy,
                 blackhole: &blackhole.v4,
             };
-            let mut decision = pipeline.classify_gated(&gate, raw);
+            let mut decision = pipeline.classify_gated(&gate, raw.view());
             decision.share_if_unchanged(raw);
             let _ = decision.apply(
                 PeerId::from(peer_ip),
@@ -855,7 +855,7 @@ impl DaemonState {
                 policy,
                 blackhole: &blackhole.v6,
             };
-            let mut decision = pipeline.classify_gated(&gate, raw);
+            let mut decision = pipeline.classify_gated(&gate, raw.view());
             decision.share_if_unchanged(raw);
             let _ = decision.apply(
                 PeerId::from(peer_ip),

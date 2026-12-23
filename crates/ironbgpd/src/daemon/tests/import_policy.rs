@@ -211,7 +211,7 @@ fn test_adj_rib_in_stores_raw_attributes_before_policy_modification() {
         rib.best(&nlri("10.0.0.0/8")).unwrap().local_pref(),
         Some(LP::new(200))
     );
-    assert_eq!(ari.get(&nlri("10.0.0.0/8")).unwrap().local_pref, None);
+    assert_eq!(ari.get(&nlri("10.0.0.0/8")).unwrap().local_pref(), None);
 }
 
 #[test]
@@ -359,7 +359,7 @@ fn test_reapply_applies_new_policy_modifications() {
         rib.best(&nlri("10.0.0.0/8")).unwrap().local_pref(),
         Some(LP::new(300))
     );
-    assert_eq!(ari.get(&nlri("10.0.0.0/8")).unwrap().local_pref, None);
+    assert_eq!(ari.get(&nlri("10.0.0.0/8")).unwrap().local_pref(), None);
 }
 
 #[test]
@@ -559,10 +559,7 @@ fn unchanged_route_is_stored_once_for_both_tables() {
     let n = nlri("10.0.0.0/8");
     let in_adj = ari.get(&n).unwrap();
     let in_loc = rib.best(&n).unwrap();
-    assert!(
-        in_adj.view().ptr_eq(in_loc),
-        "one allocation for both tables"
-    );
+    assert!(in_adj.ptr_eq(in_loc), "one allocation for both tables");
     assert_eq!(
         in_loc.rare_or_default().communities,
         vec![Community::new(0xFDE9_0001)]
@@ -596,13 +593,13 @@ fn policy_change_is_not_shared_with_the_adj_rib_in() {
     let n = nlri("10.0.0.0/8");
     let in_adj = ari.get(&n).unwrap();
     let in_loc = rib.best(&n).unwrap();
-    assert!(!in_adj.view().ptr_eq(in_loc));
+    assert!(!in_adj.ptr_eq(in_loc));
     assert_eq!(
         in_loc.local_pref(),
         Some(LP::new(200)),
         "post-policy in the Loc-RIB"
     );
-    assert_eq!(in_adj.local_pref, None, "pre-policy in the Adj-RIB-In");
+    assert_eq!(in_adj.local_pref(), None, "pre-policy in the Adj-RIB-In");
 }
 
 /// Soft reconfiguration shares too: a route accepted unchanged on
@@ -631,5 +628,5 @@ fn reapplied_unchanged_route_is_stored_once() {
         &AlwaysReachable,
     );
     let n = nlri("10.0.0.0/8");
-    assert!(ari.get(&n).unwrap().view().ptr_eq(rib.best(&n).unwrap()));
+    assert!(ari.get(&n).unwrap().ptr_eq(rib.best(&n).unwrap()));
 }

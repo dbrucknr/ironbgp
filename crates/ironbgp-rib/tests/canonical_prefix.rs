@@ -322,26 +322,32 @@ fn adj_rib_in_treats_variants_as_one_destination<A: IpAddress>(
     assert_eq!(table.insert(route(variant_a, 100)), None);
     // RFC 4271 §9: replaces, and hands back what it replaced.
     assert_eq!(
-        table.insert(route(variant_b, 200)).as_deref().cloned(),
+        table
+            .insert(route(variant_b, 200))
+            .map(|r| r.view().to_route()),
         Some(route(canonical, 100))
     );
     assert_eq!(table.len(), 1);
 
     for form in [canonical, variant_a, variant_b] {
-        assert_eq!(table.get(&form), Some(&route(canonical, 200)), "{form}");
+        assert_eq!(
+            table.get(&form),
+            Some(route(canonical, 200).view()),
+            "{form}"
+        );
     }
-    let stored: Vec<_> = table.routes().map(|(n, r)| (*n, r.nlri)).collect();
+    let stored: Vec<_> = table.routes().map(|(n, r)| (*n, r.nlri())).collect();
     assert_eq!(stored, vec![(canonical, canonical)]);
 
     assert_eq!(
-        table.withdraw(&variant_a).as_deref().cloned(),
+        table.withdraw(&variant_a).map(|r| r.view().to_route()),
         Some(route(canonical, 200))
     );
     assert!(table.is_empty());
 
     table.insert(route(variant_a, 100));
     assert_eq!(
-        table.withdraw(&canonical).as_deref().cloned(),
+        table.withdraw(&canonical).map(|r| r.view().to_route()),
         Some(route(canonical, 100))
     );
     assert!(table.is_empty());
@@ -708,7 +714,7 @@ fn run_adj_ribs<A: IpAddress>(universe: Universe, ops: &[AdjOp]) -> Result<(), T
     let mut inbound: AdjRibIn<A> = AdjRibIn::new(peer(1));
     let mut outbound: AdjRibOut<A> = AdjRibOut::new(peer(1), PeerType::External);
     let mut model: BTreeMap<Dest, u32> = BTreeMap::new();
-    let lp_of = |r: &Route<A>| r.local_pref.expect("set").as_u32();
+    let lp_of = |r: RouteRef<'_, A>| r.local_pref().expect("set").as_u32();
 
     for op in ops {
         match *op {
@@ -716,10 +722,10 @@ fn run_adj_ribs<A: IpAddress>(universe: Universe, ops: &[AdjOp]) -> Result<(), T
                 let nlri: Nlri<A> = spelling.nlri(universe);
                 let previous = model.insert(dest(nlri), lp);
                 let replaced_in = inbound.insert(route(nlri, lp));
-                prop_assert_eq!(replaced_in.as_deref().map(lp_of), previous);
+                prop_assert_eq!(replaced_in.as_ref().map(|r| lp_of(r.view())), previous);
                 match outbound.insert(route(nlri, lp)) {
                     InsertOutcome::Accepted(old) => {
-                        prop_assert_eq!(old.as_ref().map(lp_of), previous);
+                        prop_assert_eq!(old.as_ref().map(|r| lp_of(r.view())), previous);
                     }
                     InsertOutcome::Filtered(_) => prop_assert!(false, "eBGP is never filtered"),
                     // Only after `sent`, which this test never calls.
@@ -729,8 +735,8 @@ fn run_adj_ribs<A: IpAddress>(universe: Universe, ops: &[AdjOp]) -> Result<(), T
             AdjOp::Withdraw(spelling) => {
                 let nlri: Nlri<A> = spelling.nlri(universe);
                 let previous = model.remove(&dest(nlri));
-                prop_assert_eq!(inbound.withdraw(&nlri).as_deref().map(lp_of), previous);
-                prop_assert_eq!(outbound.withdraw(&nlri).as_ref().map(lp_of), previous);
+                prop_assert_eq!(inbound.withdraw(&nlri).map(|r| lp_of(r.view())), previous);
+                prop_assert_eq!(outbound.withdraw(&nlri).map(|r| lp_of(r.view())), previous);
             }
         }
 
@@ -739,7 +745,7 @@ fn run_adj_ribs<A: IpAddress>(universe: Universe, ops: &[AdjOp]) -> Result<(), T
         for routes in [
             inbound
                 .routes()
-                .map(|(n, r)| (n, r.clone()))
+                .map(|(n, r)| (n, r.to_route()))
                 .collect::<Vec<_>>(),
             outbound.routes().collect::<Vec<_>>(),
         ] {
@@ -747,7 +753,7 @@ fn run_adj_ribs<A: IpAddress>(universe: Universe, ops: &[AdjOp]) -> Result<(), T
             for (nlri, r) in routes {
                 assert_canonical(*nlri);
                 prop_assert_eq!(*nlri, r.nlri);
-                seen.insert(dest(*nlri), lp_of(&r));
+                seen.insert(dest(*nlri), lp_of(r.view()));
             }
             prop_assert_eq!(&seen, &model);
         }

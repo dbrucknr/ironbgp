@@ -195,7 +195,7 @@ fn assert_kept_v4(state: &DaemonState, fib: &RecordingFib, to_b: &[UpdateMessage
         assert_eq!(
             state.adj_ribs_in[&a()]
                 .get(&p4(prefix))
-                .map(|r| r.staleness),
+                .map(ironbgp_rib::RouteRef::staleness),
             Some(Staleness::GrStale),
             "{ctx}: v4 Adj-RIB-In {prefix}"
         );
@@ -218,7 +218,7 @@ fn assert_kept_v6(state: &DaemonState, fib: &RecordingFib, to_b: &[UpdateMessage
         assert_eq!(
             state.adj_ribs_in_v6[&a()]
                 .get(&p6(prefix))
-                .map(|r| r.staleness),
+                .map(ironbgp_rib::RouteRef::staleness),
             Some(Staleness::GrStale),
             "{ctx}: v6 Adj-RIB-In {prefix}"
         );
@@ -396,7 +396,7 @@ fn a_family_negotiated_again_later_is_learned_afresh() {
     sent_to(&mut state, &mut receivers, PEER_B);
     state.on_route_update(a(), v6_update(ROUTE_V6, &[]));
     let route = state.adj_ribs_in_v6[&a()].get(&p6(ROUTE_V6)).unwrap();
-    assert_eq!(route.staleness, Staleness::Fresh);
+    assert_eq!(route.staleness(), Staleness::Fresh);
     assert!(state.rib.loc_rib_v6.best(&p6(ROUTE_V6)).is_some());
 }
 
@@ -429,7 +429,7 @@ fn a_family_not_negotiated_is_removed_with_the_timer_disabled_and_the_n_bit() {
     sent_to(&mut state, &mut receivers, PEER_B);
     for prefix in [ROUTE_V6, HOLE_V6] {
         let route = state.adj_ribs_in_v6[&a()].get(&p6(prefix));
-        let staleness = route.map(|r| r.staleness);
+        let staleness = route.map(ironbgp_rib::RouteRef::staleness);
         assert_eq!(
             staleness,
             Some(Staleness::GrStale),

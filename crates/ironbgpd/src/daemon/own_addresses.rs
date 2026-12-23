@@ -157,7 +157,7 @@ fn read_part<A: ironbgp_types::IpAddress>(
     }
     found.extend(
         routes
-            .filter(|(_, r)| judged_by(r.next_hop.as_ref()).is_some_and(|a| changed.contains(a)))
+            .filter(|(_, r)| judged_by(r.next_hop().as_ref()).is_some_and(|a| changed.contains(a)))
             .map(|(nlri, _)| *nlri),
     );
     Some(true)
@@ -311,7 +311,7 @@ impl DaemonState {
             policy: self.import_policies.get(&peer)?,
             blackhole: &blackhole.v4,
         };
-        let mut decision = pipeline.classify_gated(&self.ingress_gate(peer), raw);
+        let mut decision = pipeline.classify_gated(&self.ingress_gate(peer), raw.view());
         decision.share_if_unchanged(raw);
         count(peer, &decision);
         let oracle = Arc::clone(&self.oracle_v4);
@@ -341,7 +341,7 @@ impl DaemonState {
             policy: self.import_policies_v6.get(&peer)?,
             blackhole: &blackhole.v6,
         };
-        let mut decision = pipeline.classify_gated(&self.ingress_gate(peer), raw);
+        let mut decision = pipeline.classify_gated(&self.ingress_gate(peer), raw.view());
         decision.share_if_unchanged(raw);
         count(peer, &decision);
         let oracle = Arc::clone(&self.oracle_v6);

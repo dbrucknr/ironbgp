@@ -786,7 +786,7 @@ proptest! {
         let mut rib: AdjRibIn<Ipv4Addr> = AdjRibIn::new(peer);
         let nlri = route.nlri;
         rib.insert(route.clone());
-        prop_assert_eq!(rib.get(&nlri), Some(&route));
+        prop_assert_eq!(rib.get(&nlri), Some(route.view()));
     }
 
     /// A second insert for the same NLRI returns the displaced route and
@@ -806,8 +806,8 @@ proptest! {
         let nlri = route1.nlri;
         rib.insert(route1.clone());
         let old = rib.insert(route2.clone());
-        prop_assert_eq!(old.as_deref().cloned(), Some(route1));
-        prop_assert_eq!(rib.get(&nlri), Some(&route2));
+        prop_assert_eq!(old.map(|r| r.view().to_route()), Some(route1));
+        prop_assert_eq!(rib.get(&nlri), Some(route2.view()));
     }
 
     /// After `withdraw`, `get()` returns None for that prefix.

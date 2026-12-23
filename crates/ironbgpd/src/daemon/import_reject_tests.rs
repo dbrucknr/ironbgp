@@ -762,7 +762,7 @@ fn check_prefix<A: ironbgp_types::IpAddress>(
     for (i, adj_rib_in) in adj.iter().enumerate() {
         let want_raw = latest.get(&key).and_then(|m| m.get(&i)).copied();
         prop_assert_eq!(
-            adj_rib_in.get(nlri).map(|r| med_of(r.view())),
+            adj_rib_in.get(nlri).map(med_of),
             want_raw,
             "Adj-RIB-In of peer {} for {} must hold its latest advertisement, accepted or not",
             i,

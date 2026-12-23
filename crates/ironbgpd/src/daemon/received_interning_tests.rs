@@ -522,12 +522,12 @@ fn assert_shared(world: &World) {
         .state
         .adj_ribs_in
         .values()
-        .flat_map(|r| r.routes().map(|(_, r)| r.rare.clone()));
+        .flat_map(|r| r.routes().map(|(_, r)| r.rare().cloned()));
     let routes_v6 = world
         .state
         .adj_ribs_in_v6
         .values()
-        .flat_map(|r| r.routes().map(|(_, r)| r.rare.clone()));
+        .flat_map(|r| r.routes().map(|(_, r)| r.rare().cloned()));
     for rare in routes_v4.chain(routes_v6).flatten() {
         if let Some(other) = seen.iter().find(|s| ***s == *rare) {
             assert!(
@@ -633,17 +633,15 @@ fn equal_sets_from_two_peers_share_one_allocation() {
         let a = world.state.adj_ribs_in[&ip(0)]
             .get(&v4_prefix(0))
             .unwrap()
-            .rare
-            .clone()
+            .rare()
             .unwrap();
         let b = world.state.adj_ribs_in_v6[&ip(1)]
             .get(&v6_prefix(0))
             .unwrap()
-            .rare
-            .clone()
+            .rare()
             .unwrap();
         assert_eq!(*a, *b);
-        assert_eq!(Arc::ptr_eq(&a, &b), interned, "interned: {interned}");
+        assert_eq!(Arc::ptr_eq(a, b), interned, "interned: {interned}");
     }
 }
 
@@ -686,11 +684,11 @@ fn a_policy_rewrite_of_one_route_never_changes_another_sharing_its_set() {
         rare: SHARED,
     });
     let later = world.state.adj_ribs_in[&ip(0)].get(&v4_prefix(2)).unwrap();
-    assert_eq!(communities(later.view()), sent);
+    assert_eq!(communities(later), sent);
     let first = world.state.adj_ribs_in[&ip(0)].get(&v4_prefix(0)).unwrap();
     assert!(Arc::ptr_eq(
-        later.rare.as_ref().unwrap(),
-        first.rare.as_ref().unwrap()
+        later.rare().as_ref().unwrap(),
+        first.rare().as_ref().unwrap()
     ));
     assert_eq!(
         communities(world.state.rib.loc_rib.best(&v4_prefix(0)).unwrap()),

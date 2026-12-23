@@ -254,6 +254,22 @@ impl<A: IpAddress> SharedRoute<A> {
     pub fn view(&self) -> RouteRef<'_, A> {
         RouteRef(&self.0)
     }
+
+    /// The same route under `nlri`, another spelling of its prefix: how a
+    /// table makes a route it is given canonical. Copies the route first if it
+    /// is shared, and does nothing if it has that spelling already.
+    pub(crate) fn respelled(mut self, nlri: Nlri<A>) -> Self {
+        if self.0.nlri != nlri {
+            Arc::make_mut(&mut self.0).nlri = nlri;
+        }
+        self
+    }
+
+    /// Marks this holder's route stale (RFC 4724 §4.2). Copies the route first
+    /// if it is shared, so no other holder's is marked.
+    pub(crate) fn mark_stale(&mut self) {
+        Arc::make_mut(&mut self.0).staleness = Staleness::GrStale;
+    }
 }
 
 #[cfg(test)]
@@ -344,5 +360,26 @@ mod tests {
         assert_eq!(counts(), before);
         assert!(!path.is_empty() && rare.is_some());
         assert!(std::mem::size_of::<RouteRef<'_, Ipv4Addr>>() <= 16);
+    }
+
+    /// Marking or respelling one holder's route leaves the others' as it was.
+    #[test]
+    fn a_change_to_one_holder_does_not_reach_another() {
+        let mut fresh = route();
+        fresh.staleness = Staleness::Fresh;
+        let kept = SharedRoute::from(fresh);
+        let mut marked = kept.clone();
+        assert!(marked.view().ptr_eq(kept.view()));
+        marked.mark_stale();
+        assert_eq!(marked.view().staleness(), Staleness::GrStale);
+        assert_eq!(kept.view().staleness(), Staleness::Fresh);
+
+        let nlri = "198.51.100.0/24".parse().unwrap();
+        let respelled = kept.clone().respelled(nlri);
+        assert_eq!(respelled.view().nlri(), nlri);
+        assert_ne!(kept.view().nlri(), nlri);
+        // The spelling it has: nothing to copy.
+        let same = kept.clone().respelled(kept.view().nlri());
+        assert!(same.view().ptr_eq(kept.view()));
     }
 }

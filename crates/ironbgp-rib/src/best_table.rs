@@ -32,7 +32,6 @@
 
 use std::collections::BTreeSet;
 use std::ops::Bound;
-use std::sync::Arc;
 
 use ahash::AHashMap;
 use ipnetx::interfaces::IpAddress;
@@ -40,7 +39,11 @@ use ironbgp_types::NextHop;
 
 use smallvec::SmallVec;
 
-use crate::{canonical::CanonicalNlri, peer_slots::PeerIdx, route::Route, route_ref::RouteRef};
+use crate::{
+    canonical::CanonicalNlri,
+    peer_slots::PeerIdx,
+    route_ref::{RouteRef, SharedRoute},
+};
 
 /// One prefix's candidate routes, one per peer, and which of them is
 /// selected.
@@ -57,7 +60,7 @@ use crate::{canonical::CanonicalNlri, peer_slots::PeerIdx, route::Route, route_r
 /// moves the index with it.
 #[derive(Clone)]
 pub(crate) struct Candidates<A: IpAddress> {
-    routes: SmallVec<[(PeerIdx, Arc<Route<A>>); 1]>,
+    routes: SmallVec<[(PeerIdx, SharedRoute<A>); 1]>,
     /// Index into `routes` of the selected candidate, or [`NO_WINNER`].
     /// Written only by [`BestTable::set`] and kept pointing at the same
     /// route by [`remove`](Self::remove).
@@ -116,7 +119,11 @@ impl<A: IpAddress> Candidates<A> {
 
     /// Stores `route` as `peer`'s candidate and returns the one it replaces.
     /// Leaves the winner's index on the same peer.
-    pub(crate) fn upsert(&mut self, peer: PeerIdx, route: Arc<Route<A>>) -> Option<Arc<Route<A>>> {
+    pub(crate) fn upsert(
+        &mut self,
+        peer: PeerIdx,
+        route: SharedRoute<A>,
+    ) -> Option<SharedRoute<A>> {
         if let Some(slot) = self.routes.iter_mut().find(|(p, _)| *p == peer) {
             Some(std::mem::replace(&mut slot.1, route))
         } else {
@@ -131,7 +138,7 @@ impl<A: IpAddress> Candidates<A> {
     /// Removes `peer`'s candidate, if it has one. If it was the winner, the
     /// prefix is left with none until the caller re-runs selection and
     /// calls [`BestTable::set`] with the winner it read before.
-    pub(crate) fn remove(&mut self, peer: PeerIdx) -> Option<Arc<Route<A>>> {
+    pub(crate) fn remove(&mut self, peer: PeerIdx) -> Option<SharedRoute<A>> {
         let i = self.routes.iter().position(|(p, _)| *p == peer)?;
         let (_, route) = self.routes.swap_remove(i);
         let last = self.routes.len();
@@ -293,7 +300,7 @@ impl<A: IpAddress> BestTable<A> {
 #[cfg(target_pointer_width = "64")]
 const _: () = {
     assert!(std::mem::size_of::<Candidates<std::net::Ipv4Addr>>() == 32);
-    assert!(std::mem::size_of::<(PeerIdx, Arc<Route<std::net::Ipv4Addr>>)>() == 16);
+    assert!(std::mem::size_of::<(PeerIdx, SharedRoute<std::net::Ipv4Addr>)>() == 16);
 };
 
 #[cfg(test)]
@@ -309,9 +316,9 @@ mod tests {
         PeerIdx::from_raw(u32::from(n))
     }
 
-    fn route() -> Arc<Route<Ipv4Addr>> {
+    fn route() -> SharedRoute<Ipv4Addr> {
         let nlri: Nlri<Ipv4Addr> = "192.0.2.0/24".parse().unwrap();
-        Arc::new(RouteBuilder::new(nlri, Origin::Igp, AsPath::new()).build())
+        SharedRoute::from(RouteBuilder::new(nlri, Origin::Igp, AsPath::new()).build())
     }
 
     fn key() -> CanonicalNlri<Ipv4Addr> {

@@ -972,7 +972,7 @@ mod model {
         for n in universe {
             if let Some(c) = loc_rib.candidates(n) {
                 for (p, r) in c {
-                    candidates.insert((*n, p, carries_blackhole_community(&r.to_route())));
+                    candidates.insert((*n, p, carries_blackhole_community(r)));
                 }
             }
             for i in 0..PEERS {

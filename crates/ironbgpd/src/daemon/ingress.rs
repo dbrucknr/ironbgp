@@ -21,7 +21,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::Instant;
 
-use ironbgp_rib::Route;
+use ironbgp_rib::RouteRef;
 use ironbgp_session::message::{MpReachNlri, MpUnreachNlri, PathAttribute, UpdateMessage};
 use ironbgp_sys::fib::OwnAddresses;
 use ironbgp_types::{AfiSafi, AsPath, Asn, IpAddress, NextHop, Nlri};
@@ -236,19 +236,16 @@ impl IngressGate {
     /// Checks a stored route: its prefix, AS_PATH and next hop. Used when a
     /// route comes from the Adj-RIB-In (re-evaluation) rather than from a
     /// fresh UPDATE.
-    pub(crate) fn check_route<A: IpAddress>(&self, route: &Route<A>) -> Option<IngressDrop> {
+    pub(crate) fn check_route<A: IpAddress>(&self, route: RouteRef<'_, A>) -> Option<IngressDrop> {
         let nlri = if mutant(Mutant::IgnoredNlriNotRechecked) {
             None
         } else {
-            Self::check_nlri(&route.nlri)
+            Self::check_nlri(&route.nlri())
         };
         IngressDrop::most_severe(
-            self.check_as_path(&route.as_path),
+            self.check_as_path(route.as_path()),
             IngressDrop::most_severe(
-                route
-                    .next_hop
-                    .as_ref()
-                    .and_then(|nh| self.check_next_hop(nh)),
+                route.next_hop().and_then(|nh| self.check_next_hop(&nh)),
                 nlri,
             ),
         )

@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use ahash::AHashMap;
 use ipnetx::interfaces::IpAddress;
 use ironbgp_types::Nlri;
@@ -14,7 +12,7 @@ use crate::{
     peer_slots::{PeerIdx, PeerSlots},
     resolution_watch::ResolutionWatch,
     route::Route,
-    route_ref::RouteRef,
+    route_ref::{RouteRef, SharedRoute},
 };
 
 /// Describes how the best path for a prefix changed after a `LocRib` mutation.
@@ -163,8 +161,8 @@ impl<A: IpAddress> RibView<A> for LocRib<A> {
 /// than std's `SipHash` for internal keys that are not attacker-controlled),
 /// so that no insert moves the whole table when it grows (ADR-071).
 ///
-/// Each route is an `Arc`, shared with the peer's Adj-RIB-In when import
-/// policy left it unchanged (see [`LocRib::insert`]).
+/// Each route is a [`SharedRoute`], shared with the peer's Adj-RIB-In when
+/// import policy left it unchanged (see [`LocRib::insert`]).
 type CandidateMap<A> = GrowingMap<CanonicalNlri<A>, Candidates<A>>;
 
 /// The local routing table — best-path selected, post-import-policy.
@@ -258,11 +256,10 @@ impl<A: IpAddress> LocRib<A> {
     /// The route is stored with its NLRI in canonical form (see [prefix
     /// identity](LocRib#prefix-identity)).
     ///
-    /// Takes a [`Route`] or an `Arc<Route>`. Passing the `Arc` the peer's
-    /// [`AdjRibIn`](crate::AdjRibIn) holds, when import policy changed
-    /// nothing, stores the route once for both tables. Stored routes are
-    /// never mutated in place, so sharing cannot leak a change from one table
-    /// into the other.
+    /// Takes a [`Route`] or a [`SharedRoute`]. Passing a clone of the one the
+    /// peer's [`AdjRibIn`](crate::AdjRibIn) holds, when import policy changed
+    /// nothing, stores the route once for both tables. A change to one
+    /// table's route never reaches the other's.
     ///
     /// If this peer previously had a route for this prefix, it is replaced —
     /// RFC 4271 §9: the new route "SHALL replace the older route [...] thus
@@ -288,21 +285,19 @@ impl<A: IpAddress> LocRib<A> {
     pub fn insert(
         &mut self,
         peer: PeerId,
-        route: impl Into<Arc<Route<A>>>,
+        route: impl Into<SharedRoute<A>>,
         oracle: &dyn NextHopOracle,
     ) -> BestPathChange<A> {
-        let mut route = route.into();
-        let key = CanonicalNlri::new(route.nlri);
-        if route.nlri != key.nlri() {
-            Arc::make_mut(&mut route).nlri = key.nlri();
-        }
-        let next_hop = route.next_hop;
+        let route = route.into();
+        let key = CanonicalNlri::new(route.view().nlri());
+        let route = route.respelled(key.nlri());
+        let next_hop = route.view().next_hop();
         // The skip the memory study proposed for originated routes, kept as
         // a mutant to show it is not safe: their next hops are the caller's
         // and resolve through the kernel like any other (ADR-106).
         #[cfg(test)]
         let next_hop = if crate::mutants::active(crate::mutants::Mutant::LocalRoutesNotWatched)
-            && route.peer_type == ironbgp_types::PeerType::Local
+            && route.view().peer_type() == ironbgp_types::PeerType::Local
         {
             None
         } else {
@@ -317,7 +312,7 @@ impl<A: IpAddress> LocRib<A> {
         // already has, and the link they skip is an insert into a set as
         // large as the table (#522).
         let linked = next_hop.is_some_and(|nh| entry.uses(nh));
-        let replaced = entry.upsert(idx, route).map(|old| old.next_hop);
+        let replaced = entry.upsert(idx, route).map(|old| old.view().next_hop());
         #[cfg(test)]
         let linked = if crate::mutants::active(crate::mutants::Mutant::LinkCheckSeesNewCandidate) {
             next_hop.is_some_and(|nh| entry.uses(nh))
@@ -412,7 +407,7 @@ impl<A: IpAddress> LocRib<A> {
         // names it any more: `previous`, if it is `idx`, is only compared and
         // its win count taken back below, before any slot is assigned again.
         self.peers.remove(idx);
-        if let Some(old) = removed.next_hop
+        if let Some(old) = removed.view().next_hop()
             && !entry.uses(old)
         {
             self.watch.unlink(key, old);
@@ -2115,22 +2110,21 @@ mod probe_tests;
 mod consistency_checks {
     use std::{
         net::{IpAddr, Ipv4Addr},
-        sync::Arc,
         time::Instant,
     };
 
     use ironbgp_types::{AsPath, Nlri, Origin};
 
     use crate::{
-        LocRib, PeerId, RouteBuilder,
+        LocRib, PeerId, RouteBuilder, SharedRoute,
         invariants::SLICE,
         mutants::{Mutant, activate},
         oracle::AlwaysReachable,
     };
 
-    fn route(i: u32) -> Arc<crate::Route<Ipv4Addr>> {
+    fn route(i: u32) -> SharedRoute<Ipv4Addr> {
         let nlri = Nlri::new(Ipv4Addr::from(0x0a00_0000 + (i << 8)), 24).unwrap();
-        Arc::new(RouteBuilder::new(nlri, Origin::Igp, AsPath::new()).build())
+        SharedRoute::from(RouteBuilder::new(nlri, Origin::Igp, AsPath::new()).build())
     }
 
     /// A slot freed while candidates still name it (the mutant): every
@@ -2144,7 +2138,7 @@ mod consistency_checks {
             for i in 0..n {
                 rib.insert(a, route(i), &AlwaysReachable);
             }
-            rib.withdraw(&a, &route(0).nlri, &AlwaysReachable);
+            rib.withdraw(&a, &route(0).view().nlri(), &AlwaysReachable);
         };
         let mut rib = LocRib::new();
         build(&mut rib);
@@ -2164,10 +2158,11 @@ mod consistency_checks {
         let mut rib = LocRib::new();
         for i in 0..1_000_000u32 {
             let nlri = Nlri::new(Ipv4Addr::from(0x0a00_0000 + (i << 8)), 24).unwrap();
-            let route = Arc::new(RouteBuilder::new(nlri, Origin::Igp, AsPath::new()).build());
+            let route =
+                SharedRoute::from(RouteBuilder::new(nlri, Origin::Igp, AsPath::new()).build());
             for p in 0..4u8 {
                 let peer = PeerId::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, p + 1)));
-                rib.insert(peer, Arc::clone(&route), &AlwaysReachable);
+                rib.insert(peer, route.clone(), &AlwaysReachable);
             }
         }
         let t = Instant::now();

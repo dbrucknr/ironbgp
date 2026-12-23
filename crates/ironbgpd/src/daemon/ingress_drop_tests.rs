@@ -226,7 +226,7 @@ fn assert_adj_rib_in_v4(state: &DaemonState, fault: Fault) {
             panic!("{fault:?}: RFC 4271 §9: the ineligible replacement supersedes the old route")
         });
         assert_eq!(
-            route.as_path.to_string(),
+            route.as_path().to_string(),
             AsPath::from_sequence(fault.asns().into_iter().map(Asn::new).collect()).to_string(),
             "{fault:?}: Adj-RIB-In must hold the replacement, not the superseded route"
         );
@@ -245,7 +245,7 @@ fn assert_adj_rib_in_v6(state: &DaemonState, fault: Fault) {
             panic!("{fault:?}: RFC 4271 §9: the ineligible replacement supersedes the old route")
         });
         assert_eq!(
-            route.as_path.to_string(),
+            route.as_path().to_string(),
             AsPath::from_sequence(fault.asns().into_iter().map(Asn::new).collect()).to_string(),
             "{fault:?}: Adj-RIB-In must hold the replacement, not the superseded route"
         );
@@ -1138,9 +1138,10 @@ fn dropped_blackhole_announcement_owns_no_null_route_and_its_withdrawal_removes_
         let scope = crate::blackhole::BlackholeScope::new(["10.0.0.0/8"]).unwrap();
         let c_claim = super::blackhole::BlackholeAgreement::<Ipv4Addr>::agreed(scope)
             .authorize(
-                &ironbgp_rib::RouteBuilder::new(n4(), Origin::Igp, AsPath::new())
+                ironbgp_rib::RouteBuilder::new(n4(), Origin::Igp, AsPath::new())
                     .community(Community::BLACKHOLE)
-                    .build(),
+                    .build()
+                    .view(),
             )
             .unwrap();
         assert!(books.v4.claim(pid(PEER_C), c_claim).is_some());
@@ -1354,7 +1355,7 @@ fn check_prefix<A: ironbgp_types::IpAddress>(
     for (i, adj_rib_in) in adj.iter().enumerate() {
         let want_raw = adj_model.get(&key).and_then(|m| m.get(&i)).copied();
         prop_assert_eq!(
-            adj_rib_in.get(nlri).map(|r| med_of(r.view())),
+            adj_rib_in.get(nlri).map(med_of),
             want_raw,
             "Adj-RIB-In of peer {} for {}: ineligible routes are kept, treat-as-withdraw routes are not",
             i,
