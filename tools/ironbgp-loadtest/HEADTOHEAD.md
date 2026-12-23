@@ -18,6 +18,10 @@ The other direction, sending an originated table to one receiver, is the
 [outbound mode](#outbound-sending-a-table---mode-outbound), added 2026-12-22
 and not yet measured.
 
+A third mode compares outcomes instead of speed: the
+[reference scenarios](#reference-scenarios---mode-reference), added
+2026-12-23.
+
 ## Findings
 
 From the 2026-12-22 runs, ironbgpd at `5c71cc0`:
@@ -588,6 +592,79 @@ SHA-256 pinned, on Debian bookworm's Python (`headtohead/Dockerfile.exabgp`).
 
 Results are written to `target/headtohead/outbound-results.md`.
 
+## Reference scenarios (`--mode reference`)
+
+Differential testing of behaviour, not speed (#669): the same scripted BGP
+events into ironbgpd, BIRD, FRR and GoBGP, and what each sends on compared
+with the outcome the RFCs fix. Run it with `just headtohead-reference`
+(about 12 minutes).
+
+**Setup.** Three eBGP senders and one receiver, all played by the harness,
+around one fresh daemon per scenario. Each session is one hop over a Docker
+network of its own, IPv4 transport, IPv4 and IPv6 unicast, no graceful
+restart. ironbgpd runs in a container too (`--ironbgpd-image`).
+
+**Verdict.** The receiver's table is read from the UPDATEs on the wire:
+prefixes, ORIGIN, AS_PATH, MED, LOCAL_PREF, communities and every other
+attribute except the next hop, which depends on the topology. Each
+expectation comes from RFC text quoted beside it in
+`src/bin/headtohead/reference/cases.rs`, never from what a daemon does.
+After each step every sender announces a marker route, and the step counts
+only once the markers have arrived and the outcome has held for a second. A
+scenario in which no test route was seen fails. `reference-results.md` in the
+work directory holds the table, and each scenario's directory holds the
+configuration, the daemon's log and every UPDATE in hexadecimal.
+
+**Reading a difference.** It is a prompt to read the RFC, not a verdict. The
+command exits 1 if ironbgpd differs, a control is missed or something could
+not run; another daemon's difference is only reported.
+
+**Scenarios.** RFC 4271 §9.1.2.2's tie-breakers, one each; withdraw with and
+without a fallback; a peer flap; export policy that rewrites communities; and
+RFC 7606's reactions to malformed attributes. The tie-breaker routes arrive in
+both orders. Eight negative controls (a wrong expectation or an altered event
+stream) run every time and must be reported as differences.
+
+**Settings that bring a daemon to the RFC's behaviour**, or let it run:
+
+| Daemon | Setting | Without it |
+|---|---|---|
+| FRR | `bgp bestpath compare-routerid` | keeps the external route already selected (RFC 5004) and never compares identifiers |
+| GoBGP | `external-compare-router-id = true` | prefers the older external route and never compares identifiers; like ironbgpd, it leaves a best route that is announced again as an equal |
+| GoBGP | `treat-as-withdraw = true` per neighbour | nothing changed: with `false`, 4.12.0 gave the same result in every malformed-attribute scenario; set to state the intent |
+| FRR | `no bgp ebgp-requires-policy` | sends and accepts nothing without a policy (RFC 8212) |
+| ironbgpd | `import_default` and `export_default` `"accept"` | the same (RFC 8212) |
+| ironbgpd | `local_ipv6` | no IPv6 next hop for a session over IPv4 |
+
+BIRD needs none. ironbgpd has no setting to turn off its age step (#73), and
+none for policy terms, so the policy scenarios do not run on it.
+
+**Results, 2026-12-23**, one run, ironbgpd at `f21f055`, 53 scenarios and 8
+controls per daemon. Every control a daemon could run was caught. ironbgpd
+could not run the two policy scenarios or their control.
+
+| Daemon | Matches | Differs |
+|---|---|---|
+| ironbgpd | 48 | 3 |
+| BIRD 3.4.1 | 53 | 0 |
+| FRR 10.7.1 | 53 | 0 |
+| GoBGP 4.12.0 | 46 | 7 |
+
+- **ironbgpd, three best-path scenarios, one cause (#73, known).** It
+  prefers the older external route before comparing BGP Identifiers, a step
+  RFC 4271 §9.1.2.2 does not have. In two, the route already chosen is kept,
+  as RFC 5004 §3 allows. In the third the best route is announced again as
+  the equal of an older one and loses to it; neither RFC allows that.
+- **GoBGP, LOCAL_PREF, ORIGINATOR_ID and CLUSTER_LIST of length 3 from an
+  external peer, IPv4 and IPv6** (six): it withdraws the route where RFC 7606
+  §7.5, §7.9 and §7.10 say to discard the attribute.
+- **GoBGP, a last attribute that overruns the attributes, IPv4** (one): it
+  logs "treated as withdraw", but the receiver keeps the earlier route
+  (RFC 7606 §4).
+
+**Not covered:** graceful restart, iBGP and interior cost, the AFI/SAFI
+disable reaction (RFC 7606 §7.11), the value of the next hop, and timing.
+
 ## Caveats
 
 - One machine, one dump, loopback transport. Absolute numbers will differ
@@ -644,6 +721,8 @@ just headtohead ./latest-bview.gz --peers 1 --runs 1 --routes-per-peer 20000 --c
 just headtohead-outbound --routes 100000,1000000 --runs 3
 # A quick check that every sender runs, not a measurement:
 just headtohead-outbound --routes 20000 --runs 1 --cooldown-secs 0
+just headtohead-reference
+just headtohead-reference --scenario 'best path' --daemons ironbgpd,bird
 ```
 
 Results are printed and written to `target/headtohead/results.md`. A run that

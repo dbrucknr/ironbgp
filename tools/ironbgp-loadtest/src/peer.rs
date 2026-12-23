@@ -157,7 +157,8 @@ impl PeerHandle {
         hold: u16,
         record_arrivals: bool,
     ) -> io::Result<Self> {
-        Self::connect_inner(name, src, dst, my_as, hold, record_arrivals, false).await
+        let open = ipv4_open(src, my_as, hold);
+        Self::connect_inner(name, src, dst, open, record_arrivals, false).await
     }
 
     /// [`connect`](Self::connect), also keeping every UPDATE body the daemon
@@ -173,15 +174,31 @@ impl PeerHandle {
         my_as: u32,
         hold: u16,
     ) -> io::Result<Self> {
-        Self::connect_inner(name, src, dst, my_as, hold, false, true).await
+        let open = ipv4_open(src, my_as, hold);
+        Self::connect_inner(name, src, dst, open, false, true).await
+    }
+
+    /// [`connect_capturing`](Self::connect_capturing) with the whole OPEN
+    /// given: a BGP Identifier other than the source address, or other
+    /// capabilities.
+    ///
+    /// # Errors
+    ///
+    /// As [`connect`](Self::connect).
+    pub async fn connect_with_open(
+        name: &str,
+        src: Ipv4Addr,
+        dst: SocketAddr,
+        open: OpenMessage,
+    ) -> io::Result<Self> {
+        Self::connect_inner(name, src, dst, open, false, true).await
     }
 
     async fn connect_inner(
         name: &str,
         src: Ipv4Addr,
         dst: SocketAddr,
-        my_as: u32,
-        hold: u16,
+        open: OpenMessage,
         record_arrivals: bool,
         capture_updates: bool,
     ) -> io::Result<Self> {
@@ -191,12 +208,10 @@ impl PeerHandle {
         stream.set_nodelay(true)?;
         let (mut rd, mut wr) = stream.into_split();
 
-        timeout(
-            HANDSHAKE_TIMEOUT,
-            handshake(&mut rd, &mut wr, src, my_as, hold),
-        )
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "BGP handshake timed out"))??;
+        let hold = open.hold_time;
+        timeout(HANDSHAKE_TIMEOUT, handshake(&mut rd, &mut wr, open))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "BGP handshake timed out"))??;
 
         let stats = Arc::new(PeerStats::new(record_arrivals, capture_updates));
         let (tx, rx) = mpsc::channel(4);
@@ -264,25 +279,26 @@ impl PeerHandle {
     }
 }
 
-async fn handshake(
-    rd: &mut OwnedReadHalf,
-    wr: &mut OwnedWriteHalf,
-    router_id: Ipv4Addr,
-    my_as: u32,
-    hold: u16,
-) -> io::Result<()> {
-    let my_as_wire = u16::try_from(my_as).unwrap_or(AS_TRANS);
-    let open = BgpMessage::Open(OpenMessage {
+/// The OPEN of an IPv4 unicast speaker whose BGP Identifier is its address.
+fn ipv4_open(router_id: Ipv4Addr, my_as: u32, hold: u16) -> OpenMessage {
+    OpenMessage {
         version: 4,
-        my_as: my_as_wire,
+        my_as: u16::try_from(my_as).unwrap_or(AS_TRANS),
         hold_time: hold,
         bgp_id: router_id,
         capabilities: vec![
             Capability::FourByteAsn(my_as),
             Capability::MultiProtocol(AfiSafi::IPV4_UNICAST),
         ],
-    });
-    wr.write_all(&open.encode()).await?;
+    }
+}
+
+async fn handshake(
+    rd: &mut OwnedReadHalf,
+    wr: &mut OwnedWriteHalf,
+    open: OpenMessage,
+) -> io::Result<()> {
+    wr.write_all(&BgpMessage::Open(open).encode()).await?;
 
     let (ty, _) = read_msg(rd).await?;
     if ty != 1 {

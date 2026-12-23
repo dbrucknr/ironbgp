@@ -31,7 +31,7 @@ use tokio::{
 
 use crate::{
     Args, Cooling, POLL, QUERY_TIMEOUT, Res, bounded,
-    configs::{DAEMON_AS, File, Kind, PORT, file},
+    configs::{DAEMON_AS, File, Kind, PORT, file, frr_files},
     cool_down, ensure_port_free, exec_in, exited, label, proc_cpu, proc_status, remove_container,
     run_ok, save_container_log, start_process, stop, table_size, wait_pids, wait_ready_until,
     workload::{Afi, base_prefix_of, cidr},
@@ -139,8 +139,6 @@ fn bird_sender(addr: Ipv4Addr, routes: &[String]) -> Vec<File> {
 /// default FRR announces a `network` only if its RIB holds the prefix.
 fn frr_sender(routes: &[String]) -> Vec<File> {
     let (rx, rx_as) = (RECEIVER_ADDR, RECEIVER_AS);
-    let daemons = "bgpd=yes\nvtysh_enable=yes\nzebra_options=\"  -A 127.0.0.1 -s 90000000\"\n\
-                   mgmtd_options=\"  -A 127.0.0.1\"\nbgpd_options=\"   -A 127.0.0.1 -p 1179\"\n";
     let mut c = format!(
         "frr defaults traditional\nhostname h2h\nbgp no-rib\n!\n\
          router bgp {DAEMON_AS}\n bgp router-id 10.255.255.2\n no bgp ebgp-requires-policy\n\
@@ -152,15 +150,7 @@ fn frr_sender(routes: &[String]) -> Vec<File> {
         let _ = writeln!(c, "  network {p}");
     }
     c.push_str(" exit-address-family\n!\n");
-    vec![
-        file("daemons", Some("/etc/frr/daemons"), daemons.into()),
-        file("frr.conf", Some("/etc/frr/frr.conf"), c),
-        file(
-            "vtysh.conf",
-            Some("/etc/frr/vtysh.conf"),
-            "service integrated-vtysh-config\n".into(),
-        ),
-    ]
+    frr_files(c)
 }
 
 /// `ExaBGP`: a helper process writes one `announce route` line per route.
@@ -537,7 +527,7 @@ async fn one_send(args: &Args, kind: Kind, n: u32, routes: &[String], run: u32) 
     .await?;
     let r = send(args, kind, n, routes, &dir, started).await;
     if kind != Kind::Ironbgpd {
-        save_container_log(kind, &dir).await;
+        save_container_log(kind.container(), &dir).await;
     }
     if let Ok(log) = receiver_log().await {
         let _ = std::fs::write(dir.join("receiver.log"), log);
