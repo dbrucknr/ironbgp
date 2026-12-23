@@ -143,6 +143,9 @@ pub(crate) struct RibSnapshot {
     /// advertised Role capability in OPEN. Populated on `Established`;
     /// removed on `Terminated` — mirrors `peer_bgp_ids`'s lifecycle exactly.
     pub(crate) negotiated_roles: HashMap<IpAddr, Role>,
+    /// Peers whose Established session began with an OPEN of ours without the
+    /// Capabilities parameter (RFC 5492 §3, ADR-107). Same lifecycle.
+    pub(crate) opened_without_capabilities: HashSet<IpAddr>,
 }
 
 /// A peer's [`OriginatedNextHop`] setting for each address family.

@@ -1224,6 +1224,14 @@ impl KernelV4 {
             s.remove(i);
         }
     }
+    /// The slots with a route to the host itself.
+    fn own(&self) -> HashSet<RouteSlotV4> {
+        self.slots
+            .iter()
+            .filter(|(_, rs)| rs.iter().any(|r| r.kind == RTN_LOCAL))
+            .map(|(s, _)| *s)
+            .collect()
+    }
     /// Tracked routes per slot, in kernel order (order decides lookup ties).
     fn tracked(&self) -> HashMap<RouteSlotV4, Vec<KernelRouteV4>> {
         self.slots
@@ -1289,6 +1297,14 @@ impl KernelV6 {
         {
             s.remove(i);
         }
+    }
+    /// The slots with a route to the host itself.
+    fn own(&self) -> HashSet<RouteSlotV6> {
+        self.slots
+            .iter()
+            .filter(|(_, rs)| rs.iter().any(|r| r.kind == RTN_LOCAL))
+            .map(|(s, _)| *s)
+            .collect()
     }
     /// Tracked routes per slot, in kernel order (order decides lookup ties).
     fn tracked(&self) -> HashMap<RouteSlotV6, Vec<KernelRouteV6>> {
@@ -1481,14 +1497,15 @@ proptest! {
     /// Model test over adds (front/back), replaces and deletes of tracked and
     /// untracked routes: after every step each slot holds the same routes in
     /// the same order as the kernel model, the tracked routes and every lookup
-    /// agree with the model, and the return value says exactly whether the
-    /// tracked routes changed.
+    /// agree with the model, and so do the slots holding one of the host's own
+    /// addresses (`rtm_type` `RTN_LOCAL`, whatever the protocol). The return
+    /// value says exactly whether the tracked routes or those slots changed.
     #[test]
     fn ipv4_mirror_follows_the_kernel_model(ops in arb_ops(arb_v4())) {
         let mut mirror = Mirror4::default();
         let mut kernel = KernelV4::default();
         for op in ops {
-            let before = kernel.tracked();
+            let before = (kernel.tracked(), kernel.own());
             let changed = match op {
                 Op::Add { route, front } => {
                     kernel.add(route.clone(), front);
@@ -1503,8 +1520,10 @@ proptest! {
                     mirror.remove(&route)
                 }
             };
+            let own = kernel.own();
+            prop_assert_eq!(mirror.local_slots().copied().collect::<HashSet<_>>(), own.clone());
             let after = kernel.tracked();
-            prop_assert_eq!(changed, before != after);
+            prop_assert_eq!(changed, before != (after.clone(), own));
             for (slot, routes) in &kernel.slots {
                 let expected: Vec<_> = routes.iter().map(|r| (r.identity(), r.is_tracked())).collect();
                 prop_assert_eq!(mirror.slot_order(slot), expected);
@@ -1525,7 +1544,7 @@ proptest! {
         let mut mirror = Mirror6::default();
         let mut kernel = KernelV6::default();
         for op in ops {
-            let before = kernel.tracked();
+            let before = (kernel.tracked(), kernel.own());
             let changed = match op {
                 Op::Add { route, .. } => {
                     kernel.add(route.clone());
@@ -1540,8 +1559,10 @@ proptest! {
                     mirror.remove(&route)
                 }
             };
+            let own = kernel.own();
+            prop_assert_eq!(mirror.local_slots().copied().collect::<HashSet<_>>(), own.clone());
             let after = kernel.tracked();
-            prop_assert_eq!(changed, before != after);
+            prop_assert_eq!(changed, before != (after.clone(), own));
             for (slot, routes) in &kernel.slots {
                 let expected: Vec<_> = routes.iter().map(|r| (r.identity(), r.is_tracked())).collect();
                 prop_assert_eq!(mirror.slot_order(slot), expected);

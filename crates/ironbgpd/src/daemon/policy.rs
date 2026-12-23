@@ -69,6 +69,7 @@ impl DaemonState {
                 .or_else(|| self.gr.retained_local_v4.get(&peer_ip).copied()),
             self.rib.local_ipv6,
         )
+        .with_own_addresses(self.own_addresses.current())
     }
 
     /// Re-imports `peer_ip`'s IPv4 Adj-RIB-In through the import pipeline
@@ -185,6 +186,7 @@ impl DaemonState {
             self.program_fib_v6(effects);
         }
         self.propagate_to_all_peers_v6(&nlris_v6);
+        self.emit_route_events_v6(&nlris_v6);
     }
 
     /// Replaces `peer_ip`'s RFC 7999 BLACKHOLE agreement (`None` revokes it)

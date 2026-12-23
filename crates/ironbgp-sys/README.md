@@ -309,6 +309,15 @@ take its result, an `ImmediateNextHop`:
 One lookup is enough because the kernel already requires every gateway to be on its
 interface. BGP routes are never used to resolve.
 
+**This host.** "A BGP speaker SHALL NOT install a route with itself as the next hop"
+(§5.1.3). `next_hop_v4` / `next_hop_v6` are the same lookup for a route about to be
+installed: they refuse (`NoNextHop::ThisHost`) a `NEXT_HOP`, or a resolving gateway, that
+is one of the host's own addresses. Those are the destinations of the kernel's `local`
+routes, in table `local` and in the tracked table (a VRF keeps its own there); the
+snapshot follows them, and an address added or removed is signalled like a route. IPv6
+link-local addresses and `::1` are not counted, because another host may have the same
+one. An address in a VRF whose table is not tracked is not seen.
+
 **Limits.** A route through a nexthop object (`RTA_NH_ID`, which some routing daemons use)
 is not resolved: a `NEXT_HOP` behind it is not installed, and the kernel's refusal is
 logged ([#186](https://github.com/dbrucknr/ironbgp/issues/186)). Only one leg of a multipath route is used ([#247](https://github.com/dbrucknr/ironbgp/issues/247)). A link-local

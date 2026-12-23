@@ -6525,6 +6525,64 @@ waited for its end at a peer that held nothing. The gate now asks the Adj-RIB-Ou
 path keeps, rather than have each path clear the stamp. A change held behind a route that then
 proves too large to send is released at once.
 
+*Amendment 2026-12-22 (#180, the owner's decision of 2026-12-21):* replacements wait for the
+interval like any other change. Until then only `propagate_to_all_peers`/`_v6` passed the gate.
+A lost session's replacements and the Graceful Restart paths (`repropagate_peer_prefixes_v4`/`_v6`,
+`prune_stale_nlri`/`_v6`), and every walk's visit (the initial table dump, a ROUTE-REFRESH, an
+export re-evaluation), were neither held nor recorded. So the first change after a dump went at
+once, and a walk sent a change the gate was holding. RFC 4271 §9.2.1.1 ("Two UPDATE messages
+sent by a BGP speaker to a peer that advertise feasible routes [...] MUST be separated by at
+least MinRouteAdvertisementIntervalTimer") has no exception for them, and none of the RFCs that
+update 4271 amends it. Every path now decides through `MraiTracker::decide`, which is the gate
+when the peer has an interval and nothing otherwise. A visit's announcement is recorded, and its
+change to a route the peer holds is held like any change. A ROUTE-REFRESH re-sends the route the
+peer holds (RFC 2918 §4), and the held change follows when the interval ends. Withdrawals on
+every path still bypass the gate (decision 4), including those owed to a peer that holds our
+routes stale (ADR-103). With no interval, the default, nothing changes. The costs, toward a
+peer with an interval only: a convergence replacement waits up to the interval after the route it
+replaces was announced; and the table dump keeps a stamp for every prefix it announces, where
+only changed prefixes had one before. That is one map entry per prefix per such peer, freed when
+the session ends (`MraiTracker::remove_peer`). Tests: `daemon::mrai_all_paths_tests`, both families, with control
+`MraiOnChangesOnly`; and `a_stale_withdrawal_is_not_held_by_mrai`, with control
+`MraiHoldsWithdrawals`.
+
+*The interval starts at the send (2026-12-22, #180, Codex review via the owner).* The stamp was
+taken when the gate passed an announcement. A decision can wait in a full session queue: decided
+at 0, sent at 31 s, its change at 31 s then went at once toward a 30 s peer, two UPDATEs for the
+destination 0 s apart. §9.2.1.1 measures between "UPDATE messages sent", so the stamp is now taken
+where the pump hands the UPDATE to the session (`MraiTracker::sent`), on every path. The gate only reads the stamp. A consequence:
+two routes selected before either is sent are one UPDATE, of the last, at once, since no UPDATE
+was sent before it. Each announcement sent now searches the stamps
+once more (`mrai_gate_cost_tests`). A walk's step that makes a hold now wakes the event loop
+for its release, as a change's does (#721 review: a re-evaluation's hold waited for the 1 s
+heartbeat). No path now leaves an unsent route under a stamp inside its interval, so the release
+of a hold behind a route too large (`end_hold`) is a safeguard. Tests:
+`mrai_all_paths_tests::{a_dump_stalled_past_the_interval_starts_it_at_the_send,
+changes_stalled_past_the_interval_start_it_at_the_send, control_a_short_stall_holds_every_change}`,
+both families, a stall of 31 s and the 1 s control; `system_model_tests::
+a_decision_sent_after_an_expiry_starts_the_interval`, with invariant 10 now measured from the
+send; `mrai_timing_tests::a_reevaluation_late_in_the_interval_is_released_at_its_end`, through the
+event loop. Controls: `MraiStampsAtDecision` (`control_a_stamp_at_the_decision_is_caught`, the
+model case) and `MraiLoopNotWoken` (`control_an_unwoken_loop_after_a_walk_is_caught`).
+
+*A repeat does not postpone a held change (2026-12-23, #721 review).* The first version of the
+above had a ROUTE-REFRESH's re-send start the interval again and move the end of a hold with it, so
+a peer with a 30 s interval that asked every 20 s was never sent the change. §9.2.1.1: "the last
+route selected SHALL be advertised at the end of MinRouteAdvertisementIntervalTimer". While a change
+is held, a re-send of the route the peer holds now moves neither the stamp nor the hold, and the
+change goes when the interval that held it ends. It can so follow the repeat by less than the
+interval. That is a recorded deviation from the section's "separated by at least", which RFC 2918
+§4's re-advertisement on request already is: the repeat is itself sent inside the interval, and
+says nothing new. The other ways were rejected: leaving a held prefix out of the refresh would leave
+the peer's request unanswered for it, and sending the change with the refresh would let a peer's
+requests bypass the interval. With no change held, a re-send still starts the interval. Test:
+`mrai_all_paths_tests::refreshes_do_not_postpone_a_held_change`; control
+`MraiResendRestartsInterval`.
+
+*Not covered, with ADR-103:* toward a peer with an interval, a replay after a restart that
+changes a route the table dump already sent is held. The peer gets the older version first, its
+End-of-RIB may go before the newer one arrives, and the newer one follows when the interval ends.
+
 ### Context
 
 A changed route toward an eBGP peer could wait up to about 45 s (issue #512): the
@@ -6643,15 +6701,20 @@ provisional `block_latency` target of 5 s. The owner's direction for the issue:
      the destination's stamp, so announce, withdraw, announce sends three UPDATEs at
      once. RFC 4271 limits the third ("and/or withdrawal"). For origination this is
      what is wanted: a block lifted by mistake and put back must return at once.
+     The withdrawal counts from its decision, not its send (2026-12-23, found by the
+     system model): if a new route is selected before the withdrawal has gone, the peer
+     gets the new route at once and no withdrawal, so two announcements can be closer
+     than the interval. Holding the new route would leave the peer on one already
+     rejected, and sending the withdrawal first would leave it with none
+     (`a_route_that_overtakes_an_unsent_withdrawal_does_not_wait`).
    - MinASOriginationIntervalTimer (§9.2.1.2) is not implemented. An originated
      change is limited only by its peer's `advertisement_interval`. A 15 s delay on
      every originated change would defeat the profile's targets, and the section
      states no requirement beyond defining the parameter.
 5. **Recorded limitations, not fixed here** (`RFC_AUDIT.md` §9.2.1.1):
-   - The stamp is taken when the outbound decision is made, not when the UPDATE is
-     handed to the session. Behind a backlog (a full-table dump), two UPDATEs for a
-     destination can reach the wire less than the interval apart. With no interval
-     (the default) there is none to keep.
+   - ~~The stamp is taken when the outbound decision is made, not when the UPDATE is
+     handed to the session.~~ Fixed 2026-12-22 (#180, Codex review): the stamp is taken
+     where the UPDATE is handed to the session (see the #180 amendment above).
    - A released route is queued as an ordinary later change, not put ahead of a
      backlog as a single management change is (ADR-082), so it can wait behind a
      large batch. With no interval nothing is released.
@@ -8067,6 +8130,202 @@ raises; a raise after the runtime starts. Required capabilities for operators:
 
 ---
 
+## ADR-103 — Until End-of-RIB, a peer that may hold our routes stale is sent the withdrawal of a prefix this session never announced
+
+**Date:** 2026-12-22
+**Status:** Accepted (issue #703, option A, the owner's decision of 2026-12-21). The answer for
+an unknown prefix and its bound are this record's conservative choice, for the owner to confirm.
+
+### What prompted it
+
+A lab run with 500,000 IPv4 and 125,000 IPv6 routes at FRR (#703): the router kept the previous
+session's routes stale (RFC 4724), and six withdrawals the controller asked for while the new
+session's first table was being sent took effect only at End-of-RIB, 17 to 19 s later.
+
+**The cause, confirmed in a test** (`a_prefix_withdrawn_before_the_walk_reaches_it_is_withdrawn_before_end_of_rib`,
+run against `main` at 5c71cc0a): the peer holds a prefix stale, the initial walk has sent four
+UPDATEs and has yet to reach it, and the controller withdraws it. No UPDATE was sent for it at
+all; End-of-RIB removed it, as UPDATE 297 of 298, after the whole walk, in both families. The
+new session's Adj-RIB-Out starts empty, so it held nothing for the prefix, and "a withdrawal
+is owed only if the peer was sent the route" (`AdjRibOut`'s "what the peer holds") found
+nothing to withdraw. A prefix the walk had visited but not yet sent was the same: removed from
+the Adj-RIB-Out unsent, it owed nothing.
+
+### What the RFCs say
+
+Fetched 2026-12-22 from rfc-editor.org.
+
+- RFC 4724 §4.2: "When the Receiving Speaker detects termination of the TCP session for a BGP
+  session with a peer that has advertised the Graceful Restart Capability, it MUST retain the
+  routes received from the peer for all the address families that were previously received in
+  the Graceful Restart Capability and MUST mark them as stale routing information." And: "The
+  Receiving Speaker MUST replace the stale routes by the routing updates received from the peer.
+  Once the End-of-RIB marker for an address family is received from the peer, it MUST
+  immediately remove any routes from the peer that are still marked as stale for that address
+  family." And: "if the "Forwarding State" bit for a specific address family is not set in the
+  newly received Graceful Restart Capability, ... or if the Graceful Restart Capability is not
+  received in the re-established session at all, then the Receiving Speaker MUST immediately
+  remove all the stale routes from the peer that it is retaining for that address family."
+- RFC 8538, the only RFC that updates RFC 4724, rewrites §4.2's retention sentence (consecutive
+  restarts delete stale routes only without the "N" bit) and makes the stale timer mandatory. It
+  does not change the replacement or the End-of-RIB sentence.
+- RFC 4271 §3.1: a route is withdrawn by "the IP prefix that expresses the destination for a
+  previously advertised route can be advertised in the WITHDRAWN ROUTES field in the UPDATE
+  message, thus marking the associated route as being no longer available for use". §9: "If the
+  UPDATE message contains a non-empty WITHDRAWN ROUTES field, the previously advertised routes,
+  whose destinations (expressed as IP prefixes) are contained in this field, SHALL be removed
+  from the Adj-RIB-In." §9.2: "All newly installed routes and all newly unfeasible routes for
+  which there is no replacement route SHALL be advertised to its peers by means of an UPDATE
+  message." No RFC that updates RFC 4271 changes these clauses; RFC 7606 changes how a malformed
+  UPDATE is handled, which a withdrawal with no attributes is not.
+
+So a route the peer holds stale is "previously advertised", by the earlier session, and a
+withdrawal removes it at once. Nothing forbids withdrawing a prefix this session has not
+announced; at a peer that holds no route for it, the clause above has nothing to remove.
+End-of-RIB is the clean-up, not the only way out, and it is not a bound: it comes after the whole
+initial update, and after `CompleteReplay` (ADR-062).
+
+### Decision
+
+1. **The window.** For each session and family, from Established until that family's End-of-RIB
+   is handed to the session (`AdjRibOut::open_stale_window`, `close_stale_window`). It opens when
+   our OPENs carry a Graceful Restart capability with a Restart Time (`graceful_restart_time`,
+   which lists both families), the peer sent one (a peer keeps our routes only from a speaker that
+   advertised it, and says by advertising it too that it takes part), and this session's OPEN may
+   have set the Forwarding State bit, without which the peer "MUST immediately remove all the
+   stale routes". That is every session after this process's first with the peer
+   (`LocalRestartBits::RE_ESTABLISHING`), and a first one only where configuration lets the first
+   OPEN set it (ADR-027, ADR-073: `DaemonState::first_open_may_preserve`, either way the replay
+   hold ends). The system model found the version without this last condition: on a first
+   session with F clear it withdrew prefixes the peer had never held.
+2. **What is owed.** In the window, a change made outside a walk that leaves the Loc-RIB with no
+   route for a prefix, whose withdrawal the Adj-RIB-Out does not owe already, owes it
+   (`AdjRibOut::owe_stale_withdrawal`, `daemon::stale_window`): an origination withdrawn, a
+   received route withdrawn, a re-import, a next-hop change, a lost peer's routes, stale routes
+   pruned. Whether the session announced the prefix, or whether this process ever knew it, does
+   not matter.
+3. **How it goes.** As any other withdrawal: pending in the session's set of later changes, a
+   single API change ahead of the backlog (ADR-082), and held by ADR-101's rule 1 behind the
+   overlapping announcements as old as it, so a stale block's replacements go first. It is built
+   from the Adj-RIB-Out when it is sent, so if the prefix is announced again meanwhile, or
+   another route supplies it, the route is sent instead. A route the peer may hold stale never
+   settles a change back (`InsertOutcome::Held`): the table does not know its attributes, and a
+   stale route stops being stale only when an UPDATE replaces it.
+4. **An unknown prefix through the API.** `WithdrawOriginatedRoute` for a prefix this process
+   does not originate answers `OK`, as it did; `WithdrawOriginatedRoutes` counts the request's
+   prefixes, as it did. `OK` says what it said: the daemon originates no route for the prefix.
+   In the window, each such peer is now also owed its withdrawal, within the bound. As before, a
+   successful call is not evidence that a peer has been sent anything. No new error or field: a
+   refusal would fail a controller's replay of removals on exactly the prefixes this is for, for
+   something it cannot act on, and the RIB change is made either way.
+5. **The bound.** At most `STALE_WITHDRAWALS_MOST` (262,144) such withdrawals owed at once, per
+   session and family. Invariant: the Adj-RIB-Out's set of them never holds more, and an entry
+   leaves when its UPDATE is accepted or the session ends. Past it, the withdrawal is not owed,
+   `ironbgpd_bgp_stale_withdrawals_deferred_total{peer, afi}` counts it, and the peer keeps the
+   stale route until End-of-RIB removes it, as before this record. Each prefix is counted once
+   per window, for the first 4,096 (`DEFERRED_SEEN_MOST`); past that every request is counted, so
+   the count may exceed the prefixes, never fall short. The first deferral of a window logs one
+   WARN naming the peer, the family and the limit, and the window's End-of-RIB logs one with the
+   count; the API answer stays OK (Decision 4).
+
+   **Past the bound this is best-effort acceleration with eventual reconciliation, not a
+   withdrawal deadline.** A deferred route is removed only if one of these holds: this session
+   sends End-of-RIB for the family, or the receiver's stale timer is finite. If the session fails
+   before End-of-RIB, the next session's window starts empty and does not carry the obligation;
+   a receiver that negotiated RFC 8538's N bit and disabled its stale timer can then keep the
+   route indefinitely, until a later session's End-of-RIB. Any value of the bound is correct
+   under that assumption; the value decides how much is reconciled early.
+
+   **Cost at the bound, measured** (2026-12-22, 2^18 entries): the Adj-RIB-Out's set takes
+   2.6 MiB for IPv4 and 7.9 MiB for IPv6 (segments of 5- and 17-byte slots); the session's pending
+   set takes 17.9 and 24.9 MiB for its entries plus 1.3 and 4.3 MiB for its order. About 22 MiB
+   for IPv4 and 37 MiB for IPv6, so **some 60 MiB per peer with both families full**. The
+   deferred-prefix set adds under 0.1 MiB. The bound is reached only by a peer that reads slower
+   than a controller withdraws prefixes it does not have. Management requests are bounded beside
+   it (ADR-096).
+
+   **Load hazard.** Withdrawals sent during the dump take CPU and session capacity that the dump
+   would otherwise use. A dump that only just beat the receiver's stale deadline can be pushed past
+   it, and the routes it had not yet refreshed are then removed at the receiver until they are
+   sent. This is a limitation: load qualification has to cover a restart with the window full.
+
+### Not covered
+
+- **A walk's own visits.** A route the initial walk or a re-evaluation finds rejected by export
+  policy is still left to End-of-RIB, as is a change that only excludes a route still in the
+  Loc-RIB (export policy, next hop, the peer being the route's source). "Withdrawn" here means the
+  table has no route.
+- **Selection deferral, the common restarting-speaker case** (RFC 4724 §4.1, ADR-089). After a
+  restart of this process, nothing is decided for a family until its deferral gate opens, and a
+  prefix withdrawn meanwhile is left to End-of-RIB. That is the usual path for a restarting
+  speaker, so for it this record mostly accelerates removals decided after the gate opens.
+- **A session lost again before its withdrawals go.** They go with it (RFC 4271 §3.1), and the
+  next session's window starts empty. A controller can ask again: the API takes unknown prefixes.
+- **ADD-PATH**, not implemented. With it, a prefix alone does not name the path to withdraw; this
+  has to be revisited then (the owner's note on #703).
+- **Withdrawals that change nothing.** A re-import propagates every prefix of the peer's
+  Adj-RIB-In, so in the window a prefix no route supplies, one rejected at import for instance, is
+  withdrawn too. A re-import can so owe up to the bound in useless withdrawals, sent ahead of the
+  rest of the dump (see the load hazard, Decision 5). A peer that holds no such route is
+  unaffected (RFC 4271 §9).
+- **A stale withdrawal still owed after End-of-RIB.** End-of-RIB does not wait for the pending
+  changes, so one may still go after it, to no effect. From End-of-RIB on, the Adj-RIB-Out no
+  longer counts such a prefix as held by the peer (`peer_holds`), so ADR-101's ordering does not
+  wait on it.
+- **A replay that changes a route the dump already sent, toward a peer with an MRAI
+  interval** (#180, ADR-091). The change is held: the peer gets the older version first, End-of-RIB
+  may go before the newer one arrives, and the newer one follows when the interval ends.
+- **Our OPEN without Graceful Restart, or with a Restart Time of 0.** No window opens, whatever
+  the peer advertised: it keeps nothing of ours (RFC 4724 §4.2).
+- **A first OPEN that may set F only once the replay completes.** The window is decided at start
+  (`FirstOpenForwarding::may_preserve`): if the replay hold ends by its timeout, the OPEN sends
+  F = 0 and the peer keeps nothing, yet the window opens. Harmless, within the bound, and pinned
+  by a test.
+
+### What a controller that only replays gets
+
+A removal decided while the daemon was down is unknown to the new process. A controller that
+only replays leaves the router's stale copy until End-of-RIB, or the router's stale timer
+(`a_prefix_removed_while_the_session_was_down_waits_for_end_of_rib_unless_asked`). One that
+withdraws such prefixes again during its replay has them withdrawn before End-of-RIB
+(`a_prefix_removed_while_the_session_was_down_is_withdrawn_when_asked`). A lab's withdrawal
+limit should follow from this, not be raised to pass.
+
+### Options considered
+
+- **Option B: accept the delay** and record its bound. Not chosen by the owner: the delay grows
+  with the table, about 20 s at 625,000 routes, and a removed block stays in force meanwhile.
+- **Keep what the previous process announced** and withdraw from that. The daemon does not keep
+  it across a restart, and the peer's stale table is the peer's: what it retains depends on its
+  own state and timers. The controller knows what it removed.
+- **End-of-RIB waits for the stale withdrawals.** Not needed: End-of-RIB removes those routes
+  anyway, and making it wait would only delay it.
+- **No bound,** as the API's own request limits do bound each call. Not chosen: churn of distinct
+  unknown prefixes toward a peer that does not read would grow without one.
+
+### Consequences
+
+- A withdrawal of a prefix the peer holds stale reaches it within the same delays as any other
+  single change (ADR-082), or behind what replaces it (ADR-101), not after the initial update.
+- Tests (`daemon::transient_coverage_tests`, the receiver applying RFC 4724 §4.2 and RFC 4271
+  §9): before the walk reaches the prefix; while the walk has it pending; a stale block replaced
+  by its halves (no address uncovered after any UPDATE, the block's withdrawal before
+  End-of-RIB, at most 4 UPDATEs of a 200-route backlog first); a prefix removed while the session
+  was down, asked again and not; announced again before the withdrawal goes; another route
+  supplying it; the bound driven past (10 asked, 4 owed, 6 counted, all gone at the end); after
+  End-of-RIB nothing is sent; a peer without Graceful Restart is sent nothing; a new process's
+  first session owes them only if its first OPEN may set F; a lost session drops what it owed.
+  `daemon::system_model_tests::a_withdrawn_announcement_never_sent_sends_no_withdrawal` and the
+  random sequences count every withdrawal of a prefix a mock peer does not hold. Both families each. `ironbgp-rib`:
+  `a_stale_route_is_owed_its_withdrawal_until_announced_or_sent`.
+- Negative controls: `Mutant::StaleWithdrawalSuppressed` (four scenarios: no explicit
+  withdrawal), `Mutant::RemovalsDoNotWait` (the stale block: an address uncovered),
+  `Mutant::StaleWithdrawalsUnbounded` (more owed than the bound), `Mutant::StaleWindowNeverCloses`
+  (an UPDATE after End-of-RIB), and in `ironbgp-rib` `Mutant::StaleShadowsRoute` (a route
+  announced again owes its withdrawal).
+
+---
+
 ## ADR-104 — Received routes share one attribute set per distinct value, across UPDATEs and peers
 
 **Date:** 2026-12-22  
@@ -8150,3 +8409,127 @@ attributes are worth sharing beyond the UPDATE.
   import and export policies that rewrite communities, and requires the same Adj-RIBs-In,
   Loc-RIB candidates and best routes, attribute values included, and the same UPDATEs per
   prefix to every peer (`daemon/received_interning_tests.rs`).
+
+---
+
+## ADR-107 — A peer that refuses the Capabilities parameter gets one OPEN without it, unless that would drop something configured
+
+**Date:** 2026-12-23
+**Status:** Accepted (issue #224; Graceful Restart by the owner's decision of 2026-12-23).
+
+### Context
+
+RFC 5492 §3: when an OPEN with the Capabilities parameter draws a NOTIFICATION with subcode
+Unsupported Optional Parameter, "the speaker SHOULD attempt to re-establish a BGP connection with
+the peer without sending to the peer the Capabilities Optional Parameter." ironbgp never did.
+
+A session without the parameter loses every capability at once and still reports Established. RFC
+4724 erratum 6217 (Held for Document Update) adds that a forged refusal can "downgrade the
+session". Whether to retry is ours to decide: erratum 3882 to RFC 5492, which asked for text saying
+so, was rejected because the clause "is a SHOULD, and thus an implementation decision".
+
+### Decision
+
+1. **One refusal, one OPEN without the parameter.** Only (2, 4) counts, received in `OpenSent` or
+   `OpenConfirm`, for an OPEN that carried the parameter. Every other OPEN carries it. The retry
+   waits the damped `IdleHoldTime`, so a peer that refuses both is offered them in turn, at most
+   once per second and falling to once per 60 s by default. A refusal of our OPEN on a collision
+   candidate counts too, unless the session's own connection is then established.
+2. **The capabilities are kept, and the session stays down, when a session without them would
+   not be the one configured:**
+   - the local or the expected peer AS number needs four octets (RFC 6793 §4.2.1: possible "only
+     if the NEW BGP speaker has a two-octet AS number");
+   - a BGP Role is configured (RFC 9234 §4.1: the speaker "MUST advertise the BGP Role
+     Capability"), strict mode or not;
+   - Graceful Restart lists a family with a non-zero Restart Time (an operator-policy choice;
+     see below);
+   - a capability is required of the peer, or the OPEN offers families without IPv4 unicast;
+   - the peer has established a session with our capabilities since the last `ManualStart`, so the
+     refusal does not show that it lacks support.
+3. **A session without our capabilities uses none of the peer's** (§3: "If either peer has not
+   advertised it, the capability cannot be used"): `SessionInfo::peer_capabilities` is empty.
+4. **It is visible for as long as it lasts**, because it can stay Established for months:
+   `PeerState.opened_without_capabilities`, a line in `ironbgp peer get` and a note in
+   `ironbgp peer list`, and the gauge `ironbgpd_bgp_session_without_capabilities{peer}`. Both
+   outcomes also log a WARN, at most once per attempt. The reason a retry was *declined* is only in
+   that WARN: such a session is not Established, and the session task reports nothing to the daemon
+   about one that is not.
+
+### What such a session loses
+
+Every capability `ironbgpd` offers a peer that qualifies for the retry:
+
+| Capability | Without it |
+|---|---|
+| Multiprotocol, IPv6 unicast (RFC 4760) | No IPv6 route in either direction |
+| Multiprotocol, IPv4 unicast | Nothing: IPv4 unicast is base BGP-4 |
+| Route Refresh (RFC 2918) | Neither side can ask for the table again; a new import policy cannot be applied by asking the peer to resend |
+| Four-octet AS (RFC 6793) | AS numbers are two octets on the wire: one above 65535 shows as AS_TRANS in `AS_PATH`, with the real path in `AS4_PATH` |
+| Extended Message (RFC 8654) | Messages are at most 4,096 octets |
+| Graceful Restart, no families (RFC 4724) | It retained nothing, so nothing is retained either way; the peer is not told we send End-of-RIB |
+
+`ironbgpd` offers IPv6 to every peer and has no setting that says one needs it, so treating it as
+required would switch the retry off altogether. A BGP Role and Graceful Restart with families are
+never lost this way: configuring either rules the retry out.
+
+### Graceful Restart: no retry, by the owner's decision
+
+RFC 4724 does not require staying down. §4.2 only says what the peer does if a session comes back
+without the capability: it "MUST immediately remove" the stale routes it holds from us. Declining
+the retry avoids that, but **not for long**: the same section has the peer delete them once the
+session has not been re-established within our Restart Time, so after `graceful_restart_time`
+seconds staying down protects nothing, and the peer has no session either. The rule also covers a
+peer that holds nothing, which is any peer that never supported capabilities.
+
+**Decided 2026-12-23: no retry.** In the first deployment the router is known to support
+capabilities, so a refusal there is a mistake or a forgery. One that came just after a crash, when
+this process has no memory of an earlier session, would have the router drop every block it is
+keeping. The next attempt with capabilities can still save them. The cost is that a peer that
+really cannot take capabilities stays down while Graceful Restart is configured for it.
+
+Not built: a per-peer choice between Graceful Restart *enabled* (retry, and report that nothing is
+retained) and *required* (no retry), the likely shape for general use. Allowing the retry always,
+after several refusals in a row, or once the Restart Time has passed were the other options.
+
+### When "the peer has accepted capabilities" is forgotten
+
+The evidence is one flag in the session's state machine, in memory only. It is cleared by a
+`ManualStart` from Idle (`StartPeer`, and the automatic restart after a maximum-prefix hold), and
+does not exist in a new state machine:
+
+- **a daemon restart** starts every session without it;
+- **the replacement of a dead session task** (ADR-032) is a new session, without it;
+- **removing and re-adding a peer** likewise.
+
+After any of these, one refusal is enough for one OPEN without capabilities, also from a peer that
+had accepted them. The guard therefore narrows the window for a forged refusal; it does not close
+it. TCP MD5 is what keeps others from sending one.
+
+### An OPEN without capabilities that fails for another reason
+
+It is used up when it is sent. If its connection then fails, or the peer closes it with any
+NOTIFICATION, the next OPEN carries the capabilities again: a peer that does not know them sees
+the full OPEN, refuses it once more, and gets the next one without. That costs one more refused
+connection and the damped wait, not the session. A dial that fails before an OPEN is sent uses
+nothing up.
+
+In a collision (RFC 4271 §6.8) both connections carry the same OPEN, so the one that survives has
+none either and the session goes on over it. If the peer closes the connection as a collision's loser
+and no other takes over here, the session starts again with the full OPEN, as above.
+
+### Options considered
+
+- **Stay without capabilities until an operator restarts the session.** Saves a refused attempt
+  per reconnect, but one forged or mistaken NOTIFICATION would then downgrade the peering for good.
+- **Always retry, as the RFC's text alone suggests.** Brings up sessions that break a MUST (Role)
+  or claim AS_TRANS, and has the peer drop at once what Graceful Restart was to keep a while longer.
+- **Never retry.** The previous behaviour: a plain RFC 4271 peer never comes up.
+
+### Consequences
+
+- A peer without capability support costs one refused connection before each session: about 3 s
+  after a stable one with the default `IdleHoldTime` (1 s, then 2 s).
+- With Graceful Restart configured, such a peer does not come up until it is turned off.
+- A peer that did accept capabilities and then really lost support stays down until its session is
+  started again.
+- TCP MD5, GTSM and the hold time are not capabilities and are unaffected.

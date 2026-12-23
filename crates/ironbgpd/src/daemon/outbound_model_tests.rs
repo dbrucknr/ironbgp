@@ -616,8 +616,16 @@ fn converges(initial: &Table, hold: usize, steps: &[Step]) -> Result<(), TestCas
     Ok(())
 }
 
+/// The number of cases: `IRONBGP_OUTBOUND_MODEL_CASES`, or 1,024.
+fn model_cases() -> u32 {
+    std::env::var("IRONBGP_OUTBOUND_MODEL_CASES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1024)
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(1024))]
+    #![proptest_config(ProptestConfig::with_cases(model_cases()))]
 
     #[test]
     fn at_quiescence_the_peer_holds_the_export_of_the_loc_rib(
@@ -1438,6 +1446,124 @@ fn issue_700_a_prefix_is_not_pushed_twice_in_one_batch() {
         Announce(0, 1),
     ];
     converges(&initial, 4096, &steps).unwrap();
+}
+
+/// #702, RFC 2918 §4: "the BGP speaker should re-advertise to that peer the
+/// Adj-RIB-Out". The peer holds the route of prefix 2 and is owed its
+/// withdrawal when it asks. The pass finds no such route. The route then
+/// comes back before the withdrawal has gone: the peer must be sent it.
+#[test]
+fn issue_702_a_route_back_after_a_refresh_is_sent_again() {
+    use Step::{Announce, FlipExport, Refresh, Room, SingleAnnounce, Withdraw};
+    let initial: Table = [(prefix(0), 2), (prefix(2), 997), (prefix(3), 1)].into();
+    let steps = [
+        Announce(0, 1),
+        SingleAnnounce(3, 2),
+        Withdraw(2),
+        Announce(0, 3),
+        Room(2),
+        FlipExport,
+        Refresh,
+        Announce(0, 1),
+        Room(1),
+        Announce(2, 997),
+        Announce(0, 1),
+        Room(1),
+        FlipExport,
+    ];
+    converges(&initial, 4096, &steps).unwrap();
+}
+
+/// The two sequences #702 was reported with, found with a generator over four
+/// prefixes.
+#[test]
+fn issue_702_the_reported_sequences_re_send_the_table() {
+    use Step::{
+        Announce, FlipExport, Heartbeat, Reconnect, Refresh, Room, SingleAnnounce, Withdraw,
+    };
+    let first = [
+        Room(2),
+        Announce(2, 781),
+        Announce(2, 237),
+        Refresh,
+        Room(2),
+        Room(2),
+        Room(0),
+        Announce(0, 628),
+        SingleAnnounce(2, 655),
+        SingleAnnounce(2, 335),
+        FlipExport,
+        FlipExport,
+        Room(1),
+        SingleAnnounce(2, 146),
+        SingleAnnounce(0, 382),
+        Room(3),
+        Reconnect,
+        Announce(1, 17),
+        FlipExport,
+        Room(1),
+        FlipExport,
+        Refresh,
+        FlipExport,
+        Announce(1, 178),
+        Withdraw(2),
+        Announce(3, 977),
+        Room(3),
+        FlipExport,
+    ];
+    let second = [
+        Room(2),
+        FlipExport,
+        Announce(1, 300),
+        Refresh,
+        SingleAnnounce(3, 300),
+        Withdraw(3),
+        Announce(0, 769),
+        Announce(1, 513),
+        Room(0),
+        SingleAnnounce(0, 998),
+        Room(1),
+        Announce(2, 977),
+        Announce(1, 910),
+        Announce(2, 183),
+        Refresh,
+        Room(2),
+        Withdraw(1),
+        FlipExport,
+        FlipExport,
+        Room(0),
+        Room(2),
+        Refresh,
+        Withdraw(2),
+        Refresh,
+        Announce(1, 820),
+        Announce(1, 638),
+        Announce(2, 766),
+        FlipExport,
+        Room(3),
+        Room(3),
+        Withdraw(2),
+        Heartbeat,
+        Heartbeat,
+        FlipExport,
+        Announce(2, 654),
+        Room(3),
+        Refresh,
+        Withdraw(0),
+        FlipExport,
+        Withdraw(2),
+    ];
+    converges(&Table::new(), 4, &first).unwrap();
+    converges(&Table::new(), 2, &second).unwrap();
+}
+
+/// Negative control for [`issue_702_a_route_back_after_a_refresh_is_sent_again`].
+#[test]
+fn the_issue_702_check_fails_when_changes_settle_during_a_refresh() {
+    let _on = mutants::activate(Mutant::RefreshLetsChangesSettle);
+    let failed =
+        std::panic::catch_unwind(issue_702_a_route_back_after_a_refresh_is_sent_again).is_err();
+    assert!(failed, "the #702 steps passed with changes settling");
 }
 
 /// Negative control for [`issue_700_a_prefix_is_not_pushed_twice_in_one_batch`]:

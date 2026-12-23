@@ -390,7 +390,12 @@ fn check_peer_state(wire: &proto::PeerState, p: &PeerState) {
         negotiated_role,
         originated_next_hop_v4,
         originated_next_hop_v6,
+        opened_without_capabilities,
     } = p;
+    assert_eq!(
+        *opened_without_capabilities,
+        wire.opened_without_capabilities
+    );
     assert_eq!(*peer_address, address(&wire.address));
     session_state(wire.session_state, *state);
     // A peer is never local, and UNSPECIFIED says there is no session. A
@@ -704,11 +709,12 @@ mod tests {
         };
         let good = PeerEvent::try_from(peer_wire.clone()).unwrap();
         check_peer_event(&peer_wire, &good);
-        let corruptions: [fn(&mut PeerState); 4] = [
+        let corruptions: [fn(&mut PeerState); 5] = [
             |p| p.address = "192.0.2.10".parse().unwrap(),
             |p| p.remote_as += 1,
             |p| p.originated_next_hop_v4 = OriginatedNextHop::Rewrite,
             |p| p.negotiated_role = None,
+            |p| p.opened_without_capabilities ^= true,
         ];
         let PeerEvent::Changed(peer) = &good else {
             panic!("{good:?}");

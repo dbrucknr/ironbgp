@@ -1,0 +1,22 @@
+# OpenBGPD (portable) built from the official release tarball, for the
+# head-to-head benchmark (tools/ironbgp-loadtest/HEADTOHEAD.md). Debian's
+# package is older; the release is pinned by version and SHA-256.
+FROM debian:bookworm-slim AS build
+ARG OPENBGPD_VERSION=9.3
+ARG OPENBGPD_SHA256=b43c172edc380f87171ef1cd137b4fce1cb8eec650b54b64f189a1ae52d21c72
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential pkg-config libevent-dev libmnl-dev ca-certificates wget \
+ && rm -rf /var/lib/apt/lists/*
+RUN wget -q "https://cdn.openbsd.org/pub/OpenBSD/OpenBGPD/openbgpd-${OPENBGPD_VERSION}.tar.gz" \
+ && echo "${OPENBGPD_SHA256}  openbgpd-${OPENBGPD_VERSION}.tar.gz" | sha256sum -c - \
+ && tar xf "openbgpd-${OPENBGPD_VERSION}.tar.gz" && cd "openbgpd-${OPENBGPD_VERSION}" \
+ && ./configure --prefix=/usr --sysconfdir=/etc --runstatedir=/run \
+ && make -j"$(nproc)" && make install
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends libevent-2.1-7 libevent-core-2.1-7 libmnl0 \
+ && rm -rf /var/lib/apt/lists/* \
+ && mkdir -p /var/empty /run \
+ && useradd --system --home-dir /var/empty --shell /usr/sbin/nologin _bgpd
+COPY --from=build /usr/sbin/bgpd /usr/sbin/bgpctl /usr/sbin/
+# -d: stay in the foreground and log to stderr.
+CMD ["bgpd", "-d", "-f", "/etc/bgpd.conf"]

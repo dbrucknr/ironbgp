@@ -1,4 +1,6 @@
 // daemon/route.rs — Route processing: import/export, propagation, MRAI, process_update.
+use ironbgp_sys::fib::OwnAddresses;
+
 #[allow(clippy::wildcard_imports)]
 use super::*;
 use ironbgp_rib::{RareAttrs, RareAttrsInterner};
@@ -357,6 +359,7 @@ impl DaemonState {
             rib.confederation_id,
             local_v4_addr,
             local_v6_addr,
+            self.own_addresses.current(),
             blackhole,
             &mut self.blackholes,
             wire,
@@ -491,6 +494,7 @@ impl DaemonState {
         // RCV/ADV counters.  `propagate_to_all_peers` already called
         // `sync_advertised`; the PeerEvent flushes that to the dashboard.
         self.emit_route_events(&affected);
+        self.emit_route_events_v6(&affected_v6);
         let _ = self.peer_tx.send(proto::PeerEvent {
             r#type: proto::PeerEventType::Changed as i32,
             peer: None,
@@ -639,7 +643,7 @@ impl DaemonState {
                 .iter()
                 .map(|&nlri| {
                     let propagate = |adj: &mut AdjRibOut<Ipv4Addr>| {
-                        propagate_prefix_replacing(
+                        let (decision, replaced) = propagate_prefix_replacing(
                             nlri,
                             loc_rib,
                             adj,
@@ -652,7 +656,17 @@ impl DaemonState {
                             local_next_hop,
                             next_hop_treatment,
                             v4_deferred,
-                        )
+                        );
+                        // #703: the peer may hold it stale.
+                        let in_table = loc_rib.best(&nlri).is_some();
+                        let decision = stale_window::withdraw_if_stale(
+                            peer_ip,
+                            adj,
+                            decision,
+                            in_table,
+                            v4_deferred,
+                        );
+                        (decision, replaced)
                     };
                     match mrai.as_deref_mut() {
                         Some(mrai) => {
@@ -805,7 +819,7 @@ impl DaemonState {
                 .iter()
                 .map(|&nlri| {
                     let propagate = |adj: &mut AdjRibOut<Ipv6Addr>| {
-                        propagate_prefix_v6_replacing(
+                        let (decision, replaced) = propagate_prefix_v6_replacing(
                             nlri,
                             loc_rib_v6,
                             adj,
@@ -818,7 +832,17 @@ impl DaemonState {
                             local_ipv6,
                             next_hop_treatment,
                             v6_deferred,
-                        )
+                        );
+                        // #703: the peer may hold it stale.
+                        let in_table = loc_rib_v6.best(&nlri).is_some();
+                        let decision = stale_window::withdraw_if_stale(
+                            peer_ip,
+                            adj,
+                            decision,
+                            in_table,
+                            v6_deferred,
+                        );
+                        (decision, replaced)
                     };
                     match mrai.as_deref_mut() {
                         Some(mrai) => {
@@ -1045,6 +1069,7 @@ pub(super) fn process_update(
     confederation_id: Option<u32>,
     local_v4_addr: Option<Ipv4Addr>,
     local_v6_addr: Option<Ipv6Addr>,
+    own_addresses: &Arc<OwnAddresses>,
     blackhole: &PeerBlackhole,
     books: &mut BlackholeBooks,
     wire: family_gate::WireShape,
@@ -1368,7 +1393,8 @@ pub(super) fn process_update(
     // `IngressDrop::disposition` for which reasons remove the route from the
     // Adj-RIB-In (treat-as-withdraw) and which keep the ineligible
     // replacement there. Withdrawals in this UPDATE are unaffected.
-    let gate = IngressGate::new(local_as, confederation_id, local_v4_addr, local_v6_addr);
+    let gate = IngressGate::new(local_as, confederation_id, local_v4_addr, local_v6_addr)
+        .with_own_addresses(own_addresses);
     let as_path_drop = gate.check_as_path(&as_path);
     if let Some(drop) = as_path_drop
         && (!msg.announced.is_empty() || !mp_v4_announced.is_empty() || !mp_v6_announced.is_empty())
@@ -1893,6 +1919,7 @@ pub(super) fn handle_update(
         confederation_id,
         local_v4_addr,
         local_v6_addr,
+        &Arc::default(),
         &PeerBlackhole::denied(),
         &mut BlackholeBooks::default(),
         wire,
