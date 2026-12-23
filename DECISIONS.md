@@ -8926,9 +8926,9 @@ filter (`nest/rt-attr.c`, `nest/rt-table.c`). Only the approach is taken from it
    peer type, the peer's BGP Identifier and the rare attributes. It is held as
    `Arc<RouteAttrs>`.
 2. **No route object in the tables.** An Adj-RIB-In entry is the prefix, the record and
-   whether the route is stale. A Loc-RIB candidate is the peer index and the record. Both fit
-   in the 16 bytes an IPv4 entry takes today with a pointer to a `Route`, so the whole
-   `Route` allocation goes, not only the repeated part of it.
+   whether the route is stale. A Loc-RIB candidate is the peer index, the record and whether
+   the route is stale. Both fit in the 16 bytes an IPv4 entry takes today with a pointer to a
+   `Route`, so the whole `Route` allocation goes, not only the repeated part of it.
 3. **A stored record is never changed.** Tables give out a `RouteRef`: a small `Copy` view
    with the prefix and read access to the record. There is no `&mut` to a stored record and
    no `Arc::make_mut` on one. Code that changes a route (import policy, export) builds an
@@ -8936,15 +8936,22 @@ filter (`nest/rt-attr.c`, `nest/rt-table.c`). Only the approach is taken from it
    stays as the type for building and editing.
 4. **Staleness is per route, never in the record.** `mark_all_stale` writes it for one
    peer's routes (RFC 4724 §4.2). In a shared record it would copy a record for each route,
-   or mark routes that are not that peer's.
-5. **The time of receipt is not stored.** Nothing in the daemon reads `received_at` from a
-   table. It is part of the Adj-RIB-Out's set key today, so equal attributes received in
-   different seconds are held as different sets. It stays on `Route` for library users.
-   Before removing it, the first PR confirms that no API or export returns it.
+   or mark routes that are not that peer's. Both tables keep it beside the record: selection
+   ignores it, but a candidate installed from a stale route carries it today.
+5. **The daemon's tables do not store the time of receipt.** Nothing in the daemon reads
+   `received_at` from a table. It is part of the Adj-RIB-Out's set key today, so equal
+   attributes received in different seconds are held as different sets. The BMP library does
+   offer it: its view returns the monitoring message's time through its public `AdjRibIn`
+   tables. So the view must keep those times itself, and a caller must still be able to read
+   them, as `the_per_peer_timestamp_becomes_the_routes_receive_time` checks today. The time
+   leaves the Adj-RIB-In only in the PR that gives the view its own.
 6. **Which records are shared.** Originated routes: one record per distinct value, by lookup,
-   as their rare attributes are now. Received routes: one per UPDATE, which needs no lookup.
-   Whether received records are also shared across UPDATEs by a daemon-wide lookup after
-   import policy, as BIRD does, is decided by measurement (Gates, 3).
+   as their rare attributes are now. Received routes: one per distinct set of attributes within
+   an UPDATE, which needs no lookup. That is not always one per UPDATE: IPv4 routes in the
+   NLRI field, IPv4 routes in MP_REACH_NLRI and IPv6 routes each have their own next hop, and
+   import policy can split any of them further. Whether received records are also shared
+   across UPDATEs by a daemon-wide lookup after import policy, as BIRD does, is decided by
+   measurement (Gates, 4).
 
 ### What must not change
 
@@ -8954,7 +8961,7 @@ Selection, what is stored and what is sent. In particular:
   destructuring, so a new field does not compile until it is placed.
 - Replacing or withdrawing one route leaves every other route of its record as it was.
 - A replaced record is freed when its last route goes; a lookup table's own reference does
-  not keep it beyond the bound ADR-025 sets.
+  not keep it beyond the bound ADR-104 sets.
 - The work done under the state lock for one UPDATE does not grow with the size of the table
   or of the record's sharing.
 
@@ -8975,27 +8982,33 @@ Selection, what is stored and what is sent. In particular:
 1. **Reads go through accessors and `RouteRef`.** No storage change and no behaviour change.
    Also `received_at` out of the Adj-RIB-Out's key.
 2. **Loc-RIB and Adj-RIB-In store records.** Originated records by lookup, received ones per
-   UPDATE.
+   distinct set within an UPDATE. The BMP view keeps its own times.
 3. **Received records across UPDATEs**, only if measurement supports it.
 
 ### Gates
 
 1. **Old against new.** The current storage is kept as a test-only model. Random announcements,
    withdrawals, replacements, policy changes, session losses with and without Graceful
-   Restart, and End-of-RIBs run through both, for both families. The Adj-RIBs-In, candidates,
-   best routes and the UPDATEs sent must be equal.
+   Restart, and End-of-RIBs run through both, for both families, with UPDATEs that carry
+   IPv4 routes in both encodings and IPv6 routes, under different next hops. The
+   Adj-RIBs-In, candidates, best routes and the UPDATEs sent must be equal.
 2. **Mutants that must fail a test:** each field of the record left out of the key; a record
-   edited in place; staleness kept in the record; a withdrawal that frees a record still in
-   use.
-3. **Memory, before and after:** 2.9M originated routes; full tables from 1, 4 and 8 peers;
+   edited in place; staleness kept in the record, and staleness lost from a candidate; one
+   record for a whole UPDATE whatever its next hops; a withdrawal that frees a record still
+   in use; a record kept after its last route has gone.
+3. **Records are freed.** After routes are withdrawn or replaced, pending outbound work is
+   sent, snapshots are dropped and changes stop, only records in use remain, within the sweep
+   and settle bound of ADR-104. The memory comparison alone would not show a leak smaller
+   than the saving.
+4. **Memory, before and after:** 2.9M originated routes; full tables from 1, 4 and 8 peers;
    the same tables after long churn in one-prefix UPDATEs; and with an import policy that
    changes attributes. None may use more than before.
-4. **Speed, before and after:** converge time and CPU for the same tables, and lock hold
+5. **Speed, before and after:** converge time and CPU for the same tables, and lock hold
    times.
-5. **Against other daemons:** the reference scenarios give the same result as before, with new
+6. **Against other daemons:** the reference scenarios give the same result as before, with new
    ones in which routes that share attributes are changed, replaced and withdrawn one at a
    time.
-6. **A 15-minute soak** with the `invariants` checks, then the owner's lab. Drift from churn
+7. **A 15-minute soak** with the `invariants` checks, then the owner's lab. Drift from churn
    shows only with time, so the count of records and of routes is exported as a metric.
 
 ### Consequences
