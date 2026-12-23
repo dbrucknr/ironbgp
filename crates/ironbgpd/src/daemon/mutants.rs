@@ -391,6 +391,33 @@ pub(crate) enum Mutant {
     /// subscription too, instead of leaving it to the pending prefixes.
     WatchWalkSendsPending,
 
+    // daemon/mrai.rs (#180)
+    /// `MraiTracker::decide` passes every decision through at once, as before
+    /// #180: only the route-change paths in `route.rs` are gated, so a lost
+    /// session's replacement, the Graceful Restart paths and a walk's visits
+    /// are neither held nor recorded.
+    MraiOnChangesOnly,
+    /// The MRAI stamp is taken when an announcement is decided, not when its
+    /// UPDATE is handed to the session (Codex review of #180).
+    MraiStampsAtDecision,
+    /// A ROUTE-REFRESH's repeat of the route a peer holds starts the MRAI
+    /// interval again, so a change held meanwhile waits for as long as the
+    /// peer keeps asking.
+    MraiResendRestartsInterval,
+    // daemon/stale_window.rs
+    /// The window for stale withdrawals opens whatever our own OPEN says of
+    /// Graceful Restart: only the peer's capability and the F bit count.
+    StaleWindowIgnoresOurCapability,
+    /// A change that leaves the table with no route for a prefix the peer may
+    /// hold stale owes nothing, as before #703: End-of-RIB removes it.
+    StaleWithdrawalSuppressed,
+    /// A session's window opens with no bound on the withdrawals of stale
+    /// routes it owes.
+    StaleWithdrawalsUnbounded,
+    /// The window stays open after End-of-RIB: withdrawals of stale routes are
+    /// still owed when the peer holds none.
+    StaleWindowNeverCloses,
+
     // daemon/startup_gate.rs
     /// The replay timeout lets End-of-RIB go, as before ADR-062.
     EndOfRibAtTimeout,

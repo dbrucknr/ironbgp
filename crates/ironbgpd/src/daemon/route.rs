@@ -555,7 +555,7 @@ impl DaemonState {
                 .iter()
                 .map(|&nlri| {
                     let propagate = |adj: &mut AdjRibOut<Ipv4Addr>| {
-                        propagate_prefix_replacing(
+                        let (decision, replaced) = propagate_prefix_replacing(
                             nlri,
                             loc_rib,
                             adj,
@@ -568,7 +568,17 @@ impl DaemonState {
                             local_next_hop,
                             next_hop_treatment,
                             v4_deferred,
-                        )
+                        );
+                        // #703: the peer may hold it stale.
+                        let in_table = loc_rib.best(&nlri).is_some();
+                        let decision = stale_window::withdraw_if_stale(
+                            peer_ip,
+                            adj,
+                            decision,
+                            in_table,
+                            v4_deferred,
+                        );
+                        (decision, replaced)
                     };
                     match mrai.as_deref_mut() {
                         Some(mrai) => {
@@ -721,7 +731,7 @@ impl DaemonState {
                 .iter()
                 .map(|&nlri| {
                     let propagate = |adj: &mut AdjRibOut<Ipv6Addr>| {
-                        propagate_prefix_v6_replacing(
+                        let (decision, replaced) = propagate_prefix_v6_replacing(
                             nlri,
                             loc_rib_v6,
                             adj,
@@ -734,7 +744,17 @@ impl DaemonState {
                             local_ipv6,
                             next_hop_treatment,
                             v6_deferred,
-                        )
+                        );
+                        // #703: the peer may hold it stale.
+                        let in_table = loc_rib_v6.best(&nlri).is_some();
+                        let decision = stale_window::withdraw_if_stale(
+                            peer_ip,
+                            adj,
+                            decision,
+                            in_table,
+                            v6_deferred,
+                        );
+                        (decision, replaced)
                     };
                     match mrai.as_deref_mut() {
                         Some(mrai) => {
