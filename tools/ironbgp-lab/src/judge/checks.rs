@@ -4029,6 +4029,67 @@ mod tests {
         );
     }
 
+    /// The same removal, judged at the router: End-of-RIB stands in for it
+    /// only if the router's table, read at the end, is seen without the
+    /// route. `speaker-outage` failed here when its churn after the outage
+    /// announced a removed prefix again: the read then says nothing about
+    /// whether the route ever left. The three defects below are what the
+    /// verdict must keep catching in that scenario.
+    #[test]
+    fn a_removal_left_to_end_of_rib_needs_the_final_read() {
+        let base = || {
+            let mut g = GrFix::new();
+            untold(&mut g.c, "198.18.0.2/32");
+            g
+        };
+        let r = base().run();
+        assert_eq!(failed(&r), Vec::<&str>::new(), "{r:#?}");
+
+        // Announced again after End-of-RIB (33.7), before the read.
+        let mut g = base();
+        g.c.ask(
+            33.9,
+            What::Announce {
+                prefix: n("198.18.0.2/32"),
+                attrs: a(2),
+            },
+        );
+        g.c.send(34.0, 1, "198.18.0.2/32", Some(&a(2)));
+        g.c.hold("198.18.0.2/32", &a(2));
+        let r = g.run();
+        assert_eq!(failed(&r), vec!["judge.latency.session_end.ipv4"]);
+        let c = &r["judge.latency.session_end.ipv4"];
+        assert!(c.reason.contains("unconfirmed"), "{}", c.reason);
+
+        // The router kept the route past End-of-RIB.
+        let mut g = base();
+        g.c.hold("198.18.0.2/32", &a(1));
+        let r = g.run();
+        let c = &r["judge.latency.session_end.ipv4"];
+        assert!(!c.pass, "{r:#?}");
+        assert!(c.reason.contains("still held it"), "{}", c.reason);
+
+        // No End-of-RIB: nothing removed it.
+        let mut g = base();
+        g.drop_eor(1, Family::Ipv4);
+        let r = g.run();
+        assert!(!r["judge.latency.wire.ipv4"].pass, "{r:#?}");
+
+        // A withdrawal the daemon was told of on the new session and never
+        // sent: no session's end stands in for it.
+        let mut g = base();
+        g.c.ask(
+            34.5,
+            What::Withdraw {
+                prefix: n("198.18.0.1/32"),
+            },
+        );
+        let r = g.run();
+        let c = &r["judge.latency.wire.ipv4"];
+        assert!(!c.pass, "{r:#?}");
+        assert!(c.reason.contains("never"), "{}", c.reason);
+    }
+
     /// `outage-reconcile`: two removals decided in the outage (one per
     /// family) and asked for again at 33.55, once session 1 is up and before
     /// its End-of-RIB (33.7). ADR-103: "One that withdraws such prefixes
