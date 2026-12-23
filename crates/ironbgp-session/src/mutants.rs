@@ -26,6 +26,11 @@ pub(crate) enum Mutant {
     /// whose OPEN carried any Graceful Restart capability, as before #531:
     /// one with no family, or whose last instance lists none, included.
     CollisionOverrideOnAnyGracefulRestart,
+    /// Every event that a `LineBudget` bounds is logged in full, as before
+    /// #596 and #651.
+    LinesUnbounded,
+    /// A connection the session or the listener refuses is not counted.
+    RefusalUncounted,
 }
 
 #[cfg(test)]

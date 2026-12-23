@@ -107,6 +107,9 @@ The ones to graph first:
 | `ironbgpd_bgp_session_without_capabilities` | `peer` | 1 while a session is up without BGP capabilities, because the peer refused them: IPv4 unicast only, no IPv6. `ironbgp peer get` says so too |
 | `ironbgpd_bgp_sessions_terminated_total` | `peer`, `reason` | why sessions ended: `unclean`, `notification` (the peer sent one), `notification_sent`, `operator_stop`, `send_hold_timer_expired` |
 | `ironbgp_session_malformed_attributes_total` | `peer`, `type_code`, `action` | malformed path attributes the decoder found in the peer's UPDATEs (RFC 7606), every one, also those [not logged](logging.md#malformed-updates). `type_code` is the attribute's number, or `other` for one the daemon does not know; `action` is `treat_as_withdraw`, `attribute_discard` or `session_reset`. No series until one is found |
+| `ironbgpd_bgp_routes_refused_total` | `peer`, `reason` | announced routes that could not be used because of what their UPDATE said, every one, also those [not logged](logging.md#refused-routes-and-connections). `reason` is `missing_attribute` (RFC 7606 §3(d)), `as_zero` (RFC 7607), `as_set` (RFC 9774), `as_loop`, `confed_as_path` (RFC 5065 §5), `next_hop_invalid`, `next_hop_own_address` (RFC 4271 §6.3), `blackhole_denied` (RFC 7999 §3.3). Routes your import policy rejects are not among them. No series until the first |
+| `ironbgp_session_connections_refused_total` | `peer`, `reason` | connections from a configured peer that did not become its session's, every one, also those [not logged](logging.md#refused-routes-and-connections). `reason` is `tcp_md5` (the listener does not hold the peer's key, or it had just changed), `ttl`, `already_established`, and for a second connection beside the session's own `open` (its first message was not an acceptable OPEN), `open_timeout`, `peer_notification` (the peer closed it with one) and `collision` (it lost, RFC 4271 §6.8). An occasional `collision` is normal. No series until the first |
+| `ironbgp_session_unauthenticated_connections_total` | `peer` | inbound connections accepted without the TCP MD5 configured for the peer, because this host cannot enforce it and `tcp_md5_enforcement` is `best-effort` |
 | `ironbgpd_bgp_adj_rib_in_prefixes` / `_adj_rib_out_prefixes` | `peer` | routes received from / sent to each peer |
 | `ironbgpd_bgp_loc_rib_prefixes`, `ironbgpd_bgp_originated_routes` | `afi` | best routes; routes this daemon originates |
 | `ironbgpd_originated_route_limit` | `afi` | `max_originated_routes_v4`/`_v6`; no series for a family without a limit |
@@ -141,7 +144,8 @@ Not every series exists from the start:
   `_adj_rib_in_prefixes` and `_adj_rib_out_prefixes` at zero from the moment it is configured. Its
   other series (terminations, UPDATE counts, outbound backlog,
   `ironbgpd_bgp_ipv6_next_hop_missing`, …) appear with the first event that
-  sets them. Per-peer series are zeroed, not removed, when a peer is removed.
+  sets them. When a peer is removed, all its series are removed with it; if it is added again,
+  its counters start from zero.
 - `ironbgpd_sessions_held`, `ironbgpd_replay_incomplete` and
   `ironbgpd_replay_incomplete_seconds` exist only when `replay_timeout` is
   set; without it there is no hold and no series. An alert on them is silent,

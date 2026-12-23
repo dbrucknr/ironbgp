@@ -21,7 +21,7 @@ use ironbgp_rib::oracle::NextHopOracle;
 use ironbgp_rib::{LocRib, PeerId, best_path::next_hop_resolves};
 use ironbgp_types::{AfiSafi, IpAddress, Nlri};
 
-use super::family_gate::{DiscardLog, LogLine, SUMMARY_INTERVAL};
+use super::family_gate::{DiscardLog, FamilyLabel, LogLine, SUMMARY_INTERVAL};
 
 /// For each originated prefix whose kernel route the daemon last asked to be a
 /// learned one: the peer that sent it.
@@ -97,7 +97,7 @@ impl Displacements {
             } else {
                 "ipv4"
             });
-            match self.log.note(peer.ip(), family, 1, now) {
+            match self.log.count(peer.ip(), FamilyLabel::of(family), 1, now) {
                 LogLine::First => tracing::warn!(
                     prefix = %nlri,
                     peer = %peer.ip(),

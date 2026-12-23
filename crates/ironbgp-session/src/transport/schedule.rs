@@ -44,10 +44,13 @@ pub(super) enum Timer {
     /// The summary of the malformed path attributes not logged one by one
     /// (`MalformedLog`).
     MalformedSummary,
+    /// The summary of the refused connections not logged one by one
+    /// (`RefusalLog`).
+    RefusalSummary,
 }
 
 impl Timer {
-    pub(super) const ALL: [Self; 9] = [
+    pub(super) const ALL: [Self; 10] = [
         Self::SendHold,
         Self::SendHoldCheck,
         Self::Keepalive,
@@ -57,6 +60,7 @@ impl Timer {
         Self::CandidateOpen,
         Self::CloseFlush,
         Self::MalformedSummary,
+        Self::RefusalSummary,
     ];
 }
 
@@ -354,7 +358,7 @@ mod tests {
     fn a_zero_interval_rearm_can_delay_an_overdue_timer_by_one_turn() {
         let base = Instant::now();
         let mut d = Deadlines::default();
-        for (t, off) in Timer::ALL.into_iter().zip([6, 6, 6, 0, 0, 0, 0, 0, 96]) {
+        for (t, off) in Timer::ALL.into_iter().zip([6, 6, 6, 0, 0, 0, 0, 0, 0, 96]) {
             d.arm(t, at(base, off));
         }
         assert_eq!(

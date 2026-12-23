@@ -294,31 +294,45 @@ struct Pending {
     prefixes: u64,
 }
 
-/// The log rate limit for discards: the first per session and family label,
-/// then at most one summary per [`SUMMARY_INTERVAL`]. Keyed by the bounded
-/// [`FamilyLabel`], so a peer cycling through AFI/SAFI pairs adds at most
-/// five entries per peer.
-#[derive(Debug, Default)]
-pub(crate) struct DiscardLog {
-    pending: HashMap<(IpAddr, FamilyLabel), Pending>,
+/// Discards that no line has told of, taken by [`DiscardLog::take_due`] or
+/// [`DiscardLog::take_peer`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Summary<K> {
+    pub(crate) peer: IpAddr,
+    pub(crate) key: K,
+    pub(crate) parts: u64,
+    pub(crate) prefixes: u64,
+}
+
+/// The log rate limit for discards: the first per peer and key, then at most
+/// one summary per [`SUMMARY_INTERVAL`]. The key comes from a small closed set,
+/// so that the peer cannot add entries: here the bounded [`FamilyLabel`], so a
+/// peer cycling through AFI/SAFI pairs adds at most five.
+#[derive(Debug)]
+pub(crate) struct DiscardLog<K = FamilyLabel> {
+    pending: HashMap<(IpAddr, K), Pending>,
+}
+
+impl<K> Default for DiscardLog<K> {
+    fn default() -> Self {
+        Self {
+            pending: HashMap::new(),
+        }
+    }
 }
 
 impl DiscardLog {
     /// Records `discard` from `peer` at `now` and says what to log.
     pub(crate) fn record(&mut self, peer: IpAddr, discard: Discard, now: Instant) -> LogLine {
-        self.note(peer, discard.family, discard.prefixes, now)
+        self.count(peer, FamilyLabel::of(discard.family), discard.prefixes, now)
     }
+}
 
-    /// [`record`](Self::record) for any event about `prefixes` prefixes of
-    /// `peer` and `family`.
-    pub(crate) fn note(
-        &mut self,
-        peer: IpAddr,
-        family: AfiSafi,
-        prefixes: usize,
-        now: Instant,
-    ) -> LogLine {
-        let key = (peer, FamilyLabel::of(family));
+impl<K: Copy + Eq + std::hash::Hash> DiscardLog<K> {
+    /// Records one discarded part from `peer`, naming `prefixes` prefixes, at
+    /// `now` and says what to log.
+    pub(crate) fn count(&mut self, peer: IpAddr, key: K, prefixes: usize, now: Instant) -> LogLine {
+        let key = (peer, key);
         let prefixes = prefixes as u64;
         let Some(p) = self.pending.get_mut(&key) else {
             self.pending.insert(
@@ -344,6 +358,45 @@ impl DiscardLog {
         p.parts = 0;
         p.prefixes = 0;
         line
+    }
+
+    /// The summaries due at `now` though nothing more was discarded, for the
+    /// caller to log. A key that has been quiet for an interval is forgotten,
+    /// so its next discard is a first one again.
+    pub(crate) fn take_due(&mut self, now: Instant) -> Vec<Summary<K>> {
+        let mut due = vec![];
+        self.pending.retain(|&(peer, key), p| {
+            if now.saturating_duration_since(p.logged_at) < SUMMARY_INTERVAL {
+                return true;
+            }
+            if p.parts == 0 {
+                return false;
+            }
+            due.push(Summary {
+                peer,
+                key,
+                parts: std::mem::take(&mut p.parts),
+                prefixes: std::mem::take(&mut p.prefixes),
+            });
+            p.logged_at = now;
+            true
+        });
+        due
+    }
+
+    /// Forgets `peer`, and returns what no line has told of, for the caller to
+    /// log.
+    pub(crate) fn take_peer(&mut self, peer: IpAddr) -> Vec<Summary<K>> {
+        self.pending
+            .extract_if(|(ip, _), _| *ip == peer)
+            .filter(|(_, p)| p.parts > 0)
+            .map(|((peer, key), p)| Summary {
+                peer,
+                key,
+                parts: p.parts,
+                prefixes: p.prefixes,
+            })
+            .collect()
     }
 
     /// Forgets `peer`, so that its next session logs its first discard again.
