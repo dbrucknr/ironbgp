@@ -302,7 +302,7 @@ is handled as the table below says.
 | Subsystem | Required when | Otherwise |
 |---|---|---|
 | Event loop, command processor, management server, health listener (if configured) | always | |
-| BGP listeners | at least one | one of the two down is degraded |
+| BGP listeners | at least one | one of the two down is degraded. One that is only without a socket is retried, also when it is the last: not ready, not an exit |
 | Kernel FIB | `[daemon] fib_required = true` | degraded |
 | RPKI | `[daemon.rpki] reject_invalid = true` | without rejection: degraded; not configured: no requirement |
 | Metrics exporter, peer session tasks | never | degraded |
@@ -336,6 +336,7 @@ Startup failures are coded `management_server_bind_failed`,
 | Prefixes whose latest kernel write failed | `kernel_fib_routes_not_applied` | FIB required |
 | FIB optional and the route writer could not be opened | `kernel_fib_unavailable` | never |
 | Kernel route changes cannot be recorded, so none are made | `kernel_fib_journal_unwritable` | routes are installed (`fib_install`) |
+| A BGP listener could not be bound again after a TCP MD5 key change; retried every 100 ms (#312) | `bgp_listener_ipv4_down`, `bgp_listener_ipv6_down` | no other BGP listener accepts |
 | RPKI holds no usable data: not synchronized, expired (RFC 8210 §6) or flushed (§5.1) | `rpki_data_unavailable` | RPKI required |
 | RPKI cache disconnected | `rpki_cache_disconnected` | never; usable data is retained |
 | `forwarding_state_after_restart` is on but its record's directory cannot be written, so every restart clears the F bit (ADR-027); found at startup | `planned_restart_record_unwritable` | never |

@@ -67,7 +67,7 @@ the next start removes them). Run it under systemd with
 | `rpki_data_unavailable` | not ready when RPKI rejects invalid routes | no usable validation data | |
 | `rpki_cache_disconnected` | degraded | the RTR cache is unreachable; data is kept while still usable | |
 | `rpki_client_stopped`, `rpki_reevaluation_stopped` | degraded (the process exits instead when RPKI rejects invalid routes) | the RTR client, or the task that re-evaluates imported routes after an RPKI change, has ended | |
-| `bgp_listener_ipv4_down` / `bgp_listener_ipv6_down` | degraded | one of the two BGP listeners is gone | |
+| `bgp_listener_ipv4_down` / `bgp_listener_ipv6_down` | degraded; not ready when no BGP listener accepts | nobody can connect to us over that address family; we still dial, and sessions stay up. Either it could not be bound at startup or its task ended (until a restart), or it could not be bound again after a TCP MD5 key change (retried every 100 ms, and cleared when it is) | [Troubleshooting](troubleshooting.md) |
 | `peer_session_task_dead` | degraded | a peer's session task died and is being replaced after a backoff (ADR-032) | |
 | `metrics_exporter_down` | degraded | `/metrics` is gone | |
 | `planned_restart_record_unwritable`, `_stuck`, `_not_a_file`, `_not_durable` | degraded | the planned-restart record of ADR-027 could not be used, so this start cleared the Forwarding State bit | [Troubleshooting](troubleshooting.md#degraded-start-after-a-planned-restart) |
@@ -133,6 +133,8 @@ The ones to graph first:
 | `ironbgpd_bgp_ipv4_next_hop_missing` | `peer` | 1 while a session that negotiated IPv4 unicast has no IPv4 local address of ours (a session over IPv6): IPv4 routes that need our address as next hop are not sent to it. The BGP Identifier is not used in its place (ADR-076, #686) |
 | `ironbgpd_rpki_answer_records`, `ironbgpd_rpki_answer_records_limit` | — | the most records one RTR answer has carried since start, and the most it may (`max_answer_records`); past it an answer is refused |
 | `ironbgpd_task_failures_total` | `task` | long-lived tasks lost |
+| `ironbgpd_bgp_listener_bind_failures_total` | `afi` | failed attempts to bind the BGP listener again after a TCP MD5 key change, about ten a second while it lasts. Also shows an outage too short for `ironbgpd_health_degraded`, which is refreshed once a second |
+| `ironbgpd_bgp_accept_errors_total` | `afi` | failed accepts on a BGP listener that is up, for example at the process's descriptor limit |
 | `ironbgpd_state_lock_hold_seconds`, `ironbgpd_state_lock_wait_seconds` | `kind` | histograms of how long the routing state was held and waited for |
 | `ironbgpd_originated_store_journal_wait_seconds` | `kind` | with `forwarding_state_after_crash = "store"`, how long a single `OriginateRoute` (`grpc_originate`) or `WithdrawOriginatedRoute` (`grpc_withdraw`) waited for the originated-route store's lock: at most one hold of a withdraw batch, or one write of an origination batch (#523, ADR-088) |
 | `ironbgpd_originated_store_syncs_total` | — | with `forwarding_state_after_crash = "store"`, flushes (`fdatasync`) of the originated-route store finished. One flush covers every write made before it began (group commit, ADR-088); a change is answered once one covers it |
