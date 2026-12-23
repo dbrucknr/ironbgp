@@ -246,3 +246,111 @@ fn stop_and_notification_cancel_the_retry_left_by_an_error() {
         );
     }
 }
+
+fn cease(subcode: CeaseError) -> NotificationMessage {
+    NotificationMessage {
+        error: NotificationError::Cease(subcode),
+        data: vec![],
+    }
+}
+
+/// [`drive`], also to Active: a session whose first dial failed.
+fn drive_before_established(state: State) -> Fsm {
+    if state != State::Active {
+        return drive(config(), state);
+    }
+    let mut fsm = drive(config(), State::Connect);
+    fsm.process(FsmInput::TcpFailed);
+    assert_eq!(fsm.state(), State::Active);
+    fsm
+}
+
+const BEFORE_ESTABLISHED: [State; 4] = [
+    State::Connect,
+    State::Active,
+    State::OpenSent,
+    State::OpenConfirm,
+];
+
+/// `AutomaticStop` (Event 8) before Established (issue #173).
+///
+/// RFC 4271 §8.2.2, Connect and Active, "In response to any other events
+/// (Events 8, 10-11, 13, 19, 23, 25-28)": "if the `ConnectRetryTimer` is
+/// running, stops and resets the `ConnectRetryTimer` (sets to zero)", "releases
+/// all BGP resources", "drops the TCP connection", "changes its state to Idle".
+/// No NOTIFICATION is listed.
+///
+/// `OpenSent` and `OpenConfirm`: "sends the NOTIFICATION with a Cease", "sets
+/// the `ConnectRetryTimer` to zero", "releases all [the] BGP resources", "drops
+/// the TCP connection", "changes its state to Idle". The resources are the
+/// timers those states run: the `HoldTimer`, and in `OpenConfirm` the
+/// `KeepaliveTimer`. The restart is §8.1.1's `IdleHoldTime`. No session was
+/// Established, so none is reported terminated.
+#[test]
+fn automatic_stop_before_established_drops_the_connection_and_retries() {
+    let reset = cease(CeaseError::OutOfResources);
+    let notification = FsmOutput::SendMessage(BgpMessage::Notification(reset.clone()));
+    let expected = |state| match state {
+        State::Connect | State::Active => vec![
+            FsmOutput::StopConnectRetryTimer,
+            FsmOutput::CloseTcpConnection,
+            FsmOutput::StartIdleHoldTimer,
+        ],
+        State::OpenSent => vec![
+            FsmOutput::StopHoldTimer,
+            notification.clone(),
+            FsmOutput::CloseTcpConnection,
+            FsmOutput::StartIdleHoldTimer,
+        ],
+        State::OpenConfirm => vec![
+            FsmOutput::StopHoldTimer,
+            FsmOutput::StopKeepaliveTimer,
+            notification.clone(),
+            FsmOutput::CloseTcpConnection,
+            FsmOutput::StartIdleHoldTimer,
+        ],
+        other => unreachable!("{other:?}"),
+    };
+    for state in BEFORE_ESTABLISHED {
+        let mut fsm = drive_before_established(state);
+        let out = fsm.process(FsmInput::AutomaticStop(reset.clone()));
+        assert_eq!(out, expected(state), "{state:?}");
+        assert_eq!(fsm.state(), State::Idle, "{state:?}");
+        // What it knew of the peer went with the connection.
+        assert_eq!(fsm.peer_bgp_id(), None, "{state:?}");
+        // §8.1.3 Event 13: the hold ends in a start.
+        fsm.process(FsmInput::IdleHoldTimerExpired);
+        assert_eq!(fsm.state(), State::Connect, "{state:?}");
+    }
+}
+
+/// A stop the caller wants to last does, in either order with an
+/// `AutomaticStop`: after it, the stop cancels the restart it scheduled; before
+/// it, §8.2.2 Idle, "`AutomaticStop` (Event 8) event are ignored in the Idle
+/// state", so nothing is scheduled. A prefix limit's latch is
+/// `NotificationToSend`, an operator's stop `ManualStop`.
+#[test]
+fn a_lasting_stop_holds_whichever_side_of_an_automatic_stop_it_falls() {
+    let reset = || FsmInput::AutomaticStop(cease(CeaseError::OutOfResources));
+    for state in BEFORE_ESTABLISHED {
+        for stop in [
+            FsmInput::ManualStop,
+            FsmInput::NotificationToSend(cease(CeaseError::MaximumNumberOfPrefixesReached)),
+        ] {
+            let label = format!("{state:?} / {stop:?}");
+            let mut fsm = drive_before_established(state);
+            assert!(schedules_restart(&fsm.process(reset())), "{label}");
+            assert_eq!(
+                fsm.process(stop.clone()),
+                vec![FsmOutput::StopIdleHoldTimer],
+                "{label}"
+            );
+            assert_eq!(fsm.state(), State::Idle, "{label}");
+
+            let mut fsm = drive_before_established(state);
+            assert!(!schedules_restart(&fsm.process(stop)), "{label}");
+            assert!(fsm.process(reset()).is_empty(), "{label}");
+            assert_eq!(fsm.state(), State::Idle, "{label}");
+        }
+    }
+}

@@ -302,9 +302,10 @@ pub enum FsmInput {
     /// closes a connection the same way ("no NOTIFICATION message should be
     /// sent -- the previous TCP session is simply closed").
     CloseWithoutNotification,
-    /// The local system tears down an Established session by its own logic:
-    /// send the given NOTIFICATION, close, and reconnect after the
-    /// `IdleHoldTimer`.
+    /// The local system tears down the connection by its own logic: send the
+    /// given NOTIFICATION if an OPEN has gone out, close, and reconnect after
+    /// the `IdleHoldTimer`. Applies in every state but Idle, where §8.2.2 says
+    /// it is ignored, so a restart already pending there stands.
     ///
     /// This covers an RFC 4271 §8.1.2 Event 8 (`AutomaticStop`) that should be
     /// retried, such as running out of room to send to the peer, and an UPDATE
@@ -316,7 +317,8 @@ pub enum FsmInput {
     /// maximum-prefix limit, is [`FsmInput::NotificationToSend`].
     ///
     /// The full [`NotificationMessage`] is carried so the data field is
-    /// preserved verbatim.
+    /// preserved verbatim. Before Established it should be a Cease, which is
+    /// what §8.2.2 has [`State::OpenSent`] and [`State::OpenConfirm`] send.
     AutomaticStop(crate::message::NotificationMessage),
     /// An UPDATE with a malformed path attribute was received, together with
     /// its RFC 7606 recovery decision.
@@ -856,7 +858,8 @@ impl Fsm {
             // (UpdateMsgErr) are handled here for every recovery outcome.
             // Events 21 and 22 too: no NOTIFICATION without
             // `SendNOTIFICATIONwithoutOPEN`.
-            FsmInput::MessageReceived(BgpMessage::Update(_))
+            FsmInput::AutomaticStop(_)
+            | FsmInput::MessageReceived(BgpMessage::Update(_))
             | FsmInput::MalformedUpdate(_)
             | FsmInput::DecodeFailed(_) => self.drop_and_restart_pre_open(),
             _ => vec![],
@@ -879,7 +882,8 @@ impl Fsm {
             | FsmInput::CloseWithoutNotification => self.do_stop_pre_open(),
             // RFC 4271 §8.2.2 Active: "In response to any other event
             // (Events 8, 10-11, 13, 19, 23, 25-28)" — as Connect above.
-            FsmInput::MessageReceived(BgpMessage::Update(_))
+            FsmInput::AutomaticStop(_)
+            | FsmInput::MessageReceived(BgpMessage::Update(_))
             | FsmInput::MalformedUpdate(_)
             | FsmInput::DecodeFailed(_) => self.drop_and_restart_pre_open(),
             _ => vec![],
@@ -992,6 +996,19 @@ impl Fsm {
                     FsmOutput::StopHoldTimer,
                     FsmOutput::SendMessage(BgpMessage::Notification(msg)),
                     FsmOutput::CloseTcpConnection,
+                ]
+            }
+            // RFC 4271 §8.2.2 OpenSent, Event 8: "sends the NOTIFICATION with a
+            // Cease, sets the ConnectRetryTimer to zero, releases all the BGP
+            // resources, drops the TCP connection, ... and changes its state
+            // to Idle." As above, but the session starts again by itself.
+            FsmInput::AutomaticStop(msg) => {
+                self.state = State::Idle;
+                vec![
+                    FsmOutput::StopHoldTimer,
+                    FsmOutput::SendMessage(BgpMessage::Notification(msg)),
+                    FsmOutput::CloseTcpConnection,
+                    FsmOutput::StartIdleHoldTimer,
                 ]
             }
             // RFC 4271 §8.2.2, OpenSent/Event 19: "If this connection is to
@@ -1174,6 +1191,22 @@ impl Fsm {
                     FsmOutput::StopKeepaliveTimer,
                     FsmOutput::SendMessage(BgpMessage::Notification(msg.clone())),
                     FsmOutput::CloseTcpConnection,
+                ]
+            }
+            // RFC 4271 §8.2.2 OpenConfirm, Event 8: "sends the NOTIFICATION
+            // message with a Cease, ... drops the TCP connection, ... and
+            // changes its state to Idle." As above, but the session starts
+            // again by itself. No `SessionTerminated`: none was Established.
+            FsmInput::AutomaticStop(msg) => {
+                self.peer_open = None;
+                self.negotiated_hold_time = 0;
+                self.state = State::Idle;
+                vec![
+                    FsmOutput::StopHoldTimer,
+                    FsmOutput::StopKeepaliveTimer,
+                    FsmOutput::SendMessage(BgpMessage::Notification(msg.clone())),
+                    FsmOutput::CloseTcpConnection,
+                    FsmOutput::StartIdleHoldTimer,
                 ]
             }
             // RFC 4271 §8.2.2, OpenConfirm/Event 23 (OpenCollisionDump):
