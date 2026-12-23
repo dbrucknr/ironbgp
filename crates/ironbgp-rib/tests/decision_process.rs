@@ -4,8 +4,8 @@
 //!
 //! 1. Regression tests for two defects found by the independent audit in
 //!    issue #544: MED skipped when the neighboring AS is the local AS
-//!    (F1, issue #70), and the local age rule applied to parallel eBGP
-//!    sessions from one speaker (F2, issue #73).
+//!    (F1, issue #70), and a preference for the older eBGP route, which
+//!    RFC 4271 does not have (F2, issue #73; removed since).
 //! 2. A property test comparing selection with a reference model of the
 //!    decision process, written in this file from the RFC text. The model
 //!    reads its own description of each candidate, never a production
@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
 
 use ironbgp_rib::{
-    PeerId, Route, RouteBuilder,
+    LocRib, PeerId, Route, RouteBuilder,
     best_path::{select_best, select_best_among, select_best_with_oracle},
     oracle::NextHopOracle,
 };
@@ -326,62 +326,58 @@ fn parallel_ebgp_sessions_compare_address_despite_age() {
     assert_eq!(winner(&[(peer(1), a), (peer(2), b)]), peer(1));
 }
 
-/// Control for the test above: with different BGP Identifiers the local age
-/// rule still applies, and the older route wins over a lower identifier and
-/// address. The rule is a documented local deviation (see `select_best`).
+/// RFC 4271 §9.1.2.2: "The criteria MUST be applied in the order specified",
+/// and (f), "the route that was advertised by the BGP speaker with the lowest
+/// BGP Identifier value", follows (e) directly: when a route arrived decides
+/// nothing (#73). The lower identifier has the higher address, so (g) does
+/// not decide either.
 #[test]
-fn distinct_identifiers_keep_the_local_age_rule() {
-    let p = || path(vec![seq(&[64500])]);
-    let a = route(p(), PeerType::External, 0, 1, 200);
-    let b = route(p(), PeerType::External, 0, 2, 100);
-    assert_eq!(winner(&[(peer(1), a), (peer(2), b)]), peer(2));
-}
-
-/// Skipping the age step only for the pair with equal identifiers is
-/// cyclic: A (id 1, oldest, address 3) beats C (id 2) on age, C beats B
-/// (id 1, newest, address 1) on age, and B beats A on address. The step is
-/// decided for the whole set instead: two of the routes are from one
-/// speaker, so it is skipped for all of them, and (f) then (g) choose B, in
-/// every order.
-#[test]
-fn shared_identifier_skips_the_age_step_for_the_whole_set() {
-    let p = || path(vec![seq(&[64500])]);
-    let a = route(p(), PeerType::External, 0, 1, 100);
-    let b = route(p(), PeerType::External, 0, 1, 300);
-    let c = route(p(), PeerType::External, 0, 2, 200);
-    assert_eq!(winner(&[(peer(3), a), (peer(1), b), (peer(2), c)]), peer(1));
-}
-
-/// The age step is decided by the routes still under consideration after
-/// (e): a parallel-session route removed by its higher cost does not
-/// switch it off for the rest. A (id 1, cost 1, newer) and C (id 2, cost 1,
-/// older) remain, with different identifiers, so C wins on age. If B
-/// (id 1, cost 9) still counted, the age step would be skipped and A would
-/// win on its identifier.
-#[test]
-fn route_removed_at_cost_step_does_not_skip_the_age_step() {
-    struct Costs;
-    impl NextHopOracle for Costs {
-        fn is_reachable(&self, _: &NextHop) -> bool {
-            true
-        }
-        fn igp_metric(&self, next_hop: &NextHop) -> Option<u32> {
-            match next_hop {
-                NextHop::V4(a) if a.octets()[3] == 2 => Some(9),
-                _ => Some(1),
-            }
-        }
+fn the_lower_identifier_wins_whichever_route_came_first() {
+    for (first, second) in [(100, 200), (200, 100), (100, 100)] {
+        let p = || path(vec![seq(&[64500])]);
+        let a = route(p(), PeerType::External, 0, 2, first);
+        let b = route(p(), PeerType::External, 0, 1, second);
+        assert_eq!(
+            winner(&[(peer(1), a), (peer(2), b)]),
+            peer(2),
+            "received at {first} and {second}"
+        );
     }
-    let with_nh = |mut r: Route<Ipv4Addr>, nh: u8| {
-        r.next_hop = Some(NextHop::V4(Ipv4Addr::new(203, 0, 113, nh)));
-        r
-    };
-    let p = || path(vec![seq(&[64500])]);
-    let a = with_nh(route(p(), PeerType::External, 0, 1, 300), 1);
-    let b = with_nh(route(p(), PeerType::External, 0, 1, 100), 2);
-    let c = with_nh(route(p(), PeerType::External, 0, 2, 200), 3);
-    let map = HashMap::from([(peer(1), a), (peer(2), b), (peer(3), c)]);
-    assert_eq!(select_best_with_oracle(&map, &Costs).unwrap().0, peer(3));
+}
+
+/// #73, found by running the same events through BIRD, FRR and GoBGP: B (the
+/// lower identifier) is best with the shorter path, then announces the prefix
+/// again with a path as long as A's. (f) chooses B still. RFC 5004 §3, which
+/// keeps "the existing best path", would too.
+#[test]
+fn the_best_route_announced_again_as_an_equal_stays_best() {
+    let (a, b) = (peer(1), peer(2));
+    let long = || path(vec![seq(&[64500, 64501, 64502])]);
+    let mut rib: LocRib<Ipv4Addr> = LocRib::new();
+    rib.insert(
+        a,
+        route(long(), PeerType::External, 0, 2, 100),
+        &AlwaysCostless,
+    );
+    rib.insert(
+        b,
+        route(
+            path(vec![seq(&[64500, 64501])]),
+            PeerType::External,
+            0,
+            1,
+            200,
+        ),
+        &AlwaysCostless,
+    );
+    let nlri = "198.51.100.0/24".parse().unwrap();
+    assert_eq!(rib.best_peer(&nlri), Some(b), "the shorter path");
+    rib.insert(
+        b,
+        route(long(), PeerType::External, 0, 1, 300),
+        &AlwaysCostless,
+    );
+    assert_eq!(rib.best_peer(&nlri), Some(b), "the lower identifier");
 }
 
 // ── Reference model ──────────────────────────────────────────────────────────
@@ -506,17 +502,6 @@ fn model_select(specs: &[Spec], next_hops: &NextHops) -> Option<u8> {
     let cost = |s: &Spec| s.next_hop.and_then(|i| next_hops[i].1);
     if set.iter().all(|s| cost(s).is_some()) {
         keep_min(&mut set, cost);
-    }
-    // Local rule, a documented deviation (issue #73): among eBGP routes the
-    // oldest wins, unless two of the routes still under consideration come
-    // from peers with the same BGP Identifier (RFC 5004 §3: "SHOULD NOT be
-    // applied when both paths are from peers with an identical BGP
-    // identifier"); then the step is skipped for all of them.
-    let all_external = set.iter().all(|s| s.kind == PeerType::External);
-    let ids: Vec<u8> = set.iter().filter_map(|s| s.bgp_id).collect();
-    let shared = (0..ids.len()).any(|i| ids[i + 1..].contains(&ids[i]));
-    if all_external && !shared {
-        keep_min(&mut set, |s| s.received_at);
     }
     // (f) lowest BGP Identifier; RFC 4456 §9: "If a route carries the
     // ORIGINATOR_ID attribute, then in Step f) the ORIGINATOR_ID SHOULD be
