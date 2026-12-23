@@ -140,6 +140,7 @@ fn stand_in(dir: &std::path::Path, line: &str, then: &str) -> Daemon {
         metrics_port: 0,
         health_port: 0,
         log,
+        metrics_closed: None,
     }
 }
 
