@@ -40,7 +40,8 @@ measured beside BIRD, FRR and GoBGP
   allows that. FRR and GoBGP do the same by default, and have a setting for
   RFC 4271's order.
 - If the best route is announced again and now ties with an older one, ironbgp
-  moves to the older one. Neither RFC allows that: it is a defect.
+  moves to the older one. Neither RFC allows that: it is a defect. GoBGP does
+  the same by default; FRR keeps the route it had selected.
 
 ## The precise rules
 

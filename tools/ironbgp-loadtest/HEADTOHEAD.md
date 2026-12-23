@@ -629,8 +629,8 @@ stream) run every time and must be reported as differences.
 
 | Daemon | Setting | Without it |
 |---|---|---|
-| FRR | `bgp bestpath compare-routerid` | keeps the oldest of two external routes (RFC 5004) and never compares identifiers |
-| GoBGP | `external-compare-router-id = true` | the same |
+| FRR | `bgp bestpath compare-routerid` | keeps the external route already selected (RFC 5004) and never compares identifiers |
+| GoBGP | `external-compare-router-id = true` | prefers the older external route and never compares identifiers; like ironbgpd, it leaves a best route that is announced again as an equal |
 | GoBGP | `treat-as-withdraw = true` per neighbour | nothing changed: with `false`, 4.12.0 gave the same result in every malformed-attribute scenario; set to state the intent |
 | FRR | `no bgp ebgp-requires-policy` | sends and accepts nothing without a policy (RFC 8212) |
 | ironbgpd | `import_default` and `export_default` `"accept"` | the same (RFC 8212) |
