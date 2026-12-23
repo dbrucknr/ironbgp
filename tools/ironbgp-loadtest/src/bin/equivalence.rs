@@ -35,12 +35,11 @@
 //! reports (it does not carry `ORIGINATOR_ID`, `CLUSTER_LIST`, OTC or unknown
 //! attributes).
 //!
-//! Determinism: the daemon prefers the older of two otherwise-tied eBGP
-//! routes (`best_path` step 9, one-second resolution) before the BGP
-//! Identifier. Loaders send in index order, and loader `i` has both the lower
-//! address and the lower BGP Identifier, so whether a tie is broken by age or
-//! by identifier the lower-indexed (earlier) loader wins; phases are a second
-//! apart. Two runs of one binary should therefore agree, which
+//! Determinism: selection depends on the candidates alone, not on when they
+//! arrived (#73), and loader `i` has the lower BGP Identifier, so it wins every
+//! tie. A build from before #73 preferred the older of two tied eBGP routes, by
+//! the second; loaders send in index order, so the same one wins there too.
+//! Two runs of one binary should therefore agree, which
 //! `--candidate-bin` equal to `--baseline-bin` checks.
 //!
 //! Each phase's completion is marked by a sentinel route, a /32 from

@@ -8444,3 +8444,62 @@ and no other takes over here, the session starts again with the full OPEN, as ab
 - A peer that did accept capabilities and then really lost support stays down until its session is
   started again.
 - TCP MD5, GTSM and the hold time are not capabilities and are unaffected.
+
+---
+
+## ADR-108 — Best-path selection has no age step: RFC 4271's order, and nothing else, breaks a tie
+
+**Date:** 2026-12-23
+**Status:** Accepted (owner decision 2026-12-23; issue #73).
+
+### Context
+
+Between two eBGP routes equal through interior cost, ironbgp preferred the one received earlier,
+before it compared BGP Identifiers. RFC 4271 §9.1.2.2 has no such step: "The criteria MUST be
+applied in the order specified", and (f), the BGP Identifier, follows (e), the interior cost.
+
+RFC 5004 §3 is the standard rule nearby: if neither path is eliminated before step (f), "we propose
+that the existing best path (Path A) be kept as the best path". The age step was taken for that
+rule and is not: it kept the *oldest* path, not the best one.
+
+Running the same events through ironbgpd, BIRD, FRR and GoBGP (#669) showed the difference. A is
+best; B arrives with a shorter path and becomes best; B then announces the prefix again with a path
+as long as A's. RFC 4271 chooses B if it has the lower identifier, and RFC 5004 chooses B in any
+case. ironbgpd chose A, because B's route was now the newer. It was the cause of all three of
+ironbgpd's differences in 51 scenarios.
+
+### Decision
+
+The step is removed. Selection is (a) to (g) of RFC 4271 §9.1.2.2, with what RFC 4456 §9 and RFC
+5065 §5.3 amend, and one local rule: a locally originated route comes first.
+
+The winner is therefore a function of the candidates and their next hops. When routes arrived, and
+in what order, never matters.
+
+### Options considered
+
+- **RFC 5004 §3 instead.** FRR and GoBGP come close to it by default, and it avoids changing path
+  for a new route that is no better. But the result depends on history, so two routers with the same
+  routes can differ, and a test cannot derive the winner from the routes alone. It also needs the
+  incumbent as an input, and two exceptions (confederation peers; peers with one BGP Identifier). It
+  can be added as a setting, off by default, if a deployment needs it.
+- **Keep the age step.** Follows neither RFC.
+
+### Consequences
+
+- **More changes of path in one case:** a new external route that ties with the best through (e) and
+  has the lower identifier now replaces it, and is announced to peers and written to the kernel. A
+  peer that flaps while it holds the lower identifier moves the path each time. Before, it did so
+  only when its route was the older.
+- RFC 5004 §4 describes route oscillations with MED and route reflection that its rule would stop.
+  The age step may have stopped some of them; nothing does now.
+- An upgrade changes the best path of prefixes that were decided by age.
+- `Route::received_at` is no longer read by any decision. It still separates otherwise equal
+  attribute sets (ADR-084), which costs memory for nothing: for #506.
+
+### Evidence
+
+`crates/ironbgp-rib/tests/decision_process.rs`: a reference model written from the RFC, compared with
+selection over random candidates with random times of receipt; the lower identifier wins whichever
+route came first; the best route announced again as an equal stays best. All of these fail with the
+step in place.
