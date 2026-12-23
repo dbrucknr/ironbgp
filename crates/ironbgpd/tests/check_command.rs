@@ -548,6 +548,56 @@ fn check_wants_exactly_one_file() {
     assert!(stderr(&missing).contains("failed to read"));
 }
 
+/// #517: an option is answered or refused as one. Before, each was read as
+/// the path of a configuration file. Nothing is read or started for any of
+/// them, so a directory with no configuration will do.
+#[test]
+fn options_are_answered_or_refused_and_never_read_as_a_file() {
+    let run = |args: &[&str]| {
+        let dir = tempfile::tempdir().unwrap();
+        Command::new(env!("CARGO_BIN_EXE_ironbgpd"))
+            .args(args)
+            .current_dir(dir.path())
+            .output()
+            .unwrap()
+    };
+    for args in [&["--help"][..], &["-h"], &["check", "--help"]] {
+        let output = run(args);
+        assert_eq!(output.status.code(), Some(0), "{args:?}");
+        assert_eq!(stderr(&output), "", "{args:?}");
+        for expected in [
+            "ironbgpd <config.toml>",
+            "ironbgpd check <config.toml>",
+            "sidecar export",
+            "sidecar restore",
+            "RUST_LOG",
+            "--version",
+        ] {
+            assert!(
+                stdout(&output).contains(expected),
+                "{args:?}: no {expected:?}"
+            );
+        }
+    }
+    for args in [["--version"], ["-V"]] {
+        let output = run(&args);
+        assert_eq!(output.status.code(), Some(0), "{args:?}");
+        assert_eq!(
+            stdout(&output),
+            concat!("ironbgpd ", env!("CARGO_PKG_VERSION"), "\n")
+        );
+    }
+    for args in [&["--bogus"][..], &["check", "--bogus"]] {
+        let output = run(args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert_eq!(stdout(&output), "", "{args:?}");
+        let err = stderr(&output);
+        assert!(err.contains("unknown option '--bogus'"), "{args:?}: {err}");
+        assert!(err.contains("usage:"), "{args:?}: {err}");
+        assert!(!err.contains("failed to read"), "{args:?}: {err}");
+    }
+}
+
 /// A valid configuration still starts: the preflight is not a new way to fail.
 ///
 /// The ports are released for the daemon to bind, and another process can
