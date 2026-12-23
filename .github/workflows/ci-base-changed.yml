@@ -1,0 +1,28 @@
+name: CI (base changed)
+
+# Runs CI again when a pull request's base branch changes: by hand, or by GitHub
+# when a stacked pull request's parent merges and its branch is deleted. The
+# result of merging it is then different code, which no run has tested
+# (issue #176).
+#
+# GitHub reports a base change as `edited`, the same as a title or description
+# edit. It is a workflow of its own so that those edits only add one skipped
+# check, "Base changed". They cannot replace a real check's result, cancel a run
+# in flight, or appear among the runs of ci.yml.
+on:
+  pull_request:
+    types: [edited]
+
+permissions:
+  contents: read
+
+# No `concurrency` here: ci.yml's own group applies to the call, and using the
+# same group in both would make the call wait for its caller.
+jobs:
+  ci:
+    name: Base changed
+    # Present only when the edit changed the base.
+    if: github.event.changes.base.ref.from != ''
+    uses: ./.github/workflows/ci.yml
+    secrets:
+      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}

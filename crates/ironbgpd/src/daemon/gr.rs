@@ -846,8 +846,11 @@ impl DaemonState {
     /// and told `WatchRoutes` subscribers about every route (#107).
     pub(crate) fn on_gr_deadline_expired(&mut self, peer_ip: IpAddr) {
         let expired_peer = PeerId::from(peer_ip);
+        // What the Loc-RIB still holds from the peer as the flush begins.
         tracing::warn!(
             peer = %peer_ip,
+            routes_ipv4 = self.rib.loc_rib.candidate_count(&expired_peer),
+            routes_ipv6 = self.rib.loc_rib_v6.candidate_count(&expired_peer),
             "GR restart window expired — flushing stale routes"
         );
         // Remove any stale tracking (re-establishment was not attempted).

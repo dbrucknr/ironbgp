@@ -25,12 +25,13 @@ destroys and creates again.
 
 ## How it judges
 
-Three records, from three places, none of them ironbgpd's own view:
+Records from three places, none of them ironbgpd's own view:
 
 | Record | Who writes it | What it is |
 |---|---|---|
 | `ledger.jsonl` | the driver, the runner's controller | every requested announce, withdraw and export-policy change, with its attributes and the host time just before the RPC that carried it, and when that RPC was answered (`answered`) |
 | `router/final-*.json` | FRR | its Loc-RIB (`show bgp <afi> unicast detail json`) and what its import policy refused (`filtered-routes`) |
+| `router/outage-<n>-*.json`, `outage-reads.json` | FRR | with Graceful Restart: the same two tables, read while the session was down, and when each read began |
 | `captures/session.pcap` | tcpdump on the router's link | the session itself, decoded after the run by tshark 4.6 (an independent BGP decoder) |
 
 **Messages longer than 4,096 octets.** Once both ends advertise the
@@ -65,8 +66,9 @@ decodes a saved capture again offline. `ironbgp-lab rejudge --dir <run>
 --work <new dir>` judges a recorded run again with the current build's
 verdicts and prints each beside the recorded one, so that a change to a
 verdict can be shown on the captures it was made for. It reads only the
-run directory; what that does not hold (FRR's reads during an outage) it
-names. It exits 0 only when every verdict is unchanged.
+run directory; what that does not hold it names, such as the reads during an
+outage of a run recorded before they were saved (#614). It exits 0 only when
+every verdict is unchanged.
 
 **Expected state** is the ledger folded, last request wins (RFC 4271
 §9.2.1.1: "the last route selected SHALL be advertised"). The route the

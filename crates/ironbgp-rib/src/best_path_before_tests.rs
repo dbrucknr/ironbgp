@@ -13,15 +13,15 @@ use ironbgp_types::{AsPath, AsPathSegment, Asn, LocalPref, Med, NextHop, Nlri, O
 use proptest::prelude::*;
 
 use super::{
-    Candidate, NeighborAs, SetSteps, age_applies, neighbor_as, next_hop_resolves, peer_type_rank,
-    prefer_candidates, select_best_among,
+    Candidate, NeighborAs, neighbor_as, next_hop_resolves, peer_type_rank, prefer_candidates,
+    select_best_among,
 };
 use crate::{PeerId, Route, RouteBuilder, oracle::NextHopOracle};
 
 // ── The selection before #522 ────────────────────────────────────────────────
 
-/// `select_best_among` as it was before #522, unchanged but for the name and
-/// the `neighbor` field `Candidate` gained.
+/// `select_best_among` as it was before #522, unchanged but for the name,
+/// the `neighbor` field `Candidate` gained and the age step #73 removed.
 fn select_best_among_before<'a, A: ipnetx::interfaces::IpAddress>(
     candidates: impl IntoIterator<Item = (&'a PeerId, &'a Route<A>)>,
     oracle: &dyn NextHopOracle,
@@ -49,10 +49,6 @@ fn select_best_among_before<'a, A: ipnetx::interfaces::IpAddress>(
 
     let survivors = contenders_before(&reachable);
     let use_cost = survivors.iter().all(|c| c.igp_metric.is_some());
-    let steps = SetSteps {
-        use_cost,
-        use_age: age_applies(&survivors, use_cost),
-    };
     let mut groups: HashMap<NeighborAs, Vec<Candidate<'_, A>>> = HashMap::new();
     for c in reachable {
         groups
@@ -66,13 +62,13 @@ fn select_best_among_before<'a, A: ipnetx::interfaces::IpAddress>(
         .filter_map(|group| {
             group
                 .into_iter()
-                .max_by(|a, b| prefer_candidates(a, b, steps))
+                .max_by(|a, b| prefer_candidates(a, b, use_cost))
         })
         .collect();
 
     group_winners
         .into_iter()
-        .max_by(|a, b| prefer_candidates(a, b, steps))
+        .max_by(|a, b| prefer_candidates(a, b, use_cost))
         .map(|c| (*c.peer, c.route))
 }
 

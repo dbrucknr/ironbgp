@@ -12,7 +12,7 @@ use std::io;
 use futures::{FutureExt, StreamExt};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio_util::codec::FramedRead;
+use tokio_util::codec::{Decoder, FramedRead};
 
 use super::sink::MessageSink;
 use crate::framing::{BgpCodec, FramingError};
@@ -51,6 +51,17 @@ pub trait BgpReader: Send + 'static {
     fn recv(
         &mut self,
     ) -> impl Future<Output = Option<Result<BgpMessage, FramingError>>> + Send + '_;
+
+    /// Read the next message that has already arrived, without waiting. For a
+    /// connection about to be dropped: nothing calls [`Self::recv`] again.
+    /// `None` when nothing whole has arrived; otherwise as [`Self::recv`].
+    ///
+    /// Default implementation polls [`Self::recv`] once. A reader that learns
+    /// of new data from an event loop must not rely on that: what has arrived
+    /// may not have been reported to it yet.
+    fn recv_arrived(&mut self) -> Option<Option<Result<BgpMessage, FramingError>>> {
+        ready_now(self.recv())
+    }
 
     /// Set how long a received message may be, from the capabilities this side
     /// advertised (RFC 8654 §3). Default implementation is a no-op.
@@ -253,6 +264,28 @@ pub(super) struct SocketReader(FramedRead<OwnedReadHalf, BgpCodec>);
 impl BgpReader for SocketReader {
     async fn recv(&mut self) -> Option<Result<BgpMessage, FramingError>> {
         self.0.next().await
+    }
+
+    fn recv_arrived(&mut self) -> Option<Option<Result<BgpMessage, FramingError>>> {
+        // Past tokio, which reads only once the reactor has reported the
+        // data. The socket is non-blocking.
+        let mut scratch = [0_u8; 4096];
+        loop {
+            let mut buffered = std::mem::take(self.0.read_buffer_mut());
+            let decoded = self.0.decoder_mut().decode(&mut buffered);
+            *self.0.read_buffer_mut() = buffered;
+            if let Some(result) = decoded.transpose() {
+                return Some(Some(result));
+            }
+            let stream: &TcpStream = self.0.get_ref().as_ref();
+            match io::Read::read(&mut &*socket2::SockRef::from(stream), &mut scratch) {
+                Ok(0) => return Some(None),
+                Ok(n) => self.0.read_buffer_mut().extend_from_slice(&scratch[..n]),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return None,
+                Err(e) => return Some(Some(Err(FramingError::Io(e)))),
+            }
+        }
     }
 
     fn set_receive_limit(&mut self, limit: MessageSizeLimit) {

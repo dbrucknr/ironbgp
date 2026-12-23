@@ -630,31 +630,30 @@ stream) run every time and must be reported as differences.
 | Daemon | Setting | Without it |
 |---|---|---|
 | FRR | `bgp bestpath compare-routerid` | keeps the external route already selected (RFC 5004) and never compares identifiers |
-| GoBGP | `external-compare-router-id = true` | prefers the older external route and never compares identifiers; like ironbgpd, it leaves a best route that is announced again as an equal |
+| GoBGP | `external-compare-router-id = true` | prefers the older external route and never compares identifiers; it leaves a best route that is announced again as an equal |
 | GoBGP | `treat-as-withdraw = true` per neighbour | nothing changed: with `false`, 4.12.0 gave the same result in every malformed-attribute scenario; set to state the intent |
 | FRR | `no bgp ebgp-requires-policy` | sends and accepts nothing without a policy (RFC 8212) |
 | ironbgpd | `import_default` and `export_default` `"accept"` | the same (RFC 8212) |
 | ironbgpd | `local_ipv6` | no IPv6 next hop for a session over IPv4 |
 
-BIRD needs none. ironbgpd has no setting to turn off its age step (#73), and
-none for policy terms, so the policy scenarios do not run on it.
+BIRD needs none. ironbgpd has no setting for policy terms, so the policy
+scenarios do not run on it.
 
-**Results, 2026-12-23**, one run, ironbgpd at `f21f055`, 53 scenarios and 8
+**Results, 2026-12-23**, one run, ironbgpd at `72cdd602`, 53 scenarios and 8
 controls per daemon. Every control a daemon could run was caught. ironbgpd
 could not run the two policy scenarios or their control.
 
 | Daemon | Matches | Differs |
 |---|---|---|
-| ironbgpd | 48 | 3 |
+| ironbgpd | 51 | 0 |
 | BIRD 3.4.1 | 53 | 0 |
 | FRR 10.7.1 | 53 | 0 |
 | GoBGP 4.12.0 | 46 | 7 |
 
-- **ironbgpd, three best-path scenarios, one cause (#73, known).** It
-  prefers the older external route before comparing BGP Identifiers, a step
-  RFC 4271 §9.1.2.2 does not have. In two, the route already chosen is kept,
-  as RFC 5004 §3 allows. In the third the best route is announced again as
-  the equal of an older one and loses to it; neither RFC allows that.
+- **ironbgpd: none now.** An earlier run the same day, at `f21f055`, differed
+  in three best-path scenarios: ironbgpd preferred the older of two equal
+  external routes, a step RFC 4271 §9.1.2.2 does not have. #73 removed it. The
+  other daemons' results were the same in both runs.
 - **GoBGP, LOCAL_PREF, ORIGINATOR_ID and CLUSTER_LIST of length 3 from an
   external peer, IPv4 and IPv6** (six): it withdraws the route where RFC 7606
   §7.5, §7.9 and §7.10 say to discard the attribute.

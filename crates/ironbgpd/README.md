@@ -231,7 +231,7 @@ file seems to say.
 | TCP MD5 | `md5_password` toward an IPv6 peer with `tcp_md5_enforcement = "required"` (RFC 5925 §8: the session could never connect) | the same under `"best-effort"`: it connects unauthenticated |
 | Session TTL | `ebgp_multihop` outside 1–255, or on an iBGP peer; `ttl_security_hops` outside 1–254, or on a build other than Linux; the two together (RFC 5082 §3: GTSM sends at 255) | |
 | Role and peer type | `role` on an iBGP peer (RFC 9234 §4); `is_rr_client` on an eBGP peer (RFC 4456 §4); `confederation_member` without a `confederation_id`, or toward the same AS (RFC 5065 §4); a peer that is not a member whose `remote_as` is the `confederation_id` | |
-| Ports | two listeners on one port where their addresses overlap (`bgp_port` takes every address; `metrics_port` is on `0.0.0.0`); a `[daemon.rpki]` port of `0` | a listener port of `0`, which the OS picks and no peer or probe can know |
+| Ports | two listeners on one port where their addresses overlap (`bgp_port` takes every address; one at `::` takes IPv4 too, unless the host's `net.ipv6.bindv6only` is `1`); a `[daemon.rpki]` port of `0` | a listener port of `0`, which the OS picks and no peer or probe can know |
 | Graceful Restart | `forwarding_state_after_restart = true` without `graceful_restart_time > 0`, without `replay_timeout > 0`, with `replay_timeout` not below the advertised Restart Time, with `fib_install = true`, or without `shutdown_mode = "retain"`: one error each (RFC 4724 §§3, 4.1, 4.2; ADR-027). The same for `forwarding_state_after_crash`, in either mode (ADR-073 and its amendment) | |
 | Kernel tables | `fib_table` with no `next_hop_table` where one is required; `fib_required` with `fib_install = false` | `fib_table = 255`, the Linux `local` table |
 | Files | the management TLS files missing, unreadable or inconsistent; with `fib_install = true`, a `fib_journal` that cannot be read or replaced (its directory not writable, or an unwritable `<fib_journal>.new` left by an interrupted write), or that is the config file or sidecar; a sidecar that is damaged or is not a file | a sidecar that could not be replaced (its directory not writable, or a non-file at its `.tmp` path), so changes over gRPC could not be saved |
@@ -710,6 +710,7 @@ on another host needs `metrics_address` set (see [Where `/metrics` listens](#whe
 | `ironbgpd_bgp_fib_write_failures_total` | Counter | `afi`, `op` | Kernel FIB write failures, by operation (`install`, `blackhole`, `withdraw`, `withdraw_blackhole`) |
 | `ironbgpd_bgp_import_policy_rejected_total` | Counter | `peer` | Routes rejected by import policy (`Decision::Reject`/`Next`); excludes RFC 7999 BLACKHOLE routes and transport-level drops |
 | `ironbgpd_bgp_unnegotiated_family_discarded_total` | Counter | `peer`, `family`, `kind` | Parts of received UPDATEs discarded because the session did not negotiate their address family (ADR-057): one per NLRI or Withdrawn Routes field, `MP_REACH_NLRI`, `MP_UNREACH_NLRI` or End-of-RIB. `family`: `ipv4_unicast`, `ipv6_unicast`, `ipv4_multicast`, `ipv6_multicast`, `other` (every other AFI/SAFI, including the families whose encodings are not implemented, such as EVPN and VPN); `kind`: `announcement`, `withdrawal`, `end_of_rib`. No series until the first discard |
+| `ironbgpd_bgp_nlri_ignored_total` | Counter | `peer`, `reason` | Announced prefixes ignored for what they are, IPv4 and IPv6 together (RFC 4271 §6.3). `reason`: `semantic`, a prefix inside 224.0.0.0/4 (multicast), 240.0.0.0/4 (reserved) or ff00::/8 (multicast). The rest of the UPDATE is used and the session stays up. No series until the first |
 | `ironbgpd_bgp_gr_stale_routes_removed_total` | Counter | `peer`, `family`, `reason` | Graceful Restart stale routes deleted because the peer did not refresh them: `end_of_rib` (still stale at the family's End-of-RIB, RFC 4724 §4.2) or `stale_timer` (RFC 8538 §4.1). `family`: `ipv4_unicast`, `ipv6_unicast`. No series until the first removal |
 | `ironbgpd_sessions_held` | Gauge | — | `1` while BGP sessions are held for a controller's replay (`replay_timeout`). No series when that is off |
 | `ironbgpd_gr_restart_detection` | Gauge | `state` (`available`, `unavailable`) | Whether this start could tell a restart from a first start from its restart marker (#531): `1` for the state that holds, `0` for the other. `unavailable` means the marker could not be read, created or flushed, and the first OPENs have the Restart State bit clear as a fallback |
@@ -837,7 +838,7 @@ binds loopback by default.
 | `metrics_port` only | `127.0.0.1:<metrics_port>`: a scraper on the same host (an agent, a sidecar) |
 | `metrics_port` and `metrics_address = "192.0.2.10"` | that address only |
 | `metrics_port` and `metrics_address = "0.0.0.0"` | every IPv4 address of the host |
-| `metrics_port` and `metrics_address = "::"` | every IPv6 address of the host; whether IPv4 connections are accepted too (as IPv4-mapped addresses) depends on the platform's socket defaults, so do not rely on it |
+| `metrics_port` and `metrics_address = "::"` | every IPv6 address of the host; whether IPv4 connections are accepted too (as IPv4-mapped addresses) depends on the platform's socket defaults (Linux: yes, unless `net.ipv6.bindv6only` is `1`), so do not rely on it. Where they are, no IPv4 listener can share the port, and `ironbgpd check` refuses one |
 | `metrics_address` only | nothing is served: `metrics_port` is what enables the endpoint |
 
 `metrics_address` takes one IP address, not a name. Any address that is not loopback, a
@@ -2067,7 +2068,9 @@ recommends:
 
 - a peer that ends the session with a Cease of subcode Administrative Shutdown, Peer
   De-configured, Connection Rejected or Out of Resources, that many times in a row with no
-  session established in between;
+  session established in between. When both sides connect at once, an attempt has two
+  connections; it counts once however many of them the peer refuses, and not at all if the
+  session establishes over the other;
 - a peer that exceeds `max_prefixes_v4` or `max_prefixes_v6` after that many
   `max_prefixes_restart` restarts in a row (a session ending for another reason starts the count
   again).

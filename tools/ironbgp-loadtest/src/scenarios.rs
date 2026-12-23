@@ -612,12 +612,9 @@ pub async fn export_reeval(ctx: &Ctx) -> Res<Vec<WindowReport>> {
     }
     // Export to the loader that is best for the fewest prefixes, so the dump
     // is as large as it can be. A loader is never sent the prefixes it is
-    // itself best for, so that is also what its Adj-RIB-Out must lack. (Which
-    // loader wins a prefix depends on the scenarios before this one: after
-    // `teardown` and `reconverge`, the loader that stayed up holds the older
-    // routes, and the daemon prefers the older of two otherwise-tied eBGP
-    // routes before comparing BGP Identifiers (`best_path` step 9, in the
-    // spirit of RFC 5004), so a fixed choice can leave nothing to send.)
+    // itself best for, so that is also what its Adj-RIB-Out must lack. (The
+    // tie-breakers decide which loader wins a prefix, so a fixed choice could
+    // leave little or nothing to send.)
     let mut wins = Vec::new();
     for i in 0..ctx.loaders.len() {
         wins.push(u64::from(ctx.peer_state(i).await?.prefixes_accepted));

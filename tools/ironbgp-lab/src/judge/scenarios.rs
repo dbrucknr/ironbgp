@@ -377,8 +377,9 @@ pub struct Ctx<'a> {
     /// Times ironbgpd will have started: 1, plus each restart.
     pub starts: usize,
     /// The router's table read while the session was down
-    /// (`run::reads_outage`): what it retained.
-    pub outage_reads: Vec<(f64, BTreeMap<Family, super::rib::Rib>)>,
+    /// (`run::reads_outage`): what it retained. Saved as they are made
+    /// (`outage`).
+    pub outage_reads: Vec<super::outage::Read>,
     /// The run's directory: `host-loss` keeps the speaker's state directory
     /// there (`speaker-state`, the topology's IRONBGP_LAB_SPEAKER_STATE).
     pub run_dir: std::path::PathBuf,
@@ -499,7 +500,9 @@ impl Ctx<'_> {
             ));
         }
         let t = now();
-        let (ribs, _) = self.router.read(None, "outage").await?;
+        let tag = super::outage::tag(self.outage_reads.len());
+        let mut dir = crate::evidence::RunDir::existing(&self.run_dir);
+        let (ribs, _) = self.router.read(Some(&mut dir), &tag).await?;
         self.driver.note(
             phase,
             &format!(
@@ -509,6 +512,10 @@ impl Ctx<'_> {
             ),
         )?;
         self.outage_reads.push((t, ribs));
+        super::outage::save_index(&mut dir, &self.outage_reads);
+        if !dir.write_errors.is_empty() {
+            return Err(format!("{phase}: {}", dir.write_errors.join("; ")));
+        }
         // The replay waited for this read, which a real controller does not.
         self.driver.mark(phase, What::Paused { since: t })
     }

@@ -283,7 +283,7 @@ assert!(!v6.is_default_route());
 | (f) | BGP Identifier of the advertising speaker | **lower** | — |
 | (g) | Peer address | **lower** | — |
 
-This crate only supplies the attribute types. The comparison lives in `ironbgp-rib` — see the step table on `ironbgp_rib::best_path::select_best` for what is implemented and where it departs from or adds to the RFC (locally originated routes first, a route-age step that RFC 4271 does not have — issue #73 — and the RFC 4456 tie-breakers). Steps that need the routing table — next-hop resolvability and (e) — are applied there when a `NextHopOracle` is supplied; on Linux, `ironbgpd` supplies one backed by the kernel FIB (elsewhere every next hop counts as reachable).
+This crate only supplies the attribute types. The comparison lives in `ironbgp-rib` — see the step table on `ironbgp_rib::best_path::select_best` for what is implemented and where it departs from or adds to the RFC (locally originated routes first, and the RFC 4456 tie-breakers). Steps that need the routing table — next-hop resolvability and (e) — are applied there when a `NextHopOracle` is supplied; on Linux, `ironbgpd` supplies one backed by the kernel FIB (elsewhere every next hop counts as reachable).
 
 **`ORIGIN`** — how the route was born. `Igp` means injected from an interior routing protocol; `Incomplete` means redistributed from something else (static routes, etc.). Rarely changes the outcome in practice since `LOCAL_PREF` dominates.
 

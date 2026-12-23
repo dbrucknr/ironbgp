@@ -783,6 +783,36 @@ fn the_metrics_listener_is_checked_at_its_configured_address() {
     assert!(errors(&format!("{same_port}metrics_address = \"192.0.2.10\""), &[]).is_empty());
 }
 
+/// #363: a listener at `::` takes its port on IPv4 too unless the socket is
+/// IPv6-only, so it clashes with one at an IPv4 address.
+#[test]
+fn an_ipv6_wildcard_listener_clashes_with_ipv4_ones_where_sockets_are_dual_stack() {
+    let same_port = "metrics_port = 19179\nhealth_port = 19179\n";
+    let found = |addresses: &str, dual_stack| {
+        let config = config(&format!("{same_port}{addresses}"), &[]);
+        let mut report = Report::default();
+        listeners::check_where(&config.daemon, dual_stack, &mut report);
+        report.error_lines()
+    };
+    for (metrics, health) in [
+        ("::", "127.0.0.1"),
+        ("::", "0.0.0.0"),
+        ("127.0.0.1", "::"),
+        ("0.0.0.0", "::"),
+    ] {
+        let addresses = format!("metrics_address = \"{metrics}\"\nhealth_address = \"{health}\"");
+        let errors = found(&addresses, true);
+        assert_eq!(errors.len(), 1, "{addresses}: {errors:?}");
+        assert!(errors[0].contains("also metrics_port's"), "{errors:?}");
+        assert!(errors[0].contains("bindv6only"), "{errors:?}");
+        assert!(found(&addresses, false).is_empty(), "{addresses}");
+    }
+    // A clash within one family is not put down to the socket option.
+    let v6 = found("metrics_address = \"::\"\nhealth_address = \"::1\"", true);
+    assert_eq!(v6.len(), 1, "{v6:?}");
+    assert!(!v6[0].contains("bindv6only"), "{v6:?}");
+}
+
 #[test]
 fn port_zero_is_allowed_but_not_useful() {
     let found = warnings("bgp_port = 0\ngrpc_port = 0", &[]);
