@@ -5,6 +5,7 @@ use super::gr_local::{
 };
 #[allow(clippy::wildcard_imports)]
 use super::*;
+use ironbgp_session::transport::listener::ListenerKeyError;
 
 pub(super) struct SpawnConfig {
     pub(super) local_as: u32,
@@ -44,14 +45,16 @@ pub(super) type Md5Keys<P = KernelTcpMd5> = Arc<ListenerKeys<P>>;
 /// Called before the peer is added to `incoming_senders`, so the listener
 /// never hands over a connection from the peer before its key is on the
 /// listening socket. A key that cannot be installed is logged at error
-/// level; the listener then rejects the peer's inbound connections (see
-/// [`ListenerKeys::set_peer`]). Outbound connections are governed
-/// separately, by the session's own [`TcpMd5Auth`].
+/// level and returned; until [`remove_listener_key`] forgets it, the listener
+/// rejects the peer's inbound connections (see [`ListenerKeys::set_peer`]).
+/// A peer in the config file is kept all the same, `AddPeer` is refused.
+/// Outbound connections are governed separately, by the session's own
+/// [`TcpMd5Auth`].
 pub(super) fn set_listener_key<P: TcpMd5Port>(
     keys: &ListenerKeys<P>,
     peer: IpAddr,
     auth: TcpMd5Auth,
-) {
+) -> Result<(), ListenerKeyError> {
     match keys.set_peer(peer, auth) {
         Ok(ListenerProtection::Enforced) => {
             tracing::debug!(%peer, "TCP MD5 key installed on the BGP listener");
@@ -64,8 +67,12 @@ pub(super) fn set_listener_key<P: TcpMd5Port>(
         }
         // `ListenerKeys` has already logged a warning.
         Ok(ListenerProtection::Unenforced(_)) => {}
-        Err(e) => tracing::error!(%peer, "{e}"),
+        Err(e) => {
+            tracing::error!(%peer, "{e}");
+            return Err(e);
+        }
     }
+    Ok(())
 }
 
 /// Removes `peer`'s key from the BGP listeners, logging a failure.

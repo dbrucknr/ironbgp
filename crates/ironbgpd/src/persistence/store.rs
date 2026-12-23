@@ -297,9 +297,9 @@ impl DynamicPeerStore {
 
 /// Reports a change to `peer` that is in effect but was not saved.
 ///
-/// The management API has answered by now, so the log and the counter are the
-/// only way an operator learns of it
-/// (<https://github.com/dbrucknr/ironbgp/issues/182>).
+/// For a change whose caller is not told: `RemovePeer` has answered by now,
+/// and an `AddPeer` for an address the config file names succeeds without it.
+/// An `AddPeer` that would have been durable is refused instead.
 pub(crate) fn report_unsaved_change(peer: IpAddr, saved: Result<(), StoreError>) {
     if let Err(e) = saved {
         crate::metrics::on_sidecar_write_failure();

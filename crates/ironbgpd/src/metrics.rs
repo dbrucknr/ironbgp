@@ -147,7 +147,7 @@
 //     ironbgpd_panics_total                                      — panics in the daemon since it started, whether or not they
 //                                                                      ended a task, and whether or not each was logged
 //                                                                      (ADR-098). Refreshed each heartbeat, from 0
-//     ironbgpd_sidecar_write_failures_total                      — AddPeer/RemovePeer changes that were not saved
+//     ironbgpd_sidecar_write_failures_total                      — RemovePeer changes (and AddPeer for a config-file address) that were not saved
 //     ironbgpd_single_change_waited_past_one_hold_total{kind}    — single changes that waited for the originated-route
 //                                                                      store's journal through more than one hold of a batch,
 //                                                                      which the design rules out (#523); each is also logged

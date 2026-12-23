@@ -445,7 +445,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`add_peer` is idempotent — calling it for an existing peer is a no-op. `remove_peer`
+`add_peer` is idempotent — calling it for an existing peer is a no-op. It returns once the
+daemon has added and saved the peer, or an error naming why it added nothing. After
+`UNAVAILABLE` or a timeout the peer may have been added: call again. A daemon that does not
+list `FEATURE_PEER_ADD_CONFIRMED` answers `Ok` first and only logs a failure. `remove_peer`
 returns an error with `NOT_FOUND` if the address is not a configured peer.
 
 `import_default` / `export_default`:

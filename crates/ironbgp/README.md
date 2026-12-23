@@ -121,6 +121,9 @@ Exits with an error if the address is not a configured peer.
 
 Add a new BGP peer at runtime. The session starts immediately; other established
 sessions are unaffected. Calling `peer add` for an already-configured peer is a no-op.
+It prints `Peer … added.` once the daemon has added and saved the peer. If the daemon refuses
+it (it cannot be saved, its TCP MD5 key cannot be installed, or the same address is still being
+removed) the command prints the reason, exits 1, and nothing is added.
 
 ```bash
 # Minimal — import/export policy defaults to RFC 8212 (reject for eBGP, accept for iBGP)

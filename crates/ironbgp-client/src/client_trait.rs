@@ -382,10 +382,24 @@ pub trait DaemonClient {
     /// Idempotent — calling this for an already-configured address returns `Ok(())`
     /// without modifying the existing session.
     ///
+    /// `Ok` means the daemon has the peer, and has saved it unless its config
+    /// file names the address. It does not mean the session is up. A daemon
+    /// older than this answer (one that does not list
+    /// `FEATURE_PEER_ADD_CONFIRMED`) returns `Ok` before it applies the peer.
+    ///
     /// # Errors
     ///
-    /// Returns [`ClientError::Rpc`] with `INVALID_ARGUMENT` for a malformed
-    /// address, `remote_as = 0`, or `remote_as = 23456 (AS_TRANS)`.
+    /// Returns [`ClientError::Rpc`], with nothing added, for:
+    ///
+    /// - `INVALID_ARGUMENT`: a malformed address, `remote_as = 0`,
+    ///   `remote_as = 23456 (AS_TRANS)`, or a setting out of range;
+    /// - `FAILED_PRECONDITION`: the address is still being removed; retry once
+    ///   [`list_peers`](Self::list_peers) no longer shows it;
+    /// - `INTERNAL`: the peer could not be saved, or its TCP MD5 key could not
+    ///   be put on the daemon's listener. The message says which.
+    ///
+    /// After `UNAVAILABLE`, a deadline or a lost connection the peer may have
+    /// been added: call again, which is safe.
     fn add_peer(
         &mut self,
         params: AddPeerParams,

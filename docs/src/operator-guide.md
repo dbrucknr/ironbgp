@@ -1283,10 +1283,9 @@ issues are on [GitHub](https://github.com/dbrucknr/ironbgp/issues).
   ([#115](https://github.com/dbrucknr/ironbgp/issues/115)); paging under churn
   has no cycle or duplicate guard in the client
   ([#116](https://github.com/dbrucknr/ironbgp/issues/116)).
-- `AddPeer` answers before the peer is applied and saved, so a save failure is
-  seen only in the log and `ironbgpd_sidecar_write_failures_total`
-  ([#182](https://github.com/dbrucknr/ironbgp/issues/182)). It cannot set hold
-  time, ConnectRetry, the stale timer, multihop or GTSM: such
+- `RemovePeer` answers before the removal is applied and saved, so a save
+  failure is seen only in the log and `ironbgpd_sidecar_write_failures_total`.
+- `AddPeer` cannot set hold time, ConnectRetry, the stale timer, multihop or GTSM: such
   peers must be in the file ([#170](https://github.com/dbrucknr/ironbgp/issues/170)).
 - There is no configuration reload or `UpdatePeer`
   ([#244](https://github.com/dbrucknr/ironbgp/issues/244)): changes are

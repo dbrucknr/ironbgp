@@ -179,10 +179,11 @@ enum Persistence {
   PERSISTENCE_EPHEMERAL = 1;
   /// Saved in the sidecar and applied again at startup.
   ///
-  /// For a policy change the response is sent after the sidecar is written, so
-  /// this confirms it. For AddPeer and RemovePeer it is not a confirmation:
-  /// the response is sent before the sidecar is written, and a write that fails
-  /// is only logged and counted (ironbgpd_sidecar_write_failures_total).
+  /// For a policy change and for AddPeer the response is sent after the
+  /// sidecar is written, so this confirms it (for AddPeer, from a daemon with
+  /// FEATURE_PEER_ADD_CONFIRMED). For RemovePeer it is not a confirmation: the
+  /// response is sent before the sidecar is written, and a write that fails is
+  /// only logged and counted (ironbgpd_sidecar_write_failures_total).
   PERSISTENCE_DURABLE = 2;
   /// The RPC changes no state, so there is nothing to keep.
   PERSISTENCE_NONE = 3;
@@ -207,14 +208,31 @@ service PeerService {
 
   /// Adds a new BGP peer at runtime without restarting the daemon.
   ///
-  /// The peer is immediately added to the routing state and a BGP session is
-  /// dialled.  Idempotent: calling AddPeer for an already-configured address
-  /// returns OK without modifying the existing session.
+  /// OK means the peer is in the routing state, and saved if the response says
+  /// DURABLE; a BGP session is then dialled (or held until CompleteReplay).
+  /// It says nothing about the session coming up.  Idempotent: calling AddPeer
+  /// for an already-configured address returns OK without modifying the
+  /// existing session.
   ///
-  /// Status codes:
+  /// The call waits for changes queued before it and for the sidecar to be
+  /// written, never for a peer.  A daemon without FEATURE_PEER_ADD_CONFIRMED
+  /// answers OK before it applies the peer, and only logs a refusal.
+  ///
+  /// Status codes (nothing is added, unless said otherwise):
   ///   INVALID_ARGUMENT — address is not a valid IP address, remote_as is 0,
   ///                      remote_as is 23456 (AS_TRANS, RFC 6793), or a
   ///                      setting is out of its range
+  ///   FAILED_PRECONDITION — the address is still being removed (RemovePeer);
+  ///                      retry once ListPeers no longer shows it
+  ///   INTERNAL         — the peer could not be saved, or its TCP MD5 key could
+  ///                      not be put on the BGP listener; the message says
+  ///                      which.  Also if the daemon takes no more changes
+  ///   UNAVAILABLE      — the daemon is shutting down.  If it stopped with the
+  ///                      call waiting, the peer may or may not have been
+  ///                      added and saved
+  ///
+  /// The same is unknown after a deadline or a lost connection: a call given
+  /// up on is still carried out, whole.  Call AddPeer again to find out.
   rpc AddPeer(AddPeerRequest) returns (AddPeerResponse);
 
   /// Removes a BGP peer at runtime.
@@ -1618,6 +1636,9 @@ enum Feature {
   /// AddPeer honours max_prefixes_v4, max_prefixes_v6 and
   /// max_prefixes_restart (RFC 4486 section 4).
   FEATURE_PEER_MAX_PREFIXES = 7;
+  /// AddPeer answers once the peer is added and saved, or fails and says why.
+  /// Without it OK means only that the request was accepted.
+  FEATURE_PEER_ADD_CONFIRMED = 8;
 }
 
 message GetFeaturesRequest {}

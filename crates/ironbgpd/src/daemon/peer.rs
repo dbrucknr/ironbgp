@@ -963,7 +963,7 @@ impl DaemonState {
 /// - `RemovePeer` takes the peer out of `incoming_senders` first, then
 ///   removes its key.
 /// - Key rotation is `RemovePeer` followed by `AddPeer` with the new key
-///   once the removal has completed (`AddPeer` is ignored while a removal is
+///   once the removal has completed (`AddPeer` is refused while a removal is
 ///   pending). The old session ends with the removal; an established
 ///   connection keeps the key it was accepted with until then.
 #[allow(clippy::too_many_arguments)]
@@ -1044,7 +1044,7 @@ pub(super) async fn run_command_processor<H, F, P>(
         if super::mutants::active(super::mutants::Mutant::PeerChangesIgnored)
             && matches!(
                 cmd,
-                DaemonCommand::AddPeer(_) | DaemonCommand::RemovePeer(_)
+                DaemonCommand::AddPeer(..) | DaemonCommand::RemovePeer(_)
             )
         {
             continue;
@@ -1066,14 +1066,15 @@ pub(super) async fn run_command_processor<H, F, P>(
                 let _ = reply.send(outcome);
             }
 
-            DaemonCommand::AddPeer(peer) => {
+            // `reply.send` fails if the caller has given up. What was decided
+            // stands: a repeated `AddPeer` learns it.
+            DaemonCommand::AddPeer(peer, reply) => {
                 // Idempotency: skip if the peer is already configured.
                 //
                 // Special case: if the peer is present but marked for removal
-                // (`pending_removal`), the teardown hasn't completed yet.  We
-                // still skip the add — the operator must wait for the Retired
-                // event to clear all per-peer state before re-adding.  A warning
-                // is logged so operators can diagnose a "silent drop" scenario.
+                // (`pending_removal`), the teardown hasn't completed yet. The
+                // add is refused: the caller must wait for the Retired event to
+                // clear all per-peer state before adding it again.
                 let (history, held, replay) = {
                     let s = state.read().await;
                     if s.adj_ribs_in.contains_key(&peer.address) {
@@ -1083,13 +1084,15 @@ pub(super) async fn run_command_processor<H, F, P>(
                             tracing::warn!(
                                 peer = %peer.address,
                                 "AddPeer: peer teardown is in progress; \
-                                 this AddPeer will be dropped — retry after removal completes"
+                                 refused — retry after removal completes"
                             );
+                            let _ = reply.send(Err(AddPeerError::Removing));
                         } else {
                             tracing::debug!(
                                 peer = %peer.address,
                                 "AddPeer: peer already configured, skipping (idempotent)"
                             );
+                            let _ = reply.send(Ok(()));
                         }
                         continue;
                     }
@@ -1102,7 +1105,7 @@ pub(super) async fn run_command_processor<H, F, P>(
                     )
                 };
 
-                // Held until the peer is registered and saved, so a policy
+                // Held until the peer is saved and registered, so a policy
                 // change sees both or neither.
                 let mut writer = match &peer_store {
                     Some(store) => Some(store.writer().await),
@@ -1112,8 +1115,41 @@ pub(super) async fn run_command_processor<H, F, P>(
                 let (session_cfg, reconnect) = peer_session(&peer, &cfg, history, replay);
 
                 // Before the peer can appear in incoming_senders (below).
-                if let Some(auth) = &session_cfg.tcp_md5 {
-                    set_listener_key(&listener_keys, peer.address, auth.clone());
+                if let Some(auth) = &session_cfg.tcp_md5
+                    && let Err(e) = set_listener_key(&listener_keys, peer.address, auth.clone())
+                {
+                    remove_listener_key(&listener_keys, peer.address);
+                    let _ = reply.send(Err(AddPeerError::Md5Key(e)));
+                    continue;
+                }
+
+                // Saved before anything runs, as a policy change is, so that a
+                // refusal leaves nothing to undo but the key. For an address
+                // the config file names a restart goes back to the file
+                // whether or not this is saved, so a failure is only reported:
+                // refusing would keep a peer removed from here out until then.
+                if let Some(writer) = &mut writer {
+                    let saved = writer.upsert(peer.clone()).await;
+                    let class = state
+                        .read()
+                        .await
+                        .peer_persistence
+                        .of_peer_change(peer.address);
+                    match saved {
+                        Err(e) if class == Persistence::Durable => {
+                            tracing::error!(
+                                peer = %peer.address,
+                                "AddPeer: refused, the peer cannot be saved; \
+                                 dynamic peer sidecar: {e}"
+                            );
+                            if session_cfg.tcp_md5.is_some() {
+                                remove_listener_key(&listener_keys, peer.address);
+                            }
+                            let _ = reply.send(Err(AddPeerError::NotSaved(e)));
+                            continue;
+                        }
+                        saved => report_unsaved_change(peer.address, saved),
+                    }
                 }
 
                 let handle = spawn_fn(session_cfg);
@@ -1145,14 +1181,13 @@ pub(super) async fn run_command_processor<H, F, P>(
                 // Forward session events to the main event channel.
                 tokio::spawn(forward_events(handle, peer.address, event_tx.clone()));
 
-                if let Some(writer) = &mut writer {
-                    report_unsaved_change(peer.address, writer.upsert(peer.clone()).await);
-                }
+                drop(writer);
                 if held {
                     tracing::info!(peer = %peer.address, remote_as = peer.remote_as, "AddPeer: session held until the replay is complete");
                 } else {
                     tracing::info!(peer = %peer.address, remote_as = peer.remote_as, "AddPeer: session started");
                 }
+                let _ = reply.send(Ok(()));
             }
 
             DaemonCommand::RemovePeer(peer_ip) => {

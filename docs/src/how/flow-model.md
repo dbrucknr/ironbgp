@@ -71,7 +71,9 @@ capacities.
 The session task appears twice: the same task reads the peer (inbound) and
 writes to it (outbound). `AddPeer`, `RemovePeer` and `CompleteReplay` do not
 take the lock directly from gRPC; they go to the daemon's command processor
-through a channel of 32, and the RPC waits while it is full.
+through a channel of 32, and the RPC waits while it is full. `AddPeer` and
+`CompleteReplay` also wait for their result; nothing they wait for is under a
+peer's control.
 
 This page does not yet cover the kernel FIB writer or its feed of kernel route
 notifications, which branch off the routing state.

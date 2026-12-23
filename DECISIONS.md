@@ -8444,3 +8444,36 @@ and no other takes over here, the session starts again with the full OPEN, as ab
 - A peer that did accept capabilities and then really lost support stays down until its session is
   started again.
 - TCP MD5, GTSM and the hold time are not capabilities and are unaffected.
+
+## ADR-XXX — `AddPeer` saves the peer, adds it, then answers; a failure adds nothing
+
+Issue #182. `AddPeer` answered `OK` once its command was queued, so a refusal by the command
+processor, or a sidecar that could not be written, reached only the log.
+
+### Decision
+
+1. **The command carries a reply**, and the RPC waits for it. `OK` means the peer is in the routing
+   state and, if the response says `DURABLE`, on disk.
+2. **Save first, then add**, as a policy change does. Every definite failure therefore leaves
+   nothing behind: no session, no routing state, no listener key, no sidecar entry.
+3. **A TCP MD5 key the listener cannot take refuses the peer.** A static peer in the same position
+   is kept, with its inbound connections rejected, because no caller is there to be told.
+4. **An address the config file names is added even if it cannot be saved.** The response says
+   `EPHEMERAL` and the next start uses the file's entry either way. Refusing would keep a static
+   peer that was removed at runtime out until a restart.
+5. **Only `UNAVAILABLE`, or no answer at all, leaves the outcome open.** A caller that gives up does
+   not stop the add. `AddPeer` is idempotent, so calling again settles it.
+
+### Options considered
+
+- **Add first, and fail the call if the save fails.** The error would describe a peer that is
+  running, and the retry, finding the peer configured, would answer `OK` for one still not saved.
+- **Answer `OK` with `EPHEMERAL` when the save fails.** True, but `ironbgp-client` and the CLI do
+  not show that field, so the failure would stay as hidden as before.
+
+### Consequences
+
+- With a directory the daemon cannot write, no dynamic peer can be added.
+- The call takes as long as the peer changes queued before it and one flush of the sidecar. It never
+  waits for a peer.
+- `RemovePeer` still answers before it is applied.

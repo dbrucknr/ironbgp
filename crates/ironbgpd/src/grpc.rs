@@ -33,7 +33,7 @@ use ironbgp_types::AfiSafi;
 use crate::{
     DaemonState, RibSnapshot,
     daemon::{
-        DaemonCommand, PolicyChange, PolicyChangeError, ReplayOutcome, change_policy,
+        AddPeerError, DaemonCommand, PolicyChange, PolicyChangeError, ReplayOutcome, change_policy,
         list_stored_policies,
     },
     management::{
@@ -429,6 +429,16 @@ fn role_to_str(role: ironbgp_types::Role) -> &'static str {
     }
 }
 
+/// The status for an `AddPeer` that added nothing. `FAILED_PRECONDITION` is
+/// kept for the one refusal that waiting cures.
+fn add_peer_refused(addr: IpAddr, why: &AddPeerError) -> Status {
+    let message = format!("peer {addr} was not added: {why}");
+    match why {
+        AddPeerError::Removing => Status::failed_precondition(message),
+        AddPeerError::Md5Key(_) | AddPeerError::NotSaved(_) => Status::internal(message),
+    }
+}
+
 /// Build a `PeerState` proto message from daemon state for `addr`.
 ///
 /// Returns `None` if `addr` is not in `peer_remote_as` (i.e. not configured).
@@ -801,30 +811,34 @@ impl PeerService for PeerServiceImpl {
             return Err(Status::invalid_argument(refusal));
         }
 
-        // Reject the add if the peer is currently being torn down.  The command
-        // processor drops AddPeer silently when `pending_removal` contains the
-        // address, so returning FAILED_PRECONDITION here gives the caller a
-        // meaningful error rather than a silent OK that never takes effect.
-        //
-        // Note: this is a snapshot-based pre-check; a concurrent RemovePeer that
-        // races after this point will still cause the add to be dropped with a
-        // warn! in the command processor.  Callers should poll list_peers until
-        // the peer is absent before retrying add_peer after a remove.
+        // Refuse at once if the peer is being torn down, without queueing
+        // behind other commands. A RemovePeer that comes after this is caught
+        // by the command processor, which decides, with the same answer.
         let persistence = {
             let s = crate::lock_timing::read_timed(&self.state, "grpc_read").await;
             if s.pending_removal.contains(&addr) {
-                return Err(Status::failed_precondition(format!(
-                    "peer {addr} removal is in progress; \
-                     retry add_peer after the peer disappears from list_peers"
-                )));
+                return Err(add_peer_refused(addr, &AddPeerError::Removing));
             }
             s.peer_persistence.of_peer_change(addr)
         };
 
+        // Nothing a peer controls is waited for: earlier commands, the state
+        // lock and the sidecar's disk are. A caller that gives up meanwhile
+        // drops this future, and the processor finishes the add without it.
+        let (reply, outcome) = oneshot::channel();
         self.cmd_tx
-            .send(DaemonCommand::AddPeer(peer))
+            .send(DaemonCommand::AddPeer(peer, reply))
             .await
             .map_err(|_| Status::internal("daemon command channel closed"))?;
+        outcome
+            .await
+            .map_err(|_| {
+                Status::unavailable(format!(
+                    "ironbgpd stopped before it answered; \
+                     peer {addr} may or may not have been added"
+                ))
+            })?
+            .map_err(|e| add_peer_refused(addr, &e))?;
 
         Ok(Response::new(AddPeerResponse {
             persistence: proto_persistence(persistence),
@@ -1706,6 +1720,7 @@ pub(crate) const FEATURES: &[proto::Feature] = &[
     proto::Feature::OriginationLimits,
     proto::Feature::ExpectDaemonInstance,
     proto::Feature::PeerMaxPrefixes,
+    proto::Feature::PeerAddConfirmed,
 ];
 
 #[derive(Clone, Copy, Default)]
@@ -3981,7 +3996,7 @@ mod tests {
     #[tokio::test]
     async fn add_peer_applies_the_same_rules_as_the_config_file() {
         let state = arc_state(65001, &[]);
-        let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
+        let (cmd_tx, mut cmd_rx) = crate::daemon::accepting_processor();
         let svc = PeerServiceImpl {
             state: Arc::clone(&state),
             cmd_tx,
@@ -4032,7 +4047,7 @@ mod tests {
     #[tokio::test]
     async fn test_add_peer_sends_command_on_valid_request() {
         let state = arc_state(65001, &[]);
-        let (cmd_tx, mut cmd_rx) = mpsc::channel(4);
+        let (cmd_tx, mut cmd_rx) = crate::daemon::accepting_processor();
         let svc = PeerServiceImpl {
             state,
             cmd_tx,
@@ -4054,7 +4069,7 @@ mod tests {
         );
 
         let cmd = cmd_rx.try_recv().expect("command must have been sent");
-        let DaemonCommand::AddPeer(cfg) = cmd else {
+        let DaemonCommand::AddPeer(cfg, _) = cmd else {
             panic!("expected AddPeer command")
         };
         assert_eq!(
@@ -4090,7 +4105,7 @@ mod tests {
             ),
         ] {
             let state = arc_state(65001, &[]);
-            let (cmd_tx, mut cmd_rx) = mpsc::channel(4);
+            let (cmd_tx, mut cmd_rx) = crate::daemon::accepting_processor();
             let svc = PeerServiceImpl {
                 state,
                 cmd_tx,
@@ -4105,7 +4120,7 @@ mod tests {
             }))
             .await
             .expect("add_peer must succeed");
-            let Ok(DaemonCommand::AddPeer(cfg)) = cmd_rx.try_recv() else {
+            let Ok(DaemonCommand::AddPeer(cfg, _)) = cmd_rx.try_recv() else {
                 panic!("expected AddPeer command")
             };
             assert_eq!(
@@ -4115,7 +4130,7 @@ mod tests {
         }
 
         let state = arc_state(65001, &[]);
-        let (cmd_tx, mut cmd_rx) = mpsc::channel(4);
+        let (cmd_tx, mut cmd_rx) = crate::daemon::accepting_processor();
         let svc = PeerServiceImpl {
             state,
             cmd_tx,
@@ -4145,7 +4160,7 @@ mod tests {
     #[tokio::test]
     async fn test_add_peer_advertisement_interval() {
         let add = |interval: Option<u32>| async move {
-            let (cmd_tx, mut cmd_rx) = mpsc::channel(4);
+            let (cmd_tx, mut cmd_rx) = crate::daemon::accepting_processor();
             let svc = PeerServiceImpl {
                 state: arc_state(65001, &[]),
                 cmd_tx,
@@ -4160,7 +4175,7 @@ mod tests {
                 }))
                 .await;
             let sent = match cmd_rx.try_recv() {
-                Ok(DaemonCommand::AddPeer(cfg)) => Some(cfg.advertisement_interval),
+                Ok(DaemonCommand::AddPeer(cfg, _)) => Some(cfg.advertisement_interval),
                 _ => None,
             };
             (result.map(|_| ()), sent)
@@ -4191,7 +4206,7 @@ mod tests {
     async fn add_peer_passes_the_maximum_prefix_limits_to_the_daemon() {
         type Limits = (Option<u32>, Option<u32>, Option<u16>);
         let add = |v4: Option<u32>, v6: Option<u32>, restart: Option<u32>| async move {
-            let (cmd_tx, mut cmd_rx) = mpsc::channel(4);
+            let (cmd_tx, mut cmd_rx) = crate::daemon::accepting_processor();
             let svc = PeerServiceImpl {
                 state: arc_state(65001, &[]),
                 cmd_tx,
@@ -4208,7 +4223,7 @@ mod tests {
                 }))
                 .await;
             let sent: Option<Limits> = match cmd_rx.try_recv() {
-                Ok(DaemonCommand::AddPeer(cfg)) => Some((
+                Ok(DaemonCommand::AddPeer(cfg, _)) => Some((
                     cfg.max_prefixes_v4,
                     cfg.max_prefixes_v6,
                     cfg.max_prefixes_restart,
@@ -4244,7 +4259,7 @@ mod tests {
     #[tokio::test]
     async fn add_peer_refuses_a_maximum_prefix_restart_past_16_bits() {
         for restart in [u32::from(u16::MAX) + 1, u32::MAX] {
-            let (cmd_tx, mut cmd_rx) = mpsc::channel(4);
+            let (cmd_tx, mut cmd_rx) = crate::daemon::accepting_processor();
             let svc = PeerServiceImpl {
                 state: arc_state(65001, &[]),
                 cmd_tx,
@@ -4279,7 +4294,7 @@ mod tests {
     #[tokio::test]
     async fn test_add_peer_rejects_md5_password_over_80_bytes() {
         let state = arc_state(65001, &[]);
-        let (cmd_tx, mut cmd_rx) = mpsc::channel(4);
+        let (cmd_tx, mut cmd_rx) = crate::daemon::accepting_processor();
         let svc = PeerServiceImpl {
             state,
             cmd_tx,
@@ -4311,7 +4326,7 @@ mod tests {
             (String::new(), None),
         ] {
             let state = arc_state(65001, &[]);
-            let (cmd_tx, mut cmd_rx) = mpsc::channel(4);
+            let (cmd_tx, mut cmd_rx) = crate::daemon::accepting_processor();
             let svc = PeerServiceImpl {
                 state,
                 cmd_tx,
@@ -4325,7 +4340,7 @@ mod tests {
             }))
             .await
             .expect("add_peer must succeed");
-            let Ok(DaemonCommand::AddPeer(cfg)) = cmd_rx.try_recv() else {
+            let Ok(DaemonCommand::AddPeer(cfg, _)) = cmd_rx.try_recv() else {
                 panic!("expected AddPeer command")
             };
             assert_eq!(cfg.md5_password, expected);
