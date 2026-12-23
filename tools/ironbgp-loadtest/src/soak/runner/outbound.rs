@@ -34,7 +34,7 @@ use std::{
 
 use crate::promtext::Snapshot;
 
-use super::super::topology::HOLD;
+use super::super::{checks::HookOutcome, topology::HOLD};
 
 /// RFC 9687 §9: "Send Hold Timer Expired" is Error Code 8; §6: its subcode is 0.
 pub(super) const SEND_HOLD_NOTIFICATION: (u8, u8) = (8, 0);
@@ -188,45 +188,123 @@ pub(super) struct ShortStall {
     pub pending_after: f64,
 }
 
+impl ShortStall {
+    fn describe(&self) -> String {
+        let mut detail = format!(
+            "queue full {} times while stalled, {} prefixes pending (oldest {:.1} s)",
+            self.stalled.queue_full - self.start.queue_full,
+            self.stalled.pending,
+            self.stalled.oldest_pending_secs
+        );
+        if let Some(n) = self.notification {
+            let _ = write!(detail, "; NOTIFICATION {}/{} read", n.0, n.1);
+        }
+        detail
+    }
+
+    /// The session did not outlast the stall.
+    fn ended(&self) -> Option<String> {
+        (!self.kept_while_stalled || !self.kept_after || self.notification.is_some()).then(|| {
+            format!(
+                "the session ended although it stopped reading for less than its SendHoldTime \
+                 ({:?}): {}",
+                send_hold_time(),
+                self.describe()
+            )
+        })
+    }
+
+    /// Something it was owed did not arrive once it read again.
+    fn undelivered(&self) -> Option<String> {
+        if let Err(diff) = &self.caught_up {
+            return Some(format!(
+                "changes made while it was not reading did not all arrive: {diff}; {}",
+                self.describe()
+            ));
+        }
+        (self.pending_after > 0.0).then(|| {
+            format!(
+                "its table matched, but the daemon still reports {} prefixes pending: {}",
+                self.pending_after,
+                self.describe()
+            )
+        })
+    }
+}
+
 /// A stall shorter than the `SendHoldTime` (PR #379's contract): the session
 /// stays up, the queue backs up without losing anything, and once the peer
 /// reads again it reaches the current table, withdrawals included, on the same
 /// session.
 pub(super) fn short_stall_verdict(s: &ShortStall) -> Result<String, String> {
-    let mut detail = format!(
-        "queue full {} times while stalled, {} prefixes pending (oldest {:.1} s)",
-        s.stalled.queue_full - s.start.queue_full,
-        s.stalled.pending,
-        s.stalled.oldest_pending_secs
-    );
-    if let Some(n) = s.notification {
-        let _ = write!(detail, "; NOTIFICATION {}/{} read", n.0, n.1);
-    }
-    if !s.kept_while_stalled || !s.kept_after || s.notification.is_some() {
-        return Err(format!(
-            "the session ended although it stopped reading for less than its SendHoldTime \
-             ({:?}): {detail}",
-            send_hold_time()
-        ));
+    if let Some(why) = s.ended() {
+        return Err(why);
     }
     if !s.stalled.backed_up_since(&s.start) {
         return Err(format!(
-            "its queue never backed up, so nothing was shown: {detail}"
+            "its queue never backed up, so nothing was shown: {}",
+            s.describe()
         ));
     }
-    if let Err(diff) = &s.caught_up {
-        return Err(format!(
-            "changes made while it was not reading did not all arrive: {diff}; {detail}"
-        ));
-    }
-    if s.pending_after > 0.0 {
-        return Err(format!(
-            "its table matched, but the daemon still reports {} prefixes pending: {detail}",
-            s.pending_after
-        ));
+    if let Some(why) = s.undelivered() {
+        return Err(why);
     }
     Ok(format!(
-        "kept the session, then delivered the current table with withdrawals: {detail}"
+        "kept the session, then delivered the current table with withdrawals: {}",
+        s.describe()
+    ))
+}
+
+/// Whether a peer that is not reading has a queue with no room left: work was
+/// left waiting for room since `start`, and none of it went out between two
+/// readings a while apart. One full queue on its own is not enough, since the
+/// session may still empty it into the socket's buffers.
+#[must_use]
+pub(super) fn no_room(start: &Outbound, first: &Outbound, second: &Outbound) -> bool {
+    second.backed_up_since(start) && first.pending > 0.0 && second.pending >= first.pending
+}
+
+/// What was seen of one batch, each route needing its own UPDATE, sent while
+/// one peer was not reading and the others were.
+#[derive(Debug, Clone)]
+pub(super) struct DistinctBatch {
+    pub count: usize,
+    /// Whether the stopped peer's queue had [`no_room`] when it was sent.
+    pub no_room: bool,
+    /// The reading peers: how one differed from the table with the batch.
+    pub reading: Result<(), String>,
+    /// The stopped peer, whose table must end with the batch too.
+    pub stopped: ShortStall,
+}
+
+/// PR #379's contract for one batch that does not fit a session's queue: it
+/// waits for room, and every peer, reading or not, ends with all of it on the
+/// session it already had. A failure is one whether or not the queue was full;
+/// without one, a queue that had room shows nothing.
+pub(super) fn distinct_batch_verdict(b: &DistinctBatch) -> HookOutcome {
+    let count = b.count;
+    if let Err(why) = &b.reading {
+        return HookOutcome::Fail(format!(
+            "one batch of {count} routes with distinct attributes, to reading peers: {why}"
+        ));
+    }
+    if let Some(why) = b.stopped.ended().or_else(|| b.stopped.undelivered()) {
+        return HookOutcome::Fail(format!(
+            "one batch of {count} routes with distinct attributes, to a peer with a full queue: \
+             {why}"
+        ));
+    }
+    if !b.no_room {
+        return HookOutcome::NotMet(format!(
+            "every observer received {count} distinct routes, but the queue of the peer that was \
+             not reading still had room, so nothing was shown about a batch that exceeds it: {}",
+            b.stopped.describe()
+        ));
+    }
+    HookOutcome::Xpass(format!(
+        "one batch of {count} distinct routes reached the reading observers while another's queue \
+         was full, and that one once it read again, each on the session it had: {}",
+        b.stopped.describe()
     ))
 }
 
@@ -454,6 +532,68 @@ mod tests {
 
     /// RFC 9687 §5 bounded from recorded event times: the close is measured
     /// from the first sign of the end, not from when the harness looked.
+    /// #609: a run in which the queue had room is told apart from one in which
+    /// the daemon broke the contract, and the contract is judged either way.
+    #[test]
+    fn a_batch_that_met_no_full_queue_is_neither_a_pass_nor_a_failure() {
+        let ok = DistinctBatch {
+            count: 1000,
+            no_room: true,
+            reading: Ok(()),
+            stopped: short_ok(),
+        };
+        let label = |b: &DistinctBatch| distinct_batch_verdict(b).label();
+        assert_eq!(label(&ok), "XPASS");
+        for (no_room, otherwise) in [(true, "XPASS"), (false, "NOT MET")] {
+            let ok = DistinctBatch {
+                no_room,
+                ..ok.clone()
+            };
+            assert_eq!(label(&ok), otherwise);
+            let with = |stopped| DistinctBatch {
+                stopped,
+                ..ok.clone()
+            };
+            // Work dropped at a full queue; a reset for one; what is left over.
+            let lost = with(ShortStall {
+                caught_up: Err("744 missing".into()),
+                ..short_ok()
+            });
+            let reset = with(ShortStall {
+                kept_while_stalled: false,
+                notification: Some(OUT_OF_RESOURCES),
+                ..short_ok()
+            });
+            let left = with(ShortStall {
+                pending_after: 3.0,
+                ..short_ok()
+            });
+            let reader = DistinctBatch {
+                reading: Err("744 missing".into()),
+                ..ok.clone()
+            };
+            for broken in [lost, reset, left, reader] {
+                assert_eq!(label(&broken), "FAIL", "{broken:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_queue_has_no_room_only_if_nothing_leaves_it() {
+        let at = |queue_full, pending| Outbound {
+            queue_full,
+            pending,
+            ..Outbound::default()
+        };
+        let start = at(5.0, 0.0);
+        assert!(no_room(&start, &at(6.0, 80.0), &at(6.0, 80.0)));
+        // Still going out, into the socket's buffers.
+        assert!(!no_room(&start, &at(6.0, 80.0), &at(6.0, 40.0)));
+        // Emptied, and never full since the start.
+        assert!(!no_room(&start, &at(6.0, 0.0), &at(6.0, 0.0)));
+        assert!(!no_room(&start, &at(5.0, 80.0), &at(5.0, 80.0)));
+    }
+
     #[test]
     fn the_connection_must_close_within_the_bound_of_the_end() {
         let ended = Duration::from_secs(483);
