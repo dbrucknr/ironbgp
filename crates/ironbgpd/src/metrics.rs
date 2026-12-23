@@ -39,7 +39,7 @@
 //                                                                      routes that need this daemon's address are not sent to it
 //     ironbgpd_rib_shared_attribute_sets{kind}                   — distinct rare-attribute sets (communities and the like)
 //                                                                      held once and shared by every route that carries one
-//                                                                      (kind: received|originated; ADR-025, ADR-103). Returns
+//                                                                      (kind: received|originated; ADR-025, ADR-104). Returns
 //                                                                      to its earlier level within two heartbeats of the last
 //                                                                      table letting go of a set (64 at most).
 //                                                                      Refreshed each heartbeat
@@ -789,7 +789,7 @@ pub fn update_originated_routes(originated_v4: usize, originated_v6: usize) {
 }
 
 /// Publishes how many distinct rare-attribute sets the received and the
-/// originated interners hold (ADR-025, ADR-103). Called each heartbeat.
+/// originated interners hold (ADR-025, ADR-104). Called each heartbeat.
 #[allow(clippy::cast_precision_loss)]
 pub fn set_shared_attribute_sets(received: usize, originated: usize) {
     metrics::gauge!("ironbgpd_rib_shared_attribute_sets", "kind" => "received")

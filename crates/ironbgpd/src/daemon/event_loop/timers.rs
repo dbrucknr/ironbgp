@@ -182,7 +182,7 @@ pub(in crate::daemon) async fn on_heartbeat(state: &Arc<RwLock<DaemonState>>) {
     }
     limit.log_changes(Instant::now());
     // Once a quiet spell starts, the received-attribute sets every table has
-    // let go of since the last sweep are freed (ADR-103).
+    // let go of since the last sweep are freed (ADR-104).
     if settle {
         crate::lock_timing::write_timed(state, "received_attrs_settle")
             .await

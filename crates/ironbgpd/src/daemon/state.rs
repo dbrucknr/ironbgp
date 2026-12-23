@@ -77,7 +77,7 @@ pub(crate) struct DaemonState {
     /// reference, and a clone would hold another.
     pub(crate) originated_attrs: RareAttrsInterner,
     /// The same for received routes: one shared `RareAttrs` per distinct
-    /// value among every peer's routes, both families (ADR-103). Told of
+    /// value among every peer's routes, both families (ADR-104). Told of
     /// every route an UPDATE names, and of the routes a session's end, a
     /// family flush or a Graceful Restart sweep deletes; swept after each
     /// UPDATE.

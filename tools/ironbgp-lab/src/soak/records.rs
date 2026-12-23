@@ -131,7 +131,7 @@ pub const DAEMON_OPTIONAL: [&str; 3] = [
     SHARED_SETS,
 ];
 /// Distinct shared attribute sets, received and originated (ADR-025,
-/// ADR-103): at rest, the same in every cycle.
+/// ADR-104): at rest, the same in every cycle.
 pub const SHARED_SETS: &str = "ironbgpd_rib_shared_attribute_sets";
 pub const RSS: &str = "ironbgp_lab_process_resident_bytes";
 pub const CPU: &str = "ironbgp_lab_process_cpu_seconds_total";
