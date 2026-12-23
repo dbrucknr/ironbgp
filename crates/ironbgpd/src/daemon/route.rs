@@ -619,6 +619,66 @@ impl DaemonState {
                 ironbgp_rib::invariants::check(false, || format!("{afi} Loc-RIB: {what}"));
             }
         }
+        self.check_originated_routes(tick);
+    }
+
+    /// The originated-route sets hold exactly the prefixes the local-origin
+    /// peer has a Loc-RIB candidate for (ADR-106): the sets are an ordered
+    /// index of those candidates, for the resumable listing. The counts are
+    /// compared each tick, O(1); each set entry's candidate is looked up
+    /// for the whole set when
+    /// [`invariants::full_due`](ironbgp_rib::invariants::full_due), and for
+    /// a bounded slice of it otherwise. Logs a violation at ERROR, then
+    /// panics.
+    pub(crate) fn check_originated_routes(&self, tick: u64) {
+        use ironbgp_rib::invariants::{SLICE, full_due, slice_start};
+        let local = PeerId::from(super::LOCAL_ORIGIN_PEER);
+        let v4 = &self.rib.originated_routes;
+        let v6 = &self.rib.originated_routes_v6;
+        let walk = |len: usize| {
+            if full_due(tick, len) {
+                (0, len)
+            } else {
+                (slice_start(tick, len), SLICE)
+            }
+        };
+        let (skip, take) = walk(v4.len());
+        let missing_v4 = v4
+            .iter()
+            .skip(skip)
+            .take(take)
+            .find(|n| self.rib.loc_rib.candidate_of(n, local).is_none())
+            .map(ToString::to_string);
+        let (skip, take) = walk(v6.len());
+        let missing_v6 = v6
+            .iter()
+            .skip(skip)
+            .take(take)
+            .find(|n| self.rib.loc_rib_v6.candidate_of(n, local).is_none())
+            .map(ToString::to_string);
+        let counts = (
+            v4.len(),
+            self.rib.loc_rib.candidate_count(&local),
+            v6.len(),
+            self.rib.loc_rib_v6.candidate_count(&local),
+        );
+        let holds = missing_v4.is_none()
+            && missing_v6.is_none()
+            && counts.0 == counts.1
+            && counts.2 == counts.3;
+        if !holds {
+            tracing::error!(
+                ?missing_v4,
+                ?missing_v6,
+                ?counts,
+                "invariant violated: the originated-route sets differ from the local-origin candidates"
+            );
+            ironbgp_rib::invariants::check(false, || {
+                format!(
+                    "originated sets vs local candidates: missing {missing_v4:?} {missing_v6:?}, counts (set, Loc-RIB) {counts:?}"
+                )
+            });
+        }
     }
 
     /// Propagates best-path decisions for `nlris` to every currently established

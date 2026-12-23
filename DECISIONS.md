@@ -8474,3 +8474,52 @@ peer's candidates.
   property test and the `loc_rib_peer_index` fuzz target compare the two through
   announcements, withdrawals, session losses, slot reuse, Graceful Restart stale marking
   and sweeps, and next hops that change.
+
+## ADR-106 — Originated routes keep their next-hop watch and their ordered set
+
+**Date:** 2026-12-22  
+**Status:** Accepted (#506 step 3, memory study of 2026-12-22: not taken)
+
+### Context
+
+The memory study proposed two savings for originated routes: not tracking next-hop
+resolution for routes whose next hop is the daemon's own, and dropping the ordered
+`originated_routes` / `originated_routes_v6` sets if the Loc-RIB holds the same facts.
+Either was to be taken only if it was a pure duplicate.
+
+### Decision
+
+Neither is taken.
+
+1. **The next-hop watch stays.** An originated route has no next hop that is the
+   daemon's own. An IPv4 origination always carries the caller's explicit address
+   (`originated_next_hop.rs`: there is no "speaker" form for IPv4), often a helper
+   address for null routing; an IPv6 one carries an explicit address, or none (the
+   "speaker" form, `next_hop = None`), which is already neither watched nor checked.
+   Every address resolves through the kernel's table (`DaemonOracle`), like a peer's,
+   and selection step 1 has no exemption for local routes (RFC 4271 §9.1.2; selection
+   "MUST be performed again" when resolution or IGP cost changes). Not watching would
+   leave an originated route selected after its helper's route is gone.
+   `reresolve_tests.rs::an_originated_route_follows_its_helper_next_hop` shows it, and
+   fails with `Mutant::LocalRoutesNotWatched`, the proposed skip.
+2. **The ordered sets stay.** They hold exactly the prefixes the local-origin peer has
+   a Loc-RIB candidate for: every writer changes both together (`origination.rs`), and
+   `LocRib::insert` never refuses. Their `len` and `contains` readers could read the
+   Loc-RIB instead. But `ListOriginatedRoutes` pages through them in ascending order
+   from a cursor (`grpc.rs`, `originated_page`), and the Loc-RIB has no per-peer
+   ordered index: its only ordered structure holds prefixes with a winner, which leaves
+   out an originated route whose next hop does not resolve and costs O(table) to
+   filter. Keeping the listing resumable and ordered would need an index the size of
+   the set, so the memory would only move.
+3. **The equality is checked.** With the `invariants` feature the daemon checks each
+   heartbeat that each set equals the local-origin candidates, by count (O(1)) and by
+   membership (`check_originated_routes`), and logs at ERROR and panics if not. The
+   membership walk covers a slice of 8,192 entries a heartbeat, and the whole set one
+   heartbeat in 64 when it holds at most 100,000 (`ironbgp_rib::invariants`).
+
+### Consequences
+
+- No memory saved by step 3. The sets cost one masked prefix and B-tree overhead per
+  originated route, small next to the route itself.
+- If a later change inserts or withdraws under `LOCAL_ORIGIN_PEER` other than through
+  `origination.rs`, the invariants check reports the divergence.
