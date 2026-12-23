@@ -140,7 +140,7 @@ fn old_tree<A: IpAddress>(routes: &[Arc<Route<A>>]) -> RouteMap<A, PeerId> {
 
 /// Budgets, bytes per prefix of Loc-RIB state at 20,000 prefixes with one
 /// candidate each. Measured: 81.6 (IPv4), 129 (IPv6 mix), 122 (IPv6 random); 113, 161
-/// and 154 with a candidate list allocated per prefix, before ADR-104. The map's
+/// and 154 with a candidate list allocated per prefix, before ADR-105. The map's
 /// capacity is a power of two, so it sits between 1.14× and 2.3× its length
 /// depending on the count; the budgets leave room for that, not for a tree.
 const BUDGET_V4: f64 = 200.0;
@@ -162,7 +162,7 @@ fn loc_rib_from<A: IpAddress>(routes: &[Arc<Route<A>>], peers: u8) -> LocRib<A> 
     rib
 }
 
-/// The candidate lists as they were before ADR-104: per prefix, a `Vec` of
+/// The candidate lists as they were before ADR-105: per prefix, a `Vec` of
 /// `(PeerId, Arc<Route>)`, 32 bytes a candidate, grown one at a time.
 fn old_candidate_lists<A: IpAddress>(
     routes: &[Arc<Route<A>>],
@@ -182,7 +182,7 @@ fn old_candidate_lists<A: IpAddress>(
 }
 
 /// Loc-RIB state per route per peer at 8 peers, each with every route.
-/// Measured: 26.2 (IPv4; 42.2 before ADR-104). A candidate is a 4-byte peer index and a pointer,
+/// Measured: 26.2 (IPv4; 42.2 before ADR-105). A candidate is a 4-byte peer index and a pointer,
 /// 16 bytes; the rest is the map entry and the order, shared by the 8. The
 /// old candidates, 32 bytes each, cannot meet it on their own.
 const BUDGET_V4_8_PEERS: f64 = 28.0;
@@ -215,7 +215,7 @@ fn loc_rib_bytes_per_prefix_stay_within_budget() {
         assert!(per <= budget, "{name}: {per:.1} bytes a prefix > {budget}");
     }
 
-    // ADR-104: one candidate needs no list of its own.
+    // ADR-105: one candidate needs no list of its own.
     let one = bytes_per_prefix(n, || loc_rib(&v4));
     assert!(
         one <= BUDGET_V4_ONE,
@@ -230,7 +230,7 @@ fn loc_rib_bytes_per_prefix_stay_within_budget() {
         "the old list measured {with_old_list:.1} with the table; the count is not seeing it"
     );
 
-    // ADR-104: at 8 peers, per route per peer.
+    // ADR-105: at 8 peers, per route per peer.
     let route_peers = 8 * n;
     let eight = bytes_per_prefix(route_peers, || loc_rib_from(&v4, 8));
     let old_lists = bytes_per_prefix(route_peers, || old_candidate_lists(&v4, 8));

@@ -106,7 +106,7 @@ test = false
 doc = false
 
 # The received-attribute interner against routes keeping their own sets
-# (ADR-103): values, aliasing under in-place rewrites, and release
+# (ADR-104): values, aliasing under in-place rewrites, and release
 [[bin]]
 name = "rib_interner"
 path = "fuzz_targets/rib_interner.rs"
@@ -117,7 +117,7 @@ doc = false
 [workspace]
 
 # The Loc-RIB's peer index and inline candidate against the structure they
-# replaced (ADR-104): crates/ironbgp-rib/src/model.rs.
+# replaced (ADR-105): crates/ironbgp-rib/src/model.rs.
 [[bin]]
 name = "loc_rib_peer_index"
 path = "fuzz_targets/loc_rib_peer_index.rs"

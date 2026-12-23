@@ -46,7 +46,7 @@ use crate::{canonical::CanonicalNlri, peer_slots::PeerIdx, route::Route};
 ///
 /// Each candidate names its peer by its [`PeerIdx`] in the Loc-RIB's
 /// [`PeerSlots`](crate::peer_slots::PeerSlots): 4 bytes, so a candidate is
-/// 16 bytes, not the 32 a [`PeerId`](crate::PeerId) made it (ADR-104). The
+/// 16 bytes, not the 32 a [`PeerId`](crate::PeerId) made it (ADR-105). The
 /// first candidate is stored inline, so a prefix with one candidate, as most
 /// have, needs no allocation of its own.
 ///
@@ -270,7 +270,7 @@ impl<A: IpAddress> BestTable<A> {
     }
 }
 
-// ADR-104: the inline candidate keeps the map bucket the size it was with a
+// ADR-105: the inline candidate keeps the map bucket the size it was with a
 // `Vec` and an `Option<u32>` winner.
 const _: () = assert!(std::mem::size_of::<Candidates<std::net::Ipv4Addr>>() == 32);
 const _: () = assert!(std::mem::size_of::<(PeerIdx, Arc<Route<std::net::Ipv4Addr>>)>() == 16);

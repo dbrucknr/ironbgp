@@ -3,7 +3,7 @@
 //! this crate and the `loc_rib_peer_index` fuzz target (`tools/ironbgp-fuzz`),
 //! which run the same [`run`].
 //!
-//! The model is the Loc-RIB as it was before ADR-104, without its
+//! The model is the Loc-RIB as it was before ADR-105, without its
 //! optimisations: per prefix, a map from [`PeerId`] to the peer's candidate,
 //! and the winner chosen by [`select_best_among`] over those `(PeerId,
 //! route)` pairs, so it keys nothing by index and cannot reuse one. Selection
@@ -143,7 +143,7 @@ fn decode(data: &[u8]) -> Vec<Op> {
         .collect()
 }
 
-/// The structure before ADR-104: candidates keyed by peer address.
+/// The structure before ADR-105: candidates keyed by peer address.
 #[derive(Default)]
 struct Model {
     prefixes: BTreeMap<Nlri<Ipv4Addr>, BTreeMap<PeerId, Arc<Route<Ipv4Addr>>>>,

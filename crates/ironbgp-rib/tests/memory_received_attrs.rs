@@ -5,7 +5,7 @@
 //! table from 8 peers, 958,378 sets of 168 bytes each (plus their `Vec`s)
 //! held 224,350 distinct values (the 2026-12-22 memory study). The
 //! daemon now passes each UPDATE's set through a [`RareAttrsInterner`]
-//! shared by all peers (ADR-103), so equal values are one allocation.
+//! shared by all peers (ADR-104), so equal values are one allocation.
 //!
 //! The workload: 20,000 UPDATEs of one route each, as a table dump of
 //! distinct paths sends them, cycling through 64 distinct sets of three

@@ -39,11 +39,11 @@
 //                                                                      routes that need this daemon's address are not sent to it
 //     ironbgpd_rib_shared_attribute_sets{kind}                   — distinct rare-attribute sets (communities and the like)
 //                                                                      held once and shared by every route that carries one
-//                                                                      (kind: received|originated; ADR-025, ADR-103). Returns
+//                                                                      (kind: received|originated; ADR-025, ADR-104). Returns
 //                                                                      to its earlier level within two heartbeats of the last
 //                                                                      table letting go of a set (64 at most).
 //                                                                      Refreshed each heartbeat
-//     ironbgpd_rib_peer_slots{afi, state}                        — Loc-RIB peer indices (ADR-104): state=in_use, peers
+//     ironbgpd_rib_peer_slots{afi, state}                        — Loc-RIB peer indices (ADR-105): state=in_use, peers
 //                                                                      holding a candidate now; state=allocated, the most
 //                                                                      that have at once. In use returns to its earlier
 //                                                                      level once a removed peer's routes are gone;
@@ -795,7 +795,7 @@ pub fn update_originated_routes(originated_v4: usize, originated_v6: usize) {
 }
 
 /// Publishes how many distinct rare-attribute sets the received and the
-/// originated interners hold (ADR-025, ADR-103). Called each heartbeat.
+/// originated interners hold (ADR-025, ADR-104). Called each heartbeat.
 #[allow(clippy::cast_precision_loss)]
 pub fn set_shared_attribute_sets(received: usize, originated: usize) {
     metrics::gauge!("ironbgpd_rib_shared_attribute_sets", "kind" => "received")
@@ -804,7 +804,7 @@ pub fn set_shared_attribute_sets(received: usize, originated: usize) {
         .set(originated as f64);
 }
 
-/// Publishes each Loc-RIB's peer slots (ADR-104): `(in use, allocated)`
+/// Publishes each Loc-RIB's peer slots (ADR-105): `(in use, allocated)`
 /// for IPv4 and IPv6. Called each heartbeat.
 #[allow(clippy::cast_precision_loss)]
 pub fn set_peer_slots(v4: (usize, usize), v6: (usize, usize)) {

@@ -1,4 +1,4 @@
-//! The Loc-RIB's peer index through the daemon (ADR-104): a removed peer's
+//! The Loc-RIB's peer index through the daemon (ADR-105): a removed peer's
 //! slot is given to a peer that announces later, and the tie-breakers that
 //! read peer identity read the peer's, not its slot's.
 //!

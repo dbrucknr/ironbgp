@@ -11,4 +11,4 @@ stored or sent changes: a differential test runs a daemon with and without the s
 through random announcements, withdrawals, Graceful Restart, End-of-RIB and policy
 re-runs and requires identical tables and UPDATEs. A new `invariants` cargo feature
 (off by default) checks in a running daemon that every received route holds the shared
-allocation. ADR-103.
+allocation. ADR-104.

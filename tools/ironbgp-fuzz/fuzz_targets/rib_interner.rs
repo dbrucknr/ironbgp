@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 // The received-attribute interner (crates/ironbgp-rib/src/intern.rs, ADR-025,
-// ADR-103) against the code it replaced: every route keeping the set it was
+// ADR-104) against the code it replaced: every route keeping the set it was
 // given. The bytes are a sequence of operations on a table of route slots, as
 // the daemon's Adj-RIB-In, Loc-RIB and policy apply them:
 //

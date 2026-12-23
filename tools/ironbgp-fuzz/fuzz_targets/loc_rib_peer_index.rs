@@ -1,7 +1,7 @@
 #![no_main]
 #![forbid(unsafe_code)]
 
-// The Loc-RIB's compact peer index and inline candidate (ADR-104) against a
+// The Loc-RIB's compact peer index and inline candidate (ADR-105) against a
 // reference model of the structure it replaced: candidates keyed by peer
 // address, selection over `(PeerId, route)` pairs, no index to reuse. The
 // bytes are a sequence of announcements, withdrawals, session losses (a

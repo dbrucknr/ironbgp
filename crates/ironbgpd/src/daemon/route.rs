@@ -502,7 +502,7 @@ impl DaemonState {
         notification
     }
 
-    /// The heartbeat's settle of the received-attribute interner (ADR-103):
+    /// The heartbeat's settle of the received-attribute interner (ADR-104):
     /// frees the sets every table has let go of since the last sweep. In an
     /// `invariants` build, then checks that every route in an Adj-RIB-In
     /// points at the interned allocation for its value, so no two stored
@@ -538,7 +538,7 @@ impl DaemonState {
     }
 
     /// Checks each Loc-RIB's peer slots against a recount of the candidates
-    /// naming them, and its win counts against its winners (ADR-104): every
+    /// naming them, and its win counts against its winners (ADR-105): every
     /// heartbeat, in a build with the `invariants` feature. O(table). Logs a
     /// violation at ERROR, then panics.
     pub(crate) fn check_loc_ribs(&self) {
@@ -1598,7 +1598,7 @@ pub(super) fn process_update(
     }
     .into_shared();
     // Shared with every stored route that carries an equal value, from any
-    // peer and of either family (ADR-025, ADR-103): communities repeat
+    // peer and of either family (ADR-025, ADR-104): communities repeat
     // across UPDATEs and peers far more than whole attribute sets do.
     #[cfg(test)]
     let shared_rare = if super::mutants::active(super::mutants::Mutant::ReceivedNotInterned) {

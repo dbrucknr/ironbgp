@@ -1423,7 +1423,7 @@ UPDATE decoder or `AdjRibIn::insert`). That would share sets across UPDATEs and 
 puts a lookup on the receive path and a peer could fill it with distinct sets, so it needs
 its own bound and measurement. Not decided; the origination-only deployment does not need it.
 
-*Amendment 2026-12-22 (ADR-103):* decided. Received routes are interned too, by a second
+*Amendment 2026-12-22 (ADR-104):* decided. Received routes are interned too, by a second
 interner of the same type, with a heartbeat "settle" added to the eviction rule.
 
 ---
@@ -8067,7 +8067,7 @@ raises; a raise after the runtime starts. Required capabilities for operators:
 
 ---
 
-## ADR-103 — Received routes share one attribute set per distinct value, across UPDATEs and peers
+## ADR-104 — Received routes share one attribute set per distinct value, across UPDATEs and peers
 
 **Date:** 2026-12-22  
 **Status:** Accepted (#506, memory study of 2026-12-22). Settles ADR-025's open question.
@@ -8145,7 +8145,7 @@ attributes are worth sharing beyond the UPDATE.
   Loc-RIB candidates and best routes, attribute values included, and the same UPDATEs per
   prefix to every peer (`daemon/received_interning_tests.rs`).
 
-## ADR-104 — Loc-RIB candidates name their peer by a reused 4-byte index, and one candidate is stored inline
+## ADR-105 — Loc-RIB candidates name their peer by a reused 4-byte index, and one candidate is stored inline
 
 **Date:** 2026-12-22  
 **Status:** Accepted (#506, memory study of 2026-12-22). Amends ADR-050's rejection of an
