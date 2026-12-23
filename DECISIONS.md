@@ -1124,6 +1124,15 @@ jitter issue, #206.
   carries on too or that one fails otherwise, and not at all if it establishes. So the attempt that
   reaches the bound waits for its candidate, at most the candidate's OPEN timeout, before the
   session stops. As before, a refusal of the candidate alone does not count.
+- *2026-12-23 (#737):* the count of `max_prefixes_restart` restarts is also cleared by a session
+  that was Established for an hour. Before, only an operator, a new configuration or a session that
+  ended for another reason cleared it, so overruns months apart added up to a hold-down. RFC 4486 §4
+  bounds "consecutive automatic retries" and does not say what ends a run. Clearing at Established
+  would remove the bound: a peer over its limit establishes every time. The 60 s of the session's
+  damping would remove it for a peer that needs longer than that to send its table, so it is not
+  reused. An hour outlasts the transfer of 3.6 million routes at 1,000 a second. The cost of the
+  longer time is small: a peer that overruns more often than once an hour is held down after
+  `automatic_retry_limit` restarts, as before.
 - A lost session redials after about 1 s; a dial that then fails waits
   `connect_retry_time` in Active, accepting the peer's connection.
 - A peer that answers every OPEN with Administrative Shutdown stops being dialled after

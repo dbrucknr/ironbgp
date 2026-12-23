@@ -379,6 +379,8 @@ impl DaemonState {
         let history = self.established_peers.history(peer_ip);
         // From here on our OPENs to this peer may claim preserved forwarding.
         self.established_peers.record(peer_ip);
+        self.prefix_restarts
+            .established(peer_ip, tokio::time::Instant::now());
         self.confirm_store_if_every_peer_was_told();
         // A replacement for a dead session task has recovered (ADR-032).
         self.clear_dead_session(peer_ip);

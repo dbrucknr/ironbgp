@@ -98,7 +98,7 @@ Adj-RIB-In before policy. Set a limit:
 |---|---|
 | `max_prefixes_v4`, `max_prefixes_v6` | Checked against that family's Adj-RIB-In after each UPDATE. When exceeded, the session is closed with a Cease / Maximum Number of Prefixes Reached [NOTIFICATION](../glossary.md#notification) (RFC 4486 §4). The two are independent |
 | `max_prefixes_restart` | Seconds after such a Cease before the session is started again. Absent or `0`: the session **stays down**, even if the peer connects, until `StartPeer` or a daemon restart |
-| `automatic_retry_limit` | After that many consecutive limit restarts the session stays down until `StartPeer` |
+| `automatic_retry_limit` | After that many consecutive limit restarts the session stays down until `StartPeer`. A session that stays up for an hour starts the count again |
 
 `ironbgpd check` warns about a limit of `0` (the first prefix of that
 family tears the session down) and about `max_prefixes_restart` without a

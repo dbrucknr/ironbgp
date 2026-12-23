@@ -13,13 +13,33 @@
 // exceeds its limit again, it is held down as if `max_prefixes_restart` were
 // not set, until `StartPeer` or a daemon restart.
 //
-// Pure: no I/O.
+// "Consecutive" ends with a session that recovered: one that stayed Established
+// for `RUN_ENDS_AFTER` (#737). Reaching Established is not enough, as a peer
+// that always sends too many routes establishes every time.
+//
+// Pure: no I/O, and the caller passes the time in.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::num::NonZeroU32;
+use std::time::Duration;
+
+use tokio::time::Instant;
 
 use crate::config::PeerConfig;
+
+/// How long a session must stay Established for the restarts before it to be no
+/// longer consecutive with the next one.
+///
+/// RFC 4486 §4 does not say when a run of retries ends. The invariant is that a
+/// peer whose table is over the limit is held down in the end, so the time must
+/// be longer than such a peer takes to send that many routes: a shorter one
+/// would clear the count in each session, and the peer would be restarted
+/// without bound. An hour is enough for 3.6 million routes at 1,000 a second.
+/// It is much longer than the session's own `DAMPING_RESET_AFTER` (60 s), which
+/// a slow table transfer outlasts, and where a mistake costs only a shorter
+/// wait.
+pub(crate) const RUN_ENDS_AFTER: Duration = Duration::from_secs(3600);
 
 #[derive(Debug, Default)]
 pub(crate) struct PrefixRestarts {
@@ -28,6 +48,8 @@ pub(crate) struct PrefixRestarts {
     limits: HashMap<IpAddr, Option<NonZeroU32>>,
     /// Restarts made since the count was last cleared.
     made: HashMap<IpAddr, u32>,
+    /// When each peer's present session was Established.
+    up_since: HashMap<IpAddr, Instant>,
 }
 
 impl PrefixRestarts {
@@ -49,11 +71,33 @@ impl PrefixRestarts {
     pub(crate) fn remove(&mut self, peer: IpAddr) {
         self.limits.remove(&peer);
         self.made.remove(&peer);
+        self.up_since.remove(&peer);
+    }
+
+    /// `peer`'s session is Established. By itself this clears nothing.
+    pub(crate) fn established(&mut self, peer: IpAddr, now: Instant) {
+        self.session_over(peer, now);
+        self.up_since.insert(peer, now);
+    }
+
+    /// `peer`'s session, if it had one, is over, whatever ended it. If it was
+    /// Established for [`RUN_ENDS_AFTER`], the restarts before it are not
+    /// consecutive with any that follow.
+    pub(crate) fn session_over(&mut self, peer: IpAddr, now: Instant) {
+        let recovered = self
+            .up_since
+            .remove(&peer)
+            .is_some_and(|at| now.saturating_duration_since(at) >= RUN_ENDS_AFTER);
+        if recovered {
+            self.made.remove(&peer);
+        }
     }
 
     /// `peer` exceeded its prefix limit and has `max_prefixes_restart` set.
     /// Whether it may be restarted once more; if so, the restart is counted.
-    pub(crate) fn allow(&mut self, peer: IpAddr) -> bool {
+    /// This ends its session.
+    pub(crate) fn allow(&mut self, peer: IpAddr, now: Instant) -> bool {
+        self.session_over(peer, now);
         let limit = self.limits.get(&peer).copied().unwrap_or(Some(
             ironbgp_session::transport::IdleHoldPolicy::DEFAULT_CEASE_RETRY_LIMIT,
         ));
@@ -103,7 +147,9 @@ mod tests {
     fn the_bound_allows_that_many_restarts() {
         let mut r = PrefixRestarts::new(&[peer(Some(3))]);
         assert_eq!(
-            (0..5).map(|_| r.allow(PEER)).collect::<Vec<_>>(),
+            (0..5)
+                .map(|_| r.allow(PEER, Instant::now()))
+                .collect::<Vec<_>>(),
             [true, true, true, false, false]
         );
     }
@@ -114,16 +160,18 @@ mod tests {
     #[test]
     fn clearing_the_count_allows_restarts_again() {
         let mut r = PrefixRestarts::new(&[peer(Some(1))]);
-        assert!(r.allow(PEER));
-        assert!(!r.allow(PEER));
+        assert!(r.allow(PEER, Instant::now()));
+        assert!(!r.allow(PEER, Instant::now()));
         r.clear(PEER);
-        assert!(r.allow(PEER));
+        assert!(r.allow(PEER, Instant::now()));
     }
 
     #[test]
     fn the_default_bound_is_the_sessions() {
         let mut r = PrefixRestarts::new(&[peer(None)]);
-        let allowed = (0..100).take_while(|_| r.allow(PEER)).count();
+        let allowed = (0..100)
+            .take_while(|_| r.allow(PEER, Instant::now()))
+            .count();
         assert_eq!(
             allowed,
             ironbgp_session::transport::IdleHoldPolicy::DEFAULT_CEASE_RETRY_LIMIT.get() as usize
@@ -133,17 +181,46 @@ mod tests {
     #[test]
     fn zero_means_no_bound() {
         let mut r = PrefixRestarts::new(&[peer(Some(0))]);
-        assert!((0..1000).all(|_| r.allow(PEER)));
+        assert!((0..1000).all(|_| r.allow(PEER, Instant::now())));
     }
 
     #[test]
     fn reconfiguring_or_removing_a_peer_clears_its_count() {
         let mut r = PrefixRestarts::new(&[peer(Some(1))]);
-        assert!(r.allow(PEER));
+        assert!(r.allow(PEER, Instant::now()));
         r.configure(&peer(Some(1)));
         assert_eq!(r.made(PEER), 0);
-        assert!(r.allow(PEER));
+        assert!(r.allow(PEER, Instant::now()));
         r.remove(PEER);
         assert_eq!(r.made(PEER), 0);
+    }
+
+    /// The time counts from Established to the end of that same session, and
+    /// from the full length on: a removed peer's or an ended session's time is
+    /// not carried over.
+    #[test]
+    fn only_a_session_up_for_the_whole_time_ends_the_run() {
+        let start = Instant::now();
+        let short = RUN_ENDS_AFTER
+            .checked_sub(Duration::from_millis(1))
+            .unwrap();
+        for (up, expected) in [(Duration::ZERO, 1), (short, 1), (RUN_ENDS_AFTER, 0)] {
+            let mut r = PrefixRestarts::new(&[peer(Some(5))]);
+            assert!(r.allow(PEER, start));
+            r.established(PEER, start);
+            assert_eq!(r.made(PEER), 1, "Established alone clears nothing");
+            r.session_over(PEER, start + up);
+            assert_eq!(r.made(PEER), expected, "up for {up:?}");
+            // Down for a long time: not time spent Established.
+            assert!(r.allow(PEER, start + 10 * RUN_ENDS_AFTER));
+            assert_eq!(r.made(PEER), expected + 1, "up for {up:?}");
+        }
+        let mut r = PrefixRestarts::new(&[peer(Some(5))]);
+        r.established(PEER, start);
+        r.remove(PEER);
+        r.configure(&peer(Some(5)));
+        assert!(r.allow(PEER, start));
+        r.session_over(PEER, start + RUN_ENDS_AFTER);
+        assert_eq!(r.made(PEER), 1, "the removed peer's session");
     }
 }

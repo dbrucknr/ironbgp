@@ -427,7 +427,9 @@ impl DaemonState {
             );
             let restart = self.peer_max_prefixes_restart.get(&peer_ip).copied();
             if let Some(restart_secs) = restart
-                && self.prefix_restarts.allow(peer_ip)
+                && self
+                    .prefix_restarts
+                    .allow(peer_ip, tokio::time::Instant::now())
             {
                 let deadline =
                     Instant::now() + std::time::Duration::from_secs(u64::from(restart_secs));
