@@ -8212,7 +8212,7 @@ peer's candidates.
   announcements, withdrawals, session losses, slot reuse, Graceful Restart stale marking
   and sweeps, and next hops that change.
 
-## ADR-105 — Originated routes keep their next-hop watch and their ordered set
+## ADR-106 — Originated routes keep their next-hop watch and their ordered set
 
 **Date:** 2026-12-22  
 **Status:** Accepted (#506 step 3, memory study of 2026-12-22: not taken)

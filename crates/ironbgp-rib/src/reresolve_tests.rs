@@ -1007,7 +1007,7 @@ fn a_prefix_is_linked_to_a_next_hop_once_however_many_candidates_use_it() {
 }
 
 /// #506 step 3 proposed not tracking the next hops of locally originated
-/// routes. It is not safe (ADR-105): an originated route carries the next hop
+/// routes. It is not safe (ADR-106): an originated route carries the next hop
 /// its caller gave, a helper address for null routing for instance, and that
 /// resolves through the kernel like any peer's. RFC 4271 §9.1.2: a route whose
 /// `NEXT_HOP` does not resolve is excluded from selection, and "If either the

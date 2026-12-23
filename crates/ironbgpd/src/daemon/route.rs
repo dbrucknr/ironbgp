@@ -555,7 +555,7 @@ impl DaemonState {
     }
 
     /// The originated-route sets hold exactly the prefixes the local-origin
-    /// peer has a Loc-RIB candidate for (ADR-105): the sets are an ordered
+    /// peer has a Loc-RIB candidate for (ADR-106): the sets are an ordered
     /// index of those candidates, for the resumable listing. O(originated).
     /// Logs a violation at ERROR, then panics.
     pub(crate) fn check_originated_routes(&self) {

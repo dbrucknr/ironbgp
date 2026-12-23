@@ -298,7 +298,7 @@ impl<A: IpAddress> LocRib<A> {
         let next_hop = route.next_hop;
         // The skip the memory study proposed for originated routes, kept as
         // a mutant to show it is not safe: their next hops are the caller's
-        // and resolve through the kernel like any other (ADR-105).
+        // and resolve through the kernel like any other (ADR-106).
         #[cfg(test)]
         let next_hop = if crate::mutants::active(crate::mutants::Mutant::LocalRoutesNotWatched)
             && route.peer_type == ironbgp_types::PeerType::Local

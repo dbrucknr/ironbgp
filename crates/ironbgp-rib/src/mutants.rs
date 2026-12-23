@@ -63,7 +63,7 @@ pub(crate) enum Mutant {
     /// address (ADR-105).
     SelectionComparesIndices,
     /// `LocRib::insert` does not watch a locally originated route's next
-    /// hop, as #506 step 3 proposed (ADR-105).
+    /// hop, as #506 step 3 proposed (ADR-106).
     LocalRoutesNotWatched,
 }
 
