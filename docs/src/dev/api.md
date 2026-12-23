@@ -87,10 +87,8 @@ The stream sends the current table, an `END_INITIAL` marker, then each change. I
 first event carries the `daemon_instance_id` (the CLI prints it on standard error):
 another ID after a reconnect means that the daemon restarted and lost its originated
 routes.
-A slow reader of `WatchRoutes` is not cut off: it gets each changed prefix as it
-is when it reads. A reader of `WatchPeers` that falls 1024 changes behind is
-disconnected with an error saying so; reconnect and start again
-([Troubleshooting](../deploy/troubleshooting.md)).
+A slow reader is not cut off: it gets each changed prefix (`WatchRoutes`) or peer
+(`WatchPeers`) as it is when it reads.
 
 **4. Withdraw it.**
 

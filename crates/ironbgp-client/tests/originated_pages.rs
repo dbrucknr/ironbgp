@@ -6,7 +6,11 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use ironbgp_client::{IronbgpClient, error::ClientError, types::DaemonInstanceId};
+use ironbgp_client::{
+    IronbgpClient, OriginatedPages,
+    error::{ClientError, ConvertError},
+    types::DaemonInstanceId,
+};
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{Request, Response, Status};
 
@@ -200,4 +204,30 @@ async fn the_trait_method_reads_every_page_of_one_process() {
     );
     assert_eq!(prefixes(&listed.routes), ["12.0.0.0/8"]);
     assert_eq!(*pages.asked.lock().unwrap(), ["", "10.0.0.0/8", ""]);
+}
+
+/// A token that comes back would have the listing go round for ever (#115).
+/// The reader stays where it was: asked again, it does not say that the
+/// listing is complete.
+#[tokio::test]
+async fn a_listing_that_goes_round_fails() {
+    let page = |next| ("a", "10.0.0.0/8", next);
+    let round = [page("x"), page("y"), page("x"), page("x")];
+    let repeated = |e: ClientError| {
+        assert!(
+            matches!(&e, ClientError::Convert(ConvertError::RepeatedPageToken(t)) if t == "x"),
+            "{e}"
+        );
+    };
+
+    let (mut client, pages) = serve(&round).await;
+    repeated(client.originated_routes().await.unwrap_err());
+    assert_eq!(*pages.asked.lock().unwrap(), ["", "x", "y"]);
+
+    let (mut client, _) = serve(&round).await;
+    let mut reader = OriginatedPages::new(&mut client, std::num::NonZeroU32::MIN);
+    assert!(reader.next_page().await.unwrap().is_some());
+    assert!(reader.next_page().await.unwrap().is_some());
+    repeated(reader.next_page().await.unwrap_err());
+    repeated(reader.next_page().await.unwrap_err());
 }

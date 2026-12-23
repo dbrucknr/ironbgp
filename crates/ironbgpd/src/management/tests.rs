@@ -119,7 +119,9 @@ fn bind() -> tokio::net::TcpListener {
 struct Daemon {
     url: String,
     state: Arc<RwLock<DaemonState>>,
-    commands: mpsc::Receiver<DaemonCommand>,
+    commands: mpsc::UnboundedReceiver<DaemonCommand>,
+    /// Orders a look at `commands` behind what the RPCs have sent.
+    processor: mpsc::Sender<DaemonCommand>,
     session_commands: mpsc::Receiver<SessionCommand>,
     updates: mpsc::Receiver<UpdateMessage>,
     /// Holds the sidecar, so that policy changes are stored (#237).
@@ -226,7 +228,8 @@ export_default = "reject"
         } else {
             "http"
         };
-        let (cmd_tx, commands) = mpsc::channel(64);
+        let (cmd_tx, commands) = crate::daemon::accepting_processor();
+        let processor = cmd_tx.clone();
         let stop_senders = Arc::new(Mutex::new(HashMap::from([(IpAddr::V4(PEER), stop_tx)])));
         tokio::spawn(grpc::serve_on(
             incoming,
@@ -243,6 +246,7 @@ export_default = "reject"
             url: format!("{scheme}://{address}"),
             state,
             commands,
+            processor,
             session_commands,
             updates,
             _saved: saved,
@@ -286,9 +290,15 @@ export_default = "reject"
         }
     }
 
-    fn emitted(&mut self) -> Emitted {
+    async fn emitted(&mut self) -> Emitted {
+        let (reply, reached) = tokio::sync::oneshot::channel();
+        self.processor
+            .send(DaemonCommand::Quiesce(reply))
+            .await
+            .unwrap();
+        reached.await.unwrap();
         Emitted {
-            peer_commands: drain(&mut self.commands),
+            peer_commands: std::iter::from_fn(|| self.commands.try_recv().ok()).count(),
             session_commands: drain(&mut self.session_commands),
             updates: drain(&mut self.updates),
         }
@@ -458,7 +468,7 @@ async fn assert_leaves_routing_alone(
     check(&outcomes);
     assert_eq!(daemon.routing().await, before, "routing state changed");
     assert_eq!(
-        daemon.emitted(),
+        daemon.emitted().await,
         Emitted::default(),
         "something left the daemon core"
     );
@@ -483,7 +493,7 @@ async fn permitted_mutations_are_visible() {
     assert_eq!(after.loc_rib, ["192.0.2.0/24", "192.0.2.128/25"]);
     assert_eq!(after.import_default, "Reject");
     assert_eq!(after.export_default, "Accept");
-    let emitted = daemon.emitted();
+    let emitted = daemon.emitted().await;
     // AddPeer and RemovePeer.
     assert_eq!(emitted.peer_commands, 2);
     // SoftReset and StartPeer.
@@ -522,7 +532,7 @@ async fn a_read_only_client_cannot_clear_a_stored_policy() {
     let restricted = daemon.routing().await;
     assert_eq!(restricted.import_default, "Reject");
     assert_eq!(restricted.stored.len(), 1, "{restricted:?}");
-    daemon.emitted();
+    daemon.emitted().await;
 
     assert_eq!(viewer.list_stored_policies().await.unwrap().len(), 1);
     let denied = viewer
@@ -530,7 +540,7 @@ async fn a_read_only_client_cannot_clear_a_stored_policy() {
         .await;
     assert_eq!(code(&denied), Some(Code::PermissionDenied), "{denied:?}");
     assert_eq!(daemon.routing().await, restricted, "state changed");
-    assert_eq!(daemon.emitted(), Emitted::default());
+    assert_eq!(daemon.emitted().await, Emitted::default());
 
     // The same call changes both when it is allowed.
     operator
@@ -749,7 +759,7 @@ async fn a_client_without_a_certificate_cannot_mutate() {
         );
     }
     assert_eq!(daemon.routing().await, before);
-    assert_eq!(daemon.emitted(), Emitted::default());
+    assert_eq!(daemon.emitted().await, Emitted::default());
 
     // The same calls with a certificate do change things, so what stopped
     // them above was the missing certificate.
@@ -763,7 +773,7 @@ async fn a_client_without_a_certificate_cannot_mutate() {
         assert!(result.is_ok(), "{path}: {result:?}");
     }
     assert_ne!(daemon.routing().await, before);
-    assert_eq!(daemon.emitted().peer_commands, 2);
+    assert_eq!(daemon.emitted().await.peer_commands, 2);
 
     // Every write RPC in the table is among the calls above.
     let mut called: Vec<&str> = outcomes.iter().map(|&(path, _)| path).collect();
@@ -808,7 +818,7 @@ async fn plaintext_on_loopback_keeps_working() {
     let mut client = IronbgpClient::connect(daemon.url.clone()).unwrap();
     assert_all_succeed(&every_read(&mut client).await);
     assert_all_succeed(&every_mutation(&mut client).await);
-    assert_eq!(daemon.emitted().peer_commands, 2);
+    assert_eq!(daemon.emitted().await.peer_commands, 2);
 }
 
 /// The served daemon lists the features a client checks for, so a current
@@ -851,7 +861,7 @@ async fn the_daemon_lists_the_features_the_client_checks_for() {
     .await
     .expect("PRESERVE and a prefix limit");
     assert_eq!(
-        daemon.emitted().peer_commands,
+        daemon.emitted().await.peer_commands,
         1,
         "AddPeer reached the daemon"
     );
