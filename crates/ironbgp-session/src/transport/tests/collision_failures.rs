@@ -46,6 +46,8 @@ fn sockets() -> (TcpStream, std::net::TcpStream) {
 pub(super) struct Bench {
     pub(super) handle: SpawnedSessionHandle,
     dials: mpsc::UnboundedReceiver<Dial>,
+    /// A dial seen by [`Self::dials_again`], for [`Self::dial`] to return.
+    next_dial: Option<Dial>,
     states: mpsc::UnboundedReceiver<State>,
     validated: mpsc::UnboundedReceiver<State>,
     transports: Arc<Mutex<VecDeque<MockTransport>>>,
@@ -71,6 +73,7 @@ impl Bench {
         Self {
             handle,
             dials,
+            next_dial: None,
             states,
             validated,
             transports,
@@ -90,13 +93,21 @@ impl Bench {
     /// The session's next dial, and when it was made. What the session
     /// reported before it belongs to an earlier attempt, and is dropped.
     pub(super) async fn dial(&mut self) -> (Dial, Instant) {
-        let dial = tokio::time::timeout(DAY, self.dials.recv())
-            .await
-            .expect("the session never dialled again")
-            .expect("session gone");
+        assert!(self.dials_again().await, "the session never dialled again");
+        let dial = self.next_dial.take().expect("just checked");
         while self.states.try_recv().is_ok() {}
         while self.validated.try_recv().is_ok() {}
         (dial, Instant::now())
+    }
+
+    /// Whether the session dials again by itself, given a day. The dial is
+    /// left for [`Self::dial`].
+    pub(super) async fn dials_again(&mut self) -> bool {
+        if self.next_dial.is_none() {
+            let dial = tokio::time::timeout(DAY, self.dials.recv()).await;
+            self.next_dial = dial.ok().map(|d| d.expect("session gone"));
+        }
+        self.next_dial.is_some()
     }
 
     /// Completes `dial`. The peer's end, which has read our OPEN.

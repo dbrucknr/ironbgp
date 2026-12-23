@@ -10,7 +10,7 @@ use bytes::{BufMut, BytesMut};
 use ironbgp_types::PeerType;
 use tokio_util::codec::{Decoder, Encoder};
 
-use crate::message::{AsnWidth, BgpMessage, CodecError, DecodeFailure, MessageSizeLimit};
+use crate::message::{AsnWidth, BgpMessage, CodecError, DecodeFailure, MARKER, MessageSizeLimit};
 
 /// Total size of the BGP message header in bytes (marker + length + type).
 const HEADER_LEN: usize = 19;
@@ -63,9 +63,10 @@ impl From<DecodeFailure> for FramingError {
 /// BGP framing codec for use with [`tokio_util::codec::FramedRead`] /
 /// [`tokio_util::codec::FramedWrite`].
 ///
-/// The BGP header carries a 2-byte total-length field at offset 16. The codec
-/// accumulates bytes until that many are available, then calls
-/// [`BgpMessage::decode`] on the complete frame.
+/// The BGP header carries a 2-byte total-length field at offset 16, after the
+/// 16-octet marker. The codec checks the marker, then the length, accumulates
+/// bytes until that many are available, and calls [`BgpMessage::decode`] on
+/// the complete frame.
 ///
 /// By default the codec enforces the RFC 4271 4096-byte maximum in both
 /// directions. RFC 8654 raises it for each direction separately: call
@@ -166,6 +167,13 @@ impl Decoder for BgpCodec {
         if src.len() < HEADER_LEN {
             src.reserve(HEADER_LEN - src.len());
             return Ok(None);
+        }
+
+        // RFC 4271 §6.1: a Marker that is not all ones is "a synchronization
+        // error". The octets after it are then not a Length, so this comes
+        // first, and nothing waits for a body they may announce.
+        if src[..LEN_OFFSET] != MARKER {
+            return Err(DecodeFailure::classify(src, CodecError::InvalidMarker).into());
         }
 
         let raw_len = u16::from_be_bytes([src[LEN_OFFSET], src[LEN_OFFSET + 1]]);
@@ -342,6 +350,30 @@ mod tests {
         bytes[0] = 0x00; // corrupt the first marker byte
         let mut buf = BytesMut::from(bytes.as_slice());
         assert_eq!(refused(&mut codec, &mut buf), CodecError::InvalidMarker);
+    }
+
+    /// RFC 4271 §6.1: with any one Marker octet wrong the connection is not
+    /// synchronized, whatever the Length octets hold and whichever limit
+    /// (RFC 8654 §4) is in effect, and that is known from the header alone.
+    #[test]
+    fn a_bad_marker_is_reported_before_any_length() {
+        for limit in [MessageSizeLimit::Standard, MessageSizeLimit::Extended] {
+            for at in 0..16 {
+                for length in [0_u16, 18, 19, 4096, 4097, u16::MAX] {
+                    let mut codec = BgpCodec::new();
+                    codec.set_receive_limit(limit);
+                    let mut buf = BytesMut::from([0xFF_u8; 16].as_slice());
+                    buf[at] = 0xFE;
+                    buf.extend_from_slice(&length.to_be_bytes());
+                    buf.extend_from_slice(&[2]);
+                    assert_eq!(
+                        refused(&mut codec, &mut buf),
+                        CodecError::InvalidMarker,
+                        "octet {at}, length {length}, {limit:?}"
+                    );
+                }
+            }
+        }
     }
 
     // ── Encoder ───────────────────────────────────────────────────────────────
