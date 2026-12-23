@@ -240,6 +240,12 @@ pub struct AdjRibOut<A: IpAddress> {
     /// [`DEFERRED_SEEN_MOST`], and how many it counted ([`StaleDeferred`]).
     deferred: GrowingMap<Nlri<A>, ()>,
     deferred_count: u64,
+    /// A ROUTE-REFRESH is waiting to be answered, or its pass is under way
+    /// ([`begin_refresh`](Self::begin_refresh)).
+    refreshing: bool,
+    /// How many ROUTE-REFRESHes have been answered: an [`Aside`] older than
+    /// the last never settles.
+    refreshes: u64,
 }
 
 /// The route a peer holds for a prefix, kept while a change to it is owed
@@ -253,6 +259,8 @@ struct Aside {
     /// A ROUTE-REFRESH owes the route again ([`AdjRibOut::resend`]): a
     /// change back to it is still owed, so it never settles.
     resend: bool,
+    /// [`AdjRibOut::refreshes`] when it was kept aside.
+    refreshes: u64,
 }
 
 impl<A: IpAddress> AdjRibOut<A> {
@@ -271,6 +279,8 @@ impl<A: IpAddress> AdjRibOut<A> {
             stale_most: None,
             deferred: GrowingMap::new(),
             deferred_count: 0,
+            refreshing: false,
+            refreshes: 0,
         }
     }
 
@@ -297,6 +307,8 @@ impl<A: IpAddress> AdjRibOut<A> {
             stale_most: None,
             deferred: GrowingMap::new(),
             deferred_count: 0,
+            refreshing: false,
+            refreshes: 0,
         }
     }
 
@@ -383,11 +395,17 @@ impl<A: IpAddress> AdjRibOut<A> {
         // again with the same attributes never frees the set it keeps.
         let attrs = self.sets.intern(attrs);
         let Self {
-            routes, sets, held, ..
+            routes,
+            sets,
+            held,
+            refreshing,
+            refreshes,
+            ..
         } = self;
+        let settling = (!*refreshing).then_some(*refreshes);
         let Some(stored) = routes.get_mut(key) else {
             // The peer holds nothing for the prefix, or what `held` keeps.
-            let settled = settles(held, nlri, &attrs);
+            let settled = settles(held, nlri, &attrs, settling);
             routes.insert_new(Stored {
                 nlri,
                 attrs,
@@ -414,10 +432,11 @@ impl<A: IpAddress> AdjRibOut<A> {
                 Aside {
                     attrs: Arc::clone(&replaced),
                     resend: false,
+                    refreshes: *refreshes,
                 },
             );
             stored.sent = false;
-        } else if settles(held, nlri, &stored.attrs) {
+        } else if settles(held, nlri, &stored.attrs, settling) {
             stored.sent = true;
             return InsertOutcome::Held(Some(prev));
         }
@@ -434,6 +453,7 @@ impl<A: IpAddress> AdjRibOut<A> {
                 Aside {
                     attrs: Arc::clone(&stored.attrs),
                     resend: false,
+                    refreshes: self.refreshes,
                 },
             );
         }
@@ -477,10 +497,30 @@ impl<A: IpAddress> AdjRibOut<A> {
                 Aside {
                     attrs: Arc::clone(&stored.attrs),
                     resend: true,
+                    refreshes: self.refreshes,
                 },
             );
         } else if let Some(aside) = self.held.get_mut(&key.nlri()) {
             aside.resend = true;
+        }
+    }
+
+    /// The peer asked for the table again (ROUTE-REFRESH, RFC 2918 §4). Until
+    /// [`end_refresh`](Self::end_refresh), a change back to the route the peer
+    /// holds is sent, not settled; so is a later change back to a route kept
+    /// aside before then. The pass that answers visits the routes there are:
+    /// one withdrawn when it goes by, its withdrawal not yet sent, is not
+    /// among them, and [`resend`](Self::resend) is never called for it. Were
+    /// it then to settle, the peer would be sent nothing for the prefix.
+    /// Costs no work per route.
+    pub fn begin_refresh(&mut self) {
+        self.refreshing = true;
+    }
+
+    /// The pass that answers the last ROUTE-REFRESH has visited every route.
+    pub fn end_refresh(&mut self) {
+        if std::mem::take(&mut self.refreshing) {
+            self.refreshes += 1;
         }
     }
 
@@ -905,17 +945,24 @@ impl AttrSets {
 
 /// Whether the route the peer holds for `nlri`, kept in `held`, is the one
 /// `attrs` describes, as the peer sees it. If it is, it is no longer kept:
-/// the stored route is what the peer holds.
+/// the stored route is what the peer holds. `settling` is the table's
+/// [`refreshes`](AdjRibOut::refreshes), or `None` while one is unanswered,
+/// when nothing settles ([`AdjRibOut::begin_refresh`]).
 fn settles<A: IpAddress>(
     held: &mut GrowingMap<Nlri<A>, Aside>,
     nlri: Nlri<A>,
     attrs: &Arc<Shared>,
+    settling: Option<u64>,
 ) -> bool {
+    let Some(refreshes) = settling else {
+        return false;
+    };
     if held.is_empty() {
         return false;
     }
     let settled = held.get(&nlri).is_some_and(|aside| {
         !aside.resend
+            && aside.refreshes == refreshes
             && (Arc::ptr_eq(&aside.attrs, attrs)
                 || aside
                     .attrs
@@ -1919,6 +1966,37 @@ mod tests {
         assert!(matches!(rib.owed(&n), Owed::Withdraw));
         assert!(matches!(rib.insert(variant(0)), InsertOutcome::Held(None)));
         assert!(matches!(rib.owed(&n), Owed::Nothing));
+    }
+
+    /// RFC 2918 §4 (#702): the peer holds a route whose withdrawal is owed
+    /// when it asks for the table. The route is back before the withdrawal
+    /// goes, while the pass runs or after it: it is sent again both times.
+    /// Once that is done, a change back settles as before.
+    #[test]
+    fn a_route_withdrawn_at_a_refresh_is_sent_when_it_is_back() {
+        for back_during_the_pass in [true, false] {
+            let mut rib: AdjRibOut<Ipv4Addr> = AdjRibOut::new(ebgp_peer(), PeerType::External);
+            let n = nlri("192.0.2.0/24");
+            rib.insert(variant(0));
+            rib.sent(&n);
+            rib.withdraw(&n);
+            rib.begin_refresh();
+            if !back_during_the_pass {
+                rib.end_refresh();
+            }
+            assert!(matches!(
+                rib.insert(variant(0)),
+                InsertOutcome::Accepted(None)
+            ));
+            assert!(matches!(rib.owed(&n), Owed::Announce(_)));
+            rib.end_refresh();
+            rib.sent(&n);
+            assert_eq!(rib.held_aside(), 0);
+
+            rib.withdraw(&n);
+            assert!(matches!(rib.insert(variant(0)), InsertOutcome::Held(None)));
+            assert!(matches!(rib.owed(&n), Owed::Nothing));
+        }
     }
 
     /// A ROUTE-REFRESH owes the route the peer holds, and a re-insert of the

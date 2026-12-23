@@ -53,6 +53,7 @@ impl DaemonState {
                         .peer_queue(peer_ip)
                         .map(|q| q.v4.request_walk(WalkMode::Refresh, end))
                         .is_some()
+                    && begin(self.adj_ribs_out.get_mut(&peer_ip))
             }
             AfiSafi::IPV6_UNICAST => {
                 if self.selection_deferral.v6_deferred() {
@@ -64,6 +65,7 @@ impl DaemonState {
                         .peer_queue(peer_ip)
                         .map(|q| q.v6.request_walk(WalkMode::Refresh, end))
                         .is_some()
+                    && begin(self.adj_ribs_out_v6.get_mut(&peer_ip))
             }
             _ => false,
         };
@@ -83,4 +85,14 @@ impl DaemonState {
             "re-advertising Adj-RIB-Out on ROUTE-REFRESH (RFC 2918 §4)"
         );
     }
+}
+
+/// Starts the refresh in the peer's table (`AdjRibOut::begin_refresh`), and
+/// says whether it has one.
+fn begin<A: ironbgp_types::IpAddress>(adj: Option<&mut AdjRibOut<A>>) -> bool {
+    #[cfg(test)]
+    if super::mutants::active(super::mutants::Mutant::RefreshLetsChangesSettle) {
+        return adj.is_some();
+    }
+    adj.map(AdjRibOut::begin_refresh).is_some()
 }

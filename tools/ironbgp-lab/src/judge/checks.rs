@@ -132,6 +132,16 @@ pub struct Gr<'a> {
     /// The router's table read while the session was down, with the time
     /// of the read: what it retained.
     pub outage_reads: &'a [(f64, BTreeMap<Family, Rib>)],
+    /// The controller reconciles after an outage (`outage-reconcile`): once
+    /// the new session is up it asks again for the removals it decided
+    /// while the session was down, and `judge.gr.reconciled.<f>` is judged.
+    pub reconcile: bool,
+    /// The speaker's `replay_timeout`, in seconds: how long each new process
+    /// holds its sessions for the controller's replay.
+    pub replay_timeout: u64,
+    /// `judge.gr.replay_margin` is judged: every scenario but `slow-replay`,
+    /// whose replay is meant to outlast the hold.
+    pub replay_margin: bool,
 }
 
 /// Whether both OPENs of `stream` carried the "N" bit (RFC 8538 §2).
@@ -175,6 +185,12 @@ pub fn declared(refusal: bool, partition: bool, gr: Option<GrDeclared>) -> Vec<S
             if g.outage_reads {
                 v.push(format!("judge.gr.retained.{}", f.name()));
             }
+            if g.reconcile {
+                v.push(format!("judge.gr.reconciled.{}", f.name()));
+            }
+        }
+        if g.replay_margin {
+            v.push("judge.gr.replay_margin".to_owned());
         }
     }
     for f in Family::ALL {
@@ -193,6 +209,10 @@ pub fn declared(refusal: bool, partition: bool, gr: Option<GrDeclared>) -> Vec<S
 #[derive(Debug, Clone, Copy)]
 pub struct GrDeclared {
     pub outage_reads: bool,
+    /// `judge.gr.reconciled.*`: the `outage-reconcile` scenario.
+    pub reconcile: bool,
+    /// `judge.gr.replay_margin`: every scenario but `slow-replay`.
+    pub replay_margin: bool,
 }
 
 /// Verdicts judged per family.
@@ -263,8 +283,10 @@ fn check(id: String, failures: &[String], total_failures: usize, detail: Value) 
     }
 }
 
-/// One prefix's wire history: `(time, stream, route or withdrawn)`.
-type WireEvent = (f64, u64, Option<Arc<PeerRoute>>);
+/// One prefix's wire history: `(time, stream, route or withdrawn, index of
+/// the message in the capture)`. The index orders messages of one frame,
+/// which share a time.
+type WireEvent = (f64, u64, Option<Arc<PeerRoute>>, usize);
 type Events = Vec<WireEvent>;
 
 struct Wire {
@@ -278,6 +300,9 @@ struct Wire {
     /// Each lets every prefix of that family be sent once more unchanged
     /// (the answer re-advertises the table, RFC 2918 §4), once.
     refresh: BTreeMap<(u64, Family), Vec<f64>>,
+    /// The speaker's first End-of-RIB of each stream and family: its time
+    /// and its index in the capture.
+    eor: BTreeMap<(u64, Family), (f64, usize)>,
 }
 
 fn wire(cap: &Capture) -> Wire {
@@ -286,9 +311,10 @@ fn wire(cap: &Capture) -> Wire {
         span: BTreeMap::new(),
         last: None,
         refresh: BTreeMap::new(),
+        eor: BTreeMap::new(),
     };
     let mut first_update: BTreeMap<u64, f64> = BTreeMap::new();
-    for m in &cap.msgs {
+    for (i, m) in cap.msgs.iter().enumerate() {
         let s = w.span.entry(m.stream).or_insert((m.t, m.t));
         s.0 = s.0.min(m.t);
         s.1 = s.1.max(m.t);
@@ -299,6 +325,9 @@ fn wire(cap: &Capture) -> Wire {
             Kind::RouteRefresh(Some(f)) if !m.from_speaker => {
                 w.refresh.entry((m.stream, *f)).or_default().push(m.t);
             }
+            Kind::EndOfRib(f) if m.from_speaker => {
+                w.eor.entry((m.stream, *f)).or_insert((m.t, i));
+            }
             // RFC 4271 §9 (and RFC 7606 §5.3): a prefix both withdrawn and
             // announced in one UPDATE ends announced, so withdrawals first.
             Kind::Update {
@@ -306,13 +335,16 @@ fn wire(cap: &Capture) -> Wire {
                 announced,
             } if m.from_speaker => {
                 for p in withdrawn {
-                    w.events.entry(*p).or_default().push((m.t, m.stream, None));
+                    w.events
+                        .entry(*p)
+                        .or_default()
+                        .push((m.t, m.stream, None, i));
                 }
                 for (p, r) in announced {
                     w.events
                         .entry(*p)
                         .or_default()
-                        .push((m.t, m.stream, Some(r.clone())));
+                        .push((m.t, m.stream, Some(r.clone()), i));
                 }
             }
             _ => {}
@@ -716,6 +748,17 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
         })
         .collect();
 
+    // Sessions by their start: `(stream, first message, end)`. The last is
+    // still up when the capture stops (`judge.sessions`).
+    let mut session_order: Vec<(u64, f64, f64)> = sessions
+        .iter()
+        .filter_map(|s| {
+            let (a, _) = w.span.get(s)?;
+            Some((*s, *a, ends.get(s).map_or(f64::INFINITY, |e| e.at)))
+        })
+        .collect();
+    session_order.sort_by(|x, y| x.1.total_cmp(&y.1));
+
     for f in Family::ALL {
         let fam = f.name();
         let end = inp.expected.end(f);
@@ -731,8 +774,8 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
             let last = evs
                 .iter()
                 .rev()
-                .find(|(_, s, _)| Some(*s) == w.last)
-                .and_then(|(_, _, r)| r.clone());
+                .find(|(_, s, _, _)| Some(*s) == w.last)
+                .and_then(|(_, _, r, _)| r.clone());
             if let Some(r) = last {
                 wire_end.insert(*p, r);
             }
@@ -849,6 +892,25 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
         let mut by_end_examples: Vec<String> = Vec::new();
         let mut end_problems = Vec::new();
         let mut end_total = 0;
+        let mut left_total = 0usize;
+        let mut left_superseded = 0usize;
+        // A decision made at `t` while no session was up, toward the
+        // session that came next: that session's End-of-RIB for `f` is the
+        // removal ADR-103 documents for a controller that only replays
+        // ("What a controller that only replays gets"). It is owed once the
+        // initial update is complete (RFC 4724 §4.1), whose announcements are
+        // bounded by the announcement limit, so the bound is that session's
+        // first message and the limit. None while a session was up.
+        let left_to_eor = |t: f64| -> Option<Left> {
+            if session_order.iter().any(|(_, a, e)| *a <= t && t <= *e) {
+                return None;
+            }
+            let (s, a, _) = session_order.iter().find(|(_, a, _)| *a > t)?;
+            Some(Left {
+                eor: w.eor.get(&(*s, f)).map(|(e, _)| *e),
+                bound: a + inp.latency_limit,
+            })
+        };
         for (p, changes) in inp.expected.changes.iter().filter(|(p, _)| p.family() == f) {
             // The prefix's state at the router over time: its UPDATEs, and
             // where each session but the last took it away (marked with
@@ -858,7 +920,7 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
                 .get(p)
                 .into_iter()
                 .flatten()
-                .map(|(t, _, r)| (*t, r.as_deref(), None))
+                .map(|(t, _, r, _)| (*t, r.as_deref(), None))
                 .collect();
             // With Graceful Restart the router may keep the route, stale,
             // past the session's end: then what takes it away is the next
@@ -903,7 +965,7 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
                 // own UPDATEs (in `tl` already) say what became of it.
                 let sent_again = w.events.get(p).is_some_and(|evs| {
                     evs.iter()
-                        .any(|(te, se, _)| se != stream && *te > ended && *te <= gone)
+                        .any(|(te, se, _, _)| se != stream && *te > ended && *te <= gone)
                 });
                 (!sent_again).then_some((gone, None, Some(how)))
             }));
@@ -921,17 +983,35 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
             });
             for (k, c) in changes.iter().enumerate() {
                 let withdraw = matches!(c.state, State::Absent);
-                let limit = if withdraw {
+                let mut limit = if withdraw {
                     inp.withdraw_limit
                 } else {
                     inp.latency_limit
                 };
+                // A removal the controller decided while the session was down
+                // and never told the daemon (`Expected::untold`): ADR-103
+                // expects it at the next session's End-of-RIB, which must
+                // come within the announcement limit of that session's start
+                // (`left_to_eor`).
+                let left = (withdraw && inp.expected.untold.contains(&c.seq))
+                    .then(|| left_to_eor(c.t))
+                    .flatten();
+                if let Some(l) = &left {
+                    left_total += 1;
+                    limit = limit.max(l.bound - c.t - excused(c.t, l.bound));
+                }
                 // Replaced within the limit, not counting the time the link
                 // was cut (as for delivery, below): then it need not appear.
+                // One left to End-of-RIB need not appear if it was replaced
+                // before that End-of-RIB.
                 if let Some(next) = changes.get(k + 1)
-                    && next.t - c.t - excused(c.t, next.t) < limit
+                    && (next.t - c.t - excused(c.t, next.t) < limit && left.is_none()
+                        || left.as_ref().is_some_and(|l| next.t < l.removal()))
                 {
                     superseded += 1;
+                    if left.is_some() {
+                        left_superseded += 1;
+                    }
                     continue;
                 }
                 let before = tl.iter().rev().find(|(t, _, _)| *t <= c.t);
@@ -948,6 +1028,11 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
                 match met {
                     Some((d, None, _)) if d <= limit => {
                         judged += 1;
+                        // Its time counts from a decision the daemon was not
+                        // told of: no latency of the daemon's.
+                        if left.is_some() {
+                            continue;
+                        }
                         lat.push(d);
                         if withdraw {
                             wd_max = Some(wd_max.map_or(d, |m: f64| m.max(d)));
@@ -971,7 +1056,9 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
                                     .to_owned(),
                             );
                         }
-                        if let Some(next) = changes.get(k + 1) {
+                        // A later request for the same state (a removal
+                        // asked for again) leaves the read's confirmation.
+                        if let Some(next) = changes[k + 1..].iter().find(|n| n.state != c.state) {
                             bad.push(format!(
                                 "unconfirmed: request {} replaced it at {:.3}, before the router's table was read",
                                 next.seq, next.t
@@ -1011,18 +1098,34 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
                     other => {
                         judged += 1;
                         late_total += 1;
-                        if let Some((d, None, _)) = other {
+                        if let Some((d, None, _)) = other
+                            && left.is_none()
+                        {
                             lat.push(d);
                         }
                         if late.len() < EXAMPLES {
+                            let left_line = left.as_ref().map(|l| {
+                                format!(
+                                    " (decided while the session was down, left to End-of-RIB: due by {:.3}, the next session's start and {} s{})",
+                                    l.bound,
+                                    inp.latency_limit,
+                                    l.eor.map_or_else(
+                                        || ", and it sent none".to_owned(),
+                                        |e| format!(", End-of-RIB at {e:.3}")
+                                    )
+                                )
+                            });
+                            let left_line = left_line.unwrap_or_default();
                             late.push(match other {
-                                Some((d, None, _)) => format!("{p} ({what} {}): {d:.3} s", c.seq),
+                                Some((d, None, _)) => {
+                                    format!("{p} ({what} {}): {d:.3} s{left_line}", c.seq)
+                                }
                                 Some((d, Some(g), _)) => format!(
-                                    "{p} ({what} {}): no UPDATE; {} {d:.3} s later, past the limit",
+                                    "{p} ({what} {}): no UPDATE; {} {d:.3} s later, past the limit{left_line}",
                                     c.seq,
                                     g.name()
                                 ),
-                                None => format!("{p} ({what} {}): never", c.seq),
+                                None => format!("{p} ({what} {}): never{left_line}", c.seq),
                             });
                         }
                     }
@@ -1042,6 +1145,9 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
                 "superseded_within_limit": superseded,
                 "over_limit_or_never": late_total,
                 "satisfied_by_session_end": by_end,
+                "left_to_end_of_rib": left_total,
+                "left_to_end_of_rib_replaced_before_it": left_superseded,
+                "left_to_end_of_rib_means": "removals the controller decided while the session was down and never told the daemon (ADR-103): due at the next session's End-of-RIB, by that session's start and the announcement limit; their times are not in the percentiles",
                 "p50_s": percentile(&lat, 0.5), "p99_s": percentile(&lat, 0.99),
                 "max_s": lat.last(),
                 "measured_at": "the capture, on the router's side of the link: not when the router processed it",
@@ -1049,6 +1155,9 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
                 "session_ends": ends_detail,
             }),
         ));
+        if inp.gr.as_ref().is_some_and(|g| g.reconcile) {
+            out.push(reconciled(inp, &w, f, &session_order, &excused));
+        }
         out.push(check(
             format!("judge.latency.session_end.{fam}"),
             &end_problems,
@@ -1066,112 +1175,8 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
             }),
         ));
 
-        // Churn: per session, an UPDATE for a prefix must change what the
-        // router holds (RFC 4271 §9.2: "A BGP speaker SHOULD NOT advertise a
-        // given feasible BGP route from its Adj-RIB-Out if it would produce an
-        // UPDATE message containing the same BGP route as was previously
-        // advertised"), must move it to a state the controller asked for and
-        // has not since replaced with one already delivered (no withdraw and
-        // re-announce nobody asked for), and there must not be more changes
-        // than requests.
-        let mut dups = Vec::new();
-        let mut dup_total = 0;
-        let mut dup_after_refresh = 0;
-        let mut noise = Vec::new();
-        let mut noise_total = 0;
-        let mut excess = Vec::new();
-        let mut excess_total = 0;
-        let mut wire_changes = 0usize;
-        let none: Vec<Change> = Vec::new();
-        for (p, evs) in w.events.iter().filter(|(p, _)| p.family() == f) {
-            let changes = inp.expected.changes.get(p).unwrap_or(&none);
-            let mut by_stream: BTreeMap<u64, Vec<&WireEvent>> = BTreeMap::new();
-            for e in evs {
-                by_stream.entry(e.1).or_default().push(e);
-            }
-            for (s, list) in by_stream {
-                let mut cur: Option<&PeerRoute> = None;
-                let mut transitions = 0;
-                // Refresh answers this prefix has used up in this session.
-                let mut answered = 0;
-                let refreshes = w.refresh.get(&(s, f)).map_or(&[][..], Vec::as_slice);
-                // The oldest request the wire may still move to: it never
-                // goes back past one it has delivered. A new session starts
-                // from the request in force a limit before it began.
-                let start = w.span[&s].0;
-                let mut delivered = changes
-                    .iter()
-                    .rposition(|c| c.t <= start - inp.latency_limit)
-                    .unwrap_or(0);
-                for (t, _, r) in list {
-                    let r = r.as_deref();
-                    if r == cur {
-                        let allowed = refreshes.iter().filter(|rt| *rt < t).count();
-                        if answered < allowed {
-                            answered += 1;
-                            dup_after_refresh += 1;
-                        } else {
-                            dup_total += 1;
-                            if dups.len() < EXAMPLES {
-                                dups.push(format!("{p} at {t:.3}: {}", show(r)));
-                            }
-                        }
-                        continue;
-                    }
-                    transitions += 1;
-                    cur = r;
-                    let reached = changes
-                        .iter()
-                        .enumerate()
-                        .skip(delivered)
-                        .find(|(_, c)| c.t <= *t && same(&c.state, r))
-                        .map(|(j, _)| j);
-                    if let Some(j) = reached {
-                        delivered = j;
-                    } else {
-                        noise_total += 1;
-                        if noise.len() < EXAMPLES {
-                            noise.push(format!("{p} at {t:.3}: {}", show(r)));
-                        }
-                    }
-                }
-                wire_changes += transitions;
-                let (start, end) = w.span[&s];
-                let asked = changes
-                    .iter()
-                    .filter(|c| c.t >= start && c.t <= end)
-                    .count();
-                if transitions > asked + 1 {
-                    excess_total += 1;
-                    if excess.len() < EXAMPLES {
-                        excess.push(format!(
-                            "{p}: {transitions} changes in session {s} for {asked} request(s)"
-                        ));
-                    }
-                }
-            }
-        }
-        let requests = inp.expected.requests.get(&f).copied().unwrap_or(0);
-        let mut problems: Vec<String> = dups.iter().map(|d| format!("duplicate {d}")).collect();
-        problems.extend(noise.iter().map(|n| format!("unrequested {n}")));
-        problems.extend(excess.iter().map(|e| format!("excess {e}")));
-        out.push(check(
-            format!("judge.churn.{fam}"),
-            &problems,
-            dup_total + noise_total + excess_total,
-            json!({
-                "update_messages_total": inp.capture.updates(),
-                "prefix_changes_on_wire": wire_changes,
-                "requests": requests,
-                "duplicates": dup_total,
-                "duplicates_answering_route_refresh": dup_after_refresh,
-                "unrequested": noise_total,
-                "excess": excess_total,
-                "duplicate_examples": dups,
-                "unrequested_examples": noise,
-                "excess_examples": excess,
-            }),
-        ));
+        let stale = stale_at_start(inp, &w, &opens, &ends, f);
+        out.push(churn(inp, &w, f, &stale));
 
         if inp.refusal {
             let refd: BTreeMap<Net, PeerRoute> = end
@@ -1205,6 +1210,252 @@ pub fn judge(inp: &Inputs) -> Vec<Check> {
         out.extend(gr_checks(inp, g, &w, &opens, &eors));
     }
     out
+}
+
+/// The prefixes of family `f` the router holds stale, from an earlier
+/// session, when each session starts: by stream. RFC 4724 §4.2: when the
+/// session ends the router "MUST retain the routes received from the peer
+/// ... and MUST mark them as stale routing information" (`retains`);
+/// "If the session does not get re-established within the "Restart Time"
+/// that the peer advertised previously, the Receiving Speaker MUST delete
+/// all the stale routes"; an OPEN whose Forwarding State bit for the family
+/// is clear has it "immediately remove all the stale routes"; it "MUST
+/// replace the stale routes by the routing updates received from the peer",
+/// and End-of-RIB removes "any routes from the peer that are still marked as
+/// stale". A route still stale when the next session ends again is kept
+/// only where the "N" bit was exchanged (RFC 8538 §4.1: otherwise "a route
+/// (from the peer) previously marked as stale MUST be deleted").
+///
+/// Not modelled: the router's own stale timer (RFC 8538 §4.1), which can
+/// remove a stale route before End-of-RIB. A run longer than that timer
+/// could see a withdrawal the router had nothing for counted as one that
+/// removed a stale route; the lab's runs are far shorter than FRR's
+/// default of 360 s.
+fn stale_at_start(
+    inp: &Inputs,
+    w: &Wire,
+    opens: &BTreeMap<(u64, bool), (f64, Option<GrCap>)>,
+    ends: &BTreeMap<u64, SessionEnd>,
+    f: Family,
+) -> BTreeMap<u64, BTreeSet<Net>> {
+    let sessions = inp.capture.sessions();
+    let mut order: Vec<(f64, u64)> = sessions
+        .iter()
+        .filter_map(|s| w.span.get(s).map(|(a, _)| (*a, *s)))
+        .collect();
+    order.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // The speaker's first UPDATE or End-of-RIB of each session.
+    let first_update = |s: u64| {
+        inp.capture
+            .msgs
+            .iter()
+            .find(|m| {
+                m.stream == s
+                    && m.from_speaker
+                    && matches!(m.kind, Kind::Update { .. } | Kind::EndOfRib(_))
+            })
+            .map(|m| m.t)
+    };
+    let mut out: BTreeMap<u64, BTreeSet<Net>> = BTreeMap::new();
+    for pair in order.windows(2) {
+        let ((_, prev), (_, next)) = (pair[0], pair[1]);
+        let mut held = BTreeSet::new();
+        let ended = ends.get(&prev).map(|e| e.at);
+        let opened = first_update(next);
+        let restart_time = opens
+            .get(&(prev, true))
+            .and_then(|(_, g)| g.as_ref())
+            .map(|g| g.time);
+        let kept = retains(inp.gr.as_ref(), opens, prev)
+            && match (ended, opened, restart_time) {
+                (Some(e), Some(o), Some(rt)) => {
+                    // Back within the Restart Time the router was told.
+                    #[allow(clippy::cast_precision_loss)]
+                    let back = o - e <= rt as f64;
+                    // No OPEN in between with F clear for the family.
+                    let flushed = opens.iter().any(|((_, sp), (t, g))| {
+                        *sp && *t >= e
+                            && *t <= o
+                            && g.as_ref().and_then(|g| g.forwarding(f)) != Some(true)
+                    });
+                    back && !flushed
+                }
+                _ => false,
+            };
+        if kept {
+            let swept = w.eor.contains_key(&(prev, f));
+            let carry = !swept && n_exchanged(opens, prev);
+            let before = out.get(&prev).cloned().unwrap_or_default();
+            for (p, evs) in w.events.iter().filter(|(p, _)| p.family() == f) {
+                match evs.iter().rev().find(|(_, s, _, _)| *s == prev) {
+                    Some((_, _, r, _)) => {
+                        if r.is_some() {
+                            held.insert(*p);
+                        }
+                    }
+                    None => {
+                        if carry && before.contains(p) {
+                            held.insert(*p);
+                        }
+                    }
+                }
+            }
+        }
+        out.insert(next, held);
+    }
+    out
+}
+
+/// What the router holds for a prefix from the session being judged.
+#[derive(Clone, Copy, PartialEq)]
+enum Held<'a> {
+    /// A route from an earlier session, marked stale (`stale_at_start`):
+    /// any UPDATE for the prefix changes it, replacing or removing it.
+    Stale,
+    /// What this session sent, or nothing.
+    Sent(Option<&'a PeerRoute>),
+}
+
+/// `judge.churn.<f>`: per session, an UPDATE for a prefix must change what
+/// the router holds (RFC 4271 §9.2: "A BGP speaker SHOULD NOT advertise a
+/// given feasible BGP route from its Adj-RIB-Out if it would produce an
+/// UPDATE message containing the same BGP route as was previously
+/// advertised"), must move it to a state the controller asked for and has
+/// not since replaced with one already delivered (no withdraw and
+/// re-announce nobody asked for), and there must not be more changes than
+/// requests.
+///
+/// A session starts with what the router holds stale from the previous one
+/// (`stale`, from `stale_at_start`), until the family's End-of-RIB in it:
+/// RFC 4724 §4.2, "The Receiving Speaker MUST replace the stale routes by
+/// the routing updates received from the peer". A withdrawal of a stale
+/// route removes it (RFC 4271 §9: "the previously advertised routes, whose
+/// destinations ... are contained in this field, SHALL be removed from the
+/// Adj-RIB-In"), so it is no duplicate (ADR-103). Without a stale copy, or
+/// after End-of-RIB, a session starts from nothing.
+#[allow(clippy::too_many_lines)]
+fn churn(inp: &Inputs, w: &Wire, f: Family, stale: &BTreeMap<u64, BTreeSet<Net>>) -> Check {
+    let fam = f.name();
+    let mut dups = Vec::new();
+    let mut dup_total = 0;
+    let mut dup_after_refresh = 0;
+    let mut noise = Vec::new();
+    let mut noise_total = 0;
+    let mut excess = Vec::new();
+    let mut excess_total = 0;
+    let mut wire_changes = 0usize;
+    let mut stale_withdrawn = 0usize;
+    let mut stale_replaced = 0usize;
+    let none: Vec<Change> = Vec::new();
+    let no_stale = BTreeSet::new();
+    for (p, evs) in w.events.iter().filter(|(p, _)| p.family() == f) {
+        let changes = inp.expected.changes.get(p).unwrap_or(&none);
+        let mut by_stream: BTreeMap<u64, Vec<&WireEvent>> = BTreeMap::new();
+        for e in evs {
+            by_stream.entry(e.1).or_default().push(e);
+        }
+        for (s, list) in by_stream {
+            let mut cur = if stale.get(&s).unwrap_or(&no_stale).contains(p) {
+                Held::Stale
+            } else {
+                Held::Sent(None)
+            };
+            let eor = w.eor.get(&(s, f)).map(|(_, i)| *i);
+            let mut transitions = 0;
+            // Refresh answers this prefix has used up in this session.
+            let mut answered = 0;
+            let refreshes = w.refresh.get(&(s, f)).map_or(&[][..], Vec::as_slice);
+            // The oldest request the wire may still move to: it never
+            // goes back past one it has delivered. A new session starts
+            // from the request in force a limit before it began.
+            let start = w.span[&s].0;
+            let mut delivered = changes
+                .iter()
+                .rposition(|c| c.t <= start - inp.latency_limit)
+                .unwrap_or(0);
+            for (t, _, r, i) in list {
+                let r = r.as_deref();
+                // End-of-RIB came first: what was still stale is gone.
+                if cur == Held::Stale && eor.is_some_and(|e| e < *i) {
+                    cur = Held::Sent(None);
+                }
+                if cur == Held::Sent(r) {
+                    let allowed = refreshes.iter().filter(|rt| *rt < t).count();
+                    if answered < allowed {
+                        answered += 1;
+                        dup_after_refresh += 1;
+                    } else {
+                        dup_total += 1;
+                        if dups.len() < EXAMPLES {
+                            dups.push(format!("{p} at {t:.3}: {}", show(r)));
+                        }
+                    }
+                    continue;
+                }
+                if cur == Held::Stale {
+                    if r.is_none() {
+                        stale_withdrawn += 1;
+                    } else {
+                        stale_replaced += 1;
+                    }
+                }
+                transitions += 1;
+                cur = Held::Sent(r);
+                let reached = changes
+                    .iter()
+                    .enumerate()
+                    .skip(delivered)
+                    .find(|(_, c)| c.t <= *t && same(&c.state, r))
+                    .map(|(j, _)| j);
+                if let Some(j) = reached {
+                    delivered = j;
+                } else {
+                    noise_total += 1;
+                    if noise.len() < EXAMPLES {
+                        noise.push(format!("{p} at {t:.3}: {}", show(r)));
+                    }
+                }
+            }
+            wire_changes += transitions;
+            let (start, end) = w.span[&s];
+            let asked = changes
+                .iter()
+                .filter(|c| c.t >= start && c.t <= end)
+                .count();
+            if transitions > asked + 1 {
+                excess_total += 1;
+                if excess.len() < EXAMPLES {
+                    excess.push(format!(
+                        "{p}: {transitions} changes in session {s} for {asked} request(s)"
+                    ));
+                }
+            }
+        }
+    }
+    let requests = inp.expected.requests.get(&f).copied().unwrap_or(0);
+    let mut problems: Vec<String> = dups.iter().map(|d| format!("duplicate {d}")).collect();
+    problems.extend(noise.iter().map(|n| format!("unrequested {n}")));
+    problems.extend(excess.iter().map(|e| format!("excess {e}")));
+    check(
+        format!("judge.churn.{fam}"),
+        &problems,
+        dup_total + noise_total + excess_total,
+        json!({
+            "update_messages_total": inp.capture.updates(),
+            "prefix_changes_on_wire": wire_changes,
+            "requests": requests,
+            "duplicates": dup_total,
+            "duplicates_answering_route_refresh": dup_after_refresh,
+            "unrequested": noise_total,
+            "excess": excess_total,
+            "stale_at_session_start": stale.values().map(BTreeSet::len).sum::<usize>(),
+            "withdrawals_of_stale_routes": stale_withdrawn,
+            "updates_replacing_stale_routes": stale_replaced,
+            "duplicate_examples": dups,
+            "unrequested_examples": noise,
+            "excess_examples": excess,
+        }),
+    )
 }
 
 /// The wire state `stream` ended with, for `f`: its UPDATEs folded.
@@ -1310,6 +1561,123 @@ fn kind_name(k: &Kind) -> &'static str {
     }
 }
 
+/// `judge.gr.reconciled.<f>` (`outage-reconcile`): each removal the
+/// controller decided while the session was down (`Expected::untold`) and
+/// asked for again once the next session was up must reach the router's
+/// wire before that session's End-of-RIB for the family, within the
+/// withdrawal limit. ADR-103: "One that withdraws such prefixes again during
+/// its replay has them withdrawn before End-of-RIB". The router still holds
+/// the route stale then (RFC 4724 §4.2), and the withdrawal removes it (RFC
+/// 4271 §9), so the daemon owes it although it never held the prefix. One
+/// asked for after End-of-RIB shows nothing (End-of-RIB removed the route)
+/// and is counted apart; a run in which none came before it fails, since it
+/// shows nothing either.
+fn reconciled(
+    inp: &Inputs,
+    w: &Wire,
+    f: Family,
+    session_order: &[(u64, f64, f64)],
+    excused: &dyn Fn(f64, f64) -> f64,
+) -> Check {
+    let mut problems = Vec::new();
+    let mut total = 0usize;
+    let mut exercised = 0usize;
+    let mut after_eor = 0usize;
+    let mut lat: Vec<f64> = Vec::new();
+    for (p, changes) in inp.expected.changes.iter().filter(|(p, _)| p.family() == f) {
+        for pair in changes.windows(2) {
+            let (decided, asked) = (&pair[0], &pair[1]);
+            if !(inp.expected.untold.contains(&decided.seq)
+                && decided.state == State::Absent
+                && asked.state == State::Absent
+                && !inp.expected.untold.contains(&asked.seq))
+            {
+                continue;
+            }
+            let mut fail = |text: String| {
+                total += 1;
+                if problems.len() < EXAMPLES {
+                    problems.push(format!("{p} (withdrawal {}): {text}", asked.seq));
+                }
+            };
+            let Some((stream, _, _)) = session_order
+                .iter()
+                .find(|(_, a, e)| *a <= asked.t && asked.t <= *e)
+            else {
+                fail("asked for while no session was up".into());
+                continue;
+            };
+            let Some(&(eor_t, eor_i)) = w.eor.get(&(*stream, f)) else {
+                fail(format!("session {stream} sent no End-of-RIB"));
+                continue;
+            };
+            if eor_t <= asked.t {
+                after_eor += 1;
+                continue;
+            }
+            exercised += 1;
+            let sent = w.events.get(p).and_then(|evs| {
+                evs.iter()
+                    .find(|(t, st, r, _)| st == stream && *t >= asked.t && r.is_none())
+            });
+            match sent {
+                Some((at, _, _, idx)) if *idx < eor_i => {
+                    let d = at - asked.t - excused(asked.t, *at);
+                    lat.push(d);
+                    if d > inp.withdraw_limit {
+                        fail(format!(
+                            "withdrawn {d:.3} s after it was asked for, past the limit of {} s",
+                            inp.withdraw_limit
+                        ));
+                    }
+                }
+                Some((at, _, _, _)) => fail(format!(
+                    "withdrawn at {at:.3}, after End-of-RIB at {eor_t:.3}: End-of-RIB, not the daemon, removed it"
+                )),
+                None => fail(format!(
+                    "never withdrawn on the wire; End-of-RIB at {eor_t:.3}"
+                )),
+            }
+        }
+    }
+    if exercised == 0 {
+        total += 1;
+        problems.push(format!(
+            "no removal was asked for again before the family's End-of-RIB ({after_eor} after it), so the run shows nothing: the initial update must outlast the controller's reaction (raise --restart-routes)"
+        ));
+    }
+    lat.sort_by(f64::total_cmp);
+    check(
+        format!("judge.gr.reconciled.{}", f.name()),
+        &problems,
+        total,
+        json!({
+            "asked_before_end_of_rib": exercised,
+            "asked_after_end_of_rib": after_eor,
+            "limit_s": inp.withdraw_limit,
+            "p50_s": percentile(&lat, 0.5),
+            "max_s": lat.last(),
+            "examples": problems,
+        }),
+    )
+}
+
+/// A removal left to the next session's End-of-RIB (`left_to_eor`).
+struct Left {
+    /// That session's End-of-RIB for the family, if it sent one.
+    eor: Option<f64>,
+    /// When it is due: the session's first message and the announcement
+    /// limit.
+    bound: f64,
+}
+
+impl Left {
+    /// When the router removes it: at End-of-RIB, or by the bound.
+    fn removal(&self) -> f64 {
+        self.eor.map_or(self.bound, |e| e.min(self.bound))
+    }
+}
+
 /// What took a route from the router other than an UPDATE.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Gone {
@@ -1339,13 +1707,77 @@ impl Gone {
 fn stream_end_state(w: &Wire, stream: u64, f: Family) -> BTreeMap<Net, Arc<PeerRoute>> {
     let mut out = BTreeMap::new();
     for (p, evs) in w.events.iter().filter(|(p, _)| p.family() == f) {
-        if let Some((_, _, r)) = evs.iter().rev().find(|(_, s, _)| *s == stream)
+        if let Some((_, _, r, _)) = evs.iter().rev().find(|(_, s, _, _)| *s == stream)
             && let Some(r) = r
         {
             out.insert(*p, r.clone());
         }
     }
     out
+}
+
+/// The most of `replay_timeout` a replay may use: half. The hold bounds the
+/// controller's replay, and the time a process was down plus the hold must
+/// stay "well under `graceful_restart_time`" (ironbgpd's `replay_timeout`;
+/// RFC 4724 §4.2: past the Restart Time the router "MUST delete all the
+/// stale routes"). If the hold runs out the daemon opens with F = 0 and the
+/// router flushes everything (ADR-073's amendment), so a replay that takes
+/// most of the hold in the lab fails in deployment the first time its host
+/// is slower or its table larger. Half leaves room for a replay twice as
+/// long before that happens.
+pub const REPLAY_MARGIN: f64 = 0.5;
+
+/// `judge.gr.replay_margin`: each process's replay, from its start (the
+/// entrypoint's log, a little before the daemon starts its hold, so never
+/// short) to the `CompleteReplay` that released it, took at most
+/// `REPLAY_MARGIN` of `replay_timeout`, not counting the time the lab held
+/// the replay to read the router (`What::Paused`; a controller replays at
+/// once). It fails apart from the hold expiring: a release that came, but
+/// late, is "past the margin"; a `CompleteReplay` that did not release is
+/// "the hold expired"; a process none answered for, "never released".
+fn replay_margin(g: &Gr, pauses: &[(f64, f64)]) -> Check {
+    #[allow(clippy::cast_precision_loss)]
+    let hold = g.replay_timeout as f64;
+    let mut problems = Vec::new();
+    let mut detail = Vec::new();
+    for (k, start) in g.starts.iter().enumerate() {
+        let next = g.starts.get(k + 1).copied().unwrap_or(f64::INFINITY);
+        let Some((t, outcome)) = g.replays.iter().find(|(t, _)| *t >= *start && *t < next) else {
+            problems.push(format!(
+                "process {} (started {start:.3}): no CompleteReplay answered: the hold was never released",
+                k + 1
+            ));
+            continue;
+        };
+        let raw = t - start;
+        let paused = seconds_within(pauses, *start, *t);
+        let used = raw - paused;
+        detail.push(json!({
+            "process": k + 1, "start": start, "complete_replay": t, "outcome": outcome,
+            "replay_s": used, "lab_pause_s": paused, "hold_s": hold,
+            "fraction_of_hold": used / hold, "fraction_with_lab_pause": raw / hold,
+        }));
+        if outcome != "Released" {
+            problems.push(format!(
+                "process {}: the hold expired: CompleteReplay at {t:.3} answered {outcome}, {raw:.1} s after the start, against a hold of {hold} s",
+                k + 1
+            ));
+        } else if used > REPLAY_MARGIN * hold {
+            problems.push(format!(
+                "process {}: the replay took {used:.1} s, {:.0}% of the {hold} s hold (the lab's pause of {paused:.1} s excluded), past the margin of {:.0}%",
+                k + 1,
+                100.0 * used / hold,
+                100.0 * REPLAY_MARGIN
+            ));
+        }
+    }
+    let n = problems.len();
+    check(
+        "judge.gr.replay_margin".into(),
+        &problems,
+        n,
+        json!({ "margin": REPLAY_MARGIN, "replays": detail }),
+    )
 }
 
 /// The Graceful Restart verdicts (`--graceful-restart`), each derived from
@@ -1485,6 +1917,9 @@ fn gr_checks(
         n,
         json!({ "opens": detail, "starts": g.starts, "replays": g.replays }),
     ));
+    if g.replay_margin {
+        out.push(replay_margin(g, &inp.expected.pauses));
+    }
 
     for f in Family::ALL {
         let mut problems = Vec::new();
@@ -1540,8 +1975,9 @@ fn gr_checks(
                     continue;
                 };
                 let sent = w.events.get(p).is_some_and(|evs| {
-                    evs.iter()
-                        .any(|(t, s, r)| s == stream && *t <= first && r.as_deref() == Some(want))
+                    evs.iter().any(|(t, s, r, _)| {
+                        s == stream && *t <= first && r.as_deref() == Some(want)
+                    })
                 });
                 if !sent {
                     late.push(p.to_string());
@@ -3135,6 +3571,9 @@ mod tests {
         reset: Reset,
         replay_f: bool,
         reads: Vec<(f64, BTreeMap<Family, Rib>)>,
+        reconcile: bool,
+        /// `judge.gr.replay_margin` judged (all but `slow-replay`).
+        margin: bool,
     }
 
     impl GrFix {
@@ -3208,6 +3647,8 @@ mod tests {
                 reset: Reset::SpeakerRestart,
                 replay_f: true,
                 reads: vec![(32.0, read)],
+                reconcile: false,
+                margin: true,
             }
         }
 
@@ -3221,6 +3662,9 @@ mod tests {
                     reset: self.reset,
                     replay_f: self.replay_f,
                     outage_reads: &self.reads,
+                    reconcile: self.reconcile,
+                    replay_timeout: 60,
+                    replay_margin: self.margin,
                 }),
             )
         }
@@ -3263,6 +3707,481 @@ mod tests {
         );
     }
 
+    // ---- Stale retention in the churn model (ADR-103, #703) ----
+
+    /// `judge.churn` alone, with the stale model (`stale_at_start`) or with
+    /// every session starting empty, as before it: the negative control.
+    fn churn_of(g: &GrFix, f: Family, stale_model: bool) -> Check {
+        let expected = Expected::fold(&g.c.ledger);
+        let mut msgs = g.c.msgs.clone();
+        msgs.sort_by(|a, b| a.t.total_cmp(&b.t));
+        let cap = Capture {
+            msgs,
+            closes: g.c.closes.clone(),
+            hold_times: g.c.holds.clone(),
+            ..Capture::default()
+        };
+        let inp = Inputs {
+            expected: &expected,
+            capture: &cap,
+            rib: &g.c.rib,
+            filtered: &g.c.filtered,
+            latency_limit: g.c.limits.0,
+            withdraw_limit: g.c.limits.1,
+            expect_sessions: 2,
+            refusal: false,
+            partition: false,
+            ends_sessions: true,
+            gr: Some(Gr {
+                restart_time: 120,
+                starts: &g.starts,
+                replays: &g.replays,
+                reset: g.reset,
+                replay_f: g.replay_f,
+                outage_reads: &g.reads,
+                reconcile: g.reconcile,
+                replay_timeout: 60,
+                replay_margin: g.margin,
+            }),
+        };
+        let w = wire(&cap);
+        let stale = if stale_model {
+            let opens = first_opens(&cap);
+            let ends = session_ends(&cap, &w, &cap.sessions());
+            stale_at_start(&inp, &w, &opens, &ends, f)
+        } else {
+            BTreeMap::new()
+        };
+        churn(&inp, &w, f, &stale)
+    }
+
+    /// RFC 4724 §4.2 ("MUST retain ... and MUST mark them as stale"; "MUST
+    /// replace the stale routes by the routing updates received") and RFC
+    /// 4271 §9 (a withdrawn route "SHALL be removed from the Adj-RIB-In"):
+    /// the new session withdraws a route the router holds stale from the
+    /// old one, before End-of-RIB. That changes what the router holds, so
+    /// it is no duplicate. The lab run on #721 at 500,000 routes failed
+    /// `judge.churn` on exactly this (5 IPv4, 9 IPv6 "duplicate ...
+    /// absent"); with every session starting empty the model reproduces it.
+    #[test]
+    fn a_withdrawal_of_a_route_held_stale_is_no_duplicate() {
+        let mut g = GrFix::new();
+        g.c.send(33.6, 1, "198.18.0.2/32", None);
+        let r = g.run();
+        assert_eq!(failed(&r), Vec::<&str>::new(), "{r:#?}");
+        let d = &r["judge.churn.ipv4"].detail;
+        assert_eq!(d["withdrawals_of_stale_routes"], 1, "{d:#}");
+        assert_eq!(d["duplicates"], 0);
+        // Delivered by the UPDATE now, not by End-of-RIB.
+        assert_eq!(
+            r["judge.latency.session_end.ipv4"].detail["satisfied_by_session_end"],
+            0
+        );
+        // Negative control: the model without stale retention.
+        let c = churn_of(&g, Family::Ipv4, false);
+        assert!(!c.pass, "{c:#?}");
+        assert_eq!(c.detail["duplicates"], 1);
+        assert!(c.reason.contains("duplicate 198.18.0.2/32"), "{}", c.reason);
+        assert!(churn_of(&g, Family::Ipv4, true).pass);
+    }
+
+    /// A withdrawal is still a duplicate where the router holds no stale
+    /// copy: after the family's End-of-RIB removed it (§4.2: "MUST
+    /// immediately remove any routes ... still marked as stale"); for a
+    /// prefix the old session never announced; after an OPEN with the
+    /// Forwarding State bit clear (§4.2: "MUST immediately remove all the
+    /// stale routes"); after a session end the router does not retain
+    /// through (a Hard Reset, RFC 8538 §3.2); and when the session came back
+    /// after the Restart Time (§4.2: "MUST delete all the stale routes").
+    #[test]
+    fn a_withdrawal_with_no_stale_copy_is_still_a_duplicate() {
+        let dup = |g: &GrFix| {
+            let c = churn_of(g, Family::Ipv4, true);
+            assert!(!c.pass, "{c:#?}");
+            assert_eq!(c.detail["duplicates"], 1, "{c:#?}");
+            assert_eq!(c.detail["withdrawals_of_stale_routes"], 0, "{c:#?}");
+        };
+        // After End-of-RIB (33.7).
+        let mut g = GrFix::new();
+        g.c.send(33.8, 1, "198.18.0.2/32", None);
+        dup(&g);
+        // In the same frame as End-of-RIB, after it: the capture's order
+        // decides, not the time.
+        let mut g = GrFix::new();
+        g.c.send(33.7, 1, "198.18.0.2/32", None);
+        dup(&g);
+        // Before it, in the same frame, it removes the stale route.
+        let mut g = GrFix::new();
+        let at =
+            g.c.msgs
+                .iter()
+                .position(|m| m.stream == 1 && matches!(m.kind, Kind::EndOfRib(Family::Ipv4)))
+                .unwrap();
+        g.c.msgs.insert(
+            at,
+            Msg {
+                t: 33.7,
+                stream: 1,
+                from_speaker: true,
+                kind: Kind::Update {
+                    withdrawn: vec![n("198.18.0.2/32")],
+                    announced: vec![],
+                },
+            },
+        );
+        assert!(churn_of(&g, Family::Ipv4, true).pass);
+        // Never announced by the old session.
+        let mut g = GrFix::new();
+        g.c.ask(
+            31.0,
+            What::Withdraw {
+                prefix: n("198.18.0.9/32"),
+            },
+        );
+        g.c.send(33.6, 1, "198.18.0.9/32", None);
+        dup(&g);
+        // F clear on the new OPEN.
+        let mut g = GrFix::new();
+        g.open(1).afs = vec![(1, 1, false), (2, 1, false)];
+        g.c.send(33.6, 1, "198.18.0.2/32", None);
+        dup(&g);
+        // A stop the router does not retain through.
+        let mut g = GrFix::new();
+        g.reset = Reset::SpeakerWithdraw;
+        g.c.send(33.6, 1, "198.18.0.2/32", None);
+        dup(&g);
+        // Back after the Restart Time (120 s): the new session at 160.
+        let mut g = GrFix::new();
+        for m in &mut g.c.msgs {
+            if m.stream == 1 {
+                m.t += 126.5;
+            }
+        }
+        g.c.send(160.1, 1, "198.18.0.2/32", None);
+        dup(&g);
+    }
+
+    /// RFC 8538 §4.1: a route still stale when the next session ends again
+    /// is kept only where the "N" bit was exchanged ("If the "N" bit has not
+    /// been exchanged with the peer, then ... a route (from the peer)
+    /// previously marked as stale MUST be deleted"). Session 1 ends before
+    /// its End-of-RIB and sends nothing for 198.18.0.2/32; session 2
+    /// withdraws it.
+    #[test]
+    fn a_stale_route_outlives_a_second_restart_only_with_the_n_bit() {
+        let three = |n_bit: bool| {
+            let mut g = GrFix::new();
+            g.drop_eor(1, Family::Ipv4);
+            g.c.closes.insert(1, 40.0);
+            for m in &mut g.c.msgs {
+                if m.stream == 1
+                    && let Kind::Open(Some(cap)) = &mut m.kind
+                {
+                    cap.notification = n_bit;
+                }
+            }
+            for (sp, cap) in [
+                (true, gr_cap(true, true, true)),
+                (false, gr_cap(false, true, false)),
+            ] {
+                g.c.msgs.push(Msg {
+                    t: 41.0,
+                    stream: 2,
+                    from_speaker: sp,
+                    kind: Kind::Open(Some(cap)),
+                });
+            }
+            g.c.send(41.1, 2, "198.18.0.2/32", None);
+            g
+        };
+        let c = churn_of(&three(true), Family::Ipv4, true);
+        assert!(c.pass, "{c:#?}");
+        assert_eq!(c.detail["withdrawals_of_stale_routes"], 1);
+        let c = churn_of(&three(false), Family::Ipv4, true);
+        assert_eq!(c.detail["duplicates"], 1, "{c:#?}");
+    }
+
+    // ---- Removals the controller never told the daemon (ADR-103) ----
+
+    /// Marks the withdrawal of `p` as decided without telling the daemon
+    /// (`Driver::decide`).
+    fn untold(c: &mut Case, p: &str) {
+        let seq = c
+            .ledger
+            .iter()
+            .rev()
+            .find(|e| matches!(&e.what, What::Withdraw { prefix } if *prefix == n(p)))
+            .unwrap()
+            .seq;
+        let t = c.ledger.iter().find(|e| e.seq == seq).unwrap().t;
+        c.ask(
+            t,
+            What::Untold {
+                seqs: vec![[seq, seq]],
+            },
+        );
+    }
+
+    /// ADR-103, "What a controller that only replays gets": a removal
+    /// decided while the session was down, never told to the new process,
+    /// waits for the next session's End-of-RIB (RFC 4724 §4.2). It is
+    /// judged against that End-of-RIB, due by the session's start and the
+    /// announcement limit, not against the withdrawal limit. Without the
+    /// mark, the same run fails the withdrawal limit, as the lab's
+    /// `speaker-outage` at 500,000 routes did.
+    #[test]
+    fn a_removal_left_to_end_of_rib_is_judged_against_it() {
+        let tight = |g: &mut GrFix| g.c.limits = (10.0, 1.0);
+        // End-of-RIB 2.7 s after the decision, past a 1 s withdrawal limit.
+        let mut g = GrFix::new();
+        tight(&mut g);
+        assert_eq!(failed(&g.run()), vec!["judge.latency.wire.ipv4"]);
+        untold(&mut g.c, "198.18.0.2/32");
+        let r = g.run();
+        assert_eq!(failed(&r), Vec::<&str>::new(), "{r:#?}");
+        let d = &r["judge.latency.wire.ipv4"].detail;
+        assert_eq!(d["left_to_end_of_rib"], 1, "{d:#}");
+        assert_eq!(
+            r["judge.latency.session_end.ipv4"].detail["satisfied_by_session_end"],
+            1
+        );
+        // Not in the daemon's percentiles.
+        assert_eq!(d["withdraw_max_s"], Value::Null, "{d:#}");
+        // Bounded: End-of-RIB past the session's start (33.5) and the
+        // announcement limit (10 s) fails.
+        for m in &mut g.c.msgs {
+            if m.stream == 1 && matches!(m.kind, Kind::EndOfRib(Family::Ipv4)) {
+                m.t = 44.0;
+            }
+        }
+        let r = g.run();
+        assert!(failed(&r).contains(&"judge.latency.wire.ipv4"), "{r:#?}");
+        assert!(
+            r["judge.latency.wire.ipv4"]
+                .reason
+                .contains("left to End-of-RIB: due by 43.500"),
+            "{}",
+            r["judge.latency.wire.ipv4"].reason
+        );
+        // A decision made while a session was up is no such removal.
+        let mut g = GrFix::new();
+        tight(&mut g);
+        g.c.ask(
+            20.0,
+            What::Withdraw {
+                prefix: n("198.18.0.1/32"),
+            },
+        );
+        untold(&mut g.c, "198.18.0.1/32");
+        g.c.ledger.retain(
+            |e| !matches!(&e.what, What::Withdraw { prefix } if *prefix == n("198.18.0.2/32")),
+        );
+        g.c.send(25.0, 0, "198.18.0.1/32", None);
+        g.c.rib.get_mut(&Family::Ipv4).unwrap().routes.clear();
+        let r = g.run();
+        assert!(failed(&r).contains(&"judge.latency.wire.ipv4"), "{r:#?}");
+        assert_eq!(r["judge.latency.wire.ipv4"].detail["left_to_end_of_rib"], 0);
+    }
+
+    /// A removal left to End-of-RIB that the controller replaces before that
+    /// End-of-RIB (the prefix wanted again) need not appear: the router
+    /// never had to be without it.
+    #[test]
+    fn a_removal_left_to_end_of_rib_replaced_before_it_need_not_appear() {
+        let mut g = GrFix::new();
+        untold(&mut g.c, "198.18.0.2/32");
+        g.c.ask(
+            33.6,
+            What::Announce {
+                prefix: n("198.18.0.2/32"),
+                attrs: a(2),
+            },
+        );
+        g.c.send(33.65, 1, "198.18.0.2/32", Some(&a(2)));
+        g.c.hold("198.18.0.2/32", &a(2));
+        let r = g.run();
+        assert_eq!(failed(&r), Vec::<&str>::new(), "{r:#?}");
+        assert_eq!(
+            r["judge.latency.wire.ipv4"].detail["left_to_end_of_rib_replaced_before_it"],
+            1
+        );
+        // Replaced only after End-of-RIB (33.7), it was due at End-of-RIB.
+        let mut g = GrFix::new();
+        g.c.limits = (10.0, 1.0);
+        untold(&mut g.c, "198.18.0.2/32");
+        g.c.ask(
+            33.9,
+            What::Announce {
+                prefix: n("198.18.0.2/32"),
+                attrs: a(2),
+            },
+        );
+        g.c.send(34.0, 1, "198.18.0.2/32", Some(&a(2)));
+        g.c.hold("198.18.0.2/32", &a(2));
+        let r = g.run();
+        assert_eq!(
+            r["judge.latency.wire.ipv4"].detail["left_to_end_of_rib_replaced_before_it"],
+            0
+        );
+        assert_eq!(
+            r["judge.latency.session_end.ipv4"].detail["satisfied_by_session_end"], 1,
+            "{r:#?}"
+        );
+    }
+
+    /// `outage-reconcile`: two removals decided in the outage (one per
+    /// family) and asked for again at 33.55, once session 1 is up and before
+    /// its End-of-RIB (33.7). ADR-103: "One that withdraws such prefixes
+    /// again during its replay has them withdrawn before End-of-RIB".
+    fn reconciling() -> GrFix {
+        let mut g = GrFix::new();
+        g.reconcile = true;
+        g.c.ask(
+            1.0,
+            What::Announce {
+                prefix: n("2001:db8:2::/48"),
+                attrs: a(1),
+            },
+        );
+        g.c.send(1.1, 0, "2001:db8:2::/48", Some(&a(1)));
+        let read = g.reads[0].1.get_mut(&Family::Ipv6).unwrap();
+        read.routes.insert(
+            n("2001:db8:2::/48"),
+            super::super::model::peer_route(Family::Ipv6, &a(1)),
+        );
+        read.stale.insert(n("2001:db8:2::/48"));
+        g.c.ask(
+            31.0,
+            What::Withdraw {
+                prefix: n("2001:db8:2::/48"),
+            },
+        );
+        untold(&mut g.c, "198.18.0.2/32");
+        untold(&mut g.c, "2001:db8:2::/48");
+        for p in ["198.18.0.2/32", "2001:db8:2::/48"] {
+            g.c.ask(33.55, What::Withdraw { prefix: n(p) });
+            g.c.send(33.6, 1, p, None);
+        }
+        g
+    }
+
+    #[test]
+    fn a_reconciling_controllers_removals_go_before_end_of_rib() {
+        let r = reconciling().run();
+        assert_eq!(failed(&r), Vec::<&str>::new(), "{r:#?}");
+        for f in ["ipv4", "ipv6"] {
+            let d = &r[&format!("judge.gr.reconciled.{f}")].detail;
+            assert_eq!(d["asked_before_end_of_rib"], 1, "{d:#}");
+            // The decision in the outage was replaced before End-of-RIB.
+            assert_eq!(
+                r[&format!("judge.latency.wire.{f}")].detail["left_to_end_of_rib_replaced_before_it"],
+                1
+            );
+        }
+        // Not judged unless the scenario reconciles.
+        let mut g = reconciling();
+        g.reconcile = false;
+        assert!(!g.run().contains_key("judge.gr.reconciled.ipv4"));
+    }
+
+    /// Negative controls for `judge.gr.reconciled`: the daemon sends nothing
+    /// (the control build: End-of-RIB removes the routes, inside the
+    /// withdrawal limit here, so only this verdict sees it); it sends the
+    /// withdrawal after End-of-RIB; too late; and a run in which every
+    /// removal was asked for again only after End-of-RIB shows nothing.
+    #[test]
+    fn a_reconciling_controllers_removals_left_to_end_of_rib_fail() {
+        let without = |g: &mut GrFix, p: &str| {
+            g.c.msgs.retain(|m| {
+                !(m.stream == 1
+                    && matches!(&m.kind, Kind::Update { withdrawn, .. } if withdrawn.contains(&n(p))))
+            });
+        };
+        let mut g = reconciling();
+        without(&mut g, "198.18.0.2/32");
+        let r = g.run();
+        assert_eq!(failed(&r), vec!["judge.gr.reconciled.ipv4"], "{r:#?}");
+        assert!(
+            r["judge.gr.reconciled.ipv4"]
+                .reason
+                .contains("never withdrawn on the wire"),
+            "{r:#?}"
+        );
+        // After End-of-RIB.
+        let mut g = reconciling();
+        without(&mut g, "2001:db8:2::/48");
+        g.c.send(33.8, 1, "2001:db8:2::/48", None);
+        let r = g.run();
+        assert!(failed(&r).contains(&"judge.gr.reconciled.ipv6"), "{r:#?}");
+        assert!(
+            r["judge.gr.reconciled.ipv6"]
+                .reason
+                .contains("after End-of-RIB"),
+            "{r:#?}"
+        );
+        // Past the withdrawal limit (here 0.01 s).
+        let mut g = reconciling();
+        g.c.limits = (10.0, 0.01);
+        let r = g.run();
+        assert!(failed(&r).contains(&"judge.gr.reconciled.ipv4"), "{r:#?}");
+        // Asked for again only after End-of-RIB: nothing shown.
+        let mut g = reconciling();
+        for e in &mut g.c.ledger {
+            if e.t == 33.55 {
+                e.t = 33.9;
+            }
+        }
+        without(&mut g, "198.18.0.2/32");
+        without(&mut g, "2001:db8:2::/48");
+        let r = g.run();
+        for f in ["ipv4", "ipv6"] {
+            let c = &r[&format!("judge.gr.reconciled.{f}")];
+            assert!(!c.pass, "{c:#?}");
+            assert!(c.reason.contains("shows nothing"), "{}", c.reason);
+            assert_eq!(c.detail["asked_after_end_of_rib"], 1);
+        }
+    }
+
+    /// `judge.gr.replay_margin`: process 2 starts at 31.5 against a 60 s
+    /// hold, so a release past 61.5 is past the margin of half; one that
+    /// does not release is the hold expiring, told apart; the lab's own
+    /// pause to read the router is not the replay's.
+    #[test]
+    fn a_replay_that_uses_more_than_half_the_hold_fails_its_margin() {
+        let mut g = GrFix::new();
+        let d = &g.run()["judge.gr.replay_margin"];
+        assert!(d.pass, "{d:#?}");
+        assert_eq!(d.detail["replays"][1]["replay_s"], 1.5);
+        // 31 s of 60: past the margin, the hold not expired.
+        g.replays[1].0 = 62.5;
+        g.c.msgs.retain(|m| m.stream == 0);
+        let r = g.run();
+        let c = &r["judge.gr.replay_margin"];
+        assert!(!c.pass, "{c:#?}");
+        assert!(c.reason.contains("past the margin of 50%"), "{}", c.reason);
+        assert!(!c.reason.contains("expired"), "{}", c.reason);
+        // The same with 2 s of it the lab's pause: within the margin.
+        g.c.ask(34.0, What::Paused { since: 32.0 });
+        let c = &g.run()["judge.gr.replay_margin"];
+        assert!(c.pass, "{c:#?}");
+        assert_eq!(c.detail["replays"][1]["lab_pause_s"], 2.0);
+        // Expired: told apart from a thin margin.
+        let mut g = GrFix::new();
+        g.replays[1].1 = "TimedOut".into();
+        let c = &g.run()["judge.gr.replay_margin"];
+        assert!(c.reason.contains("the hold expired"), "{}", c.reason);
+        assert!(!c.reason.contains("margin"), "{}", c.reason);
+        // Never answered.
+        let mut g = GrFix::new();
+        g.replays.truncate(1);
+        let c = &g.run()["judge.gr.replay_margin"];
+        assert!(c.reason.contains("never released"), "{}", c.reason);
+        // Not judged where the hold is meant to expire (`slow-replay`).
+        let mut g = GrFix::new();
+        g.margin = false;
+        assert!(!g.run().contains_key("judge.gr.replay_margin"));
+    }
+
     /// RFC 4724 §4.1 and §4.2: R only after a restart, and only until the
     /// process has had a session.
     #[test]
@@ -3286,6 +4205,8 @@ mod tests {
         // Released by the timeout: F must be clear, and it was set.
         let mut g = GrFix::new();
         g.replays[1].1 = "TimedOut".into();
+        // The hold expired on purpose, as in `slow-replay`.
+        g.margin = false;
         assert_eq!(failed(&g.run()), vec!["judge.gr.open"]);
         // ... and clear passes.
         g.open(1).afs = vec![(1, 1, false), (2, 1, false)];
@@ -3338,6 +4259,9 @@ mod tests {
                     reset: g.reset,
                     replay_f: g.replay_f,
                     outage_reads: &g.reads,
+                    reconcile: g.reconcile,
+                    replay_timeout: 60,
+                    replay_margin: g.margin,
                 }),
             )
         };
@@ -3390,6 +4314,8 @@ mod tests {
     fn an_open_without_the_forwarding_state_bit_flushes_the_stale_routes() {
         let mut g = GrFix::new();
         g.replays[1].1 = "TimedOut".into();
+        // The hold expired on purpose, as in `slow-replay`.
+        g.margin = false;
         g.open(1).afs = vec![(1, 1, false), (2, 1, false)];
         g.drop_eor(1, Family::Ipv4);
         g.drop_eor(1, Family::Ipv6);
@@ -3914,6 +4840,8 @@ mod tests {
         // later OPEN with F clear, from a third process, at 60.
         let mut g = GrFix::new();
         g.starts.push(59.0);
+        // The third process's hold is not released (F clear).
+        g.margin = false;
         g.c.msgs.push(Msg {
             t: 60.0,
             stream: 2,
@@ -3935,6 +4863,8 @@ mod tests {
         // out), End-of-RIB at 40, 9 s after the withdrawal.
         let mut g = GrFix::new();
         g.replays[1].1 = "TimedOut".into();
+        // The hold expired on purpose, as in `slow-replay`.
+        g.margin = false;
         g.open(1).afs = vec![(1, 1, false), (2, 1, false)];
         for m in &mut g.c.msgs {
             if m.stream == 1 && matches!(m.kind, Kind::EndOfRib(Family::Ipv4)) {
@@ -3961,6 +4891,8 @@ mod tests {
     fn a_flushing_open_that_dates_the_end_removes_the_stale_routes() {
         let mut g = GrFix::new();
         g.replays[1].1 = "TimedOut".into();
+        // The hold expired on purpose, as in `slow-replay`.
+        g.margin = false;
         g.open(1).afs = vec![(1, 1, false), (2, 1, false)];
         // End-of-RIB later, at 40, so the OPEN is first.
         for m in &mut g.c.msgs {

@@ -466,7 +466,7 @@ lab-judge *args:
     #!/usr/bin/env bash
     set -euo pipefail
     tag="ironbgp-lab:$(git rev-parse --short HEAD)$(git diff --quiet HEAD || echo -dirty)-$(date +%s)"
-    docker build --target ironbgpd -f tools/ironbgp-e2e/Dockerfile.ironbgpd -t "$tag" .
+    docker build --build-arg CARGO_PROFILE=release --target ironbgpd -f tools/ironbgp-e2e/Dockerfile.ironbgpd -t "$tag" .
     cargo run -q -p ironbgp-lab -- judge --speaker-image "$tag" {{args}}
 
 # The judge's negative controls: a passing baseline, then each mutant (drop,
@@ -477,8 +477,8 @@ lab-judge-controls *args:
     #!/usr/bin/env bash
     set -euo pipefail
     base="ironbgp-lab:$(git rev-parse --short HEAD)$(git diff --quiet HEAD || echo -dirty)-$(date +%s)"
-    docker build --target ironbgpd -f tools/ironbgp-e2e/Dockerfile.ironbgpd -t "$base" .
-    docker build --target ironbgpd --build-arg CARGO_FEATURES=ironbgpd/lab-mutants \
+    docker build --build-arg CARGO_PROFILE=release --target ironbgpd -f tools/ironbgp-e2e/Dockerfile.ironbgpd -t "$base" .
+    docker build --build-arg CARGO_PROFILE=release --target ironbgpd --build-arg CARGO_FEATURES=ironbgpd/lab-mutants \
         -f tools/ironbgp-e2e/Dockerfile.ironbgpd -t "$base-lab-mutants" .
     cargo run -q -p ironbgp-lab -- judge-controls --speaker-image "$base" \
         --mutant-image "$base-lab-mutants" {{args}}

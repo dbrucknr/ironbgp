@@ -361,6 +361,7 @@ impl Table {
                 What::Note { .. }
                 | What::Link { .. }
                 | What::Answered { .. }
+                | What::Untold { .. }
                 | What::Paused { .. } => {}
             }
         }
