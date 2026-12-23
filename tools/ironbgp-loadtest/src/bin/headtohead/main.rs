@@ -1550,6 +1550,25 @@ fn render(results: &[Outcome], failures: &[Failure], runs: u32, cooling: &Coolin
 mod tests {
     use super::*;
 
+    /// A process that burns CPU is charged for it: a shell spinning for
+    /// 0.5 s of wall time on an idle core reports at least 0.3 s, and its
+    /// figure grows while it spins.
+    #[test]
+    fn proc_cpu_reports_cpu_a_process_burned() {
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "while :; do :; done"])
+            .spawn()
+            .expect("sh");
+        std::thread::sleep(Duration::from_millis(100));
+        let early = proc_cpu(child.id()).expect("readable");
+        std::thread::sleep(Duration::from_millis(400));
+        let late = proc_cpu(child.id()).expect("readable");
+        child.kill().expect("kill");
+        child.wait().expect("wait");
+        assert!(late >= 0.3, "spun 0.5 s, charged {late} s");
+        assert!(late > early, "{early} s then {late} s");
+    }
+
     fn outcome(daemon: &str, peers: usize, secs: u64) -> Outcome {
         Outcome {
             daemon: daemon.into(),

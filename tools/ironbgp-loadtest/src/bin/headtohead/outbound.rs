@@ -467,7 +467,7 @@ pub async fn run(args: &Args, kinds: &[Kind], idle_c: Option<f64>, power: String
                 match o {
                     Ok(o) => {
                         println!(
-                            "{:.2}s to all routes, End-of-RIB {}{}, load {}, peak RSS {} MiB, CPU {:.1}s",
+                            "{:.2}s to all routes, End-of-RIB {}{}, load {}, peak RSS {} MiB, CPU load {:.2}s, send {:.2}s",
                             o.times.to_full,
                             o.times
                                 .to_eor
@@ -479,6 +479,7 @@ pub async fn run(args: &Args, kinds: &[Kind], idle_c: Option<f64>, power: String
                             },
                             o.load.map_or("—".into(), |l| format!("{l:.2}s")),
                             o.peak_rss_kib / 1024,
+                            o.cpu_load,
                             o.cpu_send
                         );
                         results.push(o);
@@ -1011,7 +1012,7 @@ fn render(results: &[Outcome], failures: &[Failure], runs: u32, cooling: &Coolin
         #[allow(clippy::cast_precision_loss)]
         let _ = writeln!(
             s,
-            "| {} | {} | {} | {:.2} s ({lo:.2}–{hi:.2}) | {:.2} s | {eor} | {} of {runs} | {} | {:.0} MiB | {:.1} s | {:.1} s |",
+            "| {} | {} | {} | {:.2} s ({lo:.2}–{hi:.2}) | {:.2} s | {eor} | {} of {runs} | {} | {:.0} MiB | {:.2} s | {:.2} s |",
             o.daemon,
             loading(o.kind),
             o.routes,
