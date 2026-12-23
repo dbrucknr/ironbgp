@@ -17,7 +17,7 @@ the command that starts each one.
 | [ironbgpd and GoBGP in Docker Compose](#ironbgpd-and-gobgp-in-docker-compose) | one GoBGP | yes | `docker compose up` |
 | [End-to-end suite](#the-end-to-end-suite) | GoBGP, BIRD, FRR, mock peers | yes | `just e2e` |
 | [Load and soak](#load-and-soak-loopback-peers) | simulated peers | no | `just loadtest`, `just soak` |
-| [Comparison harnesses](#comparison-harnesses-host-network) | BIRD, FRR, GoBGP | yes | `just headtohead`, `just capacity` |
+| [Comparison harnesses](#comparison-harnesses-host-network) | BIRD, FRR, GoBGP, OpenBGPD, RustyBGP, Holo, ExaBGP | yes | `just headtohead`, `just headtohead-outbound`, `just capacity` |
 | [containerlab](#containerlab) | FRR or cEOS, traffic hosts | yes | `just demo`; `just lab`; by hand: [the tutorial](../tutorials/containerlab/index.md) |
 
 ## Local interop, without Docker
@@ -186,7 +186,9 @@ and [Benchmarks and harnesses](../commands/benchmarks.md).
 
 ## Comparison harnesses: host network
 
-`headtohead` and `capacity` run BIRD 3.4.1, FRR 10.7.1 and GoBGP 4.12.0 in
+`headtohead` and `capacity` run BIRD 3.4.1, FRR 10.7.1 and GoBGP 4.12.0
+(`headtohead` also OpenBGPD 9.3, RustyBGP 0.2.0, Holo 0.9.0 and, outbound,
+ExaBGP 5.0.15) in
 containers with host networking, and ironbgpd natively, so all sessions run
 over loopback on one machine. Linux only.
 [HEADTOHEAD.md](https://github.com/dbrucknr/ironbgp/blob/main/tools/ironbgp-loadtest/HEADTOHEAD.md#method)
