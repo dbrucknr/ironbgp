@@ -234,18 +234,18 @@ enum CollisionPurpose {
 /// `GracefulRestart`-purpose candidate is not sent one (see
 /// `stage_collision_candidate`).
 ///
-/// `counted_hold` is the `IdleHoldTime` that answered a failure of the
-/// session's own connection while this candidate waited, `None` if there was
-/// none. If the candidate is adopted, that failure was the loss of a duplicate
-/// and is taken back (`Damping::attempt_goes_on`, #611). It goes with the
-/// candidate otherwise, and the failure stays counted.
+/// `failure_counted` is whether the session's own connection failed while this
+/// candidate waited, and damping counted it. If the candidate is adopted, that
+/// failure was the loss of a duplicate and is taken back
+/// (`Damping::attempt_goes_on`, #611, #647). It goes with the candidate
+/// otherwise, and the failure stays counted.
 struct CollisionCandidate<T: BgpTransport> {
     link: Link<T>,
     identity: ConnectionIdentity,
     open: Option<OpenMessage>,
     purpose: CollisionPurpose,
     sent_open: Option<OpenMessage>,
-    counted_hold: Option<Duration>,
+    failure_counted: bool,
 }
 
 /// Cease with `subcode`: the NOTIFICATION that closes a candidate this side
@@ -945,6 +945,9 @@ struct Session<T: BgpTransport> {
     // Whether the input being processed is a NOTIFICATION from the peer that
     // RFC 4486 §4 bounds retries after (`refuses_retry`).
     refused_by_peer: bool,
+    // RFC 4486 §4's bound on retries is reached, unless the attempt goes on
+    // over the collision candidate that is waiting (`report_retries_stopped`).
+    retries_exhausted: bool,
     // A connection, or an attempt at one, that failed before Established and
     // has not been logged yet (`report_failure`).
     failed: Option<Failure>,
@@ -1086,6 +1089,7 @@ impl<T: BgpTransport> Session<T> {
             turns: Turns::default(),
             hold_grace: HoldGrace::new(HoldGrace::DEFAULT_LIMIT),
             refused_by_peer: false,
+            retries_exhausted: false,
             failed: None,
             failure_log: FailureLog::default(),
             malformed_log: MalformedLog::default(),
@@ -1204,7 +1208,10 @@ impl<T: BgpTransport> Session<T> {
                 // waiting on a collision candidate no longer says why.
                 FsmInput::ManualStop
                 | FsmInput::NotificationToSend(_)
-                | FsmInput::CloseWithoutNotification => self.failed = None,
+                | FsmInput::CloseWithoutNotification => {
+                    self.failed = None;
+                    self.retries_exhausted = false;
+                }
                 // RFC 4271 §8.2.2 Connect, Event 9: the dial in progress is
                 // dropped for a new one.
                 FsmInput::ConnectRetryTimerExpired if self.connect_task.is_some() => {
@@ -1342,7 +1349,7 @@ impl<T: BgpTransport> Session<T> {
         loop {
             // The FSM has acted on the last input, so the timer for the next
             // attempt is armed.
-            self.report_failure();
+            self.report_ended_attempt();
             if let Some(input) = self.pump_updates(None) {
                 return input;
             }
@@ -1483,6 +1490,7 @@ impl<T: BgpTransport> Session<T> {
                 // the session's history.
                 if self.fsm.state() == crate::fsm::State::Idle {
                     self.damping.manual_start();
+                    self.retries_exhausted = false;
                     self.failure_log.start_over();
                 }
                 Some(FsmInput::ManualStart)
@@ -2155,7 +2163,7 @@ impl<T: BgpTransport> Session<T> {
             open: None,
             purpose,
             sent_open,
-            counted_hold: None,
+            failure_counted: false,
         });
         self.deadlines.arm(
             Timer::CandidateOpen,
@@ -2537,8 +2545,9 @@ impl<T: BgpTransport> Session<T> {
     /// Makes `candidate`, whose OPEN is `open`, the session's connection. The
     /// FSM is in Active or Connect.
     fn adopt_candidate(&mut self, candidate: CollisionCandidate<T>, open: OpenMessage) {
-        if let Some(hold) = candidate.counted_hold {
-            self.damping.attempt_goes_on(hold);
+        self.retries_exhausted = false;
+        if candidate.failure_counted {
+            self.damping.attempt_goes_on();
         }
         let sent_open = candidate.sent_open;
         self.link = Some(candidate.link);
@@ -2677,15 +2686,17 @@ impl<T: BgpTransport> Session<T> {
             //
             // In Idle (issue #165) only while the session is to start again
             // by itself (`IdleHoldTimer` armed): the candidate then completes
-            // its own handshake (see `try_resolve_pending_candidate`). With no
-            // automatic restart pending — RFC 4486 §4's bound on retries after
-            // a refusing Cease is reached, or an OPEN rejection the FSM does
-            // not retry — the session stays down, and Idle "refuses all
-            // incoming BGP connections for this peer" (RFC 4271 §8.2.2). A
-            // candidate disallowed after its transport connection was accepted
-            // gets Cease / Connection Rejected (RFC 4486 §4).
+            // its own handshake (see `try_resolve_pending_candidate`). Or while
+            // this candidate is what is left of the last attempt RFC 4486 §4's
+            // bound allows (`retries_exhausted`, #647): it is no further retry.
+            // With no automatic restart pending otherwise — an OPEN rejection
+            // the FSM does not retry — the session stays down, and Idle
+            // "refuses all incoming BGP connections for this peer" (RFC 4271
+            // §8.2.2). A candidate disallowed after its transport connection
+            // was accepted gets Cease / Connection Rejected (RFC 4486 §4).
             State::Idle
                 if self.deadlines.get(Timer::IdleHold).is_none()
+                    && !(self.retries_exhausted && purpose == CollisionPurpose::Collision)
                     && !crate::mutants::active(crate::mutants::Mutant::HeldDownSessionRevived) =>
             {
                 Err(rejected())
@@ -2902,27 +2913,44 @@ impl<T: BgpTransport> Session<T> {
                 "session is Idle; restarting after the IdleHoldTime"
             );
             self.deadlines.arm(Timer::IdleHold, now + hold);
-            // A Graceful Restart candidate is no duplicate: it was made to
-            // replace an Established session, whose end counts as always.
-            if let Some(candidate) = &mut self.pending_collision_candidate
-                && candidate.purpose == CollisionPurpose::Collision
-            {
-                candidate.counted_hold = Some(hold);
-            }
         } else {
             self.deadlines.cancel(Timer::IdleHold);
-            tracing::error!(
-                peer = %self.config.peer_addr,
-                limit = ?self.config.idle_hold.cease_retry_limit,
-                "the peer keeps refusing the session with a Cease; no more automatic \
-                 restarts until the session is started again (RFC 4486 §4)"
-            );
-            metrics::counter!(
-                "ironbgp_session_automatic_restarts_stopped_total",
-                "peer" => self.config.peer_addr.ip().to_string()
-            )
-            .increment(1);
+            self.retries_exhausted = true;
         }
+        // A Graceful Restart candidate is no duplicate: it was made to replace
+        // an Established session, whose end counts as always.
+        if let Some(candidate) = &mut self.pending_collision_candidate
+            && candidate.purpose == CollisionPurpose::Collision
+        {
+            candidate.failure_counted = true;
+        }
+    }
+
+    /// Logs what there is to say of an attempt that is over.
+    fn report_ended_attempt(&mut self) {
+        self.report_failure();
+        self.report_retries_stopped();
+    }
+
+    /// Says that RFC 4486 §4's bound has stopped the session, once the attempt
+    /// that reached it is over: while a collision candidate waits, the attempt
+    /// may still establish over that one, and the peer has not refused it.
+    fn report_retries_stopped(&mut self) {
+        if !self.retries_exhausted || self.pending_collision_candidate.is_some() {
+            return;
+        }
+        self.retries_exhausted = false;
+        tracing::error!(
+            peer = %self.config.peer_addr,
+            limit = ?self.config.idle_hold.cease_retry_limit,
+            "the peer keeps refusing the session with a Cease; no more automatic \
+             restarts until the session is started again (RFC 4486 §4)"
+        );
+        metrics::counter!(
+            "ironbgp_session_automatic_restarts_stopped_total",
+            "peer" => self.config.peer_addr.ip().to_string()
+        )
+        .increment(1);
     }
 
     /// Turns one decoded (or failed-to-decode) message from the primary
@@ -3379,6 +3407,7 @@ mod tests {
     mod link_port;
     mod malformed_update_log;
     mod recovery_damping;
+    mod refusal_limit;
     mod session_log;
 
     use std::io;

@@ -2063,7 +2063,9 @@ recommends:
 
 - a peer that ends the session with a Cease of subcode Administrative Shutdown, Peer
   De-configured, Connection Rejected or Out of Resources, that many times in a row with no
-  session established in between;
+  session established in between. When both sides connect at once, an attempt has two
+  connections; it counts once however many of them the peer refuses, and not at all if the
+  session establishes over the other;
 - a peer that exceeds `max_prefixes_v4` or `max_prefixes_v6` after that many
   `max_prefixes_restart` restarts in a row (a session ending for another reason starts the count
   again).

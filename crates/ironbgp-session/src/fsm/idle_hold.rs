@@ -18,7 +18,7 @@
 //! What counts is an attempt to recover the peer, not a connection: one that a
 //! collision (§6.8) discards while the session carries on over the other adds
 //! nothing, and if the other then fails too, the two are one failure (#611,
-//! [`Damping::attempt_goes_on`]).
+//! [`Damping::attempt_goes_on`]). The bound below counts the same way (#647).
 //!
 //! RFC 4486 §4 adds a bound for peers that refuse the session: "It is
 //! RECOMMENDED that a BGP speaker behave as though the `DampPeerOscillations`
@@ -68,7 +68,9 @@ pub struct IdleHoldPolicy {
     /// ends the session with a Cease of subcode Administrative Shutdown, Peer
     /// De-configured, Connection Rejected or Out of Resources. Once that many
     /// have been made and the peer refuses again, the session stays in Idle
-    /// until a `ManualStart`. `None` retries without bound.
+    /// until a `ManualStart`. An attempt with two colliding connections (RFC
+    /// 4271 §6.8) is one, however many of them the peer refuses, and none if
+    /// the session establishes over the other. `None` retries without bound.
     pub cease_retry_limit: Option<NonZeroU32>,
 }
 
@@ -129,9 +131,16 @@ pub(crate) struct Damping {
     /// When the current or last session reached Established, until the next
     /// automatic restart looks at it.
     established_at: Option<Instant>,
-    /// Consecutive automatic restarts after a Cease [`refuses_retry`]
-    /// matches, since the last Established session or `ManualStart`.
+    /// Consecutive attempts ended by a Cease [`refuses_retry`] matches, since
+    /// the last Established session or `ManualStart`.
     refused: u32,
+    /// The peer has refused the current attempt on one connection, and it goes
+    /// on over the other. If that fails too, whatever the reason, the attempt
+    /// was refused.
+    refused_already: bool,
+    /// `next` and `refused` as they were before the last failure, for
+    /// [`Self::attempt_goes_on`].
+    before_failure: Option<(Duration, u32)>,
 }
 
 impl Damping {
@@ -141,15 +150,15 @@ impl Damping {
             policy,
             established_at: None,
             refused: 0,
+            refused_already: false,
+            before_failure: None,
         }
     }
 
     /// A `ManualStart`: the administrative intervention RFC 4486 §4 ends the
     /// retry bound with. Damping starts over too.
     pub(crate) fn manual_start(&mut self) {
-        self.next = self.policy.initial();
-        self.established_at = None;
-        self.refused = 0;
+        *self = Self::new(self.policy);
     }
 
     /// The session reached Established. Retries after it are no longer
@@ -157,6 +166,8 @@ impl Damping {
     pub(crate) fn established(&mut self, now: Instant) {
         self.established_at = Some(now);
         self.refused = 0;
+        self.refused_already = false;
+        self.before_failure = None;
     }
 
     /// The session has gone to Idle and wants to start again by itself. The
@@ -165,13 +176,18 @@ impl Damping {
     ///
     /// `refused` is whether the session ended with a NOTIFICATION from the
     /// peer that [`refuses_retry`] matches.
+    ///
+    /// The answer is for an attempt that is over. One that can go on over the
+    /// other connection of a collision is settled later: see
+    /// [`Self::attempt_goes_on`].
     pub(crate) fn idle_hold(&mut self, now: Instant, refused: bool) -> Option<Duration> {
         if let Some(at) = self.established_at.take()
             && now.saturating_duration_since(at) >= DAMPING_RESET_AFTER
         {
             self.next = self.policy.initial();
         }
-        if refused {
+        self.before_failure = Some((self.next, self.refused));
+        if refused || std::mem::take(&mut self.refused_already) {
             self.refused = self.refused.saturating_add(1);
             if self
                 .policy
@@ -186,13 +202,18 @@ impl Damping {
         Some(hold)
     }
 
-    /// The attempt whose failure [`Self::idle_hold`] answered with `hold` has
-    /// not failed after all: the session carries on over the other connection
-    /// of a collision. Takes that failure back, and nothing before it.
+    /// The attempt whose failure [`Self::idle_hold`] counted last has not
+    /// failed after all: the session carries on over the other connection of a
+    /// collision. Takes that failure back, and nothing before it. If the peer
+    /// refused the attempt, that is remembered until it settles.
     ///
     /// A `ManualStart` since then has reset more than that, and stands.
-    pub(crate) fn attempt_goes_on(&mut self, hold: Duration) {
-        self.next = self.next.min(hold);
+    pub(crate) fn attempt_goes_on(&mut self) {
+        if let Some((next, refused)) = self.before_failure.take() {
+            self.next = next;
+            self.refused_already = self.refused > refused;
+            self.refused = refused;
+        }
     }
 }
 
@@ -333,14 +354,47 @@ mod tests {
         for hold in [1, 2] {
             assert_eq!(d.idle_hold(now, false), Some(secs(hold)));
         }
-        let hold = d.idle_hold(now, false).unwrap();
-        assert_eq!(hold, secs(4));
-        d.attempt_goes_on(hold);
+        assert_eq!(d.idle_hold(now, false), Some(secs(4)));
+        d.attempt_goes_on();
         assert_eq!(d.idle_hold(now, false), Some(secs(4)));
         assert_eq!(d.idle_hold(now, false), Some(secs(8)));
         d.manual_start();
-        d.attempt_goes_on(secs(8));
+        d.attempt_goes_on();
         assert_eq!(d.idle_hold(now, false), Some(secs(1)));
+    }
+
+    /// #647: the same for the bound. With a limit of 2, a refused attempt that
+    /// goes on counts once when it is refused again or fails otherwise, not at
+    /// all if it establishes, and can be the last one allowed.
+    #[test]
+    fn an_attempt_that_goes_on_is_refused_at_most_once() {
+        let now = Instant::now();
+        let policy = IdleHoldPolicy {
+            cease_retry_limit: NonZeroU32::new(2),
+            ..IdleHoldPolicy::default()
+        };
+        for refused_again in [true, false] {
+            let mut d = Damping::new(policy);
+            for retry in 1..=3 {
+                // What it answers while the attempt can go on is provisional.
+                let _ = d.idle_hold(now, true);
+                d.attempt_goes_on();
+                let retries = d.idle_hold(now, refused_again).is_some();
+                assert_eq!(retries, retry <= 2, "{refused_again}, retry {retry}");
+            }
+        }
+        let mut d = Damping::new(policy);
+        for _ in 0..2 {
+            assert!(d.idle_hold(now, true).is_some());
+        }
+        assert_eq!(d.idle_hold(now, true), None);
+        d.attempt_goes_on();
+        d.established(now);
+        assert!(d.idle_hold(now, false).is_some(), "a plain loss");
+        for _ in 0..2 {
+            assert!(d.idle_hold(now, true).is_some());
+        }
+        assert_eq!(d.idle_hold(now, true), None);
     }
 
     /// Without a limit, refusals are damped but never stop retries.

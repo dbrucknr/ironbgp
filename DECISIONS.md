@@ -1115,6 +1115,12 @@ jitter issue, #206.
   that a Graceful Restart candidate replaces (RFC 4724 §5) is not a duplicate's, and counts.
   Before, a peer that resolved the collision first had each attempt counted twice: 2 s, 8 s,
   32 s where 1 s, 2 s, 4 s was meant.
+- *2026-12-23 (#647):* the RFC 4486 §4 bound counts the same attempts. What it bounds is
+  "consecutive automatic retries", and a retry with two colliding connections is one. An attempt
+  whose own connection the peer refuses counts once, whether the peer refuses the candidate that
+  carries on too or that one fails otherwise, and not at all if it establishes. So the attempt that
+  reaches the bound waits for its candidate, at most the candidate's OPEN timeout, before the
+  session stops. As before, a refusal of the candidate alone does not count.
 - A lost session redials after about 1 s; a dial that then fails waits
   `connect_retry_time` in Active, accepting the peer's connection.
 - A peer that answers every OPEN with Administrative Shutdown stops being dialled after
