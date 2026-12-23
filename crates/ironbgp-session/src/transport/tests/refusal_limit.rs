@@ -218,6 +218,24 @@ fn stops_reported(recorder: &DebuggingRecorder) -> u64 {
         .sum()
 }
 
+/// #219: the peer's OPEN and its refusal arrive together, and the KEEPALIVE
+/// that answers the OPEN cannot be written. The attempt was refused all the
+/// same.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_counts_when_a_write_fails_before_it_is_read() {
+    let mut bench = bench().await;
+    for retry in 0..=LIMIT {
+        assert!(bench.dials_again().await, "attempt {retry}");
+        let (dial, _) = bench.dial().await;
+        let peer = bench.connect(dial).await;
+        peer.fail_send.store(true, Ordering::SeqCst);
+        say(&peer, open(90, &[]));
+        refuse(peer);
+        bench.reaches(State::Idle).await;
+    }
+    assert!(!bench.dials_again().await, "past the limit");
+}
+
 /// How the candidate ends that the last attempt waits on.
 #[derive(Debug, Clone, Copy)]
 enum LastCandidate {

@@ -945,6 +945,9 @@ struct Session<T: BgpTransport> {
     // Whether the input being processed is a NOTIFICATION from the peer that
     // RFC 4486 §4 bounds retries after (`refuses_retry`).
     refused_by_peer: bool,
+    // What the FSM is to hear of a message of its own that could not be sent
+    // (`write_failed`).
+    failed_send: Option<FsmInput>,
     // RFC 4486 §4's bound on retries is reached, unless the attempt goes on
     // over the collision candidate that is waiting (`report_retries_stopped`).
     retries_exhausted: bool,
@@ -1089,6 +1092,7 @@ impl<T: BgpTransport> Session<T> {
             turns: Turns::default(),
             hold_grace: HoldGrace::new(HoldGrace::DEFAULT_LIMIT),
             refused_by_peer: false,
+            failed_send: None,
             retries_exhausted: false,
             failed: None,
             failure_log: FailureLog::default(),
@@ -1132,25 +1136,17 @@ impl<T: BgpTransport> Session<T> {
             // FSM only emits SessionTerminated from that state.
             let established = self.fsm.is_established();
             let reason_from_input = established.then(|| match &input {
-                // Peer sent a NOTIFICATION — carry it so the daemon can
-                // apply RFC 8538 logic (HardReset vs. non-HardReset).
-                FsmInput::MessageReceived(BgpMessage::Notification(n)) => {
-                    Some(TerminationReason::Notification(n.clone()))
-                }
                 // The caller keeps the session down; always flush.
                 FsmInput::ManualStop
                 | FsmInput::NotificationToSend(_)
                 | FsmInput::CloseWithoutNotification => Some(TerminationReason::OperatorStop),
                 FsmInput::SendHoldTimerExpired => Some(TerminationReason::SendHoldTimerExpired),
-                // A NOTIFICATION was received, if only in part (RFC 4724 §4).
-                FsmInput::DecodeFailed(failure) => match failure.class() {
-                    DecodeFailureClass::Notification(n) => {
-                        Some(TerminationReason::Notification(n.clone()))
-                    }
-                    _ => None,
-                },
-                // Depends on what this side sends in response.
-                _ => None,
+                // Peer sent a NOTIFICATION — carry it so the daemon can
+                // apply RFC 8538 logic (HardReset vs. non-HardReset).
+                // Otherwise it depends on what this side sends in response.
+                other => {
+                    received_notification(other).map(|n| TerminationReason::Notification(n.clone()))
+                }
             });
             // A teardown this side chose — `ManualStop`, `NotificationToSend`,
             // or an `AutomaticStop` that applies (it is ignored outside
@@ -1199,10 +1195,7 @@ impl<T: BgpTransport> Session<T> {
             if matches!(input, FsmInput::CloseWithoutNotification) {
                 self.farewell = Farewell::Settled(NotificationDelivery::NotOwed);
             }
-            self.refused_by_peer = matches!(
-                &input,
-                FsmInput::MessageReceived(BgpMessage::Notification(n)) if refuses_retry(n)
-            );
+            self.refused_by_peer = is_refusal(&input);
             match &input {
                 // The session is to be down now, so an earlier failure still
                 // waiting on a collision candidate no longer says why.
@@ -1407,9 +1400,7 @@ impl<T: BgpTransport> Session<T> {
 
                 result = flush_pending(out) => {
                     if let Err(e) = result {
-                        self.note_write_error(&e);
-                        self.drop_connection();
-                        return FsmInput::TcpFailed;
+                        return self.write_error(&e);
                     }
                 }
 
@@ -1575,10 +1566,11 @@ impl<T: BgpTransport> Session<T> {
             return true;
         };
         // This side was closing the connection anyway, and has logged why.
-        if !closing {
-            self.note_write_error(&e);
+        if closing {
+            self.drop_connection();
+        } else {
+            self.failed_send = Some(self.write_error(&e));
         }
-        self.drop_connection();
         false
     }
 
@@ -1612,8 +1604,7 @@ impl<T: BgpTransport> Session<T> {
                         error = %e,
                         "could not queue an UPDATE"
                     );
-                    self.drop_connection();
-                    return Some(FsmInput::TcpFailed);
+                    return Some(self.write_error(&e));
                 }
             };
             queued += bytes;
@@ -1627,9 +1618,7 @@ impl<T: BgpTransport> Session<T> {
             return None;
         }
         if let Some(Err(e)) = link.out.try_flush() {
-            self.note_write_error(&e);
-            self.drop_connection();
-            return Some(FsmInput::TcpFailed);
+            return Some(self.write_error(&e));
         }
         // RFC 4271 §8.2.2 Established: "Each time the local system sends a
         // KEEPALIVE or UPDATE message, it restarts its KeepaliveTimer, unless
@@ -2882,12 +2871,22 @@ impl<T: BgpTransport> Session<T> {
         all_sent
     }
 
-    /// Tell the FSM that [`Self::execute`] lost the connection: RFC 4271
-    /// §8.1.4 Event 18, `TcpConnectionFails`.
+    /// Tells the FSM how a message of its own came to be unsent: the
+    /// connection failed (Event 18), or the peer had ended the session first
+    /// ([`Self::write_error`]). If this side was closing the connection, the
+    /// FSM is done with it and the reason already set stands.
     fn write_failed(&mut self) {
-        let outputs = self.fsm.process(FsmInput::TcpFailed);
-        // No state answers Event 18 with a message, so no send can fail.
+        let input = self.failed_send.take().unwrap_or(FsmInput::TcpFailed);
+        if self.fsm.is_established()
+            && let Some(n) = received_notification(&input)
+        {
+            self.termination_reason = TerminationReason::Notification(n.clone());
+        }
+        self.refused_by_peer = is_refusal(&input);
+        let outputs = self.fsm.process(input);
+        // No state answers either with a message, so no send can fail.
         let _ = self.execute(outputs);
+        self.refused_by_peer = false;
     }
 
     /// Arm the `IdleHoldTimer` for the next automatic restart, or leave the
@@ -3010,6 +3009,32 @@ impl<T: BgpTransport> Session<T> {
                 FsmInput::TcpFailed
             }
         }
+    }
+
+    /// Drops the connection because writing to the peer failed with `e`, and
+    /// returns what the FSM is to hear of it: `TcpFailed`, unless a
+    /// NOTIFICATION has arrived and waits unread. The peer closes the
+    /// connection behind one, which is then why the write failed, and the
+    /// NOTIFICATION is what ended the session (RFC 4724 §4, #219). Whatever
+    /// else is unread is lost with the connection.
+    fn write_error(&mut self, e: &io::Error) -> FsmInput {
+        let unread = self
+            .link
+            .as_mut()
+            .and_then(|link| unread_notification(&mut link.reader));
+        let input = if let Some(notification) = unread {
+            tracing::debug!(
+                peer = %self.config.peer_addr,
+                error = %e,
+                "error writing to the peer, which had sent a NOTIFICATION"
+            );
+            self.handle_primary_message(Some(notification))
+        } else {
+            self.note_write_error(e);
+            FsmInput::TcpFailed
+        };
+        self.drop_connection();
+        input
     }
 
     /// Reports that writing to the peer failed, as a read error is reported: in
@@ -3249,6 +3274,57 @@ fn candidate_wins_collision(
     }
 }
 
+/// The NOTIFICATION `input` brings from the peer, if any, though only part of
+/// it could be read (RFC 4724 §4 asks only that one was received).
+fn received_notification(input: &FsmInput) -> Option<&NotificationMessage> {
+    match input {
+        FsmInput::MessageReceived(BgpMessage::Notification(n)) => Some(n),
+        FsmInput::DecodeFailed(failure) => match failure.class() {
+            DecodeFailureClass::Notification(n) => Some(n),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether `input` is a NOTIFICATION that counts towards RFC 4486 §4's bound.
+fn is_refusal(input: &FsmInput) -> bool {
+    matches!(
+        input,
+        FsmInput::MessageReceived(BgpMessage::Notification(n)) if refuses_retry(n)
+    )
+}
+
+/// The most messages [`unread_notification`] looks through.
+///
+/// A connection whose write failed is normally dead: its reads end by
+/// themselves, after what the kernel's receive buffer holds. This stops a
+/// peer that can still send, and does so without pause, from holding the
+/// session's task. At 19 octets or more each it is over 19 MiB, more than
+/// Linux buffers by default (6 MiB, `net.ipv4.tcp_rmem`). Beyond it the
+/// session ends as if the connection had failed.
+const MAX_UNREAD_MESSAGES: usize = 1 << 20;
+
+/// The NOTIFICATION, whole or malformed, among the messages that have arrived
+/// on a connection about to be dropped. Reads without waiting, and discards
+/// the messages before it.
+fn unread_notification<R: BgpReader>(reader: &mut R) -> Option<Result<BgpMessage, FramingError>> {
+    for _ in 0..MAX_UNREAD_MESSAGES {
+        match reader.recv_arrived()?? {
+            Ok(BgpMessage::Notification(n)) => return Some(Ok(BgpMessage::Notification(n))),
+            Ok(_) => {}
+            Err(FramingError::Codec(failure))
+                if matches!(failure.class(), DecodeFailureClass::Notification(_)) =>
+            {
+                return Some(Err(FramingError::Codec(failure)));
+            }
+            // Nothing behind this can be read.
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
 /// The reason for a teardown nobody asked for, from the NOTIFICATION among the
 /// FSM's `outputs`, if it generates one.
 fn local_reason(outputs: &[FsmOutput]) -> TerminationReason {
@@ -3409,6 +3485,7 @@ mod tests {
     mod recovery_damping;
     mod refusal_limit;
     mod session_log;
+    mod unread_notification;
 
     use std::io;
     use std::net::{IpAddr, Ipv4Addr};
