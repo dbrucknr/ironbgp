@@ -681,6 +681,15 @@ headtohead-outbound *args: headtohead-images
     cargo build --release -p ironbgpd -p ironbgp-loadtest
     ./target/release/headtohead --mode outbound {{args}}
 
+# Linux and Docker. Method: tools/ironbgp-loadtest/HEADTOHEAD.md. Needs the
+# BIRD, FRR and GoBGP images of `just headtohead-images`. Extra arguments pass
+# through, e.g. `--scenario "best path"` or `--daemons ironbgpd,bird`.
+#
+# Scripted BGP events into ironbgpd, BIRD, FRR and GoBGP, each outcome compared with the RFCs
+headtohead-reference *args:
+    cargo build --release -p ironbgpd -p ironbgp-loadtest
+    ./target/release/headtohead --mode reference {{args}}
+
 # A seeded, synthetic multi-peer workload against a real ironbgpd, judged by
 # what the peers receive. Needs 127.0.0.2-9 (Linux has them; on macOS see
 # tools/ironbgp-loadtest/README.md). Smoke by default; arguments pass through:
