@@ -15,6 +15,7 @@ keywords.workspace = true
 ironbgp-types = { workspace = true }
 ipnetx            = { workspace = true }
 routemap          = { workspace = true }
+socket2           = { workspace = true }
 tokio             = { workspace = true, features = ["io-util"] }
 tracing           = "0.1"
 

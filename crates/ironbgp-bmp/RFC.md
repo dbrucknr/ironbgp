@@ -107,6 +107,10 @@ The durable decisions are recorded in `DECISIONS.md` (ADR-010).
   carried prefixes that cannot be identified; an UPDATE that does not decode
   changes nothing and **marks the view out of sync**. The station does not
   close the session itself; a caller that needs a fresh view can.
+- **Unknown attributes in the pre-policy Adj-RIB-Out** (RFC 8671 §5.2). An empty
+  next hop is stored as none, an empty `ORIGIN` as INCOMPLETE. An UPDATE with an
+  empty `MP_REACH_NLRI` next hop so close to the 65 535-byte limit that a zero one
+  does not fit is not read, and marks the view out of sync.
 - **Duplicate sysName/sysDescr.** First wins in the accessors; all TLVs are kept
   in order in `Initiation::tlvs`; differing values are reported
   (`Anomaly::ConflictingInitiation`).
@@ -150,7 +154,7 @@ The durable decisions are recorded in `DECISIONS.md` (ADR-010).
 |---|---|---|---|
 | §4 O flag: Adj-RIB-Out (1) vs Adj-RIB-In (0); separate views | `monitor.rs` | ✅ | `adj_rib_out_is_not_mixed_into_adj_rib_in` |
 | §5.1/§5.2 L flag selects pre/post-policy Adj-RIB-Out | `monitor.rs` | ✅ | `adj_rib_out_is_not_mixed_into_adj_rib_in`, `add_path_inbound_refuses_adj_rib_in_but_not_adj_rib_out` |
-| §5.2 Pre-policy Adj-RIB-Out with *empty* mandatory attributes ("treat ... as self-originated") | `update.rs` | ⚠️ | — zero-valued attributes decode; an empty-length `NEXT_HOP` is treat-as-withdraw by the codec (RFC 7606 §7.3); #333 |
+| §5.2 Pre-policy Adj-RIB-Out: "The BMP receiver will treat zero or empty mandatory attributes as self-originated." In this view only, a route with an empty `ORIGIN`, `AS_PATH`, `NEXT_HOP` or `MP_REACH_NLRI` next hop, or a zero next hop, is kept with `peer_type` `Local`; every other error, and every other view, keeps RFC 7606 handling. An `ORIGIN` of zero is not counted: it is a known value, IGP (RFC 4271 §5.1.1) | `unknown_attrs.rs`, `update.rs` | ✅ | `tests/pre_policy_adj_rib_out.rs`: `a_route_with_an_empty_mandatory_attribute_is_kept_as_self_originated`, `an_ipv6_route_with_an_empty_next_hop_is_kept_as_self_originated`, `a_zero_next_hop_or_an_empty_as_path_is_self_originated`, `a_route_whose_attributes_are_known_is_not_self_originated`, `an_empty_mandatory_attribute_in_any_other_view_is_an_error`, `other_errors_in_the_pre_policy_view_keep_their_rfc_7606_handling`, `each_route_is_judged_by_its_own_next_hop` (#333) |
 | §6.2 Stat types 14–17 | `message.rs` | ✅ | `statistics_counters_gauges_and_per_family_gauges` |
 | §6.3 O flag ignored in Peer Up/Down | `monitor.rs` | ✅ | (`PeerKey` does not include flags) |
 | §6.3.1 Admin Label TLV (type 4), order preserved | `message.rs` | ✅ | `peer_up_splits_the_two_opens_by_their_own_lengths` |
