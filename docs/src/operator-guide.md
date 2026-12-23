@@ -312,17 +312,15 @@ automatic_retry_limit = 0     # default 10; 0 = no bound (see below)
 What each decision is, and why it is set this way:
 
 **`fib_install = false`.** With the default, `true`, the daemon writes every
-selected route, learned or originated, into the Linux routing table
+selected route a peer sent into the Linux routing table
 `fib_table` (254, `main`) with protocol `bgp` and metric `fib_metric` (20),
 and keeps a journal of what it added so the next start can remove it. That is
 right when this host forwards traffic on what BGP learns. In the origination
 profile it is not:
 
-- Originated IPv4 routes are installed like learned ones
-  ([#323](https://github.com/dbrucknr/ironbgp/issues/323)), so every block the
-  controller sends would also become a route on the speaker host toward the
-  block's next hop. The host's own traffic to a blocked destination would
-  follow it.
+- There is nothing to install: an originated route is never written to the
+  kernel. One that becomes best has the kernel route the daemon added for a
+  learned route to the same prefix removed.
 - It needs `CAP_NET_ADMIN`, a writable journal (an unwritable one stops the
   start, and later freezes every kernel change and fails `/readyz`), and makes
   `shutdown_mode` and the start's clean-up act on kernel routes.
@@ -345,8 +343,17 @@ table gains a route to it. So:
   it unresolvable, even beneath a covering unicast route. Do not put the
   discard route on the speaker host.
 - Routes installed by BGP (any speaker's) never resolve a next hop.
-- If the snapshot is being resynchronised after a netlink error, `/readyz`
-  reports `kernel_fib_tracking_unavailable` as degraded.
+- When the link a next hop is on is set down, the next hop stops resolving and
+  the routes through it are withdrawn, even if the BGP session runs over
+  another link. They return with the link. A link that only loses its carrier
+  keeps its routes in the kernel, and the next hop still resolves.
+- While the snapshot is being resynchronised, `/readyz` reports
+  `kernel_fib_tracking_unavailable`: as not ready with `fib_required`, else as
+  degraded. That happens after a netlink error, and for a moment each time any
+  link goes down or any IPv4 address or nexthop object is removed, because the
+  kernel does not say which IPv4 routes went with it. If that keeps happening
+  (a flapping link, containers coming and going) the wait before each
+  resynchronisation grows from 100 ms to at most 10 s.
 
 Details: [Kernel routing tables](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#kernel-routing-tables).
 When would you want `true`? When the host itself forwards on the routes: a
@@ -520,6 +527,17 @@ whether a directory is writable beyond its permission bits.
   default); consider `fib_required = true`, `[daemon.rpki]` for origin
   validation, and a `fib_journal` on tmpfs. See
   [Configuration](deploy/configuration.md#what-to-decide).
+
+  > **Warning.** If such a host also originates routes, give it a route of its
+  > own (static, connected or IGP) for every prefix it originates. An
+  > originated route is never installed, and while it is selected the daemon
+  > also removes the kernel route it had added for a peer's route to that
+  > prefix. Packets for the prefix then follow a less specific route. If that
+  > is a default route toward the router you advertise the prefix to, they loop
+  > between the two until their TTL ends; with no other route they are dropped
+  > as unreachable. The daemon logs `an originated route displaced this peer's
+  > route` and counts it in
+  > `ironbgpd_bgp_fib_displacement_removals_requested_total`.
 - **iBGP and route reflection.** Peers with `remote_as = local_as` are internal
   and default to `accept` both ways; `is_rr_client = true` makes one a
   reflector client, `cluster_id` sets the cluster.
@@ -923,8 +941,9 @@ The rules a controller has to build on:
   you like.
 - **Read the inventory a page at a time.** `ListOriginatedRoutes` with
   `page_size` returns `next_page_token` until the last page; a page also ends
-  before 3 MiB. Without `page_size` it returns everything in one message, which
-  fails past the client's 4 MiB limit.
+  before 3 MiB. Without `page_size` it returns everything in one message, or
+  fails with `FAILED_PRECONDITION` if that is over 4 MiB. `ListRoutes` works the same
+  way.
 - **Communities** are raw 32-bit values in the API: `64496:666` is
   `64496 × 65536 + 666 = 4226810522`.
 - **Prefixes** are canonicalised: `203.0.113.10/24` is `203.0.113.0/24`.
@@ -1078,9 +1097,8 @@ and a one-line-per-command list is [Running the daemon and CLI](commands/daemon-
 
 The CLI has no command for `StartPeer`, `CompleteReplay`, `GetExportStatus`,
 `SoftReset` or the batch calls: use the client library or `grpcurl` as above.
-`ironbgp route list` fetches the whole Loc-RIB in one response, which fails on
-a large table ([#115](https://github.com/dbrucknr/ironbgp/issues/115)); use
-`route best` or `route list-originated`, which pages.
+`ironbgp route list` reads the whole Loc-RIB, a page at a time, and prints it
+when it has all of it; for one prefix use `route best`.
 
 ### Metrics and alerts
 
@@ -1276,9 +1294,8 @@ with the exact log line, is in [Troubleshooting](deploy/troubleshooting.md).
 | IPv6 routes reach no eBGP peer over an IPv4 session | No `local_ipv6` (`ironbgpd_bgp_ipv6_next_hop_missing` = 1) | Set `local_ipv6` |
 | After a stop, a crash or a restart the router has nothing | Originated routes are not saved, and Graceful Restart is not set on both sides | The controller must replay after every start; then [Set up Graceful Restart](deploy/graceful-restart.md#when-it-goes-wrong) |
 | `/readyz` degraded with `replay_incomplete` | The timeout started the sessions; no `CompleteReplay` since, so no End-of-RIB | Have the controller finish its replay and call it |
-| `/readyz` degraded with `kernel_fib_tracking_unavailable` | The next-hop table snapshot is resynchronising | Usually transient; if it persists, look for netlink errors in the log |
+| `/readyz` degraded with `kernel_fib_tracking_unavailable` | The next-hop table snapshot is resynchronising | Usually transient; the log gives the cause. If it keeps coming back, look for a flapping link or netlink errors |
 | A stop exits `3`; the router keeps our routes as stale | The router did not end the connection before the deadline | Clear it on the router or wait for its timer; raise `shutdown_deadline` |
-| `watch stream fell behind` (`DATA_LOSS`) on `WatchPeers` | The reader was more than 1,024 changes behind | Reconnect and rebuild from the snapshot |
 
 When the daemon is not the problem, it is usually the router's import policy,
 its maximum-prefix action, or the forwarding of the discard next hop. Check
@@ -1311,16 +1328,11 @@ issues are on [GitHub](https://github.com/dbrucknr/ironbgp/issues).
 
 **API and CLI**
 
-- `ironbgp route list` and `ironbgp-client`'s `list_routes` ask for the whole
-  table in one response, and `list_all_routes` pages by route count rather
-  than size, so attribute-rich pages can pass the 4 MiB message limit
-  ([#115](https://github.com/dbrucknr/ironbgp/issues/115)); paging under churn
-  has no cycle or duplicate guard in the client
-  ([#116](https://github.com/dbrucknr/ironbgp/issues/116)).
-- `AddPeer` answers before the peer is applied and saved, so a save failure is
-  seen only in the log and `ironbgpd_sidecar_write_failures_total`
-  ([#182](https://github.com/dbrucknr/ironbgp/issues/182)). It cannot set hold
-  time, ConnectRetry, the stale timer, multihop or GTSM: such
+- `ironbgp route list` and `ironbgp-client`'s `list_routes` hold the whole
+  table in memory, and do not notice a daemon restart between pages.
+- `RemovePeer` answers before the removal is applied and saved, so a save
+  failure is seen only in the log and `ironbgpd_sidecar_write_failures_total`.
+- `AddPeer` cannot set hold time, ConnectRetry, the stale timer, multihop or GTSM: such
   peers must be in the file ([#170](https://github.com/dbrucknr/ironbgp/issues/170)).
 - There is no configuration reload or `UpdatePeer`
   ([#244](https://github.com/dbrucknr/ironbgp/issues/244)): changes are
@@ -1344,9 +1356,8 @@ issues are on [GitHub](https://github.com/dbrucknr/ironbgp/issues).
 **With `fib_install = true` only**
 
 - A route that is selected but not in the kernel is still advertised
-  ([#317](https://github.com/dbrucknr/ironbgp/issues/317)); originated IPv4
-  routes are installed ([#323](https://github.com/dbrucknr/ironbgp/issues/323));
-  kernel routes are removed at every start rather than kept across a restart
+  ([#317](https://github.com/dbrucknr/ironbgp/issues/317)); kernel
+  routes are removed at every start rather than kept across a restart
   ([#314](https://github.com/dbrucknr/ironbgp/issues/314)).
 
 **Where to go next**

@@ -264,10 +264,7 @@ impl RibService for MockRib {
         &self,
         req: Request<proto::ListRoutesRequest>,
     ) -> Result<Response<ListRoutesResponse>, Status> {
-        // Page-aware: `list_routes()` always sends an empty page_token and
-        // only reads `.routes`, so it's unaffected by `next_page_token`.
-        // `list_all_routes()` loops on it — this lets one mock serve both
-        // the single-page callers and a real two-page pagination test.
+        // Two pages, which both `list_routes()` and `list_all_routes()` read.
         if req.into_inner().page_token.is_empty() {
             Ok(Response::new(ListRoutesResponse {
                 routes: vec![proto_route("10.0.0.0/8"), proto_route("192.168.0.0/16")],
@@ -783,9 +780,10 @@ async fn list_routes_no_filter_returns_all() {
 
     let routes = client.list_routes(None).await.expect("list_routes");
 
-    assert_eq!(routes.len(), 2);
+    assert_eq!(routes.len(), 3);
     assert_eq!(routes[0].prefix, "10.0.0.0/8");
     assert_eq!(routes[1].prefix, "192.168.0.0/16");
+    assert_eq!(routes[2].prefix, "203.0.113.0/24");
 }
 
 #[tokio::test]

@@ -78,6 +78,7 @@ use ironbgp_client::{
     DaemonClient, IronbgpClient,
     types::{NextHopRequirement, Origin, OriginateRouteParams},
 };
+use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
 use tokio::{io::AsyncWriteExt, process::Command, time::sleep};
 use tonic::transport::Channel;
 
@@ -384,6 +385,16 @@ struct Args {
 }
 
 // ── Process statistics ────────────────────────────────────────────────────────
+
+/// Whether `pid` is a process: running, or exited and not yet reaped.
+///
+/// `kill(pid, 0)` rather than `/proc/<pid>`, which macOS does not have (#410).
+/// Both see an unreaped zombie. Only `ESRCH` says there is no such process: a
+/// daemon in a container can belong to another user, which is `EPERM`.
+fn process_exists(pid: u32) -> bool {
+    let pid = i32::try_from(pid).expect("a process ID");
+    kill(Pid::from_raw(pid), None) != Err(Errno::ESRCH)
+}
 
 fn proc_ppid(pid: u32) -> Option<u32> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -860,7 +871,7 @@ impl DutHandle {
     fn exited(&mut self) -> bool {
         match self {
             DutHandle::Ironbgpd { child, .. } => !matches!(child.0.try_wait(), Ok(None)),
-            DutHandle::Gobgp { pid, .. } => !Path::new(&format!("/proc/{pid}")).exists(),
+            DutHandle::Gobgp { pid, .. } => !process_exists(*pid),
         }
     }
 
@@ -945,7 +956,7 @@ async fn start_dut(args: &Args, dut: Dut, dir: &Path, log_name: &str) -> Res<Dut
             let pid = child.0.id();
             let endpoint = format!("http://127.0.0.1:{IRONBGP_GRPC_PORT}");
             for _ in 0..150 {
-                if !Path::new(&format!("/proc/{pid}")).exists() {
+                if !process_exists(pid) {
                     break;
                 }
                 if let Ok(mut c) = IronbgpClient::connect(endpoint.clone())
@@ -1609,7 +1620,7 @@ async fn wait_receivers(
     };
     wait_judged(mon, which, &spec, || {
         guard.check()?;
-        if Path::new(&format!("/proc/{dut_pid}")).exists() {
+        if process_exists(dut_pid) {
             Ok(())
         } else {
             Err("the daemon under test exited".into())
@@ -3096,7 +3107,7 @@ fn judge_session_held(i: usize, samples: &[Sample], from: Instant, to: Instant) 
 
 fn alive(guard: &Guard, pid: u32) -> Res<()> {
     guard.check()?;
-    if Path::new(&format!("/proc/{pid}")).exists() {
+    if process_exists(pid) {
         Ok(())
     } else {
         Err("the daemon under test exited".into())
@@ -4729,9 +4740,28 @@ mod tests {
 
     // ── Daemon ownership ────────────────────────────────────────────────────
 
-    fn running(pid: u32) -> bool {
-        // A reaped process has no /proc entry; an unreaped zombie still does.
-        Path::new(&format!("/proc/{pid}")).exists()
+    /// What makes `!process_exists` proof that a process was reaped, not only
+    /// that it stopped.
+    #[test]
+    fn a_process_exists_until_it_is_reaped() {
+        let mut child = std::process::Command::new("true")
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn true");
+        // End of file: the child has closed its output, which it does only by
+        // exiting. It has not been waited for.
+        let mut out = child.stdout.take().expect("piped");
+        std::io::Read::read_to_end(&mut out, &mut Vec::new()).expect("read to the end");
+        assert!(process_exists(child.id()), "exited, not reaped");
+        child.wait().expect("reap");
+        assert!(!process_exists(child.id()), "reaped");
+    }
+
+    /// `kill` refuses to signal another user's process: it exists all the same.
+    /// (Run as root, it is allowed.)
+    #[test]
+    fn another_users_process_exists() {
+        assert!(process_exists(1));
     }
 
     /// Spawns a stand-in daemon into `slot`, then fails, as a setup step
@@ -4751,12 +4781,9 @@ mod tests {
         let mut slot = None;
         let err = spawn_then_fail(&mut slot).expect_err("injected");
         let pid = slot.as_ref().map(|c| c.0.id()).expect("owned");
-        assert!(running(pid), "{err}");
+        assert!(process_exists(pid), "{err}");
         drop(slot);
-        assert!(
-            !running(pid),
-            "pid {pid} still has a /proc entry after drop"
-        );
+        assert!(!process_exists(pid), "pid {pid} was not reaped by drop");
     }
 
     // ── Observation latency in coverage ─────────────────────────────────────

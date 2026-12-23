@@ -379,7 +379,10 @@ pub struct OriginateRouteParams {
     /// Prefix in CIDR notation, IPv4 or IPv6, e.g. `"192.0.2.0/24"` or
     /// `"2001:db8::/32"`.
     pub prefix: String,
-    /// Forwarding next-hop, an address of the prefix's family. For an IPv6
+    /// The next hop to advertise, an address of the prefix's family. The daemon
+    /// does not install an originated route in its kernel, of either family, and
+    /// while it is selected removes the kernel route it had added for a learned
+    /// route to the same prefix. For an IPv6
     /// prefix, `""` or `"::"` means the daemon itself: peers are sent its
     /// `local_ipv6`, and none is sent the route while that is unset.
     ///

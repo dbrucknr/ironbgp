@@ -141,7 +141,7 @@ remote_as = 65001
 | `fib_table` | `u32` | `254` | Linux routing table BGP routes are installed into. See [Kernel routing tables](#kernel-routing-tables) |
 | `next_hop_table` | `u32` | `254` or `0`, as `fib_table` | Routing table `NEXT_HOP` is resolved against. **Required** when `fib_table` is neither `254` nor `0` |
 | `fib_metric` | `u32` | `20` | Metric of installed BGP routes |
-| `fib_install` | `bool` | `true` | Whether routes are installed into the kernel (Linux). `false` needs no journal, and cannot be combined with `fib_required = true` |
+| `fib_install` | `bool` | `true` | Whether learned routes are installed into the kernel (Linux). Originated routes never are, in either family. `false` needs no journal, and cannot be combined with `fib_required = true` |
 | `fib_journal` | path | `<config file>.fib-journal` | Record of the kernel routes this daemon added. Must be writable and used by one daemon only. See [Routes the daemon did not add](#routes-the-daemon-did-not-add) |
 | `restarting` | `bool` | `false` | Forces the RFC 4724 Restart State (R) bit on the first OPEN to each peer on every start, a first start included (which §4.2 forbids). Normally left off: the daemon sets R after any restart from its restart marker, and clears it on a first start (#531). For a host whose state cannot survive a restart. It does not affect the Forwarding State bit. Ignored when `graceful_restart_time = 0` |
 | `restart_marker` | path | none; **required when `graceful_restart_time > 0`** | Says that an instance of this speaker has run before, for the R bit. Created (and flushed, with its directory) by the first start before any session, never removed. Must be on persistent storage the daemon's user can write, not `/run`. A configuration with `graceful_restart_time > 0` and no `restart_marker` is refused; `ironbgpd check` warns if its directory is missing or not writable. If it cannot be read, created or flushed, R is clear as a fallback, startup warns, and `/readyz` reports `restart_detection_unavailable`. See [Graceful Restart](#graceful-restart-rfc-4724) |
@@ -293,8 +293,16 @@ counted in `ironbgpd_bgp_fib_routes_uninstalled`.
 
 A route whose `NEXT_HOP` is one of this host's addresses is never installed (RFC 4271
 §5.1.3). Received, it is not selected either. Originated here, it is selected and
-advertised as before, and counts as uninstalled. Addresses added and removed while the
+advertised as before. Addresses added and removed while the
 daemon runs are followed.
+
+A route originated here is never installed, in either family (ADR-109). While one is
+selected, the kernel route the daemon added for a learned route to the same prefix is
+removed, logged and counted in
+`ironbgpd_bgp_fib_displacement_removals_requested_total`. Another source's route is not
+touched. A host that forwards must therefore have a route of its own for what it
+originates: otherwise a less specific route applies, and a default route toward the router
+the prefix is advertised to makes packets loop.
 
 #### Upgrading a configuration with its own `fib_table`
 
@@ -703,8 +711,9 @@ on another host needs `metrics_address` set (see [Where `/metrics` listens](#whe
 | `ironbgpd_bgp_originated_routes` | Gauge | `afi` | Routes this daemon self-originates (bypasses import policy; `afi=ipv4` or `afi=ipv6`) |
 | `ironbgpd_originated_route_limit` | Gauge | `afi` | `max_originated_routes_v4`/`_v6`. No series for a family without a limit |
 | `ironbgpd_originated_routes_refused_total` | Counter | `afi` | New routes not originated because their call would have passed the family's limit (ADR-093). The call is refused whole; its routes of a family that had room are not counted. A call sent again and refused again counts again |
-| `ironbgpd_bgp_fib_routes_installed` | Gauge | `afi` | Routes currently installed in the kernel FIB, per successful install/withdraw outcome |
-| `ironbgpd_bgp_fib_routes_uninstalled` | Gauge | `afi` | Selected unicast routes the kernel does not hold: `NEXT_HOP` did not resolve, or is this host (normal for a route originated with our own address), or the install was refused. They are still advertised ([#317](https://github.com/dbrucknr/ironbgp/issues/317), open); each is logged and retried when the resolving table changes |
+| `ironbgpd_bgp_fib_routes_installed` | Gauge | `afi` | Routes the daemon holds in the kernel, null routes included: what its writer installed and has not removed. One that could not be deleted counts until it is |
+| `ironbgpd_bgp_fib_routes_uninstalled` | Gauge | `afi` | Selected unicast routes the kernel does not hold: `NEXT_HOP` did not resolve, or is this host, or the install was refused. Originated routes are not counted: they are never installed. They are still advertised ([#317](https://github.com/dbrucknr/ironbgp/issues/317), open); each is logged and retried when the resolving table changes |
+| `ironbgpd_bgp_fib_displacement_removals_requested_total` | Counter | `afi` | Learned routes the daemon asked the kernel to remove because an originated route, which is not installed, was selected over them (ADR-109). The request, not its outcome: a removal the kernel refuses is in `ironbgpd_bgp_fib_write_failures_total`. Not counted: a learned route its peer withdrew, or whose next hop stopped resolving |
 | `ironbgpd_bgp_fib_journal_failing` | Gauge | | 1 while no kernel route is changed because the change cannot be recorded |
 | `ironbgpd_bgp_fib_routes_blocked` | Gauge | `afi` | Of the uninstalled, routes another source's route stands in the way of. Retried until it has gone |
 | `ironbgpd_bgp_fib_write_failures_total` | Counter | `afi`, `op` | Kernel FIB write failures, by operation (`install`, `blackhole`, `withdraw`, `withdraw_blackhole`) |
@@ -722,7 +731,7 @@ on another host needs `metrics_address` set (see [Where `/metrics` listens](#whe
 | `ironbgpd_rpki_answer_records_limit` | Gauge | — | `[daemon.rpki] max_answer_records`: past it an answer is refused |
 | `ironbgpd_log_lines_dropped_total` | Counter | `reason` | Log lines that never reached standard output: `queue_full` (it was not read, or too slowly) or `write_failed` (closed pipe, full disk). The log says so too once it can be written. See [Logging](../../docs/src/deploy/logging.md#when-the-log-is-not-read) |
 | `ironbgpd_log_queue_bytes` | Gauge | — | Log lines waiting to be written, at most 4 MiB waiting and as much being written. Near 0 unless standard output is not being read |
-| `ironbgpd_sidecar_write_failures_total` | Counter | — | `AddPeer` / `RemovePeer` changes that are in effect but could not be saved, so a restart undoes them. See [PERSISTENCE.md](PERSISTENCE.md) |
+| `ironbgpd_sidecar_write_failures_total` | Counter | — | `RemovePeer` changes, and `AddPeer` for an address the config file names, that are in effect but could not be saved. Any other `AddPeer` fails instead. See [PERSISTENCE.md](PERSISTENCE.md) |
 | `ironbgpd_health_ready` | Gauge | — | `1` while `/readyz` would answer 200 |
 | `ironbgpd_health_degraded` | Gauge | `reason` | `1` while that optional impairment holds |
 | `ironbgpd_health_unmet_requirement` | Gauge | `reason` | `1` while that requirement is unmet, so the daemon is not ready |
@@ -1248,8 +1257,15 @@ requests are worked on at once is limited too
 ([Limits on connections and requests](#limits-on-connections-and-requests)). An RPC
 that changes state answers in a few bytes whatever the size of the request
 (`OriginateRoute` lists one next hop per peer), so an accepted request is
-always answered within a client's default 4 MiB limit (ADR-061). Listings can
-be larger: use a page size.
+always answered within a client's default 4 MiB limit (ADR-061).
+
+**Listings.** `ListRoutes` and `ListOriginatedRoutes` list IPv4 prefixes, then
+IPv6, each in address order. Set `page_size` and follow `next_page_token` until
+it is empty: a page also ends before its routes pass 3 MiB encoded, so it can
+hold fewer than asked for, and a larger route comes alone (one originated close
+to the request limit lists as slightly more than 4 MiB). Without `page_size` the
+whole table comes in one response, or the call fails with
+`FAILED_PRECONDITION` if that is over 4 MiB. A table is never cut short without a sign.
 
 Address bits beyond the prefix length are ignored in every request (RFC 4271
 §4.3): originating `10.1.2.3/8` originates `10.0.0.0/8`, any spelling withdraws
@@ -1481,14 +1497,26 @@ daemon. Other sessions are never interrupted.
 It takes nothing from the config file: a peer the file names, removed and added again,
 has only the settings the request gives (its prefix limits included) until the next restart.
 `RemovePeer` returns `NOT_FOUND` if the address is not a configured peer.
-`AddPeer` returns `FAILED_PRECONDITION` if a `RemovePeer` for the same address is still
-in progress; poll `ListPeers` until the peer disappears before retrying.
+
+`AddPeer` answers once the peer is saved and in the routing state (`FEATURE_PEER_ADD_CONFIRMED`
+in `GetFeatures`; an older daemon answers first and only logs a failure). Otherwise it added
+nothing, and the status says why:
+
+| Status | Cause | What to do |
+|---|---|---|
+| `INVALID_ARGUMENT` | a bad address, AS or setting | correct the request |
+| `FAILED_PRECONDITION` | a `RemovePeer` for the address is still in progress | poll `ListPeers` until the peer disappears, then retry |
+| `INTERNAL` | the peer cannot be saved, or its TCP MD5 key cannot be put on the BGP listener (the message says which) | mend the host, then retry |
+| `UNAVAILABLE` | the daemon is shutting down | if it stopped with the call waiting, the peer may have been added: call again once it is back |
+
+A call that is given up on (a deadline, a lost connection) is still carried out whole; calling
+again tells whether it succeeded.
 
 **Persistence:** peers added via `AddPeer` are saved to `dynamic_peers.toml`, next to the
 config file, and loaded again at startup; `RemovePeer` takes them out of it. A peer that is
 also in the config file uses the config file's entry, so removing such a peer lasts only until
-the next restart. The response is sent before the file is written
-([#182](https://github.com/dbrucknr/ironbgp/issues/182)). See
+the next restart. `AddPeer` fails if the peer cannot be saved; `RemovePeer` answers before the
+file is written. See
 [PERSISTENCE.md](PERSISTENCE.md#the-sidecar) for the format and when startup
 refuses the file. The file holds any `md5_password` in clear text; see the sidecar notes under
 [TCP MD5 authentication](#tcp-md5-authentication-rfc-2385).
@@ -1961,7 +1989,8 @@ separately.
   before it listens. During that (well under a millisecond) new handshakes get no answer
   and are retried; connections from other peers already queued are kept. A connection
   accepted from the peer just before `AddPeer` is closed instead of being routed to the
-  new session.
+  new session. If the key cannot be installed, `AddPeer` fails with `INTERNAL` and adds
+  nothing (a static peer is kept, with its inbound connections refused).
 - **`RemovePeer`:** the peer stops being routed, then its key is removed from the
   listener.
 - **Rotation:** `RemovePeer`, wait for the removal to finish, then `AddPeer` with the new
@@ -2072,7 +2101,8 @@ recommends:
   connections; it counts once however many of them the peer refuses, and not at all if the
   session establishes over the other;
 - a peer that exceeds `max_prefixes_v4` or `max_prefixes_v6` after that many
-  `max_prefixes_restart` restarts in a row (a session ending for another reason starts the count
+  `max_prefixes_restart` restarts in a row (a session that stays up for an hour, or ends for another
+  reason, starts the count
   again).
 
 Past the bound the session stays down, neither dialling nor accepting, and an error is logged

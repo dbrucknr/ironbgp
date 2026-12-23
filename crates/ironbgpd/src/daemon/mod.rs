@@ -60,7 +60,7 @@ use tokio::sync::{RwLock, mpsc};
 use crate::outbound::{
     PrefixDecision, PrefixDecisionV6, propagate_prefix_replacing, propagate_prefix_v6_replacing,
 };
-use crate::persistence::{DynamicPeerStore, report_unsaved_change};
+use crate::persistence::{DynamicPeerStore, Persistence, report_unsaved_change};
 use crate::{config, proto};
 
 // Production modules. The layer each belongs to is in the table above.
@@ -72,6 +72,7 @@ mod closing;
 mod command;
 mod connection_routes;
 mod deferral;
+mod displaced;
 pub(in crate::daemon) mod event_loop;
 pub(crate) mod export_status;
 mod family_gate;
@@ -161,6 +162,10 @@ mod mrai_gate_cost_tests;
 mod mrai_timing_tests;
 #[cfg(test)]
 mod originate_next_hop_v6_tests;
+// Issue #323: an originated route is not installed, and what it displaces is
+// removed.
+#[cfg(test)]
+pub(crate) mod originated_fib_tests;
 // Issue #530: the MED of an originated route is sent to external peers.
 #[cfg(test)]
 mod originated_med_tests;
@@ -261,6 +266,10 @@ mod max_prefix_hard_reset_tests;
 // Issue #170: a peer added through AddPeer is held to the limits it gives.
 #[cfg(test)]
 mod addpeer_max_prefix_tests;
+// Issue #182: AddPeer answers once the peer is saved and added, or says why
+// not.
+#[cfg(test)]
+mod addpeer_reply_tests;
 // Issue #216: the RFC 8538 stale timer.
 #[cfg(test)]
 mod gr_stale_timer_tests;
@@ -323,7 +332,9 @@ mod outbound_packing_tests;
 
 pub(crate) use advertised_next_hop::{Unmet, UnmetNextHop};
 pub(crate) use bootstrap::{Exit, run};
-pub(crate) use command::DaemonCommand;
+#[cfg(test)]
+pub(crate) use command::accepting_processor;
+pub(crate) use command::{AddPeerError, DaemonCommand};
 pub(crate) use peering::policy_defaults;
 pub(crate) use policy_store::{
     PolicyChange, PolicyChangeError, change_policy, list_stored_policies,

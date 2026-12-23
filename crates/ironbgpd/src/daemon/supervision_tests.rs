@@ -1257,9 +1257,12 @@ async fn a_command_processor_panic_is_fatal_and_named() {
         max_prefixes_restart: None,
     };
     // Retried while the server is still starting to accept.
-    while client.add_peer(doomed.clone()).await.is_err() {
+    while client.list_peers().await.is_err() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    // The caller is not told that the peer was added, nor left waiting. The
+    // daemon may be gone before the answer is sent.
+    client.add_peer(doomed).await.expect_err("the add panicked");
     let (failure, _) = daemon.fatal().await;
     assert_eq!(failure.cause, Cause::TaskLost(Task::CommandProcessor));
     assert!(failure.detail.contains("injected"), "{}", failure.detail);

@@ -36,6 +36,7 @@ test = true
 [dependencies]
 ironbgp-client = { workspace = true }
 clap         = { workspace = true }
+nix          = { version = "0.31", default-features = false, features = ["signal"] }
 socket2      = { workspace = true }
 tokio        = { workspace = true, features = ["process"] }
 tokio-stream = "0.1"

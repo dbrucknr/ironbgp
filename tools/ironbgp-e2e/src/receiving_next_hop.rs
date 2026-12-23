@@ -46,8 +46,9 @@ use tempfile::NamedTempFile;
 
 use crate::{
     BIRD_IMAGE, ContainerGuard, DockerNetwork, FRR_IMAGE, HARNESS_DAEMON_USER, IRONBGPD_GRPC_PORT,
-    IRONBGPD_IMAGE, MANAGEMENT_OVER_MAPPED_PORT, Subnet, SubnetPool, alloc_grpc_port,
-    alloc_test_id, image_reference, wait_container_healthy, wait_for_established,
+    IRONBGPD_IMAGE, MANAGEMENT_OVER_MAPPED_PORT, Subnet, SubnetPool, alloc_test_id, docker_run,
+    image_reference, management_url, publish_argument, wait_container_healthy,
+    wait_for_established,
 };
 
 /// Names the ironbgpd image (`name` or `name:tag`) to run instead of
@@ -400,7 +401,6 @@ impl NextHopHarness {
         let late = with_late_router.then(|| receiver("late", LATE_HOST, 64603));
 
         let config = daemon_config(family, daemon, &preserving, &rewriting_router, rewriting);
-        let grpc_port = alloc_grpc_port();
         let daemon_image = image_reference(IRONBGPD_IMAGE);
         let container = run(&RunSpec {
             name: &format!("ironbgpd-next-hop-{test_id}"),
@@ -411,12 +411,12 @@ impl NextHopHarness {
             user: Some(HARNESS_DAEMON_USER),
             config: &config,
             mount_at: "/etc/ironbgpd.toml",
-            publish: Some(grpc_port),
+            publish: Some(IRONBGPD_GRPC_PORT),
             argument: Some("/etc/ironbgpd.toml"),
             log: true,
         });
-        let mut client = IronbgpClient::connect(format!("http://127.0.0.1:{grpc_port}"))
-            .expect("IronbgpClient::connect");
+        let mut client =
+            IronbgpClient::connect(management_url(&container.0)).expect("IronbgpClient::connect");
         for router in [&preserving, &rewriting_router] {
             if let Err(e) =
                 wait_for_established(&mut client, router.address, Duration::from_secs(30)).await
@@ -681,6 +681,7 @@ struct RunSpec<'a> {
     user: Option<&'a str>,
     config: &'a NamedTempFile,
     mount_at: &'a str,
+    /// A port of the container to publish ([`publish_argument`]).
     publish: Option<u16>,
     argument: Option<&'a str>,
     log: bool,
@@ -690,8 +691,6 @@ struct RunSpec<'a> {
 fn run(spec: &RunSpec<'_>) -> ContainerGuard {
     let config = spec.config.path().to_str().expect("UTF-8 config path");
     let mut args = vec![
-        "run".to_owned(),
-        "--detach".to_owned(),
         format!("--name={}", spec.name),
         format!("--network={}", spec.network.name()),
         match spec.address {
@@ -709,22 +708,10 @@ fn run(spec: &RunSpec<'_>) -> ContainerGuard {
     if spec.log {
         args.push("--env=RUST_LOG=info".to_owned());
     }
-    if let Some(port) = spec.publish {
-        args.push(format!("--publish={port}:{IRONBGPD_GRPC_PORT}"));
-    }
+    args.extend(spec.publish.map(publish_argument));
     args.push(spec.image.to_owned());
     args.extend(spec.argument.map(str::to_owned));
-    let output = Command::new("docker")
-        .args(&args)
-        .output()
-        .expect("docker run");
-    assert!(
-        output.status.success(),
-        "docker run {} failed: {}",
-        spec.image,
-        String::from_utf8_lossy(&output.stderr)
-    );
-    ContainerGuard(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    docker_run(&args)
 }
 
 /// Waits until `container`'s `eth0` has an IPv6 link-local address and no

@@ -505,7 +505,6 @@ mod tests {
             "op",
             "reason",
             "state",
-            "stream",
             "task",
             "type_code",
         ];

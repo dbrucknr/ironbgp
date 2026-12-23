@@ -172,6 +172,9 @@ pub(crate) enum Mutant {
     /// A withdrawal of IPv4 originated routes, single or batch, does nothing:
     /// the routes stay originated, selected and advertised.
     Ipv4OriginatedWithdrawalIgnored,
+    /// The best-path change an IPv4 origination makes does not reach the FIB,
+    /// as before #323: the learned route it displaced stays installed.
+    Ipv4OriginationSkipsFib,
     /// Originated routes are not interned (ADR-025): each keeps its own
     /// attribute set (counted-cost).
     OriginationNotInterned,

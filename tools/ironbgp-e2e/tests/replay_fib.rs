@@ -37,7 +37,7 @@ use ironbgp_client::{
 };
 use ironbgp_e2e::{
     ContainerGuard, DockerNetwork, GOBGPD_IMAGE, IRONBGPD_GRPC_PORT, IRONBGPD_IMAGE, SubnetPool,
-    alloc_grpc_port, alloc_test_id, docker_output, docker_start, wait_container_healthy,
+    alloc_test_id, docker_output, docker_start, management_url, wait_container_healthy,
 };
 use serde_json::Value;
 use tempfile::NamedTempFile;
@@ -181,7 +181,6 @@ impl Site {
         let dialled = gobgp("gobgpd-dialled", &dialled_ip, &path(0));
         let dialling = gobgp("gobgpd-dialling", &dialling_ip, &path(1));
 
-        let grpc_port = alloc_grpc_port();
         // CAP_NET_ADMIN: the daemon installs routes, and the test changes
         // them.
         let daemon = docker_start(
@@ -192,11 +191,10 @@ impl Site {
             true,
             &path(2),
             "/etc/ironbgpd.toml",
-            Some(grpc_port),
+            Some(IRONBGPD_GRPC_PORT),
             Some("/etc/ironbgpd.toml"),
         );
-        let client = IronbgpClient::connect(format!("http://127.0.0.1:{grpc_port}"))
-            .expect("connect the client");
+        let client = IronbgpClient::connect(management_url(&daemon.0)).expect("connect the client");
 
         Self {
             daemon,

@@ -1415,7 +1415,8 @@ where
         // The listener key is configured before the peer can appear in
         // incoming_senders.
         if let Some(auth) = session_tcp_md5(peer, md5_enforcement) {
-            set_listener_key(&md5_passwords, peer.address, auth);
+            // Logged; the peer stays, with its inbound connections refused.
+            let _ = set_listener_key(&md5_passwords, peer.address, auth);
         }
 
         // Not started here: nothing dials out until everything the daemon
