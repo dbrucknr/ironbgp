@@ -463,6 +463,40 @@ originated routes until the controller replays them.
 
 ### Check it
 
+`ironbgpd --help` lists what the program can be asked to do, and
+`ironbgpd --version` says which version it is:
+
+```text
+ironbgpd: BGP daemon
+
+usage: ironbgpd <config.toml>
+       ironbgpd check <config.toml>
+       ironbgpd sidecar check   <config.toml>
+       ironbgpd sidecar export  <config.toml> <backup-file>
+       ironbgpd sidecar restore <config.toml> <backup-file>
+
+commands:
+  <config.toml>    run the daemon in the foreground with this configuration
+  check            say whether the daemon would start with it; change nothing
+  sidecar check    check the saved peers and policy kept beside it
+  sidecar export   back them up to a file
+  sidecar restore  restore them from such a backup
+
+options:
+  -h, --help       print this help
+  -V, --version    print the version
+
+environment:
+  RUST_LOG         what to log: error, warn, info, debug, trace, or a filter
+                   such as info,ironbgpd=debug (default: warnings, errors,
+                   sessions, and a summary of originated routes)
+  NO_COLOR         set to anything but the empty string: no colour in the log
+
+A file whose name starts with '-' is given as ./-name.
+```
+
+Check the configuration before a start:
+
 ```sh
 ironbgpd check /etc/ironbgpd/ironbgpd.toml
 ```
