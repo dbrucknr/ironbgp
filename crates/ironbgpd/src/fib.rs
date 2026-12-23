@@ -4140,8 +4140,18 @@ mod tests {
         let own = Ipv4Addr::LOCALHOST;
         assert!(resolver.is_this_host(own.into()));
         assert_eq!(resolver.resolve_v4(own), None);
-        // TEST-NET-1 (RFC 5737) is no one's address.
-        assert!(!resolver.is_this_host("192.0.2.1".parse().unwrap()));
+        // An address this host does not have. A documentation address may be
+        // assigned to it (TESTING.md, lesson 24), so ask the kernel: it binds
+        // whatever its `local` table covers.
+        let foreign = ["192.0.2.1", "198.51.100.1", "203.0.113.1"]
+            .into_iter()
+            .map(|a| a.parse::<Ipv4Addr>().unwrap())
+            .find(|a| {
+                std::net::UdpSocket::bind((*a, 0))
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::AddrNotAvailable)
+            })
+            .expect("every candidate address can be bound on this host: add another");
+        assert!(!resolver.is_this_host(foreign.into()));
     }
 
     #[test]

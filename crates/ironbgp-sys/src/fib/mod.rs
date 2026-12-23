@@ -813,7 +813,7 @@ impl KernelOracle {
 pub const RT_TABLE_MAIN: u32 = 254;
 
 /// The kernel's own table of the host's addresses.
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[cfg(target_os = "linux")]
 pub(crate) const RT_TABLE_LOCAL: u32 = 255;
 
 /// Background subscriber that keeps a [`FibSnapshot`] current via netlink.
