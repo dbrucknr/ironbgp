@@ -357,6 +357,7 @@ impl DaemonState {
         }
         if !changed_nlris_v6.is_empty() {
             self.propagate_to_all_peers_v6(&changed_nlris_v6);
+            self.emit_route_events_v6(&changed_nlris_v6);
         }
     }
 }

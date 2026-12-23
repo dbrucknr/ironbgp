@@ -489,6 +489,7 @@ impl DaemonState {
         // RCV/ADV counters.  `propagate_to_all_peers` already called
         // `sync_advertised`; the PeerEvent flushes that to the dashboard.
         self.emit_route_events(&affected);
+        self.emit_route_events_v6(&affected_v6);
         let _ = self.peer_tx.send(proto::PeerEvent {
             r#type: proto::PeerEventType::Changed as i32,
             peer: None,
