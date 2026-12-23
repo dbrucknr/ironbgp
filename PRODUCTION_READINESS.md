@@ -155,8 +155,9 @@ withdrawn from a peer. With `fib_install = false` this gate does not apply.
 
 It covers a route writer that cannot be opened: with `fib_required = false` the
 daemon runs on, installs nothing and advertises what it learns, reporting
-`kernel_fib_unavailable`. A host that forwards must set `fib_required = true`,
-which stops the start instead.
+`kernel_fib_unavailable`. `fib_required = true` stops the start instead. That
+covers only this failure: a write that fails later still leaves the route
+advertised, so it does not close this gate for a host that forwards.
 
 One such case is deliberate: an originated route whose next hop is one of the
 host's own addresses is advertised and not installed (RFC 4271 §5.1.3). A received

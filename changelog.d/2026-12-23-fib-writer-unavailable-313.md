@@ -12,8 +12,9 @@ taken for reachable instead: §9.1.2 excludes routes whose next hop is not
 resolvable.
 
 **Behaviour change:** such a daemon now advertises learned routes it does not
-install, as it already did for a write the kernel refused (#317). Set
-`fib_required = true` on a host that forwards on them.
+install, as it already did for a write the kernel refused (#317). On a host that
+forwards on them, `fib_required = true` stops the start instead; it does not stop
+routes being advertised after a later write fails.
 
 - `kernel_fib_unavailable` and the startup warning say that learned routes are
   advertised but not installed.

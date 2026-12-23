@@ -1541,7 +1541,13 @@ where
     let (daemon, ports) = start_free_by(
         Vec::new(),
         |_| String::new(),
-        |cfg| start_on(cfg, parts_without_writer(track), Kernel::without_writer()),
+        |mut cfg| {
+            // RFC 8212 §3: an eBGP peer is sent nothing without a policy.
+            cfg.peers[0].export_default = Some(config::ExportDefault::Accept);
+            // Our next hop for IPv6 routes, which the IPv4 session has none of.
+            cfg.daemon.local_ipv6 = Some("2001:db8::1".parse().unwrap());
+            start_on(cfg, parts_without_writer(track), Kernel::without_writer())
+        },
     )
     .await;
     (daemon, client(&ports))
@@ -1554,9 +1560,9 @@ fn detail<'a>(report: &'a Report, reason: &str) -> &'a str {
 }
 
 /// The peer comes up with both families and announces each prefix with the
-/// next hop beside it.
+/// next hop beside it. Returns every UPDATE the peer is sent.
 #[cfg(target_os = "linux")]
-async fn learn(daemon: &Daemon, routes: &[(&str, &str)]) {
+async fn learn(daemon: &Daemon, routes: &[(&str, &str)]) -> Arc<Mutex<Vec<UpdateMessage>>> {
     use ironbgp_session::message::{MpReachNlri, Prefix};
     use ironbgp_types::{AfiSafi, NextHop};
 
@@ -1567,6 +1573,15 @@ async fn learn(daemon: &Daemon, routes: &[(&str, &str)]) {
         Capability::MultiProtocol(AfiSafi::IPV4_UNICAST),
         Capability::MultiProtocol(AfiSafi::IPV6_UNICAST),
     ]);
+    let (updates, mut queued) = mpsc::channel(8);
+    info.updates = Some(UpdateSender(updates));
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&sent);
+    tokio::spawn(async move {
+        while let Some(update) = queued.recv().await {
+            log.lock().unwrap().push(update);
+        }
+    });
     daemon.emit(SessionEvent::Established(info)).await;
     for (prefix, next_hop) in routes {
         let mut attributes = vec![
@@ -1593,6 +1608,7 @@ async fn learn(daemon: &Daemon, routes: &[(&str, &str)]) {
             }))
             .await;
     }
+    sent
 }
 
 /// Originates `prefix` with `next_hop` through the management API.
@@ -1612,8 +1628,28 @@ async fn originate(client: &mut IronbgpClient, prefix: &str, next_hop: &str) {
     client.originate_route(params).await.unwrap();
 }
 
+/// Every prefix announced in `sent`, in either family, sorted.
+#[cfg(target_os = "linux")]
+fn announced(sent: &Mutex<Vec<UpdateMessage>>) -> Vec<String> {
+    let mut prefixes = Vec::new();
+    for update in sent.lock().unwrap().iter() {
+        prefixes.extend(update.announced.iter().map(ToString::to_string));
+        for attribute in &update.attributes {
+            if let PathAttribute::MpReachNlri(reach) = attribute {
+                prefixes.extend(reach.prefixes.iter().map(|p| match p {
+                    ironbgp_session::message::Prefix::V4(p) => p.to_string(),
+                    ironbgp_session::message::Prefix::V6(p) => p.to_string(),
+                }));
+            }
+        }
+    }
+    prefixes.sort();
+    prefixes
+}
+
 /// Waits until the daemon has a route for each of `prefixes` and has selected
-/// those for `selected` and no others.
+/// those for `selected` and no others. A lookup that fails says nothing about
+/// selection, so it never counts as a route not selected.
 #[cfg(target_os = "linux")]
 async fn wait_for_selection(client: &mut IronbgpClient, prefixes: &[&str], selected: &[&str]) {
     let mut seen = None;
@@ -1627,27 +1663,32 @@ async fn wait_for_selection(client: &mut IronbgpClient, prefixes: &[&str], selec
                 received += usize::from(candidates.is_ok_and(|c| c.len() == 1));
             }
             let mut best = Vec::new();
+            let mut failed = Vec::new();
             for prefix in prefixes {
-                if let Ok(Some(_)) = client.get_best_route(prefix).await {
-                    best.push(*prefix);
+                match client.get_best_route(prefix).await {
+                    Ok(Some(_)) => best.push(*prefix),
+                    Ok(None) => {}
+                    Err(e) => failed.push(format!("{prefix}: {e}")),
                 }
             }
-            if received == prefixes.len() && best == selected {
+            if received == prefixes.len() && failed.is_empty() && best == selected {
                 return;
             }
-            seen = Some((received, best));
+            seen = Some((received, best, failed));
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     };
     let settled = tokio::time::timeout(HANG_GUARD, wait).await.is_ok();
     assert!(
         settled,
-        "wanted {selected:?} of {prefixes:?}; last received and selected: {seen:?}"
+        "wanted {selected:?} of {prefixes:?}; last received, selected and failed: {seen:?}"
     );
 }
 
 /// A next hop on an attached subnet resolves and one no route covers does not,
-/// in both families, whether or not routes can be written.
+/// in both families, whether or not routes can be written. The peer is sent the
+/// originated routes whose next hop resolves, and only those: a route is not
+/// sent back to the peer it came from.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn next_hops_resolve_in_the_kernel_table_without_a_route_writer() {
@@ -1661,7 +1702,7 @@ async fn next_hops_resolve_in_the_kernel_table_without_a_route_writer() {
         Ok(())
     })
     .await;
-    learn(
+    let sent = learn(
         &daemon,
         &[
             ("203.0.113.0/24", "192.0.2.2"),
@@ -1673,6 +1714,7 @@ async fn next_hops_resolve_in_the_kernel_table_without_a_route_writer() {
     .await;
     originate(&mut client, "203.0.112.0/24", "192.0.2.3").await;
     originate(&mut client, "2001:db8:3::/48", "2001:db8::3").await;
+    originate(&mut client, "198.51.101.0/24", "10.31.4.3").await;
     wait_for_selection(
         &mut client,
         &[
@@ -1682,6 +1724,7 @@ async fn next_hops_resolve_in_the_kernel_table_without_a_route_writer() {
             "2001:db8:2::/48",
             "203.0.112.0/24",
             "2001:db8:3::/48",
+            "198.51.101.0/24",
         ],
         &[
             "203.0.113.0/24",
@@ -1691,6 +1734,13 @@ async fn next_hops_resolve_in_the_kernel_table_without_a_route_writer() {
         ],
     )
     .await;
+    let both = async {
+        while announced(&sent).len() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let _ = tokio::time::timeout(HANG_GUARD, both).await;
+    assert_eq!(announced(&sent), ["2001:db8:3::/48", "203.0.112.0/24"]);
 }
 
 /// The host's own table is read, over a real netlink socket: the daemon's
