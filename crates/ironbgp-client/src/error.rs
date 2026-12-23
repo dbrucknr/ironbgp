@@ -117,6 +117,9 @@ pub enum ConvertError {
         /// The wire `peer_type`.
         peer_type: i32,
     },
+    /// A listing named the same next page twice, so following it would never
+    /// end.
+    RepeatedPageToken(String),
 }
 
 impl std::fmt::Display for ConvertError {
@@ -137,6 +140,9 @@ impl std::fmt::Display for ConvertError {
                 f,
                 "route peer {peer_address:?} does not match peer type {peer_type}"
             ),
+            Self::RepeatedPageToken(token) => {
+                write!(f, "the listing goes round: page token {token:?} came twice")
+            }
         }
     }
 }

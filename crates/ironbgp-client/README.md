@@ -600,7 +600,7 @@ connection failure (the gRPC channel is lazy).
   if that is not answered for 20 s the call fails.
 - **Message size.** The daemon takes requests up to 4 MiB encoded; a larger one fails
   with `OUT_OF_RANGE` before the method runs, so nothing is applied. The client accepts
-  responses up to gRPC's default 4 MiB, and 8 MiB from the Origination service (one
+  responses up to gRPC's default 4 MiB, and 8 MiB from the services that list routes (one
   originated route can list as slightly more than the 4 MiB request that made it). A
   response over the client's limit also fails with `OUT_OF_RANGE`, not
   `RESOURCE_EXHAUSTED`: only read-only listings can be that large, so it changes
@@ -608,12 +608,17 @@ connection failure (the gRPC channel is lazy).
   `max_originated_routes_v4`/`_v6`, and none of it was applied, if
   `ClientError::origination_limit_exceeded()` says so. A call that fails with
   `ABORTED` was refused because too many of its kind were in progress, or because its
-  message stopped arriving: nothing was applied, so send it again after a pause. `list_routes(peer)` asks for the whole table in one response, which fails
-  that way for a large table ([#115](https://github.com/dbrucknr/ironbgp/issues/115));
-  `list_all_routes` asks for 5000 routes at a time. Each stream event is a separate
-  message.
+  message stopped arriving: nothing was applied, so send it again after a pause. Each
+  stream event is a separate message.
+- **Listings are whole or fail.** `list_routes` and `list_all_routes` are the same call: they
+  read the table in pages of at most 5000 routes, which the daemon ends before 3 MiB, and
+  return it only if every page arrived. A daemon from before #115 counts routes only; a page
+  over the client's limit is then asked for again in smaller ones, and fails with
+  `OUT_OF_RANGE` only if one route alone is over it. A daemon that names the same next page
+  twice fails the listing with `ConvertError::RepeatedPageToken`. For originated routes,
+  `OriginatedPages` gives a page at a time, so the table need not fit in memory.
 - **Pages are not a snapshot.** `list_all_routes` reads each page from the table as it is
-  then, ordered by prefix: a route that changes during the listing may be missed or
+  then, ordered by address, IPv4 first: a route that changes during the listing may be missed or
   shown in its later state, and a daemon restart between pages is not detected.
   `originated_routes` does detect a restart (it compares `daemon_instance_id` across
   pages and starts again), but changes made while it reads may or may not be included.

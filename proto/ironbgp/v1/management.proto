@@ -564,7 +564,9 @@ service RibService {
   /// peer are returned.
   ///
   /// Status codes:
-  ///   INVALID_ARGUMENT — peer_address is non-empty and not a valid IP address
+  ///   INVALID_ARGUMENT — peer_address is non-empty and not a valid IP address,
+  ///                      or page_token is not one this RPC returned
+  ///   FAILED_PRECONDITION — page_size is 0 and the routes do not fit in 4 MiB
   rpc ListRoutes(ListRoutesRequest) returns (ListRoutesResponse);
 
   /// Returns all candidate routes (from all peers) for a single prefix.
@@ -605,10 +607,14 @@ message ListRoutesRequest {
   string peer_address = 1;
 
   /// Maximum number of routes to return in this response.
-  /// 0 (default) means no limit — the server returns all matching routes in
-  /// one response, which fails with OUT_OF_RANGE at the client once it is
-  /// larger than the client's receive limit (4 MiB by default).
-  /// Use a non-zero value (e.g. 5000) to enable pagination.
+  /// 0 (default) returns all matching routes in one response, or fails with
+  /// FAILED_PRECONDITION if that is over 4 MiB, what a gRPC client accepts by
+  /// default. An older daemon sends it whatever its size.
+  ///
+  /// With a page size (e.g. 5000), the daemon also ends a page before its
+  /// routes pass 3 MiB encoded, so a page can hold fewer: follow
+  /// next_page_token until it is empty. A route larger than that is returned
+  /// alone. An older daemon counts routes only.
   uint32 page_size = 2;
 
   /// Cursor returned by a previous ListRoutes call.
@@ -617,6 +623,8 @@ message ListRoutesRequest {
 }
 
 message ListRoutesResponse {
+  /// IPv4 prefixes, then IPv6, each in address order. An older daemon orders
+  /// pages by the text of the prefix.
   repeated Route routes = 1;
 
   /// Cursor for the next page.  Empty when this is the last page.
@@ -980,8 +988,9 @@ message WithdrawOriginatedRoutesResponse {
 
 message ListOriginatedRoutesRequest {
   /// Maximum number of routes in this response. 0 (default) returns all of
-  /// them, which fails for tables larger than the client's message limit
-  /// (4 MiB by default in gRPC); use a page size for those.
+  /// them, or fails with FAILED_PRECONDITION if that is over 4 MiB, what a gRPC
+  /// client accepts by default; use a page size for those. An older daemon sends it
+  /// whatever its size.
   ///
   /// With a page size, the daemon also ends a page before its routes pass
   /// 3 MiB encoded, so a page can hold fewer: follow `next_page_token` until it
@@ -1485,6 +1494,7 @@ service OriginationService {
   ///
   /// Status codes:
   ///   INVALID_ARGUMENT — page_token is not one this RPC returned
+  ///   FAILED_PRECONDITION — page_size is 0 and the routes do not fit in 4 MiB
   rpc ListOriginatedRoutes(ListOriginatedRoutesRequest)
       returns (ListOriginatedRoutesResponse);
 

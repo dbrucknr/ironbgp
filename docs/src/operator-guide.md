@@ -889,8 +889,9 @@ The rules a controller has to build on:
   you like.
 - **Read the inventory a page at a time.** `ListOriginatedRoutes` with
   `page_size` returns `next_page_token` until the last page; a page also ends
-  before 3 MiB. Without `page_size` it returns everything in one message, which
-  fails past the client's 4 MiB limit.
+  before 3 MiB. Without `page_size` it returns everything in one message, or
+  fails with `FAILED_PRECONDITION` if that is over 4 MiB. `ListRoutes` works the same
+  way.
 - **Communities** are raw 32-bit values in the API: `64496:666` is
   `64496 × 65536 + 666 = 4226810522`.
 - **Prefixes** are canonicalised: `203.0.113.10/24` is `203.0.113.0/24`.
@@ -1044,9 +1045,8 @@ and a one-line-per-command list is [Running the daemon and CLI](commands/daemon-
 
 The CLI has no command for `StartPeer`, `CompleteReplay`, `GetExportStatus`,
 `SoftReset` or the batch calls: use the client library or `grpcurl` as above.
-`ironbgp route list` fetches the whole Loc-RIB in one response, which fails on
-a large table ([#115](https://github.com/dbrucknr/ironbgp/issues/115)); use
-`route best` or `route list-originated`, which pages.
+`ironbgp route list` reads the whole Loc-RIB, a page at a time, and prints it
+when it has all of it; for one prefix use `route best`.
 
 ### Metrics and alerts
 
@@ -1277,12 +1277,8 @@ issues are on [GitHub](https://github.com/dbrucknr/ironbgp/issues).
 
 **API and CLI**
 
-- `ironbgp route list` and `ironbgp-client`'s `list_routes` ask for the whole
-  table in one response, and `list_all_routes` pages by route count rather
-  than size, so attribute-rich pages can pass the 4 MiB message limit
-  ([#115](https://github.com/dbrucknr/ironbgp/issues/115)); paging under churn
-  has no cycle or duplicate guard in the client
-  ([#116](https://github.com/dbrucknr/ironbgp/issues/116)).
+- `ironbgp route list` and `ironbgp-client`'s `list_routes` hold the whole
+  table in memory, and do not notice a daemon restart between pages.
 - `RemovePeer` answers before the removal is applied and saved, so a save
   failure is seen only in the log and `ironbgpd_sidecar_write_failures_total`.
 - `AddPeer` cannot set hold time, ConnectRetry, the stale timer, multihop or GTSM: such

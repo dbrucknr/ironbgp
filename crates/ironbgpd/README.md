@@ -1247,8 +1247,15 @@ requests are worked on at once is limited too
 ([Limits on connections and requests](#limits-on-connections-and-requests)). An RPC
 that changes state answers in a few bytes whatever the size of the request
 (`OriginateRoute` lists one next hop per peer), so an accepted request is
-always answered within a client's default 4 MiB limit (ADR-061). Listings can
-be larger: use a page size.
+always answered within a client's default 4 MiB limit (ADR-061).
+
+**Listings.** `ListRoutes` and `ListOriginatedRoutes` list IPv4 prefixes, then
+IPv6, each in address order. Set `page_size` and follow `next_page_token` until
+it is empty: a page also ends before its routes pass 3 MiB encoded, so it can
+hold fewer than asked for, and a larger route comes alone (one originated close
+to the request limit lists as slightly more than 4 MiB). Without `page_size` the
+whole table comes in one response, or the call fails with
+`FAILED_PRECONDITION` if that is over 4 MiB. A table is never cut short without a sign.
 
 Address bits beyond the prefix length are ignored in every request (RFC 4271
 §4.3): originating `10.1.2.3/8` originates `10.0.0.0/8`, any spelling withdraws

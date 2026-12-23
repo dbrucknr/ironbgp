@@ -271,59 +271,114 @@ fn export_status_chunk() -> crate::daemon::outbound_queue::HoldLimits {
     crate::daemon::export_status::HOLD
 }
 
-/// Maps every Loc-RIB best route, IPv4 then IPv6, each family in prefix
-/// order, through `v4` / `v6`, `chunk` prefixes per hold of the read lock
-/// (see [`read_in_chunks`]).
-///
-/// A prefix changed during the walk appears as it was when its chunk was
-/// read, or not at all if it was removed before. Each prefix appears at most
-/// once: the walk resumes after the last prefix it read.
-pub(crate) async fn best_routes_chunked<T>(
-    state: &tokio::sync::RwLock<DaemonState>,
-    chunk: usize,
-    mut v4: impl FnMut(
-        PeerId,
-        ironbgp_types::Nlri<Ipv4Addr>,
-        &ironbgp_rib::Route<Ipv4Addr>,
-    ) -> Option<T>,
-    mut v6: impl FnMut(
-        PeerId,
-        ironbgp_types::Nlri<Ipv6Addr>,
-        &ironbgp_rib::Route<Ipv6Addr>,
-    ) -> Option<T>,
-) -> Vec<T> {
-    let mut after_v4 = None;
-    let mut after_v6 = None;
-    let mut v4_done = false;
-    read_in_chunks(state, chunk, |s, limit, page| {
-        let rib = &s.rib;
-        let mut read = 0;
-        if v4_done {
-            for nlri in rib.loc_rib_v6.best_prefixes_after(after_v6).take(limit) {
-                read += 1;
-                after_v6 = Some(nlri);
+/// How far a page of `ListRoutes` has been read. IPv4 prefixes come first, then
+/// IPv6, each in address order.
+struct RoutePage {
+    /// The last prefix visited, whether or not its route was taken.
+    cursor: ListCursor,
+    /// The most routes, and the most encoded bytes of them, to take.
+    want: usize,
+    budget: usize,
+    taken: usize,
+    bytes: usize,
+    /// The last route taken.
+    last: Option<ListCursor>,
+    /// A route that belongs to the listing follows the last one taken.
+    more: bool,
+}
+
+impl RoutePage {
+    /// Visits at most `limit` prefixes, and returns whether to go on. Stops at
+    /// the first route that does not fit, except that a page takes its first
+    /// route whatever its size: a page is never empty while routes remain.
+    fn step(
+        &mut self,
+        rib: &RibSnapshot,
+        limit: usize,
+        keep: impl Fn(PeerId) -> bool,
+        page: &mut Vec<Route>,
+    ) -> bool {
+        let after_v4 = match self.cursor {
+            ListCursor::Start => Some(None),
+            ListCursor::V4(nlri) => Some(Some(nlri)),
+            ListCursor::V6(_) | ListCursor::StartV6 => None,
+        };
+        if let Some(after) = after_v4 {
+            let mut visited = 0;
+            for nlri in rib.loc_rib.best_prefixes_after(after).take(limit) {
+                visited += 1;
+                self.cursor = ListCursor::V4(nlri);
                 if let (Some(peer), Some(route)) =
-                    (rib.loc_rib_v6.best_peer(&nlri), rib.loc_rib_v6.best(&nlri))
+                    (rib.loc_rib.best_peer(&nlri), rib.loc_rib.best(&nlri))
+                    && keep(peer)
+                    && !self.take(page, || route_to_proto(peer, nlri, route))
                 {
-                    page.extend(v6(peer, nlri, route));
+                    return false;
                 }
             }
-            return read == limit;
+            if visited < limit {
+                // IPv6 starts in the next hold.
+                self.cursor = ListCursor::StartV6;
+            }
+            return true;
         }
-        for nlri in rib.loc_rib.best_prefixes_after(after_v4).take(limit) {
-            read += 1;
-            after_v4 = Some(nlri);
+        let after = match self.cursor {
+            ListCursor::V6(nlri) => Some(nlri),
+            _ => None,
+        };
+        let mut visited = 0;
+        for nlri in rib.loc_rib_v6.best_prefixes_after(after).take(limit) {
+            visited += 1;
+            self.cursor = ListCursor::V6(nlri);
             if let (Some(peer), Some(route)) =
-                (rib.loc_rib.best_peer(&nlri), rib.loc_rib.best(&nlri))
+                (rib.loc_rib_v6.best_peer(&nlri), rib.loc_rib_v6.best(&nlri))
+                && keep(peer)
+                && !self.take(page, || route_v6_to_proto(peer, nlri, route))
             {
-                page.extend(v4(peer, nlri, route));
+                return false;
             }
         }
-        // IPv6 starts in the next hold.
-        v4_done = read < limit;
-        true
-    })
-    .await
+        visited == limit
+    }
+
+    /// Adds the route at the cursor, or notes that it is left for the next
+    /// page and returns `false`.
+    fn take(&mut self, page: &mut Vec<Route>, route: impl FnOnce() -> Route) -> bool {
+        if self.taken < self.want {
+            let route = route();
+            let total = self.bytes.saturating_add(listed_len(&route));
+            if self.taken == 0 || total <= self.budget {
+                self.bytes = total;
+                self.taken += 1;
+                self.last = Some(self.cursor);
+                page.push(route);
+                return true;
+            }
+        }
+        self.more = true;
+        false
+    }
+}
+
+/// The bytes `route` adds to a listing: one element of the repeated field, so
+/// tag, length and message.
+fn listed_len(route: &Route) -> usize {
+    use prost::Message as _;
+    let size = route.encoded_len();
+    1 + prost::length_delimiter_len(size) + size
+}
+
+/// Fails an unpaged listing that a gRPC client would not decode by default.
+/// `more` says that the read stopped at [`UNPAGED_BYTES`] with routes left. A
+/// response that leaves routes out is never sent.
+fn refuse_oversized(response: &impl prost::Message, more: bool) -> Result<(), Status> {
+    if more || response.encoded_len() > UNPAGED_BYTES {
+        return Err(Status::failed_precondition(
+            "the table does not fit in one 4 MiB response: set page_size and follow \
+             next_page_token",
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn route_v6_to_proto(
@@ -1092,7 +1147,7 @@ impl RibService for RibServiceImpl {
         let req = request.into_inner();
         let peer_filter_str = req.peer_address;
         let page_size = req.page_size as usize;
-        let page_token = req.page_token;
+        let paged = page_size != 0;
 
         // Parse the optional peer filter; error early on a bad address.
         let peer_filter: Option<PeerId> = if peer_filter_str.is_empty() {
@@ -1105,82 +1160,39 @@ impl RibService for RibServiceImpl {
         };
 
         let keep = |peer: PeerId| peer_filter.is_none_or(|f| f == peer);
-        let (routes, next_page_token) = if page_size == 0 {
-            // No pagination requested — return everything, unsorted, read a
-            // chunk at a time (see `best_routes_chunked`).
-            let routes = best_routes_chunked(
-                &self.state,
-                LIST_CHUNK,
-                |peer, nlri, route| keep(peer).then(|| route_to_proto(peer, nlri, route)),
-                |peer, nlri, route| keep(peer).then(|| route_v6_to_proto(peer, nlri, route)),
-            )
-            .await;
-            (routes, String::new())
-        } else {
-            // Sorted by prefix so the cursor (the last prefix returned) orders
-            // the pages. The page starts at the first prefix after the cursor,
-            // found by its position in that order rather than by looking the
-            // cursor up: a cursor whose route has since left the table then
-            // still resumes in the right place, instead of starting over and
-            // returning every route again.
-            //
-            // Only the keys are collected; only the page's routes are
-            // converted to proto. A full table is over a million routes, and
-            // converting all of them for every page made listing one
-            // quadratic.
-            let mut all: Vec<(String, Key)> = best_routes_chunked(
-                &self.state,
-                LIST_CHUNK,
-                |peer, nlri, _| keep(peer).then(|| (nlri.to_string(), Key::V4(nlri))),
-                |peer, nlri, _| keep(peer).then(|| (nlri.to_string(), Key::V6(nlri))),
-            )
-            .await;
-            all.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-            let start = if page_token.is_empty() {
-                0
+        let mut read = RoutePage {
+            cursor: if paged {
+                ListCursor::parse(&req.page_token)?
             } else {
-                all.partition_point(|(prefix, _)| prefix.as_str() <= page_token.as_str())
-            };
-            let end = start.saturating_add(page_size).min(all.len());
-            // The page's routes as they are now, a chunk per hold whatever
-            // `page_size` asks for: one that left the table since its key was
-            // read is left out.
-            let keys = &all[start..end];
-            let chunk = page_chunk();
-            let mut next = 0;
-            let page: Vec<Route> = read_in_chunks(&self.state, chunk, |s, limit, page| {
-                let rib = &s.rib;
-                let take = limit.min(keys.len() - next);
-                page.extend(
-                    keys[next..next + take]
-                        .iter()
-                        .filter_map(|(_, key)| match *key {
-                            Key::V4(nlri) => {
-                                let peer = rib.loc_rib.best_peer(&nlri).filter(|&p| keep(p))?;
-                                Some(route_to_proto(peer, nlri, rib.loc_rib.best(&nlri)?))
-                            }
-                            Key::V6(nlri) => {
-                                let peer = rib.loc_rib_v6.best_peer(&nlri).filter(|&p| keep(p))?;
-                                Some(route_v6_to_proto(peer, nlri, rib.loc_rib_v6.best(&nlri)?))
-                            }
-                        }),
-                );
-                next += take;
-                next < keys.len()
-            })
-            .await;
-            let next_token = if end < all.len() {
-                all[end - 1].0.clone()
-            } else {
-                String::new()
-            };
-            (page, next_token)
+                ListCursor::Start
+            },
+            want: if paged { page_size } else { usize::MAX },
+            budget: if paged { PAGE_BYTES } else { UNPAGED_BYTES },
+            taken: 0,
+            bytes: 0,
+            last: None,
+            more: false,
         };
-
-        Ok(Response::new(ListRoutesResponse {
+        // A chunk per hold of the read lock, whatever `page_size` asks for.
+        let routes = read_in_chunks(&self.state, page_chunk(), |s, limit, page| {
+            read.step(&s.rib, limit, keep, page)
+        })
+        .await;
+        // The token is the last prefix returned, so a page resumes after it
+        // whether or not its route is still in the table.
+        let next_page_token = read
+            .last
+            .filter(|_| read.more && paged)
+            .map(|last| last.to_string())
+            .unwrap_or_default();
+        let response = ListRoutesResponse {
             routes,
             next_page_token,
-        }))
+        };
+        if !paged {
+            refuse_oversized(&response, read.more)?;
+        }
+        Ok(Response::new(response))
     }
 
     async fn watch_routes(
@@ -2757,16 +2769,16 @@ impl OriginationService for OriginationServiceImpl {
     ) -> Result<Response<ListOriginatedRoutesResponse>, Status> {
         let req = request.into_inner();
         let page_size = req.page_size as usize;
-        let after = OriginCursor::parse(&req.page_token)?;
+        let after = ListCursor::parse(&req.page_token)?;
 
-        // Everything at once (`page_size` 0), or one page, bounded in encoded
-        // bytes: either way a chunk per hold of the read lock (see
+        // Everything at once (`page_size` 0), or one page, both bounded in
+        // encoded bytes: either way a chunk per hold of the read lock (see
         // `read_in_chunks`), never one hold that reads every peer's
         // Adj-RIB-Out for a whole page.
         let (want, budget) = if page_size == 0 {
-            (usize::MAX, usize::MAX)
+            (usize::MAX, UNPAGED_BYTES)
         } else {
-            (page_size, ORIGINATED_PAGE_BYTES)
+            (page_size, PAGE_BYTES)
         };
         let chunk = page_chunk();
         let mut cursor = after;
@@ -2782,7 +2794,7 @@ impl OriginationService for OriginationServiceImpl {
             more = read.more;
             taken += read.routes.len();
             if let Some(last) = read.routes.last() {
-                match OriginCursor::parse(&last.prefix) {
+                match ListCursor::parse(&last.prefix) {
                     Ok(c) => cursor = c,
                     Err(e) => {
                         bad_cursor = Some(e);
@@ -2802,11 +2814,15 @@ impl OriginationService for OriginationServiceImpl {
             .filter(|_| more && page_size != 0)
             .map(|r| r.prefix.clone())
             .unwrap_or_default();
-        Ok(Response::new(ListOriginatedRoutesResponse {
+        let response = ListOriginatedRoutesResponse {
             routes,
             daemon_instance_id,
             next_page_token,
-        }))
+        };
+        if page_size == 0 {
+            refuse_oversized(&response, more)?;
+        }
+        Ok(Response::new(response))
     }
 }
 
@@ -2825,16 +2841,18 @@ impl AdvertisedLookup for DaemonState {
     }
 }
 
-/// Where a page of originated routes starts: after this prefix. IPv4 prefixes
-/// come first, then IPv6.
+/// Where a listing goes on: after this prefix. IPv4 prefixes come first, then
+/// IPv6.
 #[derive(Debug, Clone, Copy)]
-enum OriginCursor {
+enum ListCursor {
     Start,
     V4(ironbgp_types::Nlri<Ipv4Addr>),
+    /// After the last IPv4 prefix. Never in a token.
+    StartV6,
     V6(ironbgp_types::Nlri<Ipv6Addr>),
 }
 
-impl OriginCursor {
+impl ListCursor {
     fn parse(token: &str) -> Result<Self, Status> {
         Ok(if token.is_empty() {
             Self::Start
@@ -2846,10 +2864,24 @@ impl OriginCursor {
     }
 }
 
-/// What a page of originated routes holds at most, in encoded bytes, unless its
-/// one route is larger. Under the 4 MiB a gRPC client takes by default, with
-/// room for the rest of the response.
-const ORIGINATED_PAGE_BYTES: usize = 3 << 20;
+impl std::fmt::Display for ListCursor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Start | Self::StartV6 => Ok(()),
+            Self::V4(nlri) => nlri.fmt(f),
+            Self::V6(nlri) => nlri.fmt(f),
+        }
+    }
+}
+
+/// What a page of a listing holds at most, in encoded bytes, unless its one
+/// route is larger. Under the 4 MiB a gRPC client takes by default, with room
+/// for the rest of the response.
+const PAGE_BYTES: usize = 3 << 20;
+
+/// What a listing without a page size holds at most: the largest response a
+/// gRPC client takes by default. A larger table is refused, not cut short.
+const UNPAGED_BYTES: usize = 4 << 20;
 
 /// Up to `limit` originated routes after `after`, and whether more follow.
 /// The read also ends before `bytes` (what the page already holds) passes
@@ -2861,23 +2893,22 @@ const ORIGINATED_PAGE_BYTES: usize = 3 << 20;
 fn originated_page(
     rib: &RibSnapshot,
     advertised: &dyn AdvertisedLookup,
-    after: OriginCursor,
+    after: ListCursor,
     limit: usize,
     byte_budget: usize,
     bytes: &mut usize,
     first_of_page: bool,
 ) -> OriginatedRead {
-    use prost::Message as _;
     use std::ops::Bound::{Excluded, Unbounded};
 
     let local = PeerId::from(crate::LOCAL_ORIGIN_PEER);
     let v4_from = match after {
-        OriginCursor::Start => Some(Unbounded),
-        OriginCursor::V4(nlri) => Some(Excluded(nlri)),
-        OriginCursor::V6(_) => None,
+        ListCursor::Start => Some(Unbounded),
+        ListCursor::V4(nlri) => Some(Excluded(nlri)),
+        ListCursor::StartV6 | ListCursor::V6(_) => None,
     };
     let v6_from = match after {
-        OriginCursor::V6(nlri) => Excluded(nlri),
+        ListCursor::V6(nlri) => Excluded(nlri),
         _ => Unbounded,
     };
     let v4 = v4_from
@@ -2904,9 +2935,7 @@ fn originated_page(
     let mut full = false;
     while page.len() < limit {
         let fits = |route: &Route| {
-            // As one element of the repeated field: tag, length, message.
-            let size = route.encoded_len();
-            let total = bytes.saturating_add(1 + prost::length_delimiter_len(size) + size);
+            let total = bytes.saturating_add(listed_len(route));
             let fits = (first_of_page && page.is_empty()) || total <= byte_budget;
             if fits {
                 *bytes = total;

@@ -108,12 +108,13 @@ use std::{future::Future, net::IpAddr, num::NonZeroU32};
 use crate::{
     BoxStream, IronbgpClient,
     error::ClientError,
+    pages::RoutePages,
     proto::{
         ClearStoredPolicyRequest, CompleteReplayRequest, GetBestRouteRequest, GetPeerRequest,
-        GetRpkiStatusRequest, ListCandidatesRequest, ListPeersRequest, ListRoutesRequest,
-        ListStoredPoliciesRequest, PolicyAction, PolicyDirection as ProtoPolicyDirection,
-        RemovePeerRequest, SetExportDefaultRequest, SetImportDefaultRequest, SoftResetRequest,
-        StartPeerRequest, ValidateRoaRequest, WatchPeersRequest, WatchRoutesRequest,
+        GetRpkiStatusRequest, ListCandidatesRequest, ListPeersRequest, ListStoredPoliciesRequest,
+        PolicyAction, PolicyDirection as ProtoPolicyDirection, RemovePeerRequest,
+        SetExportDefaultRequest, SetImportDefaultRequest, SoftResetRequest, StartPeerRequest,
+        ValidateRoaRequest, WatchPeersRequest, WatchRoutesRequest,
     },
     types::{
         AddPeerParams, AdvertisedNextHop, DaemonInstanceId, ExpectedScope, ExportReadback,
@@ -147,22 +148,29 @@ pub trait DaemonClient {
 
     /// Return all best routes, optionally filtered to routes won by `peer`.
     ///
-    /// Fails with [`ClientError::Rpc`] / `OUT_OF_RANGE` when the response is
-    /// over the client's 4 MiB message limit, which a table of a few tens of
-    /// thousands of routes can reach.  Use [`list_all_routes`]
-    /// for large tables.
-    ///
-    /// [`list_all_routes`]: DaemonClient::list_all_routes
+    /// The same as [`list_all_routes`](Self::list_all_routes).
     fn list_routes(
         &mut self,
         peer: Option<IpAddr>,
     ) -> impl Future<Output = Result<Vec<Route>, ClientError>> + Send;
 
-    /// Return all best routes using automatic pagination.
+    /// Return all best routes, optionally filtered to routes won by `peer`,
+    /// read a page at a time and gathered in memory.
     ///
-    /// Issues multiple `ListRoutes` RPCs with a fixed page size so the
-    /// response never exceeds the gRPC message-size limit.  Safe for any
-    /// table size.
+    /// The daemon ends a page by encoded size, so large attributes make more
+    /// pages, not a failure. An older daemon counts routes only; a page of its
+    /// that is over this client's 8 MiB limit is asked for again in smaller
+    /// ones. Routes that change while the pages are read may or may not be
+    /// included, and a daemon restart in between is not detected.
+    ///
+    /// # Errors
+    ///
+    /// The listing is whole or it fails: an error on any page returns none of
+    /// the routes read before it. [`ClientError::Rpc`] as the RPC fails, with
+    /// `OUT_OF_RANGE` if a single route is over the limit;
+    /// [`ClientError::Convert`] if the daemon returns malformed data, or
+    /// ([`RepeatedPageToken`](crate::error::ConvertError::RepeatedPageToken))
+    /// the same page twice.
     fn list_all_routes(
         &mut self,
         peer: Option<IpAddr>,
@@ -518,73 +526,19 @@ impl DaemonClient for IronbgpClient {
         PeerState::try_from(resp).map_err(ClientError::from)
     }
 
-    /// Return every best route in the Loc-RIB, optionally filtered by peer.
-    ///
-    /// When `peer` is [`Some`], only routes whose best-path winner is that peer
-    /// address are returned.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ClientError::Rpc`] on gRPC failure, or
-    /// [`ClientError::Convert`] if the server returns malformed data.
     async fn list_routes(&mut self, peer: Option<IpAddr>) -> Result<Vec<Route>, ClientError> {
-        let resp = self
-            .rib
-            .list_routes(ListRoutesRequest {
-                peer_address: peer.map_or_else(String::new, |a| a.to_string()),
-                page_size: 0,
-                page_token: String::new(),
-            })
-            .await?
-            .into_inner();
-
-        resp.routes
-            .into_iter()
-            .map(|r| Route::try_from(r).map_err(ClientError::from))
-            .collect()
+        self.list_all_routes(peer).await
     }
 
-    /// Return all best routes using automatic pagination, optionally filtered
-    /// to routes won by `peer`.
-    ///
-    /// Unlike [`list_routes`], this method works for any table size — it
-    /// issues multiple `ListRoutes` RPCs with `page_size = 5000` and
-    /// accumulates the results.  Use this instead of `list_routes` when the
-    /// table may exceed ~26k routes (the gRPC 4 MB response limit).
-    ///
-    /// [`list_routes`]: DaemonClient::list_routes
     async fn list_all_routes(&mut self, peer: Option<IpAddr>) -> Result<Vec<Route>, ClientError> {
-        const PAGE_SIZE: u32 = 5_000;
+        /// Routes per request at most; the daemon also ends a page by size.
+        const PAGE_SIZE: NonZeroU32 = NonZeroU32::new(5_000).unwrap();
         let peer_address = peer.map_or_else(String::new, |a| a.to_string());
-
-        let mut all: Vec<Route> = Vec::new();
-        let mut page_token = String::new();
-
-        loop {
-            let resp = self
-                .rib
-                .list_routes(ListRoutesRequest {
-                    peer_address: peer_address.clone(),
-                    page_size: PAGE_SIZE,
-                    page_token: page_token.clone(),
-                })
-                .await?
-                .into_inner();
-
-            let page: Vec<Route> = resp
-                .routes
-                .into_iter()
-                .map(|r| Route::try_from(r).map_err(ClientError::from))
-                .collect::<Result<_, _>>()?;
-
+        let mut pages = RoutePages::new(self, peer_address, PAGE_SIZE);
+        let mut all = Vec::new();
+        while let Some(page) = pages.next_page().await? {
             all.extend(page);
-
-            if resp.next_page_token.is_empty() {
-                break;
-            }
-            page_token = resp.next_page_token;
         }
-
         Ok(all)
     }
 

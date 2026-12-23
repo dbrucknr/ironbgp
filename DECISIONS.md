@@ -2269,8 +2269,8 @@ in the deployment profile, a block.
    runs appears as it was when its chunk was read, and one removed before its chunk is
    absent. No prefix appears twice.
 4. Pagination keeps its guarantees across pages and across the chunks of a page:
-   - pages follow the listing's order: prefix string for `ListRoutes`, address (IPv4,
-     then IPv6) for `ListOriginatedRoutes`;
+   - pages follow the listing's order: prefix string for `ListRoutes` (address since #115,
+     see ADR-YYY), address (IPv4, then IPv6) for `ListOriginatedRoutes`;
    - the page token is the last prefix returned, and the next page starts at the first
      prefix after it, whether or not the token's prefix still exists;
    - a prefix present for the whole listing appears in exactly one page;
@@ -2290,6 +2290,7 @@ in the deployment profile, a block.
   subscription, which follow `EndInitial` with their state then, once each.)
 * A paged `ListRoutes` call reads every key to sort by prefix string, then converts its page
   a chunk per hold. A route removed in between is left out of the page.
+  (Superseded by ADR-YYY: a page starts at its token and reads no further than it needs.)
 * Other users of `snapshot()` that keep the clone only while the read guard is held (route
   refresh, metrics) never overlap a write and are unchanged.
 
@@ -8477,3 +8478,33 @@ processor, or a sidecar that could not be written, reached only the log.
 - The call takes as long as the peer changes queued before it and one flush of the sidecar. It never
   waits for a peer.
 - `RemovePeer` still answers before it is applied.
+
+## ADR-YYY — A listing is whole or it fails, whatever the size of its routes
+
+Issue #115. `ListRoutes` pages were counted in routes, so 5,000 routes of 256 communities (6.6 MB)
+were one page that a gRPC client, which decodes 4 MiB by default, could not read. Without a page
+size the whole table was built in memory, however large, for a client that would refuse it.
+
+### Decision
+
+1. **A page ends by encoded size too**, before 3 MiB, for `ListRoutes` as for
+   `ListOriginatedRoutes`. A larger route comes alone, so a page is never empty while routes remain.
+2. **`ListRoutes` is in address order**, IPv4 then IPv6, and a page starts at its token instead of
+   sorting every key. The token is still the last prefix returned.
+3. **Without a page size, a table over 4 MiB is refused** with `FAILED_PRECONDITION` and a
+   message that names `page_size`. Not with `OUT_OF_RANGE`, what a default client makes of such a
+   response itself: from the daemon that means a request that was too large (ADR-061), and is
+   counted as one.
+4. **The client reads pages in every call that lists**, fails if any page fails, and fails if a page
+   token comes back. Given `OUT_OF_RANGE` by an older daemon's page, it asks for half as many routes
+   from the same token, down to one.
+
+The sizes decide how many calls a listing takes, never whether it is complete.
+
+### Consequences
+
+- A client that raised its own decode limit to read a large table without a page size must now page.
+- A client that relied on the order of `ListRoutes` pages sees address order. The order without a
+  page size has not changed.
+- A page of a filtered listing reads on until it finds the first route of the next page, so the last
+  page is known to be the last. One call can read the whole table, a chunk per hold.

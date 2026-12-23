@@ -172,11 +172,9 @@ Two bounds outside this chain used to break the same rule. Neither is open now:
 What still lets one piece of work wait behind another is in the table's last
 column: tonic decodes a management request on an async worker before the
 daemon sees it, so a 4 MiB request can hold up a single change on the same
-worker (318 ms once, in a debug build on a loaded host); an event batch's
+worker (318 ms once, in a debug build on a loaded host); and an event batch's
 first event runs to completion, which for the teardown of a peer that sent N
-routes is O(N) ([#666](https://github.com/dbrucknr/ironbgp/issues/666));
-and `ListRoutes` with page size 0 returns the whole table
-([#115](https://github.com/dbrucknr/ironbgp/issues/115)).
+routes is O(N) ([#666](https://github.com/dbrucknr/ironbgp/issues/666)).
 
 ## Backpressure that keeps the session alive
 
