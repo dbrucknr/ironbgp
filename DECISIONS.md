@@ -833,7 +833,7 @@ they are not evidence of identical semantics for originated routes.
   Acceptance at the receiving router stays a check made there (#278).
 - The preservation setting and the exact-next-hop request need their own RFC-derived tests
   for IPv4 and IPv6, including the `SHALL NOT` case, and an assertion at a receiving router.
-- #323 (an originated IPv4 route passed to the FIB) is decided in ADR-XXX; #322 is decided
+- #323 (an originated IPv4 route passed to the FIB) is decided in ADR-109; #322 is decided
   separately.
 
 ---
@@ -8324,18 +8324,18 @@ limit should follow from this, not be raised to pass.
 
 ---
 
-## ADR-XXX — An originated route is not installed in the kernel, in either family
+## ADR-109 — An originated route is not installed in the kernel, in either family
 
 **Date:** 2026-12-23
-**Status:** Proposed (issue #323). It extends to IPv4 what #305 chose for IPv6; for the owner to
-confirm.
+**Status:** Accepted (issue #323; the owner's decision of 2026-12-23)
 
 ### Context
 
-IPv6 originated routes were never installed. IPv4 ones were not when originated, but were when a
-later routing change made them best, so whether one was in the kernel depended on an unrelated
-event. And an IPv4 origination did not tell the kernel writer what it displaced: a learned route
-stayed installed, and forwarded, while the Loc-RIB and every peer had the originated one.
+IPv6 originated routes were never installed (#305). IPv4 ones were not when originated, but were
+when a later routing change made them best, so whether one was in the kernel depended on an
+unrelated event. And an IPv4 origination did not tell the kernel writer what it displaced: a
+learned route stayed installed, and forwarded, while the Loc-RIB and every peer had the originated
+one.
 
 ### What the RFC says
 
@@ -8344,14 +8344,21 @@ RFC 4271, fetched 2026-12-23 from rfc-editor.org.
 - §3.2: "Whether a specific BGP route should be installed in the Routing Table, and whether a BGP
   route should override a route to the same destination installed by another source, is a local
   policy decision, and is not specified in this document."
-- §9.1.2: "When the new BGP route is installed in the Routing Table, care must be taken to ensure
-  that existing routes to the same destination that are now considered invalid are removed from
-  the Routing Table."
+- §9.1.2 does not decide it: "When the new BGP route is installed in the Routing Table, care must
+  be taken to ensure that existing routes to the same destination that are now considered invalid
+  are removed from the Routing Table." That is about a new route that is installed. An originated
+  one is not, and losing selection does not by itself make the learned path invalid.
 
 ### Decision
 
-An originated route is not installed. When one becomes best, the prefix's kernel route is removed;
-when it stops being best, the learned route that wins is installed. Both families alike.
+This is the project's own policy, which §3.2 allows. The kernel holds the selected route where it
+is installable, and otherwise none of ours. An originated route is not installable, in either
+family. When one becomes best, the kernel route this daemon added for the prefix is removed; when
+it stops being best, the learned route that wins is installed. A route from another source is never
+touched.
+
+A displacement of a learned route is logged with the prefix and the peer, at a bounded rate, and
+counted in `ironbgpd_bgp_fib_displacement_removals_requested_total{afi}`.
 
 ### Rationale
 
@@ -8363,13 +8370,20 @@ only at the router. A host that originates a prefix normally reaches it by a rou
 
 - **Install originated routes in both families.** A controller's call would change the speaker's
   own forwarding, toward an address chosen for another router.
-- **Leave the displaced learned route in place.** The kernel would forward through a peer whose
-  route is no longer selected (§9.1.2).
+- **Leave the displaced learned route in place.** No RFC text forbids it, and it avoids the loop
+  below. But the kernel would then hold a route the decision process did not select, for as long
+  as the origination lasts, and which prefixes do so would depend on what was learned first.
 
 ### Consequences
 
-- With `fib_install = true`, a host that originates a prefix it also learns, and has no other
-  route for it, stops forwarding to it by BGP. A less specific route applies.
+- **A forwarding host needs a route of its own for what it originates.** With `fib_install = true`,
+  a host that originates a prefix it also learns, and has no other route for it, stops forwarding
+  to it by BGP, and a less specific route applies. Example: R learns 203.0.113.0/24 from
+  downstream D and has a default route via upstream U. A controller originates the same /24 on R.
+  R advertises it to U with itself as next hop, and removes the kernel route it had added. Packets
+  for the prefix then go U, R, U, and so on until their TTL ends. Without the default route R drops
+  them as unreachable. Installing the originated route, or keeping the learned one, would avoid
+  this; it is the cost of this decision. The operator guide warns of it.
 - A setting to install originated routes could be added if a deployment needs one.
 - While selection is deferred (ADR-089), an originated IPv4 prefix is pending like an IPv6 one, and
   is selected in the bounded steps of the release. Only with `fib_install = true`.

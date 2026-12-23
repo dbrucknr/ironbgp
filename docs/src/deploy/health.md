@@ -115,6 +115,7 @@ The ones to graph first:
 | `ironbgpd_watch_lagged_total` | `stream` | `WatchPeers` streams ended with `DATA_LOSS` for falling behind |
 | `ironbgpd_bgp_initial_export_seconds` | `peer`, `afi` | Established to [End-of-RIB](../glossary.md#end-of-rib) sent: how long a full send took |
 | `ironbgpd_bgp_fib_routes_installed`, `_uninstalled`, `_blocked` | `afi` | kernel state; uninstalled routes are still advertised |
+| `ironbgpd_bgp_fib_displacement_removals_requested_total` | `afi` | learned routes the kernel was asked to remove because an originated route was selected over them |
 | `ironbgpd_bgp_fib_journal_failing` | — | 1 while the journal cannot be written |
 | `ironbgpd_bgp_fib_write_failures_total` | `afi`, `op` | kernel writes that failed |
 | `ironbgpd_sessions_held`, `ironbgpd_replay_timeouts_total` | — | the replay hold is on; the hold ended by timeout instead of `CompleteReplay` |

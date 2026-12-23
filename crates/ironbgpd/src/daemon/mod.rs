@@ -72,6 +72,7 @@ mod closing;
 mod command;
 mod connection_routes;
 mod deferral;
+mod displaced;
 pub(in crate::daemon) mod event_loop;
 pub(crate) mod export_status;
 mod family_gate;

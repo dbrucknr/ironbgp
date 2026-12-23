@@ -775,7 +775,14 @@ enum NextHopRequirement {
 message OriginateRouteRequest {
   /// Prefix in CIDR notation, e.g. "1.2.3.4/32".
   string prefix   = 1;
-  /// Forwarding next-hop, an address of the prefix's family.
+  /// The next hop to advertise, an address of the prefix's family. It must
+  /// resolve for the route to be selected and advertised, but this host does
+  /// not forward by it: an originated route is not installed in the kernel, of
+  /// either family. While it is selected, a learned route to the same prefix is
+  /// not installed either: the kernel route the daemon added for it is removed,
+  /// and installed again when the originated route is withdrawn or its next hop
+  /// stops resolving. A host that forwards needs a route of its own for the
+  /// prefix.
   ///
   /// What a peer is sent depends on the peer, unless `next_hop_requirement` is
   /// EXACT (then it is this address, or the RPC fails):
@@ -809,7 +816,7 @@ message OriginateRouteRequest {
   /// an EXACT request must name an address. Any other value must be an IPv6
   /// address that is not link-local, loopback, multicast or IPv4-mapped
   /// (RFC 2545 section 3: the global address). It must resolve for the route to
-  /// be advertised. An originated IPv6 route is not installed in the kernel.
+  /// be advertised.
   string next_hop = 2;
   /// ORIGIN attribute.
   Origin origin   = 3;

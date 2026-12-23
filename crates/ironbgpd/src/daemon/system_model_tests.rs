@@ -146,8 +146,8 @@
 //    left stale;
 // 2. the FIB the daemon programmed equals the model's Loc-RIB, per family,
 //    except that a prefix whose best route is originated has no FIB entry
-//    (an originated route is not installed, and the route it displaced is
-//    removed: #305, #323, RFC 4271 §9.1.2);
+//    (an originated route is not installed, and the route the daemon added
+//    for the one it displaced is removed: #305, #323, ADR-109);
 // 3. each session was sent exactly one End-of-RIB per family.
 //
 // During the run, at every UPDATE a peer receives:
@@ -3096,9 +3096,9 @@ fn a_withdrawn_announcement_never_sent_sends_no_withdrawal() {
 
 /// #323. An originated IPv4 route never reached the FIB port
 /// (`originate_routes` dropped `rib_insert_v4`'s best-path change), so a
-/// learned route it displaced stayed installed. RFC 4271 §9.1.2: routes "now
-/// considered invalid are removed from the Routing Table". IPv6 removed it
-/// already (#305).
+/// learned route it displaced stayed installed. The kernel holds the selected
+/// route where it is installable, and otherwise none of ours (ADR-109). IPv6
+/// removed it already (#305).
 #[test]
 fn issue_323_an_originated_ipv4_route_displaces_the_installed_one() {
     expect_pass(

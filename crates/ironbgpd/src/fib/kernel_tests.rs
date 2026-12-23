@@ -223,14 +223,23 @@ fn intended<F: Family>(op: Op) -> Kernel {
     }
 }
 
-/// Returns once the writer has made every call queued so far. The writer takes
-/// what is pending and writes it before taking more, so a marker queued after
-/// it has taken the rest is written after the rest.
+/// Returns once the writer has made every call queued so far.
+///
+/// The writer takes all that is pending at once, writes it in no particular
+/// order, and only then takes more. So a first marker in the kernel shows that
+/// everything queued before it has been taken, in its batch or an earlier
+/// one, and a second, queued after that, is written after the whole of that
+/// batch.
 async fn settle(fib: &FibManager) {
+    marker(fib).await;
+    marker(fib).await;
+}
+
+/// Queues a route of its own and waits until the kernel has it.
+async fn marker(fib: &FibManager) {
     static MARKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = MARKERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let marker = format!("100.{}.{}.0/24", 64 + n / 256, n % 256);
-    tokio::task::yield_now().await;
     V4::apply(fib, &marker, Op::Blackhole);
     let deadline = Instant::now() + Duration::from_secs(5);
     while kernel("-4", &marker) != Kernel::Blackhole {
@@ -704,24 +713,60 @@ async fn until(family: &str, prefix: &str, want: &Kernel, fib: &FibManager) {
     }
 }
 
-/// Issue #323: a learned route the daemon installed leaves the kernel when a
-/// route originated for its prefix displaces it, and the originated one is not
-/// installed. Both families, from the daemon's state to the kernel.
+/// [`settle`] waits for what was queued while the writer was busy with an
+/// earlier batch, which the writer takes together with a marker queued next.
+async fn settle_waits_for_what_a_busy_writer_was_given() {
+    let fib = manager().await;
+    for round in 0..5 {
+        let case = |n: usize| 200 + round * 40 + n;
+        for n in 0..20 {
+            V4::apply(&fib, &V4::prefix(case(n)), Op::Announce(1));
+        }
+        // The writer takes these, and waits for the kernel's first reply.
+        tokio::task::yield_now().await;
+        for n in 20..40 {
+            V4::apply(&fib, &V4::prefix(case(n)), Op::Announce(1));
+            V6::apply(&fib, &V6::prefix(case(n)), Op::Announce(1));
+        }
+        settle(&fib).await;
+        // One look at all of them: the writer does not run meanwhile.
+        for n in 20..40 {
+            let (v4, v6) = (V4::prefix(case(n)), V6::prefix(case(n)));
+            assert_eq!(kernel("-4", &v4), Kernel::Via(V4::gateway(1)), "{v4}");
+            assert_eq!(kernel("-6", &v6), Kernel::Via(V6::gateway(1)), "{v6}");
+        }
+    }
+}
+
+/// Issue #323: the kernel route the daemon added for a learned route goes when
+/// a route originated for its prefix displaces it, the originated one is not
+/// installed, and the learned one is back once that is withdrawn. Both
+/// families, from the daemon's state to the kernel.
 async fn an_originated_route_removes_what_it_displaces() {
     let fib = std::sync::Arc::new(manager().await);
     let (via4, via6) = (V4::gateway(1), V6::gateway(1));
-    let originate = crate::daemon::originated_fib_tests::installed_then_originated(
+    let mut daemon = crate::daemon::originated_fib_tests::LearnedThenOriginated::new(
         fib.clone(),
         (via4.parse().unwrap(), via6.parse().unwrap()),
     );
+    let held = || [kernel("-4", "10.0.0.0/8"), kernel("-6", "2001:db8:1::/48")];
+    let learned = [Kernel::Via(via4), Kernel::Via(via6)];
     settle(&fib).await;
-    assert_eq!(kernel("-4", "10.0.0.0/8"), Kernel::Via(via4));
-    assert_eq!(kernel("-6", "2001:db8:1::/48"), Kernel::Via(via6));
+    assert_eq!(held(), learned);
+    for _ in 0..2 {
+        daemon.originate();
+        settle(&fib).await;
+        assert_eq!(held(), [Kernel::Absent, Kernel::Absent]);
 
-    originate();
+        daemon.withdraw();
+        settle(&fib).await;
+        assert_eq!(held(), learned);
+    }
+
+    // Also leaves the namespace, which the other tests share, as it was.
+    daemon.peer_withdraws();
     settle(&fib).await;
-    assert_eq!(kernel("-4", "10.0.0.0/8"), Kernel::Absent);
-    assert_eq!(kernel("-6", "2001:db8:1::/48"), Kernel::Absent);
+    assert_eq!(held(), [Kernel::Absent, Kernel::Absent]);
 }
 
 macro_rules! kernel_test {
@@ -749,6 +794,10 @@ kernel_test!(
 kernel_test!(
     ipv6_address_of_this_host_is_never_a_gateway,
     an_address_of_this_host_is_never_a_gateway::<V6>(10)
+);
+kernel_test!(
+    settling_waits_for_what_a_busy_writer_was_given,
+    settle_waits_for_what_a_busy_writer_was_given()
 );
 kernel_test!(
     an_originated_route_removes_the_kernel_route_it_displaces,

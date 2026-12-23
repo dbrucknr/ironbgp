@@ -293,8 +293,16 @@ counted in `ironbgpd_bgp_fib_routes_uninstalled`.
 
 A route whose `NEXT_HOP` is one of this host's addresses is never installed (RFC 4271
 §5.1.3). Received, it is not selected either. Originated here, it is selected and
-advertised as before, and counts as uninstalled. Addresses added and removed while the
+advertised as before. Addresses added and removed while the
 daemon runs are followed.
+
+A route originated here is never installed, in either family (ADR-109). While one is
+selected, the kernel route the daemon added for a learned route to the same prefix is
+removed, logged and counted in
+`ironbgpd_bgp_fib_displacement_removals_requested_total`. Another source's route is not
+touched. A host that forwards must therefore have a route of its own for what it
+originates: otherwise a less specific route applies, and a default route toward the router
+the prefix is advertised to makes packets loop.
 
 #### Upgrading a configuration with its own `fib_table`
 
@@ -704,6 +712,7 @@ on another host needs `metrics_address` set (see [Where `/metrics` listens](#whe
 | `ironbgpd_originated_routes_refused_total` | Counter | `afi` | New routes not originated because their call would have passed the family's limit (ADR-093). The call is refused whole; its routes of a family that had room are not counted. A call sent again and refused again counts again |
 | `ironbgpd_bgp_fib_routes_installed` | Gauge | `afi` | Routes currently installed in the kernel FIB, per successful install/withdraw outcome |
 | `ironbgpd_bgp_fib_routes_uninstalled` | Gauge | `afi` | Selected unicast routes the kernel does not hold: `NEXT_HOP` did not resolve, or is this host, or the install was refused. Originated routes are not counted: they are never installed. They are still advertised ([#317](https://github.com/dbrucknr/ironbgp/issues/317), open); each is logged and retried when the resolving table changes |
+| `ironbgpd_bgp_fib_displacement_removals_requested_total` | Counter | `afi` | Learned routes the daemon asked the kernel to remove because an originated route, which is not installed, was selected over them (ADR-109). The request, not its outcome: a removal the kernel refuses is in `ironbgpd_bgp_fib_write_failures_total`. Not counted: a learned route its peer withdrew, or whose next hop stopped resolving |
 | `ironbgpd_bgp_fib_journal_failing` | Gauge | | 1 while no kernel route is changed because the change cannot be recorded |
 | `ironbgpd_bgp_fib_routes_blocked` | Gauge | `afi` | Of the uninstalled, routes another source's route stands in the way of. Retried until it has gone |
 | `ironbgpd_bgp_fib_write_failures_total` | Counter | `afi`, `op` | Kernel FIB write failures, by operation (`install`, `blackhole`, `withdraw`, `withdraw_blackhole`) |

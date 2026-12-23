@@ -18,6 +18,8 @@
 //     ironbgpd_bgp_fib_routes_installed{afi}                     — routes currently installed in the kernel FIB
 //     ironbgpd_bgp_fib_routes_uninstalled{afi}                   — selected routes the kernel does not hold
 //     ironbgpd_bgp_fib_routes_blocked{afi}                       — of those, ones another source's route stands in the way of
+//     ironbgpd_bgp_fib_displacement_removals_requested_total{afi} — learned routes the kernel was asked to remove because an
+//                                                                  originated route was selected over them (ADR-109)
 //     ironbgpd_bgp_fib_journal_failing                           — 1 while the route journal cannot be written
 //     ironbgpd_management_connections                            — management connections open now, of `[daemon.management]
 //                                                                  max_connections`; those still starting are not counted
@@ -871,6 +873,19 @@ pub fn init_fib_routes_installed() {
     set_fib_routes_blocked("ipv4", 0);
     set_fib_routes_blocked("ipv6", 0);
     set_fib_journal_failing(false);
+    for afi in ["ipv4", "ipv6"] {
+        metrics::counter!(FIB_DISPLACEMENTS, "afi" => afi).absolute(0);
+    }
+}
+
+const FIB_DISPLACEMENTS: &str = "ironbgpd_bgp_fib_displacement_removals_requested_total";
+
+/// Count one learned route the daemon asked the kernel to remove because an
+/// originated route, which is not installed, was selected over it (ADR-109).
+/// The request, not its outcome: a removal the kernel refuses is a write
+/// failure, counted by [`on_fib_write`].
+pub fn on_fib_displacement_requested(afi: &'static str) {
+    metrics::counter!(FIB_DISPLACEMENTS, "afi" => afi).increment(1);
 }
 
 /// Set `ironbgpd_bgp_fib_journal_failing`: 1 while kernel routes are not

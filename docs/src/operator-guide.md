@@ -318,7 +318,8 @@ right when this host forwards traffic on what BGP learns. In the origination
 profile it is not:
 
 - There is nothing to install: an originated route is never written to the
-  kernel, and one that becomes best removes the learned route it displaces.
+  kernel. One that becomes best has the kernel route the daemon added for a
+  learned route to the same prefix removed.
 - It needs `CAP_NET_ADMIN`, a writable journal (an unwritable one stops the
   start, and later freezes every kernel change and fails `/readyz`), and makes
   `shutdown_mode` and the start's clean-up act on kernel routes.
@@ -482,6 +483,17 @@ whether a directory is writable beyond its permission bits.
   default); consider `fib_required = true`, `[daemon.rpki]` for origin
   validation, and a `fib_journal` on tmpfs. See
   [Configuration](deploy/configuration.md#what-to-decide).
+
+  > **Warning.** If such a host also originates routes, give it a route of its
+  > own (static, connected or IGP) for every prefix it originates. An
+  > originated route is never installed, and while it is selected the daemon
+  > also removes the kernel route it had added for a peer's route to that
+  > prefix. Packets for the prefix then follow a less specific route. If that
+  > is a default route toward the router you advertise the prefix to, they loop
+  > between the two until their TTL ends; with no other route they are dropped
+  > as unreachable. The daemon logs `an originated route displaced this peer's
+  > route` and counts it in
+  > `ironbgpd_bgp_fib_displacement_removals_requested_total`.
 - **iBGP and route reflection.** Peers with `remote_as = local_as` are internal
   and default to `accept` both ways; `is_rr_client = true` makes one a
   reflector client, `cluster_id` sets the cluster.

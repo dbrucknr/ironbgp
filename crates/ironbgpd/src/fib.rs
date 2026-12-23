@@ -764,8 +764,8 @@ impl ApplyFibChange for FibManager {
     ///
     /// For `Announced`: records `Install { next_hop }`. For `Withdrawn`: records
     /// `Withdraw`. For `Unchanged`: no-op. A route with no usable IPv4 next hop
-    /// cannot be installed, so it records `Withdraw` too: the route it
-    /// displaced must go (RFC 4271 §9.1.2).
+    /// cannot be installed, so it records `Withdraw` too: the kernel does not
+    /// keep the route this daemon added for one no longer selected (ADR-109).
     ///
     /// If a pending entry already exists for this NLRI, it is overwritten —
     /// only the latest desired state is retained.
@@ -3590,8 +3590,8 @@ mod tests {
 
     #[test]
     fn an_ipv4_route_with_no_next_hop_removes_what_it_displaced() {
-        // RFC 4271 §9.1.2: it cannot be installed, and what it displaced is
-        // "now considered invalid".
+        // ADR-109: the kernel holds the selected route where it can be
+        // installed, and otherwise none of ours.
         let fm = make_fm();
         fm.apply_v4(BestPathChange::Announced(
             nlri4("10.0.0.0/8"),

@@ -319,6 +319,8 @@ pub(crate) struct DaemonState {
     ///
     /// `None` when no kernel FIB integration is configured (e.g. tests).
     pub(crate) fib_manager: Option<Arc<dyn ApplyFibChange>>,
+    /// Learned routes that originated ones displace from the kernel (#323).
+    pub(crate) displacements: super::displaced::Displacements,
     /// RPKI RTR client handle. `None` when `[daemon.rpki]` is not configured.
     /// Cheap to clone (Arc-backed); gRPC handlers clone it per-request like
     /// `fib_manager`.
@@ -647,6 +649,7 @@ impl DaemonState {
             policy_ledger,
             instance_id: DaemonInstanceId::generate(),
             fib_manager: None,
+            displacements: Default::default(),
             rpki: None,
             rov_reject: None,
             rov_reject_export: None,
