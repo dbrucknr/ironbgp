@@ -45,6 +45,10 @@
 //!   ignored by the receiving speaker). Tests policy-violating-but-
 //!   well-formed input, not corrupted wire format.
 //!
+//! A scenario that ends a state the test must see first (a clean route in the
+//! Loc-RIB, an Established session) holds it until the test gives the cue
+//! ([`ironbgp_e2e::cue`]).
+//!
 //! For the three header-error and two truncation scenarios, no valid frame
 //! exists to reuse from `ironbgp_session`'s encoder by construction, so
 //! the bytes are hand-rolled directly — mirroring `mock_rtr_server.rs`'s
@@ -135,7 +139,7 @@
 
 #![forbid(unsafe_code)]
 
-use ironbgp_e2e::keepalive_every;
+use ironbgp_e2e::{cue::Cue, keepalive_every};
 use std::net::Ipv4Addr;
 use std::time::Duration;
 
@@ -158,6 +162,10 @@ const IRONBGPD_AS: u32 = 65_002;
 const FAULT_PEER_BGP_ID: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 98);
 const TEST_PREFIX: &str = "10.99.0.0/24";
 
+/// Between KEEPALIVEs while waiting for the cue: well inside the 9 s hold time
+/// every scenario advertises.
+const HOLD_KEEPALIVE: Duration = Duration::from_secs(1);
+
 /// Marker + length + type — RFC 4271 §4.1.
 const HEADER_LEN: u16 = 19;
 const MARKER_VALID: [u8; 16] = [0xFF; 16];
@@ -171,45 +179,51 @@ async fn main() {
         .nth(1)
         .expect("usage: mock_bgp_fault_peer <scenario>");
 
+    let cue = Cue::listen().await;
     let listener = TcpListener::bind("0.0.0.0:179").await.expect("bind :179");
     println!("mock_bgp_fault_peer ({scenario}) listening on :179");
     loop {
         let (stream, addr) = listener.accept().await.expect("accept connection");
         println!("accepted connection from {addr}, running scenario {scenario}");
-        tokio::spawn(handle_connection(stream, scenario.clone()));
+        tokio::spawn(handle_connection(stream, scenario.clone(), cue.clone()));
     }
 }
 
-async fn handle_connection(stream: TcpStream, scenario: String) {
+async fn handle_connection(stream: TcpStream, scenario: String, cue: Cue) {
     match scenario.as_str() {
         "bad-marker" => write_frame_then_drain(stream, &bad_marker_frame()).await,
         "bad-length" => write_frame_then_drain(stream, &bad_length_frame()).await,
         "bad-type" => write_frame_then_drain(stream, &bad_type_frame()).await,
         "truncated-header" => truncated_header(stream).await,
         "truncated-open" => truncated_open(stream).await,
-        "malformed-update-origin" => malformed_update_origin(stream).await,
-        "missing-origin" => missing_origin_update(stream).await,
-        "duplicate-mp-reach" => duplicate_mp_reach_update(stream).await,
-        "attribute-flags-conflict" => attribute_flags_conflict_update(stream).await,
-        "malformed-otc" => malformed_otc_update(stream).await,
+        "malformed-update-origin" => malformed_update_origin(stream, cue).await,
+        "missing-origin" => missing_origin_update(stream, cue).await,
+        "duplicate-mp-reach" => duplicate_mp_reach_update(stream, cue).await,
+        "attribute-flags-conflict" => attribute_flags_conflict_update(stream, cue).await,
+        "malformed-otc" => malformed_otc_update(stream, cue).await,
         "ebgp-local-pref" => ebgp_local_pref_update(stream).await,
         "gr-duplicate-capabilities" => gr_duplicate_capabilities_open(stream).await,
         "role-differing-duplicates" => role_differing_duplicates_open(stream).await,
-        "rfc5065-confed-segment-with-nlri" => rfc5065_confed_segment_with_nlri_update(stream).await,
-        "rfc5065-confed-segment-no-nlri" => rfc5065_confed_segment_no_nlri_update(stream).await,
+        "rfc5065-confed-segment-with-nlri" => {
+            rfc5065_confed_segment_with_nlri_update(stream, cue).await;
+        }
+        "rfc5065-confed-segment-no-nlri" => {
+            rfc5065_confed_segment_no_nlri_update(stream, cue).await;
+        }
         "rfc5065-confed-member-wrong-first-segment-with-nlri" => {
-            rfc5065_confed_member_wrong_first_segment_with_nlri_update(stream).await;
+            rfc5065_confed_member_wrong_first_segment_with_nlri_update(stream, cue).await;
         }
         "rfc5065-confed-member-wrong-first-segment-no-nlri" => {
-            rfc5065_confed_member_wrong_first_segment_no_nlri_update(stream).await;
+            rfc5065_confed_member_wrong_first_segment_no_nlri_update(stream, cue).await;
         }
         "confederation-id-loop" => confederation_id_loop_update(stream).await,
         "unrecognized-well-known-attribute" => {
-            unrecognized_well_known_attribute_update(stream).await;
+            unrecognized_well_known_attribute_update(stream, cue).await;
         }
         "as-loop-replacement" => {
             replacement_update(
                 stream,
+                cue,
                 &[Asn::new(u32::from(FAULT_PEER_AS)), Asn::new(IRONBGPD_AS)],
                 FAULT_PEER_BGP_ID,
             )
@@ -218,6 +232,7 @@ async fn handle_connection(stream: TcpStream, scenario: String) {
         "invalid-next-hop-replacement" => {
             replacement_update(
                 stream,
+                cue,
                 &[Asn::new(u32::from(FAULT_PEER_AS))],
                 Ipv4Addr::UNSPECIFIED,
             )
@@ -292,7 +307,7 @@ async fn truncated_open(mut stream: TcpStream) {
 
 // ── RFC 7606 malformed UPDATE over a real handshake ────────────────────────
 
-async fn malformed_update_origin(stream: TcpStream) {
+async fn malformed_update_origin(stream: TcpStream, mut cue: Cue) {
     let mut framed = Framed::new(stream, BgpCodec::new());
 
     let Some(Ok(BgpMessage::Open(peer_open))) = framed.next().await else {
@@ -342,11 +357,10 @@ async fn malformed_update_origin(stream: TcpStream) {
     }
     println!("sent clean UPDATE for {TEST_PREFIX}");
 
-    // Give the test a real window to observe the clean route present in
-    // Loc-RIB before it gets withdrawn below — without this, both UPDATEs
-    // could be processed between two of the test's polling ticks, and the
-    // route would never be observably present at all.
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // Until the test has seen the clean route, which the UPDATE below ends.
+    if !cue.hold_until(&mut framed, Some(HOLD_KEEPALIVE)).await {
+        return;
+    }
 
     // A valid `Origin` can't encode an out-of-range value, so this frame
     // can't be built via `UpdateMessage`/`.encode()` — reclaim the raw
@@ -422,7 +436,7 @@ fn keepalive_frame() -> Vec<u8> {
 /// byte, not the value — a normal `PathAttribute::Origin` encode always
 /// emits the correct flags, so this can't be built through the type-safe
 /// encoder either, and gets the same raw-byte hand-roll treatment.
-async fn attribute_flags_conflict_update(stream: TcpStream) {
+async fn attribute_flags_conflict_update(stream: TcpStream, mut cue: Cue) {
     let mut framed = Framed::new(stream, BgpCodec::new());
 
     let Some(Ok(BgpMessage::Open(peer_open))) = framed.next().await else {
@@ -472,9 +486,10 @@ async fn attribute_flags_conflict_update(stream: TcpStream) {
     }
     println!("sent clean UPDATE for {TEST_PREFIX}");
 
-    // Give the test a real window to observe the clean route present in
-    // Loc-RIB before it gets withdrawn below.
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // Until the test has seen the clean route, which the UPDATE below ends.
+    if !cue.hold_until(&mut framed, Some(HOLD_KEEPALIVE)).await {
+        return;
+    }
 
     // A normal encode of `PathAttribute::Origin` always emits the correct
     // flags byte, so this frame can't be built via `UpdateMessage`/`.encode()`
@@ -556,7 +571,7 @@ fn attribute_flags_conflict_frame() -> Vec<u8> {
 /// Same shape as `attribute_flags_conflict_update` — a 3-byte OTC value
 /// can't be built via the type-safe encoder (`PathAttribute::OnlyToCustomer`
 /// always encodes exactly 4 bytes), so this is hand-rolled too.
-async fn malformed_otc_update(stream: TcpStream) {
+async fn malformed_otc_update(stream: TcpStream, mut cue: Cue) {
     let mut framed = Framed::new(stream, BgpCodec::new());
 
     let Some(Ok(BgpMessage::Open(peer_open))) = framed.next().await else {
@@ -606,9 +621,10 @@ async fn malformed_otc_update(stream: TcpStream) {
     }
     println!("sent clean UPDATE for {TEST_PREFIX}");
 
-    // Give the test a real window to observe the clean route present in
-    // Loc-RIB before it gets withdrawn below.
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // Until the test has seen the clean route, which the UPDATE below ends.
+    if !cue.hold_until(&mut framed, Some(HOLD_KEEPALIVE)).await {
+        return;
+    }
 
     let mut stream = framed.into_inner();
     if stream.write_all(&malformed_otc_frame()).await.is_err() {
@@ -678,7 +694,7 @@ fn malformed_otc_frame() -> Vec<u8> {
 /// `NextHop`) instead of carrying an invalid value — no raw-byte hand-rolling
 /// needed, since a missing attribute is expressible through the normal
 /// `UpdateMessage`/encoder path.
-async fn missing_origin_update(stream: TcpStream) {
+async fn missing_origin_update(stream: TcpStream, mut cue: Cue) {
     let mut framed = Framed::new(stream, BgpCodec::new());
 
     let Some(Ok(BgpMessage::Open(peer_open))) = framed.next().await else {
@@ -728,11 +744,10 @@ async fn missing_origin_update(stream: TcpStream) {
     }
     println!("sent clean UPDATE for {TEST_PREFIX}");
 
-    // Give the test a real window to observe the clean route present in
-    // Loc-RIB before it gets withdrawn below — without this, both UPDATEs
-    // could be processed between two of the test's polling ticks, and the
-    // route would never be observably present at all.
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // Until the test has seen the clean route, which the UPDATE below ends.
+    if !cue.hold_until(&mut framed, Some(HOLD_KEEPALIVE)).await {
+        return;
+    }
 
     // RFC 7606 §3(d): same prefix, ORIGIN omitted entirely (AS_PATH and
     // NEXT_HOP still present, so this is unambiguously "missing mandatory
@@ -789,7 +804,7 @@ async fn missing_origin_update(stream: TcpStream) {
 /// just normal `Vec` iteration in the encoder (see the equivalent unit-level
 /// trick in `crates/ironbgp-session/src/message/update.rs`'s
 /// `test_duplicate_mp_reach_nlri_requires_session_reset`).
-async fn duplicate_mp_reach_update(stream: TcpStream) {
+async fn duplicate_mp_reach_update(stream: TcpStream, mut cue: Cue) {
     let mut framed = Framed::new(stream, BgpCodec::new());
 
     let Some(Ok(BgpMessage::Open(peer_open))) = framed.next().await else {
@@ -835,14 +850,10 @@ async fn duplicate_mp_reach_update(stream: TcpStream) {
     }
     println!("session established");
 
-    // Give the e2e test a real window to observe the fault peer's session
-    // as Established (via gRPC) before the fault below resets it — without
-    // this, "session reached Established" and "session got reset" could
-    // both happen faster than the test's own polling could ever observe
-    // the intermediate Established state, letting a broken fix produce a
-    // false pass (never confirmed Established, so "not Established" is
-    // trivially and vacuously true from the very first poll).
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // Until the test has seen this session as Established, which the UPDATE below ends.
+    if !cue.hold_until(&mut framed, Some(HOLD_KEEPALIVE)).await {
+        return;
+    }
 
     // IPv4 unicast content (not IPv6) deliberately: this scenario's fault
     // peer never negotiates the IPv6 MultiProtocol capability (its OPEN
@@ -1164,7 +1175,7 @@ async fn role_differing_duplicates_open(stream: TcpStream) {
 /// 7606 §3(e) reclassifies this as treat-as-withdraw — the session must stay
 /// Established. Same shape as `missing_origin_update`: fully expressible via
 /// `AsPath`/`AsPathSegment`, no hand-rolling needed.
-async fn rfc5065_confed_segment_with_nlri_update(stream: TcpStream) {
+async fn rfc5065_confed_segment_with_nlri_update(stream: TcpStream, mut cue: Cue) {
     let mut framed = Framed::new(stream, BgpCodec::new());
 
     let Some(Ok(BgpMessage::Open(peer_open))) = framed.next().await else {
@@ -1214,9 +1225,10 @@ async fn rfc5065_confed_segment_with_nlri_update(stream: TcpStream) {
     }
     println!("sent clean UPDATE for {TEST_PREFIX}");
 
-    // Give the test a real window to observe the clean route present in
-    // Loc-RIB before it gets withdrawn below.
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // Until the test has seen the clean route, which the UPDATE below ends.
+    if !cue.hold_until(&mut framed, Some(HOLD_KEEPALIVE)).await {
+        return;
+    }
 
     // RFC 5065 §5 condition 1: a leading AS_CONFED_SEQUENCE segment from an
     // External peer is malformed. Well-formed as a wire message — the fault
@@ -1272,7 +1284,7 @@ async fn rfc5065_confed_segment_with_nlri_update(stream: TcpStream) {
 /// to withdraw, so this must instead reset the session with a
 /// `MalformedAsPath` NOTIFICATION. Same shape as `duplicate_mp_reach_update`:
 /// keep sending our own KEEPALIVEs and watch for the peer's NOTIFICATION.
-async fn rfc5065_confed_segment_no_nlri_update(stream: TcpStream) {
+async fn rfc5065_confed_segment_no_nlri_update(stream: TcpStream, mut cue: Cue) {
     let mut framed = Framed::new(stream, BgpCodec::new());
 
     let Some(Ok(BgpMessage::Open(peer_open))) = framed.next().await else {
@@ -1304,9 +1316,10 @@ async fn rfc5065_confed_segment_no_nlri_update(stream: TcpStream) {
     }
     println!("session established");
 
-    // Give the test a real window to observe Established before the fault
-    // below resets it.
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // Until the test has seen this session as Established, which the UPDATE below ends.
+    if !cue.hold_until(&mut framed, Some(HOLD_KEEPALIVE)).await {
+        return;
+    }
 
     let malformed_no_nlri = UpdateMessage {
         withdrawn: vec![],
@@ -1376,7 +1389,10 @@ async fn rfc5065_confed_segment_no_nlri_update(stream: TcpStream) {
 /// `AS_SEQUENCE` as the first segment instead — malformed per condition 2.
 /// Since the UPDATE carries reachable NLRI, RFC 7606 §3(e) reclassifies
 /// this as treat-as-withdraw — the session must stay Established.
-async fn rfc5065_confed_member_wrong_first_segment_with_nlri_update(stream: TcpStream) {
+async fn rfc5065_confed_member_wrong_first_segment_with_nlri_update(
+    stream: TcpStream,
+    mut cue: Cue,
+) {
     let mut framed = Framed::new(stream, BgpCodec::new());
 
     let Some(Ok(BgpMessage::Open(peer_open))) = framed.next().await else {
@@ -1426,9 +1442,10 @@ async fn rfc5065_confed_member_wrong_first_segment_with_nlri_update(stream: TcpS
     }
     println!("sent clean UPDATE (leading AS_CONFED_SEQUENCE) for {TEST_PREFIX}");
 
-    // Give the test a real window to observe the clean route present in
-    // Loc-RIB before it gets withdrawn below.
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // Until the test has seen the clean route, which the UPDATE below ends.
+    if !cue.hold_until(&mut framed, Some(HOLD_KEEPALIVE)).await {
+        return;
+    }
 
     // RFC 5065 §5 condition 2: an ordinary AS_SEQUENCE as the first segment
     // from a confed-member peer is malformed. Well-formed as a wire message
@@ -1480,7 +1497,7 @@ async fn rfc5065_confed_member_wrong_first_segment_with_nlri_update(stream: TcpS
 /// announced NLRI at all. RFC 7606 §5.2: treat-as-withdraw would be a no-op
 /// with no NLRI to withdraw, so this must instead reset the session with a
 /// `MalformedAsPath` NOTIFICATION.
-async fn rfc5065_confed_member_wrong_first_segment_no_nlri_update(stream: TcpStream) {
+async fn rfc5065_confed_member_wrong_first_segment_no_nlri_update(stream: TcpStream, mut cue: Cue) {
     let mut framed = Framed::new(stream, BgpCodec::new());
 
     let Some(Ok(BgpMessage::Open(peer_open))) = framed.next().await else {
@@ -1512,9 +1529,10 @@ async fn rfc5065_confed_member_wrong_first_segment_no_nlri_update(stream: TcpStr
     }
     println!("session established");
 
-    // Give the test a real window to observe Established before the fault
-    // below resets it.
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // Until the test has seen this session as Established, which the UPDATE below ends.
+    if !cue.hold_until(&mut framed, Some(HOLD_KEEPALIVE)).await {
+        return;
+    }
 
     let malformed_no_nlri = UpdateMessage {
         withdrawn: vec![],
@@ -1671,6 +1689,7 @@ async fn confederation_id_loop_update(stream: TcpStream) {
 /// still supersedes the first route, which must therefore leave service.
 async fn replacement_update(
     stream: TcpStream,
+    mut cue: Cue,
     replacement_path: &[Asn],
     replacement_next_hop: Ipv4Addr,
 ) {
@@ -1720,9 +1739,10 @@ async fn replacement_update(
     }
     println!("sent clean UPDATE for {TEST_PREFIX}");
 
-    // Give the test a real window to observe the clean route in Loc-RIB
-    // before the replacement removes it.
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // Until the test has seen the clean route, which the UPDATE below ends.
+    if !cue.hold_until(&mut framed, Some(HOLD_KEEPALIVE)).await {
+        return;
+    }
 
     let replacement = announce(replacement_path.to_vec(), replacement_next_hop);
     if framed.send(BgpMessage::Update(replacement)).await.is_err() {
@@ -1763,7 +1783,7 @@ async fn replacement_update(
 /// silently accepted as `PathAttribute::Unknown` the way an unrecognized
 /// *optional* attribute would be.
 #[allow(clippy::too_many_lines)]
-async fn unrecognized_well_known_attribute_update(stream: TcpStream) {
+async fn unrecognized_well_known_attribute_update(stream: TcpStream, mut cue: Cue) {
     /// Optional bit clear, Transitive bit set — "well-known" per RFC 4271
     /// §4.3's flag semantics. Matches the flags used by
     /// `ironbgp-session`'s own
@@ -1803,10 +1823,10 @@ async fn unrecognized_well_known_attribute_update(stream: TcpStream) {
     }
     println!("session established");
 
-    // Give the e2e test a real window to observe this session as
-    // Established (via gRPC) before the fault below resets it — same
-    // reasoning as `duplicate_mp_reach_update`'s identical sleep.
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // Until the test has seen this session as Established, which the UPDATE below ends.
+    if !cue.hold_until(&mut framed, Some(HOLD_KEEPALIVE)).await {
+        return;
+    }
 
     let update = UpdateMessage {
         withdrawn: vec![],

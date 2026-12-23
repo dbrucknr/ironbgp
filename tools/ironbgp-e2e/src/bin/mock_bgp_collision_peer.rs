@@ -45,7 +45,7 @@
 
 #![forbid(unsafe_code)]
 
-use ironbgp_e2e::keepalive_every;
+use ironbgp_e2e::{cue::Cue, keepalive_every};
 use std::net::Ipv4Addr;
 use std::time::Duration;
 
@@ -84,6 +84,7 @@ async fn main() {
         .next()
         .expect("usage: mock_bgp_collision_peer <ironbgpd-dial-target> <scenario>");
 
+    let cue = Cue::listen().await;
     let listener = TcpListener::bind("0.0.0.0:179").await.expect("bind :179");
     println!("mock_bgp_collision_peer ({scenario}) listening on :179, will dial {ironbgpd_target}");
 
@@ -120,7 +121,7 @@ async fn main() {
             collision_scenario(framed1, &ironbgpd_target, BGP_ID_HIGHER, true).await;
         }
         "gr-established-override" => {
-            gr_established_override(framed1, &ironbgpd_target).await;
+            gr_established_override(framed1, &ironbgpd_target, cue).await;
         }
         other => panic!("unknown scenario: {other}"),
     }
@@ -162,13 +163,18 @@ async fn collision_scenario(
     }
     println!("connection #1: sent our OPEN (bgp_id={bgp_id}); withholding KEEPALIVE");
 
-    // Give ironbgpd's own event loop time to process our OPEN and
-    // transition to OpenConfirm (peer_bgp_id now known) before we dial in —
-    // otherwise ironbgpd might still be in OpenSent, where an unknown
-    // peer_bgp_id makes it conservatively adopt any incoming connection
-    // regardless of BGP ID, rather than deciding via the comparison under
-    // test here.
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    // ironbgpd answers a valid OPEN with a KEEPALIVE as it enters OpenConfirm
+    // (RFC 4271 §8.2.2, OpenSent, Event 19). Dial only then: in OpenSent it
+    // does not know our BGP ID yet, and adopts any incoming connection
+    // instead of deciding by the comparison under test.
+    loop {
+        match framed1.next().await {
+            Some(Ok(BgpMessage::Keepalive)) => break,
+            Some(Ok(_)) => {}
+            _ => return,
+        }
+    }
+    println!("connection #1: ironbgpd is in OpenConfirm");
 
     println!("dialing {ironbgpd_target} for connection #2");
     let stream2 = TcpStream::connect(ironbgpd_target)
@@ -231,16 +237,10 @@ async fn collision_scenario(
             Some(other) => println!("connection #2: unexpected response: {other:?}"),
         }
 
-        // Complete the handshake on connection #1 instead.
+        // Complete the handshake on connection #1 instead: ironbgpd's own
+        // KEEPALIVE has already arrived.
         if framed1.send(BgpMessage::Keepalive).await.is_err() {
             return;
-        }
-        loop {
-            match framed1.next().await {
-                Some(Ok(BgpMessage::Keepalive)) => break,
-                Some(Ok(_)) => {}
-                _ => return,
-            }
         }
         println!("connection #1: established (mock's lower BGP ID loses the collision)");
         hold_open(framed1).await;
@@ -252,7 +252,11 @@ async fn collision_scenario(
 /// produced — ironbgpd's own TCP stack sees nothing wrong), and dials a
 /// fresh connection #2, again advertising GracefulRestart. Per the fix,
 /// ironbgpd must silently adopt connection #2 with no NOTIFICATION.
-async fn gr_established_override(mut framed1: Framed<TcpStream, BgpCodec>, ironbgpd_target: &str) {
+async fn gr_established_override(
+    mut framed1: Framed<TcpStream, BgpCodec>,
+    ironbgpd_target: &str,
+    mut cue: Cue,
+) {
     // RFC 4724 §3: the family list (not just the bare capability) is what
     // tells the receiving speaker which AFI/SAFIs it should actually retain
     // routes for — an empty list means "GR-negotiated but nothing declared
@@ -304,9 +308,11 @@ async fn gr_established_override(mut framed1: Framed<TcpStream, BgpCodec>, ironb
     }
     println!("connection #1: announced {GR_TEST_PREFIX}");
 
-    // Give the test a window to observe the route installed before the
-    // abandon-and-redial cycle below.
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    // Until the test has seen the route, before the abandon-and-redial cycle
+    // below. The hold time is zero, so no KEEPALIVEs.
+    if !cue.hold_until(&mut framed1, None).await {
+        return;
+    }
 
     // Abandon connection #1 without closing it: move it into a task that
     // never touches it again. Dropping the stream here would send a FIN,

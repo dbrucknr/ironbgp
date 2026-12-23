@@ -1054,8 +1054,8 @@ with every other network on the host; the fixed pools keep test networks apart f
 - The per-family `*_test_subnet(test_id)` helpers are gone; addresses come from
   `DockerNetwork::subnet()`.
 - A network left behind by a killed test keeps its subnet; later tests pass over it.
-- Whole-test retries are not a remedy for setup collisions. The e2e retry in
-  `.config/nextest.toml` stays for the host-port race it documents.
+- Whole-test retries are not a remedy for setup collisions. The e2e retry that stayed for
+  a race for host ports is gone too: Docker now chooses those (issue #598).
 
 ## ADR-023 — Automatic restarts: a damped IdleHoldTimer, bounded per RFC 4486 §4
 

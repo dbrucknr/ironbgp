@@ -27,7 +27,7 @@ failures. `just e2e` rebuilds for you; a bare `cargo nextest run` does not.
 | `cargo nextest list -p ironbgp-e2e --test origination` | Test names in `tools/ironbgp-e2e/tests/origination.rs` |
 | `cargo nextest run -p ironbgp-e2e --test origination` | One test file |
 | `cargo nextest run -p ironbgp-e2e --test origination originated_route_appears_in_rib` | One test |
-| `NEXTEST_RETRIES=0 cargo nextest run -p ironbgp-e2e --test <file> --no-fail-fast` | No retries, so a flaky pass cannot hide a failure. `ironbgp-e2e` otherwise gets 2 retries for a known host-port race (`.config/nextest.toml`) |
+| `cargo nextest run -p ironbgp-e2e --test <file> --no-fail-fast` | One file, continuing after a failure. A failed test is not retried (`.config/nextest.toml`): find out why it failed |
 
 ## Against images of your own
 
@@ -43,7 +43,7 @@ GoBGP, BIRD, FRR and each mock peer) under it:
 export IRONBGP_E2E_IMAGE_TAG="lane-$(git rev-parse --short HEAD)"
 just e2e-images
 just e2e-image-ids      # record the image IDs with the result
-NEXTEST_RETRIES=0 cargo nextest run -p ironbgp-e2e --test unknown_transitive_attribute --no-fail-fast
+cargo nextest run -p ironbgp-e2e --test unknown_transitive_attribute --no-fail-fast
 ```
 
 Each test also logs the ID of every image it resolves, as
@@ -59,7 +59,7 @@ others (the full list is `IMAGES` in `tools/ironbgp-e2e/src/images.rs`):
 ```sh
 tag="ironbgp-e2e-$(git rev-parse --short HEAD):latest"
 docker build --target ironbgpd -f tools/ironbgp-e2e/Dockerfile.ironbgpd -t "$tag" .
-IRONBGP_E2E_DAEMON_IMAGE="$tag" NEXTEST_RETRIES=0 \
+IRONBGP_E2E_DAEMON_IMAGE="$tag" \
   cargo nextest run -p ironbgp-e2e --test originated_next_hop_receivers --no-fail-fast
 ```
 
