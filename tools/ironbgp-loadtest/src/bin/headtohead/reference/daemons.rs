@@ -187,8 +187,8 @@ fn frr(peers: &[(Link, u32)], policy: Policy) -> String {
 
 /// - `external-compare-router-id`: without it `GoBGP` keeps the older of two
 ///   external routes, as FRR does.
-/// - `treat-as-withdraw`: without it `GoBGP` resets the session for every
-///   malformed attribute, as before RFC 7606.
+/// - `treat-as-withdraw`: `GoBGP`'s setting for RFC 7606. With it `false`,
+///   4.12.0 gave the same result in every scenario (2026-12-23).
 fn gobgp(peers: &[(Link, u32)], policy: Policy) -> String {
     let mut c = format!(
         "[global.config]\n  as = {DAEMON_AS}\n  router-id = \"10.255.255.2\"\n  port = {PORT}\n\

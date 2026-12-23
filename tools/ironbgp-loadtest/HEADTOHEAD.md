@@ -631,7 +631,7 @@ stream) run every time and must be reported as differences.
 |---|---|---|
 | FRR | `bgp bestpath compare-routerid` | keeps the oldest of two external routes (RFC 5004) and never compares identifiers |
 | GoBGP | `external-compare-router-id = true` | the same |
-| GoBGP | `treat-as-withdraw = true` per neighbour | resets the session for a malformed attribute, as before RFC 7606 |
+| GoBGP | `treat-as-withdraw = true` per neighbour | nothing changed: with `false`, 4.12.0 gave the same result in every malformed-attribute scenario; set to state the intent |
 | FRR | `no bgp ebgp-requires-policy` | sends and accepts nothing without a policy (RFC 8212) |
 | ironbgpd | `import_default` and `export_default` `"accept"` | the same (RFC 8212) |
 | ironbgpd | `local_ipv6` | no IPv6 next hop for a session over IPv4 |
