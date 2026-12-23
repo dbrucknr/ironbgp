@@ -18,14 +18,17 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use ironbgp_rib::oracle::NextHopOracle;
-use ironbgp_rib::{BestPathChange, Route, RouteBuilder};
+use ironbgp_rib::{BestPathChange, PeerId, Route, RouteBuilder};
 use ironbgp_session::message::{MpReachNlri, MpUnreachNlri, PathAttribute, Prefix, UpdateMessage};
 use ironbgp_types::{AfiSafi, AsPath, Asn, IpAddress, NextHop, Nlri, Origin, PeerType};
 use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 
 use super::DaemonState;
+use super::displaced::Displacements;
+use super::family_gate::SUMMARY_INTERVAL;
 use super::last_feasible_tests::{AS_A, PEER_A, established, n4, n6};
 use super::mutants::{Mutant, activate};
 use super::tests::{RecordingFib, with_recording_fib};
@@ -459,4 +462,30 @@ fn displacements_are_logged_in_a_bounded_number_of_lines() {
     });
     assert_eq!(counted, [1000, 0]);
     assert_eq!(logged, [(nlris[0].to_string(), PEER_A.to_string())]);
+}
+
+/// After the first line a peer and family get one line per interval, with the
+/// number of prefixes since the last one, so no displacement goes unreported.
+#[test]
+fn later_displacements_are_summarised_with_their_number() {
+    let nlri = |i: u32| Nlri::new(Ipv4Addr::from(0x0a00_0000 + (i << 8)), 24).unwrap();
+    let peer = PeerId::from(IpAddr::V4(PEER_A));
+    let start = Instant::now();
+    let mut displacements = Displacements::default();
+    let (lines, _guard) = crate::log_capture::capture("warn".into());
+    let mut report = |i, after| {
+        displacements.report(AfiSafi::IPV4_UNICAST, &[(nlri(i), peer)], start + after);
+    };
+    report(0, Duration::ZERO);
+    report(1, SUMMARY_INTERVAL / 2);
+    report(2, SUMMARY_INTERVAL);
+    // The next interval starts at the summary.
+    report(3, SUMMARY_INTERVAL + SUMMARY_INTERVAL / 2);
+
+    let lines = lines.lines();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    let field = |name| lines[1].field(name).unwrap_or_default();
+    assert_eq!(field("prefixes"), "2");
+    assert_eq!(field("last_prefix"), nlri(2).to_string());
+    assert_eq!(field("peer"), PEER_A.to_string());
 }

@@ -2542,6 +2542,50 @@ mod tests {
             super::super::process_batch(writer, table, book, v4, HashMap::new()).await;
         }
 
+        /// A route whose next hop is lost is removed from the kernel. If that
+        /// fails the kernel still forwards on it, so the failure is counted
+        /// and the prefix stays outstanding, which readiness reports.
+        #[test]
+        fn a_removal_that_fails_when_the_next_hop_is_lost_is_reported() {
+            use crate::supervision::fib::{FibFailures, ObservedFibWriter};
+
+            let table = Table::default();
+            table.route(NEXT_HOP, "10.0.0.9");
+            let failures = FibFailures::default();
+            let observed = |writer| ObservedFibWriter {
+                writer,
+                failures: failures.clone(),
+            };
+            let (works, _) = MockFibWriter::new();
+            let (fails, _) = MockFibWriter::failing_all();
+            let (works, fails) = (observed(works), observed(fails));
+            let mut book = RouteBook::default();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let mut write = |writer| {
+                let batch = install_v4("10.0.0.0/8");
+                let write =
+                    super::super::process_batch(writer, &table, &mut book, batch, HashMap::new());
+                super::capture(|| drop(runtime.block_on(write)))
+            };
+            let removals_failed = |snap| match super::fib_failure_counter(&snap, "ipv4", "withdraw")
+            {
+                Some(super::DebugValue::Counter(n)) => *n,
+                None => 0,
+                Some(other) => panic!("a counter, not {other:?}"),
+            };
+
+            assert_eq!(removals_failed(write(&works)), 0);
+            assert_eq!(failures.describe(), None, "installed");
+            table.lose(NEXT_HOP);
+            assert_eq!(removals_failed(write(&fails)), 1);
+            assert_eq!(
+                failures.describe().as_deref(),
+                Some("1 prefixes not applied to the kernel")
+            );
+        }
+
         #[tokio::test]
         async fn the_kernel_is_given_the_immediate_next_hop_of_both_families() {
             let (writer, calls) = MockFibWriter::new();
