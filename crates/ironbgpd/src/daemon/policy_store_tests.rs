@@ -319,7 +319,11 @@ async fn removing_a_dynamic_peer_removes_its_stored_policy() {
     let path = dir.path().join("dynamic_peers.toml");
     let state = start(config(""), &path);
     let dynamic: IpAddr = DYNAMIC.parse().unwrap();
-    run_commands(&state, vec![DaemonCommand::AddPeer(dynamic_peer("accept"))]).await;
+    run_commands(
+        &state,
+        vec![DaemonCommand::add_peer(dynamic_peer("accept"))],
+    )
+    .await;
     change_policy(
         &state,
         dynamic,

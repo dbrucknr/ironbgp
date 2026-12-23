@@ -7,12 +7,14 @@
 //! administrative intervention".
 
 use std::net::{IpAddr, Ipv4Addr};
+use std::time::Duration;
 
 use ironbgp_session::message::{PathAttribute, UpdateMessage};
 use ironbgp_session::transport::{SessionCommand, TerminationReason};
 use ironbgp_types::{AsPath, Asn, Nlri, Origin, PeerType};
 use tokio::sync::mpsc;
 
+use super::prefix_restarts::RUN_ENDS_AFTER;
 use super::startup_gate::StartupGate;
 use super::{DaemonState, StartPeerError, handle_session_terminated};
 use crate::config::PeerConfig;
@@ -68,6 +70,15 @@ fn exceed_once(state: &mut DaemonState) {
     handle_session_terminated(state, PEER, TerminationReason::OperatorStop);
 }
 
+/// A session that has been Established for `up` when it exceeds its limit.
+/// Needs a paused clock.
+async fn exceed_after(state: &mut DaemonState, up: Duration) {
+    state.on_established(PEER, PEER_IP, PeerType::External, 65002, 90, &[], None);
+    tokio::time::advance(up).await;
+    assert!(state.on_route_update(PEER, over_the_limit()).is_some());
+    handle_session_terminated(state, PEER, TerminationReason::OperatorStop);
+}
+
 fn timed_hold(state: &mut DaemonState) -> bool {
     state.max_prefix_idle.remove(&PEER).is_some()
 }
@@ -103,6 +114,68 @@ fn a_session_lost_for_another_reason_starts_the_count_again() {
     assert!(timed_hold(&mut state), "a new run of restarts");
     exceed_once(&mut state);
     assert!(state.max_prefix_latched.contains(&PEER));
+}
+
+/// Issue #737. What is bounded is "the number of consecutive automatic
+/// retries" (RFC 4486 §4). A retry whose session then ran normally for 30 days
+/// succeeded, so the next one is not consecutive with it, however often that
+/// happens.
+#[tokio::test(start_paused = true)]
+async fn overruns_months_apart_are_not_consecutive() {
+    const MONTH: Duration = Duration::from_secs(30 * 24 * 3600);
+    let mut state = state(&peer(Some(2), Some(30)));
+    for month in 1..=12 {
+        exceed_after(&mut state, MONTH).await;
+        assert!(timed_hold(&mut state), "month {month}");
+        assert!(!state.max_prefix_latched.contains(&PEER), "month {month}");
+    }
+    // The run that starts now is bounded as before: the last restart above is
+    // its first.
+    exceed_after(&mut state, Duration::ZERO).await;
+    assert!(timed_hold(&mut state));
+    exceed_after(&mut state, Duration::ZERO).await;
+    assert!(state.max_prefix_latched.contains(&PEER));
+}
+
+/// A peer whose table is over the limit is held down, although each of its
+/// sessions reaches Established, and stays there while a slow peer sends that
+/// table: 10 minutes here, many times the 60 s that make a session stable for
+/// `IdleHoldTime` damping. Nor does time spent held down between two sessions
+/// count, here longer than a session would have to last.
+#[tokio::test(start_paused = true)]
+async fn a_peer_over_its_limit_after_every_restart_is_held_down() {
+    let mut state = state(&peer(Some(3), Some(30)));
+    for restart in 1..=3 {
+        exceed_after(&mut state, Duration::from_secs(600)).await;
+        assert!(timed_hold(&mut state), "restart {restart}");
+        tokio::time::advance(2 * RUN_ENDS_AFTER).await;
+    }
+    exceed_after(&mut state, Duration::from_secs(600)).await;
+    assert!(!timed_hold(&mut state));
+    assert!(state.max_prefix_latched.contains(&PEER));
+}
+
+/// The session in between need not end by the limit: one that recovered and
+/// was then stopped by the daemon (`OperatorStop`, which by itself says nothing
+/// about the run) ends the run too. One stopped early does not.
+#[tokio::test(start_paused = true)]
+async fn a_recovered_session_ends_the_run_however_it_ends() {
+    for (up, held_down) in [(RUN_ENDS_AFTER, false), (Duration::from_secs(600), true)] {
+        let mut state = state(&peer(Some(1), Some(30)));
+        exceed_after(&mut state, Duration::ZERO).await;
+        assert!(timed_hold(&mut state));
+
+        state.on_established(PEER, PEER_IP, PeerType::External, 65002, 90, &[], None);
+        tokio::time::advance(up).await;
+        handle_session_terminated(&mut state, PEER, TerminationReason::OperatorStop);
+
+        exceed_after(&mut state, Duration::ZERO).await;
+        assert_eq!(
+            state.max_prefix_latched.contains(&PEER),
+            held_down,
+            "{up:?}"
+        );
+    }
 }
 
 /// `automatic_retry_limit = 0` keeps the old behaviour: restarts without end.

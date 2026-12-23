@@ -25,7 +25,8 @@ use std::{
 
 use ironbgp_e2e::{
     ContainerGuard, FibHarness, HARNESS_DAEMON_USER, IMAGE_CONFIG_PATH, IRONBGPD_IMAGE,
-    alloc_test_id, docker_output, image_reference, wait_for_kernel_route, wait_for_route,
+    alloc_test_id, docker_output, docker_run, image_reference, wait_for_kernel_route,
+    wait_for_route,
 };
 use tempfile::TempDir;
 
@@ -127,19 +128,10 @@ fn start_shipped_daemon(options: &[&str]) -> (ContainerGuard, TempDir) {
         "--volume={}:{IMAGE_CONFIG_PATH}:ro",
         config.to_str().expect("UTF-8 path")
     );
-    let output = Command::new("docker")
-        .args(["run", "--detach", "--network=none", "--name", &name])
-        .args(options)
-        .args([volume.as_str(), &image, IMAGE_CONFIG_PATH])
-        .output()
-        .expect("docker run");
-    assert!(
-        output.status.success(),
-        "docker run {options:?}: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let container = ContainerGuard(String::from_utf8_lossy(&output.stdout).trim().to_owned());
-    (container, dir)
+    let mut args = vec!["--network=none", "--name", &name];
+    args.extend(options);
+    args.extend([volume.as_str(), &image, IMAGE_CONFIG_PATH]);
+    (docker_run(&args), dir)
 }
 
 /// A hexadecimal capability set from a `/proc/<pid>/status` line.
@@ -161,30 +153,46 @@ const JEMALLOC_THREAD: &str = "jemalloc_bg_thd";
 /// effective and permitted sets measured against its bounding set.
 /// Capabilities belong to a thread, so a daemon that raised them only in
 /// its main thread, or after the runtime started its workers, fails here.
+///
+/// All threads are read by one command in the container. The runtime ends a
+/// blocking thread that has been idle for 10 s, so one that was listed can be
+/// gone before it is read, all the more with a `docker exec` for each (#598).
+/// Such a thread is left out; one that exists but cannot be read fails.
 fn assert_every_thread(container: &str, options: &[&str], expected_effective: u64) {
-    let threads = docker_output(container, &["sh", "-c", "ls /proc/1/task"]);
-    let threads: Vec<&str> = threads.split_whitespace().collect();
+    let threads = docker_output(
+        container,
+        &[
+            "sh",
+            "-c",
+            "for t in /proc/1/task/*; do
+                 read=$(cat $t/comm $t/status) || [ -d $t ] || continue
+                 printf '@thread %s\\n%s\\n' ${t##*/} \"$read\"
+             done",
+        ],
+    );
     let mut workers = 0;
-    for thread in &threads {
-        let task = format!("/proc/1/task/{thread}");
-        let name = docker_output(container, &["cat", &format!("{task}/comm")]);
-        let name = name.trim();
+    let mut main_thread = false;
+    for block in threads.split("@thread ").skip(1) {
+        let mut lines = block.splitn(3, '\n');
+        let thread = lines.next().unwrap_or_default();
+        let name = lines.next().unwrap_or_default();
+        let status = lines.next().unwrap_or_default();
         workers += usize::from(name == "tokio-rt-worker");
-        let status = docker_output(container, &["cat", &format!("{task}/status")]);
+        main_thread |= thread == "1";
         for field in ["Uid:", "Gid:"] {
             let ids: Vec<&str> = status
                 .lines()
                 .find_map(|l| l.strip_prefix(field))
-                .unwrap_or_else(|| panic!("no {field}"))
+                .unwrap_or_else(|| panic!("thread {thread}: no {field} in {block:?}"))
                 .split_whitespace()
                 .collect();
             // Real, effective, saved and filesystem IDs.
             assert_eq!(ids, ["10179"; 4], "{options:?}: thread {thread}'s {field}");
         }
-        let bounding = capability_set(&status, "CapBnd:");
+        let bounding = capability_set(status, "CapBnd:");
         let used = bounding & (CAP_NET_BIND_SERVICE | CAP_NET_ADMIN);
-        let effective = capability_set(&status, "CapEff:");
-        let permitted = capability_set(&status, "CapPrm:");
+        let effective = capability_set(status, "CapEff:");
+        let permitted = capability_set(status, "CapPrm:");
         assert_eq!(
             permitted, used,
             "{options:?}: thread {thread} ({name})'s permitted set (bounding {bounding:#x})"
@@ -202,6 +210,7 @@ fn assert_every_thread(container: &str, options: &[&str], expected_effective: u6
             "{options:?}: thread {thread} ({name})'s effective set"
         );
     }
+    assert!(main_thread, "{options:?}: no main thread in {threads:?}");
     assert!(workers > 0, "{options:?}: no runtime worker in {threads:?}");
 }
 

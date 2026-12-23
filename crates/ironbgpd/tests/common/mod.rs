@@ -316,6 +316,9 @@ impl Site {
             }
         };
         command.arg(self.config()).env("RUST_LOG", self.log_filter);
+        // It writes its heap profile to the working directory.
+        #[cfg(feature = "dhat-heap")]
+        command.current_dir(self.dir.path());
         command
     }
 

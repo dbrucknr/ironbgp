@@ -57,7 +57,7 @@ delay after a failure in `OpenConfirm`.
 | With `ttl_security_hops`: the TCP connection opens but nothing more happens, and `TCPMinTTLDrop` in `/proc/net/netstat` rises | The router's packets arrive below `256 − ttl_security_hops`: it is farther away than configured, or it does not send at 255 (GTSM not configured on its side) | Configure GTSM on both ends with the same hop count |
 | Log: `not connecting: the session's TTL could not be set`, or `rejecting incoming connection: the session's TTL could not be set on it` | The kernel refused `IP_TTL` or `IP_MINTTL` | The error is in the line |
 | Debug log: `rejected inbound BGP connection from unknown peer` | A router connects from an address no `[[peers]]` entry has | Configure the peer by the address the router connects from |
-| Log: `rejecting inbound BGP connection: …` | An inbound connection was refused, for the reason given (for example its TCP MD5 key) | Read the reason |
+| Log: `rejecting inbound BGP connection: …` | An inbound connection was refused, for the reason given (for example its TCP MD5 key). Only the first five in an hour are logged one by one; `ironbgp_session_connections_refused_total` counts them all | Read the reason |
 | Log mentions `BGP collision` | Both sides dialled at once; RFC 4271 §6.8 keeps one connection. Normal and transient | Only a problem if it repeats; then compare `bgp_id` on both ends |
 | Log: `max-prefix: no max_prefixes_restart configured, so the session stays down until StartPeer, …`, or `held down after max-prefix — rejecting session` | The peer sent more prefixes than `max_prefixes_v4`/`_v6` allow, and the session is held down | Find out why it sent them. Then `StartPeer` (gRPC) or restart the daemon ([Configuration](configuration.md#a-prefix-limit-on-peers-you-dont-expect-routes-from)) |
 | Log: `the peer keeps refusing the session with a Cease; no more automatic restarts until the session is started again (RFC 4486 §4)` | The router refused the session with a Cease `automatic_retry_limit` times in a row (for example it was administratively shut down) | Once the router accepts again, `StartPeer`. Consider `automatic_retry_limit` for planned maintenance windows ([Automatic restarts](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#automatic-restarts)) |
@@ -170,25 +170,12 @@ count and room left.
 
 ## A watch stream ends with "fell behind"
 
-A client of `WatchPeers` (or `ironbgp watch peers`) gets the error
-`watch stream fell behind; reconnect to receive a fresh snapshot` with gRPC
-status `DATA_LOSS`, and the stream ends. `ironbgpd_watch_lagged_total{stream="peers"}`
-counts these.
-
-The daemon keeps the last 1024 peer changes for its watchers. A reader that
-falls further behind would have a wrong view from then on, so the stream is
-ended rather than continued with a gap.
-
-`WatchRoutes` does not end this way: a slow reader is sent each changed
-prefix as it is when the reader gets to it, and catches up
-([ADR-083](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-083--a-watchroutes-subscriber-is-owed-prefixes-not-events-and-is-never-cut-off-for-being-slow)).
-How far behind route watchers are is `ironbgpd_watch_routes_pending_prefixes`.
-
-Fix: open a new stream and rebuild the view from its snapshot (the `Current`
-events up to `EndInitial`); never patch the old view. A stream is not a
-durable log and cannot be resumed. To make it rarer, read the stream without
-blocking on other work. Details:
-[crates/ironbgp-client/README.md](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgp-client/README.md).
+Only a daemon from before 2026-12-23 does this: it ended a `WatchPeers` stream
+(or `ironbgp watch peers`) with `DATA_LOSS` when the reader was more than 1024
+signals behind, and every route change was a signal. Reconnect, and upgrade the
+daemon. A slow reader of either watch stream now catches up: it is sent each
+changed peer or prefix as it is when it reads. How far behind route watchers are
+is `ironbgpd_watch_routes_pending_prefixes`.
 
 ## Still stuck
 

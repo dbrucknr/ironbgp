@@ -172,6 +172,9 @@ pub(crate) enum Mutant {
     /// A withdrawal of IPv4 originated routes, single or batch, does nothing:
     /// the routes stay originated, selected and advertised.
     Ipv4OriginatedWithdrawalIgnored,
+    /// The best-path change an IPv4 origination makes does not reach the FIB,
+    /// as before #323: the learned route it displaced stays installed.
+    Ipv4OriginationSkipsFib,
     /// Originated routes are not interned (ADR-025): each keeps its own
     /// attribute set (counted-cost).
     OriginationNotInterned,
@@ -364,6 +367,12 @@ pub(crate) enum Mutant {
     /// need not send (export-rejected, unchanged) leaves nothing for sending,
     /// so what is pending waits for the rest of the walk.
     WalkStepsStarveSending,
+
+    // daemon/refused_routes.rs
+    /// Refused routes write a line for every UPDATE.
+    RefusedUnbounded,
+    /// Refused routes are not counted in the metric.
+    RefusedUncounted,
 
     // daemon/replay.rs
     /// `CompleteReplay` queues the released sessions' first-OPEN capabilities

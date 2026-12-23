@@ -125,6 +125,12 @@ pub(crate) struct DaemonState {
     /// The same rate limit, with the same lifecycle, for announced prefixes
     /// ignored as semantically incorrect (RFC 4271 §6.3, `IgnoredNlri`).
     pub(crate) ignored_nlri_log: super::family_gate::DiscardLog,
+    /// The same rate limit for announced routes refused for a fault of the
+    /// UPDATE's (#651). Kept until the peer is removed, not per session, so a
+    /// peer gets no new lines by reconnecting. In a mutex of its own because
+    /// the heartbeat takes the summaries that are due under the read lock.
+    pub(crate) refused_log:
+        std::sync::Mutex<super::family_gate::DiscardLog<super::refused_routes::Reason>>,
     /// Each configured peer's Adj-RIB gauges, made at its first count and
     /// dropped when it is removed (`sync_received`, #522).
     pub(crate) rib_gauges: PeerMap<crate::metrics::PeerRibGauges>,
@@ -296,9 +302,11 @@ pub(crate) struct DaemonState {
     pub(crate) route_watchers: super::route_watch::RouteWatchers,
     /// Broadcast channel for peer session state changes.
     ///
-    /// `WatchPeers` gRPC handlers subscribe at call time. One that falls
-    /// more than 1024 events behind ends with `DATA_LOSS` and must
-    /// reconnect for a fresh snapshot (`ironbgpd_watch_lagged_total`).
+    /// `WatchPeers` gRPC handlers subscribe at call time. A `Changed` here
+    /// says only that some peer may have changed: each handler compares the
+    /// peers with what it last sent (#625).
+    ///
+    /// Send under the write lock, with the change it reports.
     pub(crate) peer_tx: broadcast::Sender<proto::PeerEvent>,
     /// Which peer changes are saved across a restart.
     pub(crate) peer_persistence: PeerPersistence,
@@ -328,6 +336,8 @@ pub(crate) struct DaemonState {
     ///
     /// `None` when no kernel FIB integration is configured (e.g. tests).
     pub(crate) fib_manager: Option<Arc<dyn ApplyFibChange>>,
+    /// Learned routes that originated ones displace from the kernel (#323).
+    pub(crate) displacements: super::displaced::Displacements,
     /// RPKI RTR client handle. `None` when `[daemon.rpki]` is not configured.
     /// Cheap to clone (Arc-backed); gRPC handlers clone it per-request like
     /// `fib_manager`.
@@ -540,12 +550,9 @@ impl DaemonState {
             })
             .collect();
 
-        // `WatchPeers`: 1024 events. A subscriber that falls more than 1024
-        // events behind sees `RecvError::Lagged`, and its stream ends with
-        // DATA_LOSS ("watch stream fell behind"), counted in
-        // `ironbgpd_watch_lagged_total{stream="peers"}`; the client must
-        // reconnect for a fresh snapshot, which is O(peers). (`WatchRoutes`
-        // has no such bound: `route_watch`.)
+        // `WatchPeers`: 1024 signals. A subscriber that falls further behind
+        // loses the oldest and nothing else: it reads the peers' state, not
+        // the signals, and finds a lost removal by the peer's absence.
         let (peer_tx, _) = broadcast::channel(1024);
 
         let rib = Arc::new(RibSnapshot {
@@ -607,6 +614,7 @@ impl DaemonState {
             ipv6_capable_peers: Default::default(),
             unnegotiated_log: super::family_gate::DiscardLog::default(),
             ignored_nlri_log: super::family_gate::DiscardLog::default(),
+            refused_log: std::sync::Mutex::default(),
             rib_gauges: Default::default(),
             four_byte_peers: Default::default(),
             route_refresh_peers: Default::default(),
@@ -659,6 +667,7 @@ impl DaemonState {
             policy_ledger,
             instance_id: DaemonInstanceId::generate(),
             fib_manager: None,
+            displacements: Default::default(),
             rpki: None,
             rov_reject: None,
             rov_reject_export: None,
