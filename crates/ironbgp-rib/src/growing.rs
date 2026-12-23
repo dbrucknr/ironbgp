@@ -866,43 +866,74 @@ mod tests {
     /// growth in [`stats`]), not split (module documentation, "What one
     /// operation can cost"). Splitting it would add a segment at every such
     /// rebuild, so churn at a steady size would grow the table without bound.
+    ///
+    /// The hashes are chosen, not random: key `k` goes to bucket `k` modulo
+    /// the segment's buckets, so the live keys are one solid run. `hashbrown`
+    /// frees the slot of a removed entry unless it lies in a run of occupied
+    /// slots at least a probe group (16 at most) long, when it marks it
+    /// deleted; here every removal has the rest of the run after it. With
+    /// random hashes most removals freed their slot, and about 1 seed in
+    /// 14,000 never used up the segment's room.
     #[test]
     fn churn_at_a_steady_size_rebuilds_in_place_and_never_splits() {
-        let mut map: GrowingMap<u64, u64> = GrowingMap::new();
+        const LIVE: u64 = 300;
+        const CHURN: u64 = 20_000;
+        let mut t: GrowingTable<u64> = GrowingTable::new();
+        let hash = |k: &u64| *k;
         let full = u64::try_from(SEGMENT_ENTRIES).unwrap();
         // One segment of `SEGMENT_BUCKETS` buckets, full: the next new key
         // would split it.
         for k in 0..full {
-            map.insert(k, k);
+            t.insert_new(k, k, hash);
         }
-        assert_eq!(map.table.segments(), 1);
-        assert_eq!(map.capacity(), SEGMENT_ENTRIES);
-        // Removals from a full table leave deleted slots, not free ones.
-        let live = 300_u64;
-        for k in 0..full - live {
-            map.remove(&k);
+        assert_eq!((t.segments(), t.capacity()), (1, SEGMENT_ENTRIES));
+        for k in 0..full - LIVE {
+            assert_eq!(t.remove(k, |e| *e == k), Some(k));
         }
+        assert_eq!(
+            t.capacity(),
+            t.len(),
+            "a removal freed its slot: the segment's room is not used up"
+        );
         let (grows_before, _, splits_before, _) = stats::totals();
-        for k in full..full + 20_000 {
-            map.insert(k, k);
-            map.remove(&(k - live));
+        for k in full..full + CHURN {
+            t.insert_new(k, k, hash);
+            let old = k - LIVE;
+            assert_eq!(t.remove(old, |e| *e == old), Some(old));
         }
         let (grows, _, splits, _) = stats::totals();
-        assert_eq!(map.len(), usize::try_from(live).unwrap());
-        assert!(
-            grows > grows_before,
-            "no rebuild in place: the case was not reached"
-        );
         assert_eq!(splits, splits_before, "a mostly deleted segment was split");
-        assert_eq!(map.table.segments(), 1);
-        // `values` and `clear` see the same entries `get` does.
+        // Each rebuild leaves room for the entries the segment holds less the
+        // live ones, one of which every step uses up.
+        assert!(
+            grows - grows_before >= CHURN / full,
+            "{} rebuilds in place: the case was not reached",
+            grows - grows_before
+        );
+        assert_eq!(t.segments(), 1);
+        let mut held: Vec<u64> = t.iter().copied().collect();
+        held.sort_unstable();
+        let first = full + CHURN - LIVE;
+        assert_eq!(held, (first..first + LIVE).collect::<Vec<_>>());
+    }
+
+    /// `values` and `clear` see the same entries `get` does, after churn.
+    #[test]
+    fn values_and_clear_see_what_get_does() {
+        let mut map: GrowingMap<u64, u64> = GrowingMap::new();
+        for k in 0..2_000 {
+            map.insert(k, k);
+        }
+        for k in 0..1_700 {
+            map.remove(&k);
+        }
         let mut values: Vec<u64> = map.values().copied().collect();
         values.sort_unstable();
-        let first = full + 20_000 - live;
-        assert_eq!(values, (first..first + live).collect::<Vec<_>>());
+        assert_eq!(values, (1_700..2_000).collect::<Vec<_>>());
+        assert!(values.iter().all(|k| map.get(k) == Some(k)));
         map.clear();
         assert!(map.is_empty());
-        assert_eq!(map.get(&first), None);
+        assert_eq!(map.get(&1_700), None);
         assert_eq!(map.values().count(), 0);
     }
 
