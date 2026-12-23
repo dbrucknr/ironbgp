@@ -107,11 +107,11 @@ fn an_import_policy_change_is_reported_in_both_families() {
     let (mut state, _rx) = established();
     receive(&mut state, A, announce(&[AS_A]));
     let rejected = told(&mut state, |s| {
-        s.set_import_default(A, DefaultAction::Reject)
+        s.set_import_default(A, DefaultAction::Reject);
     });
     assert_eq!(rejected, both(None), "rejected");
     let accepted = told(&mut state, |s| {
-        s.set_import_default(A, DefaultAction::Accept)
+        s.set_import_default(A, DefaultAction::Accept);
     });
     assert_eq!(accepted, both(Some(A)), "accepted");
 }
