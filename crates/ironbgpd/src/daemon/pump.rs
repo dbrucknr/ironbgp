@@ -84,7 +84,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ironbgp_rib::{AdjRibOut, Owed, Route};
 use ironbgp_session::message::{MAX_LEN, UpdateMessage};
@@ -489,8 +489,10 @@ impl DaemonState {
         }
         #[cfg(test)]
         self.check_unsent(peer_ip);
-        if withheld {
-            // A change held behind a route that was too large is due now.
+        // A change held behind a route that was too large is due now, and a
+        // walk's step (a re-evaluation, a ROUTE-REFRESH) may have held one
+        // (#721 review): either may end before the loop's next wake-up.
+        if withheld || walked {
             self.wake_for_earlier_release(release_before);
         }
         if withheld || walked {
@@ -813,6 +815,7 @@ impl DaemonState {
             };
             pump_family(
                 peer_ip,
+                interval,
                 &family,
                 &mut queue.v6,
                 adj,
@@ -847,6 +850,7 @@ impl DaemonState {
             };
             pump_family(
                 peer_ip,
+                interval,
                 &family,
                 &mut queue.v4,
                 adj,
@@ -877,6 +881,7 @@ impl DaemonState {
 #[allow(clippy::too_many_arguments)]
 fn pump_family<D, G, Gr, P>(
     peer_ip: IpAddr,
+    interval: Duration,
     family: &Family<D, P>,
     queue: &mut FamilyQueue<D::Addr>,
     adj: &mut AdjRibOut<D::Addr>,
@@ -1096,10 +1101,17 @@ where
                 hold_work(HoldUnit::Sent, 1);
                 match sender.try_send(message) {
                     Ok(()) => {
+                        // RFC 4271 §9.2.1.1 measures from the UPDATE sent:
+                        // an announcement's interval starts here, where it is
+                        // handed to the session, on every path (#180).
+                        let now = MraiInstant::now();
                         for nlri in &carried {
                             queue.remove(nlri);
                             queue.unsent.sent(*nlri);
                             adj.sent(nlri);
+                            if adj.contains(nlri) {
+                                table.mrai.sent(peer_ip, interval, *nlri, now);
+                            }
                         }
                         *room -= 1;
                         pumped.sent += 1;

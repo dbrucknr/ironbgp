@@ -63,7 +63,8 @@ pub(crate) fn effective_interval(configured: Option<u16>) -> Duration {
 /// A withdrawal also clears the destination's stamp, so an announcement after
 /// it is not held either (recorded there too).
 pub(crate) struct MraiTracker<A: IpAddress> {
-    /// When each destination was last announced to each peer.
+    /// When an UPDATE announcing each destination was last handed to each
+    /// peer's session ([`sent`](Self::sent)).
     last_sent: super::state::PeerMap<Stamps<A>>,
     /// Destinations whose announcement is being held back. A map, so several
     /// selections inside one interval collapse to one release.
@@ -80,9 +81,10 @@ pub(crate) struct MraiTracker<A: IpAddress> {
     /// held destination and no other: a hold is entered with its end when it
     /// is made, and its entry removed when it is released or cancelled
     /// ([`cancel_pending`](Self::cancel_pending), [`remove_peer`](Self::remove_peer)).
-    /// A hold's end moves only in [`end_hold`](Self::end_hold), with its entry
-    /// (the stamp it is measured from moves only when an announcement goes or
-    /// a withdrawal clears it, and either cancels the hold). The first key is then the first true
+    /// A hold's end moves only in [`end_hold`](Self::end_hold) and
+    /// [`sent`](Self::sent), with its entry (the stamp it is measured from
+    /// moves only when an announcement goes, which moves the end with it, or
+    /// a withdrawal clears it, which cancels the hold). The first key is then the first true
     /// release, and the index cannot outgrow the holds however often a
     /// destination is cancelled and held again (#576 review: before, each
     /// such cycle left an entry behind).
@@ -171,14 +173,20 @@ impl<A: IpAddress> MraiTracker<A> {
                         self.hold(peer, interval, nlri, now, window_end);
                         D::no_change(nlri)
                     }
+                    // Passed: stamped when its UPDATE is handed to the session
+                    // ([`sent`](Self::sent)), not now. A decision may wait in
+                    // the queue long after it is made.
                     Some(sent) => {
-                        *sent = now;
+                        if stamps_at_decision() {
+                            *sent = now;
+                        }
                         self.cancel_pending(peer, &nlri);
                         decision
                     }
                     None => {
-                        // Just looked for: stored without looking again.
-                        stamps.insert_absent(nlri, now);
+                        if stamps_at_decision() {
+                            stamps.insert_absent(nlri, now);
+                        }
                         self.cancel_pending(peer, &nlri);
                         decision
                     }
@@ -199,8 +207,9 @@ impl<A: IpAddress> MraiTracker<A> {
     /// if `peer` has an interval, else at once, keeping no stamp. Every path
     /// that changes a peer's Adj-RIB-Out outside the pump decides through
     /// here or the gate (#180): a change, a lost session's replacements, the
-    /// Graceful Restart paths and a walk's visits, so each records what it
-    /// announced and is held like any other.
+    /// Graceful Restart paths and a walk's visits, so each is held like any
+    /// other. What it announces is stamped when its UPDATE goes
+    /// ([`sent`](Self::sent)).
     pub(crate) fn decide<D: OutboundDecision<Addr = A>>(
         &mut self,
         peer: IpAddr,
@@ -331,6 +340,36 @@ impl<A: IpAddress> MraiTracker<A> {
             }
             DecisionKind::NoChange => decision,
         }
+    }
+
+    /// An UPDATE announcing `nlri` was handed to `peer`'s session at `now`:
+    /// the moment §9.2.1.1's interval is measured from ("Two UPDATE messages
+    /// sent"), recorded only for a peer with an `interval`. A hold waiting
+    /// for the destination now ends `interval` after it, and its release
+    /// entry moves with it.
+    pub(crate) fn sent(
+        &mut self,
+        peer: IpAddr,
+        interval: Duration,
+        nlri: Nlri<A>,
+        now: MraiInstant,
+    ) {
+        if interval.is_zero() || stamps_at_decision() {
+            return;
+        }
+        let stamps = self.last_sent.entry(peer).or_default();
+        match stamps.get_mut(&nlri) {
+            Some(at) => *at = now,
+            // Just looked for: stored without looking again.
+            None => stamps.insert_absent(nlri, now),
+        }
+        let end = now + interval;
+        let Some(hold) = self.pending.get_mut(&peer).and_then(|p| p.get_mut(&nlri)) else {
+            return;
+        };
+        let was = std::mem::replace(&mut hold.end, end);
+        self.unindex(was, peer, &nlri);
+        self.releases.entry((end, peer)).or_default().insert(nlri);
     }
 
     /// When `nlri`'s interval toward `peer` ends, if it has not yet.
@@ -554,6 +593,24 @@ impl<A: IpAddress> MraiTracker<A> {
             self.releases.entry((end, peer)).or_default().insert(nlri);
         }
     }
+}
+
+/// `Mutant::MraiStampsAtDecision` (test builds only): the stamp is taken
+/// when the gate passes an announcement, as before the Codex review of #180,
+/// not when its UPDATE goes. Also under `MraiTrustsStamp` and
+/// `MraiOnChangesOnly`, which put back the code before #673 and #180, when
+/// stamps were taken so.
+fn stamps_at_decision() -> bool {
+    #[cfg(test)]
+    return [
+        super::mutants::Mutant::MraiStampsAtDecision,
+        super::mutants::Mutant::MraiTrustsStamp,
+        super::mutants::Mutant::MraiOnChangesOnly,
+    ]
+    .into_iter()
+    .any(super::mutants::active);
+    #[cfg(not(test))]
+    false
 }
 
 /// `Mutant::MraiTrustsStamp` (test builds only): a stamp alone holds an

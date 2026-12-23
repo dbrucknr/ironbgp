@@ -17,13 +17,15 @@
 // changes it inside the interval by one path, and checks that B is sent the
 // change only when the interval ends.
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::collections::BTreeSet;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::time::Duration;
 
 use ironbgp_session::message::{
     Capability, GracefulRestartFamily, MpReachNlri, PathAttribute, Prefix, UpdateMessage,
 };
 use ironbgp_session::transport::TerminationReason;
-use ironbgp_types::{AfiSafi, AsPath, Asn, NextHop, Origin, PeerType};
+use ironbgp_types::{AfiSafi, AsPath, Asn, NextHop, Nlri, Origin, PeerType};
 
 use super::DaemonState;
 use super::last_feasible_tests::{
@@ -356,9 +358,9 @@ fn a_withdrawal_after_a_session_loss_is_not_held() {
 type Case = fn() -> Result<(), String>;
 
 /// Negative control: with only the route-change paths gated, as before #180
-/// (`MraiTracker::decide` passing everything through), every case fails
-/// where it checks the interval; the control case, on the gated path, still
-/// passes.
+/// (`MraiTracker::decide` passing everything through, and stamps taken at the
+/// decision), every case fails where it checks the interval; the control
+/// case, on the gated path, still passes.
 #[test]
 fn each_case_fails_with_only_changes_gated() {
     let _on = activate(Mutant::MraiOnChangesOnly);
@@ -377,6 +379,213 @@ fn each_case_fails_with_only_changes_gated() {
             got.as_ref()
                 .is_err_and(|e| e.contains("inside the interval")),
             "{name}: {got:?}"
+        );
+    }
+}
+
+// ── The interval starts at the send (Codex review of #180) ───────────────────
+//
+// §9.2.1.1 separates "two UPDATE messages sent". A decision can wait in the
+// session's queue long after it is made, when the queue is full; its interval
+// starts when its UPDATE is handed to the session, not at the decision. These
+// scenarios stall B's queue: more UPDATEs than it takes are decided, part is
+// read, the clock moves on by `stall` (B's stamps are moved back by it), and
+// the rest is sent. Every prefix then changes. Oracle: a change to a prefix
+// whose last announcement went less than 30 s ago is held; one whose
+// announcement went `stall` ago may go if `stall` is past 30 s.
+
+/// Prefixes per family: distinct attributes each, so one UPDATE each, more
+/// than B's queue takes (64) in the two families together.
+const STALLED: u16 = 60;
+
+fn stalled_v4(i: u16) -> Nlri<Ipv4Addr> {
+    Nlri::new(Ipv4Addr::new(203, 0, 113, u8::try_from(i).unwrap()), 32).unwrap()
+}
+
+fn stalled_v6(i: u16) -> Nlri<Ipv6Addr> {
+    Nlri::new(Ipv6Addr::new(0x2001, 0xdb8, 0x100 + i, 0, 0, 0, 0, 0), 48).unwrap()
+}
+
+/// A's route for every stalled prefix in both families, `version` long.
+fn stalled_table(state: &mut DaemonState, version: u32) {
+    for i in 0..STALLED {
+        let mut path = vec![AS_A];
+        path.extend((0..=version).map(|_| 64512 + u32::from(i)));
+        let mut v4 = attributes(&path);
+        v4.push(PathAttribute::NextHop(RESOLVABLE_V4));
+        let mut v6 = attributes(&path);
+        v6.push(PathAttribute::MpReachNlri(MpReachNlri {
+            afi_safi: AfiSafi::IPV6_UNICAST,
+            next_hop: NextHop::V6(RESOLVABLE_V6),
+            prefixes: vec![Prefix::V6(stalled_v6(i))],
+        }));
+        feed(
+            state,
+            PEER_A,
+            [
+                UpdateMessage {
+                    withdrawn: vec![],
+                    attributes: v4,
+                    announced: vec![stalled_v4(i)],
+                },
+                UpdateMessage {
+                    withdrawn: vec![],
+                    attributes: v6,
+                    announced: vec![],
+                },
+            ],
+        );
+    }
+}
+
+/// The stalled prefixes `msgs` announce, by name.
+fn announced(msgs: &[UpdateMessage]) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for m in msgs {
+        out.extend(m.announced.iter().map(ToString::to_string));
+        for a in &m.attributes {
+            if let PathAttribute::MpReachNlri(r) = a {
+                out.extend(r.prefixes.iter().map(|p| match p {
+                    Prefix::V6(n) => n.to_string(),
+                    Prefix::V4(n) => n.to_string(),
+                }));
+            }
+        }
+    }
+    let ours: BTreeSet<String> = (0..STALLED)
+        .flat_map(|i| [stalled_v4(i).to_string(), stalled_v6(i).to_string()])
+        .collect();
+    out.retain(|p| ours.contains(p));
+    out
+}
+
+fn read_b(rx: &mut Receivers) -> Vec<UpdateMessage> {
+    let rx = rx.get_mut(&IpAddr::V4(PEER_B)).unwrap();
+    std::iter::from_fn(|| rx.try_recv().ok()).collect()
+}
+
+fn backdate_b(state: &mut DaemonState, by: Duration) {
+    let past = crate::daemon::MraiInstant::now()
+        .checked_sub(by)
+        .expect("monotonic clock far enough from its epoch");
+    state.mrai.backdate_peer(IpAddr::V4(PEER_B), past);
+    state.mrai_v6.backdate_peer(IpAddr::V4(PEER_B), past);
+}
+
+/// How the first versions are decided toward B: by the table dump's walk,
+/// or by a change from A (the incremental path).
+#[derive(Debug, Clone, Copy)]
+enum Decided {
+    ByTheDump,
+    ByAChange,
+}
+
+/// The stall, then a change of every prefix (module comment above). `Err`
+/// names a change sent inside its interval.
+fn stalled(decided: Decided, stall: Duration) -> Result<(), String> {
+    let (mut state, mut rx) = limited();
+    match decided {
+        Decided::ByTheDump => {
+            state.on_terminated(IpAddr::V4(PEER_B), TerminationReason::Unclean, true);
+            stalled_table(&mut state, 0);
+            drain(&mut state, &mut rx);
+            let caps = [
+                Capability::MultiProtocol(AfiSafi::IPV4_UNICAST),
+                Capability::MultiProtocol(AfiSafi::IPV6_UNICAST),
+            ];
+            state.on_established(
+                IpAddr::V4(PEER_B),
+                PEER_B,
+                PeerType::External,
+                AS_B,
+                90,
+                &caps,
+                None,
+            );
+        }
+        Decided::ByAChange => {
+            // B holds version 0 of everything, sent long ago.
+            stalled_table(&mut state, 0);
+            drain(&mut state, &mut rx);
+            backdate_b(&mut state, Duration::from_secs(31));
+            stalled_table(&mut state, 1);
+        }
+    }
+    // Decided; as much sent as B's queue takes.
+    state.flush_pending();
+    let early = announced(&read_b(&mut rx));
+    backdate_b(&mut state, stall);
+    let mut late = BTreeSet::new();
+    for _ in 0..4 {
+        // What the event loop does once B's queue has room again.
+        for request in state.room.take() {
+            state.on_room(request.peer, request.generation);
+        }
+        late.extend(announced(&read_b(&mut rx)));
+    }
+    if late.is_empty() || early.len() + late.len() != 2 * usize::from(STALLED) {
+        return Err(format!(
+            "premise: {} early, {} late",
+            early.len(),
+            late.len()
+        ));
+    }
+    stalled_table(&mut state, 2);
+    let changed = announced(&sent_to(&mut state, &mut rx, PEER_B));
+    let inside: Vec<_> = changed.intersection(&late).collect();
+    let early_held = early.difference(&changed).count();
+    if !inside.is_empty() {
+        return Err(format!(
+            "{decided:?}, stalled {stall:?}: {} changes sent inside the interval \
+             of an announcement sent just before, e.g. {}",
+            inside.len(),
+            inside[0]
+        ));
+    }
+    // Sent `stall` ago: free to go past 30 s, held inside it.
+    let early_go = stall > Duration::from_secs(30);
+    if early_go != (early_held == 0) {
+        return Err(format!(
+            "{decided:?}, stalled {stall:?}: {early_held} of {} sent before the stall held",
+            early.len()
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_dump_stalled_past_the_interval_starts_it_at_the_send() {
+    stalled(Decided::ByTheDump, Duration::from_secs(31)).unwrap();
+}
+
+#[test]
+fn changes_stalled_past_the_interval_start_it_at_the_send() {
+    stalled(Decided::ByAChange, Duration::from_secs(31)).unwrap();
+}
+
+/// Control: a stall of 1 s, inside the interval, holds every change however
+/// the stamp is taken.
+#[test]
+fn control_a_short_stall_holds_every_change() {
+    for decided in [Decided::ByTheDump, Decided::ByAChange] {
+        stalled(decided, Duration::from_secs(1)).unwrap();
+        let _on = activate(Mutant::MraiStampsAtDecision);
+        stalled(decided, Duration::from_secs(1)).unwrap();
+    }
+}
+
+/// Negative control: the stamp taken at the decision, as before. The prefixes
+/// decided before the stall and sent after it are taken to have gone at the
+/// decision, and their changes are sent at once.
+#[test]
+fn control_a_stamp_at_the_decision_is_caught() {
+    let _on = activate(Mutant::MraiStampsAtDecision);
+    for decided in [Decided::ByTheDump, Decided::ByAChange] {
+        let got = stalled(decided, Duration::from_secs(31));
+        assert!(
+            got.as_ref()
+                .is_err_and(|e| e.contains("inside the interval")),
+            "{decided:?}: {got:?}"
         );
     }
 }

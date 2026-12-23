@@ -164,6 +164,9 @@ fn propagate(
     }
 }
 
+/// The gate's decision for `n` at `at`, and, for an announcement it passes,
+/// its UPDATE handed to the session at the same moment (`sent`): the stamp is
+/// taken there, not by the gate.
 fn gate(
     t: &mut MraiTracker<Ipv4Addr>,
     rib: &mut AdjRibOut<Ipv4Addr>,
@@ -171,10 +174,11 @@ fn gate(
     at: Instant,
     d: Fake,
 ) -> bool {
-    !matches!(
-        t.gate(PEER, MRAI, n, at, rib, |rib| propagate(rib, n, d)),
-        Fake::NoChange
-    )
+    let decided = t.gate(PEER, MRAI, n, at, rib, |rib| propagate(rib, n, d));
+    if matches!(decided, Fake::Announce) {
+        t.sent(PEER, MRAI, n, at);
+    }
+    !matches!(decided, Fake::NoChange)
 }
 
 fn nth(i: u32) -> Nlri<Ipv4Addr> {
@@ -346,6 +350,9 @@ enum Event {
     Withdraw(u32, usize),
     /// The route peer `p` was to be sent for `n` does not fit an UPDATE.
     TooLarge(u32, usize),
+    /// An UPDATE announcing `n` is handed to peer `p`'s session, if its
+    /// Adj-RIB-Out has a route for it.
+    Sent(u32, usize),
     /// The event loop releases what is due.
     Release,
     /// Peer `p` goes away.
@@ -358,6 +365,7 @@ fn event() -> impl proptest::strategy::Strategy<Value = Event> {
         4 => (0..4_u32, 0..2_usize).prop_map(|(n, p)| Event::Announce(n, p)),
         2 => (0..4_u32, 0..2_usize).prop_map(|(n, p)| Event::Withdraw(n, p)),
         1 => (0..4_u32, 0..2_usize).prop_map(|(n, p)| Event::TooLarge(n, p)),
+        3 => (0..4_u32, 0..2_usize).prop_map(|(n, p)| Event::Sent(n, p)),
         2 => Just(Event::Release),
         1 => (0..2_usize).prop_map(Event::RemovePeer),
     ]
@@ -394,6 +402,11 @@ proptest::proptest! {
                 }
                 Event::Release => {
                     let _ = t.take_ready(now);
+                }
+                Event::Sent(n, p) => {
+                    if ribs[p].contains(&nth(n)) {
+                        t.sent(PEERS[p], intervals[p], nth(n), now);
+                    }
                 }
                 Event::TooLarge(n, p) => {
                     let _ = ribs[p].withdraw(&nth(n));

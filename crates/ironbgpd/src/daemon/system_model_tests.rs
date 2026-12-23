@@ -180,10 +180,13 @@
 //    nothing. A change within one event is not seen, so the tick before
 //    selection was complete counts too.
 // 10. toward a peer with an `advertisement_interval`, no announcement of a
-//     prefix whose previous announcement in this session was decided after
-//     the last MRAI expiry, unless its target went to none since (RFC 4271
-//     §9.2.1.1, ADR-091's recorded deviation for withdrawals), whatever path
-//     sends it: a change, a lost session, Graceful Restart, a walk (#180).
+//     prefix whose previous announcement in this session was sent (handed to
+//     the session) after the last MRAI expiry, unless its target went to none
+//     since or the peer read a withdrawal of it (RFC 4271 §9.2.1.1, ADR-091's
+//     recorded deviation for withdrawals), whatever path sends it: a change, a
+//     lost session, Graceful Restart, a walk (#180). The interval runs from
+//     the send, so a decision that waited in a stalled queue is held from
+//     when it went.
 //
 // Known open defects are tolerated narrowly, each behind a constant and
 // with a strict `#[ignore]` test: #323 (an originated IPv4 route leaves the
@@ -1104,9 +1107,9 @@ struct MockPeer {
     /// announcement less than an MRAI interval later is held back (RFC 4271
     /// §9.2.1.1).
     announced_at: [BTreeMap<usize, u64>; 2],
-    /// For each prefix it holds, when the target it was last sent was set:
-    /// that announcement was decided no earlier (invariant 10).
-    decided_after: [BTreeMap<usize, u64>; 2],
+    /// For each prefix, the tick its last announcement on this session was
+    /// sent at (invariant 10).
+    last_sent_at: [BTreeMap<usize, u64>; 2],
     /// It does not read its session for now.
     stalled: bool,
     /// It has not read all that came while it did not.
@@ -1423,7 +1426,7 @@ impl Driver {
         peer.behind = peer.stalled;
         peer.sent_at.clear();
         peer.announced_at = Default::default();
-        peer.decided_after = Default::default();
+        peer.last_sent_at = Default::default();
         for held in &mut peer.held {
             if unclean && graceful(k) {
                 for g in held.values_mut() {
@@ -1901,7 +1904,7 @@ impl Driver {
                     .insert((j, fam, p), now.into_iter().collect());
             }
             // A withdrawal clears the stamp (ADR-091's recorded deviation).
-            self.peers[j].decided_after[fam.i()].remove(&p);
+            self.peers[j].last_sent_at[fam.i()].remove(&p);
             if self.peers[j].held[fam.i()].remove(&p).is_none() {
                 self.stats.needless_withdrawals += 1;
             }
@@ -1957,13 +1960,12 @@ impl Driver {
             // withdrawal of unfeasible routes to some common set of
             // destinations MUST be separated by at least
             // MinRouteAdvertisementIntervalTimer", on every path that sends
-            // (#180). The interval runs from the decision (ADR-091's recorded
-            // limitation), so a second announcement is checked only when the
-            // first was certainly decided after the last expiry; and a
-            // withdrawal clears the stamp (ADR-091's recorded deviation), so
-            // not one after the target went to none.
+            // (#180). The interval runs from the send of the first (the
+            // Codex review of #180), whenever it was decided; a withdrawal
+            // clears the stamp (ADR-091's recorded deviation), so not one
+            // after the target went to none.
             if limited(&self.setup, j)
-                && let Some(after) = self.peers[j].decided_after[fam.i()].get(&p).copied()
+                && let Some(after) = self.peers[j].last_sent_at[fam.i()].get(&p).copied()
                 && after > self.mrai_expired_at
                 && self
                     .model
@@ -1973,23 +1975,12 @@ impl Driver {
             {
                 return Err(format!(
                     "event {at}: P{j} was sent {fam:?} {p} {attrs:?} inside its MRAI interval: \
-                     the last announcement was decided after tick {after}, and the interval has \
+                     the last announcement was sent at tick {after}, and the interval has \
                      not ended since (RFC 4271 §9.2.1.1)"
                 ));
             }
             self.peers[j].announced_at[fam.i()].insert(p, self.model.tick);
-            // Decided after the target became `want`, and before it was sent.
-            // A target set after `sent_at` says nothing of an older UPDATE
-            // that carries the same route (one read late, by a peer that did
-            // not read): its decision time is not known, so it is not checked.
-            match self.model.targets.get(&(j, fam, p)) {
-                Some((Some(want), changed)) if *want == attrs && *changed <= sent_at => {
-                    self.peers[j].decided_after[fam.i()].insert(p, *changed);
-                }
-                _ => {
-                    self.peers[j].decided_after[fam.i()].remove(&p);
-                }
-            }
+            self.peers[j].last_sent_at[fam.i()].insert(p, sent_at);
             let Some(made) = self.model.made(j, fam, p, &attrs, sent_at) else {
                 return Err(format!(
                     "event {at}: P{j} was sent {fam:?} {p} {attrs:?}, which was never to be sent to it"
@@ -2617,13 +2608,50 @@ fn a_walk_does_not_send_a_change_mrai_holds_back() {
     assert!(err.contains("inside its MRAI interval"), "{err}");
 }
 
+/// Codex review of #180, found by the model with the stamp taken at the
+/// decision (`Mutant::MraiStampsAtDecision`): P0 (5 s) has room for one
+/// UPDATE, so its route for p2 is decided behind p0's and sent only after an
+/// MRAI expiry; p2's change then is inside the interval of that send. With the
+/// stamp taken at the send it is held; at the decision, it went at once.
+#[test]
+fn a_decision_sent_after_an_expiry_starts_the_interval() {
+    let setup = Setup {
+        intervals: [Some(5), None, None, None, None],
+        ..PLAIN
+    };
+    let events = [
+        Event::Announce {
+            peer: 2,
+            fam: Fam::V4,
+            p: 0,
+            ann: plain(0),
+        },
+        Event::Announce {
+            peer: 1,
+            fam: Fam::V4,
+            p: 2,
+            ann: plain(0),
+        },
+        Event::MraiExpired,
+        Event::Down {
+            peer: 2,
+            unclean: false,
+        },
+        Event::Originate { fam: Fam::V4, p: 2 },
+    ];
+    expect_pass(setup, &events, Strict::default());
+    let _on = activate(Mutant::MraiStampsAtDecision);
+    let err = run_case(setup, &events).expect_err("the control");
+    assert!(err.contains("inside its MRAI interval"), "{err}");
+}
+
 /// A model error `the_daemon_matches_the_system_model` found on CI (#180):
 /// P0, which does not read, is sent a route, its withdrawal and another route.
 /// When it reads them, the first route is the target again, set at a tick
 /// after it was sent. The check took that tick for its decision, and so held
 /// the next announcement to an interval the daemon never started, though a
-/// withdrawal had cleared it. Invariant 10 now takes a target's tick only when
-/// it is no later than the UPDATE was sent, and a withdrawal read clears it.
+/// withdrawal had cleared it. Invariant 10 now measures from the tick the
+/// UPDATE was sent, and a withdrawal read clears it.
 #[test]
 fn an_old_announcement_read_late_starts_no_interval() {
     let ann = Ann {

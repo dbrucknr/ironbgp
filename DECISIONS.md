@@ -6543,6 +6543,31 @@ the session ends (`MraiTracker::remove_peer`). Tests: `daemon::mrai_all_paths_te
 `MraiOnChangesOnly`; and `a_stale_withdrawal_is_not_held_by_mrai`, with control
 `MraiHoldsWithdrawals`.
 
+*The interval starts at the send (2026-12-22, #180, Codex review via the owner).* The stamp was
+taken when the gate passed an announcement. A decision can wait in a full session queue: decided
+at 0, sent at 31 s, its change at 31 s then went at once toward a 30 s peer, two UPDATEs for the
+destination 0 s apart. §9.2.1.1 measures between "UPDATE messages sent", so the stamp is now taken
+where the pump hands the UPDATE to the session (`MraiTracker::sent`), on every path; a hold still
+waiting for the destination moves its end with it. The gate only reads the stamp. A consequence:
+two routes selected before either is sent are one UPDATE, of the last, at once, since no UPDATE
+was sent before it; and a ROUTE-REFRESH's re-send of the held route restarts the interval, so the
+held change follows an interval after the re-send. Each announcement sent now searches the stamps
+once more (`mrai_gate_cost_tests`). A walk's step that makes a hold now wakes the event loop
+for its release, as a change's does (#721 review: a re-evaluation's hold waited for the 1 s
+heartbeat). No path now leaves an unsent route under a stamp inside its interval, so the release
+of a hold behind a route too large (`end_hold`) is a safeguard. Tests:
+`mrai_all_paths_tests::{a_dump_stalled_past_the_interval_starts_it_at_the_send,
+changes_stalled_past_the_interval_start_it_at_the_send, control_a_short_stall_holds_every_change}`,
+both families, a stall of 31 s and the 1 s control; `system_model_tests::
+a_decision_sent_after_an_expiry_starts_the_interval`, with invariant 10 now measured from the
+send; `mrai_timing_tests::a_reevaluation_late_in_the_interval_is_released_at_its_end`, through the
+event loop. Controls: `MraiStampsAtDecision` (`control_a_stamp_at_the_decision_is_caught`, the
+model case) and `MraiLoopNotWoken` (`control_an_unwoken_loop_after_a_walk_is_caught`).
+
+*Not covered, with ADR-103:* toward a peer with an interval, a replay after a restart that
+changes a route the table dump already sent is held. The peer gets the older version first, its
+End-of-RIB may go before the newer one arrives, and the newer one follows when the interval ends.
+
 ### Context
 
 A changed route toward an eBGP peer could wait up to about 45 s (issue #512): the
@@ -6666,10 +6691,9 @@ provisional `block_latency` target of 5 s. The owner's direction for the issue:
      every originated change would defeat the profile's targets, and the section
      states no requirement beyond defining the parameter.
 5. **Recorded limitations, not fixed here** (`RFC_AUDIT.md` §9.2.1.1):
-   - The stamp is taken when the outbound decision is made, not when the UPDATE is
-     handed to the session. Behind a backlog (a full-table dump), two UPDATEs for a
-     destination can reach the wire less than the interval apart. With no interval
-     (the default) there is none to keep.
+   - ~~The stamp is taken when the outbound decision is made, not when the UPDATE is
+     handed to the session.~~ Fixed 2026-12-22 (#180, Codex review): the stamp is taken
+     where the UPDATE is handed to the session (see the #180 amendment above).
    - A released route is queued as an ordinary later change, not put ahead of a
      backlog as a single management change is (ADR-082), so it can wait behind a
      large batch. With no interval nothing is released.
@@ -8227,6 +8251,9 @@ initial update, and after `CompleteReplay` (ADR-062).
   changes, so one may still go after it, to no effect. From End-of-RIB on, the Adj-RIB-Out no
   longer counts such a prefix as held by the peer (`peer_holds`), so ADR-101's ordering does not
   wait on it.
+- **A replay that changes a route the dump already sent, toward a peer with an MRAI
+  interval** (#180, ADR-091). The change is held: the peer gets the older version first, End-of-RIB
+  may go before the newer one arrives, and the newer one follows when the interval ends.
 - **Our OPEN without Graceful Restart, or with a Restart Time of 0.** No window opens, whatever
   the peer advertised: it keeps nothing of ours (RFC 4724 §4.2).
 - **A first OPEN that may set F only once the replay completes.** The window is decided at start

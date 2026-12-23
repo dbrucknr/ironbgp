@@ -902,7 +902,9 @@ The rules a controller has to build on:
   ([ADR-091](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-091--minrouteadvertisementinterval-is-a-per-peer-setting-released-when-the-interval-ends)).
   A peer given `advertisement_interval` (seconds, config or `AddPeer`) is sent
   a change to a prefix announced to it less than that long ago only when the
-  interval ends, carrying the last route selected. That holds whatever made the
+  interval ends, carrying the last route selected. The interval runs from when
+  the UPDATE was handed to the session, not from when it was decided, so a
+  backlog cannot bring two closer. That holds whatever made the
   change: an update, a lost session, Graceful Restart, an export re-evaluation;
   and the table sent to a new session starts each prefix's interval (#180). A
   first announcement, a withdrawal and an announcement after a withdrawal are
