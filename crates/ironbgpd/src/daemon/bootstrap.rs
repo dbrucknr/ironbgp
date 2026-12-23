@@ -1129,6 +1129,7 @@ fn start_metrics(
             Ok(exporter) => {
                 supervisor.watch(Task::MetricsExporter, tokio::spawn(exporter));
                 crate::metrics::init_task_failures();
+                crate::metrics::init_listener_failures();
                 // Pre-register every statically-configured peer so a peer
                 // that never reaches Established (misconfigured, unreachable)
                 // is still visible as "down" rather than having no metrics
@@ -1320,7 +1321,11 @@ fn start_bgp_listeners(
     for (family, listener) in bound {
         supervisor.watch(
             Task::BgpListener(family),
-            tokio::spawn(serve_bgp_listener(listener, Arc::clone(incoming_senders))),
+            tokio::spawn(serve_bgp_listener(
+                listener,
+                Arc::clone(incoming_senders),
+                health.clone(),
+            )),
         );
     }
     Ok(())

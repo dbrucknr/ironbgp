@@ -8,6 +8,7 @@ use super::replay;
 use super::startup_gate::ReplayOutcome;
 #[allow(clippy::wildcard_imports)]
 use super::*;
+use crate::supervision::health::Health;
 use ironbgp_session::transport::SESSION_LOG_TARGET;
 
 impl DaemonState {
@@ -1423,16 +1424,24 @@ pub(super) fn bind_bgp_listener<P: TcpMd5Port>(
 /// listener's bind failure is independent: if only one family fails to
 /// bind, the other keeps running (dial-only for the failed family).
 ///
+/// If the socket is replaced and the new one cannot be bound, this retries
+/// every 100 ms, and `health` reports the family's listener down until it is
+/// bound again (see [`listener_outage`]). Any other accept error is about one
+/// connection or the process's resources: it is counted and logged,
+/// and the listener is still up.
+///
 /// Never returns.
 pub(super) async fn serve_bgp_listener<P: TcpMd5Port>(
     mut listener: BgpListener<P>,
     incoming_senders: Arc<RwLock<HashMap<IpAddr, mpsc::Sender<SessionCommand>>>>,
+    health: Health,
 ) {
+    let accept_errors = super::listener_outage::watch(&mut listener, health);
     loop {
         match listener.accept().await {
             Ok(inbound) => route_inbound(&listener, inbound, &incoming_senders).await,
             Err(e) => {
-                tracing::warn!(error = %e, "BGP listener accept error");
+                accept_errors.record(&e, listener.is_listening());
                 // Do not spin on a persistent error (for example, a failed
                 // socket replacement); `accept` retries on the next call.
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;

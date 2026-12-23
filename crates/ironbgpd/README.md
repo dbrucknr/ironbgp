@@ -736,6 +736,8 @@ on another host needs `metrics_address` set (see [Where `/metrics` listens](#whe
 | `ironbgpd_health_degraded` | Gauge | `reason` | `1` while that optional impairment holds |
 | `ironbgpd_health_unmet_requirement` | Gauge | `reason` | `1` while that requirement is unmet, so the daemon is not ready |
 | `ironbgpd_task_failures_total` | Counter | `task` | Long-lived tasks lost, including failures to bind. A required task's loss ends the process, so alert on the exit status as well |
+| `ironbgpd_bgp_listener_bind_failures_total` | Counter | `afi` | Failed attempts to bind the BGP listener again after a TCP MD5 key change, about ten a second until one succeeds. Meanwhile `ironbgpd_health_degraded{reason="bgp_listener_<afi>_down"}` is `1`, or `ironbgpd_health_unmet_requirement` when no other BGP listener accepts |
+| `ironbgpd_bgp_accept_errors_total` | Counter | `afi` | Failed accepts on a BGP listener that is up, for example at the process's descriptor limit |
 | `ironbgpd_task_restarts_total` | Counter | `task` | Lost tasks replaced. Only a peer's session task is replaced, after a backoff (`task="peer_session"`, ADR-032); nothing else is restarted |
 
 ### Quick check
@@ -1987,7 +1989,9 @@ separately.
   listener then replaces its socket: it closes the peer's queued connections, shuts the
   old socket down, and binds a new one at the same address with every key installed
   before it listens. During that (well under a millisecond) new handshakes get no answer
-  and are retried; connections from other peers already queued are kept. A connection
+  and are retried; connections from other peers already queued are kept. If the new socket
+  cannot be bound, nobody can connect over that address family until a retry (every 100 ms)
+  succeeds, and `/readyz` reports `bgp_listener_ipv4_down` (or `_ipv6_`). A connection
   accepted from the peer just before `AddPeer` is closed instead of being routed to the
   new session. If the key cannot be installed, `AddPeer` fails with `INTERNAL` and adds
   nothing (a static peer is kept, with its inbound connections refused).

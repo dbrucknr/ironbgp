@@ -66,13 +66,13 @@ impl SessionHandle for ProbeHandle {
 /// A [`TcpMd5Port`] that records calls and either "installs" every key or
 /// reports that the host cannot enforce TCP MD5. It never touches the
 /// kernel, so it proves wiring, not enforcement.
-struct FakePort {
+pub(super) struct FakePort {
     supported: bool,
     calls: StdMutex<Vec<(&'static str, IpAddr)>>,
 }
 
 impl FakePort {
-    fn new(supported: bool) -> Self {
+    pub(super) fn new(supported: bool) -> Self {
         Self {
             supported,
             calls: StdMutex::new(Vec::new()),
@@ -179,7 +179,7 @@ async fn installs_reach(installs: impl Fn() -> usize, n: usize) {
     }
 }
 
-fn key(s: &str) -> TcpMd5Key {
+pub(super) fn key(s: &str) -> TcpMd5Key {
     s.parse().unwrap()
 }
 
@@ -280,7 +280,7 @@ fn spawn_config() -> SpawnConfig {
     }
 }
 
-type Incoming = Arc<RwLock<HashMap<IpAddr, mpsc::Sender<SessionCommand>>>>;
+pub(super) type Incoming = Arc<RwLock<HashMap<IpAddr, mpsc::Sender<SessionCommand>>>>;
 
 /// Starts a BGP listener on a loopback port of the system's choosing and
 /// returns where it listens. It is bound before this returns, so no port is
@@ -292,7 +292,11 @@ fn start_listener<P: TcpMd5Port + Send + Sync + 'static>(
     let listener = super::peer::bind_bgp_listener(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), keys)
         .expect("a loopback listener");
     let addr = listener.local_addr();
-    tokio::spawn(super::peer::serve_bgp_listener(listener, incoming));
+    tokio::spawn(super::peer::serve_bgp_listener(
+        listener,
+        incoming,
+        crate::supervision::health::Health::new(),
+    ));
     addr
 }
 
@@ -351,7 +355,7 @@ async fn connect(addr: SocketAddr, md5: Option<&TcpMd5Key>) -> Option<TcpStream>
 
 /// Whether the session received an inbound connection, waiting up to
 /// [`DEADLINE`] for one.
-async fn session_got_connection(rx: &mut mpsc::Receiver<SessionCommand>) -> bool {
+pub(super) async fn session_got_connection(rx: &mut mpsc::Receiver<SessionCommand>) -> bool {
     matches!(
         tokio::time::timeout(DEADLINE, rx.recv()).await,
         Ok(Some(SessionCommand::IncomingConnection(_)))
@@ -389,7 +393,7 @@ async fn closed_by_daemon(mut client: TcpStream) -> bool {
 }
 
 /// Whether this host enforces TCP MD5. Fails under `CI` on Linux if not.
-fn host_supports_md5(test: &str) -> bool {
+pub(super) fn host_supports_md5(test: &str) -> bool {
     let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     match KernelTcpMd5.install(probe.as_fd(), LOOPBACK, &key("probe")) {
         Ok(()) => true,

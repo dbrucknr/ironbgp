@@ -187,6 +187,12 @@
 //                                                                      start_timeout|start_failed (TLS, or not HTTP/2)
 //     ironbgpd_management_accept_errors_total                    — failed accepts on the management port: at the process's
 //                                                                      descriptor limit, about ten a second
+//     ironbgpd_bgp_listener_bind_failures_total{afi}             — failed attempts to bind the BGP listener again after a TCP
+//                                                                      MD5 key change (#312), about ten a second while it lasts;
+//                                                                      nothing listens for the family from the first until one
+//                                                                      succeeds. A failure at startup is a task failure instead
+//     ironbgpd_bgp_accept_errors_total{afi}                      — failed accepts on a BGP listener that is listening: at the
+//                                                                      process's descriptor limit, about ten a second
 //     ironbgpd_management_requests_refused_total{kind}           — management requests refused with ABORTED because as many
 //                                                                      of the kind as the daemon works on at once were in
 //                                                                      progress (ADR-096); kind: originate|originate_batch|
@@ -246,7 +252,7 @@ use self::peer_series::PeerSeries;
 use crate::metrics_endpoint::MetricsEndpoint;
 use crate::supervision::{
     Task,
-    health::{Condition, Reason, Report},
+    health::{Condition, ListenerFamily, Reason, Report},
     http,
 };
 
@@ -391,6 +397,27 @@ pub fn init_task_failures() {
     }
     metrics::counter!("ironbgpd_task_restarts_total", "task" => Task::PeerSession.label())
         .increment(0);
+}
+
+const BGP_LISTENER_BIND_FAILURES: &str = "ironbgpd_bgp_listener_bind_failures_total";
+const BGP_ACCEPT_ERRORS: &str = "ironbgpd_bgp_accept_errors_total";
+
+/// Creates the BGP listeners' failure counters at zero, for the same reason.
+pub fn init_listener_failures() {
+    for family in [ListenerFamily::Ipv4, ListenerFamily::Ipv6] {
+        metrics::counter!(BGP_LISTENER_BIND_FAILURES, "afi" => family.afi()).increment(0);
+        metrics::counter!(BGP_ACCEPT_ERRORS, "afi" => family.afi()).increment(0);
+    }
+}
+
+/// Counts a failed attempt to bind a BGP listener again.
+pub(crate) fn on_listener_bind_failure(family: ListenerFamily) {
+    metrics::counter!(BGP_LISTENER_BIND_FAILURES, "afi" => family.afi()).increment(1);
+}
+
+/// Counts a failed accept on a BGP listener that is listening.
+pub(crate) fn on_bgp_accept_error(family: ListenerFamily) {
+    metrics::counter!(BGP_ACCEPT_ERRORS, "afi" => family.afi()).increment(1);
 }
 
 /// Counts the loss of a long-lived task.
