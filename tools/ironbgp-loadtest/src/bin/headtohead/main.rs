@@ -1,5 +1,5 @@
 //! `headtohead` — the same full-table workload against `ironbgpd`, BIRD,
-//! FRR and `GoBGP`.
+//! FRR, `GoBGP`, `OpenBGPD`, `RustyBGP` and Holo.
 //!
 //! Every daemon gets the same input: `--peers` simulated eBGP peers, each
 //! replaying a different collector peer's table from an MRT dump (the
@@ -11,18 +11,20 @@
 //! table shows every sentinel: each daemon applies one peer's UPDATEs in
 //! order, so by then it has taken in every route before it.
 //!
-//! The replayed routes keep the `AS_PATH` the collector recorded, so its first
-//! AS is not the simulated peer's; FRR's default `enforce-first-as` (an
-//! optional check, RFC 4271 §6.3 "MAY") would reject them all and is turned
-//! off, matching the other three, which do not make the check by default.
+//! Each peer prepends its own AS to the `AS_PATH` the collector recorded
+//! (`aspath.rs`), as a real eBGP neighbour does, so a daemon's first-AS
+//! check (RFC 4271 §6.3, a MAY) passes at its default.
 //!
-//! Configuration is matched as closely as each daemon allows: listen on
-//! 127.0.0.1:1179, host networking, passive sessions, import everything,
+//! Configuration is matched as closely as each daemon allows (`configs.rs`):
+//! listen on the host's address, port 1179 (Holo: 179, which it cannot
+//! change), host networking, passive sessions, import everything,
 //! export nothing, no kernel route installation, next hops resolvable
 //! through the host's default route. Memory and CPU are read from the BGP
-//! process this run started (`/proc/<pid>`): the spawned `ironbgpd`, or the
-//! `bird`, `bgpd` (FRR's zebra is reported too) or `gobgpd` descended from the
-//! run's container, never a same-named process found elsewhere on the host.
+//! processes this run started (`/proc/<pid>`): the spawned `ironbgpd`, or the
+//! `bird`, `bgpd` (FRR's zebra is reported too; every one of `OpenBGPD`'s
+//! `bgpd` processes, summed), `gobgpd`, `rustybgpd` or `holod` descended from
+//! the run's container, never a same-named process found elsewhere on the
+//! host.
 //!
 //! Before every run the harness waits `--cooldown-secs`, then until the CPU
 //! package temperature (`x86_pkg_temp`) is back within 5 °C of the idle
@@ -30,15 +32,20 @@
 //! that runs after a multi-core one does not start on a hot, slower-boosting
 //! CPU.
 //!
-//! A run that fails (a daemon that does not start, a send error, no
-//! convergence by `--timeout-secs`, a container that cannot be removed
-//! afterwards) is listed in the report, and the command then exits 1.
+//! A run that fails (a daemon that does not start, a send error, a daemon
+//! process that exits during the run, no convergence by `--timeout-secs`, a
+//! container that cannot be removed afterwards) is listed in the report with
+//! its cause, and the command then exits 1. A daemon that cannot take the
+//! workload is reported, never left out.
 //!
-//! Requires Docker and the images named by `--bird-image`, `--frr-image`,
-//! `--gobgp-image`; ironbgpd runs from `--ironbgpd-bin`. Linux only
-//! (host networking, `/proc`).
+//! Requires Docker and the images named by the `--*-image` options; ironbgpd
+//! runs from `--ironbgpd-bin`. Linux only (host networking, `/proc`).
 
 #![forbid(unsafe_code)]
+
+mod aspath;
+mod configs;
+mod parse;
 
 use std::{
     collections::BTreeSet,
@@ -46,11 +53,15 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     process::{ExitCode, Stdio},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use clap::Parser;
+use configs::{Kind, Setup, loader_addr, loader_as, sentinel};
 use ironbgp_client::{DaemonClient, IronbgpClient};
 use ironbgp_loadtest::peer::PeerHandle;
 use ironbgp_mrt::{
@@ -66,7 +77,7 @@ use tokio::{
 #[derive(Parser, Debug)]
 #[command(
     name = "headtohead",
-    about = "Full-table workload against ironbgpd, BIRD, FRR and GoBGP"
+    about = "Full-table workload against ironbgpd, BIRD, FRR, GoBGP, OpenBGPD, RustyBGP and Holo"
 )]
 struct Args {
     /// MRT `TABLE_DUMP_V2` file (.mrt or .gz)
@@ -81,8 +92,17 @@ struct Args {
     #[arg(long, default_value_t = 3)]
     runs: u32,
 
-    /// Comma-separated daemons: ironbgpd,bird,frr,gobgp
-    #[arg(long, default_value = "ironbgpd,bird,frr,gobgp", value_delimiter = ',')]
+    /// Keep only the first N routes of each peer's table: a quick check
+    /// that every daemon runs, not a measurement. Full tables when omitted.
+    #[arg(long)]
+    routes_per_peer: Option<usize>,
+
+    /// Comma-separated daemons: ironbgpd,bird,frr,gobgp,openbgpd,rustybgp,holo
+    #[arg(
+        long,
+        default_value = "ironbgpd,bird,frr,gobgp,openbgpd,rustybgp,holo",
+        value_delimiter = ','
+    )]
     daemons: Vec<String>,
 
     #[arg(long, default_value = "target/release/ironbgpd")]
@@ -93,6 +113,12 @@ struct Args {
     frr_image: String,
     #[arg(long, default_value = "h2h-gobgp:4.12.0")]
     gobgp_image: String,
+    #[arg(long, default_value = "h2h-openbgpd:9.3")]
+    openbgpd_image: String,
+    #[arg(long, default_value = "h2h-rustybgp:0.2.0")]
+    rustybgp_image: String,
+    #[arg(long, default_value = "h2h-holo:0.9.0")]
+    holo_image: String,
 
     /// FRR only: set `bgp input-queue-limit` (default 10000 messages). With
     /// the default, FRR stops reading a peer while its input queue is full
@@ -128,61 +154,12 @@ struct Args {
 
 type Res<T> = Result<T, String>;
 
-const DAEMON_AS: u32 = 65002;
-const PORT: u16 = 1179;
 const POLL: Duration = Duration::from_millis(100);
 /// The longest one control query (gRPC, `docker exec`) may take.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 /// How far above its idle temperature the CPU package may be when a run
 /// starts.
 const COOLDOWN_MARGIN_C: f64 = 5.0;
-
-fn loader_addr(i: usize) -> Ipv4Addr {
-    Ipv4Addr::new(127, 0, 0, 2 + u8::try_from(i).expect("at most 250 peers"))
-}
-fn loader_as(i: usize) -> u32 {
-    65101 + u32::try_from(i).expect("peer index")
-}
-fn sentinel(i: usize) -> Ipv4Addr {
-    Ipv4Addr::new(198, 18, u8::try_from(i).expect("peer index"), 1)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
-    Ironbgpd,
-    Bird,
-    Frr,
-    Gobgp,
-}
-
-impl Kind {
-    fn parse(s: &str) -> Res<Self> {
-        match s {
-            "ironbgpd" => Ok(Self::Ironbgpd),
-            "bird" => Ok(Self::Bird),
-            "frr" => Ok(Self::Frr),
-            "gobgp" => Ok(Self::Gobgp),
-            _ => Err(format!("unknown daemon {s:?}")),
-        }
-    }
-    fn container(self) -> &'static str {
-        match self {
-            Self::Ironbgpd => "",
-            Self::Bird => "h2h-bird",
-            Self::Frr => "h2h-frr",
-            Self::Gobgp => "h2h-gobgp",
-        }
-    }
-    /// The BGP process's name (`/proc/<pid>/comm`).
-    fn process(self) -> &'static str {
-        match self {
-            Self::Ironbgpd => "ironbgpd",
-            Self::Bird => "bird",
-            Self::Frr => "bgpd",
-            Self::Gobgp => "gobgpd",
-        }
-    }
-}
 
 /// One measured run.
 #[derive(Debug, Clone)]
@@ -235,8 +212,10 @@ async fn run(mut args: Args) -> Res<bool> {
         args.daemon_addr = Some(host_address().await?);
     }
     println!(
-        "daemons listen on {}:{PORT}",
-        args.daemon_addr.unwrap_or(Ipv4Addr::LOCALHOST)
+        "daemons listen on {}:{} (Holo: {})",
+        args.daemon_addr.unwrap_or(Ipv4Addr::LOCALHOST),
+        configs::PORT,
+        configs::HOLO_PORT
     );
     let kinds: Vec<Kind> = args
         .daemons
@@ -244,7 +223,7 @@ async fn run(mut args: Args) -> Res<bool> {
         .map(|d| Kind::parse(d))
         .collect::<Res<_>>()?;
     let max_peers = usize::from(*args.peers.iter().max().ok_or("no --peers")?);
-    let (views, msgs) = load_workload(&args.mrt, max_peers)?;
+    let (views, msgs) = load_workload(&args.mrt, max_peers, args.routes_per_peer)?;
 
     std::fs::create_dir_all(&args.work_dir).map_err(|e| e.to_string())?;
     let mut results = Vec::new();
@@ -325,6 +304,7 @@ async fn run(mut args: Args) -> Res<bool> {
 fn load_workload(
     mrt: &Path,
     max_peers: usize,
+    routes_per_peer: Option<usize>,
 ) -> Res<(Vec<Vec<RibEntry>>, Vec<Arc<Vec<Vec<u8>>>>)> {
     println!("Parsing {} …", mrt.display());
     let table = read_mrt_peer_views(mrt, max_peers, Window::ALL).map_err(|e| e.to_string())?;
@@ -335,13 +315,25 @@ fn load_workload(
         ));
     }
     let mut views: Vec<Vec<RibEntry>> = Vec::with_capacity(max_peers);
-    for (i, (peer_index, v)) in table.into_iter().enumerate() {
+    for (i, (peer_index, mut v)) in table.into_iter().enumerate() {
+        if let Some(n) = routes_per_peer {
+            v.truncate(n);
+        }
+        for e in &mut v {
+            e.attrs = aspath::prepend_as(&e.attrs, loader_as(i)).ok_or_else(|| {
+                format!(
+                    "view {i}: truncated attributes for {}/{}",
+                    e.prefix, e.prefix_len
+                )
+            })?;
+        }
         println!(
             "  view {i}: collector peer {peer_index}, {} prefixes",
             v.len()
         );
         views.push(v);
     }
+    check_first_as(&views)?;
     // Built once: the same bytes for every daemon.
     let msgs: Vec<Arc<Vec<Vec<u8>>>> = views
         .iter()
@@ -356,81 +348,24 @@ fn load_workload(
     Ok((views, msgs))
 }
 
-async fn one_run(
-    args: &Args,
-    kind: Kind,
-    peers: usize,
-    run: u32,
-    msgs: &[Arc<Vec<Vec<u8>>>],
-    views: &[Vec<RibEntry>],
-) -> Res<Outcome> {
-    stop(kind).await?;
-    // One directory per run, so a failed run's configs and logs are kept.
-    let dir = args
-        .work_dir
-        .join(format!("{kind:?}-{peers}p-run{run}").to_lowercase());
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    ensure_port_free(args.daemon_addr.unwrap_or(Ipv4Addr::LOCALHOST)).await?;
-    start(args, kind, peers, &dir).await?;
-    wait_ready(kind).await?;
-    // Only now: FRR's daemons start with `-d`, and until the control
-    // interface answers, the `bgpd` found may be the parent that forks the
-    // daemon and exits.
-    let pid = wait_pid(kind, kind.process()).await?;
-
-    let addr = args.daemon_addr.unwrap_or(Ipv4Addr::LOCALHOST);
-    let bgp = SocketAddr::from((addr, PORT));
-    let mut loaders = Vec::new();
-    for i in 0..peers {
-        loaders.push(connect_retry(i, bgp).await?);
+/// Every route of view `i` must start its `AS_PATH` with peer `i`'s AS, as
+/// a real eBGP neighbour's do, or a daemon that makes RFC 4271 §6.3's
+/// first-AS check discards it.
+fn check_first_as(views: &[Vec<RibEntry>]) -> Res<()> {
+    for (i, v) in views.iter().enumerate() {
+        if let Some(e) = v
+            .iter()
+            .find(|e| aspath::first_as(&e.attrs) != Some(loader_as(i)))
+        {
+            return Err(format!(
+                "view {i}: {}/{} does not start its AS_PATH with the peer's AS {}",
+                e.prefix,
+                e.prefix_len,
+                loader_as(i)
+            ));
+        }
     }
-    let cpu0 = proc_cpu(pid).unwrap_or(0.0);
-    let timeout = Duration::from_secs(args.timeout_secs);
-
-    let start = Instant::now();
-    // One deadline for the whole convergence, sends and queries alike: a
-    // control query that stalls under load is abandoned at the deadline too
-    // (its `docker exec` killed; `stop` then removes the container).
-    let converge = timeout_at(
-        (start + timeout).into(),
-        converge(kind, peers, &loaders, msgs, timeout, start),
-    )
-    .await
-    .map_err(|_| format!("not converged after {timeout:?}"))??;
-    if !is_alive(pid) {
-        return Err(format!(
-            "the {} process (pid {pid}) is gone",
-            kind.process()
-        ));
-    }
-    let cpu = proc_cpu(pid).unwrap_or(0.0) - cpu0;
-    let peak = proc_status(pid, "VmHWM:").unwrap_or(0);
-    let best = best_routes(kind, peers).await?;
-    sleep(Duration::from_secs(2)).await;
-    let best_later = best_routes(kind, peers).await?;
-    let mut extra = String::new();
-    if kind == Kind::Frr
-        && let Ok(z) = wait_pid(kind, "zebra").await
-    {
-        let _ = write!(
-            extra,
-            "(zebra peak {} MiB)",
-            proc_status(z, "VmHWM:").unwrap_or(0) / 1024
-        );
-    }
-    Ok(Outcome {
-        daemon: label(args, kind),
-        peers,
-        prefixes_sent: views[..peers].iter().map(|v| v.len() as u64).sum(),
-        converge,
-        best_routes: best_later,
-        stable: best == best_later,
-        peak_rss_kib: peak,
-        cpu_secs: cpu,
-        extra,
-        start_temp_c: None,
-    })
+    Ok(())
 }
 
 /// Waits before a run: `--cooldown-secs`, then until the CPU package is within
@@ -506,35 +441,305 @@ fn cpu_power_settings() -> String {
     )
 }
 
-/// Sends every peer's UPDATEs and polls until the daemon's table holds every
-/// sentinel; the time from `start`. The caller bounds the whole of it.
-async fn converge(
+async fn one_run(
+    args: &Args,
     kind: Kind,
     peers: usize,
-    loaders: &[PeerHandle],
+    run: u32,
     msgs: &[Arc<Vec<Vec<u8>>>],
-    timeout: Duration,
+    views: &[Vec<RibEntry>],
+) -> Res<Outcome> {
+    stop(kind).await?;
+    // One directory per run, so a failed run's configs and logs are kept.
+    let dir = args
+        .work_dir
+        .join(format!("{kind:?}-{peers}p-run{run}").to_lowercase());
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    ensure_port_free(args.daemon_addr.unwrap_or(Ipv4Addr::LOCALHOST), kind.port()).await?;
+    start(args, kind, peers, &dir).await?;
+    let outcome = measure(args, kind, peers, msgs, views).await;
+    // The container's output, whatever happened (it is kept until `stop`).
+    if kind != Kind::Ironbgpd {
+        save_container_log(kind, &dir).await;
+    }
+    outcome
+}
+
+async fn measure(
+    args: &Args,
+    kind: Kind,
+    peers: usize,
+    msgs: &[Arc<Vec<Vec<u8>>>],
+    views: &[Vec<RibEntry>],
+) -> Res<Outcome> {
+    wait_ready(kind).await?;
+    configure(kind).await?;
+    // Only now: FRR's daemons start with `-d`, and until the control
+    // interface answers, the `bgpd` found may be the parent that forks the
+    // daemon and exits.
+    let pids = wait_pids(kind, kind.process()).await?;
+
+    let addr = args.daemon_addr.unwrap_or(Ipv4Addr::LOCALHOST);
+    let bgp = SocketAddr::from((addr, kind.port()));
+    let mut loaders = Vec::new();
+    for i in 0..peers {
+        loaders.push(connect_retry(i, bgp).await?);
+    }
+    let cpu0: f64 = pids.iter().map(|&p| proc_cpu(p).unwrap_or(0.0)).sum();
+    let timeout = Duration::from_secs(args.timeout_secs);
+    let progress = Progress::default();
+
+    let start = Instant::now();
+    // One deadline for the whole convergence, sends and queries alike: a
+    // control query that stalls under load is abandoned at the deadline too
+    // (its `docker exec` killed; `stop` then removes the container).
+    let sends = futures::future::join_all(
+        loaders
+            .iter()
+            .zip(msgs)
+            .map(|(l, m)| l.send_all(Arc::clone(m), timeout)),
+    );
+    let sends = async {
+        for r in sends.await {
+            r.map_err(|e| format!("send: {e}"))?;
+        }
+        Ok(())
+    };
+    let mut probe = Probe {
+        kind,
+        peers,
+        gate: TableGate::default(),
+    };
+    let converge = timeout_at(
+        (start + timeout).into(),
+        converge(
+            peers,
+            sends,
+            &mut probe,
+            || exited(kind, &pids),
+            &progress,
+            start,
+        ),
+    )
+    .await
+    .map_err(|_| {
+        format!(
+            "not converged after {timeout:?}: {}",
+            progress.describe(peers)
+        )
+    })??;
+    if let Some(e) = exited(kind, &pids) {
+        return Err(e);
+    }
+    let cpu: f64 = pids
+        .iter()
+        .map(|&p| proc_cpu(p).unwrap_or(0.0))
+        .sum::<f64>()
+        - cpu0;
+    let peak: u64 = pids
+        .iter()
+        .map(|&p| proc_status(p, "VmHWM:").unwrap_or(0))
+        .sum();
+    let best = table_size(kind).await?;
+    sleep(Duration::from_secs(2)).await;
+    let best_later = table_size(kind).await?;
+    if let Some(e) = incomplete(best_later, distinct_prefixes(&views[..peers])) {
+        return Err(e);
+    }
+    let extra = extra_note(kind, &pids).await;
+    Ok(Outcome {
+        daemon: label(args, kind),
+        peers,
+        prefixes_sent: views[..peers].iter().map(|v| v.len() as u64).sum(),
+        converge,
+        best_routes: best_later,
+        stable: best == best_later,
+        peak_rss_kib: peak,
+        cpu_secs: cpu,
+        extra,
+        start_temp_c: None,
+    })
+}
+
+/// The report's note on a run: FRR's zebra peak, and how many processes a
+/// daemon's figures sum.
+async fn extra_note(kind: Kind, pids: &[u32]) -> String {
+    let mut extra = String::new();
+    if kind == Kind::Frr
+        && let Ok(z) = wait_pids(kind, "zebra").await
+    {
+        let _ = write!(
+            extra,
+            "(zebra peak {} MiB)",
+            z.iter()
+                .map(|&p| proc_status(p, "VmHWM:").unwrap_or(0))
+                .sum::<u64>()
+                / 1024
+        );
+    }
+    if pids.len() > 1 {
+        let _ = write!(
+            extra,
+            "({} {} processes, summed)",
+            pids.len(),
+            kind.process()
+        );
+    }
+    extra
+}
+
+/// The share of the distinct prefixes sent that a daemon's table must hold
+/// for its run to count. The daemons apply different RFC rules to the same
+/// input and keep slightly different tables (under 0.01 % apart on a full
+/// table, HEADTOHEAD.md); one that keeps far fewer has not taken the
+/// workload in, however quickly its sentinels arrived.
+const MIN_TABLE_SHARE: f64 = 0.99;
+
+/// The distinct prefixes in `views`, with one sentinel per view: what a
+/// daemon that accepts the workload holds, give or take its RFC rules.
+fn distinct_prefixes(views: &[Vec<RibEntry>]) -> u64 {
+    let set: std::collections::HashSet<(Ipv4Addr, u8)> = views
+        .iter()
+        .flatten()
+        .map(|e| (e.prefix, e.prefix_len))
+        .chain((0..views.len()).map(|i| (sentinel(i), 32)))
+        .collect();
+    set.len() as u64
+}
+
+/// Why a run whose daemon ends with `best` routes of `distinct` distinct
+/// prefixes sent cannot count, if it cannot.
+fn incomplete(best: u64, distinct: u64) -> Option<String> {
+    #[allow(clippy::cast_precision_loss)]
+    let short = (best as f64) < distinct as f64 * MIN_TABLE_SHARE;
+    short.then(|| {
+        format!(
+            "the daemon holds {best} routes of the {distinct} distinct prefixes sent \
+             (under {:.0} %): it did not take the workload in; see daemon.log",
+            MIN_TABLE_SHARE * 100.0
+        )
+    })
+}
+
+/// Why the run cannot go on, if one of `pids` (the BGP processes this run
+/// started) has exited.
+fn exited(kind: Kind, pids: &[u32]) -> Option<String> {
+    pids.iter().find(|&&p| !is_alive(p)).map(|p| {
+        format!(
+            "the {} process (pid {p}) exited during the run; its output is in daemon.log",
+            kind.process()
+        )
+    })
+}
+
+/// What the polls saw last, for the error of a run that does not converge.
+#[derive(Default)]
+struct Progress {
+    /// Sentinels found by the last lookup.
+    present: AtomicUsize,
+    /// Lookups made.
+    lookups: AtomicUsize,
+    /// The table size the last gated poll read (Holo), plus one; 0: none.
+    table: AtomicU64,
+}
+
+impl Progress {
+    fn describe(&self, peers: usize) -> String {
+        let mut s = format!(
+            "{} of {peers} sentinels in the table at the last of {} lookups",
+            self.present.load(Ordering::Relaxed),
+            self.lookups.load(Ordering::Relaxed)
+        );
+        if let Some(t) = self.table.load(Ordering::Relaxed).checked_sub(1) {
+            let _ = write!(s, ", table size {t}");
+        }
+        s
+    }
+}
+
+/// One poll of the daemon under test.
+trait Poll {
+    /// How many sentinels its table holds, or `None` if this poll did not
+    /// look (Holo, while its table is still growing). `sends_done`: every
+    /// peer has written all its UPDATEs.
+    async fn present(&mut self, sends_done: bool, progress: &Progress) -> Res<Option<usize>>;
+}
+
+/// Holds Holo's sentinel lookups, which walk its Loc-RIB (see
+/// [`parse::sentinel_script`]), until the peers have sent everything and the
+/// table size (an O(1) read) has stopped growing between two polls; until
+/// then, polls read only the size. Every other daemon is looked up on every
+/// poll.
+#[derive(Default)]
+struct TableGate {
+    last: Option<u64>,
+}
+
+impl TableGate {
+    /// Whether to look up the sentinels after a poll that read `size`.
+    fn open(&mut self, size: u64, sends_done: bool) -> bool {
+        let steady = self.last == Some(size);
+        self.last = Some(size);
+        sends_done && steady
+    }
+}
+
+struct Probe {
+    kind: Kind,
+    peers: usize,
+    gate: TableGate,
+}
+
+impl Poll for Probe {
+    async fn present(&mut self, sends_done: bool, progress: &Progress) -> Res<Option<usize>> {
+        if self.kind == Kind::Holo {
+            let size = table_size(self.kind).await?;
+            progress.table.store(size + 1, Ordering::Relaxed);
+            if !self.gate.open(size, sends_done) {
+                return Ok(None);
+            }
+        }
+        sentinels_present(self.kind, self.peers).await.map(Some)
+    }
+}
+
+/// Runs `sends` (every peer's UPDATEs) and polls until the daemon's table
+/// holds every sentinel; the time from `start`. Fails as soon as `exited`
+/// reports a BGP process gone, rather than at the deadline. The caller
+/// bounds the whole of it.
+async fn converge(
+    peers: usize,
+    sends: impl Future<Output = Res<()>>,
+    probe: &mut impl Poll,
+    exited: impl Fn() -> Option<String>,
+    progress: &Progress,
     start: Instant,
 ) -> Res<Duration> {
-    let sends: Vec<_> = loaders
-        .iter()
-        .zip(msgs)
-        .map(|(l, m)| l.send_all(Arc::clone(m), timeout))
-        .collect();
-    let send_all = futures::future::join_all(sends);
-    tokio::pin!(send_all);
+    tokio::pin!(sends);
     let mut sends_done = false;
     loop {
         tokio::select! {
-            r = &mut send_all, if !sends_done => {
-                for x in r {
-                    x.map_err(|e| format!("send: {e}"))?;
-                }
+            r = &mut sends, if !sends_done => {
+                r?;
                 sends_done = true;
             }
             () = sleep(POLL) => {
-                if sentinels_present(kind, peers).await? == peers {
-                    return Ok(start.elapsed());
+                if let Some(e) = exited() {
+                    return Err(e);
+                }
+                match probe.present(sends_done, progress).await {
+                    Ok(None) => {}
+                    Ok(Some(n)) => {
+                        progress.present.store(n, Ordering::Relaxed);
+                        progress.lookups.fetch_add(1, Ordering::Relaxed);
+                        if n == peers {
+                            return Ok(start.elapsed());
+                        }
+                    }
+                    // A query that fails because the daemon has just died
+                    // says so, not only that the query failed.
+                    Err(e) => return Err(exited().unwrap_or(e)),
                 }
             }
         }
@@ -555,154 +760,131 @@ fn label(args: &Args, kind: Kind) -> String {
                 .unwrap_or_default()
         ),
         Kind::Gobgp => format!("GoBGP {}", tag(&args.gobgp_image)),
+        Kind::Openbgpd => format!("OpenBGPD {}", tag(&args.openbgpd_image)),
+        Kind::Rustybgp => format!("RustyBGP {}", tag(&args.rustybgp_image)),
+        Kind::Holo => format!("Holo {}", tag(&args.holo_image)),
     }
 }
 
 // ── Daemon lifecycle ─────────────────────────────────────────────────────────
 
-#[allow(clippy::too_many_lines)] // one config template per daemon
 async fn start(args: &Args, kind: Kind, peers: usize, dir: &Path) -> Res<()> {
-    let addr = args.daemon_addr.unwrap_or(Ipv4Addr::LOCALHOST);
+    let setup = Setup {
+        addr: args.daemon_addr.unwrap_or(Ipv4Addr::LOCALHOST),
+        peers,
+        frr_input_queue_limit: args.frr_input_queue_limit,
+    };
+    let files = configs::files(kind, &setup);
+    for f in &files {
+        std::fs::write(dir.join(f.name), &f.text).map_err(|e| e.to_string())?;
+    }
     let abs = std::fs::canonicalize(dir).map_err(|e| e.to_string())?;
-    let docker = |image: &str, mounts: &[(&str, &str)], cmd: &[&str]| {
-        let mut c = Command::new("docker");
-        c.args([
-            "run",
-            "-d",
-            "--rm",
-            "--network",
-            "host",
-            "--name",
-            kind.container(),
-        ]);
-        if kind == Kind::Frr {
-            // FRR's daemons refuse to start without these. `bgp no-rib` keeps
-            // BGP routes out of zebra, so nothing is installed in the host's
-            // tables (and nothing else is configured).
+    if kind == Kind::Ironbgpd {
+        let log = std::fs::File::create(dir.join("daemon.log")).map_err(|e| e.to_string())?;
+        let child = std::process::Command::new(&args.ironbgpd_bin)
+            .arg(abs.join("ironbgpd.toml"))
+            .stdout(Stdio::from(log.try_clone().map_err(|e| e.to_string())?))
+            .stderr(Stdio::from(log))
+            .spawn()
+            .map_err(|e| format!("ironbgpd: {e}"))?;
+        // Kept so `wait_pids` measures this process and `stop` can kill
+        // *and reap* it.
+        *IRONBGPD.lock().expect("lock") = Some(child);
+        return Ok(());
+    }
+    // Not `--rm`: a container whose daemon exits stays until `stop`, so its
+    // output can be saved.
+    let mut c = Command::new("docker");
+    c.args(["run", "-d", "--network", "host", "--name", kind.container()]);
+    match kind {
+        // FRR's daemons refuse to start without these. `bgp no-rib` keeps
+        // BGP routes out of zebra, so nothing is installed in the host's
+        // tables (and nothing else is configured).
+        Kind::Frr => {
             c.args(["--cap-add", "NET_ADMIN", "--cap-add", "SYS_ADMIN"]);
         }
-        for (host, guest) in mounts {
-            c.arg("-v").arg(format!("{}/{host}:{guest}", abs.display()));
+        // Holo installs every best route in the kernel and turns forwarding
+        // on at startup, with no setting to stop it. Docker's default
+        // capabilities leave out NET_ADMIN and mount /proc/sys read-only, so
+        // in the host's network namespace both fail and change nothing.
+        Kind::Holo => {
+            c.args(["--cap-drop", "NET_ADMIN", "-e", HOLO_LOG]);
         }
-        c.arg(image).args(cmd);
-        c
-    };
+        _ => {}
+    }
+    for f in files.iter().filter(|f| f.mount.is_some()) {
+        c.arg("-v").arg(format!(
+            "{}/{}:{}:ro",
+            abs.display(),
+            f.name,
+            f.mount.unwrap_or_default()
+        ));
+    }
+    c.arg(image(args, kind));
+    run_ok(c).await
+}
+
+/// holod's log filter: warnings and errors, as BIRD's `log stderr { warning,
+/// error, fatal }`, without holo-routing's netlink errors, one per best route
+/// whose kernel installation fails (see `start`).
+const HOLO_LOG: &str = "RUST_LOG=holo=warn,holo_routing::netlink=off";
+
+fn image(args: &Args, kind: Kind) -> &str {
     match kind {
-        Kind::Ironbgpd => {
-            let mut s = format!(
-                "[daemon]\nlocal_as = {DAEMON_AS}\nbgp_id = \"10.255.255.2\"\nbgp_port = {PORT}\n\
-                 grpc_port = 51200\nfib_install = false\n"
-            );
-            for i in 0..peers {
-                let _ = write!(
-                    s,
-                    "\n[[peers]]\naddress = \"{}\"\nremote_as = {}\nimport_default = \"accept\"\nexport_default = \"reject\"\n",
-                    loader_addr(i),
-                    loader_as(i)
-                );
-            }
-            std::fs::write(dir.join("ironbgpd.toml"), s).map_err(|e| e.to_string())?;
-            let log = std::fs::File::create(dir.join("daemon.log")).map_err(|e| e.to_string())?;
-            let child = std::process::Command::new(&args.ironbgpd_bin)
-                .arg(abs.join("ironbgpd.toml"))
-                .stdout(Stdio::from(log.try_clone().map_err(|e| e.to_string())?))
-                .stderr(Stdio::from(log))
-                .spawn()
-                .map_err(|e| format!("ironbgpd: {e}"))?;
-            // Kept so `wait_pid` measures this process and `stop` can kill
-            // *and reap* it.
-            *IRONBGPD.lock().expect("lock") = Some(child);
-            Ok(())
-        }
-        Kind::Bird => {
-            let mut s = String::from(
-                "router id 10.255.255.2;\nlog stderr { warning, error, fatal };\n\
-                 protocol device { }\n\
-                 # Host routes, so recursive next hops resolve via the default route; nothing exported.\n\
-                 protocol kernel { ipv4 { import all; export none; }; learn; }\n\
-                 template bgp loader {\n  local ADDR port 1179 as 65002;\n  multihop;\n  passive on;\n\
-                 \x20 ipv4 { import all; export none; };\n}\n",
-            )
-            .replace("ADDR", &addr.to_string());
-            for i in 0..peers {
-                let _ = writeln!(
-                    s,
-                    "protocol bgp l{i} from loader {{ neighbor {} as {}; }}",
-                    loader_addr(i),
-                    loader_as(i)
-                );
-            }
-            std::fs::write(dir.join("bird.conf"), s).map_err(|e| e.to_string())?;
-            run_ok(docker(
-                &args.bird_image,
-                &[("bird.conf", "/etc/bird/bird.conf")],
-                &[],
-            ))
-            .await
-        }
-        Kind::Frr => {
-            let daemons = "bgpd=yes\nvtysh_enable=yes\nzebra_options=\"  -A 127.0.0.1 -s 90000000\"\n\
-                           mgmtd_options=\"  -A 127.0.0.1\"\nbgpd_options=\"   -A 127.0.0.1 -p 1179\"\n";
-            let mut s = String::from(
-                "frr defaults traditional\nhostname h2h\nip nht resolve-via-default\nbgp no-rib\nINPUTQ\
-                 route-map DENY deny 10\n!\n\
-                 router bgp 65002\n bgp router-id 10.255.255.2\n no bgp ebgp-requires-policy\n\
-                 \x20neighbor LOADERS peer-group\n neighbor LOADERS remote-as external\n\
-                 \x20neighbor LOADERS passive\n neighbor LOADERS ebgp-multihop 2\n\
-                 \x20no neighbor LOADERS enforce-first-as\n",
-            )
-            .replace(
-                "INPUTQ",
-                &args
-                    .frr_input_queue_limit
-                    .map(|n| format!("bgp input-queue-limit {n}\n"))
-                    .unwrap_or_default(),
-            );
-            for i in 0..peers {
-                let _ = writeln!(s, " neighbor {} peer-group LOADERS", loader_addr(i));
-            }
-            s.push_str(" address-family ipv4 unicast\n  neighbor LOADERS route-map DENY out\n exit-address-family\n!\n");
-            std::fs::write(dir.join("daemons"), daemons).map_err(|e| e.to_string())?;
-            std::fs::write(dir.join("frr.conf"), s).map_err(|e| e.to_string())?;
-            std::fs::write(dir.join("vtysh.conf"), "service integrated-vtysh-config\n")
-                .map_err(|e| e.to_string())?;
-            run_ok(docker(
-                &args.frr_image,
-                &[
-                    ("daemons", "/etc/frr/daemons"),
-                    ("frr.conf", "/etc/frr/frr.conf"),
-                    ("vtysh.conf", "/etc/frr/vtysh.conf"),
-                ],
-                &[],
-            ))
-            .await
-        }
-        Kind::Gobgp => {
-            let mut s = format!(
-                "[global.config]\n  as = {DAEMON_AS}\n  router-id = \"10.255.255.2\"\n  port = {PORT}\n\
-                 \x20 local-address-list = [\"{addr}\"]\n\
-                 [global.apply-policy.config]\n  default-import-policy = \"accept-route\"\n\
-                 \x20 default-export-policy = \"reject-route\"\n"
-            );
-            for i in 0..peers {
-                let _ = write!(
-                    s,
-                    "\n[[neighbors]]\n  [neighbors.config]\n    neighbor-address = \"{}\"\n    peer-as = {}\n\
-                     \x20 [neighbors.transport.config]\n    passive-mode = true\n    local-address = \"{}\"\n\
-                     \x20 [neighbors.ebgp-multihop.config]\n    enabled = true\n    multihop-ttl = 2\n",
-                    loader_addr(i),
-                    loader_as(i),
-                    addr
-                );
-            }
-            std::fs::write(dir.join("gobgpd.conf"), s).map_err(|e| e.to_string())?;
-            run_ok(docker(
-                &args.gobgp_image,
-                &[("gobgpd.conf", "/etc/gobgp/gobgpd.conf")],
-                &[],
-            ))
-            .await
-        }
+        Kind::Ironbgpd => "",
+        Kind::Bird => &args.bird_image,
+        Kind::Frr => &args.frr_image,
+        Kind::Gobgp => &args.gobgp_image,
+        Kind::Openbgpd => &args.openbgpd_image,
+        Kind::Rustybgp => &args.rustybgp_image,
+        Kind::Holo => &args.holo_image,
+    }
+}
+
+/// Holo takes its running configuration over its northbound interface, not
+/// from a file at startup: `holo-cli` commits the generated one. It reports
+/// a rejected line on standard error and still exits 0, so any such line
+/// fails the run.
+async fn configure(kind: Kind) -> Res<()> {
+    if kind != Kind::Holo {
+        return Ok(());
+    }
+    let out = bounded(
+        Command::new("docker")
+            .args([
+                "exec",
+                kind.container(),
+                "holo-cli",
+                "--no-pager",
+                "--file",
+                "/etc/holo-h2h.conf",
+            ])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await?
+    .map_err(|e| e.to_string())?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if out.status.success() && !stderr.contains('%') {
+        Ok(())
+    } else {
+        Err(format!("holo-cli --file: {} {}", out.status, stderr.trim()))
+    }
+}
+
+/// Saves the container's output as `daemon.log` in the run's directory.
+async fn save_container_log(kind: Kind, dir: &Path) {
+    if let Ok(Ok(out)) = bounded(
+        Command::new("docker")
+            .args(["logs", kind.container()])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    {
+        let mut log = out.stdout;
+        log.extend(out.stderr);
+        let _ = std::fs::write(dir.join("daemon.log"), log);
     }
 }
 
@@ -753,10 +935,10 @@ async fn remove_container(mut cmd: Command, limit: Duration) -> Res<()> {
     }
 }
 
-/// The PID of the process named `name` that this run started: the spawned
-/// ironbgpd, or a live descendant of `kind`'s container's init process.
-/// Never a same-named process elsewhere on the host.
-async fn wait_pid(kind: Kind, name: &str) -> Res<u32> {
+/// The PIDs of the processes named `name` that this run started: the
+/// spawned ironbgpd, or the live descendants of `kind`'s container's init
+/// process. Never a same-named process elsewhere on the host.
+async fn wait_pids(kind: Kind, name: &str) -> Res<Vec<u32>> {
     if kind == Kind::Ironbgpd {
         let pid = IRONBGPD
             .lock()
@@ -765,16 +947,17 @@ async fn wait_pid(kind: Kind, name: &str) -> Res<u32> {
             .map(std::process::Child::id)
             .ok_or("ironbgpd was not started")?;
         return if is_alive(pid) {
-            Ok(pid)
+            Ok(vec![pid])
         } else {
             Err(format!("ironbgpd (pid {pid}) exited at startup"))
         };
     }
     for _ in 0..300 {
-        if let Some(init) = container_pid(kind).await
-            && let Some(pid) = descendant_named(init, name)
-        {
-            return Ok(pid);
+        if let Some(init) = container_pid(kind).await {
+            let pids = descendants_named(init, name);
+            if !pids.is_empty() {
+                return Ok(pids);
+            }
         }
         sleep(Duration::from_millis(100)).await;
     }
@@ -799,10 +982,13 @@ async fn container_pid(kind: Kind) -> Option<u32> {
     (pid != 0).then_some(pid)
 }
 
-/// A live process named `name` among `root` and its descendants.
-fn descendant_named(root: u32, name: &str) -> Option<u32> {
+/// The live processes named `name` among `root` and its descendants.
+fn descendants_named(root: u32, name: &str) -> Vec<u32> {
     let mut children: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
-    for entry in std::fs::read_dir("/proc").ok()?.flatten() {
+    let Ok(proc) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    for entry in proc.flatten() {
         let Some(pid) = entry
             .file_name()
             .to_str()
@@ -814,17 +1000,19 @@ fn descendant_named(root: u32, name: &str) -> Option<u32> {
             children.entry(ppid).or_default().push(pid);
         }
     }
+    let mut found = Vec::new();
     let mut stack = vec![root];
     while let Some(pid) = stack.pop() {
         if is_alive(pid)
             && std::fs::read_to_string(format!("/proc/{pid}/comm"))
                 .is_ok_and(|comm| comm.trim_end() == name)
         {
-            return Some(pid);
+            found.push(pid);
         }
         stack.extend(children.get(&pid).into_iter().flatten());
     }
-    None
+    found.sort_unstable();
+    found
 }
 
 fn proc_ppid(pid: u32) -> Option<u32> {
@@ -840,24 +1028,47 @@ async fn wait_ready(kind: Kind) -> Res<()> {
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut last = String::from("no attempt finished");
     while Instant::now() < deadline {
-        match timeout_at(deadline.into(), best_routes(kind, 0)).await {
-            Ok(Ok(_)) => return Ok(()),
+        match timeout_at(deadline.into(), answers(kind)).await {
+            Ok(Ok(())) => return Ok(()),
             Ok(Err(e)) => last = e,
             Err(_) => last = "the last attempt was still waiting".into(),
         }
         sleep(Duration::from_millis(100)).await;
     }
-    let exited = kind == Kind::Ironbgpd
-        && IRONBGPD
+    let exited = if kind == Kind::Ironbgpd {
+        IRONBGPD
             .lock()
             .expect("lock")
             .as_mut()
-            .is_some_and(|c| !matches!(c.try_wait(), Ok(None)));
+            .is_some_and(|c| !matches!(c.try_wait(), Ok(None)))
+    } else {
+        container_pid(kind).await.is_none()
+    };
     Err(format!(
         "{kind:?} control interface never answered within 30 s{}: {}",
-        if exited { " (the process exited)" } else { "" },
+        if exited {
+            " (the process exited; its output is in daemon.log)"
+        } else {
+            ""
+        },
         last.trim()
     ))
+}
+
+/// Whether the daemon's control interface answers (see
+/// [`parse::ready_command`]).
+async fn answers(kind: Kind) -> Res<()> {
+    if kind == Kind::Ironbgpd {
+        return table_size(kind).await.map(|_| ());
+    }
+    let cmd = parse::ready_command(kind);
+    let cmd: Vec<&str> = cmd.iter().map(String::as_str).collect();
+    let out = exec(kind, &cmd).await?;
+    if parse::ready(kind, &out) {
+        Ok(())
+    } else {
+        Err(out)
+    }
 }
 
 /// `fut`, abandoned after [`QUERY_TIMEOUT`].
@@ -909,64 +1120,22 @@ async fn sentinels_present(kind: Kind, peers: usize) -> Res<usize> {
         }
         return Ok(n);
     }
-    // Exact lookups of each sentinel, one `docker exec` per poll: a query
-    // that walks the table (`longer-prefixes`, a `where` filter) would load
-    // the daemon being measured on every poll.
-    let script: String = (0..peers)
-        .map(|i| {
-            let p = format!("{}/32", sentinel(i));
-            match kind {
-                Kind::Bird => format!("birdc show route {p};"),
-                Kind::Frr => format!("vtysh -c 'show bgp ipv4 unicast {p}';"),
-                Kind::Gobgp => format!("gobgp global rib {p};"),
-                Kind::Ironbgpd => unreachable!(),
-            }
-        })
-        .collect();
-    let out = exec(kind, &["sh", "-c", &format!("{script} true")]).await?;
-    let want: BTreeSet<String> = (0..peers).map(|i| sentinel(i).to_string()).collect();
-    Ok(want
-        .iter()
-        .filter(|s| out.contains(&format!("{s}/32")))
-        .count())
+    // Exact lookups of each sentinel, one `docker exec` per poll.
+    let out = exec(kind, &["sh", "-c", &parse::sentinel_script(kind, peers)]).await?;
+    Ok(parse::sentinels_in(&out, peers))
 }
 
-/// Best routes (one per destination) in the daemon's table.
-async fn best_routes(kind: Kind, peers: usize) -> Res<u64> {
-    let number_after = |text: &str, key: &str| -> Option<u64> {
-        let rest = &text[text.find(key)? + key.len()..];
-        rest.trim_start()
-            .split(|c: char| !c.is_ascii_digit())
-            .next()?
-            .parse()
-            .ok()
-    };
-    match kind {
-        Kind::Ironbgpd => {
-            let mut c =
-                IronbgpClient::connect("http://127.0.0.1:51200").map_err(|e| e.to_string())?;
-            let ps = bounded(c.list_peers()).await?.map_err(|e| e.to_string())?;
-            let _ = peers;
-            Ok(ps.iter().map(|p| u64::from(p.prefixes_accepted)).sum())
-        }
-        Kind::Bird => {
-            // "N of M routes for K networks in table master4"
-            let out = exec(kind, &["birdc", "show", "route", "count"]).await?;
-            let line = out
-                .lines()
-                .find(|l| l.contains("master4"))
-                .ok_or_else(|| out.clone())?;
-            number_after(line, "routes for").ok_or(out)
-        }
-        Kind::Frr => {
-            let out = exec(kind, &["vtysh", "-c", "show bgp ipv4 unicast summary json"]).await?;
-            number_after(&out, "\"ribCount\":").ok_or(out)
-        }
-        Kind::Gobgp => {
-            let out = exec(kind, &["gobgp", "global", "rib", "summary"]).await?;
-            number_after(&out, "Destination:").ok_or(out)
-        }
+/// The daemon's table size (see [`parse::table_size`]): best routes, or for
+/// `OpenBGPD` and Holo destinations.
+async fn table_size(kind: Kind) -> Res<u64> {
+    if kind == Kind::Ironbgpd {
+        let mut c = IronbgpClient::connect("http://127.0.0.1:51200").map_err(|e| e.to_string())?;
+        let ps = bounded(c.list_peers()).await?.map_err(|e| e.to_string())?;
+        return Ok(ps.iter().map(|p| u64::from(p.prefixes_accepted)).sum());
     }
+    let cmd = parse::table_size_command(kind);
+    let cmd: Vec<&str> = cmd.iter().map(String::as_str).collect();
+    parse::table_size(kind, &exec(kind, &cmd).await?)
 }
 
 /// Runs `cmd` in the container, killing the `docker exec` if it does not
@@ -1008,16 +1177,36 @@ fn is_alive(pid: u32) -> bool {
     })
 }
 
-/// Waits until nothing listens on `addr:PORT`, so the peers cannot reach a
+/// Waits until nothing listens on `addr:port`, so the peers cannot reach a
 /// daemon left over from an earlier run instead of the one under test.
-async fn ensure_port_free(addr: Ipv4Addr) -> Res<()> {
+/// Binding is the test; for a port this user may not bind (Holo's 179), the
+/// kernel's socket table is read instead.
+async fn ensure_port_free(addr: Ipv4Addr, port: u16) -> Res<()> {
     for _ in 0..150 {
-        if std::net::TcpListener::bind((addr, PORT)).is_ok() {
-            return Ok(());
+        match std::net::TcpListener::bind((addr, port)) {
+            Ok(_) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                let tables = ["/proc/net/tcp", "/proc/net/tcp6"]
+                    .map(|f| std::fs::read_to_string(f).unwrap_or_default());
+                if !tables.iter().any(|t| listens_on(t, port)) {
+                    return Ok(());
+                }
+            }
+            Err(_) => {}
         }
         sleep(Duration::from_millis(100)).await;
     }
-    Err(format!("{addr}:{PORT} is still in use by another process"))
+    Err(format!("{addr}:{port} is still in use by another process"))
+}
+
+/// Whether a `/proc/net/tcp` or `tcp6` table holds a listening socket
+/// (state `0A`) on `port`, at any address.
+fn listens_on(table: &str, port: u16) -> bool {
+    let port = format!(":{port:04X}");
+    table.lines().skip(1).any(|l| {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        f.get(1).is_some_and(|local| local.ends_with(&port)) && f.get(3) == Some(&"0A")
+    })
 }
 
 fn proc_status(pid: u32, field: &str) -> Option<u64> {
@@ -1290,6 +1479,285 @@ mod tests {
         );
     }
 
+    /// A scripted daemon: `answers[i]` is poll `i`'s answer (the last one
+    /// repeats); `exit_after` polls, its process is gone.
+    struct Scripted {
+        answers: Vec<Res<Option<usize>>>,
+        polls: std::cell::Cell<usize>,
+        sends_seen: Vec<bool>,
+    }
+
+    impl Scripted {
+        fn new(answers: Vec<Res<Option<usize>>>) -> Self {
+            Self {
+                answers,
+                polls: std::cell::Cell::new(0),
+                sends_seen: Vec::new(),
+            }
+        }
+    }
+
+    impl Poll for Scripted {
+        async fn present(&mut self, sends_done: bool, _: &Progress) -> Res<Option<usize>> {
+            let i = self.polls.get();
+            self.polls.set(i + 1);
+            self.sends_seen.push(sends_done);
+            self.answers[i.min(self.answers.len() - 1)].clone()
+        }
+    }
+
+    fn never_exits() -> Option<String> {
+        None
+    }
+
+    #[tokio::test]
+    async fn converge_stops_when_every_sentinel_is_present() {
+        let progress = Progress::default();
+        let mut d = Scripted::new(vec![Ok(Some(0)), Ok(None), Ok(Some(1)), Ok(Some(2))]);
+        let t = converge(
+            2,
+            async { Ok(()) },
+            &mut d,
+            never_exits,
+            &progress,
+            Instant::now(),
+        )
+        .await
+        .unwrap();
+        assert!(t >= POLL * 4, "{t:?}");
+        assert_eq!(d.polls.get(), 4);
+        assert_eq!(progress.present.load(Ordering::Relaxed), 2);
+        // A poll that did not look (`None`) is not a lookup.
+        assert_eq!(progress.lookups.load(Ordering::Relaxed), 3);
+        assert!(d.sends_seen.iter().all(|&s| s), "sends finished first");
+    }
+
+    /// A daemon that crashes mid-run fails the run at once, with the crash
+    /// as its cause, instead of timing out. Negative control: without the
+    /// check, this test would poll forever (the outer timeout fails it).
+    #[tokio::test]
+    async fn a_daemon_that_exits_fails_the_run_with_that_cause() {
+        let progress = Progress::default();
+        let mut d = Scripted::new(vec![Ok(Some(0))]);
+        let polls = std::cell::Cell::new(0);
+        let exited = || {
+            polls.set(polls.get() + 1);
+            (polls.get() > 3).then(|| "the bgpd process (pid 7) exited during the run".to_string())
+        };
+        let e = tokio::time::timeout(
+            Duration::from_secs(10),
+            converge(
+                1,
+                async { Ok(()) },
+                &mut d,
+                exited,
+                &progress,
+                Instant::now(),
+            ),
+        )
+        .await
+        .expect("fails without waiting for the deadline")
+        .unwrap_err();
+        assert!(e.contains("exited during the run"), "{e}");
+        assert_eq!(d.polls.get(), 3);
+    }
+
+    /// A query that fails because the daemon has just died is reported as
+    /// the death, not as the query's own error.
+    #[tokio::test]
+    async fn a_failed_query_after_a_crash_names_the_crash() {
+        let progress = Progress::default();
+        let mut d = Scripted::new(vec![Err(
+            "Error response from daemon: container is not running".into(),
+        )]);
+        let dead = std::cell::Cell::new(false);
+        let exited = || {
+            let was = dead.get();
+            dead.set(true);
+            was.then(|| "the holod process (pid 9) exited during the run".to_string())
+        };
+        let e = converge(
+            1,
+            async { Ok(()) },
+            &mut d,
+            exited,
+            &progress,
+            Instant::now(),
+        )
+        .await
+        .unwrap_err();
+        assert!(e.contains("holod process (pid 9) exited"), "{e}");
+        // With the daemon alive, the query's error is the cause.
+        let mut d = Scripted::new(vec![Err("no answer within 30s".into())]);
+        let e = converge(
+            1,
+            async { Ok(()) },
+            &mut d,
+            never_exits,
+            &progress,
+            Instant::now(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e, "no answer within 30s");
+    }
+
+    #[tokio::test]
+    async fn a_send_error_fails_the_run() {
+        let progress = Progress::default();
+        let mut d = Scripted::new(vec![Ok(Some(0))]);
+        let e = converge(
+            1,
+            async { Err("send: connection reset by peer".to_string()) },
+            &mut d,
+            never_exits,
+            &progress,
+            Instant::now(),
+        )
+        .await
+        .unwrap_err();
+        assert!(e.contains("connection reset"), "{e}");
+    }
+
+    /// The timeout's cause says how far the daemon got: a daemon that takes
+    /// only some peers' tables is distinguishable from one that took none.
+    #[tokio::test]
+    async fn a_run_that_never_converges_says_how_far_it_got() {
+        let progress = Progress::default();
+        let mut d = Scripted::new(vec![Ok(Some(1))]);
+        let r = tokio::time::timeout(
+            Duration::from_millis(450),
+            converge(
+                2,
+                async { Ok(()) },
+                &mut d,
+                never_exits,
+                &progress,
+                Instant::now(),
+            ),
+        )
+        .await;
+        assert!(r.is_err(), "never converges");
+        let why = progress.describe(2);
+        assert!(
+            why.starts_with("1 of 2 sentinels in the table at the last of "),
+            "{why}"
+        );
+        assert!(!why.contains("table size"), "{why}");
+        progress.table.store(1_234 + 1, Ordering::Relaxed);
+        assert!(progress.describe(2).ends_with(", table size 1234"));
+    }
+
+    /// Holo's Loc-RIB lookups wait until the peers have sent everything and
+    /// the table size has held between two polls.
+    #[test]
+    fn the_table_gate_opens_only_once_sends_are_done_and_the_table_holds() {
+        let mut g = TableGate::default();
+        assert!(!g.open(10, false));
+        assert!(
+            !g.open(10, false),
+            "steady, but the peers are still sending"
+        );
+        assert!(!g.open(20, true), "still growing");
+        assert!(g.open(20, true));
+        assert!(!g.open(21, true), "grew again: closed");
+        assert!(g.open(21, true));
+    }
+
+    #[test]
+    fn listens_on_finds_a_listening_socket_on_the_port_only() {
+        // /proc/net/tcp: a listener on 0.0.0.0:179 (00B3), an established
+        // connection to port 179 elsewhere (state 01).
+        let tcp = concat!(
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n",
+            "   0: 00000000:00B3 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1\n",
+            "   1: 0100007F:9C40 0200007F:00B3 01 00000000:00000000 00:00000000 00000000  1000        0 2\n",
+        );
+        assert!(listens_on(tcp, 179));
+        assert!(!listens_on(tcp, 1179));
+        let only_client = tcp
+            .lines()
+            .filter(|l| !l.contains(" 0A "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!listens_on(&only_client, 179));
+    }
+
+    fn entry(a: [u8; 4], len: u8) -> RibEntry {
+        RibEntry {
+            prefix: Ipv4Addr::from(a),
+            prefix_len: len,
+            attrs: vec![],
+        }
+    }
+
+    fn with_path(a: [u8; 4], first: u32) -> RibEntry {
+        let mut attrs = vec![0x40, 1, 1, 0, 0x40, 2, 6, 2, 1];
+        attrs.extend(first.to_be_bytes());
+        RibEntry {
+            attrs,
+            ..entry(a, 24)
+        }
+    }
+
+    /// Each peer's paths start with its own AS once prepended; negative
+    /// control: a view left as the collector recorded it (or given another
+    /// peer's AS) fails the run before it starts.
+    #[test]
+    fn each_peers_paths_start_with_its_own_as() {
+        let raw = |first| {
+            vec![
+                with_path([192, 0, 2, 0], first),
+                with_path([198, 51, 100, 0], first),
+            ]
+        };
+        let prepend = |v: Vec<RibEntry>, asn| -> Vec<RibEntry> {
+            v.into_iter()
+                .map(|e| RibEntry {
+                    attrs: aspath::prepend_as(&e.attrs, asn).unwrap(),
+                    ..e
+                })
+                .collect()
+        };
+        let good = [
+            prepend(raw(64_496), loader_as(0)),
+            prepend(raw(64_497), loader_as(1)),
+        ];
+        assert_eq!(check_first_as(&good), Ok(()));
+        let e = check_first_as(&[raw(64_496)]).unwrap_err();
+        assert!(
+            e.contains("does not start its AS_PATH with the peer's AS 65101"),
+            "{e}"
+        );
+        let swapped = [prepend(raw(64_496), loader_as(1))];
+        assert!(check_first_as(&swapped).is_err());
+    }
+
+    /// Prefixes two peers both send count once; each peer's sentinel once.
+    #[test]
+    fn distinct_prefixes_counts_each_prefix_once_with_the_sentinels() {
+        let a = vec![entry([192, 0, 2, 0], 24), entry([198, 51, 100, 0], 24)];
+        let b = vec![entry([192, 0, 2, 0], 24), entry([192, 0, 2, 0], 25)];
+        assert_eq!(distinct_prefixes(std::slice::from_ref(&a)), 3);
+        assert_eq!(distinct_prefixes(&[a, b]), 5);
+    }
+
+    /// Negative control for the table verdict: a daemon that keeps only its
+    /// sentinels (Holo 0.9.0 with replayed paths, whose first AS is not the
+    /// peer's) fails the run instead of reading as the fastest. The small
+    /// RFC differences between daemons pass.
+    #[test]
+    fn a_daemon_that_drops_the_table_fails_the_run() {
+        let e = incomplete(1, 20_001).unwrap();
+        assert!(
+            e.contains("holds 1 routes of the 20001 distinct prefixes sent"),
+            "{e}"
+        );
+        assert_eq!(incomplete(1_097_774, 1_097_777), None);
+        assert_eq!(incomplete(1_097_779, 1_097_777), None);
+        assert!(incomplete(1_086_799, 1_097_777).is_some());
+    }
+
     #[test]
     fn is_cool_allows_the_margin_and_no_more() {
         assert!(is_cool(35.0, 30.0));
@@ -1375,7 +1843,7 @@ mod tests {
             .unwrap();
         let mut found = None;
         for _ in 0..50 {
-            found = descendant_named(tree.id(), "sleep");
+            found = descendants_named(tree.id(), "sleep").first().copied();
             if found.is_some() {
                 break;
             }
@@ -1384,7 +1852,7 @@ mod tests {
         let found = found.expect("the shell's sleep");
         assert_ne!(found, outside.id());
         assert_eq!(proc_ppid(found), Some(tree.id()));
-        assert_eq!(descendant_named(tree.id(), "no-such-process"), None);
+        assert!(descendants_named(tree.id(), "no-such-process").is_empty());
         let _ = std::process::Command::new("kill")
             .arg(found.to_string())
             .status();

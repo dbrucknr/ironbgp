@@ -109,7 +109,7 @@
     - [2026-12-03: interned originated attributes](gen/results/2026-12-03-intern-originated-attrs.md)
     - [2026-12-03: shared AS_PATH, pre-sized Adj-RIB-Out](gen/results/2026-12-03-adj-rib-out-aspath.md)
     - [2026-12-02: 3M origination against GoBGP](gen/results/2026-12-02-capacity-3m.md)
-    - [Head-to-head: BIRD, FRR, GoBGP](gen/results/headtohead.md)
+    - [Head-to-head: open-source daemons](gen/results/headtohead.md)
 
 ---
 

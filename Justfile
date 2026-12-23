@@ -639,20 +639,28 @@ equivalence mrt_file='' ref='main' *args:
         --baseline-bin target/equivalence/baseline-target/release/ironbgpd \
         --candidate-bin target/release/ironbgpd {{args}}
 
-# The current releases, not the e2e suite's Debian packages.
+# The current releases, not the e2e suite's Debian packages. Versions and
+# sources: tools/ironbgp-loadtest/HEADTOHEAD.md. Holo builds from source
+# (several minutes the first time).
 #
-# Build the BIRD, FRR and GoBGP images the head-to-head benchmark runs
+# Build the BIRD, FRR, GoBGP, OpenBGPD, RustyBGP and Holo images the head-to-head benchmark runs
 headtohead-images:
     docker build -t h2h-bird:3.4.1 --build-arg BIRD_VERSION=3.4.1 \
         -f tools/ironbgp-loadtest/headtohead/Dockerfile.bird tools/ironbgp-loadtest/headtohead
     docker pull quay.io/frrouting/frr:10.7.1
     docker build -t h2h-gobgp:4.12.0 --build-arg GOBGP_VERSION=4.12.0 \
         -f tools/ironbgp-e2e/Dockerfile tools/ironbgp-e2e
+    docker build -t h2h-openbgpd:9.3 \
+        -f tools/ironbgp-loadtest/headtohead/Dockerfile.openbgpd tools/ironbgp-loadtest/headtohead
+    docker build -t h2h-rustybgp:0.2.0 \
+        -f tools/ironbgp-loadtest/headtohead/Dockerfile.rustybgp tools/ironbgp-loadtest/headtohead
+    docker build -t h2h-holo:0.9.0 \
+        -f tools/ironbgp-loadtest/headtohead/Dockerfile.holo tools/ironbgp-loadtest/headtohead
 
 # Linux and Docker. Method and results: tools/ironbgp-loadtest/HEADTOHEAD.md.
 # Extra arguments pass through, e.g. `--peers 1 --runs 1`.
 #
-# Same full-table workload against ironbgpd, BIRD, FRR and GoBGP
+# Same full-table workload against ironbgpd, BIRD, FRR, GoBGP, OpenBGPD, RustyBGP and Holo
 headtohead mrt_file='' *args: headtohead-images
     #!/usr/bin/env bash
     set -euo pipefail
