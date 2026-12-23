@@ -11,6 +11,10 @@
 //! draining, or a task that holds a handle, records after the removal goes
 //! nowhere, so it cannot bring the peer back, and a peer added again starts
 //! from nothing.
+//!
+//! Peers are told apart by address alone, so a task that outlives its peer has
+//! to take its handles before the removal: looked up afterwards, they could be
+//! those of the peer added again (`ironbgp-session`'s close drain does so).
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
@@ -57,10 +61,32 @@ pub(super) struct PeerSeries {
 struct Inner {
     /// The series without a peer.
     daemon: PrometheusRecorder,
-    /// The series of each configured peer, by the label's value.
-    peers: RwLock<HashMap<String, PrometheusRecorder>>,
+    peers: RwLock<Peers>,
     /// Makes an exporter: the same buckets for all.
     build: fn() -> Result<PrometheusRecorder, BuildError>,
+}
+
+#[derive(Default)]
+struct Peers {
+    /// The series of each configured peer, by the label's value.
+    exporters: HashMap<String, PrometheusRecorder>,
+    /// Every description so far, for the exporters still to be made. They are
+    /// constants of the program's, so their number is bounded.
+    descriptions: Vec<Description>,
+}
+
+/// What a `describe_*` call gave, for one exporter after another.
+struct Description {
+    describe: fn(&PrometheusRecorder, KeyName, Option<Unit>, SharedString),
+    key: KeyName,
+    unit: Option<Unit>,
+    text: SharedString,
+}
+
+impl Description {
+    fn give(&self, exporter: &PrometheusRecorder) {
+        (self.describe)(exporter, self.key.clone(), self.unit, self.text.clone());
+    }
 }
 
 impl PeerSeries {
@@ -83,9 +109,15 @@ impl PeerSeries {
             .peers
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        if let std::collections::hash_map::Entry::Vacant(entry) = peers.entry(peer.to_string()) {
+        let Peers {
+            exporters,
+            descriptions,
+        } = &mut *peers;
+        if let std::collections::hash_map::Entry::Vacant(entry) = exporters.entry(peer.to_string())
+        {
             match (self.inner.build)() {
                 Ok(exporter) => {
+                    descriptions.iter().for_each(|d| d.give(&exporter));
                     entry.insert(exporter);
                 }
                 // The same build has worked for `daemon`.
@@ -99,7 +131,20 @@ impl PeerSeries {
             .peers
             .write()
             .unwrap_or_else(PoisonError::into_inner)
+            .exporters
             .remove(&peer.to_string());
+    }
+
+    /// Describes a metric in every exporter, those still to be made included.
+    fn describe(&self, description: Description) {
+        let mut peers = self
+            .inner
+            .peers
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        description.give(&self.inner.daemon);
+        peers.exporters.values().for_each(|e| description.give(e));
+        peers.descriptions.push(description);
     }
 
     /// Runs `register` on the exporter `key` belongs to; `None` for a peer that
@@ -122,7 +167,7 @@ impl PeerSeries {
             .peers
             .read()
             .unwrap_or_else(PoisonError::into_inner);
-        peers.get(peer.value()).map(register)
+        peers.exporters.get(peer.value()).map(register)
     }
 
     /// Every exporter's handle, the daemon's own first. Rendering and upkeep
@@ -135,7 +180,7 @@ impl PeerSeries {
             .read()
             .unwrap_or_else(PoisonError::into_inner);
         std::iter::once(&self.inner.daemon)
-            .chain(peers.values())
+            .chain(peers.exporters.values())
             .map(PrometheusRecorder::handle)
             .collect()
     }
@@ -148,8 +193,8 @@ impl PeerSeries {
             merge(&mut metrics, &exporter.render());
         }
         let mut output = String::new();
-        for (header, samples) in metrics {
-            let _ = writeln!(output, "{header}{samples}");
+        for (kind, Group { help, samples }) in metrics {
+            let _ = writeln!(output, "{help}{kind}{samples}");
         }
         output
     }
@@ -162,36 +207,66 @@ impl PeerSeries {
     }
 }
 
+/// One metric's part of the output.
+#[derive(Default)]
+struct Group {
+    help: String,
+    samples: String,
+}
+
 /// Adds the metrics of one exporter's `rendered` text to `metrics`, by their
-/// comment lines (`# HELP`, `# TYPE`). The exporter ends each metric with an
-/// empty line, and escapes a line break in a label's value.
-fn merge(metrics: &mut BTreeMap<String, String>, rendered: &str) {
+/// `# TYPE` line, which holds the name and may be there only once. The exporter
+/// ends each metric with an empty line, and escapes a line break in a label's
+/// value or a description.
+fn merge(metrics: &mut BTreeMap<String, Group>, rendered: &str) {
     for metric in rendered.split("\n\n").filter(|m| !m.trim().is_empty()) {
-        let (mut header, mut samples) = (String::new(), String::new());
+        let mut kind = String::new();
+        let mut group = Group::default();
         for line in metric.lines() {
-            let part = if line.starts_with('#') {
-                &mut header
+            let part = if line.starts_with("# TYPE ") {
+                &mut kind
+            } else if line.starts_with('#') {
+                &mut group.help
             } else {
-                &mut samples
+                &mut group.samples
             };
             part.push_str(line);
             part.push('\n');
         }
-        metrics.entry(header).or_default().push_str(&samples);
+        let merged = metrics.entry(kind).or_default();
+        merged.samples.push_str(&group.samples);
+        if merged.help.is_empty() {
+            merged.help = group.help;
+        }
     }
 }
 
 impl Recorder for PeerSeries {
     fn describe_counter(&self, key: KeyName, unit: Option<Unit>, description: SharedString) {
-        self.inner.daemon.describe_counter(key, unit, description);
+        self.describe(Description {
+            describe: PrometheusRecorder::describe_counter,
+            key,
+            unit,
+            text: description,
+        });
     }
 
     fn describe_gauge(&self, key: KeyName, unit: Option<Unit>, description: SharedString) {
-        self.inner.daemon.describe_gauge(key, unit, description);
+        self.describe(Description {
+            describe: PrometheusRecorder::describe_gauge,
+            key,
+            unit,
+            text: description,
+        });
     }
 
     fn describe_histogram(&self, key: KeyName, unit: Option<Unit>, description: SharedString) {
-        self.inner.daemon.describe_histogram(key, unit, description);
+        self.describe(Description {
+            describe: PrometheusRecorder::describe_histogram,
+            key,
+            unit,
+            text: description,
+        });
     }
 
     fn register_counter(&self, key: &Key, metadata: &Metadata<'_>) -> Counter {
@@ -351,6 +426,64 @@ mod tests {
             set(&["t_now", "t_seconds", "t_total"]),
             "every metric has its type"
         );
+    }
+
+    /// A metric that has a description is one group too, with one HELP line,
+    /// whether the peer was added before the description or after it. A line
+    /// break in the description, and quotes in a label, stay escaped.
+    #[test]
+    fn a_described_metric_is_one_group_with_its_description() {
+        let series = series();
+        series.add_peer(A);
+        metrics::with_local_recorder(&series, || {
+            metrics::describe_gauge!("t_now", "first\n\nsecond");
+            metrics::describe_counter!("t_total", "a counter");
+            metrics::describe_histogram!("t_seconds", Unit::Seconds, "a time");
+            series.add_peer(B);
+            record(A);
+            record(B);
+            metrics::gauge!("t_now", "state" => "a \"b\"\n\nc").set(1.0);
+        });
+        let text = series.render();
+        for (name, help) in [
+            ("t_now", "first\\n\\nsecond"),
+            ("t_total", "a counter"),
+            ("t_seconds", "a time"),
+        ] {
+            let count = |line: String| text.lines().filter(|l| *l == line).count();
+            assert_eq!(count(format!("# HELP {name} {help}")), 1, "{text}");
+            assert_eq!(
+                text.matches(&format!("# TYPE {name} ")).count(),
+                1,
+                "{text}"
+            );
+        }
+        assert!(text.contains(r#"t_now{state="a \"b\"\n\nc"} 1"#), "{text}");
+        for peer in [A, B] {
+            assert!(
+                text.contains(&format!("t_now{{peer=\"{peer}\"}} 5")),
+                "{text}"
+            );
+            assert!(
+                text.contains(&format!("t_seconds_count{{peer=\"{peer}\"}} 1")),
+                "{text}"
+            );
+        }
+    }
+
+    /// Rendering works on handles taken before it: it needs no lock that
+    /// adding or removing a peer waits for. What was taken may still show a
+    /// peer removed since; the next scrape does not.
+    #[test]
+    fn a_scrape_does_not_hold_up_a_removal() {
+        let series = series();
+        series.add_peer(A);
+        metrics::with_local_recorder(&series, || record(A));
+        let scrape = series.handles();
+        assert!(series.inner.peers.try_write().is_ok(), "still locked");
+        series.remove_peer(A);
+        assert!(scrape.iter().any(|e| e.render().contains("192.0.2.1")));
+        assert!(!series.render().contains("192.0.2.1"));
     }
 
     /// The label is what ties a series to its peer. One under any other name
