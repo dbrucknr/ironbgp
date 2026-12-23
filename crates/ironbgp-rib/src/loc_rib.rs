@@ -296,6 +296,17 @@ impl<A: IpAddress> LocRib<A> {
             Arc::make_mut(&mut route).nlri = key.nlri();
         }
         let next_hop = route.next_hop;
+        // The skip the memory study proposed for originated routes, kept as
+        // a mutant to show it is not safe: their next hops are the caller's
+        // and resolve through the kernel like any other (ADR-106).
+        #[cfg(test)]
+        let next_hop = if crate::mutants::active(crate::mutants::Mutant::LocalRoutesNotWatched)
+            && route.peer_type == ironbgp_types::PeerType::Local
+        {
+            None
+        } else {
+            next_hop
+        };
         let idx = self.peers.find_or_assign(peer);
         let entry = self.candidates.get_or_insert_with(key, Candidates::default);
         let previous = entry.winner();

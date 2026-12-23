@@ -69,6 +69,9 @@ pub(crate) enum Mutant {
     /// peer index, so the final tie-breaker follows index order, not peer
     /// address (ADR-105).
     SelectionComparesIndices,
+    /// `LocRib::insert` does not watch a locally originated route's next
+    /// hop, as #506 step 3 proposed (ADR-106).
+    LocalRoutesNotWatched,
 }
 
 #[cfg(test)]
