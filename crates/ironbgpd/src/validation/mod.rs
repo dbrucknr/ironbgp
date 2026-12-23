@@ -36,7 +36,8 @@ use crate::config::Config;
 
 impl Config {
     /// Checks everything that can be checked without touching the host, and
-    /// returns every problem found.
+    /// returns every problem found. The one thing it asks the host is whether
+    /// IPv6 sockets accept IPv4, which decides whether two listeners clash.
     ///
     /// Call it on the complete configuration — the file together with the
     /// peers restored from the sidecar — before anything is bound, spawned or

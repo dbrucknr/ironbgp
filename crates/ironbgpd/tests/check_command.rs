@@ -532,6 +532,34 @@ fn check_does_not_tighten_the_sidecars_permissions() {
     assert_eq!(mode(&sidecar), 0o644);
 }
 
+/// #363: `check` and the kernel agree on whether metrics at `::` and health
+/// at `127.0.0.1` can share a port. What the kernel does is found by binding
+/// the two, not by asking for the setting the daemon reads.
+#[cfg(target_os = "linux")]
+#[test]
+fn check_and_the_kernel_agree_on_an_ipv6_wildcard_beside_an_ipv4_listener() {
+    let wildcard = TcpListener::bind("[::]:0").unwrap();
+    let port = wildcard.local_addr().unwrap().port();
+    let clash = TcpListener::bind(("127.0.0.1", port))
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse);
+    drop(wildcard);
+    let site = Site::new(&format!(
+        "{BASE}grpc_port = {}\nbgp_port = {}\nmetrics_port = {port}\nhealth_port = {port}\n\
+         metrics_address = \"::\"\n",
+        port ^ 1,
+        port ^ 2
+    ));
+    let output = site.check();
+    let err = stderr(&output);
+    if clash {
+        assert_eq!(output.status.code(), Some(1), "{err}");
+        assert!(err.contains("[daemon] health_port"), "{err}");
+        assert!(err.contains("bindv6only"), "{err}");
+    } else {
+        assert_eq!(output.status.code(), Some(0), "{err}");
+    }
+}
+
 #[test]
 fn check_wants_exactly_one_file() {
     let none = Command::new(env!("CARGO_BIN_EXE_ironbgpd"))
