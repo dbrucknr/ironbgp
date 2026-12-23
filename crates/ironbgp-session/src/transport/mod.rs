@@ -368,7 +368,9 @@ pub struct SessionConfig {
     /// RFC-recommended greater of 8 minutes and twice the negotiated hold
     /// time.
     pub send_hold_time: SendHoldTime,
-    /// Capabilities advertised in the OPEN message.
+    /// Capabilities advertised in the OPEN message. Left out of one OPEN after
+    /// the peer refuses the parameter that carries them, where that is safe
+    /// (RFC 5492 §3).
     pub capabilities: Vec<Capability>,
     /// Capabilities the peer MUST advertise. See
     /// [`FsmConfig::required_capabilities`]. Empty by default.
@@ -2237,6 +2239,9 @@ impl<T: BgpTransport> Session<T> {
             // sends nothing to one that has not had our OPEN.
             Some(Ok(BgpMessage::Notification(n))) => {
                 self.log_candidate_notification(&n);
+                if let Some(sent) = &candidate.sent_open {
+                    self.fsm.note_candidate_refusal(sent, &n);
+                }
                 if crate::fsm::is_version_error(&n) {
                     drop(candidate);
                 } else {
@@ -2549,7 +2554,13 @@ impl<T: BgpTransport> Session<T> {
         // A candidate staged with our OPEN already has it: the peer has seen
         // one OPEN on this connection, and a second would be an unexpected
         // message there (RFC 6608 §4). The FSM builds the same message
-        // (`Fsm::current_open`), so that one is withheld.
+        // (`Fsm::current_open`), so that one is withheld. Told of it, because
+        // the next OPEN could otherwise differ in its capabilities (RFC 5492
+        // §3): the peer refused them on the other connection, or this one was
+        // sent without them.
+        if let Some(sent) = &sent_open {
+            self.fsm.next_open_was_sent(sent);
+        }
         let mut outputs = self.fsm.process(FsmInput::TcpConnected);
         if let Some(sent) = &sent_open {
             outputs.retain(|output| match output {

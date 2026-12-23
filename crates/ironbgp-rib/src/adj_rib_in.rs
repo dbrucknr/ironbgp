@@ -143,6 +143,20 @@ impl<A: IpAddress> AdjRibIn<A> {
             .map(|(key, route)| (key.as_nlri(), route))
     }
 
+    /// The routes of the `n`th part of this table, or `None` past the last: a
+    /// walk of the table in steps, from part 0, with changes in between.
+    ///
+    /// A part is at most [`SEGMENT_ENTRIES`](crate::growing::SEGMENT_ENTRIES)
+    /// routes. The walk visits every prefix that has a route throughout, some
+    /// perhaps twice; one inserted meanwhile it may miss. A table that was
+    /// [cleared](Self::clear) meanwhile holds only such routes.
+    #[must_use]
+    pub fn part(&self, n: usize) -> Option<impl ExactSizeIterator<Item = (&Nlri<A>, &Route<A>)>> {
+        self.routes
+            .segment(n)
+            .map(|part| part.map(|(key, route)| (key.as_nlri(), route.as_ref())))
+    }
+
     /// Returns the number of prefixes in this table.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -283,6 +297,32 @@ mod tests {
         rib.insert(route("10.0.0.0/8"));
         rib.insert(route("192.168.0.0/16"));
         assert_eq!(rib.routes().count(), 2);
+    }
+
+    #[test]
+    fn the_parts_are_the_table() {
+        let mut rib: AdjRibIn<Ipv4Addr> = AdjRibIn::new(peer());
+        for i in 0..5_000_u32 {
+            let n = Nlri::new(Ipv4Addr::from(0x0a00_0000 + i), 32).unwrap();
+            rib.insert(crate::RouteBuilder::new(n, Origin::Igp, AsPath::new()).build());
+        }
+        let mut walked = Vec::new();
+        let mut n = 0;
+        while let Some(part) = rib.part(n) {
+            assert!(part.len() <= crate::growing::SEGMENT_ENTRIES);
+            walked.extend(part.map(|(nlri, route)| {
+                assert_eq!(*nlri, route.nlri);
+                *nlri
+            }));
+            n += 1;
+        }
+        assert!(n > 1, "one part");
+        walked.sort_unstable();
+        let mut all: Vec<_> = rib.routes().map(|(nlri, _)| *nlri).collect();
+        all.sort_unstable();
+        assert_eq!(walked, all);
+        drop(rib.clear());
+        assert!(rib.part(1).is_none());
     }
 
     #[test]

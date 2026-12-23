@@ -344,6 +344,9 @@ pub(crate) struct DaemonState {
     pub(super) oracle_v4: Arc<dyn NextHopOracle + Send + Sync>,
     /// Next-hop oracle for IPv6 best-path recompute.
     pub(super) oracle_v6: Arc<dyn NextHopOracle + Send + Sync>,
+    /// The host's own addresses, which no received route may have as its next
+    /// hop (RFC 4271 §6.3 (a)).
+    pub(super) own_addresses: super::own_addresses::OwnAddressWatch,
     /// What a peer added at run time is validated against: the same rules the
     /// configuration file's peers pass at startup.
     pub(crate) peer_context: crate::validation::PeerContext,
@@ -565,6 +568,7 @@ impl DaemonState {
             gr_peer_restarting: HashSet::new(),
             peer_roles,
             negotiated_roles: HashMap::new(),
+            opened_without_capabilities: HashSet::new(),
         });
 
         let mut policy_ledger = PolicyLedger::default();
@@ -651,6 +655,7 @@ impl DaemonState {
             blackholes: BlackholeBooks::default(),
             oracle_v4: Arc::new(AlwaysReachable),
             oracle_v6: Arc::new(AlwaysReachable),
+            own_addresses: super::own_addresses::OwnAddressWatch::default(),
             // The daemon sets the rest from its configuration; see
             // `bootstrap`.
             peer_context: crate::validation::PeerContext {

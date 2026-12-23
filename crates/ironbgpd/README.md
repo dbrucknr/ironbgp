@@ -22,7 +22,7 @@ and decides which routes to install in the local routing table.
    it, it becomes the peer's candidate in Loc-RIB (the decision table); if policy rejects
    it, the peer's older candidate is withdrawn, because the new advertisement implicitly
    withdraws the old one (RFC 4271 §9). The same holds for an announcement dropped before
-   policy: an AS_PATH loop or our own address as NEXT_HOP leaves the peer with no candidate
+   policy: an AS_PATH loop or an address of this host as NEXT_HOP leaves the peer with no candidate
    (the ineligible route is kept in Adj-RIB-In), and AS 0 (RFC 7607), an `AS_SET` or
    `AS_CONFED_SET` (RFC 9774) or a syntactically invalid NEXT_HOP is treated as a
    withdrawal (RFC 7606), removing the older route outright. Neither AS 0 nor a set is
@@ -290,6 +290,11 @@ What resolves a next hop, in `next_hop_table`:
 A route whose `NEXT_HOP` does not resolve is not selected, installed or advertised. One
 that resolves but cannot be installed stays advertised (open, [#317](https://github.com/dbrucknr/ironbgp/issues/317)) and is
 counted in `ironbgpd_bgp_fib_routes_uninstalled`.
+
+A route whose `NEXT_HOP` is one of this host's addresses is never installed (RFC 4271
+§5.1.3). Received, it is not selected either. Originated here, it is selected and
+advertised as before, and counts as uninstalled. Addresses added and removed while the
+daemon runs are followed.
 
 #### Upgrading a configuration with its own `fib_table`
 
@@ -686,6 +691,7 @@ on another host needs `metrics_address` set (see [Where `/metrics` listens](#whe
 | Metric | Type | Labels | Description |
 |---|---|---|---|
 | `ironbgpd_bgp_session_up` | Gauge | `peer` | `1` while the session is Established; `0` otherwise |
+| `ironbgpd_bgp_session_without_capabilities` | Gauge | `peer` | `1` while the session is Established by an OPEN sent without capabilities, because the peer refused them (RFC 5492 §3): it carries IPv4 unicast only. `0` otherwise |
 | `ironbgpd_bgp_session_established_timestamp_seconds` | Gauge | `peer` | Unix timestamp of the most recent session establishment |
 | `ironbgpd_bgp_adj_rib_in_prefixes` | Gauge | `peer` | Routes received from this peer (Adj-RIB-In size, pre-policy) |
 | `ironbgpd_bgp_adj_rib_out_prefixes` | Gauge | `peer` | Routes currently advertised to this peer (Adj-RIB-Out size) |
@@ -698,7 +704,7 @@ on another host needs `metrics_address` set (see [Where `/metrics` listens](#whe
 | `ironbgpd_originated_route_limit` | Gauge | `afi` | `max_originated_routes_v4`/`_v6`. No series for a family without a limit |
 | `ironbgpd_originated_routes_refused_total` | Counter | `afi` | New routes not originated because their call would have passed the family's limit (ADR-093). The call is refused whole; its routes of a family that had room are not counted. A call sent again and refused again counts again |
 | `ironbgpd_bgp_fib_routes_installed` | Gauge | `afi` | Routes currently installed in the kernel FIB, per successful install/withdraw outcome |
-| `ironbgpd_bgp_fib_routes_uninstalled` | Gauge | `afi` | Selected unicast routes the kernel does not hold: `NEXT_HOP` did not resolve, or the install was refused. They are still advertised ([#317](https://github.com/dbrucknr/ironbgp/issues/317), open); each is logged and retried when the resolving table changes |
+| `ironbgpd_bgp_fib_routes_uninstalled` | Gauge | `afi` | Selected unicast routes the kernel does not hold: `NEXT_HOP` did not resolve, or is this host (normal for a route originated with our own address), or the install was refused. They are still advertised ([#317](https://github.com/dbrucknr/ironbgp/issues/317), open); each is logged and retried when the resolving table changes |
 | `ironbgpd_bgp_fib_journal_failing` | Gauge | | 1 while no kernel route is changed because the change cannot be recorded |
 | `ironbgpd_bgp_fib_routes_blocked` | Gauge | `afi` | Of the uninstalled, routes another source's route stands in the way of. Retried until it has gone |
 | `ironbgpd_bgp_fib_write_failures_total` | Counter | `afi`, `op` | Kernel FIB write failures, by operation (`install`, `blackhole`, `withdraw`, `withdraw_blackhole`) |

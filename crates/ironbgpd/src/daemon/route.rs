@@ -1,4 +1,6 @@
 // daemon/route.rs — Route processing: import/export, propagation, MRAI, process_update.
+use ironbgp_sys::fib::OwnAddresses;
+
 #[allow(clippy::wildcard_imports)]
 use super::*;
 use ironbgp_types::IpAddress;
@@ -356,6 +358,7 @@ impl DaemonState {
             rib.confederation_id,
             local_v4_addr,
             local_v6_addr,
+            self.own_addresses.current(),
             blackhole,
             &mut self.blackholes,
             wire,
@@ -978,6 +981,7 @@ pub(super) fn process_update(
     confederation_id: Option<u32>,
     local_v4_addr: Option<Ipv4Addr>,
     local_v6_addr: Option<Ipv6Addr>,
+    own_addresses: &Arc<OwnAddresses>,
     blackhole: &PeerBlackhole,
     books: &mut BlackholeBooks,
     wire: family_gate::WireShape,
@@ -1297,7 +1301,8 @@ pub(super) fn process_update(
     // `IngressDrop::disposition` for which reasons remove the route from the
     // Adj-RIB-In (treat-as-withdraw) and which keep the ineligible
     // replacement there. Withdrawals in this UPDATE are unaffected.
-    let gate = IngressGate::new(local_as, confederation_id, local_v4_addr, local_v6_addr);
+    let gate = IngressGate::new(local_as, confederation_id, local_v4_addr, local_v6_addr)
+        .with_own_addresses(own_addresses);
     let as_path_drop = gate.check_as_path(&as_path);
     if let Some(drop) = as_path_drop
         && (!msg.announced.is_empty() || !mp_v4_announced.is_empty() || !mp_v6_announced.is_empty())
@@ -1780,6 +1785,7 @@ pub(super) fn handle_update(
         confederation_id,
         local_v4_addr,
         local_v6_addr,
+        &Arc::default(),
         &PeerBlackhole::denied(),
         &mut BlackholeBooks::default(),
         wire,

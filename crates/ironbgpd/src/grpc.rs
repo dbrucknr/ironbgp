@@ -490,6 +490,7 @@ fn build_peer_state(snap: &RibSnapshot, addr: IpAddr) -> Option<PeerState> {
         originated_next_hop_v6: originated_next_hop_to_proto(
             snap.next_hop_treatment_v6(&addr).originated(),
         ),
+        opened_without_capabilities: snap.opened_without_capabilities.contains(&addr),
     })
 }
 

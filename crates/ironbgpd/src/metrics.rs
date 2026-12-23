@@ -5,6 +5,8 @@
 //
 //   Gauges
 //     ironbgpd_bgp_session_up{peer}                              — 1 while established
+//     ironbgpd_bgp_session_without_capabilities{peer}            — 1 while established by an OPEN without capabilities, which
+//                                                                      the peer had refused (ADR-107): IPv4 unicast only
 //     ironbgpd_bgp_session_established_timestamp_seconds{peer}   — Unix timestamp of last establishment
 //     ironbgpd_bgp_adj_rib_in_prefixes{peer}                     — routes received from peer
 //     ironbgpd_bgp_adj_rib_out_prefixes{peer}                    — routes advertised to peer
@@ -403,6 +405,7 @@ pub fn register_peer(peer: IpAddr) {
     metrics::gauge!("ironbgpd_bgp_session_up", "peer" => p.clone()).set(0.0_f64);
     metrics::gauge!("ironbgpd_bgp_adj_rib_in_prefixes", "peer" => p.clone()).set(0.0_f64);
     metrics::gauge!("ironbgpd_bgp_adj_rib_out_prefixes", "peer" => p).set(0.0_f64);
+    set_session_without_capabilities(peer, false);
 }
 
 /// Whether BGP sessions are being held until the controller has replayed
@@ -659,6 +662,13 @@ pub fn on_session_established(peer: IpAddr) {
     .set(ts);
 }
 
+/// Whether `peer`'s established session began with an OPEN of ours without the
+/// Capabilities parameter (RFC 5492 §3, ADR-107).
+pub fn set_session_without_capabilities(peer: IpAddr, without: bool) {
+    metrics::gauge!("ironbgpd_bgp_session_without_capabilities", "peer" => peer.to_string())
+        .set(if without { 1.0_f64 } else { 0.0 });
+}
+
 /// Whether `peer`'s established session negotiated IPv6 unicast without an
 /// IPv6 next hop of ours to send it (ADR-076).
 pub fn set_ipv6_next_hop_missing(peer: IpAddr, missing: bool) {
@@ -700,6 +710,7 @@ pub fn on_session_terminated(peer: IpAddr, reason: &TerminationReason) {
     // Zero out per-peer RIB gauges so they don't show stale values.
     metrics::gauge!("ironbgpd_bgp_adj_rib_in_prefixes", "peer" => p.clone()).set(0.0_f64);
     metrics::gauge!("ironbgpd_bgp_adj_rib_out_prefixes", "peer" => p).set(0.0_f64);
+    set_session_without_capabilities(peer, false);
     set_ipv6_next_hop_missing(peer, false);
     set_ipv4_next_hop_missing(peer, false);
 }

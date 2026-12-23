@@ -217,6 +217,18 @@ impl<T> GrowingTable<T> {
         self.segments.iter().flat_map(|s| s.table.iter())
     }
 
+    /// The entries of the `n`th segment, or `None` past the last.
+    ///
+    /// For a walk of the table in steps, segment 0 first, with changes in
+    /// between: segments are only ever added, at the end, and an entry only
+    /// ever moves to one just added, so a walk to the end visits every entry
+    /// that is there throughout. It may visit one twice, and may or may not
+    /// visit one inserted meanwhile.
+    #[must_use]
+    pub fn segment(&self, n: usize) -> Option<impl ExactSizeIterator<Item = &T>> {
+        self.segments.get(n).map(|s| s.table.iter())
+    }
+
     /// Every entry, mutably, in no particular order.
     pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
         self.segments.iter_mut().flat_map(|s| s.table.iter_mut())
@@ -563,6 +575,12 @@ impl<K: Hash + Eq, V> GrowingMap<K, V> {
     /// Every entry, in no particular order.
     pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
         self.table.iter().map(|(k, v)| (k, v))
+    }
+
+    /// The entries of the `n`th segment ([`GrowingTable::segment`]).
+    #[must_use]
+    pub fn segment(&self, n: usize) -> Option<impl ExactSizeIterator<Item = (&K, &V)>> {
+        self.table.segment(n).map(|s| s.map(|(k, v)| (k, v)))
     }
 
     /// Every entry, values mutably, in no particular order.
@@ -915,6 +933,43 @@ mod tests {
         held.sort_unstable();
         let first = full + CHURN - LIVE;
         assert_eq!(held, (first..first + LIVE).collect::<Vec<_>>());
+    }
+
+    /// A walk by segment, with inserts (which split segments), replacements
+    /// and removals between its steps, visits every key held throughout, and
+    /// each segment is small.
+    #[test]
+    fn a_walk_by_segment_visits_every_key_held_throughout() {
+        let mut map: GrowingMap<u64, u64> = GrowingMap::new();
+        assert_eq!(map.segment(0).unwrap().len(), 0);
+        assert!(map.segment(1).is_none());
+        for k in 0..10_000 {
+            map.insert(k, k);
+        }
+        let before = map.segments();
+        let mut seen = std::collections::HashSet::new();
+        let mut n = 0_usize;
+        while n < map.segments() {
+            {
+                let entries = map.segment(n).unwrap();
+                assert!(entries.len() <= SEGMENT_ENTRIES);
+                seen.extend(entries.map(|(k, _)| *k));
+            }
+            // Three times as many again while it walks, and some go.
+            let step = n as u64;
+            if step < 30 {
+                for k in 0..1_000 {
+                    map.insert(10_000 + step * 1_000 + k, k);
+                }
+                map.remove(&(step * 3));
+                map.insert(step * 3 + 1, 0);
+            }
+            n += 1;
+        }
+        assert!(map.segments() > before, "nothing split during the walk");
+        for k in (0..10_000).filter(|k| *k >= 90 || k % 3 != 0) {
+            assert!(seen.contains(&k), "{k} was held throughout and missed");
+        }
     }
 
     /// `values` and `clear` see the same entries `get` does, after churn.
