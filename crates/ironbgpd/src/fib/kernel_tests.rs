@@ -646,6 +646,64 @@ async fn another_sources_route_is_waited_out<F: Family>(case: usize) {
     }
 }
 
+/// RFC 4271 §5.1.3: "A BGP speaker SHALL NOT install a route with itself as the
+/// next hop." The next hop is a neighbour's address, then one of ours, then the
+/// neighbour's again; and one behind a gateway does the same with it.
+async fn an_address_of_this_host_is_never_a_gateway<F: Family>(case: usize) {
+    setup();
+    let assigned = F::gateway(40);
+    let own = format!("{assigned}/{}", if F::FLAG == "-4" { 32 } else { 128 });
+    ip(&[
+        F::FLAG,
+        "route",
+        "replace",
+        F::BEHIND,
+        "via",
+        &assigned,
+        "dev",
+        LINK,
+    ]);
+    // Reads the table with that route in it.
+    let fib = manager().await;
+    let (direct, behind) = (F::prefix(case), F::prefix(case + 1));
+    F::apply_via(&fib, &direct, &assigned);
+    F::apply_via(&fib, &behind, F::BEHIND_HOST);
+    settle(&fib).await;
+    for prefix in [&direct, &behind] {
+        assert_eq!(kernel(F::FLAG, prefix), Kernel::Via(assigned.clone()));
+    }
+    for _ in 0..2 {
+        let mut add = vec![F::FLAG, "addr", "add", &own, "dev", LINK];
+        if F::FLAG == "-6" {
+            add.push("nodad");
+        }
+        ip(&add);
+        until(F::FLAG, &direct, &Kernel::Absent, &fib).await;
+        until(F::FLAG, &behind, &Kernel::Absent, &fib).await;
+        // Announced while it is ours: still nothing.
+        F::apply_via(&fib, &direct, &assigned);
+        settle(&fib).await;
+        assert_eq!(kernel(F::FLAG, &direct), Kernel::Absent);
+
+        ip(&[F::FLAG, "addr", "del", &own, "dev", LINK]);
+        let via = Kernel::Via(assigned.clone());
+        until(F::FLAG, &direct, &via, &fib).await;
+        until(F::FLAG, &behind, &via, &fib).await;
+    }
+    ip(&[F::FLAG, "route", "del", F::BEHIND]);
+}
+
+/// Tells the writer of routing changes, as the event loop does, until the
+/// kernel holds `want` for `prefix`.
+async fn until(family: &str, prefix: &str, want: &Kernel, fib: &FibManager) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while kernel(family, prefix) != *want {
+        assert!(Instant::now() < deadline, "{prefix}: not {want:?}");
+        fib.on_routing_change();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 macro_rules! kernel_test {
     ($name:ident, $body:expr) => {
         #[tokio::test(flavor = "current_thread")]
@@ -663,6 +721,14 @@ kernel_test!(
 kernel_test!(
     ipv6_next_hop_behind_a_gateway_is_installed,
     next_hop_behind_a_gateway_is_installed::<V6>(3)
+);
+kernel_test!(
+    ipv4_address_of_this_host_is_never_a_gateway,
+    an_address_of_this_host_is_never_a_gateway::<V4>(10)
+);
+kernel_test!(
+    ipv6_address_of_this_host_is_never_a_gateway,
+    an_address_of_this_host_is_never_a_gateway::<V6>(10)
 );
 kernel_test!(
     ipv4_moved_gateway_is_followed,

@@ -147,14 +147,14 @@ longer soak.
 
 ### PR-12: Do not advertise what the host does not forward
 
-**Open:** [#317](https://github.com/dbrucknr/ironbgp/issues/317),
-[#318](https://github.com/dbrucknr/ironbgp/issues/318). A selected route that the
+**Open:** [#317](https://github.com/dbrucknr/ironbgp/issues/317). A selected route that the
 kernel refused, or does not hold, is still advertised (RFC 4271 §9.1.3). It is
 visible in metrics and in `/readyz` with `fib_required = true`, but nothing is
 withdrawn from a peer. With `fib_install = false` this gate does not apply.
 
-#318 is a separate defect: a route whose next hop is another of the host's own
-addresses is installed with the host as its gateway (RFC 4271 §5.1.3 forbids it).
+One such case is deliberate: an originated route whose next hop is one of the
+host's own addresses is advertised and not installed (RFC 4271 §5.1.3). A received
+one is not selected.
 
 Closes when the behaviour is decided for each case in #317, and a test at a peer
 shows each.

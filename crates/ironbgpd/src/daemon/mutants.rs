@@ -129,6 +129,11 @@ pub(crate) enum Mutant {
     /// route for it, as before #673.
     MraiTrustsStamp,
 
+    // daemon/ingress.rs
+    /// Only our address on the session a route arrived on is ours, as before
+    /// #318: a route through another address of this host is a candidate.
+    OnlySessionAddressIsOwn,
+
     // daemon/originated_limit.rs
     /// The count of routes that `GetOriginationLimits` reads moves as soon as a
     /// step has added them, before their places are given up: a reader in
@@ -201,6 +206,23 @@ pub(crate) enum Mutant {
     /// Turns of the waiting withdrawals and of the later changes share one
     /// rotation of which family goes first, and so may lock in step.
     WaitingSharesRotation,
+
+    // daemon/own_addresses.rs
+    /// A change of the host's own addresses is not looked at: a route received
+    /// before keeps the verdict it got then, as before #318.
+    OwnAddressChangeIgnored,
+    /// Every route a change of the host's addresses touches is found and
+    /// imported again in one hold.
+    OwnAddressImportInOneHold,
+    /// The walk for those routes reads every received route in one hold, as at
+    /// first in #318.
+    OwnAddressScanInOneHold,
+    /// A second change during the walk starts it again for that change alone: a
+    /// route the walk had not reached keeps the verdict from before the first.
+    OwnAddressWalkForgetsFirstChange,
+    /// A second change during the walk does not start it again: a route it had
+    /// passed keeps the verdict from before the second.
+    OwnAddressWalkNotRestarted,
 
     // daemon/overlap.rs
     /// A change ahead of a walk is timed by the change, not by the walk.

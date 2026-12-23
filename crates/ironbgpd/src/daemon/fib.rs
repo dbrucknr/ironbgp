@@ -259,6 +259,9 @@ impl DaemonState {
     ///
     /// [`LocRib::reresolve`]: ironbgp_rib::LocRib::reresolve
     pub(crate) fn on_fib_change(&mut self) {
+        // First: a received route whose next hop is now this host is not a
+        // candidate for what follows.
+        self.follow_own_addresses();
         #[cfg(test)]
         let (all, nothing) = (
             super::mutants::active(super::mutants::Mutant::FibChangeRecomputesAll),
@@ -286,9 +289,11 @@ impl DaemonState {
     }
 
     /// Whether re-runs queued by [`on_fib_change`](Self::on_fib_change) are
-    /// still owed.
+    /// still owed, of selection or of import.
     pub(crate) fn fib_recompute_owed(&self) -> bool {
-        self.rib.loc_rib.owes_recompute() || self.rib.loc_rib_v6.owes_recompute()
+        self.own_addresses.owes_import()
+            || self.rib.loc_rib.owes_recompute()
+            || self.rib.loc_rib_v6.owes_recompute()
     }
 
     /// Re-runs selection for at most [`FIB_RECOMPUTE_PREFIXES`] owed prefixes,
@@ -304,6 +309,15 @@ impl DaemonState {
             return;
         }
         let started = Instant::now();
+        // The walk after a change of the host's addresses, and selection, in
+        // holds of their own. By turns: the walk is as long as the tables, and
+        // selection does not wait for its end.
+        let selection = self.rib.loc_rib.owes_recompute() || self.rib.loc_rib_v6.owes_recompute();
+        let walk = self.own_addresses.owes_import();
+        if walk && (self.own_addresses.take_turn() || !selection) {
+            self.step_own_address_import(started);
+            return;
+        }
         #[cfg(test)]
         let unbounded = super::mutants::active(super::mutants::Mutant::FibRecomputeInOneHold);
         #[cfg(not(test))]

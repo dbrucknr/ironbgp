@@ -35,7 +35,7 @@ use tokio::task::JoinHandle;
 use super::{
     BgpRoutes, Change, FibSnapshot, FibWrite, Forwarding, ImmediateNextHop, Ipv4Prefix, Ipv6Prefix,
     KernelRouteV4, KernelRouteV6, MultipathLeg, NextHopPath, NextHopV4, NextHopV6, Position,
-    RoutePreference, RouteSlotV4, RouteSlotV6, TableId,
+    RT_TABLE_LOCAL, RouteMirror, RoutePreference, RouteSlotV4, RouteSlotV6, TableId,
     owned::{OwnedRoute, Ownership, RouteLedger, RouteOps},
     supervisor::{
         DumpError, DumpReport, Family, Notification, Received, RereadFilter, RouteFeed,
@@ -548,7 +548,8 @@ impl RouteUpdate for NetlinkRouteUpdate {
         self.family
     }
 
-    /// Returns `true` only when the tracked routes changed (see
+    /// Returns `true` only when the tracked routes or the host's own addresses
+    /// changed (see
     /// [`apply_new`] / [`apply_del`]), so `change_tx` never fires for BGP
     /// routes: they are mirrored only as identities, which keeps every route
     /// we install via `FibWriter` from waking the event loop and triggering a
@@ -684,6 +685,26 @@ fn route_table(msg: &RouteMessage) -> u32 {
 
 fn in_table(msg: &RouteMessage, table: u32) -> bool {
     table == 0 || route_table(msg) == table
+}
+
+/// The mirrors of `snap` a message belongs to, where the tracked table is
+/// `table`: that table's, those of table `local` (for the host's own
+/// addresses), or none.
+fn mirrors<'a>(
+    snap: &'a mut FibSnapshot,
+    msg: &RouteMessage,
+    table: u32,
+) -> Option<(
+    &'a mut RouteMirror<KernelRouteV4>,
+    &'a mut RouteMirror<KernelRouteV6>,
+)> {
+    if in_table(msg, table) {
+        Some((&mut snap.v4, &mut snap.v6))
+    } else if in_table(msg, RT_TABLE_LOCAL) {
+        Some((&mut snap.local_v4, &mut snap.local_v6))
+    } else {
+        None
+    }
 }
 
 // ── Decoding: netlink message → kernel route identity ─────────────────────────
@@ -920,19 +941,19 @@ fn metric_of(msg: &RouteMessage) -> u32 {
 /// dumps the other siblings separately, so their protocol is inferred from
 /// the first (see the `route` module docs) until a message reports it.
 fn apply_dumped(snap: &mut FibSnapshot, msg: &RouteMessage, table: u32) -> bool {
-    if !in_table(msg, table) {
+    let Some((v4, v6)) = mirrors(snap, msg, table) else {
         return false;
-    }
+    };
     match msg.header.address_family {
-        AddressFamily::Inet => decode_v4(msg).is_some_and(|r| snap.v4.insert(r, Position::Back)),
+        AddressFamily::Inet => decode_v4(msg).is_some_and(|r| v4.insert(r, Position::Back)),
         AddressFamily::Inet6 => {
             let mut legs = decode_v6(msg).into_iter();
             let Some(first) = legs.next() else {
                 return false;
             };
-            let mut changed = snap.v6.upsert(first, Position::Back);
+            let mut changed = v6.upsert(first, Position::Back);
             for leg in legs {
-                changed |= snap.v6.insert(protocol_inferred(leg), Position::Back);
+                changed |= v6.insert(protocol_inferred(leg), Position::Back);
             }
             changed
         }
@@ -942,9 +963,10 @@ fn apply_dumped(snap: &mut FibSnapshot, msg: &RouteMessage, table: u32) -> bool 
 
 /// Applies a `RTM_NEWROUTE` notification whose netlink header carried `flags`.
 ///
-/// Returns `true` if the tracked routes changed. Every route is mirrored, so
-/// that replacements displace the right one, but untracked routes (BGP, and
-/// types other than unicast and the negative types) never count as a change.
+/// Returns `true` if the tracked routes or the host's own addresses changed.
+/// Every route is mirrored, so that replacements displace the right one, but
+/// other routes (BGP, and types other than unicast, the negative types and
+/// `local`) never count as a change.
 ///
 /// - `NLM_F_REPLACE`: the kernel replaced an existing route in place and sent
 ///   no `RTM_DELROUTE` for it (`fib_table_insert`, `fib6_add_rt2node`).
@@ -964,9 +986,9 @@ fn apply_dumped(snap: &mut FibSnapshot, msg: &RouteMessage, table: u32) -> bool 
 /// A route that is already mirrored is not added again, so replaying an event
 /// that the initial dump already reflected is harmless.
 fn apply_new(snap: &mut FibSnapshot, msg: &RouteMessage, flags: u16, table: u32) -> bool {
-    if !in_table(msg, table) {
+    let Some((v4, v6)) = mirrors(snap, msg, table) else {
         return false;
-    }
+    };
     let replace = flags & NLM_F_REPLACE != 0;
     let append = flags & NLM_F_APPEND != 0;
     match msg.header.address_family {
@@ -975,11 +997,11 @@ fn apply_new(snap: &mut FibSnapshot, msg: &RouteMessage, flags: u16, table: u32)
                 return false;
             };
             if replace {
-                snap.v4.replace(route)
+                v4.replace(route)
             } else if append {
-                snap.v4.insert(route, Position::Back)
+                v4.insert(route, Position::Back)
             } else {
-                snap.v4.insert(route, Position::Front)
+                v4.insert(route, Position::Front)
             }
         }
         AddressFamily::Inet6 => {
@@ -988,13 +1010,13 @@ fn apply_new(snap: &mut FibSnapshot, msg: &RouteMessage, flags: u16, table: u32)
                 return false;
             };
             let mut changed = if replace {
-                snap.v6.replace(first)
+                v6.replace(first)
             } else {
-                snap.v6.upsert(first, Position::Back)
+                v6.upsert(first, Position::Back)
             };
             for leg in legs {
                 let leg = if append { protocol_inferred(leg) } else { leg };
-                changed |= snap.v6.insert(leg, Position::Back);
+                changed |= v6.insert(leg, Position::Back);
             }
             changed
         }
@@ -1015,16 +1037,16 @@ fn protocol_inferred(mut leg: KernelRouteV6) -> KernelRouteV6 {
 /// The kernel reports the identity of the route it removed, so exactly that
 /// route is removed here and other routes for the same prefix remain. This
 /// applies to BGP routes too: a BGP leg can share an ECMP set with a static one.
-/// Returns `true` if the tracked routes changed.
+/// Returns `true` if the tracked routes or the host's own addresses changed.
 fn apply_del(snap: &mut FibSnapshot, msg: &RouteMessage, table: u32) -> bool {
-    if !in_table(msg, table) {
+    let Some((v4, v6)) = mirrors(snap, msg, table) else {
         return false;
-    }
+    };
     match msg.header.address_family {
-        AddressFamily::Inet => decode_v4(msg).is_some_and(|r| snap.v4.remove(&r)),
+        AddressFamily::Inet => decode_v4(msg).is_some_and(|r| v4.remove(&r)),
         AddressFamily::Inet6 => decode_v6(msg)
             .iter()
-            .fold(false, |changed, r| snap.v6.remove(r) | changed),
+            .fold(false, |changed, r| v6.remove(r) | changed),
         _ => false,
     }
 }
@@ -1679,7 +1701,11 @@ mod tests {
             msg.header.kind = kind;
             assert!(!decode_v4(&msg).unwrap().is_tracked(), "{kind:?}");
             let mut snap = FibSnapshot::new();
-            assert!(!apply_new(&mut snap, &msg, CREATE, 254), "{kind:?}");
+            // A route to the host itself is reported, as an address of its
+            // own, and still resolves nothing.
+            let changed = apply_new(&mut snap, &msg, CREATE, 254);
+            assert_eq!(changed, kind == RouteType::Local, "{kind:?}");
+            assert!(!snap.is_v4_reachable("10.0.0.1".parse().unwrap()));
         }
     }
 
@@ -2950,15 +2976,15 @@ mod tests {
 
     #[test]
     fn untracked_replace_still_needs_a_valid_slot() {
-        // A local route (not mirrored) replacing into an empty slot changes
+        // A multicast route (never used) replacing into an empty slot changes
         // nothing; a malformed one is ignored.
         let mut snap = FibSnapshot::new();
-        let mut local = igp_v4_msg("10.0.0.0", 8, 0, 254);
-        local.header.kind = RouteType::Local;
-        assert!(!apply_new(&mut snap, &local, REPLACE, 254));
-        let mut local6 = igp_v6_msg("2001:db8::", 32, 0, 254);
-        local6.header.kind = RouteType::Local;
-        assert!(!apply_new(&mut snap, &local6, REPLACE, 254));
+        let mut multicast = igp_v4_msg("10.0.0.0", 8, 0, 254);
+        multicast.header.kind = RouteType::Multicast;
+        assert!(!apply_new(&mut snap, &multicast, REPLACE, 254));
+        let mut multicast6 = igp_v6_msg("2001:db8::", 32, 0, 254);
+        multicast6.header.kind = RouteType::Multicast;
+        assert!(!apply_new(&mut snap, &multicast6, REPLACE, 254));
         assert!(!apply_new(
             &mut snap,
             &igp_v4_msg("10.0.0.1", 8, 0, 254),
@@ -2971,6 +2997,128 @@ mod tests {
             REPLACE,
             254
         ));
+    }
+
+    // ── The host's own addresses ────────────────────────────────────────────
+    //
+    // ip-route(8), "Route tables": "Table 255 [...] the local table maintained
+    // by the kernel", and "local - the destinations are assigned to this host.
+    // The packets are looped back and delivered locally." The expectations
+    // follow from that and from RFC 4291 (scope of link-local and loopback).
+
+    fn assigned(address: &str, kind: RouteType, table: u32) -> RouteMessage {
+        let mut msg = match address.parse().unwrap() {
+            IpAddr::V4(_) => igp_v4_msg(address, 32, 0, table),
+            IpAddr::V6(_) => igp_v6_msg(address, 128, 0, table),
+        };
+        msg.header.protocol = RouteProtocol::Kernel;
+        msg.header.kind = kind;
+        with_oif(msg, 3)
+    }
+
+    fn owns(snap: &FibSnapshot, address: &str) -> bool {
+        let address = address.parse().unwrap();
+        let own = snap.is_own_address(address);
+        assert_eq!(snap.own_addresses().contains(address), own, "{address}");
+        own
+    }
+
+    /// Addresses come from table `local`, whichever table is tracked, by dump
+    /// or by notification, and go with their route. They resolve nothing.
+    #[test]
+    fn the_hosts_addresses_are_followed_in_both_families() {
+        for (address, neighbour) in [("10.0.0.1", "10.0.0.2"), ("2001:db8::1", "2001:db8::2")] {
+            for table in [254, 100, 255, 0] {
+                let msg = assigned(address, RouteType::Local, 255);
+                let mut dumped = FibSnapshot::new();
+                apply_dumped(&mut dumped, &msg, table);
+                assert!(owns(&dumped, address), "{address}, tracking {table}");
+
+                let mut snap = FibSnapshot::new();
+                assert!(!owns(&snap, address));
+                assert!(apply_new(&mut snap, &msg, CREATE, table), "signalled");
+                assert!(!apply_new(&mut snap, &msg, CREATE, table), "only once");
+                assert!(owns(&snap, address) && !owns(&snap, neighbour));
+                assert!(snap.same_tracked(&dumped));
+                assert!(!snap.same_tracked(&FibSnapshot::new()));
+                assert_eq!(snap.routes_v4().count() + snap.routes_v6().count(), 0);
+
+                assert!(apply_del(&mut snap, &msg, table), "signalled");
+                assert!(!owns(&snap, address), "{address}, tracking {table}");
+            }
+        }
+    }
+
+    /// The same address on two interfaces is two routes: it stays the host's
+    /// until both have gone.
+    #[test]
+    fn an_address_on_two_interfaces_is_own_until_both_are_removed() {
+        for address in ["10.0.0.1", "2001:db8::1"] {
+            let first = assigned(address, RouteType::Local, 255);
+            let mut second = first.clone();
+            second
+                .attributes
+                .retain(|a| !matches!(a, RouteAttribute::Oif(_)));
+            let second = with_oif(second, 4);
+            let mut snap = FibSnapshot::new();
+            apply_new(&mut snap, &first, CREATE, 254);
+            assert!(!apply_new(&mut snap, &second, APPEND, 254));
+            assert!(!apply_del(&mut snap, &first, 254));
+            assert!(owns(&snap, address));
+            assert!(apply_del(&mut snap, &second, 254));
+            assert!(!owns(&snap, address));
+        }
+    }
+
+    /// Not own addresses: broadcast and anycast routes, an address in a VRF
+    /// other than the tracked table, and unicast routes of table `local`,
+    /// which do not resolve anything in the tracked table either.
+    #[test]
+    fn other_routes_of_the_local_table_and_other_vrfs_are_not_own_addresses() {
+        let mut snap = FibSnapshot::new();
+        for (address, kind, table) in [
+            ("10.0.0.255", RouteType::Broadcast, 255),
+            ("2001:db8::", RouteType::Anycast, 255),
+            ("10.0.0.9", RouteType::Unicast, 255),
+            ("10.0.0.1", RouteType::Local, 100),
+            ("2001:db8::1", RouteType::Local, 100),
+        ] {
+            apply_new(&mut snap, &assigned(address, kind, table), CREATE, 254);
+            assert!(!owns(&snap, address), "{address} {kind:?}");
+        }
+        assert!(!snap.is_v4_reachable("10.0.0.9".parse().unwrap()));
+        // Tracking the VRF's table, its addresses are ours.
+        let vrf = assigned("10.0.0.1", RouteType::Local, 100);
+        apply_new(&mut snap, &vrf, CREATE, 100);
+        assert!(owns(&snap, "10.0.0.1"));
+    }
+
+    /// RFC 4291 §2.5.6: a link-local address is "for use on a single link", so
+    /// a neighbour on another link may have the one we have; §2.5.3: `::1` is
+    /// every node's. Neither says that a next hop is this host.
+    #[test]
+    fn link_local_and_loopback_ipv6_addresses_do_not_identify_this_host() {
+        let mut snap = FibSnapshot::new();
+        for address in ["fe80::1", "::1"] {
+            let msg = assigned(address, RouteType::Local, 255);
+            apply_new(&mut snap, &msg, CREATE, 254);
+            assert!(!owns(&snap, address), "{address}");
+        }
+    }
+
+    /// `ip route add local 192.0.2.0/24 dev lo` assigns the whole prefix.
+    #[test]
+    fn a_prefix_assigned_to_the_host_is_all_its_own() {
+        let mut snap = FibSnapshot::new();
+        for mut msg in [
+            igp_v4_msg("192.0.2.0", 24, 0, 255),
+            igp_v6_msg("2001:db8:7::", 48, 0, 255),
+        ] {
+            msg.header.kind = RouteType::Local;
+            assert!(apply_new(&mut snap, &msg, CREATE, 254));
+        }
+        assert!(owns(&snap, "192.0.2.77") && owns(&snap, "2001:db8:7::77"));
+        assert!(!owns(&snap, "192.0.3.1") && !owns(&snap, "2001:db8:8::1"));
     }
 
     // ── Stale BGP routes in a writer's dump ─────────────────────────────────
