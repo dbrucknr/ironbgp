@@ -466,7 +466,7 @@ lab-judge *args:
     #!/usr/bin/env bash
     set -euo pipefail
     tag="ironbgp-lab:$(git rev-parse --short HEAD)$(git diff --quiet HEAD || echo -dirty)-$(date +%s)"
-    docker build --target ironbgpd -f tools/ironbgp-e2e/Dockerfile.ironbgpd -t "$tag" .
+    docker build --build-arg CARGO_PROFILE=release --target ironbgpd -f tools/ironbgp-e2e/Dockerfile.ironbgpd -t "$tag" .
     cargo run -q -p ironbgp-lab -- judge --speaker-image "$tag" {{args}}
 
 # The judge's negative controls: a passing baseline, then each mutant (drop,
@@ -477,8 +477,8 @@ lab-judge-controls *args:
     #!/usr/bin/env bash
     set -euo pipefail
     base="ironbgp-lab:$(git rev-parse --short HEAD)$(git diff --quiet HEAD || echo -dirty)-$(date +%s)"
-    docker build --target ironbgpd -f tools/ironbgp-e2e/Dockerfile.ironbgpd -t "$base" .
-    docker build --target ironbgpd --build-arg CARGO_FEATURES=ironbgpd/lab-mutants \
+    docker build --build-arg CARGO_PROFILE=release --target ironbgpd -f tools/ironbgp-e2e/Dockerfile.ironbgpd -t "$base" .
+    docker build --build-arg CARGO_PROFILE=release --target ironbgpd --build-arg CARGO_FEATURES=ironbgpd/lab-mutants \
         -f tools/ironbgp-e2e/Dockerfile.ironbgpd -t "$base-lab-mutants" .
     cargo run -q -p ironbgp-lab -- judge-controls --speaker-image "$base" \
         --mutant-image "$base-lab-mutants" {{args}}
@@ -663,20 +663,30 @@ wire-diff mrt_file='' ref='main' *args:
 wire-diff-control mrt_file='' ref='HEAD' *args:
     ./scripts/wire-diff-control.sh "{{mrt_file}}" "{{ref}}" {{args}}
 
-# The current releases, not the e2e suite's Debian packages.
+# The current releases, not the e2e suite's Debian packages. Versions and
+# sources: tools/ironbgp-loadtest/HEADTOHEAD.md. Holo builds from source
+# (several minutes the first time).
 #
-# Build the BIRD, FRR and GoBGP images the head-to-head benchmark runs
+# Build the BIRD, FRR, GoBGP, OpenBGPD, RustyBGP and Holo images the head-to-head benchmark runs
 headtohead-images:
     docker build -t h2h-bird:3.4.1 --build-arg BIRD_VERSION=3.4.1 \
         -f tools/ironbgp-loadtest/headtohead/Dockerfile.bird tools/ironbgp-loadtest/headtohead
     docker pull quay.io/frrouting/frr:10.7.1
     docker build -t h2h-gobgp:4.12.0 --build-arg GOBGP_VERSION=4.12.0 \
         -f tools/ironbgp-e2e/Dockerfile tools/ironbgp-e2e
+    docker build -t h2h-openbgpd:9.3 \
+        -f tools/ironbgp-loadtest/headtohead/Dockerfile.openbgpd tools/ironbgp-loadtest/headtohead
+    docker build -t h2h-rustybgp:0.2.0 \
+        -f tools/ironbgp-loadtest/headtohead/Dockerfile.rustybgp tools/ironbgp-loadtest/headtohead
+    docker build -t h2h-holo:0.9.0 \
+        -f tools/ironbgp-loadtest/headtohead/Dockerfile.holo tools/ironbgp-loadtest/headtohead
+    docker build -t h2h-exabgp:5.0.15 \
+        -f tools/ironbgp-loadtest/headtohead/Dockerfile.exabgp tools/ironbgp-loadtest/headtohead
 
 # Linux and Docker. Method and results: tools/ironbgp-loadtest/HEADTOHEAD.md.
 # Extra arguments pass through, e.g. `--peers 1 --runs 1`.
 #
-# Same full-table workload against ironbgpd, BIRD, FRR and GoBGP
+# Same full-table workload against ironbgpd, BIRD, FRR, GoBGP, OpenBGPD, RustyBGP and Holo
 headtohead mrt_file='' *args: headtohead-images
     #!/usr/bin/env bash
     set -euo pipefail
@@ -686,6 +696,23 @@ headtohead mrt_file='' *args: headtohead-images
     fi
     cargo build --release -p ironbgpd -p ironbgp-loadtest
     ./target/release/headtohead --mrt "{{mrt_file}}" {{args}}
+
+# Linux and Docker. Method and results: tools/ironbgp-loadtest/HEADTOHEAD.md.
+# Extra arguments pass through, e.g. `--routes 100000 --runs 1`.
+#
+# Time ironbgpd, BIRD, FRR, GoBGP, OpenBGPD, ExaBGP and RustyBGP sending N routes to a BIRD receiver
+headtohead-outbound *args: headtohead-images
+    cargo build --release -p ironbgpd -p ironbgp-loadtest
+    ./target/release/headtohead --mode outbound {{args}}
+
+# Linux and Docker. Method: tools/ironbgp-loadtest/HEADTOHEAD.md. Needs the
+# BIRD, FRR and GoBGP images of `just headtohead-images`. Extra arguments pass
+# through, e.g. `--scenario "best path"` or `--daemons ironbgpd,bird`.
+#
+# Scripted BGP events into ironbgpd, BIRD, FRR and GoBGP, each outcome compared with the RFCs
+headtohead-reference *args:
+    cargo build --release -p ironbgpd -p ironbgp-loadtest
+    ./target/release/headtohead --mode reference {{args}}
 
 # A seeded, synthetic multi-peer workload against a real ironbgpd, judged by
 # what the peers receive. Needs 127.0.0.2-9 (Linux has them; on macOS see

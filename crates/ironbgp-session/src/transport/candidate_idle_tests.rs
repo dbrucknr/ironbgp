@@ -60,7 +60,7 @@ use super::{
 use crate::fsm::{RequiredCapability, State};
 use crate::message::{
     BgpMessage, Capability, CeaseError, MsgHeaderError, NotificationError, NotificationMessage,
-    OpenMessage, UpdateMessage,
+    OpenMessage, OpenMsgError, UpdateMessage,
 };
 use crate::mutants::{Mutant, activate};
 
@@ -271,6 +271,10 @@ enum Failure {
     /// `OpenSent`, Event 25, among "any other event": "changes its state to
     /// Idle".
     PeerResolvedCollision,
+    /// The peer refuses the Capabilities parameter: OPEN Message Error /
+    /// Unsupported Optional Parameter. RFC 5492 §3 has the *next* connection's
+    /// OPEN omit it; the candidate already has an OPEN that carries it.
+    CapabilitiesRefused,
 }
 
 impl Failure {
@@ -282,6 +286,7 @@ impl Failure {
                 bytes
             }
             Self::PeerResolvedCollision => raw_message(21, 3, &[6, 7]),
+            Self::CapabilitiesRefused => raw_message(21, 3, &[2, 4]),
         };
         primary.write_all(&bytes).await.unwrap();
     }
@@ -423,6 +428,53 @@ async fn decode_error_after_the_candidates_open_lets_the_candidate_complete() {
 #[tokio::test]
 async fn decode_error_before_the_candidates_open_lets_the_candidate_complete() {
     expect_candidate_completes(Failure::DecodeError, Order::FailureFirst).await;
+}
+
+/// #224: what the refusal asks of the next OPEN must not change the one the
+/// candidate has had, or it would get a second, "unexpected message" there
+/// (RFC 6608 §4).
+#[tokio::test]
+async fn a_candidate_completes_after_the_peer_refuses_our_capabilities() {
+    for order in [Order::CandidateOpenFirst, Order::FailureFirst] {
+        expect_candidate_completes(Failure::CapabilitiesRefused, order).await;
+    }
+}
+
+/// #224: the peer refuses the Capabilities parameter on the candidate only, and
+/// the session's own connection then fails for another reason. RFC 5492 §3's
+/// next OPEN, without the parameter, is owed all the same.
+#[tokio::test]
+async fn a_refusal_on_the_candidate_alone_gets_the_open_without_capabilities() {
+    let mut obs = spawn_observed(config());
+    obs.handle.start().await;
+    let dial = obs.next_dial().await;
+    let (ours, mut primary) = raw_pair().await;
+    dial.send(Ok(ours)).unwrap();
+    obs.wait_for_state(State::OpenSent).await;
+
+    let (incoming, mut candidate) = pair().await;
+    obs.hand_over(incoming).await;
+    expect_our_open(&mut candidate).await;
+    candidate
+        .send(BgpMessage::Notification(NotificationMessage {
+            error: NotificationError::OpenMessage(OpenMsgError::UnsupportedOptionalParameter),
+            data: vec![],
+        }))
+        .await
+        .unwrap();
+    // §8.2.2 OpenSent, Event 25. Read here, so the refusal has been handled.
+    expect_closed_with(&mut candidate, &NotificationError::FsmErrorOpenSent).await;
+
+    Failure::DecodeError.inflict(&mut primary).await;
+    obs.wait_for_state(State::Idle).await;
+    let dial = obs.next_dial().await;
+    let (ours, mut next) = pair().await;
+    dial.send(Ok(ours)).unwrap();
+    let msg = recv(&mut next).await;
+    assert!(
+        matches!(msg, Some(BgpMessage::Open(ref o)) if o.capabilities.is_empty()),
+        "{msg:?}"
+    );
 }
 
 /// A candidate that cannot complete: after our KEEPALIVE it sends an UPDATE.

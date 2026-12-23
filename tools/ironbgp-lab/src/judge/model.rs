@@ -349,6 +349,17 @@ pub enum What {
         seqs: Vec<[u64; 2]>,
         ok: bool,
     },
+    /// The entries `seqs` (inclusive ranges) are decisions the controller
+    /// made without telling the daemon (`Driver::decide`): made while the
+    /// session was down, for a process that never held them. A replay tells
+    /// the new process the announcements among them; a withdrawal reaches
+    /// it only if the controller asks for it again. ADR-103 ("What a
+    /// controller that only replays gets"): until then the router keeps its
+    /// stale copy, and the next session's End-of-RIB removes it
+    /// (`Expected::untold`).
+    Untold {
+        seqs: Vec<[u64; 2]>,
+    },
 }
 
 /// What the router must hold for a prefix.
@@ -380,6 +391,9 @@ pub struct Expected {
     pub outages: Vec<(f64, f64)>,
     /// When the lab held the controller's replay (`What::Paused`).
     pub pauses: Vec<(f64, f64)>,
+    /// The requests the controller decided without telling the daemon
+    /// (`What::Untold`), by `seq`.
+    pub untold: BTreeSet<u64>,
 }
 
 impl Expected {
@@ -447,6 +461,11 @@ impl Expected {
                     }
                 }
                 What::Paused { since } => out.pauses.push((*since, e.t)),
+                What::Untold { seqs } => {
+                    for [a, b] in seqs {
+                        out.untold.extend(*a..=*b);
+                    }
+                }
                 What::Note { .. } | What::Answered { .. } => {}
             }
         }

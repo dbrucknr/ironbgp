@@ -157,7 +157,8 @@ impl PeerHandle {
         hold: u16,
         record_arrivals: bool,
     ) -> io::Result<Self> {
-        Self::connect_inner(name, src, dst, my_as, hold, record_arrivals, false, &[]).await
+        let open = ipv4_open(src, my_as, hold);
+        Self::connect_inner(name, src, dst, open, record_arrivals, false).await
     }
 
     /// [`connect`](Self::connect), also keeping every UPDATE body the daemon
@@ -173,7 +174,24 @@ impl PeerHandle {
         my_as: u32,
         hold: u16,
     ) -> io::Result<Self> {
-        Self::connect_inner(name, src, dst, my_as, hold, false, true, &[]).await
+        let open = ipv4_open(src, my_as, hold);
+        Self::connect_inner(name, src, dst, open, false, true).await
+    }
+
+    /// [`connect_capturing`](Self::connect_capturing) with the whole OPEN
+    /// given: a BGP Identifier other than the source address, or other
+    /// capabilities.
+    ///
+    /// # Errors
+    ///
+    /// As [`connect`](Self::connect).
+    pub async fn connect_with_open(
+        name: &str,
+        src: Ipv4Addr,
+        dst: SocketAddr,
+        open: OpenMessage,
+    ) -> io::Result<Self> {
+        Self::connect_inner(name, src, dst, open, false, true).await
     }
 
     /// [`connect`](Self::connect), with `extra` capabilities in the OPEN
@@ -192,19 +210,18 @@ impl PeerHandle {
         hold: u16,
         extra: &[Capability],
     ) -> io::Result<Self> {
-        Self::connect_inner(name, src, dst, my_as, hold, false, false, extra).await
+        let mut open = ipv4_open(src, my_as, hold);
+        open.capabilities.extend_from_slice(extra);
+        Self::connect_inner(name, src, dst, open, false, false).await
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn connect_inner(
         name: &str,
         src: Ipv4Addr,
         dst: SocketAddr,
-        my_as: u32,
-        hold: u16,
+        open: OpenMessage,
         record_arrivals: bool,
         capture_updates: bool,
-        extra: &[Capability],
     ) -> io::Result<Self> {
         let sock = TcpSocket::new_v4()?;
         sock.bind(SocketAddr::from((src, 0)))?;
@@ -212,12 +229,10 @@ impl PeerHandle {
         stream.set_nodelay(true)?;
         let (mut rd, mut wr) = stream.into_split();
 
-        timeout(
-            HANDSHAKE_TIMEOUT,
-            handshake(&mut rd, &mut wr, src, my_as, hold, extra),
-        )
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "BGP handshake timed out"))??;
+        let hold = open.hold_time;
+        timeout(HANDSHAKE_TIMEOUT, handshake(&mut rd, &mut wr, open))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "BGP handshake timed out"))??;
 
         let stats = Arc::new(PeerStats::new(record_arrivals, capture_updates));
         let (tx, rx) = mpsc::channel(4);
@@ -285,28 +300,26 @@ impl PeerHandle {
     }
 }
 
+/// The OPEN of an IPv4 unicast speaker whose BGP Identifier is its address.
+fn ipv4_open(router_id: Ipv4Addr, my_as: u32, hold: u16) -> OpenMessage {
+    OpenMessage {
+        version: 4,
+        my_as: u16::try_from(my_as).unwrap_or(AS_TRANS),
+        hold_time: hold,
+        bgp_id: router_id,
+        capabilities: vec![
+            Capability::FourByteAsn(my_as),
+            Capability::MultiProtocol(AfiSafi::IPV4_UNICAST),
+        ],
+    }
+}
+
 async fn handshake(
     rd: &mut OwnedReadHalf,
     wr: &mut OwnedWriteHalf,
-    router_id: Ipv4Addr,
-    my_as: u32,
-    hold: u16,
-    extra: &[Capability],
+    open: OpenMessage,
 ) -> io::Result<()> {
-    let my_as_wire = u16::try_from(my_as).unwrap_or(AS_TRANS);
-    let mut capabilities = vec![
-        Capability::FourByteAsn(my_as),
-        Capability::MultiProtocol(AfiSafi::IPV4_UNICAST),
-    ];
-    capabilities.extend_from_slice(extra);
-    let open = BgpMessage::Open(OpenMessage {
-        version: 4,
-        my_as: my_as_wire,
-        hold_time: hold,
-        bgp_id: router_id,
-        capabilities,
-    });
-    wr.write_all(&open.encode()).await?;
+    wr.write_all(&BgpMessage::Open(open).encode()).await?;
 
     let (ty, _) = read_msg(rd).await?;
     if ty != 1 {

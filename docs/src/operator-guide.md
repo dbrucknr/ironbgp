@@ -17,8 +17,9 @@ the code on `main`. The procedure in [Bring it up](#5-bring-it-up) was run end
 to end against an FRR 10.7.1 router; the outputs shown are from that run.
 
 **Read this first.** ironbgp is under active development. For the deployment
-this chapter is built around, the project's own assessment is "pilot-ready"
-**with a redundant fallback**, and several gates are still open
+this chapter is built around, the project's own assessment is "pilot candidate":
+it can be prepared and tested for a single-peer pilot beside a fallback speaker,
+but **the work required before a pilot starts is not finished**
 ([PRODUCTION_READINESS.md, Current assessment](https://github.com/dbrucknr/ironbgp/blob/main/PRODUCTION_READINESS.md#current-assessment)).
 [Section 8](#8-limits-and-known-issues) lists what you should know before you
 rely on it.
@@ -66,7 +67,7 @@ client generated from
 
 | Shape | What it looks like | Status |
 |---|---|---|
-| **API-driven route origination** (this chapter's main example) | A controller adds and removes routes over gRPC; `ironbgpd` announces them to one or a few eBGP routers; the host installs nothing. Typical use: a DDoS block or blackhole speaker, where the routers discard traffic for what is announced | "Pilot-ready" beside a redundant fallback ([deployment profiles](https://github.com/dbrucknr/ironbgp/blob/main/PRODUCTION_READINESS.md#deployment-profiles)) |
+| **API-driven route origination** (this chapter's main example) | A controller adds and removes routes over gRPC; `ironbgpd` announces them to one or a few eBGP routers; the host installs nothing. Typical use: a DDoS block or blackhole speaker, where the routers discard traffic for what is announced | Pilot candidate, qualification pending: finish the readiness items before live use, and qualify more than one peer separately ([assessment](https://github.com/dbrucknr/ironbgp/blob/main/PRODUCTION_READINESS.md#current-assessment)) |
 | Internal BGP with bounded route counts | iBGP peers, route reflection (`is_rr_client`), confederations | Candidate: needs a soak test and failure drill of your own |
 | Receiving routes and forwarding on them | `ironbgpd` learns routes and installs them in the kernel (`fib_install = true`, the default) | Full-table edge use is not yet pilot-ready |
 | Sole internet-edge speaker | — | Not ready |
@@ -462,6 +463,40 @@ time; everything else in the file takes a restart, and every restart loses the
 originated routes until the controller replays them.
 
 ### Check it
+
+`ironbgpd --help` lists what the program can be asked to do, and
+`ironbgpd --version` says which version it is:
+
+```text
+ironbgpd: BGP daemon
+
+usage: ironbgpd <config.toml>
+       ironbgpd check <config.toml>
+       ironbgpd sidecar check   <config.toml>
+       ironbgpd sidecar export  <config.toml> <backup-file>
+       ironbgpd sidecar restore <config.toml> <backup-file>
+
+commands:
+  <config.toml>    run the daemon in the foreground with this configuration
+  check            say whether the daemon would start with it; change nothing
+  sidecar check    check the saved peers and policy kept beside it
+  sidecar export   back them up to a file
+  sidecar restore  restore them from such a backup
+
+options:
+  -h, --help       print this help
+  -V, --version    print the version
+
+environment:
+  RUST_LOG         what to log: error, warn, info, debug, trace, or a filter
+                   such as info,ironbgpd=debug (default: warnings, errors,
+                   sessions, and a summary of originated routes)
+  NO_COLOR         set to anything but the empty string: no colour in the log
+
+A file whose name starts with '-' is given as ./-name.
+```
+
+Check the configuration before a start:
 
 ```sh
 ironbgpd check /etc/ironbgpd/ironbgpd.toml
@@ -902,8 +937,13 @@ The rules a controller has to build on:
   ([ADR-091](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-091--minrouteadvertisementinterval-is-a-per-peer-setting-released-when-the-interval-ends)).
   A peer given `advertisement_interval` (seconds, config or `AddPeer`) is sent
   a change to a prefix announced to it less than that long ago only when the
-  interval ends, carrying the last route selected. A first announcement, a
-  withdrawal and an announcement after a withdrawal are never held. Leave it
+  interval ends, carrying the last route selected. The interval runs from when
+  the UPDATE was handed to the session, not from when it was decided, so a
+  backlog cannot bring two closer. That holds whatever made the
+  change: an update, a lost session, Graceful Restart, an export re-evaluation;
+  and the table sent to a new session starts each prefix's interval (#180). A
+  first announcement, a withdrawal and an announcement after a withdrawal are
+  never held. Leave it
   unset on the sessions to the routers. Before ADR-091 eBGP peers had a fixed
   30 s; `advertisement_interval = 30` gives it back.
   `ironbgpd_bgp_mrai_held_total{peer}` counts what it holds.

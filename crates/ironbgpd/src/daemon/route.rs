@@ -1,4 +1,6 @@
 // daemon/route.rs — Route processing: import/export, propagation, MRAI, process_update.
+use ironbgp_sys::fib::OwnAddresses;
+
 #[allow(clippy::wildcard_imports)]
 use super::*;
 use ironbgp_rib::{RareAttrs, RareAttrsInterner};
@@ -357,11 +359,15 @@ impl DaemonState {
             rib.confederation_id,
             local_v4_addr,
             local_v6_addr,
+            self.own_addresses.current(),
             blackhole,
             &mut self.blackholes,
             wire,
             &mut self.received_attrs,
         );
+        for ignored in &result.ignored_nlri {
+            ignored.report(&mut self.ignored_nlri_log, peer_ip, Instant::now());
+        }
         if let Some(book) = live_book_v4 {
             self.blackholes.v4 = book;
             result.v4 = RibEffects::default();
@@ -491,6 +497,7 @@ impl DaemonState {
         // RCV/ADV counters.  `propagate_to_all_peers` already called
         // `sync_advertised`; the PeerEvent flushes that to the dashboard.
         self.emit_route_events(&affected);
+        self.emit_route_events_v6(&affected_v6);
         let _ = self.peer_tx.send(proto::PeerEvent {
             r#type: proto::PeerEventType::Changed as i32,
             peer: None,
@@ -736,7 +743,7 @@ impl DaemonState {
                 .iter()
                 .map(|&nlri| {
                     let propagate = |adj: &mut AdjRibOut<Ipv4Addr>| {
-                        propagate_prefix_replacing(
+                        let (decision, replaced) = propagate_prefix_replacing(
                             nlri,
                             loc_rib,
                             adj,
@@ -749,7 +756,17 @@ impl DaemonState {
                             local_next_hop,
                             next_hop_treatment,
                             v4_deferred,
-                        )
+                        );
+                        // #703: the peer may hold it stale.
+                        let in_table = loc_rib.best(&nlri).is_some();
+                        let decision = stale_window::withdraw_if_stale(
+                            peer_ip,
+                            adj,
+                            decision,
+                            in_table,
+                            v4_deferred,
+                        );
+                        (decision, replaced)
                     };
                     match mrai.as_deref_mut() {
                         Some(mrai) => {
@@ -902,7 +919,7 @@ impl DaemonState {
                 .iter()
                 .map(|&nlri| {
                     let propagate = |adj: &mut AdjRibOut<Ipv6Addr>| {
-                        propagate_prefix_v6_replacing(
+                        let (decision, replaced) = propagate_prefix_v6_replacing(
                             nlri,
                             loc_rib_v6,
                             adj,
@@ -915,7 +932,17 @@ impl DaemonState {
                             local_ipv6,
                             next_hop_treatment,
                             v6_deferred,
-                        )
+                        );
+                        // #703: the peer may hold it stale.
+                        let in_table = loc_rib_v6.best(&nlri).is_some();
+                        let decision = stale_window::withdraw_if_stale(
+                            peer_ip,
+                            adj,
+                            decision,
+                            in_table,
+                            v6_deferred,
+                        );
+                        (decision, replaced)
                     };
                     match mrai.as_deref_mut() {
                         Some(mrai) => {
@@ -1111,6 +1138,9 @@ pub(super) struct UpdateResult {
     pub(super) v4: RibEffects<Ipv4Addr>,
     pub(super) v6: RibEffects<Ipv6Addr>,
     pub(super) notification: Option<NotificationMessage>,
+    /// Prefixes ignored as semantically incorrect (RFC 4271 §6.3), at most
+    /// one entry per family, for the caller to log and count.
+    pub(super) ignored_nlri: Vec<IgnoredNlri>,
 }
 
 /// Applies one UPDATE from `peer` to its Adj-RIBs-In and the Loc-RIBs, for
@@ -1142,6 +1172,7 @@ pub(super) fn process_update(
     confederation_id: Option<u32>,
     local_v4_addr: Option<Ipv4Addr>,
     local_v6_addr: Option<Ipv6Addr>,
+    own_addresses: &Arc<OwnAddresses>,
     blackhole: &PeerBlackhole,
     books: &mut BlackholeBooks,
     wire: family_gate::WireShape,
@@ -1465,7 +1496,8 @@ pub(super) fn process_update(
     // `IngressDrop::disposition` for which reasons remove the route from the
     // Adj-RIB-In (treat-as-withdraw) and which keep the ineligible
     // replacement there. Withdrawals in this UPDATE are unaffected.
-    let gate = IngressGate::new(local_as, confederation_id, local_v4_addr, local_v6_addr);
+    let gate = IngressGate::new(local_as, confederation_id, local_v4_addr, local_v6_addr)
+        .with_own_addresses(own_addresses);
     let as_path_drop = gate.check_as_path(&as_path);
     if let Some(drop) = as_path_drop
         && (!msg.announced.is_empty() || !mp_v4_announced.is_empty() || !mp_v6_announced.is_empty())
@@ -1660,6 +1692,7 @@ pub(super) fn process_update(
     // reports the sum of the ingress and policy rejections.
     let mut rejected = 0usize;
     let mut import_v4 = ImportTally::default();
+    let mut ignored_v4: Option<IgnoredNlri> = None;
 
     // Wrap once; every route in this UPDATE shares the same Arc<AsPath>.
     let shared_as_path = Arc::new(as_path);
@@ -1717,7 +1750,13 @@ pub(super) fn process_update(
             tracing::warn!(peer = %peer, prefix = %nlri, next_hop = ?nh,
                 "dropping route: {}", drop.describe());
         }
-        let drop = IngressDrop::most_severe(as_path_drop, nh_drop);
+        // RFC 4271 §6.3: a multicast or reserved prefix is ignored.
+        let nlri_drop = IngressGate::check_nlri(&nlri);
+        if nlri_drop.is_some() {
+            IgnoredNlri::add(&mut ignored_v4, AfiSafi::IPV4_UNICAST, &nlri);
+        }
+        let drop =
+            IngressDrop::most_severe(as_path_drop, IngressDrop::most_severe(nh_drop, nlri_drop));
         if let Some(drop) = drop {
             rejected += 1;
             if drop.disposition() == Disposition::TreatAsWithdraw {
@@ -1756,10 +1795,11 @@ pub(super) fn process_update(
 
         let raw = builder.build();
 
-        // An ineligible announcement (AS loop, own NEXT_HOP) replaces the
-        // peer's older route in the Adj-RIB-In and is not a Phase 2 input
-        // (RFC 4271 §9, §9.1.2). It is never honored as a blackhole either,
-        // and retires the null route the peer's older request held.
+        // An ineligible announcement (AS loop, own NEXT_HOP, a multicast or
+        // reserved prefix) replaces the peer's older route in the Adj-RIB-In
+        // and is not a Phase 2 input (RFC 4271 §9, §9.1.2). It is never
+        // honored as a blackhole either, and retires the null route the
+        // peer's older request held.
         if drop.is_some() {
             fx.push(import_ineligible(
                 peer,
@@ -1806,6 +1846,7 @@ pub(super) fn process_update(
     // Same split as `rejected` / `import_v4` above.
     let mut rejected_v6 = 0usize;
     let mut import_v6 = ImportTally::default();
+    let mut ignored_v6: Option<IgnoredNlri> = None;
     for (nlri, nh) in mp_v6_announced {
         // RFC 4271 §5.1.3 / §6.3, RFC 4291 §2.5 / §2.7, RFC 2545 §3: validate
         // the IPv6 next hop; the AS_PATH verdict was decided once above.
@@ -1816,7 +1857,13 @@ pub(super) fn process_update(
             tracing::warn!(peer = %peer, prefix = %nlri, next_hop = ?nh,
                 "dropping IPv6 route: {}", drop.describe());
         }
-        let drop = IngressDrop::most_severe(as_path_drop, nh_drop);
+        // RFC 4271 §6.3: a multicast or reserved prefix is ignored.
+        let nlri_drop = IngressGate::check_nlri(&nlri);
+        if nlri_drop.is_some() {
+            IgnoredNlri::add(&mut ignored_v6, AfiSafi::IPV6_UNICAST, &nlri);
+        }
+        let drop =
+            IngressDrop::most_severe(as_path_drop, IngressDrop::most_severe(nh_drop, nlri_drop));
         if let Some(drop) = drop {
             rejected_v6 += 1;
             if drop.disposition() == Disposition::TreatAsWithdraw {
@@ -1925,6 +1972,7 @@ pub(super) fn process_update(
         v4: fx,
         v6: fx_v6,
         notification,
+        ignored_nlri: ignored_v4.into_iter().chain(ignored_v6).collect(),
     }
 }
 
@@ -1990,6 +2038,7 @@ pub(super) fn handle_update(
         confederation_id,
         local_v4_addr,
         local_v6_addr,
+        &Arc::default(),
         &PeerBlackhole::denied(),
         &mut BlackholeBooks::default(),
         wire,

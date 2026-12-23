@@ -377,6 +377,7 @@ fn peer_established_info(peer_as: u32) -> SessionInfo {
         local_addr: Some(std::net::IpAddr::V4(
             crate::daemon::tests::INJECTED_LOCAL_V4,
         )),
+        without_capabilities: false,
         updates: None,
     }
 }

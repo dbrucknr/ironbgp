@@ -47,8 +47,8 @@ use futures::{StreamExt, TryStreamExt};
 use ironbgp_sys::{
     FibSnapshot, FibWrite, FibWriter, KernelFib, OwnedRoute, RT_TABLE_MAIN, RouteLedger,
     fib::{
-        FibLookup, FibStatus, ImmediateNextHop, InterfaceIndex, KernelFibBuilder, RejectKind,
-        Resolution, ResyncBackoff,
+        FibLookup, FibStatus, ImmediateNextHop, InterfaceIndex, KernelFibBuilder, NoNextHop,
+        RejectKind, Resolution, ResyncBackoff,
     },
 };
 use netlink_packet_core::{
@@ -1994,6 +1994,123 @@ async fn a_resolved_next_hop_can_be_installed() {
         .await
         .expect("delete blackhole");
     handle.link().del(oif).execute().await.expect("delete link");
+}
+
+// ── The host's own addresses ────────────────────────────────────────────────
+
+/// Waits until the kernel's table `local` has a route for `address`.
+///
+/// Adding an IPv6 address answers before that: the route is added by a work
+/// item of the kernel's (`addrconf_dad_work`), without duplicate address
+/// detection too.
+async fn until_local(handle: &Handle, address: &str) {
+    let address: IpAddr = address.parse().unwrap();
+    let (request, destination) = match address {
+        IpAddr::V4(v4) => (
+            RouteMessageBuilder::<Ipv4Addr>::new().build(),
+            RouteAddress::Inet(v4),
+        ),
+        IpAddr::V6(v6) => (
+            RouteMessageBuilder::<Ipv6Addr>::new().build(),
+            RouteAddress::Inet6(v6),
+        ),
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let routes: Vec<RouteMessage> = handle
+            .route()
+            .get(request.clone())
+            .execute()
+            .try_collect()
+            .await
+            .expect("route dump");
+        if routes.iter().any(|r| {
+            r.header.kind == RouteType::Local
+                && r.attributes
+                    .contains(&RouteAttribute::Destination(destination.clone()))
+        }) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "no local route for {address}");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+/// RFC 4271 §5.1.3: "A BGP speaker SHALL NOT install a route with itself as the
+/// next hop." The kernel's own record of what is ours is table `local`; an
+/// address counts from when it is assigned until it is removed, by name or with
+/// its interface, in both families.
+#[tokio::test]
+#[ignore = "needs CAP_NET_ADMIN in a disposable network namespace; see module docs"]
+async fn an_address_assigned_to_the_host_is_not_a_next_hop_until_removed() {
+    let handle = connect();
+    let oif = dummy(&handle, "ironbgptest318").await;
+    let add = |address: &str, len: u8| {
+        let mut request = handle
+            .address()
+            .add(oif, address.parse::<IpAddr>().unwrap(), len);
+        // No duplicate address detection: usable at once.
+        request.message_mut().header.flags =
+            netlink_packet_route::address::AddressHeaderFlags::Nodad;
+        request.execute()
+    };
+    // The host's first addresses, whose subnets the ones under test are in.
+    add("10.66.18.1", 24).await.expect("add IPv4 address");
+    add("fd66:18::1", 64).await.expect("add IPv6 address");
+    // What is under test is the first read of the table, so it must be there.
+    until_local(&handle, "10.66.18.1").await;
+    until_local(&handle, "fd66:18::1").await;
+    let (snap, task) = start_fib().await;
+    let ours = |s: &FibSnapshot, v4: &str, v6: &str| {
+        [
+            s.next_hop_v4(v4.parse().unwrap()) == Err(NoNextHop::ThisHost),
+            s.next_hop_v6(v6.parse().unwrap()) == Err(NoNextHop::ThisHost),
+        ]
+    };
+    {
+        let s = snap.read().unwrap();
+        assert_eq!(ours(&s, "10.66.18.1", "fd66:18::1"), [true; 2], "dumped");
+        assert_eq!(ours(&s, "10.66.18.7", "fd66:18::7"), [false; 2]);
+        assert!(s.next_hop_v4("10.66.18.7".parse().unwrap()).is_ok());
+        assert!(s.next_hop_v6("fd66:18::7".parse().unwrap()).is_ok());
+    }
+
+    add("10.66.18.7", 32).await.expect("add IPv4 address");
+    add("fd66:18::7", 128).await.expect("add IPv6 address");
+    eventually(&snap, "the added addresses", |s| {
+        ours(s, "10.66.18.7", "fd66:18::7") == [true; 2]
+    })
+    .await;
+
+    let mut addresses = handle.address().get().set_link_index_filter(oif).execute();
+    while let Some(message) = addresses.try_next().await.expect("address dump") {
+        let added = [32, 128].contains(&message.header.prefix_len);
+        if added {
+            handle
+                .address()
+                .del(message)
+                .execute()
+                .await
+                .expect("delete");
+        }
+    }
+    eventually(&snap, "the removed addresses", |s| {
+        s.next_hop_v4("10.66.18.7".parse().unwrap()).is_ok()
+            && s.next_hop_v6("fd66:18::7".parse().unwrap()).is_ok()
+    })
+    .await;
+    assert_eq!(
+        ours(&snap.read().unwrap(), "10.66.18.1", "fd66:18::1"),
+        [true; 2]
+    );
+
+    handle.link().del(oif).execute().await.expect("delete link");
+    eventually(&snap, "the interface's addresses gone", |s| {
+        !s.is_own_address("10.66.18.1".parse().unwrap())
+            && !s.is_own_address("fd66:18::1".parse().unwrap())
+    })
+    .await;
+    task.abort();
 }
 
 // ── Routes the writer did not install ───────────────────────────────────────

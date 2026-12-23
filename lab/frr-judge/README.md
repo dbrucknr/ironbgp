@@ -25,12 +25,13 @@ destroys and creates again.
 
 ## How it judges
 
-Three records, from three places, none of them ironbgpd's own view:
+Records from three places, none of them ironbgpd's own view:
 
 | Record | Who writes it | What it is |
 |---|---|---|
 | `ledger.jsonl` | the driver, the runner's controller | every requested announce, withdraw and export-policy change, with its attributes and the host time just before the RPC that carried it, and when that RPC was answered (`answered`) |
 | `router/final-*.json` | FRR | its Loc-RIB (`show bgp <afi> unicast detail json`) and what its import policy refused (`filtered-routes`) |
+| `router/outage-<n>-*.json`, `outage-reads.json` | FRR | with Graceful Restart: the same two tables, read while the session was down, and when each read began |
 | `captures/session.pcap` | tcpdump on the router's link | the session itself, decoded after the run by tshark 4.6 (an independent BGP decoder) |
 
 **Messages longer than 4,096 octets.** Once both ends advertise the
@@ -65,8 +66,9 @@ decodes a saved capture again offline. `ironbgp-lab rejudge --dir <run>
 --work <new dir>` judges a recorded run again with the current build's
 verdicts and prints each beside the recorded one, so that a change to a
 verdict can be shown on the captures it was made for. It reads only the
-run directory; what that does not hold (FRR's reads during an outage) it
-names. It exits 0 only when every verdict is unchanged.
+run directory; what that does not hold it names, such as the reads during an
+outage of a run recorded before they were saved (#614). It exits 0 only when
+every verdict is unchanged.
 
 **Expected state** is the ledger folded, last request wins (RFC 4271
 §9.2.1.1: "the last route selected SHALL be advertised"). The route the
@@ -97,7 +99,7 @@ which records each `SetExportDefault`.
 | `judge.latency.session_end.<f>` | a withdrawal was satisfied only because its session ended, which takes the router's routes from that session away, and the end cannot stand in for it: the scenario does not end sessions on purpose (only `flap`, `restart`, `speaker-outage`, `host-loss`, `corrected-peer`, `partition-long` and `router-restart` do; in every other scenario, `partition-short` included, the session must survive), the end is dated only by the session's last message, or the router's table, read at the end of the run on a later session, does not show the route absent while the withdrawal is still in force (a later request replaced it, or the router still holds it). A session's end is dated by the connection's first FIN or RST in the capture, the next session's start, or a negotiated Hold Time after the speaker's last message on it (RFC 4271 §4.2, §6.5), whichever is first (`session_ends` in `judge.json` gives each bound and which decided); a time decided by the Hold Time is inferred from the router's Hold Timer, not observed (`time_inferred_from_hold_time`). This verdict shows the route left the router; it never shows that ironbgpd sent a withdrawal (#606) |
 | `judge.timers` | the speaker's own timers, as far as the capture shows them: on a session, outside link cuts, the speaker sent nothing for as long as the negotiated Hold Time (its KeepaliveTimer let the router's Hold Timer run out; RFC 4271 §4.4: KEEPALIVEs are exchanged "often enough not to cause the Hold Timer to expire"); or the router sent nothing for the Hold Time on a working link and the speaker still sent something other than a NOTIFICATION after its own Hold Timer ran out (§6.5: "the NOTIFICATION message with the Hold Timer Expired Error Code is sent and the BGP connection is closed"). No scenario leaves the router silent on a working link, and a Hold Timer expiry inside a link cut cannot be judged (what crosses after the restore may be retransmitted), so the speaker's own Hold Timer is unproven in every current run; `judge.json` says so (`speaker_hold_timer`) and lists the expiries it could not judge |
 | `judge.wire.coverage.<f>` | an UPDATE left an address without any covering route at the router although the controller's table covered it from when the route the router held there was made up to that UPDATE (ADR-101's promise; the session's UPDATEs folded in order, by address range). The table is taken from the ledger alone: a prefix is in it from the answer to the request that put it there until the next request that takes it out, so a withdrawal asked for before its replacement was answered may go first. The order of two announcements or two withdrawals (an exemption inside a block) and attributes held by `advertisement_interval` are not promised, and never leave an address uncovered. A daemon start or a new session starts from empty; routes kept stale across sessions are not modelled. In `replace` it also fails when no withdrawal was asked for while its replacement was still on its way (no backlog, nothing tested). `judge.json` names the first gaps, their addresses and the requests involved (`tools/ironbgp-lab/src/judge/coverage.rs`) |
-| `judge.churn.<f>` | in any session, an UPDATE repeats what the router already holds (RFC 4271 §9.2: "SHOULD NOT advertise ... the same BGP route as was previously advertised"; a ROUTE-REFRESH from the router allows each prefix of its family one unchanged copy, used up once), moves a prefix to a state nobody asked for or back past one already delivered (a withdraw and re-announce nobody asked for), or a prefix changes more often than it was asked to, plus one resynchronisation per session |
+| `judge.churn.<f>` | in any session, an UPDATE repeats what the router already holds (RFC 4271 §9.2: "SHOULD NOT advertise ... the same BGP route as was previously advertised"; a ROUTE-REFRESH from the router allows each prefix of its family one unchanged copy, used up once), moves a prefix to a state nobody asked for or back past one already delivered (a withdraw and re-announce nobody asked for), or a prefix changes more often than it was asked to, plus one resynchronisation per session. With `--graceful-restart`, a session starts with what the router holds stale from the one before (RFC 4724 §4.2: retained across the end, gone at an OPEN with F clear, after the Restart Time, or at the family's End-of-RIB; kept through a second end only with the "N" bit, RFC 8538 §4.1), so an UPDATE for such a prefix before that End-of-RIB, a withdrawal included, changes it and is no duplicate (ADR-103). Not modelled: the router's own stale timer (360 s), longer than any run |
 | `judge.refusal.<f>` | (`low`, `refusal`) the routes FRR's policy refused are not exactly those the ledger put in the refused ranges, or none were sent there |
 | `judge.partition` | (`partition-short`, `partition-long`) a BGP message was captured on the link while the lab had it cut (the cut did not hold), no request was made while it was cut (the cut tested nothing), or a cut was never restored. While the link is cut nothing can cross it, so the latency and timer verdicts do not count the time from the cut to the first BGP message the link carries after the restore, in either direction (TCP resumes at its next retransmission, which can come well after the restore). `judge.json` lists each cut, how long it lasted and when traffic resumed |
 | `judge.sessions` | the number of BGP sessions on the wire (connections in which the speaker sent an UPDATE) is not 1 plus the resets the scenario made, or the last one closed (a FIN or RST in the capture) before the capture stopped, or the router heard nothing from the speaker on it for as long as its Hold Time, so that the router's Hold Timer ended it though the capture shows no close (RFC 4271 §6.5; a cut does not excuse this): no scenario ends the session it ends in, so that is a session lost that nobody asked for |
@@ -200,6 +202,21 @@ Three restarts each change one of those settings, so they run only with
 `forwarding_state_after_crash`) and `slow-replay` (SIGKILL, then a replay paced
 over `replay_timeout` and 30 s more). `all` leaves them out.
 
+`outage-reconcile` also needs `--graceful-restart`, and a large table: it is
+`speaker-outage` with a controller that reconciles. As soon as the router
+reports the new session Established, while the initial update is still being
+sent, it asks again, one `WithdrawOriginatedRoute` each, for the four removals
+per family it decided during the outage (prefixes the new process never held),
+and `judge.gr.reconciled` judges them. `speaker-outage` keeps the controller
+that only replays: those removals are marked in the ledger as never told to
+the daemon (`op: untold`), and ADR-103 expects them at the next session's
+End-of-RIB, which must come within `--latency-limit` of that session's start;
+`judge.latency.wire` judges them so (`left_to_end_of_rib` in `judge.json`,
+outside the percentiles), not against `--withdraw-limit`. One the controller
+replaces before that End-of-RIB need not appear. `restarts` does not run
+`outage-reconcile`: at the default size the initial update ends before the
+controller reacts, and the verdict fails as showing nothing.
+
 **Large tables.** The restart scenarios (`restart`, `speaker-outage`,
 `host-loss` and the three above) use at most 2,000 or 5,000 routes per
 family. `--restart-routes N` gives them a table of N IPv4 routes instead (up
@@ -259,6 +276,7 @@ and on the same conditions (`by` in `judge.json` counts what removed each).
 |---|---|
 | `judge.gr.open` | an OPEN of the speaker lacks the capability, has a Restart Time other than 120, no "N" bit, families other than exactly IPv4 and IPv6 unicast, or R or F other than the table above derives (R set exactly on the OPENs a restarted process sends before its first session; F set on a re-established session, and on a process's first session when a `CompleteReplay` of that process answered `Released` before it and the scenario keeps `forwarding_state_after_crash`, clear otherwise); or an OPEN of the router lacks the capability (the lab then tests nothing) |
 | `judge.gr.eor.<f>` | a session has no End-of-RIB for the family from the speaker, or one sent before its process's `CompleteReplay` (ADR-062), or before every route of the table the session started with (RFC 4724 §4.1: "Once the initial update is complete ... the End-of-RIB marker MUST be sent") |
+| `judge.gr.reconciled.<f>` | (`outage-reconcile` only) a removal the controller decided during the outage and asked for again once the new session was up, before the family's End-of-RIB, did not reach the wire before that End-of-RIB within `--withdraw-limit` (ADR-103: "One that withdraws such prefixes again during its replay has them withdrawn before End-of-RIB"); or none was asked for before End-of-RIB, so the run shows nothing (the table is too small: the initial update ended before the controller reacted) |
 | `judge.gr.retained.<f>` | (FRR: `restart`, `speaker-outage`, `partition-long`, `host-loss` and the three `restarts`) the router's table, read while the session was down, is not exactly what the last session left on the wire, every route marked stale, where the table above says it keeps them, or holds anything from the speaker where it says it removes them; or the final table still has a stale route |
 
 `XRd`'s table is its BMP stream, read at the end, so `judge.gr.retained`

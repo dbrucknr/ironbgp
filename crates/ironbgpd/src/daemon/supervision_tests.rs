@@ -31,7 +31,7 @@ use ironbgp_sys::fib::ImmediateNextHop;
 use ironbgp_types::{AsPath, Asn, Nlri, Origin, PeerType};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    sync::{mpsc, oneshot, watch},
+    sync::{mpsc, watch},
     task::JoinHandle,
 };
 
@@ -226,6 +226,7 @@ fn established() -> SessionEvent {
         local_addr: Some(std::net::IpAddr::V4(
             crate::daemon::tests::INJECTED_LOCAL_V4,
         )),
+        without_capabilities: false,
         updates: None,
     })
 }
@@ -976,7 +977,9 @@ async fn one_listener_down_is_degraded() {
 #[tokio::test]
 async fn a_metrics_listener_that_cannot_be_bound_is_degraded() {
     let (_taken, port) = taken_loopback_port();
-    let daemon = start(config_with(&ports(), &format!("metrics_port = {port}")));
+    // Started again if its other ports are taken: only the metrics port is to
+    // be lost.
+    let (daemon, _) = start_tuned(&format!("metrics_port = {port}"), |_| {}).await;
     let report = daemon.ready().await;
     assert!(degraded(&report, "metrics_exporter_down"), "{report:?}");
     assert!(report.live);
@@ -1229,7 +1232,8 @@ async fn losing_a_running_metrics_exporter_is_degraded() {
 #[tokio::test]
 async fn a_metrics_start_that_found_a_port_taken_runs_again_in_a_new_process() {
     let (_taken, port) = taken_loopback_port();
-    assert_eq!(in_fresh_process(METRICS_TEST, Some(port)), 2);
+    // At least: the second may find a port taken too, by another process.
+    assert!(in_fresh_process(METRICS_TEST, Some(port)) >= 2);
 }
 
 #[tokio::test]
@@ -1416,6 +1420,7 @@ async fn failed_kernel_writes_are_reported_until_a_later_write_succeeds() {
 
 // ── RPKI ─────────────────────────────────────────────────────────────────
 
+#[derive(Clone, Copy)]
 enum CacheAction {
     /// Close the connection and stop listening.
     Close,
@@ -1425,38 +1430,61 @@ enum CacheAction {
 }
 
 /// An RTR cache that completes one empty synchronization (RFC 8210 §5.5,
-/// §5.8) and then does as it is told.
-async fn rtr_cache() -> (u16, oneshot::Sender<CacheAction>) {
+/// §5.8) with every router that connects, and then does as it is told.
+///
+/// Every one, because a daemon that finds a port taken is started again
+/// ([`start_free_after`]), and the first may have connected already. A cache
+/// that answered only that one left the second waiting (#253).
+async fn rtr_cache() -> (u16, watch::Sender<Option<CacheAction>>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let (tell, told) = oneshot::channel();
+    let (tell, mut told) = watch::channel(None);
     tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let mut reset_query = [0; 8];
-        stream.read_exact(&mut reset_query).await.unwrap();
-        // Version 1, Cache Response (3), Session ID 7, length 8.
-        let mut reply = vec![1, 3, 0, 7, 0, 0, 0, 8];
-        // Version 1, End of Data (7), Session ID 7, length 24, then serial
-        // number and the refresh, retry and expire intervals.
-        reply.extend([1, 7, 0, 7, 0, 0, 0, 24]);
-        for word in [1_u32, 3600, 600, 7200] {
-            reply.extend(word.to_be_bytes());
-        }
-        stream.write_all(&reply).await.unwrap();
-        match told.await {
-            Ok(CacheAction::ChangeSession) => {
-                // Version 1, Serial Notify (0), Session ID 8, length 12,
-                // serial number (§5.2).
-                stream
-                    .write_all(&[1, 0, 0, 8, 0, 0, 0, 12, 0, 0, 0, 2])
-                    .await
-                    .unwrap();
-                let _ = stream.read_to_end(&mut Vec::new()).await;
-            }
-            Ok(CacheAction::Close) | Err(_) => {}
+        loop {
+            let stream = tokio::select! {
+                accepted = listener.accept() => accepted.unwrap().0,
+                action = async { told.wait_for(Option::is_some).await.map(|a| *a) } => {
+                    if let Ok(Some(CacheAction::ChangeSession)) = action {
+                        // Synchronizes nobody from here on, so that what was
+                        // flushed stays flushed.
+                        std::future::pending::<()>().await;
+                    }
+                    return;
+                }
+            };
+            tokio::spawn(rtr_session(stream, told.clone()));
         }
     });
     (port, tell)
+}
+
+/// One router's connection to [`rtr_cache`]. A router that goes away early
+/// ends it.
+async fn rtr_session(
+    mut stream: tokio::net::TcpStream,
+    mut told: watch::Receiver<Option<CacheAction>>,
+) -> std::io::Result<()> {
+    let mut reset_query = [0; 8];
+    stream.read_exact(&mut reset_query).await?;
+    // Version 1, Cache Response (3), Session ID 7, length 8.
+    let mut reply = vec![1, 3, 0, 7, 0, 0, 0, 8];
+    // Version 1, End of Data (7), Session ID 7, length 24, then serial
+    // number and the refresh, retry and expire intervals.
+    reply.extend([1, 7, 0, 7, 0, 0, 0, 24]);
+    for word in [1_u32, 3600, 600, 7200] {
+        reply.extend(word.to_be_bytes());
+    }
+    stream.write_all(&reply).await?;
+    let action = told.wait_for(Option::is_some).await.map(|action| *action);
+    if let Ok(Some(CacheAction::ChangeSession)) = action {
+        // Version 1, Serial Notify (0), Session ID 8, length 12, serial
+        // number (§5.2).
+        stream
+            .write_all(&[1, 0, 0, 8, 0, 0, 0, 12, 0, 0, 0, 2])
+            .await?;
+        stream.read_to_end(&mut Vec::new()).await?;
+    }
+    Ok(())
 }
 
 async fn synchronized(daemon: &Daemon) {
@@ -1495,12 +1523,23 @@ async fn a_disconnect_with_data_still_usable_is_only_degraded() {
     let (daemon, _) = start_free(|_| rpki(port, true)).await;
     synchronized(&daemon).await;
 
-    assert!(tell.send(CacheAction::Close).is_ok());
+    assert!(tell.send(Some(CacheAction::Close)).is_ok());
     let report = daemon
         .wait_for("disconnected", |r| degraded(r, "rpki_cache_disconnected"))
         .await;
     assert!(report.ready, "{report:?}");
     assert!(!unmet(&report, "rpki_data_unavailable"));
+}
+
+/// The cache answers a daemon started after another had connected to it, as
+/// happens when the first found a port taken (#253).
+#[tokio::test]
+async fn the_mock_cache_answers_a_daemon_started_after_another() {
+    let (port, _tell) = rtr_cache().await;
+    let first = tokio::net::TcpStream::connect(("127.0.0.1", port));
+    let _first = first.await.unwrap();
+    let (daemon, _) = start_free(|_| rpki(port, true)).await;
+    synchronized(&daemon).await;
 }
 
 #[tokio::test]
@@ -1509,7 +1548,7 @@ async fn flushed_validation_data_makes_the_daemon_unready_again() {
     let (daemon, _) = start_free(|_| rpki(port, true)).await;
     synchronized(&daemon).await;
 
-    assert!(tell.send(CacheAction::ChangeSession).is_ok());
+    assert!(tell.send(Some(CacheAction::ChangeSession)).is_ok());
     let report = daemon
         .wait_for("flushed", |r| unmet(r, "rpki_data_unavailable"))
         .await;

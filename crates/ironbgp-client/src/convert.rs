@@ -368,6 +368,7 @@ impl TryFrom<proto::PeerState> for PeerState {
             negotiated_role: (!p.negotiated_role.is_empty()).then_some(p.negotiated_role),
             originated_next_hop_v4: OriginatedNextHop::try_from(p.originated_next_hop_v4)?,
             originated_next_hop_v6: OriginatedNextHop::try_from(p.originated_next_hop_v6)?,
+            opened_without_capabilities: p.opened_without_capabilities,
         })
     }
 }
@@ -961,6 +962,7 @@ mod tests {
             peer_gr_restart_time: 0,
             configured_role: String::new(),
             negotiated_role: String::new(),
+            opened_without_capabilities: false,
             originated_next_hop_v4: Default::default(),
             originated_next_hop_v6: Default::default(),
         }
@@ -2141,6 +2143,16 @@ mod tests {
         let peer = PeerState::try_from(wire).unwrap();
         assert_eq!(peer.originated_next_hop_v4, OriginatedNextHop::Preserve);
         assert_eq!(peer.originated_next_hop_v6, OriginatedNextHop::Rewrite);
+    }
+
+    #[test]
+    fn peer_state_carries_a_session_opened_without_capabilities() {
+        for opened in [false, true] {
+            let mut wire = minimal_proto_peer_state();
+            wire.opened_without_capabilities = opened;
+            let peer = PeerState::try_from(wire).unwrap();
+            assert_eq!(peer.opened_without_capabilities, opened);
+        }
     }
 
     #[test]

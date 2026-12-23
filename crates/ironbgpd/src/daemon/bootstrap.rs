@@ -695,6 +695,8 @@ where
     {
         let mut guard = state.write().await;
         if let Some((v4, v6)) = kernel.oracles {
+            let addresses = v4.0.clone();
+            guard.read_own_addresses_with(move || addresses.own_addresses());
             guard.set_oracles(v4, v6);
         }
         if let Some(writer) = fib_writer {
@@ -1466,6 +1468,7 @@ where
     // A store this start did not believe is confirmed once every peer has
     // been told F = 0; with F = 1 on another account (ADR-027), a peer keeps
     // routes the store does not hold, and it is not (#501).
+    state.first_open_may_preserve = spawn_config.first_open_forwarding.may_preserve();
     state.store_awaits_confirmation = state.originated_store.is_some()
         && !cfg.originated_store.preserved
         && spawn_config.first_open_forwarding.otherwise == ForwardingState::NotPreserved;

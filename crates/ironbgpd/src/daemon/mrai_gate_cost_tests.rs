@@ -186,14 +186,16 @@ fn steps() -> Vec<(&'static str, (usize, usize))> {
 }
 
 /// The bound: one stamp search per announcement or withdrawal toward the
-/// eBGP peer, none for a diff that changes nothing, and no Adj-RIB-Out read.
-/// "held" and "released" are announcements (held, then sent); `take_ready`
-/// reads a hold's end from the hold, not the stamps (#576).
+/// eBGP peer, and one more for each announcement sent, where its stamp is
+/// taken (`MraiTracker::sent`, #180); none for a diff that changes nothing,
+/// and no Adj-RIB-Out read. "held" and "released" are announcements (held,
+/// then sent); `take_ready` reads a hold's end from the hold, not the stamps
+/// (#576).
 const BOUND: [(&str, (usize, usize)); 5] = [
-    ("new", (N, 0)),
+    ("new", (2 * N, 0)),
     ("same", (0, 0)),
     ("held", (N, 0)),
-    ("released", (N, 0)),
+    ("released", (2 * N, 0)),
     ("withdrawn", (N, 0)),
 ];
 
@@ -211,13 +213,14 @@ fn the_mrai_gate_cost_check_fails_when_the_gate_reads_first() {
     let expected = [
         // A search ahead of the diff, and another to stamp (`insert`
         // searches before it stores). Ahead of the first destination the
-        // peer has no stamps to search.
-        ("new", (2 * N - 1, 0)),
+        // peer has no stamps to search. And the stamp at the send.
+        ("new", (3 * N - 1, 0)),
         // A search and, inside the interval, a read, for nothing.
         ("same", (N, N)),
         ("held", (N, N)),
-        // Outside the interval: a search ahead, and another to stamp.
-        ("released", (2 * N, 0)),
+        // Outside the interval: a search ahead, another to stamp, and the
+        // stamp at the send.
+        ("released", (3 * N, 0)),
         // A search and a read ahead, and another search to forget the stamp.
         ("withdrawn", (2 * N, N)),
     ];

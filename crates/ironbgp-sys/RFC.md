@@ -9,6 +9,23 @@ no-op stubs so the rest of the workspace builds on macOS for development.
 
 ---
 
+## RFC 4271 §5.1.3 — This Host as the Next Hop
+
+**Owns:** Which addresses are the host's own, read from the kernel, and refusing to
+resolve a next hop to one of them.  
+**Boundary:** `ironbgpd` decides what is installed, and that a received route with such a
+NEXT_HOP is not selected (§6.3 (a)).  
+**Amendments checked:** RFC 7606 §7.3 covers a NEXT_HOP of the wrong length only; RFC 4760
+§3 applies the NEXT_HOP rules to `MP_REACH_NLRI`.
+
+| Requirement | File | Status | Verified by |
+|---|---|---|---|
+| "A BGP speaker SHALL NOT install a route with itself as the next hop": neither NEXT_HOP nor the immediate gateway is an address of this host, in both families | `src/fib/mod.rs` (`next_hop_v4`, `next_hop_v6`) | ✅ | `this_host_is_never_a_next_hop_to_install` |
+| The addresses are the kernel's, as they come and go, by notification, dump and resync | `src/fib/linux.rs`, `src/fib/route.rs`, `src/fib/own.rs` | ✅ | `the_hosts_addresses_are_followed_in_both_families`, `an_address_on_two_interfaces_is_own_until_both_are_removed`, the mirror and supervisor property tests, `an_address_assigned_to_the_host_is_not_a_next_hop_until_removed` (live, CI) |
+| Not recognised: IPv6 link-local addresses and `::1` (RFC 4291 §2.5.3, §2.5.6: not unique to one host); addresses in a VRF whose table is not tracked | `src/fib/own.rs` | ⚠️ | `link_local_and_loopback_ipv6_addresses_do_not_identify_this_host`, `other_routes_of_the_local_table_and_other_vrfs_are_not_own_addresses` |
+
+---
+
 ## RFC 7999 — BLACKHOLE Community (Kernel Programming)
 
 **Owns:** The kernel half of BLACKHOLE route handling: install and remove

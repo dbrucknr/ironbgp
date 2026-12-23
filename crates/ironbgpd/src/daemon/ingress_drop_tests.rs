@@ -856,6 +856,7 @@ fn run_agreed(
         Some(CONFED_ID),
         Some(OWN_V4),
         Some(OWN_V6),
+        &std::sync::Arc::default(),
         &super::PeerBlackhole::from_config(Some(&scope), None),
         books,
         wire,

@@ -58,8 +58,7 @@ use ironbgp_types::{
 use tokio::sync::{RwLock, mpsc};
 
 use crate::outbound::{
-    PrefixDecision, PrefixDecisionV6, propagate_prefix, propagate_prefix_replacing,
-    propagate_prefix_v6, propagate_prefix_v6_replacing,
+    PrefixDecision, PrefixDecisionV6, propagate_prefix_replacing, propagate_prefix_v6_replacing,
 };
 use crate::persistence::{DynamicPeerStore, report_unsaved_change};
 use crate::{config, proto};
@@ -90,6 +89,7 @@ pub(crate) mod originated_limit;
 mod origination;
 pub(crate) mod outbound_queue;
 pub(crate) mod overlap;
+mod own_addresses;
 mod peer;
 mod peer_stats;
 mod peering;
@@ -109,6 +109,7 @@ mod session_log;
 mod session_restarts;
 mod shutdown;
 mod stale_timer;
+mod stale_window;
 mod start_peer;
 mod startup_gate;
 mod state;
@@ -135,6 +136,8 @@ mod as_content_tests;
 #[cfg(test)]
 mod fib_change_tests;
 #[cfg(test)]
+mod ignored_nlri_tests;
+#[cfg(test)]
 mod ingress_drop_tests;
 #[cfg(test)]
 mod ipv4_afi_gate_tests;
@@ -143,6 +146,8 @@ mod ipv4_afi_gate_tests;
 mod last_feasible_tests;
 #[cfg(test)]
 mod listener_md5_tests;
+#[cfg(test)]
+mod mrai_all_paths_tests;
 #[cfg(test)]
 mod mrai_flush_tests;
 #[cfg(test)]
@@ -174,6 +179,8 @@ mod received_interning_tests;
 mod session_log_tests;
 #[cfg(test)]
 mod session_loss_tests;
+#[cfg(test)]
+mod watch_families_tests;
 // Issue #178: UPDATEs stay within the negotiated maximum message size.
 #[cfg(test)]
 mod update_size_tests;
@@ -233,6 +240,8 @@ mod system_model_tests;
 // Issue #673: the parts of ADR-101's mechanism, one at a time.
 #[cfg(test)]
 mod overlap_tests;
+#[cfg(test)]
+mod own_addresses_tests;
 // Issue #607: no gap in coverage while one block replaces another.
 #[cfg(test)]
 mod transient_coverage_tests;
@@ -332,7 +341,9 @@ use import::{
     ImportPipeline, ImportTally, RibEffects, import_announcement, import_ineligible,
     reapply_import_policy_except, retire_routes, withdraw_route,
 };
-use ingress::{Disposition, IngressDrop, IngressGate, ReflectionLoop, treat_as_withdraw};
+use ingress::{
+    Disposition, IgnoredNlri, IngressDrop, IngressGate, ReflectionLoop, treat_as_withdraw,
+};
 use max_prefix_cease::max_prefix_cease;
 use peering::{
     config_peer_type, effective_confederation_member, effective_role, effective_session_as,
