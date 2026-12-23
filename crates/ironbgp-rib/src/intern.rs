@@ -28,6 +28,11 @@ use crate::RareAttrs;
 /// an unused set at the end of the batch that released it.
 const ALWAYS_SWEEP_BELOW: usize = 1024;
 
+/// The most quiet ticks between the settles of an interner that still
+/// holds entries ([`RareAttrsInterner::settle_due`]): at the daemon's
+/// heartbeat, about a minute.
+pub const SETTLE_RETRY_MAX: u64 = 64;
+
 /// Hands out one shared `Arc<RareAttrs>` per distinct value.
 ///
 /// # Eviction
@@ -65,11 +70,6 @@ const ALWAYS_SWEEP_BELOW: usize = 1024;
 /// each shared by every peer and both families. `S` is the table's hasher;
 /// tests give it one that sends every value to one bucket, to show that
 /// values with equal hashes are still told apart by `Eq`.
-/// The most quiet ticks between the settles of an interner that still
-/// holds entries ([`RareAttrsInterner::settle_due`]): at the daemon's
-/// heartbeat, about a minute.
-pub const SETTLE_RETRY_MAX: u64 = 64;
-
 #[derive(Debug)]
 pub struct RareAttrsInterner<S = ahash::RandomState> {
     entries: HashSet<Arc<RareAttrs>, S>,
