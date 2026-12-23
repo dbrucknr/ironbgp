@@ -60,7 +60,7 @@ commands, which the pages in this chapter quote exactly.
 | `just headtohead-images` | Builds the BIRD, GoBGP, OpenBGPD, RustyBGP, Holo and ExaBGP images and pulls FRR for `headtohead` and `capacity` |
 | `just headtohead <mrt> <args>` | Those images, a release build, then `./target/release/headtohead --mrt <mrt> <args>` |
 | `just headtohead-outbound <args>` | Those images, a release build, then `./target/release/headtohead --mode outbound <args>` |
-| `just headtohead-reference <args>` | Those images, a release build, then `./target/release/headtohead --mode reference <args>`: ironbgpd, BIRD, FRR and GoBGP get the same scenarios, judged against the RFCs. Exits 1 if ironbgpd differs, as it does today ([#73](https://github.com/dbrucknr/ironbgp/issues/73)) |
+| `just headtohead-reference <args>` | Those images, a release build, then `./target/release/headtohead --mode reference <args>`: ironbgpd, BIRD, FRR and GoBGP get the same scenarios, judged against the RFCs. Exits 1 if ironbgpd differs |
 | `just mrt <mrt> [runs]` | Release build, ironbgpd on port 1179, the MRT replayer; with `runs` > 1, median, minimum and maximum |
 | `just loadtest <mrt> <args>` | Release build, then `./target/release/loadtest --mrt <mrt> <args>` |
 | `just equivalence <mrt> [ref] <args>` | Builds `ref` (default `main`) in a temporary worktree and this tree, then compares them |
