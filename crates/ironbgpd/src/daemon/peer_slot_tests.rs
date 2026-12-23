@@ -173,3 +173,55 @@ fn the_loc_rib_check_fails_for_a_slot_count_out_of_step() {
         .corrupt_peer_slot_for_test(&PeerId::from(IpAddr::V4(A.0)));
     state.check_loc_ribs(0);
 }
+
+/// The originated-route sets match the local-origin candidates through
+/// origination and withdrawal; the check fails for a set entry with no
+/// candidate behind it (negative control).
+#[test]
+fn the_originated_sets_follow_the_local_candidates() {
+    use ironbgp_rib::RouteBuilder;
+    use ironbgp_types::{NextHop, PeerType};
+    let mut state = daemon(|a| a);
+    let route = |n: u8| {
+        RouteBuilder::new(
+            Nlri::new(Ipv4Addr::new(203, 0, 113, n), 32).unwrap(),
+            Origin::Igp,
+            AsPath::new(),
+        )
+        .next_hop(NextHop::V4(Ipv4Addr::new(192, 0, 2, 66)))
+        .peer_type(PeerType::Local)
+        .build()
+    };
+    state.originate_route(route(1));
+    state.originate_route(route(2));
+    state.check_originated_routes(0);
+    state.withdraw_originated_routes(&[Nlri::new(Ipv4Addr::new(203, 0, 113, 1), 32).unwrap()]);
+    state.check_originated_routes(0);
+
+    // A local candidate the set does not name: every set entry has its
+    // candidate, but the counts differ.
+    let mut extra = daemon(|a| a);
+    extra.originate_route(route(2));
+    let _ = extra.rib_insert_v4(PeerId::from(super::LOCAL_ORIGIN_PEER), route(7));
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        extra.check_originated_routes(1);
+    }));
+    assert!(
+        caught.is_err(),
+        "a local candidate the set misses is reported"
+    );
+
+    // A set entry with no candidate behind it.
+    std::sync::Arc::make_mut(&mut state.rib)
+        .originated_routes
+        .insert(Nlri::new(Ipv4Addr::new(203, 0, 113, 9), 32).unwrap());
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        state.check_originated_routes(0);
+    }));
+    assert!(caught.is_err(), "a set entry with no candidate is reported");
+    // And by a bounded slice, on a tick that is not a full check's.
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        state.check_originated_routes(1);
+    }));
+    assert!(caught.is_err(), "a slice reports it too");
+}
