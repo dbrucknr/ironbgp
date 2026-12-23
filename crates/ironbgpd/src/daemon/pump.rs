@@ -84,7 +84,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ironbgp_rib::{AdjRibOut, Owed, Route};
 use ironbgp_session::message::{MAX_LEN, UpdateMessage};
@@ -92,7 +92,7 @@ use ironbgp_types::{Nlri, PeerType};
 use tokio::sync::{Notify, mpsc, mpsc::error::TrySendError};
 
 use super::DaemonState;
-use super::mrai::{MraiInstant, MraiTracker};
+use super::mrai::MraiInstant;
 use super::outbound_queue::{
     EndOfRib, FamilyQueue, HoldBudget, HoldUnit, PeerQueue, WALK_RUN, Work, hold_work,
 };
@@ -489,8 +489,10 @@ impl DaemonState {
         }
         #[cfg(test)]
         self.check_unsent(peer_ip);
-        if withheld {
-            // A change held behind a route that was too large is due now.
+        // A change held behind a route that was too large is due now, and a
+        // walk's step (a re-evaluation, a ROUTE-REFRESH) may have held one
+        // (#721 review): either may end before the loop's next wake-up.
+        if withheld || walked {
             self.wake_for_earlier_release(release_before);
         }
         if withheld || walked {
@@ -785,6 +787,7 @@ impl DaemonState {
             .copied()
             .unwrap_or(MAX_LEN);
         let four_byte = self.four_byte_peers.contains(&peer_ip);
+        let interval = self.mrai_interval(peer_ip);
         let Some(queue) = self.outbound.get_mut(&peer_ip) else {
             return Ok(Pumped::default());
         };
@@ -797,9 +800,11 @@ impl DaemonState {
             ) else {
                 return Ok(Pumped::default());
             };
+            let mut evaluate = evaluator_v6(&self.rib, policy, peer_ip, peer_type, interval);
             let mut table = Table {
                 loc_rib: &self.rib.loc_rib_v6,
-                evaluate: &mut evaluator_v6(&self.rib, policy, peer_ip, peer_type),
+                evaluate: &mut evaluate,
+                mrai: &mut self.mrai_v6,
             };
             let family = Family::<PrefixDecisionV6, _> {
                 afi: "ipv6",
@@ -810,11 +815,11 @@ impl DaemonState {
             };
             pump_family(
                 peer_ip,
+                interval,
                 &family,
                 &mut queue.v6,
                 adj,
                 &mut table,
-                &mut self.mrai_v6,
                 sender,
                 room,
                 budget,
@@ -830,9 +835,11 @@ impl DaemonState {
             ) else {
                 return Ok(Pumped::default());
             };
+            let mut evaluate = evaluator_v4(&self.rib, policy, peer_ip, peer_type, interval);
             let mut table = Table {
                 loc_rib: &self.rib.loc_rib,
-                evaluate: &mut evaluator_v4(&self.rib, policy, peer_ip, peer_type),
+                evaluate: &mut evaluate,
+                mrai: &mut self.mrai,
             };
             let family = Family::<PrefixDecision, _> {
                 afi: "ipv4",
@@ -843,11 +850,11 @@ impl DaemonState {
             };
             pump_family(
                 peer_ip,
+                interval,
                 &family,
                 &mut queue.v4,
                 adj,
                 &mut table,
-                &mut self.mrai,
                 sender,
                 room,
                 budget,
@@ -874,11 +881,11 @@ impl DaemonState {
 #[allow(clippy::too_many_arguments)]
 fn pump_family<D, G, Gr, P>(
     peer_ip: IpAddr,
+    interval: Duration,
     family: &Family<D, P>,
     queue: &mut FamilyQueue<D::Addr>,
     adj: &mut AdjRibOut<D::Addr>,
     table: &mut Table<'_, D::Addr>,
-    mrai: &mut MraiTracker<D::Addr>,
     sender: &mpsc::Sender<UpdateMessage>,
     room: &mut usize,
     budget: &mut HoldBudget,
@@ -913,6 +920,8 @@ where
                 Ok(()) => {
                     *room -= 1;
                     queue.end_of_rib = EndOfRib::Sent;
+                    // The peer holds nothing stale any more (#703).
+                    super::stale_window::close(peer_ip, adj);
                     crate::metrics::on_initial_export_complete(
                         peer_ip,
                         family.afi,
@@ -1092,10 +1101,17 @@ where
                 hold_work(HoldUnit::Sent, 1);
                 match sender.try_send(message) {
                     Ok(()) => {
+                        // RFC 4271 §9.2.1.1 measures from the UPDATE sent:
+                        // an announcement's interval starts here, where it is
+                        // handed to the session, on every path (#180).
+                        let now = MraiInstant::now();
                         for nlri in &carried {
                             queue.remove(nlri);
                             queue.unsent.sent(*nlri);
                             adj.sent(nlri);
+                            if adj.contains(nlri) {
+                                table.mrai.sent(peer_ip, interval, *nlri, now);
+                            }
                         }
                         *room -= 1;
                         pumped.sent += 1;
@@ -1136,7 +1152,7 @@ where
                 #[cfg(not(test))]
                 let keep = false;
                 if !keep {
-                    mrai.end_hold(peer_ip, &nlri, MraiInstant::now());
+                    table.mrai.end_hold(peer_ip, &nlri, MraiInstant::now());
                 }
                 pumped.withheld = true;
             }

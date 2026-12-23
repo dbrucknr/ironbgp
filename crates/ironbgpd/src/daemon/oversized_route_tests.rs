@@ -257,22 +257,34 @@ fn a_route_that_fits_is_not_held_behind_one_that_did_not() {
     assert_eq!(held_after_a_route_too_large(), []);
 }
 
+/// The stamp trusted alone, as before #673 (when it was also taken at the
+/// decision, which the mutant puts back): the route too large leaves a stamp
+/// that holds the one that fits.
 #[test]
 fn control_a_trusted_stamp_holds_the_route_that_fits() {
-    let _mutant = mutants::activate(Mutant::MraiTrustsStamp);
+    let _trusted = mutants::activate(Mutant::MraiTrustsStamp);
     assert_eq!(held_after_a_route_too_large(), FAMILIES);
 }
 
-/// The version that fits arrives before the one that does not is packed, so
-/// the interval holds it: the peer is thought to be about to get the first.
-/// Once the first turns out too large, the hold is due, and the event loop is
-/// woken for it. Returns what went wrong.
+/// The version that fits arrives before the one that does not is packed,
+/// inside an interval, so it is held: the peer is thought to be about to get
+/// the first. Once the first turns out too large, the hold is due, and the
+/// event loop is woken for it. Returns what went wrong.
+///
+/// With stamps taken at the send (#180) no path leaves an unsent route with
+/// a stamp inside its interval: a hold always keeps a route already sent. The
+/// stamp is set here directly, to keep the safeguard (`end_hold`) tested.
 async fn hold_behind_a_route_too_large() -> Vec<String> {
     let mut wrong = vec![];
     for family in FAMILIES {
         let (mut state, mut rx) = fixture();
         state.set_advertisement_interval(IpAddr::V4(PEER_B), 30);
         learn(&mut state, announce(family, TOO_LARGE));
+        let now = crate::daemon::MraiInstant::now();
+        match family {
+            Family::V4 => state.mrai.set_last_sent(IpAddr::V4(PEER_B), n4(), now),
+            Family::V6 => state.mrai_v6.set_last_sent(IpAddr::V4(PEER_B), n6(), now),
+        }
         learn(&mut state, announce(family, 1));
         // The premise: it is held. (Making the hold woke the loop once.)
         assert!(state.has_mrai_pending(), "{family:?}");
