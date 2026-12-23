@@ -231,18 +231,24 @@ fn intended<F: Family>(op: Op) -> Kernel {
 /// one, and a second, queued after that, is written after the whole of that
 /// batch.
 async fn settle(fib: &FibManager) {
-    marker(fib).await;
-    marker(fib).await;
+    marker::<V4>(fib).await;
+    marker::<V4>(fib).await;
 }
 
-/// Queues a route of its own and waits until the kernel has it.
-async fn marker(fib: &FibManager) {
+/// Queues a route of its own and waits until the kernel has it. By then every
+/// call of an earlier batch has returned, and what the daemon does after a
+/// call, such as publishing the gauge, is done for all of them.
+async fn marker<F: Family>(fib: &FibManager) {
     static MARKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = MARKERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let marker = format!("100.{}.{}.0/24", 64 + n / 256, n % 256);
-    V4::apply(fib, &marker, Op::Blackhole);
+    let marker = if F::FLAG == "-4" {
+        format!("100.{}.{}.0/24", 64 + n / 256, n % 256)
+    } else {
+        format!("fd00:64:{n:x}::/48")
+    };
+    F::apply(fib, &marker, Op::Blackhole);
     let deadline = Instant::now() + Duration::from_secs(5);
-    while kernel("-4", &marker) != Kernel::Blackhole {
+    while kernel(F::FLAG, &marker) != Kernel::Blackhole {
         assert!(Instant::now() < deadline, "the FIB writer did not settle");
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
@@ -934,11 +940,13 @@ async fn the_installed_gauge_is_what_the_kernel_holds<F: Family>(case: usize) {
             }
         }
         settle(&fib).await;
-        // The marker is in the kernel, so its acknowledgement is in the
-        // socket: the call that wrote it ran on this thread. A few turns of
-        // the runtime let the writer read it.
-        for _ in 0..20 {
-            tokio::time::sleep(Duration::from_millis(1)).await;
+        // The kernel has the last marker before the writer has published it.
+        // One of the other family shows that it has, and leaves this family's
+        // count alone.
+        if F::FLAG == "-4" {
+            marker::<V6>(&fib).await;
+        } else {
+            marker::<V4>(&fib).await;
         }
         #[allow(clippy::cast_precision_loss)]
         let held = (bgp_routes(F::FLAG) - others) as f64;
