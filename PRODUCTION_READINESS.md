@@ -119,8 +119,9 @@ deployed daemon. Plan around:
 
 - health endpoints are off unless `health_port` is set. Without it the
   container's health check shows only that the gRPC port is listening;
-- a BGP listener that cannot be bound again after an MD5 key change is logged,
-  not reported as down;
+- after an MD5 key change nothing listens for that address family until the
+  listener is bound again. `/readyz` and the metrics report a failed bind until a
+  retry succeeds: degraded, or not ready with no other listener;
 - with `fib_required = true`, a refused null route is not retried, and a refused
   unicast route only when the resolving table changes, so `/readyz` can stay not
   ready until then or until the prefix is written again;

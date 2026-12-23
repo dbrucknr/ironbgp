@@ -139,6 +139,14 @@ A line names up to 8 of the UPDATE's prefixes; `prefixes` is how many there were
 line for each UPDATE and each connection. A new session does not start the limits over. A
 connection from an address that is no configured peer is only ever logged at DEBUG.
 
+## BGP listener errors
+
+| Message | When | Counted in |
+|---|---|---|
+| `BGP listener cannot be bound again after a TCP MD5 key change; ...` | ERROR, at the first failure and then at most every 10 seconds; `attempts` is how many since the last line | `ironbgpd_bgp_listener_bind_failures_total` |
+| `BGP listener bound again` | INFO, once, with how many attempts failed | |
+| `BGP listener accept error` | WARN, at most every 10 seconds for each listener. The listener is still up | `ironbgpd_bgp_accept_errors_total` |
+
 ## Per-route lines
 
 The origination API can log each route it originates or withdraws, as the

@@ -120,6 +120,21 @@ pub(crate) enum Mutant {
     /// #529.
     SemanticNlriAccepted,
 
+    // daemon/listener_outage.rs
+    /// Any accept error is reported as the listener being down, also at the
+    /// descriptor limit, when it still listens.
+    AcceptErrorReportedDown,
+    /// Every failed bind or accept of a BGP listener writes a line.
+    ListenerErrorsUnbounded,
+    /// A listener that cannot be bound again is not reported down, as before
+    /// #312.
+    ListenerOutageUnreported,
+    /// A listener that cannot be bound again is reported as the IPv4 one,
+    /// whichever it is.
+    ListenerOutageWrongFamily,
+    /// A listener that is bound again stays reported down.
+    ListenerRecoveryUnreported,
+
     // daemon/mrai.rs
     /// A withdrawal inside the interval is held back like an announcement
     /// (RFC 4271's literal §9.2.1.1), not sent at once.

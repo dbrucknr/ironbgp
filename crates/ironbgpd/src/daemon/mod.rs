@@ -83,6 +83,7 @@ mod gr_local;
 mod gr_rules;
 mod import;
 mod ingress;
+mod listener_outage;
 mod max_prefix_cease;
 mod mrai;
 #[cfg(test)]
@@ -153,6 +154,8 @@ mod refused_routes_tests;
 mod last_feasible_tests;
 #[cfg(test)]
 mod listener_md5_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod listener_outage_tests;
 #[cfg(test)]
 mod mrai_all_paths_tests;
 #[cfg(test)]

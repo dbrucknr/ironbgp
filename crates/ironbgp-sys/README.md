@@ -242,6 +242,10 @@ table, the oracle does not follow them.
 `FibWriter`'s own RFC 7999 blackholes carry `RTPROT_BGP` and stay untracked, like every
 BGP route (see "BGP route exclusion" in the `fib` module docs).
 
+**Cached exceptions.** A path MTU or a redirect the kernel learned for one destination is
+not a route, although a dump lists it as a host route (flag `RTM_F_CLONED`, Linux 5.3+).
+The snapshot leaves it out: no notification says when it expires or goes with its route.
+
 Known limits ([#186](https://github.com/dbrucknr/ironbgp/issues/186) tracks the reachability modelling ones):
 
 - **Mixed-protocol IPv6 ECMP sets learned from a dump (or a multipath `NLM_F_APPEND`)**

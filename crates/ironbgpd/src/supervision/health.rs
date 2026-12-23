@@ -16,6 +16,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    net::IpAddr,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
@@ -41,6 +42,24 @@ pub(crate) const EVENT_LOOP_STALL_AFTER: Duration = Duration::from_secs(10);
 pub(crate) enum ListenerFamily {
     Ipv4,
     Ipv6,
+}
+
+impl ListenerFamily {
+    /// The family of a listener bound to `ip`.
+    pub(crate) const fn of(ip: IpAddr) -> Self {
+        match ip {
+            IpAddr::V4(_) => Self::Ipv4,
+            IpAddr::V6(_) => Self::Ipv6,
+        }
+    }
+
+    /// The `afi` label of its metrics.
+    pub(crate) const fn afi(self) -> &'static str {
+        match self {
+            Self::Ipv4 => "ipv4",
+            Self::Ipv6 => "ipv6",
+        }
+    }
 }
 
 /// Whether the deployment needs a subsystem in order to be ready.
@@ -194,7 +213,11 @@ struct Inner {
     /// A requested stop is under way.
     stopping: bool,
     requirements: Requirements,
+    /// The families whose listener task is running.
     listeners: BTreeSet<ListenerFamily>,
+    /// Those of `listeners` that have no socket now, and why: the task is
+    /// trying to bind one again (#312).
+    unbound: BTreeMap<ListenerFamily, String>,
     failed: BTreeMap<&'static str, String>,
     degraded: BTreeMap<Condition, String>,
     probes: Vec<(Condition, Need, Probe)>,
@@ -243,6 +266,19 @@ impl Health {
         lock(&self.inner).listeners.insert(family);
     }
 
+    /// `family`'s listener lost its socket and could not bind another. Its task
+    /// keeps trying, so this holds only until [`listener_rebound`](Self::listener_rebound).
+    /// Degraded while the other listener accepts; with none accepting, the one
+    /// listener that is required is missing and the daemon is not ready.
+    pub(crate) fn listener_unbound(&self, family: ListenerFamily, detail: String) {
+        lock(&self.inner).unbound.insert(family, detail);
+    }
+
+    /// `family`'s listener has a socket again.
+    pub(crate) fn listener_rebound(&self, family: ListenerFamily) {
+        lock(&self.inner).unbound.remove(&family);
+    }
+
     /// Records a lasting degradation. The first detail recorded is kept.
     pub(crate) fn degrade(&self, condition: Condition, detail: impl Into<String>) {
         lock(&self.inner)
@@ -262,6 +298,7 @@ impl Health {
         let mut inner = lock(&self.inner);
         if let Task::BgpListener(family) = task {
             inner.listeners.remove(&family);
+            inner.unbound.remove(&family);
         }
         let policy = task.policy(inner.requirements, !inner.listeners.is_empty());
         match policy {
@@ -314,17 +351,23 @@ impl Health {
     }
 
     pub(crate) fn report(&self) -> Report {
+        let mut unmet = BTreeMap::new();
         let (started, stopping, failed, mut degraded, probes) = {
             let inner = lock(&self.inner);
+            let mut degraded = inner.degraded.clone();
+            let accepting = inner.listeners.len() > inner.unbound.len();
+            let unbound = if accepting { &mut degraded } else { &mut unmet };
+            for (family, detail) in &inner.unbound {
+                unbound.insert(Condition::BgpListenerDown(*family), detail.clone());
+            }
             (
                 inner.started,
                 inner.stopping,
                 inner.failed.clone(),
-                inner.degraded.clone(),
+                degraded,
                 inner.probes.clone(),
             )
         };
-        let mut unmet = BTreeMap::new();
         for (condition, need, probe) in probes {
             // A probe that panics reads state its owner left broken.
             let answer = catch_unwind(AssertUnwindSafe(|| probe()))
@@ -483,6 +526,66 @@ mod tests {
         assert!(!report.ready);
         assert_eq!(report.status, Status::NotReady);
         assert_eq!(report.not_ready_codes(), ["shutting_down"]);
+    }
+
+    /// Issue #312, and `ARCHITECTURE.md`, "What is required": at least one BGP
+    /// listener. One of two without a socket is degraded, none left with one
+    /// is not ready, and either passes when the socket is back.
+    #[test]
+    fn a_listener_without_a_socket_is_degraded_and_none_with_one_is_not_ready() {
+        use ListenerFamily::{Ipv4, Ipv6};
+        let health = ready();
+        health.listener_bound(Ipv6);
+
+        health.listener_unbound(Ipv6, "in use".into());
+        let report = health.report();
+        assert_eq!(report.status, Status::Degraded);
+        assert!(report.ready);
+        assert_eq!(report.degraded_codes(), ["bgp_listener_ipv6_down"]);
+
+        health.listener_unbound(Ipv4, "in use".into());
+        let report = health.report();
+        assert!(report.live, "it is retried, and sessions stay up");
+        assert_eq!(report.status, Status::NotReady);
+        assert_eq!(
+            report.not_ready_codes(),
+            ["bgp_listener_ipv4_down", "bgp_listener_ipv6_down"]
+        );
+        assert!(report.degraded.is_empty());
+
+        health.listener_rebound(Ipv6);
+        assert_eq!(health.report().degraded_codes(), ["bgp_listener_ipv4_down"]);
+        health.listener_rebound(Ipv4);
+        assert_eq!(health.report().status, Status::Ok);
+    }
+
+    /// A family that never had a listener does not count as one that accepts.
+    #[test]
+    fn the_only_listener_without_a_socket_is_not_ready() {
+        let health = ready();
+        health.degrade(
+            Condition::BgpListenerDown(ListenerFamily::Ipv6),
+            "no IPv6 at startup",
+        );
+        health.listener_unbound(ListenerFamily::Ipv4, "in use".into());
+        let report = health.report();
+        assert_eq!(report.not_ready_codes(), ["bgp_listener_ipv4_down"]);
+        assert_eq!(report.degraded_codes(), ["bgp_listener_ipv6_down"]);
+    }
+
+    /// The task that was retrying ends: the lasting loss takes over, and is
+    /// reported once.
+    #[test]
+    fn losing_the_task_of_a_listener_without_a_socket_is_reported_once() {
+        let health = ready();
+        health.listener_bound(ListenerFamily::Ipv6);
+        health.listener_unbound(ListenerFamily::Ipv6, "in use".into());
+        let policy = health.lose(Task::BgpListener(ListenerFamily::Ipv6), "panicked");
+        assert!(matches!(policy, FailurePolicy::Degrade(_)));
+        let report = health.report();
+        assert!(report.ready, "the IPv4 listener accepts: {report:?}");
+        assert_eq!(report.degraded.len(), 1);
+        assert_eq!(report.degraded[0].detail.as_deref(), Some("panicked"));
     }
 
     #[test]

@@ -2851,7 +2851,11 @@ async fn bgp_listener_drops_unlisted_peer() {
     // it before the listener does.
     let listener = peer::bind_bgp_listener(SocketAddr::from(([127, 0, 0, 1], 0)), md5).unwrap();
     let port = listener.local_addr().port();
-    tokio::spawn(peer::serve_bgp_listener(listener, Arc::clone(&incoming)));
+    tokio::spawn(peer::serve_bgp_listener(
+        listener,
+        Arc::clone(&incoming),
+        crate::supervision::health::Health::new(),
+    ));
 
     // Connect from 127.0.0.1 — not present in incoming_senders.
     let mut conn = tokio::net::TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port)))
@@ -2912,8 +2916,16 @@ async fn bgp_listener_v4_and_v6_coexist_on_same_port() {
             "the IPv6 listener could not share the IPv4 listener's port: {failures:?}"
         );
     };
-    tokio::spawn(peer::serve_bgp_listener(listener_v4, Arc::clone(&incoming)));
-    tokio::spawn(peer::serve_bgp_listener(listener_v6, Arc::clone(&incoming)));
+    tokio::spawn(peer::serve_bgp_listener(
+        listener_v4,
+        Arc::clone(&incoming),
+        crate::supervision::health::Health::new(),
+    ));
+    tokio::spawn(peer::serve_bgp_listener(
+        listener_v6,
+        Arc::clone(&incoming),
+        crate::supervision::health::Health::new(),
+    ));
 
     let _conn_v4 = tokio::net::TcpStream::connect(SocketAddr::new(IpAddr::V4(peer_v4), port))
         .await
