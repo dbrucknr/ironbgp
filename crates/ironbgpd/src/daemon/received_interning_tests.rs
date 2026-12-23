@@ -1,5 +1,5 @@
 // daemon/received_interning_tests.rs — received routes with equal rare
-// attributes share one allocation across UPDATEs and peers (ADR-103), and
+// attributes share one allocation across UPDATEs and peers (ADR-104), and
 // that sharing changes nothing the daemon selects, stores or sends.
 //
 // The main evidence is a differential test: two daemons, one with the
@@ -809,7 +809,7 @@ fn the_invariant_check_fails_for_sets_that_were_not_interned() {
     world.state.check_received_attrs();
 }
 
-/// The count rule of ADR-025 through the daemon (ADR-103 decision 3): above
+/// The count rule of ADR-025 through the daemon (ADR-104 decision 3): above
 /// 1,024 sets, an UPDATE naming at least as many routes as the interner kept
 /// at its last sweep sweeps at its end, without waiting for a heartbeat. So
 /// every route an UPDATE announces or withdraws, in either field, must be

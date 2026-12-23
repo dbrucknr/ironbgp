@@ -348,7 +348,7 @@ pub(crate) enum Mutant {
     /// standard communities are, whatever their other fields: a broken `Eq`.
     ReceivedInternIgnoresLarge,
     /// Received routes keep the rare-attribute set of their UPDATE, shared
-    /// with no other UPDATE's routes, as before ADR-103.
+    /// with no other UPDATE's routes, as before ADR-104.
     ReceivedNotInterned,
     /// RFC 4724 §4.1 deferral holds back advertisement only, as before #546:
     /// a deferred family's routes are selected into the Loc-RIB as they

@@ -1423,7 +1423,7 @@ UPDATE decoder or `AdjRibIn::insert`). That would share sets across UPDATEs and 
 puts a lookup on the receive path and a peer could fill it with distinct sets, so it needs
 its own bound and measurement. Not decided; the origination-only deployment does not need it.
 
-*Amendment 2026-12-22 (ADR-103):* decided. Received routes are interned too, by a second
+*Amendment 2026-12-22 (ADR-104):* decided. Received routes are interned too, by a second
 interner of the same type, with a heartbeat "settle" added to the eviction rule.
 
 ---
@@ -8067,7 +8067,7 @@ raises; a raise after the runtime starts. Required capabilities for operators:
 
 ---
 
-## ADR-103 — Received routes share one attribute set per distinct value, across UPDATEs and peers
+## ADR-104 — Received routes share one attribute set per distinct value, across UPDATEs and peers
 
 **Date:** 2026-12-22  
 **Status:** Accepted (#506, memory study of 2026-12-22). Settles ADR-025's open question.
