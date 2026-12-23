@@ -639,7 +639,29 @@ stream) run every time and must be reported as differences.
 BIRD needs none. ironbgpd has no setting to turn off its age step (#73), and
 none for policy terms, so the policy scenarios do not run on it.
 
-RESULTS
+**Results, 2026-12-23**, one run, ironbgpd at `f21f055`, 53 scenarios and 8
+controls per daemon. Every control a daemon could run was caught. ironbgpd
+could not run the two policy scenarios or their control.
+
+| Daemon | Matches | Differs |
+|---|---|---|
+| ironbgpd | 48 | 3 |
+| BIRD 3.4.1 | 53 | 0 |
+| FRR 10.7.1 | 53 | 0 |
+| GoBGP 4.12.0 | 46 | 7 |
+
+- **ironbgpd, three best-path scenarios, one cause (#73, known).** It
+  prefers the older external route before comparing BGP Identifiers, a step
+  RFC 4271 §9.1.2.2 does not have. In two, the route already chosen is kept,
+  as RFC 5004 §3 allows. In the third the best route is announced again as
+  the equal of an older one and loses to it; neither RFC allows that.
+- **GoBGP, LOCAL_PREF, ORIGINATOR_ID and CLUSTER_LIST of length 3 from an
+  external peer, IPv4 and IPv6** (six): it withdraws the route where RFC 7606
+  §7.5, §7.9 and §7.10 say to discard the attribute.
+- **GoBGP, a last attribute that overruns the attributes, IPv4** (one): it
+  logs "treated as withdraw", but the receiver keeps the earlier route
+  (RFC 7606 §4).
+
 **Not covered:** graceful restart, iBGP and interior cost, the AFI/SAFI
 disable reaction (RFC 7606 §7.11), the value of the next hop, and timing.
 
