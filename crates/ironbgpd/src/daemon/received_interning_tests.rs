@@ -556,11 +556,11 @@ fn wind_down(world: &mut World) {
     }
 }
 
-/// The outbound work done, then two heartbeats with no work: what the event
-/// loop's pump and `on_heartbeat` do.
+/// The outbound work done, then a heartbeat with no work and a settle
+/// pass: what the event loop's pump and `on_heartbeat` do.
 fn quiesce(world: &mut World) {
     world.sent();
-    for _ in 0..2 {
+    for _ in 0..=ironbgp_rib::SETTLE_TICKS {
         if world.state.received_attrs.settle_due() {
             world.state.settle_received_attrs();
         }
@@ -732,7 +732,7 @@ fn unused_sets_are_freed() {
     assert_eq!(world.state.received_attrs.len(), 1);
     // Settled, and quiet for long enough that retries are far apart: the
     // session's end must count as work, so the set is freed by the settle
-    // two heartbeats later, not by a retry up to 64 later.
+    // pass that follows, not by a retry up to 64 heartbeats later.
     quiesce(&mut world);
     for _ in 0..200 {
         if world.state.received_attrs.settle_due() {
@@ -886,5 +886,51 @@ fn an_update_naming_as_many_routes_as_the_interner_holds_sweeps_it() {
         state.received_attrs.is_empty(),
         "{} left",
         state.received_attrs.len()
+    );
+}
+
+/// An Adj-RIB-Out that has not yet been sent a withdrawal still holds the
+/// set it last sent; its letting go, when the peer is sent the change, is not
+/// work the interner sees. The settle pass that follows the withdrawal keeps
+/// the set, and a retry pass frees it once the change is sent (ADR-104
+/// decision 4). The daemon's own Adj-RIBs-Out and interner, nothing mocked.
+#[test]
+fn a_set_an_adj_rib_out_holds_across_a_settle_is_freed_by_a_retry() {
+    let mut world = World::new(true);
+    world.apply(&Op::AnnounceV4 {
+        peer: 0,
+        prefixes: vec![0],
+        extra: 0,
+        rare: SHARED,
+    });
+    world.sent();
+    world.apply(&Op::WithdrawV4 {
+        peer: 0,
+        prefixes: vec![0],
+    });
+    // The withdrawal is not sent yet: a whole settle pass keeps the set.
+    let settle = |world: &mut World, ticks: u64| {
+        for _ in 0..ticks {
+            if world.state.received_attrs.settle_due() {
+                world.state.settle_received_attrs();
+            }
+        }
+    };
+    settle(&mut world, ironbgp_rib::SETTLE_TICKS + 1);
+    assert_eq!(
+        world.state.received_attrs.len(),
+        1,
+        "held by the Adj-RIBs-Out the withdrawal has not reached"
+    );
+    // Sent: the Adj-RIBs-Out let go. No UPDATE follows, yet a retry frees it.
+    world.sent();
+    settle(
+        &mut world,
+        ironbgp_rib::SETTLE_RETRY_MAX + ironbgp_rib::SETTLE_TICKS,
+    );
+    assert!(
+        world.state.received_attrs.is_empty(),
+        "{} left",
+        world.state.received_attrs.len()
     );
 }

@@ -168,6 +168,9 @@ pub(in crate::daemon) async fn on_heartbeat(state: &Arc<RwLock<DaemonState>>) {
         }
         s.publish_rpki_answer_records();
         crate::metrics::set_shared_attribute_sets(s.received_attrs.len(), s.originated_attrs.len());
+        if ironbgp_rib::invariants::tick_due() {
+            s.check_invariants();
+        }
         (
             summary,
             Arc::clone(&s.originated_limit),

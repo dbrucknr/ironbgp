@@ -130,12 +130,13 @@ fuzz_target!(|data: &[u8]| {
         w.check();
         w.check_shared(&rewritten);
     }
-    // Every route withdrawn, then two quiet ticks: nothing is left.
+    // Every route withdrawn, then a quiet tick and a settle pass: nothing is
+    // left.
     let held = w.interned.iter().flatten().count();
     w.interned.clear();
     w.plain.clear();
     w.interner.released(held);
-    for _ in 0..2 {
+    for _ in 0..=ironbgp_rib::SETTLE_TICKS {
         if w.interner.settle_due() {
             w.interner.settle();
         }
