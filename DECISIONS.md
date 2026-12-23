@@ -8118,10 +8118,11 @@ attributes are worth sharing beyond the UPDATE.
    rule applies. A retry is a pass, an eighth of the table a heartbeat.
 5. **Observability.** `ironbgpd_rib_shared_attribute_sets{kind}` (received, originated) each
    heartbeat. The soak judge requires it not to grow between rest phases.
-6. **Checks.** With the `invariants` feature, every 64th heartbeat every Adj-RIB-In route's
-   set must be the interned allocation for its value (`RareAttrsInterner::holds`); a violation
-   is logged at ERROR and panics. The check is O(routes) under the read lock, so it is rate
-   limited: see `ironbgp_rib::invariants`.
+6. **Checks.** With the `invariants` feature, every Adj-RIB-In route's set must be the
+   interned allocation for its value (`RareAttrsInterner::holds`); a violation is logged at
+   ERROR and panics. Each heartbeat checks 8,192 routes of one Adj-RIB-In in turn, under the
+   read lock; the whole walk runs one heartbeat in 64 when the tables hold at most 100,000
+   routes (`ironbgp_rib::invariants`).
 
 ### Options considered
 
@@ -8192,8 +8193,11 @@ peer's candidates.
    `ironbgpd_rib_peer_slots{afi, state=in_use|allocated}` each heartbeat and judged by
    the soak (no growth at rest). `LocRib::consistency()` recounts the candidates naming
    each slot against its count, the mapping and the free list; with the `invariants`
-   feature the daemon runs it one heartbeat in 64 (`invariants::tick_due`: it is O(table)
-   under the read lock), logs a violation at ERROR and panics.
+   feature the daemon runs it one heartbeat in 64 on tables of at most 100,000 prefixes
+   (it is O(table) under the read lock: 0.67 s at 1M prefixes from 4 peers, release build),
+   and on other heartbeats `consistency_slice`, which checks that the candidates of 8,192
+   prefixes name slots in use that map back to them; it logs a violation at ERROR and
+   panics (`ironbgp_rib::invariants`).
 
 ### Options considered
 

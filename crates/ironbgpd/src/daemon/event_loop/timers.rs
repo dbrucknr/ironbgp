@@ -169,8 +169,8 @@ pub(in crate::daemon) async fn on_heartbeat(state: &Arc<RwLock<DaemonState>>) {
         s.publish_rpki_answer_records();
         crate::metrics::set_shared_attribute_sets(s.received_attrs.len(), s.originated_attrs.len());
         crate::metrics::set_peer_slots(s.rib.loc_rib.peer_slots(), s.rib.loc_rib_v6.peer_slots());
-        if ironbgp_rib::invariants::tick_due() {
-            s.check_invariants();
+        if let Some(tick) = ironbgp_rib::invariants::tick() {
+            s.check_invariants(tick);
         }
         (
             summary,

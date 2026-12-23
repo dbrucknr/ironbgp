@@ -17,8 +17,8 @@
 //! each time it is taken back, which tests use to tell one tenant of a slot
 //! from the next. [`PeerSlots::consistent_with`] checks the counts, mapping
 //! and free list against a recount of the table: `LocRib::consistency`, run
-//! by the daemon one heartbeat in 64 in a build with the `invariants`
-//! feature ([`invariants::tick_due`](crate::invariants::tick_due)).
+//! by the daemon in a build with the `invariants` feature, with
+//! `LocRib::consistency_slice` for a large table ([`crate::invariants`]).
 //!
 //! The number of slots is the most peers that have held candidates at once:
 //! bounded by the configured peers (plus the local-origin peer), not by the
@@ -147,6 +147,25 @@ impl PeerSlots {
     #[cfg(test)]
     pub(crate) fn generation(&self, idx: PeerIdx) -> u32 {
         self.slots[idx.get()].generation
+    }
+
+    /// Whether `idx` names a slot in use, whose peer maps back to it, and
+    /// the slots in use and free add up to those allocated: what one
+    /// candidate's index must satisfy, checked without a recount. O(1).
+    pub(crate) fn in_use_by_one_peer(&self, idx: PeerIdx) -> Result<(), String> {
+        let Some(slot) = self.slots.get(idx.get()) else {
+            return Err(format!("slot {idx:?} is not allocated"));
+        };
+        if slot.held == 0 {
+            return Err(format!("a candidate names free slot {idx:?}"));
+        }
+        if self.by_peer.get(&slot.peer) != Some(&idx) {
+            return Err(format!("slot {idx:?}'s peer does not map back to it"));
+        }
+        if self.by_peer.len() + self.free.len() != self.slots.len() {
+            return Err("slots in use and free do not add up to those allocated".into());
+        }
+        Ok(())
     }
 
     /// Whether the slots agree with `recount`, the candidates naming each
