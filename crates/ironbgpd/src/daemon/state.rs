@@ -565,6 +565,7 @@ impl DaemonState {
             gr_peer_restarting: HashSet::new(),
             peer_roles,
             negotiated_roles: HashMap::new(),
+            opened_without_capabilities: HashSet::new(),
         });
 
         let mut policy_ledger = PolicyLedger::default();

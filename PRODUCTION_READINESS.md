@@ -225,8 +225,10 @@ installed routes from outside.
 
 ### PR-11: Close remaining error-path ambiguity
 
-**Open:** [#224](https://github.com/dbrucknr/ironbgp/issues/224). A peer that
-refuses the Capabilities parameter is not retried without it (RFC 5492 §3).
+**Open:** the evidence below. A peer that refuses the Capabilities parameter is
+retried without it (RFC 5492 §3), unless that would drop something configured: with
+Graceful Restart, for example, the session stays down
+([ADR-107](DECISIONS.md)).
 
 Closes when each decode failure a peer can cause has a tested outcome, with the
 NOTIFICATION checked on the wire, and it is documented which failed negotiations

@@ -260,6 +260,21 @@ pub(super) fn build_local_capabilities(
     caps
 }
 
+impl DaemonState {
+    /// Records whether the session just Established began with an OPEN of ours
+    /// without capabilities, for `PeerState` and the gauge (ADR-107). Before
+    /// `on_session_established`, whose `WatchPeers` event reads it.
+    pub(super) fn record_open_form(&mut self, peer: IpAddr, without_capabilities: bool) {
+        let rib = self.rib_mut();
+        if without_capabilities {
+            rib.opened_without_capabilities.insert(peer);
+        } else {
+            rib.opened_without_capabilities.remove(&peer);
+        }
+        crate::metrics::set_session_without_capabilities(peer, without_capabilities);
+    }
+}
+
 /// Whether IPv4 unicast is negotiated with a peer whose OPEN carried
 /// `peer_capabilities` (ADR-055, #426).
 ///
@@ -276,7 +291,9 @@ pub(super) fn build_local_capabilities(
 /// speaker, whose only family is IPv4 unicast: it is treated as negotiated,
 /// the rule the session applies to our own OPEN (`advertised_family` in
 /// `ironbgp-session`). Our side is not checked: every OPEN we send lists
-/// <1, 1> (`build_local_capabilities`).
+/// <1, 1> (`build_local_capabilities`), except one sent without capabilities
+/// because the peer refused them (RFC 5492 §3). The session then reports none
+/// for the peer either, which gives IPv4 unicast and nothing else.
 pub(super) fn negotiates_ipv4_unicast(peer_capabilities: &[Capability]) -> bool {
     let mut families = peer_capabilities
         .iter()

@@ -686,6 +686,7 @@ on another host needs `metrics_address` set (see [Where `/metrics` listens](#whe
 | Metric | Type | Labels | Description |
 |---|---|---|---|
 | `ironbgpd_bgp_session_up` | Gauge | `peer` | `1` while the session is Established; `0` otherwise |
+| `ironbgpd_bgp_session_without_capabilities` | Gauge | `peer` | `1` while the session is Established by an OPEN sent without capabilities, because the peer refused them (RFC 5492 §3): it carries IPv4 unicast only. `0` otherwise |
 | `ironbgpd_bgp_session_established_timestamp_seconds` | Gauge | `peer` | Unix timestamp of the most recent session establishment |
 | `ironbgpd_bgp_adj_rib_in_prefixes` | Gauge | `peer` | Routes received from this peer (Adj-RIB-In size, pre-policy) |
 | `ironbgpd_bgp_adj_rib_out_prefixes` | Gauge | `peer` | Routes currently advertised to this peer (Adj-RIB-Out size) |

@@ -100,7 +100,7 @@ pub fn print_peer_table(peers: &[PeerState]) {
     );
     for p in peers {
         outln!(
-            "{:<16} {:>10}  {:<4}  {:<11}  {:>8}  {:>4} {:>4} {:>4}",
+            "{:<16} {:>10}  {:<4}  {:<11}  {:>8}  {:>4} {:>4} {:>4}{}",
             p.address.to_string(),
             p.remote_as,
             fmt_peer_type(p),
@@ -109,8 +109,17 @@ pub fn print_peer_table(peers: &[PeerState]) {
             p.prefixes_received,
             p.prefixes_accepted,
             p.prefixes_advertised,
+            capabilities_note(p).map_or_else(String::new, |note| format!("  ({note})")),
         );
     }
+}
+
+/// What to say of a session our OPEN of which had no capabilities (RFC 5492
+/// §3), or `None` for any other: it is Established like any other, and lacks
+/// everything beyond base BGP-4.
+fn capabilities_note(peer: &PeerState) -> Option<&'static str> {
+    peer.opened_without_capabilities
+        .then_some("no capabilities: IPv4 unicast only")
 }
 
 /// Print a detailed key-value view of a single peer.
@@ -127,6 +136,9 @@ pub fn print_peer_detail(peer: &PeerState) {
         }
     );
     outln!("State:      {}", fmt_session_state(peer));
+    if let Some(note) = capabilities_note(peer) {
+        outln!("            {note}; the peer refused ours");
+    }
     outln!("Uptime:     {}", format_uptime(peer.uptime_seconds));
     outln!("Hold time:  {}s", peer.hold_time);
     outln!("Received:   {} prefix(es)", peer.prefixes_received);
@@ -642,6 +654,7 @@ mod tests {
             peer_gr_restart_time: 0,
             configured_role: None,
             negotiated_role: None,
+            opened_without_capabilities: false,
             originated_next_hop_v6: ironbgp_client::types::OriginatedNextHop::default(),
             originated_next_hop_v4: ironbgp_client::types::OriginatedNextHop::default(),
         }
@@ -678,6 +691,17 @@ mod tests {
     #[test]
     fn print_peer_detail_smoke() {
         let peer = make_peer(SessionState::Established, Some(PeerType::External));
+        print_peer_detail(&peer);
+    }
+
+    /// Only the session that lacks them says so.
+    #[test]
+    fn a_session_without_capabilities_is_said_to_carry_ipv4_unicast_only() {
+        let mut peer = make_peer(SessionState::Established, Some(PeerType::External));
+        assert_eq!(capabilities_note(&peer), None);
+        peer.opened_without_capabilities = true;
+        assert!(capabilities_note(&peer).is_some_and(|note| note.contains("IPv4 unicast only")),);
+        print_peer_table(std::slice::from_ref(&peer));
         print_peer_detail(&peer);
     }
 
