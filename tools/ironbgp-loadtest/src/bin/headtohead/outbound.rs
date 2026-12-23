@@ -24,7 +24,10 @@ use std::{
 };
 
 use ironbgp_client::IronbgpClient;
-use tokio::{process::Command, time::sleep};
+use tokio::{
+    process::Command,
+    time::{Instant as TInstant, sleep, timeout_at},
+};
 
 use crate::{
     Args, Cooling, POLL, QUERY_TIMEOUT, Res, bounded,
@@ -578,38 +581,22 @@ async fn send(
 
     // Send: the receiver connects; polls until it holds every route.
     start_receiver(args, addr, dir).await?;
-    let deadline = Instant::now() + timeout;
-    let mut polls = Vec::new();
-    let full = loop {
-        if let Some(e) = exited(kind, &pids) {
-            return Err(e);
-        }
-        if Instant::now() > deadline {
-            let have = polls.last().map_or(0, |p: &Poll| p.imported);
-            return Err(format!(
-                "not sent after {timeout:?}: the receiver holds {have} of {n} routes"
-            ));
-        }
-        let at = wall();
-        let out = exec_in(
-            RECEIVER_CONTAINER,
-            &["birdc", "show", "protocols", "all", "dut"],
-        )
-        .await
-        .unwrap_or_default();
-        let (state, imported) = parse_protocol(&out);
-        polls.push(Poll {
-            at,
-            done: wall(),
-            state,
-            imported,
-        });
-        match step(u64::from(n), &polls) {
-            Step::Waiting => sleep(POLL).await,
-            Step::Full(i) => break i,
-            Step::Failed(e) => return Err(e),
-        }
-    };
+    let deadline = TInstant::now() + timeout;
+    let (polls, full) = poll_receiver(
+        u64::from(n),
+        deadline,
+        || async {
+            let out = exec_in(
+                RECEIVER_CONTAINER,
+                &["birdc", "show", "protocols", "all", "dut"],
+            )
+            .await
+            .unwrap_or_default();
+            parse_protocol(&out)
+        },
+        || exited(kind, &pids),
+    )
+    .await?;
     let cpu2 = cpu(&pids);
     let peak = pids
         .iter()
@@ -713,21 +700,98 @@ fn wall() -> f64 {
 
 /// Polls the sender's own table until it holds exactly `n` routes.
 async fn wait_sender_table(kind: Kind, n: u64, deadline: Instant, pids: &[u32]) -> Res<()> {
-    let mut have = None;
+    wait_table(
+        n,
+        TInstant::from_std(deadline),
+        || async {
+            if kind == Kind::Ironbgpd {
+                ironbgpd_originated().await
+            } else {
+                table_size(kind).await
+            }
+        },
+        || exited(kind, pids),
+    )
+    .await
+}
+
+/// Polls the receiver until [`step`] finds it holding every route. Each
+/// poll is bounded by `deadline`, and an answer that comes back after it
+/// does not count: the send has then taken longer than the deadline.
+async fn poll_receiver<P, Fut>(
+    n: u64,
+    deadline: TInstant,
+    mut poll: P,
+    exited: impl Fn() -> Option<String>,
+) -> Res<(Vec<Poll>, usize)>
+where
+    P: FnMut() -> Fut,
+    Fut: Future<Output = (String, u64)>,
+{
+    let mut polls: Vec<Poll> = Vec::new();
     loop {
-        if let Some(e) = exited(kind, pids) {
+        if let Some(e) = exited() {
             return Err(e);
         }
-        if Instant::now() > deadline {
+        let at = wall();
+        let answer = timeout_at(deadline, poll()).await;
+        if TInstant::now() >= deadline {
+            let have = match (&answer, polls.last()) {
+                (Ok((_, imported)), _) => *imported,
+                (Err(_), Some(p)) => p.imported,
+                (Err(_), None) => 0,
+            };
+            return Err(format!(
+                "not sent by the deadline: the receiver holds {have} of {n} routes"
+            ));
+        }
+        let Ok((state, imported)) = answer else {
+            unreachable!("a poll cut off by the deadline is past it");
+        };
+        polls.push(Poll {
+            at,
+            done: wall(),
+            state,
+            imported,
+        });
+        match step(n, &polls) {
+            Step::Waiting => sleep(POLL).await,
+            Step::Full(i) => return Ok((polls, i)),
+            Step::Failed(e) => return Err(e),
+        }
+    }
+}
+
+/// Polls the sender's own table until it holds exactly `n` routes, each
+/// query bounded by `deadline`; a count that comes back after it does not
+/// count.
+async fn wait_table<Q, Fut>(
+    n: u64,
+    deadline: TInstant,
+    mut query: Q,
+    exited: impl Fn() -> Option<String>,
+) -> Res<()>
+where
+    Q: FnMut() -> Fut,
+    Fut: Future<Output = Res<u64>>,
+{
+    let mut have = None;
+    loop {
+        if let Some(e) = exited() {
+            return Err(e);
+        }
+        let size = timeout_at(deadline, query()).await;
+        if TInstant::now() >= deadline {
+            if let Ok(Ok(h)) = size {
+                have = Some(h);
+            }
             return Err(format!(
                 "the sender's table holds {} of {n} routes at the deadline",
                 have.map_or("?".into(), |h: u64| h.to_string())
             ));
         }
-        let size = if kind == Kind::Ironbgpd {
-            ironbgpd_originated().await
-        } else {
-            table_size(kind).await
+        let Ok(size) = size else {
+            unreachable!("a query cut off by the deadline is past it");
         };
         match size {
             Ok(h) if h == n => return Ok(()),
@@ -1310,6 +1374,44 @@ bird: 1766400004.000000 [0001] <TRACE> dut: Got KEEPALIVE
             Err("OriginateRoutes: refused".to_string())
         });
         assert_eq!(failed.await, Err("OriginateRoutes: refused".to_string()));
+    }
+
+    /// Negative control for the send deadline: a poll that starts before
+    /// the deadline but returns the full table after it fails the run; a
+    /// full table in time passes.
+    #[tokio::test(start_paused = true)]
+    async fn a_full_table_reported_after_the_deadline_fails_the_run() {
+        let deadline = TInstant::now() + Duration::from_secs(60);
+        let slow = || async {
+            sleep(Duration::from_secs(90)).await;
+            ("Established".to_string(), 100)
+        };
+        let e = poll_receiver(100, deadline, slow, || None)
+            .await
+            .unwrap_err();
+        assert!(e.contains("not sent by the deadline"), "{e}");
+        let deadline = TInstant::now() + Duration::from_secs(60);
+        let quick = || async { ("Established".to_string(), 100) };
+        let (polls, full) = poll_receiver(100, deadline, quick, || None).await.unwrap();
+        assert_eq!((polls.len(), full), (1, 0));
+    }
+
+    /// The same for the sender's own table during the load.
+    #[tokio::test(start_paused = true)]
+    async fn a_sender_table_reported_full_after_the_deadline_fails() {
+        let deadline = TInstant::now() + Duration::from_secs(60);
+        let slow = || async {
+            sleep(Duration::from_secs(90)).await;
+            Ok(100)
+        };
+        let e = wait_table(100, deadline, slow, || None).await.unwrap_err();
+        // Cut off at the deadline, the late answer never counts.
+        assert!(e.contains("holds ? of 100 routes at the deadline"), "{e}");
+        let deadline = TInstant::now() + Duration::from_secs(60);
+        assert_eq!(
+            wait_table(100, deadline, || async { Ok(100) }, || None).await,
+            Ok(())
+        );
     }
 
     /// End-of-RIB is recorded, not required: a sender that never sends
