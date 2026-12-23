@@ -1,4 +1,4 @@
-## 2026-12-22 (ironbgp-lab: the judge models stale routes, and a reconciling controller after an outage — part of #703)
+## 2026-12-22 (ironbgp-lab: the judge models stale routes, and a reconciling controller after an outage — issue #703)
 
 The FRR judge could not verify #719. Its churn model started every session
 from nothing, so #719's withdrawals of prefixes the router still held stale
@@ -19,3 +19,17 @@ daemon (`op: untold`) and judged as ADR-103 documents: due at the next
 session's End-of-RIB, within `--latency-limit` of that session's start, not
 against the withdrawal limit. `rejudge` now finds every scenario, the
 `restarts` included.
+
+`judge.gr.replay_margin` fails a run whose replay takes more than half of
+`replay_timeout`, before it is slow enough to lose the hold. A debug build of
+the daemon did lose it at 500,000 routes per family, so a run with
+`--restart-routes` now refuses an image that is not a release build, the
+report records the profile (`speaker_profile`), and the `just` recipes build
+release images.
+
+Checked at 500,000 IPv4 and 500,000 IPv6 routes with a 60 s hold. With #719,
+`restart`, `outage-reconcile` and `speaker-outage` pass; all 8 re-sent
+removals went before End-of-RIB, the slowest in 9 ms. With #719's change
+disabled, `outage-reconcile` fails in both families. `restart` still passes
+there: End-of-RIB comes in about 6 s, inside its limit. So `outage-reconcile`
+is the scenario that covers #719, not `restart`.

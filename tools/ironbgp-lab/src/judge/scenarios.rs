@@ -92,7 +92,9 @@ pub enum Scenario {
     /// for the removals it decided during the outage, which the new process
     /// never held. ADR-103: each must reach the router before End-of-RIB
     /// (`judge.gr.reconciled`). Needs a table whose initial update outlasts
-    /// the controller's reaction (`--restart-routes`, some 100,000).
+    /// the controller's reaction (`--restart-routes`, some 100,000). The only
+    /// scenario that fails without ADR-103: where End-of-RIB comes within the
+    /// withdrawal limit, `restart` passes either way.
     OutageReconcile,
     /// The speaker's host is lost: its side of the link goes silent (no
     /// FIN, no RST) and its container is destroyed, for longer than the
