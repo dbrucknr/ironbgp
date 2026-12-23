@@ -50,6 +50,11 @@ pub(super) enum NextOpen {
     AsSent(OpenForm),
 }
 
+/// OPEN Message Error / Unsupported Optional Parameter (RFC 4271 §6.2).
+fn refuses_capabilities(notification: &NotificationMessage) -> bool {
+    notification.error == NotificationError::OpenMessage(OpenMsgError::UnsupportedOptionalParameter)
+}
+
 impl Fsm {
     /// The capabilities of the current OPEN, or of the last one until the next
     /// is sent. Empty if it was sent without the Capabilities parameter.
@@ -77,12 +82,28 @@ impl Fsm {
     /// Capabilities parameter. Only while the peer has yet to accept that OPEN:
     /// in Established the message is no "response to an OPEN".
     pub(super) fn note_refused_capabilities(&mut self, message: &BgpMessage) {
-        if let BgpMessage::Notification(NotificationMessage {
-            error: NotificationError::OpenMessage(OpenMsgError::UnsupportedOptionalParameter),
-            ..
-        }) = message
+        if let BgpMessage::Notification(notification) = message
+            && refuses_capabilities(notification)
             && matches!(self.state, State::OpenSent | State::OpenConfirm)
             && !self.local_capabilities().is_empty()
+        {
+            self.next_open = NextOpen::RetryWithout;
+        }
+    }
+
+    /// As [`Self::note_refused_capabilities`], for `sent`, our OPEN on a
+    /// collision candidate. It is the same peer's answer to the same OPEN, and
+    /// may be the only one it gives: the session's own connection can fail
+    /// without a NOTIFICATION. Nothing is noted while Established, where the
+    /// peer has accepted the OPEN on the connection that counts.
+    pub(crate) fn note_candidate_refusal(
+        &mut self,
+        sent: &OpenMessage,
+        notification: &NotificationMessage,
+    ) {
+        if refuses_capabilities(notification)
+            && !sent.capabilities.is_empty()
+            && self.state != State::Established
         {
             self.next_open = NextOpen::RetryWithout;
         }
@@ -161,7 +182,8 @@ impl Fsm {
                 // RFC 4724 §4.2: a peer that holds our routes as stale "MUST
                 // immediately remove" them if the capability "is not received in
                 // the re-established session at all". It may hold them from
-                // before this process started.
+                // before this process started. A policy choice, not a rule of
+                // the RFC: they expire after our Restart Time anyway (ADR-107).
                 Capability::GracefulRestart {
                     restart_time,
                     families,

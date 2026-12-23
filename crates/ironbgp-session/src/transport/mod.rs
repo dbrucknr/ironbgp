@@ -2239,6 +2239,9 @@ impl<T: BgpTransport> Session<T> {
             // sends nothing to one that has not had our OPEN.
             Some(Ok(BgpMessage::Notification(n))) => {
                 self.log_candidate_notification(&n);
+                if let Some(sent) = &candidate.sent_open {
+                    self.fsm.note_candidate_refusal(sent, &n);
+                }
                 if crate::fsm::is_version_error(&n) {
                     drop(candidate);
                 } else {

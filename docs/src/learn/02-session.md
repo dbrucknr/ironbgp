@@ -196,7 +196,8 @@ The peer can refuse *our* capabilities too. A speaker too old to know the
 Capabilities parameter answers with subcode 4, Unsupported Optional Parameter,
 and RFC 5492 §3 says to try again without it. ironbgp sends one such OPEN, unless
 the session would then lack something you configured, such as a BGP Role or
-Graceful Restart (`fn reason_to_keep_capabilities` in
+Graceful Restart. A session it brings up carries IPv4 unicast only, and
+`ironbgp peer get` says so (`fn reason_to_keep_capabilities` in
 [`crates/ironbgp-session/src/fsm/open_retry.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgp-session/src/fsm/open_retry.rs)).
 
 Not every capability problem rejects the session. If the peer advertises at

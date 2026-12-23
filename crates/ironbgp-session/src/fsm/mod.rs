@@ -428,6 +428,10 @@ pub struct SessionInfo {
     /// without the Capabilities parameter (RFC 5492 §3, after the peer refused
     /// it), whatever the peer's carried: none can be used then.
     pub peer_capabilities: Vec<Capability>,
+    /// Whether our OPEN on this session was sent without the Capabilities
+    /// parameter, after the peer refused it (RFC 5492 §3). The session then
+    /// carries IPv4 unicast only, with no capability in use either way.
+    pub without_capabilities: bool,
     /// Whether this is an iBGP or eBGP session.
     ///
     /// `Internal` when `peer_as == local_as`; `External` otherwise.
@@ -1047,6 +1051,8 @@ impl Fsm {
                 self.state = State::Established;
                 self.has_been_established = true;
                 self.capabilities_accepted |= !self.local_capabilities().is_empty();
+                // A refusal on a collision candidate that this session outlived.
+                self.next_open = open_retry::NextOpen::default();
                 self.last_established = Negotiated {
                     n_bit_exchanged: sets_n_bit(self.local_capabilities())
                         && sets_n_bit(&info.peer_capabilities),
@@ -1660,6 +1666,7 @@ impl Fsm {
                 open_retry::OpenForm::Full => peer.capabilities.clone(),
                 open_retry::OpenForm::WithoutCapabilities => Vec::new(),
             },
+            without_capabilities: self.open_form == open_retry::OpenForm::WithoutCapabilities,
             peer_type,
             local_addr: None,
             updates: None,

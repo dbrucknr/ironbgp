@@ -357,6 +357,14 @@ message PeerState {
   OriginatedNextHopMode originated_next_hop_v4 = 16;
   /// The same for an originated IPv6 route.
   OriginatedNextHopMode originated_next_hop_v6 = 17;
+  /// True while the session is Established and our OPEN on it was sent without
+  /// the Capabilities parameter, because the peer had refused that parameter
+  /// (RFC 5492 §3, ADR-107). The session carries IPv4 unicast only, and no
+  /// capability is in use on it: no IPv6, Route Refresh, four-octet AS numbers,
+  /// Extended Messages, Graceful Restart or BGP Role, whatever the peer's OPEN
+  /// listed. False when the session is not Established. A daemon from before
+  /// this field never sets it.
+  bool opened_without_capabilities = 18;
 }
 
 /// Event type for WatchPeers stream.

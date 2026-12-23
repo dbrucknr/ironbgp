@@ -219,6 +219,7 @@ fn rfc5492_3_a_session_without_our_capabilities_uses_none_of_the_peers() {
         ],
     );
     assert_eq!(info.peer_capabilities, []);
+    assert!(info.without_capabilities);
     assert_eq!(info.peer_as, 65002);
     assert_eq!(fsm.local_capabilities(), []);
     assert!(!fsm.peer_has_graceful_restart(), "RFC 4724 §5 override");
@@ -238,6 +239,41 @@ fn rfc5492_3_a_session_without_our_capabilities_uses_none_of_the_peers() {
         "{out:?}"
     );
     assert_eq!(next_open(&mut fsm), offered(), "the next session has them");
+    let info = establish(&mut fsm, vec![]);
+    assert!(!info.without_capabilities, "and says so");
+}
+
+/// The answer to our OPEN on a collision candidate is the same peer's answer to
+/// the same OPEN, so it counts as one to the session's own (§3).
+#[test]
+fn rfc5492_3_a_refusal_on_a_candidate_counts() {
+    let FsmInput::MessageReceived(BgpMessage::Notification(refusal)) = refusal() else {
+        unreachable!()
+    };
+    let mut fsm = Fsm::new(config());
+    next_open(&mut fsm);
+    let sent = fsm.current_open().unwrap();
+    fsm.note_candidate_refusal(&sent, &refusal);
+    fsm.process(FsmInput::TcpFailed);
+    assert_eq!(next_open(&mut fsm), []);
+
+    // The candidate's OPEN had none to refuse.
+    let sent = fsm.current_open().unwrap();
+    fsm.note_candidate_refusal(&sent, &refusal);
+    fsm.process(FsmInput::TcpFailed);
+    assert_eq!(next_open(&mut fsm), offered(), "sent without");
+
+    // The session's own connection was then accepted, with the capabilities.
+    let sent = fsm.current_open().unwrap();
+    fsm.note_candidate_refusal(&sent, &refusal);
+    establish(&mut fsm, vec![]);
+    assert_eq!(fsm.next_open, open_retry::NextOpen::Advertise);
+    fsm.note_candidate_refusal(&sent, &refusal);
+    assert_eq!(
+        fsm.next_open,
+        open_retry::NextOpen::Advertise,
+        "refused after the session was established"
+    );
 }
 
 /// Four-octet AS numbers. RFC 6793 §4.2.1: peering with an OLD speaker "is

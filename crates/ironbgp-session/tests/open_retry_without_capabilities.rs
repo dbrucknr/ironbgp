@@ -122,6 +122,7 @@ async fn rfc5492_3_a_peer_that_refuses_the_parameter_gets_an_open_without_it() {
     };
     assert_eq!(info.peer_as, 65002);
     assert_eq!(info.peer_capabilities, []);
+    assert!(info.without_capabilities);
 
     // RFC 4271 §4.3, an AS number in AS_PATH is 2 octets: ORIGIN IGP, AS_PATH
     // (65002), NEXT_HOP 10.0.0.2, then 192.0.2.0/24.
@@ -142,6 +143,26 @@ async fn rfc5492_3_a_peer_that_refuses_the_parameter_gets_an_open_without_it() {
         panic!("expected the UPDATE, got {event:?}");
     };
     assert_eq!(update.announced.len(), 1);
+
+    // The peer comes back knowing capabilities: the next session is full.
+    drop(peer);
+    let (mut peer, open) = accept(&listener).await;
+    assert!(has_capabilities(&open), "{open:?}");
+    write_message(&mut peer, OPEN, &[4, 0xfd, 0xea, 0, 90, 10, 0, 0, 2, 0]).await;
+    assert_eq!(read_message(&mut peer).await, (KEEPALIVE, vec![]));
+    write_message(&mut peer, KEEPALIVE, &[]).await;
+    let established = tokio::time::timeout(TIMEOUT, async {
+        loop {
+            match handle.next_event().await {
+                Some(SessionEvent::Established(info)) => return info,
+                Some(_) => {}
+                None => panic!("session ended"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!established.without_capabilities);
 }
 
 /// A peer that refuses every OPEN: with and without the parameter in turn, and

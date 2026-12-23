@@ -16,7 +16,14 @@ Role (RFC 9234 §4.1), Graceful Restart with a Restart Time (RFC 4724 §4.2), a 
 no IPv4 unicast, or a peer that has accepted them since the session was started (RFC 4724 erratum
 6217). Each case logs a WARN. See ADR-107.
 
+A session without capabilities looks Established like any other, so it is now marked while it
+lasts: `PeerState.opened_without_capabilities` (field 18), `ironbgp peer get` and `peer list`, and
+the gauge `ironbgpd_bgp_session_without_capabilities{peer}`. A refusal received only on a collision
+candidate now earns the retry too.
+
 Tests: `tests/open_retry_without_capabilities.rs` (bytes over TCP; both fail without the change),
 `tests/open_retry_log.rs`, `src/fsm/open_retry_tests.rs`,
-`a_candidate_completes_after_the_peer_refuses_our_capabilities`, and in `ironbgpd`
-`rfc5492_3_the_default_peer_is_retried_without_capabilities`.
+`a_candidate_completes_after_the_peer_refuses_our_capabilities`,
+`a_refusal_on_the_candidate_alone_gets_the_open_without_capabilities`, and in `ironbgpd`
+`rfc5492_3_the_default_peer_is_retried_without_capabilities` and
+`a_session_without_capabilities_is_reported_while_it_lasts`.

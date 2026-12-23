@@ -8344,33 +8344,89 @@ so, was rejected because the clause "is a SHOULD, and thus an implementation dec
 1. **One refusal, one OPEN without the parameter.** Only (2, 4) counts, received in `OpenSent` or
    `OpenConfirm`, for an OPEN that carried the parameter. Every other OPEN carries it. The retry
    waits the damped `IdleHoldTime`, so a peer that refuses both is offered them in turn, at most
-   once per second and falling to once per 60 s by default.
+   once per second and falling to once per 60 s by default. A refusal of our OPEN on a collision
+   candidate counts too, unless the session's own connection is then established.
 2. **The capabilities are kept, and the session stays down, when a session without them would
    not be the one configured:**
    - the local or the expected peer AS number needs four octets (RFC 6793 §4.2.1: possible "only
      if the NEW BGP speaker has a two-octet AS number");
    - a BGP Role is configured (RFC 9234 §4.1: the speaker "MUST advertise the BGP Role
      Capability"), strict mode or not;
-   - Graceful Restart lists a family with a non-zero Restart Time: a peer holding our routes as
-     stale "MUST immediately remove" them if the capability "is not received in the re-established
-     session at all" (RFC 4724 §4.2), including routes held from before this process started;
+   - Graceful Restart lists a family with a non-zero Restart Time (**an operator-policy choice,
+     pending the owner; see below**);
    - a capability is required of the peer, or the OPEN offers families without IPv4 unicast;
    - the peer has established a session with our capabilities since the last `ManualStart`, so the
      refusal does not show that it lacks support.
 3. **A session without our capabilities uses none of the peer's** (§3: "If either peer has not
    advertised it, the capability cannot be used"): `SessionInfo::peer_capabilities` is empty.
-4. **Both outcomes log a WARN**, at most once per attempt.
+4. **It is visible for as long as it lasts**, because it can stay Established for months:
+   `PeerState.opened_without_capabilities`, a line in `ironbgp peer get` and a note in
+   `ironbgp peer list`, and the gauge `ironbgpd_bgp_session_without_capabilities{peer}`. Both
+   outcomes also log a WARN, at most once per attempt. The reason a retry was *declined* is only in
+   that WARN: such a session is not Established, and the session task reports nothing to the daemon
+   about one that is not.
 
-IPv6 unicast is the loss this accepts. `ironbgpd` offers it to every peer and has no setting that
-says one needs it, so treating it as required would switch the retry off altogether. The WARN names
-it.
+### What such a session loses
+
+Every capability `ironbgpd` offers a peer that qualifies for the retry:
+
+| Capability | Without it |
+|---|---|
+| Multiprotocol, IPv6 unicast (RFC 4760) | No IPv6 route in either direction |
+| Multiprotocol, IPv4 unicast | Nothing: IPv4 unicast is base BGP-4 |
+| Route Refresh (RFC 2918) | Neither side can ask for the table again; a new import policy cannot be applied by asking the peer to resend |
+| Four-octet AS (RFC 6793) | AS numbers are two octets on the wire: one above 65535 shows as AS_TRANS in `AS_PATH`, with the real path in `AS4_PATH` |
+| Extended Message (RFC 8654) | Messages are at most 4,096 octets |
+| Graceful Restart, no families (RFC 4724) | It retained nothing, so nothing is retained either way; the peer is not told we send End-of-RIB |
+
+`ironbgpd` offers IPv6 to every peer and has no setting that says one needs it, so treating it as
+required would switch the retry off altogether. A BGP Role and Graceful Restart with families are
+never lost this way: configuring either rules the retry out.
+
+### Graceful Restart: the owner's decision to make
+
+RFC 4724 does not require staying down. §4.2 only says what the peer does if a session comes back
+without the capability: it "MUST immediately remove" the stale routes it holds from us. Declining
+the retry avoids that, but **not for long**: the same section has the peer delete them once the
+session has not been re-established within our Restart Time, so after `graceful_restart_time`
+seconds staying down protects nothing, and the peer has no session either. The rule also covers a
+peer that holds nothing, which is any peer that never supported capabilities.
+
+It is the conservative reading of a setting that asks for retention, and the previous behaviour.
+The alternatives are to allow the retry always, or once the Restart Time has passed.
+
+### When "the peer has accepted capabilities" is forgotten
+
+The evidence is one flag in the session's state machine, in memory only. It is cleared by a
+`ManualStart` from Idle (`StartPeer`, and the automatic restart after a maximum-prefix hold), and
+does not exist in a new state machine:
+
+- **a daemon restart** starts every session without it;
+- **the replacement of a dead session task** (ADR-032) is a new session, without it;
+- **removing and re-adding a peer** likewise.
+
+After any of these, one refusal is enough for one OPEN without capabilities, also from a peer that
+had accepted them. The guard therefore narrows the window for a forged refusal; it does not close
+it. TCP MD5 is what keeps others from sending one.
+
+### An OPEN without capabilities that fails for another reason
+
+It is used up when it is sent. If its connection then fails, or the peer closes it with any
+NOTIFICATION, the next OPEN carries the capabilities again: a peer that does not know them sees
+the full OPEN, refuses it once more, and gets the next one without. That costs one more refused
+connection and the damped wait, not the session. A dial that fails before an OPEN is sent uses
+nothing up.
+
+In a collision (RFC 4271 §6.8) both connections carry the same OPEN, so the one that survives has
+none either and the session goes on over it. If the peer closes the connection as a collision's loser
+and no other takes over here, the session starts again with the full OPEN, as above.
 
 ### Options considered
 
 - **Stay without capabilities until an operator restarts the session.** Saves a refused attempt
   per reconnect, but one forged or mistaken NOTIFICATION would then downgrade the peering for good.
 - **Always retry, as the RFC's text alone suggests.** Brings up sessions that break a MUST (Role)
-  or claim AS_TRANS, and flushes routes that Graceful Restart was configured to keep.
+  or claim AS_TRANS, and has the peer drop at once what Graceful Restart was to keep a while longer.
 - **Never retry.** The previous behaviour: a plain RFC 4271 peer never comes up.
 
 ### Consequences

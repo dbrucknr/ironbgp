@@ -58,6 +58,7 @@ fn established_info(peer_as: u32) -> SessionInfo {
         local_addr: Some(std::net::IpAddr::V4(
             crate::daemon::tests::INJECTED_LOCAL_V4,
         )),
+        without_capabilities: false,
         updates: None,
     }
 }
@@ -275,6 +276,101 @@ async fn coalesced_terminated_zeroes_session_up_and_counts_every_update() {
         Some(3),
         "every UPDATE counts, not just the first of a batch"
     );
+}
+
+/// What `events` leave in `GetPeer`'s `opened_without_capabilities` and in the
+/// gauge, for one peer that `register_peer` announced.
+async fn open_form_after(events: Vec<SessionEvent>) -> (bool, Option<f64>) {
+    use crate::proto::{GetPeerRequest, peer_service_server::PeerService as _};
+
+    let peer_ip: IpAddr = "10.0.0.2".parse().unwrap();
+    let (state, _rxs, stop_senders) = make_state(&[(peer_ip, 65002)], 64);
+    let (event_tx, event_rx) = mpsc::channel(16);
+    for event in events {
+        event_tx.send((peer_ip, event)).await.unwrap();
+    }
+    drop(event_tx);
+    let senders = Arc::clone(&stop_senders);
+    let snap = capture_metrics(async {
+        crate::metrics::register_peer(peer_ip);
+        run_event_loop(event_rx, Arc::clone(&state), stop_senders, None).await;
+    })
+    .await;
+    let (cmd_tx, _cmd_rx) = mpsc::channel(1);
+    let reported = crate::grpc::peer_service_for_tests(state, cmd_tx, senders)
+        .get_peer(tonic::Request::new(GetPeerRequest {
+            address: peer_ip.to_string(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    (
+        reported.opened_without_capabilities,
+        gauge(
+            &snap,
+            "ironbgpd_bgp_session_without_capabilities",
+            peer_label(peer_ip),
+        ),
+    )
+}
+
+/// ADR-107: a session established by an OPEN without capabilities (RFC 5492 §3)
+/// looks like any other but for this field and gauge. They hold while it is
+/// Established and no longer, and a full session after it clears them. The
+/// first event of a batch and a coalesced one take different paths.
+#[tokio::test]
+async fn a_session_without_capabilities_is_reported_while_it_lasts() {
+    let established = |without_capabilities| {
+        SessionEvent::Established(SessionInfo {
+            without_capabilities,
+            peer_capabilities: vec![],
+            ..established_info(65002)
+        })
+    };
+    let ended = || SessionEvent::Terminated(TerminationReason::Unclean);
+
+    let normal = (false, Some(0.0));
+    let without = (true, Some(1.0));
+    assert_eq!(open_form_after(vec![]).await, normal, "never established");
+    assert_eq!(
+        open_form_after(vec![established(true)]).await,
+        without,
+        "first of its batch"
+    );
+    // `Terminated` ends a batch, so a first arm and a coalesced one follow it.
+    let refresh = || SessionEvent::RouteRefresh(AfiSafi::IPV4_UNICAST);
+    assert_eq!(
+        open_form_after(vec![refresh(), established(true)]).await,
+        without,
+        "coalesced"
+    );
+    assert_eq!(
+        open_form_after(vec![established(true), ended()]).await,
+        normal,
+        "ended"
+    );
+    assert_eq!(
+        open_form_after(vec![established(true), ended(), established(false)]).await,
+        normal,
+        "a full session after it"
+    );
+    assert_eq!(
+        open_form_after(vec![established(false), ended(), established(true)]).await,
+        without,
+        "after a full session"
+    );
+}
+
+/// `RemovePeer` forgets it: a peer added again starts without the mark.
+#[tokio::test]
+async fn remove_peer_clears_the_mark_of_a_session_without_capabilities() {
+    let peer_ip: IpAddr = "10.0.0.2".parse().unwrap();
+    let (state, _rxs, _stop) = make_state(&[(peer_ip, 65002)], 8);
+    let mut s = state.write().await;
+    s.record_open_form(peer_ip, true);
+    assert!(s.rib.opened_without_capabilities.contains(&peer_ip));
+    s.remove_peer(peer_ip);
+    assert!(!s.rib.opened_without_capabilities.contains(&peer_ip));
 }
 
 /// The mirror case: an Established that is *not* the first event of its
@@ -1956,6 +2052,7 @@ async fn on_established_tracks_route_refresh_when_both_sides_negotiated() {
         local_addr: Some(std::net::IpAddr::V4(
             crate::daemon::tests::INJECTED_LOCAL_V4,
         )),
+        without_capabilities: false,
         updates: None,
     };
 
@@ -1997,6 +2094,7 @@ async fn on_established_does_not_track_route_refresh_when_peer_omits_capability(
         local_addr: Some(std::net::IpAddr::V4(
             crate::daemon::tests::INJECTED_LOCAL_V4,
         )),
+        without_capabilities: false,
         updates: None,
     };
 
@@ -2036,6 +2134,7 @@ async fn on_terminated_clears_route_refresh_peers() {
         local_addr: Some(std::net::IpAddr::V4(
             crate::daemon::tests::INJECTED_LOCAL_V4,
         )),
+        without_capabilities: false,
         updates: None,
     };
 
