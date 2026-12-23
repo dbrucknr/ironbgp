@@ -86,6 +86,14 @@ pub enum Scenario {
     /// is wanted; the new process gets the resulting table. The router must
     /// end with exactly that table.
     SpeakerOutage,
+    /// `--graceful-restart` only: `speaker-outage` with a controller that
+    /// reconciles. Once the new session is Established, and while its initial
+    /// update is still being sent, the controller asks again, one call each,
+    /// for the removals it decided during the outage, which the new process
+    /// never held. ADR-103: each must reach the router before End-of-RIB
+    /// (`judge.gr.reconciled`). Needs a table whose initial update outlasts
+    /// the controller's reaction (`--restart-routes`, some 100,000).
+    OutageReconcile,
     /// The speaker's host is lost: its side of the link goes silent (no
     /// FIN, no RST) and its container is destroyed, for longer than the
     /// Hold Time, so the router's Hold Timer detects it. While it is down
@@ -174,6 +182,7 @@ impl Scenario {
                 | Scenario::PartitionLong
                 | Scenario::RouterRestart
                 | Scenario::SpeakerOutage
+                | Scenario::OutageReconcile
                 | Scenario::HostLoss
                 | Scenario::CorrectedPeer
                 | Scenario::WithdrawStop
@@ -187,7 +196,14 @@ impl Scenario {
     /// runs them.
     #[must_use]
     pub fn needs_graceful_restart(self) -> bool {
-        Self::RESTARTS.contains(&self)
+        Self::RESTARTS.contains(&self) || self == Scenario::OutageReconcile
+    }
+
+    /// Whether the controller reconciles after an outage
+    /// (`judge.gr.reconciled`).
+    #[must_use]
+    pub fn reconciles(self) -> bool {
+        self == Scenario::OutageReconcile
     }
 
     /// The scenarios whose table `--restart-routes` sizes.
@@ -328,7 +344,8 @@ impl Scenario {
             Scenario::ControllerRestart => controller_restart(ctx).await,
             Scenario::Duplicates => duplicates(ctx).await,
             Scenario::Cuts => cuts(ctx).await,
-            Scenario::SpeakerOutage => speaker_outage(ctx).await,
+            Scenario::SpeakerOutage => speaker_outage(ctx, false).await,
+            Scenario::OutageReconcile => speaker_outage(ctx, true).await,
             Scenario::HostLoss => host_loss(ctx).await,
             Scenario::CorrectedPeer => corrected_peer(ctx).await,
             Scenario::WithdrawStop => withdraw_stop(ctx).await,
@@ -388,6 +405,13 @@ impl Ctx<'_> {
     /// Waits until the router reports the session Established in both
     /// families again.
     async fn wait_session(&self, timeout: f64) -> Result<(), String> {
+        self.wait_session_every(timeout, Duration::from_millis(200))
+            .await
+    }
+
+    /// As `wait_session`, asking the router every `every`: shorter for a
+    /// controller that acts the moment the session is up.
+    async fn wait_session_every(&self, timeout: f64, every: Duration) -> Result<(), String> {
         let deadline = now() + timeout;
         loop {
             if self.router.established().await {
@@ -396,7 +420,7 @@ impl Ctx<'_> {
             if now() > deadline {
                 return Err(format!("session not Established again within {timeout} s"));
             }
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            tokio::time::sleep(every).await;
         }
     }
 
@@ -831,7 +855,7 @@ const POOL: [(Family, usize); 2] = [(Family::Ipv4, 1 << 22), (Family::Ipv6, 1 <<
 /// underflows after the speaker is already gone.
 fn min_routes(scenario: Scenario) -> usize {
     match scenario {
-        Scenario::SpeakerOutage | Scenario::HostLoss => 2,
+        Scenario::SpeakerOutage | Scenario::OutageReconcile | Scenario::HostLoss => 2,
         _ => 1,
     }
 }
@@ -1759,7 +1783,15 @@ async fn controller_restart(ctx: &mut Ctx<'_>) -> Result<(), String> {
 /// must end with exactly that table: with Graceful Restart it kept the old
 /// routes stale, and End-of-RIB must take the four away (RFC 4724 §4.2);
 /// without, it dropped everything at the kill and learns the new table.
-async fn speaker_outage(ctx: &mut Ctx<'_>) -> Result<(), String> {
+///
+/// `reconcile` (`outage-reconcile`): once the router reports the new session
+/// Established, the controller asks for each of those removals again, one
+/// `WithdrawOriginatedRoute` each (ADR-082: a single call goes ahead of a
+/// pending batch), for prefixes the new process does not hold (ADR-103,
+/// decision 4). Without it the controller only replays, and the router keeps
+/// the four stale until End-of-RIB (ADR-103, "What a controller that only
+/// replays gets").
+async fn speaker_outage(ctx: &mut Ctx<'_>, reconcile: bool) -> Result<(), String> {
     // Seconds from origination to expiry: past the kill (3 s later) and
     // the new process's start.
     const LIFETIME: f64 = 8.0;
@@ -1789,6 +1821,8 @@ async fn speaker_outage(ctx: &mut Ctx<'_>) -> Result<(), String> {
         gone.push(Req::Withdraw(large(f, n - 1)));
         gone.push(Req::Withdraw(large(f, n - 2)));
     }
+    let mut removed: Vec<Req> = gone.clone();
+    removed.extend(expiring.iter().map(|p| Req::Withdraw(*p)));
     ctx.driver.decide("withdraw-in-outage", gone)?;
     tokio::time::sleep(Duration::from_secs_f64((expires_at - now()).max(0.0))).await;
     ctx.driver.decide(
@@ -1803,6 +1837,15 @@ async fn speaker_outage(ctx: &mut Ctx<'_>) -> Result<(), String> {
             .collect(),
     )?;
     ctx.replay_after_restart("outage").await?;
+    if reconcile {
+        // As soon as the session is up: the stale copies are still at the
+        // router until End-of-RIB.
+        ctx.wait_session_every(120.0, Duration::from_millis(20))
+            .await?;
+        ctx.driver
+            .apply_singly("reconcile-withdraw", removed)
+            .await?;
+    }
     ctx.wait_session(120.0).await?;
     tokio::time::sleep(Duration::from_secs(2)).await;
     for (_, reqs) in churn_step(n4 - 2, n6 - 2, 1, 0) {
