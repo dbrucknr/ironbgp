@@ -9,6 +9,8 @@ use std::num::NonZeroU16;
 use ironbgp_session::message::{Capability, GracefulRestartFamily};
 use ironbgp_types::AfiSafi;
 
+use super::family_gate::Negotiated;
+
 /// RFC 4724 §3: the Restart State ("R") bit of the 4-bit Restart Flags.
 const RESTART_STATE_BIT: u8 = 0x08;
 /// RFC 8538 §2: the Graceful Notification ("N") bit of the Restart Flags.
@@ -144,8 +146,10 @@ pub(crate) struct StaleRouteVerdict {
     pub(crate) ipv6_unicast: StaleRoutes,
 }
 
-/// Decides, from the **newly received** capability alone, what happens to the
-/// stale routes retained from a peer whose session is re-established.
+/// Decides, from the **newly received** OPEN alone, what happens to the stale
+/// routes retained from a peer whose session is re-established: `received` is
+/// its Graceful Restart capability, `negotiated` the families whose routes the
+/// new session can carry.
 ///
 /// RFC 4724 §4.2: "if the "Forwarding State" bit for a specific address family
 /// is not set in the newly received Graceful Restart Capability, or if a
@@ -155,23 +159,33 @@ pub(crate) struct StaleRouteVerdict {
 /// immediately remove all the stale routes from the peer that it is retaining
 /// for that address family."
 ///
+/// A family the session did not negotiate is removed too, whatever the
+/// capability says of it (ADR-XXX, issue #315). RFC 4724 names no such case, but
+/// its reason to keep stale routes is that the peer replaces them and then sends
+/// End-of-RIB. In a family that was not negotiated it can do neither (RFC 5492
+/// §3: "If either peer has not advertised it, the capability cannot be used"),
+/// so nothing would ever confirm the routes.
+///
 /// The previous session's capability plays no part, and neither does the new
 /// Restart Time. RFC 8538 §4 keeps the rule for restarts opened by a
 /// NOTIFICATION. RFC 9494 replaces the F bit with its own for the Long-Lived
 /// period, which this speaker does not implement.
 pub(crate) fn stale_routes_on_reestablishment(
     received: Option<PeerGracefulRestart>,
+    negotiated: Negotiated,
 ) -> StaleRouteVerdict {
     let families = received
         .map(PeerGracefulRestart::families)
         .unwrap_or_default();
-    let verdict = |state| match state {
-        Some(ForwardingState::Preserved) => StaleRoutes::KeepUntilEndOfRib,
-        Some(ForwardingState::NotPreserved) | None => StaleRoutes::Remove,
+    let verdict = |state, negotiated| match state {
+        Some(ForwardingState::Preserved) if negotiated => StaleRoutes::KeepUntilEndOfRib,
+        Some(ForwardingState::Preserved | ForwardingState::NotPreserved) | None => {
+            StaleRoutes::Remove
+        }
     };
     StaleRouteVerdict {
-        ipv4_unicast: verdict(families.ipv4_unicast),
-        ipv6_unicast: verdict(families.ipv6_unicast),
+        ipv4_unicast: verdict(families.ipv4_unicast, negotiated.ipv4_unicast),
+        ipv6_unicast: verdict(families.ipv6_unicast, negotiated.ipv6_unicast),
     }
 }
 
@@ -194,10 +208,37 @@ mod tests {
         }
     }
 
+    /// The verdict with both families negotiated.
     fn verdict(capabilities: &[Capability]) -> (StaleRoutes, StaleRoutes) {
-        let verdict =
-            stale_routes_on_reestablishment(PeerGracefulRestart::from_capabilities(capabilities));
+        verdict_with(capabilities, true, true)
+    }
+
+    fn verdict_with(
+        capabilities: &[Capability],
+        ipv4_unicast: bool,
+        ipv6_unicast: bool,
+    ) -> (StaleRoutes, StaleRoutes) {
+        let verdict = stale_routes_on_reestablishment(
+            PeerGracefulRestart::from_capabilities(capabilities),
+            Negotiated {
+                ipv4_unicast,
+                ipv6_unicast,
+            },
+        );
         (verdict.ipv4_unicast, verdict.ipv6_unicast)
+    }
+
+    /// ADR-XXX: F set keeps a family only if the session negotiated it, each
+    /// family on its own.
+    #[test]
+    fn a_family_not_negotiated_is_removed_whatever_its_f_bit() {
+        let both = [(AfiSafi::IPV4_UNICAST, true), (AfiSafi::IPV6_UNICAST, true)];
+        let caps = [capability(0, 120, &both)];
+        assert_eq!(verdict_with(&caps, true, true), (Keep, Keep));
+        assert_eq!(verdict_with(&caps, true, false), (Keep, Remove));
+        assert_eq!(verdict_with(&caps, false, true), (Remove, Keep));
+        assert_eq!(verdict_with(&caps, false, false), (Remove, Remove));
+        assert_eq!(verdict_with(&[], true, true), (Remove, Remove));
     }
 
     /// RFC 4724 §4.2's three removal conditions, per family: capability not

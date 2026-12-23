@@ -8462,3 +8462,51 @@ and no other takes over here, the session starts again with the full OPEN, as ab
 - A peer that did accept capabilities and then really lost support stays down until its session is
   started again.
 - TCP MD5, GTSM and the hold time are not capabilities and are unaffected.
+
+## ADR-XXX — Stale routes of a family the new session did not negotiate are removed at once
+
+**Date:** 2026-12-23  
+**Status:** Proposed (issue #315)
+
+### Context
+
+RFC 4724 §4.2 removes a family's stale routes when the session is re-established if the F bit "is
+not set in the newly received Graceful Restart Capability, or if a specific address family is not
+included" there, or if the capability is not received at all. A peer can come back with an OPEN that
+passes all three for a family and still not negotiate it: IPv6 unicast listed in Graceful Restart with
+F set, and no Multiprotocol capability for it. The likely causes are a changed configuration, a
+software change, or an OPEN sent after the peer had refused capabilities.
+
+RFC 4724 does not name the case. Its §3 only says that listing IPv4 unicast "does not imply that the
+IPv4 unicast routing information should be carried by using the BGP multiprotocol extensions". RFC
+8538, which updates it, and the errata of both are silent too.
+
+What §4.2 keeps stale routes *for* is that the peer replaces them ("MUST replace the stale routes by
+the routing updates received from the peer") and then sends the End-of-RIB that removes the rest. In
+a family that was not negotiated, neither can happen: RFC 5492 §3, "If either peer has not advertised
+it, the capability cannot be used", and ironbgpd discards that family's routes, withdrawals and
+End-of-RIB (ADR-057). The routes stayed for `stale_route_time` (180 s by default), or with that set
+to `0` until the session was lost again, forwarding to a peer that could not even withdraw them.
+
+### Decision
+
+A family's stale routes are kept at re-establishment only if the F bit says so **and** the new session
+negotiated the family. Otherwise they are removed at once, before the initial table is sent, as for a
+clear F bit (`gr_rules::stale_routes_on_reestablishment`).
+
+"Negotiated" is ADR-055's definition, for both families: IPv4 unicast also when the OPEN lists no
+Multiprotocol capability at all, IPv6 unicast only when it is listed.
+
+### Options considered
+
+- **Keep them until the stale timer.** What happened before, and what §4.2 says if read by its three
+  conditions alone. The F bit does claim that forwarding was preserved, so traffic may go on working
+  for that time, but nothing can confirm a route or take a wrong one back.
+- **Refuse the session.** No RFC asks for it, and the family that was negotiated would suffer.
+
+### Consequences
+
+- A peer that drops a family while it restarts loses that family's routes here when it returns, not
+  up to three minutes later. If it was a mistake, traffic on them stops earlier than before.
+- The same holds for IPv4 unicast toward a peer that comes back listing other families only.
+- The log line for the re-establishment gives the verdict per family, as for a clear F bit.

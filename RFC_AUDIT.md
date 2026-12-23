@@ -639,6 +639,7 @@ The clauses:
 | F bit set ⇒ keep until End-of-RIB | Confirmed correct | same |
 | Only the last capability instance counts | Confirmed correct | `only_the_last_capability_instance_decides` |
 | One `<AFI, SAFI>` twice in one capability | **No RFC rule.** RFC 4724 §3 and RFC 5492 §4 speak of repeated capabilities, not repeated tuples. Local choice: preserved only if every entry sets the F bit | `conflicting_entries_for_one_family_remove_its_routes` |
+| Family included with F set, but the new session did not negotiate it (added 2026-12-23, issue #315) | **No RFC rule.** RFC 4724, RFC 8538 and their errata do not name it. Local choice (ADR-XXX): removed at once, as nothing in that family can be refreshed or ended by End-of-RIB. Before, the stale timer was the only bound | `a_family_the_new_session_did_not_negotiate_is_removed` |
 | RFC 9494 Long-Lived Graceful Restart (its own F bit, for the LLGR period) | Not implemented; no effect on this rule | — |
 
 The `gr_phase2` fixtures re-established with the F bit clear and asserted that the routes were still
