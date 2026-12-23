@@ -206,6 +206,19 @@ pub(super) struct FirstOpenForwarding {
 }
 
 impl FirstOpenForwarding {
+    /// Whether a first OPEN may set F, however the replay hold ends: then a
+    /// peer may still hold an earlier process's routes stale, and a first
+    /// session's window for their withdrawals opens (#703, ADR-103).
+    ///
+    /// Decided at start, not per session: with `replayed` preserved and the
+    /// hold ended by its timeout, the OPEN sent F = 0, the peer removed its
+    /// stale routes at once (RFC 4724 §4.2), and the window opens all the
+    /// same. That is harmless: a withdrawal of a route the peer does not hold
+    /// removes nothing (RFC 4271 §9), and the window's bound limits them.
+    pub(super) fn may_preserve(self) -> bool {
+        [self.otherwise, self.replayed].contains(&ForwardingState::Preserved)
+    }
+
     pub(super) fn for_replay(self, replay: Replay) -> ForwardingState {
         match replay {
             Replay::CompletedBeforeSessions => self.replayed,
@@ -267,6 +280,33 @@ impl EstablishedPeers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #703: a first session's window opens if either way the hold can end
+    /// lets the first OPEN set F, including `replayed` alone with the hold
+    /// then ended by its timeout (F = 0 sent): harmless, and pinned here.
+    #[test]
+    fn a_first_window_opens_if_either_end_of_the_hold_may_set_f() {
+        use ForwardingState::{NotPreserved, Preserved};
+        for (otherwise, replayed, opens) in [
+            (NotPreserved, NotPreserved, false),
+            (NotPreserved, Preserved, true),
+            (Preserved, NotPreserved, true),
+            (Preserved, Preserved, true),
+        ] {
+            let f = FirstOpenForwarding {
+                otherwise,
+                replayed,
+            };
+            assert_eq!(f.may_preserve(), opens, "{f:?}");
+            // The timeout case: the OPEN sent F = 0, yet the window opens.
+            if (otherwise, replayed) == (NotPreserved, Preserved) {
+                assert_eq!(
+                    f.for_replay(Replay::NotCompletedBeforeSessions),
+                    NotPreserved
+                );
+            }
+        }
+    }
 
     #[test]
     fn nothing_is_preserved_before_the_first_established_session() {

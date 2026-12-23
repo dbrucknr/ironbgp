@@ -999,7 +999,8 @@ pub(crate) enum PrefixDecision {
 /// Returns what should be sent without transmitting anything — callers batch
 /// decisions, and the outbound pump (`daemon::pump`) sends them.
 ///
-/// Every send path decides through this function (or [`propagate_prefix_v6`]),
+/// Every send path decides by these rules (through [`propagate_prefix_replacing`]
+/// or its IPv6 counterpart, which return the replaced route as well),
 /// so the rules for excluding a route from a peer's Adj-RIB-Out belong here. An
 /// excluded route that was advertised before yields a `Withdraw` (RFC 4271
 /// §9.1.3). `rr_clients` is the reflector's client set (RFC 4456 §6), empty
@@ -1010,6 +1011,13 @@ pub(crate) enum PrefixDecision {
 /// immediately without touching `loc_rib`/`adj_rib_out`/`export_policy` at
 /// all — nothing is written until the gate genuinely opens, so there is
 /// nothing to reconcile once it does (see `daemon/deferral.rs`).
+///
+/// Outside tests, every caller takes [`propagate_prefix_replacing`], whose
+/// replaced route the MRAI gate needs to hold an announcement back (#180).
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "every send path needs the replaced route (#180)")
+)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn propagate_prefix(
     nlri: Nlri<Ipv4Addr>,
@@ -1717,6 +1725,9 @@ pub(crate) trait OutboundDecision {
     /// The "send nothing" decision for a prefix.
     fn no_change(nlri: Nlri<Self::Addr>) -> Self;
 
+    /// The withdrawal of a prefix.
+    fn withdraw(nlri: Nlri<Self::Addr>) -> Self;
+
     /// The destination this decision was made for, whatever it changes.
     fn prefix(&self) -> Nlri<Self::Addr>;
 
@@ -1757,6 +1768,10 @@ impl OutboundDecision for PrefixDecision {
         Self::NoChange(nlri)
     }
 
+    fn withdraw(nlri: Nlri<Ipv4Addr>) -> Self {
+        Self::Withdraw(nlri)
+    }
+
     fn prefix(&self) -> Nlri<Ipv4Addr> {
         match self {
             Self::Announce(route) => route.nlri,
@@ -1786,6 +1801,10 @@ impl OutboundDecision for PrefixDecisionV6 {
 
     fn no_change(nlri: Nlri<Ipv6Addr>) -> Self {
         Self::NoChange(nlri)
+    }
+
+    fn withdraw(nlri: Nlri<Ipv6Addr>) -> Self {
+        Self::Withdraw(nlri)
     }
 
     fn prefix(&self) -> Nlri<Ipv6Addr> {
@@ -1828,6 +1847,10 @@ impl OutboundDecision for PrefixDecisionV6 {
 /// `NEXT_HOP`, which RFC 4271 §6.3 requires to be "a valid IP host address").
 ///
 /// `deferred` — see [`propagate_prefix`]'s doc comment; same semantics.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "every send path needs the replaced route (#180)")
+)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn propagate_prefix_v6(
     nlri: Nlri<Ipv6Addr>,
