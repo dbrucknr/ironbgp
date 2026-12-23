@@ -378,6 +378,10 @@ pub(crate) enum Mutant {
     /// The MRAI stamp is taken when an announcement is decided, not when its
     /// UPDATE is handed to the session (Codex review of #180).
     MraiStampsAtDecision,
+    /// A ROUTE-REFRESH's repeat of the route a peer holds starts the MRAI
+    /// interval again, so a change held meanwhile waits for as long as the
+    /// peer keeps asking.
+    MraiResendRestartsInterval,
     // daemon/stale_window.rs
     /// The window for stale withdrawals opens whatever our own OPEN says of
     /// Graceful Restart: only the peer's capability and the F bit count.

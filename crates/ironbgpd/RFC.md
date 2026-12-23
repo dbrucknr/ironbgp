@@ -243,7 +243,10 @@ Graceful Restart paths (`gr.rs`: `repropagate_peer_prefixes_v4`/`_v6`,
 ROUTE-REFRESH, an export re-evaluation). So each records what it announced, and a change
 after it is held, and each holds a change to a route the peer holds that was announced
 less than the interval ago. A ROUTE-REFRESH then re-sends the route the peer holds, and
-the change follows when the interval ends. Before, only the first of these paths was
+the change follows when the interval that held it ends, however often the peer asks: a
+repeat of the route it holds does not start the interval again while a change waits, so the
+change may follow the repeat by less than the interval (recorded in ADR-091;
+`refreshes_do_not_postpone_a_held_change`, control `MraiResendRestartsInterval`). Before, only the first of these paths was
 gated, and the others were neither held nor recorded; this was a defect, not a recorded
 exception (the owner's decision of 2026-12-21, after §9.2.1.1 was read again and no
 amending RFC was found). Withdrawals on every path still bypass the gate (the deviation

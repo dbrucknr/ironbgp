@@ -6547,11 +6547,9 @@ the session ends (`MraiTracker::remove_peer`). Tests: `daemon::mrai_all_paths_te
 taken when the gate passed an announcement. A decision can wait in a full session queue: decided
 at 0, sent at 31 s, its change at 31 s then went at once toward a 30 s peer, two UPDATEs for the
 destination 0 s apart. §9.2.1.1 measures between "UPDATE messages sent", so the stamp is now taken
-where the pump hands the UPDATE to the session (`MraiTracker::sent`), on every path; a hold still
-waiting for the destination moves its end with it. The gate only reads the stamp. A consequence:
+where the pump hands the UPDATE to the session (`MraiTracker::sent`), on every path. The gate only reads the stamp. A consequence:
 two routes selected before either is sent are one UPDATE, of the last, at once, since no UPDATE
-was sent before it; and a ROUTE-REFRESH's re-send of the held route restarts the interval, so the
-held change follows an interval after the re-send. Each announcement sent now searches the stamps
+was sent before it. Each announcement sent now searches the stamps
 once more (`mrai_gate_cost_tests`). A walk's step that makes a hold now wakes the event loop
 for its release, as a change's does (#721 review: a re-evaluation's hold waited for the 1 s
 heartbeat). No path now leaves an unsent route under a stamp inside its interval, so the release
@@ -6563,6 +6561,20 @@ a_decision_sent_after_an_expiry_starts_the_interval`, with invariant 10 now meas
 send; `mrai_timing_tests::a_reevaluation_late_in_the_interval_is_released_at_its_end`, through the
 event loop. Controls: `MraiStampsAtDecision` (`control_a_stamp_at_the_decision_is_caught`, the
 model case) and `MraiLoopNotWoken` (`control_an_unwoken_loop_after_a_walk_is_caught`).
+
+*A repeat does not postpone a held change (2026-12-23, #721 review).* The first version of the
+above had a ROUTE-REFRESH's re-send start the interval again and move the end of a hold with it, so
+a peer with a 30 s interval that asked every 20 s was never sent the change. §9.2.1.1: "the last
+route selected SHALL be advertised at the end of MinRouteAdvertisementIntervalTimer". While a change
+is held, a re-send of the route the peer holds now moves neither the stamp nor the hold, and the
+change goes when the interval that held it ends. It can so follow the repeat by less than the
+interval. That is a recorded deviation from the section's "separated by at least", which RFC 2918
+§4's re-advertisement on request already is: the repeat is itself sent inside the interval, and
+says nothing new. The other ways were rejected: leaving a held prefix out of the refresh would leave
+the peer's request unanswered for it, and sending the change with the refresh would let a peer's
+requests bypass the interval. With no change held, a re-send still starts the interval. Test:
+`mrai_all_paths_tests::refreshes_do_not_postpone_a_held_change`; control
+`MraiResendRestartsInterval`.
 
 *Not covered, with ADR-103:* toward a peer with an interval, a replay after a restart that
 changes a route the table dump already sent is held. The peer gets the older version first, its

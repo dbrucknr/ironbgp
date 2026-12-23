@@ -19,7 +19,9 @@ default, nothing changes. ADR-091 amended.
 The interval also starts where the UPDATE is handed to the session, not at the decision (Codex
 review): a decision that waited in a full queue past the interval, and changed again once sent,
 went at once, two UPDATEs for the destination less than the interval apart. Two routes selected
-before either goes are one UPDATE of the last; a ROUTE-REFRESH's re-send restarts the interval. A
+before either goes are one UPDATE of the last. A ROUTE-REFRESH's re-send does not postpone a held
+change, however often the peer asks (`refreshes_do_not_postpone_a_held_change`, control
+`MraiResendRestartsInterval`). A
 re-evaluation's or ROUTE-REFRESH's hold now wakes the event loop for its release, instead of waiting
 for the next 1 s heartbeat.
 

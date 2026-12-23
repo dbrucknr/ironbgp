@@ -81,13 +81,13 @@ pub(crate) struct MraiTracker<A: IpAddress> {
     /// held destination and no other: a hold is entered with its end when it
     /// is made, and its entry removed when it is released or cancelled
     /// ([`cancel_pending`](Self::cancel_pending), [`remove_peer`](Self::remove_peer)).
-    /// A hold's end moves only in [`end_hold`](Self::end_hold) and
-    /// [`sent`](Self::sent), with its entry (the stamp it is measured from
-    /// moves only when an announcement goes, which moves the end with it, or
-    /// a withdrawal clears it, which cancels the hold). The first key is then the first true
-    /// release, and the index cannot outgrow the holds however often a
-    /// destination is cancelled and held again (#576 review: before, each
-    /// such cycle left an entry behind).
+    /// A hold's end moves only in [`end_hold`](Self::end_hold), with its entry
+    /// (the stamp it is measured from does not move while it waits
+    /// ([`sent`](Self::sent)), and a withdrawal, which clears the stamp,
+    /// cancels the hold). The first key is then the first true release, and the
+    /// index cannot outgrow the holds however often a destination is cancelled
+    /// and held again (#576 review: before, each such cycle left an entry
+    /// behind).
     releases: BTreeMap<(MraiInstant, IpAddr), HashSet<Nlri<A>>>,
     /// Destinations newly held back, ever: read before and after a pass to
     /// count that pass's holds.
@@ -344,9 +344,14 @@ impl<A: IpAddress> MraiTracker<A> {
 
     /// An UPDATE announcing `nlri` was handed to `peer`'s session at `now`:
     /// the moment §9.2.1.1's interval is measured from ("Two UPDATE messages
-    /// sent"), recorded only for a peer with an `interval`. A hold waiting
-    /// for the destination now ends `interval` after it, and its release
-    /// entry moves with it.
+    /// sent"), recorded only for a peer with an `interval`.
+    ///
+    /// Not while a change to `nlri` is held: the UPDATE then repeats the route
+    /// the peer holds (a ROUTE-REFRESH, RFC 2918 §4), and neither the stamp
+    /// nor the hold moves. "The last route selected SHALL be advertised at the
+    /// end of MinRouteAdvertisementIntervalTimer": were each repeat to start
+    /// the interval again, a peer that asks more often than its interval would
+    /// never be sent the change.
     pub(crate) fn sent(
         &mut self,
         peer: IpAddr,
@@ -357,19 +362,21 @@ impl<A: IpAddress> MraiTracker<A> {
         if interval.is_zero() || stamps_at_decision() {
             return;
         }
+        let held = self.is_pending(peer, &nlri);
+        if held && !resend_restarts_interval() {
+            return;
+        }
         let stamps = self.last_sent.entry(peer).or_default();
         match stamps.get_mut(&nlri) {
             Some(at) => *at = now,
             // Just looked for: stored without looking again.
             None => stamps.insert_absent(nlri, now),
         }
-        let end = now + interval;
-        let Some(hold) = self.pending.get_mut(&peer).and_then(|p| p.get_mut(&nlri)) else {
-            return;
-        };
-        let was = std::mem::replace(&mut hold.end, end);
-        self.unindex(was, peer, &nlri);
-        self.releases.entry((end, peer)).or_default().insert(nlri);
+        #[cfg(test)]
+        if held {
+            // `Mutant::MraiResendRestartsInterval`: the hold's end moves too.
+            self.end_hold(peer, &nlri, now + interval);
+        }
     }
 
     /// When `nlri`'s interval toward `peer` ends, if it has not yet.
@@ -609,6 +616,16 @@ fn stamps_at_decision() -> bool {
     ]
     .into_iter()
     .any(super::mutants::active);
+    #[cfg(not(test))]
+    false
+}
+
+/// `Mutant::MraiResendRestartsInterval` (test builds only): a repeat of the
+/// route the peer holds starts the interval again, and moves the end of a
+/// hold waiting for it.
+fn resend_restarts_interval() -> bool {
+    #[cfg(test)]
+    return super::mutants::active(super::mutants::Mutant::MraiResendRestartsInterval);
     #[cfg(not(test))]
     false
 }

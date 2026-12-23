@@ -589,3 +589,71 @@ fn control_a_stamp_at_the_decision_is_caught() {
         );
     }
 }
+
+// ── A ROUTE-REFRESH does not postpone a held change ──────────────────────────
+//
+// §9.2.1.1: "the last route selected SHALL be advertised at the end of
+// MinRouteAdvertisementIntervalTimer." The interval that holds a change is the
+// one running when it was held. A ROUTE-REFRESH re-sends the route B holds
+// (RFC 2918 §4), as often as B asks: were each re-send to start the interval
+// again, a B that asks more often than its interval would never get the change.
+
+/// A's route goes to B at 0 s; at 5 s it changes, and is held. B asks for a
+/// ROUTE-REFRESH every 10 s, at 10, 20 s and so on. Expected: the old route
+/// again at 10 and 20 s, the change at 30 s and not before, then the change
+/// again at each refresh. The change's own UPDATE starts the next interval:
+/// one made at 35 s goes at 60 s.
+async fn refreshes_during_a_hold() -> Result<(), String> {
+    let (mut state, mut rx) = limited();
+    let start = tokio::time::Instant::now();
+    feed(&mut state, PEER_A, up(&[AS_A]));
+    feed(&mut state, PEER_C, up(&[AS_C, 65300]));
+    if !to_b(&mut state, &mut rx).each(false) {
+        return Err("A's route first".into());
+    }
+    for second in 1..=60_u64 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(second));
+        match second {
+            // C's route becomes the best: the change.
+            5 => feed(&mut state, PEER_A, up(&[AS_A, 65100, 65101])),
+            // And A's again.
+            35 => feed(&mut state, PEER_A, up(&[AS_A])),
+            _ => {}
+        }
+        // The event loop's release of what is due.
+        state.flush_mrai_pending();
+        let released = to_b(&mut state, &mut rx);
+        let expected = match second {
+            30 => released.each(true),
+            60 => released.each(false),
+            _ => released.none(),
+        };
+        if !expected {
+            return Err(format!("released at {second} s: {released:?}"));
+        }
+        if second % 10 == 0 {
+            refresh(&mut state);
+            let resent = to_b(&mut state, &mut rx);
+            // What B holds: C's route from 30 s to 60 s.
+            if !resent.each((30..60).contains(&second)) {
+                return Err(format!("refresh at {second} s: {resent:?}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn refreshes_do_not_postpone_a_held_change() {
+    refreshes_during_a_hold().await.unwrap();
+}
+
+/// Negative control: a repeat that starts the interval again postpones the
+/// change past its end.
+#[tokio::test(start_paused = true)]
+async fn control_a_repeat_that_restarts_the_interval_is_caught() {
+    let _on = activate(Mutant::MraiResendRestartsInterval);
+    let why = refreshes_during_a_hold().await.expect_err("caught");
+    assert!(why.starts_with("released at 30 s: Sent { v4: []"), "{why}");
+}
