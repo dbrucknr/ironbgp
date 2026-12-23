@@ -8527,8 +8527,8 @@ step in place.
 
 ## ADR-110 — Stale routes of a family the new session did not negotiate are removed at once
 
-**Date:** 2026-12-23  
-**Status:** Proposed (issue #315)
+**Date:** 2026-12-23
+**Status:** Accepted (owner decision 2026-12-23; issue #315).
 
 ### Context
 
@@ -8547,8 +8547,9 @@ What §4.2 keeps stale routes *for* is that the peer replaces them ("MUST replac
 the routing updates received from the peer") and then sends the End-of-RIB that removes the rest. In
 a family that was not negotiated, neither can happen: RFC 5492 §3, "If either peer has not advertised
 it, the capability cannot be used", and ironbgpd discards that family's routes, withdrawals and
-End-of-RIB (ADR-057). The routes stayed for `stale_route_time` (180 s by default), or with that set
-to `0` until the session was lost again, forwarding to a peer that could not even withdraw them.
+End-of-RIB (ADR-057). The routes stayed for `stale_route_time` (180 s by default). With that set to
+`0` nothing bounded it: with the N bit exchanged (RFC 8538), even losing the session again could
+keep them. All that time they forwarded to a peer that could not even withdraw them.
 
 ### Decision
 
@@ -8564,11 +8565,16 @@ Multiprotocol capability at all, IPv6 unicast only when it is listed.
 - **Keep them until the stale timer.** What happened before, and what §4.2 says if read by its three
   conditions alone. The F bit does claim that forwarding was preserved, so traffic may go on working
   for that time, but nothing can confirm a route or take a wrong one back.
+- **Keep them, but always for a bounded time.** RFC 8538 §4.1 lets an operator disable the timer, so
+  this would be a local rule too, and wrong routes would still stay for up to that time.
 - **Refuse the session.** No RFC asks for it, and the family that was negotiated would suffer.
 
 ### Consequences
 
 - A peer that drops a family while it restarts loses that family's routes here when it returns, not
-  up to three minutes later. If it was a mistake, traffic on them stops earlier than before.
+  up to three minutes later. If it was a mistake that another restart would have corrected within
+  that time, traffic on them now stops where it might have been carried through.
+- By their sources, BIRD, FRR and GoBGP also remove such routes at once (read by a reviewer on
+  2026-12-23, not tested against them).
 - The same holds for IPv4 unicast toward a peer that comes back listing other families only.
 - The log line for the re-establishment gives the verdict per family, as for a clear F bit.

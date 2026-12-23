@@ -41,6 +41,7 @@ use super::last_feasible_tests::{
 };
 use super::{DaemonState, build_local_capabilities};
 use crate::blackhole::BlackholeScope;
+use crate::config::StaleRouteTime;
 use crate::daemon::tests::RecordingFib;
 
 const ROUTE_V4: &str = "10.0.0.0/8";
@@ -397,6 +398,51 @@ fn a_family_negotiated_again_later_is_learned_afresh() {
     let route = state.adj_ribs_in_v6[&a()].get(&p6(ROUTE_V6)).unwrap();
     assert_eq!(route.staleness, Staleness::Fresh);
     assert!(state.rib.loc_rib_v6.best(&p6(ROUTE_V6)).is_some());
+}
+
+/// Where the routes would be kept longest: no stale timer (`stale_route_time =
+/// 0`, RFC 8538 §4.1's "option to disable the timer"), and the N bit exchanged,
+/// so that a session lost again by a NOTIFICATION does not remove what is
+/// stale already. They still go when the session comes back without the family.
+#[test]
+fn a_family_not_negotiated_is_removed_with_the_timer_disabled_and_the_n_bit() {
+    let (mut state, mut receivers, fib) = announced();
+    state.config_capabilities =
+        build_local_capabilities(LOCAL_AS, 120, LocalRestartBits::RE_ESTABLISHING, None);
+    state.set_stale_route_time(a(), StaleRouteTime::from(0));
+    let mut n_bit = listing(Listed::FSet, Listed::FSet);
+    if let Capability::GracefulRestart { restart_flags, .. } = &mut n_bit {
+        *restart_flags = 0x04;
+    }
+    let lose = |state: &mut DaemonState| {
+        let cease = NotificationMessage {
+            error: NotificationError::Cease(CeaseError::AdministrativeReset),
+            data: vec![],
+        };
+        state.on_terminated(a(), TerminationReason::Notification(cease), false);
+    };
+    drop_a(&mut state);
+    reestablish(&mut state, std::slice::from_ref(&n_bit));
+    lose(&mut state);
+    reestablish(&mut state, std::slice::from_ref(&n_bit));
+    lose(&mut state);
+    sent_to(&mut state, &mut receivers, PEER_B);
+    for prefix in [ROUTE_V6, HOLE_V6] {
+        let route = state.adj_ribs_in_v6[&a()].get(&p6(prefix));
+        let staleness = route.map(|r| r.staleness);
+        assert_eq!(
+            staleness,
+            Some(Staleness::GrStale),
+            "precondition: {prefix}"
+        );
+    }
+    assert_eq!(state.gr.next_stale_deadline(), None, "precondition");
+
+    reestablish_with(&mut state, &[AfiSafi::IPV4_UNICAST], &[n_bit]);
+
+    let to_b = sent_to(&mut state, &mut receivers, PEER_B);
+    assert_kept_v4(&state, &fib, &to_b, "negotiated");
+    assert_removed_v6(&state, &fib, &to_b, "not negotiated");
 }
 
 /// RFC 4724 §3 ties the F bit to its own `<AFI, SAFI>`: an F bit set for
