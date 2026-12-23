@@ -665,7 +665,10 @@ async fn idle_hold_reconnect_is_stopped_when_batch_ends_in_notification() {
 
     let b_commands = drain_commands(&mut b);
     assert!(
-        matches!(b_commands.as_slice(), [SessionCommand::AutomaticStop(_)]),
+        matches!(
+            b_commands.as_slice(),
+            [SessionCommand::AutomaticStop { .. }]
+        ),
         "precondition: the batch must end on the NOTIFICATION path, got {b_commands:?}"
     );
     assert!(

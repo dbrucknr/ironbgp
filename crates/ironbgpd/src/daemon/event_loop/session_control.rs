@@ -5,7 +5,7 @@ use std::net::IpAddr;
 
 use ironbgp_session::{
     message::{CeaseError, NotificationError, NotificationMessage},
-    transport::{SessionCommand, TerminationReason},
+    transport::{SessionCommand, TerminationReason, UpdateSender},
 };
 
 use super::StopSenders;
@@ -171,17 +171,31 @@ pub(super) fn hold_down(subcode: CeaseError) -> SessionCommand {
     })
 }
 
-/// The command for a NOTIFICATION that `on_route_update` asks for.
+/// The command for a NOTIFICATION that `on_route_update` asks for, on an
+/// UPDATE from `peer`'s session as the daemon knows it now.
 ///
 /// After a maximum-prefix CEASE the session stays stopped: the daemon starts it
 /// again itself if `max_prefixes_restart` is set, and otherwise only an
-/// operator does. Any other (an UPDATE error) reconnects by itself.
-pub(super) fn route_reset(notification: NotificationMessage) -> SessionCommand {
+/// operator does. It holds whatever connection the session has by then.
+///
+/// Any other (an UPDATE error) reconnects by itself, and names the session it
+/// is for: the daemon may be reading this UPDATE after that session has ended
+/// and another is up, which must not be reset for it (issue #173). Events come
+/// in order, so the queue adopted from the last `Established` is that of the
+/// session the UPDATE came on. `None` if the peer has no queue: it is gone.
+pub(super) fn route_reset(
+    s: &DaemonState,
+    peer: IpAddr,
+    notification: NotificationMessage,
+) -> Option<SessionCommand> {
     if is_max_prefix_cease(&notification) {
-        SessionCommand::Notification(notification)
-    } else {
-        SessionCommand::AutomaticStop(notification)
+        return Some(SessionCommand::Notification(notification));
     }
+    let session = UpdateSender(s.update_senders.get(&peer)?.clone());
+    Some(SessionCommand::AutomaticStop {
+        session,
+        notification,
+    })
 }
 
 /// Sends `command` to `peer`'s session, if it still has one.

@@ -242,6 +242,9 @@ mod route_refresh_tests;
 // Issue #203: which session losses retain routes, by RFC 8538 "N" bit.
 #[cfg(test)]
 mod gr_notification_tests;
+// Issue #173: a reset decided on late does not end the session after.
+#[cfg(test)]
+mod late_reset_tests;
 // Issue #181: still-stale routes on a consecutive restart.
 #[cfg(test)]
 mod gr_consecutive_restart_tests;
