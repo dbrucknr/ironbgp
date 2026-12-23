@@ -976,7 +976,9 @@ async fn one_listener_down_is_degraded() {
 #[tokio::test]
 async fn a_metrics_listener_that_cannot_be_bound_is_degraded() {
     let (_taken, port) = taken_loopback_port();
-    let daemon = start(config_with(&ports(), &format!("metrics_port = {port}")));
+    // Started again if its other ports are taken: only the metrics port is to
+    // be lost.
+    let (daemon, _) = start_tuned(&format!("metrics_port = {port}"), |_| {}).await;
     let report = daemon.ready().await;
     assert!(degraded(&report, "metrics_exporter_down"), "{report:?}");
     assert!(report.live);

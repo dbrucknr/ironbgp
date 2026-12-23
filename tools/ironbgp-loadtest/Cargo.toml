@@ -64,6 +64,8 @@ tonic-prost-build = "0.14"
 [dev-dependencies]
 # The mock RTR cache is checked against the daemon's own RTR client.
 ironbgp-rpki = { workspace = true }
+# The kernel's CPU clock, which `headtohead`'s CPU reader is checked against.
+nix = { version = "0.31", default-features = false, features = ["time"] }
 # Paused time, for the harness's deadline tests.
 tokio = { workspace = true, features = ["test-util"] }
 

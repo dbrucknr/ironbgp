@@ -1873,6 +1873,7 @@ dependencies = [
  "ironbgp-rpki",
  "ironbgp-session",
  "ironbgp-types",
+ "nix 0.31.3",
  "prost",
  "prost-types",
  "serde",

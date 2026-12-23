@@ -1550,23 +1550,53 @@ fn render(results: &[Outcome], failures: &[Failure], runs: u32, cooling: &Coolin
 mod tests {
     use super::*;
 
-    /// A process that burns CPU is charged for it: a shell spinning for
-    /// 0.5 s of wall time on an idle core reports at least 0.3 s, and its
-    /// figure grows while it spins.
+    /// This process's CPU time by the kernel's own clock for it.
+    fn cpu_clock() -> f64 {
+        use nix::time::{ClockId, clock_gettime};
+        let t = clock_gettime(ClockId::CLOCK_PROCESS_CPUTIME_ID)
+            .expect("clock_gettime(CLOCK_PROCESS_CPUTIME_ID)");
+        Duration::from(t).as_secs_f64()
+    }
+
+    /// `read`, for this process, lies between the CPU clock just before it
+    /// and just after, less what whole ticks leave out: before and after
+    /// burning 0.3 s of CPU. No wall time is read: on a busy machine the burn
+    /// takes longer, and the figures are the same.
+    fn reads_the_cpu_burned(read: impl Fn(u32) -> Option<f64>) -> Result<(), String> {
+        // User and system time are each cut to a 10 ms tick.
+        const TICKS: f64 = 0.02;
+        let check = |when: &str| {
+            let before = cpu_clock();
+            let got = read(std::process::id()).ok_or("unreadable")?;
+            let after = cpu_clock();
+            if got < before - TICKS || got > after {
+                return Err(format!(
+                    "{when}: read {got} s, the CPU clock {before} to {after} s"
+                ));
+            }
+            Ok(after)
+        };
+        let start = check("before the burn")?;
+        while cpu_clock() < start + 0.3 {
+            std::hint::spin_loop();
+        }
+        check("after the burn").map(|_| ())
+    }
+
     #[test]
     fn proc_cpu_reports_cpu_a_process_burned() {
-        let mut child = std::process::Command::new("sh")
-            .args(["-c", "while :; do :; done"])
-            .spawn()
-            .expect("sh");
-        std::thread::sleep(Duration::from_millis(100));
-        let early = proc_cpu(child.id()).expect("readable");
-        std::thread::sleep(Duration::from_millis(400));
-        let late = proc_cpu(child.id()).expect("readable");
-        child.kill().expect("kill");
-        child.wait().expect("wait");
-        assert!(late >= 0.3, "spun 0.5 s, charged {late} s");
-        assert!(late > early, "{early} s then {late} s");
+        reads_the_cpu_burned(proc_cpu).unwrap();
+    }
+
+    /// Negative controls: a reader stuck at its first figure, and one that
+    /// takes a tick for 1 ms, each fail the check.
+    #[test]
+    fn a_wrong_cpu_reader_is_caught() {
+        let first = std::cell::OnceCell::new();
+        let stuck = reads_the_cpu_burned(|pid| *first.get_or_init(|| proc_cpu(pid))).unwrap_err();
+        assert!(stuck.starts_with("after the burn"), "{stuck}");
+        // Before the burn or after it: this process may have used CPU already.
+        reads_the_cpu_burned(|pid| proc_cpu(pid).map(|s| s / 10.0)).unwrap_err();
     }
 
     fn outcome(daemon: &str, peers: usize, secs: u64) -> Outcome {
