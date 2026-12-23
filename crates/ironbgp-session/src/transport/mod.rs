@@ -457,15 +457,27 @@ pub enum SessionCommand {
     /// [`SessionEvent::Retired`] that follows reports
     /// [`NotificationDelivery::NotOwed`] when nothing was sent.
     StopForRestart(crate::message::NotificationMessage),
-    /// Reset an Established session on the caller's own authority: send the
-    /// NOTIFICATION, drop the connection, and reconnect after
-    /// [`SessionConfig::connect_retry_time`]. Ignored in other states.
+    /// Reset one Established session on the caller's own authority: send the
+    /// NOTIFICATION, drop the connection, and reconnect after the
+    /// `IdleHoldTimer` ([`SessionConfig::idle_hold`]).
+    ///
+    /// `session` names the session by its UPDATE queue, the
+    /// [`SessionInfo::updates`] of its [`SessionEvent::Established`]. The
+    /// queue is closed when that session ends, and the command is then
+    /// ignored: a caller acts on events it may have read late, and what it
+    /// learned from one connection is no reason to drop the next (issue
+    /// #173). So it is never applied before Established, although
+    /// [`FsmInput::AutomaticStop`] is defined there: a connection still being
+    /// set up is always a later one than any session that can be named.
     ///
     /// For RFC 4271 §8.1.2 `AutomaticStop` conditions that should be retried
     /// and UPDATE errors the caller detects (§8.2.2 Event 28). To keep the
     /// session down, as after a maximum-prefix limit, use
     /// [`Self::Notification`]. See [`FsmInput::AutomaticStop`].
-    AutomaticStop(crate::message::NotificationMessage),
+    AutomaticStop {
+        session: UpdateSender,
+        notification: crate::message::NotificationMessage,
+    },
     /// An inbound TCP connection from this peer was accepted by the daemon's
     /// BGP listener.  The session applies RFC 4271 §6.8 collision detection
     /// and either adopts the incoming connection or discards it.
@@ -1175,8 +1187,8 @@ impl<T: BgpTransport> Session<T> {
                 }
             });
             // A teardown this side chose — `ManualStop`, `NotificationToSend`,
-            // or an `AutomaticStop` that applies (it is ignored outside
-            // Established) — must close any staged/pending collision
+            // or an `AutomaticStop` (which this task only ever gives the FSM
+            // in Established) — must close any staged/pending collision
             // candidate outright, whatever state the FSM ends up in. All three
             // land in Idle, exactly like `HoldTimerExpired` or a NOTIFICATION
             // from the peer, so `try_resolve_pending_candidate` cannot tell
@@ -1538,7 +1550,23 @@ impl<T: BgpTransport> Session<T> {
                 }
                 Some(input)
             }
-            Some(SessionCommand::AutomaticStop(msg)) => Some(FsmInput::AutomaticStop(msg)),
+            Some(SessionCommand::AutomaticStop {
+                session,
+                notification,
+            }) => {
+                // This task closes the queue as the session it names ends, so
+                // an open one means that session is Established now.
+                if session.0.is_closed() {
+                    tracing::debug!(
+                        peer = %self.config.peer_addr,
+                        state = ?self.fsm.state(),
+                        error = ?notification.error,
+                        "ignoring a reset meant for a session that has ended"
+                    );
+                    return None;
+                }
+                Some(FsmInput::AutomaticStop(notification))
+            }
             // `None` when the incoming connection is rejected or staged.
             Some(SessionCommand::IncomingConnection(stream)) => {
                 self.handle_incoming_connection(stream)
@@ -4528,14 +4556,17 @@ mod tests {
         let (mut handle, mut peers, _listener) = spawn_with_failing_notifications(90).await;
         handle.start().await;
         let mut peer = next_peer(&mut peers).await;
-        complete_handshake(&mut handle, &mut peer, peer_open()).await;
+        let updates = complete_handshake(&mut handle, &mut peer, peer_open()).await;
 
         handle
             .stop_sender()
-            .send(SessionCommand::AutomaticStop(NotificationMessage {
-                error: NotificationError::Cease(CeaseError::OutOfResources),
-                data: vec![],
-            }))
+            .send(SessionCommand::AutomaticStop {
+                session: super::UpdateSender(updates),
+                notification: NotificationMessage {
+                    error: NotificationError::Cease(CeaseError::OutOfResources),
+                    data: vec![],
+                },
+            })
             .await
             .unwrap();
 
@@ -6798,7 +6829,9 @@ mod tests {
             .await
             .expect("timed out waiting for Established")
             .expect("session channel closed before Established");
-        assert!(matches!(event, SessionEvent::Established(_)));
+        let SessionEvent::Established(info) = event else {
+            panic!("expected Established, got {event:?}");
+        };
 
         // The candidate has not sent its OPEN yet, so it stays staged.
         let (incoming, mut candidate_peer) = candidate_pair().await;
@@ -6809,10 +6842,13 @@ mod tests {
             .unwrap();
         handle
             .stop_sender()
-            .send(SessionCommand::AutomaticStop(NotificationMessage {
-                error: NotificationError::Cease(CeaseError::MaximumNumberOfPrefixesReached),
-                data: vec![],
-            }))
+            .send(SessionCommand::AutomaticStop {
+                session: info.updates.expect("the session's queue"),
+                notification: NotificationMessage {
+                    error: NotificationError::Cease(CeaseError::MaximumNumberOfPrefixesReached),
+                    data: vec![],
+                },
+            })
             .await
             .unwrap();
 
@@ -6826,12 +6862,11 @@ mod tests {
     }
 
     /// The converse: an `AutomaticStop` outside Established leaves a staged
-    /// candidate alone. The stop is for an Established session
-    /// (`FsmInput::AutomaticStop`: "tears down an Established session"), and
-    /// the FSM ignores it in `OpenConfirm`, so the session carries on and the
-    /// collision is still RFC 4271 §6.8's to decide: "retain only the
-    /// connection initiated by the BGP speaker with the higher-valued BGP
-    /// Identifier". The candidate came from the peer, 10.0.0.2 against our
+    /// candidate alone. The stop names an Established session that has ended
+    /// (`SessionCommand::AutomaticStop`), so it is ignored in `OpenConfirm`,
+    /// the session carries on and the collision is still RFC 4271 §6.8's to
+    /// decide: "retain only the connection initiated by the BGP speaker with
+    /// the higher-valued BGP Identifier". The candidate came from the peer, 10.0.0.2 against our
     /// 10.0.0.1, so it is kept and gets our KEEPALIVE.
     ///
     /// Commands are applied in order, so a further connection sent after the
@@ -6840,7 +6875,7 @@ mod tests {
     /// further connection would have been staged and sent our OPEN.)
     #[tokio::test]
     async fn an_automatic_stop_outside_established_leaves_a_staged_candidate() {
-        let (handle, _existing_peer) = spawn_to_open_confirm_with(
+        let (handle, mut existing_peer) = spawn_to_open_confirm_with(
             Ipv4Addr::new(10, 0, 0, 2),
             COLLISION_CANDIDATE_OPEN_TIMEOUT,
             test_config(),
@@ -6856,10 +6891,14 @@ mod tests {
 
         handle
             .stop_sender()
-            .send(SessionCommand::AutomaticStop(NotificationMessage {
-                error: NotificationError::Cease(CeaseError::OutOfResources),
-                data: vec![],
-            }))
+            .send(SessionCommand::AutomaticStop {
+                // The queue of a session that is over.
+                session: super::UpdateSender(mpsc::channel(1).0),
+                notification: NotificationMessage {
+                    error: NotificationError::Cease(CeaseError::OutOfResources),
+                    data: vec![],
+                },
+            })
             .await
             .unwrap();
         let (further, mut further_peer) = candidate_pair().await;
@@ -6884,6 +6923,18 @@ mod tests {
             .expect("the candidate was closed")
             .expect("decode error");
         assert_eq!(reply, BgpMessage::Keepalive, "the candidate is kept");
+        // Had the stop been applied, this connection would have had its
+        // NOTIFICATION instead (§8.2.2 `OpenConfirm`, Event 8).
+        let closed = tokio::time::timeout(Duration::from_secs(1), existing_peer.recv())
+            .await
+            .expect("timed out waiting for the losing connection's NOTIFICATION")
+            .expect("closed without a NOTIFICATION")
+            .expect("decode error");
+        assert_eq!(
+            closed,
+            BgpMessage::Notification(super::cease(CeaseError::ConnectionCollisionResolution)),
+            "the collision, not the stop, ended the first connection"
+        );
     }
 
     /// `SpawnedSessionHandle::stop` sends `SessionCommand::Stop` and the session

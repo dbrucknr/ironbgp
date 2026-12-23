@@ -34,7 +34,7 @@ use ironbgp_session::message::{
 };
 use ironbgp_session::transport::{
     SessionCommand, SessionConfig, SessionEvent, SessionHandle, SpawnedSessionHandle,
-    TerminationReason, spawn,
+    TerminationReason, UpdateSender, spawn,
 };
 
 /// Shorter than the session's floor on the interval, so each retry here takes
@@ -850,15 +850,17 @@ async fn prefix_limit_notification_holds_a_session_that_has_redialled() {
 }
 
 /// RFC 4271 §8.2.2 Idle: `AutomaticStop` is ignored, so it must not cancel the
-/// recovery either.
+/// recovery either. (No session is Established here to name, so the command
+/// names one that is over.)
 #[tokio::test]
 async fn automatic_stop_does_not_cancel_a_pending_retry() {
     let session = Session::start().await;
     rejected_open(&session).await;
     session
-        .send_command(SessionCommand::AutomaticStop(cease(
-            CeaseError::OutOfResources,
-        )))
+        .send_command(SessionCommand::AutomaticStop {
+            session: UpdateSender(tokio::sync::mpsc::channel(1).0),
+            notification: cease(CeaseError::OutOfResources),
+        })
         .await;
     let _peer = session.accept().await;
 }

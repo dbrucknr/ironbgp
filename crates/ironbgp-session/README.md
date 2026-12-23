@@ -60,7 +60,7 @@ RFC 4271 §8.2.2 leaves a failed session in Idle and §8.1.1 leaves restarting i
 |---|---|
 | Rejected OPEN (§6.2), Finite State Machine Error (RFC 6608), message that does not decode (§6) | Retried |
 | UPDATE error that resets the session (§6.3, RFC 7606), NOTIFICATION received, connection lost, hold or send-hold timer expiry | Retried |
-| `SessionCommand::AutomaticStop` (Established only) | Retried |
+| `SessionCommand::AutomaticStop` | Retried. Applies only to the Established session it names; ignored once that one has ended |
 | `SessionCommand::Stop` | Stays down until `Start` |
 | `SessionCommand::Notification` (maximum-prefix hold-down) or `HardStop` (peer removal) | Stays down until `Start`; cancels a retry already pending |
 | The peer refused our Capabilities parameter (Unsupported Optional Parameter) | Retried as any failure, with one OPEN that omits it (RFC 5492 §3), unless an AS number, Role, Graceful Restart or a required capability needs it |

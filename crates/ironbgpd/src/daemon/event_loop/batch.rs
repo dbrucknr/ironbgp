@@ -130,8 +130,11 @@ pub(in crate::daemon) async fn on_session_events(
                 // A maximum-prefix Cease keeps the session down: no `StartPeer`
                 // may queue its start ahead of it (`unqueued_stops.rs`).
                 let queued = s.unqueued_stops.begin(peer_ip);
+                let reset = route_reset(&s, peer_ip, err);
                 drop(s);
-                send_to_session(stop_senders, peer_ip, route_reset(err)).await;
+                if let Some(reset) = reset {
+                    send_to_session(stop_senders, peer_ip, reset).await;
+                }
                 drop(queued);
                 return;
             }
@@ -244,10 +247,11 @@ async fn drain_and_flush(
         .chain(idle_hold_rejected.iter().copied())
         .map(|peer| s.unqueued_stops.begin(peer))
         .collect();
+    let reset = notification.and_then(|(peer, err)| Some((peer, route_reset(&s, peer, err)?)));
     drop(s);
 
-    if let Some((peer, err)) = notification {
-        send_to_session(stop_senders, peer, route_reset(err)).await;
+    if let Some((peer, reset)) = reset {
+        send_to_session(stop_senders, peer, reset).await;
     }
 
     for peer in idle_hold_rejected {
