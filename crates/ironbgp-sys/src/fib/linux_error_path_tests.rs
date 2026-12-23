@@ -14,6 +14,11 @@
 //!   as it is, not be tracked wrongly.
 //! - A default route carries no `RTA_DST` (`fib_dump_info` omits it for a
 //!   zero-length prefix), so a BGP default route is `0.0.0.0/0` / `::/0`.
+//! - rtnetlink(7): "`RTM_F_CLONED`: The route is cloned from another route". A
+//!   dump lists a cached path MTU or redirect as a host route with this flag,
+//!   for IPv4 without the route's protocol (`rt_fill_info`), for IPv6 with it
+//!   (`rt6_fill_node`). It is not a route anyone configured, and no
+//!   notification reports its end.
 //! - [`FibWriter::install_v6`]: "`InvalidInput` for an IPv4 gateway, which
 //!   Linux does not accept on an IPv6 route."
 
@@ -22,10 +27,12 @@ use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use futures::{executor::block_on, stream};
-use netlink_packet_core::{ErrorMessage, NetlinkHeader, NetlinkMessage, NetlinkPayload};
+use netlink_packet_core::{
+    ErrorMessage, NLM_F_APPEND, NLM_F_REPLACE, NetlinkHeader, NetlinkMessage, NetlinkPayload,
+};
 use netlink_packet_route::{
     AddressFamily, RouteNetlinkMessage,
-    route::{RouteAddress, RouteAttribute, RouteMessage, RouteProtocol, RouteType},
+    route::{RouteAddress, RouteAttribute, RouteFlags, RouteMessage, RouteProtocol, RouteType},
 };
 
 use super::{
@@ -112,6 +119,55 @@ fn a_route_of_another_family_changes_nothing() {
     assert!(!apply_new(&mut snap, &mpls, 0, 254));
     assert!(!apply_del(&mut snap, &mpls, 254));
     assert_eq!(snap, FibSnapshot::new());
+}
+
+/// `msg` as the kernel lists something it cached under the same identity:
+/// `RTM_F_CLONED` is 0x200 in `<linux/rtnetlink.h>`.
+fn cached(mut msg: RouteMessage) -> RouteMessage {
+    msg.header.flags = RouteFlags::from_bits_retain(0x200);
+    msg
+}
+
+/// A cached exception changes nothing, whichever way it arrives, not even a
+/// configured host route with the same identity.
+#[test]
+fn a_cached_exception_is_not_a_route() {
+    for host_route in [v4("192.0.2.1", 32), v6("2001:db8::1", 128)] {
+        let exception = cached(host_route.clone());
+        let mut snap = FibSnapshot::new();
+        assert!(!apply_dumped(&mut snap, &exception, 254));
+        for flags in [0, NLM_F_APPEND, NLM_F_REPLACE] {
+            assert!(!apply_new(&mut snap, &exception, flags, 254));
+        }
+        assert_eq!(snap, FibSnapshot::new());
+
+        assert!(apply_new(&mut snap, &host_route, 0, 254));
+        assert!(!apply_del(&mut snap, &exception, 254));
+        assert_eq!(snap.routes_v4().count() + snap.routes_v6().count(), 1);
+    }
+}
+
+/// An exception to a BGP route is not one more BGP route.
+#[test]
+fn a_cached_exception_to_a_bgp_route_is_not_reported() {
+    let bgp_v4 = route(AddressFamily::Inet, RouteProtocol::Bgp, 32);
+    let bgp_v6 = route(AddressFamily::Inet6, RouteProtocol::Bgp, 128);
+    assert!(bgp_route_v4(&bgp_v4, 254).is_some());
+    assert!(bgp_route_v6(&bgp_v6, 254).is_some());
+    assert_eq!(bgp_route_v4(&cached(bgp_v4), 254), None);
+    assert_eq!(bgp_route_v6(&cached(bgp_v6), 254), None);
+}
+
+/// The re-read of a sibling set takes no exception for it, which a kernel
+/// without strict checking may list.
+#[test]
+fn a_reread_ignores_cached_exceptions() {
+    let set = v6("2001:db8::1", 128);
+    let mut snap = FibSnapshot::new();
+    assert!(apply_dumped(&mut snap, &set, 254));
+    let wanted: HashSet<_> = snap.routes_v6().map(|r| r.slot).collect();
+    assert!(wanted_set(&set, &wanted).is_some());
+    assert!(wanted_set(&cached(set), &wanted).is_none());
 }
 
 /// A deletion from a table that is not tracked leaves the tracked route.

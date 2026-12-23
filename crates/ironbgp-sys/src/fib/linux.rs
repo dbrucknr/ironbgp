@@ -695,7 +695,19 @@ fn bgp_route_v6(msg: &RouteMessage, table: u32) -> Option<(Ipv6Addr, u8)> {
 ///    Counting a BGP route as evidence of next-hop reachability conflates the
 ///    two RIBs; recursive next-hop resolution is a distinct, opt-in feature.
 fn is_bgp_route(msg: &RouteMessage) -> bool {
-    msg.header.protocol == RouteProtocol::Bgp
+    msg.header.protocol == RouteProtocol::Bgp && !is_cached(msg)
+}
+
+/// Returns `true` if this is something the kernel cached about one
+/// destination, a path MTU or a redirect, rather than a route.
+///
+/// Without strict checking, a dump lists these exceptions after the route they
+/// belong to (`fib_dump_info_fnhe`, `rt6_nh_dump_exceptions`; Linux 5.3+), as
+/// host routes with `RTM_F_CLONED`. IPv4 gives them `RTPROT_UNSPEC` even when
+/// the route is a BGP one. The kernel notifies neither their creation nor their
+/// end, so one that got into the snapshot would outlive its route there.
+fn is_cached(msg: &RouteMessage) -> bool {
+    msg.header.flags.contains(RouteFlags::Cloned)
 }
 
 /// Returns the routing table this message belongs to.
@@ -833,9 +845,13 @@ fn onlink(msg: &RouteMessage) -> bool {
 
 /// Decodes an IPv4 route into its kernel identity.
 ///
-/// Returns `None` for a table of 0 or a destination the kernel would itself
-/// reject (`fib_valid_key_len`); neither occurs in a kernel-generated message.
+/// Returns `None` for a cached exception ([`is_cached`]), and for a table of 0
+/// or a destination the kernel would itself reject (`fib_valid_key_len`);
+/// neither of those occurs in a kernel-generated message.
 fn decode_v4(msg: &RouteMessage) -> Option<KernelRouteV4> {
+    if is_cached(msg) {
+        return None;
+    }
     let slot = RouteSlotV4 {
         table: TableId::new(route_table(msg))?,
         dst: Ipv4Prefix::new(destination_v4(msg), msg.header.destination_prefix_length).ok()?,
@@ -884,8 +900,12 @@ fn decode_v4(msg: &RouteMessage) -> Option<KernelRouteV4> {
 /// first one is the route the header describes; see [`apply_new`] for how the
 /// others are treated.
 ///
-/// Returns an empty `Vec` for a table of 0 or a non-canonical prefix.
+/// Returns an empty `Vec` for a cached exception ([`is_cached`]), a table of 0
+/// or a non-canonical prefix.
 fn decode_v6(msg: &RouteMessage) -> Vec<KernelRouteV6> {
+    if is_cached(msg) {
+        return Vec::new();
+    }
     let Some(table) = TableId::new(route_table(msg)) else {
         return Vec::new();
     };
