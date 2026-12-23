@@ -1144,6 +1144,66 @@ async fn losing_both_listeners_at_run_time_is_fatal() {
     assert_eq!(report.failed[0].reason, "bgp_listeners_stopped");
 }
 
+/// Issue #312, on a whole daemon: `AddPeer` with a TCP MD5 key makes the IPv4
+/// listener replace its socket, the new one cannot be bound, and `/readyz`
+/// says so until it can. The daemon stays ready: IPv6 is still accepted.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_listener_not_bound_again_after_add_peer_shows_in_readyz() {
+    use super::listener_outage_tests::Blocker;
+
+    if !super::listener_md5_tests::host_supports_md5("listener not bound again") {
+        // No key goes on the socket, so it is never replaced.
+        return;
+    }
+    let blocker = std::cell::RefCell::new(None);
+    let (daemon, ports) = start_free(|p| {
+        // Beside the listener from before it is bound.
+        let addr = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), p.bgp);
+        *blocker.borrow_mut() = Blocker::beside(addr).ok();
+        format!("health_port = {}", p.health)
+    })
+    .await;
+    let blocker = blocker.into_inner().expect("a port the daemon could bind");
+    daemon.ready().await;
+    let readyz = http_get(ports.health, "/readyz").await;
+    assert!(readyz.contains(r#""status":"ok""#), "{readyz}");
+
+    blocker.block();
+    client(&ports)
+        .add_peer(AddPeerParams {
+            address: "192.0.2.51".parse().unwrap(),
+            remote_as: 65051,
+            port: None,
+            import_default: None,
+            export_default: None,
+            md5_password: Some(ironbgp_client::types::Md5Password::new("k").unwrap()),
+            originated_next_hop_v4: Default::default(),
+            originated_next_hop_v6: Default::default(),
+            advertisement_interval: None,
+            max_prefixes_v4: None,
+            max_prefixes_v6: None,
+            max_prefixes_restart: None,
+        })
+        .await
+        .unwrap();
+    daemon
+        .wait_for("degraded", |r| degraded(r, "bgp_listener_ipv4_down"))
+        .await;
+    let readyz = http_get(ports.health, "/readyz").await;
+    assert!(readyz.starts_with("HTTP/1.1 200 "), "{readyz}");
+    assert!(readyz.contains(r#""status":"degraded""#), "{readyz}");
+    assert!(readyz.contains("bgp_listener_ipv4_down"), "{readyz}");
+    assert!(!readyz.contains("bgp_listener_ipv6_down"), "{readyz}");
+
+    drop(blocker);
+    daemon
+        .wait_for("recovered", |r| r.status == Status::Ok)
+        .await;
+    let readyz = http_get(ports.health, "/readyz").await;
+    assert!(readyz.contains(r#""status":"ok""#), "{readyz}");
+}
+
 // A metrics exporter installs the process's only metrics recorder, before the
 // management API binds. A start that is given up on because a port was taken
 // leaves it installed, and the next start in the process cannot install its
@@ -1153,7 +1213,7 @@ async fn losing_both_listeners_at_run_time_is_fatal() {
 // and when that process finds a port taken it says so and exits, and another
 // is started.
 
-const FRESH_PROCESS: &str = "IRONBGPD_TEST_FRESH_PROCESS";
+pub(super) const FRESH_PROCESS: &str = "IRONBGPD_TEST_FRESH_PROCESS";
 /// A management port for the first process to find taken, to test the retry.
 const TAKEN_MANAGEMENT_PORT: &str = "IRONBGPD_TEST_TAKEN_MANAGEMENT_PORT";
 const PORT_CONFLICT: &str = "PORT_CONFLICT";
@@ -1163,7 +1223,7 @@ const METRICS_TEST: &str =
 /// Runs `test` in processes of its own until one does not find a port taken.
 /// Returns how many it took. `taken_management_port` is what the first is
 /// told to use for the management API.
-fn in_fresh_process(test: &str, taken_management_port: Option<u16>) -> usize {
+pub(super) fn in_fresh_process(test: &str, taken_management_port: Option<u16>) -> usize {
     let exe = std::env::current_exe().unwrap();
     for attempt in 1..=START_ATTEMPTS {
         let mut command = std::process::Command::new(&exe);
