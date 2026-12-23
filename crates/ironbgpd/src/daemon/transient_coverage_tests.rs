@@ -2374,10 +2374,16 @@ fn more_than_the_window_owes() -> Vec<String> {
         world.reconnect(2);
         let recorder = DebuggingRecorder::new();
         let snapshotter = recorder.snapshotter();
+        let (logs, log_guard) = crate::log_capture::capture(tracing_subscriber::EnvFilter::new(
+            "ironbgpd::daemon::stale_window=warn",
+        ));
         let most = {
             let _guard = metrics::set_default_local_recorder(&recorder);
-            for (p, _) in &removed {
-                world.withdraw(p);
+            // Twice: a prefix asked for again is counted once.
+            for _ in 0..2 {
+                for (p, _) in &removed {
+                    world.withdraw(p);
+                }
             }
             let queue_adj = |w: &World| match fam {
                 Fam::V4 => w.state.adj_ribs_out[&IpAddr::V4(PEER)].stale_owed(),
@@ -2399,11 +2405,38 @@ fn more_than_the_window_owes() -> Vec<String> {
             })
             .sum();
         let read = world.drain_read();
+        drop(log_guard);
         let explicit = removed
             .iter()
             .filter(|(p, _)| read.withdrawal_of(p).is_some())
             .count();
         let expected = ASKED as usize - MOST;
+        // One WARN at the first deferral, naming the limit; one at End-of-RIB
+        // with the count.
+        let lines = logs.lines();
+        let limit = lines
+            .iter()
+            .filter(|l| l.message.contains("reached their limit"))
+            .collect::<Vec<_>>();
+        let summary = lines
+            .iter()
+            .filter(|l| l.message.contains("End-of-RIB sent"))
+            .collect::<Vec<_>>();
+        let afi = if fam == Fam::V4 { "ipv4" } else { "ipv6" };
+        let peer = PEER.to_string();
+        let limit_ok = matches!(limit.as_slice(), [l]
+            if l.field("limit") == Some(&*MOST.to_string())
+                && l.field("afi") == Some(afi)
+                && l.field("peer") == Some(&*peer));
+        let summary_ok = matches!(summary.as_slice(), [l]
+            if l.field("deferred") == Some(&*expected.to_string()) && l.field("afi") == Some(afi));
+        if !limit_ok || !summary_ok {
+            failed.push(format!(
+                "{fam:?}: logs: {limit} limit WARNs, {summary} End-of-RIB summaries: {lines:#?}",
+                limit = limit.len(),
+                summary = summary.len()
+            ));
+        }
         if deferred != expected as u64 || explicit != MOST {
             failed.push(format!(
                 "{fam:?}: {explicit} withdrawn, {deferred} counted left to End-of-RIB; \
@@ -2479,6 +2512,61 @@ fn without_graceful_restart_an_unknown_prefix_is_not_withdrawn() {
         let read = world.drain_read();
         assert_eq!(read.withdrawal_of(&target), None, "{fam:?}");
     }
+}
+
+/// The peer advertises Graceful Restart and holds the prefix stale, but our
+/// OPEN carries no Graceful Restart capability, or one with a Restart Time of
+/// 0. RFC 4724 §4.2 has a peer retain routes only from "a peer that has
+/// advertised the Graceful Restart Capability", and a Restart Time of 0 asks
+/// for none to be kept (`advertises_graceful_restart`), so no window opens.
+/// `ours`: our capability's Restart Time, if we send one.
+fn without_ours_nothing_is_owed() -> Vec<String> {
+    let mut failed = vec![];
+    for fam in [Fam::V4, Fam::V6] {
+        for ours in [None, Some(0)] {
+            let target = beside(fam, false, 7);
+            let mut world = World::new_with(2, |world| {
+                if let Some(time) = ours {
+                    let Capability::GracefulRestart {
+                        restart_flags,
+                        families,
+                        ..
+                    } = graceful_restart()
+                    else {
+                        unreachable!()
+                    };
+                    world
+                        .state
+                        .config_capabilities
+                        .push(Capability::GracefulRestart {
+                            restart_flags,
+                            restart_time: time,
+                            families,
+                        });
+                }
+                world.capabilities.push(graceful_restart());
+                world.state.first_open_may_preserve = true;
+                short_holds(world);
+                world.peer.1.insert(key(&target));
+                world.originate_batch(fam, &table_before(fam, 40));
+            });
+            world.read_n(2);
+            world.withdraw(&target);
+            let read = world.drain_read();
+            if let Some(at) = read.withdrawal_of(&target) {
+                failed.push(format!(
+                    "{fam:?}, our Restart Time {ours:?}: withdrawn at UPDATE {at} \
+                     though we do not ask the peer to keep routes"
+                ));
+            }
+        }
+    }
+    failed
+}
+
+#[test]
+fn without_our_graceful_restart_no_stale_withdrawal_is_owed() {
+    passes(without_ours_nothing_is_owed);
 }
 
 /// A new process's first session with the peer, which holds the prefix stale
@@ -2573,6 +2661,11 @@ const CONTROLS: &[(Mutant, Scenario, &str)] = &[
         Mutant::MraiHoldsWithdrawals,
         withdrawn_while_the_walk_has_it_pending_under_mrai,
         "final state",
+    ),
+    (
+        Mutant::StaleWindowIgnoresOurCapability,
+        without_ours_nothing_is_owed,
+        "though we do not ask",
     ),
     (
         Mutant::StaleWithdrawalSuppressed,

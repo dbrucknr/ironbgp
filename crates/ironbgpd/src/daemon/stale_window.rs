@@ -41,14 +41,18 @@ use crate::outbound::{DecisionKind, OutboundDecision};
 /// The most withdrawals of stale routes one session's family owes at once.
 ///
 /// Each costs an entry in the Adj-RIB-Out's set of them and one in the
-/// session's pending prefixes, some 100 bytes, so 25 MiB at the bound. Past
+/// session's pending prefixes: measured at the bound, about 22 MiB for IPv4
+/// and 37 MiB for IPv6, some 60 MiB per peer with both full (ADR-103). Past
 /// it, a withdrawal is not owed and the peer keeps the stale route until
-/// End-of-RIB, which removes it: what happened before #703. So the bound
-/// decides only how soon, never whether, the peer loses the route; any value
-/// of at least 0 is correct. Each owed entry is freed when its UPDATE is
+/// End-of-RIB removes it, what happened before #703: best-effort acceleration
+/// with eventual reconciliation, not a withdrawal deadline. The route goes
+/// only if this session's End-of-RIB is sent or the peer's stale timer is
+/// finite; a session lost first does not pass the obligation on. Any value is
+/// correct under that assumption. Each owed entry is freed when its UPDATE is
 /// accepted, so only a peer that reads slower than the controller withdraws
-/// reaches it. `ironbgpd_bgp_stale_withdrawals_deferred_total{peer, afi}` counts
-/// what it leaves to End-of-RIB.
+/// reaches it. `ironbgpd_bgp_stale_withdrawals_deferred_total{peer, afi}`
+/// counts what it leaves to End-of-RIB, and a WARN says so once per window
+/// and again at End-of-RIB.
 pub(crate) const STALE_WITHDRAWALS_MOST: usize = 1 << 18;
 
 /// `decision`, made for one prefix toward `peer` by a change outside a walk,
@@ -69,8 +73,22 @@ pub(super) fn withdraw_if_stale<D: OutboundDecision>(
     let nlri = decision.prefix();
     match adj.owe_stale_withdrawal(&nlri) {
         StaleWithdrawal::Owed => D::withdraw(nlri),
-        StaleWithdrawal::Full => {
-            crate::metrics::on_stale_withdrawal_deferred(peer, D::Addr::BITS == 128);
+        StaleWithdrawal::Full(deferred) => {
+            let v6 = D::Addr::BITS == 128;
+            if deferred.counted {
+                crate::metrics::on_stale_withdrawal_deferred(peer, v6);
+            }
+            // Once a window: the rest are counted, and summed at End-of-RIB.
+            if deferred.first {
+                tracing::warn!(
+                    peer = %peer,
+                    afi = afi(v6),
+                    limit = adj.stale_window_bound().unwrap_or_default(),
+                    "withdrawals of routes the peer may hold stale reached their limit: \
+                     the rest are left to End-of-RIB, which removes them if it comes, \
+                     or to the peer's stale timer (ADR-103)"
+                );
+            }
             decision
         }
         StaleWithdrawal::Unneeded | StaleWithdrawal::Closed => decision,
@@ -96,12 +114,26 @@ pub(super) fn bound(most: usize) -> usize {
     most
 }
 
-/// Closes `adj`'s window: its family's End-of-RIB went. Not under
+/// Closes `adj`'s window: `peer`'s End-of-RIB for the family went. Says how
+/// many withdrawals the window left to it, if any. Not under
 /// `Mutant::StaleWindowNeverCloses` (test builds only).
-pub(super) fn close<A: IpAddress>(adj: &mut AdjRibOut<A>) {
+pub(super) fn close<A: IpAddress>(peer: IpAddr, adj: &mut AdjRibOut<A>) {
     #[cfg(test)]
     if super::mutants::active(super::mutants::Mutant::StaleWindowNeverCloses) {
         return;
     }
-    adj.close_stale_window();
+    let deferred = adj.close_stale_window();
+    if deferred > 0 {
+        tracing::warn!(
+            peer = %peer,
+            afi = afi(A::BITS == 128),
+            deferred,
+            "End-of-RIB sent: it removes the routes the peer held stale whose \
+             withdrawals were over the limit (ADR-103)"
+        );
+    }
+}
+
+fn afi(v6: bool) -> &'static str {
+    if v6 { "ipv6" } else { "ipv4" }
 }

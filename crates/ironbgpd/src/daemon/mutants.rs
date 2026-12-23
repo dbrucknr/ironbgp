@@ -376,6 +376,9 @@ pub(crate) enum Mutant {
     /// are neither held nor recorded.
     MraiOnChangesOnly,
     // daemon/stale_window.rs
+    /// The window for stale withdrawals opens whatever our own OPEN says of
+    /// Graceful Restart: only the peer's capability and the F bit count.
+    StaleWindowIgnoresOurCapability,
     /// A change that leaves the table with no route for a prefix the peer may
     /// hold stale owes nothing, as before #703: End-of-RIB removes it.
     StaleWithdrawalSuppressed,

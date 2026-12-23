@@ -84,8 +84,13 @@ never announced them (ADR-103). The call answers `OK` either way. Until
 End-of-RIB, any route withdrawn before the session announced it again is sent
 as a withdrawal at once, not left to End-of-RIB. At most 262,144 of these are
 owed at a time per session and family; past that,
-`ironbgpd_bgp_stale_withdrawals_deferred_total{peer,afi}` counts them, and
-End-of-RIB removes them as before.
+`ironbgpd_bgp_stale_withdrawals_deferred_total{peer,afi}` counts them, a
+WARN names the peer and family once, and End-of-RIB removes them as before.
+That removal depends on End-of-RIB being sent, or on the router's stale timer
+being finite: if the session fails first, a router with no stale timer (RFC
+8538's N bit with the timer disabled) can keep them until a later session's
+End-of-RIB. A full window costs some 60 MiB per peer, and its withdrawals
+compete with the table dump for the session, so test restarts under load.
 
 ## The router side
 
