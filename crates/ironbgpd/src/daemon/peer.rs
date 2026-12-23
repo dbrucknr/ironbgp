@@ -167,6 +167,7 @@ impl DaemonState {
         self.unnegotiated_log.forget(peer_ip);
         self.displacements.forget(peer_ip);
         self.ignored_nlri_log.forget(peer_ip);
+        super::refused_routes::log_summaries(self.refused_log().take_peer(peer_ip));
         #[cfg(test)]
         let keep = super::mutants::active(super::mutants::Mutant::RibGaugesKeptOnRemoval);
         #[cfg(not(test))]
@@ -216,6 +217,9 @@ impl DaemonState {
         self.recompute_selection_deferral();
         // Nor can it keep the originated-route store unconfirmed (#501).
         self.confirm_store_if_every_peer_was_told();
+        // Last, under the state lock: whatever is recorded for the peer after
+        // this is dropped, and `AddPeer` waits for the lock.
+        crate::metrics::remove_peer(peer_ip);
         true
     }
 
@@ -1159,6 +1163,11 @@ pub(super) async fn run_command_processor<H, F, P>(
                     }
                 }
 
+                // Once nothing can refuse the peer, whose series would then stay
+                // for good, and before the session and the listener can record
+                // anything of it, which would be dropped. See `register_peer`.
+                crate::metrics::register_peer(peer.address);
+
                 let handle = spawn_fn(session_cfg);
                 handle.set_reconnect_capabilities(reconnect).await;
                 // A held session is started with the rest.
@@ -1180,10 +1189,6 @@ pub(super) async fn run_command_processor<H, F, P>(
                 crate::lock_timing::write_timed(&state, "peer_add")
                     .await
                     .add_defined_peer(&peer, update_sender);
-                // Pre-register metrics gauges before the session-event forwarding
-                // task (spawned below) can possibly deliver an Established event —
-                // see metrics.rs's `register_peer` doc comment for why this matters.
-                crate::metrics::register_peer(peer.address);
 
                 // Forward session events to the main event channel.
                 tokio::spawn(forward_events(handle, peer.address, event_tx.clone()));

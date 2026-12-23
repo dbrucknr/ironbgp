@@ -134,6 +134,13 @@
 //     ironbgpd_bgp_nlri_ignored_total{peer, reason}             — announced prefixes ignored for what they are, IPv4 and IPv6
 //                                                                      together; reason: semantic (multicast or reserved, RFC
 //                                                                      4271 §6.3). No series until the first
+//     ironbgpd_bgp_routes_refused_total{peer, reason}           — announced routes an UPDATE's own content made unusable, IPv4
+//                                                                      and IPv6 together, each once (#651); reason:
+//                                                                      missing_attribute|as_zero|as_set|as_loop|
+//                                                                      confed_as_path|next_hop_invalid|next_hop_own_address|
+//                                                                      blackhole_denied. Import policy, RFC 4456 loops and
+//                                                                      ignored prefixes are not among them. No series until
+//                                                                      the first
 //     ironbgpd_bgp_otc_leak_rejected_total{peer, afi}            — routes from the peer made ineligible as RFC 9234 §5 leaks
 //                                                                      (ingress 1 and 2), counted per decision (`otc_drops`)
 //     ironbgpd_bgp_otc_egress_blocked_total{peer, afi, reason}   — routes RFC 9234 §5 kept from the peer, per applied export
@@ -182,6 +189,12 @@
 //     ironbgp_session_send_hold_expired_total{peer}              — sessions closed by the RFC 9687 SendHoldTimer
 //     ironbgp_session_open_refused_total{peer, reason}           — peer OPENs refused with an OPEN Message Error; reason:
 //                                                                      the subcode, e.g. role_mismatch (RFC 9234 §4.2)
+//     ironbgp_session_connections_refused_total{peer, reason}    — connections from a configured peer that did not become the
+//                                                                      session's (#651); reason: tcp_md5|ttl|
+//                                                                      already_established|open|open_timeout|
+//                                                                      peer_notification|collision. No series until one is
+//     ironbgp_session_unauthenticated_connections_total{peer}    — inbound connections accepted without the TCP MD5
+//                                                                      configured for the peer (best-effort enforcement)
 //     ironbgp_session_malformed_attributes_total{peer, type_code, action}
 //                                                                    — malformed path attributes in received UPDATEs, one
 //                                                                      for each error the decoder found (RFC 7606, ADR-097);
@@ -196,13 +209,10 @@
 //                                                                      the same peer, under RFC 4724 §5's Graceful Restart
 //                                                                      override (#531). No series until one is
 //
-// Cardinality note: series are keyed by peer IP and are never removed, only
-// zeroed, when a peer is deconfigured (RemovePeer). For a static peer set
-// (the common case — transit/blackhole upstreams rarely change) this is a
-// non-issue. For deployments that add/remove peers frequently via the
-// dynamic-peer gRPC API, this means the Prometheus registry accumulates one
-// stale zeroed series per removed peer for the lifetime of the process. Issue
-// #243 tracks removing the series on RemovePeer.
+// Cardinality note: a peer's series exist while it is configured. RemovePeer
+// removes every series with its `peer` label, those of ironbgp-session too, and
+// none is created for an address that is no configured peer (#243,
+// `metrics/peer_series.rs`). The label is the address without a port.
 //
 // Registration note: every gauge/counter above is created lazily — the first
 // time a peer's label value is used. A peer that is *configured* but never
@@ -211,15 +221,16 @@
 // dashboard. `register_peer` (below) pre-creates the peer-state gauges at
 // zero so a configured-but-never-established peer is still visible.
 
+mod peer_series;
+
 use std::future::Future;
 use std::net::IpAddr;
 use std::time::Duration;
 
 use ironbgp_session::transport::TerminationReason;
-use metrics_exporter_prometheus::{
-    BuildError, Matcher, PrometheusBuilder, PrometheusHandle, PrometheusRecorder,
-};
+use metrics_exporter_prometheus::{BuildError, Matcher, PrometheusBuilder, PrometheusRecorder};
 
+use self::peer_series::PeerSeries;
 use crate::metrics_endpoint::MetricsEndpoint;
 use crate::supervision::{
     Task,
@@ -287,22 +298,21 @@ const UPKEEP_INTERVAL: Duration = Duration::from_secs(5);
 /// port number).
 pub(crate) fn install(
     endpoint: MetricsEndpoint,
-) -> Result<impl Future<Output = ()> + Send + 'static, BuildError> {
+) -> Result<impl Future<Output = ()> + Send + 'static, String> {
     let listener = std::net::TcpListener::bind(endpoint.bind())
         .and_then(|listener| {
             listener.set_nonblocking(true)?;
             tokio::net::TcpListener::from_std(listener)
         })
-        .map_err(|e| BuildError::FailedToCreateHTTPListener(e.to_string()))?;
-    let recorder = recorder()?;
-    let handle = recorder.handle();
-    metrics::set_global_recorder(recorder)?;
+        .map_err(|e| format!("failed to create HTTP listener: {e}"))?;
+    let series = PeerSeries::new(recorder).map_err(|e| e.to_string())?;
+    peer_series::install(&series)?;
     endpoint.announce();
-    Ok(export(listener, handle))
+    Ok(export(listener, series))
 }
 
-async fn export(listener: tokio::net::TcpListener, handle: PrometheusHandle) {
-    let upkeep = handle.clone();
+async fn export(listener: tokio::net::TcpListener, series: PeerSeries) {
+    let upkeep = series.clone();
     let upkeep = async move {
         loop {
             tokio::time::sleep(UPKEEP_INTERVAL).await;
@@ -318,7 +328,7 @@ async fn export(listener: tokio::net::TcpListener, handle: PrometheusHandle) {
             body: if path == "/health" {
                 "OK".to_owned()
             } else {
-                handle.render()
+                series.render()
             },
         }
     });
@@ -395,7 +405,8 @@ pub fn publish_health(report: &Report) {
     }
 }
 
-/// Pre-creates the peer-state gauges at zero so a configured peer that never
+/// Accepts metrics of `peer`, which are dropped for an address that is no
+/// configured peer, and pre-creates the peer-state gauges at zero so a configured peer that never
 /// reaches Established is still visible on a dashboard (as "down"), rather
 /// than having no series at all until its first Established/Terminated
 /// event. Call once per peer, after `install` — at daemon startup for every
@@ -403,11 +414,18 @@ pub fn publish_health(report: &Report) {
 /// before that peer's session task is spawned (so there is no session yet
 /// that could have already set `session_up` to a nonzero value).
 pub fn register_peer(peer: IpAddr) {
+    peer_series::add_peer(peer);
     let p = peer.to_string();
     metrics::gauge!("ironbgpd_bgp_session_up", "peer" => p.clone()).set(0.0_f64);
     metrics::gauge!("ironbgpd_bgp_adj_rib_in_prefixes", "peer" => p.clone()).set(0.0_f64);
     metrics::gauge!("ironbgpd_bgp_adj_rib_out_prefixes", "peer" => p).set(0.0_f64);
     set_session_without_capabilities(peer, false);
+}
+
+/// Removes every series of `peer`, in whichever crate it is recorded. What is
+/// still recorded for the peer afterwards goes nowhere ([`peer_series`]).
+pub fn remove_peer(peer: IpAddr) {
+    peer_series::remove_peer(peer);
 }
 
 /// Whether BGP sessions are being held until the controller has replayed
@@ -968,6 +986,19 @@ pub fn on_nlri_ignored(peer: IpAddr, reason: &'static str, count: usize) {
         "reason" => reason
     )
     .increment(count as u64);
+}
+
+/// Increment `ironbgpd_bgp_routes_refused_total` for `count` announced routes
+/// from `peer`. `reason` comes from a closed set (`refused_routes::Reason`).
+pub fn on_routes_refused(peer: IpAddr, reason: &'static str, count: usize) {
+    if count > 0 {
+        metrics::counter!(
+            "ironbgpd_bgp_routes_refused_total",
+            "peer" => peer.to_string(),
+            "reason" => reason
+        )
+        .increment(count as u64);
+    }
 }
 
 /// Increment `ironbgpd_bgp_otc_leak_rejected_total` for one route from `peer`

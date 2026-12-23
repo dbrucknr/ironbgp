@@ -111,11 +111,17 @@ struct Daemon {
     incoming: Arc<RwLock<HashMap<IpAddr, mpsc::Sender<SessionCommand>>>>,
     spawned: Arc<Mutex<Vec<IpAddr>>>,
     dir: tempfile::TempDir,
+    metrics: metrics_util::debugging::Snapshotter,
+    /// The tests run on one thread, the command processor included.
+    _recording: metrics::LocalRecorderGuard<'static>,
     _listener: BgpListener<FakeMd5>,
 }
 
 impl Daemon {
     async fn start(disk: Arc<dyn Disk>) -> Self {
+        let recorder: &'static _ =
+            Box::leak(Box::new(metrics_util::debugging::DebuggingRecorder::new()));
+        let recording = metrics::set_default_local_recorder(recorder);
         let cfg: config::Config = toml::from_str(
             "[daemon]\nlocal_as = 64511\nbgp_id = \"192.0.2.1\"\nfib_install = false\n",
         )
@@ -169,6 +175,8 @@ impl Daemon {
             incoming,
             spawned,
             dir,
+            metrics: recorder.snapshotter(),
+            _recording: recording,
             _listener: listener,
         }
     }
@@ -215,6 +223,16 @@ impl Daemon {
         s.rib.peer_remote_as.contains_key(&peer) && s.adj_ribs_in.contains_key(&peer)
     }
 
+    /// Whether any metric has a series of `peer`.
+    fn has_series(&self, peer: IpAddr) -> bool {
+        let peer = peer.to_string();
+        self.metrics
+            .snapshot()
+            .into_vec()
+            .iter()
+            .any(|(key, ..)| key.key().labels().any(|l| l.value() == peer))
+    }
+
     /// Nothing of `peer` is left anywhere an add puts something.
     async fn assert_no_trace(&self, peer: IpAddr) {
         assert!(!self.configured(peer).await, "in the routing state");
@@ -225,6 +243,9 @@ impl Daemon {
         );
         assert!(self.keys.configured(peer).is_none(), "a listener key");
         assert!(!self.saved().contains(&peer), "saved");
+        // Only removing a peer drops its series, and this one is not there to
+        // be removed.
+        assert!(!self.has_series(peer), "metrics");
     }
 }
 
@@ -259,6 +280,7 @@ async fn a_key_the_listener_cannot_take_refuses_the_peer() {
         *daemon.keys.port().0.lock().unwrap() = Kernel::Installs;
         daemon.add(PEER, "secret").await.unwrap();
         assert!(daemon.configured(PEER).await);
+        assert!(daemon.has_series(PEER), "an added peer has its metrics");
     }
 }
 

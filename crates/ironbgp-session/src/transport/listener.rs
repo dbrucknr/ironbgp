@@ -97,7 +97,11 @@
 //!   [`ListenerKeys::set_peer`] returns an error. The kernel does not drop
 //!   them, so the handshake completes, but no byte of BGP is read.
 //! - `BestEffort`: the peer's connections are accepted unauthenticated, with
-//!   a warning each time.
+//!   a warning.
+//!
+//! Each such connection is counted. The peer decides how often it connects, so
+//! the warnings about it are bounded: a few each hour in full, and a summary of
+//! the rest.
 //!
 //! # Address families
 //!
@@ -117,7 +121,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
+use tokio::time::Instant;
 
+use super::refusal_log::{ListenerLog, warn_or_debug};
 use super::tcp_md5::{
     KernelTcpMd5, Md5Enforcement, TcpMd5Auth, TcpMd5Error, TcpMd5Port, TcpMd5Unsupported,
 };
@@ -714,6 +720,7 @@ pub struct BgpListener<P: TcpMd5Port = KernelTcpMd5> {
     notify: Arc<Notify>,
     /// Admitted connections taken off the old socket while replacing it.
     ready: VecDeque<Inbound>,
+    log: ListenerLog,
 }
 
 impl<P: TcpMd5Port> fmt::Debug for BgpListener<P> {
@@ -751,6 +758,7 @@ impl<P: TcpMd5Port> BgpListener<P> {
             keys,
             notify,
             ready: VecDeque::new(),
+            log: ListenerLog::default(),
         })
     }
 
@@ -769,9 +777,9 @@ impl<P: TcpMd5Port> BgpListener<P> {
 
     /// The next connection that the key table admits.
     ///
-    /// Connections it rejects are closed and logged. Connections from a
-    /// best-effort peer whose key cannot be enforced are returned, with a
-    /// warning. Cancel-safe: a connection taken off the queue is kept for
+    /// Connections it rejects are closed, counted and logged. Connections from
+    /// a best-effort peer whose key cannot be enforced are returned, counted
+    /// and logged too. Cancel-safe: a connection taken off the queue is kept for
     /// the next call.
     ///
     /// # Errors
@@ -788,7 +796,9 @@ impl<P: TcpMd5Port> BgpListener<P> {
                 if self.is_current(&inbound) {
                     return Ok(inbound);
                 }
-                tracing::warn!(
+                let in_full = self.log.refused(inbound.peer.ip(), Instant::now());
+                warn_or_debug!(
+                    in_full,
                     peer = %inbound.peer,
                     "rejecting inbound BGP connection: its TCP MD5 key changed after it was accepted"
                 );
@@ -801,9 +811,13 @@ impl<P: TcpMd5Port> BgpListener<P> {
             let Some(listener) = &self.listener else {
                 continue;
             };
+            let summary_due = self.log.summary_due();
             tokio::select! {
                 biased;
                 () = self.notify.notified() => {}
+                // Ahead of `accept`, so that a flood cannot put it off.
+                () = tokio::time::sleep_until(summary_due.unwrap_or_else(Instant::now)),
+                    if summary_due.is_some() => self.log.summarise(summary_due),
                 accepted = listener.accept() => {
                     let (stream, addr) = accepted?;
                     if let Some(stamp) = self.admit(addr) {
@@ -881,17 +895,22 @@ impl<P: TcpMd5Port> BgpListener<P> {
     }
 
     /// The stamp of a connection from `addr` that may be used, or `None`.
-    /// Logs rejections.
-    fn admit(&self, addr: SocketAddr) -> Option<AuthStamp> {
+    /// Counts and logs rejections.
+    fn admit(&mut self, addr: SocketAddr) -> Option<AuthStamp> {
         if AddressFamily::of(addr.ip()) != self.family {
-            tracing::warn!(peer = %addr, "rejecting inbound connection: wrong address family");
+            // The kernel hands over none: an IPv6 socket is `IPV6_V6ONLY`. The
+            // host need not be a configured peer, so as for any other that is
+            // not, the line is at DEBUG.
+            tracing::debug!(peer = %addr, "rejecting inbound connection: wrong address family");
             return None;
         }
         let (admission, stamp) = self.keys.screen(addr.ip());
         match admission {
             Admission::Unkeyed | Admission::Authenticated => Some(stamp),
             Admission::Unauthenticated(why) => {
-                tracing::warn!(
+                let in_full = self.log.unauthenticated(addr.ip(), Instant::now());
+                warn_or_debug!(
+                    in_full,
                     peer = %addr,
                     reason = why.label(),
                     "accepting inbound BGP connection WITHOUT TCP MD5 authentication \
@@ -900,7 +919,12 @@ impl<P: TcpMd5Port> BgpListener<P> {
                 Some(stamp)
             }
             Admission::Rejected(why) => {
-                tracing::warn!(peer = %addr, "rejecting inbound BGP connection: {why}");
+                let in_full = self.log.refused(addr.ip(), Instant::now());
+                warn_or_debug!(
+                    in_full,
+                    peer = %addr,
+                    "rejecting inbound BGP connection: {why}"
+                );
                 None
             }
         }
@@ -934,6 +958,7 @@ impl QueuedAccept {
 
 impl<P: TcpMd5Port> Drop for BgpListener<P> {
     fn drop(&mut self) {
+        self.log.summarise(None);
         self.keys.detach(self.family);
     }
 }

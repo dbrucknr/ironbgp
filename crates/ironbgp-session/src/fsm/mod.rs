@@ -83,6 +83,7 @@ use crate::message::{
     NotificationError, NotificationMessage, OpenMessage, OpenMsgError, UpdateMessage,
     encode_capability_value,
 };
+use crate::transport::refusal_log::warn_or_debug;
 
 /// Placed in the two-byte `my_as` field when the real ASN exceeds 16 bits
 /// (RFC 6793).
@@ -889,7 +890,7 @@ impl Fsm {
     fn on_open_sent(&mut self, input: FsmInput) -> Vec<FsmOutput> {
         match input {
             FsmInput::MessageReceived(BgpMessage::Open(peer_open)) => {
-                match self.validate_open(&peer_open) {
+                match self.validate_open(&peer_open, true) {
                     Ok(negotiated) => {
                         self.negotiated_hold_time = negotiated;
                         self.peer_open = Some(peer_open);
@@ -1493,9 +1494,13 @@ impl Fsm {
     /// Validate a received OPEN, returning the negotiated hold time on success.
     /// Validates the peer's OPEN message. Returns the negotiated hold time on
     /// success, or `(error, data)` where `data` is the NOTIFICATION payload.
+    ///
+    /// What it logs is at DEBUG unless `in_full`: no timer paces the OPENs of
+    /// collision candidates.
     pub(crate) fn validate_open(
         &self,
         peer: &OpenMessage,
+        in_full: bool,
     ) -> Result<u16, (NotificationError, Vec<u8>)> {
         // RFC 4271 §6.2: the Data field is "the largest, locally-supported
         // version number less than the version the remote BGP peer bid", or
@@ -1611,7 +1616,7 @@ impl Fsm {
         let peer_role = match received.split_first() {
             None => None,
             Some((&first, rest)) if rest.iter().all(|&r| r == first) => Some(first),
-            Some(_) => return Err(role_mismatch("conflicting", local_role, &received)),
+            Some(_) => return Err(role_mismatch("conflicting", local_role, &received, in_full)),
         };
         // RFC 9234 §4.2, strict mode: "the connection is rejected using the
         // Role Mismatch Notification" if no Role is received.
@@ -1621,15 +1626,15 @@ impl Fsm {
                 .required_capabilities
                 .contains(&RequiredCapability::Role)
         {
-            return Err(role_mismatch("missing", local_role, &received));
+            return Err(role_mismatch("missing", local_role, &received, in_full));
         }
         // Table 2 lists only assigned Roles, so an unassigned received value
         // corresponds to none of ours.
         if let (Some(local), Some(peer_value)) = (local_role, peer_role) {
             match Role::from_wire_value(peer_value) {
-                None => return Err(role_mismatch("unassigned", local_role, &received)),
+                None => return Err(role_mismatch("unassigned", local_role, &received, in_full)),
                 Some(peer) if !local.is_compatible_with(peer) => {
-                    return Err(role_mismatch("pair", local_role, &received));
+                    return Err(role_mismatch("pair", local_role, &received, in_full));
                 }
                 Some(_) => {}
             }
@@ -1680,14 +1685,17 @@ impl Fsm {
 /// why: `reason` is `conflicting` (received values differ), `missing` (strict
 /// mode, none received), `unassigned` (a value outside Table 1) or `pair` (a
 /// pair outside Table 2). The line is in the session's span, which names the
-/// peer; a refused peer is retried only after the Idle hold time, which backs
-/// off, so the line repeats at most once per attempt.
+/// peer. On the session's own connection a refused peer is retried only after
+/// the Idle hold time, which backs off, so the line repeats at most once per
+/// attempt; a collision candidate's is at DEBUG unless `in_full`.
 fn role_mismatch(
     reason: &'static str,
     local: Option<Role>,
     received: &[u8],
+    in_full: bool,
 ) -> (NotificationError, Vec<u8>) {
-    tracing::warn!(
+    warn_or_debug!(
+        in_full,
         target: crate::transport::SESSION_LOG_TARGET,
         reason,
         local_role = local.map(Role::as_wire_value),

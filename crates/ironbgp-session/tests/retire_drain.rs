@@ -164,6 +164,28 @@ async fn a_drain_the_peer_never_ends_expires_at_the_close_deadline_and_is_counte
     assert_eq!(expired_count(&snapshotter), 1);
 }
 
+/// The expiry belongs to the session that retired. Its owner may have removed
+/// the peer at `Retired` and added it again, with counters of its own, before
+/// the drain expires (issue #243): those stay untouched. Another recorder
+/// stands for them here.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn an_expiry_after_the_peer_was_added_again_is_not_the_new_peers() {
+    let removed = DebuggingRecorder::new();
+    let guard = metrics::set_default_local_recorder(&removed);
+    let drains = CloseDrains::new();
+    let (mut handle, _peer) = session(&drains).await;
+    retire(&mut handle).await;
+    assert_eq!(drains.in_progress(), 1, "precondition");
+    drop(guard);
+
+    let added_again = DebuggingRecorder::new();
+    let _guard = metrics::set_default_local_recorder(&added_again);
+    drains.wait().await;
+    assert_eq!(drains.expired(), 1, "precondition: it did expire");
+    assert_eq!(expired_count(&added_again.snapshotter()), 0);
+    assert_eq!(expired_count(&removed.snapshotter()), 1);
+}
+
 /// The deadline counts from the close, writing included: a NOTIFICATION that
 /// took 3 s to write leaves the drain 2 s, not another 5.
 #[tokio::test(start_paused = true)]

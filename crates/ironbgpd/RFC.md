@@ -97,6 +97,10 @@ Decisions, and why:
 | AS 0 in AS_PATH | `TreatAsWithdraw` | removed | no candidate | RFC 7607 §2 → RFC 7606 |
 | AS_SET or AS_CONFED_SET in AS_PATH | `TreatAsWithdraw` | removed | no candidate | RFC 9774 §3 |
 
+All but the ignored prefixes are counted in `ironbgpd_bgp_routes_refused_total` by reason, and all
+but the AS loop, which is ordinary, are logged at WARN: the first UPDATE of a peer for each reason,
+then a summary at most every 60 s (issue #651; `daemon/refused_routes.rs`).
+
 Notes:
 
 - A syntactically invalid **NEXT_HOP attribute** is treat-as-withdraw for the *whole

@@ -368,6 +368,12 @@ pub(crate) enum Mutant {
     /// so what is pending waits for the rest of the walk.
     WalkStepsStarveSending,
 
+    // daemon/refused_routes.rs
+    /// Refused routes write a line for every UPDATE.
+    RefusedUnbounded,
+    /// Refused routes are not counted in the metric.
+    RefusedUncounted,
+
     // daemon/replay.rs
     /// `CompleteReplay` queues the released sessions' first-OPEN capabilities
     /// after it has let the state lock go, as #572 first did: another start
