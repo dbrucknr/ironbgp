@@ -31,14 +31,16 @@ use crate::config::PeerConfig;
 /// How long a session must stay Established for the restarts before it to be no
 /// longer consecutive with the next one.
 ///
-/// RFC 4486 §4 does not say when a run of retries ends. The invariant is that a
-/// peer whose table is over the limit is held down in the end, so the time must
-/// be longer than such a peer takes to send that many routes: a shorter one
-/// would clear the count in each session, and the peer would be restarted
-/// without bound. An hour is enough for 3.6 million routes at 1,000 a second.
-/// It is much longer than the session's own `DAMPING_RESET_AFTER` (60 s), which
-/// a slow table transfer outlasts, and where a mistake costs only a shorter
-/// wait.
+/// RFC 4486 §4 does not say when a run of retries ends, so this is local
+/// policy: a peer that exceeds its limit within an hour of each start is held
+/// down in the end. One that takes longer each time is not: it is restarted for
+/// as long as that goes on, about once an hour at most. The limit itself still
+/// ends every such session. A peer that has to stay down the first time needs
+/// `max_prefixes_restart` left unset.
+///
+/// The time has to be long, because a shorter one clears the count for a peer
+/// whose first table is still arriving. The session's own `DAMPING_RESET_AFTER`
+/// (60 s) would be too short; a mistake there costs only a shorter wait.
 pub(crate) const RUN_ENDS_AFTER: Duration = Duration::from_secs(3600);
 
 #[derive(Debug, Default)]
@@ -193,6 +195,28 @@ mod tests {
         assert!(r.allow(PEER, Instant::now()));
         r.remove(PEER);
         assert_eq!(r.made(PEER), 0);
+    }
+
+    /// The accepted limitation of [`RUN_ENDS_AFTER`]: a peer that exceeds its
+    /// limit only after that long is restarted every time, whatever its bound.
+    /// A moment sooner each time, and it is held down at the bound.
+    #[test]
+    fn a_peer_over_its_limit_once_an_hour_is_never_held_down() {
+        let short = RUN_ENDS_AFTER
+            .checked_sub(Duration::from_millis(1))
+            .unwrap();
+        for (up, restarted) in [(RUN_ENDS_AFTER, 50), (short, 2)] {
+            let mut r = PrefixRestarts::new(&[peer(Some(2))]);
+            let mut now = Instant::now();
+            let restarts = (0..50)
+                .take_while(|_| {
+                    r.established(PEER, now);
+                    now += up;
+                    r.allow(PEER, now)
+                })
+                .count();
+            assert_eq!(restarts, restarted, "up for {up:?} each time");
+        }
     }
 
     /// The time counts from Established to the end of that same session, and
