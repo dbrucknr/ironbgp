@@ -336,6 +336,13 @@ pub struct Route<A: IpAddress> {
 }
 
 impl<A: IpAddress> Route<A> {
+    /// This route as the tables hand theirs out, for code that reads either.
+    #[must_use]
+    #[inline]
+    pub fn view(&self) -> crate::RouteRef<'_, A> {
+        self.into()
+    }
+
     /// Returns the rare attributes, or a static default if absent.
     #[inline]
     pub fn rare_or_default(&self) -> &RareAttrs {
