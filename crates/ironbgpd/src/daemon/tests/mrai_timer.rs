@@ -122,6 +122,9 @@ impl crate::outbound::OutboundDecision for Fake {
     fn no_change(_: Nlri<Ipv4Addr>) -> Self {
         Fake::NoChange
     }
+    fn withdraw(_: Nlri<Ipv4Addr>) -> Self {
+        Fake::Withdraw
+    }
     fn prefix(&self) -> Nlri<Ipv4Addr> {
         unreachable!("the gate does not ask for it")
     }

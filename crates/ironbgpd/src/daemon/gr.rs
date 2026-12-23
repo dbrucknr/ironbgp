@@ -488,7 +488,7 @@ impl DaemonState {
             let decisions: Vec<PrefixDecision> = affected
                 .iter()
                 .map(|&nlri| {
-                    propagate_prefix(
+                    let decision = propagate_prefix(
                         nlri,
                         &self.rib.loc_rib,
                         adj_rib_out,
@@ -500,6 +500,14 @@ impl DaemonState {
                         &self.rib.confederation_members,
                         local_next_hop,
                         other_next_hop_treatment,
+                        v4_deferred,
+                    );
+                    // #703: the peer may hold it stale.
+                    stale_window::withdraw_if_stale(
+                        other_ip,
+                        adj_rib_out,
+                        decision,
+                        self.rib.loc_rib.best(&nlri).is_some(),
                         v4_deferred,
                     )
                 })
@@ -549,7 +557,7 @@ impl DaemonState {
             let decisions_v6: Vec<PrefixDecisionV6> = affected
                 .iter()
                 .map(|&nlri| {
-                    propagate_prefix_v6(
+                    let decision = propagate_prefix_v6(
                         nlri,
                         &self.rib.loc_rib_v6,
                         adj_rib_out_v6,
@@ -561,6 +569,14 @@ impl DaemonState {
                         &self.rib.confederation_members,
                         local_ipv6,
                         other_next_hop_treatment,
+                        v6_deferred,
+                    );
+                    // #703: the peer may hold it stale.
+                    stale_window::withdraw_if_stale(
+                        other_ip,
+                        adj_rib_out_v6,
+                        decision,
+                        self.rib.loc_rib_v6.best(&nlri).is_some(),
                         v6_deferred,
                     )
                 })
@@ -650,7 +666,7 @@ impl DaemonState {
             let decisions: Vec<PrefixDecision> = stale
                 .iter()
                 .map(|&nlri| {
-                    propagate_prefix(
+                    let decision = propagate_prefix(
                         nlri,
                         &self.rib.loc_rib,
                         adj_rib_out,
@@ -662,6 +678,14 @@ impl DaemonState {
                         &self.rib.confederation_members,
                         local_next_hop,
                         other_next_hop_treatment,
+                        v4_deferred,
+                    );
+                    // #703: the peer may hold it stale.
+                    stale_window::withdraw_if_stale(
+                        other_ip,
+                        adj_rib_out,
+                        decision,
+                        self.rib.loc_rib.best(&nlri).is_some(),
                         v4_deferred,
                     )
                 })
@@ -718,7 +742,7 @@ impl DaemonState {
             let decisions_v6: Vec<PrefixDecisionV6> = stale
                 .iter()
                 .map(|&nlri| {
-                    propagate_prefix_v6(
+                    let decision = propagate_prefix_v6(
                         nlri,
                         &self.rib.loc_rib_v6,
                         adj_rib_out_v6,
@@ -730,6 +754,14 @@ impl DaemonState {
                         &self.rib.confederation_members,
                         local_ipv6,
                         other_next_hop_treatment,
+                        v6_deferred,
+                    );
+                    // #703: the peer may hold it stale.
+                    stale_window::withdraw_if_stale(
+                        other_ip,
+                        adj_rib_out_v6,
+                        decision,
+                        self.rib.loc_rib_v6.best(&nlri).is_some(),
                         v6_deferred,
                     )
                 })

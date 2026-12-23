@@ -345,6 +345,15 @@ impl DaemonState {
         }
     }
 
+    /// Whether our OPENs carry a Graceful Restart capability with a Restart
+    /// Time, so that a peer keeps our routes when the session is lost (RFC 4724
+    /// §4.2).
+    fn advertises_graceful_restart(&self) -> bool {
+        self.config_capabilities.iter().any(
+            |c| matches!(c, Capability::GracefulRestart { restart_time, .. } if *restart_time > 0),
+        )
+    }
+
     /// Called when a BGP session reaches Established.
     ///
     /// Records the negotiated peer type, resets the peer's `AdjRibOut` to a
@@ -364,6 +373,8 @@ impl DaemonState {
     ) {
         let peer_id = PeerId::from(peer_ip);
         self.closing.forget(peer_ip);
+        // What this session's OPEN was built from (`SpawnConfig::capabilities`).
+        let history = self.established_peers.history(peer_ip);
         // From here on our OPENs to this peer may claim preserved forwarding.
         self.established_peers.record(peer_ip);
         self.confirm_store_if_every_peer_was_told();
@@ -407,8 +418,27 @@ impl DaemonState {
         let max_len = MessageSizeLimit::advertised_by(peer_capabilities).octets();
         self.negotiated_max_len.insert(peer_ip, max_len);
 
-        let (new_aro, new_aro_v6) =
+        let (mut new_aro, mut new_aro_v6) =
             make_adj_ribs_out_pair(peer_id, peer_type, self.rib.reflector_cluster_id());
+        // #703: a peer that kept our routes from the last session holds them
+        // stale until End-of-RIB (RFC 4724 §4.2). It keeps them only if we
+        // advertised the capability, only if it takes part in Graceful
+        // Restart, which it says by advertising it too, and past this OPEN
+        // only if it set the Forwarding State bit: always once this process has
+        // had a session with the peer (`LocalRestartBits::RE_ESTABLISHING`),
+        // and before that only where configuration allows it.
+        let may_preserve =
+            history == SessionHistory::EstablishedSinceStart || self.first_open_may_preserve;
+        #[cfg(test)]
+        let ours = self.advertises_graceful_restart()
+            || super::mutants::active(super::mutants::Mutant::StaleWindowIgnoresOurCapability);
+        #[cfg(not(test))]
+        let ours = self.advertises_graceful_restart();
+        if peer_gr.is_some() && ours && may_preserve {
+            let most = stale_window::bound(self.stale_withdrawals_most);
+            new_aro.open_stale_window(most);
+            new_aro_v6.open_stale_window(most);
+        }
         if let Some(aro) = self.adj_ribs_out.get_mut(&peer_ip) {
             retire_off_lock(std::mem::replace(aro, new_aro));
         }
@@ -519,9 +549,7 @@ impl DaemonState {
         }
 
         // RFC 4724: update gr_capable_peers from the peer's advertised capability.
-        let we_advertise_gr: bool = self.config_capabilities.iter().any(
-            |c| matches!(c, Capability::GracefulRestart { restart_time, .. } if *restart_time > 0),
-        );
+        let we_advertise_gr = self.advertises_graceful_restart();
         {
             let rib = self.rib_mut();
             if let Some(t) = peer_gr_time {
