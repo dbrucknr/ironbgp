@@ -32,7 +32,7 @@ full run is two commands. Why nextest, and why doctests are kept, is in
 | `cargo nextest run -p ironbgp-types -E 'test(prop_)'` | A nextest filterset; `cargo nextest help filterset` has the syntax |
 | `cargo nextest run -p ironbgpd --test restart` | One integration-test file (`crates/ironbgpd/tests/restart.rs`) |
 | `cargo nextest list -p <crate>` | List test names without running them |
-| `NEXTEST_RETRIES=0 cargo nextest run ... --no-fail-fast` | No retries, and run everything even after a failure. Retries are already 0 except for `ironbgp-e2e` (`.config/nextest.toml`) |
+| `cargo nextest run ... --no-fail-fast` | Run everything even after a failure. Nothing is ever retried (`.config/nextest.toml`) |
 | `cargo test -p ironbgp-policy --doc` | One crate's doctests |
 | `./scripts/check-test-bins.sh` (`just check-test-bins`) | Seconds, no compilation: fails if a `[[bin]]` target would be run as a test harness and hang nextest. CI's first test step |
 
