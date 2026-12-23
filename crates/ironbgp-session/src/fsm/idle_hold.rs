@@ -187,7 +187,9 @@ impl Damping {
             self.next = self.policy.initial();
         }
         self.before_failure = Some((self.next, self.refused));
-        if refused || std::mem::take(&mut self.refused_already) {
+        // Settled with this attempt, whichever way it ended.
+        let refused_already = std::mem::take(&mut self.refused_already);
+        if refused || refused_already {
             self.refused = self.refused.saturating_add(1);
             if self
                 .policy
@@ -395,6 +397,29 @@ mod tests {
             assert!(d.idle_hold(now, true).is_some());
         }
         assert_eq!(d.idle_hold(now, true), None);
+    }
+
+    /// A refusal remembered from one connection of an attempt is settled with
+    /// that attempt, whether the other connection was refused or failed: it
+    /// does not turn the next attempt's plain failure into a refusal.
+    #[test]
+    fn a_remembered_refusal_does_not_outlive_its_attempt() {
+        let now = Instant::now();
+        for refused_again in [true, false] {
+            let mut d = Damping::new(IdleHoldPolicy {
+                cease_retry_limit: NonZeroU32::new(1),
+                ..IdleHoldPolicy::default()
+            });
+            assert!(d.idle_hold(now, true).is_some());
+            d.attempt_goes_on();
+            assert!(d.idle_hold(now, refused_again).is_some(), "one refusal");
+            for _ in 0..3 {
+                assert!(
+                    d.idle_hold(now, false).is_some(),
+                    "a plain failure is no refusal ({refused_again})"
+                );
+            }
+        }
     }
 
     /// Without a limit, refusals are damped but never stop retries.
