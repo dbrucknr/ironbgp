@@ -123,7 +123,7 @@ Expected results come from the kernel's source and netlink(7), not from the code
 
 | Live-kernel tests | Run |
 |---|---|
-| `crates/ironbgp-sys/tests/kernel_fib_netns.rs`: real routes in a throwaway namespace | In CI. [Locally](docs/src/commands/build-test.md#kernel-fib-tests); on macOS, below |
+| `crates/ironbgp-sys/tests/kernel_fib_netns.rs`: real routes in a throwaway namespace; `kernel_fib_flush_netns.rs`: links going down, in another | In CI. [Locally](docs/src/commands/build-test.md#kernel-fib-tests); on macOS, below |
 | `crates/ironbgpd/src/fib/kernel_tests.rs`: the asynchronous writer, read back with `ip route` | **By hand only**, below |
 | [`crates/ironbgpd/tests/fib_table_next_hop/run.sh`](crates/ironbgpd/tests/fib_table_next_hop/README.md): the daemon between BIRD peers, for each setting of the two tables | **By hand only**; needs Docker. Its baseline records open gaps: read its README before updating a row |
 

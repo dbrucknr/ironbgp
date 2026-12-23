@@ -342,8 +342,17 @@ table gains a route to it. So:
   it unresolvable, even beneath a covering unicast route. Do not put the
   discard route on the speaker host.
 - Routes installed by BGP (any speaker's) never resolve a next hop.
-- If the snapshot is being resynchronised after a netlink error, `/readyz`
-  reports `kernel_fib_tracking_unavailable` as degraded.
+- When the link a next hop is on is set down, the next hop stops resolving and
+  the routes through it are withdrawn, even if the BGP session runs over
+  another link. They return with the link. A link that only loses its carrier
+  keeps its routes in the kernel, and the next hop still resolves.
+- While the snapshot is being resynchronised, `/readyz` reports
+  `kernel_fib_tracking_unavailable`: as not ready with `fib_required`, else as
+  degraded. That happens after a netlink error, and for a moment each time any
+  link goes down or any IPv4 address or nexthop object is removed, because the
+  kernel does not say which IPv4 routes went with it. If that keeps happening
+  (a flapping link, containers coming and going) the wait before each
+  resynchronisation grows from 100 ms to at most 10 s.
 
 Details: [Kernel routing tables](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#kernel-routing-tables).
 When would you want `true`? When the host itself forwards on the routes: a
@@ -1250,7 +1259,7 @@ with the exact log line, is in [Troubleshooting](deploy/troubleshooting.md).
 | IPv6 routes reach no eBGP peer over an IPv4 session | No `local_ipv6` (`ironbgpd_bgp_ipv6_next_hop_missing` = 1) | Set `local_ipv6` |
 | After a stop, a crash or a restart the router has nothing | Originated routes are not saved, and Graceful Restart is not set on both sides | The controller must replay after every start; then [Set up Graceful Restart](deploy/graceful-restart.md#when-it-goes-wrong) |
 | `/readyz` degraded with `replay_incomplete` | The timeout started the sessions; no `CompleteReplay` since, so no End-of-RIB | Have the controller finish its replay and call it |
-| `/readyz` degraded with `kernel_fib_tracking_unavailable` | The next-hop table snapshot is resynchronising | Usually transient; if it persists, look for netlink errors in the log |
+| `/readyz` degraded with `kernel_fib_tracking_unavailable` | The next-hop table snapshot is resynchronising | Usually transient; the log gives the cause. If it keeps coming back, look for a flapping link or netlink errors |
 | A stop exits `3`; the router keeps our routes as stale | The router did not end the connection before the deadline | Clear it on the router or wait for its timer; raise `shutdown_deadline` |
 | `watch stream fell behind` (`DATA_LOSS`) on `WatchPeers` | The reader was more than 1,024 changes behind | Reconnect and rebuild from the snapshot |
 

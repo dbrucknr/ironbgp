@@ -122,6 +122,8 @@ mod supervisor;
 // ── Platform-specific FibWriter ───────────────────────────────────────────────
 
 #[cfg(target_os = "linux")]
+mod flush;
+#[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::FibWriter;

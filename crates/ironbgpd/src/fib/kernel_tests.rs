@@ -702,6 +702,74 @@ async fn an_address_of_this_host_is_never_a_gateway<F: Family>(case: usize) {
     ip(&[F::FLAG, "route", "del", F::BEHIND]);
 }
 
+/// Issue #184: a link goes down, and the kernel drops the routes through it,
+/// the daemon's own included. When it is back, so are they: for that the daemon
+/// has to have noticed, and for IPv4 the kernel says nothing.
+async fn routes_come_back_with_their_link<F: Family>(case: usize) {
+    setup();
+    let link = format!("ironbgptest{case}");
+    let (address, gateway) = if F::FLAG == "-4" {
+        (format!("10.{case}.7.1/24"), format!("10.{case}.7.2"))
+    } else {
+        (format!("fd84:{case}::1/64"), format!("fd84:{case}::2"))
+    };
+    // The kernel removes IPv6 addresses with the link, but not IPv4 ones.
+    let up = || {
+        ip(&["link", "set", &link, "up"]);
+        ip(&[F::FLAG, "addr", "replace", &address, "dev", &link]);
+    };
+    ip(&["link", "add", &link, "type", "dummy"]);
+    up();
+    let (kernel_fib, mut changes) = KernelFib::new(TABLE);
+    let oracle = kernel_fib.oracle();
+    let resolver = KernelResolver {
+        oracle: kernel_fib.oracle(),
+        slot: SLOT,
+    };
+    let mut status = kernel_fib.status();
+    tokio::spawn(kernel_fib.spawn());
+    status
+        .wait_for(|s| s.health().is_ready())
+        .await
+        .expect("the table is read");
+    let fib = std::sync::Arc::new(FibManager::new(
+        FibWriter::new(TABLE, METRIC).expect("netlink socket"),
+        resolver,
+    ));
+    let told = std::sync::Arc::clone(&fib);
+    tokio::spawn(async move {
+        while changes.changed().await.is_ok() {
+            told.on_routing_change();
+        }
+    });
+    let prefix = F::prefix(case);
+    F::apply_via(&fib, &prefix, &gateway);
+    settle(&fib).await;
+    let installed = Kernel::Via(gateway.clone());
+    assert_eq!(kernel(F::FLAG, &prefix), installed);
+
+    ip(&["link", "set", &link, "down"]);
+    assert_eq!(kernel(F::FLAG, &prefix), Kernel::Absent);
+    let reaches = || match gateway.parse().unwrap() {
+        std::net::IpAddr::V4(a) => oracle.is_v4_reachable(a),
+        std::net::IpAddr::V6(a) => oracle.is_v6_reachable(a),
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while reaches() {
+        assert!(Instant::now() < deadline, "{gateway} still reachable");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    settle(&fib).await;
+
+    up();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while kernel(F::FLAG, &prefix) != installed {
+        assert!(Instant::now() < deadline, "{prefix} did not come back");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    ip(&["link", "del", &link]);
+}
+
 /// Tells the writer of routing changes, as the event loop does, until the
 /// kernel holds `want` for `prefix`.
 async fn until(family: &str, prefix: &str, want: &Kernel, fib: &FibManager) {
@@ -939,6 +1007,14 @@ kernel_test!(
 kernel_test!(
     ipv6_installed_gauge_is_what_the_kernel_holds,
     the_installed_gauge_is_what_the_kernel_holds::<V6>(400)
+);
+kernel_test!(
+    ipv4_routes_come_back_with_their_link,
+    routes_come_back_with_their_link::<V4>(184)
+);
+kernel_test!(
+    ipv6_routes_come_back_with_their_link,
+    routes_come_back_with_their_link::<V6>(185)
 );
 kernel_test!(
     ipv4_moved_gateway_is_followed,

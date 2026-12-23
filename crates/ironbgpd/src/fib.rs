@@ -1853,6 +1853,17 @@ pub(crate) enum FibStatusEvent {
 /// Retry counts at or above this, at each power of two, repeat the warning.
 const FIRST_REMINDER: u32 = 4;
 
+/// Whether becoming stale for this reason is part of normal running, and so not
+/// worth a WARN until retries fail too: the table changed in a way that has to
+/// be read again. On a host with containers that can be every few seconds.
+fn is_routine(cause: DegradedCause, attempts: u32) -> bool {
+    attempts < FIRST_REMINDER
+        && matches!(
+            cause,
+            DegradedCause::RoutesFlushed | DegradedCause::DumpInconsistent
+        )
+}
+
 /// The number of bits needed to write `n`; grows by one at each power of two.
 fn bit_length(n: u32) -> u32 {
     u32::BITS - n.leading_zeros()
@@ -1944,6 +1955,9 @@ fn log_fib_event(event: FibStatusEvent, status: &FibStatus) {
     let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
     match event {
         FibStatusEvent::Loaded => tracing::info!("kernel FIB snapshot loaded"),
+        FibStatusEvent::Degraded { cause, attempts } if is_routine(cause, attempts) => {
+            tracing::info!(%cause, attempts, "kernel FIB snapshot is being read again");
+        }
         FibStatusEvent::Degraded { cause, attempts } => tracing::warn!(
             %cause,
             attempts,
@@ -3974,6 +3988,32 @@ mod tests {
             Some(FibStatusEvent::StillDegraded { attempts: 9, .. })
         ));
         assert_eq!(fib_status_event((degraded(9), 0), (degraded(9), 0)), None);
+    }
+
+    /// A link going down is routine, and the default log starts at WARN; a
+    /// snapshot that stays stale, for whatever reason, is not.
+    #[test]
+    fn a_routine_reread_of_the_kernel_table_is_not_a_warning() {
+        use ironbgp_sys::fib::{DegradedCause, FibStatus};
+        use tracing::Level;
+
+        use super::{FibStatusEvent, log_fib_event};
+
+        let (log, _on) = crate::log_capture::capture_all();
+        for (cause, attempts, level) in [
+            (DegradedCause::RoutesFlushed, 0, Level::INFO),
+            (DegradedCause::DumpInconsistent, 1, Level::INFO),
+            (DegradedCause::DumpInconsistent, 4, Level::WARN),
+            (DegradedCause::NotificationsLost, 0, Level::WARN),
+            (DegradedCause::ConnectionLost, 0, Level::WARN),
+        ] {
+            log_fib_event(
+                FibStatusEvent::Degraded { cause, attempts },
+                &FibStatus::default(),
+            );
+            let line = log.lines().pop().unwrap();
+            assert_eq!(line.level, level, "{cause:?} after {attempts}");
+        }
     }
 
     /// PR #125 review: the logger must not treat the status it finds on

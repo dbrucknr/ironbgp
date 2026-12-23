@@ -62,7 +62,7 @@ the next start removes them). Run it under systemd with
 | `event_loop_unresponsive` | not ready | the event loop made no progress for 10 s (busy or stuck); the daemon stays live so that sessions are not dropped | lock-hold metrics below |
 | `kernel_fib_journal_unwritable` | not ready (with `fib_install`) | kernel route changes cannot be recorded, so none are made: **the kernel is frozen** | [Troubleshooting](troubleshooting.md#fib-errors) |
 | `kernel_fib_routes_not_applied` | not ready with `fib_required`, else degraded | some prefixes' latest kernel write failed, or another route blocks them | [Troubleshooting](troubleshooting.md#fib-errors) |
-| `kernel_fib_tracking_unavailable` | not ready with `fib_required`, else degraded | the kernel route snapshot is resynchronising or not loaded | |
+| `kernel_fib_tracking_unavailable` | not ready with `fib_required`, else degraded | the kernel route snapshot is not loaded, or is resynchronising: after a netlink error, or a link going down or an address being removed | |
 | `kernel_fib_unavailable` | degraded | `fib_required = false` and the route writer could not be opened | |
 | `rpki_data_unavailable` | not ready when RPKI rejects invalid routes | no usable validation data | |
 | `rpki_cache_disconnected` | degraded | the RTR cache is unreachable; data is kept while still usable | |
