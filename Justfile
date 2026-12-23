@@ -618,7 +618,7 @@ loadtest mrt_file='' *args:
 # replays a different collector peer's view, then a peer drops and returns,
 # withdraws, and replaces its routes), and requires identical Loc-RIB and peer
 # counters after every phase. See tools/ironbgp-loadtest/src/bin/equivalence.rs.
-# Extra arguments pass through, e.g. to also compare what a peer is sent:
+# Extra arguments pass through, e.g. to also compare everything a peer is sent:
 #   just equivalence ./latest-bview.gz main --limit 300 --observer
 #
 # Check that this tree behaves exactly like a git ref (default main) on a real table
@@ -638,6 +638,30 @@ equivalence mrt_file='' ref='main' *args:
     ./target/release/equivalence --mrt "{{mrt_file}}" \
         --baseline-bin target/equivalence/baseline-target/release/ironbgpd \
         --candidate-bin target/release/ironbgpd {{args}}
+
+# `just equivalence … --churn`: the observer peer's whole UPDATE stream is
+# compared (per prefix, every announcement's exact attribute bytes and every
+# withdrawal, step by step), through extra phases: an export-policy change
+# toward it and a Graceful Restart of a loader. A full table takes minutes;
+# `--limit 200000` is quicker. See tools/ironbgp-loadtest/README.md.
+#
+# Check that this tree sends peers exactly what a git ref (default main) sends
+wire-diff mrt_file='' ref='main' *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ -z "{{mrt_file}}" ]; then
+        echo "Usage: just wire-diff ./latest-bview.gz [git-ref] [equivalence options…]"
+        exit 1
+    fi
+    just equivalence "{{mrt_file}}" "{{ref}}" --churn {{args}}
+
+# Patches one community onto one prefix in a throwaway worktree of `ref`
+# (default HEAD) and passes only if `wire-diff`'s comparison reports it.
+# See scripts/wire-diff-control.sh.
+#
+# Negative control: show that wire-diff catches one changed community
+wire-diff-control mrt_file='' ref='HEAD' *args:
+    ./scripts/wire-diff-control.sh "{{mrt_file}}" "{{ref}}" {{args}}
 
 # The current releases, not the e2e suite's Debian packages. Versions and
 # sources: tools/ironbgp-loadtest/HEADTOHEAD.md. Holo builds from source
@@ -718,7 +742,7 @@ fuzz-build:
 # Corpus dirs aren't committed (see .gitignore) — cargo-fuzz errors if the
 # target directory doesn't exist, so create it on a fresh clone / cache miss.
 fuzz-smoke: fuzz-build
-    mkdir -p tools/ironbgp-fuzz/corpus/session_framing tools/ironbgp-fuzz/corpus/session_message tools/ironbgp-fuzz/corpus/rtr_pdu tools/ironbgp-fuzz/corpus/bmp_stream tools/ironbgp-fuzz/corpus/client_convert tools/ironbgp-fuzz/corpus/update_rfc7606 tools/ironbgp-fuzz/corpus/open_negotiation tools/ironbgp-fuzz/corpus/prefix_text tools/ironbgp-fuzz/corpus/originated_store tools/ironbgp-fuzz/corpus/fib_journal
+    mkdir -p tools/ironbgp-fuzz/corpus/session_framing tools/ironbgp-fuzz/corpus/session_message tools/ironbgp-fuzz/corpus/rtr_pdu tools/ironbgp-fuzz/corpus/bmp_stream tools/ironbgp-fuzz/corpus/client_convert tools/ironbgp-fuzz/corpus/update_rfc7606 tools/ironbgp-fuzz/corpus/open_negotiation tools/ironbgp-fuzz/corpus/prefix_text tools/ironbgp-fuzz/corpus/originated_store tools/ironbgp-fuzz/corpus/fib_journal tools/ironbgp-fuzz/corpus/rib_interner
     PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir tools/ironbgp-fuzz session_framing tools/ironbgp-fuzz/corpus/session_framing -- -max_total_time=60
     PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir tools/ironbgp-fuzz session_message tools/ironbgp-fuzz/corpus/session_message -- -max_total_time=60
     PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir tools/ironbgp-fuzz rtr_pdu tools/ironbgp-fuzz/corpus/rtr_pdu -- -max_total_time=60
@@ -729,6 +753,7 @@ fuzz-smoke: fuzz-build
     PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir tools/ironbgp-fuzz prefix_text tools/ironbgp-fuzz/corpus/prefix_text -- -max_total_time=60
     PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir tools/ironbgp-fuzz originated_store tools/ironbgp-fuzz/corpus/originated_store -- -max_total_time=60
     PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir tools/ironbgp-fuzz fib_journal tools/ironbgp-fuzz/corpus/fib_journal -- -max_total_time=60
+    PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir tools/ironbgp-fuzz rib_interner tools/ironbgp-fuzz/corpus/rib_interner -- -max_total_time=60
 
 # Extended fuzzing of the framing decode path — runs until Ctrl-C, grows corpus
 fuzz-framing corpus="tools/ironbgp-fuzz/corpus/session_framing":

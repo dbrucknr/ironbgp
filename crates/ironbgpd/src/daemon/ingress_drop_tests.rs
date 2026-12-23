@@ -860,6 +860,7 @@ fn run_agreed(
         &super::PeerBlackhole::from_config(Some(&scope), None),
         books,
         wire,
+        &mut ironbgp_rib::RareAttrsInterner::new(),
     )
 }
 

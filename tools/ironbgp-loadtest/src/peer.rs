@@ -194,6 +194,27 @@ impl PeerHandle {
         Self::connect_inner(name, src, dst, open, false, true).await
     }
 
+    /// [`connect`](Self::connect), with `extra` capabilities in the OPEN
+    /// after the four-octet AS and IPv4 unicast ones: e.g. a Graceful Restart
+    /// capability (RFC 4724 §3), which makes the daemon retain this peer's
+    /// routes when the session is lost.
+    ///
+    /// # Errors
+    ///
+    /// As [`connect`](Self::connect).
+    pub async fn connect_with_capabilities(
+        name: &str,
+        src: Ipv4Addr,
+        dst: SocketAddr,
+        my_as: u32,
+        hold: u16,
+        extra: &[Capability],
+    ) -> io::Result<Self> {
+        let mut open = ipv4_open(src, my_as, hold);
+        open.capabilities.extend_from_slice(extra);
+        Self::connect_inner(name, src, dst, open, false, false).await
+    }
+
     async fn connect_inner(
         name: &str,
         src: Ipv4Addr,

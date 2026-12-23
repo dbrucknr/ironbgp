@@ -667,6 +667,7 @@ impl DaemonState {
             })
             .unwrap_or_default();
         self.gr.stop_stale_timer_v4(peer_ip);
+        self.received_attrs.released(nlris.len());
         let oracle = Arc::clone(&self.oracle_v4);
         let effects = retire_routes(
             PeerId::from(peer_ip),
@@ -693,6 +694,7 @@ impl DaemonState {
             })
             .unwrap_or_default();
         self.gr.stop_stale_timer_v6(peer_ip);
+        self.received_attrs.released(nlris.len());
         let oracle = Arc::clone(&self.oracle_v6);
         let effects = retire_routes(
             PeerId::from(peer_ip),

@@ -19,6 +19,11 @@ ahash             = { workspace = true }
 hashbrown         = { workspace = true }
 smallvec          = { workspace = true }
 
+[features]
+# Consistency checks in a running daemon (src/invariants.rs): a violation
+# panics. For labs and soaks; never in a default or published build.
+invariants = []
+
 [dev-dependencies]
 criterion         = { workspace = true }
 proptest          = { workspace = true }

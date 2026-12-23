@@ -84,6 +84,11 @@ impl DaemonState {
             likely_v6.extend(adj_rib_in.routes().map(|(nlri, _)| *nlri));
             super::peering::retire_off_lock(adj_rib_in.clear());
         }
+        // Counted toward the interner's next sweep, which runs after a later
+        // UPDATE: these routes are dropped off the lock, so a sweep now could
+        // still find them in use.
+        self.received_attrs
+            .released(likely_v4.len() + likely_v6.len());
         // The blackhole claims too: RFC 7999 null routes bypass the Loc-RIB,
         // so `rib_withdraw_peer_*` never reports them.
         let v4 = RibEffects {

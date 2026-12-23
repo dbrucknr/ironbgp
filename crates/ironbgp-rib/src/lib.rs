@@ -8,6 +8,7 @@ mod best_table;
 mod canonical;
 pub mod growing;
 mod intern;
+pub mod invariants;
 pub mod loc_rib;
 mod mutants;
 pub mod next_hop;
@@ -30,7 +31,7 @@ pub use adj_rib_in::AdjRibIn;
 pub use adj_rib_out::{
     AdjRibOut, DEFERRED_SEEN_MOST, InsertOutcome, Owed, Owes, StaleDeferred, StaleWithdrawal,
 };
-pub use intern::RareAttrsInterner;
+pub use intern::{RareAttrsInterner, SETTLE_RETRY_MAX, SETTLE_TICKS};
 pub use loc_rib::{BestPathChange, LocRib, RibView};
 pub use peer::PeerId;
 pub use route::{EffectiveRouterId, RareAttrs, Route, RouteBuilder, Staleness};

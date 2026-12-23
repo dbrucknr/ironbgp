@@ -153,7 +153,7 @@ pub(super) async fn on_room(state: &Arc<RwLock<DaemonState>>, peer: IpAddr, gene
 pub(in crate::daemon) async fn on_heartbeat(state: &Arc<RwLock<DaemonState>>) {
     crate::log_output::publish_metrics();
     crate::panic_hook::publish_metrics();
-    let (summary, refused, limit, work) = {
+    let (summary, refused, limit, work, settle) = {
         let s = state.read().await;
         crate::daemon::replay::publish_replay_wait(&s);
         let summary = s.route_activity.summarize(
@@ -168,11 +168,16 @@ pub(in crate::daemon) async fn on_heartbeat(state: &Arc<RwLock<DaemonState>>) {
             s.originated_limit.log_changes(Instant::now());
         }
         s.publish_rpki_answer_records();
+        crate::metrics::set_shared_attribute_sets(s.received_attrs.len(), s.originated_attrs.len());
+        if let Some(tick) = ironbgp_rib::invariants::tick() {
+            s.check_invariants(tick);
+        }
         (
             summary,
             s.take_refused_summaries(Instant::now()),
             Arc::clone(&s.originated_limit),
             s.has_outbound_work(),
+            s.received_attrs.settle_due(),
         )
     };
     // After the lock is released: a log reader that stalls must not hold up a
@@ -182,6 +187,13 @@ pub(in crate::daemon) async fn on_heartbeat(state: &Arc<RwLock<DaemonState>>) {
     }
     crate::daemon::refused_routes::log_summaries(refused);
     limit.log_changes(Instant::now());
+    // Once a quiet spell starts, the received-attribute sets every table has
+    // let go of since the last sweep are freed (ADR-104).
+    if settle {
+        crate::lock_timing::write_timed(state, "received_attrs_settle")
+            .await
+            .settle_received_attrs();
+    }
     if !work {
         return;
     }

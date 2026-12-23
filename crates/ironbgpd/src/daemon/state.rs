@@ -76,6 +76,12 @@ pub(crate) struct DaemonState {
     /// readers clone: the interner frees a set once it holds the only
     /// reference, and a clone would hold another.
     pub(crate) originated_attrs: RareAttrsInterner,
+    /// The same for received routes: one shared `RareAttrs` per distinct
+    /// value among every peer's routes, both families (ADR-104). Told of
+    /// every route an UPDATE names, and of the routes a session's end, a
+    /// family flush or a Graceful Restart sweep deletes; swept after each
+    /// UPDATE.
+    pub(crate) received_attrs: RareAttrsInterner,
     /// What the API changed in the originated routes since the last summary
     /// line (ADR-080).
     pub(crate) route_activity: crate::route_log::RouteActivity,
@@ -589,6 +595,7 @@ impl DaemonState {
         Self {
             rib,
             originated_attrs: RareAttrsInterner::new(),
+            received_attrs: RareAttrsInterner::new(),
             route_activity: crate::route_log::RouteActivity::default(),
             originated_limit: super::originated_limit::OriginatedLimit::unlimited(),
             import_policies,
