@@ -345,7 +345,7 @@ fn the_lower_identifier_wins_whichever_route_came_first() {
     }
 }
 
-/// #73, found by running the same events through BIRD, FRR and GoBGP: B (the
+/// #73, found by running the same events through BIRD, FRR and `GoBGP`: B (the
 /// lower identifier) is best with the shorter path, then announces the prefix
 /// again with a path as long as A's. (f) chooses B still. RFC 5004 §3, which
 /// keeps "the existing best path", would too.

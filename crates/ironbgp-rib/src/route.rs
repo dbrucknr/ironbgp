@@ -295,10 +295,8 @@ pub struct Route<A: IpAddress> {
     pub peer_type: PeerType,
     /// Unix timestamp (seconds) when this route was first received or created.
     ///
-    /// Stored as `u32` (saves 12 bytes vs `Instant`). For display and
-    /// monitoring: best-path selection does not read it (#73). Set
-    /// automatically by
-    /// [`RouteBuilder::build`]. Wraps in year 2106.
+    /// Stored as `u32` (saves 12 bytes vs `Instant`). Best-path selection
+    /// does not read it (#73). Set automatically by [`RouteBuilder::build`]. Wraps in year 2106.
     pub received_at: u32,
     /// The BGP Identifier (router-id) of the peer this route was learned
     /// from, as advertised in that peer's OPEN message — `None` for locally
@@ -990,8 +988,7 @@ mod tests {
     }
 
     /// A route built without a time of receipt is stamped with the wall
-    /// clock, in Unix seconds (`received_at`'s contract), which operators
-    /// see as the route's age.
+    /// clock, in Unix seconds (`received_at`'s contract).
     #[test]
     fn a_route_built_now_carries_the_current_unix_time() {
         let unix_now = || {
