@@ -532,6 +532,34 @@ fn check_does_not_tighten_the_sidecars_permissions() {
     assert_eq!(mode(&sidecar), 0o644);
 }
 
+/// #363: `check` and the kernel agree on whether metrics at `::` and health
+/// at `127.0.0.1` can share a port. What the kernel does is found by binding
+/// the two, not by asking for the setting the daemon reads.
+#[cfg(target_os = "linux")]
+#[test]
+fn check_and_the_kernel_agree_on_an_ipv6_wildcard_beside_an_ipv4_listener() {
+    let wildcard = TcpListener::bind("[::]:0").unwrap();
+    let port = wildcard.local_addr().unwrap().port();
+    let clash = TcpListener::bind(("127.0.0.1", port))
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse);
+    drop(wildcard);
+    let site = Site::new(&format!(
+        "{BASE}grpc_port = {}\nbgp_port = {}\nmetrics_port = {port}\nhealth_port = {port}\n\
+         metrics_address = \"::\"\n",
+        port ^ 1,
+        port ^ 2
+    ));
+    let output = site.check();
+    let err = stderr(&output);
+    if clash {
+        assert_eq!(output.status.code(), Some(1), "{err}");
+        assert!(err.contains("[daemon] health_port"), "{err}");
+        assert!(err.contains("bindv6only"), "{err}");
+    } else {
+        assert_eq!(output.status.code(), Some(0), "{err}");
+    }
+}
+
 #[test]
 fn check_wants_exactly_one_file() {
     let none = Command::new(env!("CARGO_BIN_EXE_ironbgpd"))
@@ -546,6 +574,56 @@ fn check_wants_exactly_one_file() {
         .unwrap();
     assert_eq!(missing.status.code(), Some(1));
     assert!(stderr(&missing).contains("failed to read"));
+}
+
+/// #517: an option is answered or refused as one. Before, each was read as
+/// the path of a configuration file. Nothing is read or started for any of
+/// them, so a directory with no configuration will do.
+#[test]
+fn options_are_answered_or_refused_and_never_read_as_a_file() {
+    let run = |args: &[&str]| {
+        let dir = tempfile::tempdir().unwrap();
+        Command::new(env!("CARGO_BIN_EXE_ironbgpd"))
+            .args(args)
+            .current_dir(dir.path())
+            .output()
+            .unwrap()
+    };
+    for args in [&["--help"][..], &["-h"], &["check", "--help"]] {
+        let output = run(args);
+        assert_eq!(output.status.code(), Some(0), "{args:?}");
+        assert_eq!(stderr(&output), "", "{args:?}");
+        for expected in [
+            "ironbgpd <config.toml>",
+            "ironbgpd check <config.toml>",
+            "sidecar export",
+            "sidecar restore",
+            "RUST_LOG",
+            "--version",
+        ] {
+            assert!(
+                stdout(&output).contains(expected),
+                "{args:?}: no {expected:?}"
+            );
+        }
+    }
+    for args in [["--version"], ["-V"]] {
+        let output = run(&args);
+        assert_eq!(output.status.code(), Some(0), "{args:?}");
+        assert_eq!(
+            stdout(&output),
+            concat!("ironbgpd ", env!("CARGO_PKG_VERSION"), "\n")
+        );
+    }
+    for args in [&["--bogus"][..], &["check", "--bogus"]] {
+        let output = run(args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert_eq!(stdout(&output), "", "{args:?}");
+        let err = stderr(&output);
+        assert!(err.contains("unknown option '--bogus'"), "{args:?}: {err}");
+        assert!(err.contains("usage:"), "{args:?}: {err}");
+        assert!(!err.contains("failed to read"), "{args:?}: {err}");
+    }
 }
 
 /// A valid configuration still starts: the preflight is not a new way to fail.

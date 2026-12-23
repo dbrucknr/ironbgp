@@ -11,11 +11,13 @@ This page only lists the invocations.
 
 ## ironbgpd
 
-`ironbgpd` takes positional arguments only; it has no `--help`.
+Any other argument that starts with `-` is an error: exit 1, with the usage on
+standard error. Write a file whose name starts with `-` as `./-name`.
 
 | Command | What it does / when |
 |---|---|
 | `cargo build --release -p ironbgpd` | Builds `target/release/ironbgpd` |
+| `ironbgpd --help`, `ironbgpd --version` | Prints the commands, options and environment variables, or the version; exit 0 (`-h` and `-V` are the same) |
 | `ironbgpd check config.toml` | Reads and decides everything a start would, binds and writes nothing. Exit 0: may start (warnings on stderr); exit 1: may not, every error listed. Use in CI and before a deployment |
 | `RUST_LOG=info ironbgpd config.toml` | Runs the daemon. `RUST_LOG` takes `error`, `warn`, `info`, `debug`, `trace` or per-module filters such as `ironbgpd=debug,ironbgp_session=debug`; unset, the daemon logs `warn` and above ([Logs](../deploy/health.md#logs)) |
 | `RUST_LOG=info cargo run -p ironbgpd -- config.toml` | The same without a separate build step |
