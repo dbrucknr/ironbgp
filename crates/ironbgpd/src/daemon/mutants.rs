@@ -207,9 +207,18 @@ pub(crate) enum Mutant {
     /// A change of the host's own addresses is not looked at: a route received
     /// before keeps the verdict it got then, as before #318.
     OwnAddressChangeIgnored,
-    /// Every route a change of the host's addresses touches is imported again
-    /// in one hold.
+    /// Every route a change of the host's addresses touches is found and
+    /// imported again in one hold.
     OwnAddressImportInOneHold,
+    /// The walk for those routes reads every received route in one hold, as at
+    /// first in #318.
+    OwnAddressScanInOneHold,
+    /// A second change during the walk starts it again for that change alone: a
+    /// route the walk had not reached keeps the verdict from before the first.
+    OwnAddressWalkForgetsFirstChange,
+    /// A second change during the walk does not start it again: a route it had
+    /// passed keeps the verdict from before the second.
+    OwnAddressWalkNotRestarted,
 
     // daemon/overlap.rs
     /// A change ahead of a walk is timed by the change, not by the walk.

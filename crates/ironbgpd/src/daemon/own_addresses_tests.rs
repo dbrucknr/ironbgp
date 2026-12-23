@@ -22,14 +22,17 @@
 // Negative controls (`super::mutants`): `OnlySessionAddressIsOwn` (the code
 // before #318), `OwnAddressChangeIgnored` and `OwnAddressImportInOneHold`.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use ironbgp_rib::oracle::NextHopOracle;
 use ironbgp_rib::{BestPathChange, RouteBuilder};
-use ironbgp_session::message::{MpReachNlri, PathAttribute, Prefix, UpdateMessage};
+use ironbgp_session::message::{Capability, MpReachNlri, PathAttribute, Prefix, UpdateMessage};
+use ironbgp_session::transport::TerminationReason;
 use ironbgp_sys::fib::{Ipv4Prefix, Ipv6Prefix, OwnAddresses};
-use ironbgp_types::{AfiSafi, AsPath, Asn, NextHop, Nlri, Origin};
+use ironbgp_types::{AfiSafi, AsPath, Asn, NextHop, Nlri, Origin, PeerType};
 
 use super::DaemonState;
 use super::deferral::SelectionDeferral;
@@ -294,11 +297,14 @@ fn check_bounded_holds() -> Result<(), String> {
 
     *host.0.lock().unwrap() = false;
     state.on_fib_change();
+    if state.rib.loc_rib.best_len() == 0 {
+        until_it_imports(&mut state);
+    }
     let mut before = state.rib.loc_rib.best_len();
     if before == 0 || before > FIB_RECOMPUTE_PREFIXES || !state.fib_recompute_owed() {
         return Err(format!("the first hold imported {before} of {n}"));
     }
-    // The last prefix is withdrawn and C goes away, both still queued.
+    // The last prefix is withdrawn and C goes away before the walk ends.
     let last = prefixes[n - 1];
     state.on_route_update(
         IpAddr::V4(PEER_A),
@@ -308,6 +314,7 @@ fn check_bounded_holds() -> Result<(), String> {
             announced: vec![],
         },
     );
+    state.on_terminated(IpAddr::V4(PEER_C), TerminationReason::Unclean, false);
     state.remove_peer(IpAddr::V4(PEER_C));
     while state.fib_recompute_owed() {
         state.step_fib_recompute();
@@ -345,4 +352,313 @@ fn a_change_while_selection_is_deferred_selects_nothing_early() {
     host.assign(&mut state, false);
     assert_eq!(selected(&state), NEITHER, "still deferred");
     assert_eq!(last_written(&fib), [None; 2]);
+
+    // Ours again, and then released: selected with the addresses of now.
+    host.assign(&mut state, true);
+    release(&mut state);
+    assert_eq!(selected(&state), NEITHER, "released while it is ours");
+    host.assign(&mut state, false);
+    assert_eq!(selected(&state), BOTH);
+}
+
+/// The Selection_Deferral_Timer expires, as the event loop does it.
+fn release(state: &mut DaemonState) {
+    state.force_release_selection_deferral();
+    while state.selection_owed() {
+        state.step_selection();
+    }
+}
+
+// ── A walk over a table larger than one step ─────────────────────────────────
+
+/// The next hops of the walk's tests: two that may be ours, and one that never
+/// is.
+const X: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 70);
+const Y: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 71);
+const Z: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 72);
+
+/// The addresses assigned, any set of them.
+#[derive(Clone, Default)]
+struct Assigned(Arc<Mutex<BTreeSet<Ipv4Addr>>>);
+
+impl Assigned {
+    /// Changes the addresses and tells the daemon, which does one hold's work.
+    fn set(&self, state: &mut DaemonState, addresses: &[Ipv4Addr]) {
+        *self.0.lock().unwrap() = addresses.iter().copied().collect();
+        state.on_fib_change();
+    }
+}
+
+fn walked_daemon() -> (DaemonState, Assigned) {
+    let (mut state, _rx) = established();
+    let assigned = Assigned::default();
+    let read = assigned.clone();
+    state.read_own_addresses_with(move || {
+        let v4 = read.0.lock().unwrap().clone();
+        OwnAddresses::new(v4.iter().map(|a| Ipv4Prefix::new(*a, 32).unwrap()), [])
+    });
+    (state, assigned)
+}
+
+fn host_route(i: usize) -> Nlri<Ipv4Addr> {
+    let base = u32::from(Ipv4Addr::new(198, 18, 0, 0));
+    let addr = Ipv4Addr::from(base + u32::try_from(i).unwrap());
+    Nlri::new(addr, 32).unwrap()
+}
+
+fn send(state: &mut DaemonState, prefixes: &[Nlri<Ipv4Addr>], next_hop: Ipv4Addr) {
+    for chunk in prefixes.chunks(500) {
+        let mut update = announce(&[AS_A], chunk, &[]);
+        update.attributes.truncate(2);
+        update.attributes.push(PathAttribute::NextHop(next_hop));
+        state.on_route_update(IpAddr::V4(PEER_A), update);
+    }
+}
+
+fn withdraw(state: &mut DaemonState, prefixes: &[Nlri<Ipv4Addr>]) {
+    let update = UpdateMessage {
+        withdrawn: prefixes.to_vec(),
+        attributes: vec![],
+        announced: vec![],
+    };
+    state.on_route_update(IpAddr::V4(PEER_A), update);
+}
+
+fn finish(state: &mut DaemonState) -> usize {
+    let mut holds = 0;
+    while state.fib_recompute_owed() {
+        state.step_fib_recompute();
+        holds += 1;
+    }
+    holds
+}
+
+/// Steps until the walk has imported some routes: on a stalled machine a hold
+/// may spend its time on reading alone.
+fn until_it_imports(state: &mut DaemonState) {
+    let before = state.rib.loc_rib.best_len();
+    while state.rib.loc_rib.best_len().abs_diff(before) < 8 && state.fib_recompute_owed() {
+        state.step_fib_recompute();
+    }
+}
+
+const N: usize = 3 * FIB_RECOMPUTE_PREFIXES;
+
+/// No route is through the address that changed: a hold still reads no more
+/// than a step's worth, so N routes take at least three.
+fn check_bounded_scan() -> Result<(), String> {
+    let (mut state, assigned) = walked_daemon();
+    let all: Vec<_> = (0..N).map(host_route).collect();
+    send(&mut state, &all, Z);
+    assigned.set(&mut state, &[X]);
+    // The walk's holds alone: the change also has selection run again.
+    let mut holds = 1;
+    while state.own_addresses.owes_import() {
+        state.step_own_address_import(Instant::now());
+        holds += 1;
+    }
+    finish(&mut state);
+    expect("selected", state.rib.loc_rib.best_len(), N)?;
+    if holds < N / FIB_RECOMPUTE_PREFIXES {
+        return Err(format!("{N} routes read in {holds} holds"));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_change_touching_no_route_is_followed_in_bounded_holds() {
+    check_bounded_scan().unwrap();
+}
+
+#[test]
+fn negative_control_every_route_is_read_in_one_hold() {
+    let _on = activate(Mutant::OwnAddressScanInOneHold);
+    assert!(check_bounded_scan().is_err());
+}
+
+/// Every route is through X, which becomes ours; part of the way through, it is
+/// no longer. The routes already ignored are selected again.
+fn check_changed_back_during_the_walk() -> Result<(), String> {
+    let (mut state, assigned) = walked_daemon();
+    let all: Vec<_> = (0..N).map(host_route).collect();
+    send(&mut state, &all, X);
+    assigned.set(&mut state, &[X]);
+    until_it_imports(&mut state);
+    let left = state.rib.loc_rib.best_len();
+    if left == N || left == 0 {
+        return Err(format!("setup: {left} of {N} left after one hold"));
+    }
+    assigned.set(&mut state, &[]);
+    finish(&mut state);
+    expect("selected", state.rib.loc_rib.best_len(), N)
+}
+
+#[test]
+fn an_address_that_changes_back_during_the_walk_leaves_no_old_verdict() {
+    check_changed_back_during_the_walk().unwrap();
+}
+
+#[test]
+fn negative_control_the_walk_is_not_restarted() {
+    let _on = activate(Mutant::OwnAddressWalkNotRestarted);
+    assert!(check_changed_back_during_the_walk().is_err());
+}
+
+/// X becomes ours; part of the way through, Y does too. The routes through X
+/// that the walk had not reached are ignored in the end as well.
+fn check_another_change_during_the_walk() -> Result<(), String> {
+    let (mut state, assigned) = walked_daemon();
+    let all: Vec<_> = (0..N).map(host_route).collect();
+    send(&mut state, &all, X);
+    assigned.set(&mut state, &[X]);
+    assigned.set(&mut state, &[X, Y]);
+    finish(&mut state);
+    expect("selected", state.rib.loc_rib.best_len(), 0)
+}
+
+#[test]
+fn another_change_during_the_walk_does_not_forget_the_first() {
+    check_another_change_during_the_walk().unwrap();
+}
+
+#[test]
+fn negative_control_the_first_change_is_forgotten() {
+    let _on = activate(Mutant::OwnAddressWalkForgetsFirstChange);
+    assert!(check_another_change_during_the_walk().is_err());
+}
+
+/// Routes the walk has passed, and routes it has not reached, are replaced,
+/// withdrawn and announced between its steps.
+#[test]
+fn routes_changed_behind_and_ahead_of_the_walk_are_judged_as_they_are() {
+    let (mut state, assigned) = walked_daemon();
+    let all: Vec<_> = (0..N).map(host_route).collect();
+    send(&mut state, &all, X);
+    assigned.set(&mut state, &[X]);
+    until_it_imports(&mut state);
+    // Where the walk is shows in the Loc-RIB: it has ignored what it passed.
+    let (ahead, behind): (Vec<_>, Vec<_>) = all
+        .iter()
+        .partition(|n| state.rib.loc_rib.best(n).is_some());
+    assert!(ahead.len() > 10 && behind.len() > 7 && state.fib_recompute_owed());
+    let new: Vec<_> = (N..N + 5_000).map(host_route).collect();
+    let mut want = BTreeSet::new();
+    for side in [&behind, &ahead] {
+        send(&mut state, &side[0..3], Z);
+        want.extend(side[0..3].iter().copied());
+        withdraw(&mut state, &side[3..6]);
+        // Withdrawn and back, through us and not.
+        withdraw(&mut state, &side[6..8]);
+        send(&mut state, &side[6..7], X);
+        send(&mut state, &side[7..8], Z);
+        want.insert(side[7]);
+    }
+    // Enough new ones to split the table's segments.
+    send(&mut state, &new[..2_500], Z);
+    send(&mut state, &new[2_500..], X);
+    want.extend(new[..2_500].iter().copied());
+    finish(&mut state);
+    assert_eq!(best(&state), want);
+}
+
+fn best(state: &DaemonState) -> BTreeSet<Nlri<Ipv4Addr>> {
+    state.rib.loc_rib.best_routes().map(|(n, _)| n).collect()
+}
+
+/// Any order of address changes, UPDATEs, session restarts and steps: once
+/// nothing is owed, the routes selected are those A advertises whose next hop
+/// is not ours (§6.3 (a)). The model is A's latest advertisements and the
+/// addresses, nothing else.
+#[test]
+fn any_order_of_changes_ends_with_the_verdict_of_the_current_addresses() {
+    for seed in 1..=6_u64 {
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut below = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            usize::try_from(x % 1_000_003).unwrap() % n
+        };
+        let (mut state, assigned) = walked_daemon();
+        let mut model: BTreeMap<Nlri<Ipv4Addr>, Ipv4Addr> = BTreeMap::new();
+        let mut ours: Vec<Ipv4Addr> = vec![];
+        for next_hop in [X, Y, Z] {
+            let from = model.len();
+            let some: Vec<_> = (from..from + 3_000).map(host_route).collect();
+            send(&mut state, &some, next_hop);
+            model.extend(some.into_iter().map(|n| (n, next_hop)));
+        }
+        let mut changes_during_a_walk = 0;
+        for _ in 0..120 {
+            let at = below(12_000);
+            let some: Vec<_> = (at..at + 1 + below(400)).map(host_route).collect();
+            match below(12) {
+                0..=2 => {
+                    changes_during_a_walk += usize::from(state.fib_recompute_owed());
+                    ours = [X, Y].into_iter().filter(|_| below(2) == 0).collect();
+                    assigned.set(&mut state, &ours);
+                }
+                3..=5 => {
+                    let next_hop = [X, Y, Z][below(3)];
+                    send(&mut state, &some, next_hop);
+                    model.extend(some.into_iter().map(|n| (n, next_hop)));
+                }
+                6 => {
+                    withdraw(&mut state, &some);
+                    model.retain(|n, _| !some.contains(n));
+                }
+                7 if below(6) == 0 => {
+                    let a = IpAddr::V4(PEER_A);
+                    state.on_terminated(a, TerminationReason::Unclean, false);
+                    let caps = [Capability::MultiProtocol(AfiSafi::IPV4_UNICAST)];
+                    state.on_established(a, PEER_A, PeerType::External, AS_A, 90, &caps, None);
+                    model.clear();
+                    let some: Vec<_> = (0..5_000).map(host_route).collect();
+                    send(&mut state, &some, X);
+                    model.extend(some.into_iter().map(|n| (n, X)));
+                }
+                _ => state.step_fib_recompute(),
+            }
+        }
+        finish(&mut state);
+        let want: BTreeSet<_> = model
+            .iter()
+            .filter(|(_, next_hop)| !ours.contains(next_hop))
+            .map(|(n, _)| *n)
+            .collect();
+        assert!(best(&state) == want, "seed {seed}");
+        assert!(changes_during_a_walk > 3, "seed {seed}: too tame");
+    }
+}
+
+/// Selection has work of its own when an address comes with its subnet's
+/// route; it does not wait for the end of the walk.
+#[test]
+fn selection_and_the_walk_take_turns() {
+    let (mut state, assigned) = walked_daemon();
+    let all: Vec<_> = (0..N).map(host_route).collect();
+    send(&mut state, &all, Z);
+    assigned.set(&mut state, &[X]);
+    assert!(state.fib_recompute_owed());
+    // The next hop stops resolving: every route is owed a selection.
+    state.set_oracles(Unreachable, Unreachable);
+    state.on_fib_change();
+    state.step_fib_recompute();
+    let left = state.rib.loc_rib.best_len();
+    assert!(state.own_addresses.owes_import(), "the walk is not done");
+    assert!(left < N, "selection has not had a turn");
+    finish(&mut state);
+    assert_eq!(state.rib.loc_rib.best_len(), 0);
+}
+
+struct Unreachable;
+
+impl NextHopOracle for Unreachable {
+    fn is_reachable(&self, _: &NextHop) -> bool {
+        false
+    }
+
+    fn igp_metric(&self, _: &NextHop) -> Option<u32> {
+        None
+    }
 }

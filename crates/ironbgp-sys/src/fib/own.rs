@@ -86,4 +86,69 @@ impl OwnAddresses {
                 }
             }
     }
+
+    /// Adds what is in one of `a` and `b` and not in the other. Every address
+    /// that is this host's by one and not by the other is then
+    /// [contained](Self::contains); one that is by both may be too, where a
+    /// prefix covers it.
+    pub fn add_difference(&mut self, a: &Self, b: &Self) {
+        self.v4.extend(a.v4.symmetric_difference(&b.v4));
+        self.v6.extend(a.v6.symmetric_difference(&b.v6));
+        self.v4_prefixes
+            .extend(a.v4_prefixes.symmetric_difference(&b.v4_prefixes));
+        self.v6_prefixes
+            .extend(a.v6_prefixes.symmetric_difference(&b.v6_prefixes));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn own(v4: &[(&str, u8)], v6: &[(&str, u8)]) -> OwnAddresses {
+        OwnAddresses::new(
+            v4.iter()
+                .map(|(a, len)| Ipv4Prefix::new(a.parse().unwrap(), *len).unwrap()),
+            v6.iter()
+                .map(|(a, len)| Ipv6Prefix::new(a.parse().unwrap(), *len).unwrap()),
+        )
+    }
+
+    /// Whatever is in one set only is in the difference, in either order, and
+    /// differences add up; an address in both, or in neither, is not.
+    #[test]
+    fn a_difference_holds_what_only_one_set_has() {
+        let a = own(
+            &[("10.0.0.1", 32), ("10.0.0.2", 32), ("192.0.2.0", 24)],
+            &[("2001:db8::1", 128), ("2001:db8:1::", 48)],
+        );
+        let b = own(
+            &[("10.0.0.2", 32), ("10.0.0.3", 32)],
+            &[("2001:db8::1", 128), ("2001:db8::3", 128)],
+        );
+        for (x, y) in [(&a, &b), (&b, &a)] {
+            let mut d = OwnAddresses::default();
+            d.add_difference(x, y);
+            for addr in [
+                "10.0.0.1",
+                "10.0.0.3",
+                "192.0.2.9",
+                "2001:db8::3",
+                "2001:db8:1::9",
+            ] {
+                assert!(d.contains(addr.parse().unwrap()), "{addr}");
+            }
+            for addr in ["10.0.0.2", "10.0.0.4", "2001:db8::1", "2001:db8::4"] {
+                assert!(!d.contains(addr.parse().unwrap()), "{addr}");
+            }
+            // Back again: what differed on the way still counts.
+            d.add_difference(y, x);
+            assert!(d.contains("10.0.0.1".parse().unwrap()));
+            d.add_difference(&own(&[("10.0.0.4", 32)], &[]), &OwnAddresses::default());
+            assert!(d.contains("10.0.0.4".parse().unwrap()));
+        }
+        let mut same = OwnAddresses::default();
+        same.add_difference(&a, &a);
+        assert_eq!(same, OwnAddresses::default());
+    }
 }

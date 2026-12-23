@@ -309,8 +309,12 @@ impl DaemonState {
             return;
         }
         let started = Instant::now();
-        // A hold of its own, while there are any.
-        if self.own_addresses.owes_import() {
+        // The walk after a change of the host's addresses, and selection, in
+        // holds of their own. By turns: the walk is as long as the tables, and
+        // selection does not wait for its end.
+        let selection = self.rib.loc_rib.owes_recompute() || self.rib.loc_rib_v6.owes_recompute();
+        let walk = self.own_addresses.owes_import();
+        if walk && (self.own_addresses.take_turn() || !selection) {
             self.step_own_address_import(started);
             return;
         }
