@@ -1,4 +1,5 @@
 // daemon/capabilities.rs — SpawnConfig and BGP capability advertisement.
+use super::family_gate::Negotiated;
 use super::gr_local::{
     FirstOpenForwarding, ForwardingState, LocalRestartBits, Replay, RestartState, SessionHistory,
     StoreRead, first_open_forwarding, first_open_restart,
@@ -303,6 +304,16 @@ pub(super) fn negotiates_ipv4_unicast(peer_capabilities: &[Capability]) -> bool 
         })
         .peekable();
     families.peek().is_none() || families.any(|f| f == AfiSafi::IPV4_UNICAST)
+}
+
+/// The families negotiated with a peer whose OPEN carried
+/// `peer_capabilities`. IPv6 unicast needs its Multiprotocol capability (RFC
+/// 4760 §8); IPv4 unicast is [`negotiates_ipv4_unicast`]'s.
+pub(super) fn negotiated_families(peer_capabilities: &[Capability]) -> Negotiated {
+    Negotiated {
+        ipv4_unicast: negotiates_ipv4_unicast(peer_capabilities),
+        ipv6_unicast: peer_capabilities.contains(&Capability::MultiProtocol(AfiSafi::IPV6_UNICAST)),
+    }
 }
 
 /// The TTL of `peer`'s session (ADR-065): `ttl_security_hops` (RFC 5082
