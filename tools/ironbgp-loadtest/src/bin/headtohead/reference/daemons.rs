@@ -126,14 +126,14 @@ fn bird(peers: &[(Link, u32)], policy: Policy) -> String {
     let mut c = format!(
         "router id 10.255.255.2;\nlog stderr all;\nprotocol device {{ }}\n\
          filter to_peers {{ {export} }}\n\
-         template bgp peer {{\n  passive on;\n  direct;\n\
+         template bgp speaker {{\n  passive on;\n  direct;\n\
          \x20 ipv4 {{ import all; export filter to_peers; }};\n\
          \x20 ipv6 {{ import all; export filter to_peers; }};\n}}\n"
     );
     for (i, (link, asn)) in peers.iter().enumerate() {
         let _ = writeln!(
             c,
-            "protocol bgp p{i} from peer {{ local {} port {PORT} as {DAEMON_AS}; \
+            "protocol bgp p{i} from speaker {{ local {} port {PORT} as {DAEMON_AS}; \
              neighbor {} as {asn}; }}",
             link.daemon_v4(),
             link.harness_v4()

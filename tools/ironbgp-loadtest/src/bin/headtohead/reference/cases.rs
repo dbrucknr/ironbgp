@@ -195,6 +195,7 @@ fn scenario(name: &str, clause: &'static str, quote: &'static str, steps: Vec<St
 /// The scenarios, then the negative controls.
 pub fn all() -> Vec<Scenario> {
     let mut v = tie_breakers();
+    v.push(older_route_does_not_win());
     v.extend(withdrawals());
     v.push(peer_flap());
     v.extend(policies());
@@ -330,6 +331,42 @@ fn tie_breakers() -> Vec<Scenario> {
             )
         },
     ]
+}
+
+/// `B`, with the lowest identifier, holds the best route by a shorter path
+/// and then lengthens it until it equals `A`'s older one. Rule f chooses `B`,
+/// and so does RFC 5004 §3, which keeps "the existing best path": only a
+/// preference for the older route chooses `A`.
+fn older_route_does_not_win() -> Scenario {
+    let longer = |s: Sender| Route {
+        path: vec![speakers()[s].asn, 65201, 65202],
+        ..route(s)
+    };
+    let mut first = announce_all(A, &longer(A));
+    first.extend(announce_all(B, &route(B)));
+    let mut lower_id = speakers();
+    lower_id[A].id = Ipv4Addr::new(10, 0, 0, 20);
+    Scenario {
+        speakers: lower_id,
+        ..scenario(
+            "best path: the best route, announced again as an equal, stays best",
+            "RFC 4271 §9.1.2.2 f; RFC 5004 §3",
+            "Remove from consideration all routes other than the route that was advertised by \
+             the BGP speaker with the lowest BGP Identifier value.",
+            vec![
+                Step {
+                    what: "B's path shorter",
+                    events: first,
+                    want: all_hold(&route(B)),
+                },
+                Step {
+                    what: "B's path as long as A's",
+                    events: announce_all(B, &longer(B)),
+                    want: all_hold(&longer(B)),
+                },
+            ],
+        )
+    }
 }
 
 /// `A`'s route is preferred to `B`'s, by a shorter `AS_PATH`.
@@ -863,6 +900,7 @@ fn local_pref_does_not_win() -> Scenario {
 fn by_name(name: &str) -> Scenario {
     tie_breakers()
         .into_iter()
+        .chain([older_route_does_not_win()])
         .chain(withdrawals())
         .chain([peer_flap()])
         .chain(policies())
