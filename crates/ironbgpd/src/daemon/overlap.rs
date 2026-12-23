@@ -322,7 +322,9 @@ pub(super) mod index_trace {
 /// `evaluate` puts that in the Adj-RIB-Out and says what changed.
 pub(super) struct Table<'a, A: IpAddress> {
     pub(super) loc_rib: &'a LocRib<A>,
-    pub(super) evaluate: &'a mut dyn FnMut(Nlri<A>, &mut AdjRibOut<A>) -> DecisionKind,
+    pub(super) evaluate: &'a mut super::walk::Evaluate<'a, A>,
+    /// The peer's MRAI, which a visit decides under (#180).
+    pub(super) mrai: &'a mut super::mrai::MraiTracker<A>,
 }
 
 /// The passes over the table that have yet to visit a part of it, and so what
@@ -947,7 +949,7 @@ impl<A: IpAddress> FamilyQueue<A> {
         if table.loc_rib.best(&nlri).is_none() {
             return false;
         }
-        (table.evaluate)(nlri, adj);
+        (table.evaluate)(nlri, adj, table.mrai);
         let come = self.passes().unvisited_since(nlri);
         let since = come.map_or(self.policy_at, |come| come.min(self.policy_at));
         self.track(adj, nlri, since, &mut Vec::new(), false);
@@ -1058,7 +1060,7 @@ impl<A: IpAddress> FamilyQueue<A> {
         }
         hold_work(HoldUnit::Visited, 1);
         budget.spend(1);
-        if (table.evaluate)(nlri, adj) != DecisionKind::Announce {
+        if (table.evaluate)(nlri, adj, table.mrai) != DecisionKind::Announce {
             if !fault(Fault::RejectedVisitNoLoss) {
                 self.lose(adj, table.loc_rib, (nlri, come));
             }

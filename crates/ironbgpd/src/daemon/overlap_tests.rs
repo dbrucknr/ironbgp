@@ -90,7 +90,9 @@ impl Side {
     fn whole_turn(&mut self) -> WaitingTurn<Ipv4Addr> {
         let evaluated = &mut self.evaluated;
         let loc_rib = &self.loc_rib;
-        let mut evaluate = |nlri: Nlri<Ipv4Addr>, adj: &mut AdjRibOut<Ipv4Addr>| {
+        let mut evaluate = |nlri: Nlri<Ipv4Addr>,
+                            adj: &mut AdjRibOut<Ipv4Addr>,
+                            _: &mut super::mrai::MraiTracker<Ipv4Addr>| {
             evaluated.push(nlri);
             let Some(best) = loc_rib.best(&nlri) else {
                 adj.withdraw(&nlri);
@@ -102,9 +104,11 @@ impl Side {
                 _ => DecisionKind::NoChange,
             }
         };
+        let mut mrai = super::mrai::MraiTracker::new();
         let mut table = Table {
             loc_rib,
             evaluate: &mut evaluate,
+            mrai: &mut mrai,
         };
         let mut budget = HoldBudget::new(HoldLimits::default());
         self.queue
