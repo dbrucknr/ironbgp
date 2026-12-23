@@ -69,6 +69,7 @@ impl DaemonState {
                 .or_else(|| self.gr.retained_local_v4.get(&peer_ip).copied()),
             self.rib.local_ipv6,
         )
+        .with_own_addresses(self.own_addresses.current())
     }
 
     /// Re-imports `peer_ip`'s IPv4 Adj-RIB-In through the import pipeline

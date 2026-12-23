@@ -607,9 +607,10 @@ acceptable for a deployment. The failure is visible
 (`ironbgpd_bgp_fib_routes_uninstalled`, `..._blocked`, the log, and `/readyz`
 with `fib_required = true`), but none of these withdraws anything from a peer.
 
-Separately, [#318](https://github.com/dbrucknr/ironbgp/issues/318): an IPv4 `NEXT_HOP` equal to another of the host's own
-addresses is installed with the host as its gateway, which
-RFC 4271 §5.1.3 prohibits.
+An originated route whose `NEXT_HOP` is one of the host's own addresses is one of these
+cases since [#318](https://github.com/dbrucknr/ironbgp/issues/318): RFC 4271 §5.1.3
+prohibits installing it, so it is advertised and counted as uninstalled. A received
+one is not selected.
 
 **Exit criteria:**
 

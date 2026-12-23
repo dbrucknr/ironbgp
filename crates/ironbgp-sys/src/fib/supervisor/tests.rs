@@ -48,6 +48,9 @@ use crate::fib::{
 enum Route {
     V4(KernelRouteV4),
     V6(KernelRouteV6),
+    /// One of the host's addresses, in table `local`.
+    Own4(KernelRouteV4),
+    Own6(KernelRouteV6),
 }
 
 /// A unicast route, built the way the snapshot's own tests build one.
@@ -57,6 +60,20 @@ fn v4(network: &str, len: u8, metric: u32) -> Route {
 
 fn v6(network: &str, len: u8, metric: u32) -> Route {
     Route::V6(crate::fib::tests::r6(network, len, metric))
+}
+
+fn own4(address: &str) -> Route {
+    let mut route = crate::fib::tests::r4(address, 32, 0);
+    route.slot.table = crate::fib::TableId::new(255).unwrap();
+    route.kind = 2; // RTN_LOCAL
+    Route::Own4(route)
+}
+
+fn own6(address: &str) -> Route {
+    let mut route = crate::fib::tests::r6(address, 128, 0);
+    route.slot.table = crate::fib::TableId::new(255).unwrap();
+    route.kind = 2;
+    Route::Own6(route)
 }
 
 /// A small universe of distinct routes, both families, some sharing a prefix.
@@ -70,6 +87,8 @@ fn universe() -> Vec<Route> {
         v6("2001:db8:1::", 48, 10),
         v6("2001:db8:1::", 48, 20),
         v6("fd00::", 8, 1),
+        own4("10.1.0.1"),
+        own6("2001:db8:1::1"),
     ]
 }
 
@@ -90,8 +109,8 @@ impl Change {
 impl RouteUpdate for Change {
     fn family(&self) -> Family {
         match self.route() {
-            Route::V4(_) => Family::V4,
-            Route::V6(_) => Family::V6,
+            Route::V4(_) | Route::Own4(_) => Family::V4,
+            Route::V6(_) | Route::Own6(_) => Family::V6,
         }
     }
 
@@ -101,6 +120,10 @@ impl RouteUpdate for Change {
             Self::Add(Route::V6(r)) => s.v6.insert(r.clone(), Position::Back),
             Self::Del(Route::V4(r)) => s.v4.remove(r),
             Self::Del(Route::V6(r)) => s.v6.remove(r),
+            Self::Add(Route::Own4(r)) => s.local_v4.insert(r.clone(), Position::Back),
+            Self::Add(Route::Own6(r)) => s.local_v6.insert(r.clone(), Position::Back),
+            Self::Del(Route::Own4(r)) => s.local_v4.remove(r),
+            Self::Del(Route::Own6(r)) => s.local_v6.remove(r),
         }
     }
 
@@ -194,7 +217,10 @@ impl Kernel {
     fn change(&mut self, change: &Change) -> bool {
         // Not `apply`'s answer: that says whether a tracked route changed,
         // and a BGP route's add or delete changes none, yet is notified.
-        let size = |t: &FibSnapshot| (t.v4.len(), t.v6.len());
+        let size = |t: &FibSnapshot| {
+            let own = (t.local_v4.len(), t.local_v6.len());
+            (t.v4.len(), t.v6.len(), own)
+        };
         let before = size(&self.truth);
         change.apply(&mut self.truth);
         if size(&self.truth) == before {
@@ -223,6 +249,7 @@ impl Kernel {
     fn copy(&self, family: Family, into: &mut FibSnapshot, skip: Option<&Route>) {
         match family {
             Family::V4 => {
+                into.local_v4 = self.truth.local_v4.clone();
                 for r in self.truth.v4.iter() {
                     if skip != Some(&Route::V4(r.clone())) {
                         into.v4.insert(r.clone(), Position::Back);
@@ -230,6 +257,7 @@ impl Kernel {
                 }
             }
             Family::V6 => {
+                into.local_v6 = self.truth.local_v6.clone();
                 for r in self.truth.v6.iter() {
                     if skip != Some(&Route::V6(r.clone())) {
                         into.v6.insert(r.clone(), Position::Back);
@@ -1358,6 +1386,8 @@ fn toggle(kernel: &FakeKernel, i: usize) -> Change {
     let present = match &r {
         Route::V4(x) => kernel.lock().truth.v4.contains(x),
         Route::V6(x) => kernel.lock().truth.v6.contains(x),
+        Route::Own4(x) => kernel.lock().truth.local_v4.contains(x),
+        Route::Own6(x) => kernel.lock().truth.local_v6.contains(x),
     };
     if present {
         Change::Del(r)

@@ -764,8 +764,14 @@ async fn resync<F: RouteFeed>(feed: &mut F, shared: &Shared, dump_timeout: DumpT
         };
         consistent &= !report.interrupted;
         match family {
-            Family::V4 => fresh.v4 = report.routes.v4,
-            Family::V6 => fresh.v6 = report.routes.v6,
+            Family::V4 => {
+                fresh.v4 = report.routes.v4;
+                fresh.local_v4 = report.routes.local_v4;
+            }
+            Family::V6 => {
+                fresh.v6 = report.routes.v6;
+                fresh.local_v6 = report.routes.local_v6;
+            }
         }
 
         // With IPv4 dumped first, an IPv4 notification is always newer than

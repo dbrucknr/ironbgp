@@ -90,6 +90,7 @@ pub(crate) mod originated_limit;
 mod origination;
 pub(crate) mod outbound_queue;
 pub(crate) mod overlap;
+mod own_addresses;
 mod peer;
 mod peer_stats;
 mod peering;
@@ -229,6 +230,8 @@ mod system_model_tests;
 // Issue #673: the parts of ADR-101's mechanism, one at a time.
 #[cfg(test)]
 mod overlap_tests;
+#[cfg(test)]
+mod own_addresses_tests;
 // Issue #607: no gap in coverage while one block replaces another.
 #[cfg(test)]
 mod transient_coverage_tests;

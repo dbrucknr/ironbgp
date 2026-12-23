@@ -695,6 +695,8 @@ where
     {
         let mut guard = state.write().await;
         if let Some((v4, v6)) = kernel.oracles {
+            let addresses = v4.0.clone();
+            guard.read_own_addresses_with(move || addresses.own_addresses());
             guard.set_oracles(v4, v6);
         }
         if let Some(writer) = fib_writer {
