@@ -152,7 +152,7 @@
 //     ironbgpd_panics_total                                      — panics in the daemon since it started, whether or not they
 //                                                                      ended a task, and whether or not each was logged
 //                                                                      (ADR-098). Refreshed each heartbeat, from 0
-//     ironbgpd_sidecar_write_failures_total                      — AddPeer/RemovePeer changes that were not saved
+//     ironbgpd_sidecar_write_failures_total                      — RemovePeer changes (and AddPeer for a config-file address) that were not saved
 //     ironbgpd_single_change_waited_past_one_hold_total{kind}    — single changes that waited for the originated-route
 //                                                                      store's journal through more than one hold of a batch,
 //                                                                      which the design rules out (#523); each is also logged
@@ -175,9 +175,6 @@
 //                                                                      watch_routes
 //     ironbgpd_http_connections_refused_total{listener}          — connections over the 16 that /metrics or /livez and
 //                                                                      /readyz serve at once; listener: metrics|health
-//     ironbgpd_watch_lagged_total{stream}                        — watch streams ended with DATA_LOSS for falling behind;
-//                                                                      stream: peers (`WatchPeers`, 1024 events). `WatchRoutes`
-//                                                                      does not lag (ADR-083). No series until one does
 //     ironbgpd_replay_timeouts_total                             — replay holds ended by `replay_timeout` rather than
 //                                                                      `CompleteReplay`: sessions started, End-of-RIB withheld
 //     ironbgp_session_event_backlog_resets_total{peer}           — sessions reset (Cease / Out of Resources) because their
@@ -507,11 +504,6 @@ pub fn add_watch_routes_pending(before: usize, after: usize) {
     } else {
         gauge.decrement((before - after) as f64);
     }
-}
-
-/// A watch stream ended with `DATA_LOSS` for falling behind.
-pub fn on_watch_lagged(stream: &'static str) {
-    metrics::counter!("ironbgpd_watch_lagged_total", "stream" => stream).increment(1);
 }
 
 /// [`OutboundGauges::set_pending`] by name, as before #509: for the negative

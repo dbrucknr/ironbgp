@@ -90,6 +90,10 @@ For a port that must be taken, hold `taken_port()` for the whole test. For one t
 connections, use `ClosedPort`: on Linux it holds the port bound without listening. macOS drops such
 connections instead of refusing them, so there it is a released port and not reserved.
 
+A port chosen on one address can be in use on another. To check that the daemon does *not* answer at an
+address, hold the port closed there (`hold_closed`, `Site::metrics_closed_at`), or another process can
+answer for it.
+
 A retry must be the start the test asked for (lesson 18). `Site::start` puts back the planned-restart
 record and the originated-route store; a new state file needs the same.
 
@@ -241,6 +245,10 @@ can't: two ends that share a codec bug agree with each other. The files in
 
 - Each `Harness::new()` makes a Docker network of its own and removes it on drop. BGP stays between
   containers, so the suite works on macOS too.
+- Docker chooses the host ports. Publish a container port with `docker_start`'s `publish` or
+  `publish_argument` (`DOCKER_CHOOSES` with testcontainers) and read the host port with
+  `management_url` or `published_port`, again after a container restarts: it moves.
+- Nothing is retried. A failure is a bug in the daemon, the harness or the test (lesson 1).
 - **Rebuild the images after changing daemon code** (`just e2e` does). An old binary in a stale image
   is the usual cause of confusing failures.
 - On a shared Docker host, set `IRONBGP_E2E_IMAGE_TAG` (lesson 21).
@@ -354,7 +362,8 @@ code, fail it?
 
 **Seen.** A "closed" port came from `free_port()`, which releases it at once. Another daemon's gRPC port
 took it, ironbgpd read an HTTP reply as a BGP header, and the test failed (#447). See
-[ports](#ports-in-tests-that-start-the-daemon).
+[ports](#ports-in-tests-that-start-the-daemon). The e2e harness did the same with the host ports it gave
+Docker, and two retries hid it, along with any other intermittent failure (#598).
 
 **Check.** Is a number used after the socket that reserved it is gone?
 
@@ -363,7 +372,9 @@ took it, ironbgpd read an HTTP reply as a BGP header, and the test failed (#447)
 **Rule.** To order a step after an event, wait for a signal that it happened: a barrier command, a
 recorded transition, a socket event. A sleep or N × `yield_now` proves nothing about order.
 
-**Seen.** Nine sleeps and fixed waits were replaced by observations, each with a control (#445).
+**Seen.** Nine sleeps and fixed waits were replaced by observations, each with a control (#445). The e2e
+mock peers held a route for 2 s "so that the test can see it"; on a loaded machine the test looked too
+late and said it never appeared. They now hold it until the test says it has seen it (#598).
 
 **Check.** `sleep` or `yield_now` in a test: which event is it waiting for, and can the test wait for
 that?
@@ -510,12 +521,13 @@ batch on the store's journal, 386 ms against 3 ms, and the state lock's trace sh
 ### 20. A thread-local log subscriber sees only callsites its thread reached first
 
 **Rule.** A test that asserts on logs can't rely on `set_default` if another test in the process reaches
-the same spans or events. Give it a binary with one test, or install a global subscriber first: in
-ironbgpd, `log_capture::guard_interest`.
+the same spans or events. Give it a binary with one test, or install a global subscriber first:
+`guard_interest`, in ironbgpd's `log_capture` and in the log tests of ironbgp-session and ironbgp-rpki.
 
 **Seen.** `tracing` caches per process whether a callsite is wanted, and with one subscriber registered it
 asks the thread that gets there first. A control test with no subscriber got there first, and the WARN
-lost its `peer=`: 4 of 2,000 runs under `cargo test`, never under nextest (#535, #541).
+lost its `peer=`: 4 of 2,000 runs under `cargo test`, never under nextest (#535, #541). The RPKI tests had
+no guard, and lost a whole warning the same way (2026-12-23).
 
 **Check.** Which callsites do the assertions need, a span's included? Does a test force the bad order by
 having another thread reach them first?

@@ -231,7 +231,7 @@ file seems to say.
 | TCP MD5 | `md5_password` toward an IPv6 peer with `tcp_md5_enforcement = "required"` (RFC 5925 §8: the session could never connect) | the same under `"best-effort"`: it connects unauthenticated |
 | Session TTL | `ebgp_multihop` outside 1–255, or on an iBGP peer; `ttl_security_hops` outside 1–254, or on a build other than Linux; the two together (RFC 5082 §3: GTSM sends at 255) | |
 | Role and peer type | `role` on an iBGP peer (RFC 9234 §4); `is_rr_client` on an eBGP peer (RFC 4456 §4); `confederation_member` without a `confederation_id`, or toward the same AS (RFC 5065 §4); a peer that is not a member whose `remote_as` is the `confederation_id` | |
-| Ports | two listeners on one port where their addresses overlap (`bgp_port` takes every address; `metrics_port` is on `0.0.0.0`); a `[daemon.rpki]` port of `0` | a listener port of `0`, which the OS picks and no peer or probe can know |
+| Ports | two listeners on one port where their addresses overlap (`bgp_port` takes every address; one at `::` takes IPv4 too, unless the host's `net.ipv6.bindv6only` is `1`); a `[daemon.rpki]` port of `0` | a listener port of `0`, which the OS picks and no peer or probe can know |
 | Graceful Restart | `forwarding_state_after_restart = true` without `graceful_restart_time > 0`, without `replay_timeout > 0`, with `replay_timeout` not below the advertised Restart Time, with `fib_install = true`, or without `shutdown_mode = "retain"`: one error each (RFC 4724 §§3, 4.1, 4.2; ADR-027). The same for `forwarding_state_after_crash`, in either mode (ADR-073 and its amendment) | |
 | Kernel tables | `fib_table` with no `next_hop_table` where one is required; `fib_required` with `fib_install = false` | `fib_table = 255`, the Linux `local` table |
 | Files | the management TLS files missing, unreadable or inconsistent; with `fib_install = true`, a `fib_journal` that cannot be read or replaced (its directory not writable, or an unwritable `<fib_journal>.new` left by an interrupted write), or that is the config file or sidecar; a sidecar that is damaged or is not a file | a sidecar that could not be replaced (its directory not writable, or a non-file at its `.tmp` path), so changes over gRPC could not be saved |
@@ -730,7 +730,7 @@ on another host needs `metrics_address` set (see [Where `/metrics` listens](#whe
 | `ironbgpd_rpki_answer_records_limit` | Gauge | — | `[daemon.rpki] max_answer_records`: past it an answer is refused |
 | `ironbgpd_log_lines_dropped_total` | Counter | `reason` | Log lines that never reached standard output: `queue_full` (it was not read, or too slowly) or `write_failed` (closed pipe, full disk). The log says so too once it can be written. See [Logging](../../docs/src/deploy/logging.md#when-the-log-is-not-read) |
 | `ironbgpd_log_queue_bytes` | Gauge | — | Log lines waiting to be written, at most 4 MiB waiting and as much being written. Near 0 unless standard output is not being read |
-| `ironbgpd_sidecar_write_failures_total` | Counter | — | `AddPeer` / `RemovePeer` changes that are in effect but could not be saved, so a restart undoes them. See [PERSISTENCE.md](PERSISTENCE.md) |
+| `ironbgpd_sidecar_write_failures_total` | Counter | — | `RemovePeer` changes, and `AddPeer` for an address the config file names, that are in effect but could not be saved. Any other `AddPeer` fails instead. See [PERSISTENCE.md](PERSISTENCE.md) |
 | `ironbgpd_health_ready` | Gauge | — | `1` while `/readyz` would answer 200 |
 | `ironbgpd_health_degraded` | Gauge | `reason` | `1` while that optional impairment holds |
 | `ironbgpd_health_unmet_requirement` | Gauge | `reason` | `1` while that requirement is unmet, so the daemon is not ready |
@@ -847,7 +847,7 @@ binds loopback by default.
 | `metrics_port` only | `127.0.0.1:<metrics_port>`: a scraper on the same host (an agent, a sidecar) |
 | `metrics_port` and `metrics_address = "192.0.2.10"` | that address only |
 | `metrics_port` and `metrics_address = "0.0.0.0"` | every IPv4 address of the host |
-| `metrics_port` and `metrics_address = "::"` | every IPv6 address of the host; whether IPv4 connections are accepted too (as IPv4-mapped addresses) depends on the platform's socket defaults, so do not rely on it |
+| `metrics_port` and `metrics_address = "::"` | every IPv6 address of the host; whether IPv4 connections are accepted too (as IPv4-mapped addresses) depends on the platform's socket defaults (Linux: yes, unless `net.ipv6.bindv6only` is `1`), so do not rely on it. Where they are, no IPv4 listener can share the port, and `ironbgpd check` refuses one |
 | `metrics_address` only | nothing is served: `metrics_port` is what enables the endpoint |
 
 `metrics_address` takes one IP address, not a name. Any address that is not loopback, a
@@ -1257,8 +1257,15 @@ requests are worked on at once is limited too
 ([Limits on connections and requests](#limits-on-connections-and-requests)). An RPC
 that changes state answers in a few bytes whatever the size of the request
 (`OriginateRoute` lists one next hop per peer), so an accepted request is
-always answered within a client's default 4 MiB limit (ADR-061). Listings can
-be larger: use a page size.
+always answered within a client's default 4 MiB limit (ADR-061).
+
+**Listings.** `ListRoutes` and `ListOriginatedRoutes` list IPv4 prefixes, then
+IPv6, each in address order. Set `page_size` and follow `next_page_token` until
+it is empty: a page also ends before its routes pass 3 MiB encoded, so it can
+hold fewer than asked for, and a larger route comes alone (one originated close
+to the request limit lists as slightly more than 4 MiB). Without `page_size` the
+whole table comes in one response, or the call fails with
+`FAILED_PRECONDITION` if that is over 4 MiB. A table is never cut short without a sign.
 
 Address bits beyond the prefix length are ignored in every request (RFC 4271
 §4.3): originating `10.1.2.3/8` originates `10.0.0.0/8`, any spelling withdraws
@@ -1490,14 +1497,26 @@ daemon. Other sessions are never interrupted.
 It takes nothing from the config file: a peer the file names, removed and added again,
 has only the settings the request gives (its prefix limits included) until the next restart.
 `RemovePeer` returns `NOT_FOUND` if the address is not a configured peer.
-`AddPeer` returns `FAILED_PRECONDITION` if a `RemovePeer` for the same address is still
-in progress; poll `ListPeers` until the peer disappears before retrying.
+
+`AddPeer` answers once the peer is saved and in the routing state (`FEATURE_PEER_ADD_CONFIRMED`
+in `GetFeatures`; an older daemon answers first and only logs a failure). Otherwise it added
+nothing, and the status says why:
+
+| Status | Cause | What to do |
+|---|---|---|
+| `INVALID_ARGUMENT` | a bad address, AS or setting | correct the request |
+| `FAILED_PRECONDITION` | a `RemovePeer` for the address is still in progress | poll `ListPeers` until the peer disappears, then retry |
+| `INTERNAL` | the peer cannot be saved, or its TCP MD5 key cannot be put on the BGP listener (the message says which) | mend the host, then retry |
+| `UNAVAILABLE` | the daemon is shutting down | if it stopped with the call waiting, the peer may have been added: call again once it is back |
+
+A call that is given up on (a deadline, a lost connection) is still carried out whole; calling
+again tells whether it succeeded.
 
 **Persistence:** peers added via `AddPeer` are saved to `dynamic_peers.toml`, next to the
 config file, and loaded again at startup; `RemovePeer` takes them out of it. A peer that is
 also in the config file uses the config file's entry, so removing such a peer lasts only until
-the next restart. The response is sent before the file is written
-([#182](https://github.com/dbrucknr/ironbgp/issues/182)). See
+the next restart. `AddPeer` fails if the peer cannot be saved; `RemovePeer` answers before the
+file is written. See
 [PERSISTENCE.md](PERSISTENCE.md#the-sidecar) for the format and when startup
 refuses the file. The file holds any `md5_password` in clear text; see the sidecar notes under
 [TCP MD5 authentication](#tcp-md5-authentication-rfc-2385).
@@ -1970,7 +1989,8 @@ separately.
   before it listens. During that (well under a millisecond) new handshakes get no answer
   and are retried; connections from other peers already queued are kept. A connection
   accepted from the peer just before `AddPeer` is closed instead of being routed to the
-  new session.
+  new session. If the key cannot be installed, `AddPeer` fails with `INTERNAL` and adds
+  nothing (a static peer is kept, with its inbound connections refused).
 - **`RemovePeer`:** the peer stops being routed, then its key is removed from the
   listener.
 - **Rotation:** `RemovePeer`, wait for the removal to finish, then `AddPeer` with the new
@@ -2081,7 +2101,8 @@ recommends:
   connections; it counts once however many of them the peer refuses, and not at all if the
   session establishes over the other;
 - a peer that exceeds `max_prefixes_v4` or `max_prefixes_v6` after that many
-  `max_prefixes_restart` restarts in a row (a session ending for another reason starts the count
+  `max_prefixes_restart` restarts in a row (a session that stays up for an hour, or ends for another
+  reason, starts the count
   again).
 
 Past the bound the session stays down, neither dialling nor accepting, and an error is logged

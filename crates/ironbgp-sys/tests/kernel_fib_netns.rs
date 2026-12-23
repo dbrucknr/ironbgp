@@ -1998,6 +1998,44 @@ async fn a_resolved_next_hop_can_be_installed() {
 
 // ── The host's own addresses ────────────────────────────────────────────────
 
+/// Waits until the kernel's table `local` has a route for `address`.
+///
+/// Adding an IPv6 address answers before that: the route is added by a work
+/// item of the kernel's (`addrconf_dad_work`), without duplicate address
+/// detection too.
+async fn until_local(handle: &Handle, address: &str) {
+    let address: IpAddr = address.parse().unwrap();
+    let (request, destination) = match address {
+        IpAddr::V4(v4) => (
+            RouteMessageBuilder::<Ipv4Addr>::new().build(),
+            RouteAddress::Inet(v4),
+        ),
+        IpAddr::V6(v6) => (
+            RouteMessageBuilder::<Ipv6Addr>::new().build(),
+            RouteAddress::Inet6(v6),
+        ),
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let routes: Vec<RouteMessage> = handle
+            .route()
+            .get(request.clone())
+            .execute()
+            .try_collect()
+            .await
+            .expect("route dump");
+        if routes.iter().any(|r| {
+            r.header.kind == RouteType::Local
+                && r.attributes
+                    .contains(&RouteAttribute::Destination(destination.clone()))
+        }) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "no local route for {address}");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
 /// RFC 4271 §5.1.3: "A BGP speaker SHALL NOT install a route with itself as the
 /// next hop." The kernel's own record of what is ours is table `local`; an
 /// address counts from when it is assigned until it is removed, by name or with
@@ -2019,6 +2057,9 @@ async fn an_address_assigned_to_the_host_is_not_a_next_hop_until_removed() {
     // The host's first addresses, whose subnets the ones under test are in.
     add("10.66.18.1", 24).await.expect("add IPv4 address");
     add("fd66:18::1", 64).await.expect("add IPv6 address");
+    // What is under test is the first read of the table, so it must be there.
+    until_local(&handle, "10.66.18.1").await;
+    until_local(&handle, "fd66:18::1").await;
     let (snap, task) = start_fib().await;
     let ours = |s: &FibSnapshot, v4: &str, v6: &str| {
         [

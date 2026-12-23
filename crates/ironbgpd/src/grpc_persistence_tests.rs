@@ -42,7 +42,7 @@ fn state() -> Arc<RwLock<DaemonState>> {
 
 #[tokio::test]
 async fn peer_changes_are_durable_unless_the_config_file_names_the_peer() {
-    let (cmd_tx, _cmd_rx) = mpsc::channel(8);
+    let (cmd_tx, _cmd_rx) = crate::daemon::accepting_processor();
     let peers = PeerServiceImpl {
         state: state(),
         cmd_tx,

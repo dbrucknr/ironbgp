@@ -58,7 +58,7 @@ mod ports;
 /// daemon binds it, so [`Site::start`] chooses the daemon's ports itself and
 /// tries others when the daemon reports that it could not bind them.
 #[allow(unused_imports)]
-pub use ports::{ClosedPort, free_port, free_ports};
+pub use ports::{ClosedPort, free_port, free_ports, hold_closed};
 
 // ── The daemon under test ────────────────────────────────────────────────────
 
@@ -120,6 +120,11 @@ pub struct Site {
     /// `[daemon] metrics_address`; `None` leaves it out, which is loopback.
     /// `start` checks that the endpoint answers at this address.
     pub metrics_address: Option<IpAddr>,
+    /// An address where the chosen `metrics_port` must refuse connections. It
+    /// is held closed there while the [`Daemon`] is ([`hold_closed`]), so that
+    /// what answers is not another process, and a daemon that binds it too
+    /// does not come up.
+    pub metrics_closed_at: Option<IpAddr>,
     /// The same for `health_port`, as [`Daemon::health_port`].
     pub choose_health_port: bool,
     /// The daemon's `RUST_LOG`. `start` reads the daemon's `info` lines about
@@ -146,6 +151,7 @@ impl Site {
             choose_bgp_port: false,
             choose_metrics_port: false,
             metrics_address: None,
+            metrics_closed_at: None,
             choose_health_port: false,
             log_filter: "info",
             record_on_retry: RecordOnRetry::PutBack,
@@ -373,6 +379,11 @@ impl Site {
         let metrics_port = self
             .choose_metrics_port
             .then(|| self.choose_port(&mut chosen));
+        let metrics_closed = match (self.metrics_closed_at, metrics_port) {
+            (Some(address), Some(port)) => hold_closed(address, port)
+                .map_err(|e| format!("metrics port {port} was taken at {address}: {e}"))?,
+            _ => None,
+        };
         let health_port = self
             .choose_health_port
             .then(|| self.choose_port(&mut chosen));
@@ -394,6 +405,7 @@ impl Site {
             metrics_port: metrics_port.unwrap_or(0),
             health_port: health_port.unwrap_or(0),
             log,
+            metrics_closed,
         };
 
         // Only a daemon that says it listens is the one that answers: if
@@ -735,6 +747,8 @@ pub struct Daemon {
     /// `0` unless [`Site::choose_health_port`].
     pub health_port: u16,
     pub log: PathBuf,
+    /// Holds [`Site::metrics_closed_at`].
+    pub metrics_closed: Option<socket2::Socket>,
 }
 
 impl Daemon {

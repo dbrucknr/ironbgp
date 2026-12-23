@@ -471,6 +471,40 @@ originated routes until the controller replays them.
 
 ### Check it
 
+`ironbgpd --help` lists what the program can be asked to do, and
+`ironbgpd --version` says which version it is:
+
+```text
+ironbgpd: BGP daemon
+
+usage: ironbgpd <config.toml>
+       ironbgpd check <config.toml>
+       ironbgpd sidecar check   <config.toml>
+       ironbgpd sidecar export  <config.toml> <backup-file>
+       ironbgpd sidecar restore <config.toml> <backup-file>
+
+commands:
+  <config.toml>    run the daemon in the foreground with this configuration
+  check            say whether the daemon would start with it; change nothing
+  sidecar check    check the saved peers and policy kept beside it
+  sidecar export   back them up to a file
+  sidecar restore  restore them from such a backup
+
+options:
+  -h, --help       print this help
+  -V, --version    print the version
+
+environment:
+  RUST_LOG         what to log: error, warn, info, debug, trace, or a filter
+                   such as info,ironbgpd=debug (default: warnings, errors,
+                   sessions, and a summary of originated routes)
+  NO_COLOR         set to anything but the empty string: no colour in the log
+
+A file whose name starts with '-' is given as ./-name.
+```
+
+Check the configuration before a start:
+
 ```sh
 ironbgpd check /etc/ironbgpd/ironbgpd.toml
 ```
@@ -907,8 +941,9 @@ The rules a controller has to build on:
   you like.
 - **Read the inventory a page at a time.** `ListOriginatedRoutes` with
   `page_size` returns `next_page_token` until the last page; a page also ends
-  before 3 MiB. Without `page_size` it returns everything in one message, which
-  fails past the client's 4 MiB limit.
+  before 3 MiB. Without `page_size` it returns everything in one message, or
+  fails with `FAILED_PRECONDITION` if that is over 4 MiB. `ListRoutes` works the same
+  way.
 - **Communities** are raw 32-bit values in the API: `64496:666` is
   `64496 × 65536 + 666 = 4226810522`.
 - **Prefixes** are canonicalised: `203.0.113.10/24` is `203.0.113.0/24`.
@@ -1062,9 +1097,8 @@ and a one-line-per-command list is [Running the daemon and CLI](commands/daemon-
 
 The CLI has no command for `StartPeer`, `CompleteReplay`, `GetExportStatus`,
 `SoftReset` or the batch calls: use the client library or `grpcurl` as above.
-`ironbgp route list` fetches the whole Loc-RIB in one response, which fails on
-a large table ([#115](https://github.com/dbrucknr/ironbgp/issues/115)); use
-`route best` or `route list-originated`, which pages.
+`ironbgp route list` reads the whole Loc-RIB, a page at a time, and prints it
+when it has all of it; for one prefix use `route best`.
 
 ### Metrics and alerts
 
@@ -1262,7 +1296,6 @@ with the exact log line, is in [Troubleshooting](deploy/troubleshooting.md).
 | `/readyz` degraded with `replay_incomplete` | The timeout started the sessions; no `CompleteReplay` since, so no End-of-RIB | Have the controller finish its replay and call it |
 | `/readyz` degraded with `kernel_fib_tracking_unavailable` | The next-hop table snapshot is resynchronising | Usually transient; the log gives the cause. If it keeps coming back, look for a flapping link or netlink errors |
 | A stop exits `3`; the router keeps our routes as stale | The router did not end the connection before the deadline | Clear it on the router or wait for its timer; raise `shutdown_deadline` |
-| `watch stream fell behind` (`DATA_LOSS`) on `WatchPeers` | The reader was more than 1,024 changes behind | Reconnect and rebuild from the snapshot |
 
 When the daemon is not the problem, it is usually the router's import policy,
 its maximum-prefix action, or the forwarding of the discard next hop. Check
@@ -1295,16 +1328,11 @@ issues are on [GitHub](https://github.com/dbrucknr/ironbgp/issues).
 
 **API and CLI**
 
-- `ironbgp route list` and `ironbgp-client`'s `list_routes` ask for the whole
-  table in one response, and `list_all_routes` pages by route count rather
-  than size, so attribute-rich pages can pass the 4 MiB message limit
-  ([#115](https://github.com/dbrucknr/ironbgp/issues/115)); paging under churn
-  has no cycle or duplicate guard in the client
-  ([#116](https://github.com/dbrucknr/ironbgp/issues/116)).
-- `AddPeer` answers before the peer is applied and saved, so a save failure is
-  seen only in the log and `ironbgpd_sidecar_write_failures_total`
-  ([#182](https://github.com/dbrucknr/ironbgp/issues/182)). It cannot set hold
-  time, ConnectRetry, the stale timer, multihop or GTSM: such
+- `ironbgp route list` and `ironbgp-client`'s `list_routes` hold the whole
+  table in memory, and do not notice a daemon restart between pages.
+- `RemovePeer` answers before the removal is applied and saved, so a save
+  failure is seen only in the log and `ironbgpd_sidecar_write_failures_total`.
+- `AddPeer` cannot set hold time, ConnectRetry, the stale timer, multihop or GTSM: such
   peers must be in the file ([#170](https://github.com/dbrucknr/ironbgp/issues/170)).
 - There is no configuration reload or `UpdatePeer`
   ([#244](https://github.com/dbrucknr/ironbgp/issues/244)): changes are

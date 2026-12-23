@@ -113,7 +113,6 @@ The ones to graph first:
 | `ironbgpd_originated_routes_refused_total` | `afi` | new routes refused because their call would have passed that limit |
 | `ironbgpd_bgp_outbound_pending_prefixes`, `ironbgpd_bgp_outbound_oldest_pending_seconds` | `peer`, `afi` | routes owed to a peer and not yet queued, and how long the oldest has waited |
 | `ironbgpd_watch_routes_pending_prefixes` | — | prefixes changed and not yet sent to `WatchRoutes` clients: how far behind slow watchers are |
-| `ironbgpd_watch_lagged_total` | `stream` | `WatchPeers` streams ended with `DATA_LOSS` for falling behind |
 | `ironbgpd_bgp_initial_export_seconds` | `peer`, `afi` | Established to [End-of-RIB](../glossary.md#end-of-rib) sent: how long a full send took |
 | `ironbgpd_bgp_fib_routes_installed`, `_uninstalled`, `_blocked` | `afi` | routes held in the kernel, null routes included; selected routes it does not hold; of those, the ones another route stands in the way of. Uninstalled routes are still advertised |
 | `ironbgpd_bgp_fib_displacement_removals_requested_total` | `afi` | learned routes the kernel was asked to remove because an originated route was selected over them |

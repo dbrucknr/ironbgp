@@ -82,10 +82,10 @@ use types::{AddPeerParams, NextHopRequirement, OriginateRouteParams, OriginatedN
 /// streams end after their first error.
 pub type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, ClientError>> + Send>>;
 
-/// The largest origination response accepted. A single originated route lists
+/// The largest response with routes accepted. A single originated route lists
 /// as a little more than the request that made it, which the daemon takes up to
 /// 4 MiB, so gRPC's default of 4 MiB is not enough.
-const ORIGINATION_DECODE_LIMIT: usize = 8 << 20;
+const ROUTES_DECODE_LIMIT: usize = 8 << 20;
 
 /// While a call is open, a daemon not heard from for this long is sent an
 /// HTTP/2 PING. A watch stream is silent while nothing changes, so without it
@@ -184,10 +184,11 @@ impl IronbgpClient {
     fn over(channel: Channel) -> Self {
         Self {
             peers: PeerServiceClient::new(channel.clone()),
-            rib: RibServiceClient::new(channel.clone()),
+            rib: RibServiceClient::new(channel.clone())
+                .max_decoding_message_size(ROUTES_DECODE_LIMIT),
             policy: PolicyServiceClient::new(channel.clone()),
             origination: OriginationServiceClient::new(channel.clone())
-                .max_decoding_message_size(ORIGINATION_DECODE_LIMIT),
+                .max_decoding_message_size(ROUTES_DECODE_LIMIT),
             rpki: RpkiServiceClient::new(channel.clone()),
             daemon: DaemonServiceClient::new(channel),
             expected_instance: None,

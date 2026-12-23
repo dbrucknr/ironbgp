@@ -536,8 +536,11 @@ error case: the looped UPDATE is well formed, and RFC 7606 does not revise RFC 4
 - An AS_PATH-looped route stays in the Adj-RIB-In, ineligible, counted toward
   max-prefix, and re-judged on soft reconfiguration.
 - Aligning the two, in either direction, would be a separate decision.
-- The check runs only on a reflector; applying the ORIGINATOR_ID check on other iBGP
-  speakers is issue #356.
+- The ORIGINATOR_ID check runs on every internal session, on a reflector's client or a
+  plain iBGP speaker too (issue #356, 2026-12-23): §8 addresses it to any "router that
+  recognizes the ORIGINATOR_ID attribute". The CLUSTER_LIST check runs only on a
+  reflector (a daemon with at least one `is_rr_client` peer): no other speaker has a
+  CLUSTER_ID, whatever `cluster_id` says.
 
 ---
 
@@ -1055,8 +1058,8 @@ with every other network on the host; the fixed pools keep test networks apart f
 - The per-family `*_test_subnet(test_id)` helpers are gone; addresses come from
   `DockerNetwork::subnet()`.
 - A network left behind by a killed test keeps its subnet; later tests pass over it.
-- Whole-test retries are not a remedy for setup collisions. The e2e retry in
-  `.config/nextest.toml` stays for the host-port race it documents.
+- Whole-test retries are not a remedy for setup collisions. The e2e retry that stayed for
+  a race for host ports is gone too: Docker now chooses those (issue #598).
 
 ## ADR-023 — Automatic restarts: a damped IdleHoldTimer, bounded per RFC 4486 §4
 
@@ -1122,6 +1125,16 @@ jitter issue, #206.
   carries on too or that one fails otherwise, and not at all if it establishes. So the attempt that
   reaches the bound waits for its candidate, at most the candidate's OPEN timeout, before the
   session stops. As before, a refusal of the candidate alone does not count.
+- *2026-12-23 (#737):* the count of `max_prefixes_restart` restarts is also cleared by a session
+  that was Established for an hour. Before, only an operator, a new configuration or a session that
+  ended for another reason cleared it, so overruns months apart added up to a hold-down. RFC 4486 §4
+  bounds "consecutive automatic retries" and does not say what ends a run. Clearing at Established
+  would remove the bound: a peer over its limit establishes every time. The 60 s of the session's
+  damping would remove it for a peer that needs longer than that to send its table, so it is not
+  reused. The hour is local policy. A peer that overruns within an hour of each start is
+  held down after `automatic_retry_limit` restarts, as before. Accepted limitation: one that takes
+  longer each time is never held down, but restarted about once an hour at most; the limit still
+  ends each of those sessions, and without `max_prefixes_restart` the first overrun holds it down.
 - A lost session redials after about 1 s; a dial that then fails waits
   `connect_retry_time` in Active, accepting the peer's connection.
 - A peer that answers every OPEN with Administrative Shutdown stops being dialled after
@@ -2276,8 +2289,8 @@ in the deployment profile, a block.
    runs appears as it was when its chunk was read, and one removed before its chunk is
    absent. No prefix appears twice.
 4. Pagination keeps its guarantees across pages and across the chunks of a page:
-   - pages follow the listing's order: prefix string for `ListRoutes`, address (IPv4,
-     then IPv6) for `ListOriginatedRoutes`;
+   - pages follow the listing's order: prefix string for `ListRoutes` (address since #115,
+     see ADR-112), address (IPv4, then IPv6) for `ListOriginatedRoutes`;
    - the page token is the last prefix returned, and the next page starts at the first
      prefix after it, whether or not the token's prefix still exists;
    - a prefix present for the whole listing appears in exactly one page;
@@ -2297,6 +2310,7 @@ in the deployment profile, a block.
   subscription, which follow `EndInitial` with their state then, once each.)
 * A paged `ListRoutes` call reads every key to sort by prefix string, then converts its page
   a chunk per hold. A route removed in between is left out of the page.
+  (Superseded by ADR-112: a page starts at its token and reads no further than it needs.)
 * Other users of `snapshot()` that keep the clone only while the read guard is held (route
   refresh, metrics) never overlap a write and are unchanged.
 
@@ -5736,7 +5750,10 @@ each UPDATE from the table when it is sent.
    route subscribers. `WatchPeers` keeps its 1,024-event broadcast (a peer change is a few
    events per session event, and its snapshot is one event per peer, so a reconnect is
    cheap); its `DATA_LOSS` endings are now counted in
-   `ironbgpd_watch_lagged_total{stream="peers"}`.
+   `ironbgpd_watch_lagged_total{stream="peers"}`. (Superseded by #625: every route change
+   sent a peer event, so a busy table ended these streams. A subscriber now reads the peers
+   once for all the events waiting and is sent those that differ from what it was last sent;
+   it is never cut off, and the counter is gone.)
 
 ### The wire contract
 
@@ -8576,3 +8593,132 @@ only at the router. A host that originates a prefix normally reaches it by a rou
 - A setting to install originated routes could be added if a deployment needs one.
 - While selection is deferred (ADR-089), an originated IPv4 prefix is pending like an IPv6 one, and
   is selected in the bounded steps of the release. Only with `fib_install = true`.
+
+---
+
+## ADR-110 — Stale routes of a family the new session did not negotiate are removed at once
+
+**Date:** 2026-12-23
+**Status:** Accepted (owner decision 2026-12-23; issue #315).
+
+### Context
+
+RFC 4724 §4.2 removes a family's stale routes when the session is re-established if the F bit "is
+not set in the newly received Graceful Restart Capability, or if a specific address family is not
+included" there, or if the capability is not received at all. A peer can come back with an OPEN that
+passes all three for a family and still not negotiate it: IPv6 unicast listed in Graceful Restart with
+F set, and no Multiprotocol capability for it. The likely causes are a changed configuration, a
+software change, or an OPEN sent after the peer had refused capabilities.
+
+RFC 4724 does not name the case. Its §3 only says that listing IPv4 unicast "does not imply that the
+IPv4 unicast routing information should be carried by using the BGP multiprotocol extensions". RFC
+8538, which updates it, and the errata of both are silent too.
+
+What §4.2 keeps stale routes *for* is that the peer replaces them ("MUST replace the stale routes by
+the routing updates received from the peer") and then sends the End-of-RIB that removes the rest. In
+a family that was not negotiated, neither can happen: RFC 5492 §3, "If either peer has not advertised
+it, the capability cannot be used", and ironbgpd discards that family's routes, withdrawals and
+End-of-RIB (ADR-057). The routes stayed for `stale_route_time` (180 s by default). With that set to
+`0` nothing bounded it: with the N bit exchanged (RFC 8538), even losing the session again could
+keep them. All that time they forwarded to a peer that could not even withdraw them.
+
+### Decision
+
+A family's stale routes are kept at re-establishment only if the F bit says so **and** the new session
+negotiated the family. Otherwise they are removed at once, before the initial table is sent, as for a
+clear F bit (`gr_rules::stale_routes_on_reestablishment`).
+
+"Negotiated" is ADR-055's definition, for both families: IPv4 unicast also when the OPEN lists no
+Multiprotocol capability at all, IPv6 unicast only when it is listed.
+
+### Options considered
+
+- **Keep them until the stale timer.** What happened before, and what §4.2 says if read by its three
+  conditions alone. The F bit does claim that forwarding was preserved, so traffic may go on working
+  for that time, but nothing can confirm a route or take a wrong one back.
+- **Keep them, but always for a bounded time.** RFC 8538 §4.1 lets an operator disable the timer, so
+  this would be a local rule too, and wrong routes would still stay for up to that time.
+- **Refuse the session.** No RFC asks for it, and the family that was negotiated would suffer.
+
+### Consequences
+
+- A peer that drops a family while it restarts loses that family's routes here when it returns, not
+  up to three minutes later. If it was a mistake that another restart would have corrected within
+  that time, traffic on them now stops where it might have been carried through.
+- By their sources, BIRD, FRR and GoBGP also remove such routes at once (read by a reviewer on
+  2026-12-23, not tested against them).
+- The same holds for IPv4 unicast toward a peer that comes back listing other families only.
+- The log line for the re-establishment gives the verdict per family, as for a clear F bit.
+
+---
+
+## ADR-111 — `AddPeer` saves the peer, adds it, then answers; a failure adds nothing
+
+**Date:** 2026-12-23
+**Status:** Accepted.
+
+Issue #182. `AddPeer` answered `OK` once its command was queued, so a refusal by the command
+processor, or a sidecar that could not be written, reached only the log.
+
+### Decision
+
+1. **The command carries a reply**, and the RPC waits for it. `OK` means the peer is in the routing
+   state and, if the response says `DURABLE`, on disk.
+2. **Save first, then add**, as a policy change does. Every definite failure therefore leaves
+   nothing behind: no session, no routing state, no listener key, no sidecar entry.
+3. **A TCP MD5 key the listener cannot take refuses the peer.** A static peer in the same position
+   is kept, with its inbound connections rejected, because no caller is there to be told.
+4. **An address the config file names is added even if it cannot be saved.** The response says
+   `EPHEMERAL` and the next start uses the file's entry either way. Refusing would keep a static
+   peer that was removed at runtime out until a restart.
+5. **Only `UNAVAILABLE`, or no answer at all, leaves the outcome open.** A caller that gives up does
+   not stop the add. `AddPeer` is idempotent, so calling again settles it.
+
+### Options considered
+
+- **Add first, and fail the call if the save fails.** The error would describe a peer that is
+  running, and the retry, finding the peer configured, would answer `OK` for one still not saved.
+- **Answer `OK` with `EPHEMERAL` when the save fails.** True, but `ironbgp-client` and the CLI do
+  not show that field, so the failure would stay as hidden as before.
+
+### Consequences
+
+- With a directory the daemon cannot write, no dynamic peer can be added.
+- The call takes as long as the peer changes queued before it and one flush of the sidecar. It never
+  waits for a peer.
+- `RemovePeer` still answers before it is applied.
+
+---
+
+## ADR-112 — A listing is whole or it fails, whatever the size of its routes
+
+**Date:** 2026-12-23
+**Status:** Accepted.
+
+Issue #115. `ListRoutes` pages were counted in routes, so 5,000 routes of 256 communities (6.6 MB)
+were one page that a gRPC client, which decodes 4 MiB by default, could not read. Without a page
+size the whole table was built in memory, however large, for a client that would refuse it.
+
+### Decision
+
+1. **A page ends by encoded size too**, before 3 MiB, for `ListRoutes` as for
+   `ListOriginatedRoutes`. A larger route comes alone, so a page is never empty while routes remain.
+2. **`ListRoutes` is in address order**, IPv4 then IPv6, and a page starts at its token instead of
+   sorting every key. The token is still the last prefix returned.
+3. **Without a page size, a table over 4 MiB is refused** with `FAILED_PRECONDITION` and a
+   message that names `page_size`. Not with `OUT_OF_RANGE`, what a default client makes of such a
+   response itself: from the daemon that means a request that was too large (ADR-061), and is
+   counted as one.
+4. **The client reads pages in every call that lists**, fails if any page fails, and fails if a page
+   token comes back. Given `OUT_OF_RANGE` by an older daemon's page, it asks for half as many routes
+   from the same token, down to one.
+
+The sizes decide how many calls a listing takes, never whether it is complete.
+
+### Consequences
+
+- A client that raised its own decode limit to read a large table without a page size must now page.
+- A client that relied on the order of `ListRoutes` pages sees address order. The order without a
+  page size has not changed.
+- A page of a filtered listing reads on until it finds the first route of the next page, so the last
+  page is known to be the last. One call can read the whole table, a chunk per hold.

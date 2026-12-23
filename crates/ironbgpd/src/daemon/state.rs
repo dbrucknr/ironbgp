@@ -290,9 +290,11 @@ pub(crate) struct DaemonState {
     pub(crate) route_watchers: super::route_watch::RouteWatchers,
     /// Broadcast channel for peer session state changes.
     ///
-    /// `WatchPeers` gRPC handlers subscribe at call time. One that falls
-    /// more than 1024 events behind ends with `DATA_LOSS` and must
-    /// reconnect for a fresh snapshot (`ironbgpd_watch_lagged_total`).
+    /// `WatchPeers` gRPC handlers subscribe at call time. A `Changed` here
+    /// says only that some peer may have changed: each handler compares the
+    /// peers with what it last sent (#625).
+    ///
+    /// Send under the write lock, with the change it reports.
     pub(crate) peer_tx: broadcast::Sender<proto::PeerEvent>,
     /// Which peer changes are saved across a restart.
     pub(crate) peer_persistence: PeerPersistence,
@@ -536,12 +538,9 @@ impl DaemonState {
             })
             .collect();
 
-        // `WatchPeers`: 1024 events. A subscriber that falls more than 1024
-        // events behind sees `RecvError::Lagged`, and its stream ends with
-        // DATA_LOSS ("watch stream fell behind"), counted in
-        // `ironbgpd_watch_lagged_total{stream="peers"}`; the client must
-        // reconnect for a fresh snapshot, which is O(peers). (`WatchRoutes`
-        // has no such bound: `route_watch`.)
+        // `WatchPeers`: 1024 signals. A subscriber that falls further behind
+        // loses the oldest and nothing else: it reads the peers' state, not
+        // the signals, and finds a lost removal by the peer's absence.
         let (peer_tx, _) = broadcast::channel(1024);
 
         let rib = Arc::new(RibSnapshot {
