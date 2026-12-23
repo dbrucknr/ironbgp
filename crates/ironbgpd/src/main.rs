@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 mod blackhole;
+mod command_line;
 mod config;
 mod daemon;
 mod egress;
@@ -39,10 +40,6 @@ static GLOBAL: dhat::Alloc = dhat::Alloc;
 
 pub(crate) use daemon::{DaemonState, LOCAL_ORIGIN_PEER, RibSnapshot};
 
-const USAGE: &str = "usage: ironbgpd <config.toml>\n       \
-                     ironbgpd check <config.toml>\n       \
-                     ironbgpd sidecar check|export|restore ...";
-
 fn main() {
     // Before the runtime starts a thread: capabilities belong to a thread,
     // and a thread starts with those of the thread that made it
@@ -60,15 +57,17 @@ fn main() {
 }
 
 async fn run(capabilities: std::io::Result<ironbgp_sys::CapabilitySets>) {
-    let mut args = std::env::args().skip(1);
-    let path = args.next().unwrap_or_else(|| {
-        eprintln!("{USAGE}");
+    use command_line::Command;
+    let command = command_line::parse(std::env::args().skip(1)).unwrap_or_else(|why| {
+        eprintln!("{why}");
         std::process::exit(1);
     });
-    match path.as_str() {
-        "sidecar" => {
+    let path = match command {
+        Command::Help => std::process::exit(say(command_line::HELP)),
+        Command::Version => std::process::exit(say(command_line::VERSION)),
+        Command::Sidecar(args) => {
             log_output::init_direct(log_filter());
-            std::process::exit(match persistence::cli::run(&args.collect::<Vec<_>>()) {
+            std::process::exit(match persistence::cli::run(&args) {
                 Ok(done) => say(done),
                 Err(why) => {
                     eprintln!("{why}");
@@ -76,16 +75,12 @@ async fn run(capabilities: std::io::Result<ironbgp_sys::CapabilitySets>) {
                 }
             });
         }
-        "check" => {
+        Command::Check(config) => {
             log_output::init_direct(log_filter());
-            let (Some(config), None) = (args.next(), args.next()) else {
-                eprintln!("{USAGE}");
-                std::process::exit(1);
-            };
             std::process::exit(check(std::path::Path::new(&config)));
         }
-        _ => {}
-    }
+        Command::Run(config) => config,
+    };
 
     // From here the process ends through `log_output::exit` or `refuse`, or
     // by unwinding, each of which writes out what has been logged (ADR-094).
