@@ -914,7 +914,7 @@ where
                     *room -= 1;
                     queue.end_of_rib = EndOfRib::Sent;
                     // The peer holds nothing stale any more (#703).
-                    super::stale_window::close(adj);
+                    super::stale_window::close(peer_ip, adj);
                     crate::metrics::on_initial_export_complete(
                         peer_ip,
                         family.afi,

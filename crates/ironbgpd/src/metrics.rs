@@ -602,6 +602,8 @@ pub fn on_outbound_queue_full(peer: IpAddr) {
 
 /// A withdrawal of a route `peer` may hold stale was left to End-of-RIB: its
 /// session's family owed as many as it may (#703, `STALE_WITHDRAWALS_MOST`).
+/// Each prefix once per window, for the first `DEFERRED_SEEN_MOST` (4,096)
+/// prefixes; past that, each request.
 pub fn on_stale_withdrawal_deferred(peer: IpAddr, v6: bool) {
     metrics::counter!(
         "ironbgpd_bgp_stale_withdrawals_deferred_total",

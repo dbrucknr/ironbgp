@@ -53,6 +53,9 @@ pub(crate) enum Mutant {
     /// even once a route for the prefix is stored again (#703): it looks at
     /// the stale routes first.
     StaleShadowsRoute,
+    /// An Adj-RIB-Out takes the peer to hold a route it may hold stale even
+    /// after End-of-RIB swept it (#703 review).
+    StaleHeldPastWindow,
     /// An `UnsentIndex` drops a time taken over a whole subtree when a change
     /// passes through, instead of handing it to the nodes below (ADR-101).
     UnsentCapNotPassedDown,

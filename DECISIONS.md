@@ -8156,11 +8156,32 @@ initial update, and after `CompleteReplay` (ADR-062).
    session and family. Invariant: the Adj-RIB-Out's set of them never holds more, and an entry
    leaves when its UPDATE is accepted or the session ends. Past it, the withdrawal is not owed,
    `ironbgpd_bgp_stale_withdrawals_deferred_total{peer, afi}` counts it, and the peer keeps the
-   stale route until End-of-RIB removes it, as before this record. So the bound decides how soon
-   a peer loses a route, never whether, and any value is correct. Each owed one costs an entry
-   there and one in the session's pending set, some 100 bytes for IPv4 and 130 for IPv6, so 25
-   to 35 MiB at the bound; it is reached only by a peer that reads slower than a controller
-   withdraws prefixes it does not have. Management requests are bounded beside it (ADR-096).
+   stale route until End-of-RIB removes it, as before this record. Each prefix is counted once
+   per window, for the first 4,096 (`DEFERRED_SEEN_MOST`); past that every request is counted, so
+   the count may exceed the prefixes, never fall short. The first deferral of a window logs one
+   WARN naming the peer, the family and the limit, and the window's End-of-RIB logs one with the
+   count; the API answer stays OK (Decision 4).
+
+   **Past the bound this is best-effort acceleration with eventual reconciliation, not a
+   withdrawal deadline.** A deferred route is removed only if one of these holds: this session
+   sends End-of-RIB for the family, or the receiver's stale timer is finite. If the session fails
+   before End-of-RIB, the next session's window starts empty and does not carry the obligation;
+   a receiver that negotiated RFC 8538's N bit and disabled its stale timer can then keep the
+   route indefinitely, until a later session's End-of-RIB. Any value of the bound is correct
+   under that assumption; the value decides how much is reconciled early.
+
+   **Cost at the bound, measured** (2026-12-22, 2^18 entries): the Adj-RIB-Out's set takes
+   2.6 MiB for IPv4 and 7.9 MiB for IPv6 (segments of 5- and 17-byte slots); the session's pending
+   set takes 17.9 and 24.9 MiB for its entries plus 1.3 and 4.3 MiB for its order. About 22 MiB
+   for IPv4 and 37 MiB for IPv6, so **some 60 MiB per peer with both families full**. The
+   deferred-prefix set adds under 0.1 MiB. The bound is reached only by a peer that reads slower
+   than a controller withdraws prefixes it does not have. Management requests are bounded beside
+   it (ADR-096).
+
+   **Load hazard.** Withdrawals sent during the dump take CPU and session capacity that the dump
+   would otherwise use. A dump that only just beat the receiver's stale deadline can be pushed past
+   it, and the routes it had not yet refreshed are then removed at the receiver until they are
+   sent. This is a limitation: load qualification has to cover a restart with the window full.
 
 ### Not covered
 
@@ -8168,16 +8189,29 @@ initial update, and after `CompleteReplay` (ADR-062).
   policy is still left to End-of-RIB, as is a change that only excludes a route still in the
   Loc-RIB (export policy, next hop, the peer being the route's source). "Withdrawn" here means the
   table has no route.
-- **A deferred family** (RFC 4724 §4.1, ADR-089). Nothing is decided until the gate opens; a
-  prefix withdrawn meanwhile is left to End-of-RIB.
+- **Selection deferral, the common restarting-speaker case** (RFC 4724 §4.1, ADR-089). After a
+  restart of this process, nothing is decided for a family until its deferral gate opens, and a
+  prefix withdrawn meanwhile is left to End-of-RIB. That is the usual path for a restarting
+  speaker, so for it this record mostly accelerates removals decided after the gate opens.
 - **A session lost again before its withdrawals go.** They go with it (RFC 4271 §3.1), and the
   next session's window starts empty. A controller can ask again: the API takes unknown prefixes.
 - **ADD-PATH**, not implemented. With it, a prefix alone does not name the path to withdraw; this
   has to be revisited then (the owner's note on #703).
 - **Withdrawals that change nothing.** A re-import propagates every prefix of the peer's
   Adj-RIB-In, so in the window a prefix no route supplies, one rejected at import for instance, is
-  withdrawn too. A peer that holds no such route is unaffected (RFC 4271 §9); the bound limits
-  their number.
+  withdrawn too. A re-import can so owe up to the bound in useless withdrawals, sent ahead of the
+  rest of the dump (see the load hazard, Decision 5). A peer that holds no such route is
+  unaffected (RFC 4271 §9).
+- **A stale withdrawal still owed after End-of-RIB.** End-of-RIB does not wait for the pending
+  changes, so one may still go after it, to no effect. From End-of-RIB on, the Adj-RIB-Out no
+  longer counts such a prefix as held by the peer (`peer_holds`), so ADR-101's ordering does not
+  wait on it.
+- **Our OPEN without Graceful Restart, or with a Restart Time of 0.** No window opens, whatever
+  the peer advertised: it keeps nothing of ours (RFC 4724 §4.2).
+- **A first OPEN that may set F only once the replay completes.** The window is decided at start
+  (`FirstOpenForwarding::may_preserve`): if the replay hold ends by its timeout, the OPEN sends
+  F = 0 and the peer keeps nothing, yet the window opens. Harmless, within the bound, and pinned
+  by a test.
 
 ### What a controller that only replays gets
 

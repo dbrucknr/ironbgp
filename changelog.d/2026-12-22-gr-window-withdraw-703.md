@@ -14,10 +14,12 @@ controller withdrawing again what it removed while the daemon was down). It goes
 change does (ADR-082), behind the announcements that replace it (ADR-101), and an announcement
 made meanwhile is sent instead. `WithdrawOriginatedRoute` still answers `OK` for an unknown
 prefix. At most 262,144 such withdrawals are owed at once per session and family; past that,
-`ironbgpd_bgp_stale_withdrawals_deferred_total{peer, afi}` counts them and End-of-RIB removes
-them, as before (ADR-103).
+`ironbgpd_bgp_stale_withdrawals_deferred_total{peer, afi}` counts each prefix once, a WARN
+names the peer, family and limit once per window and again at End-of-RIB with the count, and
+End-of-RIB removes them, as before, if it is sent; otherwise the peer's stale timer must (ADR-103).
 
 New tests in `daemon::transient_coverage_tests` (both families; a receiver modelled on RFC 4724
 §4.2 and RFC 4271 §9) and `ironbgp-rib`'s `a_stale_route_is_owed_its_withdrawal_until_announced_or_sent`.
 Negative controls: `StaleWithdrawalSuppressed`, `RemovalsDoNotWait`, `StaleWithdrawalsUnbounded`,
-`StaleWindowNeverCloses` and, in `ironbgp-rib`, `StaleShadowsRoute`.
+`StaleWindowNeverCloses`, `StaleWindowIgnoresOurCapability` and, in `ironbgp-rib`,
+`StaleShadowsRoute` and `StaleHeldPastWindow`.

@@ -429,7 +429,12 @@ impl DaemonState {
         // and before that only where configuration allows it.
         let may_preserve =
             history == SessionHistory::EstablishedSinceStart || self.first_open_may_preserve;
-        if peer_gr.is_some() && self.advertises_graceful_restart() && may_preserve {
+        #[cfg(test)]
+        let ours = self.advertises_graceful_restart()
+            || super::mutants::active(super::mutants::Mutant::StaleWindowIgnoresOurCapability);
+        #[cfg(not(test))]
+        let ours = self.advertises_graceful_restart();
+        if peer_gr.is_some() && ours && may_preserve {
             let most = stale_window::bound(self.stale_withdrawals_most);
             new_aro.open_stale_window(most);
             new_aro_v6.open_stale_window(most);
