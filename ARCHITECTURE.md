@@ -332,9 +332,9 @@ Startup failures are coded `management_server_bind_failed`,
 
 | Condition | Code | Not ready when |
 |---|---|---|
-| Kernel route snapshot resynchronizing, or (required only) not yet loaded | `kernel_fib_tracking_unavailable` | FIB required |
+| Kernel route snapshot resynchronizing, or (required only) not yet loaded. If the table could not be read at startup, no next hop but an IPv6 link-local one resolves, so other routes are not selected or advertised (RFC 4271 §9.1.2) | `kernel_fib_tracking_unavailable` | FIB required |
 | Prefixes whose latest kernel write failed | `kernel_fib_routes_not_applied` | FIB required |
-| FIB optional and the route writer could not be opened | `kernel_fib_unavailable` | never |
+| FIB optional and the route writer could not be opened. The kernel table is read all the same, so next hops resolve; learned routes are selected and advertised, not installed | `kernel_fib_unavailable` | never |
 | Kernel route changes cannot be recorded, so none are made | `kernel_fib_journal_unwritable` | routes are installed (`fib_install`) |
 | A BGP listener could not be bound again after a TCP MD5 key change; retried every 100 ms (#312) | `bgp_listener_ipv4_down`, `bgp_listener_ipv6_down` | no other BGP listener accepts |
 | RPKI holds no usable data: not synchronized, expired (RFC 8210 §6) or flushed (§5.1) | `rpki_data_unavailable` | RPKI required |
