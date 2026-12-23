@@ -8326,7 +8326,7 @@ limit should follow from this, not be raised to pass.
 ## ADR-107 — A peer that refuses the Capabilities parameter gets one OPEN without it, unless that would drop something configured
 
 **Date:** 2026-12-23
-**Status:** Proposed (issue #224).
+**Status:** Accepted (issue #224; Graceful Restart by the owner's decision of 2026-12-23).
 
 ### Context
 
@@ -8352,8 +8352,8 @@ so, was rejected because the clause "is a SHOULD, and thus an implementation dec
      if the NEW BGP speaker has a two-octet AS number");
    - a BGP Role is configured (RFC 9234 §4.1: the speaker "MUST advertise the BGP Role
      Capability"), strict mode or not;
-   - Graceful Restart lists a family with a non-zero Restart Time (**an operator-policy choice,
-     pending the owner; see below**);
+   - Graceful Restart lists a family with a non-zero Restart Time (an operator-policy choice;
+     see below);
    - a capability is required of the peer, or the OPEN offers families without IPv4 unicast;
    - the peer has established a session with our capabilities since the last `ManualStart`, so the
      refusal does not show that it lacks support.
@@ -8383,7 +8383,7 @@ Every capability `ironbgpd` offers a peer that qualifies for the retry:
 required would switch the retry off altogether. A BGP Role and Graceful Restart with families are
 never lost this way: configuring either rules the retry out.
 
-### Graceful Restart: the owner's decision to make
+### Graceful Restart: no retry, by the owner's decision
 
 RFC 4724 does not require staying down. §4.2 only says what the peer does if a session comes back
 without the capability: it "MUST immediately remove" the stale routes it holds from us. Declining
@@ -8392,8 +8392,15 @@ session has not been re-established within our Restart Time, so after `graceful_
 seconds staying down protects nothing, and the peer has no session either. The rule also covers a
 peer that holds nothing, which is any peer that never supported capabilities.
 
-It is the conservative reading of a setting that asks for retention, and the previous behaviour.
-The alternatives are to allow the retry always, or once the Restart Time has passed.
+**Decided 2026-12-23: no retry.** In the first deployment the router is known to support
+capabilities, so a refusal there is a mistake or a forgery. One that came just after a crash, when
+this process has no memory of an earlier session, would have the router drop every block it is
+keeping. The next attempt with capabilities can still save them. The cost is that a peer that
+really cannot take capabilities stays down while Graceful Restart is configured for it.
+
+Not built: a per-peer choice between Graceful Restart *enabled* (retry, and report that nothing is
+retained) and *required* (no retry), the likely shape for general use. Allowing the retry always,
+after several refusals in a row, or once the Restart Time has passed were the other options.
 
 ### When "the peer has accepted capabilities" is forgotten
 
