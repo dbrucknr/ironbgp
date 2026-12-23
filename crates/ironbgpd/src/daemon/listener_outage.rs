@@ -42,40 +42,38 @@ pub(super) fn watch<P: TcpMd5Port>(listener: &mut BgpListener<P>, health: Health
         family
     };
     let mut outage: Option<Outage> = None;
-    listener.on_replacement(move |outcome| match outcome {
-        Err(error) => {
-            crate::metrics::on_listener_bind_failure(family);
-            let outage = outage.get_or_insert_default();
-            outage.failures += 1;
-            if let Some(attempts) = due(&outage.log) {
-                tracing::error!(
-                    %addr,
-                    %error,
-                    attempts,
-                    "BGP listener cannot be bound again after a TCP MD5 key change; \
-                     dial-only for this address family until it is"
-                );
+    listener.on_replacement(move |outcome| {
+        let Err(error) = outcome else {
+            if let Some(Outage { failures, .. }) = outage.take() {
+                tracing::info!(%addr, failures, "BGP listener bound again");
+                #[cfg(test)]
+                if active(Mutant::ListenerRecoveryUnreported) {
+                    return;
+                }
+                health.listener_rebound(family);
             }
-            #[cfg(test)]
-            if active(Mutant::ListenerOutageUnreported) {
-                return;
-            }
-            health.listener_unbound(
-                family,
-                format!("cannot bind {addr} again after a TCP MD5 key change: {error}"),
+            return;
+        };
+        crate::metrics::on_listener_bind_failure(family);
+        let outage = outage.get_or_insert_default();
+        outage.failures += 1;
+        if let Some(attempts) = due(&outage.log) {
+            tracing::error!(
+                %addr,
+                %error,
+                attempts,
+                "BGP listener cannot be bound again after a TCP MD5 key change; \
+                 dial-only for this address family until it is"
             );
         }
-        Ok(()) => {
-            let Some(Outage { failures, .. }) = outage.take() else {
-                return;
-            };
-            tracing::info!(%addr, failures, "BGP listener bound again");
-            #[cfg(test)]
-            if active(Mutant::ListenerRecoveryUnreported) {
-                return;
-            }
-            health.listener_rebound(family);
+        #[cfg(test)]
+        if active(Mutant::ListenerOutageUnreported) {
+            return;
         }
+        health.listener_unbound(
+            family,
+            format!("cannot bind {addr} again after a TCP MD5 key change: {error}"),
+        );
     });
     accept_errors
 }

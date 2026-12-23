@@ -86,9 +86,8 @@ fn metric(metrics: &Snapshotter, name: &str, label: &str) -> u64 {
         .find(|(k, ..)| k.key().name() == name && k.key().labels().any(|l| l.value() == label))
         .map_or(0, |(_, _, _, value)| match value {
             DebugValue::Counter(n) => n,
-            DebugValue::Gauge(g) if g.0 == 0.0 => 0,
-            DebugValue::Gauge(g) if g.0 == 1.0 => 1,
-            other => panic!("{name}: {other:?}"),
+            DebugValue::Gauge(g) => u64::from(g.0 > 0.0),
+            DebugValue::Histogram(_) => panic!("{name} is a histogram"),
         })
 }
 
