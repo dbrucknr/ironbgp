@@ -19,7 +19,7 @@
 
 use std::{
     io::ErrorKind,
-    net::{Ipv6Addr, SocketAddr, TcpListener},
+    net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener},
 };
 
 /// How many ports in use on IPv6 alone are passed over before giving up.
@@ -125,6 +125,22 @@ impl ClosedPort {
     pub fn port(&self) -> u16 {
         self.port
     }
+}
+
+/// Makes `address:port` refuse connections, and keeps every other socket from
+/// binding it, until the socket returned is dropped. The port stays free on
+/// other addresses: a number free on one address can be in use on another.
+///
+/// `None` where [`ClosedPort::RESERVED`] is false: nothing is held.
+pub fn hold_closed(address: IpAddr, port: u16) -> std::io::Result<Option<socket2::Socket>> {
+    if !ClosedPort::RESERVED {
+        return Ok(None);
+    }
+    let address = SocketAddr::new(address, port);
+    let domain = socket2::Domain::for_address(address);
+    let socket = socket2::Socket::new(domain, socket2::Type::STREAM, None)?;
+    socket.bind(&address.into())?;
+    Ok(Some(socket))
 }
 
 /// Binds `[::]:port`, IPv6 only, without listening. No `SO_REUSEADDR`, so no
