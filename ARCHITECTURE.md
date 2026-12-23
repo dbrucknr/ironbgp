@@ -128,7 +128,7 @@ and the clause behind each step are in `best_path.rs`): `NEXT_HOP`
 resolvable (RFC 4271 §9.1.2); highest `LOCAL_PREF`; shortest AS path; lowest
 `ORIGIN`; lowest `MED` among routes from the same neighbouring AS; locally
 originated, then eBGP, then iBGP and confederation peers; lowest IGP cost to
-the next hop; oldest eBGP route (not an RFC step); lowest BGP Identifier or
+the next hop; lowest BGP Identifier or
 `ORIGINATOR_ID`; shortest `CLUSTER_LIST`; lowest peer address. A route kept
 stale for Graceful Restart competes on its attributes like any other.
 
