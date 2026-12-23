@@ -17,7 +17,7 @@ the code on `main`. The procedure in [Bring it up](#5-bring-it-up) was run end
 to end against an FRR 10.7.1 router; the outputs shown are from that run.
 
 **Read this first.** ironbgp is under active development. For the deployment
-this chapter is built around, the project's own assessment is "pilot-ready"
+this chapter is built around, the project's own assessment is "pilot candidate"
 **with a redundant fallback**, and several gates are still open
 ([PRODUCTION_READINESS.md, Current assessment](https://github.com/dbrucknr/ironbgp/blob/main/PRODUCTION_READINESS.md#current-assessment)).
 [Section 8](#8-limits-and-known-issues) lists what you should know before you
@@ -66,7 +66,7 @@ client generated from
 
 | Shape | What it looks like | Status |
 |---|---|---|
-| **API-driven route origination** (this chapter's main example) | A controller adds and removes routes over gRPC; `ironbgpd` announces them to one or a few eBGP routers; the host installs nothing. Typical use: a DDoS block or blackhole speaker, where the routers discard traffic for what is announced | "Pilot-ready" beside a redundant fallback ([deployment profiles](https://github.com/dbrucknr/ironbgp/blob/main/PRODUCTION_READINESS.md#current-assessment)) |
+| **API-driven route origination** (this chapter's main example) | A controller adds and removes routes over gRPC; `ironbgpd` announces them to one or a few eBGP routers; the host installs nothing. Typical use: a DDoS block or blackhole speaker, where the routers discard traffic for what is announced | "Pilot candidate" beside a redundant fallback ([deployment profiles](https://github.com/dbrucknr/ironbgp/blob/main/PRODUCTION_READINESS.md#current-assessment)) |
 | Internal BGP with bounded route counts | iBGP peers, route reflection (`is_rr_client`), confederations | Candidate: needs a soak test and failure drill of your own |
 | Receiving routes and forwarding on them | `ironbgpd` learns routes and installs them in the kernel (`fib_install = true`, the default) | Full-table edge use is not yet pilot-ready |
 | Sole internet-edge speaker | — | Not ready |
