@@ -6698,6 +6698,12 @@ provisional `block_latency` target of 5 s. The owner's direction for the issue:
      the destination's stamp, so announce, withdraw, announce sends three UPDATEs at
      once. RFC 4271 limits the third ("and/or withdrawal"). For origination this is
      what is wanted: a block lifted by mistake and put back must return at once.
+     The withdrawal counts from its decision, not its send (2026-12-23, found by the
+     system model): if a new route is selected before the withdrawal has gone, the peer
+     gets the new route at once and no withdrawal, so two announcements can be closer
+     than the interval. Holding the new route would leave the peer on one already
+     rejected, and sending the withdrawal first would leave it with none
+     (`a_route_that_overtakes_an_unsent_withdrawal_does_not_wait`).
    - MinASOriginationIntervalTimer (§9.2.1.2) is not implemented. An originated
      change is limited only by its peer's `advertisement_interval`. A 15 s delay on
      every originated change would defeat the profile's targets, and the section

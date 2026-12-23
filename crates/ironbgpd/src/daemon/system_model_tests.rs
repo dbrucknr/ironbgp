@@ -1962,8 +1962,11 @@ impl Driver {
             // MinRouteAdvertisementIntervalTimer", on every path that sends
             // (#180). The interval runs from the send of the first (the
             // Codex review of #180), whenever it was decided; a withdrawal
-            // clears the stamp (ADR-091's recorded deviation), so not one
-            // after the target went to none.
+            // clears the stamp when it is decided (ADR-091's recorded
+            // deviation), so not one after the target went to none, though the
+            // withdrawal itself was never sent. It may have gone to none while
+            // the first still waited to be sent: so since the first was made.
+            let first_made = self.peers[j].held[fam.i()].get(&p).and_then(|g| g.made);
             if limited(&self.setup, j)
                 && let Some(after) = self.peers[j].last_sent_at[fam.i()].get(&p).copied()
                 && after > self.mrai_expired_at
@@ -1971,7 +1974,7 @@ impl Driver {
                     .model
                     .none_at
                     .get(&(j, fam, p))
-                    .is_none_or(|&n| n < after)
+                    .is_none_or(|&n| n < first_made.unwrap_or(after))
             {
                 return Err(format!(
                     "event {at}: P{j} was sent {fam:?} {p} {attrs:?} inside its MRAI interval: \
@@ -2606,6 +2609,47 @@ fn a_walk_does_not_send_a_change_mrai_holds_back() {
     let _on = activate(Mutant::MraiOnChangesOnly);
     let err = run_case(setup, &events).expect_err("the control");
     assert!(err.contains("inside its MRAI interval"), "{err}");
+}
+
+/// Found by the model at 20,000 cases: P4 (5 s) is owed P3's route when a ROA
+/// rejects it. The route goes out before the walk reaches the prefix and
+/// decides the withdrawal; our own route is originated before that is sent.
+/// P4 gets one route and then the other, with no withdrawal between and no
+/// wait: the withdrawal cleared the stamp when it was decided (ADR-091's
+/// recorded deviation). Waiting would leave P4 on a route already rejected.
+#[test]
+fn a_route_that_overtakes_an_unsent_withdrawal_does_not_wait() {
+    let setup = Setup {
+        rov: true,
+        capacity: 2,
+        hold_prefixes: 3,
+        intervals: [None, None, None, None, Some(5)],
+        ..PLAIN
+    };
+    let withdraw = Event::WithdrawOriginated { fam: Fam::V4, p: 0 };
+    let events = [
+        Event::Announce {
+            peer: 3,
+            fam: Fam::V6,
+            p: 2,
+            ann: Ann {
+                v: 0,
+                otc: Otc::None,
+                lp: false,
+                looped: false,
+            },
+        },
+        Event::RoaAdded {
+            fam: Fam::V6,
+            p: 2,
+            asn: 1,
+        },
+        withdraw.clone(),
+        withdraw,
+        Event::Originate { fam: Fam::V6, p: 2 },
+        Event::Pump,
+    ];
+    expect_pass(setup, &events, Strict::default());
 }
 
 /// Codex review of #180, found by the model with the stamp taken at the
